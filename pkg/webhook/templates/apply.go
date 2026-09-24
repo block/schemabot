@@ -985,8 +985,26 @@ func renderTableProgress(sb *strings.Builder, dialect schema.Dialect, table Tabl
 		}
 
 	case state.Task.Cancelled:
-		fmt.Fprintf(sb, "**%s**: 🚫 Cancelled (not started)\n", inlineCode(table.TableName))
+		// Same rules as a failed table: the bar asserts that row copy happened,
+		// and "not started" must only appear when it did not. A cancelled table
+		// that had already copied rows otherwise tells the operator nothing ran,
+		// which is the one thing they cannot afford to believe while a shadow
+		// table may still be sitting on the target.
+		switch pct := ui.RowCopyDisplayPercent(table.PercentComplete, table.RowsCopied); {
+		case pct > 0:
+			fmt.Fprintf(sb, "**%s**: %s 🚫 Cancelled at %s\n", inlineCode(table.TableName),
+				ui.ProgressBarStopped(pct), ui.FormatRowCopyPercent(table.PercentComplete, table.RowsCopied, table.RowsTotal))
+		case table.IsInstant:
+			fmt.Fprintf(sb, "**%s**: 🚫 Cancelled\n", inlineCode(table.TableName))
+		default:
+			fmt.Fprintf(sb, "**%s**: 🚫 Cancelled (not started)\n", inlineCode(table.TableName))
+		}
 		writeDDLLine(sb, dialect, table.DDL, budget)
+		if table.RowsTotal > 0 && (table.PercentComplete > 0 || table.RowsCopied > 0) {
+			fmt.Fprintf(sb, "- Rows: %s / %s\n",
+				ui.FormatNumber(ui.ClampRows(table.RowsCopied, table.RowsTotal)),
+				ui.FormatNumber(table.RowsTotal))
+		}
 
 	case state.Task.RevertWindow:
 		// Deliberately no checkmark: the change is applied but not final while

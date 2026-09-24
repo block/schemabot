@@ -1,0 +1,18 @@
+channel:
+  name: bank-rails-help
+  id: C0AM3VDG29X
+thread_ts: "1793214239.186699"
+messages[5]{ts,text,time,user_id,user{username,real_name,is_bot},thread_ts,reply_count,reply_users_count,latest_reply,blocks_available,bot_id,is_reply,edited}:
+  "1793214239.186699",":robot_face: SchemaBot onboarding: please review instruments PR.","2026-10-29 03:03 CST",U0340T3JYCQ,jash,Jash Lal,false,"1793214239.186699",4,2,"1795195361.728059",true,B0B6L4P7U2E,null,null
+  "1793228449.232289",":robot_face: Reviewed instruments SchemaBot onboarding (java#513090): 2 should-fix, 3 nits, nothing blocking.","2026-10-29 07:00 CST",U03HQ0W8ARG,mykola,Mykola Ignatiev,false,"1793214239.186699",null,null,null,true,B09C65TE3EK,true,null
+  "1793231648.766769",":robot_face: Follow-up on bank_accounts_to_delete: a 2019 staging-only cleanup table with no readers; the staging drop looks safe.","2026-10-29 07:54 CST",U03HQ0W8ARG,mykola,Mykola Ignatiev,false,"1793214239.186699",null,null,null,true,B09C65TE3EK,true,true
+  "1793317333.453929",":robot_face: <@U0340T3JYCQ> Approved <https://github.com/squareup/java/pull/513090|java#513090> at b88c1cc. Kochiku is still red on the new InstrumentsMigratorTest.kt (ktfmt, plus detekt: JUnit 4 import and nesting depth).","2026-10-30 07:42 CST",U03HQ0W8ARG,mykola,Mykola Ignatiev,false,"1793214239.186699",null,null,null,true,B09C65TE3EK,true,true
+  "1795195361.728059","Hi, fixed up the PR. Mind giving it another review please","2026-11-21 01:22 CST",U0340T3JYCQ,jash,Jash Lal,false,"1793214239.186699",null,null,null,true,null,true,null
+messages.reactions[4]{ts,name,count}:
+  "1793214239.186699",checkmark,1
+  "1793214239.186699",speech_balloon,1
+  "1793214239.186699",stamp,1
+  "1793231648.766769",bet-,1
+has_more: false
+next_cursor: ""
+timezone: Asia/Chongqing

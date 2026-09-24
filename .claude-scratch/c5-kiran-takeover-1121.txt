@@ -1,0 +1,17 @@
+:robot_face: Kiran is offline, so we're temporarily taking over these of Kiran's to keep them moving. They go back to Kiran on return.
+
+*Stamped, finishing now*
+• `billing` -> <https://github.com/squareup/billing/pull/2687|billing#2687>
+• `filing-broker` -> <https://github.com/squareup/cash-server/pull/129144|cash-server#129144>
+• `soulbound` -> <https://github.com/squareup/cash-server/pull/126412|cash-server#126412>
+• `api-catalog` -> <https://github.com/squareup/go-square/pull/101216|go-square#101216>
+
+*Following up (last outreach >7d)*
+• `signalsmith` <https://github.com/squareup/java/pull/505793|java#505793>, `crypto-sparky` <https://github.com/squareup/cash-server/pull/128053|cash-server#128053>, `cft-authproxy` <https://github.com/squareup/cft/pull/5000|cft#5000>, `tm-search-mcp` <https://github.com/squareup/tm-search-mcp/pull/45|tm-search-mcp#45>, `configly-sandbox` <https://github.com/squareup/cash-server/pull/134608|cash-server#134608>, `librarian` <https://github.com/squareup/cash-server/pull/132958|cash-server#132958>
+• `oebot` <https://github.com/squareup/cash-server/pull/125792|cash-server#125792>, `arrowhead` <https://github.com/squareup/cash-server/pull/125782|cash-server#125782>, `cash-checkout` <https://github.com/squareup/cash-server/pull/129913|cash-server#129913>, `sfs-core` <https://github.com/squareup/sfs-core/pull/2228|sfs-core#2228>, `em-subscriptions` <https://github.com/squareup/em-subscriptions/pull/540|em-subscriptions#540>, `spot` <https://github.com/squareup/java/pull/513867|java#513867>, `originator` <https://github.com/squareup/cash-server/pull/132960|cash-server#132960>
+• `sfs-core`'s plan drops a production table, so we'll ask the owners to confirm it's unused before we apply.
+
+*Fixing CI first*
+• `crypto-wallet` <https://github.com/squareup/cash-server/pull/128054|cash-server#128054>, `support-ml` <https://github.com/squareup/cash-server/pull/129915|cash-server#129915>, `cryptonauts` <https://github.com/squareup/cash-server/pull/134101|cash-server#134101>, `card-issuer` <https://github.com/squareup/java/pull/504342|java#504342>, `deposits` <https://github.com/squareup/java/pull/513498|java#513498>, `ci-results` <https://github.com/squareup/java/pull/505263|java#505263>, `xms` <https://github.com/squareup/xms/pull/4803|xms#4803>
+
+*Staying with Kiran:* the 8 without a PR yet (`ap-replat-dashboard`, `auditron`, `backfila`, `finnie-ui`, `it-oae-webapp`, `mr-b`, `netcm`, `secengops-lab`), `squaremason` (reached out 11-20), and `merbro` + `merbro-sandbox` (owner committed to Dec 2).

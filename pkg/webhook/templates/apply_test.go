@@ -1012,6 +1012,57 @@ func TestRenderApplyStatusComment_SQLFencesAreTopLevel(t *testing.T) {
 	assert.Contains(t, result, "\n```sql\nALTER TABLE `example_state`")
 }
 
+// An operator stops a long row copy part-way and the apply then reaches a
+// cancelled end state — the shape a PR closed over a stopped apply produces.
+// The table line must disclose how far the copy got: a shadow table may still
+// be sitting on the target, and a line reading "not started" would tell the
+// operator the one thing that is not true, that no work happened.
+func TestRenderApplyStatusComment_CancelledAfterRowsCopied(t *testing.T) {
+	data := ApplyStatusCommentData{
+		Environment: "staging",
+		State:       state.Apply.Cancelled,
+		Engine:      "Spirit",
+		Tables: []TableProgressData{
+			{
+				TableName:       "xfers",
+				DDL:             "ALTER TABLE `xfers` ADD INDEX `c1` (`c1`)",
+				Status:          state.Task.Cancelled,
+				PercentComplete: 42,
+				RowsCopied:      33500,
+				RowsTotal:       80000,
+			},
+		},
+	}
+
+	result := RenderApplyStatusComment(data)
+
+	assert.Contains(t, result, "🚫 Cancelled at")
+	// The percent is computed from the row figures, not echoed from the field.
+	assert.Contains(t, result, "41.88%")
+	assert.Contains(t, result, "- Rows: 33,500 / 80,000")
+	assert.NotContains(t, result, "(not started)",
+		"33,500 rows were copied, so the line must not claim the copy never began")
+}
+
+// A table cancelled before the engine copied a single row genuinely did not
+// start, so the parenthetical stays and no progress bar is drawn — a bar would
+// assert a row copy that never happened.
+func TestRenderApplyStatusComment_CancelledBeforeRowCopyKeepsNotStarted(t *testing.T) {
+	data := ApplyStatusCommentData{
+		Environment: "staging",
+		State:       state.Apply.Cancelled,
+		Engine:      "Spirit",
+		Tables: []TableProgressData{
+			{TableName: "xfers", DDL: "ALTER TABLE `xfers` ADD INDEX `c1` (`c1`)", Status: state.Task.Cancelled},
+		},
+	}
+
+	result := RenderApplyStatusComment(data)
+
+	assert.Contains(t, result, "🚫 Cancelled (not started)")
+	assert.NotContains(t, result, "Cancelled at")
+}
+
 func TestRenderApplyStatusComment_Failed(t *testing.T) {
 	data := ApplyStatusCommentData{
 		Database:     "testapp",

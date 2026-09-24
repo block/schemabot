@@ -1,0 +1,9 @@
+🤖 C5 AU Monday readiness, for awareness: <https://github.com/squareup/schema-change-notes/blob/main/2026/11/c5-au-monday-readiness-2026-11-22.md|plan>
+The goal is every remaining onboarding PR merged by Dec 11. AU Monday is the last day to change scope; after that, a miss means yellow. By Monday, each remaining DB should be ready for its owner to approve, or have a named reason it can't make it. Those are the scope-change candidates. No applies or merges in the meantime.
+
+I'm temporarily taking DRI on these Jash and Kiran rows so our agents don't collide. Reassign yourself any time to stop me and take over; I'll hand them back with a note when I'm done.
+• *Fix conflicts, CI or review:* `risk_alert`, `square_lookout`, `sfs_file_infra`. Regenerate `hub_ski`, `registry`
+• *Leave a "why it's safe to apply" comment where there's drift,* once CI is green and BuilderBot comments are addressed: `cardr`, `dashboard-data`, `dialogue`, `ecom_ds`, `fbs-journal-hub`, `fiscal_reporter`, `gondola_ski`, `gtm-entity`, `i18n_scanner`, `instruments`, `intl-tax-office`, `kds`, `multipass`, `oauth`, `orders_activity`, `ospo`, `plato_app`, `reseller_portal`, `rewards`, `risk_ato`, `solidshop`, `spot`, `sqr_3p_tst_prtnr`, `team-members`, `terminal`, `timecards`, `vndr_order_guide`
+• *First PR:* `mr_b`, `secengops_lab`. Research only for `backfila` (I'm technically an owner; it's OSS, so first figuring out how it's deployed and how its schema changes run)
+
+Not touching: Kiran's `tycoon`, `cft_authproxy`, `xms`, `auditron`, `filing_broker` and the ones he bumped 11-21 (`cash_checkout_sandbox`, `cash_commerce_checkout`, `configly_sandbox`, `tm_search_mcp`); Jash's `hw_trim`, `sfs_core` and `billing`; the ones I reached out on 11-21 (`arrowhead`, `deposits`, `librarian`, `originator`, `signalsmith`, `support_ml`), now waiting on owners; `merbro` (frozen until Dec 2).
