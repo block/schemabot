@@ -102,21 +102,23 @@ func (h *Handler) verifyPublicationPRInfo(ctx context.Context, client *ghclient.
 			"stale_head_sha", headSHA, "current_head_sha", prInfo.HeadSHA)
 		return false, nil
 	}
+	var snapshotInfo *ghclient.PullRequestInfo
 	if snapshot, ok := ctx.Value(publicationTargetKey{}).(publicationTarget); ok && snapshot.repository == repo && snapshot.pr == pr {
 		if !samePRTargetContext(&snapshot.info, prInfo) {
 			h.logger.Info("discarding check publication because PR target changed", "repo", repo, "pr", pr, "head_sha", headSHA, "operation", operation)
 			return false, nil
 		}
-		if discardsPublicationOnClose(ctx, &snapshot.info, prInfo) {
-			metrics.RecordStatusCheckOperation(ctx, metrics.StatusCheckOperation{
-				Operation:  operation,
-				Repository: repo,
-				Status:     "skipped",
-			})
-			h.logger.Info("discarding check publication because the PR closed after the work started; a closed PR's check state is not recreated",
-				"repo", repo, "pr", pr, "head_sha", headSHA, "operation", operation, "merged", prInfo.Merged)
-			return false, nil
-		}
+		snapshotInfo = &snapshot.info
+	}
+	if discardsPublicationOnClose(ctx, snapshotInfo, prInfo) {
+		metrics.RecordStatusCheckOperation(ctx, metrics.StatusCheckOperation{
+			Operation:  operation,
+			Repository: repo,
+			Status:     "skipped",
+		})
+		h.logger.Info("discarding check publication because the PR is closed; a closed PR's check state is not recreated",
+			"repo", repo, "pr", pr, "head_sha", headSHA, "operation", operation, "merged", prInfo.Merged, "plan", isPlanPublication(ctx))
+		return false, nil
 	}
 	decision, err := h.evaluatePRTarget(ctx, client, repo, prInfo)
 	if err != nil {
@@ -1315,9 +1317,13 @@ func (h *Handler) failClosedPostContext(ctx context.Context, repo string, pr int
 	// The fresh context starts from the run's parent, so carry over the PR
 	// snapshot the work started from. Without it the post would snapshot the
 	// PR as it is now, and a PR that closed during the work would look like
-	// one that was already closed when the work began.
+	// one that was already closed when the work began. A plan's post also
+	// keeps its plan marker, so it is still dropped on a closed PR.
 	if snapshot, ok := ctx.Value(publicationTargetKey{}).(publicationTarget); ok {
 		postCtx = context.WithValue(postCtx, publicationTargetKey{}, snapshot)
+	}
+	if isPlanPublication(ctx) {
+		postCtx = withPlanPublication(postCtx)
 	}
 	return postCtx, cancel
 }

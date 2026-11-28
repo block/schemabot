@@ -202,12 +202,39 @@ func closedSinceSnapshot(snapshot, live *ghclient.PullRequestInfo) bool {
 }
 
 // discardsPublicationOnClose reports whether a publication must be dropped
-// because the PR closed after the work behind it started. An apply's outcome
-// is never dropped: it reports what the apply did to the database, and a
-// merge landing while it publishes must not leave the Check Run showing an
-// older result (MG-11).
+// because the PR is closed. An apply's outcome is never dropped: it reports
+// what the apply did to the database, and a merge landing while it publishes
+// must not leave the Check Run showing an older result (MG-11). A plan's
+// publication is always dropped on a closed PR, whichever branch of the plan
+// produced it, because close cleanup will not remove what it writes. Other
+// work is dropped only when the PR was open when it started (snapshot is nil
+// when the work recorded none).
 func discardsPublicationOnClose(ctx context.Context, snapshot, live *ghclient.PullRequestInfo) bool {
-	return closedSinceSnapshot(snapshot, live) && !isApplyOutcomePublication(ctx)
+	switch {
+	case !live.IsClosed():
+		return false
+	case isApplyOutcomePublication(ctx):
+		return false
+	case isPlanPublication(ctx):
+		return true
+	case snapshot == nil:
+		return false
+	default:
+		return closedSinceSnapshot(snapshot, live)
+	}
+}
+
+type planPublicationKey struct{}
+
+// withPlanPublication marks ctx as publishing a plan's result, so the close
+// guard in verifyPublicationPRInfo drops it once the PR is closed.
+func withPlanPublication(ctx context.Context) context.Context {
+	return context.WithValue(ctx, planPublicationKey{}, true)
+}
+
+func isPlanPublication(ctx context.Context) bool {
+	marked, _ := ctx.Value(planPublicationKey{}).(bool)
+	return marked
 }
 
 type applyOutcomePublicationKey struct{}

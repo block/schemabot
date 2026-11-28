@@ -73,6 +73,7 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "no managed schema changes handled"})
 		return
 	}
+	ctx = withPlanPublication(ctx)
 
 	ackedEarly := h.acknowledgeCommandEarlyIfOwned(ctx, client, repo, pr, databaseName, tenant, installationID, deliveryID, commentID)
 
@@ -352,6 +353,11 @@ func planRefusedByNamespacePlacement(err error) bool {
 // re-plans every environment (namespacePlacementUnstoredSummary).
 func (h *Handler) failClosedOnNamespacePlacement(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, schemaResult *ghclient.SchemaRequestResult, environment string) {
 	headSHA, err := h.storeNamespacePlacementCheck(ctx, client, repo, pr, schemaResult, environment)
+	if errors.Is(err, errPRClosed) {
+		h.logger.Info("namespace placement refusal stored no check state because the PR is closed; the aggregate check is left alone",
+			"repo", repo, "pr", pr, "environment", environment, "database", schemaResult.Database, "head_sha", schemaResult.HeadSHA)
+		return
+	}
 	if err != nil {
 		h.logger.Error("failed to store namespace placement check record; posting a failing aggregate carrying the placement block instead, which holds the gate closed until the check is re-run or a commit is pushed",
 			"repo", repo, "pr", pr, "environment", environment, "database", schemaResult.Database, "head_sha", schemaResult.HeadSHA, "error", err)
@@ -498,7 +504,14 @@ func (h *Handler) sourcePolicyRefusalAggregateTargets(repo string, refusals map[
 func (h *Handler) recordPlanFailuresAndFold(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, headSHA string, schema *ghclient.SchemaRequestResult, planFailedEnvironments []string) {
 	planFailedUnstored := map[string]string{}
 	for _, env := range planFailedEnvironments {
-		if _, checkErr := h.storePlanFailedCheck(ctx, client, repo, pr, schema, env); checkErr != nil {
+		_, checkErr := h.storePlanFailedCheck(ctx, client, repo, pr, schema, env)
+		if errors.Is(checkErr, errPRClosed) {
+			h.logger.Info("plan failure stored no check state because the PR is closed; the aggregate check is left alone",
+				"repo", repo, "pr", pr, "head_sha", schema.HeadSHA, "database", schema.Database, "database_type", schema.Type,
+				"environment", env)
+			return
+		}
+		if checkErr != nil {
 			h.logger.Error("failed to store failing check record for an environment that could not plan; posting a blocked failing aggregate before the fold instead",
 				"repo", repo, "pr", pr, "head_sha", schema.HeadSHA, "database", schema.Database, "database_type", schema.Type,
 				"environment", env, "error", checkErr)
@@ -636,6 +649,7 @@ func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant s
 			return
 		}
 	}
+	ctx = withPlanPublication(ctx)
 
 	// Find config to get the database identity. Environments are server-owned.
 	var schemaDatabase string
@@ -900,6 +914,12 @@ func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant s
 				"repo", repo, "pr", pr, "env", env, "database", schemaResult.Database, "head_sha", schemaResult.HeadSHA, "error", err)
 			multiEnvData.Errors[env] = userFacingError(err)
 			sha, checkErr := h.storeNamespacePlacementCheck(ctx, client, repo, pr, schemaResult, env)
+			if errors.Is(checkErr, errPRClosed) {
+				h.logger.Info("namespace placement refusal stored no check state because the PR is closed; its check state is not recreated",
+					"repo", repo, "pr", pr, "env", env, "database", schemaResult.Database, "head_sha", schemaResult.HeadSHA)
+				prClosed = true
+				continue
+			}
 			if checkErr != nil {
 				h.logger.Error("failed to store namespace placement check record; posting a failing aggregate carrying the placement block instead, which holds the gate closed until the check is re-run or a commit is pushed",
 					"repo", repo, "pr", pr, "env", env, "database", schemaResult.Database, "head_sha", schemaResult.HeadSHA, "error", checkErr)
@@ -934,7 +954,7 @@ func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant s
 			sha, recoveredApplyOwnedCheckState, checkErr = h.storeManualPlanCheckRecord(ctx, client, repo, pr, schemaResult, planResp, env, drift)
 		}
 		if errors.Is(checkErr, errPRClosed) {
-			h.logger.Info("plan stored no check state because the PR closed while it ran; its check state is not recreated",
+			h.logger.Info("plan stored no check state because the PR is closed; its check state is not recreated",
 				"repo", repo, "pr", pr, "env", env, "database", schemaResult.Database)
 			prClosed = true
 			sha = ""
@@ -1001,9 +1021,13 @@ func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant s
 		h.recordPlanFailuresAndFold(ctx, client, repo, pr, headSHA, failedSchema, planFailedEnvironments)
 	case len(multiEnvData.Errors) > 0:
 		prInfo, fetchErr := client.FetchPullRequest(ctx, repo, pr)
-		if fetchErr != nil {
+		switch {
+		case fetchErr != nil:
 			h.logger.Error("failed to fetch PR for error aggregate", "repo", repo, "pr", pr, "error", fetchErr)
-		} else {
+		case prInfo.IsClosed():
+			h.logger.Info("every environment failed to plan on a closed PR; no check state is stored and no aggregate is posted",
+				"repo", repo, "pr", pr, "database", multiEnvData.Database, "head_sha", prInfo.HeadSHA, "merged", prInfo.Merged)
+		default:
 			// Every environment failed, so no row of this plan carries the head
 			// SHA or database identity. The PR's head and the config-resolved
 			// database stand in for them, so each environment that failed to

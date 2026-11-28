@@ -60,7 +60,8 @@ func TestPlanCheckRecordRefusesClosedPR(t *testing.T) {
 // discarded once the PR is closed, so a plan racing the close cannot
 // recreate check state close cleanup removed. An apply's outcome still
 // publishes when the PR merges while it is being published, and so does work
-// that started on a PR already closed.
+// that started on a PR already closed, unless that work is a plan: a plan
+// never publishes on a closed PR.
 func TestCheckPublicationAfterClose(t *testing.T) {
 	t.Run("work that started while the PR was open is discarded", func(t *testing.T) {
 		h, client := newClosedPRTestHandler(t, "closed", false)
@@ -75,6 +76,26 @@ func TestCheckPublicationAfterClose(t *testing.T) {
 	t.Run("an apply outcome still publishes when the PR merges during publication", func(t *testing.T) {
 		h, client := newClosedPRTestHandler(t, "closed", true)
 		ctx := withExpectedPRTarget(withApplyOutcomePublication(t.Context()), "octocat/hello-world", 1, prInfoInState("open"))
+
+		current, err := h.verifyHeadSHACurrency(ctx, client, "octocat/hello-world", 1, "abc123", "aggregate_check_sync")
+
+		require.NoError(t, err)
+		assert.True(t, current)
+	})
+
+	t.Run("a plan's publication is discarded on a closed PR", func(t *testing.T) {
+		h, client := newClosedPRTestHandler(t, "closed", false)
+		ctx := withPlanPublication(t.Context())
+
+		current, err := h.verifyHeadSHACurrency(ctx, client, "octocat/hello-world", 1, "abc123", "aggregate_check_sync")
+
+		require.NoError(t, err)
+		assert.False(t, current)
+	})
+
+	t.Run("a plan's publication on an open PR publishes", func(t *testing.T) {
+		h, client := newClosedPRTestHandler(t, "open", false)
+		ctx := withPlanPublication(t.Context())
 
 		current, err := h.verifyHeadSHACurrency(ctx, client, "octocat/hello-world", 1, "abc123", "aggregate_check_sync")
 
@@ -113,4 +134,22 @@ func TestFailClosedPostKeepsPRSnapshot(t *testing.T) {
 	current, err := h.verifyHeadSHACurrency(postCtx, client, "octocat/hello-world", 1, "abc123", "aggregate_check_sync")
 	require.NoError(t, err)
 	assert.False(t, current, "the PR was open when the run started and is closed now")
+}
+
+// A plan's failing aggregate post that runs on its own budget keeps the plan
+// marker, so it is dropped on a closed PR like the plan's other publications,
+// even when the PR was already closed when the plan started.
+func TestFailClosedPostKeepsPlanMarker(t *testing.T) {
+	h, client := newClosedPRTestHandler(t, "closed", false)
+	runCtx, cancelRun := context.WithTimeout(withRunParent(t.Context()), time.Second)
+	defer cancelRun()
+	runCtx = withPlanPublication(runCtx)
+
+	postCtx, cancelPost := h.failClosedPostContext(runCtx, "octocat/hello-world", 1, "abc123")
+	defer cancelPost()
+
+	assert.True(t, isPlanPublication(postCtx))
+	current, err := h.verifyHeadSHACurrency(postCtx, client, "octocat/hello-world", 1, "abc123", "aggregate_check_sync")
+	require.NoError(t, err)
+	assert.False(t, current, "a plan never publishes on a closed PR")
 }
