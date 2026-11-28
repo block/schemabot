@@ -28,6 +28,9 @@ func TestQuoteNameMatchesPostgreSQLQuoting(t *testing.T) {
 		"unicode":                {parts: []string{"café"}, want: `"café"`},
 		"newline":                {parts: []string{"a\nb"}, want: `"a\nb"`},
 		"zero-width space":       {parts: []string{"a\u200bb"}, want: `"a\u200bb"`},
+		"bidi override":          {parts: []string{"a\u202eb"}, want: `"a\u202eb"`},
+		"line separator":         {parts: []string{"a\u2028b"}, want: `"a\u2028b"`},
+		"paragraph separator":    {parts: []string{"a\u2029b"}, want: `"a\u2029b"`},
 		"byte that is not UTF-8": {parts: []string{"caf\xe9"}, want: `"caf\xe9"`},
 		"empty":                  {parts: []string{""}, want: `""`},
 	} {

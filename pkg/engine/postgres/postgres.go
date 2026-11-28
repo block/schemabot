@@ -1864,42 +1864,41 @@ func destructiveReason(statement pgplan.Statement, table string, addsColumn bool
 	if !statement.Destructive {
 		return ""
 	}
-	table = oneFinding(table)
 	dropped := statement.Drops
 	if dropped == nil {
-		return fmt.Sprintf("statement removes live structure from table %s", quoteName(table))
+		return fmt.Sprintf("statement removes live structure from table %s", findingName(table))
 	}
-	name := oneFinding(dropped.Name)
+	name := dropped.Name
 	if statement.ReplacedBy != "" {
 		noun := "index"
 		if dropped.Kind == schemadiff.DroppedConstraint {
 			noun = "constraint"
 		}
 		return fmt.Sprintf("statement replaces %s %s on table %s with the definition built as %s: the old %s is dropped only while that index is valid, and from then on its old definition no longer applies",
-			noun, quoteName(name), quoteName(table), quoteName(oneFinding(statement.ReplacedBy)), noun)
+			noun, findingName(name), findingName(table), findingName(statement.ReplacedBy), noun)
 	}
 	if replacesConstraintInPlace(statement) {
 		return inPlaceReplacementReason(statement, name, table)
 	}
 	switch dropped.Kind {
 	case schemadiff.DroppedColumn:
-		reason := fmt.Sprintf("statement drops column %s from table %s: its values are deleted, and reverting the schema file does not bring them back", quoteName(name), quoteName(table))
+		reason := fmt.Sprintf("statement drops column %s from table %s: its values are deleted, and reverting the schema file does not bring them back", findingName(name), findingName(table))
 		reason += droppedDependents(dropped.Dependents)
 		if addsColumn {
 			reason += ". This plan also adds a column to the table, and SchemaBot does not rename columns. To rename one, add the new column, copy the values into it, and drop the old column in a later change"
 		}
 		return reason
 	case schemadiff.DroppedNotNull:
-		return fmt.Sprintf("statement lets column %s of table %s hold NULL: once NULLs are written, making it NOT NULL again means fixing those rows first", quoteName(name), quoteName(table))
+		return fmt.Sprintf("statement lets column %s of table %s hold NULL: once NULLs are written, making it NOT NULL again means fixing those rows first", findingName(name), findingName(table))
 	case schemadiff.DroppedConstraint:
 		return droppedConstraintReason(name, table, dropped.Definition)
 	case schemadiff.DroppedIndex:
 		if strings.HasPrefix(dropped.Definition, "CREATE UNIQUE INDEX ") {
-			return fmt.Sprintf("statement drops unique index %s from table %s: rows written after the drop can repeat the values it keeps unique, and building it again fails once any do", quoteName(name), quoteName(table))
+			return fmt.Sprintf("statement drops unique index %s from table %s: rows written after the drop can repeat the values it keeps unique, and building it again fails once any do", findingName(name), findingName(table))
 		}
-		return fmt.Sprintf("statement drops index %s from table %s: queries that use it lose it, and putting it back means building it again", quoteName(name), quoteName(table))
+		return fmt.Sprintf("statement drops index %s from table %s: queries that use it lose it, and putting it back means building it again", findingName(name), findingName(table))
 	default:
-		return fmt.Sprintf("statement removes live structure from table %s", quoteName(table))
+		return fmt.Sprintf("statement removes live structure from table %s", findingName(table))
 	}
 }
 
@@ -1925,10 +1924,10 @@ func replacesConstraintInPlace(statement pgplan.Statement) bool {
 func inPlaceReplacementReason(statement pgplan.Statement, name, table string) string {
 	if statement.Adopts != nil {
 		return fmt.Sprintf("statement replaces constraint %s on table %s with the index built as %s, dropping the old definition in the same step that attaches the new one: the table keeps the constraint throughout, and from then on its old definition no longer applies",
-			quoteName(name), quoteName(table), quoteName(oneFinding(statement.Adopts.Index)))
+			findingName(name), findingName(table), findingName(statement.Adopts.Index))
 	}
 	return fmt.Sprintf("statement replaces constraint %s on table %s, dropping the old definition in the same step that adds the new one: every write is checked against one of them, the next step checks existing rows against the new one, and from then on the old definition no longer applies",
-		quoteName(name), quoteName(table))
+		findingName(name), findingName(table))
 }
 
 // droppedConstraintReason is the reason for a constraint the plan drops
@@ -1937,20 +1936,20 @@ func inPlaceReplacementReason(statement pgplan.Statement, name, table string) st
 // primary key, a unique constraint, a foreign key, and a CHECK apart.
 func droppedConstraintReason(name, table, definition string) string {
 	if definition == "" {
-		return fmt.Sprintf("statement drops constraint %s from table %s: rows written after the drop are not checked against it", quoteName(name), quoteName(table))
+		return fmt.Sprintf("statement drops constraint %s from table %s: rows written after the drop are not checked against it", findingName(name), findingName(table))
 	}
 	def := oneFinding(sanitizeStatementText(definition))
 	switch {
 	case strings.HasPrefix(definition, "PRIMARY KEY "):
-		return fmt.Sprintf("statement drops primary key %s from table %s: rows written after the drop are not checked against %s, so they can repeat its values, and while the table is in a publication that replicates updates and deletes, those fail until the table has another replica identity", quoteName(name), quoteName(table), def)
+		return fmt.Sprintf("statement drops primary key %s from table %s: rows written after the drop are not checked against %s, so they can repeat its values, and while the table is in a publication that replicates updates and deletes, those fail until the table has another replica identity", findingName(name), findingName(table), def)
 	case strings.HasPrefix(definition, "UNIQUE "):
-		return fmt.Sprintf("statement drops unique constraint %s from table %s: rows written after the drop are not checked against %s, so they can repeat its values, and adding it back fails once any do", quoteName(name), quoteName(table), def)
+		return fmt.Sprintf("statement drops unique constraint %s from table %s: rows written after the drop are not checked against %s, so they can repeat its values, and adding it back fails once any do", findingName(name), findingName(table), def)
 	case strings.HasPrefix(definition, "FOREIGN KEY "):
-		return fmt.Sprintf("statement drops foreign key %s from table %s: rows written after the drop are not checked against %s, so they can point at rows that do not exist", quoteName(name), quoteName(table), def)
+		return fmt.Sprintf("statement drops foreign key %s from table %s: rows written after the drop are not checked against %s, so they can point at rows that do not exist", findingName(name), findingName(table), def)
 	case strings.HasPrefix(definition, "CHECK "):
-		return fmt.Sprintf("statement drops check constraint %s from table %s: rows written after the drop are not checked against %s", quoteName(name), quoteName(table), def)
+		return fmt.Sprintf("statement drops check constraint %s from table %s: rows written after the drop are not checked against %s", findingName(name), findingName(table), def)
 	default:
-		return fmt.Sprintf("statement drops constraint %s from table %s: rows written after the drop are not checked against %s", quoteName(name), quoteName(table), def)
+		return fmt.Sprintf("statement drops constraint %s from table %s: rows written after the drop are not checked against %s", findingName(name), findingName(table), def)
 	}
 }
 
@@ -1983,6 +1982,13 @@ func droppedDependents(dependents []string) string {
 // identifier quoted in an unsafe reason cannot split it into two findings.
 func oneFinding(s string) string {
 	return strings.ReplaceAll(singleLine(s), "; ", ", ")
+}
+
+// findingName is quoteName for an identifier inside an unsafe reason: the
+// name keeps every character quoteName renders, escapes included, and only
+// the finding separator is neutralized so the name cannot split the reason.
+func findingName(name string) string {
+	return strings.ReplaceAll(quoteName(name), "; ", ", ")
 }
 
 func sortedKeys[V any](values map[string]V) []string {
