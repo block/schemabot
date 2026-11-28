@@ -292,6 +292,39 @@ type PlanProblem struct {
 func (e *PlanRefusedError) Error() string { return e.Err.Error() }
 func (e *PlanRefusedError) Unwrap() error { return e.Err }
 
+// PlanProblemsError is the text of a refusal about statements in the schema
+// files: every problem listed for a reader that shows only text. It wraps the
+// errors behind the problems, so a caller can still match a parser's sentinel.
+type PlanProblemsError struct {
+	Problems []PlanProblem
+	Causes   []error
+}
+
+func (e *PlanProblemsError) Error() string { return PlanProblemsText(e.Problems) }
+
+func (e *PlanProblemsError) Unwrap() []error { return e.Causes }
+
+// PlanProblemsText is a refusal's text for a reader that shows only text, such
+// as the CLI: every problem on its own line, located in its file.
+func PlanProblemsText(problems []PlanProblem) string {
+	noun := "statements"
+	if len(problems) == 1 {
+		noun = "statement"
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "SchemaBot can't plan %d %s in the schema files. Fix each one, then plan again:", len(problems), noun)
+	for _, problem := range problems {
+		sb.WriteString("\n- ")
+		sb.WriteString(problem.File)
+		if problem.Line > 0 {
+			fmt.Fprintf(&sb, ", line %d", problem.Line)
+		}
+		sb.WriteString(": ")
+		sb.WriteString(problem.Message)
+	}
+	return sb.String()
+}
+
 // IsPlanRefused reports whether err indicates the engine declined to plan the
 // declared schema as written.
 func IsPlanRefused(err error) bool {

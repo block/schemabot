@@ -1,6 +1,7 @@
 package ternconv
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -82,4 +83,35 @@ func TestPlanRefusalStatusBoundsItsDetail(t *testing.T) {
 	}
 	assert.Equal(t, 1, got[0].Line)
 	assert.True(t, strings.HasPrefix(got[0].Statement, "CREATE FUNCTION f() RETURNS trigger AS $$"))
+}
+
+// A refusal of 200 statements lists one per line. Its status message keeps
+// the heading and the first lines that fit, counts the rest, and stays within
+// the bound; a message that fits is sent whole.
+func TestPlanRefusalStatusBoundsItsMessage(t *testing.T) {
+	lines := []string{"SchemaBot can't plan 200 statements in the schema files. Fix each one, then plan again:"}
+	for i := range 200 {
+		lines = append(lines, fmt.Sprintf("- app/orders.sql, line %d: SchemaBot doesn't manage this trigger. Remove the statement from the file, and manage the trigger outside SchemaBot.", i+1))
+	}
+	message := strings.Join(lines, "\n")
+
+	st, err := PlanRefusalStatus(message, nil)
+	require.NoError(t, err)
+
+	got := st.Message()
+	assert.LessOrEqual(t, len(got), maxPlanRefusalMessageBytes)
+	gotLines := strings.Split(got, "\n")
+	kept := len(gotLines) - 1
+	require.Greater(t, kept, 1, "the heading and at least one problem fit")
+	assert.Equal(t, lines[:kept], gotLines[:kept], "the message keeps whole lines from the start")
+	assert.Equal(t, fmt.Sprintf("… %d more lines not shown", len(lines)-kept), gotLines[kept])
+
+	short, err := PlanRefusalStatus(lines[0]+"\n"+lines[1], nil)
+	require.NoError(t, err)
+	assert.Equal(t, lines[0]+"\n"+lines[1], short.Message())
+
+	long, err := PlanRefusalStatus(strings.Repeat("é", maxPlanRefusalMessageBytes), nil)
+	require.NoError(t, err)
+	assert.LessOrEqual(t, len(long.Message()), maxPlanRefusalMessageBytes)
+	assert.True(t, utf8.ValidString(long.Message()), "a single long line is cut on a rune boundary")
 }

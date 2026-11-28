@@ -24,34 +24,22 @@ const desiredFileHolds = "A schema file holds one table with its indexes and row
 // plan at a time.
 func parseSchemaFiles(req *engine.PlanRequest) (map[string]map[string]statement.DesiredFile, error) {
 	parsed := make(map[string]map[string]statement.DesiredFile, len(req.SchemaFiles))
-	refused := &desiredFilesRefusal{}
+	refused := &engine.PlanProblemsError{}
 	for _, namespace := range sortedKeys(req.SchemaFiles) {
 		ns := req.SchemaFiles[namespace]
 		if ns == nil {
 			return nil, fmt.Errorf("plan PostgreSQL namespace %q: schema files are required", namespace)
 		}
 		files, problems, causes := parseDesiredFiles(namespace, ns.Files)
-		refused.problems = append(refused.problems, problems...)
-		refused.causes = append(refused.causes, causes...)
+		refused.Problems = append(refused.Problems, problems...)
+		refused.Causes = append(refused.Causes, causes...)
 		parsed[namespace] = files
 	}
-	if len(refused.problems) > 0 {
-		return nil, &engine.PlanRefusedError{Err: refused, Problems: refused.problems}
+	if len(refused.Problems) > 0 {
+		return nil, &engine.PlanRefusedError{Err: refused, Problems: refused.Problems}
 	}
 	return parsed, nil
 }
-
-// desiredFilesRefusal is the refusal of every schema file the parse did not
-// admit. Its text lists each problem for a reader that shows only text, and
-// it wraps pg-sprite's errors, so a caller can still match a parse sentinel.
-type desiredFilesRefusal struct {
-	problems []engine.PlanProblem
-	causes   []error
-}
-
-func (e *desiredFilesRefusal) Error() string { return refusedStatementsText(e.problems) }
-
-func (e *desiredFilesRefusal) Unwrap() []error { return e.causes }
 
 // parseDesiredFiles admits every schema file in a namespace once, through
 // pg-sprite's typed parse, which picks the planner each file belongs to: the
@@ -224,27 +212,6 @@ func refusedFileMessage(err error) string {
 	default:
 		return sentence(err.Error()) + " Correct the file, then plan again."
 	}
-}
-
-// refusedStatementsText is the refusal's text for a reader that shows only
-// text, such as the CLI: every problem on its own line, located in its file.
-func refusedStatementsText(problems []engine.PlanProblem) string {
-	noun := "statements"
-	if len(problems) == 1 {
-		noun = "statement"
-	}
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "SchemaBot can't plan %d %s in the schema files. Fix each one, then plan again:", len(problems), noun)
-	for _, problem := range problems {
-		sb.WriteString("\n- ")
-		sb.WriteString(problem.File)
-		if problem.Line > 0 {
-			fmt.Fprintf(&sb, ", line %d", problem.Line)
-		}
-		sb.WriteString(": ")
-		sb.WriteString(problem.Message)
-	}
-	return sb.String()
 }
 
 // sentence capitalizes text and ends it with a period.

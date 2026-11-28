@@ -12,12 +12,15 @@ import (
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 )
 
-// The PlanRefusal detail travels base64-encoded in a response trailer, which
-// proxies bound, so it lists at most maxPlanRefusalProblems problems, as many
-// as a PR comment renders, and cuts each field to what a caller shows. The
-// field bounds are bytes, cut on a rune boundary, so the whole detail stays
-// far below a proxy's header limit whatever the files contain.
+// The status message and the PlanRefusal detail travel in response trailers,
+// which proxies bound. The message keeps its first lines up to
+// maxPlanRefusalMessageBytes and counts the lines it leaves out. The detail
+// lists at most maxPlanRefusalProblems problems, as many as a PR comment
+// renders, and cuts each field to what a caller shows. Every bound is bytes,
+// cut on a rune boundary, so the trailers stay far below a proxy's header
+// limit whatever the files contain.
 const (
+	maxPlanRefusalMessageBytes   = 4096
 	maxPlanRefusalProblems       = 25
 	maxPlanProblemFileBytes      = 256
 	maxPlanProblemMessageBytes   = 768
@@ -27,11 +30,11 @@ const (
 // PlanRefusalStatus is the FAILED_PRECONDITION status a data plane answers a
 // refused plan with: the refusal's text as the message and, when the refusal
 // names statements in the schema files, those statements as a PlanRefusal
-// detail, bounded as the constants above say, with the ones left out counted.
-// A caller that predates the detail reads the message alone, which still
-// describes every problem.
+// detail, both bounded as the constants above say, with what they leave out
+// counted. A caller that predates the detail reads the message alone, which
+// lists the problems that fit.
 func PlanRefusalStatus(message string, problems []engine.PlanProblem) (*status.Status, error) {
-	st := status.New(codes.FailedPrecondition, message)
+	st := status.New(codes.FailedPrecondition, boundRefusalMessage(message))
 	if len(problems) == 0 {
 		return st, nil
 	}
@@ -85,6 +88,37 @@ func planProblemsToProto(problems []engine.PlanProblem) []*ternv1.PlanProblem {
 		}
 	}
 	return out
+}
+
+// boundRefusalMessage returns message whole when it fits
+// maxPlanRefusalMessageBytes, and otherwise its first lines that fit,
+// followed by a line counting the ones left out. A refusal lists one problem
+// per line, so the message is cut between problems, never inside one, unless
+// its first line alone is too long.
+func boundRefusalMessage(message string) string {
+	if len(message) <= maxPlanRefusalMessageBytes {
+		return message
+	}
+	const omittedLineBytes = 64
+	lines := strings.Split(message, "\n")
+	budget := maxPlanRefusalMessageBytes - omittedLineBytes
+	kept, size := 0, 0
+	for _, line := range lines {
+		if size+len(line)+1 > budget {
+			break
+		}
+		size += len(line) + 1
+		kept++
+	}
+	if kept == 0 {
+		return cutToBytes(lines[0], maxPlanRefusalMessageBytes)
+	}
+	omitted := len(lines) - kept
+	noun := "lines"
+	if omitted == 1 {
+		noun = "line"
+	}
+	return fmt.Sprintf("%s\n… %d more %s not shown", strings.Join(lines[:kept], "\n"), omitted, noun)
 }
 
 // clampLine narrows a line number to the wire's int32. A line past its range,

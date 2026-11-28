@@ -1803,7 +1803,7 @@ func TestRefuseTableDeclaredTwice(t *testing.T) {
 			parsed, problems, _ := parseDesiredFiles("public", tc.files)
 			var err error
 			if len(problems) > 0 {
-				err = errors.New(refusedStatementsText(problems))
+				err = errors.New(engine.PlanProblemsText(problems))
 			} else {
 				err = refuseTableDeclaredTwice("public", parsed)
 			}

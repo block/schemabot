@@ -614,6 +614,40 @@ func (c *LocalClient) physicalSchemaFiles(schemaFiles schema.SchemaFiles) (schem
 // disclosures (existing copies, exempt tables) that name a namespace an
 // operator will go and look at. A plan that only carries a disclosure must
 // canonicalize it too, or the physical name leaks onto the review surface.
+// canonicalizePlanRefusal locates a refusal's statements under the namespaces
+// the schema files declare, not the physical ones the engine planned against,
+// so the files' author finds each statement where it lives in the repository.
+// The refusal's text is rebuilt from the relocated statements and still wraps
+// the engine's errors. Any other error, and a refusal that names no
+// statements, is returned unchanged.
+func (c *LocalClient) canonicalizePlanRefusal(err error) error {
+	refusal, ok := errors.AsType[*engine.PlanRefusedError](err)
+	if !ok || len(refusal.Problems) == 0 {
+		return err
+	}
+	problems := make([]engine.PlanProblem, len(refusal.Problems))
+	for i, problem := range refusal.Problems {
+		physical, file, found := strings.Cut(problem.File, "/")
+		if !found {
+			return fmt.Errorf("canonicalize refused statement location %q: the engine named no namespace", problem.File)
+		}
+		canonical, cerr := c.canonicalNamespace(physical)
+		if cerr != nil {
+			return fmt.Errorf("canonicalize refused statement location %q: %w", problem.File, cerr)
+		}
+		problems[i] = problem
+		problems[i].File = canonical + "/" + file
+	}
+	causes := []error{refusal.Err}
+	if text, ok := errors.AsType[*engine.PlanProblemsError](refusal.Err); ok {
+		causes = text.Causes
+	}
+	return &engine.PlanRefusedError{
+		Err:      &engine.PlanProblemsError{Problems: problems, Causes: causes},
+		Problems: problems,
+	}
+}
+
 func (c *LocalClient) canonicalizePlanResult(result *engine.PlanResult) error {
 	for i := range result.Changes {
 		canonical, err := c.canonicalNamespace(result.Changes[i].Namespace)
@@ -2054,6 +2088,9 @@ func (c *LocalClient) planWithEngine(ctx context.Context, req *ternv1.PlanReques
 		}
 		result, err := eng.Plan(ctx, planReq)
 		if err != nil {
+			if c.remapsPostgresNamespaces() {
+				return nil, c.canonicalizePlanRefusal(err)
+			}
 			return nil, err
 		}
 		if c.remapsPostgresNamespaces() {
