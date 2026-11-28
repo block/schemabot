@@ -1,0 +1,57 @@
+package commands
+
+import "github.com/block/schemabot/pkg/apitypes"
+
+// Control command outcomes reported by --json. A control command records a
+// request the driver acts on later, so none of these says the effect landed:
+// follow the apply with progress or status to see it.
+const (
+	// controlOutcomeRequested means SchemaBot recorded the request.
+	controlOutcomeRequested = "requested"
+	// controlOutcomeAlreadyRequested means an earlier request for the same
+	// operation is still pending or already being acted on, so this one
+	// added nothing.
+	controlOutcomeAlreadyRequested = "already_requested"
+	// controlOutcomeStartWithdrawn means a stop withdrew a start that was
+	// still queued behind a stopped schema change, so it stays stopped.
+	controlOutcomeStartWithdrawn = "start_withdrawn"
+	// controlOutcomeNoChange means the apply is already where the command
+	// would put it, so nothing was sent.
+	controlOutcomeNoChange = "no_change"
+)
+
+// controlAck is the one document a control command prints with --json, so a
+// script or agent reads what the command did rather than a sentence written
+// for a person. A refusal prints nothing to stdout: the reason goes to stderr
+// and the command exits non-zero, as it does without --json.
+type controlAck struct {
+	Operation   string `json:"operation"`
+	ApplyID     string `json:"apply_id"`
+	Database    string `json:"database,omitempty"`
+	Environment string `json:"environment"`
+	Outcome     string `json:"outcome"`
+	// State is the apply's state when the command read it, before sending
+	// the request. Empty when that read failed and the command went ahead.
+	State string `json:"state,omitempty"`
+}
+
+// writeControlAck prints the acknowledgement for a control command.
+func writeControlAck(operation string, flags ControlFlags, outcome, applyState string) error {
+	return writeJSON(controlAck{
+		Operation:   operation,
+		ApplyID:     flags.ApplyID,
+		Database:    flags.Database,
+		Environment: flags.Environment,
+		Outcome:     outcome,
+		State:       applyState,
+	})
+}
+
+// progressState is the state a progress read reported, or empty when the read
+// failed and the command went ahead without it.
+func progressState(result *apitypes.ProgressResponse) string {
+	if result == nil {
+		return ""
+	}
+	return result.State
+}

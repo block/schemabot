@@ -14,6 +14,7 @@ import (
 // StopCmd stops an in-progress schema change.
 type StopCmd struct {
 	ControlFlags
+	JSON bool `help:"Print one JSON acknowledgement of the request instead of text"`
 }
 
 // Run executes the stop command.
@@ -28,7 +29,7 @@ func (cmd *StopCmd) Run(g *Globals) error {
 
 	// Check current state first
 	var result *apitypes.ProgressResponse
-	err = withLoading("Loading schema change progress...", true, func() error {
+	err = withLoading("Loading schema change progress...", !cmd.JSON, func() error {
 		var loadErr error
 		result, loadErr = client.GetProgress(ep, cmd.ApplyID)
 		return loadErr
@@ -40,10 +41,16 @@ func (cmd *StopCmd) Run(g *Globals) error {
 
 	curState := result.State
 	if state.IsState(curState, state.NoActiveChange) || curState == "" {
+		if cmd.JSON {
+			return writeControlAck("stop", cmd.ControlFlags, controlOutcomeNoChange, curState)
+		}
 		fmt.Printf("No active schema change for %s\n", formatControlTarget(cmd.ApplyID, cmd.Database, cmd.Environment))
 		return nil
 	}
 	if state.IsState(curState, state.Apply.Completed) {
+		if cmd.JSON {
+			return writeControlAck("stop", cmd.ControlFlags, controlOutcomeNoChange, curState)
+		}
 		fmt.Println("Schema change already complete - nothing to stop")
 		return nil
 	}
@@ -55,12 +62,15 @@ func (cmd *StopCmd) Run(g *Globals) error {
 
 	// Call stop API
 	var stopResult *apitypes.StopResponse
-	err = withLoading("Stopping schema change...", true, func() error {
+	err = withLoading("Stopping schema change...", !cmd.JSON, func() error {
 		var stopErr error
 		stopResult, stopErr = client.CallStopAPI(ep, cmd.Environment, cmd.ApplyID)
 		return stopErr
 	})
 	if stopRefusedAsAlreadyStopped(err) {
+		if cmd.JSON {
+			return writeControlAck("stop", cmd.ControlFlags, controlOutcomeNoChange, curState)
+		}
 		fmt.Println("Schema change already stopped")
 		return nil
 	}
@@ -75,6 +85,13 @@ func (cmd *StopCmd) Run(g *Globals) error {
 		return err
 	}
 
+	if cmd.JSON {
+		outcome := controlOutcomeRequested
+		if stopResult.Status == apitypes.ControlStatusStartWithdrawn {
+			outcome = controlOutcomeStartWithdrawn
+		}
+		return writeControlAck("stop", cmd.ControlFlags, outcome, curState)
+	}
 	templates.WriteStopSuccess(templates.StopData{
 		Database:       cmd.Database,
 		Environment:    cmd.Environment,

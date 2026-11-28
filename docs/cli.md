@@ -1581,6 +1581,7 @@ Prefer structured output when another program consumes the result:
 | Commands | JSON option |
 |---|---|
 | `databases`, `status`, `progress`, `list-plans`, `logs`, `locks`, `plan`, `pull`, `init`, `settings`, `freeze list`, `freeze show`, `freeze override`, `checks show` | `--json` |
+| `cutover`, `start`, `stop`, `release`, `revert`, `skip-revert` | `--json`, one acknowledgement of the request |
 
 For example:
 
@@ -1601,8 +1602,35 @@ $ schemabot databases --json
 
 `apply -o json` controls its progress stream; it is not a single JSON response
 for the entire command, which also prints the plan and other messages.
-For fully structured writes, use the API. `progress --json` prints one
-snapshot of the change and never opens the interactive watcher.
+`progress --json` prints one snapshot of the change and never opens the
+interactive watcher.
+
+A control command with `--json` prints one acknowledgement and never watches.
+It says what SchemaBot did with the request, not that the change has taken
+effect, so follow the apply with `progress --json` to see the effect:
+
+```console
+$ schemabot cutover apply-example-73 -e staging --json
+{
+  "operation": "cutover",
+  "apply_id": "apply-example-73",
+  "database": "shop",
+  "environment": "staging",
+  "outcome": "requested",
+  "state": "waiting_for_cutover"
+}
+```
+
+| `outcome` | Meaning |
+|---|---|
+| `requested` | SchemaBot recorded the request |
+| `already_requested` | An earlier request for the same operation is pending or under way |
+| `start_withdrawn` | `stop` withdrew a start still queued behind a stopped change, which stays stopped |
+| `no_change` | The apply is already where the command would put it, so nothing was sent |
+
+`state` is the apply's state when the command read it, before the request.
+A refused command prints nothing to stdout, writes the reason to stderr, and
+exits non-zero.
 
 `plan` exits non-zero when any environment's plan is one `apply` refuses
 whatever its flags: the plan reports errors, a rollout member needs attention,
