@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/engine"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
@@ -401,4 +402,77 @@ func TestLocalClientPostgresFailedValidationRemovesTheForeignKey(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 1, countLogMessagesContaining(logs, `Removed constraint orders_user_id_fkey from public.orders. The failed schema change added it`),
 		"the apply log names the key the failure removed")
+}
+
+// An operator cancels a PostgreSQL apply while its step commits, and the cancel
+// ends the commit, so whether the statement landed on the server is unknown.
+// The engine refuses the cancel as a settled outcome naming that failure. The
+// drive resolves the durable request as failed with the engine's reason and
+// keeps going, and its next poll records the failure: the apply and its task
+// end failed, never cancelled, and the apply carries the unknown outcome that
+// tells the operator to inspect the target. The engine's own tests pin the
+// refusal; this pins what storage holds once the drive has consumed it.
+func TestLocalClientPostgresCancelDuringCommitLeavesTheApplyFailed(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	const database = "testdb"
+	_, storageDSN := setupMySQLContainer(t)
+	setupStorageSchema(t, storageDSN)
+	cleanupTasks(t, storageDSN)
+	targetDSN, _ := testutil.StartPostgres(t, database)
+
+	stor := createStorage(t, storageDSN)
+	t.Cleanup(func() { utils.CloseAndLog(stor) })
+	client, err := NewLocalClient(LocalConfig{Database: database, Type: storage.DatabaseTypePostgres, TargetDSN: targetDSN,
+		SchemaOverrides: map[string]string{"logical": "public"}}, stor, slog.Default())
+	require.NoError(t, err)
+	t.Cleanup(func() { utils.CloseAndLog(client) })
+
+	const unknownOutcome = `whether the statement for "users" committed is unknown; inspect the target catalog before re-running`
+	reason := `cancel rejected: the PostgreSQL schema change failed before the cancel took effect: ` + unknownOutcome
+	eng := &controlCaptureEngine{
+		cancelErr:      engine.NewSettledOutcomeError("%s", reason),
+		progressResult: &engine.ProgressResult{State: engine.StateFailed, ErrorMessage: unknownOutcome},
+	}
+	client.postgresEngine = eng
+
+	apply, _ := seedRunningApplyWithTask(t, stor, storage.DatabaseTypePostgres, storage.EnginePostgres)
+	cancelResp, err := client.Cancel(t.Context(), &ternv1.CancelRequest{ApplyId: apply.ApplyIdentifier, Environment: localClientTestEnvironment})
+	require.NoError(t, err)
+	require.True(t, cancelResp.Accepted, cancelResp.ErrorMessage)
+	requireControlRequestStatus(t, stor, apply.ID, storage.ControlOperationCancel, storage.ControlRequestPending)
+
+	expireApplyLease(t, storageDSN, apply.ID)
+	claimed := claimApplyForDrive(t, stor, apply.ID)
+	driveCtx := storage.WithApplyLease(t.Context(), claimed.Lease())
+
+	standDown, err := client.processPendingCancelControlRequest(driveCtx, claimed)
+	require.NoError(t, err)
+	assert.False(t, standDown, "the drive keeps going to record the engine's failure, not an operator cancel")
+	require.NotNil(t, eng.cancelReq, "the drive must deliver the cancel to the engine")
+	req, err := stor.ControlRequests().GetByOperation(t.Context(), apply.ID, storage.ControlOperationCancel)
+	require.NoError(t, err)
+	require.NotNil(t, req)
+	assert.Equal(t, storage.ControlRequestFailed, req.Status)
+	assert.Equal(t, reason, req.ErrorMessage, "the failed request names the unknown outcome and the catalog check")
+
+	tasks, err := stor.Tasks().GetByApplyID(t.Context(), apply.ID)
+	require.NoError(t, err)
+	require.Len(t, tasks, 1)
+	assert.Equal(t, state.Task.Running, tasks[0].State, "the refused cancel leaves the step for the drive's poll")
+
+	require.NoError(t, client.pollForCompletionAtomic(driveCtx, claimed, tasks, &engine.Credentials{DSN: targetDSN}, nil, claimed.GetOptions().Map(), false))
+
+	settled, err := stor.Applies().Get(t.Context(), apply.ID)
+	require.NoError(t, err)
+	require.NotNil(t, settled)
+	assert.Equal(t, state.Apply.Failed, settled.State, "a cancel never replaces the failure")
+	assert.Contains(t, settled.ErrorMessage, unknownOutcome)
+	tasks, err = stor.Tasks().GetByApplyID(t.Context(), apply.ID)
+	require.NoError(t, err)
+	require.Len(t, tasks, 1)
+	assert.Equal(t, state.Task.Failed, tasks[0].State, "the step whose commit outcome is unknown is recorded failed, not cancelled")
+	requireControlRequestStatus(t, stor, apply.ID, storage.ControlOperationCancel, storage.ControlRequestFailed)
 }
