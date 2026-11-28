@@ -116,7 +116,7 @@ func (cmd *PlanCmd) Run(g *Globals) error {
 		if err := writeJSON(allResults); err != nil {
 			return err
 		}
-		return planRefusalExit(allResults)
+		return reportedInJSONResponse(firstPlanRefusal(allResults))
 	}
 
 	// Disclose ignore_namespaces once per distinct resolution: entries resolve
@@ -152,9 +152,20 @@ func (cmd *PlanCmd) Run(g *Globals) error {
 // already said what the refusal is, so the error is silent: only the exit
 // status is left to report, and stdout stays the plan alone.
 func planRefusalExit(results map[string]*apitypes.PlanResponse) error {
+	if err := firstPlanRefusal(results); err != nil {
+		return fmt.Errorf("%w: %w", err, ErrSilent)
+	}
+	return nil
+}
+
+// firstPlanRefusal names the first environment, in name order, whose plan apply
+// refuses whatever its flags, and nil when there is none. A --json plan
+// returns it as already reported in the response, so main still writes its
+// sentence on stderr for the person at the terminal.
+func firstPlanRefusal(results map[string]*apitypes.PlanResponse) error {
 	for _, env := range slices.Sorted(maps.Keys(results)) {
 		if refusal := planRefusal(results[env]); refusal != "" {
-			return fmt.Errorf("plan for environment %s %s: %w", env, refusal, ErrSilent)
+			return fmt.Errorf("plan for environment %s %s", env, refusal)
 		}
 	}
 	return nil
