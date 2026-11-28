@@ -137,6 +137,7 @@ func (cmd *CancelCmd) Run(g *Globals) error {
 			Environment:    cmd.Environment,
 			ApplyID:        cmd.ApplyID,
 			CancelledCount: int(cancelResult.CancelledCount),
+			DatabaseType:   result.DatabaseType,
 			LookupErr:      lookupErr,
 		})
 	}

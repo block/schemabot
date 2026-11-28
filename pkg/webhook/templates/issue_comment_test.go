@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/storage"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -114,19 +115,28 @@ func TestRenderStartWithdrawn(t *testing.T) {
 }
 
 func TestRenderCancelCommandAccepted(t *testing.T) {
-	rendered := RenderCancelCommandAccepted(CancelCommandAcceptedData{
-		ApplyID:        "apply_abc123",
-		Environment:    "staging",
-		RequestedBy:    "alice",
-		CancelledCount: 1,
-		SkippedCount:   2,
-	})
+	render := func(databaseType string) string {
+		return RenderCancelCommandAccepted(CancelCommandAcceptedData{
+			ApplyID:        "apply_abc123",
+			Environment:    "staging",
+			DatabaseType:   databaseType,
+			RequestedBy:    "alice",
+			CancelledCount: 1,
+			SkippedCount:   2,
+		})
+	}
+	rendered := render(storage.DatabaseTypeMySQL)
 	assert.Contains(t, rendered, "Cancel Request Accepted")
 	assert.Contains(t, rendered, "`apply_abc123`")
 	assert.Contains(t, rendered, "`staging`")
 	assert.Contains(t, rendered, "@alice")
 	assert.Contains(t, rendered, "1 cancelled, 2 skipped")
-	assert.Contains(t, rendered, "A step that cannot be interrupted finishes first, and no step after it starts")
+	assert.Contains(t, rendered, "SchemaBot will permanently cancel this schema change; status remains available from the PR progress comment or CLI.")
+	assert.NotContains(t, rendered, "cannot be interrupted")
+
+	// On PostgreSQL a running step that cannot be interrupted finishes
+	// before the cancel lands, and the acknowledgement says so.
+	assert.Contains(t, render(storage.DatabaseTypePostgres), "A step that cannot be interrupted finishes first, and no step after it starts")
 }
 
 func TestRenderCancelCommandAcceptedAlreadyRequested(t *testing.T) {
