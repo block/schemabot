@@ -330,7 +330,7 @@ func TestEngineApplyEnumLabelAddedAfterPlanning(t *testing.T) {
 	assert.Equal(t, engine.StateFailed, refused.State)
 	assert.Equal(t, "refused", refused.Metadata["phase"])
 	assert.False(t, refused.Retryable, "running the same statement again meets the same label")
-	assert.Equal(t, `enum type "order_status" already has label "paid", which another change added after planning; re-plan against the current schema`, refused.ErrorMessage)
+	assert.Equal(t, `enum type "order_status" already has label 'paid', which another change added after planning; re-plan against the current schema`, refused.ErrorMessage)
 	assert.Equal(t, []string{"new", "paid", "shipped"}, liveLabels(t, db), "the refused step changed nothing")
 
 	fresh, err := eng.Plan(t.Context(), &engine.PlanRequest{Database: database, SchemaFiles: files, Credentials: &engine.Credentials{DSN: dsn}})
@@ -373,7 +373,7 @@ func TestEngineApplyEnumPlacementLabelRenamedAfterPlanning(t *testing.T) {
 	assert.Equal(t, engine.StateFailed, refused.State)
 	assert.Equal(t, "refused", refused.Metadata["phase"])
 	assert.False(t, refused.Retryable, "running the same statement again meets the same missing label")
-	assert.Equal(t, `"packed" is placed next to label "shipped", which another change renamed or removed from enum type "order_status" after planning; re-plan against the current schema`, refused.ErrorMessage)
+	assert.Equal(t, `'packed' is placed next to label 'shipped', which another change renamed or removed from enum type "order_status" after planning; re-plan against the current schema`, refused.ErrorMessage)
 	assert.Equal(t, []string{"new", "sent"}, liveLabels(t, db), "the refused step changed nothing")
 }
 

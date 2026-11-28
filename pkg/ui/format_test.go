@@ -243,6 +243,11 @@ func TestCodeQuoteIdentifiers(t *testing.T) {
 		expect string
 	}{
 		{
+			name:   "doubled double quote inside one identifier",
+			input:  `statement drops column "a""b" from table "users"`,
+			expect: "statement drops column `a\"\"b` from table `users`",
+		},
+		{
 			name:   "double-quoted index name",
 			input:  `Index "idx_status" should be made invisible before dropping`,
 			expect: "Index `idx_status` should be made invisible before dropping",

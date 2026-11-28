@@ -272,7 +272,7 @@ func onACycle(waiting map[string]int, references map[string][]string) []string {
 }
 
 func undeclaredTablePreamble(namespace, table string) string {
-	return fmt.Sprintf("table %q exists on the target but no schema file in namespace %q declares it", table, namespace)
+	return fmt.Sprintf("table %s exists on the target but no schema file in namespace %s declares it", quoteName(table), quoteName(namespace))
 }
 
 const hierarchyDropReason = "SchemaBot does not drop a partitioned table or a table in an inheritance hierarchy, because the drop reaches tables the plan does not show" +

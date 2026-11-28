@@ -69,6 +69,18 @@ func TestDestructiveReasonNeutralizesTheFindingSeparatorInTheTableName(t *testin
 	assert.Len(t, ui.LintReasons(got), 1, "the reason renders as one finding")
 }
 
+// An identifier with an invisible or line-breaking character reads in the
+// reason as the escape quoteName renders for it, not as a space, so the
+// reviewer sees the name the statement actually drops.
+func TestDestructiveReasonEscapesInvisibleCharactersInNames(t *testing.T) {
+	got := destructiveReason(droppedStatement(schemadiff.DroppedColumn, "zw\u200bcol"), "rtl\u202ename", false)
+	assert.Equal(t, `statement drops column U&"zw\200bcol" from table U&"rtl\202ename": its values are deleted, and reverting the schema file does not bring them back`, got)
+
+	got = destructiveReason(droppedStatement(schemadiff.DroppedIndex, "a\nb; c"), "users", false)
+	assert.Equal(t, `statement drops index U&"a\000ab, c" from table "users": queries that use it lose it, and putting it back means building it again`, got)
+	assert.Len(t, ui.LintReasons(got), 1, "the reason renders as one finding")
+}
+
 // A column many objects depend on names the first few and counts the rest,
 // so its reason stays one readable finding.
 func TestDestructiveReasonCountsDependentsPastTheFirstFew(t *testing.T) {

@@ -4,6 +4,9 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strconv"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/block/pg-sprite/pkg/diffplan"
 	pgplan "github.com/block/pg-sprite/pkg/plan"
@@ -108,7 +111,7 @@ func enumTypeChanges(database, namespace string, report pgplan.Report, parser dd
 // planner did not route to a path SchemaBot runs. It names the label, so a
 // type gaining several labels lists one distinct line per statement.
 func enumLabelBlockedReason(typeName, label string) string {
-	return fmt.Sprintf("adding label %q to enum type %q needs an execution path SchemaBot's PostgreSQL support does not provide yet", label, typeName)
+	return fmt.Sprintf("adding label %s to enum type %s needs an execution path SchemaBot's PostgreSQL support does not provide yet", enumLabelLiteral(label), quoteName(typeName))
 }
 
 // blockEnumTypeWithoutAccess proves, at plan time, that the connected role
@@ -158,4 +161,61 @@ func refuseEnumTypeDeclaredTwice(namespace string, files map[string]pgstatement.
 		declaredBy[enumType.Name()] = filename
 	}
 	return nil
+}
+
+// enumLabelLiteral renders an enum label the way PostgreSQL writes it in
+// SQL: a label is a string constant, not a name, so it is wrapped in single
+// quotes with an embedded single quote doubled. A label holding a character
+// that does not print, or a byte that is not valid UTF-8, renders as an
+// escape string constant (E'...'), so the reason stays on one visible line
+// and still reads as SQL that spells the same label.
+func enumLabelLiteral(label string) string {
+	if !hasUnprintable(label) {
+		return "'" + strings.ReplaceAll(label, "'", "''") + "'"
+	}
+	var b strings.Builder
+	b.WriteString("E'")
+	for len(label) > 0 {
+		r, size := utf8.DecodeRuneInString(label)
+		switch {
+		case r == utf8.RuneError && size == 1:
+			fmt.Fprintf(&b, `\x%02x`, label[0])
+		case r == '\\':
+			b.WriteString(`\\`)
+		case r == '\'':
+			b.WriteString(`''`)
+		case strconv.IsPrint(r):
+			b.WriteString(label[:size])
+		default:
+			b.WriteString(escapeStringRune(r))
+		}
+		label = label[size:]
+	}
+	b.WriteByte('\'')
+	return b.String()
+}
+
+// escapeStringRune is the backslash escape PostgreSQL reads back as r inside
+// an escape string constant.
+func escapeStringRune(r rune) string {
+	switch r {
+	case '\b':
+		return `\b`
+	case '\f':
+		return `\f`
+	case '\n':
+		return `\n`
+	case '\r':
+		return `\r`
+	case '\t':
+		return `\t`
+	}
+	switch {
+	case r < 0x80:
+		return fmt.Sprintf(`\x%02x`, r)
+	case r <= 0xFFFF:
+		return fmt.Sprintf(`\u%04x`, r)
+	default:
+		return fmt.Sprintf(`\U%08x`, r)
+	}
 }
