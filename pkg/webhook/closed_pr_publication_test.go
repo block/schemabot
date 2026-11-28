@@ -1,9 +1,11 @@
 package webhook
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -56,9 +58,9 @@ func TestPlanCheckRecordRefusesClosedPR(t *testing.T) {
 
 // A check publication from work that started while the PR was open is
 // discarded once the PR is closed, so a plan racing the close cannot
-// recreate check state close cleanup removed. Work that started on a PR
-// already closed, such as an apply's terminal outcome after a merge, still
-// publishes.
+// recreate check state close cleanup removed. An apply's outcome still
+// publishes when the PR merges while it is being published, and so does work
+// that started on a PR already closed.
 func TestCheckPublicationAfterClose(t *testing.T) {
 	t.Run("work that started while the PR was open is discarded", func(t *testing.T) {
 		h, client := newClosedPRTestHandler(t, "closed", false)
@@ -70,6 +72,16 @@ func TestCheckPublicationAfterClose(t *testing.T) {
 		assert.False(t, current)
 	})
 
+	t.Run("an apply outcome still publishes when the PR merges during publication", func(t *testing.T) {
+		h, client := newClosedPRTestHandler(t, "closed", true)
+		ctx := withExpectedPRTarget(withApplyOutcomePublication(t.Context()), "octocat/hello-world", 1, prInfoInState("open"))
+
+		current, err := h.verifyHeadSHACurrency(ctx, client, "octocat/hello-world", 1, "abc123", "aggregate_check_sync")
+
+		require.NoError(t, err)
+		assert.True(t, current)
+	})
+
 	t.Run("work that started after a merge still publishes", func(t *testing.T) {
 		h, client := newClosedPRTestHandler(t, "closed", true)
 		ctx := withExpectedPRTarget(t.Context(), "octocat/hello-world", 1, prInfoInState("closed"))
@@ -79,4 +91,26 @@ func TestCheckPublicationAfterClose(t *testing.T) {
 		require.NoError(t, err)
 		assert.True(t, current)
 	})
+}
+
+// A failing aggregate post that runs on its own budget, because the run that
+// found the failure is near its deadline, keeps the PR snapshot that run
+// started from. A PR that closed during the run is then discarded like any
+// other publication racing a close, instead of looking like a PR that was
+// already closed when the work began.
+func TestFailClosedPostKeepsPRSnapshot(t *testing.T) {
+	h, client := newClosedPRTestHandler(t, "closed", false)
+	runCtx, cancelRun := context.WithTimeout(withRunParent(t.Context()), time.Second)
+	defer cancelRun()
+	runCtx = withExpectedPRTarget(runCtx, "octocat/hello-world", 1, prInfoInState("open"))
+
+	postCtx, cancelPost := h.failClosedPostContext(runCtx, "octocat/hello-world", 1, "abc123")
+	defer cancelPost()
+
+	deadline, ok := postCtx.Deadline()
+	require.True(t, ok)
+	assert.Greater(t, time.Until(deadline), time.Second, "the post runs on its own budget, not the run's")
+	current, err := h.verifyHeadSHACurrency(postCtx, client, "octocat/hello-world", 1, "abc123", "aggregate_check_sync")
+	require.NoError(t, err)
+	assert.False(t, current, "the PR was open when the run started and is closed now")
 }

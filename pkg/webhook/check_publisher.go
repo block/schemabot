@@ -107,7 +107,7 @@ func (h *Handler) verifyPublicationPRInfo(ctx context.Context, client *ghclient.
 			h.logger.Info("discarding check publication because PR target changed", "repo", repo, "pr", pr, "head_sha", headSHA, "operation", operation)
 			return false, nil
 		}
-		if closedSinceSnapshot(&snapshot.info, prInfo) {
+		if discardsPublicationOnClose(ctx, &snapshot.info, prInfo) {
 			metrics.RecordStatusCheckOperation(ctx, metrics.StatusCheckOperation{
 				Operation:  operation,
 				Repository: repo,
@@ -1311,7 +1311,15 @@ func (h *Handler) failClosedPostContext(ctx context.Context, repo string, pr int
 	h.logger.Info("failing aggregate post runs on its own budget because the run that found the failure is at or near its deadline",
 		"repo", repo, "pr", pr, "head_sha", headSHA, "budget", failClosedPostTimeout, "run_time_left", time.Until(deadline).Round(time.Millisecond))
 	postCtx, cancel := context.WithTimeout(parent, failClosedPostTimeout)
-	return ghclient.WithPRInfoCache(postCtx), cancel
+	postCtx = ghclient.WithPRInfoCache(postCtx)
+	// The fresh context starts from the run's parent, so carry over the PR
+	// snapshot the work started from. Without it the post would snapshot the
+	// PR as it is now, and a PR that closed during the work would look like
+	// one that was already closed when the work began.
+	if snapshot, ok := ctx.Value(publicationTargetKey{}).(publicationTarget); ok {
+		postCtx = context.WithValue(postCtx, publicationTargetKey{}, snapshot)
+	}
+	return postCtx, cancel
 }
 
 // postFailingAggregatesWithBlock stores a blocking reason only for callers with

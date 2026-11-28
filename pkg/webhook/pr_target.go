@@ -196,10 +196,31 @@ func samePRTargetContext(a, b *ghclient.PullRequestInfo) bool {
 // closedSinceSnapshot reports whether a PR that was open when the work
 // started is closed now. Close cleanup removes a closed PR's stored check
 // state, so a publication from work that started before the close would
-// recreate it. Work that started on an already closed PR, such as an apply's
-// terminal outcome after a merge, is not affected.
+// recreate it. Work that started on an already closed PR is not affected.
 func closedSinceSnapshot(snapshot, live *ghclient.PullRequestInfo) bool {
 	return !snapshot.IsClosed() && live.IsClosed()
+}
+
+// discardsPublicationOnClose reports whether a publication must be dropped
+// because the PR closed after the work behind it started. An apply's outcome
+// is never dropped: it reports what the apply did to the database, and a
+// merge landing while it publishes must not leave the Check Run showing an
+// older result (MG-11).
+func discardsPublicationOnClose(ctx context.Context, snapshot, live *ghclient.PullRequestInfo) bool {
+	return closedSinceSnapshot(snapshot, live) && !isApplyOutcomePublication(ctx)
+}
+
+type applyOutcomePublicationKey struct{}
+
+// withApplyOutcomePublication marks ctx as publishing an apply's outcome, so
+// the close guard in verifyPublicationPRInfo lets it through.
+func withApplyOutcomePublication(ctx context.Context) context.Context {
+	return context.WithValue(ctx, applyOutcomePublicationKey{}, true)
+}
+
+func isApplyOutcomePublication(ctx context.Context) bool {
+	marked, _ := ctx.Value(applyOutcomePublicationKey{}).(bool)
+	return marked
 }
 
 type publicationTargetKey struct{}
