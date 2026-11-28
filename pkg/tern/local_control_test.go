@@ -2323,6 +2323,88 @@ func TestLocalClient_PendingCancelWaitsForTheRunningStepWhenAStepIsQueued(t *tes
 	assert.Equal(t, storage.ControlRequestCompleted, resolved.Status)
 }
 
+// An operator's cancel waits behind a PostgreSQL step that cannot be
+// interrupted. The step finishes on the engine before the drive records it, so
+// the next read of the cancel reaches an engine that reports the change
+// completed while the stored step still reads running. Only that step ran its
+// SQL: it is recorded completed, the step queued behind it is cancelled before
+// it starts, and the apply ends cancelled rather than completed.
+func TestLocalClient_PendingCancelOutrunByTheRunningStepStillStopsTheQueuedStep(t *testing.T) {
+	apply := &storage.Apply{
+		ID:              42,
+		ApplyIdentifier: "apply-postgres-cancel-step-finished",
+		Database:        "testdb",
+		DatabaseType:    storage.DatabaseTypePostgres,
+		State:           state.Apply.Running,
+	}
+	running := &storage.Task{ID: 7, ApplyID: apply.ID, TaskIdentifier: "task-add-constraint", State: state.Task.Running}
+	queued := &storage.Task{ID: 8, ApplyID: apply.ID, TaskIdentifier: "task-validate-constraint", State: state.Task.Pending}
+	controlRequests := &testControlRequestStore{requests: []*storage.ApplyControlRequest{{
+		ApplyID:     apply.ID,
+		Operation:   storage.ControlOperationCancel,
+		Status:      storage.ControlRequestPending,
+		RequestedBy: "operator",
+	}}}
+	eng := &controlCaptureEngine{cancelErr: engine.NewAlreadyCompletedError("the schema change already completed")}
+	client := newPostgresControlTestClientWithEngine(apply, []*storage.Task{running, queued}, controlRequests, eng)
+
+	standDown, err := client.processPendingCancelControlRequest(t.Context(), apply)
+
+	require.NoError(t, err)
+	assert.True(t, standDown, "the cancel takes effect on the queued step")
+	assert.Equal(t, state.Task.Completed, running.State, "the step that finished on the engine keeps its outcome")
+	assert.Equal(t, state.Task.Cancelled, queued.State, "the queued step never ran its SQL, so it is cancelled, not completed")
+	assert.Equal(t, state.Apply.Cancelled, apply.State)
+	resolved, err := controlRequests.GetByOperation(t.Context(), apply.ID, storage.ControlOperationCancel)
+	require.NoError(t, err)
+	require.NotNil(t, resolved)
+	assert.Equal(t, storage.ControlRequestCompleted, resolved.Status)
+}
+
+// A PostgreSQL apply runs as two operations, each driven under its own
+// operation's lease. An operator cancels while this operation's last step runs
+// a statement that cannot be interrupted, and the sibling operation still has a
+// step queued. The cancel is shared by both operations, so this drive leaves it
+// pending: the sibling's drive cancels its queued step, and the apply-state
+// projection settles the request once both outcomes are known.
+func TestLocalClient_OperationDriveLeavesASharedCancelPendingForItsSiblings(t *testing.T) {
+	ownOperation, siblingOperation := int64(99), int64(100)
+	apply := &storage.Apply{
+		ID:              42,
+		ApplyIdentifier: "apply-postgres-cancel-shared",
+		Database:        "testdb",
+		DatabaseType:    storage.DatabaseTypePostgres,
+		State:           state.Apply.Running,
+	}
+	running := &storage.Task{ID: 7, ApplyID: apply.ID, ApplyOperationID: &ownOperation, TaskIdentifier: "task-add-constraint", State: state.Task.Running}
+	siblingQueued := &storage.Task{ID: 8, ApplyID: apply.ID, ApplyOperationID: &siblingOperation, TaskIdentifier: "task-create-index", State: state.Task.Pending}
+	controlRequests := &testControlRequestStore{requests: []*storage.ApplyControlRequest{{
+		ApplyID:     apply.ID,
+		Operation:   storage.ControlOperationCancel,
+		Status:      storage.ControlRequestPending,
+		RequestedBy: "operator",
+	}}}
+	eng := &controlCaptureEngine{cancelErr: engine.NewRunningStepDeclineError("a running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own")}
+	client := newPostgresControlTestClientWithEngine(apply, []*storage.Task{running, siblingQueued}, controlRequests, eng)
+	ctx := storage.WithOperationLease(t.Context(), storage.OperationLease{
+		ApplyID:     apply.ID,
+		OperationID: ownOperation,
+		Owner:       "host/1/driver-0",
+		Token:       "operation-token",
+	})
+
+	standDown, err := client.processPendingCancelControlRequest(ctx, apply)
+
+	require.NoError(t, err)
+	assert.False(t, standDown, "the running step finishes on its own, so the drive keeps polling it")
+	pending, err := controlRequests.GetPending(t.Context(), apply.ID, storage.ControlOperationCancel)
+	require.NoError(t, err)
+	require.NotNil(t, pending, "the shared cancel stays pending for the sibling operation")
+	assert.Equal(t, state.Task.Running, running.State)
+	assert.Equal(t, state.Task.Pending, siblingQueued.State)
+	assert.Equal(t, state.Apply.Running, apply.State)
+}
+
 // revertWindowRefusalFixture stages a schema change whose stored task has cut
 // over and is holding its revert window, with one pending request for the given
 // operation. The apply row still reads running: the drive learns the phase from
@@ -2385,7 +2467,7 @@ func TestLocalClient_ACancelTheEngineOutranIsSettledBeforeTheTerminalSummary(t *
 	reader := newTernMetricsReader(t)
 
 	rejection := engine.NewAlreadyCompletedError("schema change already completed on the engine")
-	_, err := client.settleControlForCompletedEngineChange(t.Context(), "cancel", nil, apply.ID, apply, "operator", rejection)
+	_, _, err := client.settleControlForCompletedEngineChange(t.Context(), "cancel", nil, apply.ID, apply, "operator", rejection)
 	require.NoError(t, err)
 
 	require.True(t, observer.notified, "settling a completed schema change posts the terminal summary")
