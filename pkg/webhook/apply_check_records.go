@@ -142,7 +142,7 @@ func (h *Handler) storeNarrowedApplyCheck(ctx context.Context, client *ghclient.
 		block:    narrowedApplyBlock,
 		preserve: narrowedApplyKeptBlockingReasons(),
 	}
-	headSHA, _, err := h.upsertPlanCheckRecord(ctx, client, repo, pr, schema, &apitypes.PlanResponse{}, environment, blocked, "")
+	headSHA, _, _, err := h.upsertPlanCheckRecord(ctx, client, repo, pr, schema, &apitypes.PlanResponse{}, environment, blocked, "")
 	if err != nil {
 		return headSHA, fmt.Errorf("block check for apply narrowed to %s: %w", planResp.NarrowedTo, err)
 	}

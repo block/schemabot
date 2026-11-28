@@ -227,9 +227,8 @@ func (h *Handler) terminateStuckMergeGateRequests(ctx context.Context) {
 	if terminated == 0 {
 		return
 	}
-	h.logger.Error("merge gate requests terminated after exceeding their attempt cap; sibling PR stored checks for their targets may remain stale until those PRs re-plan",
+	h.logger.Error("merge gate requests terminated after exceeding their attempt cap; sibling PR stored checks for their targets may remain stale until those PRs re-plan. The terminated rows in merge_gate_requests name each target",
 		"terminated", terminated)
-	metrics.RecordMergeGateTerminatedStuck(ctx, terminated)
 }
 
 // drainMergeGateRequests claims and drives requests until none remain
@@ -298,7 +297,7 @@ func (h *Handler) driveClaimedMergeGate(ctx context.Context, store storage.Merge
 
 	runCtx, cancelRun := context.WithCancel(ctx)
 	stopHeartbeat := h.startMergeGateHeartbeat(runCtx, req, cancelRun)
-	fanErr := h.safeFanOutMergeGate(runCtx, req)
+	fanErr := h.safeFanOutMergeGate(runCtx, req, req.Attempts >= maxMergeGateAttempts)
 	heartbeatErr := stopHeartbeat()
 	cancelRun()
 
@@ -404,7 +403,7 @@ func (h *Handler) driveClaimedMergeGate(ctx context.Context, store storage.Merge
 // panic would otherwise crash-loop every replica on the same poison request. A
 // recovered panic is a retryable failure, so the attempt cap makes a
 // deterministic panic terminal instead.
-func (h *Handler) safeFanOutMergeGate(ctx context.Context, req *storage.MergeGateRequest) (err error) {
+func (h *Handler) safeFanOutMergeGate(ctx context.Context, req *storage.MergeGateRequest, finalAttempt bool) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			h.logger.Error("merge gate driver recovered from panic during fan-out",
@@ -414,7 +413,7 @@ func (h *Handler) safeFanOutMergeGate(ctx context.Context, req *storage.MergeGat
 			err = fmt.Errorf("panic during merge gate fan-out for apply %s: %v", req.ApplyIdentifier, r)
 		}
 	}()
-	return h.fanOutMergeGate(ctx, req)
+	return h.fanOutMergeGate(ctx, req, finalAttempt)
 }
 
 // listTargetChecks reads every stored check row for the request's target,
@@ -442,7 +441,12 @@ func (h *Handler) listTargetChecks(ctx context.Context, req *storage.MergeGateRe
 // error means at least one PR was neither refreshed nor safely failed closed,
 // so the request must be retried; re-planning already-refreshed PRs on that
 // retry is safe.
-func (h *Handler) fanOutMergeGate(ctx context.Context, req *storage.MergeGateRequest) error {
+//
+// On the final attempt there is no retry left to re-plan a PR that errored, so
+// each such PR's stored check state is failed closed instead, with a storage
+// write that needs no GitHub call. Every sibling then either re-plans or fails
+// closed, however long GitHub stays unavailable (MG-1).
+func (h *Handler) fanOutMergeGate(ctx context.Context, req *storage.MergeGateRequest, finalAttempt bool) error {
 	// Aggregate rows never match: their database type and name are the
 	// aggregate sentinel, not a real target.
 	checks, err := h.listTargetChecks(ctx, req)
@@ -483,7 +487,11 @@ func (h *Handler) fanOutMergeGate(ctx context.Context, req *storage.MergeGateReq
 		wg.Go(func() {
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			if err := h.safeRefreshPRPlanForTarget(ctx, req, check); err != nil {
+			err := h.safeRefreshPRPlanForTarget(ctx, req, check)
+			if err != nil && finalAttempt && ctx.Err() == nil {
+				err = h.failClosedAfterRetriesExhausted(ctx, req, check, err)
+			}
+			if err != nil {
 				mu.Lock()
 				errs = append(errs, err)
 				mu.Unlock()
@@ -531,7 +539,7 @@ func (h *Handler) refreshPRPlanForTarget(ctx context.Context, req *storage.Merge
 			"environment", req.Environment, "database_type", req.DatabaseType,
 			"database", req.DatabaseName, "check_apply_id", check.ApplyID,
 			"check_head_sha", check.HeadSHA)
-		metrics.RecordMergeGatePROutcome(ctx, repo, req.DatabaseName, req.Environment, mergeGateOutcomeSkippedInFlight)
+		metrics.RecordMergeGatePROutcome(ctx, req.DatabaseName, req.Environment, mergeGateOutcomeSkippedInFlight)
 		return nil
 	}
 
@@ -561,7 +569,7 @@ func (h *Handler) refreshPRPlanForTarget(ctx context.Context, req *storage.Merge
 			"apply_id", req.ApplyIdentifier, "repo", repo, "pr", pr,
 			"environment", req.Environment, "database_type", req.DatabaseType,
 			"database", req.DatabaseName, "merged", prInfo.Merged)
-		metrics.RecordMergeGatePROutcome(ctx, repo, req.DatabaseName, req.Environment, mergeGateOutcomeSkippedPRClosed)
+		metrics.RecordMergeGatePROutcome(ctx, req.DatabaseName, req.Environment, mergeGateOutcomeSkippedPRClosed)
 		return nil
 	}
 
@@ -574,7 +582,7 @@ func (h *Handler) refreshPRPlanForTarget(ctx context.Context, req *storage.Merge
 				"apply_id", req.ApplyIdentifier, "repo", repo, "pr", pr,
 				"environment", req.Environment, "database_type", req.DatabaseType,
 				"database", req.DatabaseName, "reason", err)
-			metrics.RecordMergeGatePROutcome(ctx, repo, req.DatabaseName, req.Environment, mergeGateOutcomeSkippedNotManaged)
+			metrics.RecordMergeGatePROutcome(ctx, req.DatabaseName, req.Environment, mergeGateOutcomeSkippedNotManaged)
 			return nil
 		}
 		if ghclient.IsUnavailableError(err) {
@@ -593,7 +601,7 @@ func (h *Handler) refreshPRPlanForTarget(ctx context.Context, req *storage.Merge
 				"apply_id", req.ApplyIdentifier, "repo", repo, "pr", pr,
 				"environment", req.Environment, "database_type", req.DatabaseType,
 				"database", req.DatabaseName, "reason", err)
-			metrics.RecordMergeGatePROutcome(ctx, repo, req.DatabaseName, req.Environment, mergeGateOutcomeSkippedNotManaged)
+			metrics.RecordMergeGatePROutcome(ctx, req.DatabaseName, req.Environment, mergeGateOutcomeSkippedNotManaged)
 			return nil
 		}
 		return h.blockCheckForFailedRefresh(prCtx, client, req, check,
@@ -636,7 +644,7 @@ func (h *Handler) refreshPRPlanForTarget(ctx context.Context, req *storage.Merge
 			fmt.Errorf("admit re-planned rollout: %w", drift.admissionErr))
 	}
 
-	sha, _, err := h.upsertPlanCheckRecord(prCtx, client, repo, pr, schemaResult, planResp, req.Environment, drift, mergeGateNote(req))
+	sha, _, write, err := h.upsertPlanCheckRecord(prCtx, client, repo, pr, schemaResult, planResp, req.Environment, drift, mergeGateNote(req))
 	if err != nil {
 		if errors.Is(err, errPlanCheckHeadStale) {
 			// A racing synchronize replaced the PR head mid-refresh; its own
@@ -645,11 +653,37 @@ func (h *Handler) refreshPRPlanForTarget(ctx context.Context, req *storage.Merge
 				"apply_id", req.ApplyIdentifier, "repo", repo, "pr", pr,
 				"environment", req.Environment, "database_type", req.DatabaseType,
 				"database", req.DatabaseName, "planned_head_sha", schemaResult.HeadSHA)
-			metrics.RecordMergeGatePROutcome(ctx, repo, req.DatabaseName, req.Environment, mergeGateOutcomeSkippedSuperseded)
+			metrics.RecordMergeGatePROutcome(ctx, req.DatabaseName, req.Environment, mergeGateOutcomeSkippedSuperseded)
+			return nil
+		}
+		if errors.Is(err, errPRClosed) {
+			h.logger.Info("merge gate skipping PR that closed while it was re-planned; its stored checks no longer gate a merge",
+				"apply_id", req.ApplyIdentifier, "repo", repo, "pr", pr,
+				"environment", req.Environment, "database_type", req.DatabaseType,
+				"database", req.DatabaseName, "planned_head_sha", schemaResult.HeadSHA)
+			metrics.RecordMergeGatePROutcome(ctx, req.DatabaseName, req.Environment, mergeGateOutcomeSkippedPRClosed)
 			return nil
 		}
 		return h.blockCheckForFailedRefresh(prCtx, client, req, check,
 			fmt.Errorf("store refreshed plan check record: %w", err))
+	}
+	switch write {
+	case planCheckRefusedApplyOwned:
+		// An apply claimed the row after the fan-out read it. The apply stays
+		// authoritative for its stored check state (MG-5).
+		h.logger.Info("merge gate re-plan not stored: an apply started on the PR after the fan-out read its stored check state, and that apply stays authoritative",
+			"apply_id", req.ApplyIdentifier, "repo", repo, "pr", pr,
+			"environment", req.Environment, "database_type", req.DatabaseType,
+			"database", req.DatabaseName, "planned_head_sha", schemaResult.HeadSHA)
+		metrics.RecordMergeGatePROutcome(ctx, req.DatabaseName, req.Environment, mergeGateOutcomeSkippedInFlight)
+		return nil
+	case planCheckTargetMissing:
+		h.logger.Info("merge gate re-plan not stored: the PR closed and its stored check state was deleted while it was re-planned",
+			"apply_id", req.ApplyIdentifier, "repo", repo, "pr", pr,
+			"environment", req.Environment, "database_type", req.DatabaseType,
+			"database", req.DatabaseName, "planned_head_sha", schemaResult.HeadSHA)
+		metrics.RecordMergeGatePROutcome(ctx, req.DatabaseName, req.Environment, mergeGateOutcomeSkippedPRClosed)
+		return nil
 	}
 	h.updateAggregateCheck(prCtx, client, repo, pr, sha)
 
@@ -658,18 +692,61 @@ func (h *Handler) refreshPRPlanForTarget(ctx context.Context, req *storage.Merge
 		"environment", req.Environment, "database_type", req.DatabaseType,
 		"database", req.DatabaseName, "requested_by", req.RequestedBy,
 		"has_changes", planResp.HasChanges())
-	metrics.RecordMergeGatePROutcome(ctx, repo, req.DatabaseName, req.Environment, mergeGateOutcomeRefreshed)
+	metrics.RecordMergeGatePROutcome(ctx, req.DatabaseName, req.Environment, mergeGateOutcomeRefreshed)
 	return nil
 }
 
 // blockCheckForFailedRefresh fails a sibling PR's stored check state closed
-// after its refresh re-plan failed: the plan on record was computed against a
-// schema that no longer exists, so it must not keep passing. The raw cause is
-// logged server-side with full identifiers; the stored check carries only the
-// fixed sanitized block message. Returns nil once the block is durable (or a
-// racing write superseded it) and an error when the flip itself failed, so the
-// request is retried.
+// after its refresh re-plan failed, then updates the PR's aggregate Check Run.
+// Returns nil once the block is durable (or a racing write superseded it) and
+// an error when the flip itself failed, so the request is retried.
 func (h *Handler) blockCheckForFailedRefresh(ctx context.Context, client *ghclient.InstallationClient, req *storage.MergeGateRequest, check *storage.Check, cause error) error {
+	flipped, err := h.failStoredCheckClosed(ctx, req, check, cause)
+	if err != nil {
+		return err
+	}
+	if !flipped {
+		return nil
+	}
+	h.updateAggregateCheck(ctx, client, check.Repository, check.PullRequest, check.HeadSHA)
+	return nil
+}
+
+// failClosedAfterRetriesExhausted fails a sibling PR's stored check state
+// closed when its re-plan errored on the request's final attempt. The flip is
+// a storage write, so it lands even while GitHub is unavailable. The Check Run
+// update after it needs GitHub; when that fails, the stored check state still
+// blocks, and the error keeps the request's outcome honest.
+func (h *Handler) failClosedAfterRetriesExhausted(ctx context.Context, req *storage.MergeGateRequest, check *storage.Check, cause error) error {
+	flipped, err := h.failStoredCheckClosed(ctx, req, check, fmt.Errorf("retry budget exhausted: %w", cause))
+	if err != nil {
+		return errors.Join(cause, err)
+	}
+	if !flipped {
+		return nil
+	}
+	installationID, err := h.resolveRepoWebhookInstallation(ctx, check.Repository)
+	if err != nil {
+		return fmt.Errorf("stored check state for %s#%d failed closed, but its Check Run was not updated: %w",
+			check.Repository, check.PullRequest, err)
+	}
+	prCtx, cancel, client, err := h.commandBootstrap(ctx, check.Repository, installationID)
+	defer cancel()
+	if err != nil {
+		return fmt.Errorf("stored check state for %s#%d failed closed, but its Check Run was not updated: %w",
+			check.Repository, check.PullRequest, err)
+	}
+	h.updateAggregateCheck(prCtx, client, check.Repository, check.PullRequest, check.HeadSHA)
+	return nil
+}
+
+// failStoredCheckClosed flips a sibling PR's stored check state to blocking:
+// the plan on record was computed against a schema that no longer exists, so
+// it must not keep passing. The raw cause is logged server-side with full
+// identifiers; the stored check carries only the fixed sanitized block
+// message. It reports whether the flip landed; false means a racing write
+// superseded it.
+func (h *Handler) failStoredCheckClosed(ctx context.Context, req *storage.MergeGateRequest, check *storage.Check, cause error) (bool, error) {
 	h.logger.Error("merge gate re-plan failed; failing the stored check closed",
 		"repo", check.Repository, "pr", check.PullRequest, "check_head_sha", check.HeadSHA,
 		"environment", req.Environment, "database_type", req.DatabaseType,
@@ -687,7 +764,7 @@ func (h *Handler) blockCheckForFailedRefresh(ctx context.Context, client *ghclie
 		req.DatabaseName, req.Environment, req.ApplyIdentifier))
 	flipped, err := h.service.Storage().Checks().MarkBlockedForFailedRefresh(ctx, &blocked)
 	if err != nil {
-		return fmt.Errorf("fail stored check closed for %s#%d (target %s/%s in %s, apply %s) after re-plan failure: %w",
+		return false, fmt.Errorf("fail stored check closed for %s#%d (target %s/%s in %s, apply %s) after re-plan failure: %w",
 			check.Repository, check.PullRequest, req.DatabaseType, req.DatabaseName,
 			req.Environment, req.ApplyIdentifier, err)
 	}
@@ -699,12 +776,11 @@ func (h *Handler) blockCheckForFailedRefresh(ctx context.Context, client *ghclie
 			"apply_id", req.ApplyIdentifier, "repo", check.Repository, "pr", check.PullRequest,
 			"environment", req.Environment, "database_type", req.DatabaseType,
 			"database", req.DatabaseName, "check_head_sha", check.HeadSHA)
-		metrics.RecordMergeGatePROutcome(ctx, check.Repository, req.DatabaseName, req.Environment, mergeGateOutcomeSkippedSuperseded)
-		return nil
+		metrics.RecordMergeGatePROutcome(ctx, req.DatabaseName, req.Environment, mergeGateOutcomeSkippedSuperseded)
+		return false, nil
 	}
-	h.updateAggregateCheck(ctx, client, check.Repository, check.PullRequest, check.HeadSHA)
-	metrics.RecordMergeGatePROutcome(ctx, check.Repository, req.DatabaseName, req.Environment, mergeGateOutcomeBlockedReplan)
-	return nil
+	metrics.RecordMergeGatePROutcome(ctx, req.DatabaseName, req.Environment, mergeGateOutcomeBlockedReplan)
+	return true, nil
 }
 
 // startMergeGateHeartbeat extends the request lease on a fixed cadence

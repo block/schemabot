@@ -50,7 +50,7 @@ func TestPlanCheckRecordRefusesClosedPR(t *testing.T) {
 	h, client := newClosedPRTestHandler(t, "closed", false)
 	schema := &ghclient.SchemaRequestResult{Database: "orders", Type: "mysql", HeadSHA: "abc123"}
 
-	_, check, err := h.upsertPlanCheckRecord(t.Context(), client, "octocat/hello-world", 1, schema, &apitypes.PlanResponse{}, "staging", reviewDriftOutcome{}, "")
+	_, check, _, err := h.upsertPlanCheckRecord(t.Context(), client, "octocat/hello-world", 1, schema, &apitypes.PlanResponse{}, "staging", reviewDriftOutcome{}, "")
 
 	require.ErrorIs(t, err, errPRClosed)
 	assert.Nil(t, check)

@@ -1706,7 +1706,7 @@ func TestE2EManualPlanReplacesSettledFailedApplyOnlyWhenTargetMatches(t *testing
 			}},
 		}
 
-		_, check, err := h.upsertPlanCheckRecord(t.Context(), installClient, "octocat/hello-world", 1, schema, planResp, "staging", reviewDriftOutcome{}, "")
+		_, check, _, err := h.upsertPlanCheckRecord(t.Context(), installClient, "octocat/hello-world", 1, schema, planResp, "staging", reviewDriftOutcome{}, "")
 		require.NoError(t, err)
 		require.NotNil(t, check)
 
@@ -1724,7 +1724,7 @@ func TestE2EManualPlanReplacesSettledFailedApplyOnlyWhenTargetMatches(t *testing
 			Changes: []*apitypes.SchemaChangeResponse{{Namespace: dbName}},
 		}
 
-		_, check, err := h.upsertPlanCheckRecord(t.Context(), installClient, "octocat/hello-world", 1, schema, planResp, "staging", reviewDriftOutcome{}, "")
+		_, check, _, err := h.upsertPlanCheckRecord(t.Context(), installClient, "octocat/hello-world", 1, schema, planResp, "staging", reviewDriftOutcome{}, "")
 		require.NoError(t, err)
 		require.NotNil(t, check)
 
@@ -1754,7 +1754,7 @@ func TestE2EManualPlanReplacesSettledFailedApplyOnlyWhenTargetMatches(t *testing
 			Errors: []string{"lint failed for table payments"},
 		}
 
-		_, check, err := h.upsertPlanCheckRecord(t.Context(), installClient, "octocat/hello-world", 1, schema, planResp, "staging", reviewDriftOutcome{}, "")
+		_, check, _, err := h.upsertPlanCheckRecord(t.Context(), installClient, "octocat/hello-world", 1, schema, planResp, "staging", reviewDriftOutcome{}, "")
 		require.NoError(t, err)
 		require.NotNil(t, check)
 

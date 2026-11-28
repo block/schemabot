@@ -214,7 +214,7 @@ func TestNarrowedApplyBlocksCheckUntilWholeEnvironmentPlan(t *testing.T) {
 
 	// A plan of the whole environment that finds every target at the desired
 	// schema replaces the block with its own result.
-	_, replanned, err := h.upsertPlanCheckRecord(ctx, installClient, repo, pr, schema,
+	_, replanned, _, err := h.upsertPlanCheckRecord(ctx, installClient, repo, pr, schema,
 		&apitypes.PlanResponse{PlanID: "plan-whole-rollout"}, env, reviewDriftOutcome{state: driftClean}, "")
 	require.NoError(t, err)
 	require.NotNil(t, replanned)

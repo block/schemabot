@@ -4,11 +4,13 @@
 // when its head no longer manages the target, or when a newer head replaced
 // the one the re-plan ran on; each leaves the stored check state as it was and
 // completes the request. A sibling PR whose state cannot be read keeps the
-// request retryable instead of guessing.
+// request retryable instead of guessing, until the final attempt fails its
+// stored check state closed.
 
 package webhook
 
 import (
+	"database/sql"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -17,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/block/spirit/pkg/utils"
 	gh "github.com/google/go-github/v86/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -151,4 +154,53 @@ func TestE2EMergeGateRetriesWhenSiblingPRCannotBeRead(t *testing.T) {
 	require.NotNil(t, finished.RetryAfter, "a failure under the attempt cap is retryable")
 	assert.True(t, finished.RetryAfter.After(time.Now()))
 	assert.Contains(t, finished.LastError, "verify PR state for merge gate")
+}
+
+// When the sibling PR's state still cannot be read on the request's final
+// attempt, no retry is left to re-plan it. Its stored check state is failed
+// closed with a storage write, so a stale plan never keeps passing because
+// GitHub stayed unavailable for the whole retry budget, and the request
+// completes.
+func TestE2EMergeGateFinalAttemptFailsUnreadableSiblingClosed(t *testing.T) {
+	m := newMergeGateSkipHarness(t, "webhook_mergegate_final", "webhook_mergegate_final")
+	m.github.FailFirstPRRead.Store(true)
+	applyID := int64(91000105)
+	recordRefreshRequest(t, m.svc, &storage.MergeGateRequest{
+		ApplyID:         applyID,
+		ApplyIdentifier: fmt.Sprintf("apply_mergegate_final_%d", time.Now().UnixNano()),
+		Environment:     "staging",
+		DatabaseType:    "mysql",
+		DatabaseName:    m.dbName,
+		RequestedBy:     "cli:tester@host",
+	})
+	setMergeGateAttempts(t, applyID, maxMergeGateAttempts-1)
+
+	m.handler.drainMergeGateRequests(t.Context(), mergeGateTestLeaseOwner)
+
+	finished, err := m.svc.Storage().MergeGateRequests().GetByApplyID(t.Context(), applyID)
+	require.NoError(t, err)
+	require.NotNil(t, finished)
+	assert.Equal(t, storage.MergeGateCompleted, finished.State)
+	assert.Equal(t, maxMergeGateAttempts, finished.Attempts)
+	assert.Contains(t, m.logs.String(), "retry budget exhausted")
+
+	after, err := m.svc.Storage().Checks().Get(t.Context(), "octocat/hello-world", 1, "staging", "mysql", m.dbName)
+	require.NoError(t, err)
+	require.NotNil(t, after)
+	assert.Equal(t, m.seeded.HeadSHA, after.HeadSHA)
+	assert.Equal(t, checkConclusionActionRequired, after.Conclusion)
+	assert.Equal(t, schemaChangedReplanFailedBlock.blockingReason, after.BlockingReason)
+	assert.Contains(t, after.ChangeSummary, "re-plan failed")
+}
+
+// setMergeGateAttempts sets the attempts already spent on the request for an
+// apply, so a test can drive the request's final attempt.
+func setMergeGateAttempts(t *testing.T, applyID int64, attempts int) {
+	t.Helper()
+	db, err := sql.Open("block-mysql", e2eSchemabotDSN)
+	require.NoError(t, err)
+	defer utils.CloseAndLog(db)
+	require.NoError(t, db.PingContext(t.Context()))
+	_, err = db.ExecContext(t.Context(), "UPDATE merge_gate_requests SET attempts = ? WHERE apply_id = ?", attempts, applyID)
+	require.NoError(t, err)
 }
