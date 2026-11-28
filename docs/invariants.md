@@ -298,8 +298,9 @@ Tolerance stops at the wire, deliberately. The HTTP JSON API and the server conf
 fields they do not recognize, because there an unknown field is a caller's mistake or an
 operator's typo rather than a peer on a different release, and ignoring it would swallow intent.
 *Enforced:* the additive-only proto and storage-schema rules, checked before a tag
-([release.md](release.md)); strict decoding of every HTTP API request body through
-`decodeStrictJSONBody` (`pkg/api/health_handlers.go`), which
+([release.md](release.md)); strict decoding of the request body of every route `ConfigureRoutes` registers through
+`decodeStrictJSONBody` (`pkg/api/health_handlers.go`), whose strictness
+`TestDecodeStrictJSONBodyRefusesWhatItCannotActOnExactly` pins and which
 `TestEveryRequestBodyIsDecodedStrictly` holds every handler in `pkg/api` to; and on config load
 (`pkg/api/config.go`).
 

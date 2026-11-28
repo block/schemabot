@@ -1,9 +1,13 @@
 package api
 
 import (
+	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -11,6 +15,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -41,6 +46,12 @@ var requestBodyReaders = []string{
 // so a different variable that shares a request's name is also checked,
 // which is the safe direction. Two uses of the body are not reads: comparing
 // it with nil, and wrapping it in place with http.MaxBytesReader.
+//
+// The scan is lexical and stops at this package. It does not see a request
+// held in a struct field, a slice, a value a call other than WithContext or
+// Clone returns, or a type alias of http.Request, nor a body read by another
+// package this one passes the request to. A handler written that way, or a
+// route mounted outside ConfigureRoutes, is not covered here.
 func TestEveryRequestBodyIsDecodedStrictly(t *testing.T) {
 	fset := token.NewFileSet()
 	foundDecoder := false
@@ -70,10 +81,59 @@ func TestEveryRequestBodyIsDecodedStrictly(t *testing.T) {
 	}
 
 	require.True(t, foundDecoder, "%s no longer exists; update this test", strictBodyDecoder)
-	for _, at := range lenient {
-		t.Errorf("%s reads a request body outside %s; decode it with %s so an unknown field or data after the JSON value answers 400",
-			at, strictBodyDecoder, strictBodyDecoder)
+	assert.Empty(t, lenient,
+		"these read a request body outside %s; decode it with %s so an unknown field or data after the JSON value answers 400",
+		strictBodyDecoder, strictBodyDecoder)
+}
+
+// The guard above proves every handler goes through decodeStrictJSONBody;
+// this proves the decoder is strict. It refuses a field the destination does
+// not declare and any data after the one JSON value, accepts trailing white
+// space, and keeps an empty body and a body over its limit as their own
+// errors so the handler answers each correctly.
+func TestDecodeStrictJSONBodyRefusesWhatItCannotActOnExactly(t *testing.T) {
+	type body struct {
+		Name string `json:"name"`
 	}
+	decode := func(t *testing.T, raw string) (body, error) {
+		t.Helper()
+		var dest body
+		err := decodeStrictJSONBody(httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(raw)), &dest)
+		return dest, err
+	}
+
+	t.Run("one JSON value followed by white space is accepted", func(t *testing.T) {
+		got, err := decode(t, "{\"name\":\"a\"} \n\t")
+		require.NoError(t, err)
+		assert.Equal(t, "a", got.Name)
+	})
+	t.Run("a field the destination does not declare is refused", func(t *testing.T) {
+		_, err := decode(t, `{"name":"a","surprise":true}`)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `unknown field "surprise"`)
+	})
+	t.Run("a second JSON value is refused as trailing data", func(t *testing.T) {
+		_, err := decode(t, `{"name":"a"}{"name":"b"}`)
+		assert.ErrorIs(t, err, errRequestBodyHasTrailingData)
+	})
+	t.Run("text that is not JSON after the value is refused as trailing data", func(t *testing.T) {
+		_, err := decode(t, `{"name":"a"} x`)
+		assert.ErrorIs(t, err, errRequestBodyHasTrailingData)
+	})
+	t.Run("an empty body is io.EOF", func(t *testing.T) {
+		_, err := decode(t, "")
+		assert.ErrorIs(t, err, io.EOF)
+	})
+	t.Run("a body cut off by its limit after the value keeps the limit error", func(t *testing.T) {
+		// The value fits, but reading on to look for trailing data meets the
+		// limit, which must still answer 413 rather than 400.
+		value := `{"name":"a"}`
+		r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(value+strings.Repeat(" ", 64)))
+		r.Body = http.MaxBytesReader(httptest.NewRecorder(), r.Body, int64(len(value)+1))
+		var dest body
+		_, limited := errors.AsType[*http.MaxBytesError](decodeStrictJSONBody(r, &dest))
+		assert.True(t, limited, "a body over its limit must keep *http.MaxBytesError")
+	})
 }
 
 // parseAPISourceFiles parses this package's non-test source.
