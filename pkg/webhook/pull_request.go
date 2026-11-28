@@ -1902,6 +1902,13 @@ func (h *Handler) markStalePlanOnlyCheckStateSuccessful(ctx context.Context, rep
 	check.ApplyID = 0
 	check.BlockingReason = ""
 	check.ErrorMessage = ""
+	// The current head no longer touches this database, so nothing the earlier
+	// head's plan said about it still applies: the aggregate row shows no
+	// change summary and no rollout progress.
+	check.ChangeSummary = ""
+	check.RolloutTargets = 0
+	check.RolloutTargetsWithWork = 0
+	check.PlanRefused = false
 
 	// The success write is guarded against in-flight apply-owned rows: an apply
 	// that started after this cleanup read the row must keep blocking the PR.
