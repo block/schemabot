@@ -1025,6 +1025,8 @@ func TestEnginePlanPrivilegeRefusal(t *testing.T) {
 	dsn, db := testutil.StartPostgres(t, "plan_privilege_test")
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY);
+		CREATE ROLE app_owner;
+		ALTER TABLE public.users OWNER TO app_owner;
 		CREATE ROLE plan_limited LOGIN PASSWORD 'plan_limited';
 		GRANT CONNECT, CREATE ON DATABASE plan_privilege_test TO plan_limited;
 		GRANT USAGE ON SCHEMA public TO plan_limited`)
@@ -1051,10 +1053,8 @@ func TestEnginePlanPrivilegeRefusal(t *testing.T) {
 	assert.Equal(t, engine.ExecutionModeBlocked, change.ExecutionMode)
 	assert.Contains(t, change.ModeReason, "in-place changes that need ownership",
 		"the reason must name the tier whose access is missing")
-	assert.Contains(t, change.ModeReason, "provision with: GRANT",
-		"the reason must carry the exact provisioning statement")
-	assert.Contains(t, change.ModeReason, `TO "plan_limited"`,
-		"the provisioning statement must grant the access to the engine role")
+	assert.Contains(t, change.ModeReason, `provision with: GRANT "app_owner" TO "plan_limited"`,
+		"the reason must carry the exact provisioning statement, granting the owner's access to the engine role")
 	causes := engine.BlockedCauses(change.ModeReason)
 	require.Len(t, causes, 2, "the privilege gap and the size ceiling are independent causes")
 	assert.Contains(t, causes[0], "in-place changes that need ownership", "the privilege cause comes first")
@@ -1851,6 +1851,8 @@ func TestEngineApplyPrivilegeRefusal(t *testing.T) {
 	dsn, db := testutil.StartPostgres(t, "privilege_test")
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY);
+		CREATE ROLE app_owner;
+		ALTER TABLE public.users OWNER TO app_owner;
 		CREATE ROLE limited LOGIN PASSWORD 'limited';
 		GRANT CONNECT ON DATABASE privilege_test TO limited;
 		GRANT USAGE ON SCHEMA public TO limited`)
@@ -1866,7 +1868,7 @@ func TestEngineApplyPrivilegeRefusal(t *testing.T) {
 	assert.Equal(t, engine.StateFailed, progress.State)
 	assert.Equal(t, "refused", progress.Metadata["phase"])
 	assert.False(t, progress.Retryable, "a refusal is permanent; the drive must not offer a retry")
-	assert.Contains(t, progress.ErrorMessage, "GRANT")
+	assert.Contains(t, progress.ErrorMessage, `provision with: GRANT "app_owner" TO "limited"`)
 }
 
 // TestEngineApplyTableNotFoundRefusal proves a change targeting a table that

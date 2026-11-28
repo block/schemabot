@@ -16,7 +16,7 @@ const (
 	// still queued behind a stopped schema change, so it stays stopped.
 	controlOutcomeStartWithdrawn = "start_withdrawn"
 	// controlOutcomeNoChange means the apply is already where the command
-	// would put it, so nothing was sent.
+	// would put it, so nothing was recorded.
 	controlOutcomeNoChange = "no_change"
 )
 
@@ -40,8 +40,9 @@ const (
 
 // controlAck is the one document a control command prints with --json, so a
 // script or agent reads what the command did rather than a sentence written
-// for a person. A refusal prints nothing to stdout: the reason goes to stderr
-// and the command exits non-zero, as it does without --json.
+// for a person. A refusal prints no acknowledgement: main writes the refusal
+// to stdout as the JSON error, with the server's code, and the command exits
+// non-zero.
 type controlAck struct {
 	Operation   string `json:"operation"`
 	ApplyID     string `json:"apply_id"`

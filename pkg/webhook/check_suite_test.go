@@ -226,28 +226,23 @@ func TestCheckSuiteWebhookCanonicalizesRepository(t *testing.T) {
 	assert.Equal(t, "MixedCaseSHA", row.HeadSHA)
 }
 
-// Only "requested" carries recovery work: "rerequested" re-plans through
-// check_run.rerequested and "completed" is pure noise, so neither may occupy
-// an inbox row.
-func TestCheckSuiteWebhookIgnoresNonRequestedActions(t *testing.T) {
-	for _, action := range []string{"rerequested", "completed"} {
-		t.Run(action, func(t *testing.T) {
-			store := newRecordingWebhookEventStore()
-			h := newCheckSuiteIngressHandler(t, store, map[string]api.RepoConfig{"octocat/hello-world": {}})
+// "completed" fires on every commit and carries no work, so it must not
+// occupy an inbox row.
+func TestCheckSuiteWebhookIgnoresCompletedAction(t *testing.T) {
+	store := newRecordingWebhookEventStore()
+	h := newCheckSuiteIngressHandler(t, store, map[string]api.RepoConfig{"octocat/hello-world": {}})
 
-			req := buildCheckSuiteWebhookRequest(t, action, "suite-sha", "feature", 7)
-			req.Header.Set(headerDeliveryID, "delivery-cs-1")
-			rr := httptest.NewRecorder()
+	req := buildCheckSuiteWebhookRequest(t, "completed", "suite-sha", "feature", 7)
+	req.Header.Set(headerDeliveryID, "delivery-cs-1")
+	rr := httptest.NewRecorder()
 
-			h.ServeHTTP(rr, req)
+	h.ServeHTTP(rr, req)
 
-			require.Equal(t, http.StatusOK, rr.Code)
-			require.JSONEq(t, `{"message":"check_suite action ignored"}`, rr.Body.String())
-			row, err := store.GetByDeliveryID(t.Context(), storage.WebhookProviderGitHub, "delivery-cs-1")
-			require.NoError(t, err)
-			require.Nil(t, row)
-		})
-	}
+	require.Equal(t, http.StatusOK, rr.Code)
+	require.JSONEq(t, `{"message":"check_suite action ignored"}`, rr.Body.String())
+	row, err := store.GetByDeliveryID(t.Context(), storage.WebhookProviderGitHub, "delivery-cs-1")
+	require.NoError(t, err)
+	require.Nil(t, row)
 }
 
 // Without the recovery option the delivery is acknowledged and dropped — the

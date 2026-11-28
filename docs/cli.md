@@ -1648,9 +1648,11 @@ $ schemabot cutover apply-example-73 -e staging --json
 | `requested` | SchemaBot recorded the request |
 | `already_requested` | An earlier request for the same operation is pending or under way |
 | `start_withdrawn` | `stop` withdrew a start still queued behind a stopped change, which stays stopped |
-| `no_change` | The apply is already where the command would put it, so nothing was sent |
+| `no_change` | The apply is already where the command would put it, so nothing was recorded |
 
 `state` is the apply's state when the command read it, before the request.
+A server older than the CLI does not report an earlier pending request, so a
+`cutover` that joins one reports `requested`.
 A refused command prints no acknowledgement. It writes the refusal to stdout
 as the JSON error shown above and exits non-zero.
 
