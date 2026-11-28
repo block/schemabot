@@ -2679,3 +2679,37 @@ func RecordPendingDropsCleanupError(ctx context.Context, database, environment, 
 		attribute.String("reason", reason),
 	)
 }
+
+// Merge gate recording sources for RecordMergeGateRecorded.
+const (
+	// MergeGateSourceDriveTail marks a request recorded inline by the
+	// operator drive tail that settled the apply.
+	MergeGateSourceDriveTail = "drive_tail"
+	// MergeGateSourceSweep marks a request recorded by a consumer's sweep
+	// over recently completed applies that have no request.
+	MergeGateSourceSweep = "sweep"
+)
+
+// RecordMergeGateRecorded counts durable merge gate requests recorded
+// when an apply settles to terminal success. A sustained "sweep" rate means
+// drive tails are failing to record — check the operator logs for the
+// recording error.
+func RecordMergeGateRecorded(ctx context.Context, database, environment, source string) {
+	addCounter(ctx, "schemabot.merge_gate.requests_recorded_total",
+		"Total durable merge gate requests recorded for applies that settled to terminal success", "{request}",
+		attribute.String("database", database),
+		EnvironmentAttribute(environment),
+		attribute.String("source", source),
+	)
+}
+
+// RecordMergeGateRecordFailure counts failures to record a durable merge
+// gate request for a completed apply. Any rate means sibling PR checks are
+// going stale — check the operator logs for the storage error.
+func RecordMergeGateRecordFailure(ctx context.Context, database, environment string) {
+	addCounter(ctx, "schemabot.merge_gate.record_failures_total",
+		"Total failures to record a durable merge gate request for a completed apply", "{failure}",
+		attribute.String("database", database),
+		EnvironmentAttribute(environment),
+	)
+}
