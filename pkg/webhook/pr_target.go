@@ -16,6 +16,11 @@ import (
 
 var errPRTargetExcluded = errors.New("pull request target is excluded from SchemaBot")
 
+// errPRClosed refuses a plan's stored check state write on a closed PR. Close
+// cleanup removes a closed PR's stored check state and does not run again, so
+// a row written afterwards would be orphaned.
+var errPRClosed = errors.New("pull request is closed")
+
 func (h *Handler) evaluatePRTarget(ctx context.Context, client *ghclient.InstallationClient, repo string, info *ghclient.PullRequestInfo) (ghclient.PRTargetEligibility, error) {
 	if !h.skipsUnrequiredBranches() {
 		return servedPRTarget(), nil
@@ -186,6 +191,63 @@ func (h *Handler) recoveryDeliveryGUID(ctx context.Context, repo string, pr int,
 
 func samePRTargetContext(a, b *ghclient.PullRequestInfo) bool {
 	return a.BaseRef == b.BaseRef && a.DefaultBranch == b.DefaultBranch && a.NativeStack == b.NativeStack && a.StackBaseRef == b.StackBaseRef
+}
+
+// closedSinceSnapshot reports whether a PR that was open when the work
+// started is closed now. Close cleanup removes a closed PR's stored check
+// state, so a publication from work that started before the close would
+// recreate it. Work that started on an already closed PR is not affected.
+func closedSinceSnapshot(snapshot, live *ghclient.PullRequestInfo) bool {
+	return !snapshot.IsClosed() && live.IsClosed()
+}
+
+// discardsPublicationOnClose reports whether a publication must be dropped
+// because the PR is closed. An apply's outcome is never dropped: it reports
+// what the apply did to the database, and a merge landing while it publishes
+// must not leave the Check Run showing an older result (MG-11). A plan's
+// publication is always dropped on a closed PR, whichever branch of the plan
+// produced it, because close cleanup will not remove what it writes. Other
+// work is dropped only when the PR was open when it started (snapshot is nil
+// when the work recorded none).
+func discardsPublicationOnClose(ctx context.Context, snapshot, live *ghclient.PullRequestInfo) bool {
+	switch {
+	case !live.IsClosed():
+		return false
+	case isApplyOutcomePublication(ctx):
+		return false
+	case isPlanPublication(ctx):
+		return true
+	case snapshot == nil:
+		return false
+	default:
+		return closedSinceSnapshot(snapshot, live)
+	}
+}
+
+type planPublicationKey struct{}
+
+// withPlanPublication marks ctx as publishing a plan's result, so the close
+// guard in verifyPublicationPRInfo drops it once the PR is closed.
+func withPlanPublication(ctx context.Context) context.Context {
+	return context.WithValue(ctx, planPublicationKey{}, true)
+}
+
+func isPlanPublication(ctx context.Context) bool {
+	marked, _ := ctx.Value(planPublicationKey{}).(bool)
+	return marked
+}
+
+type applyOutcomePublicationKey struct{}
+
+// withApplyOutcomePublication marks ctx as publishing an apply's outcome, so
+// the close guard in verifyPublicationPRInfo lets it through.
+func withApplyOutcomePublication(ctx context.Context) context.Context {
+	return context.WithValue(ctx, applyOutcomePublicationKey{}, true)
+}
+
+func isApplyOutcomePublication(ctx context.Context) bool {
+	marked, _ := ctx.Value(applyOutcomePublicationKey{}).(bool)
+	return marked
 }
 
 type publicationTargetKey struct{}
