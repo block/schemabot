@@ -32,7 +32,7 @@ import (
 	"github.com/block/schemabot/pkg/storage"
 )
 
-const mergeGateTestLeaseOwner = "check-refresh-test-driver"
+const mergeGateTestLeaseOwner = "merge-gate-test-driver"
 
 // clearMergeGateRequests empties the shared merge_gate_requests table.
 // The table is shared by every test in the package, so a row another test
@@ -551,4 +551,54 @@ func TestE2EMergeGateKickDrainsWithoutTick(t *testing.T) {
 		assert.Equal(collect, storage.MergeGateCompleted, got.State)
 	}, webhookIntegrationPollDeadline, 100*time.Millisecond,
 		"the kick drains the request without a poll tick")
+}
+
+// TestE2EMergeGateKeepsSiblingFromDifferentChangePending verifies that
+// coalescing never drops a re-plan. The older request comes from PR #2, so its
+// fan-out skips PR #2. The younger request comes from PR #3, whose fan-out
+// re-plans PR #2 against PR #3's schema change, so the older fan-out does not
+// cover it. The younger request is not coalesced: the drain claims and drives
+// it on its own.
+func TestE2EMergeGateKeepsSiblingFromDifferentChangePending(t *testing.T) {
+	clearMergeGateRequests(t)
+	dbName := "webhook_mergegate_two_changes"
+	svc := setupE2EServiceWithConfig(t, &api.ServerConfig{})
+
+	client := gh.NewClient(nil)
+	server := httptest.NewServer(http.NewServeMux())
+	t.Cleanup(server.Close)
+	client.BaseURL, _ = url.Parse(server.URL + "/")
+
+	h := newE2EHandler(t, svc, client)
+
+	fromPR2 := recordRefreshRequest(t, svc, &storage.MergeGateRequest{
+		ApplyID:         91000006,
+		ApplyIdentifier: fmt.Sprintf("apply_mergegate_two_changes_a_%d", time.Now().UnixNano()),
+		Environment:     "staging",
+		DatabaseType:    "mysql",
+		DatabaseName:    dbName,
+		Repository:      "octocat/hello-world",
+		ChangeKey:       storage.ChangeKeyForPullRequest(2),
+		RequestedBy:     "github:mona",
+	})
+	fromPR3 := recordRefreshRequest(t, svc, &storage.MergeGateRequest{
+		ApplyID:         91000007,
+		ApplyIdentifier: fmt.Sprintf("apply_mergegate_two_changes_b_%d", time.Now().UnixNano()),
+		Environment:     "staging",
+		DatabaseType:    "mysql",
+		DatabaseName:    dbName,
+		Repository:      "octocat/hello-world",
+		ChangeKey:       storage.ChangeKeyForPullRequest(3),
+		RequestedBy:     "github:octocat",
+	})
+
+	h.drainMergeGateRequests(t.Context(), mergeGateTestLeaseOwner)
+
+	for _, req := range []*storage.MergeGateRequest{fromPR2, fromPR3} {
+		finished, err := svc.Storage().MergeGateRequests().GetByApplyID(t.Context(), req.ApplyID)
+		require.NoError(t, err)
+		require.NotNil(t, finished)
+		assert.Equal(t, storage.MergeGateCompleted, finished.State, req.ApplyIdentifier)
+		assert.Equal(t, 1, finished.Attempts, "%s runs its own fan-out", req.ApplyIdentifier)
+	}
 }

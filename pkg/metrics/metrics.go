@@ -2749,6 +2749,8 @@ func RecordMergeGatePROutcome(ctx context.Context, repository, database, environ
 //     Check the server logs for the failing PR and re-plan it.
 //   - "lease_lost": the drive lost its lease mid-fan-out; another driver
 //     re-drives the request (re-planning the same PRs again is safe).
+//   - "released": the driver stopped mid-fan-out (a shutdown) and handed the
+//     request back with its attempt refunded; the next pass re-drives it.
 func RecordMergeGateEventOutcome(ctx context.Context, database, environment, outcome string) {
 	addCounter(ctx, "schemabot.merge_gate.events_total",
 		"Total terminal outcomes of driving durable merge gate requests", "{event}",

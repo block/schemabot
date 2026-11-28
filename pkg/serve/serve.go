@@ -1244,6 +1244,9 @@ func (s *Server) Start(ctx context.Context) {
 	if s.webhook.startDurableWebhookDispatch != nil {
 		s.webhook.startDurableWebhookDispatch(ctx)
 	}
+	// The merge gate processor starts before the operator on purpose: no
+	// apply the operator drives may ever run while the processor that drains
+	// its merge gate request is not yet up. Keep this order.
 	if s.webhook.startMergeGateProcessor != nil {
 		s.webhook.startMergeGateProcessor(ctx)
 	}

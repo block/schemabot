@@ -77,11 +77,11 @@ func (o reviewDriftOutcome) changeSummary(planSummary string) string {
 	case o.dispatchesApply && planSummary == "":
 		return w.scope()
 	case o.dispatchesApply:
-		return clampDriftSummary(planSummary + " · " + w.scope())
+		return sanitizeSummaryCell(planSummary + " · " + w.scope())
 	case planSummary == "":
 		return w.summary()
 	default:
-		return clampDriftSummary(planSummary + " · pending on " + w.scope())
+		return sanitizeSummaryCell(planSummary + " · pending on " + w.scope())
 	}
 }
 
@@ -183,7 +183,7 @@ func (w memberWork) summary() string {
 	if w.pending == 1 {
 		verb = "needs"
 	}
-	return clampDriftSummary(fmt.Sprintf("%d of %d targets %s this change: %s", w.pending, w.members, verb, w.namedPending()))
+	return sanitizeSummaryCell(fmt.Sprintf("%d of %d targets %s this change: %s", w.pending, w.members, verb, w.namedPending()))
 }
 
 // rolloutCounts returns the stored counts that go with a summary naming the
@@ -202,7 +202,7 @@ func (w memberWork) scope() string {
 	if w.pending == w.members {
 		return fmt.Sprintf("all %d targets", w.members)
 	}
-	return clampDriftSummary(fmt.Sprintf("%d of %d targets: %s", w.pending, w.members, w.namedPending()))
+	return sanitizeSummaryCell(fmt.Sprintf("%d of %d targets: %s", w.pending, w.members, w.namedPending()))
 }
 
 // namedPending names the targets with work in rollout order, counting those

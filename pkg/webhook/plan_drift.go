@@ -797,16 +797,18 @@ func summarizeReviewDrift(rollup api.PlanRollup) string {
 	// Targets that hold their own schemas are never expected to agree, so their
 	// failure is an unplanned target, not drift between them.
 	if independent {
-		return clampDriftSummary("blocks apply — " + strings.Join(parts, "; "))
+		return sanitizeSummaryCell("blocks apply — " + strings.Join(parts, "; "))
 	}
-	return clampDriftSummary("drift blocks apply — " + strings.Join(parts, "; "))
+	return sanitizeSummaryCell("drift blocks apply — " + strings.Join(parts, "; "))
 }
 
-// clampDriftSummary makes a drift summary safe to store in the checks table's
-// change_summary column and to render in the aggregate check's markdown: it
-// collapses newlines, neutralizes the table cell separator, and truncates on a
-// rune boundary to the column width.
-func clampDriftSummary(s string) string {
+// sanitizeSummaryCell makes a change summary safe to store in the checks
+// table's change_summary column and to render in a cell of the aggregate
+// check's markdown table: it collapses newlines, neutralizes the table cell
+// separator, and truncates on a rune boundary to the column width. Every
+// summary that carries caller-influenced text depends on the sanitizing, not
+// only the truncation, so a plain clamp is not a substitute.
+func sanitizeSummaryCell(s string) string {
 	s = strings.ReplaceAll(s, "\n", " ")
 	s = strings.ReplaceAll(s, "\r", " ")
 	s = strings.ReplaceAll(s, "|", "/")

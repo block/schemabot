@@ -91,14 +91,14 @@ func (s applyChangeSummary) applyTo(check *storage.Check) {
 // not it goes on to run. Rolling out one target at a time is an ordinary
 // rollout, so it names the next step rather than a problem.
 func narrowedApplyCheckSummary(target string) string {
-	return clampDriftSummary(fmt.Sprintf("rolling out `%s` alone; apply the rest of the environment to finish", target))
+	return sanitizeSummaryCell(fmt.Sprintf("rolling out `%s` alone; apply the rest of the environment to finish", target))
 }
 
 // narrowedApplyCompletedSummary is the stored Change column once an apply
 // narrowed to one target completes, so a reviewer reading the check sees which
 // target the rollout last reached.
 func narrowedApplyCompletedSummary(target string) string {
-	return clampDriftSummary(fmt.Sprintf("`%s` applied; apply the rest of the environment to finish", target))
+	return sanitizeSummaryCell(fmt.Sprintf("`%s` applied; apply the rest of the environment to finish", target))
 }
 
 // narrowedTargetName names the rollout member a narrowed plan or apply was

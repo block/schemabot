@@ -275,7 +275,7 @@ func (h *Handler) driveClaimedMergeGate(ctx context.Context, store storage.Merge
 	// re-plans against the live schema, so it covers every schema change
 	// recorded before it began. A request recorded mid-fan-out is not covered
 	// and stays pending for the next drain.
-	siblings, err := store.PendingForTarget(ctx, req)
+	pending, err := store.PendingForTarget(ctx, req)
 	if err != nil {
 		// Coalescing is an optimization: without the sibling list each pending
 		// request runs its own fan-out, which re-plans the same PRs again —
@@ -283,8 +283,9 @@ func (h *Handler) driveClaimedMergeGate(ctx context.Context, store storage.Merge
 		h.logger.Warn("merge gate driver could not list pending sibling requests; siblings will fan out on their own",
 			"apply_id", req.ApplyIdentifier, "environment", req.Environment,
 			"database_type", req.DatabaseType, "database", req.DatabaseName, "error", err)
-		siblings = nil
+		pending = nil
 	}
+	siblings := h.coveredMergeGateSiblings(req, pending)
 
 	runCtx, cancelRun := context.WithCancel(ctx)
 	stopHeartbeat := h.startMergeGateHeartbeat(runCtx, req, cancelRun)
@@ -295,6 +296,10 @@ func (h *Handler) driveClaimedMergeGate(ctx context.Context, store storage.Merge
 	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 
+	if fanErr != nil && ctx.Err() != nil {
+		h.releaseInterruptedMergeGate(finishCtx, store, req, fanErr)
+		return
+	}
 	if fanErr != nil {
 		retryAfter := (*time.Time)(nil)
 		if req.Attempts < maxMergeGateAttempts {
@@ -311,6 +316,7 @@ func (h *Handler) driveClaimedMergeGate(ctx context.Context, store storage.Merge
 				h.logger.Warn("merge gate driver lost the request lease before recording failure; another driver owns the request",
 					"apply_id", req.ApplyIdentifier, "environment", req.Environment,
 					"database_type", req.DatabaseType, "database", req.DatabaseName)
+				metrics.RecordMergeGateEventOutcome(finishCtx, req.DatabaseName, req.Environment, "lease_lost")
 				return
 			}
 			h.logger.Error("merge gate driver failed to record the fan-out failure",
@@ -345,6 +351,7 @@ func (h *Handler) driveClaimedMergeGate(ctx context.Context, store storage.Merge
 			h.logger.Warn("merge gate driver lost the request lease before recording completion; another driver owns the request",
 				"apply_id", req.ApplyIdentifier, "environment", req.Environment,
 				"database_type", req.DatabaseType, "database", req.DatabaseName)
+			metrics.RecordMergeGateEventOutcome(finishCtx, req.DatabaseName, req.Environment, "lease_lost")
 			return
 		}
 		h.logger.Error("merge gate driver failed to mark the request completed",
@@ -448,7 +455,7 @@ func (h *Handler) fanOutMergeGate(ctx context.Context, req *storage.MergeGateReq
 		wg.Go(func() {
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			if err := h.refreshPRPlanForTarget(ctx, req, check); err != nil {
+			if err := h.safeRefreshPRPlanForTarget(ctx, req, check); err != nil {
 				mu.Lock()
 				errs = append(errs, err)
 				mu.Unlock()
@@ -457,6 +464,25 @@ func (h *Handler) fanOutMergeGate(ctx context.Context, req *storage.MergeGateReq
 	}
 	wg.Wait()
 	return errors.Join(errs...)
+}
+
+// safeRefreshPRPlanForTarget runs one sibling PR's re-plan with panic
+// recovery. Each re-plan runs on its own goroutine, and a recover only catches
+// a panic on the goroutine that deferred it, so the fan-out's own recover
+// cannot contain one. A recovered panic is a retryable failure of the request,
+// and the attempt cap makes a deterministic panic terminal.
+func (h *Handler) safeRefreshPRPlanForTarget(ctx context.Context, req *storage.MergeGateRequest, check *storage.Check) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			h.logger.Error("merge gate driver recovered from panic while re-planning a sibling PR",
+				"apply_id", req.ApplyIdentifier, "repo", check.Repository, "pr", check.PullRequest,
+				"environment", req.Environment, "database_type", req.DatabaseType,
+				"database", req.DatabaseName, "panic", fmt.Sprintf("%v", r), "stack", string(debug.Stack()))
+			err = fmt.Errorf("panic re-planning %s#%d for merge gate of apply %s: %v",
+				check.Repository, check.PullRequest, req.ApplyIdentifier, r)
+		}
+	}()
+	return h.refreshPRPlanForTarget(ctx, req, check)
 }
 
 // refreshPRPlanForTarget re-plans one sibling PR's stored check state against
@@ -522,6 +548,13 @@ func (h *Handler) refreshPRPlanForTarget(ctx context.Context, req *storage.Merge
 				"database", req.DatabaseName, "reason", err)
 			metrics.RecordMergeGatePROutcome(ctx, repo, req.DatabaseName, req.Environment, mergeGateOutcomeSkippedNotManaged)
 			return nil
+		}
+		if ghclient.IsUnavailableError(err) {
+			// GitHub being down says nothing about the PR's schema: keep the
+			// request retryable so the next attempt re-plans, rather than
+			// failing a healthy PR's check closed.
+			return fmt.Errorf("discover schema config for merge gate of %s#%d (target %s/%s in %s, apply %s): %w",
+				repo, pr, req.DatabaseType, req.DatabaseName, req.Environment, req.ApplyIdentifier, err)
 		}
 		return h.blockCheckForFailedRefresh(prCtx, client, req, check,
 			fmt.Errorf("discover schema config: %w", err))
@@ -621,7 +654,7 @@ func (h *Handler) blockCheckForFailedRefresh(ctx context.Context, client *ghclie
 	blocked.HasChanges = true
 	blocked.BlockingReason = schemaChangedReplanFailedBlock.blockingReason
 	blocked.ErrorMessage = schemaChangedReplanFailedBlock.message
-	blocked.ChangeSummary = clampDriftSummary(fmt.Sprintf(
+	blocked.ChangeSummary = sanitizeSummaryCell(fmt.Sprintf(
 		"schema for %s in %s changed (apply %s); re-plan failed — see server logs",
 		req.DatabaseName, req.Environment, req.ApplyIdentifier))
 	flipped, err := h.service.Storage().Checks().MarkBlockedForFailedRefresh(ctx, &blocked)
@@ -720,6 +753,59 @@ func isMergeGateNotManagedError(err error) bool {
 		errors.As(err, &envNotConfigured)
 }
 
+// coveredMergeGateSiblings returns the pending sibling requests the claimed
+// request's fan-out covers. The fan-out re-plans every PR on the target except
+// the claimed request's own originating PR. A sibling from a different change
+// would re-plan that PR against its schema change, so only a sibling from the
+// same change is covered, unless the claimed request has no originating change
+// and skips no PR. Uncovered siblings stay pending and run their own fan-out.
+func (h *Handler) coveredMergeGateSiblings(req *storage.MergeGateRequest, pending []*storage.MergeGateRequest) []*storage.MergeGateRequest {
+	var covered []*storage.MergeGateRequest
+	for _, sibling := range pending {
+		if !fanOutCoversSibling(req, sibling) {
+			h.logger.Info("merge gate sibling request comes from a different change; it keeps its own fan-out so the claimed request's originating PR is re-planned",
+				"apply_id", req.ApplyIdentifier, "sibling_apply_id", sibling.ApplyIdentifier,
+				"environment", req.Environment, "database_type", req.DatabaseType,
+				"database", req.DatabaseName)
+			continue
+		}
+		covered = append(covered, sibling)
+	}
+	return covered
+}
+
+// fanOutCoversSibling reports whether the claimed request's fan-out re-planned
+// every PR the sibling's own fan-out would have.
+func fanOutCoversSibling(claimed, sibling *storage.MergeGateRequest) bool {
+	if claimed.ChangeKey == "" {
+		return true
+	}
+	return sibling.Repository == claimed.Repository && sibling.ChangeKey == claimed.ChangeKey
+}
+
+// releaseInterruptedMergeGate hands a request back when the driver stopped
+// mid-fan-out, such as on pod shutdown. The interruption says nothing about
+// the request, so its attempt is refunded rather than spent on a failure.
+func (h *Handler) releaseInterruptedMergeGate(ctx context.Context, store storage.MergeGateRequestStore, req *storage.MergeGateRequest, fanErr error) {
+	if err := store.Release(ctx, req.ID, req.LeaseToken); err != nil {
+		if errors.Is(err, storage.ErrMergeGateLeaseLost) || errors.Is(err, storage.ErrMergeGateNotFound) {
+			h.logger.Warn("merge gate driver lost the request lease before handing back an interrupted fan-out; another driver owns the request",
+				"apply_id", req.ApplyIdentifier, "environment", req.Environment,
+				"database_type", req.DatabaseType, "database", req.DatabaseName)
+			metrics.RecordMergeGateEventOutcome(ctx, req.DatabaseName, req.Environment, "lease_lost")
+			return
+		}
+		h.logger.Error("merge gate driver failed to hand back an interrupted fan-out; the request is reclaimed when its lease expires",
+			"apply_id", req.ApplyIdentifier, "environment", req.Environment,
+			"database_type", req.DatabaseType, "database", req.DatabaseName, "error", err)
+		return
+	}
+	metrics.RecordMergeGateEventOutcome(ctx, req.DatabaseName, req.Environment, "released")
+	h.logger.Info("merge gate driver stopped mid-fan-out and handed the request back with its attempt refunded",
+		"apply_id", req.ApplyIdentifier, "environment", req.Environment,
+		"database_type", req.DatabaseType, "database", req.DatabaseName, "error", fanErr)
+}
+
 // isOriginatingChange reports whether a stored check belongs to the change
 // that originated the merge gate request. CLI/gRPC applies carry no
 // originating change (empty ChangeKey) and therefore match nothing.
@@ -737,7 +823,7 @@ func isOriginatingChange(check *storage.Check, req *storage.MergeGateRequest) bo
 // note is sanitized for markdown-table rendering and clamped to the column
 // width.
 func mergeGateNote(req *storage.MergeGateRequest) string {
-	return clampDriftSummary(fmt.Sprintf("re-planned: schema for %s in %s changed (apply %s by %s)",
+	return sanitizeSummaryCell(fmt.Sprintf("re-planned: schema for %s in %s changed (apply %s by %s)",
 		req.DatabaseName, req.Environment, req.ApplyIdentifier, req.RequestedBy))
 }
 
@@ -747,7 +833,7 @@ func appendRefreshNote(changeSummary, note string) string {
 	if changeSummary == "" {
 		return note
 	}
-	return clampDriftSummary(changeSummary + " · " + note)
+	return sanitizeSummaryCell(changeSummary + " · " + note)
 }
 
 func (h *Handler) mergeGateStore() storage.MergeGateRequestStore {
@@ -762,5 +848,5 @@ func mergeGateLeaseOwner() string {
 	if err != nil || hostname == "" {
 		hostname = "unknown-host"
 	}
-	return fmt.Sprintf("%s/%d/check-refresh", hostname, os.Getpid())
+	return fmt.Sprintf("%s/%d/merge-gate", hostname, os.Getpid())
 }
