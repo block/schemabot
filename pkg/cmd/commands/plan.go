@@ -2,7 +2,6 @@ package commands
 
 import (
 	"cmp"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -79,7 +78,7 @@ func (cmd *PlanCmd) Run(g *Globals) error {
 		})
 		if err != nil {
 			if cmd.JSON {
-				return client.ExitWithJSON(planErrorCode(err), err.Error())
+				return client.ExitWithPlanRefusalJSON(planErrorCode(err), err)
 			}
 			if outputPlanRequestError(cfg.Database, "", err) {
 				return ErrSilent
@@ -103,7 +102,7 @@ func (cmd *PlanCmd) Run(g *Globals) error {
 		})
 		if err != nil {
 			if cmd.JSON {
-				return client.ExitWithJSON(planErrorCode(err), err.Error())
+				return client.ExitWithPlanRefusalJSON(planErrorCode(err), err)
 			}
 			if outputPlanRequestError(cfg.Database, env, err) {
 				return ErrSilent
@@ -117,7 +116,7 @@ func (cmd *PlanCmd) Run(g *Globals) error {
 		if err := writeJSON(allResults); err != nil {
 			return err
 		}
-		return planRefusalExit(allResults)
+		return reportedInJSONResponse(firstPlanRefusal(allResults))
 	}
 
 	// Disclose ignore_namespaces once per distinct resolution: entries resolve
@@ -153,9 +152,20 @@ func (cmd *PlanCmd) Run(g *Globals) error {
 // already said what the refusal is, so the error is silent: only the exit
 // status is left to report, and stdout stays the plan alone.
 func planRefusalExit(results map[string]*apitypes.PlanResponse) error {
+	if err := firstPlanRefusal(results); err != nil {
+		return fmt.Errorf("%w: %w", err, ErrSilent)
+	}
+	return nil
+}
+
+// firstPlanRefusal names the first environment, in name order, whose plan apply
+// refuses whatever its flags, and nil when there is none. A --json plan
+// returns it as already reported in the response, so main still writes its
+// sentence on stderr for the person at the terminal.
+func firstPlanRefusal(results map[string]*apitypes.PlanResponse) error {
 	for _, env := range slices.Sorted(maps.Keys(results)) {
 		if refusal := planRefusal(results[env]); refusal != "" {
-			return fmt.Errorf("plan for environment %s %s: %w", env, refusal, ErrSilent)
+			return fmt.Errorf("plan for environment %s %s", env, refusal)
 		}
 	}
 	return nil
@@ -710,8 +720,9 @@ func writeChangeDetail(result *apitypes.PlanResponse, w planWork, isApply bool) 
 	templates.WriteChangeNotice(glyph.Attention, "Direct execution: runs as native MySQL DDL, not through Spirit, and blocks writes to the table while it runs:", directChangeNotices(result))
 
 	// Check for unsafe changes and show with ⚠️ (attention — the changes await consent)
-	// Skip in apply context — apply shows its own 🚨 warning via WriteUnsafeWarningAllowed
-	unsafeChanges := result.UnsafeChanges()
+	// Skip in apply context — apply shows its own 🚨 warning via WriteUnsafeWarningAllowed.
+	// A refused change is listed once, as refused, so it is left out here.
+	unsafeChanges := result.DisclosedUnsafeChanges()
 	if len(unsafeChanges) > 0 && !isApply {
 		templates.WriteUnsafeChangesWarning(unsafeChanges)
 	}
@@ -827,8 +838,7 @@ func sortEnvironments(envs []string) {
 func planFingerprint(result *apitypes.PlanResponse) string {
 	// Check for errors first
 	if len(result.Errors) > 0 {
-		data, _ := json.Marshal(result.Errors)
-		return "errors:" + string(data)
+		return fmt.Sprintf("errors:%q", result.Errors)
 	}
 
 	var ddls []string
@@ -888,17 +898,10 @@ func planFingerprint(result *apitypes.PlanResponse) string {
 	sort.Strings(exempt)
 	unmatchedDrops := slices.Sorted(slices.Values(result.UnmatchedDropTables))
 
-	data, _ := json.Marshal(struct {
-		DDLs      []string `json:"ddls"`
-		VSchemas  []string `json:"vschemas"`
-		Finalizes []string `json:"finalizes"`
-		Unsafe    []string `json:"unsafe"`
-		Blocked   []string `json:"blocked"`
-		Lint      []string `json:"lint"`
-		Exempt    []string `json:"exempt"`
-		Unmatched []string `json:"unmatched_drop_tables"`
-	}{ddls, vschemas, finalizes, unsafeFindings, blocked, lint, exempt, unmatchedDrops})
-	return string(data)
+	// %q quotes every element, so no value can run into the next one and two
+	// different plans can never format to the same string.
+	return fmt.Sprintf("ddls=%q vschemas=%q finalizes=%q unsafe=%q blocked=%q lint=%q exempt=%q unmatched_drop_tables=%q",
+		ddls, vschemas, finalizes, unsafeFindings, blocked, lint, exempt, unmatchedDrops)
 }
 
 // renderedNamespace is the namespace a plan's output lists a change under: a

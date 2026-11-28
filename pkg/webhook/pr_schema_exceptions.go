@@ -149,7 +149,7 @@ func (h *Handler) handlePRSchemaExceptionEvent(ctx context.Context, w http.Respo
 	}
 	if h.durableWebhookDispatch {
 		_, err := h.enqueueDurableWebhookEvent(ctx, &storage.WebhookEvent{
-			Provider: storage.WebhookProviderGitHub, DeliveryID: deliveryID, Event: "pull_request", Action: payload.Action,
+			Provider: storage.ProviderGitHub, DeliveryID: deliveryID, Event: "pull_request", Action: payload.Action,
 			Repository: repo, PullRequest: pr, HeadSHA: payload.PullRequest.Head.SHA,
 			TenantID: strconv.FormatInt(installation, 10), Payload: body,
 		})

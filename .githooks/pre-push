@@ -122,5 +122,19 @@ fi
 echo "pre-push: running unit tests (race) for changed packages:"
 for p in $pkgs; do echo "  $p"; done
 
-# shellcheck disable=SC2086
-go test -race -count=1 $pkgs
+# go test's cache replays a package's pass only when its code, dependencies, flags, and every file and
+# environment variable its tests read are unchanged. The test runner is picked the way the Makefile picks
+# it, gotestsum when installed and plain go test otherwise, because gotestsum's `go test -json` caches under
+# different flags. A push right after `make test-unit` therefore reuses those results instead of running the
+# same tests again; CI runs the suite fresh.
+gotestsum=$(command -v gotestsum 2>/dev/null || true)
+if [ -z "$gotestsum" ] && [ -x "${GOBIN:-$HOME/go/bin}/gotestsum" ]; then
+    gotestsum="${GOBIN:-$HOME/go/bin}/gotestsum"
+fi
+if [ -n "$gotestsum" ]; then
+    # shellcheck disable=SC2086
+    "$gotestsum" --format pkgname-and-test-fails -- -race $pkgs
+else
+    # shellcheck disable=SC2086
+    go test -race $pkgs
+fi

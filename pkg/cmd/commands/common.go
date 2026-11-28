@@ -112,6 +112,27 @@ func (cf *ControlFlags) RequireApplyID() error {
 // and no additional "Error:" message should be printed.
 var ErrSilent = errors.New("silent error")
 
+// reportedInJSONResponse marks err as already reported by a --json command
+// whose response on stdout carries the failure, so main writes no second JSON
+// document after it. The message and the exit status are still err's.
+func reportedInJSONResponse(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &reportedError{err: err}
+}
+
+// reportedError is an error a command has already written in full. It reads
+// as the error it wraps and matches ErrSilent as well.
+type reportedError struct{ err error }
+
+func (e *reportedError) Error() string   { return e.err.Error() }
+func (e *reportedError) Unwrap() []error { return []error{ErrSilent, e.err} }
+
+// InJSONResponse marks the error as one a --json response on stdout carries,
+// which main still writes on stderr for the person at the terminal.
+func (e *reportedError) InJSONResponse() bool { return true }
+
 // CLIConfig represents the schemabot.yaml configuration file for CLI commands.
 // Database and Type are row-identity keys: LoadCLIConfig folds them with
 // storage.CanonicalKey so the CLI names the same identity the server stores,
@@ -743,6 +764,21 @@ func sameLockHeldBefore(before, lock *client.LockInfo) bool {
 	return before != nil && before.Owner == lock.Owner && before.ID == lock.ID
 }
 
+// planErrorsRefusal refuses a plan the server reported errors for. Under JSON
+// output the error itself names each plan error, as the other refusals do
+// there; otherwise the errors are listed on stdout and the error says only
+// that the plan has errors. what names the plan, such as "rollback plan".
+func planErrorsRefusal(what string, planErrors []string, format OutputFormat) error {
+	if format == OutputFormatJSON {
+		return fmt.Errorf("%s has errors: %s", what, strings.Join(planErrors, "; "))
+	}
+	fmt.Println("Errors:")
+	for _, e := range planErrors {
+		fmt.Printf("  - %s\n", e)
+	}
+	return fmt.Errorf("%s has errors", what)
+}
+
 func buildApplyOptions(planResult *apitypes.PlanResponse, deferCutover, deferDeploy, skipRevert, allowUnsafe bool, branch string, watch bool, format OutputFormat) map[string]string {
 	options := make(map[string]string)
 	isPlanetScale := planResult != nil && state.IsPlanetScaleEngine(planResult.Engine)
@@ -751,7 +787,7 @@ func buildApplyOptions(planResult *apitypes.PlanResponse, deferCutover, deferDep
 	}
 	// TUI mode: defer deploy so the user can review the deploy request diff
 	// on PlanetScale before triggering. Non-interactive modes auto-deploy.
-	if isPlanetScale && (deferDeploy || (watch && format == OutputFormatInteractive)) {
+	if isPlanetScale && (deferDeploy || (watch && format.interactive())) {
 		options["defer_deploy"] = "true"
 	}
 	if skipRevert {

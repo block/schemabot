@@ -35,7 +35,7 @@ func TestRenderMultiEnvPlanListsRefusedStatements(t *testing.T) {
 		}},
 	}, map[string]string{"staging": "plan PostgreSQL schema: statement 3: statement kind not allowed"})
 
-	assert.Contains(t, comment, "❌ **SchemaBot can't plan 2 statements in the schema files:**")
+	assert.Contains(t, comment, "❌ **SchemaBot can't plan the schema files. Fix these 2 problems:**")
 	assert.Contains(t, comment, "**`testapp/accounts.sql`, line 7:** Comments are not managed. Set them on the database directly.\n```sql\nCOMMENT ON TABLE accounts IS 'People'\n```\n",
 		"the statement renders literally inside its SQL block")
 	assert.Contains(t, comment, "**`testapp/orders.sql`, line 12:** Functions are not managed.\n```sql\nCREATE FUNCTION set_updated_at() RETURNS trigger AS $$ …\n```\n",
@@ -80,10 +80,10 @@ func TestRenderPlanProblemsCountsTheOnesItDoesNotList(t *testing.T) {
 	assert.True(t, writePlanProblems(&sb, RefusedStatements{Problems: problems}, newPlanProblemBudget()))
 	out := sb.String()
 
-	assert.Contains(t, out, fmt.Sprintf("SchemaBot can't plan %d statements", maxRenderedPlanProblems+3))
+	assert.Contains(t, out, fmt.Sprintf("SchemaBot can't plan the schema files. Fix these %d problems", maxRenderedPlanProblems+3))
 	assert.Contains(t, out, fmt.Sprintf("line %d:", maxRenderedPlanProblems))
 	assert.NotContains(t, out, fmt.Sprintf("line %d:", maxRenderedPlanProblems+1))
-	assert.Contains(t, out, "…and 3 statements more.")
+	assert.Contains(t, out, "…and 3 more problems.")
 }
 
 // Statements a data plane refused without listing them, to keep its answer
@@ -96,9 +96,9 @@ func TestRenderPlanProblemsCountsTheOnesTheDataPlaneLeftOut(t *testing.T) {
 	}, newPlanProblemBudget()))
 	out := sb.String()
 
-	assert.Contains(t, out, "SchemaBot can't plan 6 statements in the schema files:")
+	assert.Contains(t, out, "SchemaBot can't plan the schema files. Fix these 6 problems:")
 	assert.Contains(t, out, "**`testapp/orders.sql`, line 3:** Triggers are not managed.")
-	assert.Contains(t, out, "…and 5 statements more.")
+	assert.Contains(t, out, "…and 5 more problems.")
 }
 
 // A statement too large for what is left of the budget is passed over, not a
@@ -112,10 +112,10 @@ func TestRenderPlanProblemsListsSmallerStatementsAfterOneThatDoesNotFit(t *testi
 	}}, budget))
 	out := sb.String()
 
-	assert.Contains(t, out, "SchemaBot can't plan 2 statements in the schema files:")
+	assert.Contains(t, out, "SchemaBot can't plan the schema files. Fix these 2 problems:")
 	assert.NotContains(t, out, "testapp/big.sql")
 	assert.Contains(t, out, "**`testapp/small.sql`, line 2:** Triggers are not managed.")
-	assert.Contains(t, out, "…and 1 statement more.")
+	assert.Contains(t, out, "…and 1 more problem.")
 }
 
 // Three environments share files that refuse 40 long statements. The first
@@ -149,8 +149,8 @@ func TestRenderPlanProblemsFallBackToTheRefusalTextWhenNoneFit(t *testing.T) {
 
 	staging, rest, _ := strings.Cut(comment, "### Sandbox")
 	sandbox, production, _ := strings.Cut(rest, "### Production")
-	assert.Contains(t, staging, "SchemaBot can't plan 40 statements")
-	assert.Contains(t, sandbox, "SchemaBot can't plan 40 statements")
+	assert.Contains(t, staging, "SchemaBot can't plan the schema files. Fix these 40 problems")
+	assert.Contains(t, sandbox, "SchemaBot can't plan the schema files. Fix these 40 problems")
 	assert.NotContains(t, production, "SchemaBot can't plan", "a list with room for no statement is not shown")
 	assert.Contains(t, production, "**Error:** 40 statements in the schema files cannot be planned: COMMENT ON COLUMN is not managed")
 	assert.Contains(t, production, "**Production** plans once these statements change.")
@@ -220,10 +220,10 @@ func TestRenderPlanProblemsShareOneBudgetAcrossEnvironments(t *testing.T) {
 		assert.Contains(t, comment, "### "+capitalizeFirst(env))
 		assert.Contains(t, comment, "**"+capitalizeFirst(env)+"** plans once these statements change.")
 	}
-	listed := strings.Count(comment, "SchemaBot can't plan 25 statements")
+	listed := strings.Count(comment, "SchemaBot can't plan the schema files. Fix these 25 problems")
 	fellBack := strings.Count(comment, "**Error:** 25 statements in the schema files cannot be planned")
 	assert.Positive(t, listed)
 	assert.Equal(t, len(envs), listed+fellBack, "every environment lists its statements or, with no room left, shows its refusal text")
-	assert.Contains(t, comment, "more.", "the statements left out for space are counted")
+	assert.Contains(t, comment, "more problems.", "the problems left out for space are counted")
 	assert.LessOrEqual(t, strings.Count(comment, "CREATE TRIGGER"), maxPlanProblemsBytes/500)
 }

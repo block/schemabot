@@ -156,7 +156,7 @@ func TestExecutionVerdict(t *testing.T) {
 				mode:         tt.wantMode,
 				reason:       tt.wantReason,
 				unrecognized: tt.wantUnrecognized,
-			}, executionVerdict(version, tt.statement, "users", nil))
+			}, executionVerdict(version, tt.statement, "users"))
 		})
 	}
 }
@@ -198,7 +198,7 @@ func TestCreateShapeRefusalReasonCoversEveryCause(t *testing.T) {
 				executionVerdict(pgplan.FormatVersion, pgplan.Statement{
 					Disposition: router.DispositionRefuse,
 					Cause:       cause,
-				}, "users", nil))
+				}, "users"))
 		})
 	}
 }
@@ -213,7 +213,7 @@ func TestExecutionVerdictUnknownCreateShapeCause(t *testing.T) {
 	}, executionVerdict(pgplan.FormatVersion, pgplan.Statement{
 		Disposition: router.DispositionRefuse,
 		Cause:       executor.CreateShapeCause("unknown"),
-	}, "users", nil))
+	}, "users"))
 }
 
 // A refusal with no cause comes from outside the create path; the generic
@@ -224,7 +224,7 @@ func TestExecutionVerdictEmptyCreateShapeCause(t *testing.T) {
 		reason: `statement for table "users" is refused: it cannot be executed safely as written`,
 	}, executionVerdict(pgplan.FormatVersion, pgplan.Statement{
 		Disposition: router.DispositionRefuse,
-	}, "users", nil))
+	}, "users"))
 }
 
 // TestExecutionVerdictRunsPartitionedIndexBuild pins that the planner's
@@ -237,7 +237,7 @@ func TestExecutionVerdictRunsPartitionedIndexBuild(t *testing.T) {
 		Backend:     router.BackendNative,
 		Execution:   planner.ExecutionPartitionedIndexBuild,
 		ExecSQL:     []string{"CREATE INDEX events_created_at_idx ON public.events (created_at)"},
-	}, "events", nil))
+	}, "events"))
 }
 
 // TestExecutionVerdictBlocksPartitionedIndexShapeTheBuildRefuses pins that a
@@ -255,14 +255,14 @@ func TestExecutionVerdictBlocksPartitionedIndexShapeTheBuildRefuses(t *testing.T
 	assert.Equal(t, stepVerdict{
 		mode:   engine.ExecutionModeBlocked,
 		reason: `statement for table "events": the index on "events" names a TABLESPACE, which the partitions' indexes would not use; remove the TABLESPACE clause from the schema file, then re-plan against the current schema`,
-	}, executionVerdict(pgplan.FormatVersion, statement, "events", nil))
+	}, executionVerdict(pgplan.FormatVersion, statement, "events"))
 
 	statement.ExecSQL = []string{"CREATE INDEX a_idx ON public.events (a)", "CREATE INDEX b_idx ON public.events (b)"}
 	assert.Equal(t, stepVerdict{
 		mode:         engine.ExecutionModeBlocked,
 		reason:       `statement for table "events" has an unrecognized planner verdict`,
 		unrecognized: &unrecognizedPlannerVocabulary{kind: "partitioned_index_build_steps", value: "2"},
-	}, executionVerdict(pgplan.FormatVersion, statement, "events", nil))
+	}, executionVerdict(pgplan.FormatVersion, statement, "events"))
 }
 
 // Every execution contract the planner can attach either runs or is blocked
@@ -337,7 +337,7 @@ func TestRewriteRequiredReasonCoversEveryGuidance(t *testing.T) {
 				executionVerdict(pgplan.FormatVersion, pgplan.Statement{
 					Disposition: router.DispositionRewriteRequired,
 					Guidance:    guidance,
-				}, "users", nil))
+				}, "users"))
 		})
 	}
 }
@@ -353,7 +353,45 @@ func TestExecutionVerdictUnknownGuidance(t *testing.T) {
 	}, executionVerdict(pgplan.FormatVersion, pgplan.Statement{
 		Disposition: router.DispositionRewriteRequired,
 		Guidance:    suggest.Guidance("unknown"),
-	}, "users", nil))
+	}, "users"))
+}
+
+// A refused foreign-key drop carries the planner's cause, and each cause gets
+// its own way forward: a key a schema file cannot declare is removed outside
+// SchemaBot, and a key changed under the same name is declared under a new
+// one. A cause this build does not know renders a sentence true for both and
+// is reported for the server log. A refusal without the planner's record of
+// the key still names what it drops.
+func TestExecutionVerdictForeignKeyDropRefusal(t *testing.T) {
+	recorded := &schemadiff.DroppedObject{Kind: schemadiff.DroppedConstraint, Name: "users_region_id_fkey", Definition: "FOREIGN KEY (region_id) REFERENCES geo.regions(id)"}
+	for _, tt := range []struct {
+		name    string
+		cause   verdict.Cause
+		drops   *schemadiff.DroppedObject
+		want    string
+		unknown *unrecognizedPlannerVocabulary
+	}{
+		{name: "undeclarable key", cause: verdict.CauseUndeclarableForeignKey, drops: recorded,
+			want: `statement for table "users" drops foreign key "users_region_id_fkey", which a schema file cannot declare because it references another namespace or references its own table through a standalone unique index, so SchemaBot does not drop it; the plan stays blocked until the key is removed outside SchemaBot through a separately reviewed process`},
+		{name: "changed key", cause: verdict.CauseChangedForeignKey, drops: recorded,
+			want: `statement for table "users" drops foreign key "users_region_id_fkey" before the plan adds its changed definition under the same name, so writes in between would be checked against no foreign key; SchemaBot does not apply it, so declare the changed key under a new name and re-plan, and the new key is added and validated before the old one is dropped`},
+		{name: "unknown cause", cause: verdict.Cause("a-later-cause"), drops: recorded,
+			want:    `statement for table "users" drops foreign key "users_region_id_fkey", which SchemaBot does not apply; if the file changes the key, declare the changed key under a new name and re-plan, otherwise the plan stays blocked until the key is removed outside SchemaBot through a separately reviewed process`,
+			unknown: &unrecognizedPlannerVocabulary{kind: "refusal_cause", value: "a-later-cause"}},
+		{name: "unrecorded key", cause: verdict.CauseChangedForeignKey,
+			want: `statement for table "users" drops a foreign key before the plan adds its changed definition under the same name, so writes in between would be checked against no foreign key; SchemaBot does not apply it, so declare the changed key under a new name and re-plan, and the new key is added and validated before the old one is dropped`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, stepVerdict{mode: engine.ExecutionModeBlocked, reason: tt.want, unrecognized: tt.unknown},
+				executionVerdict(pgplan.FormatVersion, pgplan.Statement{
+					Kind:         schemadiff.ChangeDropForeignKey,
+					Disposition:  router.DispositionRefuse,
+					Reason:       verdict.ReasonDeclarativeForeignKey,
+					RefusalCause: tt.cause,
+					Drops:        tt.drops,
+				}, "users"))
+		})
+	}
 }
 
 // A changed stored generated expression is refused with its own remedy:
@@ -367,7 +405,7 @@ func TestExecutionVerdictGeneratedExpressionChange(t *testing.T) {
 		Kind:        schemadiff.ChangeSetGeneratedExpression,
 		Disposition: router.DispositionRefuse,
 		Reason:      verdict.ReasonUnsupportedStatement,
-	}, "events", nil))
+	}, "events"))
 }
 
 // A foreign key the planner cannot bind fails the plan with the fix appended:
@@ -417,7 +455,7 @@ func TestTableChangesMapsDestructiveSafety(t *testing.T) {
 		},
 	}
 
-	changes, _, _, err := tableChanges(report, nil, parser)
+	changes, _, _, err := tableChanges(report, parser)
 	require.NoError(t, err)
 	require.Len(t, changes, 2)
 	assert.True(t, changes[0].IsUnsafe)
@@ -444,7 +482,7 @@ func TestTableChangesRendersOrderedExecutionSteps(t *testing.T) {
 		},
 	}}
 
-	changes, tiers, _, err := tableChanges(report, nil, parser)
+	changes, tiers, _, err := tableChanges(report, parser)
 	require.NoError(t, err)
 	require.Len(t, changes, 2)
 	assert.Equal(t, "ALTER TABLE public.users ADD COLUMN email text", changes[0].DDL)
@@ -472,7 +510,7 @@ func TestTableChangesCollapsesGreenfieldCreateSet(t *testing.T) {
 		{SQL: "CREATE INDEX widgets_id_idx ON public.widgets (id)", Route: planner.RouteNative, Backend: router.BackendNative, Disposition: router.DispositionExecute, ExecSQL: []string{"CREATE INDEX CONCURRENTLY widgets_id_idx ON public.widgets (id)"}},
 	}
 
-	changes, tiers, _, err := tableChanges(report, nil, parser)
+	changes, tiers, _, err := tableChanges(report, parser)
 	require.NoError(t, err)
 	require.Len(t, changes, 1)
 	assert.Equal(t, "CREATE TABLE public.widgets (id bigint PRIMARY KEY, name text);\nCREATE UNIQUE INDEX widgets_name_key ON public.widgets (name);\nCREATE INDEX widgets_id_idx ON public.widgets (id)", changes[0].DDL)
@@ -496,7 +534,7 @@ func TestTableChangesKeepsGreenfieldVerdictsPerStatement(t *testing.T) {
 		{SQL: "CREATE INDEX widgets_id_idx ON public.widgets (id)", Route: planner.RouteNative, Backend: router.BackendNative, Disposition: router.DispositionExecute, ExecSQL: []string{"CREATE INDEX CONCURRENTLY widgets_id_idx ON public.widgets (id)"}},
 	}
 
-	changes, tiers, _, err := tableChanges(report, nil, parser)
+	changes, tiers, _, err := tableChanges(report, parser)
 	require.NoError(t, err)
 	require.Len(t, changes, 3)
 	blockAbsentTableDependents(changes, tiers, report.Table)
@@ -570,7 +608,7 @@ func TestTableChangesMixedVerdictsFailClosedPerStatement(t *testing.T) {
 			Backend: router.BackendCopyAndSwap, Disposition: router.DispositionUnavailable},
 	}
 
-	changes, _, _, err := tableChanges(report, nil, parser)
+	changes, _, _, err := tableChanges(report, parser)
 	require.NoError(t, err)
 	require.Len(t, changes, 2)
 	assert.Empty(t, changes[0].ExecutionMode)
@@ -601,7 +639,7 @@ func TestTableChangesReportsUnrecognizedPlannerVocabularyOncePerStatement(t *tes
 			}},
 	}
 
-	changes, _, unrecognized, err := tableChanges(report, nil, parser)
+	changes, _, unrecognized, err := tableChanges(report, parser)
 	require.NoError(t, err)
 	require.Len(t, changes, 4)
 	assert.Equal(t, engine.ExecutionModeBlocked, changes[0].ExecutionMode)
@@ -621,7 +659,7 @@ func TestTableChangesRejectsUnparseablePlanSQL(t *testing.T) {
 	report.Table = "users"
 	report.Statements = []pgplan.Statement{{SQL: "not ddl", Disposition: router.DispositionRefuse}}
 
-	_, _, _, err = tableChanges(report, nil, parser)
+	_, _, _, err = tableChanges(report, parser)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `classify planned statement for table "users"`)
 }
@@ -740,7 +778,7 @@ func TestTableChangesDerivesTiersForBlockedSteps(t *testing.T) {
 		{SQL: "REINDEX INDEX CONCURRENTLY public.users_legacy_idx", Route: planner.RouteNative, Backend: router.BackendNative, Disposition: router.DispositionUnavailable},
 	}
 
-	changes, tiers, _, err := tableChanges(report, nil, parser)
+	changes, tiers, _, err := tableChanges(report, parser)
 	require.NoError(t, err)
 	require.Len(t, changes, 3)
 	for _, change := range changes {
@@ -768,7 +806,7 @@ func TestTableChangesCarriesGuidancePerStatement(t *testing.T) {
 		{SQL: "ALTER TABLE public.users RENAME COLUMN name TO full_name", Route: planner.RouteNative, Backend: router.BackendNative, Disposition: router.DispositionRewriteRequired, Guidance: suggest.GuidanceExpandContractColumn},
 	}
 
-	changes, _, unrecognized, err := tableChanges(report, nil, parser)
+	changes, _, unrecognized, err := tableChanges(report, parser)
 	require.NoError(t, err)
 	require.Len(t, changes, 2)
 	assert.Empty(t, unrecognized)
@@ -795,7 +833,7 @@ func TestBlockMissingPrivilegesNamesGrantOnPlannerBlockedPlan(t *testing.T) {
 		{SQL: "ALTER TABLE public.users ADD CONSTRAINT users_email_key UNIQUE (email)", Route: planner.RouteNative, Backend: router.BackendNative, Disposition: router.DispositionRewriteRequired},
 		{SQL: "REINDEX INDEX CONCURRENTLY public.users_legacy_idx", Route: planner.RouteNative, Backend: router.BackendNative, Disposition: router.DispositionUnavailable},
 	}
-	changes, tiers, _, err := tableChanges(report, nil, parser)
+	changes, tiers, _, err := tableChanges(report, parser)
 	require.NoError(t, err)
 	plannerReasons := []string{changes[0].ModeReason, changes[1].ModeReason, changes[2].ModeReason}
 
@@ -865,7 +903,7 @@ func plannerBlockedGreenfieldPlan(t *testing.T, indexExecutable bool) (pgplan.Re
 		{SQL: "CREATE TABLE public.widgets PARTITION OF public.gadgets FOR VALUES IN (1)", Route: planner.RouteNative, Backend: router.BackendNative, Disposition: router.DispositionRefuse, Cause: executor.CreateShapePartitionOf},
 		index,
 	}
-	changes, tiers, _, err := tableChanges(report, nil, parser)
+	changes, tiers, _, err := tableChanges(report, parser)
 	require.NoError(t, err)
 	require.Equal(t, []preflight.Tier{preflight.TierCreateTable, preflight.TierIndexBuild}, tiers)
 	return report, changes, tiers
@@ -1258,7 +1296,7 @@ func TestTableChangesRendersAnIndexDropAsUnsafe(t *testing.T) {
 		Drops:       &dropped,
 	}}
 
-	changes, tiers, _, err := tableChanges(report, nil, parser)
+	changes, tiers, _, err := tableChanges(report, parser)
 	require.NoError(t, err)
 	require.Len(t, changes, 1)
 	assert.Empty(t, changes[0].ExecutionMode, changes[0].ModeReason)
@@ -1321,7 +1359,7 @@ func TestTableChangesRendersAnIndexReplacement(t *testing.T) {
 		}),
 	}
 
-	changes, tiers, unrecognized, err := tableChanges(report, nil, parser)
+	changes, tiers, unrecognized, err := tableChanges(report, parser)
 	require.NoError(t, err)
 	assert.Empty(t, unrecognized)
 	require.Len(t, changes, 3)
@@ -1441,7 +1479,7 @@ func TestTableChangesNeutralizesCauseSeparatorInTableName(t *testing.T) {
 			Backend: router.BackendCopyAndSwap, Disposition: router.DispositionUnavailable},
 	}
 
-	changes, _, _, err := tableChanges(report, nil, parser)
+	changes, _, _, err := tableChanges(report, parser)
 	require.NoError(t, err)
 	require.Len(t, changes, 1)
 	assert.Equal(t, engine.ExecutionModeBlocked, changes[0].ExecutionMode)
@@ -1795,13 +1833,16 @@ func TestRefuseTableDeclaredTwice(t *testing.T) {
 			files: map[string]string{
 				"users.sql": "CREATE TABLE users (id bigint PRIMARY KEY",
 			},
-			wantErr: `plan PostgreSQL schema in "public"/"users.sql"`,
+			wantErr: `public/users.sql, line 1: The statement has a syntax error`,
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			parsed, err := parseDesiredFiles("public", tc.files)
-			if err == nil {
+			parsed, problems, _ := parseDesiredFiles("public", tc.files)
+			var err error
+			if len(problems) > 0 {
+				err = errors.New(engine.PlanProblemsText(problems))
+			} else {
 				err = refuseTableDeclaredTwice("public", parsed)
 			}
 			if tc.wantErr == "" {
@@ -2143,6 +2184,18 @@ func TestExecutionVerdictNamesTheObjectsThatBlockAColumnChange(t *testing.T) {
 			want: `statement for table "orders" is refused: it drops a column that generated column "public"."orders"."total" reads; if it should go too, remove it from the file and apply that first, or to keep it, make the change outside SchemaBot through a separately reviewed process, then plan again`,
 		},
 		{
+			name: "a publication on a dropped column",
+			decision: planner.Decision{Reason: planner.ReasonDependentPublication, Kind: pgstatement.OpDropColumn,
+				DependentPublications: []string{`"orders_feed"`}},
+			want: `statement for table "orders" is refused: it drops a column that publication "orders_feed" names in a column list or row filter, which PostgreSQL refuses; take the column out of the publication's column list and row filter outside SchemaBot with ALTER PUBLICATION ... SET TABLE, then plan again`,
+		},
+		{
+			name: "two publications on a type change",
+			decision: planner.Decision{Reason: planner.ReasonDependentPublication, Kind: pgstatement.OpAlterColumnType,
+				DependentPublications: []string{`"orders_feed"`, `"search_feed"`}},
+			want: `statement for table "orders" is refused: it changes the type of a column that publications "orders_feed", "search_feed" name in a column list or row filter, which PostgreSQL refuses; take the column out of each publication's column list and row filter outside SchemaBot with ALTER PUBLICATION ... SET TABLE, and put it back once this change has run; until it is back, subscribers do not receive the column, or receive rows the row filter would have held back, then plan again`,
+		},
+		{
 			name:     "a partition key",
 			decision: planner.Decision{Reason: planner.ReasonPartitionKey, PartitionKeyTables: []string{`"public"."orders"`}},
 			want:     `statement for table "orders" is refused: it changes or drops a column in the partition key of "public"."orders", which PostgreSQL never allows; create a new partitioned table with the new key and move the rows into it, then plan again`,
@@ -2150,7 +2203,7 @@ func TestExecutionVerdictNamesTheObjectsThatBlockAColumnChange(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := executionVerdict(pgplan.FormatVersion, refused(tc.decision), "orders", nil)
+			got := executionVerdict(pgplan.FormatVersion, refused(tc.decision), "orders")
 			assert.Equal(t, engine.ExecutionModeBlocked, got.mode)
 			assert.Equal(t, tc.want, got.reason)
 			assert.Nil(t, got.unrecognized)
@@ -2175,7 +2228,7 @@ func TestExecutionVerdictReportsADependentFixWithNoSentence(t *testing.T) {
 				mode:         engine.ExecutionModeBlocked,
 				reason:       `statement for table "orders" is refused: it cannot be executed safely as written`,
 				unrecognized: &unrecognizedPlannerVocabulary{kind: "dependent_fix", value: "a-later-path"},
-			}, executionVerdict(pgplan.FormatVersion, st, "orders", nil))
+			}, executionVerdict(pgplan.FormatVersion, st, "orders"))
 		})
 	}
 }

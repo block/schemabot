@@ -75,7 +75,7 @@ func runStorageRetentionPassAgainstRealStorage(t *testing.T, stor storage.Storag
 	}
 	exists := func(deliveryID string) bool {
 		t.Helper()
-		event, err := stor.WebhookEvents().GetByDeliveryID(ctx, storage.WebhookProviderGitHub, deliveryID)
+		event, err := stor.WebhookEvents().GetByDeliveryID(ctx, storage.ProviderGitHub, deliveryID)
 		require.NoError(t, err, deliveryID)
 		return event != nil
 	}

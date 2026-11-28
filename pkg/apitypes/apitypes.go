@@ -180,6 +180,32 @@ type ErrorResponse struct {
 	// LockHolder is the apply that kept a lock_in_use lock release from
 	// releasing the lock.
 	LockHolder *LockHolder `json:"lock_holder,omitempty"`
+
+	// Problems lists the statements in the schema files a schema_refused plan
+	// names, each with its file, line and what to change, so a script can
+	// point at every one. Absent when the refusal is about the target rather
+	// than the files.
+	Problems []PlanProblem `json:"problems,omitempty"`
+
+	// ProblemsOmitted counts the statements the refusal names beyond those
+	// in Problems, which a remote data plane leaves out to keep its answer
+	// bounded. The error text still describes the refusal as a whole.
+	ProblemsOmitted int `json:"problems_omitted,omitempty"`
+}
+
+// PlanProblem is one statement in the schema files that a plan refused.
+type PlanProblem struct {
+	// File is the schema file's path under the schema root, such as
+	// "app/orders.sql".
+	File string `json:"file"`
+	// Line is the 1-based line the statement starts on, absent when the
+	// refusal is of the file as a whole.
+	Line int `json:"line,omitempty"`
+	// Message says what is wrong with the statement and what to change.
+	Message string `json:"message"`
+	// Statement is the statement's SQL as the file declares it, possibly cut
+	// short.
+	Statement string `json:"statement,omitempty"`
 }
 
 // LockHolder is an apply that records a lock row as its lock and can still
@@ -1258,7 +1284,7 @@ func (r *PlanResponse) RolloutUnsafeChanges() []UnsafeChange {
 	var result []UnsafeChange
 	seen := make(map[string]bool)
 	for _, plan := range r.MemberPlans() {
-		plan.eachUnsafeChange(func(namespace string, c UnsafeChange) {
+		plan.eachUnsafeChange((*TableChangeResponse).UnsafeChange, func(namespace string, c UnsafeChange) {
 			key := strings.Join([]string{namespace, c.Table, c.DDL, c.Reason}, "\x00")
 			if seen[key] {
 				return
@@ -1454,7 +1480,23 @@ func (r *PlanResponse) UnsafeChanges() []UnsafeChange {
 		return nil
 	}
 	var result []UnsafeChange
-	r.eachUnsafeChange(func(_ string, c UnsafeChange) {
+	r.eachUnsafeChange((*TableChangeResponse).UnsafeChange, func(_ string, c UnsafeChange) {
+		result = append(result, c)
+	})
+	return result
+}
+
+// DisclosedUnsafeChanges returns the unsafe changes a plan lists for the
+// operator's consent: UnsafeChanges without the changes the engine refuses.
+// A refused change fails the apply whatever the operator consents to, so it
+// is listed once, as refused, and never also as unsafe. Consent gates use
+// UnsafeChanges, which keeps every unsafe change.
+func (r *PlanResponse) DisclosedUnsafeChanges() []UnsafeChange {
+	if r == nil {
+		return nil
+	}
+	var result []UnsafeChange
+	r.eachUnsafeChange((*TableChangeResponse).DisclosedUnsafeChange, func(_ string, c UnsafeChange) {
 		result = append(result, c)
 	})
 	return result
@@ -1462,15 +1504,16 @@ func (r *PlanResponse) UnsafeChanges() []UnsafeChange {
 
 // eachUnsafeChange calls fn with each unsafe change in the plan and the
 // namespace it is in, in plan order: the namespace-level changes, then the
-// per-shard changes that do not repeat one of them.
-func (r *PlanResponse) eachUnsafeChange(fn func(namespace string, c UnsafeChange)) {
+// per-shard changes that do not repeat one of them. view decides which table
+// changes are unsafe and how each reads.
+func (r *PlanResponse) eachUnsafeChange(view func(*TableChangeResponse) (UnsafeChange, bool), fn func(namespace string, c UnsafeChange)) {
 	if r == nil {
 		return
 	}
 	type statement struct{ namespace, table, ddl string }
 	seen := make(map[statement]struct{})
 	add := func(namespace string, t *TableChangeResponse) {
-		unsafeChange, ok := t.UnsafeChange()
+		unsafeChange, ok := view(t)
 		if !ok {
 			return
 		}
@@ -2073,6 +2116,17 @@ func (t *TableChangeResponse) UnsafeChange() (UnsafeChange, bool) {
 	}, true
 }
 
+// DisclosedUnsafeChange returns the unsafe-change view of a table change a
+// plan lists for the operator's consent. A change the engine refuses is left
+// out: the apply fails on it whatever the operator consents to, so it is
+// disclosed once, as refused.
+func (t *TableChangeResponse) DisclosedUnsafeChange() (UnsafeChange, bool) {
+	if t.EngineBlocked() {
+		return UnsafeChange{}, false
+	}
+	return t.UnsafeChange()
+}
+
 // LintViolationResponse represents a lint violation in the HTTP response.
 type LintViolationResponse struct {
 	Message  string `json:"message"`
@@ -2103,8 +2157,13 @@ type ControlResponse struct {
 }
 
 const (
+	// ControlStatusAlreadyInProgress answers a cutover that arrived while the
+	// apply was already cutting over.
 	ControlStatusAlreadyInProgress = "already_in_progress"
-	ControlStatusAlreadyRequested  = "already_requested"
+	// ControlStatusAlreadyRequested answers a control command that joined an
+	// earlier request for the same operation still pending, so nothing new
+	// was recorded.
+	ControlStatusAlreadyRequested = "already_requested"
 	// ControlStatusStartWithdrawn answers a stop that arrived while the
 	// schema change was stopped with a start queued that had not taken effect:
 	// the stop withdrew the start, and the schema change stays stopped.

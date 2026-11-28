@@ -14,6 +14,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -148,6 +149,10 @@ type stoppedApplyCheckFixture struct {
 	apply     *storage.Apply
 	headSHA   string
 	published chan checkRunCapture
+	// mergeArmed, when set, has GitHub report the PR open for openReadsLeft
+	// more reads and closed and merged after that.
+	mergeArmed    atomic.Bool
+	openReadsLeft atomic.Int32
 	// onPublish, when set, runs as GitHub receives the nth aggregate publish,
 	// before it answers, standing in for whatever else happens meanwhile.
 	onPublish func(n int)
@@ -195,11 +200,16 @@ func newStoppedApplyCheckFixture(t *testing.T, repo string, pr int, applySHA, he
 	t.Cleanup(server.Close)
 
 	mux.HandleFunc(fmt.Sprintf("GET /repos/%s/pulls/%d", repo, pr), func(w http.ResponseWriter, _ *http.Request) {
+		state, merged := "open", f.mergeArmed.Load() && f.openReadsLeft.Add(-1) < 0
+		if merged {
+			state = "closed"
+		}
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
-			Head:  &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new(headSHA)},
-			Base:  &gh.PullRequestBranch{Ref: new("main"), SHA: new("base456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
-			User:  &gh.User{Login: new("testuser")},
-			State: new("open"),
+			Head:   &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new(headSHA)},
+			Base:   &gh.PullRequestBranch{Ref: new("main"), SHA: new("base456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
+			User:   &gh.User{Login: new("testuser")},
+			State:  &state,
+			Merged: &merged,
 		})
 	})
 	var (

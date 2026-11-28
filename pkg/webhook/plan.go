@@ -73,6 +73,7 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "no managed schema changes handled"})
 		return
 	}
+	ctx = withPlanPublication(ctx)
 
 	ackedEarly := h.acknowledgeCommandEarlyIfOwned(ctx, client, repo, pr, databaseName, tenant, installationID, deliveryID, commentID)
 
@@ -244,7 +245,11 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 
 	// Store per-database check record and update aggregate
 	headSHA, recoveredApplyOwnedCheckState, checkErr := h.storeManualPlanCheckRecord(ctx, client, repo, pr, schemaResult, planResp, environment, drift)
-	if checkErr != nil {
+	switch {
+	case errors.Is(checkErr, errPRClosed):
+		h.logger.Info("plan comment posted without stored check state because the PR is closed",
+			"repo", repo, "pr", pr, "database", schemaResult.Database, "deployment", deployment, "environment", environment)
+	case checkErr != nil:
 		h.logger.Error("failed to store plan check record", "repo", repo, "pr", pr, "database", schemaResult.Database, "deployment", deployment, "environment", environment, "error", checkErr)
 	}
 	commentData.RecoveredApplyOwnedCheckState = recoveredApplyOwnedCheckState
@@ -269,9 +274,16 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 	// visibility: with the per-database row unstored, a later recompute has no
 	// durable row to read, so the store error is logged above and not treated as
 	// a safe update.
-	if checkErr != nil && rolloutStillPending(drift) {
+	//
+	// A closed PR is the exception: close cleanup removed its check state and
+	// nothing will remove it again, so neither the fallback nor the fold runs.
+	switch {
+	case errors.Is(checkErr, errPRClosed):
+		h.logger.Info("aggregate check left alone because the PR is closed; close cleanup removed its check state",
+			"repo", repo, "pr", pr, "database", schemaResult.Database, "environment", environment, "head_sha", schemaResult.HeadSHA)
+	case checkErr != nil && rolloutStillPending(drift):
 		h.failClosedOnUnstoredRollout(ctx, client, repo, pr, schemaResult.HeadSHA, environment, drift)
-	} else if headSHA != "" {
+	case headSHA != "":
 		h.settleLeftBehindChecksBeforeFold(ctx, client, repo, pr, headSHA, schemaResult.Database, schemaResult.Type)
 		h.updateAggregateCheck(ctx, client, repo, pr, headSHA)
 	}
@@ -341,6 +353,11 @@ func planRefusedByNamespacePlacement(err error) bool {
 // re-plans every environment (namespacePlacementUnstoredSummary).
 func (h *Handler) failClosedOnNamespacePlacement(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, schemaResult *ghclient.SchemaRequestResult, environment string) {
 	headSHA, err := h.storeNamespacePlacementCheck(ctx, client, repo, pr, schemaResult, environment)
+	if errors.Is(err, errPRClosed) {
+		h.logger.Info("namespace placement refusal stored no check state because the PR is closed; the aggregate check is left alone",
+			"repo", repo, "pr", pr, "environment", environment, "database", schemaResult.Database, "head_sha", schemaResult.HeadSHA)
+		return
+	}
 	if err != nil {
 		h.logger.Error("failed to store namespace placement check record; posting a failing aggregate carrying the placement block instead, which holds the gate closed until the check is re-run or a commit is pushed",
 			"repo", repo, "pr", pr, "environment", environment, "database", schemaResult.Database, "head_sha", schemaResult.HeadSHA, "error", err)
@@ -487,7 +504,14 @@ func (h *Handler) sourcePolicyRefusalAggregateTargets(repo string, refusals map[
 func (h *Handler) recordPlanFailuresAndFold(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, headSHA string, schema *ghclient.SchemaRequestResult, planFailedEnvironments []string) {
 	planFailedUnstored := map[string]string{}
 	for _, env := range planFailedEnvironments {
-		if _, checkErr := h.storePlanFailedCheck(ctx, client, repo, pr, schema, env); checkErr != nil {
+		_, checkErr := h.storePlanFailedCheck(ctx, client, repo, pr, schema, env)
+		if errors.Is(checkErr, errPRClosed) {
+			h.logger.Info("plan failure stored no check state because the PR is closed; the aggregate check is left alone",
+				"repo", repo, "pr", pr, "head_sha", schema.HeadSHA, "database", schema.Database, "database_type", schema.Type,
+				"environment", env)
+			return
+		}
+		if checkErr != nil {
 			h.logger.Error("failed to store failing check record for an environment that could not plan; posting a blocked failing aggregate before the fold instead",
 				"repo", repo, "pr", pr, "head_sha", schema.HeadSHA, "database", schema.Database, "database_type", schema.Type,
 				"environment", env, "error", checkErr)
@@ -625,6 +649,7 @@ func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant s
 			return
 		}
 	}
+	ctx = withPlanPublication(ctx)
 
 	// Find config to get the database identity. Environments are server-owned.
 	var schemaDatabase string
@@ -776,6 +801,11 @@ func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant s
 	// primary's plan alone cannot say, so auto-plan reads this before skipping
 	// its comment.
 	rolloutHasWork := false
+	// Whether the PR was found closed when an environment went to store its
+	// check state. Close cleanup removed the PR's check state and nothing will
+	// remove it again, so a closed PR gets its plan comment but no aggregate
+	// fold and no fallback failing aggregate.
+	prClosed := false
 	multiEnvData := templates.MultiEnvPlanCommentData{
 		RequestedBy:    requestedBy,
 		Tenant:         tenant,
@@ -884,6 +914,12 @@ func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant s
 				"repo", repo, "pr", pr, "env", env, "database", schemaResult.Database, "head_sha", schemaResult.HeadSHA, "error", err)
 			multiEnvData.Errors[env] = userFacingError(err)
 			sha, checkErr := h.storeNamespacePlacementCheck(ctx, client, repo, pr, schemaResult, env)
+			if errors.Is(checkErr, errPRClosed) {
+				h.logger.Info("namespace placement refusal stored no check state because the PR is closed; its check state is not recreated",
+					"repo", repo, "pr", pr, "env", env, "database", schemaResult.Database, "head_sha", schemaResult.HeadSHA)
+				prClosed = true
+				continue
+			}
 			if checkErr != nil {
 				h.logger.Error("failed to store namespace placement check record; posting a failing aggregate carrying the placement block instead, which holds the gate closed until the check is re-run or a commit is pushed",
 					"repo", repo, "pr", pr, "env", env, "database", schemaResult.Database, "head_sha", schemaResult.HeadSHA, "error", checkErr)
@@ -917,7 +953,12 @@ func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant s
 		} else {
 			sha, recoveredApplyOwnedCheckState, checkErr = h.storeManualPlanCheckRecord(ctx, client, repo, pr, schemaResult, planResp, env, drift)
 		}
-		if checkErr != nil {
+		if errors.Is(checkErr, errPRClosed) {
+			h.logger.Info("plan stored no check state because the PR is closed; its check state is not recreated",
+				"repo", repo, "pr", pr, "env", env, "database", schemaResult.Database)
+			prClosed = true
+			sha = ""
+		} else if checkErr != nil {
 			h.logger.Error("failed to store plan check record", "repo", repo, "pr", pr, "env", env, "error", checkErr)
 			if drift.blocks() {
 				driftBlockUnstored[env] = drift.summary
@@ -962,7 +1003,11 @@ func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant s
 	// If all environments errored, no plan stored a row and headSHA is empty;
 	// the PR's head stands in, so the failures still reach the gate instead of
 	// leaving branch protection waiting for a check that will never arrive.
-	if headSHA != "" {
+	switch {
+	case prClosed:
+		h.logger.Info("aggregate check and fallback failing aggregates skipped because the PR is closed; close cleanup removed its check state",
+			"repo", repo, "pr", pr, "database", multiEnvData.Database, "head_sha", multiEnvData.HeadSHA)
+	case headSHA != "":
 		// The fold below reads stored rows only, so an environment that failed
 		// to plan while another stored a row must fail through a row of its own.
 		// A successful schema request seeded the database identity and head SHA
@@ -974,11 +1019,15 @@ func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant s
 			HeadSHA:    multiEnvData.HeadSHA,
 		}
 		h.recordPlanFailuresAndFold(ctx, client, repo, pr, headSHA, failedSchema, planFailedEnvironments)
-	} else if len(multiEnvData.Errors) > 0 {
+	case len(multiEnvData.Errors) > 0:
 		prInfo, fetchErr := client.FetchPullRequest(ctx, repo, pr)
-		if fetchErr != nil {
+		switch {
+		case fetchErr != nil:
 			h.logger.Error("failed to fetch PR for error aggregate", "repo", repo, "pr", pr, "error", fetchErr)
-		} else {
+		case prInfo.IsClosed():
+			h.logger.Info("every environment failed to plan on a closed PR; no check state is stored and no aggregate is posted",
+				"repo", repo, "pr", pr, "database", multiEnvData.Database, "head_sha", prInfo.HeadSHA, "merged", prInfo.Merged)
+		default:
 			// Every environment failed, so no row of this plan carries the head
 			// SHA or database identity. The PR's head and the config-resolved
 			// database stand in for them, so each environment that failed to
@@ -1022,33 +1071,35 @@ func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant s
 		}
 	}
 
-	// For any environment whose drift-blocking check record could not be
-	// persisted, post a failing aggregate from the in-memory drift result after
-	// the stored-row aggregate sync so a stale passing row cannot leave the gate
-	// open. Posted last so it wins over updateAggregateCheck for these envs.
-	if len(driftBlockUnstored) > 0 && multiEnvData.HeadSHA != "" {
-		h.postFailingAggregatesWithBlock(ctx, client, repo, pr, multiEnvData.HeadSHA, driftBlockUnstored, reviewTimeDeploymentDriftBlock)
-	} else if len(driftBlockUnstored) > 0 {
-		h.logger.Warn("deployment drift blocked one or more environments but no head SHA is known; the fallback failing aggregate was not posted, so an operator must re-run plan to re-establish the merge-gate block",
-			"repo", repo,
-			"pr", pr,
-			"environments", len(driftBlockUnstored))
-	}
-	if len(placementBlockUnstored) > 0 && multiEnvData.HeadSHA != "" {
-		h.postFailingAggregatesWithBlock(ctx, client, repo, pr, multiEnvData.HeadSHA, placementBlockUnstored, namespacePlacementRefusedBlock)
-	} else if len(placementBlockUnstored) > 0 {
-		h.logger.Warn("namespace placement refused one or more environments' plans but no head SHA is known; the fallback failing aggregate was not posted, so an operator must re-run plan to re-establish the merge-gate block",
-			"repo", repo,
-			"pr", pr,
-			"environments", len(placementBlockUnstored))
-	}
-	if len(pendingWorkUnstored) > 0 && multiEnvData.HeadSHA != "" {
-		h.postFailingAggregates(ctx, client, repo, pr, multiEnvData.HeadSHA, pendingWorkUnstored)
-	} else if len(pendingWorkUnstored) > 0 {
-		h.logger.Warn("a rollout target still needs the change in one or more environments but no head SHA is known; the fallback failing aggregate was not posted, so an operator must re-run plan to re-establish the merge-gate block",
-			"repo", repo,
-			"pr", pr,
-			"environments", len(pendingWorkUnstored))
+	if !prClosed {
+		// For any environment whose drift-blocking check record could not be
+		// persisted, post a failing aggregate from the in-memory drift result after
+		// the stored-row aggregate sync so a stale passing row cannot leave the gate
+		// open. Posted last so it wins over updateAggregateCheck for these envs.
+		if len(driftBlockUnstored) > 0 && multiEnvData.HeadSHA != "" {
+			h.postFailingAggregatesWithBlock(ctx, client, repo, pr, multiEnvData.HeadSHA, driftBlockUnstored, reviewTimeDeploymentDriftBlock)
+		} else if len(driftBlockUnstored) > 0 {
+			h.logger.Warn("deployment drift blocked one or more environments but no head SHA is known; the fallback failing aggregate was not posted, so an operator must re-run plan to re-establish the merge-gate block",
+				"repo", repo,
+				"pr", pr,
+				"environments", len(driftBlockUnstored))
+		}
+		if len(placementBlockUnstored) > 0 && multiEnvData.HeadSHA != "" {
+			h.postFailingAggregatesWithBlock(ctx, client, repo, pr, multiEnvData.HeadSHA, placementBlockUnstored, namespacePlacementRefusedBlock)
+		} else if len(placementBlockUnstored) > 0 {
+			h.logger.Warn("namespace placement refused one or more environments' plans but no head SHA is known; the fallback failing aggregate was not posted, so an operator must re-run plan to re-establish the merge-gate block",
+				"repo", repo,
+				"pr", pr,
+				"environments", len(placementBlockUnstored))
+		}
+		if len(pendingWorkUnstored) > 0 && multiEnvData.HeadSHA != "" {
+			h.postFailingAggregates(ctx, client, repo, pr, multiEnvData.HeadSHA, pendingWorkUnstored)
+		} else if len(pendingWorkUnstored) > 0 {
+			h.logger.Warn("a rollout target still needs the change in one or more environments but no head SHA is known; the fallback failing aggregate was not posted, so an operator must re-run plan to re-establish the merge-gate block",
+				"repo", repo,
+				"pr", pr,
+				"environments", len(pendingWorkUnstored))
+		}
 	}
 
 	slot := planCommentSlot{
@@ -1339,7 +1390,7 @@ func shardedUnsafeChanges(shards []*apitypes.ShardPlanResponse) []templates.Unsa
 			continue
 		}
 		for _, t := range sp.Changes {
-			unsafeChange, ok := t.UnsafeChange()
+			unsafeChange, ok := t.DisclosedUnsafeChange()
 			if !ok {
 				continue
 			}
@@ -1369,7 +1420,7 @@ func namespacesWithUnsafeShardChanges(shards []*apitypes.ShardPlanResponse) map[
 			continue
 		}
 		for _, t := range sp.Changes {
-			if _, ok := t.UnsafeChange(); ok {
+			if _, ok := t.DisclosedUnsafeChange(); ok {
 				namespaces[sp.Namespace] = true
 				break
 			}
@@ -1378,7 +1429,9 @@ func namespacesWithUnsafeShardChanges(shards []*apitypes.ShardPlanResponse) map[
 	return namespaces
 }
 
-// planUnsafeChanges lists a plan's unsafe changes for a comment. The view is
+// planUnsafeChanges lists a plan's unsafe changes for a comment, leaving out
+// any the engine refuses: the comment lists a refused change once, under the
+// refusal, since no consent lets it run. The view is
 // chosen per namespace. In a namespace with an unsafe per-shard change, the
 // table-level entries come from the per-shard changes, so an unsafe change
 // confined to one shard (e.g. a column drop on a single drifted shard) is still
@@ -1398,7 +1451,7 @@ func planUnsafeChanges(planResp *apitypes.PlanResponse) []templates.UnsafeChange
 			continue
 		}
 		for _, t := range sc.TableChanges {
-			if uc, ok := t.UnsafeChange(); ok {
+			if uc, ok := t.DisclosedUnsafeChange(); ok {
 				unsafe = append(unsafe, templates.UnsafeChangeData{
 					Table:      uc.Table,
 					Reason:     uc.Reason,

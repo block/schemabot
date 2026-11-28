@@ -21,7 +21,7 @@ import (
 // reason, so the CLI that sent it can say the cancel did not take effect
 // instead of waiting for an end that is not coming.
 func TestProgressByApplyIDReportsADeclinedCancel(t *testing.T) {
-	const reason = "cancel is supported for PostgreSQL index builds only: this schema change runs as plain DDL that commits or fails on its own"
+	const reason = "a running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own"
 	mock := &mockTernClient{
 		isRemote:     true,
 		progressResp: &ternv1.ProgressResponse{ApplyId: "remote-apply-declined", State: ternv1.State_STATE_RUNNING},

@@ -116,11 +116,7 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 
 	// Check for errors
 	if len(planResult.Errors) > 0 {
-		fmt.Println("Errors:")
-		for _, e := range planResult.Errors {
-			fmt.Printf("  - %s\n", e)
-		}
-		return fmt.Errorf("plan has errors")
+		return planErrorsRefusal("plan", planResult.Errors, cmd.Output)
 	}
 
 	// An apply runs on every member of a rollout, and one the server could
@@ -331,9 +327,13 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 				if !cmd.AutoApprove && !sameLockHeld(takeover, existingLock) {
 					return errLockChangedSincePrompt(cfg.Database, cfg.Type, existingLock)
 				}
-				if err := withLoading("Releasing database lock...", cmd.Output != OutputFormatJSON, func() error {
-					return client.ForceReleaseLock(ep, cfg.Database, cfg.Type)
-				}); err != nil {
+				err := withLoading("Releasing database lock...", cmd.Output != OutputFormatJSON, func() error {
+					return client.ForceReleaseLock(ep, cfg.Database, cfg.Type, existingLock.ID)
+				})
+				if errors.Is(err, client.ErrLockReplaced) {
+					return errLockReplacedSinceChecked(cfg.Database, cfg.Type, "nothing was applied", err)
+				}
+				if err != nil {
 					return fmt.Errorf("force release lock: %w", err)
 				}
 				templates.WriteLockForceReleased(cfg.Database, cfg.Type, existingLock.Owner)
@@ -563,6 +563,14 @@ const (
 	OutputFormatJSON        OutputFormat = "json"
 )
 
+// interactive reports whether the format opens the interactive watcher. Every
+// format other than log and json does, including the empty format of a
+// command built without its flag default, so the watcher and the options sent
+// with the apply read a format the same way.
+func (f OutputFormat) interactive() bool {
+	return f != OutputFormatLog && f != OutputFormatJSON
+}
+
 // WatchApplyProgressWithFormat polls the progress API by apply ID with the
 // specified output format. logHeartbeat controls the interval between progress
 // heartbeats in log mode (0 = default 10s).
@@ -579,7 +587,7 @@ func WatchApplyProgressWithFormat(ctx context.Context, endpoint, applyID, enviro
 	}
 
 	// Interactive format: use Bubbletea TUI
-	return watchApplyProgressByApplyIDWithEnvironment(endpoint, applyID, environment, allowControlActions)
+	return watchControlledApply(endpoint, applyID, environment, allowControlActions)
 }
 
 // WatchApplyProgressAfterCutover polls the progress API after cutover has been triggered.

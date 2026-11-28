@@ -56,53 +56,6 @@ func planRowSecurityTableDefinition(ctx context.Context, pool *pgxpool.Pool, nam
 	}
 }
 
-// parseDesiredFiles admits every schema file in a namespace once, through
-// pg-sprite's typed parse, which picks the planner each file belongs to: the
-// row-security planner for a file that declares row security, the ordinary
-// planner otherwise. Every later step reads the admitted value, so the
-// duplicate-table check and the plan agree on each file's table and planner by
-// construction.
-func parseDesiredFiles(namespace string, files map[string]string) (map[string]statement.DesiredFile, error) {
-	parsed := make(map[string]statement.DesiredFile, len(files))
-	for _, filename := range sortedKeys(files) {
-		desired, err := statement.ParseDesiredFile(files[filename])
-		if err != nil {
-			// The parse reads only the file's text, so whatever it refuses is
-			// fixed by editing the file: a statement the file may not hold, a
-			// schema-qualified name, or a syntax error, which pg-sprite
-			// locates at its line and column.
-			return nil, desiredFileRefusal(namespace, filename, err)
-		}
-		parsed[filename] = desired
-	}
-	return parsed, nil
-}
-
-// desiredFileRefusal is the refusal for a schema file the parser does not
-// admit. A syntax error is about one line of the file, so the refusal also
-// lists it as a problem located at that line, for a renderer that points the
-// file's author at it.
-func desiredFileRefusal(namespace, filename string, err error) error {
-	if errors.Is(err, statement.ErrRowSecurityForeignKey) {
-		// The row security path builds the file's table with no stand-in
-		// for a referenced table, so it manages no table that declares a
-		// foreign key, as it manages no live table in one.
-		return &engine.PlanRefusedError{Err: fmt.Errorf(
-			"SchemaBot does not manage row security on the table in %q/%q yet, because the file declares a foreign key; remove either the foreign key or the row security statements from the file, then plan again", namespace, filename)}
-	}
-	refusal := &engine.PlanRefusedError{Err: fmt.Errorf("plan PostgreSQL schema in %q/%q: %w", namespace, filename, err)}
-	var syntaxErr *statement.SyntaxError
-	if errors.As(err, &syntaxErr) {
-		refusal.Problems = []engine.PlanProblem{{
-			File:      namespace + "/" + filename,
-			Line:      syntaxErr.Line,
-			Message:   fmt.Sprintf("The statement has a syntax error at column %d: %s. Correct it in this file.", syntaxErr.Column, syntaxErr.Message),
-			Statement: syntaxErr.SourceLine,
-		}}
-	}
-	return refusal
-}
-
 // plannerRefusal reports a planner's decline of the declared schema as a plan
 // refusal. A planner reads the target as well as the files, so its errors mix
 // declines with failures of the connection or the role, and only the declines
@@ -114,7 +67,7 @@ func desiredFileRefusal(namespace, filename string, err error) error {
 // refusals when a planner reaches them. Each is fixed by editing the schema
 // files. Any other failure, such as a lost connection or a missing privilege,
 // is returned as it came. A file the parser does not admit never reaches a
-// planner: parseDesiredFiles refuses it first.
+// planner: parseSchemaFiles refuses it first.
 //
 // pg-sprite keeps the closed set of these refusals in its migrate package,
 // which also carries its schema change runner, so the sentinels are named here

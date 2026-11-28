@@ -485,7 +485,10 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		commentData := h.commandPlanCommentData(schemaResult, planResp, environment, requestedBy, result)
 		commentData.ScopedDatabase = result.Database
 		commentData.DeploymentDrift = rolloutPreview
-		if headSHA, checkErr := h.storePlanCheckRecord(ctx, client, repo, pr, schemaResult, planResp, environment, rollout); checkErr != nil {
+		if headSHA, checkErr := h.storePlanCheckRecord(ctx, client, repo, pr, schemaResult, planResp, environment, rollout); errors.Is(checkErr, errPRClosed) {
+			h.logger.Info("no-changes check for apply command not stored because the PR is closed; the aggregate check is left alone",
+				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment)
+		} else if checkErr != nil {
 			h.logger.Error("failed to record no-changes check for apply command",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment, "error", checkErr)
 		} else if headSHA != "" {
@@ -696,6 +699,9 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		// re-plans from the top, reacquires the lock, and reaches this gate
 		// again — so the pause is never acknowledged over unknown check state.
 		headSHA, checkRunErr := h.storeApplyCheckRecord(ctx, client, repo, pr, schemaResult, planResp, environment, rollout, runsMemberWork)
+		if errors.Is(checkRunErr, errPRClosed) {
+			return h.stopApplyOnClosedPR(ctx, client, repo, pr, installationID, database, dbType, environment, planResp.PlanID, requestedBy, result.SuppressRetryComments)
+		}
 		if checkRunErr != nil {
 			h.logger.Error("failed to store check state for copy-discard downgrade; the merge gate does not reflect the pending changes, so the command stays retryable",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType,
@@ -733,6 +739,9 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		}
 		h.postComment(repo, pr, installationID, templates.RenderPlanComment(commentData))
 		headSHA, checkRunErr := h.storeApplyCheckRecord(ctx, client, repo, pr, schemaResult, planResp, environment, rollout, runsMemberWork)
+		if errors.Is(checkRunErr, errPRClosed) {
+			return h.stopApplyOnClosedPR(ctx, client, repo, pr, installationID, database, dbType, environment, planResp.PlanID, requestedBy, result.SuppressRetryComments)
+		}
 		if checkRunErr != nil {
 			h.logger.Error("failed to create apply plan check run", "repo", repo, "pr", pr, "error", checkRunErr)
 		}
@@ -748,6 +757,9 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	// re-drive re-plans from the top, reacquires the lock, and stores again —
 	// so the apply never dispatches over unknown check state.
 	headSHA, checkErr := h.storeApplyCheckRecord(ctx, client, repo, pr, schemaResult, planResp, environment, rollout, runsMemberWork)
+	if errors.Is(checkErr, errPRClosed) {
+		return h.stopApplyOnClosedPR(ctx, client, repo, pr, installationID, database, dbType, environment, planResp.PlanID, requestedBy, result.SuppressRetryComments)
+	}
 	if checkErr != nil {
 		h.logger.Error("failed to store check state for automatic apply; the merge gate does not reflect the pending changes, so nothing was dispatched and the command stays retryable",
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType,
@@ -803,6 +815,32 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 // hands or been re-pinned is preserved. Callers stay retryable — the re-drive
 // re-plans from the top, reacquires the lock, and asks again — and do not post a
 // command error, because posting is the operation that just failed.
+// stopApplyOnClosedPR answers an apply whose check state store found the PR
+// closed. The closed-PR gate passed earlier in the command, so the PR closed
+// while the apply was being planned. Nothing has run yet: the lock this plan
+// pinned is released, since close cleanup has already run and will not
+// release it, and the author gets the same closed-PR answer the gate gives. A
+// PR that is open again by the time the answer is read stays retryable.
+func (h *Handler) stopApplyOnClosedPR(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, database, dbType, environment, planID, requestedBy string, suppressRetryComments bool) (bool, error) {
+	h.logger.Info("apply stopped before anything ran because the PR is closed; its check state is not stored and the lock is released",
+		"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment, "plan_id", planID)
+	h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, planID, "PR closed before the apply check state was stored")
+	blocked, err := h.enforceOpenPR(ctx, client, repo, pr, installationID, action.Apply, environment, requestedBy, suppressRetryComments)
+	if err != nil {
+		return true, fmt.Errorf("apply command closed-PR answer %s#%d: %w", repo, pr, err)
+	}
+	if !blocked {
+		h.logger.Warn("PR is open again after the apply found it closed; nothing was applied and the command stays retryable",
+			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment, "plan_id", planID)
+		if !suppressRetryComments {
+			h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy,
+				"The pull request was closed and reopened while this apply was being planned. Nothing was applied. Retry the command.")
+		}
+		return true, fmt.Errorf("apply command %s#%d: PR reopened after its check state store was refused", repo, pr)
+	}
+	return false, nil
+}
+
 func (h *Handler) postPendingConfirmation(
 	ctx context.Context, repo string, pr int, installationID int64,
 	database, dbType, environment, planID, body, reason string,

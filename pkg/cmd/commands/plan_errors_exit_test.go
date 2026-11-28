@@ -162,3 +162,25 @@ func TestPlanRefusalExit_NamesTheFirstEnvironmentWithErrors(t *testing.T) {
 		assert.NotContains(t, err.Error(), "staging")
 	}
 }
+
+// A refused plan run with --json has already written the plan as its
+// response, so its error reads as silent and main adds no JSON after it. It
+// still carries the reason, without the silent marker, for main to write on
+// stderr, the same as a refused storage apply.
+func TestFirstPlanRefusalForAJSONPlanCarriesTheReason(t *testing.T) {
+	results := map[string]*apitypes.PlanResponse{
+		"staging":    {Engine: "mysql", Errors: []string{"plan failed"}},
+		"production": planWithTablesAndEngine("mysql", createUsers()),
+	}
+
+	err := reportedInJSONResponse(firstPlanRefusal(results))
+	require.ErrorIs(t, err, ErrSilent)
+	var inResponse interface{ InJSONResponse() bool }
+	require.ErrorAs(t, err, &inResponse)
+	assert.True(t, inResponse.InJSONResponse())
+	assert.Contains(t, err.Error(), "plan for environment staging")
+	assert.NotContains(t, err.Error(), ErrSilent.Error(), "the sentence on stderr names the refusal, not the silent marker")
+
+	results["staging"].Errors = nil
+	require.NoError(t, reportedInJSONResponse(firstPlanRefusal(results)))
+}
