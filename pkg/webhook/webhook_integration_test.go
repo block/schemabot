@@ -252,6 +252,7 @@ func setupE2EServiceOpts(t *testing.T, appDBName string, opts e2eServiceOpts) *a
 			{"DELETE FROM checks WHERE database_name = ?", []any{appDBName}},
 			{"DELETE FROM checks WHERE repository = 'octocat/hello-world' AND pull_request = 1", nil},
 			{"DELETE FROM locks WHERE repository = 'octocat/hello-world' AND pull_request = 1", nil},
+			{"DELETE FROM plan_comments WHERE repository = 'octocat/hello-world' AND pull_request = 1", nil},
 			{"DELETE ao FROM apply_operations ao JOIN applies a ON a.id = ao.apply_id WHERE a.repository = 'octocat/hello-world' AND a.pull_request = 1", nil},
 			{"DELETE FROM applies WHERE repository = 'octocat/hello-world' AND pull_request = 1", nil},
 			{"DELETE FROM plans WHERE database_name = ?", []any{appDBName}},
@@ -1209,6 +1210,7 @@ func setupE2EServiceMultiEnv(t *testing.T, appDBName string) *api.Service {
 	_, _ = schemabotDB.ExecContext(ctx, "DELETE FROM checks WHERE database_name = ?", appDBName)
 	_, _ = schemabotDB.ExecContext(ctx, "DELETE FROM checks WHERE repository = 'octocat/hello-world' AND pull_request = 1")
 	_, _ = schemabotDB.ExecContext(ctx, "DELETE FROM locks WHERE repository = 'octocat/hello-world' AND pull_request = 1")
+	_, _ = schemabotDB.ExecContext(ctx, "DELETE FROM plan_comments WHERE repository = 'octocat/hello-world' AND pull_request = 1")
 	_, _ = schemabotDB.ExecContext(ctx, "DELETE FROM plans WHERE database_name = ?", appDBName)
 
 	stagingClient, err := tern.NewLocalClient(tern.LocalConfig{
@@ -1357,6 +1359,8 @@ func setupE2EServiceWithConfig(t *testing.T, serverConfig *api.ServerConfig) *ap
 		"DELETE FROM checks WHERE repository = 'octocat/hello-world' AND pull_request = 1")
 	_, _ = schemabotDB.ExecContext(t.Context(),
 		"DELETE FROM locks WHERE repository = 'octocat/hello-world' AND pull_request = 1")
+	_, _ = schemabotDB.ExecContext(t.Context(),
+		"DELETE FROM plan_comments WHERE repository = 'octocat/hello-world' AND pull_request = 1")
 
 	svc := api.New(st, serverConfig, nil, slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError})))
 	t.Cleanup(func() { _ = svc.Close() })

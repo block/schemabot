@@ -226,10 +226,10 @@ The CLI adds this line above the table's SQL:
 -- Table `orders` — rows ~18,402,551, size ~4.0 GiB (engine estimates)
 ```
 
-To see the structured payload, add `-o json`:
+To see the structured payload, add `--json`:
 
 ```sh
-schemabot pull -d shop -e production --table orders --catalog-detail detailed -o json
+schemabot pull -d shop -e production --table orders --catalog-detail detailed --json
 ```
 
 The pretty view keeps columns and indexes in the SQL instead of repeating them.
@@ -940,7 +940,7 @@ ever sent, and when the requests cannot be read.
     "operation": "cancel",
     "status": "failed",
     "revision": 0,
-    "error_message": "cancel is supported for PostgreSQL index builds only: this schema change runs as plain DDL that commits or fails on its own",
+    "error_message": "a running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own",
     "requested_by": "cli:alice",
     "settled_at": "2026-03-04T17:22:41Z"
   }
@@ -959,9 +959,10 @@ retrying does not fix. When the server cannot read the apply or its tasks from
 its own storage, or the apply has no deployment recorded, the route answers
 `500` with `error_code` `storage_error` and a fixed message that names the apply
 and leaves the cause in the server logs; clients retry it as a transient failure.
-`schemabot status <apply_id>` prints "No schema change found" only for the
-unknown `apply_id`. It reports every other error answer as an error and exits
-non-zero.
+`schemabot status <apply_id>` reports an unknown `apply_id` as "no schema
+change found" and exits non-zero, as it does for every other error answer.
+With `--json`, it writes the error to stdout as
+`{"error": {"code": "not_found", "message": "…"}}`.
 
 <details>
 <summary>Request and response example</summary>
@@ -2334,6 +2335,11 @@ older entries exist; increasing the limit reads further back. There is no
 pagination cursor. Remote deployment logs cap the window at 999 entries per
 source, so increasing the limit cannot always recover the whole lifecycle.
 
+An `apply_id` the server never stored answers `404` with `error_code`
+`not_found` and a message that names the ID. `schemabot logs <apply_id>`
+exits non-zero for it, and with `--json` writes
+`{"error": {"code": "not_found", "message": "…"}}` to stdout.
+
 ### Read one target's log
 
 A multi-target apply writes every target's lifecycle into one log. Add
@@ -2665,7 +2671,7 @@ complement the live snapshot; they are not a stream of every schema change
 made by any means.
 
 The CLI exposes the same reads: `schemabot status`, `databases`, `list-plans`,
-and `logs` accept `--json`; `schemabot pull` uses `-o json`.
+`logs`, and `pull` accept `--json`.
 
 ## What SchemaBot does not remember
 

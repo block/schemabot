@@ -1025,6 +1025,8 @@ func TestEnginePlanPrivilegeRefusal(t *testing.T) {
 	dsn, db := testutil.StartPostgres(t, "plan_privilege_test")
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY);
+		CREATE ROLE app_owner;
+		ALTER TABLE public.users OWNER TO app_owner;
 		CREATE ROLE plan_limited LOGIN PASSWORD 'plan_limited';
 		GRANT CONNECT, CREATE ON DATABASE plan_privilege_test TO plan_limited;
 		GRANT USAGE ON SCHEMA public TO plan_limited`)
@@ -1051,10 +1053,8 @@ func TestEnginePlanPrivilegeRefusal(t *testing.T) {
 	assert.Equal(t, engine.ExecutionModeBlocked, change.ExecutionMode)
 	assert.Contains(t, change.ModeReason, "in-place changes that need ownership",
 		"the reason must name the tier whose access is missing")
-	assert.Contains(t, change.ModeReason, "provision with: GRANT",
-		"the reason must carry the exact provisioning statement")
-	assert.Contains(t, change.ModeReason, `TO "plan_limited"`,
-		"the provisioning statement must grant the access to the engine role")
+	assert.Contains(t, change.ModeReason, `provision with: GRANT "app_owner" TO "plan_limited"`,
+		"the reason must carry the exact provisioning statement, granting the owner's access to the engine role")
 	causes := engine.BlockedCauses(change.ModeReason)
 	require.Len(t, causes, 2, "the privilege gap and the size ceiling are independent causes")
 	assert.Contains(t, causes[0], "in-place changes that need ownership", "the privilege cause comes first")
@@ -1410,7 +1410,7 @@ func TestEnginePlanUndeclaredTableIsUnsafeDrop(t *testing.T) {
 		{"events", hierarchy},
 		{"ping", cycle},
 		{"pong", cycle},
-		{"tags", `foreign key constraint(s) "events.events_tag_id_fkey" of tables that stay reference it`},
+		{"tags", `foreign key "events.events_tag_id_fkey" of a table that stays references it`},
 		{"users_history", hierarchy},
 	}
 	changes := result.Changes[0].TableChanges
@@ -1604,15 +1604,6 @@ func TestLiveTablesUnderShadowingSearchPath(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{"events", "invoices", "orders", "users"}, pulled,
 		"every live table must be enumerated, and only the partition and the extension-owned table left out, despite the shadowing search_path")
-
-	keys, err := foreignKeysFor(t.Context(), pool, "public", pulled)
-	require.NoError(t, err)
-	assert.ElementsMatch(t, []tableForeignKeys{
-		{name: "events", foreignKeys: []string{}, crossNamespaceForeignKeys: []string{}, referencedBy: []string{}},
-		{name: "invoices", foreignKeys: []string{"invoices_account_id_fkey"}, crossNamespaceForeignKeys: []string{"invoices_account_id_fkey"}, referencedBy: []string{}},
-		{name: "orders", foreignKeys: []string{"orders_user_id_fkey"}, crossNamespaceForeignKeys: []string{}, referencedBy: []string{}},
-		{name: "users", foreignKeys: []string{}, crossNamespaceForeignKeys: []string{}, referencedBy: []string{"orders_user_id_fkey"}},
-	}, keys, "every table's foreign keys must be read from the real catalog")
 
 	users, err := schemadiff.Introspect(t.Context(), pool, "public", "users")
 	require.NoError(t, err)
@@ -1851,6 +1842,8 @@ func TestEngineApplyPrivilegeRefusal(t *testing.T) {
 	dsn, db := testutil.StartPostgres(t, "privilege_test")
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY);
+		CREATE ROLE app_owner;
+		ALTER TABLE public.users OWNER TO app_owner;
 		CREATE ROLE limited LOGIN PASSWORD 'limited';
 		GRANT CONNECT ON DATABASE privilege_test TO limited;
 		GRANT USAGE ON SCHEMA public TO limited`)
@@ -1866,7 +1859,7 @@ func TestEngineApplyPrivilegeRefusal(t *testing.T) {
 	assert.Equal(t, engine.StateFailed, progress.State)
 	assert.Equal(t, "refused", progress.Metadata["phase"])
 	assert.False(t, progress.Retryable, "a refusal is permanent; the drive must not offer a retry")
-	assert.Contains(t, progress.ErrorMessage, "GRANT")
+	assert.Contains(t, progress.ErrorMessage, `provision with: GRANT "app_owner" TO "limited"`)
 }
 
 // TestEngineApplyTableNotFoundRefusal proves a change targeting a table that
@@ -2223,6 +2216,40 @@ func TestEngineCancelConcurrentIndexBuild(t *testing.T) {
 	assert.False(t, exists, "operator cancellation must not leave an invalid index")
 }
 
+// An operator cancel reaches an ADD COLUMN while it waits for an open writer
+// on the table to finish. The step's statement never runs: the apply settles
+// cancelled, the table keeps its columns, and the writer is never blocked by a
+// queued ACCESS EXCLUSIVE request.
+func TestEngineCancelStepWaitingForItsLock(t *testing.T) {
+	dsn, db := testutil.StartPostgres(t, "cancel_lock_wait_test")
+	_, err := db.ExecContext(t.Context(), "CREATE TABLE public.orders (id bigint PRIMARY KEY, ref text)")
+	require.NoError(t, err)
+	writer := holdOrdersWriter(t, db)
+	defer writer.release(t)
+
+	eng := New()
+	_, err = eng.Apply(t.Context(), applyRequest(dsn, "orders", "ALTER TABLE public.orders ADD COLUMN note text"))
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		got, progressErr := eng.Progress(t.Context(), &engine.ProgressRequest{ResumeState: &engine.ResumeState{MigrationContext: applyTaskID("orders")}})
+		return progressErr == nil && got.Metadata["lock_holder_pid"] != ""
+	}, postgresApplyDeadline, 10*time.Millisecond, "the step never reported waiting for the open writer")
+
+	result, err := eng.Cancel(t.Context(), cancelRequestFor("orders"))
+	require.NoError(t, err)
+	assert.True(t, result.Accepted)
+	assert.Equal(t, "Schema change cancelled before its statement committed", result.Message)
+
+	got := awaitPostgresProgress(t, eng, "orders")
+	assert.Equal(t, engine.StateCancelled, got.State)
+	assert.Equal(t, stepCancelledDetail, got.ErrorMessage)
+	writer.release(t)
+	var columns int
+	err = db.QueryRowContext(t.Context(), `SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'orders' AND column_name = 'note'`).Scan(&columns)
+	require.NoError(t, err)
+	assert.Zero(t, columns, "a cancelled step must leave the table unchanged")
+}
+
 // An operator cancel during a recovery build removes both the pre-existing
 // debris and the recovery build's own invalid index before settling cancelled.
 func TestEngineCancelConcurrentIndexRecoveryBuild(t *testing.T) {
@@ -2432,6 +2459,35 @@ func TestEngineApplyRefusedByAnEventTriggerFailsAtOnce(t *testing.T) {
 	assert.Equal(t, `a trigger or function in the database refused the statement on "accounts" (SQLSTATE P0001); `+
 		`its message is in the server log; change or disable it, then apply again`, failed.ErrorMessage)
 	assert.NotContains(t, failed.ErrorMessage, "DBA policy")
+}
+
+// A table whose dropped columns have used up PostgreSQL's 1,600 column
+// numbers refuses a column add, even though it has one live column. The
+// table stays at the limit on every retry, so the apply fails at once and
+// says to rebuild the table, rather than spending its retries.
+func TestEngineApplyColumnAddOnATableAtTheColumnLimitFailsAtOnce(t *testing.T) {
+	dsn, db := testutil.StartPostgres(t, "column_limit_test")
+	setupCtx, cancel := context.WithTimeout(t.Context(), postgresApplyDeadline)
+	defer cancel()
+	_, err := db.ExecContext(setupCtx, `
+		CREATE TABLE public.events (id bigint PRIMARY KEY);
+		DO $$
+		BEGIN
+			FOR i IN 1..1599 LOOP
+				EXECUTE format('ALTER TABLE public.events ADD COLUMN c%s int', i);
+				EXECUTE format('ALTER TABLE public.events DROP COLUMN c%s', i);
+			END LOOP;
+		END $$`)
+	require.NoError(t, err)
+
+	eng := New()
+	_, err = eng.Apply(t.Context(), applyRequest(dsn, "events", "ALTER TABLE public.events ADD COLUMN kind text"))
+	require.NoError(t, err)
+	failed := awaitPostgresProgress(t, eng, "events")
+	require.Equal(t, engine.StateFailed, failed.State, "progress: %+v", failed)
+	assert.False(t, failed.Retryable, "the table stays at the limit until someone rebuilds it")
+	assert.Equal(t, `"events", or one of its partitions or child tables, has reached PostgreSQL's limit of 1,600 columns, which counts dropped columns until the table is rebuilt (SQLSTATE 54011); `+
+		`copy whichever table is full into a new one to reclaim them (VACUUM FULL does not), then apply again`, failed.ErrorMessage)
 }
 
 // A concurrent index build over a function that raises on one of the table's

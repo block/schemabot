@@ -58,37 +58,35 @@ func errLockChangedSincePrompt(database, dbType string, lock *client.LockInfo) e
 		database, dbType, ui.TerminalSafeLine(lock.Owner))
 }
 
-// errForceReleaseByIDUnsupported is the refusal for a forced release that named
-// the lock it showed to a server that cannot release a lock by its ID. The
-// release is not repeated without the ID, since that would remove whichever lock
-// is held when it arrives.
-func errForceReleaseByIDUnsupported(database, dbType string) error {
-	return fmt.Errorf("this SchemaBot server cannot release a lock by its ID, so the lock on %s (%s) was not released; "+
-		"upgrade the server to release it with --force", database, dbType)
-}
-
-// forceReleaseReplacedError is the refusal for a forced release the server
-// answered with a different lock held than the one named. It reads the lock held
-// now so the operator is told who holds it, and says what is true without it
-// when the read fails.
-func forceReleaseReplacedError(ep, database, dbType string) error {
+// errLockReplacedSinceChecked is the refusal for a force release whose lock
+// was released and taken again after the command checked it. The server left
+// the lock held now as it is, so the refusal reads it and names who holds it,
+// and says what is true without the holder when that read fails. notDone says
+// what the command left undone, showLoading whether to show a spinner while
+// reading, and cause is the server's refusal, kept so --json reports its
+// error code.
+func errLockReplacedSinceChecked(ep, database, dbType, notDone string, showLoading bool, cause error) error {
 	var current *client.LockInfo
-	err := withLoading("Checking database lock...", true, func() error {
+	err := withLoading("Checking database lock...", showLoading, func() error {
 		var lockErr error
 		current, lockErr = client.GetLock(ep, database, dbType)
 		return lockErr
 	})
+	var text string
 	switch {
 	case err != nil:
-		slog.Debug("could not read the lock held now after a forced release was refused", "database", database, "database_type", dbType, "error", err)
-		return fmt.Errorf("the lock on %s (%s) changed after you were shown it, so nothing was released; run the command again to review the lock held now",
-			database, dbType)
+		slog.Debug("could not read the lock held now after a forced release was refused because the lock was taken again",
+			"database", database, "database_type", dbType, "error", err)
+		text = fmt.Sprintf("the lock on %s (%s) was released and taken again after it was checked, so %s; run the command again to review the lock held now",
+			database, dbType, notDone)
 	case current == nil:
-		return fmt.Errorf("the lock on %s (%s) changed after you were shown it and is no longer held, so nothing was released",
-			database, dbType)
+		text = fmt.Sprintf("the lock on %s (%s) was released and taken again after it was checked, and no lock is held on it now, so %s; run the command again if you still need to",
+			database, dbType, notDone)
 	default:
-		return errLockChangedSincePrompt(database, dbType, current)
+		text = fmt.Sprintf("the lock on %s (%s) was released and taken again after it was checked and is now held by %s, so %s; run the command again to review it",
+			database, dbType, ui.TerminalSafeLine(current.Owner), notDone)
 	}
+	return &refusalError{text: text, cause: cause}
 }
 
 // errLockTakeoverNeedsApproval is the refusal for a forced command that would

@@ -221,17 +221,3 @@ func TestRowSecurityShapePhrases(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, `SchemaBot does not manage row security on table "cards" yet, because it is in a foreign key relationship; remove the row security statements from its schema file, then plan again`, refusal.Error())
 }
-
-// A file that turns on row security for a table it declares a foreign key
-// on is refused with the file named and both ways forward, rather than the
-// parser's own text, so the author knows which file to change and how.
-func TestDesiredFileRefusalNamesARowSecurityForeignKey(t *testing.T) {
-	_, err := parseDesiredFiles("public", map[string]string{
-		"notes.sql": "CREATE TABLE notes (id bigint PRIMARY KEY, owner_id bigint CONSTRAINT notes_owner_fk REFERENCES owners (id));\n" +
-			"ALTER TABLE notes ENABLE ROW LEVEL SECURITY;\n" +
-			"CREATE POLICY readers ON notes FOR SELECT USING (true);\n",
-	})
-	var refused *engine.PlanRefusedError
-	require.ErrorAs(t, err, &refused)
-	assert.Equal(t, `SchemaBot does not manage row security on the table in "public"/"notes.sql" yet, because the file declares a foreign key; remove either the foreign key or the row security statements from the file, then plan again`, refused.Error())
-}

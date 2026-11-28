@@ -23,18 +23,16 @@ import (
 type lockTestServer struct {
 	held *client.LockInfo
 	// heldLater, when set, is the lock every lookup after the first finds.
-	heldLater *client.LockInfo
-	// heldLaterFrom is the number of the first lookup that finds heldLater;
-	// zero means the second.
-	heldLaterFrom int
-	// laterLookupStatus, when set, makes every lookup after the first fail
-	// with that status; a 404 reads as no lock held.
-	laterLookupStatus int
-	listed            []*client.LockInfo
-	releaseStatus     int
-	releaseBody       any
-	lookupStatus      int
-	listStatus        int
+	heldLater     *client.LockInfo
+	listed        []*client.LockInfo
+	releaseStatus int
+	releaseBody   any
+	lookupStatus  int
+	listStatus    int
+	// refuseForcedID answers a forced release that names a lock id as a
+	// server with no release pinned to a lock row does: a bad request with
+	// no error code.
+	refuseForcedID bool
 
 	releases []map[string]any
 	reads    []string
@@ -52,6 +50,11 @@ func (s *lockTestServer) start(t *testing.T) string {
 			var body map[string]any
 			assert.NoError(t, json.NewDecoder(r.Body).Decode(&body))
 			s.releases = append(s.releases, body)
+			if _, named := body["id"]; named && s.refuseForcedID && body["force"] == true {
+				w.WriteHeader(http.StatusBadRequest)
+				assert.NoError(t, json.NewEncoder(w).Encode(apitypes.ErrorResponse{Error: "id cannot be combined with force: a forced release removes whichever lock is held"}))
+				return
+			}
 			w.WriteHeader(s.releaseStatus)
 			assert.NoError(t, json.NewEncoder(w).Encode(s.releaseBody))
 		case r.Method == http.MethodGet && r.URL.Path == "/api/locks/orders/mysql":
@@ -61,12 +64,7 @@ func (s *lockTestServer) start(t *testing.T) string {
 				assert.NoError(t, json.NewEncoder(w).Encode(lockReadFailure))
 				return
 			}
-			if s.laterLookupStatus != 0 && len(s.reads) > 1 {
-				w.WriteHeader(s.laterLookupStatus)
-				assert.NoError(t, json.NewEncoder(w).Encode(lockReadFailure))
-				return
-			}
-			if s.heldLater != nil && len(s.reads) >= max(s.heldLaterFrom, 2) {
+			if s.heldLater != nil && len(s.reads) > 1 {
 				assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{"lock": s.heldLater}))
 				return
 			}

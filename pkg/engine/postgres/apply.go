@@ -160,6 +160,20 @@ type nativeApply struct {
 	// constraint; it is set only for such a statement.
 	validateMaxDuration time.Duration
 	cancelRequested     func() bool
+	// enterSingleTransactionStep records, for Cancel, that the drive has
+	// reached a step that waits outside the lock queue and then runs its one
+	// statement in one transaction (see Engine.cancelStepAwaitingLock). Nil
+	// in tests that run the executor without an engine.
+	enterSingleTransactionStep func()
+}
+
+// markSingleTransactionStep records that the change has reached its single
+// transactional statement, so a cancel during the lock wait ahead of it can
+// end the apply before the statement runs.
+func (c nativeApply) markSingleTransactionStep() {
+	if c.enterSingleTransactionStep != nil {
+		c.enterSingleTransactionStep()
+	}
 }
 
 // durationBoundedValidation reports whether the change validates a NOT VALID
@@ -561,6 +575,7 @@ func (e *Engine) runOptimisticApply(ctx context.Context, conn targetConn, change
 		ceiling = validationCeiling(e.validateMaxDuration)
 		change.validateMaxDuration = e.validateMaxDuration
 	}
+	change.enterSingleTransactionStep = func() { e.markSingleTransactionStep(key) }
 	ctx, cancel := context.WithTimeout(ctx, ceiling)
 	defer cancel()
 	// Every terminal result carries the executor's final position: the
@@ -591,7 +606,7 @@ func (e *Engine) runOptimisticApply(ctx context.Context, conn targetConn, change
 	}
 
 	var invalidErr *executor.InvalidIndexError
-	if isCancellation(err) && cancelRequested() {
+	if isCancellation(err) && cancelRequested() && !outcomeUnknown(err) {
 		// The cancellation is the operator's only when this engine recorded
 		// that it acted on the apply: a backend cancelled from outside
 		// SchemaBot is a failure the next drive retries, never a cancel
@@ -608,6 +623,12 @@ func (e *Engine) runOptimisticApply(ctx context.Context, conn targetConn, change
 		detail := cancelledIndexCleanupDetail(err)
 		if detail == "" && errors.As(err, &invalidErr) {
 			detail = invalidIndexDetail(invalidErr)
+		}
+		if detail == "" && !change.durationBoundedIndexBuild() {
+			// Outside an index build, only a step awaiting its lock is
+			// cancelled. Its one transaction either never started or
+			// rolled back, so the step changed nothing.
+			detail = stepCancelledDetail
 		}
 		if detail == "" {
 			detail = "Concurrent index build cancelled"
@@ -671,6 +692,10 @@ func (e *Engine) runOptimisticApply(ctx context.Context, conn targetConn, change
 	publish(result)
 }
 
+// stepCancelledDetail is the outcome of a step cancelled while it waited for
+// its lock: its statement did not commit, so the table is as it was.
+const stepCancelledDetail = "Cancelled before the statement committed; this step left the table unchanged"
+
 // applyFailure is the drive-facing disposition of an operational apply
 // failure: the operator detail and whether a retry can succeed. Refusals never
 // reach it — classifyRefusal consumes them first.
@@ -724,6 +749,11 @@ func classifyApplyFailure(err error, table string, validates *schemadiff.Constra
 		return applyFailure{detail: detail}
 	}
 	if detail, ok := duplicateKeyDetail(err, table); ok {
+		return applyFailure{detail: detail}
+	}
+	// A table at the column limit stays there until someone rebuilds it, so
+	// every retry of a column add meets the same limit.
+	if detail, ok := tooManyColumnsDetail(err, table); ok {
 		return applyFailure{detail: detail}
 	}
 	// An object that depends on what the statement drops keeps depending on
@@ -961,6 +991,30 @@ func duplicateKeyDetail(err error, table string) (string, bool) {
 		table, pgErr.ConstraintName)), true
 }
 
+// sqlstateTooManyColumns is the SQLSTATE of a statement that would give a
+// table more columns than PostgreSQL allows.
+const sqlstateTooManyColumns = "54011"
+
+// tooManyColumnsDetail names a table that has reached PostgreSQL's column
+// limit. The limit counts every column number the table has ever used, and a
+// dropped column keeps its number until the table is rebuilt, so a table
+// whose live columns are far under the limit can still be at it. The plan
+// builds the desired schema from scratch, where no dropped columns exist, so
+// the plan does not meet the limit and only the live table does. A column
+// added to a partitioned or inherited table is added to every partition and
+// child as well, and each one counts its own dropped columns, so the table at
+// the limit can be a child rather than the one the statement names.
+func tooManyColumnsDetail(err error, table string) (string, bool) {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != sqlstateTooManyColumns {
+		return "", false
+	}
+	return sanitizeReasonText(fmt.Sprintf(
+		"%q, or one of its partitions or child tables, has reached PostgreSQL's limit of 1,600 columns, which counts dropped columns until the table is rebuilt (SQLSTATE %s); "+
+			"copy whichever table is full into a new one to reclaim them (VACUUM FULL does not), then apply again",
+		table, sqlstateTooManyColumns)), true
+}
+
 // invalidIndexAdvice renders the operator-facing cause and next step for an
 // invalid-index verdict, matching pg-sprite's own ownership standard: a
 // removal is named only where the recovery proves the entry is a failed
@@ -1096,6 +1150,8 @@ func invalidIndexWordingFor(invalidErr *executor.InvalidIndexError, cleanup *dat
 		}
 	case executor.CodeDataFault:
 		return dataFaultIndexWording(invalidErr, cleanup)
+	case executor.CodeResourceExhausted:
+		return resourceExhaustedIndexWording(invalidErr)
 	default:
 		// CodeInvalidIndexUnproven and any future verdict fail safe with
 		// investigation steps: the index under the name may be healthy.
@@ -1178,6 +1234,38 @@ func dataFaultIndexWording(invalidErr *executor.InvalidIndexError, cleanup *data
 		w.remedyRest = rerunRemoves
 	}
 	return w
+}
+
+// resourceExhaustedIndexWording words a concurrent build that failed because
+// the server ran out of a resource or hit a configured limit. Every rerun
+// fails the same way until an operator frees the resource or raises the
+// limit, so that is the remedy's lead. The engine does not drop the leftover
+// itself, as it does for a data fault, since a server short of a resource is
+// the wrong one to send more work; the rerun's recovery removes it once it
+// proves no build holds it.
+func resourceExhaustedIndexWording(invalidErr *executor.InvalidIndexError) invalidIndexWording {
+	w := invalidIndexWording{
+		causeBefore: "index ",
+		causeAfter:  " was not built: the server ran out of a resource or hit a configured limit" + sqlstateSuffix(invalidErr.Build),
+		lead:        "free the resource or raise the limit",
+		remedyRest:  ", then re-run; the rerun removes the invalid index once it proves no build holds it",
+	}
+	if errors.Is(invalidErr.Cleanup, executor.ErrBuildLeftInvalidIndex) {
+		w.causeAfter += ", and its invalid leftover " + leftoverStillChecks(invalidErr.Build)
+	} else {
+		w.causeAfter += ", and an invalid index not proven its own holds the name"
+	}
+	return w
+}
+
+// sqlstateSuffix is the " (SQLSTATE)" a cause ends with when the server
+// reported one, which is the handle an operator searches the server log by.
+func sqlstateSuffix(err error) string {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code != "" {
+		return " (" + pgErr.Code + ")"
+	}
+	return ""
 }
 
 // quarantinedNames lists the names quarantined entries carry on the table,
@@ -1678,6 +1766,39 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		return &refusal{reason: "detach-default-partition",
 			cause:  fmt.Sprintf("%s has a DEFAULT partition, so PostgreSQL will not detach a partition from it concurrently; nothing ran", quotedTable(table)),
 			remedy: "detach the partition outside SchemaBot, then " + replanRemedy}, true
+	case executor.CodeAttachPartitionUnsupportedShape:
+		// The online attach runs one ALTER TABLE ... ATTACH PARTITION ...
+		// FOR VALUES and nothing else; nothing ran, and a retry meets the
+		// same statement.
+		return &refusal{reason: "attach-partition-unsupported-shape",
+			cause:  fmt.Sprintf("the attach to %s is not one ATTACH PARTITION ... FOR VALUES, the only form SchemaBot runs; nothing ran", quotedTable(table)),
+			remedy: "attach the partition outside SchemaBot, then " + replanRemedy}, true
+	case executor.CodeAttachPartitionTable:
+		// The table to attach is missing, is not a plain table, is already a
+		// partition or inheritance child, or lacks the parent's columns by
+		// name, type, and collation, or the parent's DEFAULT partition is not
+		// a plain table. Nothing was added, and attaching outside SchemaBot
+		// fails the same way until the table matches.
+		return &refusal{reason: "attach-partition-table",
+			cause:  fmt.Sprintf("the table to attach to %s isn't standalone or lacks the parent's columns, or the DEFAULT partition is not plain; nothing ran", quotedTable(table)),
+			remedy: "make it match, or attach outside SchemaBot when the DEFAULT partition is the cause, then " + replanRemedy}, true
+	case executor.CodeAttachPartitionDefaultWindow:
+		// Proving that the parent's DEFAULT partition holds no rows for the
+		// new range adds a CHECK to it, and from then until the attach
+		// commits a write the parent routes there with a key inside the new
+		// range fails with a check violation. SchemaBot never accepts that
+		// window on the operator's behalf; nothing was added.
+		return &refusal{reason: "attach-partition-default-window",
+			cause:  fmt.Sprintf("%s has a DEFAULT partition, so a write into the new range fails until the attach commits; nothing ran", quotedTable(table)),
+			remedy: "attach the partition outside SchemaBot, through a separately reviewed process, then " + replanRemedy}, true
+	case executor.CodeTimeZoneDrift:
+		// The planner keeps a change between timestamp and timestamptz in
+		// place only in UTC, and the session the change ran in is not; nothing
+		// ran, and only a plan made for that session's time zone changes the
+		// outcome.
+		return &refusal{reason: "time-zone-drift",
+			cause:  fmt.Sprintf("the timestamp type change on %s reached a non-UTC session, where it rewrites every row; nothing ran", quotedTable(table)),
+			remedy: replanRemedy}, true
 	case executor.CodePartitionedKeyNameTaken:
 		// The build left the occupant alone, so only an operator freeing the
 		// name, or the schema file choosing another, changes the outcome.
@@ -1838,6 +1959,15 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		return &refusal{reason: "data-fault",
 			cause:  fmt.Sprintf("the rows of %s do not fit the shape the planned statement gives them", quotedTable(table)),
 			remedy: "correct the data or the statement, then " + replanRemedy}, true
+	case executor.CodeResourceExhausted:
+		// The server ran out of a resource or hit a configured limit (disk,
+		// memory, temp_file_limit). Every rerun fails the same way until an
+		// operator frees the resource or raises the limit. The typed
+		// invalid-index path replaces this cause and remedy with the index's
+		// own; this mapping keeps the vocabulary total.
+		return &refusal{reason: "resource-exhausted",
+			cause:  fmt.Sprintf("the server ran out of a resource or hit a configured limit while changing %s", quotedTable(table)),
+			remedy: "free the resource or raise the limit, then re-run"}, true
 	case executor.CodeBudgetStatementExceeded:
 		// Normally consumed upstream by the typed BudgetError arm, which
 		// renders the budget's own figures; this mapping keeps the outcome
@@ -1875,12 +2005,14 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		executor.CodeInvalidIndexBuilderUnobservable, executor.CodeInvalidIndexUnproven,
 		executor.CodePartitionedIndexUnsettled, executor.CodePartitionedKeyUnsettled,
 		executor.CodePartitionedForeignKeyUnsettled, executor.CodePartitionedForeignKeyLeafChanged,
-		executor.CodeDetachInterrupted, executor.CodeExecutionFailed:
+		executor.CodeDetachInterrupted, executor.CodeSlotLagExceeded, executor.CodeExecutionFailed:
 		// Operational outcomes: a bounded lock race, the caller's own
 		// context ending or an external stop, an invalid-index state a retry
 		// recovers or an operator clears or waits out, a partitioned index,
 		// key, or foreign key build that a rerun resumes, a concurrent detach that running the
-		// same statement again finishes, or a failure outside the typed set. A retry can succeed once conditions change, so
+		// same statement again finishes, a copy-and-swap run stopped at the
+		// slot lag ceiling that resumes once the lag drops, or a failure
+		// outside the typed set. A retry can succeed once conditions change, so
 		// none is a permanent refusal.
 		return nil, true
 	}
@@ -2334,6 +2466,7 @@ func executeOptimistic(ctx context.Context, conn targetConn, change nativeApply,
 		if change.validateMaxDuration <= 0 {
 			return fmt.Errorf("validate reviewed constraint %q on PostgreSQL table %q: validation bound is not set", change.validates.Constraint, change.table)
 		}
+		change.markSingleTransactionStep()
 		if err := executor.ExecuteNativeValidatingWithProgress(ctx, pool, table, statement, executor.Budget{
 			LockTimeout: validationLockBudget(change.validateMaxDuration), StatementTimeout: change.validateMaxDuration,
 		}, executor.DefaultRetryPolicy(), *change.validates, tracker); err != nil {
@@ -2346,6 +2479,7 @@ func executeOptimistic(ctx context.Context, conn targetConn, change nativeApply,
 		// pg-sprite reads the index again under the table's lock and
 		// refuses with ErrAdoptedIndexDrift, attaching nothing, when it no
 		// longer has the definition the plan matched.
+		change.markSingleTransactionStep()
 		if err := executor.ExecuteNativeAdoptingWithProgress(ctx, pool, table, statement, executor.Budget{
 			LockTimeout: optimisticLockTimeout, StatementTimeout: optimisticStatementLimit,
 		}, executor.DefaultRetryPolicy(), *change.adopts, tracker); err != nil {
@@ -2365,6 +2499,7 @@ func executeOptimistic(ctx context.Context, conn targetConn, change nativeApply,
 		}
 		return nil
 	}
+	change.markSingleTransactionStep()
 	if err := executor.ExecuteNativeWithProgress(ctx, pool, table, statement, executor.Budget{
 		LockTimeout: optimisticLockTimeout, StatementTimeout: optimisticStatementLimit,
 	}, executor.DefaultRetryPolicy(), tracker); err != nil {

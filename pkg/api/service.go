@@ -344,6 +344,18 @@ type Service struct {
 	// against any still-live per-driver observer.
 	OnApplyTerminalSummary ApplyTerminalSummaryCallback
 
+	// OnMergeGateRecorded is called after a drive tail durably records a
+	// merge gate request. A merge gate consumer registers it to start draining
+	// at once instead of on its next poll; the durable request row stays the
+	// source of truth, so a lost wake-up only costs poll latency, never the
+	// fan-out.
+	//
+	// Registration doubles as the drive tails' consumer signal: when nil,
+	// nothing on this server drains requests or refreshes PR check state, so
+	// drive tails skip recording entirely. Implementations must be non-blocking and safe
+	// for concurrent drivers.
+	OnMergeGateRecorded func()
+
 	pendingObserverMu sync.Mutex
 	pendingObservers  map[pendingObserverKey]*pendingObserverEntry
 

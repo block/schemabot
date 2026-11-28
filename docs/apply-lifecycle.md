@@ -269,6 +269,27 @@ such as a table to drop going quiet. Follow it, then plan again; repeating the
 request before then gets the same answer. A `5xx` is a server fault, and a
 retry may succeed.
 
+When the refusal is about statements in the schema files, `problems` lists
+each one, and `plan --json` repeats the list in its error:
+
+```json
+{
+  "error": "plan failed: SchemaBot can't plan the schema files. Fix this problem, then plan again:\n- app/orders.sql, line 2: SchemaBot doesn't manage this comment. Remove the statement from the file, and manage the comment outside SchemaBot.",
+  "error_code": "schema_refused",
+  "problems": [
+    {
+      "file": "app/orders.sql",
+      "line": 2,
+      "message": "SchemaBot doesn't manage this comment. Remove the statement from the file, and manage the comment outside SchemaBot.",
+      "statement": "COMMENT ON TABLE orders IS 'customer orders'"
+    }
+  ]
+}
+```
+
+A remote data plane lists at most 25 statements and counts the rest in
+`problems_omitted`.
+
 In a rollout, a member the engine refuses is listed under the rollout's
 members needing attention, with the refusal as its detail, and the response
 is `200` for the members that planned. The pull request's plan comment names

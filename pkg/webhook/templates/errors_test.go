@@ -600,7 +600,7 @@ func TestRenderGenericErrorListsPlanProblems(t *testing.T) {
 	})
 
 	assert.Contains(t, comment, "## "+glyph.Failed+" Plan Failed")
-	assert.Contains(t, comment, "SchemaBot can't plan 1 statement in the schema files:")
+	assert.Contains(t, comment, "SchemaBot can't plan the schema files. Fix this problem:")
 	assert.Contains(t, comment, "**`testapp/orders.sql`, line 3:** Triggers are not managed.\n```sql\nCREATE TRIGGER t BEFORE UPDATE ON orders\n```")
 	assert.Contains(t, comment, "Fix them in the schema files and push a commit.")
 	assert.NotContains(t, comment, "### Error")

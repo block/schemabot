@@ -74,16 +74,20 @@ func TestEnginePlanForeignKeys(t *testing.T) {
 		`ALTER TABLE "public"."refunds" VALIDATE CONSTRAINT "refunds_order_id_fkey"`,
 	}, executableDDL(t, result, "refunds"), "the foreign key on a new column runs after the column is added")
 
+	assert.Equal(t, []string{
+		"ALTER TABLE public.payments DROP CONSTRAINT payments_order_id_fkey",
+	}, executableDDL(t, result, "payments"), "the undeclared live foreign key is planned to run as a drop")
 	dropFK, ok := byDDL["ALTER TABLE public.payments DROP CONSTRAINT payments_order_id_fkey"]
 	require.True(t, ok, "the undeclared live foreign key is planned as a drop")
 	assert.Empty(t, dropFK.ExecutionMode, dropFK.ModeReason)
-	assert.True(t, dropFK.IsUnsafe)
+	assert.True(t, dropFK.IsUnsafe, "a foreign-key drop needs --allow-unsafe")
 	assert.Equal(t, `statement drops foreign key "payments_order_id_fkey" from table "payments": rows written after the drop are not checked against FOREIGN KEY (order_id) REFERENCES orders(id), so they can point at rows that do not exist`, dropFK.UnsafeReason)
+	assert.Contains(t, dropFK.Metadata, reviewedDropMetadataKey, "the plan records the key it reviewed, so the apply can check it")
 
 	dropCrossNamespaceFK, ok := byDDL["ALTER TABLE public.invoices DROP CONSTRAINT invoices_account_id_fkey"]
 	require.True(t, ok, "the undeclared foreign key into another namespace is planned as a drop")
 	assert.Equal(t, engine.ExecutionModeBlocked, dropCrossNamespaceFK.ExecutionMode)
-	assert.Equal(t, `statement for table "invoices" drops foreign key "invoices_account_id_fkey", which references another namespace, so a schema file cannot declare it and SchemaBot does not drop it; the plan stays blocked until the key is removed outside SchemaBot through a separately reviewed process`, dropCrossNamespaceFK.ModeReason)
+	assert.Equal(t, `statement for table "invoices" drops foreign key "invoices_account_id_fkey", which a schema file cannot declare because it references another namespace or references its own table through a standalone unique index, so SchemaBot does not drop it; the plan stays blocked until the key is removed outside SchemaBot through a separately reviewed process`, dropCrossNamespaceFK.ModeReason)
 
 	assert.Equal(t, []string{
 		"CREATE TABLE public.shipments (id bigint PRIMARY KEY, order_id bigint NOT NULL REFERENCES public.orders (id))",
@@ -505,9 +509,10 @@ func TestEngineRollbackKeepsForeignKeys(t *testing.T) {
 	assert.True(t, foreignKeyValidated(t, db, "orders_user_id_fkey"))
 }
 
-// An owner adds a foreign key and the apply runs it. Rolling back plans the
-// key's drop as an unsafe step, and the apply drops the key, so a fresh plan
-// against the original files is empty.
+// An owner adds a foreign key and the apply runs it, and then the change is
+// reverted, the way a revert of the pull request does: rolling back plans the
+// key's drop as an unsafe step, and the apply drops it. A row the key
+// rejected now lands, and a fresh plan of the originals is empty.
 func TestEngineRollbackOfAnAddedForeignKeyDropsIt(t *testing.T) {
 	const database = "rollback_added_foreign_key_test"
 	dsn, db := testutil.StartPostgres(t, database)
@@ -531,23 +536,68 @@ func TestEngineRollbackOfAnAddedForeignKeyDropsIt(t *testing.T) {
 		assert.Equal(t, engine.StateCompleted, progress.State, progress.ErrorMessage)
 	}
 
-	rollback := planForeignKeyFiles(t, eng, database, dsn, forward.Changes[0].OriginalFiles)
+	originals := forward.Changes[0].OriginalFiles
+	rollback := planForeignKeyFiles(t, eng, database, dsn, originals)
+	assert.Equal(t, []string{"ALTER TABLE public.orders DROP CONSTRAINT orders_user_id_fkey"}, executableDDL(t, rollback, "orders"))
 	require.Len(t, rollback.Changes, 1)
 	require.Len(t, rollback.Changes[0].TableChanges, 1)
 	drop := rollback.Changes[0].TableChanges[0]
 	assert.Equal(t, "ALTER TABLE public.orders DROP CONSTRAINT orders_user_id_fkey", drop.DDL)
 	assert.Empty(t, drop.ExecutionMode, drop.ModeReason)
 	assert.True(t, drop.IsUnsafe)
+
 	outcomes = applyPlannedSteps(t, eng, dsn, rollback)
 	require.Len(t, outcomes, 1)
 	assert.Equal(t, engine.StateCompleted, outcomes[0].State, outcomes[0].ErrorMessage)
-
 	var keys int
 	require.NoError(t, db.QueryRowContext(t.Context(),
 		`SELECT count(*) FROM pg_constraint WHERE conname = 'orders_user_id_fkey'`).Scan(&keys))
 	assert.Zero(t, keys, "the apply dropped the key")
-	converged := planForeignKeyFiles(t, eng, database, dsn, forward.Changes[0].OriginalFiles)
+	_, err = db.ExecContext(t.Context(), `INSERT INTO public.orders VALUES (11, 2)`)
+	require.NoError(t, err, "the dropped key no longer rejects the row")
+
+	converged := planForeignKeyFiles(t, eng, database, dsn, originals)
 	assert.True(t, converged.NoChanges, "the rollback converged, got %+v", converged.Changes)
+}
+
+// An owner changes a live foreign key to cascade deletes. The plan replaces
+// the key in one statement that drops it and adds the new one without
+// checking existing rows, so writes are never checked against no key, then
+// validates it; the apply runs both, and the key cascades afterward.
+func TestEngineApplyChangedForeignKey(t *testing.T) {
+	const database = "apply_changed_foreign_key_test"
+	dsn, db := testutil.StartPostgres(t, database)
+	_, err := db.ExecContext(t.Context(), `
+		CREATE TABLE public.users (id bigint PRIMARY KEY);
+		CREATE TABLE public.orders (id bigint PRIMARY KEY, user_id bigint NOT NULL REFERENCES public.users (id));
+		INSERT INTO public.users VALUES (1);
+		INSERT INTO public.orders VALUES (10, 1)`)
+	require.NoError(t, err)
+	files := map[string]string{
+		"users.sql":  "CREATE TABLE users (id bigint PRIMARY KEY)",
+		"orders.sql": "CREATE TABLE orders (id bigint PRIMARY KEY, user_id bigint NOT NULL REFERENCES users (id) ON DELETE CASCADE)",
+	}
+	eng := New()
+
+	plan := planForeignKeyFiles(t, eng, database, dsn, files)
+	assert.Equal(t, []string{
+		"ALTER TABLE public.orders DROP CONSTRAINT orders_user_id_fkey, ADD CONSTRAINT orders_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users (id) ON DELETE CASCADE NOT VALID",
+		"ALTER TABLE public.orders VALIDATE CONSTRAINT orders_user_id_fkey",
+	}, executableDDL(t, plan, "orders"))
+	outcomes := applyPlannedSteps(t, eng, dsn, plan)
+	require.Len(t, outcomes, 2)
+	for _, progress := range outcomes {
+		assert.Equal(t, engine.StateCompleted, progress.State, progress.ErrorMessage)
+	}
+
+	assert.True(t, foreignKeyValidated(t, db, "orders_user_id_fkey"))
+	_, err = db.ExecContext(t.Context(), `DELETE FROM public.users WHERE id = 1`)
+	require.NoError(t, err)
+	var orders int
+	require.NoError(t, db.QueryRowContext(t.Context(), `SELECT count(*) FROM public.orders`).Scan(&orders))
+	assert.Zero(t, orders, "the changed key cascades the delete")
+	replan := planForeignKeyFiles(t, eng, database, dsn, files)
+	assert.True(t, replan.NoChanges, "the changed key matches the file, got %+v", replan.Changes)
 }
 
 // An owner removes a foreign key from the schema file and reviews the plan

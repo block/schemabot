@@ -72,10 +72,10 @@ func writePlanProblems(sb *strings.Builder, refused RefusedStatements, budget *p
 	if listed == 0 {
 		return false
 	}
-	fmt.Fprintf(sb, "%s **SchemaBot can't plan %s in the schema files:**\n\n", glyph.Failed, statementCount(refused.total()))
+	fmt.Fprintf(sb, "%s **SchemaBot can't plan the schema files. %s:**\n\n", glyph.Failed, engine.FixProblemsHeading(refused.total()))
 	sb.WriteString(entries.String())
 	if hidden := refused.total() - listed; hidden > 0 {
-		fmt.Fprintf(sb, "…and %s more.\n\n", statementCount(hidden))
+		fmt.Fprintf(sb, "…and %s.\n\n", engine.MoreProblems(hidden))
 	}
 	return true
 }
@@ -126,11 +126,4 @@ func statementExcerpt(statement string) string {
 		first += " …"
 	}
 	return first
-}
-
-func statementCount(n int) string {
-	if n == 1 {
-		return "1 statement"
-	}
-	return fmt.Sprintf("%d statements", n)
 }
