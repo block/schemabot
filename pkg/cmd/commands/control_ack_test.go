@@ -145,10 +145,10 @@ func TestControlCommandsAcknowledgeInJSON(t *testing.T) {
 	}
 }
 
-// A refusal under --json leaves stdout empty and fails the command, so a
-// script reading stdout never mistakes a refused command for an acknowledged
-// one. A freeze refusal travels in the error rather than as the text template.
-func TestControlCommandsPrintNothingOnARefusalInJSON(t *testing.T) {
+// A refusal under --json writes no acknowledgement and fails the command, so
+// the only document on stdout is the JSON error main writes from it. A freeze
+// refusal travels in the error rather than as the text template.
+func TestControlCommandsAcknowledgeNothingOnARefusalInJSON(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		operation  string

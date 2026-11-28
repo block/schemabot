@@ -1651,8 +1651,8 @@ $ schemabot cutover apply-example-73 -e staging --json
 | `no_change` | The apply is already where the command would put it, so nothing was sent |
 
 `state` is the apply's state when the command read it, before the request.
-A refused command prints nothing to stdout, writes the reason to stderr, and
-exits non-zero.
+A refused command prints no acknowledgement. It writes the refusal to stdout
+as the JSON error shown above and exits non-zero.
 
 `plan` exits non-zero when any environment's plan is one `apply` refuses
 whatever its flags: the plan reports errors, a rollout member needs attention,
