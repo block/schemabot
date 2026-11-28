@@ -102,7 +102,7 @@ func TestEnumTypeChangesTakeThePlannerVerdict(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, changes, 1)
 		assert.Equal(t, engine.ExecutionModeBlocked, changes[0].ExecutionMode)
-		assert.Equal(t, `adding label "paid" to enum type "order_status" needs an execution path SchemaBot's PostgreSQL support does not provide yet`, changes[0].ModeReason)
+		assert.Equal(t, `adding label 'paid' to enum type "order_status" needs an execution path SchemaBot's PostgreSQL support does not provide yet`, changes[0].ModeReason)
 	})
 }
 

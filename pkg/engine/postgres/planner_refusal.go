@@ -96,7 +96,7 @@ func operationRefusalReason(decisions []planner.Decision, table string) (reason 
 	if len(causes) == 0 {
 		return "", nil, false
 	}
-	reason = fmt.Sprintf("statement for table %q is refused: %s, then plan again", table, strings.Join(causes, "; and "))
+	reason = fmt.Sprintf("statement for table %s is refused: %s, then plan again", quoteName(table), strings.Join(causes, "; and "))
 	return engine.SanitizeBlockedCause(singleLine(reason)), nil, true
 }
 

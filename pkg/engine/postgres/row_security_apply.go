@@ -205,7 +205,7 @@ type rowSecurityShapeError struct {
 }
 
 func (e *rowSecurityShapeError) Error() string {
-	return fmt.Sprintf("SchemaBot does not manage row security on table %q yet, because %s; %s", e.table, e.why, e.next)
+	return fmt.Sprintf("SchemaBot does not manage row security on table %s yet, because %s; %s", quoteName(e.table), e.why, e.next)
 }
 
 // rowSecurityShapePhrases says, in the operator's terms, what about a table
@@ -307,8 +307,8 @@ func readsMissingTable(err error, table string) (error, bool) {
 		return nil, false
 	}
 	return errors.New(sanitizeReasonText(fmt.Sprintf(
-		"table %q reads a table the target does not have yet (%s). The plan proves the create on the target, so a table its statements read must already exist there: apply that table first, then add %q in a later change",
-		table, pgErr.Message, table))), true
+		"table %s reads a table the target does not have yet (%s). The plan proves the create on the target, so a table its statements read must already exist there: apply that table first, then add %s in a later change",
+		quoteName(table), pgErr.Message, quoteName(table)))), true
 }
 
 // blockedCreateWithRowSecurity is the create of desired, shown as the file
@@ -454,7 +454,7 @@ type mixedRowSecurityChangeError struct {
 }
 
 func (e *mixedRowSecurityChangeError) Error() string {
-	return fmt.Sprintf("table %q changes its row security and its definition in one file, which SchemaBot cannot run as one reviewed change; change the row security in one pull request and the table in another", e.table)
+	return fmt.Sprintf("table %s changes its row security and its definition in one file, which SchemaBot cannot run as one reviewed change; change the row security in one pull request and the table in another", quoteName(e.table))
 }
 
 func (e *mixedRowSecurityChangeError) Is(target error) bool {

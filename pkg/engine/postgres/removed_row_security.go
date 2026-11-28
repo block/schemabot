@@ -165,9 +165,9 @@ type removedRowSecurityError struct {
 }
 
 func (e *removedRowSecurityError) Error() string {
-	return fmt.Sprintf("add ALTER TABLE %s DISABLE ROW LEVEL SECURITY; to %s on table %q, or declare the row security the table keeps. "+
+	return fmt.Sprintf("add ALTER TABLE %s DISABLE ROW LEVEL SECURITY; to %s on table %s, or declare the row security the table keeps. "+
 		"The schema file SchemaBot last applied declared this table's row security, and a file without row security clauses leaves it as it is",
-		pgx.Identifier{e.table}.Sanitize(), removalOf(e.live), e.table)
+		pgx.Identifier{e.table}.Sanitize(), removalOf(e.live), quoteName(e.table))
 }
 
 // removalOf names what the removal does to a table's row security, such as

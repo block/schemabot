@@ -240,7 +240,7 @@ type tableRefusal struct {
 }
 
 func (r *tableRefusal) Error() string {
-	return fmt.Sprintf("schema %q table %q: %s", r.namespace, r.table, r.detail)
+	return fmt.Sprintf("schema %s table %s: %s", quoteName(r.namespace), quoteName(r.table), r.detail)
 }
 
 func (r *tableRefusal) Unwrap() error { return r.cause }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 
 	"github.com/block/pg-sprite/pkg/diffplan"
 	pgplan "github.com/block/pg-sprite/pkg/plan"
@@ -108,7 +109,7 @@ func enumTypeChanges(database, namespace string, report pgplan.Report, parser dd
 // planner did not route to a path SchemaBot runs. It names the label, so a
 // type gaining several labels lists one distinct line per statement.
 func enumLabelBlockedReason(typeName, label string) string {
-	return fmt.Sprintf("adding label %q to enum type %q needs an execution path SchemaBot's PostgreSQL support does not provide yet", label, typeName)
+	return fmt.Sprintf("adding label %s to enum type %s needs an execution path SchemaBot's PostgreSQL support does not provide yet", enumLabelLiteral(label), quoteName(typeName))
 }
 
 // blockEnumTypeWithoutAccess proves, at plan time, that the connected role
@@ -158,4 +159,11 @@ func refuseEnumTypeDeclaredTwice(namespace string, files map[string]pgstatement.
 		declaredBy[enumType.Name()] = filename
 	}
 	return nil
+}
+
+// enumLabelLiteral renders an enum label the way PostgreSQL writes it in
+// SQL: a label is a string constant, not a name, so it is wrapped in single
+// quotes with an embedded single quote doubled.
+func enumLabelLiteral(label string) string {
+	return "'" + strings.ReplaceAll(label, "'", "''") + "'"
 }

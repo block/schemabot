@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"math"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -703,9 +702,12 @@ func TestQuotedTableBoundsEscapedNames(t *testing.T) {
 	}{
 		{name: "ordinary name", table: "users", want: `"users"`},
 		{name: "maximal plain name", table: longest, want: `"` + longest + `"`},
-		{name: "escapes within the width", table: `us"ers`, want: `"us\"ers"`},
-		{name: "quotes throughout", table: strings.Repeat(`"`, maxIdentifierLength), want: `"` + strings.Repeat(`\"`, 30) + `..."`},
-		{name: "multi-byte runes behind escapes", table: strings.Repeat(`\`, 20) + strings.Repeat("é", 21), want: `"` + strings.Repeat(`\\`, 20) + strings.Repeat("é", 10) + `..."`},
+		{name: "an embedded quote is doubled", table: `us"ers`, want: `"us""ers"`},
+		{name: "a backslash is left as written", table: `back\slash`, want: `"back\slash"`},
+		{name: "quotes throughout", table: strings.Repeat(`"`, maxIdentifierLength), want: `"` + strings.Repeat(`""`, 30) + `..."`},
+		{name: "multi-byte runes behind doubled quotes", table: strings.Repeat(`"`, 20) + strings.Repeat("é", 21), want: `"` + strings.Repeat(`""`, 20) + strings.Repeat("é", 10) + `..."`},
+		{name: "a control character is escaped", table: "a\nb", want: `"a\nb"`},
+		{name: "a byte that is not UTF-8 is escaped", table: "caf\xe9", want: `"caf\xe9"`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -718,7 +720,7 @@ func TestQuotedTableBoundsEscapedNames(t *testing.T) {
 	}
 }
 
-// A cut never lands inside an escape sequence, because the kept prefix is
+// A cut never lands between the two quotes that stand for one, because the kept prefix is
 // requoted rather than sliced out of the quoted form, and a width too narrow
 // for anything but the mark still gets the mark, so a cause always shows
 // where a name stood. Every rendering is therefore a well-formed quoted
@@ -731,9 +733,9 @@ func TestBoundedQuoteCutsBetweenEscapes(t *testing.T) {
 		width int
 		want  string
 	}{
-		{name: "fits", ident: `ab"cd`, width: 8, want: `"ab\"cd"`},
+		{name: "fits", ident: `ab"cd`, width: 8, want: `"ab""cd"`},
 		{name: "cut before the escape it cannot fit", ident: `ab"cd`, width: 7, want: `"ab..."`},
-		{name: "cut keeps a whole escape when it fits", ident: `ab"cdef`, width: 9, want: `"ab\"..."`},
+		{name: "cut keeps a whole doubled quote when it fits", ident: `ab"cdef`, width: 9, want: `"ab""..."`},
 		{name: "cut that would land between the halves of an escape", ident: `a"""`, width: 7, want: `"a..."`},
 		{name: "width below the mark still gets the mark", ident: "users", width: 3, want: `"..."`},
 		{name: "empty name", ident: "", width: 2, want: `""`},
@@ -744,8 +746,8 @@ func TestBoundedQuoteCutsBetweenEscapes(t *testing.T) {
 
 			assert.Equal(t, tt.want, got)
 			assert.True(t, utf8.ValidString(got))
-			text, err := strconv.Unquote(got)
-			require.NoError(t, err, "a cut leaves a well-formed quoted string: %s", got)
+			text, err := unquoteName(got)
+			require.NoError(t, err, "a cut leaves a well-formed quoted name: %s", got)
 			kept := strings.TrimSuffix(text, "...")
 			assert.True(t, strings.HasPrefix(tt.ident, kept), "the kept text %q is a prefix of the identifier %q", kept, tt.ident)
 		})
@@ -837,7 +839,13 @@ func TestInvalidIndexNamesCutsTheIndexLast(t *testing.T) {
 // swept as refusals, with the step clauses they can carry, by
 // TestEveryRefusalLeadSurvivesStatusReasonClamp.
 func TestInvalidIndexDetailKeepsItsRemedyLeadInsideTheClamp(t *testing.T) {
-	widest := strings.Repeat(`"`, maxIdentifierLength)
+	for _, fixture := range identifierFixtures() {
+		t.Run(fixture.name, func(t *testing.T) { invalidIndexLeadsInsideTheClamp(t, fixture) })
+	}
+}
+
+func invalidIndexLeadsInsideTheClamp(t *testing.T, fixture identifierFixture) {
+	widest := fixture.ident
 	verdicts := map[string]*executor.InvalidIndexError{
 		"own leftover":                       {Cleanup: executor.ErrBuildLeftInvalidIndex},
 		"own leftover the bound cancelled":   {Build: &executor.BudgetError{Cause: executor.CauseStatement, Budget: 36 * time.Hour}, Cleanup: executor.ErrBuildLeftInvalidIndex},
@@ -856,7 +864,7 @@ func TestInvalidIndexDetailKeepsItsRemedyLeadInsideTheClamp(t *testing.T) {
 			detail := invalidIndexDetail(verdict)
 			_, remedy := invalidIndexAdvice(verdict, nil, "")
 
-			assert.NotContains(t, detail, widest, "no verdict renders an identifier raw")
+			fixture.assertNotRaw(t, detail)
 			lead := clauseSeparator + remedyLead(remedy)
 			at := strings.Index(detail, lead)
 			require.GreaterOrEqual(t, at, 0, detail)
@@ -1440,12 +1448,17 @@ const widestCreateSet = math.MaxInt32
 // renders it raw, fails here rather than on an operator's screen: an
 // identifier of legal length is always narrower raw than quoted, so the
 // width check alone cannot tell the two apart, and the detail is also
-// checked for the quoted form itself. The raw-form check discriminates
-// because the fixture is made of quote characters, which quoting escapes: a
-// plain fixture's quoted form would contain the fixture verbatim, so this
-// spelling is what the check relies on.
+// checked for the quoted form itself. The sweep runs once per spelling
+// identifierFixtures returns: the widest for the width check, and a probe
+// whose raw form a quoted rendering can never contain for the raw check.
 func TestEveryRefusalLeadSurvivesStatusReasonClamp(t *testing.T) {
-	widest := strings.Repeat(`"`, maxIdentifierLength)
+	for _, fixture := range identifierFixtures() {
+		t.Run(fixture.name, func(t *testing.T) { sweepRefusalLeads(t, fixture) })
+	}
+}
+
+func sweepRefusalLeads(t *testing.T, fixture identifierFixture) {
+	widest := fixture.ident
 	type sweepCase struct {
 		cause error
 		// pastFirstStep marks a refusal a step after the CREATE TABLE can
@@ -1528,7 +1541,7 @@ func TestEveryRefusalLeadSurvivesStatusReasonClamp(t *testing.T) {
 
 				require.NotNil(t, r)
 				require.NotEmpty(t, r.detail)
-				assert.NotContains(t, r.detail, widest, "no refusal renders an identifier raw")
+				fixture.assertNotRaw(t, r.detail)
 				if !tc.typedSentence && !tc.namesIndex {
 					assert.Contains(t, r.detail, quotedTable(widest), "a refusal that names the table renders it quoted and bounded")
 				}

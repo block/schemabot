@@ -793,8 +793,8 @@ func raisedByDatabaseCodeDetail(err error, table string) (string, bool) {
 		return "", false
 	}
 	return sanitizeReasonText(fmt.Sprintf(
-		"a trigger or function in the database refused the statement on %q (SQLSTATE %s); its message is in the server log; change or disable it, then apply again",
-		table, code)), true
+		"a trigger or function in the database refused the statement on %s (SQLSTATE %s); its message is in the server log; change or disable it, then apply again",
+		quoteName(table), code)), true
 }
 
 // raisedByDatabaseCode returns the SQLSTATE of a failure that a trigger or
@@ -852,8 +852,8 @@ func missingGrantDetail(err error, table string) (string, bool) {
 		return "", false
 	}
 	return sanitizeReasonText(fmt.Sprintf(
-		"the engine role lacks a privilege the statement on %q needs, such as REFERENCES on the table a foreign key references; the server log names it; grant it, then retry",
-		table)), true
+		"the engine role lacks a privilege the statement on %s needs, such as REFERENCES on the table a foreign key references; the server log names it; grant it, then retry",
+		quoteName(table))), true
 }
 
 // catalogErrorLogAttrs returns the server's DETAIL and HINT for a refusal
@@ -912,15 +912,15 @@ func dependentObjectsDetail(err error, table string) (string, bool) {
 	dependents := singleLine(strings.Join(strings.FieldsFunc(pgErr.Detail, func(r rune) bool { return r == '\n' }), ", "))
 	if dependents == "" {
 		return sanitizeReasonText(fmt.Sprintf(
-			"other objects depend on what the statement on %q drops, such as a publication that names the column; the server log names them; remove the dependency, then apply again",
-			table)), true
+			"other objects depend on what the statement on %s drops, such as a publication that names the column; the server log names them; remove the dependency, then apply again",
+			quoteName(table))), true
 	}
 	if runes := []rune(dependents); len(runes) > maxDependentObjectsDetailLen {
 		dependents = string(runes[:maxDependentObjectsDetailLen-1]) + "…"
 	}
 	return sanitizeReasonText(fmt.Sprintf(
-		"other objects depend on what the statement on %q drops: %s; remove the dependency, then apply again",
-		table, dependents)), true
+		"other objects depend on what the statement on %s drops: %s; remove the dependency, then apply again",
+		quoteName(table), dependents)), true
 }
 
 // sqlstateForeignKeyViolation is the SQLSTATE the server raises when a row
@@ -941,8 +941,8 @@ func brokenForeignKeyDetail(err error, table string) (string, bool) {
 		return "", false
 	}
 	return sanitizeReasonText(fmt.Sprintf(
-		"existing rows in %q break foreign key %q; fix those rows, then apply again",
-		table, pgErr.ConstraintName)), true
+		"existing rows in %s break foreign key %s; fix those rows, then apply again",
+		quoteName(table), quoteName(pgErr.ConstraintName))), true
 }
 
 // sqlstateCheckViolation is the SQLSTATE the server raises when a row breaks
@@ -967,8 +967,8 @@ func brokenCheckDetail(err error, table string, validates *schemadiff.Constraint
 		return "", false
 	}
 	return sanitizeReasonText(fmt.Sprintf(
-		"existing rows in %q break check constraint %q; fix those rows, then apply again",
-		table, pgErr.ConstraintName)), true
+		"existing rows in %s break check constraint %s; fix those rows, then apply again",
+		quoteName(table), quoteName(pgErr.ConstraintName))), true
 }
 
 // sqlstateUniqueViolation is the SQLSTATE the server raises when rows hold
@@ -987,8 +987,8 @@ func duplicateKeyDetail(err error, table string) (string, bool) {
 		return "", false
 	}
 	return sanitizeReasonText(fmt.Sprintf(
-		"existing rows in %q hold duplicate values that unique key %q does not allow; remove or merge the duplicates, then apply again",
-		table, pgErr.ConstraintName)), true
+		"existing rows in %s hold duplicate values that unique key %s does not allow; remove or merge the duplicates, then apply again",
+		quoteName(table), quoteName(pgErr.ConstraintName))), true
 }
 
 // sqlstateTooManyColumns is the SQLSTATE of a statement that would give a
@@ -1010,9 +1010,9 @@ func tooManyColumnsDetail(err error, table string) (string, bool) {
 		return "", false
 	}
 	return sanitizeReasonText(fmt.Sprintf(
-		"%q, or one of its partitions or child tables, has reached PostgreSQL's limit of 1,600 columns, which counts dropped columns until the table is rebuilt (SQLSTATE %s); "+
+		"%s, or one of its partitions or child tables, has reached PostgreSQL's limit of 1,600 columns, which counts dropped columns until the table is rebuilt (SQLSTATE %s); "+
 			"copy whichever table is full into a new one to reclaim them (VACUUM FULL does not), then apply again",
-		table, sqlstateTooManyColumns)), true
+		quoteName(table), sqlstateTooManyColumns)), true
 }
 
 // invalidIndexAdvice renders the operator-facing cause and next step for an
@@ -1210,7 +1210,7 @@ func dataFaultIndexWording(invalidErr *executor.InvalidIndexError, cleanup *data
 		// under the name. That index is not this build's to drop, so the
 		// operator is told to leave it.
 		w.causeAfter += ", and another build now holds the name"
-		w.remedyRest = fmt.Sprintf(", then re-run once that build ends; leave its index, %q.%q, alone", cleanup.existing.Schema, cleanup.existing.Index)
+		w.remedyRest = fmt.Sprintf(", then re-run once that build ends; leave its index, %s.%s, alone", quoteName(cleanup.existing.Schema), quoteName(cleanup.existing.Index))
 	case cleanup != nil && cleanup.existing != nil:
 		// The drop failed after it found the leftover, possibly after it
 		// quarantined it under a new name, which the rerun's build does not
@@ -1218,8 +1218,8 @@ func dataFaultIndexWording(invalidErr *executor.InvalidIndexError, cleanup *data
 		// it holds now.
 		w.causeAfter += ", and its invalid leftover " + leftoverStillChecks(invalidErr.Build)
 		w.lead = operatorDrops
-		w.remedyRest = fmt.Sprintf(", named %q.%q (see the PostgreSQL invalid-index recovery guidance), then correct the rows and re-run",
-			cleanup.existing.Schema, cleanup.existing.Index)
+		w.remedyRest = fmt.Sprintf(", named %s.%s (see the PostgreSQL invalid-index recovery guidance), then correct the rows and re-run",
+			quoteName(cleanup.existing.Schema), quoteName(cleanup.existing.Index))
 	case cleanup != nil:
 		// The drop failed without saying where the leftover is: it may
 		// still hold the name, or the drop may have quarantined it first.
@@ -1273,7 +1273,7 @@ func sqlstateSuffix(err error) string {
 func quarantinedNames(skipped []executor.QuarantinedIndex) string {
 	names := make([]string, 0, len(skipped))
 	for _, entry := range skipped {
-		names = append(names, fmt.Sprintf("%q.%q", entry.Schema, entry.Index))
+		names = append(names, fmt.Sprintf("%s.%s", quoteName(entry.Schema), quoteName(entry.Index)))
 	}
 	return strings.Join(names, ", ")
 }
@@ -1313,10 +1313,10 @@ func leftoverStillChecks(build error) string {
 // log beside the failure carries the identifiers whole.
 func invalidIndexNames(invalidErr *executor.InvalidIndexError, withTable bool, room int) string {
 	const dot, openParen, closeParen = ".", " (", ")"
-	schema, index := strconv.Quote(invalidErr.Schema), strconv.Quote(invalidErr.Index)
+	schema, index := quoteName(invalidErr.Schema), quoteName(invalidErr.Index)
 	table := ""
 	if withTable {
-		table = openParen + strconv.Quote(invalidErr.Table) + closeParen
+		table = openParen + quoteName(invalidErr.Table) + closeParen
 	}
 	if len(schema)+len(dot)+len(index)+len(table) <= room {
 		return schema + dot + index + table
@@ -2165,12 +2165,12 @@ const (
 // and by requoting rather than slicing the quoted form, so a cut never
 // splits an escape sequence.
 func boundedQuote(name string, width int) string {
-	if q := strconv.Quote(name); len(q) <= width {
+	if q := quoteName(name); len(q) <= width {
 		return q
 	}
 	kept := `"`
 	for i := range name {
-		q := strconv.Quote(name[:i])
+		q := quoteName(name[:i])
 		if len(q)-len(`"`)+len(quotedCutMark) > width {
 			break
 		}
@@ -2260,7 +2260,7 @@ func leadingNames(names []string, n int) string {
 	}
 	quoted := make([]string, 0, n)
 	for _, name := range names[:n] {
-		quoted = append(quoted, strconv.Quote(name))
+		quoted = append(quoted, quoteName(name))
 	}
 	rendered := strings.Join(quoted, ", ")
 	if rest := len(names) - n; rest > 0 {
@@ -2305,7 +2305,7 @@ func createOwnerMismatchRefusal(table string, mismatch *executor.CreateOwnerMism
 	cause := fmt.Sprintf("the CREATE TABLE for %s committed under a role other than the configured owner", quotedTable(table))
 	if mismatch != nil {
 		cause = fmt.Sprintf("the CREATE TABLE for %s committed with owner %s instead of %s",
-			quotedTable(table), strconv.Quote(mismatch.Actual), strconv.Quote(mismatch.Expected))
+			quotedTable(table), quoteName(mismatch.Actual), quoteName(mismatch.Expected))
 	}
 	return &refusal{
 		reason: "create-owner-mismatch",
@@ -3137,12 +3137,12 @@ func cancelledIndexCleanupDetail(err error) string {
 	if !errors.As(err, &cleanup) {
 		return ""
 	}
-	name := fmt.Sprintf("%q.%q", cleanup.verdict.Schema, cleanup.verdict.Index)
+	name := fmt.Sprintf("%s.%s", quoteName(cleanup.verdict.Schema), quoteName(cleanup.verdict.Index))
 	if cleanup.cleaned {
 		return sanitizeReasonText(cleanedIndexDetail(name, cleanup.dropped, cleanup.skipped))
 	}
 	if cleanup.existing != nil && !cleanup.identityUncertain {
-		name = fmt.Sprintf("%q.%q", cleanup.existing.Schema, cleanup.existing.Index)
+		name = fmt.Sprintf("%s.%s", quoteName(cleanup.existing.Schema), quoteName(cleanup.existing.Index))
 		return sanitizeReasonText(fmt.Sprintf("Concurrent index build cancelled; invalid index %s remains until an operator removes it; see the PostgreSQL invalid-index recovery guidance", name))
 	}
 	return sanitizeReasonText(fmt.Sprintf("Concurrent index build cancelled; the invalid index remains under %s or an identity-derived pgsprite_abandoned_<oid> name; query pg_index joined to pg_class for invalid indexes on the table, then follow the PostgreSQL invalid-index recovery guidance", name))
@@ -3203,7 +3203,7 @@ type indexRecoveryError struct {
 }
 
 func (e *indexRecoveryError) Error() string {
-	return fmt.Sprintf("recover abandoned invalid index %q.%q before the build: %v", e.verdict.Schema, e.verdict.Index, e.err)
+	return fmt.Sprintf("recover abandoned invalid index %s.%s before the build: %v", quoteName(e.verdict.Schema), quoteName(e.verdict.Index), e.err)
 }
 
 func (e *indexRecoveryError) Unwrap() error { return e.err }
@@ -3363,8 +3363,8 @@ func recoveryContextDetail(err error, detail string) string {
 	if errors.As(recoveryErr.err, &ownVerdict) {
 		return detail
 	}
-	return sanitizeReasonText(fmt.Sprintf("recovering abandoned invalid index %q.%q failed: %s",
-		recoveryErr.verdict.Schema, recoveryErr.verdict.Index, detail))
+	return sanitizeReasonText(fmt.Sprintf("recovering abandoned invalid index %s.%s failed: %s",
+		quoteName(recoveryErr.verdict.Schema), quoteName(recoveryErr.verdict.Index), detail))
 }
 
 // Progress reports phase and statement position for the apply
