@@ -650,6 +650,12 @@ func (h *Handler) dispatchAutoPlanForPR(ctx context.Context, client *ghclient.In
 	// plan's aggregate fold sees the rows cleanup settles.
 	h.cleanupStaleChecks(repo, pr, headSHA, installationID, affectedDatabases)
 
+	if len(configs) > 0 {
+		// A database this head dropped gets no new plan comment, so nothing
+		// else retires the one an earlier head left for it.
+		h.retirePlanCommentsForRemovedDatabases(ctx, client, repo, pr, headSHA, affectedDatabases)
+	}
+
 	if len(configs) == 0 {
 		h.logger.Info("no schema files in PR, skipping auto-plan", "repo", repo, "pr", pr, "head_sha", headSHA, "source", source, "delivery_id", deliveryID)
 		// No config resolved means no slot to sweep, so the plan comments an

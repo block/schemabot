@@ -305,6 +305,63 @@ func (h *Handler) retireStalePlanCommentsForPR(ctx context.Context, client *ghcl
 	h.retireSupersededPlanCommentRows(ctx, client, priors, headSHA, nil)
 }
 
+// retirePlanCommentsForRemovedDatabases retires the plan comments of databases
+// the PR's head no longer plans under any type. A plan comment is retired by the
+// next comment posted for its own database, so a database the head drops gets
+// no post and its earlier-head comment stays expanded, still showing DDL this
+// head does not propose and its apply prompt. A database the head still plans,
+// under any type, is left to its own plan's sweep, as are comments that render
+// the current head. Nothing reaches GitHub unless a comment needs retiring.
+func (h *Handler) retirePlanCommentsForRemovedDatabases(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, headSHA string, affectedDatabases map[checkDatabaseKey]bool) {
+	if headSHA == "" {
+		h.logger.Info("skipping plan comment sweep for removed databases because the delivery carries no head to compare against",
+			"repo", repo, "pr", pr)
+		return
+	}
+
+	priors, err := h.service.Storage().PlanComments().ListUnretiredForRepoPR(ctx, repo, pr)
+	if err != nil {
+		h.logger.Error("failed to list the PR's plan comments; plan comments for databases this head no longer plans stay visible until the next sweep",
+			"repo", repo, "pr", pr, "head_sha", headSHA, "error", err)
+		return
+	}
+
+	removed := planCommentsForRemovedDatabases(priors, affectedDatabases, headSHA)
+	if len(removed) == 0 {
+		h.logger.Debug("no plan comments to retire for databases this head no longer plans",
+			"repo", repo, "pr", pr, "head_sha", headSHA)
+		return
+	}
+
+	if !h.planSweepHeadIsCurrent(ctx, client, repo, pr, headSHA, "sweep", "removed_databases") {
+		return
+	}
+
+	h.logger.Info("retiring plan comments for databases this head no longer plans",
+		"repo", repo, "pr", pr, "head_sha", headSHA, "comments", len(removed))
+	h.retireSupersededPlanCommentRows(ctx, client, removed, headSHA, nil)
+}
+
+// planCommentsForRemovedDatabases returns the comments among priors that
+// render an earlier head for a database the PR's head no longer plans.
+func planCommentsForRemovedDatabases(priors []*storage.PlanComment, affectedDatabases map[checkDatabaseKey]bool, headSHA string) []*storage.PlanComment {
+	plannedNames := make(map[string]bool, len(affectedDatabases))
+	for key := range affectedDatabases {
+		plannedNames[key.databaseName] = true
+	}
+	var removed []*storage.PlanComment
+	for _, prior := range priors {
+		if plannedNames[storage.CanonicalKey(prior.DatabaseName)] {
+			continue
+		}
+		if prior.HeadSHA == headSHA {
+			continue
+		}
+		removed = append(removed, prior)
+	}
+	return removed
+}
+
 // planSweepHeadIsCurrent reports whether headSHA is still the PR's head. The
 // sweep's head comes from the delivery's cached PR fetch or from the plan
 // that produced a posted comment, so a concurrent push can make it stale:
