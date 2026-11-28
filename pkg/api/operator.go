@@ -1548,7 +1548,7 @@ func (s *Service) recoverSingleApplyOperation(ctx context.Context, driverID int,
 	// The merge gate request depends only on the apply settling to terminal
 	// success; record it before control-request cleanup so a cleanup error
 	// cannot suppress it.
-	s.recordMergeGateIfApplyResolved(applyLeaseCtx, driverID, finalApply.ID, projection.DerivedState)
+	s.recordMergeGateIfApplyResolved(applyLeaseCtx, driverID, finalApply, projection.DerivedState)
 
 	// If the derived state above settled the apply terminally and a command is
 	// still pending, settle it now so the request does not linger after the
@@ -1990,7 +1990,7 @@ func (s *Service) driveClaimedMultiOperation(ctx context.Context, driverID int, 
 	// Like the terminal summary, the merge gate request depends only on the
 	// apply settling to terminal success; record it before control-request
 	// settlement so a settle error cannot suppress it.
-	s.recordMergeGateIfApplyResolved(operationLeaseCtx, driverID, finalApply.ID, result.DerivedState)
+	s.recordMergeGateIfApplyResolved(operationLeaseCtx, driverID, finalApply, result.DerivedState)
 
 	settleErr := s.completePendingControlRequestsIfApplyResolved(operationLeaseCtx, s.driverLogger(driverID), finalApply.ID)
 	if settleErr != nil {
@@ -2388,7 +2388,7 @@ func (s *Service) settleStopReconciliation(applyLeaseCtx context.Context, driver
 	// apply settling to terminal success (the data-plane apply can complete
 	// while a stop was requested); record it before control-request
 	// settlement so a settle error cannot suppress it.
-	s.recordMergeGateIfApplyResolved(applyLeaseCtx, driverID, finalApply.ID, result.DerivedState)
+	s.recordMergeGateIfApplyResolved(applyLeaseCtx, driverID, finalApply, result.DerivedState)
 
 	// Settle first so the summary below can disclose a command this apply outran;
 	// see recoverApplyOperation for why a settle failure does not hold it back.
@@ -2519,7 +2519,7 @@ func (s *Service) recoverApplyOperationProjection(ctx context.Context, driverID 
 
 	// The repair can settle the apply to terminal success, which owes the same
 	// merge gate request a drive tail records.
-	s.recordMergeGateIfApplyResolved(applyLeaseCtx, driverID, apply.ID, result.DerivedState)
+	s.recordMergeGateIfApplyResolved(applyLeaseCtx, driverID, apply, result.DerivedState)
 
 	// Settle first so the summary below can disclose a command this apply outran;
 	// see recoverApplyOperation for why a settle failure does not hold it back.
@@ -2828,7 +2828,8 @@ func (s *Service) hasMergeGateConsumer() bool {
 // that did not derive completed returns without reading storage, so the
 // common non-terminal pass costs nothing. A completed derivation reloads the
 // apply, because the derived-state write operates on a copy and a lost swap
-// means the stored row, not the derivation, is the truth.
+// means the stored row, not the derivation, is the truth. The drive's own copy,
+// loaded, names the apply when that reload fails.
 //
 // Only completed records. A failed, stopped, or cancelled apply can still have
 // changed the target, since one task failing settles the apply to failed
@@ -2840,7 +2841,8 @@ func (s *Service) hasMergeGateConsumer() bool {
 // apply ends failed or cancelled, sibling PRs against the target are not
 // re-planned: their stored check state keeps the plan it had. This pass logs
 // that outcome so an operator can re-run those checks.
-func (s *Service) recordMergeGateIfApplyResolved(ctx context.Context, driverID int, applyID int64, derivedState string) {
+func (s *Service) recordMergeGateIfApplyResolved(ctx context.Context, driverID int, loaded *storage.Apply, derivedState string) {
+	applyID := loaded.ID
 	if !s.hasMergeGateConsumer() {
 		s.logger.Debug("operator: no merge gate consumer registered on this server; skipping merge gate recording",
 			"driver", driverID)
@@ -2858,12 +2860,14 @@ func (s *Service) recordMergeGateIfApplyResolved(ctx context.Context, driverID i
 	apply, err := s.storage.Applies().Get(ctx, applyID)
 	if err != nil {
 		s.logger.Error("operator: failed to reload apply before recording merge gate request; no merge gate request recorded, so sibling PR checks against the target are not re-planned",
-			"driver", driverID, "error", fmt.Errorf("reload apply %d: %w", applyID, err))
+			append(loaded.LogAttrs(), "driver", driverID, "error", fmt.Errorf("reload apply %s: %w", loaded.ApplyIdentifier, err))...)
+		metrics.RecordMergeGateRecordFailure(ctx, loaded.Database, loaded.Environment)
 		return
 	}
 	if apply == nil {
 		s.logger.Error("operator: apply not found while recording merge gate request; sibling PR checks against the target are not re-planned",
-			"driver", driverID, "error", fmt.Errorf("reload apply %d: %w", applyID, storage.ErrApplyNotFound))
+			append(loaded.LogAttrs(), "driver", driverID, "error", fmt.Errorf("reload apply %s: %w", loaded.ApplyIdentifier, storage.ErrApplyNotFound))...)
+		metrics.RecordMergeGateRecordFailure(ctx, loaded.Database, loaded.Environment)
 		return
 	}
 	if !state.IsState(apply.State, state.Apply.Completed) {
