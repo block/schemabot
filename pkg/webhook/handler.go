@@ -655,8 +655,10 @@ func applyCheckLogFields(a *storage.Apply, logCtx string) func() []any {
 // re-plan is owed; prInfo is nil when the head could not be read and the
 // publish fell back to the apply's own commit. ownedOnly skips the publish when
 // the stored check state belongs to another apply. published is false when
-// nothing was published.
+// nothing was published. The outcome publishes even when the PR closes while
+// it is being published, since it reports what the apply did (MG-11).
 func (h *Handler) publishApplyAggregate(ctx context.Context, a *storage.Apply, fields func() []any, ownedOnly bool) (checkRecord *storage.Check, prInfo *github.PullRequestInfo, published bool) {
+	ctx = withApplyOutcomePublication(ctx)
 	ghInstClient, err := h.clientForRepo(a.Repository, a.InstallationID)
 	if err != nil {
 		h.logger.Warn("observer: aggregate check not refreshed for apply; cannot resolve GitHub App client",

@@ -348,7 +348,10 @@ func (h *Handler) executeApply(
 			h.logger.Info("narrowed target already has the change; stored check state is left unchanged",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"plan_id", planResp.PlanID, "narrowed_to", planResp.NarrowedTo)
-		} else if headSHA, checkErr := h.storePlanCheckRecord(ctx, client, repo, pr, schemaResult, planResp, environment, rollout); checkErr != nil {
+		} else if headSHA, checkErr := h.storePlanCheckRecord(ctx, client, repo, pr, schemaResult, planResp, environment, rollout); errors.Is(checkErr, errPRClosed) {
+			h.logger.Info("no-changes check after apply not stored because the PR is closed; the aggregate check is left alone",
+				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment)
+		} else if checkErr != nil {
 			h.logger.Error("failed to record no-changes check after apply",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment, "error", checkErr)
 		} else if headSHA != "" {
