@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"errors"
 	"testing"
 
 	pgstatement "github.com/block/pg-sprite/pkg/statement"
@@ -88,6 +89,32 @@ func TestPlanListsSyntaxErrorsAndFileRefusalsTogether(t *testing.T) {
 	assert.Equal(t, "public/users.sql", refused.Problems[2].File)
 	assert.Equal(t, 2, refused.Problems[2].Line)
 	assert.Equal(t, "SchemaBot doesn't manage privileges. Remove this statement from the file, and grant privileges outside SchemaBot.", refused.Problems[2].Message)
+}
+
+// A file that declares no table and also holds a refused statement lists
+// both, the refused statement at its line and then the missing table, so its
+// author adds the table and fixes the statement in one edit.
+func TestDesiredFileProblemsListAMissingTableBesideARefusedStatement(t *testing.T) {
+	content := "CREATE INDEX orders_placed_at ON orders (placed_at);\nCREATE INDEX CONCURRENTLY orders_note ON orders (note);\n"
+	err := errors.Join(&pgstatement.RefusedStatementsError{Refusals: []pgstatement.Refusal{{
+		Statement: 2,
+		Line:      2,
+		Column:    1,
+		Err:       pgstatement.ErrConcurrentIndex,
+	}}}, pgstatement.ErrNoCreateTable)
+
+	assert.Equal(t, []engine.PlanProblem{
+		{
+			File:      "public/orders.sql",
+			Line:      2,
+			Message:   "SchemaBot chooses how to build each index. Remove CONCURRENTLY from the statement.",
+			Statement: "CREATE INDEX CONCURRENTLY orders_note ON orders (note)",
+		},
+		{
+			File:    "public/orders.sql",
+			Message: "The file declares no table. Add the table's CREATE TABLE, or move these statements to the file of the table they belong to.",
+		},
+	}, desiredFileProblems("public/orders.sql", content, err))
 }
 
 // A file that turns on row security for a table it declares a foreign key
