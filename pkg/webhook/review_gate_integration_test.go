@@ -49,14 +49,20 @@ func setupFakeGitHubForReviewGate(
 				SHA: new("abc123"),
 			},
 			Base: &gh.PullRequestBranch{
-				Ref: new("main"),
-				SHA: new("def456"),
+				Ref:  new("main"),
+				SHA:  new("def456"),
+				Repo: &gh.Repository{DefaultBranch: new("main")},
 			},
 			User: &gh.User{Login: new("testuser")},
 		})
 	})
 
-	// PR reviews
+	// PR reviews. A review without a commit is served as submitted on the head.
+	for _, r := range reviews {
+		if r.CommitID == nil {
+			r.CommitID = new("abc123")
+		}
+	}
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1/reviews", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(reviews)
@@ -257,7 +263,7 @@ func TestE2EApplyBlockedByReviewGate(t *testing.T) {
 	installClient := ghclient.NewInstallationClient(client, logger)
 	factory := &fakeClientFactory{client: installClient}
 
-	h := NewHandler(svc, factory, nil, logger)
+	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot apply -e staging",
@@ -277,7 +283,7 @@ func TestE2EApplyBlockedByReviewGate(t *testing.T) {
 		assert.Contains(t, body, "approval from an authorized reviewer")
 		assert.NotContains(t, body, "Schema Change Plan")
 	case <-time.After(10 * time.Second):
-		t.Fatal("timeout waiting for review gate comment")
+		require.FailNow(t, "timeout waiting for review gate comment")
 	}
 }
 
@@ -316,7 +322,7 @@ func TestE2EApplyProceedsWithApproval(t *testing.T) {
 	installClient := ghclient.NewInstallationClient(client, logger)
 	factory := &fakeClientFactory{client: installClient}
 
-	h := NewHandler(svc, factory, nil, logger)
+	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot apply -e staging",
@@ -335,7 +341,7 @@ func TestE2EApplyProceedsWithApproval(t *testing.T) {
 		assert.Contains(t, body, "CREATE TABLE")
 		assert.NotContains(t, body, "Review Required")
 	case <-time.After(10 * time.Second):
-		t.Fatal("timeout waiting for plan comment")
+		require.FailNow(t, "timeout waiting for plan comment")
 	}
 }
 
@@ -374,7 +380,7 @@ func TestE2EApplyBlockedBySelfApproval(t *testing.T) {
 	installClient := ghclient.NewInstallationClient(client, logger)
 	factory := &fakeClientFactory{client: installClient}
 
-	h := NewHandler(svc, factory, nil, logger)
+	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot apply -e staging",
@@ -390,7 +396,7 @@ func TestE2EApplyBlockedBySelfApproval(t *testing.T) {
 	case body := <-result.comments:
 		assert.Contains(t, body, "Review Required")
 	case <-time.After(10 * time.Second):
-		t.Fatal("timeout waiting for review gate comment")
+		require.FailNow(t, "timeout waiting for review gate comment")
 	}
 }
 
@@ -423,7 +429,7 @@ func TestE2EApplyNoCodeownersFile_Blocked(t *testing.T) {
 	installClient := ghclient.NewInstallationClient(client, logger)
 	factory := &fakeClientFactory{client: installClient}
 
-	h := NewHandler(svc, factory, nil, logger)
+	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot apply -e staging",
@@ -440,7 +446,7 @@ func TestE2EApplyNoCodeownersFile_Blocked(t *testing.T) {
 		assert.Contains(t, body, "Review Required")
 		assert.Contains(t, body, "authorized reviewer")
 	case <-time.After(10 * time.Second):
-		t.Fatal("timeout waiting for review gate comment")
+		require.FailNow(t, "timeout waiting for review gate comment")
 	}
 }
 
@@ -479,7 +485,7 @@ func TestE2EApplyNoCodeownersFile_Approved(t *testing.T) {
 	installClient := ghclient.NewInstallationClient(client, logger)
 	factory := &fakeClientFactory{client: installClient}
 
-	h := NewHandler(svc, factory, nil, logger)
+	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot apply -e staging",
@@ -496,7 +502,7 @@ func TestE2EApplyNoCodeownersFile_Approved(t *testing.T) {
 		assert.Contains(t, body, "## Schema Change Apply")
 		assert.NotContains(t, body, "Review Required")
 	case <-time.After(10 * time.Second):
-		t.Fatal("timeout waiting for plan comment")
+		require.FailNow(t, "timeout waiting for plan comment")
 	}
 }
 
@@ -531,20 +537,17 @@ func TestE2EApplyTeamSlugApproval(t *testing.T) {
 		},
 	)
 
-	// Team members endpoint — bob is a member
-	mux.HandleFunc("GET /orgs/octocat/teams/dba-team/members", func(w http.ResponseWriter, _ *http.Request) {
+	// Team membership endpoint — bob is an active member
+	mux.HandleFunc("GET /orgs/octocat/teams/dba-team/memberships/bob", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode([]*gh.User{
-			{Login: new("bob")},
-			{Login: new("carol")},
-		})
+		_ = json.NewEncoder(w).Encode(map[string]string{"state": "active", "role": "member"})
 	})
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	installClient := ghclient.NewInstallationClient(client, logger)
 	factory := &fakeClientFactory{client: installClient}
 
-	h := NewHandler(svc, factory, nil, logger)
+	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot apply -e staging",
@@ -562,7 +565,7 @@ func TestE2EApplyTeamSlugApproval(t *testing.T) {
 		assert.Contains(t, body, "## Schema Change Apply")
 		assert.NotContains(t, body, "Review Required")
 	case <-time.After(10 * time.Second):
-		t.Fatal("timeout waiting for plan comment")
+		require.FailNow(t, "timeout waiting for plan comment")
 	}
 }
 
@@ -597,20 +600,21 @@ func TestE2EApplyTeamSlugBlocked(t *testing.T) {
 		},
 	)
 
-	// Team members — dave is not in the list
-	mux.HandleFunc("GET /orgs/octocat/teams/dba-team/members", func(w http.ResponseWriter, _ *http.Request) {
+	// Team membership — dave has none, and the team itself reads back, so
+	// he is not a member rather than the team being unreadable
+	mux.HandleFunc("GET /orgs/octocat/teams/dba-team/memberships/dave", func(w http.ResponseWriter, _ *http.Request) {
+		http.NotFound(w, nil)
+	})
+	mux.HandleFunc("GET /orgs/octocat/teams/dba-team", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode([]*gh.User{
-			{Login: new("bob")},
-			{Login: new("carol")},
-		})
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": 1, "slug": "dba-team"})
 	})
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	installClient := ghclient.NewInstallationClient(client, logger)
 	factory := &fakeClientFactory{client: installClient}
 
-	h := NewHandler(svc, factory, nil, logger)
+	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot apply -e staging",
@@ -627,12 +631,13 @@ func TestE2EApplyTeamSlugBlocked(t *testing.T) {
 		assert.Contains(t, body, "Review Required")
 		assert.Contains(t, body, "@octocat/dba-team")
 	case <-time.After(10 * time.Second):
-		t.Fatal("timeout waiting for review gate comment")
+		require.FailNow(t, "timeout waiting for review gate comment")
 	}
 }
 
 // TestE2EApplyCodeownersOptIn verifies that CODEOWNERS approvals satisfy the
-// review gate only when review policy explicitly includes CODEOWNERS.
+// review gate only when review policy explicitly includes CODEOWNERS, and that
+// the approver is the owner of the database's schema directory.
 func TestE2EApplyCodeownersOptIn(t *testing.T) {
 	dbName := "webhook_review_gate_codeowners"
 	svc := setupE2EService(t, dbName)
@@ -653,7 +658,7 @@ func TestE2EApplyCodeownersOptIn(t *testing.T) {
 	}
 
 	result := setupFakeGitHubForReviewGate(t, mux, schemaFiles, schemabotConfig, dbName,
-		"schema/webhook_review_gate_codeowners/ @bob\n",
+		"/web/ @carol\n/schema/ @bob\n",
 		[]*gh.PullRequestReview{
 			{
 				User:        &gh.User{Login: new("bob")},
@@ -667,7 +672,7 @@ func TestE2EApplyCodeownersOptIn(t *testing.T) {
 	installClient := ghclient.NewInstallationClient(client, logger)
 	factory := &fakeClientFactory{client: installClient}
 
-	h := NewHandler(svc, factory, nil, logger)
+	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot apply -e staging",
@@ -684,7 +689,7 @@ func TestE2EApplyCodeownersOptIn(t *testing.T) {
 		assert.Contains(t, body, "## Schema Change Apply")
 		assert.NotContains(t, body, "Review Required")
 	case <-time.After(10 * time.Second):
-		t.Fatal("timeout waiting for plan comment")
+		require.FailNow(t, "timeout waiting for plan comment")
 	}
 }
 
@@ -716,7 +721,7 @@ func TestE2EApplyReviewGateDisabled(t *testing.T) {
 	installClient := ghclient.NewInstallationClient(client, logger)
 	factory := &fakeClientFactory{client: installClient}
 
-	h := NewHandler(svc, factory, nil, logger)
+	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot apply -e staging",
@@ -734,6 +739,6 @@ func TestE2EApplyReviewGateDisabled(t *testing.T) {
 		assert.Contains(t, body, "## Schema Change Apply")
 		assert.NotContains(t, body, "Review Required")
 	case <-time.After(10 * time.Second):
-		t.Fatal("timeout waiting for plan comment")
+		require.FailNow(t, "timeout waiting for plan comment")
 	}
 }

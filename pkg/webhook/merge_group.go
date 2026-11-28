@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/block/schemabot/pkg/api"
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/metrics"
 	"github.com/block/schemabot/pkg/storage"
@@ -50,6 +51,7 @@ func (h *Handler) handleMergeGroup(ctx context.Context, metricApp string, w http
 		h.writeError(w, http.StatusBadRequest, "invalid merge_group payload")
 		return
 	}
+	payload.Repository.FullName = storage.CanonicalKey(payload.Repository.FullName)
 
 	// GitHub sends "checks_requested" when a PR joins the queue and "destroyed"
 	// when it leaves. Only checks_requested needs a check run on the new SHA.
@@ -77,7 +79,7 @@ func (h *Handler) handleMergeGroup(ctx context.Context, metricApp string, w http
 	if h.service != nil && !h.service.Config().IsRepoAllowed(repo) {
 		h.logger.Warn("merge_group webhook from unregistered repository",
 			"repo", repo, "head_sha", headSHA, "installation_id", installationID)
-		metrics.RecordUnregisteredRepositoryWebhook(ctx, metricApp, "merge_group", payload.Action, repo)
+		metrics.RecordUnregisteredRepositoryWebhook(ctx, metricApp, "merge_group", payload.Action)
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "repository not registered"})
 		return
 	}
@@ -101,7 +103,7 @@ func (h *Handler) handleMergeGroup(ctx context.Context, metricApp string, w http
 
 	// When check publishing is disabled for this repo, SchemaBot's check is not
 	// required either, so skipping the merge-group check is correct.
-	if !h.shouldPublishChecks(ctx, repo, "merge_group_check") {
+	if !h.shouldRunPassingAggregateChecks(ctx, repo, "merge_group_check") {
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "check publishing disabled"})
 		return
 	}
@@ -159,6 +161,10 @@ func (h *Handler) handleMergeGroup(ctx context.Context, metricApp string, w http
 		return
 	}
 
+	if h.isRepoListenOnly(repo) {
+		h.writeJSON(w, http.StatusOK, map[string]string{"message": "merge_group checks skipped (listen-only repository)"})
+		return
+	}
 	h.writeJSON(w, http.StatusOK, map[string]string{"message": "merge_group checks posted"})
 }
 
@@ -183,7 +189,7 @@ func (h *Handler) enqueueDurableMergeGroup(ctx context.Context, payload mergeGro
 		DeliveryID: deliveryID,
 		Event:      "merge_group",
 		Action:     payload.Action,
-		Repository: payload.Repository.FullName,
+		Repository: storage.CanonicalKey(payload.Repository.FullName),
 		HeadSHA:    payload.MergeGroup.HeadSHA,
 		TenantID:   strconv.FormatInt(installationID, 10),
 		Payload:    body,
@@ -199,8 +205,8 @@ func (h *Handler) enqueueDurableMergeGroup(ctx context.Context, payload mergeGro
 // so a retry after a partial post reconciles rather than duplicates.
 func (h *Handler) processDurableMergeGroup(ctx context.Context, event *storage.WebhookEvent) (retry bool, err error) {
 	var payload mergeGroupPayload
-	if err := json.Unmarshal(event.Payload, &payload); err != nil {
-		return false, fmt.Errorf("decode durable merge_group delivery %s: %w", event.DeliveryID, err)
+	if err := decodeDurablePayload(event, &payload); err != nil {
+		return false, err
 	}
 
 	if payload.Action != "checks_requested" {
@@ -209,37 +215,21 @@ func (h *Handler) processDurableMergeGroup(ctx context.Context, event *storage.W
 		return false, nil
 	}
 
-	repo := payload.Repository.FullName
+	repo := storage.CanonicalKey(payload.Repository.FullName)
 	headSHA := payload.MergeGroup.HeadSHA
 	if repo == "" || headSHA == "" {
 		return false, fmt.Errorf("durable merge_group delivery %s missing repo or head SHA", event.DeliveryID)
 	}
 
-	installationID := h.durableInstallationID(ctx, event, payload.Installation.ID)
-	if installationID == 0 {
-		return false, fmt.Errorf("durable merge_group delivery %s missing installation ID", event.DeliveryID)
+	installationID, err := durableInstallationID(event)
+	if err != nil {
+		return false, err
 	}
 
-	if h.service != nil && !h.service.Config().IsRepoAllowed(repo) {
-		h.logger.Warn("durable merge_group delivery from unregistered repository",
-			"delivery_id", event.DeliveryID, "repo", repo, "head_sha", headSHA, "installation_id", installationID)
-		metrics.RecordUnregisteredRepositoryWebhook(ctx, h.metricAppForRepo(repo), "merge_group", payload.Action, repo)
-		return false, nil
-	}
-
-	if h.isAggregateParticipant(repo) {
-		h.logger.Info("durable merge_group delivery skipped: aggregate participant stays silent; the leader posts the required checks",
-			"delivery_id", event.DeliveryID, "repo", repo, "head_sha", headSHA, "installation_id", installationID)
-		metrics.RecordStatusCheckOperation(ctx, metrics.StatusCheckOperation{
-			Operation:  "merge_group_check",
-			Repository: repo,
-			Status:     "skipped",
-		})
-		return false, nil
-	}
-
-	if !h.shouldPublishChecks(ctx, repo, "merge_group_check") {
-		// shouldPublishChecks logs and records the skip.
+	if skip := h.mergeGroupCheckSkipReason(ctx, repo, "delivery_id", event.DeliveryID, "head_sha", headSHA, "installation_id", installationID); skip != "" {
+		if skip == mergeGroupSkipUnregistered {
+			metrics.RecordUnregisteredRepositoryWebhook(ctx, h.metricAppForRepo(repo), "merge_group", payload.Action)
+		}
 		return false, nil
 	}
 
@@ -264,9 +254,155 @@ func (h *Handler) processDurableMergeGroup(ctx context.Context, event *storage.W
 		return true, fmt.Errorf("post durable merge_group checks for %s@%s: %w", repo, headSHA, err)
 	}
 
+	if h.isRepoListenOnly(repo) {
+		h.logger.Info("durable merge_group delivery completed without posting checks because the repository is listen-only",
+			"delivery_id", event.DeliveryID, "repo", repo, "head_sha", headSHA)
+		return false, nil
+	}
 	h.logger.Info("durable merge_group checks posted",
 		"delivery_id", event.DeliveryID, "repo", repo, "head_sha", headSHA)
 	return false, nil
+}
+
+// Reasons this instance posts no merge-queue check for a repository.
+const (
+	mergeGroupSkipUnregistered = "skipped: repository is not registered"
+	mergeGroupSkipParticipant  = "skipped: aggregate participant; the leader posts the required checks"
+	mergeGroupSkipDisabled     = "skipped: Check Run publishing is disabled"
+)
+
+// mergeGroupCheckSkipReason reports why this instance posts no merge-queue
+// check for repo, or "" when it posts one. Each reason means SchemaBot's check
+// is not required on the merge group, so posting nothing cannot wedge the
+// queue. attrs identify the caller's work in the logs.
+func (h *Handler) mergeGroupCheckSkipReason(ctx context.Context, repo string, attrs ...any) string {
+	logAttrs := append([]any{"repo", repo}, attrs...)
+	if h.service != nil && !h.service.Config().IsRepoAllowed(repo) {
+		h.logger.Warn("merge_group check skipped: repository is not registered", logAttrs...)
+		return mergeGroupSkipUnregistered
+	}
+	if h.isAggregateParticipant(repo) {
+		h.logger.Info("merge_group check skipped: aggregate participant stays silent; the leader posts the required checks", logAttrs...)
+		metrics.RecordStatusCheckOperation(ctx, metrics.StatusCheckOperation{
+			Operation:  "merge_group_check",
+			Repository: repo,
+			Status:     "skipped",
+		})
+		return mergeGroupSkipParticipant
+	}
+	// shouldRunPassingAggregateChecks logs and records its own skip.
+	if !h.shouldRunPassingAggregateChecks(ctx, repo, "merge_group_check") {
+		return mergeGroupSkipDisabled
+	}
+	return ""
+}
+
+// BackfillMergeQueueCheck posts the passing merge-queue check on headSHA for
+// each target in scope that the head is still missing, as the merge_group
+// delivery for that merge group would have. A check already on the head is
+// left as it is, so the backfill only fills gaps. The caller must have
+// verified that headSHA is a merge group the queue is still testing: the
+// check passes unconditionally, which is right only for a commit the queue
+// built from PRs whose own checks already passed.
+func (h *Handler) BackfillMergeQueueCheck(ctx context.Context, repo string, installationID int64, headSHA string, scope api.MergeQueueCheckScope) (string, error) {
+	repo = storage.CanonicalKey(repo)
+	if skip := h.mergeGroupCheckSkipReason(ctx, repo, "head_sha", headSHA, "installation_id", installationID, "source", "checks.backfill"); skip != "" {
+		return skip, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	client, err := h.clientForRepo(repo, installationID)
+	if err != nil {
+		return "", fmt.Errorf("create GitHub client for merge queue check %s@%s: %w", repo, headSHA, err)
+	}
+	posted, err := h.postMissingMergeQueueChecks(ctx, client, repo, headSHA, scope)
+	if err != nil {
+		metrics.RecordStatusCheckOperation(ctx, metrics.StatusCheckOperation{
+			Operation:  "merge_group_check",
+			Repository: repo,
+			Status:     "error",
+		})
+		return "", fmt.Errorf("post merge queue checks for %s@%s: %w", repo, headSHA, err)
+	}
+	if h.isRepoListenOnly(repo) {
+		h.logger.Info("merge queue check backfill posted nothing because the repository is listen-only",
+			"repo", repo, "head_sha", headSHA)
+		return "skipped: listen-only repository", nil
+	}
+	if posted == 0 {
+		h.logger.Info("merge queue check backfill posted nothing: every check in scope is already on the merge group",
+			"repo", repo, "head_sha", headSHA, "environment", scope.Environment, "check_name", scope.CheckName)
+		return mergeQueueChecksAlreadyPresent, nil
+	}
+	h.logger.Info("merge queue check backfilled", "repo", repo, "head_sha", headSHA, "installation_id", installationID, "posted", posted)
+	return "posted passing merge queue check", nil
+}
+
+// mergeQueueChecksAlreadyPresent is the outcome for a merge group whose checks
+// in scope appeared between the scan and the post, for example from a late
+// merge_group delivery.
+const mergeQueueChecksAlreadyPresent = "skipped: checks already present"
+
+// postMissingMergeQueueChecks creates the passing merge queue check for each
+// target in scope that headSHA does not already carry, and returns how many it
+// created. A scope that keeps no target is an error: the operator asked for a
+// check this server does not post on the merge group, so the group stays
+// reported as missing it. A failed lookup is an error too, rather than a
+// create, because a backfill that cannot tell whether a check exists must not
+// add a second one beside it.
+func (h *Handler) postMissingMergeQueueChecks(ctx context.Context, client *ghclient.InstallationClient, repo, headSHA string, scope api.MergeQueueCheckScope) (int, error) {
+	content := mergeGroupCheckContent()
+	targets, err := h.passingAggregateCheckTargets(ctx, client, repo, headSHA, content.operation)
+	if err != nil {
+		return 0, err
+	}
+	var inScope []aggregateCheckTarget
+	for _, target := range targets {
+		if scope.Environment != "" && target.environment != scope.Environment {
+			continue
+		}
+		if scope.CheckName != "" && target.name != scope.CheckName {
+			continue
+		}
+		inScope = append(inScope, target)
+	}
+	if len(inScope) == 0 {
+		return 0, fmt.Errorf("this server posts no merge queue check matching environment %q and check name %q on %s@%s", scope.Environment, scope.CheckName, repo, headSHA)
+	}
+	listenOnly := h.isRepoListenOnly(repo)
+	posted := 0
+	for _, target := range inScope {
+		existing, _, err := client.FindCheckRunByName(ctx, repo, headSHA, target.name)
+		if err != nil {
+			return posted, fmt.Errorf("look up %s check %q on %s@%s: %w", content.operation, target.name, repo, headSHA, err)
+		}
+		if existing != nil {
+			h.logger.Info("merge queue check backfill leaving an existing check as it is",
+				"repo", repo, "head_sha", headSHA, "check_name", target.name, "environment", target.environment, "check_run_id", existing.ID)
+			continue
+		}
+		if listenOnly {
+			h.logger.Info("skipping passing aggregate Check Run on listen-only repository",
+				"repo", repo, "head_sha", headSHA, "check_name", target.name,
+				"environment", target.environment, "operation", content.operation)
+			continue
+		}
+		if _, err := client.CreateCheckRun(ctx, repo, headSHA, passingAggregateCheckRunOptions(target, content)); err != nil {
+			return posted, fmt.Errorf("create %s check %q on %s@%s: %w", content.operation, target.name, repo, headSHA, err)
+		}
+		posted++
+		metrics.RecordStatusCheckOperation(ctx, metrics.StatusCheckOperation{
+			Operation:   content.operation,
+			Repository:  repo,
+			Environment: target.environment,
+			Status:      "success",
+		})
+		h.logger.Info("posted passing aggregate",
+			"repo", repo, "head_sha", headSHA, "check_name", target.name,
+			"environment", target.environment, "action", "created",
+			"operation", content.operation)
+	}
+	return posted, nil
 }
 
 // passingAggregateCheckContent carries the operation name and Check Run output
@@ -283,16 +419,13 @@ type passingAggregateCheckContent struct {
 // names as the PR-head aggregates so branch protection's required checks
 // always match.
 func (h *Handler) postPassingAggregateChecks(ctx context.Context, client *ghclient.InstallationClient, repo, headSHA string, content passingAggregateCheckContent) error {
-	for _, target := range h.aggregateCheckTargetsForRepo(repo) {
-		opts := ghclient.CheckRunOptions{
-			Name:       target.name,
-			Status:     checkStatusCompleted,
-			Conclusion: checkConclusionSuccess,
-			Output: &ghclient.CheckRunOutput{
-				Title:   content.title,
-				Summary: content.summary,
-			},
-		}
+	targets, err := h.passingAggregateCheckTargets(ctx, client, repo, headSHA, content.operation)
+	if err != nil {
+		return err
+	}
+	listenOnly := h.isRepoListenOnly(repo)
+	for _, target := range targets {
+		opts := passingAggregateCheckRunOptions(target, content)
 		// Reuse an existing run for this name on the SHA so a webhook
 		// redelivery updates it rather than creating a duplicate Check Run.
 		// The lookup errors when the App slug is unknown; on any lookup error
@@ -304,11 +437,22 @@ func (h *Handler) postPassingAggregateChecks(ctx context.Context, client *ghclie
 				"repo", repo, "head_sha", headSHA, "check_name", target.name,
 				"operation", content.operation, "error", findErr)
 		}
+		// The coverage and lookup reads above run as for any repository, so a
+		// listen-only repository still shows what this path costs; only the
+		// write is skipped.
+		if listenOnly {
+			h.logger.Info("skipping passing aggregate Check Run on listen-only repository",
+				"repo", repo, "head_sha", headSHA, "check_name", target.name,
+				"environment", target.environment, "operation", content.operation)
+			continue
+		}
+		action := "created"
 		switch {
 		case findErr == nil && existing != nil:
 			if err := client.UpdateCheckRun(ctx, repo, existing.ID, opts); err != nil {
 				return fmt.Errorf("update %s check %q on %s@%s: %w", content.operation, target.name, repo, headSHA, err)
 			}
+			action = "updated"
 		default:
 			if _, err := client.CreateCheckRun(ctx, repo, headSHA, opts); err != nil {
 				return fmt.Errorf("create %s check %q on %s@%s: %w", content.operation, target.name, repo, headSHA, err)
@@ -320,9 +464,46 @@ func (h *Handler) postPassingAggregateChecks(ctx context.Context, client *ghclie
 			Environment: target.environment,
 			Status:      "success",
 		})
-		h.logger.Info("passing aggregate check posted",
+		h.logger.Info("posted passing aggregate",
 			"repo", repo, "head_sha", headSHA, "check_name", target.name,
-			"environment", target.environment, "operation", content.operation)
+			"environment", target.environment, "action", action,
+			"operation", content.operation)
 	}
 	return nil
+}
+
+// passingAggregateCheckTargets lists the aggregate checks a passing post on
+// headSHA covers: one per environment the head's changes reach when this
+// instance gates environments, otherwise the single global aggregate.
+func (h *Handler) passingAggregateCheckTargets(ctx context.Context, client *ghclient.InstallationClient, repo, headSHA, operation string) ([]aggregateCheckTarget, error) {
+	config, ok := h.serverConfig()
+	if !ok || len(config.AllowedEnvironments) == 0 {
+		return h.aggregateCheckTargetsForRepo(repo), nil
+	}
+	// Resolving the environments reads config files at headSHA, which decide
+	// which checks to post, so the quota reserve sends those reads.
+	ctx = ghclient.WithCheckPublicationReads(ctx)
+	environments, err := config.CheckEnvironmentsForRepo(ctx, client, repo, headSHA)
+	if err != nil {
+		return nil, fmt.Errorf("resolve %s coverage: %w", operation, err)
+	}
+	targets := make([]aggregateCheckTarget, 0, len(environments))
+	for _, env := range environments {
+		targets = append(targets, aggregateCheckTarget{name: aggregateCheckNameForEnv(h.aggregateCheckNameForRepo(repo), env), environment: env})
+	}
+	return targets, nil
+}
+
+// passingAggregateCheckRunOptions is the completed, successful Check Run a
+// passing post writes for target.
+func passingAggregateCheckRunOptions(target aggregateCheckTarget, content passingAggregateCheckContent) ghclient.CheckRunOptions {
+	return ghclient.CheckRunOptions{
+		Name:       target.name,
+		Status:     checkStatusCompleted,
+		Conclusion: checkConclusionSuccess,
+		Output: &ghclient.CheckRunOutput{
+			Title:   content.title,
+			Summary: content.summary,
+		},
+	}
 }

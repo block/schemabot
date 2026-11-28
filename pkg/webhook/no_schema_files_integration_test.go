@@ -34,7 +34,8 @@ func TestE2EPlanWithNoCurrentSchemaFilesExplainsInProgressApply(t *testing.T) {
 	assert.Contains(t, body, "schemabot stop apply-empty-diff -e staging")
 	assert.Contains(t, body, "schemabot rollback apply-empty-diff -e staging")
 	assert.Contains(t, body, "schemabot plan -e staging -d webhook_empty_diff_apply")
-	assert.Contains(t, body, "push a no-op `schemabot.yaml` edit to trigger a fresh plan")
+	assert.Contains(t, body, "the rollback completes, refresh the checks:", "the post-rollback step must be named")
+	assert.Contains(t, body, "```\n     schemabot plan\n     ```", "the post-rollback plan names no environment or database, so it refreshes every environment's checks")
 	assert.NotContains(t, body, "ask an operator")
 	assert.NotContains(t, body, "truncated repository tree")
 	assert.NotContains(t, body, "schemabot status")
@@ -53,7 +54,8 @@ func TestE2EPlanWithNoCurrentSchemaFilesExplainsCompletedApply(t *testing.T) {
 	assert.Contains(t, body, "Undo the live schema change")
 	assert.Contains(t, body, "schemabot rollback apply-empty-diff -e staging")
 	assert.Contains(t, body, "schemabot plan -e staging -d webhook_empty_diff_apply")
-	assert.Contains(t, body, "push a no-op `schemabot.yaml` edit to trigger a fresh plan")
+	assert.Contains(t, body, "the rollback completes, refresh the checks:", "the post-rollback step must be named")
+	assert.Contains(t, body, "```\n     schemabot plan\n     ```", "the post-rollback plan names no environment or database, so it refreshes every environment's checks")
 	assert.NotContains(t, body, "ask an operator")
 	assert.NotContains(t, body, "truncated repository tree")
 	assert.NotContains(t, body, "Git reverting")
@@ -133,8 +135,9 @@ func runCommandWithNoCurrentSchemaFilesAndApplyOwnedCheck(t *testing.T, comment,
 				SHA: new("newsha222"),
 			},
 			Base: &gh.PullRequestBranch{
-				Ref: new("main"),
-				SHA: new("def456"),
+				Ref:  new("main"),
+				SHA:  new("def456"),
+				Repo: &gh.Repository{DefaultBranch: new("main")},
 			},
 			User: &gh.User{Login: new("testuser")},
 		})
@@ -181,7 +184,7 @@ func runCommandWithNoCurrentSchemaFilesAndApplyOwnedCheck(t *testing.T, comment,
 	case body := <-comments:
 		return body, treeCalls.Load()
 	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for reconciliation comment")
+		require.FailNow(t, "timed out waiting for reconciliation comment")
 		return "", treeCalls.Load()
 	}
 }

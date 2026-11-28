@@ -20,8 +20,8 @@ import (
 // A shard-scoped dispatch — the control plane's per-shard fan-out sending one
 // (namespace, shard, table)'s changes to a data plane — tags its drive tasks
 // with the target shard and stamps the matching shard operation key on its
-// operation row. The operator's whole-apply claim must load those tasks and
-// drive them through the engine: the apply reaches completed only after the
+// operation row. The operator's drive of the claimed apply must load those
+// tasks and run them through the engine: the apply reaches completed only after the
 // dispatched DDL actually ran on the target, never by completing a task-less
 // no-op that leaves the work pending.
 func TestLocalClient_ShardScopedDispatchDrivesItsTasks(t *testing.T) {
@@ -36,7 +36,7 @@ func TestLocalClient_ShardScopedDispatchDrivesItsTasks(t *testing.T) {
 
 	ctx := t.Context()
 
-	db, err := sql.Open("mysql", dsn)
+	db, err := sql.Open("block-mysql", dsn)
 	require.NoError(t, err)
 	defer utils.CloseAndLog(db)
 	_, err = db.ExecContext(ctx, "CREATE TABLE users (id INT PRIMARY KEY)")
@@ -65,17 +65,24 @@ func TestLocalClient_ShardScopedDispatchDrivesItsTasks(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, planResp.PlanId)
 
+	// The target database is not sharded, so the dispatch is re-planned through
+	// a stand-in for a sharded engine on which the shard still needs exactly the
+	// reviewed change; the drive below runs through the real engine.
+	realEngine := client.spiritEngine
+	client.spiritEngine = reviewedReplanEngine("-80")
 	applyResp, err := client.Apply(ctx, &ternv1.ApplyRequest{
 		PlanId:       planResp.PlanId,
 		Environment:  localClientTestEnvironment,
 		TargetShards: []string{"-80"},
+		SchemaFiles:  reviewedUsersSchemaFiles(),
 		DdlChanges: []*ternv1.TableChange{{
 			Namespace:  "testdb",
 			TableName:  "users",
-			Ddl:        "ALTER TABLE `users` ADD COLUMN `email` varchar(255)",
+			Ddl:        "ALTER TABLE `users` ADD COLUMN `email` varchar(255) NULL",
 			ChangeType: ternv1.ChangeType_CHANGE_TYPE_ALTER,
 		}},
 	})
+	client.spiritEngine = realEngine
 	require.NoError(t, err)
 	require.True(t, applyResp.Accepted, "shard-scoped dispatch was not accepted: %s", applyResp.ErrorMessage)
 
@@ -99,7 +106,7 @@ func TestLocalClient_ShardScopedDispatchDrivesItsTasks(t *testing.T) {
 	assert.Equal(t, state.Task.Pending, tasks[0].State)
 
 	// The operator claim drives the queued dispatch to completion.
-	startTestOperator(t, stor, client)
+	startTestOperator(t, stor, client, applyResp.ApplyId)
 	waitForApplyComplete(t, client, ctx, applyResp.ApplyId)
 
 	// The dispatched DDL actually ran on the target database.

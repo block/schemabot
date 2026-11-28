@@ -47,7 +47,6 @@ request bodies that try to send database or deployment fields.
 | POST | `/api/cutover` | `handleCutover` | Trigger cutover |
 | POST | `/api/stop` | `handleStop` | Pause schema change |
 | POST | `/api/start` | `handleStart` | Resume schema change |
-| POST | `/api/volume` | `handleVolume` | Adjust speed (1-11) |
 | POST | `/api/revert` | `handleRevert` | Revert completed change |
 | POST | `/api/skip-revert` | `handleSkipRevert` | Finalize change that's in the revert window |
 | POST | `/api/rollback/plan` | `handleRollbackPlan` | Plan a rollback |
@@ -70,6 +69,12 @@ request bodies that try to send database or deployment fields.
 | DELETE | `/api/locks` | Release lock |
 | GET | `/api/locks` | List all locks |
 | GET/POST | `/api/settings` | Read/write settings |
+| POST | `/api/freezes` | Set an environment freeze |
+| GET | `/api/freezes` | List freezes in effect, scheduled, and recent |
+| GET | `/api/freezes/{id}` | Get one freeze |
+| POST | `/api/freezes/{id}/lift` | Lift a freeze early |
+| GET | `/api/freezes/overrides/{id}` | Get one freeze override request |
+| POST | `/api/freezes/overrides/{id}/approve` | Approve a freeze override request (verified `freeze.groups` member other than the requester) |
 
 ### Health
 
@@ -109,11 +114,12 @@ See the top-level [README](../../README.md) for configuration examples.
 | `config.go` | `ServerConfig` loading and validation |
 | `operator.go` | Operator driver pool and background apply coordination |
 | `plan_handlers.go` | Plan and Apply HTTP handlers |
-| `control_handlers.go` | Cutover, Stop, Start, Volume, Revert handlers |
+| `control_handlers.go` | Cutover, Stop, Start, Revert handlers |
 | `progress_handlers.go` | Progress, Status, History handlers |
 | `health_handlers.go` | Health checks and JSON helpers |
 | `lock_handlers.go` | Lock acquire/release/list handlers |
 | `log_handlers.go` | Apply log handlers |
 | `settings_handlers.go` | Settings read/write handlers |
+| `freeze_handlers.go` | Environment freeze set/list/get/lift handlers |
 | `proto_helpers.go` | Proto ↔ HTTP type conversion helpers |
 | `ensure_schema.go` | `EnsureSchema()` — applies embedded SQL schema to storage DB using Spirit |

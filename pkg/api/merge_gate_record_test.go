@@ -99,3 +99,69 @@ func TestRecordMergeGateGatedOnConsumer(t *testing.T) {
 		assert.Equal(t, 1, woken, "the drive tail wakes the consumer exactly once per recording")
 	})
 }
+
+type recoverTestStorageWithMergeGate struct {
+	recoverTestStorage
+	mergeGate storage.MergeGateRequestStore
+}
+
+func (s *recoverTestStorageWithMergeGate) MergeGateRequests() storage.MergeGateRequestStore {
+	return s.mergeGate
+}
+
+// An apply whose last operation completed but whose drive stopped before it
+// stored the parent outcome is settled later by the operation-projection
+// repair. That repair is the only place the apply reaches terminal success, so
+// it records the merge gate request a drive tail would have, and sibling PRs
+// planned against the old schema are re-planned without waiting for the
+// backstop sweep. A repair that settles the apply any other way records nothing.
+func TestRecoverApplyOperationProjection_RecordsMergeGateOnTerminalSuccess(t *testing.T) {
+	tests := []struct {
+		name       string
+		opState    string
+		wantRecord bool
+	}{
+		{name: "a completed operation records the merge gate request", opState: state.ApplyOperation.Completed, wantRecord: true},
+		{name: "a cancelled operation records nothing", opState: state.ApplyOperation.Cancelled},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			applyStore := &projectionRepairApplyStore{casApplyStore: casApplyStore{
+				template: storage.Apply{
+					ID: 7, ApplyIdentifier: "apply-stranded", Database: "testdb",
+					DatabaseType: storage.DatabaseTypeMySQL, Environment: "staging", Deployment: "west",
+					Repository: "octocat/hello-world", PullRequest: 3,
+				},
+				state: state.Apply.Running,
+			}}
+			gateStore := &capturingMergeGateStore{}
+			st := &recoverTestStorageWithMergeGate{
+				recoverTestStorage: recoverTestStorage{
+					applies: applyStore,
+					ops:     &recoverOperationStore{op: &storage.ApplyOperation{ID: 42, ApplyID: 7, Deployment: "west", State: tt.opState}},
+					control: &fakeControlRequestStore{},
+					tasks:   &stubTaskStore{},
+				},
+				mergeGate: gateStore,
+			}
+			svc := New(st, testServerConfig(), nil, slog.New(slog.DiscardHandler))
+			woken := 0
+			svc.OnMergeGateRecorded = func() { woken++ }
+
+			require.Equal(t, claimSettled, svc.recoverApplyOperationProjection(t.Context(), 1, "driver-1"))
+
+			if !tt.wantRecord {
+				assert.Empty(t, gateStore.recorded, "only terminal success changes the target schema")
+				assert.Zero(t, woken)
+				return
+			}
+			require.Len(t, gateStore.recorded, 1)
+			assert.Equal(t, "apply-stranded", gateStore.recorded[0].ApplyIdentifier)
+			assert.Equal(t, "testdb", gateStore.recorded[0].DatabaseName)
+			assert.Equal(t, "staging", gateStore.recorded[0].Environment)
+			assert.Equal(t, "octocat/hello-world", gateStore.recorded[0].Repository)
+			assert.Equal(t, "3", gateStore.recorded[0].ChangeKey)
+			assert.Equal(t, 1, woken)
+		})
+	}
+}

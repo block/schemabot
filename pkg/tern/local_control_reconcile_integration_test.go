@@ -90,10 +90,11 @@ func dispatchApplyAwaitingDeployWithPendingCancel(t *testing.T, stor storage.Sto
 // change, and the backend completes it before an operator drive consumes the
 // durable cancel request. The drive that claims the apply must learn the
 // backend's terminal truth before running the cancel: it settles the apply and
-// its task to completed — the authoritative outcome — and completes the durable
-// cancel request without ever invoking the engine's cancel. Running the cancel
-// instead would have the backend reject it forever, and the operator would
-// re-claim the apply and re-run the doomed cancel on every poll.
+// its task to completed — the authoritative outcome — and resolves the durable
+// cancel request as a command that did not take effect, without ever invoking
+// the engine's cancel. Running the cancel instead would have the backend reject
+// it forever, and the operator would re-claim the apply and re-run the doomed
+// cancel on every poll.
 func TestLocalClient_DriveAdoptsEngineTerminalTruthBeforeConsumingCancel(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test in short mode")
@@ -111,7 +112,7 @@ func TestLocalClient_DriveAdoptsEngineTerminalTruthBeforeConsumingCancel(t *test
 
 	apply := dispatchApplyAwaitingDeployWithPendingCancel(t, stor, client)
 
-	driveNextQueuedApply(t, stor, client)
+	driveQueuedApply(t, stor, client, apply.ApplyIdentifier)
 
 	settled, err := stor.Applies().Get(ctx, apply.ID)
 	require.NoError(t, err)
@@ -128,12 +129,12 @@ func TestLocalClient_DriveAdoptsEngineTerminalTruthBeforeConsumingCancel(t *test
 	assert.Equal(t, 100, settledTasks[0].ProgressPercent, "a completed task reports full progress")
 	assert.NotNil(t, settledTasks[0].CompletedAt, "a completed task must carry its completion time")
 
-	requireControlRequestStatus(t, stor, apply.ID, storage.ControlOperationCancel, storage.ControlRequestCompleted)
+	requireOutrunCancelSettled(t, stor, apply.ID)
 	recorded := eng.recorded()
 	assert.Contains(t, recorded, "Progress", "the drive must read the engine's authoritative state")
 	assert.NotContains(t, recorded, "Cancel", "the doomed cancel must never reach the engine")
 
-	reclaimed, err := stor.Applies().FindNextApply(ctx, "test-reclaim-"+t.Name())
+	reclaimed, err := stor.Applies().ClaimApplyByID(ctx, apply.ID, "test-reclaim-"+t.Name())
 	require.NoError(t, err)
 	assert.Nil(t, reclaimed, "a completed apply must not be claimable again")
 }
@@ -158,7 +159,7 @@ func TestLocalClient_DriveConsumesCancelWhenEngineReportsLiveWork(t *testing.T) 
 
 	apply := dispatchApplyAwaitingDeployWithPendingCancel(t, stor, client)
 
-	driveNextQueuedApply(t, stor, client)
+	driveQueuedApply(t, stor, client, apply.ApplyIdentifier)
 
 	settled, err := stor.Applies().Get(ctx, apply.ID)
 	require.NoError(t, err)
@@ -198,7 +199,7 @@ func TestLocalClient_DriveConsumesCancelWhenEngineProgressUnreadable(t *testing.
 
 	apply := dispatchApplyAwaitingDeployWithPendingCancel(t, stor, client)
 
-	driveNextQueuedApply(t, stor, client)
+	driveQueuedApply(t, stor, client, apply.ApplyIdentifier)
 
 	settled, err := stor.Applies().Get(ctx, apply.ID)
 	require.NoError(t, err)
@@ -210,4 +211,37 @@ func TestLocalClient_DriveConsumesCancelWhenEngineProgressUnreadable(t *testing.
 	recorded := eng.recorded()
 	assert.Contains(t, recorded, "Progress", "the drive must attempt the authoritative read")
 	assert.Contains(t, recorded, "Cancel", "the cancel must be consumed despite the failed read")
+}
+
+// An operator cancels an apply whose change the engine still reports live. The
+// drive consumes the cancel and the apply settles cancelled, and the terminal
+// summary is delivered to the apply's observer then, so the PR shows the
+// cancel and its Check Run settles without waiting for summary reconciliation.
+func TestLocalClient_ConsumedCancelDeliversTheTerminalSummary(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	_, dsn := setupMySQLContainer(t)
+	setupStorageSchema(t, dsn)
+	cleanupTasks(t, dsn)
+	cleanupTestTables(t, dsn)
+
+	ctx := t.Context()
+	stor := createStorage(t, dsn)
+	defer utils.CloseAndLog(stor)
+	client, _ := newAuthoritativeControlClient(t, dsn, stor, engine.StateRunning, nil)
+
+	apply := dispatchApplyAwaitingDeployWithPendingCancel(t, stor, client)
+	observer := &recordingTerminalObserver{}
+	client.SetObserver(apply.ID, observer)
+
+	driveQueuedApply(t, stor, client, apply.ApplyIdentifier)
+
+	settled, err := stor.Applies().Get(ctx, apply.ID)
+	require.NoError(t, err)
+	require.NotNil(t, settled)
+	require.Equal(t, state.Apply.Cancelled, settled.State)
+	require.Equal(t, 1, observer.terminalCount(), "the cancel that settled the apply delivers its terminal summary exactly once")
+	assert.Equal(t, []string{state.Apply.Cancelled}, observer.terminalStates())
 }

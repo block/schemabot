@@ -3,10 +3,13 @@ package commands
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -18,8 +21,13 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/client"
+	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
+	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
+	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // Globals holds flags shared by all commands.
@@ -27,6 +35,10 @@ type Globals struct {
 	Endpoint string `help:"SchemaBot API endpoint (overrides profile)"`
 	Profile  string `help:"Configuration profile"`
 	Token    string `help:"Bearer token for authenticating to an auth-enabled server (or set SCHEMABOT_TOKEN)"`
+	// CLIName is declared so kong accepts the flag at any position; main.go
+	// consumes the value from the raw args before parsing, since it feeds
+	// kong's own usage text.
+	CLIName string `name:"cli-name" hidden:"" help:"Tool name rendered in command hints (for CLI wrappers)"`
 
 	// Build info (set by main.go from ldflags)
 	Version string `kong:"-"`
@@ -37,6 +49,43 @@ type Globals struct {
 // Resolve resolves the API endpoint from the global flags.
 func (g *Globals) Resolve() (string, error) {
 	return resolveEndpoint(g.Endpoint, g.Profile)
+}
+
+// RouteFlags returns the global flags that select which server a command
+// talks to, as the operator passed them, for cliname.SetRoute. Call it after
+// parsing and before anything rewrites Endpoint with a resolved one. The token
+// is never included, and the endpoint is stripped of any credentials, query,
+// or fragment, because hints are printed to the terminal and to CI logs.
+func (g *Globals) RouteFlags() []cliname.Flag {
+	var flags []cliname.Flag
+	if g.Profile != "" {
+		flags = append(flags, cliname.Flag{Name: "--profile", Value: g.Profile})
+	}
+	if endpoint := endpointForHint(g.Endpoint); endpoint != "" {
+		flags = append(flags, cliname.Flag{Name: "--endpoint", Value: endpoint})
+	}
+	return flags
+}
+
+// endpointForHint is the endpoint as a hint may print it: scheme, host, and
+// path only. An endpoint that does not parse as a URL is left out rather than
+// printed, since there is no way to tell which part of it is a credential.
+// The parse error is not logged for the same reason: it quotes the endpoint.
+func endpointForHint(endpoint string) string {
+	if endpoint == "" {
+		return ""
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		slog.Debug("leaving an unparseable endpoint out of command hints")
+		return ""
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	u.RawFragment = ""
+	return u.String()
 }
 
 // ControlFlags holds flags for commands that target a specific schema change.
@@ -63,11 +112,53 @@ func (cf *ControlFlags) RequireApplyID() error {
 // and no additional "Error:" message should be printed.
 var ErrSilent = errors.New("silent error")
 
+// reportedInJSONResponse marks err as already reported by a --json command
+// whose response on stdout carries the failure, so main writes no second JSON
+// document after it. The message and the exit status are still err's.
+func reportedInJSONResponse(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &reportedError{err: err}
+}
+
+// reportedError is an error a command has already written in full. It reads
+// as the error it wraps and matches ErrSilent as well.
+type reportedError struct{ err error }
+
+func (e *reportedError) Error() string   { return e.err.Error() }
+func (e *reportedError) Unwrap() []error { return []error{ErrSilent, e.err} }
+
+// InJSONResponse marks the error as one a --json response on stdout carries,
+// which main still writes on stderr for the person at the terminal.
+func (e *reportedError) InJSONResponse() bool { return true }
+
 // CLIConfig represents the schemabot.yaml configuration file for CLI commands.
+// Database and Type are row-identity keys: LoadCLIConfig folds them with
+// storage.CanonicalKey so the CLI names the same identity the server stores,
+// whatever case the file was written in.
 type CLIConfig struct {
-	Database  string `yaml:"database"`
-	Type      string `yaml:"type"`
-	SchemaDir string `yaml:"-"` // Set by LoadCLIConfig, not from YAML
+	Database string `yaml:"database"`
+	Type     string `yaml:"type"`
+	// IgnoreNamespaces lists namespace subdirectories of the schema root that
+	// SchemaBot must not reconcile against the live database.
+	IgnoreNamespaces []string `yaml:"ignore_namespaces"`
+	// IgnoreTables lists live tables SchemaBot must not reconcile, by name or,
+	// wrapped in slashes, by a regular expression over the whole name. Without
+	// the exclusion a live table no schema file declares is planned as DROP
+	// TABLE, which blocks the merge.
+	IgnoreTables []string `yaml:"ignore_tables"`
+	// DropTables lists live tables no schema file declares that the plan
+	// should drop, each by its exact name.
+	DropTables []string `yaml:"drop_tables"`
+	SchemaDir  string   `yaml:"-"` // Set by LoadCLIConfig, not from YAML
+}
+
+// PlanExclusions returns the config's declared exclusions, and its drop_tables,
+// in the form the plan API takes them. The lists are passed as one value so a
+// caller cannot hand the plan its tables as its namespaces.
+func (c *CLIConfig) PlanExclusions() client.PlanExclusions {
+	return client.PlanExclusions{Namespaces: c.IgnoreNamespaces, Tables: c.IgnoreTables, DropTables: c.DropTables}
 }
 
 // LoadCLIConfig loads configuration from schemabot.yaml in the given directory.
@@ -82,7 +173,7 @@ func LoadCLIConfig(dir string) (*CLIConfig, error) {
 	if err != nil {
 		if os.IsNotExist(err) {
 			absDir, _ := filepath.Abs(dir)
-			return nil, fmt.Errorf("schemabot.yaml not found in %s\n\nUse -s to specify the schema directory:\n  schemabot plan -s ./path/to/schema\n  schemabot apply -s ./path/to/schema -e staging", absDir)
+			return nil, fmt.Errorf("schemabot.yaml not found in %s\n\nUse -s to specify the schema directory:\n  %s plan -s ./path/to/schema\n  %s apply -s ./path/to/schema -e staging", absDir, cliname.Name(), cliname.Name())
 		}
 		return nil, fmt.Errorf("read config file: %w", err)
 	}
@@ -93,9 +184,20 @@ func LoadCLIConfig(dir string) (*CLIConfig, error) {
 	if err := decoder.Decode(&cfg); err != nil {
 		return nil, fmt.Errorf("parse config file: %w", err)
 	}
+	cfg.Database = storage.CanonicalKey(cfg.Database)
+	cfg.Type = storage.CanonicalKey(cfg.Type)
 
 	if cfg.Database == "" {
 		return nil, fmt.Errorf("schemabot.yaml: database is required")
+	}
+	if err := schema.ValidateIgnoreNamespaces(cfg.IgnoreNamespaces); err != nil {
+		return nil, fmt.Errorf("schemabot.yaml: %w", err)
+	}
+	if err := schema.ValidateIgnoreTables(cfg.IgnoreTables); err != nil {
+		return nil, fmt.Errorf("schemabot.yaml: %w", err)
+	}
+	if _, err := engine.NewDroppedTables(cfg.DropTables); err != nil {
+		return nil, fmt.Errorf("schemabot.yaml: %w", err)
 	}
 	// Schema files are in the same directory as schemabot.yaml
 	cfg.SchemaDir = dir
@@ -113,14 +215,52 @@ func resolveEndpoint(endpoint, profile string) (string, error) {
 		return "", fmt.Errorf("resolve endpoint: %w", err)
 	}
 	if ep == "" {
-		return "", fmt.Errorf("no endpoint configured (run 'schemabot configure' to set up a profile)")
+		return "", fmt.Errorf("no endpoint configured (run '%s configure' to set up a profile)", cliname.Name())
 	}
 	return ep, nil
 }
 
 // confirmAction prompts the user for "yes" confirmation. Returns true if confirmed.
 func confirmAction(prompt, cancelMsg string) (bool, error) {
-	fmt.Print(prompt)
+	return confirmActionOn(os.Stdout, prompt, cancelMsg)
+}
+
+// writeToTerminal runs fn with the human-facing renderers writing to stderr
+// instead of stdout, when the command was asked for machine-readable output.
+// With divert false it just runs fn, so a caller can wrap unconditionally.
+//
+// A command under --json owes stdout to the program reading it, and still owes
+// a person at the terminal everything they are being asked to approve. Those
+// are two audiences, not a choice between them: the plan goes to one and the
+// response to the other. The renderers print through fmt.Print, which resolves
+// os.Stdout per call, so pointing it at stderr for the duration is what moves
+// them; nothing writes the response until after it is restored.
+func writeToTerminal(divert bool, fn func() error) error {
+	if !divert {
+		return fn()
+	}
+	restore := os.Stdout
+	os.Stdout = os.Stderr
+	defer func() { os.Stdout = restore }()
+	return fn()
+}
+
+// confirmActionOn is confirmAction with the prompt written somewhere other than
+// stdout. A command asked for machine-readable output owes stdout to the
+// program reading it, and still has to ask a person before it converges, so the
+// conversation goes to stderr and the answer stays parseable.
+func confirmActionOn(out io.Writer, prompt, cancelMsg string) (bool, error) {
+	// A prompt nobody can be shown is not a prompt, so a write that fails is
+	// an error rather than an unanswered question read from stdin anyway.
+	if _, err := fmt.Fprint(out, prompt); err != nil {
+		return false, fmt.Errorf("write confirmation prompt: %w", err)
+	}
+	cancelled := func() error {
+		if _, err := fmt.Fprintln(out, cancelMsg); err != nil {
+			return fmt.Errorf("write cancellation notice: %w", err)
+		}
+		return nil
+	}
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt)
@@ -139,8 +279,7 @@ func confirmAction(prompt, cancelMsg string) (bool, error) {
 
 	select {
 	case <-sigCh:
-		fmt.Println(cancelMsg)
-		return false, nil
+		return false, cancelled()
 	case r := <-resultCh:
 		// EOF with data is valid (e.g., echo -n yes | schemabot apply)
 		if r.err != nil && !errors.Is(r.err, io.EOF) {
@@ -148,12 +287,10 @@ func confirmAction(prompt, cancelMsg string) (bool, error) {
 		}
 		response := strings.TrimSpace(strings.ToLower(r.response))
 		if errors.Is(r.err, io.EOF) && response == "" {
-			fmt.Println(cancelMsg)
-			return false, nil
+			return false, cancelled()
 		}
 		if response != "yes" {
-			fmt.Println(cancelMsg)
-			return false, nil
+			return false, cancelled()
 		}
 		return true, nil
 	}
@@ -171,10 +308,7 @@ var (
 	loadingSpinnerInterval           = 100 * time.Millisecond
 	loadingSpinnerFrames             = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 	loadingSpinnerWriter   io.Writer = os.Stderr
-	loadingSpinnerTerminal           = func() bool {
-		info, err := os.Stderr.Stat()
-		return err == nil && info.Mode()&os.ModeCharDevice != 0
-	}
+	loadingSpinnerTerminal           = func() bool { return ui.IsTerminal(os.Stderr) }
 )
 
 func withLoading(message string, show bool, fn func() error) error {
@@ -348,11 +482,6 @@ type releaseResponseWrapper struct{ r *apitypes.ReleaseResponse }
 func (w releaseResponseWrapper) IsAccepted() bool        { return w.r.Accepted }
 func (w releaseResponseWrapper) GetErrorMessage() string { return w.r.ErrorMessage }
 
-type volumeResponseWrapper struct{ r *apitypes.VolumeResponse }
-
-func (w volumeResponseWrapper) IsAccepted() bool        { return w.r.Accepted }
-func (w volumeResponseWrapper) GetErrorMessage() string { return w.r.ErrorMessage }
-
 // checkAccepted checks that an API response has accepted=true.
 // Returns a formatted error using the operation name if not accepted.
 func checkAccepted(result acceptedResponse, operation string) error {
@@ -395,13 +524,33 @@ func resolveControlFlags(endpoint, profile, applyID, environment string) (string
 	return ep, nil
 }
 
+// writeNarrowedTo tells the operator a plan covers one rollout member, so a
+// plan with no changes is not read as the whole environment being up to date.
+func writeNarrowedTo(planResult *apitypes.PlanResponse) {
+	if planResult == nil || planResult.NarrowedTo == "" {
+		return
+	}
+	fmt.Printf("Target: %s (this plan covers only this rollout member)\n", planResult.NarrowedTo)
+}
+
 // applyAndWatch extracts a plan ID, calls the apply API, prints status, and
-// optionally watches progress. Used by both RunApply and RunRollback.
-func applyAndWatch(ep string, planResult *apitypes.PlanResponse, database, environment, caller, operation string,
-	deferCutover, deferDeploy, skipRevert, allowUnsafe bool, branch string, watch bool, format OutputFormat, logHeartbeat time.Duration) error {
+// optionally watches progress. It returns the apply ID the server assigned,
+// which is empty when the server accepted the apply without naming one. Used by
+// both RunApply and RunRollback.
+//
+// rendersRollout says whether this caller shows the operator the plan every
+// rollout member runs, the client capability the server checks before a
+// rollout-wide apply (apitypes.ApplyRequest.RendersRollout). Each caller
+// decides it for its own output, so a new caller has to decide it rather than
+// inherit it.
+func applyAndWatch(ctx context.Context, ep string, planResult *apitypes.PlanResponse, rendersRollout bool, database, environment, caller, override, operation string,
+	deferCutover, deferDeploy, skipRevert, allowUnsafe bool, branch string, watch bool, format OutputFormat, logHeartbeat time.Duration) (string, error) {
 
 	if planResult.PlanID == "" {
-		return fmt.Errorf("no plan_id in response")
+		return "", &notSubmittedError{err: fmt.Errorf("no plan_id in response")}
+	}
+	if ctx.Err() != nil {
+		return "", &notSubmittedError{err: stoppedBeforeSubmit(ctx, operation)}
 	}
 
 	options := buildApplyOptions(planResult, deferCutover, deferDeploy, skipRevert, allowUnsafe, branch, watch, format)
@@ -409,15 +558,21 @@ func applyAndWatch(ep string, planResult *apitypes.PlanResponse, database, envir
 	var applyResult *apitypes.ApplyResponse
 	err := withLoading("Submitting schema change...", format != OutputFormatJSON, func() error {
 		var applyErr error
-		applyResult, applyErr = client.CallApplyAPI(ep, planResult.PlanID, environment, caller, options)
+		// A narrowed plan is applied to the member it was made for and nowhere
+		// else; the server refuses to run it rollout-wide.
+		applyResult, applyErr = client.CallApplyAPIWithOverride(ep, planResult.PlanID, environment, caller, planResult.NarrowedTo, rendersRollout, override, options)
 		return applyErr
 	})
+	err = reportChangeGate(err, environment, operation, strings.TrimSpace(override) != "", format == OutputFormatJSON)
+	if submitRefusedByServer(err) {
+		return "", &notSubmittedError{err: err}
+	}
 	if err != nil {
-		return err
+		return "", err
 	}
 
 	if err := checkAccepted(applyResponseWrapper{applyResult}, operation); err != nil {
-		return err
+		return "", err
 	}
 
 	applyID := applyResult.ApplyID
@@ -428,9 +583,12 @@ func applyAndWatch(ep string, planResult *apitypes.PlanResponse, database, envir
 			"database":    database,
 			"environment": environment,
 		}
+		if applyResult.FreezeOverride != "" {
+			result["freeze_override"] = applyResult.FreezeOverride
+		}
 		enc := json.NewEncoder(os.Stdout)
 		_ = enc.Encode(result)
-		return nil
+		return applyID, nil
 	}
 
 	label := strings.ToUpper(operation[:1]) + operation[1:]
@@ -439,18 +597,186 @@ func applyAndWatch(ep string, planResult *apitypes.PlanResponse, database, envir
 	} else {
 		fmt.Printf("\n%s started successfully.\n", label)
 	}
+	templates.WriteFreezeOverrideUsed(applyResult.FreezeOverride, environment)
 
 	if !watch {
 		printWatchInstructions(applyID, database, environment)
-		return nil
+		return applyID, nil
 	}
 
 	fmt.Println("Watching progress...")
-	if err := WatchApplyProgressWithFormat(ep, applyID, environment, true, format, logHeartbeat); err != nil {
-		return err
+	if err := WatchApplyProgressWithFormat(ctx, ep, applyID, environment, true, format, logHeartbeat); err != nil {
+		return applyID, err
 	}
 
-	return nil
+	return applyID, nil
+}
+
+// stoppedBeforeSubmit ends a command whose operator pressed Ctrl-C before its
+// schema change was submitted. The signal arrived while the command was still
+// planning or taking the lock, so nothing that starts a schema change has
+// reached the server; the notice says so, because the command would otherwise
+// answer the signal by starting the schema change and stopping its watch at
+// once, which reads as a deliberate stop of something that ran.
+func stoppedBeforeSubmit(ctx context.Context, operation string) error {
+	fmt.Fprintf(os.Stderr, "Stopped before the %s was submitted; nothing was started.\n", operation)
+	return interrupted(ctx)
+}
+
+// notSubmittedError is an applyAndWatch failure after which the server has
+// certainly not started the schema change: the command stopped before it sent
+// the apply, or the server refused it. Any other failure, such as a server
+// error, a lost connection, or an apply the server answered as not accepted,
+// leaves it unknown whether work started, so it is not one.
+type notSubmittedError struct{ err error }
+
+func (e *notSubmittedError) Error() string { return e.err.Error() }
+func (e *notSubmittedError) Unwrap() error { return e.err }
+
+// neverSubmitted reports whether err ended applyAndWatch before the server
+// started anything.
+func neverSubmitted(err error) bool {
+	_, ok := errors.AsType[*notSubmittedError](err)
+	return ok
+}
+
+// submitRefusedByServer reports whether err is the apply API refusing the
+// request with a client error. The server answers every refusal of an apply
+// before it creates one, so a 4xx means nothing was queued; a 5xx can come
+// after the apply was stored, so it is not a refusal, except the one the
+// server sends when it could not check the change gates and so started nothing.
+func submitRefusedByServer(err error) bool {
+	apiErr, ok := errors.AsType[*client.APIError](err)
+	if !ok {
+		return false
+	}
+	return apiErr.Status >= 400 && apiErr.Status < 500 || apiErr.ErrorCode == apitypes.ErrCodeChangeGateUnavailable
+}
+
+// releaseUnsubmittedLock releases the database lock this command took for a
+// schema change it never submitted, and returns cause, joined with the release
+// failure if there was one. Kept, the lock would outlive the command and refuse
+// every later apply on the database until someone unlocked it by hand. Only a
+// lock this command created is released: one the owner already held may guard
+// an apply an earlier command started.
+//
+// "Created" means this command's acquire inserted the lock row, not that this
+// command is the row's only user. The owner names the user and the host, so a
+// second command run at the same time under the same account acquires the same
+// row without creating it, and the same owner can take a new row after this
+// one is force-released. The release therefore names the row the acquire
+// reported (lockID), and the server releases it only while no apply that can
+// still change runs under it: a lock another command's apply runs under, or a
+// newer row, stays held. A server that reported no row ID leaves this command
+// no safe release, so the lock is kept and the operator is shown how to
+// release it.
+//
+// A lock that is already gone, that another owner now holds, that was taken
+// again since, or that an apply runs under is not a failed release: this
+// command holds nothing it could release, so cause is returned alone and no
+// unlock command is offered.
+//
+// A release the server may have received without answering leaves it unknown
+// whether the lock is still held, so the operator is told that instead of
+// being told the lock was kept.
+func releaseUnsubmittedLock(ep, database, dbType, owner string, lockID int64, cause error) error {
+	if lockID == 0 {
+		templates.WriteLockKeptWithoutID(database, dbType)
+		return cause
+	}
+	err := client.ReleaseLockIfUnused(ep, database, dbType, owner, lockID)
+	if inUse, ok := errors.AsType[*client.LockInUseError](err); ok {
+		templates.WriteLockInUse(database, dbType, inUse.Holder.ApplyID, inUse.Holder.State, inUse.Holder.Environment)
+		return cause
+	}
+	switch {
+	case err == nil:
+		templates.WriteLockReleased(database, dbType)
+		return cause
+	case errors.Is(err, client.ErrLockNotFound):
+		templates.WriteUnsubmittedLockAlreadyReleased(database, dbType)
+		return cause
+	case errors.Is(err, client.ErrLockReplaced):
+		templates.WriteLockReplaced(database, dbType)
+		return cause
+	case errors.Is(err, client.ErrLockNotOwned):
+		templates.WriteUnsubmittedLockHeldByAnotherOwner(database, dbType)
+		return cause
+	case client.ServerMayHaveActed(err):
+		templates.WriteUnsubmittedLockReleaseUnknown(database, dbType)
+		return errors.Join(cause, fmt.Errorf("release lock for %s: %w", database, err))
+	default:
+		templates.WriteUnsubmittedLockKept(database, dbType, err)
+		return errors.Join(cause, fmt.Errorf("release lock for %s: %w", database, err))
+	}
+}
+
+// reportUnansweredLockAcquire is called when the request to take the database
+// lock failed after the server may have received it, so the lock may or may
+// not have been taken. It looks the lock up, tells the operator the one case
+// that applies, and returns the acquire failure, joined with the lookup
+// failure if there was one. The command submits nothing either way.
+//
+// before is the lock the command saw held before it sent the acquire, or nil.
+// A lock under this owner that is that same row was not taken by this
+// command: it may guard an apply an earlier command started, so it is left
+// alone. Any other row under this owner may be this acquire's, or one another
+// command of the same user on the same host took or reused, since they share
+// the owner. So it is released through the row-pinned release, which keeps a
+// lock an apply runs under, as for a lock a command took and never submitted
+// under. A lookup that reports no row ID gives neither the comparison nor a
+// row to release, so that lock is left in place and no unlock is offered.
+func reportUnansweredLockAcquire(ep, database, dbType, owner string, before *client.LockInfo, showLoading bool, acquireErr error) error {
+	cause := fmt.Errorf("acquire lock: %w", acquireErr)
+	var lock *client.LockInfo
+	err := withLoading("Checking database lock...", showLoading, func() error {
+		var lockErr error
+		lock, lockErr = client.GetLock(ep, database, dbType)
+		return lockErr
+	})
+	if err != nil {
+		templates.WriteAcquireUnknownLockUnchecked(database, dbType)
+		return errors.Join(cause, fmt.Errorf("look up lock for %s after the acquire failed: %w", database, err))
+	}
+	// The lookup answered and the message below says what it found, so the
+	// error does not repeat the request's advice to go and check.
+	cause = client.WithoutCheckAdvice(cause)
+	switch {
+	case lock == nil:
+		templates.WriteAcquireUnknownLockFree(database, dbType)
+	case lock.Owner != owner:
+		templates.WriteAcquireUnknownLockHeldByAnotherOwner(database, dbType, lock.Owner)
+	case lock.ID == 0:
+		templates.WriteAcquireUnknownLockWithoutID(database, dbType)
+	case sameLockHeldBefore(before, lock):
+		templates.WriteAcquireUnknownLockHeldBefore(database, dbType)
+	default:
+		templates.WriteAcquireUnknownLockHeldByOwner(database, dbType)
+		return releaseUnsubmittedLock(ep, database, dbType, owner, lock.ID, cause)
+	}
+	return cause
+}
+
+// sameLockHeldBefore reports whether lock, held under the command's owner and
+// carrying a row ID, is the row the command saw held under that owner before
+// it sent the acquire.
+func sameLockHeldBefore(before, lock *client.LockInfo) bool {
+	return before != nil && before.Owner == lock.Owner && before.ID == lock.ID
+}
+
+// planErrorsRefusal refuses a plan the server reported errors for. Under JSON
+// output the error itself names each plan error, as the other refusals do
+// there; otherwise the errors are listed on stdout and the error says only
+// that the plan has errors. what names the plan, such as "rollback plan".
+func planErrorsRefusal(what string, planErrors []string, format OutputFormat) error {
+	if format == OutputFormatJSON {
+		return fmt.Errorf("%s has errors: %s", what, strings.Join(planErrors, "; "))
+	}
+	fmt.Println("Errors:")
+	for _, e := range planErrors {
+		fmt.Printf("  - %s\n", e)
+	}
+	return fmt.Errorf("%s has errors", what)
 }
 
 func buildApplyOptions(planResult *apitypes.PlanResponse, deferCutover, deferDeploy, skipRevert, allowUnsafe bool, branch string, watch bool, format OutputFormat) map[string]string {
@@ -461,7 +787,7 @@ func buildApplyOptions(planResult *apitypes.PlanResponse, deferCutover, deferDep
 	}
 	// TUI mode: defer deploy so the user can review the deploy request diff
 	// on PlanetScale before triggering. Non-interactive modes auto-deploy.
-	if isPlanetScale && (deferDeploy || (watch && format == OutputFormatInteractive)) {
+	if isPlanetScale && (deferDeploy || (watch && format.interactive())) {
 		options["defer_deploy"] = "true"
 	}
 	if skipRevert {
@@ -479,22 +805,49 @@ func buildApplyOptions(planResult *apitypes.PlanResponse, deferCutover, deferDep
 // printWatchInstructions prints the "To watch and manage" hint.
 func printWatchInstructions(applyID, database, environment string) {
 	if applyID != "" {
-		fmt.Printf("To watch and manage: schemabot progress %s\n", applyID)
+		fmt.Printf("To watch and manage: %s\n", templates.ProgressCommand(applyID, environment))
 	} else {
-		fmt.Printf("To watch and manage: schemabot status -d %s -e %s\n", database, environment)
+		fmt.Printf("To watch and manage: %s\n", cliname.Command("status", "-d", database, "-e", environment))
 	}
 }
 
+// applyChangeCounts tallies the apply's tasks by change type for the
+// completion summary. Index builds and drops are counted in their own buckets,
+// matching the plan summary, so an apply made only of index tasks does not
+// complete with an empty summary and an index task is never reported as a
+// table alteration. Every task lands in some bucket: a change type outside the
+// named ones — including an empty one — counts as other DDL, so the summary
+// never omits work the apply ran.
 type applyChangeCounts struct {
 	created        int
 	altered        int
 	dropped        int
+	indexesCreated int
+	indexesDropped int
+	other          int
 	vschemaUpdates int
 }
 
-func countTableProgressChanges(tables []tableProgress) applyChangeCounts {
+func countTableProgressChanges(tables []templates.TableProgress) applyChangeCounts {
 	var counts applyChangeCounts
 	for _, table := range tables {
+		counts.add(table.ChangeType)
+	}
+	return counts
+}
+
+// countRolloutTableChanges counts a rollout's changes once each, however
+// many targets ran them: one table altered on four targets is one alter. Two
+// different statements on one table, such as two new indexes, count as two.
+func countRolloutTableChanges(tables []templates.TableProgress) applyChangeCounts {
+	var counts applyChangeCounts
+	seen := make(map[[4]string]bool)
+	for _, table := range tables {
+		key := [4]string{table.Namespace, table.TableName, table.ChangeType, table.DDL}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
 		counts.add(table.ChangeType)
 	}
 	return counts
@@ -516,8 +869,14 @@ func (c *applyChangeCounts) add(changeType string) {
 		c.altered++
 	case "DROP", "CHANGE_TYPE_DROP":
 		c.dropped++
+	case "CREATE_INDEX", "CHANGE_TYPE_CREATE_INDEX":
+		c.indexesCreated++
+	case "DROP_INDEX", "CHANGE_TYPE_DROP_INDEX":
+		c.indexesDropped++
 	case "VSCHEMA", "VSCHEMA_UPDATE", "CHANGE_TYPE_VSCHEMA":
 		c.vschemaUpdates++
+	default:
+		c.other++
 	}
 }
 
@@ -531,6 +890,15 @@ func (c applyChangeCounts) summary() string {
 	}
 	if c.dropped > 0 {
 		parts = append(parts, fmt.Sprintf("%d dropped", c.dropped))
+	}
+	if c.indexesCreated > 0 {
+		parts = append(parts, fmt.Sprintf("%d %s created", c.indexesCreated, ui.PluralizeNoun("index", c.indexesCreated)))
+	}
+	if c.indexesDropped > 0 {
+		parts = append(parts, fmt.Sprintf("%d %s dropped", c.indexesDropped, ui.PluralizeNoun("index", c.indexesDropped)))
+	}
+	if c.other > 0 {
+		parts = append(parts, fmt.Sprintf("%d other DDL %s", c.other, ui.PluralizeNoun("statement", c.other)))
 	}
 	if c.vschemaUpdates > 0 {
 		word := "updates"

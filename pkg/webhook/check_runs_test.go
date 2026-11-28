@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -34,6 +36,18 @@ func (s *emptyStorage) Applies() storage.ApplyStore {
 
 func (s *emptyStorage) Locks() storage.LockStore {
 	return &emptyLockStore{}
+}
+
+func (s *emptyStorage) PlanComments() storage.PlanCommentStore {
+	return &emptyPlanCommentStore{}
+}
+
+type emptyPlanCommentStore struct {
+	storage.PlanCommentStore
+}
+
+func (s *emptyPlanCommentStore) ListUnretiredForRepoPR(ctx context.Context, repo string, pr int) ([]*storage.PlanComment, error) {
+	return nil, nil
 }
 
 type emptyLockStore struct {
@@ -69,6 +83,14 @@ func (s *emptyApplyStore) GetByPR(ctx context.Context, repo string, pr int) ([]*
 }
 
 func (s *emptyApplyStore) GetByApplyIdentifier(ctx context.Context, applyIdentifier string) (*storage.Apply, error) {
+	return nil, nil
+}
+
+func (s *emptyApplyStore) FindMissingSummaryComment(context.Context, time.Duration, int) ([]*storage.Apply, error) {
+	return nil, nil
+}
+
+func (s *emptyApplyStore) FindTerminalWithInProgressCheck(context.Context, int) ([]*storage.Apply, error) {
 	return nil, nil
 }
 
@@ -361,10 +383,10 @@ func TestTenantScopedWorkCommandRouting(t *testing.T) {
 		} {
 			client, mux := setupGitHubServer(t)
 			mux.HandleFunc("POST /repos/octocat/hello-world/issues/1/comments", func(http.ResponseWriter, *http.Request) {
-				t.Errorf("participant must not post a comment for unscoped %q on an unowned apply", tc.comment)
+				assert.Fail(t, fmt.Sprintf("participant must not post a comment for unscoped %q on an unowned apply", tc.comment))
 			})
 			mux.HandleFunc("POST /repos/octocat/hello-world/issues/comments/42/reactions", func(http.ResponseWriter, *http.Request) {
-				t.Errorf("participant must not react to unscoped %q on an unowned apply", tc.comment)
+				assert.Fail(t, fmt.Sprintf("participant must not react to unscoped %q on an unowned apply", tc.comment))
 			})
 			factory := &fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())}
 

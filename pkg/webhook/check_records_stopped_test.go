@@ -27,7 +27,7 @@ import (
 func TestUpdateCheckRecordForApplyResult_StoppedThenCompleted(t *testing.T) {
 	ctx := t.Context()
 
-	db, err := sql.Open("mysql", e2eSchemabotDSN)
+	db, err := sql.Open("block-mysql", e2eSchemabotDSN)
 	require.NoError(t, err)
 	require.NoError(t, db.PingContext(ctx))
 	t.Cleanup(func() { _ = db.Close() })
@@ -53,7 +53,7 @@ func TestUpdateCheckRecordForApplyResult_StoppedThenCompleted(t *testing.T) {
 	st := mysqlstore.New(db)
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	svc := api.New(st, &api.ServerConfig{}, nil, logger)
-	h := NewHandler(svc, &fakeClientFactory{}, nil, logger)
+	h := NewHandler(svc, &fakeClientFactory{}, nil, logger, WithInsecureSkipSignatureVerification())
 
 	apply := &storage.Apply{
 		ApplyIdentifier: "apply-stopped-resume",
