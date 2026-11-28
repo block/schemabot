@@ -14,14 +14,21 @@ import (
 	"github.com/block/schemabot/pkg/storage"
 )
 
+// drivenApply is the drive's own copy of the apply under test.
+var drivenApply = &storage.Apply{ID: 7, ApplyIdentifier: "apply-gate-test", Database: "gate_db", DatabaseType: "mysql", Environment: "staging"}
+
 type staticGetApplyStore struct {
 	storage.ApplyStore
 	apply *storage.Apply
+	err   error
 	gets  int
 }
 
 func (s *staticGetApplyStore) Get(context.Context, int64) (*storage.Apply, error) {
 	s.gets++
+	if s.err != nil {
+		return nil, s.err
+	}
 	return s.apply, nil
 }
 
@@ -69,7 +76,7 @@ func TestRecordMergeGateGatedOnConsumer(t *testing.T) {
 	t.Run("no consumer registered skips recording", func(t *testing.T) {
 		svc, gateStore := newService()
 
-		svc.recordMergeGateIfApplyResolved(t.Context(), 0, 7, state.Apply.Completed)
+		svc.recordMergeGateIfApplyResolved(t.Context(), 0, drivenApply, state.Apply.Completed)
 
 		assert.Empty(t, gateStore.recorded,
 			"a server without a merge gate consumer must not record requests nothing will drain")
@@ -80,7 +87,7 @@ func TestRecordMergeGateGatedOnConsumer(t *testing.T) {
 		woken := 0
 		svc.OnMergeGateRecorded = func() { woken++ }
 
-		svc.recordMergeGateIfApplyResolved(t.Context(), 0, 7, state.Apply.Completed)
+		svc.recordMergeGateIfApplyResolved(t.Context(), 0, drivenApply, state.Apply.Completed)
 
 		require.Len(t, gateStore.recorded, 1)
 		recorded := gateStore.recorded[0]
@@ -128,7 +135,7 @@ func TestRecordMergeGateOnlyOnTerminalSuccess(t *testing.T) {
 			svc, gateStore, applies := newMergeGateRecordService(derived)
 			svc.OnMergeGateRecorded = func() { t.Error("consumer woken for an apply that ended without completing") }
 
-			svc.recordMergeGateIfApplyResolved(t.Context(), 0, 7, derived)
+			svc.recordMergeGateIfApplyResolved(t.Context(), 0, drivenApply, derived)
 
 			assert.Empty(t, gateStore.recorded)
 			assert.Equal(t, 1, applies.gets, "the apply is reloaded once to name it in the log")
@@ -139,7 +146,7 @@ func TestRecordMergeGateOnlyOnTerminalSuccess(t *testing.T) {
 			svc, gateStore, applies := newMergeGateRecordService(state.Apply.Completed)
 			svc.OnMergeGateRecorded = func() { t.Error("consumer woken for a pass that did not derive completed") }
 
-			svc.recordMergeGateIfApplyResolved(t.Context(), 0, 7, derived)
+			svc.recordMergeGateIfApplyResolved(t.Context(), 0, drivenApply, derived)
 
 			assert.Empty(t, gateStore.recorded)
 			assert.Zero(t, applies.gets, "a pass that did not derive completed must not reload the apply")
@@ -150,7 +157,7 @@ func TestRecordMergeGateOnlyOnTerminalSuccess(t *testing.T) {
 			svc, gateStore, applies := newMergeGateRecordService(stored)
 			svc.OnMergeGateRecorded = func() { t.Error("consumer woken for an apply that is not stored as completed") }
 
-			svc.recordMergeGateIfApplyResolved(t.Context(), 0, 7, state.Apply.Completed)
+			svc.recordMergeGateIfApplyResolved(t.Context(), 0, drivenApply, state.Apply.Completed)
 
 			assert.Empty(t, gateStore.recorded, "the stored state, not the derivation, decides")
 			assert.Equal(t, 1, applies.gets)
@@ -167,7 +174,7 @@ func TestRecordMergeGateWakesOnlyOnNewRecording(t *testing.T) {
 		gateStore.duplicate = true
 		svc.OnMergeGateRecorded = func() { t.Error("consumer woken for a request another driver recorded") }
 
-		svc.recordMergeGateIfApplyResolved(t.Context(), 0, 7, state.Apply.Completed)
+		svc.recordMergeGateIfApplyResolved(t.Context(), 0, drivenApply, state.Apply.Completed)
 
 		assert.Len(t, gateStore.recorded, 1)
 	})
@@ -177,7 +184,7 @@ func TestRecordMergeGateWakesOnlyOnNewRecording(t *testing.T) {
 		gateStore.err = errors.New("storage unavailable")
 		svc.OnMergeGateRecorded = func() { t.Error("consumer woken although nothing was recorded") }
 
-		svc.recordMergeGateIfApplyResolved(t.Context(), 0, 7, state.Apply.Completed)
+		svc.recordMergeGateIfApplyResolved(t.Context(), 0, drivenApply, state.Apply.Completed)
 
 		assert.Len(t, gateStore.recorded, 1)
 	})
@@ -247,4 +254,25 @@ func TestRecoverApplyOperationProjection_RecordsMergeGateOnTerminalSuccess(t *te
 			assert.Equal(t, 1, woken)
 		})
 	}
+}
+
+// TestRecordMergeGateCountsReloadFailure verifies that a completed apply whose
+// reload fails counts as a lost recording, the same as a failed insert. The
+// backstop sweep recovers both, and the counter is how an operator sees that
+// drive tails are losing recordings.
+func TestRecordMergeGateCountsReloadFailure(t *testing.T) {
+	reader := installManualMetricReader(t)
+	svc, gateStore, applies := newMergeGateRecordService(state.Apply.Completed)
+	svc.OnMergeGateRecorded = func() { t.Error("consumer woken although nothing was recorded") }
+	applies.err = errors.New("storage unavailable")
+
+	svc.recordMergeGateIfApplyResolved(t.Context(), 0, drivenApply, state.Apply.Completed)
+
+	assert.Empty(t, gateStore.recorded, "no request is recorded without the stored apply")
+	points := collectCounterPoints(t, reader, "schemabot.merge_gate.record_failures_total")
+	require.Len(t, points, 1)
+	assert.Equal(t, int64(1), points[0].Value)
+	database, ok := points[0].Attributes.Value("database")
+	require.True(t, ok)
+	assert.Equal(t, "gate_db", database.AsString())
 }
