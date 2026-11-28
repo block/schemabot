@@ -3,6 +3,7 @@ package localdemo
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -93,6 +94,20 @@ func TestPullTrackerLeavesOutLayersAlreadyHeld(t *testing.T) {
 	assert.Equal(t, PullProgress{Downloaded: 100, Total: 500, Layers: 1}, tracker.progress())
 }
 
+// A layer the daemon retries starts its byte count again, and the reported
+// bytes hold at the furthest point the layer reached until the retry passes it.
+func TestPullTrackerNeverMovesBytesBackwardsOnARetry(t *testing.T) {
+	tracker := newPullTracker()
+	replay(t, tracker, `{"status":"Pulling fs layer","id":"aaaaaaaaaaaa"}
+{"status":"Downloading","progressDetail":{"current":45,"total":100},"id":"aaaaaaaaaaaa"}
+{"status":"Retrying in 1 second","id":"aaaaaaaaaaaa"}
+{"status":"Downloading","progressDetail":{"current":30,"total":100},"id":"aaaaaaaaaaaa"}`)
+	assert.Equal(t, PullProgress{Downloaded: 45, Total: 100, Layers: 1}, tracker.progress())
+
+	replay(t, tracker, `{"status":"Downloading","progressDetail":{"current":60,"total":100},"id":"aaaaaaaaaaaa"}`)
+	assert.Equal(t, PullProgress{Downloaded: 60, Total: 100, Layers: 1}, tracker.progress())
+}
+
 // A download that runs behind other steps holds its progress until its own
 // step shows, then reports where it has reached and every report after.
 func TestGatedPullReportsOnlyOnceItsStepShows(t *testing.T) {
@@ -125,6 +140,26 @@ func TestEncodeRegistryAuthMatchesTheDockerCLI(t *testing.T) {
 	token, err := encodeRegistryAuth(credentials{server: "https://index.docker.io/v1/", password: "identity"})
 	require.NoError(t, err)
 	assert.Equal(t, registry.AuthConfig{ServerAddress: "https://index.docker.io/v1/", IdentityToken: "identity"}, decode(token))
+}
+
+// Credentials the docker CLI holds are sent with the download. When they
+// cannot be read, the download goes ahead without them rather than failing,
+// so a public image still downloads.
+func TestRegistryAuthDownloadsWithoutCredentialsItCannotRead(t *testing.T) {
+	held, err := registryAuth("ghcr.io", func(domain string) (credentials, error) {
+		assert.Equal(t, "ghcr.io", domain)
+		return credentials{server: "ghcr.io", username: "octo", password: "secret"}, nil
+	})
+	require.NoError(t, err)
+	expected, err := encodeRegistryAuth(credentials{server: "ghcr.io", username: "octo", password: "secret"})
+	require.NoError(t, err)
+	assert.Equal(t, expected, held)
+
+	unreadable, err := registryAuth("ghcr.io", func(string) (credentials, error) {
+		return credentials{}, errors.New("credential helper docker-credential-desktop not found")
+	})
+	require.NoError(t, err)
+	assert.Empty(t, unreadable, "an unreadable credential store downloads anonymously")
 }
 
 // Only a socket or named pipe is pulled through the API client. A tcp

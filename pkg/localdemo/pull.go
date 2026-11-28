@@ -80,15 +80,14 @@ func pullImage(ctx context.Context, endpoint, image string, report func(PullProg
 	if err != nil {
 		return fmt.Errorf("parse sample image %s: %w", image, err)
 	}
-	creds, err := registryCredentials(reference.Domain(named))
+	encodedAuth, err := registryAuth(reference.Domain(named), registryCredentials)
 	if err != nil {
-		return fmt.Errorf("read Docker credentials for %s: %w", reference.Domain(named), err)
+		return err
 	}
-	encodedAuth, err := encodeRegistryAuth(creds)
-	if err != nil {
-		return fmt.Errorf("encode Docker credentials for %s: %w", reference.Domain(named), err)
-	}
-	docker, err := client.New(client.FromEnv, client.WithHost(endpoint))
+	// The endpoint is the resolved Docker context's socket, so nothing from
+	// the environment applies: a stale DOCKER_CERT_PATH would make the client
+	// speak TLS to a unix socket.
+	docker, err := client.New(client.WithHost(endpoint))
 	if err != nil {
 		return fmt.Errorf("connect to Docker at %s: %w", endpoint, err)
 	}
@@ -179,7 +178,9 @@ func (t *pullTracker) observe(message jsonstream.Message) bool {
 		}
 		t.advance(id, layerDownloading)
 		if message.Progress != nil {
-			t.downloaded[id] = message.Progress.Current
+			// A retried layer restarts its count; keeping the furthest point
+			// reached stops the reported bytes from moving backwards.
+			t.downloaded[id] = max(t.downloaded[id], message.Progress.Current)
 			if message.Progress.Total > 0 {
 				t.reported[id] = message.Progress.Total
 			}
@@ -305,6 +306,24 @@ type credentials struct {
 	server   string
 	username string
 	password string
+}
+
+// registryAuth returns the encoded credentials for a download from domain,
+// found by lookup. When the lookup fails the download goes ahead without
+// credentials: a public image still downloads, and one that needs credentials
+// fails with the daemon's own message.
+func registryAuth(domain string, lookup func(string) (credentials, error)) (string, error) {
+	creds, err := lookup(domain)
+	if err != nil {
+		slog.Warn("could not read Docker credentials; downloading the sample image without them",
+			"registry", domain, "error", err)
+		return "", nil
+	}
+	encoded, err := encodeRegistryAuth(creds)
+	if err != nil {
+		return "", fmt.Errorf("encode Docker credentials for %s: %w", domain, err)
+	}
+	return encoded, nil
 }
 
 func registryCredentials(domain string) (credentials, error) {
