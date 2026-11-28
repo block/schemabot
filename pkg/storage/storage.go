@@ -297,8 +297,10 @@ type CheckStore interface {
 	// started apply that began after stale cleanup read the row keeps blocking
 	// the PR. readHeadSHA is the head the caller read the row at; a row a newer
 	// write moved to any head other than readHeadSHA or check.HeadSHA belongs to
-	// that write and is left alone. Returns true when the row is plan-only
-	// successful on check.HeadSHA after the call.
+	// that write and is left alone. The change summary, rollout target counts,
+	// and plan refusal are written as given, an empty summary included, so
+	// nothing of the earlier head's plan stays on the row. Returns true when
+	// the row is plan-only successful on check.HeadSHA after the call.
 	MarkStalePlanSuccessful(ctx context.Context, check *Check, readHeadSHA string) (bool, error)
 
 	// BlockStaleStartedApply records that the schema change a started apply

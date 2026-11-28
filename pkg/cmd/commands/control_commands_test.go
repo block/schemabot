@@ -307,6 +307,36 @@ func TestCancelCmdReportsACancelThatHasNotTakenEffect(t *testing.T) {
 	}
 }
 
+// A rollout can end failed while its cancel is still pending, as when one
+// part failed and the cancel has yet to end the rest. The cancel is still
+// requested, not overtaken, and the output names the state the rollout ended
+// in.
+func TestCancelCmdReportsACancelStillPendingOnAFailedRollout(t *testing.T) {
+	revision := int64(4)
+	server, requests := serveControlTestStub(t, controlTestStub{
+		applyState:        state.Apply.Running,
+		controlPath:       "/api/cancel",
+		controlBody:       apitypes.CancelResponse{Accepted: true, CancelledCount: 1, ControlRequestRevision: &revision},
+		stateAfterControl: state.Apply.Failed,
+		controlRequestsAfterControl: []apitypes.ControlRequestOutcome{
+			{Operation: "cancel", Status: "pending", Revision: revision},
+		},
+	})
+
+	cmd := CancelCmd{ControlFlags: controlTestFlags(), AutoApprove: true, settleTimeout: 30 * time.Millisecond, settlePollInterval: 10 * time.Millisecond}
+	out, err := runControlCmd(server.URL, cmd.Run)
+	require.NoError(t, err)
+	assertSentOnce(t, *requests)
+	assert.Equal(t, "⏳ Cancel requested\n\n"+
+		"Database:    orders\n"+
+		"Environment: staging\n"+
+		"Cancelling:  1 table(s)\n\n"+
+		"The cancel is recorded. The schema change ended "+state.Apply.Failed+", and the cancel ends any part still running when SchemaBot next picks it up.\n"+
+		"A new apply is refused until it ends.\n\n"+
+		"To watch it end:\n"+
+		"  schemabot progress "+controlTestApplyID+" -e staging\n", out)
+}
+
 // A cancel whose wait cannot read the schema change's state still reports
 // the cancel as requested, with the reason the state is unknown.
 func TestCancelCmdReportsACancelWhoseStateCannotBeRead(t *testing.T) {
@@ -675,8 +705,8 @@ type controlWatch struct {
 // where in the command's output the watch began.
 const controlWatchMarker = "[watching]\n"
 
-// stubControlWatch stands in for the terminal watch that start and release
-// follow by default. It records every watch entered and prints
+// stubControlWatch stands in for the interactive watch that apply, rollback,
+// start and release open. It records every watch entered and prints
 // controlWatchMarker in place of the progress display.
 func stubControlWatch(t *testing.T) *[]controlWatch {
 	t.Helper()

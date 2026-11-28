@@ -984,6 +984,10 @@ type CancelPendingData struct {
 	// DatabaseType selects the wording for how the cancel lands: on
 	// PostgreSQL a running step that cannot be interrupted finishes first.
 	DatabaseType string
+	// EndState is the state the apply ended in while the cancel was still
+	// pending, such as failed after one shard failed, or empty when the apply
+	// had not ended.
+	EndState string
 	// LookupErr is why the CLI could not read the apply's state while waiting,
 	// or nil when the apply was still active at the deadline.
 	LookupErr error
@@ -1002,14 +1006,15 @@ func WriteCancelPending(data CancelPendingData) {
 		fmt.Printf("Cancelling:  %d table(s)\n", data.CancelledCount)
 	}
 	fmt.Println()
-	if data.LookupErr != nil {
+	switch {
+	case data.LookupErr != nil:
 		fmt.Printf("The cancel is recorded, but its state could not be read: %v\n", data.LookupErr)
-	} else {
-		if data.DatabaseType == storage.DatabaseTypePostgres {
-			fmt.Println("The cancel is recorded. The schema change is still running and ends when SchemaBot next picks it up, or after its running step if that step cannot be interrupted.")
-		} else {
-			fmt.Println("The cancel is recorded. The schema change is still running and ends when SchemaBot next picks it up.")
-		}
+	case data.EndState != "":
+		fmt.Printf("The cancel is recorded. The schema change ended %s, and the cancel ends any part still running when SchemaBot next picks it up.\n", data.EndState)
+	case data.DatabaseType == storage.DatabaseTypePostgres:
+		fmt.Println("The cancel is recorded. The schema change is still running and ends when SchemaBot next picks it up, or after its running step if that step cannot be interrupted.")
+	default:
+		fmt.Println("The cancel is recorded. The schema change is still running and ends when SchemaBot next picks it up.")
 	}
 	fmt.Println("A new apply is refused until it ends.")
 	fmt.Println()

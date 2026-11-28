@@ -236,6 +236,7 @@ func TestJSONOutputRequestedReadsTheCommandsJSONFlag(t *testing.T) {
 		"status with --json":    {args: []string{"status", "apply-1", "--json"}, want: true},
 		"status without --json": {args: []string{"status", "apply-1"}, want: false},
 		"logs with --json":      {args: []string{"logs", "apply-1", "--json"}, want: true},
+		"cutover with --json":   {args: []string{"cutover", "apply-1", "-e", "staging", "--json"}, want: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var cli CLI

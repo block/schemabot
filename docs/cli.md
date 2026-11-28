@@ -890,9 +890,10 @@ Pick the operation for the current state and engine:
 Support and timing differ by engine; see the [engine capability matrix](engines.md).
 
 `cancel` waits up to 30 seconds for the apply to end. It prints `Schema change
-cancelled` only once the apply is `cancelled`. If the apply is still running at
+cancelled` only once the apply is `cancelled`. If the cancel has not acted by
 the deadline, it prints `Cancel requested` and the `progress` command that
-watches it end. A new apply is refused until then. When the engine declines
+watches it end. That includes a rollout that ended `failed` while the cancel
+was still pending to end its other parts. A new apply is refused until then. When the engine declines
 the cancel, for example a PostgreSQL step that commits or fails on its own, it
 prints `Cancel did not take effect` with the engine's reason: the change keeps
 running and finishes on its own. When another part of a rollout had already
@@ -1581,6 +1582,7 @@ Prefer structured output when another program consumes the result:
 | Commands | JSON option |
 |---|---|
 | `databases`, `status`, `progress`, `list-plans`, `logs`, `locks`, `plan`, `pull`, `init`, `settings`, `freeze list`, `freeze show`, `freeze override`, `checks show` | `--json` |
+| `cutover`, `start`, `stop`, `cancel`, `release`, `revert`, `skip-revert`, `unlock` | `--json`, one acknowledgement of the request |
 
 For example:
 
@@ -1621,10 +1623,63 @@ $ echo $?
 1
 ```
 
-`apply -o json` controls its progress stream; it is not a single JSON response
-for the entire command, which also prints the plan and other messages.
-For fully structured writes, use the API. `progress --json` prints one
-snapshot of the change and never opens the interactive watcher.
+`apply -o json` and `rollback -o json` control their progress stream; it is not
+a single JSON response for the entire command, which also prints the plan and
+other messages.
+`progress --json` prints one snapshot of the change and never opens the
+interactive watcher.
+
+A control command with `--json` prints one acknowledgement and never opens
+the watcher. It says what SchemaBot did with the request, not that the change
+has taken effect, so follow the apply with `progress --json` to see the
+effect. `cancel --json` is the exception: it waits briefly for the cancel to
+settle and reports what happened, as described below. `unlock --json` has no
+apply to follow:
+
+```console
+$ schemabot cutover apply-example-73 -e staging --json
+{
+  "operation": "cutover",
+  "apply_id": "apply-example-73",
+  "database": "shop",
+  "environment": "staging",
+  "outcome": "requested",
+  "state": "waiting_for_cutover"
+}
+```
+
+| `outcome` | Meaning |
+|---|---|
+| `requested` | SchemaBot recorded the request |
+| `already_requested` | An earlier request for the same operation is pending or under way |
+| `start_withdrawn` | `stop` withdrew a start still queued behind a stopped change, which stays stopped |
+| `no_change` | The apply is already where the command would put it, so nothing was recorded |
+
+`state` is the apply's state when the command read it, before the request.
+A server older than the CLI does not report an earlier pending request, so a
+`cutover` that joins one reports `requested`.
+A refused command prints no acknowledgement. It writes the refusal to stdout
+as the JSON error shown above and exits non-zero.
+
+`cancel --json` needs `--auto-approve`, since it cannot ask, and a cancel
+cannot be undone. It waits briefly for the cancel to settle, as it does
+without `--json`, and reports the state the apply ended in as `end_state`:
+
+| `outcome` | Meaning |
+|---|---|
+| `cancelled` | The apply ended cancelled |
+| `took_effect` | The cancel ended every part still running, and the apply ended `failed` because another part had already failed |
+| `overtaken` | The apply ended on its own before the cancel acted |
+| `declined` | The schema change declined the cancel and keeps running; `reason` says why |
+| `requested` | The cancel is recorded and had not acted when the wait ran out. `end_state` is set when the apply already ended `failed` and the cancel has yet to end the parts still running |
+
+`unlock --json` names the database and type rather than an apply. Its
+`outcome` is `released`, with `previous_owner` when `--force` released
+another owner's lock, or `no_lock`, with `locked_as_type` when the database
+is locked under another type. Releasing another owner's lock with `--json`
+needs `--auto-approve`. `--force` releases only the lock it checked: when that
+lock was released and taken again before the release arrived, nothing is
+released and the command fails with the error code `lock_replaced`.
 
 `plan` exits non-zero when any environment's plan is one `apply` refuses
 whatever its flags: the plan reports errors, a rollout member needs attention,
@@ -1637,10 +1692,12 @@ finds changes to apply.
 For agents and automated processes, `apply --no-watch` and `rollback --no-watch`
 return after submission without opening an interactive watcher. Retain the new
 apply ID and check its status; submission alone does not confirm completion.
-Interactive operators should keep the default automatic watcher.
+With `-o json`, either command ends its stdout with one JSON object naming the
+new apply, its database, and its environment. Interactive operators should
+keep the default automatic watcher.
 
-A watching `apply -o log` or `apply -o json` returns as soon as the apply
-reaches a final state. It exits 0 only when the apply completed, and non-zero
+A watching `apply` or `rollback` run with `-o log` or `-o json` returns as
+soon as the apply reaches a final state. It exits 0 only when the apply completed, and non-zero
 when it was stopped, failed, was cancelled, or was reverted, because in each of
 those the schema change is not on the target. For a stopped apply the error
 names the `start` command that resumes it. The interactive watcher follows
