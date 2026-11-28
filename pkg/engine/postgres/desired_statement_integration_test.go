@@ -62,6 +62,12 @@ CREATE INDEX groups_area_idx ON groups (area);`,
 			assert.Contains(t, err.Error(), `plan PostgreSQL schema in "public"/"groups.sql"`)
 			assert.Contains(t, err.Error(), tc.reason)
 			assert.Contains(t, err.Error(), tc.statement)
+			refusal, ok := errors.AsType[*engine.PlanRefusedError](err)
+			require.True(t, ok)
+			text, authored := refusal.AuthoredText()
+			assert.True(t, authored, "a rejection the server raised keeps the planner's own text")
+			assert.Contains(t, text, tc.reason)
+			assert.NotContains(t, text, "event trigger", "a rejection the server raised is never blamed on database code")
 		})
 	}
 }
