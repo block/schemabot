@@ -307,13 +307,18 @@ func (e *PlanProblemsError) Unwrap() []error { return e.Causes }
 // PlanProblemsText is a refusal's text for a reader that shows only text, such
 // as the CLI: every problem on its own line, located in its file.
 func PlanProblemsText(problems []PlanProblem) string {
-	noun := "statements"
-	if len(problems) == 1 {
-		noun = "statement"
-	}
+	return PlanProblemsTextListing(problems, 0)
+}
+
+// PlanProblemsTextListing is the text of a refusal that lists the problems
+// given and counts omitted more it leaves out. The heading counts problems,
+// not statements, since a problem can be about a file as a whole.
+func PlanProblemsTextListing(listed []PlanProblem, omitted int) string {
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "SchemaBot can't plan %d %s in the schema files. Fix each one, then plan again:", len(problems), noun)
-	for _, problem := range problems {
+	sb.WriteString("SchemaBot can't plan the schema files. ")
+	sb.WriteString(FixProblemsHeading(len(listed) + omitted))
+	sb.WriteString(", then plan again:")
+	for _, problem := range listed {
 		sb.WriteString("\n- ")
 		sb.WriteString(problem.File)
 		if problem.Line > 0 {
@@ -322,7 +327,26 @@ func PlanProblemsText(problems []PlanProblem) string {
 		sb.WriteString(": ")
 		sb.WriteString(problem.Message)
 	}
+	if omitted > 0 {
+		fmt.Fprintf(&sb, "\n…and %s not shown.", MoreProblems(omitted))
+	}
 	return sb.String()
+}
+
+// FixProblemsHeading asks the files' author to fix n problems.
+func FixProblemsHeading(n int) string {
+	if n == 1 {
+		return "Fix this problem"
+	}
+	return fmt.Sprintf("Fix these %d problems", n)
+}
+
+// MoreProblems counts the n problems a listing leaves out.
+func MoreProblems(n int) string {
+	if n == 1 {
+		return "1 more problem"
+	}
+	return fmt.Sprintf("%d more problems", n)
 }
 
 // IsPlanRefused reports whether err indicates the engine declined to plan the

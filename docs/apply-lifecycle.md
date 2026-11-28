@@ -274,7 +274,7 @@ each one, and `plan --json` repeats the list in its error:
 
 ```json
 {
-  "error": "plan failed: SchemaBot can't plan 1 statement in the schema files. Fix each one, then plan again:\n- app/orders.sql, line 2: SchemaBot doesn't manage this comment. Remove the statement from the file, and manage the comment outside SchemaBot.",
+  "error": "plan failed: SchemaBot can't plan the schema files. Fix this problem, then plan again:\n- app/orders.sql, line 2: SchemaBot doesn't manage this comment. Remove the statement from the file, and manage the comment outside SchemaBot.",
   "error_code": "schema_refused",
   "problems": [
     {

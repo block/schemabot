@@ -50,10 +50,12 @@ func PlanRefusalStatus(message string, problems []engine.PlanProblem) (*status.S
 }
 
 // BoundPlanRefusal bounds a refusal for an answer that leaves the process, as
-// the constants above say: the message to its first lines that fit, and the
-// problems to the first maxPlanRefusalProblems, each field cut to what a
-// caller shows. It returns how many problems it left out. A refusal already
-// bounded comes back unchanged.
+// the constants above say: the problems to the first maxPlanRefusalProblems,
+// each field cut to what a caller shows, and the message to its first lines
+// that fit. A message that is the problems' own text is written again from the
+// problems it keeps, dropping more until it fits, so the text and the listed
+// problems name the same ones. It returns how many problems it left out. A
+// refusal already bounded comes back unchanged.
 func BoundPlanRefusal(message string, problems []engine.PlanProblem) (string, []engine.PlanProblem, int) {
 	listed := problems[:min(len(problems), maxPlanRefusalProblems)]
 	bounded := make([]engine.PlanProblem, len(listed))
@@ -63,6 +65,14 @@ func BoundPlanRefusal(message string, problems []engine.PlanProblem) (string, []
 			Line:      int(clampLine(p.Line)),
 			Message:   cutToBytes(p.Message, maxPlanProblemMessageBytes),
 			Statement: cutToBytes(p.Statement, maxPlanProblemStatementBytes),
+		}
+	}
+	if len(problems) > 0 && message == engine.PlanProblemsText(problems) {
+		for n := len(bounded); n > 0; n-- {
+			text := engine.PlanProblemsTextListing(bounded[:n], len(problems)-n)
+			if len(text) <= maxPlanRefusalMessageBytes {
+				return text, bounded[:n], len(problems) - n
+			}
 		}
 	}
 	return boundRefusalMessage(message), bounded, len(problems) - len(listed)

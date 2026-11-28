@@ -89,7 +89,7 @@ func TestPlanRefusalStatusBoundsItsDetail(t *testing.T) {
 // the heading and the first lines that fit, counts the rest, and stays within
 // the bound; a message that fits is sent whole.
 func TestPlanRefusalStatusBoundsItsMessage(t *testing.T) {
-	lines := []string{"SchemaBot can't plan 200 statements in the schema files. Fix each one, then plan again:"}
+	lines := []string{"SchemaBot can't plan the schema files. Fix these 200 problems, then plan again:"}
 	for i := range 200 {
 		lines = append(lines, fmt.Sprintf("- app/orders.sql, line %d: SchemaBot doesn't manage this trigger. Remove the statement from the file, and manage the trigger outside SchemaBot.", i+1))
 	}
@@ -121,4 +121,38 @@ func TestPlanRefusalStatusBoundsItsMessage(t *testing.T) {
 	assert.LessOrEqual(t, len(longFirst.Message()), maxPlanRefusalMessageBytes)
 	assert.True(t, strings.HasSuffix(longFirst.Message(), "\n… 2 more lines not shown"),
 		"a first line too long to keep whole still counts the lines after it")
+}
+
+// A refusal whose message is its problems' own text lists the same problems
+// in both: the message is written again from the problems the detail keeps,
+// and when even those do not fit the bound, both drop the same ones and count
+// them alike.
+func TestBoundPlanRefusalListsTheSameProblemsInTheMessageAndTheDetail(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		messageLen int
+		wantListed int
+	}{
+		{name: "short problems stop at the count bound", messageLen: 40, wantListed: maxPlanRefusalProblems},
+		{name: "long problems stop at the byte bound", messageLen: 700},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			problems := make([]engine.PlanProblem, 40)
+			for i := range problems {
+				problems[i] = engine.PlanProblem{File: "app/orders.sql", Line: i + 1, Message: strings.Repeat("m", tc.messageLen)}
+			}
+
+			message, listed, omitted := BoundPlanRefusal(engine.PlanProblemsText(problems), problems)
+
+			assert.LessOrEqual(t, len(message), maxPlanRefusalMessageBytes)
+			if tc.wantListed > 0 {
+				assert.Len(t, listed, tc.wantListed)
+			}
+			require.NotEmpty(t, listed)
+			assert.Equal(t, len(problems)-len(listed), omitted)
+			assert.Equal(t, engine.PlanProblemsTextListing(listed, omitted), message)
+			assert.True(t, strings.HasPrefix(message, "SchemaBot can't plan the schema files. Fix these 40 problems"), "the heading counts every problem")
+			assert.True(t, strings.HasSuffix(message, fmt.Sprintf("\n…and %d more problems not shown.", omitted)), message)
+		})
+	}
 }

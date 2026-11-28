@@ -643,5 +643,6 @@ func TestHandlePlanBoundsALocalRefusal(t *testing.T) {
 	assert.Less(t, len(resp.Problems[0].Statement), 300, "a long statement is cut")
 	assert.True(t, strings.HasPrefix(resp.Problems[0].Statement, "CREATE FUNCTION f() RETURNS trigger AS $$"))
 	assert.Less(t, len(resp.Error), 4200, "the error text is bounded")
-	assert.Contains(t, resp.Error, "more lines not shown")
+	assert.Equal(t, 25, strings.Count(resp.Error, "\n- app/orders.sql"), "the text lists the problems the response lists")
+	assert.True(t, strings.HasSuffix(resp.Error, "\n…and 15 more problems not shown."), resp.Error)
 }

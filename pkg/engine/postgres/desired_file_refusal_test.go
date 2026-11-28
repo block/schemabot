@@ -60,7 +60,7 @@ func TestPlanRefusesEveryRefusedStatementInEveryFile(t *testing.T) {
 	assert.Equal(t, "CREATE VIEW f1_b_ids AS SELECT id FROM f1_b", refused.Problems[3].Statement)
 
 	text := refused.Error()
-	assert.Contains(t, text, "SchemaBot can't plan 4 statements in the schema files. Fix each one, then plan again:")
+	assert.Contains(t, text, "SchemaBot can't plan the schema files. Fix these 4 problems, then plan again:")
 	assert.Contains(t, text, "\n- public/f1_a.sql, line 3: SchemaBot doesn't manage this trigger.")
 	assert.Contains(t, text, "\n- public/f1_b.sql, line 3: ")
 }
@@ -92,8 +92,9 @@ func TestPlanListsSyntaxErrorsAndFileRefusalsTogether(t *testing.T) {
 }
 
 // A file that declares no table and also holds a refused statement lists
-// both, the refused statement at its line and then the missing table, so its
-// author adds the table and fixes the statement in one edit.
+// both, the missing table first and then the refused statement at its line,
+// so a bounded listing keeps the file's own problem and its author adds the
+// table and fixes the statement in one edit.
 func TestDesiredFileProblemsListAMissingTableBesideARefusedStatement(t *testing.T) {
 	content := "CREATE INDEX orders_placed_at ON orders (placed_at);\nCREATE INDEX CONCURRENTLY orders_note ON orders (note);\n"
 	err := errors.Join(&pgstatement.RefusedStatementsError{Refusals: []pgstatement.Refusal{{
@@ -105,14 +106,14 @@ func TestDesiredFileProblemsListAMissingTableBesideARefusedStatement(t *testing.
 
 	assert.Equal(t, []engine.PlanProblem{
 		{
+			File:    "public/orders.sql",
+			Message: "The file declares no table. Add the table's CREATE TABLE, or move these statements to the file of the table they belong to.",
+		},
+		{
 			File:      "public/orders.sql",
 			Line:      2,
 			Message:   "SchemaBot chooses how to build each index. Remove CONCURRENTLY from the statement.",
 			Statement: "CREATE INDEX CONCURRENTLY orders_note ON orders (note)",
-		},
-		{
-			File:    "public/orders.sql",
-			Message: "The file declares no table. Add the table's CREATE TABLE, or move these statements to the file of the table they belong to.",
 		},
 	}, desiredFileProblems("public/orders.sql", content, err))
 }

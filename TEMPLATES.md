@@ -2156,7 +2156,7 @@ schemabot plan -e production
 
 ### Staging
 
-❌ **SchemaBot can't plan 3 statements in the schema files:**
+❌ **SchemaBot can't plan the schema files. Fix these 3 problems:**
 
 **`testapp/accounts.sql`, line 7:** SchemaBot doesn't manage this comment. Remove the statement from the file, and manage the comment outside SchemaBot.
 ```sql

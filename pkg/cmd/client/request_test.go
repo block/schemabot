@@ -115,7 +115,7 @@ func TestDoPostIntoErrorStatusReturnsAPIError(t *testing.T) {
 // plan --json can list each refused statement.
 func TestAPIErrorCarriesTheRefusedStatements(t *testing.T) {
 	srv := controlStatusServer(t, http.StatusUnprocessableEntity, `{
-		"error": "plan failed: SchemaBot can't plan 1 statement in the schema files.",
+		"error": "plan failed: SchemaBot can't plan the schema files. Fix this problem.",
 		"error_code": "schema_refused",
 		"problems": [{"file": "app/orders.sql", "line": 2, "message": "SchemaBot doesn't manage this comment.", "statement": "COMMENT ON TABLE orders IS 'orders'"}],
 		"problems_omitted": 3

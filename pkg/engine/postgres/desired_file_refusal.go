@@ -71,7 +71,7 @@ func parseDesiredFiles(namespace string, files map[string]string) (map[string]st
 // desiredFileProblems lists what is wrong with a schema file the parse
 // refused. pg-sprite reports every refused statement with its line, and a
 // syntax error at its line and column; a refusal of the file as a whole, such
-// as a file with no table, is one problem with no line, listed after any
+// as a file with no table, is one problem with no line, listed ahead of any
 // refused statements.
 func desiredFileProblems(file, content string, err error) []engine.PlanProblem {
 	if refused, ok := errors.AsType[*statement.RefusedStatementsError](err); ok && len(refused.Refusals) > 0 {
@@ -81,7 +81,13 @@ func desiredFileProblems(file, content string, err error) []engine.PlanProblem {
 			// file pg-sprite cannot split still lists every problem by line.
 			sources = nil
 		}
-		problems := make([]engine.PlanProblem, 0, len(refused.Refusals))
+		problems := make([]engine.PlanProblem, 0, len(refused.Refusals)+1)
+		// A file that also declares no table says so first, ahead of its
+		// refused statements, so a bounded listing never leaves it out and
+		// its author fixes both in one edit.
+		if errors.Is(err, statement.ErrNoCreateTable) {
+			problems = append(problems, engine.PlanProblem{File: file, Message: refusedFileMessage(statement.ErrNoCreateTable)})
+		}
 		for _, refusal := range refused.Refusals {
 			problems = append(problems, engine.PlanProblem{
 				File:      file,
@@ -89,11 +95,6 @@ func desiredFileProblems(file, content string, err error) []engine.PlanProblem {
 				Message:   refusedStatementMessage(refusal.Err),
 				Statement: refusedStatementText(sources, refusal),
 			})
-		}
-		// A file that also declares no table says so beside its refused
-		// statements, so its author fixes both in one edit.
-		if errors.Is(err, statement.ErrNoCreateTable) {
-			problems = append(problems, engine.PlanProblem{File: file, Message: refusedFileMessage(statement.ErrNoCreateTable)})
 		}
 		return problems
 	}
