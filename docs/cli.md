@@ -1622,8 +1622,9 @@ $ echo $?
 1
 ```
 
-`apply -o json` controls its progress stream; it is not a single JSON response
-for the entire command, which also prints the plan and other messages.
+`apply -o json` and `rollback -o json` control their progress stream; it is not
+a single JSON response for the entire command, which also prints the plan and
+other messages.
 `progress --json` prints one snapshot of the change and never opens the
 interactive watcher.
 
@@ -1667,10 +1668,12 @@ finds changes to apply.
 For agents and automated processes, `apply --no-watch` and `rollback --no-watch`
 return after submission without opening an interactive watcher. Retain the new
 apply ID and check its status; submission alone does not confirm completion.
-Interactive operators should keep the default automatic watcher.
+With `-o json`, either command ends its stdout with one JSON object naming the
+new apply, its database, and its environment. Interactive operators should
+keep the default automatic watcher.
 
-A watching `apply -o log` or `apply -o json` returns as soon as the apply
-reaches a final state. It exits 0 only when the apply completed, and non-zero
+A watching `apply` or `rollback` run with `-o log` or `-o json` returns as
+soon as the apply reaches a final state. It exits 0 only when the apply completed, and non-zero
 when it was stopped, failed, was cancelled, or was reverted, because in each of
 those the schema change is not on the target. For a stopped apply the error
 names the `start` command that resumes it. The interactive watcher follows

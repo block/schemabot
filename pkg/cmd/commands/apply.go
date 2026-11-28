@@ -116,11 +116,7 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 
 	// Check for errors
 	if len(planResult.Errors) > 0 {
-		fmt.Println("Errors:")
-		for _, e := range planResult.Errors {
-			fmt.Printf("  - %s\n", e)
-		}
-		return fmt.Errorf("plan has errors")
+		return planErrorsRefusal("plan", planResult.Errors, cmd.Output)
 	}
 
 	// An apply runs on every member of a rollout, and one the server could
@@ -563,6 +559,14 @@ const (
 	OutputFormatJSON        OutputFormat = "json"
 )
 
+// interactive reports whether the format opens the interactive watcher. Every
+// format other than log and json does, including the empty format of a
+// command built without its flag default, so the watcher and the options sent
+// with the apply read a format the same way.
+func (f OutputFormat) interactive() bool {
+	return f != OutputFormatLog && f != OutputFormatJSON
+}
+
 // WatchApplyProgressWithFormat polls the progress API by apply ID with the
 // specified output format. logHeartbeat controls the interval between progress
 // heartbeats in log mode (0 = default 10s).
@@ -579,7 +583,7 @@ func WatchApplyProgressWithFormat(ctx context.Context, endpoint, applyID, enviro
 	}
 
 	// Interactive format: use Bubbletea TUI
-	return watchApplyProgressByApplyIDWithEnvironment(endpoint, applyID, environment, allowControlActions)
+	return watchControlledApply(endpoint, applyID, environment, allowControlActions)
 }
 
 // WatchApplyProgressAfterCutover polls the progress API after cutover has been triggered.
