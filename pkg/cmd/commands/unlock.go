@@ -86,9 +86,23 @@ func (cmd *UnlockCmd) Run(g *Globals) error {
 			}
 		}
 
-		if err := withLoading("Releasing database lock...", true, func() error {
-			return client.ForceReleaseLock(ep, database, dbType)
-		}); err != nil {
+		// The release names the lock that was shown, so a lock released and
+		// taken again since is left held. A server that reports no lock IDs
+		// leaves nothing to name; only -y or an owned lock reaches here without
+		// an ID, since the prompt is refused for it above.
+		err = withLoading("Releasing database lock...", true, func() error {
+			if existingLock.ID < 1 {
+				return client.ForceReleaseLock(ep, database, dbType)
+			}
+			return client.ForceReleaseLockByID(ep, database, dbType, existingLock.ID)
+		})
+		if errors.Is(err, client.ErrLockReplaced) {
+			return forceReleaseReplacedError(ep, database, dbType)
+		}
+		if errors.Is(err, client.ErrForceReleaseByIDUnsupported) {
+			return errForceReleaseByIDUnsupported(database, dbType)
+		}
+		if err != nil {
 			return fmt.Errorf("force release lock: %w", err)
 		}
 		templates.WriteLockForceReleased(database, dbType, existingLock.Owner)

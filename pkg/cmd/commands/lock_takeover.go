@@ -2,6 +2,7 @@ package commands
 
 import (
 	"fmt"
+	"log/slog"
 	"os"
 
 	"github.com/block/schemabot/pkg/cmd/client"
@@ -55,6 +56,39 @@ func errLockTakeoverUnidentified(database, dbType string, lock *client.LockInfo,
 func errLockChangedSincePrompt(database, dbType string, lock *client.LockInfo) error {
 	return fmt.Errorf("the lock on %s (%s) is now held by %s, a lock you were not shown, so nothing was changed; run the command again to review it",
 		database, dbType, ui.TerminalSafeLine(lock.Owner))
+}
+
+// errForceReleaseByIDUnsupported is the refusal for a forced release that named
+// the lock it showed to a server that cannot release a lock by its ID. The
+// release is not repeated without the ID, since that would remove whichever lock
+// is held when it arrives.
+func errForceReleaseByIDUnsupported(database, dbType string) error {
+	return fmt.Errorf("this SchemaBot server cannot release a lock by its ID, so the lock on %s (%s) was not released; "+
+		"upgrade the server to release it with --force", database, dbType)
+}
+
+// forceReleaseReplacedError is the refusal for a forced release the server
+// answered with a different lock held than the one named. It reads the lock held
+// now so the operator is told who holds it, and says what is true without it
+// when the read fails.
+func forceReleaseReplacedError(ep, database, dbType string) error {
+	var current *client.LockInfo
+	err := withLoading("Checking database lock...", true, func() error {
+		var lockErr error
+		current, lockErr = client.GetLock(ep, database, dbType)
+		return lockErr
+	})
+	switch {
+	case err != nil:
+		slog.Debug("could not read the lock held now after a forced release was refused", "database", database, "database_type", dbType, "error", err)
+		return fmt.Errorf("the lock on %s (%s) changed after you were shown it, so nothing was released; run the command again to review the lock held now",
+			database, dbType)
+	case current == nil:
+		return fmt.Errorf("the lock on %s (%s) changed after you were shown it and is no longer held, so nothing was released",
+			database, dbType)
+	default:
+		return errLockChangedSincePrompt(database, dbType, current)
+	}
 }
 
 // errLockTakeoverNeedsApproval is the refusal for a forced command that would

@@ -626,6 +626,10 @@ the lock and since when, then ask you to answer `yes` before they take it from
 another owner. A lock you hold yourself, or no lock, brings no question. `-y`
 skips the question, so scripts keep working. With no terminal to answer on and
 no `-y`, the command refuses, names the holder, and changes nothing.
+`unlock --force` releases only the lock it showed you. If the lock was released
+and taken again first, even by the same owner, nothing is released and the
+command names the lock held now. A server too old to release a lock by its ID
+refuses, and the command tells you to upgrade it.
 See [locks](schema-intelligence.md#check-locks) for the inspection request and
 response, and [access rules](auth.md#what-read-and-write-access-include) for
 who may act.

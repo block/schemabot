@@ -116,7 +116,8 @@ func TestUnlockCmdForceConfirmedReleasesAnotherOwnersLock(t *testing.T) {
 	assert.Contains(t, out, unlockTakeoverWarning+unlockTakeoverPrompt)
 	assert.Contains(t, out, "Force released lock for orders (mysql)\n   Previous owner: octo-org/orders#7\n")
 	require.Len(t, srv.releases, 1)
-	assert.Equal(t, map[string]any{"database": "orders", "database_type": "mysql", "force": true}, srv.releases[0])
+	assert.Equal(t, map[string]any{"database": "orders", "database_type": "mysql", "force": true, "id": float64(3)}, srv.releases[0],
+		"the release names the lock the prompt showed")
 }
 
 // With -y a forced unlock asks nothing, even with no terminal, so scripts that

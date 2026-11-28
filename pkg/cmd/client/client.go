@@ -971,6 +971,36 @@ func ForceReleaseLock(endpoint, database, dbType string) error {
 	return err
 }
 
+// ForceReleaseLockByID releases the lock row id, the row a lock lookup showed
+// the operator, regardless of owner (admin override), and only while that row
+// still holds the lock. It returns ErrLockNotFound when no lock is held,
+// ErrLockReplaced when a different lock now holds the database, and
+// ErrForceReleaseByIDUnsupported when the server answers 400, as a server that
+// cannot pin a forced release to a lock row does. Every refusal leaves the lock
+// held now as it is, and the release is never repeated without the ID.
+func ForceReleaseLockByID(endpoint, database, dbType string, id int64) error {
+	err := doSendBody(endpoint, http.MethodDelete, "/api/locks", map[string]any{
+		"database":      database,
+		"database_type": dbType,
+		"force":         true,
+		"id":            id,
+	})
+	apiErr, ok := errors.AsType[*APIError](err)
+	if !ok {
+		return err
+	}
+	switch {
+	case apiErr.Status == http.StatusNotFound:
+		return ErrLockNotFound
+	case apiErr.Status == http.StatusConflict && apiErr.ErrorCode == apitypes.ErrCodeLockReplaced:
+		return ErrLockReplaced
+	case apiErr.Status == http.StatusBadRequest:
+		return fmt.Errorf("%w: %w", ErrForceReleaseByIDUnsupported, err)
+	default:
+		return err
+	}
+}
+
 // GetLock retrieves lock information for a database.
 // Returns nil if no lock exists.
 func GetLock(endpoint, database, dbType string) (*LockInfo, error) {
@@ -1004,6 +1034,11 @@ var (
 	ErrLockNotOwned = fmt.Errorf("lock is not owned by you")
 	ErrLockNotFound = fmt.Errorf("lock not found")
 	ErrLockReplaced = fmt.Errorf("lock was released and taken again since")
+
+	// ErrForceReleaseByIDUnsupported is a forced release that named a lock row
+	// and was refused as a bad request, which is how a server that predates
+	// releasing a lock by ID answers it.
+	ErrForceReleaseByIDUnsupported = fmt.Errorf("server cannot force release a lock by ID")
 )
 
 // StatusOptions controls the status list request.

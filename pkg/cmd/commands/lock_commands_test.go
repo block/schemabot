@@ -23,12 +23,18 @@ import (
 type lockTestServer struct {
 	held *client.LockInfo
 	// heldLater, when set, is the lock every lookup after the first finds.
-	heldLater     *client.LockInfo
-	listed        []*client.LockInfo
-	releaseStatus int
-	releaseBody   any
-	lookupStatus  int
-	listStatus    int
+	heldLater *client.LockInfo
+	// heldLaterFrom is the number of the first lookup that finds heldLater;
+	// zero means the second.
+	heldLaterFrom int
+	// laterLookupStatus, when set, makes every lookup after the first fail
+	// with that status; a 404 reads as no lock held.
+	laterLookupStatus int
+	listed            []*client.LockInfo
+	releaseStatus     int
+	releaseBody       any
+	lookupStatus      int
+	listStatus        int
 
 	releases []map[string]any
 	reads    []string
@@ -55,7 +61,12 @@ func (s *lockTestServer) start(t *testing.T) string {
 				assert.NoError(t, json.NewEncoder(w).Encode(lockReadFailure))
 				return
 			}
-			if s.heldLater != nil && len(s.reads) > 1 {
+			if s.laterLookupStatus != 0 && len(s.reads) > 1 {
+				w.WriteHeader(s.laterLookupStatus)
+				assert.NoError(t, json.NewEncoder(w).Encode(lockReadFailure))
+				return
+			}
+			if s.heldLater != nil && len(s.reads) >= max(s.heldLaterFrom, 2) {
 				assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{"lock": s.heldLater}))
 				return
 			}
