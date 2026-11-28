@@ -4688,18 +4688,18 @@ func TestClassifyRefusalNamesAResourceExhaustedIndexBuild(t *testing.T) {
 	}{
 		"disk full, own leftover": {
 			build: &pgconn.PgError{Code: "53100", Message: `could not extend file "base/16384/16390": No space left on device`}, cleanup: executor.ErrBuildLeftInvalidIndex,
-			detail: `index "public"."users_email_idx" was not built: the server's disk is full (53100), and its invalid leftover is still checked on every write; ` +
-				`free disk space on the server` + remedyRest,
+			detail: `index "public"."users_email_idx" was not built: the server ran out of disk or shared memory space (53100), and its invalid leftover is still checked on every write; ` +
+				`free disk space or shared memory on the server` + remedyRest,
 		},
 		"disk full, leftover not proven its own": {
 			build: &pgconn.PgError{Code: "53100"}, cleanup: executor.ErrAbandonmentUnproven,
-			detail: `index "public"."users_email_idx" was not built: the server's disk is full (53100), and an invalid index not proven its own holds the name; ` +
-				`free disk space on the server` + remedyRest,
+			detail: `index "public"."users_email_idx" was not built: the server ran out of disk or shared memory space (53100), and an invalid index not proven its own holds the name; ` +
+				`free disk space or shared memory on the server` + remedyRest,
 		},
 		"out of memory": {
 			build: &pgconn.PgError{Code: "53200"}, cleanup: executor.ErrBuildLeftInvalidIndex,
-			detail: `index "public"."users_email_idx" was not built: the server ran out of memory (53200), and its invalid leftover is still checked on every write; ` +
-				`free memory on the server or lower maintenance_work_mem` + remedyRest,
+			detail: `index "public"."users_email_idx" was not built: the server ran out of memory or locks (53200), and its invalid leftover is still checked on every write; ` +
+				`lower maintenance_work_mem or raise max_locks_per_transaction` + remedyRest,
 		},
 		"no connection slot": {
 			build: &pgconn.PgError{Code: "53300"}, cleanup: executor.ErrBuildLeftInvalidIndex,

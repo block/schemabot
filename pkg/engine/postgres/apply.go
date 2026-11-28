@@ -1271,7 +1271,11 @@ const (
 // resourceExhaustedCause names what a build ran out of, by the SQLSTATE the
 // server reported, and the remedy's lead that frees it. No server message
 // is rendered: a function an expression index evaluates can raise any of
-// these codes with row data in its text. The one configured limit a build
+// these codes with row data in its text. Each of the first two codes names
+// two resources, because the server raises it for both: 53100 for a full
+// disk and for a parallel build's shared memory segment that cannot grow,
+// and 53200 for memory and for a full lock table. The one configured limit
+// a build
 // commonly hits, temp_file_limit, is recognized by the server's exact
 // wording and named in SchemaBot's own words. Any other configured-limit
 // code may come from a function the index calls rather than a setting, so
@@ -1283,9 +1287,9 @@ func resourceExhaustedCause(build error) (cause, lead string) {
 	}
 	switch pgErr.Code {
 	case sqlstateDiskFull:
-		return "the server's disk is full (" + pgErr.Code + ")", "free disk space on the server"
+		return "the server ran out of disk or shared memory space (" + pgErr.Code + ")", "free disk space or shared memory on the server"
 	case sqlstateOutOfMemory:
-		return "the server ran out of memory (" + pgErr.Code + ")", "free memory on the server or lower maintenance_work_mem"
+		return "the server ran out of memory or locks (" + pgErr.Code + ")", "lower maintenance_work_mem or raise max_locks_per_transaction"
 	case sqlstateTooManyConnections:
 		return "the server had no connection slot left (" + pgErr.Code + ")", "free connection slots or raise max_connections"
 	case sqlstateConfigurationLimitExceeded:
