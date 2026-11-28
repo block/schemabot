@@ -126,6 +126,7 @@ func TestRenderCancelCommandAccepted(t *testing.T) {
 	assert.Contains(t, rendered, "`staging`")
 	assert.Contains(t, rendered, "@alice")
 	assert.Contains(t, rendered, "1 cancelled, 2 skipped")
+	assert.Contains(t, rendered, "A step that cannot be interrupted finishes first, and no step after it starts")
 }
 
 func TestRenderCancelCommandAcceptedAlreadyRequested(t *testing.T) {

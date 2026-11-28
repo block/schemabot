@@ -119,11 +119,10 @@ func indexBuildsRunning(t *testing.T, db *sql.DB) int {
 }
 
 // An operator cancels a PostgreSQL apply whose plain ALTER TABLE is waiting
-// for a lock behind an open reader. Plain DDL commits or fails on its own, so
-// the engine declines the cancel: the request settles as a command that did
-// not take effect, and the apply is never recorded cancelled while its
-// statement can still commit. Once the reader ends, the change completes.
-func TestLocalClientPostgresCancelOfPlainDDLIsDeclined(t *testing.T) {
+// for a lock behind an open reader. The ALTER has not asked for its lock yet,
+// so its statement never runs: the request settles as applied, the apply is
+// recorded cancelled, and the table keeps its columns after the reader ends.
+func TestLocalClientPostgresCancelOfAStepWaitingForItsLock(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test in short mode")
 	}
@@ -183,26 +182,17 @@ func TestLocalClientPostgresCancelOfPlainDDLIsDeclined(t *testing.T) {
 		require.NoError(t, err)
 		return req != nil && req.Status != storage.ControlRequestPending
 	}, postgresCancelDeadline, 50*time.Millisecond, "the cancel request never settled")
-	requireControlRequestStatus(t, stor, apply.ID, storage.ControlOperationCancel, storage.ControlRequestFailed)
-	declined, err := stor.ControlRequests().GetByOperation(t.Context(), apply.ID, storage.ControlOperationCancel)
-	require.NoError(t, err)
-	require.NotNil(t, declined)
-	// The request settles through the engine's typed decline, so the operator
-	// is told why the cancel did nothing rather than shown a generic failure.
-	assert.Contains(t, declined.ErrorMessage, "this schema change runs as plain DDL that commits or fails on its own")
-	apply = resolveDispatchedApply(t, stor, result.ApplyId)
-	assert.NotEqual(t, state.Apply.Cancelled, apply.State, "a declined cancel must not record the apply cancelled")
-
-	require.NoError(t, reader.Rollback())
+	requireControlRequestStatus(t, stor, apply.ID, storage.ControlOperationCancel, storage.ControlRequestCompleted)
 	require.Eventually(t, func() bool {
 		apply = resolveDispatchedApply(t, stor, result.ApplyId)
-		return state.IsState(apply.State, state.Apply.Completed)
-	}, postgresCancelDeadline, 50*time.Millisecond, "the change never completed after the reader ended")
+		return state.IsState(apply.State, state.Apply.Cancelled)
+	}, postgresCancelDeadline, 50*time.Millisecond, "the apply was never recorded cancelled")
 
+	require.NoError(t, reader.Rollback())
 	var columns int
 	require.NoError(t, targetDB.QueryRowContext(t.Context(),
 		`SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'orders' AND column_name = 'coupon_code'`).Scan(&columns))
-	assert.Equal(t, 1, columns, "the change the cancel declined is applied")
+	assert.Zero(t, columns, "the cancelled ALTER never ran")
 }
 
 // An owner makes a PostgreSQL column NOT NULL while a row still holds NULL.

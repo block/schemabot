@@ -734,3 +734,56 @@ func TestCancelThatNamesNoApplyFailsWhileABuildRuns(t *testing.T) {
 		})
 	}
 }
+
+// A cancel that reaches a single-transaction step while it waits for a
+// conflicting session to release its lock ends the step before its statement
+// runs: the drive settles cancelled and the table is untouched.
+func TestCancelEndsAStepWaitingForItsLock(t *testing.T) {
+	scripted := newScriptedExecutor(func(*progress.Tracker) error { return nil })
+	eng := New()
+	const key = "task-a"
+	applyChange(t, eng, scripted, key, "ALTER TABLE public.users ADD CONSTRAINT users_org_fk FOREIGN KEY (org_id) REFERENCES public.orgs (id) NOT VALID", slog.New(slog.DiscardHandler))
+	tracker := scripted.tracker(t)
+	eng.markSingleTransactionStep(key)
+	tracker.SetLockHolderWait(&progress.LockHolderWait{PID: 4242, Table: "public.users", Waited: 3 * time.Second, Limit: 30 * time.Second})
+
+	result, err := eng.Cancel(t.Context(), &engine.ControlRequest{ResumeState: &engine.ResumeState{MigrationContext: key}})
+	require.NoError(t, err)
+	assert.True(t, result.Accepted)
+	assert.Equal(t, "Schema change cancelled before its statement committed", result.Message)
+
+	terminal := pollProgress(t, eng, key)
+	assert.Equal(t, engine.StateCancelled, terminal.State)
+	assert.Equal(t, stepCancelledDetail, terminal.ErrorMessage)
+}
+
+// A single-transaction step that holds its lock and is running its statement
+// commits or fails on its own. The cancel is declined for that step only, so
+// the caller can still stop the steps queued behind it, and the step keeps
+// running.
+func TestCancelDeclinesARunningStatementForThatStepOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		single bool
+	}{
+		{name: "single-transaction step past its lock wait", single: true},
+		{name: "step with more than one transaction", single: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scripted := newScriptedExecutor(func(*progress.Tracker) error { return nil })
+			eng := New()
+			const key = "task-a"
+			applyAlterUsers(t, eng, scripted, key, slog.New(slog.DiscardHandler))
+			scripted.tracker(t)
+			if tc.single {
+				eng.markSingleTransactionStep(key)
+			}
+
+			_, err := eng.Cancel(t.Context(), &engine.ControlRequest{ResumeState: &engine.ResumeState{MigrationContext: key}})
+			require.Error(t, err)
+			assert.True(t, engine.DeclinesRunningStepOnly(err))
+			assert.Equal(t, "a running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own", err.Error())
+			assert.Equal(t, engine.StateRunning, pollProgress(t, eng, key).State, "a declined cancel leaves the step running")
+		})
+	}
+}

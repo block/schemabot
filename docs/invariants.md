@@ -1462,7 +1462,8 @@ refusal (`resolveOrRetryRevertPhaseRequest` and `resolveOrRetryAutoSkipRevert`,
 terminal resolution of a typed unsupported-operation
 decline (`failPendingRequestForUnsupportedOperation`, `pkg/tern/local_control.go`), reached from
 the stop and cancel paths in that file and from the revert and skip-revert paths in
-`pkg/tern/local_apply_grouped.go`, the Spirit engine's bounded wait for the runner a stop or
+`pkg/tern/local_apply_grouped.go`, the pending hold of a cancel declined for the running step only
+while a later step is queued (`deferCancelToNextStep`, `pkg/tern/local_control.go`), the Spirit engine's bounded wait for the runner a stop or
 cancel interrupted (`waitForInterruptedRunner`, `pkg/engine/spirit/control.go`) and the drive's
 resend of a stop or cancel the engine has not settled while it holds the claim
 (`sendUntilSettled`, `pkg/tern/local_control.go`), the engine contract suite, which holds every engine to that

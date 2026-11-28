@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"testing"
 	"time"
 
@@ -118,10 +119,28 @@ func (s *controlTestTaskStore) Update(_ context.Context, task *storage.Task) err
 
 type controlTestApplyLogStore struct {
 	storage.ApplyLogStore
+	mu   sync.Mutex
+	logs []*storage.ApplyLog
 }
 
-func (s *controlTestApplyLogStore) Append(context.Context, *storage.ApplyLog) error {
+func (s *controlTestApplyLogStore) Append(_ context.Context, entry *storage.ApplyLog) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.logs = append(s.logs, entry)
 	return nil
+}
+
+// eventsOfType returns the recorded timeline entries of one event type.
+func (s *controlTestApplyLogStore) eventsOfType(eventType string) []*storage.ApplyLog {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var matched []*storage.ApplyLog
+	for _, entry := range s.logs {
+		if entry.EventType == eventType {
+			matched = append(matched, entry)
+		}
+	}
+	return matched
 }
 
 type controlTestApplyOperationStore struct {
@@ -2199,13 +2218,14 @@ func TestLocalClient_PendingStopResolvesPostgresUnsupportedDecline(t *testing.T)
 	assert.False(t, standDown, "a resolved decline must not be re-consumed on the next drive claim")
 }
 
-// A durable cancel request against running PostgreSQL plain DDL is resolved as
-// permanently failed for the same reason as stop: the engine declines cancel
-// for that shape deterministically, so failing the stored request terminally
-// is the only way to end the operator-owned retry loop without
+// A durable cancel request against a running PostgreSQL statement that is the
+// apply's last step is resolved as permanently failed: the engine declines the
+// cancel for the running step, and with no step queued behind it there is
+// nothing left for the cancel to stop, so failing the stored request
+// terminally is the only way to end the operator-owned retry loop without
 // misrepresenting the healthy running change. The engine's own tests pin the
 // decline; this pins what the drive does with it.
-func TestLocalClient_PendingCancelResolvesPostgresPlainDDLDecline(t *testing.T) {
+func TestLocalClient_PendingCancelResolvesPostgresLastStepDecline(t *testing.T) {
 	apply := &storage.Apply{
 		ID:              42,
 		ApplyIdentifier: "apply-postgres-pending-cancel",
@@ -2225,7 +2245,7 @@ func TestLocalClient_PendingCancelResolvesPostgresPlainDDLDecline(t *testing.T) 
 		Status:      storage.ControlRequestPending,
 		RequestedBy: "operator",
 	}}}
-	eng := &controlCaptureEngine{cancelErr: engine.NewUnsupportedOperationError("cancel is supported for PostgreSQL concurrent index builds only")}
+	eng := &controlCaptureEngine{cancelErr: engine.NewRunningStepDeclineError("a running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own")}
 	client := newPostgresControlTestClientWithEngine(apply, []*storage.Task{task}, controlRequests, eng)
 
 	standDown, err := client.processPendingCancelControlRequest(t.Context(), apply)
@@ -2246,6 +2266,61 @@ func TestLocalClient_PendingCancelResolvesPostgresPlainDDLDecline(t *testing.T) 
 	standDown, err = client.processPendingCancelControlRequest(t.Context(), apply)
 	require.NoError(t, err)
 	assert.False(t, standDown, "a resolved decline must not be re-consumed on the next drive claim")
+}
+
+// An operator cancels a PostgreSQL apply while its first step runs a statement
+// that cannot be interrupted and a second step waits behind it. The cancel
+// stays pending rather than failing, and the wait is put on the apply's
+// timeline once however many polls repeat it, so the queued step cannot run
+// after the operator asked for the schema change to end. Once the running step
+// finishes, the next read of the request cancels the apply before the queued
+// step starts.
+func TestLocalClient_PendingCancelWaitsForTheRunningStepWhenAStepIsQueued(t *testing.T) {
+	apply := &storage.Apply{
+		ID:              42,
+		ApplyIdentifier: "apply-postgres-cancel-next-step",
+		Database:        "testdb",
+		DatabaseType:    storage.DatabaseTypePostgres,
+		State:           state.Apply.Running,
+	}
+	running := &storage.Task{ID: 7, ApplyID: apply.ID, TaskIdentifier: "task-add-constraint", State: state.Task.Running}
+	queued := &storage.Task{ID: 8, ApplyID: apply.ID, TaskIdentifier: "task-validate-constraint", State: state.Task.Pending}
+	controlRequests := &testControlRequestStore{requests: []*storage.ApplyControlRequest{{
+		ApplyID:     apply.ID,
+		Operation:   storage.ControlOperationCancel,
+		Status:      storage.ControlRequestPending,
+		RequestedBy: "operator",
+	}}}
+	eng := &controlCaptureEngine{cancelErr: engine.NewRunningStepDeclineError("a running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own")}
+	client := newPostgresControlTestClientWithEngine(apply, []*storage.Task{running, queued}, controlRequests, eng)
+	logs := client.storage.ApplyLogs().(*controlTestApplyLogStore)
+
+	for range 2 {
+		standDown, err := client.processPendingCancelControlRequest(t.Context(), apply)
+		require.NoError(t, err)
+		assert.False(t, standDown, "the running step finishes on its own, so the drive keeps polling it")
+		pending, err := controlRequests.GetPending(t.Context(), apply.ID, storage.ControlOperationCancel)
+		require.NoError(t, err)
+		require.NotNil(t, pending, "the cancel stays pending so it stops the queued step")
+		assert.Equal(t, state.Task.Running, running.State)
+		assert.Equal(t, state.Task.Pending, queued.State)
+	}
+	announced := logs.eventsOfType(storage.LogEventCancelRequested)
+	require.Len(t, announced, 1, "the wait is recorded once, not at every poll")
+	assert.Contains(t, announced[0].Message, "Cancel waits for the running step to finish")
+	assert.Contains(t, announced[0].Message, "It ends the schema change before the next step starts")
+
+	running.State = state.Task.Completed
+	standDown, err := client.processPendingCancelControlRequest(t.Context(), apply)
+	require.NoError(t, err)
+	assert.True(t, standDown, "the cancel takes effect at the step boundary")
+	assert.Equal(t, state.Apply.Cancelled, apply.State)
+	assert.Equal(t, state.Task.Completed, running.State, "the step that finished keeps its outcome")
+	assert.Equal(t, state.Task.Cancelled, queued.State, "the queued step never starts")
+	resolved, err := controlRequests.GetByOperation(t.Context(), apply.ID, storage.ControlOperationCancel)
+	require.NoError(t, err)
+	require.NotNil(t, resolved)
+	assert.Equal(t, storage.ControlRequestCompleted, resolved.Status)
 }
 
 // revertWindowRefusalFixture stages a schema change whose stored task has cut

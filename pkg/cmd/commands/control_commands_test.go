@@ -277,7 +277,7 @@ func TestCancelCmdReportsACancelThatHasNotTakenEffect(t *testing.T) {
 		"Database:    orders\n"+
 		"Environment: staging\n"+
 		"Cancelling:  1 table(s)\n\n"+
-		"The cancel is recorded. The schema change is still running and ends when SchemaBot next picks it up.\n"+
+		"The cancel is recorded. The schema change is still running and ends when SchemaBot next picks it up, or after its running step if that step cannot be interrupted.\n"+
 		"A new apply is refused until it ends.\n\n"+
 		"To watch it end:\n"+
 		"  schemabot progress "+controlTestApplyID+" -e staging\n", out)

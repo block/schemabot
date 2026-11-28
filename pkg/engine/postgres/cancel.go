@@ -74,9 +74,8 @@ func (e *Engine) Cancel(ctx context.Context, req *engine.ControlRequest) (*engin
 		return e.settledCancel(key, tracked)
 	}
 	if !tracked.cancellableBuild {
-		bound := tracked.validationBound
 		e.mu.Unlock()
-		return nil, cancelUnsupported(bound)
+		return e.cancelStepAwaitingLock(ctx, key, tracked)
 	}
 	tracker, logger, cancelApply, done, partitioned := tracked.tracker, tracked.logger, tracked.cancelApply, tracked.done, tracked.partitionedBuild
 	if err := ctx.Err(); err != nil {
@@ -150,12 +149,15 @@ func (e *Engine) Cancel(ctx context.Context, req *engine.ControlRequest) (*engin
 // the operator sees what the change settled on.
 func (e *Engine) settledCancel(key string, tracked *trackedApply) (*engine.ControlResult, error) {
 	e.mu.Lock()
-	state, detail, logger := tracked.result.State, tracked.result.ErrorMessage, tracked.logger
+	state, detail, logger, build := tracked.result.State, tracked.result.ErrorMessage, tracked.logger, tracked.cancellableBuild
 	e.mu.Unlock()
 	switch state {
 	case engine.StateCompleted:
 		return nil, engine.NewAlreadyCompletedError("cancel rejected: the PostgreSQL schema change for apply %q completed before the cancel took effect", key)
 	case engine.StateCancelled:
+		if !build {
+			return &engine.ControlResult{Accepted: true, Message: "Schema change cancelled before its statement committed"}, nil
+		}
 		return &engine.ControlResult{Accepted: true, Message: "Index build cancelled"}, nil
 	case engine.StateFailed:
 		logger.Info("PostgreSQL cancel accepted over a schema change that had already failed",
@@ -279,13 +281,82 @@ func isCancellation(err error) bool {
 		errors.Is(err, context.Canceled)
 }
 
-// cancelUnsupported is the refusal for a cancel of a change that is not an
-// index build. A constraint validation can run for as long as its bound, so
-// the refusal names the bound and what is left if the scan runs out: the
-// constraint stays NOT VALID and still checks new writes.
+// cancelStepAwaitingLock answers a cancel of a change that is not an index
+// build. Such a step can be cancelled only before its statement runs: while it
+// waits outside the lock queue for a conflicting session to end. Ending the
+// drive's context then ends the wait, so the statement is never sent. The
+// step runs its statement in one transaction, so a cancel that races the end
+// of the wait either rolls that transaction back or finds it committed, which
+// the drive publishes as completed and the settle reports as such; the step is
+// never left half applied. A step whose statement is running, or that does
+// not run as one transaction, commits or fails on its own, and the cancel is
+// declined for the running step only, since a step after it could still
+// honor it.
+func (e *Engine) cancelStepAwaitingLock(ctx context.Context, key string, tracked *trackedApply) (*engine.ControlResult, error) {
+	e.mu.Lock()
+	single, tracker, logger, bound := tracked.singleTransactionStep, tracked.tracker, tracked.logger, tracked.validationBound
+	e.mu.Unlock()
+	if !single {
+		return nil, cancelUnsupported(bound)
+	}
+	readCtx, cancelRead := context.WithTimeout(context.WithoutCancel(ctx), executorProgressReadTimeout)
+	snapshot, err := tracker.Progress(readCtx)
+	cancelRead()
+	if err != nil {
+		// The lock wait is held in the tracker's memory and the snapshot
+		// carries it even when the server read behind it fails, so the
+		// answer still comes from the snapshot.
+		logger.Warn("PostgreSQL cancel could not read the step's server progress; deciding from the step position the engine holds",
+			"task_id", key, "error", err)
+	}
+	wait := snapshot.Detail.LockHolderWait
+	if wait == nil {
+		return nil, cancelUnsupported(bound)
+	}
+
+	e.mu.Lock()
+	if tracked.result.State.IsTerminal() {
+		e.mu.Unlock()
+		return e.settledCancel(key, tracked)
+	}
+	// Recorded before the context is cancelled, so the drive reads the
+	// cancellation it sees as the operator's.
+	tracked.cancelRequested = true
+	cancelApply, done := tracked.cancelApply, tracked.done
+	e.mu.Unlock()
+	logger.Info("PostgreSQL cancel ends a step waiting for a conflicting session to release its lock; the step's statement does not run",
+		"task_id", key, "lock_holder_pid", wait.PID, "lock_holder_table", wait.Table, "waited", wait.Waited)
+	cancelApply()
+
+	settle, cancel := context.WithTimeout(ctx, cancelSettleTimeout)
+	defer cancel()
+	select {
+	case <-done:
+		return e.settledCancel(key, tracked)
+	case <-settle.Done():
+		return nil, fmt.Errorf("cancel PostgreSQL schema change for apply %q: the step waiting for its lock was cancelled but has not settled: %w", key, settle.Err())
+	}
+}
+
+// markSingleTransactionStep records that the apply's drive has reached a step
+// that waits outside the lock queue and then runs one transactional statement.
+func (e *Engine) markSingleTransactionStep(key string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if tracked := e.progress[key]; tracked != nil {
+		tracked.singleTransactionStep = true
+	}
+}
+
+// cancelUnsupported is the refusal for a cancel of a running statement that
+// is not an index build. It declines for the running step only: the step
+// ends on its own, and a step queued behind it has not started. A constraint
+// validation can run for as long as its bound, so the refusal names the bound
+// and what is left if the scan runs out: the constraint stays NOT VALID and
+// still checks new writes.
 func cancelUnsupported(validationBound time.Duration) error {
 	if validationBound > 0 {
-		return engine.NewUnsupportedOperationError("cancel is supported for PostgreSQL index builds only: this constraint validation ends on its own within %s (validate_max_duration), and leaves the constraint NOT VALID if the scan does not finish", ui.FormatHumanDuration(validationBound))
+		return engine.NewRunningStepDeclineError("a running constraint validation cannot be cancelled: it ends on its own within %s (validate_max_duration), and leaves the constraint NOT VALID if the scan does not finish", ui.FormatHumanDuration(validationBound))
 	}
-	return engine.NewUnsupportedOperationError("cancel is supported for PostgreSQL index builds only: this schema change runs as plain DDL that commits or fails on its own")
+	return engine.NewRunningStepDeclineError("a running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own")
 }

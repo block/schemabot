@@ -1001,7 +1001,7 @@ func WriteCancelPending(data CancelPendingData) {
 	if data.LookupErr != nil {
 		fmt.Printf("The cancel is recorded, but its state could not be read: %v\n", data.LookupErr)
 	} else {
-		fmt.Println("The cancel is recorded. The schema change is still running and ends when SchemaBot next picks it up.")
+		fmt.Println("The cancel is recorded. The schema change is still running and ends when SchemaBot next picks it up, or after its running step if that step cannot be interrupted.")
 	}
 	fmt.Println("A new apply is refused until it ends.")
 	fmt.Println()

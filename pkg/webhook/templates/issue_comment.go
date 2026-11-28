@@ -193,7 +193,9 @@ func RenderStartWithdrawn(data StartWithdrawnData) string {
 // RenderCancelCommandAccepted renders the acknowledgement posted when a PR
 // comment cancel command records durable cancel intent.
 func RenderCancelCommandAccepted(data CancelCommandAcceptedData) string {
-	statusLine := "Cancel request accepted. SchemaBot will permanently cancel this schema change; status remains available from the PR progress comment or CLI."
+	statusLine := "Cancel request accepted. SchemaBot will permanently cancel this schema change. " +
+		"A step that cannot be interrupted finishes first, and no step after it starts; if it is the last step, the schema change completes instead. " +
+		"Status remains available from the PR progress comment or CLI."
 	if data.Status == apitypes.ControlStatusAlreadyRequested {
 		statusLine = "Cancel was already requested. SchemaBot will keep the existing cancel request pending until the operator owner finishes it."
 	}

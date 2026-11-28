@@ -1771,6 +1771,11 @@ func (c *LocalClient) processPendingCancelControlRequest(ctx context.Context, ap
 			// records that outcome rather than an operator cancel.
 			return false, settleErr
 		}
+		if deferred, deferErr := c.deferCancelToNextStep(cancelCtx, logger, apply, controlReq, err); deferErr != nil || deferred {
+			// The running step finishes on its own and the request stays
+			// pending, so nothing is cancelled yet and the drive keeps going.
+			return false, deferErr
+		}
 		if declined, declineErr := c.failPendingRequestForUnsupportedOperation(cancelCtx, logger, apply, storage.ControlOperationCancel, storage.LogEventCancelRequested, controlReq, err); declined {
 			// The request is resolved terminally but no cancel took effect:
 			// the schema change keeps running, so the drive must not treat
@@ -1803,6 +1808,67 @@ func (c *LocalClient) processPendingCancelControlRequest(ctx context.Context, ap
 		return true, nil
 	}
 	return true, nil
+}
+
+// cancelDeferralKey names one cancel command: the request row and the revision
+// it was armed at.
+type cancelDeferralKey struct {
+	requestID int64
+	revision  int64
+}
+
+// deferCancelToNextStep keeps a cancel pending when the engine declined it for
+// the running step only and the operator's share of the apply still has steps
+// that have not started. The running step finishes on its own; the drive reads
+// the still-pending cancel before it starts the next step, where no engine
+// work is live, and cancels the apply there, so no queued step runs. Failing
+// the request instead would let every queued step run after the operator asked
+// for the schema change to end. With nothing queued there is no later step to
+// stop, so the caller declines the request as before. A step's statement is
+// bounded by its own timeouts, so the wait delays the cancel without wedging
+// the drive (CO-2). Returns deferred=false when the decline is not one for the
+// running step only.
+func (c *LocalClient) deferCancelToNextStep(ctx context.Context, logger *slog.Logger, apply *storage.Apply, controlReq *storage.ApplyControlRequest, declineErr error) (deferred bool, err error) {
+	if !engine.DeclinesRunningStepOnly(declineErr) {
+		return false, nil
+	}
+	tasks, err := c.storage.Tasks().GetByApplyID(ctx, apply.ID)
+	if err != nil {
+		return false, fmt.Errorf("process pending cancel for apply %s: %w; read its tasks to decide whether the cancel waits for the next step: %w", apply.ApplyIdentifier, declineErr, err)
+	}
+	queued := queuedTaskCount(c.operationShareOfTasks(ctx, tasks, apply, "cancel"))
+	if queued == 0 {
+		logger.Info("cancel declined for the running step and no step is queued behind it; resolving the request as declined",
+			"requested_by", controlRequestCaller(controlReq), "state", apply.State, "error", declineErr)
+		return false, nil
+	}
+	reason := declineErr.Error()
+	if decline, ok := engine.AsUnsupportedOperation(declineErr); ok {
+		reason = decline.Error()
+	}
+	key := cancelDeferralKey{requestID: controlReq.ID, revision: controlReq.Revision}
+	if _, announced := c.cancelDeferralsAnnounced.LoadOrStore(key, struct{}{}); announced {
+		logger.Debug("cancel still waits for the running step to finish; the request stays pending",
+			"requested_by", controlRequestCaller(controlReq), "queued_steps", queued)
+		return true, nil
+	}
+	caller := controlRequestCaller(controlReq)
+	logger.Info("cancel waits for the running step to finish; the request stays pending and ends the schema change before the next step starts",
+		"requested_by", caller, "state", apply.State, "queued_steps", queued, "reason", reason)
+	c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelInfo, storage.LogEventCancelRequested, storage.LogSourceSchemaBot,
+		fmt.Sprintf("Cancel waits for the running step to finish (%s). It ends the schema change before the next step starts%s", reason, callerApplyLogSuffix(caller)), "", "")
+	return true, nil
+}
+
+// queuedTaskCount counts the tasks that have not started.
+func queuedTaskCount(tasks []*storage.Task) int {
+	var queued int
+	for _, task := range tasks {
+		if state.IsState(task.State, state.Task.Pending) {
+			queued++
+		}
+	}
+	return queued
 }
 
 // controlSettleRetryPause spaces the attempts of a stop or cancel the engine
