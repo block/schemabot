@@ -887,12 +887,15 @@ type MergeGateRequestStore interface {
 	// Returns nil when no request is claimable.
 	ClaimNext(ctx context.Context, owner string, leaseDuration time.Duration) (*MergeGateRequest, error)
 
-	// PendingForTarget returns the pending requests for the same
-	// (environment, database_type, database_name) target, excluding the given
-	// request id. The processor coalesces them: one fan-out covers every
-	// schema change recorded before it started, so the siblings complete
-	// together with the claimed request.
-	PendingForTarget(ctx context.Context, environment, databaseType, databaseName string, excludeID int64) ([]*MergeGateRequest, error)
+	// PendingForTarget returns the pending requests for the claimed request's
+	// (environment, database_type, database_name) target, excluding the
+	// claimed request itself. The processor coalesces them: one fan-out covers
+	// every schema change recorded before it started, so the siblings complete
+	// together with the claimed request. Only requests at or below the claim's
+	// CoalesceThroughID are returned, so a request recorded after the claim
+	// keeps its own fan-out however late the caller reads its siblings.
+	// Returns an error when claimed did not come from ClaimNext.
+	PendingForTarget(ctx context.Context, claimed *MergeGateRequest) ([]*MergeGateRequest, error)
 
 	// Heartbeat extends the lease on a claimed request so a fan-out that spans
 	// many PRs can outlive the initial lease without being reclaimed

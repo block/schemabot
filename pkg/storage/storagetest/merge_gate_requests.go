@@ -169,7 +169,12 @@ func TestMergeGateRequests(t *testing.T, h Harness) {
 
 		// The target lookup folds its arguments too, so a caller holding the
 		// mixed-case spelling still finds the row.
-		pending, err := store.MergeGateRequests().PendingForTarget(ctx, "Staging", "MySQL", "DB_Canonical", 0)
+		pending, err := store.MergeGateRequests().PendingForTarget(ctx, &storage.MergeGateRequest{
+			Environment:       "Staging",
+			DatabaseType:      "MySQL",
+			DatabaseName:      "DB_Canonical",
+			CoalesceThroughID: got.ID,
+		})
 		require.NoError(t, err)
 		require.Len(t, pending, 1)
 		assert.Equal(t, got.ID, pending[0].ID)
@@ -500,19 +505,29 @@ func TestMergeGateRequests(t *testing.T, h Harness) {
 	// Several applies complete on the same target while a fan-out is queued.
 	// One fan-out re-plans against the live schema, so it covers every request
 	// recorded before it started: the driver lists the pending siblings and
-	// completes them without their own fan-outs.
+	// completes them without their own fan-outs. A request recorded after the
+	// claim belongs to an apply the fan-out may not see, so it is never
+	// listed, even when the driver reads its siblings late.
 	t.Run("PendingForTargetAndCoalesce", func(t *testing.T) {
 		ctx := t.Context()
 		store := h.NewStorage(t)
 
 		first := record(t, store, "apply_coalesce_1", "staging", "db_coalesce", 71)
 		sibling := record(t, store, "apply_coalesce_2", "staging", "db_coalesce", 72)
-		record(t, store, "apply_other_target", "production", "db_coalesce", 73)
+		other := record(t, store, "apply_other_target", "production", "db_coalesce", 73)
 
-		pending, err := store.MergeGateRequests().PendingForTarget(ctx, "staging", storage.DatabaseTypeMySQL, "db_coalesce", first.ID)
+		claimed := claimExpecting(t, store, first.ID)
+		assert.Equal(t, other.ID, claimed.CoalesceThroughID, "the cutoff is the highest id recorded before the claim")
+		late := record(t, store, "apply_coalesce_late", "staging", "db_coalesce", 74)
+
+		pending, err := store.MergeGateRequests().PendingForTarget(ctx, claimed)
 		require.NoError(t, err)
-		require.Len(t, pending, 1, "same target only, excluding the claimed request")
+		require.Len(t, pending, 1, "same target only, excluding the claimed request and the one recorded after the claim")
 		assert.Equal(t, sibling.ID, pending[0].ID)
+
+		lateRow, err := store.MergeGateRequests().GetByApplyID(ctx, late.ApplyID)
+		require.NoError(t, err)
+		assert.Equal(t, storage.MergeGatePending, lateRow.State, "the late request keeps its own fan-out")
 
 		coalesced, err := store.MergeGateRequests().CompletePendingCoalesced(ctx, sibling.ID)
 		require.NoError(t, err)
@@ -629,8 +644,26 @@ func TestMergeGateRequests(t *testing.T, h Harness) {
 	})
 
 	t.Run("PendingForTarget_DBError", func(t *testing.T) {
-		_, err := h.NewUnreachableStorage(t).MergeGateRequests().PendingForTarget(t.Context(), "staging", storage.DatabaseTypeMySQL, "db", 0)
+		_, err := h.NewUnreachableStorage(t).MergeGateRequests().PendingForTarget(t.Context(), &storage.MergeGateRequest{
+			ID:                1,
+			Environment:       "staging",
+			DatabaseType:      storage.DatabaseTypeMySQL,
+			DatabaseName:      "db",
+			CoalesceThroughID: 1,
+		})
 		require.Error(t, err)
+	})
+
+	// A request that did not come from ClaimNext carries no cutoff, so there
+	// is no fan-out its siblings could be coalesced into.
+	t.Run("PendingForTarget_RequiresClaimCutoff", func(t *testing.T) {
+		store := h.NewStorage(t)
+		_, err := store.MergeGateRequests().PendingForTarget(t.Context(), nil)
+		require.ErrorContains(t, err, "claimed request is required")
+
+		unclaimed := record(t, store, "apply_unclaimed", "staging", "db_unclaimed", 75)
+		_, err = store.MergeGateRequests().PendingForTarget(t.Context(), unclaimed)
+		require.ErrorContains(t, err, "did not come from ClaimNext")
 	})
 
 	t.Run("Heartbeat_DBError", func(t *testing.T) {
