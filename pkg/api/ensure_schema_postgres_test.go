@@ -141,7 +141,7 @@ func TestPostgresLiveIndexManualReason(t *testing.T) {
 	t.Parallel()
 
 	unique := postgresIndexExpectation{name: "idx_settings_setting_key", unique: true}
-	nonUnique := postgresIndexExpectation{name: "idx_apply_logs_level"}
+	nonUnique := postgresIndexExpectation{name: "idx_apply_logs_task_id"}
 
 	assert.Empty(t, postgresLiveIndexManualReason(unique, postgresLiveIndex{unique: true, valid: true}))
 	assert.Empty(t, postgresLiveIndexManualReason(nonUnique, postgresLiveIndex{unique: false, valid: true}))
