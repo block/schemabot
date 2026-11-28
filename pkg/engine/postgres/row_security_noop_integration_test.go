@@ -59,7 +59,7 @@ func TestEngineUnchangedRowSecurityNeedsNeitherExclusiveLockNorOwner(t *testing.
 			Database: "rls_noop", Credentials: &engine.Credentials{DSN: dsn},
 			SchemaFiles: schema.SchemaFiles{"public": {Files: map[string]string{"users.sql": "CREATE TABLE users ("}}},
 		})
-		require.ErrorContains(t, err, `plan PostgreSQL schema in "public"/"users.sql"`)
+		require.ErrorContains(t, err, "public/users.sql, line 1: The statement has a syntax error")
 		assert.NotContains(t, err.Error(), "plan PostgreSQL row security")
 	})
 }

@@ -350,16 +350,14 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 	if err != nil {
 		return nil, fmt.Errorf("plan PostgreSQL database %q: %w", req.Database, err)
 	}
+	parsedFiles, err := parseSchemaFiles(req)
+	if err != nil {
+		return nil, err
+	}
 	result := &engine.PlanResult{}
 	for _, namespace := range namespaces {
 		ns := req.SchemaFiles[namespace]
-		if ns == nil {
-			return nil, fmt.Errorf("plan PostgreSQL namespace %q: schema files are required", namespace)
-		}
-		parsed, err := parseDesiredFiles(namespace, ns.Files)
-		if err != nil {
-			return nil, err
-		}
+		parsed := parsedFiles[namespace]
 		if err := refuseTableDeclaredTwice(namespace, parsed); err != nil {
 			return nil, err
 		}

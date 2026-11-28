@@ -1795,13 +1795,16 @@ func TestRefuseTableDeclaredTwice(t *testing.T) {
 			files: map[string]string{
 				"users.sql": "CREATE TABLE users (id bigint PRIMARY KEY",
 			},
-			wantErr: `plan PostgreSQL schema in "public"/"users.sql"`,
+			wantErr: `public/users.sql, line 1: The statement has a syntax error`,
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			parsed, err := parseDesiredFiles("public", tc.files)
-			if err == nil {
+			parsed, problems, _ := parseDesiredFiles("public", tc.files)
+			var err error
+			if len(problems) > 0 {
+				err = errors.New(refusedStatementsText(problems))
+			} else {
 				err = refuseTableDeclaredTwice("public", parsed)
 			}
 			if tc.wantErr == "" {

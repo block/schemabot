@@ -1,0 +1,262 @@
+package postgres
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/block/pg-sprite/pkg/statement"
+
+	"github.com/block/schemabot/pkg/engine"
+)
+
+// desiredFileHolds is what a PostgreSQL schema file may declare, the fact
+// every refusal of a statement the file may not hold rests on.
+const desiredFileHolds = "A schema file holds one table with its indexes and row security, or one enum type alone."
+
+// parseSchemaFiles admits every schema file of every namespace through
+// pg-sprite's typed parse before anything is planned. A file the parse
+// refuses is fixed by editing it, so every refused statement in every file is
+// collected and refused together, each located at its file and line with what
+// to change, and the files' author fixes them all in one edit instead of one
+// plan at a time.
+func parseSchemaFiles(req *engine.PlanRequest) (map[string]map[string]statement.DesiredFile, error) {
+	parsed := make(map[string]map[string]statement.DesiredFile, len(req.SchemaFiles))
+	refused := &desiredFilesRefusal{}
+	for _, namespace := range sortedKeys(req.SchemaFiles) {
+		ns := req.SchemaFiles[namespace]
+		if ns == nil {
+			return nil, fmt.Errorf("plan PostgreSQL namespace %q: schema files are required", namespace)
+		}
+		files, problems, causes := parseDesiredFiles(namespace, ns.Files)
+		refused.problems = append(refused.problems, problems...)
+		refused.causes = append(refused.causes, causes...)
+		parsed[namespace] = files
+	}
+	if len(refused.problems) > 0 {
+		return nil, &engine.PlanRefusedError{Err: refused, Problems: refused.problems}
+	}
+	return parsed, nil
+}
+
+// desiredFilesRefusal is the refusal of every schema file the parse did not
+// admit. Its text lists each problem for a reader that shows only text, and
+// it wraps pg-sprite's errors, so a caller can still match a parse sentinel.
+type desiredFilesRefusal struct {
+	problems []engine.PlanProblem
+	causes   []error
+}
+
+func (e *desiredFilesRefusal) Error() string { return refusedStatementsText(e.problems) }
+
+func (e *desiredFilesRefusal) Unwrap() []error { return e.causes }
+
+// parseDesiredFiles admits every schema file in a namespace once, through
+// pg-sprite's typed parse, which picks the planner each file belongs to: the
+// row-security planner for a file that declares row security, the ordinary
+// planner otherwise. Every later step reads the admitted value, so the
+// duplicate-table check and the plan agree on each file's table and planner by
+// construction. It returns the problems of every file the parse refuses, and
+// the parse's errors behind them.
+func parseDesiredFiles(namespace string, files map[string]string) (map[string]statement.DesiredFile, []engine.PlanProblem, []error) {
+	parsed := make(map[string]statement.DesiredFile, len(files))
+	var problems []engine.PlanProblem
+	var causes []error
+	for _, filename := range sortedKeys(files) {
+		desired, err := statement.ParseDesiredFile(files[filename])
+		if err != nil {
+			// The parse reads only the file's text, so whatever it refuses is
+			// fixed by editing the file: a statement the file may not hold, a
+			// schema-qualified name, or a syntax error, which pg-sprite
+			// locates at its line and column.
+			problems = append(problems, desiredFileProblems(namespace+"/"+filename, files[filename], err)...)
+			causes = append(causes, err)
+			continue
+		}
+		parsed[filename] = desired
+	}
+	return parsed, problems, causes
+}
+
+// desiredFileProblems lists what is wrong with a schema file the parse
+// refused. pg-sprite reports every refused statement with its line, and a
+// syntax error at its line and column; a refusal of the file as a whole, such
+// as a file with no table, is one problem with no line.
+func desiredFileProblems(file, content string, err error) []engine.PlanProblem {
+	if refused, ok := errors.AsType[*statement.RefusedStatementsError](err); ok && len(refused.Refusals) > 0 {
+		sources, splitErr := statement.Split(content)
+		if splitErr != nil {
+			// The statement text is only an excerpt beside the problem, so a
+			// file pg-sprite cannot split still lists every problem by line.
+			sources = nil
+		}
+		problems := make([]engine.PlanProblem, 0, len(refused.Refusals))
+		for _, refusal := range refused.Refusals {
+			problems = append(problems, engine.PlanProblem{
+				File:      file,
+				Line:      refusal.Line,
+				Message:   refusedStatementMessage(refusal.Err),
+				Statement: refusedStatementText(sources, refusal),
+			})
+		}
+		return problems
+	}
+	if syntaxErr, ok := errors.AsType[*statement.SyntaxError](err); ok {
+		return []engine.PlanProblem{{
+			File:      file,
+			Line:      syntaxErr.Line,
+			Message:   fmt.Sprintf("The statement has a syntax error at column %d: %s. Correct it in this file.", syntaxErr.Column, syntaxErr.Message),
+			Statement: syntaxErr.SourceLine,
+		}}
+	}
+	return []engine.PlanProblem{{File: file, Message: refusedFileMessage(err)}}
+}
+
+// refusedStatementText is the refused statement as the file declares it, for
+// the excerpt beside its problem: the file's own text when the file splits,
+// else the text pg-sprite names in the refusal, else nothing.
+func refusedStatementText(sources []statement.SourceStatement, refusal statement.Refusal) string {
+	if i := refusal.Statement - 1; i >= 0 && i < len(sources) && sources[i].Line == refusal.Line {
+		return sources[i].SQL
+	}
+	if disallowed, ok := errors.AsType[*statement.DisallowedStatementError](refusal.Err); ok {
+		return disallowed.SQL
+	}
+	if second, ok := errors.AsType[*statement.SecondTableError](refusal.Err); ok {
+		return second.SQL
+	}
+	return ""
+}
+
+// refusedStatementMessage says why one statement of a schema file cannot be
+// planned and what to change, in the file author's terms.
+func refusedStatementMessage(err error) string {
+	if disallowed, ok := errors.AsType[*statement.DisallowedStatementError](err); ok {
+		if disallowed.Object == statement.DeclaredOther {
+			return undeclaredStatementMessage(disallowed.Kind)
+		}
+		return disallowedStatementMessage(disallowed.Object)
+	}
+	if second, ok := errors.AsType[*statement.SecondTableError](err); ok {
+		if second.Partition {
+			return "SchemaBot doesn't plan partitions. Declare only the partitioned table, and manage its partitions outside SchemaBot."
+		}
+		return "A schema file declares one table. Move this table to a file of its own."
+	}
+	switch {
+	case errors.Is(err, statement.ErrQualifiedName):
+		return "A schema file names objects without their schema, which comes from the file's directory. Remove the schema name."
+	case errors.Is(err, statement.ErrConcurrentIndex):
+		return "SchemaBot chooses how to build each index. Remove CONCURRENTLY from the statement."
+	case errors.Is(err, statement.ErrWrongIndexTarget):
+		return "An index goes in the file of the table it indexes. Move this CREATE INDEX to that file."
+	case errors.Is(err, statement.ErrEnumTypeAlone):
+		return "An enum type's file holds its CREATE TYPE and nothing else. Move this statement to the file it belongs in."
+	case errors.Is(err, statement.ErrRowSecurityForeignKey):
+		return rowSecurityForeignKeyMessage
+	default:
+		// pg-sprite's sentinels name the rule the statement breaks, such as
+		// a policy that reads the table it is defined on.
+		return sentence(err.Error()) + " Change the statement, then plan again."
+	}
+}
+
+// rowSecurityForeignKeyMessage refuses a file that declares row security and
+// a foreign key. The row security path builds the file's table with no
+// stand-in for a referenced table, so it manages no table that declares a
+// foreign key, as it manages no live table in one.
+const rowSecurityForeignKeyMessage = "SchemaBot doesn't manage row security on a table that declares a foreign key yet. Remove either the foreign key or the row security statements from the file."
+
+// disallowedStatementMessage says where a statement a schema file may not
+// hold belongs instead, by the object it declares. Objects SchemaBot does not
+// manage are removed and managed outside it; objects SchemaBot does manage
+// are moved to the file that holds them.
+func disallowedStatementMessage(object statement.DeclaredObject) string {
+	switch object {
+	case statement.DeclaredEnumType:
+		return "An enum type goes in a schema file of its own. Move this CREATE TYPE to a new file."
+	case statement.DeclaredEnumLabel:
+		return "An enum type's labels are declared in its CREATE TYPE. Add the label there, and remove this statement."
+	case statement.DeclaredTable:
+		return desiredFileHolds + " Move this table to a file of its own."
+	case statement.DeclaredIndex, statement.DeclaredPolicy, statement.DeclaredRowSecurity:
+		return fmt.Sprintf("%s Move this %s to the file of the table it belongs to.", desiredFileHolds, object)
+	case statement.DeclaredGrant:
+		return "SchemaBot doesn't manage privileges. Remove this statement from the file, and grant privileges outside SchemaBot."
+	case statement.DeclaredComment, statement.DeclaredTrigger, statement.DeclaredFunction,
+		statement.DeclaredView, statement.DeclaredMaterializedView, statement.DeclaredDomain,
+		statement.DeclaredStatistics, statement.DeclaredSequence, statement.DeclaredType,
+		statement.DeclaredExtension, statement.DeclaredSchema, statement.DeclaredRule:
+		return fmt.Sprintf("SchemaBot doesn't manage this %s. Remove the statement from the file, and manage the %s outside SchemaBot.", object, object)
+	default:
+		return undeclaredStatementMessage(statement.KindOther)
+	}
+}
+
+// undeclaredStatementMessage says what to do with a statement that declares
+// no object a schema file holds, such as a step that changes a table rather
+// than the table as it should end up, by the statement's kind.
+func undeclaredStatementMessage(kind statement.Kind) string {
+	switch kind {
+	case statement.KindAlterTable:
+		return "A schema file declares each table as it should end up, not the steps that change it. Declare this column or constraint in the table's CREATE TABLE, in that table's file, and remove the ALTER TABLE."
+	case statement.KindDropIndex:
+		return "A schema file declares the indexes a table should have. To drop an index, remove its CREATE INDEX from the file, and remove this statement."
+	case statement.KindDataChange:
+		return "A schema file declares structure, not data. Remove this statement, and load the data outside SchemaBot."
+	default:
+		return "A schema file declares objects as they should end up, not the steps that change them. Remove this statement. To drop a table, delete its file."
+	}
+}
+
+// refusedFileMessage says why a schema file as a whole cannot be planned and
+// what to change.
+func refusedFileMessage(err error) string {
+	switch {
+	case errors.Is(err, statement.ErrEmptyDesired):
+		return "The file holds no statements. Declare a table or an enum type in it, or delete the file."
+	case errors.Is(err, statement.ErrNoCreateTable):
+		return "The file declares no table. Add the table's CREATE TABLE, or move these statements to the file of the table they belong to."
+	case errors.Is(err, statement.ErrRowSecurityForeignKey):
+		return rowSecurityForeignKeyMessage
+	default:
+		return sentence(err.Error()) + " Correct the file, then plan again."
+	}
+}
+
+// refusedStatementsText is the refusal's text for a reader that shows only
+// text, such as the CLI: every problem on its own line, located in its file.
+func refusedStatementsText(problems []engine.PlanProblem) string {
+	noun := "statements"
+	if len(problems) == 1 {
+		noun = "statement"
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "SchemaBot can't plan %d %s in the schema files. Fix each one, then plan again:", len(problems), noun)
+	for _, problem := range problems {
+		sb.WriteString("\n- ")
+		sb.WriteString(problem.File)
+		if problem.Line > 0 {
+			fmt.Fprintf(&sb, ", line %d", problem.Line)
+		}
+		sb.WriteString(": ")
+		sb.WriteString(problem.Message)
+	}
+	return sb.String()
+}
+
+// sentence capitalizes text and ends it with a period.
+func sentence(text string) string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return text
+	}
+	r, size := utf8.DecodeRuneInString(text)
+	text = string(unicode.ToUpper(r)) + text[size:]
+	if !strings.HasSuffix(text, ".") {
+		text += "."
+	}
+	return text
+}

@@ -2158,17 +2158,17 @@ schemabot plan -e production
 
 ❌ **SchemaBot can't plan 3 statements in the schema files:**
 
-**`testapp/accounts.sql`, line 7:** SchemaBot doesn't manage comments. Remove the COMMENT statement from this file and set the comment on the database directly.
+**`testapp/accounts.sql`, line 7:** SchemaBot doesn't manage this comment. Remove the statement from the file, and manage the comment outside SchemaBot.
 ```sql
 COMMENT ON TABLE accounts IS 'People who can place orders'
 ```
 
-**`testapp/orders.sql`, line 12:** SchemaBot doesn't manage functions. Create set_updated_at() outside SchemaBot and remove it from this file.
+**`testapp/orders.sql`, line 12:** SchemaBot doesn't manage this function. Remove the statement from the file, and manage the function outside SchemaBot.
 ```sql
 CREATE FUNCTION set_updated_at() RETURNS trigger AS $$ …
 ```
 
-**`testapp/orders.sql`, line 19:** SchemaBot doesn't manage triggers. Create orders_updated_at outside SchemaBot and remove it from this file.
+**`testapp/orders.sql`, line 19:** SchemaBot doesn't manage this trigger. Remove the statement from the file, and manage the trigger outside SchemaBot.
 ```sql
 CREATE TRIGGER orders_updated_at BEFORE UPDATE ON orders …
 ```

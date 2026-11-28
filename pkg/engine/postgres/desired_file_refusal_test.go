@@ -1,0 +1,140 @@
+package postgres
+
+import (
+	"testing"
+
+	pgstatement "github.com/block/pg-sprite/pkg/statement"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/schema"
+)
+
+// refusedSchemaFiles parses files the way a plan does and returns its refusal.
+func refusedSchemaFiles(t *testing.T, files schema.SchemaFiles) *engine.PlanRefusedError {
+	t.Helper()
+	_, err := parseSchemaFiles(&engine.PlanRequest{SchemaFiles: files})
+	var refused *engine.PlanRefusedError
+	require.ErrorAs(t, err, &refused)
+	return refused
+}
+
+// Schema files that hold statements SchemaBot cannot plan, spread over two
+// files and two schemas, are refused together: every refused statement is
+// listed at its file and line with what to change, so the author fixes them
+// all in one edit instead of finding them one plan at a time.
+func TestPlanRefusesEveryRefusedStatementInEveryFile(t *testing.T) {
+	refused := refusedSchemaFiles(t, schema.SchemaFiles{
+		"public": {Files: map[string]string{
+			"f1_a.sql": "CREATE TABLE f1_a (id bigint PRIMARY KEY);\n" +
+				"COMMENT ON TABLE f1_a IS 'audit';\n" +
+				"CREATE TRIGGER f1_a_touch BEFORE UPDATE ON f1_a FOR EACH ROW EXECUTE FUNCTION touch();\n",
+			"f1_b.sql": "CREATE TABLE f1_b (id bigint PRIMARY KEY);\n" +
+				"\n" +
+				"CREATE VIEW f1_b_ids AS SELECT id FROM f1_b;\n",
+		}},
+		"billing": {Files: map[string]string{
+			"invoices.sql": "CREATE TABLE invoices (id bigint PRIMARY KEY);\n" +
+				"CREATE INDEX CONCURRENTLY invoices_id_idx ON invoices (id);\n",
+		}},
+	})
+
+	type located struct {
+		File    string
+		Line    int
+		Message string
+	}
+	var got []located
+	for _, problem := range refused.Problems {
+		got = append(got, located{problem.File, problem.Line, problem.Message})
+	}
+	assert.Equal(t, []located{
+		{"billing/invoices.sql", 2, "SchemaBot chooses how to build each index. Remove CONCURRENTLY from the statement."},
+		{"public/f1_a.sql", 2, "SchemaBot doesn't manage this comment. Remove the statement from the file, and manage the comment outside SchemaBot."},
+		{"public/f1_a.sql", 3, "SchemaBot doesn't manage this trigger. Remove the statement from the file, and manage the trigger outside SchemaBot."},
+		{"public/f1_b.sql", 3, "SchemaBot doesn't manage this view. Remove the statement from the file, and manage the view outside SchemaBot."},
+	}, got)
+	assert.Equal(t, "COMMENT ON TABLE f1_a IS 'audit'", refused.Problems[1].Statement)
+	assert.Equal(t, "CREATE VIEW f1_b_ids AS SELECT id FROM f1_b", refused.Problems[3].Statement)
+
+	text := refused.Error()
+	assert.Contains(t, text, "SchemaBot can't plan 4 statements in the schema files. Fix each one, then plan again:")
+	assert.Contains(t, text, "\n- public/f1_a.sql, line 3: SchemaBot doesn't manage this trigger.")
+	assert.Contains(t, text, "\n- public/f1_b.sql, line 3: ")
+}
+
+// A syntax error and a file-level refusal are listed beside the refused
+// statements of other files, not instead of them.
+func TestPlanListsSyntaxErrorsAndFileRefusalsTogether(t *testing.T) {
+	refused := refusedSchemaFiles(t, schema.SchemaFiles{
+		"public": {Files: map[string]string{
+			"broken.sql":  "CREATE TABLE broken (id bigint PRIMARY KEY",
+			"indexes.sql": "CREATE INDEX users_email_idx ON users (email);\n",
+			"users.sql":   "CREATE TABLE users (id bigint PRIMARY KEY, email text);\nGRANT SELECT ON users TO reporting;\n",
+		}},
+	})
+	require.Len(t, refused.Problems, 3)
+
+	assert.Equal(t, "public/broken.sql", refused.Problems[0].File)
+	assert.Equal(t, 1, refused.Problems[0].Line)
+	assert.Contains(t, refused.Problems[0].Message, "The statement has a syntax error at column")
+
+	assert.Equal(t, engine.PlanProblem{
+		File:    "public/indexes.sql",
+		Message: "The file declares no table. Add the table's CREATE TABLE, or move these statements to the file of the table they belong to.",
+	}, refused.Problems[1])
+
+	assert.Equal(t, "public/users.sql", refused.Problems[2].File)
+	assert.Equal(t, 2, refused.Problems[2].Line)
+	assert.Equal(t, "SchemaBot doesn't manage privileges. Remove this statement from the file, and grant privileges outside SchemaBot.", refused.Problems[2].Message)
+}
+
+// A file that turns on row security for a table it declares a foreign key
+// on is refused with the file named and both ways forward, rather than the
+// parser's own text, so the author knows which file to change and how.
+func TestDesiredFileRefusalNamesARowSecurityForeignKey(t *testing.T) {
+	refused := refusedSchemaFiles(t, schema.SchemaFiles{
+		"public": {Files: map[string]string{
+			"notes.sql": "CREATE TABLE notes (id bigint PRIMARY KEY, owner_id bigint CONSTRAINT notes_owner_fk REFERENCES owners (id));\n" +
+				"ALTER TABLE notes ENABLE ROW LEVEL SECURITY;\n" +
+				"CREATE POLICY readers ON notes FOR SELECT USING (true);\n",
+		}},
+	})
+	require.Len(t, refused.Problems, 1)
+	assert.Equal(t, "public/notes.sql", refused.Problems[0].File)
+	assert.Equal(t, rowSecurityForeignKeyMessage, refused.Problems[0].Message)
+}
+
+// Every object a schema file can declare but may not hold gets wording of
+// its own that says where the statement goes instead, so a new kind of
+// object pg-sprite learns to name cannot fall through to the generic text
+// unnoticed.
+func TestEveryDisallowedObjectSaysWhereItGoes(t *testing.T) {
+	generic := disallowedStatementMessage(pgstatement.DeclaredOther)
+	for _, object := range pgstatement.DeclaredObjects() {
+		if object == pgstatement.DeclaredOther {
+			continue
+		}
+		t.Run(object.String(), func(t *testing.T) {
+			message := disallowedStatementMessage(object)
+			assert.NotEqual(t, generic, message, "%s has no wording of its own", object)
+			assert.True(t, len(message) > 0 && message[len(message)-1] == '.', "%q ends without a period", message)
+		})
+	}
+}
+
+// A foreign key declared as a separate ALTER TABLE, the way a generated
+// change script declares it, is refused with where it goes instead: the
+// referencing table's CREATE TABLE.
+func TestPlanSaysWhereAnAlterTableBelongs(t *testing.T) {
+	refused := refusedSchemaFiles(t, schema.SchemaFiles{
+		"public": {Files: map[string]string{
+			"posts.sql": "CREATE TABLE posts (id bigint PRIMARY KEY, author_id bigint);\n" +
+				"ALTER TABLE posts ADD CONSTRAINT posts_author_fk FOREIGN KEY (author_id) REFERENCES users (id);\n",
+		}},
+	})
+	require.Len(t, refused.Problems, 1)
+	assert.Equal(t, 2, refused.Problems[0].Line)
+	assert.Equal(t, "A schema file declares each table as it should end up, not the steps that change it. Declare this column or constraint in the table's CREATE TABLE, in that table's file, and remove the ALTER TABLE.", refused.Problems[0].Message)
+}
