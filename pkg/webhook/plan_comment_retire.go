@@ -311,8 +311,9 @@ func (h *Handler) retireStalePlanCommentsForPR(ctx context.Context, client *ghcl
 // no post and its earlier-head comment stays expanded, still showing DDL this
 // head does not propose and its apply prompt. A database the head still plans,
 // under any type, is left to its own plan's sweep, as are comments that render
-// the current head. Nothing reaches GitHub unless a comment needs retiring.
-func (h *Handler) retirePlanCommentsForRemovedDatabases(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, headSHA string, affectedDatabases map[checkDatabaseKey]bool) {
+// the current head. snapshot is the PR as discovery read it when it computed
+// affectedDatabases. Nothing reaches GitHub unless a comment needs retiring.
+func (h *Handler) retirePlanCommentsForRemovedDatabases(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, headSHA string, snapshot *ghclient.PullRequestInfo, affectedDatabases map[checkDatabaseKey]bool) {
 	if headSHA == "" {
 		h.logger.Info("skipping plan comment sweep for removed databases because the delivery carries no head to compare against",
 			"repo", repo, "pr", pr)
@@ -333,7 +334,24 @@ func (h *Handler) retirePlanCommentsForRemovedDatabases(ctx context.Context, cli
 		return
 	}
 
-	if !h.planSweepHeadIsCurrent(ctx, client, repo, pr, headSHA, "sweep", "removed_databases") {
+	// The planned set came from discovery against snapshot. A push changes the
+	// head, and a retarget keeps the head but changes which commits the PR
+	// proposes, so either one can put a database back in the PR. Retire only
+	// while the PR still matches what discovery read.
+	_, moved, err := h.revalidateAutoPlanInputs(ctx, client, repo, pr, headSHA, snapshot)
+	if err != nil && ctx.Err() != nil {
+		h.logger.Info("skipping plan comment sweep for removed databases because its run has ended; their plan comments stay visible until the next sweep",
+			"repo", repo, "pr", pr, "head_sha", headSHA, "cause", context.Cause(ctx), "error", err)
+		return
+	}
+	if err != nil {
+		h.logger.Error("failed to re-verify the PR before retiring plan comments for removed databases; they stay visible until the next sweep",
+			"repo", repo, "pr", pr, "head_sha", headSHA, "error", err)
+		return
+	}
+	if moved != autoPlanInputsUnchanged {
+		h.logger.Info("skipping plan comment sweep for removed databases because the PR moved after discovery; the event that moved it sweeps instead",
+			"repo", repo, "pr", pr, "head_sha", headSHA, "head_moved", moved == autoPlanHeadMoved)
 		return
 	}
 
