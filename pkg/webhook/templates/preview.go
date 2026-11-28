@@ -4072,6 +4072,27 @@ func PreviewCommentRollbackPlanUnsafe() string {
 	return RenderRollbackPlanComment(sampleRollbackPlanUnsafeData())
 }
 
+// PreviewCommentRollbackPlanDirect renders a rollback plan comment whose
+// reverse statement runs as direct execution, disclosing it on the comment
+// rollback-confirm acts on.
+func PreviewCommentRollbackPlanDirect() string {
+	return RenderRollbackPlanComment(PlanCommentData{
+		Database:     "testapp",
+		Environment:  "staging",
+		RequestedBy:  previewRequestedBy,
+		IsMySQL:      true,
+		DatabaseType: "mysql",
+		ApplyID:      "apply_8c2f4e1a",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "testapp",
+			Statements: []string{"ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`)"},
+		}},
+		DirectChanges: []DirectChangeData{
+			{Table: "users", Reason: "the table has ~1,240 rows"},
+		},
+	})
+}
+
 // PreviewCommentRollbackUnsafeBlocked renders the refusal posted when
 // rollback-confirm is given without --allow-unsafe on that rollback plan.
 func PreviewCommentRollbackUnsafeBlocked() string {

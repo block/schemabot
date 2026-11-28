@@ -15,6 +15,7 @@ import (
 
 	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/engine"
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/webhook/action"
@@ -484,6 +485,31 @@ func TestRollbackPlanCommentData_ListsUnsafeChanges(t *testing.T) {
 	}, "testuser")
 	assert.False(t, safe.HasUnsafeChanges)
 	assert.NotContains(t, templates.RenderRollbackPlanComment(safe), "unsafe")
+}
+
+// A rollback plan whose reverse statement runs as direct execution names the
+// table and the planner's reason on the rollback plan comment, as the apply
+// plan comment does, so rollback-confirm consents to a plan that showed it.
+func TestRollbackPlanCommentData_DisclosesDirectExecution(t *testing.T) {
+	apply := &storage.Apply{ApplyIdentifier: "apply_5d2e8a", Database: "orders", Environment: "staging", DatabaseType: "mysql"}
+	restoreKey := &apitypes.TableChangeResponse{TableName: "users", Namespace: "orders", ChangeType: "alter",
+		DDL:           "ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`)",
+		ExecutionMode: engine.ExecutionModeDirect, ModeReason: "the table has ~1,240 rows"}
+	addNote := &apitypes.TableChangeResponse{TableName: "orders", Namespace: "orders", ChangeType: "alter",
+		DDL: "ALTER TABLE `orders` ADD COLUMN `note` varchar(255)"}
+	planResp := &apitypes.PlanResponse{
+		PlanID:  "plan_rb_direct",
+		Changes: []*apitypes.SchemaChangeResponse{{Namespace: "orders", TableChanges: []*apitypes.TableChangeResponse{restoreKey, addNote}}},
+	}
+
+	data := (&Handler{}).rollbackPlanCommentData(apply, planResp, "testuser")
+	require.Len(t, data.DirectChanges, 1)
+	assert.Equal(t, "users", data.DirectChanges[0].Table)
+	assert.Equal(t, "the table has ~1,240 rows", data.DirectChanges[0].Reason)
+
+	body := templates.RenderRollbackPlanComment(data)
+	assert.Contains(t, body, "⚙️ **Direct execution**: 1 change will run as native MySQL DDL, not through Spirit")
+	assert.Contains(t, body, "- `users`: the table has \\~1,240 rows")
 }
 
 // A rollback that drops a column on every shard carries the drop both on the

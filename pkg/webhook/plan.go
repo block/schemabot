@@ -1565,6 +1565,33 @@ const msgOtherTargetPlansUnverified = "SchemaBot could not verify the other targ
 // fits. Nothing is held yet, so the command is safe to retry.
 const msgDeferredCutoverCapacityUnverified = "SchemaBot could not check whether it has the drivers this deferred cutover needs, so nothing was applied. Retry the command, and see server logs if it persists."
 
+// planDirectChanges lists the changes the direct execution policy routes to
+// native DDL, derived the same way as the blocked view. A sharded plan groups
+// them per shard; otherwise they come from the namespace-level changes. Every
+// comment an operator confirms a plan from discloses these, so apply and
+// rollback plans derive them here.
+func planDirectChanges(planResp *apitypes.PlanResponse) []templates.DirectChangeData {
+	if direct := shardedDirectChanges(planResp.Shards); len(direct) > 0 {
+		return direct
+	}
+	var direct []templates.DirectChangeData
+	for _, sc := range planResp.Changes {
+		if sc == nil {
+			continue
+		}
+		for _, t := range sc.TableChanges {
+			if !t.DirectExecution() {
+				continue
+			}
+			direct = append(direct, templates.DirectChangeData{
+				Table:  t.TableName,
+				Reason: t.ModeReason,
+			})
+		}
+	}
+	return direct
+}
+
 // shardedDirectChanges collects direct-execution per-shard changes, grouped by
 // (table, reason) so a change present on several shards lists them together
 // rather than repeating. Returns nil when the plan carries no per-shard
@@ -1895,26 +1922,7 @@ func buildPlanCommentData(schema *ghclient.SchemaRequestResult, planResp *apityp
 	// lists the same derivation, so both surfaces name the same changes.
 	data.BlockedChanges = templates.BlockedChangesData(planResp)
 
-	// Direct-execution changes — the policy routes these to native MySQL DDL,
-	// derived the same way as the blocked view.
-	if direct := shardedDirectChanges(planResp.Shards); len(direct) > 0 {
-		data.DirectChanges = direct
-	} else {
-		for _, sc := range planResp.Changes {
-			if sc == nil {
-				continue
-			}
-			for _, t := range sc.TableChanges {
-				if !t.DirectExecution() {
-					continue
-				}
-				data.DirectChanges = append(data.DirectChanges, templates.DirectChangeData{
-					Table:  t.TableName,
-					Reason: t.ModeReason,
-				})
-			}
-		}
-	}
+	data.DirectChanges = planDirectChanges(planResp)
 
 	data.DiscardedCopies, data.AdoptedCopies, data.RunningCopies = splitExistingCopies(planResp.ExistingCopies)
 
