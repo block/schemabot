@@ -86,11 +86,7 @@ func (cmd *StopCmd) Run(g *Globals) error {
 	}
 
 	if cmd.JSON {
-		outcome := controlOutcomeRequested
-		if stopResult.Status == apitypes.ControlStatusStartWithdrawn {
-			outcome = controlOutcomeStartWithdrawn
-		}
-		return writeControlAck("stop", cmd.ControlFlags, outcome, curState)
+		return writeControlAck("stop", cmd.ControlFlags, controlOutcomeFor(stopResult.Status), curState)
 	}
 	templates.WriteStopSuccess(templates.StopData{
 		Database:       cmd.Database,

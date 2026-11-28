@@ -1055,7 +1055,7 @@ combined with `--json`.
 
 The first read is not retried: if it fails, the command fails at once. After
 that, following stops with a non-zero exit when the server gives an answer a
-retry cannot change, such as `apply not found` or a refused token. A server it
+retry cannot change, such as an apply ID the server never stored, or a refused token. A server it
 cannot reach is retried with backoff, the same way the watchers retry, and
 following stops with a non-zero exit once polls have kept failing for a few
 minutes in a row. Run the same `logs` command again to keep following: it
@@ -1600,6 +1600,28 @@ $ schemabot databases --json
 }
 ```
 
+A `--json` command that fails exits non-zero and writes the error to stdout
+as JSON, in place of the text error on stderr. That includes a failure to
+resolve the server or its token before the command runs. A command whose
+response already carries the failure, such as a refused `storage apply`, a
+`checks backfill` that needs attention, or a `plan` that apply would refuse,
+writes only that response on stdout, and still writes the reason on stderr for
+the person at the terminal. Flags the CLI cannot parse are still reported as
+text on stderr. `code` is the API's
+error code when there is one, and is left out otherwise:
+
+```console
+$ schemabot status apply-0000000000000000 --json
+{
+  "error": {
+    "code": "not_found",
+    "message": "no schema change found for apply \"apply-0000000000000000\" on this server; check the ID against the applies schemabot status lists"
+  }
+}
+$ echo $?
+1
+```
+
 `apply -o json` controls its progress stream; it is not a single JSON response
 for the entire command, which also prints the plan and other messages.
 `progress --json` prints one snapshot of the change and never opens the
@@ -1629,8 +1651,8 @@ $ schemabot cutover apply-example-73 -e staging --json
 | `no_change` | The apply is already where the command would put it, so nothing was sent |
 
 `state` is the apply's state when the command read it, before the request.
-A refused command prints nothing to stdout, writes the reason to stderr, and
-exits non-zero.
+A refused command prints no acknowledgement. It writes the refusal to stdout
+as the JSON error shown above and exits non-zero.
 
 `cancel --json` needs `--auto-approve`, since it cannot ask, and a cancel
 cannot be undone. It waits briefly for the cancel to settle, as it does

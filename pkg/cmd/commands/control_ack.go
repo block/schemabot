@@ -70,6 +70,20 @@ func writeControlAck(operation string, flags ControlFlags, outcome, applyState s
 	})
 }
 
+// controlOutcomeFor maps the status an accepted control response carries to
+// the acknowledgement outcome. A request that joined one already pending or
+// under way recorded nothing new, so it is already_requested, not requested.
+func controlOutcomeFor(status string) string {
+	switch status {
+	case apitypes.ControlStatusAlreadyRequested, apitypes.ControlStatusAlreadyInProgress:
+		return controlOutcomeAlreadyRequested
+	case apitypes.ControlStatusStartWithdrawn:
+		return controlOutcomeStartWithdrawn
+	default:
+		return controlOutcomeRequested
+	}
+}
+
 // progressState is the state a progress read reported, or empty when the read
 // failed and the command went ahead without it.
 func progressState(result *apitypes.ProgressResponse) string {

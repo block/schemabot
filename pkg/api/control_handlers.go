@@ -873,7 +873,7 @@ func (s *Service) executeCutoverForApply(ctx context.Context, client tern.Client
 			append(apply.LogAttrs(),
 				"requested_by", caller, "original_requested_by", controlReq.RequestedBy)...)
 		s.wakeOperator(apply.ApplyIdentifier, apply.Database, apply.Environment)
-		return &apitypes.ControlResponse{Accepted: true}, http.StatusAccepted, nil
+		return &apitypes.ControlResponse{Accepted: true, Status: apitypes.ControlStatusAlreadyRequested}, http.StatusAccepted, nil
 	}
 	multiOp, err := s.applyHasMultipleOperations(ctx, apply)
 	if err != nil {
@@ -1003,7 +1003,7 @@ func (s *Service) executeCutoverForApply(ctx context.Context, client tern.Client
 			"requested_by", caller)...)
 	s.wakeOperator(apply.ApplyIdentifier, apply.Database, apply.Environment)
 	if alreadyPending {
-		return &apitypes.ControlResponse{Accepted: true}, http.StatusAccepted, nil
+		return &apitypes.ControlResponse{Accepted: true, Status: apitypes.ControlStatusAlreadyRequested}, http.StatusAccepted, nil
 	}
 	return &apitypes.ControlResponse{Accepted: true}, http.StatusOK, nil
 }
