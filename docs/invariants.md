@@ -2089,7 +2089,8 @@ belongs to the target that will run the statement: a deployment that applies a p
 plan itself re-plans against its own live schema and judges the apply on that verdict, not the
 planning deployment's. *Enforced:* plan-time execution verdicts (`pkg/engine`; for PostgreSQL the
 privilege, size, and partitioned index shape gates in `pkg/engine/postgres/postgres.go` and the
-table drop gates in `pkg/engine/postgres/table_drop.go`, plus RLS admission refusals
+table drop gates in `pkg/engine/postgres/table_drop.go`, plus the schema file parse refusals in
+`pkg/engine/postgres/desired_file_refusal.go`, RLS admission refusals
 in `pkg/engine/postgres/row_security.go` and enum type refusals, the type privilege gate, and
 blocked label additions in `pkg/engine/postgres/enum_type.go` that abort plan creation or mark the
 plan blocked, and the apply-time gates in `pkg/engine/postgres/row_security_apply.go` and

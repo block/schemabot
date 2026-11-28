@@ -258,6 +258,12 @@ type APIError struct {
 	// lock.
 	LockHolder *apitypes.LockHolder
 
+	// Problems and ProblemsOmitted are set on a schema_refused answer: the
+	// statements in the schema files the refusal names, and how many more it
+	// names without listing them.
+	Problems        []apitypes.PlanProblem
+	ProblemsOmitted int
+
 	// RetryAfterSeconds is the delay the server asked the client to wait, set
 	// only on responses that advertise one. Read it through RetryAfter rather
 	// than on its own, so a retry is never scheduled without it.
@@ -541,6 +547,8 @@ func parseAPIError(resp *http.Response, body []byte) *APIError {
 		apiErr.OverrideRequest = errResp.OverrideRequest
 		apiErr.OverrideOnReason = errResp.OverrideOnReason
 		apiErr.LockHolder = errResp.LockHolder
+		apiErr.Problems = errResp.Problems
+		apiErr.ProblemsOmitted = errResp.ProblemsOmitted
 	}
 	return apiErr
 }
