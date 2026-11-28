@@ -7,11 +7,13 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/presentation"
+	"github.com/block/schemabot/pkg/state"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -19,8 +21,15 @@ import (
 // rollbackAPIServer serves a rollback plan and accepts the lock and apply
 // calls that follow it. It records each request line and the options of every
 // apply submitted, so a test can tell whether a rollback reached the apply and
-// what consent it carried.
+// what consent it carried. A watched rollback finds the apply completed.
 func rollbackAPIServer(t *testing.T, plan apitypes.PlanResponse) (endpoint string, requests func() []string, applyOptions func() []map[string]string) {
+	t.Helper()
+	return rollbackAPIServerEnding(t, plan, state.Apply.Completed)
+}
+
+// rollbackAPIServerEnding is rollbackAPIServer whose submitted apply reports
+// endState to the first progress poll, so a watched rollback ends there.
+func rollbackAPIServerEnding(t *testing.T, plan apitypes.PlanResponse, endState string) (endpoint string, requests func() []string, applyOptions func() []map[string]string) {
 	t.Helper()
 	var mu sync.Mutex
 	var seen []string
@@ -45,6 +54,10 @@ func rollbackAPIServer(t *testing.T, plan apitypes.PlanResponse) (endpoint strin
 			submitted = append(submitted, request.Options)
 			mu.Unlock()
 			assert.NoError(t, json.NewEncoder(w).Encode(apitypes.ApplyResponse{Accepted: true, ApplyID: "apply-example-91"}))
+		case "GET /api/progress/apply/apply-example-91":
+			assert.NoError(t, json.NewEncoder(w).Encode(apitypes.ProgressResponse{
+				ApplyID: "apply-example-91", Database: "shop", Environment: "production", State: endState,
+			}))
 		default:
 			assert.Fail(t, "unexpected rollback request", line)
 			http.Error(w, "unexpected request", http.StatusBadRequest)
@@ -267,4 +280,80 @@ func TestRollbackJSONOutput(t *testing.T) {
 		assert.Equal(t, []string{"POST /api/rollback/plan", "GET /api/status"}, requests())
 		assert.Empty(t, applyOptions())
 	})
+}
+
+// A watched rollback with -o log or -o json follows the apply in that format,
+// as apply does, and exits by the same rule: success only when the apply
+// completed. A failed rollback leaves the schema change off the target, so the
+// command fails.
+func TestRollbackWatchesInLogAndJSONFormats(t *testing.T) {
+	plan := apitypes.PlanResponse{PlanID: "plan-example-rollback", Database: "shop", DatabaseType: "mysql", Environment: "production",
+		Changes: []*apitypes.SchemaChangeResponse{{Namespace: "shop", TableChanges: []*apitypes.TableChangeResponse{{TableName: "orders", ChangeType: "alter", DDL: "ALTER TABLE `orders` ADD INDEX `idx_status` (`status`);"}}}}}
+	watch := []string{"POST /api/rollback/plan", "GET /api/status", "GET /api/locks/shop/mysql", "POST /api/locks/acquire", "POST /api/apply", "GET /api/progress/apply/apply-example-91"}
+
+	run := func(t *testing.T, endState string, format OutputFormat) (string, []string, error) {
+		t.Helper()
+		t.Setenv("SCHEMABOT_TOKEN", "fictional-rollback-test")
+		endpoint, requests, _ := rollbackAPIServerEnding(t, plan, endState)
+		var runErr error
+		output := stripAnsi(captureStdout(func() {
+			cmd := RollbackCmd{ApplyID: "apply-example-90", Environment: "production", AutoApprove: true, Watch: true, Output: format, LogHeartbeat: time.Second}
+			runErr = cmd.Run(t.Context(), &Globals{Endpoint: endpoint})
+		}))
+		return output, requests(), runErr
+	}
+
+	t.Run("log format completes", func(t *testing.T) {
+		output, requests, runErr := run(t, state.Apply.Completed, OutputFormatLog)
+		require.NoError(t, runErr, output)
+		assert.Contains(t, output, "Apply completed")
+		assert.Equal(t, watch, requests)
+	})
+
+	t.Run("log format fails when the rollback fails", func(t *testing.T) {
+		output, requests, runErr := run(t, state.Apply.Failed, OutputFormatLog)
+		require.Error(t, runErr, output)
+		assert.Contains(t, output, "Apply failed")
+		assert.Equal(t, watch, requests)
+	})
+
+	t.Run("json format streams the apply's state", func(t *testing.T) {
+		output, requests, runErr := run(t, state.Apply.Completed, OutputFormatJSON)
+		require.NoError(t, runErr, output)
+		lines := strings.Split(strings.TrimSpace(output), "\n")
+		var last map[string]any
+		require.NoError(t, json.Unmarshal([]byte(lines[len(lines)-1]), &last), output)
+		assert.Equal(t, state.Apply.Completed, last["state"])
+		assert.Equal(t, watch, requests)
+	})
+
+	t.Run("json format fails when the rollback fails", func(t *testing.T) {
+		output, _, runErr := run(t, state.Apply.Failed, OutputFormatJSON)
+		require.Error(t, runErr, output)
+	})
+}
+
+// An interactive watch defers a PlanetScale deploy so the operator can review
+// the deploy request first. A rollback watched with -o log or -o json has no
+// one to review it, so it deploys on its own, as apply does in those formats,
+// and an explicit --defer-cutover is still sent.
+func TestRollbackNonInteractiveWatchDoesNotDeferThePlanetScaleDeploy(t *testing.T) {
+	plan := apitypes.PlanResponse{PlanID: "plan-example-rollback", Database: "shop", DatabaseType: "mysql", Environment: "production", Engine: "planetscale",
+		Changes: []*apitypes.SchemaChangeResponse{{Namespace: "shop", TableChanges: []*apitypes.TableChangeResponse{{TableName: "orders", ChangeType: "alter", DDL: "ALTER TABLE `orders` ADD INDEX `idx_status` (`status`);"}}}}}
+	for _, format := range []OutputFormat{OutputFormatLog, OutputFormatJSON} {
+		t.Run(string(format), func(t *testing.T) {
+			t.Setenv("SCHEMABOT_TOKEN", "fictional-rollback-test")
+			endpoint, _, applyOptions := rollbackAPIServerEnding(t, plan, state.Apply.Completed)
+			var runErr error
+			output := captureStdout(func() {
+				cmd := RollbackCmd{ApplyID: "apply-example-90", Environment: "production", AutoApprove: true, Watch: true, DeferCutover: true, Output: format, LogHeartbeat: time.Second}
+				runErr = cmd.Run(t.Context(), &Globals{Endpoint: endpoint})
+			})
+			require.NoError(t, runErr, output)
+			submitted := applyOptions()
+			require.Len(t, submitted, 1)
+			assert.NotContains(t, submitted[0], "defer_deploy")
+			assert.Equal(t, "true", submitted[0]["defer_cutover"])
+		})
+	}
 }
