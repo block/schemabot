@@ -1672,7 +1672,9 @@ without `--json`, and reports the state the apply ended in as `end_state`:
 `outcome` is `released`, with `previous_owner` when `--force` released
 another owner's lock, or `no_lock`, with `locked_as_type` when the database
 is locked under another type. Releasing another owner's lock with `--json`
-needs `--auto-approve`.
+needs `--auto-approve`. `--force` releases only the lock it checked: when that
+lock was released and taken again before the release arrived, nothing is
+released and the command fails with the error code `lock_replaced`.
 
 `plan` exits non-zero when any environment's plan is one `apply` refuses
 whatever its flags: the plan reports errors, a rollout member needs attention,

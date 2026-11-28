@@ -116,9 +116,16 @@ func (cmd *UnlockCmd) Run(g *Globals) error {
 			}
 		}
 
-		if err := withLoading("Releasing database lock...", !cmd.JSON, func() error {
-			return client.ForceReleaseLock(ep, database, dbType)
-		}); err != nil {
+		err = withLoading("Releasing database lock...", !cmd.JSON, func() error {
+			return client.ForceReleaseLock(ep, database, dbType, existingLock.ID)
+		})
+		if errors.Is(err, client.ErrLockNotFound) {
+			return reportNoLockFound(ep, database, dbType, cmd.JSON)
+		}
+		if errors.Is(err, client.ErrLockReplaced) {
+			return errLockReplacedSinceChecked(database, dbType, "nothing was released", err)
+		}
+		if err != nil {
 			return fmt.Errorf("force release lock: %w", err)
 		}
 		if cmd.JSON {
