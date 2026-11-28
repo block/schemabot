@@ -188,15 +188,16 @@ func TestEnginePlanBlocksATableDropTheRoleCannotRun(t *testing.T) {
 	dsn, db := testutil.StartPostgres(t, "table_drop_privilege_plan")
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY);
-		CREATE TABLE public.legacy_users (id bigint PRIMARY KEY)`)
+		CREATE TABLE public.legacy_users (id bigint PRIMARY KEY);
+		CREATE ROLE app_owner;
+		ALTER TABLE public.legacy_users OWNER TO app_owner`)
 	require.NoError(t, err)
 
 	changes := planUndeclared(t, limitedRoleDSN(t, dsn, "table_drop_privilege_plan")).Changes[0].TableChanges
 	require.Len(t, changes, 1)
 	assert.Equal(t, engine.ExecutionModeBlocked, changes[0].ExecutionMode)
 	assert.Contains(t, changes[0].ModeReason, "the engine role cannot drop it, because only the table's owner can drop a table")
-	assert.Contains(t, changes[0].ModeReason, "provision with: GRANT")
-	assert.Contains(t, changes[0].ModeReason, `TO "drop_limited"`, "the provisioning statement grants the access to the engine role")
+	assert.Contains(t, changes[0].ModeReason, `provision with: GRANT "app_owner" TO "drop_limited"`, "the provisioning statement grants the owner's access to the engine role")
 }
 
 // A plan made by a role that owns the table is applied by one that does
@@ -206,14 +207,16 @@ func TestEngineApplyRefusesATableDropTheRoleCannotRun(t *testing.T) {
 	dsn, db := testutil.StartPostgres(t, "table_drop_privilege")
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY);
-		CREATE TABLE public.legacy_users (id bigint PRIMARY KEY)`)
+		CREATE TABLE public.legacy_users (id bigint PRIMARY KEY);
+		CREATE ROLE app_owner;
+		ALTER TABLE public.legacy_users OWNER TO app_owner`)
 	require.NoError(t, err)
 
 	result := planUndeclaredDrops(t, dsn)
 	outcomes := applyPlannedSteps(t, New(), limitedRoleDSN(t, dsn, "table_drop_privilege"), result)
 	require.Len(t, outcomes, 1)
 	assert.Equal(t, engine.StateFailed, outcomes[0].State)
-	assert.Contains(t, outcomes[0].ErrorMessage, "provision with: GRANT")
+	assert.Contains(t, outcomes[0].ErrorMessage, `provision with: GRANT "app_owner" TO "drop_limited"`)
 	assert.True(t, testutil.PostgresTableExists(t, db, "public", "legacy_users"))
 }
 

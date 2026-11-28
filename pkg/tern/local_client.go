@@ -239,6 +239,12 @@ type LocalClient struct {
 	// as its wait on a held target. Tests may lower it to drive many polls quickly.
 	taskPollIntervalOverride time.Duration
 
+	// controlReadOutageWindowOverride, when positive, replaces
+	// storage.ApplyLeaseStaleAfter as how long a drive keeps polling while it
+	// cannot read its apply's pending control requests. Tests may lower it to
+	// observe the hand-back.
+	controlReadOutageWindowOverride time.Duration
+
 	// progressPollJitter, when set, replaces rand.Int64N as the source of the
 	// random amount progressPollWait takes off a backed-off wait. It returns a
 	// value in [0, n). Tests set it to pin the schedule.
@@ -1895,6 +1901,9 @@ func (c *LocalClient) PlanDiff(ctx context.Context, req *ternv1.PlanRequest) (*t
 		// caller refuses to discard what it cannot see.
 		ExistingCopies:         c.protoExistingCopies(result, c.runningCopiesForPlan(ctx, result, req.Environment, localPlanTarget(req, c.config.Database))),
 		ExistingCopiesReported: result.ExistingCopiesChecked,
+		// The caller reports a rollout's entry as naming no table only when
+		// every member's diff says so, so each member reports its own.
+		UnmatchedDropTables: result.UnmatchedDropTables,
 	}, nil
 }
 

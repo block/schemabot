@@ -2,7 +2,6 @@ package commands
 
 import (
 	"cmp"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -117,7 +116,7 @@ func (cmd *PlanCmd) Run(g *Globals) error {
 		if err := writeJSON(allResults); err != nil {
 			return err
 		}
-		return planRefusalExit(allResults)
+		return reportedInJSONResponse(firstPlanRefusal(allResults))
 	}
 
 	// Disclose ignore_namespaces once per distinct resolution: entries resolve
@@ -153,9 +152,20 @@ func (cmd *PlanCmd) Run(g *Globals) error {
 // already said what the refusal is, so the error is silent: only the exit
 // status is left to report, and stdout stays the plan alone.
 func planRefusalExit(results map[string]*apitypes.PlanResponse) error {
+	if err := firstPlanRefusal(results); err != nil {
+		return fmt.Errorf("%w: %w", err, ErrSilent)
+	}
+	return nil
+}
+
+// firstPlanRefusal names the first environment, in name order, whose plan apply
+// refuses whatever its flags, and nil when there is none. A --json plan
+// returns it as already reported in the response, so main still writes its
+// sentence on stderr for the person at the terminal.
+func firstPlanRefusal(results map[string]*apitypes.PlanResponse) error {
 	for _, env := range slices.Sorted(maps.Keys(results)) {
 		if refusal := planRefusal(results[env]); refusal != "" {
-			return fmt.Errorf("plan for environment %s %s: %w", env, refusal, ErrSilent)
+			return fmt.Errorf("plan for environment %s %s", env, refusal)
 		}
 	}
 	return nil
@@ -323,6 +333,13 @@ func withUnmatchedDropTablesInEveryPlan(results map[string]*apitypes.PlanRespons
 		}
 		copied := *result
 		copied.UnmatchedDropTables = common
+		// A rollout's section reads its own list, so it is narrowed too, on
+		// a copy that leaves the caller's response untouched.
+		if rollout := result.WholeRollout(); rollout != nil {
+			rolloutCopy := *rollout
+			rolloutCopy.UnmatchedDropTables = common
+			copied.Rollout = &rolloutCopy
+		}
 		narrowed[env] = &copied
 	}
 	return narrowed
@@ -432,22 +449,21 @@ func writeRolloutPlanBody(result *apitypes.PlanResponse, isApply bool) {
 		templates.WriteNoChanges()
 	}
 	templates.WriteExemptTables(result.ExemptTables)
-	// A rollout reports no unmatched drop_tables entries; see
-	// shownUnmatchedDropTables. Nor does it report rollback blockers:
-	// rollback is refused for an environment with more than one target
-	// whatever each member saved, so naming tables as the reason would point
-	// the reader at the wrong cause.
+	templates.WriteUnmatchedDropTables(shownUnmatchedDropTables(result))
+	// A rollout reports no rollback blockers: rollback is refused for an
+	// environment with more than one target whatever each member saved, so
+	// naming tables as the reason would point the reader at the wrong cause.
 }
 
 // shownUnmatchedDropTables is the unmatched drop_tables entries the plan
-// reports. A rollout plan reports none, as the PR comment does: the entries
-// describe the primary target alone, while every other member is planned with
-// the same list and drops a table it still has, so a line saying the entry
-// drops nothing could sit beside that member's DROP and tell the reader to
-// remove the entry the drop depends on.
+// reports. A rollout plan reports the entries no member matched, as the PR
+// comment does: the top-level list describes the primary target alone, while
+// every other member is planned with the same list and can drop a table it
+// still has, so a line saying the entry drops nothing could sit beside that
+// member's DROP and tell the reader to remove the entry the drop depends on.
 func shownUnmatchedDropTables(result *apitypes.PlanResponse) []string {
-	if result.WholeRollout() != nil {
-		return nil
+	if rollout := result.WholeRollout(); rollout != nil {
+		return rollout.UnmatchedDropTables
 	}
 	return result.UnmatchedDropTables
 }
@@ -822,8 +838,7 @@ func sortEnvironments(envs []string) {
 func planFingerprint(result *apitypes.PlanResponse) string {
 	// Check for errors first
 	if len(result.Errors) > 0 {
-		data, _ := json.Marshal(result.Errors)
-		return "errors:" + string(data)
+		return fmt.Sprintf("errors:%q", result.Errors)
 	}
 
 	var ddls []string
@@ -883,17 +898,10 @@ func planFingerprint(result *apitypes.PlanResponse) string {
 	sort.Strings(exempt)
 	unmatchedDrops := slices.Sorted(slices.Values(result.UnmatchedDropTables))
 
-	data, _ := json.Marshal(struct {
-		DDLs      []string `json:"ddls"`
-		VSchemas  []string `json:"vschemas"`
-		Finalizes []string `json:"finalizes"`
-		Unsafe    []string `json:"unsafe"`
-		Blocked   []string `json:"blocked"`
-		Lint      []string `json:"lint"`
-		Exempt    []string `json:"exempt"`
-		Unmatched []string `json:"unmatched_drop_tables"`
-	}{ddls, vschemas, finalizes, unsafeFindings, blocked, lint, exempt, unmatchedDrops})
-	return string(data)
+	// %q quotes every element, so no value can run into the next one and two
+	// different plans can never format to the same string.
+	return fmt.Sprintf("ddls=%q vschemas=%q finalizes=%q unsafe=%q blocked=%q lint=%q exempt=%q unmatched_drop_tables=%q",
+		ddls, vschemas, finalizes, unsafeFindings, blocked, lint, exempt, unmatchedDrops)
 }
 
 // renderedNamespace is the namespace a plan's output lists a change under: a

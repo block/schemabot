@@ -21,9 +21,9 @@ import (
 // A schema whose files declare foreign keys plans: an added foreign key, on
 // an existing column or one the same plan adds, is planned to run, and so is a
 // new table that declares one. A live foreign key the file leaves out is
-// planned to run as an unsafe drop. A live foreign key into another namespace
-// is blocked instead, since a schema file cannot declare it and every plan
-// would drop it whatever the file says; the reason names the key.
+// planned as a drop that runs and needs --allow-unsafe. A live foreign key
+// into another namespace cannot be declared, so its drop is shown for review
+// and blocked, and the reason says why.
 func TestEnginePlanForeignKeys(t *testing.T) {
 	dsn, db := testutil.StartPostgres(t, "plan_foreign_keys_test")
 	_, err := db.ExecContext(t.Context(), `
@@ -77,7 +77,9 @@ func TestEnginePlanForeignKeys(t *testing.T) {
 	assert.Equal(t, []string{
 		"ALTER TABLE public.payments DROP CONSTRAINT payments_order_id_fkey",
 	}, executableDDL(t, result, "payments"), "the undeclared live foreign key is planned to run as a drop")
-	dropFK := byDDL["ALTER TABLE public.payments DROP CONSTRAINT payments_order_id_fkey"]
+	dropFK, ok := byDDL["ALTER TABLE public.payments DROP CONSTRAINT payments_order_id_fkey"]
+	require.True(t, ok, "the undeclared live foreign key is planned as a drop")
+	assert.Empty(t, dropFK.ExecutionMode, dropFK.ModeReason)
 	assert.True(t, dropFK.IsUnsafe, "a foreign-key drop needs --allow-unsafe")
 	assert.Equal(t, `statement drops foreign key "payments_order_id_fkey" from table "payments": rows written after the drop are not checked against FOREIGN KEY (order_id) REFERENCES orders(id), so they can point at rows that do not exist`, dropFK.UnsafeReason)
 	assert.Contains(t, dropFK.Metadata, reviewedDropMetadataKey, "the plan records the key it reviewed, so the apply can check it")
@@ -85,7 +87,7 @@ func TestEnginePlanForeignKeys(t *testing.T) {
 	dropCrossNamespaceFK, ok := byDDL["ALTER TABLE public.invoices DROP CONSTRAINT invoices_account_id_fkey"]
 	require.True(t, ok, "the undeclared foreign key into another namespace is planned as a drop")
 	assert.Equal(t, engine.ExecutionModeBlocked, dropCrossNamespaceFK.ExecutionMode)
-	assert.Equal(t, `statement for table "invoices" drops foreign key "invoices_account_id_fkey" into another namespace, which a schema file cannot declare, so SchemaBot does not apply the drop; remove the key outside SchemaBot through a separately reviewed process, then re-plan`, dropCrossNamespaceFK.ModeReason)
+	assert.Equal(t, `statement for table "invoices" drops foreign key "invoices_account_id_fkey", which a schema file cannot declare because it references another namespace or references its own table through a standalone unique index, so SchemaBot does not drop it; the plan stays blocked until the key is removed outside SchemaBot through a separately reviewed process`, dropCrossNamespaceFK.ModeReason)
 
 	assert.Equal(t, []string{
 		"CREATE TABLE public.shipments (id bigint PRIMARY KEY, order_id bigint NOT NULL REFERENCES public.orders (id))",
@@ -509,7 +511,7 @@ func TestEngineRollbackKeepsForeignKeys(t *testing.T) {
 
 // An owner adds a foreign key and the apply runs it, and then the change is
 // reverted, the way a revert of the pull request does: rolling back plans the
-// key's drop as an unsafe change, and the apply drops it. A row the key
+// key's drop as an unsafe step, and the apply drops it. A row the key
 // rejected now lands, and a fresh plan of the originals is empty.
 func TestEngineRollbackOfAnAddedForeignKeyDropsIt(t *testing.T) {
 	const database = "rollback_added_foreign_key_test"
@@ -539,11 +541,18 @@ func TestEngineRollbackOfAnAddedForeignKeyDropsIt(t *testing.T) {
 	assert.Equal(t, []string{"ALTER TABLE public.orders DROP CONSTRAINT orders_user_id_fkey"}, executableDDL(t, rollback, "orders"))
 	require.Len(t, rollback.Changes, 1)
 	require.Len(t, rollback.Changes[0].TableChanges, 1)
-	assert.True(t, rollback.Changes[0].TableChanges[0].IsUnsafe)
+	drop := rollback.Changes[0].TableChanges[0]
+	assert.Equal(t, "ALTER TABLE public.orders DROP CONSTRAINT orders_user_id_fkey", drop.DDL)
+	assert.Empty(t, drop.ExecutionMode, drop.ModeReason)
+	assert.True(t, drop.IsUnsafe)
 
 	outcomes = applyPlannedSteps(t, eng, dsn, rollback)
 	require.Len(t, outcomes, 1)
 	assert.Equal(t, engine.StateCompleted, outcomes[0].State, outcomes[0].ErrorMessage)
+	var keys int
+	require.NoError(t, db.QueryRowContext(t.Context(),
+		`SELECT count(*) FROM pg_constraint WHERE conname = 'orders_user_id_fkey'`).Scan(&keys))
+	assert.Zero(t, keys, "the apply dropped the key")
 	_, err = db.ExecContext(t.Context(), `INSERT INTO public.orders VALUES (11, 2)`)
 	require.NoError(t, err, "the dropped key no longer rejects the row")
 
@@ -591,17 +600,19 @@ func TestEngineApplyChangedForeignKey(t *testing.T) {
 	assert.True(t, replan.NoChanges, "the changed key matches the file, got %+v", replan.Changes)
 }
 
-// A plan drops a live foreign key the file left out. Before the apply runs,
-// another session replaces the key with a different one under the same name.
-// The apply reads the key again under the drop's lock, finds it is not the key
-// the plan reviewed, and drops nothing.
+// An owner removes a foreign key from the schema file and reviews the plan
+// that drops it. Before the apply runs, another session replaces the key with
+// a different one under the same name. The apply reads the key again under
+// the table lock, finds it is not the key the plan reviewed, and drops
+// nothing; the failure is not retried, because a retry would meet the same
+// replacement.
 func TestEngineApplyRefusesToDropAReplacedForeignKey(t *testing.T) {
 	const database = "apply_foreign_key_drop_replaced_test"
 	dsn, db := testutil.StartPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY);
 		CREATE TABLE public.accounts (id bigint PRIMARY KEY);
-		CREATE TABLE public.orders (id bigint PRIMARY KEY, user_id bigint NOT NULL REFERENCES public.users (id));
+		CREATE TABLE public.orders (id bigint PRIMARY KEY, user_id bigint NOT NULL CONSTRAINT orders_user_id_fkey REFERENCES public.users (id));
 		INSERT INTO public.users VALUES (1);
 		INSERT INTO public.accounts VALUES (1);
 		INSERT INTO public.orders VALUES (10, 1)`)
@@ -612,7 +623,11 @@ func TestEngineApplyRefusesToDropAReplacedForeignKey(t *testing.T) {
 		"accounts.sql": "CREATE TABLE accounts (id bigint PRIMARY KEY)",
 		"orders.sql":   "CREATE TABLE orders (id bigint PRIMARY KEY, user_id bigint NOT NULL)",
 	})
-	assert.Equal(t, []string{"ALTER TABLE public.orders DROP CONSTRAINT orders_user_id_fkey"}, executableDDL(t, planned, "orders"))
+	require.Len(t, planned.Changes, 1)
+	require.Len(t, planned.Changes[0].TableChanges, 1)
+	drop := planned.Changes[0].TableChanges[0]
+	require.Equal(t, "ALTER TABLE public.orders DROP CONSTRAINT orders_user_id_fkey", drop.DDL)
+	require.True(t, drop.IsUnsafe)
 
 	_, err = db.ExecContext(t.Context(), `
 		ALTER TABLE public.orders DROP CONSTRAINT orders_user_id_fkey;
@@ -622,11 +637,88 @@ func TestEngineApplyRefusesToDropAReplacedForeignKey(t *testing.T) {
 	outcomes := applyPlannedSteps(t, eng, dsn, planned)
 	require.Len(t, outcomes, 1)
 	assert.Equal(t, engine.StateFailed, outcomes[0].State)
-	assert.Equal(t, `the object the planned drop on "orders" removes changed after planning; re-plan against the current schema`, outcomes[0].ErrorMessage)
-	var references string
+	assert.False(t, outcomes[0].Retryable, "a retry would meet the same replacement key")
+	assert.Contains(t, outcomes[0].ErrorMessage, `the object the planned drop on "orders" removes changed after planning; re-plan against the current schema`)
+	var referenced string
 	require.NoError(t, db.QueryRowContext(t.Context(),
-		`SELECT confrelid::regclass::text FROM pg_constraint WHERE conname = 'orders_user_id_fkey'`).Scan(&references))
-	assert.Equal(t, "accounts", references, "the replacement key stays")
+		`SELECT confrelid::regclass::text FROM pg_constraint WHERE conname = 'orders_user_id_fkey'`).Scan(&referenced))
+	assert.Equal(t, "accounts", referenced, "the replacement key is left in place")
+}
+
+// An owner renames a foreign key in the schema file. The plan adds the key
+// under its new name, validates it, and only then drops the old key, so the
+// table's rows stay checked throughout. Every step runs, and a fresh plan is
+// empty.
+func TestEngineApplyForeignKeyMovedToANewName(t *testing.T) {
+	const database = "apply_foreign_key_moved_test"
+	dsn, db := testutil.StartPostgres(t, database)
+	_, err := db.ExecContext(t.Context(), `
+		CREATE TABLE public.users (id bigint PRIMARY KEY);
+		CREATE TABLE public.orders (id bigint PRIMARY KEY, user_id bigint NOT NULL CONSTRAINT orders_user_id_fkey REFERENCES public.users (id));
+		INSERT INTO public.users VALUES (1);
+		INSERT INTO public.orders VALUES (10, 1)`)
+	require.NoError(t, err)
+	eng := New()
+	files := map[string]string{
+		"users.sql":  "CREATE TABLE users (id bigint PRIMARY KEY)",
+		"orders.sql": "CREATE TABLE orders (id bigint PRIMARY KEY, user_id bigint NOT NULL CONSTRAINT orders_user_fk REFERENCES users (id))",
+	}
+
+	plan := planForeignKeyFiles(t, eng, database, dsn, files)
+	assert.Equal(t, []string{
+		"ALTER TABLE public.orders ADD CONSTRAINT orders_user_fk FOREIGN KEY (user_id) REFERENCES public.users (id) NOT VALID",
+		`ALTER TABLE "public"."orders" VALIDATE CONSTRAINT "orders_user_fk"`,
+		"ALTER TABLE public.orders DROP CONSTRAINT orders_user_id_fkey",
+	}, executableDDL(t, plan, "orders"), "the old key is dropped only after the new one is validated")
+	var drop *engine.TableChange
+	for _, sc := range plan.Changes {
+		for i := range sc.TableChanges {
+			if sc.TableChanges[i].DDL == "ALTER TABLE public.orders DROP CONSTRAINT orders_user_id_fkey" {
+				drop = &sc.TableChanges[i]
+			}
+		}
+	}
+	require.NotNil(t, drop, "the old key's drop is in the plan, got %+v", plan.Changes)
+	assert.True(t, drop.IsUnsafe, "dropping the old key needs the operator's consent")
+	outcomes := applyPlannedSteps(t, eng, dsn, plan)
+	require.Len(t, outcomes, 3)
+	for _, progress := range outcomes {
+		assert.Equal(t, engine.StateCompleted, progress.State, progress.ErrorMessage)
+	}
+
+	assert.True(t, foreignKeyValidated(t, db, "orders_user_fk"))
+	converged := planForeignKeyFiles(t, eng, database, dsn, files)
+	assert.True(t, converged.NoChanges, "the apply converged, got %+v", converged.Changes)
+}
+
+// A partitioned table cannot replace a foreign key changed under the same
+// name in one statement, so the planner would drop the old key before the
+// new one is added and refuses the drop. The plan shows the drop for review,
+// blocks it, and the reason says to declare the changed key under a new name.
+func TestEnginePlanForeignKeyChangedUnderTheSameNameOnAPartitionedTable(t *testing.T) {
+	const database = "plan_partitioned_foreign_key_changed_test"
+	dsn, db := testutil.StartPostgres(t, database)
+	_, err := db.ExecContext(t.Context(), `
+		CREATE TABLE public.users (id bigint PRIMARY KEY);
+		CREATE TABLE public.orders (id bigint NOT NULL, user_id bigint NOT NULL CONSTRAINT orders_user_id_fkey REFERENCES public.users (id)) PARTITION BY RANGE (id);
+		CREATE TABLE public.orders_p0 PARTITION OF public.orders FOR VALUES FROM (0) TO (1000)`)
+	require.NoError(t, err)
+
+	plan := planForeignKeyFiles(t, New(), database, dsn, map[string]string{
+		"users.sql":  "CREATE TABLE users (id bigint PRIMARY KEY)",
+		"orders.sql": "CREATE TABLE orders (id bigint NOT NULL, user_id bigint NOT NULL CONSTRAINT orders_user_id_fkey REFERENCES users (id) ON DELETE CASCADE) PARTITION BY RANGE (id)",
+	})
+	var drop *engine.TableChange
+	for _, sc := range plan.Changes {
+		for i := range sc.TableChanges {
+			if sc.TableChanges[i].DDL == "ALTER TABLE public.orders DROP CONSTRAINT orders_user_id_fkey" {
+				drop = &sc.TableChanges[i]
+			}
+		}
+	}
+	require.NotNil(t, drop, "the old key's drop is shown for review, got %+v", plan.Changes)
+	assert.Equal(t, engine.ExecutionModeBlocked, drop.ExecutionMode)
+	assert.Equal(t, `statement for table "orders" drops foreign key "orders_user_id_fkey" before the plan adds its changed definition under the same name, so writes in between would be checked against no foreign key; SchemaBot does not apply it, so declare the changed key under a new name and re-plan, and the new key is added and validated before the old one is dropped`, drop.ModeReason)
 }
 
 // A schema file cannot declare a foreign key into another namespace, so the

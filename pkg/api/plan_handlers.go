@@ -206,19 +206,19 @@ func (s *Service) handlePullSchema(w http.ResponseWriter, r *http.Request) {
 	req.App = storage.CanonicalKey(strings.TrimSpace(req.App))
 
 	if req.App != "" && req.Database != "" {
-		s.writeError(w, http.StatusBadRequest, "database and app both select the database; set exactly one")
+		s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeInvalidRequest, "database and app both select the database; set exactly one")
 		return
 	}
 	if req.Database == "" && req.App == "" {
-		s.writeError(w, http.StatusBadRequest, "database or app is required")
+		s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeInvalidRequest, "database or app is required")
 		return
 	}
 	if req.Environment == "" {
-		s.writeError(w, http.StatusBadRequest, "environment is required")
+		s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeInvalidRequest, "environment is required")
 		return
 	}
 	if _, err := pullCatalogDetail(req.CatalogDetail); err != nil {
-		s.writeError(w, http.StatusBadRequest, err.Error())
+		s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeInvalidRequest, err.Error())
 		return
 	}
 
@@ -243,7 +243,7 @@ func (s *Service) handlePullSchema(w http.ResponseWriter, r *http.Request) {
 		database, err := s.config.withDatabaseSnapshot().DatabaseForApp(req.App)
 		if err != nil {
 			s.logger.Warn("pull schema rejected for unresolvable app", "app", req.App, "environment", req.Environment, "error", err)
-			s.writeError(w, http.StatusBadRequest, err.Error())
+			s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeInvalidRequest, err.Error())
 			return
 		}
 		req.Database = database
@@ -260,17 +260,17 @@ func (s *Service) handlePullSchema(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if typeMismatchErr, ok := errors.AsType[*databaseTypeMismatchError](err); ok {
 			s.logger.Warn("pull schema rejected for mismatched database type", "database", req.Database, "environment", req.Environment, "request_type", typeMismatchErr.RequestType, "config_type", typeMismatchErr.ConfigType)
-			s.writeError(w, http.StatusBadRequest, err.Error())
+			s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeInvalidRequest, err.Error())
 			return
 		}
 		if requestedRouteNotConfigured(err) {
 			s.logger.Warn("pull schema rejected for unconfigured database route", "database", req.Database, "environment", req.Environment, "error", err)
-			s.writeError(w, http.StatusBadRequest, err.Error())
+			s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeInvalidRequest, err.Error())
 			return
 		}
 		if unselectedErr, ok := errors.AsType[*UnselectedPullNamespaceError](err); ok {
 			s.logger.Warn("pull schema rejected for namespaces no targets entry selects", "database", req.Database, "environment", req.Environment, "namespaces", unselectedErr.Namespaces, "selectable_namespaces", unselectedErr.Selectable)
-			s.writeError(w, http.StatusBadRequest, err.Error())
+			s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeInvalidRequest, err.Error())
 			return
 		}
 		if unsupportedErr, ok := errors.AsType[*unsupportedPullSchemaError](err); ok {
@@ -280,12 +280,12 @@ func (s *Service) handlePullSchema(w http.ResponseWriter, r *http.Request) {
 		}
 		if lintDialectErr, ok := errors.AsType[*unsupportedLintDialectError](err); ok {
 			s.logger.Warn("pull schema lint rejected for unsupported dialect", "database", req.Database, "environment", req.Environment, "type", lintDialectErr.DatabaseType)
-			s.writeError(w, http.StatusBadRequest, err.Error())
+			s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeInvalidRequest, err.Error())
 			return
 		}
 		if unlintableErr, ok := errors.AsType[*unlintablePulledTableError](err); ok {
 			s.logger.Warn("pull schema lint rejected unlintable pulled table", "database", req.Database, "environment", req.Environment, "namespace", unlintableErr.Namespace, "table", unlintableErr.Table, "detail", unlintableErr.Detail)
-			s.writeError(w, http.StatusBadRequest, err.Error())
+			s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeInvalidRequest, err.Error())
 			return
 		}
 		if unavailableErr, ok := errors.AsType[*RemoteDeploymentUnavailableError](err); ok {
@@ -1696,7 +1696,11 @@ func (s *Service) handleApply(w http.ResponseWriter, r *http.Request) {
 			s.writeErrorCode(w, http.StatusInternalServerError, apitypes.ErrCodeStorageError, applyStorageFailedMessage(req.PlanID))
 			return
 		}
-		s.logger.Error("apply failed", "plan_id", req.PlanID, "environment", req.Environment, "error", err)
+		attrs := []any{"plan_id", req.PlanID}
+		if planErr, ok := errors.AsType[*applyPlanError](err); ok {
+			attrs = planErr.LogAttrs()
+		}
+		s.logger.Error("apply failed", append(attrs, "environment", req.Environment, "error", err)...)
 		s.writeError(w, http.StatusInternalServerError, applyFailureMessage(req.PlanID, err))
 		return
 	}
@@ -1907,13 +1911,15 @@ func authoredPlanFailureText(err error) (string, bool) {
 // schema as written, and only that text, without any wrap an outer caller
 // added:
 //   - the engine declining the declared schema, which describes the change to
-//     make to the schema files, from a local engine (its own text) or a remote
+//     make to the schema files or to the target, from a local engine (its own
+//     text, without the cause of a refusal SchemaBot worded itself) or a remote
 //     data plane that answered FailedPrecondition (the status message, without
 //     the "rpc error" framing);
 //   - a schema file the drop check could not parse.
 func schemaRefusalText(err error) (string, bool) {
 	if refusal, ok := errors.AsType[*engine.PlanRefusedError](err); ok {
-		return refusal.Error(), true
+		text, _ := refusal.AuthoredText()
+		return text, true
 	}
 	if grpcstatus.Code(err) == grpccodes.FailedPrecondition {
 		// Convert(err).Message() would carry the whole wrap chain for a wrapped
@@ -2147,9 +2153,44 @@ func (s *Service) ExecuteApply(ctx context.Context, req ApplyRequest) (*apitypes
 		return nil, 0, err
 	}
 	if err := s.authorizeStoredPlanSource(ctx, span, plan, req); err != nil {
-		return nil, 0, err
+		return nil, 0, &applyPlanError{Plan: plan, Err: err}
 	}
-	return s.queueValidatedApply(ctx, span, plan, req)
+	resp, storedApplyID, err := s.queueValidatedApply(ctx, span, plan, req)
+	if err != nil {
+		return nil, 0, &applyPlanError{Plan: plan, Err: err}
+	}
+	return resp, storedApplyID, nil
+}
+
+// applyPlanError carries the stored plan an apply failed for once the plan
+// loaded, so a caller's failure log can name the database and deployment
+// without reading the plan again. It reads and matches exactly as its cause
+// does, so every refusal keeps its own text and handling.
+type applyPlanError struct {
+	Plan *storage.Plan
+	Err  error
+}
+
+func (e *applyPlanError) Error() string { return e.Err.Error() }
+
+func (e *applyPlanError) Unwrap() error { return e.Err }
+
+// LogAttrs returns the plan's identity, routing, and PR provenance. Append
+// call-specific attributes after it.
+func (e *applyPlanError) LogAttrs() []any {
+	attrs := []any{
+		"plan_id", e.Plan.PlanIdentifier,
+		"database", e.Plan.Database,
+		"database_type", e.Plan.DatabaseType,
+		"deployment", e.Plan.Deployment,
+	}
+	if e.Plan.Repository != "" {
+		attrs = append(attrs, "repo", e.Plan.Repository)
+	}
+	if e.Plan.PullRequest > 0 {
+		attrs = append(attrs, "pr", e.Plan.PullRequest)
+	}
+	return attrs
 }
 
 // EnqueueAuthorizedApply queues an apply for a stored plan without evaluating
@@ -2412,10 +2453,14 @@ func (s *Service) queueValidatedApply(ctx context.Context, span trace.Span, plan
 	metrics.AdjustActiveApplies(ctx, 1, plan.Database, plan.Deployment, req.Environment)
 	s.wakeOperator(applyIdentifier, plan.Database, req.Environment)
 
-	return &apitypes.ApplyResponse{
+	resp := &apitypes.ApplyResponse{
 		Accepted: true,
 		ApplyID:  applyIdentifier,
-	}, storedApplyID, nil
+	}
+	if req.freezeOverride != nil {
+		resp.FreezeOverride = req.freezeOverride.Identifier
+	}
+	return resp, storedApplyID, nil
 }
 
 // isPinnedRollback reports whether req is the webhook's pinned PR rollback of
@@ -4189,8 +4234,14 @@ func PlanRefusalProblems(err error) ([]engine.PlanProblem, int) {
 
 // planRefusalReason is a refusal's own text, without the gRPC status prefix a
 // remote data plane's answer carries. It reads the status itself, since
-// grpcstatus.FromError puts the whole wrapped text back into the message.
+// grpcstatus.FromError puts the whole wrapped text back into the message. A
+// local refusal gives its authored text, so a refusal whose cause quotes code
+// on the target keeps that cause in the server log.
 func planRefusalReason(err error) string {
+	if refusal, ok := errors.AsType[*engine.PlanRefusedError](err); ok {
+		text, _ := refusal.AuthoredText()
+		return text
+	}
 	var remote interface{ GRPCStatus() *grpcstatus.Status }
 	if errors.As(err, &remote) {
 		if st := remote.GRPCStatus(); st != nil {

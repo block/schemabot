@@ -340,13 +340,13 @@ rerunning `onboard` does not fix the refusal, because the command pulls the live
 schema again.
 
 To build the schema root manually, retrieve the original definitions with
-`pull -o json`, using the same database, environment, profile or endpoint,
+`pull --json`, using the same database, environment, profile or endpoint,
 type override, and concrete namespace selection as the failed onboarding.
 Omit `--table`: recovery needs the complete managed schema, including namespace
 artifacts. For example, a one-table MySQL database returns:
 
 ```console
-$ schemabot pull -d shop -e staging -o json
+$ schemabot pull -d shop -e staging --json
 {
   "database": "shop",
   "type": "mysql",
@@ -675,7 +675,7 @@ comment say which freeze stopped an apply, and once that freeze has ended, that
 a plain start resumes it. A stopped apply resumes with
 `schemabot start` once the freeze ends, or with an approved
 override. Times are RFC3339 and print in UTC. `freeze list` shows the freezes in effect, the scheduled ones,
-and the recent ones.
+and the ones that recently ended, each once.
 
 On a server whose `freeze.override_policy` is `approval`, a second person
 approves a request to let one change through a freeze. Read it with
@@ -1055,7 +1055,7 @@ combined with `--json`.
 
 The first read is not retried: if it fails, the command fails at once. After
 that, following stops with a non-zero exit when the server gives an answer a
-retry cannot change, such as `apply not found` or a refused token. A server it
+retry cannot change, such as an apply ID the server never stored, or a refused token. A server it
 cannot reach is retried with backoff, the same way the watchers retry, and
 following stops with a non-zero exit once polls have kept failing for a few
 minutes in a row. Run the same `logs` command again to keep following: it
@@ -1063,9 +1063,14 @@ prints the newest entries again and does not resume from the last line shown.
 Ctrl-C ends following normally. Without `-f`, Ctrl-C abandons the read and
 exits 130, as other commands do when interrupted before their output.
 
-With `--deployment`, a source whose logs could not be read is reported as a
-warning while the other sources keep printing. That warning does not end
-following, even when every poll fails the same way.
+With `--deployment`, a source whose logs could not be read is reported once as
+a warning while the other sources keep printing. A poll in which no source can
+be read counts as a failed poll. If every source is refused for a reason a
+retry cannot change, such as a data plane that has no log for the apply or
+needs an upgrade, following stops at once with a non-zero exit and the error
+names the reason. If any source failed in a way that can clear, the poll is
+retried with backoff like a server it cannot reach, and following stops after
+the same run of failed polls.
 
 In local mode, omit `--deployment`: the stored log includes engine activity.
 In gRPC mode, add it with a deployment name from the apply's progress to read
@@ -1575,8 +1580,7 @@ Prefer structured output when another program consumes the result:
 
 | Commands | JSON option |
 |---|---|
-| `databases`, `status`, `list-plans`, `logs`, `plan`, `init`, `checks show` | `--json` |
-| `pull` | `-o json` |
+| `databases`, `status`, `progress`, `list-plans`, `logs`, `locks`, `plan`, `pull`, `init`, `settings`, `freeze list`, `freeze show`, `freeze override`, `checks show` | `--json` |
 
 For example:
 
@@ -1595,10 +1599,32 @@ $ schemabot databases --json
 }
 ```
 
+A `--json` command that fails exits non-zero and writes the error to stdout
+as JSON, in place of the text error on stderr. That includes a failure to
+resolve the server or its token before the command runs. A command whose
+response already carries the failure, such as a refused `storage apply`, a
+`checks backfill` that needs attention, or a `plan` that apply would refuse,
+writes only that response on stdout, and still writes the reason on stderr for
+the person at the terminal. Flags the CLI cannot parse are still reported as
+text on stderr. `code` is the API's
+error code when there is one, and is left out otherwise:
+
+```console
+$ schemabot status apply-0000000000000000 --json
+{
+  "error": {
+    "code": "not_found",
+    "message": "no schema change found for apply \"apply-0000000000000000\" on this server; check the ID against the applies schemabot status lists"
+  }
+}
+$ echo $?
+1
+```
+
 `apply -o json` controls its progress stream; it is not a single JSON response
 for the entire command, which also prints the plan and other messages.
-For fully structured writes, use the API. `progress` has no JSON output flag;
-use `status --json` for a structured snapshot.
+For fully structured writes, use the API. `progress --json` prints one
+snapshot of the change and never opens the interactive watcher.
 
 `plan` exits non-zero when any environment's plan is one `apply` refuses
 whatever its flags: the plan reports errors, a rollout member needs attention,

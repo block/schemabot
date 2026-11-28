@@ -3,6 +3,7 @@
 package commands
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -233,4 +234,19 @@ func TestLoadCLIConfig_RejectsInvalidIgnoreTablePattern(t *testing.T) {
 	require.Error(t, err)
 	assert.Nil(t, cfg)
 	assert.Contains(t, err.Error(), `schemabot.yaml: ignore_tables entry "/^relay_(\d+_feed$/" is not a valid regular expression`)
+}
+
+// An error a --json command already wrote inside its response reads as
+// silent, so main adds no second JSON document, yet it tells main to write
+// its sentence on stderr and keeps the exit status of the error it wraps.
+func TestReportedInJSONResponse(t *testing.T) {
+	require.NoError(t, reportedInJSONResponse(nil))
+
+	err := reportedInJSONResponse(&ExitCodeError{Code: 3, Err: errors.New("refusing to converge storage schema")})
+	require.ErrorIs(t, err, ErrSilent)
+	assert.Equal(t, "refusing to converge storage schema", err.Error())
+	var inResponse interface{ InJSONResponse() bool }
+	require.ErrorAs(t, err, &inResponse)
+	assert.True(t, inResponse.InJSONResponse())
+	assert.Equal(t, 3, ExitCodeFor(err))
 }

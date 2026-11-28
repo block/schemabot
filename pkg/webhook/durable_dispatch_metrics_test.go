@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/api"
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/metrics"
 	"github.com/block/schemabot/pkg/storage"
@@ -132,6 +133,71 @@ func TestDurableWebhookDispatchMetricsFirstClaimCompleted(t *testing.T) {
 	assertStringAttr(t, durationPoints[0].Attributes, "outcome", "completed")
 }
 
+// A queued delivery whose repository this deployment does not manage, such as
+// a closed pull request (queued before the allowlist check) or a row whose
+// repository left the config while it waited, still records its dispatch
+// statuses and its inbox lag, but without a repository attribute, whether the
+// dispatch completes, is retried, or fails for good: the repository's name is
+// unbounded and belongs in the driver's log lines.
+func TestDurableWebhookDispatchMetricsOmitUnmanagedRepository(t *testing.T) {
+	cases := []struct {
+		name         string
+		process      func(context.Context, *storage.WebhookEvent) (bool, error)
+		wantStatuses []string
+	}{
+		{
+			name:         "completed",
+			wantStatuses: []string{"durable_dispatch_started", "durable_dispatch_completed"},
+		},
+		{
+			name: "retrying",
+			process: func(context.Context, *storage.WebhookEvent) (bool, error) {
+				return true, errors.New("transient failure")
+			},
+			wantStatuses: []string{"durable_dispatch_started", "durable_dispatch_retrying"},
+		},
+		{
+			name: "failed permanently",
+			process: func(context.Context, *storage.WebhookEvent) (bool, error) {
+				return false, errors.New("deterministic rejection")
+			},
+			wantStatuses: []string{"durable_dispatch_started", "durable_dispatch_failed_permanent"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := newDispatchMetricsReader(t)
+			store := newScriptedWebhookEventStore(&storage.WebhookEvent{
+				Provider:   storage.WebhookProviderGitHub,
+				DeliveryID: "delivery-metrics-unmanaged",
+				Event:      "issue_comment",
+				Repository: "octocat/hello-world",
+				Payload:    []byte(`{}`),
+				ReceivedAt: time.Now(),
+			})
+			config := &api.ServerConfig{Repos: map[string]api.RepoConfig{"org/allowed-repo": {}}}
+			h := newDurableDriverHandler(t, store, config, nil)
+			h.durableWebhookProcessOverride = tc.process
+
+			h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+			points := collectCounterPoints(t, reader, "schemabot.webhook.events_total")
+			statuses := make([]string, 0, len(points))
+			for _, point := range points {
+				status, _ := point.Attributes.Value("status")
+				statuses = append(statuses, status.AsString())
+				repository, hasRepository := point.Attributes.Value("repository")
+				assert.False(t, hasRepository, "status %s must not carry the unmanaged repository, got %q", status.AsString(), repository.AsString())
+			}
+			assert.ElementsMatch(t, tc.wantStatuses, statuses)
+			lagPoints := collectDispatchHistogramPoints(t, reader, "schemabot.webhook.inbox_dispatch_lag_seconds")
+			require.Len(t, lagPoints, 1)
+			repository, hasRepository := lagPoints[0].Attributes.Value("repository")
+			assert.False(t, hasRepository, "the inbox lag must not carry the unmanaged repository, got %q", repository.AsString())
+		})
+	}
+}
+
 // A delivery that spent time deferred by a not-before time measures dispatch
 // lag from when it became dispatchable, not from receipt: the grace period is
 // by design, and counting it as lag would saturate the histogram's upper
@@ -221,6 +287,50 @@ func TestDurableWebhookDispatchMetricsFailedPermanentOutcome(t *testing.T) {
 	durationPoints := collectDispatchHistogramPoints(t, reader, "schemabot.webhook.dispatch_duration_seconds")
 	require.Len(t, durationPoints, 1)
 	assertStringAttr(t, durationPoints[0].Attributes, "outcome", "failed_permanent")
+}
+
+// An auto-plan delivery whose head the PR had already moved past planned
+// nothing, so the driver marks it superseded: it is neither completed, which
+// would count it as coverage for that head, nor failed or dead-lettered. When
+// recording that fails, the outcome names why, as it does for a completion.
+func TestDurableWebhookDispatchMetricsHeadMovedOutcome(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		markErr      error
+		wantRecorded bool
+		wantOutcome  string
+	}{
+		{name: "superseded", wantRecorded: true, wantOutcome: "superseded"},
+		// Another driver owns the delivery, so this one records nothing.
+		{name: "lease lost", markErr: storage.ErrWebhookEventLeaseLost, wantOutcome: "lease_lost"},
+		// The row stays processing until its lease expires and another
+		// driver finds the head moved again.
+		{name: "storage failure", markErr: errors.New("storage unavailable"), wantOutcome: "finish_error"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			reader := newDispatchMetricsReader(t)
+			store := newScriptedWebhookEventStore(durablePullRequestEvent(t))
+			store.markSupersededErr = tt.markErr
+			h := newDurableDriverHandler(t, store, nil, nil)
+			h.durableWebhookProcessOverride = func(context.Context, *storage.WebhookEvent) (bool, error) {
+				return false, fmt.Errorf("durable delivery for an old head: %w", errAutoPlanHeadMoved)
+			}
+
+			h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+			if tt.wantRecorded {
+				require.Len(t, store.superseded, 1)
+			} else {
+				assert.Empty(t, store.superseded)
+			}
+			assert.Empty(t, store.completed, "a delivery that planned nothing must not be completed")
+			assert.Empty(t, store.failed, "a moved head is not retried")
+			assert.Empty(t, store.failedPermanent, "a moved head is not dead-lettered")
+			durationPoints := collectDispatchHistogramPoints(t, reader, "schemabot.webhook.dispatch_duration_seconds")
+			require.Len(t, durationPoints, 1)
+			assertStringAttr(t, durationPoints[0].Attributes, "outcome", tt.wantOutcome)
+		})
+	}
 }
 
 // A retryable failure on the final budgeted attempt records the failed

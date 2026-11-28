@@ -291,7 +291,11 @@ func (e *Engine) Plan(ctx context.Context, req *engine.PlanRequest) (*engine.Pla
 		return nil, fmt.Errorf("plan PostgreSQL database %q: %w", req.Database, err)
 	}
 	defer closePool()
-	return planSchemas(ctx, pool, req, e.tableSizeLimit, e.tableOwner)
+	result, err := planSchemas(ctx, pool, req, e.tableSizeLimit, e.tableOwner)
+	if err != nil {
+		return nil, databaseCodeRefusal(req.Database, err)
+	}
+	return result, nil
 }
 
 // openTargetPool opens the pg-sprite pool one engine operation runs on.
@@ -382,6 +386,9 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		// table change that names a new label still fails its own plan,
 		// since the table is planned against the live type.
 		var enumChanges []engine.TableChange
+		// shapeRefusals are the tables whose row security the path cannot
+		// manage. Each is fixed in its own file, so the plan lists them all.
+		var shapeRefusals []error
 		for _, filename := range files {
 			file := parsed[filename]
 			// An enum type is not a table: it stays out of desiredTables,
@@ -409,6 +416,12 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 				}
 				if !matched {
 					rlsChanges, err := planRowSecurityOperation(ctx, pool, namespace, rowSecurity, tableOwner)
+					if errors.As(err, new(*rowSecurityShapeError)) {
+						slog.Info("PostgreSQL plan refuses a table's row security shape; planning the other files to list every such table",
+							"database", req.Database, "namespace", namespace, "file", filename, "table", rowSecurity.Table(), "error", err)
+						shapeRefusals = append(shapeRefusals, err)
+						continue
+					}
 					if err != nil {
 						return nil, plannerRefusal(fmt.Errorf("plan PostgreSQL schema in %q/%q: %w", namespace, filename, err))
 					}
@@ -459,6 +472,9 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 				return nil, fmt.Errorf("verify size for table %q in namespace %q: %w", table, namespace, err)
 			}
 			schemaChange.TableChanges = append(schemaChange.TableChanges, changes...)
+		}
+		if len(shapeRefusals) > 0 {
+			return nil, &engine.PlanRefusedError{Err: errors.Join(shapeRefusals...)}
 		}
 		schemaChange.TableChanges = append(enumChanges, schemaChange.TableChanges...)
 		// A table the config withholds that a schema file also declares is a
@@ -1494,7 +1510,7 @@ func executionVerdict(formatVersion int, statement pgplan.Statement, table strin
 	switch statement.Disposition {
 	case router.DispositionUnavailable:
 		if statement.Backend == router.BackendCopyAndSwap {
-			return blocked(copyAndSwapRefusalReason(table))
+			return blocked(copyAndSwapRefusalReason(table, statement.Decisions))
 		}
 		return blocked(fmt.Sprintf("statement for table %q requires an execution path SchemaBot's PostgreSQL support does not provide yet", table))
 	case router.DispositionRewriteRequired:
@@ -1513,26 +1529,30 @@ func executionVerdict(formatVersion int, statement pgplan.Statement, table strin
 		if reason, ok := createShapeRefusalReason(statement.Cause, table); ok {
 			return blocked(reason)
 		}
-		if statement.Cause == "" && statement.Reason == verdict.ReasonDeclarativeForeignKey {
-			return blocked(foreignKeyDropRefusalReason(statement, table))
+		if statement.Cause == "" && refusedForeignKeyDrop(statement) {
+			reason, unknown := foreignKeyDropRefusalReason(statement, table)
+			refusal := blocked(reason)
+			refusal.unrecognized = unknown
+			return refusal
 		}
 		if statement.Kind == schemadiff.ChangeSetGeneratedExpression {
 			return blocked(generatedExpressionRefusalReason(table))
 		}
-		reason, unknownReason, ok := operationRefusalReason(statement.Decisions, table)
+		reason, unknown, ok := operationRefusalReason(statement.Decisions, table)
 		if ok {
 			return blocked(reason)
 		}
 		refused := blocked(fmt.Sprintf("statement for table %q is refused: it cannot be executed safely as written", table))
 		// An absent cause is a refusal from outside the create path and an
 		// absent refused decision leaves nothing to name, so the generic
-		// sentence is the right one; only a cause or a refusal reason the
-		// mapping has no sentence for is vocabulary that moved.
+		// sentence is the right one; only a cause, a refusal reason, or a
+		// dependent fix the mapping has no sentence for is vocabulary that
+		// moved.
 		switch {
 		case statement.Cause != "":
 			refused.unrecognized = &unrecognizedPlannerVocabulary{kind: "create_shape_cause", value: string(statement.Cause)}
-		case unknownReason != "":
-			refused.unrecognized = &unrecognizedPlannerVocabulary{kind: "refusal_reason", value: string(unknownReason)}
+		case unknown != nil:
+			refused.unrecognized = unknown
 		}
 		return refused
 	case router.DispositionExecute:
@@ -1541,7 +1561,7 @@ func executionVerdict(formatVersion int, statement pgplan.Statement, table strin
 		// statement is blocked in SchemaBot's words rather than reported as
 		// vocabulary that moved.
 		if statement.Backend == router.BackendCopyAndSwap {
-			return blocked(copyAndSwapRefusalReason(table))
+			return blocked(copyAndSwapRefusalReason(table, statement.Decisions))
 		}
 		// Execute on anything but the native route with native steps is a
 		// route or backend this build does not run, or a plan with nothing
@@ -1755,23 +1775,48 @@ func quoteAll(names []string) []string {
 	return quoted
 }
 
-// foreignKeyDropRefusalReason renders the planner's refusal to drop a
-// foreign key into another namespace. A schema file cannot declare such a key,
-// so every plan of the table drops it whatever the file says, and the plan
-// stays blocked until the key is removed outside SchemaBot. Every other
-// foreign-key drop runs as a destructive change.
-func foreignKeyDropRefusalReason(statement pgplan.Statement, table string) string {
+// refusedForeignKeyDrop reports a foreign-key drop the planner refuses. Every
+// other foreign-key drop runs as a destructive, checked DROP CONSTRAINT.
+func refusedForeignKeyDrop(statement pgplan.Statement) bool {
+	return statement.Kind == schemadiff.ChangeDropForeignKey && statement.Reason == verdict.ReasonDeclarativeForeignKey
+}
+
+// foreignKeyDropRefusalReason renders the planner's refusal of a foreign-key
+// drop, which the plan shows for review and the engine does not run. The
+// planner names the cause, and each cause has its own way forward. A key a
+// schema file cannot declare is planned as a drop whatever the file says, so
+// it can only be removed outside SchemaBot. A key changed under the same name
+// would be dropped before its new definition is added, leaving writes checked
+// against no key in between, so the remedy declares the change under a new
+// name, which adds and validates the new key before the old one is dropped.
+// A cause this build does not know is returned for the caller to log, with a
+// sentence that is true for every cause.
+func foreignKeyDropRefusalReason(statement pgplan.Statement, table string) (string, *unrecognizedPlannerVocabulary) {
 	key := "a foreign key"
 	if statement.Drops != nil && statement.Drops.Name != "" {
 		key = fmt.Sprintf("foreign key %q", statement.Drops.Name)
 	}
-	return fmt.Sprintf("statement for table %q drops %s into another namespace, which a schema file cannot declare, so SchemaBot does not apply the drop; remove the key outside SchemaBot through a separately reviewed process, then re-plan", table, key)
+	switch statement.RefusalCause {
+	case verdict.CauseUndeclarableForeignKey:
+		return fmt.Sprintf("statement for table %q drops %s, which a schema file cannot declare because it references another namespace or references its own table through a standalone unique index, so SchemaBot does not drop it; the plan stays blocked until the key is removed outside SchemaBot through a separately reviewed process", table, key), nil
+	case verdict.CauseChangedForeignKey:
+		return fmt.Sprintf("statement for table %q drops %s before the plan adds its changed definition under the same name, so writes in between would be checked against no foreign key; SchemaBot does not apply it, so declare the changed key under a new name and re-plan, and the new key is added and validated before the old one is dropped", table, key), nil
+	default:
+		return fmt.Sprintf("statement for table %q drops %s, which SchemaBot does not apply; if the file changes the key, declare the changed key under a new name and re-plan, otherwise the plan stays blocked until the key is removed outside SchemaBot through a separately reviewed process", table, key),
+			&unrecognizedPlannerVocabulary{kind: "refusal_cause", value: string(statement.RefusalCause)}
+	}
 }
 
 // copyAndSwapRefusalReason refuses a statement only a full copy of the table
 // can run. Whether the planning library has that route open or not, SchemaBot
-// does not drive it, so both read the same and name the two ways forward.
-func copyAndSwapRefusalReason(table string) string {
+// does not drive it, so both read the same and name the two ways forward. A
+// stored generated column has no batched alternative, since only PostgreSQL
+// writes its values, so it gets its own sentence.
+func copyAndSwapRefusalReason(table string, decisions []planner.Decision) string {
+	if slices.ContainsFunc(decisions, func(d planner.Decision) bool { return d.Reason == planner.ReasonGeneratedStored }) {
+		return fmt.Sprintf("statement for table %q adds a stored generated column, which computes every row while a lock blocks reads and writes, and SchemaBot's PostgreSQL support does not run that yet; "+
+			"add the column outside SchemaBot through a separately reviewed process, then plan again", table)
+	}
 	return fmt.Sprintf("statement for table %q: the change needs a full copy of the table, which SchemaBot's PostgreSQL support does not run yet; "+
 		"reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot", table)
 }
@@ -1941,9 +1986,11 @@ func sortedKeys[V any](values map[string]V) []string {
 // goroutine of this process with nothing to provision first, and the tracked
 // progress is claimed under the engine mutex before Apply returns. Because
 // progress is tracked per apply, a second apply on the same target cannot
-// displace a running one's entry, so the only ways an entry disappears are
-// Drain and the retirement of an already-terminal entry — neither of which can
-// erase work still in flight. A pending progress report for a task a driver
+// displace a running one's entry: an apply under another key leaves it alone,
+// and an apply under the same key waits for the running one to exit before it
+// claims anything. So the only ways an entry disappears are Drain and the
+// retirement of an already-terminal entry — neither of which can erase work
+// still in flight. A pending progress report for a task a driver
 // believes is in flight is therefore conclusive rather than a phase to wait out.
 func (e *Engine) RegistersWorkSynchronously() bool {
 	return true
