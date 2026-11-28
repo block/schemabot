@@ -166,6 +166,24 @@ func TestUnlockCmdForceLeavesALockTakenAgainSinceItWasChecked(t *testing.T) {
 	}
 }
 
+// A server that predates the pinned forced release refuses a forced release
+// naming a lock id. The forced unlock then releases the lock the way that
+// server releases every forced unlock, whichever lock is held, so upgrading
+// the CLI before the server keeps --force working.
+func TestUnlockCmdForceFallsBackOnAServerWithoutPinnedRelease(t *testing.T) {
+	srv := &lockTestServer{held: anotherOwnersLock(), refuseForcedID: true, releaseStatus: http.StatusOK, releaseBody: map[string]any{}}
+	endpoint := srv.start(t)
+	withoutTerminal(t)
+
+	out, err := runLockCmd(endpoint, (&UnlockCmd{Database: "orders", Type: "mysql", Force: true, AutoApprove: true}).Run)
+	require.NoError(t, err)
+	assert.Contains(t, out, "Force released lock for orders (mysql)\n")
+	require.Len(t, srv.releases, 2)
+	assert.Equal(t, float64(3), srv.releases[0]["id"], "the first release names the lock that was checked")
+	assert.Equal(t, map[string]any{"database": "orders", "database_type": "mysql", "force": true}, srv.releases[1],
+		"the retry releases whichever lock is held, as that server does")
+}
+
 // With -y a forced unlock asks nothing, even with no terminal, so scripts that
 // pass it keep working.
 func TestUnlockCmdForceWithYesAsksNothing(t *testing.T) {

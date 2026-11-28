@@ -963,7 +963,9 @@ func (e *LockInUseError) Error() string {
 // or checked that lock before releasing it, so a lock released and taken
 // again in between is left held and ErrLockReplaced is returned. An id below
 // 1, from a server that does not report lock ids, releases whatever lock is
-// held, as such a server does with every force release.
+// held, as such a server does with every force release. So does a server that
+// reports lock ids but refuses one on a forced release: it has no release
+// pinned to a row, and releases whatever lock is held for every caller.
 func ForceReleaseLock(endpoint, database, dbType string, id int64) error {
 	body := map[string]any{
 		"database":      database,
@@ -974,6 +976,10 @@ func ForceReleaseLock(endpoint, database, dbType string, id int64) error {
 		body["id"] = id
 	}
 	err := doSendBody(endpoint, http.MethodDelete, "/api/locks", body)
+	if id >= 1 && refusesPinnedForceRelease(err) {
+		delete(body, "id")
+		err = doSendBody(endpoint, http.MethodDelete, "/api/locks", body)
+	}
 	if IsNotFound(err) {
 		return ErrLockNotFound
 	}
@@ -981,6 +987,19 @@ func ForceReleaseLock(endpoint, database, dbType string, id int64) error {
 		return &lockRefusalError{sentinel: ErrLockReplaced, response: apiErr}
 	}
 	return err
+}
+
+// pinnedForceRefusal is the refusal a server that predates the pinned forced
+// release answers a forced release naming a lock id with. It carries no error
+// code, so its text is the only way to tell it from any other bad request.
+const pinnedForceRefusal = "id cannot be combined with force"
+
+// refusesPinnedForceRelease reports whether err is a server refusing a forced
+// release because it names a lock id, which that server cannot pin a forced
+// release to.
+func refusesPinnedForceRelease(err error) bool {
+	apiErr, ok := errors.AsType[*APIError](err)
+	return ok && apiErr.Status == http.StatusBadRequest && apiErr.ErrorCode == "" && strings.HasPrefix(apiErr.Message, pinnedForceRefusal)
 }
 
 // GetLock retrieves lock information for a database.
