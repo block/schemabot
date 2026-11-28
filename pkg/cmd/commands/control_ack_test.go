@@ -331,8 +331,9 @@ func TestUnlockAcknowledgesInJSON(t *testing.T) {
 	}
 }
 
-// unlock --json leaves stdout empty and fails when it would release nothing
-// it was allowed to: another owner's lock without --force, or with --force
+// unlock --json writes no acknowledgement and fails, leaving main to write
+// the refusal as the JSON error, when it would release nothing it was allowed
+// to: another owner's lock without --force, or with --force
 // but without --auto-approve, since --json cannot ask.
 func TestUnlockRefusesAnotherOwnersLockInJSON(t *testing.T) {
 	const otherOwner = "acme/store#42"
