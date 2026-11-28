@@ -4672,31 +4672,63 @@ func failedDataFaultDrop(name string, found error) error {
 // the rerun's recovery to remove: the engine sends no more work to a server
 // short of a resource.
 func TestClassifyRefusalNamesAResourceExhaustedIndexBuild(t *testing.T) {
-	diskFull := &pgconn.PgError{Code: "53100"}
+	const remedyRest = `, then re-run; the rerun removes the invalid index once it proves no build holds it`
 	for name, tc := range map[string]struct {
+		build   error
 		cleanup error
 		detail  string
 	}{
-		"own leftover": {
-			cleanup: executor.ErrBuildLeftInvalidIndex,
-			detail: `index "public"."users_email_idx" was not built: the server ran out of a resource or hit a configured limit (53100), and its invalid leftover is still checked on every write; ` +
-				`free the resource or raise the limit, then re-run; the rerun removes the invalid index once it proves no build holds it`,
+		"disk full, own leftover": {
+			build: &pgconn.PgError{Code: "53100", Message: `could not extend file "base/16384/16390": No space left on device`}, cleanup: executor.ErrBuildLeftInvalidIndex,
+			detail: `index "public"."users_email_idx" was not built: the server's disk is full (53100), and its invalid leftover is still checked on every write; ` +
+				`free disk space on the server` + remedyRest,
 		},
-		"leftover not proven its own": {
-			cleanup: executor.ErrAbandonmentUnproven,
-			detail: `index "public"."users_email_idx" was not built: the server ran out of a resource or hit a configured limit (53100), and an invalid index not proven its own holds the name; ` +
-				`free the resource or raise the limit, then re-run; the rerun removes the invalid index once it proves no build holds it`,
+		"disk full, leftover not proven its own": {
+			build: &pgconn.PgError{Code: "53100"}, cleanup: executor.ErrAbandonmentUnproven,
+			detail: `index "public"."users_email_idx" was not built: the server's disk is full (53100), and an invalid index not proven its own holds the name; ` +
+				`free disk space on the server` + remedyRest,
+		},
+		"out of memory": {
+			build: &pgconn.PgError{Code: "53200"}, cleanup: executor.ErrBuildLeftInvalidIndex,
+			detail: `index "public"."users_email_idx" was not built: the server ran out of memory (53200), and its invalid leftover is still checked on every write; ` +
+				`free memory on the server or lower maintenance_work_mem` + remedyRest,
+		},
+		"no connection slot": {
+			build: &pgconn.PgError{Code: "53300"}, cleanup: executor.ErrBuildLeftInvalidIndex,
+			detail: `index "public"."users_email_idx" was not built: the server had no connection slot left (53300), and its invalid leftover is still checked on every write; ` +
+				`free connection slots or raise max_connections` + remedyRest,
+		},
+		"configured limit names the setting": {
+			build: &pgconn.PgError{Code: "53400", Message: "temporary file size exceeds temp_file_limit (8192kB)"}, cleanup: executor.ErrBuildLeftInvalidIndex,
+			detail: `index "public"."users_email_idx" was not built: the server hit a configured limit: temporary file size exceeds temp_file_limit (8192kB) (53400), and its invalid leftover is still checked on every write; ` +
+				`raise that limit` + remedyRest,
+		},
+		"configured limit message is made single-line": {
+			build: &pgconn.PgError{Code: "53400", Message: "limit | one\nline"}, cleanup: executor.ErrBuildLeftInvalidIndex,
+			detail: `index "public"."users_email_idx" was not built: the server hit a configured limit: limit / one line (53400), and its invalid leftover is still checked on every write; ` +
+				`raise that limit` + remedyRest,
+		},
+		"configured limit without a message": {
+			build: &pgconn.PgError{Code: "53400"}, cleanup: executor.ErrBuildLeftInvalidIndex,
+			detail: `index "public"."users_email_idx" was not built: the server hit a configured limit (53400), and its invalid leftover is still checked on every write; ` +
+				`raise the limit` + remedyRest,
+		},
+		"another insufficient resource": {
+			build: &pgconn.PgError{Code: "53000"}, cleanup: executor.ErrBuildLeftInvalidIndex,
+			detail: `index "public"."users_email_idx" was not built: the server ran out of a resource or hit a configured limit (53000), and its invalid leftover is still checked on every write; ` +
+				`free the resource or raise the limit` + remedyRest,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			verdict := &executor.InvalidIndexError{Schema: "public", Index: "users_email_idx", Table: "users",
-				Build: diskFull, Cleanup: tc.cleanup}
+				Build: tc.build, Cleanup: tc.cleanup}
 			require.Equal(t, executor.CodeResourceExhausted, verdict.Code())
 
 			r := classifyRefusal(verdict, "users")
 			require.NotNil(t, r)
 			assert.Equal(t, "resource-exhausted", r.reason)
 			assert.Equal(t, tc.detail, r.detail)
+			assert.NotContains(t, r.detail, "base/16384", "a disk-full path is never rendered")
 		})
 	}
 }

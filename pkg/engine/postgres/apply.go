@@ -1244,10 +1244,11 @@ func dataFaultIndexWording(invalidErr *executor.InvalidIndexError, cleanup *data
 // the wrong one to send more work; the rerun's recovery removes it once it
 // proves no build holds it.
 func resourceExhaustedIndexWording(invalidErr *executor.InvalidIndexError) invalidIndexWording {
+	cause, lead := resourceExhaustedCause(invalidErr.Build)
 	w := invalidIndexWording{
 		causeBefore: "index ",
-		causeAfter:  " was not built: the server ran out of a resource or hit a configured limit" + sqlstateSuffix(invalidErr.Build),
-		lead:        "free the resource or raise the limit",
+		causeAfter:  " was not built: " + cause,
+		lead:        lead,
 		remedyRest:  ", then re-run; the rerun removes the invalid index once it proves no build holds it",
 	}
 	if errors.Is(invalidErr.Cleanup, executor.ErrBuildLeftInvalidIndex) {
@@ -1256,6 +1257,54 @@ func resourceExhaustedIndexWording(invalidErr *executor.InvalidIndexError) inval
 		w.causeAfter += ", and an invalid index not proven its own holds the name"
 	}
 	return w
+}
+
+// SQLSTATEs of class 53, insufficient resources, that a build can fail
+// with.
+const (
+	sqlstateDiskFull                   = "53100"
+	sqlstateOutOfMemory                = "53200"
+	sqlstateTooManyConnections         = "53300"
+	sqlstateConfigurationLimitExceeded = "53400"
+)
+
+// maxLimitMessageLen bounds the server message a configured-limit cause
+// quotes; the server composes it, but it is still unbounded input.
+const maxLimitMessageLen = 160
+
+// resourceExhaustedCause names what a build ran out of, by the SQLSTATE the
+// server reported, and the remedy's lead that frees it. A configured limit
+// is named by the server's own message, which states the setting and its
+// value and quotes no row data; no other message is rendered.
+func resourceExhaustedCause(build error) (cause, lead string) {
+	var pgErr *pgconn.PgError
+	if !errors.As(build, &pgErr) {
+		return "the server ran out of a resource or hit a configured limit", "free the resource or raise the limit"
+	}
+	switch pgErr.Code {
+	case sqlstateDiskFull:
+		return "the server's disk is full (" + pgErr.Code + ")", "free disk space on the server"
+	case sqlstateOutOfMemory:
+		return "the server ran out of memory (" + pgErr.Code + ")", "free memory on the server or lower maintenance_work_mem"
+	case sqlstateTooManyConnections:
+		return "the server had no connection slot left (" + pgErr.Code + ")", "free connection slots or raise max_connections"
+	case sqlstateConfigurationLimitExceeded:
+		if message := clampRunes(sanitizeReasonText(pgErr.Message), maxLimitMessageLen); message != "" {
+			return "the server hit a configured limit: " + message + " (" + pgErr.Code + ")", "raise that limit"
+		}
+		return "the server hit a configured limit (" + pgErr.Code + ")", "raise the limit"
+	default:
+		return "the server ran out of a resource or hit a configured limit" + sqlstateSuffix(build), "free the resource or raise the limit"
+	}
+}
+
+// clampRunes cuts s to at most limit runes, ending a cut with an ellipsis.
+func clampRunes(s string, limit int) string {
+	runes := []rune(s)
+	if len(runes) <= limit {
+		return s
+	}
+	return string(runes[:limit-1]) + "…"
 }
 
 // sqlstateSuffix is the " (SQLSTATE)" a cause ends with when the server
