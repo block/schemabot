@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/block/spirit/pkg/utils"
 	gh "github.com/google/go-github/v86/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -34,14 +35,14 @@ import (
 const mergeGateTestLeaseOwner = "check-refresh-test-driver"
 
 // clearMergeGateRequests empties the shared merge_gate_requests table.
-// The table is cross-test shared state: apply drive tails in earlier tests
-// record requests the processor never drains there, and this test's drain
-// would otherwise claim them before its own.
+// The table is shared by every test in the package, so a row another test
+// left behind would otherwise be read as this test's.
 func clearMergeGateRequests(t *testing.T) {
 	t.Helper()
-	db, err := sql.Open("mysql", e2eSchemabotDSN)
+	db, err := sql.Open("block-mysql", e2eSchemabotDSN)
 	require.NoError(t, err)
-	defer func() { _ = db.Close() }()
+	defer utils.CloseAndLog(db)
+	require.NoError(t, db.PingContext(t.Context()))
 	_, err = db.ExecContext(t.Context(), "DELETE FROM merge_gate_requests")
 	require.NoError(t, err)
 }
@@ -132,7 +133,7 @@ func TestE2EMergeGateRecordedOnApplyTerminalSuccess(t *testing.T) {
 	case body := <-result.comments:
 		assert.Contains(t, body, "## Schema Change Apply")
 	case <-time.After(webhookIntegrationPollDeadline):
-		t.Fatal("timed out waiting for apply plan comment")
+		require.FailNow(t, "timed out waiting for apply plan comment")
 	}
 
 	// The operator drives the apply to terminal success in the background.
@@ -174,7 +175,7 @@ func TestE2EMergeGateRecordedOnApplyTerminalSuccess(t *testing.T) {
 	select {
 	case <-kicked:
 	case <-time.After(webhookIntegrationPollDeadline):
-		t.Fatal("timed out waiting for the drive tail to invoke the merge gate recorded-notifier")
+		require.FailNow(t, "timed out waiting for the drive tail to invoke the merge gate recorded-notifier")
 	}
 }
 

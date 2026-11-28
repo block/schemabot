@@ -1,12 +1,16 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"time"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/storage"
 )
 
 // handleHealth reports whether this instance can serve requests right now: it
@@ -36,8 +40,8 @@ func (s *Service) handleLivez(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Service) handleTernHealth(w http.ResponseWriter, r *http.Request) {
-	deployment := r.PathValue("deployment")
-	environment := r.PathValue("environment")
+	deployment := storage.CanonicalKey(r.PathValue("deployment"))
+	environment := storage.CanonicalKey(r.PathValue("environment"))
 
 	client, err := s.TernClient(deployment, environment)
 	if err != nil {
@@ -72,16 +76,66 @@ func (s *Service) writeError(w http.ResponseWriter, status int, message string) 
 	s.writeJSON(w, status, apitypes.ErrorResponse{Error: message})
 }
 
+// extendOperatorWriteDeadline lifts the server-wide write timeout for one
+// operator request and returns a context bounded to the same budget, so work
+// that legitimately outlives the default timeout gets its answer back without
+// running unbounded.
+//
+// A route that needs this and does not have it fails in a way that looks like
+// nothing: the work runs to completion server-side while the connection is
+// closed under it at the server-wide deadline, so the operator sees a truncated
+// response or a hang and has no way to tell whether anything happened.
+func (s *Service) extendOperatorWriteDeadline(w http.ResponseWriter, r *http.Request, budget time.Duration) (context.Context, context.CancelFunc) {
+	if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(budget)); err != nil {
+		s.logger.Warn("failed to extend the operator write deadline; the server-wide write timeout still applies",
+			"path", r.URL.Path, "budget", budget, "error", err)
+	}
+	return context.WithTimeout(r.Context(), budget)
+}
+
 // writeErrorCode writes a JSON error response with an error code.
 // Clients should match on error_code rather than parsing the error message.
 func (s *Service) writeErrorCode(w http.ResponseWriter, status int, code, message string) {
 	s.writeJSON(w, status, apitypes.ErrorResponse{Error: message, ErrorCode: code})
 }
 
+// errRequestBodyHasTrailingData is the decode failure for a request body that
+// carries anything but white space after its JSON value.
+var errRequestBodyHasTrailingData = errors.New("the body must hold one JSON value, but more data follows it")
+
+// decodeStrictJSONBody decodes r's body into dest and refuses a body the
+// handler could not act on exactly as sent: one with a field dest does not
+// declare, or with anything but white space after its JSON value. Either
+// would otherwise be dropped without a word, and the request would do
+// something other than what the caller sent. The error is one
+// writeBodyDecodeError answers.
+func decodeStrictJSONBody(r *http.Request, dest any) error {
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(dest); err != nil {
+		return err
+	}
+
+	var trailing json.RawMessage
+	err := decoder.Decode(&trailing)
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	if err == nil || errors.Is(err, io.ErrUnexpectedEOF) {
+		return errRequestBodyHasTrailingData
+	}
+	if _, malformed := errors.AsType[*json.SyntaxError](err); malformed {
+		return errRequestBodyHasTrailingData
+	}
+	// Reading the rest of the body failed, for example at the request body
+	// limit. The failure keeps its own type so it gets its own answer.
+	return fmt.Errorf("read the request body after its JSON value: %w", err)
+}
+
 // writeBodyDecodeError maps a request-body decode failure to the right client
 // error. Bodies that exceed the enforced request body limit get a 413 that
 // tells the caller the limit so they can shrink the payload; every other
-// decode failure gets a 400 with the decoder's error.
+// decode failure gets a 400 with invalid_request and the decoder's error.
 func (s *Service) writeBodyDecodeError(w http.ResponseWriter, err error) {
 	var maxBytesErr *http.MaxBytesError
 	if errors.As(err, &maxBytesErr) {
@@ -89,5 +143,5 @@ func (s *Service) writeBodyDecodeError(w http.ResponseWriter, err error) {
 			fmt.Sprintf("request body exceeds the %d MiB limit; reduce the payload size", maxBytesErr.Limit>>20))
 		return
 	}
-	s.writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
+	s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeInvalidRequest, "invalid request body: "+err.Error())
 }

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -47,7 +48,7 @@ func TestDurablePushWebhookQueuesAndAcks(t *testing.T) {
 		Repos: map[string]api.RepoConfig{"octocat/hello-world": {}},
 	}, nil, logger)
 	clientFactory := &fakeClientFactory{forInstallationStarted: make(chan struct{})}
-	h := NewHandler(service, clientFactory, nil, logger, WithDurableWebhookDispatch())
+	h := NewHandler(service, clientFactory, nil, logger, WithDurableWebhookDispatch(), WithInsecureSkipSignatureVerification())
 
 	req := buildPushWebhookRequest(t, "refs/heads/main", "pushsha123", false)
 	req.Header.Set(headerDeliveryID, "delivery-push-1")
@@ -69,9 +70,34 @@ func TestDurablePushWebhookQueuesAndAcks(t *testing.T) {
 
 	select {
 	case <-clientFactory.forInstallationStarted:
-		t.Fatal("durable request path should not create a GitHub client")
+		require.FailNow(t, "durable request path should not create a GitHub client")
 	default:
 	}
+}
+
+func TestDurablePushWebhookCanonicalizesRepository(t *testing.T) {
+	events := newRecordingWebhookEventStore()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	service := api.New(&durableWebhookTestStorage{webhookEvents: events}, &api.ServerConfig{
+		Repos: map[string]api.RepoConfig{"mixedcase/sample-repo": {}},
+	}, nil, logger)
+	h := NewHandler(service, &fakeClientFactory{}, nil, logger, WithDurableWebhookDispatch(), WithInsecureSkipSignatureVerification())
+
+	req := buildPushWebhookRequest(t, "refs/heads/main", "MixedCaseSHA", false)
+	body, err := io.ReadAll(req.Body)
+	require.NoError(t, err)
+	req.Body = io.NopCloser(strings.NewReader(strings.ReplaceAll(string(body), "octocat/hello-world", "MixedCase/Sample-Repo")))
+	req.Header.Set(headerDeliveryID, "mixed-case-push")
+	rr := httptest.NewRecorder()
+
+	h.ServeHTTP(rr, req)
+
+	require.Equal(t, http.StatusOK, rr.Code)
+	event, err := events.GetByDeliveryID(t.Context(), storage.ProviderGitHub, "mixed-case-push")
+	require.NoError(t, err)
+	require.NotNil(t, event)
+	assert.Equal(t, "mixedcase/sample-repo", event.Repository)
+	assert.Equal(t, "MixedCaseSHA", event.HeadSHA)
 }
 
 // A non-default-branch push is filtered before enqueue, so no inbox row is
@@ -82,7 +108,7 @@ func TestDurablePushWebhookIgnoresFeatureBranch(t *testing.T) {
 	service := api.New(&durableWebhookTestStorage{webhookEvents: events}, &api.ServerConfig{
 		Repos: map[string]api.RepoConfig{"octocat/hello-world": {}},
 	}, nil, logger)
-	h := NewHandler(service, &fakeClientFactory{}, nil, logger, WithDurableWebhookDispatch())
+	h := NewHandler(service, &fakeClientFactory{}, nil, logger, WithDurableWebhookDispatch(), WithInsecureSkipSignatureVerification())
 
 	req := buildPushWebhookRequest(t, "refs/heads/feature-branch", "pushsha123", false)
 	req.Header.Set(headerDeliveryID, "delivery-push-1")
@@ -125,12 +151,12 @@ func TestDurablePushDriverPostsChecks(t *testing.T) {
 		assert.Equal(t, "pushsha123", c.HeadSHA)
 		assert.Equal(t, "success", c.Conclusion)
 	case <-time.After(durableWebhookTestDeadline):
-		t.Fatal("expected the driver to post a default-branch check")
+		require.FailNow(t, "expected the driver to post a default-branch check")
 	}
 	select {
 	case <-store.completed:
 	case <-time.After(durableWebhookTestDeadline):
-		t.Fatal("expected the delivery to be marked completed")
+		require.FailNow(t, "expected the delivery to be marked completed")
 	}
 	require.Empty(t, store.failed)
 }
@@ -138,6 +164,7 @@ func TestDurablePushDriverPostsChecks(t *testing.T) {
 // A push delivery for a repo this deployment does not manage completes as a
 // no-op — there is no check source to maintain — without creating a client.
 func TestDurablePushDriverCompletesUnregisteredRepo(t *testing.T) {
+	reader := newDispatchMetricsReader(t)
 	store := newScriptedWebhookEventStore(durablePushEvent())
 	config := &api.ServerConfig{Repos: map[string]api.RepoConfig{"other/repo": {}}}
 	factory := &fakeClientFactory{forInstallationStarted: make(chan struct{})}
@@ -148,19 +175,20 @@ func TestDurablePushDriverCompletesUnregisteredRepo(t *testing.T) {
 	select {
 	case <-store.completed:
 	default:
-		t.Fatal("expected unregistered-repo push delivery to be marked completed")
+		require.FailNow(t, "expected unregistered-repo push delivery to be marked completed")
 	}
 	require.Empty(t, store.failed)
 	select {
 	case <-factory.forInstallationStarted:
-		t.Fatal("unregistered repo must not create a GitHub client")
+		require.FailNow(t, "unregistered repo must not create a GitHub client")
 	default:
 	}
+	requireUnregisteredRepositoryCounted(t, reader, "push", "")
 }
 
 // A push row with an empty repo or an empty head SHA is a corrupted/replayed
 // row (the deletion sentinel is an all-zeros SHA, not an empty one), so the
-// driver fails it terminally — even when the corruption also blanks the fields
+// driver dead-letters it — even when the corruption also blanks the fields
 // a routine skip would match, such as the ref and default branch — rather than
 // silently completing it as a non-default-branch or unregistered-repo skip.
 func TestDurablePushDriverFailsMalformedRowTerminally(t *testing.T) {
@@ -210,12 +238,12 @@ func TestDurablePushDriverFailsMalformedRowTerminally(t *testing.T) {
 			h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
 
 			select {
-			case failure := <-store.failed:
-				require.Nil(t, failure.retryAfter, "a malformed push row must not be retried")
+			case failure := <-store.failedPermanent:
 				require.Contains(t, failure.errMsg, "missing repo or head SHA")
 			default:
-				t.Fatal("expected malformed push delivery to be marked failed")
+				require.FailNow(t, "expected malformed push delivery to be dead-lettered")
 			}
+			require.Empty(t, store.failed, "a malformed push row is deterministic and must not burn retry budget")
 			require.Empty(t, store.completed)
 		})
 	}
@@ -238,7 +266,7 @@ func TestDurablePushDriverRetriesClientFailure(t *testing.T) {
 		require.True(t, failure.retryAfter.After(before), "retry must be scheduled in the future")
 		require.Contains(t, failure.errMsg, "installation token unavailable")
 	default:
-		t.Fatal("expected client failure to be marked failed")
+		require.FailNow(t, "expected client failure to be marked failed")
 	}
 	require.Empty(t, store.completed)
 }

@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/block/schemabot/pkg/metrics"
+	"github.com/block/schemabot/pkg/storage"
 )
 
 type checkRunPayload struct {
@@ -34,12 +35,13 @@ func (h *Handler) handleCheckRun(ctx context.Context, metricApp string, w http.R
 		h.writeError(w, http.StatusBadRequest, "invalid check_run payload")
 		return
 	}
+	payload.Repository.FullName = storage.CanonicalKey(payload.Repository.FullName)
 
 	switch payload.Action {
 	case "rerequested":
 		h.handleCheckRunRerequest(ctx, metricApp, w, payload, body, deliveryID)
 	case "completed":
-		h.handleParticipantCheckCompleted(ctx, w, payload)
+		h.handleParticipantCheckCompleted(ctx, metricApp, w, payload, body, deliveryID)
 	default:
 		h.logger.Debug("check_run action ignored",
 			"action", payload.Action,
@@ -56,7 +58,7 @@ func (h *Handler) handleCheckRun(ctx context.Context, metricApp string, w http.R
 // every participant's state via the trusted FindCheckRunByName path, so reacting
 // to any completed check on a led repo is safe. The leader's own aggregate check
 // is skipped so its own writes do not trigger a self-loop.
-func (h *Handler) handleParticipantCheckCompleted(ctx context.Context, w http.ResponseWriter, payload checkRunPayload) {
+func (h *Handler) handleParticipantCheckCompleted(ctx context.Context, metricApp string, w http.ResponseWriter, payload checkRunPayload, body []byte, deliveryID string) {
 	repo := payload.Repository.FullName
 
 	if h.service == nil || !h.service.Config().IsAggregateLeaderForRepo(repo) {
@@ -98,6 +100,39 @@ func (h *Handler) handleParticipantCheckCompleted(ctx context.Context, w http.Re
 
 	if payload.CheckRun.HeadSHA == "" {
 		h.writeError(w, http.StatusBadRequest, "missing check_run head SHA")
+		return
+	}
+
+	if h.durableWebhookDispatch {
+		// Enqueue the re-fold as a durable row and ack fast: a deploy mid-fold
+		// would otherwise drop the leader's aggregate re-fold, leaving the
+		// aggregate stale until an unrelated event re-folds it. Enqueue failure
+		// is a deliberate 500 (metric below + a red delivery in GitHub's webhook
+		// UI); GitHub does not auto-retry, so the delivery stays lost until an
+		// operator redelivers or another participant completion re-triggers it.
+		inserted, err := h.enqueueDurableCheckRun(ctx, payload, body, deliveryID, pr, installationID)
+		if err != nil {
+			h.logger.Error("failed to enqueue durable check_run completion",
+				"repo", repo, "pr", pr, "head_sha", payload.CheckRun.HeadSHA,
+				"installation_id", installationID, "check_run_id", payload.CheckRun.ID,
+				"check_name", payload.CheckRun.Name, "delivery_id", deliveryID, "error", err)
+			metrics.RecordWebhookEvent(ctx, metricApp, "check_run", payload.Action, repo, "durable_enqueue_failed")
+			h.writeError(w, http.StatusInternalServerError, "failed to enqueue webhook delivery")
+			return
+		}
+		if !inserted {
+			h.logger.Info("durable check_run completion already queued",
+				"repo", repo, "pr", pr, "head_sha", payload.CheckRun.HeadSHA,
+				"installation_id", installationID, "check_run_id", payload.CheckRun.ID,
+				"check_name", payload.CheckRun.Name, "delivery_id", deliveryID)
+			h.writeJSON(w, http.StatusOK, map[string]string{"message": "check_run completion already queued"})
+			return
+		}
+		h.logger.Info("durable check_run completion queued",
+			"repo", repo, "pr", pr, "head_sha", payload.CheckRun.HeadSHA,
+			"installation_id", installationID, "check_run_id", payload.CheckRun.ID,
+			"check_name", payload.CheckRun.Name, "delivery_id", deliveryID)
+		h.writeJSON(w, http.StatusOK, map[string]string{"message": "check_run completion queued"})
 		return
 	}
 
@@ -235,7 +270,33 @@ func (h *Handler) handleCheckRunRerequest(ctx context.Context, metricApp string,
 	}
 	defer cancel()
 
-	if !h.verifyHeadSHAStillCurrentForPR(ctx, client, repo, pr, payload.CheckRun.HeadSHA, "check_run_rerequest") {
+	// One uncached read answers both questions below: is the PR open, and is
+	// the re-run head still its head.
+	prInfo, err := client.FetchPullRequestNoCache(ctx, repo, pr)
+	if err != nil {
+		h.logger.Error("failed to read pull request for check_run rerequest",
+			"repo", repo,
+			"pr", pr,
+			"head_sha", payload.CheckRun.HeadSHA,
+			"check_run_id", payload.CheckRun.ID,
+			"check_name", payload.CheckRun.Name,
+			"error", err)
+		h.writeError(w, http.StatusInternalServerError, "failed to read pull request")
+		return
+	}
+	if !prInfo.IsOpen() {
+		// Only an open PR is planned again; see replanRerunRequest.
+		h.logger.Info("check_run rerequest ignored because the PR is not open; only an open PR is planned again",
+			"repo", repo,
+			"pr", pr,
+			"head_sha", payload.CheckRun.HeadSHA,
+			"pr_state", prInfo.State,
+			"check_run_id", payload.CheckRun.ID,
+			"check_name", payload.CheckRun.Name)
+		h.writeJSON(w, http.StatusOK, map[string]string{"message": "check_run rerequest ignored for closed PR"})
+		return
+	}
+	if current, _ := h.verifyPublicationPRInfo(ctx, client, repo, pr, payload.CheckRun.HeadSHA, "check_run_rerequest", prInfo); !current {
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "check_run rerequest ignored for stale head SHA"})
 		return
 	}

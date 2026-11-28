@@ -3,6 +3,8 @@ package templates
 import (
 	"fmt"
 	"strings"
+
+	"github.com/block/schemabot/pkg/glyph"
 )
 
 // SchemaChangeReconciliationData contains the apply-owned PR state that must be
@@ -26,26 +28,29 @@ type SchemaChangeReconciliationItem struct {
 	InProgress  bool
 }
 
-// RenderNoManagedSchemaChanges renders the clear no-op state for a PR that has
-// no managed schema changes and no apply-owned SchemaBot state.
+// RenderNoManagedSchemaChanges renders the clear no-op state for a PR whose
+// diff touches no managed schema files and that has no apply-owned SchemaBot
+// state.
 func RenderNoManagedSchemaChanges(data SchemaErrorData) string {
 	var sb strings.Builder
-	sb.WriteString("## ✅ No Managed Schema Changes\n\n")
+	sb.WriteString("## " + glyph.Info + " No Schema Files Changed\n\n")
 	if data.Environment != "" {
-		fmt.Fprintf(&sb, "**Environment**: `%s`\n\n", data.Environment)
+		fmt.Fprintf(&sb, "**Environment**: %s\n\n", inlineCode(data.Environment))
 	}
 	writeRequestedLine(&sb, data.RequestedBy, data.Timestamp)
-	sb.WriteString("\nThis PR does not contain schema changes managed by SchemaBot. SchemaBot did not find any apply-owned state that requires live database reconciliation.\n")
+	sb.WriteString("\nSchemaBot found no changes to managed schema files in this PR and no apply-owned state that requires live database reconciliation.\n")
 	return sb.String()
 }
 
 // NoManagedSchemaChangesChecksRefreshedData describes the outcome of a plan
-// command that found no managed schema changes and refreshed the PR's
+// command that found no changes to managed schema files and refreshed the PR's
 // SchemaBot check state instead of running a plan.
 type NoManagedSchemaChangesChecksRefreshedData struct {
 	RequestedBy string
-	Timestamp   string
-	HeadSHA     string
+	// Repository is the owner/name the head SHA links to; when empty the SHA
+	// renders as plain text.
+	Repository string
+	HeadSHA    string
 	// GatedOnTenants marks the aggregate-leader case: the refreshed check
 	// gates on tenant deployments' own checks for the touched schema paths
 	// instead of passing unconditionally.
@@ -53,17 +58,26 @@ type NoManagedSchemaChangesChecksRefreshedData struct {
 }
 
 // RenderNoManagedSchemaChangesChecksRefreshed reports that a plan command
-// found no managed schema changes and recreated the PR's SchemaBot check
+// found no changes to managed schema files and recreated the PR's SchemaBot check
 // state on the current head.
 func RenderNoManagedSchemaChangesChecksRefreshed(data NoManagedSchemaChangesChecksRefreshedData) string {
 	var sb strings.Builder
-	sb.WriteString("## ✅ No Managed Schema Changes\n\n")
-	writeRequestedLine(&sb, data.RequestedBy, data.Timestamp)
+	sb.WriteString("## " + glyph.Info + " No Schema Files Changed\n\n")
+	head := formatCommitRef(data.Repository, data.HeadSHA)
 	if data.GatedOnTenants {
-		fmt.Fprintf(&sb, "\nThis PR does not contain schema changes managed by this SchemaBot deployment, but it touches schema paths owned by tenant deployments. The SchemaBot check was refreshed on `%s` and will pass once every tenant deployment's own check succeeds.\n", data.HeadSHA)
-		return sb.String()
+		fmt.Fprintf(&sb, "SchemaBot found no changes to schema files managed by this deployment in this PR, but the PR touches schema paths owned by tenant deployments. The SchemaBot check was refreshed on %s and will pass once every tenant deployment's own check succeeds.\n", head)
+	} else {
+		fmt.Fprintf(&sb, "SchemaBot found no changes to managed schema files in this PR. The SchemaBot checks were refreshed as passing on %s.\n", head)
+		sb.WriteString("\n<details>\n<summary>Expected a plan?</summary>\n\n")
+		sb.WriteString("A PR plan covers the databases whose schema directories the PR changes. This PR changes none, so no database was compared against its schema directory.\n\n")
+		sb.WriteString("Two cases still need a plan even though the files are already correct:\n\n")
+		sb.WriteString("- **A new database.** Its schema directory merged before the database was configured, so no PR ever applied the files and the live database is empty.\n")
+		sb.WriteString("- **An existing database with drift.** The live schema does not match the schema files. The files did not change, so nothing triggers a plan.\n\n")
+		sb.WriteString("In either case, give the PR a change in that database's schema directory: add or toggle a `# nonce` comment line in its `schemabot.yaml` and push. SchemaBot then plans the whole directory against the live schema, and the plan comment carries the apply command.\n\n</details>\n")
 	}
-	fmt.Fprintf(&sb, "\nThis PR does not contain schema changes managed by SchemaBot. The SchemaBot checks were refreshed as passing on `%s`.\n", data.HeadSHA)
+	if data.RequestedBy != "" {
+		fmt.Fprintf(&sb, "\n_Requested by @%s_\n", data.RequestedBy)
+	}
 	return sb.String()
 }
 
@@ -71,7 +85,7 @@ func RenderNoManagedSchemaChangesChecksRefreshed(data NoManagedSchemaChangesChec
 // longer contains a schema change whose apply has already started.
 func RenderSchemaChangeReconciliationRequired(data SchemaChangeReconciliationData) string {
 	var sb strings.Builder
-	sb.WriteString("## ⚠️ Schema Change Reconciliation Required\n\n")
+	sb.WriteString("## " + glyph.Attention + " Schema Change Reconciliation Required\n\n")
 	writeReconciliationMetadata(&sb, data.Items)
 	writeRequestedLine(&sb, data.RequestedBy, data.Timestamp)
 	sb.WriteString("\n")
@@ -82,18 +96,18 @@ func RenderSchemaChangeReconciliationRequired(data SchemaChangeReconciliationDat
 		writeCompletedReconciliation(&sb, data.Tenant, data.Items)
 	}
 
-	return sb.String()
+	return offerSupportChannel(sb.String())
 }
 
 func writeReconciliationMetadata(sb *strings.Builder, items []SchemaChangeReconciliationItem) {
 	if len(items) == 1 {
 		item := items[0]
-		parts := []string{fmt.Sprintf("**Database**: `%s`", item.Database)}
+		parts := []string{"**Database**: " + inlineCode(item.Database)}
 		if item.Environment != "" {
-			parts = append(parts, fmt.Sprintf("**Environment**: `%s`", item.Environment))
+			parts = append(parts, "**Environment**: "+inlineCode(item.Environment))
 		}
 		if item.ApplyID != "" {
-			parts = append(parts, fmt.Sprintf("**Apply ID**: `%s`", item.ApplyID))
+			parts = append(parts, "**Apply ID**: "+inlineCode(item.ApplyID))
 		}
 		fmt.Fprintf(sb, "%s\n\n", strings.Join(parts, " | "))
 		return
@@ -110,7 +124,7 @@ func writeReconciliationMetadata(sb *strings.Builder, items []SchemaChangeReconc
 		if state == "" {
 			state = "unknown"
 		}
-		fmt.Fprintf(sb, "| `%s` | `%s` | `%s` | `%s` |\n", item.Database, item.Environment, applyID, state)
+		fmt.Fprintf(sb, "| %s | %s | %s | %s |\n", inlineCodeCell(item.Database), inlineCodeCell(item.Environment), inlineCodeCell(applyID), inlineCodeCell(state))
 	}
 	sb.WriteString("\n")
 }
@@ -152,7 +166,8 @@ func writeInProgressReconciliation(sb *strings.Builder, tenant string, items []S
 	fmt.Fprintf(sb, "     ```\n     %s\n     ```\n", planCommand(tenant, items))
 	sb.WriteString("   - If the live schema change should not remain, roll it back:\n")
 	fmt.Fprintf(sb, "     ```\n     %s\n     ```\n", rollbackCommand(tenant, items))
-	sb.WriteString("     After rollback: push a no-op `schemabot.yaml` edit to trigger a fresh plan.\n")
+	sb.WriteString("     After the rollback completes, refresh the checks:\n")
+	fmt.Fprintf(sb, "     ```\n     %s\n     ```\n", refreshChecksCommand(tenant))
 }
 
 func writeCompletedReconciliation(sb *strings.Builder, tenant string, items []SchemaChangeReconciliationItem) {
@@ -167,35 +182,47 @@ func writeCompletedReconciliation(sb *strings.Builder, tenant string, items []Sc
 	sb.WriteString("\n2. Undo the live schema change:\n")
 	sb.WriteString("   - comment:\n")
 	fmt.Fprintf(sb, "     ```\n     %s\n     ```\n", rollbackCommand(tenant, items))
-	sb.WriteString("   - after rollback: push a no-op `schemabot.yaml` edit to trigger a fresh plan\n")
+	sb.WriteString("   - after the rollback completes, refresh the checks:\n")
+	fmt.Fprintf(sb, "     ```\n     %s\n     ```\n", refreshChecksCommand(tenant))
 }
 
 func planCommand(tenant string, items []SchemaChangeReconciliationItem) string {
 	item, ok := singleCommandItem(items)
 	if !ok {
-		return appendTenantFlag("schemabot plan -e <environment> -d <database>", tenant)
+		return AppendTenantFlag("schemabot plan -e <environment> -d <database>", tenant)
 	}
-	cmd := fmt.Sprintf("schemabot plan -e %s", item.Environment)
+	cmd := fmt.Sprintf("schemabot plan -e %s", flattenIdentifier(item.Environment))
 	if item.Database != "" {
-		cmd += fmt.Sprintf(" -d %s", item.Database)
+		cmd += fmt.Sprintf(" -d %s", flattenIdentifier(item.Database))
 	}
-	return appendTenantFlag(cmd, tenant)
+	return AppendTenantFlag(cmd, tenant)
+}
+
+// refreshChecksCommand is the plan that clears the block once a rollback
+// completes. It names neither an environment nor a database: a plan that names
+// no database refreshes every environment's checks, so naming one environment
+// would suggest the refresh stops there, and a plan scoped to a database goes to
+// normal config discovery instead of refreshing the checks. This comment only
+// posts on a PR with no SchemaBot files left, which is the case the refresh
+// handles.
+func refreshChecksCommand(tenant string) string {
+	return AppendTenantFlag("schemabot plan", tenant)
 }
 
 func stopCommand(tenant string, items []SchemaChangeReconciliationItem) string {
 	item, ok := singleCommandItem(items)
 	if !ok || item.ApplyID == "" {
-		return appendTenantFlag("schemabot stop <apply-id> -e <environment>", tenant)
+		return AppendTenantFlag("schemabot stop <apply-id> -e <environment>", tenant)
 	}
-	return appendTenantFlag(fmt.Sprintf("schemabot stop %s -e %s", item.ApplyID, item.Environment), tenant)
+	return AppendTenantFlag(fmt.Sprintf("schemabot stop %s -e %s", flattenIdentifier(item.ApplyID), flattenIdentifier(item.Environment)), tenant)
 }
 
 func rollbackCommand(tenant string, items []SchemaChangeReconciliationItem) string {
 	item, ok := singleCommandItem(items)
 	if !ok || item.ApplyID == "" {
-		return appendTenantFlag("schemabot rollback <apply-id> -e <environment>", tenant)
+		return AppendTenantFlag("schemabot rollback <apply-id> -e <environment>", tenant)
 	}
-	return appendTenantFlag(fmt.Sprintf("schemabot rollback %s -e %s", item.ApplyID, item.Environment), tenant)
+	return AppendTenantFlag(fmt.Sprintf("schemabot rollback %s -e %s", flattenIdentifier(item.ApplyID), flattenIdentifier(item.Environment)), tenant)
 }
 
 func singleCommandItem(items []SchemaChangeReconciliationItem) (SchemaChangeReconciliationItem, bool) {

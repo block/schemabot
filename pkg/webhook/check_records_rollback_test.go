@@ -31,7 +31,7 @@ import (
 func TestRefreshChecksForTerminalApply_CompletedRollbackIsActionRequired(t *testing.T) {
 	ctx := t.Context()
 
-	db, err := sql.Open("mysql", e2eSchemabotDSN)
+	db, err := sql.Open("block-mysql", e2eSchemabotDSN)
 	require.NoError(t, err)
 	require.NoError(t, db.PingContext(ctx))
 	t.Cleanup(func() { _ = db.Close() })
@@ -66,7 +66,7 @@ func TestRefreshChecksForTerminalApply_CompletedRollbackIsActionRequired(t *test
 	ghClient.BaseURL, err = url.Parse("http://127.0.0.1:0/")
 	require.NoError(t, err)
 	factory := &fakeClientFactory{client: ghclient.NewInstallationClient(ghClient, logger)}
-	h := NewHandler(svc, factory, nil, logger)
+	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 
 	apply := &storage.Apply{
 		ApplyIdentifier: "apply-rollback-terminal",

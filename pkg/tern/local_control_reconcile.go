@@ -103,11 +103,18 @@ func (c *LocalClient) reconcileEngineTerminalTruthBeforeCommands(ctx context.Con
 		return false, err
 	}
 	metrics.RecordEngineTerminalTruthReconcile(ctx, apply.Database, apply.Deployment, apply.Environment, "adopted_"+applyState)
-	// The adopted terminal state moots the pending commands: the sweep
-	// completes the pending stop, and the pending cancel too for every adopted
-	// state (none of them is stopped, the one state that keeps a cancel
-	// deliverable).
-	if err := completePendingRequestsForTerminalApply(ctx, c.storage, apply); err != nil {
+	// A multi-operation drive owns only its operation: once the operator's
+	// projection settles the parent terminal from the adopted task states, it
+	// also completes the mooted pending commands and posts the terminal summary.
+	if suppressParentApplyWrites(ctx) {
+		return true, nil
+	}
+	// The adopted terminal state moots the pending commands: the sweep settles
+	// the pending stop, and the pending cancel too for every adopted state (none
+	// of them is stopped, the one state that keeps a cancel deliverable). The
+	// adopted state is the engine's terminal truth, so a cancel it overtook is
+	// failed with that reason rather than reported applied.
+	if err := SettlePendingRequestsForTerminalApply(ctx, c.storage, c.logger, apply); err != nil {
 		return true, err
 	}
 	c.notifyTerminalObserver(apply, tasks)
@@ -130,7 +137,7 @@ func adoptableEngineTerminalStates(s engine.State, retryable bool) (applyState, 
 	case engine.StateCompleted:
 		return state.Apply.Completed, state.Task.Completed, true
 	case engine.StateFailed:
-		if retryable {
+		if !failureIsSettled(s, retryable) {
 			return "", "", false
 		}
 		return state.Apply.Failed, state.Task.Failed, true
@@ -141,6 +148,14 @@ func adoptableEngineTerminalStates(s engine.State, retryable bool) (applyState, 
 	default:
 		return "", "", false
 	}
+}
+
+// failureIsSettled reports whether an engine's progress state is a failure
+// with no retry path left: the outcome a pending cancel must never replace,
+// whether the drive adopts it before consuming the cancel or the cancel's
+// fallback refuses over it.
+func failureIsSettled(s engine.State, retryable bool) bool {
+	return s == engine.StateFailed && !retryable
 }
 
 // firstTaskWithLiveEngineWork returns the first task whose state says the
@@ -157,26 +172,27 @@ func firstTaskWithLiveEngineWork(tasks []*storage.Task) *storage.Task {
 }
 
 // readEngineProgressForTask reads the engine's authoritative view of the change
-// the task addresses. It mirrors buildControlRequest's addressing: Vitess
-// targets are addressed through the persisted engine resume state (the deploy
-// request identifier lives there), other targets by credentials alone.
+// the task addresses. The read carries the persisted engine resume state for
+// every database type, because that state is how an engine is addressed at all:
+// one engine finds its deploy request through it, another keys its in-process
+// progress on it, and one that needs neither ignores it. Withholding it from
+// some types would have this read answer for a different change — or for none —
+// and the caller would then decline to adopt a terminal outcome that had in
+// fact already landed.
 func (c *LocalClient) readEngineProgressForTask(ctx context.Context, eng engine.Engine, task *storage.Task) (*engine.ProgressResult, error) {
 	creds, err := c.credentialsForTask(task)
 	if err != nil {
 		return nil, fmt.Errorf("resolve credentials for task %s: %w", task.TaskIdentifier, err)
 	}
-	req := &engine.ProgressRequest{
+	resumeState, err := c.taskEngineResumeState(ctx, task, "progress")
+	if err != nil {
+		return nil, fmt.Errorf("load engine resume state for task %s: %w", task.TaskIdentifier, err)
+	}
+	res, err := c.progressWithEngine(ctx, eng, &engine.ProgressRequest{
 		Database:    c.config.Database,
 		Credentials: creds,
-	}
-	if c.config.Type == storage.DatabaseTypeVitess {
-		resumeState, err := c.loadEngineResumeState(ctx, task)
-		if err != nil {
-			return nil, fmt.Errorf("load engine resume state for task %s: %w", task.TaskIdentifier, err)
-		}
-		req.ResumeState = resumeState
-	}
-	res, err := eng.Progress(ctx, req)
+		ResumeState: resumeState,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("read engine progress for task %s: %w", task.TaskIdentifier, err)
 	}
@@ -203,6 +219,7 @@ func (c *LocalClient) adoptEngineTerminalTruth(ctx context.Context, apply *stora
 			skippedCount++
 			continue
 		}
+		asStored := *task
 		if state.IsState(taskState, state.Task.Completed) {
 			task.ProgressPercent = 100
 		}
@@ -210,13 +227,39 @@ func (c *LocalClient) adoptEngineTerminalTruth(ctx context.Context, apply *stora
 			task.ErrorMessage = progress.ErrorMessage
 		}
 		task.CompletedAt = &now
-		c.transitionTaskState(ctx, task, task.ApplyID, taskState,
-			fmt.Sprintf("Task %s adopted the engine's %s outcome (the engine reached it before the pending command was consumed)", task.TaskIdentifier, taskState))
+		// The apply's outcome is recorded only over task rows that carry it: a
+		// task left active under a settled apply is work storage still offers to
+		// a drive. A refused write puts the in-memory task back to what storage
+		// holds and returns with the apply untouched, for the next claim to
+		// reconcile again. Tasks adopted before it stay adopted. refusedTaskVerdict
+		// classifies the refusal as the failure helpers do and wraps
+		// ErrTaskVerdictRefused so an operation drive's row is not derived from
+		// the partly settled set; a cancelled drive, which it hands back with nil,
+		// returns the cancellation here instead, since the reconcile that called
+		// this must not go on to settle the commands the outcome would moot.
+		if err := c.persistTaskStateTransition(ctx, task, task.ApplyID, taskState,
+			fmt.Sprintf("Task %s adopted the engine's %s outcome (the engine reached it before the pending command was consumed)", task.TaskIdentifier, taskState)); err != nil {
+			*task = asStored
+			if verdictErr := c.refusedTaskVerdict(ctx, apply, task, taskState, progress.ErrorMessage, err); verdictErr != nil {
+				return fmt.Errorf("adopt engine terminal state %s for task %s: %w", taskState, task.TaskIdentifier, verdictErr)
+			}
+			return fmt.Errorf("adopt engine terminal state %s for task %s of apply %s (database %s) on a cancelled drive: %w",
+				taskState, task.TaskIdentifier, apply.ApplyIdentifier, apply.Database, context.Cause(ctx))
+		}
 		settledCount++
 	}
 	if state.IsTerminalApplyState(apply.State) && !state.IsState(apply.State, state.Apply.Stopped) {
 		c.logger.Info("engine terminal-truth reconcile found the apply already terminal; keeping its outcome",
 			append(apply.LogAttrs(), "engine_state", string(progress.State), "requested_by", requestedBy)...)
+		return nil
+	}
+	// A multi-operation drive owns only its operation: the tasks settled above
+	// carry the adopted outcome, the operator derives the operation row from
+	// them and projects the parent, so the parent terminal write is the
+	// operator's to make.
+	if suppressParentApplyWrites(ctx) {
+		c.logger.Info("operation drive adopted the engine's terminal outcome onto its tasks; operator derives the operation row and projects the parent",
+			append(apply.LogAttrs(), "engine_state", string(progress.State), "adopted_state", applyState, "requested_by", requestedBy)...)
 		return nil
 	}
 	previousState := apply.State
@@ -229,6 +272,7 @@ func (c *LocalClient) adoptEngineTerminalTruth(ctx context.Context, apply *stora
 	if err := c.storage.Applies().Update(ctx, apply); err != nil {
 		return fmt.Errorf("adopt engine terminal state %s for apply %s (database %s): %w", applyState, apply.ApplyIdentifier, apply.Database, err)
 	}
+	releaseActiveApplyForDriveOutcome(ctx, apply, previousState)
 	c.logger.Warn("engine reached a terminal state before a pending stop/cancel was consumed; apply settled to the engine's outcome",
 		append(apply.LogAttrs(),
 			"engine_state", string(progress.State),

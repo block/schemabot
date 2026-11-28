@@ -1,9 +1,13 @@
 package webhook
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +15,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/block/schemabot/pkg/api"
 	ghclient "github.com/block/schemabot/pkg/github"
@@ -32,6 +37,13 @@ func signWebhookBody(secret, body []byte) string {
 // secrets map is keyed by App name so callers can sign requests for a
 // specific App.
 func newMultiAppTestHandler(t *testing.T) (*Handler, map[string][]byte) {
+	t.Helper()
+	return newMultiAppTestHandlerWithLogger(t, testLogger())
+}
+
+// newMultiAppTestHandlerWithLogger is newMultiAppTestHandler with a
+// caller-supplied logger, for tests that assert on emitted log records.
+func newMultiAppTestHandlerWithLogger(t *testing.T, logger *slog.Logger) (*Handler, map[string][]byte) {
 	t.Helper()
 	secrets := map[string][]byte{
 		"app-a": []byte("secret-a"),
@@ -55,8 +67,8 @@ func newMultiAppTestHandler(t *testing.T) (*Handler, map[string][]byte) {
 			"org-b/repo-y": {GitHubApp: "app-b"},
 		},
 	}
-	svc := api.New(&emptyStorage{}, cfg, nil, testLogger())
-	h := NewHandlerWithDispatch(svc, ghclient.NewClientSet(clients), secrets, appByID, testLogger())
+	svc := api.New(&emptyStorage{}, cfg, nil, logger)
+	h := NewHandlerWithDispatch(svc, ghclient.NewClientSet(clients), secrets, appByID, logger)
 	return h, secrets
 }
 
@@ -172,6 +184,92 @@ func TestDispatch_RejectsUnknownRepoInMultiAppMode(t *testing.T) {
 	assert.Equal(t, http.StatusUnauthorized, rr.Code)
 }
 
+// TestDispatch_OwnershipRejectionSeverity exercises the two causes behind an
+// ownership rejection. A delivery for a repo with no config entry at all is
+// routine traffic from an unmanaged repository (a shared App forwards
+// deliveries for every repo it is installed on) and logs at debug so it never
+// floods the warn stream; a delivery signed by the wrong App for a declared
+// repo is config drift or a hostile install and logs at warn. Both fail
+// closed with the same rejection either way, and both are counted on
+// schemabot.webhook.events_total under their own status — the unmanaged one
+// without a repository attribute, since unmanaged repo names are unbounded and
+// a nonzero app_repo_mismatch must stay an actionable drift signal.
+func TestDispatch_OwnershipRejectionSeverity(t *testing.T) {
+	scenarios := []struct {
+		name           string
+		repo           string
+		wantLevel      slog.Level
+		wantStatus     string
+		wantMetricRepo string
+	}{
+		{
+			name:       "unmanaged repo logs at debug and drops the repository attribute",
+			repo:       "unknown-org/unknown-repo",
+			wantLevel:  slog.LevelDebug,
+			wantStatus: "repo_not_configured",
+		},
+		{
+			name:           "declared repo signed by wrong App logs at warn and keeps the repository attribute",
+			repo:           "org-b/repo-y",
+			wantLevel:      slog.LevelWarn,
+			wantStatus:     "app_repo_mismatch",
+			wantMetricRepo: "org-b/repo-y",
+		},
+	}
+	for _, tc := range scenarios {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := newDispatchMetricsReader(t)
+			var logs bytes.Buffer
+			logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			h, secrets := newMultiAppTestHandlerWithLogger(t, logger)
+
+			req := newPingRequest(t, 1001, secrets["app-a"], tc.repo)
+			rr := httptest.NewRecorder()
+			h.ServeHTTP(rr, req)
+			require.Equal(t, http.StatusUnauthorized, rr.Code)
+
+			record := findLogRecord(t, logs.Bytes(), "webhook rejected: signing App does not own repo")
+			assert.Equal(t, tc.wantLevel.String(), record["level"])
+			assert.Equal(t, tc.repo, record["repo"], "the log record must carry the rejected repo for triage")
+			assert.Equal(t, "app-a", record["app_name"])
+
+			points := collectCounterPoints(t, reader, "schemabot.webhook.events_total")
+			require.Len(t, points, 1, "the rejection must record exactly one webhook event")
+			assert.Equal(t, int64(1), points[0].Value)
+			assertStringAttr(t, points[0].Attributes, "status", tc.wantStatus)
+			assertStringAttr(t, points[0].Attributes, "app_name", "app-a")
+			assertStringAttr(t, points[0].Attributes, "event_type", "ping")
+			repository, hasRepository := points[0].Attributes.Value(attribute.Key("repository"))
+			if tc.wantMetricRepo == "" {
+				assert.False(t, hasRepository,
+					"unmanaged repo names are unbounded, so the repository attribute must be omitted")
+				return
+			}
+			require.True(t, hasRepository, "a declared repo must be attributed so drift is actionable")
+			assert.Equal(t, tc.wantMetricRepo, repository.AsString())
+		})
+	}
+}
+
+// findLogRecord parses JSON-encoded slog output and returns the first record
+// with the given message, failing the test when none matches.
+func findLogRecord(t *testing.T, logs []byte, msg string) map[string]any {
+	t.Helper()
+	for line := range strings.Lines(string(logs)) {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var record map[string]any
+		require.NoError(t, json.Unmarshal([]byte(line), &record), "log output must be one JSON record per line: %s", line)
+		if record["msg"] == msg {
+			return record
+		}
+	}
+	require.FailNow(t, fmt.Sprintf("no log record with message %q in:\n%s", msg, logs))
+	return nil
+}
+
 func TestDispatch_LegacySingleAppStillWorks(t *testing.T) {
 	// Legacy NewHandler (no webhookAppByID) should accept a signed
 	// request without requiring any App-ID header — full back-compat.
@@ -188,6 +286,97 @@ func TestDispatch_LegacySingleAppStillWorks(t *testing.T) {
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 	assert.Equal(t, http.StatusOK, rr.Code)
+}
+
+// TestServeHTTP_SingleAppEventsKeepUnmanagedRepoNamesOff covers a single-App
+// deployment, where no apps are configured and so the signing-App ownership
+// check lets every repository through. A delivery from a repository missing
+// from repos: is still counted on schemabot.webhook.events_total under its
+// usual status, but without a repository attribute, because any repository
+// that installs the App can deliver and its name would add a series. A
+// managed repository keeps its name on the series.
+func TestServeHTTP_SingleAppEventsKeepUnmanagedRepoNamesOff(t *testing.T) {
+	const (
+		managedRepo   = "org/allowed-repo"
+		unmanagedRepo = "octocat/hello-world"
+	)
+	planComment := func(repo, body string) []byte {
+		return []byte(`{"action":"created","issue":{"number":7,"pull_request":{"url":"x"}},` +
+			`"comment":{"id":1,"body":"` + body + `","user":{"login":"octocat","type":"User"}},` +
+			`"repository":{"full_name":"` + repo + `"},"installation":{"id":42}}`)
+	}
+	ping := func(repo string) []byte {
+		return []byte(`{"repository":{"full_name":"` + repo + `"}}`)
+	}
+	scenarios := []struct {
+		name           string
+		eventType      string
+		body           []byte
+		wantMessage    string
+		wantStatus     string
+		wantMetricRepo string
+	}{
+		{
+			name:        "plan command from an unmanaged repository",
+			eventType:   "issue_comment",
+			body:        planComment(unmanagedRepo, "schemabot plan"),
+			wantMessage: "repository not registered",
+			wantStatus:  "processed",
+		},
+		{
+			name:        "unsupported event from an unmanaged repository",
+			eventType:   "ping",
+			body:        ping(unmanagedRepo),
+			wantMessage: "event type 'ping' ignored",
+			wantStatus:  "ignored",
+		},
+		{
+			name:           "non-command comment from a managed repository",
+			eventType:      "issue_comment",
+			body:           planComment(managedRepo, "looks good"),
+			wantMessage:    "no SchemaBot command found",
+			wantStatus:     "processed",
+			wantMetricRepo: managedRepo,
+		},
+		{
+			name:           "unsupported event from a managed repository",
+			eventType:      "ping",
+			body:           ping(managedRepo),
+			wantMessage:    "event type 'ping' ignored",
+			wantStatus:     "ignored",
+			wantMetricRepo: managedRepo,
+		},
+	}
+	for _, tc := range scenarios {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := newDispatchMetricsReader(t)
+			secret := []byte("single-app-secret")
+			cfg := &api.ServerConfig{Repos: map[string]api.RepoConfig{managedRepo: {}}}
+			svc := api.New(&emptyStorage{}, cfg, nil, testLogger())
+			h := NewHandler(svc, &fakeClientFactory{}, secret, testLogger())
+
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook", bytes.NewReader(tc.body))
+			req.Header.Set("X-GitHub-Event", tc.eventType)
+			req.Header.Set(headerSignature256, signWebhookBody(secret, tc.body))
+			rr := httptest.NewRecorder()
+			h.ServeHTTP(rr, req)
+			require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+			require.Contains(t, rr.Body.String(), tc.wantMessage, "the delivery must take the handler path this case is about")
+
+			points := collectCounterPoints(t, reader, "schemabot.webhook.events_total")
+			require.Len(t, points, 1, "the delivery must record exactly one webhook event")
+			assertStringAttr(t, points[0].Attributes, "status", tc.wantStatus)
+			assertStringAttr(t, points[0].Attributes, "event_type", tc.eventType)
+			repository, hasRepository := points[0].Attributes.Value(attribute.Key("repository"))
+			if tc.wantMetricRepo == "" {
+				assert.False(t, hasRepository,
+					"an unmanaged repository's name must not become an attribute value, got %q", repository.AsString())
+				return
+			}
+			require.True(t, hasRepository, "a managed repository keeps its name on the series")
+			assert.Equal(t, tc.wantMetricRepo, repository.AsString())
+		})
+	}
 }
 
 func TestFactoryForRepo_MultiAppResolution(t *testing.T) {

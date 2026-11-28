@@ -30,7 +30,7 @@ import (
 func TestUpsertPlanCheckRecord_VSchemaOnlyPlanRequiresApply(t *testing.T) {
 	ctx := t.Context()
 
-	db, err := sql.Open("mysql", e2eSchemabotDSN)
+	db, err := sql.Open("block-mysql", e2eSchemabotDSN)
 	require.NoError(t, err)
 	require.NoError(t, db.PingContext(ctx))
 	t.Cleanup(func() { assert.NoError(t, db.Close()) })
@@ -64,7 +64,7 @@ func TestUpsertPlanCheckRecord_VSchemaOnlyPlanRequiresApply(t *testing.T) {
 	mux.HandleFunc("GET /repos/"+repo+"/pulls/7", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
 			Head: &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new(headSHA)},
-			Base: &gh.PullRequestBranch{Ref: new("main"), SHA: new("base456")},
+			Base: &gh.PullRequestBranch{Ref: new("main"), SHA: new("base456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
 			User: &gh.User{Login: new("testuser")},
 		})
 	})
@@ -74,7 +74,7 @@ func TestUpsertPlanCheckRecord_VSchemaOnlyPlanRequiresApply(t *testing.T) {
 	require.NoError(t, err)
 	installClient := ghclient.NewInstallationClient(ghc, logger)
 	factory := &fakeClientFactory{client: installClient}
-	h := NewHandler(svc, factory, nil, logger)
+	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 
 	schema := &ghclient.SchemaRequestResult{
 		Repository:  repo,

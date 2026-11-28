@@ -76,13 +76,23 @@ const (
 
 // Handler processes GitHub webhook events.
 type Handler struct {
-	service   *api.Service
-	ghClients github.ClientSet
+	service         *api.Service
+	ghClients       github.ClientSet
+	prPlanDiscovery prPlanDiscoveryCache
+
+	// shardedPlans is the sharded plan cache every comment render this
+	// handler starts shares; see shardedPlanCache. Nil (a Handler built
+	// without its constructor) reads storage on every render.
+	shardedPlans *shardedPlanCache
 
 	// transientPlanRetryDelay overrides the pause before retrying a plan
 	// request that failed with transient remote unavailability. Zero means
 	// the package default.
 	transientPlanRetryDelay time.Duration
+
+	// terminalCheckRefreshTimeoutOverride overrides how long one terminal-apply
+	// check refresh may take. Zero means terminalCheckRefreshTimeout.
+	terminalCheckRefreshTimeoutOverride time.Duration
 
 	// participantNudgeRefoldDelay overrides the pause before the second
 	// aggregate re-fold after a participant-comment nudge. Zero means the
@@ -124,6 +134,24 @@ type Handler struct {
 	// (single- and multi-App) unchanged.
 	repoWebhookSecret []byte
 
+	// previousWebhookSecretsByApp and previousRepoWebhookSecret hold the
+	// secrets being rotated out, keyed like webhookSecretsByApp. A delivery
+	// that fails verification against the current secret is accepted when it
+	// verifies against the previous one, so a rotation does not refuse the
+	// deliveries GitHub still signs with the old secret. Empty when no
+	// rotation is in progress.
+	previousWebhookSecretsByApp map[string][]byte
+	previousRepoWebhookSecret   []byte
+
+	// insecureSkipSignatureVerification is the explicit opt-in to accept
+	// unsigned deliveries in single-App mode when no webhook secret is
+	// configured. Set by WithInsecureSkipSignatureVerification.
+	insecureSkipSignatureVerification bool
+
+	// unsignedDeliveryWarnOnce limits the "signature verification skipped"
+	// warning to one log line per Handler rather than one per delivery.
+	unsignedDeliveryWarnOnce sync.Once
+
 	durableWebhookDispatch      bool
 	durableWebhookDriverCount   int
 	durableWebhookPollInterval  time.Duration
@@ -133,11 +161,22 @@ type Handler struct {
 	durableWebhookCancel        context.CancelFunc
 	durableWebhookWake          chan struct{}
 	durableWebhookWg            sync.WaitGroup
+	// durableWebhookClaims holds the log identity of every delivery this
+	// process's drivers currently have claimed, so a shutdown drain that
+	// expires can name the inbox rows it walked away from rather than only
+	// counting them. It has a lock of its own because the drivers write it on
+	// every claim, while durableWebhookMu guards the dispatch lifecycle.
+	durableWebhookClaimMu sync.Mutex
+	durableWebhookClaims  map[string][]any
 	// durableWebhookProcessOverride is a test seam that replaces
 	// processDurableWebhookEvent so driver finish-path behavior (for example
 	// refusing to complete a delivery after lease loss) can be exercised
 	// deterministically. Production code never sets it.
 	durableWebhookProcessOverride func(ctx context.Context, event *storage.WebhookEvent) (retry bool, err error)
+	// durableWebhookRetryJitterOverride is a test seam that replaces
+	// durableWebhookRetryJitter so the random spread on a retry wait is
+	// deterministic. Production code never sets it.
+	durableWebhookRetryJitterOverride func(limit time.Duration) time.Duration
 
 	// inProcessWebhookCount tracks the detached goSafe goroutines that
 	// non-durable event paths (issue_comment, participant_nudge, check_run,
@@ -167,11 +206,21 @@ type Handler struct {
 	// the count to zero. Nil when no drain is waiting.
 	inProcessWebhookDrained chan struct{}
 
-	webhookReconciler        bool
-	webhookReconcileInterval time.Duration
-	webhookReconcileLookback time.Duration
-	webhookReconcileGrace    time.Duration
-	webhookReconcileMaxPages int
+	webhookReconciler         bool
+	webhookReconcileSynthesis bool
+	webhookReconcileInterval  time.Duration
+	webhookReconcileLookback  time.Duration
+	webhookReconcileGrace     time.Duration
+	webhookReconcileMaxPages  int
+	webhookReconcileScanClaim time.Duration
+
+	checkSuiteRecovery      bool
+	checkSuiteRecoveryGrace time.Duration
+
+	// synchronizeQuietPeriod defers each durable synchronize delivery by this
+	// long after receipt, so a later push in the same burst supersedes it
+	// before it plans. Zero dispatches synchronize deliveries immediately.
+	synchronizeQuietPeriod time.Duration
 
 	// Merge gate processor lifecycle (see merge_gate.go). The intervals
 	// have package defaults set at construction; tests override them directly.
@@ -207,6 +256,53 @@ func WithRepoWebhookSecret(secret []byte) HandlerOption {
 	}
 }
 
+// WithPreviousWebhookSecrets sets the App webhook secrets being rotated out,
+// keyed by App logical name like the current secrets (defaultAppName in
+// single-App mode). A delivery signed with one of them is accepted alongside
+// one signed with the current secret. Empty entries are ignored.
+func WithPreviousWebhookSecrets(secretsByApp map[string][]byte) HandlerOption {
+	return func(h *Handler) {
+		for name, secret := range secretsByApp {
+			if len(secret) == 0 {
+				continue
+			}
+			if h.previousWebhookSecretsByApp == nil {
+				h.previousWebhookSecretsByApp = make(map[string][]byte, len(secretsByApp))
+			}
+			h.previousWebhookSecretsByApp[name] = secret
+		}
+	}
+}
+
+// WithPreviousWebhookSecret sets the App webhook secret being rotated out in
+// single-App mode. Empty is a no-op.
+func WithPreviousWebhookSecret(secret []byte) HandlerOption {
+	return WithPreviousWebhookSecrets(map[string][]byte{defaultAppName: secret})
+}
+
+// WithPreviousRepoWebhookSecret sets the repo-webhook secret being rotated
+// out. A repository-targeted delivery signed with it is accepted alongside one
+// signed with the current repo-webhook secret. Empty is a no-op.
+func WithPreviousRepoWebhookSecret(secret []byte) HandlerOption {
+	return func(h *Handler) {
+		if len(secret) > 0 {
+			h.previousRepoWebhookSecret = secret
+		}
+	}
+}
+
+// WithInsecureSkipSignatureVerification states that this handler is meant to
+// accept unsigned deliveries when no webhook secret is configured. It is for
+// tests and local harnesses only; a deployment that receives deliveries from
+// GitHub must configure a webhook secret instead. Without a secret and without
+// this option, the handler still accepts unsigned deliveries today and logs a
+// warning, and a future release will refuse them.
+func WithInsecureSkipSignatureVerification() HandlerOption {
+	return func(h *Handler) {
+		h.insecureSkipSignatureVerification = true
+	}
+}
+
 // WithDurableWebhookDispatch enables the durable webhook inbox path for events
 // that have been moved out of the request path. Unsupported events keep using
 // their existing synchronous or fire-and-forget handlers.
@@ -219,14 +315,80 @@ func WithDurableWebhookDispatch() HandlerOption {
 // WithWebhookReconciler enables the webhook reconciliation loop. It does two
 // things per pass: (1) an active stuck-processing sweep that terminalizes inbox
 // rows wedged past the attempt cap so they emit failures and become
-// redeliverable, and (2) a report-only scan of recently updated open PRs in
-// registered repositories that reports PR heads with no corresponding inbox
-// delivery (no rows are synthesized). Only the missing-delivery scan is
-// report-only. It takes effect alongside WithDurableWebhookDispatch, whose
+// redeliverable, and (2) a scan of recently updated open PRs in registered
+// repositories that detects PR heads with no corresponding inbox delivery. The
+// missing-delivery scan is report-only unless WithWebhookReconcileSynthesis is
+// also set. It takes effect alongside WithDurableWebhookDispatch, whose
 // lifecycle it shares.
 func WithWebhookReconciler() HandlerOption {
 	return func(h *Handler) {
 		h.webhookReconciler = true
+	}
+}
+
+// WithWebhookReconcileSynthesis makes the reconciler's missing-delivery scan
+// enforcing: for each open PR head that no inbox delivery covers it
+// synthesizes a pull_request-equivalent inbox row (deterministic delivery GUID derived from
+// repo, PR, and head SHA; naturally deduped per head) that the durable
+// dispatcher plans through the ordinary auto-plan flow. Without this option
+// the scan only reports misses. It takes effect only alongside
+// WithWebhookReconciler.
+func WithWebhookReconcileSynthesis() HandlerOption {
+	return func(h *Handler) {
+		h.webhookReconcileSynthesis = true
+	}
+}
+
+// WithWebhookReconcileScanBounds sizes the reconciler's missing-delivery scan:
+// maxPages is the per-repository page budget of one reconcile pass and
+// lookback is how far back in update time the scan covers. Raising the budget
+// or shortening the lookback is the remedy when the scan is chronically
+// truncated (see the reconcile_scan_truncated_total metric). A budget below
+// MinWebhookReconcileMaxPages or a non-positive lookback leaves the
+// corresponding default in place.
+func WithWebhookReconcileScanBounds(maxPages int, lookback time.Duration) HandlerOption {
+	return func(h *Handler) {
+		if maxPages >= MinWebhookReconcileMaxPages {
+			h.webhookReconcileMaxPages = maxPages
+		}
+		if lookback > 0 {
+			h.webhookReconcileLookback = lookback
+		}
+	}
+}
+
+// WithCheckSuiteRecovery feeds check_suite.requested deliveries into the
+// durable inbox as a redundant convergence signal: each is enqueued with a
+// not-before time (the recovery grace) and, once claimable, synthesizes a
+// recovery delivery for any open PR still at the suite head whose auto-plan
+// coverage is missing. It takes effect only alongside
+// WithDurableWebhookDispatch; without that, check_suite deliveries are
+// acknowledged and ignored.
+func WithCheckSuiteRecovery() HandlerOption {
+	return func(h *Handler) {
+		h.checkSuiteRecovery = true
+	}
+}
+
+// DefaultSynchronizeQuietPeriod is the quiet period the server gives a
+// durable synchronize delivery when the operator does not set one. It is long
+// enough to cover the pushes of one stacked-branch rebase or a quick series of
+// fix-up commits, and short enough that a lone push is planned promptly.
+const DefaultSynchronizeQuietPeriod = 15 * time.Second
+
+// WithSynchronizeQuietPeriod defers every durable pull_request synchronize
+// delivery until the quiet period after its receipt has passed. A push that
+// follows within the window is in the inbox by the time the earlier delivery
+// is claimed, so the earlier delivery is superseded at claim time, once the
+// live PR confirms its head is no longer current, and only the newest head of
+// a burst is planned. Opened and reopened deliveries are never deferred. A
+// non-positive period is a no-op, leaving synchronize deliveries immediately
+// claimable. It takes effect only alongside WithDurableWebhookDispatch.
+func WithSynchronizeQuietPeriod(period time.Duration) HandlerOption {
+	return func(h *Handler) {
+		if period > 0 {
+			h.synchronizeQuietPeriod = period
+		}
 	}
 }
 
@@ -276,12 +438,16 @@ func NewHandlerWithDispatch(service *api.Service, ghClients github.ClientSet, we
 		mergeGateLeaseDuration:      defaultMergeGateLeaseDuration,
 		mergeGateSweepLookback:      defaultMergeGateSweepLookback,
 		mergeGateKick:               make(chan struct{}, 1),
+		webhookReconcileScanClaim:   defaultWebhookReconcileScanClaim,
+		checkSuiteRecoveryGrace:     defaultCheckSuiteRecoveryGrace,
 		priorEnvCheckMaxAttempts:    defaultPriorEnvCheckMaxAttempts,
 		priorEnvCheckRetryInterval:  defaultPriorEnvCheckRetryInterval,
+		shardedPlans:                newShardedPlanCache(),
 	}
 	for _, opt := range opts {
 		opt(h)
 	}
+	h.warnIgnoredPreviousSecrets()
 
 	// Register recovery callback so the operator can attach comment observers
 	// before resuming recovered applies.
@@ -303,26 +469,42 @@ func NewHandlerWithDispatch(service *api.Service, ghClients github.ClientSet, we
 				"apply_id", apply.ApplyIdentifier,
 				"repo", apply.Repository,
 				"pr", apply.PullRequest)
-			service.SetApplyObserver(apply.Database, apply.Deployment, apply.Environment, apply.ID,
-				NewCommentObserver(CommentObserverConfig{
-					GHClient:       factory,
-					Storage:        service.Storage(),
-					Repo:           apply.Repository,
-					PR:             apply.PullRequest,
-					InstallationID: apply.InstallationID,
-					ApplyID:        apply.ID,
-					ApplyLease:     apply.Lease(),
-					SupportChannel: h.supportChannel(),
-					Tenant:         h.deploymentTenant(),
-					Logger:         logger,
-					OnTerminalHook: func(a *storage.Apply) {
-						h.refreshChecksForTerminalApply(context.Background(), a, "recovered apply")
-					},
-				}))
+			cfg := h.commentObserverConfig(factory, apply.Repository, apply.PullRequest, apply.InstallationID)
+			cfg.ApplyID = apply.ID
+			cfg.ApplyLease = apply.Lease()
+			cfg.OnTerminalHook = func(a *storage.Apply) {
+				h.refreshChecksForTerminalApply(context.Background(), a, "recovered apply")
+			}
+			service.SetApplyObserver(apply.Database, apply.Deployment, apply.Environment, apply.ID, NewCommentObserver(cfg))
 		}
 
+		// A stopped apply's Check Run says it is stopped. When a driver claims
+		// it again, republish the aggregate so the run follows the apply back
+		// to in progress. The publish runs off the drive's goroutine on a copy
+		// of the apply: the drive mutates its own copy as it runs, and it must
+		// not wait on GitHub before the copy starts again.
+		service.OnStoppedApplyClaimed = func(apply *storage.Apply) {
+			if apply.Repository == "" || apply.PullRequest == 0 || apply.InstallationID == 0 {
+				logger.Debug("stopped apply claimed; no Check Run to refresh: apply has no GitHub destination",
+					"apply_id", apply.ApplyIdentifier,
+					"database", apply.Database,
+					"environment", apply.Environment)
+				return
+			}
+			claimed := *apply
+			h.goSafe(claimed.Repository, claimed.PullRequest, claimed.InstallationID, "", func() {
+				h.republishAggregateForHeldCheck(context.Background(), &claimed, "stopped apply claimed")
+			})
+		}
+
+		// A stop that withdraws a queued start leaves the apply stopped, so no
+		// drive runs to update the PR; tell it the start was withdrawn.
+		service.OnPRSchemaAdmission = h.admitPRSchemaDispatch
+		service.OnQueuedStartWithdrawn = h.reportQueuedStartWithdrawn
+
 		// Register the aggregate terminal-summary callback, invoked by the
-		// operator that won the aggregate projection CAS. A multi-operation apply
+		// operator that won the aggregate projection CAS and by the
+		// retryable-expiry pass for each apply it settles. A multi-operation apply
 		// suppresses the per-driver observer, so this is its only summary
 		// publisher; a single-operation apply reaches it from paths with no live
 		// observer (stop reconciliation), where the summary-marker claim keeps
@@ -345,20 +527,12 @@ func NewHandlerWithDispatch(service *api.Service, ghClients github.ClientSet, we
 				"repo", apply.Repository,
 				"pr", apply.PullRequest,
 				"state", apply.State)
-			obs := NewAggregateTerminalCommentObserver(CommentObserverConfig{
-				GHClient:       factory,
-				Storage:        service.Storage(),
-				Repo:           apply.Repository,
-				PR:             apply.PullRequest,
-				InstallationID: apply.InstallationID,
-				ApplyID:        apply.ID,
-				SupportChannel: h.supportChannel(),
-				Tenant:         h.deploymentTenant(),
-				Logger:         logger,
-				OnTerminalHook: func(a *storage.Apply) {
-					h.refreshChecksForTerminalApply(context.Background(), a, "aggregate terminal apply")
-				},
-			})
+			cfg := h.commentObserverConfig(factory, apply.Repository, apply.PullRequest, apply.InstallationID)
+			cfg.ApplyID = apply.ID
+			cfg.OnTerminalHook = func(a *storage.Apply) {
+				h.refreshChecksForTerminalApply(context.Background(), a, "aggregate terminal apply")
+			}
+			obs := NewAggregateTerminalCommentObserver(cfg)
 			obs.OnTerminal(apply, tasks)
 			return nil
 		}
@@ -373,13 +547,121 @@ func NewHandlerWithDispatch(service *api.Service, ghClients github.ClientSet, we
 	return h
 }
 
+// terminalCheckRefreshTimeout bounds one terminal-apply check refresh: the
+// stored check write, the PR head read, and the aggregate Check Run publish.
+// The observer hooks that call it run on an apply's drive path with no deadline
+// of their own. Each GitHub request has its own limit, but a refresh makes
+// several in a row and its storage calls have none, so without this bound a
+// slow GitHub or an unresponsive storage call would hold that path for as long
+// as they take.
+//
+// A refresh cut short fails closed, and what retries it depends on where the
+// cut falls. Before the stored check write is confirmed, the stored check stays
+// in progress: merge stays blocked and terminal check reconciliation retries
+// the refresh. After it, the stored check is complete, so reconciliation no
+// longer finds the apply, and the Check Run keeps showing the apply as running.
+// That also blocks merge, and it lasts until the aggregate is folded again: a
+// fold that fails arms a bounded re-fold on an aggregate leader or an
+// environment-scoped deployment, and anywhere else the Check Run waits for the
+// next event on the PR.
+//
+// The bound applies to each apply, so a terminal check reconciliation pass
+// waits at most this long on one stuck apply before moving to the next. A pass
+// in which every apply is stuck still takes this long for each of them.
+//
+// The bound is deliberately shorter than the longest the GitHub client could
+// spend on the refresh's requests if each one used its own limit and every
+// retry the client allows. The client's retries give way to the caller's
+// deadline by design, and the aggregate re-fold, which makes the same head read
+// and fold, runs under a shorter deadline than this one. A longer bound would
+// hold the drive path, and each apply of a reconciliation pass, for that much
+// longer while GitHub is slow.
+const terminalCheckRefreshTimeout = time.Minute
+
+// errTerminalCheckRefreshTimedOut is the cause of a refresh context that ended
+// at the refresh's own deadline, as opposed to one its caller ended.
+var errTerminalCheckRefreshTimedOut = errors.New("terminal check refresh reached its deadline")
+
+// What a terminal check refresh that reached its deadline leaves on the PR,
+// by how far it got.
+const (
+	terminalCheckRefreshCutBeforeStoredCheck = "terminal check refresh reached its deadline before the stored check write was confirmed; stored check state still in progress blocks merge and is retried by terminal check reconciliation"
+	terminalCheckRefreshCutAfterStoredCheck  = "terminal check refresh reached its deadline after stored check state was completed; terminal check reconciliation does not retry it, so a Check Run still showing the apply as running blocks merge until the aggregate is folded again"
+	terminalCheckRefreshCutOnStoppedApply    = "terminal check refresh reached its deadline while republishing a stopped apply's Check Run; the stored check stays in progress and blocks merge, and a Check Run still showing the apply as running is corrected when the aggregate is folded again"
+)
+
+func (h *Handler) terminalCheckRefreshDeadline() time.Duration {
+	if h.terminalCheckRefreshTimeoutOverride > 0 {
+		return h.terminalCheckRefreshTimeoutOverride
+	}
+	return terminalCheckRefreshTimeout
+}
+
+// warnIfTerminalCheckRefreshTimedOut logs outcome when the refresh's own
+// deadline ended ctx. Each step a cut-short refresh fails logs its own error,
+// but none of them says the deadline was the cause or what the PR is left
+// showing. storedCheckCompleted reports whether the stored check write landed.
+func (h *Handler) warnIfTerminalCheckRefreshTimedOut(ctx context.Context, a *storage.Apply, logCtx, outcome string, storedCheckCompleted bool) {
+	if errors.Is(context.Cause(ctx), errTerminalCheckRefreshTimedOut) {
+		h.logger.Warn(outcome, append(a.LogAttrs(),
+			"context", logCtx,
+			"deadline", h.terminalCheckRefreshDeadline(),
+			"stored_check_completed", storedCheckCompleted)...)
+	}
+}
+
 // refreshChecksForTerminalApply updates the stored check record for a terminal
 // apply result and refreshes the GitHub aggregate Check Run. It drives every
 // identifier and side effect from the apply it is handed so logs and check
 // updates never mix fields from two apply instances. logCtx names the caller
 // (e.g. "recovered apply") so operators can tell which path refreshed the check.
 func (h *Handler) refreshChecksForTerminalApply(ctx context.Context, a *storage.Apply, logCtx string) {
-	checkFields := func() []any {
+	ctx, cancel := context.WithTimeoutCause(ctx, h.terminalCheckRefreshDeadline(), errTerminalCheckRefreshTimedOut)
+	defer cancel()
+	fields := applyCheckLogFields(a, logCtx)
+	updated, err := h.updateCheckRecordForApplyResult(ctx, a.Repository, a.PullRequest, a)
+	if err != nil {
+		h.logger.Error("observer: failed to update check record for terminal apply",
+			append(fields(), "error", err)...)
+		h.warnIfTerminalCheckRefreshTimedOut(ctx, a, logCtx, terminalCheckRefreshCutBeforeStoredCheck, false)
+		return
+	}
+	if state.IsState(a.State, state.Apply.Stopped) {
+		// A stopped apply leaves its stored check in_progress, so the write
+		// above changes nothing, but the Check Run still says the apply is
+		// running. Republish it so the PR shows the apply as stopped while merge
+		// stays blocked. No re-plan follows: the stopped apply still holds its
+		// check, so a plan for a newer head would be refused until the apply is
+		// started or cancelled.
+		h.republishAggregateForHeldCheck(ctx, a, logCtx)
+		h.warnIfTerminalCheckRefreshTimedOut(ctx, a, logCtx, terminalCheckRefreshCutOnStoppedApply, false)
+		return
+	}
+	if !updated {
+		h.logger.Debug("observer: skipping aggregate check update for terminal apply, apply no longer owns check state",
+			fields()...)
+		return
+	}
+	checkRecord, prInfo, published := h.publishApplyAggregate(ctx, a, fields, false)
+	h.warnIfTerminalCheckRefreshTimedOut(ctx, a, logCtx, terminalCheckRefreshCutAfterStoredCheck, true)
+	if !published || prInfo == nil {
+		return
+	}
+	h.replanAfterTerminalApply(a, checkRecord, prInfo)
+}
+
+// republishAggregateForHeldCheck republishes the aggregate Check Run for an
+// apply that holds its stored check in_progress across a stop and a resume, so
+// the Check Run follows the apply between stopped and running. The stored check
+// state is not written. An apply whose check another apply has since claimed
+// has nothing to show and is skipped.
+func (h *Handler) republishAggregateForHeldCheck(ctx context.Context, a *storage.Apply, logCtx string) {
+	h.publishApplyAggregate(ctx, a, applyCheckLogFields(a, logCtx), true)
+}
+
+// applyCheckLogFields returns the identifiers every apply check refresh logs.
+func applyCheckLogFields(a *storage.Apply, logCtx string) func() []any {
+	return func() []any {
 		return []any{
 			"apply_id", a.ApplyIdentifier,
 			"repo", a.Repository,
@@ -389,36 +671,262 @@ func (h *Handler) refreshChecksForTerminalApply(ctx context.Context, a *storage.
 			"context", logCtx,
 		}
 	}
-	updated, err := h.updateCheckRecordForApplyResult(ctx, a.Repository, a.PullRequest, a)
-	if err != nil {
-		h.logger.Error("observer: failed to update check record for terminal apply",
-			append(checkFields(), "error", err)...)
-		return
-	}
-	if !updated {
-		h.logger.Debug("observer: skipping aggregate check update for terminal apply, apply no longer owns check state",
-			checkFields()...)
-		return
-	}
+}
+
+// publishApplyAggregate republishes the aggregate Check Run for the PR apply a
+// belongs to, on the commit the PR is gated on. It returns the stored check
+// state and the PR head it read, so a terminal refresh can decide whether a
+// re-plan is owed; prInfo is nil when the head could not be read and the
+// publish fell back to the apply's own commit. ownedOnly skips the publish when
+// the stored check state belongs to another apply. published is false when
+// nothing was published. The outcome publishes even when the PR closes while
+// it is being published, since it reports what the apply did (MG-11).
+func (h *Handler) publishApplyAggregate(ctx context.Context, a *storage.Apply, fields func() []any, ownedOnly bool) (checkRecord *storage.Check, prInfo *github.PullRequestInfo, published bool) {
+	ctx = withApplyOutcomePublication(ctx)
 	ghInstClient, err := h.clientForRepo(a.Repository, a.InstallationID)
 	if err != nil {
-		h.logger.Warn("observer: aggregate check not refreshed for terminal apply; cannot resolve GitHub App client",
-			append(checkFields(), "error", err)...)
-		return
+		h.logger.Warn("observer: aggregate check not refreshed for apply; cannot resolve GitHub App client",
+			append(fields(), "error", err)...)
+		return nil, nil, false
 	}
-	checkRecord, err := h.service.Storage().Checks().Get(ctx, a.Repository, a.PullRequest, a.Environment, a.DatabaseType, a.Database)
+	checkRecord, err = h.service.Storage().Checks().Get(ctx, a.Repository, a.PullRequest, a.Environment, a.DatabaseType, a.Database)
 	if err != nil {
-		h.logger.Warn("observer: aggregate check not refreshed for terminal apply; failed to load stored check state",
-			append(checkFields(), "error", err)...)
-		return
+		h.logger.Warn("observer: aggregate check not refreshed for apply; failed to load stored check state",
+			append(fields(), "error", err)...)
+		return nil, nil, false
 	}
 	if checkRecord == nil {
-		h.logger.Debug("observer: no stored check state for terminal apply; nothing to refresh",
-			checkFields()...)
+		h.logger.Debug("observer: no stored check state for apply; nothing to refresh",
+			fields()...)
+		return nil, nil, false
+	}
+	if ownedOnly && checkRecord.ApplyID != a.ID {
+		h.logger.Debug("observer: skipping aggregate check update, another apply owns the stored check state",
+			append(fields(), "check_apply_id", checkRecord.ApplyID)...)
+		return nil, nil, false
+	}
+	// The stored row names the commit the apply started on. Which commit
+	// carries the update, and whether a re-plan is owed, turn on where the PR
+	// is now, so read the head uncached rather than trusting the row.
+	prInfo, err = ghInstClient.FetchPullRequestNoCache(ctx, a.Repository, a.PullRequest)
+	if err != nil {
+		// The update still has to land somewhere, and the apply's own commit is
+		// the only one left in hand. The fold makes its own read and publishes
+		// there only while that commit is still the head; if it has moved, the
+		// fold skips and this update is not recorded on any commit the PR is
+		// gated on. Name the target so an operator can tell the two apart.
+		h.logger.Warn("apply's aggregate refresh targets the apply's commit and no re-plan is considered: could not read the PR head",
+			append(fields(), "check_head_sha", checkRecord.HeadSHA, "error", err)...)
+		h.updateAggregateCheck(ctx, ghInstClient, a.Repository, a.PullRequest, checkRecord.HeadSHA)
+		return checkRecord, nil, true
+	}
+	h.updateAggregateCheck(publishHeadCtx(ctx, a, prInfo), ghInstClient, a.Repository, a.PullRequest, aggregatePublishSHA(checkRecord, prInfo))
+	return checkRecord, prInfo, true
+}
+
+// publishHeadCtx seeds the fold's initial currency check from the head the
+// terminal observer already read. The fold still re-verifies the head uncached
+// immediately before publication, and configured publishers retry a moving head.
+// An empty head seeds nothing, so the fold performs its own initial read.
+func publishHeadCtx(ctx context.Context, a *storage.Apply, prInfo *github.PullRequestInfo) context.Context {
+	if prInfo.HeadSHA == "" {
+		return ctx
+	}
+	return withExpectedPRTarget(github.WithPRInfo(ctx, a.Repository, a.PullRequest, prInfo), a.Repository, a.PullRequest, prInfo)
+}
+
+// aggregatePublishSHA picks the commit a terminal apply's aggregate is
+// published on.
+//
+// The stored row names the commit the apply started on. Publishing there once
+// the PR head has moved puts the outcome on a Check Run GitHub no longer
+// displays or gates, leaving the run an operator is actually looking at showing
+// whatever it last said. It matters most for an apply that ends owing a
+// reconciliation: no re-plan follows that one by design, so the publish is the
+// only chance to state the block on the commit the PR is gated on.
+//
+// The stored commit stays the fallback for a head GitHub did not report,
+// because an empty SHA is one the fold rejects outright rather than compares.
+// It buys a publish only while the stored commit is still the head; past that
+// the fold skips, so the fallback avoids an error rather than guaranteeing an
+// outcome.
+func aggregatePublishSHA(check *storage.Check, prInfo *github.PullRequestInfo) string {
+	if prInfo.HeadSHA == "" {
+		return check.HeadSHA
+	}
+	return prInfo.HeadSHA
+}
+
+// replanAfterTerminalApply re-plans a PR whose head moved while an apply held
+// its check.
+//
+// A plan that ran during the apply was refused by the guard preserving
+// in-progress apply-owned state, so the stored row is still recorded against
+// the apply's commit. The aggregate holds a row recorded for another commit as
+// blocking until results land for the current head, and nothing else produces
+// them: a terminal apply writes the row it owned, not a plan for the newer
+// commit. The apply settling is the first moment a plan for the current head
+// can be stored, which is why the re-plan belongs here — without it the PR
+// stays gated on a check no path will refresh.
+//
+// A terminal outcome that leaves the target owing an operator a reconciliation
+// is deliberately left alone: a clean plan must not replace that block.
+//
+// prInfo is the caller's uncached read of the PR, shared with the commit the
+// aggregate was just published on so both decisions see one head.
+func (h *Handler) replanAfterTerminalApply(a *storage.Apply, check *storage.Check, prInfo *github.PullRequestInfo) {
+	logFields := []any{
+		"apply_id", a.ApplyIdentifier,
+		"repo", a.Repository,
+		"pr", a.PullRequest,
+		"database", a.Database,
+		"database_type", a.DatabaseType,
+		"environment", a.Environment,
+		"check_head_sha", check.HeadSHA,
+		"head_sha", prInfo.HeadSHA,
+		"check_apply_id", check.ApplyID,
+		"check_conclusion", check.Conclusion,
+		"pr_state", prInfo.State,
+	}
+	if !replanOwedAfterTerminalApply(check, prInfo) {
+		h.logger.Debug("no re-plan after terminal apply: the stored check owes a reconciliation, already covers the PR head, or the PR is closed",
+			logFields...)
 		return
 	}
-	h.updateAggregateCheck(ctx, ghInstClient, a.Repository, a.PullRequest, checkRecord.HeadSHA)
+
+	var expected prPlanDiscoveryKey
+	if h.config().PRSchemaCapForRepo(a.Repository).Limit > 0 {
+		expected = h.prPlanDiscoveryKey(a.Repository, a.PullRequest, prInfo)
+	}
+	admission, err := h.admitPRSchemaBeforeQueue(context.Background(), a.Repository, a.PullRequest, a.InstallationID, expected)
+	if err != nil {
+		if !isPRSchemaRefusal(err) {
+			h.logger.Warn("could not verify PR database limit after apply", "repo", a.Repository, "pr", a.PullRequest, "error", err)
+		}
+		return
+	}
+
+	tenant := ""
+	if config := h.service.Config(); config != nil {
+		tenant = config.Tenant
+	}
+	h.logger.Info("re-planning after a terminal apply: the PR head moved while the apply held its check, so no plan result covers the current commit",
+		logFields...)
+	h.goSafe(a.Repository, a.PullRequest, a.InstallationID, "", func() {
+		// System-triggered: no actor to authorize. The stored check state it
+		// writes is the whole point, and the plan comment posts only when the
+		// push changed what the PR plans. It re-plans the one database the
+		// settled apply held the check for.
+		postPlanComment := h.replanPostsPlanComment(context.Background(), a, prInfo.HeadSHA)
+		h.handleMultiEnvPlan(a.Repository, a.PullRequest, a.Database, tenant, a.InstallationID, "", true, 1, postPlanComment, 0, nil, admission)
+	})
 }
+
+// replanPostsPlanComment reports whether the re-plan after a terminal apply
+// posts its plan comment.
+//
+// It compares the new head with the commit the PR's visible plan comment
+// rendered. That is usually the commit the apply started on, but a push during
+// the apply that changed schema inputs has already posted a comment for its own
+// head, even though the ownership guard kept its result out of the stored
+// check state. A visible comment that already rendered the head, or one whose
+// commit differs from the head only in files that are not schema inputs, stays:
+// the operator asked for an apply, not for a plan. A push that changed schema
+// inputs since that comment leaves the head planning something no comment has
+// shown, such as dropping an index the apply just built, so the re-plan posts.
+// When the visible comment or the range cannot be resolved it posts, so the PR
+// never keeps a comment that may no longer describe what it plans.
+func (h *Handler) replanPostsPlanComment(ctx context.Context, a *storage.Apply, headSHA string) bool {
+	logFields := append(a.LogAttrs(), "head_sha", headSHA)
+	visible, err := h.visiblePlanComment(ctx, a.Repository, a.PullRequest, a.Database, a.DatabaseType)
+	if err != nil {
+		h.logger.Warn("re-plan after terminal apply will post its plan comment because the visible plan comment could not be resolved",
+			append(logFields, "error", err)...)
+		return true
+	}
+	if visible == nil {
+		h.logger.Info("re-plan after terminal apply will post its plan comment because no visible plan comment is tracked",
+			logFields...)
+		return true
+	}
+	if visible.HeadSHA == "" {
+		h.logger.Info("re-plan after terminal apply will post its plan comment because the visible plan comment has no recorded head SHA",
+			logFields...)
+		return true
+	}
+	logFields = append(logFields, "plan_head_sha", visible.HeadSHA)
+	if visible.HeadSHA == headSHA {
+		h.logger.Info("re-plan after terminal apply keeps the visible plan comment while its outcome matches, because that comment already rendered the head",
+			logFields...)
+		return false
+	}
+	client, err := h.clientForRepo(a.Repository, a.InstallationID)
+	if err != nil {
+		h.logger.Warn("re-plan after terminal apply will post its plan comment because no GitHub client could compare the push",
+			append(logFields, "error", err)...)
+		return true
+	}
+	files, err := client.FetchChangedFilesBetween(ctx, a.Repository, visible.HeadSHA, headSHA)
+	if err != nil {
+		h.logger.Warn("re-plan after terminal apply will post its plan comment because the files changed since the visible plan comment could not be compared",
+			append(logFields, "error", err)...)
+		return true
+	}
+	if github.HasSchemaInputFiles(files) {
+		h.logger.Info("re-plan after terminal apply will post its plan comment because schema inputs changed since the visible plan comment",
+			logFields...)
+		return true
+	}
+	h.logger.Info("re-plan after terminal apply keeps the visible plan comment while its outcome matches, because no schema input changed since that comment",
+		logFields...)
+	return false
+}
+
+// replanOwedAfterTerminalApply reports whether a settled apply leaves the PR
+// with no plan result for the commit it is gated on.
+//
+// A row already on the PR head needs nothing. A closed PR has no gate left to
+// converge.
+func replanOwedAfterTerminalApply(check *storage.Check, prInfo *github.PullRequestInfo) bool {
+	return checkOpenToPlanForNewerCommit(check) &&
+		!prInfo.IsClosed() &&
+		prInfo.HeadSHA != "" &&
+		prInfo.HeadSHA != check.HeadSHA
+}
+
+// checkOpenToPlanForNewerCommit reports whether a plan computed for a newer
+// commit may replace this stored row.
+//
+// A row the terminal write left unowned is open to one: no apply is holding it
+// and no block was retained on it. A row still carrying its apply is open only
+// where that apply succeeded, because success is the one terminal outcome that
+// leaves the target holding exactly what the apply set out to put there — a
+// plan against it measures the newer commit and nothing else.
+//
+// Every other retained row is a block an operator owes a target: a cancelled
+// apply whose completed task history keeps the row claimed, a failed apply, an
+// apply whose commit removed the schema it had already applied. A plan run
+// against those targets could come back clean while the divergence it is
+// blocking on is still there, so SchemaBot never plans them on its own. The
+// block outlives the head it was recorded for until a person makes the pull
+// request and the target agree and then plans that environment (MG-10).
+func checkOpenToPlanForNewerCommit(check *storage.Check) bool {
+	if check.ApplyID == 0 {
+		return true
+	}
+	return check.Status == checkStatusCompleted && check.Conclusion == checkConclusionSuccess
+}
+
+// errGitHubAppResolution marks factoryForRepo failures. GitHub App resolution
+// is deterministic per deployment config — no configured clients, an unknown
+// repo in multi-App mode — so the same request reproduces the failure until
+// an operator fixes the config. Command cores classifying durability treat it
+// as terminal rather than re-driving. The determinism rests on two facts:
+// the handler's client set is fixed at construction, and the ServerConfig it
+// resolves against has no reload path. If either ever becomes hot-reloadable,
+// a delivery arriving mid-reload could fail transiently, and this terminal
+// classification must be revisited.
+var errGitHubAppResolution = errors.New("GitHub App resolution failed")
 
 // factoryForRepo returns the GitHub App client factory that owns the given
 // repository. In multi-App mode (ServerConfig.Apps is non-empty) the
@@ -428,19 +936,19 @@ func (h *Handler) refreshChecksForTerminalApply(ctx context.Context, a *storage.
 // repo.
 func (h *Handler) factoryForRepo(repo string) (github.GitHubClientFactory, error) {
 	if h.ghClients.Len() == 0 {
-		return nil, fmt.Errorf("no GitHub App clients configured")
+		return nil, fmt.Errorf("%w: no GitHub App clients configured", errGitHubAppResolution)
 	}
 	appName := defaultAppName
 	if cfg := h.config(); cfg != nil && len(cfg.Apps) > 0 {
 		resolved, err := cfg.ResolveGitHubAppForRepo(repo)
 		if err != nil {
-			return nil, fmt.Errorf("resolve GitHub App for repo %q: %w", repo, err)
+			return nil, fmt.Errorf("%w for repo %q: %w", errGitHubAppResolution, repo, err)
 		}
 		appName = resolved.Name
 	}
 	factory, err := h.ghClients.For(appName)
 	if err != nil {
-		return nil, fmt.Errorf("lookup GitHub App client %q for repo %q: %w", appName, repo, err)
+		return nil, fmt.Errorf("%w: lookup GitHub App client %q for repo %q: %w", errGitHubAppResolution, appName, repo, err)
 	}
 	return factory, nil
 }
@@ -467,6 +975,32 @@ func (h *Handler) deploymentTenant() string {
 	return cfg.Tenant
 }
 
+// commentObserverConfig returns the configuration every comment observer the
+// handler builds starts from: the PR it comments on, and the deployment-wide
+// settings its comments render with (cli_name, tenant, support channel, the
+// engine-log reader, the shared sharded plan cache). Building every observer
+// from here keeps a setting added to one observer from going missing on
+// another. Callers set the per-apply fields: the apply ID, its lease, cutover
+// deferral, and the terminal hook.
+func (h *Handler) commentObserverConfig(factory github.GitHubClientFactory, repo string, pr int, installationID int64) CommentObserverConfig {
+	return CommentObserverConfig{
+		GHClient:         factory,
+		Storage:          h.service.Storage(),
+		Repo:             repo,
+		PR:               pr,
+		InstallationID:   installationID,
+		SupportChannel:   h.supportChannel(),
+		CLIName:          h.cliName(),
+		Tenant:           h.deploymentTenant(),
+		EngineLogs:       h.engineLogReader(),
+		OperationsAtOnce: h.operationsAtOnce(),
+		shardedPlans:     h.shardedPlans,
+		Logger:           h.logger,
+
+		OnTargetsFinishedHook: h.rolloutTargetsFinishedHook(),
+	}
+}
+
 // clientForRepo returns an installation-scoped GitHub client for the App
 // that owns the given repository. Callers that already have a factory in
 // scope should use it directly; this is the convenience for the common
@@ -479,10 +1013,66 @@ func (h *Handler) clientForRepo(repo string, installationID int64) (*github.Inst
 	return factory.ForInstallation(installationID)
 }
 
-// ReconcileMissingSummaryComments repairs the apply_comments outbox on startup.
-// It finds recently terminal applies (including stopped) with a progress
-// comment but no summary comment, then posts the missing summary so the PR
-// shows the final result after a restart. Each repair goes through the atomic
+// terminalCheckReconcileBatch bounds how many stranded checks one
+// reconciliation pass refreshes; the rest wait for the next pass.
+const terminalCheckReconcileBatch = 100
+
+// summaryReconcileBatch bounds how many missing summaries one reconciliation
+// pass posts. Each repair is a GitHub post that can wait out a request timeout,
+// and the pass runs ahead of the inbox sweeps, so a backlog drains over several
+// passes instead of holding the rest of the pass behind it.
+const summaryReconcileBatch = 25
+
+// ReconcileTerminalApplyOutcomes repairs what a terminal apply owes its PR when
+// the publisher that should have delivered it failed or never ran: the summary
+// comment, then the check. It runs at startup and on every webhook reconcile
+// pass. The two repairs are independent, because either half of a terminal
+// publish can fail without the other.
+//
+// Each repair is driven by stored state, so it retries exactly what storage
+// still records as undelivered: a summary with no recorded comment, and stored
+// check state still in progress. A GitHub Check Run write that fails after
+// stored check state completed is not visible to this scan; its retry is the
+// aggregate fold's bounded re-fold.
+func (h *Handler) ReconcileTerminalApplyOutcomes(ctx context.Context) {
+	h.ReconcileMissingSummaryComments(ctx)
+	h.ReconcileTerminalApplyChecks(ctx)
+}
+
+// ReconcileTerminalApplyChecks completes stored check state, and the GitHub
+// Check Run built from it, for terminal applies whose terminal check refresh
+// never landed. Such an apply's check stays "in progress" on the PR, and
+// blocks it, until this runs. The refresh is the same one every terminal
+// publisher runs, so a check another writer completed first is a no-op.
+func (h *Handler) ReconcileTerminalApplyChecks(ctx context.Context) {
+	if h.service == nil {
+		h.logger.Debug("skipping terminal check reconciliation without service")
+		return
+	}
+	applies, err := h.service.Storage().Applies().FindTerminalWithInProgressCheck(ctx, terminalCheckReconcileBatch)
+	if err != nil {
+		h.logger.Error("terminal check reconciliation skipped this pass; terminal applies whose stored check state is still in progress stay unrepaired until the next pass",
+			"error", err)
+		return
+	}
+	if len(applies) == 0 {
+		h.logger.Debug("no terminal applies with in-progress stored check state found")
+		return
+	}
+	h.logger.Info("found terminal applies with in-progress stored check state", "count", len(applies))
+	for _, apply := range applies {
+		h.logger.Info("completing stored check state for terminal apply", apply.LogAttrs()...)
+		h.refreshChecksForTerminalApply(ctx, apply, "terminal check reconciliation")
+	}
+}
+
+// ReconcileMissingSummaryComments repairs the apply_comments outbox. It finds
+// recently terminal applies (including stopped) with a progress comment but no
+// summary comment, then posts the missing summary so the PR shows the final
+// result after a restart or a failed publish. An apply qualifies only once it
+// has been terminal for the stale-claim window, so the repair never races the
+// live publisher still delivering it, including the cutover path, which edits
+// the cutover comment into the summary rather than posting under the claim. Each repair goes through the atomic
 // summary-marker claim, so a publisher racing this reconciler — or another
 // pod's reconciler — still yields exactly one summary; a claim sentinel left
 // by a publisher that crashed before posting is taken over once stale.
@@ -492,9 +1082,9 @@ func (h *Handler) ReconcileMissingSummaryComments(ctx context.Context) {
 		return
 	}
 
-	applies, err := h.service.Storage().Applies().FindMissingSummaryComment(ctx)
+	applies, err := h.service.Storage().Applies().FindMissingSummaryComment(ctx, storage.SummaryClaimStaleAfter, summaryReconcileBatch)
 	if err != nil {
-		h.logger.Error("summary comment reconciliation skipped this startup; terminal applies (including stopped) missing a summary comment stay unrepaired until the next restart",
+		h.logger.Error("summary comment reconciliation skipped this pass; terminal applies (including stopped) missing a summary comment stay unrepaired until the next pass",
 			"error", err)
 		return
 	}
@@ -534,9 +1124,20 @@ func (h *Handler) ReconcileMissingSummaryComments(ctx context.Context) {
 				"apply_id", apply.ApplyIdentifier, "error", err)
 			ops = nil
 		}
+		// Everything read from storage is resolved once, before the body is
+		// rendered: summaryWithFailureLogs can render it twice, and a
+		// best-effort read that failed on the second pass would silently drop
+		// a section from the body actually posted.
 		released := releasedForApply(ctx, h.service.Storage(), apply, ops, h.logger)
-		summaryBase := formatApplySummaryComment(apply, ops, released, tasks, resolveDisplayByOperation(ctx, h.service.Storage(), apply, ops), nil, h.deploymentTenant())
-		summaryBody := summaryBase + failureLogsSection(ctx, h.service.Storage(), h.logger, apply, summaryBase)
+		display := resolveDisplayByOperation(ctx, h.service.Storage(), apply, ops, nil)
+		view := h.shardedPlans.resolve(ctx, h.service.Storage(), apply, ops)
+		stoppedByFreeze := h.service.StoppedByFreeze(ctx, apply)
+		rejections := loadControlRejections(ctx, h.service.Storage(), h.logger, apply)
+		renderBody := func(apply *storage.Apply) string {
+			body := formatApplySummaryComment(apply, ops, released, tasks, display, nil, view, h.deploymentTenant(), h.cliName(), stoppedByFreeze)
+			return body + renderControlRejections(rejections, h.logger, apply, body)
+		}
+		summaryBody := summaryWithFailureLogs(ctx, h.service.Storage(), h.engineLogReader(), h.logger, apply, renderBody)
 		h.postClaimedSummaryComment(ctx, apply, summaryBody)
 	}
 }
@@ -547,9 +1148,9 @@ func (h *Handler) ReconcileMissingSummaryComments(ctx context.Context) {
 // takeover path transfers it instead. Losing both means another writer posted
 // or is actively posting the summary, so the repair is skipped.
 func (h *Handler) claimSummaryForReconciliation(ctx context.Context, apply *storage.Apply) bool {
-	won, err := h.service.Storage().ApplyComments().ClaimSummaryComment(ctx, apply.ID)
+	won, err := h.service.Storage().ApplyComments().ClaimSummaryComment(ctx, apply.ID, apply.State)
 	if err != nil {
-		h.logger.Error("failed to claim summary comment for reconciliation; apply skipped until next startup",
+		h.logger.Error("failed to claim summary comment for reconciliation; apply skipped until the next pass",
 			append(apply.LogAttrs(), "error", err)...)
 		return false
 	}
@@ -558,7 +1159,7 @@ func (h *Handler) claimSummaryForReconciliation(ctx context.Context, apply *stor
 	}
 	reclaimed, err := h.service.Storage().ApplyComments().ReclaimStaleSummaryClaim(ctx, apply.ID)
 	if err != nil {
-		h.logger.Error("failed to reclaim stale summary claim for reconciliation; apply skipped until next startup",
+		h.logger.Error("failed to reclaim stale summary claim for reconciliation; apply skipped until the next pass",
 			append(apply.LogAttrs(), "error", err)...)
 		return false
 	}
@@ -572,7 +1173,7 @@ func (h *Handler) claimSummaryForReconciliation(ctx context.Context, apply *stor
 
 // postClaimedSummaryComment posts a reconciled summary comment under a claim
 // this reconciler holds and records the posted comment ID. A failed post
-// releases the claim so the next startup can retry immediately; a post that
+// releases the claim so the next pass can retry it; a post that
 // lands but fails to record leaves the sentinel to be reclaimed once stale
 // (bounding the duplicate to one).
 func (h *Handler) postClaimedSummaryComment(ctx context.Context, apply *storage.Apply, body string) {
@@ -584,7 +1185,7 @@ func (h *Handler) postClaimedSummaryComment(ctx context.Context, apply *storage.
 		return
 	}
 
-	commentID, _, err := client.CreateIssueComment(ctx, apply.Repository, apply.PullRequest, h.renderPRComment(body))
+	commentID, _, err := client.CreateIssueComment(ctx, apply.Repository, apply.PullRequest, h.renderPRComment(apply.Repository, apply.PullRequest, apply.Environment, body))
 	if err != nil {
 		h.logger.Error("failed to post reconciled summary comment; releasing summary claim",
 			append(apply.LogAttrs(), "error", err)...)
@@ -594,10 +1195,12 @@ func (h *Handler) postClaimedSummaryComment(ctx context.Context, apply *storage.
 
 	metrics.RecordSummaryCommentRepaired(ctx, apply.Repository, apply.State)
 
+	summarized := apply.State
 	marker := &storage.ApplyComment{
 		ApplyID:         apply.ID,
 		CommentState:    state.Comment.Summary,
 		GitHubCommentID: commentID,
+		SummarizedState: &summarized,
 	}
 	if err := h.service.Storage().ApplyComments().Upsert(ctx, marker); err != nil {
 		h.logger.Error("posted reconciled summary comment but failed to record its comment ID",
@@ -606,7 +1209,7 @@ func (h *Handler) postClaimedSummaryComment(ctx context.Context, apply *storage.
 }
 
 // releaseSummaryClaim returns a won-but-unused summary claim so a later
-// publisher or the next startup's reconciliation can retry immediately instead
+// publisher or the next reconciliation pass can retry immediately instead
 // of waiting out the stale-claim window.
 func (h *Handler) releaseSummaryClaim(ctx context.Context, apply *storage.Apply) {
 	if err := h.service.Storage().ApplyComments().ReleaseSummaryClaim(ctx, apply.ID); err != nil {
@@ -645,7 +1248,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	appName, appID, authStatus, ok := h.authenticateWebhook(r, body)
 	if !ok {
 		h.logger.Warn("webhook rejected",
-			"status", authStatus,
+			"auth_status", authStatus,
 			"app_name", appName,
 			"app_id", appID,
 			"delivery_id", r.Header.Get(headerDeliveryID),
@@ -666,7 +1269,25 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// (enforced per handler) is the authorization boundary in that mode.
 	if !h.repoWebhookTargeted(r) {
 		if err := h.verifySignedAppOwnsRepo(repo, appName); err != nil {
-			h.logger.Warn("webhook rejected: signing App does not own repo",
+			// A repo with no config entry at all is routine traffic from an
+			// unmanaged repository (a shared App forwards deliveries for every
+			// repo it is installed on): it logs at debug and counts under its
+			// own repo_not_configured status without the repository attribute,
+			// since unmanaged repo names are unbounded and would blow up the
+			// metric's cardinality — the debug log carries the repo. A declared
+			// repo that fails ownership resolution is config drift or a hostile
+			// install: it stays a warning and counts under app_repo_mismatch
+			// with the repository attribute, so a nonzero app_repo_mismatch is
+			// always an actionable drift signal.
+			rejectionLog := h.logger.Warn
+			rejectionStatus := "app_repo_mismatch"
+			metricRepo := repo
+			if errors.Is(err, api.ErrRepoNotConfigured) {
+				rejectionLog = h.logger.Debug
+				rejectionStatus = "repo_not_configured"
+				metricRepo = ""
+			}
+			rejectionLog("webhook rejected: signing App does not own repo",
 				"app_name", appName,
 				"app_id", appID,
 				"delivery_id", r.Header.Get(headerDeliveryID),
@@ -674,7 +1295,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				"action", action,
 				"repo", repo,
 				"error", err)
-			metrics.RecordWebhookEvent(r.Context(), metricAppName(appName), eventType, action, repo, "app_repo_mismatch")
+			metrics.RecordWebhookEvent(r.Context(), metricAppName(appName), eventType, action, metricRepo, rejectionStatus)
 			h.writeError(w, http.StatusUnauthorized, "invalid webhook dispatch")
 			return
 		}
@@ -698,6 +1319,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		"repo", repo)
 
 	metricApp := metricAppName(appName)
+	// The ownership check above does not run for repository-level webhooks and
+	// passes every repository when no apps are configured, so a delivery from
+	// an unmanaged repository can still reach the statuses recorded below.
+	metricRepo := h.metricRepo(repo)
 
 	// Repo-level webhook deliveries carry no installation id in the payload, so
 	// resolve the shared App's installation for the repo and stash it on the
@@ -726,14 +1351,17 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if sw.statusCode() >= http.StatusInternalServerError {
 			return
 		}
-		metrics.RecordWebhookEvent(ctx, metricApp, eventType, action, repo, "processed")
+		metrics.RecordWebhookEvent(ctx, metricApp, eventType, action, metricRepo, "processed")
 	}
 	switch eventType {
 	case "issue_comment":
-		h.handleIssueComment(ctx, metricApp, sw, body)
+		h.handleIssueComment(ctx, metricApp, sw, body, r.Header.Get(headerDeliveryID))
 		recordProcessed()
 	case "check_run":
 		h.handleCheckRun(ctx, metricApp, sw, body, r.Header.Get(headerDeliveryID))
+		recordProcessed()
+	case "check_suite":
+		h.handleCheckSuite(ctx, metricApp, sw, body, r.Header.Get(headerDeliveryID))
 		recordProcessed()
 	case "pull_request":
 		h.handlePullRequest(ctx, metricApp, sw, body, r.Header.Get(headerDeliveryID))
@@ -755,7 +1383,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.writeJSON(w, http.StatusOK, map[string]string{
 			"message": fmt.Sprintf("event type '%s' ignored", eventType),
 		})
-		metrics.RecordWebhookEvent(ctx, metricApp, eventType, action, repo, "ignored")
+		metrics.RecordWebhookEvent(ctx, metricApp, eventType, action, metricRepo, "ignored")
 	}
 }
 
@@ -780,7 +1408,7 @@ func (h *Handler) authenticateWebhook(r *http.Request, body []byte) (appName str
 	// webhook. Falls through to App-webhook handling for "integration"
 	// deliveries so a deployment can run both during the cutover.
 	if h.repoWebhookTargeted(r) {
-		if !verifyHMAC(signature, body, h.repoWebhookSecret) {
+		if !h.verifyRotatingSecret(r, defaultAppName, "previous-repo-webhook-secret", signature, body, h.repoWebhookSecret, h.previousRepoWebhookSecret) {
 			return defaultAppName, 0, "invalid_signature", false
 		}
 		return defaultAppName, 0, "", true
@@ -809,7 +1437,7 @@ func (h *Handler) authenticateWebhook(r *http.Request, body []byte) (appName str
 		if len(secret) == 0 {
 			return name, parsedID, "missing_webhook_secret", false
 		}
-		if !verifyHMAC(signature, body, secret) {
+		if !h.verifyRotatingSecret(r, name, "previous-webhook-secret", signature, body, secret, h.previousWebhookSecretsByApp[name]) {
 			return name, parsedID, "invalid_signature", false
 		}
 		return name, parsedID, "", true
@@ -819,14 +1447,62 @@ func (h *Handler) authenticateWebhook(r *http.Request, body []byte) (appName str
 	secret := h.webhookSecretsByApp[defaultAppName]
 	if len(secret) == 0 {
 		// No secret configured — preserve historical behaviour and skip
-		// signature verification entirely. Operators are nudged toward
-		// configuring a secret by serve.go's startup validation.
+		// signature verification entirely. The explicit opt-in skips silently;
+		// without it the handler warns once, since an embedder that built the
+		// handler with an unset secret is accepting forged deliveries.
+		if !h.insecureSkipSignatureVerification {
+			h.unsignedDeliveryWarnOnce.Do(func() {
+				h.logger.Warn("webhook signature verification is skipped because no webhook secret is configured; "+
+					"set the webhook secret or pass WithInsecureSkipSignatureVerification to the webhook handler, "+
+					"as a future release will refuse unsigned deliveries",
+					"delivery_id", r.Header.Get(headerDeliveryID),
+					"event", r.Header.Get("X-GitHub-Event"))
+			})
+		}
 		return defaultAppName, 0, "", true
 	}
-	if !verifyHMAC(signature, body, secret) {
+	if !h.verifyRotatingSecret(r, defaultAppName, "previous-webhook-secret", signature, body, secret, h.previousWebhookSecretsByApp[defaultAppName]) {
 		return defaultAppName, 0, "invalid_signature", false
 	}
 	return defaultAppName, 0, "", true
+}
+
+// warnIgnoredPreviousSecrets logs each secret being rotated out that the
+// handler will never check, because the current secret it pairs with is not
+// set: verification is then skipped or refused without consulting it, so the
+// rotation setting does nothing. The server refuses to start in that state;
+// this covers a host that builds the handler directly.
+func (h *Handler) warnIgnoredPreviousSecrets() {
+	for name := range h.previousWebhookSecretsByApp {
+		if len(h.webhookSecretsByApp[name]) == 0 {
+			h.logger.Warn("previous webhook secret is ignored because its App has no current webhook secret; set the current webhook secret or remove the previous one",
+				"app_name", name,
+				"config_key", "previous-webhook-secret")
+		}
+	}
+	if len(h.previousRepoWebhookSecret) > 0 && len(h.repoWebhookSecret) == 0 {
+		h.logger.Warn("previous webhook secret is ignored because no current repo-webhook secret is set; set the current repo-webhook secret or remove the previous one",
+			"config_key", "previous-repo-webhook-secret")
+	}
+}
+
+// verifyRotatingSecret verifies a delivery against the current secret and,
+// when a rotation is in progress, against the secret being rotated out. A
+// match on the previous secret is logged, so the operator can see GitHub still
+// signs with it and knows the previous secret cannot be removed yet.
+func (h *Handler) verifyRotatingSecret(r *http.Request, appName, previousKey, signature string, body, current, previous []byte) bool {
+	if verifyHMAC(signature, body, current) {
+		return true
+	}
+	if len(previous) == 0 || !verifyHMAC(signature, body, previous) {
+		return false
+	}
+	h.logger.Info("webhook delivery verified with the secret being rotated out; GitHub still signs with it, so keep it configured until deliveries verify with the new secret",
+		"app_name", appName,
+		"config_key", previousKey,
+		"delivery_id", r.Header.Get(headerDeliveryID),
+		"event", r.Header.Get("X-GitHub-Event"))
+	return true
 }
 
 // verifySignedAppOwnsRepo returns an error when the App that signed the
@@ -883,11 +1559,46 @@ func (h *Handler) effectiveInstallationID(ctx context.Context, payloadID int64) 
 	return 0
 }
 
+// isRepoListenOnly reports whether SchemaBot reads this repository without
+// ever writing to it. The GitHub client refuses every write to such a
+// repository on its own; handlers check this only to skip work whose whole
+// purpose is a write, so the refusal does not show up as an error.
+func (h *Handler) isRepoListenOnly(repo string) bool {
+	return h.service != nil && h.service.Config().IsRepoListenOnly(repo)
+}
+
+// shouldRunPassingAggregateChecks reports whether a push or merge_group
+// delivery runs its passing aggregate path. A listen-only repository runs it,
+// so its coverage and Check Run lookups are measured like any other
+// repository's, and postPassingAggregateChecks skips the writes. Every other
+// repository runs it only when it publishes checks.
+func (h *Handler) shouldRunPassingAggregateChecks(ctx context.Context, repo, operation string) bool {
+	if h.isRepoListenOnly(repo) {
+		h.logger.Info("running passing aggregate reads for listen-only repository; no Check Runs will be posted",
+			"repo", repo, "operation", operation)
+		return true
+	}
+	return h.shouldPublishChecks(ctx, repo, operation)
+}
+
 // isRepoAllowed reports whether the repository is permitted by config. Mirrors
 // the per-handler allowlist check so repo-webhook dispatch can skip installation
 // resolution for repos this deployment does not manage.
 func (h *Handler) isRepoAllowed(repo string) bool {
 	return h.service == nil || h.service.Config().IsRepoAllowed(repo)
+}
+
+// metricRepo returns the repository to record on
+// schemabot.webhook.events_total: the repository itself when this deployment
+// manages it, and "" when it does not. Any repository that installs the App
+// can deliver, so recording an unmanaged repository's name would add a series
+// for every repository that sends one; the delivery's log line names it
+// instead.
+func (h *Handler) metricRepo(repo string) string {
+	if repo == "" || !h.isRepoAllowed(repo) {
+		return ""
+	}
+	return repo
 }
 
 // resolveRepoWebhookInstallation resolves the shared App's installation id for
@@ -929,7 +1640,7 @@ func webhookMetadata(body []byte) (action, repo string) {
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return "", ""
 	}
-	return payload.Action, payload.Repository.FullName
+	return payload.Action, storage.CanonicalKey(payload.Repository.FullName)
 }
 
 // verifyHMAC validates a GitHub-style "sha256=<hex>" signature against the
@@ -953,14 +1664,22 @@ func verifyHMAC(signature string, body, secret []byte) bool {
 }
 
 // recoverPanic recovers from panics in async goroutines, logs the stack trace,
-// and posts an error comment on the PR so the user gets feedback instead of silence.
-// Usage: defer h.recoverPanic(repo, pr, installationID)
-func (h *Handler) recoverPanic(repo string, pr int, installationID int64) {
+// and posts an error comment on the PR so the user gets feedback instead of
+// silence. The comment is a fixed line: a panic value can carry anything that
+// was in scope at the panic site (DSN fragments, hostnames, driver internals),
+// and a PR comment is a public surface — the raw value and stack stay
+// server-side in the log.
+// Usage: defer h.recoverPanic(repo, pr, installationID, deliveryID)
+func (h *Handler) recoverPanic(repo string, pr int, installationID int64, deliveryID string) {
 	if r := recover(); r != nil {
 		stack := debug.Stack()
-		h.logger.Error("goroutine panic", "repo", repo, "pr", pr, "installation_id", installationID, "error", r, "stack", string(stack))
+		attrs := []any{"repo", repo, "pr", pr, "installation_id", installationID}
+		if deliveryID != "" {
+			attrs = append(attrs, "delivery_id", deliveryID)
+		}
+		h.logger.Error("goroutine panic", append(attrs, "error", r, "stack", string(stack))...)
 		h.postComment(repo, pr, installationID,
-			fmt.Sprintf("**Internal error: goroutine panic. This is a bug — please report it.**\n```\n%v\n```", r))
+			"**Internal error while processing this request. This is a bug — please report it.** Details are in the server logs.")
 	}
 }
 
@@ -976,9 +1695,9 @@ func (h *Handler) recoverPanic(repo string, pr int, installationID int64) {
 // (the delayed time.AfterFunc timer case) runs untracked: the drain has
 // committed to a bounded wait and reached empty, so it will not wait for late
 // timers.
-func (h *Handler) goSafe(repo string, pr int, installationID int64, fn func()) {
+func (h *Handler) goSafe(repo string, pr int, installationID int64, deliveryID string, fn func()) {
 	run := func() {
-		defer h.recoverPanic(repo, pr, installationID)
+		defer h.recoverPanic(repo, pr, installationID, deliveryID)
 		fn()
 	}
 

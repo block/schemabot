@@ -4,6 +4,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"slices"
 	"strconv"
 	"sync"
 	"testing"
@@ -73,9 +74,8 @@ func TestBranchProxyRejectsNewClientConnectionsAfterCloseStarts(t *testing.T) {
 }
 
 func TestTrackProxyDoesNotReleaseOldPortBeforeCloseCompletes(t *testing.T) {
-	port1 := freeTCPPort(t)
-	port2 := freeTCPPort(t)
-	require.NotEqual(t, port1, port2)
+	ports := freeTCPPorts(t, 2)
+	port1, port2 := ports[0], ports[1]
 
 	s := &Server{
 		logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -111,9 +111,9 @@ func TestTrackProxyDoesNotReleaseOldPortBeforeCloseCompletes(t *testing.T) {
 }
 
 func TestPortAllocatorIgnoresDuplicateRelease(t *testing.T) {
-	port1 := freeTCPPort(t)
-	port2 := freeTCPPort(t)
-	require.NotEqual(t, port1, port2)
+	// portAllocator is pure bookkeeping — acquire and release never bind — so
+	// plain constants exercise the FIFO contract without touching the network.
+	const port1, port2 = 1, 2
 
 	alloc := newTestPortAllocator(port1, port2)
 	acquired, err := alloc.acquire()
@@ -134,13 +134,14 @@ func TestPortAllocatorIgnoresDuplicateRelease(t *testing.T) {
 }
 
 func TestNewBranchProxyWithRetrySkipsOccupiedPort(t *testing.T) {
-	port1 := freeTCPPort(t)
-	port2 := freeTCPPort(t)
-	require.NotEqual(t, port1, port2)
-
-	held, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port1)))
+	// The occupied port stays bound by this listener for the whole test, so
+	// the allocator's first candidate is guaranteed to collide and the free
+	// port reserved afterwards is guaranteed to be a different port.
+	held, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer utils.CloseAndLog(held)
+	port1 := tcpListenerPort(t, held)
+	port2 := freeTCPPorts(t, 1)[0]
 
 	s := &Server{
 		logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -187,12 +188,34 @@ func newTestBranchProxyAtAddr(t *testing.T, listenAddr string) *branchProxy {
 	return p
 }
 
-func freeTCPPort(t *testing.T) int {
+// freeTCPPorts reserves n distinct loopback TCP ports. Every listener is held
+// open until all n ports have been captured — releasing one before binding the
+// next would let the kernel hand the same ephemeral port out again — and only
+// then are they released together for the test to bind.
+func freeTCPPorts(t *testing.T, n int) []int {
 	t.Helper()
-	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	defer utils.CloseAndLog(ln)
+	listeners := make([]net.Listener, 0, n)
+	defer func() {
+		for _, ln := range listeners {
+			utils.CloseAndLog(ln)
+		}
+	}()
 
+	ports := make([]int, 0, n)
+	for range n {
+		ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		listeners = append(listeners, ln)
+		ports = append(ports, tcpListenerPort(t, ln))
+	}
+	require.Len(t, slices.Compact(slices.Sorted(slices.Values(ports))), n,
+		"reserved ports must be distinct")
+	return ports
+}
+
+// tcpListenerPort returns the local port a TCP listener is bound to.
+func tcpListenerPort(t *testing.T, ln net.Listener) int {
+	t.Helper()
 	_, portStr, err := net.SplitHostPort(ln.Addr().String())
 	require.NoError(t, err)
 	port, err := strconv.Atoi(portStr)
@@ -205,4 +228,42 @@ func newTestPortAllocator(ports ...int) *portAllocator {
 		free:  append([]int(nil), ports...),
 		inUse: make(map[int]struct{}, len(ports)),
 	}
+}
+
+// boundAt is a listener that only reports the address it is bound at.
+type boundAt struct {
+	net.Listener
+	addr *net.TCPAddr
+}
+
+func (l boundAt) Addr() net.Addr { return l.addr }
+
+// A proxy range published as one block at an offset is advertised at that
+// offset from the moment the server starts, with no port map posted, so a
+// container Docker restarts on its own still hands out host-reachable ports. A
+// posted map entry still wins for the port it names.
+func TestProxyAdvertiseAddrAppliesTheConfiguredOffset(t *testing.T) {
+	offset, err := advertisedPortOffset(50000, [2]int{19100, 19131})
+	require.NoError(t, err)
+	s := &Server{proxyAdvertiseHost: "127.0.0.1", proxyPortOffset: offset}
+	proxy := &branchProxy{listener: boundAt{addr: &net.TCPAddr{IP: net.IPv4zero, Port: 19103}}}
+	require.Equal(t, "127.0.0.1:50003", s.proxyAdvertiseAddr(proxy, nil))
+
+	s.proxyPortMap = map[int]int{19103: 61000}
+	require.Equal(t, "127.0.0.1:61000", s.proxyAdvertiseAddr(proxy, nil))
+
+	unset := &Server{proxyAdvertiseHost: "127.0.0.1"}
+	require.Equal(t, "127.0.0.1:19103", unset.proxyAdvertiseAddr(proxy, nil))
+}
+
+func TestAdvertisedPortOffsetNeedsARangeThatFits(t *testing.T) {
+	offset, err := advertisedPortOffset(0, [2]int{})
+	require.NoError(t, err)
+	require.Zero(t, offset)
+
+	_, err = advertisedPortOffset(50000, [2]int{})
+	require.ErrorContains(t, err, "fixed proxy port range")
+
+	_, err = advertisedPortOffset(65530, [2]int{19100, 19131})
+	require.ErrorContains(t, err, "past port 65535")
 }

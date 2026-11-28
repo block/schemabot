@@ -12,11 +12,11 @@ const (
 	Start           = "start"
 	Release         = "release"
 	Cutover         = "cutover"
-	Volume          = "volume"
 	Revert          = "revert"
 	SkipRevert      = "skip-revert"
 	Rollback        = "rollback"
 	RollbackConfirm = "rollback-confirm"
 	FixLint         = "fix-lint"
+	Freeze          = "freeze"
 	Help            = "help"
 )

@@ -1,13 +1,19 @@
 package webhook
 
 import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"testing"
 	"time"
 
+	gh "github.com/google/go-github/v86/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	ghclient "github.com/block/schemabot/pkg/github"
+	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
 func TestAssertSchemaStillCurrent_MatchProceeds(t *testing.T) {
@@ -34,7 +40,7 @@ func TestAssertSchemaStillCurrent_MatchProceeds(t *testing.T) {
 
 	select {
 	case body := <-comments:
-		t.Fatalf("no comment should be posted on a match; got: %s", body)
+		require.FailNow(t, fmt.Sprintf("no comment should be posted on a match; got: %s", body))
 	case <-time.After(100 * time.Millisecond):
 	}
 }
@@ -72,7 +78,7 @@ func TestAssertSchemaStillCurrent_MismatchRejectsAndPostsComment(t *testing.T) {
 		assert.Contains(t, body, "schemabot apply-confirm -e staging", "retry hint must use the action and env")
 		assert.Contains(t, body, "alice", "must attribute the requester")
 	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for rejection comment")
+		require.FailNow(t, "timed out waiting for rejection comment")
 	}
 }
 
@@ -84,5 +90,29 @@ func TestMetricActionKey(t *testing.T) {
 	}
 	for in, want := range cases {
 		assert.Equal(t, want, metricActionKey(in), "input=%q", in)
+	}
+}
+
+// The base-schema check cannot read the PR, so it knows neither the base
+// branch nor the merge base. Every environment of the plan says the check
+// could not run, with no base branch to name, rather than passing as current.
+func TestPlanBaseSchemasUnverifiedWhenPullRequestReadFails(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	client := gh.NewClient(nil)
+	client.BaseURL, _ = url.Parse(server.URL + "/")
+	h := &Handler{logger: testLogger()}
+
+	schema := &ghclient.SchemaRequestResult{Database: "orders", Type: "mysql", SchemaPath: "schema", HeadSHA: "abc123"}
+	results := h.planBaseSchemas(t.Context(), ghclient.NewInstallationClient(client, testLogger()), "octocat/hello-world", 1,
+		map[string]*ghclient.SchemaRequestResult{"staging": schema, "production": schema})
+
+	require.Len(t, results, 2)
+	for _, env := range []string{"staging", "production"} {
+		assert.Equal(t, &templates.BaseSchemaData{Unverified: true}, results[env], env)
 	}
 }

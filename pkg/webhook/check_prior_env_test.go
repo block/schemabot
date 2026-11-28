@@ -2,6 +2,7 @@ package webhook
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"testing"
 	"time"
@@ -110,10 +111,11 @@ func TestScopedTargetMissingFromPromotionOrder(t *testing.T) {
 	})
 }
 
-func TestCheckPriorEnvViaLocalFailsClosedOnStorageError(t *testing.T) {
+func TestCheckPriorEnvViaLocalReturnsStorageError(t *testing.T) {
 	const (
-		repo = "octocat/hello-world"
-		pr   = 1
+		repo    = "octocat/hello-world"
+		pr      = 1
+		headSHA = "abc123"
 	)
 
 	client, mux := setupGitHubServer(t)
@@ -140,16 +142,66 @@ func TestCheckPriorEnvViaLocalFailsClosedOnStorageError(t *testing.T) {
 		priorEnvCheckRetryInterval: time.Nanosecond,
 	}
 
-	blocked := h.checkPriorEnvViaLocal(t.Context(), repo, pr, "orders", "mysql", "production", "staging", 12345)
-	assert.True(t, blocked, "storage read failure should block apply")
+	blocked, err := h.checkPriorEnvViaLocal(t.Context(), repo, pr, headSHA, "orders", "mysql", "production", "staging", 12345, false)
+	require.Error(t, err)
+	assert.False(t, blocked)
 
 	select {
 	case body := <-comments:
 		assert.Contains(t, body, "Apply Blocked")
 		assert.Contains(t, body, "Could not verify staging status")
-		assert.Contains(t, body, "storage read failed")
+		assert.Contains(t, body, "_See server logs for details._")
+		assert.NotContains(t, body, "storage read failed",
+			"raw error text must never render in PR markdown")
 	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for fail-closed comment")
+		require.FailNow(t, "timed out waiting for fail-closed comment")
+	}
+}
+
+// TestCheckPriorEnvViaLocalDurableAttemptSuppressesErrorComment covers a
+// non-final durable dispatch attempt hitting a storage failure while
+// verifying the prior environment. The attempt still fails closed (blocked
+// apply, error returned) so the durable layer retries, but no retryable-error
+// comment is posted — the terminal comment is owned by the final attempt.
+func TestCheckPriorEnvViaLocalDurableAttemptSuppressesErrorComment(t *testing.T) {
+	const (
+		repo    = "octocat/hello-world"
+		pr      = 1
+		headSHA = "abc123"
+	)
+
+	client, mux := setupGitHubServer(t)
+	comments := make(chan string, 1)
+	mux.HandleFunc("POST /repos/octocat/hello-world/issues/1/comments", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Body string `json:"body"`
+		}
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		comments <- body.Body
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": 99})
+	})
+
+	installClient := ghclient.NewInstallationClient(client, testLogger())
+	service := api.New(&failingStorage{}, &api.ServerConfig{}, nil, testLogger())
+	t.Cleanup(func() { utils.CloseAndLog(service) })
+
+	h := &Handler{
+		service:                    service,
+		ghClients:                  ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: installClient}),
+		logger:                     testLogger(),
+		priorEnvCheckMaxAttempts:   1,
+		priorEnvCheckRetryInterval: time.Nanosecond,
+	}
+
+	blocked, err := h.checkPriorEnvViaLocal(t.Context(), repo, pr, headSHA, "orders", "mysql", "production", "staging", 12345, true)
+	require.Error(t, err)
+	assert.False(t, blocked)
+
+	select {
+	case body := <-comments:
+		require.FailNow(t, fmt.Sprintf("no comment should be posted when retry comments are suppressed, got: %s", body))
+	case <-time.After(200 * time.Millisecond):
 	}
 }
 
@@ -160,8 +212,9 @@ func TestCheckPriorEnvViaLocalFailsClosedOnStorageError(t *testing.T) {
 // status instead of suggesting a blind retry of the later apply.
 func TestCheckPriorEnvViaLocalMissingCheckBlocksWithActionableGuidance(t *testing.T) {
 	const (
-		repo = "octocat/hello-world"
-		pr   = 1
+		repo    = "octocat/hello-world"
+		pr      = 1
+		headSHA = "abc123"
 	)
 
 	client, mux := setupGitHubServer(t)
@@ -188,7 +241,8 @@ func TestCheckPriorEnvViaLocalMissingCheckBlocksWithActionableGuidance(t *testin
 		priorEnvCheckRetryInterval: time.Nanosecond,
 	}
 
-	blocked := h.checkPriorEnvViaLocal(t.Context(), repo, pr, "orders", "mysql", "production", "staging", 12345)
+	blocked, err := h.checkPriorEnvViaLocal(t.Context(), repo, pr, headSHA, "orders", "mysql", "production", "staging", 12345, false)
+	require.NoError(t, err)
 	assert.True(t, blocked, "missing prior check should block apply")
 
 	select {
@@ -198,7 +252,7 @@ func TestCheckPriorEnvViaLocalMissingCheckBlocksWithActionableGuidance(t *testin
 		assert.Contains(t, body, "schemabot plan -e staging")
 		assert.NotContains(t, body, "Retry the apply command")
 	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for missing-check comment")
+		require.FailNow(t, "timed out waiting for missing-check comment")
 	}
 }
 
@@ -208,8 +262,9 @@ func TestCheckPriorEnvViaLocalMissingCheckBlocksWithActionableGuidance(t *testin
 // and only use the missing-check fail-closed path if the state stays missing.
 func TestCheckPriorEnvViaLocalRetriesBeforeFailClosed(t *testing.T) {
 	const (
-		repo = "octocat/hello-world"
-		pr   = 1
+		repo    = "octocat/hello-world"
+		pr      = 1
+		headSHA = "abc123"
 	)
 
 	client, mux := setupGitHubServer(t)
@@ -227,7 +282,7 @@ func TestCheckPriorEnvViaLocalRetriesBeforeFailClosed(t *testing.T) {
 	checks := &sequenceCheckStore{
 		results: []*storage.Check{
 			nil,
-			{Status: checkStatusCompleted, Conclusion: checkConclusionSuccess},
+			{HeadSHA: headSHA, Status: checkStatusCompleted, Conclusion: checkConclusionSuccess},
 		},
 	}
 	installClient := ghclient.NewInstallationClient(client, testLogger())
@@ -242,15 +297,236 @@ func TestCheckPriorEnvViaLocalRetriesBeforeFailClosed(t *testing.T) {
 		priorEnvCheckRetryInterval: time.Nanosecond,
 	}
 
-	blocked := h.checkPriorEnvViaLocal(t.Context(), repo, pr, "orders", "mysql", "production", "staging", 12345)
+	blocked, err := h.checkPriorEnvViaLocal(t.Context(), repo, pr, headSHA, "orders", "mysql", "production", "staging", 12345, false)
+	require.NoError(t, err)
 	assert.False(t, blocked, "retry should observe the prior environment success and allow apply")
 	assert.Equal(t, 2, checks.calls)
 
 	select {
 	case body := <-comments:
-		t.Fatalf("unexpected comment posted: %s", body)
+		require.FailNow(t, fmt.Sprintf("unexpected comment posted: %s", body))
 	default:
 	}
+}
+
+// TestCheckPriorEnvViaLocalRequiresCheckOnPRHead covers a production apply
+// sent right after a push: staging's stored check state still records the
+// success from the previous commit, while the plan for the new commit has not
+// landed yet. Only a staging success recorded on the PR's current head may
+// allow the apply; a success from the earlier commit is retried briefly and
+// then blocks with guidance to re-check staging on the latest commit.
+func TestCheckPriorEnvViaLocalRequiresCheckOnPRHead(t *testing.T) {
+	const (
+		repo      = "octocat/hello-world"
+		pr        = 1
+		commitA   = "0123456789abcdef0123456789abcdef01234567"
+		commitB   = "abcdef1234567890abcdef1234567890abcdef12"
+		attempts  = 3
+		stagingDB = "orders"
+	)
+
+	rowOn := func(sha, status, conclusion string) *storage.Check {
+		return &storage.Check{
+			ID: 7, HeadSHA: sha, Environment: "staging", DatabaseType: "mysql", DatabaseName: stagingDB,
+			Status: status, Conclusion: conclusion,
+		}
+	}
+	successOn := func(sha string) *storage.Check {
+		return rowOn(sha, checkStatusCompleted, checkConclusionSuccess)
+	}
+	// repeat returns the same row for every attempt, so the retry window is
+	// exhausted without the row ever moving to the head.
+	repeat := func(check *storage.Check) []*storage.Check {
+		return []*storage.Check{check, check, check}
+	}
+	// The block comment for a completed row on another commit names both
+	// commits without saying which is newer: the head can move while the
+	// command runs, so the comparison commit is not always the latest.
+	const staleRowGuidance = "The `staging` check for this PR was recorded on commit `0123456`, but this apply read the schema at commit `abcdef1`."
+
+	setup := func(t *testing.T, results []*storage.Check) (*Handler, *sequenceCheckStore, chan string) {
+		t.Helper()
+		client, mux := setupGitHubServer(t)
+		comments := make(chan string, 1)
+		mux.HandleFunc("POST /repos/octocat/hello-world/issues/1/comments", func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Body string `json:"body"`
+			}
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+			comments <- body.Body
+			w.WriteHeader(http.StatusCreated)
+			assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{"id": 99}))
+		})
+
+		checks := &sequenceCheckStore{results: results}
+		installClient := ghclient.NewInstallationClient(client, testLogger())
+		service := api.New(&sequenceStorage{checks: checks}, &api.ServerConfig{}, nil, testLogger())
+		t.Cleanup(func() { utils.CloseAndLog(service) })
+
+		return &Handler{
+			service:                    service,
+			ghClients:                  ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: installClient}),
+			logger:                     testLogger(),
+			priorEnvCheckMaxAttempts:   attempts,
+			priorEnvCheckRetryInterval: time.Nanosecond,
+		}, checks, comments
+	}
+
+	t.Run("success on an earlier commit blocks", func(t *testing.T) {
+		h, checks, comments := setup(t, repeat(successOn(commitA)))
+
+		blocked, err := h.checkPriorEnvViaLocal(t.Context(), repo, pr, commitB, stagingDB, "mysql", "production", "staging", 12345, false)
+		require.NoError(t, err)
+		assert.True(t, blocked, "a staging success recorded on an earlier commit must not allow a production apply")
+		assert.Equal(t, attempts, checks.calls, "a row for another commit is retried before blocking")
+
+		select {
+		case body := <-comments:
+			assert.Contains(t, body, "Apply Blocked")
+			assert.Contains(t, body, staleRowGuidance)
+			assert.Contains(t, body, "schemabot plan -e staging")
+			assert.NotContains(t, body, "could not find a completed")
+		case <-time.After(2 * time.Second):
+			require.FailNow(t, "timed out waiting for earlier-commit block comment")
+		}
+	})
+
+	// A completed non-success row on another commit gets the re-check guidance,
+	// not the outcome it recorded: that outcome was for a commit other than the
+	// one being applied, so fixing or applying staging as it stands would be
+	// the wrong first step.
+	for _, tc := range []struct {
+		name       string
+		conclusion string
+		outcome    string
+	}{
+		{name: "failure on an earlier commit asks for a re-check on the head", conclusion: checkConclusionFailure, outcome: "Fix the issue and re-apply staging"},
+		{name: "action_required on an earlier commit asks for a re-check on the head", conclusion: checkConclusionActionRequired, outcome: "Apply staging first"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, checks, comments := setup(t, repeat(rowOn(commitA, checkStatusCompleted, tc.conclusion)))
+
+			blocked, err := h.checkPriorEnvViaLocal(t.Context(), repo, pr, commitB, stagingDB, "mysql", "production", "staging", 12345, false)
+			require.NoError(t, err)
+			assert.True(t, blocked)
+			assert.Equal(t, attempts, checks.calls, "a completed row for another commit is retried before blocking")
+
+			select {
+			case body := <-comments:
+				assert.Contains(t, body, staleRowGuidance)
+				assert.Contains(t, body, "schemabot plan -e staging")
+				assert.NotContains(t, body, tc.outcome,
+					"the outcome recorded for another commit is not the reason to give")
+			case <-time.After(2 * time.Second):
+				require.FailNow(t, "timed out waiting for earlier-commit block comment")
+			}
+		})
+	}
+
+	// A running check is reported as running whichever commit it names: its
+	// row is about to change, so waiting is the operator's next step either
+	// way, and the head comparison applies once the row has completed.
+	t.Run("in_progress on an earlier commit reports the check as running", func(t *testing.T) {
+		h, checks, comments := setup(t, repeat(rowOn(commitA, checkStatusInProgress, "")))
+
+		blocked, err := h.checkPriorEnvViaLocal(t.Context(), repo, pr, commitB, stagingDB, "mysql", "production", "staging", 12345, false)
+		require.NoError(t, err)
+		assert.True(t, blocked)
+		assert.Equal(t, attempts, checks.calls, "a running row is retried before blocking")
+
+		select {
+		case body := <-comments:
+			assert.Contains(t, body, "Staging is currently in progress. Wait for it to complete before applying to production.")
+			assert.NotContains(t, body, "recorded on commit")
+			assert.NotContains(t, body, "schemabot plan -e staging")
+		case <-time.After(2 * time.Second):
+			require.FailNow(t, "timed out waiting for in-progress block comment")
+		}
+	})
+
+	// A completed non-success row on the head keeps reporting its own outcome:
+	// the head comparison only changes the guidance for rows on another commit.
+	t.Run("failure on the head commit reports the failure", func(t *testing.T) {
+		h, checks, comments := setup(t, []*storage.Check{rowOn(commitB, checkStatusCompleted, checkConclusionFailure)})
+
+		blocked, err := h.checkPriorEnvViaLocal(t.Context(), repo, pr, commitB, stagingDB, "mysql", "production", "staging", 12345, false)
+		require.NoError(t, err)
+		assert.True(t, blocked)
+		assert.Equal(t, 1, checks.calls, "a completed row on the head is not retried")
+
+		select {
+		case body := <-comments:
+			assert.Contains(t, body, "Staging failed. Fix the issue and re-apply staging before applying to production.")
+			assert.NotContains(t, body, "recorded on commit")
+		case <-time.After(2 * time.Second):
+			require.FailNow(t, "timed out waiting for failed-prior-environment block comment")
+		}
+	})
+
+	t.Run("success on the head commit allows", func(t *testing.T) {
+		h, checks, comments := setup(t, []*storage.Check{successOn(commitB)})
+
+		blocked, err := h.checkPriorEnvViaLocal(t.Context(), repo, pr, commitB, stagingDB, "mysql", "production", "staging", 12345, false)
+		require.NoError(t, err)
+		assert.False(t, blocked, "a staging success recorded on the PR head must allow a production apply")
+		assert.Equal(t, 1, checks.calls, "a success on the head commit needs no retry")
+
+		select {
+		case body := <-comments:
+			require.FailNow(t, fmt.Sprintf("unexpected comment posted: %s", body))
+		default:
+		}
+	})
+
+	t.Run("row moving to the head commit during retries allows", func(t *testing.T) {
+		h, checks, comments := setup(t, []*storage.Check{successOn(commitA), successOn(commitB)})
+
+		blocked, err := h.checkPriorEnvViaLocal(t.Context(), repo, pr, commitB, stagingDB, "mysql", "production", "staging", 12345, false)
+		require.NoError(t, err)
+		assert.False(t, blocked, "the plan for the new head landing within the retry window must allow the apply")
+		assert.Equal(t, 2, checks.calls)
+
+		select {
+		case body := <-comments:
+			require.FailNow(t, fmt.Sprintf("unexpected comment posted: %s", body))
+		default:
+		}
+	})
+
+	t.Run("unknown head commit stops the apply", func(t *testing.T) {
+		h, checks, comments := setup(t, []*storage.Check{successOn(commitA)})
+
+		blocked, err := h.checkPriorEnvViaLocal(t.Context(), repo, pr, "", stagingDB, "mysql", "production", "staging", 12345, false)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "head commit is empty")
+		assert.False(t, blocked)
+		assert.Equal(t, 0, checks.calls, "the stored check state is not read when there is no head to compare it with")
+
+		select {
+		case body := <-comments:
+			assert.Contains(t, body, "Could not verify staging status: failed to resolve the PR head commit.")
+		case <-time.After(2 * time.Second):
+			require.FailNow(t, "timed out waiting for fail-closed comment")
+		}
+	})
+
+	// A durable attempt that cannot resolve the PR head still stops the apply,
+	// but leaves the comment to the attempt that is allowed to post one, like
+	// every other read failure in the gate.
+	t.Run("unknown head commit on a durable attempt posts no comment", func(t *testing.T) {
+		h, checks, comments := setup(t, []*storage.Check{successOn(commitA)})
+
+		blocked, err := h.checkPriorEnvViaLocal(t.Context(), repo, pr, "", stagingDB, "mysql", "production", "staging", 12345, true)
+		require.ErrorContains(t, err, "head commit is empty")
+		assert.False(t, blocked)
+		assert.Equal(t, 0, checks.calls)
+
+		select {
+		case body := <-comments:
+			require.FailNow(t, fmt.Sprintf("no comment should be posted when retry comments are suppressed, got: %s", body))
+		case <-time.After(200 * time.Millisecond):
+		}
+	})
 }
 
 func TestCheckPriorEnvironmentsWithProductionOnlyServerConfigChecksStaging(t *testing.T) {
@@ -267,7 +543,7 @@ func TestCheckPriorEnvironmentsWithProductionOnlyServerConfigChecksStaging(t *te
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"head": map[string]any{"sha": headSHA, "ref": "feature"},
-			"base": map[string]any{"sha": "base123", "ref": "main"},
+			"base": map[string]any{"sha": "base123", "ref": "main", "repo": map[string]any{"default_branch": "main"}},
 			"user": map[string]any{"login": "testuser"},
 		})
 	})
@@ -313,40 +589,42 @@ func TestCheckPriorEnvironmentsWithProductionOnlyServerConfigChecksStaging(t *te
 		priorEnvCheckRetryInterval: time.Nanosecond,
 	}
 
-	blocked := h.checkPriorEnvironments(t.Context(), repo, pr,
-		"orders", "mysql", "production", []string{"staging", "production"}, 12345)
+	blocked, err := h.checkPriorEnvironments(t.Context(), repo, pr, headSHA,
+		"orders", "mysql", "production", []string{"staging", "production"}, 12345, false)
+	require.NoError(t, err)
 	assert.True(t, blocked, "production blocks when the environment list includes staging before production")
 
 	select {
 	case <-checkRunRequests:
 	case <-time.After(2 * time.Second):
-		t.Fatal("expected staging GitHub check lookup")
+		require.FailNow(t, "expected staging GitHub check lookup")
 	}
 	select {
 	case body := <-comments:
 		assert.Contains(t, body, "staging")
 	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for staging block comment")
+		require.FailNow(t, "timed out waiting for staging block comment")
 	}
 
 	schemaResult := &ghclient.SchemaRequestResult{Database: "orders", Type: "mysql"}
 	require.NoError(t, h.attachServerEnvironments(schemaResult, "production"))
 	assert.Equal(t, []string{"production"}, schemaResult.Environments)
 
-	blocked = h.checkPriorEnvironments(t.Context(), repo, pr,
-		"orders", "mysql", "production", schemaResult.Environments, 12345)
+	blocked, err = h.checkPriorEnvironments(t.Context(), repo, pr, headSHA,
+		"orders", "mysql", "production", schemaResult.Environments, 12345, false)
+	require.NoError(t, err)
 	assert.True(t, blocked, "production blocks on staging even when this server only has a production target for the database")
 
 	select {
 	case <-checkRunRequests:
 	case <-time.After(2 * time.Second):
-		t.Fatal("expected staging GitHub check lookup")
+		require.FailNow(t, "expected staging GitHub check lookup")
 	}
 	select {
 	case body := <-comments:
 		assert.Contains(t, body, "staging")
 	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for staging block comment")
+		require.FailNow(t, "timed out waiting for staging block comment")
 	}
 }
 
@@ -371,7 +649,7 @@ func TestCheckPriorEnvironmentsWithDatabaseOverrideGatesOnOverrideOrder(t *testi
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"head": map[string]any{"sha": headSHA, "ref": "feature"},
-			"base": map[string]any{"sha": "base123", "ref": "main"},
+			"base": map[string]any{"sha": "base123", "ref": "main", "repo": map[string]any{"default_branch": "main"}},
 			"user": map[string]any{"login": "testuser"},
 		})
 	})
@@ -432,8 +710,9 @@ func TestCheckPriorEnvironmentsWithDatabaseOverrideGatesOnOverrideOrder(t *testi
 	// A production apply walks the override's prior environments: qa passes,
 	// sandbox blocks — the server order's green staging check must not
 	// satisfy the gate.
-	blocked := h.checkPriorEnvironments(t.Context(), repo, pr,
-		"bureau", "mysql", "production", []string{"production"}, 12345)
+	blocked, err := h.checkPriorEnvironments(t.Context(), repo, pr, headSHA,
+		"bureau", "mysql", "production", []string{"production"}, 12345, false)
+	require.NoError(t, err)
 	assert.True(t, blocked, "sandbox action_required must block production despite a green staging check")
 
 	for _, checkName := range []string{"SchemaBot (qa)", "SchemaBot (sandbox)"} {
@@ -441,7 +720,7 @@ func TestCheckPriorEnvironmentsWithDatabaseOverrideGatesOnOverrideOrder(t *testi
 		case name := <-checkRunLookups:
 			assert.Equal(t, checkName, name, "gate must look up the override's prior environment check")
 		case <-time.After(2 * time.Second):
-			t.Fatalf("expected GitHub check lookup for %s", checkName)
+			require.FailNow(t, fmt.Sprintf("expected GitHub check lookup for %s", checkName))
 		}
 	}
 	select {
@@ -450,13 +729,14 @@ func TestCheckPriorEnvironmentsWithDatabaseOverrideGatesOnOverrideOrder(t *testi
 		assert.Contains(t, body, "Apply sandbox first")
 		assert.NotContains(t, body, "staging")
 	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for sandbox block comment")
+		require.FailNow(t, "timed out waiting for sandbox block comment")
 	}
 
 	// An apply targeting an environment absent from the override fails closed
 	// with the database's effective order rendered in the comment.
-	blocked = h.checkPriorEnvironments(t.Context(), repo, pr,
-		"bureau", "mysql", "staging", []string{"production"}, 12345)
+	blocked, err = h.checkPriorEnvironments(t.Context(), repo, pr, headSHA,
+		"bureau", "mysql", "staging", []string{"production"}, 12345, false)
+	require.NoError(t, err)
 	assert.True(t, blocked, "environment absent from the database override must fail closed")
 
 	select {
@@ -464,11 +744,11 @@ func TestCheckPriorEnvironmentsWithDatabaseOverrideGatesOnOverrideOrder(t *testi
 		assert.Contains(t, body, "`staging` is not in the configured promotion order")
 		assert.Contains(t, body, "Configured promotion order: `qa` → `sandbox` → `production`")
 	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for unlisted-environment block comment")
+		require.FailNow(t, "timed out waiting for unlisted-environment block comment")
 	}
 	select {
 	case name := <-checkRunLookups:
-		t.Fatalf("unlisted-environment guard must fail closed before any GitHub check lookup, got lookup for %s", name)
+		require.FailNow(t, fmt.Sprintf("unlisted-environment guard must fail closed before any GitHub check lookup, got lookup for %s", name))
 	default:
 	}
 }
@@ -526,7 +806,7 @@ func TestCheckPriorEnvironmentsCrossDeploymentAppTrust(t *testing.T) {
 		mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"head": map[string]any{"sha": headSHA, "ref": "feature"},
-				"base": map[string]any{"sha": "base123", "ref": "main"},
+				"base": map[string]any{"sha": "base123", "ref": "main", "repo": map[string]any{"default_branch": "main"}},
 				"user": map[string]any{"login": "testuser"},
 			})
 		})
@@ -555,13 +835,14 @@ func TestCheckPriorEnvironmentsCrossDeploymentAppTrust(t *testing.T) {
 		h, comments := setup(t, installClient)
 		registerGitHubEndpoints(t, mux, comments)
 
-		blocked := h.checkPriorEnvironments(t.Context(), repo, pr,
-			"orders", "mysql", "production", []string{"production"}, 12345)
+		blocked, err := h.checkPriorEnvironments(t.Context(), repo, pr, headSHA,
+			"orders", "mysql", "production", []string{"production"}, 12345, false)
 
+		require.NoError(t, err)
 		assert.False(t, blocked, "a passing staging aggregate check from the trusted staging deployment App must allow production apply")
 		select {
 		case body := <-comments:
-			t.Fatalf("unexpected comment posted: %s", body)
+			require.FailNow(t, fmt.Sprintf("unexpected comment posted: %s", body))
 		default:
 		}
 	})
@@ -572,9 +853,10 @@ func TestCheckPriorEnvironmentsCrossDeploymentAppTrust(t *testing.T) {
 		h, comments := setup(t, installClient)
 		registerGitHubEndpoints(t, mux, comments)
 
-		blocked := h.checkPriorEnvironments(t.Context(), repo, pr,
-			"orders", "mysql", "production", []string{"production"}, 12345)
+		blocked, err := h.checkPriorEnvironments(t.Context(), repo, pr, headSHA,
+			"orders", "mysql", "production", []string{"production"}, 12345, false)
 
+		require.NoError(t, err)
 		assert.True(t, blocked, "a staging aggregate check from an unconfigured App must not satisfy the promotion gate")
 		select {
 		case body := <-comments:
@@ -582,7 +864,7 @@ func TestCheckPriorEnvironmentsCrossDeploymentAppTrust(t *testing.T) {
 			assert.Contains(t, body, "trusted-check-app-slugs")
 			assert.NotContains(t, body, "could not find a completed `staging` check")
 		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for staging block comment")
+			require.FailNow(t, "timed out waiting for staging block comment")
 		}
 	})
 }
@@ -599,8 +881,9 @@ func TestCheckPriorEnvironmentsCrossDeploymentAppTrust(t *testing.T) {
 // environments owned by other instances.
 func TestCheckPriorEnvironmentsScopedTargetMissingFromOrderFailsClosed(t *testing.T) {
 	const (
-		repo = "octocat/hello-world"
-		pr   = 1
+		repo    = "octocat/hello-world"
+		pr      = 1
+		headSHA = "abc123"
 	)
 
 	reader := sdkmetric.NewManualReader()
@@ -647,8 +930,9 @@ func TestCheckPriorEnvironmentsScopedTargetMissingFromOrderFailsClosed(t *testin
 		priorEnvCheckRetryInterval: time.Nanosecond,
 	}
 
-	blocked := h.checkPriorEnvironments(t.Context(), repo, pr,
-		"orders", "mysql", "canary", []string{"canary"}, 12345)
+	blocked, err := h.checkPriorEnvironments(t.Context(), repo, pr, headSHA,
+		"orders", "mysql", "canary", []string{"canary"}, 12345, false)
+	require.NoError(t, err)
 	assert.True(t, blocked, "scoped instance must fail closed when an allowed target environment is absent from the promotion order")
 
 	select {
@@ -659,7 +943,7 @@ func TestCheckPriorEnvironmentsScopedTargetMissingFromOrderFailsClosed(t *testin
 		assert.Contains(t, body, "environment_order")
 		assert.Contains(t, body, "`staging` → `production`")
 	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for unlisted-environment config error comment")
+		require.FailNow(t, "timed out waiting for unlisted-environment config error comment")
 	}
 
 	dp := requirePromotionConfigErrorBlockDataPoint(t, reader)
@@ -690,7 +974,7 @@ func requirePromotionConfigErrorBlockDataPoint(t *testing.T, reader *sdkmetric.M
 		}
 	}
 
-	t.Fatal("schemabot.promotion.config_error_blocks_total metric not found")
+	require.FailNow(t, "schemabot.promotion.config_error_blocks_total metric not found")
 	return metricdata.DataPoint[int64]{}
 }
 
@@ -719,7 +1003,7 @@ func TestCheckPriorEnvironmentsScopedTargetInOrderAllowsApply(t *testing.T) {
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"head": map[string]any{"sha": headSHA, "ref": "feature"},
-			"base": map[string]any{"sha": "base123", "ref": "main"},
+			"base": map[string]any{"sha": "base123", "ref": "main", "repo": map[string]any{"default_branch": "main"}},
 			"user": map[string]any{"login": "testuser"},
 		})
 	})
@@ -764,13 +1048,14 @@ func TestCheckPriorEnvironmentsScopedTargetInOrderAllowsApply(t *testing.T) {
 		priorEnvCheckRetryInterval: time.Nanosecond,
 	}
 
-	blocked := h.checkPriorEnvironments(t.Context(), repo, pr,
-		"orders", "mysql", "production", []string{"production"}, 12345)
+	blocked, err := h.checkPriorEnvironments(t.Context(), repo, pr, headSHA,
+		"orders", "mysql", "production", []string{"production"}, 12345, false)
+	require.NoError(t, err)
 	assert.False(t, blocked, "in-order target with a passing prior environment check should be allowed")
 
 	select {
 	case body := <-comments:
-		t.Fatalf("unexpected comment posted: %s", body)
+		require.FailNow(t, fmt.Sprintf("unexpected comment posted: %s", body))
 	case <-time.After(100 * time.Millisecond):
 	}
 }
@@ -793,7 +1078,7 @@ func TestCheckPriorEnvViaGitHub(t *testing.T) {
 		mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, r *http.Request) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"head": map[string]any{"sha": headSHA, "ref": "feature"},
-				"base": map[string]any{"sha": "base123", "ref": "main"},
+				"base": map[string]any{"sha": "base123", "ref": "main", "repo": map[string]any{"default_branch": "main"}},
 				"user": map[string]any{"login": "testuser"},
 			})
 		})
@@ -851,12 +1136,13 @@ func TestCheckPriorEnvViaGitHub(t *testing.T) {
 			{"id": 1, "name": "SchemaBot (staging)", "status": "completed", "conclusion": "success", "app": map[string]any{"slug": "schemabot"}},
 		})
 
-		blocked := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345)
+		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, false)
+		require.NoError(t, err)
 		assert.False(t, blocked)
 
 		select {
 		case body := <-comments:
-			t.Fatalf("unexpected comment posted: %s", body)
+			require.FailNow(t, fmt.Sprintf("unexpected comment posted: %s", body))
 		default:
 		}
 	})
@@ -866,12 +1152,13 @@ func TestCheckPriorEnvViaGitHub(t *testing.T) {
 			{"id": 1, "name": "SchemaBot X (staging)", "status": "completed", "conclusion": "success", "app": map[string]any{"slug": "schemabot"}},
 		}, &api.ServerConfig{GitHub: api.GitHubConfig{CheckName: "SchemaBot X"}})
 
-		blocked := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345)
+		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, false)
+		require.NoError(t, err)
 		assert.False(t, blocked)
 
 		select {
 		case body := <-comments:
-			t.Fatalf("unexpected comment posted: %s", body)
+			require.FailNow(t, fmt.Sprintf("unexpected comment posted: %s", body))
 		default:
 		}
 	})
@@ -890,12 +1177,13 @@ func TestCheckPriorEnvViaGitHub(t *testing.T) {
 			TrustedCheckAppSlugs: []string{"schemabot"},
 		}})
 
-		blocked := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345)
+		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, false)
+		require.NoError(t, err)
 		assert.False(t, blocked)
 
 		select {
 		case body := <-comments:
-			t.Fatalf("unexpected comment posted: %s", body)
+			require.FailNow(t, fmt.Sprintf("unexpected comment posted: %s", body))
 		default:
 		}
 	})
@@ -912,7 +1200,8 @@ func TestCheckPriorEnvViaGitHub(t *testing.T) {
 			TrustedCheckAppSlugs: []string{"schemabot"},
 		}})
 
-		blocked := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345)
+		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, false)
+		require.NoError(t, err)
 		assert.True(t, blocked, "the gate must query only the overridden check name")
 	})
 
@@ -921,14 +1210,57 @@ func TestCheckPriorEnvViaGitHub(t *testing.T) {
 			{"id": 1, "name": "SchemaBot (staging)", "status": "completed", "conclusion": "action_required", "app": map[string]any{"slug": "schemabot"}},
 		})
 
-		blocked := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345)
+		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, false)
+		require.NoError(t, err)
 		assert.True(t, blocked)
 	})
+
+	// A staging aggregate that concluded action_required because an apply is
+	// stopped blocks production the same way, but the remedy is to start that
+	// apply again: a fresh staging apply would be refused while the stopped one
+	// holds the database. A run held by changes no apply has run yet, or by a
+	// stopped apply alongside them, still asks for the staging apply.
+	for _, tc := range []struct {
+		name    string
+		title   string
+		want    string
+		notWant string
+	}{
+		{name: "one stopped apply asks for it to be started", title: "1 apply stopped",
+			want: "Staging has a stopped apply. Start it again with the command on its progress comment.", notWant: "Apply staging first"},
+		{name: "several stopped applies ask for them to be started", title: "3 applies stopped",
+			want: "Staging has a stopped apply.", notWant: "Apply staging first"},
+		{name: "pending changes ask for the staging apply", title: "1 apply pending",
+			want: "Staging has pending changes. Apply staging first before applying to production.", notWant: "stopped apply"},
+		{name: "pending changes beside a stopped apply ask for the staging apply", title: "1 apply pending (1 stopped)",
+			want: "Apply staging first", notWant: "Staging has a stopped apply."},
+	} {
+		t.Run("staging check action_required: "+tc.name, func(t *testing.T) {
+			h, comments := setupCheckRunServer(t, []map[string]any{
+				{"id": 1, "name": "SchemaBot (staging)", "status": "completed", "conclusion": "action_required",
+					"output": map[string]any{"title": tc.title}, "app": map[string]any{"slug": "schemabot"}},
+			})
+
+			blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, false)
+			require.NoError(t, err)
+			assert.True(t, blocked, "an action_required staging aggregate blocks production whatever holds it")
+
+			select {
+			case body := <-comments:
+				assert.Contains(t, body, "Apply Blocked")
+				assert.Contains(t, body, tc.want)
+				assert.NotContains(t, body, tc.notWant)
+			default:
+				require.FailNow(t, "expected a comment explaining the blocked apply")
+			}
+		})
+	}
 
 	t.Run("no staging check blocks apply", func(t *testing.T) {
 		h, comments := setupCheckRunServer(t, []map[string]any{})
 
-		blocked := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345)
+		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, false)
+		require.NoError(t, err)
 		assert.True(t, blocked)
 
 		select {
@@ -938,7 +1270,7 @@ func TestCheckPriorEnvViaGitHub(t *testing.T) {
 			assert.Contains(t, body, "schemabot plan -e staging")
 			assert.NotContains(t, body, "Retry the apply command")
 		default:
-			t.Fatal("expected a comment explaining the missing prior environment check")
+			require.FailNow(t, "expected a comment explaining the missing prior environment check")
 		}
 	})
 
@@ -947,7 +1279,8 @@ func TestCheckPriorEnvViaGitHub(t *testing.T) {
 			{"id": 1, "name": "SchemaBot (staging)", "status": "in_progress", "conclusion": "", "app": map[string]any{"slug": "schemabot"}},
 		})
 
-		blocked := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345)
+		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, false)
+		require.NoError(t, err)
 		assert.True(t, blocked)
 	})
 
@@ -962,7 +1295,8 @@ func TestCheckPriorEnvViaGitHub(t *testing.T) {
 			{"id": 1, "name": "SchemaBot (staging)", "status": "completed", "conclusion": "success", "app": map[string]any{"slug": "github-actions"}},
 		})
 
-		blocked := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345)
+		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, false)
+		require.NoError(t, err)
 		assert.True(t, blocked, "a foreign-app check run must not satisfy the promotion gate")
 
 		select {
@@ -974,21 +1308,21 @@ func TestCheckPriorEnvViaGitHub(t *testing.T) {
 			assert.Contains(t, body, "will not resolve this")
 			assert.NotContains(t, body, "could not find a completed `staging` check")
 		default:
-			t.Fatal("expected a comment explaining the untrusted prior environment check")
+			require.FailNow(t, "expected a comment explaining the untrusted prior environment check")
 		}
 	})
 
 	// When SchemaBot does not know its own GitHub App slug it cannot verify
-	// which app created the staging Check Run, so the promotion gate blocks the
-	// production apply even though a same-named passing run exists.
-	t.Run("unknown own app slug blocks apply", func(t *testing.T) {
+	// which app created the staging Check Run, so the promotion gate returns an
+	// error even though a same-named passing run exists.
+	t.Run("unknown own app slug returns error", func(t *testing.T) {
 		client, mux := setupGitHubServer(t)
 		comments := make(chan string, 10)
 
 		mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"head": map[string]any{"sha": headSHA, "ref": "feature"},
-				"base": map[string]any{"sha": "base123", "ref": "main"},
+				"base": map[string]any{"sha": "base123", "ref": "main", "repo": map[string]any{"default_branch": "main"}},
 				"user": map[string]any{"login": "testuser"},
 			})
 		})
@@ -1020,15 +1354,16 @@ func TestCheckPriorEnvViaGitHub(t *testing.T) {
 			priorEnvCheckRetryInterval: time.Nanosecond,
 		}
 
-		blocked := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345)
-		assert.True(t, blocked, "unverifiable check run ownership must block the promotion gate")
+		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, false)
+		require.Error(t, err)
+		assert.False(t, blocked)
 
 		select {
 		case body := <-comments:
 			assert.Contains(t, body, "Apply Blocked")
 			assert.Contains(t, body, "staging")
 		default:
-			t.Fatal("expected a comment explaining the verification failure")
+			require.FailNow(t, "expected a comment explaining the verification failure")
 		}
 	})
 
@@ -1044,7 +1379,7 @@ func TestCheckPriorEnvViaGitHub(t *testing.T) {
 		mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"head": map[string]any{"sha": headSHA, "ref": "feature"},
-				"base": map[string]any{"sha": "base123", "ref": "main"},
+				"base": map[string]any{"sha": "base123", "ref": "main", "repo": map[string]any{"default_branch": "main"}},
 				"user": map[string]any{"login": "testuser"},
 			})
 		})
@@ -1081,18 +1416,19 @@ func TestCheckPriorEnvViaGitHub(t *testing.T) {
 			priorEnvCheckRetryInterval: time.Nanosecond,
 		}
 
-		blocked := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345)
+		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, false)
+		require.NoError(t, err)
 		assert.False(t, blocked, "retry should observe the prior environment success and allow apply")
 		assert.Equal(t, 2, checkCalls)
 
 		select {
 		case body := <-comments:
-			t.Fatalf("unexpected comment posted: %s", body)
+			require.FailNow(t, fmt.Sprintf("unexpected comment posted: %s", body))
 		default:
 		}
 	})
 
-	t.Run("GitHub API failure blocks apply (fail-closed)", func(t *testing.T) {
+	t.Run("GitHub API failure returns error", func(t *testing.T) {
 		client, mux := setupGitHubServer(t)
 		comments := make(chan string, 10)
 
@@ -1100,7 +1436,7 @@ func TestCheckPriorEnvViaGitHub(t *testing.T) {
 		mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"head": map[string]any{"sha": headSHA, "ref": "feature"},
-				"base": map[string]any{"sha": "base123", "ref": "main"},
+				"base": map[string]any{"sha": "base123", "ref": "main", "repo": map[string]any{"default_branch": "main"}},
 				"user": map[string]any{"login": "testuser"},
 			})
 		})
@@ -1130,15 +1466,16 @@ func TestCheckPriorEnvViaGitHub(t *testing.T) {
 			priorEnvCheckRetryInterval: time.Nanosecond,
 		}
 
-		blocked := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345)
-		assert.True(t, blocked, "GitHub API failure should block apply")
+		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, false)
+		require.Error(t, err)
+		assert.False(t, blocked)
 
 		select {
 		case body := <-comments:
 			assert.Contains(t, body, "Apply Blocked")
 			assert.Contains(t, body, "staging")
 		default:
-			t.Fatal("expected a comment explaining the API failure")
+			require.FailNow(t, "expected a comment explaining the API failure")
 		}
 	})
 }

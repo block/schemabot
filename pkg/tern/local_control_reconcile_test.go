@@ -1,11 +1,13 @@
 package tern
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"testing"
 
 	"github.com/block/schemabot/pkg/engine"
+	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/stretchr/testify/assert"
@@ -94,6 +96,7 @@ type reconcileFixture struct {
 	apply           *storage.Apply
 	task            *storage.Task
 	engine          *fakeControlEngine
+	storage         *exactProgressStorage
 	controlRequests *testControlRequestStore
 	logs            *mockApplyLogStore
 }
@@ -119,17 +122,21 @@ func newReconcileFixture(fakeEngine *fakeControlEngine, requests ...*storage.App
 	}
 	controlRequests := &testControlRequestStore{requests: requests}
 	logs := &mockApplyLogStore{}
+	store := &exactProgressStorage{
+		applies:         &exactProgressApplyStore{apply: apply},
+		tasks:           &exactProgressTaskStore{tasks: []*storage.Task{task}},
+		logs:            logs,
+		controlRequests: controlRequests,
+		// A single-target apply with no operation rows, so a settled cancel
+		// reads its outcome from the apply state alone.
+		applyOperations: &mockApplyOperationStore{},
+	}
 	client := &LocalClient{
 		config: LocalConfig{
 			Database: "testdb",
 			Type:     storage.DatabaseTypeMySQL,
 		},
-		storage: &exactProgressStorage{
-			applies:         &exactProgressApplyStore{apply: apply},
-			tasks:           &exactProgressTaskStore{tasks: []*storage.Task{task}},
-			logs:            logs,
-			controlRequests: controlRequests,
-		},
+		storage:      store,
 		spiritEngine: fakeEngine,
 		logger:       slog.Default(),
 	}
@@ -138,6 +145,7 @@ func newReconcileFixture(fakeEngine *fakeControlEngine, requests ...*storage.App
 		apply:           apply,
 		task:            task,
 		engine:          fakeEngine,
+		storage:         store,
 		controlRequests: controlRequests,
 		logs:            logs,
 	}
@@ -166,10 +174,12 @@ func TestReconcileEngineTerminalTruth_AdoptsCompletedAndMootsCancel(t *testing.T
 		},
 		pendingReconcileRequest(321, storage.ControlOperationCancel),
 	)
+	reader := newTernMetricsReader(t)
 
 	handled, err := fx.client.reconcileEngineTerminalTruthBeforeCommands(t.Context(), fx.apply, []*storage.Task{fx.task})
 	require.NoError(t, err)
 	assert.True(t, handled)
+	assert.Equal(t, int64(-1), activeAppliesDelta(t, reader), "adopting the engine's outcome releases the apply from the active-apply gauge")
 	assert.NotNil(t, fx.engine.progressReq, "the drive must read the engine's authoritative state")
 	assert.Equal(t, 0, fx.engine.cancelCount, "the doomed cancel must never reach the engine")
 	assert.Equal(t, 0, fx.engine.stopCount)
@@ -215,6 +225,119 @@ func TestReconcileEngineTerminalTruth_AdoptsFailedAndMootsStop(t *testing.T) {
 	assert.Nil(t, controlReq)
 }
 
+// The engine's backend already completed the change, but storage refuses the
+// write adopting that outcome onto the task. The apply's outcome is recorded
+// only over task rows that carry it, so the drive returns the error with the
+// apply and the pending cancel as they were, for the next claim to reconcile
+// again, rather than recording the apply completed over a task still waiting.
+func TestReconcileEngineTerminalTruth_RefusedTaskWriteLeavesTheApplyUnsettled(t *testing.T) {
+	fx := newReconcileFixture(
+		&fakeControlEngine{
+			externallyAuthoritative: true,
+			progressResult:          &engine.ProgressResult{State: engine.StateCompleted},
+		},
+		pendingReconcileRequest(321, storage.ControlOperationCancel),
+	)
+	refused := errors.New("storage unavailable")
+	fx.storage.tasks.(*exactProgressTaskStore).updateErr = func(context.Context, *storage.Task) error { return refused }
+
+	handled, err := fx.client.reconcileEngineTerminalTruthBeforeCommands(t.Context(), fx.apply, []*storage.Task{fx.task})
+
+	require.ErrorIs(t, err, refused)
+	require.ErrorIs(t, err, ErrTaskVerdictRefused, "the operator reads this to leave an operation drive's row claimable")
+	assert.Contains(t, err.Error(), "task-reconcile", "the error names the task whose outcome did not land")
+	assert.False(t, handled)
+	assert.Equal(t, state.Task.WaitingForDeploy, fx.task.State, "the task keeps the state storage holds")
+	assert.Nil(t, fx.task.CompletedAt, "the task keeps the completion storage holds")
+	assert.Equal(t, 0, fx.task.ProgressPercent, "the task keeps the progress storage holds")
+	assert.Equal(t, state.Apply.ValidatingDeployRequest, fx.apply.State, "the apply is not recorded completed over the waiting task")
+	controlReq, err := fx.controlRequests.GetPending(t.Context(), fx.apply.ID, storage.ControlOperationCancel)
+	require.NoError(t, err)
+	assert.NotNil(t, controlReq, "the cancel stays pending for the claim that reconciles next")
+}
+
+// The engine's backend already completed the change, but the drive is
+// cancelled as it adopts that outcome onto the task and the write fails under
+// the cancelled context. The failure describes the cancellation, not a refused
+// verdict, so the reconcile returns the cancellation rather than
+// ErrTaskVerdictRefused, with the task, the apply, and the pending cancel as
+// storage holds them: the commands the outcome would moot stay pending for the
+// claim that reconciles next.
+func TestReconcileEngineTerminalTruth_CancelledDriveLeavesTheApplyUnsettled(t *testing.T) {
+	fx := newReconcileFixture(
+		&fakeControlEngine{
+			externallyAuthoritative: true,
+			progressResult:          &engine.ProgressResult{State: engine.StateCompleted},
+		},
+		pendingReconcileRequest(321, storage.ControlOperationCancel),
+	)
+	fx.storage.tasks.(*exactProgressTaskStore).updateErr = func(ctx context.Context, _ *storage.Task) error { return ctx.Err() }
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	handled, err := fx.client.reconcileEngineTerminalTruthBeforeCommands(ctx, fx.apply, []*storage.Task{fx.task})
+
+	require.ErrorIs(t, err, context.Canceled)
+	require.NotErrorIs(t, err, ErrTaskVerdictRefused, "a cancelled drive's write failure is not a refused verdict")
+	assert.False(t, handled)
+	assert.Equal(t, state.Task.WaitingForDeploy, fx.task.State, "the task keeps the state storage holds")
+	assert.Nil(t, fx.task.CompletedAt, "the task keeps the completion storage holds")
+	assert.Equal(t, state.Apply.ValidatingDeployRequest, fx.apply.State, "the apply is not recorded completed over the waiting task")
+	controlReq, err := fx.controlRequests.GetPending(t.Context(), fx.apply.ID, storage.ControlOperationCancel)
+	require.NoError(t, err)
+	assert.NotNil(t, controlReq, "the cancel stays pending for the claim that reconciles next")
+}
+
+// The engine's backend already failed a change with two tasks still waiting.
+// The first task's adopted failure lands and storage refuses the second. The
+// stored failure stays stored, but the drive returns the error before the
+// apply write, with the apply and the pending stop as they were: an operation
+// drive's row derived from this set would read failed over the task whose
+// write never landed, which is why the error carries ErrTaskVerdictRefused.
+func TestReconcileEngineTerminalTruth_PartlyAdoptedTaskSetLeavesTheApplyUnsettled(t *testing.T) {
+	fx := newReconcileFixture(
+		&fakeControlEngine{
+			externallyAuthoritative: true,
+			progressResult:          &engine.ProgressResult{State: engine.StateFailed, ErrorMessage: "engine refused the statement"},
+		},
+		pendingReconcileRequest(321, storage.ControlOperationStop),
+	)
+	second := &storage.Task{
+		ID:             655,
+		ApplyID:        fx.apply.ID,
+		TaskIdentifier: "task-reconcile-2",
+		Database:       "testdb",
+		Namespace:      "testdb",
+		DatabaseType:   storage.DatabaseTypeMySQL,
+		TableName:      "orders",
+		State:          state.Task.WaitingForDeploy,
+	}
+	tasks := fx.storage.tasks.(*exactProgressTaskStore)
+	tasks.tasks = append(tasks.tasks, second)
+	refused := errors.New("storage unavailable")
+	tasks.updateErr = func(_ context.Context, task *storage.Task) error {
+		if task.ID == second.ID {
+			return refused
+		}
+		return nil
+	}
+
+	handled, err := fx.client.reconcileEngineTerminalTruthBeforeCommands(t.Context(), fx.apply, []*storage.Task{fx.task, second})
+
+	require.ErrorIs(t, err, refused)
+	require.ErrorIs(t, err, ErrTaskVerdictRefused)
+	assert.Contains(t, err.Error(), "task-reconcile-2", "the error names the task whose outcome did not land")
+	assert.False(t, handled)
+	assert.Equal(t, state.Task.Failed, fx.task.State, "the verdict that landed stays stored")
+	assert.Equal(t, state.Task.WaitingForDeploy, second.State, "the refused task keeps the state storage holds")
+	assert.Empty(t, second.ErrorMessage, "the refused task keeps the error message storage holds")
+	assert.Nil(t, second.CompletedAt, "the refused task keeps the completion storage holds")
+	assert.Equal(t, state.Apply.ValidatingDeployRequest, fx.apply.State, "the apply is not recorded failed over the waiting task")
+	controlReq, err := fx.controlRequests.GetPending(t.Context(), fx.apply.ID, storage.ControlOperationStop)
+	require.NoError(t, err)
+	assert.NotNil(t, controlReq, "the stop stays pending for the claim that reconciles next")
+}
+
 // When the engine reports the change still live, the reconcile must step aside
 // so the pending command is consumed exactly as before.
 func TestReconcileEngineTerminalTruth_NonTerminalEngineFallsThroughToCommand(t *testing.T) {
@@ -237,6 +360,61 @@ func TestReconcileEngineTerminalTruth_NonTerminalEngineFallsThroughToCommand(t *
 	assert.Equal(t, storage.ControlRequestPending, controlReq.Status)
 }
 
+// An operator's cancel is pending while the engine's backend reports a cancel
+// it accepted but has not confirmed, which reads as running. The first claim
+// must not adopt anything: the cancel stays pending, and the cancel command
+// fails while the engine still has live work, leaving the stored state as it
+// was. The backend then settles the deploy as failed because the cancel never
+// landed, and the next claim adopts that failure and settles the pending
+// cancel with the reason it did not take effect, so the apply records what the
+// backend reports rather than a cancel that never happened.
+func TestReconcileEngineTerminalTruth_InFlightCancelAdoptsTheFailureItSettlesOn(t *testing.T) {
+	fx := newReconcileFixture(
+		&fakeControlEngine{
+			externallyAuthoritative: true,
+			progressResult:          &engine.ProgressResult{State: engine.StateRunning, Message: "Cancelling deploy..."},
+			cancelErr:               errors.New(`cancel deploy request #72 rejected in deployment state "in_progress_cancel": The deploy request is closed.`),
+		},
+		pendingReconcileRequest(321, storage.ControlOperationCancel),
+	)
+
+	handled, err := fx.client.reconcileEngineTerminalTruthBeforeCommands(t.Context(), fx.apply, []*storage.Task{fx.task})
+	require.NoError(t, err)
+	assert.False(t, handled, "a cancel still in flight is not a settled outcome")
+	assert.Equal(t, state.Task.WaitingForDeploy, fx.task.State)
+	assert.Equal(t, state.Apply.ValidatingDeployRequest, fx.apply.State)
+
+	_, err = fx.client.cancelOwnedApply(t.Context(), &ternv1.CancelRequest{ApplyId: fx.apply.ApplyIdentifier}, "github:alice")
+	require.ErrorContains(t, err, `rejected in deployment state "in_progress_cancel"`,
+		"a cancel rejected while the engine still has live work surfaces for the drive to retry")
+	assert.Equal(t, 1, fx.engine.cancelCount)
+	assert.Equal(t, state.Task.WaitingForDeploy, fx.task.State, "the rejected cancel must not record the task cancelled")
+	assert.Equal(t, state.Apply.ValidatingDeployRequest, fx.apply.State, "the rejected cancel must not record the apply cancelled")
+	controlReq, err := fx.controlRequests.GetPending(t.Context(), fx.apply.ID, storage.ControlOperationCancel)
+	require.NoError(t, err)
+	require.NotNil(t, controlReq, "the cancel stays pending for the next claim")
+
+	fx.engine.progressResult = &engine.ProgressResult{
+		State:        engine.StateFailed,
+		Retryable:    false,
+		ErrorMessage: "Deployment failed",
+	}
+
+	handled, err = fx.client.reconcileEngineTerminalTruthBeforeCommands(t.Context(), fx.apply, []*storage.Task{fx.task})
+	require.NoError(t, err)
+	assert.True(t, handled)
+	assert.Equal(t, 1, fx.engine.cancelCount, "the settled failure moots the cancel without sending it again")
+	assert.Equal(t, state.Task.Failed, fx.task.State)
+	assert.Equal(t, "Deployment failed", fx.task.ErrorMessage)
+	assert.Equal(t, state.Apply.Failed, fx.apply.State)
+	assert.Equal(t, "Deployment failed", fx.apply.ErrorMessage)
+	settled, err := fx.controlRequests.GetByOperation(t.Context(), fx.apply.ID, storage.ControlOperationCancel)
+	require.NoError(t, err)
+	require.NotNil(t, settled)
+	assert.Equal(t, storage.ControlRequestFailed, settled.Status, "a cancel the backend never confirmed did not take effect")
+	assert.Equal(t, "the schema change reached Failed before the cancel could take effect", settled.ErrorMessage)
+}
+
 // A failed progress read must fail toward consuming the command, never toward
 // skipping it: an unreadable backend must not delay a kill command that may
 // still be able to act.
@@ -256,6 +434,39 @@ func TestReconcileEngineTerminalTruth_ProgressErrorFallsThroughToCommand(t *test
 	require.NoError(t, err)
 	require.NotNil(t, controlReq)
 	assert.Equal(t, storage.ControlRequestPending, controlReq.Status)
+}
+
+// Persisted engine resume state is how a change is addressed, on every database
+// type — the progress read that decides whether an already-landed outcome may be
+// adopted must carry it, or it answers for a different change (or for none) and
+// the drive kills work the engine had already finished.
+func TestReconcileEngineTerminalTruth_ProgressReadCarriesPersistedResumeState(t *testing.T) {
+	fx := newReconcileFixture(
+		&fakeControlEngine{
+			externallyAuthoritative: true,
+			progressResult:          &engine.ProgressResult{State: engine.StateCompleted},
+		},
+		pendingReconcileRequest(321, storage.ControlOperationCancel),
+	)
+	operationID := int64(77)
+	fx.task.ApplyOperationID = &operationID
+	fx.storage.applyOperations = &exactProgressApplyOperationStore{
+		data: &storage.EngineResumeState{
+			ApplyOperationID: operationID,
+			MigrationContext: "task-reconcile",
+			Metadata:         `{"deploy_request_id":42}`,
+		},
+	}
+
+	handled, err := fx.client.reconcileEngineTerminalTruthBeforeCommands(t.Context(), fx.apply, []*storage.Task{fx.task})
+	require.NoError(t, err)
+	assert.True(t, handled)
+	require.NotNil(t, fx.engine.progressReq)
+	require.NotNil(t, fx.engine.progressReq.ResumeState, "the progress read must address the change through its persisted resume state")
+	assert.Equal(t, "task-reconcile", fx.engine.progressReq.ResumeState.MigrationContext)
+	assert.Equal(t, `{"deploy_request_id":42}`, fx.engine.progressReq.ResumeState.Metadata)
+	assert.Equal(t, state.Apply.Completed, fx.apply.State)
+	assert.Equal(t, state.Task.Completed, fx.task.State)
 }
 
 // An instance-local engine's progress says nothing about work a previous

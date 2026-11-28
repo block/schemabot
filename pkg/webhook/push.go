@@ -52,6 +52,7 @@ func (h *Handler) handlePush(ctx context.Context, metricApp string, w http.Respo
 		h.writeError(w, http.StatusBadRequest, "invalid push payload")
 		return
 	}
+	payload.Repository.FullName = storage.CanonicalKey(payload.Repository.FullName)
 
 	repo := payload.Repository.FullName
 	headSHA := payload.After
@@ -85,7 +86,7 @@ func (h *Handler) handlePush(ctx context.Context, metricApp string, w http.Respo
 	if h.service != nil && !h.service.Config().IsRepoAllowed(repo) {
 		h.logger.Debug("push webhook from unregistered repository",
 			"repo", repo, "head_sha", headSHA, "installation_id", installationID)
-		metrics.RecordUnregisteredRepositoryWebhook(ctx, metricApp, "push", "", repo)
+		metrics.RecordUnregisteredRepositoryWebhook(ctx, metricApp, "push", "")
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "repository not registered"})
 		return
 	}
@@ -108,7 +109,7 @@ func (h *Handler) handlePush(ctx context.Context, metricApp string, w http.Respo
 
 	// When check publishing is disabled for this repo, SchemaBot's check is not
 	// required either, so there is no check source to maintain.
-	if !h.shouldPublishChecks(ctx, repo, "default_branch_check") {
+	if !h.shouldRunPassingAggregateChecks(ctx, repo, "default_branch_check") {
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "check publishing disabled"})
 		return
 	}
@@ -166,6 +167,10 @@ func (h *Handler) handlePush(ctx context.Context, metricApp string, w http.Respo
 		return
 	}
 
+	if h.isRepoListenOnly(repo) {
+		h.writeJSON(w, http.StatusOK, map[string]string{"message": "default-branch checks skipped (listen-only repository)"})
+		return
+	}
 	h.writeJSON(w, http.StatusOK, map[string]string{"message": "default-branch checks posted"})
 }
 
@@ -190,7 +195,7 @@ func (h *Handler) enqueueDurablePush(ctx context.Context, payload pushPayload, b
 		Provider:   storage.ProviderGitHub,
 		DeliveryID: deliveryID,
 		Event:      "push",
-		Repository: payload.Repository.FullName,
+		Repository: storage.CanonicalKey(payload.Repository.FullName),
 		HeadSHA:    payload.After,
 		TenantID:   strconv.FormatInt(installationID, 10),
 		Payload:    body,
@@ -207,11 +212,11 @@ func (h *Handler) enqueueDurablePush(ctx context.Context, payload pushPayload, b
 // so a retry after a partial post reconciles rather than duplicates.
 func (h *Handler) processDurablePush(ctx context.Context, event *storage.WebhookEvent) (retry bool, err error) {
 	var payload pushPayload
-	if err := json.Unmarshal(event.Payload, &payload); err != nil {
-		return false, fmt.Errorf("decode durable push delivery %s: %w", event.DeliveryID, err)
+	if err := decodeDurablePayload(event, &payload); err != nil {
+		return false, err
 	}
 
-	repo := payload.Repository.FullName
+	repo := storage.CanonicalKey(payload.Repository.FullName)
 	headSHA := payload.After
 
 	// The deletion sentinel is an all-zeros SHA, not an empty one; an empty
@@ -235,15 +240,15 @@ func (h *Handler) processDurablePush(ctx context.Context, event *storage.Webhook
 		return false, nil
 	}
 
-	installationID := h.durableInstallationID(ctx, event, payload.Installation.ID)
-	if installationID == 0 {
-		return false, fmt.Errorf("durable push delivery %s missing installation ID", event.DeliveryID)
+	installationID, err := durableInstallationID(event)
+	if err != nil {
+		return false, err
 	}
 
 	if h.service != nil && !h.service.Config().IsRepoAllowed(repo) {
 		h.logger.Warn("durable push delivery from unregistered repository",
 			"delivery_id", event.DeliveryID, "repo", repo, "head_sha", headSHA, "installation_id", installationID)
-		metrics.RecordUnregisteredRepositoryWebhook(ctx, h.metricAppForRepo(repo), "push", "", repo)
+		metrics.RecordUnregisteredRepositoryWebhook(ctx, h.metricAppForRepo(repo), "push", "")
 		return false, nil
 	}
 
@@ -258,8 +263,8 @@ func (h *Handler) processDurablePush(ctx context.Context, event *storage.Webhook
 		return false, nil
 	}
 
-	if !h.shouldPublishChecks(ctx, repo, "default_branch_check") {
-		// shouldPublishChecks logs and records the skip.
+	if !h.shouldRunPassingAggregateChecks(ctx, repo, "default_branch_check") {
+		// shouldRunPassingAggregateChecks logs and records the skip.
 		return false, nil
 	}
 
@@ -284,6 +289,11 @@ func (h *Handler) processDurablePush(ctx context.Context, event *storage.Webhook
 		return true, fmt.Errorf("post durable default-branch checks for %s@%s: %w", repo, headSHA, err)
 	}
 
+	if h.isRepoListenOnly(repo) {
+		h.logger.Info("durable default-branch delivery completed without posting checks because the repository is listen-only",
+			"delivery_id", event.DeliveryID, "repo", repo, "head_sha", headSHA)
+		return false, nil
+	}
 	h.logger.Info("durable default-branch checks posted",
 		"delivery_id", event.DeliveryID, "repo", repo, "head_sha", headSHA)
 	return false, nil

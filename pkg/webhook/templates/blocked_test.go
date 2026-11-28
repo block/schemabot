@@ -1,10 +1,43 @@
 package templates
 
 import (
+	"strings"
 	"testing"
 
+	"github.com/block/schemabot/pkg/engine"
 	"github.com/stretchr/testify/assert"
 )
+
+func TestWriteEngineReasonItem(t *testing.T) {
+	single := "planner refused the statement; rewrite the column type"
+	var sb strings.Builder
+	writeEngineReasonItem(&sb, "`users`", single)
+	assert.Equal(t, "- `users`: "+single+"\n", sb.String())
+
+	multiple := engine.JoinBlockedCauses([]string{single, "table exceeds the native-safe size ceiling; use an online path"})
+	sb.Reset()
+	writeEngineReasonItem(&sb, "`users`", multiple)
+	assert.Equal(t, "- `users`: "+single+"\n  - table exceeds the native-safe size ceiling; use an online path\n", sb.String())
+
+	// A reason made only of characters the sanitizer strips is empty for
+	// rendering purposes: the table line stands alone rather than ending in a
+	// colon with nothing after it.
+	sb.Reset()
+	writeEngineReasonItem(&sb, "`users`", "\u200b\u202e")
+	assert.Equal(t, "- `users`\n", sb.String())
+
+	// The same applies per cause: a stripped-to-empty second cause is dropped
+	// rather than rendered as an empty nested bullet.
+	sb.Reset()
+	writeEngineReasonItem(&sb, "`users`", engine.JoinBlockedCauses([]string{single, "\u200b"}))
+	assert.Equal(t, "- `users`: "+single+"\n", sb.String())
+
+	// A cause reads as the text it is: a mention in it is written as code, so
+	// GitHub notifies nobody, and a character reference cannot spell one.
+	sb.Reset()
+	writeEngineReasonItem(&sb, "`users`", engine.JoinBlockedCauses([]string{"ask @octocat@hubot first", "or &#64;hubot"}))
+	assert.Equal(t, "- `users`: ask `@octocat@hubot` first\n  - or \\&#64;hubot\n", sb.String())
+}
 
 // A statement the engine refuses is disclosed in its own ⛔ section, naming the
 // table and the engine's reason verbatim, separate from unsafe warnings. Unlike
@@ -24,7 +57,7 @@ func TestRenderPlanComment_BlockedShownOnPlanAndApply(t *testing.T) {
 	}
 
 	plan := RenderPlanComment(data)
-	assert.Contains(t, plan, "⛔ **Cannot apply**: **1** change not supported by the schema-change engine")
+	assert.Contains(t, plan, "⛔ **Cannot apply**: 1 change the engine refuses to execute")
 	assert.Contains(t, plan, "`users`: dropping primary key is not supported")
 	assert.Contains(t, plan, "An apply will fail on these statements.")
 
@@ -32,6 +65,36 @@ func TestRenderPlanComment_BlockedShownOnPlanAndApply(t *testing.T) {
 	apply := RenderPlanComment(data)
 	assert.Contains(t, apply, "⛔ **Cannot apply**", "the locked apply comment keeps the blocked disclosure")
 	assert.Contains(t, apply, "dropping primary key is not supported")
+}
+
+func TestRenderPlanComment_BlockedEscapesReasonMarkdown(t *testing.T) {
+	out := RenderPlanComment(PlanCommentData{
+		Database: "testapp", Environment: "staging", IsMySQL: true,
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "testapp",
+			Statements: []string{"ALTER TABLE `user_events_v2` DROP PRIMARY KEY"},
+		}},
+		BlockedChanges: []BlockedChangeData{
+			{Table: "user_events_v2", Reason: "table user_events_v2 | column *event_id* is unsupported"},
+		},
+	})
+
+	assert.Contains(t, out, "table user_events_v2 \\| column \\*event_id\\* is unsupported")
+}
+
+func TestRenderPlanComment_BlockedSanitizesReason(t *testing.T) {
+	reason := "refused by db-primary.internal:3306\n\n## Injected heading\n- fake item"
+	out := RenderPlanComment(PlanCommentData{
+		Database: "testapp", Environment: "staging", IsMySQL: true,
+		Changes: []KeyspaceChangeData{{
+			Keyspace: "testapp", Statements: []string{"ALTER TABLE `users` DROP PRIMARY KEY"},
+		}},
+		BlockedChanges: []BlockedChangeData{{Table: "users", Reason: reason}},
+	})
+
+	assert.NotContains(t, out, "\n## Injected heading")
+	assert.NotContains(t, out, "db-primary.internal:3306")
+	assert.Contains(t, out, "- `users`: refused by \\[endpoint redacted\\] ## Injected heading - fake item\n")
 }
 
 // A plan adding a foreign key — the most common statement the engine refuses —
@@ -51,7 +114,7 @@ func TestRenderPlanComment_BlockedForeignKey(t *testing.T) {
 		},
 	})
 
-	assert.Contains(t, out, "⛔ **Cannot apply**: **1** change not supported by the schema-change engine")
+	assert.Contains(t, out, "⛔ **Cannot apply**: 1 change the engine refuses to execute")
 	assert.Contains(t, out, "`orders`: adding foreign key constraints is not supported")
 	assert.Contains(t, out, "An apply will fail on these statements.")
 }

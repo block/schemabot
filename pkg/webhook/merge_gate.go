@@ -275,7 +275,7 @@ func (h *Handler) driveClaimedMergeGate(ctx context.Context, store storage.Merge
 	// re-plans against the live schema, so it covers every schema change
 	// recorded before it began. A request recorded mid-fan-out is not covered
 	// and stays pending for the next drain.
-	siblings, err := store.PendingForTarget(ctx, req.Environment, req.DatabaseType, req.DatabaseName, req.ID)
+	siblings, err := store.PendingForTarget(ctx, req)
 	if err != nil {
 		// Coalescing is an optimization: without the sibling list each pending
 		// request runs its own fan-out, which re-plans the same PRs again —
@@ -488,7 +488,7 @@ func (h *Handler) refreshPRPlanForTarget(ctx context.Context, req *storage.Merge
 		return fmt.Errorf("resolve installation for merge gate of %s#%d (target %s/%s in %s, apply %s): %w",
 			repo, pr, req.DatabaseType, req.DatabaseName, req.Environment, req.ApplyIdentifier, err)
 	}
-	prCtx, cancel, client, err := h.commandBootstrap(repo, installationID)
+	prCtx, cancel, client, err := h.commandBootstrap(ctx, repo, installationID)
 	defer cancel()
 	if err != nil {
 		return fmt.Errorf("bootstrap merge gate of %s#%d (target %s/%s in %s, apply %s): %w",
@@ -541,15 +541,25 @@ func (h *Handler) refreshPRPlanForTarget(ctx context.Context, req *storage.Merge
 
 	prNumber := int32(pr)
 	planReq := api.PlanRequest{
-		Database:      schemaResult.Database,
-		Environment:   req.Environment,
-		Type:          schemaResult.Type,
-		SchemaFiles:   schemaResult.SchemaFiles,
-		Repository:    repo,
-		PullRequest:   &prNumber,
-		HeadSHA:       &schemaResult.HeadSHA,
-		SchemaPath:    schemaResult.SchemaPath,
-		SourceTrusted: true,
+		Database:          schemaResult.Database,
+		Environment:       req.Environment,
+		Type:              schemaResult.Type,
+		SchemaFiles:       schemaResult.SchemaFiles,
+		Repository:        repo,
+		PullRequest:       &prNumber,
+		HeadSHA:           &schemaResult.HeadSHA,
+		SchemaPath:        schemaResult.SchemaPath,
+		IgnoredNamespaces: schemaResult.IgnoredNamespaces,
+		IgnoreTables:      schemaResult.IgnoreTables,
+		DropTables:        schemaResult.DropTables,
+		SourceTrusted:     true,
+	}
+
+	// The databases sharing this one's schema must agree on who owns each
+	// table before it plans, exactly as a PR plan requires.
+	if _, err := h.verifySharedSchemaIgnoreLists(prCtx, client, repo, pr, req.Environment, action.Plan, schemaResult, nil); err != nil {
+		return h.blockCheckForFailedRefresh(prCtx, client, req, check,
+			fmt.Errorf("verify shared schema ignore lists: %w", err))
 	}
 	planProto, planResp, err := h.executePlanProtoWithTransientRetry(prCtx, planReq, repo, pr)
 	if err != nil {
@@ -559,7 +569,11 @@ func (h *Handler) refreshPRPlanForTarget(ctx context.Context, req *storage.Merge
 
 	// Roll up every deployment's diff against the refreshed plan so drift on a
 	// non-primary deployment fails the check closed, exactly as at review time.
-	drift := h.reviewTimeDrift(prCtx, planReq, planProto, planResp.Deployment, repo, pr)
+	drift, _ := h.reviewTimeDrift(prCtx, planReq, planProto, planResp, repo, pr)
+	if drift.admissionErr != nil {
+		return h.blockCheckForFailedRefresh(prCtx, client, req, check,
+			fmt.Errorf("admit re-planned rollout: %w", drift.admissionErr))
+	}
 
 	sha, _, err := h.upsertPlanCheckRecord(prCtx, client, repo, pr, schemaResult, planResp, req.Environment, drift, mergeGateNote(req))
 	if err != nil {

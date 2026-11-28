@@ -60,7 +60,7 @@ func requireNoFanOutComment(t *testing.T, comments chan string) {
 	t.Helper()
 	select {
 	case body := <-comments:
-		t.Fatalf("sibling deployment must stay silent on a fan-out command it does not own, posted: %s", body)
+		require.FailNow(t, fmt.Sprintf("sibling deployment must stay silent on a fan-out command it does not own, posted: %s", body))
 	case <-time.After(500 * time.Millisecond):
 	}
 }
@@ -76,7 +76,7 @@ func TestE2EFanOutRollbackOwnerActsSiblingSilent(t *testing.T) {
 	ctx := t.Context()
 
 	appDSN := strings.Replace(e2eTargetDSN, "/target_test", "/"+dbName, 1) + "&multiStatements=true"
-	db, err := sql.Open("mysql", appDSN)
+	db, err := sql.Open("block-mysql", appDSN)
 	require.NoError(t, err)
 	_, err = db.ExecContext(ctx, "CREATE TABLE `users` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `name` varchar(255) NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci")
 	require.NoError(t, err)
@@ -126,7 +126,7 @@ func TestE2EFanOutRollbackOwnerActsSiblingSilent(t *testing.T) {
 	}, schemabotConfig, dbName)
 
 	installClient := ghclient.NewInstallationClient(client, testLogger())
-	owner := NewHandler(svc, &fakeClientFactory{client: installClient}, nil, testLogger())
+	owner := NewHandler(svc, &fakeClientFactory{client: installClient}, nil, testLogger(), WithInsecureSkipSignatureVerification())
 	sibling, siblingComments := siblingFanOutHandler(t)
 
 	storedApply, err := svc.Storage().Applies().Get(ctx, applyID)
@@ -147,7 +147,7 @@ func TestE2EFanOutRollbackOwnerActsSiblingSilent(t *testing.T) {
 		assert.Contains(t, body, "## Schema Rollback Plan")
 		assert.Contains(t, body, "DROP INDEX", "rollback should drop the index the apply added")
 	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for the owner's rollback plan comment")
+		require.FailNow(t, "timed out waiting for the owner's rollback plan comment")
 	}
 
 	requireNoFanOutComment(t, siblingComments)
@@ -159,7 +159,7 @@ func TestE2EFanOutRollbackOwnerActsSiblingSilent(t *testing.T) {
 // the acceptance comment; a sibling tenant deployment stays silent.
 func TestE2EFanOutStopOwnerActsSiblingSilent(t *testing.T) {
 	ctx := t.Context()
-	schemabotDB, err := sql.Open("mysql", e2eSchemabotDSN)
+	schemabotDB, err := sql.Open("block-mysql", e2eSchemabotDSN)
 	require.NoError(t, err)
 	require.NoError(t, schemabotDB.PingContext(ctx))
 

@@ -1,26 +1,31 @@
 package commands
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
-	"github.com/block/schemabot/pkg/state"
+	"github.com/block/schemabot/pkg/presentation"
 )
 
 // RollbackCmd rollbacks a database to its schema state before a specific apply.
 type RollbackCmd struct {
-	ApplyID      string `arg:"" required:"" help:"Apply ID to rollback"`
-	Environment  string `short:"e" required:"" help:"Target environment"`
-	AutoApprove  bool   `short:"y" help:"Skip confirmation prompt" name:"auto-approve"`
-	Watch        bool   `short:"w" help:"Watch progress until completion" default:"true" negatable:""`
-	DeferCutover bool   `help:"Defer cutover until manual trigger" name:"defer-cutover"`
+	ApplyID      string        `arg:"" required:"" help:"Apply ID to rollback"`
+	Environment  string        `short:"e" required:"" help:"Target environment"`
+	AutoApprove  bool          `short:"y" help:"Skip confirmation prompt" name:"auto-approve"`
+	Watch        bool          `short:"w" help:"Watch progress until completion" default:"true" negatable:""`
+	DeferCutover bool          `help:"Defer cutover until manual trigger" name:"defer-cutover"`
+	AllowUnsafe  bool          `help:"Allow destructive changes (DROP TABLE, DROP COLUMN, etc.)" name:"allow-unsafe"`
+	Output       OutputFormat  `short:"o" help:"Output format of the rollback's progress, as for apply" default:"interactive" enum:"interactive,log,json"`
+	LogHeartbeat time.Duration `help:"Interval between progress heartbeats in log mode" default:"10s" name:"log-heartbeat"`
 }
 
 // Run executes the rollback command.
-func (cmd *RollbackCmd) Run(g *Globals) error {
+func (cmd *RollbackCmd) Run(ctx context.Context, g *Globals) error {
 	ep, err := resolveControlFlags(g.Endpoint, g.Profile, cmd.ApplyID, cmd.Environment)
 	if err != nil {
 		return err
@@ -28,7 +33,7 @@ func (cmd *RollbackCmd) Run(g *Globals) error {
 
 	// Step 1: Generate rollback plan from the specified apply
 	var planResult *apitypes.PlanResponse
-	err = withLoading("Generating rollback plan...", true, func() error {
+	err = withLoading("Generating rollback plan...", cmd.Output != OutputFormatJSON, func() error {
 		var planErr error
 		planResult, planErr = client.CallRollbackPlanAPI(ep, cmd.ApplyID, cmd.Environment)
 		return planErr
@@ -41,35 +46,17 @@ func (cmd *RollbackCmd) Run(g *Globals) error {
 	environment := planResult.Environment
 	dbType := planResult.DatabaseType
 
-	// Check for existing active schema change
-	var active *client.ActiveSchemaChange
-	err = withLoading("Checking active schema changes...", true, func() error {
-		var checkErr error
-		active, checkErr = client.CheckActiveSchemaChange(ep, database, environment)
-		return checkErr
-	})
-	if err != nil {
-		// Ignore status preflight errors; apply is still guarded server-side.
-	} else if active != nil && active.State != "" {
-		switch {
-		case state.IsState(active.State, state.Apply.WaitingForDeploy):
-			return fmt.Errorf("cannot rollback: a schema change is waiting for deploy")
-		case state.IsState(active.State, state.Apply.WaitingForCutover):
-			return fmt.Errorf("cannot rollback: a schema change is waiting for cutover")
-		case state.IsRunningApplyState(active.State):
-			return fmt.Errorf("cannot rollback: a schema change is already running")
-		case state.IsState(active.State, state.Apply.CuttingOver):
-			return fmt.Errorf("cannot rollback: a schema change is currently cutting over")
-		}
+	// Refuse while a schema change is already active on the target, exactly as
+	// apply does.
+	if err := refuseActiveSchemaChange(database, environment, cmd.Output != OutputFormatJSON, func() (*client.ActiveSchemaChange, error) {
+		return client.CheckActiveSchemaChange(ep, database, environment)
+	}); err != nil {
+		return err
 	}
 
 	// Check for errors
 	if len(planResult.Errors) > 0 {
-		fmt.Println("Errors:")
-		for _, e := range planResult.Errors {
-			fmt.Printf("  - %s\n", e)
-		}
-		return fmt.Errorf("rollback plan has errors")
+		return planErrorsRefusal("rollback plan", planResult.Errors, cmd.Output)
 	}
 
 	// Check if there are any changes (DDL or VSchema)
@@ -77,31 +64,36 @@ func (cmd *RollbackCmd) Run(g *Globals) error {
 		fmt.Println("No changes. Schema is already at the original state.")
 		return nil
 	}
-	tables := planResult.FlatTables()
+	templates.WriteRollbackPlan(planResult, cmd.ApplyID)
 
-	// Step 2: Show the rollback plan
-	fmt.Println()
-	fmt.Println("Rollback Plan")
-	fmt.Println("=============")
-	fmt.Printf("Database: %s\n", database)
-	fmt.Printf("Environment: %s\n", environment)
-	fmt.Println()
-	fmt.Println("The following changes will be applied to rollback:")
-	fmt.Println()
-	for _, tbl := range tables {
-		fmt.Printf("  %s (%s):\n", tbl.TableName, tbl.ChangeType)
-		fmt.Printf("    %s\n", tbl.DDL)
-	}
-	for _, sc := range planResult.Changes {
-		if sc.HasVSchemaChange() {
-			fmt.Printf("  %s: VSchema update\n", sc.Namespace)
+	// A rollback plan gets the same execution verdicts as an apply plan, and
+	// the server refuses to submit a blocked one, so it is refused here,
+	// below the plan that shows the refused statement, before any prompt or
+	// lock.
+	if err := blockedPlanError("rollback", planResult, cmd.Output != OutputFormatJSON); err != nil {
+		if cmd.Output == OutputFormatJSON {
+			return err
 		}
+		templates.WriteBlockedChanges(templates.BlockedChangeNotices(planResult), presentation.RollbackBlockedChangesHeading, presentation.RollbackBlockedChangesRemedy)
+		return err
 	}
 
-	// Show unsafe warning if any
-	if planResult.HasErrors() {
-		unsafeChanges := planResult.UnsafeChanges()
-		templates.WriteUnsafeWarningAllowed(unsafeChanges)
+	// Unsafe changes need --allow-unsafe, exactly as for apply. Neither the
+	// confirmation prompt nor -y stands in for it: a rollback that drops a table
+	// is as destructive as an apply that does.
+	unsafeChanges := planResult.UnsafeChanges()
+	if len(unsafeChanges) > 0 && !cmd.AllowUnsafe {
+		retry := []string{"rollback", cmd.ApplyID, "-e", cmd.Environment, "--allow-unsafe"}
+		if cmd.Output == OutputFormatJSON {
+			// JSON output prints no warning block, so the error itself names
+			// each unsafe change and the command that allows it.
+			return errors.New(templates.UnsafeChangesBlockedSummary(unsafeChanges, retry))
+		}
+		templates.WriteUnsafeChangesBlocked(unsafeChanges, retry)
+		return ErrSilent
+	}
+	if cmd.AllowUnsafe {
+		templates.WriteUnsafeWarningAllowed(unsafeChanges, templates.UnsafeConsentAllowFlag)
 	}
 
 	// Show options if any flags are set
@@ -122,10 +114,17 @@ func (cmd *RollbackCmd) Run(g *Globals) error {
 	}
 
 	// Step 4: Acquire lock and apply the rollback
+
+	// A Ctrl-C during planning or the prompt ends the command here, before
+	// any lock is taken on the operator's behalf.
+	if ctx.Err() != nil {
+		return stoppedBeforeSubmit(ctx, "rollback")
+	}
+
 	owner := client.GenerateCLIOwner()
 
 	var existingLock *client.LockInfo
-	err = withLoading("Checking database lock...", true, func() error {
+	err = withLoading("Checking database lock...", cmd.Output != OutputFormatJSON, func() error {
 		var lockErr error
 		existingLock, lockErr = client.GetLock(ep, database, dbType)
 		return lockErr
@@ -145,12 +144,18 @@ func (cmd *RollbackCmd) Run(g *Globals) error {
 		return fmt.Errorf("database is locked")
 	}
 
-	err = withLoading("Acquiring database lock...", true, func() error {
-		_, lockErr := client.AcquireLock(ep, database, dbType, owner, "", 0)
+	var lockCreated bool
+	var lockID int64
+	err = withLoading("Acquiring database lock...", cmd.Output != OutputFormatJSON, func() error {
+		acquired, created, lockErr := client.AcquireLock(ep, database, dbType, owner, "", 0)
+		lockCreated, lockID = created, acquiredLockID(acquired)
 		return lockErr
 	})
 	if errors.Is(err, client.ErrLockHeld) {
 		return fmt.Errorf("database is locked by another user")
+	}
+	if client.ServerMayHaveActed(err) {
+		return reportUnansweredLockAcquire(ep, database, dbType, owner, existingLock, cmd.Output != OutputFormatJSON, err)
 	}
 	if err != nil {
 		return fmt.Errorf("acquire lock: %w", err)
@@ -163,6 +168,15 @@ func (cmd *RollbackCmd) Run(g *Globals) error {
 
 	fmt.Println("\nApplying rollback...")
 
-	err = applyAndWatch(ep, planResult, database, environment, owner, "rollback", cmd.DeferCutover, false, false, true, "", cmd.Watch, OutputFormatInteractive, 0)
+	// A rollback has one plan, and it is the plan every member it runs on
+	// runs: the server refuses to roll back an apply narrowed to one member,
+	// pairs each member of a mirrored environment with this plan, and refuses
+	// a rollout-wide rollback where members are planned on their own, since
+	// none of them has a rollback plan. So showing this plan shows what runs
+	// on every member, though not which members those are.
+	_, err = applyAndWatch(ctx, ep, planResult, true, database, environment, owner, "", "rollback", cmd.DeferCutover, false, false, cmd.AllowUnsafe, "", cmd.Watch, cmd.Output, cmd.LogHeartbeat)
+	if err != nil && lockCreated && neverSubmitted(err) {
+		return releaseUnsubmittedLock(ep, database, dbType, owner, lockID, err)
+	}
 	return err
 }

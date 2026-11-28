@@ -7,6 +7,7 @@ package webhook
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"path"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -24,6 +26,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/api"
+	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/checkstate"
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
@@ -65,7 +69,7 @@ func TestE2EAggregateCheck(t *testing.T) {
 	select {
 	case <-result.comments:
 	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for plan comment")
+		require.FailNow(t, "timed out waiting for plan comment")
 	}
 
 	// Collect the aggregate check run (only aggregates are created, no per-database)
@@ -73,7 +77,7 @@ func TestE2EAggregateCheck(t *testing.T) {
 	select {
 	case aggCR = <-result.checkRuns:
 	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for aggregate check run")
+		require.FailNow(t, "timed out waiting for aggregate check run")
 	}
 
 	assert.Equal(t, "SchemaBot", aggCR.Name)
@@ -147,8 +151,9 @@ func TestE2EAggregateCheckStaleCleanup(t *testing.T) {
 				SHA: new("newsha222"),
 			},
 			Base: &gh.PullRequestBranch{
-				Ref: new("main"),
-				SHA: new("def456"),
+				Ref:  new("main"),
+				SHA:  new("def456"),
+				Repo: &gh.Repository{DefaultBranch: new("main")},
 			},
 			User: &gh.User{Login: new("testuser")},
 		})
@@ -218,7 +223,7 @@ func TestE2EAggregateCheckStaleCleanup(t *testing.T) {
 		assert.Equal(t, checkConclusionSuccess, cr.Conclusion)
 		assert.False(t, prematurePassingAggregate.Load(), "passing aggregate was published before stale per-database records were cleaned")
 	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for aggregate check run")
+		require.FailNow(t, "timed out waiting for aggregate check run")
 	}
 
 	// Poll for per-database storage records to be updated by cleanupStaleChecks.
@@ -234,7 +239,7 @@ func TestE2EAggregateCheckStaleCleanup(t *testing.T) {
 			}
 			select {
 			case <-deadline:
-				t.Fatalf("timed out waiting for %s check to update to new SHA", env)
+				require.FailNow(t, fmt.Sprintf("timed out waiting for %s check to update to new SHA", env))
 			case <-time.After(100 * time.Millisecond):
 			}
 		}
@@ -251,7 +256,7 @@ func TestE2EAggregateCheckStaleCleanup(t *testing.T) {
 		}
 		select {
 		case <-deadline2:
-			t.Fatal("timed out waiting for aggregate storage update")
+			require.FailNow(t, "timed out waiting for aggregate storage update")
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
@@ -351,7 +356,7 @@ func TestE2ENewHeadPlanPreservesInProgressApplyOwnership(t *testing.T) {
 		assert.Equal(t, checkStatusInProgress, cr.Status)
 		assert.Empty(t, cr.Conclusion)
 	case <-time.After(webhookIntegrationCheckRunDeadline):
-		t.Fatal("timed out waiting for new-head aggregate check run")
+		require.FailNow(t, "timed out waiting for new-head aggregate check run")
 	}
 
 	// The running apply keeps ownership: the new commit's plan result must not
@@ -441,8 +446,9 @@ func TestE2EAggregateCheckStaleCleanupBlocksStartedApply(t *testing.T) {
 				SHA: new("newsha222"),
 			},
 			Base: &gh.PullRequestBranch{
-				Ref: new("main"),
-				SHA: new("def456"),
+				Ref:  new("main"),
+				SHA:  new("def456"),
+				Repo: &gh.Repository{DefaultBranch: new("main")},
 			},
 			User: &gh.User{Login: new("testuser")},
 		})
@@ -492,11 +498,11 @@ func TestE2EAggregateCheckStaleCleanupBlocksStartedApply(t *testing.T) {
 		assert.Equal(t, checkStatusInProgress, cr.Status)
 		assert.Empty(t, cr.Conclusion)
 	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for in-progress aggregate check run")
+		require.FailNow(t, "timed out waiting for in-progress aggregate check run")
 	}
 
 	installClient := ghclient.NewInstallationClientWithSlug(client, h.logger, "schemabot")
-	h.postPassingAggregates(ctx, installClient, "octocat/hello-world", 1, "newsha222")
+	h.postPassingAggregates(ctx, installClient, "octocat/hello-world", 1, "newsha222", nil)
 	select {
 	case cr := <-checkRuns:
 		require.NotEqual(t, checkConclusionSuccess, cr.Conclusion, "passing aggregate must not be published while a started apply blocks the PR")
@@ -534,95 +540,179 @@ func TestE2EAggregateCheckStaleCleanupBlocksStartedApply(t *testing.T) {
 		assert.Equal(t, checkStatusCompleted, cr.Status)
 		assert.Equal(t, checkConclusionActionRequired, cr.Conclusion)
 	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for terminal blocking aggregate check run")
+		require.FailNow(t, "timed out waiting for terminal blocking aggregate check run")
 	}
 }
 
 // TestE2EPassingAggregateOnNonSchemaPR verifies that when a PR doesn't touch schema
 // files and allowed_environments is configured, passing aggregate checks are posted
-// so branch protection isn't blocked.
+// so branch protection isn't blocked. A one-line edit and a symlink between two
+// documentation files could be symlinks by their line counts, so the listing reads
+// their modes and the link's target, and neither is a schema input. When GitHub
+// cannot build the PR's diff in time, the modes come from listing the changed
+// files' directories instead, and the PR still passes.
 func TestE2EPassingAggregateOnNonSchemaPR(t *testing.T) {
-	svc := setupE2EServiceWithAllowedEnvs(t, []string{"staging", "production"})
+	for _, tc := range []struct {
+		name  string
+		files []*gh.CommitFile
+		// root is the head commit's root tree.
+		root []*gh.TreeEntry
+		// diffUnavailable makes GitHub answer the PR's compare diff with
+		// 422 "The diff is taking too long to generate.", the same on
+		// every delivery, so file modes have to come from directory
+		// listings.
+		diffUnavailable bool
+	}{
+		{
+			name:  "multi-line documentation edit",
+			files: []*gh.CommitFile{{Filename: new("README.md"), Status: new("modified"), Additions: new(3), Deletions: new(2)}},
+		},
+		{
+			name:  "one-line documentation edit when GitHub cannot build the diff in time",
+			files: []*gh.CommitFile{{Filename: new("README.md"), Status: new("modified"), Additions: new(1), Deletions: new(1)}},
+			root: []*gh.TreeEntry{
+				{Path: new("README.md"), Mode: new("100644"), Type: new("blob"), SHA: new("readme-blob")},
+			},
+			diffUnavailable: true,
+		},
+		{
+			name: "one-line documentation edit and a documentation symlink",
+			files: []*gh.CommitFile{
+				{Filename: new("README.md"), Status: new("modified"), Additions: new(1), Deletions: new(1)},
+				{Filename: new("CLAUDE.md"), Status: new("added"), Additions: new(1)},
+			},
+			root: []*gh.TreeEntry{
+				{Path: new("README.md"), Mode: new("100644"), Type: new("blob"), SHA: new("readme-blob")},
+				{Path: new("AGENTS.md"), Mode: new("100644"), Type: new("blob"), SHA: new("agents-blob")},
+				{Path: new("CLAUDE.md"), Mode: new("120000"), Type: new("blob"), SHA: new("claude-link-blob")},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := setupE2EServiceWithAllowedEnvs(t, []string{"staging", "production"})
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
+			mux := http.NewServeMux()
+			server := httptest.NewServer(mux)
+			t.Cleanup(server.Close)
 
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+			client := gh.NewClient(nil)
+			client.BaseURL, _ = url.Parse(server.URL + "/")
 
-	// PR info
-	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(gh.PullRequest{
-			Head: &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new("abc123")},
-			Base: &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456")},
-			User: &gh.User{Login: new("testuser")},
+			// PR info
+			mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
+				_ = json.NewEncoder(w).Encode(gh.PullRequest{
+					Head: &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new("abc123")},
+					Base: &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
+					User: &gh.User{Login: new("testuser")},
+				})
+			})
+
+			// PR changed files — no schema files
+			mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1/files", func(w http.ResponseWriter, _ *http.Request) {
+				_ = json.NewEncoder(w).Encode(tc.files)
+			})
+
+			// Git tree — no schemabot.yaml at the head or at the merge base
+			mux.HandleFunc("GET /repos/octocat/hello-world/git/trees/abc123", func(w http.ResponseWriter, _ *http.Request) {
+				_ = json.NewEncoder(w).Encode(gh.Tree{SHA: new("abc123"), Entries: tc.root, Truncated: new(false)})
+			})
+			mux.HandleFunc("GET /repos/octocat/hello-world/git/ref/heads/main", func(w http.ResponseWriter, _ *http.Request) {
+				_ = json.NewEncoder(w).Encode(gh.Reference{Ref: new("refs/heads/main"), Object: &gh.GitObject{Type: new("commit"), SHA: new("tip123")}})
+			})
+			mux.HandleFunc("GET /repos/octocat/hello-world/compare/tip123...abc123", func(w http.ResponseWriter, _ *http.Request) {
+				_ = json.NewEncoder(w).Encode(map[string]any{"merge_base_commit": map[string]any{"sha": "def456"}})
+			})
+			mux.HandleFunc("GET /repos/octocat/hello-world/compare/def456...abc123", func(w http.ResponseWriter, _ *http.Request) {
+				if tc.diffUnavailable {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusUnprocessableEntity)
+					_, _ = io.WriteString(w, `{"message":"The diff is taking too long to generate.","status":"422"}`)
+					return
+				}
+				writeCommitFilesDiff(t, w, tc.files, "CLAUDE.md")
+			})
+			// Directory listings answer the file modes the diff could not:
+			// every directory asked for, at either commit, is the root.
+			mux.HandleFunc("POST /graphql", func(w http.ResponseWriter, r *http.Request) {
+				assert.True(t, tc.diffUnavailable, "file modes come from the diff when GitHub serves it")
+				var body struct {
+					Variables map[string]any `json:"variables"`
+				}
+				assert.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+				ref, _ := body.Variables["ref"].(string)
+				repository := map[string]any{"ref": map[string]any{"oid": ref}}
+				for name := range body.Variables {
+					if !strings.HasPrefix(name, "e") {
+						continue
+					}
+					var entries []map[string]any
+					for _, entry := range tc.root {
+						mode, err := strconv.ParseInt(entry.GetMode(), 8, 0)
+						assert.NoError(t, err)
+						entries = append(entries, map[string]any{"name": entry.GetPath(), "mode": mode})
+					}
+					repository["d"+strings.TrimPrefix(name, "e")] = map[string]any{"entries": entries}
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"repository": repository}})
+			})
+			mux.HandleFunc("GET /repos/octocat/hello-world/git/trees/def456", func(w http.ResponseWriter, _ *http.Request) {
+				_ = json.NewEncoder(w).Encode(gh.Tree{SHA: new("def456"), Entries: []*gh.TreeEntry{
+					{Path: new("README.md"), Mode: new("100644"), Type: new("blob"), SHA: new("old-readme-blob")},
+				}, Truncated: new(false)})
+			})
+			mux.HandleFunc("GET /repos/octocat/hello-world/git/blobs/claude-link-blob", func(w http.ResponseWriter, _ *http.Request) {
+				_ = json.NewEncoder(w).Encode(gh.Blob{Content: new("AGENTS.md"), Encoding: new("utf-8")})
+			})
+
+			// Capture check runs
+			checkRuns := make(chan checkRunCapture, 10)
+			mux.HandleFunc("POST /repos/octocat/hello-world/check-runs", func(w http.ResponseWriter, r *http.Request) {
+				var body checkRunCapture
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				checkRuns <- body
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": 1})
+			})
+
+			logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+			installClient := ghclient.NewInstallationClient(client, logger)
+			factory := &fakeClientFactory{client: installClient}
+
+			h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+
+			req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
+				action:  "opened",
+				headSHA: "abc123",
+				headRef: "feature-branch",
+			}, nil)
+
+			rr := httptest.NewRecorder()
+			h.ServeHTTP(rr, req)
+
+			require.Equal(t, http.StatusOK, rr.Code)
+			assert.Contains(t, rr.Body.String(), "auto-plan started")
+
+			// Wait for both passing aggregates (staging + production)
+			seen := map[string]bool{}
+			for i := range 2 {
+				select {
+				case cr := <-checkRuns:
+					seen[cr.Name] = true
+					assert.Equal(t, "completed", cr.Status)
+					assert.Equal(t, "success", cr.Conclusion)
+				case <-time.After(10 * time.Second):
+					require.FailNow(t, fmt.Sprintf("timed out waiting for passing aggregate check run %d/2, seen: %v", i+1, seen))
+				}
+			}
+			assert.True(t, seen["SchemaBot (staging)"], "expected SchemaBot (staging) check")
+			assert.True(t, seen["SchemaBot (production)"], "expected SchemaBot (production) check")
 		})
-	})
-
-	// PR changed files — no schema files
-	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1/files", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode([]*gh.CommitFile{
-			{Filename: new("README.md"), Status: new("modified")},
-		})
-	})
-
-	// Git tree — no schemabot.yaml
-	mux.HandleFunc("GET /repos/octocat/hello-world/git/trees/abc123", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(gh.Tree{
-			SHA:       new("abc123"),
-			Entries:   []*gh.TreeEntry{},
-			Truncated: new(false),
-		})
-	})
-
-	// Capture check runs
-	checkRuns := make(chan checkRunCapture, 10)
-	mux.HandleFunc("POST /repos/octocat/hello-world/check-runs", func(w http.ResponseWriter, r *http.Request) {
-		var body checkRunCapture
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		checkRuns <- body
-		w.WriteHeader(http.StatusCreated)
-		_ = json.NewEncoder(w).Encode(map[string]any{"id": 1})
-	})
-
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-
-	h := NewHandler(svc, factory, nil, logger)
-
-	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
-		action:  "opened",
-		headSHA: "abc123",
-		headRef: "feature-branch",
-	}, nil)
-
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-
-	require.Equal(t, http.StatusOK, rr.Code)
-	assert.Contains(t, rr.Body.String(), "auto-plan started")
-
-	// Wait for both passing aggregates (staging + production)
-	seen := map[string]bool{}
-	for i := range 2 {
-		select {
-		case cr := <-checkRuns:
-			seen[cr.Name] = true
-			assert.Equal(t, "completed", cr.Status)
-			assert.Equal(t, "success", cr.Conclusion)
-		case <-time.After(10 * time.Second):
-			t.Fatalf("timed out waiting for passing aggregate check run %d/2, seen: %v", i+1, seen)
-		}
 	}
-	assert.True(t, seen["SchemaBot (staging)"], "expected SchemaBot (staging) check")
-	assert.True(t, seen["SchemaBot (production)"], "expected SchemaBot (production) check")
 }
 
 // An aggregate participant does not own the required check on a repo — the
 // leader does. On a PR that touches none of its schema, a participant posts no
-// check run at all (rather than a passing "No managed schema changes" aggregate
+// check run at all (rather than a passing "No schema files changed" aggregate
 // that would add a per-tenant row near the merge button).
 func TestE2EParticipantSilentOnNonSchemaPR(t *testing.T) {
 	svc := setupE2EServiceWithConfig(t, &api.ServerConfig{
@@ -642,7 +732,7 @@ func TestE2EParticipantSilentOnNonSchemaPR(t *testing.T) {
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
 			Head: &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new("abc123")},
-			Base: &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456")},
+			Base: &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
 			User: &gh.User{Login: new("testuser")},
 		})
 	})
@@ -653,7 +743,7 @@ func TestE2EParticipantSilentOnNonSchemaPR(t *testing.T) {
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1/files", func(w http.ResponseWriter, _ *http.Request) {
 		filesFetchedOnce.Do(func() { close(filesFetched) })
 		_ = json.NewEncoder(w).Encode([]*gh.CommitFile{
-			{Filename: new("README.md"), Status: new("modified")},
+			{Filename: new("README.md"), Status: new("modified"), Additions: new(3), Deletions: new(2)},
 		})
 	})
 
@@ -675,7 +765,7 @@ func TestE2EParticipantSilentOnNonSchemaPR(t *testing.T) {
 	installClient := ghclient.NewInstallationClient(client, logger)
 	factory := &fakeClientFactory{client: installClient}
 
-	h := NewHandler(svc, factory, nil, logger)
+	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 
 	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
 		action:  "opened",
@@ -695,11 +785,11 @@ func TestE2EParticipantSilentOnNonSchemaPR(t *testing.T) {
 	select {
 	case <-filesFetched:
 	case <-time.After(webhookIntegrationCheckRunDeadline):
-		t.Fatal("timed out waiting for participant auto-plan discovery")
+		require.FailNow(t, "timed out waiting for participant auto-plan discovery")
 	}
 	select {
 	case cr := <-checkRuns:
-		t.Fatalf("participant posted a check run on a non-schema PR: %q", cr.Name)
+		require.FailNow(t, fmt.Sprintf("participant posted a check run on a non-schema PR: %q", cr.Name))
 	case <-time.After(2 * time.Second):
 	}
 }
@@ -719,14 +809,15 @@ func TestE2ECheckRunRerequestReplansCurrentPR(t *testing.T) {
 
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
-			Head: &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new("abc123")},
-			Base: &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456")},
-			User: &gh.User{Login: new("testuser")},
+			State: new("open"),
+			Head:  &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new("abc123")},
+			Base:  &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
+			User:  &gh.User{Login: new("testuser")},
 		})
 	})
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1/files", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode([]*gh.CommitFile{
-			{Filename: new("README.md"), Status: new("modified")},
+			{Filename: new("README.md"), Status: new("modified"), Additions: new(3), Deletions: new(2)},
 		})
 	})
 	mux.HandleFunc("GET /repos/octocat/hello-world/git/trees/abc123", func(w http.ResponseWriter, _ *http.Request) {
@@ -765,7 +856,7 @@ func TestE2ECheckRunRerequestReplansCurrentPR(t *testing.T) {
 		assert.Equal(t, checkStatusCompleted, cr.Status)
 		assert.Equal(t, checkConclusionSuccess, cr.Conclusion)
 	case <-time.After(webhookIntegrationCheckRunDeadline):
-		t.Fatal("timed out waiting for rerun aggregate check")
+		require.FailNow(t, "timed out waiting for rerun aggregate check")
 	}
 }
 
@@ -785,15 +876,16 @@ func TestE2ECheckRunRerequestIgnoresStaleHeadSHA(t *testing.T) {
 	var fileListCalls atomic.Int64
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
-			Head: &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new("newsha222")},
-			Base: &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456")},
-			User: &gh.User{Login: new("testuser")},
+			State: new("open"),
+			Head:  &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new("newsha222")},
+			Base:  &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
+			User:  &gh.User{Login: new("testuser")},
 		})
 	})
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1/files", func(w http.ResponseWriter, _ *http.Request) {
 		fileListCalls.Add(1)
 		_ = json.NewEncoder(w).Encode([]*gh.CommitFile{
-			{Filename: new("README.md"), Status: new("modified")},
+			{Filename: new("README.md"), Status: new("modified"), Additions: new(3), Deletions: new(2)},
 		})
 	})
 
@@ -821,7 +913,7 @@ func TestE2ECheckRunRerequestIgnoresStaleHeadSHA(t *testing.T) {
 
 	select {
 	case cr := <-checkRuns:
-		t.Fatalf("stale check rerun should not publish a check run, got: %+v", cr)
+		require.FailNow(t, fmt.Sprintf("stale check rerun should not publish a check run, got: %+v", cr))
 	case <-time.After(250 * time.Millisecond):
 	}
 }
@@ -848,7 +940,7 @@ func TestE2EPassingAggregateSynchronizeUpdatesNewSHA(t *testing.T) {
 		headSHA := currentHead.Load().(string)
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
 			Head: &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: &headSHA},
-			Base: &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456")},
+			Base: &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
 			User: &gh.User{Login: new("testuser")},
 		})
 	})
@@ -856,7 +948,7 @@ func TestE2EPassingAggregateSynchronizeUpdatesNewSHA(t *testing.T) {
 	// PR changed files — no schema files
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1/files", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode([]*gh.CommitFile{
-			{Filename: new("README.md"), Status: new("modified")},
+			{Filename: new("README.md"), Status: new("modified"), Additions: new(3), Deletions: new(2)},
 		})
 	})
 
@@ -886,7 +978,7 @@ func TestE2EPassingAggregateSynchronizeUpdatesNewSHA(t *testing.T) {
 	installClient := ghclient.NewInstallationClient(client, logger)
 	factory := &fakeClientFactory{client: installClient}
 
-	h := NewHandler(svc, factory, nil, logger)
+	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 
 	// Step 1: PR opened with sha1
 	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
@@ -902,7 +994,7 @@ func TestE2EPassingAggregateSynchronizeUpdatesNewSHA(t *testing.T) {
 		assert.Equal(t, "sha1aaa", cr.HeadSHA, "first aggregate should be on the opened SHA")
 		assert.Equal(t, "success", cr.Conclusion)
 	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for check run on opened event")
+		require.FailNow(t, "timed out waiting for check run on opened event")
 	}
 
 	// Step 2: synchronize with sha2 (force push)
@@ -920,7 +1012,7 @@ func TestE2EPassingAggregateSynchronizeUpdatesNewSHA(t *testing.T) {
 		assert.Equal(t, "sha2bbb", cr.HeadSHA, "aggregate must be recreated on the new SHA after synchronize")
 		assert.Equal(t, "success", cr.Conclusion)
 	case <-time.After(10 * time.Second):
-		t.Fatal("timed out — aggregate was not recreated on new SHA after synchronize")
+		require.FailNow(t, "timed out — aggregate was not recreated on new SHA after synchronize")
 	}
 }
 
@@ -961,8 +1053,9 @@ func TestE2EAggregateUpdateSkipsStaleHeadSHA(t *testing.T) {
 				SHA: new("newsha222"),
 			},
 			Base: &gh.PullRequestBranch{
-				Ref: new("main"),
-				SHA: new("def456"),
+				Ref:  new("main"),
+				SHA:  new("def456"),
+				Repo: &gh.Repository{DefaultBranch: new("main")},
 			},
 			User: &gh.User{Login: new("testuser")},
 		})
@@ -985,7 +1078,7 @@ func TestE2EAggregateUpdateSkipsStaleHeadSHA(t *testing.T) {
 	// run and no stored aggregate row.
 	select {
 	case cr := <-checkRuns:
-		t.Fatalf("stale aggregate update should not publish a check run, got: %+v", cr)
+		require.FailNow(t, fmt.Sprintf("stale aggregate update should not publish a check run, got: %+v", cr))
 	case <-time.After(250 * time.Millisecond):
 	}
 
@@ -1039,7 +1132,7 @@ func TestE2EDisabledRepoChecksSkipAggregatePublishing(t *testing.T) {
 	installClient := ghclient.NewInstallationClient(client, h.logger)
 
 	h.updateAggregateCheck(ctx, installClient, "octocat/hello-world", 1, "abc123")
-	h.postPassingAggregates(ctx, installClient, "octocat/hello-world", 1, "abc123")
+	h.postPassingAggregates(ctx, installClient, "octocat/hello-world", 1, "abc123", nil)
 	h.postFailingAggregates(ctx, installClient, "octocat/hello-world", 1, "abc123", map[string]string{
 		"staging": "Plan failed",
 	})
@@ -1085,13 +1178,13 @@ func TestE2EPassingAggregateRequiresGitHubHeadVerification(t *testing.T) {
 
 	h := newE2EHandler(t, svc, client)
 	installClient := ghclient.NewInstallationClient(client, h.logger)
-	h.postPassingAggregates(ctx, installClient, "octocat/hello-world", 1, "abc123")
+	h.postPassingAggregates(ctx, installClient, "octocat/hello-world", 1, "abc123", nil)
 
 	// Without head verification, SchemaBot must not publish or store a passing
 	// aggregate check that could incorrectly unblock branch protection.
 	select {
 	case cr := <-checkRuns:
-		t.Fatalf("passing aggregate should not publish without current head verification, got: %+v", cr)
+		require.FailNow(t, fmt.Sprintf("passing aggregate should not publish without current head verification, got: %+v", cr))
 	case <-time.After(250 * time.Millisecond):
 	}
 
@@ -1117,7 +1210,7 @@ func TestE2EPassingAggregateOnSQLWithoutSchemabotYAML(t *testing.T) {
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
 			Head: &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new("abc123")},
-			Base: &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456")},
+			Base: &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
 			User: &gh.User{Login: new("testuser")},
 		})
 	})
@@ -1130,20 +1223,17 @@ func TestE2EPassingAggregateOnSQLWithoutSchemabotYAML(t *testing.T) {
 	})
 
 	// Git tree — has the .sql file but no schemabot.yaml anywhere
-	mux.HandleFunc("GET /repos/octocat/hello-world/git/trees/abc123", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(gh.Tree{
-			SHA: new("abc123"),
-			Entries: []*gh.TreeEntry{
-				{
-					Path: new("legacy-service/schema/users.sql"),
-					Mode: new("100644"),
-					Type: new("blob"),
-					SHA:  new("blobsha001"),
-					Size: new(100),
-				},
+	registerRepositoryTrees(t, mux, repositoryTreeFixture{
+		headSHA: "abc123",
+		headEntries: []*gh.TreeEntry{
+			{
+				Path: new("legacy-service/schema/users.sql"),
+				Mode: new("100644"),
+				Type: new("blob"),
+				SHA:  new("blobsha001"),
+				Size: new(100),
 			},
-			Truncated: new(false),
-		})
+		},
 	})
 
 	// Capture check runs
@@ -1160,7 +1250,7 @@ func TestE2EPassingAggregateOnSQLWithoutSchemabotYAML(t *testing.T) {
 	installClient := ghclient.NewInstallationClient(client, logger)
 	factory := &fakeClientFactory{client: installClient}
 
-	h := NewHandler(svc, factory, nil, logger)
+	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 
 	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
 		action:  "opened",
@@ -1181,7 +1271,7 @@ func TestE2EPassingAggregateOnSQLWithoutSchemabotYAML(t *testing.T) {
 		assert.Equal(t, "completed", cr.Status)
 		assert.Equal(t, "success", cr.Conclusion)
 	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for passing aggregate check run")
+		require.FailNow(t, "timed out waiting for passing aggregate check run")
 	}
 }
 
@@ -1203,7 +1293,7 @@ func TestE2EPassingAggregateWithoutAllowedEnvs(t *testing.T) {
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
 			Head: &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new("abc123")},
-			Base: &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456")},
+			Base: &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
 			User: &gh.User{Login: new("testuser")},
 		})
 	})
@@ -1211,7 +1301,7 @@ func TestE2EPassingAggregateWithoutAllowedEnvs(t *testing.T) {
 	// PR changed files — no schema files
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1/files", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode([]*gh.CommitFile{
-			{Filename: new("README.md"), Status: new("modified")},
+			{Filename: new("README.md"), Status: new("modified"), Additions: new(3), Deletions: new(2)},
 		})
 	})
 
@@ -1238,7 +1328,7 @@ func TestE2EPassingAggregateWithoutAllowedEnvs(t *testing.T) {
 	installClient := ghclient.NewInstallationClient(client, logger)
 	factory := &fakeClientFactory{client: installClient}
 
-	h := NewHandler(svc, factory, nil, logger)
+	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 
 	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
 		action:  "opened",
@@ -1259,13 +1349,15 @@ func TestE2EPassingAggregateWithoutAllowedEnvs(t *testing.T) {
 		assert.Equal(t, "completed", cr.Status)
 		assert.Equal(t, "success", cr.Conclusion)
 	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for passing aggregate check run")
+		require.FailNow(t, "timed out waiting for passing aggregate check run")
 	}
 }
 
 // TestE2EFailingAggregateOnPlanError verifies that when a plan fails for all
 // environments (e.g., database not configured), a failing aggregate check is
 // posted so branch protection shows a clear failure instead of waiting forever.
+// The database here is discovered from the PR's own schemabot.yaml, not named
+// by -d, so the failing aggregate, not a registry answer, is what reports it.
 func TestE2EFailingAggregateOnPlanError(t *testing.T) {
 	svc := setupE2EServiceWithAllowedEnvs(t, []string{"staging"})
 
@@ -1288,7 +1380,7 @@ func TestE2EFailingAggregateOnPlanError(t *testing.T) {
 	installClient := ghclient.NewInstallationClient(client, logger)
 	factory := &fakeClientFactory{client: installClient}
 
-	h := NewHandler(svc, factory, nil, logger)
+	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 
 	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
 		action:  "opened",
@@ -1303,10 +1395,10 @@ func TestE2EFailingAggregateOnPlanError(t *testing.T) {
 	// Should get a comment with the error
 	select {
 	case body := <-result.comments:
-		assert.Contains(t, body, "Error")
-		assert.Contains(t, body, "unconfigured-db")
+		assert.Contains(t, body, "Database Not Configured")
+		assert.Contains(t, body, "`unconfigured-db`")
 	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for error comment")
+		require.FailNow(t, "timed out waiting for error comment")
 	}
 
 	// Should also get a failing aggregate check run
@@ -1316,7 +1408,42 @@ func TestE2EFailingAggregateOnPlanError(t *testing.T) {
 		assert.Equal(t, "completed", cr.Status)
 		assert.Equal(t, "failure", cr.Conclusion)
 	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for failing aggregate check run")
+		require.FailNow(t, "timed out waiting for failing aggregate check run")
+	}
+}
+
+// A failing aggregate's summary carries error text that can contain internal
+// endpoints, control sequences, and markup. The publish path must sanitize
+// that text before it reaches the GitHub Check Run, so the visible summary
+// never leaks infrastructure detail, renders injected HTML, or forms Markdown
+// links, images, or code spans that could carry a payload. Emphasis-style
+// formatting is left intact: it can restyle text but not inject content.
+func TestE2EFailingAggregateSanitizesErrorSummary(t *testing.T) {
+	svc := setupE2EServiceWithAllowedEnvs(t, []string{"staging"})
+	ctx := t.Context()
+
+	mux := http.NewServeMux()
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+
+	client := gh.NewClient(nil)
+	client.BaseURL, _ = url.Parse(server.URL + "/")
+	checkRuns := setupFakeGitHubHeadAndCheckRuns(t, mux, "abc123")
+
+	h := newE2EHandler(t, svc, client)
+	installClient := ghclient.NewInstallationClient(client, h.logger)
+	h.postFailingAggregates(ctx, installClient, "octocat/hello-world", 1, "abc123", map[string]string{
+		"staging": "plan failed:\n\x1b[31mdial tcp db-primary.internal:3306: connect & retry <5s>",
+	})
+
+	select {
+	case cr := <-checkRuns:
+		assert.Equal(t, "SchemaBot (staging)", cr.Name)
+		require.NotNil(t, cr.Output)
+		assert.Equal(t, "Plan failed", cr.Output.Title)
+		assert.Equal(t, "plan failed: dial tcp &#91;endpoint redacted&#93;: connect &amp; retry &lt;5s&gt;", cr.Output.Summary)
+	case <-time.After(webhookIntegrationPollDeadline):
+		require.FailNow(t, "timed out waiting for failing aggregate check run")
 	}
 }
 
@@ -1328,7 +1455,7 @@ func setupFakeGitHubHeadAndCheckRuns(t *testing.T, mux *http.ServeMux, headSHA s
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
 			Head: &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new(headSHA)},
-			Base: &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456")},
+			Base: &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
 			User: &gh.User{Login: new("testuser")},
 		})
 	})
@@ -1409,7 +1536,7 @@ func TestE2EAggregateBlockedStateSurvivesRecompute(t *testing.T) {
 	// on the channel. Nothing may be published over the blocked state.
 	select {
 	case cr := <-checkRuns:
-		t.Fatalf("aggregate check run published over blocked stored state: %+v", cr)
+		require.FailNow(t, fmt.Sprintf("aggregate check run published over blocked stored state: %+v", cr))
 	default:
 	}
 
@@ -1421,6 +1548,225 @@ func TestE2EAggregateBlockedStateSurvivesRecompute(t *testing.T) {
 	assert.Equal(t, managedDirMissingConfigBlock.message, stored.ErrorMessage)
 	assert.Equal(t, checkConclusionFailure, stored.Conclusion)
 	assert.Equal(t, "abc123", stored.HeadSHA)
+}
+
+// A push lands while an apply is running, and the apply then fails. The
+// failure is stored on the commit the apply started on, which is now older
+// than the PR head. The aggregate on the head reports the failure and names
+// the plan that clears it, rather than reading "Awaiting results for the
+// latest commit" as if results were still on their way. The failure blocks the
+// merge gate either way, so the older commit never passes the newer head.
+func TestE2EAggregateReportsFailedApplyFromEarlierCommit(t *testing.T) {
+	dbName := "webhook_agg_failed_apply_sha"
+	svc := setupE2EService(t, dbName)
+	ctx := t.Context()
+
+	apply := &storage.Apply{
+		ApplyIdentifier: "apply-failed-earlier-commit",
+		Database:        dbName,
+		DatabaseType:    "mysql",
+		Repository:      "octocat/hello-world",
+		PullRequest:     1,
+		Environment:     "staging",
+		Engine:          storage.EngineSpirit,
+		State:           state.Apply.Running,
+	}
+	applyID, err := svc.Storage().Applies().Create(ctx, apply)
+	require.NoError(t, err)
+	apply.ID = applyID
+
+	require.NoError(t, svc.Storage().Checks().Upsert(ctx, &storage.Check{
+		Repository:   "octocat/hello-world",
+		PullRequest:  1,
+		HeadSHA:      "oldsha111",
+		Environment:  "staging",
+		DatabaseType: "mysql",
+		DatabaseName: dbName,
+		CheckRunID:   100,
+		ApplyID:      applyID,
+		HasChanges:   true,
+		Status:       checkStatusInProgress,
+	}))
+
+	mux := http.NewServeMux()
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	client := gh.NewClient(nil)
+	client.BaseURL, _ = url.Parse(server.URL + "/")
+	checkRuns := setupFakeGitHubHeadAndCheckRuns(t, mux, "newsha222")
+
+	h := newE2EHandler(t, svc, client)
+	installClient := ghclient.NewInstallationClient(client, h.logger)
+
+	apply.State = state.Apply.Failed
+	updated, err := h.updateCheckRecordForApplyResult(ctx, "octocat/hello-world", 1, apply)
+	require.NoError(t, err)
+	require.True(t, updated)
+
+	failed, err := svc.Storage().Checks().Get(ctx, "octocat/hello-world", 1, "staging", "mysql", dbName)
+	require.NoError(t, err)
+	require.NotNil(t, failed)
+	assert.Equal(t, "oldsha111", failed.HeadSHA, "the terminal write keeps the row on the apply's commit")
+	assert.Equal(t, applyID, failed.ApplyID)
+	assert.Equal(t, checkConclusionFailure, failed.Conclusion)
+
+	h.updateAggregateCheck(ctx, installClient, "octocat/hello-world", 1, "newsha222")
+
+	select {
+	case cr := <-checkRuns:
+		assert.Equal(t, aggregateCheckName, cr.Name)
+		assert.Equal(t, "newsha222", cr.HeadSHA)
+		assert.Equal(t, checkStatusCompleted, cr.Status)
+		assert.Equal(t, checkConclusionFailure, cr.Conclusion)
+		require.NotNil(t, cr.Output)
+		assert.Equal(t, "Apply failed", cr.Output.Title)
+		assert.Contains(t, cr.Output.Summary, "| `"+dbName+"` | mysql |")
+		assert.Contains(t, cr.Output.Summary, "| Failed |")
+		assert.Contains(t, cr.Output.Summary, "**To clear this:** "+checkstate.ReconciliationRemedy(checkstate.PlanCommand("staging", dbName, "")))
+	case <-time.After(webhookIntegrationCheckRunDeadline):
+		require.FailNow(t, "timed out waiting for the failed aggregate check run on the new commit")
+	}
+
+	stored, err := svc.Storage().Checks().Get(ctx, "octocat/hello-world", 1,
+		aggregateSentinel, aggregateSentinel, aggregateSentinel)
+	require.NoError(t, err)
+	require.NotNil(t, stored)
+	assert.Equal(t, "newsha222", stored.HeadSHA)
+	assert.Equal(t, checkStatusCompleted, stored.Status)
+	assert.Equal(t, checkConclusionFailure, stored.Conclusion)
+}
+
+// An apply fails, leaving a settled failure on the commit it started on, and
+// the PR head has since moved on. SchemaBot never re-plans that environment on
+// its own (MG-10). Once a person has reconciled the target and comments the
+// plan the check names, that plan replaces the failed row on the new head:
+// it passes only when the plan finds nothing left to do, and otherwise
+// records the work that still differs, which keeps the PR blocked.
+func TestE2EManualPlanReplacesSettledFailedApplyOnlyWhenTargetMatches(t *testing.T) {
+	dbName := "webhook_manual_plan_after_failed_apply"
+	svc := setupE2EService(t, dbName)
+
+	mux := http.NewServeMux()
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	client := gh.NewClient(nil)
+	client.BaseURL, _ = url.Parse(server.URL + "/")
+	setupFakeGitHubHeadAndCheckRuns(t, mux, "newsha222")
+
+	h := newE2EHandler(t, svc, client)
+	installClient := ghclient.NewInstallationClient(client, h.logger)
+	schema := &ghclient.SchemaRequestResult{
+		Repository:  "octocat/hello-world",
+		PullRequest: 1,
+		Database:    dbName,
+		Type:        "mysql",
+		HeadSHA:     "newsha222",
+	}
+
+	seedSettledFailure := func(t *testing.T) int64 {
+		t.Helper()
+		ctx := t.Context()
+		applyID, err := svc.Storage().Applies().Create(ctx, &storage.Apply{
+			ApplyIdentifier: "apply-failed-" + t.Name(),
+			Database:        dbName,
+			DatabaseType:    "mysql",
+			Repository:      "octocat/hello-world",
+			PullRequest:     1,
+			Environment:     "staging",
+			Engine:          storage.EngineSpirit,
+			State:           state.Apply.Failed,
+		})
+		require.NoError(t, err)
+		require.NoError(t, svc.Storage().Checks().Upsert(ctx, &storage.Check{
+			Repository:   "octocat/hello-world",
+			PullRequest:  1,
+			HeadSHA:      "oldsha111",
+			Environment:  "staging",
+			DatabaseType: "mysql",
+			DatabaseName: dbName,
+			CheckRunID:   100,
+			ApplyID:      applyID,
+			HasChanges:   true,
+			Status:       checkStatusCompleted,
+			Conclusion:   checkConclusionFailure,
+		}))
+		return applyID
+	}
+
+	t.Run("a plan that still finds work keeps the PR blocked", func(t *testing.T) {
+		seedSettledFailure(t)
+		planResp := &apitypes.PlanResponse{
+			Changes: []*apitypes.SchemaChangeResponse{{
+				Namespace: dbName,
+				TableChanges: []*apitypes.TableChangeResponse{{
+					TableName:  "orders",
+					DDL:        "ALTER TABLE `orders` ADD COLUMN `note` varchar(255)",
+					ChangeType: "alter",
+				}},
+			}},
+		}
+
+		_, check, err := h.upsertPlanCheckRecord(t.Context(), installClient, "octocat/hello-world", 1, schema, planResp, "staging", reviewDriftOutcome{}, "")
+		require.NoError(t, err)
+		require.NotNil(t, check)
+
+		stored, err := svc.Storage().Checks().Get(t.Context(), "octocat/hello-world", 1, "staging", "mysql", dbName)
+		require.NoError(t, err)
+		require.NotNil(t, stored)
+		assert.Equal(t, "newsha222", stored.HeadSHA)
+		assert.True(t, stored.HasChanges)
+		assert.Equal(t, checkConclusionActionRequired, stored.Conclusion, "the target still differs from the PR, so the merge stays blocked")
+	})
+
+	t.Run("a plan that finds nothing left to do clears the block", func(t *testing.T) {
+		seedSettledFailure(t)
+		planResp := &apitypes.PlanResponse{
+			Changes: []*apitypes.SchemaChangeResponse{{Namespace: dbName}},
+		}
+
+		_, check, err := h.upsertPlanCheckRecord(t.Context(), installClient, "octocat/hello-world", 1, schema, planResp, "staging", reviewDriftOutcome{}, "")
+		require.NoError(t, err)
+		require.NotNil(t, check)
+
+		stored, err := svc.Storage().Checks().Get(t.Context(), "octocat/hello-world", 1, "staging", "mysql", dbName)
+		require.NoError(t, err)
+		require.NotNil(t, stored)
+		assert.Equal(t, "newsha222", stored.HeadSHA)
+		assert.False(t, stored.HasChanges)
+		assert.Equal(t, checkConclusionSuccess, stored.Conclusion, "the target matches the PR, so the reconciled environment passes")
+	})
+
+	// A plan that reported errors beside a change stores the failed-plan
+	// summary rather than the change's, so its row and the aggregate title
+	// say the plan failed instead of reading as a plan that only refused a
+	// change.
+	t.Run("a plan with errors beside a change reads as a failed plan", func(t *testing.T) {
+		seedSettledFailure(t)
+		planResp := &apitypes.PlanResponse{
+			Changes: []*apitypes.SchemaChangeResponse{{
+				Namespace: dbName,
+				TableChanges: []*apitypes.TableChangeResponse{{
+					TableName:  "orders",
+					DDL:        "ALTER TABLE `orders` ADD COLUMN `note` varchar(255)",
+					ChangeType: "alter",
+				}},
+			}},
+			Errors: []string{"lint failed for table payments"},
+		}
+
+		_, check, err := h.upsertPlanCheckRecord(t.Context(), installClient, "octocat/hello-world", 1, schema, planResp, "staging", reviewDriftOutcome{}, "")
+		require.NoError(t, err)
+		require.NotNil(t, check)
+
+		stored, err := svc.Storage().Checks().Get(t.Context(), "octocat/hello-world", 1, "staging", "mysql", dbName)
+		require.NoError(t, err)
+		require.NotNil(t, stored)
+		assert.True(t, stored.HasChanges)
+		assert.Equal(t, checkConclusionFailure, stored.Conclusion)
+		assert.Equal(t, planFailedCheckSummary, stored.ChangeSummary)
+		assert.False(t, stored.PlanRefused, "a plan with errors is never stored as refused")
+		assert.Equal(t, planFailedCheckText, failedAggregateTitle([]*storage.Check{stored}))
+	})
 }
 
 // Stored per-database results are keyed to the commit they were computed for.
@@ -1470,7 +1816,7 @@ func TestE2EAggregateStaleCommitRowsHoldAggregateOpen(t *testing.T) {
 		require.NotNil(t, cr.Output)
 		assert.Equal(t, awaitingCurrentCommitTitle, cr.Output.Title)
 	case <-time.After(webhookIntegrationCheckRunDeadline):
-		t.Fatal("timed out waiting for blocking aggregate check run on the new commit")
+		require.FailNow(t, "timed out waiting for blocking aggregate check run on the new commit")
 	}
 
 	stored, err := svc.Storage().Checks().Get(ctx, "octocat/hello-world", 1,
@@ -1557,7 +1903,7 @@ func TestE2EAggregateBlockClearedByReplan(t *testing.T) {
 		}
 		select {
 		case <-deadline:
-			t.Fatalf("timed out waiting for the aggregate block to clear and the re-plan result to land; last stored state: %+v", stored)
+			require.FailNow(t, fmt.Sprintf("timed out waiting for the aggregate block to clear and the re-plan result to land; last stored state: %+v", stored))
 		case <-time.After(100 * time.Millisecond):
 		}
 	}

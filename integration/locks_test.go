@@ -504,7 +504,7 @@ CREATE TABLE users (
 			"--watch=false",
 		)
 		assert.Error(t, err, "expected CLI apply to fail when PR holds lock")
-		assertContains(t, out, "Database Locked")
+		assertContains(t, out, "Apply blocked: database locked")
 		assertContains(t, out, "block/myrepo#123")
 		assertContains(t, out, "--force")
 	})
@@ -527,7 +527,7 @@ CREATE TABLE users (
 
 	// Cleanup
 	t.Run("cleanup", func(t *testing.T) {
-		runCLI(t, binPath, "unlock", "-d", dbName, "-t", "mysql", "--endpoint", endpoint, "--force")
+		runCLI(t, binPath, "unlock", "-d", dbName, "-t", "mysql", "--endpoint", endpoint, "--force", "-y")
 	})
 }
 
@@ -574,7 +574,7 @@ CREATE TABLE users (
 			"--watch=false",
 		)
 		assert.Error(t, err, "expected CLI apply to fail when other CLI user holds lock")
-		assertContains(t, out, "Database Locked")
+		assertContains(t, out, "Apply blocked: database locked")
 		assertContains(t, out, "cli:otheruser@othermachine")
 	})
 
@@ -590,13 +590,29 @@ CREATE TABLE users (
 		assertContains(t, out, "cli:otheruser@othermachine")
 	})
 
+	t.Run("unlock_force_without_yes_is_refused_without_a_terminal", func(t *testing.T) {
+		// The command has no terminal to ask on, so it refuses and leaves the
+		// lock held for the next step.
+		out, err := runCLIWithError(t, binPath, "unlock",
+			"-d", dbName,
+			"-t", "mysql",
+			"--endpoint", endpoint,
+			"--force",
+		)
+		assert.Error(t, err, "expected a forced unlock of another owner's lock to be refused without -y")
+		assertContains(t, out, "cli:otheruser@othermachine")
+		assertContains(t, out, "add -y to release it without asking")
+		assert.NotContains(t, out, "Force released lock")
+	})
+
 	t.Run("unlock_with_force_succeeds", func(t *testing.T) {
-		// Unlock with --force should succeed
+		// Unlock with --force and -y should succeed
 		out := runCLI(t, binPath, "unlock",
 			"-d", dbName,
 			"-t", "mysql",
 			"--endpoint", endpoint,
 			"--force",
+			"-y",
 		)
 		assertContains(t, out, "Force released lock")
 	})
@@ -667,8 +683,8 @@ CREATE TABLE users (
 			"--endpoint", endpoint,
 			"--watch=false",
 		)
-		// Should NOT show "Database Locked" error - cutover doesn't check locks
-		assert.NotContains(t, stripANSI(out), "Database Locked", "cutover should not be blocked by locking")
+		// Should NOT show "Apply blocked: database locked" error - cutover doesn't check locks
+		assert.NotContains(t, stripANSI(out), "Apply blocked: database locked", "cutover should not be blocked by locking")
 	})
 
 	t.Run("stop_works_while_locked", func(t *testing.T) {
@@ -678,8 +694,8 @@ CREATE TABLE users (
 			"-e", "staging",
 			"--endpoint", endpoint,
 		)
-		// Should NOT show "Database Locked" error
-		assert.NotContains(t, stripANSI(out), "Database Locked", "stop should not be blocked by locking")
+		// Should NOT show "Apply blocked: database locked" error
+		assert.NotContains(t, stripANSI(out), "Apply blocked: database locked", "stop should not be blocked by locking")
 	})
 
 	t.Run("start_works_while_locked", func(t *testing.T) {
@@ -690,20 +706,8 @@ CREATE TABLE users (
 			"--endpoint", endpoint,
 			"--watch=false",
 		)
-		// Should NOT show "Database Locked" error
-		assert.NotContains(t, stripANSI(out), "Database Locked", "start should not be blocked by locking")
-	})
-
-	t.Run("volume_works_while_locked", func(t *testing.T) {
-		// Volume should not be blocked by repo locks.
-		out, _ := runCLIWithErrorInDir(t, binPath, schemaDir, "volume",
-			"apply-lock-test",
-			"-e", "staging",
-			"-v", "5",
-			"--endpoint", endpoint,
-		)
-		// Should NOT show "Database Locked" error
-		assert.NotContains(t, stripANSI(out), "Database Locked", "volume should not be blocked by locking")
+		// Should NOT show "Apply blocked: database locked" error
+		assert.NotContains(t, stripANSI(out), "Apply blocked: database locked", "start should not be blocked by locking")
 	})
 
 	t.Run("apply_blocked_while_locked", func(t *testing.T) {
@@ -716,12 +720,12 @@ CREATE TABLE users (
 			"--watch=false",
 		)
 		assert.Error(t, err, "expected apply to fail when locked by another user")
-		assertContains(t, out, "Database Locked")
+		assertContains(t, out, "Apply blocked: database locked")
 	})
 
 	// Cleanup
 	t.Run("cleanup", func(t *testing.T) {
-		runCLI(t, binPath, "unlock", "-d", dbName, "-t", "mysql", "--endpoint", endpoint, "--force")
+		runCLI(t, binPath, "unlock", "-d", dbName, "-t", "mysql", "--endpoint", endpoint, "--force", "-y")
 	})
 }
 
@@ -762,7 +766,7 @@ CREATE TABLE users (
 			"--no-lock",
 		)
 		// Should not show lock conflict
-		assert.NotContains(t, stripANSI(out), "Database Locked")
+		assert.NotContains(t, stripANSI(out), "Apply blocked: database locked")
 		// Should proceed with apply
 		assertContains(t, out, "Apply started")
 		waitForApplyFromOutput(t, endpoint, out, "completed", 30*time.Second)
@@ -777,7 +781,7 @@ CREATE TABLE users (
 
 	// Cleanup
 	t.Run("cleanup", func(t *testing.T) {
-		runCLI(t, binPath, "unlock", "-d", dbName, "-t", "mysql", "--endpoint", endpoint, "--force")
+		runCLI(t, binPath, "unlock", "-d", dbName, "-t", "mysql", "--endpoint", endpoint, "--force", "-y")
 	})
 }
 
@@ -906,13 +910,13 @@ CREATE TABLE users (
 			"--watch=false",
 		)
 		assert.Error(t, err, "expected CLI to be blocked on same environment")
-		assertContains(t, out, "Database Locked")
+		assertContains(t, out, "Apply blocked: database locked")
 		assertContains(t, out, "block/repo#100")
 	})
 
 	// Cleanup
 	t.Run("cleanup", func(t *testing.T) {
-		runCLI(t, binPath, "unlock", "-d", dbName, "-t", "mysql", "--endpoint", endpoint, "--force")
+		runCLI(t, binPath, "unlock", "-d", dbName, "-t", "mysql", "--endpoint", endpoint, "--force", "-y")
 	})
 }
 
@@ -952,14 +956,14 @@ func TestCLI_Locking_DifferentEnvBlocked(t *testing.T) {
 	// Document the intended behavior:
 	// If we had production configured, attempting to apply would fail:
 	// $ schemabot apply -e production  # Would be blocked!
-	// Error: Database Locked
+	// Error: Apply blocked: database locked
 	//   Locked by: block/repo#200
 	//   ...
 	// This prevents concurrent schema changes across environments.
 
 	// Cleanup
 	t.Run("cleanup", func(t *testing.T) {
-		runCLI(t, binPath, "unlock", "-d", dbName, "-t", "mysql", "--endpoint", endpoint, "--force")
+		runCLI(t, binPath, "unlock", "-d", dbName, "-t", "mysql", "--endpoint", endpoint, "--force", "-y")
 	})
 }
 
