@@ -4713,18 +4713,18 @@ func TestClassifyRefusalNamesAResourceExhaustedIndexBuild(t *testing.T) {
 		},
 		"a configured limit raised with other text renders none of it": {
 			build: &pgconn.PgError{Code: "53400", Message: "row value secret@example.com exceeds limit"}, cleanup: executor.ErrBuildLeftInvalidIndex,
-			detail: `index "public"."users_email_idx" was not built: the server hit a configured limit (53400), and its invalid leftover is still checked on every write; ` +
-				`raise the limit` + remedyRest,
+			detail: `index "public"."users_email_idx" was not built: a setting or an index function hit a limit (53400), and its invalid leftover is still checked on every write; ` +
+				`raise the setting or fix the function` + remedyRest,
 		},
 		"a temp_file_limit lookalike carrying text renders none of it": {
 			build: &pgconn.PgError{Code: "53400", Message: "temporary file size exceeds temp_file_limit (secret@example.com kB)"}, cleanup: executor.ErrBuildLeftInvalidIndex,
-			detail: `index "public"."users_email_idx" was not built: the server hit a configured limit (53400), and its invalid leftover is still checked on every write; ` +
-				`raise the limit` + remedyRest,
+			detail: `index "public"."users_email_idx" was not built: a setting or an index function hit a limit (53400), and its invalid leftover is still checked on every write; ` +
+				`raise the setting or fix the function` + remedyRest,
 		},
 		"configured limit without a message": {
 			build: &pgconn.PgError{Code: "53400"}, cleanup: executor.ErrBuildLeftInvalidIndex,
-			detail: `index "public"."users_email_idx" was not built: the server hit a configured limit (53400), and its invalid leftover is still checked on every write; ` +
-				`raise the limit` + remedyRest,
+			detail: `index "public"."users_email_idx" was not built: a setting or an index function hit a limit (53400), and its invalid leftover is still checked on every write; ` +
+				`raise the setting or fix the function` + remedyRest,
 		},
 		"another insufficient resource": {
 			build: &pgconn.PgError{Code: "53000"}, cleanup: executor.ErrBuildLeftInvalidIndex,

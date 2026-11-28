@@ -1273,7 +1273,9 @@ const (
 // is rendered: a function an expression index evaluates can raise any of
 // these codes with row data in its text. The one configured limit a build
 // commonly hits, temp_file_limit, is recognized by the server's exact
-// wording and named in SchemaBot's own words.
+// wording and named in SchemaBot's own words. Any other configured-limit
+// code may come from a function the index calls rather than a setting, so
+// its remedy names both.
 func resourceExhaustedCause(build error) (cause, lead string) {
 	var pgErr *pgconn.PgError
 	if !errors.As(build, &pgErr) {
@@ -1290,7 +1292,7 @@ func resourceExhaustedCause(build error) (cause, lead string) {
 		if limit, ok := tempFileLimit(pgErr.Message); ok {
 			return "the build hit temp_file_limit of " + limit + "kB (" + pgErr.Code + ")", "raise temp_file_limit"
 		}
-		return "the server hit a configured limit (" + pgErr.Code + ")", "raise the limit"
+		return "a setting or an index function hit a limit (" + pgErr.Code + ")", "raise the setting or fix the function"
 	default:
 		return "the server ran out of a resource or hit a limit" + sqlstateSuffix(build), "free the resource or raise the limit"
 	}
