@@ -20,6 +20,24 @@ const (
 	controlOutcomeNoChange = "no_change"
 )
 
+// Outcomes only cancel reports. Cancel waits a bounded time for the apply to
+// end, so unlike the other commands it can say how the request settled; when
+// the wait ends first it reports controlOutcomeRequested.
+const (
+	// controlOutcomeCancelled means the apply ended cancelled.
+	controlOutcomeCancelled = "cancelled"
+	// controlOutcomeTookEffect means the cancel ended every part still
+	// running, and the apply ended in another state because a part had
+	// already failed.
+	controlOutcomeTookEffect = "took_effect"
+	// controlOutcomeOvertaken means the apply ended on its own before the
+	// cancel acted.
+	controlOutcomeOvertaken = "overtaken"
+	// controlOutcomeDeclined means the schema change declined the cancel and
+	// keeps running.
+	controlOutcomeDeclined = "declined"
+)
+
 // controlAck is the one document a control command prints with --json, so a
 // script or agent reads what the command did rather than a sentence written
 // for a person. A refusal prints nothing to stdout: the reason goes to stderr
@@ -33,6 +51,11 @@ type controlAck struct {
 	// State is the apply's state when the command read it, before sending
 	// the request. Empty when that read failed and the command went ahead.
 	State string `json:"state,omitempty"`
+	// EndState is the state the apply ended in while the command waited.
+	// Only cancel waits.
+	EndState string `json:"end_state,omitempty"`
+	// Reason is why the schema change declined a cancel.
+	Reason string `json:"reason,omitempty"`
 }
 
 // writeControlAck prints the acknowledgement for a control command.

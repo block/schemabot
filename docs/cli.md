@@ -1581,7 +1581,7 @@ Prefer structured output when another program consumes the result:
 | Commands | JSON option |
 |---|---|
 | `databases`, `status`, `progress`, `list-plans`, `logs`, `locks`, `plan`, `pull`, `init`, `settings`, `freeze list`, `freeze show`, `freeze override`, `checks show` | `--json` |
-| `cutover`, `start`, `stop`, `release`, `revert`, `skip-revert` | `--json`, one acknowledgement of the request |
+| `cutover`, `start`, `stop`, `cancel`, `release`, `revert`, `skip-revert`, `unlock` | `--json`, one acknowledgement of the request |
 
 For example:
 
@@ -1631,6 +1631,24 @@ $ schemabot cutover apply-example-73 -e staging --json
 `state` is the apply's state when the command read it, before the request.
 A refused command prints nothing to stdout, writes the reason to stderr, and
 exits non-zero.
+
+`cancel --json` needs `--auto-approve`, since it cannot ask, and a cancel
+cannot be undone. It waits briefly for the cancel to settle, as it does
+without `--json`, and reports the state the apply ended in as `end_state`:
+
+| `outcome` | Meaning |
+|---|---|
+| `cancelled` | The apply ended cancelled |
+| `took_effect` | The cancel ended every part still running, and the apply ended `failed` because another part had already failed |
+| `overtaken` | The apply ended on its own before the cancel acted |
+| `declined` | The schema change declined the cancel and keeps running; `reason` says why |
+| `requested` | The cancel is recorded and the apply had not ended when the wait ran out |
+
+`unlock --json` names the database and type rather than an apply. Its
+`outcome` is `released`, with `previous_owner` when `--force` released
+another owner's lock, or `no_lock`, with `locked_as_type` when the database
+is locked under another type. Releasing another owner's lock with `--json`
+needs `--auto-approve`.
 
 `plan` exits non-zero when any environment's plan is one `apply` refuses
 whatever its flags: the plan reports errors, a rollout member needs attention,

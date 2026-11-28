@@ -5,11 +5,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/state"
 )
 
@@ -163,6 +165,188 @@ func TestControlCommandsPrintNothingOnARefusalInJSON(t *testing.T) {
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tc.wantErr)
 			assert.NotErrorIs(t, err, ErrSilent, "the refusal is printed by main, not swallowed")
+			assert.Empty(t, out)
+		})
+	}
+}
+
+// cancel --json waits for the cancel to settle, as the text output does, and
+// reports how it settled: cancelled, took effect on a rollout a failed part
+// already ended, overtaken by the schema change ending on its own, declined
+// with the engine's reason, or still requested when the wait ran out first.
+func TestCancelAcknowledgesHowTheCancelSettledInJSON(t *testing.T) {
+	revision := int64(3)
+	const reason = "cancel is supported for index builds only"
+	for _, tc := range []struct {
+		name string
+		stub controlTestStub
+		want controlAck
+	}{
+		{"cancelled", controlTestStub{
+			stateAfterControl: state.Apply.Cancelled,
+		}, controlAck{Outcome: controlOutcomeCancelled, EndState: state.Apply.Cancelled}},
+		{"took effect on a failed rollout", controlTestStub{
+			controlBody:       apitypes.CancelResponse{Accepted: true, ControlRequestRevision: &revision},
+			stateAfterControl: state.Apply.Failed,
+			controlRequestsAfterControl: []apitypes.ControlRequestOutcome{
+				{Operation: "cancel", Status: "completed", Revision: revision},
+			},
+		}, controlAck{Outcome: controlOutcomeTookEffect, EndState: state.Apply.Failed}},
+		{"overtaken", controlTestStub{
+			stateAfterControl: state.Apply.Completed,
+		}, controlAck{Outcome: controlOutcomeOvertaken, EndState: state.Apply.Completed}},
+		{"declined", controlTestStub{
+			controlRequestsAfterControl: []apitypes.ControlRequestOutcome{
+				{Operation: "cancel", Status: "failed", ErrorMessage: reason},
+			},
+		}, controlAck{Outcome: controlOutcomeDeclined, Reason: reason}},
+		{"still requested", controlTestStub{}, controlAck{Outcome: controlOutcomeRequested}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := tc.stub
+			stub.applyState = state.Apply.Running
+			stub.controlPath = "/api/cancel"
+			if stub.controlBody == nil {
+				stub.controlBody = apitypes.CancelResponse{Accepted: true, CancelledCount: 1}
+			}
+			server, requests := serveControlTestStub(t, stub)
+
+			cmd := CancelCmd{ControlFlags: controlTestFlags(), AutoApprove: true, JSON: true,
+				settleTimeout: 200 * time.Millisecond, settlePollInterval: 10 * time.Millisecond}
+			var runErr error
+			out := captureOutput(t, func() { runErr = cmd.Run(&Globals{Endpoint: server.URL}) })
+
+			require.NoError(t, runErr)
+			assertSentOnce(t, *requests)
+			want := tc.want
+			want.Operation = "cancel"
+			want.ApplyID = controlTestApplyID
+			want.Database = "orders"
+			want.Environment = "staging"
+			want.State = state.Apply.Running
+			var ack controlAck
+			require.NoError(t, json.Unmarshal([]byte(out), &ack), "stdout is one JSON document: %q", out)
+			assert.Equal(t, want, ack)
+		})
+	}
+}
+
+// cancel --json cannot prompt, and a cancel cannot be undone, so without
+// --auto-approve it is refused before it reads or sends anything.
+func TestCancelRequiresAutoApproveInJSON(t *testing.T) {
+	server, requests := controlTestServer(t, state.Apply.Running, "/api/cancel", apitypes.CancelResponse{Accepted: true})
+
+	cmd := CancelCmd{ControlFlags: controlTestFlags(), JSON: true}
+	var runErr error
+	out := captureOutput(t, func() { runErr = cmd.Run(&Globals{Endpoint: server.URL}) })
+
+	require.EqualError(t, runErr, "cancel --json cannot ask for confirmation; pass --auto-approve to cancel apply "+controlTestApplyID+" permanently")
+	assert.Empty(t, out)
+	assert.Empty(t, *requests)
+}
+
+// unlockJSONServer holds one lock on games under heldType, owned by owner,
+// and answers a release as the server does: a forced release always goes
+// through, and an owned one only for the lock's owner.
+func unlockJSONServer(t *testing.T, heldType, owner string) *httptest.Server {
+	t.Helper()
+	lock := `{"id":7,"database":"games","database_type":"` + heldType + `","owner":"` + owner + `"}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method + " " + r.URL.Path {
+		case "GET /api/locks/games/" + heldType:
+			_, _ = w.Write([]byte(`{"lock":` + lock + `}`))
+		case "GET /api/locks":
+			_, _ = w.Write([]byte(`{"locks":[` + lock + `]}`))
+		case "DELETE /api/locks":
+			var body struct {
+				DatabaseType string `json:"database_type"`
+				Owner        string `json:"owner"`
+				Force        bool   `json:"force"`
+			}
+			assert.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+			switch {
+			case body.DatabaseType != heldType:
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"error":"lock not found"}`))
+			case !body.Force && body.Owner != owner:
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"error":"lock not owned","error_code":"` + apitypes.ErrCodeLockNotOwned + `"}`))
+			default:
+				_, _ = w.Write([]byte(`{}`))
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":"lock not found"}`))
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+// unlock --json prints one acknowledgement naming the database and type: the
+// lock was released (with the previous owner when --force took it), or no
+// lock was held under that type (naming the type one is held under).
+func TestUnlockAcknowledgesInJSON(t *testing.T) {
+	const otherOwner = "acme/store#42"
+	for _, tc := range []struct {
+		name     string
+		heldType string
+		owner    string
+		cmd      UnlockCmd
+		want     unlockAck
+	}{
+		{"owned release", "mysql", client.GenerateCLIOwner(), UnlockCmd{Database: "games", Type: "mysql"},
+			unlockAck{Outcome: unlockOutcomeReleased}},
+		{"forced release", "mysql", otherOwner, UnlockCmd{Database: "games", Type: "mysql", Force: true, AutoApprove: true},
+			unlockAck{Outcome: unlockOutcomeReleased, PreviousOwner: otherOwner}},
+		{"no lock under the type", "vitess", otherOwner, UnlockCmd{Database: "games", Type: "mysql"},
+			unlockAck{Outcome: unlockOutcomeNoLock, LockedAsType: "vitess"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := unlockJSONServer(t, tc.heldType, tc.owner)
+
+			cmd := tc.cmd
+			cmd.JSON = true
+			var runErr error
+			out := captureOutput(t, func() { runErr = cmd.Run(&Globals{Endpoint: server.URL}) })
+
+			require.NoError(t, runErr)
+			want := tc.want
+			want.Operation = "unlock"
+			want.Database = "games"
+			want.DatabaseType = "mysql"
+			var ack unlockAck
+			require.NoError(t, json.Unmarshal([]byte(out), &ack), "stdout is one JSON document: %q", out)
+			assert.Equal(t, want, ack)
+		})
+	}
+}
+
+// unlock --json leaves stdout empty and fails when it would release nothing
+// it was allowed to: another owner's lock without --force, or with --force
+// but without --auto-approve, since --json cannot ask.
+func TestUnlockRefusesAnotherOwnersLockInJSON(t *testing.T) {
+	const otherOwner = "acme/store#42"
+	for _, tc := range []struct {
+		name    string
+		cmd     UnlockCmd
+		wantErr string
+	}{
+		{"without --force", UnlockCmd{Database: "games", Type: "mysql"},
+			"the lock on games (mysql) is held by " + otherOwner + ", so it was not released; only its owner can release it, or use --force"},
+		{"--force without --auto-approve", UnlockCmd{Database: "games", Type: "mysql", Force: true},
+			"the lock on games (mysql) is held by " + otherOwner + " and --json cannot ask for confirmation, so it was not released; add -y to release it without asking"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := unlockJSONServer(t, "mysql", otherOwner)
+
+			cmd := tc.cmd
+			cmd.JSON = true
+			var runErr error
+			out := captureOutput(t, func() { runErr = cmd.Run(&Globals{Endpoint: server.URL}) })
+
+			require.EqualError(t, runErr, tc.wantErr)
 			assert.Empty(t, out)
 		})
 	}
