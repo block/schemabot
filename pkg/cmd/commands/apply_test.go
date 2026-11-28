@@ -61,6 +61,13 @@ func TestBuildApplyOptionsDefersDeployOnlyForPlanetScale(t *testing.T) {
 			wantDeferred: true,
 		},
 		{
+			name:         "an empty format is interactive, as the watcher reads it",
+			engine:       storage.EnginePlanetScale,
+			watch:        true,
+			format:       "",
+			wantDeferred: true,
+		},
+		{
 			name:         "explicit PlanetScale defer deploy is preserved",
 			engine:       storage.EnginePlanetScale,
 			deferDeploy:  true,

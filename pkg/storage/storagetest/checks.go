@@ -642,6 +642,7 @@ func TestChecks(t *testing.T, h Harness) {
 	// The rollout target counts describe the change summary, so every write
 	// that replaces the summary replaces them and every write that keeps the
 	// summary keeps them, including a write that keeps a preserved block.
+	// Settling a stale row clears the summary, so it clears the counts too.
 	t.Run("RolloutTargetsTravelWithChangeSummary", func(t *testing.T) {
 		ctx := t.Context()
 		store := h.NewStorage(t)
@@ -690,9 +691,9 @@ func TestChecks(t *testing.T, h Harness) {
 		require.NoError(t, err)
 		require.True(t, marked)
 		stored = get("rollout_db")
-		assert.Equal(t, replan.ChangeSummary, stored.ChangeSummary)
-		assert.Equal(t, 4, stored.RolloutTargets, "an update that keeps the summary keeps the counts")
-		assert.Equal(t, 1, stored.RolloutTargetsWithWork)
+		assert.Empty(t, stored.ChangeSummary, "settling a stale row writes its empty summary")
+		assert.Zero(t, stored.RolloutTargets, "settling a stale row clears the counts with its summary")
+		assert.Zero(t, stored.RolloutTargetsWithWork)
 
 		single := replan
 		single.HeadSHA = "sha-3"
@@ -761,7 +762,7 @@ func TestChecks(t *testing.T, h Harness) {
 		marked, err := store.Checks().MarkStalePlanSuccessful(ctx, &stale, stale.HeadSHA)
 		require.NoError(t, err)
 		require.True(t, marked)
-		assert.True(t, get("refused_db").PlanRefused, "an update that keeps the summary keeps the refusal")
+		assert.False(t, get("refused_db").PlanRefused, "settling a stale row clears the refusal with its summary")
 
 		errored := replan
 		errored.HeadSHA = "sha-3"
@@ -910,15 +911,30 @@ func TestChecks(t *testing.T, h Harness) {
 	t.Run("MarkStalePlanSuccessful", func(t *testing.T) {
 		ctx := t.Context()
 		store := h.NewStorage(t)
-		planOnly := &storage.Check{Repository: "org/repo", PullRequest: 123, HeadSHA: "old", Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "stale_db", HasChanges: true, Status: "completed", Conclusion: "action_required"}
+		planOnly := &storage.Check{Repository: "org/repo", PullRequest: 123, HeadSHA: "old", Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "stale_db", HasChanges: true, Status: "completed", Conclusion: "action_required",
+			ChangeSummary: "1 alter", RolloutTargets: 3, RolloutTargetsWithWork: 2, PlanRefused: true}
 		require.NoError(t, store.Checks().Upsert(ctx, planOnly))
 		success := *planOnly
 		success.HeadSHA = "new"
 		success.HasChanges = false
 		success.Conclusion = "success"
+		success.ChangeSummary = ""
+		success.RolloutTargets, success.RolloutTargetsWithWork = 0, 0
+		success.PlanRefused = false
 		marked, err := store.Checks().MarkStalePlanSuccessful(ctx, &success, planOnly.HeadSHA)
 		require.NoError(t, err)
 		assert.True(t, marked)
+		// The earlier head's plan no longer describes the row: an empty summary
+		// and zero counts are written as given, not kept from the old plan.
+		settled, err := store.Checks().Get(ctx, "org/repo", 123, "staging", storage.DatabaseTypeMySQL, "stale_db")
+		require.NoError(t, err)
+		require.NotNil(t, settled)
+		assert.Equal(t, "new", settled.HeadSHA)
+		assert.Equal(t, "success", settled.Conclusion)
+		assert.Empty(t, settled.ChangeSummary)
+		assert.Zero(t, settled.RolloutTargets)
+		assert.Zero(t, settled.RolloutTargetsWithWork)
+		assert.False(t, settled.PlanRefused)
 
 		lock := CreateLock(t, store, "guarded_stale_db", storage.DatabaseTypeMySQL)
 		apply := CreateApplyWithStateAndEnv(t, store, lock, "stale-guard", 710, state.Apply.Running, "staging")

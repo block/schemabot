@@ -57,6 +57,17 @@ func errLockChangedSincePrompt(database, dbType string, lock *client.LockInfo) e
 		database, dbType, ui.TerminalSafeLine(lock.Owner))
 }
 
+// errLockReplacedSinceChecked is the refusal for a force release whose lock
+// was released and taken again after the command checked it. The server left
+// the lock held now as it is. notDone says what the command left undone, and
+// cause is the server's refusal, kept so --json reports its error code.
+func errLockReplacedSinceChecked(database, dbType, notDone string, cause error) error {
+	return &refusalError{
+		text:  fmt.Sprintf("the lock on %s (%s) was released and taken again after it was checked, so %s; run the command again to review the lock held now", database, dbType, notDone),
+		cause: cause,
+	}
+}
+
 // errLockTakeoverNeedsApproval is the refusal for a forced command that would
 // take a lock from another owner when nothing can ask the operator. The holder
 // is whatever the caller that took the lock named itself, so its control runes

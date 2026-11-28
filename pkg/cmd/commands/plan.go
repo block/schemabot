@@ -78,7 +78,7 @@ func (cmd *PlanCmd) Run(g *Globals) error {
 		})
 		if err != nil {
 			if cmd.JSON {
-				return client.ExitWithJSON(planErrorCode(err), err.Error())
+				return client.ExitWithPlanRefusalJSON(planErrorCode(err), err)
 			}
 			if outputPlanRequestError(cfg.Database, "", err) {
 				return ErrSilent
@@ -102,7 +102,7 @@ func (cmd *PlanCmd) Run(g *Globals) error {
 		})
 		if err != nil {
 			if cmd.JSON {
-				return client.ExitWithJSON(planErrorCode(err), err.Error())
+				return client.ExitWithPlanRefusalJSON(planErrorCode(err), err)
 			}
 			if outputPlanRequestError(cfg.Database, env, err) {
 				return ErrSilent

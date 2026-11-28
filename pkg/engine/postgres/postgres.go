@@ -98,6 +98,11 @@ type trackedApply struct {
 	// validationBound is set for a constraint validation: how long its scan
 	// may run before it is cut off.
 	validationBound time.Duration
+	// singleTransactionStep is set once the drive reaches a step that waits
+	// outside the lock queue for conflicting sessions to end and then runs
+	// its one statement in one transaction. A cancel while that step waits
+	// ends the drive before the statement is sent.
+	singleTransactionStep bool
 	// partitionedBuild records that the build runs one concurrent build per
 	// partition. A cancel signal reaches only the partition build in flight,
 	// which can finish before the signal lands, so Cancel also ends the
@@ -350,16 +355,14 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 	if err != nil {
 		return nil, fmt.Errorf("plan PostgreSQL database %q: %w", req.Database, err)
 	}
+	parsedFiles, err := parseSchemaFiles(req)
+	if err != nil {
+		return nil, err
+	}
 	result := &engine.PlanResult{}
 	for _, namespace := range namespaces {
 		ns := req.SchemaFiles[namespace]
-		if ns == nil {
-			return nil, fmt.Errorf("plan PostgreSQL namespace %q: schema files are required", namespace)
-		}
-		parsed, err := parseDesiredFiles(namespace, ns.Files)
-		if err != nil {
-			return nil, err
-		}
+		parsed := parsedFiles[namespace]
 		if err := refuseTableDeclaredTwice(namespace, parsed); err != nil {
 			return nil, err
 		}

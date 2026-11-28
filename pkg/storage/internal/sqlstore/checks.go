@@ -407,9 +407,13 @@ func successfulNoOpPlanResult(check *storage.Check) bool {
 // commit removes the database from the PR and no apply has started, the reviewed
 // plan is no longer part of the merge gate, so the plan-only drift block should
 // stop blocking. A started apply still owns the row and is left untouched.
+//
+// The change summary, rollout target counts, and plan refusal are written as
+// given, an empty summary included. They described the earlier head's plan,
+// which the PR no longer contains, so keeping them would show a schema change
+// the PR does not make.
 func (s *checkStore) MarkStalePlanSuccessful(ctx context.Context, check *storage.Check, readHeadSHA string) (bool, error) {
 	canonicalizeCheck(check)
-	targets, withWork, refused := rolloutTargetsKeptWithSummary(check)
 	var checkRunID any
 	if check.CheckRunID != 0 {
 		checkRunID = check.CheckRunID
@@ -425,13 +429,17 @@ func (s *checkStore) MarkStalePlanSuccessful(ctx context.Context, check *storage
 		    conclusion = ?,
 		    blocking_reason = ?,
 		    error_message = ?,
-		    change_summary = COALESCE(NULLIF(?, ''), change_summary),`+rolloutTargetsKeptWithSummarySet+`
+		    change_summary = ?,
+		    rollout_targets = ?,
+		    rollout_targets_with_work = ?,
+		    plan_refused = ?,
 		    updated_at = `+s.dialect.CurrentTimestamp(TimestampPrecisionDefault)+`
 		WHERE repository = ? AND pull_request = ?
 		  AND environment = ? AND database_type = ? AND database_name = ?
 		  AND status != ? AND apply_id IS NULL
 		  AND head_sha IN (?, ?)
-	`, check.HeadSHA, checkRunID, check.HasChanges, check.Status, check.Conclusion, check.BlockingReason, check.ErrorMessage, check.ChangeSummary, targets, withWork, refused,
+	`, check.HeadSHA, checkRunID, check.HasChanges, check.Status, check.Conclusion, check.BlockingReason, check.ErrorMessage,
+		nullString(check.ChangeSummary), check.RolloutTargets, check.RolloutTargetsWithWork, check.PlanRefused,
 		check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName,
 		checkStatusInProgress, readHeadSHA, check.HeadSHA)
 	if err != nil {

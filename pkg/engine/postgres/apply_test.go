@@ -2110,6 +2110,10 @@ type scriptedExecutor struct {
 	released    chan struct{}
 	releaseOnce sync.Once
 	run         func(tracker *progress.Tracker) error
+	// ended, when set, is what the executor returns when the drive's
+	// context ends while it is parked; otherwise it returns the context's
+	// error.
+	ended func(ctxErr error) error
 }
 
 // applyEnvelope is what the drive handed the executor: the change as the
@@ -2138,6 +2142,9 @@ func (s *scriptedExecutor) execute(ctx context.Context, _ targetConn, change nat
 	select {
 	case <-s.released:
 	case <-ctx.Done():
+		if s.ended != nil {
+			return s.ended(ctx.Err())
+		}
 		return ctx.Err()
 	}
 	return s.run(tracker)
@@ -2496,7 +2503,8 @@ func TestCancelOfAValidationNamesItsBound(t *testing.T) {
 	_, err = eng.Cancel(t.Context(), &engine.ControlRequest{ResumeState: &engine.ResumeState{MigrationContext: key}})
 	require.Error(t, err)
 	assert.True(t, engine.IsUnsupportedOperation(err))
-	assert.Equal(t, "cancel is supported for PostgreSQL index builds only: this constraint validation ends on its own within 1d (validate_max_duration), and leaves the constraint NOT VALID if the scan does not finish", err.Error())
+	assert.True(t, engine.DeclinesRunningStepOnly(err), "the decline speaks for the running validation, so a queued step can still be cancelled")
+	assert.Equal(t, "a running constraint validation cannot be cancelled: it ends on its own within 1d (validate_max_duration), and leaves the constraint NOT VALID if the scan does not finish", err.Error())
 	assert.Equal(t, engine.StateRunning, pollProgress(t, eng, key).State, "a refused cancel leaves the validation running")
 
 	ctx, cancel := context.WithTimeout(t.Context(), backgroundApplyDeadline)

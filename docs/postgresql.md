@@ -86,7 +86,7 @@ early release.
 | `ALTER TABLE` on a table larger than the size limit, unless it only changes the catalog | Blocked, for the same reason |
 | Dropping a foreign key a schema file cannot declare, or one the plan would drop before its replacement is in place | Blocked. See [Foreign keys](#foreign-keys) |
 | Creating an enum type, or removing or reordering its labels | Blocked |
-| `stop`, `start`, `cutover`, deferred cutover, `revert`, `skip-revert` | Not available. Only an index build can be cancelled. See [Unsupported workflow features](#unsupported-workflow-features) |
+| `stop`, `start`, `cutover`, deferred cutover, `revert`, `skip-revert` | Not available. `cancel` is, within the limits in [Control operations](#control-operations). See [Unsupported workflow features](#unsupported-workflow-features) |
 | Some changes to a partitioned table's parent | Refused when the apply runs. See [Partitioned tables](#partitioned-tables) |
 | Row-level security changes and structural changes to one existing table in the same plan | Blocked. See [Row-level security](#row-level-security) |
 | Pulling every table shape | `pull` skips a table it cannot write completely and names it, rather than writing a partial file. `onboard` and `init` add it to `ignore_tables`. See [Schema pull](#schema-pull) |
@@ -222,9 +222,11 @@ If your tables belong to a dedicated owner role, read
 | Renaming a column in the schema file | Plans as a drop of the old column and an add of the new one, so the old column's values are deleted. To keep them, add the new column, copy the values, and drop the old column in a later change. See [Renaming a column or table](pre-merge-workflow.md#renaming-a-column-or-table) |
 | A table with no schema file, or a deleted file | Runs as `DROP TABLE` after you approve it with `--allow-unsafe`, as on MySQL. Archive tables and `ignore_tables` entries are left alone. See [Tables with no schema file](#tables-with-no-schema-file) |
 
-Once a statement starts, it runs until it commits or its timeout ends it; it
-cannot be paused. An index build is the one change you can cancel while it
-runs. [Unsupported workflow features](#unsupported-workflow-features)
+Once a statement holds its lock, it runs until it commits or its timeout ends
+it; it cannot be paused. A cancel ends an index build while it runs, a step
+still waiting for its lock, and every step that has not started. See
+[Control operations](#control-operations).
+[Unsupported workflow features](#unsupported-workflow-features)
 lists the SchemaBot controls that do not apply to PostgreSQL.
 
 The [reference](#supported-changes) below covers every rule behind this
@@ -564,12 +566,22 @@ you to plan again.
 
 ### Control operations
 
-You can cancel two kinds of change while they run: a concurrent index build on
-an existing table, and a partitioned index build. Every other statement
-commits or fails on its own, so SchemaBot records a cancel of it and then
-declines it. A declined cancel of a `VALIDATE CONSTRAINT` says when the scan
-ends on its own: within `postgres.validate_max_duration`. If the scan runs
-out, the constraint stays `NOT VALID` and still checks new writes.
+A cancel ends the schema change at the first point where it can stop without
+leaving a table half-changed:
+
+- **An index build** stops while it runs: a concurrent build on an existing
+  table, or a partitioned build.
+- **A step waiting for its lock** stops before its statement runs, and the
+  table is unchanged. The step waits while another session holds a lock it
+  needs, and the apply's progress names that session.
+- **Any other running statement** commits or fails on its own. The cancel
+  waits for it, and no step after it starts. If it is the last step, the
+  cancel is declined and the schema change completes.
+
+A cancel that waits says so on the apply's timeline. A declined cancel of a
+`VALIDATE CONSTRAINT` says when the scan ends on its own: within
+`postgres.validate_max_duration`. If the scan runs out, the constraint stays
+`NOT VALID` and still checks new writes.
 
 **How a cancel reaches the build.** SchemaBot signals the build's backend. If
 the signal cannot reach it, for example because the build has not started or
@@ -588,7 +600,7 @@ index it left, once it proves nothing still builds it.
 | The build stopped, but the server would not drop the index concurrently | `cancelled`. The summary names the index, under its quarantine name, for you to drop |
 | The build stopped, but SchemaBot could not tell which index was left | `cancelled`. The summary gives both possible names and the catalog query that finds it |
 | The build finished before the signal landed | Completed |
-| The apply had already failed | `cancelled`, with the failure detail |
+| The apply had already failed, or the cancel ended a commit whose outcome is unknown | `failed`, with the failure detail. The cancel is refused, so the failure stands |
 | The build did not stop within SchemaBot's wait | Still running. The next cancel waits again |
 
 Cleanup has a short time limit of its own, so a slow cleanup cannot turn a
@@ -1100,14 +1112,12 @@ PostgreSQL targets do not support:
 - **Deferred cutover** (`--defer-cutover`). PostgreSQL DDL has no table swap
   to defer, so the apply is rejected before it is queued.
 - **`stop`, `start`, `cutover`, `revert`, or `skip-revert`.**
-- **`cancel` of anything but an index build.** See
-  [Control operations](#control-operations).
+- **`cancel` of a running statement other than an index build.** The cancel
+  waits for it, as [Control operations](#control-operations) describes.
 
 SchemaBot refuses a `stop` before recording anything, and names what to do
 instead: `cancel` for a lone index build, or following the apply's progress
-for anything else. It records a `cancel` of a statement that is not an index
-build and then declines it. Either way, the apply runs on until it completes
-or fails.
+for anything else. The apply runs on until it completes or fails.
 
 To interrupt a running statement yourself, find its backend in
 `pg_stat_activity` and run `pg_cancel_backend` from your own database session.
@@ -1765,7 +1775,7 @@ A declined operation is refused at one of two layers:
 | `engine.Engine.Apply` | Implemented | Starts bounded native DDL or a greenfield create sequence in this process; a concurrent index build runs outside a transaction as PostgreSQL requires. | [`pkg/engine/postgres/apply.go`](../pkg/engine/postgres/apply.go) |
 | `engine.Engine.Progress` | Implemented | Reads the apply record held by this engine instance and augments a running concurrent index build from PostgreSQL's progress view. | [`pkg/engine/postgres/apply.go`](../pkg/engine/postgres/apply.go) |
 | `engine.Engine.Stop` | Typed decline at drive time | A concurrent index build has no resumable midpoint, while other statements commit or fail on their own; the durable request resolves terminally and never settles the apply as stopped or cancelled. | [`pkg/engine/postgres/postgres.go`](../pkg/engine/postgres/postgres.go), [`pkg/tern/local_control.go`](../pkg/tern/local_control.go) |
-| `engine.Engine.Cancel` | Implemented for concurrent and partitioned index builds; typed decline for plain DDL | PostgreSQL can cancel the build backend or its apply context, but plain DDL has no separately managed work to cancel safely. | [`pkg/engine/postgres/cancel.go`](../pkg/engine/postgres/cancel.go) |
+| `engine.Engine.Cancel` | Implemented for concurrent and partitioned index builds, and for a single-transaction step still waiting for its lock; a typed decline for the running step only otherwise, which the drive holds pending until the next step | PostgreSQL can cancel the build backend or its apply context. A step waiting outside the lock queue has not run its statement, so ending its context changes nothing. A statement that holds its lock has no separately managed work to cancel safely, so the cancel takes effect before the next step instead. | [`pkg/engine/postgres/cancel.go`](../pkg/engine/postgres/cancel.go), [`pkg/tern/local_control.go`](../pkg/tern/local_control.go) |
 | `engine.Engine.Start` | Typed decline at drive time | Stop cannot create a stopped engine phase, so there is nothing to resume. | [`pkg/engine/postgres/postgres.go`](../pkg/engine/postgres/postgres.go), [`pkg/tern/local_control.go`](../pkg/tern/local_control.go) |
 | `engine.Engine.Cutover` | Typed decline at drive time | DDL changes the target directly; there is no deferred table swap to trigger. | [`pkg/engine/postgres/postgres.go`](../pkg/engine/postgres/postgres.go), [`pkg/tern/local_control.go`](../pkg/tern/local_control.go) |
 | `engine.Engine.Revert` | Refused at intake; typed decline never reached | Each successful statement commits directly and creates no revert window, so the API refuses the request before any engine is consulted and the driver never enters the state from which it would call the engine. | [`pkg/api/control_handlers.go`](../pkg/api/control_handlers.go), [`pkg/engine/postgres/postgres.go`](../pkg/engine/postgres/postgres.go) |

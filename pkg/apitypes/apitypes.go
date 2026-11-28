@@ -180,6 +180,32 @@ type ErrorResponse struct {
 	// LockHolder is the apply that kept a lock_in_use lock release from
 	// releasing the lock.
 	LockHolder *LockHolder `json:"lock_holder,omitempty"`
+
+	// Problems lists the statements in the schema files a schema_refused plan
+	// names, each with its file, line and what to change, so a script can
+	// point at every one. Absent when the refusal is about the target rather
+	// than the files.
+	Problems []PlanProblem `json:"problems,omitempty"`
+
+	// ProblemsOmitted counts the statements the refusal names beyond those
+	// in Problems, which a remote data plane leaves out to keep its answer
+	// bounded. The error text still describes the refusal as a whole.
+	ProblemsOmitted int `json:"problems_omitted,omitempty"`
+}
+
+// PlanProblem is one statement in the schema files that a plan refused.
+type PlanProblem struct {
+	// File is the schema file's path under the schema root, such as
+	// "app/orders.sql".
+	File string `json:"file"`
+	// Line is the 1-based line the statement starts on, absent when the
+	// refusal is of the file as a whole.
+	Line int `json:"line,omitempty"`
+	// Message says what is wrong with the statement and what to change.
+	Message string `json:"message"`
+	// Statement is the statement's SQL as the file declares it, possibly cut
+	// short.
+	Statement string `json:"statement,omitempty"`
 }
 
 // LockHolder is an apply that records a lock row as its lock and can still
@@ -2131,8 +2157,13 @@ type ControlResponse struct {
 }
 
 const (
+	// ControlStatusAlreadyInProgress answers a cutover that arrived while the
+	// apply was already cutting over.
 	ControlStatusAlreadyInProgress = "already_in_progress"
-	ControlStatusAlreadyRequested  = "already_requested"
+	// ControlStatusAlreadyRequested answers a control command that joined an
+	// earlier request for the same operation still pending, so nothing new
+	// was recorded.
+	ControlStatusAlreadyRequested = "already_requested"
 	// ControlStatusStartWithdrawn answers a stop that arrived while the
 	// schema change was stopped with a start queued that had not taken effect:
 	// the stop withdrew the start, and the schema change stays stopped.
