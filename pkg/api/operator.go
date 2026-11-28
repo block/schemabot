@@ -2832,15 +2832,22 @@ func (s *Service) hasMergeGateConsumer() bool {
 //
 // Only completed records. A failed, stopped, or cancelled apply can still have
 // changed the target, since one task failing settles the apply to failed
-// while earlier tasks have already cut over. Those outcomes are not final: a
-// failed apply reopens while sibling operations keep running, and a stopped
-// one resumes. Requests are unique per apply, so recording at a non-final
-// outcome would fan out before the later cutovers and then never fan out for
-// them. Those PRs keep the check state they had until the apply completes.
+// while earlier tasks have already cut over. A failed apply can reopen while
+// sibling operations keep running, and a stopped one resumes, so recording
+// there would fan out before the later cutovers. Requests are unique per
+// apply, so the fan-out at completion would then never run. A cancelled apply
+// settles through control paths outside this drive tail as well. So when an
+// apply ends failed or cancelled, sibling PRs against the target are not
+// re-planned: their stored check state keeps the plan it had. This pass logs
+// that outcome so an operator can re-run those checks.
 func (s *Service) recordMergeGateIfApplyResolved(ctx context.Context, driverID int, applyID int64, derivedState string) {
 	if !s.hasMergeGateConsumer() {
 		s.logger.Debug("operator: no merge gate consumer registered on this server; skipping merge gate recording",
 			"driver", driverID)
+		return
+	}
+	if state.IsState(derivedState, state.Apply.Failed, state.Apply.Cancelled) {
+		s.logUnrecordedMergeGate(ctx, driverID, applyID, derivedState)
 		return
 	}
 	if !state.IsState(derivedState, state.Apply.Completed) {
@@ -2891,6 +2898,27 @@ func (s *Service) recordMergeGateIfApplyResolved(ctx context.Context, driverID i
 	metrics.RecordMergeGateRecorded(ctx, apply.Database, apply.Environment, metrics.MergeGateSourceDriveTail)
 	// Non-nil by the consumer gate above; wake the processor to drain now.
 	s.OnMergeGateRecorded()
+}
+
+// logUnrecordedMergeGate reports an apply that ended failed or cancelled, for
+// which no merge gate request is recorded. Its tasks may already have changed
+// the target, so the log names the apply for an operator who re-runs the
+// sibling PR checks. The reload only serves the log: this outcome is rare, and
+// a reload failure still logs what is known.
+func (s *Service) logUnrecordedMergeGate(ctx context.Context, driverID int, applyID int64, derivedState string) {
+	const msg = "operator: apply ended without completing; no merge gate request recorded, so sibling PR checks against the target are not re-planned and must be re-run if the apply changed the schema"
+	apply, err := s.storage.Applies().Get(ctx, applyID)
+	if err != nil {
+		s.logger.Info(msg, "driver", driverID, "derived_state", derivedState,
+			"error", fmt.Errorf("reload apply %d for log identifiers: %w", applyID, err))
+		return
+	}
+	if apply == nil {
+		s.logger.Info(msg, "driver", driverID, "derived_state", derivedState,
+			"error", fmt.Errorf("reload apply %d for log identifiers: %w", applyID, storage.ErrApplyNotFound))
+		return
+	}
+	s.logger.Info(msg, append(apply.LogAttrs(), "driver", driverID, "derived_state", derivedState)...)
 }
 
 // operationLeaseVerdict is what a pre-drive lease re-check concluded. The three
