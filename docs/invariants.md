@@ -594,11 +594,14 @@ terminal rows and keeps the newest row covering each pull request
 `settledApplyLogEligibility`, which takes only settled applies past the window, and
 `undrivenSettledApply`, which keeps an apply a driver still leases
 (`pkg/storage/internal/sqlstore/apply_logs.go`); `StorageRetentionWebhookEvents`
-(`pkg/api/config.go`), which refuses a webhook inbox window shorter than GitHub's redelivery limit;
+(`pkg/api/config.go`), which refuses a webhook inbox window shorter than GitHub's redelivery limit,
+and `StorageRetentionApplyLogs` there, which refuses an apply log window shorter than the
+missing-summary repair's lookback;
 `validateStorageRetentionWindows` (`pkg/serve/serve.go`, called from `Build`), which refuses to
 start with a window shorter than `ReconcileInboxCoverageWindow` (`pkg/webhook/durable_reconcile.go`);
-and `TestStorageRetentionPassPurgesOnlyOldFinishedRowsOnMySQL` and its PostgreSQL
-twin (`pkg/api/storage_retention_integration_test.go`).
+and `TestStorageRetentionPassPurgesOnlyOldFinishedRowsOnMySQL`,
+`TestStorageRetentionPassPurgesOnlyOldSettledApplyLogsOnMySQL`, and their PostgreSQL
+twins (`pkg/api/storage_retention_integration_test.go`).
 
 ## Merge gate (MG)
 

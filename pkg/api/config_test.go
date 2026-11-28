@@ -5667,6 +5667,7 @@ func TestStorageRetentionConfig(t *testing.T) {
 		assert.True(t, set)
 		assert.Equal(t, 2160*time.Hour, window)
 		assert.NoError(t, validate(StorageRetentionConfig{Enabled: true, ApplyLogs: "2160h"}))
+		assert.NoError(t, validate(StorageRetentionConfig{Enabled: true, ApplyLogs: "24h"}), "the floor itself is accepted")
 	})
 
 	t.Run("an apply logs window must parse and be positive", func(t *testing.T) {
@@ -5677,7 +5678,8 @@ func TestStorageRetentionConfig(t *testing.T) {
 		}{
 			{"zero", "0s", "storage_retention.apply_logs must be positive"},
 			{"negative", "-1h", "storage_retention.apply_logs must be positive"},
-			{"below a microsecond", "999ns", "storage_retention.apply_logs must be at least 1µs"},
+			{"below a microsecond", "999ns", "set storage_retention.apply_logs to at least 24h0m0s"},
+			{"just below the missing-summary lookback", "23h59m59s", "set storage_retention.apply_logs to at least 24h0m0s"},
 			{"unparseable", "ninety days", "storage_retention.apply_logs"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {

@@ -485,6 +485,13 @@ const (
 	// reconciler reads with its default lookback; a raised lookback is checked
 	// in serve.Build, which is where the lookback is resolved.
 	MinStorageRetentionWebhookEvents = 72 * time.Hour
+
+	// MinStorageRetentionApplyLogs bounds storage_retention.apply_logs from
+	// below. The missing-summary repair re-posts the summary of an apply that
+	// settled within storage.MissingSummaryLookback, folding in its failure
+	// log lines, so a shorter window would delete them before that reader is
+	// done (AV-18).
+	MinStorageRetentionApplyLogs = storage.MissingSummaryLookback
 )
 
 // StorageRetentionEnabled reports whether this process should run the storage
@@ -532,7 +539,7 @@ func (c *ServerConfig) StorageRetentionWebhookEvents() (time.Duration, error) {
 // StorageRetentionApplyLogs returns how long the log entries of a settled apply
 // are kept, and whether a window is set. There is no default window: when
 // storage_retention.apply_logs is not set it reports false and apply logs are
-// never purged.
+// never purged. A window shorter than MinStorageRetentionApplyLogs is refused.
 func (c *ServerConfig) StorageRetentionApplyLogs() (time.Duration, bool, error) {
 	if c.StorageRetention.ApplyLogs == "" {
 		return 0, false, nil
@@ -541,10 +548,10 @@ func (c *ServerConfig) StorageRetentionApplyLogs() (time.Duration, bool, error) 
 	if err != nil {
 		return 0, false, err
 	}
-	// The store measures the window in whole microseconds, so a shorter one
-	// would be refused by every count and delete.
-	if window < time.Microsecond {
-		return 0, false, fmt.Errorf("storage_retention.apply_logs must be at least 1µs, got %q", c.StorageRetention.ApplyLogs)
+	if window < MinStorageRetentionApplyLogs {
+		return 0, false, fmt.Errorf("storage_retention.apply_logs is %s, shorter than the %s the missing-summary repair still reads an apply's failure log lines for; "+
+			"set storage_retention.apply_logs to at least %s",
+			window, MinStorageRetentionApplyLogs, MinStorageRetentionApplyLogs)
 	}
 	return window, true, nil
 }

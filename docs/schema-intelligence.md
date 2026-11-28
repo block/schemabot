@@ -2312,6 +2312,12 @@ apply for the database in that environment, which is the one created last. When
 two applies were created in the same instant, the same one is read every time.
 A database with no applies in that environment returns an empty `logs` list.
 
+When the server sets `storage_retention.apply_logs`, the storage retention pass
+deletes the entries of an apply that settled longer ago than that window, so
+such an apply also returns an empty `logs` list, the same as one that never
+logged. Its state and history are unchanged. See
+[Apply log window](configuration.md#apply-log-window).
+
 The database-independent route, `GET /api/logs?apply_id=apply-example-73`,
 returns the same shape. The default window is the latest 50 entries, returned
 oldest first. Set `limit` to request a larger window. When `truncated` is true,

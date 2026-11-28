@@ -1805,10 +1805,14 @@ instance cuts at the same moment. The pass keeps the entries of:
 - an apply a driver still leases, which happens during a rollout when one
   deployment's failure settles the apply while another is still being driven.
 
-The apply and its tasks are not touched; only its log entries are deleted. The
-logs API is the only reader of old entries, so once the window has passed,
-`schemabot logs` shows nothing for those applies. Pick a window that covers how
-long your team looks back at an apply, such as `2160h` (90 days).
+The apply and its tasks are not touched; only its log entries are deleted. Once
+the window has passed, `schemabot logs` and `GET /api/logs` show nothing for
+those applies. Pick a window that covers how long your team looks back at an
+apply, such as `2160h` (90 days).
+
+`apply_logs` has a floor of `24h`. For a day after an apply settles, SchemaBot
+can still re-post its summary comment, with the failure lines from its log, if
+the first post was lost. A shorter window is refused at startup.
 
 ### Webhook inbox window
 
