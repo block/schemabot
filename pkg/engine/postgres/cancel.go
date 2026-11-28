@@ -281,6 +281,21 @@ func isCancellation(err error) bool {
 		errors.Is(err, context.Canceled)
 }
 
+// outcomeUnknown reports whether a step ended without knowing whether its
+// statement took effect. A cancel that lands while a step's transaction
+// commits ends the commit with the drive's cancelled context, and the commit
+// may still have landed on the server. Such an error is never an operator's
+// cancel: it falls through to the refusal that has the operator inspect the
+// target before the apply runs again.
+func outcomeUnknown(err error) bool {
+	switch executor.OutcomeCode(err) {
+	case executor.CodeCommitOutcomeUnknown, executor.CodeBlockingOutcomeUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
 // cancelStepAwaitingLock answers a cancel of a change that is not an index
 // build. Such a step can be cancelled only before its statement runs: while it
 // waits outside the lock queue for a conflicting session to end. Ending the

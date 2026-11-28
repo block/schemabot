@@ -757,6 +757,38 @@ func TestCancelEndsAStepWaitingForItsLock(t *testing.T) {
 	assert.Equal(t, stepCancelledDetail, terminal.ErrorMessage)
 }
 
+// A cancel that lands while a step's transaction commits ends the commit with
+// the drive's cancelled context, and the commit may have landed on the server.
+// The step is never reported as cancelled: the apply fails closed and names the
+// unknown outcome, so the operator inspects the target before running it again.
+func TestCancelDuringCommitFailsClosedOnTheUnknownOutcome(t *testing.T) {
+	for name, wrap := range map[string]func(error) error{
+		"commit outcome unknown":   func(err error) error { return &executor.CommitOutcomeUnknownError{Err: err} },
+		"blocking outcome unknown": func(err error) error { return &executor.BlockingOutcomeUnknownError{Err: err} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			scripted := newScriptedExecutor(func(*progress.Tracker) error { return nil })
+			scripted.ended = wrap
+			eng := New()
+			const key = "task-a"
+			applyChange(t, eng, scripted, key, "ALTER TABLE public.users ADD CONSTRAINT users_org_fk FOREIGN KEY (org_id) REFERENCES public.orgs (id) NOT VALID", slog.New(slog.DiscardHandler))
+			tracker := scripted.tracker(t)
+			eng.markSingleTransactionStep(key)
+			tracker.SetLockHolderWait(&progress.LockHolderWait{PID: 4242, Table: "public.users", Waited: 3 * time.Second, Limit: 30 * time.Second})
+
+			result, err := eng.Cancel(t.Context(), &engine.ControlRequest{ResumeState: &engine.ResumeState{MigrationContext: key}})
+			require.NoError(t, err)
+			assert.True(t, result.Accepted)
+
+			terminal := pollProgress(t, eng, key)
+			assert.Equal(t, engine.StateFailed, terminal.State)
+			assert.NotEqual(t, stepCancelledDetail, terminal.ErrorMessage)
+			assert.Contains(t, terminal.ErrorMessage, "committed is unknown")
+			assert.Contains(t, terminal.ErrorMessage, "inspect the target catalog before re-running")
+		})
+	}
+}
+
 // A single-transaction step that holds its lock and is running its statement
 // commits or fails on its own. The cancel is declined for that step only, so
 // the caller can still stop the steps queued behind it, and the step keeps

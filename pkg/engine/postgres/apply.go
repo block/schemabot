@@ -606,7 +606,7 @@ func (e *Engine) runOptimisticApply(ctx context.Context, conn targetConn, change
 	}
 
 	var invalidErr *executor.InvalidIndexError
-	if isCancellation(err) && cancelRequested() {
+	if isCancellation(err) && cancelRequested() && !outcomeUnknown(err) {
 		// The cancellation is the operator's only when this engine recorded
 		// that it acted on the apply: a backend cancelled from outside
 		// SchemaBot is a failure the next drive retries, never a cancel

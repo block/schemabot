@@ -2110,6 +2110,10 @@ type scriptedExecutor struct {
 	released    chan struct{}
 	releaseOnce sync.Once
 	run         func(tracker *progress.Tracker) error
+	// ended, when set, is what the executor returns when the drive's
+	// context ends while it is parked; otherwise it returns the context's
+	// error.
+	ended func(ctxErr error) error
 }
 
 // applyEnvelope is what the drive handed the executor: the change as the
@@ -2138,6 +2142,9 @@ func (s *scriptedExecutor) execute(ctx context.Context, _ targetConn, change nat
 	select {
 	case <-s.released:
 	case <-ctx.Done():
+		if s.ended != nil {
+			return s.ended(ctx.Err())
+		}
 		return ctx.Err()
 	}
 	return s.run(tracker)
