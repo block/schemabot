@@ -1666,7 +1666,7 @@ without `--json`, and reports the state the apply ended in as `end_state`:
 | `took_effect` | The cancel ended every part still running, and the apply ended `failed` because another part had already failed |
 | `overtaken` | The apply ended on its own before the cancel acted |
 | `declined` | The schema change declined the cancel and keeps running; `reason` says why |
-| `requested` | The cancel is recorded and the apply had not ended when the wait ran out |
+| `requested` | The cancel is recorded and had not acted when the wait ran out. `end_state` is set when the apply already ended `failed` and the cancel has yet to end the parts still running |
 
 `unlock --json` names the database and type rather than an apply. Its
 `outcome` is `released`, with `previous_owner` when `--force` released

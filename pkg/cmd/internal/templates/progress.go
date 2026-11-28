@@ -980,6 +980,10 @@ type CancelPendingData struct {
 	Environment    string
 	ApplyID        string
 	CancelledCount int
+	// EndState is the state the apply ended in while the cancel was still
+	// pending, such as failed after one shard failed, or empty when the apply
+	// had not ended.
+	EndState string
 	// LookupErr is why the CLI could not read the apply's state while waiting,
 	// or nil when the apply was still active at the deadline.
 	LookupErr error
@@ -998,9 +1002,12 @@ func WriteCancelPending(data CancelPendingData) {
 		fmt.Printf("Cancelling:  %d table(s)\n", data.CancelledCount)
 	}
 	fmt.Println()
-	if data.LookupErr != nil {
+	switch {
+	case data.LookupErr != nil:
 		fmt.Printf("The cancel is recorded, but its state could not be read: %v\n", data.LookupErr)
-	} else {
+	case data.EndState != "":
+		fmt.Printf("The cancel is recorded. The schema change ended %s, and the cancel ends any part still running when SchemaBot next picks it up.\n", data.EndState)
+	default:
 		fmt.Println("The cancel is recorded. The schema change is still running and ends when SchemaBot next picks it up.")
 	}
 	fmt.Println("A new apply is refused until it ends.")

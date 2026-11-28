@@ -182,7 +182,8 @@ func TestControlCommandsAcknowledgeNothingOnARefusalInJSON(t *testing.T) {
 // cancel --json waits for the cancel to settle, as the text output does, and
 // reports how it settled: cancelled, took effect on a rollout a failed part
 // already ended, overtaken by the schema change ending on its own, declined
-// with the engine's reason, or still requested when the wait ran out first.
+// with the engine's reason, or still requested when the wait ran out first,
+// including on a rollout a failed part ended while the cancel was pending.
 func TestCancelAcknowledgesHowTheCancelSettledInJSON(t *testing.T) {
 	revision := int64(3)
 	const reason = "cancel is supported for index builds only"
@@ -210,6 +211,13 @@ func TestCancelAcknowledgesHowTheCancelSettledInJSON(t *testing.T) {
 			},
 		}, controlAck{Outcome: controlOutcomeDeclined, Reason: reason}},
 		{"still requested", controlTestStub{}, controlAck{Outcome: controlOutcomeRequested}},
+		{"still requested on a failed rollout", controlTestStub{
+			controlBody:       apitypes.CancelResponse{Accepted: true, ControlRequestRevision: &revision},
+			stateAfterControl: state.Apply.Failed,
+			controlRequestsAfterControl: []apitypes.ControlRequestOutcome{
+				{Operation: "cancel", Status: "pending", Revision: revision},
+			},
+		}, controlAck{Outcome: controlOutcomeRequested, EndState: state.Apply.Failed}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stub := tc.stub
