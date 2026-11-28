@@ -2685,8 +2685,8 @@ const (
 	// MergeGateSourceDriveTail marks a request recorded inline by the
 	// operator drive tail that settled the apply.
 	MergeGateSourceDriveTail = "drive_tail"
-	// MergeGateSourceSweep marks a request recorded by the backstop sweep
-	// over recently completed applies.
+	// MergeGateSourceSweep marks a request recorded by a consumer's sweep
+	// over recently completed applies that have no request.
 	MergeGateSourceSweep = "sweep"
 )
 
@@ -2704,10 +2704,8 @@ func RecordMergeGateRecorded(ctx context.Context, database, environment, source 
 }
 
 // RecordMergeGateRecordFailure counts failures to record a durable merge
-// gate request for a completed apply. The backstop sweep retries the
-// recording on its next pass, so a transient blip self-heals; a sustained rate
-// means storage writes are failing and sibling PR checks are going stale —
-// check the operator logs for the storage error.
+// gate request for a completed apply. Any rate means sibling PR checks are
+// going stale — check the operator logs for the storage error.
 func RecordMergeGateRecordFailure(ctx context.Context, database, environment string) {
 	addCounter(ctx, "schemabot.merge_gate.record_failures_total",
 		"Total failures to record a durable merge gate request for a completed apply", "{failure}",

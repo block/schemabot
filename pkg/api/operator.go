@@ -1537,7 +1537,8 @@ func (s *Service) recoverSingleApplyOperation(ctx context.Context, driverID int,
 		return claimSpent
 	}
 
-	if _, err := s.updateApplyStateFromOperations(applyLeaseCtx, driverID, finalApply, allowLeaseScopedFailedReopen); err != nil {
+	projection, err := s.updateApplyStateFromOperations(applyLeaseCtx, driverID, finalApply, allowLeaseScopedFailedReopen)
+	if err != nil {
 		s.logger.Error("operator: failed to update derived apply state from apply_operations",
 			append(finalApply.LogAttrs(),
 				"driver", driverID, "apply_operation_id", op.ID, "operation_deployment", op.Deployment, "error", err)...)
@@ -1547,7 +1548,7 @@ func (s *Service) recoverSingleApplyOperation(ctx context.Context, driverID int,
 	// The merge gate request depends only on the apply settling to terminal
 	// success; record it before control-request cleanup so a cleanup error
 	// cannot suppress it.
-	s.recordMergeGateIfApplyResolved(applyLeaseCtx, driverID, finalApply.ID)
+	s.recordMergeGateIfApplyResolved(applyLeaseCtx, driverID, finalApply.ID, projection.DerivedState)
 
 	// If the derived state above settled the apply terminally and a command is
 	// still pending, settle it now so the request does not linger after the
@@ -1989,7 +1990,7 @@ func (s *Service) driveClaimedMultiOperation(ctx context.Context, driverID int, 
 	// Like the terminal summary, the merge gate request depends only on the
 	// apply settling to terminal success; record it before control-request
 	// settlement so a settle error cannot suppress it.
-	s.recordMergeGateIfApplyResolved(operationLeaseCtx, driverID, finalApply.ID)
+	s.recordMergeGateIfApplyResolved(operationLeaseCtx, driverID, finalApply.ID, result.DerivedState)
 
 	settleErr := s.completePendingControlRequestsIfApplyResolved(operationLeaseCtx, s.driverLogger(driverID), finalApply.ID)
 	if settleErr != nil {
@@ -2387,7 +2388,7 @@ func (s *Service) settleStopReconciliation(applyLeaseCtx context.Context, driver
 	// apply settling to terminal success (the data-plane apply can complete
 	// while a stop was requested); record it before control-request
 	// settlement so a settle error cannot suppress it.
-	s.recordMergeGateIfApplyResolved(applyLeaseCtx, driverID, finalApply.ID)
+	s.recordMergeGateIfApplyResolved(applyLeaseCtx, driverID, finalApply.ID, result.DerivedState)
 
 	// Settle first so the summary below can disclose a command this apply outran;
 	// see recoverApplyOperation for why a settle failure does not hold it back.
@@ -2518,7 +2519,7 @@ func (s *Service) recoverApplyOperationProjection(ctx context.Context, driverID 
 
 	// The repair can settle the apply to terminal success, which owes the same
 	// merge gate request a drive tail records.
-	s.recordMergeGateIfApplyResolved(applyLeaseCtx, driverID, apply.ID)
+	s.recordMergeGateIfApplyResolved(applyLeaseCtx, driverID, apply.ID, result.DerivedState)
 
 	// Settle first so the summary below can disclose a command this apply outran;
 	// see recoverApplyOperation for why a settle failure does not hold it back.
@@ -2806,11 +2807,10 @@ func (s *Service) completePendingRequestForResolvedApply(ctx context.Context, lo
 	return nil
 }
 
-// hasMergeGateConsumer reports whether a merge gate consumer — the
-// webhook handler's merge gate processor — exists on this server. The handler
-// registers OnMergeGateRecorded at construction, so a nil callback means
-// no GitHub runtime is configured: no PR check state to refresh and no
-// processor to drain requests.
+// hasMergeGateConsumer reports whether a merge gate consumer has registered
+// OnMergeGateRecorded on this server. A consumer is what drains recorded
+// requests and re-plans PR check state, so a nil callback means nothing would
+// ever read a recorded row.
 func (s *Service) hasMergeGateConsumer() bool {
 	return s.OnMergeGateRecorded != nil
 }
@@ -2819,40 +2819,48 @@ func (s *Service) hasMergeGateConsumer() bool {
 // once the apply has settled to terminal success. A completed apply —
 // including a completed rollback — changes the live schema of its
 // (environment, database type, database) target, which stales the stored plan
-// check state of every other open PR planning against that target. The check
-// merge gate processor consumes the durable request to re-plan those PRs. The
-// apply is reloaded because the derived-state write operates on a copy and
-// does not mutate the caller's row. Recording is idempotent (one request per
-// apply) and never fails the drive tail: errors are logged and counted, and
-// the backstop sweep over recently completed applies re-records anything
-// missed here. No-op on a server with no merge gate consumer (no GitHub
-// runtime configured) and for every settled state other than terminal
-// success — only terminal success mutates the target schema.
-func (s *Service) recordMergeGateIfApplyResolved(ctx context.Context, driverID int, applyID int64) {
+// check state of every other open PR planning against that target. A merge
+// gate consumer reads the durable request to re-plan those PRs. Recording is
+// idempotent (one request per apply) and never fails the drive tail: errors
+// are logged and counted. No-op on a server with no merge gate consumer.
+//
+// derivedState is what this pass's projection derived for the apply. A pass
+// that did not derive completed returns without reading storage, so the
+// common non-terminal pass costs nothing. A completed derivation reloads the
+// apply, because the derived-state write operates on a copy and a lost swap
+// means the stored row, not the derivation, is the truth.
+//
+// Only completed records. A failed, stopped, or cancelled apply can still have
+// changed the target, since one task failing settles the apply to failed
+// while earlier tasks have already cut over. Those outcomes are not final: a
+// failed apply reopens while sibling operations keep running, and a stopped
+// one resumes. Requests are unique per apply, so recording at a non-final
+// outcome would fan out before the later cutovers and then never fan out for
+// them. Those PRs keep the check state they had until the apply completes.
+func (s *Service) recordMergeGateIfApplyResolved(ctx context.Context, driverID int, applyID int64, derivedState string) {
 	if !s.hasMergeGateConsumer() {
-		// Without a GitHub webhook runtime this server has no PR check state
-		// to refresh and no processor to drain requests, so a recorded row
-		// would sit pending forever.
-		s.logger.Debug("operator: no merge gate consumer registered (GitHub is not configured on this server); skipping merge gate recording",
+		s.logger.Debug("operator: no merge gate consumer registered on this server; skipping merge gate recording",
 			"driver", driverID)
+		return
+	}
+	if !state.IsState(derivedState, state.Apply.Completed) {
+		s.logger.Debug("operator: apply did not derive terminal success this pass; no merge gate recorded",
+			"driver", driverID, "derived_state", derivedState)
 		return
 	}
 	apply, err := s.storage.Applies().Get(ctx, applyID)
 	if err != nil {
-		s.logger.Error("operator: failed to reload apply before recording merge gate request; the backstop sweep will record it",
+		s.logger.Error("operator: failed to reload apply before recording merge gate request; no merge gate request recorded, so sibling PR checks against the target are not re-planned",
 			"driver", driverID, "error", fmt.Errorf("reload apply %d: %w", applyID, err))
 		return
 	}
 	if apply == nil {
-		s.logger.Error("operator: apply not found while recording merge gate request; sibling checks will not be re-planned",
+		s.logger.Error("operator: apply not found while recording merge gate request; sibling PR checks against the target are not re-planned",
 			"driver", driverID, "error", fmt.Errorf("reload apply %d: %w", applyID, storage.ErrApplyNotFound))
 		return
 	}
 	if !state.IsState(apply.State, state.Apply.Completed) {
-		// Only terminal success mutates the target schema; every other outcome
-		// (still running, stopped, cancelled, failed, reverted) leaves sibling
-		// plan checks accurate.
-		s.logger.Debug("operator: apply did not settle to terminal success; no merge gate recorded",
+		s.logger.Debug("operator: stored apply is not in terminal success although this pass derived it; no merge gate recorded",
 			append(apply.LogAttrs(), "driver", driverID)...)
 		return
 	}
@@ -2868,7 +2876,7 @@ func (s *Service) recordMergeGateIfApplyResolved(ctx context.Context, driverID i
 		RequestedBy:     apply.Caller,
 	})
 	if err != nil {
-		s.logger.Error("operator: failed to record merge gate request for completed apply; sibling PR checks stay stale until the backstop sweep records it",
+		s.logger.Error("operator: failed to record merge gate request for completed apply; sibling PR checks against the target are not re-planned",
 			append(apply.LogAttrs(), "driver", driverID, "error", err)...)
 		metrics.RecordMergeGateRecordFailure(ctx, apply.Database, apply.Environment)
 		return
