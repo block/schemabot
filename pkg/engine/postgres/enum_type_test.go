@@ -104,6 +104,17 @@ func TestEnumTypeChangesTakeThePlannerVerdict(t *testing.T) {
 		assert.Equal(t, engine.ExecutionModeBlocked, changes[0].ExecutionMode)
 		assert.Equal(t, `adding label 'paid' to enum type "order_status" needs an execution path SchemaBot's PostgreSQL support does not provide yet`, changes[0].ModeReason)
 	})
+
+	t.Run("a label that does not print on one line reads as an escape string", func(t *testing.T) {
+		statement := enumLabelStatement(`ALTER TYPE public.order_status ADD VALUE E'paid\nlate\tback\\slash'`)
+		statement.Disposition = router.DispositionUnavailable
+		report := pgplan.Report{FormatVersion: pgplan.FormatVersion, Schema: "public", Type: "order_status", Statements: []pgplan.Statement{statement}}
+		changes, err := enumTypeChanges("app", "public", report, parser)
+		require.NoError(t, err)
+		require.Len(t, changes, 1)
+		assert.Equal(t, engine.ExecutionModeBlocked, changes[0].ExecutionMode)
+		assert.Equal(t, `adding label E'paid\nlate\tback\\slash' to enum type "order_status" needs an execution path SchemaBot's PostgreSQL support does not provide yet`, changes[0].ModeReason)
+	})
 }
 
 // The plan proves the engine role may alter the type before it offers the
@@ -289,4 +300,28 @@ func TestEnumTypeRefusals(t *testing.T) {
 			&pgconn.PgError{Code: "42710", Message: `enum label "paid" already exists`})}
 		assert.Contains(t, err.Error(), `enum label "paid" already exists`)
 	})
+}
+
+// An enum label renders as the string constant PostgreSQL reads back as the
+// same label: a standard constant while every character prints, and an
+// escape string constant once one does not, so the reason stays on one line.
+func TestEnumLabelLiteral(t *testing.T) {
+	for name, tc := range map[string]struct {
+		label string
+		want  string
+	}{
+		"plain":                  {label: "paid", want: `'paid'`},
+		"embedded single quote":  {label: "it's", want: `'it''s'`},
+		"backslash that prints":  {label: `back\slash`, want: `'back\slash'`},
+		"unicode that prints":    {label: "café", want: `'café'`},
+		"newline and backslash":  {label: "a\nb\\c", want: `E'a\nb\\c'`},
+		"bell":                   {label: "a\ab", want: `E'a\x07b'`},
+		"zero-width space":       {label: "a\u200bb", want: `E'a\u200bb'`},
+		"bidi override":          {label: "a\u202eb", want: `E'a\u202eb'`},
+		"byte that is not UTF-8": {label: "caf\xe9", want: `E'caf\xe9'`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.want, enumLabelLiteral(tc.label))
+		})
+	}
 }
