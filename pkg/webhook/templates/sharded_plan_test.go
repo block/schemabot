@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/block/schemabot/pkg/glyph"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -33,11 +34,11 @@ func TestRenderPlanComment_LintShownOnPlanNotOnApply(t *testing.T) {
 	assert.NotContains(t, apply, "Column added without DEFAULT value")
 }
 
-// Unsafe-change warnings belong on the plan comment, where the operator reviews
-// them before applying. Unsafe changes only reach an apply after the operator
-// acknowledged them with --allow-unsafe (apply-confirm re-checks and blocks
-// otherwise), so the locked apply comment omits the warning block as noise.
-func TestRenderPlanComment_UnsafeShownOnPlanNotOnApply(t *testing.T) {
+// Unsafe-change warnings appear on the plan comment, where the operator reviews
+// them before applying with --allow-unsafe. The comment of an apply already
+// running leaves them out: the operator consented to them, and the DDL on
+// that comment shows what the apply runs.
+func TestRenderPlanComment_UnsafeShownOnPlanNotOnRunningApply(t *testing.T) {
 	data := PlanCommentData{
 		Database: "testapp", Environment: "staging", IsMySQL: true,
 		Changes: []KeyspaceChangeData{{
@@ -57,10 +58,11 @@ func TestRenderPlanComment_UnsafeShownOnPlanNotOnApply(t *testing.T) {
 
 	data.IsLocked = true
 	apply := RenderPlanComment(data)
-	assert.NotContains(t, apply, "**Issues**: 1 unsafe change detected", "the locked apply comment omits the unsafe warning as noise")
+	assert.NotContains(t, apply, "**Issues**", "the running apply comment leaves the consented unsafe changes out")
 	assert.NotContains(t, apply, "DROP COLUMN is destructive")
-	assert.NotContains(t, apply, "Destructive drop guidance", "the drop guidance rides inside the unsafe block and is omitted with it")
+	assert.NotContains(t, apply, glyph.Tip+" Before allowing a destructive drop")
 	assert.Contains(t, apply, "DROP COLUMN `email`", "the DDL itself stays visible on the apply comment")
+	assert.Contains(t, apply, "**Applying automatically**")
 }
 
 // A sharded plan whose shards diverge renders "what applies where": one DDL
@@ -106,7 +108,8 @@ func TestRenderPlanComment_ShardedPartiallyApplied(t *testing.T) {
 	})
 
 	assert.Contains(t, out, "Shards diverge — what applies where:", "a partially-applied keyspace is divergent")
-	assert.Contains(t, out, "Already applied — no change.", "satisfied shards are surfaced, not hidden")
+	assert.Contains(t, out, "**shard `-40`**\n\nNo schema changes detected\n\n", "satisfied shards are surfaced, not hidden")
+	assert.NotContains(t, out, "✅", "a keyspace with shards left to change is not all clear")
 	assert.Contains(t, out, "**shard `-40`**", "the satisfied shard is named")
 	assert.Contains(t, out, "**shards `40-80`, `80-c0`, `c0-`**", "the changing shards share one group")
 	assert.Equal(t, 1, strings.Count(out, "```sql"), "the satisfied group shows no empty code block")
@@ -133,6 +136,57 @@ func TestRenderPlanComment_ShardedUniform(t *testing.T) {
 	assert.Equal(t, 1, strings.Count(out, "```sql"), "the shared DDL is shown once")
 }
 
+// A sharded plan alters mutes on four shards, and SchemaBot runs two of an
+// apply's operations at a time. The plan summary says so, so a reviewer knows
+// before applying that half the shards will wait their turn. When each shard
+// also changes follows, the limit counts table changes rather than shards.
+func TestRenderPlanComment_ShardedStatesHowManyRunAtOnce(t *testing.T) {
+	mutes := "ALTER TABLE `mutes` ADD INDEX `created_at`(`created_at`)"
+	follows := "ALTER TABLE `follows` ADD COLUMN `muted` tinyint"
+	plan := func(statements ...string) PlanCommentData {
+		var shards []KeyspaceShardChange
+		for _, shard := range []string{"-40", "40-80", "80-c0", "c0-"} {
+			shards = append(shards, KeyspaceShardChange{Shard: shard, Statements: statements})
+		}
+		return PlanCommentData{
+			Database: "cdb_resolute", Environment: "staging", DatabaseType: "strata", OperationsAtOnce: 2,
+			Changes: []KeyspaceChangeData{{Keyspace: "cdb_resolute_sharded", Statements: statements, Shards: shards}},
+		}
+	}
+
+	assert.Contains(t, RenderPlanComment(plan(mutes)), "📋 **Plan**: **1** table to alter · 4 shards, 2 at a time\n")
+	assert.Contains(t, RenderPlanComment(plan(mutes, follows)), "📋 **Plan**: **2** tables to alter · 4 shards, 2 table changes at a time\n")
+
+	unlimited := plan(mutes)
+	unlimited.OperationsAtOnce = 0
+	assert.Contains(t, RenderPlanComment(unlimited), "📋 **Plan**: **1** table to alter\n", "an unknown limit states nothing")
+}
+
+// A sharded plan makes two changes to mutes on each of four shards. The apply
+// runs one operation per table on each shard, so the plan counts four
+// operations, not eight. A limit of four holds none of them back and is not
+// stated, and a limit of two states it in shards, since each shard changes one
+// table.
+func TestRenderPlanComment_ShardedLimitCountsTablesPerShard(t *testing.T) {
+	statements := []string{
+		"ALTER TABLE `mutes` ADD INDEX `created_at`(`created_at`)",
+		"ALTER TABLE `mutes` ADD COLUMN `muted` tinyint",
+	}
+	plan := func(limit int) PlanCommentData {
+		var shards []KeyspaceShardChange
+		for _, shard := range []string{"-40", "40-80", "80-c0", "c0-"} {
+			shards = append(shards, KeyspaceShardChange{Shard: shard, Statements: statements})
+		}
+		return PlanCommentData{
+			Database: "cdb_resolute", Environment: "staging", DatabaseType: "strata", OperationsAtOnce: limit,
+			Changes: []KeyspaceChangeData{{Keyspace: "cdb_resolute_sharded", Statements: statements, Shards: shards}},
+		}
+	}
+
+	assert.NotContains(t, RenderPlanComment(plan(4)), "at a time", "four table changes fit a limit of four")
+	assert.Contains(t, RenderPlanComment(plan(2)), " · 4 shards, 2 at a time\n")
+}
+
 // A sharded plan whose DDL lives only per-shard (no collapsed namespace-level
 // Statements) must not short-circuit to "no changes" — the count incorporates
 // the per-shard statements.
@@ -154,9 +208,9 @@ func TestRenderPlanComment_ShardedOnlyPerShardDDLNotMiscounted(t *testing.T) {
 	assert.Contains(t, out, "```sql", "the per-shard DDL is rendered")
 }
 
-// A plan whose DDL is only per-shard still reports its raw statement count in
-// the summary when the same plan also carries a vschema update — the vschema
-// clause must not hide DDL the plan will run.
+// A plan whose DDL is only per-shard is classified in the summary like any
+// other, and the count stays next to the vschema clause — a vschema update
+// must not hide DDL the plan will run.
 func TestRenderPlanComment_PerShardDDLCountedAlongsideVSchema(t *testing.T) {
 	stmt := "ALTER TABLE `mutes` ADD INDEX `created_at`(`created_at`)"
 	out := RenderPlanComment(PlanCommentData{
@@ -173,7 +227,7 @@ func TestRenderPlanComment_PerShardDDLCountedAlongsideVSchema(t *testing.T) {
 		}},
 	})
 
-	assert.Contains(t, out, "📋 **Plan**: 1 DDL statement, **1** vschema update")
+	assert.Contains(t, out, "📋 **Plan**: **1** table to alter, **1** vschema update")
 }
 
 // A uniform plan across a wide keyspace leads with how much of the keyspace
@@ -197,8 +251,11 @@ func TestRenderPlanComment_ShardedUniformManyShardsCollapse(t *testing.T) {
 
 	assert.Contains(t, out, "<summary><b>all 32 shards</b></summary>", "a uniform wide keyspace leads with its coverage on one collapsed line")
 	assert.NotContains(t, out, "**shards `", "the heading does not enumerate ranges inline")
-	assert.Contains(t, out, "`s00`, `s01`", "the collapsed block lists the shard names")
-	assert.Contains(t, out, "`s31`", "the collapsed block lists every shard")
+	assert.Contains(t, out, "<summary><b>all 32 shards</b></summary>\n\n```\n"+
+		"s00  s01  s02  s03  s04  s05  s06  s07  s08  s09  s10  s11  s12  s13  s14  s15\n"+
+		"s16  s17  s18  s19  s20  s21  s22  s23  s24  s25  s26  s27  s28  s29  s30  s31\n"+
+		"```\n\n</details>",
+		"the collapsed block lists every shard name in a grid of as many columns as fit the row")
 	assert.Equal(t, 1, strings.Count(out, "```sql"), "the shared DDL is shown once")
 }
 
@@ -318,7 +375,7 @@ func TestWriteShardGroupHeading_InlineLimitBoundary(t *testing.T) {
 		var sb strings.Builder
 		writeShardGroupHeading(&sb, shardNames(shardNamesInlineLimit+1), shardNamesInlineLimit+1)
 		assert.Contains(t, sb.String(), fmt.Sprintf("<summary><b>all %d shards</b></summary>", shardNamesInlineLimit+1), "the heading leads with coverage")
-		assert.Contains(t, sb.String(), "`s00`, `s01`", "the collapsed block lists the names")
+		assert.Contains(t, sb.String(), "```\ns00  s01  s02  s03  s04  s05  s06  s07  s08\n```", "the collapsed block lists the names in a grid")
 	})
 }
 
@@ -401,4 +458,40 @@ func TestRenderPlanComment_ErrorsEscapeHTML(t *testing.T) {
 	assert.Contains(t, out, "- read &lt;nil&gt; &amp; retry\n",
 		"HTML metacharacters are escaped after sanitization")
 	assert.NotContains(t, out, "<nil>")
+}
+
+// A plan rolls a change to mutes out to two sharded targets of four shards
+// each, under a limit of four operations at once. Each target runs one
+// operation per shard, so the rollout has eight operations and half of them
+// wait their turn, although it has only two targets. The plan summary states
+// the limit, counted in table changes since the operations outnumber the
+// targets. Under a limit of eight nothing waits and the limit is not stated.
+func TestRenderPlanComment_RolloutOverShardedTargetsCountsTheirShardOperations(t *testing.T) {
+	mutes := "ALTER TABLE `mutes` ADD INDEX `created_at`(`created_at`)"
+	var shards []KeyspaceShardChange
+	for _, shard := range []string{"-40", "40-80", "80-c0", "c0-"} {
+		shards = append(shards, KeyspaceShardChange{Shard: shard, Statements: []string{mutes}})
+	}
+	changes := []KeyspaceChangeData{{Keyspace: "cdb_resolute_sharded", Statements: []string{mutes}, Shards: shards}}
+	data := PlanCommentData{
+		Database: "cdb_resolute", Environment: "staging", DatabaseType: "strata", OperationsAtOnce: 4,
+		Changes: changes,
+		DeploymentDrift: &DeploymentDriftData{
+			Computed: true, Clean: true, Independent: true,
+			Deployments: []DeploymentDriftEntry{
+				{Deployment: "default", Target: "resolute-001", Primary: true, Class: "planned"},
+				{Deployment: "default", Target: "resolute-002", Class: "planned"},
+			},
+			Plans: []DeploymentPlanGroup{{
+				Members: []string{"default/resolute-001", "default/resolute-002"},
+				Primary: true,
+				Changes: changes,
+			}},
+		},
+	}
+
+	assert.Contains(t, RenderPlanComment(data), "· rolling out to both targets, 4 table changes at a time\n")
+
+	data.OperationsAtOnce = 8
+	assert.NotContains(t, RenderPlanComment(data), "at a time", "a limit that holds no shard operation back is not stated")
 }

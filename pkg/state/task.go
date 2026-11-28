@@ -56,6 +56,21 @@ var TerminalTaskStates = []string{
 	Task.Cancelled,
 }
 
+// HaltedTaskStates lists the task states in which a table has stopped short of
+// completing, most urgent first: a failure, a failure the scheduler will
+// retry, a stop an operator can resume, then a cancellation. It is the
+// precedence for which of a table's states leads while an apply is in
+// progress: a table's status rolled up across targets
+// (presentation.RollupTaskStatus), the order a progress listing puts its
+// tables in (ui.TableStatePriority), and the order a rollout lists its
+// rolled-up tables in (presentation.TableRolloutRank) all read it, so none can
+// name a different state first. The terminal summary keeps its own order,
+// which lists what went wrong, then what landed, then what never ran. The
+// result is a fresh slice the caller may keep.
+func HaltedTaskStates() []string {
+	return []string{Task.Failed, Task.FailedRetryable, Task.Stopped, Task.Cancelled}
+}
+
 // IsTerminalTaskState returns true if the state is a terminal task state
 // where no further processing will occur.
 // Stopped is NOT terminal — a stopped task can be resumed via Start.
@@ -130,11 +145,11 @@ func normalizeTaskStatus(raw string) (string, bool) {
 	case spiritstatus.ApplyChangeset.String():
 		return Task.CatchingUp, true
 
-	// Post-checksum — the verify passed and Spirit is applying the changes
+	// Post-checksum — the verification passed and Spirit is applying the changes
 	// that accumulated while it ran. Same catch-up mechanics as CatchingUp,
 	// but it is a distinct, later phase: mapping it back to CatchingUp would
 	// pin the stored (monotonic) task state at Checksumming for the whole
-	// second drain, rendering an indeterminate verify that already finished.
+	// second drain, rendering an indeterminate verification that already finished.
 	case spiritstatus.PostChecksum.String():
 		return Task.PostChecksum, true
 

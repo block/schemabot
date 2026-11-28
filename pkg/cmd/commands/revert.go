@@ -12,6 +12,7 @@ import (
 // RevertCmd triggers a revert for a completed schema change during the revert window.
 type RevertCmd struct {
 	ControlFlags
+	JSON bool `help:"Print one JSON acknowledgement of the request instead of text"`
 }
 
 // Run executes the revert command.
@@ -26,7 +27,7 @@ func (cmd *RevertCmd) Run(g *Globals) error {
 
 	// Check current state
 	var result *apitypes.ProgressResponse
-	err = withLoading("Loading schema change progress...", true, func() error {
+	err = withLoading("Loading schema change progress...", !cmd.JSON, func() error {
 		var loadErr error
 		result, loadErr = client.GetProgress(ep, cmd.ApplyID)
 		return loadErr
@@ -42,7 +43,7 @@ func (cmd *RevertCmd) Run(g *Globals) error {
 	}
 
 	var resp *apitypes.ControlResponse
-	err = withLoading("Requesting revert...", true, func() error {
+	err = withLoading("Requesting revert...", !cmd.JSON, func() error {
 		var revertErr error
 		resp, revertErr = client.CallRevertAPI(ep, cmd.Environment, cmd.ApplyID)
 		return revertErr
@@ -51,10 +52,18 @@ func (cmd *RevertCmd) Run(g *Globals) error {
 		return fmt.Errorf("revert failed: %w", err)
 	}
 
-	if resp.Accepted {
-		fmt.Printf("Revert initiated for %s\n", formatControlTarget(cmd.ApplyID, cmd.Database, cmd.Environment))
-	} else {
-		fmt.Printf("Revert not accepted: %s\n", resp.ErrorMessage)
+	if err := checkAccepted(controlResponseWrapper{resp}, "revert"); err != nil {
+		return err
 	}
+	if cmd.JSON {
+		return writeControlAck("revert", cmd.ControlFlags, controlOutcomeFor(resp.Status), progressState(result))
+	}
+	target := formatControlTarget(cmd.ApplyID, cmd.Database, cmd.Environment)
+	if resp.Status == apitypes.ControlStatusAlreadyRequested {
+		fmt.Printf("Revert already requested for %s — SchemaBot will finish the existing request\n", target)
+	} else {
+		fmt.Printf("Revert requested for %s — SchemaBot will undo this schema change\n", target)
+	}
+	printWatchInstructions(cmd.ApplyID, cmd.Database, cmd.Environment)
 	return nil
 }

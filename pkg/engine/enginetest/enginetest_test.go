@@ -3,13 +3,8 @@ package enginetest
 import (
 	"context"
 	"go/ast"
-	"go/parser"
-	"go/token"
-	"os"
-	"path/filepath"
 	"reflect"
 	"sort"
-	"strings"
 	"sync"
 	"testing"
 
@@ -108,16 +103,20 @@ func TestContractCaseCoverage(t *testing.T) {
 var optionalCapabilityDecisions = map[reflect.Type]string{
 	reflect.TypeFor[engine.Drainer]():                         "lifecycle cleanup is outside the error-typing contract",
 	reflect.TypeFor[engine.ShutdownHalter]():                  "shutdown behavior has engine-specific tests",
+	reflect.TypeFor[engine.TargetDrainer]():                   "lifecycle cleanup is outside the error-typing contract; the resume tests cover which work a drive waits for",
+	reflect.TypeFor[engine.OwnedWorkHalter]():                 "drive-exit halt behavior has engine-specific tests",
 	reflect.TypeFor[engine.DeferredCutoverSignalChecker]():    "recovery signaling has engine-specific tests",
 	reflect.TypeFor[engine.ExternallyAuthoritativeProgress](): "routing policy is outside the conformance suite",
 	reflect.TypeFor[engine.SynchronousWorkRegistration]():     "registration timing is outside the conformance suite",
 	reflect.TypeFor[engine.ControlResumeValidator]():          "resume metadata is engine-specific",
 	reflect.TypeFor[engine.CancelledArtifactReleaser]():       "artifact naming and disposal are engine-specific",
+	reflect.TypeFor[engine.FailedArtifactReleaser]():          "artifact naming and disposal are engine-specific",
+	reflect.TypeFor[engine.CancelledResumeStateReclaimer]():   "resume state contents and their disposal are engine-specific",
+	reflect.TypeFor[engine.ShardKeyedPlanning]():              "plan shape is judged by the resume re-plan tests",
 }
 
 func TestOptionalCapabilityCoverage(t *testing.T) {
-	interfaces := exportedInterfaces(t, "..")
-	delete(interfaces, "Engine")
+	interfaces := OptionalCapabilities(t)
 	for typ, reason := range optionalCapabilityDecisions {
 		assert.NotEmpty(t, reason, "optional engine capability %s has no conformance decision", typ.Name())
 		assert.True(t, interfaces[typ.Name()], "classified optional engine capability %s does not exist", typ.Name())
@@ -132,25 +131,6 @@ func TestCaseConstantCoverage(t *testing.T) {
 		delete(constants, c.name)
 	}
 	assert.Empty(t, constants, "Case constants missing from contractCases")
-}
-
-// exportedInterfaces detects exported interface declarations written as named
-// type definitions. Interface type aliases are outside its syntactic scope.
-func exportedInterfaces(t *testing.T, dir string) map[string]bool {
-	t.Helper()
-	interfaces := make(map[string]bool)
-	for _, file := range parsePackageFiles(t, dir, "engine", false) {
-		ast.Inspect(file, func(node ast.Node) bool {
-			spec, ok := node.(*ast.TypeSpec)
-			if ok && spec.Name.IsExported() {
-				if _, ok := spec.Type.(*ast.InterfaceType); ok {
-					interfaces[spec.Name.Name] = true
-				}
-			}
-			return true
-		})
-	}
-	return interfaces
 }
 
 // caseConstants detects constants whose ValueSpec explicitly names Case and
@@ -181,25 +161,6 @@ func caseConstants(t *testing.T) map[Case]bool {
 	return constants
 }
 
-func parsePackageFiles(t *testing.T, dir, packageName string, includeTests bool) []*ast.File {
-	t.Helper()
-	entries, err := os.ReadDir(dir)
-	require.NoError(t, err)
-	files := make([]*ast.File, 0, len(entries))
-	fileSet := token.NewFileSet()
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") || (!includeTests && strings.HasSuffix(entry.Name(), "_test.go")) {
-			continue
-		}
-		file, err := parser.ParseFile(fileSet, filepath.Join(dir, entry.Name()), nil, 0)
-		require.NoError(t, err)
-		if file.Name.Name == packageName {
-			files = append(files, file)
-		}
-	}
-	return files
-}
-
 func TestRunExecutesEveryRegisteredCase(t *testing.T) {
 	executed := make(map[Case]int)
 	recorders := make(map[Case]*methodRecorder, len(contractCases))
@@ -227,6 +188,10 @@ func TestRunExecutesEveryRegisteredCase(t *testing.T) {
 			executed[CaseNotReadyDistinguishable]++
 			return NotReadyFixture{Invoke: func(context.Context) error { return engine.NewNotReadyError("not ready") }}
 		},
+		StartUnsupported:      markControl(CaseStartUnsupported),
+		CutoverUnsupported:    markControl(CaseCutoverUnsupported),
+		RevertUnsupported:     markControl(CaseRevertUnsupported),
+		SkipRevertUnsupported: markControl(CaseSkipRevertUnsupported),
 	})
 	for _, c := range contractCases {
 		assert.Equal(t, 1, executed[c.name], "registered case %q did not execute exactly once", c.name)
@@ -295,17 +260,17 @@ func (f fakeEngine) Cancel(_ context.Context, req *engine.ControlRequest) (*engi
 }
 func (f fakeEngine) Start(context.Context, *engine.ControlRequest) (*engine.ControlResult, error) {
 	f.recorder.record("Start")
-	return nil, nil
+	return nil, engine.NewUnsupportedOperationError("start is not supported")
 }
 func (f fakeEngine) Cutover(context.Context, *engine.ControlRequest) (*engine.ControlResult, error) {
 	f.recorder.record("Cutover")
-	return nil, nil
+	return nil, engine.NewUnsupportedOperationError("cutover is not supported")
 }
 func (f fakeEngine) Revert(context.Context, *engine.ControlRequest) (*engine.ControlResult, error) {
 	f.recorder.record("Revert")
-	return nil, nil
+	return nil, engine.NewUnsupportedOperationError("revert is not supported")
 }
 func (f fakeEngine) SkipRevert(context.Context, *engine.ControlRequest) (*engine.ControlResult, error) {
 	f.recorder.record("SkipRevert")
-	return nil, nil
+	return nil, engine.NewUnsupportedOperationError("skip-revert is not supported")
 }

@@ -10,6 +10,11 @@
 #
 # Usage:
 #   e2e/k8s/e2e-vitess-test.sh
+#
+# Environment:
+#   E2E_TEST_TIMEOUT   go test's own timeout (default 10m); CI sets it on the
+#                      job whose budget must exceed it plus setup, so the two
+#                      numbers are read and changed together
 
 set -euo pipefail
 
@@ -28,21 +33,26 @@ if ! minikube status > /dev/null 2>&1; then
     minikube start --driver=docker --container-runtime=docker --cpus=4 --memory=4096
 fi
 
+# shellcheck source=e2e/k8s/pin-minikube-kubeconfig.sh
+source "$REPO_ROOT/e2e/k8s/pin-minikube-kubeconfig.sh"
+
 # --- Build images into minikube's docker daemon ---
 
 echo "Building schemabot + etre + localscale images for minikube..."
 CGO_ENABLED=0 GOOS=linux go build -o "$REPO_ROOT/bin/schemabot-linux" ./pkg/cmd
-CGO_ENABLED=0 GOOS=linux go build -o "$REPO_ROOT/bin/localscale-linux" ./cmd/localscale
+CGO_ENABLED=0 GOOS=linux go build -o "$REPO_ROOT/bin/localscale-linux-$(go env GOARCH)" ./cmd/localscale
 cp "$REPO_ROOT/bin/schemabot-linux" "$REPO_ROOT/deploy/local/schemabot-dev"
 eval "$(minikube docker-env)"
 docker build -t schemabot:test -f "$REPO_ROOT/deploy/local/Dockerfile.dev" "$REPO_ROOT/deploy/local/"
 rm -f "$REPO_ROOT/deploy/local/schemabot-dev"
 docker build -t etre:test "$REPO_ROOT/e2e/k8s/etre/"
-# LocalScale's Dockerfile COPYs bin/localscale-linux relative to the repo root.
+# LocalScale's Dockerfile COPYs the binary built for the build's architecture
+# out of bin/, relative to the repo root.
 docker build -t localscale:test -f "$REPO_ROOT/deploy/local/Dockerfile.localscale" "$REPO_ROOT"
 
 PIDS=()
 cleanup() {
+    rm -f "$PINNED_KUBECONFIG"
     echo "Cleaning up port-forwards..."
     for pid in ${PIDS[@]+"${PIDS[@]}"}; do
         kill "$pid" 2>/dev/null || true
@@ -139,7 +149,7 @@ echo "Running vitess-resolver k8s e2e..."
 TEST_EXIT_CODE=0
 E2E_SCHEMABOT_URL=http://localhost:8080 \
 E2E_SCHEMABOT_MYSQL_DSN="root:testpassword@tcp(localhost:3307)/schemabot?parseTime=true&multiStatements=true" \
-go test -count=1 -v -tags=e2e -timeout=10m -run TestK8sVitess ./e2e/k8s/... || TEST_EXIT_CODE=$?
+go test -count=1 -v -tags=e2e -timeout="${E2E_TEST_TIMEOUT:-10m}" -run TestK8sVitess ./e2e/k8s/... || TEST_EXIT_CODE=$?
 
 teardown_namespace
 exit "$TEST_EXIT_CODE"

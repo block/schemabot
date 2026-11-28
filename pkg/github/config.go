@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/storage"
 )
@@ -40,6 +42,23 @@ type SchemabotConfig struct {
 	// keyspace that only exists in local test infrastructure. Ignored
 	// namespaces are excluded from plans, applies, and checks.
 	IgnoreNamespaces []string `yaml:"ignore_namespaces,omitempty" json:"ignore_namespaces,omitempty"`
+	// IgnoreTables lists live tables SchemaBot must not reconcile — for example
+	// the bookkeeping table of a versioned schema change tool, or a table
+	// another team owns in a shared schema. Without the exclusion a live table
+	// no schema file declares is planned as DROP TABLE, which blocks the merge.
+	// Entries are matched against the target's own catalog, in every namespace
+	// the plan covers: a plain entry exactly and case-sensitively, and an entry
+	// wrapped in slashes, such as /^events_[0-9]+$/, as a regular expression
+	// over the whole name, for a family of tables created at runtime. Every
+	// plan discloses what it withheld.
+	IgnoreTables []string `yaml:"ignore_tables,omitempty" json:"ignore_tables,omitempty"`
+	// DropTables lists live tables no schema file declares that SchemaBot
+	// should drop — for example an online schema change's leftover "_" table,
+	// which every plan otherwise skips by its name. Each entry is one exact,
+	// case-sensitive table name; there are no patterns, so the config diff
+	// shows every table a plan will drop. MySQL only. Each drop is an unsafe
+	// change and goes through the usual review.
+	DropTables []string `yaml:"drop_tables,omitempty" json:"drop_tables,omitempty"`
 }
 
 // GetType returns the database type. Type is always set — FetchConfig rejects empty values.
@@ -70,15 +89,104 @@ var (
 	ErrGitTreeTruncated  = fmt.Errorf("GitHub returned a truncated repository tree; config discovery is incomplete")
 	ErrPRFilesIncomplete = fmt.Errorf("GitHub returned the maximum number of pull request files; config discovery is incomplete")
 	ErrDirListingCapped  = fmt.Errorf("GitHub returned the maximum number of directory entries; schema discovery is incomplete")
+
+	// ErrConfigDiscoveryTruncated is the config-discovery case of
+	// ErrGitTreeTruncated, which it wraps: the tree was truncated and the
+	// server-configured schema directories could not bound where a
+	// schemabot.yaml may live, so no scoped probe could stand in for the
+	// whole-repository scan. Schema-file loading below an already discovered
+	// config returns the bare ErrGitTreeTruncated instead, so callers can tell
+	// "could not find the config" from "found it, could not list its files".
+	ErrConfigDiscoveryTruncated = fmt.Errorf("%w; the configured schema directories do not bound where schemabot.yaml may live", ErrGitTreeTruncated)
 )
+
+// ConfigCandidate identifies one schemabot.yaml config an ambiguous command
+// could target: the database it declares and the directory that holds it.
+type ConfigCandidate struct {
+	Database  string
+	SchemaDir string
+}
+
+// MultipleConfigsError reports that a command without -d matched more than one
+// config, so the user must name the database. It carries every candidate so
+// callers render the choices from fields instead of parsing the message. It
+// matches ErrMultipleConfigs under errors.Is.
+type MultipleConfigsError struct {
+	Candidates []ConfigCandidate
+}
+
+func newMultipleConfigsError(configs []DiscoveredConfig) *MultipleConfigsError {
+	candidates := make([]ConfigCandidate, 0, len(configs))
+	for _, dc := range configs {
+		candidates = append(candidates, ConfigCandidate{Database: dc.Config.Database, SchemaDir: dc.SchemaDir})
+	}
+	return &MultipleConfigsError{Candidates: candidates}
+}
+
+func (e *MultipleConfigsError) Error() string {
+	described := make([]string, 0, len(e.Candidates))
+	for _, candidate := range e.Candidates {
+		described = append(described, fmt.Sprintf("`%s` (%s)", candidate.Database, candidate.SchemaDir))
+	}
+	return fmt.Sprintf("%s: %s", ErrMultipleConfigs, strings.Join(described, ", "))
+}
+
+// Unwrap makes the error match ErrMultipleConfigs under errors.Is.
+func (e *MultipleConfigsError) Unwrap() error { return ErrMultipleConfigs }
+
+// Databases lists the database each candidate declares, in discovery order.
+func (e *MultipleConfigsError) Databases() []string {
+	databases := make([]string, 0, len(e.Candidates))
+	for _, candidate := range e.Candidates {
+		databases = append(databases, candidate.Database)
+	}
+	return databases
+}
 
 // DatabaseNotFoundError indicates the specified database was not found in any config.
 type DatabaseNotFoundError struct {
 	DatabaseName       string
 	AvailableDatabases []string
+	// SearchedDirs lists the directories a database-scoped search probed when
+	// GitHub truncated the repository tree and only the database's configured
+	// schema directories could be searched. Empty when the whole repository
+	// was searched.
+	SearchedDirs []string
+	// SearchScoped reports that the search was limited to SearchedDirs because
+	// GitHub truncated the repository tree. Scoped with no directories means
+	// the server configures no schema directory for the database in this
+	// repository, which by the ConfigDirHints contract is a database that does
+	// not accept changes from the repository.
+	SearchScoped bool
+	// UnreadableConfigs lists the configs the search found but could not
+	// read or parse. Any one of them may be the database's, so a miss with
+	// unreadable configs does not establish that the database's config is
+	// absent.
+	UnreadableConfigs []string
+}
+
+// Conclusive reports whether the miss establishes that the searched locations
+// hold no config for the database: every config the search found was read.
+func (e *DatabaseNotFoundError) Conclusive() bool {
+	return len(e.UnreadableConfigs) == 0
+}
+
+// RepositoryNotAccepted reports whether the miss is a policy answer rather than
+// a search result: the database is configured on the server but accepts no
+// schema changes from this repository, so no location in it was searched.
+func (e *DatabaseNotFoundError) RepositoryNotAccepted() bool {
+	return e.SearchScoped && len(e.SearchedDirs) == 0
 }
 
 func (e *DatabaseNotFoundError) Error() string {
+	if e.RepositoryNotAccepted() {
+		return fmt.Sprintf("database '%s' accepts no schema changes from this repository; the server configures no schema directories for it here",
+			e.DatabaseName)
+	}
+	if len(e.SearchedDirs) > 0 {
+		return fmt.Sprintf("database '%s' not found in its configured schema directories: %s",
+			e.DatabaseName, strings.Join(e.SearchedDirs, ", "))
+	}
 	if len(e.AvailableDatabases) == 0 {
 		return fmt.Sprintf("database '%s' not found", e.DatabaseName)
 	}
@@ -90,7 +198,25 @@ func (e *DatabaseNotFoundError) Error() string {
 type InvalidConfigInfo struct {
 	Path  string
 	Error string
+	// Err is the error that made the config unusable. A *ConfigReadError
+	// means GitHub could not return the file, which a retry can fix; anything
+	// else is a config that was read and failed to parse or validate.
+	Err error
 }
+
+// ConfigReadError reports that a schemabot.yaml could not be read from GitHub,
+// as opposed to read and found invalid. A retry can succeed, so a caller must
+// not report it as a rejected config.
+type ConfigReadError struct {
+	Path string
+	Err  error
+}
+
+func (e *ConfigReadError) Error() string {
+	return fmt.Sprintf("fetch config at %s: %v", e.Path, e.Err)
+}
+
+func (e *ConfigReadError) Unwrap() error { return e.Err }
 
 // FetchConfig fetches and parses the schemabot.yaml config file from a specific path.
 func (ic *InstallationClient) FetchConfig(ctx context.Context, repo, configPath, ref string) (*SchemabotConfig, error) {
@@ -99,7 +225,7 @@ func (ic *InstallationClient) FetchConfig(ctx context.Context, repo, configPath,
 		if IsNotFoundError(err) {
 			return nil, ErrNoConfig
 		}
-		return nil, fmt.Errorf("fetch config at %s: %w", configPath, err)
+		return nil, &ConfigReadError{Path: configPath, Err: err}
 	}
 
 	var config SchemabotConfig
@@ -126,6 +252,12 @@ func (ic *InstallationClient) FetchConfig(ctx context.Context, repo, configPath,
 	if err := schema.ValidateIgnoreNamespaces(config.IgnoreNamespaces); err != nil {
 		return nil, fmt.Errorf("invalid schemabot.yaml at %s: %w", configPath, err)
 	}
+	if err := schema.ValidateIgnoreTables(config.IgnoreTables); err != nil {
+		return nil, fmt.Errorf("invalid schemabot.yaml at %s: %w", configPath, err)
+	}
+	if _, err := engine.NewDroppedTables(config.DropTables); err != nil {
+		return nil, fmt.Errorf("invalid schemabot.yaml at %s: %w", configPath, err)
+	}
 
 	return &config, nil
 }
@@ -140,7 +272,7 @@ type FindAllConfigsResult struct {
 // in the repository. When the repository is too large for the Trees API to
 // list completely, discovery falls back to scanning the server-configured
 // schema directories for the repo; when no such fallback is possible it fails
-// closed with ErrGitTreeTruncated.
+// closed with ErrConfigDiscoveryTruncated.
 func (ic *InstallationClient) FindAllConfigs(ctx context.Context, repo, ref string) (*FindAllConfigsResult, error) {
 	entries, truncated, err := ic.FetchGitTree(ctx, repo, ref)
 	if err != nil {
@@ -152,7 +284,7 @@ func (ic *InstallationClient) FindAllConfigs(ctx context.Context, repo, ref stri
 			return nil, fmt.Errorf("discover schemabot configs in configured schema dirs of repo %s ref %s: %w", repo, ref, hintErr)
 		}
 		if !ok {
-			return nil, fmt.Errorf("discover schemabot configs in repo %s ref %s: %w", repo, ref, ErrGitTreeTruncated)
+			return nil, fmt.Errorf("discover schemabot configs in repo %s ref %s: %w", repo, ref, ErrConfigDiscoveryTruncated)
 		}
 		ic.logger.Info("git tree truncated; discovered configs from configured schema dirs",
 			"repo", repo, "ref", ref,
@@ -160,7 +292,10 @@ func (ic *InstallationClient) FindAllConfigs(ctx context.Context, repo, ref stri
 		return result, nil
 	}
 
-	result := ic.collectConfigsFromTree(ctx, repo, ref, entries)
+	result, err := ic.collectConfigsFromTree(ctx, repo, ref, entries)
+	if err != nil {
+		return nil, err
+	}
 
 	ic.logger.Debug("config discovery complete",
 		"valid", len(result.ValidConfigs),
@@ -172,19 +307,24 @@ func (ic *InstallationClient) FindAllConfigs(ctx context.Context, repo, ref stri
 
 // collectConfigsFromTree fetches and parses every schemabot.yaml among the
 // given tree entries. Unparseable configs are reported as invalid rather than
-// failing the whole discovery.
-func (ic *InstallationClient) collectConfigsFromTree(ctx context.Context, repo, ref string, entries []TreeEntry) *FindAllConfigsResult {
+// failing the whole discovery. A read the quota reserve refused says nothing
+// about the config, so it fails the walk instead of being reported as invalid.
+func (ic *InstallationClient) collectConfigsFromTree(ctx context.Context, repo, ref string, entries []TreeEntry) (*FindAllConfigsResult, error) {
 	result := &FindAllConfigsResult{}
 	for _, entry := range entries {
-		if entry.Type != "blob" || !strings.HasSuffix(entry.Path, ConfigFileName) {
+		if entry.Type != "blob" || !isConfigFile(entry.Path) {
 			continue
 		}
 		config, err := ic.FetchConfig(ctx, repo, entry.Path, ref)
+		if errors.Is(err, ErrGitHubQuotaReserved) {
+			return nil, fmt.Errorf("read schemabot config %s in repo %s ref %s: %w", entry.Path, repo, ref, err)
+		}
 		if err != nil {
 			ic.logger.Warn("failed to parse config", "path", entry.Path, "error", err)
 			result.InvalidConfigs = append(result.InvalidConfigs, InvalidConfigInfo{
 				Path:  entry.Path,
 				Error: err.Error(),
+				Err:   err,
 			})
 			continue
 		}
@@ -194,35 +334,39 @@ func (ic *InstallationClient) collectConfigsFromTree(ctx context.Context, repo, 
 			SchemaDir: path.Dir(entry.Path),
 		})
 	}
-	return result
+	return result, nil
 }
 
 // findAllConfigsForDatabase discovers configs for a database-scoped lookup.
 // With a complete tree it returns the full discovery result (scoped=false).
 // With a truncated tree it probes only the named database's configured
-// schema directories (scoped=true): absence there is authoritative for the
-// database, but the result does not enumerate other databases' configs. When
-// the database's directories cannot be probed exhaustively, it fails closed
-// with ErrGitTreeTruncated.
-func (ic *InstallationClient) findAllConfigsForDatabase(ctx context.Context, repo, ref, databaseName string) (*FindAllConfigsResult, bool, error) {
+// schema directories (scoped=true, searchedDirs naming them): absence there
+// is authoritative for the database, but the result does not enumerate other
+// databases' configs. When the database's directories cannot be probed
+// exhaustively, it fails closed with ErrConfigDiscoveryTruncated.
+func (ic *InstallationClient) findAllConfigsForDatabase(ctx context.Context, repo, ref, databaseName string) (result *FindAllConfigsResult, searchedDirs []string, scoped bool, err error) {
 	entries, truncated, err := ic.FetchGitTree(ctx, repo, ref)
 	if err != nil {
-		return nil, false, fmt.Errorf("fetch git tree: %w", err)
+		return nil, nil, false, fmt.Errorf("fetch git tree: %w", err)
 	}
 	if !truncated {
-		return ic.collectConfigsFromTree(ctx, repo, ref, entries), false, nil
+		result, err := ic.collectConfigsFromTree(ctx, repo, ref, entries)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		return result, nil, false, nil
 	}
-	result, ok, hintErr := ic.findConfigsInDatabaseHintDirs(ctx, repo, ref, databaseName)
+	result, searchedDirs, ok, hintErr := ic.findConfigsInDatabaseHintDirs(ctx, repo, ref, databaseName)
 	if hintErr != nil {
-		return nil, false, fmt.Errorf("discover schemabot config in configured schema dirs of database %s in repo %s ref %s: %w", databaseName, repo, ref, hintErr)
+		return nil, nil, false, fmt.Errorf("discover schemabot config in configured schema dirs of database %s in repo %s ref %s: %w", databaseName, repo, ref, hintErr)
 	}
 	if !ok {
-		return nil, false, fmt.Errorf("discover schemabot config for database %s in repo %s ref %s: %w", databaseName, repo, ref, ErrGitTreeTruncated)
+		return nil, nil, false, fmt.Errorf("discover schemabot config for database %s in repo %s ref %s: %w", databaseName, repo, ref, ErrConfigDiscoveryTruncated)
 	}
 	ic.logger.Info("git tree truncated; scoped config discovery to the database's configured schema dirs",
-		"repo", repo, "ref", ref, "database", databaseName,
+		"repo", repo, "ref", ref, "database", databaseName, "searched_dirs", searchedDirs,
 		"valid", len(result.ValidConfigs), "invalid", len(result.InvalidConfigs))
-	return result, true, nil
+	return result, searchedDirs, true, nil
 }
 
 // findConfigsInHintDirs discovers schemabot.yaml configs by scanning the
@@ -271,30 +415,32 @@ func (ic *InstallationClient) findConfigsInHintDirs(ctx context.Context, repo, r
 
 // findConfigsInDatabaseHintDirs discovers schemabot.yaml configs by scanning
 // only the named database's configured schema directories, for lookups that
-// already know which database they want. ok is false when the client has no
-// hints or the database's directories are not exhaustive (its config could
-// live outside any probe-able directory) — the caller must keep failing
-// closed with the truncation error. Unlike the repo-wide scan, an empty
-// result with exhaustive directories IS authoritative: no policy-valid
-// location for this database's config was left unscanned.
-func (ic *InstallationClient) findConfigsInDatabaseHintDirs(ctx context.Context, repo, ref, databaseName string) (*FindAllConfigsResult, bool, error) {
+// already know which database they want. It returns the directories it
+// scanned so a miss can name them. ok is false when the client has no hints
+// or the database's directories are not exhaustive (the database is not
+// configured here, or its config could live outside any probe-able
+// directory) — the caller must keep failing closed with the truncation error.
+// Unlike the repo-wide scan, an empty result with exhaustive directories IS
+// authoritative: no policy-valid location for this database's config was left
+// unscanned.
+func (ic *InstallationClient) findConfigsInDatabaseHintDirs(ctx context.Context, repo, ref, databaseName string) (*FindAllConfigsResult, []string, bool, error) {
 	if ic.configDirHints == nil {
 		ic.logger.Debug("no config dir hints configured; cannot scan truncated repo",
 			"repo", repo, "ref", ref, "database", databaseName)
-		return nil, false, nil
+		return nil, nil, false, nil
 	}
 	hints, exhaustive := ic.configDirHints.SchemaDirHintsForDatabase(repo, databaseName)
 	if !exhaustive {
-		ic.logger.Warn("database's configured schema dirs do not cover every policy-valid config location; keeping fail-closed truncation error",
+		ic.logger.Warn("cannot bound where the database's config may live (database not configured here, or its allowed_dirs unrestricted); keeping fail-closed truncation error",
 			"repo", repo, "ref", ref, "database", databaseName, "hint_dirs", len(hints))
-		return nil, false, nil
+		return nil, nil, false, nil
 	}
 
 	result, err := ic.scanHintDirsForConfigs(ctx, repo, ref, hints)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
-	return result, true, nil
+	return result, hints, true, nil
 }
 
 // scanHintDirsForConfigs scans the recursive subtree of each directory for
@@ -328,11 +474,15 @@ func (ic *InstallationClient) scanHintDirsForConfigs(ctx context.Context, repo, 
 			seen[configPath] = struct{}{}
 
 			config, err := ic.FetchConfig(ctx, repo, configPath, ref)
+			if errors.Is(err, ErrGitHubQuotaReserved) {
+				return nil, fmt.Errorf("read schemabot config %s in repo %s ref %s: %w", configPath, repo, ref, err)
+			}
 			if err != nil {
 				ic.logger.Warn("failed to parse config", "path", configPath, "error", err)
 				result.InvalidConfigs = append(result.InvalidConfigs, InvalidConfigInfo{
 					Path:  configPath,
 					Error: err.Error(),
+					Err:   err,
 				})
 				continue
 			}
@@ -344,6 +494,56 @@ func (ic *InstallationClient) scanHintDirsForConfigs(ctx context.Context, repo, 
 		}
 	}
 	return result, nil
+}
+
+// FindConfigByDatabaseNameInItsDirs finds the named database's schemabot.yaml
+// at ref by scanning only the directories the server allows that database's
+// config in, so its cost does not grow with the other configs the repository
+// holds. scoped is false when those directories cannot bound where the config
+// may live (the database allows configs anywhere in the repository), and the
+// caller has to search the repository instead. Because the directories belong
+// to this database, a config there that cannot be read is an error rather
+// than a miss. A miss is a *DatabaseNotFoundError naming the directories.
+func (ic *InstallationClient) FindConfigByDatabaseNameInItsDirs(ctx context.Context, repo, ref, databaseName string) (config *SchemabotConfig, configDir string, scoped bool, err error) {
+	if ic.configDirHints == nil {
+		ic.logger.Debug("no config dir hints configured; the database's config directories cannot be scanned on their own",
+			"repo", repo, "ref", ref, "database", databaseName)
+		return nil, "", false, nil
+	}
+	dirs, exhaustive := ic.configDirHints.SchemaDirHintsForDatabase(repo, databaseName)
+	if !exhaustive {
+		ic.logger.Debug("the database's allowed directories do not bound where its config may live; the caller searches the repository",
+			"repo", repo, "ref", ref, "database", databaseName)
+		return nil, "", false, nil
+	}
+	result, err := ic.scanHintDirsForConfigs(ctx, repo, ref, dirs)
+	if err != nil {
+		return nil, "", true, fmt.Errorf("scan the configured schema dirs of database %s in repo %s ref %s: %w", databaseName, repo, ref, err)
+	}
+	for _, invalid := range result.InvalidConfigs {
+		if readErr, ok := errors.AsType[*ConfigReadError](invalid.Err); ok {
+			return nil, "", true, fmt.Errorf("read the configs in the schema dirs of database %s in repo %s ref %s: %w", databaseName, repo, ref, readErr)
+		}
+	}
+	if len(result.InvalidConfigs) > 0 {
+		return nil, "", true, fmt.Errorf("%w at %s", ErrInvalidConfig, strings.Join(invalidConfigPaths(result.InvalidConfigs), ", "))
+	}
+	config, configDir, found, err := selectConfigByDatabaseName(databaseName, result.ValidConfigs)
+	if err != nil {
+		return nil, "", true, err
+	}
+	if !found {
+		return nil, "", true, &DatabaseNotFoundError{DatabaseName: databaseName, SearchedDirs: dirs, SearchScoped: true}
+	}
+	return config, configDir, true, nil
+}
+
+func invalidConfigPaths(invalid []InvalidConfigInfo) []string {
+	paths := make([]string, 0, len(invalid))
+	for _, info := range invalid {
+		paths = append(paths, info.Path)
+	}
+	return paths
 }
 
 // FindConfigByDatabaseName finds a schemabot.yaml config by database name:
@@ -365,6 +565,11 @@ func (ic *InstallationClient) FindConfigByDatabaseName(ctx context.Context, repo
 // requires the repository-wide search (FindConfigByDatabaseNameInRepo),
 // which callers may want to gate or avoid.
 func (ic *InstallationClient) FindConfigByDatabaseNameInPR(ctx context.Context, repo string, pr int, databaseName string) (*SchemabotConfig, string, bool, error) {
+	if cache := prInfoCacheFromContext(ctx); cache != nil {
+		if configs, ok := cache.configs[cacheKey(repo, pr)]; ok {
+			return selectConfigByDatabaseName(databaseName, configs)
+		}
+	}
 	prInfo, err := ic.FetchPullRequest(ctx, repo, pr)
 	if err != nil {
 		return nil, "", false, fmt.Errorf("fetch PR info: %w", err)
@@ -397,7 +602,7 @@ func (ic *InstallationClient) FindConfigByDatabaseNameInRepo(ctx context.Context
 		return nil, "", fmt.Errorf("fetch PR info: %w", err)
 	}
 
-	result, scoped, err := ic.findAllConfigsForDatabase(ctx, repo, prInfo.HeadSHA, databaseName)
+	result, searchedDirs, scoped, err := ic.findAllConfigsForDatabase(ctx, repo, prInfo.HeadSHA, databaseName)
 	if err != nil {
 		return nil, "", fmt.Errorf("find configs: %w", err)
 	}
@@ -417,9 +622,11 @@ func (ic *InstallationClient) FindConfigByDatabaseNameInRepo(ctx context.Context
 		}
 		if !ok {
 			// The scoped scan covered every directory this database's config
-			// could live in, so absence is authoritative. Other databases
-			// were not enumerated, so no available-databases list is offered.
-			return nil, "", &DatabaseNotFoundError{DatabaseName: databaseName}
+			// could live in, so absence is authoritative there — and the miss
+			// names those directories, since the rest of the repository was
+			// never searched. Other databases were not enumerated, so no
+			// available-databases list is offered.
+			return nil, "", &DatabaseNotFoundError{DatabaseName: databaseName, SearchedDirs: searchedDirs, SearchScoped: true, UnreadableConfigs: invalidConfigPaths(result.InvalidConfigs)}
 		}
 		ic.logger.Debug("found config for database via scoped truncated-tree probe", "database", databaseName, "path", configDir)
 		return config, configDir, nil
@@ -438,7 +645,7 @@ func (ic *InstallationClient) FindConfigByDatabaseNameInRepo(ctx context.Context
 		for _, dc := range result.ValidConfigs {
 			available = append(available, dc.Config.Database)
 		}
-		return nil, "", &DatabaseNotFoundError{DatabaseName: databaseName, AvailableDatabases: available}
+		return nil, "", &DatabaseNotFoundError{DatabaseName: databaseName, AvailableDatabases: available, UnreadableConfigs: invalidConfigPaths(result.InvalidConfigs)}
 	}
 
 	ic.logger.Debug("found config for database", "database", databaseName, "path", configDir)
@@ -470,15 +677,16 @@ func SingleDiscoveredConfig(configs []DiscoveredConfig) (*SchemabotConfig, strin
 	case 1:
 		return configs[0].Config, configs[0].SchemaDir, nil
 	}
-	var databases []string
-	for _, dc := range configs {
-		databases = append(databases, fmt.Sprintf("`%s` (%s)", dc.Config.Database, dc.SchemaDir))
-	}
-	return nil, "", fmt.Errorf("%w: %s", ErrMultipleConfigs, strings.Join(databases, ", "))
+	return nil, "", newMultipleConfigsError(configs)
 }
 
 // FindAllConfigsForPR finds ALL schemabot.yaml configs that apply to the changed files in a PR.
 func (ic *InstallationClient) FindAllConfigsForPR(ctx context.Context, repo string, pr int) ([]DiscoveredConfig, error) {
+	if cache := prInfoCacheFromContext(ctx); cache != nil {
+		if configs, ok := cache.configs[cacheKey(repo, pr)]; ok {
+			return slices.Clone(configs), nil
+		}
+	}
 	prInfo, err := ic.FetchPullRequest(ctx, repo, pr)
 	if err != nil {
 		return nil, fmt.Errorf("fetch PR info: %w", err)
@@ -522,12 +730,7 @@ func (ic *InstallationClient) FindConfigsForPRFiles(ctx context.Context, repo, r
 		probes[configDir] = config
 	}
 
-	var filenames []string
-	for _, f := range files {
-		filenames = append(filenames, f.Filename)
-	}
-	schemaFiles := filterSchemaFiles(filenames)
-	for _, schemaFile := range schemaFiles {
+	for _, schemaFile := range DiscoverySchemaPaths(files) {
 		config, configDir, err := ic.findNearestConfig(ctx, repo, ref, schemaFile, probes)
 		if err != nil {
 			return nil, err
@@ -567,11 +770,7 @@ func (ic *InstallationClient) FindConfigInRepo(ctx context.Context, repo string,
 		return dc.Config, dc.SchemaDir, result.InvalidConfigs, nil
 	}
 
-	var databases []string
-	for _, dc := range result.ValidConfigs {
-		databases = append(databases, fmt.Sprintf("`%s` (%s)", dc.Config.Database, dc.SchemaDir))
-	}
-	return nil, "", result.InvalidConfigs, fmt.Errorf("%w: %s", ErrMultipleConfigs, strings.Join(databases, ", "))
+	return nil, "", result.InvalidConfigs, newMultipleConfigsError(result.ValidConfigs)
 }
 
 // IsSchemaFile reports whether filename is a SchemaBot-managed schema file
@@ -584,7 +783,7 @@ func IsSchemaFile(filename string) bool {
 // should refresh the visible SchemaBot plan.
 func HasSchemaInputFiles(files []PRFile) bool {
 	for _, file := range files {
-		if isSchemaInputFile(file.Filename) || isSchemaInputFile(file.PreviousFilename) {
+		if file.Symlink || file.PreviousSymlink || isSchemaInputFile(file.Filename) || isSchemaInputFile(file.PreviousFilename) {
 			return true
 		}
 	}
@@ -607,27 +806,63 @@ func isDiscoveryInputFile(filename string) bool {
 	return IsSchemaFile(filename) || isConfigFile(filename)
 }
 
+// renamedAwaySchemaPath reports the schema file path a rename vacated when it is
+// not also the file's current path. A rename that moves a schema file to a
+// non-schema name, or out of every config directory, stops the default branch
+// declaring its tables, so discovery must still resolve the config that managed
+// the old path — as it does for a plain deletion.
+func renamedAwaySchemaPath(file PRFile) (string, bool) {
+	vacated, ok := vacatedSchemaPath(file)
+	if !ok || vacated == file.Filename {
+		return "", false
+	}
+	return vacated, true
+}
+
+// isDiscoveryInputPRFile reports whether a changed file can make a pull request
+// resolve a database, by its current path or by the schema path it vacated.
+func isDiscoveryInputPRFile(file PRFile) bool {
+	if file.Symlink || isDiscoveryInputFile(file.Filename) {
+		return true
+	}
+	_, vacated := renamedAwaySchemaPath(file)
+	return vacated
+}
+
 // HasDiscoveryInputFiles reports whether any changed file could resolve a
 // database. Callers use it to skip work entirely on the pull requests — most of
 // them, in a repository of any size — that touch no schema at all.
 func HasDiscoveryInputFiles(files []PRFile) bool {
-	for _, file := range files {
-		if isDiscoveryInputFile(file.Filename) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(files, isDiscoveryInputPRFile)
+}
+
+func isAddedPRFile(status string) bool {
+	return strings.EqualFold(status, "added")
 }
 
 func isRemovedPRFile(status string) bool {
 	return strings.EqualFold(status, "removed")
 }
 
-func filterSchemaFiles(files []string) []string {
+func isRenamedPRFile(status string) bool {
+	return strings.EqualFold(status, "renamed")
+}
+
+// DiscoverySchemaPaths returns the schema file paths discovery walks up from:
+// each changed file's current path when it is a schema file or a symlink, and
+// the schema path a rename vacated. Callers deciding whether a pull request needs config
+// discovery at all read the same paths, so a rename that vacates a schema
+// path is never read as "no schema files changed".
+func DiscoverySchemaPaths(files []PRFile) []string {
 	var result []string
 	for _, file := range files {
-		if IsSchemaFile(file) {
-			result = append(result, file)
+		// A changed symlink, such as an environment link, sits inside the
+		// config directory it changes, so discovery walks up from it too.
+		if file.Symlink || IsSchemaFile(file.Filename) {
+			result = append(result, file.Filename)
+		}
+		if vacated, ok := renamedAwaySchemaPath(file); ok {
+			result = append(result, vacated)
 		}
 	}
 	return result
@@ -725,8 +960,7 @@ func selectConfigByDatabaseName(databaseName string, configs []DiscoveredConfig)
 		for _, m := range matches {
 			paths = append(paths, m.SchemaDir)
 		}
-		return nil, "", false, fmt.Errorf("ambiguous: database '%s' matches multiple configs at: %s",
-			databaseName, strings.Join(paths, ", "))
+		return nil, "", false, &ambiguousDatabaseConfigError{Database: databaseName, Paths: paths}
 	}
 
 	match := matches[0]

@@ -49,7 +49,15 @@ func (f *fakeWebhookEventStore) MarkCompleted(context.Context, int64, string) er
 	return errors.New("unused")
 }
 
+func (f *fakeWebhookEventStore) MarkSuperseded(context.Context, int64, string) error {
+	return errors.New("unused")
+}
+
 func (f *fakeWebhookEventStore) MarkFailed(context.Context, int64, string, string, *time.Time) error {
+	return errors.New("unused")
+}
+
+func (f *fakeWebhookEventStore) MarkFailedUncharged(context.Context, int64, string, string, time.Time) error {
 	return errors.New("unused")
 }
 
@@ -74,6 +82,14 @@ func (f *fakeWebhookEventStore) SupersedeIfCovered(context.Context, *storage.Web
 }
 
 func (f *fakeWebhookEventStore) TerminateStuckProcessing(context.Context, string) (int64, error) {
+	return 0, errors.New("unused")
+}
+
+func (f *fakeWebhookEventStore) DeleteTerminalOlderThan(context.Context, time.Duration, int) (int64, error) {
+	return 0, errors.New("unused")
+}
+
+func (f *fakeWebhookEventStore) CountTerminalOlderThan(context.Context, time.Duration) (int64, error) {
 	return 0, errors.New("unused")
 }
 
@@ -250,6 +266,7 @@ func TestCollectWebhookInboxMetricsSkipsGaugesAndCountsFailureOnStoreError(t *te
 		}
 	}
 	assert.NotContains(t, names, "schemabot.webhook.inbox_depth", "gauges must not be re-emitted on error")
+	assert.NotContains(t, names, "schemabot.webhook.inbox_claimable_depth")
 	assert.NotContains(t, names, "schemabot.webhook.inbox_oldest_claimable_age_seconds")
 	assert.NotContains(t, names, "schemabot.webhook.inbox_stuck_processing")
 	assert.Contains(t, names, "schemabot.webhook.inbox_stats_collection_failures", "a failed snapshot must increment the failure counter")

@@ -3,6 +3,7 @@ package webhook
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -27,9 +28,10 @@ type webhookPayload struct {
 		} `json:"pull_request"`
 	} `json:"issue"`
 	Comment *struct {
-		ID   int64  `json:"id"`
-		Body string `json:"body"`
-		User *struct {
+		ID        int64     `json:"id"`
+		Body      string    `json:"body"`
+		CreatedAt time.Time `json:"created_at"`
+		User      *struct {
 			Login string `json:"login"`
 			Type  string `json:"type"`
 		} `json:"user"`
@@ -57,6 +59,9 @@ const (
 	issueCommentGateAutoConfirm         issueCommentGateBlockReason = "auto-confirm flag unsupported for command"
 	issueCommentGateDeferCutover        issueCommentGateBlockReason = "defer-cutover flag unsupported for command"
 	issueCommentGateDatabase            issueCommentGateBlockReason = "database flag unsupported for command"
+	issueCommentGateTarget              issueCommentGateBlockReason = "target flag unsupported for command"
+	issueCommentGateOverride            issueCommentGateBlockReason = "override flag unsupported for command"
+	issueCommentGateOverrideReason      issueCommentGateBlockReason = "override reason invalid"
 )
 
 // issueCommentGateBlock evaluates the routing and usage gates shared by the
@@ -101,6 +106,17 @@ func (h *Handler) issueCommentGateBlock(repo string, result CommandResult, parse
 	if !commandSupportsDatabaseFlag(result.Action) && parser.HasDatabaseFlag(commentBody) {
 		return issueCommentGateDatabase
 	}
+	if !commandSupportsTargetFlag(result.Action) && parser.HasTargetFlag(commentBody) {
+		return issueCommentGateTarget
+	}
+	if !commandSupportsOverrideFlag(result.Action) && parser.HasOverrideFlag(commentBody) {
+		return issueCommentGateOverride
+	}
+	if result.OverrideGiven {
+		if _, err := api.ValidateOverrideReason(result.Override); err != nil {
+			return issueCommentGateOverrideReason
+		}
+	}
 	return issueCommentGatePass
 }
 
@@ -140,13 +156,15 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 		requestedBy = payload.Comment.User.Login
 	}
 
-	// Ignore comments from bots to prevent infinite loops. The one exception is
-	// a trusted sibling SchemaBot deployment's comment on a repo this
-	// deployment leads: it is consumed as an aggregate re-fold nudge — never
-	// parsed as a command — because participants comment at exactly the moments
-	// their Check Runs change, and GitHub delivers check_run events only to the
-	// App that created the check.
-	if payload.Comment.User != nil && payload.Comment.User.Type == "Bot" {
+	// Ignore comments from bots to prevent infinite loops. There are two
+	// exceptions. An App listed in command_apps has its comments parsed as
+	// commands, authorized per database like a person's. A trusted sibling
+	// SchemaBot deployment's comment on a repo this deployment leads is
+	// consumed as an aggregate re-fold nudge — never parsed as a command —
+	// because participants comment at exactly the moments their Check Runs
+	// change, and GitHub delivers check_run events only to the App that
+	// created the check.
+	if payload.Comment.User != nil && payload.Comment.User.Type == "Bot" && !h.isCommandAppComment(repo, installationID, requestedBy) {
 		if h.participantCommentNudge(ctx, repo, pr, installationID, deliveryID, requestedBy) {
 			h.writeJSON(w, http.StatusOK, map[string]string{
 				"message": "participant comment triggered aggregate re-fold",
@@ -163,9 +181,14 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 	parser := NewCommandParser()
 	result := parser.ParseCommand(payload.Comment.Body)
 	result.CommentID = payload.Comment.ID
+	result.RequestedAt = payload.Comment.CreatedAt
 	result.DeliveryID = deliveryID
 
 	if !result.IsMention {
+		if result.ProseMention {
+			h.logger.Debug("ignoring comment that names SchemaBot in a sentence without addressing a command to it",
+				"repo", repo, "pr", pr, "comment_id", result.CommentID, "requested_by", requestedBy)
+		}
 		h.writeJSON(w, http.StatusOK, map[string]string{
 			"message": "no SchemaBot command found",
 		})
@@ -181,9 +204,21 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 			"pr", pr,
 			"installation_id", installationID,
 			"requested_by", requestedBy)
-		metrics.RecordUnregisteredRepositoryWebhook(ctx, metricApp, "issue_comment", payload.Action, repo)
+		metrics.RecordUnregisteredRepositoryWebhook(ctx, metricApp, "issue_comment", payload.Action)
 		h.writeJSON(w, http.StatusOK, map[string]string{
 			"message": "repository not registered",
+		})
+		return
+	}
+
+	// A listen-only repository never runs a command: a command either writes
+	// to the PR or starts work SchemaBot could not report back on.
+	if h.isRepoListenOnly(repo) {
+		h.logger.Info("ignoring command from listen-only repository",
+			"repo", repo, "pr", pr, "action", result.Action, "comment_id", result.CommentID,
+			"requested_by", requestedBy, "delivery_id", deliveryID)
+		h.writeJSON(w, http.StatusOK, map[string]string{
+			"message": "repository is listen-only",
 		})
 		return
 	}
@@ -245,6 +280,7 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 			return
 		}
 		h.logger.Info("processing help command", "repo", repo, "pr", pr)
+		h.acknowledgeCommand(repo, pr, installationID, deliveryID, result.CommentID)
 		h.postComment(repo, pr, installationID, templates.RenderHelpComment())
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "help posted"})
 		return
@@ -281,20 +317,28 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 	// exactly one deployment: participants defer to the leader on an aggregate
 	// repo, and the respond_to_unscoped policy picks one responder otherwise.
 	if gateReason == issueCommentGateMissingEnvironment {
-		if result.Action == action.Plan {
+		if result.Action == action.Plan && result.Target == "" {
 			// Plan without -e: run for all configured environments. The same
 			// acknowledgment split as scoped commands applies: repos without an
 			// aggregate role and -t-scoped plans acknowledge at dispatch, while
 			// an unscoped plan on an aggregate-role repo acknowledges at the
 			// handler's act-point once discovery resolves owned schema.
+			admission, err := h.admitPRSchemaBeforeQueue(ctx, repo, pr, installationID, prPlanDiscoveryKey{})
+			if err != nil {
+				h.answerPRSchemaPlanRefusal(w, repo, pr, installationID, "", requestedBy, err)
+				return
+			}
 			h.logger.Info("plan without -e flag", "repo", repo, "pr", pr)
 			if h.service == nil || h.service.Config().AggregateRoleForRepo(repo) == "" || result.Tenant != "" {
 				h.acknowledgeCommand(repo, pr, installationID, deliveryID, result.CommentID)
 			}
 			h.goSafe(repo, pr, installationID, deliveryID, func() {
-				h.handleMultiEnvPlan(repo, pr, result.Database, result.Tenant, installationID, requestedBy, false, true, result.CommentID)
+				h.handleMultiEnvPlan(repo, pr, result.Database, result.Tenant, installationID, requestedBy, false, 0, true, result.CommentID, nil, admission)
 			})
 			h.writeJSON(w, http.StatusOK, map[string]string{"message": "multi-env plan started"})
+			return
+		}
+		if controlCommandNamesApply(result) && h.answerMissingEnvForNamedApply(ctx, w, repo, pr, installationID, deliveryID, requestedBy, result) {
 			return
 		}
 		if h.silentUsageErrorOnUnscopedFanOut(repo, result.Tenant) {
@@ -309,6 +353,7 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 			h.writeJSON(w, http.StatusOK, map[string]string{"message": "unscoped command skipped"})
 			return
 		}
+		h.acknowledgeCommand(repo, pr, installationID, deliveryID, result.CommentID)
 		if result.Action == action.Rollback {
 			if result.ApplyID == "" {
 				h.postComment(repo, pr, installationID, templates.RenderRollbackMissingArguments())
@@ -321,6 +366,13 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 		}
 		if result.Action == action.RollbackConfirm {
 			h.postComment(repo, pr, installationID, templates.RenderRollbackMissingEnv())
+			h.writeJSON(w, http.StatusOK, map[string]string{"message": "missing environment flag"})
+			return
+		}
+		if result.Target != "" {
+			// A target is a member of one environment's rollout, so a
+			// narrowed command never fans out across environments.
+			h.postComment(repo, pr, installationID, templates.RenderTargetMissingEnv(result.Action, result.Target))
 			h.writeJSON(w, http.StatusOK, map[string]string{"message": "missing environment flag"})
 			return
 		}
@@ -374,18 +426,22 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 			h.writeJSON(w, http.StatusOK, map[string]string{"message": "usage error deferred to leader"})
 			return
 		}
-		h.postComment(repo, pr, installationID, templates.RenderRollbackMissingApplyID(h.deploymentTenant()))
+		h.acknowledgeCommand(repo, pr, installationID, deliveryID, result.CommentID)
+		h.postComment(repo, pr, installationID, templates.RenderRollbackMissingApplyID(h.cliName(), result.Environment, h.deploymentTenant()))
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "missing apply ID"})
 		return
 	}
 
-	// Handle invalid command (schemabot mentioned but command not recognized)
+	// Handle invalid command (schemabot mentioned but command not recognized).
+	// The reply is this deployment's answer to the comment, so it carries the
+	// acknowledgment like every other answer.
 	if gateReason == issueCommentGateCommandNotFound {
 		if result.Tenant == "" && h.service != nil && !h.service.Config().ShouldRespondToUnscoped() {
 			h.logger.Debug("skipping invalid command response (respond_to_unscoped is false)", "repo", repo, "pr", pr)
 			h.writeJSON(w, http.StatusOK, map[string]string{"message": "unscoped command skipped"})
 			return
 		}
+		h.acknowledgeCommand(repo, pr, installationID, deliveryID, result.CommentID)
 		h.postComment(repo, pr, installationID, templates.RenderInvalidCommand())
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "invalid command"})
 		return
@@ -399,6 +455,7 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 			h.writeJSON(w, http.StatusOK, map[string]string{"message": "usage error deferred to leader"})
 			return
 		}
+		h.acknowledgeCommand(repo, pr, installationID, deliveryID, result.CommentID)
 		h.postComment(repo, pr, installationID, templates.RenderUnsupportedAutoConfirm(result.Action))
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "unsupported flag"})
 		return
@@ -410,6 +467,7 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 			h.writeJSON(w, http.StatusOK, map[string]string{"message": "usage error deferred to leader"})
 			return
 		}
+		h.acknowledgeCommand(repo, pr, installationID, deliveryID, result.CommentID)
 		h.postCommandError(repo, pr, installationID, action.Rollback, result.Environment, requestedBy,
 			"`--defer-cutover` belongs on `schemabot rollback-confirm`, after reviewing the rollback plan.")
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "unsupported flag"})
@@ -423,7 +481,39 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 			h.writeJSON(w, http.StatusOK, map[string]string{"message": "usage error deferred to leader"})
 			return
 		}
+		h.acknowledgeCommand(repo, pr, installationID, deliveryID, result.CommentID)
 		h.postComment(repo, pr, installationID, templates.RenderUnsupportedDatabaseFlag(result.Action))
+		h.writeJSON(w, http.StatusOK, map[string]string{"message": "unsupported flag"})
+		return
+	}
+
+	if gateReason == issueCommentGateTarget {
+		if h.silentUsageErrorOnUnscopedFanOut(repo, result.Tenant) {
+			h.logger.Info("skipping unsupported target flag reply for unscoped fan-out; the leader posts it once",
+				"repo", repo, "pr", pr, "action", result.Action)
+			h.writeJSON(w, http.StatusOK, map[string]string{"message": "usage error deferred to leader"})
+			return
+		}
+		h.acknowledgeCommand(repo, pr, installationID, deliveryID, result.CommentID)
+		h.postComment(repo, pr, installationID, templates.RenderUnsupportedTargetFlag(result.Action))
+		h.writeJSON(w, http.StatusOK, map[string]string{"message": "unsupported flag"})
+		return
+	}
+
+	if gateReason == issueCommentGateOverride || gateReason == issueCommentGateOverrideReason {
+		if h.silentUsageErrorOnUnscopedFanOut(repo, result.Tenant) {
+			h.logger.Info("skipping override flag reply for unscoped fan-out; the leader posts it once",
+				"repo", repo, "pr", pr, "action", result.Action)
+			h.writeJSON(w, http.StatusOK, map[string]string{"message": "usage error deferred to leader"})
+			return
+		}
+		h.acknowledgeCommand(repo, pr, installationID, deliveryID, result.CommentID)
+		if gateReason == issueCommentGateOverride {
+			h.postComment(repo, pr, installationID, templates.RenderUnsupportedOverrideFlag(result.Action))
+		} else {
+			_, err := api.ValidateOverrideReason(result.Override)
+			h.postComment(repo, pr, installationID, templates.RenderInvalidOverrideReason(result.Action, err.Error()))
+		}
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "unsupported flag"})
 		return
 	}
@@ -459,7 +549,7 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 
 	switch result.Action {
 	case action.Plan:
-		h.handlePlanCommand(w, repo, pr, result.Environment, result.Database, result.Tenant, installationID, deliveryID, requestedBy, result.CommentID)
+		h.handlePlanCommand(w, repo, pr, result.Environment, result.Database, result.Target, result.Tenant, installationID, deliveryID, requestedBy, result.CommentID)
 	case action.Help:
 		h.postComment(repo, pr, installationID, templates.RenderHelpComment())
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "help posted"})
@@ -525,6 +615,11 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 			h.handleCutoverCommand(repo, pr, installationID, requestedBy, result)
 		})
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "cutover started"})
+	case action.Freeze:
+		h.goSafe(repo, pr, installationID, deliveryID, func() {
+			h.handleFreezeApproveCommand(repo, pr, installationID, requestedBy, result)
+		})
+		h.writeJSON(w, http.StatusOK, map[string]string{"message": "freeze approve started"})
 	case action.SkipRevert:
 		h.goSafe(repo, pr, installationID, deliveryID, func() {
 			h.handleSkipRevertCommand(repo, pr, installationID, requestedBy, result)
@@ -574,7 +669,9 @@ func (h *Handler) fansOutUnscopedCommand(repo string) bool {
 //     lives in exactly one deployment's storage — non-owners silently skip the
 //     lookup miss (see silentOnUnscopedFanOut) and only the owner acts;
 //   - rollback-confirm routes by the pinned pending rollback plan for the
-//     PR/environment, held only by the deployment that posted the plan.
+//     PR/environment, held only by the deployment that posted the plan;
+//   - freeze approve routes by the override request identifier, which lives
+//     in exactly one deployment's storage; the others skip the lookup miss.
 //
 // An action outside the set requires an explicit -t until a single-owner
 // discriminator is established for it.
@@ -583,7 +680,8 @@ func actionFansOutUnscoped(a string) bool {
 	case action.Plan, action.Apply, action.ApplyConfirm, action.Unlock,
 		action.Rollback, action.RollbackConfirm,
 		action.Stop, action.Cancel, action.Start, action.Release,
-		action.Cutover, action.SkipRevert, action.Revert:
+		action.Cutover, action.SkipRevert, action.Revert,
+		action.Freeze:
 		return true
 	default:
 		return false
@@ -594,8 +692,10 @@ func actionFansOutUnscoped(a string) bool {
 // participant should actually act on when fanning out, as opposed to an error
 // case it should stay silent on. Only fan-out actions qualify (see
 // actionFansOutUnscoped). A complete command (Found) fans out, and a plan
-// without -e fans out as a multi-env plan. A missing-env command other than
-// plan does NOT fan out: otherwise every participant on a shared repo would
+// without -e fans out as a multi-env plan. A control command without -e that
+// names an apply fans out so the participant storing that apply can answer
+// with its environment; the others defer to the leader. Any other missing-env
+// command does NOT fan out: otherwise every participant on a shared repo would
 // post its own duplicate "missing environment" comment. The leader (which
 // never hits the tenant gate) posts that error once.
 func unscopedCommandFansOut(result CommandResult) bool {
@@ -603,6 +703,11 @@ func unscopedCommandFansOut(result CommandResult) bool {
 		return false
 	}
 	if result.Found {
+		return true
+	}
+	if result.MissingEnv && controlCommandNamesApply(result) {
+		// The deployment storing the named apply answers the usage error with
+		// the apply's environment (answerMissingEnvForNamedApply).
 		return true
 	}
 	return result.MissingEnv && result.Action == action.Plan
@@ -614,26 +719,51 @@ func unscopedCommandFansOut(result CommandResult) bool {
 // failure would leave the record claiming they were shown something they never
 // saw.
 func (h *Handler) postCommentReportingError(repo string, pr int, installationID int64, body string) error {
+	_, err := h.postCommentReportingID(repo, pr, installationID, body)
+	return err
+}
+
+// postCommentReportingID is postCommentReportingError for a caller that may
+// edit the comment later, so it also returns the posted comment's ID.
+func (h *Handler) postCommentReportingID(repo string, pr int, installationID int64, body string) (int64, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
 	client, err := h.clientForRepo(repo, installationID)
 	if err != nil {
-		return fmt.Errorf("create GitHub client to comment on %s#%d: %w", repo, pr, err)
+		return 0, fmt.Errorf("create GitHub client to comment on %s#%d: %w", repo, pr, err)
 	}
 
-	if _, _, err := client.CreateIssueComment(ctx, repo, pr, h.renderPRComment(body)); err != nil {
-		return fmt.Errorf("post comment on %s#%d: %w", repo, pr, err)
+	commentID, _, err := client.CreateIssueComment(ctx, repo, pr, h.renderPRComment(repo, pr, "", body))
+	if err != nil {
+		return 0, fmt.Errorf("post comment on %s#%d: %w", repo, pr, err)
 	}
-	return nil
+	return commentID, nil
 }
 
-// postComment posts a comment on a PR, best effort.
+// postComment posts a comment on a PR, best effort. On a listen-only
+// repository the GitHub client refuses the write by design, so that refusal
+// is logged at Info rather than as a failure; the GitHub request metric also
+// counts it as suppressed.
 func (h *Handler) postComment(repo string, pr int, installationID int64, body string) {
-	if err := h.postCommentReportingError(repo, pr, installationID, body); err != nil {
+	h.postCommentBestEffortID(repo, pr, installationID, body)
+}
+
+// postCommentBestEffortID is postComment for a caller that may edit the comment
+// later. It returns the posted comment's ID, or zero when the post did not
+// land, which the caller treats as nothing to edit.
+func (h *Handler) postCommentBestEffortID(repo string, pr int, installationID int64, body string) int64 {
+	commentID, err := h.postCommentReportingID(repo, pr, installationID, body)
+	switch {
+	case err == nil:
+	case errors.Is(err, ghclient.ErrListenOnlyRepository):
+		h.logger.Info("comment not posted: repository is listen-only",
+			"repo", repo, "pr", pr, "installation_id", installationID)
+	default:
 		h.logger.Error("failed to post comment",
 			"repo", repo, "pr", pr, "installation_id", installationID, "error", err)
 	}
+	return commentID
 }
 
 // postAndTrackComment creates a PR comment and stores its ID in apply_comments.
@@ -651,7 +781,7 @@ func (h *Handler) postAndTrackComment(
 		return
 	}
 
-	commentID, _, err := client.CreateIssueComment(ctx, repo, pr, h.renderPRComment(body))
+	commentID, _, err := client.CreateIssueComment(ctx, repo, pr, h.renderPRComment(repo, pr, apply.Environment, body))
 	if err != nil {
 		h.logger.Error("failed to post tracked comment",
 			"repo", repo, "pr", pr, "commentState", commentState, "error", err)
@@ -738,8 +868,8 @@ func (h *Handler) postInitialProgressComment(ctx context.Context, repo string, p
 			append(apply.LogAttrs(), "error", err)...)
 		return
 	}
-	finalBody := formatProgressComment(apply, nil, nil, h.deploymentTenant())
-	if err := client.EditIssueComment(ctx, repo, comment.GitHubCommentID, h.renderPRComment(finalBody)); err != nil {
+	finalBody := formatProgressComment(apply, nil, nil, h.deploymentTenant(), 0)
+	if _, err := client.EditIssueComment(ctx, repo, comment.GitHubCommentID, h.renderPRComment(repo, pr, apply.Environment, finalBody)); err != nil {
 		h.logger.Error("failed to finalize progress comment for already-terminal apply",
 			append(apply.LogAttrs(), "github_comment_id", comment.GitHubCommentID, "error", err)...)
 		return
@@ -789,6 +919,11 @@ func (h *Handler) acknowledgeCommandEarlyIfOwned(ctx context.Context, client *gh
 		err       error
 	)
 	if databaseName != "" {
+		if h.unregisteredDatabaseError(repo, databaseName) != nil {
+			h.logger.Debug("early ownership probe: database is not configured on this deployment; nothing to acknowledge",
+				"repo", repo, "pr", pr, "database", databaseName)
+			return false
+		}
 		sbConfig, configDir, err = client.FindConfigByDatabaseName(ctx, repo, pr, databaseName)
 	} else {
 		sbConfig, configDir, err = client.FindConfigForPR(ctx, repo, pr)
@@ -839,8 +974,25 @@ func (h *Handler) acknowledgeCommand(repo string, pr int, installationID int64, 
 	})
 }
 
-func (h *Handler) renderPRComment(body string) string {
-	return appendSupportChannelFooter(body, h.supportChannel())
+// renderPRComment finishes a comment body for posting on repo's PR: an
+// oversized body is replaced with the notice that fits, then the support
+// footer is appended. environment is the one environment the comment is about,
+// which scopes the notice's CLI hint; empty when it names none or several.
+func (h *Handler) renderPRComment(repo string, pr int, environment, body string) string {
+	return appendSupportChannelFooter(fitPRComment(h.logger, repo, pr, environment, body, h.cliName()), h.supportChannel())
+}
+
+// fitPRComment returns body when GitHub will accept it and otherwise the
+// oversized-comment notice, logging the rendered size with the identifiers an
+// operator needs to find the comment that was replaced. cliName starts the
+// notice's CLI command hint and environment scopes it.
+func fitPRComment(logger interface{ Error(msg string, args ...any) }, repo string, pr int, environment, body, cliName string) string {
+	fitted, replaced := templates.FitGitHubComment(body, cliName, environment)
+	if replaced {
+		logger.Error("comment exceeds GitHub's size cap; posting the oversized-comment notice in its place",
+			"repo", repo, "pr", pr, "environment", environment, "rendered_bytes", len(body), "limit_bytes", templates.GitHubIssueCommentMaxChars)
+	}
+	return fitted
 }
 
 func (h *Handler) supportChannel() api.SupportChannelConfig {
@@ -849,6 +1001,12 @@ func (h *Handler) supportChannel() api.SupportChannelConfig {
 		return api.SupportChannelConfig{}
 	}
 	return cfg.SupportChannel
+}
+
+// cliName is the tool name the CLI command hints in this server's PR comments
+// start with: the configured cli_name, or the CLI's own default.
+func (h *Handler) cliName() string {
+	return h.config().HintCLIName()
 }
 
 func (h *Handler) agentHint() string {
@@ -933,8 +1091,8 @@ func (h *Handler) enqueueDurableIssueComment(ctx context.Context, body []byte, d
 // route — completes as a no-op rather than running unrouted work.
 func (h *Handler) processDurableIssueComment(ctx context.Context, event *storage.WebhookEvent) (retry bool, err error) {
 	var payload webhookPayload
-	if err := json.Unmarshal(event.Payload, &payload); err != nil {
-		return false, fmt.Errorf("decode durable issue_comment delivery %s: %w", event.DeliveryID, err)
+	if err := decodeDurablePayload(event, &payload); err != nil {
+		return false, err
 	}
 	if payload.Action != "created" || payload.Issue == nil || payload.Issue.PullRequest == nil ||
 		payload.Comment == nil || payload.Repository == nil {
@@ -945,9 +1103,18 @@ func (h *Handler) processDurableIssueComment(ctx context.Context, event *storage
 	}
 	payload.Repository.FullName = storage.CanonicalKey(payload.Repository.FullName)
 	if payload.Comment.User != nil && payload.Comment.User.Type == "Bot" {
-		h.logger.Info("durable issue_comment delivery ignored because the comment author is a bot",
-			"delivery_id", event.DeliveryID, "repo", event.Repository, "pr", event.PullRequest)
-		return false, nil
+		admitted, err := h.durableCommandAppAdmission(event, &payload)
+		if err != nil {
+			h.logger.Warn("durable issue_comment delivery from a command App will be retried because this deployment cannot yet rule out a self-comment",
+				"delivery_id", event.DeliveryID, "repo", event.Repository, "pr", event.PullRequest,
+				"author", payload.Comment.User.Login, "error", err)
+			return true, fmt.Errorf("durable issue_comment delivery %s: %w", event.DeliveryID, err)
+		}
+		if !admitted {
+			h.logger.Info("durable issue_comment delivery ignored because the comment author is a bot",
+				"delivery_id", event.DeliveryID, "repo", event.Repository, "pr", event.PullRequest)
+			return false, nil
+		}
 	}
 
 	installationID, err := durableInstallationID(event)
@@ -963,7 +1130,15 @@ func (h *Handler) processDurableIssueComment(ctx context.Context, event *storage
 	if h.service != nil && !h.service.Config().IsRepoAllowed(repo) {
 		h.logger.Warn("durable issue_comment delivery from unregistered repository",
 			"delivery_id", event.DeliveryID, "repo", repo, "pr", pr, "installation_id", installationID)
-		metrics.RecordUnregisteredRepositoryWebhook(ctx, h.metricAppForRepo(repo), "issue_comment", payload.Action, repo)
+		metrics.RecordUnregisteredRepositoryWebhook(ctx, h.metricAppForRepo(repo), "issue_comment", payload.Action)
+		return false, nil
+	}
+	// The request path refuses commands from a listen-only repository before
+	// enqueueing them; this catches a row enqueued before the repository
+	// became listen-only.
+	if h.isRepoListenOnly(repo) {
+		h.logger.Info("durable issue_comment delivery completed without dispatch because the repository is listen-only",
+			"delivery_id", event.DeliveryID, "repo", repo, "pr", pr, "installation_id", installationID)
 		return false, nil
 	}
 
@@ -974,6 +1149,7 @@ func (h *Handler) processDurableIssueComment(ctx context.Context, event *storage
 	parser := NewCommandParser()
 	result := parser.ParseCommand(payload.Comment.Body)
 	result.CommentID = payload.Comment.ID
+	result.RequestedAt = payload.Comment.CreatedAt
 	result.DeliveryID = event.DeliveryID
 	result.SuppressRetryComments = true
 	// The two drop paths below can swallow a command the user already saw

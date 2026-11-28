@@ -87,26 +87,39 @@ var Apply = struct {
 // State priority (highest to lowest):
 //  1. Any task FAILED → Apply FAILED
 //  2. Any task FAILED_RETRYABLE → Apply FAILED_RETRYABLE
-//  3. Any task STOPPED → Apply STOPPED
-//  4. Any task REVERTED → Apply REVERTED
-//  5. All tasks COMPLETED → Apply COMPLETED
-//  6. Any task RECOVERING → Apply RECOVERING
-//  7. Any task CUTTING_OVER, no task in an earlier active phase (PENDING,
-//     RUNNING, or a post-copy verification phase) → Apply CUTTING_OVER
-//  8. All non-completed tasks WAITING_FOR_CUTOVER → Apply WAITING_FOR_CUTOVER
-//  9. All non-completed tasks WAITING_FOR_DEPLOY → Apply WAITING_FOR_DEPLOY
-//  10. Any task REVERT_WINDOW → Apply REVERT_WINDOW
-//  11. Any task RUNNING → Apply RUNNING
-//  12. Any task in a post-copy phase or cutting over while any task is still
-//     PENDING → Apply RUNNING
-//  13. Any task CATCHING_UP → Apply CATCHING_UP
-//  14. Any task CHECKSUMMING → Apply CHECKSUMMING
-//  15. Any task POST_CHECKSUM → Apply POST_CHECKSUM
-//  16. Otherwise → Apply PENDING
+//  3. Any task CANCELLED → Apply CANCELLED
+//  4. Any task STOPPED → Apply STOPPED
+//  5. Any task PAUSED → Apply PAUSED
+//  6. Any task REVERTING → Apply REVERTING
+//  7. Any task REVERTED → Apply REVERTED
+//  8. All tasks COMPLETED → Apply COMPLETED
+//  9. Any task RECOVERING → Apply RECOVERING
+//  10. Any task CUTTING_OVER, no task in an earlier active phase (PENDING, a
+//     deploy setup phase, RESUMING, RUNNING, or a post-copy verification
+//     phase) → Apply CUTTING_OVER
+//  11. All non-completed tasks WAITING_FOR_CUTOVER → Apply WAITING_FOR_CUTOVER
+//  12. All non-completed tasks WAITING_FOR_DEPLOY → Apply WAITING_FOR_DEPLOY
+//  13. Any task REVERT_WINDOW → Apply REVERT_WINDOW
+//  14. Any task SKIPPING_REVERT → Apply SKIPPING_REVERT
+//  15. Any task RUNNING_DEGRADED → Apply RUNNING_DEGRADED
+//  16. Any task RUNNING → Apply RUNNING
+//  17. Any task RESUMING → Apply RESUMING
+//  18. Any task in a post-copy phase or cutting over while any task has not
+//     begun copying (PENDING or a deploy setup phase) → Apply RUNNING
+//  19. Any task CATCHING_UP → Apply CATCHING_UP
+//  20. Any task CHECKSUMMING → Apply CHECKSUMMING
+//  21. Any task POST_CHECKSUM → Apply POST_CHECKSUM
+//  22. Any task in a deploy setup phase → the least advanced such phase
+//  23. Otherwise → Apply PENDING
 //
-// The post-copy phases (13–15) surface the least-advanced active phase, and
+// Every Apply state derives to itself when it is the only input, so a state
+// added to Apply needs a place in this order before it can be derived.
+//
+// The post-copy phases (19–21) surface the least-advanced active phase, and
 // only once every table has started: while any table is still copying rows —
 // or still queued with its whole copy ahead of it — the apply is Running.
+// The deploy setup phases (22) stage the change before any rows move, so they
+// rank with a queued table: ahead of pending, behind any table already copying.
 // Once every table has at least begun and the active ones are draining or
 // verifying, the apply names that phase. The cutover gate (7) resolves
 // least-advanced-first the same way: a drive cuts tables over as each
@@ -143,6 +156,9 @@ func DeriveApplyState(taskStates []string) string {
 	if counts[Apply.Stopped] > 0 {
 		return Apply.Stopped
 	}
+	if counts[Apply.Paused] > 0 {
+		return Apply.Paused
+	}
 	if counts[Apply.Reverting] > 0 {
 		return Apply.Reverting
 	}
@@ -169,8 +185,17 @@ func DeriveApplyState(taskStates []string) string {
 	if counts[Apply.RevertWindow] > 0 {
 		return Apply.RevertWindow
 	}
+	if counts[Apply.SkippingRevert] > 0 {
+		return Apply.SkippingRevert
+	}
+	if counts[Apply.RunningDegraded] > 0 {
+		return Apply.RunningDegraded
+	}
 	if counts[Apply.Running] > 0 {
 		return Apply.Running
+	}
+	if counts[Apply.Resuming] > 0 {
+		return Apply.Resuming
 	}
 	if postCopyPhaseWithQueuedWork(counts) {
 		return Apply.Running
@@ -184,11 +209,38 @@ func DeriveApplyState(taskStates []string) string {
 	if counts[Apply.PostChecksum] > 0 {
 		return Apply.PostChecksum
 	}
+	for _, phase := range deploySetupPhases {
+		if counts[phase] > 0 {
+			return phase
+		}
+	}
 	return Apply.Pending
 }
 
+// deploySetupPhases lists the phases an engine stages a deploy through before
+// any rows move, least advanced first. A table in one of them has its whole
+// copy ahead of it, like a queued table.
+var deploySetupPhases = []string{
+	Apply.PreparingBranch,
+	Apply.ApplyingBranchChanges,
+	Apply.ValidatingBranch,
+	Apply.CreatingDeployRequest,
+	Apply.ValidatingDeployRequest,
+}
+
+// countNotYetCopying counts the tasks that have not begun copying rows: queued,
+// or still in a deploy setup phase.
+func countNotYetCopying(counts map[string]int) int {
+	n := counts[Apply.Pending]
+	for _, phase := range deploySetupPhases {
+		n += counts[phase]
+	}
+	return n
+}
+
 // cutoverIsLeastAdvancedActiveWork reports whether a task is cutting over
-// with no sibling in an earlier active phase — queued, copying, or verifying.
+// with no sibling in an earlier active phase — queued, staging its deploy,
+// resuming, copying, or verifying.
 // A cutover is the last step of a table's work, so surfacing it at the apply
 // level while earlier work is still active would overstate progress and force
 // the derived state to fall back once that cutover completes; it surfaces
@@ -197,8 +249,10 @@ func DeriveApplyState(taskStates []string) string {
 // working.
 func cutoverIsLeastAdvancedActiveWork(counts map[string]int) bool {
 	return counts[Apply.CuttingOver] > 0 &&
-		counts[Apply.Pending] == 0 &&
+		countNotYetCopying(counts) == 0 &&
 		counts[Apply.Running] == 0 &&
+		counts[Apply.RunningDegraded] == 0 &&
+		counts[Apply.Resuming] == 0 &&
 		counts[Apply.CatchingUp] == 0 &&
 		counts[Apply.Checksumming] == 0 &&
 		counts[Apply.PostChecksum] == 0
@@ -206,11 +260,11 @@ func cutoverIsLeastAdvancedActiveWork(counts map[string]int) bool {
 
 // postCopyPhaseWithQueuedWork reports whether a task is draining, verifying
 // (catching up, checksumming, or post-checksum), or cutting over while
-// another task has not started. Naming the phase at the apply level would
-// overstate progress — the queued tables still have their whole copy ahead —
-// so the apply stays Running until every table has begun.
+// another task has not begun copying. Naming the phase at the apply level
+// would overstate progress — the queued tables still have their whole copy
+// ahead — so the apply stays Running until every table has begun.
 func postCopyPhaseWithQueuedWork(counts map[string]int) bool {
-	if counts[Apply.Pending] == 0 {
+	if countNotYetCopying(counts) == 0 {
 		return false
 	}
 	return counts[Apply.CatchingUp] > 0 || counts[Apply.Checksumming] > 0 ||
@@ -238,11 +292,18 @@ func postCopyPhaseWithQueuedWork(counts map[string]int) bool {
 // rollout gating.
 //
 // Children must be supplied in deployment order (the same (created_at, id) order
-// the claim predicate uses), because a pause-held failure only holds the rollout
-// when there is later, not-yet-terminal work to hold.
+// the claim predicate uses), because a pause-held failure holds the rollout only
+// when there is not-yet-terminal work to hold: later work, or other work of its
+// own member wherever it sits.
 type RolloutChild struct {
 	// State is the child operation's derived apply state.
 	State string
+	// Member identifies the rollout member whose work this child is, or is
+	// empty for a child that is not work. A pause-held failure holds its own
+	// member's work that waits to start wherever that work sits in deployment
+	// order, because the claim holds a member's unstarted work once any of
+	// its work has failed.
+	Member string
 	// ContinueOnFailure is true when the operation's on_failure policy lets the
 	// rollout continue past this child's terminal failure ("continue", or a
 	// released "pause").
@@ -250,14 +311,26 @@ type RolloutChild struct {
 	// PauseOnFailure is true when the operation's on_failure policy is an
 	// unreleased "pause": a terminal failure holds the rollout for a human.
 	PauseOnFailure bool
+	// Orphaned is true for a finalizer that nothing will ever start: it has
+	// not started and work it finalizes has terminally failed. It holds no
+	// target, since no driver will write for it, and the claim gates treat it
+	// like the failure that orphaned it.
+	Orphaned bool
+	// NeverStarted is true for a child no driver has ever claimed: it is
+	// pending, or a stop moved it to stopped before it was claimed. A stopped
+	// child that never started has written nothing, and the claim holds it to
+	// the same start gate as a pending one, so the projection counts it as
+	// pending: it still holds its target, but it is not work already under way.
+	NeverStarted bool
 }
 
 // DeriveRolloutApplyState projects the parent apply's state over all of its
 // child operations, accounting for the on_failure rollout-continuation policy.
 //
 // It builds on DeriveApplyState: the base projection is computed the same way,
-// and any non-failed base is returned unchanged. The policy only modulates the
-// failed case. continue governs rollout *continuation*, never the apply's
+// and any base other than failed or cancelled is returned unchanged. A
+// cancelled base waits for the cancel to reach every sibling already under way
+// (see deriveCancelledRollout). The policy only modulates the failed case. continue governs rollout *continuation*, never the apply's
 // pass/fail verdict — so an apply that suffered a continuable failure still
 // settles to failed once every sibling is terminal; the policy only delays that
 // verdict so the remaining siblings get their turn instead of the first failure
@@ -268,8 +341,9 @@ type RolloutChild struct {
 //
 //   - halt or unrecognized (both flags false): the failure stands and the apply
 //     is failed (fail closed); this dominates every other outcome.
-//   - unreleased pause (PauseOnFailure) with later work that still holds its
-//     target: the apply is held paused so a human can release or stop it.
+//   - unreleased pause (PauseOnFailure) with later work, or other work of the
+//     failed child's own member, that still holds its target: the apply is
+//     held paused so a human can release or stop it.
 //   - continue, or a released pause (ContinueOnFailure): the failure neither
 //     forces a terminal verdict nor holds the rollout.
 //
@@ -283,6 +357,13 @@ type RolloutChild struct {
 //     failure once the continue/released rollout has settled);
 //   - else → running_degraded (siblings still holding their targets).
 //
+// Pending means none of the rollout's work has started. Once any child is past
+// pending, the parent is Running even while no child happens to be mid-copy,
+// so it never reads pending in the gap between one child finishing and the next
+// being claimed. A child's own projection keeps pending for its queued rows:
+// a target that finished one table and waits its turn on the next is waiting,
+// not running.
+//
 // An empty child set returns Pending, matching DeriveApplyState.
 func DeriveRolloutApplyState(children []RolloutChild) string {
 	if len(children) == 0 {
@@ -294,6 +375,15 @@ func DeriveRolloutApplyState(children []RolloutChild) string {
 		childStates[i] = c.State
 	}
 	base := DeriveApplyState(childStates)
+	if IsState(base, Apply.Cancelled) {
+		return deriveCancelledRollout(children)
+	}
+	if IsState(base, Apply.Stopped) {
+		return deriveStoppedRollout(children)
+	}
+	if IsState(base, Apply.Pending) && rolloutWorkHasStarted(children) {
+		return Apply.Running
+	}
 	if !IsState(base, Apply.Failed) {
 		return base
 	}
@@ -317,8 +407,8 @@ func DeriveRolloutApplyState(children []RolloutChild) string {
 		case c.ContinueOnFailure:
 			// continue, or a released pause: does not force a terminal verdict
 			// and does not hold the rollout.
-		case c.PauseOnFailure && hasLaterUnsettled(children, i):
-			// unreleased pause with later work still to run: hold for a human.
+		case c.PauseOnFailure && pauseHoldsWork(children, i):
+			// unreleased pause with work still to run: hold for a human.
 			pausedHold = true
 		case c.PauseOnFailure:
 			// unreleased pause with nothing later to hold: the rollout is
@@ -333,13 +423,17 @@ func DeriveRolloutApplyState(children []RolloutChild) string {
 		// The verdict is decided, but the apply is not over. A fail-closed
 		// policy only refuses new claims; it cancels nothing, so a sibling
 		// that a driver already started keeps writing to its target. Recording
-		// the terminal verdict over it would release the reservation on the
-		// parent's whole target set (OW-5) while one of those targets is
-		// mid-change, and would take stop and cancel away from the operator who
-		// still has live work to stop. Hold the apply until that work settles.
+		// the terminal verdict over it would take stop and cancel away from the
+		// operator who still has live work to stop. It would also release the
+		// reservation on the parent's target set (OW-5) over a sibling that
+		// storage does not count as in progress: one an operator stopped, or
+		// one awaiting a retry that no driver is working. Hold the apply until
+		// that work settles.
 		// A sibling still pending holds nothing: the same policy is what stops
-		// it from ever starting. A sibling an operator stopped still holds its
-		// target, because it can be started again.
+		// it from ever starting. Neither does one a stop caught before it was
+		// ever claimed, which start resumes only through the same gate. A
+		// sibling an operator stopped after it started still holds its target,
+		// because it can be started again.
 		if hasStartedUnsettledWork(children) {
 			return Apply.RunningDegraded
 		}
@@ -354,6 +448,66 @@ func DeriveRolloutApplyState(children []RolloutChild) string {
 	return Apply.RunningDegraded
 }
 
+// rolloutWorkHasStarted reports whether any child is past pending.
+func rolloutWorkHasStarted(children []RolloutChild) bool {
+	for _, c := range children {
+		if !IsState(normalizeApplyState(c.State), Apply.Pending) {
+			return true
+		}
+	}
+	return false
+}
+
+// deriveCancelledRollout projects a rollout in which at least one child was
+// cancelled. A cancel reaches a rollout one child at a time: a child no driver
+// has started settles on the spot, while one already copying settles only when
+// its own engine has stopped writing to its target. The rollout is cancelled
+// once every child that started has settled. Until then it reports the state of
+// the work still under way, so the pending cancel stays deliverable to that work
+// and the parent never reads cancelled over a target that is still changing.
+//
+// A cancel can follow a stop that has not landed everywhere, leaving a stopped
+// child beside one still copying. That work under way is read the way a
+// stopped rollout reads it, so the parent reports the copy rather than stopped,
+// and the stopped child stays outstanding until the cancel reaches it.
+func deriveCancelledRollout(children []RolloutChild) string {
+	var underWay []string
+	for _, c := range children {
+		if childHoldsItsTarget(c) && !childNotYetStarted(c) {
+			underWay = append(underWay, c.State)
+		}
+	}
+	if len(underWay) == 0 {
+		return Apply.Cancelled
+	}
+	derived := DeriveApplyState(underWay)
+	if IsState(derived, Apply.Stopped) {
+		return deriveStoppedRollout(children)
+	}
+	return derived
+}
+
+// deriveStoppedRollout projects a rollout in which at least one child is
+// stopped. Stop and start both reach a rollout one child at a time: a stop lands
+// on each started child only when its own engine has stopped writing, and a
+// start resumes the stopped children one claim at a time, the ones a stop caught
+// before they began only once the members ahead of them finish. The rollout is
+// stopped once no child is still working. Until then it reports the state of the
+// work under way, so it never reads stopped over a target that is still
+// changing, and a stop that has not landed everywhere stays deliverable.
+func deriveStoppedRollout(children []RolloutChild) string {
+	var underWay []string
+	for _, c := range children {
+		if childHoldsItsTarget(c) && !childNotYetStarted(c) && !IsState(c.State, Apply.Stopped) {
+			underWay = append(underWay, c.State)
+		}
+	}
+	if len(underWay) == 0 {
+		return Apply.Stopped
+	}
+	return DeriveApplyState(underWay)
+}
+
 // childHoldsItsTarget reports whether a child still holds the deployment it was
 // given: its verdict is not final, so a driver may still be writing to that
 // target or may claim it and start writing again.
@@ -364,7 +518,14 @@ func DeriveRolloutApplyState(children []RolloutChild) string {
 // its hold says, that it holds the database until it is started or cancelled.
 // A rollout that reads terminal here would release the reservation on its whole
 // target set (OW-5) over a deployment a stopped sibling still owns.
+//
+// An orphaned child holds nothing either: whatever its state says, no claim
+// will ever start it, so the rollout settles without it rather than waiting
+// on a row that never moves.
 func childHoldsItsTarget(c RolloutChild) bool {
+	if c.Orphaned {
+		return false
+	}
 	return !IsState(c.State, SettledApplyStates...)
 }
 
@@ -374,17 +535,25 @@ func childHoldsItsTarget(c RolloutChild) bool {
 // This is the line a fail-closed rollout turns on, because the two kinds of
 // sibling differ in whether the policy reaches them. A pending sibling is
 // exactly what the ordered-claim gate holds back, so it will not start while
-// the failure stands and it has touched nothing. A sibling already running,
-// draining, parked at a cutover barrier, awaiting a retry, or stopped by an
-// operator was claimed before the failure, and refusing new claims does not
+// the failure stands and it has touched nothing. So is a sibling a stop moved
+// to stopped before any driver claimed it (NeverStarted): start resumes it
+// only through the same gate. A sibling already running, draining, parked at
+// a cutover barrier, awaiting a retry, or stopped by an operator after it
+// started was claimed before the failure, and refusing new claims does not
 // reach back to release it.
 func hasStartedUnsettledWork(children []RolloutChild) bool {
 	for _, c := range children {
-		if childHoldsItsTarget(c) && !IsState(c.State, Apply.Pending) {
+		if childHoldsItsTarget(c) && !childNotYetStarted(c) {
 			return true
 		}
 	}
 	return false
+}
+
+// childNotYetStarted reports whether no driver has begun c's work: it is
+// pending, or it was stopped before it was ever claimed.
+func childNotYetStarted(c RolloutChild) bool {
+	return IsState(c.State, Apply.Pending) || c.NeverStarted
 }
 
 // RolloutHeldByResumableChild reports whether a non-terminal projection is held
@@ -414,66 +583,53 @@ func RolloutHeldByResumableChild(derived string, children []RolloutChild) bool {
 	return held
 }
 
-// hasLaterUnsettled reports whether any child after failedIndex (in deployment
-// order) still holds its target. A pause-held failure only holds the rollout
-// when there is such later work for the operator to release, start or stop.
-func hasLaterUnsettled(children []RolloutChild, failedIndex int) bool {
-	for later := failedIndex + 1; later < len(children); later++ {
-		if childHoldsItsTarget(children[later]) {
+// pauseHoldsWork reports whether the pause-held failure at failedIndex holds
+// any work for the operator to release, start or stop: a child after it (in
+// deployment order) that still holds its target, or another child of its own
+// member that the failure keeps from starting. A member's work starts in
+// parallel rather than in order, so its unstarted work can sit before the
+// failure in deployment order and still be held by it.
+func pauseHoldsWork(children []RolloutChild, failedIndex int) bool {
+	failed := children[failedIndex]
+	for i, c := range children {
+		if i == failedIndex || !childHoldsItsTarget(c) {
+			continue
+		}
+		if i > failedIndex {
+			return true
+		}
+		if heldBySameMemberFailure(failed, c) {
 			return true
 		}
 	}
 	return false
 }
 
-// normalizeApplyState converts a task state string to its canonical lowercase form.
+// heldBySameMemberFailure reports whether the claim's same-member failure gate
+// holds c back behind failed: c is work of the same member that waits on a
+// claim to start, either pending or stopped (start resumes a stopped row only
+// through the same gate). A sibling a driver is already running is past the
+// gate, so a release would have nothing of it to admit.
+func heldBySameMemberFailure(failed, c RolloutChild) bool {
+	if failed.Member == "" || c.Member != failed.Member {
+		return false
+	}
+	return IsState(c.State, Apply.Pending, Apply.Stopped)
+}
+
+// normalizeApplyState converts a task or apply state string in any format to
+// its canonical lowercase Apply state. Every state in the Apply registry maps
+// to itself, "complete" (the Vitess spelling) maps to completed, and anything
+// the registry does not know maps to pending.
 func normalizeApplyState(raw string) string {
-	switch strings.ToUpper(raw) {
-	case "PENDING":
-		return Apply.Pending
-	case "RUNNING":
-		return Apply.Running
-	case "CATCHING_UP":
-		return Apply.CatchingUp
-	case "CHECKSUMMING":
-		return Apply.Checksumming
-	case "POST_CHECKSUM":
-		return Apply.PostChecksum
-	case "RUNNING_DEGRADED":
-		return Apply.RunningDegraded
-	case "PAUSED":
-		return Apply.Paused
-	case "WAITING_FOR_DEPLOY":
-		return Apply.WaitingForDeploy
-	case "WAITING_FOR_CUTOVER":
-		return Apply.WaitingForCutover
-	case "RECOVERING", "RECOVERING_CUTOVER":
-		return Apply.Recovering
-	case "CUTTING_OVER":
-		return Apply.CuttingOver
-	case "REVERT_WINDOW":
-		return Apply.RevertWindow
-	case "REVERTING":
-		return Apply.Reverting
-	case "COMPLETED", "COMPLETE":
+	s := NormalizeState(raw)
+	if s == "complete" {
 		return Apply.Completed
-	case "FAILED":
-		return Apply.Failed
-	case "FAILED_RETRYABLE":
-		return Apply.FailedRetryable
-	case "STOPPED":
-		return Apply.Stopped
-	case "CANCELLED":
-		return Apply.Cancelled
-	case "REVERTED":
-		return Apply.Reverted
-	case "VALIDATING_BRANCH":
-		return Apply.ValidatingBranch
-	case "VALIDATING_DEPLOY_REQUEST":
-		return Apply.ValidatingDeployRequest
-	default:
+	}
+	if _, ok := LookupApply(s); !ok {
 		return Apply.Pending
 	}
+	return s
 }
 
 // IsState checks if the given state matches any of the expected states.
@@ -518,6 +674,36 @@ var SettledApplyStates = []string{
 	Apply.Failed,
 	Apply.Cancelled,
 	Apply.Reverted,
+}
+
+// CountsAsActiveApply reports whether an apply in applyState is counted on the
+// active-apply gauge. An apply is counted from acceptance until it settles,
+// stopped included, because a stopped apply still holds its database until an
+// operator starts or cancels it, however long that takes. The gauge therefore
+// counts applies parked on an operator as well as applies a driver is running.
+//
+// A retryable pause also holds its database but is not counted: it is released
+// when the apply pauses and counted again by the drive that retries it. That
+// keeps it balanced on the paths that leave a pause without a drive, since a
+// cancel and the retry budget running out both settle it without moving the
+// gauge.
+func CountsAsActiveApply(applyState string) bool {
+	return !IsState(applyState, SettledApplyStates...) && !IsState(applyState, Apply.FailedRetryable)
+}
+
+// IsManifestGatedVerdict reports whether a derived apply state asserts a
+// whole-generation outcome: completed claims every declared operation applied,
+// and reverted claims every declared operation was unwound. Neither claim is
+// honest while operations a generation manifest declares have not attached, so
+// the manifest hold gates both. Failure verdicts are not gated: a failed
+// generation must not wait for siblings that may never dispatch.
+//
+// The operator's projection holds a deployment-keyed apply open on it, and
+// storage admits a new generation past a held one only when the verdict over
+// what attached is one this gates, so the two agree on which applies are held.
+func IsManifestGatedVerdict(derived string) bool {
+	return IsState(derived, Apply.Completed) ||
+		IsState(derived, Apply.Reverted)
 }
 
 // IsRunningApplyState reports whether an apply is in a running-family state:

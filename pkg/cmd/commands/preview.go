@@ -18,9 +18,13 @@ type PreviewCmd struct {
 
 // Run executes the preview command.
 func (cmd *PreviewCmd) Run(g *Globals) error {
-	// Use fixed timestamps so TEMPLATES.md doesn't change on every regeneration.
-	webhooktemplates.TimestampFunc = func() string { return "2026-01-01 00:00:00 UTC" }
-	webhooktemplates.NowFunc = func() time.Time { return time.Date(2026, 3, 15, 14, 30, 0, 0, time.UTC) }
+	// Pin the render clock so TEMPLATES.md doesn't change on every regeneration.
+	// The rendered timestamps and the clock that durations are measured
+	// against read the same instant, so a preview never shows a comment
+	// updated before the apply it describes started.
+	previewNow := time.Date(2026, 3, 15, 14, 30, 0, 0, time.UTC)
+	webhooktemplates.TimestampFunc = func() string { return previewNow.Format("2006-01-02 15:04:05 UTC") }
+	webhooktemplates.NowFunc = func() time.Time { return previewNow }
 	templates.SetPreviewMode()
 
 	if cmd.Type == "" {
@@ -76,6 +80,14 @@ func (cmd *PreviewCmd) Run(g *Globals) error {
 		templates.PreviewCLIOutput(previewType)
 	// Comment template types
 	case templates.PreviewCommentPlan, templates.PreviewCommentPlanBlocked,
+		templates.PreviewCommentPlanBlockedPostgres,
+		templates.PreviewCommentPlanIgnoredNamespaces, templates.PreviewCommentPlanExemptTables,
+		templates.PreviewCommentPlanRollbackBlockers,
+		templates.PreviewCommentPlanUnmanagedSchema,
+		templates.PreviewCommentPlanIgnoreTables,
+		templates.PreviewCommentPlanDropTables,
+		templates.PreviewCommentPlanDropTablesUnmatched,
+		templates.PreviewCommentPlanWhoCanApply,
 		templates.PreviewCommentPlanDirect,
 		templates.PreviewCommentPlanCopyDiscarded, templates.PreviewCommentPlanCopyDiscardedApplying,
 		templates.PreviewCommentPlanCopyDiscardedPaused,
@@ -83,6 +95,8 @@ func (cmd *PreviewCmd) Run(g *Globals) error {
 		templates.PreviewCommentPlanCopyAdopted, templates.PreviewCommentPlanCopyRunning,
 		templates.PreviewCommentApplyBlockedRejected,
 		templates.PreviewCommentPlanTenant,
+		templates.PreviewCommentPlanColumnOnlyAlter, templates.PreviewCommentPlanManyTables,
+		templates.PreviewCommentPlanCollationChanges,
 		templates.PreviewCommentPlanEmpty,
 		templates.PreviewCommentNoManagedSchema,
 		templates.PreviewCommentReconcileInProgress,
@@ -91,12 +105,13 @@ func (cmd *PreviewCmd) Run(g *Globals) error {
 		templates.PreviewCommentMultiEnvLint,
 		templates.PreviewCommentVitessPlan, templates.PreviewCommentVitessApplyPlan,
 		templates.PreviewCommentMySQLMultiSchema,
-		templates.PreviewCommentHelp, templates.PreviewCommentSupportChannel,
+		templates.PreviewCommentHelp, templates.PreviewCommentSupportChannel, templates.PreviewCommentOversized,
 		templates.PreviewCommentErrors, templates.PreviewCommentUnsafeBlocked,
 		templates.PreviewCommentDropColumnBlocked, templates.PreviewCommentDropIndexBlocked,
 		templates.PreviewCommentLintErrorsBlocked,
 		templates.PreviewCommentApplyPlan, templates.PreviewCommentApplyPlanOptions,
-		templates.PreviewCommentApplyPlanUnsafe,
+		templates.PreviewCommentApplyPlanUnsafe, templates.PreviewCommentApplyPlanChangeGateRefused,
+		templates.PreviewCommentApplyPlanRefusalUnposted,
 		templates.PreviewCommentApplyProgress, templates.PreviewCommentApplyCompleted,
 		templates.PreviewCommentApplyEstimateExceeded,
 		templates.PreviewCommentApplyFailed,
@@ -104,21 +119,24 @@ func (cmd *PreviewCmd) Run(g *Globals) error {
 		templates.PreviewCommentApplyRetrying,
 		templates.PreviewCommentApplyRemoteRetryablePause,
 		templates.PreviewCommentApplyStopped,
-		templates.PreviewCommentApplyWaitingCutover, templates.PreviewCommentApplyCuttingOver,
+		templates.PreviewCommentApplyWaitingCutover, templates.PreviewCommentApplyWaitingCutoverAutomatic,
+		templates.PreviewCommentApplyWaitingCutoverLanded, templates.PreviewCommentApplyCuttingOver,
 		templates.PreviewCommentMultiDeployInProgress, templates.PreviewCommentMultiDeployFailed,
 		templates.PreviewCommentMultiDeployCompleted, templates.PreviewCommentMultiDeployAll,
 		templates.PreviewCLIMultiDeployInProgress, templates.PreviewCLIMultiDeployFailed,
 		templates.PreviewCLIMultiDeployHalted,
 		templates.PreviewCLIMultiDeployCompleted, templates.PreviewCLIMultiDeployAll,
 		templates.PreviewCommentShardedAll, templates.PreviewAggregateCheckSummary,
-		templates.PreviewAggregateCheckFileCapBlocked, templates.PreviewAggregateCheckStopped,
+		templates.PreviewAggregateCheckFileCapBlocked, templates.PreviewAggregateCheckQuotaReserved,
+		templates.PreviewAggregateCheckStopped, templates.PreviewAggregateCheckPlanBlocked,
+		templates.PreviewAggregateCheckRollout,
 		templates.PreviewCommentSingleProgress, templates.PreviewCommentSingleComplete,
 		templates.PreviewCommentSingleFailed, templates.PreviewCommentSingleStopped,
 		templates.PreviewCommentSummaryCompleted, templates.PreviewCommentSummaryFailed,
 		templates.PreviewCommentSummaryStopped,
 		templates.PreviewCommentSummaryCompletedLarge, templates.PreviewCommentSummaryVitessVSchema,
 		templates.PreviewCommentSummaryVitessVSchemaOnly,
-		templates.PreviewCommentSummaryFailedLarge,
+		templates.PreviewCommentSummaryFailedLarge, templates.PreviewCommentSummaryFailedEngineLogs,
 		templates.PreviewCommentSummaryMultiNSFailed, templates.PreviewCommentSummaryMultiNSCompleted,
 		templates.PreviewCommentAll:
 		templates.PreviewCLIOutput(previewType)
@@ -266,11 +284,12 @@ Interactive TUI:
 Comment Templates (GitHub PR comments):
   comment_plan                  Plan comment with DDL changes + lint violations
   comment_plan_blocked          Plan with a statement the engine refuses (blocked verdict)
+  comment_plan_blocked_postgres PostgreSQL plan with a refused statement carrying two causes
   comment_plan_direct           Locked plan with a statement routed to direct execution
   comment_apply_blocked_rejected Apply rejected: plan contains engine-blocked statements
   comment_plan_tenant           Tenant-targeted plan comment
   comment_plan_empty            Plan comment with no changes
-  comment_no_managed_schema     No managed schema changes in current PR
+  comment_no_managed_schema     No schema files changed in current PR
   comment_reconcile_in_progress Empty diff with an in-progress apply
   comment_reconcile_completed   Empty diff with a completed apply
   comment_plan_copy_discarded   Plan whose apply would throw away an unfinished copy
@@ -303,6 +322,7 @@ Comment Templates (GitHub PR comments):
   comment_apply_stopped         Multi-table: stopped (partial progress)
   comment_apply_waiting_cutover Waiting for cutover (deferred, operator triggers)
   comment_apply_waiting_cutover_automatic Waiting for cutover (non-deferred, drive triggers)
+  comment_apply_waiting_cutover_landed Waiting for cutover after one table has completed
   comment_apply_cutting_over    Cutting over
   cli_multi_deploy_in_progress  CLI multi-deployment apply in progress
   cli_multi_deploy_failed       CLI multi-deployment apply with one failed deployment

@@ -2,12 +2,18 @@ package storage
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/schema"
+	"github.com/block/schemabot/pkg/state"
 )
 
 // MaxRecoveryAttempts is the operator retry budget for failed_retryable
@@ -15,6 +21,12 @@ import (
 // is terminalized as failed. The original apply attempt is separate. Surfaced
 // in operator-facing progress (the PR comment's retry counter) and enforced by
 // the storage claim/expiry paths.
+//
+// The budget is per operation. Each operation of an apply counts its own
+// redispatches, and the apply's attempt records the highest of them, so the
+// apply is terminalized once any one operation has spent its budget. One
+// interruption that reaches every operation at once costs each of them one
+// attempt, rather than costing the apply one attempt per operation.
 const MaxRecoveryAttempts = 10
 
 // ApplyTargetLockWait is how long a claim blocks waiting for another instance
@@ -38,26 +50,39 @@ const ApplyTargetLockWait = 10 * time.Second
 // a terminal state are left for reconciliation/monitoring to surface.
 const MaxWebhookEventAttempts = 5
 
-// Cutover policies control how a multi-deployment rollout sequences the copy
-// and cutover phases of its deployments. The value is resolved from the
+// MaxWebhookEventPurgeBatch is the most rows one DeleteTerminalOlderThan call
+// may delete. The delete binds one placeholder per row, so a ceiling well under
+// the MySQL and PostgreSQL placeholder limits keeps one configured value from
+// building a statement the server refuses, and it bounds how long one delete
+// holds row locks on a table that stores whole payloads.
+const MaxWebhookEventPurgeBatch = 10000
+
+// Cutover policies control how a multi-member rollout sequences the copy and
+// cutover phases of its members: the deployments of a deployments map, or the
+// targets of a targets list, each ordered the same way. The value is resolved from the
 // environment config at apply-create time and persisted on each apply_operations
 // row so the policy in force when the apply was created travels with it.
 const (
-	// CutoverPolicyRolling is the default: a later deployment does not start
-	// until every earlier sibling in deployment_order has completed, keeping the
-	// rollout fully serial.
+	// CutoverPolicyRolling keeps the rollout fully serial: a later deployment
+	// does not start until every earlier sibling in deployment_order has
+	// completed. It is the default for an environment with any member outside
+	// a targets list, and the fallback for an operation inserted without a
+	// policy.
 	CutoverPolicyRolling = "rolling"
 
 	// CutoverPolicyBarrier lets later deployments run their copy phase once
-	// earlier siblings reach the cutover barrier, while cutover stays ordered.
+	// earlier siblings reach the cutover barrier. Deployments then cut over
+	// strictly in order, each once every earlier deployment has completed.
+	// Within one deployment each target cuts over as soon as its own copy is
+	// parked; an earlier target holds a later one's cutover only while it has
+	// failed, is retrying, or was stopped, cancelled or reverted.
 	CutoverPolicyBarrier = "barrier"
 
-	// CutoverPolicyParallel drops copy-phase ordering entirely: every deployment
-	// copies concurrently from the start, with no earlier-sibling gate on copy
-	// start. Only the cutover phase stays deployment-ordered, exactly like
-	// barrier. This collapses copy wall-clock toward "longest copy" for rollouts
-	// whose hours-long copy dominates, while preserving the ordered, one-at-a-time
-	// cutover swaps.
+	// CutoverPolicyParallel drops copy-phase ordering: deployments copy
+	// concurrently, bounded by the driver cap and on_failure admission, and
+	// cut over exactly like barrier. This collapses wall-clock toward "longest
+	// copy" for rollouts whose hours-long copy dominates. It is the default for
+	// an environment whose every member comes from a targets list.
 	CutoverPolicyParallel = "parallel"
 )
 
@@ -94,6 +119,9 @@ const (
 	// paused state; the merge gate stays fail-closed on the failed deployment.
 	OnFailurePause = "pause"
 )
+
+// RollbackPendingPlanPrefix tags a lock pin created for rollback confirmation.
+const RollbackPendingPlanPrefix = "rollback:"
 
 // Lock represents a database-level deployment lock.
 // Locks prevent concurrent schema changes to the same database across
@@ -132,33 +160,100 @@ type Lock struct {
 
 	// DisclosedCopyDiscard records that the comment this pending confirmation
 	// was posted with told the operator applying would throw away an unfinished
-	// row copy on the target. It is a consent record, and its question is
-	// exactly "were they shown a discard at all?" — not which copy, or how
-	// many. An apply that finds a larger discard set than the one disclosed
-	// therefore still proceeds; narrowing that to the copies actually named
-	// needs the disclosed set persisted, not a flag.
-	//
-	// It travels with PendingPlanID and is written by the same statement, so the
-	// flag always describes the plan the confirm command loads. It is
-	// deliberately not the copy itself: a copy disposition is a reading of the
-	// target that is always re-read at apply time, and only this answer to "did
-	// they know?" has to be durable.
-	//
-	// The lock carries no environment dimension, so the flag alone does not say
-	// which environment the operator was shown. Readers pair it with the pinned
-	// plan's environment before treating it as consent for the apply at hand.
+	// row copy on the target the apply's own plan was planned against. It is
+	// kept for builds that read only the flag, which check it against that
+	// target's copies alone, so it is true exactly when DisclosedCopies includes
+	// one there (DisclosesPrimaryCopy): a disclosure of another target's copy
+	// never reads as consent to discard this one's. Consent is checked against
+	// DisclosedCopies.
 	//
 	// False for locks acquired outside the PR apply path (rollback, CLI) and for
-	// rows written before this column existed, which is the safe default — an
-	// unrecorded disclosure is treated as no disclosure, so the apply asks again
-	// rather than assuming consent.
+	// rows written before this column existed, which is the safe default.
 	DisclosedCopyDiscard bool
+
+	// DisclosedCopies are the unfinished copies the comment this pending
+	// confirmation was posted with told the operator applying throws away, each
+	// named by its target. It is a consent record: an apply proceeds over a
+	// discard only when every copy it would discard is one of these, so a copy
+	// that comes to be discarded after the operator was asked, on any target,
+	// stops the apply and asks again.
+	//
+	// It travels with PendingPlanID and is written by the same statement, so it
+	// always describes the plan the confirm command loads. It names the copies
+	// rather than recording their disposition: a disposition is a reading of the
+	// target that is always re-read at apply time, and only the answer to "were
+	// they shown this copy?" has to be durable.
+	//
+	// The lock carries no environment dimension, so readers pair it with the
+	// pinned plan's environment before treating it as consent for the apply at
+	// hand.
+	//
+	// Empty for locks acquired outside the PR apply path and for rows written by
+	// a build that recorded only DisclosedCopyDiscard. An unrecorded disclosure
+	// is treated as no disclosure, so the apply asks again rather than assuming
+	// consent.
+	DisclosedCopies []DisclosedCopy
+
+	// Acquirer records the verified caller that created this lock row, for
+	// deciding whose operator grant the lock falls under. Owner cannot answer
+	// that: it is a caller-supplied match token, readable by anyone who can
+	// list locks.
+	//
+	// Nil when nobody verified was behind the acquire: locks taken server-side
+	// (a PR's apply), locks acquired on a deployment with no scoped operator
+	// grants configured, and rows written before this was recorded. Readers
+	// must treat nil as "shares a grant with nobody", never as "shares a grant
+	// with everybody".
+	//
+	// Only the insert that creates the row writes it. A same-owner re-acquire
+	// leaves it untouched, so for a given lock ID the recorded acquirer never
+	// changes.
+	Acquirer *LockAcquirer
 
 	// CreatedAt is when the lock was acquired.
 	CreatedAt time.Time
 
 	// UpdatedAt is when the lock was last updated.
 	UpdatedAt time.Time
+}
+
+// DisclosedCopy names one unfinished copy a confirmation comment disclosed as
+// discarded. Target is the member ID of the rollout member the copy is on, and
+// is empty for a copy on the target the apply's own plan was planned against.
+// It is the member ID rather than the name the comment shows, because that name
+// is qualified against the whole rollout and changes when a target is added.
+// Tables are sorted, so two readings of the same copy compare equal.
+type DisclosedCopy struct {
+	Target    string   `json:"target,omitempty"`
+	Namespace string   `json:"namespace,omitempty"`
+	Tables    []string `json:"tables,omitempty"`
+	Statement string   `json:"statement,omitempty"`
+}
+
+// Equal reports whether c and o name the same copy.
+func (c DisclosedCopy) Equal(o DisclosedCopy) bool {
+	return c.Target == o.Target && c.Namespace == o.Namespace && c.Statement == o.Statement && slices.Equal(c.Tables, o.Tables)
+}
+
+// DisclosesPrimaryCopy reports whether copies include one on the target the
+// apply's own plan was planned against. It is what DisclosedCopyDiscard is
+// written from, since a build that reads only the flag reads it as consent to
+// discard that target's copies and no other's.
+func DisclosesPrimaryCopy(copies []DisclosedCopy) bool {
+	return slices.ContainsFunc(copies, func(c DisclosedCopy) bool { return c.Target == "" })
+}
+
+// LockAcquirer is the verified caller behind a lock acquire.
+type LockAcquirer struct {
+	// Subject is the caller's verified identity from the auth layer, never
+	// a client-supplied string.
+	Subject string
+
+	// OperatorGroups are the configured operator groups of the locked database
+	// the caller was a member of when they acquired the lock, by their
+	// configured names, sorted. Empty when the caller held none of them (for
+	// example a deployment admin acting through a write group alone).
+	OperatorGroups []string
 }
 
 // Check terminology:
@@ -195,7 +290,7 @@ const (
 	// safe: an existing drift block is preserved, never silently cleared.
 	PlanDriftNotEvaluated PlanDriftState = iota
 	// PlanDriftClean means the rollup ran and every deployment matched the
-	// reviewed plan, so a stale drift block may be cleared.
+	// primary plan, so a stale drift block may be cleared.
 	PlanDriftClean
 	// PlanDriftBlocked means the rollup ran and a deployment diverged or could
 	// not be confirmed, so the write records the drift block.
@@ -208,6 +303,20 @@ const (
 // truth: UpsertPlanResult preserves a row carrying this reason on a
 // not-evaluated write instead of clearing it.
 const ReviewTimeDeploymentDriftBlockingReason = "review_time_deployment_drift"
+
+// NamespacePlacementRefusedBlockingReason is the stable Check.BlockingReason
+// value for an environment whose plan was refused because its targets entries
+// and the schema files disagree on where a namespace lives. It is written with
+// the review-time write intent (PlanDriftBlocked) and preserved on a
+// not-evaluated write exactly like a drift block, since only a plan that
+// re-evaluates placement can lift it.
+const NamespacePlacementRefusedBlockingReason = "namespace_placement_refused"
+
+// SchemaRemovedAfterApplyStartedBlockingReason is the stable
+// Check.BlockingReason value for a row whose schema change left the PR after
+// an apply started. CompleteForApply keeps a row carrying this reason blocked,
+// so an apply finishing after stale cleanup recorded it cannot write it away.
+const SchemaRemovedAfterApplyStartedBlockingReason = "schema_removed_after_apply_started"
 
 type Check struct {
 	// ID is the unique identifier (BIGINT AUTO_INCREMENT).
@@ -264,6 +373,31 @@ type Check struct {
 	// aggregate rows and for rows recorded before this field existed.
 	ChangeSummary string
 
+	// RolloutTargets and RolloutTargetsWithWork count the targets of a rollout
+	// of several and how many of them the change summary's work is on, so the
+	// aggregate title can say how far the change has rolled out. They are
+	// written with ChangeSummary and kept with it: a write that keeps the stored
+	// summary keeps the stored counts too. Zero when the summary describes no
+	// rollout of several targets.
+	RolloutTargets         int
+	RolloutTargetsWithWork int
+
+	// PlanRefused records that the plan behind the change summary completed
+	// and named a change the engine refuses to run, with no plan errors and no
+	// durable block. It is written with ChangeSummary and kept with it, like
+	// the rollout counts. False for rows recorded before this field existed,
+	// which read as a failed plan rather than a refused one.
+	PlanRefused bool
+
+	// AggregateRender is what an aggregate row's Check Run text was rendered
+	// from, so the text can be rendered again with newer rollout counts
+	// without re-reading the PR. The encoding belongs to the caller. Upsert
+	// writes it, so an Upsert that leaves it empty clears it. GetAggregateRender
+	// returns it, and ListRemovableOnPRClose loads it so close cleanup can tell
+	// a render-only rewrite from an untouched row; other reads do not load it.
+	// Empty on per-database rows.
+	AggregateRender []byte `json:"-"`
+
 	// CreatedAt is when the check was created.
 	CreatedAt time.Time
 
@@ -277,6 +411,300 @@ const (
 	CheckStatusSuccess = "success"
 	CheckStatusFailure = "failure"
 )
+
+// Freeze kinds say how a freeze was set.
+const (
+	// FreezeKindOnDemand is a freeze that starts when it is set, for any
+	// reason, such as an incident. It may have no end time, in which case it
+	// lasts until someone lifts it.
+	FreezeKindOnDemand = "on_demand"
+
+	// FreezeKindPlanned is a freeze with a known window, such as a code
+	// freeze on a calendar. It ends on its own at its end time.
+	FreezeKindPlanned = "planned"
+)
+
+// Freeze running policies say what happens to applies admitted before a
+// freeze started. A freeze always refuses new applies; the policy decides
+// whether admitted ones finish or stop.
+const (
+	// FreezeRunningContinue lets admitted applies run to the end, every
+	// operation and the cutover included. It suits a calendar freeze.
+	FreezeRunningContinue = "continue"
+
+	// FreezeRunningStop stops admitted applies, and keeps an admitted apply
+	// from starting an operation it has not started. It suits an incident.
+	FreezeRunningStop = "stop"
+)
+
+// FreezeSourceManual is the source of a freeze set by a person or a direct
+// API caller. Other sources are synced from an external system, and each
+// source owns its own freezes.
+const FreezeSourceManual = "manual"
+
+// EnvironmentFreeze is one freeze of an environment, or of part of it.
+// While a freeze is in effect, SchemaBot refuses new changes in its scope
+// unless a second person approved an override. The row stays after the freeze ends or is
+// lifted, as the audit trail.
+type EnvironmentFreeze struct {
+	ID         int64  // internal; Identifier is the handle users and logs see
+	Identifier string // "freeze-..."
+
+	// Environment is the frozen environment. Deployments and Databases
+	// narrow the freeze; an empty list covers everything at that level.
+	Environment string
+	Deployments []string
+	Databases   []string
+
+	Kind    string // FreezeKindOnDemand or FreezeKindPlanned
+	Running string // FreezeRunningContinue or FreezeRunningStop
+
+	// StartsAt is when the freeze takes effect. EndsAt is when it ends on
+	// its own; nil means it lasts until someone lifts it.
+	StartsAt time.Time
+	EndsAt   *time.Time
+
+	Reason    string
+	CreatedBy string // the verified caller who set the freeze
+
+	// Source is FreezeSourceManual or the external system the freeze was
+	// synced from; ExternalID identifies it there and is empty for manual.
+	Source     string
+	ExternalID string
+
+	// LiftedBy, LiftReason and LiftedAt are set when the freeze is lifted
+	// early; LiftReason is optional.
+	LiftedBy   string
+	LiftReason string
+	LiftedAt   *time.Time
+
+	CreatedAt time.Time
+}
+
+// InEffectAt reports whether the freeze blocks changes at t: it has started,
+// it has not reached its end time, and nobody has lifted it.
+func (f *EnvironmentFreeze) InEffectAt(t time.Time) bool {
+	if f == nil || f.LiftedAt != nil {
+		return false
+	}
+	if t.Before(f.StartsAt) {
+		return false
+	}
+	return f.EndsAt == nil || t.Before(*f.EndsAt)
+}
+
+// Covers reports whether a change to database in deployment falls inside the
+// freeze's scope. Deployment and database are compared in canonical form.
+func (f *EnvironmentFreeze) Covers(deployment, database string) bool {
+	if f == nil {
+		return false
+	}
+	return scopeIncludes(f.Deployments, deployment) && scopeIncludes(f.Databases, database)
+}
+
+// scopeIncludes reports whether value is in scope, where an empty scope
+// includes everything.
+func scopeIncludes(scope []string, value string) bool {
+	if len(scope) == 0 {
+		return true
+	}
+	value = CanonicalKey(value)
+	for _, entry := range scope {
+		if CanonicalKey(entry) == value {
+			return true
+		}
+	}
+	return false
+}
+
+// hasBlankEntry reports whether scope names an empty entry. An empty scope
+// list covers everything, so a blank entry must be refused rather than
+// dropped: dropping it would widen the freeze to the whole level.
+func hasBlankEntry(scope []string) bool {
+	for _, entry := range scope {
+		if strings.TrimSpace(entry) == "" {
+			return true
+		}
+	}
+	return false
+}
+
+// Validate reports the first problem that makes the freeze unfit to store.
+func (f *EnvironmentFreeze) Validate() error {
+	switch {
+	case f == nil:
+		return errors.New("freeze is required")
+	case strings.TrimSpace(f.Identifier) == "":
+		return errors.New("freeze identifier is required")
+	case strings.TrimSpace(f.Environment) == "":
+		return errors.New("freeze environment is required")
+	case f.Kind != FreezeKindOnDemand && f.Kind != FreezeKindPlanned:
+		return fmt.Errorf("freeze kind %q is not %q or %q", f.Kind, FreezeKindOnDemand, FreezeKindPlanned)
+	case f.Running != FreezeRunningContinue && f.Running != FreezeRunningStop:
+		return fmt.Errorf("freeze running policy %q is not %q or %q", f.Running, FreezeRunningContinue, FreezeRunningStop)
+	case f.StartsAt.IsZero():
+		return errors.New("freeze start time is required")
+	case f.EndsAt != nil && !f.EndsAt.After(f.StartsAt):
+		return errors.New("freeze end time must be after its start time")
+	case f.Kind == FreezeKindPlanned && f.EndsAt == nil:
+		return errors.New("a planned freeze needs an end time")
+	case hasBlankEntry(f.Deployments):
+		return errors.New("freeze deployments must not contain an empty name")
+	case hasBlankEntry(f.Databases):
+		return errors.New("freeze databases must not contain an empty name")
+	case strings.TrimSpace(f.Reason) == "":
+		return errors.New("freeze reason is required")
+	case strings.TrimSpace(f.CreatedBy) == "":
+		return errors.New("freeze creator is required")
+	case strings.TrimSpace(f.Source) == "":
+		return errors.New("freeze source is required")
+	case f.Source == FreezeSourceManual && f.ExternalID != "":
+		return errors.New("a manual freeze has no external id")
+	case f.Source != FreezeSourceManual && f.ExternalID == "":
+		return fmt.Errorf("a freeze from source %q needs an external id", f.Source)
+	}
+	return nil
+}
+
+// Freeze override actions: the change an override request lets through.
+const (
+	// FreezeOverrideActionApply creates an apply from a plan.
+	FreezeOverrideActionApply = "apply"
+	// FreezeOverrideActionCutover records a deferred cutover for an apply.
+	FreezeOverrideActionCutover = "cutover"
+	// FreezeOverrideActionStart records a start for a stopped or waiting
+	// apply.
+	FreezeOverrideActionStart = "start"
+)
+
+// FreezeOverrideReasonMax caps an override reason so it fits on a pull
+// request.
+const FreezeOverrideReasonMax = 500
+
+// FreezeOverrideMaxLifetime caps how long after its creation, by the
+// database clock, an override request may expire. The request is the only
+// record that an override exists, so storage refuses one meant to outlive
+// any incident, whatever its caller.
+const FreezeOverrideMaxLifetime = 24 * time.Hour
+
+// FreezeOverrideRequest asks to let one change through the freezes that hold
+// it. Under the approval override policy nobody overrides alone: a second
+// person approves the request. Under the reason policy, the default, the
+// request is stored approved by its requester, on their reason, and admits
+// only the command that gave it. Either way the change goes
+// ahead only while every blocker it meets is one the request names.
+type FreezeOverrideRequest struct {
+	ID          int64
+	Identifier  string
+	Environment string
+	// Action is the change the request lets through; TargetID is the schema
+	// an apply asks for, or the apply a cutover or start would act on.
+	Action   string
+	TargetID string
+	Database string
+	// Repository and PullRequest name the pull request the change came
+	// from, when it came from one. A request from a pull request must name
+	// its repository and author; a request with no pull request has neither.
+	Repository  string
+	PullRequest int
+	// PRAuthor is that pull request's author, who may not approve.
+	PRAuthor string
+	// Blockers are the blockers the request covers, each "gate id".
+	Blockers    []string
+	Reason      string
+	RequestedBy string
+	ApprovedBy  string
+	ApprovedAt  *time.Time
+	// ExpiresAt is when the request stops counting, approved or not.
+	ExpiresAt time.Time
+	CreatedAt time.Time
+}
+
+// Validate reports the first problem that makes the request unfit to store.
+func (r *FreezeOverrideRequest) Validate() error {
+	switch {
+	case r == nil:
+		return errors.New("freeze override request is required")
+	case strings.TrimSpace(r.Identifier) == "":
+		return errors.New("freeze override request identifier is required")
+	case strings.TrimSpace(r.Environment) == "":
+		return errors.New("freeze override request environment is required")
+	case r.Action != FreezeOverrideActionApply && r.Action != FreezeOverrideActionCutover && r.Action != FreezeOverrideActionStart:
+		return fmt.Errorf("freeze override action %q is not %q, %q or %q", r.Action,
+			FreezeOverrideActionApply, FreezeOverrideActionCutover, FreezeOverrideActionStart)
+	case strings.TrimSpace(r.TargetID) == "":
+		return errors.New("freeze override request target is required")
+	case strings.TrimSpace(r.Database) == "":
+		return errors.New("freeze override request database is required")
+	case r.PullRequest < 0:
+		return fmt.Errorf("freeze override pull request %d is not a PR number", r.PullRequest)
+	case r.PullRequest > 0 && strings.TrimSpace(r.Repository) == "":
+		return errors.New("freeze override request from a pull request needs its repository")
+	case r.PullRequest > 0 && strings.TrimSpace(r.PRAuthor) == "":
+		// Without the author, Approve could not refuse them.
+		return errors.New("freeze override request from a pull request needs its author")
+	case len(r.Blockers) == 0:
+		return errors.New("a freeze override request covers at least one blocker")
+	case hasBlankEntry(r.Blockers):
+		return errors.New("freeze override blockers must not contain an empty entry")
+	case strings.TrimSpace(r.Reason) == "":
+		return errors.New("freeze override reason is required")
+	case len([]rune(strings.TrimSpace(r.Reason))) > FreezeOverrideReasonMax:
+		return fmt.Errorf("freeze override reason is longer than %d characters", FreezeOverrideReasonMax)
+	case strings.TrimSpace(r.RequestedBy) == "":
+		return errors.New("freeze override requester is required")
+	case r.ExpiresAt.IsZero():
+		return errors.New("freeze override request expiry is required")
+	}
+	return nil
+}
+
+// Covers reports whether the request names every one of blockers. An empty
+// blockers is covered: a change with no blockers is not held.
+func (r *FreezeOverrideRequest) Covers(blockers []string) bool {
+	for _, blocker := range blockers {
+		if !slices.Contains(r.Blockers, blocker) {
+			return false
+		}
+	}
+	return true
+}
+
+// GitHubIdentityPrefix marks an identity from a pull request command. SchemaBot
+// cannot map a GitHub login to a forward-auth subject, so the two never compare
+// equal by name; the prefix keeps each in its own domain.
+const GitHubIdentityPrefix = "github:"
+
+// GitHubIdentity returns the identity of a GitHub login in the pull request
+// domain.
+func GitHubIdentity(login string) string { return GitHubIdentityPrefix + login }
+
+// IsGitHubIdentity reports whether who is in the pull request domain. The
+// prefix matches in any case, as people do (IsPersonOf), so "GitHub:dave" is
+// in the domain too.
+func IsGitHubIdentity(who string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(who)), GitHubIdentityPrefix)
+}
+
+// FromPullRequest reports whether the request was asked for on a pull request,
+// so only a pull request approves it. Either marker puts it there.
+func (r *FreezeOverrideRequest) FromPullRequest() bool {
+	return r.PullRequest > 0 || IsGitHubIdentity(r.RequestedBy)
+}
+
+// IsPersonOf reports whether who is the request's requester or its pull
+// request's author, compared case-insensitively.
+func (r *FreezeOverrideRequest) IsPersonOf(who string) bool {
+	who = CanonicalKey(strings.TrimSpace(who))
+	return who == CanonicalKey(r.RequestedBy) || (r.PRAuthor != "" && who == CanonicalKey(r.PRAuthor))
+}
+
+// OnReason reports whether the request was admitted on its requester's own
+// reason, under the reason override policy, rather than approved by someone
+// else. Approve refuses the requester, so only CreateOnReason stores one.
+func (r *FreezeOverrideRequest) OnReason() bool {
+	return r.ApprovedAt != nil && CanonicalKey(r.ApprovedBy) == CanonicalKey(r.RequestedBy)
+}
 
 // Setting represents an admin-level SchemaBot setting.
 // Examples: feature flags, default options, maintenance mode.
@@ -297,6 +725,63 @@ type Setting struct {
 	UpdatedAt time.Time
 }
 
+// WebhookReconcileScanCursorSettingKeyPrefix namespaces the settings rows in
+// which the webhook reconciler persists each repository's scan cursor. The
+// reconciler owns and derives those rows; they are component state that
+// shares the settings table, not configuration an operator chooses.
+const WebhookReconcileScanCursorSettingKeyPrefix = "webhook_reconcile_scan_cursor:"
+
+// MaxSettingKeyBytes is the longest settings key storage keeps whole. It is
+// the width of the setting_key column (varchar(255)) in pkg/schema/mysql and
+// pkg/schema/postgres. A key that passes IsPrintableASCIISettingKey takes one
+// byte per character, so the byte count and the column's character count agree.
+const MaxSettingKeyBytes = 255
+
+// MaxSettingValueBytes is the largest settings value storage keeps whole. It
+// is the size of a MySQL TEXT column, which holds 65,535 bytes and is what
+// setting_value is in pkg/schema/mysql. The PostgreSQL column is unbounded
+// text, but the limit is the same on every dialect so a value accepted on one
+// is accepted on the other.
+const MaxSettingValueBytes = 65535
+
+// IsComponentStateSettingKey reports whether key names a row a component
+// keeps for its own state rather than an operator setting. The settings
+// listing leaves such rows out so it shows only what an operator can act on;
+// fetching one by key still works, for inspection. Component-state keys carry
+// a repository name, so they contain a slash and travel percent-encoded on
+// the settings path.
+//
+// The prefix matches in any letter case. Storage decides which row a key
+// names with its own text comparison, and a dialect whose comparison ignores
+// letter case stores "WEBHOOK_RECONCILE_SCAN_CURSOR:octo/payments" in the
+// reconciler's row. A dialect that compares keys exactly would keep that
+// spelling in a row of its own, and it is refused there as well: the rule is
+// the same on every dialect, set by the one that compares most loosely. A
+// comparison that ignores case can ignore accents,
+// character width and invisible characters too, which this check cannot see:
+// a caller deciding whether to write a key checks IsPrintableASCIISettingKey
+// first, and among such keys letter case is the only difference left.
+func IsComponentStateSettingKey(key string) bool {
+	return strings.HasPrefix(strings.ToLower(key), WebhookReconcileScanCursorSettingKeyPrefix)
+}
+
+// IsPrintableASCIISettingKey reports whether key is made only of printable
+// ASCII characters, space included. Two such keys name the same settings row
+// on every storage dialect only when they are equal or differ in letter case
+// alone, so a check written in Go agrees with storage about which row a write
+// lands on. That rests on storage keeping a trailing space significant, which
+// the settings table's text comparison does on both dialects. Outside
+// printable ASCII it stops being true: an accented or full-width letter, or
+// an invisible character, can make a key name another key's row.
+func IsPrintableASCIISettingKey(key string) bool {
+	for i := range len(key) {
+		if key[i] < ' ' || key[i] > '~' {
+			return false
+		}
+	}
+	return true
+}
+
 // DatabaseType constants.
 const (
 	DatabaseTypeVitess   = "vitess"
@@ -313,11 +798,22 @@ const (
 	EnginePostgres    = "postgres"
 )
 
+// Engines lists every engine constant above, for checks that must hold on
+// every engine. TestEnginesListsEveryEngineConstant keeps it complete.
+var Engines = []string{EngineSpirit, EnginePlanetScale, EngineStrata, EnginePostgres}
+
 // ApplyOperationKind constants classify operation rows by scheduling role.
 const (
 	ApplyOperationKindWork           = "work"
 	ApplyOperationKindGroupFinalizer = "group_finalizer"
 )
+
+// OperationKeyDelimiter separates the components of an operation key. A
+// component containing it would make the key ambiguous to split, so producers
+// refuse the delimiter inside a component rather than escaping it. It is the
+// rollout projection's delimiter, which reads a finalizer's scope back out of
+// the key (see state.FinalizerFinalizesWork).
+const OperationKeyDelimiter = state.OperationKeyDelimiter
 
 // ShardOperationKey builds the operation key for one shard's work on one table
 // ("<namespace>/<shard>/<table>"). It is the canonical key for shard-scoped
@@ -326,7 +822,107 @@ const (
 // plane's operation row, and the task loaders match shard-tagged task rows
 // against it to distinguish drive tasks from reflected per-shard progress rows.
 func ShardOperationKey(namespace, shard, table string) string {
-	return namespace + "/" + shard + "/" + table
+	return namespace + OperationKeyDelimiter + shard + OperationKeyDelimiter + table
+}
+
+// TargetOperationKey builds the operation key for one target's work when a
+// single apply addresses several targets. The target leads the key because it
+// is the coarsest scope: an apply's members are its targets, and any narrower
+// division of one target's work hangs off it.
+//
+// scopedKey is the narrower key within that target, or empty for work that
+// covers the whole target. Passing a ShardOperationKey composes the two, so a
+// sharded target yields one key per (target, namespace, shard, table):
+//
+//	TargetOperationKey("orders-002", "")                                 -> "orders-002"
+//	TargetOperationKey("orders-002", ShardOperationKey("main", "-80", "t")) -> "orders-002/main/-80/t"
+func TargetOperationKey(target, scopedKey string) string {
+	if scopedKey == "" {
+		return target
+	}
+	return target + OperationKeyDelimiter + scopedKey
+}
+
+// RolloutStepOperationKey is the key within a target for its work on one table
+// step of a rollout run table by table ("step-2"). Behind TargetOperationKey it
+// names one target's rows of one step ("orders-002/step-2"). It carries the
+// step's number rather than its tables, so the key stays one component however
+// many statements the step runs and no reader mistakes it for a shard key.
+func RolloutStepOperationKey(step int) string {
+	return fmt.Sprintf("step-%d", step)
+}
+
+// KeyedByTarget reports whether the operation is whole-target work keyed by
+// its target alone (TargetOperationKey(target, "")), the key each target of a
+// deployment addressing several attaches its own work under. Within one apply,
+// a deployment's work operations are either all keyed this way or none are:
+// the same target's work under a second key shape would run its DDL twice. A
+// group_finalizer is never reported as keyed this way, because its key alone
+// cannot say whether it leads with a target; ApplyOptions.OperationKeysLeadWithTarget
+// records that for the apply.
+func (op *ApplyOperation) KeyedByTarget() bool {
+	if op == nil || op.Target == "" || op.OperationKind == ApplyOperationKindGroupFinalizer {
+		return false
+	}
+	return op.OperationKey == TargetOperationKey(op.Target, "")
+}
+
+// TasksByOperation buckets tasks by their owning apply_operation, keeping
+// each operation's tasks in the order given. Tasks with no apply_operation_id
+// (legacy rows predating the per-deployment back-fill) are not attributable
+// to an operation and are omitted; in a genuine multi-deployment apply every
+// task carries the id.
+func TasksByOperation(tasks []*Task) map[int64][]*Task {
+	byOp := make(map[int64][]*Task)
+	for _, t := range tasks {
+		if t.ApplyOperationID == nil {
+			continue
+		}
+		byOp[*t.ApplyOperationID] = append(byOp[*t.ApplyOperationID], t)
+	}
+	return byOp
+}
+
+// FailureMessage is why the operation failed, as every surface reads it: its
+// own error message, or, when the row carries none, the first error among
+// tasks, the operation's own tasks in order. A remote failure records its
+// error on the operation's tasks, and the row may never be stamped with it,
+// so without the fallback a failed shard would show no reason on one surface
+// while another named it.
+func (op *ApplyOperation) FailureMessage(tasks []*Task) string {
+	if op.ErrorMessage != "" {
+		return op.ErrorMessage
+	}
+	for _, t := range tasks {
+		if t.ErrorMessage != "" {
+			return t.ErrorMessage
+		}
+	}
+	return ""
+}
+
+// PlanIDForOperation resolves which plan an operation executes: its own when it
+// has one, and its parent apply's otherwise. Members of one apply share the
+// apply's plan when they are planned together, and carry their own plan when
+// each was planned against its own live schema.
+//
+// An operation with no plan on either row is not executable — a dispatch would
+// have no DDL to run — so that case is an error rather than a zero return the
+// caller might mistake for a valid plan.
+func PlanIDForOperation(apply *Apply, op *ApplyOperation) (int64, error) {
+	if op == nil {
+		return 0, fmt.Errorf("resolve plan for operation: no operation")
+	}
+	if op.PlanID != 0 {
+		return op.PlanID, nil
+	}
+	if apply == nil {
+		return 0, fmt.Errorf("resolve plan for operation on deployment %q (operation key %q): operation has no plan and its apply was not loaded", op.Deployment, op.OperationKey)
+	}
+	if apply.PlanID == 0 {
+		return 0, fmt.Errorf("resolve plan for operation on deployment %q (operation key %q): neither the operation nor apply %s names a plan", op.Deployment, op.OperationKey, apply.ApplyIdentifier)
+	}
+	return apply.PlanID, nil
 }
 
 // EngineForType returns the engine name for a database type.
@@ -373,6 +969,92 @@ type TableChange struct {
 	// ModeReason records the engine's reason for any non-empty ExecutionMode
 	// verdict.
 	ModeReason string `json:"mode_reason,omitempty"`
+
+	// EstimatedRows is the planner's approximate row count for the table,
+	// summed across shards for sharded targets. Display only — estimates come
+	// from engine statistics and may be stale. Nil when no estimate was
+	// available at plan time.
+	EstimatedRows *int64 `json:"estimated_rows,omitempty"`
+
+	// ShardCount is the number of shards this table change spans. Zero when
+	// the target is not sharded or the shard topology is unknown.
+	ShardCount int `json:"shard_count,omitempty"`
+
+	// LargestShardRows is the approximate row count of the largest single
+	// shard. Nil when the target is not sharded or no estimate was available.
+	LargestShardRows *int64 `json:"largest_shard_rows,omitempty"`
+
+	// EstimatedBytes is the planner's approximate on-disk footprint for the
+	// table (data plus indexes), summed across shards for sharded targets.
+	// Display only, like EstimatedRows. Nil when no estimate was available.
+	EstimatedBytes *int64 `json:"estimated_bytes,omitempty"`
+
+	// CollationChanges lists the existing columns whose collation this change
+	// moves, with how each move changes the way values compare. Empty when
+	// the change re-collates no column, or the engine does not report it.
+	CollationChanges []CollationChange `json:"collation_changes,omitempty"`
+
+	// Metadata is what the engine recorded about this change at plan time
+	// and needs back at apply time (engine.TableChange.Metadata). It is
+	// stored with the reviewed plan so the apply runs against what was
+	// reviewed rather than against a fresh read of the target.
+	Metadata map[string]string `json:"metadata,omitempty"`
+}
+
+// CollationChange is one existing column a planned change moves onto another
+// collation.
+type CollationChange struct {
+	Column string `json:"column"`
+	// From is the collation the column compares under now; To is the one it
+	// compares under once the change applies, empty when the change leaves it
+	// to a server default the plan cannot read.
+	From string `json:"from"`
+	To   string `json:"to,omitempty"`
+	// Case and TrailingSpaces say how the comparison of values differing only
+	// in letter case, and only in trailing spaces, moves: "unchanged",
+	// "becomes_sensitive", "becomes_insensitive", or "unknown" when either
+	// collation's properties are not known. "unknown" is a possible change.
+	Case           string `json:"case"`
+	TrailingSpaces string `json:"trailing_spaces"`
+	// CanMergeValues reports whether values that compare unequal now can
+	// compare equal after the move, whether or not Case and TrailingSpaces
+	// name the reason. It is false only for a move onto a binary collation of
+	// the same charset that does not start ignoring trailing spaces.
+	CanMergeValues bool `json:"can_merge_values"`
+	// UniqueIndexes names the primary key and unique indexes that cover the
+	// column when CanMergeValues, since those are the indexes that reject
+	// values once they compare equal.
+	UniqueIndexes []string `json:"unique_indexes,omitempty"`
+}
+
+// TaskEstimatedBytes returns the byte estimate a task created from this change
+// carries. The plan's estimate covers every shard of the table, so a task that
+// spans the whole table carries it, and a task scoped to one shard carries
+// none rather than a figure that would read as that shard's size.
+func (tc TableChange) TaskEstimatedBytes(shard string) *int64 {
+	if shard != "" || tc.EstimatedBytes == nil {
+		return nil
+	}
+	bytes := *tc.EstimatedBytes
+	return &bytes
+}
+
+// TaskEstimatedRows returns the row estimate a task created from this change
+// carries, under the same whole-table rule as TaskEstimatedBytes: a task
+// scoped to one shard carries none rather than the whole table's count. Only
+// a change that works through the table's rows carries one: an ALTER copies
+// them, and a separate CREATE INDEX statement, which is how PostgreSQL adds an
+// index, reads them all to build it. A task for any other change carries none:
+// the plan sizes a table it drops, but that is not work the task will do.
+func (tc TableChange) TaskEstimatedRows(shard string) *int64 {
+	if shard != "" || tc.EstimatedRows == nil {
+		return nil
+	}
+	if !strings.EqualFold(tc.Operation, "alter") && !strings.EqualFold(tc.Operation, "create_index") {
+		return nil
+	}
+	rows := *tc.EstimatedRows
+	return &rows
 }
 
 // RequiresUnsafeOptIn reports whether applying this change requires explicit
@@ -388,6 +1070,12 @@ func (tc TableChange) RequiresUnsafeOptIn() bool {
 // it is guaranteed to fail.
 func (tc TableChange) EngineBlocked() bool {
 	return strings.EqualFold(tc.ExecutionMode, "blocked")
+}
+
+// DirectExecution reports whether the planner routed this change to direct
+// execution: native DDL on the target instead of the schema change engine.
+func (tc TableChange) DirectExecution() bool {
+	return strings.EqualFold(tc.ExecutionMode, "direct")
 }
 
 // UnsafeOptInReason returns the planner-provided unsafe reason, or a generic
@@ -408,6 +1096,13 @@ func (tc TableChange) UnsafeOptInReason() string {
 // question the same way.
 const VSchemaArtifactName = "vschema.json"
 
+// RollbackBlocker is a live table that kept a plan from saving its
+// namespace's current schema, and why.
+type RollbackBlocker struct {
+	Table  string `json:"table"`
+	Reason string `json:"reason"`
+}
+
 // NamespacePlanData contains plan data for a single namespace. OriginalFiles is
 // captured once for the namespace and applies to every table/artifact change in
 // Tables and Artifacts.
@@ -418,10 +1113,58 @@ type NamespacePlanData struct {
 	OriginalFilesCaptured bool              `json:"original_files_captured,omitempty"`
 	Artifacts             map[string]string `json:"artifacts,omitempty"`
 
+	// RollbackBlockers names the live tables that kept the plan from saving
+	// the namespace's current schema, each with why. It is set exactly when
+	// OriginalFilesCaptured is false for a namespace the engine could have
+	// saved, so a stored plan says why its apply cannot be rolled back, as
+	// the response to the plan request did.
+	RollbackBlockers []RollbackBlocker `json:"rollback_blockers,omitempty"`
+
 	// Metadata is the subset of the engine's plan change-metadata that
 	// apply-time consumers read (see VSchemaPlanMetadata): the safety-gate
 	// keys and the rendered VSchema diff apply-time display shows.
 	Metadata map[string]string `json:"metadata,omitempty"`
+
+	// IgnoreTables is the ignore_tables config the plan was reviewed under: the
+	// entries the planner was asked to withhold, not the subset that matched a
+	// live table here. A re-plan of a stored plan — a rollback, a resume, a
+	// member's drift check — must be asked to withhold the same entries, or a
+	// table this plan never captured comes back as a DROP TABLE proposal, the
+	// inverse of the exclusion the repository asked for.
+	//
+	// The whole list is kept rather than the matched subset because the plan
+	// travels to targets this one never read. An entry that matches nothing on
+	// the deployment that planned still names a table a member holds, and a
+	// member re-planning under the narrower subset would propose dropping it
+	// and then fail its own drift check against a plan that can never match.
+	//
+	// It is the plan's record and not the repository's live config, so editing
+	// schemabot.yaml between plan and apply cannot move an apply-time verdict.
+	//
+	// The exclusions are the plan's, not the namespace's: ignore_tables applies
+	// to every namespace a plan covers, and plan_data is namespace-keyed with
+	// no plan-level slot, so every stored namespace carries the same list and
+	// Plan.IgnoreTables reads their union. A re-plan that rebuilds only some
+	// of the plan's namespaces therefore still withholds all of them.
+	IgnoreTables []string `json:"ignore_tables,omitempty"`
+
+	// DropTables is the drop_tables config the plan was reviewed under: every
+	// entry the planner was asked to drop, not the subset that named a live
+	// table here. A re-plan of a stored plan must be asked to drop the same
+	// entries, or it no longer proposes the reviewed DROP TABLE statements and
+	// disagrees with the plan it is checking. Like IgnoreTables, it is the
+	// plan's record rather than the live config, the whole list is kept for
+	// the members this plan travels to, and every stored namespace carries
+	// the same list; Plan.DropTables reads their union.
+	DropTables []string `json:"drop_tables,omitempty"`
+
+	// Finalize records that the engine asked for this namespace's group
+	// finalizer to run once every shard's DDL has landed, independent of a
+	// VSchema change (engine.MetadataNeedsFinalizer). It is a typed field
+	// rather than a Metadata key because Metadata is the VSchema safety gate's
+	// record: a namespace carrying Metadata without a VSchema document is one
+	// the gate treats as divergent and fails closed on.
+	Finalize bool `json:"finalize,omitempty"`
 }
 
 // ChangesVSchema reports whether this namespace carries a VSchema change.
@@ -430,6 +1173,47 @@ func (n *NamespacePlanData) ChangesVSchema() bool {
 		return false
 	}
 	return n.Artifacts[VSchemaArtifactName] != ""
+}
+
+// FinalizesWithoutVSchemaChange reports whether the engine finalizes this
+// namespace with no VSchema change for plan and apply surfaces to show: its
+// finalizer runs, but there is nothing of its own to review.
+func (n *NamespacePlanData) FinalizesWithoutVSchemaChange() bool {
+	return n != nil && n.Finalize && !n.ShowsVSchemaChange()
+}
+
+// ShowsVSchemaChange reports whether plan and apply surfaces show this
+// namespace's VSchema change as one. It is the stored-plan counterpart of
+// apitypes.SchemaChangeResponse.ShowsVSchemaChange: a change the engine
+// generated entirely from the plan's DDL, with no diff to review, no recorded
+// deletion or mutation, and a finalize to write it, is left to the DDL and
+// that finalize.
+func (n *NamespacePlanData) ShowsVSchemaChange() bool {
+	if !n.ChangesVSchema() {
+		return false
+	}
+	return !n.vschemaChangeGeneratedFromDDL()
+}
+
+// vschemaChangeGeneratedFromDDL reports whether the stored plan marks this
+// namespace's VSchema change generated from the DDL, with no diff and no
+// deletion or mutation record, and finalizes the namespace.
+func (n *NamespacePlanData) vschemaChangeGeneratedFromDDL() bool {
+	meta := n.Metadata
+	generatedOnly := meta[PlanMetadataVSchemaGeneratedOnly] == "true"
+	noDiff := meta[PlanMetadataVSchemaDiff] == ""
+	noUnsafeRecord := meta[PlanMetadataVSchemaDeletions] == "" && meta[PlanMetadataVSchemaMutations] == ""
+	return generatedOnly && noDiff && noUnsafeRecord && n.Finalize
+}
+
+// NeedsFinalizer reports whether an apply of this namespace ends with a group
+// finalizer: its VSchema changes, which only the finalizer applies, or the
+// engine asked for one.
+func (n *NamespacePlanData) NeedsFinalizer() bool {
+	if n == nil {
+		return false
+	}
+	return n.ChangesVSchema() || n.Finalize
 }
 
 // ShardPlan records per-shard membership and drift captured at plan time for a
@@ -507,8 +1291,122 @@ type Plan struct {
 	// invariant cannot be evaluated) rather than fail closed.
 	HeadSHA string
 
+	// PrimaryPlanIdentifier names the primary plan this one was produced
+	// alongside, for a rollout member planned against its own live schema. It is
+	// the durable link between a member's plan and the review round the operator
+	// approved: an apply created from the primary plan selects its members'
+	// plans by this identifier, so a plan from a later re-plan of the same commit
+	// is a different round and is never substituted for the one approved.
+	//
+	// Empty on the primary plan itself, and on every plan of an environment
+	// whose members all run the primary plan.
+	PrimaryPlanIdentifier string
+
+	// DirectExecution is the direct execution policy this plan's execution
+	// verdicts were computed under. An apply created from the plan runs under
+	// it rather than under a policy resolved again at admission, so the
+	// verdict the operator reviewed and the policy the statement runs under
+	// are the same one even when the configuration changes in between — which
+	// it routinely has by the time a rollback reverses a change.
+	//
+	// A plan judged under no grant records a disabled policy rather than
+	// nothing, so nil distinguishes exactly one case: a plan created before
+	// this column existed, whose policy is resolved from configuration at
+	// admission the way it always was.
+	DirectExecution *DirectExecutionPolicy
+
+	// NarrowedTo is the MemberID (deployment/target) of the one rollout member
+	// a narrowed plan was made for, in an environment of several members.
+	// Empty for a plan of the whole rollout. A narrowed plan says nothing
+	// about the other members, so an apply of it runs on that member alone.
+	NarrowedTo string
+
 	// CreatedAt is when the plan was generated.
 	CreatedAt time.Time
+}
+
+// HasWork reports whether applying the plan would change anything: a table
+// change, a namespace to finalize (a VSchema document or an engine-requested
+// finalize), or a shard with changes of its own. A plan without work is the plan
+// of a target already at the desired schema.
+func (p *Plan) HasWork() bool {
+	if p == nil {
+		return false
+	}
+	if len(p.FlatDDLChanges()) > 0 || len(p.FinalizerNamespaces()) > 0 {
+		return true
+	}
+	for _, shard := range p.Shards {
+		if len(shard.Changes) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// AllChangesDirect reports whether every change in the plan runs as direct
+// execution, and at least one exists. A namespace to finalize is work for the
+// schema change engine, so a plan with one is not all-direct. A namespace whose
+// shards carry changes of their own runs as those shard changes, so its
+// namespace-level rows, a collapsed view of them, are not consulted.
+func (p *Plan) AllChangesDirect() bool {
+	if p == nil || len(p.FinalizerNamespaces()) > 0 {
+		return false
+	}
+	carriedByShards := map[string]bool{}
+	for _, shard := range p.Shards {
+		if len(shard.Changes) > 0 {
+			carriedByShards[shard.Namespace] = true
+		}
+	}
+	total := 0
+	for _, change := range p.FlatDDLChanges() {
+		if carriedByShards[change.Namespace] {
+			continue
+		}
+		if !change.DirectExecution() {
+			return false
+		}
+		total++
+	}
+	for _, shard := range p.Shards {
+		for _, change := range shard.Changes {
+			if !change.DirectExecution() {
+				return false
+			}
+			total++
+		}
+	}
+	return total > 0
+}
+
+// ShardCopyEstimatedRows returns the plan's row estimate for the copy one
+// shard runs for a table: the estimate on the shard's own change, when that
+// change is an ALTER, the only change that copies rows. It is nil when the
+// plan records no change for the table on that shard, the change copies no
+// rows, or the planner had no estimate. A negative estimate is a statistics
+// sentinel rather than a count, so it reads as no estimate. It never falls
+// back to the keyspace's estimate, which covers every shard.
+func (p *Plan) ShardCopyEstimatedRows(namespace, shard, table string) *int64 {
+	if p == nil || p.Namespaces[namespace] == nil {
+		return nil
+	}
+	for _, sp := range p.Namespaces[namespace].Shards {
+		if sp.Shard != shard {
+			continue
+		}
+		for _, tc := range sp.Changes {
+			if tc.Table != table || tc.EstimatedRows == nil || !strings.EqualFold(tc.Operation, "alter") {
+				continue
+			}
+			if *tc.EstimatedRows < 0 {
+				return nil
+			}
+			rows := *tc.EstimatedRows
+			return &rows
+		}
+	}
+	return nil
 }
 
 // FlatDDLChanges returns all DDL changes across namespaces, sorted by namespace key.
@@ -533,6 +1431,85 @@ func (p *Plan) FlatDDLChanges() []TableChange {
 	return result
 }
 
+// RecordIgnoreTables stores the ignore_tables config the plan was reviewed
+// under on every namespace it carries, so a re-plan of this plan — a rollback,
+// a resume, a member's drift check — is asked to withhold the same entries
+// instead of proposing to drop the tables the plan never captured. plan_data is
+// namespace-keyed with no plan-level slot, which is why every namespace carries
+// the whole list; IgnoreTables reads it back.
+func (p *Plan) RecordIgnoreTables(tables []string) {
+	if p == nil || len(tables) == 0 {
+		return
+	}
+	normalized := slices.Clone(tables)
+	sort.Strings(normalized)
+	normalized = slices.Compact(normalized)
+	for _, nsData := range p.Namespaces {
+		if nsData == nil {
+			continue
+		}
+		nsData.IgnoreTables = slices.Clone(normalized)
+	}
+}
+
+// IgnoreTables returns, in sorted order, the ignore_tables entries the plan was
+// reviewed under, across all namespaces. A re-plan of a stored plan passes
+// these back so the tables this plan withheld stay withheld: they were never
+// captured in the plan's original files, so a re-plan that saw them would
+// propose dropping them.
+func (p *Plan) IgnoreTables() []string {
+	if p == nil {
+		return nil
+	}
+	var tables []string
+	for _, nsData := range p.Namespaces {
+		if nsData == nil {
+			continue
+		}
+		tables = append(tables, nsData.IgnoreTables...)
+	}
+	sort.Strings(tables)
+	return slices.Compact(tables)
+}
+
+// RecordDropTables stores the drop_tables config the plan was reviewed under
+// on every namespace it carries, so a re-plan of this plan — a rollback, a
+// resume, a member's drift check — is asked to drop the same tables and
+// proposes the same DROP TABLE statements the plan was reviewed with.
+// DropTables reads it back.
+func (p *Plan) RecordDropTables(tables []string) {
+	if p == nil || len(tables) == 0 {
+		return
+	}
+	normalized := slices.Clone(tables)
+	sort.Strings(normalized)
+	normalized = slices.Compact(normalized)
+	for _, nsData := range p.Namespaces {
+		if nsData == nil {
+			continue
+		}
+		nsData.DropTables = slices.Clone(normalized)
+	}
+}
+
+// DropTables returns, in sorted order, the drop_tables entries the plan was
+// reviewed under, across all namespaces. A re-plan of a stored plan passes
+// these back so it proposes the same drops the plan was reviewed with.
+func (p *Plan) DropTables() []string {
+	if p == nil {
+		return nil
+	}
+	var tables []string
+	for _, nsData := range p.Namespaces {
+		if nsData == nil {
+			continue
+		}
+		tables = append(tables, nsData.DropTables...)
+	}
+	sort.Strings(tables)
+	return slices.Compact(tables)
+}
+
 // VSchemaNamespaces returns, in sorted order, every namespace in the plan that
 // changes its VSchema.
 func (p *Plan) VSchemaNamespaces() []string {
@@ -542,6 +1519,41 @@ func (p *Plan) VSchemaNamespaces() []string {
 	var namespaces []string
 	for namespace, nsData := range p.Namespaces {
 		if nsData.ChangesVSchema() {
+			namespaces = append(namespaces, namespace)
+		}
+	}
+	sort.Strings(namespaces)
+	return namespaces
+}
+
+// FinalizerNamespaces returns, in sorted order, every namespace in the plan
+// whose apply ends with a group finalizer (see NamespacePlanData.NeedsFinalizer).
+// It is the set the finalizer is scheduled and driven from; VSchemaNamespaces
+// is the subset whose finalizer applies a VSchema document.
+func (p *Plan) FinalizerNamespaces() []string {
+	if p == nil {
+		return nil
+	}
+	var namespaces []string
+	for namespace, nsData := range p.Namespaces {
+		if nsData.NeedsFinalizer() {
+			namespaces = append(namespaces, namespace)
+		}
+	}
+	sort.Strings(namespaces)
+	return namespaces
+}
+
+// EngineFinalizedNamespaces returns, in sorted order, every namespace the
+// engine asked to finalize (NamespacePlanData.Finalize), whether or not its
+// VSchema also changes.
+func (p *Plan) EngineFinalizedNamespaces() []string {
+	if p == nil {
+		return nil
+	}
+	var namespaces []string
+	for namespace, nsData := range p.Namespaces {
+		if nsData != nil && nsData.Finalize {
 			namespaces = append(namespaces, namespace)
 		}
 	}
@@ -605,6 +1617,36 @@ func (p *Plan) BlockedChanges() []TableChange {
 		}
 	}
 	return result
+}
+
+// BlockedApplyError returns the operator-facing refusal for a plan containing
+// a blocked change. Keeping this with the whole-plan verdict ensures every
+// admission path gives the same remedy.
+func (p *Plan) BlockedApplyError() error {
+	return BlockedChangeError(p.PlanIdentifier, p.BlockedChanges())
+}
+
+// BlockedChangeError returns the whole-plan refusal for the first blocked
+// change among changes of the named plan, or nil when none is blocked. An
+// admission path judging a subset of a plan's changes, such as a shard
+// dispatch's re-planned scope, refuses with it so it gives the same remedy as
+// BlockedApplyError.
+func BlockedChangeError(planIdentifier string, changes []TableChange) error {
+	i := slices.IndexFunc(changes, TableChange.EngineBlocked)
+	if i < 0 {
+		return nil
+	}
+	change := changes[i]
+	reason := change.ModeReason
+	if reason == "" {
+		reason = "the engine refuses this statement"
+	}
+	// Independent causes are listed one per line so an operator fixing the
+	// first is not surprised by the second on the next attempt.
+	if causes := engine.BlockedCauses(reason); len(causes) > 1 {
+		return fmt.Errorf("stored plan %s contains a blocked change for table %q:\n- %s", planIdentifier, change.Table, strings.Join(causes, "\n- "))
+	}
+	return fmt.Errorf("stored plan %s contains a blocked change for table %q: %s", planIdentifier, change.Table, reason)
 }
 
 // HasOriginalFilesCapture reports whether every stored namespace has an
@@ -698,6 +1740,16 @@ type Apply struct {
 	// apply carries no manifest and completion derives from attached rows alone.
 	ExpectedOperationKeys []string
 
+	// TakesOverApplyIDs names the stopped applies whose unfinished work this
+	// apply takes over, by row ID. It is read only when the apply is created
+	// through CreateWithTasksAndOperations or CreateWithGroupedOperations, or
+	// when an operation is attached to it through AttachOperationWithTasks. Those
+	// paths stamp each named apply's SupersededBy with this apply's identifier in the
+	// transaction that creates the apply or attaches the operation, so the work
+	// and the handoff become visible together or not at all. It is never stored
+	// on this apply's own row.
+	TakesOverApplyIDs []int64
+
 	// Engine is the schema change engine: "spirit", "planetscale", etc.
 	Engine string
 
@@ -760,8 +1812,12 @@ type Apply struct {
 	// automatic retry. The remaining claim paths cannot encounter the marker: a
 	// pending dispatch starts work that has never run, and work must have run
 	// before a successor can take it over; an active apply (including one
-	// waiting for a deploy) cannot gain a successor at all, because creation
-	// refuses a second apply for a target that already has a non-terminal one.
+	// waiting for a deploy) gains a successor only when a new generation is
+	// admitted past it while it is held open for operations that never
+	// attached, with everything that did attach settled. Creation refuses a
+	// second apply beside any other non-terminal one. A held apply carrying the
+	// marker reserves no targets, refuses every late attach, and is settled by
+	// its driver over what attached.
 	SupersededBy string
 
 	// UpdatedAt is when the apply was last updated.
@@ -839,6 +1895,26 @@ func (a *Apply) IsRollback() bool {
 	return ParseApplyOptions(a.Options).Rollback
 }
 
+// AppliedTarget is one target an apply ran an operation against: the
+// database identifier the apply was registered under, its environment, and
+// the opaque target the data plane resolved.
+type AppliedTarget struct {
+	Database    string
+	Environment string
+	Target      string
+}
+
+// DriverPool is one server's pool of drivers, its row in driver_pools.
+type DriverPool struct {
+	// ServerID identifies one run of a server's operator.
+	ServerID string
+	// Drivers is how many drivers the operator runs.
+	Drivers   int
+	CreatedAt time.Time
+	// UpdatedAt is the server's last heartbeat, at the database's clock.
+	UpdatedAt time.Time
+}
+
 // ApplyOperation represents one child row in the apply_operations table:
 // the per-(deployment, operation_key) slice of a multi-operation apply, and the
 // unit of work the driver claim loop reconciles.
@@ -851,12 +1927,26 @@ func (a *Apply) IsRollback() bool {
 // user-facing handle for the whole rollout. applies.state is derived from
 // the child rows' states via the existing state.DeriveApplyState().
 type ApplyOperation struct {
+	// StartsAttempt is set only on the snapshot returned by a fresh work claim.
+	StartsAttempt bool
+
 	// ID is the unique identifier (BIGINT AUTO_INCREMENT).
 	ID int64
 
 	// ApplyID points to applies.id. Unique together with Deployment and
 	// OperationKey.
 	ApplyID int64
+
+	// PlanID points to the plans.id this operation executes, when the operation
+	// has a plan of its own. Zero means the operation executes its parent
+	// apply's plan; resolve it with PlanIDForOperation rather than reading this
+	// field directly, so the fallback is applied consistently.
+	//
+	// An operation carries its own plan when the members of one apply do not
+	// share a single desired-vs-live diff — each member is planned against its
+	// own live schema, so each gets its own persisted plan row. Members that do
+	// share the parent's plan leave this zero.
+	PlanID int64
 
 	// Deployment is the Tern deployment name this child row targets
 	// (e.g. "region-a", "payments-eu"). Drawn from the resolved
@@ -895,10 +1985,10 @@ type ApplyOperation struct {
 
 	// CutoverPolicy is the rollout sequencing policy captured for this
 	// operation's parent apply at apply-create time, drawn from the resolved
-	// environment config. "rolling" (the default) keeps the fully serial
-	// rollout — a later deployment waits for every earlier sibling to complete.
-	// "barrier" allows later deployments to run their copy phase once earlier
-	// siblings reach the cutover barrier. Persisted on each row so the policy in
+	// environment config. "rolling" keeps the fully serial rollout — a later
+	// deployment waits for every earlier sibling to complete. "barrier" allows
+	// later deployments to run their copy phase once earlier siblings reach the
+	// cutover barrier, and "parallel" starts their copies without waiting. Persisted on each row so the policy in
 	// force when the apply was created travels with the operation. Insert treats
 	// an empty value as "rolling", matching the column's NOT NULL DEFAULT.
 	CutoverPolicy string
@@ -920,13 +2010,39 @@ type ApplyOperation struct {
 	// and advances only when a driver re-claims the row as a deliberate retry —
 	// the operation is failed_retryable and so is its parent apply. It does not
 	// advance on a crash-recovery re-lease (a still-active parent with a stale
-	// heartbeat, or an in-flight drive whose driver died), so an orphaned
-	// dispatch's idempotency key stays stable and is reused rather than
-	// duplicated. It is the operation-local counterpart to applies.attempt: a
-	// sibling operation's retry advances the shared parent attempt but never this
-	// row's, so an operation-scoped dispatch generation rotates only on its own
-	// retry.
+	// heartbeat, or an in-flight drive whose driver died), so the
+	// count records only retries. It is the operation's retry budget: a
+	// deliberate redispatch is admitted only while it is below
+	// MaxRecoveryAttempts. It is never reset, so the budget counts every
+	// redispatch in the operation's life. applies.attempt records the highest
+	// of any of its operations; a sibling's retry raises that but never this
+	// row's. It is not a dispatch generation: the operation-scoped
+	// idempotency key ignores it, so every dispatch of a deployment, retries
+	// included, carries the same key and lands on the deployment's one remote
+	// apply (OW-5).
 	Attempt int
+
+	// AlreadyConverged is true for an operation recorded completed when its
+	// apply was created, because its target already held the change and had
+	// nothing left to run. It is set only at creation, on a completed row no
+	// driver started. A row a reaper later settled to its parent's outcome is
+	// also completed and never started, so this flag, not the missing start, is
+	// what says the target already had the change.
+	AlreadyConverged bool
+
+	// RolloutStep is the table step of a rollout that runs table by table:
+	// each of a target's tables is a step, numbered from 1 in rollout order,
+	// and one operation runs one target's step. Zero is an operation that runs
+	// a member's whole change.
+	RolloutStep int
+
+	// EndedByOperationID names the sibling operation whose failure ended this
+	// one, or 0 when it ended on its own outcome. It is set when an apply that
+	// deferred its cutover fails because one operation ended before the
+	// cutover: SchemaBot stops the operations still waiting and settles them
+	// failed, and this records which sibling they failed for. Their tasks stay
+	// stopped, because the work they did is saved and a new apply resumes it.
+	EndedByOperationID int64
 
 	// StartedAt is when the operator claimed this child row and execution began.
 	StartedAt *time.Time
@@ -951,6 +2067,10 @@ type ApplyOperation struct {
 	// replays them but does not interpret them for control/progress calls.
 	EngineResumeContext  string
 	EngineResumeMetadata string
+	// ProgressMetadata is the latest engine progress display metadata encoded as
+	// JSON. It is durable read-model state and is not replayed into the engine.
+	// A new attempt can display the prior attempt's position until its first progress save.
+	ProgressMetadata string
 
 	// CreatedAt is when the child row was inserted (typically at apply create).
 	CreatedAt time.Time
@@ -970,6 +2090,55 @@ func (op *ApplyOperation) IsTasklessVSchemaOnlyWork(plan *Plan) bool {
 	return plan.IsVSchemaOnly()
 }
 
+// HasFreshLease reports whether a driver holds this apply_operation's lease
+// with a heartbeat newer than ApplyLeaseStaleAfter according to the supplied
+// clock. A drive heartbeats its operation row, so the row's last write is the
+// liveness signal. Under a multi-operation drive this
+// is the only live lease — the parent apply row's heartbeat can be stale, or
+// carry a leftover owner, while the operation's drive is running.
+func (op *ApplyOperation) HasFreshLease(now time.Time) bool {
+	if op == nil || op.LeaseOwner == "" {
+		return false
+	}
+	return now.Sub(op.UpdatedAt) < ApplyLeaseStaleAfter
+}
+
+// CutoverHoldState returns the state in which op, an earlier member of an
+// ordered rollout, holds a later member's cutover, as
+// FindNextApplyOperationCutover and CutoverBlocker read it. A row in a state
+// the rollout halts on holds in that state. A live drive riding out a
+// data-plane retry keeps its row active and records the retry only on the
+// operation's tasks, so an active row with a retrying task holds as
+// failed_retryable. Otherwise the row's own state is returned, the state an
+// earlier deployment that has not yet completed holds in. tasks are op's own
+// tasks.
+func (op *ApplyOperation) CutoverHoldState(tasks []*Task) string {
+	if state.IsState(op.State,
+		state.ApplyOperation.Failed,
+		state.ApplyOperation.FailedRetryable,
+		state.ApplyOperation.Stopped,
+		state.ApplyOperation.Cancelled,
+		state.ApplyOperation.Reverted,
+	) {
+		return op.State
+	}
+	if TasksRetrying(tasks) {
+		return state.ApplyOperation.FailedRetryable
+	}
+	return op.State
+}
+
+// TasksRetrying reports whether any of tasks is riding out a retryable
+// failure.
+func TasksRetrying(tasks []*Task) bool {
+	for _, task := range tasks {
+		if state.IsState(task.State, state.Task.FailedRetryable) {
+			return true
+		}
+	}
+	return false
+}
+
 // Lease returns the ownership token for this apply_operation.
 func (op *ApplyOperation) Lease() OperationLease {
 	if op == nil {
@@ -986,12 +2155,20 @@ func (op *ApplyOperation) Lease() OperationLease {
 // ApplyOptions contains durable user and engine options for an apply.
 // Stored as JSON in the database for flexibility across engine types.
 type ApplyOptions struct {
+	// ChangeEventApp is the managed app label forwarded to a remote worker for
+	// change events. It is stored on the worker's apply and kept out of engine
+	// options.
+	ChangeEventApp string `json:"change_event_app,omitempty"`
+
 	// AllowUnsafe permits destructive changes (DROP TABLE, DROP COLUMN).
 	AllowUnsafe bool `json:"allow_unsafe,omitempty"`
 
 	// Branch is the name of an existing PlanetScale branch to reuse.
 	// When set, the engine refreshes the branch schema from main instead
-	// of creating a new branch.
+	// of creating a new branch. The engine reads it back from the stored
+	// apply on every resume, through Map, to decide whether the deploy
+	// request it creates deletes the branch: it must survive the round trip,
+	// or a resumed drive deletes a branch the operator owns.
 	Branch string `json:"branch,omitempty"`
 
 	// DeferCutover pauses at cutover and waits for explicit trigger.
@@ -1009,12 +2186,83 @@ type ApplyOptions struct {
 	// Defaults to the apply database when empty.
 	Target string `json:"target,omitempty"`
 
+	// DirectExecution is the direct execution policy this apply was admitted
+	// under, recorded at creation from the dispatching caller. It is durable
+	// because the drive that acts on it can be a later one on another pod:
+	// the caller's policy arrives once, with the dispatch, while routing a
+	// refused statement is decided every time a drive reaches it. Nil means
+	// the caller stated no policy and the executing server's own
+	// configuration decides.
+	DirectExecution *DirectExecutionPolicy `json:"direct_execution,omitempty"`
+
 	// Rollback marks an apply that reverts a previously applied schema change
 	// (executed from a rollback plan). It is durable so any terminal path can
 	// distinguish a rollback from an ordinary apply: a completed rollback must
 	// leave the required check action_required (the PR's change has been reverted
 	// and must not merge as-is), not success.
 	Rollback bool `json:"rollback,omitempty"`
+
+	// PinnedRollback marks a rollback the PR rollback command pinned, which
+	// storage verified against the lock when it created the apply. The
+	// change gates never hold one, at creation or at a later start or
+	// cutover. It is recorded at creation and never read from caller
+	// options: the rollback option above is the caller's to set.
+	PinnedRollback bool `json:"pinned_rollback,omitempty"`
+
+	// FreezeOverride is the identifier of the approved freeze override request
+	// that let this apply past a freeze at creation. It is recorded at
+	// creation and never read from caller options.
+	FreezeOverride string `json:"freeze_override,omitempty"`
+
+	// NarrowedTo is the MemberID (deployment/target) of the one rollout member
+	// a narrowed apply ran on. Empty for an apply of the whole rollout. It is
+	// recorded at creation and never read from caller options, so a rollback
+	// can tell an apply that changed one member from one that changed them all.
+	NarrowedTo string `json:"narrowed_to,omitempty"`
+
+	// OperationKeysLeadWithTarget marks an apply whose operations are each
+	// keyed behind their own target (storage.TargetOperationKey): a data-plane
+	// apply that the targets of one deployment share, one operation each. It is
+	// recorded when the apply is created, from the dispatch that names its
+	// rollout member target, and never read from caller options. Without it a
+	// reader could not tell "orders/group_finalizer" apart as target orders'
+	// deployment-scoped finalizer or namespace orders' finalizer until a sibling
+	// target's operation had attached.
+	OperationKeysLeadWithTarget bool `json:"operation_keys_lead_with_target,omitempty"`
+}
+
+// DirectExecutionPolicy is an apply's durable record of the direct execution
+// policy its dispatch was admitted under. It mirrors the policy the caller
+// sent rather than restating the rules: the engine reading it back off the
+// metadata keys is what enforces them, including refusing an enabled policy
+// that carries no size bound, or both.
+type DirectExecutionPolicy struct {
+	Enabled bool `json:"enabled"`
+	// MaxTableRows is the optional bound on the table's row count. Zero
+	// states no row bound.
+	MaxTableRows int64 `json:"max_table_rows,omitempty"`
+	// MaxTableBytes is the optional bound on the table's data plus index
+	// footprint, in bytes. Zero states no byte bound.
+	MaxTableBytes                 int64 `json:"max_table_bytes,omitempty"`
+	LockAcquisitionTimeoutSeconds int64 `json:"lock_acquisition_timeout_seconds,omitempty"`
+}
+
+// EngineMetadata renders the policy into the engine metadata keys that carry
+// it to the engine. A nil policy renders nothing: the apply recorded no
+// policy and the executing server's own configuration decides. A disabled
+// policy renders the enabled key as false, because an apply that recorded one
+// stated its opt-out and a surface that cannot read that back would overlay
+// its own grant onto it.
+func (p *DirectExecutionPolicy) EngineMetadata() map[string]string {
+	if p == nil {
+		return nil
+	}
+	return engine.DirectExecutionMetadata(engine.DirectExecutionSettings{
+		Enabled:                       p.Enabled,
+		MaxTableRows:                  p.MaxTableRows,
+		MaxTableBytes:                 p.MaxTableBytes,
+		LockAcquisitionTimeoutSeconds: p.LockAcquisitionTimeoutSeconds,
+	})
 }
 
 // ControlOperation identifies a user-requested control operation.
@@ -1049,17 +2297,33 @@ const (
 	ControlOperationRelease ControlOperation = "release"
 )
 
+// controlOperations are the operations this release implements. It is the
+// registry the operator surfaces are checked against: every operation here is
+// a command on the PR comment, the CLI, and the HTTP API, and every one of
+// them is refused without the apply ID it acts on (CO-11).
+var controlOperations = []ControlOperation{
+	ControlOperationStart, ControlOperationStop, ControlOperationCancel,
+	ControlOperationCutover, ControlOperationRevert, ControlOperationSkipRevert,
+	ControlOperationRelease,
+}
+
+// ControlOperations returns every operation this release implements.
+func ControlOperations() []ControlOperation {
+	return slices.Clone(controlOperations)
+}
+
 // Valid reports whether the operation is one SchemaBot recognizes. Control
 // operations cross the control-plane / data-plane boundary as strings, so a
 // value read off the wire is checked here before it reaches storage.
 func (o ControlOperation) Valid() bool {
-	switch o {
-	case ControlOperationStart, ControlOperationStop, ControlOperationCancel,
-		ControlOperationCutover, ControlOperationRevert, ControlOperationSkipRevert,
-		ControlOperationRelease:
-		return true
-	}
-	return false
+	return slices.Contains(controlOperations, o)
+}
+
+// Command returns the operation spelled as the command an operator types
+// (skip-revert, not the stored skip_revert), for surfaces that name the command
+// back to them.
+func (o ControlOperation) Command() string {
+	return strings.ReplaceAll(string(o), "_", "-")
 }
 
 // retiredControlOperations are operations a previous release recognized that
@@ -1099,18 +2363,322 @@ func MirroredControlRequestMetadata() []byte {
 	return []byte(`{"` + mirroredControlRequestMetadataKey + `":true}`)
 }
 
+// cutoverRequestOperationMetadataKey binds a cutover request to the one
+// operation that is to take it. A cutover request is apply-level, so under an
+// ordered cutover policy the binding is what keeps one operator command on the
+// member it was accepted for, rather than letting
+// it pass on to the next member once that one has finished.
+const cutoverRequestOperationMetadataKey = "apply_operation_id"
+
+// CutoverRequestMetadata returns the metadata that binds a cutover request to
+// the operation that is to take it.
+func CutoverRequestMetadata(applyOperationID int64) []byte {
+	return []byte(`{"` + cutoverRequestOperationMetadataKey + `":` + strconv.FormatInt(applyOperationID, 10) + `}`)
+}
+
+// cutoverRequestOperationsMetadataKey binds a cutover request to every
+// operation free to cut over when the operator issued it. One command then cuts
+// over each of them, the way a deferred cutover releases every target that is
+// held at once, and still cannot pass on to an operation that became free
+// later.
+const cutoverRequestOperationsMetadataKey = "apply_operation_ids"
+
+// CutoverRequestSetMetadata returns the metadata that binds a cutover request
+// to the operations in ids. A single operation is bound exactly as
+// CutoverRequestMetadata binds it. A larger set also names its first operation
+// under the single-operation key, so a server that reads only that key takes
+// the request for that one operation rather than as an unbound request.
+func CutoverRequestSetMetadata(ids []int64) ([]byte, error) {
+	switch len(ids) {
+	case 0:
+		return nil, fmt.Errorf("a cutover request set needs at least one operation")
+	case 1:
+		return CutoverRequestMetadata(ids[0]), nil
+	}
+	sorted := slices.Clone(ids)
+	slices.Sort(sorted)
+	if len(slices.Compact(slices.Clone(sorted))) != len(sorted) {
+		return nil, fmt.Errorf("a cutover request set names an operation more than once: %v", ids)
+	}
+	payload := map[string]any{
+		cutoverRequestOperationMetadataKey:  sorted[0],
+		cutoverRequestOperationsMetadataKey: sorted,
+	}
+	metadata, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("encode cutover request set %v: %w", ids, err)
+	}
+	return metadata, nil
+}
+
+// cutoverRequestBinding is the decoded operation binding of a cutover request.
+type cutoverRequestBinding struct {
+	ApplyOperationID  int64   `json:"apply_operation_id"`
+	ApplyOperationIDs []int64 `json:"apply_operation_ids"`
+}
+
+// controlCommandMetadataKey records the operator command a control request
+// carries when it arrived from another plane, which sends the same command
+// more than once. A request that carries one is recorded once per command:
+// see ControlRequestStore.RequestPendingCommand.
+const controlCommandMetadataKey = "command_id"
+
+// WithControlCommandID returns metadata with commandID recorded as the
+// operator command the request carries. An empty commandID leaves metadata as
+// it is.
+func WithControlCommandID(metadata []byte, commandID string) ([]byte, error) {
+	if commandID == "" {
+		return metadata, nil
+	}
+	payload := map[string]any{}
+	if len(metadata) > 0 {
+		if err := json.Unmarshal(metadata, &payload); err != nil {
+			return nil, fmt.Errorf("parse control request metadata to record command %s: %w", commandID, err)
+		}
+	}
+	payload[controlCommandMetadataKey] = commandID
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("encode control request metadata with command %s: %w", commandID, err)
+	}
+	return encoded, nil
+}
+
+// NewControlCommandID names an operator command sent from another plane by
+// where it was issued (origin) and its place in the commands issued there
+// (sequence). Commands from one origin are ordered by sequence, so a data plane
+// can tell a delayed send of an earlier command from a newer command.
+func NewControlCommandID(origin, sequence int64) string {
+	return fmt.Sprintf("%d.%d", origin, sequence)
+}
+
+// parseControlCommandID splits a NewControlCommandID id into its origin and
+// sequence. ok is false for any other id, which is compared only for equality.
+func parseControlCommandID(commandID string) (origin, sequence int64, ok bool) {
+	originPart, sequencePart, found := strings.Cut(commandID, ".")
+	if !found {
+		return 0, 0, false
+	}
+	origin, err := strconv.ParseInt(originPart, 10, 64)
+	if err != nil {
+		return 0, 0, false
+	}
+	sequence, err = strconv.ParseInt(sequencePart, 10, 64)
+	if err != nil {
+		return 0, 0, false
+	}
+	return origin, sequence, true
+}
+
+// SettledByControlCommand reports whether a send of the operator command
+// commandID must leave r settled (ControlRequestStore.RequestPendingCommand):
+// r is settled and carries that command, or carries a later command from the
+// same origin (NewControlCommandID). A send of an earlier command arrives only
+// as a delayed re-send, since its origin issued a newer one since, so it never
+// retries work the newer command already settled.
+func (r *ApplyControlRequest) SettledByControlCommand(commandID string) (bool, error) {
+	if r == nil || commandID == "" || r.Status == ControlRequestPending {
+		return false, nil
+	}
+	recorded, err := r.ControlCommandID()
+	if err != nil {
+		return false, err
+	}
+	if recorded == commandID {
+		return true, nil
+	}
+	return supersedesControlCommand(recorded, commandID), nil
+}
+
+// supersedesControlCommand reports whether the recorded command was issued
+// after commandID by the same origin. Ids that do not both parse as
+// NewControlCommandID ids, or come from different origins, have no order.
+func supersedesControlCommand(recorded, commandID string) bool {
+	recordedOrigin, recordedSequence, ok := parseControlCommandID(recorded)
+	if !ok {
+		return false
+	}
+	origin, sequence, ok := parseControlCommandID(commandID)
+	if !ok {
+		return false
+	}
+	return recordedOrigin == origin && recordedSequence > sequence
+}
+
+// ControlCommandID returns the operator command a control request carries
+// (WithControlCommandID), or "" when it records none. Metadata that does not
+// parse is an error, so a request is never taken for a command it may not
+// carry.
+func (r *ApplyControlRequest) ControlCommandID() (string, error) {
+	if r == nil || len(r.Metadata) == 0 {
+		return "", nil
+	}
+	var command struct {
+		CommandID string `json:"command_id"`
+	}
+	if err := json.Unmarshal(r.Metadata, &command); err != nil {
+		return "", fmt.Errorf("parse metadata of %s control request %d: %w", r.Operation, r.ID, err)
+	}
+	return command.CommandID, nil
+}
+
+func (r *ApplyControlRequest) cutoverBinding() (cutoverRequestBinding, error) {
+	var binding cutoverRequestBinding
+	if r == nil || len(r.Metadata) == 0 {
+		return binding, nil
+	}
+	if err := json.Unmarshal(r.Metadata, &binding); err != nil {
+		return binding, fmt.Errorf("parse metadata of %s control request %d: %w", r.Operation, r.ID, err)
+	}
+	return binding, nil
+}
+
+// CutoverOperationID returns the operation a cutover request is bound to, or 0
+// when the request names none. A request bound to a set of operations names
+// its first one here; CutoverOperationIDs returns the whole set. Metadata that
+// does not parse is an error rather than an unbound request, so a drive never
+// takes a request it cannot read.
+func (r *ApplyControlRequest) CutoverOperationID() (int64, error) {
+	binding, err := r.cutoverBinding()
+	if err != nil {
+		return 0, err
+	}
+	return binding.ApplyOperationID, nil
+}
+
+// CutoverOperationIDs returns every operation a cutover request is bound to,
+// sorted: the set when it names one, the single bound operation otherwise, and
+// nil when the request names none.
+func (r *ApplyControlRequest) CutoverOperationIDs() ([]int64, error) {
+	binding, err := r.cutoverBinding()
+	if err != nil {
+		return nil, err
+	}
+	if len(binding.ApplyOperationIDs) > 0 {
+		ids := slices.Clone(binding.ApplyOperationIDs)
+		slices.Sort(ids)
+		return ids, nil
+	}
+	if binding.ApplyOperationID != 0 {
+		return []int64{binding.ApplyOperationID}, nil
+	}
+	return nil, nil
+}
+
+// cutoverOutcomeUnknownSinceMetadataKey records when a cutover request's
+// outcome became unknown: a send whose answer was lost may have started the
+// cutover. Its value is an object keyed by the decimal apply_operation id the
+// send was for, "0" for a request not bound to an operation, each holding the
+// moment that operation's send first lost its answer. A request bound to a
+// set of operations is sent once per member, so the stamps are kept apart:
+// one member's lost answer says nothing about another member's first send. It
+// lives on the request row, so it outlasts the drive that sent the request
+// and is cleared when the row is re-armed for a new command.
+const cutoverOutcomeUnknownSinceMetadataKey = "outcome_unknown_since"
+
+// cutoverOutcomeUnknownStamps decodes the per-operation stamps under
+// cutoverOutcomeUnknownSinceMetadataKey from the request's metadata, and
+// returns the remaining metadata fields so a stamp can be written back
+// without losing them.
+func (r *ApplyControlRequest) cutoverOutcomeUnknownStamps() (map[string]json.RawMessage, map[string]time.Time, error) {
+	fields := map[string]json.RawMessage{}
+	stamps := map[string]time.Time{}
+	if r == nil || len(r.Metadata) == 0 {
+		return fields, stamps, nil
+	}
+	if err := json.Unmarshal(r.Metadata, &fields); err != nil {
+		return nil, nil, fmt.Errorf("parse metadata of %s control request %d: %w", r.Operation, r.ID, err)
+	}
+	raw, ok := fields[cutoverOutcomeUnknownSinceMetadataKey]
+	if !ok {
+		return fields, stamps, nil
+	}
+	if err := json.Unmarshal(raw, &stamps); err != nil {
+		return nil, nil, fmt.Errorf("parse %s of %s control request %d: %w", cutoverOutcomeUnknownSinceMetadataKey, r.Operation, r.ID, err)
+	}
+	return fields, stamps, nil
+}
+
+// CutoverOutcomeUnknownSince returns when the request's send for operationID
+// (0 for a request not bound to an operation) first lost its answer, or the
+// zero time when no send for that operation has.
+func (r *ApplyControlRequest) CutoverOutcomeUnknownSince(operationID int64) (time.Time, error) {
+	_, stamps, err := r.cutoverOutcomeUnknownStamps()
+	if err != nil {
+		return time.Time{}, err
+	}
+	return stamps[strconv.FormatInt(operationID, 10)], nil
+}
+
+// WithCutoverOutcomeUnknownSince returns the request's metadata with since
+// recorded as the moment its send for operationID (0 for a request not bound
+// to an operation) lost its answer, keeping every other key and every other
+// operation's stamp.
+func (r *ApplyControlRequest) WithCutoverOutcomeUnknownSince(operationID int64, since time.Time) ([]byte, error) {
+	fields, stamps, err := r.cutoverOutcomeUnknownStamps()
+	if err != nil {
+		return nil, err
+	}
+	stamps[strconv.FormatInt(operationID, 10)] = since.UTC()
+	raw, err := json.Marshal(stamps)
+	if err != nil {
+		return nil, fmt.Errorf("encode %s of %s control request %d: %w", cutoverOutcomeUnknownSinceMetadataKey, r.Operation, r.ID, err)
+	}
+	fields[cutoverOutcomeUnknownSinceMetadataKey] = raw
+	metadata, err := json.Marshal(fields)
+	if err != nil {
+		return nil, fmt.Errorf("encode metadata of %s control request %d: %w", r.Operation, r.ID, err)
+	}
+	return metadata, nil
+}
+
 // ForwardingControlRequestCaller is the requester recorded for a control
 // request that reached this plane over the data-plane RPC boundary. The control
 // RPCs carry no operator identity, so this names the path the request arrived
 // on rather than the person who issued it.
 const ForwardingControlRequestCaller = "tern-grpc"
 
+// EndedOperationStopCaller is the requester recorded for the stop SchemaBot
+// itself requests on an apply that deferred its cutover when one of its
+// operations ends before the cutover. No operator issued it, so it names
+// SchemaBot.
+const EndedOperationStopCaller = "schemabot"
+
+// freezeStopCallerPrefix starts the requester recorded for the stop a freeze
+// with running policy FreezeRunningStop issues on an admitted apply. The rest
+// is the freeze's identifier.
+const freezeStopCallerPrefix = "freeze:"
+
+// FreezeStopCaller is the requester recorded for the stop that the freeze
+// with this identifier issues. No operator issued it, so it names the freeze,
+// and status can say which freeze stopped the apply.
+func FreezeStopCaller(freezeID string) string {
+	return freezeStopCallerPrefix + freezeID
+}
+
+// IsFreezeStopCaller reports whether requestedBy is in the form SchemaBot
+// reserves for the stop a freeze issues.
+func IsFreezeStopCaller(requestedBy string) bool {
+	return strings.HasPrefix(requestedBy, freezeStopCallerPrefix)
+}
+
+// FreezeFromStopCaller returns the identifier of the freeze that issued a
+// stop, when requestedBy is a FreezeStopCaller.
+func FreezeFromStopCaller(requestedBy string) (string, bool) {
+	freezeID, ok := strings.CutPrefix(requestedBy, freezeStopCallerPrefix)
+	if !ok || freezeID == "" {
+		return "", false
+	}
+	return freezeID, true
+}
+
 // ControlRequestNamesAnOperator reports whether a requester identifies the
 // operator who issued the command. Only such a value is worth showing in the
 // PR notice, whose whole purpose is telling an operator which of their commands
 // did not take effect.
 func ControlRequestNamesAnOperator(requestedBy string) bool {
-	return requestedBy != "" && requestedBy != ForwardingControlRequestCaller
+	return requestedBy != "" && requestedBy != ForwardingControlRequestCaller && requestedBy != EndedOperationStopCaller &&
+		!IsFreezeStopCaller(requestedBy)
 }
 
 // IsMirroredRemoteRejection reports whether this row exists only to carry
@@ -1139,6 +2707,24 @@ const (
 	ControlRequestFailed ControlRequestStatus = "failed"
 )
 
+// QueuedStartStop is what ControlRequestStore.StopQueuedStart found and did.
+type QueuedStartStop string
+
+const (
+	// QueuedStartApplyNotStopped means a claim already took the apply out of
+	// stopped. Nothing was written; the stop takes the path for a running apply.
+	QueuedStartApplyNotStopped QueuedStartStop = "apply_not_stopped"
+	// QueuedStartNone means the apply is stopped with no pending start, so
+	// there is nothing to stop. Nothing was written.
+	QueuedStartNone QueuedStartStop = "no_queued_start"
+	// QueuedStartWithdrawn means the start was completed before any driver
+	// acted on it and the stop was recorded completed: the apply stays stopped.
+	QueuedStartWithdrawn QueuedStartStop = "withdrawn"
+	// QueuedStartStopPending means the start was completed and the stop was
+	// recorded pending for the drive that already claimed an operation.
+	QueuedStartStopPending QueuedStartStop = "stop_pending"
+)
+
 // ApplyControlRequest records durable user control intent.
 // Use this when an HTTP control operation can be accepted before the engine has
 // actually performed the operation.
@@ -1153,6 +2739,11 @@ type ApplyControlRequest struct {
 	CompletedAt  *time.Time
 	CreatedAt    time.Time
 	UpdatedAt    time.Time
+	// Revision counts how many times the row has been re-armed: 0 for the
+	// command it was created with, advanced in the same write that re-arms it
+	// for a new one. It tells two commands on one row apart even when both were
+	// recorded within the same second, which the timestamps cannot.
+	Revision int64
 }
 
 // ReleasesPausedRollout reports whether this request latches a rollout paused
@@ -1177,7 +2768,47 @@ func ApplyOptionsFromMap(options map[string]string) ApplyOptions {
 		Target:       options["target"],
 		Rollback:     options["rollback"] == "true",
 	}
+	opts.DirectExecution = directExecutionPolicyFromMap(options)
 	return opts
+}
+
+// directExecutionPolicyFromMap reads the direct execution policy back out of
+// an options map. A map carrying none of the keys states no policy, which is
+// distinct from one that states the policy disabled: the first defers to the
+// executing server's configuration, the second overrides it.
+//
+// A malformed number does not fail here; it reads as a value the engine
+// refuses, so a garbled bound blocks the statement instead of changing the
+// policy — the one direction this is allowed to fail in. Both size bounds are
+// optional, so zero would mean "no such bound" and silently drop it; a bound
+// that is present but not a positive integer reads as -1 instead, which
+// renders back onto the metadata and the engine refuses.
+func directExecutionPolicyFromMap(options map[string]string) *DirectExecutionPolicy {
+	raw, ok := options[engine.MetadataDirectExecution]
+	if !ok {
+		return nil
+	}
+	lockWait, _ := strconv.ParseInt(options[engine.MetadataDirectExecutionLockAcquisitionTimeoutSeconds], 10, 64)
+	return &DirectExecutionPolicy{
+		Enabled:                       raw == "true",
+		MaxTableRows:                  storedSizeBound(options, engine.MetadataDirectExecutionMaxTableRows),
+		MaxTableBytes:                 storedSizeBound(options, engine.MetadataDirectExecutionMaxTableBytes),
+		LockAcquisitionTimeoutSeconds: lockWait,
+	}
+}
+
+// storedSizeBound reads an optional size bound back out of an options map:
+// zero when absent, -1 when present but not a positive integer.
+func storedSizeBound(options map[string]string, key string) int64 {
+	raw, ok := options[key]
+	if !ok {
+		return 0
+	}
+	bound, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || bound <= 0 {
+		return -1
+	}
+	return bound
 }
 
 // GroupsEngineExecution reports whether an apply against databaseType hands the
@@ -1231,7 +2862,34 @@ func (opts ApplyOptions) Map() map[string]string {
 	if opts.Rollback {
 		options["rollback"] = "true"
 	}
+	if policy := opts.DirectExecution; policy != nil {
+		// A disabled policy still states itself, so the drive can tell "the
+		// caller turned direct execution off for this apply" from "the caller
+		// said nothing"; the engine reads the same absent-or-false as blocked
+		// either way.
+		options[engine.MetadataDirectExecution] = strconv.FormatBool(policy.Enabled)
+		maps.Copy(options, policy.EngineMetadata())
+	}
 	return options
+}
+
+// ParseProgressMetadata decodes the operation's persisted progress display
+// metadata. An operation that has never persisted metadata, or whose stored
+// value is a JSON null, yields an empty non-nil map so callers can overlay
+// into it directly; malformed JSON is an error, because a row that cannot be
+// decoded is worth a log line rather than a silently empty progress view.
+func (op *ApplyOperation) ParseProgressMetadata() (map[string]string, error) {
+	metadata := make(map[string]string)
+	if op.ProgressMetadata == "" {
+		return metadata, nil
+	}
+	if err := json.Unmarshal([]byte(op.ProgressMetadata), &metadata); err != nil {
+		return nil, fmt.Errorf("decode apply operation progress metadata: %w", err)
+	}
+	if metadata == nil {
+		metadata = make(map[string]string)
+	}
+	return metadata, nil
 }
 
 // ParseApplyOptions parses the JSON options into ApplyOptions.
@@ -1339,22 +2997,46 @@ type Task struct {
 	// DDLAction is "alter", "create", or "drop".
 	DDLAction string
 
+	// PlanChangeOrdinal is the 1-based position, among the plan's changes to
+	// this task's namespace and table, of the change the task runs. It tells
+	// apart changes that carry the same statement, whose engine metadata can
+	// differ. 0 means unknown, as on a task written by an older binary; the
+	// drive then matches the task to its change by statement.
+	PlanChangeOrdinal int
+
 	// Progress tracking (for copy-based schema changes)
 	RowsCopied      int64 // Rows copied so far
 	RowsTotal       int64 // Total rows to copy
 	ProgressPercent int   // 0-100
 	ETASeconds      int   // Estimated seconds remaining
+	// EstimatedBytes is the planner's approximate on-disk footprint of the
+	// table (data plus indexes), copied from the plan change this task was
+	// created from so progress can show the table's scale beside its row
+	// counts. Display only and written once: progress updates never change
+	// it. Nil when the plan had no estimate, and for per-shard rows, since a
+	// plan's estimate covers the whole table.
+	EstimatedBytes *int64
+	// EstimatedRows is the planner's approximate row count for the table,
+	// copied from the plan change like EstimatedBytes and under the same
+	// rules, so a task that has not started copying can still show how much
+	// it will copy. The engine's RowsTotal replaces it once the copy reports.
+	EstimatedRows *int64
 	// Checksum phase progress: rows verified so far and total to verify.
 	// Non-zero only while the task is checksumming (verifying copied data).
 	ChecksumRowsChecked int64
 	ChecksumRowsTotal   int64
 	// Throttled reports that the engine's throttler is pausing this table's
-	// active phase (row copy or checksum verify), so stalled row counts read
+	// active phase (row copy or checksum verification), so stalled row counts read
 	// as a deliberate pause rather than a hang. Cleared when the pause lifts.
 	Throttled bool
 	// ThrottleReason names the signal pausing the work, for display (e.g.
 	// "replica-lag 5s >= 2s"). Empty when Throttled is false.
-	ThrottleReason  string
+	ThrottleReason string
+	// ExecutionMode is the admitting deployment's execution verdict, copied
+	// from the plan change that deployment judged when this task was created.
+	ExecutionMode string
+	// ModeReason is the admitting deployment's reason for ExecutionMode.
+	ModeReason      string
 	CutoverAttempts int // Number of cutover attempts for this shard
 
 	// Execution flags
@@ -1368,6 +3050,12 @@ type Task struct {
 	CompletedAt *time.Time
 }
 
+// EngineBlocked reports whether the admitting deployment marked this task's
+// statement blocked by the engine.
+func (t Task) EngineBlocked() bool {
+	return strings.EqualFold(t.ExecutionMode, "blocked")
+}
+
 // TaskFilter specifies criteria for listing tasks.
 type TaskFilter struct {
 	Repository       string    // Filter by repository (optional)
@@ -1375,6 +3063,35 @@ type TaskFilter struct {
 	IncludeCompleted bool      // Include terminal states (default: active only)
 	Since            time.Time // Only tasks started after this time (optional)
 }
+
+// SummaryRotatedPast is the SummarizedState of a summary marker a resume
+// rotation rotated past after the apply had already reached its next terminal
+// state, so the summary it records describes no state the apply is in. The
+// marker stays active, so the next resume still rotates on it, but it names no
+// terminal state: the publish of the state the apply reached reclaims it, and
+// summary reconciliation posts that summary when the publish already lost its
+// claim to the marker.
+const SummaryRotatedPast = "rotated_past"
+
+// ResumeSummarySettlement is what a resume rotation's write did to the summary
+// marker it rotated for.
+type ResumeSummarySettlement int
+
+const (
+	// ResumeSummaryLeftInPlace means the marker no longer records the summary
+	// the rotation rotated for: it was already consumed, or a later terminal
+	// publish has claimed or posted it. The write left it alone.
+	ResumeSummaryLeftInPlace ResumeSummarySettlement = iota
+	// ResumeSummaryConsumed means the apply was still active, so the write
+	// superseded the marker and the apply's next terminal publish claims a
+	// fresh summary.
+	ResumeSummaryConsumed
+	// ResumeSummaryRotatedPast means the apply had already reached its next
+	// terminal state, so the write marked the marker SummaryRotatedPast: it
+	// stays active for the next resume and no longer blocks that state's
+	// summary.
+	ResumeSummaryRotatedPast
+)
 
 // ApplyComment tracks a GitHub PR comment associated with an apply.
 type ApplyComment struct {
@@ -1400,13 +3117,41 @@ type ApplyComment struct {
 	// empty: the comment still predates whatever phase the apply is in now.
 	PostedPhase *string
 
-	// PendingFreezeCommentID records the GitHub comment ID of a progress
-	// comment this row's comment superseded whose frozen rendering has not yet
-	// landed on GitHub. It is written in the same upsert that tracks the
-	// successor, so a failed freeze edit (or a pod dying before it) leaves a
-	// durable marker any later observer can reconcile; it is cleared once the
-	// freeze lands. Nil means no freeze is owed.
+	// PostedCutoverOperationID records which rollout member's cutover a
+	// progress comment posted at or past a deferred cutover tracks: the
+	// operation the apply's cutover request was bound to at post time. A
+	// cutover request is apply-level and is re-bound to each member in turn,
+	// so the phase alone cannot tell one member's cutover from the next; a
+	// request bound to a different member than the tracked comment records is
+	// a cutover the comment does not track yet. Nil when the comment tracks no
+	// member's cutover, including an apply whose cutover request names none.
+	PostedCutoverOperationID *int64
+
+	// PendingFreezeCommentID is the owed-freeze marker an earlier release
+	// wrote: the GitHub comment ID of a superseded progress comment whose
+	// frozen rendering had not landed. That release did not store the frozen
+	// body, so finishing its marker reads the comment from GitHub to tell
+	// whether the freeze already landed. The current release never sets it;
+	// it records owed freezes in FreezeCommentID instead. The column is being
+	// retired; docs/storage-schema.md ("Retiring a column") has its plan.
 	PendingFreezeCommentID *int64
+
+	// FreezeCommentID records the GitHub comment ID of a progress comment
+	// this row's comment superseded whose frozen rendering has not yet landed
+	// on GitHub. It is written in the same upsert that tracks the successor,
+	// so a failed freeze edit (or a pod dying before it) leaves a durable
+	// marker any later observer can reconcile; it is cleared, together with
+	// FrozenBody, once the freeze lands. Nil means no freeze is owed. It is a
+	// separate column from PendingFreezeCommentID so a release that predates
+	// stored frozen bodies never acts on a freeze this release owes.
+	FreezeCommentID *int64
+
+	// FrozenBody is the frozen rendering owed to FreezeCommentID, stored
+	// before the GitHub edit is attempted. A retry sends this body again
+	// instead of reading the comment back, so retrying is idempotent whether
+	// or not an earlier edit landed. Nil means the body has not been rendered
+	// yet, which also means no edit for this freeze has been attempted.
+	FrozenBody *string
 
 	// EditCount tracks how many times this comment was edited.
 	EditCount int
@@ -1419,6 +3164,17 @@ type ApplyComment struct {
 	// the GitHub comment are kept; SchemaBot just no longer treats it as the active
 	// comment for its state. Nil means active.
 	SupersededAt *time.Time
+
+	// SummarizedState is, on the summary marker, the terminal apply state its
+	// posted summary describes. A stopped apply can be started and reach
+	// another terminal state, and the marker of the stop's summary can still
+	// be active when it does, so the state is what tells the summary the
+	// current terminal state is owed from one already posted for it.
+	// SummaryRotatedPast when a resume rotated past the summary after the
+	// apply had already reached its next terminal state. Nil on other comment
+	// states, on a claim sentinel, and on a marker recorded before the state
+	// was tracked.
+	SummarizedState *string
 
 	// CreatedAt is when the comment was first posted.
 	CreatedAt time.Time
@@ -1466,6 +3222,23 @@ type PlanComment struct {
 	// GitHubNodeID is the GraphQL node ID required by the minimizeComment
 	// mutation.
 	GitHubNodeID string
+
+	// UpToDate records that the comment showed nothing to act on: no changes,
+	// rollout work, errors, drift, or base-schema notice. A later plan that
+	// flips between nothing to act on and something to act on replaces the
+	// comment even when the schema inputs did not change. The bit does not compare the DDL itself:
+	// two plans that both have work count as the same outcome. False is the
+	// safe default: a comment not known to be up to date is replaced by an
+	// up-to-date plan.
+	UpToDate bool
+
+	// BaseSchemaNotice records that the comment warned the base branch has
+	// newer changes to the schema, or that it could not check. The base branch
+	// moves without a push to the PR, so a later plan whose notice differs
+	// replaces the comment even when the schema inputs did not change. False
+	// is the right default for a comment recorded without it: such a comment
+	// showed no notice.
+	BaseSchemaNotice bool
 
 	// MinimizedAt is set only after the GitHub minimize call succeeded. Nil
 	// means the comment was not minimized — including after a failed
@@ -1529,6 +3302,20 @@ type ApplyLog struct {
 	// TaskID points to tasks.id (optional, for task-specific events).
 	TaskID *int64
 
+	// ApplyOperationID points to apply_operations.id: the operation whose
+	// drive wrote the entry. Append fills it from the operation lease on the
+	// context when the caller leaves it unset, so every entry an
+	// operation-scoped drive writes is attributed to its operation, including
+	// the ones no single task owns. Nil for an entry about the whole apply.
+	ApplyOperationID *int64
+
+	// ApplyWide marks an entry about the whole apply that an operation's drive
+	// writes under its own lease, such as the parent state it projects from
+	// every operation. Append leaves ApplyOperationID nil for it, so a read
+	// scoped to any one target still shows it. It is not stored: an entry
+	// with no operation and no task is how storage records an apply-wide one.
+	ApplyWide bool
+
 	// Level is the log level: "debug", "info", "warn", "error".
 	Level string
 
@@ -1553,6 +3340,100 @@ type ApplyLog struct {
 	CreatedAt time.Time
 }
 
+// LogOperationsOnTarget returns the ApplyLogFilter.OperationIDs of a log read
+// scoped to target: the IDs of the apply's operations that run on it, or nil
+// when none does. The IDs stay explicit even when every operation the caller
+// listed runs on target, since another target's operation can join the apply
+// between that listing and the log read.
+func LogOperationsOnTarget(ops []*ApplyOperation, target string) []int64 {
+	var operationIDs []int64
+	for _, op := range OperationsOnTarget(ops, target) {
+		operationIDs = append(operationIDs, op.ID)
+	}
+	return operationIDs
+}
+
+// DistinctOperationTargets lists the distinct targets of ops in sorted order.
+// An operation that names no target adds none.
+func DistinctOperationTargets(ops []*ApplyOperation) []string {
+	seen := make(map[string]bool, len(ops))
+	var targets []string
+	for _, op := range ops {
+		if op.Target != "" && !seen[op.Target] {
+			seen[op.Target] = true
+			targets = append(targets, op.Target)
+		}
+	}
+	slices.Sort(targets)
+	return targets
+}
+
+// OperationsOnTarget keeps the operations of ops that run on target.
+func OperationsOnTarget(ops []*ApplyOperation, target string) []*ApplyOperation {
+	var onTarget []*ApplyOperation
+	for _, op := range ops {
+		if op.Target == target {
+			onTarget = append(onTarget, op)
+		}
+	}
+	return onTarget
+}
+
+// OperationShard returns the shard a sharded work operation runs on: the shard
+// of its ShardOperationKey, on its own or behind the operation's target, as
+// state.ShardWorkKey reads it. An operation that covers no single shard (a
+// whole-target key, a rollout step, a group finalizer) reports false. No
+// component can contain the delimiter, so the component count tells the key
+// shapes apart, with one exception: a group finalizer behind its target
+// ("shop-002/main/group_finalizer") has as many components as a shard key on
+// its own, so the operation's kind rules it out.
+func OperationShard(kind, key, target string) (string, bool) {
+	if kind == ApplyOperationKindGroupFinalizer {
+		return "", false
+	}
+	// A key whose namespace happens to equal the target ("main/-80/orders" on
+	// target "main") is a shard key on its own, so the target prefix is
+	// stripped only when what remains is a whole shard key.
+	if target != "" {
+		if rest, ok := strings.CutPrefix(key, target+OperationKeyDelimiter); ok {
+			if _, shard, _, ok := state.ShardWorkKey(rest); ok {
+				return shard, true
+			}
+		}
+	}
+	_, shard, _, ok := state.ShardWorkKey(key)
+	return shard, ok
+}
+
+// LogOperationsOnShard returns the ApplyLogFilter.OperationIDs of a log read
+// scoped to shard: the IDs of the operations whose work runs on it, or nil when
+// none does. A read that also names a target narrows ops to it first, since a
+// shard name such as "-80" repeats across targets.
+func LogOperationsOnShard(ops []*ApplyOperation, shard string) []int64 {
+	var operationIDs []int64
+	for _, op := range ops {
+		if opShard, ok := OperationShard(op.OperationKind, op.OperationKey, op.Target); ok && opShard == shard {
+			operationIDs = append(operationIDs, op.ID)
+		}
+	}
+	return operationIDs
+}
+
+// DistinctOperationShards lists the distinct shards ops' keys scope them to, in
+// sorted order. An operation that covers no single shard adds none.
+func DistinctOperationShards(ops []*ApplyOperation) []string {
+	seen := make(map[string]bool, len(ops))
+	var shards []string
+	for _, op := range ops {
+		if shard, ok := OperationShard(op.OperationKind, op.OperationKey, op.Target); ok && !seen[shard] {
+			seen[shard] = true
+			shards = append(shards, shard)
+		}
+	}
+	slices.Sort(shards)
+	return shards
+}
+
 // ApplyLogFilter specifies criteria for listing apply logs.
 type ApplyLogFilter struct {
 	ApplyID   int64  // Required: filter by apply
@@ -1560,6 +3441,12 @@ type ApplyLogFilter struct {
 	Level     string // Optional: filter by level
 	EventType string // Optional: filter by event type
 	Limit     int    // Optional: limit results (default 100)
+
+	// OperationIDs, when non-empty, keeps the entries attributed to one of
+	// these operations, written by the operation's drive or about one of its
+	// tasks, plus the entries about the whole apply, which name no operation
+	// and no task. Entries attributed to any other operation are left out.
+	OperationIDs []int64
 }
 
 // EngineResumeState stores opaque resume data owned by the engine package.
@@ -1581,9 +3468,11 @@ const (
 //   - WebhookEventFailed: the delivery exhausted its retry budget (or a
 //     reconciler sweep terminalized a wedged row), but a later attempt could
 //     still succeed — the cause was transient or unproven. GitHub Redeliver
-//     reopens it, and when the row is synthesized
-//     (SynthesizedWebhookDeliveryIDPrefix) the reconciler re-synthesizes its
-//     head instead, since no Redeliver lever exists for a synthesized GUID.
+//     reopens it. A synthesized row (SynthesizedWebhookDeliveryIDPrefix) has
+//     no Redeliver lever, so the reconciler re-synthesizes its head at once;
+//     an organic row stops covering its head after
+//     WebhookEventFailedCoverageCoolOff, so the reconciler re-plans it even
+//     when nobody redelivers it.
 //   - WebhookEventFailedPermanent: the driver proved the delivery can never
 //     succeed for its head (a deterministic failure such as GitHub's per-PR
 //     file-listing cap), so it is dead-lettered. It counts as head coverage in
@@ -1598,9 +3487,12 @@ const (
 	WebhookEventFailedPermanent = "failed_permanent"
 
 	// WebhookEventSuperseded is the terminal state for an auto-plan delivery
-	// discarded at claim time because a newer covering delivery exists for the
-	// same pull request (see WebhookEventStore.SupersedeIfCovered). The row's
-	// work was never performed; the covering successor performs it instead.
+	// whose work was never performed: discarded at claim time because a newer
+	// covering delivery exists for the same pull request (see
+	// WebhookEventStore.SupersedeIfCovered), or found during processing to
+	// carry a head the pull request had already moved past (see
+	// WebhookEventStore.MarkSuperseded). The delivery for the newer head plans
+	// it instead.
 	WebhookEventSuperseded = "superseded"
 )
 
@@ -1608,10 +3500,28 @@ const (
 // webhook reconciler for synthesized recovery rows, distinguishing them from
 // organic GitHub delivery GUIDs. The distinction is behavioral, not
 // cosmetic: a terminally failed organic row has a GitHub Redeliver lever, so
-// it still covers its head, while a terminally failed synthesized row has no
-// such lever and must not — the inbox coverage query (HasEventForHead) keys
-// its failed-row exclusion off this prefix.
+// it covers its head for WebhookEventFailedCoverageCoolOff, while a terminally
+// failed synthesized row has no such lever and covers nothing — the inbox
+// coverage query (HasEventForHead) keys its failed-row exclusion off this
+// prefix.
 const SynthesizedWebhookDeliveryIDPrefix = "recon:"
+
+// WebhookEventFailedCoverageCoolOff is how long a failed organic auto-plan
+// delivery keeps covering its head after it failed. Within the window an
+// operator can still use GitHub Redeliver, and the reconciler leaves the head
+// alone. Once the window passes, HasEventForHead stops counting the row, so
+// the reconciler (or a check_suite recovery) enqueues a synthesized recovery
+// delivery and the PR is planned without anyone having to notice the failure.
+// The failure was transient or unproven, so a later attempt can succeed; a
+// failure the driver proved deterministic is dead-lettered as
+// WebhookEventFailedPermanent instead and covers its head for good.
+//
+// The window is the earliest a recovery can start, not when it starts. The
+// reconciler acts on the first scan that reaches the head after the window,
+// so the wait is the window plus up to one reconcile interval, and longer
+// for a head deep in a busy repository's open PR listing, which a scan
+// reaches once per cycle rather than once per pass.
+const WebhookEventFailedCoverageCoolOff = 30 * time.Minute
 
 // AutoPlanPullRequestActions are the pull_request actions that trigger
 // auto-plan for a PR head. This is the single source for every layer that
@@ -1630,6 +3540,12 @@ var AutoPlanPullRequestActions = []string{"opened", "synchronize", "reopened"}
 // always run.
 const PullRequestClosedAction = "closed"
 
+// PullRequestSynchronizeAction is the pull_request action GitHub delivers when
+// new commits are pushed to a PR's head branch, force-pushes included. Pushes
+// arrive in bursts, so it is the one auto-plan action a webhook handler may
+// hold back for a quiet period before a driver can claim it.
+const PullRequestSynchronizeAction = "synchronize"
+
 // WebhookEventStatesAll lists every canonical webhook inbox state, ordered from
 // earliest to terminal. Use it to enumerate states for metrics and stats so a
 // series is always present even when a state is momentarily empty.
@@ -1637,6 +3553,19 @@ var WebhookEventStatesAll = []string{
 	WebhookEventPending,
 	WebhookEventProcessing,
 	WebhookEventFailedRetryable,
+	WebhookEventCompleted,
+	WebhookEventFailed,
+	WebhookEventFailedPermanent,
+	WebhookEventSuperseded,
+}
+
+// WebhookEventStatesTerminal lists the webhook inbox states no driver or sweep
+// moves a row out of. Only an explicit GitHub Redeliver reopens such a row, so
+// these are the only states retention may delete. A completed or permanently
+// failed row is also what HasEventForHead counts as coverage for its head, so
+// DeleteTerminalOlderThan keeps the newest covering row of each pull request.
+// Purging never makes an unplanned head read as planned.
+var WebhookEventStatesTerminal = []string{
 	WebhookEventCompleted,
 	WebhookEventFailed,
 	WebhookEventFailedPermanent,
@@ -1651,9 +3580,13 @@ type WebhookInboxStats struct {
 	// state momentarily empties.
 	CountsByState map[string]int64
 
+	// ClaimableDepth counts rows ready for FindNext now: due pending/retryable
+	// deliveries and expired processing leases with attempts remaining.
+	ClaimableDepth int64
+
 	// OldestClaimableAge is how long the oldest ready-to-claim-but-unclaimed row
-	// (pending with no future not-before time, or retryable with an elapsed
-	// retry window) has been claimable. Age is measured from when the row
+	// (due pending/retryable work or an expired processing lease under the
+	// attempt cap) has been claimable. Age is measured from when the row
 	// became claimable — the later of receipt and its retry_after — not from
 	// receipt, so a row that spent time deliberately deferred does not report
 	// its grace period as backlog. It is the inbox's backlog latency; zero

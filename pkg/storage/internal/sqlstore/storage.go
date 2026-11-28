@@ -8,6 +8,7 @@ package sqlstore
 import (
 	"context"
 	"database/sql"
+	"log/slog"
 
 	"github.com/block/schemabot/pkg/namedlock"
 	"github.com/block/schemabot/pkg/storage"
@@ -15,6 +16,7 @@ import (
 
 // Storage implements the storage.Storage interface over database/sql.
 type Storage struct {
+	changeEvents      *changeEventRecorder
 	db                *rebindDB
 	locks             *lockStore
 	plans             *planStore
@@ -27,8 +29,11 @@ type Storage struct {
 	applyOperations   *applyOperationStore
 	checks            *checkStore
 	settings          *settingsStore
-	webhookEvents     *webhookEventStore
+	freezes           *freezeStore
+	freezeOverrides   *freezeOverrideStore
 	mergeGateRequests *mergeGateRequestStore
+	webhookEvents     *webhookEventStore
+	driverPools       *driverPoolStore
 }
 
 var _ storage.Storage = (*Storage)(nil)
@@ -84,22 +89,36 @@ func NewWithDependencies(deps Dependencies) *Storage {
 	if maxDriversPerApply <= 0 {
 		maxDriversPerApply = storage.DefaultMaxDriversPerApply
 	}
-	return &Storage{
+	store := &Storage{
 		db:                rdb,
-		locks:             &lockStore{db: rdb, dialect: deps.Dialect, classifier: deps.Classifier},
+		locks:             &lockStore{db: rdb, dialect: deps.Dialect, identity: deps.Identity, classifier: deps.Classifier},
 		plans:             &planStore{db: rdb, identity: deps.Identity, classifier: deps.Classifier},
 		applies:           &applyStore{db: rdb, dialect: deps.Dialect, identity: deps.Identity, locker: deps.Locker, classifier: deps.Classifier},
-		tasks:             &taskStore{db: rdb, dialect: deps.Dialect, identity: deps.Identity, locker: deps.Locker},
-		applyLogs:         &applyLogStore{db: rdb, identity: deps.Identity},
-		controlRequests:   &controlRequestStore{db: rdb, identity: deps.Identity, classifier: deps.Classifier, dialect: deps.Dialect},
+		tasks:             &taskStore{db: rdb, dialect: deps.Dialect, identity: deps.Identity, locker: deps.Locker, classifier: deps.Classifier},
+		applyLogs:         &applyLogStore{db: rdb, dialect: deps.Dialect, identity: deps.Identity},
+		controlRequests:   &controlRequestStore{db: rdb, identity: deps.Identity, classifier: deps.Classifier, dialect: deps.Dialect, locker: deps.Locker},
 		applyComments:     &applyCommentStore{db: rdb, dialect: deps.Dialect},
 		planComments:      &planCommentStore{db: rdb, identity: deps.Identity, dialect: deps.Dialect},
 		applyOperations:   &applyOperationStore{db: rdb, dialect: deps.Dialect, identity: deps.Identity, locker: deps.Locker, classifier: deps.Classifier, maxDriversPerApply: maxDriversPerApply},
 		checks:            &checkStore{db: rdb, dialect: deps.Dialect, classifier: deps.Classifier},
-		settings:          &settingsStore{db: rdb, dialect: deps.Dialect},
-		webhookEvents:     &webhookEventStore{db: rdb, dialect: deps.Dialect, identity: deps.Identity, classifier: deps.Classifier},
+		settings:          &settingsStore{db: rdb, dialect: deps.Dialect, classifier: deps.Classifier},
+		freezes:           &freezeStore{db: rdb, dialect: deps.Dialect, identity: deps.Identity, classifier: deps.Classifier},
+		freezeOverrides:   &freezeOverrideStore{db: rdb, dialect: deps.Dialect, identity: deps.Identity, classifier: deps.Classifier},
 		mergeGateRequests: &mergeGateRequestStore{db: rdb, dialect: deps.Dialect, identity: deps.Identity, classifier: deps.Classifier},
+		webhookEvents:     &webhookEventStore{db: rdb, dialect: deps.Dialect, identity: deps.Identity, classifier: deps.Classifier},
+		driverPools:       &driverPoolStore{db: rdb, dialect: deps.Dialect},
 	}
+	if deps.Options.ChangeEvents != nil {
+		logger := deps.Options.ChangeEventLog
+		if logger == nil {
+			logger = slog.Default()
+		}
+		events := &changeEventRecorder{store: store, sender: deps.Options.ChangeEvents, app: deps.Options.ChangeEventApp, logger: logger}
+		store.changeEvents = events
+		store.applies.events = events
+		store.applyOperations.events = events
+	}
+	return store
 }
 
 // Locks returns the lock store.
@@ -157,6 +176,16 @@ func (s *Storage) Settings() storage.SettingsStore {
 	return s.settings
 }
 
+// Freezes returns the environment freeze store.
+func (s *Storage) Freezes() storage.FreezeStore {
+	return s.freezes
+}
+
+// FreezeOverrides returns the freeze override request store.
+func (s *Storage) FreezeOverrides() storage.FreezeOverrideStore {
+	return s.freezeOverrides
+}
+
 // WebhookEvents returns the durable webhook event inbox store.
 func (s *Storage) WebhookEvents() storage.WebhookEventStore {
 	return s.webhookEvents
@@ -165,6 +194,11 @@ func (s *Storage) WebhookEvents() storage.WebhookEventStore {
 // MergeGateRequests returns the durable merge gate request store.
 func (s *Storage) MergeGateRequests() storage.MergeGateRequestStore {
 	return s.mergeGateRequests
+}
+
+// DriverPools returns the store of each server's driver pool.
+func (s *Storage) DriverPools() storage.DriverPoolStore {
+	return s.driverPools
 }
 
 // Ping verifies the database connection is alive.

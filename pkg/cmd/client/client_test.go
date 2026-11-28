@@ -1,7 +1,9 @@
 package client
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -59,21 +61,24 @@ func TestLogRequestQueryValuesAreEncoded(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests = append(requests, r.Clone(t.Context()))
 		w.Header().Set("Content-Type", "application/json")
-		_, err := w.Write([]byte(`{"logs":[],"sources":[],"errors":[]}`))
-		require.NoError(t, err)
+		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{"logs": []any{}, "sources": []any{}, "errors": []any{}, "target": r.URL.Query().Get("target"), "shard": r.URL.Query().Get("shard")}))
 	}))
 	t.Cleanup(server.Close)
 
-	_, err := GetLogs(server.URL, "", "", "apply/a & b", 17)
+	_, err := GetLogs(server.URL, "", "", "apply/a & b", LogScope{Target: "shop/a & b", Shard: "-80"}, 17)
 	require.NoError(t, err)
-	_, err = GetDeploymentLogs(server.URL, "apply/a & b", "data plane/one", 23)
+	_, err = GetDeploymentLogs(server.URL, "apply/a & b", "data plane/one", LogScope{Target: "shop/a & b", Shard: "80-"}, 23)
 	require.NoError(t, err)
 	require.Len(t, requests, 2)
 	assert.Equal(t, "apply/a & b", requests[0].URL.Query().Get("apply_id"))
 	assert.Equal(t, "17", requests[0].URL.Query().Get("limit"))
+	assert.Equal(t, "shop/a & b", requests[0].URL.Query().Get("target"))
+	assert.Equal(t, "-80", requests[0].URL.Query().Get("shard"))
 	assert.Equal(t, "apply/a & b", requests[1].URL.Query().Get("apply_id"))
 	assert.Equal(t, "data plane/one", requests[1].URL.Query().Get("deployment"))
 	assert.Equal(t, "23", requests[1].URL.Query().Get("limit"))
+	assert.Equal(t, "shop/a & b", requests[1].URL.Query().Get("target"))
+	assert.Equal(t, "80-", requests[1].URL.Query().Get("shard"))
 }
 
 func TestCallPullSchemaAPIError(t *testing.T) {
@@ -183,23 +188,182 @@ func TestCheckActiveSchemaChangeRequestsActiveOnly(t *testing.T) {
 	assert.Equal(t, "staging", gotEnvironment)
 }
 
-// The preflight compares the operator's flags against stored keys, which the
-// server returns canonically, so a database or environment typed in a different
-// case must still find the busy apply rather than report the database idle.
+// The preflight compares the operator's flags against stored keys. Either side
+// can arrive in a different case — the flags as typed, a stored row in the
+// spelling it was written with before storage folded its keys — and the busy
+// apply must be found either way rather than the database reported idle.
 func TestCheckActiveSchemaChangeFoldsKeysBeforeComparing(t *testing.T) {
+	cases := map[string]struct {
+		stored                string
+		database, environment string
+	}{
+		"flags typed in another case":        {stored: `"database":"orders","environment":"staging"`, database: "Orders", environment: "Staging"},
+		"stored row spelled in another case": {stored: `"database":"Orders","environment":"Staging"`, database: "orders", environment: "staging"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, err := w.Write([]byte(`{"active_count":1,"limit":1000,"applies":[` +
+					`{"apply_id":"apply-busy",` + tc.stored + `,"state":"running"}]}`))
+				assert.NoError(t, err)
+			}))
+			t.Cleanup(server.Close)
+
+			active, err := CheckActiveSchemaChange(server.URL, tc.database, tc.environment)
+			require.NoError(t, err)
+			require.NotNil(t, active)
+			assert.Equal(t, "apply-busy", active.ApplyID)
+			assert.Equal(t, "running", active.State)
+		})
+	}
+}
+
+// pagedActiveServer serves active applies in pages of the given size from
+// apply-1 on, echoing starting_after as a paging server does, and records each
+// request's starting_after. The matching apply is the one named busy; every
+// other apply belongs to another database, as a server that ignores the
+// database filter would list them. Every page must ask for the active applies
+// of database orders in staging, on the given deployment.
+func pagedActiveServer(t *testing.T, total, pageSize int, busy, deployment string, requests *[]string) *httptest.Server {
+	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		assert.Equal(t, "true", query.Get("active"), "every page asks only for active applies")
+		assert.Equal(t, "orders", query.Get("database"), "every page is narrowed to the database")
+		assert.Equal(t, "staging", query.Get("environment"))
+		assert.Equal(t, deployment, query.Get("deployment"), "every page keeps the deployment filter")
+		after := query.Get("starting_after")
+		*requests = append(*requests, after)
+		start := 0
+		if after != "" {
+			_, err := fmt.Sscanf(after, "apply-%d", &start)
+			assert.NoError(t, err)
+		}
+		resp := apitypes.StatusResponse{Limit: pageSize, StartingAfter: after}
+		for n := start + 1; n <= total && len(resp.Applies) < pageSize; n++ {
+			id := fmt.Sprintf("apply-%d", n)
+			database := "billing"
+			if id == busy {
+				database = "orders"
+			}
+			resp.Applies = append(resp.Applies, &apitypes.ActiveApplyResponse{ApplyID: id, Database: database, Environment: "staging", State: "running"})
+		}
+		resp.HasMore = start+len(resp.Applies) < total
 		w.Header().Set("Content-Type", "application/json")
-		_, err := w.Write([]byte(`{"active_count":1,"limit":1000,"applies":[` +
-			`{"apply_id":"apply-busy","database":"orders","environment":"staging","state":"running"}]}`))
+		assert.NoError(t, json.NewEncoder(w).Encode(resp))
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+// The preflight keeps reading while the server reports more active applies, so
+// a busy database whose apply is not on the first page is still found.
+func TestCheckActiveSchemaChangeFindsAnApplyOnALaterPage(t *testing.T) {
+	var requests []string
+	server := pagedActiveServer(t, 5, 2, "apply-5", "", &requests)
+
+	active, err := CheckActiveSchemaChange(server.URL, "orders", "staging")
+	require.NoError(t, err)
+	require.NotNil(t, active)
+	assert.Equal(t, "apply-5", active.ApplyID)
+	assert.Equal(t, "running", active.State)
+	assert.Equal(t, []string{"", "apply-2", "apply-4"}, requests, "each page continues after the last apply of the one before")
+}
+
+// A preflight scoped to one deployment keeps that filter on every page it
+// reads, so a later page lists the same deployment's applies.
+func TestCheckActiveSchemaChangeOnDeploymentPagesWithTheDeploymentFilter(t *testing.T) {
+	var requests []string
+	server := pagedActiveServer(t, 5, 2, "apply-5", "eu", &requests)
+
+	active, err := CheckActiveSchemaChangeOnDeployment(server.URL, "orders", "staging", "EU")
+	require.NoError(t, err)
+	require.NotNil(t, active)
+	assert.Equal(t, "apply-5", active.ApplyID)
+	assert.Equal(t, []string{"", "apply-2", "apply-4"}, requests)
+}
+
+// A server that echoes the anchor but serves the same page again would keep the
+// preflight asking for it until the page bound. The repeat is an error as soon
+// as it is seen.
+func TestCheckActiveSchemaChangeErrorsWhenAPageRepeats(t *testing.T) {
+	var requests int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.Header().Set("Content-Type", "application/json")
+		assert.NoError(t, json.NewEncoder(w).Encode(apitypes.StatusResponse{
+			StartingAfter: r.URL.Query().Get("starting_after"),
+			HasMore:       true,
+			Applies:       []*apitypes.ActiveApplyResponse{{ApplyID: "apply-1", Database: "billing", Environment: "staging", State: "running"}},
+		}))
+	}))
+	t.Cleanup(server.Close)
+
+	active, err := CheckActiveSchemaChange(server.URL, "orders", "staging")
+	require.Error(t, err)
+	assert.Nil(t, active)
+	assert.Contains(t, err.Error(), "served the page ending at apply apply-1 again")
+	assert.Equal(t, 2, requests, "the repeat is caught on the second page")
+}
+
+// Having read every page without finding the database is the only way the
+// preflight reports it idle.
+func TestCheckActiveSchemaChangeReportsIdleOnlyAfterReadingEveryPage(t *testing.T) {
+	var requests []string
+	server := pagedActiveServer(t, 5, 2, "", "", &requests)
+
+	active, err := CheckActiveSchemaChange(server.URL, "orders", "staging")
+	require.NoError(t, err)
+	assert.Nil(t, active)
+	assert.Equal(t, []string{"", "apply-2", "apply-4"}, requests)
+}
+
+// A server that predates paging ignores starting_after and serves its first page
+// again. That page is not the one after the anchor, so the preflight errors
+// rather than reporting a database idle that it never saw the rest of.
+func TestCheckActiveSchemaChangeErrorsWhenTheServerIgnoresPaging(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, err := w.Write([]byte(`{"has_more":true,"applies":[` +
+			`{"apply_id":"apply-1","database":"billing","environment":"staging","state":"running"}]}`))
 		assert.NoError(t, err)
 	}))
 	t.Cleanup(server.Close)
 
-	active, err := CheckActiveSchemaChange(server.URL, "Orders", "Staging")
-	require.NoError(t, err)
-	require.NotNil(t, active)
-	assert.Equal(t, "apply-busy", active.ApplyID)
-	assert.Equal(t, "running", active.State)
+	active, err := CheckActiveSchemaChange(server.URL, "orders", "staging")
+	require.Error(t, err)
+	assert.Nil(t, active)
+	assert.Contains(t, err.Error(), "the server did not continue after apply apply-1")
+}
+
+// A page that reports more applies but lists none gives nothing to continue
+// from, which is an error and not an idle database.
+func TestCheckActiveSchemaChangeErrorsWhenAMorePageIsEmpty(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, err := w.Write([]byte(`{"has_more":true,"applies":[]}`))
+		assert.NoError(t, err)
+	}))
+	t.Cleanup(server.Close)
+
+	active, err := CheckActiveSchemaChange(server.URL, "orders", "staging")
+	require.Error(t, err)
+	assert.Nil(t, active)
+	assert.Contains(t, err.Error(), "listed none to continue from")
+}
+
+// The page bound ends an endless listing with an error rather than a silent
+// "no active schema change".
+func TestCheckActiveSchemaChangeErrorsAtThePageBound(t *testing.T) {
+	var requests []string
+	server := pagedActiveServer(t, maxActiveSchemaChangePages+5, 1, "", "", &requests)
+
+	active, err := CheckActiveSchemaChange(server.URL, "orders", "staging")
+	require.Error(t, err)
+	assert.Nil(t, active)
+	assert.Contains(t, err.Error(), "stopped without reading them all")
+	assert.Len(t, requests, maxActiveSchemaChangePages)
 }
 
 func TestReadSchemaFiles_RegularDirectories(t *testing.T) {
@@ -317,7 +481,7 @@ func TestCallPlanAPI_IgnoreSoleFlatNamespace(t *testing.T) {
 	require.NoError(t, os.MkdirAll(dir, 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "users.sql"), []byte("CREATE TABLE users (id INT)"), 0o644))
 
-	_, ignored, err := CallPlanAPI("http://unreachable.invalid", "orders", "mysql", "development", dir, "", 0, []string{"orders"}, false)
+	_, ignored, err := CallPlanAPI("http://unreachable.invalid", "orders", "mysql", "development", dir, "", 0, PlanExclusions{Namespaces: []string{"orders"}}, false)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "after excluding ignored namespaces")
 	assert.Contains(t, err.Error(), "orders")
@@ -346,13 +510,64 @@ func TestCallPlanAPI_SendsIgnoredNamespaces(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	_, ignored, err := CallPlanAPI(server.URL, "orders", "mysql", "development", dir, "", 0, []string{"local_fixtures"}, false)
+	_, ignored, err := CallPlanAPI(server.URL, "orders", "mysql", "development", dir, "", 0, PlanExclusions{Namespaces: []string{"local_fixtures"}}, false)
 	require.NoError(t, err)
 
 	assert.Equal(t, []string{"local_fixtures"}, ignored)
 	assert.Equal(t, []string{"local_fixtures"}, gotReq.IgnoredNamespaces)
 	require.Contains(t, gotReq.SchemaFiles, "payments")
 	assert.NotContains(t, gotReq.SchemaFiles, "local_fixtures")
+}
+
+// ignore_tables cannot be expressed by omission the way ignore_namespaces can
+// — the tables live on the target, not in the repository — so the entries have
+// to reach the server on the request itself or the plan proposes dropping the
+// very tables the config withholds.
+func TestCallPlanAPI_SendsIgnoreTables(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "payments"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "payments", "users.sql"), []byte("CREATE TABLE users (id INT)"), 0o644))
+
+	var gotReq apitypes.PlanRequest
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&gotReq))
+		w.Header().Set("Content-Type", "application/json")
+		require.NoError(t, json.NewEncoder(w).Encode(apitypes.PlanResponse{}))
+	}))
+	t.Cleanup(server.Close)
+
+	_, _, err := CallPlanAPI(server.URL, "orders", "mysql", "development", dir, "", 0,
+		PlanExclusions{Tables: []string{"flyway_schema_history", "legacy_audit_log"}}, false)
+	require.NoError(t, err)
+
+	assert.Equal(t, []string{"flyway_schema_history", "legacy_audit_log"}, gotReq.IgnoreTables)
+	assert.Contains(t, gotReq.SchemaFiles, "payments",
+		"withholding a live table removes nothing from the declared schema")
+}
+
+// drop_tables reaches the server only on the request: the planner skips the
+// listed tables by name, so a request without the entries prints a clean plan
+// for a config that asks for a drop. A drop is not an exclusion, so the
+// entries never spill into ignore_tables.
+func TestCallPlanAPI_SendsDropTables(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "payments"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "payments", "users.sql"), []byte("CREATE TABLE users (id INT)"), 0o644))
+
+	var gotReq apitypes.PlanRequest
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&gotReq))
+		w.Header().Set("Content-Type", "application/json")
+		require.NoError(t, json.NewEncoder(w).Encode(apitypes.PlanResponse{}))
+	}))
+	t.Cleanup(server.Close)
+
+	_, _, err := CallPlanAPI(server.URL, "orders", "mysql", "development", dir, "", 0,
+		PlanExclusions{DropTables: []string{"_users_old"}}, false)
+	require.NoError(t, err)
+
+	assert.Equal(t, []string{"_users_old"}, gotReq.DropTables)
+	assert.Empty(t, gotReq.IgnoreTables, "a drop is not an exclusion")
 }
 
 // A plan made for an apply that will hand the engine every ALTER at once has
@@ -372,14 +587,97 @@ func TestCallPlanAPI_SendsGroupedExecution(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	_, _, err := CallPlanAPI(server.URL, "orders", "mysql", "development", dir, "", 0, nil, true)
+	_, _, err := CallPlanAPI(server.URL, "orders", "mysql", "development", dir, "", 0, PlanExclusions{}, true)
 	require.NoError(t, err)
 	assert.True(t, gotReq.GroupedExecution, "the grouping the apply will use reaches the server")
 
 	gotReq = apitypes.PlanRequest{}
-	_, _, err = CallPlanAPI(server.URL, "orders", "mysql", "development", dir, "", 0, nil, false)
+	_, _, err = CallPlanAPI(server.URL, "orders", "mysql", "development", dir, "", 0, PlanExclusions{}, false)
 	require.NoError(t, err)
 	assert.False(t, gotReq.GroupedExecution, "a caller that has not chosen leaves the plan on the ungrouped default")
+}
+
+// The server refuses a rollout-wide plan or apply of an environment with more
+// than one member unless the caller says it reads every member's plan. Each
+// helper says so only when its caller decides it: the helpers that take the
+// statement send exactly what they are given, and every other helper says it
+// does not, so a caller that never reads the rollout is refused rather than
+// shown the primary's plan as the whole rollout's.
+func TestPlanAndApplyHelpers_SendRendersRolloutOnlyWhenTheCallerSaysSo(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "payments"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "payments", "users.sql"), []byte("CREATE TABLE users (id INT)"), 0o644))
+	files := map[string]*apitypes.SchemaFiles{"payments": {Files: map[string]string{"users.sql": "CREATE TABLE users (id INT)"}}}
+
+	var sent struct {
+		path           string
+		rendersRollout bool
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			RendersRollout bool `json:"renders_rollout"`
+		}
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		sent.path, sent.rendersRollout = r.URL.Path, body.RendersRollout
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/apply" {
+			require.NoError(t, json.NewEncoder(w).Encode(apitypes.ApplyResponse{Accepted: true}))
+			return
+		}
+		require.NoError(t, json.NewEncoder(w).Encode(apitypes.PlanResponse{}))
+	}))
+	t.Cleanup(server.Close)
+
+	for _, tc := range []struct {
+		name     string
+		call     func() error
+		wantPath string
+		want     bool
+	}{
+		{"CallPlanAPI", func() error {
+			_, _, err := CallPlanAPI(server.URL, "orders", "mysql", "development", dir, "", 0, PlanExclusions{}, false)
+			return err
+		}, "/api/plan", false},
+		{"CallPlanAPIWithFiles", func() error {
+			_, err := CallPlanAPIWithFiles(server.URL, "orders", "mysql", "development", files, "", 0)
+			return err
+		}, "/api/plan", false},
+		{"CallPlanAPIForTarget for a caller that renders the rollout", func() error {
+			_, _, err := CallPlanAPIForTarget(server.URL, "orders", "mysql", "development", dir, "", 0, PlanExclusions{}, false, "", true)
+			return err
+		}, "/api/plan", true},
+		{"CallPlanAPIForTarget for a caller that does not", func() error {
+			_, _, err := CallPlanAPIForTarget(server.URL, "orders", "mysql", "development", dir, "", 0, PlanExclusions{}, false, "", false)
+			return err
+		}, "/api/plan", false},
+		{"CallPlanAPIWithContext for a caller that renders the rollout", func() error {
+			_, _, err := CallPlanAPIWithContext(t.Context(), server.URL, "orders", "mysql", "development", dir, "", 0, PlanExclusions{}, false, true)
+			return err
+		}, "/api/plan", true},
+		{"CallPlanAPIWithContext for a caller that does not", func() error {
+			_, _, err := CallPlanAPIWithContext(t.Context(), server.URL, "orders", "mysql", "development", dir, "", 0, PlanExclusions{}, false, false)
+			return err
+		}, "/api/plan", false},
+		{"CallApplyAPI", func() error {
+			_, err := CallApplyAPI(server.URL, "plan-1", "development", "", nil)
+			return err
+		}, "/api/apply", false},
+		{"CallApplyAPIForTarget for a caller that renders the rollout", func() error {
+			_, err := CallApplyAPIForTarget(server.URL, "plan-1", "development", "", "", true, nil)
+			return err
+		}, "/api/apply", true},
+		{"CallApplyAPIForTarget for a caller that does not", func() error {
+			_, err := CallApplyAPIForTarget(server.URL, "plan-1", "development", "", "", false, nil)
+			return err
+		}, "/api/apply", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sent.path, sent.rendersRollout = "", !tc.want
+			require.NoError(t, tc.call())
+			assert.Equal(t, tc.wantPath, sent.path)
+			assert.Equal(t, tc.want, sent.rendersRollout)
+		})
+	}
 }
 
 // A CLI owner is the ownership token the lock API matches byte-exactly against
@@ -402,4 +700,104 @@ func TestGenerateCLIOwnerIsCanonical(t *testing.T) {
 		owner := GenerateCLIOwner()
 		assert.Equal(t, storage.CanonicalKey(owner), owner)
 	})
+}
+
+// A server that predates scoped reads ignores target and shard and serves the
+// whole apply's log. The client refuses that answer rather than present every
+// target's or shard's entries as the one's history, and still accepts an
+// unscoped read from the same server.
+func TestScopedLogReadRefusesAnUnscopedAnswer(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, err := w.Write([]byte(`{"apply_id":"apply-a","logs":[],"sources":[],"errors":[]}`))
+		require.NoError(t, err)
+	}))
+	t.Cleanup(server.Close)
+
+	_, err := GetLogs(server.URL, "", "", "apply-a", LogScope{Target: "shop-002"}, 10)
+	require.ErrorContains(t, err, "does not support reading one target's logs")
+	_, err = GetDeploymentLogs(server.URL, "apply-a", "region-a", LogScope{Target: "shop-002"}, 10)
+	require.ErrorContains(t, err, "does not support reading one target's logs")
+	_, err = GetLogs(server.URL, "", "", "apply-a", LogScope{Shard: "-80"}, 10)
+	require.ErrorContains(t, err, "does not support reading one shard's logs and returned the whole apply's; upgrade the server or omit --shard")
+	_, err = GetDeploymentLogs(server.URL, "apply-a", "region-a", LogScope{Shard: "-80"}, 10)
+	require.ErrorContains(t, err, "does not support reading one shard's logs and returned the whole apply's; upgrade the server or omit --shard")
+
+	_, err = GetLogs(server.URL, "", "", "apply-a", LogScope{}, 10)
+	require.NoError(t, err)
+	_, err = GetDeploymentLogs(server.URL, "apply-a", "region-a", LogScope{}, 10)
+	require.NoError(t, err)
+}
+
+// A server that answers a shard read with another shard's log is refused too,
+// naming both shards, rather than shown as the requested shard's history.
+func TestScopedLogReadRefusesAnotherShardsAnswer(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, err := w.Write([]byte(`{"apply_id":"apply-a","shard":"80-","logs":[],"sources":[],"errors":[]}`))
+		require.NoError(t, err)
+	}))
+	t.Cleanup(server.Close)
+
+	_, err := GetLogs(server.URL, "", "", "apply-a", LogScope{Shard: "-80"}, 10)
+	require.EqualError(t, err, `the server answered a read of shard "-80" with shard "80-"'s logs`)
+	_, err = GetDeploymentLogs(server.URL, "apply-a", "region-a", LogScope{Shard: "-80"}, 10)
+	require.EqualError(t, err, `the server answered a read of shard "-80" with shard "80-"'s logs`)
+}
+
+// Cancelling the context abandons a log read that is still waiting on the
+// server, so a followed tail ends as soon as the operator interrupts it rather
+// than when the server answers or the request times out.
+func TestLogReadsStopWhenTheContextIsCancelled(t *testing.T) {
+	// cancelDeadline bounds how long a cancelled read may take to return. The
+	// server never answers on its own, so a read that ignores the context
+	// would wait for the client's request timeout instead.
+	const cancelDeadline = 5 * time.Second
+
+	reads := map[string]func(ctx context.Context, endpoint string) error{
+		"GetLogsCtx": func(ctx context.Context, endpoint string) error {
+			_, err := GetLogsCtx(ctx, endpoint, "", "", "apply-a", LogScope{}, 10)
+			return err
+		},
+		"GetDeploymentLogsCtx": func(ctx context.Context, endpoint string) error {
+			_, err := GetDeploymentLogsCtx(ctx, endpoint, "apply-a", "region-a", LogScope{}, 10)
+			return err
+		},
+	}
+	for name, read := range reads {
+		t.Run(name, func(t *testing.T) {
+			arrived := make(chan struct{}, 1)
+			release := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				arrived <- struct{}{}
+				select {
+				case <-r.Context().Done():
+				case <-release:
+				}
+			}))
+			t.Cleanup(server.Close)
+			// Cleanups run last-registered first, so the handler is released
+			// before the server waits for it to return.
+			t.Cleanup(func() { close(release) })
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- read(ctx, server.URL) }()
+
+			select {
+			case <-arrived:
+			case <-time.After(cancelDeadline):
+				require.FailNow(t, "the log read never reached the server")
+			}
+			cancel()
+
+			select {
+			case err := <-done:
+				require.ErrorIs(t, err, context.Canceled)
+			case <-time.After(cancelDeadline):
+				require.FailNow(t, "the log read kept waiting on the server after its context was cancelled")
+			}
+		})
+	}
 }

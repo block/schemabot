@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -12,6 +14,7 @@ import (
 
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 )
@@ -503,11 +506,11 @@ func TestReplanAndFilterTasks_FailsClosedOnDrift(t *testing.T) {
 }
 
 // The sequential resume loop re-plans each table right before applying it to
-// catch a cutover that raced the resume. tableStillNeedsChange must return the
-// DDL that re-plan would now apply so the loop can confirm it still matches the
+// catch a cutover that raced the resume. The re-plan must return the DDL it
+// would now apply so the loop can confirm it still matches the
 // reviewed DDL before applying — closing the window between the resume-entry
 // re-plan and this later per-task apply.
-func TestTableStillNeedsChange_ReturnsReplannedDDL(t *testing.T) {
+func TestResumeTaskReplan_ReturnsReplannedDDL(t *testing.T) {
 	store := &fakePlanStore{getFn: func(string) (*storage.Plan, error) { return nil, nil }}
 	c := newPlanMaterializeClientWithPlan(store, alterUsersEmailPlan())
 
@@ -521,8 +524,10 @@ func TestTableStillNeedsChange_ReturnsReplannedDDL(t *testing.T) {
 		DDL:            "ALTER TABLE `users` ADD COLUMN `email` varchar(255)",
 	}
 
-	replanned, needsChange, err := c.tableStillNeedsChange(t.Context(), apply, plan, task)
+	replanDDL, err := c.replanTargetSchema(t.Context(), apply, plan)
 	require.NoError(t, err)
+	verdict, key := replanVerdictForTask(replanDDL, c.enginePlansEachShard(), task)
+	needsChange, replanned := verdict == replanNeedsChange, replanDDL[key]
 	assert.True(t, needsChange)
 	assert.Equal(t, []string{"ALTER TABLE `users` ADD COLUMN `email` varchar(255)"}, replanned)
 	_, _, err = c.verifyReplannedTaskDDL(task, replanned, []*storage.Task{task})
@@ -530,9 +535,9 @@ func TestTableStillNeedsChange_ReturnsReplannedDDL(t *testing.T) {
 }
 
 // When the table has dropped out of the re-plan diff (its cutover completed) the
-// sequential loop treats it as already applied, so tableStillNeedsChange must
-// report that no change remains.
-func TestTableStillNeedsChange_TableAbsentReportsDone(t *testing.T) {
+// sequential loop treats it as already applied, so the re-plan must report that
+// no change remains.
+func TestResumeTaskReplan_TableAbsentReportsDone(t *testing.T) {
 	store := &fakePlanStore{getFn: func(string) (*storage.Plan, error) { return nil, nil }}
 	// Re-plan for a different table only: the task's table is no longer in the diff.
 	otherTablePlan := &engine.PlanResult{
@@ -557,17 +562,19 @@ func TestTableStillNeedsChange_TableAbsentReportsDone(t *testing.T) {
 		DDL:            "ALTER TABLE `users` ADD COLUMN `email` varchar(255)",
 	}
 
-	replanned, needsChange, err := c.tableStillNeedsChange(t.Context(), apply, plan, task)
+	replanDDL, err := c.replanTargetSchema(t.Context(), apply, plan)
 	require.NoError(t, err)
+	verdict, key := replanVerdictForTask(replanDDL, c.enginePlansEachShard(), task)
+	needsChange, replanned := verdict == replanNeedsChange, replanDDL[key]
 	assert.False(t, needsChange)
 	assert.Empty(t, replanned)
 }
 
 // If live drifts between resume entry and a later per-task apply, the re-plan the
 // sequential loop performs returns DDL that no longer matches the reviewed DDL.
-// tableStillNeedsChange surfaces that DDL and verifyReplannedTaskDDL fails closed
+// The re-plan surfaces that DDL and verifyReplannedTaskDDL fails closed
 // so the loop refuses to apply unreviewed DDL.
-func TestTableStillNeedsChange_DriftFailsClosed(t *testing.T) {
+func TestResumeTaskReplan_DriftFailsClosed(t *testing.T) {
 	store := &fakePlanStore{getFn: func(string) (*storage.Plan, error) { return nil, nil }}
 	drifted := &engine.PlanResult{
 		Changes: []engine.SchemaChange{{
@@ -591,8 +598,10 @@ func TestTableStillNeedsChange_DriftFailsClosed(t *testing.T) {
 		DDL:            "ALTER TABLE `users` ADD COLUMN `email` varchar(255)",
 	}
 
-	replanned, needsChange, err := c.tableStillNeedsChange(t.Context(), apply, plan, task)
+	replanDDL, err := c.replanTargetSchema(t.Context(), apply, plan)
 	require.NoError(t, err)
+	verdict, key := replanVerdictForTask(replanDDL, c.enginePlansEachShard(), task)
+	needsChange, replanned := verdict == replanNeedsChange, replanDDL[key]
 	require.True(t, needsChange)
 	_, _, err = c.verifyReplannedTaskDDL(task, replanned, []*storage.Task{task})
 	require.Error(t, err)
@@ -766,7 +775,7 @@ func TestResumeApplyPlanLoadStorageErrorStaysRecoverable(t *testing.T) {
 	observer := &terminalRecordingObserver{}
 	client.SetObserver(apply.ID, observer)
 
-	err := client.resumeApplyWithTasks(t.Context(), apply, tasks, nil, false, false)
+	err := client.resumeApplyWithTasks(t.Context(), apply, nil, tasks, nil, false, false)
 
 	require.ErrorIs(t, err, storageErr)
 	assert.ErrorContains(t, err, "apply-recover-plan")
@@ -777,15 +786,206 @@ func TestResumeApplyPlanLoadStorageErrorStaysRecoverable(t *testing.T) {
 	assert.Empty(t, observer.terminal, "a transient plan-load failure must not notify the terminal observer")
 }
 
+// stoppedApplyWithPendingStartFixture builds a stopped apply claimed for a
+// pending start — the stored row already moved to resuming, the drive still
+// holding the claim-time snapshot — whose `users` task rests stopped beside a
+// sibling task for `orders` in the given state. The sibling belongs to the same
+// operation. The plan store is scripted to fail, so a resume that goes on to
+// load its plan is told apart from one refused before it.
+func stoppedApplyWithPendingStartFixture(siblingState, siblingMessage string) (*LocalClient, *storage.Apply, []*storage.Task, *exactProgressApplyStore, *testControlRequestStore, error) {
+	planErr := errors.New("the resume must reach the plan load")
+	client, apply, tasks, applyStore := recoveryPlanLoadFixture(&scriptedPlanStore{err: planErr})
+	apply.State = state.Apply.Stopped
+	applyStore.apply = &storage.Apply{}
+	*applyStore.apply = *apply
+	applyStore.apply.State = state.Apply.Resuming
+	tasks[0].State = state.Task.Stopped
+	sibling := *tasks[0]
+	sibling.ID = 3
+	sibling.TaskIdentifier = "task-recover-plan-orders"
+	sibling.TableName = "orders"
+	sibling.State = siblingState
+	sibling.ErrorMessage = siblingMessage
+	tasks = append(tasks, &sibling)
+	client.storage.(*exactProgressStorage).tasks = &exactProgressTaskStore{tasks: tasks}
+	requests := pendingControlRequestStore(apply.ID, storage.ControlOperationStart)
+	client.storage.(*exactProgressStorage).controlRequests = requests
+	return client, apply, tasks, applyStore, requests, planErr
+}
+
+const duplicateKeyFailureMessage = "Existing rows hold duplicate values for a unique key. Resolve the duplicates before applying a change that adds or narrows that key."
+
+// An operator stops an apply whose `orders` table had already failed while
+// `users` was still to run, then starts it. The failure decided the schema
+// change before the stop, so the start must not re-plan the failed table and
+// run its statement again. The start is refused with the failure, the apply
+// records it in place of the stopped state, the stopped sibling settles failed
+// with the same reason, and the operator is told to plan the change again. No
+// plan is loaded and no engine work starts.
+func TestResumeStoppedApplyRefusesAStartOverAFailedTask(t *testing.T) {
+	client, apply, tasks, applyStore, requests, _ := stoppedApplyWithPendingStartFixture(state.Task.Failed, duplicateKeyFailureMessage)
+	observer := &terminalRecordingObserver{}
+	client.SetObserver(apply.ID, observer)
+
+	err := client.resumeApplyWithTasks(t.Context(), apply, nil, tasks, nil, false, false)
+
+	require.NoError(t, err)
+	want := "start refused: table orders failed before the apply was stopped (" + duplicateKeyFailureMessage + "); plan the schema change again and apply the new plan"
+	assert.Equal(t, state.Apply.Failed, applyStore.apply.State)
+	assert.Equal(t, want, applyStore.apply.ErrorMessage)
+	assert.Equal(t, state.Task.Failed, tasks[0].State, "the stopped sibling settles with the apply rather than staying resumable")
+	assert.Equal(t, want, tasks[0].ErrorMessage)
+	assert.Equal(t, duplicateKeyFailureMessage, tasks[1].ErrorMessage, "the failed task keeps its own reason")
+	require.Len(t, requests.requests, 1)
+	assert.Equal(t, storage.ControlRequestFailed, requests.requests[0].Status, "the start is answered, not left pending")
+	assert.Contains(t, requests.requests[0].ErrorMessage, want)
+	require.Len(t, observer.terminal, 1, "the failed outcome posts its summary")
+}
+
+// A stopped apply whose other table already completed is the usual shape a
+// start finds, and a completed sibling is no reason to refuse it: the resume
+// continues to the plan load with the start still pending for it.
+func TestResumeStoppedApplyStartIsNotRefusedByCompletedSibling(t *testing.T) {
+	client, apply, tasks, applyStore, requests, planErr := stoppedApplyWithPendingStartFixture(state.Task.Completed, "")
+
+	err := client.resumeApplyWithTasks(t.Context(), apply, nil, tasks, nil, false, false)
+
+	require.ErrorIs(t, err, planErr, "the start must not be refused; the resume continues to the plan load")
+	assert.Equal(t, state.Apply.Resuming, applyStore.apply.State)
+	assert.Empty(t, applyStore.apply.ErrorMessage)
+	assert.Equal(t, state.Task.Stopped, tasks[0].State)
+	assert.Equal(t, storage.ControlRequestPending, requests.requests[0].Status)
+}
+
+// A retryable failure is resumable by design — the next claim requeues the
+// task — so a retryable sibling beside a stopped table does not refuse the
+// start either; only a permanent failure does.
+func TestResumeStoppedApplyStartIsNotRefusedByRetryableSibling(t *testing.T) {
+	client, apply, tasks, applyStore, requests, planErr := stoppedApplyWithPendingStartFixture(state.Task.FailedRetryable, "engine busy")
+
+	err := client.resumeApplyWithTasks(t.Context(), apply, nil, tasks, nil, false, false)
+
+	require.ErrorIs(t, err, planErr, "the start must not be refused; the resume continues to the plan load")
+	assert.Equal(t, state.Apply.Resuming, applyStore.apply.State)
+	assert.Empty(t, applyStore.apply.ErrorMessage)
+	assert.Equal(t, state.Task.Stopped, tasks[0].State)
+	assert.Equal(t, storage.ControlRequestPending, requests.requests[0].Status)
+}
+
+// A rollout's start is claimed one operation at a time, so the drive that
+// refuses it holds an operation lease only and owns its operation's tasks, not
+// the parent row. The refusal fails the operation's tasks — the stopped
+// sibling with the refusal, the failed task keeping its own reason — and
+// returns without writing the parent or answering the start: the operator
+// derives the operation row from the tasks, projects the parent under the
+// rollout's failure policy (ST-1), and settles the start from the projected
+// outcome (SettlePendingStartForResolvedApply). No plan is loaded.
+func TestResumeStoppedOperationRefusesAStartOverAFailedTaskWithoutWritingTheParent(t *testing.T) {
+	client, apply, tasks, applyStore, requests, _ := stoppedApplyWithPendingStartFixture(state.Task.Failed, duplicateKeyFailureMessage)
+	observer := &terminalRecordingObserver{}
+	client.SetObserver(apply.ID, observer)
+	ctx := storage.WithOperationLease(t.Context(), storage.OperationLease{ApplyID: apply.ID, OperationID: *tasks[0].ApplyOperationID, Owner: "driver", Token: "token"})
+
+	err := client.resumeApplyWithTasks(ctx, apply, nil, tasks, nil, false, false)
+
+	require.NoError(t, err)
+	want := "start refused: table orders failed before the apply was stopped (" + duplicateKeyFailureMessage + "); plan the schema change again and apply the new plan"
+	assert.Equal(t, state.Task.Failed, tasks[0].State, "the operation's stopped task settles failed for the operator to derive the operation row from")
+	assert.Equal(t, want, tasks[0].ErrorMessage)
+	assert.Equal(t, duplicateKeyFailureMessage, tasks[1].ErrorMessage)
+	assert.Equal(t, state.Apply.Resuming, applyStore.apply.State, "the parent row is the projection's to write")
+	assert.Empty(t, applyStore.apply.ErrorMessage)
+	assert.Equal(t, storage.ControlRequestPending, requests.requests[0].Status, "the start is the projection's to settle from the parent's outcome")
+	assert.Empty(t, observer.terminal, "the summary posts from the projection, not from the operation drive")
+}
+
+// An operator stops a rollout in which one deployment's table had already
+// failed and another deployment's table was still running, then starts it.
+// The failed table belongs to a sibling operation, whose failure the rollout
+// projection weighs under the apply's failure policy (ST-1); it is not the
+// resumed operation's verdict, so the start is not refused and the resume
+// goes on to load its plan. The resume is proven to have continued by the
+// plan-load failure it runs into, which a refused start would never reach.
+//
+// No production drive loads two operations' tasks under a pending start: a
+// rollout's start is claimed per operation (ResumeApplyOperation), where the
+// failed deployment's own drive refuses it, and the whole-apply drive
+// (ResumeApply) is reached only by stop reconciliation, which consumes a
+// pending stop and stands down. This pins the one-operation check that keeps
+// the refusal to the drive's own operation should a whole-apply start drive
+// ever be added.
+func TestResumeStoppedRolloutStartIsNotRefusedBySiblingOperationFailure(t *testing.T) {
+	planErr := errors.New("the resume must reach the plan load")
+	client, apply, tasks, applyStore := recoveryPlanLoadFixture(&scriptedPlanStore{err: planErr})
+	apply.State = state.Apply.Stopped
+	applyStore.apply = &storage.Apply{}
+	*applyStore.apply = *apply
+	applyStore.apply.State = state.Apply.Resuming
+	siblingOperationID := int64(4)
+	sibling := *tasks[0]
+	sibling.ID = 3
+	sibling.ApplyOperationID = &siblingOperationID
+	sibling.TaskIdentifier = "task-recover-plan-sibling"
+	sibling.TableName = "orders"
+	sibling.State = state.Task.Failed
+	sibling.ErrorMessage = "Existing rows hold duplicate values for a unique key. Resolve the duplicates before applying a change that adds or narrows that key."
+	tasks = append(tasks, &sibling)
+	client.storage.(*exactProgressStorage).tasks = &exactProgressTaskStore{tasks: tasks}
+	requests := pendingControlRequestStore(apply.ID, storage.ControlOperationStart)
+	client.storage.(*exactProgressStorage).controlRequests = requests
+	observer := &terminalRecordingObserver{}
+	client.SetObserver(apply.ID, observer)
+
+	err := client.resumeApplyWithTasks(t.Context(), apply, nil, tasks, nil, false, false)
+
+	require.ErrorIs(t, err, planErr, "the start must not be refused; the resume continues to the plan load")
+	assert.Equal(t, state.Apply.Resuming, applyStore.apply.State, "the apply is not failed from the sibling's task")
+	assert.Empty(t, applyStore.apply.ErrorMessage)
+	require.Len(t, requests.requests, 1)
+	assert.Equal(t, storage.ControlRequestPending, requests.requests[0].Status, "the start stays pending for the resume it admitted")
+	assert.Empty(t, observer.terminal, "no terminal outcome is posted")
+}
+
+// A resume claim that finds a pending cancel against a schema change already
+// holding its revert window refuses the cancel — and then keeps going. The
+// refusal resolved the operator's request but paused nothing, so the claim
+// still owes the apply the resume it was admitted for; a drive that exited on
+// the refusal would strand a live revert window with no drive watching it
+// (CO-5). The resume is proven to have continued by the plan-load failure it
+// runs into, which a drive that had stood down would never reach.
+func TestResumeApplyContinuesPastARefusedCancelInTheRevertWindow(t *testing.T) {
+	storageErr := errors.New("storage unavailable")
+	client, apply, tasks, _ := recoveryPlanLoadFixture(&scriptedPlanStore{err: storageErr})
+	tasks[0].State = state.Task.RevertWindow
+	requests := &testControlRequestStore{requests: []*storage.ApplyControlRequest{{
+		ApplyID:     apply.ID,
+		Operation:   storage.ControlOperationCancel,
+		Status:      storage.ControlRequestPending,
+		RequestedBy: "operator",
+	}}}
+	client.storage.(*exactProgressStorage).controlRequests = requests
+
+	err := client.resumeApplyWithTasks(t.Context(), apply, nil, tasks, nil, false, false)
+
+	require.ErrorIs(t, err, storageErr, "the resume must have continued past the refusal to reach the plan load")
+	assert.Equal(t, state.Task.RevertWindow, tasks[0].State, "the cut-over task keeps its revert window")
+	resolved, err := requests.GetByOperation(t.Context(), apply.ID, storage.ControlOperationCancel)
+	require.NoError(t, err)
+	require.NotNil(t, resolved)
+	assert.Equal(t, storage.ControlRequestFailed, resolved.Status, "the operator's cancel is refused, not left pending")
+}
+
 // A confirmed-missing plan row (a nil plan with no read error) is
 // unrecoverable — the reviewed DDL cannot be rebuilt — so recovery fails the
 // apply with an operator-facing reason and notifies its terminal observer.
 func TestResumeApplyMissingPlanFailsApply(t *testing.T) {
 	client, apply, tasks, applyStore := recoveryPlanLoadFixture(&scriptedPlanStore{})
+	requests := pendingControlRequestStore(apply.ID, storage.ControlOperationRevert)
+	client.storage.(*exactProgressStorage).controlRequests = requests
 	observer := &terminalRecordingObserver{}
 	client.SetObserver(apply.ID, observer)
 
-	err := client.resumeApplyWithTasks(t.Context(), apply, tasks, nil, false, false)
+	err := client.resumeApplyWithTasks(t.Context(), apply, nil, tasks, nil, false, false)
 
 	require.NoError(t, err)
 	assert.True(t, state.IsState(applyStore.apply.State, state.Apply.Failed),
@@ -795,6 +995,9 @@ func TestResumeApplyMissingPlanFailsApply(t *testing.T) {
 	assert.True(t, state.IsState(tasks[0].State, state.Task.Failed),
 		"in-flight task must fail with its apply, got %s", tasks[0].State)
 	assert.Equal(t, "plan not found during recovery", tasks[0].ErrorMessage)
+	require.Len(t, requests.requests, 1)
+	assert.Equal(t, storage.ControlRequestFailed, requests.requests[0].Status,
+		"the terminal outcome outran the pending revert")
 	require.Len(t, observer.terminal, 1)
 	assert.True(t, state.IsState(observer.terminal[0].State, state.Apply.Failed))
 }
@@ -813,7 +1016,7 @@ func TestResumeApplyMissingPlanAdoptsConcurrentTerminalState(t *testing.T) {
 	observer := &terminalRecordingObserver{}
 	client.SetObserver(apply.ID, observer)
 
-	err := client.resumeApplyWithTasks(t.Context(), apply, tasks, nil, false, false)
+	err := client.resumeApplyWithTasks(t.Context(), apply, nil, tasks, nil, false, false)
 
 	require.NoError(t, err)
 	assert.True(t, state.IsState(applyStore.apply.State, state.Apply.Stopped),
@@ -992,7 +1195,7 @@ func TestResumeApplySequential_AbortsWhenRacedCutoverSettlementRefused(t *testin
 		logs:            logs,
 	}
 
-	c.resumeApplySequential(t.Context(), apply, []*storage.Task{task}, &storage.Plan{}, nil)
+	require.NoError(t, c.resumeApplySequential(t.Context(), apply, []*storage.Task{task}, &storage.Plan{}, nil))
 
 	stored, err := applies.Get(t.Context(), apply.ID)
 	require.NoError(t, err)
@@ -1095,7 +1298,7 @@ func TestResumeApplySequential_SettlesLandedStatementWithoutReexecution(t *testi
 	c, eng, apply, applies, tasks := newLandedSiblingResume(t, taskStore, logs)
 	taskStore.tasks = tasks
 
-	c.resumeApplySequential(t.Context(), apply, tasks, &storage.Plan{}, nil)
+	require.NoError(t, c.resumeApplySequential(t.Context(), apply, tasks, &storage.Plan{}, nil))
 
 	landed, sibling := tasks[0], tasks[1]
 	assert.True(t, state.IsState(landed.State, state.Task.Completed),
@@ -1118,6 +1321,155 @@ func TestResumeApplySequential_SettlesLandedStatementWithoutReexecution(t *testi
 	assert.NotNil(t, stored.CompletedAt)
 }
 
+// A sequential drive failed its first task permanently, then exited before it
+// cancelled the second task or recorded the apply failed, so the apply was
+// re-claimed running. The failed task's statement had landed on the table
+// before the engine reported the failure, so the resume's re-plan reads its
+// table as done. The failure still decides the apply: the re-claim records the
+// apply failed with that task's error, leaves the task failed, cancels the
+// second task, and hands nothing to the engine, rather than settling the
+// failed task completed and running the rest.
+func TestResumeApplyWithTasks_FailedTaskWhoseStatementLandedKeepsItsVerdict(t *testing.T) {
+	logs := &mockApplyLogStore{}
+	taskStore := &exactProgressTaskStore{}
+	c, eng, apply, applies, tasks := newLandedSiblingResume(t, taskStore, logs)
+	plan := &storage.Plan{ID: 5}
+	apply.PlanID = plan.ID
+	applies.stored = *apply
+	store := c.storage.(*exactProgressStorage)
+	store.plans = &fakePlanStore{getByIDFn: func(int64) (*storage.Plan, error) { return plan, nil }}
+	failed, pending := tasks[0], tasks[1]
+	failed.State = state.Task.Failed
+	failed.ErrorMessage = "lost connection to the target during cutover"
+	pending.State = state.Task.Pending
+	taskStore.tasks = tasks
+	observer := &terminalRecordingObserver{}
+	c.SetObserver(apply.ID, observer)
+
+	require.NoError(t, c.resumeApplyWithTasks(t.Context(), apply, nil, tasks, nil, false, false))
+
+	stored, err := applies.Get(t.Context(), apply.ID)
+	require.NoError(t, err)
+	assert.Equal(t, state.Apply.Failed, stored.State)
+	assert.Equal(t, "table users failed: lost connection to the target during cutover", stored.ErrorMessage)
+	assert.Equal(t, state.Task.Failed, failed.State, "the failed task is not settled completed by the re-plan")
+	assert.Equal(t, state.Task.Cancelled, pending.State, "the task behind a permanent failure does not run")
+	assert.Empty(t, eng.applied, "nothing reaches the engine after a permanent failure")
+	require.Len(t, observer.terminal, 1)
+	assert.Equal(t, state.Apply.Failed, observer.terminal[0].State)
+}
+
+// A drive lost its connection to the target mid-copy on `users` and exited
+// before it saved the failure, so a later conflict check settled the task
+// failed_retryable from the engine's report while the apply stayed running
+// under a stale lease. When recovery reclaims that running apply, the task is
+// requeued like any retried task: the re-run is counted as an attempt, and the
+// earlier failure's reason does not survive onto the completed row.
+func TestResumeApplyWithTasks_RequeuesARetryableTaskUnderARunningApply(t *testing.T) {
+	taskStore := &exactProgressTaskStore{}
+	c, eng, apply, applies, tasks := newLandedSiblingResume(t, taskStore, &mockApplyLogStore{})
+	plan := &storage.Plan{ID: 5}
+	apply.PlanID = plan.ID
+	applies.stored = *apply
+	c.storage.(*exactProgressStorage).plans = &fakePlanStore{getByIDFn: func(int64) (*storage.Plan, error) { return plan, nil }}
+	landed, retried := tasks[0], tasks[1]
+	now := time.Now()
+	landed.State = state.Task.Completed
+	landed.CompletedAt = &now
+	retried.State = state.Task.FailedRetryable
+	retried.ErrorMessage = "lost connection to the target during the copy"
+	taskStore.tasks = tasks
+
+	require.NoError(t, c.resumeApplyWithTasks(t.Context(), apply, nil, tasks, nil, false, false))
+
+	assert.Equal(t, []string{"ALTER TABLE `users` ADD COLUMN `name` varchar(255)"}, eng.applied, "only the retried task runs")
+	assert.Equal(t, state.Task.Completed, retried.State)
+	assert.Equal(t, 1, retried.Attempt, "the retry is counted as an attempt")
+	assert.Empty(t, retried.ErrorMessage, "a completed task carries no failure reason")
+	assert.Equal(t, 0, landed.Attempt, "a completed task is not requeued")
+	stored, err := applies.Get(t.Context(), apply.ID)
+	require.NoError(t, err)
+	assert.Equal(t, state.Apply.Completed, stored.State)
+}
+
+// The same re-claim, but the failed task's table has left the re-plan diff
+// entirely: live already matches the reviewed target for it, so the re-plan
+// would otherwise read the table as done. The stored failure still decides the
+// apply, the task stays failed, the task behind it is cancelled, and nothing
+// reaches the engine.
+func TestResumeApplyWithTasks_FailedTaskWhoseTableLeftTheDiffKeepsItsVerdict(t *testing.T) {
+	logs := &mockApplyLogStore{}
+	taskStore := &exactProgressTaskStore{}
+	c, eng, apply, applies, tasks := newLandedSiblingResume(t, taskStore, logs)
+	plan := &storage.Plan{ID: 5}
+	apply.PlanID = plan.ID
+	applies.stored = *apply
+	store := c.storage.(*exactProgressStorage)
+	store.plans = &fakePlanStore{getByIDFn: func(int64) (*storage.Plan, error) { return plan, nil }}
+	failed, pending := tasks[0], tasks[1]
+	failed.TableName = "orders"
+	failed.DDL = "ALTER TABLE `orders` ADD COLUMN `email` varchar(255)"
+	failed.State = state.Task.Failed
+	failed.ErrorMessage = "lost connection to the target during cutover"
+	pending.State = state.Task.Pending
+	taskStore.tasks = tasks
+	observer := &terminalRecordingObserver{}
+	c.SetObserver(apply.ID, observer)
+
+	require.NoError(t, c.resumeApplyWithTasks(t.Context(), apply, nil, tasks, nil, false, false))
+
+	stored, err := applies.Get(t.Context(), apply.ID)
+	require.NoError(t, err)
+	assert.Equal(t, state.Apply.Failed, stored.State)
+	assert.Equal(t, "table orders failed: lost connection to the target during cutover", stored.ErrorMessage)
+	assert.Equal(t, state.Task.Failed, failed.State, "a table that left the diff does not settle its failed task completed")
+	assert.Equal(t, state.Task.Cancelled, pending.State, "the task behind a permanent failure does not run")
+	assert.Empty(t, eng.applied, "nothing reaches the engine after a permanent failure")
+	require.Len(t, observer.terminal, 1)
+	assert.Equal(t, state.Apply.Failed, observer.terminal[0].State)
+}
+
+// An apply paused for operator retry holds a permanently failed task ahead of
+// a task that never ran, and an operator's start admits the claim. The stored
+// failure is the first thing the sequential drive would read, so the apply
+// fails from it without resuming anything, and the start is answered with that
+// failure rather than reported completed over a resume that never happened
+// (CO-2). The task behind the failure is cancelled, as on every sequential
+// failure.
+func TestResumeApplyWithTasks_FailedTaskAheadOfPendingTaskAnswersTheAdmittingStart(t *testing.T) {
+	logs := &mockApplyLogStore{}
+	taskStore := &exactProgressTaskStore{}
+	c, eng, apply, applies, tasks := newLandedSiblingResume(t, taskStore, logs)
+	plan := &storage.Plan{ID: 5}
+	apply.PlanID = plan.ID
+	apply.State = state.Apply.FailedRetryable
+	applies.stored = *apply
+	store := c.storage.(*exactProgressStorage)
+	store.plans = &fakePlanStore{getByIDFn: func(int64) (*storage.Plan, error) { return plan, nil }}
+	requests := pendingControlRequestStore(apply.ID, storage.ControlOperationStart)
+	store.controlRequests = requests
+	failed, pending := tasks[0], tasks[1]
+	failed.State = state.Task.Failed
+	failed.ErrorMessage = "lost connection to the target during cutover"
+	pending.State = state.Task.Pending
+	taskStore.tasks = tasks
+	observer := &terminalRecordingObserver{}
+	c.SetObserver(apply.ID, observer)
+
+	require.NoError(t, c.resumeApplyWithTasks(t.Context(), apply, nil, tasks, nil, false, false))
+
+	assert.Equal(t, state.Apply.Failed, applies.stored.State)
+	assert.Equal(t, "table users failed: lost connection to the target during cutover", applies.stored.ErrorMessage)
+	require.Len(t, requests.requests, 1)
+	assert.Equal(t, storage.ControlRequestFailed, requests.requests[0].Status,
+		"the start that admitted the claim is answered with the failure, not reported completed")
+	assert.Contains(t, requests.requests[0].ErrorMessage, "lost connection to the target during cutover")
+	assert.Equal(t, state.Task.Cancelled, pending.State, "the task behind a permanent failure does not run")
+	assert.Empty(t, eng.applied, "nothing reaches the engine after a permanent failure")
+	require.Len(t, observer.terminal, 1)
+	assert.Equal(t, state.Apply.Failed, observer.terminal[0].State)
+}
+
 // A landed-statement settlement on the sequential path is only real once the
 // task row's completed state durably lands. When the task store refuses the
 // write — a lease-guarded update that lost the drive's lease to a peer — the
@@ -1130,7 +1482,7 @@ func TestResumeApplySequential_AbortsWhenLandedStatementSettlementRefused(t *tes
 	c, eng, apply, applies, tasks := newLandedSiblingResume(t, taskStore, logs)
 	taskStore.tasks = tasks
 
-	c.resumeApplySequential(t.Context(), apply, tasks, &storage.Plan{}, nil)
+	require.NoError(t, c.resumeApplySequential(t.Context(), apply, tasks, &storage.Plan{}, nil))
 
 	assert.False(t, state.IsTerminalTaskState(tasks[0].State),
 		"a refused settlement write restores the task's in-memory state, got %s", tasks[0].State)
@@ -1175,7 +1527,7 @@ func TestResumeApplyWithTasks_RefusesSequentialResumeOfRevertPhaseTask(t *testin
 			tasks[0].State = tc.taskState
 			taskStore.tasks = tasks
 
-			err := c.resumeApplyWithTasks(t.Context(), apply, tasks, nil, false, false)
+			err := c.resumeApplyWithTasks(t.Context(), apply, nil, tasks, nil, false, false)
 
 			require.ErrorIs(t, err, errRevertPhaseTaskInSequentialResume)
 			assert.True(t, state.IsState(tasks[0].State, tc.taskState),
@@ -1222,7 +1574,7 @@ func TestResumeApplyWithTasks_RevertPhaseSiblingDoesNotVouchForLandedStatement(t
 			tasks[1].State = siblingState
 			taskStore.tasks = tasks
 
-			err := c.resumeApplyWithTasks(t.Context(), apply, tasks, nil, false, false)
+			err := c.resumeApplyWithTasks(t.Context(), apply, nil, tasks, nil, false, false)
 
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "sibling task task_name ("+siblingState+"), which will not run it")
@@ -1410,4 +1762,967 @@ func TestStartDeferredDeployRejectsMixedNamespaces(t *testing.T) {
 	require.Error(t, err)
 	assert.ErrorContains(t, err, "tasks span multiple namespaces")
 	assert.ErrorContains(t, err, apply.ApplyIdentifier)
+}
+
+// planWithheldBookkeepingTable is a stored plan reviewed under an ignore_tables
+// config naming a live bookkeeping table. The table has no declaring schema
+// file, so it is absent from the plan's captured files.
+func planWithheldBookkeepingTable() *storage.Plan {
+	plan := &storage.Plan{Namespaces: map[string]*storage.NamespacePlanData{
+		"testapp": {Tables: []storage.TableChange{{Namespace: "testapp", Table: "users", Operation: "alter"}}},
+	}}
+	plan.RecordIgnoreTables([]string{bookkeepingTable})
+	return plan
+}
+
+// A resume re-plans the reviewed schema set against the live target to decide
+// which tasks still owe work. That re-plan has to be asked for the same
+// exclusions the plan was reviewed under, or it diffs a live schema the
+// reviewed plan never saw: the withheld table has no declaring file, so it
+// comes back as a DROP the reviewed plan cannot contain, and the resume is
+// judging its tasks against a delta that no longer describes the same target.
+func TestReplanTargetSchema_WithheldTablesTravelToTheReplan(t *testing.T) {
+	store := &fakePlanStore{getFn: func(string) (*storage.Plan, error) { return nil, nil }}
+	var shown []string
+	c := newBookkeepingTableDriftClient(store, &shown)
+
+	replanned, err := c.replanTargetSchema(t.Context(), &storage.Apply{Database: "testapp"}, planWithheldBookkeepingTable())
+
+	require.NoError(t, err)
+	assert.Equal(t, []string{bookkeepingTable}, shown,
+		"the re-plan is asked for the exclusions the plan was reviewed under")
+	assert.NotContains(t, replanned, shardTableKey{namespace: "testapp", table: bookkeepingTable},
+		"the withheld table is not remaining work the apply owes")
+}
+
+// The task-reconciling half of resume re-plans the same way and needs the same
+// exclusions, for the same reason: it settles or keeps each task by whether its
+// table is still in the delta, so the delta has to be the reviewed one.
+func TestReplanAndFilterTasks_WithheldTablesTravelToTheReplan(t *testing.T) {
+	store := &fakePlanStore{getFn: func(string) (*storage.Plan, error) { return nil, nil }}
+	var shown []string
+	c := newBookkeepingTableDriftClient(store, &shown)
+
+	tasks := []*storage.Task{{
+		TaskIdentifier: "task_1",
+		Namespace:      "testapp",
+		TableName:      "users",
+		DDLAction:      "alter",
+		DDL:            "ALTER TABLE `users` ADD COLUMN `email` varchar(255)",
+	}}
+
+	rp, err := c.replanAndFilterTasks(t.Context(), &storage.Apply{Database: "testapp"}, tasks, planWithheldBookkeepingTable())
+
+	require.NoError(t, err)
+	assert.Equal(t, []string{bookkeepingTable}, shown,
+		"the re-plan is asked for the exclusions the plan was reviewed under")
+	require.Len(t, rp.ActiveTasks, 1)
+	assert.Zero(t, rp.CompletedCount)
+}
+
+// Both resume re-plans are asked to drop what the reviewed plan's drop_tables
+// named. The table is one the engine skips by its name, so a re-plan without
+// the list leaves the reviewed DROP TABLE out of the delta, and a resume would
+// read a drop the apply has not run yet as one that already landed.
+func TestResumeReplans_DropTablesTravelToTheReplan(t *testing.T) {
+	plan := &storage.Plan{Namespaces: map[string]*storage.NamespacePlanData{
+		"testapp": {Tables: []storage.TableChange{{Namespace: "testapp", Table: "_users_old", Operation: "drop"}}},
+	}}
+	plan.RecordDropTables([]string{"_users_old"})
+	newClient := func(shown *[]string) *LocalClient {
+		c := newPlanMaterializeClient(&fakePlanStore{getFn: func(string) (*storage.Plan, error) { return nil, nil }})
+		c.config.TargetDSN = "user:pass@tcp(127.0.0.1:3306)/testapp"
+		c.spiritEngine = fakePlanEngine{
+			planFn: func(_ context.Context, req *engine.PlanRequest) (*engine.PlanResult, error) {
+				*shown = req.DropTables
+				return alterUsersEmailPlan(), nil
+			},
+		}
+		return c
+	}
+
+	t.Run("replanTargetSchema", func(t *testing.T) {
+		var shown []string
+		_, err := newClient(&shown).replanTargetSchema(t.Context(), &storage.Apply{Database: "testapp"}, plan)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"_users_old"}, shown, "the re-plan is asked for the drops the plan was reviewed with")
+	})
+
+	t.Run("replanAndFilterTasks", func(t *testing.T) {
+		var shown []string
+		tasks := []*storage.Task{{
+			TaskIdentifier: "task_1",
+			Namespace:      "testapp",
+			TableName:      "users",
+			DDLAction:      "alter",
+			DDL:            "ALTER TABLE `users` ADD COLUMN `email` varchar(255)",
+		}}
+		_, err := newClient(&shown).replanAndFilterTasks(t.Context(), &storage.Apply{Database: "testapp"}, tasks, plan)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"_users_old"}, shown, "the re-plan is asked for the drops the plan was reviewed with")
+	})
+}
+
+// The local drive resolves the plan from the operation it drives, so a rollout
+// member planned against its own live schema runs its own DDL rather than the
+// reviewed primary's.
+func TestLocalClientDrivePlanID(t *testing.T) {
+	c := &LocalClient{}
+	apply := &storage.Apply{ApplyIdentifier: "apply-1", PlanID: 10}
+
+	t.Run("a whole-apply drive runs the apply's plan", func(t *testing.T) {
+		planID, err := c.drivePlanID(apply, nil)
+		require.NoError(t, err)
+		assert.Equal(t, int64(10), planID)
+	})
+
+	t.Run("a member that shares the reviewed plan runs the apply's plan", func(t *testing.T) {
+		planID, err := c.drivePlanID(apply, &storage.ApplyOperation{ID: 1, Target: "testapp-001"})
+		require.NoError(t, err)
+		assert.Equal(t, int64(10), planID)
+	})
+
+	t.Run("a member planned on its own runs its own plan", func(t *testing.T) {
+		planID, err := c.drivePlanID(apply, &storage.ApplyOperation{ID: 2, Target: "testapp-002", PlanID: 11})
+		require.NoError(t, err)
+		assert.Equal(t, int64(11), planID)
+	})
+
+	t.Run("an operation with no plan on either row is not drivable", func(t *testing.T) {
+		_, err := c.drivePlanID(&storage.Apply{ApplyIdentifier: "apply-2"}, &storage.ApplyOperation{ID: 3, Deployment: "eu"})
+		require.Error(t, err)
+	})
+
+	t.Run("a whole-apply drive with no plan is not drivable", func(t *testing.T) {
+		_, err := c.drivePlanID(&storage.Apply{ApplyIdentifier: "apply-3"}, nil)
+		require.Error(t, err)
+	})
+}
+
+// A retryable failure paused the apply mid-copy of `users`, and a driver claims
+// it to retry. The drive requeues the failed_retryable task to pending before
+// driving it, and that write fails. The task row is still at rest, so the drive
+// must exit with an error before writing the apply running or handing anything
+// to the engine: running the DDL while storage records the task at rest would
+// leave a copy no stored state accounts for. The apply stays retryable so the
+// next claim retries the requeue.
+func TestResumeApplyWithTasks_RetryStaysPendingWhenRetryableTaskRequeueFails(t *testing.T) {
+	storageErr := errors.New("storage unavailable")
+	store := &fakePlanStore{getFn: func(string) (*storage.Plan, error) { return nil, nil }}
+	c := newPlanMaterializeClientWithPlan(store, alterUsersEmailPlan())
+	eng := &landedSiblingEngine{fakePlanEngine: c.spiritEngine.(fakePlanEngine)}
+	c.spiritEngine = eng
+	c.heartbeatInterval = time.Hour
+
+	plan := &storage.Plan{ID: 5}
+	apply := &storage.Apply{
+		ID:              22,
+		ApplyIdentifier: "apply-retry-requeue-refused",
+		PlanID:          plan.ID,
+		Database:        "testapp",
+		Environment:     "staging",
+		State:           state.Apply.FailedRetryable,
+		ErrorMessage:    "engine connection reset",
+	}
+	task := &storage.Task{
+		ID:             1,
+		ApplyID:        apply.ID,
+		TaskIdentifier: "task_email",
+		Database:       "testapp",
+		Namespace:      "testapp",
+		TableName:      "users",
+		DDLAction:      "alter",
+		DDL:            "ALTER TABLE `users` ADD COLUMN `email` varchar(255)",
+		State:          state.Task.FailedRetryable,
+		ErrorMessage:   "engine connection reset",
+	}
+	applies := &snapshotApplyStore{stored: *apply}
+	logs := &mockApplyLogStore{}
+	c.storage = &exactProgressStorage{
+		plans:   &fakePlanStore{getByIDFn: func(int64) (*storage.Plan, error) { return plan, nil }},
+		applies: applies,
+		tasks: &updateFailingTaskStore{
+			exactProgressTaskStore: &exactProgressTaskStore{tasks: []*storage.Task{task}},
+			updateErr:              storageErr,
+		},
+		controlRequests: &testControlRequestStore{},
+		logs:            logs,
+	}
+
+	err := c.resumeApplyWithTasks(t.Context(), apply, nil, []*storage.Task{task}, nil, false, false)
+
+	require.ErrorIs(t, err, storageErr)
+	require.ErrorIs(t, err, ErrTaskRequeueRefused)
+	assert.ErrorContains(t, err, "retryable task task_email for retry of apply apply-retry-requeue-refused")
+	assert.True(t, state.IsState(task.State, state.Task.FailedRetryable), "the refused requeue leaves the task retryable, got %s", task.State)
+	assert.Empty(t, eng.applied, "nothing is handed to the engine")
+	stored, err := applies.Get(t.Context(), apply.ID)
+	require.NoError(t, err)
+	assert.True(t, state.IsState(stored.State, state.Apply.FailedRetryable),
+		"the drive exits before writing the apply running; stored state was %q", stored.State)
+	assert.Equal(t, "engine connection reset", stored.ErrorMessage, "the stored apply keeps the failure it paused on")
+	assert.Equal(t, "engine connection reset", apply.ErrorMessage, "the drive's own apply matches the row it never rewrote")
+	for _, entry := range logs.logs {
+		assert.NotEqual(t, storage.LogEventStateTransition, entry.EventType,
+			"the durable log must not record a transition the rows do not carry: %q", entry.Message)
+	}
+}
+
+// An operator stopped the apply mid-copy of `users` and then asked to start it
+// again. The drive requeues the stopped task to pending before driving it, and
+// that write fails. The task row is still stopped, so the drive must exit with
+// an error before writing the apply running or handing anything to the engine,
+// and the start request stays pending for the next claim.
+func TestResumeApplyWithTasks_StartStaysPendingWhenStoppedTaskRequeueFails(t *testing.T) {
+	storageErr := errors.New("storage unavailable")
+	store := &fakePlanStore{getFn: func(string) (*storage.Plan, error) { return nil, nil }}
+	c := newPlanMaterializeClientWithPlan(store, alterUsersEmailPlan())
+	eng := &landedSiblingEngine{fakePlanEngine: c.spiritEngine.(fakePlanEngine)}
+	c.spiritEngine = eng
+	c.heartbeatInterval = time.Hour
+
+	plan := &storage.Plan{ID: 5}
+	apply := &storage.Apply{
+		ID:              23,
+		ApplyIdentifier: "apply-start-requeue-refused",
+		PlanID:          plan.ID,
+		Database:        "testapp",
+		Environment:     "staging",
+		State:           state.Apply.Stopped,
+	}
+	task := &storage.Task{
+		ID:             1,
+		ApplyID:        apply.ID,
+		TaskIdentifier: "task_email",
+		Database:       "testapp",
+		Namespace:      "testapp",
+		TableName:      "users",
+		DDLAction:      "alter",
+		DDL:            "ALTER TABLE `users` ADD COLUMN `email` varchar(255)",
+		State:          state.Task.Stopped,
+	}
+	applies := &snapshotApplyStore{stored: *apply}
+	controlRequests := &testControlRequestStore{requests: []*storage.ApplyControlRequest{{
+		ApplyID:   apply.ID,
+		Operation: storage.ControlOperationStart,
+		Status:    storage.ControlRequestPending,
+	}}}
+	c.storage = &exactProgressStorage{
+		plans:   &fakePlanStore{getByIDFn: func(int64) (*storage.Plan, error) { return plan, nil }},
+		applies: applies,
+		tasks: &updateFailingTaskStore{
+			exactProgressTaskStore: &exactProgressTaskStore{tasks: []*storage.Task{task}},
+			updateErr:              storageErr,
+		},
+		controlRequests: controlRequests,
+		logs:            &mockApplyLogStore{},
+	}
+
+	err := c.resumeApplyWithTasks(t.Context(), apply, nil, []*storage.Task{task}, nil, false, false)
+
+	require.ErrorIs(t, err, storageErr)
+	require.ErrorIs(t, err, ErrTaskRequeueRefused)
+	assert.ErrorContains(t, err, "stopped task task_email for start of apply apply-start-requeue-refused")
+	assert.True(t, state.IsState(task.State, state.Task.Stopped), "the refused requeue leaves the task stopped, got %s", task.State)
+	assert.Empty(t, eng.applied, "nothing is handed to the engine")
+	stored, err := applies.Get(t.Context(), apply.ID)
+	require.NoError(t, err)
+	assert.True(t, state.IsState(stored.State, state.Apply.Stopped), "the drive exits before writing the apply running; stored state was %q", stored.State)
+	startReq, err := controlRequests.GetPending(t.Context(), apply.ID, storage.ControlOperationStart)
+	require.NoError(t, err)
+	assert.NotNil(t, startReq, "the start request stays pending for the next claim")
+}
+
+// selectiveUpdateFailingTaskStore refuses the update of one task, named by its
+// identifier, and lets every other task's update through, so a test can land
+// one requeue and refuse the next.
+type selectiveUpdateFailingTaskStore struct {
+	*exactProgressTaskStore
+	failIdentifier string
+	updateErr      error
+}
+
+func (s *selectiveUpdateFailingTaskStore) Update(ctx context.Context, task *storage.Task) error {
+	if task.TaskIdentifier == s.failIdentifier {
+		return s.updateErr
+	}
+	return s.exactProgressTaskStore.Update(ctx, task)
+}
+
+// A grouped Vitess apply over `users` and `orders` was stopped and the operator
+// asked to start it again. The first task's requeue lands and the second's is
+// refused. The requeue happens above the grouped branch, so the same exit
+// applies: the start stays pending, the apply row stays stopped, and nothing is
+// handed to the engine. The requeue that landed stays pending, so the next
+// claim skips it and requeues only the task still stopped.
+func TestResumeApplyWithTasks_StartStaysPendingWhenGroupedStoppedTaskRequeueFails(t *testing.T) {
+	storageErr := errors.New("storage unavailable")
+	store := &fakePlanStore{getFn: func(string) (*storage.Plan, error) { return nil, nil }}
+	enginePlan := alterUsersEmailPlan()
+	enginePlan.Changes[0].TableChanges = append(enginePlan.Changes[0].TableChanges, engine.TableChange{
+		Table:     "orders",
+		Operation: ddl.StatementAlterTable,
+		DDL:       "ALTER TABLE `orders` ADD COLUMN `name` varchar(255)",
+	})
+	c := newPlanMaterializeClientWithPlan(store, enginePlan)
+	eng := &landedSiblingEngine{fakePlanEngine: c.spiritEngine.(fakePlanEngine)}
+	c.spiritEngine = eng
+	c.heartbeatInterval = time.Hour
+
+	plan := &storage.Plan{ID: 5}
+	apply := &storage.Apply{
+		ID:              24,
+		ApplyIdentifier: "apply-grouped-start-requeue-refused",
+		PlanID:          plan.ID,
+		Database:        "testapp",
+		DatabaseType:    storage.DatabaseTypeVitess,
+		Environment:     "staging",
+		State:           state.Apply.Stopped,
+	}
+	tasks := []*storage.Task{
+		{
+			ID:             1,
+			ApplyID:        apply.ID,
+			TaskIdentifier: "task_email",
+			Database:       "testapp",
+			Namespace:      "testapp",
+			TableName:      "users",
+			DDLAction:      "alter",
+			DDL:            "ALTER TABLE `users` ADD COLUMN `email` varchar(255)",
+			State:          state.Task.Stopped,
+		},
+		{
+			ID:             2,
+			ApplyID:        apply.ID,
+			TaskIdentifier: "task_name",
+			Database:       "testapp",
+			Namespace:      "testapp",
+			TableName:      "orders",
+			DDLAction:      "alter",
+			DDL:            "ALTER TABLE `orders` ADD COLUMN `name` varchar(255)",
+			State:          state.Task.Stopped,
+		},
+	}
+	applies := &snapshotApplyStore{stored: *apply}
+	controlRequests := &testControlRequestStore{requests: []*storage.ApplyControlRequest{{
+		ApplyID:   apply.ID,
+		Operation: storage.ControlOperationStart,
+		Status:    storage.ControlRequestPending,
+	}}}
+	c.storage = &exactProgressStorage{
+		plans:   &fakePlanStore{getByIDFn: func(int64) (*storage.Plan, error) { return plan, nil }},
+		applies: applies,
+		tasks: &selectiveUpdateFailingTaskStore{
+			exactProgressTaskStore: &exactProgressTaskStore{tasks: tasks},
+			failIdentifier:         "task_name",
+			updateErr:              storageErr,
+		},
+		controlRequests: controlRequests,
+		logs:            &mockApplyLogStore{},
+	}
+
+	err := c.resumeApplyWithTasks(t.Context(), apply, nil, tasks, nil, false, false)
+
+	require.ErrorIs(t, err, storageErr)
+	require.ErrorIs(t, err, ErrTaskRequeueRefused)
+	assert.ErrorContains(t, err, "stopped task task_name for start of apply apply-grouped-start-requeue-refused")
+	assert.True(t, state.IsState(tasks[0].State, state.Task.Pending), "the requeue that landed stays pending, got %s", tasks[0].State)
+	assert.True(t, state.IsState(tasks[1].State, state.Task.Stopped), "the refused requeue leaves the task stopped, got %s", tasks[1].State)
+	assert.Empty(t, eng.applied, "nothing is handed to the engine")
+	stored, err := applies.Get(t.Context(), apply.ID)
+	require.NoError(t, err)
+	assert.True(t, state.IsState(stored.State, state.Apply.Stopped), "the drive exits before writing the apply running; stored state was %q", stored.State)
+	assert.Nil(t, stored.CompletedAt)
+	startReq, err := controlRequests.GetPending(t.Context(), apply.ID, storage.ControlOperationStart)
+	require.NoError(t, err)
+	assert.NotNil(t, startReq, "the start request stays pending for the next claim")
+}
+
+// A never-started finalizer settles for a pending command the way the database
+// type's stop settles: a stop that pauses leaves it resumable, a stop that
+// cannot pause cancels it, and a cancel always cancels it.
+func TestFinalizerSettledStateForControl(t *testing.T) {
+	cases := []struct {
+		operation    storage.ControlOperation
+		databaseType string
+		want         string
+	}{
+		{storage.ControlOperationStop, storage.DatabaseTypeStrata, state.ApplyOperation.Stopped},
+		{storage.ControlOperationStop, storage.DatabaseTypeMySQL, state.ApplyOperation.Stopped},
+		{storage.ControlOperationStop, storage.DatabaseTypeVitess, state.ApplyOperation.Cancelled},
+		{storage.ControlOperationCancel, storage.DatabaseTypeStrata, state.ApplyOperation.Cancelled},
+		{storage.ControlOperationCancel, storage.DatabaseTypeVitess, state.ApplyOperation.Cancelled},
+	}
+	for _, tc := range cases {
+		t.Run(string(tc.operation)+"/"+tc.databaseType, func(t *testing.T) {
+			assert.Equal(t, tc.want, finalizerSettledStateForControl(tc.operation, tc.databaseType))
+		})
+	}
+}
+
+// A finalizer re-drive resumes from what the engine reported, and re-applies
+// from the plan when the only stored state is the drive's own handoff record.
+func TestFinalizerEngineResumeState(t *testing.T) {
+	cases := []struct {
+		name   string
+		stored *storage.EngineResumeState
+		want   *engine.ResumeState
+	}{
+		{
+			name:   "handoff record only",
+			stored: &storage.EngineResumeState{Metadata: finalizerEngineHandoffMetadata},
+			want:   nil,
+		},
+		{
+			// A JSON storage column hands the record back re-serialized.
+			name:   "handoff record as a JSON column returns it",
+			stored: &storage.EngineResumeState{Metadata: `{"group_finalizer_engine_handoff": "true"}`},
+			want:   nil,
+		},
+		{
+			name:   "engine deploy state",
+			stored: &storage.EngineResumeState{MigrationContext: "deploy-ns-0", Metadata: `{"branch_name":"orders-ns-0"}`},
+			want:   &engine.ResumeState{MigrationContext: "deploy-ns-0", Metadata: `{"branch_name":"orders-ns-0"}`},
+		},
+		{
+			name:   "engine context alongside the handoff metadata",
+			stored: &storage.EngineResumeState{MigrationContext: "deploy-ns-0", Metadata: finalizerEngineHandoffMetadata},
+			want:   &engine.ResumeState{MigrationContext: "deploy-ns-0", Metadata: finalizerEngineHandoffMetadata},
+		},
+		{
+			name:   "empty engine metadata",
+			stored: &storage.EngineResumeState{Metadata: "{}"},
+			want:   &engine.ResumeState{Metadata: "{}"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, finalizerEngineResumeState(tc.stored))
+		})
+	}
+}
+
+// acceptedCutoverEngine stands in for a deploy request whose cutover the
+// provider accepted: the live schema already matches the reviewed target, so
+// every re-plan reports no remaining change. While outage is set every
+// progress poll fails, as a provider that cannot be reached does. Otherwise
+// polls walk afterOutage, the deploy request's own progress once the drive
+// reattaches to it. Apply records the resume state it is handed and accepts
+// the reattach.
+type acceptedCutoverEngine struct {
+	engine.Engine
+	mu            sync.Mutex
+	outage        bool
+	afterOutage   []*engine.ProgressResult
+	progressCalls int
+	reattached    []*engine.ResumeState
+}
+
+func (e *acceptedCutoverEngine) Name() string { return "accepted-cutover" }
+
+func (e *acceptedCutoverEngine) ProgressIsExternallyAuthoritative() bool { return true }
+
+func (e *acceptedCutoverEngine) Plan(context.Context, *engine.PlanRequest) (*engine.PlanResult, error) {
+	return &engine.PlanResult{NoChanges: true}, nil
+}
+
+func (e *acceptedCutoverEngine) Apply(_ context.Context, req *engine.ApplyRequest) (*engine.ApplyResult, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.reattached = append(e.reattached, req.ResumeState)
+	return &engine.ApplyResult{Accepted: true, ResumeState: req.ResumeState}, nil
+}
+
+func (e *acceptedCutoverEngine) Progress(context.Context, *engine.ProgressRequest) (*engine.ProgressResult, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.outage {
+		return nil, errors.New("get deploy request: rate limited")
+	}
+	i := min(e.progressCalls, len(e.afterOutage)-1)
+	e.progressCalls++
+	return e.afterOutage[i], nil
+}
+
+// deployRequestResumeMetadata is a stored resume state naming deploy request
+// 5. branchOnlyResumeMetadata names only the branch, as the engine stores it
+// before any deploy request exists.
+const (
+	deployRequestResumeMetadata = `{"branch_name":"branch-1","deploy_request_id":5}`
+	branchOnlyResumeMetadata    = `{"branch_name":"branch-1"}`
+)
+
+// acceptedCutoverFixture builds an apply of two tables, orders and payments,
+// in the given task state on a client of the given database type driving eng.
+// Both tasks belong to operation 7, whose stored resume state carries
+// metadata; an empty metadata stores none.
+func acceptedCutoverFixture(databaseType, metadata, taskState string, eng *acceptedCutoverEngine) (*LocalClient, *storage.Apply, []*storage.Task, *snapshotApplyStore) {
+	operationID := int64(7)
+	apply := &storage.Apply{
+		ID: 1, PlanID: 7, ApplyIdentifier: "apply-accepted-cutover", Database: "appdb",
+		DatabaseType: databaseType, Environment: "staging", State: state.Apply.CuttingOver,
+	}
+	var tasks []*storage.Task
+	for i, table := range []string{"orders", "payments"} {
+		tasks = append(tasks, &storage.Task{
+			ID: int64(i + 1), ApplyID: apply.ID, PlanID: 7, ApplyOperationID: &operationID,
+			TaskIdentifier: "task-" + table, Database: "appdb", DatabaseType: databaseType,
+			Namespace: "appdb", TableName: table, Environment: "staging", State: taskState,
+			DDL: "ALTER TABLE `" + table + "` ADD COLUMN `note` varchar(255)", DDLAction: "alter",
+		})
+	}
+	operations := &exactProgressApplyOperationStore{ops: []*storage.ApplyOperation{{
+		ID: operationID, ApplyID: apply.ID, State: state.Apply.CuttingOver,
+	}}}
+	if metadata != "" {
+		operations.data = &storage.EngineResumeState{ApplyOperationID: operationID, Metadata: metadata}
+	}
+	applies := &snapshotApplyStore{stored: *apply}
+	client := &LocalClient{
+		config: LocalConfig{Database: "appdb", Type: databaseType},
+		storage: &exactProgressStorage{
+			applies:         applies,
+			tasks:           &stateRecordingTaskStore{exactProgressTaskStore: &exactProgressTaskStore{tasks: tasks}},
+			controlRequests: &testControlRequestStore{},
+			applyOperations: operations,
+			plans:           &scriptedPlanStore{plan: &storage.Plan{ID: 7, SchemaFiles: schema.SchemaFiles{}}},
+		},
+		logger:                   slog.Default(),
+		heartbeatInterval:        time.Hour,
+		taskPollIntervalOverride: time.Millisecond,
+	}
+	if databaseType == storage.DatabaseTypeVitess {
+		client.planetscaleEngine = eng
+	} else {
+		// A database-scoped DSN lets the re-plan diff the database as one unit
+		// without schema files.
+		client.config.TargetDSN = "root@tcp(127.0.0.1:3306)/appdb"
+		client.spiritEngine = eng
+	}
+	return client, apply, tasks, applies
+}
+
+// A Vitess apply's cutover is accepted by the provider, and then the provider
+// stops answering: the progress polls that would record the revert window
+// fail until the drive pauses the apply for retry, resting both tables
+// failed_retryable while the deploy request is in its revert window. The
+// live schema already matches the reviewed target, so a resume that settled
+// the tables from the re-plan would complete the apply and the operator would
+// never be offered the revert. Because the stored resume state names the
+// deploy request, the resume reattaches to it instead: the engine is handed
+// the stored deploy request, the tables reach the revert window, and they
+// complete only when the deploy request reports completion.
+func TestResumeReplanReattachesToAnAcceptedCutover(t *testing.T) {
+	eng := &acceptedCutoverEngine{outage: true, afterOutage: []*engine.ProgressResult{
+		{State: engine.StateRevertWindow},
+		{State: engine.StateCompleted},
+	}}
+	client, apply, tasks, applies := acceptedCutoverFixture(storage.DatabaseTypeVitess, deployRequestResumeMetadata, state.Task.CuttingOver, eng)
+	taskStore := client.storage.Tasks().(*stateRecordingTaskStore)
+
+	require.NoError(t, client.pollForCompletionAtomic(t.Context(), apply, tasks, nil, nil, map[string]string{}, false))
+	require.Equal(t, state.Apply.FailedRetryable, applies.stored.State, "the poll outage pauses the apply")
+	for _, task := range tasks {
+		require.Equal(t, state.Task.FailedRetryable, task.State, "the pause rests %s retryable", task.TableName)
+	}
+
+	eng.mu.Lock()
+	eng.outage = false
+	eng.mu.Unlock()
+	taskStore.states = nil
+	resumed := applies.stored
+	require.NoError(t, client.resumeApplyWithTasks(t.Context(), &resumed, nil, tasks, map[string]string{}, false, false))
+
+	require.Len(t, eng.reattached, 1, "the resume reattaches to the engine instead of settling the tables from the re-plan")
+	require.NotNil(t, eng.reattached[0])
+	assert.Equal(t, deployRequestResumeMetadata, eng.reattached[0].Metadata, "the engine is handed the stored deploy request")
+	assert.Contains(t, taskStore.states, state.Task.RevertWindow, "the reattached drive records the revert window")
+	assert.Less(t, slices.Index(taskStore.states, state.Task.RevertWindow), slices.Index(taskStore.states, state.Task.Completed),
+		"the tables complete only after the revert window, from engine progress")
+	assert.Equal(t, state.Apply.Completed, applies.stored.State)
+	for _, task := range tasks {
+		assert.Equal(t, state.Task.Completed, task.State, "table %s", task.TableName)
+	}
+}
+
+// The resume re-plan keeps a task whose change landed active only when its
+// engine reattaches to accepted work and the task's stored resume state names
+// a deploy request. A failed_retryable task (an apply paused by a poll
+// outage) and a cutting_over task (a crashed drive) are both kept. Without a
+// deploy request in the resume state — nothing stored, or only the branch —
+// and on an engine that does not reattach, the task settles completed from the
+// schema match as before.
+func TestResumeReplanKeepsLandedTaskActiveOnlyForAcceptedWork(t *testing.T) {
+	cases := []struct {
+		name         string
+		databaseType string
+		metadata     string
+		taskState    string
+		wantActive   bool
+	}{
+		{"paused vitess task with a deploy request reattaches", storage.DatabaseTypeVitess, deployRequestResumeMetadata, state.Task.FailedRetryable, true},
+		{"crashed vitess task cutting over with a deploy request reattaches", storage.DatabaseTypeVitess, deployRequestResumeMetadata, state.Task.CuttingOver, true},
+		{"requeued vitess task with a deploy request reattaches", storage.DatabaseTypeVitess, deployRequestResumeMetadata, state.Task.Pending, true},
+		{"vitess task whose resume state names only a branch settles", storage.DatabaseTypeVitess, branchOnlyResumeMetadata, state.Task.FailedRetryable, false},
+		{"vitess task with no stored resume state settles", storage.DatabaseTypeVitess, "", state.Task.CuttingOver, false},
+		{"spirit task settles even with a deploy request in its resume state", storage.DatabaseTypeMySQL, deployRequestResumeMetadata, state.Task.CuttingOver, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client, apply, tasks, _ := acceptedCutoverFixture(tc.databaseType, tc.metadata, tc.taskState, &acceptedCutoverEngine{})
+
+			rp, err := client.replanAndFilterTasks(t.Context(), apply, tasks, &storage.Plan{ID: 7})
+
+			require.NoError(t, err)
+			if tc.wantActive {
+				assert.Zero(t, rp.CompletedCount)
+				assert.Equal(t, tasks, rp.ActiveTasks)
+				for _, task := range tasks {
+					assert.Equal(t, tc.taskState, task.State, "table %s keeps its stored state", task.TableName)
+				}
+				return
+			}
+			assert.Equal(t, int64(2), rp.CompletedCount)
+			assert.Empty(t, rp.ActiveTasks)
+			for _, task := range tasks {
+				assert.Equal(t, state.Task.Completed, task.State, "table %s", task.TableName)
+			}
+		})
+	}
+}
+
+// A stored resume state the re-plan cannot read cannot rule out a deploy
+// request the engine accepted, so the re-plan fails instead of settling the
+// tasks from the schema match, and no task is written completed.
+func TestResumeReplanFailsOnAnUnreadableResumeState(t *testing.T) {
+	client, apply, tasks, _ := acceptedCutoverFixture(storage.DatabaseTypeVitess, `{"deploy_request_id":`, state.Task.CuttingOver, &acceptedCutoverEngine{})
+
+	_, err := client.replanAndFilterTasks(t.Context(), apply, tasks, &storage.Plan{ID: 7})
+
+	require.Error(t, err)
+	assert.ErrorIs(t, err, errGroupedResumeStateUnavailable)
+	assert.Contains(t, err.Error(), "decode engine resume state before settling task task-orders")
+	for _, task := range tasks {
+		assert.Equal(t, state.Task.CuttingOver, task.State, "table %s", task.TableName)
+	}
+}
+
+// resumeStateReadsThenFail answers the first `reads` engine resume state reads
+// from the embedded store and fails every read after them, as storage that
+// goes away part-way through a resume does.
+type resumeStateReadsThenFail struct {
+	*exactProgressApplyOperationStore
+	reads int
+	err   error
+}
+
+func (s *resumeStateReadsThenFail) GetEngineResumeState(ctx context.Context, operationID int64) (*storage.EngineResumeState, error) {
+	if s.reads == 0 {
+		return nil, s.err
+	}
+	s.reads--
+	return s.exactProgressApplyOperationStore.GetEngineResumeState(ctx, operationID)
+}
+
+// A paused Vitess apply resumes with its stored resume state readable, so the
+// first re-plan keeps both tables active for the reattach. The final re-plan
+// inside the grouped launch then cannot read the state. The deploy request the
+// engine accepted is still open, so the drive exits with the read error and
+// writes no terminal state: the apply stays paused for a later claim to
+// reattach, instead of being failed with its revert window abandoned.
+func TestResumeExitsWithoutTerminalStateWhenFinalReplanCannotReadResumeState(t *testing.T) {
+	eng := &acceptedCutoverEngine{}
+	client, apply, tasks, applies := acceptedCutoverFixture(storage.DatabaseTypeVitess, deployRequestResumeMetadata, state.Task.FailedRetryable, eng)
+	apply.State = state.Apply.FailedRetryable
+	applies.stored = *apply
+	store := client.storage.(*exactProgressStorage)
+	// The first re-plan reads the state once per table; the final re-plan's
+	// first read fails.
+	store.applyOperations = &resumeStateReadsThenFail{
+		exactProgressApplyOperationStore: store.applyOperations.(*exactProgressApplyOperationStore),
+		reads:                            len(tasks),
+		err:                              errors.New("storage unavailable"),
+	}
+	taskStore := client.storage.Tasks().(*stateRecordingTaskStore)
+
+	err := client.resumeApplyWithTasks(t.Context(), apply, nil, tasks, map[string]string{}, false, false)
+
+	require.Error(t, err)
+	assert.ErrorIs(t, err, errGroupedResumeStateUnavailable)
+	assert.Contains(t, err.Error(), "storage unavailable")
+	assert.Empty(t, eng.reattached, "the engine is not handed a resume the drive could not verify")
+	assert.Equal(t, state.Apply.FailedRetryable, applies.stored.State, "the apply row keeps the pause it was claimed in")
+	assert.NotContains(t, taskStore.states, state.Task.Failed, "no task is written failed")
+	assert.NotContains(t, taskStore.states, state.Task.Completed, "no task is written completed")
+	for _, task := range tasks {
+		assert.False(t, state.IsTerminalTaskState(task.State), "table %s stays non-terminal in %s", task.TableName, task.State)
+	}
+}
+
+// A task whose own statement is gone from a re-plan that still lists a
+// sibling's statement for the same table has landed, and the resume would
+// settle it without re-running it. Accepted engine work outranks that too:
+// with a deploy request in the stored resume state the task stays active for
+// the reattach, and without one it settles as landed.
+func TestResumeReplanKeepsLandedStatementActiveForAcceptedWork(t *testing.T) {
+	for _, tc := range []struct {
+		metadata   string
+		wantActive bool
+	}{
+		{deployRequestResumeMetadata, true},
+		{branchOnlyResumeMetadata, false},
+	} {
+		t.Run(tc.metadata, func(t *testing.T) {
+			client, apply, tasks, _ := acceptedCutoverFixture(storage.DatabaseTypeVitess, tc.metadata, state.Task.FailedRetryable, &acceptedCutoverEngine{})
+			landed := tasks[0]
+			sibling := *landed
+			sibling.ID, sibling.TaskIdentifier, sibling.State = 3, "task-orders-index", state.Task.Pending
+			sibling.DDL = "ALTER TABLE `orders` ADD INDEX `idx_note` (`note`)"
+			client.planetscaleEngine = &replanTargetEngine{plan: &engine.PlanResult{Changes: []engine.SchemaChange{{
+				Namespace:    "appdb",
+				TableChanges: []engine.TableChange{{Table: "orders", DDL: sibling.DDL}},
+			}}}}
+
+			rp, err := client.replanAndFilterTasks(t.Context(), apply, []*storage.Task{landed, &sibling}, &storage.Plan{ID: 7})
+
+			require.NoError(t, err)
+			if tc.wantActive {
+				assert.Zero(t, rp.CompletedCount)
+				assert.Equal(t, []*storage.Task{landed, &sibling}, rp.ActiveTasks)
+				assert.Equal(t, state.Task.FailedRetryable, landed.State)
+				return
+			}
+			assert.Equal(t, int64(1), rp.CompletedCount)
+			assert.Equal(t, []*storage.Task{&sibling}, rp.ActiveTasks)
+			assert.Equal(t, state.Task.Completed, landed.State)
+		})
+	}
+}
+
+// A terminal task is never reattached to, whatever its stored resume state
+// records. A cancelled task whose change the re-plan finds landed is the one
+// terminal state that reaches the reattach decision, and it must not return to
+// the active set: a drive would otherwise reattach to a deploy request the
+// task's own verdict already closed.
+func TestResumeReplanDoesNotReattachATerminalTask(t *testing.T) {
+	client, apply, tasks, _ := acceptedCutoverFixture(storage.DatabaseTypeVitess, deployRequestResumeMetadata, state.Task.Cancelled, &acceptedCutoverEngine{})
+
+	reattach, err := client.taskReattachesToAcceptedWork(t.Context(), tasks[0])
+	require.NoError(t, err)
+	assert.False(t, reattach, "a terminal task is never reattached to")
+
+	rp, err := client.replanAndFilterTasks(t.Context(), apply, tasks, &storage.Plan{ID: 7})
+	require.NoError(t, err)
+	assert.Empty(t, rp.ActiveTasks, "a terminal task does not return to the active set")
+}
+
+// The outcome of a reattached deploy request comes from engine progress alone.
+// When the provider reports the request failed or cancelled after the live
+// schema already matched the reviewed target, the apply ends failed or
+// cancelled with its tasks in the same state; the schema match never settles
+// any task completed.
+func TestResumeReattachedDeployRequestThatFailsOrIsCancelledEndsTheApplyThere(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		result    *engine.ProgressResult
+		wantTask  string
+		wantApply string
+	}{
+		{"failed", &engine.ProgressResult{State: engine.StateFailed, ErrorMessage: "deploy request failed"}, state.Task.Failed, state.Apply.Failed},
+		{"cancelled", &engine.ProgressResult{State: engine.StateCancelled}, state.Task.Cancelled, state.Apply.Cancelled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eng := &acceptedCutoverEngine{afterOutage: []*engine.ProgressResult{tc.result}}
+			client, apply, tasks, applies := acceptedCutoverFixture(storage.DatabaseTypeVitess, deployRequestResumeMetadata, state.Task.FailedRetryable, eng)
+			apply.State = state.Apply.FailedRetryable
+			applies.stored = *apply
+			taskStore := client.storage.Tasks().(*stateRecordingTaskStore)
+
+			require.NoError(t, client.resumeApplyWithTasks(t.Context(), apply, nil, tasks, map[string]string{}, false, false))
+
+			require.Len(t, eng.reattached, 1, "the resume reattaches to the deploy request")
+			assert.Equal(t, tc.wantApply, applies.stored.State)
+			assert.NotContains(t, taskStore.states, state.Task.Completed, "no task is written completed")
+			for _, task := range tasks {
+				assert.Equal(t, tc.wantTask, task.State, "table %s", task.TableName)
+			}
+		})
+	}
+}
+
+// Starting a stopped apply registers a new observer for it, which can land
+// while the stopped drive is still delivering its terminal update. The drive
+// must leave that registration in place: clearing after OnTerminal would
+// delete it, leaving the resumed drive with no observer to report progress or
+// its outcome to.
+func TestFinalizeSequentialApplyKeepsAnObserverRegisteredDuringTerminal(t *testing.T) {
+	apply := failureLogTestApply(state.Apply.Running, 0)
+	task := &storage.Task{ID: 1, TaskIdentifier: "task-1", ApplyID: apply.ID, TableName: "orders", State: state.Task.Stopped}
+	client, _ := newFailureLogTestClient(apply, []*storage.Task{task})
+	// The registration starts a poller; keep it from ticking during the test.
+	client.observerPollIntervalOverride = time.Hour
+	t.Cleanup(func() {
+		if client.observerPollCancel != nil {
+			client.observerPollCancel()
+		}
+	})
+
+	stopped := newBlockingTerminalObserver()
+	client.SetObserver(apply.ID, stopped)
+	finalized := make(chan error, 1)
+	go func() {
+		finalized <- client.finalizeSequentialApply(t.Context(), apply, []*storage.Task{task}, nil, true)
+	}()
+	select {
+	case <-stopped.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the stopped drive never reached its observer's OnTerminal")
+	}
+
+	resumed := newBlockingTerminalObserver()
+	client.SetObserver(apply.ID, resumed)
+	close(stopped.release)
+	require.NoError(t, <-finalized)
+
+	assert.Same(t, resumed, client.getObserver(apply.ID),
+		"the observer registered for the resume stays registered after the stopped drive settles")
+	assert.Equal(t, int32(1), stopped.terminal.Load())
+}
+
+// A running apply whose recovery cannot re-plan it is paused for operator
+// retry, with the cause on the apply. Left running, it would be re-claimed on
+// every lease lapse outside the recovery budget, so a re-plan that fails the
+// same way each time would retry forever while the apply reads as running.
+// Paused, each attempt counts against the budget, which fails the apply once
+// it runs out.
+func TestResumeApplyReplanFailurePausesForRetry(t *testing.T) {
+	client, apply, tasks, applyStore := recoveryPlanLoadFixture(&scriptedPlanStore{plan: &storage.Plan{ID: 5}})
+
+	err := client.resumeApplyWithTasks(t.Context(), apply, nil, tasks, nil, false, false)
+
+	require.NoError(t, err, "the pause is the drive's outcome")
+	assert.Equal(t, state.Apply.FailedRetryable, applyStore.apply.State)
+	assert.Equal(t, "re-plan failed during recovery: re-plan failed: no engine configured for type: vitess", applyStore.apply.ErrorMessage)
+	assert.Equal(t, state.Task.FailedRetryable, tasks[0].State)
+}
+
+// replanRefusingEngine answers every re-plan with plan, or fails it with
+// planErr, and reports the deferred cutover signal as signalExists.
+type replanRefusingEngine struct {
+	engine.Engine
+	plan         *engine.PlanResult
+	planErr      error
+	signalExists bool
+}
+
+func (e *replanRefusingEngine) Name() string { return "replan-refusing" }
+
+func (e *replanRefusingEngine) Plan(context.Context, *engine.PlanRequest) (*engine.PlanResult, error) {
+	return e.plan, e.planErr
+}
+
+func (e *replanRefusingEngine) DeferredCutoverSignalExists(context.Context, *engine.DeferredCutoverSignalRequest) (bool, error) {
+	return e.signalExists, nil
+}
+
+// A running apply whose re-plan the engine refuses permanently fails at once,
+// with the refusal on the apply. Every retry would be refused the same way, so
+// pausing it would only spend the recovery budget before the same failure.
+func TestResumeApplyPermanentReplanRefusalFailsTheApply(t *testing.T) {
+	client, apply, tasks, applyStore := recoveryPlanLoadFixture(&scriptedPlanStore{plan: &storage.Plan{ID: 5}})
+	client.planetscaleEngine = &replanRefusingEngine{planErr: engine.NewPermanentError("live schema drifted from the reviewed plan")}
+
+	err := client.resumeApplyWithTasks(t.Context(), apply, nil, tasks, nil, false, false)
+
+	require.ErrorContains(t, err, "live schema drifted from the reviewed plan")
+	assert.Equal(t, state.Apply.Failed, applyStore.apply.State)
+	assert.Equal(t, "re-plan failed during recovery: re-plan failed: live schema drifted from the reviewed plan", applyStore.apply.ErrorMessage)
+	assert.Equal(t, state.Task.Failed, tasks[0].State)
+}
+
+// A running apply whose table was changed by hand since the plan was reviewed
+// fails at once: the re-plan now lists a statement no task was reviewed with,
+// and resume refuses to run unreviewed DDL. Every retry would re-plan to the
+// same drift, so the refusal does not spend the recovery budget.
+func TestResumeApplyHandDriftFailsTheApply(t *testing.T) {
+	client, apply, tasks, applyStore := recoveryPlanLoadFixture(&scriptedPlanStore{plan: &storage.Plan{ID: 5}})
+	client.planetscaleEngine = &replanRefusingEngine{plan: &engine.PlanResult{
+		Changes: []engine.SchemaChange{{
+			Namespace:    "commerce",
+			TableChanges: []engine.TableChange{{Table: "users", Operation: ddl.StatementAlterTable, DDL: "ALTER TABLE `users` MODIFY COLUMN `email` int"}},
+		}},
+	}}
+
+	err := client.resumeApplyWithTasks(t.Context(), apply, nil, tasks, nil, false, false)
+
+	require.ErrorContains(t, err, "local schema has drifted from the reviewed plan")
+	assert.False(t, engine.IsRetryable(err))
+	assert.Equal(t, state.Apply.Failed, applyStore.apply.State)
+	assert.Contains(t, applyStore.apply.ErrorMessage, "resume would apply unreviewed DDL")
+	assert.Equal(t, state.Task.Failed, tasks[0].State)
+}
+
+// A deferred cutover apply whose engine cutover signal is absent, and whose
+// re-plan then fails transiently, is left waiting for cutover and the error
+// returned. Paused instead, the next claim would see a failed_retryable apply,
+// skip the signal check, and resume the remaining tasks rather than stopping
+// for manual reconciliation.
+func TestResumeApplyReplanFailureWithAbsentCutoverSignalIsLeftAsFound(t *testing.T) {
+	client, apply, tasks, applyStore := recoveryPlanLoadFixture(&scriptedPlanStore{plan: &storage.Plan{ID: 5}})
+	client.planetscaleEngine = &replanRefusingEngine{planErr: errors.New("target unavailable")}
+	apply.State = state.Apply.WaitingForCutover
+	apply.SetOptions(storage.ApplyOptions{DeferCutover: true})
+	tasks[0].State = state.Task.WaitingForCutover
+
+	err := client.resumeApplyWithTasks(t.Context(), apply, nil, tasks, nil, false, false)
+
+	require.ErrorContains(t, err, "target unavailable")
+	assert.ErrorContains(t, err, "apply-recover-plan")
+	assert.Equal(t, state.Apply.WaitingForCutover, applyStore.apply.State)
+	assert.Empty(t, applyStore.apply.ErrorMessage)
+	assert.Equal(t, state.Task.WaitingForCutover, tasks[0].State)
+}
+
+// A multi-operation drive whose recovery cannot re-plan it pauses its own
+// operation row for retry and records the cause there, for the operator's
+// projection to lift onto the parent. The parent row is the operator's to
+// write and is left as found.
+func TestResumeApplyReplanFailurePausesTheLeasedOperation(t *testing.T) {
+	client, apply, tasks, applyStore := recoveryPlanLoadFixture(&scriptedPlanStore{plan: &storage.Plan{ID: 5}})
+	ops := leasedOperationStore(client, apply)
+	ctx := storage.WithOperationLease(t.Context(), storage.OperationLease{ApplyID: apply.ID, OperationID: 3, Owner: "driver", Token: "op-token"})
+
+	err := client.resumeApplyWithTasks(ctx, apply, nil, tasks, nil, false, false)
+
+	require.NoError(t, err, "the pause is the drive's outcome")
+	assert.Equal(t, state.ApplyOperation.FailedRetryable, ops.ops[3].State)
+	assert.Equal(t, "re-plan failed during recovery: re-plan failed: no engine configured for type: vitess", ops.ops[3].ErrorMessage)
+	assert.Equal(t, state.Task.FailedRetryable, tasks[0].State)
+	assert.Equal(t, state.Apply.Running, applyStore.apply.State, "the operator projects the parent")
+}
+
+// An operation drive that pauses for retry with no tasks to carry the pause,
+// such as VSchema-only work, records it on its operation row. Left running,
+// the row would be re-claimed on every lease lapse outside the parent's
+// recovery budget.
+func TestMarkApplyRetryablePausesATasklessLeasedOperation(t *testing.T) {
+	client, apply, _, applyStore := recoveryPlanLoadFixture(&scriptedPlanStore{plan: &storage.Plan{ID: 5}})
+	ops := leasedOperationStore(client, apply)
+	ctx := storage.WithOperationLease(t.Context(), storage.OperationLease{ApplyID: apply.ID, OperationID: 3, Owner: "driver", Token: "op-token"})
+
+	require.NoError(t, client.markApplyRetryableWithTasks(ctx, apply, nil, "engine unavailable"))
+
+	assert.Equal(t, state.ApplyOperation.FailedRetryable, ops.ops[3].State)
+	assert.Equal(t, "engine unavailable", ops.ops[3].ErrorMessage)
+	assert.Equal(t, state.Apply.Running, applyStore.apply.State, "the operator projects the parent")
+}
+
+// leasedOperationStore wires a running operation 3 of apply into client's
+// storage, the row an operation-lease drive of the recovery fixture owns.
+func leasedOperationStore(client *LocalClient, apply *storage.Apply) *mockApplyOperationStore {
+	ops := &mockApplyOperationStore{ops: map[int64]*storage.ApplyOperation{
+		3: {ID: 3, ApplyID: apply.ID, Deployment: "main", State: state.ApplyOperation.Running},
+	}}
+	client.storage.(*exactProgressStorage).applyOperations = ops
+	return ops
 }

@@ -11,9 +11,8 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/block/schemabot/pkg/apitypes"
-	"github.com/block/schemabot/pkg/cmd/client"
-	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
 )
 
@@ -30,20 +29,53 @@ type WatchModel struct {
 	skipRevertTriggered bool
 	skipRevertAt        time.Time // When skip-revert was triggered (for timeout)
 	stopTriggered       bool
+	// changeGateAnswer is what the freeze gate said to the last start or
+	// cutover this watcher sent, as lines the footer shows. It outlives
+	// errorMsg, which the next poll clears, and stays until the operator
+	// presses Enter again or the apply leaves the state it was refused in.
+	changeGateAnswer []string
 
 	// State from API
 	state      string
 	tables     []templates.TableProgress
 	operations []templates.ProgressOperation
 	released   bool // apply-level release latch: a released pause runs degraded, not paused
-	errorMsg   string
+	// sharded is whether the apply is one change fanned out across its
+	// keyspaces' shards, so it renders without operation sections.
+	sharded bool
+	// maxOperationsAtOnce is how many of the apply's operations the server
+	// runs at once, stated beside a running rollout's counts.
+	maxOperationsAtOnce int
+	// deferCutover is whether the apply waits for an operator at each cutover.
+	deferCutover bool
+	// stoppedByFreeze names the freeze that stopped the apply, nil when an
+	// operator stopped it or it is not stopped.
+	stoppedByFreeze *apitypes.FreezeStopRef
+	// errorMsg is the error the view shows. It is display text only: a failed
+	// poll the watch is still retrying or a refused control request leaves it
+	// set while the watch carries on, so it does not decide the exit status.
+	errorMsg string
+	// followFailed is whether the watch ended because it could not follow the
+	// apply: the server answered with a permanent error, or polls kept failing
+	// until the watch gave up.
+	followFailed bool
 
 	// Engine metadata
 	engine           string // "Spirit", "PlanetScale", etc.
 	deployRequestURL string
 	metadata         map[string]string // Full metadata from progress response
+	// buildWork and stepsTotal say what the engine is running, which decides
+	// whether the s (or c) key can end it (presentation.StopCommand).
+	buildWork  apitypes.BuildWork
+	stepsTotal int
 
 	// UI state
+	// windowHeight is the terminal's height in rows, zero until the first
+	// window size message arrives.
+	windowHeight int
+	// windowWidth is the terminal's width in columns, zero until the first
+	// window size message arrives.
+	windowWidth        int
 	pastPending        bool
 	detached           bool
 	quitting           bool
@@ -52,6 +84,9 @@ type WatchModel struct {
 	startedAt          time.Time
 	initialized        bool
 	consecutiveErrors  int // Consecutive fetch failures (drives backoff)
+	// requestedRetryDelay is the delay the last failed fetch asked for, which
+	// stretches the backoff before the next poll.
+	requestedRetryDelay time.Duration
 }
 
 var activityLabelFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
@@ -59,36 +94,26 @@ var activityLabelFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "�
 // Messages
 type tickMsg time.Time
 
-// isRetryableFetchError reports whether a fetch error is retryable.
-//
-//   - ConnectionError (server unreachable): always retryable.
-//   - APIError with error code: classified by apitypes.IsRetryableErrorCode.
-//   - APIError without error code, or unknown error types: permanent.
-func isRetryableFetchError(err error) bool {
-	var connErr *client.ConnectionError
-	if errors.As(err, &connErr) {
-		return true
-	}
-	var apiErr *client.APIError
-	if errors.As(err, &apiErr) && apiErr.ErrorCode != "" {
-		return apitypes.IsRetryableErrorCode(apiErr.ErrorCode)
-	}
-	return false
-}
-
 type progressMsg struct {
-	state       string
-	tables      []templates.TableProgress
-	operations  []templates.ProgressOperation
-	released    bool              // apply-level release latch: a released pause runs degraded, not paused
-	errorMsg    string            // Human-readable error message
-	failed      bool              // true when the API call didn't return usable progress data
-	retryable   bool              // when failed, whether the TUI should keep polling
-	applyID     string            // Populated from progress responses
-	database    string            // Populated from apply-id progress responses
-	environment string            // Populated from apply-id progress responses
-	engine      string            // Engine name (e.g., "Spirit", "PlanetScale")
-	metadata    map[string]string // Engine metadata (e.g., deploy_request_url)
+	state        string
+	tables       []templates.TableProgress
+	operations   []templates.ProgressOperation
+	released     bool                    // apply-level release latch: a released pause runs degraded, not paused
+	sharded      bool                    // one change fanned out across its keyspaces' shards
+	atOnce       int                     // how many of the apply's operations the server runs at once
+	deferCutover bool                    // the apply waits for an operator at each cutover
+	stoppedBy    *apitypes.FreezeStopRef // the freeze that stopped the apply, nil when none did
+	errorMsg     string                  // Human-readable error message
+	failed       bool                    // true when the API call didn't return usable progress data
+	retryable    bool                    // when failed, whether the TUI should keep polling
+	retryAfter   time.Duration           // when failed, the delay the response asked for before the next poll
+	applyID      string                  // Populated from progress responses
+	database     string                  // Populated from apply-id progress responses
+	environment  string                  // Populated from apply-id progress responses
+	engine       string                  // Engine name (e.g., "Spirit", "PlanetScale")
+	metadata     map[string]string       // Engine metadata (e.g., deploy_request_url)
+	buildWork    apitypes.BuildWork      // the engine's index build in flight, if any
+	stepsTotal   int                     // statements the engine runs for the apply
 }
 
 type cutoverResultMsg struct {
@@ -135,10 +160,12 @@ func (m WatchModel) Init() tea.Cmd {
 // Update implements tea.Model.
 func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
-	case tea.KeyMsg:
-		// During cutover, ignore all keyboard input except q to force quit
-		isCuttingOver := state.IsState(m.state, state.Apply.CuttingOver) || m.cutoverTriggered
+	case tea.WindowSizeMsg:
+		m.windowHeight = msg.Height
+		m.windowWidth = msg.Width
+		return m, nil
 
+	case tea.KeyMsg:
 		if isEnterKey(msg) {
 			return m.handleEnterKey()
 		}
@@ -146,7 +173,7 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch msg.String() {
 		case "esc", "ctrl+c":
 			// Don't allow detach during cutover
-			if isCuttingOver {
+			if m.cuttingOver() {
 				return m, nil
 			}
 			m.detached = true
@@ -155,12 +182,8 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.quitting = true
 			return m, tea.Quit
 		case "s", "c":
-			// Don't allow stop/cancel during cutover
-			if isCuttingOver {
-				return m, nil
-			}
-			// Stop (Spirit) or cancel (PlanetScale) the schema change
-			if (state.IsRunningApplyState(m.state) || state.IsState(m.state, state.Apply.WaitingForDeploy, state.Apply.WaitingForCutover)) && !m.stopTriggered {
+			// Stop or cancel the schema change, whichever its engine accepts
+			if m.stopKeyAvailable() && !m.stopTriggered && m.keyRequestsStopCommand(msg.String()) {
 				m.stopTriggered = true
 				return m, m.triggerStop()
 			}
@@ -172,20 +195,35 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case progressMsg:
 		if msg.failed && msg.retryable {
 			// Transient error (connection refused, timeout, engine_unavailable).
-			// Preserve last known state and tables, keep polling with backoff.
+			// Preserve last known state and tables, keep polling with backoff
+			// until the same bound the non-interactive watches give up at.
 			m.consecutiveErrors++
 			m.errorMsg = msg.errorMsg
+			m.requestedRetryDelay = msg.retryAfter
+			if m.consecutiveErrors >= maxConsecutiveProgressFailures {
+				m.errorMsg = progressGiveUpMessage(m.applyID, m.environment, m.consecutiveErrors) + ": " + msg.errorMsg
+				m.initialized = true
+				m.followFailed = true
+				return m, tea.Quit
+			}
 			return m, nil
 		}
 		if msg.failed && !msg.retryable {
 			// Permanent error (not_found, invalid_request, deployment_not_found).
 			m.errorMsg = msg.errorMsg
 			m.initialized = true
+			m.followFailed = true
 			return m, tea.Quit
 		}
 
 		m.consecutiveErrors = 0
 		m.errorMsg = ""
+		m.requestedRetryDelay = 0
+		if !state.IsState(msg.state, m.state) {
+			// The refusal answered a key pressed in the old state; in a new
+			// one Enter asks for something else, so its guidance is stale.
+			m.changeGateAnswer = nil
+		}
 		m.state = msg.state
 		if !state.IsState(m.state, state.Apply.Pending) {
 			m.pastPending = true
@@ -194,7 +232,13 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.tables = msg.tables
 		m.operations = msg.operations
 		m.released = msg.released
+		m.sharded = msg.sharded
+		m.maxOperationsAtOnce = msg.atOnce
+		m.deferCutover = msg.deferCutover
+		m.stoppedByFreeze = msg.stoppedBy
 		m.errorMsg = msg.errorMsg
+		m.buildWork = msg.buildWork
+		m.stepsTotal = msg.stepsTotal
 
 		// Timeout skip-revert if state hasn't transitioned after 10s.
 		if m.skipRevertTriggered && !m.skipRevertAt.IsZero() &&
@@ -234,28 +278,28 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 
-		// Check for terminal states
-		if state.IsState(m.state, state.Apply.Completed, state.Apply.Failed) {
-			return m, tea.Quit
-		}
-		// Also quit on stopped/cancelled state
-		if state.IsState(m.state, state.Apply.Stopped, state.Apply.Cancelled) {
-			return m, tea.Quit
-		}
-		// Quit if no active schema change
-		if state.IsState(m.state, state.NoActiveChange) {
+		if m.watchHasEnded() {
 			return m, tea.Quit
 		}
 
 	case cutoverResultMsg:
-		if msg.err != nil {
+		if lines, ok := m.changeGateLines("cutover", msg.err); ok {
+			// The gate answered before the cutover began, so Enter can ask
+			// for it again; any other error may mean it is underway.
+			m.changeGateAnswer = lines
+			m.cutoverTriggered = false
+		} else if msg.err != nil {
 			m.errorMsg = msg.err.Error()
 		}
 		// Continue polling - next tick will fetch updated state
 
 	case deployResultMsg:
-		if msg.err != nil {
+		if lines, ok := m.changeGateLines("start", msg.err); ok {
+			m.changeGateAnswer = lines
+		} else if msg.err != nil {
 			m.errorMsg = msg.err.Error()
+		}
+		if msg.err != nil {
 			m.deployTriggered = false // Allow retry
 		}
 		// Continue polling - next tick will fetch updated state
@@ -282,6 +326,22 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// cuttingOver reports whether a cutover is underway or was requested from this
+// watcher. During cutover the watcher ignores every key but q.
+func (m WatchModel) cuttingOver() bool {
+	return state.IsState(m.state, state.Apply.CuttingOver) || m.cutoverTriggered
+}
+
+// stopKeyAvailable reports whether the apply is in a state the s or c key
+// ends, so a footer advertises the key exactly where pressing it acts. An
+// engine that can end none of the work in flight offers no key.
+func (m WatchModel) stopKeyAvailable() bool {
+	if m.cuttingOver() || m.stopCommand() == presentation.StopCommandNone {
+		return false
+	}
+	return state.IsRunningApplyState(m.state) || state.IsState(m.state, state.Apply.WaitingForDeploy, state.Apply.WaitingForCutover)
+}
+
 func isEnterKey(msg tea.KeyMsg) bool {
 	return msg.Type == tea.KeyEnter || msg.Type == tea.KeyCtrlJ ||
 		msg.String() == "enter" || msg.String() == "ctrl+j"
@@ -291,11 +351,13 @@ func (m WatchModel) handleEnterKey() (tea.Model, tea.Cmd) {
 	// Trigger deploy if waiting for deploy and not already triggered
 	if state.IsState(m.state, state.Apply.WaitingForDeploy) && m.allowControlActions && !m.deployTriggered {
 		m.deployTriggered = true
+		m.changeGateAnswer = nil
 		return m, m.triggerDeploy()
 	}
 	// Trigger cutover if waiting and not already triggered
 	if state.IsState(m.state, state.Apply.WaitingForCutover) && m.allowControlActions && !m.cutoverTriggered {
 		m.cutoverTriggered = true
+		m.changeGateAnswer = nil
 		return m, m.triggerCutover()
 	}
 	// Trigger skip-revert if in revert window
@@ -313,10 +375,11 @@ func WatchApplyProgressTUI(endpoint, database, environment string, allowControlA
 	return runWatchModel(model)
 }
 
-// WatchApplyProgressByApplyID watches progress using an apply ID instead of database/environment.
-func WatchApplyProgressByApplyID(endpoint, applyID string, allowControlActions bool) error {
-	return watchApplyProgressByApplyIDWithEnvironment(endpoint, applyID, "", allowControlActions)
-}
+// watchControlledApply is the interactive watch of an apply: the one apply
+// and rollback open in the interactive format, and the one start and release
+// follow by default. It needs a terminal, so it is a variable that tests can
+// stand in for.
+var watchControlledApply = watchApplyProgressByApplyIDWithEnvironment
 
 // watchApplyProgressByApplyIDWithEnvironment watches progress and keeps the
 // known environment available for control operations before the first progress payload.
@@ -342,12 +405,28 @@ func runWatchModel(model WatchModel) (err error) {
 	// Don't use alt-screen - render inline for seamless experience
 	p := tea.NewProgram(model)
 	finalModel, err := p.Run()
-	if err != nil {
-		printExitContext(model.applyID, "", model.environment)
-		return err
-	}
+	return watchExit(model, finalModel, err)
+}
 
-	m := finalModel.(WatchModel)
+// watchExit is the result of a watch whose program has returned. An interrupt
+// signal reaches the program as a signal rather than a keystroke when stdin is
+// not a terminal, and ends it with tea.ErrInterrupted; that is the operator
+// leaving, the same as a Ctrl-C keystroke, so it exits as a detach rather than
+// as an error. Any other run error is reported as it is. Otherwise the final
+// model decides, as exitError says.
+func watchExit(started WatchModel, finalModel tea.Model, runErr error) error {
+	m, ok := finalModel.(WatchModel)
+	if !ok {
+		m = started
+	}
+	if errors.Is(runErr, tea.ErrInterrupted) {
+		printExitContext(m.applyID, m.deployRequestURL, m.environment)
+		return detachedFromWatch()
+	}
+	if runErr != nil {
+		printExitContext(started.applyID, "", started.environment)
+		return runErr
+	}
 
 	// Completed applies render their apply ID in the success line. Other exits
 	// need explicit context so operators can resume monitoring or investigate.
@@ -355,16 +434,28 @@ func runWatchModel(model WatchModel) (err error) {
 		printExitContext(m.applyID, m.deployRequestURL, m.environment)
 	}
 
-	// The TUI view already displays errors inline, so return ErrSilent
-	// to exit with code 1 without printing the error again.
-	if m.errorMsg != "" && !state.IsState(m.state, state.Apply.Completed) {
-		return ErrSilent
-	}
-	if state.IsState(m.state, state.Apply.Failed) {
-		return ErrSilent
-	}
+	return m.exitError()
+}
 
-	return nil
+// exitError is the watch's exit status for its final model, the same rule the
+// non-interactive watch follows. A watch that could not follow the apply fails.
+// A watch that followed the apply to its end exits as applyEndExit says: only a
+// completed apply succeeds, and the view already shows the outcome, including
+// the start command for a stopped apply. Anything else is the operator leaving
+// while the apply carries on (Esc, Ctrl-C, q, or SIGTERM), including leaving
+// before the first poll has answered: that is not an outcome, so it exits
+// ExitInterrupted, the status a Ctrl-C ends a log watch with, rather than 0,
+// which a script reads as the schema change being done, or 1, which it reads
+// as the apply having failed.
+func (m WatchModel) exitError() error {
+	switch {
+	case m.followFailed:
+		return ErrSilent
+	case m.initialized && m.watchHasEnded():
+		return applyEndExit(m.state)
+	default:
+		return detachedFromWatch()
+	}
 }
 
 // printExitContext prints apply context on any TUI exit so operators
@@ -388,11 +479,7 @@ func formatExitContext(applyID, deployRequestURL, environment string) string {
 	if deployRequestURL != "" {
 		fmt.Fprintf(&b, "  Deploy Request:  %s\n", deployRequestURL)
 	}
-	cmd := fmt.Sprintf("%s progress %s", cliname.Name(), applyID)
-	if environment != "" {
-		cmd += " -e " + environment
-	}
-	fmt.Fprintf(&b, "  Resume:    %s\n", cmd)
+	fmt.Fprintf(&b, "  Resume:    %s\n", templates.ProgressCommand(applyID, environment))
 	b.WriteString("\n")
 	return b.String()
 }

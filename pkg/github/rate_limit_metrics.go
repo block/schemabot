@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/block/schemabot/pkg/metrics"
 )
@@ -15,6 +16,7 @@ const (
 	headerRateLimitLimit     = "X-RateLimit-Limit"
 	headerRateLimitRemaining = "X-RateLimit-Remaining"
 	headerRateLimitUsed      = "X-RateLimit-Used"
+	headerRateLimitReset     = "X-RateLimit-Reset"
 )
 
 type githubRateLimitContextKey struct{}
@@ -116,6 +118,7 @@ func gitHubTransportFailureStatus(rtErr error) string {
 }
 
 func recordGitHubResponseHeaders(ctx context.Context, req *http.Request, resp *http.Response, installationID int64, githubApp string) {
+	observedAt := time.Now()
 	metricCtx, hasMetricCtx := githubRateLimitContextFrom(ctx)
 	if !hasMetricCtx {
 		metricCtx = githubRateLimitContextFromRequest(req)
@@ -143,6 +146,7 @@ func recordGitHubResponseHeaders(ctx context.Context, req *http.Request, resp *h
 		used = limit - remaining
 	}
 
+	reset, _ := parseGitHubRateLimitHeader(resp.Header, headerRateLimitReset)
 	metrics.RecordGitHubRateLimit(ctx, metrics.GitHubRateLimitSample{
 		Operation:      metricCtx.operation,
 		Resource:       resource,
@@ -152,6 +156,8 @@ func recordGitHubResponseHeaders(ctx context.Context, req *http.Request, resp *h
 		Limit:          limit,
 		Remaining:      remaining,
 		Used:           used,
+		ObservedAt:     observedAt,
+		ResetAt:        time.Unix(reset, 0),
 	})
 }
 
@@ -193,10 +199,31 @@ type githubRoutePattern struct {
 }
 
 var githubRoutePatterns = []githubRoutePattern{
+	{method: http.MethodGet, path: "/repos/{owner}/{repo}", operation: metrics.GitHubOperationFetchRepository},
+	{method: http.MethodGet, path: "/repos/{owner}/{repo}/installation", operation: metrics.GitHubOperationFetchRepositoryInstallation},
+	{method: http.MethodGet, path: "/repos/{owner}/{repo}/issues/comments/{comment_id}", operation: metrics.GitHubOperationFetchIssueComment},
+	{method: http.MethodGet, path: "/repos/{owner}/{repo}/issues/{issue_number}/timeline", operation: metrics.GitHubOperationListIssueTimeline},
+	{method: http.MethodDelete, path: "/repos/{owner}/{repo}/issues/{issue_number}/labels/{name...}", operation: metrics.GitHubOperationRemoveIssueLabel},
+	{method: http.MethodGet, path: "/repos/{owner}/{repo}/pulls", operation: metrics.GitHubOperationListPullRequests},
+	{method: http.MethodGet, path: "/repos/{owner}/{repo}/commits/{commit_sha}/pulls", operation: metrics.GitHubOperationListPullRequestsForCommit},
+	{method: http.MethodGet, path: "/repos/{owner}/{repo}/compare/{basehead...}", operation: metrics.GitHubOperationCompareCommits},
+	{method: http.MethodGet, path: "/repos/{owner}/{repo}/git/ref/{ref...}", operation: metrics.GitHubOperationFetchRef},
+	{method: http.MethodGet, path: "/repos/{owner}/{repo}/git/matching-refs/{ref...}", operation: metrics.GitHubOperationListMatchingRefs},
+	{method: http.MethodGet, path: "/repos/{owner}/{repo}/rules/branches/{branch...}", operation: metrics.GitHubOperationFetchBranchRules},
 	{
 		method:    http.MethodGet,
 		path:      "/app",
 		operation: metrics.GitHubOperationFetchAppSlug,
+	},
+	{
+		method:    http.MethodGet,
+		path:      "/app/installations",
+		operation: metrics.GitHubOperationListAppInstallations,
+	},
+	{
+		method:    http.MethodGet,
+		path:      "/rate_limit",
+		operation: metrics.GitHubOperationFetchRateLimit,
 	},
 	{
 		method:    http.MethodPost,
@@ -272,6 +299,11 @@ var githubRoutePatterns = []githubRoutePattern{
 		method:    http.MethodGet,
 		path:      "/repos/{owner}/{repo}/contents/{path...}",
 		operation: metrics.GitHubOperationFetchFileContent,
+	},
+	{
+		method:    http.MethodGet,
+		path:      "/orgs/{org}/teams/{team_slug}",
+		operation: metrics.GitHubOperationGetTeam,
 	},
 	{
 		method:    http.MethodGet,
@@ -414,19 +446,37 @@ func gitHubRequestCategory(operation string) string {
 		metrics.GitHubOperationDeleteIssueComment,
 		metrics.GitHubOperationEditIssueComment,
 		metrics.GitHubOperationGraphQLMinimizeComment,
+		metrics.GitHubOperationRemoveIssueLabel,
 		metrics.GitHubOperationRequestReviewers,
 		metrics.GitHubOperationUpdateCheckRun:
 		return metrics.GitHubRequestCategoryWrite
 	case metrics.GitHubOperationCreateInstallationAccessToken:
 		return metrics.GitHubRequestCategoryAuth
 	case metrics.GitHubOperationFetchAppSlug,
+		metrics.GitHubOperationFetchRepository,
+		metrics.GitHubOperationFetchRepositoryInstallation,
+		metrics.GitHubOperationFetchIssueComment,
+		metrics.GitHubOperationListIssueTimeline,
+		metrics.GitHubOperationListPullRequests,
+		metrics.GitHubOperationListPullRequestsForCommit,
+		metrics.GitHubOperationCompareCommits,
+		metrics.GitHubOperationFetchRef,
+		metrics.GitHubOperationListMatchingRefs,
 		metrics.GitHubOperationFetchBlob,
+		metrics.GitHubOperationFetchDiff,
 		metrics.GitHubOperationFetchFileContent,
 		metrics.GitHubOperationFetchGitTree,
+		metrics.GitHubOperationFetchBranchRules,
+		metrics.GitHubOperationGraphQLBranchProtection,
 		metrics.GitHubOperationFetchPullRequest,
+		metrics.GitHubOperationFetchRateLimit,
 		metrics.GitHubOperationGetCombinedStatus,
+		metrics.GitHubOperationGetTeam,
 		metrics.GitHubOperationGetTeamMembership,
+		metrics.GitHubOperationGraphQLMergeQueueEntries,
 		metrics.GitHubOperationGraphQLStatusCheckRollup,
+		metrics.GitHubOperationGraphQLTreeEntries,
+		metrics.GitHubOperationListAppInstallations,
 		metrics.GitHubOperationListCheckRunsForRef,
 		metrics.GitHubOperationListPRFiles,
 		metrics.GitHubOperationListReviews,
@@ -443,6 +493,9 @@ func gitHubResponseStatus(resp *http.Response, operation string) string {
 	}
 	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
 		return metrics.GitHubRequestStatusSuccess
+	}
+	if resp.StatusCode == http.StatusNotModified {
+		return metrics.GitHubRequestStatusNotModified
 	}
 	// Only read operations get the not_found relabel: reads routinely probe
 	// paths whose expected answer is 404 (schemabot.yaml lookups, deleted

@@ -3,7 +3,6 @@ package templates
 import (
 	"fmt"
 	"log/slog"
-	"math"
 	"sort"
 	"strings"
 	"time"
@@ -12,12 +11,11 @@ import (
 	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/glyph"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/ui"
 )
-
-const maxStatusFailureReasonWidth = 240
 
 // Indentation for progress rendering.
 // indentTable is the prefix for table names. Aligns with keyspace name after "── " in headers.
@@ -41,13 +39,17 @@ func formatProgressDDLForDialect(dialect schema.Dialect, rawDDL string) string {
 	if rawDDL == "" {
 		return ""
 	}
-	if _, err := ddl.ParserForDialect(dialect); err != nil {
-		// A database type with no registered parser — empty (older server)
-		// or one this CLI doesn't know (newer server) — keeps the MySQL
-		// rendering rather than degrading to unformatted output.
-		dialect = schema.DialectMySQL
-	}
 	return IndentSQL(ddl.FormatDDLForDialect(dialect, rawDDL), indentContent) + "\n"
+}
+
+// formatTableDDL renders a table's DDL under its name, headed by the targets
+// it runs on when a rollout runs it on only some of them.
+func formatTableDDL(t TableProgress) string {
+	block := formatProgressDDLForDialect(t.Dialect, t.DDL)
+	if block == "" || t.OnTargets == "" {
+		return block
+	}
+	return indentContent + ANSIBold + t.OnTargets + ANSIReset + "\n" + block
 }
 
 // indentContent is the indentation for DDL lines under a table name.
@@ -71,7 +73,7 @@ func WriteProgress(data ProgressData) {
 		fmt.Println("No active schema change")
 		return
 	}
-	if len(data.Operations) > 1 {
+	if RendersOperationSections(data.Operations, data.Sharded) {
 		writeMultiDeploymentProgress(data)
 		return
 	}
@@ -101,6 +103,11 @@ func WriteProgress(data ProgressData) {
 		rows = append(rows, BoxRow{"Environment", data.Environment})
 	}
 	rows = append(rows, BoxRow{"State", displayState})
+	if data.Sharded {
+		if counts := ShardCounts(data.State, data.Operations, data.Tables, data.Released, data.MaxOperationsAtOnce); counts != "" {
+			rows = append(rows, BoxRow{"Shards", counts})
+		}
+	}
 	rows = append(rows, callerAndSourceBoxRows(data.Caller, data.PullRequestURL)...)
 	if len(data.Options) > 0 {
 		var opts []string
@@ -136,19 +143,32 @@ func WriteProgress(data ProgressData) {
 	if state.IsState(data.State, state.Apply.RevertWindow) {
 		if expiresStr := data.Metadata["revert_expires_at"]; expiresStr != "" {
 			if expires, err := time.Parse(time.RFC3339, expiresStr); err == nil {
-				remaining := time.Until(expires)
+				remaining := expires.Sub(nowFunc())
 				if remaining > 0 {
-					rows = append(rows, BoxRow{"Revert expires in", FormatDurationSeconds(int64(remaining.Seconds()))})
+					rows = append(rows, BoxRow{"Revert expires in", ui.FormatHumanDuration(remaining)})
 				}
 			}
 		}
 	}
 
 	WriteBox(rows, "State", colorFn)
+	writeProgressStep(data)
 
-	// Error below the box
-	if data.State == state.Apply.Failed && data.ErrorMessage != "" {
+	// Error below the box. A sharded apply shows it in every state, as the PR
+	// comment's failure callout does: a shard or a keyspace finalize can fail
+	// while other shards keep running, and nothing else on screen names it.
+	// When several shards failed, their reasons grouped stand in for the one
+	// error, which names only the first.
+	if callout := shardFailureCallout(data); callout != "" {
+		fmt.Printf("\n%s", callout)
+	} else if (data.State == state.Apply.Failed || data.Sharded) && data.ErrorMessage != "" {
 		fmt.Printf("\n  %s%s%s\n", ANSIRed, data.ErrorMessage, ANSIReset)
+	}
+	writeStoppedByFreeze(data)
+	if data.Sharded {
+		if note := ShardedStoppedAtCutoverNote(data.State, data.Operations, data.Tables, data.Released); note != "" {
+			fmt.Printf("\n  ⏹️ %s\n", note)
+		}
 	}
 
 	fmt.Println()
@@ -161,23 +181,10 @@ func WriteProgress(data ProgressData) {
 		}
 	}
 
-	// Table progress (sorted: active first, sharded before unsharded, terminal last)
+	// Table progress (sorted: failed and halted first, then active, sharded before unsharded, finished last)
 	// Hide tables during branch setup phases (all tables are Queued, not meaningful)
 	if len(activeTables) > 0 && !state.IsSetupPhase(data.State) {
-		sort.SliceStable(activeTables, func(i, j int) bool {
-			pi := ui.TableStatePriority(state.NormalizeTaskStatus(activeTables[i].Status))
-			pj := ui.TableStatePriority(state.NormalizeTaskStatus(activeTables[j].Status))
-			if pi != pj {
-				return pi < pj
-			}
-			// Within the same priority, sharded tables (have shards) sort first
-			si := len(activeTables[i].Shards) > 0
-			sj := len(activeTables[j].Shards) > 0
-			if si != sj {
-				return si
-			}
-			return false
-		})
+		sortActiveTables(activeTables)
 
 		// Show keyspace headers for Vitess tables (any table with a namespace)
 		hasNamespaces := false
@@ -197,6 +204,8 @@ func WriteProgress(data ProgressData) {
 			}
 		}
 	}
+
+	fmt.Print(FormatThrottleReference(data.Tables))
 
 	// Surface per-keyspace VSchema application status (and diff) from the engine's
 	// display metadata, rather than from a synthetic task in the table list.
@@ -223,6 +232,31 @@ func WriteProgress(data ProgressData) {
 	if data.State == state.Apply.Failed {
 		writeFailureGuidance()
 	}
+	// A shard that failed while others still run can be retried once they
+	// settle. Watch offers the stop key, so no stop command is printed here.
+	if data.Sharded && ShardFailedWhileRunning(data.State, data.Operations, data.Tables, data.Released) {
+		fmt.Printf("\n%s\n", presentation.RetryOnceSettledNote)
+	}
+}
+
+// shardFailureCallout is the grouped failure callout for a sharded apply, or
+// "" when the apply is not sharded (ShardFailureCallout).
+func shardFailureCallout(data ProgressData) string {
+	if !data.Sharded {
+		return ""
+	}
+	return ShardFailureCallout(data.State, data.Operations, data.Tables, data.Released)
+}
+
+func writeProgressStep(data ProgressData) {
+	if !state.IsRunningApplyState(data.State) || data.Step <= 0 || data.StepsTotal <= 0 {
+		return
+	}
+	fmt.Printf("\nstep %d of %d", data.Step, data.StepsTotal)
+	if statement := ui.ClampStatement(data.Statement); statement != "" {
+		fmt.Printf(" · %s", statement)
+	}
+	fmt.Println()
 }
 
 // FormatNamespacedTables returns tables grouped by keyspace as a string, collapsing
@@ -308,7 +342,13 @@ func FormatNamespacedTablesWithActivity(tables []TableProgress, activityBar, act
 			}
 		} else {
 			b.WriteString(FormatKeyspaceHeader(g.namespaces[0]))
-			for _, t := range g.tables {
+			for i, t := range g.tables {
+				// A blank line sets every table after the first apart from
+				// the one before it, unless that one already ended on a blank
+				// line, as a table whose shards or targets are listed does.
+				if i > 0 && !strings.HasSuffix(b.String(), "\n\n") {
+					b.WriteString("\n")
+				}
 				b.WriteString(FormatTableProgressWithActivity(t, activityBar, activityLabel))
 			}
 		}
@@ -316,20 +356,21 @@ func FormatNamespacedTablesWithActivity(tables []TableProgress, activityBar, act
 	return b.String()
 }
 
-// FormatVSchemaStatus renders each keyspace's VSchema-application status and
-// diff surfaced on a progress response's display metadata. Returns empty when
-// the apply carries no VSchema change. A keyspace's diff is a VSchema diff (not
-// SQL), rendered with diff coloring via colorizeDiffLine.
+// FormatVSchemaStatus renders the VSchema-application status and diff of each
+// keyspace surfaced on a progress response's display metadata that carries a
+// diff to show. Returns empty when no change does. A keyspace's diff is a
+// VSchema diff (not SQL), rendered with diff coloring via colorizeDiffLine.
 func FormatVSchemaStatus(changes []apitypes.VSchemaChange) string {
-	if len(changes) == 0 {
-		return ""
-	}
 	var b strings.Builder
 	for _, c := range changes {
-		fmt.Fprintf(&b, "    ~ VSchema (%s): %s\n", c.Namespace, ui.VSchemaStatusLabel(c.Status))
-		if c.Diff != "" {
-			b.WriteString(FormatVSchemaDiff(c.Diff, indentContent))
+		if c.Diff == "" {
+			continue
 		}
+		fmt.Fprintf(&b, "    ~ VSchema (%s): %s\n", c.Namespace, ui.VSchemaStatusLabel(c.Status))
+		b.WriteString(FormatVSchemaDiff(c.Diff, indentContent))
+	}
+	if b.Len() == 0 {
+		return ""
 	}
 	b.WriteString("\n")
 	return b.String()
@@ -352,7 +393,7 @@ func FormatVSchemaDiff(diff, indent string) string {
 func writeFailureGuidance() {
 	fmt.Println()
 	fmt.Printf("%sTo recover:%s Fix the issue above, then run a new apply.\n", ANSIBold, ANSIReset)
-	fmt.Printf("The new apply will only process tables that haven't completed.\n")
+	fmt.Printf("The new apply %s.\n", presentation.NewApplyRunsWhatRemains)
 }
 
 // FormatProgressState formats the state for display with color.
@@ -363,7 +404,7 @@ func FormatProgressState(s string) string {
 	case state.NoActiveChange:
 		return "No active schema change"
 	case state.Apply.Pending:
-		return "⏳ Starting..."
+		return "⏳ Queued"
 	case state.Apply.PreparingBranch:
 		return ANSICyan + "🔄 Preparing branch..." + ANSIReset
 	case state.Apply.ApplyingBranchChanges:
@@ -392,6 +433,10 @@ func FormatProgressState(s string) string {
 		return ANSIYellow + "🟨 Waiting for cutover" + ANSIReset
 	case state.Apply.Recovering:
 		return ANSIYellow + "🟨 Recovering" + ANSIReset
+	case state.Apply.Paused:
+		return ANSIYellow + "⏸️  Paused" + ANSIReset
+	case state.Apply.Resuming:
+		return ANSICyan + "🔄 Resuming..." + ANSIReset
 	case state.Apply.CuttingOver:
 		return ANSICyan + "🔄 Cutting over..." + ANSIReset
 	case state.Apply.Completed:
@@ -432,6 +477,13 @@ func FormatTableProgressWithActivityBar(t TableProgress, activityBar string) str
 	return FormatTableProgressWithActivity(t, activityBar, "Finalizing copy")
 }
 
+// runningWord names t's parts while they work on its change: copying, unless
+// the change copies no rows (presentation.ChangeCopiesRows). The table's own
+// line says "Applying..." for those, and its parts read the same way.
+func runningWord(t TableProgress) string {
+	return presentation.RunningWord(presentation.ChangeCopiesRows(t.ChangeType, t.IsInstant))
+}
+
 // isInstantAlter reports whether the table should be described as applying
 // instantly: the engine flagged it instant and it is an ALTER. Other
 // operations may complete without a row copy, but they are not instant DDL,
@@ -442,22 +494,86 @@ func isInstantAlter(t TableProgress) bool {
 	return t.IsInstant && ddl.OpToStatementType(t.ChangeType) == ddl.StatementAlterTable
 }
 
+// writeTableLine writes a table's status line: the table, then its state as
+// format renders it. A table rolled up across targets counts its targets in
+// the list under it, so the line carries only the table's own state.
+func writeTableLine(b *strings.Builder, t TableProgress, format string, args ...any) {
+	fmt.Fprintf(b, indentTable+progressSymbol(t.ChangeType)+"%s: ", t.TableName)
+	fmt.Fprintf(b, format, args...)
+	b.WriteString("\n")
+}
+
+// awaitsResume reports whether a table of a resuming apply is one the start
+// has yet to pick back up on any of its targets (presentation.AwaitingResume),
+// and the coverage its line keeps for the targets that finished or are still
+// queued. A rolled-up table reads its targets; any other its own status.
+func awaitsResume(t TableProgress) (string, bool) {
+	if !t.Resuming {
+		return "", false
+	}
+	statuses := []string{t.Status}
+	if len(t.Shards) > 0 {
+		statuses = make([]string, len(t.Shards))
+		for i, s := range t.Shards {
+			statuses[i] = s.Status
+		}
+	}
+	return presentation.AwaitingResume(statuses)
+}
+
+// formatResumingTable renders a table awaiting its resume as its state and
+// DDL, as the PR comment does, until its targets report how the copy goes on.
+func formatResumingTable(t TableProgress, coverage string) string {
+	var b strings.Builder
+	writeTableLine(&b, t, "%s%s", ANSICyan+"🔄 Resuming..."+ANSIReset, coverage)
+	if t.DDL != "" {
+		b.WriteString(formatTableDDL(t))
+	}
+	b.WriteString("\n")
+	return b.String()
+}
+
 // FormatTableProgressWithActivity returns progress for a single table using the
 // provided activity bar and label when row-copy progress has exceeded its
 // estimate.
 func FormatTableProgressWithActivity(t TableProgress, activityBar, activityLabel string) string {
+	if coverage, ok := awaitsResume(t); ok {
+		return formatResumingTable(t, coverage)
+	}
+	if t.AcrossTargets && t.BuildWork.IsConcurrentIndexBuild() {
+		return formatIndexBuildAcrossTargets(t)
+	}
+	if keepsAcrossTargetsBar(t) {
+		if out, ok := formatAcrossTargetsProgress(t); ok {
+			return out
+		}
+	}
+	if isHaltedAcrossTargets(t) {
+		return formatHaltedAcrossTargets(t)
+	}
+	if isPartlyCompletedAcrossTargets(t) {
+		return formatPartlyCompletedAcrossTargets(t)
+	}
+	if isNotStartedAcrossTargets(t) {
+		return formatNotStartedAcrossTargets(t)
+	}
+	if keepsShardedBar(t) {
+		return formatShardedPhaseProgress(t)
+	}
+
 	var b strings.Builder
 
 	// Handle special states first - all use format: tablename: [bar] [status]
 	switch t.Status {
 	case state.Apply.Pending:
 		// Pending = queued, not yet started
-		fmt.Fprintf(&b, indentTable+progressSymbol(t.ChangeType)+"%s: ⏳ Queued\n", t.TableName)
+		writeTableLine(&b, t, "⏳ Queued")
 		if t.DDL != "" {
-			b.WriteString(formatProgressDDLForDialect(t.Dialect, t.DDL))
+			b.WriteString(formatTableDDL(t))
 		}
+		writePlannedRows(&b, t)
 		b.WriteString("\n")
-		b.WriteString(FormatShardProgress(t.Shards))
+		b.WriteString(formatTableParts(t))
 		return b.String()
 	case state.Apply.Completed:
 		bar := ui.ProgressBarComplete()
@@ -465,96 +581,56 @@ func FormatTableProgressWithActivity(t TableProgress, activityBar, activityLabel
 		if isInstantAlter(t) {
 			label = "⚡ Applied instantly"
 		}
-		fmt.Fprintf(&b, indentTable+progressSymbol(t.ChangeType)+"%s: %s %s\n", t.TableName, bar, label)
+		writeTableLine(&b, t, "%s %s", bar, label)
 		if t.DDL != "" {
-			b.WriteString(formatProgressDDLForDialect(t.Dialect, t.DDL))
+			b.WriteString(formatTableDDL(t))
 		}
 		b.WriteString("\n")
-		b.WriteString(FormatShardProgress(t.Shards))
+		b.WriteString(formatTableParts(t))
 		return b.String()
-	case state.Task.CatchingUp:
-		// Row copy is done; the engine is applying the changes that accumulated
-		// from live traffic during the copy. On a busy source this catch-up can
-		// run for a long time, so name the phase instead of showing a serene
-		// full bar that looks finished.
-		fmt.Fprintf(&b, indentTable+progressSymbol(t.ChangeType)+"%s: %s ⏩ Catching up on accumulated changes...\n", t.TableName, ui.ProgressBarRowCopy(100))
-		if t.DDL != "" {
-			b.WriteString(formatProgressDDLForDialect(t.Dialect, t.DDL))
-		}
-		if t.RowsCopied > 0 {
-			fmt.Fprintf(&b, indentDetail+"Rows copied: %s\n", ui.FormatNumber(t.RowsCopied))
-		}
+	case state.Task.CatchingUp, state.Task.Checksumming, state.Task.PostChecksum:
+		writeInFlightTable(&b, t, activityBar, activityLabel)
 		b.WriteString("\n")
-		b.WriteString(FormatShardProgress(t.Shards))
-		return b.String()
-	case state.Task.Checksumming:
-		// Row copy is done; the engine is verifying the copied data against the
-		// source. On a large table this can run for hours, so show how far the
-		// verify has progressed once Spirit has reported a total.
-		if t.ChecksumRowsTotal > 0 {
-			checksumPct := int(math.Round(float64(t.ChecksumRowsChecked) * 100 / float64(t.ChecksumRowsTotal)))
-			pct := ui.RowCopyDisplayPercent(checksumPct, t.ChecksumRowsChecked)
-			fmt.Fprintf(&b, indentTable+progressSymbol(t.ChangeType)+"%s: %s 🔍 Checksumming to verify data (%s)%s\n", t.TableName, ui.ProgressBarRowCopy(pct),
-				ui.FormatRowCopyPercent(checksumPct, t.ChecksumRowsChecked, t.ChecksumRowsTotal), throttledSuffix(t))
-			if t.DDL != "" {
-				b.WriteString(formatProgressDDLForDialect(t.Dialect, t.DDL))
-			}
-			fmt.Fprintf(&b, indentDetail+"Rows verified: %s / %s\n",
-				ui.FormatNumber(ui.ClampRows(t.ChecksumRowsChecked, t.ChecksumRowsTotal)), ui.FormatNumber(t.ChecksumRowsTotal))
-		} else {
-			fmt.Fprintf(&b, indentTable+progressSymbol(t.ChangeType)+"%s: %s 🔍 Checksumming to verify data...%s\n", t.TableName, ui.ProgressBarRowCopy(100), throttledSuffix(t))
-			if t.DDL != "" {
-				b.WriteString(formatProgressDDLForDialect(t.Dialect, t.DDL))
-			}
-		}
-		writeThrottleTooltip(&b, t)
-		b.WriteString("\n")
-		b.WriteString(FormatShardProgress(t.Shards))
-		return b.String()
-	case state.Task.PostChecksum:
-		// The verify passed and the engine is applying the changes that
-		// accumulated while it ran. Named separately from the pre-checksum
-		// catch-up so the display doesn't rewind to an earlier phase.
-		fmt.Fprintf(&b, indentTable+progressSymbol(t.ChangeType)+"%s: %s ⏩ Data verified, applying final changes...\n", t.TableName, ui.ProgressBarRowCopy(100))
-		if t.DDL != "" {
-			b.WriteString(formatProgressDDLForDialect(t.Dialect, t.DDL))
-		}
-		if t.RowsCopied > 0 {
-			fmt.Fprintf(&b, indentDetail+"Rows copied: %s\n", ui.FormatNumber(t.RowsCopied))
-		}
-		b.WriteString("\n")
-		b.WriteString(FormatShardProgress(t.Shards))
+		b.WriteString(formatTableParts(t))
 		return b.String()
 	case state.Task.WaitingForCutover:
 		bar := ui.ProgressBarWaitingCutover()
-		fmt.Fprintf(&b, indentTable+progressSymbol(t.ChangeType)+"%s: %s Waiting for cutover\n", t.TableName, bar)
+		writeTableLine(&b, t, "%s Waiting for cutover", bar)
 		if t.DDL != "" {
-			b.WriteString(formatProgressDDLForDialect(t.Dialect, t.DDL))
+			b.WriteString(formatTableDDL(t))
 		}
 		b.WriteString("\n")
-		b.WriteString(FormatShardProgress(t.Shards))
+		b.WriteString(formatTableParts(t))
+		return b.String()
+	case state.Task.WaitingForDeploy:
+		writeTableLine(&b, t, "%s", ui.WaitingForDeploy)
+		if t.DDL != "" {
+			b.WriteString(formatTableDDL(t))
+		}
+		b.WriteString("\n")
+		b.WriteString(formatTableParts(t))
 		return b.String()
 	case state.Apply.Recovering:
-		if recoveringIsCopyingRows(t) {
+		if ui.RecoveringCopyingRows(t.RowsTotal, t.PercentComplete) {
 			pct := ui.RowCopyDisplayPercent(t.PercentComplete, t.RowsCopied)
 			bar := ui.ProgressBarRowCopy(pct)
-			fmt.Fprintf(&b, indentTable+progressSymbol(t.ChangeType)+"%s: %s Row copy in progress (%s)\n", t.TableName, bar,
-				ui.FormatRowCopyPercent(t.PercentComplete, t.RowsCopied, t.RowsTotal))
+			writeTableLine(&b, t, "%s Row copy in progress (%s%s)", bar,
+				ui.FormatRowCopyPercent(t.PercentComplete, t.RowsCopied, t.RowsTotal), presentation.ShardCoverageSuffix(tableFacts(t)))
 			if t.DDL != "" {
-				b.WriteString(formatProgressDDLForDialect(t.Dialect, t.DDL))
+				b.WriteString(formatTableDDL(t))
 			}
 			writeStructuredRowsAndETA(&b, t)
 			b.WriteString("\n")
-			b.WriteString(FormatShardProgress(t.Shards))
+			b.WriteString(formatTableParts(t))
 			return b.String()
 		}
 		bar := ui.ProgressBarRowCopy(t.PercentComplete)
-		fmt.Fprintf(&b, indentTable+progressSymbol(t.ChangeType)+"%s: %s Recovering state...\n", t.TableName, bar)
+		writeTableLine(&b, t, "%s Recovering state...", bar)
 		if t.DDL != "" {
-			b.WriteString(formatProgressDDLForDialect(t.Dialect, t.DDL))
+			b.WriteString(formatTableDDL(t))
 		}
 		b.WriteString("\n")
-		b.WriteString(FormatShardProgress(t.Shards))
+		b.WriteString(formatTableParts(t))
 		return b.String()
 	case state.Apply.CuttingOver:
 		bar := ui.ProgressBarRowCopy(100) // blue — still in progress
@@ -563,89 +639,99 @@ func FormatTableProgressWithActivity(t TableProgress, activityBar, activityLabel
 		if op == ddl.StatementCreateTable || op == ddl.StatementDropTable {
 			label = "Applying..."
 		}
-		fmt.Fprintf(&b, indentTable+progressSymbol(t.ChangeType)+"%s: %s %s\n", t.TableName, bar, label)
+		writeTableLine(&b, t, "%s %s", bar, label)
 		if t.DDL != "" {
-			b.WriteString(formatProgressDDLForDialect(t.Dialect, t.DDL))
+			b.WriteString(formatTableDDL(t))
 		}
 		b.WriteString("\n")
-		b.WriteString(FormatShardProgress(t.Shards))
+		b.WriteString(formatTableParts(t))
 		return b.String()
 	case state.Apply.Failed:
-		bar := ui.ProgressBarFailed(ui.RowCopyDisplayPercent(t.PercentComplete, t.RowsCopied))
-		fmt.Fprintf(&b, indentTable+progressSymbol(t.ChangeType)+"%s: %s "+glyph.Failed+" Failed\n", t.TableName, bar)
+		if isShardedRollup(t) {
+			// The shards under the line show how far each got, so the
+			// table's line says how far the failure reaches instead of a
+			// bar, as the PR comment's does.
+			writeTableLine(&b, t, glyph.Failed+" Failed%s", presentation.FailedReach(shardTaskStatuses(t), shardTotal(t)))
+		} else {
+			bar := ui.ProgressBarFailed(ui.RowCopyDisplayPercent(t.PercentComplete, t.RowsCopied))
+			writeTableLine(&b, t, "%s "+glyph.Failed+" Failed", bar)
+		}
 		if t.DDL != "" {
-			b.WriteString(formatProgressDDLForDialect(t.Dialect, t.DDL))
+			b.WriteString(formatTableDDL(t))
 		}
 		b.WriteString("\n")
-		b.WriteString(FormatShardProgress(t.Shards))
+		b.WriteString(formatTableParts(t))
 		return b.String()
 	case state.Apply.FailedRetryable:
 		if t.PercentComplete > 0 || t.RowsCopied > 0 {
 			retryPercent := ui.RowCopyDisplayPercent(t.PercentComplete, t.RowsCopied)
 			bar := ui.ProgressBar(retryPercent, ui.ColorYellow)
-			fmt.Fprintf(&b, indentTable+progressSymbol(t.ChangeType)+"%s: %s Retrying\n", t.TableName, bar)
+			writeTableLine(&b, t, "%s Retrying", bar)
 		} else {
-			fmt.Fprintf(&b, indentTable+progressSymbol(t.ChangeType)+"%s: Retrying\n", t.TableName)
+			writeTableLine(&b, t, "Retrying")
 		}
 		if t.DDL != "" {
-			b.WriteString(formatProgressDDLForDialect(t.Dialect, t.DDL))
+			b.WriteString(formatTableDDL(t))
 		}
 		b.WriteString("\n")
-		b.WriteString(FormatShardProgress(t.Shards))
+		b.WriteString(formatTableParts(t))
 		return b.String()
 	case state.Apply.RevertWindow:
 		bar := ui.ProgressBarWaitingCutover() // yellow — complete but revert available
-		fmt.Fprintf(&b, indentTable+progressSymbol(t.ChangeType)+"%s: %s Complete (revert window open)\n", t.TableName, bar)
+		writeTableLine(&b, t, "%s Complete (revert window open)", bar)
 		if t.DDL != "" {
-			b.WriteString(formatProgressDDLForDialect(t.Dialect, t.DDL))
+			b.WriteString(formatTableDDL(t))
 		}
 		b.WriteString("\n")
-		b.WriteString(FormatShardProgress(t.Shards))
+		b.WriteString(formatTableParts(t))
 		return b.String()
 	case state.Apply.SkippingRevert:
 		bar := ui.ProgressBarWaitingCutover() // yellow — complete, revert window closing
-		fmt.Fprintf(&b, indentTable+progressSymbol(t.ChangeType)+"%s: %s ✓ Complete (finalizing)\n", t.TableName, bar)
+		writeTableLine(&b, t, "%s ✓ Complete (finalizing)", bar)
 		if t.DDL != "" {
-			b.WriteString(formatProgressDDLForDialect(t.Dialect, t.DDL))
+			b.WriteString(formatTableDDL(t))
 		}
 		b.WriteString("\n")
-		b.WriteString(FormatShardProgress(t.Shards))
+		b.WriteString(formatTableParts(t))
 		return b.String()
 	case state.Apply.Reverting:
 		bar := ui.ProgressBarWaitingCutover() // yellow — undoing the change
-		fmt.Fprintf(&b, indentTable+progressSymbol(t.ChangeType)+"%s: %s ↩️ Reverting\n", t.TableName, bar)
+		writeTableLine(&b, t, "%s ↩️ Reverting", bar)
 		if t.DDL != "" {
-			b.WriteString(formatProgressDDLForDialect(t.Dialect, t.DDL))
+			b.WriteString(formatTableDDL(t))
 		}
 		b.WriteString("\n")
-		b.WriteString(FormatShardProgress(t.Shards))
+		b.WriteString(formatTableParts(t))
 		return b.String()
 	case state.Apply.Reverted:
 		// The change was applied, then undone at operator request — a
 		// successful revert, not a failure. Full orange bar: terminal,
 		// change not in effect.
 		bar := ui.ProgressBar(100, ui.ColorOrange)
-		fmt.Fprintf(&b, indentTable+progressSymbol(t.ChangeType)+"%s: %s ↩️ Reverted\n", t.TableName, bar)
+		writeTableLine(&b, t, "%s ↩️ Reverted", bar)
 		if t.DDL != "" {
-			b.WriteString(formatProgressDDLForDialect(t.Dialect, t.DDL))
+			b.WriteString(formatTableDDL(t))
 		}
 		b.WriteString("\n")
-		b.WriteString(FormatShardProgress(t.Shards))
+		b.WriteString(formatTableParts(t))
 		return b.String()
 	case state.Apply.Cancelled:
-		if t.PercentComplete > 0 || t.RowsCopied > 0 {
+		cancelled := presentation.ReadCancelledTask(tableFacts(t), t.Started, t.ApplyFailed)
+		switch {
+		case t.PercentComplete > 0 || t.RowsCopied > 0:
 			cancelledPercent := ui.RowCopyDisplayPercent(t.PercentComplete, t.RowsCopied)
 			bar := ui.ProgressBar(cancelledPercent, ui.ColorOrange)
-			fmt.Fprintf(&b, indentTable+progressSymbol(t.ChangeType)+"%s: %s 🚫 Cancelled at %s\n", t.TableName, bar,
-				ui.FormatRowCopyPercent(t.PercentComplete, t.RowsCopied, t.RowsTotal))
-		} else {
-			fmt.Fprintf(&b, indentTable+progressSymbol(t.ChangeType)+"%s: 🚫 Cancelled (not started)\n", t.TableName)
+			writeTableLine(&b, t, "%s 🚫 %s", bar, cancelled.Label)
+		case cancelled.NotRun:
+			writeTableLine(&b, t, "⏭️ %s", cancelled.Label)
+		default:
+			writeTableLine(&b, t, "🚫 %s", cancelled.Label)
 		}
 		if t.DDL != "" {
-			b.WriteString(formatProgressDDLForDialect(t.Dialect, t.DDL))
+			b.WriteString(formatTableDDL(t))
 		}
 		b.WriteString("\n")
-		b.WriteString(FormatShardProgress(t.Shards))
+		b.WriteString(formatTableParts(t))
 		return b.String()
 	case state.Apply.Stopped:
 		// Show orange progress bar with current progress when stopped
@@ -654,165 +740,173 @@ func FormatTableProgressWithActivity(t TableProgress, activityBar, activityLabel
 		switch {
 		case t.PercentComplete >= 100:
 			// At 100% = was waiting for cutover when stopped
-			fmt.Fprintf(&b, indentTable+progressSymbol(t.ChangeType)+"%s: %s ⏹️ Stopped (was waiting for cutover)\n", t.TableName, bar)
+			writeTableLine(&b, t, "%s ⏹️ Stopped (was waiting for cutover)", bar)
 		case t.PercentComplete > 0 || t.RowsCopied > 0:
-			fmt.Fprintf(&b, indentTable+progressSymbol(t.ChangeType)+"%s: %s ⏹️ Stopped at %s\n", t.TableName, bar,
-				ui.FormatRowCopyPercent(t.PercentComplete, t.RowsCopied, t.RowsTotal))
+			writeTableLine(&b, t, "%s ⏹️ Stopped at %s%s", bar,
+				ui.FormatRowCopyPercent(t.PercentComplete, t.RowsCopied, t.RowsTotal), presentation.ShardCoverageSuffix(tableFacts(t)))
 		default:
-			fmt.Fprintf(&b, indentTable+progressSymbol(t.ChangeType)+"%s: ⏹️ Stopped (not started)\n", t.TableName)
+			writeTableLine(&b, t, "⏹️ Stopped (not started)")
 		}
 		if t.DDL != "" {
-			b.WriteString(formatProgressDDLForDialect(t.Dialect, t.DDL))
+			b.WriteString(formatTableDDL(t))
 		}
-		if t.RowsTotal > 0 && (t.PercentComplete > 0 || t.RowsCopied > 0) {
-			fmt.Fprintf(&b, indentDetail+"Rows: %s / %s\n", ui.FormatNumber(ui.ClampRows(t.RowsCopied, t.RowsTotal)), ui.FormatNumber(t.RowsTotal))
+		if ui.CopyFinishedShortOfEstimate(t.PercentComplete, t.RowsCopied, t.RowsTotal) {
+			// A copy finished short of its estimate shows the rows it copied,
+			// as a running one does.
+			if line := presentation.FinishedCopyRowsText(t.RowsCopied); line != "" {
+				b.WriteString(indentDetail + line + "\n")
+			}
+		} else if t.RowsTotal > 0 && (t.PercentComplete > 0 || t.RowsCopied > 0) {
+			// A stopped copy is not advancing, so its rows line carries no ETA.
+			f := tableFacts(t)
+			f.ETASeconds = 0
+			b.WriteString(indentDetail + presentation.RowsLine(f) + "\n")
 		}
 		b.WriteString("\n")
-		b.WriteString(FormatShardProgress(t.Shards))
+		b.WriteString(formatTableParts(t))
 		return b.String()
 	}
 
-	// In-progress state - try to parse Spirit's progress detail
-	switch {
-	case t.ProgressDetail != "":
-		if info := ParseSpiritProgress(t.ProgressDetail); info != nil {
-			if ui.EstimateExceeded(info.RowsCopied, info.RowsTotal) && info.State == "copyRows" {
-				b.WriteString(formatEstimateExceededTable(t, info.RowsCopied, activityBar, activityLabel))
-				return b.String()
-			}
-
-			// Parsed successfully - show emoji progress bar with structured data
-			displayPercent := ui.RowCopyDisplayPercent(info.Percent, info.RowsCopied)
-			bar := ui.ProgressBarRowCopy(displayPercent)
-			fmt.Fprintf(&b, indentTable+progressSymbol(t.ChangeType)+"%s: %s %s%s\n", t.TableName, bar,
-				ui.FormatRowCopyPercent(info.Percent, info.RowsCopied, info.RowsTotal), throttledSuffix(t))
-			if t.DDL != "" {
-				b.WriteString(formatProgressDDLForDialect(t.Dialect, t.DDL))
-			}
-			// Rows and ETA on the same line, rendered from the structured ETA
-			// so the CLI and PR comment show the same value via FormatETA.
-			writeStructuredRowsAndETA(&b, t)
-			if info.State != "" && info.State != "copyRows" {
-				fmt.Fprintf(&b, indentDetail+"Status: %s\n", info.State)
-			}
-		} else {
-			// Can't parse - show raw detail
-			fmt.Fprintf(&b, indentTable+progressSymbol(t.ChangeType)+"%s:\n", t.TableName)
-			if t.DDL != "" {
-				b.WriteString(formatProgressDDLForDialect(t.Dialect, t.DDL))
-			}
-			fmt.Fprintf(&b, "    %s\n", t.ProgressDetail)
-		}
-	case t.RowsTotal > 0 && t.RowsCopied == 0:
-		// Row total is known but the copy hasn't reported progress yet
-		// (Vitess VReplication / Spirit ramp-up — can take a while on a large
-		// table). Show a starting indicator and the row total instead of a 0%
-		// bar that reads as stuck.
-		fmt.Fprintf(&b, indentTable+progressSymbol(t.ChangeType)+"%s: ⏳ Starting copy...%s\n", t.TableName, throttledSuffix(t))
-		if t.DDL != "" {
-			b.WriteString(formatProgressDDLForDialect(t.Dialect, t.DDL))
-		}
-		writeStructuredRowsAndETA(&b, t)
-	case t.RowsTotal > 0:
-		if ui.EstimateExceeded(t.RowsCopied, t.RowsTotal) {
-			b.WriteString(formatEstimateExceededTable(t, t.RowsCopied, activityBar, activityLabel))
-			return b.String()
-		}
-
-		// Row copy in progress — show progress bar with structured fields
-		displayPercent := ui.RowCopyDisplayPercent(t.PercentComplete, t.RowsCopied)
-		bar := ui.ProgressBarRowCopy(displayPercent)
-		fmt.Fprintf(&b, indentTable+progressSymbol(t.ChangeType)+"%s: %s %s%s\n", t.TableName, bar,
-			ui.FormatRowCopyPercent(t.PercentComplete, t.RowsCopied, t.RowsTotal), throttledSuffix(t))
-
-		if t.DDL != "" {
-			b.WriteString(formatProgressDDLForDialect(t.Dialect, t.DDL))
-		}
-
-		writeStructuredRowsAndETA(&b, t)
-
-		statusLower := strings.ToLower(t.Status)
-		if statusLower != "" && statusLower != "running" && statusLower != "row_copy" {
-			fmt.Fprintf(&b, indentDetail+"Status: %s\n", t.Status)
-		}
-	default:
-		// No row copy data — CREATE/DROP, instant DDL, or VSchema-only.
-		// Show a full blue bar with a state label.
-		bar := ui.ProgressBarRowCopy(100)
-		op := ddl.OpToStatementType(t.ChangeType)
-		switch {
-		case isInstantAlter(t):
-			fmt.Fprintf(&b, indentTable+progressSymbol(t.ChangeType)+"%s: %s Applying instantly...%s\n", t.TableName, bar, throttledSuffix(t))
-		case op == ddl.StatementCreateTable || op == ddl.StatementDropTable:
-			fmt.Fprintf(&b, indentTable+progressSymbol(t.ChangeType)+"%s: %s Applying...%s\n", t.TableName, bar, throttledSuffix(t))
-		default:
-			fmt.Fprintf(&b, indentTable+progressSymbol(t.ChangeType)+"%s: %s Running...%s\n", t.TableName, bar, throttledSuffix(t))
-		}
-		if t.DDL != "" {
-			b.WriteString(formatProgressDDLForDialect(t.Dialect, t.DDL))
-		}
-	}
-
-	writeThrottleTooltip(&b, t)
+	// Copying, building, or applying: the reading every surface shares.
+	writeInFlightTable(&b, t, activityBar, activityLabel)
 	if len(t.Shards) == 0 {
 		b.WriteString("\n")
 	}
-	b.WriteString(FormatShardProgress(t.Shards))
+	b.WriteString(formatTableParts(t))
 	return b.String()
 }
 
-// throttledSuffix annotates a paced-phase header when the engine's throttler
-// is holding the phase back, so a slow bar reads as deliberate backpressure —
-// slowed, not stopped — right where the eye checks progress, and never to be
-// confused with an operator stop. The drive clears the stored flag when the
-// throttle lifts, so the annotation disappears on the next refresh.
-func throttledSuffix(t TableProgress) string {
-	if !t.Throttled {
-		return ""
+// FormatThrottleReference renders one shared reference for a progress view.
+// Table-specific throttle reasons remain beside each affected table.
+func FormatThrottleReference(tables []TableProgress) string {
+	for _, table := range tables {
+		if !table.Throttled || ui.ThrottleTip(table.ThrottleReason) == "" {
+			continue
+		}
+		if !state.IsState(table.Status, state.Task.Running, state.Task.Checksumming) {
+			continue
+		}
+		return "  " + DocsLine(ui.MySQLThrottleDocURL) + "\n\n"
 	}
-	return " (throttled)"
+	return ""
+}
+
+// DocsLine points a terminal surface at one documentation page, the way a PR
+// comment's docs line does: the docs glyph and label at full weight, then the
+// page's short reference in link blue as the hyperlink text. Where hyperlinks
+// are unavailable the full URL takes the reference's place, so the line reads
+// the same and the address is never lost.
+func DocsLine(url string) string {
+	return glyph.Docs + " Docs: " + ANSIBlue + ui.Link(ui.DocRef(url), url) + ANSIReset
+}
+
+// writeInFlightTable writes a table the engine is working on as every surface
+// reads it (presentation.ReadInFlightTable): the bar and label beside the
+// table name, its statement, then the detail lines. A copy that has passed its
+// row estimate takes the caller's activity bar and label, which the watch view
+// animates, followed by the shards the copy covers.
+func writeInFlightTable(b *strings.Builder, t TableProgress, activityBar, activityLabel string) {
+	f := tableFacts(t)
+	r := presentation.ReadInFlightTable(f)
+	headline := r.Headline()
+	if r.Activity {
+		headline = activityBar + " " + activityLabel + presentation.ShardCoverageSuffix(f) + ui.ThrottledSuffix(r.Throttled)
+	}
+	writeTableLine(b, t, "%s", headline)
+	if t.DDL != "" {
+		b.WriteString(formatTableDDL(t))
+	}
+	for _, d := range r.Details {
+		writeTableDetail(b, d)
+	}
+}
+
+// tableFacts is what the CLI knows about a table's change, in the form every
+// surface reads it from. A sharded table whose row figures cover only the
+// shards that have reported says how many.
+func tableFacts(t TableProgress) presentation.TableFacts {
+	f := presentation.TableFacts{
+		Status:              t.Status,
+		ChangeType:          t.ChangeType,
+		IsInstant:           t.IsInstant,
+		PercentComplete:     t.PercentComplete,
+		RowsCopied:          t.RowsCopied,
+		RowsTotal:           t.RowsTotal,
+		RowsTotalPlanned:    t.RowsTotalPlanned,
+		ETASeconds:          t.ETASeconds,
+		EstimatedRows:       t.EstimatedRows,
+		EstimatedBytes:      t.EstimatedBytes,
+		ChecksumRowsChecked: t.ChecksumRowsChecked,
+		ChecksumRowsTotal:   t.ChecksumRowsTotal,
+		Throttled:           t.Throttled,
+		ThrottleReason:      t.ThrottleReason,
+		BuildWork:           t.BuildWork,
+		PlannedShards:       t.PlannedShards,
+	}
+	if t.AcrossTargets {
+		return f
+	}
+	return f.WithShardCoverage(len(t.Shards), shardsReporting(t))
+}
+
+// writeTableDetail writes one detail line under a table's statement. A note
+// is dimmed after the info glyph; its docs page is named once for the whole
+// view (FormatThrottleReference) rather than on every line.
+func writeTableDetail(b *strings.Builder, d presentation.TableDetail) {
+	if d.Note {
+		b.WriteString(indentDetail + ANSIDim + d.NoteText() + ANSIReset + "\n")
+		return
+	}
+	b.WriteString(indentDetail + d.Text + "\n")
 }
 
 // writeThrottleTooltip explains the header's "(throttled)" annotation with the
-// engine's reason, using the same dimmed tooltip idiom as the estimate-exceeded
-// note. When the engine reports throttled without a reason, the header
-// annotation stands alone.
+// engine's reason (presentation.ThrottleNote).
 func writeThrottleTooltip(b *strings.Builder, t TableProgress) {
-	if !t.Throttled || t.ThrottleReason == "" {
-		return
+	if note, ok := presentation.ThrottleNote(tableFacts(t)); ok {
+		writeTableDetail(b, note)
 	}
-	// The raw reason names the engine signal; the tip says what the pause
-	// protects. A reason whose signal has no tip renders alone so a new
-	// engine signal degrades to raw text rather than a wrong explanation.
-	if tip := ui.ThrottleTip(t.ThrottleReason); tip != "" {
-		fmt.Fprintf(b, indentDetail+"%s"+glyph.Info+" Throttled: %s · %s%s\n", ANSIDim, t.ThrottleReason, tip, ANSIReset)
-		return
-	}
-	fmt.Fprintf(b, indentDetail+"%s"+glyph.Info+" Throttled: %s%s\n", ANSIDim, t.ThrottleReason, ANSIReset)
 }
 
-func recoveringIsCopyingRows(t TableProgress) bool {
-	return t.RowsTotal > 0 && t.PercentComplete < 100
-}
-
+// writeStructuredRowsAndETA writes a copy's rows line (presentation.RowsLine).
 func writeStructuredRowsAndETA(b *strings.Builder, t TableProgress) {
-	if t.ETASeconds > 0 {
-		fmt.Fprintf(b, indentDetail+"Rows: %s / %s · ETA: %s\n", ui.FormatNumber(ui.ClampRows(t.RowsCopied, t.RowsTotal)), ui.FormatNumber(t.RowsTotal), ui.FormatETA(t.ETASeconds))
-		return
-	}
-	fmt.Fprintf(b, indentDetail+"Rows: %s / %s\n", ui.FormatNumber(ui.ClampRows(t.RowsCopied, t.RowsTotal)), ui.FormatNumber(t.RowsTotal))
+	b.WriteString(indentDetail + presentation.RowsLine(tableFacts(t)) + "\n")
 }
 
-func formatEstimateExceededTable(t TableProgress, rowsCopied int64, activityBar, activityLabel string) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, indentTable+progressSymbol(t.ChangeType)+"%s: %s %s%s\n", t.TableName, activityBar, activityLabel, throttledSuffix(t))
-	if t.DDL != "" {
-		b.WriteString(formatProgressDDLForDialect(t.Dialect, t.DDL))
+// writePlannedRows writes the rows line of a queued table
+// (presentation.PlannedRowsText). A table rolled up across targets names them,
+// since its estimate is their sum. It writes the size alone when the plan
+// sized the table but could not count its rows, and nothing when the plan had
+// neither. A table rolled up across targets has neither while some of its
+// targets have reported nothing at all: their estimates are not known, so a
+// sum of the rest would understate the table (tableAcrossTargets).
+func writePlannedRows(b *strings.Builder, t TableProgress) {
+	span := ""
+	if t.AcrossTargets {
+		span = presentation.PlannedRowsSpan(len(t.Shards))
 	}
-	fmt.Fprintf(&b, indentDetail+"Rows copied: %s so far\n", ui.FormatNumber(rowsCopied))
-	fmt.Fprintf(&b, indentDetail+"%s"+glyph.Info+" %s%s\n", ANSIDim, ui.EstimateExceededTooltip, ANSIReset)
-	writeThrottleTooltip(&b, t)
-	return b.String()
+	if text := presentation.PlannedRowsText(t.EstimatedRows, t.EstimatedBytes, span); text != "" {
+		b.WriteString(indentDetail + text + "\n")
+	}
+}
+
+// shardsReporting is how many of a sharded table's shards have reported a
+// row total.
+func shardsReporting(t TableProgress) int {
+	reporting := 0
+	for _, sh := range t.Shards {
+		if sh.RowsTotal > 0 {
+			reporting++
+		}
+	}
+	return reporting
+}
+
+// shardTotal is how many shards a sharded table's copy spans: the plan's
+// count, or the shards listed when more are listed than the plan recorded or
+// it recorded none, as the PR comment counts them.
+func shardTotal(t TableProgress) int {
+	return max(len(t.Shards), t.PlannedShards)
 }
 
 // writeTableProgress writes progress for a single table to stdout.
@@ -824,6 +918,9 @@ type StopData struct {
 	StoppedCount   int
 	SkippedCount   int
 	ProgressBefore int // Progress percentage before stop
+	// StartWithdrawn reports that the schema change was still stopped and the
+	// stop withdrew a start that had not taken effect, so no table was stopped.
+	StartWithdrawn bool
 }
 
 // WriteStopSuccess writes the stop command success output.
@@ -832,17 +929,23 @@ func WriteStopSuccess(data StopData) {
 	fmt.Println()
 	fmt.Printf("Database:    %s\n", data.Database)
 	fmt.Printf("Environment: %s\n", data.Environment)
-	if data.StoppedCount > 0 {
-		fmt.Printf("Stopped:     %d table(s)\n", data.StoppedCount)
-	}
-	if data.SkippedCount > 0 {
-		fmt.Printf("Skipped:     %d table(s) (already complete)\n", data.SkippedCount)
+	if data.StartWithdrawn {
+		fmt.Println()
+		fmt.Println("The start requested earlier had not taken effect yet, so this stop withdrew it.")
+	} else {
+		if data.StoppedCount > 0 {
+			fmt.Printf("Stopped:     %d table(s)\n", data.StoppedCount)
+		}
+		if data.SkippedCount > 0 {
+			fmt.Printf("Skipped:     %d table(s) (already complete)\n", data.SkippedCount)
+		}
 	}
 	fmt.Println()
 	if data.ApplyID != "" {
-		fmt.Printf("%sCheckpoint saved. Use '%s start -e %s %s' to resume.%s\n", ANSIDim, cliname.Name(), data.Environment, data.ApplyID, ANSIReset)
+		fmt.Printf("%sCheckpoint saved.%s\n", ANSIDim, ANSIReset)
+		fmt.Print(FormatNextCommand(ResumeLabel, ControlCommand("start", data.ApplyID, data.Environment)))
 	} else {
-		fmt.Printf("%sCheckpoint saved. Use '%s start' to resume from where you left off.%s\n", ANSIDim, cliname.Name(), ANSIReset)
+		fmt.Printf("%sCheckpoint saved. Use '%s' to resume from where you left off.%s\n", ANSIDim, cliname.Command("start"), ANSIReset)
 	}
 }
 
@@ -870,6 +973,103 @@ func WriteCancelSuccess(data CancelData) {
 	fmt.Printf("%sThis schema change cannot be resumed.%s\n", ANSIDim, ANSIReset)
 }
 
+// CancelPendingData contains data for rendering a cancel the server recorded
+// but the apply has not acted on yet.
+type CancelPendingData struct {
+	Database       string
+	Environment    string
+	ApplyID        string
+	CancelledCount int
+	// LookupErr is why the CLI could not read the apply's state while waiting,
+	// or nil when the apply was still active at the deadline.
+	LookupErr error
+}
+
+// WriteCancelPending writes the output of a cancel that is recorded but has
+// not ended the schema change yet. The apply keeps running until a driver
+// consumes the request, and a new apply is refused until it does, so the
+// output must not read as done.
+func WriteCancelPending(data CancelPendingData) {
+	fmt.Printf("%s%s⏳ Cancel requested%s\n", ANSIBold, ANSIYellow, ANSIReset)
+	fmt.Println()
+	fmt.Printf("Database:    %s\n", data.Database)
+	fmt.Printf("Environment: %s\n", data.Environment)
+	if data.CancelledCount > 0 {
+		fmt.Printf("Cancelling:  %d table(s)\n", data.CancelledCount)
+	}
+	fmt.Println()
+	if data.LookupErr != nil {
+		fmt.Printf("The cancel is recorded, but its state could not be read: %v\n", data.LookupErr)
+	} else {
+		fmt.Println("The cancel is recorded. The schema change is still running and ends when SchemaBot next picks it up.")
+	}
+	fmt.Println("A new apply is refused until it ends.")
+	fmt.Println()
+	fmt.Print(FormatNextCommand("To watch it end", ControlCommand("progress", data.ApplyID, data.Environment)))
+}
+
+// CancelDeclinedData contains data for rendering a cancel the schema change
+// declined.
+type CancelDeclinedData struct {
+	Database    string
+	Environment string
+	ApplyID     string
+	// Reason is the engine's reason the cancel did not take effect.
+	Reason string
+}
+
+// WriteCancelDeclined writes the output of a cancel the schema change
+// declined, such as a step that cannot be interrupted. The change keeps
+// running to its own end, so the output says the cancel did nothing.
+func WriteCancelDeclined(data CancelDeclinedData) {
+	fmt.Printf("%s%s%s Cancel did not take effect%s\n", ANSIBold, ANSIYellow, glyph.Refused, ANSIReset)
+	fmt.Println()
+	fmt.Printf("Database:    %s\n", data.Database)
+	fmt.Printf("Environment: %s\n", data.Environment)
+	fmt.Println()
+	if data.Reason != "" {
+		fmt.Println(data.Reason)
+	}
+	fmt.Println("The schema change keeps running and finishes on its own.")
+	fmt.Println()
+	fmt.Print(FormatNextCommand("To watch it finish", ControlCommand("progress", data.ApplyID, data.Environment)))
+}
+
+// CancelOvertakenData contains data for rendering a cancel the schema change
+// finished before acting on.
+type CancelOvertakenData struct {
+	Database    string
+	Environment string
+	ApplyID     string
+	State       string
+}
+
+// WriteCancelOvertaken writes the output of a cancel that arrived after the
+// schema change had already reached another terminal state.
+func WriteCancelOvertaken(data CancelOvertakenData) {
+	fmt.Printf("%sSchema change ended as %s before the cancel took effect%s\n", ANSIBold, data.State, ANSIReset)
+	fmt.Println()
+	fmt.Printf("Database:    %s\n", data.Database)
+	fmt.Printf("Environment: %s\n", data.Environment)
+	fmt.Println()
+	fmt.Print(FormatNextCommand("To see how it ended", ControlCommand("progress", data.ApplyID, data.Environment)))
+}
+
+// WriteCancelTookEffect writes the output of a cancel that ended every part of
+// the schema change still running, on an apply that ended in another state
+// because a part of it had already failed.
+func WriteCancelTookEffect(data CancelOvertakenData) {
+	fmt.Printf("%s%s✖ Cancel took effect%s\n", ANSIBold, ANSIOrange, ANSIReset)
+	fmt.Println()
+	fmt.Printf("Database:    %s\n", data.Database)
+	fmt.Printf("Environment: %s\n", data.Environment)
+	fmt.Println()
+	fmt.Printf("The parts still running were cancelled. The schema change ended %s because another part had already failed.\n", data.State)
+	fmt.Printf("%sThis schema change cannot be resumed.%s\n", ANSIDim, ANSIReset)
+	fmt.Println()
+	fmt.Print(FormatNextCommand("To see what failed", ControlCommand("progress", data.ApplyID, data.Environment)))
+}
+
 // StartData contains data for rendering start command output.
 type StartData struct {
 	Database     string
@@ -895,14 +1095,25 @@ func WriteStartSuccess(data StartData) {
 	fmt.Printf("%sResuming from checkpoint...%s\n", ANSIDim, ANSIReset)
 }
 
+// ProgressCommand is the command that watches an apply on the server and in
+// the environment this run addressed. A wrapper may route an omitted
+// environment to a default one, so the environment is named whenever this run
+// knew it, along with the routing flags the operator passed.
+func ProgressCommand(applyID, environment string) string {
+	if environment == "" {
+		return cliname.Command("progress", applyID)
+	}
+	return cliname.Command("progress", applyID, "-e", environment)
+}
+
 // WriteStartNoWatch writes the start command output when --watch=false.
 func WriteStartNoWatch(applyID, database, environment string) {
 	fmt.Printf("%s%s▶️  Schema change resumed%s\n", ANSIBold, ANSIGreen, ANSIReset)
 	fmt.Println()
 	if applyID != "" {
-		fmt.Printf("To watch and manage: %s progress %s\n", cliname.Name(), applyID)
+		fmt.Printf("To watch and manage: %s\n", ProgressCommand(applyID, environment))
 	} else {
-		fmt.Printf("To watch and manage: %s status -d %s -e %s\n", cliname.Name(), database, environment)
+		fmt.Printf("To watch and manage: %s\n", cliname.Command("status", "-d", database, "-e", environment))
 	}
 }
 
@@ -921,7 +1132,7 @@ func WriteReleaseSuccess(data ReleaseData) {
 	fmt.Printf("Environment: %s\n", data.Environment)
 	fmt.Println()
 	if data.ApplyID != "" {
-		fmt.Printf("%sHeld deployments will resume. Use '%s progress %s' to follow them.%s\n", ANSIDim, cliname.Name(), data.ApplyID, ANSIReset)
+		fmt.Printf("%sHeld deployments will resume. Use '%s' to follow them.%s\n", ANSIDim, ProgressCommand(data.ApplyID, data.Environment), ANSIReset)
 	} else {
 		fmt.Printf("%sHeld deployments will resume.%s\n", ANSIDim, ANSIReset)
 	}
@@ -956,7 +1167,18 @@ type StatusListData struct {
 	StateCounts    map[string]int
 	ShowExternalID bool
 	Deployment     string
-	Applies        []ActiveApplyData
+	// After is the --after apply this page continues from; empty on a first
+	// page.
+	After   string
+	Applies []ActiveApplyData
+	// Sectioned renders the default view: Active above the finished applies
+	// in Applies, which alone are paged by --limit and --after. Active is
+	// listed in full on a first page and omitted from a continued one.
+	Sectioned bool
+	Active    []ActiveApplyData
+	// ActiveHasMore reports more active applies than the server returns in
+	// one request.
+	ActiveHasMore bool
 }
 
 // statusWindowSuffix renders the active list filters (--state, --last) as a
@@ -1012,16 +1234,12 @@ func writeStatusStateSummary(counts map[string]int) {
 
 // WriteStatusList writes the status list output.
 func WriteStatusList(data StatusListData) {
+	if data.Sectioned {
+		writeSectionedStatusList(data)
+		return
+	}
 	if len(data.Applies) == 0 {
-		filters := ""
-		if parts := statusFilterPhrases(data); len(parts) > 0 {
-			filters = " " + strings.Join(parts, ", ")
-		}
-		if data.FailuresOnly {
-			fmt.Printf("%sNo recent failed schema changes%s%s\n", ANSIDim, filters, ANSIReset)
-		} else {
-			fmt.Printf("%sNo recent schema changes%s%s\n", ANSIDim, filters, ANSIReset)
-		}
+		writeEmptyStatusList(data)
 		return
 	}
 	if data.FailuresOnly {
@@ -1031,31 +1249,102 @@ func WriteStatusList(data StatusListData) {
 
 	// Header
 	if data.ActiveCount > 0 {
-		if data.ActiveCount == 1 {
-			fmt.Printf("%s1 active schema change%s%s\n", ANSIBold, ANSIReset, statusWindowSuffix(data))
-		} else {
-			fmt.Printf("%s%d active schema changes%s%s\n", ANSIBold, data.ActiveCount, ANSIReset, statusWindowSuffix(data))
-		}
+		writeActiveStatusHeader(data, data.ActiveCount)
 	} else {
 		fmt.Printf("%sRecent schema changes%s%s\n", ANSIBold, ANSIReset, statusWindowSuffix(data))
 	}
 	writeStatusStateSummary(data.StateCounts)
 	fmt.Println()
 
-	writeStatusTable(statusListColumns(data), data.Applies, func(a ActiveApplyData) string { return a.State })
+	writeStatusTable(statusListColumns(data, data.Applies), data.Applies, func(a ActiveApplyData) string { return a.State })
 
 	writeStatusListFooter(data)
 }
 
-// writeStatusListTruncation says how much of the history a truncated page holds,
-// and how to see more of it — or that the server will not serve more, when the
-// page is already at the cap.
-func writeStatusListTruncation(data StatusListData, item string) {
-	if data.MaxLimit > 0 && data.Limit >= data.MaxLimit {
-		fmt.Printf("%sShowing the %d most recent %s. This server caps status history at %d.%s\n", ANSIDim, data.Limit, item, data.MaxLimit, ANSIReset)
+// writeSectionedStatusList writes the default status view: every active apply,
+// then the finished ones a page at a time. The two come from separate requests
+// over an order that never changes, so paging the finished applies cannot skip
+// or repeat one whose state moves between pages, and active work is always on
+// screen however many applies finished since it started.
+func writeSectionedStatusList(data StatusListData) {
+	if len(data.Active) == 0 && len(data.Applies) == 0 {
+		writeEmptyStatusList(data)
 		return
 	}
-	fmt.Printf("%sShowing the %d most recent %s. Use --limit N to show more.%s\n", ANSIDim, data.Limit, item, ANSIReset)
+	if data.After == "" {
+		if len(data.Active) == 0 {
+			fmt.Printf("%sNo active schema changes%s%s\n", ANSIDim, ANSIReset, statusWindowSuffix(data))
+		} else {
+			writeActiveStatusHeader(data, len(data.Active))
+			fmt.Println()
+			writeStatusTable(statusListColumns(data, data.Active), data.Active, func(a ActiveApplyData) string { return a.State })
+			if data.ActiveHasMore {
+				fmt.Printf("\n%sShowing the %d most recent active schema changes.%s\n", ANSIDim, len(data.Active), ANSIReset)
+			}
+		}
+		fmt.Println()
+	}
+
+	if len(data.Applies) == 0 {
+		fmt.Printf("%sNo recent finished schema changes%s%s\n", ANSIDim, ANSIReset, statusWindowSuffix(data))
+		writeStatusListFooter(data)
+		return
+	}
+	fmt.Printf("%sRecent schema changes%s%s\n", ANSIBold, ANSIReset, statusWindowSuffix(data))
+	writeStatusStateSummary(data.StateCounts)
+	fmt.Println()
+	writeStatusTable(statusListColumns(data, data.Applies), data.Applies, func(a ActiveApplyData) string { return a.State })
+	writeStatusListFooter(data)
+}
+
+func writeActiveStatusHeader(data StatusListData, count int) {
+	if count == 1 {
+		fmt.Printf("%s1 active schema change%s%s\n", ANSIBold, ANSIReset, statusWindowSuffix(data))
+		return
+	}
+	fmt.Printf("%s%d active schema changes%s%s\n", ANSIBold, count, ANSIReset, statusWindowSuffix(data))
+}
+
+func writeEmptyStatusList(data StatusListData) {
+	filters := ""
+	if parts := statusFilterPhrases(data); len(parts) > 0 {
+		filters = " " + strings.Join(parts, ", ")
+	}
+	if data.After != "" {
+		item := "schema changes"
+		if data.FailuresOnly {
+			item = "failed schema changes"
+		}
+		fmt.Printf("%sNo %s older than %s%s%s\n", ANSIDim, item, data.After, filters, ANSIReset)
+		return
+	}
+	if data.FailuresOnly {
+		fmt.Printf("%sNo recent failed schema changes%s%s\n", ANSIDim, filters, ANSIReset)
+	} else {
+		fmt.Printf("%sNo recent schema changes%s%s\n", ANSIDim, filters, ANSIReset)
+	}
+}
+
+// writeStatusListTruncation says how much of the history a truncated page holds
+// and how to see more of it. Below the server's cap a larger --limit shows
+// more; once the page is at the cap, or the operator is already paging, the
+// next page starts --after the last apply this one shows.
+func writeStatusListTruncation(data StatusListData, item string) {
+	atCap := data.MaxLimit > 0 && data.Limit >= data.MaxLimit
+	last := ""
+	if len(data.Applies) > 0 {
+		last = data.Applies[len(data.Applies)-1].ApplyID
+	}
+	switch {
+	case data.After != "" && last != "":
+		fmt.Printf("%sShowing %d more %s. Add --after %s for the next %d.%s\n", ANSIDim, len(data.Applies), item, last, data.Limit, ANSIReset)
+	case atCap && last != "":
+		fmt.Printf("%sShowing the %d most recent %s. Add --after %s for the next %d.%s\n", ANSIDim, data.Limit, item, last, data.Limit, ANSIReset)
+	case atCap:
+		fmt.Printf("%sShowing the %d most recent %s. This server caps status history at %d.%s\n", ANSIDim, data.Limit, item, data.MaxLimit, ANSIReset)
+	default:
+		fmt.Printf("%sShowing the %d most recent %s. Use --limit N to show more.%s\n", ANSIDim, data.Limit, item, ANSIReset)
+	}
 }
 
 func writeStatusListFooter(data StatusListData) {
@@ -1067,7 +1356,7 @@ func writeStatusListFooter(data StatusListData) {
 		}
 		writeStatusListTruncation(data, item)
 	}
-	fmt.Printf("%sUse '%s status <apply_id>' to view details%s\n", ANSIDim, cliname.Name(), ANSIReset)
+	fmt.Printf("%sUse '%s' to view details%s\n", ANSIDim, cliname.Command("status", "<apply_id>"), ANSIReset)
 }
 
 func writeFailedStatusList(data StatusListData) {
@@ -1086,7 +1375,7 @@ func writeFailedStatusList(data StatusListData) {
 			statusFailureActor(a, data.ShowExternalID),
 			formatFailureTimestamp(a),
 			compactStatusFailureReason(a.ErrorMessage))
-		fmt.Printf("%s status %s\n", cliname.Name(), a.ApplyID)
+		fmt.Println(cliname.Command("status", a.ApplyID))
 	}
 
 	if data.HasMore && data.Limit > 0 {
@@ -1148,7 +1437,7 @@ func writeStatusTable[Row any](columns []statusColumn[Row], rows []Row, rowState
 // already do — the deployment's shared data-plane apply id and the
 // per-operation remote row id — and omits DEPLOYMENT, which every row repeats
 // back to the operator who named it.
-func statusListColumns(data StatusListData) []statusColumn[ActiveApplyData] {
+func statusListColumns(data StatusListData, rows []ActiveApplyData) []statusColumn[ActiveApplyData] {
 	columns := []statusColumn[ActiveApplyData]{
 		{header: "APPLY ID", value: func(a ActiveApplyData) string { return a.ApplyID }},
 	}
@@ -1179,9 +1468,11 @@ func statusListColumns(data StatusListData) []statusColumn[ActiveApplyData] {
 	columns = append(columns,
 		statusColumn[ActiveApplyData]{header: "STATE", colored: true, value: func(a ActiveApplyData) string { return state.Label(a.State) }},
 		statusColumn[ActiveApplyData]{header: "STARTED", value: func(a ActiveApplyData) string { return formatStartedAt(a.StartedAt) }},
+	)
+	columns = append(columns,
 		statusColumn[ActiveApplyData]{header: "SOURCE", last: true, value: func(a ActiveApplyData) string { return applySource(a.Caller) }},
 	)
-	return retainPopulatedStatusColumns(columns, data.Applies)
+	return retainPopulatedStatusColumns(columns, rows)
 }
 
 // retainPopulatedStatusColumns drops every optional column no row fills in.
@@ -1282,10 +1573,10 @@ func compactStatusFailureReason(reason string) string {
 	if reason == "" {
 		return "-"
 	}
-	if len(reason) <= maxStatusFailureReasonWidth {
+	if len(reason) <= apitypes.StatusFailureReasonWidth {
 		return reason
 	}
-	return reason[:maxStatusFailureReasonWidth-3] + "..."
+	return reason[:apitypes.StatusFailureReasonKeptWidth] + apitypes.StatusFailureReasonEllipsis
 }
 
 // formatStartedAt formats the started_at timestamp for display.
@@ -1315,7 +1606,10 @@ type ApplyHistoryData struct {
 // DatabaseHistoryData contains data for rendering database history.
 type DatabaseHistoryData struct {
 	Database string
-	Applies  []ApplyHistoryData
+	// Environment is the environment the history was filtered to; empty when
+	// it covers every environment.
+	Environment string
+	Applies     []ApplyHistoryData
 }
 
 // databaseHistoryColumns returns the columns the history table renders, in order.
@@ -1333,7 +1627,7 @@ func databaseHistoryColumns() []statusColumn[ApplyHistoryData] {
 // WriteDatabaseHistory writes the database history output.
 func WriteDatabaseHistory(data DatabaseHistoryData) {
 	if len(data.Applies) == 0 {
-		fmt.Printf("%sNo schema changes found for database '%s'%s\n", ANSIDim, data.Database, ANSIReset)
+		fmt.Printf("%s%s%s\n", ANSIDim, emptyHistoryLine(data.Database, data.Environment), ANSIReset)
 		return
 	}
 
@@ -1343,7 +1637,18 @@ func WriteDatabaseHistory(data DatabaseHistoryData) {
 	writeStatusTable(databaseHistoryColumns(), data.Applies, func(a ApplyHistoryData) string { return a.State })
 
 	fmt.Println()
-	fmt.Printf("%sUse '%s status <apply_id>' to view details%s\n", ANSIDim, cliname.Name(), ANSIReset)
+	fmt.Printf("%sUse '%s' to view details%s\n", ANSIDim, cliname.Command("status", "<apply_id>"), ANSIReset)
+}
+
+// emptyHistoryLine says that no apply has been recorded for the database, in
+// the environment when the history was filtered to one. It speaks of applies,
+// not schema changes, so it does not read as a claim that the database has no
+// schema or is unknown.
+func emptyHistoryLine(database, environment string) string {
+	if environment == "" {
+		return fmt.Sprintf("No applies recorded for database '%s'", database)
+	}
+	return fmt.Sprintf("No applies recorded for database '%s' in %s", database, environment)
 }
 
 // stateColorFunc returns an ANSI color function for the given state.
@@ -1366,6 +1671,10 @@ func stateColorFunc(s string) func(string) string {
 		return colorWrap(ANSICyan)
 	case state.Apply.WaitingForDeploy, state.Apply.WaitingForCutover, state.Apply.Recovering:
 		return colorWrap(ANSIYellow)
+	case state.Apply.Paused:
+		return colorWrap(ANSIYellow) // the rollout holds until an operator releases it
+	case state.Apply.Resuming:
+		return colorWrap(ANSICyan) // a start is being processed
 	case state.Apply.CuttingOver:
 		return colorWrap(ANSICyan) // active work, matches the blue "Cutting over..." table bar
 	case state.Apply.Stopped:

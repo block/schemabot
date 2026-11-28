@@ -124,7 +124,7 @@ func (c *ServerConfig) RepoHasSchemaDirAllowlist(repo string) bool {
 	if c == nil {
 		return false
 	}
-	for _, dbConfig := range c.Databases {
+	for _, dbConfig := range c.DatabaseConfigs() {
 		if len(dbConfig.AllowedDirs) == 0 {
 			continue
 		}
@@ -142,7 +142,7 @@ func (c *ServerConfig) SchemaPathAllowedForRepo(repo, schemaPath string) bool {
 	if c == nil {
 		return false
 	}
-	for _, dbConfig := range c.Databases {
+	for _, dbConfig := range c.DatabaseConfigs() {
 		if len(dbConfig.AllowedDirs) == 0 {
 			continue
 		}
@@ -165,7 +165,7 @@ func (c *ServerConfig) DatabaseForSchemaPath(repo, schemaPath string) (string, b
 	if c == nil {
 		return "", false
 	}
-	for name, dbConfig := range c.Databases {
+	for name, dbConfig := range c.DatabaseConfigs() {
 		if len(dbConfig.AllowedDirs) == 0 || !databaseAllowsRepo(dbConfig, repo) {
 			continue
 		}
@@ -243,10 +243,13 @@ func schemaPathAllowed(allowedDirs []string, schemaPath string) bool {
 		return false
 	}
 
+	// Each entry is judged on its own: an entry that does not normalize matches
+	// nothing, and the entries after it are still consulted. Config load
+	// rejects such entries, so this only matters for lists built any other way.
 	for _, allowedDir := range allowedDirs {
 		cleanAllowedDir, err := normalizeSchemaPath(allowedDir)
 		if err != nil {
-			return false
+			continue
 		}
 		if cleanAllowedDir == "*" {
 			return true

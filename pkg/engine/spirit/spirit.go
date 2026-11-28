@@ -14,16 +14,18 @@ package spirit
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	spiritlint "github.com/block/spirit/pkg/lint"
 	spiritmigration "github.com/block/spirit/pkg/migration"
-	"github.com/block/spirit/pkg/migration/check"
 	"github.com/block/spirit/pkg/statement"
 	"github.com/block/spirit/pkg/status"
 	"github.com/block/spirit/pkg/table"
@@ -31,13 +33,18 @@ import (
 
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/engine/mysqlsize"
 	"github.com/block/schemabot/pkg/lint"
 	"github.com/block/schemabot/pkg/mysqlconn"
+	"github.com/block/schemabot/pkg/pendingdrops"
+	"github.com/block/schemabot/pkg/schema"
+	"github.com/block/schemabot/pkg/targetauth"
 )
 
-// DefaultThreads is the default number of concurrent copier threads. Spirit's
-// write-thread autoscaler adjusts throughput from throttler feedback during the
-// copy, so this is a starting point rather than the throughput ceiling.
+// DefaultThreads is the default number of concurrent copier threads. On
+// Aurora, Spirit's autoscaler sizes the pools from the instance and adjusts
+// them from throttler feedback during the copy, overriding this value; on
+// other MySQL targets it is the fixed copier thread count.
 const DefaultThreads = 2
 
 // DefaultLockWaitTimeout is how long Spirit waits for table locks. Spirit's
@@ -64,9 +71,7 @@ type Engine struct {
 	disablePendingDrops bool
 
 	// Resolved Settings applied to every Spirit run; immutable after New.
-	checkpointMaxAge     time.Duration
-	checksumYieldTimeout time.Duration
-	autoscaling          bool
+	checkpointMaxAge time.Duration
 
 	// onLog routes Spirit logs to the ApplyLogStore, with table context. It is
 	// swapped as drives hand the engine over and read from the log filter on
@@ -78,6 +83,11 @@ type Engine struct {
 	// Running schema change state
 	mu                  sync.Mutex
 	runningSchemaChange *runningSchemaChange
+	// unconfirmedStatements are statements stopped runs of this engine issued
+	// that could not be confirmed to have ended on the server. A run does not
+	// start on a database while one of them may still be running there. The
+	// record lives only in memory, so a new Engine starts without it.
+	unconfirmedStatements []unconfirmedStatement
 	// drainedOutcome retains the terminal result of the last schema change
 	// Drain released, so a progress poll that lands after the drain still
 	// observes the outcome. Apply releases it when it accepts new work.
@@ -87,6 +97,37 @@ type Engine struct {
 	// exit and Drain's release of the tracked state, so tests can interleave
 	// engine activity into that window deterministically.
 	drainRaceWindow func()
+
+	// stopCheckpointWindow is a test seam invoked between Stop's checkpoint
+	// dump and its write of the stopped state, so tests can land an outcome in
+	// that window deterministically.
+	stopCheckpointWindow func()
+
+	// dropTargetSeenWindow is a test seam invoked between the quarantine
+	// seeing a DROP TABLE target on the target database and noting which
+	// recorded copies of it are already in pending drops, so tests can change
+	// either one in that window deterministically.
+	dropTargetSeenWindow func()
+
+	// sizeProbeFault is a test seam invoked with the plan-time size probe's
+	// context when the probe starts. A non-nil error fails the probe, so tests
+	// can prove a failed or slow probe never fails or stalls a plan.
+	sizeProbeFault func(ctx context.Context) error
+
+	// sizeProbeSQL is a test seam that rewrites each statement the size probe
+	// sends, given the probe's context, so tests can make the server slow to
+	// answer and prove every statement runs under the probe's budget.
+	sizeProbeSQL func(ctx context.Context, stmt string) string
+
+	// dropTablesQuietPeriod is how long a drop_tables entry must have gone
+	// without a write before a plan proposes dropping it. New sets it to
+	// defaultDropTablesQuietPeriod; it is a field so tests can shorten it.
+	dropTablesQuietPeriod time.Duration
+
+	// interruptedRunnerSettleTimeout bounds how long a stop or cancel waits
+	// for the runner it interrupted to return. New sets it to
+	// interruptedRunnerSettleCeiling; it is a field so tests can shorten it.
+	interruptedRunnerSettleTimeout time.Duration
 }
 
 // runningSchemaChange tracks the state of an in-progress schema change.
@@ -108,6 +149,8 @@ type runningSchemaChange struct {
 	progressCallback  func() string // returns Summary from Spirit's Progress API
 	state             engine.State
 	errorMessage      string // Error details when state is StateFailed
+	permanentFailure  bool   // The failure reproduces on every retry, so it is reported as not retryable
+	targetHeld        bool   // The run was refused the table because another run holds it (engine.ErrTargetHeld)
 	started           time.Time
 	deferCutover      bool // Whether to defer cutover until manual trigger
 
@@ -124,20 +167,124 @@ type runningSchemaChange struct {
 	directPolicy     directPolicy
 	directStatements []*directStatementProgress
 
+	// quarantinedDrops records every table this attempt of the schema change
+	// set out to move into pending drops, keyed by source table, so a DROP
+	// phase replayed through Start skips the tables it already moved and still
+	// fails on a table that vanished some other way. A table keeps every
+	// destination recorded for it, oldest first, since a RENAME a stop
+	// abandoned can still land after a replay recorded a newer one. It lives
+	// in this process only; the target's quarantine log keeps the same record
+	// durably for a schema change that names its apply (applyIdentifier).
+	quarantinedDrops map[dropTarget][]pendingdrops.QuarantinedTable
+
+	// applyIdentifier names the apply this schema change belongs to
+	// (engine.ApplyRequest.ApplyIdentifier), or is empty when it belongs to
+	// none. It keys the target's quarantine log, so an attempt in another
+	// process recognizes the tables this apply quarantined.
+	applyIdentifier string
+
+	// owner is the drive the run belongs to (engine.WithWorkOwner), set when
+	// Apply starts the run and again when Start resumes it, under Engine.mu.
+	owner string
+
 	// For resume support
 	cancelFunc context.CancelFunc
 	host       string
 	username   string
 	password   string
 
-	// For waiting on schema change to finish
-	wg sync.WaitGroup
+	// run follows the goroutine executing the schema change, so a halt, drain,
+	// stop, or start can tell work that is still running from work that has
+	// already ended, and wait for it to return. Guarded by Engine.mu.
+	run runTracker
+}
+
+// runTracker follows the current run of a schema change: the goroutine Apply
+// starts, or the one Start resumes it in. Each run gets its own done channel,
+// made and published in the same Engine.mu critical section that decides the
+// run may start, and closed by the run goroutine as the last thing it does.
+// A waiter takes the channel under Engine.mu and selects on it and its own
+// context, so a waiter that gives up leaves nothing behind that a later run
+// could collide with. Its zero value tracks no run. Guarded by Engine.mu.
+type runTracker struct {
+	// done is closed when the current run returns. It is nil until the first
+	// run starts.
+	done chan struct{}
+}
+
+// start claims a new run and launches it. The caller must hold Engine.mu, in
+// the same critical section in which it checked that no earlier run is alive.
+func (t *runTracker) start(run func()) {
+	done := make(chan struct{})
+	t.done = done
+	go func() {
+		defer close(done)
+		run()
+	}()
+}
+
+// alive reports whether the current run has not returned yet. The caller must
+// hold Engine.mu.
+func (t *runTracker) alive() bool {
+	return !t.exit().returned()
+}
+
+// exit returns the handle a waiter uses to wait for the current run to return.
+// The caller must hold Engine.mu; the handle itself is used without it.
+func (t *runTracker) exit() runExit {
+	return runExit{done: t.done}
+}
+
+// runExit is a waiter's handle on one run's return. A handle on no run reads
+// as already returned.
+type runExit struct {
+	done <-chan struct{}
+}
+
+// returned reports whether the run has returned.
+func (x runExit) returned() bool {
+	if x.done == nil {
+		return true
+	}
+	select {
+	case <-x.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// wait waits for the run to return, or for ctx to end. With no run alive there
+// is nothing to wait for, so a run that has returned wins over a context that
+// has ended, whichever happened first: the context's error is returned only
+// while the run is still alive.
+func (x runExit) wait(ctx context.Context) error {
+	if x.returned() {
+		return nil
+	}
+	select {
+	case <-x.done:
+		return nil
+	case <-ctx.Done():
+		if x.returned() {
+			return nil
+		}
+		return ctx.Err()
+	}
+}
+
+// waitWithoutBound waits for the run to return, however long it takes.
+func (x runExit) waitWithoutBound() {
+	if x.done != nil {
+		<-x.done
+	}
 }
 
 // Compile-time check that Engine implements the interface.
 var _ engine.Engine = (*Engine)(nil)
 var _ engine.Drainer = (*Engine)(nil)
 var _ engine.ShutdownHalter = (*Engine)(nil)
+var _ engine.OwnedWorkHalter = (*Engine)(nil)
 var _ engine.DeferredCutoverSignalChecker = (*Engine)(nil)
 var _ engine.CancelledArtifactReleaser = (*Engine)(nil)
 
@@ -181,22 +328,16 @@ func New(cfg Config) *Engine {
 		checkpointMaxAge = DefaultCheckpointMaxAge
 	}
 
-	checksumYieldTimeout := cfg.Settings.ChecksumYieldTimeout
-	if checksumYieldTimeout == 0 {
-		checksumYieldTimeout = DefaultChecksumYieldTimeout
-	}
-
-	autoscaling := cfg.Settings.EnableExperimentalAutoscaling == nil || *cfg.Settings.EnableExperimentalAutoscaling
-
 	eng := &Engine{
-		logger:               logger,
-		linter:               lint.New(),
-		threads:              threads,
-		lockWaitTimeout:      lockWaitTimeout,
-		disablePendingDrops:  cfg.DisablePendingDrops,
-		checkpointMaxAge:     checkpointMaxAge,
-		checksumYieldTimeout: checksumYieldTimeout,
-		autoscaling:          autoscaling,
+		logger:              logger,
+		linter:              lint.New(),
+		threads:             threads,
+		lockWaitTimeout:     lockWaitTimeout,
+		disablePendingDrops: cfg.DisablePendingDrops,
+		checkpointMaxAge:    checkpointMaxAge,
+
+		dropTablesQuietPeriod:          defaultDropTablesQuietPeriod,
+		interruptedRunnerSettleTimeout: interruptedRunnerSettleCeiling,
 	}
 	eng.debugLogs.Store(cfg.DebugLogs)
 
@@ -311,18 +452,72 @@ func (e *Engine) RegistersWorkSynchronously() bool {
 // result instead of concluding no schema change ever ran. Draining an engine
 // with nothing running changes nothing: an already-retained outcome stays
 // retained.
+//
+// Drain waits without a bound, for a caller that owns the engine outright. A
+// drive waits through DrainContext instead, so it never outlives its claim.
 func (e *Engine) Drain() {
-	e.mu.Lock()
-	rm := e.runningSchemaChange
-	raceWindow := e.drainRaceWindow
+	rm, exit, raceWindow := e.trackedForDrain()
 	if rm == nil {
-		e.mu.Unlock()
 		return
 	}
-	e.mu.Unlock()
+	for {
+		exit.waitWithoutBound()
+		next, resumed := e.releaseDrained(rm, exit, raceWindow)
+		if !resumed {
+			return
+		}
+		exit = next
+	}
+}
 
-	rm.wg.Wait()
+// DrainContext is Drain bounded by ctx. When ctx ends before the schema change
+// exits, it returns an error and leaves the change tracked, so the engine
+// still reports it as holding the target. A run that Start resumes while the
+// drain waits is waited for within the same ctx.
+func (e *Engine) DrainContext(ctx context.Context) error {
+	rm, exit, raceWindow := e.trackedForDrain()
+	if rm == nil {
+		return nil
+	}
+	for {
+		if err := exit.wait(ctx); err != nil {
+			database, tables := e.runTarget(rm)
+			return fmt.Errorf("drain schema change on database %s tables %v: still running after %w", database, tables, err)
+		}
+		next, resumed := e.releaseDrained(rm, exit, raceWindow)
+		if !resumed {
+			return nil
+		}
+		exit = next
+	}
+}
 
+// runTarget reads the database and tables of a run that may still be running.
+// The run is still publishing its tables under e.mu, so they are read under it.
+func (e *Engine) runTarget(rm *runningSchemaChange) (string, []string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return rm.database, rm.tables
+}
+
+// trackedForDrain returns the schema change a drain waits for, if any, and the
+// handle on its current run's return.
+func (e *Engine) trackedForDrain() (*runningSchemaChange, runExit, func()) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	rm := e.runningSchemaChange
+	if rm == nil {
+		return nil, runExit{}, e.drainRaceWindow
+	}
+	return rm, rm.run.exit(), e.drainRaceWindow
+}
+
+// releaseDrained stops tracking rm once the run the drain waited for, exited,
+// has returned, keeping its outcome for a later progress poll. When Start has
+// resumed rm in a new run since the drain took exited, rm stays tracked and
+// releaseDrained returns the new run's handle with resumed set, so the drain
+// waits for that run before it releases anything.
+func (e *Engine) releaseDrained(rm *runningSchemaChange, exited runExit, raceWindow func()) (next runExit, resumed bool) {
 	if raceWindow != nil {
 		raceWindow()
 	}
@@ -335,13 +530,25 @@ func (e *Engine) Drain() {
 		e.mu.Unlock()
 		e.schemaChangeLogger(rm).Debug("drained schema change is no longer tracked; leaving the engine's current state in place",
 			"database", rm.database, "tables", rm.tables)
-		return
+		return runExit{}, false
+	}
+	if current := rm.run.exit(); current != exited {
+		// Start resumed the change after the waited-for run returned. The
+		// resumed run is still working on the target, so releasing rm now
+		// would hide it from an ownership halt (OW-3) and let the caller
+		// proceed as if the target had drained.
+		database, tables := rm.database, rm.tables
+		e.mu.Unlock()
+		e.schemaChangeLogger(rm).Debug("drained schema change was resumed while the drain waited; waiting for the resumed run",
+			"database", database, "tables", tables)
+		return current, true
 	}
 	if retainsDrainedOutcome(rm.state) {
 		e.drainedOutcome = newDrainedOutcome(rm)
 	}
 	e.runningSchemaChange = nil
 	e.mu.Unlock()
+	return runExit{}, false
 }
 
 // installRunningSchemaChange publishes rm as the engine's tracked schema
@@ -356,6 +563,17 @@ func (e *Engine) installRunningSchemaChange(rm *runningSchemaChange) {
 	e.mu.Unlock()
 }
 
+// installAndRun publishes rm like installRunningSchemaChange and starts its
+// run in the same critical section, so no halt, drain, or progress poll can
+// find the change published without the run that executes it.
+func (e *Engine) installAndRun(rm *runningSchemaChange, run func()) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.runningSchemaChange = rm
+	e.drainedOutcome = nil
+	rm.run.start(run)
+}
+
 // drainedOutcome is the retained result of a schema change that reached a
 // terminal outcome before Drain released its tracked state. Progress serves it
 // so a poll that lands after the drain reports the real result — the drain
@@ -366,7 +584,17 @@ type drainedOutcome struct {
 	database     string
 	message      string
 	errorMessage string // Failure details when state is StateFailed
+	permanent    bool   // The failure reproduces on every retry
+	targetHeld   bool   // The run was refused the table because another run holds it
 	tables       []engine.TableProgress
+}
+
+// failureIsRetryable reports whether a progress result in state s offers the
+// drive a retry: only a failure does, and only when retrying it could succeed.
+// A permanent failure, such as a copy whose checksum keeps finding lost rows,
+// would repeat the full table copy on every attempt and fail the same way.
+func failureIsRetryable(s engine.State, permanent bool) bool {
+	return s == engine.StateFailed && !permanent
 }
 
 // retainsDrainedOutcome reports whether a drained schema change's final state
@@ -398,12 +626,8 @@ func newDrainedOutcome(rm *runningSchemaChange) *drainedOutcome {
 			tp.ThrottleReason = ""
 			if rm.state == engine.StateCompleted {
 				tp.Progress = 100
-				// A completed change copied everything, so the copied count is
-				// ground truth: reconcile the estimated total to it the way the
-				// live path does, and drop the detail line whose mid-copy
-				// percentage would contradict the completed bar.
-				tp.RowsTotal = tp.RowsCopied
-				tp.ProgressDetail = ""
+				// The same total the live path reports for a finished copy.
+				tp.RowsTotal = completedCopyTotal(tp.RowsCopied, tp.RowsTotal)
 			}
 			tables = append(tables, tp)
 		}
@@ -421,6 +645,8 @@ func newDrainedOutcome(rm *runningSchemaChange) *drainedOutcome {
 		database:     rm.database,
 		message:      fmt.Sprintf("Schema change %s", rm.state),
 		errorMessage: rm.errorMessage,
+		permanent:    rm.permanentFailure,
+		targetHeld:   rm.targetHeld,
 		tables:       tables,
 	}
 }
@@ -432,24 +658,69 @@ func newDrainedOutcome(rm *runningSchemaChange) *drainedOutcome {
 // lock while no longer renewing the apply's lease — every driver that then
 // reclaims the apply is refused the lock and burns a recovery attempt.
 //
+// A drive that hands its apply back for another driver halts its own run the
+// same way, through HaltWorkOwnedBy, for the same reason: the work must not
+// outlive the claim it was started under.
+//
 // This is not an operator stop. The tracked state is left alone so nothing
 // reads the halt as an operator's decision to park the apply: the schema change
 // is checkpointed and the apply stays active for another driver to claim and
 // resume.
 func (e *Engine) HaltForShutdown(ctx context.Context) error {
+	return e.halt(ctx, func(*runningSchemaChange) bool { return true })
+}
+
+// HaltWorkOwnedBy halts like HaltForShutdown, but only a run that owner
+// started. The run is selected and its owner compared under the same lock that
+// publishes a new run, so a run another drive starts in its place is never the
+// one this halt reaches.
+func (e *Engine) HaltWorkOwnedBy(ctx context.Context, owner string) error {
+	return e.halt(ctx, func(rm *runningSchemaChange) bool {
+		if rm.owner == owner {
+			return true
+		}
+		e.schemaChangeLogger(rm).Debug("schema change belongs to another drive; leaving it running",
+			"database", rm.database, "tables", rm.tables)
+		return false
+	})
+}
+
+// halt brings the tracked run down when selected reports it is one to halt.
+// selected is called under e.mu.
+func (e *Engine) halt(ctx context.Context, selected func(*runningSchemaChange) bool) error {
 	e.mu.Lock()
 	rm := e.runningSchemaChange
 	if rm == nil {
 		e.mu.Unlock()
 		return nil
 	}
+	if !selected(rm) {
+		e.mu.Unlock()
+		return nil
+	}
+	exit := rm.run.exit()
+	if exit.returned() {
+		database, tables, state := rm.database, rm.tables, rm.state
+		e.mu.Unlock()
+		e.schemaChangeLogger(rm).Debug("schema change has already ended; nothing to halt",
+			"database", database, "tables", tables, "state", state)
+		return nil
+	}
 	runners := rm.runners
 	database := rm.database
 	tables := rm.tables
 	cancelRun := rm.cancelFunc
+	outcome := rm.state
 	e.mu.Unlock()
 
 	logger := e.schemaChangeLogger(rm)
+
+	// A change that has reached its outcome is only tearing down: checkpointing
+	// it would write progress for work that is over, and cancelling would cut
+	// short a teardown that releases the table on its own. Wait for it instead.
+	if outcome.IsTerminal() {
+		return waitForSchemaChangeExit(ctx, exit, database, tables)
+	}
 
 	// Checkpoint before cancelling. Spirit checkpoints on its own interval, so
 	// without this the driver that reclaims the apply resumes from the last
@@ -465,23 +736,22 @@ func (e *Engine) HaltForShutdown(ctx context.Context) error {
 		cancelRun()
 	}
 
-	// Wait off the calling goroutine so a runner that will not come down bounds
-	// shutdown at ctx rather than blocking it forever. The wait goroutine ends
-	// with the runner it is waiting on.
-	done := make(chan struct{})
-	go func() {
-		rm.wg.Wait()
-		close(done)
-	}()
-
-	select {
-	case <-done:
-		logger.Info("schema change halted for shutdown; the target's lock is released and the apply stays active for another driver",
-			"database", database, "tables", tables)
-		return nil
-	case <-ctx.Done():
-		return fmt.Errorf("halt schema change on database %s tables %v for shutdown: still running after %w; the target may still be locked", database, tables, ctx.Err())
+	if err := waitForSchemaChangeExit(ctx, exit, database, tables); err != nil {
+		return err
 	}
+	logger.Info("schema change halted; the target's lock is released and the apply stays active for another driver",
+		"database", database, "tables", tables)
+	return nil
+}
+
+// waitForSchemaChangeExit waits for the change's run to return, bounded by ctx,
+// so a runner that will not come down bounds the caller at ctx rather than
+// blocking it forever.
+func waitForSchemaChangeExit(ctx context.Context, exit runExit, database string, tables []string) error {
+	if err := exit.wait(ctx); err != nil {
+		return fmt.Errorf("halt schema change on database %s tables %v: still running after %w; the target may still be locked", database, tables, err)
+	}
+	return nil
 }
 
 // Plan computes the schema changes needed by diffing current schema against desired.
@@ -502,41 +772,84 @@ func (e *Engine) Plan(ctx context.Context, req *engine.PlanRequest) (*engine.Pla
 	)
 
 	// Fetch current schema from database (use database from DSN, not req.Database)
-	currentSchema, err := e.fetchCurrentSchema(ctx, req.Credentials.DSN, database)
+	ignored, err := engine.NewIgnoredTables(req.IgnoreTables)
+	if err != nil {
+		return nil, fmt.Errorf("plan database %s: %w", database, err)
+	}
+	drops, err := engine.NewDroppedTables(req.DropTables)
+	if err != nil {
+		return nil, fmt.Errorf("plan database %s: %w", database, err)
+	}
+	if err := drops.RefuseIgnored(ignored); err != nil {
+		return nil, &engine.PlanRefusedError{Err: fmt.Errorf("plan database %s: %w", database, err)}
+	}
+	current, err := e.fetchCurrentSchema(ctx, req.Credentials.DSN, database, ignored, drops)
 	if err != nil {
 		return nil, fmt.Errorf("fetch current schema: %w", err)
 	}
+	currentSchema, lowerCaseTableNames := current.tables, current.lowerCaseTableNames
 	e.logger.Debug("fetched current schema", "database", database, "tables", len(currentSchema))
 	for i, ts := range currentSchema {
 		e.logger.Debug("current schema table", "index", i, "stmt", ts.Schema[:min(200, len(ts.Schema))])
 	}
+	exemptTables := exemptLiveTables(ignored, req, database, current)
 
-	// Build list of desired table schemas from all namespaces
+	// Build list of desired table schemas from all namespaces. Every namespace
+	// is diffed as one set against the database, so a table two schema files
+	// declare, in one namespace or across them, is refused; files are read in
+	// sorted order so the refusal names the same pair on every run. Each
+	// table's namespace is recorded from its declaration, so the plan groups
+	// changes by namespace from the parse rather than by searching the files.
 	var desiredSchemas []table.TableSchema
-	for namespace, ns := range req.SchemaFiles {
-		for filename, content := range ns.Files {
-			stmts, err := ddl.SplitStatements(content)
+	// Declarations compare table names the way the target does, so a pair the
+	// target treats as one table is refused here with both files named,
+	// rather than by the differ, which sees table names only.
+	declared := ddl.TableDeclarations{LowerCaseTableNames: lowerCaseTableNames}
+	declaredByNamespace := make(map[string][]string, len(req.SchemaFiles))
+	namespaceByTable := make(map[string]string)
+	liveName := liveTableNameResolver(currentSchema, lowerCaseTableNames)
+	for _, namespace := range slices.Sorted(maps.Keys(req.SchemaFiles)) {
+		ns := req.SchemaFiles[namespace]
+		for _, filename := range slices.Sorted(maps.Keys(ns.Files)) {
+			tables, err := parseDesiredTables(namespace, filename, ns.Files[filename])
 			if err != nil {
-				return nil, fmt.Errorf("split statements in %s/%s: %w", namespace, filename, err)
+				return nil, err
 			}
-			for _, stmt := range stmts {
-				ct, err := statement.ParseCreateTable(stmt)
-				if err != nil {
-					return nil, fmt.Errorf("parse desired schema in %s/%s: %w", namespace, filename, err)
+			for _, desired := range tables {
+				if err := declared.Declare(namespace+"/"+filename, desired.table); err != nil {
+					return nil, &engine.PlanRefusedError{Err: err}
 				}
-				// Validate semantic correctness (e.g., index columns exist)
-				if err := ddl.ValidateCreateTable(ct); err != nil {
-					return nil, fmt.Errorf("SQL usage error in %s/%s: %w", namespace, filename, err)
-				}
-				desiredSchemas = append(desiredSchemas, table.TableSchema{Name: ct.TableName, Schema: stmt})
+				// The diff names a live table the way it exists, so every
+				// lookup below keys the declaration by that spelling.
+				name := liveName(desired.table)
+				desiredSchemas = append(desiredSchemas, table.TableSchema{Name: name, Schema: desired.sql})
+				declaredByNamespace[namespace] = append(declaredByNamespace[namespace], name)
+				namespaceByTable[name] = namespace
 			}
+		}
+	}
+
+	// A table the config withholds that a schema file also declares is a
+	// contradiction the diff below would resolve as a CREATE TABLE for a table
+	// that already exists. Refuse in namespace order so the error names the
+	// same namespace on every run. Each is a refusal of the schema files as
+	// written, which the person who edits them fixes.
+	for _, namespace := range slices.Sorted(maps.Keys(declaredByNamespace)) {
+		if err := refuseDeclaredTables(namespace, declaredByNamespace[namespace], ignored, drops, current); err != nil {
+			return nil, err
 		}
 	}
 
 	// Use Spirit's PlanChanges to diff + lint in one call.
 	// This combines DeclarativeToImperative (diff) with RunLinters (lint),
 	// returning per-statement lint results with severity levels.
-	plan, err := lint.PlanChanges(currentSchema, desiredSchemas, nil, e.linter.SpiritConfig())
+	// The differ matches table names the way the target compares them, so on a
+	// server with lower_case_table_names set, a schema file that writes
+	// `Orders` for a live `orders` plans an ALTER of `orders` rather than a
+	// CREATE the server refuses and a DROP of the live table.
+	diffOpts := statement.NewDiffOptions()
+	diffOpts.LowerCaseTableNames = lowerCaseTableNames
+	plan, err := lint.PlanChanges(currentSchema, desiredSchemas, diffOpts, e.linter.SpiritConfig())
 	if err != nil {
 		return nil, err
 	}
@@ -545,20 +858,43 @@ func (e *Engine) Plan(ctx context.Context, req *engine.PlanRequest) (*engine.Pla
 	// blocked verdict below. A malformed policy fails the plan: silently
 	// treating it as disabled would record blocked verdicts the apply-time
 	// routing might not agree with.
-	policy, err := directPolicyFromMetadata(req.Credentials.Metadata)
+	verdicts, err := e.NewExecutionVerdicts(req.Credentials)
 	if err != nil {
-		return nil, fmt.Errorf("resolve direct execution policy: %w", err)
+		return nil, err
 	}
-	// Row estimates for the policy bound connect lazily so plans without
-	// refused statements never open the extra connection.
-	target := &lazyTargetDB{dsn: req.Credentials.DSN}
-	defer target.close()
+	// The target connection opens lazily, so a plan with no changes never
+	// opens it. The size probe, the policy bound's row estimates, the
+	// collation report's charset defaults, and the existing-copy disclosure
+	// below all read the target through it.
+	defer verdicts.Close()
+	target := verdicts.target
 
 	if !plan.HasChanges() {
+		// The exemption travels on a no-changes plan too: this is exactly where
+		// a reviewer needs to tell a withheld live table from an unchanged one.
+		// A plan with nothing to apply meets no copy, so it is checked by
+		// construction.
 		return &engine.PlanResult{
-			PlanID:    engine.NewPlanID(),
-			NoChanges: true,
+			PlanID:                engine.NewPlanID(),
+			NoChanges:             true,
+			ExistingCopiesChecked: true,
+			ExemptTables:          exemptTables,
+			UnmatchedDropTables:   current.unmatched,
 		}, nil
+	}
+
+	// A drop_tables entry is dropped only once the target shows it has gone
+	// the quiet period without a write. The check comes after the config's own
+	// contradictions are refused above, so an entry that should not be listed
+	// at all is reported as that, whatever the target says about its writes.
+	if !drops.Empty() {
+		db, err := target.get(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("plan database %s: check when drop_tables entries were last written: %w", database, err)
+		}
+		if err := e.requireQuietDropTables(ctx, db, database, drops); err != nil {
+			return nil, fmt.Errorf("plan database %s: %w", database, err)
+		}
 	}
 
 	// The engine's refusal checks compare a redeclared column against its
@@ -568,6 +904,40 @@ func (e *Engine) Plan(ctx context.Context, req *engine.PlanRequest) (*engine.Pla
 	currentByTable := make(map[string]string, len(currentSchema))
 	for _, ts := range currentSchema {
 		currentByTable[ts.Name] = ts.Schema
+	}
+	// The collation report names the unique indexes that cover a re-collated
+	// column as the desired definition leaves them.
+	desiredByTable := make(map[string]string, len(desiredSchemas))
+	for _, ts := range desiredSchemas {
+		desiredByTable[ts.Name] = ts.Schema
+	}
+	collationDefaults := &targetCollationDefaults{target: target}
+	defaultCollation := func(charset string) (string, error) {
+		return collationDefaults.defaultCollation(ctx, charset)
+	}
+
+	// Best-effort per-table size estimates for plan display, read only for the
+	// tables this plan touches so a database with many unrelated tables does
+	// not pay for them. Sizes are informational — a failed or slow read must
+	// not fail or stall the plan, so the probe runs under its own budget, and
+	// a miss logs and renders the plan without sizes.
+	// A table the plan creates has no size to read yet, so only existing
+	// tables are probed: a plan that only creates tables never connects to
+	// the target for sizes.
+	sizedTables, createdTables := partitionByExistence(e.plannedTableNames(database, plan.Changes), currentByTable)
+	if len(createdTables) > 0 {
+		e.logger.Debug("tables the plan creates have no size estimate yet",
+			"database", database, "tables", createdTables)
+	}
+	probeCtx, cancelProbe := context.WithTimeout(ctx, engine.TableSizeProbeTimeout)
+	sizeEstimates, err := e.fetchTableSizeEstimates(probeCtx, target, database, sizedTables)
+	cancelProbe()
+	if err != nil {
+		e.logger.Warn("table size estimates unavailable; the plan will omit table sizes",
+			"database", database, "tables", sizedTables, "error", err)
+		sizeEstimates = nil
+	} else {
+		e.logMissingSizeEstimates(database, sizedTables, sizeEstimates)
 	}
 
 	// Convert PlannedChanges to engine types
@@ -584,111 +954,136 @@ func (e *Engine) Plan(ctx context.Context, req *engine.PlanRequest) (*engine.Pla
 			DDL:       pc.Statement,
 		}
 
-		// Error-severity violations mark the change as unsafe
-		if errViolations := pc.Errors(); len(errViolations) > 0 {
-			change.IsUnsafe = true
-			msgs := make([]string, len(errViolations))
-			for i, v := range errViolations {
-				msgs[i] = v.Message
-			}
-			change.UnsafeReason = strings.Join(msgs, "; ")
+		// Attach the plan-time size estimates statistics reported. A table
+		// being created does not exist yet and gets none.
+		if est, ok := sizeEstimates[pc.TableName]; ok {
+			change.EstimatedRows = copyInt64(est.rows)
+			change.EstimatedBytes = copyInt64(est.bytes)
 		}
+
+		// Error-severity violations mark the change as unsafe
+		change.UnsafeReason, change.IsUnsafe = lint.PlannedChangeUnsafeReason(pc)
 
 		// Execution-mode verdict: surface statements Spirit deterministically
 		// refuses so the operator learns at plan time how the apply will
 		// behave — routed to direct execution when the policy permits, or
-		// guaranteed to fail when it doesn't. Only ALTERs can be refused, and
-		// gating here keeps the verdict — an informational field — from ever
-		// failing the plan on a statement type the engine's own parser
-		// doesn't accept.
-		if stmtType == ddl.StatementAlterTable {
+		// guaranteed to fail when it doesn't. The diff emits only CREATE,
+		// ALTER, and DROP, so every statement that can be refused here is an
+		// ALTER.
+		if verdictApplies(stmtType) {
 			currentCreateTable, ok := currentByTable[pc.TableName]
 			if !ok {
 				return nil, fmt.Errorf("plan produced an ALTER for table %q, which has no current definition in database %q", pc.TableName, database)
 			}
-			reason, refused, err := check.StatementRefusal(ctx, pc.Statement, currentCreateTable, e.logger)
-			if err != nil {
-				return nil, fmt.Errorf("execution verdict for table %q: %w", pc.TableName, err)
+			if err := verdicts.record(ctx, &change, currentCreateTable); err != nil {
+				return nil, err
 			}
-			if refused {
-				decision := e.resolveRefusedMode(ctx, target, policy, database, pc.TableName, reason)
-				change.ExecutionMode = decision.mode
-				change.ModeReason = decision.modeReason
-				if decision.mode == engine.ExecutionModeDirect {
-					e.logger.Info("plan routes a statement the engine refuses to direct execution",
-						"database", database, "table", pc.TableName, "reason", reason, "estimated_rows", decision.rows)
-				} else {
-					e.logger.Info("plan contains a statement the engine will refuse at apply time",
-						"database", database, "table", pc.TableName, "reason", decision.modeReason)
-				}
+			desiredCreateTable, ok := desiredByTable[pc.TableName]
+			if !ok {
+				return nil, fmt.Errorf("plan produced an ALTER for table %q, which no schema file declares", pc.TableName)
+			}
+			change.CollationChanges, err = plannedCollationChanges(e.logger, pc.Statement, currentCreateTable, desiredCreateTable, defaultCollation)
+			if err != nil {
+				return nil, fmt.Errorf("resolve collation changes for table %q: %w", pc.TableName, err)
 			}
 		}
 
 		changes = append(changes, change)
 
 		// Collect lint violations from all severity levels
-		for _, v := range pc.Violations {
-			lintViolations = append(lintViolations, engine.LintViolation{
-				Table:    pc.TableName,
-				Linter:   v.Linter.Name(),
-				Message:  v.Message,
-				Severity: strings.ToLower(v.Severity.String()),
-			})
-		}
+		lintViolations = append(lintViolations, lint.PlannedChangeViolations(pc)...)
 	}
 
-	// Build per-namespace SchemaChanges.
-	// Spirit operates on a single database, but we group table changes by the
-	// namespace they belong to (from SchemaFiles keys) for consistency with
-	// multi-namespace engines like PlanetScale.
-	changesByNS := make(map[string][]engine.TableChange)
-	for _, tc := range changes {
-		ns, err := namespaceForTable(tc.Table, req.SchemaFiles)
-		if err != nil {
-			return nil, fmt.Errorf("namespace lookup for table %q: %w", tc.Table, err)
-		}
-		changesByNS[ns] = append(changesByNS[ns], tc)
+	// A drop_tables entry the naming conventions skip is in currentSchema only
+	// so it can be dropped. A rollback restores the recorded definitions, so
+	// recording one would have the rollback recreate an empty leftover that its
+	// own resume, planning without the list, then refuses as a declared table
+	// it never manages. A listed table with an ordinary name is one the plan
+	// would drop anyway, and its definition is recorded as any other's.
+	schemaChanges, err := groupChangesByNamespace(changes, withoutTables(currentSchema, current.reclaimed), namespaceByTable, req.SchemaFiles, database)
+	if err != nil {
+		return nil, err
 	}
-	originalFilesByNS := make(map[string]map[string]string, len(changesByNS))
-	for ns := range changesByNS {
-		originalFilesByNS[ns] = map[string]string{}
-	}
+
+	// Applying this plan can meet a copy an earlier schema change left on the
+	// target and continue it or destroy it. Disclose which, so that is known
+	// before anyone confirms rather than after the copy is gone.
+	existingCopies, copiesChecked := e.plannedExistingCopies(ctx, target, database, changes, req.GroupedExecution)
+	return &engine.PlanResult{
+		PlanID:                engine.NewPlanID(),
+		Changes:               schemaChanges,
+		LintViolations:        lintViolations,
+		ExistingCopies:        existingCopies,
+		ExistingCopiesChecked: copiesChecked,
+		ExemptTables:          exemptTables,
+		UnmatchedDropTables:   current.unmatched,
+	}, nil
+}
+
+// exemptLiveTables builds the plan's disclosure of the live tables the diff
+// never saw: the ones ignore_tables withheld, then the ones the underscore and
+// archive naming conventions excluded, one group per reason. None of these
+// tables has a declaring file, so the file-based attribution the table changes
+// use cannot place them in a namespace: with one namespace in the request they
+// belong to that namespace, and with several the unit being diffed is the
+// database itself, which is what the disclosure then names.
+func exemptLiveTables(ignored engine.IgnoredTables, req *engine.PlanRequest, database string, live *liveSchema) []*engine.ExemptTables {
+	namespace := database
 	if len(req.SchemaFiles) == 1 {
 		for ns := range req.SchemaFiles {
-			for _, ts := range currentSchema {
-				originalFilesByNS[ns][ts.Name+".sql"] = ts.Schema
-			}
-		}
-	} else {
-		for _, ts := range currentSchema {
-			ns, err := namespaceForTable(ts.Name, req.SchemaFiles)
-			if err != nil {
-				return nil, fmt.Errorf("namespace lookup for original table %q: %w", ts.Name, err)
-			}
-			if _, ok := originalFilesByNS[ns]; ok {
-				originalFilesByNS[ns][ts.Name+".sql"] = ts.Schema
-			}
+			namespace = ns
 		}
 	}
-	var schemaChanges []engine.SchemaChange
-	for ns, tableChanges := range changesByNS {
-		schemaChanges = append(schemaChanges, engine.SchemaChange{
-			Namespace:             ns,
-			TableChanges:          tableChanges,
-			OriginalFiles:         originalFilesByNS[ns],
-			OriginalFilesCaptured: true,
-		})
+	var groups []*engine.ExemptTables
+	if exemption := ignored.Exemption(namespace, live.withheld); exemption != nil {
+		groups = append(groups, exemption)
 	}
+	if len(live.underscore) > 0 {
+		groups = append(groups, &engine.ExemptTables{Namespace: namespace, Tables: live.underscore, Reason: engine.ExemptReasonLeadingUnderscore})
+	}
+	if len(live.archive) > 0 {
+		groups = append(groups, &engine.ExemptTables{Namespace: namespace, Tables: live.archive, Reason: engine.ExemptReasonArchiveNaming})
+	}
+	return groups
+}
 
-	return &engine.PlanResult{
-		PlanID:         engine.NewPlanID(),
-		Changes:        schemaChanges,
-		LintViolations: lintViolations,
-		// Applying this plan can meet a copy an earlier schema change left on
-		// the target and continue it or destroy it. Disclose which, so that is
-		// known before anyone confirms rather than after the copy is gone.
-		ExistingCopies: e.plannedExistingCopies(ctx, target, database, changes, req.GroupedExecution),
-	}, nil
+// refuseDeclaredTables refuses the tables a namespace's schema files declare
+// that the config or the naming conventions withhold from the diff. Each is a
+// plan refusal: the schema files or the config must change before the same
+// request can plan.
+func refuseDeclaredTables(namespace string, declared []string, ignored engine.IgnoredTables, drops engine.DroppedTables, live *liveSchema) error {
+	if err := ignored.RefuseDeclared(namespace, declared); err != nil {
+		return &engine.PlanRefusedError{Err: err}
+	}
+	if err := drops.RefuseDeclared(namespace, declared); err != nil {
+		return &engine.PlanRefusedError{Err: err}
+	}
+	return refuseDeclaredSkippedTables(namespace, declared, live)
+}
+
+// refuseDeclaredSkippedTables refuses a schema file that declares a live table
+// a naming convention keeps out of the diff. The diff never sees the live
+// table, so it would propose CREATE TABLE for a table that already exists, and
+// the apply would fail part way. Names compare ignoring case, the way
+// IgnoredTables.RefuseDeclared compares them, because whether two spellings
+// are one table is the target's answer.
+func refuseDeclaredSkippedTables(namespace string, declared []string, live *liveSchema) error {
+	skipped := make(map[string]string, len(live.underscore)+len(live.archive))
+	for _, name := range live.underscore {
+		skipped[schema.CaseFoldKey(name)] = "its name starts with \"_\""
+	}
+	for _, name := range live.archive {
+		skipped[schema.CaseFoldKey(name)] = "its name follows the archive convention <name>_archive_YYYY"
+	}
+	for _, table := range declared {
+		why, ok := skipped[schema.CaseFoldKey(table)]
+		if !ok {
+			continue
+		}
+		return &engine.PlanRefusedError{Err: fmt.Errorf("a schema file in namespace %q declares table %q, which the MySQL planner never manages because %s. Rename the table, or remove its schema file",
+			namespace, table, why)}
+	}
+	return nil
 }
 
 // Apply starts executing a schema change plan using Spirit.
@@ -736,9 +1131,13 @@ func (e *Engine) Apply(ctx context.Context, req *engine.ApplyRequest) (*engine.A
 		return nil, fmt.Errorf("parse DSN: %w", err)
 	}
 
-	// Wait for any in-flight migration to fully exit before starting a new one.
-	// This ensures the old Spirit runner's DB connections are released.
-	e.Drain()
+	// Wait for any in-flight schema change to fully exit before starting a new
+	// one. This ensures the old Spirit runner's DB connections are released.
+	// The wait ends with the caller's context, so a drive whose claim is gone
+	// does not sit behind a run it can no longer act on.
+	if err := e.DrainContext(ctx); err != nil {
+		return nil, fmt.Errorf("wait for the previous schema change to exit: %w", err)
+	}
 
 	// Initialize running state and start background execution.
 	// Build a table→namespace lookup from the apply request. Each SchemaChange
@@ -752,35 +1151,36 @@ func (e *Engine) Apply(ctx context.Context, req *engine.ApplyRequest) (*engine.A
 		}
 	}
 
-	rm := &runningSchemaChange{
-		logger:         logger,
-		spiritLogger:   spiritLogger,
-		database:       database,
-		tableNamespace: tableNamespace,
-		tables:         nil, // Tables will be populated by executeSchemaChange
-		originalDDLs:   req.FlatDDL(),
-		state:          engine.StateRunning,
-		started:        time.Now(),
-		deferCutover:   deferCutover,
-		directPolicy:   directExecPolicy,
-		host:           host,
-		username:       username,
-		password:       password,
-	}
-	e.installRunningSchemaChange(rm)
-
 	// Start schema change in background with cancellable context.
 	// Use WithoutCancel to preserve context values (tracing) without inheriting
 	// the request deadline — the schema change must outlive the API call.
-	// Stop() cancels via rm.cancelFunc.
-	rm.wg.Go(func() {
-		bgCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	// Stop() and HaltForShutdown cancel via rm.cancelFunc, which is in place
+	// before the run is published, so a halt that finds the run active always
+	// reaches it.
+	bgCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	rm := &runningSchemaChange{
+		logger:          logger,
+		spiritLogger:    spiritLogger,
+		database:        database,
+		tableNamespace:  tableNamespace,
+		tables:          nil, // Tables will be populated by executeSchemaChange
+		originalDDLs:    req.FlatDDL(),
+		state:           engine.StateRunning,
+		started:         time.Now(),
+		deferCutover:    deferCutover,
+		directPolicy:    directExecPolicy,
+		host:            host,
+		username:        username,
+		password:        password,
+		cancelFunc:      cancel,
+		owner:           engine.WorkOwnerFromContext(ctx),
+		applyIdentifier: req.ApplyIdentifier,
+	}
+	e.installAndRun(rm, func() {
 		defer cancel()
-		e.mu.Lock()
-		if e.runningSchemaChange != nil {
-			e.runningSchemaChange.cancelFunc = cancel
+		if !e.stoppedStatementsEnded(bgCtx, host, username, password, database) {
+			return
 		}
-		e.mu.Unlock()
 		e.executeSchemaChange(bgCtx, host, username, password, database, req.FlatDDL(), deferCutover, directExecPolicy)
 	})
 
@@ -805,7 +1205,8 @@ func (e *Engine) Progress(ctx context.Context, req *engine.ProgressRequest) (*en
 				State:        d.state,
 				Message:      d.message,
 				ErrorMessage: d.errorMessage,
-				Retryable:    d.state == engine.StateFailed,
+				Retryable:    failureIsRetryable(d.state, d.permanent),
+				TargetHeld:   d.state == engine.StateFailed && d.targetHeld,
 				Tables:       slices.Clone(d.tables),
 				ResumeState:  req.ResumeState,
 			}, nil
@@ -859,9 +1260,18 @@ func (e *Engine) Progress(ctx context.Context, req *engine.ProgressRequest) (*en
 
 	state := progressState(rm, spiritState)
 
-	// If state was overridden and message is still the default fallback, update message to match
+	// A stop still waiting for its runner says so. Otherwise, if state was
+	// overridden and message is still the default fallback, update message to
+	// match.
 	defaultMessage := fmt.Sprintf("Schema change %s", rm.state)
-	if state != rm.state && message == defaultMessage {
+	switch {
+	case state == engine.StateRunning && rm.state == engine.StateStopped:
+		// progressState reports a stopped change as running only while its
+		// stop awaits the runner. Reading that from state, instead of checking
+		// the runner again, keeps the state and the message on one
+		// observation of a runner that can return at any moment.
+		message = stoppingMessage
+	case state != rm.state && message == defaultMessage:
 		message = fmt.Sprintf("Schema change %s", state)
 	}
 
@@ -869,7 +1279,8 @@ func (e *Engine) Progress(ctx context.Context, req *engine.ProgressRequest) (*en
 		State:                 state,
 		Message:               message,
 		ErrorMessage:          rm.errorMessage,
-		Retryable:             state == engine.StateFailed,
+		Retryable:             failureIsRetryable(state, rm.permanentFailure),
+		TargetHeld:            state == engine.StateFailed && rm.targetHeld,
 		Tables:                tableProgress,
 		ResumeState:           req.ResumeState,
 		ResumedFromCheckpoint: spiritProgress.Resume,
@@ -935,10 +1346,9 @@ func directStatementTableProgress(rm *runningSchemaChange) []engine.TableProgres
 // essentially done).
 //
 // Spirit's per-table RowsTotal is a statistics-based estimate, not a count, so
-// a finished copy can land above or below it. Once the copy is complete the
-// copied count is ground truth: the total is reconciled to it so the table
-// reports a consistent 100% instead of a full bar contradicted by its own rows
-// line (estimate high) or an over-100 ratio (estimate low).
+// a finished copy can land above or below it. A finished table reports 100%
+// and the total completedCopyTotal settles on, which surfaces read as the
+// table's size.
 func buildSpiritTableProgress(prog status.Progress, spiritState status.State, ddlByTable, tableNamespace map[string]string) []engine.TableProgress {
 	stateStr := spiritState.String()
 	var etaSeconds int64
@@ -956,7 +1366,7 @@ func buildSpiritTableProgress(prog status.Progress, spiritState status.State, dd
 			RowsTotal:  int64(st.RowsTotal),
 		}
 		if st.IsComplete {
-			tp.RowsTotal = tp.RowsCopied
+			tp.RowsTotal = completedCopyTotal(tp.RowsCopied, tp.RowsTotal)
 			tp.Progress = 100
 			// While the runner works through its post-copy phases the table's
 			// interesting state is that phase (applying accumulated changes,
@@ -972,20 +1382,16 @@ func buildSpiritTableProgress(prog status.Progress, spiritState status.State, dd
 			tp.Progress = min(int(float64(st.RowsCopied)/float64(st.RowsTotal)*100), 100)
 			tp.ETASeconds = etaSeconds
 		}
-		if tp.RowsTotal > 0 {
-			tp.ProgressDetail = fmt.Sprintf("%d/%d %d%% copyRows",
-				tp.RowsCopied, tp.RowsTotal, tp.Progress)
-		}
 		// Spirit reports a single runner-wide checksum estimate (rows verified so
-		// far / total to verify), populated only during the verify phase and zero
-		// otherwise. Every table copy is complete by the time the verify phase
+		// far / total to verify), populated only during the verification phase and zero
+		// otherwise. Every table copy is complete by the time the verification phase
 		// runs, so the estimate is stamped on all tables unconditionally.
 		tp.ChecksumRowsChecked = int64(prog.Checksum.RowsChecked)
 		tp.ChecksumRowsTotal = int64(prog.Checksum.RowsTotal)
 		// Spirit's throttle status is likewise runner-wide and already scoped to
-		// the paced phases (the row copy and the checksum verify; zero-valued
+		// the paced phases (the row copy and the checksum verification; zero-valued
 		// everywhere else). Stamp it on the tables participating in that paced
-		// work — a table still copying, or every table during the verify — so a
+		// work — a table still copying, or every table during the verification — so a
 		// completed table is never rendered as paused by another table's copy.
 		// The reason is stamped only with the flag, keeping the contract that
 		// an unthrottled table carries no reason.
@@ -998,12 +1404,37 @@ func buildSpiritTableProgress(prog status.Progress, spiritState status.State, dd
 	return tableProgress
 }
 
+// completedCopyTotal is the row total a finished copy reports. Spirit counts
+// the rows its copy inserted, so a copy finishes short of the table's size
+// whenever it skipped rows: the binlog applier wrote them first on a busy
+// table, or a new UNIQUE key dropped duplicates. Only a count above the
+// cardinality estimate proves the estimate low, so the total is raised to
+// the count and never lowered to it.
+func completedCopyTotal(rowsCopied, estimatedTotal int64) int64 {
+	return max(rowsCopied, estimatedTotal)
+}
+
 // tableInPacedPhase reports whether a table is doing work the runner's
 // throttler paces: its own row copy while incomplete, or the runner-wide
-// checksum verify (which runs only after every copy finished).
+// checksum verification (which runs only after every copy finished).
 func tableInPacedPhase(copyComplete bool, spiritState status.State) bool {
 	return !copyComplete || spiritState == status.Checksum
 }
+
+// stopAwaitsRunner reports whether the change is marked stopped while the
+// runner the stop interrupted has not returned, as after a stop whose wait
+// ended at its caller's context. The runner can still finish the change on its
+// way out, so stopped is not yet settled and Start refuses to resume it. A
+// progress poll reports such a change as running, the state an engine reports
+// for work still in motion, so no caller reads the stop as settled while the
+// runner can still change the target. The caller must hold e.mu.
+func stopAwaitsRunner(rm *runningSchemaChange) bool {
+	return rm.state == engine.StateStopped && rm.run.alive()
+}
+
+// stoppingMessage is the progress message for a change whose stop is still
+// waiting for the runner it interrupted.
+const stoppingMessage = "Stopping: waiting for the interrupted runner to return"
 
 // spiritPostCopyPhase reports whether the runner is in one of the active
 // phases between finishing the row copy and finishing the cutover: applying
@@ -1025,9 +1456,14 @@ func spiritPostCopyPhase(s status.State) bool {
 // progressState resolves the state reported for a progress poll. The tracked
 // state is authoritative for terminal outcomes: they are recorded before the
 // runner is closed, so a runner observed mid-teardown never changes the
-// recorded outcome. Spirit's status only refines a non-terminal state, e.g.
-// surfacing the sentinel wait for a deferred cutover.
+// recorded outcome. The one exception is a stop still waiting for the runner
+// it interrupted (stopAwaitsRunner), which reports running until that runner
+// returns. Spirit's status only refines a non-terminal state, e.g. surfacing
+// the sentinel wait for a deferred cutover. The caller must hold e.mu.
 func progressState(rm *runningSchemaChange, spiritState status.State) engine.State {
+	if stopAwaitsRunner(rm) {
+		return engine.StateRunning
+	}
 	state := rm.state
 	if !state.IsTerminal() && spiritState == status.WaitingOnSentinelTable && rm.deferCutover {
 		state = engine.StateWaitingForCutover
@@ -1035,23 +1471,374 @@ func progressState(rm *runningSchemaChange, spiritState status.State) engine.Sta
 	return state
 }
 
+// liveSchemaFilterOptions returns the loader options for a live-schema read.
+//
+// The loader drops an excluded table before reading its definition, so an
+// exclusion moved to this side of it costs one SHOW CREATE TABLE per table it
+// would have dropped — and turns a table that cannot be read into a failed
+// plan, where the loader would never have looked at it. The archive exclusion
+// therefore stays with the loader unless the config names a table the archive
+// convention also excludes, which is the only case where the two orderings
+// disagree about what the plan discloses.
+//
+// The test is on the entry's shape, not on whether it names a live table, so
+// one archive-shaped entry takes the exclusion off the whole read even when it
+// matches nothing — and the convention it matches is the one that partition
+// rotation produces, where the affected set can be large. A pattern entry
+// takes it off as well, since which names a pattern reaches is only known once
+// the catalog is read. The loader decides
+// before it has a name list to compare against, so shape is all this side can
+// test; an exclusion that kept the cheap path for every archive table the
+// config does not name would have to come from the loader, which already holds
+// the full list from SHOW TABLES before it reads a definition.
+//
+// The leading-underscore exclusion stays with the loader unconditionally, so a
+// table it excludes is disclosed under the naming convention, never as
+// withheld by an ignore_tables entry that also names it. The loader reports
+// every table either exclusion dropped, which is what the plan discloses.
+func liveSchemaFilterOptions(ignored engine.IgnoredTables) []table.FilterOption {
+	opts := []table.FilterOption{table.WithoutUnderscoreTables, table.WithStrippedAutoIncrement}
+	if !ignored.MayWithhold(table.IsArchiveTable) {
+		opts = append(opts, table.WithoutArchiveTables)
+	}
+	return opts
+}
+
+// liveTableNameResolver returns how a desired table's name is spelled for the
+// plan's lookups. On a target that compares table names case-insensitively
+// (lower_case_table_names nonzero), a desired table that matches a live one in
+// another case is the live table, and the diff names it the way it exists, so
+// the declaration is keyed by that spelling. A name with no live match, or any
+// name on a case-sensitive target, is kept as written.
+func liveTableNameResolver(current []table.TableSchema, lowerCaseTableNames int) func(string) string {
+	if lowerCaseTableNames == 0 {
+		return func(name string) string { return name }
+	}
+	byFolded := make(map[string]string, len(current))
+	for _, ts := range current {
+		byFolded[strings.ToLower(ts.Name)] = ts.Name
+	}
+	return func(name string) string {
+		if live, ok := byFolded[strings.ToLower(name)]; ok {
+			return live
+		}
+		return name
+	}
+}
+
+// liveSchema is what a plan reads from the target before diffing.
+type liveSchema struct {
+	// tables is the live schema the diff sees, with internal and archive
+	// tables and the withheld tables filtered out.
+	tables []table.TableSchema
+	// withheld is what ignore_tables actually withheld, sorted, for the plan
+	// to disclose: the diff never sees these tables, so without the
+	// disclosure a withheld table would be indistinguishable from an
+	// unchanged one.
+	withheld []string
+	// underscore and archive are the live tables the naming conventions kept
+	// out of the diff, sorted, for the plan to disclose the same way: a table
+	// starting with "_" and a table named <name>_archive_YYYY[_MM[_DD]]. An
+	// archive table ignore_tables also names is reported in withheld instead;
+	// a "_" table is always reported here, because the loader drops it before
+	// the config is matched.
+	underscore []string
+	archive    []string
+	// reclaimed is the drop_tables entries in tables only because the list
+	// named them: the naming conventions would otherwise have kept them out.
+	reclaimed []string
+	// unmatched is the drop_tables entries that name no live table, in the
+	// order the config lists them, for the plan to report: they drop nothing.
+	unmatched []string
+	// lowerCaseTableNames is the target's @@lower_case_table_names, which
+	// decides whether the diff compares table names case-insensitively.
+	lowerCaseTableNames int
+}
+
 // fetchCurrentSchema retrieves table schemas from the database, filtering out
 // internal tables (Spirit shadow/checkpoint tables and other _-prefixed tables)
 // and archive tables that are maintained outside declarative schema files.
-func (e *Engine) fetchCurrentSchema(ctx context.Context, dsn, _ string) ([]table.TableSchema, error) {
+//
+// ignored withholds the tables the repository's ignore_tables config names.
+// drops names tables the repository's drop_tables config asks to drop: one the
+// naming conventions would exclude is read back into the live schema, so the
+// diff proposes DROP TABLE for it like any other undeclared table.
+func (e *Engine) fetchCurrentSchema(ctx context.Context, dsn, database string, ignored engine.IgnoredTables, drops engine.DroppedTables) (*liveSchema, error) {
 	db, err := mysqlconn.Open(dsn)
 	if err != nil {
-		return nil, fmt.Errorf("open database: %w", err)
+		return nil, fmt.Errorf("open target database: %w", err)
 	}
 	defer utils.CloseAndLog(db)
 
+	// Open only parsed the DSN; this ping is the first dial, so it is where the
+	// target can refuse the session and the only error worth classifying.
 	if err := db.PingContext(ctx); err != nil {
-		return nil, fmt.Errorf("ping database: %w", err)
+		return nil, fmt.Errorf("ping target database: %w", targetauth.Wrap(err))
 	}
 
-	tables, err := table.LoadSchemaFromDB(ctx, db, table.WithoutUnderscoreTables, table.WithoutArchiveTables, table.WithStrippedAutoIncrement)
+	var lowerCaseTableNames int
+	if err := db.QueryRowContext(ctx, "SELECT @@lower_case_table_names").Scan(&lowerCaseTableNames); err != nil {
+		return nil, fmt.Errorf("read lower_case_table_names: %w", err)
+	}
+
+	tables, excluded, err := table.LoadSchemaAndExcludedTablesFromDB(ctx, db, liveSchemaFilterOptions(ignored)...)
 	if err != nil {
 		return nil, fmt.Errorf("load schema: %w", err)
+	}
+	var underscore, archive, reclaimed []string
+	for _, ex := range excluded {
+		if drops.Names(ex.Name) {
+			reclaimed = append(reclaimed, ex.Name)
+			continue
+		}
+		switch ex.Filter {
+		case table.WithoutUnderscoreTables:
+			underscore = append(underscore, ex.Name)
+		case table.WithoutArchiveTables:
+			archive = append(archive, ex.Name)
+		default:
+			return nil, fmt.Errorf("load schema: the loader excluded table %q under filter option %d, which the plan cannot disclose", ex.Name, ex.Filter)
+		}
+	}
+	for _, name := range reclaimed {
+		ts, err := loadTableSchema(ctx, db, name)
+		if err != nil {
+			return nil, fmt.Errorf("load schema of drop_tables entry %q: %w", name, err)
+		}
+		tables = append(tables, ts)
+	}
+	var unmatched []string
+	if !drops.Empty() {
+		// Every listed table that exists is in tables by now: the loader
+		// returned it, or it was read back in above.
+		liveNames := make([]string, 0, len(tables))
+		for _, ts := range tables {
+			liveNames = append(liveNames, ts.Name)
+		}
+		if unmatched = drops.Unmatched(liveNames); len(unmatched) > 0 {
+			e.logger.Info("drop_tables entries name no table on the target, so the plan drops nothing for them",
+				"database", database, "entries", unmatched)
+		}
+	}
+
+	// The archive-naming exclusion is applied here when the loader was not
+	// asked for it, so that the config's own entries are matched against the
+	// target's catalog first. An entry naming a table the archive convention
+	// also excludes is then disclosed as withheld, the same as on every other
+	// engine, instead of counting as an entry that withheld nothing because
+	// another exclusion reached it first. When the loader did apply it
+	// this pass finds nothing, since it is the same predicate.
+	kept := make([]table.TableSchema, 0, len(tables))
+	var withheld []string
+	for _, ts := range tables {
+		if ignored.Withholds(ts.Name) {
+			withheld = append(withheld, ts.Name)
+			continue
+		}
+		if table.IsArchiveTable(ts.Name) {
+			if !drops.Names(ts.Name) {
+				archive = append(archive, ts.Name)
+				continue
+			}
+			if !slices.Contains(reclaimed, ts.Name) {
+				reclaimed = append(reclaimed, ts.Name)
+			}
+		}
+		kept = append(kept, ts)
+	}
+	if len(reclaimed) > 0 {
+		e.logger.Info("drop_tables entries read into the live schema so the plan drops them",
+			"database", database, "tables", reclaimed)
+	}
+	slices.Sort(withheld)
+	slices.Sort(underscore)
+	slices.Sort(archive)
+	if len(withheld) > 0 {
+		// The plan discloses this too; the log is where an operator tracing
+		// "why does the plan not mention table X" finds the answer without a
+		// plan comment in front of them.
+		e.logger.Info("live tables withheld from the plan by ignore_tables",
+			"database", database, "tables", withheld)
+	}
+	return &liveSchema{
+		tables:              kept,
+		withheld:            withheld,
+		underscore:          underscore,
+		archive:             archive,
+		reclaimed:           reclaimed,
+		unmatched:           unmatched,
+		lowerCaseTableNames: lowerCaseTableNames,
+	}, nil
+}
+
+// tableSizeEstimate is one table's approximate plan-time size read from
+// information_schema statistics: row count and on-disk footprint (data plus
+// indexes). Either is nil when statistics did not report it, and the other is
+// still kept. Display only; statistics are estimates.
+type tableSizeEstimate struct {
+	rows  *int64
+	bytes *int64
+}
+
+// copyInt64 returns a pointer to a copy of *v, or nil for nil, so plan changes
+// for the same table never share one estimate.
+func copyInt64(v *int64) *int64 {
+	if v == nil {
+		return nil
+	}
+	c := *v
+	return &c
+}
+
+// plannedTableNames returns the distinct tables a plan touches, in first-seen
+// order, as parameters for the size probe.
+func (e *Engine) plannedTableNames(database string, changes []spiritlint.PlannedChange) []string {
+	seen := make(map[string]bool, len(changes))
+	names := make([]string, 0, len(changes))
+	for _, pc := range changes {
+		if pc.TableName == "" {
+			e.logger.Warn("planned statement names no table; the plan will omit its size estimate",
+				"database", database, "statement", pc.Statement)
+			continue
+		}
+		if seen[pc.TableName] {
+			// A plan can carry several statements for one table (a
+			// partition-type change needs its own REMOVE PARTITIONING
+			// statement); the table is probed once.
+			continue
+		}
+		seen[pc.TableName] = true
+		names = append(names, pc.TableName)
+	}
+	return names
+}
+
+// sizeProbeConn returns conn as the size probe uses it: unchanged outside
+// tests, and wrapped so the sizeProbeSQL seam rewrites each statement inside
+// them.
+func (e *Engine) sizeProbeConn(conn *sql.Conn) mysqlsize.Conn {
+	if e.sizeProbeSQL == nil {
+		return conn
+	}
+	return rewritingConn{conn: conn, rewrite: e.sizeProbeSQL}
+}
+
+// rewritingConn sends each statement through rewrite before it reaches conn.
+type rewritingConn struct {
+	conn    *sql.Conn
+	rewrite func(ctx context.Context, stmt string) string
+}
+
+func (c rewritingConn) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	return c.conn.ExecContext(ctx, c.rewrite(ctx, query), args...)
+}
+
+func (c rewritingConn) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	return c.conn.QueryContext(ctx, c.rewrite(ctx, query), args...)
+}
+
+// fetchTableSizeEstimates reads the approximate row count and on-disk
+// footprint of the named base tables from information_schema, through the
+// plan's own lazily opened connection to the target. The read is scoped to the
+// planned tables so the cost does not scale with the size of the schema, and
+// it disables statistics caching as the direct execution size gate does, so a
+// plan never displays a size older than the one its own gate reads. Estimates
+// are display-only plan context: the caller treats a failure as "no sizes"
+// rather than failing the plan.
+func (e *Engine) fetchTableSizeEstimates(ctx context.Context, target *lazyTargetDB, database string, tables []string) (map[string]tableSizeEstimate, error) {
+	if len(tables) == 0 {
+		return nil, nil
+	}
+	if e.sizeProbeFault != nil {
+		if err := e.sizeProbeFault(ctx); err != nil {
+			return nil, fmt.Errorf("size probe fault: %w", err)
+		}
+	}
+
+	db, err := target.get(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("connect for size estimates: %w", err)
+	}
+	// A dedicated connection, so the session setting below applies to the
+	// query that follows it. The setting outlives this function on the pooled
+	// connection, which is safe because the pool is the plan's own: it is
+	// closed with the plan, and its other readers also want fresh statistics.
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("acquire connection for size estimates: %w", err)
+	}
+	defer utils.CloseAndLog(conn)
+	probe := make([]mysqlsize.Table, len(tables))
+	for i, name := range tables {
+		probe[i] = mysqlsize.Table{Schema: database, Name: name}
+	}
+	read, err := mysqlsize.Read(ctx, e.sizeProbeConn(conn), e.logger, probe)
+	if err != nil {
+		return nil, fmt.Errorf("read size estimates for database %s: %w", database, err)
+	}
+	estimates := make(map[string]tableSizeEstimate, len(read))
+	for t, est := range read {
+		estimates[t.Name] = tableSizeEstimate{rows: est.Rows, bytes: est.Bytes}
+	}
+	return estimates, nil
+}
+
+// logMissingSizeEstimates reports the existing tables a successful probe
+// returned no estimate for: their statistics were unreadable, which the plan
+// renders as an unavailable size.
+func (e *Engine) logMissingSizeEstimates(database string, tables []string, estimates map[string]tableSizeEstimate) {
+	var missing []string
+	for _, name := range tables {
+		if _, ok := estimates[name]; !ok {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) > 0 {
+		e.logger.Warn("existing tables have no size estimate; the plan will omit their sizes",
+			"database", database, "tables", missing)
+	}
+}
+
+// partitionByExistence splits the planned tables into those present in the
+// current schema, whose sizes can be read, and those the plan creates.
+func partitionByExistence(tables []string, currentByTable map[string]string) (existing, created []string) {
+	for _, name := range tables {
+		if _, ok := currentByTable[name]; ok {
+			existing = append(existing, name)
+		} else {
+			created = append(created, name)
+		}
+	}
+	return existing, created
+}
+
+// desiredTable is one CREATE TABLE a schema file declares.
+type desiredTable struct {
+	sql   string
+	table string
+}
+
+// parseDesiredTables reads the CREATE TABLE statements of one schema file.
+// It reads only the file's text, so whatever it rejects is fixed by editing
+// the file, and it reports each rejection as a plan refusal: a statement that
+// does not parse, one that is not a CREATE TABLE, or one that names a column
+// it does not declare.
+func parseDesiredTables(namespace, filename, content string) ([]desiredTable, error) {
+	stmts, err := ddl.SplitStatements(content)
+	if err != nil {
+		return nil, &engine.PlanRefusedError{Err: fmt.Errorf("split statements in %s/%s: %w", namespace, filename, err)}
+	}
+	tables := make([]desiredTable, 0, len(stmts))
+	for _, stmt := range stmts {
+		ct, err := statement.ParseCreateTable(stmt)
+		if err != nil {
+			return nil, &engine.PlanRefusedError{Err: fmt.Errorf("parse desired schema in %s/%s: %w", namespace, filename, err)}
+		}
+		// Validate semantic correctness (e.g., index columns exist)
+		if err := ddl.ValidateCreateTable(ct); err != nil {
+			return nil, &engine.PlanRefusedError{Err: fmt.Errorf("SQL usage error in %s/%s: %w", namespace, filename, err)}
+		}
+		tables = append(tables, desiredTable{sql: stmt, table: ct.TableName})
 	}
 	return tables, nil
 }

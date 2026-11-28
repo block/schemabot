@@ -33,10 +33,9 @@ import (
 // deployment is not one, so an outcome aimed at the wrong commit is published
 // nowhere at all.
 //
-// The PR head is read once and answers both the commit to publish on and the
-// fold's own currency check, so the PR is fetched exactly once. The PR here is
-// closed so no re-plan follows the publish, isolating the commit the terminal
-// refresh chooses on its own.
+// The initial head answers both the publish target and the fold's currency
+// check. A final uncached read verifies that target just before publication.
+// The PR is closed so no re-plan follows the terminal refresh.
 func TestRefreshChecksForTerminalApplyPublishesOnPRHead(t *testing.T) {
 	ctx := t.Context()
 
@@ -72,7 +71,7 @@ func TestRefreshChecksForTerminalApplyPublishesOnPRHead(t *testing.T) {
 		prFetches.Add(1)
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
 			Head:  &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new(headSHA)},
-			Base:  &gh.PullRequestBranch{Ref: new("main"), SHA: new("base456")},
+			Base:  &gh.PullRequestBranch{Ref: new("main"), SHA: new("base456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
 			User:  &gh.User{Login: new("testuser")},
 			State: new("closed"),
 		})
@@ -97,7 +96,7 @@ func TestRefreshChecksForTerminalApplyPublishesOnPRHead(t *testing.T) {
 	ghc.BaseURL, err = url.Parse(server.URL + "/")
 	require.NoError(t, err)
 	factory := &fakeClientFactory{client: ghclient.NewInstallationClient(ghc, logger)}
-	h := NewHandler(svc, factory, nil, logger)
+	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 
 	apply := &storage.Apply{
 		ApplyIdentifier: "apply-terminal-head-publish",
@@ -138,9 +137,9 @@ func TestRefreshChecksForTerminalApplyPublishesOnPRHead(t *testing.T) {
 		assert.Equal(t, headSHA, got.HeadSHA,
 			"the aggregate must be published on the commit the PR is gated on, not the apply's")
 	default:
-		t.Fatal("terminal refresh published no aggregate Check Run")
+		require.FailNow(t, "terminal refresh published no aggregate Check Run")
 	}
 
-	assert.Equal(t, int64(1), prFetches.Load(),
-		"one read of the head answers both the publish target and the fold's currency check")
+	assert.Equal(t, int64(2), prFetches.Load(),
+		"the fold reuses the publish target, then re-verifies the head just before publication")
 }

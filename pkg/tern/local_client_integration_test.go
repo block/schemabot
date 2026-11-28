@@ -9,9 +9,12 @@ import (
 	"log"
 	"log/slog"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/block/schemabot/pkg/inventory"
 
 	drivermysql "github.com/block/mysql"
 	"github.com/block/spirit/pkg/table"
@@ -186,11 +189,11 @@ func setupStorageSchema(t *testing.T, dsn string) {
 
 // createStorage creates a storage instance from DSN for testing.
 // Requires setupStorageSchema to have been called first.
-func createStorage(t *testing.T, dsn string) storage.Storage {
+func createStorage(t *testing.T, dsn string, opts ...storage.Option) storage.Storage {
 	t.Helper()
 	db, err := sql.Open("block-mysql", dsn)
 	require.NoError(t, err, "failed to open database for storage")
-	return mysqlstore.New(db)
+	return mysqlstore.New(db, opts...)
 }
 
 // buildSchemaWithAllTables builds schema files including ALL existing tables in the database.
@@ -206,6 +209,7 @@ func buildSchemaWithAllTables(t *testing.T, dsn string, testTableSchemas map[str
 	db, err := sql.Open("block-mysql", dsn)
 	require.NoError(t, err, "failed to open database for schema building")
 	defer utils.CloseAndLog(db)
+	require.NoError(t, db.PingContext(t.Context()), "failed to reach database for schema building")
 
 	tables, err := table.LoadSchemaFromDB(t.Context(), db)
 	require.NoError(t, err, "failed to load schema from database")
@@ -478,8 +482,9 @@ func (e *stagedGroupedResumeEngine) Progress(_ context.Context, req *engine.Prog
 	return &engine.ProgressResult{State: engine.StateCompleted}, nil
 }
 
-func (e *stagedGroupedResumeEngine) Drain() {
+func (e *stagedGroupedResumeEngine) DrainContext(context.Context) error {
 	e.drainCount++
+	return nil
 }
 
 func (e *stagedGroupedResumeEngine) DeferredCutoverSignalExists(ctx context.Context, req *engine.DeferredCutoverSignalRequest) (bool, error) {
@@ -562,8 +567,18 @@ func TestLocalClient_Health(t *testing.T) {
 	assert.NoError(t, client.Health(ctx), "Health() returned error")
 }
 
+// autoIncrementCounter matches the table-level AUTO_INCREMENT=N option together
+// with the blank separating it from the option before it, which is what
+// stripping removes.
+var autoIncrementCounter = regexp.MustCompile(`[ \t]*AUTO_INCREMENT=\d+`)
+
 // Pulling a live MySQL schema returns deterministic declarative files from the
 // data-plane database without preserving volatile AUTO_INCREMENT counters.
+//
+// The fixture is written to on purpose. MySQL only reports AUTO_INCREMENT=N on
+// a table whose sequence has moved, so a table that is created and never
+// inserted into emits no counter at all — and an assertion that the pulled file
+// carries none would then hold whether or not stripping ran.
 func TestLocalClient_PullSchemaLoadsLiveMySQLSchema(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test in short mode")
@@ -588,8 +603,19 @@ func TestLocalClient_PullSchemaLoadsLiveMySQLSchema(t *testing.T) {
 	})
 	_, err = db.ExecContext(t.Context(), "CREATE TABLE `pull_schema_users` (`id` bigint unsigned NOT NULL AUTO_INCREMENT, `email` varchar(255) NOT NULL COMMENT 'login email', `created_at` timestamp NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (`id`), UNIQUE KEY `idx_email` (`email`)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='users table'")
 	require.NoError(t, err, "create pull schema table")
+	_, err = db.ExecContext(t.Context(), "INSERT INTO `pull_schema_users` (`email`) VALUES ('pull@example.com')")
+	require.NoError(t, err, "advance the auto-increment sequence")
 	_, err = db.ExecContext(t.Context(), "CREATE TABLE `pull_schema_users_archive_2026_06_12` (`id` bigint unsigned NOT NULL, PRIMARY KEY (`id`)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci")
 	require.NoError(t, err, "create archive table")
+
+	// What the pulled file is measured against. Read after the insert, so the
+	// counter is in it; the test fails on this line rather than going quiet if
+	// a future server stops reporting one.
+	var liveTable, liveDDL string
+	require.NoError(t,
+		db.QueryRowContext(t.Context(), "SHOW CREATE TABLE `pull_schema_users`").Scan(&liveTable, &liveDDL),
+		"show create table")
+	require.Contains(t, liveDDL, "AUTO_INCREMENT=", "the fixture must carry a counter for stripping to be exercised")
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	client, err := NewLocalClient(LocalConfig{
@@ -618,6 +644,14 @@ func TestLocalClient_PullSchemaLoadsLiveMySQLSchema(t *testing.T) {
 	assert.Contains(t, ddl, "`email` varchar(255) NOT NULL")
 	assert.NotContains(t, ddl, "AUTO_INCREMENT=")
 	assert.True(t, strings.HasSuffix(ddl, "\n"), "pulled schema file should end with a newline")
+	// The counter is all that may differ. A pulled file is a repo artifact, so
+	// re-rendering the statement — reflowing it onto one line, recasing the
+	// keywords — rewrites every schema file on the next pull even where the
+	// table did not change. The column-level AUTO_INCREMENT attribute carries no
+	// `=`, so only the table option is removed here.
+	wantDDL := autoIncrementCounter.ReplaceAllString(liveDDL, "")
+	assert.Equal(t, wantDDL, strings.TrimRight(ddl, "\n"), "pulled file should be the live DDL minus its counter, byte for byte")
+	assert.Contains(t, wantDDL, "AUTO_INCREMENT,", "the column attribute survives: without it the ids stop generating")
 	assert.NotContains(t, pulledNamespace.Tables, "pull_schema_users_archive_2026_06_12")
 	require.NotNil(t, pulledNamespace.NamespaceCatalog)
 	assert.Equal(t, "testdb", pulledNamespace.NamespaceCatalog.Name)
@@ -659,8 +693,8 @@ func TestLocalClient_PullSchemaLoadsLiveMySQLSchema(t *testing.T) {
 	assert.True(t, tableCatalog.Columns[0].AutoIncrement, "id column is AUTO_INCREMENT")
 	assert.False(t, tableCatalog.Columns[1].AutoIncrement, "email column is not AUTO_INCREMENT")
 	assert.False(t, tableCatalog.Columns[0].Generated, "id column is not generated")
-	// Size is an engine estimate; a freshly created InnoDB table always reports
-	// a non-zero data_length, so the field is wired even with no rows.
+	// Size is an engine estimate, not a row count, so this only shows the field
+	// is wired through.
 	assert.Positive(t, tableCatalog.DataSizeBytes, "table should report a non-zero size estimate at detailed")
 	assert.Empty(t, tableCatalog.ForeignKeys, "users table has no foreign keys")
 
@@ -891,7 +925,7 @@ func TestLocalClient_PullSchemaOverridesReadPhysicalSchema(t *testing.T) {
 		Database:        "logicaldb",
 		Type:            storage.DatabaseTypeMySQL,
 		TargetDSN:       dsnWithoutDatabase(t, dsn),
-		SchemaOverrides: map[string]string{canonical: physical},
+		SchemaOverrides: resolveIntegrationOverride(t, dsnWithoutDatabase(t, dsn), canonical, physical),
 	}, nil, logger)
 	require.NoError(t, err, "create client")
 	defer utils.CloseAndLog(client)
@@ -1006,7 +1040,7 @@ func TestLocalClient_ApplySchemaOverridesTargetPhysicalSchema(t *testing.T) {
 		Database:        "logicaldb",
 		Type:            storage.DatabaseTypeMySQL,
 		TargetDSN:       dsnWithoutDatabase(t, dsn),
-		SchemaOverrides: map[string]string{canonical: physical},
+		SchemaOverrides: resolveIntegrationOverride(t, dsnWithoutDatabase(t, dsn), canonical, physical),
 	}, stor, logger)
 	require.NoError(t, err, "create client")
 	defer utils.CloseAndLog(client)
@@ -1099,6 +1133,89 @@ func TestLocalClient_Plan(t *testing.T) {
 	assert.Equal(t, "testdb", resp.Changes[0].Namespace)
 	require.NotEmpty(t, resp.Changes[0].TableChanges)
 	assert.Equal(t, "testdb", resp.Changes[0].TableChanges[0].Namespace)
+}
+
+// A namespace-free MySQL target holds two namespaces, each its own database,
+// and both hold a table named `invoices_old`. The pull request deletes
+// billing's `invoices_old.sql` and keeps app's. Each namespace is diffed
+// against its own database, so the plan drops `invoices_old` in billing
+// only, as an unsafe change that needs the drop approval, and app's
+// same-named table is left alone.
+func TestLocalClient_PlanAttributesDropToNamespaceThatHoldsTable(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	container, dsn := setupMySQLContainer(t)
+	_ = container              // container is managed by TestMain
+	setupStorageSchema(t, dsn) // need storage tables
+
+	ctx := t.Context()
+	db, err := sql.Open("block-mysql", dsn)
+	require.NoError(t, err, "open database")
+	defer utils.CloseAndLog(db)
+
+	const (
+		appNS     = "nsdrop_app"
+		billingNS = "nsdrop_billing"
+		invoices  = "CREATE TABLE `invoices_old` (`id` bigint unsigned NOT NULL AUTO_INCREMENT, PRIMARY KEY (`id`)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci"
+	)
+	for _, stmt := range []string{
+		"CREATE DATABASE IF NOT EXISTS `" + appNS + "`",
+		"CREATE DATABASE IF NOT EXISTS `" + billingNS + "`",
+		"CREATE TABLE IF NOT EXISTS `" + appNS + "`.`invoices_old` (`id` bigint unsigned NOT NULL AUTO_INCREMENT, PRIMARY KEY (`id`)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
+		"CREATE TABLE IF NOT EXISTS `" + billingNS + "`.`invoices_old` (`id` bigint unsigned NOT NULL AUTO_INCREMENT, PRIMARY KEY (`id`)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
+		"CREATE TABLE IF NOT EXISTS `" + billingNS + "`.`invoices` (`id` bigint unsigned NOT NULL AUTO_INCREMENT, PRIMARY KEY (`id`)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
+	} {
+		_, err = db.ExecContext(ctx, stmt)
+		require.NoError(t, err, "prepare namespace databases")
+	}
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 30*time.Second)
+		defer cancel()
+		cleanupDB, cleanupErr := sql.Open("block-mysql", dsn)
+		require.NoError(t, cleanupErr, "open database for namespace cleanup")
+		defer utils.CloseAndLog(cleanupDB)
+		for _, ns := range []string{appNS, billingNS} {
+			_, cleanupErr = cleanupDB.ExecContext(cleanupCtx, "DROP DATABASE IF EXISTS `"+ns+"`")
+			assert.NoError(t, cleanupErr, "drop namespace database %s", ns)
+		}
+	})
+
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	stor := createStorage(t, dsn)
+	client, err := NewLocalClient(LocalConfig{
+		Database:  "logicaldb",
+		Type:      storage.DatabaseTypeMySQL,
+		TargetDSN: dsnWithoutDatabase(t, dsn),
+	}, stor, logger)
+	require.NoError(t, err, "create client")
+	defer utils.CloseAndLog(client)
+
+	resp, err := client.Plan(ctx, &ternv1.PlanRequest{
+		Type:     storage.DatabaseTypeMySQL,
+		Database: "logicaldb",
+		SchemaFiles: map[string]*ternv1.SchemaFiles{
+			appNS: {Files: map[string]string{"invoices_old.sql": invoices}},
+			billingNS: {Files: map[string]string{
+				"invoices.sql": "CREATE TABLE `invoices` (`id` bigint unsigned NOT NULL AUTO_INCREMENT, PRIMARY KEY (`id`)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
+			}},
+		},
+	})
+	require.NoError(t, err, "Plan()")
+
+	require.Len(t, resp.Changes, 1, "only billing has a change")
+	sc := resp.Changes[0]
+	assert.Equal(t, billingNS, sc.Namespace)
+	require.Len(t, sc.TableChanges, 1)
+	drop := sc.TableChanges[0]
+	assert.Equal(t, "invoices_old", drop.TableName)
+	assert.Equal(t, billingNS, drop.Namespace)
+	assert.Equal(t, ternv1.ChangeType_CHANGE_TYPE_DROP, drop.ChangeType)
+	assert.Contains(t, drop.Ddl, "DROP TABLE")
+	assert.True(t, drop.IsUnsafe, "a drop needs the explicit drop approval")
+	assert.True(t, sc.OriginalFilesCaptured)
+	assert.Contains(t, sc.OriginalFiles["invoices_old.sql"], "CREATE TABLE `invoices_old`")
 }
 
 func TestLocalClient_Plan_UsesConfigDatabase(t *testing.T) {
@@ -2946,6 +3063,444 @@ func TestLocalClient_ResumeApplyGroupedStartRequestFailsWhenEngineRejects(t *tes
 	assert.True(t, hasLogMessageContaining(logs, "Apply failed: engine apply failed: engine refused grouped resume"))
 }
 
+// This scenario covers an operator-owned start of a stopped apply whose task
+// row carries a blocked verdict from the admitting deployment. The resumed
+// drive must refuse the row before any engine hand-off, and because a failed
+// apply is never re-claimed, that same drive must settle everything the claim
+// left open: the durable start request fails with the refusal reason and the
+// terminal observer fires so the summary lands on the PR.
+func TestLocalClient_ResumeApplyStartRequestFailsWhenTaskRowIsBlocked(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	_, dsn := setupMySQLContainer(t)
+	setupStorageSchema(t, dsn)
+	cleanupTasks(t, dsn)
+	cleanupTestTables(t, dsn)
+
+	ctx := t.Context()
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	stor := createStorage(t, dsn)
+	defer utils.CloseAndLog(stor)
+
+	client, err := NewLocalClient(LocalConfig{
+		Database:  "testdb",
+		Type:      storage.DatabaseTypeMySQL,
+		TargetDSN: dsn,
+	}, stor, logger)
+	require.NoError(t, err)
+	defer utils.CloseAndLog(client)
+
+	reason := "requires privileges unavailable to the engine"
+	_, apply, task := seedSingleTaskApply(t, stor, "blocked-row-start-fails", state.Apply.Stopped, state.Task.Stopped, engine.ExecutionModeBlocked, reason)
+	applyID := apply.ID
+	ddl := task.DDL
+
+	_, alreadyPending, err := stor.ControlRequests().RequestPending(ctx, &storage.ApplyControlRequest{
+		ApplyID:     applyID,
+		Operation:   storage.ControlOperationStart,
+		Status:      storage.ControlRequestPending,
+		RequestedBy: "integration-test",
+	})
+	require.NoError(t, err)
+	assert.False(t, alreadyPending)
+
+	// The re-plan still lists the table, so the task stays active and the
+	// stored verdict — not the engine — is what refuses it.
+	resumeEngine := &stagedGroupedResumeEngine{
+		planResults: []*engine.PlanResult{{
+			Changes: []engine.SchemaChange{{
+				Namespace: "testdb",
+				TableChanges: []engine.TableChange{{
+					Table: "users",
+					DDL:   ddl,
+				}},
+			}},
+		}},
+	}
+	client.spiritEngine = resumeEngine
+	observer := &recordingTerminalObserver{}
+	client.SetObserver(applyID, observer)
+
+	claimed, err := stor.Applies().ClaimApplyByID(ctx, applyID, "test-owner")
+	require.NoError(t, err)
+	require.NotNil(t, claimed)
+	require.Equal(t, state.Apply.Stopped, claimed.State)
+
+	require.NoError(t, client.ResumeApply(ctx, claimed))
+	assert.Equal(t, 0, resumeEngine.applyCount, "a blocked row must never reach the engine")
+
+	storedApply, err := stor.Applies().Get(ctx, applyID)
+	require.NoError(t, err)
+	require.NotNil(t, storedApply)
+	assert.Equal(t, state.Apply.Failed, storedApply.State)
+	assert.Contains(t, storedApply.ErrorMessage, reason)
+	assert.NotNil(t, storedApply.CompletedAt)
+
+	storedTask, err := stor.Tasks().Get(ctx, task.TaskIdentifier)
+	require.NoError(t, err)
+	require.NotNil(t, storedTask)
+	assert.Equal(t, state.Task.Failed, storedTask.State)
+	assert.Equal(t, engine.ExecutionModeBlocked, storedTask.ExecutionMode)
+	assert.Equal(t, reason, storedTask.ModeReason)
+
+	pendingStart, err := stor.ControlRequests().GetPending(ctx, applyID, storage.ControlOperationStart)
+	require.NoError(t, err)
+	assert.Nil(t, pendingStart, "the start that admitted this claim must not stay pending against a terminal apply")
+	startReq, err := stor.ControlRequests().GetByOperation(ctx, applyID, storage.ControlOperationStart)
+	require.NoError(t, err)
+	require.NotNil(t, startReq)
+	assert.Equal(t, storage.ControlRequestFailed, startReq.Status)
+	assert.Contains(t, startReq.ErrorMessage, reason)
+
+	assert.Equal(t, 1, observer.terminalCount(), "the drive that fails the apply posts its terminal summary")
+}
+
+// This scenario covers an operator who stops an apply after one of its tables
+// failed permanently and then starts it. The failure decided the schema change
+// before the stop, so the start must not re-plan the failed table and run its
+// statement again: the claim is admitted, the resumed drive refuses the start
+// before any plan load or engine hand-off, the stopped table settles failed
+// with the refusal, and the drive settles everything the claim left open — the
+// apply records the refusal naming the failed table, the durable start request
+// fails with the same reason, and the terminal observer fires once.
+func TestLocalClient_ResumeApplyStartRefusedOverAFailedTask(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	_, dsn := setupMySQLContainer(t)
+	setupStorageSchema(t, dsn)
+	cleanupTasks(t, dsn)
+	cleanupTestTables(t, dsn)
+
+	ctx := t.Context()
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	stor := createStorage(t, dsn)
+	defer utils.CloseAndLog(stor)
+
+	client, err := NewLocalClient(LocalConfig{
+		Database:  "testdb",
+		Type:      storage.DatabaseTypeMySQL,
+		TargetDSN: dsn,
+	}, stor, logger)
+	require.NoError(t, err)
+	defer utils.CloseAndLog(client)
+
+	failure := "Existing rows hold duplicate values for a unique key. Resolve the duplicates before applying a change that adds or narrows that key."
+	plan, apply, stoppedTask := seedSingleTaskApply(t, stor, "start-refused-failed-task", state.Apply.Stopped, state.Task.Stopped, "", "")
+	applyID := apply.ID
+	now := time.Now()
+	failedTask := &storage.Task{
+		TaskIdentifier: fmt.Sprintf("task-start-refused-failed-task-orders-%d", now.UnixNano()),
+		ApplyID:        applyID,
+		PlanID:         plan.ID,
+		Database:       "testdb",
+		DatabaseType:   storage.DatabaseTypeMySQL,
+		Engine:         storage.EngineSpirit,
+		State:          state.Task.Failed,
+		ErrorMessage:   failure,
+		TableName:      "orders",
+		Namespace:      "testdb",
+		DDL:            "ALTER TABLE `orders` ADD UNIQUE KEY `uk_ref` (`ref`)",
+		DDLAction:      "alter",
+		Environment:    localClientTestEnvironment,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+		CompletedAt:    &now,
+	}
+	failedTask.ID, err = stor.Tasks().Create(ctx, failedTask)
+	require.NoError(t, err)
+
+	_, alreadyPending, err := stor.ControlRequests().RequestPending(ctx, &storage.ApplyControlRequest{
+		ApplyID:     applyID,
+		Operation:   storage.ControlOperationStart,
+		Status:      storage.ControlRequestPending,
+		RequestedBy: "integration-test",
+	})
+	require.NoError(t, err)
+	assert.False(t, alreadyPending)
+
+	resumeEngine := &stagedGroupedResumeEngine{}
+	client.spiritEngine = resumeEngine
+	observer := &recordingTerminalObserver{}
+	client.SetObserver(applyID, observer)
+
+	claimed, err := stor.Applies().ClaimApplyByID(ctx, applyID, "test-owner")
+	require.NoError(t, err)
+	require.NotNil(t, claimed)
+	require.Equal(t, state.Apply.Stopped, claimed.State)
+
+	require.NoError(t, client.ResumeApply(ctx, claimed))
+	assert.Equal(t, 0, resumeEngine.applyCount, "the refusal must come before any engine hand-off")
+	assert.Equal(t, 0, resumeEngine.planCalls, "the refusal must come before the re-plan")
+
+	want := "start refused: table orders failed before the apply was stopped (" + failure + "); plan the schema change again and apply the new plan"
+	storedApply, err := stor.Applies().Get(ctx, applyID)
+	require.NoError(t, err)
+	require.NotNil(t, storedApply)
+	assert.Equal(t, state.Apply.Failed, storedApply.State)
+	assert.Equal(t, want, storedApply.ErrorMessage)
+	assert.NotNil(t, storedApply.CompletedAt)
+
+	storedStopped, err := stor.Tasks().Get(ctx, stoppedTask.TaskIdentifier)
+	require.NoError(t, err)
+	require.NotNil(t, storedStopped)
+	assert.Equal(t, state.Task.Failed, storedStopped.State, "the stopped table settles with the apply rather than staying resumable")
+	assert.Equal(t, want, storedStopped.ErrorMessage)
+
+	storedFailed, err := stor.Tasks().Get(ctx, failedTask.TaskIdentifier)
+	require.NoError(t, err)
+	require.NotNil(t, storedFailed)
+	assert.Equal(t, state.Task.Failed, storedFailed.State)
+	assert.Equal(t, failure, storedFailed.ErrorMessage, "the failed table keeps its own reason")
+
+	pendingStart, err := stor.ControlRequests().GetPending(ctx, applyID, storage.ControlOperationStart)
+	require.NoError(t, err)
+	assert.Nil(t, pendingStart, "the start that admitted this claim must not stay pending against a terminal apply")
+	startReq, err := stor.ControlRequests().GetByOperation(ctx, applyID, storage.ControlOperationStart)
+	require.NoError(t, err)
+	require.NotNil(t, startReq)
+	assert.Equal(t, storage.ControlRequestFailed, startReq.Status)
+	assert.Equal(t, want, startReq.ErrorMessage)
+
+	assert.Equal(t, 1, observer.terminalCount(), "the drive that refuses the start posts its terminal summary")
+}
+
+// seedSingleTaskApply persists a plan, an apply in applyState, and one task
+// for `users` in taskState carrying the given execution verdict, and returns
+// the three with their row IDs set.
+func seedSingleTaskApply(t *testing.T, stor storage.Storage, scenario, applyState, taskState, executionMode, modeReason string) (*storage.Plan, *storage.Apply, *storage.Task) {
+	t.Helper()
+	ctx := t.Context()
+	ddl := "ALTER TABLE `users` ADD COLUMN phone varchar(32)"
+	now := time.Now()
+	plan := &storage.Plan{
+		PlanIdentifier: fmt.Sprintf("plan-%s-%d", scenario, now.UnixNano()),
+		Database:       "testdb",
+		DatabaseType:   storage.DatabaseTypeMySQL,
+		Deployment:     "testdb",
+		Environment:    localClientTestEnvironment,
+		CreatedAt:      now,
+		Namespaces: map[string]*storage.NamespacePlanData{
+			"testdb": {
+				Tables: []storage.TableChange{
+					{Namespace: "testdb", Table: "users", DDL: ddl, Operation: "alter"},
+				},
+			},
+		},
+	}
+	planID, err := stor.Plans().Create(ctx, plan)
+	require.NoError(t, err)
+	plan.ID = planID
+
+	apply := &storage.Apply{
+		ApplyIdentifier: fmt.Sprintf("apply-%s-%d", scenario, now.UnixNano()),
+		PlanID:          planID,
+		Database:        "testdb",
+		DatabaseType:    storage.DatabaseTypeMySQL,
+		Deployment:      "testdb",
+		Engine:          storage.EngineSpirit,
+		State:           applyState,
+		Environment:     localClientTestEnvironment,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+	applyID, err := stor.Applies().Create(ctx, apply)
+	require.NoError(t, err)
+	apply.ID = applyID
+
+	task := &storage.Task{
+		TaskIdentifier: fmt.Sprintf("task-%s-users-%d", scenario, now.UnixNano()),
+		ApplyID:        applyID,
+		PlanID:         planID,
+		Database:       "testdb",
+		DatabaseType:   storage.DatabaseTypeMySQL,
+		Engine:         storage.EngineSpirit,
+		State:          taskState,
+		TableName:      "users",
+		Namespace:      "testdb",
+		DDL:            ddl,
+		DDLAction:      "alter",
+		ExecutionMode:  executionMode,
+		ModeReason:     modeReason,
+		Environment:    localClientTestEnvironment,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
+	taskID, err := stor.Tasks().Create(ctx, task)
+	require.NoError(t, err)
+	task.ID = taskID
+	return plan, apply, task
+}
+
+// This scenario covers a stopped apply whose task row was admitted clean, on a
+// target whose own re-plan now refuses the statement: the table grew past the
+// direct-execution bound, or a grant was revoked, after the row was created.
+// The resumed drive must judge the target's current verdict, not the one
+// frozen on the row: it tightens the row to the re-plan's refusal and fails
+// the apply before any engine hand-off, and the persisted row records why.
+func TestLocalClient_ResumeApplyRefusesTableTheRePlanNowBlocks(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	_, dsn := setupMySQLContainer(t)
+	setupStorageSchema(t, dsn)
+	cleanupTasks(t, dsn)
+	cleanupTestTables(t, dsn)
+
+	ctx := t.Context()
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	stor := createStorage(t, dsn)
+	defer utils.CloseAndLog(stor)
+
+	client, err := NewLocalClient(LocalConfig{
+		Database:  "testdb",
+		Type:      storage.DatabaseTypeMySQL,
+		TargetDSN: dsn,
+	}, stor, logger)
+	require.NoError(t, err)
+	defer utils.CloseAndLog(client)
+
+	_, apply, task := seedSingleTaskApply(t, stor, "replan-now-blocks", state.Apply.Stopped, state.Task.Stopped, "direct", "fit the direct-execution bound at admission")
+
+	_, alreadyPending, err := stor.ControlRequests().RequestPending(ctx, &storage.ApplyControlRequest{
+		ApplyID:     apply.ID,
+		Operation:   storage.ControlOperationStart,
+		Status:      storage.ControlRequestPending,
+		RequestedBy: "integration-test",
+	})
+	require.NoError(t, err)
+	assert.False(t, alreadyPending)
+
+	// The re-plan still lists the table, so the task stays active, and this
+	// time the target refuses its statement.
+	reason := "table exceeds the direct-execution size bound"
+	resumeEngine := &stagedGroupedResumeEngine{
+		planResults: []*engine.PlanResult{{
+			Changes: []engine.SchemaChange{{
+				Namespace: "testdb",
+				TableChanges: []engine.TableChange{{
+					Table:         "users",
+					DDL:           task.DDL,
+					ExecutionMode: engine.ExecutionModeBlocked,
+					ModeReason:    reason,
+				}},
+			}},
+		}},
+	}
+	client.spiritEngine = resumeEngine
+	observer := &recordingTerminalObserver{}
+	client.SetObserver(apply.ID, observer)
+
+	claimed, err := stor.Applies().ClaimApplyByID(ctx, apply.ID, "test-owner")
+	require.NoError(t, err)
+	require.NotNil(t, claimed)
+
+	require.NoError(t, client.ResumeApply(ctx, claimed))
+	assert.Equal(t, 0, resumeEngine.applyCount, "a statement the re-plan refuses must never reach the engine")
+
+	storedApply, err := stor.Applies().Get(ctx, apply.ID)
+	require.NoError(t, err)
+	require.NotNil(t, storedApply)
+	assert.Equal(t, state.Apply.Failed, storedApply.State)
+	assert.Contains(t, storedApply.ErrorMessage, reason)
+	assert.Contains(t, storedApply.ErrorMessage, task.TaskIdentifier)
+
+	storedTask, err := stor.Tasks().Get(ctx, task.TaskIdentifier)
+	require.NoError(t, err)
+	require.NotNil(t, storedTask)
+	assert.Equal(t, state.Task.Failed, storedTask.State)
+	assert.Equal(t, engine.ExecutionModeBlocked, storedTask.ExecutionMode, "the row records the verdict that refused it")
+	assert.Equal(t, reason, storedTask.ModeReason)
+
+	pendingStart, err := stor.ControlRequests().GetPending(ctx, apply.ID, storage.ControlOperationStart)
+	require.NoError(t, err)
+	assert.Nil(t, pendingStart, "the start that admitted this claim must not stay pending against a terminal apply")
+	startReq, err := stor.ControlRequests().GetByOperation(ctx, apply.ID, storage.ControlOperationStart)
+	require.NoError(t, err)
+	require.NotNil(t, startReq)
+	assert.Equal(t, storage.ControlRequestFailed, startReq.Status)
+	assert.Contains(t, startReq.ErrorMessage, reason)
+
+	assert.Equal(t, 1, observer.terminalCount(), "the drive that fails the apply posts its terminal summary")
+}
+
+// This scenario covers a fresh drive — the first drive of a newly admitted
+// apply — that loads a task row carrying a blocked verdict, as a drive on a
+// peer deployment does when it claims work admitted elsewhere. It must refuse
+// before any engine hand-off and, because a failed apply is never re-claimed,
+// settle what the terminal apply owes: the operator's pending stop is
+// completed, and the terminal observer fires so the summary lands on the PR.
+func TestLocalClient_RunApplyExecutionRefusesBlockedTaskRow(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	_, dsn := setupMySQLContainer(t)
+	setupStorageSchema(t, dsn)
+	cleanupTasks(t, dsn)
+	cleanupTestTables(t, dsn)
+
+	ctx := t.Context()
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	stor := createStorage(t, dsn)
+	defer utils.CloseAndLog(stor)
+
+	client, err := NewLocalClient(LocalConfig{
+		Database:  "testdb",
+		Type:      storage.DatabaseTypeMySQL,
+		TargetDSN: dsn,
+	}, stor, logger)
+	require.NoError(t, err)
+	defer utils.CloseAndLog(client)
+
+	reason := "requires privileges unavailable to the engine"
+	plan, apply, task := seedSingleTaskApply(t, stor, "fresh-drive-blocked-row", state.Apply.Running, state.Task.Pending, engine.ExecutionModeBlocked, reason)
+
+	_, alreadyPending, err := stor.ControlRequests().RequestPending(ctx, &storage.ApplyControlRequest{
+		ApplyID:     apply.ID,
+		Operation:   storage.ControlOperationStop,
+		Status:      storage.ControlRequestPending,
+		RequestedBy: "integration-test",
+	})
+	require.NoError(t, err)
+	assert.False(t, alreadyPending)
+
+	driveEngine := &stagedGroupedResumeEngine{}
+	client.spiritEngine = driveEngine
+	observer := &recordingTerminalObserver{}
+	client.SetObserver(apply.ID, observer)
+
+	require.NoError(t, client.runApplyExecution(ctx, apply, []*storage.Task{task}, plan, nil, false))
+	assert.Equal(t, 0, driveEngine.applyCount, "a blocked row must never reach the engine")
+
+	storedApply, err := stor.Applies().Get(ctx, apply.ID)
+	require.NoError(t, err)
+	require.NotNil(t, storedApply)
+	assert.Equal(t, state.Apply.Failed, storedApply.State)
+	assert.Contains(t, storedApply.ErrorMessage, reason)
+	assert.NotNil(t, storedApply.CompletedAt)
+
+	storedTask, err := stor.Tasks().Get(ctx, task.TaskIdentifier)
+	require.NoError(t, err)
+	require.NotNil(t, storedTask)
+	assert.Equal(t, state.Task.Failed, storedTask.State)
+	assert.Contains(t, storedTask.ErrorMessage, reason)
+
+	pendingStop, err := stor.ControlRequests().GetPending(ctx, apply.ID, storage.ControlOperationStop)
+	require.NoError(t, err)
+	assert.Nil(t, pendingStop, "a stop issued against the refused apply must not stay pending against a terminal apply")
+	stopReq, err := stor.ControlRequests().GetByOperation(ctx, apply.ID, storage.ControlOperationStop)
+	require.NoError(t, err)
+	require.NotNil(t, stopReq)
+	assert.Equal(t, storage.ControlRequestCompleted, stopReq.Status)
+
+	assert.Equal(t, 1, observer.terminalCount(), "the drive that fails the apply posts its terminal summary")
+}
+
 // This scenario covers restart recovery of a grouped Vitess apply whose opaque
 // engine resume state was persisted before the driver died. Recovery must hand
 // that state back to the engine in exactly one grouped apply — even without
@@ -3234,6 +3789,7 @@ func TestLocalClient_ResumeApplyGroupedRebuildsChangesFromTasks(t *testing.T) {
 	require.NotNil(t, applyReq.ResumeState)
 	assert.Equal(t, apply.ApplyIdentifier, applyReq.ResumeState.MigrationContext)
 	assert.Empty(t, applyReq.ResumeState.Metadata)
+	assert.Equal(t, apply.ApplyIdentifier, applyReq.ApplyIdentifier, "the engine learns which apply it is resuming")
 
 	require.Len(t, applyReq.Changes, 1)
 	assert.Equal(t, "testdb", applyReq.Changes[0].Namespace)
@@ -3364,13 +3920,14 @@ func TestLocalClient_Revert_NoActiveMigration(t *testing.T) {
 	defer utils.CloseAndLog(client)
 
 	ctx := t.Context()
-	// Revert requires an active schema change - returns error when none exists
+	// Revert acts on the apply it names - returns error when that apply does not exist
 	_, err = client.Revert(ctx, &ternv1.RevertRequest{
+		ApplyId:     "apply-missing",
 		Environment: localClientTestEnvironment,
 	})
-	require.Error(t, err, "expected Revert() to return error when no active schema change")
-	// Error should mention no active schema change
-	assert.Contains(t, err.Error(), "no active schema change")
+	require.Error(t, err, "expected Revert() to return error when the apply does not exist")
+	assert.ErrorIs(t, err, storage.ErrApplyNotFound)
+	assert.Contains(t, err.Error(), "apply-missing")
 }
 
 func TestLocalClient_SkipRevert_NoActiveMigration(t *testing.T) {
@@ -3394,13 +3951,14 @@ func TestLocalClient_SkipRevert_NoActiveMigration(t *testing.T) {
 	defer utils.CloseAndLog(client)
 
 	ctx := t.Context()
-	// SkipRevert requires an active schema change - returns error when none exists
+	// SkipRevert acts on the apply it names - returns error when that apply does not exist
 	_, err = client.SkipRevert(ctx, &ternv1.SkipRevertRequest{
+		ApplyId:     "apply-missing",
 		Environment: localClientTestEnvironment,
 	})
-	require.Error(t, err, "expected SkipRevert() to return error when no active schema change")
-	// Error should mention no active schema change
-	assert.Contains(t, err.Error(), "no active schema change")
+	require.Error(t, err, "expected SkipRevert() to return error when the apply does not exist")
+	assert.ErrorIs(t, err, storage.ErrApplyNotFound)
+	assert.Contains(t, err.Error(), "apply-missing")
 }
 
 // TestLocalClient_Apply_MultiTableSequential tests applying changes to multiple
@@ -4160,7 +4718,7 @@ func TestLocalClient_AtomicRetryableFailureQueuesOperatorRetry(t *testing.T) {
 	// The engine reports a failed result with Retryable=true. The local Tern
 	// driver should stop this attempt, keep the apply non-terminal, and leave
 	// already-completed task work untouched for the operator retry.
-	client.pollForCompletionAtomic(ctx, apply, tasks, &engine.Credentials{DSN: dsn}, nil, apply.GetOptions().Map(), false)
+	require.NoError(t, client.pollForCompletionAtomic(ctx, apply, tasks, &engine.Credentials{DSN: dsn}, nil, apply.GetOptions().Map(), false))
 
 	failedApply, err := stor.Applies().Get(ctx, applyID)
 	require.NoError(t, err)
@@ -4192,7 +4750,7 @@ func TestLocalClient_AtomicRetryableFailureQueuesOperatorRetry(t *testing.T) {
 	// When the operator claims this apply, retryable tasks are queued for the
 	// next dispatch attempt. Completed tasks stay completed so successful table
 	// work is not repeated.
-	client.prepareRetryableTasksForResume(ctx, failedApply, failedTasks)
+	require.NoError(t, client.prepareRetryableTasksForResume(ctx, failedApply, failedTasks))
 
 	preparedTasks, err := stor.Tasks().GetByApplyID(ctx, applyID)
 	require.NoError(t, err)
@@ -4265,8 +4823,9 @@ func TestLocalClient_ApplyPersistsBranchOptionForQueuedDrive(t *testing.T) {
 		Type:        storage.DatabaseTypeMySQL,
 		Environment: localClientTestEnvironment,
 		Options: map[string]string{
-			"branch":        "reuse-me",
-			"defer_cutover": "true",
+			"branch":             "reuse-me",
+			"defer_cutover":      "true",
+			changeEventAppOption: "managed-app",
 		},
 	})
 	require.NoError(t, err)
@@ -4278,13 +4837,30 @@ func TestLocalClient_ApplyPersistsBranchOptionForQueuedDrive(t *testing.T) {
 	storedOpts := stored.GetOptions()
 	assert.Equal(t, "reuse-me", storedOpts.Branch, "the dispatched branch option must be persisted on the apply")
 	assert.True(t, storedOpts.DeferCutover, "the dispatched defer_cutover option must be persisted on the apply")
+	assert.Equal(t, "managed-app", storedOpts.ChangeEventApp)
 
 	driveQueuedApply(t, stor, client, resp.ApplyId)
 
 	require.NotEmpty(t, eng.applyRequests, "the queued drive must reach the engine")
 	engineOptions := eng.applyRequests[len(eng.applyRequests)-1].Options
+	assert.NotContains(t, engineOptions, changeEventAppOption)
+	assert.Equal(t, resp.ApplyId, eng.applyRequests[len(eng.applyRequests)-1].ApplyIdentifier,
+		"the queued drive's engine request must name its apply")
 	assert.Equal(t, "reuse-me", engineOptions["branch"],
 		"the queued drive's engine request must carry the dispatched branch option")
 	assert.Equal(t, "true", engineOptions["defer_cutover"],
 		"the queued drive's engine request must carry the dispatched defer_cutover option")
+}
+
+// resolveIntegrationOverride exercises discovery followed by the configured
+// decorator before the real MySQL pull/plan/apply and isolation assertions.
+func resolveIntegrationOverride(t *testing.T, dsn, canonical, physical string) map[string]string {
+	t.Helper()
+	backend, err := inventory.NewStaticResolver(inventory.StaticConfig{Targets: map[string]inventory.StaticTarget{"cluster": {DatabaseType: "mysql", DSN: dsn}}})
+	require.NoError(t, err)
+	resolver, err := inventory.NewOverrideResolver(backend, []inventory.TargetOverride{{Environment: localClientTestEnvironment, Target: "cluster", DatabaseType: "mysql", SchemaOverrides: map[string]string{canonical: physical}}}, slog.Default())
+	require.NoError(t, err)
+	target, err := resolver.ResolveTarget(t.Context(), inventory.Request{Environment: localClientTestEnvironment, Target: "cluster", DatabaseType: "mysql"})
+	require.NoError(t, err)
+	return target.SchemaOverrides
 }

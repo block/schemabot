@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/glyph"
 	"github.com/block/schemabot/pkg/ui"
 )
 
@@ -29,7 +31,11 @@ func WritePullSchema(resp *apitypes.PullSchemaResponse) {
 		rows = append(rows, BoxRow{Label: "Namespaces", Value: strconv.Itoa(len(resp.Namespaces))})
 	}
 	rows = append(rows, BoxRow{Label: "Tables", Value: strconv.Itoa(int(resp.TableCount))})
+	if skipped := pulledSkippedCount(resp); skipped > 0 {
+		rows = append(rows, BoxRow{Label: "Skipped", Value: fmt.Sprintf("%s %d %s, not in the output", glyph.Attention, skipped, ui.Pluralize("table", skipped))})
+	}
 	WriteBox(rows, "", nil)
+	writeTargetDivergence(resp)
 
 	for _, name := range sortedKeys(resp.Namespaces) {
 		ns := resp.Namespaces[name]
@@ -37,6 +43,7 @@ func WritePullSchema(resp *apitypes.PullSchemaResponse) {
 		fmt.Println(annotation(fmt.Sprintf("-- Namespace %s — %d %s",
 			emphasis("`"+name+"`"), len(ns.Tables), ui.Pluralize("table", len(ns.Tables)))))
 		writePulledLint(ns.Lint)
+		writePulledSkippedTables(ns.SkippedTables)
 
 		for _, table := range sortedKeys(ns.Tables) {
 			fmt.Println()
@@ -57,6 +64,151 @@ func WritePullSchema(resp *apitypes.PullSchemaResponse) {
 			fmt.Println(body)
 		}
 	}
+}
+
+// divergenceLabels phrases each difference for a reader looking at the schema
+// printed below, so the wording says what the other target has instead.
+var divergenceLabels = map[string]string{
+	apitypes.DivergenceDiffers:       "differs",
+	apitypes.DivergenceOnlyOnPrimary: "missing",
+	apitypes.DivergenceOnlyOnTarget:  "extra",
+}
+
+// targetDivergenceNames names each target of a pull so no two members of the
+// report read alike. A target name is opaque to SchemaBot and only unique
+// within the deployment that addresses it, so an environment whose deployments
+// address targets of the same name would otherwise print the same header twice
+// and leave the operator unable to tell which member a divergence belongs to.
+// Such a target is named by its full member identity; every other target keeps
+// the bare name, which is already the thing that distinguishes it.
+func targetDivergenceNames(targets []*apitypes.TargetDivergence) []string {
+	deploymentsByTarget := make(map[string]map[string]struct{}, len(targets))
+	for _, target := range targets {
+		if deploymentsByTarget[target.Target] == nil {
+			deploymentsByTarget[target.Target] = make(map[string]struct{}, 1)
+		}
+		deploymentsByTarget[target.Target][target.Deployment] = struct{}{}
+	}
+	names := make([]string, len(targets))
+	for i, target := range targets {
+		if len(deploymentsByTarget[target.Target]) > 1 {
+			names[i] = target.Deployment + "/" + target.Target
+			continue
+		}
+		names[i] = target.Target
+	}
+	return names
+}
+
+// writeTargetDivergence lists every target the environment addresses and how
+// each differs from the schema printed below. It renders as "--" comments like
+// the rest of the pull output, so redirecting a multi-target pull into a .sql
+// file still produces valid SQL.
+//
+// A target with no diverged tables is still listed: "these two hold the same
+// schema" is the answer an operator is usually looking for, and omitting the
+// converged targets would leave it indistinguishable from not having checked.
+// The primary is named on the same list for the same reason — an operator
+// counting targets against what they expect the environment to hold should not
+// have to add one back. An environment whose targets are expected to hold the
+// same schema carries no member list at all and prints nothing.
+//
+// When every namespace below is the primary's, the schema below is the primary
+// target's and each line says how a target differs from it. When targets hold
+// different namespaces, each target that supplied part of the schema below
+// names the namespaces it supplied, and a difference is from the schema below.
+func writeTargetDivergence(resp *apitypes.PullSchemaResponse) {
+	targets := resp.Targets
+	if len(targets) == 0 {
+		return
+	}
+	supplied := make([][]string, len(targets))
+	for _, namespace := range sortedKeys(resp.Namespaces) {
+		if i := apitypes.BaselineTarget(targets, namespace); i >= 0 {
+			supplied[i] = append(supplied[i], namespace)
+		}
+	}
+	split := slices.ContainsFunc(supplied[1:], func(namespaces []string) bool { return len(namespaces) > 0 }) ||
+		reportsNonPrimaryBaseline(targets)
+	baseline := "the primary target"
+	if split {
+		baseline = "the schema below"
+	}
+
+	names := targetDivergenceNames(targets)
+	for i, target := range targets {
+		name := emphasis("`" + names[i] + "`")
+		var parts []string
+		switch {
+		case target.Primary && !split:
+			parts = append(parts, "primary target, whose schema is below")
+		case len(supplied[i]) > 0:
+			prefix := ""
+			if target.Primary {
+				prefix = "primary target, "
+			}
+			parts = append(parts, fmt.Sprintf("%sschema below for %s", prefix, backtickList(supplied[i])))
+		case target.Primary:
+			parts = append(parts, "primary target, holds none of the namespaces below")
+		}
+		if n := len(target.DivergedTables); n > 0 {
+			parts = append(parts, fmt.Sprintf("%d %s %s from %s",
+				n, ui.Pluralize("table", n), ui.PluralizeLabel("differs", "differ", n), baseline))
+		}
+		if len(parts) == 0 {
+			if holdsAny(target, resp.Namespaces) {
+				parts = append(parts, "same schema as "+baseline)
+			} else {
+				parts = append(parts, "holds none of the namespaces below")
+			}
+		}
+		fmt.Println()
+		fmt.Println(annotation(fmt.Sprintf("-- Target %s — %s", name, strings.Join(parts, "; "))))
+		for _, table := range target.DivergedTables {
+			label, ok := divergenceLabels[table.Difference]
+			if !ok {
+				// A difference this client does not know how to phrase is still
+				// reported, since dropping it would understate the divergence.
+				label = table.Difference
+			}
+			fmt.Println(annotation(fmt.Sprintf("--   %s.%s: %s", table.Namespace, table.Table, label)))
+		}
+	}
+}
+
+// reportsNonPrimaryBaseline reports whether any difference listed is against a
+// namespace whose baseline is not the primary. A table filter can drop such a
+// namespace from the schema below while keeping a difference inside it, and
+// that difference is still from the namespace's baseline rather than from the
+// primary.
+func reportsNonPrimaryBaseline(targets []*apitypes.TargetDivergence) bool {
+	for _, target := range targets {
+		for _, table := range target.DivergedTables {
+			if apitypes.BaselineTarget(targets, table.Namespace) > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// holdsAny reports whether a target holds any of the pulled namespaces.
+func holdsAny(target *apitypes.TargetDivergence, namespaces map[string]*apitypes.PulledNamespace) bool {
+	for namespace := range namespaces {
+		if target.Holds(namespace) {
+			return true
+		}
+	}
+	return false
+}
+
+// backtickList renders names as a comma-separated list of code spans.
+func backtickList(names []string) string {
+	quoted := make([]string, len(names))
+	for i, name := range names {
+		quoted[i] = "`" + name + "`"
+	}
+	return strings.Join(quoted, ", ")
 }
 
 // tableKindView is the catalog kind an engine reports for a view rather than
@@ -128,6 +280,47 @@ func writePulledLint(violations []*apitypes.LintViolationResponse) {
 			line += v.Table + ": "
 		}
 		writeCommented("--   ", line+v.Message)
+	}
+}
+
+// pulledSkippedCount totals the tables the pull left out across namespaces,
+// so the summary box says up front that the output is not the whole schema.
+func pulledSkippedCount(resp *apitypes.PullSchemaResponse) int {
+	total := 0
+	for _, ns := range resp.Namespaces {
+		if ns != nil {
+			total += len(ns.SkippedTables)
+		}
+	}
+	return total
+}
+
+// writePulledSkippedTables lists the tables the pull left out because schema
+// files cannot describe them, as "--" comments so the output stays valid SQL.
+// The header is a warning rather than dimmed scaffolding: a table missing
+// from the output is one the operator has to decide about.
+func writePulledSkippedTables(skipped []apitypes.SkippedTable) {
+	if len(skipped) == 0 {
+		return
+	}
+	fmt.Println(styled(ANSIYellow, fmt.Sprintf("-- %s Skipped %d %s, not in the output:", glyph.Attention, len(skipped), ui.Pluralize("table", len(skipped)))))
+	for _, table := range skipped {
+		writeCommented("--   ", table.Table+": "+table.Reason)
+	}
+}
+
+// WriteOnboardSkippedTables tells the operator which tables onboarding left
+// out of the schema files and listed in ignore_tables instead, so SchemaBot
+// will neither change nor drop them.
+func WriteOnboardSkippedTables(namespace string, skipped []apitypes.SkippedTable) {
+	if len(skipped) == 0 {
+		return
+	}
+	fmt.Println()
+	fmt.Printf("%s  Not managed in namespace %s: %d %s no schema file, so schemabot.yaml lists %s in ignore_tables:\n",
+		glyph.Attention, namespace, len(skipped), ui.PluralizeLabel("table has", "tables have", len(skipped)), ui.PluralizeLabel("it", "them", len(skipped)))
+	for _, table := range skipped {
+		fmt.Printf("  %s: %s\n", table.Table, table.Reason)
 	}
 }
 

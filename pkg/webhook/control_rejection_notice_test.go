@@ -36,12 +36,26 @@ func TestStatusCommentSurfacesRejectedControlCommands(t *testing.T) {
 			Status:       storage.ControlRequestFailed,
 			RequestedBy:  "octocat",
 			ErrorMessage: "deploy request is outside its revert window",
-		}).formatStatusComment(apply, nil)
+		}).formatStatusComment(apply, nil, 0)
 
 		assert.Contains(t, body, "Command not applied")
 		assert.Contains(t, body, "`revert` was accepted but did not take effect")
 		assert.Contains(t, body, "requested by `octocat`")
 		assert.Contains(t, body, "outside its revert window")
+	})
+
+	// The notice names the command the operator typed, so the bullet and the
+	// reason beside it spell skip-revert the same way.
+	t.Run("a failed skip-revert is named as the command the operator typed", func(t *testing.T) {
+		body := observer(&storage.ApplyControlRequest{
+			Operation:    storage.ControlOperationSkipRevert,
+			Status:       storage.ControlRequestFailed,
+			RequestedBy:  "octocat",
+			ErrorMessage: "the schema change reached Reverted before the skip-revert could take effect",
+		}).formatStatusComment(apply, nil, 0)
+
+		assert.Contains(t, body, "`skip-revert` was accepted but did not take effect (requested by `octocat`): the schema change reached Reverted before the skip-revert could take effect")
+		assert.NotContains(t, body, "skip_revert")
 	})
 
 	// A rejection recorded by a previous release for a retired operation names
@@ -53,7 +67,7 @@ func TestStatusCommentSurfacesRejectedControlCommands(t *testing.T) {
 			Status:       storage.ControlRequestFailed,
 			RequestedBy:  "octocat",
 			ErrorMessage: "the engine rejected the volume change",
-		}).formatStatusComment(apply, nil)
+		}).formatStatusComment(apply, nil, 0)
 
 		assert.NotContains(t, body, "Command not applied")
 	})
@@ -62,13 +76,13 @@ func TestStatusCommentSurfacesRejectedControlCommands(t *testing.T) {
 		body := observer(&storage.ApplyControlRequest{
 			Operation: storage.ControlOperationCutover,
 			Status:    storage.ControlRequestCompleted,
-		}).formatStatusComment(apply, nil)
+		}).formatStatusComment(apply, nil, 0)
 
 		assert.NotContains(t, body, "Command not applied")
 	})
 
 	t.Run("no control commands leaves the comment unchanged", func(t *testing.T) {
-		assert.NotContains(t, observer().formatStatusComment(apply, nil), "Command not applied")
+		assert.NotContains(t, observer().formatStatusComment(apply, nil, 0), "Command not applied")
 	})
 
 	// A command that reached this plane without an operator identity — an
@@ -81,7 +95,7 @@ func TestStatusCommentSurfacesRejectedControlCommands(t *testing.T) {
 			Status:       storage.ControlRequestFailed,
 			RequestedBy:  storage.ForwardingControlRequestCaller,
 			ErrorMessage: "no stopped schema change to resume",
-		}).formatStatusComment(apply, nil)
+		}).formatStatusComment(apply, nil, 0)
 
 		assert.Contains(t, body, "`start` was accepted but did not take effect")
 		assert.Contains(t, body, "no stopped schema change to resume")
@@ -105,5 +119,26 @@ func TestStatusCommentSurfacesRejectedControlCommands(t *testing.T) {
 		assert.Contains(t, body, "`cutover` was accepted but did not take effect")
 		assert.Contains(t, body, "requested by `octocat`")
 		assert.Contains(t, body, "cutover rejected: apply already finished")
+	})
+
+	// A cancel the schema change outran is the case an operator is most likely to
+	// misread: the summary says the change completed, and the accepted cancel is
+	// nowhere in sight. The notice has to name the command and say the change is
+	// live, so the operator knows to reconcile the target rather than assume the
+	// cancel took the change back.
+	t.Run("a cancel the schema change outran surfaces on the completed summary", func(t *testing.T) {
+		terminal := *apply
+		terminal.State = state.Apply.Completed
+		body := observer(&storage.ApplyControlRequest{
+			Operation:    storage.ControlOperationCancel,
+			Status:       storage.ControlRequestFailed,
+			RequestedBy:  "octocat",
+			ErrorMessage: "the schema change completed before the cancel could take effect; the change is live on the target",
+		}).summaryCommentFromOps(t.Context(), &terminal, nil, nil, nil, nil)
+
+		assert.Contains(t, body, "Command not applied")
+		assert.Contains(t, body, "`cancel` was accepted but did not take effect")
+		assert.Contains(t, body, "requested by `octocat`")
+		assert.Contains(t, body, "the change is live on the target")
 	})
 }

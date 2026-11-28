@@ -6,6 +6,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/block/schemabot/pkg/schema"
 )
 
 // The default parser must be the TiDB/Spirit implementation so MySQL and Vitess
@@ -38,6 +40,14 @@ func (f fakeStatementParser) Classify(string) (StatementType, string, error) {
 	return f.classifyType, f.classifyTable, f.classifyErr
 }
 
+func (f fakeStatementParser) DropTargets(string) (DropTargets, error) {
+	return DropTargets{}, nil
+}
+
+func (f fakeStatementParser) ObjectChanges(string) (ObjectChanges, error) {
+	return ObjectChanges{}, nil
+}
+
 func (f fakeStatementParser) CreateTableColumns(string) ([]string, error) {
 	return nil, nil
 }
@@ -55,6 +65,10 @@ func (f fakeStatementParser) CostScalesWithTableSize(string) (bool, error) {
 }
 
 func (f fakeStatementParser) Canonicalize(string) string {
+	return f.canonicalized
+}
+
+func (f fakeStatementParser) CanonicalizeUnqualified(string) string {
 	return f.canonicalized
 }
 
@@ -116,6 +130,15 @@ func TestSeamClassifyRejectsMultiStatement(t *testing.T) {
 	_, _, err := ClassifyStatement("CREATE TABLE `a` (`id` INT); DROP TABLE `b`;")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "split with SplitStatements before classifying")
+}
+
+func TestTiDBSplitReturnsEachStatementText(t *testing.T) {
+	statements, err := SplitStatements("CREATE TABLE `a` (`id` INT); DROP TABLE `b`;")
+	require.NoError(t, err)
+	assert.Equal(t, []string{
+		"CREATE TABLE `a` (`id` INT);",
+		"DROP TABLE `b`;",
+	}, statements)
 }
 
 // The TiDB implementation must translate every Spirit statement type it can
@@ -299,4 +322,76 @@ func TestTiDBCostScalesWithTableSize(t *testing.T) {
 		_, err := p.CostScalesWithTableSize("ALTER TABLE `a` ADD INDEX `i` (`c`); DROP TABLE `b`")
 		assert.Error(t, err)
 	})
+}
+
+func TestTiDBDropTargets(t *testing.T) {
+	p := tidbStatementParser{}
+	tests := []struct {
+		name string
+		stmt string
+		want DropTargets
+		err  bool
+	}{
+		{"drop tables", "DROP TABLE a, b", DropTargets{Tables: 2}, false},
+		{"drop index", "DROP INDEX idx ON t", DropTargets{Indexes: 1}, false},
+		{"alter drops", "ALTER TABLE t DROP COLUMN c, DROP INDEX i", DropTargets{Columns: 1, Indexes: 1}, false},
+		{"alter drops two indexes", "ALTER TABLE t DROP INDEX a, DROP INDEX b", DropTargets{Indexes: 2}, false},
+		{"drop column shorthand", "ALTER TABLE t DROP c", DropTargets{Columns: 1}, false},
+		{"drop primary key", "ALTER TABLE t DROP PRIMARY KEY", DropTargets{}, false},
+		{"drop partitions", "ALTER TABLE t DROP PARTITION p2020, p2021", DropTargets{Partitions: 2}, false},
+		{"truncate partition", "ALTER TABLE t TRUNCATE PARTITION p2020", DropTargets{Partitions: 1}, false},
+		{"create table", "CREATE TABLE t (id bigint)", DropTargets{}, false},
+		// Spirit rejects a compound whose statements are not all ALTER TABLE
+		// before the single-statement guard runs; the all-ALTER compound is
+		// the input that reaches the guard.
+		{"multiple statements", "DROP TABLE a; DROP TABLE b", DropTargets{}, true},
+		{"multiple alters", "ALTER TABLE a DROP COLUMN x; ALTER TABLE b DROP COLUMN y", DropTargets{}, true},
+		{"garbage", "this is not SQL", DropTargets{}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := p.DropTargets(tt.stmt)
+			if tt.err {
+				assert.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+// The qualifier and whether the grammar carries one at all are separate
+// answers, so a parser that cannot see a schema qualifier never reports the
+// absence of one. Conflating the two is what turns a missing capability into a
+// silent pass for a statement targeting a relation nobody asked about.
+func TestCreateTargetQualifier(t *testing.T) {
+	postgres, err := ParserForDialect(schema.DialectPostgres)
+	require.NoError(t, err)
+
+	qualifier, carried, err := CreateTargetQualifier(postgres, "CREATE TABLE archive.settings (id bigint)")
+	require.NoError(t, err)
+	assert.True(t, carried)
+	assert.Equal(t, "archive", qualifier)
+
+	qualifier, carried, err = CreateTargetQualifier(postgres, "CREATE TABLE settings (id bigint)")
+	require.NoError(t, err)
+	assert.True(t, carried)
+	assert.Empty(t, qualifier, "an unqualified name is reported as written, never resolved against a search_path")
+
+	qualifier, carried, err = CreateTargetQualifier(postgres, "CREATE INDEX idx ON archive.settings (id)")
+	require.NoError(t, err)
+	assert.True(t, carried)
+	assert.Equal(t, "archive", qualifier)
+
+	mysql, err := ParserForDialect(schema.DialectMySQL)
+	require.NoError(t, err)
+	qualifier, carried, err = CreateTargetQualifier(mysql, "CREATE TABLE `settings` (`id` BIGINT UNSIGNED PRIMARY KEY)")
+	require.NoError(t, err)
+	assert.False(t, carried, "a grammar with no schema-aware seam says so rather than reporting no qualifier")
+	assert.Empty(t, qualifier)
+
+	_, carried, err = CreateTargetQualifier(postgres, "CREATE TABLE (")
+	assert.True(t, carried)
+	require.Error(t, err, "a parse failure is an error, not an unqualified answer")
 }

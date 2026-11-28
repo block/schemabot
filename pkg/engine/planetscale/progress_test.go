@@ -1,6 +1,8 @@
 package planetscale
 
 import (
+	"bytes"
+	"encoding/json"
 	"log/slog"
 	"os"
 	"testing"
@@ -64,6 +66,224 @@ func TestProgress_InstantIsReportedFromTheDeploymentNotItsEligibility(t *testing
 			} else {
 				assert.NotContains(t, result.Metadata, "is_instant")
 			}
+		})
+	}
+}
+
+// A deploy request closed before it was deployed keeps the deployment state it
+// had, so read from the deployment state alone a deferred one still looks like
+// a deploy waiting to start. That is how the waiting-for-deploy timeout would
+// loop: its stop closes the deploy request, the next poll reads waiting again,
+// and the stop is re-sent for ever while the apply never settles. Progress
+// must report the closed, undeployed deploy request as cancelled — for a
+// deferred and a non-deferred apply alike — while an open ready request, a
+// closed request that completed, and a closed request that reports a deploy
+// keep their existing states.
+func TestProgress_ClosedUndeployedDeployRequestIsCancelled(t *testing.T) {
+	deployedAt := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	tests := []struct {
+		name        string
+		deferred    bool
+		dr          ps.DeployRequest
+		wantState   engine.State
+		wantMessage string
+	}{
+		{
+			name:        "deferred deploy request closed while ready",
+			deferred:    true,
+			dr:          ps.DeployRequest{State: deployRequestClosed, DeploymentState: deployState.Ready},
+			wantState:   engine.StateCancelled,
+			wantMessage: "Deploy request #71 closed before it was deployed",
+		},
+		{
+			name:        "non-deferred deploy request closed while ready",
+			dr:          ps.DeployRequest{State: deployRequestClosed, DeploymentState: deployState.Ready},
+			wantState:   engine.StateCancelled,
+			wantMessage: "Deploy request #71 closed before it was deployed",
+		},
+		{
+			name:        "deploy request closed while still pending",
+			dr:          ps.DeployRequest{State: deployRequestClosed, DeploymentState: deployState.Pending},
+			wantState:   engine.StateCancelled,
+			wantMessage: "Deploy request #71 closed before it was deployed",
+		},
+		{
+			name:        "open deferred deploy request is still waiting for its deploy",
+			deferred:    true,
+			dr:          ps.DeployRequest{State: "open", DeploymentState: deployState.Ready},
+			wantState:   engine.StateWaitingForDeploy,
+			wantMessage: "Schema validation complete",
+		},
+		{
+			name:        "deploy request closed by completing",
+			dr:          ps.DeployRequest{State: deployRequestClosed, DeploymentState: deployState.Complete, DeployedAt: &deployedAt},
+			wantState:   engine.StateCompleted,
+			wantMessage: "Deployment complete",
+		},
+		{
+			name:        "deploy request closed with no changes",
+			dr:          ps.DeployRequest{State: deployRequestClosed, DeploymentState: deployState.NoChanges},
+			wantState:   engine.StateCompleted,
+			wantMessage: "No changes detected",
+		},
+		{
+			name:        "closed ready deploy request that reports a deploy is not called cancelled",
+			deferred:    true,
+			dr:          ps.DeployRequest{State: deployRequestClosed, DeploymentState: deployState.Ready, DeployedAt: &deployedAt},
+			wantState:   engine.StateWaitingForDeploy,
+			wantMessage: "Schema validation complete",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dr := tt.dr
+			client := &resumeDeployClient{recovered: &dr}
+			e := NewWithClient(slog.New(slog.NewTextHandler(os.Stdout, nil)),
+				func(_, _ string) (psclient.PSClient, error) { return client, nil })
+
+			encoded, err := encodePSMetadata(&psMetadata{BranchName: "schemabot-testdb-closed", DeployRequestID: 71, DeferredDeploy: tt.deferred})
+			require.NoError(t, err)
+
+			result, err := e.Progress(t.Context(), &engine.ProgressRequest{
+				Database:    "testdb",
+				ResumeState: &engine.ResumeState{Metadata: encoded},
+				Credentials: &engine.Credentials{Metadata: map[string]string{
+					"organization": "org",
+					"token_name":   "token",
+					"token_value":  "secret",
+				}},
+			})
+
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			assert.Equal(t, tt.wantState, result.State)
+			assert.Equal(t, tt.wantMessage, result.Message)
+		})
+	}
+}
+
+// PlanetScale accepts a cancel by moving the deploy request to
+// in_progress_cancel, and the cancel can still fail to land: the deploy then
+// ends in complete_error rather than complete_cancel. Progress must keep the
+// in-flight cancel non-terminal so the drive keeps polling, and report only the
+// outcome the deploy request settles on — failed for an unconfirmed cancel,
+// cancelled for a confirmed one.
+func TestProgress_InFlightCancelReportsTheSettledOutcome(t *testing.T) {
+	tests := []struct {
+		name         string
+		settledState string
+		wantState    engine.State
+		wantMessage  string
+	}{
+		{name: "cancel the engine never confirmed", settledState: deployState.CompleteError, wantState: engine.StateFailed, wantMessage: "Deployment failed"},
+		{name: "cancel the engine confirmed", settledState: deployState.CompleteCancel, wantState: engine.StateCancelled, wantMessage: "Deployment cancelled"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			deployedAt := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+			client := &resumeDeployClient{recovered: &ps.DeployRequest{
+				State:           "open",
+				DeploymentState: deployState.InProgressCancel,
+				DeployedAt:      &deployedAt,
+			}}
+			e := NewWithClient(slog.New(slog.NewTextHandler(os.Stdout, nil)),
+				func(_, _ string) (psclient.PSClient, error) { return client, nil })
+
+			encoded, err := encodePSMetadata(&psMetadata{BranchName: "schemabot-testdb-cancel", DeployRequestID: 72})
+			require.NoError(t, err)
+			req := &engine.ProgressRequest{
+				Database:    "testdb",
+				ResumeState: &engine.ResumeState{Metadata: encoded},
+				Credentials: &engine.Credentials{Metadata: map[string]string{
+					"organization": "org",
+					"token_name":   "token",
+					"token_value":  "secret",
+				}},
+			}
+
+			inFlight, err := e.Progress(t.Context(), req)
+			require.NoError(t, err)
+			require.NotNil(t, inFlight)
+			assert.False(t, inFlight.State.IsTerminal(), "an unconfirmed cancel must not settle the apply; got %s", inFlight.State)
+			assert.Equal(t, engine.StateRunning, inFlight.State,
+				"a deploy request in motion reads as running, not pending: an externally authoritative pending is an open change waiting to start")
+			assert.Equal(t, "Cancelling deploy...", inFlight.Message)
+
+			client.recovered.DeploymentState = tt.settledState
+			client.recovered.State = deployRequestClosed
+
+			settled, err := e.Progress(t.Context(), req)
+			require.NoError(t, err)
+			require.NotNil(t, settled)
+			assert.Equal(t, tt.wantState, settled.State)
+			assert.Equal(t, tt.wantMessage, settled.Message)
+		})
+	}
+}
+
+// A deploy request can stay in in_progress_cancel indefinitely if PlanetScale
+// never settles the cancel, and the apply stays active the whole time. Once
+// the cancel has been in flight past the warning threshold, each progress poll
+// warns with the deploy request, its state, and how long it has been in
+// flight, so a stuck cancel is triageable from the logs. The poll's outcome
+// does not change: the deploy request still reads as running.
+func TestProgress_CancelInFlightTooLongWarns(t *testing.T) {
+	updatedAt := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	tests := []struct {
+		name     string
+		elapsed  time.Duration
+		wantWarn bool
+	}{
+		{name: "within the threshold", elapsed: cancelInFlightWarnAfter, wantWarn: false},
+		{name: "past the threshold", elapsed: cancelInFlightWarnAfter + 5*time.Minute, wantWarn: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			client := &resumeDeployClient{recovered: &ps.DeployRequest{
+				State:           "open",
+				DeploymentState: deployState.InProgressCancel,
+				UpdatedAt:       updatedAt,
+			}}
+			e := NewWithClient(slog.New(slog.NewJSONHandler(&logs, nil)),
+				func(_, _ string) (psclient.PSClient, error) { return client, nil })
+			e.now = func() time.Time { return updatedAt.Add(tt.elapsed) }
+
+			encoded, err := encodePSMetadata(&psMetadata{BranchName: "schemabot-testdb-cancel", DeployRequestID: 72})
+			require.NoError(t, err)
+			result, err := e.Progress(t.Context(), &engine.ProgressRequest{
+				Database:    "testdb",
+				ResumeState: &engine.ResumeState{Metadata: encoded},
+				Credentials: &engine.Credentials{Metadata: map[string]string{
+					"organization": "org",
+					"token_name":   "token",
+					"token_value":  "secret",
+				}},
+			})
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			assert.Equal(t, engine.StateRunning, result.State, "the warning never changes the fail-closed outcome")
+
+			var warnings []map[string]any
+			for line := range bytes.Lines(logs.Bytes()) {
+				var record map[string]any
+				require.NoError(t, json.Unmarshal(line, &record), "log line: %s", line)
+				if record["level"] == "WARN" {
+					warnings = append(warnings, record)
+				}
+			}
+			if !tt.wantWarn {
+				assert.Empty(t, warnings, "a cancel inside the threshold is routine and must not warn")
+				return
+			}
+			require.Len(t, warnings, 1, "logs: %s", logs.String())
+			warning := warnings[0]
+			assert.Equal(t, cancelInFlightTooLongLog, warning["msg"])
+			assert.Equal(t, "testdb", warning["database"])
+			assert.InDelta(t, 72, warning["deploy_request"], 0)
+			assert.Equal(t, deployState.InProgressCancel, warning["deployment_state"])
+			assert.Equal(t, tt.elapsed.String(), warning["elapsed"])
+			assert.Equal(t, cancelInFlightWarnAfter.String(), warning["warn_after"])
 		})
 	}
 }
@@ -302,6 +522,51 @@ func TestAggregateShardProgress(t *testing.T) {
 		assert.Equal(t, 100, tables[0].Progress)
 		assert.Equal(t, 100, overall)
 	})
+
+	// Nothing says a shard in a status SchemaBot does not recognize has
+	// finished, so its table reads as running, never complete, and the shard
+	// keeps the status Vitess reported so an operator can see it.
+	t.Run("unknown shard status is not complete", func(t *testing.T) {
+		rows := []vitessMigrationRow{
+			{MigrationUUID: "uuid-1", Keyspace: "commerce", Shard: "-80", Table: "orders", Status: "complete"},
+			{MigrationUUID: "uuid-1", Keyspace: "commerce", Shard: "80-", Table: "orders", Status: "postponed"},
+		}
+
+		tables, overall := aggregateShardProgress(rows)
+		require.Len(t, tables, 1)
+		assert.Equal(t, state.Vitess.Running, tables[0].State)
+		assert.Equal(t, "postponed", tables[0].Shards[1].State)
+		assert.Equal(t, 0, overall)
+	})
+
+	// ready_to_complete says a copy has finished, not what an unrecognized
+	// status means. A shard in such a status keeps it even with the flag set,
+	// so the table reads as running and never as ready for its cutover.
+	t.Run("unknown shard status with ready_to_complete set is not ready for cutover", func(t *testing.T) {
+		rows := []vitessMigrationRow{
+			{MigrationUUID: "uuid-1", Keyspace: "commerce", Shard: "-80", Table: "orders", Status: "complete"},
+			{MigrationUUID: "uuid-1", Keyspace: "commerce", Shard: "80-", Table: "orders", Status: "POSTPONED", ReadyToComplete: true, Progress: 40},
+		}
+
+		tables, overall := aggregateShardProgress(rows)
+		require.Len(t, tables, 1)
+		assert.Equal(t, state.Vitess.Running, tables[0].State)
+		assert.Equal(t, 0, tables[0].Progress)
+		assert.Equal(t, "postponed", tables[0].Shards[1].State)
+		assert.Equal(t, 40, tables[0].Shards[1].Progress)
+		assert.Equal(t, 0, overall)
+	})
+
+	t.Run("unknown shard status does not hide a failed shard", func(t *testing.T) {
+		rows := []vitessMigrationRow{
+			{MigrationUUID: "uuid-1", Keyspace: "commerce", Shard: "-80", Table: "orders", Status: "failed"},
+			{MigrationUUID: "uuid-1", Keyspace: "commerce", Shard: "80-", Table: "orders", Status: "postponed"},
+		}
+
+		tables, _ := aggregateShardProgress(rows)
+		require.Len(t, tables, 1)
+		assert.Equal(t, state.Vitess.Failed, tables[0].State)
+	})
 }
 
 func TestParseProgressPercent(t *testing.T) {
@@ -348,6 +613,32 @@ func TestValidateMigrationContext(t *testing.T) {
 	assert.Error(t, validateMigrationContext(`has"double`))
 	assert.Error(t, validateMigrationContext("has`backtick"))
 	assert.Error(t, validateMigrationContext(`has\backslash`))
+}
+
+// Per-keyspace progress reads a shared vtgate pool, so the keyspace is named in
+// the statement itself instead of being selected with USE, which would leave the
+// pooled connection switched to that keyspace for whichever reader takes it next.
+func TestShowVitessMigrationsQuery(t *testing.T) {
+	t.Run("names the keyspace and filters by context", func(t *testing.T) {
+		assert.Equal(t,
+			"SHOW VITESS_MIGRATIONS FROM `commerce` LIKE 'singularity:abc-123'",
+			showVitessMigrationsQuery("commerce", "singularity:abc-123"))
+	})
+
+	t.Run("names the keyspace without a filter when no context is known", func(t *testing.T) {
+		assert.Equal(t,
+			"SHOW VITESS_MIGRATIONS FROM `commerce`",
+			showVitessMigrationsQuery("commerce", ""))
+	})
+
+	t.Run("quotes keyspace names that need it", func(t *testing.T) {
+		assert.Equal(t,
+			"SHOW VITESS_MIGRATIONS FROM `my-ks` LIKE 'localscale:42'",
+			showVitessMigrationsQuery("my-ks", "localscale:42"))
+		assert.Equal(t,
+			"SHOW VITESS_MIGRATIONS FROM `odd``ks`",
+			showVitessMigrationsQuery("odd`ks", ""))
+	})
 }
 
 func TestShardLess(t *testing.T) {

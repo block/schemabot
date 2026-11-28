@@ -102,7 +102,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
+	"reflect"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -114,11 +117,15 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/metrics"
 	"github.com/block/schemabot/pkg/panicsafe"
+	"github.com/block/schemabot/pkg/proto/ternconv"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
+	"github.com/block/schemabot/pkg/routing"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 )
@@ -126,6 +133,8 @@ import (
 const (
 	grpcProgressPollInterval       = 500 * time.Millisecond
 	maxGRPCProgressPollErrorStreak = 10
+	// grpcDriveHeartbeatInterval is how often a gRPC drive renews its lease.
+	grpcDriveHeartbeatInterval = 10 * time.Second
 )
 
 var grpcStoppedAfterStartGracePeriod = 30 * time.Second
@@ -136,18 +145,29 @@ var grpcStoppedAfterStartGracePeriod = 30 * time.Second
 //
 // See package-level documentation for details on gRPC mode architecture.
 type GRPCClient struct {
-	conn    *grpc.ClientConn
-	client  ternv1.TernClient
-	address string          // dial address for logging/debugging
-	storage storage.Storage // SchemaBot's storage for apply/task management
-	logger  *slog.Logger    // base logger; drives bind apply identity via applyLogger
+	conn              *grpc.ClientConn
+	client            ternv1.TernClient
+	guardedPlanConn   *grpc.ClientConn
+	guardedPlanClient ternv1.TernClient
+	changeEventApp    func(database string) string
+	address           string          // dial address for logging/debugging
+	storage           storage.Storage // SchemaBot's storage for apply/task management
+	logger            *slog.Logger    // base logger; drives bind apply identity via applyLogger
 
 	// Observer support — same pattern as LocalClient.
 	// For GRPCClient, the observer is notified by the local progress poller,
 	// not by the remote engine.
 	observerMu      sync.RWMutex
-	observers       map[int64]ProgressObserver
+	observers       map[int64]*observerRegistration
 	pendingObserver ProgressObserver
+	// observerPollInterval overrides the observer notification cadence; zero
+	// selects the production default. Tests set a short interval so poll-loop
+	// behavior is observable without real-time waits.
+	observerPollInterval time.Duration
+	// observerHandoffGrace overrides how long the poller holds a stop back
+	// from an observer registered during the stop's terminal update; zero
+	// selects defaultObserverHandoffGrace.
+	observerHandoffGrace time.Duration
 
 	// controlSendGate throttles retransmission of pending stop/cancel control
 	// requests to the data plane (see remoteControlResendInterval).
@@ -156,6 +176,19 @@ type GRPCClient struct {
 	// unrecognizedStatuses reports remote-reported statuses with no task-state
 	// mapping at the drive's ingest points. Zero value is ready.
 	unrecognizedStatuses unrecognizedStatusReporter
+
+	// cutoverSharesTaken records the cutover request sets this client's drives
+	// have sent to their remote apply and how each is sent from then on
+	// (remoteCutoverShareSend). The durable request in storage stays the
+	// source of truth: after a restart the drive sends its share again, which
+	// a data plane that echoes the command id answers with the request it
+	// holds or the outcome it settled.
+	cutoverSharesTaken sync.Map // cutoverShareKey -> remoteCutoverShareSend
+
+	// progressBatches answers the poll loop's scoped progress polls for
+	// operations that share a remote apply with one BatchProgress call per
+	// round (see pollRemoteProgress).
+	progressBatches remoteProgressBatcher
 }
 
 // Compile-time check that GRPCClient implements Client.
@@ -163,6 +196,9 @@ var _ Client = (*GRPCClient)(nil)
 
 // Config holds configuration for the gRPC client.
 type Config struct {
+	// ChangeEventApp resolves the registered app to forward to a remote worker.
+	ChangeEventApp func(database string) string
+
 	// Address is the gRPC server address (e.g., "localhost:9090").
 	Address string
 
@@ -173,7 +209,33 @@ type Config struct {
 	// Logger is the base logger for drive-path logs. Defaults to
 	// slog.Default() when nil.
 	Logger *slog.Logger
+
+	// MaxRecvMsgBytes bounds a single response message. Zero or negative
+	// selects DefaultMaxRecvMsgBytes.
+	MaxRecvMsgBytes int
 }
+
+// DefaultMaxRecvMsgBytes bounds a single response from a Tern deployment. The
+// Tern gRPC server that serve.Run starts applies the same bound to requests,
+// since plan and apply requests carry the declared schema and grow the same
+// way. Changing it changes both ceilings, and those of embedders that import it.
+//
+// A pull response carries the canonical CREATE TABLE text for every table in
+// every namespace, so its size tracks the schema rather than the request: a
+// database with thousands of tables answers with megabytes. gRPC's own default
+// is 4 MiB, which is below what the larger schemas in a fleet produce, and the
+// resulting ResourceExhausted arrives only after the deployment has already
+// read the whole schema — the cost is paid on the target and then discarded,
+// and no retry can make the response smaller.
+//
+// It stays a ceiling rather than an invitation: the response is buffered in
+// memory, and a control plane serves every database it routes for, so an
+// unbounded limit would let one oversized schema exhaust it. The value clears
+// the widest schemas seen in practice with room to spare while keeping that
+// bound meaningful. A database that outgrows it is narrowed per namespace
+// rather than answered by raising this further, since the API server's write
+// timeout becomes the real limit well before memory does.
+const DefaultMaxRecvMsgBytes = 16 << 20 // 16 MiB
 
 // retryServiceConfig enables client-side retries for idempotent RPCs.
 //
@@ -184,7 +246,8 @@ type Config struct {
 //
 // Only RPCs that are safe to re-send are retried, in two budgets:
 //
-// Caller-facing reads (PullSchema, Plan, PlanDiff) get a long budget: a
+// Caller-facing reads (PullSchema, Plan, PlanDiff, CompareSchemaFileChange,
+// ResolveNamespaces) get a long budget: a
 // human or review workflow is waiting on the response, and a data-plane pod
 // restart or mesh drain lasts seconds — well past a sub-second budget — so
 // these ride out up to roughly fifteen seconds before surfacing UNAVAILABLE.
@@ -197,10 +260,11 @@ type Config struct {
 // stays within its command timeout only for a handful of environments — the
 // exhausted calls fail closed either way.
 //
-// Fast polls (Progress, Health) keep a sub-second budget: Progress is called
-// on tight drive loops that own their own failure handling, and Health feeds
-// the remote-deployment outage monitor, which must observe an outage promptly
-// rather than ride it out.
+// Fast polls (Progress, BatchProgress, Health, DriverCapacity) keep a
+// sub-second budget: Progress and BatchProgress are called on tight drive loops that own their own failure
+// handling, Health feeds the remote-deployment outage monitor, which must
+// observe an outage promptly rather than ride it out, and DriverCapacity is
+// read while apply creation waits on it.
 //
 // State-changing RPCs (Apply, Cutover, Stop, Cancel, Start, Revert,
 // SkipRevert) are intentionally not retried here: re-sending them could
@@ -211,7 +275,9 @@ const retryServiceConfig = `{
 		"name": [
 			{"service": "tern.v1.Tern", "method": "PullSchema"},
 			{"service": "tern.v1.Tern", "method": "Plan"},
-			{"service": "tern.v1.Tern", "method": "PlanDiff"}
+			{"service": "tern.v1.Tern", "method": "PlanDiff"},
+			{"service": "tern.v1.Tern", "method": "CompareSchemaFileChange"},
+			{"service": "tern.v1.Tern", "method": "ResolveNamespaces"}
 		],
 		"retryPolicy": {
 			"maxAttempts": 5,
@@ -223,7 +289,9 @@ const retryServiceConfig = `{
 	}, {
 		"name": [
 			{"service": "tern.v1.Tern", "method": "Progress"},
-			{"service": "tern.v1.Tern", "method": "Health"}
+			{"service": "tern.v1.Tern", "method": "BatchProgress"},
+			{"service": "tern.v1.Tern", "method": "Health"},
+			{"service": "tern.v1.Tern", "method": "DriverCapacity"}
 		],
 		"retryPolicy": {
 			"maxAttempts": 3,
@@ -234,6 +302,60 @@ const retryServiceConfig = `{
 		}
 	}]
 }`
+
+// Default per-RPC deadlines, applied only when the caller's context carries
+// none. A driver runs on a context with no deadline while a separate heartbeat
+// keeps renewing its lease, so an RPC hung on a black-holed connection would
+// hold the apply forever without a peer ever seeing a stale lease. These bounds
+// make every call return; they are generous because they are a backstop, not a
+// latency target.
+const (
+	// grpcControlRPCDeadline bounds the polling and control RPCs, which are
+	// storage reads or durable control-request writes on the data plane.
+	grpcControlRPCDeadline = 60 * time.Second
+
+	// grpcHeavyRPCDeadline bounds the RPCs that do engine or live-schema work
+	// before they return. A deadline on Apply is an ambiguous dispatch outcome
+	// that the driver recovers through the idempotency key.
+	grpcHeavyRPCDeadline = 5 * time.Minute
+
+	// grpcStorageSchemaApplyDeadline bounds a storage convergence, which the
+	// data plane runs for up to the longest budget a request may name. The
+	// margin covers the response after the convergence stops at that budget.
+	grpcStorageSchemaApplyDeadline = apitypes.MaxStorageApplyTimeout + grpcControlRPCDeadline
+)
+
+// grpcMethodDeadline returns the default deadline for a Tern unary RPC.
+func grpcMethodDeadline(fullMethod string) time.Duration {
+	switch fullMethod {
+	case ternv1.Tern_Apply_FullMethodName,
+		ternv1.Tern_Plan_FullMethodName,
+		ternv1.Tern_PlanDiff_FullMethodName,
+		ternv1.Tern_CompareSchemaFileChange_FullMethodName,
+		ternv1.Tern_PullSchema_FullMethodName,
+		ternv1.Tern_Revert_FullMethodName,
+		ternv1.Tern_SkipRevert_FullMethodName,
+		ternv1.Tern_StorageSchemaPlan_FullMethodName:
+		return grpcHeavyRPCDeadline
+	case ternv1.Tern_StorageSchemaApply_FullMethodName:
+		return grpcStorageSchemaApplyDeadline
+	default:
+		return grpcControlRPCDeadline
+	}
+}
+
+// defaultRPCDeadlineInterceptor applies deadlineFor(method) to any unary RPC
+// whose context has no deadline. A caller that set its own deadline keeps it.
+func defaultRPCDeadlineInterceptor(deadlineFor func(fullMethod string) time.Duration) grpc.UnaryClientInterceptor {
+	return func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, deadlineFor(method))
+			defer cancel()
+		}
+		return invoker(ctx, method, req, reply, cc, opts...)
+	}
+}
 
 // NewGRPCClient creates a new gRPC client connected to the given address.
 //
@@ -247,22 +369,37 @@ func NewGRPCClient(config Config) (*GRPCClient, error) {
 		return nil, fmt.Errorf("split host:port from address %s: %w", config.Address, err)
 	}
 
-	conn, err := grpc.NewClient(
-		config.Address,
+	maxRecvMsgBytes := config.MaxRecvMsgBytes
+	if maxRecvMsgBytes <= 0 {
+		maxRecvMsgBytes = DefaultMaxRecvMsgBytes
+	}
+
+	opts := []grpc.DialOption{
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithAuthority(host),
-		grpc.WithDefaultServiceConfig(retryServiceConfig),
-	)
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxRecvMsgBytes)),
+		grpc.WithUnaryInterceptor(defaultRPCDeadlineInterceptor(grpcMethodDeadline)),
+	}
+	conn, err := grpc.NewClient(config.Address, append(opts, grpc.WithDefaultServiceConfig(retryServiceConfig))...)
 	if err != nil {
 		return nil, fmt.Errorf("dial %s: %w", config.Address, err)
 	}
+	// Connections dial lazily. A separate transport avoids hidden retries
+	// for plans whose PR authorization can be revoked between attempts.
+	guardedPlanConn, err := grpc.NewClient(config.Address, append(opts, grpc.WithDisableRetry())...)
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("dial guarded planner %s: %w", config.Address, err), conn.Close())
+	}
 
 	return &GRPCClient{
-		conn:    conn,
-		client:  ternv1.NewTernClient(conn),
-		address: config.Address,
-		storage: config.Storage,
-		logger:  config.Logger,
+		conn:              conn,
+		client:            ternv1.NewTernClient(conn),
+		guardedPlanConn:   guardedPlanConn,
+		guardedPlanClient: ternv1.NewTernClient(guardedPlanConn),
+		changeEventApp:    config.ChangeEventApp,
+		address:           config.Address,
+		storage:           config.Storage,
+		logger:            config.Logger,
 	}, nil
 }
 
@@ -310,10 +447,17 @@ func (c *GRPCClient) SetObserver(applyID int64, observer ProgressObserver) {
 		return
 	}
 	if c.observers == nil {
-		c.observers = make(map[int64]ProgressObserver)
+		c.observers = make(map[int64]*observerRegistration)
 	}
-	_, alreadyWatching := c.observers[applyID]
-	c.observers[applyID] = observer
+	existing, alreadyWatching := c.observers[applyID]
+	if alreadyWatching && samePointerObserver(existing.observer, observer) {
+		// Re-attaching the observer already registered, as routed calls do,
+		// is not a replacement: keep its registration so the poller does not
+		// hand it a terminal update it already received.
+		c.observerMu.Unlock()
+		return
+	}
+	c.observers[applyID] = &observerRegistration{observer: observer}
 	shouldStartPoller := c.storage != nil && !alreadyWatching
 	c.observerMu.Unlock()
 
@@ -322,17 +466,59 @@ func (c *GRPCClient) SetObserver(applyID int64, observer ProgressObserver) {
 	}
 }
 
-// Close closes the gRPC connection.
+// Close stops batching progress polls and closes the gRPC connection.
 func (c *GRPCClient) Close() error {
-	return c.conn.Close()
+	c.progressBatches.close()
+	err := c.conn.Close()
+	if c.guardedPlanConn != nil {
+		err = errors.Join(err, c.guardedPlanConn.Close())
+	}
+	return err
 }
 
 func (c *GRPCClient) Plan(ctx context.Context, req *ternv1.PlanRequest) (*ternv1.PlanResponse, error) {
+	if admit, ok := ctx.Value(planAdmissionKey{}).(func(context.Context) error); ok {
+		return guardedPlanRPC(ctx, admit, c.guardedPlanClient.Plan, req)
+	}
 	return c.client.Plan(ctx, req)
 }
 
 func (c *GRPCClient) PlanDiff(ctx context.Context, req *ternv1.PlanRequest) (*ternv1.PlanDiffResponse, error) {
+	if admit, ok := ctx.Value(planAdmissionKey{}).(func(context.Context) error); ok {
+		return guardedPlanRPC(ctx, admit, c.guardedPlanClient.PlanDiff, req)
+	}
 	return c.client.PlanDiff(ctx, req)
+}
+
+// CompareSchemaFileChange asks the remote data plane to compare one schema
+// file. A data plane that cannot compare files, including one that predates
+// the RPC, answers UNIMPLEMENTED, which is returned as
+// ErrCompareSchemaFileChangeUnsupported.
+func (c *GRPCClient) CompareSchemaFileChange(ctx context.Context, req *ternv1.CompareSchemaFileChangeRequest) (*ternv1.CompareSchemaFileChangeResponse, error) {
+	resp, err := c.client.CompareSchemaFileChange(ctx, req)
+	if status.Code(err) == codes.Unimplemented {
+		return nil, fmt.Errorf("remote data plane cannot compare schema files for database %s: %w: %w", req.GetDatabase(), ErrCompareSchemaFileChangeUnsupported, err)
+	}
+	return resp, err
+}
+
+// ResolveNamespaces asks the remote data plane which schema each namespace
+// addresses on a target. A data plane that predates the RPC answers
+// UNIMPLEMENTED, returned as ErrResolveNamespacesUnimplemented, and one whose
+// engine cannot resolve namespaces answers FAILED_PRECONDITION, returned as
+// ErrResolveNamespacesUnsupported.
+func (c *GRPCClient) ResolveNamespaces(ctx context.Context, req *ternv1.ResolveNamespacesRequest) (*ternv1.ResolveNamespacesResponse, error) {
+	resp, err := c.client.ResolveNamespaces(ctx, req)
+	switch status.Code(err) {
+	case codes.Unimplemented:
+		return nil, fmt.Errorf("remote data plane predates namespace resolution for database %s target %s: %w: %w", req.GetDatabase(), req.GetTarget(), ErrResolveNamespacesUnimplemented, err)
+	case codes.FailedPrecondition:
+		return nil, fmt.Errorf("remote data plane cannot resolve namespaces for database %s target %s: %w: %w", req.GetDatabase(), req.GetTarget(), ErrResolveNamespacesUnsupported, err)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("resolve namespaces for database %s target %s: %w", req.GetDatabase(), req.GetTarget(), err)
+	}
+	return resp, nil
 }
 
 func (c *GRPCClient) PullSchema(ctx context.Context, req *ternv1.PullSchemaRequest) (*ternv1.PullSchemaResponse, error) {
@@ -393,8 +579,58 @@ func (c *GRPCClient) consumePendingObserver() ProgressObserver {
 	return obs
 }
 
+// observerRegistration is one SetObserver call's entry in the observer map.
+// Each call allocates a new one, so a poller tells whether its observer was
+// replaced by comparing pointers. Comparing the observers themselves would
+// panic for an observer whose dynamic type is not comparable.
+type observerRegistration struct {
+	observer ProgressObserver
+}
+
+// samePointerObserver reports whether a and b are the same pointer observer.
+// Only pointers are compared: comparing other dynamic types as interface
+// values can panic.
+func samePointerObserver(a, b ProgressObserver) bool {
+	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
+	return va.Kind() == reflect.Pointer && vb.Kind() == reflect.Pointer &&
+		va.Type() == vb.Type() && va.Pointer() == vb.Pointer()
+}
+
+// defaultObserverHandoffGrace bounds how long the poller holds a stop back
+// from an observer registered while the stop's terminal update ran. A start
+// on a single-operation apply registers its observer before the drive moves
+// the row out of stopped, which takes a remote progress check and a remote
+// start. A row still stopped after the grace was not resumed, so the new
+// observer then receives the stop.
+const defaultObserverHandoffGrace = 2 * time.Minute
+
+// terminalHandoff records a stop the poller delivered to one observer before
+// moving on to the observer that replaced it during that update.
+type terminalHandoff struct {
+	reg      *observerRegistration
+	deadline time.Time
+}
+
+// observerPoll is one poller's state, kept outside the poll loop so a failed
+// poll can see which registration it was driving.
+type observerPoll struct {
+	// driving is the registration the poller last read.
+	driving *observerRegistration
+	// deliveringStop is set while the poller delivers a stop.
+	deliveringStop bool
+	handoff        *terminalHandoff
+}
+
 // getObserver returns the observer for an apply, or nil.
 func (c *GRPCClient) getObserver(applyID int64) ProgressObserver {
+	if reg := c.currentRegistration(applyID); reg != nil {
+		return reg.observer
+	}
+	return nil
+}
+
+// currentRegistration returns the apply's observer registration, or nil.
+func (c *GRPCClient) currentRegistration(applyID int64) *observerRegistration {
 	c.observerMu.RLock()
 	defer c.observerMu.RUnlock()
 	return c.observers[applyID]
@@ -405,6 +641,22 @@ func (c *GRPCClient) clearObserver(applyID int64) {
 	c.observerMu.Lock()
 	defer c.observerMu.Unlock()
 	delete(c.observers, applyID)
+}
+
+// clearObserverIfCurrent removes the observer for applyID only if reg is still
+// the registered one, and reports whether it removed it. SetObserver treats an
+// existing registration as proof that a poller is already running, so a poller
+// that is about to exit must not blindly delete the map entry — a newer
+// observer may have replaced its own between reads, and deleting that
+// replacement would leave it registered-looking but never polled.
+func (c *GRPCClient) clearObserverIfCurrent(applyID int64, reg *observerRegistration) bool {
+	c.observerMu.Lock()
+	defer c.observerMu.Unlock()
+	if c.observers[applyID] != reg {
+		return false
+	}
+	delete(c.observers, applyID)
+	return true
 }
 
 // logApplyEvent appends a control-plane apply log entry for gRPC applies. The
@@ -450,9 +702,23 @@ func (c *GRPCClient) logTaskStateTransition(ctx context.Context, applyID int64, 
 		message, oldState, task.State)
 }
 
+// remoteTaskStateChangeMessage names the table and, on a sharded target, the
+// shard whose task changed state, so a slow or failed shard can be found from
+// the apply's log. The old and new states are carried on the log entry itself
+// and rendered beside the message, so the message does not repeat them.
+func remoteTaskStateChangeMessage(task *storage.Task) string {
+	if task.Shard == "" {
+		return fmt.Sprintf("Remote task %s changed state", task.TableName)
+	}
+	return fmt.Sprintf("Remote task %s on shard %s changed state", task.TableName, task.Shard)
+}
+
+// logApplyWarning records a warning that changes no state, so the entry
+// carries no state pair: the log readers render one beside the message
+// whenever both states are set.
 func (c *GRPCClient) logApplyWarning(ctx context.Context, apply *storage.Apply, message string) {
 	c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelWarn, storage.LogEventError,
-		message, apply.State, apply.State)
+		message, "", "")
 }
 
 func remoteApplyStateDescription(remoteState ternv1.State) string {
@@ -469,8 +735,15 @@ func remoteApplyStateDescription(remoteState ternv1.State) string {
 // process that drives every apply. On a contained panic the observer is
 // cleared and the poller exits; the apply's drive is unaffected.
 func (c *GRPCClient) pollAndNotifyObserver(applyID int64) {
+	c.pollObserver(applyID, nil)
+}
+
+// pollObserver runs pollAndNotifyObserver's poll, starting from handoff when a
+// failed poll passes one on.
+func (c *GRPCClient) pollObserver(applyID int64, handoff *terminalHandoff) {
+	poll := &observerPoll{handoff: handoff}
 	err := panicsafe.Call(func() error {
-		c.notifyObserverUntilTerminal(applyID)
+		c.notifyObserverUntilTerminal(applyID, poll)
 		return nil
 	})
 	if err == nil {
@@ -481,7 +754,7 @@ func (c *GRPCClient) pollAndNotifyObserver(applyID int64) {
 		// The poll loop returns nothing, so only a contained panic reaches here
 		// today; keep the signal if that invariant changes.
 		c.baseLogger().Error("observer poll failed; progress and terminal notifications for this apply are stopped", "error", err)
-		c.clearObserver(applyID)
+		c.releaseFailedPoll(applyID, poll)
 		return
 	}
 	attrs := []any{
@@ -496,14 +769,54 @@ func (c *GRPCClient) pollAndNotifyObserver(applyID int64) {
 	}
 	c.baseLogger().Error("observer poll panicked; progress and terminal notifications for this apply are stopped", attrs...)
 	metrics.RecordRecoveredPanic(context.Background(), "observer_poll")
-	c.clearObserver(applyID)
+	c.releaseFailedPoll(applyID, poll)
+}
+
+// releaseFailedPoll clears the registration a failed poller was driving. A
+// start that registered a replacement during the failed callback found the
+// poller running and started none of its own, so the replacement gets a new
+// poller rather than being deleted. If the poll failed while delivering a
+// stop, the new poller holds that stop back from the replacement as the
+// failed one would have.
+func (c *GRPCClient) releaseFailedPoll(applyID int64, poll *observerPoll) {
+	if poll.driving == nil {
+		c.clearObserver(applyID)
+		return
+	}
+	if c.clearObserverIfCurrent(applyID, poll.driving) {
+		return
+	}
+	next := c.currentRegistration(applyID)
+	if next == nil {
+		return
+	}
+	var handoff *terminalHandoff
+	if poll.deliveringStop {
+		handoff = &terminalHandoff{reg: next, deadline: time.Now().Add(c.handoffGrace())}
+	}
+	c.baseLogger().Info("observer poll: observer replaced before its poll failed; starting a poll for the replacement",
+		"apply_row_id", applyID)
+	go c.pollObserver(applyID, handoff)
+}
+
+func (c *GRPCClient) handoffGrace() time.Duration {
+	if c.observerHandoffGrace == 0 {
+		return defaultObserverHandoffGrace
+	}
+	return c.observerHandoffGrace
 }
 
 // notifyObserverUntilTerminal is pollAndNotifyObserver's poll loop: it ticks
 // until the apply reaches a terminal state, the observer is cleared, or the
-// apply row disappears.
-func (c *GRPCClient) notifyObserverUntilTerminal(applyID int64) {
-	ticker := time.NewTicker(5 * time.Second)
+// apply row disappears. It records in poll the registration it is notifying,
+// so a failed poll clears only that one.
+func (c *GRPCClient) notifyObserverUntilTerminal(applyID int64, poll *observerPoll) {
+	interval := c.observerPollInterval
+	if interval == 0 {
+		interval = 5 * time.Second
+	}
+	grace := c.handoffGrace()
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	// Captured from the first successful load so a later transient load failure
@@ -518,11 +831,30 @@ func (c *GRPCClient) notifyObserverUntilTerminal(applyID int64) {
 	}
 
 	for range ticker.C {
-		obs := c.getObserver(applyID)
-		if obs == nil {
+		reg := c.currentRegistration(applyID)
+		if reg == nil {
 			// Observer was cleared — apply reached terminal state and
 			// OnTerminal already ran. Stop polling.
 			return
+		}
+		poll.driving = reg
+		obs := reg.observer
+
+		// An observer that permanently lost its apply lease to a newer owner
+		// will never publish again — the new owner's observer carries the
+		// apply from here — so ticking it further is pure storage load and log
+		// noise. Clear it and stop, but only while it is still the registered
+		// observer: if a newer registration already replaced it, leave the
+		// replacement in place and drive it on the next tick.
+		if sup, ok := obs.(supersededObserver); ok && sup.Superseded() {
+			if c.clearObserverIfCurrent(applyID, reg) {
+				c.baseLogger().Info("observer poll: observer superseded by a newer apply owner; stopping poll",
+					identArgs()...)
+				return
+			}
+			c.baseLogger().Info("observer poll: superseded observer already replaced by a newer registration; continuing with the replacement",
+				identArgs()...)
+			continue
 		}
 
 		// Load failures here are transient — the ticker retries on the next
@@ -551,11 +883,41 @@ func (c *GRPCClient) notifyObserverUntilTerminal(applyID int64) {
 		}
 
 		if state.IsTerminalApplyState(apply.State) {
+			stopped := state.IsState(apply.State, state.Apply.Stopped)
+			if handoff := poll.handoff; handoff != nil && handoff.reg == reg && stopped {
+				// The stop was already delivered to the observer this one
+				// replaced. A start can register before its drive moves the
+				// row out of stopped, so wait for the row to move rather
+				// than hand the new observer the stop and clear it.
+				if time.Now().Before(handoff.deadline) {
+					continue
+				}
+				c.applyLogger(apply).Warn("observer poll: apply still stopped after its replacement observer's grace; delivering the stop",
+					append(apply.MutableLogAttrs(), "grace", grace)...)
+			}
+			poll.deliveringStop = stopped
 			obs.OnTerminal(apply, tasks)
-			c.clearObserver(applyID)
-			return
+			poll.deliveringStop = false
+			// Starting a stopped apply registers a new observer, which can land
+			// while OnTerminal is still publishing the stop. That registration
+			// found this poller running and started none of its own, so clear
+			// only the observer just notified and keep driving a replacement.
+			if c.clearObserverIfCurrent(applyID, reg) {
+				return
+			}
+			if stopped {
+				if next := c.currentRegistration(applyID); next != nil {
+					poll.handoff = &terminalHandoff{reg: next, deadline: time.Now().Add(grace)}
+				}
+			}
+			c.applyLogger(apply).Info("observer poll: observer replaced during its terminal update; continuing with the replacement",
+				apply.MutableLogAttrs()...)
+			continue
 		}
 
+		// The apply has left stopped, so the stop the handoff holds back is
+		// over. A later stop is a new one, and its observer gets it at once.
+		poll.handoff = nil
 		obs.OnProgress(apply, tasks)
 	}
 }
@@ -576,6 +938,34 @@ func (c *GRPCClient) Cutover(ctx context.Context, req *ternv1.CutoverRequest) (*
 	return c.client.Cutover(ctx, req)
 }
 
+// StorageSchemaPlan forwards the storage-schema diff to the data plane this
+// client dials, so the answer is computed by that deployment's own binary
+// against that deployment's own storage database.
+//
+// A data plane running a release from before the RPC existed answers
+// Unimplemented. Naming the upgrade is the whole response an operator needs:
+// there is no second way to read that storage from here, and silently
+// answering from the control plane's storage instead would report the wrong
+// database as if it were the right one.
+func (c *GRPCClient) StorageSchemaPlan(ctx context.Context, req *ternv1.StorageSchemaPlanRequest) (*ternv1.StorageSchemaPlanResponse, error) {
+	resp, err := c.client.StorageSchemaPlan(ctx, req)
+	if status.Code(err) == codes.Unimplemented {
+		return nil, fmt.Errorf("selected data plane does not support storage schema reads; upgrade that data plane: %w", err)
+	}
+	return resp, err
+}
+
+// StorageSchemaApply forwards the convergence to the data plane this client
+// dials, which runs its own startup bootstrap against its own storage under
+// its own advisory lock. See StorageSchemaPlan for the Unimplemented case.
+func (c *GRPCClient) StorageSchemaApply(ctx context.Context, req *ternv1.StorageSchemaApplyRequest) (*ternv1.StorageSchemaApplyResponse, error) {
+	resp, err := c.client.StorageSchemaApply(ctx, req)
+	if status.Code(err) == codes.Unimplemented {
+		return nil, fmt.Errorf("selected data plane does not support storage schema convergence; upgrade that data plane: %w", err)
+	}
+	return resp, err
+}
+
 func (c *GRPCClient) processPendingCutoverControlRequest(ctx context.Context, apply *storage.Apply, scope applyTaskScope) error {
 	controlReq, err := pendingControlRequest(ctx, c.storage, apply, storage.ControlOperationCutover)
 	if err != nil {
@@ -585,6 +975,13 @@ func (c *GRPCClient) processPendingCutoverControlRequest(ctx context.Context, ap
 		return nil
 	}
 	logger := c.applyLogger(apply)
+	boundIDs, err := controlReq.CutoverOperationIDs()
+	if err != nil {
+		return fmt.Errorf("process pending gRPC cutover for apply %s: %w", apply.ApplyIdentifier, err)
+	}
+	if len(boundIDs) > 1 {
+		return c.processPendingRemoteCutoverSet(ctx, apply, scope, controlReq, boundIDs, logger)
+	}
 	if cutoverRequestResolvedByApplyState(apply.State) {
 		logger.InfoContext(ctx, "completing pending gRPC cutover request for resolved apply",
 			append(apply.MutableLogAttrs(), "requested_by", controlRequestCaller(controlReq))...)
@@ -593,7 +990,7 @@ func (c *GRPCClient) processPendingCutoverControlRequest(ctx context.Context, ap
 		return completePendingControlRequests(ctx, c.storage, apply, storage.ControlOperationCutover)
 	}
 	if cutoverRequestFailedByApplyState(apply.State) {
-		message := fmt.Sprintf("cutover request was not applied because apply is %s", apply.State)
+		message := cutoverNotAppliedMessage(apply.State)
 		if err := failPendingControlRequests(ctx, c.storage, apply, storage.ControlOperationCutover, message); err != nil {
 			return err
 		}
@@ -613,6 +1010,42 @@ func (c *GRPCClient) processPendingCutoverControlRequest(ctx context.Context, ap
 			append(apply.MutableLogAttrs(), "requested_by", controlRequestCaller(controlReq))...)
 		return nil
 	}
+	if scope.takesCutoverRequestInOrder() {
+		// The apply being ready says only that some member is parked. The
+		// Cutover call below goes to this drive's own remote apply, so the
+		// request is this drive's to take only when its own member is parked
+		// and no earlier member holds it; every other drive leaves it pending
+		// for the member that may take it.
+		turn, err := operationCutoverRequestTurn(ctx, c.storage, apply, scope, controlReq)
+		if err != nil {
+			return fmt.Errorf("check cutover turn for apply %s: %w", apply.ApplyIdentifier, err)
+		}
+		if !turn.ready {
+			attrs := append(apply.MutableLogAttrs(),
+				"requested_by", controlRequestCaller(controlReq),
+				"operation_deployment", scope.operation.Deployment,
+				"operation_target", scope.operation.Target,
+				"reason", turn.reason)
+			if turn.blocker != nil {
+				attrs = append(attrs,
+					"blocking_deployment", turn.blocker.Deployment,
+					"blocking_target", turn.blocker.Target,
+					"blocking_state", turn.blocker.State)
+			}
+			switch turn.settle {
+			case cutoverRequestLanded:
+				logger.InfoContext(ctx, "completing pending gRPC cutover request whose bound member has cut over", attrs...)
+				return completePendingControlRequests(ctx, c.storage, apply, storage.ControlOperationCutover)
+			case cutoverRequestEnded:
+				logger.WarnContext(ctx, "failing pending gRPC cutover request whose bound member ended without cutting over", attrs...)
+				return failPendingControlRequests(ctx, c.storage, apply, storage.ControlOperationCutover,
+					fmt.Sprintf("cutover request was not applied because the member it was accepted for is %s", turn.blocker.State))
+			case cutoverRequestUnsettled:
+				logger.InfoContext(ctx, "pending gRPC cutover request left for the member that may take it", attrs...)
+			}
+			return nil
+		}
+	}
 	remoteID := scope.remoteApplyID(apply)
 	if remoteID == "" {
 		message := "remote apply id is not available"
@@ -621,24 +1054,70 @@ func (c *GRPCClient) processPendingCutoverControlRequest(ctx context.Context, ap
 		}
 		return fmt.Errorf("process pending gRPC cutover for apply %s: %s", apply.ApplyIdentifier, message)
 	}
+	remoteOperationID, err := scope.remoteOperationScope()
+	if err != nil {
+		if failErr := failPendingControlRequests(ctx, c.storage, apply, storage.ControlOperationCutover, err.Error(), remoteID); failErr != nil {
+			return failErr
+		}
+		return fmt.Errorf("process pending gRPC cutover for apply %s: %w", apply.ApplyIdentifier, err)
+	}
+	if remoteOperationID != "" && !scope.takesCutoverRequestInOrder() {
+		// The Cutover call below is scoped to this drive's own remote
+		// operation, and the apply being ready says only that some member is
+		// parked. The request is this drive's to take only once its own member
+		// is parked; otherwise it stays pending for the parked sibling's drive.
+		parked, err := operationParkedAtCutover(ctx, c.storage, apply, scope)
+		if err != nil {
+			return fmt.Errorf("check cutover readiness of apply_operation %d of apply %s: %w", scope.applyOperationID, apply.ApplyIdentifier, err)
+		}
+		if !parked {
+			logger.InfoContext(ctx, "pending gRPC cutover request left for a parked sibling member; this member has not reached cutover",
+				append(apply.MutableLogAttrs(),
+					"requested_by", controlRequestCaller(controlReq),
+					"operation_deployment", scope.operation.Deployment,
+					"operation_key", scope.operation.OperationKey,
+					"remote_operation_id", remoteOperationID)...)
+			return nil
+		}
+	}
 	if stopReq, err := pendingControlRequest(ctx, c.storage, apply, storage.ControlOperationStop); err != nil {
 		return fmt.Errorf("check pending stop request before pending gRPC cutover for apply %s: %w", apply.ApplyIdentifier, err)
 	} else if stopReq != nil {
 		message := "schema change has a pending stop request; cutover is blocked until stop is processed"
 		return fmt.Errorf("process pending gRPC cutover for apply %s: %s", apply.ApplyIdentifier, message)
 	}
+	preCutoverState, err := preCutoverStateForRestore(ctx, c.storage, apply)
+	if err != nil {
+		return fmt.Errorf("process pending gRPC cutover for apply %s: %w", apply.ApplyIdentifier, err)
+	}
 	if err := markApplyCuttingOverForControlRequest(ctx, c.storage, apply, logger); err != nil {
 		return err
 	}
 	resp, err := c.client.Cutover(ctx, &ternv1.CutoverRequest{
-		ApplyId:     remoteID,
-		Environment: apply.Environment,
-		Caller:      controlReq.RequestedBy,
+		ApplyId:          remoteID,
+		Environment:      apply.Environment,
+		Caller:           controlReq.RequestedBy,
+		ApplyOperationId: remoteOperationID,
 	})
+	// Each branch where the data plane did not take the cutover restores the
+	// pre-cutover state before failing the request; if the restore write fails,
+	// the request stays pending so the next drive re-sends the cutover rather
+	// than leaving the apply wedged. A call with no answer restores nothing,
+	// since the swap may already be under way.
 	if err != nil {
+		if isAmbiguousRemoteCallError(err) {
+			// The data plane records a cutover durably on receipt and answers a
+			// re-sent one as already pending, so a call that ended without an
+			// answer leaves the request pending for the next drive to re-send.
+			// Failing it would tell the operator the cutover did not take
+			// effect while the swap may already be under way.
+			logger.WarnContext(ctx, "remote cutover call ended without an answer; the cutover request stays pending and the next drive re-sends it",
+				append(apply.MutableLogAttrs(), "requested_by", controlRequestCaller(controlReq), "remote_apply_id", remoteID, "error", err)...)
+			return fmt.Errorf("request remote gRPC cutover for apply %s remote %s: outcome unknown, request left pending: %w", apply.ApplyIdentifier, remoteID, err)
+		}
 		errorMessage := fmt.Sprintf("remote cutover failed: %v", err)
-		if failErr := failPendingControlRequests(ctx, c.storage, apply, storage.ControlOperationCutover, errorMessage, remoteID); failErr != nil {
-			return fmt.Errorf("request remote gRPC cutover for apply %s remote %s: %w; fail pending cutover request: %w", apply.ApplyIdentifier, remoteID, err, failErr)
+		if failErr := failUnacceptedCutoverRequest(ctx, c.storage, apply, preCutoverState, errorMessage, logger, remoteID); failErr != nil {
+			return fmt.Errorf("request remote gRPC cutover for apply %s remote %s: %w; %w", apply.ApplyIdentifier, remoteID, err, failErr)
 		}
 		c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelError, storage.LogEventError,
 			fmt.Sprintf("Remote cutover failed for apply %s (remote %s)%s: %v", apply.ApplyIdentifier, remoteID, callerApplyLogSuffix(controlRequestCaller(controlReq)), err), "", "")
@@ -646,8 +1125,8 @@ func (c *GRPCClient) processPendingCutoverControlRequest(ctx context.Context, ap
 	}
 	if resp == nil {
 		errorMessage := "the data plane returned neither a response nor an error"
-		if err := failPendingControlRequests(ctx, c.storage, apply, storage.ControlOperationCutover, errorMessage, remoteID); err != nil {
-			return err
+		if err := failUnacceptedCutoverRequest(ctx, c.storage, apply, preCutoverState, errorMessage, logger, remoteID); err != nil {
+			return fmt.Errorf("request remote gRPC cutover for apply %s remote %s: %s: %w", apply.ApplyIdentifier, remoteID, errorMessage, err)
 		}
 		c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelError, storage.LogEventError,
 			fmt.Sprintf("Remote cutover returned no response for apply %s (remote %s)%s", apply.ApplyIdentifier, remoteID, callerApplyLogSuffix(controlRequestCaller(controlReq))), "", "")
@@ -655,8 +1134,8 @@ func (c *GRPCClient) processPendingCutoverControlRequest(ctx context.Context, ap
 	}
 	if !resp.Accepted {
 		errorMessage := controlRefusalMessage(storage.ControlOperationCutover, resp.ErrorMessage)
-		if err := failPendingControlRequests(ctx, c.storage, apply, storage.ControlOperationCutover, errorMessage, remoteID); err != nil {
-			return err
+		if err := failUnacceptedCutoverRequest(ctx, c.storage, apply, preCutoverState, errorMessage, logger, remoteID); err != nil {
+			return fmt.Errorf("request remote gRPC cutover for apply %s remote %s: %s: %w", apply.ApplyIdentifier, remoteID, errorMessage, err)
 		}
 		c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelError, storage.LogEventError,
 			fmt.Sprintf("Remote cutover was not accepted for apply %s (remote %s)%s: %s", apply.ApplyIdentifier, remoteID, callerApplyLogSuffix(controlRequestCaller(controlReq)), errorMessage), "", "")
@@ -695,10 +1174,9 @@ func (c *GRPCClient) processPendingSkipRevertControlRequest(ctx context.Context,
 		return nil
 	}
 	// Skip-revert is only meaningful in the revert window. Once the apply has
-	// left it (finalized, reverted, …) the request is moot — complete it so it
-	// does not linger.
+	// left it, the outcome it reaches answers the request.
 	if !state.IsState(apply.State, state.Apply.RevertWindow) {
-		return completePendingControlRequests(ctx, c.storage, apply, storage.ControlOperationSkipRevert)
+		return settlePendingRevertPhaseRequestOutsideWindow(ctx, c.storage, c.baseLogger(), apply, storage.ControlOperationSkipRevert)
 	}
 	resp, err := c.client.SkipRevert(ctx, &ternv1.SkipRevertRequest{
 		ApplyId:     remoteID,
@@ -741,11 +1219,10 @@ func (c *GRPCClient) processPendingRevertControlRequest(ctx context.Context, app
 	if controlReq == nil {
 		return nil
 	}
-	// Revert is only meaningful in the revert window. Once the apply has left it
-	// (finalized, reverted, …) the request is moot — complete it so it does not
-	// linger.
+	// Revert is only meaningful in the revert window. Once the apply has left
+	// it, the outcome it reaches answers the request.
 	if !state.IsState(apply.State, state.Apply.RevertWindow) {
-		return completePendingControlRequests(ctx, c.storage, apply, storage.ControlOperationRevert)
+		return settlePendingRevertPhaseRequestOutsideWindow(ctx, c.storage, c.baseLogger(), apply, storage.ControlOperationRevert)
 	}
 	resp, err := c.client.Revert(ctx, &ternv1.RevertRequest{
 		ApplyId:     remoteID,
@@ -793,8 +1270,8 @@ func logOperationDriveLeavesParentCancel(logger *slog.Logger, apply *storage.App
 // while the schema change keeps running and the operator's command never
 // resolves. Failing it with the stated reason ends that loop.
 //
-// The refusal means the operation did not take effect, so this reports the
-// request as not handled, and it drops the resolved request's send-gate entry
+// The refusal means the operation did not take effect, so this keeps the
+// caller's drive going, and it drops the resolved request's send-gate entry
 // so a re-issued command transmits at once. There is one control request row
 // per apply and operation, and re-requesting reuses that row rather than
 // inserting a new one, so the send gate would otherwise still hold the failed
@@ -807,10 +1284,9 @@ func logOperationDriveLeavesParentCancel(logger *slog.Logger, apply *storage.App
 // caller's — a drive that reported the same sentence twice per tick would read
 // as two drives. It records the transmission on its way out: the request stays
 // pending by design there, so without the record every later tick would re-send
-// a command already refused. It reports the request as not handled for the same
-// reason the resolving branch does, which matters more here: an operation-only
-// drive returning handled would stand its whole drive step down over a refusal
-// that changed nothing.
+// a command already refused. It keeps the caller's drive going for the same
+// reason the resolving branch does, which matters more here: standing down
+// would stand the whole drive step down over a refusal that changed nothing.
 func (c *GRPCClient) failRefusedControlRequest(ctx context.Context, logger *slog.Logger, apply *storage.Apply, operation storage.ControlOperation, eventType string, controlReq *storage.ApplyControlRequest, scope applyTaskScope, remoteID, errorMessage string) (bool, error) {
 	message := controlRefusalMessage(operation, errorMessage)
 	if scope.suppressesDirectParentApplyWrites() {
@@ -821,7 +1297,7 @@ func (c *GRPCClient) failRefusedControlRequest(ctx context.Context, logger *slog
 				"apply_operation_id", scope.applyOperationID,
 				"remote_apply_id", remoteID,
 				"error_message", message)...)
-		c.controlSendGate.recordSend(controlReq.ID, time.Now())
+		c.controlSendGate.recordSend(controlReq, time.Now())
 		return false, nil
 	}
 	logger.WarnContext(ctx, "the data plane refused the pending control request; the schema change continues and settles on its own",
@@ -836,13 +1312,28 @@ func (c *GRPCClient) failRefusedControlRequest(ctx context.Context, logger *slog
 	c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelWarn, eventType,
 		fmt.Sprintf("Pending %s request rejected by the data plane: %s%s", operation, apply.OperatorFacingMessage(message, remoteID), callerApplyLogSuffix(controlRequestCaller(controlReq))), "", "")
 	if err := failPendingControlRequests(ctx, c.storage, apply, operation, message, remoteID); err != nil {
-		return true, fmt.Errorf("request remote gRPC %s for apply %s remote %s: refused with %q; fail pending %s request: %w", operation, apply.ApplyIdentifier, remoteID, message, operation, err)
+		// Whether or not the request resolved, the refusal already decided that
+		// nothing took effect, so the drive is owed the same answer.
+		return false, fmt.Errorf("request remote gRPC %s for apply %s remote %s: refused with %q; fail pending %s request: %w", operation, apply.ApplyIdentifier, remoteID, message, operation, err)
 	}
 	c.controlSendGate.clear(controlReq.ID)
 	return false, nil
 }
 
-func (c *GRPCClient) processPendingStopControlRequest(ctx context.Context, apply *storage.Apply, scope applyTaskScope) (bool, error) {
+// processPendingStopControlRequest consumes a durable stop request against this
+// apply. Its return answers one question, and it is a question about the drive
+// rather than about the request: whether this drive step must stand down and
+// let the apply settle. Whether the request was resolved is a separate fact the
+// return does not carry, and on this client the two are especially loose,
+// because only a drive that owns the shared apply-level request resolves it: an
+// operation-only drive leaves it pending for the operator projection whether it
+// stands down or keeps going, and several branches stand down over a request
+// they deliberately left pending. Nor does the return mean the stop took
+// effect: an accepted stop the data plane is still working through keeps the
+// drive going, and a completed stop with a start already queued keeps it going
+// so the same claim resumes from there. So a new branch owes the drive an
+// answer about its own disposition, not about its bookkeeping.
+func (c *GRPCClient) processPendingStopControlRequest(ctx context.Context, apply *storage.Apply, scope applyTaskScope) (standDown bool, err error) {
 	controlReq, err := pendingControlRequest(ctx, c.storage, apply, storage.ControlOperationStop)
 	if err != nil {
 		return false, err
@@ -871,7 +1362,7 @@ func (c *GRPCClient) processPendingStopControlRequest(ctx context.Context, apply
 			logOperationDriveLeavesParentStop(logger, apply, scope)
 			return true, nil
 		}
-	} else if completed, err := completePendingRequestIfStoredApplyResolved(ctx, c.storage, apply, storage.ControlOperationStop); err != nil {
+	} else if completed, err := completePendingStopIfStoredApplyResolved(ctx, c.storage, logger, apply); err != nil {
 		return true, err
 	} else if completed {
 		logger.InfoContext(ctx, "completing pending gRPC stop request for resolved apply",
@@ -894,7 +1385,7 @@ func (c *GRPCClient) processPendingStopControlRequest(ctx context.Context, apply
 			append(apply.MutableLogAttrs(), "requested_by", controlRequestCaller(controlReq))...)
 		c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelInfo, storage.LogEventStopRequested,
 			fmt.Sprintf("Pending remote stop request completed for terminal apply%s", callerApplyLogSuffix(controlRequestCaller(controlReq))), "", "")
-		if err := completePendingControlRequests(ctx, c.storage, apply, storage.ControlOperationStop); err != nil {
+		if err := completePendingStopControlRequest(ctx, c.storage, logger, apply); err != nil {
 			return true, err
 		}
 		c.controlSendGate.clear(controlReq.ID)
@@ -908,7 +1399,7 @@ func (c *GRPCClient) processPendingStopControlRequest(ctx context.Context, apply
 	// The data plane stores the stop durably on first receipt and its own
 	// driver consumes it, so retransmission is redelivery insurance on a bounded
 	// cadence — not a per-tick send (see the cancel counterpart).
-	if now := time.Now(); c.controlSendGate.shouldSend(controlReq.ID, now) {
+	if now := time.Now(); c.controlSendGate.shouldSend(controlReq, now) {
 		resp, err := c.client.Stop(ctx, &ternv1.StopRequest{
 			ApplyId:     remoteID,
 			Environment: apply.Environment,
@@ -928,7 +1419,7 @@ func (c *GRPCClient) processPendingStopControlRequest(ctx context.Context, apply
 		if !resp.Accepted {
 			return c.failRefusedControlRequest(ctx, logger, apply, storage.ControlOperationStop, storage.LogEventStopRequested, controlReq, scope, remoteID, resp.ErrorMessage)
 		}
-		if c.controlSendGate.recordSend(controlReq.ID, now) {
+		if c.controlSendGate.recordSend(controlReq, now) {
 			c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelInfo, storage.LogEventStopRequested,
 				fmt.Sprintf("Remote stop accepted for apply %s%s", remoteID, callerApplyLogSuffix(controlRequestCaller(controlReq))), "", "")
 		} else {
@@ -936,7 +1427,7 @@ func (c *GRPCClient) processPendingStopControlRequest(ctx context.Context, apply
 		}
 	}
 
-	progress, err := c.controlPathProgress(ctx, apply, remoteID)
+	progress, err := c.controlPathProgress(ctx, apply, remoteID, scope)
 	if err != nil {
 		return true, fmt.Errorf("sync remote gRPC stop for apply %s remote %s: %w", apply.ApplyIdentifier, remoteID, err)
 	}
@@ -969,7 +1460,7 @@ func (c *GRPCClient) processPendingStopControlRequest(ctx context.Context, apply
 			logOperationDriveLeavesParentStop(logger, apply, scope)
 			return true, nil
 		}
-		if err := completePendingControlRequests(ctx, c.storage, apply, storage.ControlOperationStop); err != nil {
+		if err := completePendingStopControlRequest(ctx, c.storage, logger, apply); err != nil {
 			return true, err
 		}
 		c.controlSendGate.clear(controlReq.ID)
@@ -998,7 +1489,11 @@ func (c *GRPCClient) processPendingStopControlRequest(ctx context.Context, apply
 	return false, nil
 }
 
-func (c *GRPCClient) processPendingCancelControlRequest(ctx context.Context, apply *storage.Apply, scope applyTaskScope) (bool, error) {
+// processPendingCancelControlRequest consumes a durable cancel request against
+// this apply. Its return follows the same contract as the stop counterpart:
+// standDown reports what this drive step must do, which is independent of both
+// whether the request was resolved and whether a cancel took effect.
+func (c *GRPCClient) processPendingCancelControlRequest(ctx context.Context, apply *storage.Apply, scope applyTaskScope) (standDown bool, err error) {
 	controlReq, err := pendingControlRequest(ctx, c.storage, apply, storage.ControlOperationCancel)
 	if err != nil {
 		return false, err
@@ -1012,7 +1507,7 @@ func (c *GRPCClient) processPendingCancelControlRequest(ctx context.Context, app
 			logOperationDriveLeavesParentCancel(logger, apply, scope)
 			return true, nil
 		}
-		if err := completePendingControlRequests(ctx, c.storage, apply, storage.ControlOperationCancel); err != nil {
+		if err := settlePendingCancelForTerminalApply(ctx, c.storage, c.baseLogger(), apply); err != nil {
 			return true, err
 		}
 		c.controlSendGate.clear(controlReq.ID)
@@ -1027,7 +1522,7 @@ func (c *GRPCClient) processPendingCancelControlRequest(ctx context.Context, app
 	// cadence — not a per-tick send, which floods the data plane with duplicate
 	// cancels and the apply log with duplicate accept events while the remote
 	// works (or fails) to consume the first one.
-	if now := time.Now(); c.controlSendGate.shouldSend(controlReq.ID, now) {
+	if now := time.Now(); c.controlSendGate.shouldSend(controlReq, now) {
 		resp, err := c.client.Cancel(ctx, &ternv1.CancelRequest{ApplyId: remoteID, Environment: apply.Environment, Caller: controlReq.RequestedBy})
 		if err != nil {
 			if completed, completeErr := c.completeRemoteCancelFromTerminalProgress(ctx, apply, controlReq, scope); completeErr == nil && completed {
@@ -1043,14 +1538,14 @@ func (c *GRPCClient) processPendingCancelControlRequest(ctx context.Context, app
 		if !resp.Accepted {
 			return c.failRefusedControlRequest(ctx, logger, apply, storage.ControlOperationCancel, storage.LogEventCancelRequested, controlReq, scope, remoteID, resp.ErrorMessage)
 		}
-		if c.controlSendGate.recordSend(controlReq.ID, now) {
+		if c.controlSendGate.recordSend(controlReq, now) {
 			c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelInfo, storage.LogEventCancelRequested,
 				fmt.Sprintf("Remote cancel accepted for apply %s%s", remoteID, callerApplyLogSuffix(controlRequestCaller(controlReq))), "", "")
 		} else {
 			logRemoteControlResend(ctx, logger, apply, controlReq, now)
 		}
 	}
-	progress, err := c.controlPathProgress(ctx, apply, remoteID)
+	progress, err := c.controlPathProgress(ctx, apply, remoteID, scope)
 	if err != nil {
 		return true, fmt.Errorf("sync remote gRPC cancel for apply %s remote %s: %w", apply.ApplyIdentifier, remoteID, err)
 	}
@@ -1081,7 +1576,7 @@ func (c *GRPCClient) processPendingCancelControlRequest(ctx context.Context, app
 			logOperationDriveLeavesParentCancel(logger, apply, scope)
 			return true, nil
 		}
-		if err := completePendingControlRequests(ctx, c.storage, apply, storage.ControlOperationCancel); err != nil {
+		if err := settlePendingCancelForTerminalApply(ctx, c.storage, c.baseLogger(), apply); err != nil {
 			return true, err
 		}
 		c.controlSendGate.clear(controlReq.ID)
@@ -1120,12 +1615,12 @@ func (c *GRPCClient) processPendingCancelControlRequest(ctx context.Context, app
 // apply whose response was lost. Settling locally would report the change
 // stopped or cancelled while it kept running on the target, and because that
 // leaves the apply terminal, nothing would ever revisit it to find out. So this
-// reports the request unhandled and lets the drive continue to the dispatch
-// ambiguity guard, which fails the apply closed and fails the pending stop and
-// cancel requests with the same ambiguity message, so the operator sees the
-// rejection rather than a command no later claim would ever answer. The guard
-// is where this apply was headed regardless — a pending request must not be
-// what routes around it.
+// declines to stand the drive down and lets it continue to the dispatch
+// replay, which re-sends the dispatch under its original idempotency key. Once
+// the replay recovers the remote apply id, the poll delivers the request to the
+// remote apply that actually exists. If the replay is refused, the work fails
+// closed and the pending stop and cancel fail with it, so the operator sees the
+// rejection rather than a command no later claim would ever answer.
 //
 // The request must never be answered with an error here: it stays pending across
 // the error, so every later claim would abort at this same point and the apply
@@ -1134,7 +1629,7 @@ func (c *GRPCClient) settleUndispatchedControlRequest(ctx context.Context, apply
 	logger := c.applyLogger(apply)
 	caller := controlRequestCaller(controlReq)
 	if !undispatchedControlRequestSettlesLocally(apply, scope) {
-		logger.WarnContext(ctx, "leaving pending gRPC control request to the dispatch ambiguity guard; remote dispatch state is ambiguous so the request cannot be satisfied locally",
+		logger.WarnContext(ctx, "leaving pending gRPC control request for the dispatch replay; an earlier dispatch may have created a remote apply, so the request cannot be satisfied locally",
 			append(apply.MutableLogAttrs(),
 				"control_operation", terminalization.controlOperation,
 				"requested_by", caller,
@@ -1155,8 +1650,14 @@ func (c *GRPCClient) settleUndispatchedControlRequest(ctx context.Context, apply
 	if err := c.terminalizeUndispatchedApply(ctx, apply, caller, scope, terminalization); err != nil {
 		return true, err
 	}
-	if err := completePendingControlRequests(ctx, c.storage, apply, terminalization.controlOperation); err != nil {
-		return true, err
+	var completeErr error
+	if terminalization.controlOperation == storage.ControlOperationStop {
+		completeErr = completePendingStopControlRequest(ctx, c.storage, logger, apply)
+	} else {
+		completeErr = completePendingControlRequests(ctx, c.storage, apply, terminalization.controlOperation)
+	}
+	if completeErr != nil {
+		return true, completeErr
 	}
 	c.controlSendGate.clear(controlReq.ID)
 	return true, nil
@@ -1167,11 +1668,8 @@ func (c *GRPCClient) settleUndispatchedControlRequest(ctx context.Context, apply
 // reconciles a terminal remote ends the drive, so the regular poll loop never
 // runs again: a rejection the data plane settled after the last regular poll
 // reaches the operator only if it is mirrored from here.
-func (c *GRPCClient) controlPathProgress(ctx context.Context, apply *storage.Apply, remoteID string) (*ternv1.ProgressResponse, error) {
-	progress, err := c.client.Progress(ctx, &ternv1.ProgressRequest{
-		ApplyId:     remoteID,
-		Environment: apply.Environment,
-	})
+func (c *GRPCClient) controlPathProgress(ctx context.Context, apply *storage.Apply, remoteID string, scope applyTaskScope) (*ternv1.ProgressResponse, error) {
+	progress, err := c.remoteProgress(ctx, apply, scope, remoteID)
 	if err != nil {
 		return nil, err
 	}
@@ -1179,9 +1677,13 @@ func (c *GRPCClient) controlPathProgress(ctx context.Context, apply *storage.App
 	return progress, nil
 }
 
-func (c *GRPCClient) processPendingCancelOrStopControlRequest(ctx context.Context, apply *storage.Apply, scope applyTaskScope) (bool, error) {
-	if handled, err := c.processPendingCancelControlRequest(ctx, apply, scope); handled || err != nil {
-		return handled, err
+// processPendingCancelOrStopControlRequest consumes whichever of the two the
+// operator issued, cancel first because it is the stronger intent. standDown
+// carries whichever processor answered, so the drive stands down only when the
+// apply is really settling stopped or cancelled.
+func (c *GRPCClient) processPendingCancelOrStopControlRequest(ctx context.Context, apply *storage.Apply, scope applyTaskScope) (standDown bool, err error) {
+	if standDown, err := c.processPendingCancelControlRequest(ctx, apply, scope); standDown || err != nil {
+		return standDown, err
 	}
 	return c.processPendingStopControlRequest(ctx, apply, scope)
 }
@@ -1192,7 +1694,7 @@ func (c *GRPCClient) completeRemoteStopFromTerminalProgress(ctx context.Context,
 	// tracks its remote apply on the operation, not on the parent apply's
 	// ExternalID.
 	remoteID := scope.remoteApplyID(apply)
-	progress, err := c.controlPathProgress(ctx, apply, remoteID)
+	progress, err := c.controlPathProgress(ctx, apply, remoteID, scope)
 	if err != nil {
 		logger.WarnContext(ctx, "remote gRPC stop error could not be reconciled from progress",
 			append(apply.MutableLogAttrs(),
@@ -1236,7 +1738,7 @@ func (c *GRPCClient) completeRemoteStopFromTerminalProgress(ctx context.Context,
 		logOperationDriveLeavesParentStop(logger, apply, scope)
 		return true, nil
 	}
-	if err := completePendingControlRequests(ctx, c.storage, apply, storage.ControlOperationStop); err != nil {
+	if err := completePendingStopControlRequest(ctx, c.storage, logger, apply); err != nil {
 		return false, err
 	}
 	c.controlSendGate.clear(controlReq.ID)
@@ -1260,7 +1762,7 @@ func (c *GRPCClient) completeRemoteCancelFromTerminalProgress(ctx context.Contex
 	// tracks its remote apply on the operation, not on the parent apply's
 	// ExternalID.
 	remoteID := scope.remoteApplyID(apply)
-	progress, err := c.controlPathProgress(ctx, apply, remoteID)
+	progress, err := c.controlPathProgress(ctx, apply, remoteID, scope)
 	if err != nil {
 		logger.WarnContext(ctx, "remote gRPC cancel error could not be reconciled from progress",
 			append(apply.MutableLogAttrs(),
@@ -1316,12 +1818,19 @@ func (c *GRPCClient) completeRemoteCancelFromTerminalProgress(ctx context.Contex
 		logOperationDriveLeavesParentCancel(logger, apply, scope)
 		return true, nil
 	}
-	if err := completePendingControlRequests(ctx, c.storage, apply, storage.ControlOperationCancel); err != nil {
+	// The settle writes the apply event that tells the operator whether their
+	// cancel took effect. What it cannot say is that this outcome was recovered
+	// from the remote's progress after the Cancel call itself errored, which is
+	// the context someone triaging the failed call needs.
+	logger.InfoContext(ctx, "remote gRPC cancel error reconciled from terminal progress; settling the durable cancel request",
+		append(apply.MutableLogAttrs(),
+			"remote_apply_id", remoteID,
+			"requested_by", controlRequestCaller(controlReq),
+			"remote_state", remoteState)...)
+	if err := settlePendingCancelForTerminalApply(ctx, c.storage, c.baseLogger(), apply); err != nil {
 		return false, err
 	}
 	c.controlSendGate.clear(controlReq.ID)
-	c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelInfo, storage.LogEventCancelRequested,
-		fmt.Sprintf("Remote cancel request completed from terminal progress (remote state: %s) after cancel error%s", remoteState, callerApplyLogSuffix(controlRequestCaller(controlReq))), "", "")
 	return true, nil
 }
 
@@ -1345,7 +1854,7 @@ type undispatchedTerminalization struct {
 
 // stopUndispatchedTerminalization is how a stop settles undispatched work. A
 // stop is resumable on database types that can pause a change and terminal on
-// those that cannot, so the states follow stopTerminatesChange.
+// those that cannot, so the states follow StopTerminatesChange.
 func stopUndispatchedTerminalization(databaseType string) undispatchedTerminalization {
 	terminalization := undispatchedTerminalization{
 		taskState:        state.Task.Stopped,
@@ -1355,7 +1864,7 @@ func stopUndispatchedTerminalization(databaseType string) undispatchedTerminaliz
 		verb:             "stopped",
 		controlOperation: storage.ControlOperationStop,
 	}
-	if stopTerminatesChange(databaseType) {
+	if StopTerminatesChange(databaseType) {
 		terminalization.taskState = state.Task.Cancelled
 		terminalization.applyState = state.Apply.Cancelled
 		terminalization.operationState = state.ApplyOperation.Cancelled
@@ -1415,6 +1924,7 @@ func (c *GRPCClient) terminalizeUndispatchedApply(ctx context.Context, apply *st
 	if err := c.storage.Applies().Update(ctx, apply); err != nil {
 		return fmt.Errorf("update undispatched %s gRPC apply %s: %w", terminalization.controlOperation, apply.ApplyIdentifier, err)
 	}
+	releaseActiveApplyForDriveOutcome(ctx, apply, oldState)
 	c.logApplyStateTransition(ctx, apply, storage.LogLevelInfo, fmt.Sprintf("Remote apply %s before dispatch: %s%s", terminalization.verb, apply.State, callerApplyLogSuffix(caller)), oldState)
 	return nil
 }
@@ -1430,56 +1940,80 @@ func (c *GRPCClient) terminalizeUndispatchedApplyOperation(ctx context.Context, 
 		return fmt.Errorf("undispatched operation %s for apply %s requires multi-operation scope", terminalization.controlOperation, apply.ApplyIdentifier)
 	}
 	op := scope.operation
+	logger := c.applyLogger(apply)
+	oldState, err := c.settleUndispatchedOperationRows(ctx, apply, scope, terminalization.taskState, terminalization.operationState,
+		"requested_by", caller, "control_operation", terminalization.controlOperation)
+	if err != nil {
+		return fmt.Errorf("settle undispatched operation %s %s: %w", terminalization.controlOperation, apply.ApplyIdentifier, err)
+	}
+	logger.InfoContext(ctx, "settled undispatched multi-operation gRPC apply operation; apply-level control request remains pending for siblings",
+		append(apply.MutableLogAttrs(),
+			"apply_operation_id", op.ID,
+			"operation_deployment", op.Deployment,
+			"requested_by", caller,
+			"control_operation", terminalization.controlOperation,
+			"old_operation_state", oldState,
+			"new_operation_state", terminalization.operationState)...)
+	c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelInfo, terminalization.logEvent,
+		fmt.Sprintf("Remote apply operation %d (deployment %s) %s before dispatch: %s%s; pending apply %s request remains for sibling operations", op.ID, op.Deployment, terminalization.verb, terminalization.operationState, callerApplyLogSuffix(caller), terminalization.controlOperation), "", "")
+	return nil
+}
+
+// settleUndispatchedOperationRows moves an undispatched operation's tasks and
+// its operation row to the given states, in control-plane storage alone, and
+// returns the operation's state before the write. Tasks already terminal are
+// left as they are, and the line logged for each carries reasonAttrs, which
+// say why the operation is being settled. The parent apply is never written:
+// in a multi-operation apply the rollout projection derives it from its
+// operations.
+func (c *GRPCClient) settleUndispatchedOperationRows(ctx context.Context, apply *storage.Apply, scope applyTaskScope, taskState, operationState string, reasonAttrs ...any) (string, error) {
+	op := scope.operation
 	now := time.Now()
 	tasks, err := c.loadApplyTasks(ctx, apply, scope)
 	if err != nil {
-		return fmt.Errorf("load tasks for undispatched operation %s %s apply_operation %d: %w", terminalization.controlOperation, apply.ApplyIdentifier, op.ID, err)
+		return "", fmt.Errorf("load tasks for apply_operation %d: %w", op.ID, err)
 	}
 	logger := c.applyLogger(apply)
 	for _, task := range tasks {
 		if state.IsTerminalTaskState(task.State) {
-			logger.InfoContext(ctx, "leaving terminal gRPC task unchanged while settling an undispatched operation's control request",
-				"apply_operation_id", op.ID,
-				"deployment", op.Deployment,
-				"task_id", task.TaskIdentifier,
-				"table", task.TableName,
-				"task_state", task.State,
-				"control_operation", terminalization.controlOperation)
+			logger.InfoContext(ctx, "leaving terminal gRPC task unchanged while settling an undispatched operation",
+				append(append(apply.MutableLogAttrs(),
+					"apply_operation_id", op.ID,
+					"operation_deployment", op.Deployment,
+					"task_id", task.TaskIdentifier,
+					"table", task.TableName,
+					"task_state", task.State,
+					"settled_task_state", taskState),
+					reasonAttrs...)...)
 			continue
 		}
-		task.State = terminalization.taskState
-		if state.IsState(terminalization.taskState, state.Task.Cancelled) {
+		task.State = taskState
+		if state.IsState(taskState, state.Task.Cancelled) {
 			task.CompletedAt = &now
 		}
 		task.UpdatedAt = now
 		if err := c.storage.Tasks().Update(ctx, task); err != nil {
-			return fmt.Errorf("update task %s for undispatched operation %s %s apply_operation %d: %w", task.TaskIdentifier, terminalization.controlOperation, apply.ApplyIdentifier, op.ID, err)
+			// Tasks settled before this one stay settled, so the operation's
+			// task set is only partly settled. ErrTaskVerdictRefused leaves the
+			// operation row as found and claimable rather than derived from it.
+			return "", fmt.Errorf("%w: update task %s of apply_operation %d to %s: %w", ErrTaskVerdictRefused, task.TaskIdentifier, op.ID, taskState, err)
 		}
 	}
 	oldState := op.State
-	if state.IsState(terminalization.operationState, state.ApplyOperation.Cancelled) {
-		if err := c.storage.ApplyOperations().MarkTerminal(ctx, op.ID, terminalization.operationState); err != nil {
-			return fmt.Errorf("mark undispatched gRPC apply_operation %d cancelled for apply %s: %w", op.ID, apply.ApplyIdentifier, err)
+	if state.IsState(operationState, state.ApplyOperation.Cancelled) {
+		if err := c.storage.ApplyOperations().MarkTerminal(ctx, op.ID, operationState); err != nil {
+			return "", fmt.Errorf("mark apply_operation %d %s: %w", op.ID, operationState, err)
 		}
 		op.CompletedAt = &now
 	} else {
-		if err := c.storage.ApplyOperations().UpdateState(ctx, op.ID, terminalization.operationState); err != nil {
-			return fmt.Errorf("mark undispatched gRPC apply_operation %d %s for apply %s: %w", op.ID, terminalization.controlOperation, apply.ApplyIdentifier, err)
+		if err := c.storage.ApplyOperations().UpdateState(ctx, op.ID, operationState); err != nil {
+			return "", fmt.Errorf("mark apply_operation %d %s: %w", op.ID, operationState, err)
 		}
 		op.CompletedAt = nil
 	}
-	op.State = terminalization.operationState
+	op.State = operationState
 	op.UpdatedAt = now
-	logger.InfoContext(ctx, "settled undispatched multi-operation gRPC apply operation; apply-level control request remains pending for siblings",
-		"apply_operation_id", op.ID,
-		"deployment", op.Deployment,
-		"requested_by", caller,
-		"control_operation", terminalization.controlOperation,
-		"old_operation_state", oldState,
-		"new_operation_state", terminalization.operationState)
-	c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelInfo, terminalization.logEvent,
-		fmt.Sprintf("Remote apply operation %d (deployment %s) %s before dispatch: %s%s; pending apply %s request remains for sibling operations", op.ID, op.Deployment, terminalization.verb, terminalization.operationState, callerApplyLogSuffix(caller), terminalization.controlOperation), "", "")
-	return nil
+	return oldState, nil
 }
 
 func (c *GRPCClient) Start(ctx context.Context, req *ternv1.StartRequest) (*ternv1.StartResponse, error) {
@@ -1497,6 +2031,26 @@ func (c *GRPCClient) SkipRevert(ctx context.Context, req *ternv1.SkipRevertReque
 func (c *GRPCClient) Health(ctx context.Context) error {
 	_, err := c.client.Health(ctx, &ternv1.HealthRequest{})
 	return err
+}
+
+// DriverCapacity reads the drivers the deployment's live servers run.
+// It returns nil without an error when the deployment answers Unimplemented,
+// which a deployment running an older SchemaBot does.
+func (c *GRPCClient) DriverCapacity(ctx context.Context) (*DriverCapacity, error) {
+	resp, err := c.client.DriverCapacity(ctx, &ternv1.DriverCapacityRequest{})
+	if status.Code(err) == codes.Unimplemented {
+		c.baseLogger().DebugContext(ctx, "deployment does not report its driver capacity", "address", c.address)
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read driver capacity: %w", err)
+	}
+	return &DriverCapacity{
+		LiveServers:            int(resp.GetLiveServers()),
+		Drivers:                int(resp.GetDrivers()),
+		DeferredCutoverDrivers: int(resp.GetDeferredCutoverDrivers()),
+		MaxDriversPerApply:     int(resp.GetMaxDriversPerApply()),
+	}, nil
 }
 
 // applyTaskScope selects which task rows the remote drive re-queries and where
@@ -1536,12 +2090,21 @@ type applyTaskScope struct {
 	// so nothing derives its terminal state but this drive.
 	tasklessOperation bool
 
-	// deploymentOperationKeys is the full operation-key set of the claimed
-	// operation's deployment, captured from the parent's operation rows at claim
-	// load. Deployment-keyed dispatches send it as the generation manifest so
-	// the data plane knows the whole generation from the first dispatch. Empty
-	// for whole-apply scopes.
+	// deploymentOperationKeys is the operation-key set the claimed operation's
+	// deployment dispatches, excluding members already converged at creation.
+	// Captured from the parent's operation rows at claim load, it includes
+	// dispatched siblings that have since completed. Deployment-keyed dispatches
+	// send it as the generation manifest so the data plane knows the whole
+	// generation from the first dispatch. Empty for whole-apply scopes.
 	deploymentOperationKeys []string
+
+	// memberTarget is the claimed operation's target when its deployment
+	// addresses more than one target, and empty otherwise. The targets of such
+	// a deployment share its one remote apply exactly as shards do, so the
+	// target travels on the dispatch and the data plane qualifies the operation
+	// key it derives exactly as the planner qualified the stored one: each
+	// target attaches its own operation instead of replaying a sibling's.
+	memberTarget string
 }
 
 func wholeApplyTaskScope() applyTaskScope {
@@ -1584,6 +2147,21 @@ func (s applyTaskScope) tasklessOperationScope() bool {
 	return s.isOperationScoped() && s.tasklessOperation
 }
 
+// planID resolves the plan this drive runs. A rollout member planned against
+// its own live schema names its plan on its operation row, and dispatching the
+// apply's plan there would send another target's DDL and record another
+// target's plan identifier against this member's work. A whole-apply drive has
+// no operation to name one, so it runs the apply's plan.
+func (s applyTaskScope) planID(apply *storage.Apply) (int64, error) {
+	if s.operation == nil {
+		if apply == nil || apply.PlanID == 0 {
+			return 0, fmt.Errorf("resolve plan for whole-apply drive: apply names no plan")
+		}
+		return apply.PlanID, nil
+	}
+	return storage.PlanIDForOperation(apply, s.operation)
+}
+
 // remoteApplyID resolves the remote Tern apply id sent on this drive's
 // Progress/Stop/Start/Cutover calls. Operation-owning drives read the claimed
 // operation's recorded remote apply id (which may be empty before dispatch);
@@ -1617,19 +2195,298 @@ func (s applyTaskScope) remoteApplyID(apply *storage.Apply) string {
 // complete. Whole-apply dispatches carry none — the dispatch is the whole
 // generation.
 //
-// A deliberate retry (the operation's own attempt above zero) declares only
-// its own key, mirroring its operation-scoped idempotency key: the retry's
-// remote apply receives exactly this one operation, and declaring the whole
-// deployment set would hold that apply open forever for siblings that are
-// never redispatched.
+// A redispatched operation declares the same set: it lands on the same remote
+// apply as its first dispatch (see remoteApplyIdempotencyKey), whose
+// generation is still the whole deployment.
 func (s applyTaskScope) generationOperationKeys() []string {
 	if !s.usesOperationRemoteResume() {
 		return nil
 	}
-	if s.operation.Attempt > 0 {
-		return []string{s.operation.OperationKey}
-	}
 	return s.deploymentOperationKeys
+}
+
+// stampMemberTarget names the dispatch's rollout member target on the request,
+// so the data plane derives the same target-qualified operation key the
+// planner stored, and the table step the operation runs when the rollout runs
+// table by table, so the data plane runs only that step's tables. A scope with
+// no member target leaves the request untouched, keeping every single-target
+// dispatch byte-for-byte what it was.
+//
+// A table step also carries every change of plan, the plan its target was
+// planned with. A member's plan is stored where it was planned, and a member
+// other than the primary is planned without the data plane storing anything,
+// so the step's own table is not enough for the data plane to rebuild the
+// plan the rest of the target's steps run from.
+func (s applyTaskScope) stampMemberTarget(req *ternv1.ApplyRequest, plan *storage.Plan) {
+	if s.memberTarget == "" {
+		return
+	}
+	if req.Options == nil {
+		req.Options = make(map[string]string)
+	}
+	req.Options[dispatchMemberTargetOption] = s.memberTarget
+	if s.operation != nil && s.operation.RolloutStep > 0 {
+		req.Options[dispatchRolloutStepOption] = strconv.Itoa(s.operation.RolloutStep)
+		req.PlanDdlChanges = planToProtoTableChanges(plan)
+	}
+}
+
+// sharesRemoteApplyWithSiblings reports whether this drive's operation is one
+// of several its deployment dispatches into the deployment's one remote apply:
+// a shard of a sharded deployment, or a target of a deployment that addresses
+// several. The remote apply then holds every sibling's tasks, and only the
+// operation's own remote operation says which of them are this drive's.
+func (s applyTaskScope) sharesRemoteApplyWithSiblings() bool {
+	return s.usesOperationRemoteResume() && len(s.deploymentOperationKeys) > 1
+}
+
+// remoteOperationScope returns the remote operation id this drive's Progress
+// and Cutover calls are scoped to, or "" when they address the whole remote
+// apply. An operation that shares its deployment's remote apply with sibling
+// operations (a rollout member target, or a shard) has its own remote
+// operation there, so its progress is that operation's and its cutover is for
+// that operation alone; every other drive keeps the apply-level calls it
+// always made. A member target whose remote operation id was never recorded
+// cannot be told apart from its siblings, so it is refused. A shard dispatched
+// by a build that did not record the id keeps the apply-level calls that build
+// made (see dispatchedWithoutRemoteOperationID): its remote work runs on
+// either way, and refusing would fail the operation while it does.
+func (s applyTaskScope) remoteOperationScope() (string, error) {
+	if s.operation == nil {
+		return "", nil
+	}
+	if s.memberTarget != "" {
+		if s.operation.ExternalOperationID == "" {
+			return "", fmt.Errorf("rollout member target %s (apply_operation %d) records remote apply %s but no remote operation id, so its progress, cutover and control calls cannot be scoped apart from its sibling targets' and are refused. SchemaBot records both ids in one write, so this row was changed outside it: look up target %s's operation in remote apply %s on the data plane and record its id as this apply_operation's external_operation_id, then the next drive resumes it", s.memberTarget, s.operation.ID, s.operation.RemoteApplyID(), s.memberTarget, s.operation.RemoteApplyID())
+		}
+		return s.operation.ExternalOperationID, nil
+	}
+	if !s.sharesRemoteApplyWithSiblings() {
+		return "", nil
+	}
+	return s.operation.ExternalOperationID, nil
+}
+
+// dispatchedWithoutRemoteOperationID reports whether this drive's operation
+// shares its remote apply with sibling operations but records no remote
+// operation id to scope its calls with, so they address the whole remote apply
+// and its progress reads its siblings' tasks alongside its own.
+func (s applyTaskScope) dispatchedWithoutRemoteOperationID() bool {
+	return s.sharesRemoteApplyWithSiblings() && s.memberTarget == "" && s.operation.ExternalOperationID == ""
+}
+
+// acceptsUnscopedProgressAnswer reports whether a scoped progress answer that
+// echoes no operation id is still this drive's to read. A data plane that does
+// not scope progress leaves the echo empty and answers for the whole remote
+// apply, the read a shard made before its progress was scoped, so a shard keeps
+// that read rather than failing while its remote work runs on. A member
+// target's progress is always scoped, so its unscoped answer is refused.
+func (s applyTaskScope) acceptsUnscopedProgressAnswer(echoedOperationID string) bool {
+	return s.memberTarget == "" && echoedOperationID == ""
+}
+
+// progressReadFromWholeApply reports whether a progress answer this drive
+// accepted covers the whole remote apply its operation shares with sibling
+// operations rather than the operation alone: the operation records no remote
+// operation id, or the data plane did not scope its answer to it.
+func (s applyTaskScope) progressReadFromWholeApply(resp *ternv1.ProgressResponse) bool {
+	if s.dispatchedWithoutRemoteOperationID() {
+		return true
+	}
+	return s.sharesRemoteApplyWithSiblings() && s.acceptsUnscopedProgressAnswer(resp.GetApplyOperationId())
+}
+
+// remoteOperationNeverStarts reports whether a progress answer scoped to one
+// operation says that operation will never start. The data plane decides it
+// from its own operation row: no driver has claimed the operation and its
+// apply has settled, which is how a halted rollout leaves the members it never
+// reached. A data plane that does not report it leaves the field false, so the
+// drive keeps polling as before.
+func remoteOperationNeverStarts(resp *ternv1.ProgressResponse) bool {
+	return resp.GetApplyOperationId() != "" && resp.GetOperationNeverStarts()
+}
+
+// remoteOperationNeverStartsMessage is the failure recorded on the tasks of an
+// operation its remote apply settled before reaching. It names only the remote
+// apply and the state the data plane reported, both SchemaBot's own values.
+func remoteOperationNeverStartsMessage(remoteID string, applyState ternv1.State) string {
+	settled := ProtoStateToStorage(applyState)
+	if settled == "" {
+		return fmt.Sprintf("remote apply %s settled before this operation started, so the data plane will not run it", remoteID)
+	}
+	return fmt.Sprintf("remote apply %s settled as %s before this operation started, so the data plane will not run it", remoteID, settled)
+}
+
+// neverStartedTaskState is the terminal state an operation's tasks take when
+// its remote apply settled in remoteState before reaching it. A cancelled or
+// reverted remote apply was ended by an operator, so its unreached members
+// settle the same way and the rollout derives the verdict the data plane did.
+// Any other settled state, a failure included, fails them.
+func neverStartedTaskState(remoteState ternv1.State) string {
+	switch ProtoStateToStorage(remoteState) {
+	case state.Apply.Cancelled:
+		return state.Task.Cancelled
+	case state.Apply.Reverted:
+		return state.Task.Reverted
+	default:
+		return state.Task.Failed
+	}
+}
+
+// settleNeverStartedOperation records the outcome of an operation its remote
+// apply settled in remoteState before reaching it: its tasks take
+// neverStartedTaskState with message as the reason. Only the operation's own
+// rows are written; the operator derives the operation and the parent from
+// them. A failure goes through markRemoteApplyFailed like every other remote
+// failure. A drive that is not operation-scoped writes its parent directly,
+// which only markRemoteApplyFailed knows how to do, so it fails closed there.
+func (c *GRPCClient) settleNeverStartedOperation(ctx context.Context, apply *storage.Apply, scope applyTaskScope, remoteState ternv1.State, message string) error {
+	taskState := neverStartedTaskState(remoteState)
+	if taskState == state.Task.Failed {
+		return c.markRemoteApplyFailed(ctx, apply, nil, message, false, scope)
+	}
+	logger := c.applyLogger(apply)
+	if !scope.suppressesDirectParentApplyWrites() {
+		logger.WarnContext(ctx, "never-started remote operation is settled as failed because this drive is not operation-scoped and writes its parent directly",
+			append(apply.MutableLogAttrs(), "remote_apply_state", remoteState.String())...)
+		return c.markRemoteApplyFailed(ctx, apply, nil, message, false, scope)
+	}
+	storedApply, transitionStatus, err := c.reloadStoredApplyForRemoteTransition(ctx, apply, false)
+	if transitionStatus != storedApplyTransitionReady {
+		logSkippedRemoteApplyTransition(ctx, logger, "settle never-started remote operation", apply, storedApply, transitionStatus, err)
+		return err
+	}
+	tasks, err := c.loadApplyTasks(ctx, storedApply, scope)
+	if err != nil {
+		return fmt.Errorf("load tasks of operation %d to settle as %s: %w", scope.applyOperationID, taskState, err)
+	}
+	now := time.Now()
+	for _, task := range tasks {
+		if state.IsTerminalTaskState(task.State) {
+			logger.InfoContext(ctx, "leaving terminal gRPC task unchanged while settling a never-started remote operation",
+				"task_id", task.TaskIdentifier,
+				"table", task.TableName,
+				"task_state", task.State,
+				"settled_task_state", taskState)
+			continue
+		}
+		task.State = taskState
+		task.ErrorMessage = message
+		task.CompletedAt = &now
+		task.UpdatedAt = now
+		if err := c.storage.Tasks().Update(ctx, task); err != nil {
+			return fmt.Errorf("settle task %s of operation %d as %s: %w", task.TaskIdentifier, scope.applyOperationID, taskState, err)
+		}
+	}
+	// A task-less operation has no task rows to carry the outcome, so the
+	// operator could never derive it; the drive settles the row itself.
+	if scope.tasklessOperationScope() {
+		if err := c.storage.ApplyOperations().MarkTerminal(ctx, scope.applyOperationID, taskState); err != nil {
+			return fmt.Errorf("mark task-less apply_operation %d %s after its remote apply settled: %w", scope.applyOperationID, taskState, err)
+		}
+	}
+	return nil
+}
+
+// logProgressReadFromWholeApply warns that this drive's progress covers its
+// sibling operations' tasks alongside its own. The drive calls it once, not
+// on every poll, since the cause holds for as long as the drive runs.
+func (c *GRPCClient) logProgressReadFromWholeApply(ctx context.Context, apply *storage.Apply, scope applyTaskScope, remoteID string) {
+	reason := "the data plane does not scope progress to an operation; upgrade the data plane to read this operation's progress alone"
+	if scope.dispatchedWithoutRemoteOperationID() {
+		reason = "the operation records no remote operation id"
+	}
+	c.applyLogger(apply).WarnContext(ctx, "operation's progress is read from the whole remote apply it shares with its sibling operations",
+		append(apply.MutableLogAttrs(),
+			"reason", reason,
+			"remote_apply_id", remoteID,
+			"apply_operation_id", scope.operation.ID,
+			"remote_operation_id", scope.operation.ExternalOperationID,
+			"operation_key", scope.operation.OperationKey,
+			"operation_deployment", scope.operation.Deployment)...)
+	// The apply log names each task's shard on its state changes. When the
+	// answer covers the whole remote apply, a task's state can come from a
+	// sibling operation's matching task, so the apply log says so beside them.
+	c.logApplyWarning(ctx, apply, wholeApplyProgressMessage(scope.operation.OperationKey, reason))
+}
+
+// wholeApplyProgressMessage tells the apply log's reader that an operation's
+// task state changes are read from the whole remote apply, not from the
+// operation alone, and why.
+func wholeApplyProgressMessage(operationKey, reason string) string {
+	return fmt.Sprintf("Progress for %s is read from the whole remote apply, so its task state changes can show a sibling's progress: %s",
+		operationKey, reason)
+}
+
+// remoteProgress polls the remote apply for this drive, scoped to its remote
+// operation when the drive's operation shares the remote apply with sibling
+// operations (see remoteOperationScope). A scoped answer that names another
+// operation is refused rather than read as this operation's state, and so is
+// an unscoped one unless acceptsUnscopedProgressAnswer allows it.
+func (c *GRPCClient) remoteProgress(ctx context.Context, apply *storage.Apply, scope applyTaskScope, remoteID string) (*ternv1.ProgressResponse, error) {
+	return c.remoteProgressFrom(ctx, apply, scope, remoteID, c.directProgress)
+}
+
+// pollRemoteProgress is remoteProgress for the drive's poll loop. A poll
+// scoped to an operation joins this client's next batched round for its
+// remote apply, so the drives of every target that shares the remote apply
+// ask the data plane once per round between them rather than once each. The
+// answer is checked against the drive's scope exactly as a direct one is.
+func (c *GRPCClient) pollRemoteProgress(ctx context.Context, apply *storage.Apply, scope applyTaskScope, remoteID string) (*ternv1.ProgressResponse, error) {
+	return c.remoteProgressFrom(ctx, apply, scope, remoteID, c.batchedProgress)
+}
+
+// progressFetch asks the data plane for one Progress answer.
+type progressFetch func(ctx context.Context, req *ternv1.ProgressRequest) (*ternv1.ProgressResponse, error)
+
+func (c *GRPCClient) directProgress(ctx context.Context, req *ternv1.ProgressRequest) (*ternv1.ProgressResponse, error) {
+	return c.client.Progress(ctx, req)
+}
+
+// batchedProgress answers a scoped Progress request from the remote apply's
+// next batched round, and asks directly when the request is unscoped or the
+// round could not answer it.
+func (c *GRPCClient) batchedProgress(ctx context.Context, req *ternv1.ProgressRequest) (*ternv1.ProgressResponse, error) {
+	if req.GetApplyOperationId() == "" {
+		return c.directProgress(ctx, req)
+	}
+	key := progressBatchKey{remoteApplyID: req.GetApplyId(), environment: req.GetEnvironment()}
+	resp, err := c.progressBatches.progress(ctx, c.client, c.baseLogger(), key, req.GetApplyOperationId())
+	if errors.Is(err, errProgressBatchFallback) {
+		return c.directProgress(ctx, req)
+	}
+	return resp, err
+}
+
+func (c *GRPCClient) remoteProgressFrom(ctx context.Context, apply *storage.Apply, scope applyTaskScope, remoteID string, fetch progressFetch) (*ternv1.ProgressResponse, error) {
+	remoteOperationID, err := scope.remoteOperationScope()
+	if err != nil {
+		return nil, fmt.Errorf("poll remote apply %s for %s: %w", remoteID, apply.ApplyIdentifier, err)
+	}
+	resp, err := fetch(ctx, &ternv1.ProgressRequest{
+		ApplyId:          remoteID,
+		Environment:      apply.Environment,
+		ApplyOperationId: remoteOperationID,
+	})
+	if err != nil {
+		return resp, err
+	}
+	if remoteOperationID != "" && resp != nil && resp.GetApplyOperationId() != remoteOperationID {
+		if scope.acceptsUnscopedProgressAnswer(resp.GetApplyOperationId()) {
+			c.applyLogger(apply).DebugContext(ctx, "remote progress for a shard came back unscoped; reading the whole remote apply",
+				append(apply.MutableLogAttrs(), "remote_apply_id", remoteID, "remote_operation_id", remoteOperationID)...)
+			return resp, nil
+		}
+		c.applyLogger(apply).ErrorContext(ctx, "remote progress for an operation that shares its remote apply did not come back scoped to that operation; refusing to read the whole remote apply as this operation's",
+			append(apply.MutableLogAttrs(),
+				"remote_apply_id", remoteID,
+				"remote_operation_id", remoteOperationID,
+				"echoed_operation_id", resp.GetApplyOperationId(),
+				"operation_key", scope.operation.OperationKey,
+				"member_target", scope.memberTarget)...)
+		return nil, fmt.Errorf("remote progress for apply %s operation %s came back scoped to %q; the data plane answered for the whole apply, which its sibling operations share", remoteID, remoteOperationID, resp.GetApplyOperationId())
+	}
+	return resp, nil
 }
 
 // dispatchState returns the state that governs the dispatch / ambiguity
@@ -1675,12 +2532,27 @@ func (c *GRPCClient) loadOperationApplyTaskScope(ctx context.Context, apply *sto
 		if op.ID == applyOperationID {
 			found = true
 		}
-		if op.Deployment == operation.Deployment {
+		if op.Deployment != operation.Deployment {
+			continue
+		}
+		// The manifest promises the data plane which keys will arrive. A
+		// converged placeholder never dispatches, so its key is left out;
+		// dispatched siblings keep StartedAt or a remote id and stay in. The
+		// claimed operation is the one key this dispatch is about to send, so
+		// it is always declared, whatever shape its row is in.
+		if op.ID == applyOperationID || !op.IsConvergedPlaceholder() {
 			deploymentOperationKeys = append(deploymentOperationKeys, op.OperationKey)
 		}
 	}
 	if !found {
 		return applyTaskScope{}, fmt.Errorf("apply_operation %d is not part of apply %s operation set", applyOperationID, apply.ApplyIdentifier)
+	}
+	memberTarget := ""
+	if deploymentAddressesSeveralTargets(ops, operation.Deployment) {
+		if operation.Target == "" {
+			return applyTaskScope{}, fmt.Errorf("apply_operation %d of apply %s names no target, but its deployment %q addresses several; refusing to dispatch work whose rollout member is unknown", applyOperationID, apply.ApplyIdentifier, operation.Deployment)
+		}
+		memberTarget = operation.Target
 	}
 	slices.Sort(deploymentOperationKeys)
 	return applyTaskScope{
@@ -1689,7 +2561,24 @@ func (c *GRPCClient) loadOperationApplyTaskScope(ctx context.Context, apply *sto
 		multiOperation:          len(ops) > 1,
 		operationLeaseOnly:      operationLeaseOnly(ctx),
 		deploymentOperationKeys: deploymentOperationKeys,
+		memberTarget:            memberTarget,
 	}, nil
+}
+
+// deploymentAddressesSeveralTargets reports whether the operations of one
+// deployment name more than one distinct target. It asks the same question the
+// planner asks before qualifying the stored operation keys with the target
+// (routing.MultiTargetDeployments), so a dispatch names its target exactly
+// when the key it must derive carries one.
+func deploymentAddressesSeveralTargets(ops []*storage.ApplyOperation, deployment string) bool {
+	targets := make([]routing.ExecutionTarget, 0, len(ops))
+	for _, op := range ops {
+		if op == nil {
+			continue
+		}
+		targets = append(targets, routing.ExecutionTarget{Deployment: op.Deployment, Target: op.Target})
+	}
+	return routing.MultiTargetDeployments(targets)[deployment]
 }
 
 // operationLeaseOnly reports whether the calling drive holds an operation lease
@@ -1707,29 +2596,28 @@ func operationLeaseOnly(ctx context.Context) bool {
 
 // remoteApplyIdempotencyKey derives the deduplication key the control plane
 // stamps on every remote Apply dispatch. The key is stable across a re-dispatch
-// of the same generation — so an ambiguous dispatch whose response was lost is
-// reused rather than duplicated — and rotates when the dispatched work is
-// deliberately retried.
+// of the same work, so a dispatch whose response was lost is replayed rather
+// than duplicated.
 //
-// Operation-scoped drives key generation zero on the deployment, not the
-// individual operation: every sibling operation a deployment dispatches in its
-// first generation carries the same key, so the data plane lands them on one
-// remote apply — the first dispatch creates it, each sibling attaches its own
-// operation, and the data plane tells the dispatches apart by the operation
-// key it derives from each request's shape. The generation is the operation's
-// own attempt, never the shared apply.Attempt: the parent counter advances
-// when any sibling operation of any deployment is redispatched (it feeds the
-// apply's retry budget), so keying on it would let one deployment's genuine
-// retry rotate the key under another deployment's orphaned dispatch and
-// duplicate its remote apply.
+// Operation-scoped drives key on the deployment, not the individual operation:
+// every sibling operation a deployment dispatches carries the same key, so the
+// data plane lands them on one remote apply — the first dispatch creates it,
+// each sibling attaches its own operation, and the data plane tells the
+// dispatches apart by the operation key it derives from each request's shape.
 //
-// A deliberate retry (the operation's own attempt above zero) keys on the
-// operation as well: a retry redispatches only its own operation — siblings
-// that succeeded stay on the generation-zero apply and are never sent again —
-// so a deployment-shared retry key would land the retry on a remote apply
-// whose declared generation includes work that can never arrive, and its
-// completion gate would hold it open forever. An operation-scoped key gives
-// each retried operation its own remote apply that completes on its own work.
+// The key never rotates for an operation-scoped drive, not even when the
+// operation's own attempt advances on a retry. A deployment has exactly one
+// data-plane apply, and an operation is redispatched only while it has no
+// remote id, so the retry's work belongs on that one apply: either its first
+// dispatch reached the data plane and the retry replays it, or it never did
+// and the retry attaches it as the generation's missing operation. A rotated
+// key would reach the data plane as a new generation, which takes the
+// deployment over from the apply its siblings are still running on.
+//
+// The targets of a deployment that addresses several are siblings in exactly
+// this sense: they share the deployment's key and so its one remote apply, and
+// each attaches its own operation under the target-qualified key the dispatch
+// names (see applyTaskScope.memberTarget).
 //
 // Whole-apply drives key on the parent apply alone and rotate on its attempt.
 // The tuple is hashed so the stored key stays within the column width and is
@@ -1740,10 +2628,14 @@ func remoteApplyIdempotencyKey(apply *storage.Apply, scope applyTaskScope) strin
 		apply.ApplyIdentifier,
 	}
 	if scope.usesOperationRemoteResume() {
-		parts = append(parts, "deployment", scope.operation.Deployment, strconv.Itoa(scope.operation.Attempt))
-		if scope.operation.Attempt > 0 {
-			parts = append(parts, "operation", scope.operation.OperationKey)
-		}
+		// The generation stays "0" so every dispatch of the deployment, retries
+		// included, hashes to the key its first dispatch carried, including a
+		// first dispatch an earlier build sent that is still in flight. An
+		// earlier build's retries hashed the operation's attempt and key, which
+		// this key never reproduces, so a retry such a build sent but never
+		// recorded is not recovered here: upgrade from those builds while no
+		// rollout operation is failed_retryable.
+		parts = append(parts, "deployment", scope.operation.Deployment, "0")
 	} else {
 		parts = append(parts, "whole", strconv.Itoa(apply.Attempt))
 	}
@@ -1774,6 +2666,12 @@ func verifyDispatchOperationKeyEcho(plan *storage.Plan, req *ternv1.ApplyRequest
 	if resp.OperationKey != expectedKey {
 		return fmt.Errorf("remote apply %q echoed operation key %q, expected %q: the response does not address this dispatch's operation (data plane may predate sibling-operation attach)", resp.ApplyId, resp.OperationKey, expectedKey)
 	}
+	// A rollout member target shares its deployment's remote apply with its
+	// sibling targets, and its progress and cutover calls address its own
+	// remote operation. A response that names none leaves nothing to address.
+	if scope.memberTarget != "" && resp.ApplyOperationId == "" {
+		return fmt.Errorf("remote apply %q accepted rollout member target %q without naming its remote operation; its progress and cutover could not be told apart from its sibling targets'", resp.ApplyId, scope.memberTarget)
+	}
 	return nil
 }
 
@@ -1786,7 +2684,10 @@ func verifyDispatchOperationKeyEcho(plan *storage.Plan, req *ternv1.ApplyRequest
 // dispatch attaches every sibling operation into the deployment's one
 // data-plane apply, all operations of a deployment must record the same remote
 // apply id — an id that disagrees with the deployment's recorded id is refused
-// fail-closed rather than giving one deployment two remote applies.
+// fail-closed rather than giving one deployment two remote applies. That holds
+// across the targets of a deployment that addresses several, which attach to
+// its one remote apply as shards do; each operation records its own remote
+// operation id.
 func (c *GRPCClient) persistRemoteApplyID(ctx context.Context, apply *storage.Apply, scope applyTaskScope, remoteID, remoteOperationID string) error {
 	if remoteID == "" {
 		return fmt.Errorf("refusing to persist empty remote apply id for apply %s", apply.ApplyIdentifier)
@@ -1824,7 +2725,12 @@ func (c *GRPCClient) persistRemoteApplyID(ctx context.Context, apply *storage.Ap
 	if remoteOperationID != "" && current.ExternalOperationID != "" && current.ExternalOperationID != remoteOperationID {
 		return fmt.Errorf("apply_operation %d already has remote apply_operation id %q; refusing to overwrite with %q", op.ID, current.ExternalOperationID, remoteOperationID)
 	}
-	if err := c.storage.ApplyOperations().SaveExternalID(ctx, apply.ID, op.ID, remoteID); err != nil {
+	// Both ids land in one write. A member target that recorded its remote
+	// apply without its remote operation would be stuck: it is never
+	// dispatched again, because it already has a remote apply, and its
+	// progress, cutover and control calls are refused, because nothing tells
+	// its operation apart from its sibling targets'.
+	if err := c.storage.ApplyOperations().SaveExternalID(ctx, apply.ID, op.ID, remoteID, remoteOperationID); err != nil {
 		// The store re-verifies the deployment invariant under row locks inside
 		// the writing transaction, so a sibling dispatch that persisted between
 		// the guard's read above and this write still cannot give the deployment
@@ -1843,9 +2749,6 @@ func (c *GRPCClient) persistRemoteApplyID(ctx context.Context, apply *storage.Ap
 	}
 	op.ExternalID = remoteID
 	if remoteOperationID != "" {
-		if err := c.storage.ApplyOperations().SaveExternalOperationID(ctx, op.ID, remoteOperationID); err != nil {
-			return fmt.Errorf("store remote apply_operation id for apply_operation %d: %w", op.ID, err)
-		}
 		op.ExternalOperationID = remoteOperationID
 	}
 	c.applyLogger(apply).InfoContext(ctx, "stored remote gRPC apply identifiers for operation",
@@ -1923,7 +2826,7 @@ func (c *GRPCClient) mirrorRemoteDisplayMetadata(ctx context.Context, apply *sto
 	logger := c.applyLogger(apply)
 	blob, err := PSDisplayMetadataStorageBlob(md)
 	if err != nil {
-		logger.Warn("comment may omit engine display metadata: failed to encode remote display metadata",
+		logger.WarnContext(ctx, "comment may omit engine display metadata: failed to encode remote display metadata",
 			"error", err)
 		return lastBlob
 	}
@@ -1937,7 +2840,7 @@ func (c *GRPCClient) mirrorRemoteDisplayMetadata(ctx context.Context, apply *sto
 	// apply after a restart. The mirror is best-effort — skip and retry next poll.
 	op, err := c.operationForDisplayMirror(ctx, apply, scope)
 	if err != nil || op == nil {
-		logger.Warn("comment may omit engine display metadata: could not load apply_operation to preserve resume context",
+		logger.WarnContext(ctx, "comment may omit engine display metadata: could not load apply_operation to preserve resume context",
 			"error", err)
 		return lastBlob
 	}
@@ -1946,7 +2849,7 @@ func (c *GRPCClient) mirrorRemoteDisplayMetadata(ctx context.Context, apply *sto
 		MigrationContext: op.EngineResumeContext,
 		Metadata:         blob,
 	}); err != nil {
-		logger.Warn("comment may omit engine display metadata: failed to persist to control-plane operation",
+		logger.WarnContext(ctx, "comment may omit engine display metadata: failed to persist to control-plane operation",
 			"apply_operation_id", op.ID, "error", err)
 		return lastBlob
 	}
@@ -1976,7 +2879,7 @@ func (c *GRPCClient) mirrorRemoteControlRejections(ctx context.Context, apply *s
 	logger := c.applyLogger(apply)
 	controlStore := c.storage.ControlRequests()
 	if controlStore == nil {
-		logger.Warn("control request store is not available; remote control rejections will not reach the operator",
+		logger.WarnContext(ctx, "control request store is not available; remote control rejections will not reach the operator",
 			apply.MutableLogAttrs()...)
 		return
 	}
@@ -1990,12 +2893,12 @@ func (c *GRPCClient) mirrorRemoteControlRejections(ctx context.Context, apply *s
 			// requests on every poll until the apply finishes; there is nothing
 			// left to mirror for an operation this release removed, and the
 			// entry recurs for the life of the drive, so it logs at debug.
-			logger.Debug("data plane reported a settled control request for a retired operation; nothing to mirror",
+			logger.DebugContext(ctx, "data plane reported a settled control request for a retired operation; nothing to mirror",
 				append(apply.MutableLogAttrs(), "operation", entry.Operation, "status", entry.Status)...)
 			continue
 		}
 		if !operation.Valid() {
-			logger.Warn("data plane reported a settled control request for an unrecognized operation; it will not reach the operator",
+			logger.WarnContext(ctx, "data plane reported a settled control request for an unrecognized operation; it will not reach the operator",
 				append(apply.MutableLogAttrs(), "operation", entry.Operation, "status", entry.Status)...)
 			continue
 		}
@@ -2007,7 +2910,7 @@ func (c *GRPCClient) mirrorRemoteControlRejections(ctx context.Context, apply *s
 			// Only a failure needs mirroring, and completion is handled above. A
 			// newer data plane reporting some other terminal status would drop the
 			// request here, so name it rather than skipping silently.
-			logger.Warn("data plane reported a settled control request in an unrecognized status; it will not reach the operator",
+			logger.WarnContext(ctx, "data plane reported a settled control request in an unrecognized status; it will not reach the operator",
 				append(apply.MutableLogAttrs(),
 					"operation", entry.Operation,
 					"status", entry.Status,
@@ -2022,7 +2925,7 @@ func (c *GRPCClient) mirrorRemoteControlRejections(ctx context.Context, apply *s
 			RequestedBy:  entry.RequestedBy,
 		})
 		if err != nil {
-			logger.Warn("failed to record remote control rejection; the operator will not see it until a later poll mirrors it",
+			logger.WarnContext(ctx, "failed to record remote control rejection; the operator will not see it until a later poll mirrors it",
 				append(apply.MutableLogAttrs(),
 					"operation", entry.Operation,
 					"settled_at", entry.SettledAt,
@@ -2032,7 +2935,7 @@ func (c *GRPCClient) mirrorRemoteControlRejections(ctx context.Context, apply *s
 		if !changed {
 			continue
 		}
-		logger.Warn("data plane rejected an accepted control command",
+		logger.WarnContext(ctx, "data plane rejected an accepted control command",
 			append(apply.MutableLogAttrs(),
 				"operation", entry.Operation,
 				"requested_by", entry.RequestedBy,
@@ -2058,14 +2961,14 @@ func (c *GRPCClient) retireMirroredControlRejection(
 ) {
 	changed, err := controlStore.ClearRemoteFailure(ctx, apply.ID, operation)
 	if err != nil {
-		c.applyLogger(apply).Warn("failed to clear a mirrored control rejection the data plane has since completed; the notice stays until a later poll clears it",
+		c.applyLogger(apply).WarnContext(ctx, "failed to clear a mirrored control rejection the data plane has since completed; the notice stays until a later poll clears it",
 			append(apply.MutableLogAttrs(), "operation", string(operation), "error", err)...)
 		return
 	}
 	if !changed {
 		return
 	}
-	c.applyLogger(apply).Info("data plane completed a control command it had previously rejected; clearing the mirrored rejection",
+	c.applyLogger(apply).InfoContext(ctx, "data plane completed a control command it had previously rejected; clearing the mirrored rejection",
 		append(apply.MutableLogAttrs(), "operation", string(operation))...)
 	c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelInfo, storage.LogEventStateTransition,
 		fmt.Sprintf("%s succeeded on a later attempt; the earlier rejection no longer applies", remoteControlOperationLabel(operation)), "", "")
@@ -2086,7 +2989,8 @@ func remoteControlOperationLabel(operation storage.ControlOperation) string {
 	if operation == "" {
 		return "Control command"
 	}
-	return strings.ToUpper(string(operation)[:1]) + strings.ReplaceAll(string(operation)[1:], "_", "-")
+	command := operation.Command()
+	return strings.ToUpper(command[:1]) + command[1:]
 }
 
 // operationForDisplayMirror loads the apply_operation whose
@@ -2180,19 +3084,26 @@ func (c *GRPCClient) ResumeApplyOperation(ctx context.Context, apply *storage.Ap
 		// modelled as a task row. Dispatch it as a VSchema-only apply, which the
 		// data plane applies via its own task-less VSchema-only path, mirroring
 		// LocalClient.ResumeApplyOperation.
-		plan, err := c.storage.Plans().GetByID(ctx, apply.PlanID)
+		// A plan is what makes a task-less work operation valid, so an operation
+		// that resolves to none fails closed on the same signal as one whose plan
+		// carries no VSchema work, with the resolution failure as context.
+		planID, err := scope.planID(apply)
 		if err != nil {
-			return fmt.Errorf("load plan %d for task-less apply_operation %d (apply %s): %w", apply.PlanID, applyOperationID, apply.ApplyIdentifier, err)
+			return fmt.Errorf("apply_operation %d (apply %s) resolves to no plan (%w): %w", applyOperationID, apply.ApplyIdentifier, err, ErrNoTasksForApplyOperation)
+		}
+		plan, err := c.storage.Plans().GetByID(ctx, planID)
+		if err != nil {
+			return fmt.Errorf("load plan %d for task-less apply_operation %d (apply %s): %w", planID, applyOperationID, apply.ApplyIdentifier, err)
 		}
 		// A missing plan row is its own cause, separate from a claim that resolved
 		// to the wrong operation, so name it rather than reporting a stale claim.
 		if plan == nil {
-			return fmt.Errorf("plan %d for task-less apply_operation %d (apply %s): %w", apply.PlanID, applyOperationID, apply.ApplyIdentifier, ErrPlanMissingForApplyOperation)
+			return fmt.Errorf("plan %d for task-less apply_operation %d (apply %s): %w", planID, applyOperationID, apply.ApplyIdentifier, ErrPlanMissingForApplyOperation)
 		}
 		// Fail closed before any dispatch or state mutation on every other
 		// task-less work shape: it is an invalid or stale claim. The shared resume
 		// path would otherwise mark the whole parent apply failed
-		// (dispatchPendingApply and the remote-failure sites set applies.state
+		// (dispatchRemoteApply and the remote-failure sites set applies.state
 		// regardless of scope), which is wrong when only this operation's lookup
 		// came back empty.
 		if !scope.operation.IsTasklessVSchemaOnlyWork(plan) {
@@ -2201,7 +3112,44 @@ func (c *GRPCClient) ResumeApplyOperation(ctx context.Context, apply *storage.Ap
 		scope.tasklessOperation = true
 		return c.dispatchRemoteVSchemaOnly(ctx, apply, scope, plan, plan.VSchemaNamespaces(), tasklessWorkDispatchKind)
 	}
+	c.seedOperationDriveStateFromOperation(ctx, apply, scope)
 	return c.resumeApply(ctx, apply, scope)
+}
+
+// seedOperationDriveStateFromOperation replaces a failed_retryable parent
+// snapshot with the claimed operation's own active state before an
+// operation-scoped drive reasons with it. The parent of a multi-operation apply
+// is the rollout projection, so it reads failed_retryable while any sibling, or
+// this operation before its redispatch claim, is paused for a retry. The drive
+// never writes that parent, but it does compare remote progress against the
+// in-memory state, and the no-backward rule holds a stored failed_retryable
+// against any active report: left in place, the drive would never see its own
+// operation reach the cutover barrier, never park, and hold the lease forever.
+func (c *GRPCClient) seedOperationDriveStateFromOperation(ctx context.Context, apply *storage.Apply, scope applyTaskScope) {
+	if !scope.usesOperationRemoteResume() {
+		return
+	}
+	if !state.IsState(apply.State, state.Apply.FailedRetryable) {
+		return
+	}
+	if !operationIsUnderActiveDrive(scope.operation.State) {
+		c.applyLogger(apply).DebugContext(ctx, "operation drive keeps the failed_retryable parent snapshot because its operation is not in an active state",
+			append(apply.MutableLogAttrs(), "apply_operation_id", scope.operation.ID, "operation_state", scope.operation.State)...)
+		return
+	}
+	c.applyLogger(apply).InfoContext(ctx, "operation drive reasons from its operation's state, not the failed_retryable rollout parent",
+		append(apply.MutableLogAttrs(), "apply_operation_id", scope.operation.ID, "operation_state", scope.operation.State)...)
+	apply.State = scope.operation.State
+}
+
+// operationIsUnderActiveDrive reports whether an operation's state is one a
+// live drive moves forward: started, not resting for a retry or a stop, and
+// not settled.
+func operationIsUnderActiveDrive(operationState string) bool {
+	if state.IsTerminalApplyState(operationState) {
+		return false
+	}
+	return !state.IsState(operationState, state.Apply.Pending, state.Apply.FailedRetryable, state.Apply.Stopped)
 }
 
 // The two task-less operation shapes a remote drive dispatches as a VSchema-only
@@ -2220,27 +3168,57 @@ const (
 // apply) dispatches every VSchema-changed namespace in the plan as one apply.
 func (c *GRPCClient) dispatchRemoteGroupFinalizer(ctx context.Context, apply *storage.Apply, scope applyTaskScope) error {
 	op := scope.operation
-	namespace := namespaceFromFinalizerKey(op.OperationKey)
-	if namespace == "" && op.OperationKey != finalizerDeploymentScopedKey {
-		return fmt.Errorf("group_finalizer apply_operation %d (apply %s): malformed operation key %q", op.ID, apply.ApplyIdentifier, op.OperationKey)
-	}
-	plan, err := c.storage.Plans().GetByID(ctx, apply.PlanID)
+	namespace, err := resolveFinalizerNamespace(ctx, c.storage, apply, op)
 	if err != nil {
-		return fmt.Errorf("load plan %d for group_finalizer apply_operation %d (apply %s): %w", apply.PlanID, op.ID, apply.ApplyIdentifier, err)
+		return err
+	}
+	planID, err := scope.planID(apply)
+	if err != nil {
+		return fmt.Errorf("resolve plan for group_finalizer apply_operation %d (apply %s): %w", op.ID, apply.ApplyIdentifier, err)
+	}
+	plan, err := c.storage.Plans().GetByID(ctx, planID)
+	if err != nil {
+		return fmt.Errorf("load plan %d for group_finalizer apply_operation %d (apply %s): %w", planID, op.ID, apply.ApplyIdentifier, err)
 	}
 	if plan == nil {
-		return fmt.Errorf("plan %d for group_finalizer apply_operation %d (apply %s): %w", apply.PlanID, op.ID, apply.ApplyIdentifier, ErrPlanMissingForApplyOperation)
+		return fmt.Errorf("plan %d for group_finalizer apply_operation %d (apply %s): %w", planID, op.ID, apply.ApplyIdentifier, ErrPlanMissingForApplyOperation)
 	}
-	// Fail closed if the operation's scope carries no VSchema artifact,
-	// mirroring the local finalizer drive.
+	// Fail closed if the operation's scope carries neither a VSchema artifact
+	// nor a finalize request, mirroring the local finalizer drive.
 	if _, err := finalizerVSchemaChanges(plan, namespace); err != nil {
 		return fmt.Errorf("group_finalizer apply_operation %d (apply %s): %w", op.ID, apply.ApplyIdentifier, err)
 	}
 	namespaces := []string{namespace}
 	if namespace == "" {
-		namespaces = plan.VSchemaNamespaces()
+		namespaces = plan.FinalizerNamespaces()
 	}
 	return c.dispatchRemoteVSchemaOnly(ctx, apply, scope, plan, namespaces, groupFinalizerDispatchKind)
+}
+
+// finalizerDispatchMetadata is the metadata a namespace's VSchema-typed
+// dispatch change carries: its persisted VSchema change-metadata, plus
+// needs_finalizer when the engine asked to finalize it. A finalize-only
+// namespace carries needs_finalizer alone, which is how the data plane tells
+// it from a VSchema change (see LocalClient.namespacesFromApplyRequest). A
+// namespace with a VSchema artifact always says its VSchema changed, even when
+// its persisted metadata does not, so adding the finalizer marker can never
+// turn a VSchema change into a finalize-only dispatch that skips the artifact.
+func finalizerDispatchMetadata(nsData *storage.NamespacePlanData) map[string]string {
+	if nsData == nil {
+		return nil
+	}
+	meta := storage.VSchemaPlanMetadata(nsData.Metadata)
+	if !nsData.Finalize {
+		return meta
+	}
+	if meta == nil {
+		meta = map[string]string{}
+	}
+	if nsData.ChangesVSchema() {
+		meta[storage.PlanMetadataVSchemaChanged] = "true"
+	}
+	meta[engine.MetadataNeedsFinalizer] = "true"
+	return meta
 }
 
 // dispatchRemoteVSchemaOnly dispatches the given namespaces' VSchema to the data
@@ -2265,23 +3243,23 @@ func (c *GRPCClient) dispatchRemoteVSchemaOnly(ctx context.Context, apply *stora
 	// the recorded remote apply id lets us poll the existing remote apply instead
 	// of starting a duplicate.
 	if scope.remoteApplyID(apply) == "" {
-		options := effectiveCopyDriveOptions(apply, scope.multiOperation, scope.operation).Map()
+		driveOptions := effectiveCopyDriveOptions(apply, scope.multiOperation, scope.operation)
+		options := driveOptions.Map()
+		c.setChangeEventApp(options, apply.Database)
 		target := options["target"]
 		if target == "" {
 			target = apply.Database
 		}
-		if handled, err := c.processPendingCancelOrStopControlRequest(ctx, apply, scope); handled || err != nil {
+		if standDown, err := c.processPendingCancelOrStopControlRequest(ctx, apply, scope); standDown || err != nil {
 			return err
 		}
 		changes := make([]*ternv1.TableChange, 0, len(namespaces))
 		for _, namespace := range namespaces {
 			// Carry the namespace's persisted VSchema change-metadata so a
 			// deployment materializing the plan from this dispatch runs the
-			// same apply-time safety gates as one reading its own stored plan.
-			var meta map[string]string
-			if nsData := plan.Namespaces[namespace]; nsData != nil {
-				meta = storage.VSchemaPlanMetadata(nsData.Metadata)
-			}
+			// same apply-time safety gates as one reading its own stored plan,
+			// and the finalize request so it finalizes what this plan does.
+			meta := finalizerDispatchMetadata(plan.Namespaces[namespace])
 			changes = append(changes, &ternv1.TableChange{
 				Namespace:  namespace,
 				TableName:  "VSchema: " + namespace,
@@ -2302,13 +3280,19 @@ func (c *GRPCClient) dispatchRemoteVSchemaOnly(ctx context.Context, apply *stora
 			// No TargetShards: the VSchema is namespace-level, not per shard.
 			IdempotencyKey:          remoteApplyIdempotencyKey(apply, scope),
 			GenerationOperationKeys: scope.generationOperationKeys(),
+			IgnoreTables:            plan.IgnoreTables(),
+			DropTables:              plan.DropTables(),
+			DirectExecution:         DirectExecutionPolicyProto(driveOptions.DirectExecution),
 		}
+		scope.stampMemberTarget(req, plan)
 		resp, err := c.client.Apply(ctx, req)
 		if err != nil {
-			if isAmbiguousRemoteApplyDispatchError(err) {
+			if isAmbiguousRemoteCallError(err) || isUnprovenRequestSizeRefusal(err, req) {
 				return fmt.Errorf("%s apply_operation %d (apply %s) has ambiguous remote dispatch outcome: %w", kind, op.ID, apply.ApplyIdentifier, err)
 			}
-			if markErr := c.markRemoteApplyFailed(ctx, apply, nil, err.Error(), isRetryableRemoteApplyError(err), scope); markErr != nil {
+			retryable := isRetryableRemoteApplyError(err)
+			err = explainApplySizeRefusal(err)
+			if markErr := c.markRemoteApplyFailed(ctx, apply, nil, err.Error(), retryable, scope); markErr != nil {
 				return fmt.Errorf("mark %s apply_operation %d failed after remote apply error: %w", kind, op.ID, markErr)
 			}
 			return fmt.Errorf("dispatch %s apply_operation %d (apply %s): %w", kind, op.ID, apply.ApplyIdentifier, err)
@@ -2316,6 +3300,15 @@ func (c *GRPCClient) dispatchRemoteVSchemaOnly(ctx context.Context, apply *stora
 		if resp == nil || !resp.Accepted || resp.ApplyId == "" {
 			holderApplyID := c.resolveConflictHolderApplyID(ctx, apply, resp.GetConflict())
 			errMsg := remoteApplyRejectionMessage(resp, holderApplyID, fmt.Sprintf("remote %s apply was not accepted", kind))
+			if resp != nil && !resp.Accepted {
+				settled, settleErr := c.settleDispatchRefusedByClosedApply(ctx, apply, scope, resp, errMsg)
+				if settleErr != nil {
+					return settleErr
+				}
+				if settled {
+					return nil
+				}
+			}
 			if markErr := c.markRemoteApplyFailed(ctx, apply, nil, errMsg, false, scope); markErr != nil {
 				return fmt.Errorf("mark %s apply_operation %d failed: %w", kind, op.ID, markErr)
 			}
@@ -2380,7 +3373,7 @@ func (c *GRPCClient) startStoppedTasklessRemoteApply(ctx context.Context, apply 
 	// Only start what the data plane still holds stopped. A start racing the
 	// drive that recorded the stop would otherwise restart an apply the data
 	// plane has already resumed, or one it has since failed.
-	resp, err := c.client.Progress(ctx, &ternv1.ProgressRequest{ApplyId: remoteID, Environment: apply.Environment})
+	resp, err := c.remoteProgress(ctx, apply, scope, remoteID)
 	if err != nil {
 		return false, fmt.Errorf("check stopped %s apply_operation %d (remote apply %s) before start: %w", kind, op.ID, remoteID, err)
 	}
@@ -2422,7 +3415,7 @@ func (c *GRPCClient) startStoppedTasklessRemoteApply(ctx context.Context, apply 
 // ResumeApplyOperationCutover drives a single barrier-parked apply_operation
 // through its cutover phase over the remote (gRPC) path. It is the
 // deployment-ordered counterpart to ResumeApplyOperation's copy drive: the
-// operator claims the parked operation whose turn it is and calls this to force
+// operator claims a parked operation no earlier member holds and calls this to force
 // the remote swap, while siblings stay parked. The operation's per-operation
 // remote apply id is authoritative — the drive never falls back to the parent
 // apply's external id and never writes the parent applies row directly, since
@@ -2468,7 +3461,7 @@ func (c *GRPCClient) ResumeApplyOperationCutover(ctx context.Context, apply *sto
 		return fmt.Errorf("apply_operation %d (apply %s): no remote apply id for cutover drive", applyOperationID, apply.ApplyIdentifier)
 	}
 	// Honor a stop that raced in after the cutover claim before forcing the swap.
-	if handled, err := c.processPendingCancelOrStopControlRequest(ctx, apply, scope); handled || err != nil {
+	if standDown, err := c.processPendingCancelOrStopControlRequest(ctx, apply, scope); standDown || err != nil {
 		return err
 	}
 	poll, err := c.triggerRemoteOperationCutover(ctx, apply, scope, remoteID)
@@ -2517,10 +3510,7 @@ func (c *GRPCClient) operationCutoverCaller(ctx context.Context, apply *storage.
 // when the remote was already terminal (reconciled here) or a raced stop took
 // ownership. It never writes the parent applies row directly.
 func (c *GRPCClient) triggerRemoteOperationCutover(ctx context.Context, apply *storage.Apply, scope applyTaskScope, remoteID string) (poll bool, err error) {
-	resp, err := c.client.Progress(ctx, &ternv1.ProgressRequest{
-		ApplyId:     remoteID,
-		Environment: apply.Environment,
-	})
+	resp, err := c.remoteProgress(ctx, apply, scope, remoteID)
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
 			message := fmt.Sprintf("remote apply %s was not found by data plane during cutover preflight", remoteID)
@@ -2567,13 +3557,18 @@ func (c *GRPCClient) triggerRemoteOperationCutover(ctx context.Context, apply *s
 		return false, fmt.Errorf("preflight remote cutover for apply_operation %d (apply %s): remote is %s, not parked at the cutover barrier", scope.applyOperationID, apply.ApplyIdentifier, remoteState)
 	}
 	// Re-check a raced stop immediately before forcing the swap.
-	if handled, err := c.processPendingCancelOrStopControlRequest(ctx, apply, scope); handled || err != nil {
+	if standDown, err := c.processPendingCancelOrStopControlRequest(ctx, apply, scope); standDown || err != nil {
 		return false, err
 	}
+	remoteOperationID, err := scope.remoteOperationScope()
+	if err != nil {
+		return false, fmt.Errorf("request remote cutover for apply_operation %d (apply %s) remote %s: %w", scope.applyOperationID, apply.ApplyIdentifier, remoteID, err)
+	}
 	cutoverResp, err := c.client.Cutover(ctx, &ternv1.CutoverRequest{
-		ApplyId:     remoteID,
-		Environment: apply.Environment,
-		Caller:      c.operationCutoverCaller(ctx, apply),
+		ApplyId:          remoteID,
+		Environment:      apply.Environment,
+		Caller:           c.operationCutoverCaller(ctx, apply),
+		ApplyOperationId: remoteOperationID,
 	})
 	if err != nil {
 		return false, fmt.Errorf("request remote cutover for apply_operation %d (apply %s) remote %s: %w", scope.applyOperationID, apply.ApplyIdentifier, remoteID, err)
@@ -2603,36 +3598,30 @@ func (c *GRPCClient) resumeApply(ctx context.Context, apply *storage.Apply, scop
 		return fmt.Errorf("apply is required")
 	}
 	logger := c.applyLogger(apply)
-	if handled, err := c.processPendingCancelOrStopControlRequest(ctx, apply, scope); handled || err != nil {
+	if standDown, err := c.processPendingCancelOrStopControlRequest(ctx, apply, scope); standDown || err != nil {
 		return err
+	}
+	if handBackAfterControlDelivery(ctx, apply, logger) {
+		return ErrDeferredCutoverDriveHandedBack
 	}
 	if err := c.processPendingCutoverControlRequest(ctx, apply, scope); err != nil {
 		return err
 	}
 
 	if shouldDispatchQueuedRemoteApply(apply, scope) {
-		return c.dispatchPendingApply(ctx, apply, scope)
+		return c.dispatchRemoteApply(ctx, apply, scope, firstRemoteDispatch)
 	}
 	if hasAmbiguousRemoteDispatchState(apply, scope) {
-		errMsg := fmt.Sprintf("gRPC apply %s is %s without a remote apply id; remote dispatch state is ambiguous", apply.ApplyIdentifier, scope.dispatchState(apply))
-		if err := c.markRemoteApplyFailed(ctx, apply, nil, errMsg, false, scope); err != nil {
-			return fmt.Errorf("%s; persist failure state: %w", errMsg, err)
-		}
-		// A failed apply is never claimed again, so a stop or cancel left
-		// pending here would stay unanswered forever and a re-issued command
-		// would be refused as already requested. Fail the requests with the
-		// same ambiguity message the apply carries. An operation-only drive
-		// leaves the shared apply-level requests pending: sibling deployments
-		// still need to observe them, and the operator projection settles them
-		// once the parent apply derives terminal.
-		if !scope.suppressesDirectParentApplyWrites() {
-			for _, operation := range []storage.ControlOperation{storage.ControlOperationStop, storage.ControlOperationCancel} {
-				if err := failPendingControlRequests(ctx, c.storage, apply, operation, errMsg); err != nil {
-					return fmt.Errorf("%s; fail pending %s control request: %w", errMsg, operation, err)
-				}
-			}
-		}
-		return errors.New(errMsg)
+		// The work is active with no remote apply id, so an earlier dispatch
+		// may have created a remote apply whose id never reached storage. Ask
+		// the data plane instead of guessing: the re-sent dispatch carries the
+		// idempotency key the earlier one used, so the data plane either
+		// returns the remote apply it already created or starts the work for
+		// the first time. Either way exactly one remote apply exists, and the
+		// drive resumes against it.
+		c.applyLogger(apply).WarnContext(ctx, "re-sending gRPC dispatch for active work with no remote apply id; the original idempotency key lets the data plane return a remote apply it already created",
+			append(apply.MutableLogAttrs(), "dispatch_state", scope.dispatchState(apply))...)
+		return c.dispatchRemoteApply(ctx, apply, scope, replayedRemoteDispatch)
 	}
 
 	startControlReq, err := pendingControlRequest(ctx, c.storage, apply, storage.ControlOperationStart)
@@ -2646,7 +3635,7 @@ func (c *GRPCClient) resumeApply(ctx context.Context, apply *storage.Apply, scop
 		}
 	}
 	if startRequested && state.IsState(apply.State, state.Apply.WaitingForDeploy) {
-		if handled, err := c.processPendingCancelOrStopControlRequest(ctx, apply, scope); handled || err != nil {
+		if standDown, err := c.processPendingCancelOrStopControlRequest(ctx, apply, scope); standDown || err != nil {
 			return err
 		}
 		if err := c.processPendingStartControlRequest(ctx, apply, scope); err != nil {
@@ -2656,7 +3645,7 @@ func (c *GRPCClient) resumeApply(ctx context.Context, apply *storage.Apply, scop
 
 	remoteID := scope.remoteApplyID(apply)
 	if remoteID != "" && state.IsState(apply.State, state.Apply.Pending) && !startRequested {
-		if handled, err := c.processPendingCancelOrStopControlRequest(ctx, apply, scope); handled || err != nil {
+		if standDown, err := c.processPendingCancelOrStopControlRequest(ctx, apply, scope); standDown || err != nil {
 			return err
 		}
 		_, err := c.client.Start(ctx, &ternv1.StartRequest{
@@ -2685,21 +3674,18 @@ func (c *GRPCClient) resumeApply(ctx context.Context, apply *storage.Apply, scop
 	if state.IsState(apply.State, state.Apply.Stopped) || startRequested {
 		oldState := apply.State
 		remoteStartRequested := false
-		resp, err := c.client.Progress(ctx, &ternv1.ProgressRequest{
-			ApplyId:     remoteID,
-			Environment: apply.Environment,
-		})
+		resp, err := c.remoteProgress(ctx, apply, scope, remoteID)
 		if err == nil {
 			if resp.State == ternv1.State_STATE_NO_ACTIVE_CHANGE {
 				message := fmt.Sprintf("remote apply %s returned no active schema change for exact apply_id during stopped-state check", apply.ExternalID)
-				logger.Warn("remote gRPC stopped-state check returned no active schema change; operator will not request remote start",
+				logger.WarnContext(ctx, "remote gRPC stopped-state check returned no active schema change; operator will not request remote start",
 					apply.MutableLogAttrs()...)
 				return c.failMissingStoppedRemoteApply(ctx, apply, message, nil, scope)
 			}
 			remoteState := ProtoStateToStorage(resp.State)
 			if remoteState == "" {
 				message := fmt.Sprintf("Remote stopped-state check returned unmapped state %s; operator will not request remote start", remoteApplyStateDescription(resp.State))
-				logger.Warn("remote gRPC stopped-state check returned unmapped state; operator will not request remote start",
+				logger.WarnContext(ctx, "remote gRPC stopped-state check returned unmapped state; operator will not request remote start",
 					append(apply.MutableLogAttrs(),
 						"remote_state", resp.State.String(),
 						"remote_state_number", int32(resp.State))...)
@@ -2715,7 +3701,7 @@ func (c *GRPCClient) resumeApply(ctx context.Context, apply *storage.Apply, scop
 					// warning per cycle, and the answer will not change — the
 					// data plane resumes without a start.
 					message := "The schema change is already retrying automatically; there is nothing to start"
-					logger.Info("remote gRPC stopped-state check found a data-plane retryable pause; rejecting the start request as unneeded",
+					logger.InfoContext(ctx, "remote gRPC stopped-state check found a data-plane retryable pause; rejecting the start request as unneeded",
 						apply.MutableLogAttrs()...)
 					if failErr := failPendingControlRequests(ctx, c.storage, apply, storage.ControlOperationStart, message, remoteID); failErr != nil {
 						return failErr
@@ -2726,7 +3712,7 @@ func (c *GRPCClient) resumeApply(ctx context.Context, apply *storage.Apply, scop
 					// contradictory; exit without adopting any state and let a
 					// later claim re-check once the data plane settles.
 					message := "Remote apply is paused for a data-plane retry while the stored apply reads stopped; operator will re-check on a later claim"
-					logger.Warn("remote gRPC stopped-state check found a data-plane retryable pause on a stopped stored apply; operator will re-check on a later claim",
+					logger.WarnContext(ctx, "remote gRPC stopped-state check found a data-plane retryable pause on a stopped stored apply; operator will re-check on a later claim",
 						apply.MutableLogAttrs()...)
 					c.logApplyWarning(ctx, apply, message)
 					return fmt.Errorf("check stopped gRPC apply %s before start: remote apply is paused for a data-plane retry", apply.ApplyIdentifier)
@@ -2761,7 +3747,7 @@ func (c *GRPCClient) resumeApply(ctx context.Context, apply *storage.Apply, scop
 				return fmt.Errorf("check stopped gRPC apply %s before start: %w", apply.ApplyIdentifier, err)
 			}
 			message := fmt.Sprintf("Remote stopped-state check failed before operator start: %v", err)
-			logger.Warn("remote gRPC stopped-state check failed; operator will not request remote start",
+			logger.WarnContext(ctx, "remote gRPC stopped-state check failed; operator will not request remote start",
 				append(apply.MutableLogAttrs(), "error", err)...)
 			c.logApplyWarning(ctx, apply, message)
 			return fmt.Errorf("check stopped gRPC apply %s before start: %w", apply.ApplyIdentifier, err)
@@ -2777,7 +3763,7 @@ func (c *GRPCClient) resumeApply(ctx context.Context, apply *storage.Apply, scop
 			// claim re-checks once the lease goes stale or the request is
 			// re-issued.
 			if !startRequested {
-				logger.Info("stopped gRPC apply has no pending start request; drive exits without requesting a remote start",
+				logger.InfoContext(ctx, "stopped gRPC apply has no pending start request; drive exits without requesting a remote start",
 					apply.MutableLogAttrs()...)
 				return nil
 			}
@@ -2790,7 +3776,7 @@ func (c *GRPCClient) resumeApply(ctx context.Context, apply *storage.Apply, scop
 			})
 			if err != nil {
 				message := fmt.Sprintf("remote start failed for remote apply %s: %v", remoteID, err)
-				logger.Warn("remote gRPC start failed; storing stopped state for operator retry",
+				logger.WarnContext(ctx, "remote gRPC start failed; storing stopped state for operator retry",
 					append(apply.MutableLogAttrs(), "remote_apply_id", remoteID, "error", err)...)
 				c.logApplyWarning(ctx, apply, message)
 				apply.State = state.Apply.Stopped
@@ -2815,6 +3801,14 @@ func (c *GRPCClient) resumeApply(ctx context.Context, apply *storage.Apply, scop
 				apply.StartedAt = &now
 			}
 			remoteStartRequested = true
+		}
+
+		// The requeue runs on every claim that is about to complete a start
+		// request, not only on the one whose Start the data plane accepted. A
+		// refused requeue exits before the start request is completed, so the
+		// next claim finds the data plane already left stopped and still has
+		// stopped task rows to requeue.
+		if startRequested {
 			if err := c.requeueStoppedTasksForRemoteStart(ctx, apply, scope); err != nil {
 				return err
 			}
@@ -2833,7 +3827,7 @@ func (c *GRPCClient) resumeApply(ctx context.Context, apply *storage.Apply, scop
 			if remoteStartRequested {
 				c.logApplyStateTransition(ctx, apply, storage.LogLevelInfo, "Remote apply start requested by operator", oldState)
 			} else if oldState != apply.State {
-				c.logApplyStateTransition(ctx, apply, storage.LogLevelInfo, fmt.Sprintf("Remote apply state refreshed before operator start: %s -> %s", oldState, apply.State), oldState)
+				c.logApplyStateTransition(ctx, apply, storage.LogLevelInfo, "Remote apply state refreshed before operator start", oldState)
 			}
 		}
 	}
@@ -2865,7 +3859,7 @@ func (c *GRPCClient) completePendingStopBeforeRemoteStart(ctx context.Context, a
 				"requested_by", controlRequestCaller(controlReq))...)
 		return true, nil
 	}
-	if err := completePendingControlRequests(ctx, c.storage, apply, storage.ControlOperationStop); err != nil {
+	if err := completePendingStopControlRequest(ctx, c.storage, logger, apply); err != nil {
 		return false, fmt.Errorf("complete pending stop before starting stopped gRPC apply %s: %w", apply.ApplyIdentifier, err)
 	}
 	logger.InfoContext(ctx, "completed pending gRPC stop request before starting stopped remote apply",
@@ -2899,7 +3893,7 @@ func (c *GRPCClient) waitForPendingStopBeforeStart(ctx context.Context, apply *s
 			// Stop this operation's own remote work once, then defer: the
 			// operation-only drive must not spin waiting for a parent stop it
 			// will never complete.
-			handled, err := c.processPendingCancelOrStopControlRequest(ctx, apply, scope)
+			standDown, err := c.processPendingCancelOrStopControlRequest(ctx, apply, scope)
 			if err != nil {
 				return false, err
 			}
@@ -2910,7 +3904,7 @@ func (c *GRPCClient) waitForPendingStopBeforeStart(ctx context.Context, apply *s
 			if stillPending == nil {
 				return false, nil
 			}
-			if !handled {
+			if !standDown {
 				logOperationDriveLeavesParentStop(logger, apply, scope)
 			}
 			logger.InfoContext(ctx, "operation-only drive deferring pending gRPC start until apply-level stop resolves",
@@ -3017,10 +4011,23 @@ func shouldDispatchQueuedRemoteApply(apply *storage.Apply, scope applyTaskScope)
 	// operation reaches dispatch in running with no operation-scoped remote id
 	// yet. An empty per-operation remote id means nothing was durably dispatched
 	// to remote Tern, so this is the operation's first dispatch — not the
-	// ambiguous "running with no remote id" case the whole-apply path guards
-	// against, where a shared external_id could have been lost after a real
+	// ambiguous "running with no remote id" case the whole-apply path
+	// replays, where a shared external_id could have been lost after a real
 	// dispatch.
-	return scope.usesOperationRemoteResume() && state.IsState(dispatchState, state.Apply.Running)
+	if !scope.usesOperationRemoteResume() {
+		return false
+	}
+	if state.IsState(dispatchState, state.Apply.Running) {
+		return true
+	}
+	// A stop moves an operation with no remote id to stopped in storage alone,
+	// whether it was still pending or had been claimed but not yet dispatched,
+	// and the start claim then moves the row to resuming. Resuming it is a
+	// dispatch under the same reasoning as a running row: the deployment's
+	// key never rotates, so if an earlier dispatch did reach the data plane
+	// the data plane replays that operation rather than starting a second
+	// copy, and otherwise this attaches it for the first time.
+	return state.IsState(dispatchState, state.Apply.Resuming)
 }
 
 // undispatchedControlRequestSettlesLocally reports whether a pending stop or
@@ -3038,6 +4045,9 @@ func undispatchedControlRequestSettlesLocally(apply *storage.Apply, scope applyT
 	return scope.remoteApplyID(apply) == "" && state.IsState(scope.dispatchState(apply), state.Apply.Stopped)
 }
 
+// hasAmbiguousRemoteDispatchState reports whether nonterminal work with no
+// remote apply id falls outside a first dispatch, so an earlier dispatch may
+// have created a remote apply whose id never reached storage.
 func hasAmbiguousRemoteDispatchState(apply *storage.Apply, scope applyTaskScope) bool {
 	if apply == nil {
 		return false
@@ -3047,17 +4057,127 @@ func hasAmbiguousRemoteDispatchState(apply *storage.Apply, scope applyTaskScope)
 		!shouldDispatchQueuedRemoteApply(apply, scope)
 }
 
-func (c *GRPCClient) dispatchPendingApply(ctx context.Context, apply *storage.Apply, scope applyTaskScope) error {
-	plan, err := c.storage.Plans().GetByID(ctx, apply.PlanID)
+// remoteDispatchKind says whether an earlier dispatch of the same work may
+// already have reached the data plane.
+type remoteDispatchKind int
+
+const (
+	// firstRemoteDispatch sends work that nothing has dispatched before.
+	firstRemoteDispatch remoteDispatchKind = iota
+	// replayedRemoteDispatch re-sends work that is active with no remote apply
+	// id. An earlier dispatch may have created a remote apply whose id never
+	// reached storage.
+	replayedRemoteDispatch
+)
+
+// ErrRemoteDispatchUnresolved reports a re-sent dispatch that ended without
+// a verdict: no remote apply id was stored and the work was not failed. The
+// work stays active, and the next claim re-sends the same idempotency key.
+var ErrRemoteDispatchUnresolved = errors.New("re-sent gRPC dispatch got no verdict")
+
+// dispatchError returns the error a failed dispatch reports. A replay that
+// left the work untouched wraps ErrRemoteDispatchUnresolved, so the drive loop
+// counts a data plane that keeps giving no verdict apart from other resume
+// failures.
+func dispatchError(kind remoteDispatchKind, failure dispatchFailure, err error) error {
+	if kind == replayedRemoteDispatch && failure != dispatchRefused {
+		return fmt.Errorf("%w: %w", ErrRemoteDispatchUnresolved, err)
+	}
+	return err
+}
+
+// dispatchFailure classifies why a dispatch did not attach a remote apply.
+type dispatchFailure int
+
+const (
+	// dispatchRefused can never succeed as sent.
+	dispatchRefused dispatchFailure = iota
+	// dispatchRetryable is a definite rejection that a later send may get past.
+	dispatchRetryable
+	// dispatchReadFailed is a control-plane read that failed before the send.
+	// It says nothing about the data plane.
+	dispatchReadFailed
+	// dispatchUnanswered is a response that names no remote apply and gives
+	// no reason for it, such as an acceptance without a remote apply id. A
+	// first dispatch records it as failed, as it does a refusal. A replay
+	// cannot, because the response does not rule out a remote apply an earlier
+	// send created.
+	dispatchUnanswered
+)
+
+// classifyRemoteApplyError classifies a definite remote Apply error. Callers
+// handle ambiguous errors first, since those prove nothing either way.
+func classifyRemoteApplyError(err error) dispatchFailure {
+	if isRetryableRemoteApplyError(err) {
+		return dispatchRetryable
+	}
+	return dispatchRefused
+}
+
+// settleFailedDispatch records a dispatch that did not attach a remote apply.
+//
+// A first dispatch created nothing remote, so the failure is recorded as it
+// is: retryable when a later send may succeed, failed otherwise.
+//
+// A replayed dispatch cannot settle that way, because an earlier send may have
+// created a remote apply and nothing the replay saw proves otherwise. A
+// retryable rejection, an unanswered response, or a failed control-plane read
+// leaves the apply untouched, so the next claim re-sends the same idempotency
+// key. Recording failed_retryable instead would break that for a whole apply:
+// the retryable claim charges an attempt, the attempt feeds the key, and a
+// re-send under a new key would start a second remote apply. Only a refusal that can never
+// succeed fails the work closed. That refusal settles the request but not the
+// target, so it is logged as an error naming the reconcile risk, and it fails
+// any pending stop or cancel too, since failed work is never claimed again.
+func (c *GRPCClient) settleFailedDispatch(ctx context.Context, apply *storage.Apply, tasks []*storage.Task, scope applyTaskScope, kind remoteDispatchKind, failure dispatchFailure, message string) error {
+	if kind == firstRemoteDispatch {
+		return c.markRemoteApplyFailed(ctx, apply, tasks, message, failure == dispatchRetryable, scope)
+	}
+	logger := c.applyLogger(apply)
+	attrs := append(apply.MutableLogAttrs(), "dispatch_state", scope.dispatchState(apply), "error", message)
+	if failure != dispatchRefused {
+		logger.WarnContext(ctx, "re-sent gRPC dispatch got no verdict; leaving the work untouched so the next claim re-sends the same idempotency key", attrs...)
+		return nil
+	}
+	logger.ErrorContext(ctx, "re-sent gRPC dispatch was refused; failing the work closed. An earlier dispatch of this change may still be running on the target, so reconcile the target before applying again", attrs...)
+	if err := c.markRemoteApplyFailed(ctx, apply, tasks, message, false, scope); err != nil {
+		return err
+	}
+	// An operation-only drive leaves the shared apply-level requests pending:
+	// sibling deployments still need to observe them, and the operator
+	// projection settles them once the parent apply derives terminal.
+	if scope.suppressesDirectParentApplyWrites() {
+		return nil
+	}
+	for _, operation := range []storage.ControlOperation{storage.ControlOperationStop, storage.ControlOperationCancel} {
+		if err := failPendingControlRequests(ctx, c.storage, apply, operation, message); err != nil {
+			return fmt.Errorf("fail pending %s control request after refused dispatch replay: %w", operation, err)
+		}
+	}
+	return nil
+}
+
+// dispatchRemoteApply sends the work to the data plane, stores the remote
+// apply id it returns, and drives the remote apply to completion. The kind
+// decides how a failed send settles; see settleFailedDispatch.
+func (c *GRPCClient) dispatchRemoteApply(ctx context.Context, apply *storage.Apply, scope applyTaskScope, kind remoteDispatchKind) error {
+	planID, err := scope.planID(apply)
 	if err != nil {
-		if markErr := c.markRemoteApplyFailed(ctx, apply, nil, fmt.Sprintf("queued gRPC apply failed: load plan %d: %v", apply.PlanID, err), false, scope); markErr != nil {
+		if markErr := c.settleFailedDispatch(ctx, apply, nil, scope, kind, dispatchRefused, fmt.Sprintf("queued gRPC apply failed: %v", err)); markErr != nil {
+			return fmt.Errorf("mark queued gRPC apply %s failed after plan resolution error: %w", apply.ApplyIdentifier, markErr)
+		}
+		return fmt.Errorf("queued gRPC apply %s: %w", apply.ApplyIdentifier, err)
+	}
+	plan, err := c.storage.Plans().GetByID(ctx, planID)
+	if err != nil {
+		if markErr := c.settleFailedDispatch(ctx, apply, nil, scope, kind, dispatchReadFailed, fmt.Sprintf("queued gRPC apply failed: load plan %d: %v", planID, err)); markErr != nil {
 			return fmt.Errorf("mark queued gRPC apply %s failed after plan load error: %w", apply.ApplyIdentifier, markErr)
 		}
-		return fmt.Errorf("load plan %d for queued gRPC apply %s: %w", apply.PlanID, apply.ApplyIdentifier, err)
+		return dispatchError(kind, dispatchReadFailed, fmt.Errorf("load plan %d for queued gRPC apply %s: %w", planID, apply.ApplyIdentifier, err))
 	}
 	if plan == nil {
-		errMsg := fmt.Sprintf("queued gRPC apply failed: plan %d not found", apply.PlanID)
-		if markErr := c.markRemoteApplyFailed(ctx, apply, nil, errMsg, false, scope); markErr != nil {
+		errMsg := fmt.Sprintf("queued gRPC apply failed: plan %d not found", planID)
+		if markErr := c.settleFailedDispatch(ctx, apply, nil, scope, kind, dispatchRefused, errMsg); markErr != nil {
 			return fmt.Errorf("mark queued gRPC apply %s failed after missing plan: %w", apply.ApplyIdentifier, markErr)
 		}
 		return fmt.Errorf("queued gRPC apply %s: %s", apply.ApplyIdentifier, errMsg)
@@ -3065,14 +4185,14 @@ func (c *GRPCClient) dispatchPendingApply(ctx context.Context, apply *storage.Ap
 
 	tasks, err := c.loadApplyTasks(ctx, apply, scope)
 	if err != nil {
-		if markErr := c.markRemoteApplyFailed(ctx, apply, nil, fmt.Sprintf("queued gRPC apply failed: load tasks: %v", err), false, scope); markErr != nil {
+		if markErr := c.settleFailedDispatch(ctx, apply, nil, scope, kind, dispatchReadFailed, fmt.Sprintf("queued gRPC apply failed: load tasks: %v", err)); markErr != nil {
 			return fmt.Errorf("mark queued gRPC apply %s failed after task load error: %w", apply.ApplyIdentifier, markErr)
 		}
-		return fmt.Errorf("load tasks for queued gRPC apply %s: %w", apply.ApplyIdentifier, err)
+		return dispatchError(kind, dispatchReadFailed, fmt.Errorf("load tasks for queued gRPC apply %s: %w", apply.ApplyIdentifier, err))
 	}
 	if len(tasks) == 0 {
 		errMsg := "queued gRPC apply failed: no tasks found"
-		if markErr := c.markRemoteApplyFailed(ctx, apply, nil, errMsg, false, scope); markErr != nil {
+		if markErr := c.settleFailedDispatch(ctx, apply, nil, scope, kind, dispatchRefused, errMsg); markErr != nil {
 			return fmt.Errorf("mark queued gRPC apply %s failed after missing tasks: %w", apply.ApplyIdentifier, markErr)
 		}
 		return fmt.Errorf("queued gRPC apply %s: %s", apply.ApplyIdentifier, errMsg)
@@ -3089,9 +4209,9 @@ func (c *GRPCClient) dispatchPendingApply(ctx context.Context, apply *storage.Ap
 	// control-plane error — turns a version/data skew into an actionable message
 	// instead of a confusing data-plane failure.
 	targetShards := taskTargetShards(tasks)
-	if scope.operation != nil && isShardWorkOperationKey(scope.operation.OperationKey) && len(targetShards) != 1 {
+	if scope.operation != nil && isShardWorkOperation(scope.operation) && len(targetShards) != 1 {
 		errMsg := fmt.Sprintf("queued gRPC apply failed: shard operation %q resolved %d target shards, expected exactly 1 — its tasks carry no shard, so refusing to dispatch (the data plane would reject with \"expected exactly one target shard, got 0\"); this indicates a version or data skew", scope.operation.OperationKey, len(targetShards))
-		if markErr := c.markRemoteApplyFailed(ctx, apply, nil, errMsg, false, scope); markErr != nil {
+		if markErr := c.settleFailedDispatch(ctx, apply, nil, scope, kind, dispatchRefused, errMsg); markErr != nil {
 			return fmt.Errorf("mark queued gRPC apply %s failed after shard-scope guard: %w", apply.ApplyIdentifier, markErr)
 		}
 		return fmt.Errorf("queued gRPC apply %s: %s", apply.ApplyIdentifier, errMsg)
@@ -3104,13 +4224,26 @@ func (c *GRPCClient) dispatchPendingApply(ctx context.Context, apply *storage.Ap
 	// and single-operation drives get the apply's stored options unchanged, so
 	// the deployment-ordered cutover claim (OC-3) can later drive each parked
 	// operation through its swap in turn.
-	options := effectiveCopyDriveOptions(apply, scope.multiOperation, scope.operation).Map()
+	driveOptions := effectiveCopyDriveOptions(apply, scope.multiOperation, scope.operation)
+	options := driveOptions.Map()
+	c.setChangeEventApp(options, apply.Database)
 	target := options["target"]
 	if target == "" {
 		target = apply.Database
 	}
-	if handled, err := c.processPendingCancelOrStopControlRequest(ctx, apply, scope); handled || err != nil {
+	if standDown, err := c.processPendingCancelOrStopControlRequest(ctx, apply, scope); standDown || err != nil {
 		return err
+	}
+	if standDown, err := c.startStoppedDeploymentApplyBeforeAttach(ctx, apply, scope); standDown || err != nil {
+		return err
+	}
+	ddlChanges, err := tasksToProtoTableChanges(tasks, plan, planChangeCanonicalizer(apply, c.applyLogger(apply)))
+	if err != nil {
+		errMsg := fmt.Sprintf("queued gRPC apply failed: %v", err)
+		if markErr := c.settleFailedDispatch(ctx, apply, nil, scope, kind, dispatchRefused, errMsg); markErr != nil {
+			return fmt.Errorf("mark queued gRPC apply %s failed after reading the plan's engine metadata: %w", apply.ApplyIdentifier, markErr)
+		}
+		return fmt.Errorf("queued gRPC apply %s: %s", apply.ApplyIdentifier, errMsg)
 	}
 
 	req := &ternv1.ApplyRequest{
@@ -3118,7 +4251,7 @@ func (c *GRPCClient) dispatchPendingApply(ctx context.Context, apply *storage.Ap
 		Options:                 options,
 		Database:                apply.Database,
 		Type:                    apply.DatabaseType,
-		DdlChanges:              tasksToProtoTableChanges(tasks),
+		DdlChanges:              ddlChanges,
 		SchemaFiles:             schemaFilesToProto(plan.SchemaFiles),
 		Environment:             apply.Environment,
 		Target:                  target,
@@ -3126,20 +4259,29 @@ func (c *GRPCClient) dispatchPendingApply(ctx context.Context, apply *storage.Ap
 		TargetShards:            targetShards,
 		IdempotencyKey:          remoteApplyIdempotencyKey(apply, scope),
 		GenerationOperationKeys: scope.generationOperationKeys(),
+		IgnoreTables:            plan.IgnoreTables(),
+		DropTables:              plan.DropTables(),
+		// Restated as a field rather than left to ride in Options: the data
+		// plane admits the policy only from the field, so an option map that
+		// reached the control plane from anywhere else cannot grant one.
+		DirectExecution: DirectExecutionPolicyProto(driveOptions.DirectExecution),
 	}
+	scope.stampMemberTarget(req, plan)
 	resp, err := c.client.Apply(ctx, req)
 	if err != nil {
-		if isAmbiguousRemoteApplyDispatchError(err) {
-			return fmt.Errorf("apply queued gRPC apply %s has ambiguous remote dispatch outcome: %w", apply.ApplyIdentifier, err)
+		if isAmbiguousRemoteCallError(err) || isUnprovenRequestSizeRefusal(err, req) {
+			return dispatchError(kind, dispatchUnanswered, fmt.Errorf("apply queued gRPC apply %s has ambiguous remote dispatch outcome: %w", apply.ApplyIdentifier, err))
 		}
-		if markErr := c.markRemoteApplyFailed(ctx, apply, tasks, err.Error(), isRetryableRemoteApplyError(err), scope); markErr != nil {
+		failure := classifyRemoteApplyError(err)
+		err = explainApplySizeRefusal(err)
+		if markErr := c.settleFailedDispatch(ctx, apply, tasks, scope, kind, failure, err.Error()); markErr != nil {
 			return fmt.Errorf("mark queued gRPC apply %s failed after remote apply error: %w", apply.ApplyIdentifier, markErr)
 		}
-		return fmt.Errorf("apply queued gRPC apply %s: %w", apply.ApplyIdentifier, err)
+		return dispatchError(kind, failure, fmt.Errorf("apply queued gRPC apply %s: %w", apply.ApplyIdentifier, err))
 	}
 	if resp == nil {
 		errMsg := "remote apply returned nil response"
-		if markErr := c.markRemoteApplyFailed(ctx, apply, tasks, errMsg, false, scope); markErr != nil {
+		if markErr := c.settleFailedDispatch(ctx, apply, tasks, scope, kind, dispatchRefused, errMsg); markErr != nil {
 			return fmt.Errorf("mark queued gRPC apply %s failed after nil response: %w", apply.ApplyIdentifier, markErr)
 		}
 		return fmt.Errorf("apply queued gRPC apply %s: %s", apply.ApplyIdentifier, errMsg)
@@ -3147,17 +4289,29 @@ func (c *GRPCClient) dispatchPendingApply(ctx context.Context, apply *storage.Ap
 	if !resp.Accepted {
 		holderApplyID := c.resolveConflictHolderApplyID(ctx, apply, resp.GetConflict())
 		errMsg := remoteApplyRejectionMessage(resp, holderApplyID, "remote apply was not accepted")
-		if markErr := c.markRemoteApplyFailed(ctx, apply, tasks, errMsg, false, scope); markErr != nil {
+		settled, settleErr := c.settleDispatchRefusedByClosedApply(ctx, apply, scope, resp, errMsg)
+		if settleErr != nil {
+			return settleErr
+		}
+		if settled {
+			return nil
+		}
+		// A rejection is a refusal. The data plane resolves the idempotency key
+		// before any check that can reject, and a key that resolves to this
+		// dispatch's operation is answered with its remote apply, so a rejection
+		// proves no remote apply runs this dispatch's work. A storage read that
+		// fails during those checks comes back as a retryable error instead.
+		if markErr := c.settleFailedDispatch(ctx, apply, tasks, scope, kind, dispatchRefused, errMsg); markErr != nil {
 			return fmt.Errorf("mark queued gRPC apply %s failed after rejection: %w", apply.ApplyIdentifier, markErr)
 		}
 		return fmt.Errorf("apply queued gRPC apply %s: %s", apply.ApplyIdentifier, errMsg)
 	}
 	if resp.ApplyId == "" {
 		errMsg := "remote apply accepted without apply_id"
-		if markErr := c.markRemoteApplyFailed(ctx, apply, tasks, errMsg, false, scope); markErr != nil {
+		if markErr := c.settleFailedDispatch(ctx, apply, tasks, scope, kind, dispatchUnanswered, errMsg); markErr != nil {
 			return fmt.Errorf("mark queued gRPC apply %s failed after missing remote apply id: %w", apply.ApplyIdentifier, markErr)
 		}
-		return fmt.Errorf("apply queued gRPC apply %s: %s", apply.ApplyIdentifier, errMsg)
+		return dispatchError(kind, dispatchUnanswered, fmt.Errorf("apply queued gRPC apply %s: %s", apply.ApplyIdentifier, errMsg))
 	}
 	if echoErr := verifyDispatchOperationKeyEcho(plan, req, resp); echoErr != nil {
 		c.applyLogger(apply).ErrorContext(ctx, "remote dispatch response does not address this operation; refusing its remote ids and failing the apply closed",
@@ -3165,7 +4319,7 @@ func (c *GRPCClient) dispatchPendingApply(ctx context.Context, apply *storage.Ap
 				"remote_apply_id", resp.ApplyId,
 				"error", echoErr)...)
 		metrics.RecordRemoteApplyKeyEchoMismatch(ctx, apply.Database, apply.Environment)
-		if markErr := c.markRemoteApplyFailed(ctx, apply, tasks, echoErr.Error(), false, scope); markErr != nil {
+		if markErr := c.settleFailedDispatch(ctx, apply, tasks, scope, kind, dispatchRefused, echoErr.Error()); markErr != nil {
 			return fmt.Errorf("mark queued gRPC apply %s failed after operation key echo mismatch: %w", apply.ApplyIdentifier, markErr)
 		}
 		return fmt.Errorf("apply queued gRPC apply %s: %w", apply.ApplyIdentifier, echoErr)
@@ -3197,11 +4351,23 @@ func (c *GRPCClient) dispatchPendingApply(ctx context.Context, apply *storage.Ap
 			oldApplyState)
 	}
 
+	if kind == replayedRemoteDispatch {
+		// The replay recovered the handle on the work, so the drive resumes it
+		// the way it resumes any work with a remote apply id. That delivers a
+		// pending stop or cancel to the recovered remote apply, and it
+		// reconciles a pending start, which polling alone never completes.
+		if scope.remoteApplyID(apply) == "" {
+			return fmt.Errorf("replayed gRPC dispatch for %s stored remote apply id %s but the drive does not see it", apply.ApplyIdentifier, resp.ApplyId)
+		}
+		return c.resumeApply(ctx, apply, scope)
+	}
 	return c.pollForCompletion(ctx, apply, false, scope,
 		shouldReleaseAtCutoverBarrier(apply, scope.multiOperation, scope.operation))
 }
 
-func isAmbiguousRemoteApplyDispatchError(err error) bool {
+// isAmbiguousRemoteCallError reports whether a remote call ended without an
+// answer, so the data plane may or may not have acted on it.
+func isAmbiguousRemoteCallError(err error) bool {
 	return errors.Is(err, context.Canceled) ||
 		errors.Is(err, context.DeadlineExceeded) ||
 		status.Code(err) == codes.Canceled ||
@@ -3215,7 +4381,7 @@ func isRetryableRemoteApplyError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if isAmbiguousRemoteApplyDispatchError(err) {
+	if isAmbiguousRemoteCallError(err) {
 		return false
 	}
 
@@ -3228,7 +4394,11 @@ func isRetryableRemoteApplyError(err error) bool {
 	}
 
 	switch st.Code() {
-	case codes.Internal, codes.Unknown, codes.Unavailable, codes.ResourceExhausted, codes.Aborted:
+	case codes.ResourceExhausted:
+		// Throttling clears with time, but a message over the size limit is
+		// refused the same way on every resend.
+		return !isMessageSizeRefusal(err)
+	case codes.Internal, codes.Unknown, codes.Unavailable, codes.Aborted:
 		return true
 	case codes.Canceled, codes.DeadlineExceeded:
 		return false
@@ -3238,6 +4408,70 @@ func isRetryableRemoteApplyError(err error) bool {
 	default:
 		return false
 	}
+}
+
+// messageSizeRefusalPhrases are the texts gRPC uses when it refuses a message
+// over its size limit: the receiving side reports the message it would not
+// read, and the sending side the message it would not send.
+var messageSizeRefusalPhrases = []string{
+	"received message larger than max",
+	"trying to send message larger than max",
+}
+
+// messageSizeRefusalSizes captures the "(size vs. limit)" pair gRPC appends
+// to a size refusal.
+var messageSizeRefusalSizes = regexp.MustCompile(`larger than max \((\d+) vs\. (\d+)\)`)
+
+// isMessageSizeRefusal reports whether err is gRPC refusing a message over its
+// size limit, which ResourceExhausted shares with throttling.
+func isMessageSizeRefusal(err error) bool {
+	st, ok := status.FromError(err)
+	if !ok || st.Code() != codes.ResourceExhausted {
+		return false
+	}
+	for _, phrase := range messageSizeRefusalPhrases {
+		if strings.Contains(st.Message(), phrase) {
+			return true
+		}
+	}
+	return false
+}
+
+// isUnprovenRequestSizeRefusal reports a size refusal that is not provably of
+// req itself. gRPC uses the same text when the response is over a limit, and
+// a response is only sent after the data plane handled the request, so such a
+// refusal says nothing about whether a remote apply was created. Only a
+// refusal reporting req's own encoded size proves the request never reached a
+// handler. The client sends uncompressed, so that size is proto.Size(req).
+// The server's own send refusal carries a "grpc: " prefix the client's lacks,
+// and is always about the response, so it never proves anything about req.
+func isUnprovenRequestSizeRefusal(err error, req *ternv1.ApplyRequest) bool {
+	if !isMessageSizeRefusal(err) {
+		return false
+	}
+	message := status.Convert(err).Message()
+	if strings.Contains(message, "grpc: trying to send message larger than max") {
+		return true
+	}
+	match := messageSizeRefusalSizes.FindStringSubmatch(message)
+	return match == nil || match[1] != strconv.Itoa(proto.Size(req))
+}
+
+// explainApplySizeRefusal returns err with the request size, the limit it
+// crossed, and what to do about it spelled out when err is a size refusal, and
+// err unchanged otherwise. Callers pass only refusals of the request itself
+// (see isUnprovenRequestSizeRefusal). The apply request carries the plan's
+// schema files and changes, so a resend is the same size and is refused again.
+func explainApplySizeRefusal(err error) error {
+	if !isMessageSizeRefusal(err) {
+		return err
+	}
+	match := messageSizeRefusalSizes.FindStringSubmatch(status.Convert(err).Message())
+	if match == nil {
+		return err
+	}
+	return fmt.Errorf("apply request is %s bytes, over the %s-byte gRPC message size limit, and resending it fails the same way; "+
+		"plan fewer namespaces at a time so each apply's schema files fit: %w", match[1], match[2], err)
 }
 
 func isTerminalRemoteProgressError(err error) bool {
@@ -3261,13 +4495,15 @@ func isTerminalRemoteProgressError(err error) bool {
 	}
 }
 
-// requeueStoppedTasksForRemoteStart requeues an apply's stopped task rows once the
-// data plane accepts a start. The gRPC drive delegates the engine to remote Tern,
-// so it must mirror LocalClient.prepareStoppedTasksForResume: a task left at
-// "stopped" is pinned there by taskStateWithNoBackwardProgress on every later
-// progress poll (a stopped task blocks active engine progress), so the resumed row
-// copy would never surface in stored task state and the PR progress comment would
-// keep rendering "Stopped" while the data plane is actively copying. Requeuing to
+// requeueStoppedTasksForRemoteStart requeues an apply's stopped task rows while
+// a start request is being completed, whether the data plane accepted the start
+// on this claim or on an earlier one whose requeue was refused. The gRPC drive
+// delegates the engine to remote Tern, so it must mirror
+// LocalClient.prepareStoppedTasksForResume: a task left at "stopped" is pinned
+// there by taskStateWithNoBackwardProgress on every later progress poll (a
+// stopped task blocks active engine progress), so the resumed row copy would
+// never surface in stored task state and the PR progress comment would keep
+// rendering "Stopped" while the data plane is actively copying. Requeuing to
 // pending lets the next progress sync advance the task to running.
 func (c *GRPCClient) requeueStoppedTasksForRemoteStart(ctx context.Context, apply *storage.Apply, scope applyTaskScope) error {
 	tasks, err := c.loadApplyTasks(ctx, apply, scope)
@@ -3278,11 +4514,13 @@ func (c *GRPCClient) requeueStoppedTasksForRemoteStart(ctx context.Context, appl
 		if !state.IsState(task.State, state.Task.Stopped) {
 			continue
 		}
+		previous := *task
 		oldState := task.State
 		task.State = state.Task.Pending
 		task.CompletedAt = nil
 		if err := c.storage.Tasks().Update(ctx, task); err != nil {
-			return fmt.Errorf("requeue stopped task %s for gRPC apply %s start: %w", task.TaskIdentifier, apply.ApplyIdentifier, err)
+			*task = previous
+			return fmt.Errorf("%w: stopped task %s for gRPC apply %s after the data plane accepted the start: %w", ErrTaskRequeueRefused, task.TaskIdentifier, apply.ApplyIdentifier, err)
 		}
 		c.logTaskStateTransition(ctx, apply.ID, task,
 			fmt.Sprintf("Task %s requeued for start", task.TableName), oldState)
@@ -3295,37 +4533,71 @@ func (c *GRPCClient) prepareDispatchTasks(ctx context.Context, apply *storage.Ap
 		if !state.IsState(task.State, state.Task.FailedRetryable) {
 			continue
 		}
+		previous := *task
 		task.State = state.Task.Pending
 		task.ErrorMessage = ""
 		task.CompletedAt = nil
 		task.Attempt++
 		if err := c.storage.Tasks().Update(ctx, task); err != nil {
-			return fmt.Errorf("reset retryable task %s for queued gRPC apply %s: %w", task.TaskIdentifier, apply.ApplyIdentifier, err)
+			*task = previous
+			return fmt.Errorf("%w: retryable task %s for queued gRPC apply %s before dispatch: %w", ErrTaskRequeueRefused, task.TaskIdentifier, apply.ApplyIdentifier, err)
 		}
 	}
 	return nil
 }
 
-func tasksToProtoTableChanges(tasks []*storage.Task) []*ternv1.TableChange {
-	changes := make([]*ternv1.TableChange, 0, len(tasks))
-	for _, task := range tasks {
+// planToProtoTableChanges converts every change of a plan to the form a
+// dispatch carries it in, the same shape tasksToProtoTableChanges gives the
+// tasks built from it, engine metadata included, so a member that builds its
+// plan from a table step's dispatch holds the same plan-time record as one
+// reading its own stored plan.
+func planToProtoTableChanges(plan *storage.Plan) []*ternv1.TableChange {
+	flat := plan.FlatDDLChanges()
+	changes := make([]*ternv1.TableChange, 0, len(flat))
+	for _, change := range flat {
 		changes = append(changes, &ternv1.TableChange{
-			TableName:  task.TableName,
-			Ddl:        task.DDL,
-			ChangeType: ddlActionToProtoChangeType(task.DDLAction),
-			Namespace:  task.Namespace,
+			TableName:  change.Table,
+			Ddl:        change.DDL,
+			ChangeType: ternconv.OpToChangeType(change.Operation),
+			Namespace:  change.Namespace,
+			Metadata:   maps.Clone(change.Metadata),
 		})
 	}
 	return changes
 }
 
-// isShardWorkOperationKey reports whether an operation key is a sharded work
-// key ("namespace/shard/table") — the per-shard fan-out's unit. A whole-apply
-// key (empty) and a finalizer key ("namespace/group_finalizer") are not, so the
-// shard-scope guard applies only to per-shard work.
-func isShardWorkOperationKey(key string) bool {
-	parts := strings.Split(key, "/")
-	return len(parts) == 3 && parts[0] != "" && parts[1] != "" && parts[2] != ""
+// tasksToProtoTableChanges builds the dispatch's DDL changes from the tasks,
+// each carrying the engine metadata the plan stored with its change, so a
+// data plane that materializes the plan from the dispatch hands the engine
+// the same plan-time record as one reading its own stored plan.
+func tasksToProtoTableChanges(tasks []*storage.Task, plan *storage.Plan, canon StatementCanonicalizer) ([]*ternv1.TableChange, error) {
+	planMetadata := newPlanChangeMetadata(plan, canon)
+	changes := make([]*ternv1.TableChange, 0, len(tasks))
+	for _, task := range tasks {
+		metadata, err := planMetadata.forTask(task)
+		if err != nil {
+			return nil, fmt.Errorf("read engine metadata for task %s: %w", task.TaskIdentifier, err)
+		}
+		changes = append(changes, &ternv1.TableChange{
+			TableName:  task.TableName,
+			Ddl:        task.DDL,
+			ChangeType: ternconv.OpToChangeType(task.DDLAction),
+			Namespace:  task.Namespace,
+			Metadata:   metadata,
+		})
+	}
+	return changes, nil
+}
+
+// isShardWorkOperation reports whether an operation is sharded work keyed
+// "namespace/shard/table" — the per-shard fan-out's unit — either on its own or
+// behind the operation's target ("orders-001/namespace/shard/table"), the shape
+// a deployment addressing several targets gives it. A whole-target key (empty,
+// or the target alone) and a group finalizer, with or without its target in
+// front, are not, so the shard-scope guard applies only to per-shard work.
+func isShardWorkOperation(op *storage.ApplyOperation) bool {
+	_, ok := storage.OperationShard(op.OperationKind, op.OperationKey, op.Target)
+	return ok
 }
 
 func taskTargetShards(tasks []*storage.Task) []string {
@@ -3463,26 +4735,46 @@ func (c *GRPCClient) heartbeatScopedDrive(ctx context.Context, apply *storage.Ap
 // lastSuccess for the full lease staleness window, so a peer driver can
 // already have reclaimed the stale row — that case wraps
 // ErrApplyLeasePresumedLost so the operator records the displacement exactly
-// once. A transient failure inside the window returns nil so the drive keeps
-// polling and the heartbeat is retried on the next tick. The remote Tern keeps
-// executing either way; the next claimant reattaches to it.
+// once. A transient failure inside the window, including a write that timed
+// out, returns nil so the drive keeps polling and the heartbeat is retried on
+// the next tick. The remote Tern keeps executing either way; the next claimant
+// reattaches to it.
+//
 // The logger is expected to carry the apply's identity attributes already
-// bound, so each line appends only the mutable snapshot.
+// bound. The heartbeat runs apart from the poll loop and sees the apply only
+// as it was when polling started, so each line adds the attributes that stay
+// fixed while polling and leaves out the apply state, which the poll moves on.
 func driveEndingHeartbeatFailure(logger *slog.Logger, apply *storage.Apply, hbErr error, lastSuccess time.Time) error {
 	if errors.Is(hbErr, storage.ErrApplyLeaseLost) {
 		logger.Warn("gRPC drive heartbeat lost the lease; current owner will stop driving and writing apply state",
-			append(apply.MutableLogAttrs(), "error", hbErr)...)
+			append(driveHeartbeatLogAttrs(apply), "error", hbErr)...)
 		return fmt.Errorf("heartbeat gRPC apply %s: %w", apply.ApplyIdentifier, hbErr)
 	}
 	if time.Since(lastSuccess) >= storage.ApplyLeaseStaleAfter {
 		logger.Warn("gRPC drive heartbeat has failed for the full lease staleness window; a peer driver can reclaim the work, so this owner will stop driving and writing apply state",
-			append(apply.MutableLogAttrs(), "last_successful_heartbeat", lastSuccess, "error", hbErr)...)
+			append(driveHeartbeatLogAttrs(apply), "last_successful_heartbeat", lastSuccess, "error", hbErr)...)
 		return fmt.Errorf("heartbeat gRPC apply %s: %w (heartbeats failing since %s): %w",
 			apply.ApplyIdentifier, ErrApplyLeasePresumedLost, lastSuccess.UTC().Format(time.RFC3339), hbErr)
 	}
+	if errors.Is(hbErr, storage.ErrLeaseHeartbeatTimedOut) {
+		logger.Warn("gRPC drive heartbeat attempt timed out; it counts as a failed heartbeat toward the lease staleness window and will be retried",
+			append(driveHeartbeatLogAttrs(apply), "last_successful_heartbeat", lastSuccess, "error", hbErr)...)
+		return nil
+	}
 	logger.Warn("gRPC drive heartbeat failed; will retry",
-		append(apply.MutableLogAttrs(), "error", hbErr)...)
+		append(driveHeartbeatLogAttrs(apply), "error", hbErr)...)
 	return nil
+}
+
+// driveHeartbeatLogAttrs returns the apply attributes that stay fixed while a
+// drive polls the remote Tern, the deployment and the remote apply's
+// identifier, for log lines from the heartbeat that runs beside the poll.
+func driveHeartbeatLogAttrs(apply *storage.Apply) []any {
+	attrs := []any{"deployment", apply.Deployment}
+	if apply.ExternalID != "" {
+		attrs = append(attrs, "external_id", apply.ExternalID)
+	}
+	return attrs
 }
 
 func (c *GRPCClient) markRemoteApplyFailed(ctx context.Context, remoteApply *storage.Apply, storedTasks []*storage.Task, message string, retryable bool, scope applyTaskScope) error {
@@ -3639,7 +4931,7 @@ func (c *GRPCClient) reconcileTerminalRemoteProgress(ctx context.Context, remote
 				}
 				return nil
 			}
-			if err := completePendingControlRequests(ctx, c.storage, storedApply, storage.ControlOperationStop); err != nil {
+			if err := completePendingStopControlRequest(ctx, c.storage, logger, storedApply); err != nil {
 				return err
 			}
 		}
@@ -3735,7 +5027,7 @@ func (c *GRPCClient) persistTerminalStateFromRemote(ctx context.Context, storedA
 	if err := c.storage.Applies().Update(ctx, storedApply); err != nil {
 		return fmt.Errorf("update terminal remote gRPC apply %s: %w", storedApply.ApplyIdentifier, err)
 	}
-	if err := completePendingControlRequests(ctx, c.storage, storedApply, storage.ControlOperationStop); err != nil {
+	if err := completePendingStopControlRequest(ctx, c.storage, c.applyLogger(storedApply), storedApply); err != nil {
 		return err
 	}
 	// Stopped is a terminal apply state, but it is not completion of a pending
@@ -3749,7 +5041,12 @@ func (c *GRPCClient) persistTerminalStateFromRemote(ctx context.Context, storedA
 	}
 	c.logApplyStateTransition(ctx, storedApply, remoteTerminalApplyLogLevel(storedApply), remoteTerminalApplyLogMessage(storedApply), oldState)
 	*remoteApply = *storedApply
-	metrics.AdjustActiveApplies(ctx, -1, storedApply.Database, storedApply.Deployment, storedApply.Environment)
+	// A stopped apply stays counted until it settles (state.CountsAsActiveApply), so
+	// the start that resumes it owes no re-count and its outcome releases it
+	// once.
+	if !state.IsState(storedApply.State, state.Apply.Stopped) {
+		metrics.AdjustActiveApplies(ctx, -1, storedApply.Database, storedApply.Deployment, storedApply.Environment)
+	}
 	return nil
 }
 
@@ -3903,13 +5200,26 @@ func (c *GRPCClient) syncStoredTasksFromRemoteTasks(
 	now time.Time,
 ) error {
 	logger := c.applyLogger(storedApply)
-	remoteTaskIndex := IndexProtoTableProgress(remoteTasks)
+	canon, err := StatementCanonicalizerForDatabaseType(storedApply.DatabaseType, logger)
+	if err != nil {
+		// Without a dialect the two planes' spellings can only meet on equal
+		// text; a deployment that renders a statement differently from the
+		// reviewed text will then read as omitted below.
+		logger.WarnContext(ctx, "remote gRPC progress is matched to stored tasks by statement text only",
+			append(storedApply.MutableLogAttrs(), "error", err)...)
+	}
+	remoteTaskIndex := IndexProtoTableProgress(remoteTasks, canon)
 	missingProgressTasks := 0
 	for _, storedTask := range storedTasks {
 		remoteTask, ok := remoteTaskIndex.ForTask(storedTask)
 		if !ok {
 			missingProgressTasks++
 			continue
+		}
+		if rendering, ok := remoteStatementRendering(storedTask, remoteTask, canon); ok {
+			logger.InfoContext(ctx, "stored gRPC task takes the deployment's rendering of its statement",
+				append(storedTask.LogAttrs(), "reviewed_ddl", storedTask.DDL, "deployment_ddl", rendering)...)
+			storedTask.DDL = rendering
 		}
 		oldTaskState := storedTask.State
 		c.unrecognizedStatuses.observeTaskStatus(ctx, logger, storedTask, remoteTask.Status)
@@ -3987,7 +5297,7 @@ func (c *GRPCClient) syncStoredTasksFromRemoteTasks(
 			return fmt.Errorf("sync task %s from gRPC progress for %s: %w", storedTask.TaskIdentifier, storedApply.ApplyIdentifier, err)
 		}
 		if oldTaskState != storedTask.State {
-			c.logTaskStateTransition(ctx, storedApply.ID, storedTask, fmt.Sprintf("Remote task %s changed state: %s -> %s", storedTask.TableName, oldTaskState, storedTask.State), oldTaskState)
+			c.logTaskStateTransition(ctx, storedApply.ID, storedTask, remoteTaskStateChangeMessage(storedTask), oldTaskState)
 		}
 
 		// Mirror the per-shard progress the data plane reported into control-plane
@@ -4002,6 +5312,34 @@ func (c *GRPCClient) syncStoredTasksFromRemoteTasks(
 			append(storedApply.MutableLogAttrs(), "missing_count", missingProgressTasks)...)
 	}
 	return nil
+}
+
+// remoteStatementRendering returns the deployment's own spelling of a stored
+// task's statement when it differs from the stored text, so the stored row —
+// and every operator surface rendered from it — shows the statement as that
+// deployment runs it rather than as the primary deployment rendered it. The
+// spelling is adopted only once the canonical comparison proves it the same
+// change (RV-1): a remote entry that omits its DDL, or that reports a table's
+// statements as one combined text, leaves the stored statement as reviewed.
+//
+// The stored statement is not display-only. tasksToProtoTableChanges builds
+// the ApplyRequest from the same column, so a task that pauses in a retryable
+// failure after adopting is re-dispatched carrying the adopted spelling. That
+// stays within RV-1 because the spelling goes back to the deployment it came
+// from — dispatchRemoteApply targets the apply's own database and
+// environment — it is proven the same change as the reviewed text, and the
+// data plane derives its drift keys from the statement it receives. Adopting
+// from any other source, or re-dispatching to any other target, would need
+// this gate to be re-argued.
+func remoteStatementRendering(storedTask *storage.Task, remoteTask *ternv1.TableProgress, canon StatementCanonicalizer) (string, bool) {
+	rendering := strings.TrimSpace(remoteTask.Ddl)
+	if canon == nil || rendering == "" || rendering == strings.TrimSpace(storedTask.DDL) {
+		return "", false
+	}
+	if canon(rendering) != canon(storedTask.DDL) {
+		return "", false
+	}
+	return rendering, true
 }
 
 func remoteTaskOmittedRowTotals(storedTask *storage.Task, remoteTask *ternv1.TableProgress) bool {
@@ -4069,30 +5407,33 @@ func (c *GRPCClient) syncShardProgressFromRemote(ctx context.Context, storedAppl
 		if state.IsState(shardState, state.Task.Completed) {
 			pct = 100
 		}
+		// The store assigns the shard row's identifier from its key.
 		shardTask := &storage.Task{
-			TaskIdentifier:   engine.NewTaskID(),
-			ApplyID:          storedTask.ApplyID,
-			ApplyOperationID: storedTask.ApplyOperationID,
-			PlanID:           storedTask.PlanID,
-			Database:         storedTask.Database,
-			DatabaseType:     storedTask.DatabaseType,
-			Engine:           storedTask.Engine,
-			Repository:       storedTask.Repository,
-			PullRequest:      storedTask.PullRequest,
-			Environment:      storedTask.Environment,
-			Namespace:        storedTask.Namespace,
-			TableName:        storedTask.TableName,
-			Shard:            sh.Shard,
-			DDL:              storedTask.DDL,
-			DDLAction:        storedTask.DDLAction,
-			State:            shardState,
-			RowsCopied:       sh.RowsCopied,
-			RowsTotal:        sh.RowsTotal,
-			ProgressPercent:  pct,
-			ETASeconds:       int(sh.EtaSeconds),
-			CutoverAttempts:  int(sh.CutoverAttempts),
-			CreatedAt:        now,
-			UpdatedAt:        now,
+			ApplyID:           storedTask.ApplyID,
+			ApplyOperationID:  storedTask.ApplyOperationID,
+			PlanID:            storedTask.PlanID,
+			Database:          storedTask.Database,
+			DatabaseType:      storedTask.DatabaseType,
+			Engine:            storedTask.Engine,
+			Repository:        storedTask.Repository,
+			PullRequest:       storedTask.PullRequest,
+			Environment:       storedTask.Environment,
+			Namespace:         storedTask.Namespace,
+			TableName:         storedTask.TableName,
+			Shard:             sh.Shard,
+			DDL:               storedTask.DDL,
+			DDLAction:         storedTask.DDLAction,
+			PlanChangeOrdinal: storedTask.PlanChangeOrdinal,
+			ExecutionMode:     storedTask.ExecutionMode,
+			ModeReason:        storedTask.ModeReason,
+			State:             shardState,
+			RowsCopied:        sh.RowsCopied,
+			RowsTotal:         sh.RowsTotal,
+			ProgressPercent:   pct,
+			ETASeconds:        int(sh.EtaSeconds),
+			CutoverAttempts:   int(sh.CutoverAttempts),
+			CreatedAt:         now,
+			UpdatedAt:         now,
 		}
 		if err := c.storage.Tasks().UpsertShardProgress(ctx, shardTask); err != nil {
 			if errors.Is(err, storage.ErrApplyLeaseLost) {
@@ -4104,6 +5445,13 @@ func (c *GRPCClient) syncShardProgressFromRemote(ctx context.Context, storedAppl
 					append(storedApply.MutableLogAttrs(), "table", storedTask.TableName, "shard", sh.Shard)...)
 				return
 			}
+			if ctx.Err() != nil {
+				// The reconcile context ended (shutdown, lease release, or its
+				// deadline), so every further shard would fail the same way.
+				// Stop; the next reconcile re-applies the breakdown.
+				logShardProgressEncodeStopped(ctx, logger, storedApply, storedTask, sh.Shard, err)
+				return
+			}
 			logger.ErrorContext(ctx, "failed to encode remote per-shard progress into control-plane storage",
 				append(storedApply.MutableLogAttrs(),
 					"apply_operation_id", *storedTask.ApplyOperationID,
@@ -4111,6 +5459,22 @@ func (c *GRPCClient) syncShardProgressFromRemote(ctx context.Context, storedAppl
 					"error", err)...)
 		}
 	}
+}
+
+// logShardProgressEncodeStopped logs why a per-shard progress encode stopped
+// because its reconcile context ended. Cancellation is how a drive stops on
+// shutdown or lease release, so it is routine; a deadline means the reconcile
+// ran out of time and is worth a warning.
+func logShardProgressEncodeStopped(ctx context.Context, logger *slog.Logger, storedApply *storage.Apply, storedTask *storage.Task, shard string, err error) {
+	attrs := append(storedApply.MutableLogAttrs(),
+		"apply_operation_id", *storedTask.ApplyOperationID,
+		"namespace", storedTask.Namespace, "table", storedTask.TableName, "shard", shard,
+		"cause", context.Cause(ctx), "error", err)
+	if errors.Is(ctx.Err(), context.Canceled) {
+		logger.InfoContext(ctx, "stopping remote per-shard progress encode: reconcile context was cancelled", attrs...)
+		return
+	}
+	logger.WarnContext(ctx, "stopping remote per-shard progress encode: reconcile context deadline passed", attrs...)
 }
 
 // reconcileStoredTasksForTerminalRemoteApply force-resolves any stored task the
@@ -4318,6 +5682,12 @@ func applyProgressRank(applyState string) int {
 // pollForCompletion polls the remote Tern for progress and updates SchemaBot's storage.
 // Also maintains heartbeat to keep the lease on the apply.
 //
+// The heartbeat runs in its own goroutine, apart from the poll. A poll step
+// blocked on a storage read that never returns must not hold up the heartbeat,
+// or the presumed-lost check behind it, so a heartbeat that decides the drive
+// must end cancels the poll and its error is returned in place of whatever the
+// cancelled poll step reports.
+//
 // releaseAtCutoverBarrier mirrors the LocalClient copy drive: when set, an
 // operation-scoped barrier copy drive exits the moment the remote reaches
 // waiting_for_cutover so the operator persists the parked operation row and
@@ -4327,70 +5697,107 @@ func applyProgressRank(applyState string) int {
 // single-operation / whole-apply drives (which keep waiting for a manual
 // cutover unchanged).
 func (c *GRPCClient) pollForCompletion(ctx context.Context, apply *storage.Apply, allowStoppedAfterStart bool, scope applyTaskScope, releaseAtCutoverBarrier bool) error {
+	pollCtx, stopPoll := context.WithCancel(ctx)
+	defer stopPoll()
+	waitHeartbeat := c.startDriveHeartbeat(pollCtx, apply, scope, stopPoll)
+	pollErr := c.pollRemoteUntilDone(pollCtx, apply, allowStoppedAfterStart, scope, releaseAtCutoverBarrier)
+	stopPoll()
+	if stopErr := waitHeartbeat(); stopErr != nil {
+		return stopErr
+	}
+	return pollErr
+}
+
+// startDriveHeartbeat refreshes the drive's lease every
+// grpcDriveHeartbeatInterval until ctx ends. A multi-operation drive
+// heartbeats its own operation row; every other drive heartbeats the parent
+// applies row. Each write runs under its own deadline, so one that hangs
+// counts toward the staleness window instead of stalling the loop. When
+// driveEndingHeartbeatFailure decides the drive must end, the heartbeat calls
+// stopPoll and exits. The returned wait blocks until the heartbeat has exited
+// and returns the error that ended the drive, or nil when it stopped because
+// ctx ended.
+func (c *GRPCClient) startDriveHeartbeat(ctx context.Context, apply *storage.Apply, scope applyTaskScope, stopPoll context.CancelFunc) (wait func() error) {
+	logger := c.applyLogger(apply)
+	// The poll goes on mutating its apply while the heartbeat runs, so the
+	// heartbeat reads its own copy.
+	applySnapshot := *apply
+	var stopErr error
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		ticker := time.NewTicker(grpcDriveHeartbeatInterval)
+		defer ticker.Stop()
+		lastSuccess := time.Now()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				attemptStart := time.Now()
+				err := storage.HeartbeatLeaseAttempt(ctx, attemptStart, lastSuccess, func(attemptCtx context.Context) error {
+					return c.heartbeatScopedDrive(attemptCtx, &applySnapshot, scope)
+				})
+				if err == nil {
+					lastSuccess = attemptStart
+					continue
+				}
+				if ctx.Err() != nil {
+					// The drive is shutting down; the failed write is
+					// cancellation fallout, not lease trouble.
+					return
+				}
+				if driveErr := driveEndingHeartbeatFailure(logger, &applySnapshot, err, lastSuccess); driveErr != nil {
+					stopErr = driveErr
+					stopPoll()
+					return
+				}
+			}
+		}
+	}()
+	return func() error {
+		<-exited
+		return stopErr
+	}
+}
+
+// pollRemoteUntilDone is pollForCompletion's poll loop; its heartbeat runs
+// beside it in startDriveHeartbeat.
+func (c *GRPCClient) pollRemoteUntilDone(ctx context.Context, apply *storage.Apply, allowStoppedAfterStart bool, scope applyTaskScope, releaseAtCutoverBarrier bool) error {
 	logger := c.applyLogger(apply)
 	ticker := time.NewTicker(grpcProgressPollInterval)
 	defer ticker.Stop()
 
-	heartbeatTicker := time.NewTicker(10 * time.Second)
-	defer heartbeatTicker.Stop()
-
 	consecutiveProgressErrors := 0
 	loggedStoppedAfterStart := false
 	loggedRetryablePause := false
+	loggedWholeApplyProgress := false
 	var stoppedAfterStartDeadline time.Time
 	var lastDisplayBlob string
-	lastHeartbeatSuccess := time.Now()
+	var siblingHaltSentAt time.Time
+	parked := newParkedPoll()
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-heartbeatTicker.C:
-			// Heartbeat: bump updated_at to maintain the lease. A multi-operation
-			// drive heartbeats its own operation row; every other drive
-			// heartbeats the parent applies row.
-			err := c.heartbeatScopedDrive(ctx, apply, scope)
-			if err == nil {
-				lastHeartbeatSuccess = time.Now()
+		case <-ticker.C:
+			if !parked.runFullPoll(ctx, c.storage, apply, time.Now(), logger) {
 				continue
 			}
-			if ctx.Err() != nil {
-				// The drive is shutting down; the failed write is cancellation
-				// fallout, not lease trouble.
-				return ctx.Err()
-			}
-			if stopErr := driveEndingHeartbeatFailure(logger, apply, err, lastHeartbeatSuccess); stopErr != nil {
-				return stopErr
-			}
-		case <-ticker.C:
-			if handled, err := c.processPendingCancelOrStopControlRequest(ctx, apply, scope); err != nil {
-				logger.Warn("pending gRPC stop request processing failed; current apply owner will exit for operator retry",
-					append(apply.MutableLogAttrs(), "error", err)...)
+			if standDown, err := c.processPendingControlRequestsAtPoll(ctx, apply, scope, &parked); err != nil {
 				return err
-			} else if handled {
+			} else if standDown {
 				return nil
 			}
-			if err := c.processPendingCutoverControlRequest(ctx, apply, scope); err != nil {
-				logger.Warn("pending gRPC cutover request processing failed; current apply owner will exit for operator retry",
-					append(apply.MutableLogAttrs(), "error", err)...)
-				return err
-			}
-			if err := c.processPendingSkipRevertControlRequest(ctx, apply, scope.remoteApplyID(apply)); err != nil {
-				logger.Warn("pending gRPC skip-revert request processing failed; current apply owner will exit for operator retry",
-					append(apply.MutableLogAttrs(), "error", err)...)
-				return err
-			}
-			if err := c.processPendingRevertControlRequest(ctx, apply, scope.remoteApplyID(apply)); err != nil {
-				logger.Warn("pending gRPC revert request processing failed; current apply owner will exit for operator retry",
-					append(apply.MutableLogAttrs(), "error", err)...)
+			if err := c.cancelRemoteForFailedSibling(ctx, apply, scope, &siblingHaltSentAt); err != nil {
+				logger.WarnContext(ctx, "halting this operation behind a failed sibling failed; current apply owner will exit for operator retry",
+					append(apply.MutableLogAttrs(), "apply_operation_id", scope.applyOperationID, "error", err)...)
 				return err
 			}
 
 			// Poll progress from remote Tern
 			remoteID := scope.remoteApplyID(apply)
-			resp, err := c.client.Progress(ctx, &ternv1.ProgressRequest{
-				ApplyId:     remoteID,
-				Environment: apply.Environment,
-			})
+			resp, err := c.pollRemoteProgress(ctx, apply, scope, remoteID)
 			if err != nil {
 				if status.Code(err) == codes.NotFound {
 					message := fmt.Sprintf("remote apply %s was not found by data plane", remoteID)
@@ -4404,7 +5811,7 @@ func (c *GRPCClient) pollForCompletion(ctx context.Context, apply *storage.Apply
 					return fmt.Errorf("poll remote apply %s for %s: %w", apply.ExternalID, apply.ApplyIdentifier, err)
 				}
 				consecutiveProgressErrors++
-				logger.Warn("remote gRPC progress poll failed",
+				logger.WarnContext(ctx, "remote gRPC progress poll failed",
 					append(apply.MutableLogAttrs(),
 						"consecutive_errors", consecutiveProgressErrors,
 						"max_consecutive_errors", maxGRPCProgressPollErrorStreak,
@@ -4420,9 +5827,29 @@ func (c *GRPCClient) pollForCompletion(ctx context.Context, apply *storage.Apply
 				continue
 			}
 			consecutiveProgressErrors = 0
+			if !loggedWholeApplyProgress && scope.progressReadFromWholeApply(resp) {
+				c.logProgressReadFromWholeApply(ctx, apply, scope, remoteID)
+				loggedWholeApplyProgress = true
+			}
 			if resp.State == ternv1.State_STATE_NO_ACTIVE_CHANGE {
 				message := fmt.Sprintf("remote apply %s returned no active schema change for exact apply_id", apply.ExternalID)
 				return c.failMissingRemoteApply(ctx, apply, message, nil, scope)
+			}
+			if remoteOperationNeverStarts(resp) {
+				// The answer can carry control requests the data plane settled on
+				// this poll, and this drive may be the last to read them.
+				c.mirrorRemoteControlRejections(ctx, apply, remoteID, resp.SettledControlRequests)
+				message := remoteOperationNeverStartsMessage(remoteID, resp.GetApplyState())
+				logger.WarnContext(ctx, "remote operation will never start because its remote apply settled before reaching it; settling the operation's tasks the way the remote apply settled and ending the drive",
+					append(apply.MutableLogAttrs(),
+						"apply_operation_id", scope.applyOperationID,
+						"remote_apply_id", remoteID,
+						"remote_apply_operation_id", resp.GetApplyOperationId(),
+						"remote_apply_state", resp.GetApplyState().String())...)
+				if err := c.settleNeverStartedOperation(ctx, apply, scope, resp.GetApplyState(), message); err != nil {
+					return fmt.Errorf("settle tasks of operation %d its remote apply %s settled before: %w", scope.applyOperationID, remoteID, err)
+				}
+				return fmt.Errorf("poll remote apply %s for operation %d: %w", remoteID, scope.applyOperationID, ErrRemoteOperationNeverStarts)
 			}
 
 			// Mirror the data-plane display metadata (deploy-request URL, VSchema
@@ -4439,7 +5866,7 @@ func (c *GRPCClient) pollForCompletion(ctx context.Context, apply *storage.Apply
 			newState := remoteProgressApplyState(resp.State, resp.Tables)
 			if newState == "" {
 				message := fmt.Sprintf("Remote progress returned unmapped apply state %s; operator will retry without changing stored state", remoteApplyStateDescription(resp.State))
-				logger.Warn("remote gRPC progress returned unmapped apply state; operator will retry without changing stored state",
+				logger.WarnContext(ctx, "remote gRPC progress returned unmapped apply state; operator will retry without changing stored state",
 					append(apply.MutableLogAttrs(),
 						"remote_state", resp.State.String(),
 						"remote_state_number", int32(resp.State))...)
@@ -4452,7 +5879,7 @@ func (c *GRPCClient) pollForCompletion(ctx context.Context, apply *storage.Apply
 			remoteApplyState := newState
 			if state.IsState(remoteApplyState, state.Apply.FailedRetryable) {
 				if !loggedRetryablePause {
-					logger.Info("remote gRPC apply paused for data-plane retry; drive keeps polling and will not terminalize",
+					logger.InfoContext(ctx, "remote gRPC apply paused for data-plane retry; drive keeps polling and will not terminalize",
 						append(apply.MutableLogAttrs(), "remote_error", resp.ErrorMessage)...)
 					loggedRetryablePause = true
 				}
@@ -4469,13 +5896,13 @@ func (c *GRPCClient) pollForCompletion(ctx context.Context, apply *storage.Apply
 					stoppedAfterStartDeadline = now.Add(grpcStoppedAfterStartGracePeriod)
 				}
 				if !loggedStoppedAfterStart {
-					logger.Info("remote gRPC apply still stopped after start accepted; operator will keep polling",
+					logger.InfoContext(ctx, "remote gRPC apply still stopped after start accepted; operator will keep polling",
 						append(apply.MutableLogAttrs(), "deadline", stoppedAfterStartDeadline)...)
 					loggedStoppedAfterStart = true
 				}
 				if !now.Before(stoppedAfterStartDeadline) {
 					message := fmt.Sprintf("remote apply %s remained stopped after start grace period %s", apply.ExternalID, grpcStoppedAfterStartGracePeriod)
-					logger.Warn("remote gRPC apply remained stopped after start grace period; storing stopped state",
+					logger.WarnContext(ctx, "remote gRPC apply remained stopped after start grace period; storing stopped state",
 						append(apply.MutableLogAttrs(), "grace_period", grpcStoppedAfterStartGracePeriod)...)
 					c.logApplyWarning(ctx, apply, message)
 					apply.State = state.Apply.Stopped
@@ -4492,7 +5919,7 @@ func (c *GRPCClient) pollForCompletion(ctx context.Context, apply *storage.Apply
 			}
 			newState = applyStateFromRemoteProgress(apply.State, remoteApplyState, resp.Tables, allowStoppedAfterStart)
 			if !state.IsState(newState, remoteApplyState) {
-				logger.Debug("keeping stored gRPC apply state because remote progress reported earlier state",
+				logger.DebugContext(ctx, "keeping stored gRPC apply state because remote progress reported earlier state",
 					append(apply.MutableLogAttrs(), "remote_state", remoteApplyState)...)
 			}
 			apply.State = newState
@@ -4515,7 +5942,7 @@ func (c *GRPCClient) pollForCompletion(ctx context.Context, apply *storage.Apply
 				return fmt.Errorf("sync apply %s from gRPC progress: %w", apply.ApplyIdentifier, err)
 			}
 			if persisted && oldApplyState != apply.State {
-				c.logApplyStateTransition(ctx, apply, storage.LogLevelInfo, fmt.Sprintf("Remote apply changed state: %s -> %s", oldApplyState, apply.State), oldApplyState)
+				c.logApplyStateTransition(ctx, apply, storage.LogLevelInfo, "Remote apply changed state", oldApplyState)
 			}
 
 			// Park-and-release at the cutover barrier, mirroring the LocalClient
@@ -4524,12 +5951,70 @@ func (c *GRPCClient) pollForCompletion(ctx context.Context, apply *storage.Apply
 			// the operation row at waiting_for_cutover and frees it for the
 			// deployment-ordered cutover claim to pick up.
 			if releaseAtCutoverBarrier && state.IsState(apply.State, state.Apply.WaitingForCutover) {
-				logger.Info("operation parked at cutover barrier; exiting remote copy drive",
+				logger.InfoContext(ctx, "operation parked at cutover barrier; exiting remote copy drive",
 					apply.MutableLogAttrs()...)
 				return nil
 			}
+			// A manual deferred cutover keeps polling the held remote, but nothing
+			// changes there until an operator acts, so the drive slows its poll.
+			if apply.GetOptions().DeferCutover && state.IsState(apply.State, state.Apply.WaitingForCutover) {
+				parked.hold()
+			}
 		}
 	}
+}
+
+// processPendingControlRequestsAtPoll answers the control requests a remote
+// drive consumes on each progress poll: cancel or stop, then cutover,
+// skip-revert, and revert. The apply's pending requests are read once, and
+// only the processors for operations found pending run, each loading its own
+// request again before acting on it. standDown reports that a cancel or stop
+// is settling the apply and the drive should exit. An error means the drive
+// exits for the operator to retry, leaving the request pending. parked, when
+// set, is told what the read found, so a drive held at a deferred cutover
+// stays at full cadence behind a request it consumes here.
+func (c *GRPCClient) processPendingControlRequestsAtPoll(ctx context.Context, apply *storage.Apply, scope applyTaskScope, parked *parkedPoll) (standDown bool, err error) {
+	logger := c.applyLogger(apply)
+	pending, err := loadPendingControlOperations(ctx, c.storage, apply)
+	if err != nil {
+		logger.WarnContext(ctx, "pending gRPC control request read failed; current apply owner will exit for operator retry",
+			append(apply.MutableLogAttrs(), "error", err)...)
+		return false, err
+	}
+	parked.observe(pending)
+	if pending.has(storage.ControlOperationCancel, storage.ControlOperationStop) {
+		standDown, err := c.processPendingCancelOrStopControlRequest(ctx, apply, scope)
+		if err != nil {
+			logger.WarnContext(ctx, "pending gRPC stop request processing failed; current apply owner will exit for operator retry",
+				append(apply.MutableLogAttrs(), "error", err)...)
+			return false, err
+		}
+		if standDown {
+			return true, nil
+		}
+	}
+	if pending.has(storage.ControlOperationCutover) {
+		if err := c.processPendingCutoverControlRequest(ctx, apply, scope); err != nil {
+			logger.WarnContext(ctx, "pending gRPC cutover request processing failed; current apply owner will exit for operator retry",
+				append(apply.MutableLogAttrs(), "error", err)...)
+			return false, err
+		}
+	}
+	if pending.has(storage.ControlOperationSkipRevert) {
+		if err := c.processPendingSkipRevertControlRequest(ctx, apply, scope.remoteApplyID(apply)); err != nil {
+			logger.WarnContext(ctx, "pending gRPC skip-revert request processing failed; current apply owner will exit for operator retry",
+				append(apply.MutableLogAttrs(), "error", err)...)
+			return false, err
+		}
+	}
+	if pending.has(storage.ControlOperationRevert) {
+		if err := c.processPendingRevertControlRequest(ctx, apply, scope.remoteApplyID(apply)); err != nil {
+			logger.WarnContext(ctx, "pending gRPC revert request processing failed; current apply owner will exit for operator retry",
+				append(apply.MutableLogAttrs(), "error", err)...)
+			return false, err
+		}
+	}
+	return false, nil
 }
 
 func terminalApplyStateFromRemoteTaskProgress(remoteTasks []*ternv1.TableProgress) (string, bool) {

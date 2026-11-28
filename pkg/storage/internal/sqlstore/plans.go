@@ -17,7 +17,7 @@ import (
 
 // planColumns lists all columns for SELECT queries.
 const planColumns = `id, plan_identifier, database_name, database_type,
-	deployment, target, repository, pull_request, schema_path, environment, schema_files, plan_data, head_sha, created_at`
+	deployment, target, repository, pull_request, schema_path, environment, schema_files, plan_data, head_sha, primary_plan_identifier, direct_execution, narrowed_to, created_at`
 
 // planListColumns matches planColumns except schema_files, which is replaced
 // by a NULL placeholder so the scan shape stays identical. schema_files holds
@@ -25,7 +25,7 @@ const planColumns = `id, plan_identifier, database_name, database_type,
 // listings never need it, so List leaves SchemaFiles unhydrated rather than
 // transferring megabytes per page.
 const planListColumns = `id, plan_identifier, database_name, database_type,
-	deployment, target, repository, pull_request, schema_path, environment, NULL AS schema_files, plan_data, head_sha, created_at`
+	deployment, target, repository, pull_request, schema_path, environment, NULL AS schema_files, plan_data, head_sha, primary_plan_identifier, direct_execution, narrowed_to, created_at`
 
 // planStore implements storage.PlanStore using MySQL.
 type planStore struct {
@@ -48,10 +48,15 @@ func (s *planStore) Create(ctx context.Context, plan *storage.Plan) (int64, erro
 		return 0, fmt.Errorf("marshal schema files: %w", err)
 	}
 
+	directExecutionJSON, err := marshalPlanDirectExecution(plan.DirectExecution)
+	if err != nil {
+		return 0, fmt.Errorf("marshal plan direct execution policy: %w", err)
+	}
+
 	id, err := s.identity.InsertID(ctx, s.db, `
-		INSERT INTO plans (plan_identifier, database_name, database_type, deployment, target, repository, pull_request, schema_path, environment, schema_files, plan_data, head_sha, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, plan.PlanIdentifier, plan.Database, plan.DatabaseType, plan.Deployment, plan.Target, plan.Repository, plan.PullRequest, plan.SchemaPath, plan.Environment, string(schemaFilesJSON), string(planDataJSON), plan.HeadSHA, plan.CreatedAt)
+		INSERT INTO plans (plan_identifier, database_name, database_type, deployment, target, repository, pull_request, schema_path, environment, schema_files, plan_data, head_sha, primary_plan_identifier, direct_execution, narrowed_to, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, plan.PlanIdentifier, plan.Database, plan.DatabaseType, plan.Deployment, plan.Target, plan.Repository, plan.PullRequest, plan.SchemaPath, plan.Environment, string(schemaFilesJSON), string(planDataJSON), plan.HeadSHA, plan.PrimaryPlanIdentifier, directExecutionJSON, plan.NarrowedTo, plan.CreatedAt)
 	if err != nil {
 		if s.classifier.IsDuplicateKey(err) {
 			return 0, storage.ErrPlanIDExists
@@ -60,6 +65,31 @@ func (s *planStore) Create(ctx context.Context, plan *storage.Plan) (int64, erro
 	}
 
 	return id, nil
+}
+
+// UpdateRoute restamps a stored plan's deployment, target and narrowing. The
+// update only matches a row that records no narrowing or this one, so it never
+// widens a narrowed row or points it at another member; the narrowing is read
+// back, and a row left on another narrowing is an error.
+func (s *planStore) UpdateRoute(ctx context.Context, planIdentifier, deployment, target, narrowedTo string) error {
+	if _, err := s.db.ExecContext(ctx, `
+		UPDATE plans SET deployment = ?, target = ?, narrowed_to = ?
+		WHERE plan_identifier = ? AND (narrowed_to = '' OR narrowed_to = ?)
+	`, deployment, target, narrowedTo, planIdentifier, narrowedTo); err != nil {
+		return fmt.Errorf("update route of plan %s to deployment %q target %q narrowed to %q: %w", planIdentifier, deployment, target, narrowedTo, err)
+	}
+	var stored string
+	err := s.db.QueryRowContext(ctx, `SELECT narrowed_to FROM plans WHERE plan_identifier = ?`, planIdentifier).Scan(&stored)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("update route of plan %s: no plan carries the identifier", planIdentifier)
+	}
+	if err != nil {
+		return fmt.Errorf("read back narrowing of plan %s after updating its route: %w", planIdentifier, err)
+	}
+	if stored != narrowedTo {
+		return fmt.Errorf("update route of plan %s: the stored plan records narrowing %q, not %q, and was left unchanged", planIdentifier, stored, narrowedTo)
+	}
+	return nil
 }
 
 // Get returns a plan by plan_identifier (external identifier), or nil if not found.
@@ -71,6 +101,32 @@ func (s *planStore) Get(ctx context.Context, planIdentifier string) (*storage.Pl
 	`, planIdentifier)
 
 	return scanPlan(row)
+}
+
+// GetListAnchor returns a plan's listing position and filter fields by
+// plan_identifier, or nil if not found. It selects neither schema_files nor
+// plan_data, the bulk of a plan row.
+func (s *planStore) GetListAnchor(ctx context.Context, planIdentifier string) (*storage.PlanListAnchor, error) {
+	var anchor storage.PlanListAnchor
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, created_at, database_name, environment, repository, pull_request
+		FROM plans
+		WHERE plan_identifier = ?
+	`, planIdentifier).Scan(
+		&anchor.Position.ID,
+		&anchor.Position.CreatedAt,
+		&anchor.Database,
+		&anchor.Environment,
+		&anchor.Repository,
+		&anchor.PullRequest,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get list anchor of plan %s: %w", planIdentifier, err)
+	}
+	return &anchor, nil
 }
 
 // GetByID returns a plan by ID, or nil if not found.
@@ -105,14 +161,18 @@ func (s *planStore) GetByPR(ctx context.Context, repo string, pr int) ([]*storag
 		SELECT `+planColumns+`
 		FROM plans
 		WHERE repository = ? AND pull_request = ?
-		ORDER BY created_at DESC, id DESC
 	`, repo, pr)
 	if err != nil {
 		return nil, fmt.Errorf("query plans for %s#%d: %w", repo, pr, err)
 	}
 	defer utils.CloseAndLog(rows)
 
-	return scanPlans(rows)
+	plans, err := scanPlans(rows)
+	if err != nil {
+		return nil, fmt.Errorf("scan plans for %s#%d: %w", repo, pr, err)
+	}
+	sortPlansNewestFirst(plans)
+	return plans, nil
 }
 
 // List returns plans matching opts, newest first, with SchemaFiles left
@@ -121,13 +181,25 @@ func (s *planStore) GetByPR(ctx context.Context, repo string, pr int) ([]*storag
 // Ordering is (created_at DESC, id DESC) for the same reason as GetByPR:
 // plans.created_at is datetime (second precision), so the id tiebreaker keeps
 // same-second plans in a deterministic newest-first order.
+//
+// The database never sorts whole plan rows. A row carries its full plan_data,
+// and the plan of a database with many shards can on its own exceed the
+// server's sort buffer, which fails the query (MySQL error 1038) for every
+// listing that reaches that row. So a page is chosen by sorting only
+// (created_at, id), its rows are read by id in the same statement, and the
+// rows are ordered here after the read.
 func (s *planStore) List(ctx context.Context, opts storage.ListPlansOptions) ([]*storage.Plan, error) {
 	opts.Database = storage.CanonicalKey(opts.Database)
 	opts.Environment = storage.CanonicalKey(opts.Environment)
 	opts.Repository = storage.CanonicalKey(opts.Repository)
 
-	if opts.Limit <= 0 {
-		return nil, fmt.Errorf("list plans for database %q environment %q: limit must be positive, got %d", opts.Database, opts.Environment, opts.Limit)
+	// A listing with no row cap is refused unless it names one review round.
+	// Browsing plans is open-ended and needs a page size, and an uncapped browse
+	// would scan the table. A round is a point lookup: its members are what the
+	// caller asked for, so capping the rows could only drop members it must see,
+	// and no cap it could pass would be derived from anything.
+	if opts.Limit <= 0 && opts.PrimaryPlanIdentifier == "" {
+		return nil, fmt.Errorf("list plans for database %q environment %q: limit must be positive unless a review round is named, got %d", opts.Database, opts.Environment, opts.Limit)
 	}
 	if opts.PullRequest > 0 && opts.Repository == "" {
 		return nil, fmt.Errorf("list plans for pull request %d: a repository filter is required, since a pull request number is only meaningful within one repository", opts.PullRequest)
@@ -151,17 +223,34 @@ func (s *planStore) List(ctx context.Context, opts storage.ListPlansOptions) ([]
 		where = append(where, "pull_request = ?")
 		args = append(args, opts.PullRequest)
 	}
+	if opts.PrimaryPlanIdentifier != "" {
+		where = append(where, "primary_plan_identifier = ?")
+		args = append(args, opts.PrimaryPlanIdentifier)
+	}
 	if !opts.Since.IsZero() {
 		where = append(where, "created_at >= ?")
 		args = append(args, opts.Since)
 	}
-
-	query := "SELECT " + planListColumns + " FROM plans"
-	if len(where) > 0 {
-		query += " WHERE " + strings.Join(where, " AND ")
+	if after := opts.StartAfter; after != nil {
+		// The keyset matches the ORDER BY below, so a page resumes exactly
+		// where the previous one ended.
+		where = append(where, "(created_at < ? OR (created_at = ? AND id < ?))")
+		args = append(args, after.CreatedAt, after.CreatedAt, after.ID)
 	}
-	query += " ORDER BY created_at DESC, id DESC LIMIT ?"
-	args = append(args, opts.Limit)
+
+	filter := ""
+	if len(where) > 0 {
+		filter = " WHERE " + strings.Join(where, " AND ")
+	}
+	query := "SELECT " + planListColumns + " FROM plans" + filter
+	if opts.Limit > 0 {
+		// The page's ids come from a derived table because MySQL does not
+		// accept LIMIT directly inside an IN subquery.
+		query = "SELECT " + planListColumns + " FROM plans WHERE id IN (" +
+			"SELECT id FROM (SELECT id FROM plans" + filter +
+			" ORDER BY created_at DESC, id DESC LIMIT ?) AS page)"
+		args = append(args, opts.Limit)
+	}
 
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -169,16 +258,33 @@ func (s *planStore) List(ctx context.Context, opts storage.ListPlansOptions) ([]
 	}
 	defer utils.CloseAndLog(rows)
 
-	return scanPlans(rows)
+	plans, err := scanPlans(rows)
+	if err != nil {
+		return nil, fmt.Errorf("scan plans for database %q environment %q: %w", opts.Database, opts.Environment, err)
+	}
+	sortPlansNewestFirst(plans)
+	return plans, nil
+}
+
+// sortPlansNewestFirst orders plans by (created_at DESC, id DESC), the order
+// every plan listing returns. Plan queries sort here rather than in SQL so the
+// database never has to sort rows that carry a plan's full data.
+func sortPlansNewestFirst(plans []*storage.Plan) {
+	sort.Slice(plans, func(i, j int) bool {
+		if !plans[i].CreatedAt.Equal(plans[j].CreatedAt) {
+			return plans[i].CreatedAt.After(plans[j].CreatedAt)
+		}
+		return plans[i].ID > plans[j].ID
+	})
 }
 
 // Delete removes a plan by ID.
 func (s *planStore) Delete(ctx context.Context, id int64) error {
 	result, err := s.db.ExecContext(ctx, `DELETE FROM plans WHERE id = ?`, id)
 	if err != nil {
-		return err
+		return fmt.Errorf("delete plan %d: %w", id, err)
 	}
-	return checkRowsAffected(result, storage.ErrPlanNotFound)
+	return checkRowsAffected(result, storage.ErrPlanNotFound, fmt.Sprintf("deleting plan %d", id))
 }
 
 // DeleteByPR removes all plans for a PR.
@@ -222,6 +328,7 @@ func scanPlanInto(s scanner) (*storage.Plan, error) {
 	var plan storage.Plan
 	var schemaFilesJSON []byte
 	var planDataJSON []byte
+	var directExecutionJSON []byte
 
 	err := s.Scan(
 		&plan.ID,
@@ -237,6 +344,9 @@ func scanPlanInto(s scanner) (*storage.Plan, error) {
 		&schemaFilesJSON,
 		&planDataJSON,
 		&plan.HeadSHA,
+		&plan.PrimaryPlanIdentifier,
+		&directExecutionJSON,
+		&plan.NarrowedTo,
 		&plan.CreatedAt,
 	)
 	if err != nil {
@@ -258,7 +368,31 @@ func scanPlanInto(s scanner) (*storage.Plan, error) {
 		plan.Shards = shardPlansFromNamespaces(plan.Namespaces)
 	}
 
+	// A NULL column is a plan stored before it existed. It reads back as no
+	// recorded policy, which is what sends admission to the configuration the
+	// way it resolved one before this column was written.
+	if len(directExecutionJSON) > 0 {
+		if err := json.Unmarshal(directExecutionJSON, &plan.DirectExecution); err != nil {
+			return nil, fmt.Errorf("unmarshal plan direct execution policy: %w", err)
+		}
+	}
+
 	return &plan, nil
+}
+
+// marshalPlanDirectExecution renders a plan's recorded policy for storage. No
+// recorded policy stores NULL rather than a JSON null, so the column reads
+// back as absent on every driver rather than as a four-byte literal one
+// driver decodes and another does not.
+func marshalPlanDirectExecution(policy *storage.DirectExecutionPolicy) (any, error) {
+	if policy == nil {
+		return nil, nil
+	}
+	encoded, err := json.Marshal(policy)
+	if err != nil {
+		return nil, err
+	}
+	return string(encoded), nil
 }
 
 func namespacesWithShardPlans(plan *storage.Plan) map[string]*storage.NamespacePlanData {
@@ -285,6 +419,10 @@ func namespacesWithShardPlans(plan *storage.Plan) map[string]*storage.NamespaceP
 			OriginalFilesCaptured: nsData.OriginalFilesCaptured,
 			Artifacts:             nsData.Artifacts,
 			Metadata:              nsData.Metadata,
+			IgnoreTables:          nsData.IgnoreTables,
+			DropTables:            nsData.DropTables,
+			RollbackBlockers:      nsData.RollbackBlockers,
+			Finalize:              nsData.Finalize,
 		}
 	}
 	for _, shard := range sortedShardPlans(plan.Shards) {

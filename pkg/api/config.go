@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/url"
 	"os"
@@ -19,7 +20,10 @@ import (
 	"unicode/utf8"
 
 	gomysql "github.com/block/mysql"
-	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/auth"
+	"github.com/block/schemabot/pkg/changeevents"
+	"github.com/block/schemabot/pkg/changeevents/sqspublisher"
+	"github.com/block/schemabot/pkg/cmd/cliname"
 	postgresengine "github.com/block/schemabot/pkg/engine/postgres"
 	"github.com/block/schemabot/pkg/engine/spirit"
 	"github.com/block/schemabot/pkg/inventory"
@@ -30,6 +34,7 @@ import (
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/secrets"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/spirit/pkg/dbconn"
 	"gopkg.in/yaml.v3"
 )
 
@@ -42,6 +47,12 @@ var configIdentifierPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 // ServerConfig holds the server-side SchemaBot configuration.
 // This is loaded from a YAML file specified by SCHEMABOT_CONFIG_FILE.
 type ServerConfig struct {
+	// ChangeEvents asynchronously reports selected operation and apply lifecycle events.
+	ChangeEvents    []changeevents.Destination `yaml:"change_events,omitempty"`
+	SQSChangeEvents []sqspublisher.Destination `yaml:"sqs_change_events,omitempty"`
+
+	liveDatabases *liveDatabaseRegistry
+
 	// ExperimentalStrataEnabled permits experimental Strata registrations and
 	// setup guidance. This server-only opt-in defaults to false.
 	ExperimentalStrataEnabled bool `yaml:"experimental-strata-enabled,omitempty"`
@@ -96,6 +107,10 @@ type ServerConfig struct {
 	// behavior is preserved.
 	PRCommandAuthorization PRCommandAuthorizationConfig `yaml:"pr_command_authorization,omitempty"`
 
+	// Freeze configures environment freezes: who besides the deployment
+	// write groups may set and lift them.
+	Freeze FreezeConfig `yaml:"freeze,omitempty"`
+
 	// ReviewPolicy controls whose PR approvals satisfy the review gate before
 	// apply/apply-confirm proceeds.
 	ReviewPolicy ReviewPolicyConfig `yaml:"review_policy,omitempty"`
@@ -110,6 +125,14 @@ type ServerConfig struct {
 	// Deployments use it to point agents at the preferred way to drive
 	// SchemaBot (for example, a skill or internal tool to install).
 	AgentHint string `yaml:"agent_hint,omitempty"`
+
+	// CLIName is the tool name the CLI command hints in SchemaBot's PR
+	// comments start with, such as "acme schemabot" when operators run the
+	// CLI through a wrapper. It is the server-side counterpart of the CLI's
+	// --cli-name flag and takes the same value. Commands a PR author comments
+	// on the PR keep "schemabot", the bot's trigger word. Read it through
+	// HintCLIName, which applies the default.
+	CLIName string `yaml:"cli_name,omitempty"`
 
 	// DefaultReviewers are GitHub teams/users required to review schema changes.
 	DefaultReviewers []string `yaml:"default_reviewers"`
@@ -192,6 +215,14 @@ type ServerConfig struct {
 	// Defaults to true (respond to all commands).
 	RespondToUnscoped *bool `yaml:"respond_to_unscoped"`
 
+	// SkipUnrequiredBranches skips plans, applies, and Check Runs on PRs whose
+	// final target is neither the repository's default branch nor a branch
+	// that requires a SchemaBot check. Off by default: SchemaBot serves PRs
+	// into every branch. Turn it on after granting the GitHub App the
+	// Administration: read permission and auditing which branches require
+	// SchemaBot checks.
+	SkipUnrequiredBranches bool `yaml:"skip_unrequired_branches,omitempty"`
+
 	// PendingDrops configures the pending drops quarantine for MySQL/Spirit
 	// databases. When enabled, DROP TABLE statements rename the table into the
 	// _pending_drops database instead of dropping it, and the background cleaner
@@ -201,13 +232,39 @@ type ServerConfig struct {
 	// forever.
 	PendingDrops PendingDropsConfig `yaml:"pending_drops,omitempty"`
 
+	// BranchReconcile configures the reaper pass that finds PlanetScale
+	// branches SchemaBot created and no apply will resume or delete, and
+	// reclaims them. It is off by default.
+	BranchReconcile BranchReconcileConfig `yaml:"branch_reconcile,omitempty"`
+
+	// StorageRetention configures the background pass that deletes old rows
+	// from SchemaBot's own storage tables. It is off by default, and when
+	// enabled it only logs what it would delete until dry_run is set false.
+	StorageRetention StorageRetentionConfig `yaml:"storage_retention,omitempty"`
+
 	// Spirit overrides the Spirit engine's default run settings for every
 	// MySQL database this server drives directly. Unset fields keep the
 	// engine defaults (see pkg/engine/spirit), so the block is only needed
-	// to deviate — for example to disable write-thread autoscaling as an
-	// incident kill switch. A database's own metadata entry for the same
-	// key wins over this server-level value.
+	// to deviate — for example to change how old a checkpoint may be and still
+	// be resumed. A database's own metadata entry for the same key wins over
+	// this server-level value.
 	Spirit SpiritConfig `yaml:"spirit,omitempty"`
+
+	// DirectExecution is the server-wide direct execution policy. It applies
+	// to every MySQL database this server plans and applies, including the
+	// ones a data plane resolves through its target resolver, which carry no
+	// per-database config at all. A database environment's own
+	// direct_execution block replaces this policy whole rather than merging
+	// field by field, so an override can never enable direct execution while
+	// inheriting a size bound stated somewhere else, and an override that
+	// disables it is a complete opt out. Unset, the default policy applies
+	// (see defaultDirectExecution): enabled, bounded by the table's data and
+	// index footprint. Set enabled: false to leave refused statements blocked
+	// on the databases this server plans. A control plane forwards its policy
+	// with every plan, and the server that runs the statement uses it in place
+	// of its own, so an opt-out stated only on a server that executes plans
+	// sent by a control plane is overridden.
+	DirectExecution *DirectExecutionConfig `yaml:"direct_execution,omitempty"`
 
 	// PlanetScale configures process-wide behavior for the Vitess engine's
 	// connections to PlanetScale-compatible endpoints. It applies to every
@@ -225,20 +282,21 @@ type ServerConfig struct {
 	// RateLimitsConfig for the shape and defaults.
 	RateLimits RateLimitsConfig `yaml:"rate_limits,omitempty"`
 
-	// DeleteUnactionedPlanComments opts every repository this server manages
-	// into the delete-based plan comment retirement policy: a superseded plan
-	// comment no apply ever acted on is deleted from the PR timeline (its
-	// storage row survives for triage), and a superseded comment whose head
-	// an apply owns is minimized so the record stays expandable. Defaults to
-	// false, which keeps the minimize-based policy: superseded unactioned
-	// comments are minimized and apply-owned comments stay fully expanded.
+	// DeleteUnactionedPlanComments selects the plan comment retirement policy
+	// for every repository this server manages. Unset or true uses the
+	// delete-based policy: a superseded plan comment no apply ever acted on is
+	// deleted from the PR timeline (its storage row survives for triage), and
+	// a superseded comment whose head an apply owns is minimized so the record
+	// stays expandable. False keeps the minimize-based policy: superseded
+	// unactioned comments are minimized and apply-owned comments stay fully
+	// expanded.
 	//
 	// "Unactioned" means no apply ran from the comment's head — it says
 	// nothing about human engagement. Deletion is irreversible where
 	// minimizing is not: the comment's reactions are lost and any permalink
 	// to it (in chat, tickets, or other PRs) breaks, and the surviving
 	// storage row keeps the comment's identifiers, not its rendered body.
-	DeleteUnactionedPlanComments bool `yaml:"delete_unactioned_plan_comments,omitempty"`
+	DeleteUnactionedPlanComments *bool `yaml:"delete_unactioned_plan_comments,omitempty"`
 }
 
 // RateLimitsConfig groups the per-endpoint request budgets.
@@ -247,6 +305,25 @@ type RateLimitsConfig struct {
 	// pull fans out to a catalog read per namespace on the target, so an
 	// unbounded caller loads the control plane and the database together.
 	Pull EndpointRateLimitConfig `yaml:"pull,omitempty"`
+
+	// ChecksInspect bounds GET /api/checks/inspect. Every inspection reads the
+	// pull request and each expected Check Run from GitHub uncached, on the
+	// same App installation SchemaBot publishes Check Runs through, so an
+	// unbounded caller spends the quota the merge gate's own writes need.
+	ChecksInspect CallerRateLimitConfig `yaml:"checks_inspect,omitempty"`
+}
+
+// CallerRateLimitConfig is the budget of an endpoint bounded per caller only.
+// It has no per-target lane because what it protects is shared by every
+// target, not owned by one.
+type CallerRateLimitConfig struct {
+	// Enabled controls enforcement for this endpoint. Defaults to true when
+	// not configured (nil = enabled); set false to admit every request.
+	Enabled *bool `yaml:"enabled"`
+
+	// PerCaller bounds a single caller, keyed the same way as the pull
+	// endpoint's per-caller lane.
+	PerCaller RateLimitBudgetConfig `yaml:"per_caller,omitempty"`
 }
 
 // EndpointRateLimitConfig is one endpoint's budget. Each lane is enforced
@@ -301,6 +378,200 @@ type PendingDropsConfig struct {
 	// DryRun makes the cleaner log the tables it would drop without dropping
 	// them. The quarantine itself is unaffected.
 	DryRun bool `yaml:"dry_run,omitempty"`
+}
+
+// BranchReconcileConfig configures the branch reconcile pass for the
+// PlanetScale databases this process executes against.
+type BranchReconcileConfig struct {
+	// Enabled starts the pass with the operator. Defaults to false.
+	Enabled bool `yaml:"enabled,omitempty"`
+
+	// Delete deletes the orphaned branches the pass finds. Defaults to false,
+	// so an enabled pass only logs the branches it would delete.
+	Delete bool `yaml:"delete,omitempty"`
+
+	// Grace is how old a branch must be before the pass judges it, as a Go
+	// duration string (e.g. "24h"). Defaults to 24 hours.
+	Grace string `yaml:"grace,omitempty"`
+}
+
+// DefaultBranchReconcileGrace is the branch age the reconcile pass waits for
+// when branch_reconcile.grace is not set.
+const DefaultBranchReconcileGrace = 24 * time.Hour
+
+// BranchReconcileGrace returns the configured grace period for the branch
+// reconcile pass, or DefaultBranchReconcileGrace when it is not set.
+func (c *ServerConfig) BranchReconcileGrace() (time.Duration, error) {
+	if c.BranchReconcile.Grace == "" {
+		return DefaultBranchReconcileGrace, nil
+	}
+	d, err := time.ParseDuration(c.BranchReconcile.Grace)
+	if err != nil {
+		return 0, fmt.Errorf("parse branch_reconcile.grace %q: %w", c.BranchReconcile.Grace, err)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("branch_reconcile.grace must be positive, got %q", c.BranchReconcile.Grace)
+	}
+	return d, nil
+}
+
+// StorageRetentionConfig configures the pass that deletes old rows from
+// SchemaBot's own storage tables. Each table has its own retention key so a
+// table can be added later without renaming any key that exists today.
+type StorageRetentionConfig struct {
+	// Enabled starts the pass with the operator. Defaults to false, because a
+	// deleted row cannot be recovered and existing deployments keep every row
+	// today.
+	Enabled bool `yaml:"enabled,omitempty"`
+
+	// DryRun makes an enabled pass count the rows it would delete and log the
+	// count without deleting any. Defaults to true (nil = dry run), so turning
+	// the pass on never deletes anything until the operator has read what a
+	// pass would remove and sets this to false.
+	DryRun *bool `yaml:"dry_run,omitempty"`
+
+	// Interval is how often the pass runs, as a Go duration string (e.g. "1h").
+	// Defaults to one hour and may not be shorter than
+	// MinStorageRetentionInterval.
+	Interval string `yaml:"interval,omitempty"`
+
+	// BatchSize is how many rows one delete statement removes. Defaults to 500
+	// and may not exceed MaxStorageRetentionBatchSize.
+	BatchSize int `yaml:"batch_size,omitempty"`
+
+	// WebhookEvents is how long a finished row stays in the webhook inbox, as a
+	// Go duration string (e.g. "168h"). Defaults to 7 days. It may not be
+	// shorter than MinStorageRetentionWebhookEvents, the 3 days GitHub keeps a
+	// delivery redeliverable, or than a raised webhook reconcile window; see
+	// serve.Build.
+	WebhookEvents string `yaml:"webhook_events,omitempty"`
+}
+
+const (
+	// DefaultStorageRetentionInterval is how often the storage retention pass
+	// runs when storage_retention.interval is not set. Retention is not
+	// latency-sensitive, so a slow cadence loses nothing.
+	DefaultStorageRetentionInterval = 1 * time.Hour
+
+	// MinStorageRetentionInterval bounds storage_retention.interval from below,
+	// so a value such as 1s typed for 1h cannot run an election, a scan of the
+	// inbox, and a log line every second on every operator.
+	MinStorageRetentionInterval = 1 * time.Minute
+
+	// DefaultStorageRetentionBatchSize is how many rows one delete removes when
+	// storage_retention.batch_size is not set.
+	DefaultStorageRetentionBatchSize = 500
+
+	// MaxStorageRetentionBatchSize bounds storage_retention.batch_size. A
+	// batch is deleted by primary key, so its size is the length of the IN
+	// list in one statement.
+	MaxStorageRetentionBatchSize = 5000
+
+	// DefaultStorageRetentionWebhookEvents is how long a finished webhook inbox
+	// row is kept when storage_retention.webhook_events is not set.
+	DefaultStorageRetentionWebhookEvents = 7 * 24 * time.Hour
+
+	// MinStorageRetentionWebhookEvents bounds storage_retention.webhook_events
+	// from below. It is how far back GitHub lets an operator redeliver a
+	// webhook delivery: the inbox row is what makes a redelivery's side effects
+	// run at most once (AV-7), so a shorter window would let a redelivery of a
+	// purged delivery run as a first delivery. It also clears what the webhook
+	// reconciler reads with its default lookback; a raised lookback is checked
+	// in serve.Build, which is where the lookback is resolved.
+	MinStorageRetentionWebhookEvents = 72 * time.Hour
+)
+
+// StorageRetentionEnabled reports whether this process should run the storage
+// retention pass. Defaults to false when not configured.
+func (c *ServerConfig) StorageRetentionEnabled() bool {
+	return c.StorageRetention.Enabled
+}
+
+// StorageRetentionDryRun reports whether the storage retention pass only counts
+// what it would delete. Defaults to true when not configured.
+func (c *ServerConfig) StorageRetentionDryRun() bool {
+	return c.StorageRetention.DryRun == nil || *c.StorageRetention.DryRun
+}
+
+// StorageRetentionInterval returns how often the storage retention pass runs,
+// falling back to the default when not configured.
+func (c *ServerConfig) StorageRetentionInterval() (time.Duration, error) {
+	interval, err := parsePositiveDuration("storage_retention.interval", c.StorageRetention.Interval, DefaultStorageRetentionInterval)
+	if err != nil {
+		return 0, err
+	}
+	if interval < MinStorageRetentionInterval {
+		return 0, fmt.Errorf("storage_retention.interval must be at least %s, got %q", MinStorageRetentionInterval, c.StorageRetention.Interval)
+	}
+	return interval, nil
+}
+
+// StorageRetentionWebhookEvents returns how long a finished webhook inbox row
+// is kept, falling back to the default when not configured, and refuses a
+// window shorter than MinStorageRetentionWebhookEvents. The caller that knows
+// a raised webhook reconcile lookback checks the window against it too.
+func (c *ServerConfig) StorageRetentionWebhookEvents() (time.Duration, error) {
+	window, err := parsePositiveDuration("storage_retention.webhook_events", c.StorageRetention.WebhookEvents, DefaultStorageRetentionWebhookEvents)
+	if err != nil {
+		return 0, err
+	}
+	if window < MinStorageRetentionWebhookEvents {
+		return 0, fmt.Errorf("storage_retention.webhook_events is %s, shorter than the %s GitHub keeps a delivery redeliverable: "+
+			"a redelivery of a purged delivery would run its side effects again; set storage_retention.webhook_events to at least %s",
+			window, MinStorageRetentionWebhookEvents, MinStorageRetentionWebhookEvents)
+	}
+	return window, nil
+}
+
+// StorageRetentionBatchSize returns how many rows one purge delete removes,
+// falling back to the default when not configured.
+func (c *ServerConfig) StorageRetentionBatchSize() (int, error) {
+	size := c.StorageRetention.BatchSize
+	switch {
+	case size == 0:
+		return DefaultStorageRetentionBatchSize, nil
+	case size < 0:
+		return 0, fmt.Errorf("storage_retention.batch_size must be positive, got %d", size)
+	case size > MaxStorageRetentionBatchSize:
+		return 0, fmt.Errorf("storage_retention.batch_size must be at most %d, got %d", MaxStorageRetentionBatchSize, size)
+	}
+	return size, nil
+}
+
+// validateStorageRetention checks every storage_retention value the pass reads.
+// It does not check webhook_events against the webhook reconcile window,
+// because that window depends on a process environment variable the config
+// does not carry; serve.Build checks it where both are known.
+func (c *ServerConfig) validateStorageRetention() error {
+	if !c.StorageRetentionEnabled() {
+		return nil
+	}
+	if _, err := c.StorageRetentionInterval(); err != nil {
+		return err
+	}
+	if _, err := c.StorageRetentionBatchSize(); err != nil {
+		return err
+	}
+	if _, err := c.StorageRetentionWebhookEvents(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// parsePositiveDuration parses a Go duration config value that must be
+// positive, returning fallback when the value is empty.
+func parsePositiveDuration(key, value string, fallback time.Duration) (time.Duration, error) {
+	if value == "" {
+		return fallback, nil
+	}
+	d, err := time.ParseDuration(value)
+	if err != nil {
+		return 0, fmt.Errorf("parse %s %q: %w", key, value, err)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("%s must be positive, got %q", key, value)
+	}
+	return d, nil
 }
 
 // SupportChannelConfig configures an optional support destination shown in
@@ -382,6 +653,17 @@ const (
 	defaultPullPerTargetBurst             = 30
 )
 
+// OperationsAtOnce is how many operations of one apply this server's drivers
+// run at once: max_drivers_per_apply, or storage.DefaultMaxDriversPerApply
+// when it is unset. A nil config reads as the default.
+func (c *ServerConfig) OperationsAtOnce() int {
+	configured := 0
+	if c != nil {
+		configured = c.MaxDriversPerApply
+	}
+	return storage.BuildOptions(storage.WithMaxDriversPerApply(configured)).MaxDriversPerApply
+}
+
 // PullRateLimitEnabled reports whether the pull endpoint enforces its request
 // budgets. Defaults to true when not configured.
 func (c *ServerConfig) PullRateLimitEnabled() bool {
@@ -398,6 +680,49 @@ func (c *ServerConfig) PullPerCallerRateLimit() ratelimit.Config {
 // with unset fields filled from the defaults.
 func (c *ServerConfig) PullPerTargetRateLimit() ratelimit.Config {
 	return c.RateLimits.Pull.PerTarget.resolve(defaultPullPerTargetRequestsPerMinute, defaultPullPerTargetBurst)
+}
+
+// The check inspection's default budget is sized against the GitHub App
+// installation's REST quota rather than against SchemaBot's own capacity: each
+// inspection costs one pull request read plus at least one Check Run read per
+// expected check name, all uncached, on the installation the merge gate writes
+// Check Runs through.
+//
+// The budget bounds one caller on one server process, not the installation:
+// every replica admits the configured rate on its own, and every admitted
+// inspection draws on the same installation quota. The most one caller can
+// spend per hour, when its requests spread across every replica, is therefore
+// approximately
+//
+//	replicas × 60 × requests_per_minute × (1 + check names)
+//
+// installation-authenticated GitHub calls when each lookup fits on one page,
+// where check names is the number the deployment publishes for the repository.
+// That ceiling is what requests_per_minute is sized against. A caller's own
+// cost is its request rate × (1 + check names) on any number of replicas, and
+// a caller that stays on one replica is refused there once it outpaces
+// requests_per_minute and has spent its burst. Pagination multiplies the Check
+// Run reads, the initial burst adds inspections above the sustained rate, and
+// every inspection resolves a fresh installation client, adding
+// app-authenticated calls that count against the App rather than the
+// installation. Deployments running more replicas, publishing more check
+// names, or observing deep Check Run histories should lower
+// requests_per_minute.
+const (
+	defaultChecksInspectPerCallerRequestsPerMinute = 6
+	defaultChecksInspectPerCallerBurst             = 10
+)
+
+// ChecksInspectRateLimitEnabled reports whether the check inspection enforces
+// its request budget. Defaults to true when not configured.
+func (c *ServerConfig) ChecksInspectRateLimitEnabled() bool {
+	return c.RateLimits.ChecksInspect.Enabled == nil || *c.RateLimits.ChecksInspect.Enabled
+}
+
+// ChecksInspectPerCallerRateLimit returns the per-caller budget for the check
+// inspection, with unset fields filled from the defaults.
+func (c *ServerConfig) ChecksInspectPerCallerRateLimit() ratelimit.Config {
+	return c.RateLimits.ChecksInspect.PerCaller.resolve(defaultChecksInspectPerCallerRequestsPerMinute, defaultChecksInspectPerCallerBurst)
 }
 
 // resolve fills unset fields from the given defaults. Validate rejects
@@ -425,6 +750,7 @@ func validateRateLimits(cfg RateLimitsConfig) error {
 	}{
 		{"rate_limits.pull.per_caller", cfg.Pull.PerCaller},
 		{"rate_limits.pull.per_target", cfg.Pull.PerTarget},
+		{"rate_limits.checks_inspect.per_caller", cfg.ChecksInspect.PerCaller},
 	}
 	for _, lane := range lanes {
 		if lane.budget.RequestsPerMinute < 0 {
@@ -442,23 +768,11 @@ func validateRateLimits(cfg RateLimitsConfig) error {
 // here are merged into every locally driven MySQL database's metadata unless
 // the database sets the same key itself.
 type SpiritConfig struct {
-	// EnableExperimentalAutoscaling controls whether Spirit scales write
-	// threads dynamically from throttler feedback. Defaults to true when not
-	// configured (nil = enabled); set false as the operator kill switch when
-	// autoscaling misbehaves on a target fleet.
-	EnableExperimentalAutoscaling *bool `yaml:"enable_experimental_autoscaling"`
-
 	// CheckpointMaxAge bounds how old a Spirit checkpoint may be and still be
 	// resumed, as a Go duration string (e.g. "72h"). Defaults to 3 days:
 	// a copy stalled that long restarts cleanly instead of replaying days of
 	// old binlogs.
 	CheckpointMaxAge string `yaml:"checkpoint_max_age,omitempty"`
-
-	// ChecksumYieldTimeout bounds each checksum read transaction before it
-	// yields its REPEATABLE READ snapshot, as a Go duration string (e.g.
-	// "12h"). Defaults to 12 hours so a long checksum cannot pin InnoDB purge
-	// on the target.
-	ChecksumYieldTimeout string `yaml:"checksum_yield_timeout,omitempty"`
 }
 
 // SpiritMetadata validates the configured Spirit overrides and returns them as
@@ -467,13 +781,7 @@ type SpiritConfig struct {
 // construction instead of silently running applies with the defaults.
 func (c *ServerConfig) SpiritMetadata() (map[string]string, error) {
 	metadata := map[string]string{}
-	if c.Spirit.EnableExperimentalAutoscaling != nil {
-		metadata[spirit.MetadataEnableExperimentalAutoscaling] = strconv.FormatBool(*c.Spirit.EnableExperimentalAutoscaling)
-	}
 	if err := setSpiritDuration(metadata, spirit.MetadataCheckpointMaxAge, c.Spirit.CheckpointMaxAge); err != nil {
-		return nil, err
-	}
-	if err := setSpiritDuration(metadata, spirit.MetadataChecksumYieldTimeout, c.Spirit.ChecksumYieldTimeout); err != nil {
 		return nil, err
 	}
 	return metadata, nil
@@ -512,6 +820,14 @@ type GitHubConfig struct {
 	// Supports secret references: env:VAR, file:/path, secretsmanager:name#key.
 	WebhookSecret string `yaml:"webhook-secret"`
 
+	// PreviousWebhookSecret is the webhook secret being rotated out. While it
+	// is set, a delivery signed with it is accepted as well as one signed with
+	// WebhookSecret, so deliveries are not refused in the window between
+	// deploying the new secret and changing it on GitHub. Remove it once
+	// GitHub signs with the new secret. Requires WebhookSecret. Supports
+	// secret references: env:VAR, file:/path, secretsmanager:name#key.
+	PreviousWebhookSecret string `yaml:"previous-webhook-secret,omitempty"`
+
 	// RepoWebhookSecret is the HMAC secret for validating repository-level
 	// webhook deliveries (registered directly on a repo, as opposed to the
 	// App's own webhook). When set, the handler additionally accepts
@@ -521,6 +837,12 @@ type GitHubConfig struct {
 	// dispatch (the default). Supports secret references: env:VAR, file:/path,
 	// secretsmanager:name#key.
 	RepoWebhookSecret string `yaml:"repo-webhook-secret,omitempty"`
+
+	// PreviousRepoWebhookSecret is the repo-webhook secret being rotated out,
+	// accepted alongside RepoWebhookSecret the same way PreviousWebhookSecret
+	// is accepted alongside WebhookSecret. Requires RepoWebhookSecret.
+	// Supports secret references: env:VAR, file:/path, secretsmanager:name#key.
+	PreviousRepoWebhookSecret string `yaml:"previous-repo-webhook-secret,omitempty"`
 
 	// CheckName is the base name for aggregate GitHub Check Runs published by
 	// this App. Environment-scoped deployments append the environment in
@@ -556,6 +878,16 @@ type GitHubConfig struct {
 	// listed in trusted-check-app-slugs, or the gate rejects its Check Run and
 	// blocks every apply.
 	PromotionCheckName string `yaml:"promotion-check-name,omitempty"`
+
+	// QuotaReserve is the number of core REST API requests each App
+	// installation holds back for check runs, pull request reads, comments,
+	// and other merge-gating work. One installation's hourly quota is shared
+	// by every pull request in every repository it serves, so once GitHub
+	// reports this many or fewer requests remaining, SchemaBot stops reading
+	// schema files and trees for plans until the quota resets, and keeps the
+	// rest for Check Runs. Zero (the default) disables the reserve. Must not
+	// be negative.
+	QuotaReserve int64 `yaml:"quota-reserve,omitempty"`
 }
 
 // CheckRunNameBase returns the configured aggregate GitHub Check Run base name.
@@ -579,46 +911,120 @@ func (g GitHubConfig) PromotionCheckRunNameBase() string {
 	return name
 }
 
-// Configured returns true if the GitHub App is configured (app ID and private key are set).
-// It actually resolves the private key so that file: or secretsmanager: references that
-// point to non-existent resources cause Configured() to return false instead of crashing.
+// Configured reports whether the GitHub App's credentials resolve. It is the
+// boolean form of ResolveCredentials for callers that only need to know whether
+// GitHub is on; a caller that must tell an App that is not configured from one
+// whose credentials are unavailable or malformed uses ResolveCredentials.
 func (g *GitHubConfig) Configured() bool {
-	appID := g.ResolveAppID()
-	if appID == 0 && g.PrivateKey == "" {
+	_, err := g.ResolveCredentials()
+	switch {
+	case err == nil:
+		return true
+	case errors.Is(err, ErrGitHubAppNotConfigured):
 		slog.Info("GitHub App not configured — skipping GitHub setup")
-		return false
+	default:
+		slog.Warn("GitHub App credentials not usable — skipping GitHub setup", "error", err)
 	}
-	if appID == 0 {
-		slog.Warn("GitHub App private-key is set but app-id is missing — skipping GitHub setup")
-		return false
-	}
-	if g.PrivateKey == "" {
-		slog.Warn("GitHub App app-id is set but private-key is missing — skipping GitHub setup")
-		return false
-	}
-	// Actually resolve the private key — if the file/secret doesn't exist yet,
-	// treat GitHub as not configured rather than failing startup.
-	pk, err := g.ResolvePrivateKey()
+	return false
+}
+
+// GitHubAppCredentials is what a GitHub App's config resolves to: the App ID
+// and the private key material, read once from wherever the config points.
+type GitHubAppCredentials struct {
+	AppID      int64
+	PrivateKey string
+}
+
+// ErrGitHubAppNotConfigured reports a GitHub App with neither an App ID nor a
+// private key: the deployment runs without GitHub.
+var ErrGitHubAppNotConfigured = errors.New("no GitHub App is configured")
+
+// ErrGitHubAppCredentialsUnavailable reports a GitHub App whose credentials
+// are declared but cannot be used yet: a secret reference that does not
+// resolve, a private key without an App ID or the reverse, or a key that
+// resolves to nothing. The credentials may arrive later, so the App is
+// treated as off rather than as misconfigured.
+var ErrGitHubAppCredentialsUnavailable = errors.New("GitHub App credentials are not available")
+
+// ErrInvalidGitHubAppID marks an app ID that resolved to a value that cannot
+// be an App ID: non-numeric, negative, or out of range. It is a configuration
+// error, distinct from an app ID that is not configured at all (unset or the
+// placeholder 0) or whose secret reference cannot be resolved yet.
+var ErrInvalidGitHubAppID = errors.New("invalid GitHub App ID")
+
+// ResolveCredentials resolves the App ID and private key together, each read
+// once, and classifies the outcome so a caller can tell the three ways an App
+// is not usable apart:
+//   - ErrGitHubAppNotConfigured: no App ID and no private key are set.
+//   - ErrGitHubAppCredentialsUnavailable (wrapped): credentials are declared
+//     but do not resolve to a usable pair yet.
+//   - ErrInvalidGitHubAppID (wrapped): the App ID resolved to a value that
+//     cannot be an App ID (non-numeric, negative, or out of range).
+func (g *GitHubConfig) ResolveCredentials() (GitHubAppCredentials, error) {
+	appID, err := g.ResolveAppID()
 	if err != nil {
-		slog.Warn("GitHub App credentials not resolvable — skipping GitHub setup", "error", err)
-		return false
+		if errors.Is(err, ErrInvalidGitHubAppID) {
+			return GitHubAppCredentials{}, err
+		}
+		return GitHubAppCredentials{}, fmt.Errorf("%w: %w", ErrGitHubAppCredentialsUnavailable, err)
 	}
-	if pk == "" {
-		slog.Warn("GitHub App private key resolved to empty — skipping GitHub setup")
-		return false
+	switch {
+	case appID == 0 && g.PrivateKey == "":
+		return GitHubAppCredentials{}, ErrGitHubAppNotConfigured
+	case appID == 0:
+		return GitHubAppCredentials{}, fmt.Errorf("%w: private-key is set but app-id is empty", ErrGitHubAppCredentialsUnavailable)
+	case g.PrivateKey == "":
+		return GitHubAppCredentials{}, fmt.Errorf("%w: app-id is set but private-key is missing", ErrGitHubAppCredentialsUnavailable)
 	}
-	return true
+	privateKey, err := g.ResolvePrivateKey()
+	if err != nil {
+		return GitHubAppCredentials{}, fmt.Errorf("%w: resolve private-key: %w", ErrGitHubAppCredentialsUnavailable, err)
+	}
+	if privateKey == "" {
+		return GitHubAppCredentials{}, fmt.Errorf("%w: private-key resolved to empty", ErrGitHubAppCredentialsUnavailable)
+	}
+	return GitHubAppCredentials{AppID: appID, PrivateKey: privateKey}, nil
 }
 
 // ResolveAppID resolves the app ID from config (supports secret references),
-// falling back to GITHUB_APP_ID env var.
-func (g *GitHubConfig) ResolveAppID() int64 {
-	resolved, err := secrets.Resolve(g.AppID, "GITHUB_APP_ID")
-	if err == nil && resolved != "" {
-		n, _ := strconv.ParseInt(resolved, 10, 64)
-		return n
+// falling back to GITHUB_APP_ID env var. Surrounding whitespace is trimmed,
+// since mounted secrets and env vars commonly carry a trailing newline.
+//
+// It returns 0 and a nil error when no app ID is configured: the value is
+// unset, resolves to empty, or is 0, which GitHub never issues and which the
+// deployment templates seed as the placeholder before an App exists. It
+// returns an error when the secret reference cannot be resolved, and an error
+// wrapping ErrInvalidGitHubAppID when the resolved value is not a non-negative
+// integer. The error names the setting it was read from, never the value.
+func (g *GitHubConfig) ResolveAppID() (int64, error) {
+	const fallbackEnvVar = "GITHUB_APP_ID"
+	setting := "app-id"
+	if g.AppID == "" {
+		setting = fallbackEnvVar
 	}
-	return 0
+	resolved, err := secrets.Resolve(g.AppID, fallbackEnvVar)
+	if err != nil {
+		return 0, fmt.Errorf("resolve %s: %w", setting, err)
+	}
+	resolved = strings.TrimSpace(resolved)
+	if resolved == "" {
+		return 0, nil
+	}
+	n, err := strconv.ParseInt(resolved, 10, 64)
+	if err != nil {
+		// strconv's error quotes the input; keep only its cause so the
+		// resolved value never reaches a log line or startup error.
+		cause := err
+		var numErr *strconv.NumError
+		if errors.As(err, &numErr) {
+			cause = numErr.Err
+		}
+		return 0, fmt.Errorf("%s must be a positive integer, or 0 for no App: %w (%w)", setting, ErrInvalidGitHubAppID, cause)
+	}
+	if n < 0 {
+		return 0, fmt.Errorf("%s must be a positive integer, or 0 for no App: %w", setting, ErrInvalidGitHubAppID)
+	}
+	return n, nil
 }
 
 // ResolvePrivateKey resolves the private key value using the secrets resolver.
@@ -638,6 +1044,47 @@ func (g *GitHubConfig) ResolveRepoWebhookSecret() (string, error) {
 	return secrets.Resolve(g.RepoWebhookSecret, "")
 }
 
+// ResolvePreviousWebhookSecret resolves the webhook secret being rotated out.
+// Empty only when no rotation is configured; a configured reference that
+// resolves to nothing, such as an unset environment variable, is an error, so
+// a rotation deploy never starts without the old secret it promised to accept.
+func (g *GitHubConfig) ResolvePreviousWebhookSecret() (string, error) {
+	return resolveConfiguredPreviousSecret("previous-webhook-secret", g.PreviousWebhookSecret)
+}
+
+// ResolvePreviousRepoWebhookSecret resolves the repo-webhook secret being
+// rotated out, with the same rule as ResolvePreviousWebhookSecret.
+func (g *GitHubConfig) ResolvePreviousRepoWebhookSecret() (string, error) {
+	return resolveConfiguredPreviousSecret("previous-repo-webhook-secret", g.PreviousRepoWebhookSecret)
+}
+
+func resolveConfiguredPreviousSecret(key, ref string) (string, error) {
+	if ref == "" {
+		return "", nil
+	}
+	secret, err := secrets.Resolve(ref, "")
+	if err != nil {
+		return "", fmt.Errorf("resolve %s: %w", key, err)
+	}
+	if secret == "" {
+		return "", fmt.Errorf("%s is set but resolved to an empty value; set it to the secret being rotated out, or remove it", key)
+	}
+	return secret, nil
+}
+
+// validatePreviousWebhookSecrets refuses a previous secret configured without
+// the secret it is being rotated to, which would leave the old secret as the
+// only one accepted.
+func (g *GitHubConfig) validatePreviousWebhookSecrets(scope string) error {
+	if g.PreviousWebhookSecret != "" && g.WebhookSecret == "" {
+		return fmt.Errorf("%s: previous-webhook-secret is set but webhook-secret is not; set webhook-secret to the new secret", scope)
+	}
+	if g.PreviousRepoWebhookSecret != "" && g.RepoWebhookSecret == "" {
+		return fmt.Errorf("%s: previous-repo-webhook-secret is set but repo-webhook-secret is not; set repo-webhook-secret to the new secret", scope)
+	}
+	return nil
+}
+
 // GitHubAppConfig is one entry in ServerConfig.Apps. It carries the same
 // credentials as the single-App GitHubConfig and shares its resolution
 // helpers. The enclosing map key is the App's stable logical name used by
@@ -646,6 +1093,9 @@ type GitHubAppConfig = GitHubConfig
 
 // StorageConfig configures SchemaBot's internal storage database.
 type StorageConfig struct {
+	// Database selects a separate database while retaining the DSN secret reference.
+	Database string `yaml:"database,omitempty"`
+
 	// DSN is the MySQL connection string for SchemaBot's internal database.
 	// Can be a direct DSN or a reference (e.g., "env:MYSQL_DSN" to read from env var).
 	DSN string `yaml:"dsn"`
@@ -653,6 +1103,14 @@ type StorageConfig struct {
 	// DSNFrom builds the MySQL connection string from separate database config
 	// and password references. It is mutually exclusive with DSN.
 	DSNFrom *DSNFromConfig `yaml:"dsn_from,omitempty"`
+
+	// SchemaDSN is the connection string used only to converge the storage
+	// schema at startup and by the storage CLI. Optional: when unset the
+	// schema is converged over DSN. Set it to keep DDL privileges off the
+	// long-lived pool, so DSN can name a user that only reads and writes
+	// rows. It must name the same server and database as DSN. Accepts the
+	// same env:/file: references as DSN; Database applies to it too.
+	SchemaDSN string `yaml:"schema_dsn,omitempty"`
 
 	// Dialect selects the database family of SchemaBot's internal storage
 	// database: "mysql" (the default when unset) or "postgres". It routes
@@ -819,13 +1277,16 @@ func validatePositiveDuration(context, field, value string) error {
 	return nil
 }
 
-// DSNFromConfig configures a MySQL DSN assembled from separate secret values.
+// DSNFromConfig configures a DSN assembled from separate secret values: a Go
+// MySQL driver DSN for MySQL-family databases (and for storage), or a libpq URL
+// for a PostgreSQL database.
 type DSNFromConfig struct {
 	// ConfigRef is a secret reference containing database connection metadata.
 	ConfigRef string `yaml:"config_ref"`
 
 	// ConfigPaths selects fields from the referenced config document. Paths are
-	// dot-separated YAML map keys and default to host, port, and database.
+	// dot-separated YAML map keys and default to host, port, and database (dbname
+	// for a PostgreSQL database).
 	ConfigPaths DSNFromConfigPaths `yaml:"config_paths,omitempty"`
 
 	// Username is the database user to include in the generated DSN.
@@ -834,15 +1295,21 @@ type DSNFromConfig struct {
 	// PasswordRef is a secret reference containing the database user's password.
 	PasswordRef string `yaml:"password_ref"`
 
-	// Params are appended as MySQL DSN query parameters.
+	// Params are appended as MySQL DSN query parameters. For a PostgreSQL
+	// database they are validate-only under the assembler's allowlist: the
+	// libpq URL always carries sslmode=verify-full and nothing else.
 	Params map[string]string `yaml:"params,omitempty"`
 }
 
 // DSNFromConfigPaths configures where to find connection fields in ConfigRef.
 type DSNFromConfigPaths struct {
-	Host     string `yaml:"host,omitempty"`
-	Port     string `yaml:"port,omitempty"`
+	Host string `yaml:"host,omitempty"`
+	Port string `yaml:"port,omitempty"`
+	// Database is the database name path for MySQL-family DSNs.
 	Database string `yaml:"database,omitempty"`
+	// DBName is the database name path for a PostgreSQL database, named as on
+	// a target_resolver target's dsn_from so the two blocks read the same.
+	DBName string `yaml:"dbname,omitempty"`
 }
 
 // TargetResolverConfig configures the data-plane connection resolver. Targets
@@ -856,6 +1323,8 @@ type TargetResolverConfig struct {
 	// each entry's database_type) so one data plane can serve several engines at
 	// once and the request's database type selects among them.
 	Etre []EtreConfig `yaml:"etre,omitempty"`
+	// Overrides decorates discovery; it is not itself a backend.
+	Overrides []inventory.TargetOverride `yaml:"overrides,omitempty"`
 }
 
 // Configured reports whether the data plane has any static target inventory.
@@ -884,7 +1353,8 @@ type EtreConfig struct {
 	Addr string `yaml:"addr"`
 	// DatabaseType selects the engine the resolver assembles connections for and
 	// is required (no implicit default): "mysql" and "strata" read the MySQL
-	// block; "vitess" reads the Vitess block.
+	// block; "vitess" reads the Vitess block; "postgres" reads the Postgres
+	// block.
 	DatabaseType string `yaml:"database_type"`
 	// EntityType is the Etre entity type recording the target clusters.
 	EntityType string `yaml:"entity_type"`
@@ -896,6 +1366,10 @@ type EtreConfig struct {
 	TargetLabel string `yaml:"target_label"`
 	// EnvLabel, when set, scopes the lookup to the request environment.
 	EnvLabel string `yaml:"env_label,omitempty"`
+	// EnvironmentMapping changes only the inventory env_label predicate. The
+	// logical environment remains on plans, applies, credentials and schemas.
+	// Unmapped environments use their request name; values are not recursive.
+	EnvironmentMapping map[string]string `yaml:"environment_mapping,omitempty"`
 	// Labels are fixed selector predicates added to every lookup (e.g. a region).
 	Labels map[string]string `yaml:"labels,omitempty"`
 	// AttributeFields are entity fields surfaced to the credential resolver.
@@ -905,6 +1379,9 @@ type EtreConfig struct {
 	MySQL EtreMySQLConfig `yaml:"mysql,omitempty"`
 	// Vitess holds the Vitess engine knobs, read when DatabaseType is "vitess".
 	Vitess EtreVitessConfig `yaml:"vitess,omitempty"`
+	// Postgres holds the PostgreSQL engine knobs, read when DatabaseType is
+	// "postgres".
+	Postgres EtrePostgresConfig `yaml:"postgres,omitempty"`
 	// Credentials configures the credentials for the connection.
 	Credentials EtreCredentialsConfig `yaml:"credentials"`
 }
@@ -954,6 +1431,25 @@ type EtreVitessConfig struct {
 	DefaultPort string `yaml:"default_port,omitempty"`
 }
 
+// EtrePostgresConfig holds the PostgreSQL knobs for an Etre resolver: how to
+// find the host, how to verify the server, and which role owns the tables the
+// engine creates. The database a connection is made to comes from the
+// credential secret, read as JSON {username, password, dbname} (the format AWS
+// uses for RDS database secrets).
+type EtrePostgresConfig struct {
+	// HostField is the entity field holding the connection host.
+	HostField string `yaml:"host_field"`
+	// DefaultPort is appended to the host when it has no port.
+	DefaultPort string `yaml:"default_port,omitempty"`
+	// CARef selects the CA bundle the server certificate is verified against:
+	// "embedded:rds-global" or "file:<absolute-path>". Optional for RDS
+	// endpoints, which default to the embedded RDS bundle; required otherwise.
+	CARef string `yaml:"ca_ref,omitempty"`
+	// TableOwner is the role new tables are created as. Optional: empty creates
+	// them as the connected role.
+	TableOwner string `yaml:"table_owner,omitempty"`
+}
+
 // EtreCredentialsConfig configures credentials for an Etre-resolved target.
 // Credentials never come from Etre. Type selects the backend; each backend is
 // one pluggable implementation behind the same resolver interface, so the data
@@ -965,9 +1461,10 @@ type EtreCredentialsConfig struct {
 	// Username is the database user. For secret_ref it is a literal username. For
 	// awssm it is optional: when set, it is a template (over {target} and
 	// {attribute} placeholders, e.g. "{app}_ddl") and the fetched secret is treated
-	// as the plain-text password instead of a JSON payload. For awssm it is mutually
-	// exclusive with token-decoding engines (e.g. vitess), which interpret the
-	// secret themselves.
+	// as the plain-text password instead of a JSON payload. On both backends it
+	// must be unset for engines that decode the secret themselves (vitess,
+	// postgres), because the secret names the user; setting it fails resolver
+	// construction rather than being ignored.
 	// PasswordRef (secret_ref) is a password secret reference (env:, file:,
 	// secretsmanager:, or a literal), optionally carrying a {target} placeholder.
 	Username    string `yaml:"username,omitempty"`
@@ -984,11 +1481,32 @@ type EtreCredentialsConfig struct {
 	// AWS account id (defaults to aws_account_id); when empty, secrets are read from
 	// the caller's own account. ExternalID is an optional STS external id used only
 	// with RoleARN.
-	Region           string `yaml:"region,omitempty"`
-	RoleARN          string `yaml:"role_arn,omitempty"`
-	ExternalID       string `yaml:"external_id,omitempty"`
-	SecretName       string `yaml:"secret_name,omitempty"`
-	AccountAttribute string `yaml:"account_attribute,omitempty"`
+	//
+	// Region is the data plane's home region, and is required: roles are assumed
+	// through STS there, and a target's secret is read there unless its cluster
+	// is in one of ReachableRegions. RegionAttribute names the entity attribute
+	// holding the region of each target's cluster (e.g. "aws_region"); with
+	// ReachableRegions set, a target whose entity has no value for it, or one
+	// that is not a region name, fails resolution. ReachableRegions lists the other regions whose Secrets Manager
+	// this data plane can call, all in Region's AWS partition, and requires
+	// RegionAttribute: a target whose cluster is in one of them has its secret
+	// read there, and every other target's secret is read in Region, so it must
+	// be replicated there.
+	//
+	// SecretsManagerEndpoints maps a region to the Secrets Manager endpoint URL
+	// to call there, for a data plane that reaches Secrets Manager through a
+	// private endpoint (such as an interface VPC endpoint) instead of the public
+	// regional one. Each key must be Region or one of ReachableRegions, and each
+	// value an https URL naming only a host. A region without an entry uses the
+	// default endpoint.
+	Region                  string            `yaml:"region,omitempty"`
+	RegionAttribute         string            `yaml:"region_attribute,omitempty"`
+	ReachableRegions        []string          `yaml:"reachable_regions,omitempty"`
+	SecretsManagerEndpoints map[string]string `yaml:"secrets_manager_endpoints,omitempty"`
+	RoleARN                 string            `yaml:"role_arn,omitempty"`
+	ExternalID              string            `yaml:"external_id,omitempty"`
+	SecretName              string            `yaml:"secret_name,omitempty"`
+	AccountAttribute        string            `yaml:"account_attribute,omitempty"`
 }
 
 // DatabaseConfig holds configuration for a registered database.
@@ -1037,6 +1555,15 @@ type DatabaseConfig struct {
 	// for this database when PR command authorization is enabled.
 	OperatorUsers []string `yaml:"operator_users,omitempty"`
 
+	// CommandApps are GitHub App slugs whose comments may run PR commands for
+	// this database, such as a deploy gate's test App. SchemaBot otherwise
+	// ignores every comment from an App. A listed App runs commands only for
+	// this database and only from repositories the database accepts, whether
+	// or not PR command authorization is enabled, and its approval never
+	// counts toward the review gate. A slug may not be one of this
+	// deployment's trusted-check-app-slugs, whose comments are SchemaBot's own.
+	CommandApps []string `yaml:"command_apps,omitempty"`
+
 	// OperatorGroups are forwarded identity groups (see auth.forward_auth)
 	// whose members may run mutating direct API/CLI operations against this
 	// database only, in the instance-wide environments listed in
@@ -1052,6 +1579,26 @@ type DatabaseConfig struct {
 	// must never move into repo-editable configuration, where a database team
 	// could grant themselves direct write with a self-merged PR.
 	OperatorGroups []string `yaml:"operator_groups,omitempty"`
+
+	// ReviewPolicy opts this database into the review gate on this server
+	// instance when the instance-wide review_policy leaves it off. It can
+	// only add the gate, never remove it.
+	ReviewPolicy DatabaseReviewPolicyConfig `yaml:"review_policy,omitempty"`
+}
+
+// DatabaseReviewPolicyConfig configures the review gate for one database.
+type DatabaseReviewPolicyConfig struct {
+	// Enabled turns on the review gate for this database's applies on this
+	// server instance, even when review_policy.enabled is false. Who can
+	// approve still comes from the instance-wide review_policy: its admins,
+	// repo admins, this database's operators, and CODEOWNERS when included.
+	Enabled bool `yaml:"enabled,omitempty"`
+
+	// RequireReapproval overrides review_policy.require_reapproval for this
+	// database, in either direction. Unset, the database follows the
+	// instance-wide value. Setting it needs the review gate on for the
+	// database.
+	RequireReapproval *bool `yaml:"require_reapproval,omitempty"`
 }
 
 // PRCommandAuthorizationConfig configures actor authorization for mutating
@@ -1092,21 +1639,57 @@ type ReviewPolicyConfig struct {
 	// IncludeCodeowners allows matching CODEOWNERS approvals to satisfy the
 	// review gate. Defaults to false.
 	IncludeCodeowners bool `yaml:"include_codeowners,omitempty"`
+
+	// RequireReapproval decides whether an approval on an earlier commit
+	// still counts after the PR's schema change differs from the one it
+	// reviewed. True makes SchemaBot compare the commits and require a new
+	// approval when they differ. False or unset, the default, keeps every
+	// authorized approval counting until the reviewer withdraws it or GitHub
+	// dismisses it. A database's own review_policy.require_reapproval
+	// overrides it.
+	RequireReapproval *bool `yaml:"require_reapproval,omitempty"`
 }
 
 // EnvironmentConfig holds per-environment database configuration.
 type EnvironmentConfig struct {
+	resolvedLocalDSN string
+
 	// DSN is the database connection string for local mode.
 	// Can be a direct DSN or a reference to a secret (e.g., "env:MYSQL_DSN").
 	DSN string `yaml:"dsn"`
 
 	// DSNFrom builds the database connection string for local mode from separate
-	// database config and password references. It is mutually exclusive with DSN.
+	// database config and password references, in the format the database's
+	// type connects with. It is mutually exclusive with DSN.
 	DSNFrom *DSNFromConfig `yaml:"dsn_from,omitempty"`
 
 	// Target is the opaque Tern-facing target identifier for gRPC mode.
-	// Mutually exclusive with Deployments.
+	// Mutually exclusive with Targets and with Deployments.
 	Target string `yaml:"target,omitempty"`
+
+	// Targets lists the Tern-facing target identifiers this environment
+	// addresses through a single deployment, for a database that lives on more
+	// than one target. Rollout follows the listed order. Mutually exclusive with
+	// Target and with Deployments.
+	//
+	// Targets and Deployments both fan an environment out across several
+	// members, and a member is identified by its deployment and target together
+	// either way. They differ in what the fan-out means: the deployments of one
+	// environment are meant to hold the same schema, so a difference between
+	// them is drift to surface; the targets of one environment are each planned
+	// on their own, so a difference between them is ordinary and is converged.
+	//
+	// An entry is a bare target name, or a mapping that also selects which of
+	// the schema files' declared namespaces live on that target (see
+	// TargetEntry).
+	//
+	// Example:
+	//   deployment: region-a
+	//   targets:
+	//     - orders-001
+	//     - target: orders-002
+	//       namespaces: [orders_1]
+	Targets []TargetEntry `yaml:"targets,omitempty"`
 
 	// Deployment is the lowercase Tern deployment key for gRPC mode. Deployment
 	// names are storage identity keys compared byte-wise across storage dialects.
@@ -1132,36 +1715,45 @@ type EnvironmentConfig struct {
 	// alphabetical key order. Only meaningful alongside a Deployments map.
 	DeploymentOrder []string `yaml:"deployment_order,omitempty"`
 
-	// CutoverPolicy controls how a multi-deployment rollout sequences the copy
-	// and cutover phases of its deployments. "rolling" (the default, also used
-	// when unset) keeps today's fully serial behaviour: a later deployment does
-	// not start until every earlier sibling in deployment_order has completed.
-	// "barrier" lets later deployments run their copy phase once earlier
-	// siblings reach the cutover barrier, while cutover itself stays ordered.
-	// Only meaningful alongside a Deployments map.
+	// CutoverPolicy controls how a multi-member rollout sequences the copy and
+	// cutover phases of its members: the deployments of a Deployments map, or
+	// the targets of a Targets list, in resolved order. "rolling" keeps the
+	// rollout fully serial: a later member does not start until every earlier
+	// member has completed. "barrier" lets later members run their copy phase
+	// once earlier members reach the cutover barrier, while cutover itself
+	// stays ordered. "parallel" starts every member's copy without waiting on
+	// earlier members, up to the server's max_drivers_per_apply at once, and
+	// still cuts over one member at a time in order. Left unset, an environment
+	// whose every member comes from a Targets list uses "parallel", and any
+	// other, including a Deployments map that mixes Targets lists with single
+	// targets, uses "rolling". Only meaningful alongside a Deployments map or a
+	// Targets list.
 	CutoverPolicy string `yaml:"cutover_policy,omitempty"`
 
-	// OnFailure controls multi-deployment rollout continuation when a deployment
+	// OnFailure controls multi-member rollout continuation when a member
 	// terminally fails. "halt" (the default, also used when unset) stops the
-	// rollout — later deployments in deployment_order are not started. "continue"
-	// drops a terminal-failed deployment as a blocker so the rollout attempts
-	// every deployment instead of stopping at the first failure. "pause" holds
-	// the rollout after a failure until a human releases it (via the release
-	// control op) so the remaining deployments proceed; to abort instead, use
-	// the separate stop/cancel control op. It governs only rollout continuation;
-	// the apply's pass/fail verdict and the merge gate stay fail-closed on any
-	// failed deployment. Only meaningful alongside a Deployments map.
+	// rollout — later members are not started. "continue" drops a
+	// terminal-failed member as a blocker so the rollout attempts every member
+	// instead of stopping at the first failure. "pause" holds the rollout after
+	// a failure until a human releases it (via the release control op) so the
+	// remaining members proceed; to abort instead, use the separate stop/cancel
+	// control op. It governs only rollout continuation; the apply's pass/fail
+	// verdict and the merge gate stay fail-closed on any failed member. Only
+	// meaningful alongside a Deployments map or a Targets list.
 	OnFailure string `yaml:"on_failure,omitempty"`
 
 	// DirectExecution configures direct execution of ALTER statements that the
 	// MySQL schema change engine refuses (e.g. table reshapes it cannot copy).
-	// When enabled, a refused statement whose table's estimated row count is
-	// within max_table_rows runs verbatim as native MySQL DDL: synchronous,
-	// blocking writes to the table while it runs, and not revertible. When
-	// unset or disabled (the default), refused statements are blocked. Only
+	// When enabled, a refused statement whose table is within the policy's
+	// size bound runs verbatim as native MySQL DDL: it runs synchronously and
+	// blocks writes to the table while it runs. Only
 	// valid for MySQL databases: setting this block on any other database
 	// type fails config validation, even when disabled, so a policy that can
 	// never take effect is never silently carried in config.
+	//
+	// This block overrides the server-wide policy whole for this environment.
+	// Unset, the server-wide policy applies; set and disabled, this
+	// environment opts out of it.
 	DirectExecution *DirectExecutionConfig `yaml:"direct_execution,omitempty"`
 
 	// For PlanetScale/Vitess:
@@ -1192,43 +1784,167 @@ type DirectExecutionConfig struct {
 	// Enabled turns on direct execution for this environment.
 	Enabled bool `yaml:"enabled"`
 
-	// MaxTableRows is the fail-closed size bound: a refused statement runs
-	// directly only when the target table's estimated row count is at or
-	// below this bound. Statements on larger tables — or tables whose size
-	// cannot be determined — are blocked. Required (positive) when Enabled
-	// is true.
+	// MaxTableRows bounds direct execution by the target table's row count:
+	// a table whose estimated row count, confirmed by an exact bounded count,
+	// is at or below this bound qualifies. Zero sets no row bound.
 	MaxTableRows int64 `yaml:"max_table_rows,omitempty"`
 
-	// LockAcquisitionTimeout bounds how long each direct statement waits to
-	// acquire its locks before the apply fails with a retryable busy-table
-	// error — instead of queueing on the table's lock indefinitely while all
-	// new table traffic stalls behind the queued DDL. Each engine maps it to
-	// its native session lock timeout. A whole number of seconds (e.g.
-	// "10s"). Optional; the engine applies its default when omitted.
+	// MaxTableBytes bounds direct execution by the target table's data plus
+	// index footprint as information_schema reports it: a whole number
+	// followed by a binary unit (e.g. "100MiB"). A table whose estimated
+	// footprint is at or below this bound qualifies. The figure is a
+	// statistics estimate with no exact corroboration, so this bound can
+	// approve a table that grew since its statistics were last sampled.
+	//
+	// Enabled requires exactly one of the two bounds, and setting both is
+	// rejected even on a disabled policy. The bounds differ in strength, so a
+	// policy chooses one rather than combining them: a second limit reads as
+	// a ceiling, and no combination rule makes both readings true. A table
+	// whose size cannot be determined is blocked.
+	MaxTableBytes string `yaml:"max_table_bytes,omitempty"`
+
+	// LockAcquisitionTimeout bounds how long each attempt of a direct
+	// statement waits to acquire its locks, instead of queueing on the table's
+	// lock indefinitely while all new table traffic stalls behind the queued
+	// DDL. Each engine maps it to its native session lock timeout. On MySQL,
+	// once the statement has waited 90% of the bound for the table's metadata
+	// lock, it kills the transactions blocking it and retries, as Spirit does
+	// for its own DDL; it never kills while it holds the lock and runs. A
+	// blocker it does not kill (an explicit LOCK TABLES, or a transaction too
+	// large to roll back safely) fails the apply with a retryable busy-table
+	// error. A whole number of seconds (e.g. "10s").
+	// Optional; the engine applies its default when omitted.
 	LockAcquisitionTimeout string `yaml:"lock_acquisition_timeout,omitempty"`
 }
 
+// Validate ensures a configured direct execution policy is well-formed.
+// Enabling direct execution requires exactly one of max_table_rows and
+// max_table_bytes, so the size gate can never be accidentally unbounded. Every
+// bound and the lock timeout are checked even while the policy is disabled, so
+// a malformed value fails at startup rather than the first time someone
+// enables the policy.
+func (c *DirectExecutionConfig) Validate(context string) error {
+	if c == nil {
+		return nil
+	}
+	if c.MaxTableRows < 0 {
+		return fmt.Errorf("%s direct_execution: max_table_rows is %d (must be positive, or omitted to set no row bound)", context, c.MaxTableRows)
+	}
+	maxBytes, err := c.maxTableBytes()
+	if err != nil {
+		return fmt.Errorf("%s direct_execution: %w", context, err)
+	}
+	if c.MaxTableRows != 0 && maxBytes != 0 {
+		return fmt.Errorf("%s direct_execution sets both max_table_rows and max_table_bytes (set exactly one: max_table_rows is checked with an exact row count, max_table_bytes approves on the statistics estimate)", context)
+	}
+	if c.Enabled && c.MaxTableRows == 0 && maxBytes == 0 {
+		return fmt.Errorf("%s enables direct_execution without a size bound (set max_table_rows or max_table_bytes)", context)
+	}
+	if _, err := c.lockAcquisitionTimeoutSeconds(); err != nil {
+		return fmt.Errorf("%s direct_execution: %w", context, err)
+	}
+	return nil
+}
+
 // EngineMetadata resolves the policy into the engine metadata keys a
-// data-plane client forwards with request credentials. Returns nil when the
-// policy is absent or disabled. Every client assembly path must build its
-// direct-execution metadata here, so the forwarded keys and fields cannot
-// drift between paths.
+// data-plane client forwards with request credentials. An absent policy
+// renders nothing; a configured block that is disabled renders the enabled
+// key as false, so a consumer can tell an opt-out from a configuration that
+// said nothing and does not overlay a server-wide grant onto it. Every client
+// assembly path must build its direct execution metadata here, so the
+// forwarded keys and fields cannot drift between paths.
 func (c *DirectExecutionConfig) EngineMetadata() (map[string]string, error) {
-	if c == nil || !c.Enabled {
+	policy, err := c.Policy()
+	if err != nil {
+		return nil, err
+	}
+	return policy.EngineMetadata(), nil
+}
+
+// Policy resolves the configured policy into the resolved form the rest of
+// the system carries it in: forwarded to the server that will run the
+// statement, and recorded on the apply that statement belongs to.
+//
+// Nil means this block states nothing and resolves to no policy: a request
+// carrying none leaves the executing server's own policy in force, which
+// ServerConfig.ResolveDirectExecution fills with the default when that server
+// states none. A configured block that is disabled is not nothing: it is an
+// opt-out, and it resolves to a disabled policy so that it travels and
+// overrides a grant the server that runs the statement holds of its own.
+func (c *DirectExecutionConfig) Policy() (*storage.DirectExecutionPolicy, error) {
+	if c == nil {
 		return nil, nil
 	}
-	md := map[string]string{
-		engine.MetadataDirectExecution:             "true",
-		engine.MetadataDirectExecutionMaxTableRows: strconv.FormatInt(c.MaxTableRows, 10),
+	if !c.Enabled {
+		return &storage.DirectExecutionPolicy{Enabled: false}, nil
+	}
+	maxBytes, err := c.maxTableBytes()
+	if err != nil {
+		return nil, fmt.Errorf("resolve direct_execution max_table_bytes: %w", err)
 	}
 	lockWaitSeconds, err := c.lockAcquisitionTimeoutSeconds()
 	if err != nil {
 		return nil, fmt.Errorf("resolve direct_execution lock_acquisition_timeout: %w", err)
 	}
-	if lockWaitSeconds > 0 {
-		md[engine.MetadataDirectExecutionLockAcquisitionTimeoutSeconds] = strconv.FormatInt(lockWaitSeconds, 10)
+	return &storage.DirectExecutionPolicy{
+		Enabled:                       true,
+		MaxTableRows:                  c.MaxTableRows,
+		MaxTableBytes:                 maxBytes,
+		LockAcquisitionTimeoutSeconds: lockWaitSeconds,
+	}, nil
+}
+
+// maxTableBytes parses the configured byte bound. Returns (0, nil) when the
+// field is unset, leaving the row bound as the only size gate.
+func (c *DirectExecutionConfig) maxTableBytes() (int64, error) {
+	if c.MaxTableBytes == "" {
+		return 0, nil
 	}
-	return md, nil
+	n, err := parseBinaryByteSize(c.MaxTableBytes)
+	if err != nil {
+		return 0, fmt.Errorf("max_table_bytes %q: %w", c.MaxTableBytes, err)
+	}
+	return n, nil
+}
+
+// binaryByteUnits are the units a configured byte size may be written in.
+// Only binary units are accepted: "MB" means 1000² bytes to some readers and
+// 1024² to others, and a safety bound must not depend on which one the
+// author had in mind.
+var binaryByteUnits = map[string]int64{
+	"B":   1,
+	"KiB": 1 << 10,
+	"MiB": 1 << 20,
+	"GiB": 1 << 30,
+	"TiB": 1 << 40,
+}
+
+// byteSizePattern matches a whole number followed by a unit, optionally
+// separated by one space: "100MiB", "100 MiB".
+var byteSizePattern = regexp.MustCompile(`^([0-9]+) ?([A-Za-z]+)$`)
+
+// parseBinaryByteSize parses a positive byte size written as a whole number
+// and a binary unit (B, KiB, MiB, GiB, TiB) into bytes.
+func parseBinaryByteSize(raw string) (int64, error) {
+	m := byteSizePattern.FindStringSubmatch(raw)
+	if m == nil {
+		return 0, errors.New("must be a whole number followed by a unit, e.g. 100MiB")
+	}
+	multiplier, ok := binaryByteUnits[m[2]]
+	if !ok {
+		return 0, fmt.Errorf("unit %q is not one of B, KiB, MiB, GiB, TiB (decimal units such as MB are ambiguous and not accepted)", m[2])
+	}
+	n, err := strconv.ParseInt(m[1], 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("parse number: %w", err)
+	}
+	if n <= 0 {
+		return 0, errors.New("must be positive")
+	}
+	if n > math.MaxInt64/multiplier {
+		return 0, errors.New("overflows a 64-bit byte count")
+	}
+	return n * multiplier, nil
 }
 
 // lockAcquisitionTimeoutSeconds parses the configured lock acquisition
@@ -1288,15 +2004,26 @@ type PlanetScaleMTLSConfig struct {
 // PostgresConfig holds process-wide settings for the PostgreSQL engine.
 type PostgresConfig struct {
 	// NativeSafeTableSizeLimitBytes is the largest table on which the engine
-	// will execute native-safe DDL. When unset,
-	// postgres.DefaultNativeSafeTableSizeLimitBytes applies.
+	// will execute native-safe DDL whose cost scales with the table's existing
+	// data. A concurrent index build is bounded by ConcurrentIndexMaxDuration
+	// instead. When unset, postgres.DefaultNativeSafeTableSizeLimitBytes
+	// applies.
 	NativeSafeTableSizeLimitBytes *int64 `yaml:"native_safe_table_size_limit_bytes,omitempty"`
+
+	// ConcurrentIndexMaxDuration bounds one CREATE INDEX CONCURRENTLY build.
+	// When unset, postgres.DefaultConcurrentIndexMaxDuration applies.
+	ConcurrentIndexMaxDuration string `yaml:"concurrent_index_max_duration,omitempty"`
+
+	// ValidateMaxDuration bounds one VALIDATE CONSTRAINT scan, the step that
+	// checks existing rows against a constraint added NOT VALID. When unset,
+	// postgres.DefaultValidateMaxDuration applies.
+	ValidateMaxDuration string `yaml:"validate_max_duration,omitempty"`
 
 	// StatementTimeout bounds a single ordinary storage query on the
 	// connections SchemaBot opens to its own PostgreSQL storage database: the
 	// long-lived storage pool and the startup bootstrap's catalog reads. It
 	// does not bound bootstrap DDL, which raises the budget per transaction to
-	// a value derived from EnsureSchemaTimeout, and it does not bound the
+	// a value derived from the convergence's own budget, and it does not bound the
 	// bootstrap advisory-lock wait, which must be free to block. When unset,
 	// DefaultPostgresStatementTimeout applies. "0" disables the budget
 	// explicitly, for a deployment whose storage queries legitimately run
@@ -1337,6 +2064,16 @@ func (c PostgresConfig) NativeSafeTableSizeLimit() int64 {
 	return *c.NativeSafeTableSizeLimitBytes
 }
 
+// ConcurrentIndexMaxDurationOrDefault returns the configured concurrent index bound.
+func (c PostgresConfig) ConcurrentIndexMaxDurationOrDefault() time.Duration {
+	return parseDurationOrDefault(c.ConcurrentIndexMaxDuration, postgresengine.DefaultConcurrentIndexMaxDuration)
+}
+
+// ValidateMaxDurationOrDefault returns the configured constraint validation bound.
+func (c PostgresConfig) ValidateMaxDurationOrDefault() time.Duration {
+	return parseDurationOrDefault(c.ValidateMaxDuration, postgresengine.DefaultValidateMaxDuration)
+}
+
 // StatementTimeoutOrDefault returns the configured storage statement budget or
 // its default. A configured "0" returns zero, meaning the budget is explicitly
 // disabled — callers pass that through to postgresconn, which writes
@@ -1346,9 +2083,38 @@ func (c PostgresConfig) StatementTimeoutOrDefault() time.Duration {
 	return parseDurationOrDefault(c.StatementTimeout, DefaultPostgresStatementTimeout)
 }
 
+// validateEngineDuration checks a duration the engine hands the server as a
+// statement_timeout: it must parse, be positive, and fit the server timer's
+// range. Empty means the default and passes.
+func validateEngineDuration(key, value string, minimum time.Duration) error {
+	if value == "" {
+		return nil
+	}
+	d, err := time.ParseDuration(value)
+	if err != nil {
+		return fmt.Errorf("%s %q is not a valid duration: %w", key, value, err)
+	}
+	if d <= 0 {
+		return fmt.Errorf("%s %q must be positive (omit it to use the default)", key, value)
+	}
+	if d < minimum {
+		return fmt.Errorf("%s %q is below the smallest bound the engine can honor (%s)", key, value, minimum)
+	}
+	if d > postgresengine.MaxConcurrentIndexMaxDuration {
+		return fmt.Errorf("%s %q exceeds the largest bound the engine can honor (%s)", key, value, postgresengine.MaxConcurrentIndexMaxDuration)
+	}
+	return nil
+}
+
 func (c PostgresConfig) validate() error {
 	if c.NativeSafeTableSizeLimitBytes != nil && *c.NativeSafeTableSizeLimitBytes <= 0 {
 		return fmt.Errorf("postgres.native_safe_table_size_limit_bytes must be positive, got %d", *c.NativeSafeTableSizeLimitBytes)
+	}
+	if err := validateEngineDuration("postgres.concurrent_index_max_duration", c.ConcurrentIndexMaxDuration, postgresengine.MinConcurrentIndexMaxDuration); err != nil {
+		return err
+	}
+	if err := validateEngineDuration("postgres.validate_max_duration", c.ValidateMaxDuration, postgresengine.MinValidateMaxDuration); err != nil {
+		return err
 	}
 	// Zero is a meaningful setting here, unlike the pool durations: it disables
 	// the budget explicitly instead of selecting the default.
@@ -1372,10 +2138,10 @@ func (c PostgresConfig) validate() error {
 			return fmt.Errorf("postgres.statement_timeout %q must be at least %s, leaving headroom above the %s apply target lock wait, or lock contention is reported as a statement timeout instead of a lock conflict (set \"0\" to disable the budget)",
 				c.StatementTimeout, MinPostgresStatementTimeout, storage.ApplyTargetLockWait)
 		}
-		// Above the server's own maximum the budget is not clamped: applying
-		// the startup packet raises a FATAL, so every connection fails at dial
-		// and the server never starts. Refusing it here names the setting
-		// instead, since the dial failure names only the parameter.
+		// Above the server's own maximum the budget is not clamped: the server
+		// rejects it when the new session arms it, so every connection fails
+		// at dial and the server never starts. Refusing it here names the
+		// setting instead, since the dial failure names only the parameter.
 		if d > postgresconn.MaxStatementTimeout {
 			return fmt.Errorf("postgres.statement_timeout %q exceeds the %s PostgreSQL accepts, which would fail every connection at dial (set \"0\" to disable the budget)",
 				c.StatementTimeout, postgresconn.MaxStatementTimeout)
@@ -1405,10 +2171,22 @@ func (c *PlanetScaleConfig) validate() error {
 
 // RepoConfig holds configuration for a specific repository.
 type RepoConfig struct {
+	// PRSchemaCap limits planning fan-out for pull requests in this repository.
+	PRSchemaCap *PRSchemaCapConfig `yaml:"pr_schema_cap,omitempty"`
+
 	// EnableChecks controls whether SchemaBot publishes GitHub Check Runs for
 	// this repository. Stored check state is still maintained for SchemaBot's
 	// own safety gates. Defaults to true when not configured.
 	EnableChecks *bool `yaml:"enable_checks,omitempty"`
+
+	// ListenOnly makes SchemaBot read from this repository without ever
+	// writing to it: webhooks are processed and GitHub is read as for any
+	// repository, but no comment, reaction, review request, or Check Run is
+	// sent, and comment commands are ignored, so no apply ever starts from
+	// it. It lets a deployment measure what a repository costs in GitHub
+	// requests before that repository is onboarded. Listen-only implies
+	// enable_checks: false, and cannot be combined with an aggregate role.
+	ListenOnly bool `yaml:"listen_only,omitempty"`
 
 	// GitHubApp names the App in ServerConfig.Apps that owns webhooks and
 	// outbound GitHub API calls for this repository. Required when Apps is
@@ -1465,16 +2243,21 @@ func (c *ServerConfig) RepoAdmins(repo string) (teams, users []string) {
 // API calls instead of a scan of every configured directory.
 //
 // exhaustive reports whether the returned directories cover every location
-// this database's policy-valid config could live in. It is true with no
-// directories when the database does not exist or does not accept the repo —
-// no policy-valid config location exists, so an empty probe result is
+// this database's policy-valid config could live in. It is false with no
+// directories when the database is not configured on this server: the
+// registry, not a probe of zero directories, is what answers for such a
+// database, and a deployment whose registry is not authoritative for it (an
+// aggregate leader, whose registry covers only its own slice of the fleet)
+// cannot prove the config absent from a repository it could not enumerate. It
+// is true with no directories when the database does not accept the repo — no
+// policy-valid config location exists in it, so an empty probe result is
 // authoritative. It is false when the database has no allowed_dirs
 // restriction or a wildcard ("*") or repo-root (".") entry, where the config
 // could live anywhere and the probe must keep failing closed.
 func (c *ServerConfig) SchemaDirHintsForDatabase(repo, database string) (dirs []string, exhaustive bool) {
-	db, ok := c.Databases[database]
+	db, ok := c.DatabaseConfigs()[database]
 	if !ok {
-		return nil, true
+		return nil, false
 	}
 	if len(db.AllowedRepos) > 0 && !repoAllowed(db.AllowedRepos, repo) {
 		return nil, true
@@ -1503,7 +2286,7 @@ func (c *ServerConfig) SchemaDirHintsForDatabase(repo, database string) (dirs []
 func (c *ServerConfig) SchemaDirHintsForRepo(repo string) (dirs []string, exhaustive bool) {
 	seen := make(map[string]struct{})
 	exhaustive = true
-	for _, db := range c.Databases {
+	for _, db := range c.DatabaseConfigs() {
 		if len(db.AllowedRepos) > 0 && !repoAllowed(db.AllowedRepos, repo) {
 			continue
 		}
@@ -1542,7 +2325,222 @@ func (c *ServerConfig) SchemaDirHintsForRepo(repo string) (dirs []string, exhaus
 // the top-level tern_deployments map).
 type DeploymentTarget struct {
 	// Target is the opaque Tern-facing target identifier for this deployment.
+	// Mutually exclusive with Targets.
 	Target string `yaml:"target"`
+
+	// Targets lists the Tern-facing target identifiers this deployment
+	// addresses, for a deployment that reaches more than one. Rollout follows
+	// the listed order. Mutually exclusive with Target.
+	//
+	// Example:
+	//   deployments:
+	//     region-a:
+	//       targets: [orders-001, orders-002]
+	Targets []TargetEntry `yaml:"targets,omitempty"`
+}
+
+// TargetEntry is one entry of a targets list: a target, and optionally which of
+// the declared namespaces it holds.
+//
+// The schema files declare a database's namespaces; an entry can only select
+// among them, never add one. Namespaces nil, from a bare-string entry or a
+// mapping without the key, means the target holds every declared namespace.
+// The target stays the rollout member either way, so a target listed twice is
+// still refused.
+//
+// Example:
+//
+//	targets:
+//	  - orders-001
+//	  - target: orders-002
+//	    namespaces: [orders_1, orders_2]
+type TargetEntry struct {
+	Target     string   `yaml:"target"`
+	Namespaces []string `yaml:"namespaces,omitempty"`
+}
+
+// UnmarshalYAML accepts an entry as a bare target name or as a mapping. The
+// decoder's strict field checking does not reach a custom unmarshaler, so the
+// mapping's keys are checked here: a misspelled "namespaces" must fail the load
+// rather than leave the target silently covering every namespace.
+//
+// For the same reason a "namespaces" key that is present but holds no list is
+// refused. A key with no value, an explicit null, or a list whose items are all
+// commented out decodes to the same nil slice as an absent key, which would
+// read as "every declared namespace" when the author wrote a selection.
+func (e *TargetEntry) UnmarshalYAML(node *yaml.Node) error {
+	switch node.Kind {
+	case yaml.ScalarNode:
+		var target string
+		if err := node.Decode(&target); err != nil {
+			return fmt.Errorf("line %d: decode targets entry: %w", node.Line, err)
+		}
+		*e = TargetEntry{Target: target}
+		return nil
+	case yaml.MappingNode:
+		var namespacesKey *yaml.Node
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			key := node.Content[i]
+			if key.Value != "target" && key.Value != "namespaces" {
+				return fmt.Errorf("line %d: field %s not found in targets entry (want target or namespaces)", key.Line, key.Value)
+			}
+			if key.Value == "namespaces" {
+				namespacesKey = key
+			}
+		}
+		type plain TargetEntry
+		var entry plain
+		if err := node.Decode(&entry); err != nil {
+			return fmt.Errorf("line %d: decode targets entry: %w", node.Line, err)
+		}
+		if namespacesKey != nil && entry.Namespaces == nil {
+			return fmt.Errorf("line %d: targets entry %q has a namespaces key with no list; list the namespaces the target holds, or omit the key to cover every namespace the schema files declare", namespacesKey.Line, entry.Target)
+		}
+		*e = TargetEntry(entry)
+		return nil
+	default:
+		return fmt.Errorf("line %d: a targets entry must be a target name or a mapping with target and namespaces", node.Line)
+	}
+}
+
+// UsesTargetsList reports whether an environment spells any of its routing as a
+// targets list — at the environment level, or inside one entry of its
+// deployments map. That spelling is what makes an environment multi-target:
+// several distinct targets under one deployment, each holding its own schema.
+//
+// A deployments map whose entries each name a single target is not multi-target
+// however many entries it has: those members are expected to hold the same
+// schema as each other.
+func (c EnvironmentConfig) UsesTargetsList() bool {
+	if c.Targets != nil {
+		return true
+	}
+	for _, dt := range c.Deployments {
+		if dt.Targets != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// routesOnlyThroughTargetsLists reports whether every member of an
+// environment comes from a targets list: an environment-level targets list,
+// or a deployments map whose every entry spells one. It is narrower than
+// UsesTargetsList, which one such entry satisfies. A deployments map that
+// mixes the two spellings also has single-target members, which are expected
+// to hold the same schema as each other, so serializing them is what lets an
+// operator watch one before the next starts.
+func (c EnvironmentConfig) routesOnlyThroughTargetsLists() bool {
+	if c.Targets != nil {
+		return true
+	}
+	if len(c.Deployments) == 0 {
+		return false
+	}
+	for _, dt := range c.Deployments {
+		if dt.Targets == nil {
+			return false
+		}
+	}
+	return true
+}
+
+// validateMultiTargetSupport rejects a targets list on a database whose engine
+// cannot drive several targets from one database entry. Multi-target work is
+// planned and applied per target, which not every engine supports yet, and a
+// config that looks like it addresses several targets must never be silently
+// collapsed to one.
+func (c EnvironmentConfig) validateMultiTargetSupport(context, databaseType string) error {
+	if !c.UsesTargetsList() {
+		return nil
+	}
+	if !schema.SupportsFeature(databaseType, schema.FeatureMultiTarget) {
+		return fmt.Errorf("%s configures targets, which is only supported for %s databases (type is %q)", context, storage.DatabaseTypeMySQL, databaseType)
+	}
+	return nil
+}
+
+// resolveTargetList returns the ordered target list for one routing entry —
+// either an environment's scalar routing or one entry of its deployments map.
+// Validation and routing both call it, so a config that validates resolves to
+// exactly the member list validation checked.
+//
+// An entry names either a single target or a targets list, never both: the two
+// spellings would otherwise disagree about how many members the entry has. Both
+// spellings being present is what conflicts, so an explicitly empty targets list
+// alongside a target is reported as the conflict it is rather than as an empty
+// list. An entry that names neither returns an empty list without an error,
+// leaving the caller to report the missing target in its own terms.
+//
+// A listed target may not contain the operation key delimiter. A deployment
+// addressing several targets names each one in its members' operation keys, and
+// a target carrying the delimiter would write a key no reader can split back
+// into the target it came from. Refusing the name is the only point at which
+// that is still recoverable: once such a key is written, the ambiguity is in the
+// data.
+//
+// An entry's namespaces are checked for the same reasons: each must be a
+// non-empty name, listed once, without the delimiter. Whether each one is a
+// namespace the schema files declare is only known once a plan carries them,
+// so that is checked at plan time.
+func resolveTargetList(what, target string, targets []TargetEntry) ([]TargetEntry, error) {
+	if target != "" && targets != nil {
+		return nil, fmt.Errorf("%s cannot configure both target and targets", what)
+	}
+	if targets == nil {
+		if target == "" {
+			return nil, nil
+		}
+		return []TargetEntry{{Target: target}}, nil
+	}
+	if len(targets) == 0 {
+		return nil, fmt.Errorf("%s targets list is empty", what)
+	}
+	seen := make(map[string]bool, len(targets))
+	for i, entry := range targets {
+		t := entry.Target
+		if err := validateTargetNamespaces(fmt.Sprintf("%s targets entry %d %q", what, i, t), entry.Namespaces); err != nil {
+			return nil, err
+		}
+		if t == "" {
+			return nil, fmt.Errorf("%s targets entry %d is empty", what, i)
+		}
+		if strings.Contains(t, storage.OperationKeyDelimiter) {
+			return nil, fmt.Errorf("%s targets entry %d %q contains reserved delimiter %q; a target's name leads the operation keys of the members that address it, so it cannot contain the character that separates their components", what, i, t, storage.OperationKeyDelimiter)
+		}
+		if seen[t] {
+			return nil, fmt.Errorf("%s lists target %q more than once; a rollout member is identified by its deployment and target together, so one deployment cannot address the same target twice", what, t)
+		}
+		seen[t] = true
+	}
+	return targets, nil
+}
+
+// validateTargetNamespaces checks one targets entry's namespace selection. Nil
+// means the entry selects every declared namespace; an explicitly empty list
+// selects none, which no target can usefully mean, so it is refused rather than
+// read as either.
+func validateTargetNamespaces(what string, namespaces []string) error {
+	if namespaces == nil {
+		return nil
+	}
+	if len(namespaces) == 0 {
+		return fmt.Errorf("%s namespaces list is empty; omit it to cover every namespace the schema files declare", what)
+	}
+	seen := make(map[string]bool, len(namespaces))
+	for i, namespace := range namespaces {
+		if strings.TrimSpace(namespace) == "" {
+			return fmt.Errorf("%s namespaces entry %d is empty", what, i)
+		}
+		if strings.Contains(namespace, storage.OperationKeyDelimiter) {
+			return fmt.Errorf("%s namespaces entry %d %q contains reserved delimiter %q; a namespace is a component of the operation keys of the work it holds, so it cannot contain the character that separates their components", what, i, namespace, storage.OperationKeyDelimiter)
+		}
+		if seen[namespace] {
+			return fmt.Errorf("%s lists namespace %q more than once", what, namespace)
+		}
+		seen[namespace] = true
+	}
+	return nil
 }
 
 var defaultEnvironmentOrder = []string{"staging", "production"}
@@ -1575,6 +2573,9 @@ func ParseServerConfig(data []byte) (*ServerConfig, error) {
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
 	if err := dec.Decode(&config); err != nil {
+		if key, ok := removedSpiritKey(data); ok {
+			return nil, fmt.Errorf("invalid config: spirit.%s was removed: Spirit now chooses this itself; delete the key from the spirit block: %w", key, err)
+		}
 		return nil, fmt.Errorf("parse config file: %w", err)
 	}
 
@@ -1591,6 +2592,27 @@ func ParseServerConfig(data []byte) (*ServerConfig, error) {
 	}
 
 	return &config, nil
+}
+
+// removedSpiritKey reports the first run setting a config's spirit block still
+// sets that Spirit now chooses itself. The strict decode rejects such a key
+// only as an unknown field; naming it as removed tells the operator that
+// deleting it is the whole remedy. It runs only once the strict decode has
+// failed, so YAML that does not parse here is already reported by that
+// decode's error.
+func removedSpiritKey(data []byte) (string, bool) {
+	var doc struct {
+		Spirit map[string]any `yaml:"spirit"`
+	}
+	if yaml.Unmarshal(data, &doc) != nil {
+		return "", false
+	}
+	for _, key := range spirit.RemovedSettingKeys() {
+		if _, ok := doc.Spirit[key]; ok {
+			return key, true
+		}
+	}
+	return "", false
 }
 
 func (c *ServerConfig) canonicalizeRepositories() error {
@@ -1652,9 +2674,28 @@ func (c *ServerConfig) ValidateExperimentalStrata() error {
 	return nil
 }
 
+// validateTargetTableOwners rejects a table_owner on a static target whose
+// engine has no such setting or whose value is not a well-formed role name.
+// The same check runs when the static resolver is built; running it here
+// too surfaces the fault at config load, as with every other static field.
+func (c *ServerConfig) validateTargetTableOwners() error {
+	for name, target := range c.TargetResolver.Targets {
+		if err := inventory.ValidateTableOwner(strings.ToLower(strings.TrimSpace(target.DatabaseType)), target.TableOwner); err != nil {
+			return fmt.Errorf("target %q: %w", name, err)
+		}
+	}
+	return nil
+}
+
 // Validate checks the configuration for required fields and consistency.
 func (c *ServerConfig) Validate() error {
 	if err := c.ValidateExperimentalStrata(); err != nil {
+		return err
+	}
+	if err := c.TargetResolver.validateTargetConfig(); err != nil {
+		return err
+	}
+	if err := c.validateTargetTableOwners(); err != nil {
 		return err
 	}
 	// The database registry is required for the control plane and for a
@@ -1692,6 +2733,9 @@ func (c *ServerConfig) Validate() error {
 	if err := validateAgentHint(c.AgentHint); err != nil {
 		return err
 	}
+	if err := validateCLIName(c.CLIName); err != nil {
+		return err
+	}
 	if err := c.validateGitHubAppsConfig(); err != nil {
 		return err
 	}
@@ -1708,6 +2752,23 @@ func (c *ServerConfig) Validate() error {
 		if _, err := c.PendingDropsRetention(); err != nil {
 			return err
 		}
+	}
+	if c.BranchReconcile.Enabled {
+		if _, err := c.BranchReconcileGrace(); err != nil {
+			return err
+		}
+	}
+	if err := c.validateStorageRetention(); err != nil {
+		return err
+	}
+	// The server-wide policy carries no database type, so unlike a
+	// per-database block it is not rejected on a server that also registers
+	// non-MySQL databases: it simply never reaches their engines.
+	if err := c.DirectExecution.Validate("server config"); err != nil {
+		return err
+	}
+	if err := c.validateServerDirectExecutionReachesAnEngine(); err != nil {
+		return err
 	}
 	if err := validateRateLimits(c.RateLimits); err != nil {
 		return err
@@ -1734,6 +2795,12 @@ func (c *ServerConfig) Validate() error {
 			return err
 		}
 		if err := validateDatabaseActorAuthorization(name, dbConfig); err != nil {
+			return err
+		}
+		if err := c.validateDatabaseCommandApps(name, dbConfig); err != nil {
+			return err
+		}
+		if err := c.validateDatabaseReviewPolicy(name, dbConfig); err != nil {
 			return err
 		}
 		if err := validateDatabaseApp(name, dbConfig); err != nil {
@@ -1772,15 +2839,21 @@ func (c *ServerConfig) Validate() error {
 			if err := envConfig.validateDirectExecution(fmt.Sprintf("database %q environment %q", name, env), dbConfig.Type); err != nil {
 				return err
 			}
+			if err := envConfig.validateMultiTargetSupport(fmt.Sprintf("database %q environment %q", name, env), dbConfig.Type); err != nil {
+				return err
+			}
 			hasDSN := envConfig.HasLocalDSN()
-			hasScalarRouting := envConfig.Target != "" || envConfig.Deployment != ""
+			hasScalarRouting := envConfig.Target != "" || envConfig.Targets != nil || envConfig.Deployment != ""
 			hasMapRouting := envConfig.Deployments != nil
+			// A rollout policy sequences an environment's members, so it needs
+			// more than one to sequence: a deployments map or a targets list.
+			hasMemberRouting := hasMapRouting || envConfig.Targets != nil
 			if len(envConfig.DeploymentOrder) > 0 && !hasMapRouting {
 				return fmt.Errorf("database %q environment %q sets deployment_order without a deployments map", name, env)
 			}
 			if envConfig.CutoverPolicy != "" {
-				if !hasMapRouting {
-					return fmt.Errorf("database %q environment %q sets cutover_policy without a deployments map", name, env)
+				if !hasMemberRouting {
+					return fmt.Errorf("database %q environment %q sets cutover_policy without a deployments map or targets list", name, env)
 				}
 				switch envConfig.CutoverPolicy {
 				case storage.CutoverPolicyRolling, storage.CutoverPolicyBarrier, storage.CutoverPolicyParallel:
@@ -1789,8 +2862,8 @@ func (c *ServerConfig) Validate() error {
 				}
 			}
 			if envConfig.OnFailure != "" {
-				if !hasMapRouting {
-					return fmt.Errorf("database %q environment %q sets on_failure without a deployments map", name, env)
+				if !hasMemberRouting {
+					return fmt.Errorf("database %q environment %q sets on_failure without a deployments map or targets list", name, env)
 				}
 				switch envConfig.OnFailure {
 				case storage.OnFailureHalt, storage.OnFailureContinue, storage.OnFailurePause:
@@ -1804,7 +2877,7 @@ func (c *ServerConfig) Validate() error {
 			case hasScalarRouting && hasMapRouting:
 				return fmt.Errorf("database %q environment %q cannot configure both scalar target/deployment and a deployments map", name, env)
 			case hasDSN:
-				if err := envConfig.validateLocalDSNConfig(fmt.Sprintf("database %q environment %q", name, env)); err != nil {
+				if err := envConfig.validateLocalDSNConfig(fmt.Sprintf("database %q environment %q", name, env), dbConfig.Type); err != nil {
 					return err
 				}
 				continue
@@ -1821,7 +2894,11 @@ func (c *ServerConfig) Validate() error {
 					if err := validateIdentifier(fmt.Sprintf("database %q environment %q deployment name", name, env), deployment); err != nil {
 						return err
 					}
-					if dt.Target == "" {
+					targets, err := resolveTargetList(fmt.Sprintf("database %q environment %q deployment %q", name, env, deployment), dt.Target, dt.Targets)
+					if err != nil {
+						return err
+					}
+					if len(targets) == 0 {
 						return fmt.Errorf("database %q environment %q deployment %q missing target", name, env, deployment)
 					}
 					endpoints, ok := c.TernDeployments[deployment]
@@ -1835,10 +2912,15 @@ func (c *ServerConfig) Validate() error {
 				continue
 			case !hasScalarRouting:
 				return fmt.Errorf("database %q environment %q missing local DSN or target/deployment(s)", name, env)
-			case envConfig.Target == "":
-				return fmt.Errorf("database %q environment %q missing target", name, env)
 			case envConfig.Deployment == "":
 				return fmt.Errorf("database %q environment %q missing deployment", name, env)
+			}
+			scalarTargets, err := resolveTargetList(fmt.Sprintf("database %q environment %q", name, env), envConfig.Target, envConfig.Targets)
+			if err != nil {
+				return err
+			}
+			if len(scalarTargets) == 0 {
+				return fmt.Errorf("database %q environment %q missing target", name, env)
 			}
 			endpoints, ok := c.TernDeployments[envConfig.Deployment]
 			if !ok {
@@ -1853,12 +2935,21 @@ func (c *ServerConfig) Validate() error {
 	if err := c.validateOperatorScoping(); err != nil {
 		return err
 	}
+	if err := c.validateFreeze(); err != nil {
+		return err
+	}
 
 	for repo, repoConfig := range c.Repos {
 		if repo != storage.CanonicalKey(repo) {
 			return fmt.Errorf("repos repository key %q must be canonical", repo)
 		}
+		if err := c.validatePRSchemaCap(repo, repoConfig); err != nil {
+			return err
+		}
 		if err := validateAggregateConfig(repo, repoConfig.Aggregate); err != nil {
+			return err
+		}
+		if err := validateListenOnlyRepo(repo, repoConfig); err != nil {
 			return err
 		}
 		if err := validateRepoActorAuthorization(repo, repoConfig); err != nil {
@@ -1994,6 +3085,13 @@ type ForwardAuthSettings struct {
 	// through a trusted gateway. Service callers never get the write tier.
 	ReadServiceSPIFFE []string `yaml:"read_service_spiffe,omitempty"`
 
+	// TrustedMeshLoopbackSources lists loopback addresses a service-mesh
+	// sidecar delivers requests from, such as Istio's 127.0.0.6. A
+	// request from one that passed the SPIFFE check has its identity verified;
+	// any other loopback source, such as a kubectl port-forward, stays
+	// break-glass. Requires TrustedProxySPIFFE, and refuses 127.0.0.1 and ::1.
+	TrustedMeshLoopbackSources []string `yaml:"trusted_mesh_loopback_sources,omitempty"`
+
 	// OperatorEnvironments lists the environments in which per-database
 	// operator grants (databases.*.operator_groups) may mutate. The policy is
 	// instance-wide: which environments accept scoped direct writes is a
@@ -2105,7 +3203,19 @@ func (f *ForwardAuthSettings) validate() error {
 	if len(trimmedGateways) > 0 && len(trimmedSPIFFE) == 0 {
 		return fmt.Errorf("forward_auth trusted_gateway_spiffe requires SPIFFE-anchored proxy trust (trusted_proxy_spiffe): with CIDR-only trust the service-caller lane is unreachable")
 	}
-	return nil
+	meshSources, err := auth.ParseTrustedMeshLoopbackSources(f.TrustedMeshLoopbackSources)
+	if err != nil {
+		return err
+	}
+	if len(meshSources) > 0 && len(trimmedSPIFFE) == 0 {
+		return auth.ErrMeshSourcesNeedSPIFFE
+	}
+	nets := make([]*net.IPNet, 0, len(trimmedCIDRs))
+	for _, c := range trimmedCIDRs {
+		_, network, _ := net.ParseCIDR(c) // validated above
+		nets = append(nets, network)
+	}
+	return auth.CheckMeshSourcesInTrustedNetworks(meshSources, nets)
 }
 
 // Comment renderers reserve a fixed amount of headroom under GitHub's comment
@@ -2176,6 +3286,51 @@ const maxAgentHintChars = 300
 // spec ends a comment on the bang form as well as the plain one.
 var htmlCommentTerminators = []string{"-->", "--!>"}
 
+// maxCLINameChars bounds cli_name, which every CLI command hint in a PR
+// comment repeats.
+const maxCLINameChars = 100
+
+// HintCLIName is the tool name CLI command hints in PR comments start with:
+// the configured cli_name, or the CLI's own default when none is set.
+func (c *ServerConfig) HintCLIName() string {
+	if c == nil || c.CLIName == "" {
+		return cliname.DefaultName
+	}
+	return c.CLIName
+}
+
+// validateCLIName rejects a cli_name that cannot render as the start of an
+// inline-code command hint: one that is blank, padded, spans lines, carries a
+// backtick that would close the code span, or carries a format character (a
+// bidi override or zero-width character) that would make the hint an operator
+// sees differ from the command they copy.
+func validateCLIName(name string) error {
+	if name == "" {
+		return nil
+	}
+	if count := utf8.RuneCountInString(name); count > maxCLINameChars {
+		return fmt.Errorf("cli_name must be at most %d characters (got %d)", maxCLINameChars, count)
+	}
+	if strings.TrimSpace(name) == "" {
+		return fmt.Errorf("cli_name must not be blank")
+	}
+	if strings.TrimSpace(name) != name {
+		return fmt.Errorf("cli_name contains leading or trailing whitespace")
+	}
+	if strings.Contains(name, "`") {
+		return fmt.Errorf("cli_name must not contain a backtick: it would close the inline code a command hint renders in")
+	}
+	for _, r := range name {
+		if unicode.IsControl(r) || unicode.In(r, unicode.Zl, unicode.Zp) {
+			return fmt.Errorf("cli_name must be a single line with no control characters")
+		}
+		if unicode.Is(unicode.Cf, r) {
+			return fmt.Errorf("cli_name must not contain format character %U: it would render differently from the command an operator copies", r)
+		}
+	}
+	return nil
+}
+
 func validateAgentHint(hint string) error {
 	if hint == "" {
 		return nil
@@ -2231,7 +3386,7 @@ func (c *ServerConfig) validateNoLocalRemoteRouteCollision() error {
 //   - If apps: is NOT set, repos must not declare github_app (it would be a
 //     silently ignored field, which we want to fail closed on).
 func (c *ServerConfig) validateGitHubAppsConfig() error {
-	hasGitHub := c.GitHub.AppID != "" || c.GitHub.PrivateKey != "" || c.GitHub.WebhookSecret != "" || c.GitHub.CheckName != "" || len(c.GitHub.TrustedCheckAppSlugs) > 0 || c.GitHub.PromotionCheckName != ""
+	hasGitHub := c.GitHub.AppID != "" || c.GitHub.PrivateKey != "" || c.GitHub.WebhookSecret != "" || c.GitHub.PreviousWebhookSecret != "" || c.GitHub.PreviousRepoWebhookSecret != "" || c.GitHub.CheckName != "" || len(c.GitHub.TrustedCheckAppSlugs) > 0 || c.GitHub.PromotionCheckName != "" || c.GitHub.QuotaReserve != 0
 	hasApps := c.Apps != nil
 
 	if hasGitHub && hasApps {
@@ -2243,6 +3398,12 @@ func (c *ServerConfig) validateGitHubAppsConfig() error {
 			return err
 		}
 		if err := c.GitHub.validatePromotionCheckName("github"); err != nil {
+			return err
+		}
+		if err := c.GitHub.validateQuotaReserve("github"); err != nil {
+			return err
+		}
+		if err := c.GitHub.validatePreviousWebhookSecrets("github"); err != nil {
 			return err
 		}
 	}
@@ -2264,10 +3425,16 @@ func (c *ServerConfig) validateGitHubAppsConfig() error {
 			if app.WebhookSecret == "" {
 				return fmt.Errorf("app %q missing webhook-secret", name)
 			}
+			if app.PreviousRepoWebhookSecret != "" {
+				return fmt.Errorf("app %q sets previous-repo-webhook-secret, but repository webhooks are not served when apps: is configured; remove it", name)
+			}
 			if err := validateUniqueNames(fmt.Sprintf("app %q trusted-check-app-slugs", name), app.TrustedCheckAppSlugs); err != nil {
 				return err
 			}
 			if err := app.validatePromotionCheckName(fmt.Sprintf("app %q", name)); err != nil {
+				return err
+			}
+			if err := app.validateQuotaReserve(fmt.Sprintf("app %q", name)); err != nil {
 				return err
 			}
 		}
@@ -2288,6 +3455,15 @@ func (c *ServerConfig) validateGitHubAppsConfig() error {
 		if repoConfig.GitHubApp != "" {
 			return fmt.Errorf("repository %q sets github_app %q but apps: is not configured", repo, repoConfig.GitHubApp)
 		}
+	}
+	return nil
+}
+
+// validateQuotaReserve rejects a negative quota-reserve, which could only be a
+// typo: a reserve below zero would hold nothing back.
+func (g GitHubConfig) validateQuotaReserve(context string) error {
+	if g.QuotaReserve < 0 {
+		return fmt.Errorf("%s quota-reserve must not be negative, got %d; set 0 to disable the reserve", context, g.QuotaReserve)
 	}
 	return nil
 }
@@ -2418,10 +3594,18 @@ func (c *ServerConfig) validateRequiredChecksNotAggregate() error {
 // Database returns the database configuration for the given name.
 // Returns nil if not found.
 func (c *ServerConfig) Database(name string) *DatabaseConfig {
-	if db, ok := c.Databases[name]; ok {
+	if db, ok := c.DatabaseConfigs()[name]; ok {
 		return &db
 	}
 	return nil
+}
+
+// DatabaseApp returns the registered application for a logical database.
+func (c *ServerConfig) DatabaseApp(database string) string {
+	if db, ok := c.DatabaseConfigs()[database]; ok {
+		return db.App
+	}
+	return ""
 }
 
 // DatabaseEnvironment returns the environment configuration for a database.
@@ -2438,15 +3622,24 @@ func (c *ServerConfig) DatabaseEnvironment(database, environment string) *Enviro
 }
 
 // CutoverPolicyFor returns the resolved cutover policy for a database+environment.
-// It defaults to CutoverPolicyRolling (today's serial behaviour) when the
-// environment is unconfigured or leaves cutover_policy unset, preserving the
-// conservative rolling rollout as the safe default.
+// An explicit cutover_policy always wins. Left unset, an environment whose
+// every member comes from a targets list (routesOnlyThroughTargetsLists)
+// defaults to CutoverPolicyParallel: those targets each hold their own schema,
+// so their copies run side by side while cutover stays one target at a time
+// in list order. Every other environment, and an unconfigured one, defaults to
+// CutoverPolicyRolling, the fully serial rollout.
 func (c *ServerConfig) CutoverPolicyFor(database, environment string) string {
 	env := c.DatabaseEnvironment(database, environment)
-	if env == nil || env.CutoverPolicy == "" {
+	if env == nil {
 		return storage.CutoverPolicyRolling
 	}
-	return env.CutoverPolicy
+	if env.CutoverPolicy != "" {
+		return env.CutoverPolicy
+	}
+	if env.routesOnlyThroughTargetsLists() {
+		return storage.CutoverPolicyParallel
+	}
+	return storage.CutoverPolicyRolling
 }
 
 // OnFailure returns the resolved rollout-continuation policy for a
@@ -2601,6 +3794,37 @@ func validateDeploymentOrder(deployments map[string]DeploymentTarget, order []st
 	return nil
 }
 
+// MemberPlanningFor reports how the rollout members of a database/environment
+// relate to each other, which decides whether a difference between them is
+// drift that blocks a review.
+//
+// An environment plans its members independently when it spells any of its
+// routing as a targets list — at the environment level or inside a deployments
+// map entry. Every other shape is mirrored, so an environment that predates the
+// targets spelling, or does not use it, keeps blocking on drift.
+//
+// The choice is per environment rather than per member: an environment whose
+// members are distinct targets has no pair of members that should be expected
+// to match, so extending independent planning to the whole environment does not
+// silence a comparison that would otherwise have been meaningful.
+func (c *ServerConfig) MemberPlanningFor(database, environment string) (MemberPlanning, error) {
+	if c == nil {
+		return PlanMirrored, fmt.Errorf("server config is nil")
+	}
+	dbConfig := c.Database(database)
+	if dbConfig == nil {
+		return PlanMirrored, &DatabaseNotConfiguredError{Database: database}
+	}
+	envConfig, ok := dbConfig.Environments[environment]
+	if !ok {
+		return PlanMirrored, &EnvironmentNotConfiguredError{Database: database, Environment: environment}
+	}
+	if envConfig.UsesTargetsList() {
+		return PlanIndependent, nil
+	}
+	return PlanMirrored, nil
+}
+
 // ResolveTargets implements routing.Resolver using this server's static
 // configuration.
 func (c *ServerConfig) ResolveTargets(_ context.Context, req routing.Request) ([]routing.ExecutionTarget, error) {
@@ -2648,29 +3872,45 @@ func (c *ServerConfig) ResolveDatabaseTargets(database, environment string) ([]r
 		out := make([]routing.ExecutionTarget, 0, len(deployments))
 		for _, deployment := range deployments {
 			dt := envConfig.Deployments[deployment]
-			if dt.Target == "" {
+			targets, err := resolveTargetList(fmt.Sprintf("database %q environment %q deployment %q", database, environment, deployment), dt.Target, dt.Targets)
+			if err != nil {
+				return nil, err
+			}
+			if len(targets) == 0 {
 				return nil, fmt.Errorf("database %q environment %q deployment %q missing target", database, environment, deployment)
 			}
-			out = append(out, routing.ExecutionTarget{
-				DatabaseType: dbConfig.Type,
-				Deployment:   deployment,
-				Target:       dt.Target,
-			})
+			for _, entry := range targets {
+				out = append(out, routing.ExecutionTarget{
+					DatabaseType: dbConfig.Type,
+					Deployment:   deployment,
+					Target:       entry.Target,
+					Namespaces:   slices.Clone(entry.Namespaces),
+				})
+			}
 		}
 		return out, nil
 	}
 
-	if envConfig.Target == "" {
+	targets, err := resolveTargetList(fmt.Sprintf("database %q environment %q", database, environment), envConfig.Target, envConfig.Targets)
+	if err != nil {
+		return nil, err
+	}
+	if len(targets) == 0 {
 		return nil, fmt.Errorf("database %q environment %q missing server-side target", database, environment)
 	}
 	if envConfig.Deployment == "" {
 		return nil, fmt.Errorf("database %q environment %q missing server-side deployment", database, environment)
 	}
-	return []routing.ExecutionTarget{{
-		DatabaseType: dbConfig.Type,
-		Deployment:   envConfig.Deployment,
-		Target:       envConfig.Target,
-	}}, nil
+	out := make([]routing.ExecutionTarget, 0, len(targets))
+	for _, entry := range targets {
+		out = append(out, routing.ExecutionTarget{
+			DatabaseType: dbConfig.Type,
+			Deployment:   envConfig.Deployment,
+			Target:       entry.Target,
+			Namespaces:   slices.Clone(entry.Namespaces),
+		})
+	}
+	return out, nil
 }
 
 // IsRepoAllowed returns whether the given repository is permitted to use SchemaBot.
@@ -2686,26 +3926,77 @@ func (c *ServerConfig) IsRepoAllowed(repo string) bool {
 
 // AreChecksEnabled returns whether SchemaBot should publish GitHub Check Runs
 // for the given repository. Repositories not present in the server-side repo
-// config use the default enabled behavior.
+// config use the default enabled behavior. A listen-only repository never
+// publishes Check Runs.
 func (c *ServerConfig) AreChecksEnabled(repo string) bool {
 	if c == nil || len(c.Repos) == 0 {
 		return true
 	}
 	repoConfig, ok := c.Repos[storage.CanonicalKey(repo)]
-	if !ok || repoConfig.EnableChecks == nil {
+	if !ok {
+		return true
+	}
+	if repoConfig.ListenOnly {
+		return false
+	}
+	if repoConfig.EnableChecks == nil {
 		return true
 	}
 	return *repoConfig.EnableChecks
 }
 
-// DeletesUnactionedPlanComments returns whether this server uses the
-// delete-based plan comment retirement policy. Unconfigured servers keep the
-// default minimize-based policy.
-func (c *ServerConfig) DeletesUnactionedPlanComments() bool {
+// validateListenOnlyRepo rejects settings that ask a listen-only repository
+// to write to GitHub. Check Runs are writes, and an aggregate leader or
+// participant exists to publish or nudge a check other deployments rely on,
+// so either combination would be a config that cannot do what it says.
+func validateListenOnlyRepo(repo string, repoConfig RepoConfig) error {
+	if !repoConfig.ListenOnly {
+		return nil
+	}
+	if repoConfig.EnableChecks != nil && *repoConfig.EnableChecks {
+		return fmt.Errorf("repos %q: listen_only cannot be combined with enable_checks: true, because a listen-only repository never publishes Check Runs", repo)
+	}
+	if repoConfig.Aggregate != nil {
+		return fmt.Errorf("repos %q: listen_only cannot be combined with aggregate, because a listen-only repository never publishes or nudges a check", repo)
+	}
+	return nil
+}
+
+// HasListenOnlyRepos reports whether any configured repository is
+// listen-only. A GitHub client installs its listen-only guard only when one
+// is, so a deployment without listen-only repositories sends every request
+// unchanged.
+func (c *ServerConfig) HasListenOnlyRepos() bool {
 	if c == nil {
 		return false
 	}
-	return c.DeleteUnactionedPlanComments
+	for _, repoConfig := range c.Repos {
+		if repoConfig.ListenOnly {
+			return true
+		}
+	}
+	return false
+}
+
+// IsRepoListenOnly returns whether SchemaBot reads from the repository without
+// ever writing to it. Only a repository configured with listen_only: true is.
+func (c *ServerConfig) IsRepoListenOnly(repo string) bool {
+	if c == nil {
+		return false
+	}
+	repoConfig, ok := c.Repos[storage.CanonicalKey(repo)]
+	return ok && repoConfig.ListenOnly
+}
+
+// DeletesUnactionedPlanComments returns whether this server uses the
+// delete-based plan comment retirement policy. It is the default: only an
+// explicit delete_unactioned_plan_comments: false keeps the minimize-based
+// policy.
+func (c *ServerConfig) DeletesUnactionedPlanComments() bool {
+	if c == nil || c.DeleteUnactionedPlanComments == nil {
+		return true
+	}
+	return *c.DeleteUnactionedPlanComments
 }
 
 // ResolvedGitHubApp identifies which configured GitHub App owns a repository.
@@ -2736,6 +4027,22 @@ func (c *ServerConfig) TrustedCheckAppSlugsForRepo(repo string) []string {
 // from a misconfigured managed repository.
 var ErrRepoNotConfigured = errors.New("repository is not declared in the repos config")
 
+// RepoGitHubAppNotConfiguredError reports a repository declared in the repos
+// config whose github_app is empty (App is "") or names no entry in the apps
+// config. It is the broken App mapping ErrRepoNotConfigured is told apart from,
+// and like it, the operator fixes it in config; a retry cannot.
+type RepoGitHubAppNotConfiguredError struct {
+	Repo string
+	App  string
+}
+
+func (e *RepoGitHubAppNotConfiguredError) Error() string {
+	if e.App == "" {
+		return fmt.Sprintf("repository %q is missing github_app", e.Repo)
+	}
+	return fmt.Sprintf("repository %q references unknown github_app %q", e.Repo, e.App)
+}
+
 // ResolveGitHubAppForRepo returns the GitHub App that owns webhooks and
 // outbound GitHub API calls for the given repository.
 //
@@ -2757,18 +4064,41 @@ func (c *ServerConfig) ResolveGitHubAppForRepo(repo string) (ResolvedGitHubApp, 
 			return ResolvedGitHubApp{}, fmt.Errorf("repository %q: %w", repo, ErrRepoNotConfigured)
 		}
 		if repoConfig.GitHubApp == "" {
-			return ResolvedGitHubApp{}, fmt.Errorf("repository %q is missing github_app", repo)
+			return ResolvedGitHubApp{}, &RepoGitHubAppNotConfiguredError{Repo: repo}
 		}
 		appCfg, ok := c.Apps[repoConfig.GitHubApp]
 		if !ok {
-			return ResolvedGitHubApp{}, fmt.Errorf("repository %q references unknown github_app %q", repo, repoConfig.GitHubApp)
+			return ResolvedGitHubApp{}, &RepoGitHubAppNotConfiguredError{Repo: repo, App: repoConfig.GitHubApp}
 		}
 		return ResolvedGitHubApp{Name: repoConfig.GitHubApp, Config: appCfg}, nil
 	}
-	if !c.GitHub.Configured() {
-		return ResolvedGitHubApp{}, fmt.Errorf("no GitHub App is configured")
+	if _, err := c.GitHub.ResolveCredentials(); err != nil {
+		return ResolvedGitHubApp{}, fmt.Errorf("default GitHub App: %w", err)
 	}
 	return ResolvedGitHubApp{Name: "default", Config: c.GitHub}, nil
+}
+
+// ReposServedByGitHubApp returns the configured repositories whose webhooks and
+// API calls go through the named App, sorted. restricted is false when the
+// config does not enumerate repositories at all (single-App, empty repos
+// config), meaning the App may serve any repository it is installed on. With
+// Apps configured, the list is the repos whose github_app names the App, so an
+// App no repository points at serves none.
+func (c *ServerConfig) ReposServedByGitHubApp(name string) (repos []string, restricted bool) {
+	if c == nil {
+		return nil, false
+	}
+	if len(c.Apps) == 0 && len(c.Repos) == 0 {
+		return nil, false
+	}
+	for repo, repoConfig := range c.Repos {
+		if len(c.Apps) > 0 && repoConfig.GitHubApp != name {
+			continue
+		}
+		repos = append(repos, repo)
+	}
+	slices.Sort(repos)
+	return repos, true
 }
 
 // ResolveGitHubAppsByID resolves every configured App's app-id and returns
@@ -2783,23 +4113,28 @@ func (c *ServerConfig) ResolveGitHubAppForRepo(repo string) (ResolvedGitHubApp, 
 //
 // Legacy single-App configs (ServerConfig.GitHub set, ServerConfig.Apps empty)
 // are also resolved so callers can use a single uniform path; the resulting
-// map will contain a single entry under name "default".
+// map will contain a single entry under name "default". The error for that
+// shape wraps the ResolveCredentials classification, so a caller can tell an
+// App that is not configured from one whose credentials are unavailable.
 func (c *ServerConfig) ResolveGitHubAppsByID() (map[int64]ResolvedGitHubApp, error) {
 	if c == nil {
 		return nil, fmt.Errorf("server config is nil")
 	}
-	apps := c.Apps
-	if len(apps) == 0 {
-		if !c.GitHub.Configured() {
-			return nil, fmt.Errorf("no GitHub App is configured")
+	if len(c.Apps) == 0 {
+		creds, err := c.GitHub.ResolveCredentials()
+		if err != nil {
+			return nil, fmt.Errorf("default GitHub App: %w", err)
 		}
-		apps = map[string]GitHubAppConfig{"default": c.GitHub}
+		return map[int64]ResolvedGitHubApp{creds.AppID: {Name: "default", Config: c.GitHub}}, nil
 	}
-	out := make(map[int64]ResolvedGitHubApp, len(apps))
-	for name, app := range apps {
-		id := app.ResolveAppID()
+	out := make(map[int64]ResolvedGitHubApp, len(c.Apps))
+	for name, app := range c.Apps {
+		id, err := app.ResolveAppID()
+		if err != nil {
+			return nil, fmt.Errorf("app %q: %w", name, err)
+		}
 		if id == 0 {
-			return nil, fmt.Errorf("app %q has empty or unparseable app-id", name)
+			return nil, fmt.Errorf("app %q has no app-id configured (empty or 0)", name)
 		}
 		if existing, ok := out[id]; ok {
 			return nil, fmt.Errorf("apps %q and %q resolve to the same app-id %d", existing.Name, name, id)
@@ -2865,7 +4200,7 @@ func (c *ServerConfig) KnownEnvironments() []string {
 	}
 	add(c.AllowedEnvironments...)
 	add(c.PromotionEnvironmentOrder()...)
-	for _, db := range c.Databases {
+	for _, db := range c.DatabaseConfigs() {
 		add(db.EnvironmentOrder...)
 		for env := range db.Environments {
 			add(env)
@@ -2894,7 +4229,7 @@ func (c *ServerConfig) IsEnvironmentKnown(env string) bool {
 	if slices.Contains(c.AllowedEnvironments, env) || slices.Contains(order, env) {
 		return true
 	}
-	for _, db := range c.Databases {
+	for _, db := range c.DatabaseConfigs() {
 		if _, ok := db.Environments[env]; ok {
 			return true
 		}
@@ -2912,6 +4247,17 @@ func (c *ServerConfig) PromotionEnvironmentOrder() []string {
 		return slices.Clone(defaultEnvironmentOrder)
 	}
 	return slices.Clone(c.EnvironmentOrder)
+}
+
+// ServesFirstPromotionEnvironment reports whether this instance serves the
+// first environment in the server-owned promotion order, and names that
+// environment. A deployment serving every environment serves the first one.
+// Where several deployments split one repository's environments between them,
+// exactly one serves the first, which makes it the one to answer an unscoped
+// command (no -e) that only one of them should answer.
+func (c *ServerConfig) ServesFirstPromotionEnvironment() (bool, string) {
+	first := c.PromotionEnvironmentOrder()[0]
+	return c.IsEnvironmentAllowed(first), first
 }
 
 // PromotionOrderForDatabase returns the environment promotion order used by PR
@@ -3036,6 +4382,12 @@ func (c *ServerConfig) GitHubCheckNameBaseForRepo(repo string) string {
 	return c.GitHub.CheckRunNameBase()
 }
 
+// SkipsUnrequiredBranches reports whether SchemaBot skips PRs whose final
+// target neither is the default branch nor requires a SchemaBot check.
+func (c *ServerConfig) SkipsUnrequiredBranches() bool {
+	return c != nil && c.SkipUnrequiredBranches
+}
+
 // PromotionCheckNameBaseForRepo returns the aggregate Check Run base name the
 // promotion gate queries when a prior environment of repo is owned by another
 // deployment: the owning App's promotion-check-name when configured, otherwise
@@ -3065,8 +4417,84 @@ func (c *ServerConfig) PromotionCheckNameBaseForRepo(repo string) string {
 // STORAGE_DSN environment variable, then to MYSQL_DSN, which is honored for
 // every storage dialect as the legacy fallback name.
 func (c *ServerConfig) StorageDSN() (string, error) {
+	dsn, err := c.resolveStorageDSN()
+	if err != nil || c.Storage.Database == "" {
+		return dsn, err
+	}
+	return storageDatabaseDSN(c.Storage.Dialect, dsn, c.Storage.Database)
+}
+
+// StorageSchemaDSN returns the DSN that converges the storage schema:
+// storage.schema_dsn when configured, otherwise StorageDSN.
+//
+// It resolves the storage DSN once and answers for that resolution. A caller
+// that already holds the DSN its pool opens uses StorageSchemaDSNFor instead,
+// so the pool and the schema it converges come from one resolution.
+func (c *ServerConfig) StorageSchemaDSN() (string, error) {
+	poolDSN, err := c.StorageDSN()
+	if err != nil {
+		return "", err
+	}
+	return c.StorageSchemaDSNFor(poolDSN)
+}
+
+// StorageSchemaDSNFor returns the DSN that converges the storage schema for a
+// pool that opens poolDSN: poolDSN itself when storage.schema_dsn is not
+// configured, otherwise the configured schema DSN.
+//
+// A configured schema DSN must name the same server and database as poolDSN,
+// and every caller (startup, the storage schema API, and the storage CLI) gets
+// that check here: otherwise the schema user would converge a database the
+// pool never serves, under this config's destructive policy. The storage DSN
+// is not resolved again, because a reference rewritten since the caller
+// resolved it would name a database the caller's pool does not open.
+func (c *ServerConfig) StorageSchemaDSNFor(poolDSN string) (string, error) {
+	if c.Storage.SchemaDSN == "" {
+		return poolDSN, nil
+	}
+	schemaDSN, err := secrets.Resolve(c.Storage.SchemaDSN, "")
+	if err != nil {
+		return "", fmt.Errorf("resolve storage schema_dsn: %w", err)
+	}
+	if c.Storage.Database != "" {
+		if schemaDSN, err = storageDatabaseDSN(c.Storage.Dialect, schemaDSN, c.Storage.Database); err != nil {
+			return "", fmt.Errorf("storage schema_dsn: %w", err)
+		}
+	}
+	schemaTarget, err := mysqlStorageTarget(schemaDSN)
+	if err != nil {
+		return "", fmt.Errorf("storage schema_dsn: %w", err)
+	}
+	poolTarget, err := mysqlStorageTarget(poolDSN)
+	if err != nil {
+		return "", fmt.Errorf("storage dsn: %w", err)
+	}
+	if schemaTarget != poolTarget {
+		return "", fmt.Errorf("storage.schema_dsn names %s but storage.dsn names %s; both must name the same storage database", schemaTarget, poolTarget)
+	}
+	return schemaDSN, nil
+}
+
+// mysqlStorageTarget names the server and database a MySQL DSN connects to,
+// without its credentials. Hostnames compare case-insensitively; database
+// names do not, because MySQL database names can be case sensitive.
+//
+// pkg/serve has the same rule in storageTargetFor, which it uses to check a
+// re-resolved DSN against the database the server booted on. The two must
+// agree on which DSNs name one database, so change them together.
+// TestSchemaDSNCheckAgreesWithBootTargetCheck in pkg/serve fails when they
+// disagree.
+func mysqlStorageTarget(dsn string) (string, error) {
+	cfg, err := gomysql.ParseDSN(dsn)
+	if err != nil {
+		return "", fmt.Errorf("invalid MySQL storage connection")
+	}
+	return strings.ToLower(cfg.Addr) + "/" + cfg.DBName, nil
+}
+
+func (c *ServerConfig) resolveStorageDSN() (string, error) {
 	if c.Storage.DSNFrom != nil {
-		return c.Storage.DSNFrom.Resolve()
+		return c.Storage.DSNFrom.Resolve(storage.DatabaseTypeMySQL)
 	}
 	if c.Storage.DSN == "" {
 		if dsn := os.Getenv("STORAGE_DSN"); dsn != "" {
@@ -3081,7 +4509,7 @@ func (c StorageConfig) validateLocalDSNConfig(context string) error {
 		return fmt.Errorf("%s cannot configure both dsn and dsn_from", context)
 	}
 	if c.DSNFrom != nil {
-		if err := c.DSNFrom.Validate(context); err != nil {
+		if err := c.DSNFrom.Validate(context, storage.DatabaseTypeMySQL); err != nil {
 			return err
 		}
 	}
@@ -3094,6 +4522,20 @@ func (c StorageConfig) validateLocalDSNConfig(context string) error {
 	// the first connection attempt.
 	if dialect != schema.DialectMySQL && c.DSNFrom != nil {
 		return fmt.Errorf("%s dsn_from builds a MySQL DSN and is not supported with dialect %q; use dsn", context, dialect)
+	}
+	// On PostgreSQL the same host and database can still resolve to another
+	// schema (search_path, role defaults), and the pool's session affinity is
+	// only proven for the bootstrap connection, so a separate schema user is
+	// MySQL-only until both are checked.
+	if dialect != schema.DialectMySQL && c.SchemaDSN != "" {
+		return fmt.Errorf("%s schema_dsn is only supported with dialect %q, not %q", context, schema.DialectMySQL, dialect)
+	}
+	// dsn_from reads the server and database from a secret, and schema_dsn
+	// spells them out by hand. A secret rewritten with another host would
+	// leave the two naming different databases and stop every instance at
+	// startup, so the combination is refused at config load.
+	if c.SchemaDSN != "" && c.DSNFrom != nil {
+		return fmt.Errorf("%s cannot configure schema_dsn with dsn_from; set dsn instead of dsn_from to use schema_dsn", context)
 	}
 	return c.Pool.Validate(context)
 }
@@ -3118,19 +4560,24 @@ func (c EnvironmentConfig) HasLocalDSN() bool {
 	return c.DSN != "" || c.DSNFrom != nil
 }
 
-func (c EnvironmentConfig) validateLocalDSNConfig(context string) error {
+func (c EnvironmentConfig) validateLocalDSNConfig(context, databaseType string) error {
 	if c.DSN != "" && c.DSNFrom != nil {
 		return fmt.Errorf("%s cannot configure both dsn and dsn_from", context)
 	}
 	if c.DSNFrom != nil {
-		return c.DSNFrom.Validate(context)
+		return c.DSNFrom.Validate(context, databaseType)
 	}
 	return nil
 }
 
-func (c EnvironmentConfig) ResolveDSN() (string, error) {
+// ResolveDSN returns the environment's local connection string for a database
+// of the given type, which selects the DSN format dsn_from assembles.
+func (c EnvironmentConfig) ResolveDSN(databaseType string) (string, error) {
+	if c.resolvedLocalDSN != "" {
+		return c.resolvedLocalDSN, nil
+	}
 	if c.DSNFrom != nil {
-		return c.DSNFrom.Resolve()
+		return c.DSNFrom.Resolve(databaseType)
 	}
 	return secrets.Resolve(c.DSN, "")
 }
@@ -3155,38 +4602,152 @@ func (c EnvironmentConfig) validateRevertWindowDuration(context string) error {
 }
 
 // validateDirectExecution ensures a configured direct execution policy is
-// well-formed. Enabling direct execution requires a positive max_table_rows
-// bound so the size gate can never be accidentally unbounded, and the policy
+// well-formed. Enabling direct execution requires exactly one of
+// max_table_rows and max_table_bytes, so the size gate can never be
+// accidentally unbounded, and the policy
 // is rejected on non-MySQL databases where it has no effect — a config that
 // looks like it grants direct execution must never be silently ignored.
 func (c EnvironmentConfig) validateDirectExecution(context, databaseType string) error {
 	if c.DirectExecution == nil {
 		return nil
 	}
-	if databaseType != storage.DatabaseTypeMySQL {
+	if !directExecutionSupported(databaseType) {
 		return fmt.Errorf("%s sets direct_execution, which is only supported for %s databases (type is %q)", context, storage.DatabaseTypeMySQL, databaseType)
 	}
-	if c.DirectExecution.Enabled && c.DirectExecution.MaxTableRows <= 0 {
-		return fmt.Errorf("%s enables direct_execution but max_table_rows is %d (a positive bound is required)", context, c.DirectExecution.MaxTableRows)
-	}
-	// Validated even when the block is disabled: a malformed value must fail
-	// at startup, never be silently carried until the policy is enabled.
-	if _, err := c.DirectExecution.lockAcquisitionTimeoutSeconds(); err != nil {
-		return fmt.Errorf("%s direct_execution: %w", context, err)
-	}
-	return nil
+	return c.DirectExecution.Validate(context)
 }
 
-func (c *DSNFromConfig) Validate(context string) error {
+// directExecutionSupported reports whether an engine for this database type
+// routes the statements it refuses under the direct execution policy. A type
+// is listed here only once its engine reads the policy and applies both of its
+// bounds; anything else would turn a config that looks like a grant into a
+// silent no-op, which is what the gate exists to prevent.
+//
+// The MySQL engine is the one that does. Vitess is excluded by design: raw DDL
+// against vtgate bypasses Vitess online DDL, which is the reason that engine
+// exists. PostgreSQL is excluded because its engine has no refusal detector,
+// size estimator, or lock-bounded executor for the policy to drive. Strata is
+// excluded for the same reason: it plans through its own sharded planner
+// rather than through a refusal-detecting one, and the per-shard delegate it
+// drives receives a target DSN rather than the caller's policy.
+func directExecutionSupported(databaseType string) bool {
+	switch databaseType {
+	case storage.DatabaseTypeMySQL:
+		return true
+	case storage.DatabaseTypeVitess, storage.DatabaseTypePostgres, storage.DatabaseTypeStrata:
+		return false
+	default:
+		// Reached through a target resolver rather than through `databases:`,
+		// whose type allowlist admits only the cases above. A resolver names
+		// the engine behind each target it returns, an embedder registers
+		// that engine, and nothing pins the policy contract on either. Take
+		// the conservative disposition — a statement the engine refuses stays
+		// blocked — rather than granting native DDL to an engine that may
+		// never read the bound.
+		return false
+	}
+}
+
+// validateServerDirectExecutionReachesAnEngine rejects a server-wide policy no
+// engine on this server can honor. The policy is engine-agnostic by design and
+// is expected to be partly inert on a mixed fleet — that is what lets one
+// statement of it cover every database. Reaching nothing at all is different:
+// it is a policy an operator believes is in force and that will never route a
+// statement, which is the same failure a per-database block on the wrong
+// engine is rejected for.
+//
+// A target resolver is the exemption. Its targets are resolved per request and
+// their engines are not knowable from config, so a server holding one can
+// state a policy for databases it has never seen.
+func (c *ServerConfig) validateServerDirectExecutionReachesAnEngine() error {
+	if c.DirectExecution == nil || !c.DirectExecution.Enabled {
+		return nil
+	}
+	if c.TargetResolver.Enabled() {
+		return nil
+	}
+	for _, db := range c.DatabaseConfigs() {
+		if directExecutionSupported(db.Type) {
+			return nil
+		}
+	}
+	return fmt.Errorf("server config sets direct_execution, which no registered database can honor: it is only supported for %s databases", storage.DatabaseTypeMySQL)
+}
+
+// defaultDirectExecutionMaxTableBytes is the size bound of the server-wide
+// direct execution policy a server config that states none runs under.
+const defaultDirectExecutionMaxTableBytes = "100MiB"
+
+// defaultDirectExecution returns the server-wide direct execution policy a
+// server config that states none runs under: enabled, bounded by the table's
+// data and index footprint. A fresh value each call, so no caller can change
+// the default another resolves.
+func defaultDirectExecution() *DirectExecutionConfig {
+	return &DirectExecutionConfig{Enabled: true, MaxTableBytes: defaultDirectExecutionMaxTableBytes}
+}
+
+// ResolveDirectExecution returns the direct execution policy in force for one
+// database environment: the environment's own block when it states one,
+// otherwise the server-wide policy, which is the default policy when the
+// server config states none. The override replaces the server policy whole,
+// so an environment that states the policy disabled opts out of a global grant
+// instead of inheriting its bound.
+//
+// The server-wide policy reaches only the engines that can honor it. An
+// explicit per-database block is rejected at startup on every other database
+// type, so this filter can only ever drop the global default, never a
+// deliberate per-database grant — which is the silent-ignore that validation
+// exists to prevent.
+//
+// envConfig is nil for a database this server holds no registration for,
+// which is the ordinary shape on a data plane: it resolves an opaque target
+// per request and has only the server-wide policy to go on.
+func (c *ServerConfig) ResolveDirectExecution(envConfig *EnvironmentConfig, databaseType string) *DirectExecutionConfig {
+	if envConfig != nil && envConfig.DirectExecution != nil {
+		return envConfig.DirectExecution
+	}
+	if !directExecutionSupported(databaseType) {
+		return nil
+	}
+	if c.DirectExecution == nil {
+		return defaultDirectExecution()
+	}
+	return c.DirectExecution
+}
+
+// DirectExecutionMetadata resolves the policy in force for one database
+// environment into engine metadata entries. It is the single entry point for
+// every client assembly path, so no path can read the per-database block
+// without also honoring the server-wide policy behind it.
+func (c *ServerConfig) DirectExecutionMetadata(envConfig *EnvironmentConfig, databaseType string) (map[string]string, error) {
+	return c.ResolveDirectExecution(envConfig, databaseType).EngineMetadata()
+}
+
+// DirectExecutionPolicy resolves the policy in force for one database
+// environment into the form forwarded to a server that runs the statement
+// elsewhere. A remote data plane resolves its targets from an opaque
+// identifier and holds no registration for the database, so without the
+// forwarded policy it has only its own server-wide configuration to judge a
+// refused statement by.
+func (c *ServerConfig) DirectExecutionPolicy(envConfig *EnvironmentConfig, databaseType string) (*storage.DirectExecutionPolicy, error) {
+	return c.ResolveDirectExecution(envConfig, databaseType).Policy()
+}
+
+// DirectExecutionPolicyFor resolves the policy for a database and environment
+// by name. A database this server does not register — every target it reaches
+// through its target resolver — has no environment block to override with, so
+// it carries the server-wide policy.
+func (c *ServerConfig) DirectExecutionPolicyFor(database, environment, databaseType string) (*storage.DirectExecutionPolicy, error) {
+	return c.DirectExecutionPolicy(c.DatabaseEnvironment(database, environment), databaseType)
+}
+
+// Validate checks a dsn_from block for a database of the given type. The type
+// selects the DSN format: MySQL-family types assemble a Go MySQL driver DSN, a
+// PostgreSQL database assembles a libpq URL, and any other type fails closed
+// because no assembler builds its DSN.
+func (c *DSNFromConfig) Validate(context, databaseType string) error {
 	if c.ConfigRef == "" {
 		return fmt.Errorf("%s dsn_from missing config_ref", context)
-	}
-	paths := c.configPaths()
-	if paths.Host == "" {
-		return fmt.Errorf("%s dsn_from missing config_paths.host", context)
-	}
-	if paths.Database == "" {
-		return fmt.Errorf("%s dsn_from missing config_paths.database", context)
 	}
 	if c.Username == "" {
 		return fmt.Errorf("%s dsn_from missing username", context)
@@ -3194,11 +4755,28 @@ func (c *DSNFromConfig) Validate(context string) error {
 	if c.PasswordRef == "" {
 		return fmt.Errorf("%s dsn_from missing password_ref", context)
 	}
+	switch schema.DialectForDatabaseType(databaseType) {
+	case schema.DialectMySQL:
+		if c.ConfigPaths.DBName != "" {
+			return fmt.Errorf("%s dsn_from config_paths.dbname is only supported for postgres databases; use config_paths.database", context)
+		}
+	case schema.DialectPostgres:
+		if c.ConfigPaths.Database != "" {
+			return fmt.Errorf("%s dsn_from config_paths.database is not supported for postgres databases; use config_paths.dbname", context)
+		}
+		if err := inventory.ValidatePostgresDSNParams(c.Params); err != nil {
+			return fmt.Errorf("%s dsn_from: %w", context, err)
+		}
+	default:
+		return fmt.Errorf("%s dsn_from is not supported with database type %q; use dsn", context, databaseType)
+	}
 	return nil
 }
 
-func (c *DSNFromConfig) Resolve() (string, error) {
-	if err := c.Validate("database connection"); err != nil {
+// Resolve assembles the DSN for a database of the given type from the
+// referenced config document and password, both read fresh.
+func (c *DSNFromConfig) Resolve(databaseType string) (string, error) {
+	if err := c.Validate("database connection", databaseType); err != nil {
 		return "", err
 	}
 
@@ -3212,21 +4790,26 @@ func (c *DSNFromConfig) Resolve() (string, error) {
 		return "", fmt.Errorf("parse database config: %w", err)
 	}
 
-	paths := c.configPaths()
+	paths := c.configPaths(databaseType)
 	host, err := stringAtPath(config, paths.Host)
 	if err != nil {
 		return "", fmt.Errorf("read database config host: %w", err)
 	}
-	database, err := stringAtPath(config, paths.Database)
+	isPostgres := schema.DialectForDatabaseType(databaseType) == schema.DialectPostgres
+	databaseField, databasePath := "database", paths.Database
+	if isPostgres {
+		databaseField, databasePath = "dbname", paths.DBName
+	}
+	database, err := stringAtPath(config, databasePath)
 	if err != nil {
-		return "", fmt.Errorf("read database config database: %w", err)
+		return "", fmt.Errorf("read database config %s: %w", databaseField, err)
 	}
 	port, err := optionalIntAtPath(config, paths.Port)
 	if err != nil {
 		return "", fmt.Errorf("read database config port: %w", err)
 	}
 	endpoint := externalDatabaseEndpoint{Host: host, Port: port, Database: database}
-	if err := endpoint.validate(); err != nil {
+	if err := endpoint.validate(databaseField); err != nil {
 		return "", err
 	}
 
@@ -3235,9 +4818,13 @@ func (c *DSNFromConfig) Resolve() (string, error) {
 		return "", fmt.Errorf("resolve database password reference: %w", err)
 	}
 
+	if isPostgres {
+		return c.assemblePostgres(endpoint, password)
+	}
+
 	mysqlConfig := gomysql.NewConfig()
 	mysqlConfig.Net = "tcp"
-	mysqlConfig.Addr = endpoint.address()
+	mysqlConfig.Addr = endpoint.address("3306")
 	mysqlConfig.User = c.Username
 	mysqlConfig.Passwd = password
 	mysqlConfig.DBName = endpoint.Database
@@ -3246,13 +4833,47 @@ func (c *DSNFromConfig) Resolve() (string, error) {
 	return mysqlConfig.FormatDSN(), nil
 }
 
-func (c *DSNFromConfig) configPaths() DSNFromConfigPaths {
+// assemblePostgres builds the libpq URL through the same assembler a
+// target_resolver target's dsn_from uses, so both blocks escape, require a
+// database name, and pin sslmode=verify-full identically. No CA reference is
+// configured, so the assembler resolves one only for an RDS host, to the
+// embedded RDS bundle; any other host fails here rather than falling back to
+// ambient trust. The returned metadata is safe to drop because the connection
+// layer makes the same choice for a verify-full RDS URL without sslrootcert:
+// it verifies against the embedded bundle unless the process's libpq
+// environment (PGSSLROOTCERT) names other roots, exactly as it does for a
+// target_resolver target.
+func (c *DSNFromConfig) assemblePostgres(endpoint externalDatabaseEndpoint, password string) (string, error) {
+	address := endpoint.address("5432")
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return "", fmt.Errorf("parse postgres address %q: %w", address, err)
+	}
+	if !dbconn.IsRDSHost(strings.ToLower(host)) {
+		return "", fmt.Errorf("host %q is not an RDS endpoint: dsn_from on a postgres database verifies only RDS hosts, so set dsn for this host instead", host)
+	}
+	assembler := inventory.PostgresConnectionAssembler{Params: c.Params}
+	attrs := map[string]string{inventory.PostgresDBNameAttribute: endpoint.Database}
+	dsn, _, err := assembler.Assemble(address, attrs, &inventory.Credentials{Username: c.Username, Password: password})
+	if err != nil {
+		return "", fmt.Errorf("assemble postgres DSN: %w", err)
+	}
+	return dsn, nil
+}
+
+func (c *DSNFromConfig) configPaths(databaseType string) DSNFromConfigPaths {
 	paths := c.ConfigPaths
 	if paths.Host == "" {
 		paths.Host = "host"
 	}
 	if paths.Port == "" {
 		paths.Port = "port"
+	}
+	if schema.DialectForDatabaseType(databaseType) == schema.DialectPostgres {
+		if paths.DBName == "" {
+			paths.DBName = inventory.PostgresDBNameAttribute
+		}
+		return paths
 	}
 	if paths.Database == "" {
 		paths.Database = "database"
@@ -3328,22 +4949,25 @@ func valueAtPath(document any, path string) (any, error) {
 	return current, nil
 }
 
-func (e externalDatabaseEndpoint) validate() error {
+// validate reports a missing host or database name. databaseField is the
+// key the database name was read from (database or dbname), so the error
+// names the key the operator has to set.
+func (e externalDatabaseEndpoint) validate(databaseField string) error {
 	if e.Host == "" {
 		return fmt.Errorf("database config missing host")
 	}
 	if e.Database == "" {
-		return fmt.Errorf("database config missing database")
+		return fmt.Errorf("database config missing %s", databaseField)
 	}
 	return nil
 }
 
-func (e externalDatabaseEndpoint) address() string {
+func (e externalDatabaseEndpoint) address(defaultPort string) string {
 	if _, _, err := net.SplitHostPort(e.Host); err == nil {
 		return e.Host
 	}
 	if e.Port == 0 {
-		return net.JoinHostPort(e.Host, "3306")
+		return net.JoinHostPort(e.Host, defaultPort)
 	}
 	return net.JoinHostPort(e.Host, strconv.Itoa(e.Port))
 }

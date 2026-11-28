@@ -2,10 +2,13 @@ package webhook
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"sync/atomic"
 	"testing"
 
+	gh "github.com/google/go-github/v86/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	grpccodes "google.golang.org/grpc/codes"
@@ -33,12 +36,29 @@ type rollbackTestStorage struct {
 	plans   storage.PlanStore
 	tasks   storage.TaskStore
 	locks   storage.LockStore
+	// operations are the source apply's operation rows.
+	operations []*storage.ApplyOperation
 }
 
 func (s *rollbackTestStorage) Applies() storage.ApplyStore { return s.applies }
 func (s *rollbackTestStorage) Plans() storage.PlanStore    { return s.plans }
 func (s *rollbackTestStorage) Tasks() storage.TaskStore    { return s.tasks }
 func (s *rollbackTestStorage) Locks() storage.LockStore    { return s.locks }
+
+// ApplyOperations serves the source apply's operation rows; with none set, it
+// is an apply that rolls back on the one target its plan was made against.
+func (s *rollbackTestStorage) ApplyOperations() storage.ApplyOperationStore {
+	return rollbackTestOperationStore{operations: s.operations}
+}
+
+type rollbackTestOperationStore struct {
+	storage.ApplyOperationStore
+	operations []*storage.ApplyOperation
+}
+
+func (s rollbackTestOperationStore) ListByApply(context.Context, int64) ([]*storage.ApplyOperation, error) {
+	return s.operations, nil
+}
 
 type rollbackTestApplyStore struct {
 	storage.ApplyStore
@@ -50,6 +70,18 @@ func (s *rollbackTestApplyStore) GetByApplyIdentifier(_ context.Context, _ strin
 	return s.apply, s.err
 }
 
+// GetByDatabase serves the lock-conflict comment's running-apply lookup with
+// the one apply this store holds.
+func (s *rollbackTestApplyStore) GetByDatabase(_ context.Context, _, _, _ string) ([]*storage.Apply, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
+	if s.apply == nil {
+		return nil, nil
+	}
+	return []*storage.Apply{s.apply}, nil
+}
+
 type rollbackTestPlanStore struct {
 	storage.PlanStore
 	plan *storage.Plan
@@ -58,6 +90,12 @@ type rollbackTestPlanStore struct {
 
 func (s *rollbackTestPlanStore) GetByID(_ context.Context, _ int64) (*storage.Plan, error) {
 	return s.plan, s.err
+}
+
+// List answers the lookup of the source plan's review round. The source apply
+// ran one plan on its one target, so its round stored no member plans.
+func (s *rollbackTestPlanStore) List(context.Context, storage.ListPlansOptions) ([]*storage.Plan, error) {
+	return nil, nil
 }
 
 type rollbackTestTaskStore struct {
@@ -151,6 +189,10 @@ type rollbackTestLockStore struct {
 
 	acquireCalls int
 	releaseCalls int
+	// released is set by Release and read from the fake GitHub server's
+	// goroutine, which checks whether the lock was released before a GitHub
+	// read.
+	released atomic.Bool
 	// releaseCtxErr snapshots the release context's cancellation state at
 	// call time, proving the release ran detached from an already-cancelled
 	// command context.
@@ -168,6 +210,7 @@ func (s *rollbackTestLockStore) Acquire(_ context.Context, _ *storage.Lock) erro
 
 func (s *rollbackTestLockStore) Release(ctx context.Context, _, _, _ string) error {
 	s.releaseCalls++
+	s.released.Store(true)
 	s.releaseCtxErr = ctx.Err()
 	return s.releaseErr
 }
@@ -192,7 +235,8 @@ func completedSourceApply() *storage.Apply {
 // the artifact a rollback plan is generated from.
 func capturedSourcePlan() *storage.Plan {
 	return &storage.Plan{
-		ID: 10,
+		ID:             10,
+		PlanIdentifier: "plan-source",
 		Namespaces: map[string]*storage.NamespacePlanData{
 			"default": {OriginalFilesCaptured: true},
 		},
@@ -230,11 +274,12 @@ func rollbackCommand() CommandResult {
 // for the remote engine's answer during rollback plan generation.
 type rollbackPlanTernClient struct {
 	tern.Client
-	planErr error
+	planErr  error
+	planResp *ternv1.PlanResponse
 }
 
 func (c *rollbackPlanTernClient) Plan(context.Context, *ternv1.PlanRequest) (*ternv1.PlanResponse, error) {
-	return nil, c.planErr
+	return c.planResp, c.planErr
 }
 
 func (c *rollbackPlanTernClient) IsRemote() bool { return true }
@@ -313,7 +358,8 @@ func TestRollbackCommandCoreTransientFailuresAreRetryable(t *testing.T) {
 		require.Error(t, err)
 		assert.True(t, retry, "a transient apply lookup failure must stay retryable for a durable driver")
 		body := requireComment(t, comments, "apply lookup failure comment")
-		assert.Contains(t, body, "Failed to look up apply")
+		assert.Contains(t, body, "SchemaBot could not look up the apply to roll back, so the rollback did not start. "+rollbackRetryAdvice)
+		assert.NotContains(t, body, "storage read failed")
 	})
 
 	// The source-apply guardrails read the plan from storage; a failed read is
@@ -333,7 +379,9 @@ func TestRollbackCommandCoreTransientFailuresAreRetryable(t *testing.T) {
 		require.Error(t, err)
 		assert.True(t, retry, "an internal source validation failure must stay retryable, not become the command's answer")
 		body := requireComment(t, comments, "source validation failure comment")
-		assert.Contains(t, body, "load source plan")
+		assert.Contains(t, body, "SchemaBot could not check that the apply can be rolled back, so the rollback did not start.")
+		assert.NotContains(t, body, "load source plan")
+		assert.NotContains(t, body, "storage read failed")
 	})
 
 	t.Run("rollback plan source read failure is retryable", func(t *testing.T) {
@@ -354,7 +402,9 @@ func TestRollbackCommandCoreTransientFailuresAreRetryable(t *testing.T) {
 		assert.True(t, retry, "a failed plan storage read must stay retryable")
 		assert.Equal(t, 1, lockStore.releaseCalls)
 		body := requireComment(t, comments, "rollback plan read failure comment")
-		assert.Contains(t, body, "get rollback source plan")
+		assert.Contains(t, body, "SchemaBot could not create the rollback plan for `orders` in `staging`, so the rollback did not start. "+rollbackRetryAdvice)
+		assert.NotContains(t, body, "get rollback source plan")
+		assert.NotContains(t, body, "storage read failed")
 	})
 
 	// The source apply is revalidated after lock acquisition; an internal
@@ -378,7 +428,9 @@ func TestRollbackCommandCoreTransientFailuresAreRetryable(t *testing.T) {
 		assert.True(t, retry, "an internal revalidation failure must stay retryable, not become the command's answer")
 		assert.Equal(t, 1, lockStore.releaseCalls, "the command-acquired lock must be released so a re-drive can start over")
 		body := requireComment(t, comments, "revalidation failure comment")
-		assert.Contains(t, body, "load source plan")
+		assert.Contains(t, body, "SchemaBot could not check that the apply can be rolled back, so the rollback did not start. "+rollbackRetryAdvice)
+		assert.NotContains(t, body, "load source plan")
+		assert.NotContains(t, body, "storage read failed")
 	})
 
 	// The lock release after a post-lock failure must run even when the
@@ -442,7 +494,8 @@ func TestRollbackCommandCoreTransientFailuresAreRetryable(t *testing.T) {
 		assert.True(t, retry, "an unknown lock state must be retried, not treated as the command's answer")
 		assert.Zero(t, lockStore.acquireCalls, "no lock may be acquired while lock state is unknown")
 		body := requireComment(t, comments, "lock read failure comment")
-		assert.Contains(t, body, "Failed to check lock status")
+		assert.Contains(t, body, "SchemaBot could not check the lock for `orders`, so the rollback did not start. "+rollbackRetryAdvice)
+		assert.NotContains(t, body, "storage read failed")
 	})
 
 	t.Run("lock acquire failure is retryable", func(t *testing.T) {
@@ -457,7 +510,8 @@ func TestRollbackCommandCoreTransientFailuresAreRetryable(t *testing.T) {
 		require.Error(t, err)
 		assert.True(t, retry, "a failed lock acquisition must stay retryable so a re-drive can acquire it")
 		body := requireComment(t, comments, "lock acquire failure comment")
-		assert.Contains(t, body, "Failed to acquire lock")
+		assert.Contains(t, body, "SchemaBot could not take the lock for `orders`, so the rollback did not start. "+rollbackRetryAdvice)
+		assert.NotContains(t, body, "storage write failed")
 	})
 
 	// A gate that could not evaluate its inputs fails closed for this delivery
@@ -466,7 +520,7 @@ func TestRollbackCommandCoreTransientFailuresAreRetryable(t *testing.T) {
 	t.Run("authorization evaluation failure is retryable", func(t *testing.T) {
 		client, mux := setupGitHubServer(t)
 		comments := recordComments(t, mux)
-		mux.HandleFunc("GET /orgs/octocat/teams/schema-admins/members", teamMembersHandler(t, http.StatusForbidden))
+		handleTeamMembers(t, mux, "octocat", "schema-admins", http.StatusForbidden)
 		lockStore := &rollbackTestLockStore{}
 		st := validRollbackStorage(lockStore)
 		cfg := actorAuthTestConfig(true, func(cfg *api.ServerConfig) {
@@ -501,7 +555,10 @@ func TestRollbackCommandCoreTransientFailuresAreRetryable(t *testing.T) {
 		assert.True(t, retry, "remote unavailability during plan generation must stay retryable")
 		assert.Equal(t, 1, lockStore.releaseCalls, "the command-acquired lock must be released so a re-drive can start over")
 		body := requireComment(t, comments, "plan unavailability comment")
-		assert.Contains(t, body, "connection refused")
+		assert.Contains(t, body, "SchemaBot could not reach the remote deployment `tenant-a` for target `orders-staging`, so the rollback did not start. "+
+			"Run the command again once that deployment is healthy; if it fails again, the SchemaBot server logs have the cause.")
+		assert.NotContains(t, body, "connection refused")
+		assert.NotContains(t, body, "Raw error")
 	})
 }
 
@@ -788,8 +845,83 @@ func TestRollbackCommandCoreTerminalDispositions(t *testing.T) {
 		assert.False(t, retry, "a deterministic engine rejection is the command's answer; re-driving would re-send the same doomed RPC")
 		assert.Equal(t, 1, lockStore.releaseCalls, "the command-acquired lock must be released after the failed plan")
 		body := requireComment(t, comments, "engine rejection comment")
-		assert.Contains(t, body, "rollback DDL rejected by engine")
+		assert.Contains(t, body, "SchemaBot could not create the rollback plan for `orders` in `staging`, so the rollback did not start. "+
+			"Running the command again fails the same way until the cause is fixed; the SchemaBot server logs have the cause.")
+		assert.NotContains(t, body, "Run the command again")
+		assert.NotContains(t, body, "rollback DDL rejected by engine")
 	})
+
+	// The apply ran across multiple targets, and rollback is not currently supported
+	// for multiple targets. The refusal is the
+	// command's answer, and in a PR it names the remedy the PR already holds:
+	// revert its schema files and apply again.
+	// The remedy is an apply of schema files without the change, and where
+	// those files can be applied from depends on the PR, so the comment reads
+	// its state: an open PR reverts the change itself, a merged one needs a
+	// reverting PR, a closed one a PR that plans the default branch's schema
+	// files. A state that cannot be read gets each state's step. The lock is
+	// released before the PR state is read, so a slow GitHub read never holds
+	// it for a rollback that was already refused.
+	for _, tc := range []struct {
+		name     string
+		serve    func(mux *http.ServeMux, lockReleased func() bool, t *testing.T)
+		wantText string
+	}{
+		{
+			name: "open PR",
+			serve: func(mux *http.ServeMux, released func() bool, t *testing.T) {
+				servePullRequestState(t, mux, "open", false, released)
+			},
+			wantText: "To undo `apply-123`, revert the change in this PR's schema files and add or toggle a `# nonce` comment line",
+		},
+		{
+			name: "merged PR",
+			serve: func(mux *http.ServeMux, released func() bool, t *testing.T) {
+				servePullRequestState(t, mux, "closed", true, released)
+			},
+			wantText: "To undo `apply-123`, open a PR that reverts the change in the schema files, then run there:",
+		},
+		{
+			name: "closed PR",
+			serve: func(mux *http.ServeMux, released func() bool, t *testing.T) {
+				servePullRequestState(t, mux, "closed", false, released)
+			},
+			wantText: "To undo `apply-123`, open a PR that only adds or toggles a `# nonce` comment line",
+		},
+		{
+			name:     "PR state unreadable",
+			serve:    func(*http.ServeMux, func() bool, *testing.T) {},
+			wantText: "- If it closed without merging, open a PR that only adds or toggles a `# nonce` comment line",
+		},
+	} {
+		t.Run("rollback of an apply across multiple targets is refused with the remedy, "+tc.name, func(t *testing.T) {
+			client, mux := setupGitHubServer(t)
+			comments := recordComments(t, mux)
+			lockStore := &rollbackTestLockStore{}
+			tc.serve(mux, lockStore.released.Load, t)
+			st := remotePlanRollbackStorage(lockStore)
+			for i, target := range []string{"orders-staging", "orders-staging-b", "orders-staging-c", "orders-staging-d"} {
+				st.operations = append(st.operations, &storage.ApplyOperation{
+					ID: int64(i + 1), ApplyID: 7, Deployment: "tenant-a", Target: target,
+					OperationKey: storage.TargetOperationKey(target, ""), OperationKind: storage.ApplyOperationKindWork,
+				})
+			}
+			h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
+
+			retry, err := h.rollbackCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "testuser", rollbackCommand())
+
+			require.NoError(t, err)
+			assert.False(t, retry, "the refusal is deterministic for this apply; re-driving would refuse again")
+			assert.Equal(t, 1, lockStore.releaseCalls, "the command-acquired lock must be released after the refusal")
+			body := requireComment(t, comments, "rollout rollback refusal comment")
+			assert.Contains(t, body, "## Rollback Not Supported — Staging")
+			assert.Contains(t, body, "Rollback isn't currently supported for schema changes across multiple targets.\n\n")
+			assert.Contains(t, body, tc.wantText)
+			assert.Contains(t, body, "```\nschemabot apply -e staging -d orders\n```")
+			assert.NotContains(t, body, "Rollback Failed")
+			assert.NotContains(t, body, "by applying schema files without the change", "the PR comment names the remedy in its own terms, not the API's message")
+		})
+	}
 
 	t.Run("lock held by another PR is terminal", func(t *testing.T) {
 		client, mux := setupGitHubServer(t)
@@ -833,5 +965,15 @@ func TestRollbackCommandCoreTerminalDispositions(t *testing.T) {
 		assert.Zero(t, lockStore.acquireCalls, "a denied rollback must not acquire any lock")
 		body := requireComment(t, comments, "authorization denial comment")
 		assert.Contains(t, body, "SchemaBot Command Not Authorized")
+	})
+}
+
+// servePullRequestState serves PR #1 in the given GitHub state; a merged PR is
+// reported as closed with merged set.
+func servePullRequestState(t *testing.T, mux *http.ServeMux, prState string, merged bool, lockReleased func() bool) {
+	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
+		assert.True(t, lockReleased(), "the lock must be released before the PR state is read")
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(gh.PullRequest{State: &prState, Merged: &merged})
 	})
 }

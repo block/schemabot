@@ -1,6 +1,9 @@
 package storagetest
 
 import (
+	"reflect"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -62,6 +65,201 @@ func TestTasks(t *testing.T, h Harness) {
 		assert.Equal(t, 813, owners[0].PullRequest)
 	})
 
+	// GetNonTerminalByDatabase returns every task of the database whose stored
+	// state is not one of the four finished states, and no other database's
+	// tasks. Work that is running, waiting, stopped or waiting for a retry comes
+	// back, and so does a state this build does not know.
+	t.Run("GetNonTerminalByDatabase_ReturnsEveryStateExceptTheFinishedOnes", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "task_non_terminal_db", storage.DatabaseTypeMySQL)
+		apply := CreateApply(t, store, lock, "apply_task_non_terminal", 820)
+		otherLock := CreateLock(t, store, "task_non_terminal_other_db", storage.DatabaseTypeMySQL)
+		otherApply := CreateApply(t, store, otherLock, "apply_task_non_terminal_other", 821)
+		createdAt := time.Now().UTC().Truncate(time.Second).Add(-time.Hour)
+
+		// The states in which a task is finished for good. Every other state in
+		// the registry is unsettled work, the resting states stopped and
+		// failed_retryable included.
+		finished := []string{state.Task.Completed, state.Task.Failed, state.Task.Reverted, state.Task.Cancelled}
+		const (
+			unknownState = "state_from_a_newer_build"
+			// An engine's own name for a finished schema change. Reads report it
+			// as completed, but the stored value is not one of the finished states.
+			engineNameForCompleted = "complete"
+		)
+		identifierFor := func(taskState string) string { return "task_non_terminal_" + taskState }
+
+		var want []string
+		for _, taskState := range append(registeredTaskStates(t), unknownState, engineNameForCompleted) {
+			task := newTask(apply, identifierFor(taskState), "table_"+taskState, createdAt)
+			task.State = taskState
+			_, err := store.Tasks().Create(ctx, task)
+			require.NoError(t, err)
+			if !slices.Contains(finished, taskState) {
+				want = append(want, identifierFor(taskState))
+			}
+		}
+		other := newTask(otherApply, "task_non_terminal_other_running", "other_table", createdAt)
+		other.State = state.Task.Running
+		_, err := store.Tasks().Create(ctx, other)
+		require.NoError(t, err)
+
+		got, err := store.Tasks().GetNonTerminalByDatabase(ctx, "TASK_NON_TERMINAL_DB")
+		require.NoError(t, err)
+		readState := make(map[string]string, len(got))
+		gotIdentifiers := make([]string, 0, len(got))
+		for _, task := range got {
+			assert.Equal(t, "task_non_terminal_db", task.Database)
+			readState[task.TaskIdentifier] = task.State
+			gotIdentifiers = append(gotIdentifiers, task.TaskIdentifier)
+		}
+		assert.ElementsMatch(t, want, gotIdentifiers)
+		// A task read back reports an unknown state as running, so the row
+		// stays visible and keeps blocking rather than reading as settled.
+		assert.Equal(t, state.Task.Running, readState[identifierFor(unknownState)])
+		// The filter compares the stored value, so this row is returned even
+		// though it reads back as completed. A caller that acts only on
+		// unsettled work checks the state it reads.
+		assert.Equal(t, state.Task.Completed, readState[identifierFor(engineNameForCompleted)])
+
+		none, err := store.Tasks().GetNonTerminalByDatabase(ctx, "task_non_terminal_missing_db")
+		require.NoError(t, err)
+		assert.Empty(t, none)
+	})
+
+	// GetNonTerminalByDatabase returns tasks newest first. The tasks of one
+	// apply are created within the same second, so among tasks that share a
+	// creation time the one created later comes first.
+	t.Run("GetNonTerminalByDatabase_OrdersNewestFirstThenLatestCreated", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "task_non_terminal_order_db", storage.DatabaseTypeMySQL)
+		apply := CreateApply(t, store, lock, "apply_task_non_terminal_order", 822)
+		base := time.Now().UTC().Truncate(time.Second).Add(-time.Hour)
+
+		// Listed in the order the tasks are created, which is not the order of
+		// their creation times: the newest task is created second.
+		tasks := []struct {
+			identifier string
+			createdAt  time.Time
+		}{
+			{"task_order_oldest", base},
+			{"task_order_newest", base.Add(2 * time.Minute)},
+			{"task_order_same_second_created_first", base.Add(time.Minute)},
+			{"task_order_same_second_created_second", base.Add(time.Minute)},
+		}
+		for _, tt := range tasks {
+			task := newTask(apply, tt.identifier, "table_"+tt.identifier, tt.createdAt)
+			task.State = state.Task.Running
+			_, err := store.Tasks().Create(ctx, task)
+			require.NoError(t, err)
+		}
+
+		got, err := store.Tasks().GetNonTerminalByDatabase(ctx, "task_non_terminal_order_db")
+		require.NoError(t, err)
+		gotIdentifiers := make([]string, 0, len(got))
+		for _, task := range got {
+			gotIdentifiers = append(gotIdentifiers, task.TaskIdentifier)
+		}
+		assert.Equal(t, []string{
+			"task_order_newest",
+			"task_order_same_second_created_second",
+			"task_order_same_second_created_first",
+			"task_order_oldest",
+		}, gotIdentifiers)
+	})
+
+	// A task's planned table size and row count are written once when the
+	// task is created and read back with it. Progress updates rewrite the
+	// task's live figures but never the plan's estimates, so a drive that does
+	// not carry them cannot clear them.
+	t.Run("PlanEstimates_WrittenAtCreate_SurvivesUpdate", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "task_bytes_db", storage.DatabaseTypeMySQL)
+		apply := CreateApply(t, store, lock, "apply_task_bytes", 902)
+		now := time.Now().UTC().Truncate(time.Second)
+
+		sized := newTask(apply, "task_bytes_sized", "orders", now)
+		bytes := int64(23_400_000_000)
+		sized.EstimatedBytes = &bytes
+		rows := int64(48_200_000)
+		sized.EstimatedRows = &rows
+		_, err := store.Tasks().Create(ctx, sized)
+		require.NoError(t, err)
+		unsized := newTask(apply, "task_bytes_unsized", "users", now)
+		_, err = store.Tasks().Create(ctx, unsized)
+		require.NoError(t, err)
+
+		got, err := store.Tasks().Get(ctx, sized.TaskIdentifier)
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		require.NotNil(t, got.EstimatedBytes)
+		assert.Equal(t, bytes, *got.EstimatedBytes)
+		require.NotNil(t, got.EstimatedRows)
+		assert.Equal(t, rows, *got.EstimatedRows)
+
+		got.EstimatedBytes = nil
+		got.EstimatedRows = nil
+		got.State = state.Task.Running
+		got.RowsCopied = 500
+		got.RowsTotal = 1000
+		require.NoError(t, store.Tasks().Update(ctx, got))
+		updated, err := store.Tasks().Get(ctx, sized.TaskIdentifier)
+		require.NoError(t, err)
+		require.NotNil(t, updated)
+		assert.Equal(t, int64(500), updated.RowsCopied)
+		require.NotNil(t, updated.EstimatedBytes, "a progress update never clears the planned size")
+		assert.Equal(t, bytes, *updated.EstimatedBytes)
+		require.NotNil(t, updated.EstimatedRows, "a progress update never clears the planned row count")
+		assert.Equal(t, rows, *updated.EstimatedRows)
+
+		gotUnsized, err := store.Tasks().Get(ctx, unsized.TaskIdentifier)
+		require.NoError(t, err)
+		require.NotNil(t, gotUnsized)
+		assert.Nil(t, gotUnsized.EstimatedBytes, "a task created without an estimate reads back without one")
+		assert.Nil(t, gotUnsized.EstimatedRows, "a task created without a row estimate reads back without one")
+	})
+
+	// A task's plan change ordinal is written once, when the task is created,
+	// and read back with it. A task created without one reads back as 0, and
+	// a progress update never changes it.
+	t.Run("PlanChangeOrdinal_WrittenAtCreate_SurvivesUpdate", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "task_ordinal_db", storage.DatabaseTypeMySQL)
+		apply := CreateApply(t, store, lock, "apply_task_ordinal", 903)
+		now := time.Now().UTC().Truncate(time.Second)
+
+		cleanup := newTask(apply, "task_ordinal_cleanup", "notes", now)
+		cleanup.PlanChangeOrdinal = 5
+		_, err := store.Tasks().Create(ctx, cleanup)
+		require.NoError(t, err)
+		legacy := newTask(apply, "task_ordinal_legacy", "users", now)
+		_, err = store.Tasks().Create(ctx, legacy)
+		require.NoError(t, err)
+
+		got, err := store.Tasks().Get(ctx, cleanup.TaskIdentifier)
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, 5, got.PlanChangeOrdinal)
+
+		got.PlanChangeOrdinal = 0
+		got.State = state.Task.Running
+		require.NoError(t, store.Tasks().Update(ctx, got))
+		updated, err := store.Tasks().Get(ctx, cleanup.TaskIdentifier)
+		require.NoError(t, err)
+		require.NotNil(t, updated)
+		assert.Equal(t, state.Task.Running, updated.State)
+		assert.Equal(t, 5, updated.PlanChangeOrdinal, "a progress update never changes which change the task runs")
+
+		gotLegacy, err := store.Tasks().Get(ctx, legacy.TaskIdentifier)
+		require.NoError(t, err)
+		require.NotNil(t, gotLegacy)
+		assert.Zero(t, gotLegacy.PlanChangeOrdinal)
+	})
+
 	t.Run("Create_Get_Update", func(t *testing.T) {
 		ctx := t.Context()
 		store := h.NewStorage(t)
@@ -114,6 +312,7 @@ func TestTasks(t *testing.T, h Harness) {
 		got.CutoverAttempts = 3
 		got.IsInstant = true
 		got.EngineMigrationID = "engine-task-1"
+		got.DDL = "ALTER TABLE `app_b`.`users` ADD COLUMN `email` varchar(255)"
 		got.StartedAt = &started
 		got.CompletedAt = &completed
 		require.NoError(t, store.Tasks().Update(ctx, got))
@@ -134,6 +333,9 @@ func TestTasks(t *testing.T, h Harness) {
 		assert.Equal(t, 3, updated.CutoverAttempts)
 		assert.True(t, updated.IsInstant)
 		assert.Equal(t, "engine-task-1", updated.EngineMigrationID)
+		assert.Equal(t, "ALTER TABLE `app_b`.`users` ADD COLUMN `email` varchar(255)", updated.DDL,
+			"a task's statement follows Update so an adopted deployment rendering survives the next read")
+		assert.Equal(t, "alter", updated.DDLAction)
 		require.NotNil(t, updated.StartedAt)
 		assert.WithinDuration(t, started, *updated.StartedAt, time.Second)
 		require.NotNil(t, updated.CompletedAt)
@@ -291,6 +493,134 @@ func TestTasks(t *testing.T, h Harness) {
 		assert.Equal(t, state.Task.Completed, reloaded.State)
 	})
 
+	// A task row carries no terminal-state guard: the lease fence alone decides
+	// who may write it. A displaced driver's late write over a terminal task is
+	// refused and the row stays terminal, while the driver that now holds the
+	// lease is the one whose write lands.
+	t.Run("Update_DisplacedLeaseCannotWriteOverTerminalTask", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "task_displaced_db", storage.DatabaseTypeMySQL)
+		first := CreateClaimedApply(t, store, lock, "apply_task_displaced", 907, "driver-a")
+		firstCtx := storage.WithApplyLease(ctx, first.Lease())
+
+		task, err := store.Tasks().Get(ctx, "task_"+first.ApplyIdentifier)
+		require.NoError(t, err)
+		require.NotNil(t, task)
+		task.State = state.Task.Completed
+		require.NoError(t, store.Tasks().Update(firstCtx, task))
+
+		released, err := store.Applies().ReleaseClaim(ctx, first.Lease())
+		require.NoError(t, err)
+		require.True(t, released)
+		second, err := store.Applies().ClaimApplyByID(ctx, first.ID, "driver-b")
+		require.NoError(t, err)
+		require.NotNil(t, second)
+
+		task.State = state.Task.Running
+		require.ErrorIs(t, store.Tasks().Update(firstCtx, task), storage.ErrApplyLeaseLost)
+		reloaded, err := store.Tasks().Get(ctx, task.TaskIdentifier)
+		require.NoError(t, err)
+		require.NotNil(t, reloaded)
+		assert.Equal(t, state.Task.Completed, reloaded.State, "a displaced driver must not reopen a terminal task")
+
+		task.State = state.Task.Failed
+		require.NoError(t, store.Tasks().Update(storage.WithApplyLease(ctx, second.Lease()), task))
+		reloaded, err = store.Tasks().Get(ctx, task.TaskIdentifier)
+		require.NoError(t, err)
+		require.NotNil(t, reloaded)
+		assert.Equal(t, state.Task.Failed, reloaded.State, "the current lease holder's write lands: the fence, not the row state, decides")
+	})
+
+	// A task an operation drive writes is fenced by the operation's lease. Once
+	// that drive has ended and handed the operation's lease back, a late write
+	// under the old lease is refused and the terminal task stays as it was.
+	t.Run("Update_EndedOperationLeaseCannotWriteOverTerminalTask", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "task_ended_operation_db", storage.DatabaseTypeMySQL)
+		apply := CreateApply(t, store, lock, "apply_task_ended_operation", 909)
+		opID, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+			ApplyID: apply.ID, Deployment: "region-a", OperationKey: "schema",
+		})
+		require.NoError(t, err)
+		task := newTask(apply, "task_ended_operation_users", "users", time.Now().UTC().Truncate(time.Second))
+		task.ApplyOperationID = &opID
+		_, err = store.Tasks().Create(ctx, task)
+		require.NoError(t, err)
+		task, err = store.Tasks().Get(ctx, "task_ended_operation_users")
+		require.NoError(t, err)
+		require.NotNil(t, task)
+
+		claimed, err := store.ApplyOperations().FindNextApplyOperation(ctx, "driver-a")
+		require.NoError(t, err)
+		require.NotNil(t, claimed)
+		require.Equal(t, opID, claimed.ID)
+		opCtx := storage.WithOperationLease(ctx, claimed.Lease())
+
+		task.State = state.Task.Completed
+		require.NoError(t, store.Tasks().Update(opCtx, task))
+		require.NoError(t, store.ApplyOperations().MarkCompleted(opCtx, opID))
+		released, err := store.ApplyOperations().ReleaseFinishedClaim(ctx, claimed.Lease())
+		require.NoError(t, err)
+		require.True(t, released)
+
+		task.State = state.Task.Running
+		require.ErrorIs(t, store.Tasks().Update(opCtx, task), storage.ErrApplyLeaseLost)
+		reloaded, err := store.Tasks().Get(ctx, task.TaskIdentifier)
+		require.NoError(t, err)
+		require.NotNil(t, reloaded)
+		assert.Equal(t, state.Task.Completed, reloaded.State, "a drive that has ended must not reopen a terminal task")
+	})
+
+	// An operation lease authorizes writes to its own operation's tasks only. A
+	// write under it that names a sibling operation's task, or a task of no
+	// operation, is refused rather than reported as landed, so a caller never
+	// counts a task as settled when its row did not move.
+	t.Run("Update_OperationLeaseRefusesTasksOutsideItsOperation", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "task_outside_operation_db", storage.DatabaseTypeMySQL)
+		apply := CreateApply(t, store, lock, "apply_task_outside_operation", 910)
+		for _, deployment := range []string{"region-a", "region-b"} {
+			_, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+				ApplyID: apply.ID, Deployment: deployment, OperationKey: "schema",
+			})
+			require.NoError(t, err)
+		}
+		claimed, err := store.ApplyOperations().FindNextApplyOperation(ctx, "driver-a")
+		require.NoError(t, err)
+		require.NotNil(t, claimed)
+		ops, err := store.ApplyOperations().ListByApply(ctx, apply.ID)
+		require.NoError(t, err)
+		require.Len(t, ops, 2)
+		siblingID := ops[0].ID
+		if siblingID == claimed.ID {
+			siblingID = ops[1].ID
+		}
+		opCtx := storage.WithOperationLease(ctx, claimed.Lease())
+
+		createdAt := time.Now().UTC().Truncate(time.Second)
+		siblings := newTask(apply, "task_outside_operation_sibling", "users", createdAt)
+		siblings.ApplyOperationID = &siblingID
+		unowned := newTask(apply, "task_outside_operation_unowned", "orders", createdAt)
+		for _, task := range []*storage.Task{siblings, unowned} {
+			_, err := store.Tasks().Create(ctx, task)
+			require.NoError(t, err)
+			loaded, err := store.Tasks().Get(ctx, task.TaskIdentifier)
+			require.NoError(t, err)
+			require.NotNil(t, loaded)
+
+			loaded.State = state.Task.Stopped
+			require.ErrorIs(t, store.Tasks().Update(opCtx, loaded), storage.ErrTaskOutsideOperationLease,
+				"task %s is outside the held operation lease", task.TaskIdentifier)
+			reloaded, err := store.Tasks().Get(ctx, task.TaskIdentifier)
+			require.NoError(t, err)
+			require.NotNil(t, reloaded)
+			assert.Equal(t, state.Task.Pending, reloaded.State, "a write outside the held operation lease must not land on task %s", task.TaskIdentifier)
+		}
+	})
+
 	t.Run("ExpireRetryable_TerminalizesUnfinishedTasks", func(t *testing.T) {
 		ctx := t.Context()
 		store := h.NewStorage(t)
@@ -328,7 +658,7 @@ func TestTasks(t *testing.T, h Harness) {
 			require.True(t, released)
 		}
 
-		expired, err := store.Applies().ExpireRetryable(ctx)
+		expired, err := store.Applies().ExpireRetryable(ctx, endedOperationStopTypes, 10)
 		require.NoError(t, err)
 		require.Len(t, expired, 1)
 		assert.Equal(t, storage.RetryableExpirationAttemptBudget, expired[0].Reason)
@@ -408,6 +738,12 @@ func TestTasks(t *testing.T, h Harness) {
 		require.Error(t, err)
 	})
 
+	t.Run("GetNonTerminalByDatabase_DBError", func(t *testing.T) {
+		store := h.NewUnreachableStorage(t)
+		_, err := store.Tasks().GetNonTerminalByDatabase(t.Context(), "database")
+		require.Error(t, err)
+	})
+
 	t.Run("GetActive_DBError", func(t *testing.T) {
 		store := h.NewUnreachableStorage(t)
 		_, err := store.Tasks().GetActive(t.Context())
@@ -444,11 +780,169 @@ func TestTasks(t *testing.T, h Harness) {
 		require.Error(t, err)
 	})
 
+	// A failure message carries engine and database error text with no bound
+	// of its own. A write that records one longer than the error_message
+	// column holds lands with the message cut to the column on a character
+	// boundary, on the task, its apply and its operation alike, instead of
+	// being refused on every attempt and leaving the failure unrecorded.
+	t.Run("FailureMessage_PastColumnWidth_IsCutToFit", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "task_long_failure_db", storage.DatabaseTypeMySQL)
+		apply := CreateApply(t, store, lock, "apply_task_long_failure", 905)
+		long, want := overLongFailureMessage, overLongFailureMessageStored
+
+		task := newTask(apply, "task_long_failure", "orders", time.Now().UTC().Truncate(time.Second))
+		task.ErrorMessage = long
+		_, err := store.Tasks().Create(ctx, task)
+		require.NoError(t, err, "a task created with a long failure message is stored")
+		created, err := store.Tasks().Get(ctx, "task_long_failure")
+		require.NoError(t, err)
+		require.NotNil(t, created)
+		assertStoredMessage(t, want, created.ErrorMessage, "the insert cuts the message on a character boundary")
+
+		created.State = state.Task.Failed
+		created.ErrorMessage = long
+		require.NoError(t, store.Tasks().Update(ctx, created), "a task's failed verdict with a long message is stored")
+		failedTask, err := store.Tasks().Get(ctx, "task_long_failure")
+		require.NoError(t, err)
+		assert.Equal(t, state.Task.Failed, failedTask.State)
+		assertStoredMessage(t, want, failedTask.ErrorMessage, "the task update cuts the message")
+
+		apply.State = state.Apply.Failed
+		apply.ErrorMessage = long
+		require.NoError(t, store.Applies().Update(ctx, apply), "an apply's failure with a long message is stored")
+		failedApply, err := store.Applies().Get(ctx, apply.ID)
+		require.NoError(t, err)
+		assert.Equal(t, state.Apply.Failed, failedApply.State)
+		assertStoredMessage(t, want, failedApply.ErrorMessage, "the apply update cuts the message")
+
+		opID, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+			ApplyID: apply.ID, Deployment: "primary", OperationKey: "orders",
+			OperationKind: storage.ApplyOperationKindWork, ErrorMessage: long,
+		})
+		require.NoError(t, err, "an operation created with a long failure message is stored")
+		createdOp, err := store.ApplyOperations().Get(ctx, opID)
+		require.NoError(t, err)
+		assertStoredMessage(t, want, createdOp.ErrorMessage, "the operation insert cuts the message")
+		require.NoError(t, store.ApplyOperations().MarkFailed(ctx, opID, long), "an operation's failure with a long message is stored")
+		failedOp, err := store.ApplyOperations().Get(ctx, opID)
+		require.NoError(t, err)
+		assert.Equal(t, state.ApplyOperation.Failed, failedOp.State)
+		assertStoredMessage(t, want, failedOp.ErrorMessage, "marking the operation failed cuts the message")
+	})
+
+	// The cut is to the column's width exactly: a message that fills the
+	// column is stored whole, and one a byte longer loses only what the
+	// marker needs.
+	t.Run("FailureMessage_AtTheColumnWidth_IsStoredWhole", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "task_failure_width_db", storage.DatabaseTypeMySQL)
+		apply := CreateApply(t, store, lock, "apply_task_failure_width", 906)
+		cases := []struct {
+			identifier, msg, want string
+		}{
+			{"task_failure_at_width", strings.Repeat("a", 65_535), strings.Repeat("a", 65_535)},
+			{"task_failure_past_width", strings.Repeat("a", 65_536), strings.Repeat("a", 65_532) + "…"},
+		}
+		for _, tc := range cases {
+			task := newTask(apply, tc.identifier, "orders", time.Now().UTC().Truncate(time.Second))
+			task.ErrorMessage = tc.msg
+			_, err := store.Tasks().Create(ctx, task)
+			require.NoError(t, err, tc.identifier)
+			got, err := store.Tasks().Get(ctx, tc.identifier)
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			assertStoredMessage(t, tc.want, got.ErrorMessage, tc.identifier)
+		}
+	})
+
+	// An engine can quote a binary key value in its error, so a failure
+	// message need not be valid UTF-8. It is stored with the invalid bytes
+	// replaced rather than refused, on the apply and its task alike.
+	t.Run("FailureMessage_NotValidUTF8_IsStoredWithTheBytesReplaced", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "task_invalid_utf8_db", storage.DatabaseTypeMySQL)
+		apply := CreateApply(t, store, lock, "apply_task_invalid_utf8", 907)
+		const msg = "duplicate key \xff\xfe in row"
+		const want = "duplicate key \uFFFD in row"
+
+		apply.State = state.Apply.Failed
+		apply.ErrorMessage = msg
+		require.NoError(t, store.Applies().Update(ctx, apply), "an apply failure that is not valid UTF-8 is stored")
+		failedApply, err := store.Applies().Get(ctx, apply.ID)
+		require.NoError(t, err)
+		require.NotNil(t, failedApply)
+		assert.Equal(t, state.Apply.Failed, failedApply.State)
+		assert.Equal(t, want, failedApply.ErrorMessage)
+
+		task := newTask(apply, "task_invalid_utf8", "orders", time.Now().UTC().Truncate(time.Second))
+		task.State = state.Task.Failed
+		task.ErrorMessage = msg
+		_, err = store.Tasks().Create(ctx, task)
+		require.NoError(t, err, "a task failure that is not valid UTF-8 is stored")
+		failedTask, err := store.Tasks().Get(ctx, "task_invalid_utf8")
+		require.NoError(t, err)
+		require.NotNil(t, failedTask)
+		assert.Equal(t, want, failedTask.ErrorMessage)
+	})
+
+	// A per-shard task row inserted through the shard progress write-through
+	// stores an over-long failure cut to fit, like any other task row.
+	t.Run("FailureMessage_PastColumnWidth_OnANewShardRow_IsCutToFit", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "task_shard_long_failure_db", storage.DatabaseTypeVitess)
+		apply := CreateApply(t, store, lock, "apply_task_shard_long_failure", 908)
+		opID, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+			ApplyID: apply.ID, Deployment: "region-a", OperationKey: "commerce",
+		})
+		require.NoError(t, err)
+		claimed, err := store.ApplyOperations().FindNextApplyOperation(ctx, "current-driver")
+		require.NoError(t, err)
+		require.NotNil(t, claimed)
+		require.Equal(t, opID, claimed.ID)
+		ownedCtx := storage.WithOperationLease(ctx, storage.OperationLease{
+			ApplyID: apply.ID, OperationID: opID, Owner: claimed.LeaseOwner, Token: claimed.LeaseToken,
+		})
+
+		shard := newTask(apply, "task_shard_long_failure", "users", time.Now().UTC().Truncate(time.Second))
+		shard.ApplyOperationID = &opID
+		shard.Engine = storage.EnginePlanetScale
+		shard.Namespace = "commerce"
+		shard.Shard = "-80"
+		shard.State = state.Task.Failed
+		shard.ErrorMessage = overLongFailureMessage
+		require.NoError(t, store.Tasks().UpsertShardProgress(ownedCtx, shard), "a new shard row with a long failure message is stored")
+
+		rows, err := store.Tasks().GetShardProgressByApplyOperationID(ctx, opID)
+		require.NoError(t, err)
+		require.Len(t, rows, 1)
+		assert.Equal(t, state.Task.Failed, rows[0].State)
+		assertStoredMessage(t, overLongFailureMessageStored, rows[0].ErrorMessage, "the shard insert cuts the message")
+	})
+
 	t.Run("ReapStrandedActive_RejectsNonPositiveLimit", func(t *testing.T) {
 		store := h.NewStorage(t)
 		_, err := store.Tasks().ReapStrandedActive(t.Context(), 0)
 		require.Error(t, err)
 	})
+}
+
+// registeredTaskStates returns every state in the task state registry, so a
+// test that sweeps it covers a state the moment it is added.
+func registeredTaskStates(t *testing.T) []string {
+	t.Helper()
+	v := reflect.ValueOf(state.Task)
+	states := make([]string, 0, v.NumField())
+	for i := 0; i < v.NumField(); i++ {
+		value := v.Field(i).String()
+		require.NotEmptyf(t, value, "state.Task.%s is empty", v.Type().Field(i).Name)
+		states = append(states, value)
+	}
+	return states
 }
 
 func newTask(apply *storage.Apply, identifier, table string, createdAt time.Time) *storage.Task {
@@ -469,6 +963,28 @@ func newTask(apply *storage.Apply, identifier, table string, createdAt time.Time
 		DDLAction:      "alter",
 		CreatedAt:      createdAt,
 		UpdatedAt:      createdAt,
+	}
+}
+
+var (
+	// overLongFailureMessage is a failure message past the column's width. The
+	// leading byte puts every two-byte character at an odd offset, so the
+	// column's byte width falls inside a character.
+	overLongFailureMessage = "x" + strings.Repeat("é", 40_000)
+	// overLongFailureMessageStored is overLongFailureMessage as storage
+	// records it: cut at the start of the character the width falls inside,
+	// with an ellipsis marking the cut.
+	overLongFailureMessageStored = "x" + strings.Repeat("é", 32_765) + "…"
+)
+
+// assertStoredMessage compares a long stored message by its length and its
+// end, where a cut shows, before comparing it whole, so a mismatch reports
+// something readable instead of two messages too long to print.
+func assertStoredMessage(t *testing.T, want, got, msg string) {
+	t.Helper()
+	if assert.Equal(t, len(want), len(got), "%s: stored length in bytes", msg) &&
+		assert.Equal(t, want[len(want)-16:], got[len(got)-16:], "%s: end of the stored message", msg) {
+		assert.True(t, want == got, "%s: stored message", msg)
 	}
 }
 

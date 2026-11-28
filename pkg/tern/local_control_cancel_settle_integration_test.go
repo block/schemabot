@@ -163,9 +163,9 @@ func TestLocalClient_PendingCancelCompletesWhenEngineHasNoLiveWork(t *testing.T)
 	claimed := claimApplyForDrive(t, stor, apply.ID)
 	driveCtx := storage.WithApplyLease(ctx, claimed.Lease())
 
-	handled, err := client.processPendingCancelControlRequest(driveCtx, claimed)
+	standDown, err := client.processPendingCancelControlRequest(driveCtx, claimed)
 	require.NoError(t, err, "a cancel with no live engine work must complete, not abort the drive")
-	assert.True(t, handled, "the pending cancel must be consumed by the drive")
+	assert.True(t, standDown, "the pending cancel must be consumed by the drive")
 	require.NotNil(t, eng.cancelReq, "the drive must attempt the engine cancel before deciding it has no live work")
 	require.NotNil(t, eng.progressReq, "the live-work probe must ask the engine before completing the cancel")
 
@@ -182,9 +182,9 @@ func TestLocalClient_PendingCancelCompletesWhenEngineHasNoLiveWork(t *testing.T)
 
 	requireControlRequestStatus(t, stor, apply.ID, storage.ControlOperationCancel, storage.ControlRequestCompleted)
 
-	handled, err = client.processPendingCancelControlRequest(driveCtx, settled)
+	standDown, err = client.processPendingCancelControlRequest(driveCtx, settled)
 	require.NoError(t, err)
-	assert.False(t, handled, "a completed cancel request must not be re-consumed on a later claim")
+	assert.False(t, standDown, "a completed cancel request must not be re-consumed on a later claim")
 
 	reclaimed, err := stor.Applies().ClaimApplyByID(ctx, apply.ID, "test-reclaim-"+t.Name())
 	require.NoError(t, err)
@@ -246,9 +246,9 @@ func TestLocalClient_PendingCancelCarriesStoredResumeStateForCustomEngineType(t 
 	claimed := claimApplyForDrive(t, stor, apply.ID)
 	driveCtx := storage.WithApplyLease(ctx, claimed.Lease())
 
-	handled, err := client.processPendingCancelControlRequest(driveCtx, claimed)
+	standDown, err := client.processPendingCancelControlRequest(driveCtx, claimed)
 	require.NoError(t, err)
-	assert.True(t, handled)
+	assert.True(t, standDown)
 
 	require.NotNil(t, eng.cancelReq, "the drive must deliver the cancel to the engine")
 	require.NotNil(t, eng.cancelReq.ResumeState, "the cancel request must carry the stored engine resume state")
@@ -266,4 +266,87 @@ func TestLocalClient_PendingCancelCarriesStoredResumeStateForCustomEngineType(t 
 	assert.Equal(t, state.Task.Cancelled, tasks[0].State)
 
 	requireControlRequestStatus(t, stor, apply.ID, storage.ControlOperationCancel, storage.ControlRequestCompleted)
+}
+
+// An operator cancels a sharded apply after one of its shards has failed. The
+// cancel stops the two shards that had not finished, and the rollout settles
+// failed because failed outranks cancelled. Settled against real storage, the
+// cancel request completes rather than failing, so the PR comment shows no
+// "Command not applied" notice, and the apply history names how many shards the
+// cancel stopped and how many failed.
+func TestSettlePendingCancel_LandsOnFailedShardedRollout(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	_, dsn := setupMySQLContainer(t)
+	setupStorageSchema(t, dsn)
+	cleanupTasks(t, dsn)
+
+	ctx := t.Context()
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	stor := createStorage(t, dsn)
+	defer utils.CloseAndLog(stor)
+
+	now := time.Now()
+	planID, err := stor.Plans().Create(ctx, &storage.Plan{
+		PlanIdentifier: fmt.Sprintf("plan-cancel-failed-rollout-%d", now.UnixNano()),
+		Database:       "commerce",
+		DatabaseType:   storage.DatabaseTypeVitess,
+		Deployment:     "commerce",
+		Environment:    localClientTestEnvironment,
+		CreatedAt:      now,
+	})
+	require.NoError(t, err)
+	apply := &storage.Apply{
+		ApplyIdentifier: fmt.Sprintf("apply-cancel-failed-rollout-%d", now.UnixNano()),
+		PlanID:          planID,
+		Database:        "commerce",
+		DatabaseType:    storage.DatabaseTypeVitess,
+		Deployment:      "commerce",
+		Engine:          storage.EngineStrata,
+		State:           state.Apply.Failed,
+		Environment:     localClientTestEnvironment,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+	shard := func(key, opState string) *storage.ApplyOperation {
+		return &storage.ApplyOperation{
+			Deployment:    "commerce",
+			Target:        "commerce",
+			OperationKey:  "commerce/" + key + "/orders",
+			OperationKind: storage.ApplyOperationKindWork,
+			State:         opState,
+			CreatedAt:     now,
+			UpdatedAt:     now,
+		}
+	}
+	applyID, err := stor.Applies().CreateWithTasksAndOperations(ctx, apply, nil, []*storage.ApplyOperation{
+		shard("-40", state.ApplyOperation.Failed),
+		shard("40-80", state.ApplyOperation.Cancelled),
+		shard("80-", state.ApplyOperation.Cancelled),
+	})
+	require.NoError(t, err)
+	apply.ID = applyID
+	_, alreadyPending, err := stor.ControlRequests().RequestPending(ctx, &storage.ApplyControlRequest{
+		ApplyID:     apply.ID,
+		Operation:   storage.ControlOperationCancel,
+		Status:      storage.ControlRequestPending,
+		RequestedBy: "cli:alice",
+	})
+	require.NoError(t, err)
+	require.False(t, alreadyPending)
+
+	require.NoError(t, SettlePendingRequestsForTerminalApply(ctx, stor, logger, apply))
+
+	settled, err := stor.ControlRequests().GetByOperation(ctx, apply.ID, storage.ControlOperationCancel)
+	require.NoError(t, err)
+	require.NotNil(t, settled)
+	assert.Equal(t, storage.ControlRequestCompleted, settled.Status)
+	assert.Empty(t, settled.ErrorMessage)
+
+	logs, err := stor.ApplyLogs().GetByApply(ctx, apply.ID)
+	require.NoError(t, err)
+	assert.Equal(t, 1, countLogMessages(logs, "Cancel took effect: 2 shards that had not finished were cancelled. The apply ended failed because 1 shard failed"))
+	assert.Equal(t, 0, countLogMessagesContaining(logs, "did not take effect"))
 }

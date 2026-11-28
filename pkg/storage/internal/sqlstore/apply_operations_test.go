@@ -5,11 +5,14 @@ package sqlstore
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/block/mysql"
 	"github.com/block/spirit/pkg/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -17,6 +20,8 @@ import (
 	"github.com/block/schemabot/pkg/namedlock"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/storage/storagetest"
+	"github.com/block/schemabot/pkg/testutil"
 )
 
 // The behavioral suite for ApplyOperationStore lives in
@@ -66,29 +71,6 @@ func TestApplyOperationStore_InsertAndGet(t *testing.T) {
 	assert.NotZero(t, got.UpdatedAt)
 }
 
-func TestApplyOperationStore_SaveExternalOperationID(t *testing.T) {
-	clearTables(t)
-	ctx := t.Context()
-	store := NewMySQL(testDB)
-
-	lock := createTestLock(t, store, "testdb", "mysql")
-	apply := createTestApply(t, store, lock, "apply_save_external_operation", 1)
-
-	operationID, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
-		ApplyID:    apply.ID,
-		Deployment: "region-a",
-		Target:     "payments",
-	})
-	require.NoError(t, err)
-
-	require.NoError(t, store.ApplyOperations().SaveExternalOperationID(ctx, operationID, "remote-operation-1"))
-
-	got, err := store.ApplyOperations().Get(ctx, operationID)
-	require.NoError(t, err)
-	require.NotNil(t, got)
-	assert.Equal(t, "remote-operation-1", got.ExternalOperationID)
-}
-
 func TestApplyOperationStore_SaveExternalID(t *testing.T) {
 	clearTables(t)
 	ctx := t.Context()
@@ -104,7 +86,7 @@ func TestApplyOperationStore_SaveExternalID(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	require.NoError(t, store.ApplyOperations().SaveExternalID(ctx, apply.ID, operationID, "remote-apply-1"))
+	require.NoError(t, store.ApplyOperations().SaveExternalID(ctx, apply.ID, operationID, "remote-apply-1", ""))
 
 	got, err := store.ApplyOperations().Get(ctx, operationID)
 	require.NoError(t, err)
@@ -138,7 +120,7 @@ func TestApplyOperationStore_SaveExternalIDSharesDeploymentRemoteApply(t *testin
 	})
 	require.NoError(t, err)
 
-	require.NoError(t, store.ApplyOperations().SaveExternalID(ctx, apply.ID, operationID, "remote-apply-a"))
+	require.NoError(t, store.ApplyOperations().SaveExternalID(ctx, apply.ID, operationID, "remote-apply-a", ""))
 
 	got, err := store.ApplyOperations().Get(ctx, operationID)
 	require.NoError(t, err)
@@ -178,7 +160,7 @@ func TestApplyOperationStore_SaveExternalIDRefusesDeploymentConflict(t *testing.
 			})
 			require.NoError(t, err)
 
-			err = store.ApplyOperations().SaveExternalID(ctx, apply.ID, operationID, "remote-apply-other")
+			err = store.ApplyOperations().SaveExternalID(ctx, apply.ID, operationID, "remote-apply-other", "")
 			require.ErrorIs(t, err, storage.ErrRemoteApplyDeploymentIDConflict)
 			assert.Contains(t, err.Error(), `"remote-apply-a"`)
 			assert.Contains(t, err.Error(), `"remote-apply-other"`)
@@ -212,7 +194,7 @@ func TestApplyOperationStore_SaveExternalIDRefusesReplayWhenSiblingsDiverged(t *
 	})
 	require.NoError(t, err)
 
-	err = store.ApplyOperations().SaveExternalID(ctx, apply.ID, operationID, "remote-apply-other")
+	err = store.ApplyOperations().SaveExternalID(ctx, apply.ID, operationID, "remote-apply-other", "")
 	require.ErrorIs(t, err, storage.ErrRemoteApplyDeploymentIDConflict)
 
 	got, err := store.ApplyOperations().Get(ctx, operationID)
@@ -238,7 +220,7 @@ func TestApplyOperationStore_SaveExternalIDRefusesForeignOperation(t *testing.T)
 	})
 	require.NoError(t, err)
 
-	err = store.ApplyOperations().SaveExternalID(ctx, apply.ID, operationID, "remote-apply-a")
+	err = store.ApplyOperations().SaveExternalID(ctx, apply.ID, operationID, "remote-apply-a", "")
 	require.ErrorIs(t, err, storage.ErrApplyOperationNotFound)
 
 	got, err := store.ApplyOperations().Get(ctx, operationID)
@@ -287,11 +269,11 @@ func TestApplyOperationStore_WritesStampUpdatedAt(t *testing.T) {
 		{"state transition", func(t *testing.T) {
 			require.NoError(t, store.ApplyOperations().UpdateState(ctx, operationID, state.ApplyOperation.Running))
 		}},
-		{"save external operation id", func(t *testing.T) {
-			require.NoError(t, store.ApplyOperations().SaveExternalOperationID(ctx, operationID, "remote-operation-1"))
-		}},
 		{"save external id", func(t *testing.T) {
-			require.NoError(t, store.ApplyOperations().SaveExternalID(ctx, apply.ID, operationID, "remote-apply-1"))
+			require.NoError(t, store.ApplyOperations().SaveExternalID(ctx, apply.ID, operationID, "remote-apply-1", ""))
+		}},
+		{"save external id with its remote operation", func(t *testing.T) {
+			require.NoError(t, store.ApplyOperations().SaveExternalID(ctx, apply.ID, operationID, "remote-apply-1", "remote-operation-1"))
 		}},
 		{"save engine resume state", func(t *testing.T) {
 			require.NoError(t, store.ApplyOperations().SaveEngineResumeState(ctx, operationID, &storage.EngineResumeState{
@@ -301,7 +283,7 @@ func TestApplyOperationStore_WritesStampUpdatedAt(t *testing.T) {
 			}))
 		}},
 		{"identical-value replay", func(t *testing.T) {
-			require.NoError(t, store.ApplyOperations().SaveExternalID(ctx, apply.ID, operationID, "remote-apply-1"))
+			require.NoError(t, store.ApplyOperations().SaveExternalID(ctx, apply.ID, operationID, "remote-apply-1", ""))
 		}},
 	}
 	for _, w := range writes {
@@ -457,6 +439,34 @@ func TestApplyOperationStore_EngineResumeState(t *testing.T) {
 	assert.Equal(t, "ctx-123", operation.EngineResumeContext)
 	assert.JSONEq(t, initial.Metadata, operation.EngineResumeMetadata)
 
+	progressMetadata := map[string]string{
+		"phase":       "copying",
+		"step":        "3",
+		"steps_total": "8",
+		"statement":   "ALTER TABLE `orders` ADD COLUMN `status` varchar(32)",
+	}
+	require.NoError(t, store.ApplyOperations().SaveProgressMetadata(ctx, operationID, progressMetadata))
+	operation, err = store.ApplyOperations().Get(ctx, operationID)
+	require.NoError(t, err)
+	require.NotNil(t, operation)
+	var storedProgressMetadata map[string]string
+	require.NoError(t, json.Unmarshal([]byte(operation.ProgressMetadata), &storedProgressMetadata))
+	assert.Equal(t, progressMetadata, storedProgressMetadata)
+
+	require.NoError(t, store.ApplyOperations().SaveProgressMetadata(ctx, operationID, nil))
+	operation, err = store.ApplyOperations().Get(ctx, operationID)
+	require.NoError(t, err)
+	require.NotNil(t, operation)
+	assert.Equal(t, `{}`, operation.ProgressMetadata)
+	storedProgressMetadata = nil
+	require.NoError(t, json.Unmarshal([]byte(operation.ProgressMetadata), &storedProgressMetadata))
+	assert.NotNil(t, storedProgressMetadata)
+	assert.Empty(t, storedProgressMetadata)
+	parsedProgressMetadata, err := operation.ParseProgressMetadata()
+	require.NoError(t, err)
+	assert.NotNil(t, parsedProgressMetadata)
+	assert.Empty(t, parsedProgressMetadata)
+
 	updated := &storage.EngineResumeState{
 		ApplyOperationID: operationID,
 		MigrationContext: "ctx-456",
@@ -468,6 +478,60 @@ func TestApplyOperationStore_EngineResumeState(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "ctx-456", retrieved.MigrationContext)
 	assert.JSONEq(t, updated.Metadata, retrieved.Metadata)
+}
+
+// The production MySQL pool interpolates parameters client-side, so a JSON
+// column write only succeeds when the driver renders the argument as a
+// character-set string literal rather than a _binary one. This test drives the
+// progress-metadata write through that connection shape; the shared test pool
+// uses server-side prepared statements and cannot observe the difference.
+func TestApplyOperationStore_SaveProgressMetadata_InterpolatedParams(t *testing.T) {
+	clearTables(t)
+	ctx := t.Context()
+	store := newInterpolatedParamsStore(t)
+
+	lock := createTestLock(t, store, "testdb", storage.DatabaseTypeMySQL)
+	apply := createTestApply(t, store, lock, "apply_op_progress_interpolated", 1)
+	operationID, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+		ApplyID:    apply.ID,
+		Deployment: "region-a",
+		Target:     "payments",
+	})
+	require.NoError(t, err)
+
+	progressMetadata := map[string]string{
+		"phase":     "copying",
+		"step":      "2",
+		"statement": "ALTER TABLE `orders` ADD COLUMN `status` varchar(32)",
+	}
+	require.NoError(t, store.ApplyOperations().SaveProgressMetadata(ctx, operationID, progressMetadata))
+
+	operation, err := store.ApplyOperations().Get(ctx, operationID)
+	require.NoError(t, err)
+	require.NotNil(t, operation)
+	stored, err := operation.ParseProgressMetadata()
+	require.NoError(t, err)
+	assert.Equal(t, progressMetadata, stored)
+}
+
+// newInterpolatedParamsStore opens a store whose Go MySQL driver interpolates
+// parameters client-side, matching how mysqlconn configures the production
+// pool, so JSON-column writes are exercised under that argument rendering.
+func newInterpolatedParamsStore(t *testing.T) *Storage {
+	t.Helper()
+	cfg, err := mysql.ParseDSN(testDSNChangedRows)
+	require.NoError(t, err)
+	cfg.InterpolateParams = true
+	dsn := cfg.FormatDSN()
+	require.Contains(t, dsn, "interpolateParams=true",
+		"the store under test must interpolate client-side, or it cannot observe the binding")
+	db, err := sql.Open("block-mysql", dsn)
+	require.NoError(t, err)
+	require.NoError(t, db.PingContext(t.Context()))
+	t.Cleanup(func() {
+		require.NoError(t, db.Close())
+	})
+	return NewMySQL(db)
 }
 
 func TestApplyOperationStore_EngineResumeStateMissingOperation(t *testing.T) {
@@ -1178,9 +1242,9 @@ func TestApplyOperationStore_FindNextApplyOperation_TerminalParentDoesNotBlockNe
 
 // TestApplyOperationStore_FindNextApplyOperation_StoppedParentResumesThroughStoppedRow
 // verifies the resume path for a stopped rollout with a not-yet-started sibling
-// under a parallel cutover policy (which has no earlier-sibling gate, so the
-// parent's state is the only thing standing between the pending row and a
-// claim). A pending start request makes the stopped apply claimable again, and
+// under a parallel cutover policy (which leaves copy starts unordered when no
+// earlier member has failed, so only the parent's state holds the pending row).
+// A pending start request makes the stopped apply claimable again, and
 // the whole rollout resumes with it: the stopped operation — the row that was
 // already under way — is claimed first, and the not-yet-started sibling is
 // claimable behind it.
@@ -1915,6 +1979,10 @@ func TestApplyOperationStore_FindNextApplyOperation_ClaimsFailedRetryableWithinB
 		ApplyID: apply.ID, Deployment: "region-a", State: state.ApplyOperation.FailedRetryable,
 	})
 	require.NoError(t, err)
+	// A lone operation with tasks is driven under the parent lease, whose
+	// ClaimApplyByID moves the parent and the row out of failed_retryable.
+	task := createRetryableReapTask(t, store, apply, "task_op_retryable_ok", "users", state.Task.FailedRetryable, "copy failed")
+	attachTaskToOperation(t, store, task.TaskIdentifier, id)
 
 	claimed, err := store.ApplyOperations().FindNextApplyOperation(ctx, "test-operator")
 	require.NoError(t, err)
@@ -1929,14 +1997,24 @@ func TestApplyOperationStore_FindNextApplyOperation_ClaimsFailedRetryableWithinB
 	assert.WithinDuration(t, time.Now(), persisted.UpdatedAt, 5*time.Second, "heartbeat must be refreshed on re-claim")
 }
 
-// TestApplyOperationStore_FindNextApplyOperation_MultiOpRedispatchConsumesParentBudget
-// verifies OC-5 Part B2: an operation-only redispatch of a failed_retryable
-// operation in a multi-deployment apply consumes one unit of the parent apply's
-// retry budget (applies.attempt += 1). Without this the operation-only retry
-// path never advances applies.attempt, so ExpireRetryable's budget gate never
-// fires and a permanently failing deployment retries forever — stranding a
-// healthy sibling parked at the cutover barrier under on_failure "continue".
-func TestApplyOperationStore_FindNextApplyOperation_MultiOpRedispatchConsumesParentBudget(t *testing.T) {
+// setOperationAttempt gives an operation an attempt count, as if it had been
+// redispatched that many times.
+func setOperationAttempt(t *testing.T, id int64, attempt int) {
+	t.Helper()
+	_, err := testDB.ExecContext(t.Context(), `
+		UPDATE apply_operations SET attempt = ? WHERE id = ?
+	`, attempt, id)
+	require.NoError(t, err)
+}
+
+// A multi-deployment apply's operation-lease redispatch raises the parent's
+// attempt to the redispatched operation's own attempt, so the parent records
+// the highest attempt of any operation. Once one operation has spent its
+// budget, the parent reads exhausted and the expiry sweep fails the apply,
+// which keeps a permanently failing deployment from retrying forever and
+// stranding a healthy sibling parked at the cutover barrier under on_failure
+// "continue".
+func TestApplyOperationStore_FindNextApplyOperation_MultiOpRedispatchRaisesParentToOperationAttempt(t *testing.T) {
 	clearTables(t)
 	ctx := t.Context()
 	store := NewMySQL(testDB)
@@ -1945,13 +2023,14 @@ func TestApplyOperationStore_FindNextApplyOperation_MultiOpRedispatchConsumesPar
 	apply := createTestApplyWithStateAndEnv(t, store, lock, "apply_op_multiop_budget", 1, state.Apply.FailedRetryable, "staging")
 	_, err := testDB.ExecContext(ctx, `
 		UPDATE applies SET attempt = ?, updated_at = NOW() WHERE id = ?
-	`, maxRecoveryAttempts-1, apply.ID)
+	`, 2, apply.ID)
 	require.NoError(t, err)
 
 	redispatchID, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
 		ApplyID: apply.ID, Deployment: "region-a", State: state.ApplyOperation.FailedRetryable,
 	})
 	require.NoError(t, err)
+	setOperationAttempt(t, redispatchID, maxRecoveryAttempts-1)
 	// A sibling operation makes this a genuine multi-deployment apply.
 	_, err = store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
 		ApplyID: apply.ID, Deployment: "region-b", State: state.ApplyOperation.WaitingForCutover,
@@ -1962,18 +2041,189 @@ func TestApplyOperationStore_FindNextApplyOperation_MultiOpRedispatchConsumesPar
 	require.NoError(t, err)
 	require.NotNil(t, claimed, "the failed_retryable operation within budget must be reclaimable")
 	assert.Equal(t, redispatchID, claimed.ID)
+	assert.Equal(t, maxRecoveryAttempts, claimed.Attempt)
 
 	persistedApply, err := store.Applies().Get(ctx, apply.ID)
 	require.NoError(t, err)
 	require.NotNil(t, persistedApply)
-	assert.Equal(t, maxRecoveryAttempts, persistedApply.Attempt, "a multi-op redispatch must consume one unit of the parent retry budget")
+	assert.Equal(t, maxRecoveryAttempts, persistedApply.Attempt, "the parent records the highest attempt of any operation")
+
+	ownedCtx := storage.WithOperationLease(ctx, claimed.Lease())
+	require.NoError(t, store.ApplyOperations().MarkFailedRetryable(ownedCtx, redispatchID, "dispatch failed"))
+	released, err := store.ApplyOperations().ReleaseFinishedClaim(ctx, claimed.Lease())
+	require.NoError(t, err)
+	require.True(t, released)
+
+	expired, err := store.Applies().ExpireRetryable(ctx, endedOperationStopTypes, 10)
+	require.NoError(t, err)
+	require.Len(t, expired, 1, "an operation that spent its budget fails the apply")
+	assert.Equal(t, storage.RetryableExpirationAttemptBudget, expired[0].Reason)
+}
+
+// A rollout under on_failure "continue" whose region-a halt-failed while
+// region-b paused retryable is derived running_degraded, and the projection
+// holds it there: nothing moves the parent back to failed_retryable. Claiming
+// region-b's row is still a deliberate retry, so it is charged like one — the
+// row moves to running, its own attempt advances, and the parent is raised to
+// that attempt — rather than being re-leased for free as crash recovery.
+func TestApplyOperationStore_FindNextApplyOperation_DegradedRolloutRedispatchConsumesParentBudget(t *testing.T) {
+	clearTables(t)
+	ctx := t.Context()
+	store := NewMySQL(testDB)
+
+	lock := createTestLock(t, store, "testdb", "mysql")
+	apply := createTestApplyWithStateAndEnv(t, store, lock, "apply_op_degraded_budget", 1, state.Apply.RunningDegraded, "staging")
+	_, err := testDB.ExecContext(ctx, `
+		UPDATE applies SET attempt = ?, updated_at = NOW() WHERE id = ?
+	`, maxRecoveryAttempts-1, apply.ID)
+	require.NoError(t, err)
+
+	_, err = store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+		ApplyID: apply.ID, Deployment: "region-a", State: state.ApplyOperation.Failed,
+	})
+	require.NoError(t, err)
+	retryID, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+		ApplyID: apply.ID, Deployment: "region-b", State: state.ApplyOperation.FailedRetryable,
+	})
+	require.NoError(t, err)
+	setOperationAttempt(t, retryID, maxRecoveryAttempts-1)
+
+	claimed, err := store.ApplyOperations().FindNextApplyOperation(ctx, "test-operator")
+	require.NoError(t, err)
+	require.NotNil(t, claimed, "the paused operation under a degraded rollout must be reclaimable within budget")
+	assert.Equal(t, retryID, claimed.ID)
+	assert.Equal(t, state.ApplyOperation.Running, claimed.State, "a deliberate redispatch moves the row to running")
+	assert.Equal(t, maxRecoveryAttempts, claimed.Attempt, "a deliberate redispatch advances the operation attempt")
+
+	persistedApply, err := store.Applies().Get(ctx, apply.ID)
+	require.NoError(t, err)
+	require.NotNil(t, persistedApply)
+	assert.Equal(t, maxRecoveryAttempts, persistedApply.Attempt, "a redispatch under a degraded rollout raises the parent to the operation's own attempt")
+}
+
+// A deployment that pauses on a retryable failure just now, under a rollout
+// that has been degraded for two days, is still inside its retry window. The
+// window is the age of the pause, and a degraded parent's updated_at is the
+// age of the sibling's failure, not of this pause: the projection leaves a
+// state it re-derives unchanged, so nothing wrote the parent when region-b
+// paused. The paused row's own updated_at did move, and that is what the
+// window reads.
+func TestApplyOperationStore_FindNextApplyOperation_DegradedRolloutFreshPauseInsideRecoveryWindow(t *testing.T) {
+	clearTables(t)
+	ctx := t.Context()
+	store := NewMySQL(testDB)
+
+	lock := createTestLock(t, store, "testdb", "mysql")
+	apply := createTestApplyWithStateAndEnv(t, store, lock, "apply_op_degraded_old_parent", 1, state.Apply.RunningDegraded, "staging")
+	_, err := testDB.ExecContext(ctx, `
+		UPDATE applies SET updated_at = NOW() - INTERVAL ? DAY WHERE id = ?
+	`, retryableRecoveryFreshnessDays+1, apply.ID)
+	require.NoError(t, err)
+	_, err = store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+		ApplyID: apply.ID, Deployment: "region-a", State: state.ApplyOperation.Failed,
+	})
+	require.NoError(t, err)
+	retryID, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+		ApplyID: apply.ID, Deployment: "region-b", State: state.ApplyOperation.FailedRetryable,
+	})
+	require.NoError(t, err)
+	_, err = testDB.ExecContext(ctx, `
+		UPDATE apply_operations SET updated_at = NOW() - INTERVAL 2 MINUTE WHERE id = ?
+	`, retryID)
+	require.NoError(t, err)
+
+	claimed, err := store.ApplyOperations().FindNextApplyOperation(ctx, "test-operator")
+	require.NoError(t, err)
+	require.NotNil(t, claimed, "a fresh pause with its budget intact is retried however long the rollout has been degraded")
+	assert.Equal(t, retryID, claimed.ID)
+	assert.Equal(t, state.ApplyOperation.Running, claimed.State)
+	assert.Equal(t, 1, claimed.Attempt)
+}
+
+// The converse: a pause that is itself older than the window is not retried
+// under a degraded rollout, even when the parent was written more recently.
+// The parent's timestamp is not the pause's, in either direction.
+func TestApplyOperationStore_FindNextApplyOperation_SkipsDegradedRolloutStalePauseOutsideRecoveryWindow(t *testing.T) {
+	clearTables(t)
+	ctx := t.Context()
+	store := NewMySQL(testDB)
+
+	lock := createTestLock(t, store, "testdb", "mysql")
+	apply := createTestApplyWithStateAndEnv(t, store, lock, "apply_op_degraded_old_pause", 1, state.Apply.RunningDegraded, "staging")
+	_, err := testDB.ExecContext(ctx, `
+		UPDATE applies SET updated_at = NOW() - INTERVAL 2 MINUTE WHERE id = ?
+	`, apply.ID)
+	require.NoError(t, err)
+	_, err = store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+		ApplyID: apply.ID, Deployment: "region-a", State: state.ApplyOperation.Failed,
+	})
+	require.NoError(t, err)
+	retryID, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+		ApplyID: apply.ID, Deployment: "region-b", State: state.ApplyOperation.FailedRetryable,
+	})
+	require.NoError(t, err)
+	_, err = testDB.ExecContext(ctx, `
+		UPDATE apply_operations SET updated_at = NOW() - INTERVAL ? DAY WHERE id = ?
+	`, retryableRecoveryFreshnessDays+1, retryID)
+	require.NoError(t, err)
+
+	claimed, err := store.ApplyOperations().FindNextApplyOperation(ctx, "test-operator")
+	require.NoError(t, err)
+	assert.Nil(t, claimed, "a pause older than the recovery window is not retried, whatever the parent's timestamp says")
+	assertApplyOperationState(t, store, retryID, state.ApplyOperation.FailedRetryable)
+}
+
+// Once a degraded rollout's retry budget is spent, its paused operation is left
+// alone even when the parent and the row are both stale: the row is a retry
+// nobody admitted, so there is no crashed drive to recover and crash recovery
+// must not re-lease it on every staleness window. No claim arm reaches it from
+// here — a cancel requested now stays pending too, since nothing drives the
+// apply to deliver it — so the row parks until the expiry sweep settles it, the
+// same way a plain failed_retryable apply with its budget spent parks until
+// ExpireRetryable fails it; the stranded control-request sweep then answers
+// any request left on the settled apply.
+func TestApplyOperationStore_FindNextApplyOperation_SkipsDegradedRolloutRetryBudgetExhausted(t *testing.T) {
+	clearTables(t)
+	ctx := t.Context()
+	store := NewMySQL(testDB)
+
+	lock := createTestLock(t, store, "testdb", "mysql")
+	apply := createTestApplyWithStateAndEnv(t, store, lock, "apply_op_degraded_spent", 1, state.Apply.RunningDegraded, "staging")
+	_, err := testDB.ExecContext(ctx, `
+		UPDATE applies SET attempt = ?, updated_at = NOW() - INTERVAL 2 MINUTE WHERE id = ?
+	`, maxRecoveryAttempts, apply.ID)
+	require.NoError(t, err)
+
+	_, err = store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+		ApplyID: apply.ID, Deployment: "region-a", State: state.ApplyOperation.Failed,
+	})
+	require.NoError(t, err)
+	retryID, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+		ApplyID: apply.ID, Deployment: "region-b", State: state.ApplyOperation.FailedRetryable,
+	})
+	require.NoError(t, err)
+	setOperationAttempt(t, retryID, maxRecoveryAttempts)
+	_, err = testDB.ExecContext(ctx, `
+		UPDATE apply_operations SET updated_at = NOW() - INTERVAL 2 MINUTE WHERE id = ?
+	`, retryID)
+	require.NoError(t, err)
+
+	claimed, err := store.ApplyOperations().FindNextApplyOperation(ctx, "test-operator")
+	require.NoError(t, err)
+	assert.Nil(t, claimed, "a paused operation under a degraded rollout must park once the retry budget is spent, however stale its rows")
+
+	assertApplyOperationState(t, store, retryID, state.ApplyOperation.FailedRetryable)
+	persistedApply, err := store.Applies().Get(ctx, apply.ID)
+	require.NoError(t, err)
+	require.NotNil(t, persistedApply)
+	assert.Equal(t, maxRecoveryAttempts, persistedApply.Attempt, "a parked retry is not charged again")
 }
 
 // TestApplyOperationStore_FindNextApplyOperation_SingleOpRedispatchDoesNotConsumeParentBudget
-// verifies OC-5 Part B2's guard: a single-operation apply's parent attempt is
-// incremented by the ClaimApplyByID its drive performs, so the operation claim
-// must NOT also bump it — doing so would double-count the budget. The
-// EXISTS-sibling guard keeps the redispatch charge to multi-op applies only.
+// verifies OC-5 Part B2's guard: a single-operation apply with tasks is driven
+// under the parent lease, whose ClaimApplyByID increments the parent attempt,
+// so the operation claim must NOT also bump it — doing so would double-count
+// the budget.
 func TestApplyOperationStore_FindNextApplyOperation_SingleOpRedispatchDoesNotConsumeParentBudget(t *testing.T) {
 	clearTables(t)
 	ctx := t.Context()
@@ -1990,11 +2240,14 @@ func TestApplyOperationStore_FindNextApplyOperation_SingleOpRedispatchDoesNotCon
 		ApplyID: apply.ID, Deployment: "region-a", State: state.ApplyOperation.FailedRetryable,
 	})
 	require.NoError(t, err)
+	task := createRetryableReapTask(t, store, apply, "task_op_singleop_budget", "users", state.Task.FailedRetryable, "copy failed")
+	attachTaskToOperation(t, store, task.TaskIdentifier, id)
 
 	claimed, err := store.ApplyOperations().FindNextApplyOperation(ctx, "test-operator")
 	require.NoError(t, err)
 	require.NotNil(t, claimed)
 	assert.Equal(t, id, claimed.ID)
+	assert.Equal(t, state.ApplyOperation.FailedRetryable, claimed.State, "the parent claim, not the operation claim, moves a parent-lease retry")
 
 	persistedApply, err := store.Applies().Get(ctx, apply.ID)
 	require.NoError(t, err)
@@ -2002,11 +2255,122 @@ func TestApplyOperationStore_FindNextApplyOperation_SingleOpRedispatchDoesNotCon
 	assert.Equal(t, maxRecoveryAttempts-1, persistedApply.Attempt, "a single-op apply's retry budget is charged by ClaimApplyByID, not by the operation claim")
 }
 
+// A lone attached operation is still driven under the operation lease when its
+// generation manifest expects another operation that has not attached, or when
+// it has no tasks to drive a parent claim from. The parent stays owned by the
+// rollout projection in both cases, so its redispatch claim raises the parent's
+// attempt and moves the row to running exactly as a multi-operation one does.
+// Left failed_retryable, the row would be re-leased on every poll and the
+// budget would never advance, so the retry would never expire.
+func TestApplyOperationStore_FindNextApplyOperation_OperationLeaseRedispatchOfALoneOperation(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		manifest []string
+		withTask bool
+	}{
+		{name: "manifest expects an unattached operation", manifest: []string{"target-001", "target-002"}, withTask: true},
+		{name: "operation has no tasks"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearTables(t)
+			ctx := t.Context()
+			store := NewMySQL(testDB)
+
+			lock := createTestLock(t, store, "testdb", "mysql")
+			apply := createTestApplyWithStateAndEnv(t, store, lock, "apply_op_lone_lease", 1, state.Apply.FailedRetryable, "staging")
+			var manifest any
+			if tc.manifest != nil {
+				encoded, err := json.Marshal(tc.manifest)
+				require.NoError(t, err)
+				manifest = string(encoded)
+			}
+			_, err := testDB.ExecContext(ctx, `
+				UPDATE applies SET attempt = ?, expected_operation_keys = ?, updated_at = NOW() WHERE id = ?
+			`, maxRecoveryAttempts-1, manifest, apply.ID)
+			require.NoError(t, err)
+
+			id, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+				ApplyID: apply.ID, Deployment: "region-a", OperationKey: "target-002", Target: "target-002",
+				State: state.ApplyOperation.FailedRetryable, ErrorMessage: "dispatch failed",
+			})
+			require.NoError(t, err)
+			setOperationAttempt(t, id, maxRecoveryAttempts-1)
+			if tc.withTask {
+				task := createRetryableReapTask(t, store, apply, "task_op_lone_lease", "users", state.Task.FailedRetryable, "copy failed")
+				attachTaskToOperation(t, store, task.TaskIdentifier, id)
+			}
+
+			claimed, err := store.ApplyOperations().FindNextApplyOperation(ctx, "driver-a")
+			require.NoError(t, err)
+			require.NotNil(t, claimed)
+			assert.Equal(t, id, claimed.ID)
+			assert.Equal(t, state.ApplyOperation.Running, claimed.State)
+
+			persisted, err := store.ApplyOperations().Get(ctx, id)
+			require.NoError(t, err)
+			require.NotNil(t, persisted)
+			assert.Equal(t, state.ApplyOperation.Running, persisted.State)
+			assert.Empty(t, persisted.ErrorMessage)
+
+			persistedApply, err := store.Applies().Get(ctx, apply.ID)
+			require.NoError(t, err)
+			require.NotNil(t, persistedApply)
+			assert.Equal(t, maxRecoveryAttempts, persistedApply.Attempt, "an operation-lease redispatch raises the parent to the operation's own attempt")
+
+			again, err := store.ApplyOperations().FindNextApplyOperation(ctx, "driver-b")
+			require.NoError(t, err)
+			assert.Nil(t, again, "the claim never re-leases the row driver-a is resuming")
+		})
+	}
+}
+
+// An outage leaves more of a rollout's targets failed_retryable than the
+// apply's driver cap. The retry sweep redispatches only the cap's worth at
+// once; the rest wait for a slot instead of each taking a driver.
+func TestApplyOperationStore_FindNextApplyOperation_RedispatchHonorsTheDriverCap(t *testing.T) {
+	clearTables(t)
+	ctx := t.Context()
+	store := NewMySQL(testDB)
+
+	lock := createTestLock(t, store, "testdb", "mysql")
+	apply := createTestApplyWithStateAndEnv(t, store, lock, "apply_op_redispatch_cap", 1, state.Apply.FailedRetryable, "staging")
+	targets := storage.DefaultMaxDriversPerApply + 1
+	for i := range targets {
+		key := fmt.Sprintf("orders-%03d/schema", i+1)
+		_, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+			ApplyID: apply.ID, Deployment: "region-a", OperationKey: key, Target: key,
+			State: state.ApplyOperation.FailedRetryable, ErrorMessage: "progress poll failed",
+		})
+		require.NoError(t, err)
+	}
+
+	claimed := 0
+	for i := range targets {
+		op, err := store.ApplyOperations().FindNextApplyOperation(ctx, fmt.Sprintf("driver-%d", i))
+		require.NoError(t, err)
+		if op == nil {
+			break
+		}
+		claimed++
+	}
+	assert.Equal(t, storage.DefaultMaxDriversPerApply, claimed, "a retry sweep occupies exactly the cap's worth of drivers")
+
+	ops, err := store.ApplyOperations().ListByApply(ctx, apply.ID)
+	require.NoError(t, err)
+	waiting := 0
+	for _, op := range ops {
+		if op.State == state.ApplyOperation.FailedRetryable {
+			waiting++
+		}
+	}
+	assert.Equal(t, targets-storage.DefaultMaxDriversPerApply, waiting, "the rest stay failed_retryable for a later slot")
+}
+
 // TestApplyOperationStore_FindNextApplyOperation_RedispatchAdvancesOperationAttempt
 // verifies that re-claiming a failed_retryable operation — its deliberate
 // redispatch — advances the operation's own attempt counter, both on the
-// returned row and as persisted. This is the per-operation dispatch generation
-// the operation-scoped idempotency key rotates on.
+// returned row and as persisted. The count records the operation's own
+// retries; the dispatch idempotency key does not read it.
 func TestApplyOperationStore_FindNextApplyOperation_RedispatchAdvancesOperationAttempt(t *testing.T) {
 	clearTables(t)
 	ctx := t.Context()
@@ -2038,8 +2402,8 @@ func TestApplyOperationStore_FindNextApplyOperation_RedispatchAdvancesOperationA
 
 // TestApplyOperationStore_FindNextApplyOperation_SiblingRedispatchLeavesOperationAttempt
 // verifies the operation attempt is operation-local: redispatching one
-// failed_retryable operation advances the shared parent attempt but never a
-// sibling operation's own attempt. This is what keeps a sibling's idempotency
+// failed_retryable operation advances its own attempt but never a sibling
+// operation's, and the parent keeps the higher attempt it already recorded. This is what keeps a sibling's idempotency
 // key stable while it sits in its dispatch-then-crash window, so it is not
 // dispatched a second time when an unrelated operation retries.
 func TestApplyOperationStore_FindNextApplyOperation_SiblingRedispatchLeavesOperationAttempt(t *testing.T) {
@@ -2074,7 +2438,7 @@ func TestApplyOperationStore_FindNextApplyOperation_SiblingRedispatchLeavesOpera
 	persistedApply, err := store.Applies().Get(ctx, apply.ID)
 	require.NoError(t, err)
 	require.NotNil(t, persistedApply)
-	assert.Equal(t, maxRecoveryAttempts, persistedApply.Attempt, "the shared parent attempt advances on the redispatch")
+	assert.Equal(t, maxRecoveryAttempts-1, persistedApply.Attempt, "a redispatch raises the parent only to the redispatched operation's own attempt")
 
 	sibling, err := store.ApplyOperations().Get(ctx, siblingID)
 	require.NoError(t, err)
@@ -2165,7 +2529,7 @@ func TestApplyOperationStore_FindNextApplyOperation_FailedRetryableCrashRecovery
 }
 
 // TestApplyOperationStore_FindNextApplyOperation_SkipsFailedRetryableBudgetExhausted
-// verifies the recovery budget is enforced: once the parent apply's attempt
+// verifies the recovery budget is enforced: once the operation's own attempt
 // count reaches the limit, the failed_retryable operation is no longer
 // reclaimable and stays quiet rather than being re-claimed forever.
 func TestApplyOperationStore_FindNextApplyOperation_SkipsFailedRetryableBudgetExhausted(t *testing.T) {
@@ -2180,10 +2544,11 @@ func TestApplyOperationStore_FindNextApplyOperation_SkipsFailedRetryableBudgetEx
 	`, maxRecoveryAttempts, apply.ID)
 	require.NoError(t, err)
 
-	_, err = store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+	id, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
 		ApplyID: apply.ID, Deployment: "region-a", State: state.ApplyOperation.FailedRetryable,
 	})
 	require.NoError(t, err)
+	setOperationAttempt(t, id, maxRecoveryAttempts)
 
 	claimed, err := store.ApplyOperations().FindNextApplyOperation(ctx, "test-operator")
 	require.NoError(t, err)
@@ -2366,6 +2731,70 @@ func TestApplyOperationStore_FindNextApplyOperation_FailedRetryableCrashRecovery
 	require.NotNil(t, persisted)
 	assert.Equal(t, "driver-a", persisted.LeaseOwner, "the recovering driver keeps the operation lease")
 	assert.Equal(t, first.LeaseToken, persisted.LeaseToken, "the recovering driver's lease token must not be rotated out from under it")
+}
+
+// A failed_retryable apply is due for its retry, and driver-a leases its
+// operation. driver-b polls before driver-a's parent claim commits. It must not
+// rotate driver-a's lease, or driver-a's first write under the retry is refused
+// and the retry waits out a staleness window. A lease driver-a gives back, or
+// one that goes stale because driver-a died, is driver-b's to take. Both
+// storage dialects hold the gate.
+func TestApplyOperationStore_FindNextApplyOperation_FailedRetryableRedispatchAdmitsOneDriver(t *testing.T) {
+	t.Run("MySQL", func(t *testing.T) {
+		clearTables(t)
+		testFailedRetryableRedispatchAdmitsOneDriver(t, NewMySQL(testDB))
+	})
+	t.Run("PostgreSQL", func(t *testing.T) {
+		_, db := testutil.StartPostgres(t, "retry_claim_lease")
+		applyPostgresTestSchema(t, db)
+		testFailedRetryableRedispatchAdmitsOneDriver(t, NewPostgres(db))
+	})
+}
+
+func testFailedRetryableRedispatchAdmitsOneDriver(t *testing.T, store *Storage) {
+	ctx := t.Context()
+	lock := storagetest.CreateLock(t, store, "testdb", storage.DatabaseTypeMySQL)
+	apply := storagetest.CreateApplyWithStateAndEnv(t, store, lock, "apply_op_fr_redispatch_one_driver", 1, state.Apply.FailedRetryable, "staging")
+	_, err := store.db.ExecContext(ctx, `UPDATE applies SET attempt = ?, updated_at = ? WHERE id = ?`,
+		maxRecoveryAttempts-1, time.Now().UTC(), apply.ID)
+	require.NoError(t, err)
+	id, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+		ApplyID: apply.ID, Deployment: "region-a", State: state.ApplyOperation.FailedRetryable,
+	})
+	require.NoError(t, err)
+	task := createRetryableReapTask(t, store, apply, "task_op_fr_redispatch_one_driver", "users", state.Task.FailedRetryable, "validate failed")
+	attachTaskToOperation(t, store, task.TaskIdentifier, id)
+
+	first, err := store.ApplyOperations().FindNextApplyOperation(ctx, "driver-a")
+	require.NoError(t, err)
+	require.NotNil(t, first, "the retry must be claimable")
+	require.Equal(t, id, first.ID)
+
+	second, err := store.ApplyOperations().FindNextApplyOperation(ctx, "driver-b")
+	require.NoError(t, err)
+	assert.Nil(t, second, "a peer must not re-lease an operation another driver just claimed for its retry")
+	persisted, err := store.ApplyOperations().Get(ctx, id)
+	require.NoError(t, err)
+	require.NotNil(t, persisted)
+	assert.Equal(t, "driver-a", persisted.LeaseOwner)
+	assert.Equal(t, first.LeaseToken, persisted.LeaseToken, "the claiming driver's lease token must not be rotated")
+
+	released, err := store.ApplyOperations().ReleaseClaim(ctx, first.Lease())
+	require.NoError(t, err)
+	require.True(t, released)
+	handedOff, err := store.ApplyOperations().FindNextApplyOperation(ctx, "driver-b")
+	require.NoError(t, err)
+	require.NotNil(t, handedOff, "a released retry must be claimable on the next poll")
+	assert.Equal(t, "driver-b", handedOff.LeaseOwner)
+
+	// driver-b dies holding the lease: the row is taken once its heartbeat is
+	// stale.
+	backdateOperationHeartbeat(t, store, id, 2*storage.ApplyLeaseStaleAfter)
+	recovered, err := store.ApplyOperations().FindNextApplyOperation(ctx, "driver-c")
+	require.NoError(t, err)
+	require.NotNil(t, recovered, "a retry whose claimant died must be claimable once its lease is stale")
+	assert.Equal(t, "driver-c", recovered.LeaseOwner)
+	assert.Equal(t, state.ApplyOperation.FailedRetryable, recovered.State)
 }
 
 // TestApplyOperationStore_FindNextApplyOperation_FailedRetryableCrashRecoveryHandsOffOnRelease
@@ -2928,10 +3357,10 @@ func TestApplyOperationStore_FindNextApplyOperation_CapsDeferredDeploy(t *testin
 }
 
 // TestApplyOperationStore_FindNextApplyOperation_CountsRetryingSiblings verifies
-// that operations being retried count against the cap. A redispatched operation
-// keeps its failed_retryable state for the whole drive, so a driver is occupying
-// it the entire time — leaving it out of the count would let a retry sweep run
-// an apply at twice its configured cap.
+// that failed_retryable operations a driver holds count against the cap. A
+// crash-recovery re-lease leaves the row failed_retryable for its whole drive,
+// so a driver is occupying it the entire time — leaving it out of the count
+// would let a retry sweep run an apply at twice its configured cap.
 func TestApplyOperationStore_FindNextApplyOperation_CountsRetryingSiblings(t *testing.T) {
 	clearTables(t)
 	ctx := t.Context()
@@ -3098,6 +3527,58 @@ func TestApplyOperationStore_FindNextApplyOperation_HaltsOnFailedSibling(t *test
 	claimed, err := store.ApplyOperations().FindNextApplyOperation(ctx, "test-operator")
 	require.NoError(t, err)
 	assert.Nil(t, claimed, "later siblings must not be claimed once an earlier deployment failed")
+}
+
+// TestApplyOperationStore_FindNextApplyOperation_DispatchedApplyLeavesShardFailuresToTheDispatcher
+// covers one target whose change runs on two shards, one failed and one
+// pending, under the halt default. On an apply ordered here the pending shard
+// never starts. On an apply a dispatcher created, the pending shard arrived as
+// its own dispatch once the dispatcher decided it may start, so it starts.
+// The storage parity suite covers the same-member failure gate per policy.
+func TestApplyOperationStore_FindNextApplyOperation_DispatchedApplyLeavesShardFailuresToTheDispatcher(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		idempotencyKey string
+		wantClaimed    bool
+	}{
+		{name: "apply ordered here", wantClaimed: false},
+		{name: "dispatched apply", idempotencyKey: "schemabot:v1:dispatched", wantClaimed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearTables(t)
+			ctx := t.Context()
+			store := NewMySQL(testDB)
+
+			lock := createTestLock(t, store, "testdb", "mysql")
+			apply := createTestApply(t, store, lock, "apply_op_failed_shard", 1)
+			if tc.idempotencyKey != "" {
+				_, err := testDB.ExecContext(ctx, `UPDATE applies SET idempotency_key = ? WHERE id = ?`, tc.idempotencyKey, apply.ID)
+				require.NoError(t, err)
+			}
+
+			_, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+				ApplyID: apply.ID, Deployment: "default", Target: "orders-001",
+				OperationKey: "commerce/-80/orders", OperationKind: storage.ApplyOperationKindWork,
+				State: state.ApplyOperation.Failed, OnFailure: storage.OnFailureHalt,
+			})
+			require.NoError(t, err)
+			pendingID, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+				ApplyID: apply.ID, Deployment: "default", Target: "orders-001",
+				OperationKey: "commerce/80-/orders", OperationKind: storage.ApplyOperationKindWork,
+				OnFailure: storage.OnFailureHalt,
+			})
+			require.NoError(t, err)
+
+			claimed, err := store.ApplyOperations().FindNextApplyOperation(ctx, "test-operator")
+			require.NoError(t, err)
+			if !tc.wantClaimed {
+				assert.Nil(t, claimed, "a shard of an apply ordered here never starts after its sibling shard failed")
+				return
+			}
+			require.NotNil(t, claimed, "a dispatched shard starts when it arrives; the dispatcher already admitted it")
+			assert.Equal(t, pendingID, claimed.ID)
+		})
+	}
 }
 
 // TestApplyOperationStore_FindNextApplyOperation_OnFailureContinueClaimsPastFailedSibling
@@ -3567,42 +4048,119 @@ func TestApplyOperationStore_FindNextApplyOperation_ParallelClaimsPastRunningSib
 	assert.Equal(t, "region-b", claimed.Deployment)
 }
 
-// TestApplyOperationStore_FindNextApplyOperation_ParallelClaimsPastFailedSibling
-// verifies that parallel drops copy-phase ordering entirely: a terminal-failed
-// earlier sibling does not block a later deployment's copy start, because the
-// copy gate has no earlier-sibling arm for parallel at all. Cutover ordering
-// (where halt-on-failure still applies) is enforced separately on the cutover
-// claim path.
-func TestApplyOperationStore_FindNextApplyOperation_ParallelClaimsPastFailedSibling(t *testing.T) {
-	clearTables(t)
-	ctx := t.Context()
-	store := NewMySQL(testDB)
+// TestApplyOperationStore_FindNextApplyOperation_DispatchedApplyLeavesMemberOrderToTheDispatcher
+// verifies that the copy-start gate between rollout members applies only
+// where the members were ordered: on an apply a dispatcher created (it carries
+// the dispatch's idempotency key), each member target arrives as its own
+// dispatch once the dispatcher has decided it may start, under the default
+// rolling policy the data plane's operations carry. Gating it again here
+// would serialize a parallel rollout and could strand a member behind a
+// sibling the dispatcher has already let fail. A keyless apply keeps the gate.
+func TestApplyOperationStore_FindNextApplyOperation_DispatchedApplyLeavesMemberOrderToTheDispatcher(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		idempotencyKey string
+		wantClaimed    bool
+	}{
+		{name: "apply ordered here", wantClaimed: false},
+		{name: "dispatched apply", idempotencyKey: "schemabot:v1:dispatched", wantClaimed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearTables(t)
+			ctx := t.Context()
+			store := NewMySQL(testDB)
 
-	lock := createTestLock(t, store, "testdb", "mysql")
-	apply := createTestApply(t, store, lock, "apply_op_parallel_failed", 1)
+			lock := createTestLock(t, store, "testdb", "mysql")
+			apply := createTestApply(t, store, lock, "apply_op_member_order", 1)
+			if tc.idempotencyKey != "" {
+				_, err := testDB.ExecContext(ctx, `UPDATE applies SET idempotency_key = ? WHERE id = ?`, tc.idempotencyKey, apply.ID)
+				require.NoError(t, err)
+			}
 
-	failedID, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
-		ApplyID: apply.ID, Deployment: "region-a",
-		State: state.ApplyOperation.Failed, CutoverPolicy: storage.CutoverPolicyParallel,
-	})
-	require.NoError(t, err)
-	regionBID, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
-		ApplyID: apply.ID, Deployment: "region-b", CutoverPolicy: storage.CutoverPolicyParallel,
-	})
-	require.NoError(t, err)
+			// payments-001 is still copying (running, fresh so not
+			// stale-reclaimable); payments-002 is pending behind it. Both
+			// leave CutoverPolicy unset, so it resolves to rolling.
+			_, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+				ApplyID: apply.ID, Deployment: "default", Target: "payments-001", OperationKey: "payments-001",
+				State: state.ApplyOperation.Running,
+			})
+			require.NoError(t, err)
+			secondID, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+				ApplyID: apply.ID, Deployment: "default", Target: "payments-002", OperationKey: "payments-002",
+			})
+			require.NoError(t, err)
 
-	// Backdate the failed row so staleness can't be confused with the reason the
-	// later row is claimable; parallel claims past it on copy regardless.
-	_, err = testDB.ExecContext(ctx, `
-		UPDATE apply_operations SET updated_at = NOW() - INTERVAL 1 HOUR WHERE id = ?
-	`, failedID)
-	require.NoError(t, err)
+			claimed, err := store.ApplyOperations().FindNextApplyOperation(ctx, "test-operator")
+			require.NoError(t, err)
+			if !tc.wantClaimed {
+				assert.Nil(t, claimed, "a rolling member of an apply ordered here waits for the earlier member to complete")
+				return
+			}
+			require.NotNil(t, claimed, "a dispatched member starts when it arrives; the dispatcher already ordered it")
+			assert.Equal(t, secondID, claimed.ID)
+			assert.Equal(t, "payments-002", claimed.Target)
+		})
+	}
+}
 
-	claimed, err := store.ApplyOperations().FindNextApplyOperation(ctx, "test-operator")
-	require.NoError(t, err)
-	require.NotNil(t, claimed, "parallel must let a later deployment copy past a failed earlier sibling")
-	assert.Equal(t, regionBID, claimed.ID)
-	assert.Equal(t, "region-b", claimed.Deployment)
+// TestApplyOperationStore_FindNextApplyOperation_DispatchedMemberFinalizerLeavesMemberOrderToTheDispatcher
+// verifies the finalizer start gate's half of the same rule. payments-002's
+// work has completed and its group_finalizer is pending while payments-001 is
+// still copying. On an apply a dispatcher created, payments-002's finalizer
+// starts, since the dispatcher already ordered the members; on an apply
+// ordered here it waits for payments-001. Either way it still waits for its
+// own target's work, which member order never relaxes.
+func TestApplyOperationStore_FindNextApplyOperation_DispatchedMemberFinalizerLeavesMemberOrderToTheDispatcher(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		idempotencyKey string
+		ownWorkState   string
+		wantClaimed    bool
+	}{
+		{name: "apply ordered here", ownWorkState: state.ApplyOperation.Completed, wantClaimed: false},
+		{name: "dispatched apply", idempotencyKey: "schemabot:v1:dispatched", ownWorkState: state.ApplyOperation.Completed, wantClaimed: true},
+		{name: "dispatched apply with its own work still copying", idempotencyKey: "schemabot:v1:dispatched", ownWorkState: state.ApplyOperation.Running, wantClaimed: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearTables(t)
+			ctx := t.Context()
+			store := NewMySQL(testDB)
+
+			lock := createTestLock(t, store, "testdb", "mysql")
+			apply := createTestApply(t, store, lock, "apply_op_member_finalizer_order", 1)
+			if tc.idempotencyKey != "" {
+				_, err := testDB.ExecContext(ctx, `UPDATE applies SET idempotency_key = ? WHERE id = ?`, tc.idempotencyKey, apply.ID)
+				require.NoError(t, err)
+			}
+
+			_, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+				ApplyID: apply.ID, Deployment: "default", Target: "payments-001", OperationKey: "payments-001",
+				State: state.ApplyOperation.Running,
+			})
+			require.NoError(t, err)
+			_, err = store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+				ApplyID: apply.ID, Deployment: "default", Target: "payments-002", OperationKey: "payments-002",
+				State: tc.ownWorkState,
+			})
+			require.NoError(t, err)
+			finalizerID, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+				ApplyID: apply.ID, Deployment: "default", Target: "payments-002",
+				OperationKey:  storage.TargetOperationKey("payments-002", "group_finalizer"),
+				OperationKind: storage.ApplyOperationKindGroupFinalizer,
+			})
+			require.NoError(t, err)
+
+			claimed, err := store.ApplyOperations().FindNextApplyOperation(ctx, "test-operator")
+			require.NoError(t, err)
+			if !tc.wantClaimed {
+				assert.Nil(t, claimed, "payments-002's finalizer must wait")
+				return
+			}
+			require.NotNil(t, claimed, "a dispatched member's finalizer starts once its own work has completed")
+			assert.Equal(t, finalizerID, claimed.ID)
+			assert.Equal(t, storage.ApplyOperationKindGroupFinalizer, claimed.OperationKind)
+		})
+	}
 }
 
 // TestApplyOperationStore_FindNextApplyOperation_BarrierHaltsOnFailedSibling
@@ -3937,6 +4495,80 @@ func TestApplyOperationStore_FindNextApplyOperationCutover_BlocksOnSiblingInReve
 	require.NoError(t, err)
 	require.NotNil(t, next, "region-b must be claimable once region-a completes")
 	assert.Equal(t, "region-b", next.Deployment)
+}
+
+// TestApplyOperationStore_FindNextApplyOperationCutover_TakesParkedTargetsWhenReady
+// verifies that the parked targets of one deployment cut over in list order
+// without waiting for one another: an earlier target that is still cutting
+// over does not hold a later one, and only the per-apply cutover cap bounds
+// how many cut over at once.
+func TestApplyOperationStore_FindNextApplyOperationCutover_TakesParkedTargetsWhenReady(t *testing.T) {
+	clearTables(t)
+	ctx := t.Context()
+	store := NewMySQL(testDB)
+
+	lock := createTestLock(t, store, "testdb", "mysql")
+	apply := createTestApply(t, store, lock, "apply_op_cutover_targets_ready", 1)
+
+	require.Equal(t, 2, storage.DefaultMaxDriversPerApply, "the scenario fills the cutover cap with shop-001 and shop-002")
+	targets := []string{"shop-001", "shop-002", "shop-003"}
+	ids := make([]int64, len(targets))
+	for i, target := range targets {
+		id, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+			ApplyID: apply.ID, Deployment: "shop", Target: target, OperationKey: target, State: state.ApplyOperation.WaitingForCutover,
+			CutoverPolicy: storage.CutoverPolicyBarrier,
+		})
+		require.NoError(t, err)
+		ids[i] = id
+	}
+
+	for i, target := range targets[:2] {
+		claimed, err := store.ApplyOperations().FindNextApplyOperationCutover(ctx, "cutover-operator")
+		require.NoError(t, err)
+		require.NotNil(t, claimed, "cutover %q is claimable while earlier targets are still cutting over", target)
+		assert.Equal(t, ids[i], claimed.ID)
+		assert.Equal(t, target, claimed.Target)
+	}
+
+	capped, err := store.ApplyOperations().FindNextApplyOperationCutover(ctx, "cutover-operator")
+	require.NoError(t, err)
+	assert.Nil(t, capped, "shop-003 waits while the apply is at its cutover cap")
+
+	require.NoError(t, store.ApplyOperations().MarkCompleted(ctx, ids[0]))
+	last, err := store.ApplyOperations().FindNextApplyOperationCutover(ctx, "cutover-operator")
+	require.NoError(t, err)
+	require.NotNil(t, last, "shop-003 cuts over once a cutover slot frees")
+	assert.Equal(t, "shop-003", last.Target)
+}
+
+// TestApplyOperationStore_FindNextApplyOperationCutover_TargetDoesNotWaitOnRevertWindow
+// verifies that an earlier target of the same deployment in its revert window
+// does not hold a later target's cutover. The window can stay open for a long
+// time, and the later target's copy is ready, so it cuts over without waiting
+// for the window to close.
+func TestApplyOperationStore_FindNextApplyOperationCutover_TargetDoesNotWaitOnRevertWindow(t *testing.T) {
+	clearTables(t)
+	ctx := t.Context()
+	store := NewMySQL(testDB)
+
+	lock := createTestLock(t, store, "testdb", "mysql")
+	apply := createTestApply(t, store, lock, "apply_op_cutover_target_revert", 1)
+
+	_, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+		ApplyID: apply.ID, Deployment: "shop", Target: "shop-001", OperationKey: "shop-001", State: state.ApplyOperation.RevertWindow,
+		CutoverPolicy: storage.CutoverPolicyBarrier,
+	})
+	require.NoError(t, err)
+	_, err = store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+		ApplyID: apply.ID, Deployment: "shop", Target: "shop-002", OperationKey: "shop-002", State: state.ApplyOperation.WaitingForCutover,
+		CutoverPolicy: storage.CutoverPolicyBarrier,
+	})
+	require.NoError(t, err)
+
+	claimed, err := store.ApplyOperations().FindNextApplyOperationCutover(ctx, "cutover-operator")
+	require.NoError(t, err)
+	require.NotNil(t, claimed, "shop-002 cuts over while shop-001 is in its revert window")
+	assert.Equal(t, "shop-002", claimed.Target)
 }
 
 // TestApplyOperationStore_FindNextApplyOperationCutover_HaltsOnFailedSibling
@@ -4600,6 +5232,20 @@ func TestApplyOperationStore_LeaseGuardsWrites(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, resumeAfterCurrent)
 	assert.Equal(t, "current-context", resumeAfterCurrent.EngineResumeContext)
+
+	progressID := createApplyOperationForLeaseTest(t, store, apply.ID, "op-progress-metadata")
+	stampOperationLease(t, progressID, "driver", "op-token")
+	invalidProgressCtx := storage.WithOperationLease(ctx, storage.OperationLease{ApplyID: apply.ID, OperationID: progressID, Owner: "driver"})
+	require.ErrorIs(t, store.ApplyOperations().SaveProgressMetadata(invalidProgressCtx, progressID, map[string]string{"step": "1"}), storage.ErrApplyLeaseLost)
+	require.ErrorIs(t, store.ApplyOperations().SaveProgressMetadata(staleCtx, progressID, map[string]string{"step": "2"}), storage.ErrApplyLeaseLost)
+	require.NoError(t, store.ApplyOperations().SaveProgressMetadata(currentCtx, progressID, nil))
+	progressAfterCurrent, err := store.ApplyOperations().Get(ctx, progressID)
+	require.NoError(t, err)
+	require.NotNil(t, progressAfterCurrent)
+	parsedProgressMetadata, err := progressAfterCurrent.ParseProgressMetadata()
+	require.NoError(t, err)
+	assert.NotNil(t, parsedProgressMetadata)
+	assert.Empty(t, parsedProgressMetadata)
 	assert.JSONEq(t, `{"deploy_request_id":456}`, resumeAfterCurrent.EngineResumeMetadata)
 
 	otherID := createApplyOperationForLeaseTest(t, store, otherApply.ID, "region-other")
@@ -4719,6 +5365,11 @@ func TestApplyOperationStore_OperationLeaseGuardsWrites(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, resumeAfterCurrent)
 	assert.Equal(t, "current-context", resumeAfterCurrent.EngineResumeContext)
+
+	progressID := createApplyOperationForLeaseTest(t, store, apply.ID, "op-progress-metadata")
+	stampOperationLease(t, progressID, "driver", "op-token")
+	require.ErrorIs(t, store.ApplyOperations().SaveProgressMetadata(opCtx(progressID, "stale-op-token"), progressID, map[string]string{"step": "2"}), storage.ErrApplyLeaseLost)
+	require.NoError(t, store.ApplyOperations().SaveProgressMetadata(opCtx(progressID, "op-token"), progressID, map[string]string{"step": "2"}))
 
 	// Operation lease takes precedence: even with a current apply lease also on
 	// the context, a stale operation token must fail closed.
@@ -4936,6 +5587,55 @@ func TestApplyOperationStore_FindNextApplyOperation_PendingStopGateHaltsSibling(
 	claimed, err := store.ApplyOperations().FindNextApplyOperation(ctx, "test-operator")
 	require.NoError(t, err)
 	assert.Nil(t, claimed, "a pending stop must halt the next sibling even under on_failure continue")
+}
+
+// TestApplyOperationStore_FindNextApplyOperation_PendingCancelGateHoldsSibling
+// verifies that a pending cancel keeps the next member of a rollout from
+// starting: when one deployment completes and hands off to the next while a
+// cancel is pending, the pending sibling is not claimed, so no engine work
+// begins on a rollout the operator has asked to cancel.
+func TestApplyOperationStore_FindNextApplyOperation_PendingCancelGateHoldsSibling(t *testing.T) {
+	clearTables(t)
+	ctx := t.Context()
+	store := NewMySQL(testDB)
+
+	lock := createTestLock(t, store, "testdb", "mysql")
+	apply := createTestApplyWithStateAndEnv(t, store, lock, "apply_op_cancel_gate", 1, state.Apply.Running, "staging")
+
+	completed, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+		ApplyID: apply.ID, Deployment: "region-a", State: state.ApplyOperation.Completed, OnFailure: storage.OnFailureHalt,
+	})
+	require.NoError(t, err)
+	_, err = store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+		ApplyID: apply.ID, Deployment: "region-b", OnFailure: storage.OnFailureHalt,
+	})
+	require.NoError(t, err)
+	// Backdate the completed row so staleness can't be the reason region-b is held.
+	_, err = testDB.ExecContext(ctx, `
+		UPDATE apply_operations SET updated_at = NOW() - INTERVAL 1 HOUR WHERE id = ?
+	`, completed)
+	require.NoError(t, err)
+
+	claimed, err := store.ApplyOperations().FindNextApplyOperation(ctx, "test-operator")
+	require.NoError(t, err)
+	require.NotNil(t, claimed, "without a cancel, region-b is the next member to claim")
+	require.Equal(t, "region-b", claimed.Deployment)
+	_, err = testDB.ExecContext(ctx, `
+		UPDATE apply_operations SET state = ?, lease_owner = '', lease_token = '', started_at = NULL WHERE id = ?
+	`, state.ApplyOperation.Pending, claimed.ID)
+	require.NoError(t, err)
+
+	_, _, err = store.ControlRequests().RequestPending(ctx, &storage.ApplyControlRequest{
+		ApplyID:     apply.ID,
+		Operation:   storage.ControlOperationCancel,
+		Status:      storage.ControlRequestPending,
+		RequestedBy: "operator",
+	})
+	require.NoError(t, err)
+
+	claimed, err = store.ApplyOperations().FindNextApplyOperation(ctx, "test-operator")
+	require.NoError(t, err)
+	assert.Nil(t, claimed, "a pending cancel must keep the next member from starting")
 }
 
 // TestApplyOperationStore_FindNextApplyOperation_PendingStopDoesNotBlockStaleRecovery
@@ -5162,6 +5862,36 @@ func TestApplyOperationStore_ReapStranded_RespectsLimit(t *testing.T) {
 	assert.Equal(t, third.ID, settled[0].Operation.ID)
 }
 
+// The reaper mirrors a failed parent's explanation onto the operation it
+// settles. An explanation past the column's width is stored cut to fit, so the
+// settle lands instead of being refused on every sweep. The parent row stored
+// its own message cut already, so the long message is given in the parent the
+// sweep read rather than written to the parent row.
+func TestApplyOperationStore_ReapStranded_CutsAnOverLongParentFailureToFit(t *testing.T) {
+	clearTables(t)
+	ctx := t.Context()
+	store := NewMySQL(testDB)
+
+	lock := createTestLock(t, store, "stranded_long_failure_db", "mysql")
+	parent := createTestApplyWithStateAndEnv(t, store, lock, "apply_stranded_long_failure", 1, state.Apply.Failed, "staging")
+	backdateApplyUpdatedAt(t, parent.ID, strandedParentQuiescence+time.Minute)
+	op := insertPendingOperation(t, store, parent.ID, "region-a")
+	stranded, err := store.ApplyOperations().Get(ctx, op.ID)
+	require.NoError(t, err)
+	parent.ErrorMessage = "x" + strings.Repeat("é", 40_000)
+
+	settledRow, err := store.applyOperations.reapStrandedOperation(ctx, stranded, parent)
+	require.NoError(t, err, "settling under a parent with a long failure message is stored")
+	assert.True(t, settledRow)
+	reloaded, err := store.ApplyOperations().Get(ctx, op.ID)
+	require.NoError(t, err)
+	require.NotNil(t, reloaded)
+	assert.Equal(t, state.ApplyOperation.Failed, reloaded.State)
+	want := "x" + strings.Repeat("é", 32_765) + "…"
+	assert.Equal(t, len(want), len(reloaded.ErrorMessage), "stored length in bytes")
+	assert.True(t, want == reloaded.ErrorMessage, "the parent's failure is cut on a character boundary")
+}
+
 // Selection and the write are separate statements, so a driver can claim and
 // advance a row in between. The write is guarded on the row still being pending
 // and unleased, so the sweep skips it rather than overwriting a newer state.
@@ -5331,4 +6061,44 @@ func TestApplyOperationClaimOrderingIsIndexed(t *testing.T) {
 
 	assert.Equal(t, []string{"created_at", "id"}, indexColumns,
 		"the claim ordering needs an index on exactly its ordering pair, in that order")
+}
+
+// ListRecentTargets bounds a data plane's view of the targets it applied to by
+// when each apply was last written: a target whose applies were all last
+// written before the lookback drops out, while one with any apply written
+// inside the window stays, however old its other applies are, and so does one
+// whose only apply was created before the window but settled inside it.
+func TestApplyOperationStore_ListRecentTargetsWindow(t *testing.T) {
+	clearTables(t)
+	ctx := t.Context()
+	store := NewMySQL(testDB)
+
+	lock := createTestLock(t, store, "orders", storage.DatabaseTypeVitess)
+	seed := func(t *testing.T, applyID string, planID int64, target string, created, updated time.Duration) {
+		t.Helper()
+		apply := createTestApplyWithStateAndEnv(t, store, lock, applyID, planID, state.Apply.Completed, "staging")
+		_, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+			ApplyID: apply.ID, Deployment: "region-a", Target: target,
+		})
+		require.NoError(t, err)
+		_, err = testDB.ExecContext(ctx,
+			fmt.Sprintf(`UPDATE applies SET created_at = NOW() - INTERVAL %d SECOND, updated_at = NOW() - INTERVAL %d SECOND WHERE id = ?`,
+				int(created.Seconds()), int(updated.Seconds())),
+			apply.ID)
+		require.NoError(t, err)
+	}
+	day := 24 * time.Hour
+	seed(t, "apply_stale_only", 9101, "orders-stale", 40*day, 40*day)
+	seed(t, "apply_recent_old", 9102, "orders-recent", 40*day, 40*day)
+	seed(t, "apply_recent_new", 9103, "orders-recent", 2*day, 2*day)
+	// Created before the window but settled inside it: a branch its drive
+	// failed to delete at settlement must stay reachable for the window.
+	seed(t, "apply_settled_late", 9104, "orders-settled-late", 40*day, 1*day)
+
+	targets, err := store.ApplyOperations().ListRecentTargets(ctx, storage.DatabaseTypeVitess, 30*24*time.Hour)
+	require.NoError(t, err)
+	assert.Equal(t, []storage.AppliedTarget{
+		{Database: "orders", Environment: "staging", Target: "orders-recent"},
+		{Database: "orders", Environment: "staging", Target: "orders-settled-late"},
+	}, targets)
 }

@@ -61,7 +61,7 @@ func TestPullCmdLintIsOptIn(t *testing.T) {
 	assert.True(t, cli.Pull.Lint)
 }
 
-// Pull renders readable SQL for humans by default; -o json emits the full
+// Pull renders readable SQL for humans by default; -o json (or --json) emits the full
 // API response for scripts and tooling.
 func TestPullCmdOutputDefaultsToPretty(t *testing.T) {
 	var cli struct {
@@ -135,6 +135,85 @@ func TestFilterPullSchemaTablesKeepsSubstringMatches(t *testing.T) {
 	assert.Equal(t, int32(2), resp.TableCount)
 }
 
+// A table filter narrows what the pull describes, so the divergence report has
+// to be narrowed with it. Left alone it would name divergence in tables the
+// operator did not ask about, beside a schema that no longer contains them, and
+// each target's count would describe a different table set than the header.
+func TestFilterPullSchemaTablesNarrowsTargetDivergence(t *testing.T) {
+	resp := &apitypes.PullSchemaResponse{
+		Database:    "orders",
+		Environment: "production",
+		Namespaces: map[string]*apitypes.PulledNamespace{
+			"orders": {
+				Tables: map[string]string{
+					"users":         "CREATE TABLE `users` (`id` bigint NOT NULL);",
+					"user_settings": "CREATE TABLE `user_settings` (`id` bigint NOT NULL);",
+					"payments":      "CREATE TABLE `payments` (`id` bigint NOT NULL);",
+				},
+			},
+		},
+		TableCount: 3,
+		Targets: []*apitypes.TargetDivergence{
+			{Deployment: "eu", Target: "orders-001", TableCount: 3, Primary: true},
+			{Deployment: "eu", Target: "orders-002", TableCount: 3, DivergedTables: []apitypes.DivergedTable{
+				{Namespace: "orders", Table: "users", Difference: apitypes.DivergenceDiffers},
+				{Namespace: "orders", Table: "user_settings", Difference: apitypes.DivergenceOnlyOnPrimary},
+				{Namespace: "orders", Table: "receipts", Difference: apitypes.DivergenceOnlyOnTarget},
+				{Namespace: "orders", Table: "payments", Difference: apitypes.DivergenceDiffers},
+			}},
+			{Deployment: "eu", Target: "orders-003", TableCount: 3, DivergedTables: []apitypes.DivergedTable{
+				{Namespace: "orders", Table: "payments", Difference: apitypes.DivergenceDiffers},
+			}},
+		},
+	}
+
+	require.NoError(t, filterPullSchemaTables(resp, "user"))
+
+	require.Len(t, resp.Targets, 3)
+	assert.Equal(t, int32(2), resp.Targets[0].TableCount, "the primary's count is the filtered schema's")
+
+	diverged := resp.Targets[1]
+	assert.Equal(t, []apitypes.DivergedTable{
+		{Namespace: "orders", Table: "users", Difference: apitypes.DivergenceDiffers},
+		{Namespace: "orders", Table: "user_settings", Difference: apitypes.DivergenceOnlyOnPrimary},
+	}, diverged.DivergedTables, "divergence in tables the filter excluded must not be reported")
+	assert.Equal(t, int32(1), diverged.TableCount,
+		"the target holds the filtered tables the primary holds, less the one only the primary has")
+
+	converged := resp.Targets[2]
+	assert.Nil(t, converged.DivergedTables,
+		"a target whose only divergence was filtered out holds the same filtered schema as the primary")
+	assert.Equal(t, int32(2), converged.TableCount)
+}
+
+// A target whose entry selects namespaces holds only those, so its filtered
+// count covers the filtered tables of its own namespaces rather than every
+// namespace in the response.
+func TestFilterPullSchemaTablesCountsOnlyTheNamespacesATargetHolds(t *testing.T) {
+	resp := &apitypes.PullSchemaResponse{
+		Database:    "orders",
+		Environment: "production",
+		Namespaces: map[string]*apitypes.PulledNamespace{
+			"orders":   {Tables: map[string]string{"user_sequences": "CREATE TABLE `user_sequences` (`id` bigint NOT NULL);"}},
+			"orders_0": {Tables: map[string]string{"users": "CREATE TABLE `users` (`id` bigint NOT NULL);", "payments": "CREATE TABLE `payments` (`id` bigint NOT NULL);"}},
+		},
+		TableCount: 3,
+		Targets: []*apitypes.TargetDivergence{
+			{Deployment: "eu", Target: "orders-001", TableCount: 1, Primary: true, Namespaces: []string{"orders"}},
+			{Deployment: "eu", Target: "orders-002", TableCount: 2, Namespaces: []string{"orders_0"}},
+			{Deployment: "eu", Target: "orders-003", TableCount: 3, Namespaces: []string{"orders_0"}, DivergedTables: []apitypes.DivergedTable{
+				{Namespace: "orders_0", Table: "user_audits", Difference: apitypes.DivergenceOnlyOnTarget},
+			}},
+		},
+	}
+
+	require.NoError(t, filterPullSchemaTables(resp, "user"))
+
+	assert.Equal(t, int32(1), resp.Targets[0].TableCount)
+	assert.Equal(t, int32(1), resp.Targets[1].TableCount)
+	assert.Equal(t, int32(2), resp.Targets[2].TableCount, "the filtered table its namespace holds plus the one only it has")
+}
+
 // A filtered pull that requested lint keeps the explicit empty audit when the
 // selected tables are clean, so "no violations" stays distinguishable from
 // lint not being requested.
@@ -171,4 +250,35 @@ func TestFilterPullSchemaTablesErrorsWhenNothingMatches(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `no table matching "odres" in database orders environment production`)
 	assert.Contains(t, err.Error(), "available tables: users")
+}
+
+// A table the pull skipped is still a table the operator can ask about: the
+// filter keeps a matching skipped table, and keeps a namespace whose only
+// match is a skipped table, so the output says why it has no definition.
+func TestFilterPullSchemaTablesKeepsMatchingSkippedTables(t *testing.T) {
+	resp := &apitypes.PullSchemaResponse{
+		Database: "app", Type: "postgres", Environment: "development", TableCount: 2,
+		Namespaces: map[string]*apitypes.PulledNamespace{
+			"public": {
+				Tables: map[string]string{"audit_events": "CREATE TABLE audit_events (id bigint);", "orders": "CREATE TABLE orders (id bigint);"},
+				SkippedTables: []apitypes.SkippedTable{
+					{Table: "audit_log", Reason: "unlogged tables cannot be rendered as a desired schema"},
+					{Table: "sessions", Reason: "schema files cannot describe its table inheritance"},
+				},
+			},
+			"billing": {
+				Tables:        map[string]string{"invoices": "CREATE TABLE invoices (id bigint);"},
+				SkippedTables: []apitypes.SkippedTable{{Table: "audit_ledger", Reason: "table inheritance cannot be rendered as a desired schema"}},
+			},
+		},
+	}
+
+	require.NoError(t, filterPullSchemaTables(resp, "audit"))
+
+	require.Contains(t, resp.Namespaces, "public")
+	assert.Equal(t, map[string]string{"audit_events": "CREATE TABLE audit_events (id bigint);"}, resp.Namespaces["public"].Tables)
+	assert.Equal(t, []apitypes.SkippedTable{{Table: "audit_log", Reason: "unlogged tables cannot be rendered as a desired schema"}}, resp.Namespaces["public"].SkippedTables)
+	require.Contains(t, resp.Namespaces, "billing", "a namespace whose only match is a skipped table stays")
+	assert.Empty(t, resp.Namespaces["billing"].Tables)
+	assert.Equal(t, []apitypes.SkippedTable{{Table: "audit_ledger", Reason: "table inheritance cannot be rendered as a desired schema"}}, resp.Namespaces["billing"].SkippedTables)
 }

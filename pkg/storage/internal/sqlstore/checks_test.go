@@ -34,10 +34,10 @@ func TestCheckStore_MarkStalePlanSuccessfulIsIdempotentUnderChangedRows(t *testi
 		Status: "completed", Conclusion: "success",
 	}
 
-	marked, err := store.Checks().MarkStalePlanSuccessful(ctx, success)
+	marked, err := store.Checks().MarkStalePlanSuccessful(ctx, success, "oldsha")
 	require.NoError(t, err)
 	assert.True(t, marked)
-	marked, err = store.Checks().MarkStalePlanSuccessful(ctx, success)
+	marked, err = store.Checks().MarkStalePlanSuccessful(ctx, success, "oldsha")
 	require.NoError(t, err)
 	assert.True(t, marked)
 }
@@ -56,7 +56,7 @@ func TestCheckStore_MarkStalePlanSuccessfulLeavesInProgressApplyBlockingUnderCha
 		Repository: "org/repo", PullRequest: 123, HeadSHA: "newsha",
 		Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "testdb",
 		Status: "completed", Conclusion: "success",
-	})
+	}, "oldsha")
 	require.NoError(t, err)
 	assert.False(t, marked)
 
@@ -84,7 +84,7 @@ func TestCheckStore_PlanWriteOnDeletedRowReportsCheckNotFound(t *testing.T) {
 		Status: "completed", Conclusion: "success",
 	}
 
-	landed, err := store.checks.writePlanResultUnlessApplyOwned(ctx, check, storage.PlanDriftNotEvaluated, nil)
+	landed, err := store.checks.writePlanResultUnlessApplyOwned(ctx, check, nil, nil)
 	require.ErrorIs(t, err, storage.ErrCheckNotFound)
 	assert.False(t, landed)
 }

@@ -70,6 +70,7 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path"
@@ -346,11 +347,33 @@ func newE2EHandler(t *testing.T, svc *api.Service, client *gh.Client) *Handler {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	installClient := ghclient.NewInstallationClientWithSlug(client, logger, "schemabot")
 	factory := &fakeClientFactory{client: installClient}
-	return NewHandler(svc, factory, nil, logger)
+	return NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 }
 
 // fakeGitHubForPlan sets up httptest handlers that simulate the GitHub API for a plan flow.
 // Returns the captured comment bodies and check run payloads.
+// postedComment is one comment the fake GitHub accepted, with the ID it
+// answered.
+type postedComment struct {
+	ID   int64
+	Body string
+}
+
+// PostedCommentID returns the ID the fake answered for the first accepted
+// comment whose body holds want, failing the test when none does.
+func (r *planFlowResult) PostedCommentID(t *testing.T, want string) int64 {
+	t.Helper()
+	r.postedMu.Lock()
+	defer r.postedMu.Unlock()
+	for _, c := range r.postedComments {
+		if strings.Contains(c.Body, want) {
+			return c.ID
+		}
+	}
+	require.Failf(t, "no accepted comment", "no accepted comment contains %q", want)
+	return 0
+}
+
 type planFlowResult struct {
 	comments  chan string
 	reactions chan string
@@ -366,6 +389,11 @@ type planFlowResult struct {
 	HeadSHAs    []string
 	headSHACall atomic.Int64
 
+	// MovedHeadSHA, once set, is the head SHA every later /pulls/1 read
+	// serves, ahead of HeadSHAs. Tests set it partway through a flow to model
+	// a push landing at a moment they choose rather than at a call count.
+	MovedHeadSHA atomic.Pointer[string]
+
 	// PRState overrides the lifecycle state served by /pulls/1. Empty (the
 	// default) serves "open"; tests exercising the closed-PR command gate set
 	// "closed" before issuing the webhook request.
@@ -375,6 +403,22 @@ type planFlowResult struct {
 	// paths that must not record durable state describing a comment the
 	// operator never received.
 	FailCommentPost atomic.Bool
+
+	// FailCommentPostContaining makes only the comment POSTs whose body holds
+	// this text fail, so a test can lose one comment of a flow and keep the rest.
+	FailCommentPostContaining atomic.Pointer[string]
+
+	// DistinctCommentIDs makes the fake answer each accepted comment with an
+	// ID of its own (100, 101, ...) instead of 99, so a test can tell which
+	// comment a later edit targets. It is opt-in: with distinct IDs a
+	// superseded plan comment is really deleted, which tests that count
+	// requests do not expect.
+	DistinctCommentIDs atomic.Bool
+
+	// postedComments are the comments the fake accepted, with the ID each was
+	// answered with.
+	postedMu       sync.Mutex
+	postedComments []postedComment
 
 	// baseFiles is what the default branch holds, as repository path to blob
 	// SHA. It starts as the schema directory carrying the config at a blob of
@@ -386,6 +430,11 @@ type planFlowResult struct {
 
 	// headTreeEntries is the repository at head, as the fixture described it.
 	headTreeEntries []*gh.TreeEntry
+
+	// TruncateRecursiveTrees serves the repository the way GitHub serves a
+	// monorepo: every recursive tree read comes back truncated with no
+	// entries, while shallow reads still list one directory level at a time.
+	TruncateRecursiveTrees atomic.Bool
 
 	// BaseRef overrides the base branch served by /pulls/1. Nil (the default)
 	// serves "main". Tests that model a PR being retargeted install the new ref,
@@ -446,6 +495,9 @@ type planFlowResult struct {
 }
 
 func (p *planFlowResult) nextHeadSHA() string {
+	if moved := p.MovedHeadSHA.Load(); moved != nil {
+		return *moved
+	}
 	if len(p.HeadSHAs) == 0 {
 		return "abc123"
 	}
@@ -630,6 +682,9 @@ type repositoryTreeFixture struct {
 	// defaultTip is the commit the default branch resolves to. Nil serves the
 	// PR's base commit, so the base branch appears unmoved.
 	defaultTip func() string
+	// truncateRecursive reports whether the repository is too large for GitHub
+	// to list in one recursive read. Nil means it never is.
+	truncateRecursive func() bool
 }
 
 func (f repositoryTreeFixture) base() []*gh.TreeEntry {
@@ -685,13 +740,37 @@ func registerRepositoryTrees(t *testing.T, mux *http.ServeMux, fixture repositor
 	})
 
 	serveTree := func(w http.ResponseWriter, r *http.Request, sha string) {
-		entries := fixture.headEntries
 		if r.URL.Query().Get("recursive") == "" {
-			entries = fixture.shallowTreeLevel(sha)
+			require.NoError(t, json.NewEncoder(w).Encode(gh.Tree{
+				SHA:       &sha,
+				Entries:   fixture.shallowTreeLevel(sha),
+				Truncated: new(false),
+			}))
+			return
+		}
+		if dir, isSubtree := strings.CutPrefix(sha, headSubtreeSHAPrefix); isSubtree {
+			// One directory's own subtree is small enough to list in full
+			// even when the whole repository is not.
+			require.NoError(t, json.NewEncoder(w).Encode(gh.Tree{
+				SHA:       &sha,
+				Entries:   entriesUnder(fixture.headEntries, strings.ReplaceAll(dir, "~", "/")),
+				Truncated: new(false),
+			}))
+			return
+		}
+		if fixture.truncateRecursive != nil && fixture.truncateRecursive() {
+			// GitHub answers a recursive read of a repository too large to list
+			// as truncated, and a caller must not trust the partial entries.
+			require.NoError(t, json.NewEncoder(w).Encode(gh.Tree{
+				SHA:       &sha,
+				Entries:   []*gh.TreeEntry{},
+				Truncated: new(true),
+			}))
+			return
 		}
 		require.NoError(t, json.NewEncoder(w).Encode(gh.Tree{
 			SHA:       &sha,
-			Entries:   entries,
+			Entries:   fixture.headEntries,
 			Truncated: new(false),
 		}))
 	}
@@ -738,6 +817,22 @@ func treeLevelFrom(entries []*gh.TreeEntry, dir, subtreePrefix string) []*gh.Tre
 	return level
 }
 
+// entriesUnder returns the entries below dir, at every depth, with paths
+// relative to dir, as a recursive read of that directory's tree lists them.
+func entriesUnder(entries []*gh.TreeEntry, dir string) []*gh.TreeEntry {
+	var under []*gh.TreeEntry
+	for _, entry := range entries {
+		rest, ok := strings.CutPrefix(entry.GetPath(), dir+"/")
+		if !ok {
+			continue
+		}
+		relative := *entry
+		relative.Path = &rest
+		under = append(under, &relative)
+	}
+	return under
+}
+
 // schemaFixturePath resolves a schemaSQL key to its repository path: plain
 // filenames live under the namespace subdirectory, keys with a "/" already
 // name their namespace subdirectory.
@@ -749,6 +844,30 @@ func schemaFixturePath(ns, name string) string {
 }
 
 func setupFakeGitHubForPlanWithPRFiles(t *testing.T, mux *http.ServeMux, schemaSQL map[string]string, schemabotConfig, ns string, prFiles []*gh.CommitFile) *planFlowResult {
+	t.Helper()
+
+	configs := map[string]string{}
+	if schemabotConfig != "" {
+		configs["schema/schemabot.yaml"] = schemabotConfig
+	}
+	return setupFakeGitHubForPlanWithConfigs(t, mux, schemaSQL, configs, ns, prFiles)
+}
+
+// setupFakeGitHubForPlanWithConfigs is setupFakeGitHubForPlanWithPRFiles with
+// the repository's schemabot.yaml files given by repository path rather than as
+// one config at the schema root, so a test can lay out a repository whose
+// directories are managed by different configs — and so a pull request can
+// touch more than one database.
+func setupFakeGitHubForPlanWithConfigs(t *testing.T, mux *http.ServeMux, schemaSQL map[string]string, configs map[string]string, ns string, prFiles []*gh.CommitFile) *planFlowResult {
+	t.Helper()
+	return setupFakeGitHubForPlanInRepository(t, mux, schemaSQL, configs, ns, prFiles, nil)
+}
+
+// setupFakeGitHubForPlanInRepository is setupFakeGitHubForPlanWithConfigs in a
+// repository that also holds otherFiles, outside any schema directory, at both
+// the head and the default branch, so a lookup of a file the PR changes
+// outside its schema inputs descends the directories a real repository has.
+func setupFakeGitHubForPlanInRepository(t *testing.T, mux *http.ServeMux, schemaSQL map[string]string, configs map[string]string, ns string, prFiles []*gh.CommitFile, otherFiles []string) *planFlowResult {
 	t.Helper()
 
 	result := &planFlowResult{
@@ -791,8 +910,9 @@ func setupFakeGitHubForPlanWithPRFiles(t *testing.T, mux *http.ServeMux, schemaS
 				SHA: &sha,
 			},
 			Base: &gh.PullRequestBranch{
-				Ref: &baseRef,
-				SHA: new("def456"),
+				Ref:  &baseRef,
+				SHA:  new("def456"),
+				Repo: &gh.Repository{DefaultBranch: new("main")},
 			},
 			User: &gh.User{Login: new("testuser")},
 		})
@@ -825,16 +945,17 @@ func setupFakeGitHubForPlanWithPRFiles(t *testing.T, mux *http.ServeMux, schemaS
 	blobIndex := 0
 	blobContents := make(map[string]string) // sha -> content
 
-	// schemabot.yaml config
-	if schemabotConfig != "" {
-		configSHA := "configsha001"
-		blobContents[configSHA] = schemabotConfig
+	// schemabot.yaml configs, in path order so blob identifiers are stable
+	for configIndex, path := range slices.Sorted(maps.Keys(configs)) {
+		content := configs[path]
+		configSHA := fmt.Sprintf("configsha%03d", configIndex+1)
+		blobContents[configSHA] = content
 		treeEntries = append(treeEntries, &gh.TreeEntry{
-			Path: new("schema/schemabot.yaml"),
+			Path: new(path),
 			Mode: new("100644"),
 			Type: new("blob"),
 			SHA:  new(configSHA),
-			Size: new(len(schemabotConfig)),
+			Size: new(len(content)),
 		})
 	}
 
@@ -850,6 +971,14 @@ func setupFakeGitHubForPlanWithPRFiles(t *testing.T, mux *http.ServeMux, schemaS
 			Size: new(len(content)),
 		})
 	}
+	for i, path := range otherFiles {
+		treeEntries = append(treeEntries, &gh.TreeEntry{
+			Path: new(path),
+			Mode: new("100644"),
+			Type: new("blob"),
+			SHA:  new(fmt.Sprintf("othersha%04d", i)),
+		})
+	}
 	result.headTreeEntries = treeEntries
 
 	// The default branch already has the schema directory and the config in it,
@@ -857,8 +986,15 @@ func setupFakeGitHubForPlanWithPRFiles(t *testing.T, mux *http.ServeMux, schemaS
 	// branch tip then descends the directory levels a real repository has instead
 	// of stopping at an empty root, and still finds none of the PR's own files
 	// there — so every changed file remains the PR's own proposal.
-	if schemabotConfig != "" {
-		result.baseFiles.Store(&map[string]string{"schema/schemabot.yaml": "baseconfigsha001"})
+	if len(configs) > 0 || len(otherFiles) > 0 {
+		held := make(map[string]string, len(configs)+len(otherFiles))
+		for path := range configs {
+			held[path] = "baseconfigsha~" + path
+		}
+		for _, path := range otherFiles {
+			held[path] = "baseothersha~" + path
+		}
+		result.baseFiles.Store(&held)
 	}
 
 	// The repository at both commits a plan flow reads. By default the default
@@ -875,6 +1011,7 @@ func setupFakeGitHubForPlanWithPRFiles(t *testing.T, mux *http.ServeMux, schemaS
 			}
 			return "def456"
 		},
+		truncateRecursive: result.TruncateRecursiveTrees.Load,
 	})
 
 	// Blob content
@@ -892,13 +1029,10 @@ func setupFakeGitHubForPlanWithPRFiles(t *testing.T, mux *http.ServeMux, schemaS
 	// Contents API (used by FetchConfig -> FetchFileContent)
 	mux.HandleFunc("GET /repos/octocat/hello-world/contents/", func(w http.ResponseWriter, r *http.Request) {
 		filePath := r.URL.Path[len("/repos/octocat/hello-world/contents/"):]
-		if filePath == "schema/schemabot.yaml" && schemabotConfig != "" {
-			_ = json.NewEncoder(w).Encode(gh.RepositoryContent{
-				Name:     new("schemabot.yaml"),
-				Path:     new("schema/schemabot.yaml"),
-				Content:  new(base64.StdEncoding.EncodeToString([]byte(schemabotConfig))),
-				Encoding: new("base64"),
-			})
+		if content, ok := configs[filePath]; ok {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"name":"schemabot.yaml","path":%q,"content":%q,"encoding":"base64"}`,
+				filePath, base64.StdEncoding.EncodeToString([]byte(content)))
 			return
 		}
 		http.NotFound(w, r)
@@ -911,14 +1045,21 @@ func setupFakeGitHubForPlanWithPRFiles(t *testing.T, mux *http.ServeMux, schemaS
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		result.comments <- body.Body
-		if result.FailCommentPost.Load() {
+		if failing := result.FailCommentPostContaining.Load(); result.FailCommentPost.Load() || (failing != nil && strings.Contains(body.Body, *failing)) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_, _ = w.Write([]byte(`{"message":"Server Error"}`))
 			return
 		}
+		result.postedMu.Lock()
+		id := int64(99)
+		if result.DistinctCommentIDs.Load() {
+			id = int64(100 + len(result.postedComments))
+		}
+		result.postedComments = append(result.postedComments, postedComment{ID: id, Body: body.Body})
+		result.postedMu.Unlock()
 		w.WriteHeader(http.StatusCreated)
-		_ = json.NewEncoder(w).Encode(map[string]any{"id": 99})
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": id})
 	})
 
 	// Capture reactions
@@ -978,21 +1119,53 @@ func setupFakeGitHubForPlanWithPRFiles(t *testing.T, mux *http.ServeMux, schemaS
 // whose merge base is the unmoved base tip "def456", so the base-schema
 // freshness gate sees no base-branch schema change for that head. Tests that
 // serve a head other than the default "abc123" register their head here.
+//
+// Asked for a diff, it serves the PR's changed files as the diff of the merge
+// base and the head, every one a regular file, which is what the PR's file
+// listing reads their modes from.
 func registerFreshBaseComparison(t *testing.T, mux *http.ServeMux, headSHA string) {
 	t.Helper()
-	mux.HandleFunc("GET /repos/octocat/hello-world/compare/def456..."+headSHA, func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /repos/octocat/hello-world/compare/def456..."+headSHA, func(w http.ResponseWriter, r *http.Request) {
+		if wantsDiff(r) {
+			writeCommitFilesDiff(t, w, servedPRFiles(t, mux))
+			return
+		}
 		require.NoError(t, json.NewEncoder(w).Encode(gh.CommitsComparison{
 			MergeBaseCommit: &gh.RepositoryCommit{SHA: new("def456")},
 		}))
 	})
 }
 
+// registerCompareFiles serves files as the comparison of baseSHA and headSHA,
+// as a file listing or, when asked for one, as a diff of regular files.
 func registerCompareFiles(t *testing.T, mux *http.ServeMux, baseSHA, headSHA string, files []*gh.CommitFile) {
 	t.Helper()
 
-	mux.HandleFunc("GET /repos/octocat/hello-world/compare/"+baseSHA+"..."+headSHA, func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /repos/octocat/hello-world/compare/"+baseSHA+"..."+headSHA, func(w http.ResponseWriter, r *http.Request) {
+		if wantsDiff(r) {
+			writeCommitFilesDiff(t, w, files)
+			return
+		}
 		require.NoError(t, json.NewEncoder(w).Encode(gh.CommitsComparison{Status: new("ahead"), Files: files}))
 	})
+}
+
+// wantsDiff reports whether a compare request asks for the raw diff rather
+// than the JSON comparison.
+func wantsDiff(r *http.Request) bool {
+	return strings.Contains(r.Header.Get("Accept"), "diff")
+}
+
+// servedPRFiles reads the changed files the fake serves for PR 1, the same
+// way the client lists them, without counting as a request to the fake.
+func servedPRFiles(t *testing.T, mux *http.ServeMux) []*gh.CommitFile {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/repos/octocat/hello-world/pulls/1/files?per_page=100", nil))
+	require.Equal(t, http.StatusOK, rec.Code, "the fake serves PR 1's changed files")
+	var files []*gh.CommitFile
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &files))
+	return files
 }
 
 // setupE2EServiceMultiEnv creates a real api.Service with staging and production environments.

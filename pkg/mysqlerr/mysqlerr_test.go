@@ -238,6 +238,7 @@ func TestCauseSentencesAreDistinctAndAuthored(t *testing.T) {
 	seen := map[string]string{}
 	for name, sentence := range map[string]string{
 		"Generic":        Generic,
+		"GenericOnShard": GenericOnShard,
 		"Unreachable":    Unreachable,
 		"ConnectionLost": ConnectionLost,
 		"Timeout":        Timeout,
@@ -278,4 +279,55 @@ func TestEveryKnownReasonRendersWithItsCode(t *testing.T) {
 		assert.Equal(t, want, ReasonFromText(fmt.Sprintf("something went wrong (errno %d)", code)))
 		assert.Equal(t, want, Reason(&mysql.MySQLError{Number: uint16(code), Message: "something went wrong"}))
 	}
+}
+
+// A surface that renders the engine's own lines beside the reason sends the
+// reader there rather than to a server log they may not be able to reach. The
+// code the generic sentence carries is part of the reason and survives the
+// rewrite, because it is what an operator searches for.
+func TestPointToRenderedLogsRedirectsTheGenericReason(t *testing.T) {
+	assert.Equal(t, GenericRenderedLogs+" (error 1105)", PointToRenderedLogs(ReasonFromText("Error 1105 (HY000): something went wrong")))
+	assert.Equal(t, GenericRenderedLogs, PointToRenderedLogs(Generic))
+}
+
+// Only the generic sentence is rewritten. A reason chosen by code already says
+// what to do, and the connection-family sentences describe a failure the
+// engine never got far enough to write a line about — pointing at logs that
+// cannot explain it would send an operator the wrong way.
+func TestPointToRenderedLogsLeavesEveryOtherReasonAlone(t *testing.T) {
+	for sentence := range Authored() {
+		if sentence == Generic {
+			continue
+		}
+		assert.Equal(t, sentence, PointToRenderedLogs(sentence))
+	}
+	for code := range reasons {
+		rendered := render(code)
+		assert.Equal(t, rendered, PointToRenderedLogs(rendered))
+	}
+	assert.Equal(t, "", PointToRenderedLogs(""))
+}
+
+// A sharded apply runs one change on every shard of a keyspace, so the generic
+// sentence names the shard that failed rather than a target. The code it
+// carries survives the rewrite.
+func TestOnShardNamesTheShardInTheGenericReason(t *testing.T) {
+	assert.Equal(t, GenericOnShard, OnShard(Generic))
+	assert.Equal(t, GenericOnShard+" (error 1105)", OnShard(ReasonFromText("Error 1105 (HY000): something went wrong")))
+}
+
+// Every other reason already says what failed and what to do, so it reads the
+// same on a shard as anywhere else.
+func TestOnShardLeavesEveryOtherReasonAlone(t *testing.T) {
+	for sentence := range Authored() {
+		if sentence == Generic {
+			continue
+		}
+		assert.Equal(t, sentence, OnShard(sentence))
+	}
+	for code := range reasons {
+		rendered := render(code)
+		assert.Equal(t, rendered, OnShard(rendered))
+	}
+	assert.Equal(t, "", OnShard(""))
 }

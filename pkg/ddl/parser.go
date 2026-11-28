@@ -38,6 +38,17 @@ type StatementParser interface {
 	// cannot hide behind the classification of the first one.
 	Classify(stmt string) (StatementType, string, error)
 
+	// DropTargets reports how many tables, columns and indexes exactly one
+	// statement drops, so operator guidance can name what an application must
+	// stop relying on. Statements that drop nothing report zeros.
+	DropTargets(stmt string) (DropTargets, error)
+
+	// ObjectChanges names the tables, columns, indexes, constraints and
+	// partitions exactly one statement adds, drops or changes in place, so a
+	// finding on one object can be matched against what another statement
+	// did to the same object.
+	ObjectChanges(stmt string) (ObjectChanges, error)
+
 	// CreateTableColumns returns the declared column names from exactly one
 	// CREATE TABLE statement. Table-level constraints are not columns.
 	CreateTableColumns(stmt string) ([]string, error)
@@ -80,6 +91,27 @@ type StatementParser interface {
 	// Canonicalize normalizes a single DDL statement's formatting, returning
 	// the input unchanged when it cannot be parsed.
 	Canonicalize(ddl string) string
+
+	// CanonicalizeUnqualified normalizes a single DDL statement like
+	// Canonicalize and additionally removes the schema qualifier from every
+	// relation the statement names in the schema of the relation it changes,
+	// so the same change rendered against differently named physical schemas
+	// canonicalizes to one form while a reference into any other schema stays
+	// qualified. It is for
+	// comparisons that already key on the relation's namespace separately;
+	// used anywhere else it would conflate relations that differ only by
+	// schema. It returns the input unchanged when it cannot be parsed.
+	CanonicalizeUnqualified(ddl string) string
+}
+
+// DropTargets counts what a statement drops. Partitions counts the partition
+// clauses that discard rows (DROP PARTITION, TRUNCATE PARTITION), one per
+// named partition.
+type DropTargets struct {
+	Tables     int
+	Columns    int
+	Indexes    int
+	Partitions int
 }
 
 // defaultParser backs the package-level SplitStatements, ClassifyStatement, and
@@ -130,11 +162,9 @@ func (s CreateSet) StatementType(i int) StatementType {
 // CREATE INDEX statements on that same table.
 //
 // Multi-statement create sets are currently a PostgreSQL-parser capability.
-// The MySQL parser's Split reports one entry per statement, but each entry
-// that Spirit does not rewrite carries the whole script's text rather than
-// that statement alone, so the entries cannot be classified one at a time;
-// Classify rejects the first entry as multi-statement input and the script is
-// refused with that cause.
+// The MySQL parser classifies CREATE INDEX as ALTER TABLE, so a MySQL script
+// of a CREATE TABLE followed by CREATE INDEX statements is refused at its
+// second statement with that cause.
 func ParseCreateSet(p StatementParser, script string) (CreateSet, error) {
 	statements, err := p.Split(script)
 	if err != nil {
@@ -227,6 +257,31 @@ func createSetRelation(p StatementParser, stmt, classifiedTable string) (relatio
 	return relationIdentity{Name: classifiedTable}, nil
 }
 
+// CreateTargetQualifier returns the schema qualifier written on a CREATE TABLE
+// or CREATE INDEX statement's target relation, and whether the parser's grammar
+// can carry one at all.
+//
+// The two results are separate on purpose. A parser with no schema-aware seam
+// reports carried=false rather than an empty qualifier, so a caller can never
+// read "this grammar cannot tell me" as "the statement named no schema" — which
+// is the reading that turns a missing capability into a silent pass. Classify
+// returns the bare relation name by contract, so a caller that compares only
+// that name accepts a statement targeting an entirely different relation.
+//
+// The qualifier is reported exactly as written and is never resolved against a
+// search_path, because the parser has no session to resolve it against.
+func CreateTargetQualifier(p StatementParser, stmt string) (qualifier string, carried bool, err error) {
+	relationParser, ok := p.(createSetRelationParser)
+	if !ok {
+		return "", false, nil
+	}
+	identity, err := relationParser.createSetRelation(stmt)
+	if err != nil {
+		return "", true, err
+	}
+	return identity.Schema, true, nil
+}
+
 // CreateSetStatements has the same admission rules as ParseCreateSet. It is
 // retained for callers that need only the split statements. Multi-statement
 // create sets are a PostgreSQL-parser capability; see ParseCreateSet for why
@@ -253,14 +308,18 @@ func (tidbStatementParser) Split(content string) ([]string, error) {
 		AllowMixedStatementTypes: true,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse SQL statements %q: %w", statementPreview(content), err)
+		return nil, fmt.Errorf("failed to parse SQL statements %q: %w", StatementPreview(content), err)
 	}
-	var stmts []string
-	for _, s := range parsed {
-		stmt := strings.TrimSpace(s.Statement)
-		if stmt != "" {
-			stmts = append(stmts, stmt)
+	stmts := make([]string, 0, len(parsed))
+	for i, s := range parsed {
+		// Each parsed entry is its own statement, so a node with no text
+		// would be a statement silently missing from the output. Callers plan
+		// and lint from this list, so that is an error rather than a skip.
+		stmt := strings.TrimSpace((*s.StmtNode).Text())
+		if stmt == "" {
+			return nil, fmt.Errorf("statement %d of %q parsed with no text", i+1, StatementPreview(content))
 		}
+		stmts = append(stmts, stmt)
 	}
 	return stmts, nil
 }
@@ -269,25 +328,55 @@ func (tidbStatementParser) Split(content string) ([]string, error) {
 func (tidbStatementParser) Classify(stmt string) (StatementType, string, error) {
 	results, err := statement.Classify(stmt)
 	if err != nil {
-		return StatementUnknown, "", fmt.Errorf("classify statement %q: %w", statementPreview(stmt), err)
+		return StatementUnknown, "", fmt.Errorf("classify statement %q: %w", StatementPreview(stmt), err)
 	}
 	if len(results) == 0 {
-		return StatementUnknown, "", fmt.Errorf("no classification result for statement %q", statementPreview(stmt))
+		return StatementUnknown, "", fmt.Errorf("no classification result for statement %q", StatementPreview(stmt))
 	}
 	if len(results) > 1 {
 		return StatementUnknown, "", fmt.Errorf(
 			"expected a single statement but %q parsed as %d statements; split with SplitStatements before classifying",
-			statementPreview(stmt), len(results),
+			StatementPreview(stmt), len(results),
 		)
 	}
 	return statementTypeFromSpirit(results[0].Type), results[0].Table, nil
+}
+
+func (tidbStatementParser) DropTargets(stmt string) (DropTargets, error) {
+	parsed, err := statement.New(stmt)
+	if err != nil {
+		return DropTargets{}, fmt.Errorf("parse drop targets from statement %q: %w", StatementPreview(stmt), err)
+	}
+	if len(parsed) != 1 {
+		return DropTargets{}, fmt.Errorf("expected one statement for drop targets, got %d", len(parsed))
+	}
+
+	// A standalone DROP INDEX arrives here as the ALTER TABLE ... DROP INDEX
+	// Spirit rewrites it into, so the ALTER branch counts both spellings.
+	var targets DropTargets
+	switch node := (*parsed[0].StmtNode).(type) {
+	case *ast.DropTableStmt:
+		targets.Tables = len(node.Tables)
+	case *ast.AlterTableStmt:
+		for _, spec := range node.Specs {
+			switch spec.Tp {
+			case ast.AlterTableDropColumn:
+				targets.Columns++
+			case ast.AlterTableDropIndex:
+				targets.Indexes++
+			case ast.AlterTableDropPartition, ast.AlterTableTruncatePartition:
+				targets.Partitions += max(len(spec.PartitionNames), 1)
+			}
+		}
+	}
+	return targets, nil
 }
 
 // CreateTableColumns implements StatementParser.
 func (tidbStatementParser) CreateTableColumns(stmt string) ([]string, error) {
 	createTable, err := statement.ParseCreateTable(stmt)
 	if err != nil {
-		return nil, fmt.Errorf("parse CREATE TABLE %q: %w", statementPreview(stmt), err)
+		return nil, fmt.Errorf("parse CREATE TABLE %q: %w", StatementPreview(stmt), err)
 	}
 	columns := make([]string, 0, len(createTable.Columns))
 	for _, column := range createTable.Columns {
@@ -321,12 +410,12 @@ func (tidbStatementParser) CostScalesWithTableSize(stmt string) (bool, error) {
 	p := parser.New()
 	stmtNodes, _, err := p.Parse(stmt, "", "")
 	if err != nil {
-		return false, fmt.Errorf("parse statement %q: %w", statementPreview(stmt), err)
+		return false, fmt.Errorf("parse statement %q: %w", StatementPreview(stmt), err)
 	}
 	if len(stmtNodes) != 1 {
 		return false, fmt.Errorf(
 			"expected a single statement but %q parsed as %d statements; split with SplitStatements first",
-			statementPreview(stmt), len(stmtNodes),
+			StatementPreview(stmt), len(stmtNodes),
 		)
 	}
 	switch node := stmtNodes[0].(type) {
@@ -464,6 +553,14 @@ func (tidbStatementParser) Canonicalize(ddl string) string {
 
 	// For CREATE TABLE and DROP TABLE, use TiDB's Restore for canonical format.
 	return restoreCanonical(ddl)
+}
+
+// CanonicalizeUnqualified implements StatementParser. MySQL-family targets
+// select their physical schema through the connection rather than in the
+// DDL, so the engine's statements carry no schema qualifier to remove and the
+// canonical form is Canonicalize's.
+func (p tidbStatementParser) CanonicalizeUnqualified(ddl string) string {
+	return p.Canonicalize(ddl)
 }
 
 // restoreCanonical uses TiDB parser to restore a statement in canonical

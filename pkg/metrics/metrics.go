@@ -3,6 +3,7 @@ package metrics
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"strconv"
 	"sync"
@@ -22,6 +23,24 @@ const (
 	unknownDeployment  = "unknown"
 	unknownEnvironment = "unknown"
 )
+
+// RegisterTelemetryHeartbeat registers one process heartbeat per metrics provider.
+// Collection observes a constant value even when no work or storage is available.
+// The provider owns the callback's lifetime; call this once during its setup.
+func RegisterTelemetryHeartbeat(provider otelmetric.MeterProvider) error {
+	_, err := provider.Meter(meterName).Int64ObservableGauge("schemabot.telemetry.heartbeat",
+		otelmetric.WithDescription("Application metrics endpoint heartbeat; absence indicates collection or process failure"),
+		otelmetric.WithUnit("1"),
+		otelmetric.WithInt64Callback(func(_ context.Context, observer otelmetric.Int64Observer) error {
+			observer.Observe(1, otelmetric.WithAttributes(EnvironmentAttribute("")))
+			return nil
+		}),
+	)
+	if err != nil {
+		return fmt.Errorf("register telemetry heartbeat: %w", err)
+	}
+	return nil
+}
 
 // addCounter increments a named Int64Counter by one with the given attributes,
 // logging and skipping if the instrument cannot be created. Centralizing the
@@ -89,6 +108,25 @@ func recordHistogram(ctx context.Context, name string, value float64, descriptio
 	hist.Record(ctx, value, otelmetric.WithAttributes(attrs...))
 }
 
+// recordCountHistogram records a small integer count into a named
+// Int64Histogram with the given unit and explicit bucket boundaries, logging
+// and skipping if the instrument cannot be created. Counts need their own
+// boundaries: the default duration buckets lump every healthy small count
+// together with the first few degraded ones.
+func recordCountHistogram(ctx context.Context, name string, value int64, description, unit string, boundaries []float64, attrs ...attribute.KeyValue) {
+	meter := otel.Meter(meterName)
+	hist, err := meter.Int64Histogram(name,
+		otelmetric.WithDescription(description),
+		otelmetric.WithUnit(unit),
+		otelmetric.WithExplicitBucketBoundaries(boundaries...),
+	)
+	if err != nil {
+		slog.Warn("failed to create count histogram", "metric", name, "error", err)
+		return
+	}
+	hist.Record(ctx, value, otelmetric.WithAttributes(attrs...))
+}
+
 // recordGauge records value into a named Int64Gauge with the given attributes,
 // logging and skipping if the instrument cannot be created.
 func recordGauge(ctx context.Context, name string, value int64, description, unit string, attrs ...attribute.KeyValue) {
@@ -123,6 +161,16 @@ func EnvironmentAttribute(environment string) attribute.KeyValue {
 	return attribute.String("environment", environment)
 }
 
+// RecordPRSchemaCap reports a local planning admission decision and its
+// database fan-out.
+func RecordPRSchemaCap(ctx context.Context, repo, outcome string, databases int) {
+	repository := attribute.String("repository", repo)
+	decision := attribute.String("outcome", outcome)
+	addCounter(ctx, "schemabot.pr_schema_cap.decisions.total", "PR schema cap decisions", "{decision}", repository, decision)
+	addCounterN(ctx, int64(databases), "schemabot.pr_schema_cap.database_plans.total",
+		"Database plans affected by the PR schema cap", "{plan}", repository, decision)
+}
+
 // RecordPlan increments the plans counter with database, deployment, environment, and status attributes.
 // Status should be "success" or "error".
 //
@@ -142,9 +190,10 @@ func RecordPlan(ctx context.Context, repo, database, deployment, environment, st
 // RecordPlanCommentRetirement counts the outcome of retiring one superseded
 // plan comment. Outcomes: "minimized" (hidden on GitHub but still expandable
 // as the record of what was planned), "deleted" (no apply ever acted on the
-// plan and the repository opted into deletion, so the comment is removed from
-// the timeline), "apply_owned" (kept fully expanded because an apply owns the
-// plan's head and the repository uses the minimize-based policy),
+// plan and the deployment uses the default delete-based policy, so the comment
+// is removed from the timeline), "apply_owned" (kept fully expanded because an
+// apply owns the plan's head and the deployment opted out to the
+// minimize-based policy),
 // "guard_error" (apply-ownership lookup failed, comment left untouched fail
 // closed — investigate storage), "minimize_error" / "delete_error" (the
 // GitHub call failed; retried on the next supersede — investigate GitHub API
@@ -373,17 +422,33 @@ func RecordTransientPlanRetry(ctx context.Context, database, environment, outcom
 
 var knownReviewDriftClassifications = map[string]bool{
 	"match":    true,
+	"planned":  true,
 	"diverged": true,
 	"errored":  true,
 }
 
-// RecordReviewDrift increments the counter for a deployment's review-time drift
-// classification against the reviewed primary plan. A spike with
-// classification="diverged" means a deployment's live schema no longer matches
-// what was reviewed — an operator must reconcile that deployment before the PR
-// can apply. classification="errored" means the deployment could not be diffed
-// or compared and is failing the check closed; investigate connectivity to that
-// deployment or the plan input.
+// KnownReviewDriftClassification reports whether the review-drift counter
+// records a classification under its own label rather than collapsing it into
+// "unknown". It exists so the package that owns the classifications can prove
+// every one of them is recognized here; nothing on a request path needs to ask.
+func KnownReviewDriftClassification(classification string) bool {
+	return knownReviewDriftClassifications[classification]
+}
+
+// RecordReviewDrift increments the counter for a rollout member's review-time
+// classification. A spike with classification="diverged" means a deployment's
+// live schema no longer matches what was reviewed — an operator must reconcile
+// that deployment before the PR can apply. classification="errored" means the
+// member could not be diffed, compared, or planned and is failing the check
+// closed; investigate connectivity to that member or the plan input.
+//
+// classification="planned" is the healthy outcome for a member that holds its
+// own schema: it was planned against that schema and never compared to the
+// primary plan, so it is the independent counterpart of "match" and not a
+// signal to alert on. It has to be listed here rather than left to the unknown
+// bucket, which is reserved for a classification the code emits and this
+// contract does not know about — a coding gap, which normal independent
+// planning is not.
 func RecordReviewDrift(ctx context.Context, database, environment, deployment, classification string) {
 	if !knownReviewDriftClassifications[classification] {
 		// An unrecognized classification is a coding gap, not a drift signal.
@@ -392,7 +457,7 @@ func RecordReviewDrift(ctx context.Context, database, environment, deployment, c
 		classification = "unknown"
 	}
 	addCounter(ctx, "schemabot.review_drift.total",
-		"review-time per-deployment drift classifications against the reviewed primary plan", "{deployment}",
+		"review-time per-member classifications: against the primary target's plan where members mirror it, against the member's own schema where they do not", "{deployment}",
 		attribute.String("database", database),
 		EnvironmentAttribute(environment),
 		attribute.String("deployment", deployment),
@@ -434,32 +499,21 @@ func RecordSourcePolicyBlock(ctx context.Context, operation, database, environme
 	)
 }
 
-// Scope values for RecordStorageSchemaDestructiveRefusal: whether the whole
-// statement was refused or only the destructive clauses split out of a mixed
-// ALTER (whose safe clauses still executed).
-const (
-	StorageSchemaRefusalWhole = "whole"
-	StorageSchemaRefusalSplit = "split"
-)
-
 // RecordStorageSchemaDestructiveRefusal increments the counter for destructive
 // storage-schema DDL statements EnsureSchema refused to execute at startup.
 // A nonzero rate means a starting binary's embedded schema no longer declares
-// a table or column that exists in the storage database — expected briefly
-// from older pods during a rolling deploy or rollback. The scope attribute
-// says whether the safe clauses of the statement still ran: "split" means a
-// mixed ALTER executed its safe clauses and refused only the destructive
-// remainder; "whole" means nothing in the statement ran. Operator action: if
-// the removal is intended and every pod runs a binary without the table or
-// column, set storage.allow_destructive_schema_changes to true for one
-// deploy; otherwise investigate which binary is starting against newer
-// storage state.
-func RecordStorageSchemaDestructiveRefusal(ctx context.Context, table, operation, scope string) {
+// a table, column, index, or constraint that exists in the storage database —
+// expected briefly from older pods during a rolling deploy or rollback. The
+// refused statement did not run at all, so the count is a count of statements
+// the storage schema is still missing. Operator action: if the removal is
+// intended and every pod runs a binary without the object, set
+// storage.allow_destructive_schema_changes to true for one deploy; otherwise
+// investigate which binary is starting against newer storage state.
+func RecordStorageSchemaDestructiveRefusal(ctx context.Context, table, operation string) {
 	addCounter(ctx, "schemabot.storage_schema.destructive_refusals_total",
 		"Total destructive storage-schema DDL statements refused by EnsureSchema", "{statement}",
 		attribute.String("table", table),
 		attribute.String("operation", operation),
-		attribute.String("scope", scope),
 		// The storage-schema bootstrap precedes any schema change
 		// environment, so the counter carries the canonical unknown value.
 		EnvironmentAttribute(""),
@@ -495,6 +549,7 @@ var knownPRCommandActorAuthReasons = map[string]bool{
 	"allowed_repo_admin_user": true,
 	"allowed_operator_team":   true,
 	"allowed_operator_user":   true,
+	"allowed_command_app":     true,
 	"missing_actor":           true,
 	"missing_server_config":   true,
 	"missing_database_config": true,
@@ -546,8 +601,14 @@ var knownDirectWriteAuthOperations = map[string]bool{
 	"checks_scan":        true,
 	"checks_synthesize":  true,
 	"checks_repos":       true,
-	"webhook_redrive":    true,
 	"settings_set":       true,
+	"freeze_create":      true,
+	"freeze_lift":        true,
+
+	"freeze_override_approve": true,
+
+	"storage_schema_plan":  true,
+	"storage_schema_apply": true,
 }
 
 var knownDirectWriteAuthStatuses = map[string]bool{
@@ -566,6 +627,9 @@ var knownDirectWriteAuthReasons = map[string]bool{
 	"not_database_operator":   true,
 	"environment_not_allowed": true,
 	"missing_database_config": true,
+	"freeze_allow":            true,
+	"not_freeze_admin":        true,
+	"not_freeze_approver":     true,
 	"unknown":                 true,
 }
 
@@ -765,7 +829,10 @@ func RecordPromotionConfigErrorBlock(ctx context.Context, repository, database, 
 }
 
 // AdjustActiveApplies increments or decrements the active applies gauge.
-// Use delta=1 when an apply is accepted and delta=-1 when it reaches a terminal state.
+// Use delta=1 when an apply is accepted and delta=-1 when it settles
+// (completed, failed, cancelled, or reverted). A stopped apply stays counted
+// until it settles; a retryable pause is released when it pauses and counted
+// again when a driver reclaims it.
 func AdjustActiveApplies(ctx context.Context, delta int64, database, deployment, environment string) {
 	addUpDownCounter(ctx, "schemabot.active_applies", delta,
 		"Number of currently in-progress applies", "{apply}",
@@ -801,6 +868,45 @@ func RecordControlOperation(ctx context.Context, operation, database, deployment
 		DeploymentAttribute(deployment),
 		EnvironmentAttribute(environment),
 		attribute.String("status", status),
+	)
+}
+
+// RecordTargetClientEviction counts data-plane client generations the target
+// router replaced, by reason. A rotated credential surfaces as `dsn_changed`
+// once per route and namespace, so a rate on one environment far above its
+// rotation cadence means a resolver is returning an unstable DSN and the
+// router is rebuilding clients on every request; the paired info log names
+// the target and both connection identity hashes. Target is omitted to bound
+// cardinality.
+func RecordTargetClientEviction(ctx context.Context, databaseType, environment, reason string) {
+	addCounter(ctx, "schemabot.target.client_evictions.total",
+		"Target router client generations replaced, by reason", "{eviction}",
+		attribute.String("database_type", databaseType),
+		EnvironmentAttribute(environment),
+		attribute.String("reason", reason),
+	)
+}
+
+// RecordTargetProbe increments startup connectivity probe outcomes. Target is
+// omitted to bound cardinality; the paired log names it.
+func RecordTargetProbe(ctx context.Context, databaseType, environment, outcome string) {
+	addCounter(ctx, "schemabot.target.probe.total",
+		"Startup connectivity probes of enumerated targets, by outcome", "{probe}",
+		attribute.String("database_type", databaseType),
+		EnvironmentAttribute(environment),
+		attribute.String("outcome", outcome),
+	)
+}
+
+// RecordTargetAuthRetry counts bounded target authentication recovery attempts.
+func RecordTargetAuthRetry(ctx context.Context, operation, databaseType, environment, classification, outcome string) {
+	addCounter(ctx, "schemabot.target.auth_retries.total",
+		"Single automatic retries of routed reads after an authentication-classified target failure, by outcome", "{retry}",
+		attribute.String("operation", operation),
+		attribute.String("database_type", databaseType),
+		EnvironmentAttribute(environment),
+		attribute.String("classification", classification),
+		attribute.String("outcome", outcome),
 	)
 }
 
@@ -921,10 +1027,34 @@ func RecordEngineTerminalTruthReconcile(ctx context.Context, database, deploymen
 //     sustained rate means new applies are repeatedly dispatched against a
 //     target that already has actively driven work — check who is submitting
 //     the duplicates.
+//   - "fresh_operation_lease": a live drive holds the lease of the operation
+//     that owns the task, even though the apply's own lease reads stale, so
+//     the local engine probe was skipped and the live drive stays
+//     authoritative. Read it the same way as "fresh_lease".
+//   - "operation_lease_unreadable": the lease of the operation that owns the
+//     task could not be read, so a live drive could not be ruled out and the
+//     task kept blocking. Any sustained rate is a storage problem, not a
+//     workload one.
 //   - "foreign_terminal_report": the lease is stale and this process's engine
 //     memory reports terminal, but the lease was last held by another process,
 //     so the report was refused. Driver stale-claim recovery settles the task;
 //     investigate if the same task repeats here without converging.
+//   - "unattributed_terminal_report": this process's engine memory reports
+//     terminal for an in-flight task, but the apply records no lease holder
+//     (its lease was released, or its work runs under an operation lease), so
+//     the report cannot be attributed to this process and was refused. The
+//     driver that claims the apply or its operation settles the task;
+//     investigate if the same task repeats here without converging.
+//   - "terminal_report_other_table": this process's engine memory reports
+//     terminal for tables that do not include the in-flight task's, so the
+//     report is a later run's on the same database and was refused. The driver
+//     that owns the task settles it; investigate if the same task repeats here
+//     without converging.
+//   - "unattributed_no_active_report": this process's engine memory reports no
+//     active work for an in-flight task, but the apply records no lease holder,
+//     so the report cannot distinguish abandoned work from work driven under an
+//     operation lease. The task remains blocking until its driver or the elected
+//     reaper settles it.
 //   - "pending_control_request": a stopped task's apply carries an operator
 //     command a driver has not delivered yet, so the task still holds its
 //     database. A sustained rate means commands are queued but not being
@@ -986,7 +1116,7 @@ func RecordUnrecognizedEngineTaskStatus(ctx context.Context, database, databaseT
 
 // RecordLockOperation increments the lock operations counter.
 // Operation should be "acquire" or "release".
-// Status should be "success", "conflict", "not_found", "not_owned", or "error".
+// Status should be "success", "conflict", "not_found", "not_owned", "no_acquirer", or "error".
 func RecordLockOperation(ctx context.Context, operation, database, status string) {
 	addCounter(ctx, "schemabot.lock_operations_total",
 		"Total number of lock acquire/release operations", "{operation}",
@@ -1013,6 +1143,9 @@ var knownRemoteApplyDedupOutcomes = map[string]bool{
 //     wants to see spike during an incident).
 //   - "conflict_race" / "create_race": a concurrent same-key dispatch was
 //     resolved to the winning apply instead of a spurious rejection or error.
+//     "create_race" covers a winner found at the create itself and one found
+//     after this dispatch's drift check failed because the winner had
+//     already run the change.
 //   - "key_collision_refused": a stored apply's environment/database/type
 //     disagreed with the request, so the dispatch was refused fail-closed
 //     (a safety event worth investigating).
@@ -1042,8 +1175,9 @@ var knownRemoteApplyAttachOutcomes = map[string]bool{
 //   - "attached": a sibling dispatch added its operation to the deployment's
 //     shared apply (the normal fan-out event; its rate tracks sharded
 //     dispatch volume).
-//   - "attach_race": a concurrent same-operation attach lost the insert and
-//     was resolved to the winner's row instead of a spurious error.
+//   - "attach_race": a concurrent same-operation attach won, found either
+//     at the insert or after this dispatch's drift check failed, and the
+//     dispatch was resolved to the winner's row instead of a spurious error.
 //   - "terminal_refused": the shared apply was already terminal, so the
 //     attach was refused fail-closed — the deployment's remaining operations
 //     cannot dispatch until an operator reconciles the apply, so investigate
@@ -1187,10 +1321,15 @@ func RecordOperatorStrandedOperationReaped(ctx context.Context, database, deploy
 
 var knownOperatorClaimFailureReasons = map[string]bool{
 	"expire_retryable_error":                   true,
+	"expire_degraded_retry_error":              true,
 	"stranded_reaper_error":                    true,
 	"stranded_task_reaper_error":               true,
+	"stranded_active_task_reaper_error":        true,
+	"stranded_control_request_reaper_error":    true,
+	"branch_reconcile_error":                   true,
 	"missing_lease_token":                      true,
 	"operation_storage_error":                  true,
+	"operation_claim_contention_exhausted":     true,
 	"missing_operation_lease_token":            true,
 	"operation_set_list_error":                 true,
 	"operation_set_missing":                    true,
@@ -1349,6 +1488,8 @@ var knownRecoveredPanicOperations = map[string]bool{
 	"summary_reconciliation": true,
 	"observer_poll":          true,
 	"grpc_handler":           true,
+	"target_probe":           true,
+	"quota_probe":            true,
 }
 
 // RecordRecoveredPanic increments the recovered-panic counter for a background
@@ -1453,24 +1594,42 @@ const (
 	gitHubMetricValueUnknown = "unknown"
 
 	GitHubOperationAddCommentReaction            = "add_comment_reaction"
+	GitHubOperationCompareCommits                = "compare_commits"
 	GitHubOperationCreateCheckRun                = "create_check_run"
-	GitHubOperationCreateIssueComment            = "create_issue_comment"
 	GitHubOperationCreateInstallationAccessToken = "create_installation_access_token"
+	GitHubOperationCreateIssueComment            = "create_issue_comment"
 	GitHubOperationDeleteIssueComment            = "delete_issue_comment"
 	GitHubOperationEditIssueComment              = "edit_issue_comment"
 	GitHubOperationFetchAppSlug                  = "fetch_app_slug"
 	GitHubOperationFetchBlob                     = "fetch_blob"
+	GitHubOperationFetchBranchRules              = "fetch_branch_rules"
+	GitHubOperationFetchDiff                     = "fetch_diff"
 	GitHubOperationFetchFileContent              = "fetch_file_content"
 	GitHubOperationFetchGitTree                  = "fetch_git_tree"
+	GitHubOperationFetchIssueComment             = "fetch_issue_comment"
 	GitHubOperationFetchPullRequest              = "fetch_pull_request"
+	GitHubOperationFetchRateLimit                = "fetch_rate_limit"
+	GitHubOperationFetchRef                      = "fetch_ref"
+	GitHubOperationFetchRepository               = "fetch_repository"
+	GitHubOperationFetchRepositoryInstallation   = "fetch_repository_installation"
 	GitHubOperationGetCombinedStatus             = "get_combined_status"
+	GitHubOperationGetTeam                       = "get_team"
 	GitHubOperationGetTeamMembership             = "get_team_membership"
+	GitHubOperationGraphQLBranchProtection       = "graphql_branch_protection"
+	GitHubOperationGraphQLMergeQueueEntries      = "graphql_merge_queue_entries"
 	GitHubOperationGraphQLMinimizeComment        = "graphql_minimize_comment"
 	GitHubOperationGraphQLStatusCheckRollup      = "graphql_status_check_rollup"
+	GitHubOperationGraphQLTreeEntries            = "graphql_tree_entries"
+	GitHubOperationListAppInstallations          = "list_app_installations"
 	GitHubOperationListCheckRunsForRef           = "list_check_runs_for_ref"
+	GitHubOperationListIssueTimeline             = "list_issue_timeline"
+	GitHubOperationListMatchingRefs              = "list_matching_refs"
 	GitHubOperationListPRFiles                   = "list_pr_files"
+	GitHubOperationListPullRequests              = "list_pull_requests"
+	GitHubOperationListPullRequestsForCommit     = "list_pull_requests_for_commit"
 	GitHubOperationListReviews                   = "list_reviews"
 	GitHubOperationListTeamMembers               = "list_team_members"
+	GitHubOperationRemoveIssueLabel              = "remove_issue_label"
 	GitHubOperationRequestReviewers              = "request_reviewers"
 	GitHubOperationUnknown                       = gitHubMetricValueUnknown
 	GitHubOperationUpdateCheckRun                = "update_check_run"
@@ -1501,6 +1660,16 @@ const (
 	// operation is a genuine failure (a suspended App installation answers
 	// every token exchange with 404) and stays GitHubRequestStatusError.
 	GitHubRequestStatusNotFound = "not_found"
+	// GitHubRequestStatusNotModified marks conditional reads GitHub answered
+	// with HTTP 304 because the resource still matches the ETag SchemaBot
+	// sent. The caller reuses its stored copy, and GitHub does not count the
+	// request against the installation's primary rate limit.
+	GitHubRequestStatusNotModified = "not_modified"
+	// GitHubRequestStatusSuppressed marks write requests SchemaBot refused to
+	// send because the target repository is configured listen-only. They never
+	// reach GitHub and spend no rate limit, so they show what a deployment
+	// would have written without being mistaken for traffic or errors.
+	GitHubRequestStatusSuppressed = "suppressed"
 	// GitHubRequestStatusTransportError marks requests that never produced an
 	// HTTP response: dials that failed, TLS errors, and requests cut off by a
 	// context deadline. These are the signature of GitHub (or the network path
@@ -1578,6 +1747,8 @@ type GitHubRateLimitSample struct {
 	Limit          int64
 	Remaining      int64
 	Used           int64
+	ObservedAt     time.Time
+	ResetAt        time.Time
 }
 
 // RecordGitHubRateLimit records the latest GitHub primary rate-limit header
@@ -1586,14 +1757,9 @@ func RecordGitHubRateLimit(ctx context.Context, sample GitHubRateLimitSample) {
 	sample.Operation = normalizeGitHubOperation(sample.Operation)
 	sample.Resource = normalizeGitHubRateLimitResource(sample.Resource)
 
-	attrs := gitHubMetricAttributes(sample.Operation, sample.Resource, sample.Repository, sample.GitHubApp, sample.InstallationID)
-
-	recordGauge(ctx, "schemabot.github.rate_limit.limit", sample.Limit,
-		"GitHub primary rate limit for the observed API resource", "{request}", attrs...)
-	recordGauge(ctx, "schemabot.github.rate_limit.remaining", sample.Remaining,
-		"GitHub primary rate limit requests remaining for the observed API resource", "{request}", attrs...)
-	recordGauge(ctx, "schemabot.github.rate_limit.used", sample.Used,
-		"GitHub primary rate limit requests used for the observed API resource", "{request}", attrs...)
+	if recorder := activeGitHubRateLimits.Load(); recorder != nil {
+		recorder.record(sample)
+	}
 }
 
 func gitHubMetricAttributes(operation, resource, repository, githubApp string, installationID int64) []attribute.KeyValue {
@@ -1652,24 +1818,42 @@ func logUnknownGitHubMetricLabel(label, value string) {
 func isKnownGitHubOperation(operation string) bool {
 	switch operation {
 	case GitHubOperationAddCommentReaction,
+		GitHubOperationCompareCommits,
 		GitHubOperationCreateCheckRun,
-		GitHubOperationCreateIssueComment,
 		GitHubOperationCreateInstallationAccessToken,
+		GitHubOperationCreateIssueComment,
 		GitHubOperationDeleteIssueComment,
 		GitHubOperationEditIssueComment,
 		GitHubOperationFetchAppSlug,
 		GitHubOperationFetchBlob,
+		GitHubOperationFetchBranchRules,
+		GitHubOperationFetchDiff,
 		GitHubOperationFetchFileContent,
 		GitHubOperationFetchGitTree,
+		GitHubOperationFetchIssueComment,
 		GitHubOperationFetchPullRequest,
+		GitHubOperationFetchRateLimit,
+		GitHubOperationFetchRef,
+		GitHubOperationFetchRepository,
+		GitHubOperationFetchRepositoryInstallation,
 		GitHubOperationGetCombinedStatus,
+		GitHubOperationGetTeam,
 		GitHubOperationGetTeamMembership,
+		GitHubOperationGraphQLBranchProtection,
+		GitHubOperationGraphQLMergeQueueEntries,
 		GitHubOperationGraphQLMinimizeComment,
 		GitHubOperationGraphQLStatusCheckRollup,
+		GitHubOperationGraphQLTreeEntries,
+		GitHubOperationListAppInstallations,
 		GitHubOperationListCheckRunsForRef,
+		GitHubOperationListIssueTimeline,
+		GitHubOperationListMatchingRefs,
 		GitHubOperationListPRFiles,
+		GitHubOperationListPullRequests,
+		GitHubOperationListPullRequestsForCommit,
 		GitHubOperationListReviews,
 		GitHubOperationListTeamMembers,
+		GitHubOperationRemoveIssueLabel,
 		GitHubOperationRequestReviewers,
 		GitHubOperationUnknown,
 		GitHubOperationUpdateCheckRun:
@@ -1696,6 +1880,8 @@ func isKnownGitHubRequestStatus(status string) bool {
 	case GitHubRequestStatusCancelled,
 		GitHubRequestStatusError,
 		GitHubRequestStatusNotFound,
+		GitHubRequestStatusNotModified,
+		GitHubRequestStatusSuppressed,
 		GitHubRequestStatusTransportError,
 		GitHubRequestStatusSuccess,
 		GitHubRequestStatusUnknown:
@@ -1725,17 +1911,50 @@ func isKnownGitHubRateLimitResource(resource string) bool {
 	}
 }
 
+// WebhookFailureReason is a bounded classification of a committed permanent failure.
+type WebhookFailureReason string
+
+const (
+	WebhookFailurePRFileCap       WebhookFailureReason = "pr_file_cap"
+	WebhookFailureInvalidPayload  WebhookFailureReason = "invalid_payload"
+	WebhookFailureUnresolvedRoute WebhookFailureReason = "unresolved_route"
+	WebhookFailureOther           WebhookFailureReason = "other"
+)
+
+// RecordWebhookPermanentFailure records the existing permanent-failure event
+// with a bounded reason, after the delivery's terminal write succeeds. Unknown
+// reasons stay actionable as "other". Delivery origin and identifiers belong
+// in logs, not additional metric dimensions.
+func RecordWebhookPermanentFailure(ctx context.Context, appName, eventType, action, repo string, reason WebhookFailureReason) {
+	switch reason {
+	case WebhookFailurePRFileCap, WebhookFailureInvalidPayload, WebhookFailureUnresolvedRoute:
+	default:
+		reason = WebhookFailureOther
+	}
+	attrs := webhookEventAttributes(appName, eventType, action, repo, "durable_dispatch_failed_permanent")
+	attrs = append(attrs, attribute.String("failure_reason", string(reason)))
+	addCounter(ctx, "schemabot.webhook.events_total",
+		"Total number of GitHub webhook events received", "{event}", attrs...)
+}
+
 // RecordWebhookEvent increments the webhook events counter.
 // Unknown event types and actions are normalized to "unknown" to prevent unbounded cardinality.
 // Repo is not allowlisted since it's bounded by the repos configured in SchemaBot;
 // callers recording a status for a repo outside the configured set (e.g.
 // repo_not_configured) must pass repo as "" so unbounded repo names never
-// become attribute values.
+// become attribute values. With no repos configured every repo counts as
+// configured, so the attribute is bounded only by the repos that deliver.
 // appName is the resolved GitHub App name (bounded by config), or "unknown" if
 // the request could not be attributed to a configured App (e.g. unknown App ID
 // header). Pass "" in legacy single-App mode and the metric will record
 // "default".
 func RecordWebhookEvent(ctx context.Context, appName, eventType, action, repo, status string) {
+	addCounter(ctx, "schemabot.webhook.events_total",
+		"Total number of GitHub webhook events received", "{event}",
+		webhookEventAttributes(appName, eventType, action, repo, status)...)
+}
+
+func webhookEventAttributes(appName, eventType, action, repo, status string) []attribute.KeyValue {
 	if !knownWebhookEvents[eventType] {
 		logUnknownWebhookMetricLabel("schemabot.webhook.events_total", "event_type", eventType, appName, repo, status)
 		eventType = "unknown"
@@ -1759,16 +1978,15 @@ func RecordWebhookEvent(ctx context.Context, appName, eventType, action, repo, s
 	if repo != "" {
 		attrs = append(attrs, attribute.String("repository", repo))
 	}
-	addCounter(ctx, "schemabot.webhook.events_total",
-		"Total number of GitHub webhook events received", "{event}",
-		attrs...)
+	return attrs
 }
 
 // logUnknownWebhookMetricLabel warns once per distinct label tuple when a
 // webhook metric label is folded to "unknown". metric names the instrument the
 // fold happened on; status is the webhook event status being recorded and must
 // be empty for instruments that do not carry one, so the event_status log field
-// only ever holds real statuses.
+// only ever holds real statuses. repo is empty when the instrument records no
+// repository, and the repo log field is then left out rather than logged empty.
 func logUnknownWebhookMetricLabel(metric, label, value, appName, repo, status string) {
 	key := metric + "\x00" + label + "\x00" + value + "\x00" + appName + "\x00" + repo + "\x00" + status
 	if _, loaded := seenUnknownWebhookMetricLabels.LoadOrStore(key, struct{}{}); loaded {
@@ -1779,7 +1997,9 @@ func logUnknownWebhookMetricLabel(metric, label, value, appName, repo, status st
 		"label", label,
 		"value", value,
 		"app_name", appName,
-		"repo", repo,
+	}
+	if repo != "" {
+		attrs = append(attrs, "repo", repo)
 	}
 	if status != "" {
 		attrs = append(attrs, "event_status", status)
@@ -1790,14 +2010,18 @@ func logUnknownWebhookMetricLabel(metric, label, value, appName, repo, status st
 // RecordUnregisteredRepositoryWebhook increments the counter for webhook events
 // ignored because the repository is outside this SchemaBot instance's configured
 // ownership. A spike means GitHub is delivering events for repositories that this
-// deployment will not process.
-func RecordUnregisteredRepositoryWebhook(ctx context.Context, appName, eventType, action, repo string) {
+// deployment will not process. The counter carries no repository label: the set
+// of repositories that can deliver to an App is not bounded by SchemaBot's
+// configuration, so callers log the repository instead. For the same reason the
+// warning for an event type or action folded to "unknown" names no repository,
+// and is logged once per App and value rather than once per repository.
+func RecordUnregisteredRepositoryWebhook(ctx context.Context, appName, eventType, action string) {
 	if !knownWebhookEvents[eventType] {
-		logUnknownWebhookMetricLabel("schemabot.webhook.unregistered_repository_ignored_total", "event_type", eventType, appName, repo, "ignored")
+		logUnknownWebhookMetricLabel("schemabot.webhook.unregistered_repository_ignored_total", "event_type", eventType, appName, "", "ignored")
 		eventType = "unknown"
 	}
 	if !knownWebhookActions[action] {
-		logUnknownWebhookMetricLabel("schemabot.webhook.unregistered_repository_ignored_total", "action", action, appName, repo, "ignored")
+		logUnknownWebhookMetricLabel("schemabot.webhook.unregistered_repository_ignored_total", "action", action, appName, "", "ignored")
 		action = "unknown"
 	}
 	if appName == "" {
@@ -1808,7 +2032,6 @@ func RecordUnregisteredRepositoryWebhook(ctx context.Context, appName, eventType
 		EnvironmentAttribute(""),
 		attribute.String("app_name", appName),
 		attribute.String("event_type", eventType),
-		attribute.String("repository", repo),
 	}
 	if action != "" {
 		attrs = append(attrs, attribute.String("action", action))
@@ -1842,8 +2065,8 @@ var knownWebhookInboxStates = func() map[string]bool {
 //
 // One caveat on pending: a row created with a not-before time sits in pending
 // by design until it becomes due, so steady nonzero pending depth alone does
-// not imply dispatch lag — cross-check the oldest-claimable-age gauge, which
-// counts only dispatchable rows.
+// not imply dispatch lag — use claimable depth and oldest claimable age,
+// which count only dispatchable rows.
 func RecordWebhookInboxDepth(ctx context.Context, state string, count int64) {
 	if !knownWebhookInboxStates[state] {
 		state = "unknown"
@@ -1852,6 +2075,17 @@ func RecordWebhookInboxDepth(ctx context.Context, state string, count int64) {
 		"Number of durable webhook inbox rows by state", "{row}",
 		EnvironmentAttribute(""),
 		attribute.String("state", state),
+	)
+}
+
+// RecordWebhookInboxClaimableDepth records rows ready for a worker now, excluding
+// scheduled work, active leases and exhausted retries. A sustained rise means
+// workers are not keeping up; inspect worker health and claim/storage errors.
+// Replicas observe the same inbox, so aggregate with max rather than sum.
+func RecordWebhookInboxClaimableDepth(ctx context.Context, count int64) {
+	recordGauge(ctx, "schemabot.webhook.inbox_claimable_depth", count,
+		"Number of durable webhook inbox rows ready to claim", "{row}",
+		EnvironmentAttribute(""),
 	)
 }
 
@@ -1876,6 +2110,77 @@ func RecordWebhookInboxStuckProcessing(ctx context.Context, count int64) {
 	recordGauge(ctx, "schemabot.webhook.inbox_stuck_processing", count,
 		"Number of durable webhook inbox rows stuck in processing past the attempt cap", "{row}",
 		EnvironmentAttribute(""),
+	)
+}
+
+// Freeze scopes for schemabot.environment.frozen.
+const (
+	// FreezeScopeEnvironment is a freeze of the whole environment.
+	FreezeScopeEnvironment = "environment"
+	// FreezeScopePartial is a freeze narrowed to some deployments or
+	// databases.
+	FreezeScopePartial = "partial"
+)
+
+// RecordEnvironmentFreezeCollectionFailure counts failed freeze snapshots. The
+// frozen gauge is last-value, so a failed snapshot leaves it at its last
+// values; a nonzero rate means the gauge is stale.
+func RecordEnvironmentFreezeCollectionFailure(ctx context.Context) {
+	addCounterN(ctx, 1, environmentFreezeCollectionFailures, environmentFreezeCollectionFailuresDescription, "{failure}",
+		EnvironmentAttribute(""),
+	)
+}
+
+// InitEnvironmentFreezeCollectionFailures exports the freeze collection
+// failure counter at 0, so a rate or increase alert sees the first failure.
+func InitEnvironmentFreezeCollectionFailures(ctx context.Context) {
+	meter := otel.Meter(meterName)
+	counter, err := meter.Int64Counter(environmentFreezeCollectionFailures,
+		otelmetric.WithDescription(environmentFreezeCollectionFailuresDescription),
+		otelmetric.WithUnit("{failure}"),
+	)
+	if err != nil {
+		slog.Warn("failed to create counter", "metric", environmentFreezeCollectionFailures, "error", err)
+		return
+	}
+	counter.Add(ctx, 0, otelmetric.WithAttributes(EnvironmentAttribute("")))
+}
+
+const (
+	environmentFreezeCollectionFailures            = "schemabot.environment.frozen_collection_failures"
+	environmentFreezeCollectionFailuresDescription = "Total number of failed environment freeze metric snapshots"
+)
+
+// RecordChangeGateRefusal counts applies, starts and cutovers a change gate
+// refused, once per gate that blocked the attempt.
+func RecordChangeGateRefusal(ctx context.Context, environment, gate, checkpoint string) {
+	addCounter(ctx, "schemabot.change_gate.refusals",
+		"Total number of applies, starts and cutovers refused by a change gate", "{refusal}",
+		EnvironmentAttribute(environment),
+		attribute.String("gate", gate),
+		attribute.String("checkpoint", checkpoint),
+	)
+}
+
+// RecordChangeGateOverride counts applies, starts and cutovers a change gate
+// would have refused that an approved override request let through, once per
+// gate that blocked the attempt.
+func RecordChangeGateOverride(ctx context.Context, environment, gate, checkpoint string) {
+	addCounter(ctx, "schemabot.change_gate.overrides",
+		"Total number of applies, starts and cutovers let through a change gate by an approved override", "{override}",
+		EnvironmentAttribute(environment),
+		attribute.String("gate", gate),
+		attribute.String("checkpoint", checkpoint),
+	)
+}
+
+// RecordChangeGateError counts change gate checks that failed, so the apply,
+// start or cutover was refused without knowing whether a gate blocks it.
+func RecordChangeGateError(ctx context.Context, environment, checkpoint string) {
+	addCounter(ctx, "schemabot.change_gate.errors",
+		"Total number of change gate checks that failed and refused the change", "{error}",
+		EnvironmentAttribute(environment),
+		attribute.String("checkpoint", checkpoint),
 	)
 }
 
@@ -1917,11 +2222,18 @@ func RecordWebhookInboxDispatchLag(ctx context.Context, appName, eventType, repo
 	if lag < 0 {
 		lag = 0
 	}
-	recordHistogram(ctx, "schemabot.webhook.inbox_dispatch_lag_seconds", lag.Seconds(),
-		"Time a webhook delivery spent dispatchable before its first dispatch claim",
+	attrs := []attribute.KeyValue{
 		EnvironmentAttribute(""),
 		attribute.String("event_type", eventType),
-		attribute.String("repository", repo),
+	}
+	// An empty repo is one the caller left off because this deployment does
+	// not manage it, as on webhook.events_total.
+	if repo != "" {
+		attrs = append(attrs, attribute.String("repository", repo))
+	}
+	recordHistogram(ctx, "schemabot.webhook.inbox_dispatch_lag_seconds", lag.Seconds(),
+		"Time a webhook delivery spent dispatchable before its first dispatch claim",
+		attrs...,
 	)
 }
 
@@ -1941,9 +2253,21 @@ func RecordWebhookInboxDispatchLag(ctx context.Context, appName, eventType, repo
 //     find the delivery in the driver logs and inspect its last_error.
 //   - "retrying": processing failed retryably; the row waits for its retry
 //     window.
-//   - "superseded": the claimed auto-plan delivery was discarded without
-//     processing because a newer covering delivery exists for the same pull
-//     request; the successor performs the work.
+//   - "quota_reserve_deferred": the installation's GitHub quota reserve
+//     refused a read the processing needed; the row waits for the quota to
+//     reset and the claim's attempt was refunded. A sustained rate means
+//     plans are outrunning the installation's quota.
+//   - "rate_limit_deferred": GitHub's primary rate limit refused a request
+//     the processing needed, so the installation's hourly budget is spent
+//     (the quota reserve did not keep it back); the row waits for the limit
+//     to reset and the claim's attempt was refunded. Any sustained rate means
+//     the installation is exhausting its quota and check runs are at risk.
+//   - "superseded": the claimed auto-plan delivery planned nothing, for one
+//     of two reasons. Either it was discarded without processing because a
+//     newer covering delivery exists for the same pull request, which
+//     performs the work, or processing found the pull request's head had
+//     already moved past the delivery's head, and the push that moved it
+//     plans the new head. The driver's log line for the delivery says which.
 //   - "released": the pool shut down mid-flight and refunded the claim.
 //   - "lease_lost": the driver lost delivery ownership (heartbeat failure or
 //     a lease-token mismatch recording the finish); another driver owns the
@@ -1952,14 +2276,16 @@ func RecordWebhookInboxDispatchLag(ctx context.Context, appName, eventType, repo
 //     outcome; the row stays processing until lease expiry hands it to
 //     another driver — investigate storage health.
 var knownWebhookDispatchOutcomes = map[string]bool{
-	"completed":        true,
-	"failed":           true,
-	"failed_permanent": true,
-	"retrying":         true,
-	"superseded":       true,
-	"released":         true,
-	"lease_lost":       true,
-	"finish_error":     true,
+	"completed":              true,
+	"failed":                 true,
+	"failed_permanent":       true,
+	"retrying":               true,
+	"quota_reserve_deferred": true,
+	"rate_limit_deferred":    true,
+	"superseded":             true,
+	"released":               true,
+	"lease_lost":             true,
+	"finish_error":           true,
 }
 
 // RecordWebhookDispatchDuration records how long one dispatch claim held a
@@ -1994,14 +2320,14 @@ func RecordWebhookDispatchDuration(ctx context.Context, appName, eventType, repo
 }
 
 // RecordSummaryCommentRepaired counts terminal summary comments posted by
-// startup reconciliation because no publisher had posted one — the driver's
+// summary reconciliation because no publisher had posted one — the driver's
 // observer lost its lease or crashed, or a claimed publish died before
 // posting. A nonzero rate means terminal summaries are being missed at apply
 // time; investigate the terminal-publish paths (observer lease churn, stop
 // reconciliation, aggregate CAS publisher) for the apply state on the label.
 func RecordSummaryCommentRepaired(ctx context.Context, repo string, applyState string) {
 	addCounter(ctx, "schemabot.webhook.summary_comments_repaired_total",
-		"Total number of missing terminal summary comments posted by startup reconciliation", "{comment}",
+		"Total number of missing terminal summary comments posted by summary reconciliation", "{comment}",
 		EnvironmentAttribute(""),
 		attribute.String("repository", repo),
 		attribute.String("apply_state", applyState))
@@ -2009,15 +2335,20 @@ func RecordSummaryCommentRepaired(ctx context.Context, repo string, applyState s
 
 // RecordWebhookReconcileMissingEvent counts open PR heads the webhook
 // reconciler found without a live inbox delivery — no row at all, or only
-// rows that cannot attest coverage (plain-failed synthesized rows, or
-// superseded rows whose work was discarded by claim-time coalescing). A
-// dead-lettered row or a plain-failed organic row covers its head, so neither
-// counts as missing (the dead-letter is deliberately terminal; the organic
-// failure has GitHub Redeliver as its lever). A nonzero rate usually means
+// rows that cannot attest coverage (plain-failed synthesized rows, organic
+// rows that failed longer ago than storage.WebhookEventFailedCoverageCoolOff,
+// or superseded rows, which planned nothing for their head). A
+// dead-lettered row covers its head, as does a plain-failed organic row
+// within the cool-off, so neither counts as missing (the dead-letter is
+// deliberately terminal; the organic failure has GitHub Redeliver as its
+// lever until the cool-off passes). A nonzero rate usually means
 // deliveries are being lost upstream of the inbox (edge auth, GitHub send
-// failures), but a head covered only by superseded rows is a
-// coalescing-created miss with no upstream loss — check the superseded
-// dispatch outcome for the repo before blaming delivery. With synthesis
+// failures), but two causes involve no upstream loss. A head covered only by
+// superseded rows is a miss SchemaBot made itself, by coalescing or by a
+// head the PR moved away from and back to — check the superseded dispatch
+// outcome for the repo before blaming delivery. A head whose
+// organic row failed longer ago than the cool-off reached the inbox and
+// failed inside it — read that row's last_error. With synthesis
 // enabled each miss also triggers a recovery delivery, counted by
 // RecordWebhookReconcileSynthesizedEvent.
 func RecordWebhookReconcileMissingEvent(ctx context.Context, repo string) {
@@ -2029,11 +2360,13 @@ func RecordWebhookReconcileMissingEvent(ctx context.Context, repo string) {
 
 // RecordWebhookReconcileSynthesizedEvent counts inbox deliveries the webhook
 // reconciler synthesized for open PR heads whose organic delivery never
-// reached the inbox. Each synthesized delivery re-plans the PR through the
-// durable dispatch path. The outcome attribute separates recovery from
-// thrash: "first" is the healthy case — a genuinely lost delivery recovered
-// once, so investigate the upstream loss (edge auth, GitHub send failures)
-// rather than the recovery — while "resynthesis" means a previously
+// reached the inbox, or failed and stayed failed past
+// storage.WebhookEventFailedCoverageCoolOff. Each synthesized delivery
+// re-plans the PR through the durable dispatch path. The outcome attribute
+// separates recovery from thrash: "first" is the healthy case — a head
+// recovered once, so investigate the upstream loss (edge auth, GitHub send
+// failures) or the organic row's last_error rather than the recovery —
+// while "resynthesis" means a previously
 // synthesized row terminally failed or was superseded and was reopened, so a
 // sustained resynthesis rate is the same head repeatedly failing or being
 // discarded after recovery — investigate that head's processing, not
@@ -2085,6 +2418,41 @@ func RecordWebhookCheckSuiteRecovery(ctx context.Context, repo string, outcome s
 		attribute.String("outcome", outcome))
 }
 
+// RecordWebhookReconcileScanTruncated counts reconcile passes whose
+// missing-delivery scan ran out of page budget before reaching the lookback
+// cutoff for a repository. The scan resumes from its persisted cursor next
+// pass, so occasional truncation on a busy repository is expected and heals;
+// a sustained rate combined with high reconcile_scan_cycle_passes means the
+// page budget is too small for the repository's open-PR volume — raise the
+// budget with WEBHOOK_RECONCILE_MAX_PAGES or shorten the lookback with
+// WEBHOOK_RECONCILE_LOOKBACK so the backstop covers its window promptly.
+func RecordWebhookReconcileScanTruncated(ctx context.Context, repo string) {
+	addCounter(ctx, "schemabot.webhook.reconcile_scan_truncated_total",
+		"Total number of reconcile passes whose missing-delivery scan was truncated by the page budget", "{pass}",
+		EnvironmentAttribute(""),
+		attribute.String("repository", repo))
+}
+
+// webhookReconcileScanCyclePassBoundaries buckets the pass count of a scan
+// cycle so the healthy single-pass cycle, a cycle that needed a few passes,
+// and a chronically truncated cycle land in different buckets.
+var webhookReconcileScanCyclePassBoundaries = []float64{1, 2, 3, 5, 8, 13, 21}
+
+// RecordWebhookReconcileScanCycleCompleted records how many reconcile passes
+// one full missing-delivery scan cycle took to reach the lookback cutoff for
+// a repository. One pass is the healthy case; a growing pass count means the
+// scan is chronically truncated and recovery of lost deliveries deep in the
+// listing is delayed by roughly passes × reconcile interval — the bound to
+// alert on when delivery-gap healing must complete within a target time. The
+// remedies are the same as for reconcile_scan_truncated_total.
+func RecordWebhookReconcileScanCycleCompleted(ctx context.Context, repo string, passes int64) {
+	recordCountHistogram(ctx, "schemabot.webhook.reconcile_scan_cycle_passes", passes,
+		"Reconcile passes needed for one full missing-delivery scan cycle to reach the lookback cutoff", "{pass}",
+		webhookReconcileScanCyclePassBoundaries,
+		EnvironmentAttribute(""),
+		attribute.String("repository", repo))
+}
+
 // RecordWebhookReconcileStuckTerminated counts webhook inbox rows the
 // reconciler terminated because they were parked in processing with an expired
 // lease at the attempt cap — a driver hard-killed on its final attempt. A
@@ -2115,6 +2483,21 @@ func RecordPRFileCapExceeded(ctx context.Context, repo string, schemaVisible boo
 		EnvironmentAttribute(""),
 		attribute.String("repository", repo),
 		attribute.Bool("schema_visible", schemaVisible))
+}
+
+// RecordSymlinkModesUnread counts changed paths whose symlink mode SchemaBot
+// did not read: GitHub refused the change's diff (or gave no mode for a pure
+// rename), truncated the repository's tree listing, and no configured schema
+// directories bound which paths could be schema symlinks. Reading them
+// directory by directory would cost GitHub requests in proportion to the PR's
+// non-schema files, so they are treated as not symlinks. A nonzero rate names
+// a repository whose databases need allowed_dirs, so a symlink that changes a
+// schema is planned there.
+func RecordSymlinkModesUnread(ctx context.Context, repo string, paths int) {
+	addCounterN(ctx, int64(paths), "schemabot.github.symlink_modes_unread_total",
+		"Total number of changed paths treated as not symlinks because GitHub truncated the tree listing and no configured schema directories bound them", "{path}",
+		EnvironmentAttribute(""),
+		attribute.String("repository", repo))
 }
 
 var knownStatusCheckOperations = map[string]bool{
@@ -2218,12 +2601,14 @@ func RecordDropTableAlreadyAbsent(ctx context.Context, database string) {
 // completed, failed, or stopped; refused statements the policy does not route
 // directly are blocked with the reason encoded in the outcome.
 var knownDirectExecutionOutcomes = map[string]bool{
-	"completed":               true,
-	"failed":                  true,
-	"stopped":                 true,
-	"blocked_policy_disabled": true,
-	"blocked_size_limit":      true,
-	"blocked_size_unknown":    true,
+	"completed":                      true,
+	"failed":                         true,
+	"stopped":                        true,
+	"blocked_policy_disabled":        true,
+	"blocked_size_limit":             true,
+	"blocked_size_unknown":           true,
+	"blocked_force_kill_unavailable": true,
+	"blocked_force_kill_unknown":     true,
 }
 
 // RecordDirectExecution increments the counter for a statement the
@@ -2233,7 +2618,11 @@ var knownDirectExecutionOutcomes = map[string]bool{
 // in failed means native DDL is erroring on the target (check the apply logs
 // for the statement and MySQL error), and a spike in blocked_size_unknown
 // means row estimates are unavailable (check target connectivity and
-// information_schema access).
+// information_schema access). blocked_force_kill_unavailable means the target
+// user lacks a grant the kill needs (grant SELECT on performance_schema.*,
+// PROCESS, and CONNECTION_ADMIN or SUPER, or on RDS EXECUTE on mysql.rds_kill);
+// blocked_force_kill_unknown means checking those grants failed (check target
+// connectivity).
 func RecordDirectExecution(ctx context.Context, database, outcome string) {
 	if !knownDirectExecutionOutcomes[outcome] {
 		outcome = "unknown"

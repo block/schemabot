@@ -35,6 +35,24 @@ type operationScopedApplyFixture struct {
 // waves. repo scopes the rows so tests do not interfere with each other.
 func seedOperationScopedApply(t *testing.T, repo, database string) *operationScopedApplyFixture {
 	t.Helper()
+	return seedOperationScopedApplyWithOperations(t, repo, database, []seededOperation{
+		{deployment: "primary", key: "orders/-80"},
+		{deployment: "primary", key: "orders/80-"},
+	})
+}
+
+// seededOperation is one non-terminal operation row of a seeded
+// operation-scoped apply. An empty key is a whole target on a deployment of
+// its own.
+type seededOperation struct {
+	deployment string
+	key        string
+}
+
+// seedOperationScopedApplyWithOperations is seedOperationScopedApply with the
+// apply's operation rows chosen by the caller.
+func seedOperationScopedApplyWithOperations(t *testing.T, repo, database string, operations []seededOperation) *operationScopedApplyFixture {
+	t.Helper()
 	ctx := t.Context()
 
 	schemabotDB, err := sql.Open("block-mysql", e2eSchemabotDSN)
@@ -71,14 +89,14 @@ func seedOperationScopedApply(t *testing.T, repo, database string) *operationSco
 	applyID, err := st.Applies().Create(ctx, apply)
 	require.NoError(t, err)
 
-	// Two operation-keyed rows still copying under their own operation leases,
-	// while the parent applies row records no lease at all.
+	// Operation rows still copying under their own operation leases, while the
+	// parent applies row records no lease at all.
 	var firstOpID int64
-	for i, key := range []string{"orders/-80", "orders/80-"} {
+	for i, op := range operations {
 		res, err := schemabotDB.ExecContext(ctx, `
 			INSERT INTO apply_operations (apply_id, deployment, operation_key, state, lease_owner, lease_token)
 			VALUES (?, ?, ?, ?, ?, ?)
-		`, applyID, "primary", key, state.ApplyOperation.Running,
+		`, applyID, op.deployment, op.key, state.ApplyOperation.Running,
 			fmt.Sprintf("driver-host/%d/op", i), fmt.Sprintf("op-token-%d", i))
 		require.NoError(t, err)
 		if i == 0 {
@@ -153,9 +171,9 @@ func requireNoGitHubCalls(t *testing.T, capture *commentCapture) {
 	t.Helper()
 	select {
 	case edit := <-capture.edits:
-		t.Fatalf("expected no GitHub comment edit, got edit of comment %d", edit.CommentID)
+		require.FailNow(t, fmt.Sprintf("expected no GitHub comment edit, got edit of comment %d", edit.CommentID))
 	case created := <-capture.creates:
-		t.Fatalf("expected no GitHub comment create, got comment %d", created.ID)
+		require.FailNow(t, fmt.Sprintf("expected no GitHub comment create, got comment %d", created.ID))
 	default:
 	}
 }
@@ -189,11 +207,52 @@ func TestObserverEditsProgressCommentForOperationScopedApply(t *testing.T) {
 		assert.Contains(t, edited.Body, fx.apply.ApplyIdentifier, "progress edit must render the live apply")
 		assert.Contains(t, edited.Body, "running table copy", "progress edit must render the in-flight operations")
 	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for the progress comment edit")
+		require.FailNow(t, "timed out waiting for the progress comment edit")
 	}
 
 	// The edit was performed under the durable authority recorded on the
 	// tracked comment row, owned by this process's observer identity.
+	owner := progressObserverOwner(t, fx.db, fx.apply.ID)
+	require.True(t, owner.Valid, "the observer must record its authority on the tracked comment row")
+	assert.Equal(t, storage.LeaseOwnerProcess()+"/comment-observer", owner.String)
+}
+
+// A rollout across targets that each sit on a deployment of their own has
+// operation rows with no key, and the operator drives them under operation
+// leases just as it does keyed shards. The parent apply holds no lease, so
+// the observer edits the PR progress comment under the durable
+// progress-comment authority, and the comment follows the copy instead of
+// freezing.
+func TestObserverEditsProgressCommentForWholeTargetRollout(t *testing.T) {
+	fx := seedOperationScopedApplyWithOperations(t, "org/authority-whole-target", "authority_whole_target_db", []seededOperation{
+		{deployment: "region-a"},
+		{deployment: "region-b"},
+	})
+
+	installClient, capture := setupFakeGitHubForComments(t)
+	capture.setBody(fx.progressCommentID, "seed progress body")
+
+	obs := NewCommentObserver(CommentObserverConfig{
+		GHClient:       &fakeClientFactory{client: installClient},
+		Storage:        fx.st,
+		Repo:           fx.apply.Repository,
+		PR:             fx.apply.PullRequest,
+		InstallationID: fx.apply.InstallationID,
+		ApplyID:        fx.apply.ID,
+		Logger:         &capturingLogger{},
+	})
+
+	obs.OnProgress(fx.apply, fx.tasks)
+
+	select {
+	case edited := <-capture.edits:
+		assert.Equal(t, fx.progressCommentID, edited.CommentID)
+		assert.Contains(t, edited.Body, fx.apply.ApplyIdentifier, "progress edit must render the live apply")
+		assert.Contains(t, edited.Body, "running table copy", "progress edit must render the in-flight operations")
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "timed out waiting for the progress comment edit")
+	}
+
 	owner := progressObserverOwner(t, fx.db, fx.apply.ID)
 	require.True(t, owner.Valid, "the observer must record its authority on the tracked comment row")
 	assert.Equal(t, storage.LeaseOwnerProcess()+"/comment-observer", owner.String)
@@ -230,7 +289,7 @@ func TestConcurrentObserversShareOneProgressCommentAuthority(t *testing.T) {
 	case edited := <-capture.edits:
 		assert.Equal(t, fx.progressCommentID, edited.CommentID)
 	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for the winner's progress comment edit")
+		require.FailNow(t, "timed out waiting for the winner's progress comment edit")
 	}
 
 	loserLogger := &capturingLogger{}
@@ -300,26 +359,30 @@ func TestLeaseHeldApplyKeepsLeaseAuthoritative(t *testing.T) {
 	case edited := <-capture.edits:
 		assert.Equal(t, fx.progressCommentID, edited.CommentID)
 	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for the lease holder's progress comment edit")
+		require.FailNow(t, "timed out waiting for the lease holder's progress comment edit")
 	}
 
 	owner := progressObserverOwner(t, fx.db, fx.apply.ID)
 	assert.False(t, owner.Valid, "a lease-held apply must not record a progress-comment authority")
 
 	// A stale observer whose captured lease was rotated away must skip while
-	// the row is held by another driver — the lease stays authoritative.
+	// the row is held by another driver — the lease stays authoritative. The
+	// rotation is permanent for the stale observer, so it warns once, latches
+	// supersession, and keeps any later checks in the same callback at debug.
 	staleLogger := &capturingLogger{}
 	stale := newObserver(storage.ApplyLease{ApplyID: apply.ID, Owner: "old-driver", Token: "rotated-away"}, staleLogger)
 	stale.OnProgress(apply, fx.tasks)
 
 	requireNoGitHubCalls(t, capture)
-	var loggedSkip bool
-	for _, entry := range staleLogger.errors {
-		if entry.msg == "observer: apply lease no longer owns apply; skipping GitHub side effect" {
-			loggedSkip = true
+	assert.True(t, stale.Superseded(), "a rotated-away lease must latch supersession")
+	var supersededWarns int
+	for _, entry := range staleLogger.warns {
+		if entry.msg == "observer: apply lease superseded by a newer owner; this observer stops publishing GitHub side effects" {
+			supersededWarns++
 		}
 	}
-	assert.True(t, loggedSkip, "the stale observer must log its skipped edit")
+	assert.Equal(t, 1, supersededWarns, "the stale observer must log its skipped edit exactly once")
+	assert.Empty(t, staleLogger.errors, "an expected handover is not an error")
 }
 
 // The observer's tick works from a poller snapshot that can predate a

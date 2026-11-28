@@ -8,20 +8,22 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/block/spirit/pkg/utils"
 
 	"github.com/block/schemabot/pkg/api"
+	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/localruntime"
 	"github.com/block/schemabot/pkg/serve"
 )
 
 // LocalCmd contains local runtime operations.
 type LocalCmd struct {
-	Managed LocalManagedCmd `cmd:"" hidden:"" help:"Internal supervised runtime child"`
-	Status  LocalStatusCmd  `cmd:"" help:"Inspect local runtime without starting it"`
-	Stop    LocalStopCmd    `cmd:"" help:"Drain and stop local runtime"`
-	Serve   LocalServeCmd   `cmd:"" help:"Run an authenticated local runtime in the foreground"`
+	Managed LocalManagedCmd `cmd:"" hidden:"" help:"Internal supervised runtime child" group:"commands"`
+	Status  LocalStatusCmd  `cmd:"" help:"Inspect local runtime without starting it" group:"commands"`
+	Stop    LocalStopCmd    `cmd:"" help:"Drain and stop local runtime" group:"commands"`
+	Serve   LocalServeCmd   `cmd:"" hidden:"" help:"Run an authenticated local runtime in the foreground" group:"commands"`
 }
 
 // LocalServeCmd runs with explicit configuration and a private bearer token.
@@ -90,10 +92,14 @@ func parseLocalConfig(data []byte) (api.ServerConfig, error) {
 	return *cfg, nil
 }
 
-func runLocalServer(ctx context.Context, cfg api.ServerConfig, token, address string, g *Globals, ready func(string) error) error {
-	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: logLevel()}))
+func runLocalServer(ctx context.Context, cfg api.ServerConfig, token, address string, g *Globals, ready func(string) error, register ...func(localruntime.PrepareConfig)) error {
+	logger := newServerLogger(os.Stderr, g.Version)
 	slog.SetDefault(logger)
-	return serve.RunLocal(ctx, cfg, serve.LocalOptions{Address: address, Token: token, Ready: ready}, serve.WithLogger(logger), serve.WithBuildInfo(g.Version, g.Commit, g.Date))
+	options := serve.LocalOptions{Address: address, Token: token, Ready: ready}
+	if len(register) > 0 {
+		options.RegisterConfig = register[0]
+	}
+	return serve.RunLocal(ctx, cfg, options, serve.WithLogger(logger), serve.WithBuildInfo(g.Version, g.Commit, g.Date))
 }
 
 type LocalManagedCmd struct {
@@ -102,7 +108,7 @@ type LocalManagedCmd struct {
 }
 
 func (cmd *LocalManagedCmd) Run(ctx context.Context, g *Globals) error {
-	return localruntime.Run(ctx, cmd.Directory, cmd.Generation, func(ctx context.Context, path, token string, ready func(string) error) error {
+	return localruntime.Run(ctx, cmd.Directory, cmd.Generation, func(ctx context.Context, path, token string, ready func(string, localruntime.PrepareConfig) error) error {
 		data, err := localruntime.ReadPrivate(path)
 		if err != nil {
 			return err
@@ -111,16 +117,36 @@ func (cmd *LocalManagedCmd) Run(ctx context.Context, g *Globals) error {
 		if err != nil {
 			return err
 		}
-		return runLocalServer(ctx, cfg, token, "127.0.0.1:0", g, ready)
+		// RunLocal registers the updater before Ready. Synchronize the handoff so
+		// callbacks remain safe if server startup later moves between goroutines.
+		var mu sync.Mutex
+		var prepare localruntime.PrepareConfig
+		return runLocalServer(ctx, cfg, token, "127.0.0.1:0", g, func(endpoint string) error {
+			mu.Lock()
+			p := prepare
+			mu.Unlock()
+			if p == nil {
+				return fmt.Errorf("local registration must be initialized before readiness")
+			}
+			return ready(endpoint, p)
+		}, func(p localruntime.PrepareConfig) {
+			mu.Lock()
+			defer mu.Unlock()
+			prepare = p
+		})
 	})
 }
 
 type LocalStatusCmd struct {
-	ID string `arg:"" help:"Runtime ID"`
+	ID string `arg:"" optional:"" help:"Runtime ID (defaults to the selected profile’s local runtime)"`
 }
 
-func (cmd *LocalStatusCmd) Run(ctx context.Context) error {
-	dir, err := localruntime.Directory(cmd.ID)
+func (cmd *LocalStatusCmd) Run(ctx context.Context, g *Globals) error {
+	id, err := resolveLocalRuntimeID(cmd.ID, g.Profile)
+	if err != nil {
+		return err
+	}
+	dir, err := localruntime.Directory(id)
 	if err != nil {
 		return err
 	}
@@ -132,11 +158,15 @@ func (cmd *LocalStatusCmd) Run(ctx context.Context) error {
 }
 
 type LocalStopCmd struct {
-	ID string `arg:"" help:"Runtime ID"`
+	ID string `arg:"" optional:"" help:"Runtime ID (defaults to the selected profile’s local runtime)"`
 }
 
-func (cmd *LocalStopCmd) Run(ctx context.Context) error {
-	dir, err := localruntime.Directory(cmd.ID)
+func (cmd *LocalStopCmd) Run(ctx context.Context, g *Globals) error {
+	id, err := resolveLocalRuntimeID(cmd.ID, g.Profile)
+	if err != nil {
+		return err
+	}
+	dir, err := localruntime.Directory(id)
 	if err != nil {
 		return err
 	}
@@ -146,4 +176,32 @@ func (cmd *LocalStopCmd) Run(ctx context.Context) error {
 	return json.NewEncoder(os.Stdout).Encode(struct {
 		State string `json:"state"`
 	}{State: "stopped"})
+}
+
+// Explicit runtime IDs remain independent of profiles, including remote ones.
+// Only an unconfigured selection may fall back to the conventional local ID.
+func resolveLocalRuntimeID(id, profileFlag string) (string, error) {
+	if id != "" {
+		return id, nil
+	}
+	cfg, err := client.LoadConfig()
+	if err != nil {
+		return "", err
+	}
+	selection := client.ResolveProfile(cfg, profileFlag)
+	name := selection.Name
+	profile, exists := cfg.Profiles[name]
+	if !exists {
+		if selection.Configured() || len(cfg.Profiles) > 0 {
+			return "", fmt.Errorf("unknown profile %q; select a local profile or provide a runtime ID", name)
+		}
+		return "local", nil
+	}
+	if profile.LocalRuntime == "" {
+		return "", fmt.Errorf("profile %q does not select a local runtime; provide a runtime ID or select a local profile", name)
+	}
+	if profile.Endpoint != "" || profile.Token != "" || profile.RefreshToken != "" || profile.OIDC != nil {
+		return "", fmt.Errorf("profile %q mixes a local runtime with remote connection settings; provide a runtime ID or select an unambiguous local profile", name)
+	}
+	return profile.LocalRuntime, nil
 }

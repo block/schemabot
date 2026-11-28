@@ -191,9 +191,15 @@ a separate route that accepts GitHub deliveries and lets SchemaBot verify
 their signatures. This does not require making the API public.
 
 Always configure the webhook secret for a shared installation. Without it,
-the single-App configuration skips signature verification. A signed delivery
-proves where the event came from; it does not grant the comment author
-permission to apply a change.
+the single-App configuration currently skips signature verification and
+accepts unsigned deliveries, and the webhook handler logs a warning that names
+the missing secret. A future release will refuse unsigned deliveries when no
+secret is set. A program that embeds the `pkg/webhook` handler and wants to
+accept unsigned deliveries on purpose, such as a test or a local harness, passes
+`webhook.WithInsecureSkipSignatureVerification()` when it builds the handler,
+which silences the warning. The `schemabot serve` command already refuses to
+start without a webhook secret. A signed delivery proves where the event came
+from; it does not grant the comment author permission to apply a change.
 
 Set command permissions and check the connection below. You can configure
 CLI and API access separately if you need those interfaces too.
@@ -229,6 +235,30 @@ You can configure two separate checks:
 - **Whether the PR has approval.** The [review gate](configuration.md#review-gate)
   requires a qualifying approval before apply where it is enabled. The PR
   author's own approval does not count.
+
+An approval does not let anyone run a command they are not authorized for.
+So when a plan comment offers an apply its reader cannot run, the comment
+says so under its heading, before the DDL, and lists who can. If GitHub cannot
+answer whether the reader is authorized, the comment lists who can without
+saying the reader cannot. The reader is whoever commented
+the plan command, or the PR author on an automatic plan. Anyone listed can run
+the apply once the PR has the approval the review gate requires. A reader who
+can run the apply sees no list, and a plan with nothing to apply checks nobody.
+The comment reflects the reader's membership when the plan ran. If they are
+added to an operator team later, the apply gate checks again and lets them
+apply, and the next plan stops saying they cannot. The plan command requires
+the same authorization as apply, so the list shows on automatic plans: a plan
+an operator comments answers the operator and shows none.
+
+The comment checks the reader against the same admins, repository admins, and
+operators the apply does. For each configured team, until one includes the
+reader, it asks GitHub about the reader's membership in one request whatever
+the team's size. An automatic plan makes those requests for each database it
+plans. A commented plan reuses the memberships its own authorization check just
+read, so it makes no extra request. If GitHub cannot answer, the comment shows
+the list. Membership is read again on the next webhook delivery, so a team
+change on GitHub shows on the next plan. The list names teams and users without
+@-mentioning them.
 
 For GitHub command permissions, `*_teams` and `*_users` refer to GitHub
 accounts. For proxy access, `*_groups` refers to groups supplied by the proxy.
@@ -637,8 +667,8 @@ permission levels, called **tiers** in configuration and logs:
 
 | Access | Operations |
 |---|---|
-| Read | List databases, pull live schemas, view stored plans, status, progress, logs, history, and locks |
-| Write | Create plans, apply changes, stop or resume work, cut over, cancel, revert, skip revert, roll back, acquire or release locks, change settings, and run check or webhook maintenance |
+| Read | List databases, pull live schemas, view stored plans, status, progress, logs, history, locks, and environment freezes |
+| Write | Create plans, apply changes, stop or resume work, run a cutover, cancel, revert, skip revert, roll back, acquire or release locks, set or lift environment freezes, change settings, run check or webhook maintenance, and inspect or converge SchemaBot's own storage schema |
 
 Creating a plan requires write access because it stages a change. Reading a
 plan that already exists requires only read access.
@@ -649,6 +679,12 @@ to writes under `forward_auth`.
 
 In the route rules, `GET` and `HEAD` requests are reads, as is `POST /api/pull`.
 Other requests require write access by default.
+
+`POST /api/storage/schema/plan` reads without changing anything, and still
+requires write access under that default. It reports the internal shape of
+SchemaBot's own bookkeeping database, and its sibling route converges that
+database, so both belong to the people who operate the server rather than to
+everyone who can see the schema changes it runs.
 
 <a id="per-database-operator-scoping"></a>
 
@@ -692,8 +728,10 @@ There are two details to account for:
   trail. Leave production out of `operator_environments` if you want these
   teams to use PRs there.
 - **Locks cover all environments.** A staging operator can lock its database
-  across the deployment, which can also hold up production changes. Forcing
-  someone else's lock to release requires an admin.
+  across the deployment, which can also hold up production changes. An
+  operator can release a lock only when it was taken by a member of one of
+  their operator groups for that database; any other lock, and forcing a
+  release, requires an admin.
 
 <a id="calling-schemabot-as-a-service"></a>
 
@@ -751,8 +789,10 @@ before allowing the request to continue. See
 and how the check works.
 
 Some operations always need an admin: changing settings, maintaining checks,
-redriving webhooks, and forcing a lock release. A database operator grant does
-not permit those operations.
+forcing a lock release, and reading or converging
+SchemaBot's own storage schema. A database operator grant does not permit those
+operations. An operator grant covers a team's own database; SchemaBot's storage
+database is not any team's, so nothing scopes to it.
 
 <a id="verify-a-request"></a>
 
@@ -949,7 +989,35 @@ without passing through the mesh.
 Leave loopback addresses out of the trusted proxy networks unless you intend
 this access. Writes accepted from loopback are logged at warning level and
 counted with reason `loopback_source`. Logging makes that access visible; it
-does not prevent it.
+does not prevent it. SchemaBot also records the caller of a loopback request
+as unverified, so it never attributes a freeze or an override approval to
+an identity the local caller typed.
+
+A mesh sidecar can deliver proxied requests from a loopback address too. An
+Istio sidecar whose ingress delivers to `127.0.0.1:<port>` sends them from
+`127.0.0.1`, the same address as a port-forward, so SchemaBot cannot tell the
+two apart. Configure the sidecar to deliver to the pod IP (`0.0.0.0:<port>`)
+instead. Istio then sends proxied requests from `127.0.0.6`, and a
+port-forward still arrives from `127.0.0.1`. List the sidecar's address so
+SchemaBot verifies proxied requests from it:
+
+```yaml
+trusted_proxy_spiffe: [spiffe://example.org/ns/ingress/sa/proxy]
+trusted_mesh_loopback_sources: [127.0.0.6]
+```
+
+A request from a listed address must still pass the SPIFFE check. The
+setting requires `trusted_proxy_spiffe` and refuses `127.0.0.1` and `::1`.
+If you also set `trusted_proxy_cidrs`, add each listed address to it (for
+example `127.0.0.6/32`): the CIDR check runs first, and SchemaBot refuses to
+start with a listed address outside those networks.
+
+Listing an address trusts every process in the pod's network namespace like
+the proxy. Any of them can connect from `127.0.0.6` and send an XFCC header
+that names the proxy, as it already can from the pod IP under SPIFFE-only
+trust. List an address only when nothing else in the pod sends requests to
+SchemaBot, and every peer the sidecar admits is a proxy that sets the
+identity headers and XFCC itself.
 
 #### Service mesh setup
 

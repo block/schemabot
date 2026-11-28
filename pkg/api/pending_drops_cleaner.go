@@ -98,8 +98,9 @@ func (s *Service) StopPendingDropsCleaner() {
 	s.pendingDropsMu.Unlock()
 
 	cancel()
-	s.pendingDropsWg.Wait()
-	s.logger.Info("pending drops cleaner stopped")
+	if s.drainMonitor(&s.pendingDropsWg, "pending_drops_cleaner") {
+		s.logger.Info("pending drops cleaner stopped")
+	}
 }
 
 func (s *Service) pendingDropsCleanerLoop(ctx context.Context, retention time.Duration, dryRun bool) {
@@ -160,7 +161,7 @@ func (s *Service) runPendingDropsCleanupPass(ctx context.Context, retention time
 // startup, so it is only reachable for an embedder that skips validation, and
 // counting it as routed would claim a deployment reaps it when none does.
 func (s *Service) pendingDropsTargetCounts() (local, routed int) {
-	for _, dbConfig := range s.config.Databases {
+	for _, dbConfig := range s.config.DatabaseConfigs() {
 		if dbConfig.Type != storage.DatabaseTypeMySQL {
 			continue
 		}
@@ -188,7 +189,7 @@ func (s *Service) pendingDropsTargetCounts() (local, routed int) {
 func (s *Service) pendingDropsTargets(ctx context.Context) ([]pendingdrops.Target, int) {
 	var targets []pendingdrops.Target
 	var unresolved int
-	for dbName, dbConfig := range s.config.Databases {
+	for dbName, dbConfig := range s.config.DatabaseConfigs() {
 		if dbConfig.Type != storage.DatabaseTypeMySQL {
 			continue
 		}
@@ -196,7 +197,7 @@ func (s *Service) pendingDropsTargets(ctx context.Context) ([]pendingdrops.Targe
 			if !envConfig.HasLocalDSN() {
 				continue
 			}
-			dsn, err := envConfig.ResolveDSN()
+			dsn, err := envConfig.ResolveDSN(dbConfig.Type)
 			if err != nil {
 				unresolved++
 				s.logger.Error("pending drops cleaner skipping target because its DSN could not be resolved; quarantined tables on this target will not be cleaned",

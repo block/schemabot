@@ -3,6 +3,7 @@ package lint
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -13,7 +14,8 @@ import (
 )
 
 // Fixer generates auto-fixes for lint violations using AST manipulation.
-// Parses SQL, walks the AST to apply fixes, and restores to canonical form.
+// Parses SQL, walks the AST to apply fixes, and restores a fixed file to
+// canonical form. A file with nothing to fix is returned as written.
 type Fixer struct {
 	config FixerConfig
 }
@@ -48,8 +50,8 @@ func NewFixerWithConfig(cfg FixerConfig) *Fixer {
 type FixResult struct {
 	Filename    string   // Original filename
 	OriginalSQL string   // Original SQL content
-	FixedSQL    string   // Fixed SQL content (empty if no changes)
-	Changed     bool     // Whether any changes were made
+	FixedSQL    string   // Fixed SQL content (empty if no fix was applied)
+	Changed     bool     // Whether a fix was applied; an unchanged file is left as written
 	Fixes       []string // Description of fixes applied
 }
 
@@ -62,22 +64,35 @@ type FixFilesResult struct {
 
 // FixFiles applies auto-fixes to a set of SQL schema files.
 // Returns fixed files, any issues that couldn't be automatically fixed, and any error.
+// Files are processed in filename order, so the order of the results, the order
+// of the files in the remaining issues, and which file an error names are the
+// same on every run over the same input. Within one file, the remaining issues
+// keep the order Spirit's linters report them in, which Spirit leaves undefined.
 func (f *Fixer) FixFiles(files map[string]string) (*FixFilesResult, error) {
 	result := &FixFilesResult{}
+	filenames := slices.Sorted(maps.Keys(files))
+	fixedContent := make(map[string]string, len(files))
 
-	for filename, content := range files {
+	for _, filename := range filenames {
+		content := files[filename]
 		fileResult := FixResult{
 			Filename:    filename,
 			OriginalSQL: content,
 		}
 
-		// Parse and fix using AST manipulation
-		fixed, fixes := f.fixCreateTable(content)
-		if fixed != content {
+		// Parse and fix using AST manipulation. A file counts as changed only
+		// when a fix was applied to it, never because its restored spelling
+		// differs from what was written.
+		fixed, fixes, err := f.fixCreateTable(content)
+		if err != nil {
+			return nil, fmt.Errorf("fix %s: %w", filename, err)
+		}
+		if len(fixes) > 0 {
 			fileResult.FixedSQL = fixed
 			fileResult.Changed = true
 			fileResult.Fixes = fixes
 			result.TotalFixed += len(fixes)
+			fixedContent[filename] = fixed
 		}
 
 		result.Files = append(result.Files, fileResult)
@@ -85,13 +100,11 @@ func (f *Fixer) FixFiles(files map[string]string) (*FixFilesResult, error) {
 
 	// Run lint after fixes to report any remaining unfixable issues
 	linter := New()
-	for filename, content := range files {
-		// Use fixed content if available
-		for _, fr := range result.Files {
-			if fr.Filename == filename && fr.Changed {
-				content = fr.FixedSQL
-				break
-			}
+	for _, filename := range filenames {
+		// Lint the fixed content where a fix was applied.
+		content, ok := fixedContent[filename]
+		if !ok {
+			content = files[filename]
 		}
 		lintResults, err := linter.LintSchema(map[string]string{filename: content})
 		if err != nil {
@@ -109,12 +122,16 @@ func (f *Fixer) FixFiles(files map[string]string) (*FixFilesResult, error) {
 }
 
 // fixCreateTable parses a CREATE TABLE statement, applies all fixes via AST
-// manipulation, and returns the canonical fixed SQL.
-func (f *Fixer) fixCreateTable(sql string) (string, []string) {
+// manipulation, and returns the canonical fixed SQL with the fixes applied. It
+// returns the input unchanged and no fixes when there was nothing to fix. A
+// fixed table that cannot be rendered back to SQL is an error: reporting it as
+// unfixed would tell the operator the file is clean.
+func (f *Fixer) fixCreateTable(sql string) (string, []string, error) {
 	ct, err := statement.ParseCreateTable(sql)
 	if err != nil {
-		// Not a valid CREATE TABLE, return unchanged
-		return sql, nil
+		// Not a CREATE TABLE this fixer handles. The lint pass that follows
+		// parses the file again and reports a file that does not parse.
+		return sql, nil, nil
 	}
 
 	var fixes []string
@@ -141,25 +158,21 @@ func (f *Fixer) fixCreateTable(sql string) (string, []string) {
 		fixes = append(fixes, "Added DEFAULT for TIMESTAMP/DATETIME") // Only report once
 	}
 
+	// A file with nothing to fix is left exactly as written. Restoring it
+	// would only respell it (one backtick-quoted line, uppercase types) and
+	// turn every clean file into a diff.
+	if len(fixes) == 0 {
+		return sql, nil, nil
+	}
+
 	// Restore to canonical form
 	var sb strings.Builder
 	rCtx := format.NewRestoreCtx(format.DefaultRestoreFlags, &sb)
 	if err := ct.Raw.Restore(rCtx); err != nil {
-		// Restore failed, return unchanged
-		return sql, nil
+		return "", nil, fmt.Errorf("render table %s after applying %s: %w", ct.TableName, strings.Join(fixes, ", "), err)
 	}
 
-	canonical := sb.String()
-
-	// If only canonicalization changed (no semantic fixes), report it
-	if len(fixes) == 0 && canonical != sql {
-		fixes = append(fixes, "Normalized to canonical format")
-	}
-
-	if canonical != sql {
-		return canonical, fixes
-	}
-	return sql, nil
+	return sb.String(), fixes, nil
 }
 
 // fixColumnPrimaryKeyType changes INT to BIGINT for AUTO_INCREMENT columns.

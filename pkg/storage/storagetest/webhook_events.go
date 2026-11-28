@@ -655,6 +655,65 @@ func TestWebhookEvents(t *testing.T, h Harness) {
 		assert.WithinDuration(t, firstStartedAt, *released.StartedAt, time.Second)
 	})
 
+	// MarkFailedUncharged schedules the retry like MarkFailed does but refunds
+	// the claim's attempt, keeps started_at, refunds only once when repeated
+	// with the same lease token, and refuses a stale token.
+	t.Run("MarkFailedUncharged_RefundsAttemptAndSchedulesRetry", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+
+		createEvent(t, store, newEvent("delivery-uncharged"))
+		first := claimExpecting(t, store, "delivery-uncharged")
+		require.NotNil(t, first.StartedAt)
+		firstStartedAt := *first.StartedAt
+		past := time.Now().UTC().Add(-time.Minute)
+		require.NoError(t, store.WebhookEvents().MarkFailed(ctx, first.ID, first.LeaseToken, "transient failure", &past))
+
+		second := claimExpecting(t, store, "delivery-uncharged")
+		require.Equal(t, 2, second.Attempts)
+
+		resetAt := time.Now().UTC().Add(40 * time.Minute)
+		require.ErrorIs(t, store.WebhookEvents().MarkFailedUncharged(ctx, second.ID, "stale-token", "quota reserved", resetAt), storage.ErrWebhookEventLeaseLost)
+		require.NoError(t, store.WebhookEvents().MarkFailedUncharged(ctx, second.ID, second.LeaseToken, "quota reserved", resetAt))
+		require.NoError(t, store.WebhookEvents().MarkFailedUncharged(ctx, second.ID, second.LeaseToken, "quota reserved", resetAt),
+			"repeating the write with the same lease token succeeds")
+
+		deferred, err := store.WebhookEvents().GetByDeliveryID(ctx, storage.ProviderGitHub, "delivery-uncharged")
+		require.NoError(t, err)
+		require.NotNil(t, deferred)
+		assert.Equal(t, storage.WebhookEventFailedRetryable, deferred.State)
+		assert.Equal(t, 1, deferred.Attempts, "the refused claim's attempt is refunded once, even when the write repeats")
+		assert.Equal(t, "quota reserved", deferred.LastError)
+		require.NotNil(t, deferred.RetryAfter)
+		assert.WithinDuration(t, resetAt, *deferred.RetryAfter, time.Second)
+		require.NotNil(t, deferred.StartedAt, "processing did begin, so started_at is kept")
+		assert.WithinDuration(t, firstStartedAt, *deferred.StartedAt, time.Second)
+		assert.Nil(t, deferred.CompletedAt)
+
+		none, err := store.WebhookEvents().FindNext(ctx, "driver-b", time.Minute)
+		require.NoError(t, err)
+		assert.Nil(t, none, "the delivery is not claimable before its retry time")
+	})
+
+	// A delivery whose claim reached the attempt cap is still claimable after
+	// MarkFailedUncharged, because the refund brings it back under the cap.
+	t.Run("MarkFailedUncharged_AtCapStaysClaimable", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+
+		driveToCapExhausted(t, store, "delivery-uncharged-cap", time.Minute)
+		atCap, err := store.WebhookEvents().GetByDeliveryID(ctx, storage.ProviderGitHub, "delivery-uncharged-cap")
+		require.NoError(t, err)
+		require.NotNil(t, atCap)
+		require.Equal(t, storage.MaxWebhookEventAttempts, atCap.Attempts)
+
+		due := time.Now().UTC().Add(-time.Second)
+		require.NoError(t, store.WebhookEvents().MarkFailedUncharged(ctx, atCap.ID, atCap.LeaseToken, "quota reserved", due))
+
+		reclaimed := claimExpecting(t, store, "delivery-uncharged-cap")
+		assert.Equal(t, storage.MaxWebhookEventAttempts, reclaimed.Attempts, "the reclaim spends the refunded attempt again")
+	})
+
 	// A dead-lettered delivery is terminal and sticky: MarkFailedPermanent
 	// records the error that proved the head can never succeed, FindNext never
 	// reclaims the row, and only a redelivery of the same GUID (GitHub
@@ -769,9 +828,11 @@ func TestWebhookEvents(t *testing.T, h Harness) {
 		require.ErrorContains(t, err, "repository, pull request, and head SHA are required", "missing head SHA must be rejected")
 	})
 
-	// A terminally failed row's coverage depends on its origin: a failed
-	// organic delivery still covers its head because the operator's GitHub
-	// Redeliver lever exists for it, while a failed synthesized row must not
+	// A terminally failed row's coverage depends on its origin: a freshly
+	// failed organic delivery covers its head because the operator's GitHub
+	// Redeliver lever exists for it (the dialect suites age the row past
+	// WebhookEventFailedCoverageCoolOff, after which it stops covering),
+	// while a failed synthesized row must not
 	// cover, because there is no Redeliver lever for a synthesized GUID and
 	// re-synthesis is the only recovery path. A dead-lettered row covers
 	// regardless of origin: the driver proved the head can never succeed. A
@@ -793,7 +854,7 @@ func TestWebhookEvents(t *testing.T, h Harness) {
 		createEvent(t, store, organic)
 		claimed := claimExpecting(t, store, "delivery-failed-organic")
 		require.NoError(t, store.WebhookEvents().MarkFailed(ctx, claimed.ID, claimed.LeaseToken, "boom", nil))
-		assert.True(t, coversHead("head-organic"), "a failed organic delivery covers: Redeliver exists for it")
+		assert.True(t, coversHead("head-organic"), "a freshly failed organic delivery covers during the cool-off: Redeliver exists for it")
 
 		synthesized := newPullRequestEvent(storage.SynthesizedWebhookDeliveryIDPrefix+"delivery-failed-synth", "synchronize", 7, "head-synth", time.Time{})
 		createEvent(t, store, synthesized)
@@ -819,6 +880,24 @@ func TestWebhookEvents(t *testing.T, h Harness) {
 		require.True(t, superseded)
 		assert.False(t, coversHead("head-superseded"), "a superseded row must not cover its head")
 		assert.True(t, coversHead("head-successor"))
+
+		// A delivery whose head the PR had moved past by the time it was
+		// processed planned nothing, so it ends superseded and does not cover
+		// its head either, even though no newer delivery discarded it.
+		successor := claimExpecting(t, store, "delivery-successor")
+		require.NoError(t, store.WebhookEvents().MarkCompleted(ctx, successor.ID, successor.LeaseToken))
+		moved := newPullRequestEvent("delivery-head-moved", "synchronize", 7, "head-moved-past", time.Time{})
+		createEvent(t, store, moved)
+		claimed = claimExpecting(t, store, "delivery-head-moved")
+		require.ErrorIs(t, store.WebhookEvents().MarkSuperseded(ctx, claimed.ID, "stale-token"), storage.ErrWebhookEventLeaseLost)
+		require.NoError(t, store.WebhookEvents().MarkSuperseded(ctx, claimed.ID, claimed.LeaseToken))
+		require.NoError(t, store.WebhookEvents().MarkSuperseded(ctx, claimed.ID, claimed.LeaseToken), "repeating the call with the same lease token is a no-op")
+		got, err := store.WebhookEvents().GetByDeliveryID(ctx, storage.ProviderGitHub, "delivery-head-moved")
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, storage.WebhookEventSuperseded, got.State)
+		assert.NotNil(t, got.CompletedAt)
+		assert.False(t, coversHead("head-moved-past"), "a delivery whose head the PR moved past must not cover that head")
 	})
 
 	// A claimed auto-plan delivery is discarded only when a strictly newer
@@ -1077,6 +1156,7 @@ func TestWebhookEvents(t *testing.T, h Harness) {
 			require.True(t, ok, "state %q must be present even when empty", state)
 			assert.Equal(t, int64(0), count, "state %q", state)
 		}
+		assert.Zero(t, empty.ClaimableDepth)
 		assert.Zero(t, empty.OldestClaimableAge)
 		assert.Equal(t, int64(0), empty.StuckProcessing)
 
@@ -1088,6 +1168,7 @@ func TestWebhookEvents(t *testing.T, h Harness) {
 
 		stats, err := store.WebhookEvents().InboxStats(ctx)
 		require.NoError(t, err)
+		assert.Equal(t, int64(2), stats.ClaimableDepth)
 		assert.Equal(t, int64(2), stats.CountsByState[storage.WebhookEventPending])
 		assert.GreaterOrEqual(t, stats.OldestClaimableAge, time.Minute, "the oldest pending row drives the backlog age")
 		assert.Less(t, stats.OldestClaimableAge, 10*time.Minute)
@@ -1097,6 +1178,7 @@ func TestWebhookEvents(t *testing.T, h Harness) {
 		claimed := claimExpecting(t, store, "pending-old")
 		stats, err = store.WebhookEvents().InboxStats(ctx)
 		require.NoError(t, err)
+		assert.Equal(t, int64(1), stats.ClaimableDepth)
 		assert.Equal(t, int64(1), stats.CountsByState[storage.WebhookEventPending])
 		assert.Equal(t, int64(1), stats.CountsByState[storage.WebhookEventProcessing])
 		assert.Less(t, stats.OldestClaimableAge, time.Minute)
@@ -1117,7 +1199,106 @@ func TestWebhookEvents(t *testing.T, h Harness) {
 		require.NoError(t, err)
 		assert.Equal(t, int64(2), stats.CountsByState[storage.WebhookEventPending])
 		assert.Equal(t, int64(1), stats.CountsByState[storage.WebhookEventCompleted])
+		assert.Equal(t, int64(1), stats.ClaimableDepth, "deferred and completed rows are excluded")
 		assert.Less(t, stats.OldestClaimableAge, time.Minute, "a deferred pending row is not claimable backlog")
+	})
+
+	t.Run("InboxStats_ScheduledBecomesClaimable", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		event := newEvent("scheduled-becomes-due")
+		due := time.Now().UTC().Add(2 * time.Second)
+		event.RetryAfter = &due
+		createEvent(t, store, event)
+		stats, err := store.WebhookEvents().InboxStats(ctx)
+		require.NoError(t, err)
+		assert.Zero(t, stats.ClaimableDepth)
+		require.EventuallyWithT(t, func(collect *assert.CollectT) {
+			stats, err := store.WebhookEvents().InboxStats(ctx)
+			if assert.NoError(collect, err) {
+				assert.Equal(collect, int64(1), stats.ClaimableDepth)
+			}
+		}, pollDeadline, pollInterval)
+		row, err := store.WebhookEvents().GetByDeliveryID(ctx, storage.ProviderGitHub, event.DeliveryID)
+		require.NoError(t, err)
+		require.NotNil(t, row)
+		assert.Equal(t, storage.WebhookEventPending, row.State, "eligibility changes without a state write")
+	})
+
+	// Count the same population FindNext can claim on both storage dialects.
+	t.Run("InboxStats_ClaimableDepthLifecycle", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			state    string
+			attempts int
+			future   bool
+			expired  bool
+			want     int64
+		}{
+			{name: "pending", want: 1},
+			{name: "scheduled", future: true},
+			{name: "retry_due", state: storage.WebhookEventFailedRetryable, want: 1},
+			{name: "retry_future", state: storage.WebhookEventFailedRetryable, future: true},
+			{name: "retry_exhausted", state: storage.WebhookEventFailedRetryable, attempts: storage.MaxWebhookEventAttempts - 1},
+			{name: "processing_live", state: storage.WebhookEventProcessing},
+			{name: "processing_expired", state: storage.WebhookEventProcessing, expired: true, want: 1},
+			{name: "processing_exhausted", state: storage.WebhookEventProcessing, expired: true, attempts: storage.MaxWebhookEventAttempts - 1},
+			{name: "completed", state: storage.WebhookEventCompleted},
+			{name: "failed", state: storage.WebhookEventFailed},
+			{name: "dead_letter", state: storage.WebhookEventFailedPermanent},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := t.Context()
+				store := h.NewStorage(t)
+				event := newEvent(tc.name)
+				event.Attempts = tc.attempts
+				future := time.Now().UTC().Add(time.Hour)
+				if tc.state == "" && tc.future {
+					event.RetryAfter = &future
+				}
+				createEvent(t, store, event)
+				if tc.state != "" {
+					lease := time.Minute
+					if tc.expired {
+						lease = time.Millisecond
+					}
+					claimed, err := store.WebhookEvents().FindNext(ctx, "driver", lease)
+					require.NoError(t, err)
+					require.NotNil(t, claimed)
+					switch tc.state {
+					case storage.WebhookEventFailedRetryable:
+						due := time.Now().UTC().Add(-time.Minute)
+						if tc.future {
+							due = future
+						}
+						require.NoError(t, store.WebhookEvents().MarkFailed(ctx, claimed.ID, claimed.LeaseToken, "retry", &due))
+					case storage.WebhookEventCompleted:
+						require.NoError(t, store.WebhookEvents().MarkCompleted(ctx, claimed.ID, claimed.LeaseToken))
+					case storage.WebhookEventFailed:
+						require.NoError(t, store.WebhookEvents().MarkFailed(ctx, claimed.ID, claimed.LeaseToken, "failed", nil))
+					case storage.WebhookEventFailedPermanent:
+						require.NoError(t, store.WebhookEvents().MarkFailedPermanent(ctx, claimed.ID, claimed.LeaseToken, "permanent"))
+					}
+					if tc.expired {
+						require.EventuallyWithT(t, func(collect *assert.CollectT) {
+							row, err := store.WebhookEvents().GetByDeliveryID(ctx, storage.ProviderGitHub, tc.name)
+							if assert.NoError(collect, err) && assert.NotNil(collect, row) && assert.NotNil(collect, row.LeaseExpiresAt) {
+								assert.True(collect, time.Now().UTC().After(*row.LeaseExpiresAt))
+							}
+						}, pollDeadline, pollInterval)
+					}
+				}
+				stats, err := store.WebhookEvents().InboxStats(ctx)
+				require.NoError(t, err)
+				assert.Equal(t, tc.want, stats.ClaimableDepth)
+				if tc.want == 0 {
+					assert.Zero(t, stats.OldestClaimableAge)
+				}
+				claimed, err := store.WebhookEvents().FindNext(ctx, "next-driver", time.Minute)
+				require.NoError(t, err)
+				assert.Equal(t, tc.want == 1, claimed != nil, "count and worker eligibility must agree")
+			})
+		}
 	})
 
 	// A row that spent time deferred measures its backlog age and dispatch-lag
@@ -1138,6 +1319,7 @@ func TestWebhookEvents(t *testing.T, h Harness) {
 
 		stats, err := store.WebhookEvents().InboxStats(ctx)
 		require.NoError(t, err)
+		assert.Equal(t, int64(1), stats.ClaimableDepth)
 		assert.Greater(t, stats.OldestClaimableAge, 5*time.Second, "age must count the time spent claimable")
 		assert.Less(t, stats.OldestClaimableAge, 40*time.Second, "age must not count the deferral's grace period since receipt")
 
@@ -1244,6 +1426,11 @@ func TestWebhookEvents(t *testing.T, h Harness) {
 	t.Run("MarkFailed_DBError", func(t *testing.T) {
 		store := h.NewUnreachableStorage(t)
 		require.Error(t, store.WebhookEvents().MarkFailed(t.Context(), 1, "token", "boom", nil))
+	})
+
+	t.Run("MarkFailedUncharged_DBError", func(t *testing.T) {
+		store := h.NewUnreachableStorage(t)
+		require.Error(t, store.WebhookEvents().MarkFailedUncharged(t.Context(), 1, "token", "boom", time.Now()))
 	})
 
 	t.Run("MarkFailedPermanent_DBError", func(t *testing.T) {

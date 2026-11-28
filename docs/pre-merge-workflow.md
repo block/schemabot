@@ -182,12 +182,28 @@ next command from SchemaBot's own comment rather than typing it: the comment
 always renders the exact next command with the apply ID, the environment, and
 any other required flags filled in.
 
+A command runs only from a line that holds nothing else: `schemabot`, the
+command, and its flags and apply ID. A line with any other word on it, such as
+"SchemaBot apply -e staging succeeded", is a sentence about SchemaBot and is
+ignored, as are commands inside code blocks, quotes, and HTML comments, so a
+quote-reply to a command never runs it. Each flag and apply ID has to be
+written exactly: a command line with a mistyped flag or a stray character, such
+as `--allow-unsafe.`, gets the invalid-command reply and runs nothing, rather
+than running with the token trimmed. Anyone posting status updates on a PR, an
+agent included, can describe SchemaBot freely; to show a command without
+running it, put it in a code block or a quote.
+
 ### Applies happen before merge
 
 You apply while the PR is open. Once the required schema checks pass, merging
 records the desired state the databases already run.
 
-- **No schema edits?** The PR gets a passing `No managed schema changes` check
+- **No schema edits?** The PR gets a passing `No schema files changed` check.
+  A PR plan covers the databases whose schema directories the PR changes, so a
+  PR with no schema edits compares no database against its schema. To plan a
+  new database, or an existing one whose live schema has drifted from files
+  that are already correct,
+  [reconcile drift with a nonce edit](#reconciling-drift-with-a-nonce-edit)
 - **Another PR holds the database lock?** The apply is refused and names the
   holder. Wait for that PR to merge or release the lock
 - **Schema files changed on the base branch?** Rebase before applying so your
@@ -196,6 +212,19 @@ records the desired state the databases already run.
 - **Stacked on another schema PR?** Your plan includes its changes until they
   are live. Finish the base PR and rebase; do not approve unsafe DDL just to
   get past a finding that belongs to it
+- **Environment frozen?** The apply is refused and starts no new work. Applies
+  that started before the freeze can keep running unless it stops them. The
+  refusal lists the freezes that hold it, up to ten, and counts the rest.
+  Run the same command again once the freeze is lifted. If the change can't
+  wait, run it with `--override "<reason>"`. By default your reason lets it
+  through at once. A server set to the `approval` override policy waits for a
+  freeze approver other than you and the PR author, and then your next apply
+  runs. The plan comment warns you first: it names the freezes that cover the
+  change, in effect or scheduled, and while one is in effect its apply command
+  carries `--override "<why it can't wait>"`. See
+  [freeze an environment](freeze.md#ask-for-an-override)
+
+![The freeze refuses the apply, the PR author comments the same command with an override reason, and the apply runs at once and the PR merges](../assets/pr-freeze-reason-demo.gif)
 
 See [schema freshness](configuration.md#base-branch-schema-freshness) for how
 the gate scopes these checks to the relevant schema directory.
@@ -270,6 +299,45 @@ or stuck checks with
 [check-runs.md](check-runs.md#backfilling-missing-check-runs). Disabling the
 required check is the last resort, never the first, because it removes the
 merge gate for every PR in the repository.
+
+### Reconciling drift with a nonce edit
+
+Drift is a live database that no longer matches the schema files on the base
+branch. It comes in two shapes:
+
+- **A new database.** Its schema files merged before the database was
+  configured, so no PR ever applied them and the database is empty. A freshly
+  provisioned copy or tenant starts the same way.
+- **An existing database.** The live schema does not match the schema files.
+  The files did not change, so nothing triggers a plan.
+
+In both cases the files already describe the schema you want, so there is
+nothing to edit, and a PR that changes nothing under the schema directory gets
+the `No schema files changed` check rather than a plan.
+
+A PR plan covers the databases whose schema directories the PR changes. The
+trigger is the diff, but the plan is not: once it runs,
+it compares the whole directory at the PR head with the live database, so it
+finds every table and column the database is missing, including ones whose
+files the PR did not touch.
+
+To reconcile drift, use a **nonce edit**. Open a small PR that adds or toggles
+a comment line in the database's `schemabot.yaml`:
+
+```yaml
+database: mydb
+type: mysql
+# nonce
+```
+
+The comment is inert, but it lives in the schema directory, so SchemaBot plans
+the PR. The plan lists the drift, for example `N tables to create` for an
+empty database. Apply from the plan comment as usual, let the checks pass, and
+merge. Leave the comment in place afterwards and remove it the next time you
+reconcile drift, so the toggle always produces a diff.
+
+If you run `schemabot plan` on a PR with no schema edits, the `No Schema Files
+Changed` comment describes this edit under "Expected a plan?".
 
 ## Destructive changes: two different workflows
 
@@ -376,6 +444,7 @@ These gates apply according to your installation’s configuration:
 | Schema freshness | `apply` is refused when the PR head moved since the plan, when the confirmed plan no longer matches the head, or when the base branch's schema directory changed after the PR diverged | [configuration.md](configuration.md#base-branch-schema-freshness) |
 | Database lock | One PR (or CLI operator) holds a database at a time, from `apply` until merge, close, or `unlock`; a competing apply is refused with the holder named | [check-runs.md](check-runs.md#unlock) |
 | Promotion order | Production applies only after the prior environment's check is success | [check-runs.md](check-runs.md#environment-ordering) |
+| Environment freeze | While a freeze is in effect, `apply`, `start` and `cutover` in its scope are refused unless a second person approves an override | [freeze.md](freeze.md) |
 | PR checks gate | When enabled, requires the configured CI checks to pass before applying | [configuration.md](configuration.md#pr-checks-gate) |
 | Review gate | When enabled, requires an approving review from a configured reviewer before applying; the author’s own approval never counts | [configuration.md](configuration.md#review-gate) |
 | Merge gate | The required aggregate check passes when its scope has no unapplied managed schema changes | [check-runs.md](check-runs.md) |
@@ -399,8 +468,10 @@ One frame from the live output (illustrative values):
 ```text
 ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 60.00% (throttled)
   ALTER TABLE `orders` ADD INDEX `idx_status`(`status`);
-  • Rows: 6,000,000 / 10,000,000 · ETA: 42m 0s
+  • Rows: 6,000,000 / 10,000,000 · ETA: 42m
   • ℹ️ Throttled: threads-running 21 > 18 · backing off while the database's active threads exceed its budget
+
+  📖 Docs: https://github.com/block/schemabot/blob/main/docs/mysql.md#throttling
 ```
 
 The view refreshes until the apply finishes. Here, copying is slowing down

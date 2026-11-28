@@ -75,7 +75,7 @@ func TestDurableCheckRunCompletionQueuesAndAcks(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	service := api.New(&durableWebhookTestStorage{webhookEvents: events}, aggregateLeaderConfig(), nil, logger)
 	clientFactory := &fakeClientFactory{forInstallationStarted: make(chan struct{})}
-	h := NewHandler(service, clientFactory, nil, logger, WithDurableWebhookDispatch())
+	h := NewHandler(service, clientFactory, nil, logger, WithDurableWebhookDispatch(), WithInsecureSkipSignatureVerification())
 
 	req := buildCheckRunWebhookRequest(t, checkRunWebhookPayloadOpts{action: "completed", checkName: "SchemaBot Tenant B", headSHA: "head-sha", pr: 7}, nil)
 	req.Header.Set(headerDeliveryID, "delivery-check-run-completed-1")
@@ -98,7 +98,7 @@ func TestDurableCheckRunCompletionQueuesAndAcks(t *testing.T) {
 
 	select {
 	case <-clientFactory.forInstallationStarted:
-		t.Fatal("durable request path should not create a GitHub client")
+		require.FailNow(t, "durable request path should not create a GitHub client")
 	default:
 	}
 }
@@ -109,7 +109,7 @@ func TestDurableCheckRunCompletionDeduplicatesDelivery(t *testing.T) {
 	events := newRecordingWebhookEventStore()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	service := api.New(&durableWebhookTestStorage{webhookEvents: events}, aggregateLeaderConfig(), nil, logger)
-	h := NewHandler(service, &fakeClientFactory{}, nil, logger, WithDurableWebhookDispatch())
+	h := NewHandler(service, &fakeClientFactory{}, nil, logger, WithDurableWebhookDispatch(), WithInsecureSkipSignatureVerification())
 
 	for range 2 {
 		req := buildCheckRunWebhookRequest(t, checkRunWebhookPayloadOpts{action: "completed", checkName: "SchemaBot Tenant B", headSHA: "head-sha", pr: 7}, nil)
@@ -132,7 +132,7 @@ func TestDurableCheckRunCompletionSkipsNonLeaderRepo(t *testing.T) {
 	events := newRecordingWebhookEventStore()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	service := api.New(&durableWebhookTestStorage{webhookEvents: events}, &api.ServerConfig{Repos: map[string]api.RepoConfig{"octocat/hello-world": {}}}, nil, logger)
-	h := NewHandler(service, &fakeClientFactory{}, nil, logger, WithDurableWebhookDispatch())
+	h := NewHandler(service, &fakeClientFactory{}, nil, logger, WithDurableWebhookDispatch(), WithInsecureSkipSignatureVerification())
 
 	req := buildCheckRunWebhookRequest(t, checkRunWebhookPayloadOpts{action: "completed", checkName: "SchemaBot Tenant B", headSHA: "head-sha", pr: 7}, nil)
 	req.Header.Set(headerDeliveryID, "delivery-check-run-completed-1")
@@ -155,7 +155,7 @@ func TestDurableCheckRunRerequestQueuesAndAcks(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	service := api.New(&durableWebhookTestStorage{webhookEvents: events}, &api.ServerConfig{}, nil, logger)
 	clientFactory := &fakeClientFactory{forInstallationStarted: make(chan struct{})}
-	h := NewHandler(service, clientFactory, nil, logger, WithDurableWebhookDispatch())
+	h := NewHandler(service, clientFactory, nil, logger, WithDurableWebhookDispatch(), WithInsecureSkipSignatureVerification())
 
 	req := buildCheckRunWebhookRequest(t, checkRunWebhookPayloadOpts{action: "rerequested", headSHA: "head-sha", pr: 7}, nil)
 	req.Header.Set(headerDeliveryID, "delivery-check-run-1")
@@ -178,7 +178,7 @@ func TestDurableCheckRunRerequestQueuesAndAcks(t *testing.T) {
 
 	select {
 	case <-clientFactory.forInstallationStarted:
-		t.Fatal("durable request path should not create a GitHub client")
+		require.FailNow(t, "durable request path should not create a GitHub client")
 	default:
 	}
 }
@@ -189,7 +189,7 @@ func TestDurableCheckRunRerequestDeduplicatesDelivery(t *testing.T) {
 	events := newRecordingWebhookEventStore()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	service := api.New(&durableWebhookTestStorage{webhookEvents: events}, &api.ServerConfig{}, nil, logger)
-	h := NewHandler(service, &fakeClientFactory{}, nil, logger, WithDurableWebhookDispatch())
+	h := NewHandler(service, &fakeClientFactory{}, nil, logger, WithDurableWebhookDispatch(), WithInsecureSkipSignatureVerification())
 
 	for range 2 {
 		req := buildCheckRunWebhookRequest(t, checkRunWebhookPayloadOpts{action: "rerequested"}, nil)
@@ -212,7 +212,7 @@ func TestDurableCheckRunRerequestSkipsNonSchemaBotCheck(t *testing.T) {
 	events := newRecordingWebhookEventStore()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	service := api.New(&durableWebhookTestStorage{webhookEvents: events}, &api.ServerConfig{}, nil, logger)
-	h := NewHandler(service, &fakeClientFactory{}, nil, logger, WithDurableWebhookDispatch())
+	h := NewHandler(service, &fakeClientFactory{}, nil, logger, WithDurableWebhookDispatch(), WithInsecureSkipSignatureVerification())
 
 	req := buildCheckRunWebhookRequest(t, checkRunWebhookPayloadOpts{action: "rerequested", checkName: "Some Other Check"}, nil)
 	req.Header.Set(headerDeliveryID, "delivery-check-run-1")
@@ -246,7 +246,7 @@ func TestDurableCheckRunDriverCompletesUnsupportedAction(t *testing.T) {
 		require.Equal(t, int64(1), outcome.id)
 		require.Equal(t, "token-1", outcome.leaseToken)
 	default:
-		t.Fatal("expected unsupported check_run action to be marked completed")
+		require.FailNow(t, "expected unsupported check_run action to be marked completed")
 	}
 	require.Empty(t, store.failed)
 }
@@ -268,7 +268,7 @@ func TestDurableCheckRunDriverFailsMalformedTerminally(t *testing.T) {
 	case failure := <-store.failedPermanent:
 		require.Contains(t, failure.errMsg, "decode durable check_run delivery")
 	default:
-		t.Fatal("expected malformed check_run event to be dead-lettered")
+		require.FailNow(t, "expected malformed check_run event to be dead-lettered")
 	}
 	require.Empty(t, store.failed, "a malformed payload is deterministic and must not burn retry budget")
 	require.Empty(t, store.completed)
@@ -277,6 +277,7 @@ func TestDurableCheckRunDriverFailsMalformedTerminally(t *testing.T) {
 // A check_run rerequest for a repo outside the allowlist is completed without
 // running auto-plan or creating a GitHub client.
 func TestDurableCheckRunDriverCompletesUnregisteredRepo(t *testing.T) {
+	reader := newDispatchMetricsReader(t)
 	store := newScriptedWebhookEventStore(durableCheckRunRerequestEvent(t))
 	config := &api.ServerConfig{Repos: map[string]api.RepoConfig{"other/repo": {}}}
 	factory := &fakeClientFactory{forInstallationStarted: make(chan struct{})}
@@ -287,14 +288,15 @@ func TestDurableCheckRunDriverCompletesUnregisteredRepo(t *testing.T) {
 	select {
 	case <-store.completed:
 	default:
-		t.Fatal("expected unregistered-repo check_run event to be marked completed")
+		require.FailNow(t, "expected unregistered-repo check_run event to be marked completed")
 	}
 	require.Empty(t, store.failed)
 	select {
 	case <-factory.forInstallationStarted:
-		t.Fatal("unregistered repo must not create a GitHub client")
+		require.FailNow(t, "unregistered repo must not create a GitHub client")
 	default:
 	}
+	requireUnregisteredRepositoryCounted(t, reader, "check_run", "rerequested")
 }
 
 // A check_run rerequest for a check SchemaBot does not own is completed without
@@ -317,12 +319,12 @@ func TestDurableCheckRunDriverCompletesNonSchemaBotCheck(t *testing.T) {
 	select {
 	case <-store.completed:
 	default:
-		t.Fatal("expected non-SchemaBot check_run rerequest to be marked completed")
+		require.FailNow(t, "expected non-SchemaBot check_run rerequest to be marked completed")
 	}
 	require.Empty(t, store.failed)
 	select {
 	case <-factory.forInstallationStarted:
-		t.Fatal("non-SchemaBot check must not create a GitHub client")
+		require.FailNow(t, "non-SchemaBot check must not create a GitHub client")
 	default:
 	}
 }
@@ -333,9 +335,10 @@ func serveCheckRunPRHead(t *testing.T, mux *http.ServeMux, currentHeadSHA string
 	t.Helper()
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/7", func(w http.ResponseWriter, _ *http.Request) {
 		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{
-			"head": map[string]any{"sha": currentHeadSHA, "ref": "feature-branch"},
-			"base": map[string]any{"sha": "def456", "ref": "main"},
-			"user": map[string]any{"login": "testuser"},
+			"state": "open",
+			"head":  map[string]any{"sha": currentHeadSHA, "ref": "feature-branch"},
+			"base":  map[string]any{"sha": "def456", "ref": "main", "repo": map[string]any{"default_branch": "main"}},
+			"user":  map[string]any{"login": "testuser"},
 		}))
 	})
 }
@@ -360,10 +363,43 @@ func TestDurableCheckRunDriverCompletesStaleHead(t *testing.T) {
 	select {
 	case <-store.completed:
 	default:
-		t.Fatal("expected a stale-head rerequest to be marked completed")
+		require.FailNow(t, "expected a stale-head rerequest to be marked completed")
 	}
 	require.Empty(t, store.failed)
 	require.Equal(t, int64(0), fileListCalls.Load(), "a stale rerequest must stop before config discovery")
+}
+
+// A durable rerequest on a closed PR completes without running discovery: a
+// closed PR is read-only history, and planning it again would recreate the
+// stored check state close cleanup removed.
+func TestDurableCheckRunDriverCompletesClosedPR(t *testing.T) {
+	store := newScriptedWebhookEventStore(durableCheckRunRerequestEvent(t))
+	ghClient, mux := setupGitHubServer(t)
+	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/7", func(w http.ResponseWriter, _ *http.Request) {
+		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+			"state": "closed",
+			"head":  map[string]any{"sha": "head-sha", "ref": "feature-branch"},
+			"base":  map[string]any{"sha": "def456", "ref": "main", "repo": map[string]any{"default_branch": "main"}},
+			"user":  map[string]any{"login": "testuser"},
+		}))
+	})
+	var fileListCalls atomic.Int64
+	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/7/files", func(w http.ResponseWriter, _ *http.Request) {
+		fileListCalls.Add(1)
+		require.NoError(t, json.NewEncoder(w).Encode([]map[string]any{}))
+	})
+	factory := &fakeClientFactory{client: ghclient.NewInstallationClient(ghClient, testLogger())}
+	h := newDurableDriverHandler(t, store, nil, factory)
+
+	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+	select {
+	case <-store.completed:
+	default:
+		require.FailNow(t, "expected a closed-PR rerequest to be marked completed")
+	}
+	require.Empty(t, store.failed)
+	require.Equal(t, int64(0), fileListCalls.Load(), "a closed PR is not planned again")
 }
 
 // A GitHub failure verifying the current head is uncertainty, not staleness, so
@@ -383,9 +419,9 @@ func TestDurableCheckRunDriverRetriesHeadVerificationFailure(t *testing.T) {
 	select {
 	case failure := <-store.failed:
 		require.NotNil(t, failure.retryAfter, "head-verification failure must stay retryable")
-		require.Contains(t, failure.errMsg, "verify current head for durable check_run rerequest")
+		require.Contains(t, failure.errMsg, "verify current head for check_run rerequest")
 	default:
-		t.Fatal("expected head-verification failure to be marked failed")
+		require.FailNow(t, "expected head-verification failure to be marked failed")
 	}
 	require.Empty(t, store.completed)
 }
@@ -401,7 +437,7 @@ func TestDurableCheckRunDriverReplansCurrentHead(t *testing.T) {
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/7/files", func(w http.ResponseWriter, _ *http.Request) {
 		fileListCalls.Add(1)
 		require.NoError(t, json.NewEncoder(w).Encode([]map[string]any{
-			{"filename": "README.md", "status": "modified"},
+			{"filename": "README.md", "status": "modified", "additions": 4, "deletions": 2},
 		}))
 	})
 	factory := &fakeClientFactory{client: ghclient.NewInstallationClient(ghClient, testLogger())}
@@ -412,7 +448,7 @@ func TestDurableCheckRunDriverReplansCurrentHead(t *testing.T) {
 	select {
 	case <-store.completed:
 	default:
-		t.Fatal("expected a current-head rerequest to be marked completed")
+		require.FailNow(t, "expected a current-head rerequest to be marked completed")
 	}
 	require.Empty(t, store.failed)
 	require.Equal(t, int64(1), fileListCalls.Load(), "a current rerequest must run config discovery")
@@ -435,10 +471,10 @@ func TestDurableCheckRunDriverFailsPRFileCapTerminally(t *testing.T) {
 
 	select {
 	case failure := <-store.failedPermanent:
-		require.Contains(t, failure.errMsg, "auto-plan for durable check_run rerequest")
+		require.Contains(t, failure.errMsg, "auto-plan for check_run rerequest")
 		require.Contains(t, failure.errMsg, "reached GitHub API limit")
 	default:
-		t.Fatal("expected an over-cap rerequest to be dead-lettered")
+		require.FailNow(t, "expected an over-cap rerequest to be dead-lettered")
 	}
 	require.Empty(t, store.failed, "GitHub's per-PR file cap is deterministic and must not burn retry budget")
 	require.Empty(t, store.completed, "a rerequest SchemaBot could not plan must not be completed")
@@ -459,7 +495,7 @@ func TestDurableCheckRunDriverRetriesBootstrapFailure(t *testing.T) {
 		require.NotNil(t, failure.retryAfter, "bootstrap failure must stay retryable")
 		require.Contains(t, failure.errMsg, "installation token unavailable")
 	default:
-		t.Fatal("expected bootstrap failure to be marked failed")
+		require.FailNow(t, "expected bootstrap failure to be marked failed")
 	}
 	require.Empty(t, store.completed)
 }
@@ -477,12 +513,12 @@ func TestDurableCheckRunDriverCompletionSkipsNonLeader(t *testing.T) {
 	select {
 	case <-store.completed:
 	default:
-		t.Fatal("expected a non-leader check_run completion to be marked completed")
+		require.FailNow(t, "expected a non-leader check_run completion to be marked completed")
 	}
 	require.Empty(t, store.failed)
 	select {
 	case <-factory.forInstallationStarted:
-		t.Fatal("a non-leader completion must not create a GitHub client")
+		require.FailNow(t, "a non-leader completion must not create a GitHub client")
 	default:
 	}
 }
@@ -506,7 +542,7 @@ func TestDurableCheckRunDriverCompletionRetriesFoldFailure(t *testing.T) {
 		require.NotNil(t, failure.retryAfter, "a fold failure must stay retryable")
 		require.Contains(t, failure.errMsg, "re-fold aggregate for durable check_run completion")
 	default:
-		t.Fatal("expected a fold failure to be marked failed")
+		require.FailNow(t, "expected a fold failure to be marked failed")
 	}
 	require.Empty(t, store.completed)
 }
@@ -540,13 +576,13 @@ func TestDurableCheckRunDriverCompletionFailsUnresolvableTenantTerminally(t *tes
 			case failure := <-store.failedPermanent:
 				require.Contains(t, failure.errMsg, tt.wantErr)
 			default:
-				t.Fatal("expected an unresolvable tenant to be dead-lettered")
+				require.FailNow(t, "expected an unresolvable tenant to be dead-lettered")
 			}
 			require.Empty(t, store.failed, "an unresolvable persisted tenant is deterministic and must not burn retry budget")
 			require.Empty(t, store.completed)
 			select {
 			case <-factory.forInstallationStarted:
-				t.Fatal("an unresolvable tenant must not create a GitHub client")
+				require.FailNow(t, "an unresolvable tenant must not create a GitHub client")
 			default:
 			}
 		})
@@ -577,7 +613,7 @@ func TestDurableCheckRunDriverCompletionCompletesStaleHeadAndArmsRefold(t *testi
 	select {
 	case <-store.completed:
 	default:
-		t.Fatal("expected a stale-head completion re-fold to be marked completed")
+		require.FailNow(t, "expected a stale-head completion re-fold to be marked completed")
 	}
 	require.Empty(t, store.failed)
 	require.Equal(t, int64(0), fileListCalls.Load(), "a stale-head fold must stop before participant discovery")
@@ -608,7 +644,7 @@ func TestDurableCheckRunDriverCompletionRefoldsCurrentHead(t *testing.T) {
 	select {
 	case <-store.completed:
 	default:
-		t.Fatal("expected a current-head completion re-fold to be marked completed")
+		require.FailNow(t, "expected a current-head completion re-fold to be marked completed")
 	}
 	require.Empty(t, store.failed)
 	require.Equal(t, int64(1), fileListCalls.Load(), "the leader re-fold must run participant discovery")

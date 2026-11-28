@@ -92,6 +92,25 @@ Pushing a `vX.Y.Z` tag triggers two workflows:
 
 Nothing else is required. There is no manual artifact step.
 
+## Update Homebrew
+
+After the release artifacts are available, update the formula in
+[block/homebrew-tap](https://github.com/block/homebrew-tap). Its bump workflow downloads each
+platform archive, records its checksum, and opens a formula update for review:
+
+```bash
+gh workflow run bump-formula.yaml --repo block/homebrew-tap \
+  -f repo=block/schemabot -f formula=schemabot -f tag=vX.Y.Z
+```
+
+Replace `vX.Y.Z` with the tag just released. Merge the generated formula PR after its checks
+pass. Users then receive that release with `brew upgrade block/tap/schemabot`; Homebrew
+maintains the `schemabot` command on PATH.
+
+The formula supports Apple Silicon macOS and Linux arm64/amd64, matching the published
+archives. Verify `schemabot init` from a fresh application directory before advertising a
+new onboarding flow in the quick start.
+
 ## What the version number means
 
 Every version is a deployment. There are no tags cut and shelved, no numbers
@@ -221,6 +240,16 @@ needs the release.
 Anything else that changes the order for a particular release is called out in its
 release notes.
 
+**No skew window at all across the storage time zone pin.** Builds that run
+their MySQL storage sessions in UTC and builds that do not must not share a
+storage server whose default time zone is not UTC while any apply is in flight:
+the pinned side reads the other side's lease heartbeats as stale by the zone
+offset and reclaims live applies. Crossing that line in either direction, by
+upgrade or by rollback, is a stop-then-start of the plane that owns the storage
+pool, not a roll. The server logs the rule at storage connect when it applies;
+see [MySQL storage sessions run in
+UTC](./configuration.md#mysql-storage-sessions-run-in-utc).
+
 All of which is why mixed versions have to be genuinely tolerable, and the
 additive-only rule is what buys that. A skew window is still a rollout state
 rather than a resting place, so close it rather than letting the planes drift
@@ -245,31 +274,67 @@ Diff the config structs. Additions are safe. Removals and renames need a
 deprecation path, and the release notes have to name the exact key so operators
 can grep their own configs.
 
+A key is never removed in the release that adds it or changes its default.
+Operators need one release in which the key still parses, so they can delete it
+from their configs before upgrading. When a removal does land, the release notes
+list deleting the key as an upgrade step, and the parse error names the key and
+says to delete it, as the removed `spirit` keys do.
+
 ### 2. Storage schema changes
 
 SchemaBot bootstraps its own storage schema at startup (`EnsureSchema`), diffing
 the embedded schema files against the live database and applying what is missing.
-It **refuses destructive statements by default**: the offending statement is
-skipped with a warning and a metric, startup continues, and the live schema keeps
-the old shape until an operator opts in with
+It **refuses destructive statements by default** — both those that lose data and
+those that only remove a schema object, such as a `DROP INDEX`: the offending
+statement is skipped with a warning and a metric, startup continues, and the
+live schema keeps the old shape until an operator opts in with
 `storage.allow_destructive_schema_changes` (see
 [configuration.md](./configuration.md)). That means a release that drops a column
 still starts, running against a database where the drop never happened, so the
 code in that release has to tolerate the old shape too.
 
-Diff the embedded schema files. On MySQL, additive changes need no action. On
-PostgreSQL, new tables, metadata-only columns, and standalone indexes land
-automatically. A new index builds as a plain `CREATE INDEX` under the startup
-budget, so on a deployment with a long history it belongs in the release notes
-with its statement so operators can pre-create it — finish the `CREATE INDEX
+Diff the embedded schema files. On MySQL, a new table or column converges on
+its own, but a new index does not come for free: the engine runs an index add
+as a table copy, inside the same startup budget, so on a deployment with a long
+history it belongs in the release notes with its statement. On PostgreSQL, new
+tables, metadata-only columns, and standalone indexes land automatically. A new
+index builds as a plain `CREATE INDEX` under the startup budget, so on a
+deployment with a long history it belongs in the release notes with its
+statement so operators can pre-create it — finish the `CREATE INDEX
 CONCURRENTLY` before rolling the release, since a pod that starts while the
 build is still running fails closed until it completes. A new column whose shape
 needs manual remediation — `NOT NULL` without a `DEFAULT`, generated or
-identity, `UNIQUE`, `REFERENCES` with a `DEFAULT` — fails startup until an
+identity, `serial`, `UNIQUE`, `REFERENCES` with a `DEFAULT` — fails startup until an
 operator creates it by hand, so it always belongs in the release notes with its
-statement (see [configuration.md](./configuration.md)). A destructive
+statement (see [storage-schema.md](./storage-schema.md)). A destructive
 change is a coordinated operation and belongs in the release notes with
 instructions, not in a routine patch release.
+
+A column the code stops writing, or stops naming at all, is a step in
+[Retiring a column](./storage-schema.md#retiring-a-column). Check that its entry
+there is up to date, and when the release takes step 2, put the entry's check
+query and the drop instructions in the release notes.
+
+The diff does not have to be read out of the files by hand. Name the release
+being tested and the command answers it against the live database:
+
+```bash
+schemabot storage plan --deployment west -e production --release v1.4.0
+```
+
+`storage plan` requires the release to be named — `--release`, or `--schema-dir`
+pointed at a checkout — so there is no way to get an answer about a release you
+did not choose. `storage apply` takes the same selectors and converges what they
+name, which is how an operator readies the storage before the release that needs
+it rolls; naming one is confirmed at a terminal and refused with
+`--auto-approve`. Operators pre-creating an index ahead of the roll should also
+read [Deploying a release that changes the
+storage
+schema](./storage-schema.md#deploying-a-release-that-changes-the-storage-schema)
+— on MySQL an index drop is refused like any other destructive statement, but
+only by a binary carrying that behavior, so a pre-created index is still removed
+again by any boot of a release from before it. PostgreSQL's convergence is
+additive-only and leaves it alone.
 
 ### 3. The public Go API
 
@@ -326,7 +391,19 @@ fields with new numbers, no removals, no renumbering, no type changes. Diff the
 `.proto` sources rather than the generated code, where regeneration noise buries
 the field-level change.
 
-### 6. Error baseline
+### 6. New GitHub App permissions
+
+Installs upgrade without changing their GitHub App, so a release that needs a
+permission they do not already grant loses plans, Check Runs, or commands on
+every install that has not granted it (AV-17 in
+[invariants.md](./invariants.md)). Diff the permission tables in
+[github-app-setup.md](./github-app-setup.md). A new permission must be marked
+optional and name the server config key that turns on the behavior needing it,
+and that key must be off by default; `TestGitHubAppPermissionsAreRequiredOrGatedByConfig`
+fails otherwise. The release notes' upgrade notes name the permission and the key,
+so operators know to grant one before turning on the other.
+
+### 7. Error baseline
 
 Record the deployed version's error rate before the tag goes out. Without a
 baseline, pre-existing noise reads as a regression and a real regression hides
@@ -348,8 +425,14 @@ inside it.
    ```bash
    docker manifest inspect ghcr.io/block/schemabot:vX.Y.Z
    ```
-5. Write the release notes, operator actions first: config keys added or removed,
-   changed defaults, deploy ordering constraints, storage schema changes.
+5. Write the release notes. Open them with an **Upgrade notes** section that
+   lists every operator action the pre-tag checks found, before any other
+   change: config keys added or removed, changed defaults, new GitHub App
+   permissions with the config key that needs each one, deploy ordering
+   constraints, and storage schema changes. Name each key and permission
+   exactly, so operators can search their own configs and App settings for it.
+   When a release asks nothing of operators, say so in that section instead of
+   leaving it out.
 
 ## Fixing a bad release
 

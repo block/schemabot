@@ -1,22 +1,31 @@
-// Package glyph is the severity vocabulary for operator-facing output: one
-// glyph per meaning, one meaning per glyph, shared by the CLI and the GitHub
-// PR comment surfaces. The glyph codepoints are identical on both surfaces —
+// Package glyph is the glyph vocabulary for operator-facing output: one glyph
+// per meaning, one meaning per glyph, shared by the CLI and the GitHub PR
+// comment surfaces. The glyph codepoints are identical on both surfaces —
 // everything that differs between them (ANSI color, cell padding, markdown
 // emphasis) is markup around the glyph and stays with the surface.
 //
-// Two rules keep the vocabulary unambiguous at the sites that could blur it:
+// Most of the vocabulary is severity: how urgently an operator should react
+// to the line beside the glyph. Docs, Tip and Frozen are the members that are
+// not — a pointer to documentation, advice nothing blocks on, and a freeze —
+// and they live here so both surfaces render the same glyph and the rules
+// below cover them.
+//
+// Three rules keep the vocabulary unambiguous at the sites that could blur it:
 //
 //   - Refused attaches to the refusal, never to what was refused. An apply
 //     rejected over unsafe changes headlines with Refused because the apply is
 //     not proceeding; the same changes disclosed at plan time, before anything
 //     is refused, carry Attention.
+//   - A freeze refusal headlines with Frozen, not Refused. The change is not
+//     proceeding, but what must change before a retry is the freeze, which
+//     ends on its own, is lifted, or is overridden. Frozen says which.
 //   - Errors in the operator's own input (a database name that resolves to
 //     nothing, a config that fails validation) carry Attention — fixing the
 //     input and retrying can succeed. Refused is reserved for requests
 //     SchemaBot understood and will not perform, where retrying unchanged
 //     refuses again.
 //
-// Every severity glyph occupies two terminal cells (pinned by test against
+// Every glyph occupies two terminal cells (pinned by test against
 // ui.VisibleWidth), so any of them can share a padded CLI column without
 // misaligning it.
 //
@@ -51,4 +60,20 @@ const (
 
 	// Info marks neutral information that requires nothing of the operator.
 	Info = "ℹ️"
+
+	// Docs marks a pointer to the documentation page that answers the
+	// question the surface beside it raises. It is not a severity: the line
+	// it introduces asks nothing of the operator beyond reading.
+	Docs = "📖"
+
+	// Tip marks advice that nothing blocks on: an advisory lint finding, or
+	// how to make the change beside it safe, such as what to deploy before a
+	// destructive drop. It is not a severity: following the advice is the
+	// operator's call, and a finding it accompanies carries its own.
+	Tip = "💡"
+
+	// Frozen marks an environment freeze: a change the freeze held, or the
+	// freeze itself. The change waits until the freeze ends or is lifted, or
+	// until a freeze approver approves an override.
+	Frozen = "❄️"
 )

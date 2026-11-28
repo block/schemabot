@@ -6,6 +6,7 @@
 package webhook
 
 import (
+	"context"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
@@ -57,7 +58,7 @@ func TestE2EAutoPlan(t *testing.T) {
 	installClient := ghclient.NewInstallationClient(client, logger)
 	factory := &fakeClientFactory{client: installClient}
 
-	h := NewHandler(svc, factory, nil, logger)
+	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 
 	// Send a pull_request "opened" webhook instead of an issue_comment
 	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
@@ -80,9 +81,12 @@ func TestE2EAutoPlan(t *testing.T) {
 		assert.Contains(t, body, "**Tenant**: `alpha`")
 		assert.Contains(t, body, "CREATE TABLE")
 		assert.Contains(t, body, dbName)
+		// One config is discovered, so the apply this comment offers resolves
+		// without being told which database it means.
 		assert.Contains(t, body, "schemabot apply -e staging --tenant alpha")
+		assert.NotContains(t, body, " -d ")
 	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for auto-plan comment")
+		require.FailNow(t, "timed out waiting for auto-plan comment")
 	}
 
 	// Verify check run was created
@@ -92,7 +96,7 @@ func TestE2EAutoPlan(t *testing.T) {
 		assert.Equal(t, "completed", cr.Status)
 		assert.Equal(t, "action_required", cr.Conclusion)
 	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for check run")
+		require.FailNow(t, "timed out waiting for check run")
 	}
 }
 
@@ -116,6 +120,7 @@ func TestE2EAutoPlanSynchronizeApplicationOnlyChangeSkipsComment(t *testing.T) {
 
 	result := setupFakeGitHubForPlan(t, mux, schemaFiles, schemabotConfig, dbName)
 	result.HeadSHAs = []string{"newsha"}
+	registerFreshBaseComparison(t, mux, "newsha")
 	registerCompareFiles(t, mux, "oldsha", "newsha", []*gh.CommitFile{{
 		Filename: new("app/service.go"),
 		Status:   new("modified"),
@@ -135,7 +140,7 @@ func TestE2EAutoPlanSynchronizeApplicationOnlyChangeSkipsComment(t *testing.T) {
 	installClient := ghclient.NewInstallationClient(client, logger)
 	factory := &fakeClientFactory{client: installClient}
 
-	h := NewHandler(svc, factory, nil, logger)
+	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 
 	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
 		action:    "synchronize",
@@ -156,12 +161,12 @@ func TestE2EAutoPlanSynchronizeApplicationOnlyChangeSkipsComment(t *testing.T) {
 		assert.Equal(t, "completed", cr.Status)
 		assert.Equal(t, "action_required", cr.Conclusion)
 	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for check run")
+		require.FailNow(t, "timed out waiting for check run")
 	}
 
 	select {
 	case body := <-result.comments:
-		t.Fatalf("expected no comment for application-only synchronize, got: %s", body)
+		require.FailNow(t, fmt.Sprintf("expected no comment for application-only synchronize, got: %s", body))
 	case <-time.After(3 * time.Second):
 	}
 }
@@ -187,6 +192,7 @@ func TestE2EAutoPlanSynchronizeApplicationOnlyChangeRefreshesStalePlan(t *testin
 
 	result := setupFakeGitHubForPlan(t, mux, schemaFiles, schemabotConfig, dbName)
 	result.HeadSHAs = []string{"newsha"}
+	registerFreshBaseComparison(t, mux, "newsha")
 	registerCompareFiles(t, mux, "oldsha", "newsha", []*gh.CommitFile{{
 		Filename: new("app/service.go"),
 		Status:   new("modified"),
@@ -208,7 +214,7 @@ func TestE2EAutoPlanSynchronizeApplicationOnlyChangeRefreshesStalePlan(t *testin
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	installClient := ghclient.NewInstallationClient(client, logger)
-	h := NewHandler(svc, &fakeClientFactory{client: installClient}, nil, logger)
+	h := NewHandler(svc, &fakeClientFactory{client: installClient}, nil, logger, WithInsecureSkipSignatureVerification())
 
 	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
 		action:    "synchronize",
@@ -226,7 +232,7 @@ func TestE2EAutoPlanSynchronizeApplicationOnlyChangeRefreshesStalePlan(t *testin
 		assert.Contains(t, body, "## Schema Change Plan")
 		assert.Contains(t, body, dbName)
 	case <-time.After(webhookIntegrationPollDeadline):
-		t.Fatal("timed out waiting for replacement auto-plan comment")
+		require.FailNow(t, "timed out waiting for replacement auto-plan comment")
 	}
 	require.EventuallyWithT(t, func(collect *assert.CollectT) {
 		comments, err := svc.Storage().PlanComments().ListUnretiredForSlot(
@@ -260,6 +266,7 @@ func TestE2EAutoPlanSynchronizeApplicationOnlyChangeWithoutTrackedPlanPostsComme
 
 	result := setupFakeGitHubForPlan(t, mux, schemaFiles, schemabotConfig, dbName)
 	result.HeadSHAs = []string{"newsha"}
+	registerFreshBaseComparison(t, mux, "newsha")
 	registerCompareFiles(t, mux, "oldsha", "newsha", []*gh.CommitFile{{
 		Filename: new("app/service.go"),
 		Status:   new("modified"),
@@ -267,7 +274,7 @@ func TestE2EAutoPlanSynchronizeApplicationOnlyChangeWithoutTrackedPlanPostsComme
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	installClient := ghclient.NewInstallationClient(client, logger)
-	h := NewHandler(svc, &fakeClientFactory{client: installClient}, nil, logger)
+	h := NewHandler(svc, &fakeClientFactory{client: installClient}, nil, logger, WithInsecureSkipSignatureVerification())
 
 	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
 		action:    "synchronize",
@@ -285,7 +292,7 @@ func TestE2EAutoPlanSynchronizeApplicationOnlyChangeWithoutTrackedPlanPostsComme
 		assert.Contains(t, body, "## Schema Change Plan")
 		assert.Contains(t, body, dbName)
 	case <-time.After(webhookIntegrationPollDeadline):
-		t.Fatal("timed out waiting for auto-plan comment")
+		require.FailNow(t, "timed out waiting for auto-plan comment")
 	}
 	require.EventuallyWithT(t, func(collect *assert.CollectT) {
 		comments, err := svc.Storage().PlanComments().ListUnretiredForSlot(
@@ -342,15 +349,94 @@ func TestE2EAutoPlanNoticesUnmanagedConfigOnNonAggregateRepo(t *testing.T) {
 		assert.Contains(t, body, "Schema Changes Not Managed by SchemaBot")
 		assert.Contains(t, body, "`schema`")
 		assert.Contains(t, body, fmt.Sprintf("declares database `%s`", dbName))
-		assert.Contains(t, body, "will **not** be planned or applied")
+		assert.Contains(t, body, "will **not** be planned or applied in any environment")
 	case <-time.After(webhookIntegrationPollDeadline):
-		t.Fatal("timed out waiting for unmanaged schema config notice")
+		require.FailNow(t, "timed out waiting for unmanaged schema config notice")
+	}
+
+	// The passing aggregate names the unmanaged schema rather than claiming
+	// the PR changed no schema files.
+	select {
+	case run := <-result.checkRuns:
+		assert.Equal(t, "completed", run.Status)
+		assert.Equal(t, "success", run.Conclusion)
+		require.NotNil(t, run.Output)
+		assert.Equal(t, "No schema changes managed by SchemaBot", run.Output.Title)
+		assert.Contains(t, run.Output.Summary, "This PR changes schema only under paths SchemaBot does not manage in any environment")
+		assert.Contains(t, run.Output.Summary, fmt.Sprintf("- `schema` declares database `%s`", dbName))
+	case <-time.After(webhookIntegrationPollDeadline):
+		require.FailNow(t, "timed out waiting for the passing aggregate check")
 	}
 
 	plans, err := svc.Storage().Plans().GetByPR(t.Context(), "octocat/hello-world", 1)
 	require.NoError(t, err)
 	for _, plan := range plans {
 		assert.NotEqual(t, dbName, plan.Database, "unmanaged config must not produce a plan")
+	}
+}
+
+// TestE2EAutoPlanNamesUnmanagedSchemaOnEnvironmentScopedPlanComment verifies a
+// PR that changes one directory a staging-scoped deployment manages and one it
+// does not. The deployment posts no separate notice, since a deployment serving
+// another environment may manage the second directory, so its plan comment is
+// where the PR shows what was left out: the comment plans the managed database
+// and names the other directory and its database beneath the plan.
+func TestE2EAutoPlanNamesUnmanagedSchemaOnEnvironmentScopedPlanComment(t *testing.T) {
+	dbName := "webhook_autoplan_mixed_scoped"
+	svc := setupE2EService(t, dbName)
+	svc.Config().AllowedEnvironments = []string{"staging"}
+	dbConfig := svc.Config().Databases[dbName]
+	dbConfig.AllowedRepos = []string{"octocat/hello-world"}
+	dbConfig.AllowedDirs = []string{"schema/" + dbName}
+	svc.Config().Databases[dbName] = dbConfig
+
+	mux := http.NewServeMux()
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+
+	client := gh.NewClient(nil)
+	client.BaseURL, _ = url.Parse(server.URL + "/")
+
+	configs := map[string]string{
+		"schema/" + dbName + "/schemabot.yaml": fmt.Sprintf("database: %s\ntype: mysql\n", dbName),
+		"schema/ledger_sandbox/schemabot.yaml": "database: ledger_sandbox\ntype: mysql\n",
+	}
+	schemaFiles := map[string]string{
+		dbName + "/users.sql":        "CREATE TABLE `users` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `name` varchar(255) NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;",
+		"ledger_sandbox/entries.sql": "CREATE TABLE `entries` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;",
+	}
+
+	result := setupFakeGitHubForPlanWithConfigs(t, mux, schemaFiles, configs, dbName, nil)
+
+	h := newE2EHandler(t, svc, client)
+
+	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
+		action:  "opened",
+		headSHA: "abc123",
+		headRef: "feature-branch",
+	}, nil)
+
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	require.Equal(t, http.StatusOK, rr.Code)
+
+	select {
+	case body := <-result.comments:
+		require.Contains(t, body, "Schema Change Plan", "the first comment is the plan, not a separate notice")
+		assert.Contains(t, body, "`users`")
+		assert.NotContains(t, body, "`entries`", "the unmanaged directory is not planned")
+		assert.NotContains(t, body, "Schema Changes Not Managed by SchemaBot")
+		assert.Contains(t, body, "This PR also changes schema under paths SchemaBot does not manage in `staging`, so this plan does not cover them:")
+		assert.Contains(t, body, "- `schema/ledger_sandbox` declares database `ledger_sandbox`")
+		assert.Less(t, strings.Index(body, "`users`"), strings.Index(body, "does not manage in `staging`"), "the note follows the plan")
+	case <-time.After(webhookIntegrationPollDeadline):
+		require.FailNow(t, "timed out waiting for the auto-plan comment")
+	}
+
+	select {
+	case body := <-result.comments:
+		require.FailNow(t, fmt.Sprintf("expected the plan comment alone, got another comment: %s", body))
+	case <-time.After(500 * time.Millisecond):
 	}
 }
 
@@ -403,9 +489,9 @@ func TestE2EAutoPlanStaysSilentOnUnmanagedConfigOnAggregateRepo(t *testing.T) {
 	// belongs to another deployment and the leader owns the aggregate check.
 	select {
 	case body := <-result.comments:
-		t.Fatalf("expected no comment for unmanaged config on aggregate repo, got: %s", body)
+		require.FailNow(t, fmt.Sprintf("expected no comment for unmanaged config on aggregate repo, got: %s", body))
 	case cr := <-result.checkRuns:
-		t.Fatalf("expected no check run for unmanaged config on aggregate participant, got: %s (%s)", cr.Name, cr.Conclusion)
+		require.FailNow(t, fmt.Sprintf("expected no check run for unmanaged config on aggregate participant, got: %s (%s)", cr.Name, cr.Conclusion))
 	case <-time.After(3 * time.Second):
 	}
 }
@@ -452,17 +538,16 @@ func TestE2EAutoPlanSourcePolicyBlocksWithFailingAggregate(t *testing.T) {
 	select {
 	case body := <-result.comments:
 		assert.Contains(t, body, "failed to plan")
-		assert.Contains(t, body, "source policy")
 		assert.Contains(t, body, "repo &#34;octocat/hello-world&#34; is not authorized")
 	case <-time.After(webhookIntegrationPollDeadline):
-		t.Fatal("timed out waiting for source policy auto-plan comment")
+		require.FailNow(t, "timed out waiting for source policy auto-plan comment")
 	}
 
 	var aggregateCheck checkRunCapture
 	select {
 	case aggregateCheck = <-result.checkRuns:
 	case <-time.After(webhookIntegrationCheckRunDeadline):
-		t.Fatal("timed out waiting for source policy aggregate check run")
+		require.FailNow(t, "timed out waiting for source policy aggregate check run")
 	}
 	assert.Equal(t, aggregateCheckName, aggregateCheck.Name)
 	assert.Equal(t, "completed", aggregateCheck.Status)
@@ -481,6 +566,12 @@ func TestE2EAutoPlanSourcePolicyBlocksWithFailingAggregate(t *testing.T) {
 	require.NoError(t, err)
 	for _, plan := range plans {
 		assert.NotEqual(t, dbName, plan.Database, "source-policy-blocked auto-plan should not store a plan")
+	}
+
+	checks, err := svc.Storage().Checks().GetByPR(t.Context(), "octocat/hello-world", 1)
+	require.NoError(t, err)
+	for _, c := range checks {
+		assert.NotEqual(t, dbName, c.DatabaseName, "source-policy-blocked auto-plan should not store a per-database check for %s", c.Environment)
 	}
 }
 
@@ -528,10 +619,11 @@ func TestE2EAutoPlanEmptySchemaRootNamesDatabase(t *testing.T) {
 	case body := <-result.comments:
 		assert.Contains(t, body, "failed to plan")
 		assert.Contains(t, body, "no schema files found")
+		assert.Contains(t, body, "removes the last schema files under it")
 		assert.Contains(t, body, "**Database**: `"+dbName+"`")
 		assert.Contains(t, body, "**Type**: `MySQL`")
 	case <-time.After(webhookIntegrationPollDeadline):
-		t.Fatal("timed out waiting for empty schema root auto-plan failure comment")
+		require.FailNow(t, "timed out waiting for empty schema root auto-plan failure comment")
 	}
 }
 
@@ -575,7 +667,7 @@ func TestE2EReopenedPRAutoPlansCurrentHead(t *testing.T) {
 		assert.Contains(t, body, "CREATE TABLE")
 		assert.Contains(t, body, dbName)
 	case <-time.After(webhookIntegrationPollDeadline):
-		t.Fatal("timed out waiting for reopened auto-plan comment")
+		require.FailNow(t, "timed out waiting for reopened auto-plan comment")
 	}
 
 	select {
@@ -585,7 +677,7 @@ func TestE2EReopenedPRAutoPlansCurrentHead(t *testing.T) {
 		assert.Equal(t, checkStatusCompleted, cr.Status)
 		assert.Equal(t, checkConclusionActionRequired, cr.Conclusion)
 	case <-time.After(webhookIntegrationCheckRunDeadline):
-		t.Fatal("timed out waiting for reopened auto-plan check run")
+		require.FailNow(t, "timed out waiting for reopened auto-plan check run")
 	}
 
 	// The stored check state must be tied to the reopened commit SHA, not any
@@ -649,7 +741,7 @@ func TestE2ERetargetedPRAutoPlansAgainstTheNewBase(t *testing.T) {
 		assert.Contains(t, body, "CREATE TABLE")
 		assert.Contains(t, body, dbName)
 	case <-time.After(webhookIntegrationPollDeadline):
-		t.Fatal("timed out waiting for retargeted auto-plan comment")
+		require.FailNow(t, "timed out waiting for retargeted auto-plan comment")
 	}
 
 	select {
@@ -659,7 +751,7 @@ func TestE2ERetargetedPRAutoPlansAgainstTheNewBase(t *testing.T) {
 		assert.Equal(t, checkStatusCompleted, cr.Status)
 		assert.Equal(t, checkConclusionActionRequired, cr.Conclusion)
 	case <-time.After(webhookIntegrationCheckRunDeadline):
-		t.Fatal("timed out waiting for retargeted auto-plan check run")
+		require.FailNow(t, "timed out waiting for retargeted auto-plan check run")
 	}
 }
 
@@ -709,12 +801,12 @@ func TestE2EAutoPlanIgnoresSchemaFilesTheDefaultBranchAlreadyHolds(t *testing.T)
 		assert.Equal(t, checkStatusCompleted, cr.Status)
 		assert.Equal(t, checkConclusionSuccess, cr.Conclusion)
 	case <-time.After(webhookIntegrationPollDeadline):
-		t.Fatal("timed out waiting for the passing aggregate check run")
+		require.FailNow(t, "timed out waiting for the passing aggregate check run")
 	}
 
 	select {
 	case body := <-result.comments:
-		t.Fatalf("expected no plan comment for a file the default branch already holds, got: %s", body)
+		require.FailNow(t, fmt.Sprintf("expected no plan comment for a file the default branch already holds, got: %s", body))
 	case <-time.After(3 * time.Second):
 	}
 }
@@ -753,6 +845,13 @@ func TestE2EAutoPlanDiscardsAPlanWhoseBaseMovedDuringDiscovery(t *testing.T) {
 	}
 	result.BaseTip.Store(&moveBaseDuringDiscovery)
 
+	// The release branch remains enforced, so its retarget delivery must plan.
+	serveUnrequiredTarget(t, mux)
+	mux.HandleFunc("GET /repos/octocat/hello-world/rules/branches/release-1", func(w http.ResponseWriter, _ *http.Request) {
+		_, err := fmt.Fprint(w, `[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"SchemaBot (staging)"}]}}]`)
+		require.NoError(t, err)
+	})
+
 	h := newE2EHandler(t, svc, client)
 
 	openedReq := buildPRWebhookRequest(t, prWebhookPayloadOpts{
@@ -771,7 +870,7 @@ func TestE2EAutoPlanDiscardsAPlanWhoseBaseMovedDuringDiscovery(t *testing.T) {
 
 	select {
 	case body := <-result.comments:
-		t.Fatalf("expected no plan comment for a base the PR no longer has, got: %s", body)
+		require.FailNow(t, fmt.Sprintf("expected no plan comment for a base the PR no longer has, got: %s", body))
 	case <-time.After(3 * time.Second):
 	}
 
@@ -793,7 +892,7 @@ func TestE2EAutoPlanDiscardsAPlanWhoseBaseMovedDuringDiscovery(t *testing.T) {
 		assert.Contains(t, body, "CREATE TABLE")
 		assert.Contains(t, body, dbName)
 	case <-time.After(webhookIntegrationPollDeadline):
-		t.Fatal("timed out waiting for the plan comment on the retargeted PR")
+		require.FailNow(t, "timed out waiting for the plan comment on the retargeted PR")
 	}
 }
 
@@ -839,7 +938,7 @@ func TestE2EAutoPlanDiscardsAPlanWhoseHeadMovedDuringDiscovery(t *testing.T) {
 
 	select {
 	case body := <-result.comments:
-		t.Fatalf("expected no plan comment for a head the PR no longer has, got: %s", body)
+		require.FailNow(t, fmt.Sprintf("expected no plan comment for a head the PR no longer has, got: %s", body))
 	case <-time.After(3 * time.Second):
 	}
 
@@ -860,16 +959,14 @@ func TestE2EAutoPlanDiscardsAPlanWhoseHeadMovedDuringDiscovery(t *testing.T) {
 		assert.Contains(t, body, "CREATE TABLE")
 		assert.Contains(t, body, dbName)
 	case <-time.After(webhookIntegrationPollDeadline):
-		t.Fatal("timed out waiting for the plan comment on the pushed head")
+		require.FailNow(t, "timed out waiting for the plan comment on the pushed head")
 	}
 }
 
-// SchemaBot loses access to the PR between the snapshot discovery starts from
-// and the re-read that would confirm the PR still has that head and base. The
-// question a plan is published on cannot be answered, so no plan is published
-// and the aggregate fails closed naming what could not be confirmed — the
-// request path has no durable row to retry, so a failure only in the logs would
-// leave the PR showing nothing at all.
+// SchemaBot loses PR access after discovery. Without a fresh head and target,
+// it publishes neither a plan nor a Check Run. The required result stays absent,
+// and the returned verification error remains retryable rather than becoming
+// evidence that this target is excluded.
 func TestE2EAutoPlanFailsClosedWhenThePRCannotBeReVerifiedBeforePublishing(t *testing.T) {
 	dbName := "webhook_autoplan_reverify_fails"
 	svc := setupE2EService(t, dbName)
@@ -891,34 +988,13 @@ func TestE2EAutoPlanFailsClosedWhenThePRCannotBeReVerifiedBeforePublishing(t *te
 
 	h := newE2EHandler(t, svc, client)
 
-	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
-		action:  "opened",
-		headSHA: "abc123",
-		headRef: "feature-branch",
-	}, nil)
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
+	ctx := ghclient.WithPRInfoCache(t.Context())
+	message, err := h.runAutoPlanForPR(ctx, ghclient.NewInstallationClient(client, testLogger()), "octocat/hello-world", 1, "abc123", 12345, "pull_request", "opened", "", "")
+	require.ErrorContains(t, err, "re-verify")
+	assert.Equal(t, "plan publish verification failed", message)
+	assert.Empty(t, result.checkRuns, "no result is published without fresh PR evidence")
+	assert.Empty(t, result.comments, "an unverified plan is never shown")
 
-	require.Equal(t, http.StatusOK, rr.Code)
-	assert.Contains(t, rr.Body.String(), "auto-plan started")
-
-	select {
-	case cr := <-result.checkRuns:
-		assert.Equal(t, checkStatusCompleted, cr.Status)
-		assert.Equal(t, checkConclusionFailure, cr.Conclusion,
-			"a PR that cannot be re-verified must fail the check closed")
-		require.NotNil(t, cr.Output)
-		assert.Equal(t, planPublishVerificationFailedBlock.message, cr.Output.Summary,
-			"the check must name the verification that could not be answered")
-	case <-time.After(webhookIntegrationPollDeadline):
-		t.Fatal("timed out waiting for the publish-verification failure check run")
-	}
-
-	select {
-	case body := <-result.comments:
-		t.Fatalf("expected no plan comment for a PR that could not be re-verified, got: %s", body)
-	case <-time.After(3 * time.Second):
-	}
 }
 
 func TestE2EAutoPlanWithLintViolations(t *testing.T) {
@@ -944,7 +1020,7 @@ func TestE2EAutoPlanWithLintViolations(t *testing.T) {
 	installClient := ghclient.NewInstallationClient(client, logger)
 	factory := &fakeClientFactory{client: installClient}
 
-	h := NewHandler(svc, factory, nil, logger)
+	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 
 	// Send a pull_request "opened" webhook to trigger auto-plan
 	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
@@ -967,7 +1043,7 @@ func TestE2EAutoPlanWithLintViolations(t *testing.T) {
 		assert.Contains(t, body, "Lint Warnings", "plan comment should include lint violations section")
 		assert.Contains(t, body, "bad_table", "lint warning should reference the table name")
 	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for auto-plan comment with lint violations")
+		require.FailNow(t, "timed out waiting for auto-plan comment with lint violations")
 	}
 
 	// Verify check run was created
@@ -976,28 +1052,35 @@ func TestE2EAutoPlanWithLintViolations(t *testing.T) {
 		assert.Contains(t, cr.Name, "SchemaBot")
 		assert.Equal(t, "completed", cr.Status)
 	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for check run")
+		require.FailNow(t, "timed out waiting for check run")
 	}
 }
 
-// TestE2EAutoPlanNoChangesSkipsComment exercises the up-to-date-PR UX through
-// the full webhook path: a synchronize delivery whose auto-plan resolves to no
-// changes posts no plan comment (the check run alone reports the green state),
-// and the outcome supersedes the slot's plan comments from prior heads — their
-// pending DDL and apply prompt no longer match the branch, so they collapse
-// even though no new comment replaces them.
-func TestE2EAutoPlanNoChangesSkipsComment(t *testing.T) {
-	dbName := "webhook_autoplan_nochange"
-	svc := setupE2EService(t, dbName)
+// autoPlanCommentFixture is a PR whose schema files create one table. When
+// upToDate is set the table already exists on the live database, so every
+// auto-plan on the PR resolves to no changes; otherwise it plans the CREATE
+// TABLE. deleted receives the ID of each plan comment the handler deletes from
+// the timeline.
+type autoPlanCommentFixture struct {
+	svc      *api.Service
+	mux      *http.ServeMux
+	result   *planFlowResult
+	h        *Handler
+	deleted  chan string
+	upToDate bool
+}
 
-	// Pre-create the table so there are no changes
-	ctx := t.Context()
-	appDSN := strings.Replace(e2eTargetDSN, "/target_test", "/"+dbName, 1) + "&multiStatements=true"
-	db, err := sql.Open("block-mysql", appDSN)
-	require.NoError(t, err)
-	_, err = db.ExecContext(ctx, "CREATE TABLE `users` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `name` varchar(255) NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci")
-	require.NoError(t, err)
-	_ = db.Close()
+func setupNoChangesAutoPlan(t *testing.T, dbName string) *autoPlanCommentFixture {
+	t.Helper()
+	return setupAutoPlanCommentFixture(t, dbName, true)
+}
+
+func setupAutoPlanCommentFixture(t *testing.T, dbName string, upToDate bool) *autoPlanCommentFixture {
+	t.Helper()
+	svc := setupE2EService(t, dbName)
+	if upToDate {
+		preCreateUsersTable(t, dbName)
+	}
 
 	mux := http.NewServeMux()
 	server := httptest.NewServer(mux)
@@ -1008,77 +1091,234 @@ func TestE2EAutoPlanNoChangesSkipsComment(t *testing.T) {
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
-		"users.sql": "CREATE TABLE `users` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `name` varchar(255) NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;",
+		"users.sql": usersTableDDL + ";",
 	}
-
 	result := setupFakeGitHubForPlan(t, mux, schemaFiles, schemabotConfig, dbName)
 
-	// A plan comment from a prior head is still expanded on the PR; the
-	// no-changes outcome must collapse it.
-	insertPlanCommentRow(t, svc.Storage(), "octocat/hello-world", 1, dbName, "staging", "priorsha", 9001, "IC_stale_prior")
-
-	minimized := make(chan string, 4)
-	mux.HandleFunc("POST /graphql", func(w http.ResponseWriter, r *http.Request) {
-		var gql struct {
-			Variables map[string]string `json:"variables"`
-		}
-		assert.NoError(t, json.NewDecoder(r.Body).Decode(&gql))
-		minimized <- gql.Variables["id"]
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"data": map[string]any{
-				"minimizeComment": map[string]any{
-					"minimizedComment": map[string]any{"isMinimized": true},
-				},
-			},
-		})
+	deleted := make(chan string, 4)
+	mux.HandleFunc("DELETE /repos/octocat/hello-world/issues/comments/{id}", func(w http.ResponseWriter, r *http.Request) {
+		deleted <- r.PathValue("id")
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("POST /graphql", func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("an unactioned plan comment must be deleted, not minimized")
+		w.WriteHeader(http.StatusInternalServerError)
 	})
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
+	h := NewHandler(svc, &fakeClientFactory{client: installClient}, nil, logger, WithInsecureSkipSignatureVerification())
 
-	h := NewHandler(svc, factory, nil, logger)
+	return &autoPlanCommentFixture{svc: svc, mux: mux, result: result, h: h, deleted: deleted, upToDate: upToDate}
+}
 
+// usersTableDDL is the table the fixture's schema files declare.
+const usersTableDDL = "CREATE TABLE `users` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `name` varchar(255) NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci"
+
+// preCreateUsersTable creates the fixture's table on the live database so the
+// PR's schema files already match it.
+func preCreateUsersTable(t *testing.T, dbName string) {
+	t.Helper()
+	appDSN := strings.Replace(e2eTargetDSN, "/target_test", "/"+dbName, 1) + "&multiStatements=true"
+	db, err := sql.Open("block-mysql", appDSN)
+	require.NoError(t, err)
+	defer utils.CloseAndLog(db)
+	_, err = db.ExecContext(t.Context(), usersTableDDL)
+	require.NoError(t, err)
+}
+
+// synchronize delivers a synchronize webhook moving the PR from beforeSHA to
+// headSHA and waits for the auto-plan's check run: passing when the PR is up
+// to date, action required when it still has changes.
+func (f *autoPlanCommentFixture) synchronize(t *testing.T, beforeSHA, headSHA string) {
+	t.Helper()
 	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
-		action:  "synchronize",
-		headSHA: "abc123",
-		headRef: "feature-branch",
+		action:    "synchronize",
+		beforeSHA: beforeSHA,
+		headSHA:   headSHA,
+		headRef:   "feature-branch",
 	}, nil)
-
 	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-
+	f.h.ServeHTTP(rr, req)
 	require.Equal(t, http.StatusOK, rr.Code)
 	assert.Contains(t, rr.Body.String(), "auto-plan started")
 
-	// Check run should still be created (for PR status)
 	select {
-	case cr := <-result.checkRuns:
+	case cr := <-f.result.checkRuns:
 		assert.Equal(t, "completed", cr.Status)
-		assert.Equal(t, "success", cr.Conclusion)
-	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for check run")
+		if f.upToDate {
+			assert.Equal(t, "success", cr.Conclusion)
+		} else {
+			assert.Equal(t, "action_required", cr.Conclusion)
+		}
+	case <-time.After(webhookIntegrationPollDeadline):
+		require.FailNow(t, "timed out waiting for check run")
 	}
+}
 
-	// The prior head's plan comment collapses even though no new comment is
-	// posted: the no-changes outcome supersedes it.
+// requireNoCommentActivity fails if the handler posts or deletes a comment
+// within a short settling window.
+func (f *autoPlanCommentFixture) requireNoCommentActivity(t *testing.T) {
+	t.Helper()
 	select {
-	case node := <-minimized:
-		assert.Equal(t, "IC_stale_prior", node)
-	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for the prior head's plan comment to be minimized")
-	}
-	require.Eventually(t, func() bool {
-		return len(unretiredHeads(t, svc.Storage(), "octocat/hello-world", 1, dbName, "mysql")) == 0
-	}, 10*time.Second, 100*time.Millisecond, "the minimized plan comment must be recorded in storage")
-
-	// No comment should be posted — give it a moment to confirm nothing arrives
-	select {
-	case body := <-result.comments:
-		t.Fatalf("expected no comment for auto-plan with no changes, but got: %s", body)
+	case body := <-f.result.comments:
+		require.FailNow(t, fmt.Sprintf("expected no comment for auto-plan with no changes, but got: %s", body))
+	case id := <-f.deleted:
+		require.FailNow(t, fmt.Sprintf("expected no plan comment to be deleted, but comment %s was", id))
 	case <-time.After(3 * time.Second):
-		// expected: no comment posted
 	}
+}
+
+// A user ran `schemabot plan` and got an answer, then a push that touches the
+// schema files lands and its auto-plan resolves to no changes. The PR already
+// showed a plan, so it must keep showing a current one: the auto-plan posts its
+// no-changes plan comment, which supersedes the prior head's comment through
+// the normal tracked-post path. No apply acted on the prior head, so its
+// comment is deleted rather than minimized — but only after its replacement is
+// on the PR.
+func TestE2EAutoPlanNoChangesSupersedesPriorHeadPlan(t *testing.T) {
+	dbName := "webhook_autoplan_nochange"
+	f := setupNoChangesAutoPlan(t, dbName)
+	registerCompareFiles(t, f.mux, "priorsha", "abc123", []*gh.CommitFile{{
+		Filename: new("schema/" + dbName + "/users.sql"),
+		Status:   new("modified"),
+	}})
+	insertPlanCommentRow(t, f.svc.Storage(), "octocat/hello-world", 1, dbName, "staging", "priorsha", 9001, "IC_stale_prior")
+
+	f.synchronize(t, "priorsha", "abc123")
+
+	select {
+	case body := <-f.result.comments:
+		firstLine, _, _ := strings.Cut(body, "\n")
+		assert.Equal(t, "## Schema Change Plan — Staging", firstLine)
+		assert.Contains(t, body, "No schema changes detected")
+		assert.Contains(t, body, dbName)
+	case <-time.After(webhookIntegrationPollDeadline):
+		require.FailNow(t, "timed out waiting for the no-changes plan comment")
+	}
+	select {
+	case id := <-f.deleted:
+		assert.Equal(t, "9001", id)
+	case <-time.After(webhookIntegrationPollDeadline):
+		require.FailNow(t, "timed out waiting for the prior head's plan comment to be deleted")
+	}
+	requireOnlyVisiblePlanComment(t, f, dbName, "abc123", true)
+}
+
+// requireOnlyVisiblePlanComment waits until the slot's only visible plan
+// comment is the one posted at headSHA, recorded with the given outcome.
+func requireOnlyVisiblePlanComment(t *testing.T, f *autoPlanCommentFixture, dbName, headSHA string, upToDate bool) {
+	t.Helper()
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		comments, err := f.svc.Storage().PlanComments().ListUnretiredForSlot(
+			t.Context(), "octocat/hello-world", 1, dbName, "mysql")
+		if !assert.NoError(collect, err) || !assert.Len(collect, comments, 1) {
+			return
+		}
+		assert.Equal(collect, headSHA, comments[0].HeadSHA)
+		assert.Equal(collect, upToDate, comments[0].UpToDate)
+	}, webhookIntegrationPollDeadline, 100*time.Millisecond)
+}
+
+// A PR whose auto-plan resolves to no changes and that has never shown a plan
+// comment stays quiet: the passing check run alone reports the green state.
+func TestE2EAutoPlanNoChangesWithoutPriorPlanSkipsComment(t *testing.T) {
+	dbName := "webhook_autoplan_nochange_quiet"
+	f := setupNoChangesAutoPlan(t, dbName)
+
+	f.synchronize(t, "", "abc123")
+
+	f.requireNoCommentActivity(t)
+	assert.Empty(t, unretiredHeads(t, f.svc.Storage(), "octocat/hello-world", 1, dbName, "mysql"))
+}
+
+// schemaNeutralSync lays out a push from oldsha to newsha that touches no
+// schema input, as a merge of the default branch does.
+func schemaNeutralSync(t *testing.T, f *autoPlanCommentFixture) {
+	t.Helper()
+	f.result.HeadSHAs = []string{"newsha"}
+	registerFreshBaseComparison(t, f.mux, "newsha")
+	registerCompareFiles(t, f.mux, "oldsha", "newsha", []*gh.CommitFile{{
+		Filename: new("app/service.go"),
+		Status:   new("modified"),
+	}})
+}
+
+// A user ran `schemabot plan` and got a no-changes answer, then pushed a
+// schema-neutral commit (a merge of the default branch) whose auto-plan also
+// resolves to no changes. The visible plan comment covers the current schema
+// inputs and still matches the plan, so it stays on the PR as the answer
+// instead of being deleted, and no new comment is posted for the push.
+func TestE2EAutoPlanNoChangesSchemaNeutralSyncKeepsVisiblePlan(t *testing.T) {
+	dbName := "webhook_autoplan_nochange_neutral"
+	f := setupNoChangesAutoPlan(t, dbName)
+	schemaNeutralSync(t, f)
+	insertPlanCommentRowWithOutcome(t, f.svc.Storage(), "octocat/hello-world", 1, dbName, "staging", "oldsha", 9001, "IC_command_reply", true)
+
+	f.synchronize(t, "oldsha", "newsha")
+
+	f.requireNoCommentActivity(t)
+	assert.Equal(t, []string{"oldsha"}, unretiredHeads(t, f.svc.Storage(), "octocat/hello-world", 1, dbName, "mysql"),
+		"the visible plan comment stays on the PR")
+}
+
+// The visible plan comment shows DDL, and the change is applied outside the PR
+// before a schema-neutral push. The schema inputs did not change, but the plan
+// did: the auto-plan resolves to no changes, so the comment still offering the
+// DDL and its apply prompt no longer matches. The auto-plan posts its
+// no-changes comment, which supersedes the outdated one.
+func TestE2EAutoPlanNoChangesSchemaNeutralSyncReplacesOutdatedPlan(t *testing.T) {
+	dbName := "webhook_autoplan_nochange_neutral_outdated"
+	f := setupNoChangesAutoPlan(t, dbName)
+	schemaNeutralSync(t, f)
+	insertPlanCommentRowWithOutcome(t, f.svc.Storage(), "octocat/hello-world", 1, dbName, "staging", "oldsha", 9001, "IC_shows_ddl", false)
+
+	f.synchronize(t, "oldsha", "newsha")
+
+	select {
+	case body := <-f.result.comments:
+		assert.Contains(t, body, "No schema changes detected")
+		assert.NotContains(t, body, "CREATE TABLE")
+	case <-time.After(webhookIntegrationPollDeadline):
+		require.FailNow(t, "timed out waiting for the no-changes plan comment")
+	}
+	select {
+	case id := <-f.deleted:
+		assert.Equal(t, "9001", id)
+	case <-time.After(webhookIntegrationPollDeadline):
+		require.FailNow(t, "timed out waiting for the outdated plan comment to be deleted")
+	}
+	requireOnlyVisiblePlanComment(t, f, dbName, "newsha", true)
+}
+
+// The visible plan comment says the schema is up to date, and the live table
+// is dropped outside the PR before a schema-neutral push. The auto-plan now
+// plans the CREATE TABLE, so the comment saying there is nothing to do no
+// longer matches. The auto-plan posts the plan with the DDL, which supersedes
+// the outdated comment.
+func TestE2EAutoPlanSchemaNeutralSyncReplacesOutdatedUpToDatePlan(t *testing.T) {
+	dbName := "webhook_autoplan_neutral_outdated_up_to_date"
+	f := setupAutoPlanCommentFixture(t, dbName, false)
+	schemaNeutralSync(t, f)
+	insertPlanCommentRowWithOutcome(t, f.svc.Storage(), "octocat/hello-world", 1, dbName, "staging", "oldsha", 9001, "IC_shows_no_changes", true)
+
+	f.synchronize(t, "oldsha", "newsha")
+
+	select {
+	case body := <-f.result.comments:
+		assert.Contains(t, body, "CREATE TABLE")
+		assert.Contains(t, body, "users")
+		assert.NotContains(t, body, "No schema changes detected")
+	case <-time.After(webhookIntegrationPollDeadline):
+		require.FailNow(t, "timed out waiting for the replacement plan comment")
+	}
+	select {
+	case id := <-f.deleted:
+		assert.Equal(t, "9001", id)
+	case <-time.After(webhookIntegrationPollDeadline):
+		require.FailNow(t, "timed out waiting for the outdated plan comment to be deleted")
+	}
+	requireOnlyVisiblePlanComment(t, f, dbName, "newsha", false)
 }
 
 func TestE2EAutoPlanNoSchemaFiles(t *testing.T) {
@@ -1100,8 +1340,9 @@ func TestE2EAutoPlanNoSchemaFiles(t *testing.T) {
 				SHA: new("abc123"),
 			},
 			Base: &gh.PullRequestBranch{
-				Ref: new("main"),
-				SHA: new("def456"),
+				Ref:  new("main"),
+				SHA:  new("def456"),
+				Repo: &gh.Repository{DefaultBranch: new("main")},
 			},
 			User: &gh.User{Login: new("testuser")},
 		})
@@ -1113,8 +1354,8 @@ func TestE2EAutoPlanNoSchemaFiles(t *testing.T) {
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1/files", func(w http.ResponseWriter, r *http.Request) {
 		filesFetchedOnce.Do(func() { close(filesFetched) })
 		files := []*gh.CommitFile{
-			{Filename: new("README.md"), Status: new("modified")},
-			{Filename: new("main.go"), Status: new("modified")},
+			{Filename: new("README.md"), Status: new("modified"), Additions: new(6), Deletions: new(2)},
+			{Filename: new("main.go"), Status: new("modified"), Additions: new(14), Deletions: new(3)},
 		}
 		_ = json.NewEncoder(w).Encode(files)
 	})
@@ -1133,7 +1374,7 @@ func TestE2EAutoPlanNoSchemaFiles(t *testing.T) {
 	installClient := ghclient.NewInstallationClient(client, logger)
 	factory := &fakeClientFactory{client: installClient}
 
-	h := NewHandler(svc, factory, nil, logger)
+	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 
 	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
 		action:  "opened",
@@ -1149,7 +1390,7 @@ func TestE2EAutoPlanNoSchemaFiles(t *testing.T) {
 	select {
 	case <-filesFetched:
 	case <-time.After(webhookIntegrationCheckRunDeadline):
-		t.Fatal("timed out waiting for no-schema auto-plan discovery")
+		require.FailNow(t, "timed out waiting for no-schema auto-plan discovery")
 	}
 	select {
 	case cr := <-checkRuns:
@@ -1158,7 +1399,7 @@ func TestE2EAutoPlanNoSchemaFiles(t *testing.T) {
 		assert.Equal(t, checkConclusionSuccess, cr.Conclusion)
 		assert.Equal(t, "abc123", cr.HeadSHA)
 	case <-time.After(webhookIntegrationCheckRunDeadline):
-		t.Fatal("timed out waiting for no-schema passing aggregate check run")
+		require.FailNow(t, "timed out waiting for no-schema passing aggregate check run")
 	}
 	var check *storage.Check
 	var checkErr error
@@ -1173,7 +1414,7 @@ func TestE2EAutoPlanNoSchemaFiles(t *testing.T) {
 	assert.Equal(t, checkConclusionSuccess, check.Conclusion)
 	select {
 	case body := <-comments:
-		t.Fatalf("expected no plan comment for no-schema auto-plan, got: %s", body)
+		require.FailNow(t, fmt.Sprintf("expected no plan comment for no-schema auto-plan, got: %s", body))
 	case <-time.After(250 * time.Millisecond):
 	}
 }
@@ -1193,7 +1434,7 @@ func TestE2EAutoPlanBootstrapDoesNotBlockWebhookAck(t *testing.T) {
 		forInstallationErr:     errors.New("github unavailable"),
 	}
 
-	h := NewHandler(svc, factory, nil, logger)
+	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
 		action:  "opened",
 		headSHA: "abc123",
@@ -1245,8 +1486,9 @@ func TestE2EGitHubUnavailableDuringConfigDiscoveryPublishesFailingAggregates(t *
 				SHA: new("abc123"),
 			},
 			Base: &gh.PullRequestBranch{
-				Ref: new("main"),
-				SHA: new("def456"),
+				Ref:  new("main"),
+				SHA:  new("def456"),
+				Repo: &gh.Repository{DefaultBranch: new("main")},
 			},
 			User: &gh.User{Login: new("testuser")},
 		})
@@ -1290,7 +1532,7 @@ func TestE2EGitHubUnavailableDuringConfigDiscoveryPublishesFailingAggregates(t *
 			assert.Equal(t, checkConclusionFailure, cr.Conclusion)
 			assert.Equal(t, "abc123", cr.HeadSHA)
 		case <-time.After(webhookIntegrationCheckRunDeadline):
-			t.Fatalf("timed out waiting for failing aggregate check run %d/2, seen: %v", i+1, seen)
+			require.FailNow(t, fmt.Sprintf("timed out waiting for failing aggregate check run %d/2, seen: %v", i+1, seen))
 		}
 	}
 	assert.True(t, seen["SchemaBot (staging)"])
@@ -1352,8 +1594,9 @@ func TestE2EPRFileCapPublishesFailingAggregatesNamingTheCap(t *testing.T) {
 						SHA: new("abc123"),
 					},
 					Base: &gh.PullRequestBranch{
-						Ref: new("main"),
-						SHA: new("def456"),
+						Ref:  new("main"),
+						SHA:  new("def456"),
+						Repo: &gh.Repository{DefaultBranch: new("main")},
 					},
 					User: &gh.User{Login: new("testuser")},
 				})
@@ -1397,7 +1640,7 @@ func TestE2EPRFileCapPublishesFailingAggregatesNamingTheCap(t *testing.T) {
 					assert.Contains(t, cr.Output.Summary, "smaller PR",
 						"the check must tell the author how to get a plan")
 				case <-time.After(webhookIntegrationCheckRunDeadline):
-					t.Fatalf("timed out waiting for failing aggregate check run %d/2, seen: %v", i+1, seen)
+					require.FailNow(t, fmt.Sprintf("timed out waiting for failing aggregate check run %d/2, seen: %v", i+1, seen))
 				}
 			}
 			assert.True(t, seen["SchemaBot (staging)"])
@@ -1494,14 +1737,14 @@ func TestE2EGitHubUnavailableDuringAutoPlanDoesNotPublishCheckRun(t *testing.T) 
 	select {
 	case <-prFetchAttempted:
 	case <-time.After(webhookIntegrationCheckRunDeadline):
-		t.Fatal("timed out waiting for auto-plan to verify PR head")
+		require.FailNow(t, "timed out waiting for auto-plan to verify PR head")
 	}
 
 	// Publishing a check run without a verified head SHA could mark the wrong
 	// commit, so no GitHub or stored aggregate check should be created.
 	select {
 	case cr := <-checkRuns:
-		t.Fatalf("GitHub outage should not publish a check run, got: %+v", cr)
+		require.FailNow(t, fmt.Sprintf("GitHub outage should not publish a check run, got: %+v", cr))
 	case <-time.After(250 * time.Millisecond):
 	}
 
@@ -1564,7 +1807,7 @@ func TestE2EAutoPlanFailureCommentAttributesAutomaticTrigger(t *testing.T) {
 		assert.NotContains(t, body, "**Environment**: ``")
 		assert.NotContains(t, body, "Requested by @")
 	case <-time.After(webhookIntegrationPollDeadline):
-		t.Fatal("timed out waiting for the auto-plan failure comment")
+		require.FailNow(t, "timed out waiting for the auto-plan failure comment")
 	}
 }
 
@@ -1673,7 +1916,7 @@ func TestE2EMultiAppAutoPlan(t *testing.T) {
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
 			Head: &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new("abc123")},
-			Base: &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456")},
+			Base: &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
 			User: &gh.User{Login: new("testuser")},
 		})
 	})
@@ -1777,7 +2020,7 @@ func TestE2EMultiAppAutoPlan(t *testing.T) {
 		assert.Contains(t, body, "transactions", "should include payments namespace table")
 		assert.Contains(t, body, "audit_log", "should include payments_audit namespace table")
 	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for plan comment")
+		require.FailNow(t, "timed out waiting for plan comment")
 	}
 
 	// Only the aggregate check run should be created.
@@ -1798,73 +2041,131 @@ checksDone:
 	assert.True(t, hasAggregate, "expected aggregate check run")
 }
 
-// TestE2EAutoPlanFailsWhenConfiguredEnvironmentsAreNotAllowed verifies that
-// SchemaBot fails closed when schema files changed, but the server-configured
-// database environments do not overlap this service's allowed environments.
-// This is a configuration mismatch, not "no work".
-func TestE2EAutoPlanFailsWhenConfiguredEnvironmentsAreNotAllowed(t *testing.T) {
+// A documentation PR preserves the registered production requirement without
+// publishing an unregistered optional environment.
+func TestE2EAutoPlanUsesRepositoryEnvironmentCoverage(t *testing.T) {
 	dbName := "webhook_no_owned_envs"
-	svc := setupE2EServiceWithAllowedEnvs(t, []string{"sandbox"})
+	svc := setupE2EServiceWithAllowedEnvs(t, []string{"sandbox", "production"})
 	configureE2EServiceEnvironments(t, svc, dbName, "staging", "production")
-
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
-
-	// The database is configured for staging and production, but this test service
-	// processes only sandbox. SchemaBot cannot safely plan this schema change
-	// because none of the configured environments are allowed.
-	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
-	schemaFiles := map[string]string{
-		"users.sql": "CREATE TABLE `users` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `name` varchar(255) NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;",
-	}
-
-	result := setupFakeGitHubForPlan(t, mux, schemaFiles, schemabotConfig, dbName)
+	client, mux := setupGitHubServer(t)
+	result := setupFakeGitHubForPlanWithPRFiles(t, mux, map[string]string{
+		"users.sql": "CREATE TABLE users (id BIGINT PRIMARY KEY)",
+	}, fmt.Sprintf("database: %s\ntype: mysql\n", dbName), dbName, []*gh.CommitFile{{Filename: new("README.md"), Status: new("modified"), Additions: new(3), Deletions: new(2)}})
 	h := newE2EHandler(t, svc, client)
-
-	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
-		action:  "opened",
-		headSHA: "abc123",
-		headRef: "feature-branch",
-	}, nil)
-
+	drainWebhookWorkOnCleanup(t, h)
+	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{action: "opened", headSHA: "abc123", headRef: "feature-branch"}, nil)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
-
 	require.Equal(t, http.StatusOK, rr.Code)
-	assert.Contains(t, rr.Body.String(), "auto-plan started")
-
-	// The webhook still accepts the PR event asynchronously, but auto-plan posts
-	// a failing aggregate because this service cannot process any environment
-	// configured for the database.
-	select {
-	case cr := <-result.checkRuns:
-		assert.Equal(t, "SchemaBot (sandbox)", cr.Name)
-		assert.Equal(t, "abc123", cr.HeadSHA)
-		assert.Equal(t, checkStatusCompleted, cr.Status)
-		assert.Equal(t, checkConclusionFailure, cr.Conclusion)
-		require.NotNil(t, cr.Output)
-		assert.Equal(t, noAllowedConfiguredEnvironmentsBlock.message, cr.Output.Summary)
-	case <-time.After(webhookIntegrationCheckRunDeadline):
-		t.Fatal("timed out waiting for failing aggregate for allowed environment")
-	}
-
+	cr := collectAggregateConclusion(t, result.checkRuns, "SchemaBot (production)", checkConclusionSuccess)
+	assert.Equal(t, "abc123", cr.HeadSHA)
+	assert.Equal(t, checkStatusCompleted, cr.Status)
+	require.NotNil(t, cr.Output)
+	assert.Equal(t, "No schema files changed", cr.Output.Title)
 	require.Eventually(t, func() bool {
-		aggregate, err := svc.Storage().Checks().Get(t.Context(), "octocat/hello-world", 1, "sandbox", aggregateSentinel, aggregateSentinel)
-		return err == nil && aggregate != nil &&
-			aggregate.Conclusion == checkConclusionFailure &&
-			aggregate.BlockingReason == noAllowedConfiguredEnvironmentsBlock.blockingReason &&
-			aggregate.ErrorMessage == noAllowedConfiguredEnvironmentsBlock.message
-	}, 5*time.Second, 100*time.Millisecond, "failing aggregate should be stored for allowed environment")
+		aggregate, err := svc.Storage().Checks().Get(t.Context(), "octocat/hello-world", 1, "production", aggregateSentinel, aggregateSentinel)
+		return err == nil && aggregate != nil && aggregate.Conclusion == checkConclusionSuccess && aggregate.BlockingReason == ""
+	}, webhookIntegrationCheckRunDeadline, 10*time.Millisecond)
+}
 
-	// There should be no plan comment because no environment reached planning.
-	select {
-	case body := <-result.comments:
-		t.Fatalf("expected no plan comment when no configured environments are allowed, got: %s", body)
-	case <-time.After(500 * time.Millisecond):
+// Schema PRs publish only applicable environment names, on new commits and
+// guarded backfill as well as their first plan.
+func TestE2EAutoPlanPublishesApplicableEnvironmentChecks(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		served      []string
+		databaseEnv string
+	}{
+		{name: "production only", served: []string{"sandbox", "production"}, databaseEnv: "production"},
+		{name: "staging only", served: []string{"staging", "sandbox", "production"}, databaseEnv: "staging"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dbName := "webhook_served_scope"
+			svc := setupE2EServiceMultiEnv(t, dbName)
+			svc.Config().AllowedEnvironments = tc.served
+			dbConfig := svc.Config().Databases[dbName]
+			for environment := range dbConfig.Environments {
+				if environment != tc.databaseEnv {
+					delete(dbConfig.Environments, environment)
+				}
+			}
+			svc.Config().Databases[dbName] = dbConfig
+			client, mux := setupGitHubServer(t)
+			result := setupFakeGitHubForPlan(t, mux, map[string]string{
+				"orders.sql": "CREATE TABLE `orders` (\n  `id` bigint unsigned NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;",
+			}, fmt.Sprintf("database: %s\ntype: mysql\n", dbName), dbName)
+			h := newE2EHandler(t, svc, client)
+			drainWebhookWorkOnCleanup(t, h)
+			for _, action := range []string{"opened", "synchronize"} {
+				headSHA := "abc123"
+				if action == "synchronize" {
+					ctx, cancel := context.WithTimeout(t.Context(), webhookIntegrationCheckRunDeadline)
+					h.DrainInProcessWebhookWork(ctx)
+					require.NoError(t, ctx.Err())
+					cancel()
+					headSHA = "newsha222"
+					result.HeadSHAs = []string{headSHA}
+				}
+				req := buildPRWebhookRequest(t, prWebhookPayloadOpts{action: action, headSHA: headSHA, headRef: "feature-branch"}, nil)
+				rr := httptest.NewRecorder()
+				h.ServeHTTP(rr, req)
+				require.Equal(t, http.StatusOK, rr.Code)
+				collectAggregateConclusion(t, result.checkRuns, aggregateCheckNameForEnv("SchemaBot", tc.databaseEnv), checkConclusionActionRequired)
+				require.Eventually(t, func() bool {
+					for _, env := range tc.served {
+						check, err := svc.Storage().Checks().Get(t.Context(), "octocat/hello-world", 1, env, aggregateSentinel, aggregateSentinel)
+						if env != tc.databaseEnv {
+							if err != nil || check != nil {
+								return false
+							}
+							continue
+						}
+						if err != nil || check == nil || check.HeadSHA != headSHA {
+							return false
+						}
+						want := checkConclusionSuccess
+						if env == tc.databaseEnv {
+							want = checkConclusionActionRequired
+						}
+						if check.Conclusion != want {
+							return false
+						}
+					}
+					return true
+				}, webhookIntegrationCheckRunDeadline, 10*time.Millisecond)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), webhookIntegrationCheckRunDeadline)
+			defer cancel()
+			h.DrainInProcessWebhookWork(ctx)
+			require.NoError(t, ctx.Err())
+			// Backfill restores the applicable name without inventing coverage.
+			missing, err := svc.Storage().Checks().Get(ctx, "octocat/hello-world", 1, tc.databaseEnv, aggregateSentinel, aggregateSentinel)
+			require.NoError(t, err)
+			require.NotNil(t, missing)
+			require.NoError(t, svc.Storage().Checks().Delete(ctx, missing.ID))
+			// Without a plan request the schema PR is deferred, and nothing is
+			// written: its check stays missing, so the merge stays blocked.
+			deferred, err := h.BackfillPRCheckRuns(ctx, "octocat/hello-world", 1, 12345, api.CheckRunBackfillOptions{})
+			require.NoError(t, err)
+			assert.Equal(t, api.CheckRunBackfillResult{
+				Outcome:      "deferred: PR changes managed schema",
+				Deferred:     true,
+				Databases:    []string{dbName},
+				ChangedFiles: 1,
+			}, deferred)
+			h.DrainInProcessWebhookWork(ctx)
+			require.NoError(t, ctx.Err())
+			stillMissing, err := svc.Storage().Checks().Get(ctx, "octocat/hello-world", 1, tc.databaseEnv, aggregateSentinel, aggregateSentinel)
+			require.NoError(t, err)
+			assert.Nil(t, stillMissing)
+			backfilled, err := h.BackfillPRCheckRuns(ctx, "octocat/hello-world", 1, 12345, api.CheckRunBackfillOptions{Plan: true})
+			require.NoError(t, err)
+			assert.Equal(t, api.CheckRunBackfillResult{Outcome: "auto-plan started"}, backfilled)
+			require.Eventually(t, func() bool {
+				check, err := svc.Storage().Checks().Get(ctx, "octocat/hello-world", 1, tc.databaseEnv, aggregateSentinel, aggregateSentinel)
+				return err == nil && check != nil && check.HeadSHA == "newsha222" && check.Conclusion == checkConclusionActionRequired
+			}, webhookIntegrationCheckRunDeadline, 10*time.Millisecond)
+		})
 	}
 }
 
@@ -1913,7 +2214,7 @@ func TestE2EAutoPlanManagedDirMissingConfigBlocks(t *testing.T) {
 	select {
 	case aggregateCheck = <-result.checkRuns:
 	case <-time.After(webhookIntegrationCheckRunDeadline):
-		t.Fatal("timed out waiting for managed-dir-missing-config aggregate check run")
+		require.FailNow(t, "timed out waiting for managed-dir-missing-config aggregate check run")
 	}
 	assert.Equal(t, aggregateCheckName, aggregateCheck.Name)
 	assert.Equal(t, "completed", aggregateCheck.Status)
@@ -1998,7 +2299,7 @@ func TestE2EAutoPlanSchemaDirMoveNotBlocked(t *testing.T) {
 		assert.Contains(t, cr.Name, "SchemaBot")
 		assert.Equal(t, "action_required", cr.Conclusion)
 	case <-time.After(webhookIntegrationCheckRunDeadline):
-		t.Fatal("timed out waiting for check run")
+		require.FailNow(t, "timed out waiting for check run")
 	}
 
 	check, err := svc.Storage().Checks().Get(t.Context(), "octocat/hello-world", 1, aggregateSentinel, aggregateSentinel, aggregateSentinel)
@@ -2053,12 +2354,73 @@ func TestE2EAutoPlanFailsClosedWhenTheBaseBranchCannotBeRead(t *testing.T) {
 		assert.Equal(t, configDiscoveryFailedBlock.message, cr.Output.Summary,
 			"the check must report a discovery failure, not a plan result")
 	case <-time.After(webhookIntegrationPollDeadline):
-		t.Fatal("timed out waiting for the discovery-failure check run")
+		require.FailNow(t, "timed out waiting for the discovery-failure check run")
 	}
 
 	select {
 	case body := <-result.comments:
-		t.Fatalf("expected no plan comment when the base branch could not be read, got: %s", body)
+		require.FailNow(t, fmt.Sprintf("expected no plan comment when the base branch could not be read, got: %s", body))
 	case <-time.After(3 * time.Second):
+	}
+}
+
+// A pull request touches two databases, but only one of its files is a change
+// the pull request proposes — the other is one its branch carries unchanged
+// from the default branch. Auto-plan narrows to what the pull request proposes
+// and plans that one database, while the command an operator would paste is
+// resolved over the pull request's raw changed-file list, across every
+// deployment, and reaches both. So the comment names the database it planned:
+// bare, the command it offers would resolve somewhere the comment never
+// mentioned, or come back rejected as ambiguous.
+func TestE2EAutoPlanScopesItsCommandWhenABareOneReachesMore(t *testing.T) {
+	dbName := "webhook_autoplan_scope"
+	peerDB := "webhook_autoplan_scope_peer"
+	svc := setupE2EService(t, dbName)
+
+	mux := http.NewServeMux()
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+
+	client := gh.NewClient(nil)
+	client.BaseURL, _ = url.Parse(server.URL + "/")
+
+	// Two schema directories, each managed by its own config, so the raw
+	// changed-file list resolves two databases.
+	configs := map[string]string{
+		"schema/" + dbName + "/schemabot.yaml": fmt.Sprintf("database: %s\ntype: mysql\n", dbName),
+		"schema/" + peerDB + "/schemabot.yaml": fmt.Sprintf("database: %s\ntype: mysql\n", peerDB),
+	}
+	schemaFiles := map[string]string{
+		dbName + "/users.sql":    "CREATE TABLE `users` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `name` varchar(255) NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;",
+		peerDB + "/invoices.sql": "CREATE TABLE `invoices` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;",
+	}
+
+	result := setupFakeGitHubForPlanWithConfigs(t, mux, schemaFiles, configs, dbName, nil)
+	// The peer database's file is one the default branch already holds, so
+	// auto-plan drops it and plans this database alone. A pasted command still
+	// sees it.
+	result.baseHolds("schema/" + peerDB + "/invoices.sql")
+
+	h := newE2EHandler(t, svc, client)
+
+	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
+		action:  "opened",
+		headSHA: "abc123",
+		headRef: "feature-branch",
+	}, nil)
+
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	require.Equal(t, http.StatusOK, rr.Code)
+
+	select {
+	case body := <-result.comments:
+		require.Contains(t, body, "Schema Change Plan")
+		require.Contains(t, body, "`users`", "the comment plans this database alone")
+		require.NotContains(t, body, "`invoices`", "the inherited file is not this PR's change")
+		assert.Contains(t, body, "schemabot apply -e staging -d "+dbName,
+			"a bare command would reach the peer database too, so the comment names its own")
+	case <-time.After(webhookIntegrationPollDeadline):
+		require.FailNow(t, "timed out waiting for auto-plan comment")
 	}
 }

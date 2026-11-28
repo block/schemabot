@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	ps "github.com/planetscale/planetscale-go/planetscale"
 
@@ -48,9 +49,11 @@ func (e *Engine) cancelDeployRequest(ctx context.Context, operation engine.Contr
 		// goal state and reads as success; a deploy request that closed by
 		// completing means the schema change landed before the cancel arrived,
 		// so the caller must reconcile to the completed outcome rather than
-		// retry a rejection that can never succeed; every other state stays a
-		// plain error naming the live state, since reporting a successful
-		// cancel there would misrepresent what happened on the target.
+		// retry a rejection that can never succeed; a deploy request that has
+		// not been deployed is closed instead, since cancel only reaches a
+		// queued or running deploy; every other state stays a plain error
+		// naming the live state, since reporting a successful cancel there
+		// would misrepresent what happened on the target.
 		dr, getErr := client.GetDeployRequest(ctx, &ps.GetDeployRequestRequest{
 			Organization: credOrg(req.Credentials),
 			Database:     req.Database,
@@ -88,6 +91,18 @@ func (e *Engine) cancelDeployRequest(ctx context.Context, operation engine.Contr
 			}, nil
 		case cancelRejectionAlreadyCompleted:
 			return nil, engine.NewAlreadyCompletedError("cancel deploy request #%d rejected: the deploy request completed before the cancel arrived (deployment state %q): %w", meta.DeployRequestID, dr.DeploymentState, err)
+		case cancelRejectionUndeployed:
+			return e.closeUndeployedDeployRequest(ctx, client, req, meta.DeployRequestID, dr, err)
+		case cancelRejectionAlreadyFailed:
+			// The provider's rejection text stays in the log: the refusal's
+			// reason reaches operator surfaces, so it carries only what
+			// SchemaBot knows to be true.
+			e.logger.Warn("cancel rejected: the deploy request failed before the cancel arrived; it stays failed",
+				"database", req.Database,
+				"deploy_request", meta.DeployRequestID,
+				"deployment_state", dr.DeploymentState,
+				"error", err)
+			return nil, engine.NewSettledOutcomeError("cancel rejected: deploy request #%d on database %s failed before the cancel arrived; the failure stands, plan and apply again to retry", meta.DeployRequestID, req.Database)
 		default:
 			return nil, fmt.Errorf("cancel deploy request #%d rejected in deployment state %q: %w", meta.DeployRequestID, dr.DeploymentState, err)
 		}
@@ -100,20 +115,124 @@ func (e *Engine) cancelDeployRequest(ctx context.Context, operation engine.Contr
 	}, nil
 }
 
+// deployRequestClosed is the deploy request state PlanetScale reports once a
+// deploy request is closed, whether by closing it or by its deploy finishing.
+const deployRequestClosed = "closed"
+
+// deployRequestOpen is the deploy request state PlanetScale reports while a
+// deploy request is neither closed nor finished deploying.
+const deployRequestOpen = "open"
+
+// closeUndeployedDeployRequest retires a deploy request whose cancel was
+// rejected because it has not been deployed. PlanetScale's cancel only reaches
+// a deploy that is queued or running; a deploy request that is still pending
+// or ready — a deferred deploy waiting for its start — is retired by closing
+// it, which leaves nothing on the target to run. A deploy request a prior
+// attempt already closed reads as the goal state, so a retried cancel or stop
+// settles instead of closing twice.
+func (e *Engine) closeUndeployedDeployRequest(ctx context.Context, client psclient.PSClient, req *engine.ControlRequest, number uint64, dr *ps.DeployRequest, cancelErr error) (*engine.ControlResult, error) {
+	if dr.DeployedAt != nil {
+		// A deploy request that reports a deploy while its deployment state
+		// still reads undeployed is a backend surprise; closing it could race a
+		// deploy that has begun, so the rejection surfaces naming the state.
+		return nil, fmt.Errorf("cancel deploy request #%d rejected in deployment state %q after it reported a deploy: %w", number, dr.DeploymentState, cancelErr)
+	}
+	if dr.State == deployRequestClosed {
+		e.logger.Info("deploy request was already closed before it was deployed; the cancel settles",
+			"database", req.Database,
+			"deploy_request", number,
+			"deployment_state", dr.DeploymentState)
+		return &engine.ControlResult{
+			Accepted:    true,
+			Message:     fmt.Sprintf("Deploy request #%d already closed before it was deployed", number),
+			ResumeState: req.ResumeState,
+		}, nil
+	}
+	e.logger.Info("cancel rejected because the deploy request has not been deployed; closing it instead",
+		"database", req.Database,
+		"deploy_request", number,
+		"deployment_state", dr.DeploymentState)
+	closed, closeErr := client.CloseDeployRequest(ctx, &ps.CloseDeployRequestRequest{
+		Organization: credOrg(req.Credentials),
+		Database:     req.Database,
+		Number:       number,
+	})
+	if closeErr != nil {
+		return nil, fmt.Errorf("close undeployed deploy request #%d in deployment state %q after its cancel was rejected (%w): %w", number, dr.DeploymentState, cancelErr, closeErr)
+	}
+	// The state classified above is one round trip old. A deferred deploy
+	// request stays startable from the PlanetScale UI in that window, so the
+	// close response — not the backend's acceptance of the close alone — is
+	// what proves nothing deployed. A response that reports a deploy means
+	// the cancel has not taken effect; the plain error is retryable so the
+	// next attempt's cancel reaches the now-queued deploy.
+	if closed == nil {
+		return nil, fmt.Errorf("close undeployed deploy request #%d after its rejected cancel (%w): close returned no deploy request", number, cancelErr)
+	}
+	if deployRequestReportsDeploy(closed) {
+		return nil, fmt.Errorf("close of deploy request #%d after its rejected cancel (%w) reported a deploy (deployment state %q, deployed at %s); the cancel has not taken effect",
+			number, cancelErr, closed.DeploymentState, formatDeployedAt(closed.DeployedAt))
+	}
+	return &engine.ControlResult{
+		Accepted:    true,
+		Message:     fmt.Sprintf("Deploy request #%d closed before it was deployed", number),
+		ResumeState: req.ResumeState,
+	}, nil
+}
+
+// deployRequestReportsDeploy reports whether a deploy request carries any
+// evidence that its deploy began: a deploy timestamp, or a deployment state
+// past the undeployed ones. Either field alone is enough; the two are not
+// guaranteed to move together.
+func deployRequestReportsDeploy(dr *ps.DeployRequest) bool {
+	if dr.DeployedAt != nil {
+		return true
+	}
+	class, classified := classifyCancelRejection(dr.DeploymentState)
+	return !classified || class != cancelRejectionUndeployed
+}
+
+// deployRequestClosedUndeployed recognises a deploy request that was closed
+// before its deploy began — the outcome of a cancel on a deferred deploy
+// waiting for its start. Progress reports it as cancelled and resume
+// reattaches without deploying. A closed request whose deployment state or
+// deploy timestamp reports a deploy was closed by deploying, not by cancel,
+// and is not matched here.
+func deployRequestClosedUndeployed(dr *ps.DeployRequest) bool {
+	return dr.State == deployRequestClosed && !deployRequestReportsDeploy(dr)
+}
+
+func formatDeployedAt(t *time.Time) string {
+	if t == nil {
+		return "never"
+	}
+	return t.UTC().Format(time.RFC3339)
+}
+
 // cancelRejectionClass names how a rejected cancel must be reported, given the
 // deployment state the deploy request was observed in after the rejection.
 type cancelRejectionClass int
 
 const (
 	// cancelRejectionAlreadyCancelled: the deploy request is already cancelled
-	// or cancelling — the cancel's goal state — so the rejection reads as
-	// success.
+	// — the cancel's goal state — so the rejection reads as success.
 	cancelRejectionAlreadyCancelled cancelRejectionClass = iota
 	// cancelRejectionAlreadyCompleted: the deploy request closed by completing
 	// before the cancel arrived. The rejection is typed AlreadyCompletedError
 	// so the caller reconciles stored state to the completed outcome instead
 	// of retrying a rejection that can never succeed.
 	cancelRejectionAlreadyCompleted
+	// cancelRejectionUndeployed: the deploy request has not been deployed, so
+	// there is no queued or running deploy for a cancel to reach. The deploy
+	// request is closed instead, which is how PlanetScale retires one that
+	// never deployed.
+	cancelRejectionUndeployed
+	// cancelRejectionAlreadyFailed: the deploy request closed by failing
+	// before the cancel arrived. The rejection is typed SettledOutcomeError so
+	// the caller resolves the cancel request and records the failure the
+	// deploy request reports, rather than relabelling it cancelled or
+	// retrying a rejection that can never succeed.
+	cancelRejectionAlreadyFailed
 	// cancelRejectionStateError: the rejection stays a plain error naming the
 	// deploy request's live state — reporting a successful cancel or a
 	// completed change there would misrepresent what happened on the target.
@@ -129,8 +248,15 @@ const (
 // instead of retried forever.
 func classifyCancelRejection(deploymentState string) (class cancelRejectionClass, classified bool) {
 	switch deploymentState {
-	case deployState.InProgressCancel, deployState.CompleteCancel, deployState.Cancelled:
+	case deployState.CompleteCancel, deployState.Cancelled:
 		return cancelRejectionAlreadyCancelled, true
+	case deployState.InProgressCancel:
+		// An earlier cancel was accepted but PlanetScale has not confirmed it,
+		// and an unconfirmed cancel can still end in a failed deploy. Reading
+		// the rejection as cancelled would settle the apply on an outcome the
+		// deploy request has not reached, so it stays a plain error until the
+		// deploy request settles on cancelled or failed.
+		return cancelRejectionStateError, true
 	case deployState.Complete, deployState.NoChanges:
 		return cancelRejectionAlreadyCompleted, true
 	case deployState.CompletePendingRevert:
@@ -139,8 +265,11 @@ func classifyCancelRejection(deploymentState string) (class cancelRejectionClass
 		// the window closes the deploy request settles to complete and a
 		// still-pending cancel reconciles then.
 		return cancelRejectionStateError, true
-	case deployState.Pending, deployState.Ready, deployState.Submitting, deployState.Queued,
-		deployState.InProgress, deployState.PendingCutover, deployState.InProgressCutover,
+	case deployState.Pending, deployState.Ready:
+		// Pending and ready precede the deploy: cancel has nothing to reach,
+		// and closing the deploy request is what retires it.
+		return cancelRejectionUndeployed, true
+	case deployState.Submitting, deployState.Queued, deployState.InProgress, deployState.PendingCutover, deployState.InProgressCutover,
 		deployState.InProgressVSchema:
 		// A cancel rejected while the deploy request is still live is a
 		// backend surprise — surface it as an error naming the state rather
@@ -152,9 +281,9 @@ func classifyCancelRejection(deploymentState string) (class cancelRejectionClass
 		// a rejected cancel there must not read as cancelled or completed.
 		return cancelRejectionStateError, true
 	case deployState.CompleteError, deployState.Error, deployState.Failed:
-		// The deploy request closed by failing. The plain error keeps the
-		// failed outcome visible instead of reporting a successful cancel.
-		return cancelRejectionStateError, true
+		// The deploy request closed by failing: the failure is the outcome,
+		// and a cancel must not replace it.
+		return cancelRejectionAlreadyFailed, true
 	default:
 		return cancelRejectionStateError, false
 	}
@@ -189,8 +318,12 @@ func (e *Engine) Start(ctx context.Context, req *engine.ControlRequest) (*engine
 	// apply, resume, recovered deploy request) records the already-gated decision
 	// — an unsafe or cutover-deferred change is stored with IsInstant=false, so
 	// starting from stored state cannot widen the decision.
-	dr, deployErr := e.deployDeployRequest(ctx, client, credOrg(req.Credentials), req.Database, meta.DeployRequestID, meta.IsInstant)
+	dr, deployErr := e.deployDeployRequest(ctx, client, credOrg(req.Credentials), req.Database, meta.DeployRequestID, meta.IsInstant, nil)
 	if deployErr != nil {
+		var permanent *engine.PermanentError
+		if errors.As(deployErr, &permanent) {
+			return nil, e.closeRefusedDeployRequest(ctx, client, credOrg(req.Credentials), req.Database, meta, deployErr)
+		}
 		return nil, deployErr
 	}
 	return &engine.ControlResult{
@@ -198,6 +331,109 @@ func (e *Engine) Start(ctx context.Context, req *engine.ControlRequest) (*engine
 		Message:     fmt.Sprintf("Deploy initiated for deploy request #%d", dr.Number),
 		ResumeState: req.ResumeState,
 	}, nil
+}
+
+// closeRefusedDeployRequest closes the deploy request whose deploy PlanetScale
+// refused permanently, so it cannot be deployed from PlanetScale once the
+// refusal fails the apply. A permanent refusal means the deploy never started,
+// and the close itself re-reads the deploy request and closes it only if it
+// still reads as never deployed.
+//
+// Only a deploy request this engine created is closed. One adopted from the
+// branch was opened by someone else, so it is left open for them. The control
+// request carries no apply options, so Start cannot tell an operator-supplied
+// branch from one SchemaBot created, and leaving it open is the side that
+// never closes someone else's deploy request.
+//
+// It returns refusal unchanged when the deploy request is closed. Otherwise the
+// returned error is still permanent and keeps refusal on its chain, and its
+// message adds what the operator should do about the deploy request: close it
+// when it was left open, or check its deploy when PlanetScale reports one may
+// have begun. A close failure's own text stays in the log and off the message.
+func (e *Engine) closeRefusedDeployRequest(ctx context.Context, client psclient.PSClient, org, database string, meta *psMetadata, refusal error) error {
+	attrs := []any{
+		"organization", org,
+		"planetscale_database", database,
+		"deploy_request", meta.DeployRequestID,
+		"deploy_request_url", meta.DeployRequestURL,
+		"branch", meta.BranchName,
+		"refusal", refusal,
+	}
+	refused := &refusedDeployRequestNotClosedError{
+		refusal:  refusal,
+		number:   meta.DeployRequestID,
+		url:      meta.DeployRequestURL,
+		database: database,
+	}
+	if meta.DeployRequestAdopted {
+		e.logger.Warn("PlanetScale refused the deploy permanently; leaving the deploy request open, since SchemaBot adopted it from the branch rather than creating it; close it in PlanetScale if it should not deploy",
+			attrs...)
+		refused.reason = refusedDeployRequestAdopted
+		return &engine.PermanentError{Err: refused}
+	}
+	e.logger.Info("PlanetScale refused the deploy permanently; closing the deploy request SchemaBot created so it cannot be deployed after the apply fails",
+		attrs...)
+	closeErr := e.closeUndeployedDeployRequestOfFailedApply(ctx, e.logger, client, org, database, meta.DeployRequestID, attrs)
+	if closeErr == nil {
+		return refusal
+	}
+	refused.closeFailure = closeErr
+	refused.reason = refusedDeployRequestCloseFailed
+	var mayHaveBegun *deployMayHaveBegunError
+	if errors.As(closeErr, &mayHaveBegun) {
+		refused.reason = refusedDeployRequestMayHaveDeployed
+	}
+	return &engine.PermanentError{Err: refused}
+}
+
+// refusedDeployRequestReason is why a refused deploy request was not closed.
+type refusedDeployRequestReason int
+
+const (
+	// refusedDeployRequestCloseFailed: the close failed, so it is still open.
+	refusedDeployRequestCloseFailed refusedDeployRequestReason = iota
+	// refusedDeployRequestMayHaveDeployed: PlanetScale reports its deploy may
+	// have begun, so it was not closed.
+	refusedDeployRequestMayHaveDeployed
+	// refusedDeployRequestAdopted: SchemaBot adopted it from the branch, so it
+	// was left open for whoever opened it.
+	refusedDeployRequestAdopted
+)
+
+// refusedDeployRequestNotClosedError is a permanent deploy refusal whose
+// deploy request SchemaBot did not close. Its message is the refusal's,
+// followed by what the operator should do about that deploy request; a close
+// failure stays on the chain for errors.Is and the logs, but out of the text
+// an operator reads.
+type refusedDeployRequestNotClosedError struct {
+	refusal      error
+	reason       refusedDeployRequestReason
+	number       uint64
+	url          string
+	database     string
+	closeFailure error
+}
+
+func (e *refusedDeployRequestNotClosedError) Error() string {
+	name := fmt.Sprintf("deploy request #%d on database %s", e.number, e.database)
+	if e.url != "" {
+		name = fmt.Sprintf("%s (%s)", name, e.url)
+	}
+	switch e.reason {
+	case refusedDeployRequestMayHaveDeployed:
+		return fmt.Sprintf("%s. PlanetScale reports %s may have started deploying; check in PlanetScale whether the change landed before applying again", e.refusal.Error(), name)
+	case refusedDeployRequestAdopted:
+		return fmt.Sprintf("%s. SchemaBot did not open %s, so it left it open; close it in PlanetScale if it should not deploy", e.refusal.Error(), name)
+	default:
+		return fmt.Sprintf("%s. SchemaBot could not close %s, so it is still open; close it in PlanetScale so it cannot be deployed", e.refusal.Error(), name)
+	}
+}
+
+func (e *refusedDeployRequestNotClosedError) Unwrap() []error {
+	if e.closeFailure == nil {
+		return []error{e.refusal}
+	}
+	return []error{e.refusal, e.closeFailure}
 }
 
 // Cutover triggers the final schema swap via ApplyDeployRequest.

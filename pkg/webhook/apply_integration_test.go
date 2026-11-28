@@ -24,11 +24,16 @@ import (
 
 	"github.com/block/spirit/pkg/utils"
 
+	"github.com/block/schemabot/pkg/api"
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 )
 
+// An apply command starts an automatic apply. The apply comment says who
+// requested it and when they posted the command, and that time stays the
+// comment's own: planning and lock acquisition happen after it, so the
+// request time never reads later than the lock time.
 func TestE2EApplyWithChanges(t *testing.T) {
 	dbName := "webhook_apply_changes"
 	svc := setupE2EService(t, dbName)
@@ -51,11 +56,13 @@ func TestE2EApplyWithChanges(t *testing.T) {
 	installClient := ghclient.NewInstallationClient(client, logger)
 	factory := &fakeClientFactory{client: installClient}
 
-	h := NewHandler(svc, factory, nil, logger)
+	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 
+	postedAt := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
 	req := buildWebhookRequest(t, webhookPayloadOpts{
-		comment: "schemabot apply -e staging",
-		isPR:    true,
+		comment:   "schemabot apply -e staging",
+		isPR:      true,
+		createdAt: postedAt,
 	}, nil)
 
 	rr := httptest.NewRecorder()
@@ -68,12 +75,13 @@ func TestE2EApplyWithChanges(t *testing.T) {
 	select {
 	case body := <-result.comments:
 		assert.Contains(t, body, "## Schema Change Apply")
+		assert.Contains(t, body, "*Requested by @testuser at "+postedAt.Format("2006-01-02 15:04:05 UTC"))
 		assert.Contains(t, body, "CREATE TABLE")
 		assert.Contains(t, body, dbName)
 		assert.Contains(t, body, "Lock acquired by")
 		assert.Contains(t, body, "Applying automatically")
 	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for apply plan comment")
+		require.FailNow(t, "timed out waiting for apply plan comment")
 	}
 
 	// Clean up the lock so it doesn't leak to other tests sharing the same PR
@@ -88,7 +96,7 @@ func TestE2EApplyWithChanges(t *testing.T) {
 		assert.Equal(t, "completed", cr.Status)
 		assert.Equal(t, "action_required", cr.Conclusion)
 	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for check run")
+		require.FailNow(t, "timed out waiting for check run")
 	}
 }
 
@@ -121,7 +129,7 @@ func TestE2EApplyRejectedOnClosedPR(t *testing.T) {
 	installClient := ghclient.NewInstallationClient(client, logger)
 	factory := &fakeClientFactory{client: installClient}
 
-	h := NewHandler(svc, factory, nil, logger)
+	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot apply -e staging",
@@ -138,7 +146,7 @@ func TestE2EApplyRejectedOnClosedPR(t *testing.T) {
 		assert.Contains(t, body, "open PRs")
 		assert.NotContains(t, body, "Applying automatically")
 	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for closed-PR rejection comment")
+		require.FailNow(t, "timed out waiting for closed-PR rejection comment")
 	}
 
 	// The rejected apply must not have acquired the database lock.
@@ -175,7 +183,7 @@ func TestE2EApplyConfirmRejectedOnClosedPR(t *testing.T) {
 	installClient := ghclient.NewInstallationClient(client, logger)
 	factory := &fakeClientFactory{client: installClient}
 
-	h := NewHandler(svc, factory, nil, logger)
+	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot apply-confirm -e staging",
@@ -191,7 +199,7 @@ func TestE2EApplyConfirmRejectedOnClosedPR(t *testing.T) {
 		assert.Contains(t, body, "PR Is Closed")
 		assert.Contains(t, body, "open PRs")
 	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for closed-PR rejection comment")
+		require.FailNow(t, "timed out waiting for closed-PR rejection comment")
 	}
 
 	lock, err := svc.Storage().Locks().Get(t.Context(), dbName, "mysql")
@@ -229,7 +237,7 @@ func TestE2EApplyRejectedOnMergedPR(t *testing.T) {
 	installClient := ghclient.NewInstallationClient(client, logger)
 	factory := &fakeClientFactory{client: installClient}
 
-	h := NewHandler(svc, factory, nil, logger)
+	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot apply -e staging",
@@ -247,7 +255,7 @@ func TestE2EApplyRejectedOnMergedPR(t *testing.T) {
 		assert.NotContains(t, body, "Reopen this PR")
 		assert.NotContains(t, body, "can never merge")
 	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for merged-PR rejection comment")
+		require.FailNow(t, "timed out waiting for merged-PR rejection comment")
 	}
 
 	lock, err := svc.Storage().Locks().Get(t.Context(), dbName, "mysql")
@@ -281,7 +289,7 @@ func TestE2EApplyNoChanges(t *testing.T) {
 	installClient := ghclient.NewInstallationClient(client, logger)
 	factory := &fakeClientFactory{client: installClient}
 
-	h := NewHandler(svc, factory, nil, logger)
+	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot apply -e staging",
@@ -299,7 +307,7 @@ func TestE2EApplyNoChanges(t *testing.T) {
 		assert.Contains(t, body, "No schema changes detected")
 		assert.NotContains(t, body, "Lock acquired")
 	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for comment")
+		require.FailNow(t, "timed out waiting for comment")
 	}
 
 	// Verify no lock was acquired
@@ -308,16 +316,16 @@ func TestE2EApplyNoChanges(t *testing.T) {
 	assert.Nil(t, lock, "expected no lock when there are no changes")
 }
 
-// TestE2EApplyNoOpPreservesApplyOwnedInProgressCheck proves the safety property
-// documented on storeApplyPlanCheckRecord: when the apply command's no-changes
-// branch records its passing check, an in_progress row owned by a live apply
-// must survive untouched — the started apply remains authoritative for the
-// row's terminal outcome.
+// TestE2EApplyNoOpPreservesApplyOwnedInProgressCheck proves that when the apply
+// command's no-changes branch records its passing check through
+// storePlanCheckRecord, an in_progress row owned by a live apply must survive
+// untouched — the started apply remains authoritative for the row's terminal
+// outcome.
 //
 // The state is reachable: the active-apply gate only inspects applies while
 // this PR holds the lock, so a concurrent apply can claim the row between the
 // gate and the no-changes write. The test also pins the call-site choice —
-// swapping storeApplyPlanCheckRecord for the manual plan path would run
+// swapping storePlanCheckRecord for the manual plan path would run
 // RecoverApplyOwnedCheckWithNoOpPlan, which releases same-head apply-owned
 // rows on exactly this write (completed/success/no-changes), and the ApplyID
 // assertion below would fail.
@@ -394,7 +402,7 @@ func TestE2EApplyNoOpPreservesApplyOwnedInProgressCheck(t *testing.T) {
 		assert.Contains(t, body, "No schema changes detected")
 		assert.NotContains(t, body, "Apply Blocked")
 	case <-time.After(webhookIntegrationPollDeadline):
-		t.Fatal("timed out waiting for no-op plan comment")
+		require.FailNow(t, "timed out waiting for no-op plan comment")
 	}
 
 	// The apply-owned in_progress row survived the no-changes check write
@@ -414,61 +422,121 @@ func TestE2EApplyNoOpPreservesApplyOwnedInProgressCheck(t *testing.T) {
 	assert.Empty(t, check.Conclusion)
 }
 
+// An apply blocked by another PR's lock tells the requester how that lock is
+// released. While the holding PR's apply is still running neither closing it
+// nor an unlock can release the lock, so the comment says to wait for it
+// first rather than sending the requester to an action that will be refused.
 func TestE2EApplyLockConflictDifferentPR(t *testing.T) {
-	dbName := "webhook_apply_conflict"
-	svc := setupE2EService(t, dbName)
-
-	// Pre-acquire a lock from a different PR
-	err := svc.Storage().Locks().Acquire(t.Context(), &storage.Lock{
-		DatabaseName: dbName,
-		DatabaseType: "mysql",
-		Repository:   "other-org/other-repo",
-		PullRequest:  42,
-		Owner:        "other-org/other-repo#42",
-	})
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		_ = svc.Storage().Locks().ForceRelease(context.WithoutCancel(t.Context()), dbName, "mysql")
-	})
-
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
-
-	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
-	schemaFiles := map[string]string{
-		"users.sql": "CREATE TABLE `users` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `name` varchar(255) NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;",
+	cases := []struct {
+		name         string
+		dbName       string
+		holderApply  string
+		applyPR      int
+		wantRelease  string
+		notInComment string
+	}{
+		{
+			name:         "holder apply finished",
+			dbName:       "webhook_apply_conflict",
+			holderApply:  state.Apply.Completed,
+			wantRelease:  "\nThe lock is released when that PR is merged or closed, or when `schemabot unlock` is commented on it.\n",
+			notInComment: "still running",
+		},
+		{
+			name:        "holder apply running",
+			dbName:      "webhook_apply_conflict_running",
+			holderApply: state.Apply.Running,
+			wantRelease: "\nThat PR's apply `apply-webhook_apply_conflict_running` is still running. Once it finishes, the lock is released " +
+				"when that PR is merged or closed, or when `schemabot unlock` is commented on it.\n",
+		},
+		{
+			// A running apply left by a different PR is named without being
+			// attributed to the lock holder, whose own apply finished.
+			name:        "another PR's apply running",
+			dbName:      "webhook_apply_conflict_orphan",
+			holderApply: state.Apply.Running,
+			applyPR:     7,
+			wantRelease: "\nApply `apply-webhook_apply_conflict_orphan` is still running on this database. Once it finishes, the lock is released " +
+				"when that PR is merged or closed, or when `schemabot unlock` is commented on it.\n",
+			notInComment: "That PR's apply",
+		},
 	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dbName := tc.dbName
+			svc := setupE2EService(t, dbName)
 
-	result := setupFakeGitHubForPlan(t, mux, schemaFiles, schemabotConfig, dbName)
+			// Pre-acquire a lock from a different PR, with that PR's apply
+			// recorded on the database.
+			err := svc.Storage().Locks().Acquire(t.Context(), &storage.Lock{
+				DatabaseName: dbName,
+				DatabaseType: "mysql",
+				Repository:   "other-org/other-repo",
+				PullRequest:  42,
+				Owner:        "other-org/other-repo#42",
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				_ = svc.Storage().Locks().ForceRelease(context.WithoutCancel(t.Context()), dbName, "mysql")
+			})
+			applyPR := 42
+			if tc.applyPR != 0 {
+				applyPR = tc.applyPR
+			}
+			_, err = svc.Storage().Applies().Create(t.Context(), &storage.Apply{
+				ApplyIdentifier: "apply-" + dbName,
+				Database:        dbName,
+				DatabaseType:    "mysql",
+				Repository:      "other-org/other-repo",
+				PullRequest:     applyPR,
+				Environment:     "staging",
+				Engine:          storage.EngineSpirit,
+				State:           tc.holderApply,
+			})
+			require.NoError(t, err)
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
+			mux := http.NewServeMux()
+			server := httptest.NewServer(mux)
+			t.Cleanup(server.Close)
 
-	h := NewHandler(svc, factory, nil, logger)
+			client := gh.NewClient(nil)
+			client.BaseURL, _ = url.Parse(server.URL + "/")
 
-	req := buildWebhookRequest(t, webhookPayloadOpts{
-		comment: "schemabot apply -e staging",
-		isPR:    true,
-	}, nil)
+			schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
+			schemaFiles := map[string]string{
+				"users.sql": "CREATE TABLE `users` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `name` varchar(255) NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;",
+			}
 
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
+			result := setupFakeGitHubForPlan(t, mux, schemaFiles, schemabotConfig, dbName)
 
-	require.Equal(t, http.StatusOK, rr.Code)
+			logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+			installClient := ghclient.NewInstallationClient(client, logger)
+			factory := &fakeClientFactory{client: installClient}
 
-	// Should post "blocked by other PR" comment
-	select {
-	case body := <-result.comments:
-		assert.Contains(t, body, "Apply Blocked")
-		assert.Contains(t, body, "other-org/other-repo#42")
-		assert.Contains(t, body, "https://github.com/other-org/other-repo/pull/42")
-	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for blocked comment")
+			h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+
+			req := buildWebhookRequest(t, webhookPayloadOpts{
+				comment: "schemabot apply -e staging",
+				isPR:    true,
+			}, nil)
+
+			rr := httptest.NewRecorder()
+			h.ServeHTTP(rr, req)
+
+			require.Equal(t, http.StatusOK, rr.Code)
+
+			select {
+			case body := <-result.comments:
+				assert.Contains(t, body, "Apply Blocked")
+				assert.Contains(t, body, "https://github.com/other-org/other-repo/pull/42")
+				assert.Contains(t, body, tc.wantRelease)
+				if tc.notInComment != "" {
+					assert.NotContains(t, body, tc.notInComment)
+				}
+			case <-time.After(webhookIntegrationPollDeadline):
+				require.FailNow(t, "timed out waiting for blocked comment")
+			}
+		})
 	}
 }
 
@@ -494,7 +562,7 @@ func TestE2EApplyConfirmNoLock(t *testing.T) {
 	installClient := ghclient.NewInstallationClient(client, logger)
 	factory := &fakeClientFactory{client: installClient}
 
-	h := NewHandler(svc, factory, nil, logger)
+	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 
 	// apply-confirm without a prior apply (no lock)
 	req := buildWebhookRequest(t, webhookPayloadOpts{
@@ -513,8 +581,36 @@ func TestE2EApplyConfirmNoLock(t *testing.T) {
 		assert.Contains(t, body, "No Lock Found")
 		assert.Contains(t, body, "schemabot apply -e staging")
 	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for no-lock comment")
+		require.FailNow(t, "timed out waiting for no-lock comment")
 	}
+}
+
+// acquireSettledLock seeds a lock that was acquired well before any command a
+// test is about to send. The lock timestamps have second precision, and unlock
+// never releases a lock acquired or touched in the same second the command was
+// received, so a lock acquired in the same instant as the command would read
+// as newer than it. A lock an operator unlocks was acquired long before the
+// comment; backdating the row reproduces that ordering.
+func acquireSettledLock(t *testing.T, svc *api.Service, lock *storage.Lock) {
+	t.Helper()
+	ctx := t.Context()
+	require.NoError(t, svc.Storage().Locks().Acquire(ctx, lock))
+
+	schemabotDB, err := sql.Open("block-mysql", e2eSchemabotDSN)
+	require.NoError(t, err)
+	defer utils.CloseAndLog(schemabotDB)
+	require.NoError(t, schemabotDB.PingContext(ctx))
+
+	// Acquire canonicalized the key in place, so it matches the stored row.
+	result, err := schemabotDB.ExecContext(ctx, `
+		UPDATE locks
+		SET created_at = created_at - INTERVAL 1 HOUR, updated_at = updated_at - INTERVAL 1 HOUR
+		WHERE database_name = ? AND database_type = ?
+	`, lock.DatabaseName, lock.DatabaseType)
+	require.NoError(t, err)
+	affected, err := result.RowsAffected()
+	require.NoError(t, err)
+	require.EqualValues(t, 1, affected, "expected to backdate exactly the seeded lock row")
 }
 
 func TestE2EUnlock(t *testing.T) {
@@ -522,14 +618,13 @@ func TestE2EUnlock(t *testing.T) {
 	svc := setupE2EService(t, dbName)
 
 	// Acquire a lock from this PR
-	err := svc.Storage().Locks().Acquire(t.Context(), &storage.Lock{
+	acquireSettledLock(t, svc, &storage.Lock{
 		DatabaseName: dbName,
 		DatabaseType: "mysql",
 		Repository:   "octocat/hello-world",
 		PullRequest:  1,
 		Owner:        "octocat/hello-world#1",
 	})
-	require.NoError(t, err)
 
 	mux := http.NewServeMux()
 	server := httptest.NewServer(mux)
@@ -564,7 +659,7 @@ func TestE2EUnlock(t *testing.T) {
 	installClient := ghclient.NewInstallationClient(client, logger)
 	factory := &fakeClientFactory{client: installClient}
 
-	h := NewHandler(svc, factory, nil, logger)
+	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot unlock",
@@ -584,7 +679,7 @@ func TestE2EUnlock(t *testing.T) {
 		assert.Contains(t, body, dbName)
 		assert.Contains(t, body, "@testuser")
 	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for unlock comment")
+		require.FailNow(t, "timed out waiting for unlock comment")
 	}
 
 	// Verify lock was released
@@ -599,12 +694,11 @@ func TestE2EUnlockForceInfersDatabaseForCLILock(t *testing.T) {
 
 	// Seed the production symptom: a local CLI session owns the database lock, so
 	// the normal PR-scoped unlock lookup cannot find it by repository/PR.
-	err := svc.Storage().Locks().Acquire(t.Context(), &storage.Lock{
+	acquireSettledLock(t, svc, &storage.Lock{
 		DatabaseName: dbName,
 		DatabaseType: "mysql",
 		Owner:        "cli:testuser@example.local",
 	})
-	require.NoError(t, err)
 
 	mux := http.NewServeMux()
 	server := httptest.NewServer(mux)
@@ -620,8 +714,9 @@ func TestE2EUnlockForceInfersDatabaseForCLILock(t *testing.T) {
 				SHA: new("abc123"),
 			},
 			Base: &gh.PullRequestBranch{
-				Ref: new("main"),
-				SHA: new("def456"),
+				Ref:  new("main"),
+				SHA:  new("def456"),
+				Repo: &gh.Repository{DefaultBranch: new("main")},
 			},
 			User: &gh.User{Login: new("testuser")},
 		})
@@ -659,7 +754,7 @@ func TestE2EUnlockForceInfersDatabaseForCLILock(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	installClient := ghclient.NewInstallationClient(client, logger)
 	factory := &fakeClientFactory{client: installClient}
-	h := NewHandler(svc, factory, nil, logger)
+	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot unlock --force",
@@ -677,7 +772,7 @@ func TestE2EUnlockForceInfersDatabaseForCLILock(t *testing.T) {
 		assert.Contains(t, body, "Lock Released")
 		assert.Contains(t, body, dbName)
 	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for unlock comment")
+		require.FailNow(t, "timed out waiting for unlock comment")
 	}
 
 	lock, err := svc.Storage().Locks().Get(t.Context(), dbName, "mysql")
@@ -695,14 +790,13 @@ func TestE2EUnlockDoesNotPassAggregateWithPendingChanges(t *testing.T) {
 
 	// Seed the state after `schemabot apply` has planned work and acquired the
 	// PR-owned lock, but before those changes have been applied.
-	err := svc.Storage().Locks().Acquire(ctx, &storage.Lock{
+	acquireSettledLock(t, svc, &storage.Lock{
 		DatabaseName: dbName,
 		DatabaseType: "mysql",
 		Repository:   "octocat/hello-world",
 		PullRequest:  1,
 		Owner:        "octocat/hello-world#1",
 	})
-	require.NoError(t, err)
 
 	// Both the per-database stored check state and the visible aggregate check
 	// are action_required because schema changes are still waiting for apply.
@@ -765,7 +859,7 @@ func TestE2EUnlockDoesNotPassAggregateWithPendingChanges(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	installClient := ghclient.NewInstallationClient(client, logger)
 	factory := &fakeClientFactory{client: installClient}
-	h := NewHandler(svc, factory, nil, logger)
+	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot unlock",
@@ -781,7 +875,7 @@ func TestE2EUnlockDoesNotPassAggregateWithPendingChanges(t *testing.T) {
 	case body := <-comments:
 		assert.Contains(t, body, "Lock Released")
 	case <-time.After(webhookIntegrationPollDeadline):
-		t.Fatal("timed out waiting for unlock comment")
+		require.FailNow(t, "timed out waiting for unlock comment")
 	}
 
 	lock, err := svc.Storage().Locks().Get(ctx, dbName, "mysql")
@@ -794,7 +888,7 @@ func TestE2EUnlockDoesNotPassAggregateWithPendingChanges(t *testing.T) {
 	// happened.
 	select {
 	case cr := <-checkRuns:
-		t.Fatalf("unlock unexpectedly wrote a check run: %+v", cr)
+		require.FailNow(t, fmt.Sprintf("unlock unexpectedly wrote a check run: %+v", cr))
 	default:
 	}
 
@@ -816,18 +910,10 @@ func TestE2EApplyConfirmExecutesApply(t *testing.T) {
 	// Seed a check record (simulating a prior plan that created the check run)
 	seedCheck(t, svc, dbName, "staging", "action_required")
 
-	// Acquire a lock from this PR (simulating a prior `apply` command)
-	err := svc.Storage().Locks().Acquire(t.Context(), &storage.Lock{
-		DatabaseName: dbName,
-		DatabaseType: "mysql",
-		Repository:   "octocat/hello-world",
-		PullRequest:  1,
-		Owner:        "octocat/hello-world#1",
-	})
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		_ = svc.Storage().Locks().ForceRelease(context.WithoutCancel(t.Context()), dbName, "mysql")
-	})
+	// The prior `apply` left the lock pinned to the staging plan it posted;
+	// apply-confirm verifies the environment against that plan. Plan
+	// identifiers are unique across the shared test storage.
+	seedPendingConfirmation(t, svc, dbName, "plan-pending-"+dbName, "staging")
 
 	mux := http.NewServeMux()
 	server := httptest.NewServer(mux)
@@ -847,7 +933,7 @@ func TestE2EApplyConfirmExecutesApply(t *testing.T) {
 	installClient := ghclient.NewInstallationClient(client, logger)
 	factory := &fakeClientFactory{client: installClient}
 
-	h := NewHandler(svc, factory, nil, logger)
+	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot apply-confirm -e staging",
@@ -882,11 +968,11 @@ func TestE2EApplyConfirmExecutesApply(t *testing.T) {
 					strings.Contains(summary, "Schema Change Applied") || strings.Contains(summary, "Schema Change Failed"),
 					"expected summary comment")
 			case <-time.After(60 * time.Second):
-				t.Fatal("timed out waiting for summary comment")
+				require.FailNow(t, "timed out waiting for summary comment")
 			}
 		}
 	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for any apply comment")
+		require.FailNow(t, "timed out waiting for any apply comment")
 	}
 
 	// Verify apply was created in storage
@@ -953,7 +1039,7 @@ func TestE2EUnlockNoLocks(t *testing.T) {
 	installClient := ghclient.NewInstallationClient(client, logger)
 	factory := &fakeClientFactory{client: installClient}
 
-	h := NewHandler(svc, factory, nil, logger)
+	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot unlock",
@@ -969,15 +1055,56 @@ func TestE2EUnlockNoLocks(t *testing.T) {
 	case body := <-comments:
 		assert.Contains(t, body, "No Locks Found")
 	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for no-locks comment")
+		require.FailNow(t, "timed out waiting for no-locks comment")
 	}
 }
 
+// An operator comments an apply with --allow-unsafe while this PR's own apply,
+// planned from an earlier commit, is still running. SchemaBot answers that the
+// apply is in progress and offers the apply to run once it finishes, without
+// --allow-unsafe: that apply plans again, so its unsafe changes are confirmed
+// by typing the flag, not by pasting it from the earlier command.
 func TestE2EApplySamePRActiveApply(t *testing.T) {
-	dbName := "webhook_apply_active"
+	body := commentApplyWhileThisPRApplies(t, "webhook_apply_active", "earlier-commit")
+	assert.Contains(t, body, "Apply Already In Progress")
+	assert.Contains(t, body, "This PR's apply `apply-active-test-001` is still running (state: `running`)")
+	assert.Contains(t, body, "Once it finishes, apply again with `--allow-unsafe` to confirm unsafe changes:\n```\nschemabot apply -e staging\n```\n")
+	assert.NotContains(t, body, "schemabot apply -e staging --allow-unsafe")
+}
+
+// An operator comments an apply again while this PR's apply of its latest
+// commit is still running, as when the first comment seemed slow to answer.
+// The running apply is already applying that change, so SchemaBot points at
+// its progress comment for the outcome rather than offering an apply that
+// would plan nothing once it finishes.
+func TestE2EApplyWhileThisPRAppliesItsLatestCommit(t *testing.T) {
+	body := commentApplyWhileThisPRApplies(t, "webhook_apply_active_latest", "abc123")
+	assert.Contains(t, body, "This PR's apply `apply-active-test-001` is still running (state: `running`), so a second apply cannot start.")
+	assert.Contains(t, body, "It is already applying this PR's latest commit. Follow its progress comment for the outcome and next steps.\n")
+	assert.NotContains(t, body, "schemabot apply", "no apply is offered, since it would plan nothing")
+}
+
+// This PR's apply of its latest commit was planned for one target of the
+// staging rollout, so the rest of the environment still needs the change. A
+// second apply is refused, and the comment keeps offering the apply for once
+// the narrowed one ends.
+func TestE2EApplyWhileThisPRAppliesOneTargetOfItsLatestCommit(t *testing.T) {
+	body := commentApplyWhileThisPRApplies(t, "webhook_apply_active_narrowed", "abc123", func(p *storage.Plan, _ *storage.Apply) {
+		p.NarrowedTo = "staging/us"
+	})
+	assert.Contains(t, body, "This PR's apply `apply-active-test-001` is still running (state: `running`), so a second apply cannot start.")
+	assert.Contains(t, body, "schemabot apply -e staging", "the other targets still need an apply")
+	assert.NotContains(t, body, "already applying this PR's latest commit")
+}
+
+// commentApplyWhileThisPRApplies comments `schemabot apply -e staging
+// --allow-unsafe` while this PR holds the lock and its apply, planned from
+// planHeadSHA, is running, and returns the comment SchemaBot answers with. The
+// PR's latest commit is abc123.
+func commentApplyWhileThisPRApplies(t *testing.T, dbName, planHeadSHA string, shape ...func(*storage.Plan, *storage.Apply)) string {
+	t.Helper()
 	svc := setupE2EService(t, dbName)
 
-	// Acquire a lock from this PR
 	err := svc.Storage().Locks().Acquire(t.Context(), &storage.Lock{
 		DatabaseName: dbName,
 		DatabaseType: "mysql",
@@ -989,16 +1116,22 @@ func TestE2EApplySamePRActiveApply(t *testing.T) {
 	t.Cleanup(func() {
 		_ = svc.Storage().Locks().ForceRelease(context.WithoutCancel(t.Context()), dbName, "mysql")
 	})
-
-	// Get the lock to obtain its ID
 	lock, err := svc.Storage().Locks().Get(t.Context(), dbName, "mysql")
 	require.NoError(t, err)
 
-	// Create a non-terminal apply record linked to this lock
-	_, err = svc.Storage().Applies().Create(t.Context(), &storage.Apply{
+	plan := &storage.Plan{
+		PlanIdentifier: "plan-active-" + dbName,
+		Database:       dbName,
+		DatabaseType:   "mysql",
+		Repository:     "octocat/hello-world",
+		PullRequest:    1,
+		Environment:    "staging",
+		HeadSHA:        planHeadSHA,
+		CreatedAt:      time.Now(),
+	}
+	apply := &storage.Apply{
 		ApplyIdentifier: "apply-active-test-001",
 		LockID:          lock.ID,
-		PlanID:          0,
 		Database:        dbName,
 		DatabaseType:    "mysql",
 		Repository:      "octocat/hello-world",
@@ -1006,7 +1139,14 @@ func TestE2EApplySamePRActiveApply(t *testing.T) {
 		Environment:     "staging",
 		Engine:          "spirit",
 		State:           "running",
-	})
+	}
+	for _, f := range shape {
+		f(plan, apply)
+	}
+	planID, err := svc.Storage().Plans().Create(t.Context(), plan)
+	require.NoError(t, err)
+	apply.PlanID = planID
+	_, err = svc.Storage().Applies().Create(t.Context(), apply)
 	require.NoError(t, err)
 
 	mux := http.NewServeMux()
@@ -1027,25 +1167,23 @@ func TestE2EApplySamePRActiveApply(t *testing.T) {
 	installClient := ghclient.NewInstallationClient(client, logger)
 	factory := &fakeClientFactory{client: installClient}
 
-	h := NewHandler(svc, factory, nil, logger)
+	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
-		comment: "schemabot apply -e staging",
+		comment: "schemabot apply -e staging --allow-unsafe",
 		isPR:    true,
 	}, nil)
 
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
-
 	require.Equal(t, http.StatusOK, rr.Code)
 
 	select {
 	case body := <-result.comments:
-		assert.Contains(t, body, "Apply Already In Progress")
-		assert.Contains(t, body, "apply-active-test-001")
-		assert.Contains(t, body, "running")
+		return body
 	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for active-apply comment")
+		require.FailNow(t, "timed out waiting for active-apply comment")
+		return ""
 	}
 }
 
@@ -1084,7 +1222,7 @@ func TestE2EApplyConfirmLockConflict(t *testing.T) {
 	installClient := ghclient.NewInstallationClient(client, logger)
 	factory := &fakeClientFactory{client: installClient}
 
-	h := NewHandler(svc, factory, nil, logger)
+	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot apply-confirm -e staging",
@@ -1101,7 +1239,7 @@ func TestE2EApplyConfirmLockConflict(t *testing.T) {
 		assert.Contains(t, body, "Apply Blocked")
 		assert.Contains(t, body, "other-org/other-repo#42")
 	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for blocked comment")
+		require.FailNow(t, "timed out waiting for blocked comment")
 	}
 }
 
@@ -1113,15 +1251,10 @@ func TestE2EApplyConfirmNoChanges(t *testing.T) {
 	seedTargetTable(t, dbName,
 		"CREATE TABLE `users` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `name` varchar(255) NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci")
 
-	// Acquire a lock from this PR (simulating a prior `apply` command)
-	err := svc.Storage().Locks().Acquire(t.Context(), &storage.Lock{
-		DatabaseName: dbName,
-		DatabaseType: "mysql",
-		Repository:   "octocat/hello-world",
-		PullRequest:  1,
-		Owner:        "octocat/hello-world#1",
-	})
-	require.NoError(t, err)
+	// The prior `apply` left the lock pinned to the staging plan it posted;
+	// apply-confirm verifies the environment against that plan. Plan
+	// identifiers are unique across the shared test storage.
+	seedPendingConfirmation(t, svc, dbName, "plan-pending-"+dbName, "staging")
 
 	mux := http.NewServeMux()
 	server := httptest.NewServer(mux)
@@ -1141,7 +1274,7 @@ func TestE2EApplyConfirmNoChanges(t *testing.T) {
 	installClient := ghclient.NewInstallationClient(client, logger)
 	factory := &fakeClientFactory{client: installClient}
 
-	h := NewHandler(svc, factory, nil, logger)
+	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot apply-confirm -e staging",
@@ -1159,7 +1292,7 @@ func TestE2EApplyConfirmNoChanges(t *testing.T) {
 		assert.Contains(t, body, "No Changes Detected")
 		assert.Contains(t, body, "already up to date")
 	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for no-changes comment")
+		require.FailNow(t, "timed out waiting for no-changes comment")
 	}
 
 	// Lock release happens asynchronously after the comment is posted —
@@ -1189,14 +1322,13 @@ func TestE2EUnlockBlockedByActiveApply(t *testing.T) {
 	svc := setupE2EService(t, dbName)
 
 	// Acquire a lock from this PR
-	err := svc.Storage().Locks().Acquire(t.Context(), &storage.Lock{
+	acquireSettledLock(t, svc, &storage.Lock{
 		DatabaseName: dbName,
 		DatabaseType: "mysql",
 		Repository:   "octocat/hello-world",
 		PullRequest:  1,
 		Owner:        "octocat/hello-world#1",
 	})
-	require.NoError(t, err)
 	t.Cleanup(func() {
 		_ = svc.Storage().Locks().ForceRelease(context.WithoutCancel(t.Context()), dbName, "mysql")
 	})
@@ -1253,7 +1385,7 @@ func TestE2EUnlockBlockedByActiveApply(t *testing.T) {
 	installClient := ghclient.NewInstallationClient(client, logger)
 	factory := &fakeClientFactory{client: installClient}
 
-	h := NewHandler(svc, factory, nil, logger)
+	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot unlock",
@@ -1271,7 +1403,7 @@ func TestE2EUnlockBlockedByActiveApply(t *testing.T) {
 		assert.Contains(t, body, "apply-blocked-unlock-001")
 		assert.Contains(t, body, "running")
 	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for cannot-unlock comment")
+		require.FailNow(t, "timed out waiting for cannot-unlock comment")
 	}
 
 	// Lock should still be held
@@ -1315,7 +1447,7 @@ func TestE2EApplyStaleLockReacquire(t *testing.T) {
 	installClient := ghclient.NewInstallationClient(client, logger)
 	factory := &fakeClientFactory{client: installClient}
 
-	h := NewHandler(svc, factory, nil, logger)
+	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot apply -e staging",
@@ -1334,7 +1466,7 @@ func TestE2EApplyStaleLockReacquire(t *testing.T) {
 		assert.Contains(t, body, "Lock acquired by")
 		assert.Contains(t, body, "Applying automatically")
 	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for apply plan comment")
+		require.FailNow(t, "timed out waiting for apply plan comment")
 	}
 }
 
@@ -1383,7 +1515,7 @@ func TestE2EApplyProductionBlockedByStagingFirst(t *testing.T) {
 		assert.Contains(t, body, "Staging")
 		assert.Contains(t, body, "schemabot apply -e staging")
 	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for blocked comment")
+		require.FailNow(t, "timed out waiting for blocked comment")
 	}
 }
 
@@ -1429,7 +1561,7 @@ func TestE2EApplyUsesCustomServerEnvironmentOrder(t *testing.T) {
 		assert.Contains(t, body, "Production")
 		assert.Contains(t, body, "Apply production first")
 	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for custom-order blocked comment")
+		require.FailNow(t, "timed out waiting for custom-order blocked comment")
 	}
 }
 
@@ -1479,13 +1611,79 @@ func TestE2EApplyProductionAllowedWhenStagingSuccess(t *testing.T) {
 		assert.NotContains(t, body, "Apply Blocked",
 			"production apply should not be blocked when staging is success")
 	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for comment")
+		require.FailNow(t, "timed out waiting for comment")
 	}
 
 	// Clean up lock
 	t.Cleanup(func() {
 		_ = svc.Storage().Locks().ForceRelease(context.WithoutCancel(t.Context()), dbName, "mysql")
 	})
+}
+
+// TestE2EApplyProductionBlockedWhenStagingSuccessIsForEarlierCommit covers a
+// production apply sent right after a push: staging's stored check state still
+// records a success from the PR's previous commit, and the staging plan for
+// the new head has not landed. The staging success says nothing about the new
+// commit, so production must be blocked with guidance to re-check staging on
+// the latest commit, and no apply may start.
+func TestE2EApplyProductionBlockedWhenStagingSuccessIsForEarlierCommit(t *testing.T) {
+	dbName := "webhook_staging_ok_earlier_commit"
+	svc := setupE2EService(t, dbName)
+	configureE2EServiceEnvironments(t, svc, dbName, "production")
+
+	require.NoError(t, svc.Storage().Checks().Upsert(t.Context(), &storage.Check{
+		Repository:   "octocat/hello-world",
+		PullRequest:  1,
+		HeadSHA:      "fedcba9876543210",
+		Environment:  "staging",
+		DatabaseType: "mysql",
+		DatabaseName: dbName,
+		CheckRunID:   1,
+		Status:       "completed",
+		Conclusion:   "success",
+	}))
+
+	mux := http.NewServeMux()
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+
+	client := gh.NewClient(nil)
+	client.BaseURL, _ = url.Parse(server.URL + "/")
+
+	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
+	schemaFiles := map[string]string{
+		"users.sql": "CREATE TABLE `users` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `name` varchar(255) NOT NULL,\n  `email` varchar(255) NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;",
+	}
+
+	result := setupFakeGitHubForPlan(t, mux, schemaFiles, schemabotConfig, dbName)
+
+	h := newE2EHandler(t, svc, client)
+	h.priorEnvCheckMaxAttempts = 1
+
+	req := buildWebhookRequest(t, webhookPayloadOpts{
+		comment: "schemabot apply -e production",
+		isPR:    true,
+	}, nil)
+
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+
+	require.Equal(t, http.StatusOK, rr.Code)
+
+	select {
+	case body := <-result.comments:
+		assert.Contains(t, body, "Apply Blocked")
+		assert.Contains(t, body, "The `staging` check for this PR was recorded on commit `fedcba9`, but this apply read the schema at commit `abc123`.")
+		assert.Contains(t, body, "schemabot plan -e staging")
+	case <-time.After(30 * time.Second):
+		require.FailNow(t, "timed out waiting for earlier-commit blocked comment")
+	}
+
+	applies, err := svc.Storage().Applies().GetByPR(t.Context(), "octocat/hello-world", 1)
+	require.NoError(t, err)
+	for _, a := range applies {
+		assert.NotEqual(t, dbName, a.Database, "no production apply may start on a staging success from an earlier commit")
+	}
 }
 
 // TestE2EApplyNoOpUnblocksPriorEnvironmentGate verifies that a no-op apply
@@ -1532,7 +1730,7 @@ func TestE2EApplyNoOpUnblocksPriorEnvironmentGate(t *testing.T) {
 		assert.Contains(t, body, "Apply Blocked")
 		assert.Contains(t, body, "Staging")
 	case <-time.After(webhookIntegrationPollDeadline):
-		t.Fatal("timed out waiting for blocked production comment")
+		require.FailNow(t, "timed out waiting for blocked production comment")
 	}
 
 	// A staging apply finds no changes and records the passing staging check.
@@ -1548,7 +1746,7 @@ func TestE2EApplyNoOpUnblocksPriorEnvironmentGate(t *testing.T) {
 	case body := <-result.comments:
 		assert.Contains(t, body, "No schema changes detected")
 	case <-time.After(webhookIntegrationPollDeadline):
-		t.Fatal("timed out waiting for no-op staging plan comment")
+		require.FailNow(t, "timed out waiting for no-op staging plan comment")
 	}
 
 	check, err := svc.Storage().Checks().Get(t.Context(), "octocat/hello-world", 1, "staging", "mysql", dbName)
@@ -1574,7 +1772,7 @@ func TestE2EApplyNoOpUnblocksPriorEnvironmentGate(t *testing.T) {
 			"production apply should not be blocked after the staging no-op apply recorded the passing check")
 		assert.Contains(t, body, "No schema changes detected")
 	case <-time.After(webhookIntegrationPollDeadline):
-		t.Fatal("timed out waiting for production comment")
+		require.FailNow(t, "timed out waiting for production comment")
 	}
 }
 
@@ -1617,7 +1815,7 @@ func TestE2EApplyExecutesAutomatically(t *testing.T) {
 		assert.Contains(t, body, "## Schema Change Apply")
 		assert.Contains(t, body, "Applying automatically")
 	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for auto-confirm plan comment")
+		require.FailNow(t, "timed out waiting for auto-confirm plan comment")
 	}
 
 	// Wait for summary comment (skip progress comment posted by observer)
@@ -1656,7 +1854,8 @@ func TestE2EApplyAutoConfirmRejectsWhenHEADAdvanced(t *testing.T) {
 	result := setupFakeGitHubForPlan(t, mux, schemaFiles, schemabotConfig, dbName)
 	// Discovery (cached FetchPullRequest) sees abc123; the NoCache fetch
 	// inside the auto-confirm branch sees a new commit at newsha456.
-	result.HeadSHAs = []string{"abc123", "newsha456"}
+	// The eligibility read and discovery see the same commit; it advances afterward.
+	result.HeadSHAs = []string{"abc123", "abc123", "newsha456"}
 	h := newE2EHandler(t, svc, client)
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
@@ -1679,7 +1878,7 @@ func TestE2EApplyAutoConfirmRejectsWhenHEADAdvanced(t *testing.T) {
 				rejection = body
 			}
 		case <-deadline:
-			t.Fatal("timed out waiting for rejection comment")
+			require.FailNow(t, "timed out waiting for rejection comment")
 		}
 		if rejection != "" {
 			break
@@ -1747,7 +1946,7 @@ func TestE2EApplyAutoConfirmRejectsStaleBaseSchema(t *testing.T) {
 		assert.Contains(t, body, "Merge or rebase")
 		assert.NotContains(t, body, "Applying automatically")
 	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for base-schema rejection")
+		require.FailNow(t, "timed out waiting for base-schema rejection")
 	}
 
 	require.Eventually(t, func() bool {
@@ -1810,7 +2009,7 @@ func TestE2EApplyStaleBaseSchemaOutranksUnsafePrompt(t *testing.T) {
 		assert.NotContains(t, body, "unsafe change", "unsafe prompt must not outrank the freshness rejection")
 		assert.NotContains(t, body, "DROP COLUMN", "no stale-plan DDL may be rendered")
 	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for base-schema rejection")
+		require.FailNow(t, "timed out waiting for base-schema rejection")
 	}
 
 	lock, err := svc.Storage().Locks().Get(t.Context(), dbName, "mysql")
@@ -1934,7 +2133,7 @@ func TestE2EApplyConfirmStaleBaseSchemaAtFinalGateOutranksUnsafePrompt(t *testin
 		assert.NotContains(t, body, "allow-unsafe", "stale branch must not be coached toward --allow-unsafe")
 		assert.NotContains(t, body, "unsafe change", "unsafe prompt must not outrank the freshness rejection")
 	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for final-gate base-schema rejection")
+		require.FailNow(t, "timed out waiting for final-gate base-schema rejection")
 	}
 
 	require.Eventually(t, func() bool {
@@ -1989,7 +2188,7 @@ func TestE2EApplyConfirmRejectsStaleBaseSchema(t *testing.T) {
 		assert.Contains(t, body, "Apply rejected — base schema is newer")
 		assert.Contains(t, body, "Merge or rebase")
 	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for apply-confirm base-schema rejection")
+		require.FailNow(t, "timed out waiting for apply-confirm base-schema rejection")
 	}
 
 	require.Eventually(t, func() bool {
@@ -2042,7 +2241,7 @@ func TestE2EApplyConfirmPreservesRollbackLock(t *testing.T) {
 	case body := <-result.comments:
 		assert.Contains(t, body, "This lock belongs to a rollback plan")
 	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for rollback-lock rejection")
+		require.FailNow(t, "timed out waiting for rollback-lock rejection")
 	}
 
 	lock, err := svc.Storage().Locks().Get(t.Context(), dbName, "mysql")
@@ -2100,7 +2299,7 @@ func TestE2EApplyConfirmFreshnessRacePreservesReplacementRollbackLock(t *testing
 	case body := <-result.comments:
 		assert.Contains(t, body, "Apply rejected — base schema is newer")
 	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for apply-confirm base-schema rejection")
+		require.FailNow(t, "timed out waiting for apply-confirm base-schema rejection")
 	}
 
 	lock, err := svc.Storage().Locks().Get(t.Context(), dbName, "mysql")
@@ -2178,7 +2377,8 @@ func TestE2EApplyConfirmRejectsWhenHEADAdvanced(t *testing.T) {
 	}
 
 	result := setupFakeGitHubForPlan(t, mux, schemaFiles, schemabotConfig, dbName)
-	result.HeadSHAs = []string{"abc123", "newsha456"}
+	// The eligibility read and discovery see the same commit; it advances afterward.
+	result.HeadSHAs = []string{"abc123", "abc123", "newsha456"}
 	h := newE2EHandler(t, svc, client)
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
@@ -2200,7 +2400,7 @@ func TestE2EApplyConfirmRejectsWhenHEADAdvanced(t *testing.T) {
 		assert.NotContains(t, body, "Schema Change Status", "apply must not have started")
 		assert.NotContains(t, body, "Schema Change Applied", "apply must not have completed")
 	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for rejection comment")
+		require.FailNow(t, "timed out waiting for rejection comment")
 	}
 
 	// Lock must be released after rejection so the user can re-run `apply`.
@@ -2240,7 +2440,8 @@ func TestE2EApplyDefaultAutoConfirmRejectsWhenHEADAdvanced(t *testing.T) {
 	result := setupFakeGitHubForPlan(t, mux, schemaFiles, schemabotConfig, dbName)
 	// Discovery (cached FetchPullRequest) sees abc123; the NoCache fetch
 	// just before execution sees a new commit at newsha456.
-	result.HeadSHAs = []string{"abc123", "newsha456"}
+	// The eligibility read and discovery see the same commit; it advances afterward.
+	result.HeadSHAs = []string{"abc123", "abc123", "newsha456"}
 	h := newE2EHandler(t, svc, client)
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
@@ -2262,7 +2463,7 @@ func TestE2EApplyDefaultAutoConfirmRejectsWhenHEADAdvanced(t *testing.T) {
 				rejection = body
 			}
 		case <-deadline:
-			t.Fatal("timed out waiting for rejection comment")
+			require.FailNow(t, "timed out waiting for rejection comment")
 		}
 	}
 
@@ -2315,7 +2516,8 @@ func TestE2EApplyConfirmStaleSchemaPreservesOtherPRLock(t *testing.T) {
 	result := setupFakeGitHubForPlan(t, mux, schemaFiles, schemabotConfig, dbName)
 	// HEAD advances between cached discovery and NoCache fetch, triggering
 	// the stale-schema rejection on PR #1.
-	result.HeadSHAs = []string{"abc123", "newsha456"}
+	// The eligibility read and discovery see the same commit; it advances afterward.
+	result.HeadSHAs = []string{"abc123", "abc123", "newsha456"}
 	h := newE2EHandler(t, svc, client)
 
 	// Webhook delivery for PR #1 — but the lock is held by PR #999.
@@ -2333,7 +2535,7 @@ func TestE2EApplyConfirmStaleSchemaPreservesOtherPRLock(t *testing.T) {
 		assert.Contains(t, body, "Rejected", "stale-schema rejection must still post the rejection comment")
 		assert.Contains(t, body, "new commits since discovery")
 	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for rejection comment")
+		require.FailNow(t, "timed out waiting for rejection comment")
 	}
 
 	// The other PR's lock must remain intact for the full polling window —
@@ -2388,7 +2590,7 @@ func TestE2EPlanRejectsWhenHEADAdvanced(t *testing.T) {
 		assert.Contains(t, body, "schemabot plan -e staging")
 		assert.NotContains(t, body, "Schema Change Plan", "stale plan comment must not be posted")
 	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for rejection comment")
+		require.FailNow(t, "timed out waiting for rejection comment")
 	}
 }
 
@@ -2418,7 +2620,7 @@ func TestE2EApplyConfirmRejectsWhenPlanSHAStale(t *testing.T) {
 	dbName := "webhook_confirm_stale_plan"
 	svc := setupE2EService(t, dbName)
 
-	// Seed a check record matching what storeApplyPlanCheckRecord would have
+	// Seed a check record matching what storeApplyCheckRecord would have
 	// created when the original `apply` posted the confirmation comment.
 	seedCheck(t, svc, dbName, "staging", "action_required")
 
@@ -2499,7 +2701,7 @@ func TestE2EApplyConfirmRejectsWhenPlanSHAStale(t *testing.T) {
 		assert.NotContains(t, body, "Schema Change Status", "apply must not have started")
 		assert.NotContains(t, body, "Schema Change Applied", "apply must not have completed")
 	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for rejection comment")
+		require.FailNow(t, "timed out waiting for rejection comment")
 	}
 
 	// Lock owned by this PR must be released so the user can re-issue `apply`.
@@ -2560,7 +2762,7 @@ func TestE2EApplyConfirmRejectsRollbackLock(t *testing.T) {
 		assert.Contains(t, body, "schemabot rollback-confirm")
 		assert.NotContains(t, body, "Schema Change Status")
 	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for rollback-lock rejection comment")
+		require.FailNow(t, "timed out waiting for rollback-lock rejection comment")
 	}
 
 	applies, err := svc.Storage().Applies().GetByPR(t.Context(), "octocat/hello-world", 1)
@@ -2651,7 +2853,7 @@ func TestE2EApplyConfirmStalePlanPreservesOtherPRLock(t *testing.T) {
 	select {
 	case <-result.comments:
 	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for any comment")
+		require.FailNow(t, "timed out waiting for any comment")
 	}
 
 	require.Never(t, func() bool {
@@ -2765,7 +2967,7 @@ func TestE2EApplyConfirmRejectsWhenPlainPlanSupersedesApplyPlan(t *testing.T) {
 		assert.NotContains(t, body, "Schema Change Status", "apply must not start")
 		assert.NotContains(t, body, "Schema Change Applied", "apply must not complete")
 	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for apply-confirm rejection")
+		require.FailNow(t, "timed out waiting for apply-confirm rejection")
 	}
 
 	applies, err := svc.Storage().Applies().GetByPR(t.Context(), "octocat/hello-world", 1)
@@ -2847,7 +3049,7 @@ func TestE2EApplyAutoConfirmReGatesAgainstFreshHEADBeforeApply(t *testing.T) {
 				blocked = body
 			}
 		case <-deadline:
-			t.Fatal("timed out waiting for fresh-HEAD checks-gate block comment")
+			require.FailNow(t, "timed out waiting for fresh-HEAD checks-gate block comment")
 		}
 	}
 
@@ -2957,7 +3159,7 @@ func TestE2EApplyAutoConfirmFreshHEADBlockPreservesOtherPRLock(t *testing.T) {
 				blocked = body
 			}
 		case <-deadline:
-			t.Fatal("timed out waiting for fresh-HEAD checks-gate block comment")
+			require.FailNow(t, "timed out waiting for fresh-HEAD checks-gate block comment")
 		}
 	}
 
@@ -3006,7 +3208,7 @@ func TestE2EApplyThreeEnvEnforcement(t *testing.T) {
 	// Case 1: production blocked when sandbox is action_required
 	seedCheck(t, svc, dbName, "sandbox", "action_required")
 
-	blocked, err := h.checkPriorEnvironments(t.Context(), "octocat/hello-world", 1,
+	blocked, err := h.checkPriorEnvironments(t.Context(), "octocat/hello-world", 1, "abc123",
 		dbName, "mysql", "production", envs, 1, false)
 	require.NoError(t, err)
 	assert.True(t, blocked, "production should be blocked when sandbox is action_required")
@@ -3015,14 +3217,14 @@ func TestE2EApplyThreeEnvEnforcement(t *testing.T) {
 	case body := <-comments:
 		assert.Contains(t, body, "sandbox")
 	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for blocked comment (case 1)")
+		require.FailNow(t, "timed out waiting for blocked comment (case 1)")
 	}
 
 	// Case 2: production blocked when sandbox is success but staging is action_required
 	seedCheck(t, svc, dbName, "sandbox", "success")
 	seedCheck(t, svc, dbName, "staging", "action_required")
 
-	blocked, err = h.checkPriorEnvironments(t.Context(), "octocat/hello-world", 1,
+	blocked, err = h.checkPriorEnvironments(t.Context(), "octocat/hello-world", 1, "abc123",
 		dbName, "mysql", "production", envs, 1, false)
 	require.NoError(t, err)
 	assert.True(t, blocked, "production should be blocked when staging is action_required")
@@ -3031,13 +3233,13 @@ func TestE2EApplyThreeEnvEnforcement(t *testing.T) {
 	case body := <-comments:
 		assert.Contains(t, body, "staging")
 	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for blocked comment (case 2)")
+		require.FailNow(t, "timed out waiting for blocked comment (case 2)")
 	}
 
 	// Case 3: production allowed when both sandbox and staging are success
 	seedCheck(t, svc, dbName, "staging", "success")
 
-	blocked, err = h.checkPriorEnvironments(t.Context(), "octocat/hello-world", 1,
+	blocked, err = h.checkPriorEnvironments(t.Context(), "octocat/hello-world", 1, "abc123",
 		dbName, "mysql", "production", envs, 1, false)
 	require.NoError(t, err)
 	assert.False(t, blocked, "production should not be blocked when all prior envs are success")
@@ -3045,13 +3247,13 @@ func TestE2EApplyThreeEnvEnforcement(t *testing.T) {
 	// Case 4: staging only requires sandbox (not production)
 	seedCheck(t, svc, dbName, "sandbox", "action_required")
 
-	blocked, err = h.checkPriorEnvironments(t.Context(), "octocat/hello-world", 1,
+	blocked, err = h.checkPriorEnvironments(t.Context(), "octocat/hello-world", 1, "abc123",
 		dbName, "mysql", "staging", envs, 1, false)
 	require.NoError(t, err)
 	assert.True(t, blocked, "staging should be blocked when sandbox is action_required")
 
 	// Case 5: sandbox (first env) is never blocked
-	blocked, err = h.checkPriorEnvironments(t.Context(), "octocat/hello-world", 1,
+	blocked, err = h.checkPriorEnvironments(t.Context(), "octocat/hello-world", 1, "abc123",
 		dbName, "mysql", "sandbox", envs, 1, false)
 	require.NoError(t, err)
 	assert.False(t, blocked, "sandbox (first env) should never be blocked")
@@ -3081,7 +3283,7 @@ func TestE2EApplyStoresServerSideTarget(t *testing.T) {
 	installClient := ghclient.NewInstallationClient(client, logger)
 	factory := &fakeClientFactory{client: installClient}
 
-	h := NewHandler(svc, factory, nil, logger)
+	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot apply -e staging",
@@ -3101,7 +3303,7 @@ func TestE2EApplyStoresServerSideTarget(t *testing.T) {
 		assert.Contains(t, body, "CREATE TABLE")
 		assert.Contains(t, body, dbName)
 	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for apply plan comment")
+		require.FailNow(t, "timed out waiting for apply plan comment")
 	}
 
 	// Verify the stored plan has the server-side target.

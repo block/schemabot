@@ -3,11 +3,13 @@ package templates
 import (
 	"io"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/glyph"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/ui"
 	"github.com/stretchr/testify/assert"
@@ -22,6 +24,12 @@ func TestLabel_PlanetScalePhases(t *testing.T) {
 	assert.Equal(t, "Validating deploy request", state.Label(state.Apply.ValidatingDeployRequest))
 	assert.Equal(t, "Cancelled", state.Label(state.Apply.Cancelled))
 	assert.Equal(t, "Retrying", state.Label(state.Apply.FailedRetryable))
+}
+
+// A pending apply reads as queued, the same word the PR comment and the shared
+// rollup use for an apply that has not started yet.
+func TestFormatProgressState_PendingReadsAsQueued(t *testing.T) {
+	assert.Equal(t, "⏳ Queued", FormatProgressState(state.Apply.Pending))
 }
 
 func TestFormatProgressState_PlanetScalePhases(t *testing.T) {
@@ -65,29 +73,47 @@ func TestWriteStatusListHasMoreFooter(t *testing.T) {
 	assert.Contains(t, output, "Use 'schemabot status <apply_id>' to view details")
 }
 
+// At the server's cap a larger --limit cannot show more, so the footer names
+// the --after apply that starts the next page. A page reached with --after
+// says it shows more rather than the most recent, and keeps naming the next
+// --after apply.
 func TestWriteStatusListHasMoreFooterAtMaxLimit(t *testing.T) {
-	output := captureStdout(t, func() {
-		WriteStatusList(StatusListData{
-			ActiveCount: 0,
-			Limit:       1000,
-			MaxLimit:    1000,
-			HasMore:     true,
-			Applies: []ActiveApplyData{
-				{
-					ApplyID:     "apply-example",
-					Database:    "orders",
-					Environment: "staging",
-					State:       state.Apply.Completed,
-					StartedAt:   "2026-05-28T12:00:00Z",
-					CompletedAt: "2026-05-28T12:00:02Z",
-					Caller:      "cli",
-				},
-			},
-		})
-	})
+	page := StatusListData{
+		Limit:    1000,
+		MaxLimit: 1000,
+		HasMore:  true,
+		Applies: []ActiveApplyData{{
+			ApplyID: "apply-example", Database: "orders", Environment: "staging", State: state.Apply.Completed,
+			StartedAt: "2026-05-28T12:00:00Z", CompletedAt: "2026-05-28T12:00:02Z", Caller: "cli",
+		}},
+	}
+	first := captureStdout(t, func() { WriteStatusList(page) })
+	assert.Contains(t, first, "Showing the 1000 most recent schema changes. Add --after apply-example for the next 1000.")
+	assert.NotContains(t, first, "Use --limit N to show more.")
 
-	assert.Contains(t, output, "Showing the 1000 most recent schema changes. This server caps status history at 1000.")
-	assert.NotContains(t, output, "Use --limit N to show more.")
+	page.After = "apply-previous"
+	continued := captureStdout(t, func() { WriteStatusList(page) })
+	assert.Contains(t, continued, "Showing 1 more schema changes. Add --after apply-example for the next 1000.")
+
+	page.FailuresOnly = true
+	page.Applies[0].State = state.Apply.Failed
+	failed := captureStdout(t, func() { WriteStatusList(page) })
+	assert.Contains(t, failed, "Showing 1 more failed schema changes. Add --after apply-example for the next 1000.")
+}
+
+// An empty page reached with --after means nothing is older than the apply it
+// continues from, not that nothing matches the filters.
+func TestWriteStatusListEmptyContinuedPage(t *testing.T) {
+	output := captureStdout(t, func() {
+		WriteStatusList(StatusListData{Sectioned: true, Limit: 20, Last: "24h", After: "apply-oldest"})
+	})
+	assert.Contains(t, output, "No schema changes older than apply-oldest updated in the last 24h")
+	assert.NotContains(t, output, "No recent schema changes")
+
+	failed := captureStdout(t, func() {
+		WriteStatusList(StatusListData{FailuresOnly: true, Limit: 20, After: "apply-oldest"})
+	})
+	assert.Contains(t, failed, "No failed schema changes older than apply-oldest")
 }
 
 func TestWriteStatusListStateSummary(t *testing.T) {
@@ -466,7 +492,16 @@ func TestWriteDatabaseHistoryEmpty(t *testing.T) {
 	output := captureStdout(t, func() {
 		WriteDatabaseHistory(DatabaseHistoryData{Database: "new-db"})
 	})
-	assert.Equal(t, ANSIDim+"No schema changes found for database 'new-db'"+ANSIReset+"\n", output)
+	assert.Equal(t, ANSIDim+"No applies recorded for database 'new-db'"+ANSIReset+"\n", output)
+}
+
+// TestWriteDatabaseHistoryEmptyNamesTheEnvironment pins that a history filtered
+// to one environment says which environment had no applies.
+func TestWriteDatabaseHistoryEmptyNamesTheEnvironment(t *testing.T) {
+	output := captureStdout(t, func() {
+		WriteDatabaseHistory(DatabaseHistoryData{Database: "orders", Environment: "staging"})
+	})
+	assert.Equal(t, ANSIDim+"No applies recorded for database 'orders' in staging"+ANSIReset+"\n", output)
 }
 
 // TestWriteStatusListColoredStateCellBytes pins the colored STATE cell's
@@ -511,6 +546,33 @@ func TestWriteDatabaseHistoryAlignsMultiByteCells(t *testing.T) {
 		"an eight-cell CJK name in a ten-cell column gets two cells of padding")
 	assert.Contains(t, output, "  apply_ascii  production  "+ANSIRed+"Failed   "+ANSIReset+"  ",
 		"the ASCII row pads to the same visible width, not to the CJK value's byte length")
+}
+
+// A start that follows the schema change, the default, first reports how many
+// tables it resumed and how many had already finished, each under its own
+// label, and leaves out a count that is zero.
+func TestWriteStartSuccess(t *testing.T) {
+	header := ANSIBold + ANSIGreen + "▶️  Schema change resumed" + ANSIReset + "\n\n" +
+		"Database:    orders\n" +
+		"Environment: staging\n"
+	footer := "\n" + ANSIDim + "Resuming from checkpoint..." + ANSIReset + "\n"
+
+	t.Run("resumed and skipped tables", func(t *testing.T) {
+		output := captureStdout(t, func() {
+			WriteStartSuccess(StartData{Database: "orders", Environment: "staging", ApplyID: "apply-example", StartedCount: 2, SkippedCount: 1})
+		})
+		assert.Equal(t, header+
+			"Resumed:     2 table(s)\n"+
+			"Skipped:     1 table(s) (already complete)\n"+
+			footer, output)
+	})
+
+	t.Run("nothing skipped", func(t *testing.T) {
+		output := captureStdout(t, func() {
+			WriteStartSuccess(StartData{Database: "orders", Environment: "staging", ApplyID: "apply-example", StartedCount: 3})
+		})
+		assert.Equal(t, header+"Resumed:     3 table(s)\n"+footer, output)
+	})
 }
 
 func captureStdout(t *testing.T, fn func()) string {
@@ -592,6 +654,63 @@ func TestFormatTableProgress_StartingCopy(t *testing.T) {
 	}
 }
 
+// A copying table shows its planned size beside the row counts, before the
+// ETA, and a stopped one keeps it. Without an estimate the row counts stand
+// alone.
+func TestFormatTableProgress_TableSizeBesideRows(t *testing.T) {
+	bytes := int64(23_400_000_000)
+	base := TableProgress{
+		TableName: "orders", ChangeType: "alter", Status: state.Apply.Running,
+		DDL:        "ALTER TABLE `orders` ADD INDEX `idx_created_at`(`created_at`)",
+		RowsCopied: 1_234_567, RowsTotal: 48_200_000, PercentComplete: 2, ETASeconds: 720,
+		EstimatedBytes: &bytes,
+	}
+
+	assert.Contains(t, FormatTableProgress(base), "Rows: 1,234,567 / 48,200,000 · ~23.4 GB · ETA: 12m\n")
+
+	noETA := base
+	noETA.ETASeconds = 0
+	assert.Contains(t, FormatTableProgress(noETA), "Rows: 1,234,567 / 48,200,000 · ~23.4 GB\n")
+
+	stopped := base
+	stopped.Status = state.Task.Stopped
+	assert.Contains(t, FormatTableProgress(stopped), "Rows: 1,234,567 / 48,200,000 · ~23.4 GB\n")
+
+	unsized := base
+	unsized.EstimatedBytes = nil
+	assert.Contains(t, FormatTableProgress(unsized), "Rows: 1,234,567 / 48,200,000 · ETA: 12m\n")
+
+	// A queued table has reported nothing yet, so it shows the plan's
+	// estimates, both approximate, and nothing without them.
+	queued := TableProgress{
+		TableName: "orders", ChangeType: "alter", Status: state.Apply.Pending, DDL: base.DDL,
+		EstimatedRows: new(int64(48_200_000)), EstimatedBytes: &bytes,
+	}
+	assert.Contains(t, FormatTableProgress(queued), "Rows: ~48.2M · ~23.4 GB\n")
+	queued.EstimatedRows = nil
+	assert.NotContains(t, FormatTableProgress(queued), "Rows:")
+
+	// A PostgreSQL index build is its own CREATE INDEX statement, and its
+	// queued line reads the same as the index add above.
+	queuedIndexBuild := TableProgress{
+		TableName: "orders", ChangeType: "create_index", Status: state.Apply.Pending,
+		DDL:           "CREATE INDEX CONCURRENTLY orders_created_at_idx ON public.orders (created_at)",
+		EstimatedRows: new(int64(48_200_000)), EstimatedBytes: &bytes,
+	}
+	assert.Contains(t, FormatTableProgress(queuedIndexBuild), "Rows: ~48.2M · ~23.4 GB\n")
+}
+
+// A queued table's planned-rows line sits on its own detail line, indented
+// under the table like every other detail, and is left out when the plan has
+// no row estimate.
+func TestQueuedTableCarriesItsPlannedRowsLine(t *testing.T) {
+	rows, size := int64(1_200_000), int64(3_000_000_000)
+	out := FormatTableProgress(TableProgress{TableName: "orders", ChangeType: "alter", Status: state.Apply.Pending, EstimatedRows: &rows, EstimatedBytes: &size})
+	assert.Contains(t, out, "\n"+indentDetail+"Rows: ~1.2M · ~3.0 GB\n")
+	none := FormatTableProgress(TableProgress{TableName: "orders", ChangeType: "alter", Status: state.Apply.Pending})
+	assert.NotContains(t, none, "Rows:")
+}
+
 // A table applying its accumulated changes names the catch-up phase rather
 // than rendering a bare full bar — its copy is done but the engine is still
 // draining the changes that piled up on the source, which can run for hours on
@@ -606,7 +725,7 @@ func TestFormatTableProgress_CatchingUp(t *testing.T) {
 	assert.Contains(t, output, "Rows copied: 1,466,232")
 }
 
-// A table draining the changes that accumulated during the verify names the
+// A table draining the changes that accumulated during the verification names the
 // post-checksum phase — never an indeterminate checksum that already finished.
 func TestFormatTableProgress_PostChecksum(t *testing.T) {
 	output := FormatTableProgress(TableProgress{
@@ -623,14 +742,14 @@ func TestFormatTableProgress_PostChecksum(t *testing.T) {
 // percent — its copy is done and the engine is now verifying the data, which
 // can run for hours on a large table.
 func TestFormatTableProgress_Checksumming(t *testing.T) {
-	// Before Spirit reports a total, the verify shows an indeterminate label.
+	// Before Spirit reports a total, the verification shows an indeterminate label.
 	measuring := FormatTableProgress(TableProgress{
 		TableName: "orders", ChangeType: "alter", Status: state.Task.Checksumming,
 	})
 	assert.Contains(t, measuring, "orders: ")
 	assert.Contains(t, measuring, "🔍 Checksumming to verify data...")
 
-	// Once a total is known, it shows how far the verify has progressed.
+	// Once a total is known, it shows how far the verification has progressed.
 	withProgress := FormatTableProgress(TableProgress{
 		TableName: "orders", ChangeType: "alter", Status: state.Task.Checksumming,
 		ChecksumRowsChecked: 321450, ChecksumRowsTotal: 1466232,
@@ -638,7 +757,7 @@ func TestFormatTableProgress_Checksumming(t *testing.T) {
 	assert.Contains(t, withProgress, "🔍 Checksumming to verify data (21.92%)")
 	assert.Contains(t, withProgress, "Rows verified: 321,450 / 1,466,232")
 
-	// A verify that has only just begun still renders as visibly started: the
+	// A verification that has only just begun still renders as visibly started: the
 	// bar shows a first segment, and the percent shows the true sub-1% fraction
 	// (floored away from 0.00%) instead of an empty "not started" display while
 	// verification is actively running.
@@ -672,6 +791,7 @@ func TestFormatTableProgress_Throttled(t *testing.T) {
 		Throttled: true,
 	})
 	assert.Contains(t, noReason, "45.00% (throttled)")
+	assert.NotContains(t, noReason, ui.MySQLThrottleDocURL)
 	assert.NotContains(t, noReason, "ℹ️ Throttled", "no tooltip without a reason")
 
 	unknownSignal := FormatTableProgress(TableProgress{
@@ -691,6 +811,8 @@ func TestFormatTableProgress_Throttled(t *testing.T) {
 	assert.Contains(t, checksumming, "🔍 Checksumming to verify data (21.92%) (throttled)")
 	assert.Contains(t, checksumming, "ℹ️ Throttled: threads-running 21 > 18 · backing off while the database's active threads exceed its budget")
 
+	assert.NotContains(t, unknownSignal, ui.MySQLThrottleDocURL)
+
 	notThrottled := FormatTableProgress(TableProgress{
 		TableName: "orders", ChangeType: "alter", Status: state.Apply.Running,
 		RowsCopied: 45000, RowsTotal: 100000, PercentComplete: 45,
@@ -703,7 +825,64 @@ func TestFormatTableProgress_Throttled(t *testing.T) {
 		RowsCopied: 100000, RowsTotal: 100000, PercentComplete: 100,
 		Throttled: true, ThrottleReason: "replica-lag 12s > 10s",
 	})
+	assert.NotContains(t, completed, ui.MySQLThrottleDocURL)
+	assert.NotContains(t, notThrottled, ui.MySQLThrottleDocURL)
 	assert.NotContains(t, completed, "Throttled", "a terminal table never renders a stale throttle flag")
+}
+
+// Every phase the engine's throttler paces carries "(throttled)" at the end of
+// its header, so a throttled table never reads as stalled in any of them, and
+// the annotation goes away once the flag clears.
+func TestThrottledHeaderEveryPhase(t *testing.T) {
+	copying := func(mod func(*TableProgress)) TableProgress {
+		tp := TableProgress{TableName: "orders", ChangeType: "alter", Status: state.Apply.Running, Throttled: true}
+		mod(&tp)
+		return tp
+	}
+	cases := map[string]TableProgress{
+		"checksum with a total": copying(func(tp *TableProgress) {
+			tp.Status = state.Apply.Checksumming
+			tp.ChecksumRowsChecked, tp.ChecksumRowsTotal = 500, 1000
+		}),
+		"checksum without a total": copying(func(tp *TableProgress) { tp.Status = state.Apply.Checksumming }),
+		"starting copy":            copying(func(tp *TableProgress) { tp.RowsTotal = 1000 }),
+		"copying":                  copying(func(tp *TableProgress) { tp.RowsTotal, tp.RowsCopied, tp.PercentComplete = 1000, 450, 45 }),
+		"applying instantly":       copying(func(tp *TableProgress) { tp.IsInstant = true }),
+		"applying create":          copying(func(tp *TableProgress) { tp.ChangeType = "create" }),
+		"running without rows":     copying(func(tp *TableProgress) {}),
+		"estimate exceeded":        copying(func(tp *TableProgress) { tp.RowsTotal = 1000; tp.RowsCopied = 1500; tp.PercentComplete = 100 }),
+		"sharded phase": copying(func(tp *TableProgress) {
+			tp.Status = state.Apply.Checksumming
+			tp.RowsTotal, tp.RowsCopied, tp.PercentComplete = 1000, 1000, 100
+			tp.Shards = []ShardProgress{{Shard: "-80", Status: state.Task.Checksumming, RowsCopied: 1000, RowsTotal: 1000, PercentComplete: 100}, {Shard: "80-", Status: state.Task.Running, RowsCopied: 500, RowsTotal: 1000, PercentComplete: 50}}
+		}),
+		"across targets": copying(func(tp *TableProgress) {
+			tp.AcrossTargets = true
+			tp.Shards = []ShardProgress{{Shard: "t1", Status: state.Task.Running, RowsCopied: 500, RowsTotal: 1000, PercentComplete: 50}, {Shard: "t2", Status: state.Task.Pending}}
+		}),
+	}
+	for name, tp := range cases {
+		t.Run(name, func(t *testing.T) {
+			header, _, _ := strings.Cut(strings.TrimLeft(FormatTableProgress(tp), "\n"), "\n")
+			assert.True(t, strings.HasSuffix(header, " (throttled)"), "header %q", header)
+			tp.Throttled = false
+			assert.NotContains(t, FormatTableProgress(tp), "(throttled)")
+		})
+	}
+}
+
+// Interactive throttle hints point at the throttle reference the way a PR
+// comment's docs line does: the docs glyph, a readable label, and the page's
+// short path as the hyperlink text.
+func TestFormatTableProgress_ThrottleHyperlink(t *testing.T) {
+	enableHyperlinks(t)
+	output := FormatThrottleReference([]TableProgress{{
+		TableName: "orders", ChangeType: "alter", Status: state.Apply.Running,
+		RowsCopied: 45000, RowsTotal: 100000, PercentComplete: 45,
+		Throttled: true, ThrottleReason: "commit-latency 120ms >= 100ms",
+	}})
+	assert.Contains(t, output, glyph.Docs+" Docs: "+ANSIBlue+ui.Link("docs/mysql.md", ui.MySQLThrottleDocURL)+ANSIReset)
+	assert.NotContains(t, output, ANSIDim, "the docs line is not dimmed")
 }
 
 func TestFormatTableProgress_InstantDDL(t *testing.T) {
@@ -867,10 +1046,9 @@ func TestFormatTableProgress_SubPercentRowCopyShowsFraction(t *testing.T) {
 	assert.NotContains(t, output, " 0%")
 }
 
-// A Spirit row-copy reports its detail string and a structured ETA. The CLI
-// renders the ETA from the structured field (the same source and FormatETA the
-// PR comment uses), so the two surfaces show an identical "Rows … · ETA …" line
-// even though the detail string itself no longer carries the ETA.
+// A row copy renders its ETA from the structured field (the same source and
+// FormatETA the PR comment uses), so the two surfaces show an identical
+// "Rows … · ETA …" line.
 func TestFormatTableProgress_RowCopyShowsStructuredETA(t *testing.T) {
 	tp := TableProgress{
 		TableName:       "users",
@@ -880,7 +1058,6 @@ func TestFormatTableProgress_RowCopyShowsStructuredETA(t *testing.T) {
 		RowsTotal:       100_000,
 		PercentComplete: 45,
 		ETASeconds:      340,
-		ProgressDetail:  "45000/100000 45% copyRows",
 	}
 
 	output := FormatTableProgress(tp)
@@ -915,38 +1092,61 @@ func TestFormatTableProgress_FailedRetryableKeepsProgress(t *testing.T) {
 }
 
 func TestFormatTableProgress_EstimateExceeded(t *testing.T) {
-	t.Run("structured progress", func(t *testing.T) {
-		tp := TableProgress{
-			TableName:       "users",
-			ChangeType:      "alter",
-			Status:          state.Apply.Running,
-			RowsCopied:      145000,
-			RowsTotal:       100000,
-			PercentComplete: 145,
-		}
+	tp := TableProgress{
+		TableName:       "users",
+		ChangeType:      "alter",
+		Status:          state.Apply.Running,
+		RowsCopied:      145000,
+		RowsTotal:       100000,
+		PercentComplete: 145,
+	}
 
-		output := FormatTableProgress(tp)
-		assert.Contains(t, output, ui.ProgressBarActivity()+" Finalizing copy")
-		assert.Contains(t, output, "Rows copied: 145,000 so far")
-		assert.Contains(t, output, ui.EstimateExceededTooltip)
-		assert.NotContains(t, output, "145%")
-		assert.NotContains(t, output, "100%")
-		assert.NotContains(t, output, "100,000 / 100,000")
-	})
+	output := FormatTableProgress(tp)
+	assert.Contains(t, output, ui.ProgressBarActivity()+" Finalizing copy")
+	assert.Contains(t, output, "Rows copied: 145,000 so far")
+	assert.Contains(t, output, ui.EstimateExceededTooltip)
+	assert.NotContains(t, output, "145%")
+	assert.NotContains(t, output, "100%")
+	assert.NotContains(t, output, "100,000 / 100,000")
+}
 
-	t.Run("parsed Spirit progress", func(t *testing.T) {
-		tp := TableProgress{
-			TableName:      "users",
-			ChangeType:     "alter",
-			Status:         state.Apply.Running,
-			ProgressDetail: "145000/100000 100% copyRows ETA TBD",
-		}
+// A table whose copy has passed the engine's estimate is still an in-progress
+// block, so it ends like one: a blank line before the next table, and the
+// per-shard rows when the table is sharded. Without the blank line the next
+// table's header reads as a continuation of the finalizing table's notes.
+func TestFormatTableProgress_EstimateExceededEndsLikeEveryBlock(t *testing.T) {
+	finalizing := TableProgress{
+		TableName:       "customers",
+		ChangeType:      "alter",
+		Status:          state.Apply.Running,
+		DDL:             "ALTER TABLE `customers` MODIFY COLUMN `created_at` timestamp NOT NULL",
+		RowsCopied:      103150850,
+		RowsTotal:       100000000,
+		PercentComplete: 103,
+	}
+	queued := TableProgress{
+		TableName:  "deposits",
+		ChangeType: "alter",
+		Status:     state.Apply.Pending,
+		DDL:        "ALTER TABLE `deposits` ADD INDEX `idx_state`(`state`)",
+	}
 
-		output := FormatTableProgress(tp)
-		assert.Contains(t, output, ui.ProgressBarActivity()+" Finalizing copy")
-		assert.Contains(t, output, "Rows copied: 145,000 so far")
-		assert.NotContains(t, output, "100%")
-	})
+	output := FormatTableProgress(finalizing) + FormatTableProgress(queued)
+
+	tooltip := ui.EstimateExceededTooltip + ANSIReset + "\n"
+	require.Contains(t, output, tooltip)
+	assert.Contains(t, output, tooltip+"\n"+indentTable+progressSymbol("alter")+"deposits: ⏳ Queued",
+		"a blank line separates the finalizing table from the next one")
+
+	sharded := finalizing
+	sharded.Shards = []ShardProgress{
+		{Shard: "-80", Status: state.Apply.Running, RowsCopied: 51575425, RowsTotal: 50000000, PercentComplete: 103},
+		{Shard: "80-", Status: state.Apply.Running, RowsCopied: 51575425, RowsTotal: 50000000, PercentComplete: 103},
+	}
+	shardedOutput := FormatTableProgress(sharded)
+	assert.Contains(t, shardedOutput, "Shards: 2")
+	assert.Contains(t, shardedOutput, "-80")
+	assert.Contains(t, shardedOutput, "80-")
 }
 
 func TestFormatVSchemaStatus(t *testing.T) {
@@ -986,34 +1186,36 @@ func TestStateColorFunc_PlanetScalePhases(t *testing.T) {
 	}
 }
 
+// Every apply state renders in a color in the status table and has its own
+// progress state line, so no state an operator can see reads as plain text
+// beside the colored ones or falls through to its raw stored name.
+func TestEveryApplyStateHasAColor(t *testing.T) {
+	for _, s := range everyApplyState(t) {
+		assert.NotNilf(t, stateColorFunc(s), "state %q has no status table color", s)
+		assert.NotEqualf(t, s, FormatProgressState(s), "state %q renders its progress line as the raw state", s)
+	}
+}
+
+// everyApplyState returns the value of every state.Apply field, so a state
+// added to the registry is covered without editing a list.
+func everyApplyState(t *testing.T) []string {
+	t.Helper()
+	v := reflect.ValueOf(state.Apply)
+	states := make([]string, 0, v.NumField())
+	for i := range v.NumField() {
+		s := v.Field(i).String()
+		require.NotEmptyf(t, s, "state.Apply.%s is empty", v.Type().Field(i).Name)
+		states = append(states, s)
+	}
+	return states
+}
+
 // Red means "something broke, go fix it" — an operator scanning a status list
 // should be able to trust that red marks a real failure. Operator-initiated
 // terminal states (stopped, cancelled, reverted) are deliberate outcomes and
 // render orange instead, so a routine revert never reads as a failure.
 func TestStateColorsReserveRedForFailure(t *testing.T) {
-	allStates := []string{
-		state.Apply.Pending,
-		state.Apply.Running,
-		state.Apply.RunningDegraded,
-		state.Apply.WaitingForDeploy,
-		state.Apply.WaitingForCutover,
-		state.Apply.Recovering,
-		state.Apply.CuttingOver,
-		state.Apply.RevertWindow,
-		state.Apply.SkippingRevert,
-		state.Apply.Reverting,
-		state.Apply.Completed,
-		state.Apply.Failed,
-		state.Apply.FailedRetryable,
-		state.Apply.Stopped,
-		state.Apply.Cancelled,
-		state.Apply.Reverted,
-		state.Apply.PreparingBranch,
-		state.Apply.ApplyingBranchChanges,
-		state.Apply.ValidatingBranch,
-		state.Apply.CreatingDeployRequest,
-		state.Apply.ValidatingDeployRequest,
-	}
+	allStates := everyApplyState(t)
 	for _, s := range allStates {
 		if fn := stateColorFunc(s); fn != nil {
 			colored := fn(state.Label(s))
@@ -1074,4 +1276,85 @@ func TestFormatTableProgressOperatorHaltedBars(t *testing.T) {
 	})
 	assert.Contains(t, failed, "❌ Failed")
 	assert.Contains(t, failed, ui.ColorRed)
+}
+
+// Every task state other than running renders its own table row. A state that
+// fell through to the running row would show a table as "Running..." when it
+// is waiting on an operator, reverted, or otherwise not moving at all. The
+// running row has two shapes, so each state is rendered both ways: with no
+// counters it says "Running...", and with row counters it draws a copy bar
+// and names the state on a "Status:" line that no other row prints.
+func TestFormatTableProgress_EveryStateHasItsOwnRow(t *testing.T) {
+	bare := TableProgress{TableName: "users", ChangeType: "alter"}
+	counted := TableProgress{TableName: "users", ChangeType: "alter", RowsCopied: 400, RowsTotal: 1000, PercentComplete: 40}
+
+	bare.Status = state.Task.Running
+	require.Contains(t, FormatTableProgress(bare), "Running...")
+	counted.Status = state.Task.Running
+	require.Contains(t, FormatTableProgress(counted), "40.00%")
+
+	v := reflect.ValueOf(state.Task)
+	for i := range v.NumField() {
+		status := v.Field(i).String()
+		require.NotEmpty(t, status, "state.Task.%s is empty", v.Type().Field(i).Name)
+		if status == state.Task.Running {
+			continue
+		}
+		t.Run(status, func(t *testing.T) {
+			bare.Status = status
+			assert.NotContainsf(t, FormatTableProgress(bare), "Running...",
+				"state.Task.%s renders as a running table", v.Type().Field(i).Name)
+
+			counted.Status = status
+			assert.NotContainsf(t, FormatTableProgress(counted), "Status: ",
+				"state.Task.%s with row counters renders as a running copy", v.Type().Field(i).Name)
+		})
+	}
+}
+
+// A table whose deploy is deferred reads as waiting for the deploy, the same
+// words the PR comment uses, rather than as a copy that is still running. The
+// row keeps the layout every phase row shares: the DDL, a blank line, then
+// the shard list. Should a table in this state carry row counters, they do
+// not bring back a copy bar or a rows line.
+func TestFormatTableProgress_WaitingForDeploy(t *testing.T) {
+	output := ansiEscape.ReplaceAllString(FormatTableProgress(TableProgress{
+		TableName:       "users",
+		ChangeType:      "alter",
+		Status:          state.Task.WaitingForDeploy,
+		DDL:             "ALTER TABLE `users` ADD COLUMN `nickname` varchar(64)",
+		RowsCopied:      400,
+		RowsTotal:       1000,
+		PercentComplete: 40,
+		Shards: []ShardProgress{
+			{Shard: "-80", Status: state.Task.WaitingForDeploy},
+			{Shard: "80-", Status: state.Task.WaitingForDeploy},
+		},
+	}), "")
+
+	assert.Contains(t, output, "users: ⏸️ Waiting for deploy\n")
+	assert.NotContains(t, output, "Running...")
+	assert.NotContains(t, output, "🟦", "the counters do not render a copy bar")
+	assert.NotContains(t, output, "Rows: 400", "the counters do not render copy progress")
+	assert.Contains(t, output, "ADD COLUMN `nickname` varchar(64);\n\n"+indentDetail+"Shards: 2",
+		"the DDL, a blank line, then the shard list, as every phase row lays them out")
+}
+
+func TestThrottleReferenceRequiresActiveRecognizedSignal(t *testing.T) {
+	for _, status := range []string{state.Task.Running, state.Task.Checksumming} {
+		t.Run(status, func(t *testing.T) {
+			table := TableProgress{Status: status, Throttled: true, ThrottleReason: "redo-aware 4 > 3"}
+			assert.Contains(t, FormatThrottleReference([]TableProgress{table}), ui.MySQLThrottleDocURL)
+		})
+	}
+
+	for _, table := range []TableProgress{
+		{Status: state.Task.Running, ThrottleReason: "redo-aware 4 > 3"},
+		{Status: state.Task.Running, Throttled: true, ThrottleReason: "unknown"},
+		{Status: state.Task.Running, Throttled: true},
+		{Status: state.Task.Completed, Throttled: true, ThrottleReason: "redo-aware 4 > 3"},
+		{Status: state.Task.Stopped, Throttled: true, ThrottleReason: "redo-aware 4 > 3"},
+	} {
+		assert.Empty(t, FormatThrottleReference([]TableProgress{table}))
+	}
 }

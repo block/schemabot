@@ -97,7 +97,6 @@ func TestDrainedFailureKeepsLastObservedCopyPosition(t *testing.T) {
 		RowsCopied:     42000,
 		RowsTotal:      50000,
 		Progress:       84,
-		ProgressDetail: "42000/50000 84% copyRows",
 		ETASeconds:     12,
 		Throttled:      true,
 		ThrottleReason: "replica lag",
@@ -115,17 +114,14 @@ func TestDrainedFailureKeepsLastObservedCopyPosition(t *testing.T) {
 	assert.Equal(t, int64(42000), tp.RowsCopied)
 	assert.Equal(t, int64(50000), tp.RowsTotal)
 	assert.Equal(t, 84, tp.Progress)
-	assert.Equal(t, "42000/50000 84% copyRows", tp.ProgressDetail)
 	assert.Zero(t, tp.ETASeconds)
 	assert.False(t, tp.Throttled)
 	assert.Empty(t, tp.ThrottleReason)
 }
 
 // A completed schema change copied everything, so the drained outcome reports
-// a full bar with the row total reconciled to the copied count — the count is
-// ground truth once the copy finished, and a full bar contradicted by its own
-// rows line would misreport a change that landed. The mid-copy detail line is
-// dropped: its stale percentage would contradict the completed state.
+// a full bar. Its last live counters were read before the copy finished, so
+// the row total stays the estimate rather than the count the copy had reached.
 func TestDrainedCompletionReportsFullProgressWithLastCounters(t *testing.T) {
 	eng := New(Config{})
 	rm := registerRunningSchemaChange(eng)
@@ -135,14 +131,13 @@ func TestDrainedCompletionReportsFullProgressWithLastCounters(t *testing.T) {
 	rm.ddls = []string{"ALTER TABLE `users` ADD COLUMN `email` varchar(255) NULL"}
 	rm.tableNamespace = map[string]string{"users": "testdb"}
 	rm.lastLiveTables = []engine.TableProgress{{
-		Namespace:      "testdb",
-		Table:          "users",
-		DDL:            "ALTER TABLE `users` ADD COLUMN `email` varchar(255) NULL",
-		State:          "copyRows",
-		RowsCopied:     49000,
-		RowsTotal:      50000,
-		Progress:       98,
-		ProgressDetail: "49000/50000 98% copyRows",
+		Namespace:  "testdb",
+		Table:      "users",
+		DDL:        "ALTER TABLE `users` ADD COLUMN `email` varchar(255) NULL",
+		State:      "copyRows",
+		RowsCopied: 49000,
+		RowsTotal:  50000,
+		Progress:   98,
 	}}
 	eng.mu.Unlock()
 
@@ -156,9 +151,8 @@ func TestDrainedCompletionReportsFullProgressWithLastCounters(t *testing.T) {
 	assert.Equal(t, string(engine.StateCompleted), tp.State)
 	assert.Equal(t, 100, tp.Progress)
 	assert.Equal(t, int64(49000), tp.RowsCopied)
-	assert.Equal(t, int64(49000), tp.RowsTotal,
-		"the estimated total reconciles to the copied count once the copy is complete")
-	assert.Empty(t, tp.ProgressDetail)
+	assert.Equal(t, int64(50000), tp.RowsTotal,
+		"a count short of the estimate keeps the estimate as the finished table's size")
 }
 
 // Draining an engine that is not tracking any schema change changes nothing:

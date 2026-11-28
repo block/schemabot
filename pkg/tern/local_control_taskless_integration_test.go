@@ -135,6 +135,58 @@ func dispatchQueuedApply(t *testing.T, stor storage.Storage, client *LocalClient
 	return apply
 }
 
+// A stored plan is admitted only when every step is executable; rejection
+// happens before apply or task rows are created.
+func TestLocalClientApplyRejectsWholePlanWithBlockedStepBeforeCreatingWork(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	_, dsn := setupMySQLContainer(t)
+	setupStorageSchema(t, dsn)
+	cleanupTasks(t, dsn)
+	cleanupTestTables(t, dsn)
+	stor := createStorage(t, dsn)
+	defer utils.CloseAndLog(stor)
+	client, engineRecorder := newTasklessControlClient(t, dsn, stor)
+	ctx := t.Context()
+	reason := "requires privileges unavailable to the engine"
+	plan := &storage.Plan{
+		PlanIdentifier: fmt.Sprintf("plan-blocked-admission-%d", time.Now().UnixNano()),
+		Database:       "testdb",
+		DatabaseType:   storage.DatabaseTypeMySQL,
+		Deployment:     "testdb",
+		Environment:    localClientTestEnvironment,
+		CreatedAt:      time.Now(),
+		Namespaces: map[string]*storage.NamespacePlanData{
+			"testdb": {Tables: []storage.TableChange{
+				{Table: "users", DDL: "ALTER TABLE users ADD COLUMN name VARCHAR(255)", Operation: "alter"},
+				{Table: "users", DDL: "ALTER TABLE users ADD COLUMN email VARCHAR(255)", Operation: "alter", ExecutionMode: engine.ExecutionModeBlocked, ModeReason: reason},
+			}},
+		},
+	}
+	planID, err := stor.Plans().Create(ctx, plan)
+	require.NoError(t, err)
+	plan.ID = planID
+
+	resp, err := client.Apply(ctx, &ternv1.ApplyRequest{
+		PlanId: plan.PlanIdentifier, Database: "testdb", Type: storage.DatabaseTypeMySQL,
+		Environment: localClientTestEnvironment,
+	})
+	require.NoError(t, err)
+	assert.False(t, resp.Accepted)
+	assert.Equal(t, plan.BlockedApplyError().Error(), resp.ErrorMessage)
+	assert.Empty(t, engineRecorder.recorded())
+	storedApply, err := stor.Applies().GetByPlan(ctx, plan.ID)
+	require.NoError(t, err)
+	assert.Nil(t, storedApply)
+
+	cleanApply := dispatchQueuedApply(t, stor, client, []storage.TableChange{
+		{Table: "accounts", DDL: "ALTER TABLE accounts ADD COLUMN name VARCHAR(255)", Operation: "alter"},
+	})
+	assert.Equal(t, state.Apply.Pending, cleanApply.State)
+}
+
 // requireControlRequestStatus asserts the durable control request for the apply
 // operation reached the given status — the signal that the operator retry loop
 // has stopped re-running the request.
@@ -144,6 +196,21 @@ func requireControlRequestStatus(t *testing.T, stor storage.Storage, applyID int
 	require.NoError(t, err)
 	require.NotNil(t, req, "the %s control request must exist", operation)
 	assert.Equal(t, want, req.Status, "the %s control request must be %s", operation, want)
+}
+
+// requireOutrunCancelSettled asserts a cancel the schema change outran resolved
+// as a command that did not take effect, carrying the reason the PR comment's
+// not-applied notice renders. Resolving it as applied would tell the operator
+// the change was taken back when it is live on the target.
+func requireOutrunCancelSettled(t *testing.T, stor storage.Storage, applyID int64) {
+	t.Helper()
+	req, err := stor.ControlRequests().GetByOperation(t.Context(), applyID, storage.ControlOperationCancel)
+	require.NoError(t, err)
+	require.NotNil(t, req, "the cancel control request must exist")
+	assert.Equal(t, storage.ControlRequestFailed, req.Status,
+		"a cancel the schema change outran must not resolve as applied")
+	assert.Contains(t, req.ErrorMessage, "the schema change completed before the cancel could take effect")
+	assert.Contains(t, req.ErrorMessage, "the change is live on the target")
 }
 
 // A queued apply can be claimed by an operator driver before its first drive
@@ -305,9 +372,9 @@ func TestLocalClient_CancelTasklessApplyWithLostApplyLeaseSettlesOperationRow(t 
 	reloaded, err := stor.Applies().Get(ctx, apply.ID)
 	require.NoError(t, err)
 	require.NotNil(t, reloaded)
-	handled, err := client.processPendingCancelControlRequest(opCtx, reloaded)
+	standDown, err := client.processPendingCancelControlRequest(opCtx, reloaded)
 	require.NoError(t, err)
-	require.True(t, handled, "the drive must consume the pending cancel")
+	require.True(t, standDown, "the drive must consume the pending cancel")
 
 	settledOp, err := stor.ApplyOperations().Get(ctx, op.ID)
 	require.NoError(t, err)
@@ -371,9 +438,9 @@ func TestLocalClient_StopTasklessApplyWithLostApplyLeaseSettlesOperationRow(t *t
 	reloaded, err := stor.Applies().Get(ctx, apply.ID)
 	require.NoError(t, err)
 	require.NotNil(t, reloaded)
-	handled, err := client.processPendingStopControlRequest(opCtx, reloaded)
+	standDown, err := client.processPendingStopControlRequest(opCtx, reloaded)
 	require.NoError(t, err)
-	require.True(t, handled, "the drive must consume the pending stop")
+	require.True(t, standDown, "the drive must consume the pending stop")
 
 	settledOp, err := stor.ApplyOperations().Get(ctx, op.ID)
 	require.NoError(t, err)
@@ -531,4 +598,90 @@ func TestLocalClient_CancelStoppedApplySettlesCancelled(t *testing.T) {
 	reclaimed, err := stor.Applies().ClaimApplyByID(ctx, apply.ID, "test-reclaim-"+t.Name())
 	require.NoError(t, err)
 	assert.Nil(t, reclaimed, "a cancelled apply must not be claimable again")
+}
+
+// A stop consumed by a drive that holds only its operation's lease records the
+// stop on the apply's tasks and leaves the apply row alone. Under that lease the
+// apply row belongs to the apply-state projection, so the drive does not
+// attempt a write storage would refuse; it stands down cleanly, and the
+// projection settles the apply and completes the durable request from the
+// operations the drives settle.
+func TestLocalClient_StopUnderOperationLeaseLeavesApplyRowToProjection(t *testing.T) {
+	requireOperationLeaseControlLeavesApplyRow(t, storage.ControlOperationStop, state.Task.Stopped)
+}
+
+// The cancel twin of the stop case above: a cancel consumed under an operation
+// lease alone cancels the apply's tasks and leaves the apply row to the
+// apply-state projection.
+func TestLocalClient_CancelUnderOperationLeaseLeavesApplyRowToProjection(t *testing.T) {
+	requireOperationLeaseControlLeavesApplyRow(t, storage.ControlOperationCancel, state.Task.Cancelled)
+}
+
+func requireOperationLeaseControlLeavesApplyRow(t *testing.T, operation storage.ControlOperation, wantTaskState string) {
+	t.Helper()
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	_, dsn := setupMySQLContainer(t)
+	setupStorageSchema(t, dsn)
+	cleanupTasks(t, dsn)
+	cleanupTestTables(t, dsn)
+
+	ctx := t.Context()
+	stor := createStorage(t, dsn)
+	defer utils.CloseAndLog(stor)
+	client, _ := newTasklessControlClient(t, dsn, stor)
+
+	apply := dispatchQueuedApply(t, stor, client, []storage.TableChange{{
+		Namespace: "testdb",
+		Table:     "users",
+		DDL:       "ALTER TABLE `users` ADD COLUMN operation_lease_note VARCHAR(255)",
+		Operation: "alter",
+	}})
+
+	op, err := stor.ApplyOperations().FindNextApplyOperation(ctx, "op-driver-"+t.Name())
+	require.NoError(t, err)
+	require.NotNil(t, op, "the queued apply's operation row must be claimable")
+	require.Equal(t, apply.ID, op.ApplyID, "the claimed operation row must belong to the dispatched apply")
+
+	switch operation {
+	case storage.ControlOperationStop:
+		resp, err := client.Stop(ctx, &ternv1.StopRequest{ApplyId: apply.ApplyIdentifier, Environment: localClientTestEnvironment})
+		require.NoError(t, err)
+		require.True(t, resp.Accepted)
+	case storage.ControlOperationCancel:
+		resp, err := client.Cancel(ctx, &ternv1.CancelRequest{ApplyId: apply.ApplyIdentifier, Environment: localClientTestEnvironment})
+		require.NoError(t, err)
+		require.True(t, resp.Accepted)
+	default:
+		require.FailNow(t, "unsupported control operation", "operation=%s", operation)
+	}
+	requireControlRequestStatus(t, stor, apply.ID, operation, storage.ControlRequestPending)
+
+	opCtx := storage.WithOperationLease(ctx, op.Lease())
+	reloaded, err := stor.Applies().Get(ctx, apply.ID)
+	require.NoError(t, err)
+	require.NotNil(t, reloaded)
+	var standDown bool
+	if operation == storage.ControlOperationStop {
+		standDown, err = client.processPendingStopControlRequest(opCtx, reloaded)
+	} else {
+		standDown, err = client.processPendingCancelControlRequest(opCtx, reloaded)
+	}
+	require.NoError(t, err, "consuming the request under an operation lease must not attempt the apply row write")
+	assert.True(t, standDown, "the drive must stand down after consuming the request")
+
+	tasks, err := stor.Tasks().GetByApplyID(ctx, apply.ID)
+	require.NoError(t, err)
+	require.Len(t, tasks, 1)
+	assert.Equal(t, wantTaskState, tasks[0].State, "the request must be recorded on the apply's task")
+
+	parent, err := stor.Applies().Get(ctx, apply.ID)
+	require.NoError(t, err)
+	require.NotNil(t, parent)
+	assert.Equal(t, state.Apply.Pending, parent.State,
+		"the apply row belongs to the apply-state projection and must not be written under an operation lease")
+
+	requireControlRequestStatus(t, stor, apply.ID, operation, storage.ControlRequestPending)
 }

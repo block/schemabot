@@ -1,17 +1,22 @@
 package webhook
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	grpccodes "google.golang.org/grpc/codes"
+	grpcstatus "google.golang.org/grpc/status"
 
 	"github.com/block/schemabot/pkg/api"
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/tern"
 	"github.com/block/schemabot/pkg/webhook/action"
 )
 
@@ -63,7 +68,7 @@ func TestApplyCommandCoreTerminalDispositions(t *testing.T) {
 	// An unscoped fan-out apply for a database this deployment does not own is a
 	// deliberate silent no-op, not a failure.
 	t.Run("unowned unscoped fan-out is terminal and silent", func(t *testing.T) {
-		h, mux, comments := newFanOutSkipHandler(t, aggregateLeaderConfig())
+		h, mux, comments := newFanOutSkipHandler(t, aggregateParticipantConfig())
 		serveSchemaConfigForDatabase(t, mux, "orders")
 
 		retry, err := h.applyCommandCore(t.Context(), "octocat/hello-world", 1, "staging", "", 12345, "hubot", CommandResult{Action: action.Apply})
@@ -71,6 +76,23 @@ func TestApplyCommandCoreTerminalDispositions(t *testing.T) {
 		require.NoError(t, err)
 		assert.False(t, retry, "a non-owning fan-out skip is the command's terminal answer, not a retryable failure")
 		assert.Empty(t, comments, "the terminal skip must stay silent")
+	})
+
+	// The aggregate leader answers for a database its registry lacks, and
+	// that answer is as terminal as the silent skip: the same config stays
+	// unregistered until an operator registers the database, so re-driving
+	// would only re-post the comment.
+	t.Run("leader answer for an unregistered database is terminal", func(t *testing.T) {
+		h, mux, comments := newFanOutSkipHandler(t, aggregateLeaderConfig())
+		serveSchemaConfigForDatabase(t, mux, "orders")
+
+		retry, err := h.applyCommandCore(t.Context(), "octocat/hello-world", 1, "staging", "", 12345, "hubot", CommandResult{Action: action.Apply})
+
+		require.NoError(t, err)
+		assert.False(t, retry, "the leader's answer is the command's terminal answer, not a retryable failure")
+		body := requireComment(t, comments, "database-not-registered answer")
+		assert.Contains(t, body, "Database Not Registered")
+		assert.Contains(t, body, "`orders`")
 	})
 
 	// A schema-request rejection (database not configured on this server) posts
@@ -85,7 +107,8 @@ func TestApplyCommandCoreTerminalDispositions(t *testing.T) {
 		require.NoError(t, err)
 		assert.False(t, retry, "a config-shape rejection is the command's answer, not a transient failure")
 		body := requireComment(t, comments, "database-not-configured apply error")
-		assert.Contains(t, body, `database &#34;orders&#34; is not configured on this server`)
+		assert.Contains(t, body, "Database Not Configured")
+		assert.Contains(t, body, "`orders`")
 	})
 
 	// Requesting an environment the database does not configure is a targeting
@@ -134,7 +157,7 @@ func TestApplyCommandCoreTransientConfigReadFailureIsRetryable(t *testing.T) {
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{
 			"head": map[string]any{"sha": "abc123", "ref": "feature-branch"},
-			"base": map[string]any{"sha": "def456", "ref": "main"},
+			"base": map[string]any{"sha": "def456", "ref": "main", "repo": map[string]any{"default_branch": "main"}},
 			"user": map[string]any{"login": "testuser"},
 		}))
 	})
@@ -171,6 +194,81 @@ func TestApplyCommandCoreChecksGateEvaluationFailureIsRetryable(t *testing.T) {
 	assert.True(t, retry, "an unevaluated checks gate must be retried")
 }
 
+// A storage failure while reading the database's lock stays retryable, and the
+// PR comment names the database and the next step without the storage error,
+// whose host and driver text stay in the server log.
+func TestApplyCommandCoreLockCheckFailureHidesTheCause(t *testing.T) {
+	const rawCause = "dial tcp 10.1.2.3:3306: connect: connection refused"
+	h, mux, comments := newApplyGateContractHandler(t, &lockStoreStorage{locks: &actorAuthLockStore{getErr: errors.New(rawCause)}})
+	registerCheckStatusRESTHandlers(mux, nil)
+
+	retry, err := h.applyCommandCore(t.Context(), "octocat/hello-world", 1, "staging", "", 12345, "hubot", CommandResult{Action: action.Apply})
+
+	require.Error(t, err)
+	assert.True(t, retry, "an unreadable lock is a transient storage failure a durable driver should re-drive")
+	body := requireComment(t, comments, "lock check failure comment")
+	assert.Contains(t, body, "SchemaBot could not check the lock for `orders`, so the apply did not start. Run the command again; if it fails again, the SchemaBot server logs have the cause.")
+	assert.NotContains(t, body, "dial tcp")
+	assert.NotContains(t, body, "connection refused")
+}
+
+// A GitHub failure while reading the PR's changed files stays retryable, and
+// the PR comment carries the fixed line instead of the request URL and status
+// the GitHub client reports.
+func TestApplyCommandCorePRChangesCheckFailureHidesTheCause(t *testing.T) {
+	h, mux, comments := newFanOutSkipHandler(t, nonAggregateConfig())
+	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
+		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+			"head": map[string]any{"sha": "abc123", "ref": "feature-branch"},
+			"base": map[string]any{"sha": "def456", "ref": "main", "repo": map[string]any{"default_branch": "main"}},
+			"user": map[string]any{"login": "testuser"},
+		}))
+	})
+	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1/files", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+
+	retry, err := h.applyCommandCore(t.Context(), "octocat/hello-world", 1, "staging", "", 12345, "hubot", CommandResult{Action: action.Apply})
+
+	require.Error(t, err)
+	assert.True(t, retry, "an unreadable changed-file list is a transient GitHub failure a durable driver should re-drive")
+	body := requireComment(t, comments, "PR changes check failure comment")
+	assert.Contains(t, body, "SchemaBot could not check the schema changes in this PR for `staging`, so the apply did not start. Run the command again; if it fails again, the SchemaBot server logs have the cause.")
+	assert.NotContains(t, body, "github unavailable")
+	assert.NotContains(t, body, "/repos/octocat/hello-world/pulls/1/files")
+}
+
+// A remote deployment that stays unreachable through the plan retries leaves the
+// apply retryable. The PR comment names the deployment and target the operator
+// configured and carries neither the host nor the transport text.
+func TestApplyCommandCorePlanRemoteUnavailableHidesTheCause(t *testing.T) {
+	const rawCause = "connection error: dial tcp 10.1.2.3:9090: connect: connection refused"
+	cfg := actorAuthTestConfig(false, func(cfg *api.ServerConfig) {
+		db := cfg.Databases["orders"]
+		db.Environments["staging"] = api.EnvironmentConfig{Deployment: "remote", Target: "orders-target"}
+		cfg.Databases["orders"] = db
+		cfg.TernDeployments = api.TernConfig{"remote": {"staging": "remote:9090"}}
+	})
+	store := &lockStoreStorage{locks: &actorAuthLockStore{}}
+	h, mux, comments := newApplyGateContractHandlerWithConfig(t, cfg, store)
+	registerCheckStatusRESTHandlers(mux, nil)
+	registerCurrentBaseSchema(t, mux)
+	remote := &flakyPlanTernClient{failPlans: 100, planErr: grpcstatus.Error(grpccodes.Unavailable, rawCause)}
+	h.service = api.New(store, cfg, map[string]tern.Client{"remote/staging": remote}, testLogger())
+	h.transientPlanRetryDelay = time.Millisecond
+
+	retry, err := h.applyCommandCore(t.Context(), "octocat/hello-world", 1, "staging", "", 12345, "hubot", CommandResult{Action: action.Apply})
+
+	require.Error(t, err)
+	assert.True(t, retry, "an unreachable remote deployment is transient, so a durable driver should re-drive")
+	assert.Positive(t, remote.calls(), "the apply must have reached the plan request")
+	body := requireComment(t, comments, "remote unavailable plan failure comment")
+	assert.Contains(t, body, "SchemaBot could not reach the remote deployment `remote` for target `orders-target`, so the apply did not start. Run the command again once that deployment is healthy; if it fails again, the SchemaBot server logs have the cause.")
+	assert.NotContains(t, body, "dial tcp")
+	assert.NotContains(t, body, "connection refused")
+	assert.NotContains(t, body, "Raw error")
+}
+
 // A failing required check is a verified gate decision, so the apply is
 // terminal for this command delivery rather than retrying the same block.
 func TestApplyCommandCoreChecksGateMeritBlockIsTerminal(t *testing.T) {
@@ -189,7 +287,7 @@ func TestApplyCommandCoreChecksGateMeritBlockIsTerminal(t *testing.T) {
 // later confirmation can still execute the plan the user reviewed.
 func TestApplyConfirmCommandCoreBaseFreshnessFailureIsRetryableAndKeepsPendingLock(t *testing.T) {
 	locks := newApplyConfirmContractLockStore()
-	h, mux, _ := newApplyGateContractHandler(t, &actorAuthStorage{locks: locks})
+	h, mux, _ := newApplyGateContractHandler(t, newApplyConfirmContractStorage(locks))
 	registerCheckStatusRESTHandlers(mux, nil)
 	registerBaseFreshnessRef(t, mux)
 	mux.HandleFunc("GET /repos/octocat/hello-world/compare/base-tip-sha...abc123", func(w http.ResponseWriter, _ *http.Request) {
@@ -208,7 +306,7 @@ func TestApplyConfirmCommandCoreBaseFreshnessFailureIsRetryableAndKeepsPendingLo
 // releasing the observed pending intent lets the PR create a fresh plan.
 func TestApplyConfirmCommandCoreStaleBaseIsTerminalAndReleasesPendingLock(t *testing.T) {
 	locks := newApplyConfirmContractLockStore()
-	h, mux, _ := newApplyGateContractHandler(t, &actorAuthStorage{locks: locks})
+	h, mux, _ := newApplyGateContractHandler(t, newApplyConfirmContractStorage(locks))
 	registerCheckStatusRESTHandlers(mux, nil)
 	registerBaseFreshnessRef(t, mux)
 	mux.HandleFunc("GET /repos/octocat/hello-world/compare/base-tip-sha...abc123", func(w http.ResponseWriter, _ *http.Request) {
@@ -237,14 +335,159 @@ func TestApplyConfirmCommandCoreStaleBaseIsTerminalAndReleasesPendingLock(t *tes
 	assert.Equal(t, []string{"plan_confirm123"}, locks.releasedIfPending)
 }
 
+// A pending lock without a loadable plan cannot attest which environment the
+// operator reviewed. The confirmation fails closed and leaves the intent pinned
+// so an operator can inspect or replace it explicitly.
+func TestApplyConfirmCommandCoreMissingPlanIsTerminalAndKeepsPendingLock(t *testing.T) {
+	locks := newApplyConfirmContractLockStore()
+	h, mux, comments := newApplyGateContractHandler(t, &actorAuthStorage{locks: locks})
+	registerCheckStatusRESTHandlers(mux, nil)
+	registerCurrentBaseSchema(t, mux)
+
+	retry, err := h.applyConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", "", 12345, "hubot", CommandResult{Action: action.ApplyConfirm})
+
+	require.NoError(t, err)
+	assert.False(t, retry, "an unverifiable pending confirmation is a terminal rejection")
+	assert.Empty(t, locks.releasedIfPending, "the unverifiable pending intent must stay pinned")
+	body := requireComment(t, comments, "unverifiable-plan apply-confirm comment")
+	assert.Contains(t, body, "Apply-confirm Refused — Staging")
+	assert.Contains(t, body, "could not verify which environment")
+	assert.Contains(t, body, "nothing was applied")
+	assert.Contains(t, body, "To replace that confirmation with a fresh plan and apply it in one step")
+	assert.Contains(t, body, "```\nschemabot apply -e staging\n```")
+	assert.Contains(t, body, "_Requested by @hubot_")
+}
+
+// The rejection posted for a pending confirmation with no loadable plan carries
+// the rejected command's -d scope, tenant, and option flags, so the recovery
+// command it recommends can be pasted as-is.
+func TestApplyConfirmCommandCoreMissingPlanRecoveryCommandKeepsOperatorFlags(t *testing.T) {
+	locks := newApplyConfirmContractLockStore()
+	h, mux, comments := newApplyGateContractHandler(t, &actorAuthStorage{locks: locks})
+	registerCheckStatusRESTHandlers(mux, nil)
+	registerCurrentBaseSchema(t, mux)
+
+	retry, err := h.applyConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", "orders", 12345, "hubot",
+		CommandResult{Action: action.ApplyConfirm, Database: "orders", Tenant: "acme", DeferCutover: true})
+
+	require.NoError(t, err)
+	assert.False(t, retry)
+	body := requireComment(t, comments, "unverifiable-plan apply-confirm comment")
+	assert.Contains(t, body, "**Database**: `orders`")
+	assert.Contains(t, body, "To replace that confirmation with a fresh plan and apply it in one step, subject to the environment ordering gate and pausing for `apply-confirm` only if its plan needs it:\n\n```\nschemabot apply -e staging -d orders --tenant acme --defer-cutover\n```")
+}
+
+// A prior environment with pending changes blocks the confirm as a terminal
+// answer: the durable delivery must not re-drive it, and the primary plan stays
+// pinned for when the prior environment is clean again.
+func TestApplyConfirmCommandCorePriorEnvironmentBlockIsTerminalAndKeepsPendingLock(t *testing.T) {
+	locks := newApplyConfirmContractLockStore()
+	store := newApplyConfirmContractStorage(locks)
+	store.plan.Environment = "production"
+	store.checks = &sequenceCheckStore{results: []*storage.Check{{
+		Environment: "staging", DatabaseType: "mysql", DatabaseName: "orders", HeadSHA: "abc123",
+		Status: checkStatusCompleted, Conclusion: checkConclusionActionRequired, HasChanges: true,
+	}}}
+	h, mux, comments := newApplyGateContractHandlerWithConfig(t, promotionOrderedContractConfig(), store)
+	registerCheckStatusRESTHandlers(mux, nil)
+	registerCurrentBaseSchema(t, mux)
+
+	retry, err := h.applyConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "production", "", 12345, "hubot", CommandResult{Action: action.ApplyConfirm})
+
+	require.NoError(t, err)
+	assert.False(t, retry, "a prior environment with pending changes is the command's answer, not a transient failure")
+	assert.Empty(t, locks.released, "an ordering block must not release the pending lock")
+	assert.Empty(t, locks.releasedIfPending, "an ordering block must not conditionally release the pending lock")
+	assert.Equal(t, "plan_confirm123", locks.locks[0].PendingPlanID)
+	assert.Contains(t, requireComment(t, comments, "prior environment block comment"), "Apply staging first")
+}
+
+// Failure to read a prior environment leaves promotion ordering unevaluated,
+// so the durable delivery retries while preserving the exact primary plan.
+func TestApplyConfirmCommandCorePriorEnvironmentReadFailureIsRetryableAndKeepsPendingLock(t *testing.T) {
+	locks := newApplyConfirmContractLockStore()
+	store := newApplyConfirmContractStorage(locks)
+	store.plan.Environment = "production"
+	store.checks = &applyConfirmErrorCheckStore{err: errors.New("check storage unavailable")}
+	h, mux, _ := newApplyGateContractHandlerWithConfig(t, promotionOrderedContractConfig(), store)
+	registerCheckStatusRESTHandlers(mux, nil)
+	registerCurrentBaseSchema(t, mux)
+
+	retry, err := h.applyConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "production", "", 12345, "hubot", CommandResult{Action: action.ApplyConfirm})
+
+	require.Error(t, err)
+	assert.True(t, retry, "an unevaluated promotion gate must be re-driven")
+	assert.Empty(t, locks.released, "a gate read failure must not release the pending lock")
+	assert.Empty(t, locks.releasedIfPending, "a gate read failure must not conditionally release the pending lock")
+	assert.Equal(t, "plan_confirm123", locks.locks[0].PendingPlanID)
+}
+
+// promotionOrderedContractConfig adds a production environment behind staging
+// so the confirm-time environment ordering gate has a prior environment to
+// consult.
+func promotionOrderedContractConfig() *api.ServerConfig {
+	return actorAuthTestConfig(false, func(cfg *api.ServerConfig) {
+		db := cfg.Databases["orders"]
+		db.Environments["production"] = api.EnvironmentConfig{DSN: "root@tcp(localhost)/orders"}
+		cfg.Databases["orders"] = db
+		cfg.EnvironmentOrder = []string{"staging", "production"}
+	})
+}
+
+// lockStoreStorage is empty storage that serves its own lock store.
+type lockStoreStorage struct {
+	emptyStorage
+	locks storage.LockStore
+}
+
+func (s *lockStoreStorage) Locks() storage.LockStore { return s.locks }
+
 func newApplyGateContractHandler(t *testing.T, store storage.Storage) (*Handler, *http.ServeMux, <-chan string) {
+	return newApplyGateContractHandlerWithConfig(t, actorAuthTestConfig(false), store)
+}
+
+func newApplyGateContractHandlerWithConfig(t *testing.T, cfg *api.ServerConfig, store storage.Storage) (*Handler, *http.ServeMux, <-chan string) {
 	t.Helper()
 	client, mux := setupGitHubServer(t)
 	registerApplyDiscoveryEndpoints(t, mux, "orders")
 	comments := make(chan string, 10)
 	mux.HandleFunc("POST /repos/octocat/hello-world/issues/1/comments", commentRecorder(t, comments))
-	h := actorAuthStorageTestHandler(actorAuthTestConfig(false), store, ghclient.NewInstallationClient(client, testLogger()))
+	h := actorAuthStorageTestHandler(cfg, store, ghclient.NewInstallationClient(client, testLogger()))
 	return h, mux, comments
+}
+
+type applyConfirmContractStorage struct {
+	*actorAuthStorage
+	checks storage.CheckStore
+}
+
+func (s *applyConfirmContractStorage) Checks() storage.CheckStore {
+	if s.checks != nil {
+		return s.checks
+	}
+	return s.actorAuthStorage.Checks()
+}
+
+type applyConfirmErrorCheckStore struct {
+	storage.CheckStore
+	err error
+}
+
+func (s *applyConfirmErrorCheckStore) Get(_ context.Context, _ string, _ int, _, _, _ string) (*storage.Check, error) {
+	return nil, s.err
+}
+
+func newApplyConfirmContractStorage(locks *actorAuthLockStore) *applyConfirmContractStorage {
+	return &applyConfirmContractStorage{actorAuthStorage: &actorAuthStorage{
+		locks: locks,
+		plan: &storage.Plan{
+			PlanIdentifier: "plan_confirm123",
+			Database:       "orders",
+			DatabaseType:   storage.DatabaseTypeMySQL,
+			Environment:    "staging",
+			HeadSHA:        "abc123",
+		},
+	}}
 }
 
 func newApplyConfirmContractLockStore() *actorAuthLockStore {

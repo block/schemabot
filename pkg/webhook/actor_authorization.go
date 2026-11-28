@@ -157,6 +157,72 @@ func (h *Handler) enforcePRCommandActorAuthorization(
 	return false, nil
 }
 
+// applyAuthorizationForPlanComment returns who may run `schemabot apply` for
+// database via repo, for the plan comment to show next to its apply command.
+// It returns nil when the comment has nothing to say: PR command authorization
+// is off, or reader may already run the apply. reader is the person the
+// comment answers: whoever commented the plan command, or the PR author on an
+// auto-plan.
+//
+// It runs the same check the apply gate does, so on top of the config read it
+// asks GitHub for reader's membership in each configured team until one
+// includes reader, reusing any membership this delivery has already read. When
+// that check cannot be evaluated, the list renders without naming reader: it is
+// still true, and it names whom to ask. Only a completed check that denies
+// reader for not being on the list names them as unable to run the apply.
+func (h *Handler) applyAuthorizationForPlanComment(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, database, reader string) *templates.ApplyAuthorizationData {
+	if h.service == nil || !h.service.Config().PRCommandAuthorizationEnabled() {
+		return nil
+	}
+	operators, others := h.service.Config().PRCommandAuthorizedPrincipals(repo, database)
+	auth := &templates.ApplyAuthorizationData{OperatorPrincipals: operators, OtherPrincipals: others}
+	if strings.TrimSpace(reader) == "" {
+		h.logger.Debug("plan comment lists who can apply because it has no reader to check",
+			"repo", repo, "pr", pr, "database", database)
+		return auth
+	}
+	result, err := h.authorizePRCommandActor(ctx, client, reader, repo, database)
+	if err != nil {
+		h.logger.Warn("plan comment lists who can apply because the reader's apply authorization could not be checked",
+			"repo", repo, "pr", pr, "database", database, "reader", reader,
+			"reason", result.Reason, "error", err)
+		return auth
+	}
+	if result.Allowed {
+		h.logger.Debug("plan comment omits who can apply because the reader may run the apply",
+			"repo", repo, "pr", pr, "database", database, "reader", reader,
+			"matched_principal", result.MatchedPrincipal)
+		return nil
+	}
+	if result.Reason != api.ActorAuthReasonNotAuthorized {
+		h.logger.Warn("plan comment lists who can apply without naming the reader because the apply gate denied them for a reason other than not being listed",
+			"repo", repo, "pr", pr, "database", database, "reader", reader,
+			"reason", result.Reason)
+		return auth
+	}
+	h.logger.Debug("plan comment tells the reader they cannot run the apply and lists who can",
+		"repo", repo, "pr", pr, "database", database, "reader", reader,
+		"reason", result.Reason)
+	auth.DeniedReader = reader
+	return auth
+}
+
+// planCommentReader returns whom a plan comment answers: the requester of a
+// commented plan, or the PR author on an auto-plan, which has no requester.
+// It returns "" when the PR author cannot be read.
+func (h *Handler) planCommentReader(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, requestedBy string) string {
+	if requestedBy != "" {
+		return requestedBy
+	}
+	prInfo, err := client.FetchPullRequest(ctx, repo, pr)
+	if err != nil {
+		h.logger.Warn("plan comment cannot read the PR author, so it lists who can apply",
+			"repo", repo, "pr", pr, "error", err)
+		return ""
+	}
+	return prInfo.User
+}
+
 func (h *Handler) authorizePRCommandActor(
 	ctx context.Context,
 	client *ghclient.InstallationClient,
@@ -169,6 +235,12 @@ func (h *Handler) authorizePRCommandActor(
 		return api.ActorAuthorizationResult{Reason: api.ActorAuthReasonMissingServerConfig}, fmt.Errorf("server config is unavailable")
 	}
 	config := h.service.Config()
+	// An App's authority is exactly its command_apps entries. It is decided
+	// before the opt-in check, so turning PR command authorization off never
+	// widens what an App may do, and human principals never apply to an App.
+	if isAppLogin(actor) {
+		return commandAppAuthorization(config, repo, database, actor), nil
+	}
 	// The feature is opt-in; disabled auth preserves existing PR command behavior.
 	if !config.PRCommandAuthorizationEnabled() {
 		return api.ActorAuthorizationResult{Allowed: true, Reason: api.ActorAuthReasonDisabled}, nil
@@ -307,6 +379,28 @@ func (h *Handler) authorizeConfiguredDatabaseActor(
 
 	// No configured user or team authorized this actor.
 	return api.ActorAuthorizationResult{Reason: api.ActorAuthReasonNotAuthorized}, nil
+}
+
+// isAppLogin reports whether a GitHub login belongs to an App. GitHub reserves
+// the "[bot]" suffix for App bot accounts; a person's login cannot contain it.
+func isAppLogin(login string) bool {
+	return strings.HasSuffix(login, "[bot]")
+}
+
+// commandAppAuthorization authorizes an App to run a PR command for database:
+// only when the database lists it in command_apps and accepts repo.
+func commandAppAuthorization(config *api.ServerConfig, repo, database, login string) api.ActorAuthorizationResult {
+	if config.Database(database) == nil {
+		return api.ActorAuthorizationResult{Reason: api.ActorAuthReasonMissingDatabaseConfig}
+	}
+	if !config.IsCommandApp(repo, database, login) {
+		return api.ActorAuthorizationResult{Reason: api.ActorAuthReasonNotAuthorized}
+	}
+	return api.ActorAuthorizationResult{
+		Allowed:          true,
+		Reason:           api.ActorAuthReasonAllowedCommandApp,
+		MatchedPrincipal: login,
+	}
 }
 
 func actorInAnyTeam(ctx context.Context, client *ghclient.InstallationClient, teams []string, actor string) (bool, string, error) {

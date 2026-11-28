@@ -100,7 +100,7 @@ func TestUpdateCheckRecordForApplyResult_CancelledForwardApplyReleasesOwnership(
 	svc := setupE2EService(t, database)
 	apply := createCancelledCheckApply(t, svc, database, false)
 	storeCancelledOwnedCheck(t, svc, apply, checkStatusInProgress, "")
-	h := NewHandler(svc, nil, nil, testLogger())
+	h := NewHandler(svc, nil, nil, testLogger(), WithInsecureSkipSignatureVerification())
 
 	updated, err := h.updateCheckRecordForApplyResult(t.Context(), cancelledCheckRepo, cancelledCheckPR, apply)
 	require.NoError(t, err)
@@ -125,7 +125,7 @@ func TestUpdateCheckRecordForApplyResult_CancelledForwardApplyWithCompletedTaskR
 	createCancelledCheckTask(t, svc, apply, "task-cancelled-completed", state.Task.Completed)
 	createCancelledCheckTask(t, svc, apply, "task-cancelled-sibling", state.Task.Cancelled)
 	storeCancelledOwnedCheck(t, svc, apply, checkStatusInProgress, "")
-	h := NewHandler(svc, nil, nil, testLogger())
+	h := NewHandler(svc, nil, nil, testLogger(), WithInsecureSkipSignatureVerification())
 
 	updated, err := h.updateCheckRecordForApplyResult(t.Context(), cancelledCheckRepo, cancelledCheckPR, apply)
 	require.NoError(t, err)
@@ -160,7 +160,7 @@ func TestReconcileStaleChecks_CancelledOwnedFailureReleasesOnce(t *testing.T) {
 	client.BaseURL = baseURL
 	setupFakeGitHubForPlan(t, mux, nil, "", database)
 	installClient := ghclient.NewInstallationClient(client, testLogger())
-	h := NewHandler(svc, &fakeClientFactory{client: installClient}, nil, testLogger())
+	h := NewHandler(svc, &fakeClientFactory{client: installClient}, nil, testLogger(), WithInsecureSkipSignatureVerification())
 
 	require.NoError(t, h.reconcileStaleChecks(t.Context(), installClient, cancelledCheckRepo, cancelledCheckPR))
 	check := loadCancelledCheck(t, svc, database)
@@ -184,7 +184,7 @@ func TestUpdateCheckRecordForApplyResult_CancelledRollbackRetainsOwnership(t *te
 	svc := setupE2EService(t, database)
 	apply := createCancelledCheckApply(t, svc, database, true)
 	storeCancelledOwnedCheck(t, svc, apply, checkStatusInProgress, "")
-	h := NewHandler(svc, nil, nil, testLogger())
+	h := NewHandler(svc, nil, nil, testLogger(), WithInsecureSkipSignatureVerification())
 
 	updated, err := h.updateCheckRecordForApplyResult(t.Context(), cancelledCheckRepo, cancelledCheckPR, apply)
 	require.NoError(t, err)
@@ -231,7 +231,7 @@ func TestE2EPlanCancelledApplyWithEarlierFailedApplyCompletedTaskStaysBlocked(t 
 	client.BaseURL = baseURL
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{}, "", database)
 	installClient := ghclient.NewInstallationClient(client, testLogger())
-	h := NewHandler(svc, &fakeClientFactory{client: installClient}, nil, testLogger())
+	h := NewHandler(svc, &fakeClientFactory{client: installClient}, nil, testLogger(), WithInsecureSkipSignatureVerification())
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{comment: "schemabot plan -e staging", isPR: true}, nil)
 	rr := httptest.NewRecorder()
@@ -243,7 +243,7 @@ func TestE2EPlanCancelledApplyWithEarlierFailedApplyCompletedTaskStaysBlocked(t 
 		assert.Contains(t, body, "Schema Change Reconciliation Required")
 		assert.NotContains(t, body, "refreshed as passing")
 	case <-time.After(webhookIntegrationPollDeadline):
-		t.Fatal("timed out waiting for reconciliation comment")
+		require.FailNow(t, "timed out waiting for reconciliation comment")
 	}
 
 	check := loadCancelledCheck(t, svc, database)
@@ -330,7 +330,7 @@ func TestUpdateCheckRecordForApplyResult_CancelledForwardApplyRepairsCheckOwnedB
 	apply := createCancelledCheckApply(t, svc, database, false)
 	require.Greater(t, apply.ID, earlierID)
 	storeCancelledOwnedCheck(t, svc, earlier, checkStatusCompleted, checkConclusionFailure)
-	h := NewHandler(svc, nil, nil, testLogger())
+	h := NewHandler(svc, nil, nil, testLogger(), WithInsecureSkipSignatureVerification())
 
 	updated, err := h.updateCheckRecordForApplyResult(t.Context(), cancelledCheckRepo, cancelledCheckPR, apply)
 	require.NoError(t, err)
@@ -362,7 +362,7 @@ func TestE2EPlanCancelledApplyWithNoManagedFilesConvergesPassing(t *testing.T) {
 	client.BaseURL = baseURL
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{}, "", database)
 	installClient := ghclient.NewInstallationClient(client, testLogger())
-	h := NewHandler(svc, &fakeClientFactory{client: installClient}, nil, testLogger())
+	h := NewHandler(svc, &fakeClientFactory{client: installClient}, nil, testLogger(), WithInsecureSkipSignatureVerification())
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{comment: "schemabot plan -e staging", isPR: true}, nil)
 	rr := httptest.NewRecorder()
@@ -372,10 +372,10 @@ func TestE2EPlanCancelledApplyWithNoManagedFilesConvergesPassing(t *testing.T) {
 
 	select {
 	case body := <-result.comments:
-		assert.Contains(t, body, "No Managed Schema Changes")
+		assert.Contains(t, body, "No Schema Files Changed")
 		assert.Contains(t, body, "refreshed as passing")
 	case <-time.After(webhookIntegrationPollDeadline):
-		t.Fatal("timed out waiting for passing convergence comment")
+		require.FailNow(t, "timed out waiting for passing convergence comment")
 	}
 
 	check := loadCancelledCheck(t, svc, database)
@@ -383,6 +383,65 @@ func TestE2EPlanCancelledApplyWithNoManagedFilesConvergesPassing(t *testing.T) {
 	assert.Equal(t, checkStatusCompleted, check.Status)
 	assert.Equal(t, checkConclusionSuccess, check.Conclusion)
 	assert.False(t, check.HasChanges)
+	aggregate := waitForStoredAggregate(t, svc, cancelledCheckRepo, cancelledCheckPR, checkStatusCompleted, checkConclusionSuccess)
+	assert.Equal(t, "abc123", aggregate.HeadSHA)
+}
+
+// A PR's only schema change was applied, then removed from the PR and rolled
+// back. The rollback leaves the check blocked as action required and releases
+// its ownership. With no SchemaBot files left in the PR, a plain plan command
+// is the step that clears the block: it finds no apply that still owns the
+// check, refreshes the check as passing, and says so on the PR. This is the
+// step the reconciliation comment names after a rollback.
+func TestE2EPlanAfterRollbackWithNoManagedFilesConvergesPassing(t *testing.T) {
+	database := "webhook_rollback_no_files"
+	svc := setupE2EService(t, database)
+	require.NoError(t, svc.Storage().Checks().Upsert(t.Context(), &storage.Check{
+		Repository:     cancelledCheckRepo,
+		PullRequest:    cancelledCheckPR,
+		HeadSHA:        "oldsha111",
+		Environment:    cancelledCheckEnv,
+		DatabaseType:   storage.DatabaseTypeMySQL,
+		DatabaseName:   database,
+		CheckRunID:     100,
+		HasChanges:     true,
+		Status:         checkStatusCompleted,
+		Conclusion:     checkConclusionActionRequired,
+		BlockingReason: rollbackCompletedBlock.blockingReason,
+		ErrorMessage:   rollbackCompletedBlock.message,
+	}))
+
+	mux := http.NewServeMux()
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	client := gh.NewClient(nil)
+	baseURL, err := url.Parse(server.URL + "/")
+	require.NoError(t, err)
+	client.BaseURL = baseURL
+	result := setupFakeGitHubForPlan(t, mux, map[string]string{}, "", database)
+	installClient := ghclient.NewInstallationClient(client, testLogger())
+	h := NewHandler(svc, &fakeClientFactory{client: installClient}, nil, testLogger(), WithInsecureSkipSignatureVerification())
+
+	req := buildWebhookRequest(t, webhookPayloadOpts{comment: "schemabot plan", isPR: true}, nil)
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	require.Equal(t, http.StatusOK, rr.Code)
+	assert.Contains(t, rr.Body.String(), "multi-env plan started")
+
+	select {
+	case body := <-result.comments:
+		assert.Contains(t, body, "refreshed as passing")
+		assert.NotContains(t, body, "Reconciliation Required", "a rollback that released the check leaves nothing to reconcile")
+	case <-time.After(webhookIntegrationPollDeadline):
+		require.FailNow(t, "timed out waiting for passing convergence comment")
+	}
+
+	check := loadCancelledCheck(t, svc, database)
+	assert.Zero(t, check.ApplyID)
+	assert.Equal(t, checkStatusCompleted, check.Status)
+	assert.Equal(t, checkConclusionSuccess, check.Conclusion)
+	assert.False(t, check.HasChanges)
+	assert.Empty(t, check.BlockingReason)
 	aggregate := waitForStoredAggregate(t, svc, cancelledCheckRepo, cancelledCheckPR, checkStatusCompleted, checkConclusionSuccess)
 	assert.Equal(t, "abc123", aggregate.HeadSHA)
 }

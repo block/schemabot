@@ -6,15 +6,19 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/ui"
 )
 
 const mutesDDL = "ALTER TABLE `mutes` ADD INDEX `created_at`(`created_at`);"
 
-func mutesCell(shard string) ShardCell { return ShardCell{Shard: shard, Table: "mutes", DDL: mutesDDL} }
+func mutesCell(shard string) ShardCell {
+	return ShardCell{Shard: shard, Table: "mutes", Statements: []string{mutesDDL}}
+}
 
 // oneKeyspace wraps a single keyspace's shards and cells the way the webhook
 // builder shapes a single-keyspace apply.
@@ -22,9 +26,17 @@ func oneKeyspace(shards []ShardStatus, cells []ShardCell) []ShardedKeyspace {
 	return []ShardedKeyspace{{Keyspace: "cdb_resolute_sharded", Shards: shards, Cells: cells}}
 }
 
+// withTables gives a single-keyspace apply the per-table rollup lines the
+// webhook builder derives from its shard operations, which the DDL renders under.
+func withTables(keyspaces []ShardedKeyspace, tables ...string) []ShardedKeyspace {
+	for _, table := range tables {
+		keyspaces[0].Tables = append(keyspaces[0].Tables, ShardedTableStatus{Table: table, Status: state.Task.Pending})
+	}
+	return keyspaces
+}
+
 // A uniform sharded apply (every shard the same single change) renders one
-// status table and no per-shard grouping. The DDL is not repeated in the applied
-// comment — it is shown in the plan and apply-gate comments.
+// status table and no per-shard grouping.
 func TestRenderShardedApplyComment_UniformSingleTable(t *testing.T) {
 	out := RenderShardedApplyComment(ShardedApplyData{
 		State: state.Apply.Running, Environment: "staging", Database: "cdb_resolute",
@@ -38,7 +50,126 @@ func TestRenderShardedApplyComment_UniformSingleTable(t *testing.T) {
 	assert.Contains(t, out, "**Shards**: 1 running table copy, 1 queued")
 	assert.Contains(t, out, "| Shard | Status |")
 	assert.NotContains(t, out, "grouped by change", "a uniform apply is not grouped")
-	assert.NotContains(t, out, "```sql", "the applied comment shows status only, not DDL")
+}
+
+// A sharded apply alters mutes on eight shards and runs two operations at a
+// time: two shards copy and six wait their turn. The Shards line states the
+// limit, so the queued shards read as waiting on it rather than stalled. When
+// each shard changes two tables, the limit counts table changes, since two
+// operations at a time is then one shard's worth. Once the apply is done
+// nothing waits its turn and the limit is gone.
+func TestRenderShardedApplyComment_StatesHowManyRunAtOnce(t *testing.T) {
+	shardNames := []string{"-20", "20-40", "40-60", "60-80", "80-a0", "a0-c0", "c0-e0", "e0-"}
+	render := func(applyState string, tablesPerShard int) string {
+		var shards []ShardStatus
+		var cells []ShardCell
+		for i, shard := range shardNames {
+			status := ShardStatus{Shard: shard, Emoji: "⏳", Label: "queued", State: state.ApplyOperation.Pending, CompetesForSlot: true}
+			if i < 2 {
+				status = ShardStatus{Shard: shard, Emoji: "🔄", Label: "running table copy", State: state.ApplyOperation.Running, CompetesForSlot: true}
+			}
+			shards = append(shards, status)
+			cells = append(cells, mutesCell(shard))
+			if tablesPerShard == 2 {
+				cells = append(cells, ShardCell{Shard: shard, Table: "follows", Statements: []string{"ALTER TABLE `follows` ADD COLUMN `muted` tinyint;"}})
+			}
+		}
+		return RenderShardedApplyComment(ShardedApplyData{
+			State: applyState, Environment: "staging", Database: "cdb_resolute",
+			ApplyID: "apply-x", RequestedBy: "morgo", MaxOperationsAtOnce: 2,
+			Keyspaces: oneKeyspace(shards, cells),
+		})
+	}
+
+	assert.Contains(t, render(state.Apply.Running, 1), "**Shards**: 2 running table copy, 6 queued (2 at a time)\n")
+	assert.Contains(t, render(state.Apply.Running, 2), "**Shards**: 2 running table copy, 6 queued (2 table changes at a time)\n")
+	assert.NotContains(t, render(state.Apply.Failed, 1), "at a time", "a finished apply has nothing waiting its turn")
+}
+
+// A sharded apply alters mutes on eight shards and runs two operations at a
+// time. Six shards have landed the change and the last two are copying, so
+// nothing waits on the limit any more and the Shards line no longer states it.
+// With one more shard still queued, the limit is holding it back and the line
+// states it again.
+func TestRenderShardedApplyComment_StatesHowManyRunAtOnceOnlyWhileWorkIsQueued(t *testing.T) {
+	shardNames := []string{"-20", "20-40", "40-60", "60-80", "80-a0", "a0-c0", "c0-e0", "e0-"}
+	render := func(landed int) string {
+		var shards []ShardStatus
+		var cells []ShardCell
+		var progress []ShardProgressData
+		for i, shard := range shardNames {
+			status := ShardStatus{Shard: shard, Emoji: "⏳", Label: "queued", State: state.ApplyOperation.Pending, CompetesForSlot: true}
+			taskState := state.Task.Pending
+			switch {
+			case i < landed:
+				status = ShardStatus{Shard: shard, Emoji: "✅", Label: "completed", State: state.ApplyOperation.Completed}
+				taskState = state.Task.Completed
+			case i < landed+2:
+				status = ShardStatus{Shard: shard, Emoji: "🔄", Label: "running table copy", State: state.ApplyOperation.Running, CompetesForSlot: true}
+				taskState = state.Task.Running
+			}
+			shards = append(shards, status)
+			cells = append(cells, mutesCell(shard))
+			progress = append(progress, ShardProgressData{Shard: shard, Status: taskState})
+		}
+		keyspaces := oneKeyspace(shards, cells)
+		keyspaces[0].Tables = []ShardedTableStatus{{Table: "mutes", Status: state.Task.Running, Shards: progress}}
+		return RenderShardedApplyComment(ShardedApplyData{
+			State: state.Apply.Running, Environment: "staging", Database: "cdb_resolute",
+			ApplyID: "apply-x", RequestedBy: "morgo", MaxOperationsAtOnce: 2,
+			Keyspaces: keyspaces,
+		})
+	}
+
+	assert.Contains(t, render(6), "**Shards**: 6 completed, 2 running table copy\n")
+	assert.Contains(t, render(5), "**Shards**: 5 completed, 2 running table copy, 1 queued (2 at a time)\n")
+}
+
+// A sharded apply that has not started yet reads as queued and says it starts on
+// its own, as a single-database apply does. Once it is running the explanation
+// is gone, since the status line and shard counts then carry the progress.
+func TestRenderShardedApplyComment_PendingExplainsItIsQueued(t *testing.T) {
+	data := ShardedApplyData{
+		State: state.Apply.Pending, Environment: "staging", Database: "cdb_resolute",
+		ApplyID: "apply-x", RequestedBy: "morgo",
+		Keyspaces: withTables(oneKeyspace([]ShardStatus{
+			{Shard: "-80", Emoji: "⏳", Label: "queued — next in order", State: state.ApplyOperation.Pending},
+			{Shard: "80-", Emoji: "⏳", Label: "queued — next in order", State: state.ApplyOperation.Pending},
+		}, []ShardCell{mutesCell("-80"), mutesCell("80-")}), "mutes"),
+	}
+
+	queued := RenderShardedApplyComment(data)
+	assert.Contains(t, queued, "**Status**: Queued — 0 of 1 change applied")
+	assert.Contains(t, queued, queuedApplyExplanation)
+
+	data.State = state.Apply.Running
+	running := RenderShardedApplyComment(data)
+	assert.NotContains(t, running, queuedApplyExplanation)
+}
+
+// A sharded apply shows each table's DDL under its rollup line, as a MySQL or
+// Vitess apply does, so the operator sees what is running without going back to
+// the plan. A table running the same statement on every shard shows it once.
+func TestRenderShardedApplyComment_ShowsEachTablesDDLOnce(t *testing.T) {
+	keyspaces := withTables(oneKeyspace([]ShardStatus{
+		{Shard: "-40", Emoji: "🔄", Label: "running table copy", State: state.ApplyOperation.Running},
+		{Shard: "80-", Emoji: "⏳", Label: "queued — next in order", State: state.ApplyOperation.Pending},
+	}, []ShardCell{mutesCell("-40"), mutesCell("80-")}), "mutes")
+	data := ShardedApplyData{
+		State: state.Apply.Running, Environment: "staging", Database: "cdb_resolute",
+		ApplyID: "apply-x", Keyspaces: keyspaces,
+	}
+
+	for name, out := range map[string]string{
+		"status":  RenderShardedApplyComment(data),
+		"summary": RenderShardedApplySummaryComment(data),
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, 1, strings.Count(out, "```sql"), "a uniform table's DDL renders once:\n%s", out)
+			assert.Contains(t, out, "**`mutes`**: ⏳ Queued\n\n```sql\nALTER TABLE `mutes` ADD INDEX `created_at`(`created_at`)",
+				"the DDL follows the table's rollup line")
+		})
+	}
 }
 
 // A failed shard's error is lifted to the top and shown in its status row.
@@ -49,14 +180,14 @@ func TestRenderShardedApplyComment_FailedSurfacesError(t *testing.T) {
 		ApplyID: "apply-x",
 		Keyspaces: oneKeyspace([]ShardStatus{
 			{Shard: "-40", Emoji: "❌", Label: "failed", State: state.ApplyOperation.Failed, Error: failErr},
-			{Shard: "80-", Emoji: "⏸️", Label: "halted — -40 failed", State: state.ApplyOperation.Pending},
+			{Shard: "80-", Emoji: "⏸️", Label: "not started", State: state.ApplyOperation.Pending},
 		}, []ShardCell{mutesCell("-40"), mutesCell("80-")}),
 	})
 
 	assert.Contains(t, out, "## Schema Change Status")
 	assert.Contains(t, out, "> ❌ **First failure:** shard <code>-40</code> — "+failErr)
 	assert.Contains(t, out, failErr, "the error also appears in the failed shard's row")
-	assert.Contains(t, out, "To retry:")
+	assert.Contains(t, out, presentation.RetryLabel+":")
 }
 
 // An auto-retrying (failed_retryable) shard surfaces its error and the apply
@@ -79,30 +210,33 @@ func TestRenderShardedApplyComment_FailedRetryableSurfacesErrorAndStop(t *testin
 	assert.Contains(t, out, "schemabot stop apply-x")
 }
 
-// When shards diverge, they are still grouped by change signature so the applied
-// comment shows which shards moved together — but the DDL itself is not repeated
-// here (it lives in the plan and apply-gate comments).
+// When shards diverge, they are grouped by change signature so the applied
+// comment shows which shards moved together, and the table's DDL names the
+// shards each distinct statement runs on, as the plan comment does.
 func TestRenderShardedApplyComment_DivergentGroupsByVariant(t *testing.T) {
 	const driftDDL = "ALTER TABLE `mutes` ADD INDEX `created_at`(`created_at`), ADD COLUMN `reason` varchar(255);"
 	out := RenderShardedApplyComment(ShardedApplyData{
 		State: state.Apply.Running, Environment: "staging", Database: "cdb_resolute",
 		ApplyID: "apply-x",
-		Keyspaces: oneKeyspace([]ShardStatus{
+		Keyspaces: withTables(oneKeyspace([]ShardStatus{
 			{Shard: "-40", Emoji: "🔄", Label: "running table copy", State: state.ApplyOperation.Running},
 			{Shard: "40-80", Emoji: "⏳", Label: "queued — next in order", State: state.ApplyOperation.Pending},
-			{Shard: "80-c0", Emoji: "⏳", Label: "waiting for -40", State: state.ApplyOperation.Pending},
+			{Shard: "80-c0", Emoji: "⏳", Label: "queued", State: state.ApplyOperation.Pending},
 		}, []ShardCell{
 			mutesCell("-40"),
-			{Shard: "40-80", Table: "mutes", DDL: driftDDL}, // different signature → its own group
+			{Shard: "40-80", Table: "mutes", Statements: []string{driftDDL}}, // different signature → its own group
 			mutesCell("80-c0"),
-		}),
+		}), "mutes"),
 	})
 
 	assert.Contains(t, out, "Shards diverge — grouped by change:")
 	assert.Contains(t, out, "**shards `-40`, `80-c0`**", "shards sharing the standard change are one group")
 	assert.Contains(t, out, "**shard `40-80`**", "the drifted shard is its own group")
-	assert.NotContains(t, out, "```sql", "the applied comment shows status only, not DDL")
-	assert.NotContains(t, out, driftDDL, "the DDL is not repeated in the applied comment")
+	assert.Equal(t, 2, strings.Count(out, "```sql"), "each distinct statement renders once:\n%s", out)
+	assert.Contains(t, out, "**shards `-40`, `80-c0`**\n```sql\nALTER TABLE `mutes` ADD INDEX `created_at`(`created_at`)",
+		"the standard statement is headed by the shards that run it")
+	assert.Contains(t, out, "**shard `40-80`**\n```sql\nALTER TABLE `mutes`\n    ADD INDEX `created_at`(`created_at`),\n    ADD COLUMN `reason` varchar(255);\n```",
+		"the drifted statement is headed by its shard")
 }
 
 // A wide divergence group states its coverage against the keyspace's shard
@@ -119,7 +253,7 @@ func TestRenderShardedApplyComment_DivergentWideGroupStatesCoverage(t *testing.T
 		cells = append(cells, mutesCell(shard))
 	}
 	shards = append(shards, ShardStatus{Shard: "s15", Emoji: "⏳", Label: "queued — next in order", State: state.ApplyOperation.Pending})
-	cells = append(cells, ShardCell{Shard: "s15", Table: "mutes", DDL: driftDDL})
+	cells = append(cells, ShardCell{Shard: "s15", Table: "mutes", Statements: []string{driftDDL}})
 
 	out := RenderShardedApplyComment(ShardedApplyData{
 		State: state.Apply.Running, Environment: "staging", Database: "cdb_resolute",
@@ -130,14 +264,17 @@ func TestRenderShardedApplyComment_DivergentWideGroupStatesCoverage(t *testing.T
 	assert.Contains(t, out, "**15 of 16 shards**", "the wide group states coverage, not names")
 	assert.NotContains(t, out, "all 16 shards", "a divergent subset never reads as full coverage")
 	assert.Contains(t, out, "**shard `s15`**", "the small group still names its shard inline")
-	assert.Contains(t, out, "| `s00` |", "the group's status table still names every shard")
+	assert.Contains(t, out, "<summary>⏳ 15 queued</summary>", "the wide group's shards collapse under one line per state")
+	assert.Contains(t, out, "s00  s01  s02", "the collapsed line expands into every shard's name")
+	assert.NotContains(t, out, "| `s00` |", "a wide group writes no row per shard")
+	assert.Contains(t, out, "| `s15` |", "the small group keeps its status table")
 }
 
 // A uniform multi-table change set is one group (no spurious "grouped by change"
-// header), and the applied comment shows status only — no DDL.
+// header), and each table's DDL renders once under its own line.
 func TestRenderShardedApplyComment_UniformMultiTableIsOneGroup(t *testing.T) {
 	blocks := func(shard string) ShardCell {
-		return ShardCell{Shard: shard, Table: "blocks", DDL: "ALTER TABLE `blocks` ADD INDEX `created_at`(`created_at`);"}
+		return ShardCell{Shard: shard, Table: "blocks", Statements: []string{"ALTER TABLE `blocks` ADD INDEX `created_at`(`created_at`);"}}
 	}
 	out := RenderShardedApplyComment(ShardedApplyData{
 		State: state.Apply.Running, Environment: "staging", Database: "cdb_resolute",
@@ -150,7 +287,19 @@ func TestRenderShardedApplyComment_UniformMultiTableIsOneGroup(t *testing.T) {
 
 	assert.NotContains(t, out, "grouped by change", "identical multi-table change sets are one group")
 	assert.Contains(t, out, "| Shard | Status |")
-	assert.NotContains(t, out, "```sql", "the applied comment shows status only, not DDL")
+
+	withRollups := RenderShardedApplyComment(ShardedApplyData{
+		State: state.Apply.Running, Environment: "staging", Database: "cdb_resolute",
+		ApplyID: "apply-x",
+		Keyspaces: withTables(oneKeyspace([]ShardStatus{
+			{Shard: "-40", Emoji: "🔄", Label: "running table copy", State: state.ApplyOperation.Running},
+			{Shard: "80-", Emoji: "⏳", Label: "queued — next in order", State: state.ApplyOperation.Pending},
+		}, []ShardCell{mutesCell("-40"), blocks("-40"), mutesCell("80-"), blocks("80-")}), "mutes", "blocks"),
+	})
+	assert.Equal(t, 2, strings.Count(withRollups, "```sql"), "one DDL block per table:\n%s", withRollups)
+	assert.Less(t, strings.Index(withRollups, "ADD INDEX `created_at`(`created_at`)"), strings.Index(withRollups, "**`blocks`**"),
+		"the mutes DDL renders under the mutes line, before the blocks line")
+	assert.Contains(t, withRollups, "**`blocks`**: ⏳ Queued\n\n```sql\nALTER TABLE `blocks` ADD INDEX", "the blocks DDL renders under its line")
 }
 
 // An apply spanning several keyspaces renders one section per keyspace in
@@ -164,7 +313,7 @@ func TestRenderShardedApplyComment_MultiKeyspaceSections(t *testing.T) {
 			{
 				Keyspace: "cdb_resolute",
 				Shards:   []ShardStatus{{Shard: "-", Emoji: "✅", Label: "completed", State: state.ApplyOperation.Completed}},
-				Cells:    []ShardCell{{Shard: "-", Table: "outcomes", DDL: "ALTER TABLE `outcomes` ADD COLUMN `verdict` varchar(32);"}},
+				Cells:    []ShardCell{{Shard: "-", Table: "outcomes", Statements: []string{"ALTER TABLE `outcomes` ADD COLUMN `verdict` varchar(32);"}}},
 			},
 			{
 				Keyspace: "cdb_resolute_sharded",
@@ -199,7 +348,7 @@ func TestRenderShardedApplyComment_MultiKeyspaceFailureLifted(t *testing.T) {
 			{
 				Keyspace: "cdb_resolute",
 				Shards:   []ShardStatus{{Shard: "-", Emoji: "✅", Label: "completed", State: state.ApplyOperation.Completed}},
-				Cells:    []ShardCell{{Shard: "-", Table: "outcomes", DDL: "ALTER TABLE `outcomes` ADD COLUMN `verdict` varchar(32);"}},
+				Cells:    []ShardCell{{Shard: "-", Table: "outcomes", Statements: []string{"ALTER TABLE `outcomes` ADD COLUMN `verdict` varchar(32);"}}},
 			},
 			{
 				Keyspace: "cdb_resolute_sharded",
@@ -283,15 +432,94 @@ func TestRenderShardedApplySummaryComment_FailedSurfacesErrorAndRetry(t *testing
 		ApplyID: "apply-x",
 		Keyspaces: oneKeyspace([]ShardStatus{
 			{Shard: "-40", Emoji: "❌", Label: "failed", State: state.ApplyOperation.Failed, Error: failErr},
-			{Shard: "80-", Emoji: "⏸️", Label: "halted — -40 failed", State: state.ApplyOperation.Pending},
+			{Shard: "80-", Emoji: "⏸️", Label: "not started", State: state.ApplyOperation.Pending},
 		}, []ShardCell{mutesCell("-40"), mutesCell("80-")}),
 	})
 
 	assert.Contains(t, out, "## ❌ Schema Change Failed — Staging")
 	assert.NotContains(t, out, "Applied successfully", "a failed apply writes no success line")
 	assert.Contains(t, out, "> ❌ **First failure:** shard <code>-40</code> — "+failErr)
-	assert.Contains(t, out, "| `80-` | ⏸️ halted — -40 failed |", "halted siblings keep their final state in the results")
-	assert.Contains(t, out, "To retry:")
+	assert.Contains(t, out, "| `80-` | ⏸️ not started |", "siblings that never started keep their final state in the results")
+	assert.Contains(t, out, presentation.RetryLabel+":")
+}
+
+// A completed sharded apply's summary has the regular summary's shape: the
+// outcome and shard counts stay in view, and the keyspace, table, DDL, and
+// VSchema detail folds into a collapsed block labelled the way the regular
+// summary labels it. A failed one leaves that detail open, since it is where
+// the reader finds which shard to look at.
+func TestRenderShardedApplySummaryComment_CompletedCollapsesDetail(t *testing.T) {
+	shards := []ShardStatus{
+		{Shard: "-40", Emoji: "✅", Label: "completed", State: state.ApplyOperation.Completed},
+		{Shard: "80-", Emoji: "✅", Label: "completed", State: state.ApplyOperation.Completed},
+	}
+	cells := []ShardCell{mutesCell("-40"), mutesCell("80-")}
+	out := RenderShardedApplySummaryComment(ShardedApplyData{
+		State: state.Apply.Completed, Environment: "staging", Database: "cdb_resolute",
+		ApplyID:        "apply-x",
+		Keyspaces:      oneKeyspace(shards, cells),
+		VSchemaChanges: []apitypes.VSchemaChange{{Namespace: "cdb_resolute_sharded", Status: "applied"}},
+	})
+
+	const label = "<details><summary>Apply details (1 table, 1 VSchema update)</summary>"
+	require.Contains(t, out, label)
+	open := strings.Index(out, label)
+	assert.Less(t, strings.Index(out, "**Shards**: 2 completed"), open, "shard counts stay above the collapsed detail")
+	assert.Greater(t, strings.Index(out, "#### Keyspace `cdb_resolute_sharded`"), open, "the keyspace section is inside the block")
+	assert.Greater(t, strings.Index(out, "**VSchema**: Applied"), open, "the VSchema line is inside the block")
+	assert.Greater(t, strings.LastIndex(out, "</details>"), strings.Index(out, "**VSchema**: Applied"), "the block closes after the VSchema line")
+	assert.Equal(t, label, "<details><summary>"+completedSummaryDetailsLabel(ApplyStatusCommentData{
+		Tables:         []TableProgressData{{Namespace: "cdb_resolute_sharded", TableName: "mutes"}},
+		VSchemaChanges: []apitypes.VSchemaChange{{Namespace: "cdb_resolute_sharded"}},
+	})+"</summary>", "a sharded summary labels its detail the way a regular one does")
+
+	shards[0] = ShardStatus{Shard: "-40", Emoji: "❌", Label: "failed", State: state.ApplyOperation.Failed, Error: "boom"}
+	failed := RenderShardedApplySummaryComment(ShardedApplyData{
+		State: state.Apply.Failed, Environment: "staging", Database: "cdb_resolute",
+		ApplyID: "apply-x", Keyspaces: oneKeyspace(shards, cells),
+	})
+	assert.NotContains(t, failed, "Apply details (", "a failed summary keeps its detail open")
+	assert.Contains(t, failed, "#### Keyspace `cdb_resolute_sharded`")
+}
+
+// A completed sharded apply across two keyspaces folds both keyspace sections
+// into one collapsed block, labelled with the tables of both.
+func TestRenderShardedApplySummaryComment_CompletedCollapsesEveryKeyspace(t *testing.T) {
+	completed := []ShardStatus{{Shard: "-80", Emoji: "✅", Label: "completed", State: state.ApplyOperation.Completed}}
+	out := RenderShardedApplySummaryComment(ShardedApplyData{
+		State: state.Apply.Completed, Environment: "staging", Database: "cdb_resolute",
+		ApplyID: "apply-x",
+		Keyspaces: []ShardedKeyspace{
+			{Keyspace: "cdb_resolute_sharded", Shards: completed, Cells: []ShardCell{mutesCell("-80")}},
+			{Keyspace: "cdb_resolute_lookup", Shards: completed, Cells: []ShardCell{{Shard: "-80", Table: "mutes_lookup", Statements: []string{mutesDDL}}}},
+		},
+	})
+
+	const label = "<details><summary>Apply details (2 tables)</summary>"
+	require.Contains(t, out, label)
+	assert.Equal(t, 1, strings.Count(out, "<details><summary>Apply details ("), "both keyspaces share one block")
+	open := strings.Index(out, label)
+	closeAt := strings.LastIndex(out, "</details>")
+	for _, keyspace := range []string{"cdb_resolute_sharded", "cdb_resolute_lookup"} {
+		section := strings.Index(out, "#### Keyspace `"+keyspace+"`")
+		assert.Greater(t, section, open, "keyspace %s is inside the block", keyspace)
+		assert.Less(t, section, closeAt, "keyspace %s is inside the block", keyspace)
+	}
+}
+
+// A completed sharded apply with no table and no VSchema detail has nothing to
+// fold, so its summary carries no empty collapsed block.
+func TestRenderShardedApplySummaryComment_CompletedWithNoDetailStaysExpanded(t *testing.T) {
+	out := RenderShardedApplySummaryComment(ShardedApplyData{
+		State: state.Apply.Completed, Environment: "staging", Database: "cdb_resolute",
+		ApplyID: "apply-x",
+		Keyspaces: oneKeyspace([]ShardStatus{
+			{Shard: "-40", Emoji: "✅", Label: "completed", State: state.ApplyOperation.Completed},
+		}, nil),
+	})
+
+	assert.NotContains(t, out, "<details>")
+	assert.NotContains(t, out, "Apply details (")
 }
 
 // A completed rollback's terminal summary keeps the rollback vocabulary in both
@@ -308,6 +536,10 @@ func TestRenderShardedApplySummaryComment_Rollback(t *testing.T) {
 
 	assert.Contains(t, out, "Rolled back successfully — the schema change has been reverted.")
 	assert.NotContains(t, out, "Schema Change Status")
+
+	const label = "<details><summary>Apply details (1 table)</summary>"
+	require.Contains(t, out, label, "a completed rollback folds its detail like a completed apply")
+	assert.Greater(t, strings.Index(out, "#### Keyspace `cdb_resolute_sharded`"), strings.Index(out, label))
 }
 
 // A cancelled sharded apply's terminal summary is permanent: it offers no
@@ -395,8 +627,9 @@ func TestRenderShardedApplyComment_VSchemaSection(t *testing.T) {
 		VSchemaChanges: []apitypes.VSchemaChange{{Namespace: "cdb_resolute_sharded", Status: "applying", Diff: "--- current\n+++ new\n+ vindex hash"}},
 	})
 
-	assert.Contains(t, out, "### VSchema")
-	assert.Contains(t, out, "**`cdb_resolute_sharded`**: Applying...")
+	assert.Contains(t, out, "**VSchema**: Applying...")
+	assert.Greater(t, strings.Index(out, "**VSchema**: Applying..."), strings.Index(out, "#### Keyspace `cdb_resolute_sharded`"),
+		"the VSchema change renders inside its keyspace's section")
 	assert.Contains(t, out, "```diff\n--- current\n+++ new\n+ vindex hash\n```",
 		"the stored plan's diff renders as a diff block under the keyspace entry")
 }
@@ -417,8 +650,7 @@ func TestRenderShardedApplySummaryComment_VSchemaSectionAndPluralGrammar(t *test
 
 	assert.Contains(t, out, "Applied successfully — your schema changes are live!",
 		"a table change plus a VSchema update reads as plural")
-	assert.Contains(t, out, "### VSchema")
-	assert.Contains(t, out, "**`cdb_resolute_sharded`**: Applied")
+	assert.Contains(t, out, "**VSchema**: Applied")
 }
 
 // The outcome line's grammar counts distinct (keyspace, table) pairs and
@@ -503,7 +735,7 @@ func TestRenderShardedApplyComment_TableLinesReplaceShardTable(t *testing.T) {
 	})
 
 	assert.Contains(t, out, "**`mutes`**: 🔄 Row copy in progress")
-	assert.Contains(t, out, "└ shards: ◐ -40 45% · ⏳ 80-", "the in-flight table carries the compact shard summary")
+	assert.Contains(t, out, "- Shards: 2 (1 copying, 1 queued)\n  - ◉ `-40`: 45%\n  - ○ `80-`: queued\n", "the in-flight table lists its shards")
 	assert.NotContains(t, out, "| Shard | Status |", "a healthy uniform keyspace renders no per-shard table")
 }
 
@@ -529,12 +761,40 @@ func TestRenderShardedApplyComment_TableCopyProgressBar(t *testing.T) {
 		}},
 	})
 
-	assert.Contains(t, out, "**`mutes`**: "+ui.ProgressBarRowCopy(62)+" 62%")
+	assert.Contains(t, out, "**`mutes`**: "+ui.ProgressBarRowCopy(62)+" 62.38%")
 	assert.Contains(t, out, "- Rows: 914,707 / 1,466,232 · ETA: 3m 15s")
-	assert.Contains(t, out, "└ shards: ◐ -40 71% · ◐ 80- 54%", "the shard summary stays below the rows line")
+	assert.Contains(t, out, "- Rows: 914,707 / 1,466,232 · ETA: 3m 15s\n- Shards: 2 (2 copying)\n  - ◉ `-40`: 71%\n  - ◉ `80-`: 54%\n",
+		"the shard list sits below the rows line, the shards in their own order")
 	assert.NotContains(t, out, "Row copy in progress", "the bar replaces the state phrase")
 	assert.NotContains(t, out, "across", "full coverage needs no disclosure")
 	assert.NotContains(t, out, "62% (", "full coverage carries no headline qualifier")
+}
+
+// A copying table with one shard held back by the throttler keeps the ETA of
+// its slowest unthrottled shard (presentation.ShardedTableETA), and reads as
+// throttled with the engine's reason, the way the CLI reads it, so the
+// operator still sees the held-back shard.
+func TestRenderShardedApplyComment_TableCopyThrottledShard(t *testing.T) {
+	out := RenderShardedApplyComment(ShardedApplyData{
+		State: state.Apply.Running, Environment: "staging", Database: "commerce",
+		ApplyID: "apply-x",
+		Keyspaces: []ShardedKeyspace{{
+			Keyspace: "commerce_sharded",
+			Tables: []ShardedTableStatus{{
+				Table: "orders", Status: state.Task.Running,
+				RowsCopied: 914707, RowsTotal: 1466232, ETASeconds: 195,
+				ShardsReporting: 2, Throttled: true, ThrottleReason: "replica-lag 5s >= 2s",
+				Shards: []ShardProgressData{
+					{Shard: "-40", Status: state.Task.Running, PercentComplete: 71},
+					{Shard: "80-", Status: state.Task.Running, PercentComplete: 54},
+				},
+			}},
+		}},
+	})
+
+	assert.Contains(t, out, "**`orders`**: "+ui.ProgressBarRowCopy(62)+" 62.38% (throttled)")
+	assert.Contains(t, out, "- Rows: 914,707 / 1,466,232 · ETA: 3m 15s")
+	assert.Contains(t, out, "- Rows: 914,707 / 1,466,232 · ETA: 3m 15s\n- ℹ️ _Throttled: replica-lag 5s >= 2s_\n")
 }
 
 // While later dispatch waves have yet to start, the summed figures cover only
@@ -559,9 +819,57 @@ func TestRenderShardedApplyComment_TableCopyPartialCoverageDisclosed(t *testing.
 		}},
 	})
 
-	assert.Contains(t, out, "**`mutes`**: "+ui.ProgressBarRowCopy(62)+" 62% (1 of 2 shards)")
+	assert.Contains(t, out, "**`mutes`**: "+ui.ProgressBarRowCopy(62)+" 62.38% (1 of 2 shards)")
 	assert.Contains(t, out, "- Rows: 914,707 / 1,466,232 across 1 of 2 shards · ETA: ≥ 3m 15s")
-	assert.Contains(t, out, "└ shards: ◐ -40 62% · ⏳ 80-", "the shard summary stays below the rows line")
+	assert.Contains(t, out, "- Shards: 2 (1 copying, 1 queued)\n  - ◉ `-40`: 62%\n  - ○ `80-`: queued\n", "the shard list sits below the rows line")
+}
+
+// A copying table carries its planned size beside its rows. With every shard
+// reporting the line matches the single-deployment one; while later waves
+// have yet to start, the size names the whole table's shard span so it does
+// not read as the size of the reporting shards alone. The coverage and the
+// span both count the plan's shards, which can exceed the shard operations
+// attached so far.
+func TestRenderShardedApplyComment_TableCopyShowsPlannedSize(t *testing.T) {
+	render := func(reporting, plannedShards int, second ShardProgressData) string {
+		return RenderShardedApplyComment(ShardedApplyData{
+			State: state.Apply.Running, Environment: "staging", Database: "cdb_resolute",
+			ApplyID: "apply-x",
+			Keyspaces: []ShardedKeyspace{{
+				Keyspace: "cdb_resolute_sharded",
+				Tables: []ShardedTableStatus{{
+					Table: "mutes", Status: state.Task.Running,
+					RowsCopied: 914707, RowsTotal: 1466232, ETASeconds: 195,
+					ShardsReporting: reporting,
+					EstimatedBytes:  new(int64(23_400_000_000)),
+					PlannedShards:   plannedShards,
+					Shards: []ShardProgressData{
+						{Shard: "-40", Status: state.Task.Running, PercentComplete: 62},
+						second,
+					},
+				}},
+			}},
+		})
+	}
+
+	full := render(2, 2, ShardProgressData{Shard: "80-", Status: state.Task.Running, PercentComplete: 54})
+	assert.Contains(t, full, "- Rows: 914,707 / 1,466,232 · ~23.4 GB · ETA: 3m 15s\n")
+
+	partial := render(1, 2, ShardProgressData{Shard: "80-", Status: state.Task.Pending})
+	assert.Contains(t, partial, "- Rows: 914,707 / 1,466,232 across 1 of 2 shards · ~23.4 GB across all 2 shards · ETA: ≥ 3m 15s\n")
+
+	stillAttaching := render(1, 4, ShardProgressData{Shard: "40-80", Status: state.Task.Pending})
+	assert.Contains(t, stillAttaching, "**`mutes`**: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 62.38% (1 of 4 shards)\n")
+	assert.Contains(t, stillAttaching, "- Rows: 914,707 / 1,466,232 across 1 of 4 shards · ~23.4 GB across all 4 shards · ETA: ≥ 3m 15s\n",
+		"the rows and the size name the plan's shards, not the operations attached so far")
+
+	attachedAllReporting := render(2, 4, ShardProgressData{Shard: "40-80", Status: state.Task.Running, PercentComplete: 54})
+	assert.Contains(t, attachedAllReporting, "- Rows: 914,707 / 1,466,232 across 2 of 4 shards · ~23.4 GB across all 4 shards · ETA: ≥ 3m 15s\n",
+		"every attached shard reporting is not full coverage while the plan's other shards have yet to attach")
+
+	unrecorded := render(1, 0, ShardProgressData{Shard: "80-", Status: state.Task.Pending})
+	assert.Contains(t, unrecorded, "· ~23.4 GB across all shards ·",
+		"a plan without a shard count names no number")
 }
 
 // A copy past its estimated total with later waves still unreported names the
@@ -611,9 +919,10 @@ func TestRenderShardedApplyComment_TableCopyStarting(t *testing.T) {
 }
 
 // A huge table early in its copy has real rows copied but a fraction that
-// rounds down to zero percent; the line shows a 1% floor so live progress is
-// never misread as a copy that has not begun.
-func TestRenderShardedApplyComment_TableCopySubPercentFloorsAtOne(t *testing.T) {
+// rounds down to zero percent; the bar keeps a one-cell floor and the label
+// shows the fraction, so live progress is never misread as a copy that has
+// not begun.
+func TestRenderShardedApplyComment_TableCopySubPercentShowsFraction(t *testing.T) {
 	out := RenderShardedApplyComment(ShardedApplyData{
 		State: state.Apply.Running, Environment: "staging", Database: "cdb_resolute",
 		ApplyID: "apply-x",
@@ -626,7 +935,7 @@ func TestRenderShardedApplyComment_TableCopySubPercentFloorsAtOne(t *testing.T) 
 		}},
 	})
 
-	assert.Contains(t, out, "**`mutes`**: "+ui.ProgressBarRowCopy(1)+" 1%")
+	assert.Contains(t, out, "**`mutes`**: "+ui.ProgressBarRowCopy(1)+" 0.29%")
 	assert.Contains(t, out, "- Rows: 4,200 / 1,466,232")
 	assert.NotContains(t, out, "Starting copy", "rows are already flowing")
 }
@@ -675,8 +984,8 @@ func TestRenderShardedApplyComment_TableRowsGatedToRunning(t *testing.T) {
 }
 
 // A shard in a failure state promotes the keyspace's per-shard status table
-// back into the section — the failed shard and its halted siblings need naming
-// — below the table rollup lines.
+// back into the section — the failed shard and the siblings it never started
+// need naming — below the table rollup lines.
 func TestRenderShardedApplyComment_ShardFailurePromotesShardTable(t *testing.T) {
 	const failErr = "resolve shard primary for `-40`: context deadline exceeded"
 	out := RenderShardedApplyComment(ShardedApplyData{
@@ -693,7 +1002,7 @@ func TestRenderShardedApplyComment_ShardFailurePromotesShardTable(t *testing.T) 
 			}},
 			Shards: []ShardStatus{
 				{Shard: "-40", Emoji: "❌", Label: "failed", State: state.ApplyOperation.Failed, Error: failErr},
-				{Shard: "80-", Emoji: "⏸", Label: "halted — -40 failed", State: state.ApplyOperation.Pending},
+				{Shard: "80-", Emoji: "⏸", Label: "not started", State: state.ApplyOperation.Pending},
 			},
 			Cells: []ShardCell{mutesCell("-40"), mutesCell("80-")},
 		}},
@@ -702,7 +1011,7 @@ func TestRenderShardedApplyComment_ShardFailurePromotesShardTable(t *testing.T) 
 	assert.Contains(t, out, "**`mutes`**: ❌ Failed")
 	assert.Contains(t, out, "| Shard | Status |", "a failure promotes the per-shard table")
 	assert.Contains(t, out, "| `-40` | ❌ failed — "+failErr+" |")
-	assert.Contains(t, out, "| `80-` | ⏸ halted — -40 failed |")
+	assert.Contains(t, out, "| `80-` | ⏸ not started |")
 }
 
 // Divergent shards keep their grouped per-shard tables below the table rollup
@@ -727,7 +1036,7 @@ func TestRenderShardedApplyComment_DivergenceKeepsGroupedShardTables(t *testing.
 			},
 			Cells: []ShardCell{
 				mutesCell("-40"),
-				{Shard: "80-", Table: "mutes", DDL: driftDDL},
+				{Shard: "80-", Table: "mutes", Statements: []string{driftDDL}},
 			},
 		}},
 	})
@@ -751,7 +1060,7 @@ func TestRenderShardedApplyComment_StatusLineChangeFraction(t *testing.T) {
 		Keyspaces: []ShardedKeyspace{
 			{Keyspace: "cdb_resolute", Tables: []ShardedTableStatus{tbl("outcomes", state.Task.Completed), tbl("verdicts", state.Task.RevertWindow)},
 				Shards: []ShardStatus{{Shard: "-", Emoji: "✅", Label: "completed", State: state.ApplyOperation.Completed}},
-				Cells:  []ShardCell{{Shard: "-", Table: "outcomes", DDL: "ALTER ..."}}},
+				Cells:  []ShardCell{{Shard: "-", Table: "outcomes", Statements: []string{"ALTER ..."}}}},
 			{Keyspace: "cdb_resolute_sharded", Tables: []ShardedTableStatus{tbl("mutes", state.Task.Running)},
 				Shards: []ShardStatus{{Shard: "-40", Emoji: "🔄", Label: "running table copy", State: state.ApplyOperation.Running}},
 				Cells:  []ShardCell{mutesCell("-40")}},
@@ -874,7 +1183,13 @@ func TestShardedTableStatusPhrase_RevertWindowWithoutCheckmark(t *testing.T) {
 // misstates a state the operator has to act on.
 func TestShardedTableStatusPhrase_TerminalStatesNamed(t *testing.T) {
 	assert.Equal(t, "↩️ Reverted", shardedTableStatusPhrase(state.Task.Reverted))
-	assert.Equal(t, "🟡 Waiting for deploy", shardedTableStatusPhrase(state.Task.WaitingForDeploy))
+	assert.Equal(t, "⏸️ Waiting for deploy", shardedTableStatusPhrase(state.Task.WaitingForDeploy))
+}
+
+// A stopped table reads with the stop glyph the comment's title and the CLI's
+// table line use, so a stop looks the same wherever an operator reads it.
+func TestShardedTableStatusPhrase_StoppedUsesTheStopGlyph(t *testing.T) {
+	assert.Equal(t, "⏹️ Stopped", shardedTableStatusPhrase(state.Task.Stopped))
 }
 
 // An apply cancelled after part of the fleet landed must not read as if
@@ -914,8 +1229,8 @@ func TestRenderShardedApplySummaryComment_DivergentOutcomePromotesShardTable(t *
 }
 
 // A failure in one keyspace promotes every keyspace's per-shard status table:
-// the failure halts sibling keyspaces' queued shards too, and their "halted"
-// labels carry the attribution an operator needs to see why nothing is moving.
+// the failed apply never starts sibling keyspaces' queued shards either, and
+// their rows say so, so an operator sees which shards never ran.
 func TestRenderShardedApplyComment_FailurePromotesSiblingKeyspaceShardTables(t *testing.T) {
 	const failErr = "resolve shard primary for `-40`: context deadline exceeded"
 	out := RenderShardedApplyComment(ShardedApplyData{
@@ -937,20 +1252,21 @@ func TestRenderShardedApplyComment_FailurePromotesSiblingKeyspaceShardTables(t *
 					Table: "aliases", Status: state.Task.Pending,
 					Shards: []ShardProgressData{{Shard: "-", Status: state.Task.Pending}},
 				}},
-				Shards: []ShardStatus{{Shard: "-", Emoji: "⏸", Label: "halted — -40 failed", State: state.ApplyOperation.Pending}},
-				Cells:  []ShardCell{{Shard: "-", Table: "aliases", DDL: "ALTER TABLE `aliases` ADD COLUMN `region` varchar(32);"}},
+				Shards: []ShardStatus{{Shard: "-", Emoji: "⏸", Label: "not started", State: state.ApplyOperation.Pending}},
+				Cells:  []ShardCell{{Shard: "-", Table: "aliases", Statements: []string{"ALTER TABLE `aliases` ADD COLUMN `region` varchar(32);"}}},
 			},
 		},
 	})
 
-	assert.Contains(t, out, "| `-` | ⏸ halted — -40 failed |",
-		"the sibling keyspace's shard rows carry the halt attribution")
+	assert.Contains(t, out, "| `-` | ⏸ not started |",
+		"the sibling keyspace's shard rows say they never started")
 }
 
 // Between dispatch waves a partially-landed table aggregates to pending; the
 // table line states the landed coverage so it never regresses to a bare
-// "Queued" after earlier waves finished. An in-flight aggregate stays
-// suffix-free — its compact shard summary already carries the breakdown — and
+// "Queued" after earlier waves finished. An in-flight aggregate, including one
+// waiting on its deploy request or reverting, stays suffix-free — its compact
+// shard summary already carries the breakdown — and
 // the routine wave rollout does not promote the per-shard table.
 func TestRenderShardedApplyComment_PartialLandingStatesCoverage(t *testing.T) {
 	mixed := func(tableStatus, inFlightStatus string) ShardedApplyData {
@@ -969,8 +1285,8 @@ func TestRenderShardedApplyComment_PartialLandingStatesCoverage(t *testing.T) {
 					},
 				}},
 				Shards: []ShardStatus{
-					{Shard: "-40", Emoji: "✅", Label: "completed", State: state.ApplyOperation.Completed},
-					{Shard: "40-80", Emoji: "✅", Label: "completed", State: state.ApplyOperation.Completed},
+					{Shard: "-40", Emoji: "✅", Label: "completed", State: state.ApplyOperation.Completed, Landed: true},
+					{Shard: "40-80", Emoji: "✅", Label: "completed", State: state.ApplyOperation.Completed, Landed: true},
 					{Shard: "80-c0", Emoji: "⏳", Label: "queued — next in order", State: state.ApplyOperation.Pending},
 					{Shard: "c0-", Emoji: "⏳", Label: "queued — next in order", State: state.ApplyOperation.Pending},
 				},
@@ -981,11 +1297,212 @@ func TestRenderShardedApplyComment_PartialLandingStatesCoverage(t *testing.T) {
 
 	betweenWaves := RenderShardedApplyComment(mixed(state.Task.Pending, state.Task.Pending))
 	assert.Contains(t, betweenWaves, "**`mutes`**: ⏳ Queued — applied on 2 of 4 shards")
+	assert.Contains(t, betweenWaves, "**Status**: In Progress — 0 of 1 change applied (done on 2 of 4 shards)",
+		"a change counts only once it lands everywhere, so the status line says how far it has got")
 	assert.NotContains(t, betweenWaves, "| Shard | Status |",
 		"a routine wave rollout does not promote the per-shard table")
 
-	inFlight := RenderShardedApplyComment(mixed(state.Task.Running, state.Task.Running))
-	assert.NotContains(t, inFlight, "applied on",
-		"an in-flight aggregate's shard summary already carries the breakdown")
-	assert.Contains(t, inFlight, "└ shards:")
+	// Waiting on a deploy request and reverting are in flight too, so the
+	// shard summary carries the landed coverage there as well.
+	for _, status := range []string{state.Task.Running, state.Task.WaitingForDeploy, state.Task.Reverting} {
+		inFlight := RenderShardedApplyComment(mixed(status, status))
+		assert.NotContainsf(t, inFlight, "applied on",
+			"a %s aggregate's shard summary already carries the breakdown", status)
+		assert.Containsf(t, inFlight, "- Shards: 4 (", "a %s aggregate lists its shards", status)
+	}
+
+	// A shard that reads as its revert window operation while another of its
+	// changes is still queued has not landed, so it does not count.
+	halfLanded := mixed(state.Task.Pending, state.Task.Pending)
+	halfLanded.Keyspaces[0].Shards[1] = ShardStatus{Shard: "40-80", Emoji: "⏪", Label: "revert window", State: state.ApplyOperation.RevertWindow}
+	assert.Contains(t, RenderShardedApplyComment(halfLanded), "(done on 1 of 4 shards)",
+		"a shard counts as done only once every change it runs has landed")
+}
+
+// A table that changes on only some of the keyspace's shards names them above
+// its DDL, so the statement never reads as running on every shard.
+func TestRenderShardedApplyComment_NamesTheShardsOfAPartialTable(t *testing.T) {
+	blocks := ShardCell{Shard: "-40", Table: "blocks", Statements: []string{"ALTER TABLE `blocks` ADD INDEX `created_at`(`created_at`);"}}
+	out := RenderShardedApplyComment(ShardedApplyData{
+		State: state.Apply.Running, Environment: "staging", Database: "cdb_resolute",
+		ApplyID: "apply-x",
+		Keyspaces: withTables(oneKeyspace([]ShardStatus{
+			{Shard: "-40", Emoji: "🔄", Label: "running table copy", State: state.ApplyOperation.Running},
+			{Shard: "80-", Emoji: "⏳", Label: "queued — next in order", State: state.ApplyOperation.Pending},
+		}, []ShardCell{mutesCell("-40"), blocks, mutesCell("80-")}), "mutes", "blocks"),
+	})
+
+	assert.Contains(t, out, "**`mutes`**: ⏳ Queued\n\n```sql\nALTER TABLE `mutes`", "a table on every shard shows its DDL without a heading")
+	assert.Contains(t, out, "**`blocks`**: ⏳ Queued\n\n**shard `-40`**\n```sql\nALTER TABLE `blocks`", "a table on some shards names them")
+}
+
+// A table copying across shards reads like a Vitess apply: the progress bar
+// aggregated across the shards, the DDL right under it, then the summed rows
+// and the per-shard breakdown.
+func TestRenderShardedApplyComment_CopyingTableReadsLikeVitess(t *testing.T) {
+	keyspaces := oneKeyspace([]ShardStatus{
+		{Shard: "-80", Emoji: "🔄", Label: "running table copy", State: state.ApplyOperation.Running},
+		{Shard: "80-", Emoji: "🔄", Label: "running table copy", State: state.ApplyOperation.Running},
+	}, []ShardCell{mutesCell("-80"), mutesCell("80-")})
+	keyspaces[0].Tables = []ShardedTableStatus{{
+		Table: "mutes", Status: state.Task.Running,
+		RowsCopied: 500, RowsTotal: 1000, ETASeconds: 60, ShardsReporting: 2,
+		Shards: []ShardProgressData{
+			{Shard: "-80", Status: state.Task.Running, PercentComplete: 40},
+			{Shard: "80-", Status: state.Task.Running, PercentComplete: 60},
+		},
+	}}
+
+	out := RenderShardedApplyComment(ShardedApplyData{
+		State: state.Apply.Running, Environment: "staging", Database: "cdb_resolute",
+		ApplyID: "apply-x", Keyspaces: keyspaces,
+	})
+
+	bar := strings.Index(out, "**`mutes`**: 🟦")
+	ddl := strings.Index(out, "```sql\nALTER TABLE `mutes` ADD INDEX")
+	rows := strings.Index(out, "- Rows: 500 / 1,000")
+	shards := strings.Index(out, "- Shards:")
+	require.NotEqual(t, -1, bar, "the aggregated progress bar renders:\n%s", out)
+	assert.Contains(t, out, "50.00%", "the bar aggregates both shards' rows")
+	assert.Less(t, bar, ddl, "the DDL follows the progress bar")
+	assert.Less(t, ddl, rows, "the rows line follows the DDL")
+	assert.Less(t, rows, shards, "the per-shard breakdown comes last")
+}
+
+// The sharded comment formats each statement set once, however many passes it
+// takes to fit the comment, and hands later passes the same blocks.
+func TestShardedDDLFormatterFormatsEachStatementSetOnce(t *testing.T) {
+	formatter := newShardedDDLFormatter("apply-x")
+	statements := []string{"ALTER TABLE `mutes` ADD COLUMN `note` varchar(255);"}
+
+	first := formatter.format(statements)
+	require.Len(t, first, 1)
+	assert.Contains(t, first[0], "ALTER TABLE `mutes`")
+	assert.Contains(t, first[0], "`note`")
+
+	second := formatter.format(statements)
+	require.Len(t, second, 1)
+	assert.Same(t, &first[0], &second[0], "a later pass reuses the blocks already formatted")
+	assert.Len(t, formatter.blocks, 1)
+
+	other := formatter.format([]string{"ALTER TABLE `blocks` ADD INDEX `created_at`(`created_at`);"})
+	require.Len(t, other, 1)
+	assert.Contains(t, other[0], "ALTER TABLE `blocks`")
+	assert.Len(t, formatter.blocks, 2)
+}
+
+// A table with one shard waiting for cutover, one checksumming, and one still
+// copying reads as its progress across all three, not as the phase of its most
+// pressing shard: the bar holds short of complete and the shard list says
+// where each shard stands.
+func TestRenderShardedApplyComment_MixedShardPhasesKeepTheBar(t *testing.T) {
+	out := RenderShardedApplyComment(ShardedApplyData{
+		State: state.Apply.Running, Environment: "staging", Database: "cdb_resolute",
+		ApplyID: "apply-x",
+		Keyspaces: []ShardedKeyspace{{
+			Keyspace: "cdb_resolute_sharded",
+			Tables: []ShardedTableStatus{{
+				Table: "mutes", Status: state.Task.Checksumming, RowsCopied: 2500, RowsTotal: 3000, ShardsReporting: 3,
+				Shards: []ShardProgressData{
+					{Shard: "-40", Status: state.Task.WaitingForCutover, PercentComplete: 100, RowsCopied: 1000, RowsTotal: 1000},
+					{Shard: "40-80", Status: state.Task.Checksumming, PercentComplete: 100, RowsCopied: 1000, RowsTotal: 1000, ChecksumRowsChecked: 250, ChecksumRowsTotal: 1000},
+					{Shard: "80-", Status: state.Task.Running, PercentComplete: 50, RowsCopied: 500, RowsTotal: 1000},
+				},
+			}},
+		}},
+	})
+
+	assert.Contains(t, out, "**`mutes`**: "+ui.ProgressBarRowCopy(83)+" 83%\n", "%s", out)
+	assert.NotContains(t, out, shardedTableStatusPhrase(state.Task.Checksumming))
+	assert.Contains(t, out, "  - ● `-40`: waiting for cutover\n  - ◉ `40-80`: checksumming 25.00% · 250 / 1,000 rows verified\n  - ◉ `80-`: 50.00% · 500 / 1,000 rows\n", "%s", out)
+}
+
+// A table's bar spans every shard it runs on, as a rollout's bar spans its
+// targets: rows copied on the shards that reported count by their rows, and a
+// shard that is queued or has not attached yet counts as nothing. One shard
+// cutting over beside one copying halfway reads 75%, and one verified shard
+// of four reads 25%, never the reporting shard's own figure.
+func TestRenderShardedApplyComment_PhaseBarSpansEveryShard(t *testing.T) {
+	render := func(table ShardedTableStatus) string {
+		return RenderShardedApplyComment(ShardedApplyData{
+			State: state.Apply.Running, Environment: "staging", Database: "shop", ApplyID: "apply-x",
+			Keyspaces: []ShardedKeyspace{{Keyspace: "shop_001", Tables: []ShardedTableStatus{table}}},
+		})
+	}
+
+	out := render(ShardedTableStatus{
+		Table: "orders", Status: state.Task.CuttingOver, RowsCopied: 1500, RowsTotal: 2000, ShardsReporting: 2,
+		Shards: []ShardProgressData{
+			{Shard: "-80", Status: state.Task.CuttingOver, PercentComplete: 100, RowsCopied: 1000, RowsTotal: 1000},
+			{Shard: "80-", Status: state.Task.Running, PercentComplete: 50, RowsCopied: 500, RowsTotal: 1000},
+		},
+	})
+	assert.Contains(t, out, "**`orders`**: "+ui.ProgressBarRowCopy(75)+" 75%\n", "%s", out)
+
+	out = render(ShardedTableStatus{
+		Table: "orders", Status: state.Task.Checksumming, RowsCopied: 1000, RowsTotal: 1000, ShardsReporting: 1, PlannedShards: 4,
+		Shards: []ShardProgressData{
+			{Shard: "-40", Status: state.Task.Checksumming, PercentComplete: 100, RowsCopied: 1000, RowsTotal: 1000, ChecksumRowsChecked: 250, ChecksumRowsTotal: 1000},
+			{Shard: "40-80", Status: state.Task.Pending},
+		},
+	})
+	assert.Contains(t, out, "**`orders`**: "+ui.ProgressBarRowCopy(25)+" 25%\n", "%s", out)
+	assert.Contains(t, out, "- Rows: 1,000 / 1,000 across 1 of 4 shards\n", "%s", out)
+}
+
+// A sharded apply across two keyspaces deferred its cutover. Shard -80 of
+// the second keyspace failed, so SchemaBot stopped the first keyspace's
+// shard at the cutover. The first failure names the shard that failed, not
+// the stopped shard listed before it, and the note under it explains the
+// stopped shard.
+func TestRenderShardedApplySummary_FirstFailureSkipsShardsStoppedAtCutover(t *testing.T) {
+	got := RenderShardedApplySummaryComment(ShardedApplyData{
+		State: state.Apply.Failed, Environment: "production", Database: "shop",
+		Keyspaces: []ShardedKeyspace{
+			{Keyspace: "shop_a", Shards: []ShardStatus{
+				{Shard: "-", Emoji: "⏹️", Label: "stopped at cutover — shop_b/-80 failed; copy saved", State: state.ApplyOperation.Failed, StoppedAtCutover: true, EndedBy: "shop_b/-80"},
+			}},
+			{Keyspace: "shop_b", Shards: []ShardStatus{
+				{Shard: "-80", Emoji: "❌", Label: "failed", State: state.ApplyOperation.Failed, Error: "duplicate key name"},
+			}},
+		},
+	})
+
+	assert.Contains(t, got, "**First failure:** shard <code>-80</code> — duplicate key name")
+	assert.NotContains(t, got, "**First failure:** shard <code>-</code>")
+	assert.Contains(t, got, "> ⏹️ 1 shard stopped at the cutover because <code>shop_b/-80</code> failed. Its copy is saved, so applying again resumes it.")
+}
+
+// A running table whose change copies no rows, such as a CREATE TABLE, reads
+// as applying rather than as a row copy, and its shard list says the same.
+func TestRenderShardedApplyComment_ChangeThatCopiesNoRowsReadsAsApplying(t *testing.T) {
+	data := func(copiesNoRows bool) ShardedApplyData {
+		return ShardedApplyData{
+			State: state.Apply.Running, Environment: "staging", Database: "cdb_resolute",
+			ApplyID: "apply-x",
+			Keyspaces: []ShardedKeyspace{{
+				Keyspace: "cdb_resolute_sharded",
+				Tables: []ShardedTableStatus{{
+					Table: "mutes", Status: state.Task.Running, CopiesNoRows: copiesNoRows,
+					Shards: []ShardProgressData{
+						{Shard: "-80", Status: state.Task.Completed},
+						{Shard: "80-", Status: state.Task.Running},
+					},
+				}},
+				Shards: []ShardStatus{
+					{Shard: "-80", Emoji: "✅", Label: "completed", State: state.ApplyOperation.Completed},
+					{Shard: "80-", Emoji: "🔄", Label: "applying", State: state.ApplyOperation.Running},
+				},
+				Cells: []ShardCell{mutesCell("-80"), mutesCell("80-")},
+			}},
+		}
+	}
+
+	create := RenderShardedApplyComment(data(true))
+	assert.Contains(t, create, "**`mutes`**: 🔄 Applying\n")
+	assert.NotContains(t, create, "Row copy in progress")
+	assert.Contains(t, create, "**Shards**: 1 completed, 1 applying")
+
+	alter := RenderShardedApplyComment(data(false))
+	assert.Contains(t, alter, "**`mutes`**: 🔄 Row copy in progress\n")
 }

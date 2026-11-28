@@ -10,6 +10,8 @@ import (
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
 	"github.com/block/schemabot/pkg/glyph"
+	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // PlansCmd lists recently generated plans, or shows one stored plan's content.
@@ -21,8 +23,14 @@ type PlansCmd struct {
 	PR          int    `help:"Pull request filter; requires --repository" name:"pr"`
 	Last        string `help:"Only show plans created within this window, for example 6h or 2d; by default the list is bounded by --limit alone"`
 	Limit       int    `short:"n" help:"Maximum recent plans to show (default 20, max 200)"`
+	After       string `help:"Show the page that follows this plan ID, the last one a previous page showed; repeat that page's filters"`
+	All         bool   `help:"List every matching plan, requesting each page in turn; with --json the pages merge into one plans array"`
 	JSON        bool   `help:"Output as JSON"`
 }
+
+// allPagesPlansLimit is the page size --all asks for when --limit is not set.
+// The server clamps it to its own cap.
+const allPagesPlansLimit = 200
 
 // Run executes the plans command.
 func (cmd *PlansCmd) Run(g *Globals) error {
@@ -32,7 +40,10 @@ func (cmd *PlansCmd) Run(g *Globals) error {
 	}
 
 	if cmd.PlanIDArg != "" {
-		return showStoredPlan(ep, cmd.PlanIDArg, cmd.JSON)
+		if cmd.After != "" || cmd.All {
+			return fmt.Errorf("--after and --all page the plan list; drop them to show one plan")
+		}
+		return showStoredPlan(ep, cmd.PlanIDArg, cmd.Environment, cmd.JSON)
 	}
 
 	if cmd.PR > 0 && cmd.Repository == "" {
@@ -47,21 +58,30 @@ func (cmd *PlansCmd) Run(g *Globals) error {
 		last = window
 	}
 
+	opts := client.PlansOptions{
+		Limit:       cmd.Limit,
+		Database:    cmd.Database,
+		Environment: cmd.Environment,
+		Repository:  cmd.Repository,
+		PullRequest: cmd.PR,
+		Last:        last,
+		After:       cmd.After,
+	}
 	var result *apitypes.PlansResponse
 	err = withLoading("Loading plans...", !cmd.JSON, func() error {
 		var loadErr error
-		result, loadErr = client.GetPlans(ep, client.PlansOptions{
-			Limit:       cmd.Limit,
-			Database:    cmd.Database,
-			Environment: cmd.Environment,
-			Repository:  cmd.Repository,
-			PullRequest: cmd.PR,
-			Last:        last,
-		})
+		if cmd.All {
+			result, loadErr = getAllPlansPages(ep, opts)
+		} else {
+			result, loadErr = client.GetPlans(ep, opts)
+		}
 		return loadErr
 	})
 	if err != nil {
 		return err
+	}
+	if result.StartingAfter != cmd.After {
+		return fmt.Errorf("the server did not continue after plan %s; it predates paging, so it cannot show the next page", cmd.After)
 	}
 
 	if cmd.JSON {
@@ -81,19 +101,51 @@ func (cmd *PlansCmd) Run(g *Globals) error {
 			BlockedCount: p.BlockedCount,
 		})
 	}
-	templates.WritePlansList(templates.PlansListData{
+	data := templates.PlansListData{
 		Limit:    result.Limit,
 		MaxLimit: result.MaxLimit,
 		HasMore:  result.HasMore,
 		Last:     cmd.Last,
+		After:    cmd.After,
 		Plans:    rows,
-	})
+	}
+	templates.WritePlansList(data)
 	return nil
 }
 
+// getAllPlansPages fetches the first page for opts and requests each next
+// page after the last plan of the one before, until the server reports no
+// more, merging every page into one response. Plans never change once stored,
+// so no page repeats a plan an earlier one listed.
+func getAllPlansPages(endpoint string, opts client.PlansOptions) (*apitypes.PlansResponse, error) {
+	if opts.Limit == 0 {
+		opts.Limit = allPagesPlansLimit
+	}
+	merged, err := client.GetPlans(endpoint, opts)
+	if err != nil {
+		return nil, err
+	}
+	page := merged
+	for page.HasMore && len(page.Plans) > 0 {
+		opts.After = page.Plans[len(page.Plans)-1].PlanID
+		page, err = client.GetPlans(endpoint, opts)
+		if err != nil {
+			return nil, fmt.Errorf("fetch the plans page after plan %s: %w", opts.After, err)
+		}
+		if page.StartingAfter != opts.After {
+			return nil, fmt.Errorf("the server did not continue after plan %s; it predates paging, so --all cannot list every plan", opts.After)
+		}
+		merged.Plans = append(merged.Plans, page.Plans...)
+	}
+	merged.HasMore = false
+	return merged, nil
+}
+
 // showStoredPlan shows one stored plan: its provenance header plus the stored
-// plan content, rendered through the same body a fresh plan uses.
-func showStoredPlan(endpoint, planID string, outputJSON bool) error {
+// plan content, rendered through the same body a fresh plan uses. A non-empty
+// environment is the one the caller expects the plan to belong to, and a plan
+// made for another is refused rather than shown.
+func showStoredPlan(endpoint, planID, environment string, outputJSON bool) error {
 	var result *apitypes.StoredPlanResponse
 	err := withLoading("Loading plan...", !outputJSON, func() error {
 		var loadErr error
@@ -107,6 +159,9 @@ func showStoredPlan(endpoint, planID string, outputJSON bool) error {
 		}
 		return err
 	}
+	if err := checkStoredPlanEnvironment(result, environment); err != nil {
+		return err
+	}
 
 	if outputJSON {
 		return writeJSON(result)
@@ -117,7 +172,7 @@ func showStoredPlan(endpoint, planID string, outputJSON bool) error {
 	fmt.Printf("  Environment: %s\n", result.Environment)
 	fmt.Printf("  Source:      %s\n", planSource(&result.PlanSummaryResponse))
 	if result.HeadSHA != "" {
-		fmt.Printf("  Head SHA:    %s\n", result.HeadSHA)
+		fmt.Printf("  Head SHA:    %s\n", ui.TerminalSafeLine(result.HeadSHA))
 	}
 	fmt.Printf("  Created:     %s\n", result.CreatedAt.Format(time.RFC3339))
 	fmt.Println()
@@ -125,16 +180,31 @@ func showStoredPlan(endpoint, planID string, outputJSON bool) error {
 	return nil
 }
 
+// checkStoredPlanEnvironment refuses a stored plan made for an environment
+// other than the one -e named, so a plan pasted against the wrong environment
+// is never read as that environment's plan. An empty environment accepts any.
+// Both sides are folded before comparing, the way storage folds the environment
+// on write and the list filter folds -e, so "-e Staging" matches a plan stored
+// as "staging" here exactly as it does in the list.
+func checkStoredPlanEnvironment(plan *apitypes.StoredPlanResponse, environment string) error {
+	if environment == "" || storage.CanonicalKey(plan.Environment) == storage.CanonicalKey(environment) {
+		return nil
+	}
+	return fmt.Errorf("plan %s was made for environment %q, not %q; rerun with -e %s", plan.PlanID, plan.Environment, environment, plan.Environment)
+}
+
 // planSource renders a plan's provenance the way the status list renders an
 // apply's source: the short "owner/repo#pr" as an OSC 8 hyperlink to the PR on
 // an interactive terminal (the full URL everywhere else), the repository alone
 // when the plan names no PR, and "ad-hoc" for a plan created without either.
+// Whoever asked for the plan chose its repository and its head SHA, so control
+// runes are removed from both where they are printed.
 func planSource(p *apitypes.PlanSummaryResponse) string {
 	if p.Repository != "" && p.PullRequest > 0 {
 		return templates.PullRequestLink(p.Repository, p.PullRequest)
 	}
 	if p.Repository != "" {
-		return p.Repository
+		return ui.TerminalSafeLine(p.Repository)
 	}
 	return "ad-hoc"
 }
@@ -146,7 +216,7 @@ func planChangeSummary(p *apitypes.PlanSummaryResponse) string {
 	for _, count := range p.ChangeCounts {
 		total += count
 	}
-	if total == 0 && p.VSchemaChangeCount == 0 {
+	if total == 0 && p.VSchemaChangeCount == 0 && p.FinalizeCount == 0 {
 		return "no changes"
 	}
 
@@ -163,6 +233,9 @@ func planChangeSummary(p *apitypes.PlanSummaryResponse) string {
 	}
 	if p.VSchemaChangeCount > 0 {
 		parts = append(parts, fmt.Sprintf("%d vschema", p.VSchemaChangeCount))
+	}
+	if p.FinalizeCount > 0 {
+		parts = append(parts, fmt.Sprintf("%d finalize", p.FinalizeCount))
 	}
 	if p.UnsafeCount > 0 {
 		parts = append(parts, markerWithCount(glyph.Attention, p.UnsafeCount))

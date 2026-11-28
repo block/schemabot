@@ -2,13 +2,17 @@ package tern
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/engine/spirit"
 	"github.com/block/schemabot/pkg/metrics"
+	"github.com/block/schemabot/pkg/panicsafe"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
@@ -41,17 +45,17 @@ import (
 // environment is the dispatch's own environment. It plays no part in what
 // blocks — a namesake's active work on the shared database name still refuses
 // the dispatch — but it decides which released holders the dispatch may later
-// mark superseded (see markSupersededHolders): only work attributable to the
+// mark superseded (see supersededTakeovers): only work attributable to the
 // same environment and target is the dispatch's to take over.
 func (c *LocalClient) checkActiveTaskConflict(ctx context.Context, plan *storage.Plan, environment, dispatchShard string, attachApplyID int64) (blockingTask, []supersededHolder, error) {
 	memo := newConflictScanMemo()
 	for attempt := range 10 {
-		existingTasks, err := c.storage.Tasks().GetByDatabase(ctx, plan.Database)
+		existingTasks, err := c.storage.Tasks().GetNonTerminalByDatabase(ctx, plan.Database)
 		if err != nil {
 			return blockingTask{}, nil, fmt.Errorf("check existing tasks: %w", err)
 		}
 
-		c.logger.Debug("conflict check: found tasks", "count", len(existingTasks), "database", plan.Database, "shard", dispatchShard, "attempt", attempt)
+		c.logger.Debug("conflict check: found non-terminal tasks", "count", len(existingTasks), "database", plan.Database, "shard", dispatchShard, "attempt", attempt)
 
 		blocking, released := c.findBlockingTask(ctx, existingTasks, plan, environment, dispatchShard, attachApplyID, memo)
 		if !blocking.blocks() {
@@ -69,7 +73,12 @@ func (c *LocalClient) checkActiveTaskConflict(ctx context.Context, plan *storage
 				"task_id", blocking.taskIdentifier, "table", blocking.table, "shard", blocking.shard,
 				"apply_id", blocking.applyIdentifier(), "apply_state", blocking.applyStateName(),
 				"attempt", attempt)
-			time.Sleep(100 * time.Millisecond)
+			if err := waitBeforeConflictRetry(ctx); err != nil {
+				c.logger.Info("conflict check: dispatch context ended while waiting to re-check an active task; the dispatch is abandoned without a conflict verdict",
+					"database", plan.Database, "plan_id", plan.PlanIdentifier, "shard", dispatchShard,
+					"task_id", blocking.taskIdentifier, "apply_id", blocking.applyIdentifier(), "attempt", attempt, "error", err)
+				return blockingTask{}, nil, fmt.Errorf("wait to re-check active task %s on database %q: %w", blocking.taskIdentifier, plan.Database, err)
+			}
 			continue
 		}
 
@@ -80,6 +89,24 @@ func (c *LocalClient) checkActiveTaskConflict(ctx context.Context, plan *storage
 			plan.Database, plan.PlanIdentifier, blocking.describe())
 	}
 	return blockingTask{}, nil, nil
+}
+
+// conflictRetryInterval is the floor of each conflict-check retry attempt.
+const conflictRetryInterval = 100 * time.Millisecond
+
+// waitBeforeConflictRetry waits out conflictRetryInterval before the conflict
+// check reads the database's tasks again, and returns the context's error
+// instead when the dispatch is cancelled or times out first, so a caller that
+// has gone away is not held for the rest of the retry budget.
+func waitBeforeConflictRetry(ctx context.Context) error {
+	timer := time.NewTimer(conflictRetryInterval)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 // findBlockingTask checks if any non-terminal task for this database is truly active.
@@ -160,7 +187,7 @@ func (c *LocalClient) findBlockingTask(ctx context.Context, tasks []*storage.Tas
 		}
 
 		// Storage says non-terminal — verify with engine before blocking.
-		if c.tryResolveStaleTask(ctx, t, apply, plan.Database) {
+		if c.tryResolveStaleTask(ctx, t, apply, plan.Database, memo) {
 			continue // Task was stale; engine confirmed it's done.
 		}
 
@@ -183,10 +210,12 @@ func (c *LocalClient) findBlockingTask(ctx context.Context, tasks []*storage.Tas
 // create its apply against the one-active-apply gate.
 //
 // operationTargets caches the operation-row targets read while attributing
-// released holders, exactly as runningCopyTables caches them across one scan.
+// released holders. ownershipBlocks keeps repeated engine probes from logging
+// and counting the same ownership refusal on every retry.
 type conflictScanMemo struct {
 	resting          map[string]restingDecision
 	operationTargets map[int64]string
+	ownershipBlocks  map[string]struct{}
 }
 
 // restingDecision is what one conflict check decided about a stopped task:
@@ -202,7 +231,21 @@ func newConflictScanMemo() *conflictScanMemo {
 	return &conflictScanMemo{
 		resting:          map[string]restingDecision{},
 		operationTargets: map[int64]string{},
+		ownershipBlocks:  map[string]struct{}{},
 	}
+}
+
+// firstOwnershipBlock records that this scan refused to settle t for reason,
+// and reports whether this is the first such refusal. The caller logs and
+// counts a refusal only the first time, so a task re-probed on every retry
+// attempt is reported once per scan.
+func (m *conflictScanMemo) firstOwnershipBlock(t *storage.Task, reason string) bool {
+	key := t.TaskIdentifier + "/" + reason
+	if _, recorded := m.ownershipBlocks[key]; recorded {
+		return false
+	}
+	m.ownershipBlocks[key] = struct{}{}
+	return true
 }
 
 // blockingTask names the active work that refuses a new apply on a database,
@@ -423,6 +466,18 @@ func (c *LocalClient) settleOrphanedTask(ctx context.Context, t *storage.Task, a
 			append(t.LogAttrs(), "apply_id", apply.ApplyIdentifier, "lease_owner", apply.LeaseOwner)...)
 		return
 	}
+	op, err := c.taskOperation(ctx, t)
+	if err != nil {
+		c.logger.Warn("conflict check: orphan candidate's operation lease is unreadable; the task keeps blocking the database",
+			append(t.LogAttrs(), "apply_id", apply.ApplyIdentifier, "error", err)...)
+		return
+	}
+	if op.HasFreshLease(time.Now()) {
+		c.logger.Info("conflict check: orphan candidate's operation has a live drive; the task keeps blocking the database",
+			append(t.LogAttrs(), "apply_id", apply.ApplyIdentifier, "operation_lease_owner", op.LeaseOwner)...)
+		return
+	}
+	ctx = operationLeaseAbsenceContext(ctx, t, op)
 	c.logger.Info("conflict check: settling orphaned task; its apply is terminal so no driver will ever claim the task",
 		append(t.LogAttrs(), "apply_id", apply.ApplyIdentifier, "apply_state", apply.State, "settled_state", settledState)...)
 
@@ -577,17 +632,23 @@ func (c *LocalClient) pendingDriverRequest(ctx context.Context, apply *storage.A
 
 // tryResolveStaleTask checks the engine to see if a non-terminal task is actually done.
 // If the engine reports a terminal state, or reports no active work for a task that
-// storage believes is in-flight, the task is updated in storage and no longer blocks.
-// Resting tasks (Stopped, FailedRetryable) are left untouched.
+// storage believes is in-flight, the task is updated in storage and no longer blocks;
+// a terminal report that maps to a resting state (a retryable failure, or a stop) is
+// stored in that state instead, which keeps blocking like any resting task under a
+// claimable apply. A retryable failure also pauses the apply for retry
+// (pauseStaleApplyForRetry), so its recovery is charged against the retry
+// budget. Resting tasks (Stopped, FailedRetryable) are left untouched.
 //
 // The engine probe answers from this process's own memory of the work: it
 // reports what this process ran, not the task's actual cross-process state. The
-// task's parent apply lease decides whether that memory is authoritative — a
-// fresh lease means a live driver owns the work and the task keeps blocking,
-// and a terminal report is only trusted when the last lease belongs to this
-// process (the completing process's own report).
-// Returns true if the task was resolved (no longer blocking).
-func (c *LocalClient) tryResolveStaleTask(ctx context.Context, t *storage.Task, apply *storage.Apply, database string) bool {
+// task's leases decide whether that memory is authoritative — a fresh lease on
+// its parent apply or on the operation that owns it means a live driver owns
+// the work and the task keeps blocking, and a terminal report is only trusted
+// for a task in flight whose last lease belongs to this process (the
+// completing process's own report; see terminalReportDescribesTask).
+// Returns true if the task was resolved (no longer blocking), which requires
+// the settlement to be durably written; a refused write keeps the task blocking.
+func (c *LocalClient) tryResolveStaleTask(ctx context.Context, t *storage.Task, apply *storage.Apply, database string, memo *conflictScanMemo) bool {
 	eng := c.getEngine()
 	if eng == nil {
 		c.logger.Error("tryResolveStaleTask: engine is nil", t.LogAttrs()...)
@@ -600,6 +661,31 @@ func (c *LocalClient) tryResolveStaleTask(ctx context.Context, t *storage.Task, 
 		metrics.RecordConflictCheckOwnershipBlock(ctx, t.Database, t.DatabaseType, "fresh_lease")
 		return false
 	}
+
+	// A multi-operation drive heartbeats only the operation it holds, so the
+	// parent apply's lease can read stale — or name a leftover owner — while
+	// that drive is live. The operation's own lease is what decides, read the
+	// way the claim path reads it: a fresh one means the drive owns the task,
+	// and a lease that cannot be read cannot rule that drive out.
+	op, err := c.taskOperation(ctx, t)
+	if err != nil {
+		if memo.firstOwnershipBlock(t, "operation_lease_unreadable") {
+			c.logger.Warn("conflict check: failed to read the lease of the operation that owns the task; the task keeps blocking the database",
+				append(t.LogAttrs(), "apply_id", apply.ApplyIdentifier, "error", err)...)
+			metrics.RecordConflictCheckOwnershipBlock(ctx, t.Database, t.DatabaseType, "operation_lease_unreadable")
+		}
+		return false
+	}
+	if op.HasFreshLease(time.Now()) {
+		if memo.firstOwnershipBlock(t, "fresh_operation_lease") {
+			c.logger.Info("conflict check: a live drive holds the lease of the operation that owns the task; the task keeps blocking until that drive settles it",
+				append(t.LogAttrs(), "apply_id", apply.ApplyIdentifier, "apply_lease_owner", apply.LeaseOwner,
+					"apply_operation_id", op.ID, "operation_deployment", op.Deployment, "operation_lease_owner", op.LeaseOwner)...)
+			metrics.RecordConflictCheckOwnershipBlock(ctx, t.Database, t.DatabaseType, "fresh_operation_lease")
+		}
+		return false
+	}
+	settlementCtx := operationLeaseAbsenceContext(ctx, t, op)
 
 	// The raw target credentials (no namespace mapping) are correct here
 	// because per-namespace resolution only exists for MySQL, whose engine
@@ -619,7 +705,7 @@ func (c *LocalClient) tryResolveStaleTask(ctx context.Context, t *storage.Task, 
 	// identity reads the idle sentinel and resolves as abandoned. Engines
 	// that ignore identity (Spirit) or require resume metadata instead
 	// (PlanetScale) behave exactly as before.
-	result, err := eng.Progress(ctx, &engine.ProgressRequest{
+	result, err := c.progressWithEngine(ctx, eng, &engine.ProgressRequest{
 		Database:    database,
 		Credentials: c.credentials(),
 		ResumeState: &engine.ResumeState{MigrationContext: t.TaskIdentifier},
@@ -636,29 +722,55 @@ func (c *LocalClient) tryResolveStaleTask(ctx context.Context, t *storage.Task, 
 	// "No active schema change" just means Spirit has no runningSchemaChange,
 	// which could mean completed, never started, or crashed.
 	if result.State.IsTerminal() {
-		// A terminal report for work last leased to another process is this
-		// process's memory of an older run on the same database, not the
-		// completing driver's own report — stamping it would mark someone
-		// else's task done with state that says nothing about it. Leave the
-		// task blocking until driver stale-claim recovery settles it.
-		if apply.LeaseOwner != "" && !storage.LeaseOwnedByThisProcess(apply.LeaseOwner) {
-			c.logger.Warn("conflict check: engine reports terminal state, but the apply's last lease belongs to another process; the task keeps blocking until driver recovery settles it",
-				append(t.LogAttrs(), "apply_id", apply.ApplyIdentifier, "lease_owner", apply.LeaseOwner,
-					"engine_state", result.State, "engine_message", result.Message)...)
-			metrics.RecordConflictCheckOwnershipBlock(ctx, t.Database, t.DatabaseType, "foreign_terminal_report")
+		if !c.terminalReportDescribesTask(ctx, t, apply, result, memo) {
 			return false
 		}
 		c.logger.Info("conflict check: engine reports terminal state",
 			"task_id", t.TaskIdentifier, "engine_state", result.State,
 			"engine_message", result.Message, "storage_state", t.State)
-		now := time.Now()
-		t.CompletedAt = &now
-		c.transitionTaskState(ctx, t, 0, engineStateToStorage(result.State), "")
+		// The task stops blocking only once its settlement is durable:
+		// reporting it resolved on a refused write would admit a new apply
+		// while storage still records the task as in-flight work. A refused
+		// write restores the task, so it keeps blocking and a later conflict
+		// check retries the settlement cleanly. The write carries the
+		// operation lease absence guard, so a drive that claimed the
+		// operation after the lease was read refuses it the same way.
+		//
+		// The report is settled the way the drive would have settled it: a
+		// failure the engine marks retryable rests as failed_retryable and a
+		// stopped report rests as stopped, neither with a completion stamp, so
+		// a later drive of the apply picks the task up again. A failure keeps
+		// the engine's reason unless the task already carries one, which the
+		// drive that owned the task wrote and outranks this process's memory.
+		previous := *t
+		settledState := taskStateFromProgressResult(result)
+		rests := staleTaskSettlementRests(settledState)
+		if !rests {
+			now := time.Now()
+			t.CompletedAt = &now
+		}
+		if result.State == engine.StateFailed && t.ErrorMessage == "" {
+			t.ErrorMessage = progressFailureMessage(result)
+		}
+		if err := c.persistTaskStateTransition(settlementCtx, t, 0, settledState, ""); err != nil {
+			*t = previous
+			c.logStaleTaskSettlementRefused(t, apply, settledState, err)
+			return false
+		}
+		if rests {
+			c.logger.Info("conflict check: settled a stale task into a resting state; it keeps blocking the database while its apply is still claimable",
+				append(t.LogAttrs(), "apply_id", apply.ApplyIdentifier, "settled_state", settledState, "error_message", t.ErrorMessage)...)
+			if state.IsState(settledState, state.Task.FailedRetryable) {
+				c.pauseStaleApplyForRetry(ctx, t, &previous, apply, op)
+			}
+			return false
+		}
 		return true
 	}
 
-	// The engine has no active work. For in-flight states this means the task was
-	// abandoned (e.g. a server crash) and must be failed so it stops blocking.
+	// The engine has no active work. For attributable in-flight states this means
+	// the task was abandoned (e.g. a server crash) and must be failed so it stops
+	// blocking.
 	// Resting states (Stopped, FailedRetryable) also have no active engine work,
 	// but that is expected — Spirit keeps the checkpoint until an operator resumes
 	// or retries. Failing them here would destroy resumable work and void the
@@ -670,21 +782,243 @@ func (c *LocalClient) tryResolveStaleTask(ctx context.Context, t *storage.Task, 
 				"task_id", t.TaskIdentifier, "storage_state", t.State)
 			return false
 		}
+		if apply.LeaseOwner == "" {
+			c.recordConflictOwnershipBlock(ctx, memo, t, apply, result, "unattributed_no_active_report",
+				"conflict check: engine reports no active schema change, but the apply records no lease holder, so the report cannot be attributed to this process; the task keeps blocking until a driver settles it")
+			return false
+		}
 		c.logger.Info("conflict check: cleaning up stale task (no active schema change in engine)",
 			"task_id", t.TaskIdentifier, "storage_state", t.State, "started_at", t.StartedAt)
+		// As with a terminal report, the task stops blocking only once its
+		// failure is durable, and the write carries the same absence guard.
+		previous := *t
 		now := time.Now()
 		t.ErrorMessage = "Task abandoned: engine has no active schema change (server may have crashed)"
 		t.CompletedAt = &now
-		c.transitionTaskState(ctx, t, 0, state.Task.Failed, "")
+		if err := c.persistTaskStateTransition(settlementCtx, t, 0, state.Task.Failed, ""); err != nil {
+			*t = previous
+			c.logStaleTaskSettlementRefused(t, apply, state.Task.Failed, err)
+			return false
+		}
 		return true
 	}
 
 	return false
 }
 
+// staleTaskSettlementRests reports whether a stale task settled from an engine
+// terminal report rests rather than ends. Every engine terminal report maps to
+// a terminal task state except a retryable failure (failed_retryable) and a
+// stopped report (stopped). Both rest under an apply that is still claimable,
+// so a later drive of the apply picks the task up again, and the task keeps the
+// hold every later conflict check gives it: a failed_retryable task always
+// blocks, and a stopped one blocks until its apply is terminal. Any other
+// non-terminal state rests too, so a report that maps to a state this
+// predicate does not name keeps blocking rather than admitting a new apply.
+func staleTaskSettlementRests(settledState string) bool {
+	return !state.IsTerminalTaskState(settledState)
+}
+
+// pauseStaleApplyForRetry moves the apply of a stale task the conflict check
+// has just settled as failed_retryable to failed_retryable too, together with
+// the task's operation, so the apply's next recovery goes through the
+// retryable claim, which charges and enforces the retry budget (attempt).
+// Left active, the apply is re-leased by the stale-active claim, which charges
+// nothing, so a retryable failure that recurs with no live driver to record it
+// would be retried forever.
+//
+// The task settlement has already landed in its own transaction; this is a
+// second one, guarded on the lease tokens the conflict check read. A refused
+// or failed move leaves the apply where it was, which is the behaviour without
+// this step: the task still blocks the database and the stale-active claim
+// recovers the apply. Either way the task keeps blocking, so nothing here
+// changes what the conflict check reports.
+//
+// The pause is attempted once, in the pass that settles the task. A later
+// conflict check meets a task that already rests failed_retryable, which it
+// leaves alone, so an apply whose pause was refused or failed is recovered by
+// the stale-active claim without a charge. That uncharged path is one recovery
+// long: the drive that re-leases the apply records the next failure itself,
+// through the paths that charge the budget.
+//
+// An apply in a revert phase, or a task that was in one before it settled
+// (settledFrom), is left in it. The retryable claim rewinds the apply it
+// claims to running, and a spent budget settles it failed over a change that
+// already cut over; both erase the stored phase that revert-phase handling,
+// not forward-apply handling, owns the outcome of.
+//
+// Multi-operation applies move the same way. The rollout projection derives a
+// failed_retryable parent from any failed_retryable operation, so the pair this
+// writes is the state the projection would reach once the operation recorded
+// its failure, its compare-and-swap reads that state like any other, and the
+// operation claim resumes a failed_retryable operation and charges the parent's
+// budget under either drive mode. The store refuses the move while any sibling
+// operation holds a fresh lease, so a live sibling drive is never paused under
+// it, and siblings that are pending or done are left as they are.
+//
+// An operation parked at the cutover barrier is left as today: its copy is
+// done and it is reserved for the cutover claim, so routing it through the
+// retryable copy claim would take it out of the barrier's ordering.
+func (c *LocalClient) pauseStaleApplyForRetry(ctx context.Context, t, settledFrom *storage.Task, apply *storage.Apply, op *storage.ApplyOperation) {
+	if applyInRevertPhase(apply) || taskInRevertPhase(settledFrom) {
+		c.logger.Info("conflict check: the stale task was in a revert phase, so its apply is left in that phase rather than paused for retry",
+			append(t.LogAttrs(), "apply_id", apply.ApplyIdentifier, "apply_state", apply.State, "settled_from", settledFrom.State)...)
+		return
+	}
+	if op != nil && state.IsState(op.State, state.ApplyOperation.WaitingForCutover) {
+		c.logger.Info("conflict check: the stale task's operation is parked at the cutover barrier, so its apply is left for the cutover claim rather than paused for retry",
+			append(t.LogAttrs(), "apply_id", apply.ApplyIdentifier, "apply_operation_id", op.ID, "operation_deployment", op.Deployment)...)
+		return
+	}
+	req := storage.StaleRetryableRequest{
+		ApplyID:         apply.ID,
+		ApplyLeaseToken: apply.LeaseToken,
+		ErrorMessage:    t.ErrorMessage,
+	}
+	if op != nil {
+		req.OperationID = op.ID
+		req.OperationLeaseToken = op.LeaseToken
+	}
+	moved, err := c.storage.Applies().MarkStaleApplyRetryable(ctx, req)
+	if err != nil {
+		c.logger.Warn("conflict check: failed to pause the stale task's apply for retry; the apply stays active and its next recovery is not charged against the retry budget",
+			append(t.LogAttrs(), "apply_id", apply.ApplyIdentifier, "apply_operation_id", req.OperationID, "error", err)...)
+		return
+	}
+	if !moved {
+		c.logger.Info("conflict check: storage refused to pause the stale task's apply for retry, so it is left to the writer that holds it; the storage debug log names the row and the reason",
+			append(t.LogAttrs(), "apply_id", apply.ApplyIdentifier, "apply_operation_id", req.OperationID)...)
+		return
+	}
+
+	previousState := apply.State
+	apply.State = state.Apply.FailedRetryable
+	apply.ErrorMessage = req.ErrorMessage
+	apply.CompletedAt = nil
+	apply.LeaseOwner = ""
+	apply.LeaseToken = ""
+	apply.LeaseAcquiredAt = nil
+	c.logger.Info("conflict check: paused the stale task's apply for retry, so its next recovery is charged against the retry budget",
+		append(t.LogAttrs(), "apply_id", apply.ApplyIdentifier, "apply_operation_id", req.OperationID,
+			"previous_state", previousState, "attempt", apply.Attempt, "error_message", req.ErrorMessage)...)
+	c.logApplyPausedForRetry(ctx, apply, previousState, req.ErrorMessage)
+	adjustActiveAppliesForTransition(ctx, apply, previousState)
+}
+
+// logStaleTaskSettlementRefused records why tryResolveStaleTask left a task
+// blocking after its settlement write did not land. A write the operation
+// lease absence guard refused means a drive claimed the operation after the
+// conflict check read its lease, which is that guard working as intended and
+// worth a warning; any other refusal is a storage failure that must be seen,
+// since the task blocks its database until a later check retries it.
+func (c *LocalClient) logStaleTaskSettlementRefused(t *storage.Task, apply *storage.Apply, settledState string, err error) {
+	attrs := append(t.LogAttrs(), "apply_id", apply.ApplyIdentifier, "settled_state", settledState, "error", err)
+	if errors.Is(err, storage.ErrOperationLeaseActive) {
+		c.logger.Warn("conflict check: a drive took the task's operation lease before its settlement landed; the task keeps blocking until that drive settles it", attrs...)
+		return
+	}
+	c.logger.Error("conflict check: failed to persist a stale task's settlement; the task keeps blocking the database", attrs...)
+}
+
+// terminalReportDescribesTask reports whether a terminal engine report has
+// enough evidence to be stamped onto t. The engine answers from this process's
+// memory of the last schema change it ran on the database, which it keeps after
+// that work ends, so task state and lease ownership are necessary guards rather
+// than proof that a database-wide report belongs to one task:
+//
+//   - t is in flight. A task that never started (pending) or is resting
+//     (stopped, failed_retryable) has no engine work this report could be the
+//     outcome of; the report is an earlier run's, and stamping it would record
+//     work as done that never ran, or end a resumable task.
+//   - The apply's last lease belongs to this process. A lease last held by
+//     another process means that driver's work, which this process's memory
+//     says nothing about. An apply with no recorded lease holder cannot be
+//     attributed to this process either: its lease was released, or its work
+//     runs under an operation lease the apply row does not carry.
+//
+// When the engine names the tables its report covers, t must be among them:
+// this process can have run a later schema change on the same database under
+// its own lease, and that run's outcome says nothing about t. Each refusal is
+// logged and counted once per conflict scan, and the task keeps blocking until
+// the driver that owns it settles it.
+func (c *LocalClient) terminalReportDescribesTask(ctx context.Context, t *storage.Task, apply *storage.Apply, result *engine.ProgressResult, memo *conflictScanMemo) bool {
+	if !state.IsInFlightTaskState(t.State) {
+		c.logger.Debug("conflict check: engine reports terminal state, but the task is not in flight, so the report is an earlier run's; the task is left untouched",
+			append(t.LogAttrs(), "apply_id", apply.ApplyIdentifier,
+				"engine_state", result.State, "engine_message", result.Message)...)
+		return false
+	}
+	if len(result.Tables) > 0 && !slices.ContainsFunc(result.Tables, func(tp engine.TableProgress) bool { return tp.Table == t.TableName }) {
+		c.recordConflictOwnershipBlock(ctx, memo, t, apply, result, "terminal_report_other_table",
+			"conflict check: engine reports terminal state for other tables, so the report is not this task's outcome; the task keeps blocking until a driver settles it")
+		return false
+	}
+	if apply.LeaseOwner == "" {
+		c.recordConflictOwnershipBlock(ctx, memo, t, apply, result, "unattributed_terminal_report",
+			"conflict check: engine reports terminal state, but the apply records no lease holder, so the report cannot be attributed to this process; the task keeps blocking until a driver settles it")
+		return false
+	}
+	if !storage.LeaseOwnedByThisProcess(apply.LeaseOwner) {
+		c.recordConflictOwnershipBlock(ctx, memo, t, apply, result, "foreign_terminal_report",
+			"conflict check: engine reports terminal state, but the apply's last lease belongs to another process; the task keeps blocking until driver recovery settles it")
+		return false
+	}
+	return true
+}
+
+// recordConflictOwnershipBlock logs and counts one refusal to settle t from
+// engine memory. The conflict check re-probes the same task on every retry of
+// a scan, so the memo keeps one refusal from being reported once per attempt.
+func (c *LocalClient) recordConflictOwnershipBlock(ctx context.Context, memo *conflictScanMemo, t *storage.Task, apply *storage.Apply, result *engine.ProgressResult, reason, message string) {
+	if !memo.firstOwnershipBlock(t, reason) {
+		return
+	}
+	c.logger.Warn(message, append(t.LogAttrs(), "apply_id", apply.ApplyIdentifier, "lease_owner", apply.LeaseOwner,
+		"engine_state", result.State, "engine_message", result.Message)...)
+	metrics.RecordConflictCheckOwnershipBlock(ctx, t.Database, t.DatabaseType, reason)
+}
+
+// taskOperation loads the apply_operation that owns t, whose lease decides
+// whether a live drive holds the task. A task that records no operation has no
+// operation lease to hold it: it returns nil and is left to the apply-level
+// checks. Every other unanswerable shape — no operation store, a failed read,
+// an operation row that does not exist — is an error, because the conflict
+// check must not settle a task whose drive it could not rule out.
+func (c *LocalClient) taskOperation(ctx context.Context, t *storage.Task) (*storage.ApplyOperation, error) {
+	if t.ApplyOperationID == nil {
+		c.logger.Debug("conflict check: task records no operation, so no operation lease holds it", t.LogAttrs()...)
+		return nil, nil
+	}
+	operationID := *t.ApplyOperationID
+	operations := c.storage.ApplyOperations()
+	if operations == nil {
+		return nil, fmt.Errorf("read operation %d owning task %s: apply operation store is not configured", operationID, t.TaskIdentifier)
+	}
+	op, err := operations.Get(ctx, operationID)
+	if err != nil {
+		return nil, fmt.Errorf("read operation %d owning task %s: %w", operationID, t.TaskIdentifier, err)
+	}
+	if op == nil {
+		return nil, fmt.Errorf("read operation %d owning task %s: operation row does not exist", operationID, t.TaskIdentifier)
+	}
+	if op.ApplyID != t.ApplyID {
+		return nil, fmt.Errorf("read operation %d owning task %s: operation belongs to apply %d, not apply %d", operationID, t.TaskIdentifier, op.ApplyID, t.ApplyID)
+	}
+	return op, nil
+}
+
+func operationLeaseAbsenceContext(ctx context.Context, t *storage.Task, op *storage.ApplyOperation) context.Context {
+	if op == nil {
+		return ctx
+	}
+	return storage.WithOperationLeaseAbsent(ctx, storage.OperationLeaseAbsence{
+		ApplyID: t.ApplyID, OperationID: op.ID,
+	})
+}
+
 // logApplyEvent appends a log entry for an apply operation.
 func (c *LocalClient) logApplyEvent(ctx context.Context, applyID int64, taskID *int64, level, eventType, source, message string, oldState, newState string) {
-	log := &storage.ApplyLog{
+	c.appendApplyEvent(ctx, &storage.ApplyLog{
 		ApplyID:   applyID,
 		TaskID:    taskID,
 		Level:     level,
@@ -694,9 +1028,29 @@ func (c *LocalClient) logApplyEvent(ctx context.Context, applyID int64, taskID *
 		OldState:  oldState,
 		NewState:  newState,
 		CreatedAt: time.Now(),
-	}
+	})
+}
+
+// logOperationEvent records an event about one operation from a path that
+// holds no lease on it, where Append cannot attribute the entry from the
+// context, so a read scoped to another target or shard leaves it out.
+func (c *LocalClient) logOperationEvent(ctx context.Context, applyID, operationID int64, level, eventType, source, message string, oldState, newState string) {
+	c.appendApplyEvent(ctx, &storage.ApplyLog{
+		ApplyID:          applyID,
+		ApplyOperationID: &operationID,
+		Level:            level,
+		EventType:        eventType,
+		Source:           source,
+		Message:          message,
+		OldState:         oldState,
+		NewState:         newState,
+		CreatedAt:        time.Now(),
+	})
+}
+
+func (c *LocalClient) appendApplyEvent(ctx context.Context, log *storage.ApplyLog) {
 	if err := c.storage.ApplyLogs().Append(ctx, log); err != nil {
-		c.logger.Warn("failed to log apply event", "error", err, "event", eventType, "event_message", message)
+		c.logger.Warn("failed to log apply event", "error", err, "event", log.EventType, "event_message", log.Message)
 	}
 }
 
@@ -814,30 +1168,46 @@ func (c *LocalClient) persistTaskStateTransition(ctx context.Context, task *stor
 	return nil
 }
 
-// markTasksRunning sets DDL tasks to running state with a start timestamp.
-func (c *LocalClient) markTasksRunning(ctx context.Context, tasks []*storage.Task) {
+// markTasksRunning sets DDL tasks to running state with a start timestamp. The
+// first refused write stops the loop and is returned: the task it was writing
+// is put back to the values it arrived with, so nothing downstream reads a
+// running task storage does not hold. Tasks written before it stay running in
+// storage and in memory, for the caller's settlement to move on.
+func (c *LocalClient) markTasksRunning(ctx context.Context, apply *storage.Apply, tasks []*storage.Task) error {
 	now := time.Now()
 	for _, task := range tasks {
+		previous := *task
 		task.State = state.Task.Running
 		task.StartedAt = &now
 		task.UpdatedAt = now
 		if err := c.storage.Tasks().Update(ctx, task); err != nil {
-			c.logger.Error("failed to update task state", append(task.LogAttrs(), "error", err)...)
+			*task = previous
+			return fmt.Errorf("mark task %s running for apply %s (database %s): %w",
+				task.TaskIdentifier, apply.ApplyIdentifier, apply.Database, err)
 		}
 	}
+	return nil
 }
 
 // runWithRecovery wraps an apply function with panic recovery so a single panic
-// doesn't crash the entire process. On panic, all tasks and the apply are marked failed.
-func (c *LocalClient) runWithRecovery(ctx context.Context, apply *storage.Apply, tasks []*storage.Task, fn func()) {
-	defer func() {
-		if r := recover(); r != nil {
-			errMsg := fmt.Sprintf("panic in apply goroutine: %v", r)
-			c.logger.Error(errMsg, apply.LogAttrs()...)
-			c.failApplyWithTasks(ctx, apply, tasks, errMsg)
+// doesn't crash the entire process. On panic, all tasks and the apply are marked
+// failed and the panic surfaces as a *panicsafe.Error, so the operator routes it
+// through its drive-panic handling (AV-5) rather than treating it as a transient
+// drive failure it should retry.
+func (c *LocalClient) runWithRecovery(ctx context.Context, apply *storage.Apply, tasks []*storage.Task, fn func() error) error {
+	recovered, err := panicsafe.Catch(fn)
+	if recovered != nil {
+		errMsg := fmt.Sprintf("panic in apply goroutine: %v", recovered.Value)
+		c.logger.Error(errMsg, apply.LogAttrs()...)
+		if failErr := c.failApplyWithTasks(ctx, apply, tasks, errMsg); failErr != nil {
+			// The panic is what the operator acts on (AV-5); its containment
+			// marks the tasks and the apply failed from the reloaded rows.
+			c.logger.Error("failed to record the panicked drive's failure; the operator's panic containment records it instead",
+				append(apply.LogAttrs(), "error", failErr)...)
 		}
-	}()
-	fn()
+		return recovered
+	}
+	return err
 }
 
 // groupedApplyMode classifies the grouped-apply strategy for a drive, for logs
@@ -874,7 +1244,7 @@ func (c *LocalClient) usesGroupedApply(apply *storage.Apply, options map[string]
 	return storage.GroupsEngineExecution(apply.DatabaseType, storage.ApplyOptionsFromMap(options).DeferCutover)
 }
 
-func (c *LocalClient) setApplyCancel(cancel context.CancelFunc) uint64 {
+func (c *LocalClient) setApplyCancel(cancel context.CancelCauseFunc) uint64 {
 	c.cancelMu.Lock()
 	c.cancelApplyGeneration++
 	generation := c.cancelApplyGeneration
@@ -897,9 +1267,12 @@ func (c *LocalClient) currentApplyCancel() applyCancelHandle {
 	return applyCancelHandle{generation: c.cancelApplyGeneration, cancel: c.cancelApply}
 }
 
-func (c *LocalClient) cancelApplyHandle(handle applyCancelHandle) {
+// cancelApplyHandle cancels the drive the handle was taken from, with cause as
+// the drive context's cause: engine.ErrCancelledByOperator when the command
+// ends the schema change for good, nil when another drive may resume it.
+func (c *LocalClient) cancelApplyHandle(handle applyCancelHandle, cause error) {
 	if handle.cancel != nil {
-		handle.cancel()
+		handle.cancel(cause)
 	}
 	c.cancelMu.Lock()
 	if c.cancelApplyGeneration == handle.generation {
@@ -908,17 +1281,58 @@ func (c *LocalClient) cancelApplyHandle(handle applyCancelHandle) {
 	c.cancelMu.Unlock()
 }
 
-func (c *LocalClient) runApplyExecution(ctx context.Context, apply *storage.Apply, tasks []*storage.Task, plan *storage.Plan, options map[string]string, releaseAtCutoverBarrier bool) {
+func (c *LocalClient) runApplyExecution(ctx context.Context, apply *storage.Apply, tasks []*storage.Task, plan *storage.Plan, options map[string]string, releaseAtCutoverBarrier bool) error {
+	// Admission normally refuses this work first. The admitting deployment's
+	// verdict also travels on each row so a drive loading work from a peer or
+	// prior build fails closed without relying on the plan it happens to hold.
+	if err := blockedTaskError(tasks); err != nil {
+		return c.refuseBlockedTasks(ctx, apply, tasks, err)
+	}
 	if c.usesGroupedApply(apply, options) {
-		c.runWithRecovery(ctx, apply, tasks, func() {
-			c.executeGroupedApply(ctx, apply, tasks, plan, options, releaseAtCutoverBarrier)
+		return c.runWithRecovery(ctx, apply, tasks, func() error {
+			return c.executeGroupedApply(ctx, apply, tasks, plan, options, releaseAtCutoverBarrier)
 		})
-		return
 	}
 
-	c.runWithRecovery(ctx, apply, tasks, func() {
-		c.executeApplySequential(ctx, apply, tasks, plan, options)
+	return c.runWithRecovery(ctx, apply, tasks, func() error {
+		return c.executeApplySequential(ctx, apply, tasks, plan, options)
 	})
+}
+
+// refuseBlockedTasks fails a fresh drive whose task rows carry a blocked
+// verdict, then settles what the now-terminal apply owes: the pending control
+// requests a failed apply moots, and the observer that posts the terminal
+// summary. Nothing later re-claims a failed apply to do either. A
+// multi-operation drive owns only its operation, so there the operator's
+// projection settles the parent and posts the summary instead; failApplyWithTasks
+// already logged that handoff. A drive cancelled before the failure was
+// recorded leaves the apply non-terminal for another driver to claim, so it
+// owes nothing here. A failure write that did not land is returned with
+// nothing settled.
+func (c *LocalClient) refuseBlockedTasks(ctx context.Context, apply *storage.Apply, tasks []*storage.Task, refusal error) error {
+	return c.failApplyAndNotify(ctx, apply, tasks, refusal.Error())
+}
+
+// blockedTaskError returns the operator-facing refusal for a task row the
+// admitting deployment marked blocked. It is phrased like the whole-plan
+// refusal so every admission path gives the same remedy.
+func blockedTaskError(tasks []*storage.Task) error {
+	for _, task := range tasks {
+		if task == nil || !task.EngineBlocked() {
+			continue
+		}
+		reason := task.ModeReason
+		if reason == "" {
+			reason = "the engine refuses this statement"
+		}
+		// Independent causes are listed one per line so an operator fixing the
+		// first is not surprised by the second on the next attempt.
+		if causes := engine.BlockedCauses(reason); len(causes) > 1 {
+			return fmt.Errorf("stored task %s contains a blocked change for table %q:\n- %s", task.TaskIdentifier, task.TableName, strings.Join(causes, "\n- "))
+		}
+		return fmt.Errorf("stored task %s contains a blocked change for table %q: %s", task.TaskIdentifier, task.TableName, reason)
+	}
+	return nil
 }
 
 // executeGroupedApply runs all DDLs in one engine operation. For Spirit with
@@ -1033,6 +1447,53 @@ func deriveOverallState(tasks []*storage.Task) string {
 // Returns empty string if the event is informational (no state transition).
 func deriveApplyPhase(event engine.ApplyEvent) string {
 	return event.NewState
+}
+
+// recordDriveStarted marks the apply running and started before the drive hands
+// any work to the engine, and reports whether the drive may go on. A drive of a
+// multi-operation apply holds only its operation lease: the parent's running
+// state is the operator's projection to write, so the drive keeps the mark in
+// memory and leaves the stored row alone. When storage refuses the write
+// because the apply is no longer this driver's to run, the drive stands down
+// before starting any work. Any other write failure is logged and the drive
+// goes on, since only an outcome storage has confirmed ends a drive.
+func (c *LocalClient) recordDriveStarted(ctx context.Context, apply *storage.Apply, logger *slog.Logger) bool {
+	now := time.Now()
+	apply.State = state.Apply.Running
+	apply.StartedAt = &now
+	apply.UpdatedAt = now
+	if suppressParentApplyWrites(ctx) {
+		logger.Info("drive holds only its operation lease; parent running state is the operator's projection",
+			apply.MutableLogAttrs()...)
+		return true
+	}
+	if err := c.storage.Applies().Update(ctx, apply); err != nil {
+		if applyWriteEndsDrive(err) {
+			logger.Warn("apply is no longer this driver's to run; drive will stand down before calling the engine",
+				append(apply.MutableLogAttrs(), "error", err)...)
+			return false
+		}
+		logger.Error("failed to record apply started; drive will continue",
+			append(apply.MutableLogAttrs(), "error", err)...)
+	}
+	return true
+}
+
+// applyWriteEndsDrive reports whether a failed apply write means this driver
+// must not start engine work: another driver took the lease, storage refused to
+// reopen an apply another writer already finished, or another apply went active
+// on the same target. The causes differ, but in each one work started after the
+// write would run on behalf of an apply this driver can no longer record, or
+// alongside another apply's schema change on the same target.
+func applyWriteEndsDrive(err error) bool {
+	switch {
+	case errors.Is(err, storage.ErrApplyLeaseLost):
+		return true
+	case errors.Is(err, storage.ErrApplyReopenRefused):
+		return true
+	default:
+		return errors.Is(err, storage.ErrActiveApplyExists)
+	}
 }
 
 // applyEventStateTransition updates an apply's state based on an engine event.

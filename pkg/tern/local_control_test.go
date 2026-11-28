@@ -1,6 +1,7 @@
 package tern
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -55,6 +56,54 @@ func (s *controlTestTaskStore) GetByApplyID(_ context.Context, _ int64) ([]*stor
 
 func (s *controlTestTaskStore) GetByDatabase(_ context.Context, _ string) ([]*storage.Task, error) {
 	return s.tasks, nil
+}
+
+func (s *controlTestTaskStore) GetNonTerminalByDatabase(_ context.Context, _ string) ([]*storage.Task, error) {
+	return nonTerminalTasks(s.tasks), nil
+}
+
+// nonTerminalTasks mirrors TaskStore.GetNonTerminalByDatabase for a fake's
+// seeded tasks: it keeps their order and leaves out the terminal ones.
+func nonTerminalTasks(tasks []*storage.Task) []*storage.Task {
+	var kept []*storage.Task
+	for _, task := range tasks {
+		if !state.IsTerminalTaskState(task.State) {
+			kept = append(kept, task)
+		}
+	}
+	return kept
+}
+
+// rawNonTerminalStore answers only the non-terminal read, and returns its rows
+// unfiltered the way the SQL can: a row stored under an alias of a terminal
+// state is returned, and only the caller's own check skips it.
+type rawNonTerminalStore struct {
+	storage.TaskStore
+	rows []*storage.Task
+}
+
+func (s rawNonTerminalStore) GetNonTerminalByDatabase(context.Context, string) ([]*storage.Task, error) {
+	return s.rows, nil
+}
+
+// A stop or cancel that names no apply acts on the database's newest active
+// task. A row whose stored state only reads as terminal once normalized can
+// sit ahead of the running task in the non-terminal read, and it is skipped,
+// so the request lands on the task that is actually running.
+func TestActiveTaskSkipsARowThatReadsTerminal(t *testing.T) {
+	aliased := &storage.Task{ID: 2, TaskIdentifier: "task-aliased", State: "STATE_COMPLETED"}
+	running := &storage.Task{ID: 1, TaskIdentifier: "task-running", State: state.Task.Running}
+	client := &LocalClient{
+		config:  LocalConfig{Database: "testdb", Type: storage.DatabaseTypeMySQL},
+		storage: &exactProgressStorage{tasks: rawNonTerminalStore{rows: []*storage.Task{aliased, running}}},
+		logger:  slog.Default(),
+	}
+
+	got, err := client.getActiveTaskForDatabase(t.Context(), "testdb")
+
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Equal(t, "task-running", got.TaskIdentifier)
 }
 
 func (s *controlTestTaskStore) Update(_ context.Context, task *storage.Task) error {
@@ -232,6 +281,10 @@ func newMySQLControlTestClient(apply *storage.Apply, tasks []*storage.Task, eng 
 }
 
 func newVitessControlTestClient(apply *storage.Apply, tasks []*storage.Task, resumeState *storage.EngineResumeState, eng engine.Engine) *LocalClient {
+	return newVitessControlTestClientWithRequests(apply, tasks, resumeState, eng, &testControlRequestStore{})
+}
+
+func newVitessControlTestClientWithRequests(apply *storage.Apply, tasks []*storage.Task, resumeState *storage.EngineResumeState, eng engine.Engine, controlRequests storage.ControlRequestStore) *LocalClient {
 	return &LocalClient{
 		config: LocalConfig{
 			Database: "testdb",
@@ -242,7 +295,7 @@ func newVitessControlTestClient(apply *storage.Apply, tasks []*storage.Task, res
 			tasks:           &controlTestTaskStore{tasks: tasks},
 			applyLogs:       &controlTestApplyLogStore{},
 			applyOperations: &controlTestApplyOperationStore{data: resumeState},
-			controlRequests: &testControlRequestStore{},
+			controlRequests: controlRequests,
 		},
 		planetscaleEngine: eng,
 		logger:            slog.Default(),
@@ -631,6 +684,7 @@ func TestLocalClient_StopAllTasksTerminalDerivesApplyState(t *testing.T) {
 				tasks = append(tasks, task)
 			}
 			client := newMySQLControlTestClient(apply, tasks, &controlCaptureEngine{})
+			reader := newTernMetricsReader(t)
 
 			resp, err := client.stopOwnedApply(t.Context(), &ternv1.StopRequest{ApplyId: apply.ApplyIdentifier}, "")
 
@@ -642,6 +696,7 @@ func TestLocalClient_StopAllTasksTerminalDerivesApplyState(t *testing.T) {
 			assert.Equal(t, tc.wantApplyState, apply.State)
 			assert.Equal(t, tc.wantErrorMessage, apply.ErrorMessage)
 			require.NotNil(t, apply.CompletedAt)
+			assert.Equal(t, int64(-1), activeAppliesDelta(t, reader), "settling the apply releases it from the active-apply gauge")
 		})
 	}
 }
@@ -667,7 +722,7 @@ func TestLocalClient_CutoverRequiresEngineResumeState(t *testing.T) {
 	eng := &controlValidatingCaptureEngine{}
 	client := newVitessControlTestClient(apply, []*storage.Task{task}, nil, eng)
 
-	_, err := client.cutover(t.Context(), &ternv1.CutoverRequest{ApplyId: apply.ApplyIdentifier}, "")
+	_, err := client.cutover(t.Context(), &ternv1.CutoverRequest{ApplyId: apply.ApplyIdentifier}, "", false)
 
 	require.ErrorContains(t, err, "no active schema change")
 	assert.Nil(t, eng.cutoverReq, "cutover should not call the engine without resume state")
@@ -725,7 +780,7 @@ func TestLocalClient_CutoverRequiresCompleteEngineResumeState(t *testing.T) {
 			resumeState := maybeEngineResumeStateFromPlanetScaleData(operationID, tc.resumeData)
 			client := newVitessControlTestClient(apply, []*storage.Task{task}, resumeState, eng)
 
-			_, err := client.cutover(t.Context(), &ternv1.CutoverRequest{ApplyId: apply.ApplyIdentifier}, "")
+			_, err := client.cutover(t.Context(), &ternv1.CutoverRequest{ApplyId: apply.ApplyIdentifier}, "", false)
 
 			require.ErrorContains(t, err, "cutover control resume state is incomplete")
 			require.ErrorContains(t, err, tc.missingPart)
@@ -758,7 +813,7 @@ func TestLocalClient_CutoverPassesEngineResumeState(t *testing.T) {
 	eng := &controlCaptureEngine{}
 	client := newVitessControlTestClient(apply, []*storage.Task{task}, resumeState, eng)
 
-	resp, err := client.cutover(t.Context(), &ternv1.CutoverRequest{ApplyId: apply.ApplyIdentifier}, "")
+	resp, err := client.cutover(t.Context(), &ternv1.CutoverRequest{ApplyId: apply.ApplyIdentifier}, "", false)
 
 	require.NoError(t, err)
 	assert.True(t, resp.Accepted)
@@ -889,6 +944,201 @@ func TestLocalClient_CancelWaitingForDeployCancelsDeployRequest(t *testing.T) {
 	assert.Equal(t, state.Task.WaitingForDeploy, stateAtEngineCancel, "deploy request must be cancelled before the task is marked cancelled")
 	assert.Equal(t, state.Task.Cancelled, task.State)
 	assert.Equal(t, state.Apply.Cancelled, apply.State)
+}
+
+// An operator cancels a PlanetScale apply before any deploy request exists,
+// while a drive handle is installed. Nothing on the engine is live to cancel,
+// so the drive is cancelled directly, and it is cancelled with the operator's
+// cause rather than a bare cancellation: the engine tells that apart from a
+// lost lease or a shutdown, and deletes rather than keeps a branch it holds
+// when the drive ends, since no driver resumes a cancelled apply.
+func TestLocalClient_CancelEndsTheDriveWithTheOperatorCause(t *testing.T) {
+	apply := &storage.Apply{
+		ID:              42,
+		ApplyIdentifier: "apply-vitess-preparing-branch",
+		State:           state.Apply.PreparingBranch,
+	}
+	task := &storage.Task{
+		ID:             7,
+		ApplyID:        apply.ID,
+		TaskIdentifier: "task-vitess-preparing-branch",
+		State:          state.Task.Pending,
+	}
+	eng := &controlCaptureEngine{}
+	client := newVitessControlTestClient(apply, []*storage.Task{task}, nil, eng)
+	driveCtx, cancelDrive := context.WithCancelCause(t.Context())
+	defer cancelDrive(nil)
+	defer client.clearApplyCancel(client.setApplyCancel(cancelDrive))
+
+	resp, err := client.cancelOwnedApply(t.Context(), &ternv1.CancelRequest{ApplyId: apply.ApplyIdentifier}, "")
+
+	require.NoError(t, err)
+	assert.True(t, resp.Accepted)
+	require.Error(t, driveCtx.Err(), "the cancel ends the drive")
+	assert.True(t, engine.CancelledByOperator(driveCtx), "the drive ends with the operator's cause, got %v", context.Cause(driveCtx))
+	assert.Equal(t, state.Apply.Cancelled, apply.State)
+}
+
+// resumeStateReclaimEngine mimics an engine that keeps work between drives in
+// the service it drives, recorded in stored resume state, and reports what a
+// cancel's reclaim removed.
+type resumeStateReclaimEngine struct {
+	controlCaptureEngine
+	reclaimReq *engine.ReclaimResumeStateRequest
+}
+
+func (e *resumeStateReclaimEngine) ReclaimCancelledResumeState(_ context.Context, req *engine.ReclaimResumeStateRequest) (*engine.ReclaimResumeStateResult, error) {
+	e.reclaimReq = req
+	return &engine.ReclaimResumeStateResult{Reclaimed: []string{"branch schemabot-testdb-1a2b"}}, nil
+}
+
+// A PlanetScale drive persisted its branch and exited before creating the
+// deploy request, leaving the apply's tasks pending. An operator's cancel is
+// then consumed by the drive that claims the apply next, before that drive
+// resumes: no drive is running to end, so no drive's own cleanup ever sees the
+// branch. The cancel hands the stored resume state to the engine with the
+// apply's own options, so the branch is reclaimed rather than stranded, and
+// the apply log says what was removed.
+func TestLocalClient_PendingCancelReclaimsTheBranchFromStoredResumeState(t *testing.T) {
+	operationID := int64(99)
+	apply := &storage.Apply{
+		ID:              42,
+		ApplyIdentifier: "apply-vitess-pending-cancel-branch",
+		State:           state.Apply.PreparingBranch,
+		Database:        "testdb",
+		DatabaseType:    storage.DatabaseTypeVitess,
+	}
+	apply.SetOptions(storage.ApplyOptions{DeferCutover: true})
+	task := &storage.Task{
+		ID:               7,
+		ApplyID:          apply.ID,
+		ApplyOperationID: &operationID,
+		TaskIdentifier:   "task-vitess-pending-cancel-branch",
+		State:            state.Task.Pending,
+	}
+	resumeState := engineResumeStateFromPlanetScaleData(t, operationID, planetscale.ResumeData{BranchName: "schemabot-testdb-1a2b"})
+	controlRequests := pendingControlRequestStore(apply.ID, storage.ControlOperationCancel)
+	eng := &resumeStateReclaimEngine{}
+	client := newVitessControlTestClientWithRequests(apply, []*storage.Task{task}, resumeState, eng, controlRequests)
+	logs := &mockApplyLogStore{}
+	client.storage.(*controlTestStorage).applyLogs = logs
+
+	standDown, err := client.processPendingCancelControlRequest(t.Context(), apply)
+
+	require.NoError(t, err)
+	assert.True(t, standDown)
+	assert.Nil(t, eng.cancelReq, "a pending task has no live engine work to cancel")
+	require.NotNil(t, eng.reclaimReq, "the cancel must hand the stored resume state to the engine")
+	assert.Equal(t, resumeState.Metadata, eng.reclaimReq.ResumeState.Metadata)
+	assert.Equal(t, apply.GetOptions().Map(), eng.reclaimReq.Options, "the engine decides from the apply's own stored options")
+	assert.Equal(t, "testdb", eng.reclaimReq.Database)
+	assert.Equal(t, state.Task.Cancelled, task.State)
+	assert.Equal(t, state.Apply.Cancelled, apply.State)
+	var messages []string
+	for _, log := range logs.logs {
+		messages = append(messages, log.Message)
+	}
+	assert.Contains(t, messages, "Removed what the cancelled schema change had set up: branch schemabot-testdb-1a2b")
+}
+
+// failingReclaimEngine mimics an engine whose reclaim of a cancelled apply's
+// stored state fails, reporting the work it had to leave in place, and records
+// how often it was asked and under what deadline.
+type failingReclaimEngine struct {
+	controlCaptureEngine
+	calls       int
+	deadline    time.Time
+	hasDeadline bool
+}
+
+func (e *failingReclaimEngine) ReclaimCancelledResumeState(ctx context.Context, _ *engine.ReclaimResumeStateRequest) (*engine.ReclaimResumeStateResult, error) {
+	e.calls++
+	e.deadline, e.hasDeadline = ctx.Deadline()
+	return &engine.ReclaimResumeStateResult{
+			Kept:       []string{"branch schemabot-testdb-1a2b"},
+			KeptReason: "the delete failed; delete it by hand to reclaim branch quota",
+		},
+		errors.New("delete branch schemabot-testdb-1a2b of the cancelled apply on testdb: planetscale unavailable")
+}
+
+// A PlanetScale apply with two tasks in one apply operation is cancelled before
+// its deploy request exists, and the engine cannot delete the branch the stored
+// state names. The cancel still resolves and the apply ends cancelled, the
+// apply log names the branch left in place and what to do about it, the engine
+// is asked once for the operation however many tasks it has, and the ask runs
+// under a deadline inside the claim's staleness window even though the drive's
+// own context carries none.
+func TestLocalClient_FailedReclaimDoesNotHoldBackTheCancel(t *testing.T) {
+	operationID := int64(99)
+	apply := &storage.Apply{
+		ID:              42,
+		ApplyIdentifier: "apply-vitess-failed-reclaim",
+		State:           state.Apply.PreparingBranch,
+		Database:        "testdb",
+		DatabaseType:    storage.DatabaseTypeVitess,
+	}
+	tasks := []*storage.Task{
+		{ID: 7, ApplyID: apply.ID, ApplyOperationID: &operationID, TaskIdentifier: "task-vitess-failed-reclaim-a", State: state.Task.Pending},
+		{ID: 8, ApplyID: apply.ID, ApplyOperationID: &operationID, TaskIdentifier: "task-vitess-failed-reclaim-b", State: state.Task.Pending},
+	}
+	resumeState := engineResumeStateFromPlanetScaleData(t, operationID, planetscale.ResumeData{BranchName: "schemabot-testdb-1a2b"})
+	controlRequests := pendingControlRequestStore(apply.ID, storage.ControlOperationCancel)
+	eng := &failingReclaimEngine{}
+	client := newVitessControlTestClientWithRequests(apply, tasks, resumeState, eng, controlRequests)
+	logs := &mockApplyLogStore{}
+	client.storage.(*controlTestStorage).applyLogs = logs
+
+	before := time.Now()
+	standDown, err := client.processPendingCancelControlRequest(t.Context(), apply)
+	after := time.Now()
+
+	require.NoError(t, err, "a failed reclaim never fails the cancel")
+	assert.True(t, standDown)
+	assert.Equal(t, 1, eng.calls, "one reclaim per apply operation")
+	require.True(t, eng.hasDeadline, "the reclaim runs under its own deadline")
+	assert.False(t, eng.deadline.Before(before.Add(cancelReclaimTimeout)), "deadline %v is earlier than the reclaim budget", eng.deadline)
+	assert.False(t, eng.deadline.After(after.Add(cancelReclaimTimeout)), "deadline %v is later than the reclaim budget", eng.deadline)
+	assert.Less(t, cancelReclaimTimeout, storage.ApplyLeaseStaleAfter, "the reclaim must finish inside the claim's staleness window")
+	assert.Equal(t, state.Task.Cancelled, tasks[0].State)
+	assert.Equal(t, state.Task.Cancelled, tasks[1].State)
+	assert.Equal(t, state.Apply.Cancelled, apply.State)
+	var messages []string
+	for _, log := range logs.logs {
+		messages = append(messages, log.Message)
+	}
+	assert.Contains(t, messages, "Left in place because the delete failed; delete it by hand to reclaim branch quota: branch schemabot-testdb-1a2b")
+}
+
+// A PlanetScale apply is cancelled before its deploy request exists, and its
+// stored resume state cannot be read. The reclaim cannot tell the engine what
+// the apply left in the service, so it asks the engine nothing and returns the
+// read failure, which the cancel then logs, rather than report that nothing
+// was left to reclaim.
+func TestLocalClient_CancelReclaimReportsAStoredStateThatCannotBeLoaded(t *testing.T) {
+	operationID := int64(99)
+	apply := &storage.Apply{
+		ID:              42,
+		ApplyIdentifier: "apply-vitess-unreadable-state",
+		State:           state.Apply.PreparingBranch,
+		Database:        "testdb",
+		DatabaseType:    storage.DatabaseTypeVitess,
+	}
+	task := &storage.Task{
+		ID:               7,
+		ApplyID:          apply.ID,
+		ApplyOperationID: &operationID,
+		TaskIdentifier:   "task-vitess-unreadable-state",
+		State:            state.Task.Pending,
+	}
+	eng := &resumeStateReclaimEngine{}
+	client := newVitessControlTestClient(apply, []*storage.Task{task}, nil, eng)
+	client.storage.(*controlTestStorage).applyOperations = &controlTestApplyOperationStore{err: errors.New("storage unavailable")}
+
+	err := client.reclaimCancelledResumeState(t.Context(), eng, apply, []*storage.Task{task})
+
+	require.Error(t, err, "a stored state that cannot be loaded is reported, not read as nothing to reclaim")
+	assert.Contains(t, err.Error(), "load persisted engine resume state for apply operation 99: storage unavailable")
+	assert.Nil(t, eng.reclaimReq, "the engine is not asked to reclaim a state that was never read")
 }
 
 // A PlanetScale failed_retryable task paused after a transient failure (e.g.
@@ -1385,6 +1635,221 @@ func TestLocalClient_StopSurfacesErrorWhenEngineHasLiveWork(t *testing.T) {
 	assert.Equal(t, state.Apply.Running, apply.State)
 }
 
+// A stop refused because the engine has already failed is a settled-outcome
+// refusal. It bypasses the live-work probe so the durable request processor can
+// resolve it terminally while the drive continues and records the failure.
+func TestLocalClient_StopPreservesSettledEngineFailure(t *testing.T) {
+	apply := &storage.Apply{
+		ID:              42,
+		ApplyIdentifier: "apply-mysql-stop-failed",
+		State:           state.Apply.Running,
+		Database:        "testdb",
+		DatabaseType:    storage.DatabaseTypeMySQL,
+		Environment:     "staging",
+	}
+	task := &storage.Task{
+		ID:             7,
+		ApplyID:        apply.ID,
+		TaskIdentifier: "task-mysql-stop-failed",
+		Database:       "testdb",
+		Namespace:      "testdb",
+		State:          state.Task.Running,
+	}
+	stopErr := engine.NewSettledOutcomeError("schema change already failed")
+	eng := &controlCaptureEngine{
+		stopErr:        stopErr,
+		progressResult: &engine.ProgressResult{State: engine.StateFailed},
+	}
+	client := newMySQLControlTestClient(apply, []*storage.Task{task}, eng)
+
+	_, err := client.stopOwnedApply(t.Context(), &ternv1.StopRequest{ApplyId: apply.ApplyIdentifier}, "")
+
+	require.ErrorIs(t, err, stopErr)
+	assert.True(t, engine.IsSettledOutcome(err))
+	assert.Nil(t, eng.progressReq, "a settled-outcome refusal must not enter the live-work retry path")
+	assert.Equal(t, state.Task.Running, task.State)
+	assert.Equal(t, state.Apply.Running, apply.State)
+}
+
+// A durable stop or cancel that reaches a MySQL schema change whose engine has
+// already failed, before the drive's next poll has recorded the failure, is
+// refused by the engine with a settled-outcome refusal. The drive resolves the
+// request as failed with the engine's reason, so it is not re-sent on every
+// claim, and keeps going rather than standing down: the task and apply are not
+// recorded stopped or cancelled, and the drive's next poll records the failure
+// the engine reports.
+func TestLocalClient_PendingControlResolvesSettledEngineFailure(t *testing.T) {
+	tests := []struct {
+		name      string
+		operation storage.ControlOperation
+		configure func(eng *controlCaptureEngine, refusal error)
+		process   func(t *testing.T, client *LocalClient, apply *storage.Apply) (bool, error)
+		reason    string
+	}{
+		{
+			name:      "stop",
+			operation: storage.ControlOperationStop,
+			configure: func(eng *controlCaptureEngine, refusal error) { eng.stopErr = refusal },
+			process: func(t *testing.T, client *LocalClient, apply *storage.Apply) (bool, error) {
+				return client.processPendingStopControlRequest(t.Context(), apply)
+			},
+			reason: "stop rejected: the schema change on database testdb failed before the stop arrived; the failure stands, plan and apply again to retry",
+		},
+		{
+			name:      "cancel",
+			operation: storage.ControlOperationCancel,
+			configure: func(eng *controlCaptureEngine, refusal error) { eng.cancelErr = refusal },
+			process: func(t *testing.T, client *LocalClient, apply *storage.Apply) (bool, error) {
+				return client.processPendingCancelControlRequest(t.Context(), apply)
+			},
+			reason: "cancel rejected: the schema change on database testdb failed before the cancel arrived; the failure stands, plan and apply again to retry",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			apply := &storage.Apply{
+				ID:              42,
+				ApplyIdentifier: "apply-mysql-pending-" + tc.name + "-failed",
+				State:           state.Apply.Running,
+				Database:        "testdb",
+				DatabaseType:    storage.DatabaseTypeMySQL,
+				Environment:     "staging",
+			}
+			task := &storage.Task{
+				ID:             7,
+				ApplyID:        apply.ID,
+				TaskIdentifier: "task-mysql-pending-" + tc.name + "-failed",
+				Database:       "testdb",
+				Namespace:      "testdb",
+				State:          state.Task.Running,
+			}
+			eng := &controlCaptureEngine{progressResult: &engine.ProgressResult{State: engine.StateFailed}}
+			tc.configure(eng, engine.NewSettledOutcomeError("%s", tc.reason))
+			client := newMySQLControlTestClient(apply, []*storage.Task{task}, eng)
+			testStorage, ok := client.storage.(*controlTestStorage)
+			require.True(t, ok)
+			controlRequests := &testControlRequestStore{requests: []*storage.ApplyControlRequest{{
+				ApplyID:     apply.ID,
+				Operation:   tc.operation,
+				Status:      storage.ControlRequestPending,
+				RequestedBy: "cli:alice",
+			}}}
+			testStorage.controlRequests = controlRequests
+
+			standDown, err := tc.process(t, client, apply)
+
+			require.NoError(t, err)
+			assert.False(t, standDown, "the drive must keep going and record the engine's failure, not an operator command")
+			assert.Nil(t, eng.progressReq, "a settled-outcome refusal must not enter the live-work retry path")
+			assert.Equal(t, state.Task.Running, task.State, "the task must not be recorded stopped or cancelled over a failed change")
+			assert.Equal(t, state.Apply.Running, apply.State, "the apply must be left for the drive's poll to record the failure")
+			pending, err := controlRequests.GetPending(t.Context(), apply.ID, tc.operation)
+			require.NoError(t, err)
+			assert.Nil(t, pending, "the durable request must be resolved, not re-sent on every claim")
+			resolved, err := controlRequests.GetByOperation(t.Context(), apply.ID, tc.operation)
+			require.NoError(t, err)
+			require.NotNil(t, resolved)
+			assert.Equal(t, storage.ControlRequestFailed, resolved.Status)
+			assert.Equal(t, tc.reason, resolved.ErrorMessage, "the failed request must carry the engine's reason, including how to recover")
+
+			standDown, err = tc.process(t, client, apply)
+			require.NoError(t, err)
+			assert.False(t, standDown, "a resolved refusal must not be re-consumed on the next drive claim")
+		})
+	}
+}
+
+// A durable cancel reaches a PlanetScale deploy request that the provider has
+// already closed by failing it, with no retry path, before the drive's next
+// poll has recorded the failure. The provider rejects the cancel with a plain
+// error to keep the failed outcome visible. The drive resolves the request as
+// failed with a reason naming the failure and keeps going rather than standing
+// down: the task and apply are not recorded cancelled, and the drive's next
+// poll records the failure the provider reports.
+func TestLocalClient_PendingCancelKeepsProviderSettledFailure(t *testing.T) {
+	operationID := int64(99)
+	apply := &storage.Apply{
+		ID:              42,
+		ApplyIdentifier: "apply-vitess-pending-cancel-failed",
+		State:           state.Apply.Running,
+		Database:        "testdb",
+		DatabaseType:    storage.DatabaseTypeVitess,
+	}
+	task := &storage.Task{
+		ID:               7,
+		ApplyID:          apply.ID,
+		ApplyOperationID: &operationID,
+		TaskIdentifier:   "task-vitess-pending-cancel-failed",
+		State:            state.Task.Running,
+	}
+	resumeState := &storage.EngineResumeState{
+		ApplyOperationID: operationID,
+		MigrationContext: "ctx-vitess-cancel",
+		Metadata:         `{"deploy_request_id":321}`,
+	}
+	controlRequests := pendingControlRequestStore(apply.ID, storage.ControlOperationCancel)
+	eng := &externallyAuthoritativeCaptureEngine{controlCaptureEngine: controlCaptureEngine{
+		cancelErr:      errors.New("cancel rejected: deploy request state complete_error"),
+		progressResult: &engine.ProgressResult{State: engine.StateFailed},
+	}}
+	client := newVitessControlTestClientWithRequests(apply, []*storage.Task{task}, resumeState, eng, controlRequests)
+
+	standDown, err := client.processPendingCancelControlRequest(t.Context(), apply)
+
+	require.NoError(t, err)
+	assert.False(t, standDown, "the drive must keep going and record the provider's failure, not an operator cancel")
+	require.NotNil(t, eng.cancelReq, "the cancel must reach the engine before the provider's record is read")
+	assert.Equal(t, state.Task.Running, task.State, "the task must not be recorded cancelled over a failed change")
+	assert.Equal(t, state.Apply.Running, apply.State, "the apply must be left for the drive's poll to record the failure")
+	pending, err := controlRequests.GetPending(t.Context(), apply.ID, storage.ControlOperationCancel)
+	require.NoError(t, err)
+	assert.Nil(t, pending, "the durable request must be resolved, not re-sent on every claim")
+	resolved, err := controlRequests.GetByOperation(t.Context(), apply.ID, storage.ControlOperationCancel)
+	require.NoError(t, err)
+	require.NotNil(t, resolved)
+	assert.Equal(t, storage.ControlRequestFailed, resolved.Status)
+	assert.Equal(t, "cancel rejected: the provider reports the schema change on database testdb already failed with no retry path; the failure stands and a cancel cannot replace it",
+		resolved.ErrorMessage, "the failed request must name the settled failure")
+}
+
+// A cancel error over a failure that is not settled keeps surfacing, so the
+// drive retries with engine state intact: an in-process engine reporting
+// failed still owns work only a retried cancel finishes, and a provider's
+// retryable failure can still be run again. Only a provider-settled,
+// non-retryable failure turns the cancel error into a settled-outcome refusal.
+func TestLocalClient_CancelFailureProbeLeavesUnsettledOutcomeToTheCancelError(t *testing.T) {
+	cancelErr := errors.New("cancel rejected: engine unreachable")
+	tests := []struct {
+		name          string
+		authoritative bool
+		progress      *engine.ProgressResult
+	}{
+		{name: "in-process engine reporting failed", authoritative: false, progress: &engine.ProgressResult{State: engine.StateFailed}},
+		{name: "provider reporting a retryable failure", authoritative: true, progress: &engine.ProgressResult{State: engine.StateFailed, Retryable: true}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			operationID := int64(99)
+			apply := &storage.Apply{ID: 42, ApplyIdentifier: "apply-vitess-cancel-probe", State: state.Apply.Running, Database: "testdb", DatabaseType: storage.DatabaseTypeVitess}
+			task := &storage.Task{ID: 7, ApplyID: apply.ID, ApplyOperationID: &operationID, TaskIdentifier: "task-vitess-cancel-probe", State: state.Task.Running}
+			resumeState := &storage.EngineResumeState{ApplyOperationID: operationID, MigrationContext: "ctx", Metadata: `{"deploy_request_id":321}`}
+			base := controlCaptureEngine{cancelErr: cancelErr, progressResult: tc.progress}
+			var eng engine.Engine = &base
+			if tc.authoritative {
+				eng = &externallyAuthoritativeCaptureEngine{controlCaptureEngine: base}
+			}
+			client := newVitessControlTestClientWithRequests(apply, []*storage.Task{task}, resumeState, eng, pendingControlRequestStore(apply.ID, storage.ControlOperationCancel))
+
+			_, err := client.cancelOwnedApply(t.Context(), &ternv1.CancelRequest{ApplyId: apply.ApplyIdentifier}, "")
+
+			require.ErrorIs(t, err, cancelErr)
+			assert.False(t, engine.IsSettledOutcome(err), "only a provider-settled non-retryable failure is a settled-outcome refusal")
+			assert.Equal(t, state.Task.Running, task.State)
+			assert.Equal(t, state.Apply.Running, apply.State)
+		})
+	}
+}
+
 // When the live-work probe itself fails, the engine's state is unknown:
 // completing the stop could record running work as stopped. The original stop
 // error surfaces so the drive retries with engine state intact.
@@ -1610,7 +2075,9 @@ func TestLocalClient_CancelRejectsSkippingRevertApply(t *testing.T) {
 // as permanently failed — not retried and not executed. Failing the stored
 // request stops the operator-owned retry loop, and the apply keeps its
 // revert-phase state so the in-flight revert or finalization drives the
-// terminal outcome.
+// terminal outcome. The drive is told the cancel did not take effect, for the
+// same reason: the revert owns the outcome, and a drive that stood down here
+// would settle the apply stopped on top of it.
 func TestLocalClient_PendingCancelFailsClosedForRevertPhase(t *testing.T) {
 	apply := &storage.Apply{
 		ID:              42,
@@ -1641,10 +2108,10 @@ func TestLocalClient_PendingCancelFailsClosedForRevertPhase(t *testing.T) {
 		logger:            slog.Default(),
 	}
 
-	handled, err := client.processPendingCancelControlRequest(t.Context(), apply)
+	standDown, err := client.processPendingCancelControlRequest(t.Context(), apply)
 
 	require.NoError(t, err)
-	assert.True(t, handled)
+	assert.False(t, standDown, "the refusal cancelled nothing, so the drive must keep driving the revert to its own outcome")
 	assert.Nil(t, eng.cancelReq, "cancel must not touch the engine for a revert-phase apply")
 	assert.Equal(t, state.Apply.Reverting, apply.State, "revert-phase apply must keep its state")
 	pending, err := controlRequests.GetPending(t.Context(), apply.ID, storage.ControlOperationCancel)
@@ -1660,6 +2127,12 @@ func TestLocalClient_PendingCancelFailsClosedForRevertPhase(t *testing.T) {
 // control tests exercise the engine's own typed declines end to end, not a
 // fake standing in for them.
 func newPostgresControlTestClient(apply *storage.Apply, tasks []*storage.Task, controlRequests *testControlRequestStore) *LocalClient {
+	return newPostgresControlTestClientWithEngine(apply, tasks, controlRequests, postgres.New())
+}
+
+// newPostgresControlTestClientWithEngine wires eng as the PostgreSQL engine,
+// for the declines the real engine only issues over an apply it is driving.
+func newPostgresControlTestClientWithEngine(apply *storage.Apply, tasks []*storage.Task, controlRequests *testControlRequestStore, eng engine.Engine) *LocalClient {
 	return &LocalClient{
 		config: LocalConfig{
 			Database:  "testdb",
@@ -1673,7 +2146,7 @@ func newPostgresControlTestClient(apply *storage.Apply, tasks []*storage.Task, c
 			applyOperations: &controlTestApplyOperationStore{},
 			controlRequests: controlRequests,
 		},
-		postgresEngine: postgres.New(),
+		postgresEngine: eng,
 		logger:         slog.Default(),
 	}
 }
@@ -1706,10 +2179,10 @@ func TestLocalClient_PendingStopResolvesPostgresUnsupportedDecline(t *testing.T)
 	}}}
 	client := newPostgresControlTestClient(apply, []*storage.Task{task}, controlRequests)
 
-	handled, err := client.processPendingStopControlRequest(t.Context(), apply)
+	standDown, err := client.processPendingStopControlRequest(t.Context(), apply)
 
 	require.NoError(t, err)
-	assert.False(t, handled, "a declined stop must not read as an operator stop, or the drive loop would mark the running apply stopped")
+	assert.False(t, standDown, "a declined stop must not read as an operator stop, or the drive loop would mark the running apply stopped")
 	assert.Equal(t, state.Apply.Running, apply.State, "the running apply must be left untouched to settle on its own")
 	assert.Equal(t, state.Task.Running, task.State, "the running task must not be marked stopped by a declined stop")
 	pending, err := controlRequests.GetPending(t.Context(), apply.ID, storage.ControlOperationStop)
@@ -1721,17 +2194,18 @@ func TestLocalClient_PendingStopResolvesPostgresUnsupportedDecline(t *testing.T)
 	assert.Equal(t, storage.ControlRequestFailed, resolved.Status, "an unsupported-operation decline is a permanent rejection")
 	assert.NotEmpty(t, resolved.ErrorMessage, "the failed request must carry the engine's reason for the operator")
 
-	handled, err = client.processPendingStopControlRequest(t.Context(), apply)
+	standDown, err = client.processPendingStopControlRequest(t.Context(), apply)
 	require.NoError(t, err)
-	assert.False(t, handled, "a resolved decline must not be re-consumed on the next drive claim")
+	assert.False(t, standDown, "a resolved decline must not be re-consumed on the next drive claim")
 }
 
-// A durable cancel request against a running PostgreSQL apply is resolved as
-// permanently failed for the same reason as stop: the engine's decline is
-// deterministic, so failing the stored request terminally is the only way to
-// end the operator-owned retry loop without misrepresenting the healthy
-// running change.
-func TestLocalClient_PendingCancelResolvesPostgresUnsupportedDecline(t *testing.T) {
+// A durable cancel request against running PostgreSQL plain DDL is resolved as
+// permanently failed for the same reason as stop: the engine declines cancel
+// for that shape deterministically, so failing the stored request terminally
+// is the only way to end the operator-owned retry loop without
+// misrepresenting the healthy running change. The engine's own tests pin the
+// decline; this pins what the drive does with it.
+func TestLocalClient_PendingCancelResolvesPostgresPlainDDLDecline(t *testing.T) {
 	apply := &storage.Apply{
 		ID:              42,
 		ApplyIdentifier: "apply-postgres-pending-cancel",
@@ -1751,12 +2225,13 @@ func TestLocalClient_PendingCancelResolvesPostgresUnsupportedDecline(t *testing.
 		Status:      storage.ControlRequestPending,
 		RequestedBy: "operator",
 	}}}
-	client := newPostgresControlTestClient(apply, []*storage.Task{task}, controlRequests)
+	eng := &controlCaptureEngine{cancelErr: engine.NewUnsupportedOperationError("cancel is supported for PostgreSQL concurrent index builds only")}
+	client := newPostgresControlTestClientWithEngine(apply, []*storage.Task{task}, controlRequests, eng)
 
-	handled, err := client.processPendingCancelControlRequest(t.Context(), apply)
+	standDown, err := client.processPendingCancelControlRequest(t.Context(), apply)
 
 	require.NoError(t, err)
-	assert.False(t, handled, "a declined cancel must not read as an operator cancel, or the drive loop would mark the running apply stopped")
+	assert.False(t, standDown, "a declined cancel must not read as an operator cancel, or the drive loop would mark the running apply stopped")
 	assert.Equal(t, state.Apply.Running, apply.State, "the running apply must be left untouched to settle on its own")
 	assert.Equal(t, state.Task.Running, task.State, "the running task must not be marked cancelled by a declined cancel")
 	pending, err := controlRequests.GetPending(t.Context(), apply.ID, storage.ControlOperationCancel)
@@ -1768,9 +2243,492 @@ func TestLocalClient_PendingCancelResolvesPostgresUnsupportedDecline(t *testing.
 	assert.Equal(t, storage.ControlRequestFailed, resolved.Status, "an unsupported-operation decline is a permanent rejection")
 	assert.NotEmpty(t, resolved.ErrorMessage, "the failed request must carry the engine's reason for the operator")
 
-	handled, err = client.processPendingCancelControlRequest(t.Context(), apply)
+	standDown, err = client.processPendingCancelControlRequest(t.Context(), apply)
 	require.NoError(t, err)
-	assert.False(t, handled, "a resolved decline must not be re-consumed on the next drive claim")
+	assert.False(t, standDown, "a resolved decline must not be re-consumed on the next drive claim")
+}
+
+// revertWindowRefusalFixture stages a schema change whose stored task has cut
+// over and is holding its revert window, with one pending request for the given
+// operation. The apply row still reads running: the drive learns the phase from
+// the task the engine reported it on, which is how a revert-phase refusal is
+// reached while the drive is mid-flight.
+func revertWindowRefusalFixture(operation storage.ControlOperation) (*LocalClient, *storage.Apply, *storage.Task, *testControlRequestStore) {
+	operationID := int64(99)
+	apply := &storage.Apply{
+		ID:              42,
+		ApplyIdentifier: "apply-vitess-revert-window-refusal",
+		Database:        "testdb",
+		DatabaseType:    storage.DatabaseTypeVitess,
+		State:           state.Apply.Running,
+	}
+	task := &storage.Task{
+		ID:               7,
+		ApplyID:          apply.ID,
+		ApplyOperationID: &operationID,
+		TaskIdentifier:   "task-vitess-revert-window-refusal",
+		State:            state.Task.RevertWindow,
+	}
+	controlRequests := &testControlRequestStore{requests: []*storage.ApplyControlRequest{{
+		ApplyID:     apply.ID,
+		Operation:   operation,
+		Status:      storage.ControlRequestPending,
+		RequestedBy: "operator",
+	}}}
+	client := newVitessControlTestClientWithRequests(apply, []*storage.Task{task}, nil, &controlCaptureEngine{}, controlRequests)
+	return client, apply, task, controlRequests
+}
+
+// cancelRequestAtTerminalObserver reads the stored cancel request at the moment
+// the terminal summary is posted, which is when that comment renders its
+// command-not-applied notice from the request.
+type cancelRequestAtTerminalObserver struct {
+	ctx      context.Context
+	requests *testControlRequestStore
+	applyID  int64
+	seen     *storage.ApplyControlRequest
+	seenErr  error
+	notified bool
+}
+
+func (o *cancelRequestAtTerminalObserver) OnProgress(*storage.Apply, []*storage.Task) {}
+func (o *cancelRequestAtTerminalObserver) OnTerminal(*storage.Apply, []*storage.Task) {
+	o.notified = true
+	o.seen, o.seenErr = o.requests.GetByOperation(o.ctx, o.applyID, storage.ControlOperationCancel)
+}
+
+// An operator can send cancel to a schema change that completes on the engine
+// before the command arrives. The apply settles completed, and the operator has
+// to learn from the summary comment that lands on their PR that the command did
+// not take effect and the change is live — so the cancel must be settled with
+// that reason before the summary is posted, not after it.
+func TestLocalClient_ACancelTheEngineOutranIsSettledBeforeTheTerminalSummary(t *testing.T) {
+	client, apply, task, controlRequests := revertWindowRefusalFixture(storage.ControlOperationCancel)
+	task.State = state.Task.Running
+	observer := &cancelRequestAtTerminalObserver{ctx: t.Context(), requests: controlRequests, applyID: apply.ID}
+	client.SetObserver(apply.ID, observer)
+	reader := newTernMetricsReader(t)
+
+	rejection := engine.NewAlreadyCompletedError("schema change already completed on the engine")
+	_, err := client.settleControlForCompletedEngineChange(t.Context(), "cancel", nil, apply.ID, apply, "operator", rejection)
+	require.NoError(t, err)
+
+	require.True(t, observer.notified, "settling a completed schema change posts the terminal summary")
+	require.NoError(t, observer.seenErr)
+	require.NotNil(t, observer.seen, "the cancel request must already be settled when the summary renders")
+	assert.Equal(t, storage.ControlRequestFailed, observer.seen.Status,
+		"a cancel the schema change outran did not take effect, so the summary must not render it as applied")
+	assert.Contains(t, observer.seen.ErrorMessage, "the schema change completed before the cancel could take effect",
+		"the notice the summary renders comes from this message")
+	assert.Equal(t, int64(-1), activeAppliesDelta(t, reader), "settling the apply releases it from the active-apply gauge")
+}
+
+// A durable cancel can land on a schema change that has already cut over and is
+// holding its revert window. The drive refuses it permanently — the operator has
+// to choose revert or skip-revert — and that refusal must change nothing else:
+// the change is applied and its revert phase is still running against the
+// database, so settling the apply stopped would report an outcome that
+// contradicts what the engine is doing underneath (CO-5), and would leave the
+// revert window with no drive watching it expire.
+func TestLocalClient_PendingCancelRefusedInRevertWindowLeavesTheDriveRunning(t *testing.T) {
+	client, apply, task, controlRequests := revertWindowRefusalFixture(storage.ControlOperationCancel)
+
+	standDown, err := client.processPendingCancelControlRequest(t.Context(), apply)
+
+	require.NoError(t, err)
+	assert.False(t, standDown, "a refused cancel must not read as an operator cancel, or the drive loop would settle the revert-window apply stopped")
+	assert.Equal(t, state.Apply.Running, apply.State, "the apply must be left for its revert phase to settle")
+	assert.Equal(t, state.Task.RevertWindow, task.State, "the cut-over task keeps its revert window")
+	pending, err := controlRequests.GetPending(t.Context(), apply.ID, storage.ControlOperationCancel)
+	require.NoError(t, err)
+	assert.Nil(t, pending, "the durable cancel request must be resolved, not left pending")
+	resolved, err := controlRequests.GetByOperation(t.Context(), apply.ID, storage.ControlOperationCancel)
+	require.NoError(t, err)
+	require.NotNil(t, resolved)
+	assert.Equal(t, storage.ControlRequestFailed, resolved.Status, "a revert-phase refusal is a permanent rejection")
+	assert.Contains(t, resolved.ErrorMessage, "use revert to undo it or skip-revert to finalize it",
+		"the failed request must tell the operator which command does what they wanted")
+
+	standDown, err = client.processPendingCancelControlRequest(t.Context(), apply)
+	require.NoError(t, err)
+	assert.False(t, standDown, "a resolved refusal must not be re-consumed on the next drive claim")
+}
+
+// Stop refuses a revert-window schema change for the same reason cancel does,
+// and owes the drive the same answer: nothing was paused, so the drive keeps
+// driving and the apply is not settled stopped.
+func TestLocalClient_PendingStopRefusedInRevertWindowLeavesTheDriveRunning(t *testing.T) {
+	client, apply, task, controlRequests := revertWindowRefusalFixture(storage.ControlOperationStop)
+
+	standDown, err := client.processPendingStopControlRequest(t.Context(), apply)
+
+	require.NoError(t, err)
+	assert.False(t, standDown, "a refused stop must not read as an operator stop, or the drive loop would settle the revert-window apply stopped")
+	assert.Equal(t, state.Apply.Running, apply.State, "the apply must be left for its revert phase to settle")
+	assert.Equal(t, state.Task.RevertWindow, task.State, "the cut-over task keeps its revert window")
+	resolved, err := controlRequests.GetByOperation(t.Context(), apply.ID, storage.ControlOperationStop)
+	require.NoError(t, err)
+	require.NotNil(t, resolved)
+	assert.Equal(t, storage.ControlRequestFailed, resolved.Status, "a revert-phase refusal is a permanent rejection")
+	assert.Contains(t, resolved.ErrorMessage, "use revert to undo it or skip-revert to finalize it",
+		"the failed request must tell the operator which command does what they wanted")
+}
+
+// An operator who sends stop and then cancel on a schema change that has
+// already cut over leaves both requests pending against the same claim. The
+// combined processor refuses the cancel and, because a refusal is not the drive
+// standing down, goes on to refuse the stop in the same pass — so the operator
+// gets a rejection for each command they issued rather than one rejection and
+// one command left pending for a claim that may never come (CO-5).
+func TestLocalClient_BothPendingRefusedInRevertWindowResolveInOneClaim(t *testing.T) {
+	client, apply, task, controlRequests := revertWindowRefusalFixture(storage.ControlOperationCancel)
+	controlRequests.requests = append(controlRequests.requests, &storage.ApplyControlRequest{
+		ApplyID:     apply.ID,
+		Operation:   storage.ControlOperationStop,
+		Status:      storage.ControlRequestPending,
+		RequestedBy: "operator",
+	})
+
+	standDown, err := client.processPendingCancelOrStopControlRequest(t.Context(), apply)
+
+	require.NoError(t, err)
+	assert.False(t, standDown, "neither refusal stops the drive; the revert phase still owns the outcome")
+	assert.Equal(t, state.Apply.Running, apply.State, "the apply must be left for its revert phase to settle")
+	assert.Equal(t, state.Task.RevertWindow, task.State, "the cut-over task keeps its revert window")
+	for _, operation := range []storage.ControlOperation{storage.ControlOperationCancel, storage.ControlOperationStop} {
+		pending, err := controlRequests.GetPending(t.Context(), apply.ID, operation)
+		require.NoError(t, err)
+		assert.Nilf(t, pending, "the durable %s request must be resolved in this claim, not left pending", operation)
+		resolved, err := controlRequests.GetByOperation(t.Context(), apply.ID, operation)
+		require.NoError(t, err)
+		require.NotNilf(t, resolved, "the %s request must be recorded", operation)
+		assert.Equalf(t, storage.ControlRequestFailed, resolved.Status, "a revert-phase %s refusal is a permanent rejection", operation)
+	}
+}
+
+// failPendingErrorStore makes the durable write that resolves a request fail, so
+// a test can reach an error path the drive's own callers never expose.
+type failPendingErrorStore struct {
+	*testControlRequestStore
+	err error
+}
+
+func (s *failPendingErrorStore) FailPending(context.Context, int64, storage.ControlOperation, string) error {
+	return s.err
+}
+
+// The refusal decides that nothing was stopped before the drive tries to record
+// it, so a storage failure recording it changes what the operator can read, not
+// what happened to their schema change. The drive is owed the same answer either
+// way, and the request stays pending for a later claim to resolve.
+func TestLocalClient_PendingStopRefusalReportsNoEffectWhenResolvingTheRequestFails(t *testing.T) {
+	_, apply, task, requests := revertWindowRefusalFixture(storage.ControlOperationStop)
+	store := &failPendingErrorStore{testControlRequestStore: requests, err: errors.New("apply lease lost")}
+	client := newVitessControlTestClientWithRequests(apply, []*storage.Task{task}, nil, &controlCaptureEngine{}, store)
+
+	standDown, err := client.processPendingStopControlRequest(t.Context(), apply)
+
+	require.ErrorContains(t, err, "apply lease lost", "the storage failure must reach the caller")
+	assert.False(t, standDown, "the refusal already decided nothing was stopped, so a failed write must not report a stop")
+	assert.Equal(t, state.Apply.Running, apply.State, "the apply must be left for its revert phase to settle")
+	pending, err := requests.GetPending(t.Context(), apply.ID, storage.ControlOperationStop)
+	require.NoError(t, err)
+	assert.NotNil(t, pending, "the request could not be resolved, so it stays pending for a later claim")
+}
+
+// Cancel answers a failed refusal write the same way stop does: the refusal
+// already decided that nothing was cancelled, so the drive keeps driving the
+// revert phase to its own outcome no matter what the storage write does.
+func TestLocalClient_PendingCancelRefusalReportsNoEffectWhenResolvingTheRequestFails(t *testing.T) {
+	_, apply, task, requests := revertWindowRefusalFixture(storage.ControlOperationCancel)
+	store := &failPendingErrorStore{testControlRequestStore: requests, err: errors.New("apply lease lost")}
+	client := newVitessControlTestClientWithRequests(apply, []*storage.Task{task}, nil, &controlCaptureEngine{}, store)
+
+	standDown, err := client.processPendingCancelControlRequest(t.Context(), apply)
+
+	require.ErrorContains(t, err, "apply lease lost", "the storage failure must reach the caller")
+	assert.False(t, standDown, "the refusal already decided nothing was cancelled, so a failed write must not stand the drive down")
+	assert.Equal(t, state.Apply.Running, apply.State, "the apply must be left for its revert phase to settle")
+	pending, err := requests.GetPending(t.Context(), apply.ID, storage.ControlOperationCancel)
+	require.NoError(t, err)
+	assert.NotNil(t, pending, "the request could not be resolved, so it stays pending for a later claim")
+}
+
+// applyReadErrorStore makes the apply reload a control-request processor does
+// before it acts fail, so a test can reach an error path the drive's own
+// callers never expose.
+type applyReadErrorStore struct {
+	storage.ApplyStore
+	err error
+}
+
+func (s *applyReadErrorStore) Get(context.Context, int64) (*storage.Apply, error) {
+	return nil, s.err
+}
+
+// taskReadErrorStore makes the task read that detects a revert phase fail.
+type taskReadErrorStore struct {
+	storage.TaskStore
+	err error
+}
+
+func (s *taskReadErrorStore) GetByApplyID(context.Context, int64) ([]*storage.Task, error) {
+	return nil, s.err
+}
+
+// staleCallerApplyStore answers with a stored apply that has not settled,
+// modelling a drive whose own copy has moved ahead of the row it came from.
+type staleCallerApplyStore struct {
+	storage.ApplyStore
+	stored *storage.Apply
+}
+
+func (s *staleCallerApplyStore) Get(context.Context, int64) (*storage.Apply, error) {
+	return s.stored, nil
+}
+
+// completePendingErrorStore makes the durable write that settles a request on a
+// terminal apply fail.
+type completePendingErrorStore struct {
+	*testControlRequestStore
+	err error
+}
+
+func (s *completePendingErrorStore) CompletePending(context.Context, int64, storage.ControlOperation) error {
+	return s.err
+}
+
+// pendingStartReadErrorStore fails only the check for a queued start, leaving
+// the rest of the request store working so the stop ahead of it still settles.
+type pendingStartReadErrorStore struct {
+	*testControlRequestStore
+	err error
+}
+
+func (s *pendingStartReadErrorStore) GetPending(ctx context.Context, applyID int64, operation storage.ControlOperation) (*storage.ApplyControlRequest, error) {
+	if operation == storage.ControlOperationStart {
+		return nil, s.err
+	}
+	return s.testControlRequestStore.GetPending(ctx, applyID, operation)
+}
+
+// A drive that cannot read or record a control request has learned nothing
+// about the operator's intent, so it keeps the claim it already holds. Every
+// caller returns on the error, but reporting a stand-down alongside it asserts
+// a pause that nothing performed — and a caller written to that contract would
+// settle a still-running apply stopped over a transient storage failure.
+func TestLocalClient_AStorageFailureConsumingAControlRequestKeepsTheClaim(t *testing.T) {
+	failure := errors.New("apply lease lost")
+	tests := []struct {
+		name       string
+		operation  storage.ControlOperation
+		applyState string
+		breakStore func(*controlTestStorage, *testControlRequestStore)
+	}{
+		{
+			name:       "reloading the apply before a stop fails",
+			operation:  storage.ControlOperationStop,
+			applyState: state.Apply.Running,
+			breakStore: func(store *controlTestStorage, _ *testControlRequestStore) {
+				store.applies = &applyReadErrorStore{err: failure}
+			},
+		},
+		{
+			name:       "reading the revert phase before a stop fails",
+			operation:  storage.ControlOperationStop,
+			applyState: state.Apply.Running,
+			breakStore: func(store *controlTestStorage, _ *testControlRequestStore) {
+				store.tasks = &taskReadErrorStore{err: failure}
+			},
+		},
+		{
+			name:       "checking for a queued start after a settled stop fails",
+			operation:  storage.ControlOperationStop,
+			applyState: state.Apply.Completed,
+			breakStore: func(store *controlTestStorage, requests *testControlRequestStore) {
+				store.controlRequests = &pendingStartReadErrorStore{testControlRequestStore: requests, err: failure}
+			},
+		},
+		{
+			name:       "settling a stop against a terminal apply fails",
+			operation:  storage.ControlOperationStop,
+			applyState: state.Apply.Completed,
+			breakStore: func(store *controlTestStorage, requests *testControlRequestStore) {
+				store.applies = &staleCallerApplyStore{stored: &storage.Apply{ID: 42, State: state.Apply.Running}}
+				store.controlRequests = &completePendingErrorStore{testControlRequestStore: requests, err: failure}
+			},
+		},
+		{
+			name:       "reading the revert phase before a cancel fails",
+			operation:  storage.ControlOperationCancel,
+			applyState: state.Apply.Running,
+			breakStore: func(store *controlTestStorage, _ *testControlRequestStore) {
+				store.tasks = &taskReadErrorStore{err: failure}
+			},
+		},
+		{
+			name:       "completing a cancel that settled its own apply fails",
+			operation:  storage.ControlOperationCancel,
+			applyState: state.Apply.Cancelled,
+			breakStore: func(store *controlTestStorage, requests *testControlRequestStore) {
+				store.controlRequests = &completePendingErrorStore{testControlRequestStore: requests, err: failure}
+			},
+		},
+		{
+			name:       "recording that a cancel was outrun by its own apply fails",
+			operation:  storage.ControlOperationCancel,
+			applyState: state.Apply.Failed,
+			breakStore: func(store *controlTestStorage, requests *testControlRequestStore) {
+				store.controlRequests = &failPendingErrorStore{testControlRequestStore: requests, err: failure}
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client, apply, _, requests := revertWindowRefusalFixture(tc.operation)
+			apply.State = tc.applyState
+			testStorage, ok := client.storage.(*controlTestStorage)
+			require.True(t, ok)
+			tc.breakStore(testStorage, requests)
+
+			process := client.processPendingStopControlRequest
+			if tc.operation == storage.ControlOperationCancel {
+				process = client.processPendingCancelControlRequest
+			}
+			standDown, err := process(t.Context(), apply)
+
+			require.ErrorIs(t, err, failure, "the storage failure must reach the caller")
+			assert.False(t, standDown, "the drive learned nothing about the request, so it keeps the claim it holds")
+		})
+	}
+}
+
+// settledApplyReadErrorStore serves the apply until the command settles it,
+// then fails the reload that would complete the durable request.
+type settledApplyReadErrorStore struct {
+	*controlTestApplyStore
+	err error
+}
+
+func (s *settledApplyReadErrorStore) Get(ctx context.Context, id int64) (*storage.Apply, error) {
+	if s.apply != nil && state.IsTerminalApplyState(s.apply.State) {
+		return nil, s.err
+	}
+	return s.controlTestApplyStore.Get(ctx, id)
+}
+
+// A stop or cancel the engine accepted settles the apply before the drive
+// reloads it to complete the durable request, so a failure on that reload
+// leaves the drive unable to say what became of the command it just issued. It
+// keeps the claim it holds: the caller returns on the error, and a later claim
+// finds the request still pending against an apply that has already settled.
+func TestLocalClient_AnAcceptedCommandKeepsTheClaimWhenTheReloadFails(t *testing.T) {
+	failure := errors.New("apply lease lost")
+	tests := []struct {
+		name         string
+		operation    storage.ControlOperation
+		databaseType string
+		newClient    func(*storage.Apply, []*storage.Task, *testControlRequestStore) *LocalClient
+	}{
+		{
+			name:         "stop",
+			operation:    storage.ControlOperationStop,
+			databaseType: storage.DatabaseTypeMySQL,
+			newClient: func(apply *storage.Apply, tasks []*storage.Task, requests *testControlRequestStore) *LocalClient {
+				client := newMySQLControlTestClient(apply, tasks, &controlCaptureEngine{})
+				client.config.TargetDSN = "root@tcp(localhost:3306)/testdb"
+				client.storage.(*controlTestStorage).controlRequests = requests
+				return client
+			},
+		},
+		{
+			name:         "cancel",
+			operation:    storage.ControlOperationCancel,
+			databaseType: storage.DatabaseTypePostgres,
+			newClient:    newPostgresControlTestClient,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			apply := &storage.Apply{
+				ID:              42,
+				ApplyIdentifier: "apply-" + string(tc.operation) + "-reload-fails",
+				Database:        "testdb",
+				DatabaseType:    tc.databaseType,
+				State:           state.Apply.Running,
+			}
+			task := &storage.Task{
+				ID:             7,
+				ApplyID:        apply.ID,
+				TaskIdentifier: "task-" + string(tc.operation) + "-reload-fails",
+				State:          state.Task.Running,
+			}
+			requests := &testControlRequestStore{requests: []*storage.ApplyControlRequest{{
+				ApplyID:     apply.ID,
+				Operation:   tc.operation,
+				Status:      storage.ControlRequestPending,
+				RequestedBy: "operator",
+			}}}
+			client := tc.newClient(apply, []*storage.Task{task}, requests)
+			testStorage, ok := client.storage.(*controlTestStorage)
+			require.True(t, ok)
+			testStorage.applies = &settledApplyReadErrorStore{controlTestApplyStore: &controlTestApplyStore{apply: apply}, err: failure}
+
+			process := client.processPendingStopControlRequest
+			if tc.operation == storage.ControlOperationCancel {
+				process = client.processPendingCancelControlRequest
+			}
+			standDown, err := process(t.Context(), apply)
+
+			require.ErrorIs(t, err, failure, "the storage failure must reach the caller")
+			assert.False(t, standDown, "the drive cannot tell what became of the command, so it keeps the claim it holds")
+			pending, err := requests.GetPending(t.Context(), apply.ID, tc.operation)
+			require.NoError(t, err)
+			assert.NotNil(t, pending, "the request could not be completed, so it stays pending for a later claim")
+		})
+	}
+}
+
+// A durable cancel request against a PostgreSQL apply this process has no live
+// work for — the drive that ran it is gone, so its statement died with that
+// connection — has nothing left to stop: the engine's permanent decline does
+// not surface, the live-work probe reads idle, and the durable cancel
+// completes by terminalizing the task and apply, as it does for every engine.
+func TestLocalClient_PendingCancelCompletesWhenPostgresEngineHasNoLiveWork(t *testing.T) {
+	apply := &storage.Apply{
+		ID:              42,
+		ApplyIdentifier: "apply-postgres-cancel-no-live-work",
+		Database:        "testdb",
+		DatabaseType:    storage.DatabaseTypePostgres,
+		State:           state.Apply.Running,
+	}
+	task := &storage.Task{
+		ID:             7,
+		ApplyID:        apply.ID,
+		TaskIdentifier: "task-postgres-cancel-no-live-work",
+		State:          state.Task.Running,
+	}
+	controlRequests := &testControlRequestStore{requests: []*storage.ApplyControlRequest{{
+		ApplyID:     apply.ID,
+		Operation:   storage.ControlOperationCancel,
+		Status:      storage.ControlRequestPending,
+		RequestedBy: "operator",
+	}}}
+	client := newPostgresControlTestClient(apply, []*storage.Task{task}, controlRequests)
+
+	standDown, err := client.processPendingCancelControlRequest(t.Context(), apply)
+
+	require.NoError(t, err)
+	assert.True(t, standDown, "a completed cancel is the operator's cancel")
+	assert.Equal(t, state.Apply.Cancelled, apply.State)
+	assert.Equal(t, state.Task.Cancelled, task.State)
+	pending, err := controlRequests.GetPending(t.Context(), apply.ID, storage.ControlOperationCancel)
+	require.NoError(t, err)
+	assert.Nil(t, pending, "the durable cancel request must be resolved, not left pending")
+	resolved, err := controlRequests.GetByOperation(t.Context(), apply.ID, storage.ControlOperationCancel)
+	require.NoError(t, err)
+	require.NotNil(t, resolved)
+	assert.Equal(t, storage.ControlRequestCompleted, resolved.Status)
 }
 
 // revertPhaseDeclineFixture stages an apply in its revert window with one
@@ -1944,9 +2902,9 @@ func TestProcessPendingStopControlRequest_LogsCarryApplyIdentity(t *testing.T) {
 		logger: slog.New(captureHandler{records: &records}),
 	}
 
-	handled, err := client.processPendingStopControlRequest(t.Context(), apply)
+	standDown, err := client.processPendingStopControlRequest(t.Context(), apply)
 	require.NoError(t, err)
-	assert.True(t, handled)
+	assert.True(t, standDown)
 
 	line := requireCapturedLog(t, records, "completing pending stop request for resolved apply")
 	assert.Equal(t, "apply-stop-identity", line.attrs["apply_id"])
@@ -2166,6 +3124,135 @@ func TestLocalClient_StartOutsideTheDiscoveryWindowNamesTheWayForward(t *testing
 		"the refusal points at the command that resumes the change anyway")
 }
 
+// A rollout's control plane operations share one data plane apply, and each
+// operation's drive sends its own start. The second can arrive after the first
+// moved the apply to resuming and its driver already requeued the table, so
+// nothing is resting any more. It asks for nothing the pending start is not
+// already doing, so it joins that start and reports the same counts. Refusing
+// it fails the control plane's start for that operation's target, which then
+// stays stopped while its siblings finish.
+func TestLocalClient_StartJoinsThePendingStartOfAResumingApply(t *testing.T) {
+	apply, task := restingStartApply(state.Task.Stopped, time.Minute)
+	client := newMySQLControlTestClient(apply, []*storage.Task{task}, &controlCaptureEngine{})
+
+	first, err := client.Start(t.Context(), &ternv1.StartRequest{ApplyId: apply.ApplyIdentifier})
+	require.NoError(t, err)
+	require.True(t, first.Accepted)
+
+	apply.State = state.Apply.Resuming
+	task.State = state.Task.Running
+
+	second, err := client.Start(t.Context(), &ternv1.StartRequest{ApplyId: apply.ApplyIdentifier})
+	require.NoError(t, err, "a start that reaches a resuming apply joins the pending start")
+	assert.True(t, second.Accepted)
+	assert.Equal(t, first.StartedCount, second.StartedCount, "the joined start reports what the pending one recorded")
+	assert.Equal(t, first.SkippedCount, second.SkippedCount)
+
+	requests := client.storage.ControlRequests().(*testControlRequestStore).requests
+	require.Len(t, requests, 1, "the joining start records no second request")
+	assert.Equal(t, storage.ControlRequestPending, requests[0].Status)
+}
+
+// A start joins a resuming apply only once it has read the pending start it
+// joins. When that read cannot be made or its record cannot be decoded, the
+// start is refused with the cause and records nothing, rather than reporting a
+// start as accepted on pending state it never verified.
+func TestLocalClient_StartRefusesToJoinAPendingStartItCannotRead(t *testing.T) {
+	tests := []struct {
+		name     string
+		requests func(apply *storage.Apply) *testControlRequestStore
+		storage  func(base *controlTestStorage, requests *testControlRequestStore) storage.Storage
+		wantErr  string
+	}{
+		{
+			name: "control request store unavailable",
+			storage: func(base *controlTestStorage, _ *testControlRequestStore) storage.Storage {
+				return &noControlRequestsStorage{controlTestStorage: base}
+			},
+			wantErr: "control request store is not available",
+		},
+		{
+			name: "pending start lookup fails",
+			storage: func(base *controlTestStorage, requests *testControlRequestStore) storage.Storage {
+				base.controlRequests = &failingGetPendingControlRequestStore{testControlRequestStore: requests, err: errors.New("storage unavailable")}
+				return base
+			},
+			wantErr: "load pending start for resuming apply apply-resume-target: storage unavailable",
+		},
+		{
+			name: "pending start metadata is malformed",
+			requests: func(apply *storage.Apply) *testControlRequestStore {
+				return &testControlRequestStore{requests: []*storage.ApplyControlRequest{{
+					ID: 1, ApplyID: apply.ID, Operation: storage.ControlOperationStart,
+					Status: storage.ControlRequestPending, Metadata: []byte("{not json"),
+				}}}
+			},
+			wantErr: "decode pending start metadata for apply apply-resume-target",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			apply, task := restingStartApply(state.Task.Running, time.Minute)
+			apply.State = state.Apply.Resuming
+			client := newMySQLControlTestClient(apply, []*storage.Task{task}, &controlCaptureEngine{})
+			base := client.storage.(*controlTestStorage)
+			requests := &testControlRequestStore{}
+			if tt.requests != nil {
+				requests = tt.requests(apply)
+			}
+			base.controlRequests = requests
+			if tt.storage != nil {
+				client.storage = tt.storage(base, requests)
+			}
+			before := len(requests.requests)
+
+			resp, err := client.Start(t.Context(), &ternv1.StartRequest{ApplyId: apply.ApplyIdentifier})
+
+			require.Error(t, err)
+			assert.Nil(t, resp, "a refused start is not reported as accepted")
+			assert.Contains(t, err.Error(), tt.wantErr)
+			assert.Len(t, requests.requests, before, "a refused start records no request")
+		})
+	}
+}
+
+// noControlRequestsStorage stands in for storage that has no control request
+// store at all.
+type noControlRequestsStorage struct {
+	*controlTestStorage
+}
+
+func (s *noControlRequestsStorage) ControlRequests() storage.ControlRequestStore {
+	return nil
+}
+
+// failingGetPendingControlRequestStore fails the pending-request read and
+// serves every other call from the wrapped store.
+type failingGetPendingControlRequestStore struct {
+	*testControlRequestStore
+	err error
+}
+
+func (s *failingGetPendingControlRequestStore) GetPending(context.Context, int64, storage.ControlOperation) (*storage.ApplyControlRequest, error) {
+	return nil, s.err
+}
+
+// A resuming apply whose start was already consumed is past the point a start
+// can act on, so a start there is refused rather than queued behind work that
+// is already moving.
+func TestLocalClient_StartRefusesAResumingApplyWithNoPendingStart(t *testing.T) {
+	apply, task := restingStartApply(state.Task.Running, time.Minute)
+	apply.State = state.Apply.Resuming
+	client := newMySQLControlTestClient(apply, []*storage.Task{task}, &controlCaptureEngine{})
+
+	_, err := client.Start(t.Context(), &ternv1.StartRequest{ApplyId: apply.ApplyIdentifier})
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "schema change is not stopped (current state: resuming)")
+	assert.Empty(t, client.storage.ControlRequests().(*testControlRequestStore).requests,
+		"a refused start records no request")
+}
+
 // Task states arrive in proto form for terminal states too, so a finished
 // table must be counted as skipped rather than reported as a state start
 // cannot act on — the latter tells the operator something is wedged when the
@@ -2239,6 +3326,34 @@ func TestLocalClient_StartSkipsTerminalTablesOfTheSameApply(t *testing.T) {
 	assert.Equal(t, int64(1), skippedCount, "the finished table is reported as skipped, not silently dropped")
 }
 
+// A sharded apply runs only some of its shards at once, so a stop lands while
+// the rest are still queued. Start resumes the stopped shards and leaves the
+// queued ones for the resumed drive to start in turn. A queued shard is the
+// expected shape of that apply, so it is counted rather than warned about once
+// per shard.
+func TestLocalClient_StartLeavesQueuedTasksForTheResumedDrive(t *testing.T) {
+	apply, resting := restingStartApply(state.Task.Stopped, time.Minute)
+	queued := &storage.Task{
+		ID: 94, ApplyID: apply.ID, TaskIdentifier: "task-still-queued",
+		Database: "testdb", Namespace: "testdb", TableName: "orders", Shard: "-80",
+		State: state.Task.Pending, UpdatedAt: time.Now(),
+	}
+	client := newMySQLControlTestClient(apply, []*storage.Task{resting, queued}, &controlCaptureEngine{})
+	var logged bytes.Buffer
+	client.logger = slog.New(slog.NewTextHandler(&logged, nil))
+
+	resolved, startedCount, skippedCount, err := client.resolveStartRequest(t.Context(),
+		&ternv1.StartRequest{ApplyId: apply.ApplyIdentifier})
+
+	require.NoError(t, err)
+	require.NotNil(t, resolved)
+	assert.Equal(t, int64(1), startedCount, "only the stopped task is resumed")
+	assert.Equal(t, int64(0), skippedCount, "a queued task has not finished, so it is not skipped")
+	assert.NotContains(t, logged.String(), "level=WARN", "a queued task is expected, not a degraded state")
+	assert.Contains(t, logged.String(), `msg="Start: resolved resumable work"`)
+	assert.Contains(t, logged.String(), "queued_count=1")
+}
+
 // Every task of the apply already finished, so there is nothing to resume — but
 // that is a completed change, not a missing one, and the refusal must say which.
 func TestLocalClient_StartDistinguishesAFinishedApplyFromAMissingOne(t *testing.T) {
@@ -2271,7 +3386,7 @@ func TestLocalClientRevertWindowDeclinesAreRefusalsNotErrors(t *testing.T) {
 			decline: engine.NewUnsupportedOperationError("revert is not supported for these schema changes"),
 			reason:  "revert is not supported",
 			call: func(c *LocalClient) (bool, string, error) {
-				resp, err := c.Revert(t.Context(), &ternv1.RevertRequest{Environment: "staging"})
+				resp, err := c.Revert(t.Context(), &ternv1.RevertRequest{ApplyId: "apply-decline", Environment: "staging"})
 				if resp == nil {
 					return false, "", err
 				}
@@ -2283,7 +3398,7 @@ func TestLocalClientRevertWindowDeclinesAreRefusalsNotErrors(t *testing.T) {
 			decline: engine.NewUnsupportedOperationError("skip-revert is not supported for these schema changes"),
 			reason:  "skip-revert is not supported",
 			call: func(c *LocalClient) (bool, string, error) {
-				resp, err := c.SkipRevert(t.Context(), &ternv1.SkipRevertRequest{Environment: "staging"})
+				resp, err := c.SkipRevert(t.Context(), &ternv1.SkipRevertRequest{ApplyId: "apply-decline", Environment: "staging"})
 				if resp == nil {
 					return false, "", err
 				}
@@ -2327,4 +3442,337 @@ func newDecliningControlLocalClient(decline error) *LocalClient {
 		spiritEngine: &fakeControlEngine{revertErr: decline, skipRevertErr: decline},
 		logger:       slog.Default(),
 	}
+}
+
+type revertScopeApplyStore struct {
+	storage.ApplyStore
+	applies []*storage.Apply
+}
+
+func (s *revertScopeApplyStore) GetByApplyIdentifier(_ context.Context, applyIdentifier string) (*storage.Apply, error) {
+	for _, apply := range s.applies {
+		if apply.ApplyIdentifier == applyIdentifier {
+			return apply, nil
+		}
+	}
+	return nil, nil
+}
+
+type revertScopeTaskStore struct {
+	storage.TaskStore
+	tasks []*storage.Task
+}
+
+func (s *revertScopeTaskStore) GetByApplyID(_ context.Context, applyID int64) ([]*storage.Task, error) {
+	var tasks []*storage.Task
+	for _, task := range s.tasks {
+		if task.ApplyID == applyID {
+			tasks = append(tasks, task)
+		}
+	}
+	return tasks, nil
+}
+
+// GetByDatabase mirrors the SQL store: every environment's tasks, newest first.
+func (s *revertScopeTaskStore) GetByDatabase(_ context.Context, _ string) ([]*storage.Task, error) {
+	return s.tasks, nil
+}
+
+func (s *revertScopeTaskStore) GetNonTerminalByDatabase(_ context.Context, _ string) ([]*storage.Task, error) {
+	return nonTerminalTasks(s.tasks), nil
+}
+
+type revertScopeOperationStore struct {
+	storage.ApplyOperationStore
+	resumeMetadata map[int64]string
+}
+
+func (s *revertScopeOperationStore) GetEngineResumeState(_ context.Context, operationID int64) (*storage.EngineResumeState, error) {
+	if metadata, ok := s.resumeMetadata[operationID]; ok {
+		return &storage.EngineResumeState{Metadata: metadata}, nil
+	}
+	return nil, storage.ErrEngineResumeStateNotFound
+}
+
+type revertScopeEngine struct {
+	engine.Engine
+	revertReq     *engine.ControlRequest
+	skipRevertReq *engine.ControlRequest
+	// answer, when set, supplies the result the engine returns for both
+	// controls; unset, the engine accepts them.
+	answer func() *engine.ControlResult
+}
+
+func (e *revertScopeEngine) Name() string { return "revert-scope" }
+
+func (e *revertScopeEngine) Revert(_ context.Context, req *engine.ControlRequest) (*engine.ControlResult, error) {
+	e.revertReq = req
+	return e.result(), nil
+}
+
+func (e *revertScopeEngine) SkipRevert(_ context.Context, req *engine.ControlRequest) (*engine.ControlResult, error) {
+	e.skipRevertReq = req
+	return e.result(), nil
+}
+
+func (e *revertScopeEngine) result() *engine.ControlResult {
+	if e.answer != nil {
+		return e.answer()
+	}
+	return &engine.ControlResult{Accepted: true}
+}
+
+// An engine that answers a revert or skip-revert without accepting it, or
+// without any result at all, has refused the control. The caller must be told
+// it was refused, with the engine's reason when it gave one, never that it was
+// accepted.
+func TestLocalClientRevertWindowControlsReportTheEnginesRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		answer            func() *engine.ControlResult
+		wantAccepted      bool
+		wantRevertMessage string
+		wantSkipMessage   string
+	}{
+		{
+			name: "refused with a reason",
+			answer: func() *engine.ControlResult {
+				return &engine.ControlResult{Accepted: false, Message: "deploy request is not in its revert window"}
+			},
+			wantAccepted:      false,
+			wantRevertMessage: "deploy request is not in its revert window",
+			wantSkipMessage:   "deploy request is not in its revert window",
+		},
+		{
+			name:              "refused without a reason",
+			answer:            func() *engine.ControlResult { return &engine.ControlResult{Accepted: false} },
+			wantAccepted:      false,
+			wantRevertMessage: "the engine did not accept the revert",
+			wantSkipMessage:   "the engine did not accept the skip-revert",
+		},
+		{
+			name:              "no result",
+			answer:            func() *engine.ControlResult { return nil },
+			wantAccepted:      false,
+			wantRevertMessage: "the engine returned no result for the revert",
+			wantSkipMessage:   "the engine returned no result for the skip-revert",
+		},
+		{
+			name:         "accepted",
+			answer:       func() *engine.ControlResult { return &engine.ControlResult{Accepted: true} },
+			wantAccepted: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, eng := newRevertScopeLocalClient()
+			eng.answer = tc.answer
+
+			resp, err := client.Revert(t.Context(), &ternv1.RevertRequest{ApplyId: "apply-staging", Environment: "staging"})
+			require.NoError(t, err, "an engine refusal is a response, not an error the caller would retry")
+			require.NotNil(t, resp)
+			require.NotNil(t, eng.revertReq, "the revert reached the engine")
+			assert.Equal(t, tc.wantAccepted, resp.Accepted, "revert")
+			assert.Equal(t, tc.wantRevertMessage, resp.ErrorMessage, "revert")
+
+			resp2, err := client.SkipRevert(t.Context(), &ternv1.SkipRevertRequest{ApplyId: "apply-staging", Environment: "staging"})
+			require.NoError(t, err, "an engine refusal is a response, not an error the caller would retry")
+			require.NotNil(t, resp2)
+			require.NotNil(t, eng.skipRevertReq, "the skip-revert reached the engine")
+			assert.Equal(t, tc.wantAccepted, resp2.Accepted, "skip-revert")
+			assert.Equal(t, tc.wantSkipMessage, resp2.ErrorMessage, "skip-revert")
+		})
+	}
+}
+
+// newRevertScopeLocalClient builds a client over one database whose staging and
+// production applies both sit in their revert window. The production apply is
+// the newer one, so a lookup that ignores the apply and the environment reaches
+// the production task first.
+func newRevertScopeLocalClient() (*LocalClient, *revertScopeEngine) {
+	stagingOp, productionOp := int64(10), int64(20)
+	stagingApply := &storage.Apply{
+		ID: 1, ApplyIdentifier: "apply-staging", Database: "testdb",
+		Environment: "staging", State: state.Apply.RevertWindow,
+	}
+	productionApply := &storage.Apply{
+		ID: 2, ApplyIdentifier: "apply-production", Database: "testdb",
+		Environment: "production", State: state.Apply.RevertWindow,
+	}
+	productionTask := &storage.Task{
+		ID: 2, ApplyID: productionApply.ID, TaskIdentifier: "task-production", ApplyOperationID: &productionOp,
+		Database: "testdb", Environment: "production", State: state.Task.RevertWindow,
+	}
+	stagingTask := &storage.Task{
+		ID: 1, ApplyID: stagingApply.ID, TaskIdentifier: "task-staging", ApplyOperationID: &stagingOp,
+		Database: "testdb", Environment: "staging", State: state.Task.RevertWindow,
+	}
+	eng := &revertScopeEngine{}
+	return &LocalClient{
+		config: LocalConfig{Database: "testdb", Type: storage.DatabaseTypeVitess},
+		storage: &controlTestStorage{
+			applies:   &revertScopeApplyStore{applies: []*storage.Apply{productionApply, stagingApply}},
+			tasks:     &revertScopeTaskStore{tasks: []*storage.Task{productionTask, stagingTask}},
+			applyLogs: &controlTestApplyLogStore{},
+			applyOperations: &revertScopeOperationStore{resumeMetadata: map[int64]string{
+				stagingOp:    "deploy-request-staging",
+				productionOp: "deploy-request-production",
+			}},
+		},
+		planetscaleEngine: eng,
+		logger:            slog.New(slog.DiscardHandler),
+	}, eng
+}
+
+// Staging and production applies of one database sit in their revert window at
+// once. Reverting or skipping the revert of the staging apply must act on the
+// staging apply's own engine resume state, never on the newer production
+// apply's, because that resume state addresses the deploy request the engine
+// then reverts or finalizes.
+func TestLocalClientRevertWindowControlsActOnTheNamedApply(t *testing.T) {
+	client, eng := newRevertScopeLocalClient()
+
+	resp, err := client.Revert(t.Context(), &ternv1.RevertRequest{ApplyId: "apply-staging", Environment: "staging"})
+	require.NoError(t, err)
+	assert.True(t, resp.Accepted)
+	require.NotNil(t, eng.revertReq)
+	require.NotNil(t, eng.revertReq.ResumeState)
+	assert.Equal(t, "deploy-request-staging", eng.revertReq.ResumeState.Metadata, "revert uses the staging apply's resume state")
+
+	resp2, err := client.SkipRevert(t.Context(), &ternv1.SkipRevertRequest{ApplyId: "apply-staging", Environment: "staging"})
+	require.NoError(t, err)
+	assert.True(t, resp2.Accepted)
+	require.NotNil(t, eng.skipRevertReq)
+	require.NotNil(t, eng.skipRevertReq.ResumeState)
+	assert.Equal(t, "deploy-request-staging", eng.skipRevertReq.ResumeState.Metadata, "skip-revert uses the staging apply's resume state")
+}
+
+// A control for an apply that does not exist, belongs to another environment, or
+// names no apply is refused before any engine call, so it can never fall through
+// to another apply's task.
+func TestLocalClientRevertWindowControlsRefuseAnApplyThatIsNotTheirs(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		applyID     string
+		environment string
+		wantError   string
+	}{
+		{name: "unknown apply", applyID: "apply-missing", environment: "staging", wantError: "apply-missing"},
+		{name: "other environment's apply", applyID: "apply-production", environment: "staging", wantError: `belongs to environment "production", not "staging"`},
+		{name: "no environment", applyID: "apply-staging", environment: "", wantError: `belongs to environment "staging", not ""`},
+		{name: "no apply", applyID: "", environment: "staging", wantError: "requires an apply id"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, eng := newRevertScopeLocalClient()
+
+			_, err := client.Revert(t.Context(), &ternv1.RevertRequest{ApplyId: tc.applyID, Environment: tc.environment})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantError)
+
+			_, err = client.SkipRevert(t.Context(), &ternv1.SkipRevertRequest{ApplyId: tc.applyID, Environment: tc.environment})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantError)
+
+			assert.Nil(t, eng.revertReq, "a refused revert never reaches the engine")
+			assert.Nil(t, eng.skipRevertReq, "a refused skip-revert never reaches the engine")
+		})
+	}
+}
+
+// A client is bound to one database, but the storage it reads is shared with
+// the clients of other databases. A control that names another database's apply
+// is refused before any engine call or durable request, because carrying it out
+// through this client's engine and credentials would act on the wrong target.
+func TestLocalClientControlsRefuseAnotherDatabasesApply(t *testing.T) {
+	client, eng := newRevertScopeLocalClient()
+	otherOp := int64(30)
+	otherApply := &storage.Apply{
+		ID: 3, ApplyIdentifier: "apply-other-db", Database: "otherdb", Deployment: "otherdb",
+		Environment: "staging", State: state.Apply.RevertWindow,
+	}
+	otherTask := &storage.Task{
+		ID: 3, ApplyID: otherApply.ID, TaskIdentifier: "task-other-db", ApplyOperationID: &otherOp,
+		Database: "otherdb", Environment: "staging", State: state.Task.RevertWindow,
+	}
+	cs := client.storage.(*controlTestStorage)
+	cs.applies.(*revertScopeApplyStore).applies = append(cs.applies.(*revertScopeApplyStore).applies, otherApply)
+	cs.tasks.(*revertScopeTaskStore).tasks = append(cs.tasks.(*revertScopeTaskStore).tasks, otherTask)
+	cs.applyOperations.(*revertScopeOperationStore).resumeMetadata[otherOp] = "deploy-request-otherdb"
+
+	const wantError = `outside this client's database scope ("testdb")`
+
+	_, err := client.Revert(t.Context(), &ternv1.RevertRequest{ApplyId: "apply-other-db", Environment: "staging"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), wantError)
+	assert.Nil(t, eng.revertReq, "a refused revert never reaches the engine")
+
+	_, err = client.SkipRevert(t.Context(), &ternv1.SkipRevertRequest{ApplyId: "apply-other-db", Environment: "staging"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), wantError)
+	assert.Nil(t, eng.skipRevertReq, "a refused skip-revert never reaches the engine")
+
+	_, err = client.Cancel(t.Context(), &ternv1.CancelRequest{ApplyId: "apply-other-db"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), wantError)
+
+	_, err = client.Cutover(t.Context(), &ternv1.CutoverRequest{ApplyId: "apply-other-db", Environment: "staging"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), wantError)
+}
+
+// A revert-window control acts on the apply's task that is still live. A task
+// that already settled is passed over in favour of a later live one, and an
+// apply whose every task has settled is refused rather than acted on through a
+// settled task.
+func TestLocalClientRevertWindowControlsSelectTheApplysLiveTask(t *testing.T) {
+	settledOp, liveOp := int64(40), int64(50)
+	settledTask := &storage.Task{
+		ID: 4, ApplyID: 1, TaskIdentifier: "task-settled", ApplyOperationID: &settledOp,
+		Database: "testdb", Environment: "staging", State: state.Task.Completed,
+	}
+	liveTask := &storage.Task{
+		ID: 5, ApplyID: 1, TaskIdentifier: "task-live", ApplyOperationID: &liveOp,
+		Database: "testdb", Environment: "staging", State: state.Task.RevertWindow,
+	}
+
+	newClient := func(tasks ...*storage.Task) (*LocalClient, *revertScopeEngine) {
+		client, eng := newRevertScopeLocalClient()
+		cs := client.storage.(*controlTestStorage)
+		cs.tasks.(*revertScopeTaskStore).tasks = tasks
+		cs.applyOperations.(*revertScopeOperationStore).resumeMetadata[settledOp] = "deploy-request-settled"
+		cs.applyOperations.(*revertScopeOperationStore).resumeMetadata[liveOp] = "deploy-request-live"
+		return client, eng
+	}
+
+	t.Run("a settled task is passed over for the live one", func(t *testing.T) {
+		client, eng := newClient(settledTask, liveTask)
+
+		resp, err := client.Revert(t.Context(), &ternv1.RevertRequest{ApplyId: "apply-staging", Environment: "staging"})
+		require.NoError(t, err)
+		assert.True(t, resp.Accepted)
+		require.NotNil(t, eng.revertReq)
+		require.NotNil(t, eng.revertReq.ResumeState)
+		assert.Equal(t, "deploy-request-live", eng.revertReq.ResumeState.Metadata)
+
+		resp2, err := client.SkipRevert(t.Context(), &ternv1.SkipRevertRequest{ApplyId: "apply-staging", Environment: "staging"})
+		require.NoError(t, err)
+		assert.True(t, resp2.Accepted)
+		require.NotNil(t, eng.skipRevertReq)
+		require.NotNil(t, eng.skipRevertReq.ResumeState)
+		assert.Equal(t, "deploy-request-live", eng.skipRevertReq.ResumeState.Metadata)
+	})
+
+	t.Run("an apply whose tasks have all settled is refused", func(t *testing.T) {
+		client, eng := newClient(settledTask)
+
+		_, err := client.Revert(t.Context(), &ternv1.RevertRequest{ApplyId: "apply-staging", Environment: "staging"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "no active schema change for apply apply-staging")
+
+		_, err = client.SkipRevert(t.Context(), &ternv1.SkipRevertRequest{ApplyId: "apply-staging", Environment: "staging"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "no active schema change for apply apply-staging")
+
+		assert.Nil(t, eng.revertReq, "a refused revert never reaches the engine")
+		assert.Nil(t, eng.skipRevertReq, "a refused skip-revert never reaches the engine")
+	})
 }

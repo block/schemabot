@@ -3,6 +3,7 @@ package webhook
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	ghclient "github.com/block/schemabot/pkg/github"
@@ -84,6 +85,12 @@ func metricActionKey(action string) string {
 // base commits), so unrelated commits elsewhere in a monorepo never block an
 // apply.
 //
+// sharedSchemaPeers are the inputs of the databases this one's ignore_tables
+// were compared with (verifySharedSchemaIgnoreLists). That comparison read
+// them at the PR head, so a base change to them that the branch lacks makes
+// the comparison stale as surely as a change to this database's own schema
+// makes its plan stale, and the apply is refused the same way.
+//
 // Returns rejected=true only for a verified stale branch. GitHub read
 // uncertainty stops the apply rather than silently bypassing the guard, and is
 // returned as an error, not a rejection: freshness could not be verified, so
@@ -96,17 +103,15 @@ func (h *Handler) assertBaseSchemaStillCurrent(
 	pr int,
 	installationID int64,
 	schema *ghclient.SchemaRequestResult,
+	sharedSchemaPeers []sharedSchemaPeerInputs,
 	prInfo *ghclient.PullRequestInfo,
 	environment string,
 	requestedBy string,
 	action string,
 ) (rejected bool, err error) {
-	schemaPaths := []string{schema.SchemaPath}
-	if schema.SchemaLinkPath != "" {
-		schemaPaths = append(schemaPaths, schema.SchemaLinkPath)
-	}
-	changed, baseTipSHA, err := client.SchemaPathsChangedSinceMergeBase(ctx, repo, prInfo.BaseRef, prInfo.HeadSHA, schemaPaths)
-	if err != nil {
+	paths, peerOfPath := baseFreshnessPaths(schema, sharedSchemaPeers)
+	changed, baseTipSHA, err := client.SchemaPathsChangedSinceMergeBase(ctx, repo, prInfo.BaseRef, prInfo.HeadSHA, paths)
+	if err != nil && len(changed) == 0 {
 		h.logger.Error("apply stopped: could not verify base schema freshness",
 			"repo", repo,
 			"pr", pr,
@@ -114,6 +119,7 @@ func (h *Handler) assertBaseSchemaStillCurrent(
 			"database", schema.Database,
 			"database_type", schema.Type,
 			"schema_path", schema.SchemaPath,
+			"compared_paths", paths,
 			"base_ref", prInfo.BaseRef,
 			"head_sha", prInfo.HeadSHA,
 			"action", action,
@@ -130,10 +136,19 @@ func (h *Handler) assertBaseSchemaStillCurrent(
 		}))
 		return false, fmt.Errorf("base schema freshness gate compare %s against %s tip for %s#%d: %w", schema.SchemaPath, prInfo.BaseRef, repo, pr, err)
 	}
-	if !changed {
+	if len(changed) == 0 {
 		return false, nil
 	}
+	if err != nil {
+		// A path already proven changed makes the branch stale, so the stale
+		// rejection is the answer even though a later path could not be read.
+		h.logger.Warn("base schema freshness gate found a changed schema path before a later path failed to read; rejecting the apply as stale",
+			"repo", repo, "pr", pr, "environment", environment,
+			"database", schema.Database, "database_type", schema.Type,
+			"changed_paths", changed, "action", action, "error", err)
+	}
 
+	shownPath, shownPeer := stalePathToShow(schema, changed, peerOfPath)
 	h.logger.Warn("apply rejected: schema path changed on base branch after PR divergence",
 		"repo", repo,
 		"pr", pr,
@@ -141,6 +156,8 @@ func (h *Handler) assertBaseSchemaStillCurrent(
 		"database", schema.Database,
 		"database_type", schema.Type,
 		"schema_path", schema.SchemaPath,
+		"changed_paths", changed,
+		"shared_schema_peer", shownPeer,
 		"base_ref", prInfo.BaseRef,
 		"base_tip_sha", baseTipSHA,
 		"head_sha", prInfo.HeadSHA,
@@ -149,10 +166,166 @@ func (h *Handler) assertBaseSchemaStillCurrent(
 	)
 	metrics.RecordBaseSchemaFreshnessRejected(ctx, metricActionKey(action), environment, "stale")
 	h.postComment(repo, pr, installationID, templates.RenderBaseSchemaFreshnessRejection(templates.BaseSchemaFreshnessRejectionData{
-		RequestedBy: requestedBy,
-		Database:    schema.Database,
-		Environment: environment,
-		SchemaPath:  schema.SchemaPath,
+		RequestedBy:      requestedBy,
+		Database:         schema.Database,
+		Environment:      environment,
+		SchemaPath:       shownPath,
+		SharedSchemaPeer: shownPeer,
 	}))
 	return true, nil
+}
+
+// baseFreshnessPaths lists the paths an apply's base freshness check compares:
+// the database's own environment schema paths, then each shared schema peer's
+// inputs. peerOfPath names the peer for each path that is only a peer's, so a
+// rejection can say whose files changed.
+func baseFreshnessPaths(schema *ghclient.SchemaRequestResult, sharedSchemaPeers []sharedSchemaPeerInputs) (paths []string, peerOfPath map[string]string) {
+	paths = environmentSchemaPaths(schema)
+	own := map[string]bool{}
+	for _, p := range paths {
+		own[p] = true
+	}
+	peerOfPath = map[string]string{}
+	for _, peer := range sharedSchemaPeers {
+		for _, p := range peer.Paths {
+			if own[p] {
+				continue
+			}
+			if _, seen := peerOfPath[p]; seen {
+				continue
+			}
+			peerOfPath[p] = peer.Database
+			paths = append(paths, p)
+		}
+	}
+	return paths, peerOfPath
+}
+
+// stalePathToShow picks the changed path a stale rejection names. A change to
+// the database's own schema leads, since that is what its plan would revert;
+// otherwise the rejection names the first changed peer path and its database.
+func stalePathToShow(schema *ghclient.SchemaRequestResult, changed []string, peerOfPath map[string]string) (path, peer string) {
+	for _, p := range changed {
+		if _, isPeer := peerOfPath[p]; !isPeer {
+			return schema.SchemaPath, ""
+		}
+	}
+	return changed[0], peerOfPath[changed[0]]
+}
+
+// environmentSchemaPaths are the paths whose content decides an environment's
+// schema: its schema root and, when one names it, the environment's symlink.
+// Retargeting the symlink changes the schema as surely as editing a file.
+func environmentSchemaPaths(schema *ghclient.SchemaRequestResult) []string {
+	paths := []string{schema.SchemaPath}
+	if schema.SchemaLinkPath != "" {
+		paths = append(paths, schema.SchemaLinkPath)
+	}
+	return paths
+}
+
+// planBaseSchema reports, for a single-environment plan comment, whether the
+// PR's base branch changed the environment's schema after the PR branched off
+// it. See planBaseSchemas.
+func (h *Handler) planBaseSchema(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, schema *ghclient.SchemaRequestResult, environment string) *templates.BaseSchemaData {
+	return h.planBaseSchemas(ctx, client, repo, pr, map[string]*ghclient.SchemaRequestResult{environment: schema})[environment]
+}
+
+// planBaseSchemas reports, for each environment of a plan comment, whether the
+// PR's base branch changed that environment's schema after the PR branched
+// off it. The plan diffs the branch's schema, so a branch missing a newer base
+// change gets a plan that could undo it; the comment says so, and the apply
+// gate (assertBaseSchemaStillCurrent) refuses to run until the branch has the
+// change. A check GitHub cannot answer is shown as unverified rather than left
+// out, and the apply gate checks again and fails closed.
+//
+// Environments planned from the same head share one comparison: the base
+// branch tip and merge base are resolved once and every environment's schema
+// paths are compared in it, so a plan comment's GitHub cost does not grow with
+// the number of environments beyond the tree levels their paths add (AV-15).
+func (h *Handler) planBaseSchemas(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, schemas map[string]*ghclient.SchemaRequestResult) map[string]*templates.BaseSchemaData {
+	return h.compareBaseSchemas(ctx, client, repo, pr, schemas, h.logger.Warn)
+}
+
+// compareBaseSchemas is planBaseSchemas with the caller choosing how its
+// findings are logged. A plan logs them as warnings, because each one changes
+// the plan comment or blocks apply. A caller that posts no comment and gates
+// no apply logs them some other way, since the warnings would describe a
+// comment and a block that do not exist.
+func (h *Handler) compareBaseSchemas(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, schemas map[string]*ghclient.SchemaRequestResult, report func(msg string, args ...any)) map[string]*templates.BaseSchemaData {
+	results := make(map[string]*templates.BaseSchemaData, len(schemas))
+	envsByHead := map[string][]string{}
+	for env, schema := range schemas {
+		envsByHead[schema.HeadSHA] = append(envsByHead[schema.HeadSHA], env)
+	}
+	unverified := func(baseBranch string, envs []string) {
+		for _, env := range envs {
+			results[env] = &templates.BaseSchemaData{BaseBranch: baseBranch, Unverified: true}
+		}
+	}
+
+	prInfo, err := client.FetchPullRequest(ctx, repo, pr)
+	if err != nil {
+		for headSHA, envs := range envsByHead {
+			report("plan comment will say the base branch could not be checked for newer schema changes: fetch PR failed; apply checks again before it runs",
+				append(baseSchemaLogAttrs(repo, pr, headSHA, envs, schemas), "error", err)...)
+			unverified("", envs)
+		}
+		return results
+	}
+	for headSHA, envs := range envsByHead {
+		slices.Sort(envs)
+		logAttrs := append(baseSchemaLogAttrs(repo, pr, headSHA, envs, schemas), "base_ref", prInfo.BaseRef)
+		var paths []string
+		for _, env := range envs {
+			for _, path := range environmentSchemaPaths(schemas[env]) {
+				if !slices.Contains(paths, path) {
+					paths = append(paths, path)
+				}
+			}
+		}
+		changed, baseTipSHA, err := client.SchemaPathsChangedSinceMergeBase(ctx, repo, prInfo.BaseRef, headSHA, paths)
+		if err != nil && len(changed) == 0 {
+			report("plan comment will say the base branch could not be checked for newer schema changes; apply checks again before it runs",
+				append(logAttrs, "error", err)...)
+			unverified(prInfo.BaseRef, envs)
+			continue
+		}
+		for _, env := range envs {
+			var envChanged []string
+			for _, path := range environmentSchemaPaths(schemas[env]) {
+				if slices.Contains(changed, path) {
+					envChanged = append(envChanged, path)
+				}
+			}
+			if err != nil && len(envChanged) == 0 {
+				// A later path failed to read before this environment's paths
+				// were all checked, so nothing proves it current.
+				report("plan comment will say the base branch could not be checked for newer schema changes: a schema path failed to read; apply checks again before it runs",
+					append(logAttrs, "environment", env, "error", err)...)
+				unverified(prInfo.BaseRef, []string{env})
+				continue
+			}
+			if len(envChanged) > 0 {
+				attrs := append(slices.Clone(logAttrs), "environment", env, "base_tip_sha", baseTipSHA, "changed_paths", envChanged)
+				if err != nil {
+					// The paths named may not be all of them, since a later one
+					// failed to read; the branch is stale either way.
+					attrs = append(attrs, "unchecked_paths_error", err)
+				}
+				report("plan is of a branch missing newer schema changes from its base branch; the plan comment says so and apply is blocked until the branch has them", attrs...)
+			}
+			results[env] = &templates.BaseSchemaData{BaseBranch: prInfo.BaseRef, ChangedPaths: envChanged}
+		}
+	}
+	return results
+}
+
+// baseSchemaLogAttrs identifies the plan a base-schema check ran for.
+func baseSchemaLogAttrs(repo string, pr int, headSHA string, envs []string, schemas map[string]*ghclient.SchemaRequestResult) []any {
+	first := schemas[envs[0]]
+	return []any{
+		"repo", repo, "pr", pr, "environments", envs,
+		"database", first.Database, "database_type", first.Type, "head_sha", headSHA,
+	}
 }

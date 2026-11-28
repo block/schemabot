@@ -42,7 +42,8 @@
 //	             in_progress_vschema, in_progress_cutover
 //	Complete:    complete, complete_pending_revert
 //	Error:       complete_error, error, failed
-//	Cancelled:   in_progress_cancel, complete_cancel, cancelled
+//	Cancelling:  in_progress_cancel
+//	Cancelled:   complete_cancel, cancelled
 //	Revert:      in_progress_revert, in_progress_revert_vschema,
 //	             complete_revert, complete_revert_error
 //
@@ -63,7 +64,7 @@
 //	complete_pending_revert   → StateRevertWindow         Deployment complete (revert available)
 //	complete_error, error     → StateFailed               Deployment failed
 //	failed                    → StateFailed               Deployment failed
-//	in_progress_cancel        → StateCancelled            Cancelling deploy...
+//	in_progress_cancel        → StateRunning              Cancelling deploy...
 //	cancelled, complete_cancel→ StateCancelled            Deployment cancelled
 //	in_progress_revert        → StateRunning              Revert in progress...
 //	in_progress_revert_vschema→ StateRunning              Reverting VSchema changes
@@ -390,6 +391,7 @@ import (
 	mysql "github.com/block/mysql"
 	ps "github.com/planetscale/planetscale-go/planetscale"
 
+	"github.com/block/spirit/pkg/table"
 	"github.com/block/spirit/pkg/utils"
 
 	"github.com/block/schemabot/pkg/engine"
@@ -407,12 +409,6 @@ const (
 	// maxRetries is the number of retry attempts per keyspace when applying DDL.
 	maxRetries = 3
 
-	// maxSnapshotRetries is used when a schema snapshot is in progress
-	// (e.g., after RefreshSchema or VSchema updates). With exponential
-	// backoff (20s, 40s, 60s, 60s) this gives ~3 minutes of total
-	// wait time before failing.
-	maxSnapshotRetries = 5
-
 	// deployRequestPollInterval is how long to wait between polls while a deploy
 	// request is pending PlanetScale's asynchronous schema diff computation.
 	deployRequestPollInterval = 500 * time.Millisecond
@@ -428,6 +424,36 @@ var (
 	deployValidationWait         = 5 * time.Minute
 	deployValidationPollInterval = 5 * time.Second
 )
+
+// deployRequestPendingWait bounds how long an apply waits for PlanetScale to
+// finish computing a deploy request's schema diff. A variable so tests can
+// compress the wait.
+var deployRequestPendingWait = 30 * time.Minute
+
+// snapshotRetryWait bounds how long a keyspace keeps retrying while PlanetScale
+// rejects its changes because a schema snapshot of the branch is in progress,
+// measured from the first such rejection. It is a variable so tests can
+// shorten it.
+var snapshotRetryWait = 10 * time.Minute
+
+// branchPasswordHeadroom is the part of a branch password's lifetime that is
+// not spent on the keyspaces' snapshot windows: the transient retries, the DDL
+// and VSchema writes themselves, and the branch validation after them, which
+// can itself wait out a snapshot for snapshotRetryWait.
+const branchPasswordHeadroom = 30 * time.Minute
+
+// branchPasswordTTL is how long, in seconds, the branch password an apply
+// creates stays valid. One password carries every keyspace's changes and the
+// branch validation after them, keyspaces run maxConcurrentKeyspaces at a
+// time, and each can wait out a schema snapshot for snapshotRetryWait. A
+// password that expired partway would fail a late keyspace with an
+// authentication error on a branch that is otherwise fine, so the TTL covers
+// every batch's snapshot window plus headroom, and never drops below an hour.
+func branchPasswordTTL(keyspaces int) int {
+	batches := max((keyspaces+maxConcurrentKeyspaces-1)/maxConcurrentKeyspaces, 1)
+	ttl := max(time.Duration(batches)*snapshotRetryWait+branchPasswordHeadroom, time.Hour)
+	return int(ttl / time.Second)
+}
 
 // deployState is a shorthand alias for PlanetScale deploy request state constants.
 var deployState = state.DeployRequest
@@ -454,12 +480,19 @@ type vschemaKeyspaceDiff struct {
 
 // psMetadata holds PlanetScale-specific state stored as JSON in ResumeState.Metadata.
 type psMetadata struct {
-	BranchName       string     `json:"branch_name"`
-	DeployRequestID  uint64     `json:"deploy_request_id"`
-	DeployRequestURL string     `json:"deploy_request_url,omitempty"`
-	DeployedAt       *time.Time `json:"deployed_at,omitempty"`
-	IsInstant        bool       `json:"is_instant,omitempty"`
-	DeferredDeploy   bool       `json:"deferred_deploy,omitempty"`
+	BranchName       string `json:"branch_name"`
+	DeployRequestID  uint64 `json:"deploy_request_id"`
+	DeployRequestURL string `json:"deploy_request_url,omitempty"`
+	// DeployRequestAdopted is set when the deploy request was found open on
+	// the branch by a resume rather than created by this engine. An adopted
+	// deploy request was created by someone else with settings this engine
+	// did not choose, so its auto-cutover setting is read back before it is
+	// deployed, and on an operator-supplied branch it is left open rather than
+	// closed on the operator's behalf when the apply fails.
+	DeployRequestAdopted bool       `json:"deploy_request_adopted,omitempty"`
+	DeployedAt           *time.Time `json:"deployed_at,omitempty"`
+	IsInstant            bool       `json:"is_instant,omitempty"`
+	DeferredDeploy       bool       `json:"deferred_deploy,omitempty"`
 
 	// RevertExpiresAt is the deadline when the revert window closes, stamped by
 	// the data plane (deployed_at + the configured window). The engine does not
@@ -586,6 +619,22 @@ type Engine struct {
 	vtgateDBsMu sync.Mutex
 	vtgateDBs   map[string]*sql.DB // dsn -> cached *sql.DB
 
+	// validationBranchSchema, when set, replaces the branch MySQL read that
+	// post-apply validation compares against the desired schema. Tests set
+	// it to drive validation without a branch to connect to.
+	validationBranchSchema func(ctx context.Context, password *ps.DatabaseBranchPassword, keyspaces []string) (map[string][]table.TableSchema, error)
+
+	// now, when set, replaces the wall clock for elapsed-time checks on
+	// deploy request state. Tests set it to place a poll at a chosen time.
+	now func() time.Time
+}
+
+// clock returns the engine's current time.
+func (e *Engine) clock() time.Time {
+	if e.now != nil {
+		return e.now()
+	}
+	return time.Now()
 }
 
 // Compile-time check that Engine implements the interface.
@@ -607,12 +656,10 @@ func New(logger *slog.Logger) *Engine {
 		logger = slog.Default()
 	}
 	return &Engine{
-		clientFunc: func(tokenName, tokenValue string) (psclient.PSClient, error) {
-			return psclient.NewPSClient(tokenName, tokenValue)
-		},
-		linter:    lint.New(),
-		logger:    logger,
-		vtgateDBs: make(map[string]*sql.DB),
+		clientFunc: psclient.NewPSClient,
+		linter:     lint.New(),
+		logger:     logger,
+		vtgateDBs:  make(map[string]*sql.DB),
 	}
 }
 
@@ -754,10 +801,17 @@ func isRetryableMySQLConnectionError(err error) bool {
 }
 
 // isSnapshotInProgress returns true if the error indicates PlanetScale is
-// running a schema snapshot (e.g., after RefreshSchema). VSchema updates
-// are blocked while the snapshot completes.
+// running a schema snapshot (e.g., after RefreshSchema or DDL on a branch).
+// VSchema updates are rejected while the snapshot completes ("schema snapshot
+// is in progress"), and VSchema reads are answered with "schema refreshing;
+// please try again in a few moments". Both clear on their own once the
+// snapshot finishes.
 func isSnapshotInProgress(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "schema snapshot is in progress")
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "schema snapshot is in progress") || strings.Contains(msg, "schema refreshing")
 }
 
 // isDeployStillValidatingError reports whether the PlanetScale API rejected a
@@ -770,6 +824,45 @@ func isSnapshotInProgress(err error) bool {
 func isDeployStillValidatingError(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "validating that these changes are safe to deploy")
 }
+
+// isApprovalRequiredError reports whether a failed deploy call is PlanetScale
+// answering that the deploy request must be approved before it can be
+// deployed. Only a definitive refusal from the PlanetScale API counts: an
+// answer the SDK types as not found, permission denied or an invalid request.
+// A transport failure, or an internal, malformed or retry answer, never counts
+// even when its text mentions approval, because the caller treats the match
+// as proof that no deploy started.
+//
+// The planetscale-go client gives this rejection no error code of its own: it
+// arrives as a permission refusal, so the message text is the only signal.
+// This should become a typed check once the client exposes the error code.
+func isApprovalRequiredError(err error) bool {
+	var psErr *ps.Error
+	if !errors.As(err, &psErr) {
+		return false
+	}
+	switch psErr.Code {
+	case ps.ErrNotFound, ps.ErrPermission, ps.ErrInvalid:
+		return strings.Contains(psErr.Error(), "must be approved")
+	default:
+		return false
+	}
+}
+
+// approvalRequiredError is PlanetScale's refusal to deploy a deploy request
+// that needs approval. Its message is SchemaBot's own and tells the operator
+// what to change; the API's answer stays on the chain for errors.Is and the
+// logs, but out of the text an operator reads.
+type approvalRequiredError struct {
+	number uint64
+	cause  error
+}
+
+func (e *approvalRequiredError) Error() string {
+	return fmt.Sprintf("deploy request #%d could not be deployed: PlanetScale deploy request approvals are not supported. Turn off 'Require administrator approval for deploy requests' in the PlanetScale database settings, then re-plan and apply", e.number)
+}
+
+func (e *approvalRequiredError) Unwrap() error { return e.cause }
 
 // isRetryablePSError returns true if the error is a transient PlanetScale
 // condition that may succeed on retry. Uses the SDK's typed error codes
@@ -791,8 +884,9 @@ func isRetryablePSError(err error) bool {
 
 // retryDelay returns the backoff duration for a retry attempt using
 // exponential backoff with full jitter. When a schema snapshot is in
-// progress the base delay is longer since snapshots can take 30-60s.
-func retryDelay(attempt int, lastErr error) time.Duration {
+// progress the base delay is longer since snapshots can take 30-60s. A
+// variable so tests can retry without waiting out the backoff.
+var retryDelay = func(attempt int, lastErr error) time.Duration {
 	if isSnapshotInProgress(lastErr) {
 		// Snapshot: 10s, 20s, 40s, 60s, 60s + up to 5s jitter
 		base := min(10*time.Second*(1<<min(attempt, 3)), 60*time.Second)
@@ -803,45 +897,41 @@ func retryDelay(attempt int, lastErr error) time.Duration {
 	return base + time.Duration(rand.IntN(2000))*time.Millisecond
 }
 
-func generateBranchName(database, planID string) string {
-	sanitized := strings.ReplaceAll(database, "_", "-")
-	if len(sanitized) > 20 {
-		sanitized = sanitized[:20]
-	}
-	// Use last 8 chars of plan ID for uniqueness
-	shortID := planID
-	if len(shortID) > 8 {
-		shortID = shortID[len(shortID)-8:]
-	}
-	return fmt.Sprintf("schemabot-%s-%s", sanitized, shortID)
-}
-
-func deployStateToEngineState(drState string) engine.State {
+// deployStateToEngineState maps a deploy request's deployment state to the
+// engine state, and reports whether SchemaBot recognized it. An unrecognized
+// state maps to running: the apply keeps polling and never settles on an
+// outcome PlanetScale did not report, and the caller logs the state so it can
+// be added here.
+func deployStateToEngineState(drState string) (engine.State, bool) {
 	switch drState {
 	case deployState.Pending, deployState.Ready:
-		return engine.StatePending
+		return engine.StatePending, true
 	case deployState.NoChanges, deployState.Complete:
-		return engine.StateCompleted
+		return engine.StateCompleted, true
 	case deployState.CompletePendingRevert:
-		return engine.StateRevertWindow
+		return engine.StateRevertWindow, true
 	case deployState.Queued, deployState.Submitting, deployState.InProgress, deployState.InProgressVSchema:
-		return engine.StateRunning
+		return engine.StateRunning, true
 	case deployState.PendingCutover:
-		return engine.StateWaitingForCutover
+		return engine.StateWaitingForCutover, true
 	case deployState.InProgressCutover:
-		return engine.StateCuttingOver
+		return engine.StateCuttingOver, true
 	case deployState.CompleteError, deployState.Error, deployState.Failed, deployState.CompleteRevertError:
-		return engine.StateFailed
+		return engine.StateFailed, true
 	case deployState.InProgressCancel:
-		return engine.StateCancelled
+		// PlanetScale has accepted the cancel but not confirmed it, and an
+		// unconfirmed cancel can still end the deploy in complete_error. The
+		// deploy request is still in motion, so it reads as running until it
+		// settles on cancelled or failed.
+		return engine.StateRunning, true
 	case deployState.CompleteCancel, deployState.Cancelled:
-		return engine.StateCancelled
+		return engine.StateCancelled, true
 	case deployState.InProgressRevert, deployState.InProgressRevertVSchema:
-		return engine.StateReverting
+		return engine.StateReverting, true
 	case deployState.CompleteRevert:
-		return engine.StateReverted
+		return engine.StateReverted, true
 	default:
-		return engine.StateRunning
+		return engine.StateRunning, false
 	}
 }
 

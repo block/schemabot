@@ -30,6 +30,12 @@ include `Authorization: Bearer <token>`; for forward-auth, send requests through
 your installation's authenticating proxy. Local installations with authentication
 disabled need no token. The examples below omit authentication headers.
 
+For a PR's merge gate, `GET /api/checks/inspect?repo=org/repo&pull_request=42&environment=production`
+reads current-head check evidence. The environment filter also includes unresolved
+local predecessors, with pending placeholders for missing results. Expected Check
+Run names follow verified repository registrations, so an absent optional
+environment is not reported as a missing check. See [Check Runs](check-runs.md).
+
 ## What databases exist?
 
 Start with `schemabot databases`. It lists the
@@ -58,6 +64,7 @@ GET /api/databases
     {
       "database": "shop",
       "type": "mysql",
+      "app": "storefront",
       "environments": [
         {"environment": "staging", "deployments": ["us-east"]},
         {"environment": "production", "deployments": ["us-east", "eu-west"]}
@@ -76,6 +83,20 @@ GET /api/databases
 
 </details>
 
+Each entry carries `app` when the database's configuration declares an app
+identifier — the grouping the `?app=` filter below and the pull endpoint's
+`app` selector target. Databases sharing an `app` value form one application,
+so an inventory keyed by application joins against this field rather than
+parsing database names. The field is omitted when the database declares no
+app.
+
+The list accepts three query filters, combinable: `?type=` (exact,
+case-sensitive engine type), `?name=` (case-insensitive substring of the
+database name), and `?app=` (whole app identifier, matched
+case-insensitively). A `type` or `app` value that no configured database
+declares is rejected with `400` rather than returning an empty list, so a
+typo never reads as an empty inventory.
+
 Use a database name and environment from this inventory in the reads below.
 
 ## What’s in this database?
@@ -85,6 +106,33 @@ and environment from the inventory. The response groups `CREATE TABLE`
 statements by namespace: a schema on MySQL or PostgreSQL, a keyspace on Vitess.
 Use `--namespace` (API: `namespaces`) to select namespaces; omit it to discover
 the non-reserved namespaces.
+Supply concrete live namespace names when selecting them. `{env}` and `$ENV`
+are schema-directory placeholders, so both are rejected in `--namespace` and
+`POST /api/pull` `namespaces` arguments. A namespace argument that is not one
+concrete, unreserved name, or that repeats, answers `400` and says what to
+change. When the deployment that serves the database cannot be reached, pull
+answers `503` with `error_code` `engine_unavailable`; retry after a short wait.
+
+Every `400` from `POST /api/pull` carries `error_code` `invalid_request`,
+whatever the request got wrong: a missing or conflicting `database`, `app`, or
+`environment`, a route the server does not configure, a namespace no target
+selects, or a lint request the server cannot audit. Match the code rather than
+the message, and correct the request before sending it again. A request with no
+`environment` answers:
+
+```json
+{
+  "error": "environment is required",
+  "error_code": "invalid_request"
+}
+```
+
+Two pull answers carry no `error_code`, so match their HTTP status instead. A
+`500` means the pull failed inside SchemaBot; retry it, and if it keeps
+failing, the server logs name the cause. A `501` means the database's engine
+does not support pull, so sending the request again cannot succeed.
+
+Pull a database's schema from the CLI:
 
 ```sh
 schemabot pull -d shop -e production
@@ -113,19 +161,36 @@ Content-Type: application/json
 {"database": "shop", "environment": "production"}
 ```
 
+A caller holding only an app identifier can select the database by app
+instead of by name — set exactly one of the two:
+
+```json
+{"app": "storefront", "environment": "production"}
+```
+
+The app must resolve to exactly one configured database; an app declared by
+several databases is rejected with the candidates named, so the caller picks
+the database rather than the server guessing.
+
 ```json
 {
   "database": "shop",
+  "type": "mysql",
   "environment": "production",
+  "app": "storefront",
   "namespaces": {
     "shop": {
       "tables": {
         "orders": "CREATE TABLE `orders` (\n  `id` bigint unsigned NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci"
       }
     }
-  }
+  },
+  "table_count": 1
 }
 ```
+
+The response echoes `app` whenever the pulled database declares one,
+whichever selector the request used; it is omitted otherwise.
 
 </details>
 
@@ -134,6 +199,11 @@ A pull reads the environment's **primary deployment**, not every deployment or
 shard independently; it does not prove every copy in the fleet matches.
 The primary is first in the configured rollout order, otherwise first
 alphabetically. The pull request has no deployment selector.
+
+The one exception is an environment that lists `targets`, whose members each
+hold their own schema. There a pull reads every target and reports how they
+differ, because no single target's schema speaks for the environment. See
+[Databases that span several targets](#databases-that-span-several-targets).
 
 ### Read structured columns and indexes
 
@@ -156,10 +226,10 @@ The CLI adds this line above the table's SQL:
 -- Table `orders` — rows ~18,402,551, size ~4.0 GiB (engine estimates)
 ```
 
-To see the structured payload, add `-o json`:
+To see the structured payload, add `--json`:
 
 ```sh
-schemabot pull -d shop -e production --table orders --catalog-detail detailed -o json
+schemabot pull -d shop -e production --table orders --catalog-detail detailed --json
 ```
 
 The pretty view keeps columns and indexes in the SQL instead of repeating them.
@@ -278,6 +348,225 @@ A clean audit returns `lint: []`; an omitted field means lint was not requested.
 Pull runs schema-shape rules only. Rules about proposed changes, such as unsafe
 drops, require a plan. See [lint and safety levels](lint-and-safety-levels.md#auditing-a-live-schema-pull---lint).
 
+### Skip tables schema files cannot describe
+
+A PostgreSQL pull refuses the whole request when one table has a shape schema
+files cannot describe, such as an `UNLOGGED` table or a table that inherits from
+another. A caller that writes schema files can set `skip_unrepresentable_tables`
+to get every other table instead. Each skipped table comes back in
+`skipped_tables` with the reason.
+
+Triggers and comments do not make a table unrepresentable. The pulled file
+holds the table's columns, constraints, and indexes, and the triggers and
+comments stay on the live table, outside the file. Plans and applies neither
+read nor change them.
+
+```http
+POST /api/pull
+Content-Type: application/json
+
+{"database": "shop", "environment": "production", "skip_unrepresentable_tables": true}
+```
+
+```json
+{
+  "database": "shop",
+  "environment": "production",
+  "namespaces": {
+    "public": {
+      "tables": {"orders": "CREATE TABLE orders (...);"},
+      "skipped_tables": [
+        {"table": "audit_log", "reason": "unlogged tables cannot be rendered as a desired schema"}
+      ]
+    }
+  },
+  "table_count": 1
+}
+```
+
+A caller that writes the files must add every skipped table to
+`ignore_tables`. A table with no schema file and no entry plans as
+`DROP TABLE`. Without the flag, the pull refuses as before, and so does a data
+plane too old to know the flag.
+
+On a database with several targets, a table that any target the pull reads
+skips is skipped for all of them, because every target is planned from the
+same files. It is left out of the schema and of the `targets` comparison. A
+pull reads only the environment's
+[primary deployment](#whats-in-this-database), so it cannot report a skip that
+only another deployment would need.
+
+`schemabot pull` always sets the flag, since it writes no files. Its summary
+box counts the skipped tables, and each namespace lists its own under a
+warning:
+
+```sh
+schemabot pull -d shop -e production
+```
+
+```sql
+-- Namespace `public` — 1 table
+-- ⚠️ Skipped 1 table, not in the output:
+--   audit_log: unlogged tables cannot be rendered as a desired schema
+```
+
+`schemabot onboard` and `schemabot init` set it too, and write each skipped
+table into `schemabot.yaml`'s `ignore_tables`.
+
+### Databases that span several targets
+
+A database whose environment lists `targets` addresses several targets at once,
+and each holds its own schema. There is no single live schema to return, so a
+pull returns the primary target's — the one a caller materializes — plus a
+`targets` array naming every target the environment addresses and how each of
+the others differs from the primary. Where targets hold different namespaces,
+each namespace comes from the first target holding it; see
+[targets that hold different namespaces](#targets-that-hold-different-namespaces).
+
+```sh
+schemabot pull -d shop -e production
+```
+
+```sql
+-- Target `shop-001` — primary target, whose schema is below
+-- Target `shop-002` — same schema as the primary target
+-- Target `shop-003` — 2 tables differ from the primary target
+--   shop.audit_log: differs
+--   shop.order_events: missing
+```
+
+<details>
+<summary>API equivalent</summary>
+
+```http
+POST /api/pull
+Content-Type: application/json
+
+{"database": "shop", "environment": "production"}
+```
+
+```json
+{
+  "database": "shop",
+  "type": "mysql",
+  "environment": "production",
+  "table_count": 4,
+  "namespaces": {
+    "shop": {"tables": {"…": "CREATE TABLE …"}}
+  },
+  "targets": [
+    {"deployment": "commerce-a", "target": "shop-001", "table_count": 4, "primary": true},
+    {"deployment": "commerce-a", "target": "shop-002", "table_count": 4},
+    {"deployment": "commerce-a", "target": "shop-003", "table_count": 3, "diverged_tables": [
+      {"namespace": "shop", "table": "audit_log", "difference": "differs"},
+      {"namespace": "shop", "table": "order_events", "difference": "only_on_primary"}
+    ]}
+  ]
+}
+```
+
+</details>
+
+Read the array as the environment's whole member set. Exactly one entry carries
+`"primary": true`, and it is the target whose schema is in `namespaces` for
+every namespace it holds; it never carries `diverged_tables`, because it is the
+baseline the others are compared against. A reconciling caller can take the member set straight from
+this array rather than deriving it from target names.
+
+`difference` is one of:
+
+| Value | Meaning |
+|---|---|
+| `differs` | both targets hold the table, with different DDL |
+| `only_on_primary` | only the baseline target holds the table: the primary, or for a namespace the primary does not hold, the first target holding it |
+| `only_on_target` | only this target holds the table |
+
+An empty `diverged_tables` means the two targets genuinely agree. It never means
+the comparison was skipped: a target that cannot be pulled, or whose DDL cannot
+be parsed, fails the whole pull rather than being reported as converged.
+
+Tables are compared by their canonical parsed form, so a difference in
+whitespace or keyword case is not divergence. The canonical form preserves the
+order clauses were written in, so two targets holding the same columns and
+indexes in a different order are reported as `differs`. The comparison errs
+toward reporting: it will send you to look at a table that turns out to agree,
+but it will not call two different schemas equal.
+
+#### Targets that hold different namespaces
+
+A target whose entry [selects namespaces](configuration.md#selecting-namespaces-per-target)
+holds exactly those, and is pulled for them by name; an entry selecting nothing
+holds every namespace. Each namespace in `namespaces` comes from its baseline
+target, the first target in rollout order holding it, and every later target
+holding the namespace is compared with that baseline. A target is compared only
+on the namespaces it holds, so a shard target is never reported as missing the
+unsharded schema. Each entry in `targets` carries the `namespaces` its entry
+selects, omitted when it selects none.
+
+Here `shop` sits on `shop-001`, one shard schema sits on each of `shop-002` and
+`shop-003`, and `shop-004` holds a second copy of `shop_0`:
+
+```sh
+schemabot pull -d shop -e production
+```
+
+```sql
+-- Target `shop-001` — primary target, schema below for `shop`
+-- Target `shop-002` — schema below for `shop_0`
+-- Target `shop-003` — schema below for `shop_1`
+-- Target `shop-004` — 1 table differs from the schema below
+--   shop_0.line_items: differs
+```
+
+<details>
+<summary>API equivalent</summary>
+
+```http
+POST /api/pull
+Content-Type: application/json
+
+{"database": "shop", "environment": "production"}
+```
+
+```json
+{
+  "database": "shop",
+  "type": "mysql",
+  "environment": "production",
+  "table_count": 5,
+  "namespaces": {
+    "shop": {"tables": {"…": "CREATE TABLE …"}},
+    "shop_0": {"tables": {"…": "CREATE TABLE …"}},
+    "shop_1": {"tables": {"…": "CREATE TABLE …"}}
+  },
+  "targets": [
+    {"deployment": "commerce-a", "target": "shop-001", "table_count": 1, "primary": true, "namespaces": ["shop"]},
+    {"deployment": "commerce-a", "target": "shop-002", "table_count": 2, "namespaces": ["shop_0"]},
+    {"deployment": "commerce-a", "target": "shop-003", "table_count": 2, "namespaces": ["shop_1"]},
+    {"deployment": "commerce-a", "target": "shop-004", "table_count": 2, "namespaces": ["shop_0"], "diverged_tables": [
+      {"namespace": "shop_0", "table": "line_items", "difference": "differs"}
+    ]}
+  ]
+}
+```
+
+</details>
+
+A pull naming namespaces returns each from the target holding it, so
+`--namespace shop_1` returns `shop_1`'s schema from `shop-003` even though the
+primary does not hold it. When every entry of the environment selects
+namespaces, a requested namespace none of them selects is rejected with `400`
+naming it and the selectable ones, rather than answered with an empty schema:
+
+```json
+{
+  "error": "database \"orders\" environment \"production\" has no targets entry selecting namespaces [shop_l]; the selectable namespaces are [shop_0, shop_1]",
+  "error_code": "invalid_request"
+}
+```
+
+An environment that does not list `targets` carries no `targets` array at all.
+
 ### Engine support
 
 The envelope differs by dialect:
@@ -289,8 +578,16 @@ The envelope differs by dialect:
 - **PostgreSQL.** A schema is the namespace, ordinary and partitioned tables
   are exported, and only `basic` catalog detail is available. The full
   envelope is in [postgresql.md](postgresql.md).
-- **Lint.** The linters parse MySQL-family DDL only, so a lint request against
-  another dialect is rejected rather than answered clean.
+  Table definitions include RLS settings, policies, and policy comments when present.
+  Unsupported policy definitions refuse the pull. The shape audit does not assess
+  policy access; see [PostgreSQL row-level security](postgresql.md#row-level-security).
+
+- **Lint.** The MySQL family runs Spirit's schema-shape linters. PostgreSQL
+  runs the rules with a PostgreSQL analog — `primary_key`, `has_float`,
+  `name_case`, `redundant_indexes` — as warnings; see
+  [lint and safety levels](lint-and-safety-levels.md#auditing-a-live-schema-pull---lint).
+  A lint request against a database of any other type is rejected rather than
+  answered clean.
 
 ### What a pull costs
 
@@ -334,11 +631,37 @@ invalid request or authentication failure before retrying it.
 
 ## What changed in this database?
 
-`GET /api/history/{database}` lists every apply ever run against a database,
+`GET /api/history/{database}` lists the applies run against a database,
 newest first, optionally filtered to one environment. Each entry names the
 apply, its state, engine, environment, caller, error and error code if it
 failed, and when it started and completed. The caller is the stored identity,
 with `cli` or `owner/repo#N` as a fallback when it was not recorded.
+
+| Parameter | Meaning |
+|---|---|
+| `environment` | Scope to one environment |
+| `limit` | Page size: default and maximum 1,000 |
+| `starting_after` | The ID of the last apply the previous page listed |
+
+The history is paged the same way as the status list. A database whose history
+fits in one page is listed whole. When more applies match, the response sets
+`has_more`; request the next page with the same `environment` and
+`starting_after` set to the last apply's ID, and repeat until `has_more` is
+false. Every apply created before the walk began is listed exactly once.
+`starting_after` must name an apply of the same database and environment;
+anything else returns `400` naming the mismatch. The response echoes `limit`,
+`max_limit`, and `starting_after`. `schemabot status -d` follows every page,
+so it always lists the whole history.
+
+A first page with no applies tells a mistyped name from an empty history. A
+database that is neither configured on the server nor named by any recorded
+apply returns `404`, and so does an environment the configured database does
+not have. The error carries `error_code` `not_found`, names the database
+and, for an environment, lists the ones it has. A database the server no
+longer configures keeps its recorded history, and a configured environment
+with no applies is an empty page. A server that configures no databases
+answers with the empty page, since it has no list to check the name against.
+
 Start with the database and environment you inspected:
 
 ```sh
@@ -368,6 +691,9 @@ Response excerpt (illustrative values):
 ```json
 {
   "database": "shop",
+  "limit": 1000,
+  "max_limit": 1000,
+  "has_more": false,
   "applies": [
     {
       "apply_id": "apply-example-42",
@@ -444,19 +770,199 @@ live view:
 ```text
 ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 60.00% (throttled)
   ALTER TABLE `orders` ADD INDEX `idx_status`(`status`);
-  • Rows: 6,000,000 / 10,000,000 · ETA: 42m 0s
+  • Rows: 6,000,000 / 10,000,000 · ~3.2 GB · ETA: 42m
   • ℹ️ Throttled: threads-running 21 > 18 · backing off while the database's active threads exceed its budget
+
+  📖 Docs: https://github.com/block/schemabot/blob/main/docs/mysql.md#throttling
 ```
 
-Use `schemabot status apply-example-73` for a single snapshot.
+Use `schemabot status apply-example-73` for a single snapshot. SQL rendering
+uses the target database dialect and preserves quoted names and values. If
+`database_type` is missing or unrecognized, the CLI displays the original SQL
+without choosing another dialect.
 
 While an apply runs, `GET /api/progress/apply/{apply_id}` is the live view.
+`schemabot progress <apply_id> --json` prints one snapshot of the same
+document and never opens the interactive watcher.
 Table entries identify the DDL and task state. Available metrics depend on the
 engine and execution phase: copying can report rows and percent complete;
 `eta_seconds` is an estimate and may be omitted. Do not interpret an absent ETA
 as zero time remaining. Throttled tasks can include `throttle_reason`.
+`estimated_bytes` is the table's on-disk size when the change was planned,
+the same figure the plan comment shows. It is fixed for the life of the apply
+and does not grow as rows copy. It is omitted when the plan had no estimate,
+and on a row for one shard of a table, since the plan measures the whole table.
+`estimated_rows` is the table's planned row count, under the same rules. It is
+there from the moment the task is created, so a table that is still queued, or
+whose copy has not yet reported, shows how much it will copy; once the engine
+reports, `rows_total` is the figure to use. The CLI and the PR comment show it
+as an approximate count (`Rows: ~4.2M`) while the table is queued, and a
+rollout's table line counts each target that has not reported by its estimate,
+so the total spans every target and reads as approximate (`Rows: 500 / ~4k`).
+A sharded table rolled up across its shards carries `estimated_bytes` but not
+`estimated_rows`.
+On PostgreSQL, `estimated_bytes` counts the table's data, indexes, and TOAST,
+summed over its partitions. `estimated_rows` is omitted until the table has
+been analyzed at least once (for a partitioned table, the parent itself). A
+table with a size and no row count shows `Size: ~3.0 GB` in place of its rows
+line.
+A PostgreSQL concurrent index build reports the whole-build percentage
+pg-sprite estimates from the server's build phase and its counters; it stays
+below 100 until the apply completes and holds its last value between phases (see
+[postgresql.md](postgresql.md)).
 Sharded engines can add per-shard progress, and multi-deployment applies list
-operations with their deployment, target, state, and cutover policy.
+operations with their deployment, target, state, and cutover policy. A rollout's
+table entries carry `deployment` and `target`, naming the member whose copy the
+row reports. Attribute a table by the pair, never by `deployment` alone: one
+deployment can address several targets, each running its own copy of the change,
+so several rows for the same table share a deployment and differ in their
+target. The pair is read from the stored task's operation row, so a
+single-target apply reports its one member the same way, and a row the server
+cannot match to a stored task carries neither field. A matched row also carries
+`operation_key`, naming the operation that runs it, since one target can run
+several operations when a rollout goes table by table.
+A sharded apply lists one operation per shard and table it changes, plus each
+keyspace's finalizer, and the response sets `sharded: true`. An apply that
+runs more than one operation, sharded or across several targets, also carries
+`max_operations_at_once`: how many of its operations the server runs at once.
+While the apply runs, the CLI and the PR comment state it beside the counts
+while more operations are running or queued for a slot than that, as "3
+queued (1 at a time)", so the queued operations read as waiting their turn.
+Operations that wait for an earlier target, including copies parked at their
+cutover behind one, or are halted or paused behind a failure, are not held
+back by the limit and do not count. Its `tables` are
+then rolled up across the shards: one entry per keyspace table, with `status`
+the shard state that needs attention first, `rows_copied` and `rows_total`
+summed over the shards that have reported a total, and `shards` listing each
+shard's own state and rows. While the copy runs, the plan's row estimate for
+each shard still to copy is added to `rows_total`, and `rows_total_planned:
+true` marks the total as approximate, so `rows_total` and `percent_complete`
+cover the whole table rather than the shards reporting so far. With one of
+four shards at 620 of 1,000 rows and the other three planned at 1,000 each,
+the table reads 15.50% and `Rows: 620 / ~4k · ETA: ≥ 3m 15s`. The estimate is
+each shard's own from the stored plan. It is added only when every shard still
+to copy has one and every planned shard is listed. Otherwise `rows_total`
+covers the reporting shards alone, `rows_total_planned` is omitted, and the
+CLI and the PR comment name the coverage, as in the example below. A shard
+that failed or stopped before it reported adds nothing. A shard sets `copies_no_rows: true` when every
+change it runs on the table copies no rows (a `CREATE TABLE`, a `DROP TABLE`,
+or an instant `ALTER`), so a running shard reads as applying rather than as a
+table copy. `estimated_bytes` is the table's planned size
+across all its shards, and `planned_shards` the number of shards the plan
+recorded it spanning. A shard whose wave has not started reports its
+operation's state and no rows. A table on its keyspace's only shard keeps its
+task's entry, with its `task_id`, and lists no shards. Each finalizer that
+changes its keyspace's VSchema appears in `metadata.vschema_changes` with its
+status and the diff from the stored plan. A sharded apply's operations can
+attach one dispatch at a time, so it reads as every operation its generation
+manifest declares: one still to attach is listed in `operations` as `pending`
+and under its table's `shards` as `pending` with no rows, and a table none of
+whose shards has attached carries the `ddl` and `change_type` the stored plan
+reviewed for it. The CLI and the PR
+comments render the apply as one change, its tables under their keyspace.
+`operations` still lists every attached row.
+`task_id`, when present, identifies the individual task, including repeated
+statements against the same member and table. It names the control plane's
+task and stays the same on every poll, whether the server answers from its
+storage or relays the data plane's own progress. Log-mode watching tracks that
+identity; legacy rows without it are scoped by keyspace, deployment, target,
+and table name.
+The top-level `metadata` object carries engine-specific display fields when the
+engine reports them: PostgreSQL applies report their position through `phase`,
+`step`, `steps_total`, and `statement`; PlanetScale applies report deploy
+request fields such as `branch_name` and `deploy_request_url`. Spirit applies
+currently report progress on the table entries and do not report position fields.
+The top-level `metadata` has one slot per key, so when an apply has more than
+one operation, each entry in `operations` also carries its own `metadata`: the
+display fields its driver last recorded for that operation, such as a
+PostgreSQL operation's `executor_operation` and `percent` while it builds an
+index. `percent` is the whole-build percent with two decimals, for example
+`"35.45"`, and is present only while the index build is the step in flight. Read an
+operation's own fields from there and match a table to its operation by
+`deployment` and `operation_key`.
+
+A PostgreSQL step that needs a lock first waits up to 30 seconds outside the
+lock queue for a session holding a conflicting lock on its table. While it
+waits, other readers and writers do not queue behind it. Once the wait runs
+out, the step requests its lock anyway, under its short lock timeout. During the
+wait, `metadata` names that session. `lock_holder_pid` is the process ID of the
+blocking session, not SchemaBot's own. `lock_holder_table` is the table it holds
+the lock on, `lock_holder_waited_ms` how long the step has waited so far, and
+`lock_holder_limit_ms` how long it waits before it requests its lock anyway.
+Each is a string, and the durations are in milliseconds. `lock_holder_table` is
+left out when the server reports no table name it can show. They disappear
+once the holder releases its lock or the wait ends:
+
+```json
+"metadata": {
+  "step": "1",
+  "steps_total": "1",
+  "lock_holder_pid": "48213",
+  "lock_holder_table": "orders",
+  "lock_holder_waited_ms": "12500",
+  "lock_holder_limit_ms": "30000"
+}
+```
+
+`engine` names the engine running the apply, in one of two forms depending on
+where the response comes from. While the data plane reports the apply's
+progress, it is the engine's display name: `Spirit`, `PlanetScale`, `Strata`, or
+`PostgreSQL`. A response served from SchemaBot's storage carries the stored
+engine name instead: `spirit`, `planetscale`, `strata`, or `postgres`. Storage
+serves a settled, retryable-failed, resuming, or multi-deployment apply, an
+apply whose manifest declares more than one operation, and a remote apply the
+data plane has not yet been handed. `Unknown` means the data
+plane reported an engine this server does not recognize.
+
+`stopped_by_freeze` is set while the apply is `stopped` and the stop that
+stopped it was issued by a freeze with running `stop`, rather than by an
+operator. It carries the freeze's `id`; its `reason`, which is left out when the
+freeze cannot be read; and `ended: true` once the freeze has ended or been
+lifted, so a plain start resumes the apply. While `ended` is absent, the freeze
+may still be in effect, and it refuses a start unless a freeze approver approves
+an override.
+The field is absent for an apply an operator stopped, and for one whose stop
+cannot be read, which reads as an ordinary stop.
+
+`control_requests` lists the latest request of each control operation made
+against the apply, so a caller that sent `stop`, `cancel`, or another control
+command can tell whether it took effect. Each entry carries the `operation`, a
+`status` of `pending`, `completed`, or `failed`, a `revision` that rises each
+time a new request follows a settled one, `requested_by`, and, once settled,
+`settled_at`. A `failed` entry's `error_message` says why the command did not
+take effect. A PostgreSQL step that commits or fails on its own, for example,
+declines a cancel and runs on. The field is absent when no control command was
+ever sent, and when the requests cannot be read.
+
+```json
+"control_requests": [
+  {
+    "operation": "cancel",
+    "status": "failed",
+    "revision": 0,
+    "error_message": "cancel is supported for PostgreSQL index builds only: this schema change runs as plain DDL that commits or fails on its own",
+    "requested_by": "cli:alice",
+    "settled_at": "2026-03-04T17:22:41Z"
+  }
+]
+```
+
+An unknown `apply_id` answers `404` with `error_code` `not_found`. When the apply
+exists but the server cannot read its progress from the data plane that runs it,
+the route answers `503` with `error_code` `engine_unavailable`. That covers a
+client that cannot be built, for example because a secret does not resolve, and
+a data plane that fails the read or does not answer. Retry after a short wait.
+If it keeps failing, the cause is in the server logs and can be a configuration
+error that only an operator can fix. A server with no configuration for the
+apply's deployment answers `404` with `error_code` `deployment_not_found`, which
+retrying does not fix. When the server cannot read the apply or its tasks from
+its own storage, or the apply has no deployment recorded, the route answers
+`500` with `error_code` `storage_error` and a fixed message that names the apply
+and leaves the cause in the server logs; clients retry it as a transient failure.
+`schemabot status <apply_id>` reports an unknown `apply_id` as "no schema
+change found" and exits non-zero, as it does for every other error answer.
+With `--json`, it writes the error to stdout as
+`{"error": {"code": "not_found", "message": "…"}}`.
 
 <details>
 <summary>Request and response example</summary>
@@ -472,7 +978,7 @@ Response excerpt (illustrative values):
   "apply_id": "apply-example-73",
   "database": "shop",
   "environment": "production",
-  "engine": "spirit",
+  "engine": "Spirit",
   "state": "running",
   "tables": [
     {
@@ -481,6 +987,8 @@ Response excerpt (illustrative values):
       "status": "running",
       "rows_copied": 6000000,
       "rows_total": 10000000,
+      "estimated_bytes": 3200000000,
+      "estimated_rows": 9800000,
       "percent_complete": 60,
       "eta_seconds": 2520,
       "throttled": true,
@@ -492,10 +1000,318 @@ Response excerpt (illustrative values):
 
 </details>
 
+<details>
+<summary>Multi-target rollout response example</summary>
+
+```http
+GET /api/progress/apply/apply-example-75
+```
+
+Response excerpt (illustrative values):
+
+```json
+{
+  "apply_id": "apply-example-75",
+  "database": "shop",
+  "environment": "production",
+  "engine": "spirit",
+  "state": "running",
+  "operations": [
+    {"deployment": "commerce-a", "operation_key": "shop-001", "target": "shop-001", "state": "completed", "cutover_policy": "parallel"},
+    {"deployment": "commerce-a", "operation_key": "shop-002", "target": "shop-002", "state": "running", "cutover_policy": "parallel"},
+    {"deployment": "commerce-a", "operation_key": "shop-003", "target": "shop-003", "state": "completed", "cutover_policy": "parallel", "already_converged": true}
+  ],
+  "tables": [
+    {
+      "table_name": "orders",
+      "deployment": "commerce-a",
+      "target": "shop-001",
+      "operation_key": "shop-001",
+      "ddl": "ALTER TABLE `orders` ADD INDEX `idx_status` (`status`)",
+      "status": "completed",
+      "estimated_bytes": 2400000000,
+      "estimated_rows": 7400000,
+      "percent_complete": 100
+    },
+    {
+      "table_name": "orders",
+      "deployment": "commerce-a",
+      "target": "shop-002",
+      "operation_key": "shop-002",
+      "ddl": "ALTER TABLE `orders` ADD INDEX `idx_status` (`status`)",
+      "status": "running",
+      "rows_copied": 2000000,
+      "rows_total": 8000000,
+      "estimated_bytes": 2600000000,
+      "estimated_rows": 7900000,
+      "percent_complete": 25
+    }
+  ]
+}
+```
+
+Both rows report the same table under the same deployment; `target` names
+which member owns each copy. Each row's `estimated_bytes` and `estimated_rows`
+are that target's own copy of the table.
+
+`already_converged` marks an operation the apply recorded completed when it was
+created, because its target already had the change: nothing ran there, so it
+has no table rows and no `started_at`. A missing `started_at` alone does not
+mean that: an operation can also be settled to its apply's outcome without ever
+starting, and its target may not have the change.
+
+`rollout_step` is set when the rollout runs table by table: the apply then has
+one operation per target and table, and `rollout_step` is the table's place in
+the rollout, numbered from 1. Every target finishes one step before any target
+starts the next. Operations that each run their member's whole change omit it.
+Response excerpt for `orders` then `refunds` on two targets, with `orders` done
+on both:
+
+```json
+{
+  "operations": [
+    {"deployment": "commerce-a", "target": "shop-001", "state": "completed", "cutover_policy": "parallel", "rollout_step": 1},
+    {"deployment": "commerce-a", "target": "shop-002", "state": "completed", "cutover_policy": "parallel", "rollout_step": 1},
+    {"deployment": "commerce-a", "target": "shop-001", "state": "running", "cutover_policy": "parallel", "rollout_step": 2},
+    {"deployment": "commerce-a", "target": "shop-002", "state": "running", "cutover_policy": "parallel", "rollout_step": 2}
+  ]
+}
+```
+
+The CLI's deployment line and the PR comment's headline count such a rollout
+in tables, `1 of 2 tables done on 2 targets`, rather than in target states, and
+read `2 tables done on 2 targets` once every table is done on every target. A
+target that already had the change ran no table and is not counted. Targets in
+an outcome an operator acts on are counted beside it, failures first, so a
+failed `refunds` on `shop-002` reads `1 of 2 tables done on 2 targets · 1 target
+failed`. A table lists its targets while it is in flight on any of them or any of
+them stopped, even when another target's failure makes the table read as
+failed; any other table counts them on its own line.
+
+An operation's `error_message` is why it failed. When the operation recorded
+no error of its own, it is the first error among the operation's tasks, the
+same reason the PR comment shows for that shard.
+
+`ended_by` is set on a failed operation that did not fail on its own. Its
+apply deferred the cutover, which runs for all of a target's operations
+together, and another operation of the same deployment and target failed, so
+the cutover could never run. SchemaBot stopped that target's operations
+waiting at the cutover, saved their copies, and failed them. Other targets are
+not stopped: they wait at the rollout's barrier. `ended_by` names the
+operation that failed, by `deployment` and `operation_key`. It is empty (`{}`)
+when that operation's row is no longer listed. A new apply of the same change
+resumes from the saved copies. Response excerpt for shard `-40` failing while
+shards `40-80` and `80-` waited at the cutover:
+
+```json
+{
+  "state": "failed",
+  "operations": [
+    {"deployment": "commerce-a", "operation_key": "commerce/-40/orders", "state": "failed", "cutover_policy": "parallel", "error_message": "lock wait timeout exceeded; try restarting transaction"},
+    {"deployment": "commerce-a", "operation_key": "commerce/40-80/orders", "state": "failed", "cutover_policy": "parallel", "ended_by": {"deployment": "commerce-a", "operation_key": "commerce/-40/orders"}},
+    {"deployment": "commerce-a", "operation_key": "commerce/80-/orders", "state": "failed", "cutover_policy": "parallel", "ended_by": {"deployment": "commerce-a", "operation_key": "commerce/-40/orders"}}
+  ]
+}
+```
+
+The CLI and the PR comment count such a shard as stopped at cutover, not
+failed: both read `Shards: 1 failed, 2 stopped at cutover`, name only `-40`
+as the failure, and note that the two stopped shards' copies are saved, so
+applying again resumes them.
+
+</details>
+
+For event-based output while applying a rollout, use log mode:
+
+```sh
+schemabot apply -s ./schema -e production -y -o log
+```
+
+Progress log excerpt for two completed `orders` tasks (illustrative timestamps
+and durations):
+
+```text
+03:02:00 Apply started apply_id=apply-example-75
+03:02:00 Table started table=orders deployment=commerce-a target=shop-001 ddl="ALTER TABLE `orders` ADD INDEX `idx_status` (`status`)"
+03:02:00 Table complete table=orders deployment=commerce-a target=shop-001 duration="< 1s"
+03:02:00 Table started table=orders deployment=commerce-a target=shop-002 ddl="ALTER TABLE `orders` ADD INDEX `idx_status` (`status`)"
+03:02:00 Table complete table=orders deployment=commerce-a target=shop-002 duration="< 1s"
+03:02:00 Apply completed duration=2m tables="2/2 succeeded"
+```
+
+Each task gets its own start and completion, even when the table names match.
+Table log lines include `deployment` and `target` when the response supplies
+them, which it does for every row the server can attribute to its stored task,
+on a single-target apply as well as a rollout. Task IDs are used for tracking
+but are not printed.
+
+<details>
+<summary>Sharded apply response example</summary>
+
+```http
+GET /api/progress/apply/apply-example-76
+```
+
+Response excerpt (illustrative values) for `orders` copying across a
+keyspace's four shards, of which only `-40` has started:
+
+```json
+{
+  "apply_id": "apply-example-76",
+  "database": "shop",
+  "database_type": "mysql",
+  "environment": "production",
+  "engine": "strata",
+  "state": "running",
+  "sharded": true,
+  "max_operations_at_once": 1,
+  "operations": [
+    {"deployment": "data-plane", "operation_key": "shop_001/-40/orders", "operation_kind": "work", "state": "running"},
+    {"deployment": "data-plane", "operation_key": "shop_001/40-80/orders", "operation_kind": "work", "state": "pending"},
+    {"deployment": "data-plane", "operation_key": "shop_001/80-c0/orders", "operation_kind": "work", "state": "pending"},
+    {"deployment": "data-plane", "operation_key": "shop_001/c0-/orders", "operation_kind": "work", "state": "pending"},
+    {"deployment": "data-plane", "operation_key": "shop_001/group_finalizer", "operation_kind": "group_finalizer", "state": "pending"}
+  ],
+  "tables": [
+    {
+      "table_name": "orders",
+      "keyspace": "shop_001",
+      "deployment": "data-plane",
+      "change_type": "alter",
+      "ddl": "ALTER TABLE `orders` ADD INDEX `idx_created_at`(`created_at`)",
+      "status": "running",
+      "rows_copied": 620,
+      "rows_total": 1000,
+      "percent_complete": 62,
+      "eta_seconds": 195,
+      "estimated_bytes": 23400000000,
+      "planned_shards": 4,
+      "shards": [
+        {"shard": "-40", "status": "running", "rows_copied": 620, "rows_total": 1000, "eta_seconds": 195, "percent_complete": 62},
+        {"shard": "40-80", "status": "pending", "rows_copied": 0, "rows_total": 0, "percent_complete": 0},
+        {"shard": "80-c0", "status": "pending", "rows_copied": 0, "rows_total": 0, "percent_complete": 0},
+        {"shard": "c0-", "status": "pending", "rows_copied": 0, "rows_total": 0, "percent_complete": 0}
+      ]
+    }
+  ],
+  "metadata": {
+    "vschema_changes": "[{\"namespace\":\"shop_001\",\"status\":\"\",\"diff\":\"+  \\\"orders\\\": {}\"}]"
+  }
+}
+```
+
+`schemabot progress apply-example-76` renders it as one change. The header
+counts the shards by status and, since this server runs one of an apply's
+operations at a time, says so beside the queued shards. This plan recorded no per-shard row estimates, so
+the rows cover only the started shard and the ETA is a floor. The VSchema
+change shows its diff:
+
+```text
+┌──────────────────────────────────────────────────────────────┐
+│  Apply ID:     apply-example-76                              │
+│  Database:     shop                                          │
+│  Environment:  production                                    │
+│  State:        Running                                       │
+│  Shards:       1 running table copy, 3 queued (1 at a time)  │
+└──────────────────────────────────────────────────────────────┘
+
+
+  ── shop_001 ──
+
+     ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 62.00% (1 of 4 shards)
+       ALTER TABLE `orders` ADD INDEX `idx_created_at`(`created_at`);
+       • Rows: 620 / 1,000 across 1 of 4 shards · ~23.4 GB across all 4 shards · ETA: ≥ 3m 15s
+       • Shards: 4 (1 copying, 3 queued)
+           ◉ -40: 62.00% · 620 / 1,000 rows · ETA: 3m 15s
+           ○ 40-80: queued
+           ○ 80-c0: queued
+           ○ c0-: queued
+    ~ VSchema (shop_001): Pending
+       +  "orders": {}
+```
+
+A shard verifying its copy also carries `checksum_rows_checked` and
+`checksum_rows_total`, and its line reads
+`◉ -40: checksumming 25.00% · 250 / 1,000 rows verified`. Once the shards
+are in different phases past the copy, such as `-40` checksumming while the
+other three are queued, the table's bar spans every shard and counts a shard
+that has not reported as nothing, so `orders` reads 25% rather than the
+started shard's own figure.
+
+</details>
+
+<details>
+<summary>PostgreSQL response example</summary>
+
+```http
+GET /api/progress/apply/apply-example-74
+```
+
+Response excerpt (illustrative values):
+
+```json
+{
+  "apply_id": "apply-example-74",
+  "database": "shop",
+  "environment": "production",
+  "engine": "PostgreSQL",
+  "state": "running",
+  "metadata": {
+    "phase": "preflight",
+    "step": "2",
+    "steps_total": "2",
+    "statement": "CREATE INDEX CONCURRENTLY orders_status_idx ON public.orders (status)"
+  },
+  "tables": [
+    {
+      "table_name": "orders",
+      "keyspace": "public",
+      "ddl": "ALTER TABLE public.orders ADD COLUMN status text; CREATE INDEX CONCURRENTLY orders_status_idx ON public.orders (status)",
+      "status": "running",
+      "rows_copied": 0,
+      "rows_total": 0,
+      "percent_complete": 0
+    }
+  ]
+}
+```
+
+</details>
+
+The PostgreSQL phase stays `preflight` for the whole run — PostgreSQL DDL has
+no copy or cutover phase to report — and the statement position is what moves.
+The PR comment renders that position under each running deployment, and the
+CLI renders it for a single-deployment apply, as
+`step 2 of 2 · CREATE INDEX CONCURRENTLY orders_status_idx ON public.orders (status)`.
+The top-level `metadata` has one slot per key, so on a multi-deployment apply it
+carries the first-created deployment's position; the CLI's per-deployment view
+omits the position rather than show one deployment's under every heading.
+
+While the running statement is a concurrent index build, its table draws a
+progress bar from its `percent_complete`, which for an index build is the
+whole build's percent across every phase. Under the table's statement, where
+a row copy shows its rows, a detail line shows the server's build work for the
+phase in flight. A scan reports its blocks, the tuple load reports its tuples,
+a wait reports the lockers still outstanding, and a sort names itself; the line
+is labelled `Building index` until validation starts and `Validating index`
+after. PostgreSQL carries a completed phase's counters into the next phase, so
+only the counter the current phase owns is shown, and the attempt is included
+after a retry. For example: `Building index: 2,500 of 10,000 blocks · attempt 2`
+while the heap is scanned, then `Building index: sorting live tuples`, then
+`Building index: 12,000 of 50,000 tuples`, and later
+`Validating index: 930 of 1,000 blocks` or `Waiting on 2 of 3 lockers`. The
+detail line shows raw counters only, so it never shows a second percent beside
+the bar.
+When the build is rolled out across targets, the table's line draws one bar
+from the mean of its targets' percents, counting a finished target as 100 and
+a queued one as 0, and stays below 100 until every target is done.
+
 The numbers come from the engine while the apply is active, so they are as
 fresh as the last poll. Once the apply is terminal, the same endpoint answers
 from storage: rows, throttle state, and checksum counts are preserved on the
-task record; ETA and per-shard rows are not persisted in this view.
+task record along with `estimated_bytes`, and `metadata` holds the last position the engine reported; ETA
+and per-shard rows are not persisted in this view. A new attempt can display
+the prior attempt's position until its first progress save.
 
 ## What’s running across the fleet?
 
@@ -505,12 +1321,16 @@ schemabot status -e production
 
 ```text
 2 active schema changes
-3 total: 1 Completed · 1 Running · 1 Waiting for cutover
 
   APPLY ID          DATABASE  ENV         STATE                STARTED         SOURCE
-  apply-example-72  billing   production  Waiting for cutover  2 hours ago     example/billing#73
   apply-example-73  shop      production  Running              20 minutes ago  example/store#42
-  apply-example-71  accounts  production  Completed            1 hour ago      example/accounts#18
+  apply-example-72  billing   production  Waiting for cutover  2 hours ago     example/billing#73
+
+Recent schema changes
+1 total: 1 Completed
+
+  APPLY ID          DATABASE  ENV         STATE      STARTED     SOURCE
+  apply-example-71  accounts  production  Completed  1 hour ago  example/accounts#18
 
 Use 'schemabot status <apply_id>' to view details
 ```
@@ -526,11 +1346,14 @@ Output excerpt:
 ```text
 ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 60.00% (throttled)
   ALTER TABLE `orders` ADD INDEX `idx_status`(`status`);
-  • Rows: 6,000,000 / 10,000,000 · ETA: 42m 0s
+  • Rows: 6,000,000 / 10,000,000 · ~3.2 GB · ETA: 42m
   • ℹ️ Throttled: threads-running 21 > 18 · backing off while the database's active threads exceed its budget
+
+  📖 Docs: https://github.com/block/schemabot/blob/main/docs/mysql.md#throttling
 ```
 
-Here, `orders` is 60% copied with an estimated 42 minutes remaining. Copying
+Here, `orders` is 60% copied with an estimated 42 minutes remaining. The
+table measured about 3.2 GB when the change was planned. Copying
 is backing off because 21 active threads exceed the configured budget of 18.
 
 `GET /api/status` spans the registered databases. It returns the
@@ -542,25 +1365,183 @@ within the last day.
 | Filter | Meaning |
 |---|---|
 | `environment`, `deployment` | Scope to one environment or one data plane |
-| `active=true` | Only applies still in flight |
+| `database` | Scope to one database |
+| `active=true` or `active=false` | Only applies still in flight, or only finished ones |
 | `state=<state>` or `failed=true` | Only applies in a state, or only failures |
 | `last=<duration>` | Only applies updated within a window, such as `24h` |
-| `limit` | Result limit: default 20, maximum 1,000 |
+| `limit` | Page size: default 20, maximum 1,000 |
+| `starting_after` | The ID of the last apply the previous page listed |
 
-Check `has_more` before treating the list as complete. There is no pagination
-cursor; increase the limit or narrow the filters. Even at the maximum, a
-busy scope can exceed the returned list. `state_counts` still covers all
-matching applies.
+Applies are listed newest first, in the order they were created. `active=true`
+keeps the applies still in flight, stopped ones excluded, and `active=false`
+keeps the rest: completed, failed, stopped, cancelled, and reverted. Together
+the two list every apply exactly once. The response echoes `active` when the
+request set it; a server that predates `active=false` omits the echo.
 
-Applies being driven right now are listed first, oldest start first — the
-longer a schema change has held a table, the higher it sits — and the rest
-follow, most recently active first.
+Without `--state` or `--failed`, `schemabot status` makes one request for each
+half. It lists every active apply first, newest first, then the finished ones a
+page at a time under **Recent schema changes**. `--limit` and `--after` page
+the finished applies; a page reached with `--after` lists only finished
+applies.
+
+When more applies match than one page holds, the response sets `has_more`.
+Request the next page with the same filters and `starting_after` set to the
+last apply's ID; repeat until `has_more` is false. The order never changes, so
+every apply created before the walk began is listed exactly once, and one
+created during the walk is not listed. A filter is applied at each request, so
+an apply that moves in or out of a filter's set during the walk, such as one
+that finishes while `active=true` is paged, is listed on the pages read while
+it matched. A `last` window is measured from each request. `starting_after`
+must name an apply in the same environment, database, and deployment as the
+filters; anything else returns `400` naming the mismatch. The apply's state is
+not checked, so a walk continues after an apply that finished since the
+previous page. The response echoes `starting_after`, so a client can tell a
+continued page from the first page of a server that predates paging. `limit`
+may change between pages, and `state_counts` covers every matching apply on
+every page.
+
+Below the server's cap, a truncated CLI list says to raise `--limit`. Once a
+page is at the cap, the footer names the apply to pass to `--after` for the
+next page:
+
+```sh
+schemabot status -e staging -n 1000
+```
+
+Output excerpt (illustrative values):
+
+```text
+1 active schema change
+
+  APPLY ID            DATABASE  ENV      STATE    STARTED         SOURCE
+  apply-example-1171  shop      staging  Running  20 minutes ago  example/store#42
+
+Recent schema changes
+1170 total: 1150 Completed · 20 Failed
+
+  APPLY ID            DATABASE  ENV      STATE      STARTED         SOURCE
+  apply-example-1170  accounts  staging  Completed  40 minutes ago  example/accounts#88
+  ...
+  apply-example-172   billing   staging  Completed  9 days ago      example/billing#75
+
+Showing the 1000 most recent schema changes. Add --after apply-example-172 for the next 1000.
+Use 'schemabot status <apply_id>' to view details
+```
+
+```sh
+schemabot status -e staging -n 1000 --after apply-example-172
+```
+
+Output excerpt (illustrative values):
+
+```text
+Recent schema changes
+1170 total: 1150 Completed · 20 Failed
+
+  APPLY ID           DATABASE  ENV      STATE      STARTED      SOURCE
+  apply-example-171  accounts  staging  Completed  9 days ago   example/accounts#19
+  ...
+  apply-example-1    shop      staging  Failed     90 days ago  example/store#2
+
+Use 'schemabot status <apply_id>' to view details
+```
+
+`--all` requests every page itself, 1,000 applies per request unless `-n`
+sets the page size, and prints every active apply followed by every finished
+one. With `--json` it pages the unfiltered list instead and returns a single
+response whose `applies` array holds every page, newest first:
+
+```sh
+schemabot status -e staging --all --json
+```
+
+Output excerpt (illustrative values):
+
+```json
+{
+  "active_count": 1,
+  "limit": 1000,
+  "max_limit": 1000,
+  "state_counts": {
+    "completed": 4,
+    "running": 1
+  },
+  "applies": [
+    {
+      "apply_id": "apply-example-73",
+      "database": "shop",
+      "environment": "staging",
+      "engine": "spirit",
+      "state": "running",
+      "caller": "example/store#42",
+      "started_at": "2026-09-01T02:41:00Z",
+      "updated_at": "2026-09-01T03:01:00Z"
+    },
+    {
+      "apply_id": "apply-example-76",
+      "database": "billing",
+      "environment": "staging",
+      "engine": "spirit",
+      "state": "completed",
+      "caller": "example/billing#75",
+      "started_at": "2026-09-01T02:00:00Z",
+      "completed_at": "2026-09-01T02:20:00Z",
+      "updated_at": "2026-09-01T02:20:00Z"
+    }
+  ]
+}
+```
+
+The excerpt shows the first two of the five applies.
 
 Each row carries the apply ID, database, environment, state, engine, caller,
 error message, and started, completed, and updated timestamps. A row carries
 `deployment` only when the request is deployment-filtered; an unfiltered list
-omits the field on every row. `schemabot status` renders it;
-`schemabot status --json` returns it raw.
+omits the field on every row. On a deployment-filtered row, `state` is that
+deployment's operation state, and `apply_state` is the parent apply's own
+state. An apply holds every deployment it touches until the apply itself
+finishes, so a row whose `state` is `completed` while `apply_state` is still
+`running` means the deployment is still reserved by a rollout running
+elsewhere. `schemabot status` renders it; `schemabot status --json` returns it
+raw.
+
+<details>
+<summary>Deployment-filtered request and response example</summary>
+
+```http
+GET /api/status?environment=production&deployment=us&active=true
+```
+
+Response excerpt (illustrative values):
+
+```json
+{
+  "active_count": 0,
+  "limit": 20,
+  "max_limit": 1000,
+  "active": true,
+  "state_counts": {
+    "running": 1
+  },
+  "applies": [
+    {
+      "apply_id": "apply-example-74",
+      "database": "orders",
+      "environment": "production",
+      "deployment": "us",
+      "state": "completed",
+      "apply_state": "running",
+      "engine": "spirit",
+      "caller": "example/orders#91",
+      "started_at": "2026-09-01T02:10:00Z",
+      "completed_at": "2026-09-01T02:52:00Z",
+      "updated_at": "2026-09-01T02:52:00Z"
+    }
+  ]
+}
+```
+
+</details>
 
 <details>
 <summary>Request and response example</summary>
@@ -583,16 +1564,6 @@ Response excerpt (illustrative values):
   },
   "applies": [
     {
-      "apply_id": "apply-example-72",
-      "database": "billing",
-      "environment": "production",
-      "engine": "spirit",
-      "state": "waiting_for_cutover",
-      "caller": "example/billing#73",
-      "started_at": "2026-09-01T01:01:00Z",
-      "updated_at": "2026-09-01T03:01:00Z"
-    },
-    {
       "apply_id": "apply-example-73",
       "database": "shop",
       "environment": "production",
@@ -612,6 +1583,16 @@ Response excerpt (illustrative values):
       "started_at": "2026-09-01T02:01:00Z",
       "completed_at": "2026-09-01T02:58:00Z",
       "updated_at": "2026-09-01T03:01:00Z"
+    },
+    {
+      "apply_id": "apply-example-72",
+      "database": "billing",
+      "environment": "production",
+      "engine": "spirit",
+      "state": "waiting_for_cutover",
+      "caller": "example/billing#73",
+      "started_at": "2026-09-01T01:01:00Z",
+      "updated_at": "2026-09-01T03:01:00Z"
     }
   ]
 }
@@ -619,7 +1600,75 @@ Response excerpt (illustrative values):
 
 </details>
 
+<details>
+<summary>Paged request and response example</summary>
+
+```http
+GET /api/status?environment=staging&limit=2
+```
+
+Response excerpt (illustrative values):
+
+```json
+{
+  "active_count": 1,
+  "limit": 2,
+  "max_limit": 1000,
+  "has_more": true,
+  "state_counts": {
+    "completed": 4,
+    "running": 1
+  },
+  "applies": [
+    {
+      "apply_id": "apply-example-73",
+      "database": "shop",
+      "environment": "staging",
+      "engine": "spirit",
+      "state": "running",
+      "caller": "example/store#42",
+      "started_at": "2026-09-01T02:41:00Z",
+      "updated_at": "2026-09-01T03:01:00Z"
+    },
+    {
+      "apply_id": "apply-example-76",
+      "database": "billing",
+      "environment": "staging",
+      "engine": "spirit",
+      "state": "completed",
+      "caller": "example/billing#75",
+      "started_at": "2026-09-01T02:00:00Z",
+      "completed_at": "2026-09-01T02:20:00Z",
+      "updated_at": "2026-09-01T02:20:00Z"
+    }
+  ]
+}
+```
+
+The next page repeats the filters and starts after the last apply listed:
+
+```http
+GET /api/status?environment=staging&limit=2&starting_after=apply-example-76
+```
+
+An apply from a different listing is refused:
+
+```http
+GET /api/status?environment=production&limit=2&starting_after=apply-example-76
+```
+
+```json
+{
+  "error": "starting_after apply apply-example-76 is in environment staging, not production; repeat the previous page's filters"
+}
+```
+
+</details>
+
 ## Inspect a stored plan
+
+The CLI uses the plan’s `database_type` when it displays SQL. PostgreSQL plans
+retain PostgreSQL grammar; unknown types retain their original statements.
 
 List recent plans across the databases in an environment:
 
@@ -672,28 +1721,419 @@ plan-example-42
 Each replan has its own ID, so one PR can appear more than once. The warning
 marker identifies plans with unsafe changes.
 
+A plan ID given with `-e` must belong to that environment. This is the form
+PR comments print when they cut DDL to fit, so a pasted command either shows
+that environment's plan or refuses:
+
+```sh
+schemabot list-plans -e production plan-example-42
+```
+
+```text
+Error: plan plan-example-42 was made for environment "staging", not "production"; rerun with -e staging
+```
+
+A blocked execution verdict is a refusal, not a request for unsafe consent.
+For example, when the fresh plan contains a blocked key alteration on `users`,
+`apply` shows the plan and stops before prompting or locking, even with
+`--allow-unsafe --yield`. The plan ends with each refused table and the
+engine's reason, which says what has to change; here it is a grant on the
+target, not the schema files. The error counts the refused changes and points
+at that list:
+
+```sh
+schemabot apply -s ./schema -e staging --allow-unsafe --yield
+```
+
+```text
+╭─────────────────────────────────────────────╮
+│  MySQL Schema Change Apply                  │
+│                                             │
+│  Database: testdb                           │
+│  Schema name: schema                        │
+╰─────────────────────────────────────────────╯
+
+Staging
+     ~ users
+       ALTER TABLE `users` DROP PRIMARY KEY;
+
+📋 Plan: 1 table to alter
+
+⛔ Cannot apply: 1 change the engine refuses to execute
+  - users: dropping primary key is not supported; direct execution is enabled but SchemaBot lacks a grant it needs to end sessions blocking the statement: grant its database user SELECT on performance_schema, PROCESS, and CONNECTION_ADMIN (or SUPER), then plan again
+
+An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
+
+Error: apply refused: 1 change the engine refuses to execute (listed above)
+```
+
+A reason with several independent causes lists each on its own line. With
+`-o json` the plan is not rendered, so the error lists every refused table
+with its reason, one per line, under the same count.
+This also applies to a whole rollout, where it is reported before any member
+the rollout refuses, to an apply narrowed with `--target`, and to `rollback`,
+whose refusal starts `rollback refused:`. No apply is submitted and no lock is
+acquired or released.
+
 History records executions. Plans describe what was proposed.
 `GET /api/plans` lists stored plans, filterable by `database`, `environment`,
 `repository`, and `pull_request` (with `repository`), plus a `last` window.
 Each summary carries the plan ID, database, database type, environment, and
 creation time, plus a count of changes by operation and how many were unsafe
-or blocked; a plan with no changes omits the counts. The repository, PR, and
+or blocked. Namespace-level work is counted separately:
+`vschema_change_count` is how many namespaces show a VSchema change, and
+`finalize_count` is how many namespaces have nothing to run but the finalize
+the engine asked for. A finalize beside a namespace's DDL or VSchema change is
+part of that work, so it is not counted, and a namespace whose VSchema change
+the engine generates entirely from the plan's DDL has nothing to review, so it
+is counted by its DDL alone. A plan with no changes omits every count; a plan
+whose only work is a finalize carries `finalize_count` alone, and
+`list-plans` renders it as `1 finalize` rather than `no changes`. The
+repository, PR, and
 head SHA it was planned from appear when the plan came from a PR (an ad-hoc
 CLI plan has none, and older plans may lack the SHA); `deployment` names the
 primary deployment the plan was computed against, when one was recorded.
 
 `GET /api/plans/{plan_id}` returns the full plan: for every table, the exact
 DDL that was computed, the change type, whether it was classified unsafe and
-why, and whether it was classified for direct execution. Because a plan is
+why, and whether it was classified for direct execution. The plan also names
+the rollout member it was computed against, as `deployment` and `target`
+together: one deployment can address several targets, so read the pair. A plan
+made for one member with a target selector (`schemabot plan --target`) carries
+that member's `deployment/target` as `narrowed_to`; it says nothing about the
+environment's other members and is applied to that member alone. A plan of the
+whole rollout omits the field. Because a plan is
 stamped with the commit it was computed from, a caller can join it back to the
 repository to inspect the proposed change at that commit. To establish what
 actually ran, inspect the apply's task DDL and outcome through progress.
 `schemabot list-plans` and `schemabot list-plans <plan_id>` render
 both, with `--json` for the raw response.
 
-The list defaults to 20 plans and caps at 200. Check `has_more`; there is no
-pagination cursor. Filters narrow the recent results but do not provide an
-exhaustive search across all historical DDL.
+Each table change can carry the planner's size estimates for the table:
+`estimated_rows`, `estimated_bytes` (data plus indexes), and, when the target
+is sharded, `shard_count` and `largest_shard_rows` (the largest single shard's
+rows). For a sharded target the row and byte figures are totals across the
+planned shards. They come from engine statistics at plan time, so treat them
+as approximate and display-only: they are not inputs to any verdict. A field
+is omitted when no estimate was available. That covers a table the plan
+creates, a failed or timed-out size read, and any shard reporting nothing
+(which omits that table's total rather than undercounting it). MySQL targets
+planned by Spirit report rows and bytes for every existing table the plan
+touches; other engines omit the fields for now.
+
+A table change that moves existing columns onto another collation lists them
+in `collation_changes`, one entry per column: `from` and `to` name the
+collations, and `case` and `trailing_spaces` say how comparing values that
+differ only in letter case, or only in trailing spaces, moves. Each is
+`unchanged`, `becomes_sensitive` (such values stop comparing equal),
+`becomes_insensitive` (they start comparing equal), or `unknown`, which a
+caller treats as a possible change. A definition that names a charset without
+a collation takes the target server's default collation for that charset,
+which the plan reads from the target. `to` is omitted when the plan cannot
+read that default. `can_merge_values` says whether values that compare unequal
+now can compare equal after the move, whether or not `case` and
+`trailing_spaces` name the reason: collations also weigh accents and other
+characters differently. It is `false` only for a move onto the charset's binary
+collation that does not start ignoring trailing spaces. `unique_indexes` names
+the primary key and unique indexes covering the column when
+`can_merge_values` is `true`, since the apply fails on such an index if
+existing rows collide. The field is omitted when the change re-collates no
+column. MySQL targets planned by Spirit report it; other engines omit it for
+now.
+
+For example, a table change that moves a unique column onto a UCA 9.0.0
+collation, where trailing spaces start to count and other characters can
+compare differently (illustrative values):
+
+```json
+{
+  "table_name": "customers",
+  "ddl": "ALTER TABLE `customers` MODIFY COLUMN `handle` varchar(64) COLLATE utf8mb4_0900_ai_ci NOT NULL",
+  "change_type": "alter",
+  "collation_changes": [
+    {
+      "column": "handle",
+      "from": "utf8mb4_general_ci",
+      "to": "utf8mb4_0900_ai_ci",
+      "case": "unchanged",
+      "trailing_spaces": "becomes_sensitive",
+      "can_merge_values": true,
+      "unique_indexes": ["uk_handle"]
+    }
+  ]
+}
+```
+
+Each entry in the plan's `changes` is one namespace, and its `metadata`
+carries the namespace-level work the engine planned alongside the table DDL.
+`needs_finalizer: "true"` means the engine asked for the namespace's group
+finalizer to run once its DDL lands (for Strata, registering tables and
+seeding sequences), independently of any VSchema change. The finalizer runs
+as its own `group_finalizer` operation of the apply, so a namespace can carry
+the marker with no table changes at all, and such a plan still has work to
+apply. `vschema`, beside `vschema_changed`, is the VSchema diff the plan was
+reviewed with, so a stored plan shows the same VSchema change the plan did; a
+plan recorded without a diff carries `vschema_changed` alone.
+`vschema_generated_only: "true"`, beside `vschema_changed`, means the
+engine generates the namespace's whole VSchema change from the plan's DDL, so
+there is no VSchema diff to review; plans show such a namespace by its DDL
+alone.
+
+<details>
+<summary>Stored plan narrowed to one rollout member</summary>
+
+```http
+GET /api/plans/plan-example-50
+```
+
+Response excerpt (illustrative values):
+
+```json
+{
+  "plan_id": "plan-example-50",
+  "database": "orders",
+  "database_type": "mysql",
+  "environment": "production",
+  "deployment": "us",
+  "created_at": "2026-09-01T04:40:00Z",
+  "change_counts": {
+    "alter": 1
+  },
+  "target": "payments-002",
+  "plan": {
+    "plan_id": "plan-example-50",
+    "database": "orders",
+    "environment": "production",
+    "deployment": "us",
+    "target": "payments-002",
+    "narrowed_to": "us/payments-002",
+    "engine": "spirit",
+    "changes": [
+      {
+        "namespace": "orders",
+        "table_changes": [
+          {
+            "table_name": "invoices",
+            "namespace": "orders",
+            "ddl": "ALTER TABLE `invoices` ADD COLUMN `memo` varchar(255)",
+            "change_type": "alter"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+</details>
+
+<details>
+<summary>Stored plan whose only work is a finalize</summary>
+
+```http
+GET /api/plans/plan-example-51
+```
+
+Response excerpt (illustrative values):
+
+```json
+{
+  "plan_id": "plan-example-51",
+  "database": "payments",
+  "database_type": "strata",
+  "environment": "staging",
+  "created_at": "2026-09-01T04:55:00Z",
+  "finalize_count": 1,
+  "plan": {
+    "plan_id": "plan-example-51",
+    "engine": "strata",
+    "changes": [
+      {
+        "namespace": "payments",
+        "metadata": {
+          "needs_finalizer": "true"
+        }
+      }
+    ]
+  }
+}
+```
+
+</details>
+
+<details>
+<summary>Stored plan whose VSchema change is generated from its DDL</summary>
+
+```http
+GET /api/plans/plan-example-52
+```
+
+The namespace still reports `vschema_changed`, but the plan counts it by its
+`create` alone, with no `vschema_change_count` and no `finalize_count`.
+
+Response excerpt (illustrative values):
+
+```json
+{
+  "plan_id": "plan-example-52",
+  "database": "payments",
+  "database_type": "strata",
+  "environment": "staging",
+  "created_at": "2026-09-01T05:10:00Z",
+  "change_counts": {
+    "create": 1
+  },
+  "plan": {
+    "plan_id": "plan-example-52",
+    "engine": "strata",
+    "changes": [
+      {
+        "namespace": "payments",
+        "table_changes": [
+          {
+            "table_name": "refund_notes",
+            "namespace": "payments",
+            "ddl": "CREATE TABLE `refund_notes` (\n  `id` bigint unsigned NOT NULL,\n  `note` varchar(255) NOT NULL,\n  PRIMARY KEY (`id`)\n)",
+            "change_type": "create"
+          }
+        ],
+        "metadata": {
+          "needs_finalizer": "true",
+          "vschema_changed": "true",
+          "vschema_generated_only": "true"
+        }
+      }
+    ]
+  }
+}
+```
+
+</details>
+
+A stored plan records what the planner proposed, not what it declined to
+propose. When the planner exempts live tables from the undeclared-table
+verdict, that disclosure (`exempt_tables`, grouped by namespace with the table
+names and exemption reason) is carried on the response to the plan request
+itself and rendered in the PR comment and in `schemabot plan` and
+`schemabot apply` output; it is not part of the stored plan's response, so
+`GET /api/plans/{plan_id}` and `list-plans` omit it. A plan with nothing
+exempted omits the field.
+
+Two things populate it. Tables withheld by the repository's `ignore_tables`
+config (see [Ignoring Tables](namespaces.md#ignoring-tables)) are reported by
+every engine, with `reason` naming the config key. The configured entries,
+patterns included, are persisted with the plan as written, so a rollback or
+resume re-plan withholds by the same rules the reviewed plan did. Tables a
+planner skips by their names are reported with the naming convention as the
+`reason`: `archive naming` on MySQL and PostgreSQL targets, and
+`leading underscore` on MySQL targets. PlanetScale targets skip tables whose
+names start with `_` without reporting them. The PR comment and CLI name the
+first 50 tables of a group and count the rest; the response lists them all.
+
+A table the repository lists under `drop_tables` (see
+[Dropping Tables](namespaces.md#dropping-tables)) is not in those groups when
+the plan drops it: its `DROP TABLE` is in `changes` instead. A deployment whose
+planner predates `drop_tables` still skips the table, so it stays in its group
+and the server logs a warning naming the entry. The plan request carries the
+entries as `drop_tables`, and they are persisted with the plan, so a resume or
+drift check of that plan proposes the same drops.
+
+A `drop_tables` entry that names no live table on the target plans nothing.
+The planner reports it in `unmatched_drop_tables`, in the order the config
+lists the entries, and the PR comment and CLI print one line per entry for the
+first 20 and count the rest in one more line. On a plan with a `rollout`, the
+field describes the primary target only, and `rollout.unmatched_drop_tables`
+lists the entries that name no table on any target. The PR comment and CLI
+print that list instead, so an entry another target still drops a table for
+is not reported. It is empty when a target could not be planned. Like
+`exempt_tables`, the field is carried on the response to the plan request only
+and is omitted when every entry matched.
+
+An apply can be rolled back only if the plan saved the namespace's current
+schema as schema files. When a live table carries something a schema file
+cannot declare, such as a PostgreSQL foreign key added `NOT VALID`, the plan
+still applies but cannot save that schema. The change lists each such table in
+`rollback_blockers` with the reason:
+
+```json
+{
+  "namespace": "public",
+  "table_changes": [{"table_name": "users", "ddl": "ALTER TABLE users ADD COLUMN email text", "change_type": "alter"}],
+  "rollback_blockers": [
+    {"table": "orders", "reason": "holds a foreign key added NOT VALID, which a schema file cannot declare"}
+  ]
+}
+```
+
+- The field is stored with the plan, so `GET /api/plans/{plan_id}` returns it too.
+- The PR comment and CLI print the first 10 tables and count the rest.
+- On a plan with a `rollout`, neither prints them: rollback is refused for an environment with more than one target.
+- The field is omitted when the schema was saved.
+
+Response excerpt from the plan request (illustrative values):
+
+```json
+{
+  "plan_id": "plan_01j9x4k8m2",
+  "engine": "spirit",
+  "changes": [],
+  "exempt_tables": [
+    {
+      "namespace": "app",
+      "tables": ["_orders_old"],
+      "reason": "leading underscore"
+    },
+    {
+      "namespace": "app",
+      "tables": ["events_archive_2025_01", "orders_archive_2024"],
+      "reason": "archive naming"
+    }
+  ],
+  "unmatched_drop_tables": ["_orders_olds"]
+}
+```
+
+`schemabot plan` prints the same plan's disclosure lines as:
+
+```text
+ℹ️  Ignored tables in namespace app (leading underscore): _orders_old
+ℹ️  Ignored tables in namespace app (archive naming): events_archive_2025_01, orders_archive_2024
+
+⚠️  drop_tables entry "_orders_olds" names no table on the target, so this plan drops nothing for it. Fix the name, or remove the entry if the table is already gone.
+```
+
+The list defaults to 20 plans per page and caps a page at 200, newest first.
+When more plans match, the response sets `has_more`. Request the next page
+with the same filters and `starting_after` set to the last plan's ID; repeat
+until `has_more` is false. Plans never change once stored, so a walk lists
+every matching plan exactly once, and a plan stored during the walk is newer
+than the pages after the first. A `last` window is measured from each request.
+`starting_after` must name a plan matching the `database`, `environment`,
+`repository`, and `pull_request` filters; anything else returns `400` naming
+the mismatch. The response echoes `starting_after`, as the status list does.
+Below the cap, a truncated `schemabot list-plans` says to raise `--limit`;
+once a page is at the cap, it names the plan to pass to `--after` for the next
+page. `schemabot list-plans --all` requests every page itself, 200 plans per
+request unless `-n` sets the page size:
+
+```sh
+schemabot list-plans -e staging -n 200
+```
+
+Output excerpt (illustrative values):
+
+```text
+Recent plans
+
+  PLAN ID           DATABASE  ENV      CHANGES                 CREATED      SOURCE
+  plan-example-412  shop      staging  1 alter, 2 drop · ⚠️ 2  2 hours ago  example/store#42
+  ...
+  plan-example-213  shop      staging  1 alter                 9 days ago   example/store#17
+
+  ⚠️ unsafe change
+
+  Showing the 200 most recent plans. Add --after plan-example-213 for the next 200.
+```
 
 <details>
 <summary>List stored plans</summary>
@@ -803,6 +2243,8 @@ Response excerpt (illustrative values):
   "plan": {
     "plan_id": "plan-example-42",
     "engine": "spirit",
+    "deployment": "commerce-a",
+    "target": "shop-001",
     "changes": [
       {
         "namespace": "shop",
@@ -810,21 +2252,27 @@ Response excerpt (illustrative values):
           {
             "table_name": "orders",
             "ddl": "ALTER TABLE `orders` ADD COLUMN `discount_code` varchar(32) DEFAULT NULL",
-            "change_type": "alter"
+            "change_type": "alter",
+            "estimated_rows": 2340000,
+            "estimated_bytes": 1130000000
           },
           {
             "table_name": "old_orders",
             "ddl": "DROP TABLE `old_orders`",
             "change_type": "drop",
             "is_unsafe": true,
-            "unsafe_reason": "Dropping a table permanently deletes its data"
+            "unsafe_reason": "Dropping a table permanently deletes its data",
+            "estimated_rows": 18400,
+            "estimated_bytes": 6100000
           },
           {
             "table_name": "old_order_events",
             "ddl": "DROP TABLE `old_order_events`",
             "change_type": "drop",
             "is_unsafe": true,
-            "unsafe_reason": "Dropping a table permanently deletes its data"
+            "unsafe_reason": "Dropping a table permanently deletes its data",
+            "estimated_rows": 96000,
+            "estimated_bytes": 41000000
           }
         ]
       }
@@ -871,12 +2319,185 @@ Response excerpt (illustrative values):
 
 </details>
 
+Without `apply_id`, `GET /api/logs/{database}?environment=…` reads the newest
+apply for the database in that environment, which is the one created last. When
+two applies were created in the same instant, the same one is read every time.
+A database with no applies in that environment returns an empty `logs` list.
+A database or environment that does not exist returns `404`, the same as
+history. With `apply_id`, the database in the path must be the apply's
+database; anything else returns `400` with `error_code` `invalid_request`,
+naming the apply's database.
+
 The database-independent route, `GET /api/logs?apply_id=apply-example-73`,
 returns the same shape. The default window is the latest 50 entries, returned
 oldest first. Set `limit` to request a larger window. When `truncated` is true,
 older entries exist; increasing the limit reads further back. There is no
 pagination cursor. Remote deployment logs cap the window at 999 entries per
 source, so increasing the limit cannot always recover the whole lifecycle.
+
+An `apply_id` the server never stored answers `404` with `error_code`
+`not_found` and a message that names the ID. `schemabot logs <apply_id>`
+exits non-zero for it, and with `--json` writes
+`{"error": {"code": "not_found", "message": "…"}}` to stdout.
+
+### Read one target's log
+
+A multi-target apply writes every target's lifecycle into one log. Add
+`target` (CLI: `--target`) to read one of them: the response keeps that
+target's entries and the entries about the apply as a whole, such as its state
+changes, and drops every other target's. The response has the same shape as
+the full log, plus a `target` field that echoes the target it was narrowed to;
+a server that predates scoped reads omits it, and the CLI refuses that answer
+rather than show every target's entries as one target's. `target` also narrows
+a [deployment read](#read-deployment-logs) to that target's sources, and that
+response echoes `target` the same way.
+
+<details>
+<summary>Read one target's log</summary>
+
+```http
+GET /api/logs?apply_id=apply-example-73&target=shop-002
+```
+
+Response excerpt (illustrative values):
+
+```json
+{
+  "apply_id": "apply-example-73",
+  "target": "shop-002",
+  "truncated": false,
+  "logs": [
+    {
+      "id": 41,
+      "apply_id": "apply-example-73",
+      "level": "info",
+      "event_type": "state_transition",
+      "message": "Apply state changed",
+      "old_state": "pending",
+      "new_state": "running",
+      "created_at": "2026-09-01T03:00:00Z"
+    }
+  ]
+}
+```
+
+</details>
+
+A target the apply has no operation on returns `400` and names the targets it
+does have, so a mistyped name is corrected from the error rather than read as a
+target that logged nothing:
+
+<details>
+<summary>Unknown target (HTTP 400)</summary>
+
+```json
+{
+  "error": "target \"shop-009\" has no operations in apply \"apply-example-73\"; its targets are shop-001, shop-002",
+  "error_code": ""
+}
+```
+
+</details>
+
+A data plane that predates target reads cannot narrow its log to one target. A
+deployment read never shows its entries as the target's log: that source moves
+to `errors` with reason `upgrade_required`, and the other sources still return.
+
+<details>
+<summary>Target read from a data plane that predates target reads</summary>
+
+```http
+GET /api/logs?apply_id=apply-example-73&deployment=us-east&target=shop-002
+```
+
+```json
+{
+  "apply_id": "apply-example-73",
+  "deployment": "us-east",
+  "target": "shop-002",
+  "sources": [],
+  "errors": [{
+    "external_id": "remote-apply-example-73",
+    "target": "shop-002",
+    "operations": [{"operation_key": "shop-002", "target": "shop-002", "operation_kind": "work"}],
+    "code": "UnsupportedCapability",
+    "reason": "upgrade_required",
+    "message": "The selected data plane does not support reading one target's logs; upgrade it or omit --target."
+  }]
+}
+```
+
+</details>
+
+### Read one shard's log
+
+A sharded apply runs each shard's work as its own operation, and every one of
+them writes into the same log. Add `shard` (CLI: `--shard`) to read one shard:
+the response keeps the entries of the operations keyed to that shard and the
+entries about the apply as a whole, and drops every other shard's. Shard names
+such as `-80` repeat across targets, so a shard read without `target` covers
+that shard on every target; add `target` to read one target's shard. `shard`
+also narrows a [deployment read](#read-deployment-logs): the data plane is asked
+for that shard's entries, and each source credits only that shard's operations.
+Both responses echo `shard` the way they echo `target`.
+
+<details>
+<summary>Read one shard of one target</summary>
+
+```http
+GET /api/logs?apply_id=apply-example-73&target=shop-002&shard=-80
+```
+
+The response has the same shape as the full log, with `"target": "shop-002"`
+and `"shard": "-80"` echoed.
+
+</details>
+
+A shard the read's operations never ran on returns `400` and names the shards
+they do run on. An apply whose operations are not divided by shard, such as an
+unsharded target's, returns `400` too, rather than its whole log:
+
+<details>
+<summary>Unknown shard (HTTP 400)</summary>
+
+```json
+{
+  "error": "shard \"c0-\" has no operations in target \"shop-002\" of apply \"apply-example-73\"; its shards are -80, 80-",
+  "error_code": ""
+}
+```
+
+</details>
+
+A data plane that predates shard reads cannot narrow its log to one shard. A
+deployment read never shows its entries as the shard's log: that source moves
+to `errors` with reason `upgrade_required`, and the other sources still return.
+
+<details>
+<summary>Shard read from a data plane that predates shard reads</summary>
+
+```http
+GET /api/logs?apply_id=apply-example-73&deployment=us-east&shard=-80
+```
+
+```json
+{
+  "apply_id": "apply-example-73",
+  "deployment": "us-east",
+  "shard": "-80",
+  "sources": [],
+  "errors": [{
+    "external_id": "remote-apply-example-73",
+    "target": "shop-production",
+    "operations": [{"operation_key": "main/-80/orders", "target": "shop-production", "operation_kind": "work"}],
+    "code": "UnsupportedCapability",
+    "reason": "upgrade_required",
+    "message": "The selected data plane does not support reading one shard's logs; upgrade it or omit --shard."
+  }]
+}
+```
+
+</details>
 
 ### Read deployment logs
 
@@ -949,9 +2570,17 @@ the operations it ran with the `target` it resolved to and its
 the operation that completes a grouped apply); `operation_key`
 (`namespace/shard/table`) appears only for sharded operations, where one apply
 fans out per shard — a single-operation apply lists its operation without a
-key. A successful HTTP
+key. When one remote apply drives several targets, each target gets its own
+source holding that target's entries plus the entries about the remote apply
+as a whole, such as its state changes; another target's entries never appear
+in it. A successful HTTP
 response can still contain source errors. Keep the readable sources and report
-the missing ones; do not treat partial logs as a complete record.
+the missing ones; do not treat partial logs as a complete record. Only
+`remote_log_read_failed` is worth retrying. `upgrade_required` needs a newer
+data plane, `malformed_remote_log` returned records SchemaBot cannot decode,
+and `remote_log_not_found` means the data plane has nothing to read for the
+request, such as a shard its own records do not carry; its message says how to
+read the source instead.
 
 <details>
 <summary>Partial result example (HTTP 200)</summary>
@@ -984,7 +2613,8 @@ The successful source below has no log entries yet:
 
 `GET /api/locks` lists every database lock currently held and who holds it (a
 PR or a CLI operator), which is how a dashboard shows what is claimed before it
-shows what is running.
+shows what is running. `id` identifies the lock itself: a lock released and
+taken again, even by the same owner, gets a new one.
 
 <details>
 <summary>List locks</summary>
@@ -999,6 +2629,7 @@ Response excerpt (illustrative values):
 {
   "locks": [
     {
+      "id": 7,
       "database": "shop",
       "database_type": "mysql",
       "owner": "example/store#42",
@@ -1009,6 +2640,9 @@ Response excerpt (illustrative values):
   ]
 }
 ```
+
+`schemabot locks --json` prints the same document. With no locks held,
+`locks` is an empty list.
 
 </details>
 
@@ -1027,6 +2661,9 @@ to discover registered sources, then `pull` with `catalog_detail: detailed`
 where supported to read their table structure without parsing DDL. Store each
 snapshot with its database, environment, namespace, table, and fetch time;
 refresh periodically and respect `Retry-After` when a pull is rate limited.
+When your inventory is keyed by application rather than by database, join on
+the `app` field from `databases` — or pull by `app` directly — instead of
+deriving the link from naming conventions.
 
 Add `history` and `progress` when you need execution context, such as the DDL
 and recorded task timestamps for a SchemaBot-managed change. These records
@@ -1034,7 +2671,7 @@ complement the live snapshot; they are not a stream of every schema change
 made by any means.
 
 The CLI exposes the same reads: `schemabot status`, `databases`, `list-plans`,
-and `logs` accept `--json`; `schemabot pull` uses `-o json`.
+`logs`, and `pull` accept `--json`.
 
 ## What SchemaBot does not remember
 

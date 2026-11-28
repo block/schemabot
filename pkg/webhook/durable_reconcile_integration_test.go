@@ -45,11 +45,12 @@ func setupSynthesizedDispatchTest(t *testing.T, dbName, headSHA string) (*Handle
 	}
 	result := setupFakeGitHubForPlan(t, mux, schemaFiles, schemabotConfig, dbName)
 	result.HeadSHAs = []string{headSHA}
+	registerFreshBaseComparison(t, mux, headSHA)
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	installClient := ghclient.NewInstallationClient(client, logger)
 	h := NewHandler(svc, &fakeClientFactory{client: installClient}, nil, logger,
-		WithDurableWebhookDispatch(), WithWebhookReconciler(), WithWebhookReconcileSynthesis())
+		WithDurableWebhookDispatch(), WithWebhookReconciler(), WithWebhookReconcileSynthesis(), WithInsecureSkipSignatureVerification())
 
 	inserted, resynthesized, err := h.synthesizeMissingHeadDelivery(t.Context(), "OctoCat/Hello-World", 1, headSHA, 12345)
 	require.NoError(t, err)
@@ -83,13 +84,13 @@ func TestE2EDurableDispatchPlansSynthesizedRecoveryDelivery(t *testing.T) {
 		assert.Contains(t, body, "## Schema Change Plan")
 		assert.Contains(t, body, dbName)
 	case <-time.After(webhookIntegrationPollDeadline):
-		t.Fatal("timed out waiting for the synthesized recovery delivery's plan comment")
+		require.FailNow(t, "timed out waiting for the synthesized recovery delivery's plan comment")
 	}
 	select {
 	case cr := <-result.checkRuns:
 		assert.Contains(t, cr.Name, "SchemaBot")
 	case <-time.After(webhookIntegrationPollDeadline):
-		t.Fatal("timed out waiting for the synthesized recovery delivery's check run")
+		require.FailNow(t, "timed out waiting for the synthesized recovery delivery's check run")
 	}
 }
 
@@ -120,11 +121,35 @@ func TestE2EDurableDispatchSynthesizedDeliverySkipsCommentWhenPlanCurrent(t *tes
 	case cr := <-result.checkRuns:
 		assert.Contains(t, cr.Name, "SchemaBot")
 	case <-time.After(webhookIntegrationPollDeadline):
-		t.Fatal("timed out waiting for the recovery delivery's refreshed check run")
+		require.FailNow(t, "timed out waiting for the recovery delivery's refreshed check run")
 	}
 	select {
 	case body := <-result.comments:
-		t.Fatalf("expected no duplicate plan comment for an already-planned head, got: %s", body)
+		require.FailNow(t, fmt.Sprintf("expected no duplicate plan comment for an already-planned head, got: %s", body))
+	case <-time.After(3 * time.Second):
+	}
+}
+
+// TestE2EDurableDispatchRecoveryDeliveryForMovedHeadPlansNothing covers a
+// delivery whose head the PR has already moved past when it is processed, such
+// as a recovery delivery enqueued just before a push. Nothing is planned for the
+// old head, and processing reports the moved head so the driver ends the row
+// superseded rather than completed: a completed row would count as coverage
+// for a head that was never evaluated as the PR's head.
+func TestE2EDurableDispatchRecoveryDeliveryForMovedHeadPlansNothing(t *testing.T) {
+	dbName := "webhook_synth_dispatch_moved"
+	h, result, row := setupSynthesizedDispatchTest(t, dbName, "three-old-head-sha")
+	result.HeadSHAs = []string{"three-new-head-sha"}
+
+	retry, err := h.processDurableWebhookEvent(t.Context(), row)
+	require.ErrorIs(t, err, errAutoPlanHeadMoved)
+	assert.False(t, retry, "a moved head is an outcome, not a failure to retry")
+
+	select {
+	case body := <-result.comments:
+		require.FailNow(t, fmt.Sprintf("expected no plan comment for a head the PR moved past, got: %s", body))
+	case cr := <-result.checkRuns:
+		require.FailNow(t, fmt.Sprintf("expected no check run for a head the PR moved past, got: %s", cr.Name))
 	case <-time.After(3 * time.Second):
 	}
 }

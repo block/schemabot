@@ -5,8 +5,10 @@ import (
 	"regexp"
 	"strings"
 
+	pgstatement "github.com/block/pg-sprite/pkg/statement"
 	pgproto "github.com/pganalyze/pg_query_go/v6"
 	pgquery "github.com/wasilibs/go-pgquery"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 // postgresStatementParser implements StatementParser over libpg_query — the
@@ -28,13 +30,13 @@ func (postgresStatementParser) Split(content string) ([]string, error) {
 	}
 	result, err := pgquery.Parse(content)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse SQL statements %q: %w", statementPreview(content), err)
+		return nil, fmt.Errorf("failed to parse SQL statements %q: %w", StatementPreview(content), err)
 	}
 	var stmts []string
 	for _, raw := range result.GetStmts() {
 		span, err := statementSpan(content, raw)
 		if err != nil {
-			return nil, fmt.Errorf("failed to split SQL statements %q: %w", statementPreview(content), err)
+			return nil, fmt.Errorf("failed to split SQL statements %q: %w", StatementPreview(content), err)
 		}
 		stmt := strings.TrimSpace(span)
 		if stmt != "" {
@@ -71,20 +73,49 @@ func statementSpan(content string, raw *pgproto.RawStmt) (string, error) {
 func (postgresStatementParser) Classify(stmt string) (StatementType, string, error) {
 	result, err := pgquery.Parse(stmt)
 	if err != nil {
-		return StatementUnknown, "", fmt.Errorf("classify statement %q: %w", statementPreview(stmt), err)
+		return StatementUnknown, "", fmt.Errorf("classify statement %q: %w", StatementPreview(stmt), err)
 	}
 	stmts := result.GetStmts()
 	if len(stmts) == 0 {
-		return StatementUnknown, "", fmt.Errorf("no classification result for statement %q", statementPreview(stmt))
+		return StatementUnknown, "", fmt.Errorf("no classification result for statement %q", StatementPreview(stmt))
 	}
 	if len(stmts) > 1 {
 		return StatementUnknown, "", fmt.Errorf(
 			"expected a single statement but %q parsed as %d statements; split with the parser's Split before classifying",
-			statementPreview(stmt), len(stmts),
+			StatementPreview(stmt), len(stmts),
 		)
 	}
 	stmtType, table := classifyPostgresNode(stmts[0].GetStmt())
 	return stmtType, table, nil
+}
+
+func (postgresStatementParser) DropTargets(stmt string) (DropTargets, error) {
+	result, err := pgquery.Parse(stmt)
+	if err != nil {
+		return DropTargets{}, fmt.Errorf("parse drop targets from statement %q: %w", StatementPreview(stmt), err)
+	}
+	stmts := result.GetStmts()
+	if len(stmts) != 1 {
+		return DropTargets{}, fmt.Errorf("expected one statement for drop targets, got %d", len(stmts))
+	}
+
+	var targets DropTargets
+	switch node := stmts[0].GetStmt().GetNode().(type) {
+	case *pgproto.Node_DropStmt:
+		switch node.DropStmt.GetRemoveType() {
+		case pgproto.ObjectType_OBJECT_TABLE:
+			targets.Tables = len(node.DropStmt.GetObjects())
+		case pgproto.ObjectType_OBJECT_INDEX:
+			targets.Indexes = len(node.DropStmt.GetObjects())
+		}
+	case *pgproto.Node_AlterTableStmt:
+		for _, cmd := range node.AlterTableStmt.GetCmds() {
+			if cmd.GetAlterTableCmd().GetSubtype() == pgproto.AlterTableType_AT_DropColumn {
+				targets.Columns++
+			}
+		}
+	}
+	return targets, nil
 }
 
 // createSetRelation returns the identity of the relation targeted by a CREATE
@@ -97,7 +128,7 @@ func (postgresStatementParser) Classify(stmt string) (StatementType, string, err
 func (postgresStatementParser) createSetRelation(stmt string) (relationIdentity, error) {
 	result, err := pgquery.Parse(stmt)
 	if err != nil {
-		return relationIdentity{}, fmt.Errorf("parse create-set statement %q: %w", statementPreview(stmt), err)
+		return relationIdentity{}, fmt.Errorf("parse create-set statement %q: %w", StatementPreview(stmt), err)
 	}
 	stmts := result.GetStmts()
 	if len(stmts) != 1 {
@@ -121,7 +152,7 @@ func (postgresStatementParser) createSetRelation(stmt string) (relationIdentity,
 func (postgresStatementParser) CreateTableColumns(stmt string) ([]string, error) {
 	result, err := pgquery.Parse(stmt)
 	if err != nil {
-		return nil, fmt.Errorf("parse CREATE TABLE %q: %w", statementPreview(stmt), err)
+		return nil, fmt.Errorf("parse CREATE TABLE %q: %w", StatementPreview(stmt), err)
 	}
 	stmts := result.GetStmts()
 	if len(stmts) != 1 {
@@ -150,7 +181,7 @@ func (postgresStatementParser) CreateTableColumns(stmt string) ([]string, error)
 func postgresCreateTableColumn(createTableDDL, columnName string) (*pgproto.ParseResult, *pgproto.Node_CreateStmt, *pgproto.Node, error) {
 	result, err := pgquery.Parse(createTableDDL)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("parse CREATE TABLE %q: %w", statementPreview(createTableDDL), err)
+		return nil, nil, nil, fmt.Errorf("parse CREATE TABLE %q: %w", StatementPreview(createTableDDL), err)
 	}
 	stmts := result.GetStmts()
 	if len(stmts) != 1 {
@@ -205,16 +236,22 @@ func (postgresStatementParser) SynthesizeAddColumn(createTableDDL, columnName st
 // the ALTER TABLE touches no existing row and builds nothing proportional to
 // the table, because it runs under ACCESS EXCLUSIVE and a lock timeout bounds
 // only the wait to acquire that lock, never the work done while holding it.
-// The decision reads the column's parsed constraint list:
+// The decision reads the column's parsed type name and constraint list:
 //
-//   - Generated and identity columns rewrite the whole table while
-//     PostgreSQL computes values for existing rows.
+//   - Generated, identity, and serial columns rewrite the whole table while
+//     PostgreSQL computes values for existing rows. A serial type carries no
+//     constraint in the parse tree — PostgreSQL expands it into NOT NULL and
+//     a sequence-backed DEFAULT only during analysis — so it is recognized
+//     by its type name.
 //   - NOT NULL without a DEFAULT needs a backfill — the server would reject
 //     the ADD COLUMN outright on a populated table.
 //   - A DEFAULT whose expression is not provably non-volatile (a constant,
-//     a cast of a constant, or a SQL value function such as
-//     CURRENT_TIMESTAMP) fails closed: the parse tree cannot see function
-//     volatility, and a volatile default rewrites the whole table.
+//     a SQL value function such as CURRENT_TIMESTAMP, a pg_catalog-qualified
+//     call such as pg_catalog.now(), or a cast of one of these) fails
+//     closed: the parse tree cannot see function volatility, and a volatile
+//     default rewrites the whole table. An unqualified now() is refused
+//     because a search_path that names pg_catalog after another schema
+//     could resolve it to a volatile user function there.
 //   - UNIQUE builds a unique index over every existing row inside the same
 //     ALTER TABLE, even though the new column is NULL in all of them.
 //   - REFERENCES is metadata-only while the column has no DEFAULT — the
@@ -228,6 +265,9 @@ func PostgresAddColumnManualReason(createTableDDL, columnName string) (string, e
 		return "", err
 	}
 	column := columnNode.GetColumnDef()
+	if postgresSerialType(column.GetTypeName()) {
+		return "definition is serial, which fills every existing row from a sequence and rewrites the whole table under an exclusive lock; add it manually", nil
+	}
 
 	var notNull, hasDefault, constantDefault, foreignKey bool
 	for _, node := range column.GetConstraints() {
@@ -237,7 +277,7 @@ func PostgresAddColumnManualReason(createTableDDL, columnName string) (string, e
 			notNull = true
 		case pgproto.ConstrType_CONSTR_DEFAULT:
 			hasDefault = true
-			constantDefault = postgresNonVolatileExpression(constraint.GetRawExpr())
+			constantDefault = postgresNonVolatileDefault(constraint.GetRawExpr(), column.GetTypeName())
 		case pgproto.ConstrType_CONSTR_GENERATED, pgproto.ConstrType_CONSTR_IDENTITY:
 			return "definition is generated or identity, which rewrites the whole table under an exclusive lock; add it manually", nil
 		case pgproto.ConstrType_CONSTR_UNIQUE:
@@ -251,7 +291,7 @@ func PostgresAddColumnManualReason(createTableDDL, columnName string) (string, e
 		}
 	}
 	if hasDefault && !constantDefault {
-		return "definition has a DEFAULT expression whose volatility cannot be proven from the statement alone, and a volatile default rewrites the whole table under an exclusive lock; add it manually or ship the column with a constant DEFAULT", nil
+		return "definition has a DEFAULT expression whose volatility cannot be proven from the statement alone, and a volatile default rewrites the whole table under an exclusive lock; add it manually or ship the column with a constant DEFAULT or a schema-qualified one such as pg_catalog.now()", nil
 	}
 	if foreignKey && hasDefault {
 		return "definition is a FOREIGN KEY with a DEFAULT, which validates every existing row against the referenced table under an exclusive lock; add it manually or ship the column nullable with no DEFAULT (the reference alone is metadata-only)", nil
@@ -262,24 +302,150 @@ func PostgresAddColumnManualReason(createTableDDL, columnName string) (string, e
 	return "", nil
 }
 
-// postgresNonVolatileExpression reports whether a DEFAULT expression is
-// provably non-volatile from its parse tree: a constant, a cast whose
-// argument is itself provably non-volatile, or a SQL value function
-// (CURRENT_TIMESTAMP and friends, which PostgreSQL defines as STABLE).
-// Function calls report false — the parse tree carries no volatility
-// information, so even a stable function like now() cannot be proven safe
-// without catalog access.
-func postgresNonVolatileExpression(expr *pgproto.Node) bool {
-	switch x := expr.GetNode().(type) {
-	case *pgproto.Node_AConst:
-		return true
-	case *pgproto.Node_TypeCast:
-		return postgresNonVolatileExpression(x.TypeCast.GetArg())
-	case *pgproto.Node_SqlvalueFunction:
+// postgresSerialType reports whether a column's type name is one of the
+// serial pseudo-types, which PostgreSQL expands into a sequence-backed
+// DEFAULT nextval(...) during analysis rather than in the parse tree. It
+// matches the server's own rule: a single unqualified name, not a %TYPE
+// reference, spelled exactly as the grammar yields it (unquoted identifiers
+// arrive lowercased, so BIGSERIAL matches while a qualified name does not).
+func postgresSerialType(typeName *pgproto.TypeName) bool {
+	names := typeName.GetNames()
+	if len(names) != 1 || typeName.GetPctType() {
+		return false
+	}
+	switch names[0].GetString_().GetSval() {
+	case "smallserial", "serial2", "serial", "serial4", "bigserial", "serial8":
 		return true
 	default:
 		return false
 	}
+}
+
+// postgresStableTimeFunctions are the built-in functions PostgreSQL marks
+// STABLE that return the transaction or statement start time. A DEFAULT that
+// calls one is evaluated once by ADD COLUMN and stored in the catalog, with
+// no table rewrite. clock_timestamp() is VOLATILE and is deliberately absent.
+var postgresStableTimeFunctions = map[string]bool{
+	"now":                   true,
+	"transaction_timestamp": true,
+	"statement_timestamp":   true,
+}
+
+// postgresNonVolatileDefault reports whether a column's DEFAULT is provably
+// non-volatile from its parse tree, so ADD COLUMN evaluates it once instead
+// of rewriting the table. A constant, or a cast of one, keeps its existing
+// verdict. A time value (a SQL value function such as CURRENT_TIMESTAMP, or a
+// pg_catalog-qualified call to one of postgresStableTimeFunctions) also
+// passes, but only while every conversion it goes through is one PostgreSQL
+// defines as non-volatile: each cast it is wrapped in, and the implicit
+// conversion into the column's type, must target a type in
+// postgresTimeConversionTargets. A conversion to any other type, such as a
+// user type whose cast function may be VOLATILE, cannot be proven safe
+// without catalog access, so it reports false.
+//
+// It reads only names, never the catalog, so it cannot see a domain's
+// constraints: a constrained domain rewrites the table on ADD COLUMN even
+// for a constant DEFAULT, and the constant verdict here does not cover that.
+// A time value on a domain column is refused, since a domain is not one of
+// postgresTimeConversionTargets.
+func postgresNonVolatileDefault(expr *pgproto.Node, columnType *pgproto.TypeName) bool {
+	nonVolatile, constant := postgresNonVolatileExpression(expr)
+	if !nonVolatile {
+		return false
+	}
+	return constant || postgresTimeConversionTarget(columnType)
+}
+
+// postgresNonVolatileExpression reports whether expr is provably
+// non-volatile, and whether it is a constant, possibly cast. A time value
+// passes only through casts to postgresTimeConversionTargets. Every other
+// function call reports false — the parse tree carries no volatility
+// information, so an arbitrary function cannot be proven safe.
+func postgresNonVolatileExpression(expr *pgproto.Node) (nonVolatile, constant bool) {
+	switch x := expr.GetNode().(type) {
+	case *pgproto.Node_AConst:
+		return true, true
+	case *pgproto.Node_TypeCast:
+		nonVolatile, constant = postgresNonVolatileExpression(x.TypeCast.GetArg())
+		if !nonVolatile || constant {
+			return nonVolatile, constant
+		}
+		return postgresTimeConversionTarget(x.TypeCast.GetTypeName()), false
+	case *pgproto.Node_SqlvalueFunction:
+		return true, false
+	case *pgproto.Node_FuncCall:
+		return postgresStableTimeCall(x.FuncCall), false
+	default:
+		return false, false
+	}
+}
+
+// postgresTimeConversionTargets are the built-in types a timestamp converts
+// to through a conversion PostgreSQL marks STABLE or IMMUTABLE, never
+// VOLATILE. The names are the catalog names the parser reports: `timestamp`,
+// `time`, `varchar`, and `char` come back as pg_catalog.timestamp,
+// pg_catalog.time, pg_catalog.varchar, and pg_catalog.bpchar.
+var postgresTimeConversionTargets = map[string]bool{
+	"timestamp":   true,
+	"timestamptz": true,
+	"date":        true,
+	"time":        true,
+	"timetz":      true,
+	"text":        true,
+	"varchar":     true,
+	"bpchar":      true,
+}
+
+// postgresTimeConversionTarget reports whether typeName is one of
+// postgresTimeConversionTargets, unqualified or qualified with pg_catalog,
+// and not an array. Any other schema qualifier is refused. The unqualified
+// spelling is accepted, unlike an unqualified now(), because it is how schema
+// files declare a timestamptz or date column, and refusing it would refuse
+// them all; a user type can take its place only when search_path lists
+// pg_catalog after that type's schema.
+func postgresTimeConversionTarget(typeName *pgproto.TypeName) bool {
+	if typeName == nil || len(typeName.GetArrayBounds()) > 0 || typeName.GetSetof() || typeName.GetPctType() {
+		return false
+	}
+	parts := typeName.GetNames()
+	switch len(parts) {
+	case 1:
+		return postgresTimeConversionTargets[parts[0].GetString_().GetSval()]
+	case 2:
+		return parts[0].GetString_().GetSval() == "pg_catalog" &&
+			postgresTimeConversionTargets[parts[1].GetString_().GetSval()]
+	default:
+		return false
+	}
+}
+
+// postgresStableTimeCall reports whether call is a plain, argument-free call
+// to one of postgresStableTimeFunctions, qualified with pg_catalog. A window (OVER), FILTER, DISTINCT, VARIADIC, `*`, ORDER BY, or
+// WITHIN GROUP decoration is refused: none applies to these functions, and
+// accepting a shape the server would treat differently is how a wrong verdict
+// slips in. An unqualified now() is refused: it is looked up through
+// search_path when the statement runs, and the parse tree cannot see the
+// session's search_path. PostgreSQL searches pg_catalog first unless
+// search_path names it after another schema, which could then resolve now()
+// to a volatile user function of the same name.
+func postgresStableTimeCall(call *pgproto.FuncCall) bool {
+	if !postgresPlainCallWithoutArguments(call) {
+		return false
+	}
+	parts := call.GetFuncname()
+	if len(parts) != 2 || parts[0].GetString_().GetSval() != "pg_catalog" {
+		return false
+	}
+	return postgresStableTimeFunctions[parts[1].GetString_().GetSval()]
+}
+
+// postgresPlainCallWithoutArguments reports whether call is written as
+// name() with nothing inside the parentheses and nothing after them.
+func postgresPlainCallWithoutArguments(call *pgproto.FuncCall) bool {
+	hasArguments := len(call.GetArgs()) > 0 || call.GetAggStar() ||
+		call.GetAggDistinct() || call.GetFuncVariadic() || len(call.GetAggOrder()) > 0
+	hasTrailingClause := call.GetOver() != nil || call.GetAggFilter() != nil || call.GetAggWithinGroup()
+	return !hasArguments && !hasTrailingClause
 }
 
 // CreateIndex implements StatementParser using the parsed IndexStmt. Any
@@ -289,7 +455,7 @@ func postgresNonVolatileExpression(expr *pgproto.Node) bool {
 func (postgresStatementParser) CreateIndex(stmt string) (string, string, bool, error) {
 	result, err := pgquery.Parse(stmt)
 	if err != nil {
-		return "", "", false, fmt.Errorf("parse CREATE INDEX %q: %w", statementPreview(stmt), err)
+		return "", "", false, fmt.Errorf("parse CREATE INDEX %q: %w", StatementPreview(stmt), err)
 	}
 	stmts := result.GetStmts()
 	if len(stmts) != 1 {
@@ -308,17 +474,18 @@ func (postgresStatementParser) CreateIndex(stmt string) (string, string, bool, e
 // index; FOREIGN KEY and CHECK adds validate every row unless declared NOT
 // VALID; SET NOT NULL scans the table; a column type change can rewrite it;
 // and a column add is metadata-only only while its DEFAULT (if any) is a
-// constant. Plain drops, renames, and default changes report false.
+// constant (see addColumnScalesWithTableSize). Plain drops, renames, and
+// default changes report false.
 func (postgresStatementParser) CostScalesWithTableSize(stmt string) (bool, error) {
 	result, err := pgquery.Parse(stmt)
 	if err != nil {
-		return false, fmt.Errorf("parse statement %q: %w", statementPreview(stmt), err)
+		return false, fmt.Errorf("parse statement %q: %w", StatementPreview(stmt), err)
 	}
 	stmts := result.GetStmts()
 	if len(stmts) != 1 {
 		return false, fmt.Errorf(
 			"expected a single statement but %q parsed as %d statements; split with the parser's Split first",
-			statementPreview(stmt), len(stmts),
+			StatementPreview(stmt), len(stmts),
 		)
 	}
 	switch node := stmts[0].GetStmt().GetNode().(type) {
@@ -371,13 +538,22 @@ func alterCmdScalesWithTableSize(cmd *pgproto.AlterTableCmd) bool {
 
 // addColumnScalesWithTableSize reports whether adding this column forces a
 // table rewrite or scan: an inline PRIMARY KEY or UNIQUE builds an index, a
-// generated or identity column is computed for every existing row, a
-// non-constant DEFAULT is evaluated per row, an inline CHECK is validated
-// against every existing row even though the new column is NULL in all of
-// them, and a REFERENCES column with a DEFAULT validates every existing row
-// against the referenced table. A plain column with no DEFAULT (or a constant
-// one), including a nullable REFERENCES column without one, is metadata-only.
+// generated, identity, or serial column is computed for every existing row, a
+// DEFAULT that is not a constant counts as scaling, an inline CHECK
+// is validated against every existing row even though the new column is NULL
+// in all of them, and a REFERENCES column with a DEFAULT validates every
+// existing row against the referenced table. A plain column with no DEFAULT,
+// or with a constant one (possibly cast), including a nullable REFERENCES
+// column without one, is metadata-only.
+//
+// The DEFAULT rule follows the schema change engine, which holds any
+// expression default, CURRENT_TIMESTAMP and now() included, to the table size
+// ceiling. The plan shows the table's size whenever the engine can refuse on
+// it, even though PostgreSQL itself evaluates a STABLE default only once.
 func addColumnScalesWithTableSize(col *pgproto.ColumnDef) bool {
+	if postgresSerialType(col.GetTypeName()) {
+		return true
+	}
 	var foreignKey, hasDefault bool
 	for _, c := range col.GetConstraints() {
 		constraint := c.GetConstraint()
@@ -388,7 +564,7 @@ func addColumnScalesWithTableSize(col *pgproto.ColumnDef) bool {
 			return true
 		case pgproto.ConstrType_CONSTR_DEFAULT:
 			hasDefault = true
-			if !isConstantExpr(constraint.GetRawExpr()) {
+			if _, constant := postgresNonVolatileExpression(constraint.GetRawExpr()); !constant {
 				return true
 			}
 		case pgproto.ConstrType_CONSTR_FOREIGN:
@@ -401,27 +577,12 @@ func addColumnScalesWithTableSize(col *pgproto.ColumnDef) bool {
 	return foreignKey && hasDefault
 }
 
-// isConstantExpr reports whether a default-value expression is a bare
-// constant, possibly wrapped in type casts (DEFAULT 'x'::jsonb). Anything
-// else — a function call, an operator expression — may be volatile, and a
-// volatile default forces a full-table rewrite on ADD COLUMN.
-func isConstantExpr(node *pgproto.Node) bool {
-	switch expr := node.GetNode().(type) {
-	case *pgproto.Node_AConst:
-		return true
-	case *pgproto.Node_TypeCast:
-		return isConstantExpr(expr.TypeCast.GetArg())
-	default:
-		return false
-	}
-}
-
 // classifyPostgresNode maps one parsed statement node onto the pkg/ddl-owned
 // statement vocabulary and extracts the bare name of the first relation the
 // statement targets. Postgres expresses a table rename as
 // ALTER TABLE ... RENAME TO (a RenameStmt), so the rename forms classify by
-// what they rename: the whole table is a rename, a column or constraint is an
-// ordinary table alteration.
+// what they rename: the whole table is a rename, a column, constraint, or
+// index is an ordinary table alteration.
 func classifyPostgresNode(node *pgproto.Node) (StatementType, string) {
 	switch x := node.GetNode().(type) {
 	case *pgproto.Node_CreateStmt:
@@ -448,6 +609,11 @@ func classifyPostgresNode(node *pgproto.Node) (StatementType, string) {
 			return StatementRenameTable, x.RenameStmt.GetRelation().GetRelname()
 		case pgproto.ObjectType_OBJECT_COLUMN, pgproto.ObjectType_OBJECT_TABCONSTRAINT:
 			return StatementAlterTable, x.RenameStmt.GetRelation().GetRelname()
+		case pgproto.ObjectType_OBJECT_INDEX:
+			// Renaming an index alters its table's index set. Like DROP
+			// INDEX, ALTER INDEX ... RENAME TO names only the index, so no
+			// table name is available.
+			return StatementAlterTable, ""
 		default:
 			return StatementUnknown, ""
 		}
@@ -461,6 +627,10 @@ func classifyPostgresNode(node *pgproto.Node) (StatementType, string) {
 		return StatementCreateIndex, x.IndexStmt.GetRelation().GetRelname()
 	case *pgproto.Node_ViewStmt:
 		return StatementCreateView, x.ViewStmt.GetView().GetRelname()
+	case *pgproto.Node_AlterEnumStmt:
+		// ALTER TYPE ... ADD VALUE and RENAME VALUE name the type as a
+		// qualified-name component list; the last component is its own name.
+		return StatementAlterType, lastNameComponent(x.AlterEnumStmt.GetTypeName())
 	case *pgproto.Node_InsertStmt:
 		return StatementInsert, x.InsertStmt.GetRelation().GetRelname()
 	case *pgproto.Node_UpdateStmt:
@@ -486,21 +656,179 @@ func firstDropObjectName(drop *pgproto.DropStmt) string {
 	return ""
 }
 
+// lastNameComponent returns the bare object name from a qualified-name
+// component list such as a type name.
+func lastNameComponent(items []*pgproto.Node) string {
+	if len(items) == 0 {
+		return ""
+	}
+	return items[len(items)-1].GetString_().GetSval()
+}
+
 // Canonicalize implements StatementParser. It round-trips the statement
 // through the Postgres parser's deparser, which normalizes formatting the way
 // the server itself would render the statement. It returns the input
 // unchanged when parsing or deparsing fails or when the input contains more
 // than one statement, so canonicalization never truncates its input.
 func (postgresStatementParser) Canonicalize(ddl string) string {
+	return canonicalizePostgres(ddl, func(*pgproto.Node) {})
+}
+
+// CanonicalizeUnqualified implements StatementParser. Before the deparse it
+// reads the schema the statement's own relation is qualified with and clears
+// that schema from every relation reference in the parse tree that carries it
+// — the relation itself, an index's table, a foreign key's target, an
+// inherited parent — and reduces the qualified names of DROP TABLE and DROP
+// INDEX in that schema to the bare object name, so a statement rendered
+// against one physical schema canonicalizes exactly like the same statement
+// rendered against another. A reference into a different schema is not a
+// rendering of the statement's own schema and keeps its qualifier, so two
+// statements that point at genuinely different schemas stay distinct. A
+// statement whose own relation is unqualified, or whose shape names no
+// relation, is left as Canonicalize renders it. Type names and sequence names
+// embedded in expressions are not relation references and keep whatever
+// qualification they carry.
+func (postgresStatementParser) CanonicalizeUnqualified(ddl string) string {
+	return canonicalizePostgres(ddl, func(stmt *pgproto.Node) {
+		own := ownSchema(stmt)
+		if own == "" {
+			return
+		}
+		unqualifyRelations(stmt.ProtoReflect(), own)
+		unqualifyDropObjects(stmt.GetDropStmt(), own)
+		unqualifyEnumType(stmt.GetAlterEnumStmt(), own)
+	})
+}
+
+// canonicalizePostgres parses exactly one statement, lets rewrite edit its
+// parse tree, and deparses the result. It returns the input unchanged when
+// parsing or deparsing fails or when the input holds more than one statement,
+// so canonicalization never truncates its input.
+func canonicalizePostgres(ddl string, rewrite func(stmt *pgproto.Node)) string {
 	result, err := pgquery.Parse(ddl)
 	if err != nil || len(result.GetStmts()) != 1 {
 		return ddl
 	}
+	stmt := result.GetStmts()[0].GetStmt()
+	rewrite(stmt)
 	canonical, err := pgquery.Deparse(result)
 	if err != nil {
 		return ddl
 	}
-	return restoreDropColumnKeyword(result.GetStmts()[0].GetStmt(), canonical)
+	return restoreDropColumnKeyword(stmt, canonical)
+}
+
+// ownSchema returns the schema qualifier on the relation a statement changes,
+// read from the statement's own field rather than from a tree walk, whose
+// visiting order the reflection API does not define. It is empty when that
+// relation is unqualified or when the statement's shape is not one drift
+// admits, and callers then leave the statement as written.
+func ownSchema(stmt *pgproto.Node) string {
+	switch n := stmt.GetNode().(type) {
+	case *pgproto.Node_CreateStmt:
+		return n.CreateStmt.GetRelation().GetSchemaname()
+	case *pgproto.Node_AlterTableStmt:
+		return n.AlterTableStmt.GetRelation().GetSchemaname()
+	case *pgproto.Node_IndexStmt:
+		return n.IndexStmt.GetRelation().GetSchemaname()
+	case *pgproto.Node_RenameStmt:
+		return n.RenameStmt.GetRelation().GetSchemaname()
+	case *pgproto.Node_ViewStmt:
+		return n.ViewStmt.GetView().GetSchemaname()
+	case *pgproto.Node_TruncateStmt:
+		if rels := n.TruncateStmt.GetRelations(); len(rels) > 0 {
+			return rels[0].GetRangeVar().GetSchemaname()
+		}
+	case *pgproto.Node_DropStmt:
+		if objects := n.DropStmt.GetObjects(); len(objects) > 0 {
+			return qualifiedNameSchema(objects[0].GetList().GetItems())
+		}
+	case *pgproto.Node_AlterEnumStmt:
+		return qualifiedNameSchema(n.AlterEnumStmt.GetTypeName())
+	}
+	return ""
+}
+
+// qualifiedNameSchema returns the schema component of a qualified-name
+// component list (`[catalog,] schema, name`), or "" when the name is bare.
+func qualifiedNameSchema(items []*pgproto.Node) string {
+	if len(items) < 2 {
+		return ""
+	}
+	return items[len(items)-2].GetString_().GetSval()
+}
+
+// rangeVarDescriptor identifies relation-reference nodes in a parse tree by
+// message type, so a walk finds them wherever the grammar nests one.
+var rangeVarDescriptor = (&pgproto.RangeVar{}).ProtoReflect().Descriptor()
+
+// unqualifyRelations clears the qualification on every relation reference
+// reachable from m whose schema is own, walking nested messages and repeated
+// fields. The catalog goes with the schema, so a three-part name reduces to
+// the bare relation rather than to a different two-part one. References into
+// other schemas are left as written.
+func unqualifyRelations(m protoreflect.Message, own string) {
+	if m.Descriptor().FullName() == rangeVarDescriptor.FullName() {
+		fields := rangeVarDescriptor.Fields()
+		schemaname := fields.ByName("schemaname")
+		if m.Get(schemaname).String() == own {
+			m.Clear(schemaname)
+			m.Clear(fields.ByName("catalogname"))
+		}
+		return
+	}
+	m.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+		switch {
+		case fd.IsList():
+			if fd.Kind() == protoreflect.MessageKind {
+				list := v.List()
+				for i := 0; i < list.Len(); i++ {
+					unqualifyRelations(list.Get(i).Message(), own)
+				}
+			}
+		case fd.IsMap():
+			// A map's values are not relation references; without this arm
+			// a map field would be read as a message and panic mid-compare.
+		case fd.Kind() == protoreflect.MessageKind:
+			unqualifyRelations(v.Message(), own)
+		}
+		return true
+	})
+}
+
+// unqualifyDropObjects reduces each dropped table or index in schema own to
+// its bare name. Drop targets are qualified-name component lists rather than
+// relation references, so the relation walk does not reach them. Drops of
+// other object kinds are outside the DDL vocabulary drift admits and are left
+// as written, as are objects in other schemas.
+func unqualifyDropObjects(drop *pgproto.DropStmt, own string) {
+	if drop == nil {
+		return
+	}
+	switch drop.GetRemoveType() {
+	case pgproto.ObjectType_OBJECT_TABLE, pgproto.ObjectType_OBJECT_INDEX:
+	default:
+		return
+	}
+	for _, object := range drop.GetObjects() {
+		list := object.GetList()
+		if items := list.GetItems(); qualifiedNameSchema(items) == own {
+			list.Items = items[len(items)-1:]
+		}
+	}
+}
+
+// unqualifyEnumType reduces the type an ALTER TYPE changes to its bare name
+// when it lives in schema own. The type name is a qualified-name component
+// list rather than a relation reference, so the relation walk does not reach
+// it.
+func unqualifyEnumType(alter *pgproto.AlterEnumStmt, own string) {
+	if alter == nil {
+		return
+	}
+	if items := alter.GetTypeName(); qualifiedNameSchema(items) == own {
+		alter.TypeName = items[len(items)-1:]
+	}
 }
 
 // restoreDropColumnKeyword reinstates the optional COLUMN keyword the
@@ -527,4 +855,24 @@ func restoreDropColumnKeyword(stmt *pgproto.Node, canonical string) string {
 		canonical = pattern.ReplaceAllString(canonical, "DROP COLUMN $1$2")
 	}
 	return canonical
+}
+
+// DeclaresRowSecurity reports whether sql sets a table's row security or
+// declares, alters, drops, or comments on a policy in any of its statements.
+func (postgresStatementParser) DeclaresRowSecurity(sql string) (bool, error) {
+	if _, err := pgstatement.ParseRowSecurityChange(sql); err == nil {
+		return true, nil
+	}
+	return pgstatement.HasRowSecurityDeclaration(sql)
+}
+
+// CanonicalRowSecurity delegates PostgreSQL operation grammar to pg-sprite.
+// Ordinary statement classification stays separate from atomic RLS operations.
+// Keep the physical target in the key; SQL alone cannot prove namespace mapping.
+func (postgresStatementParser) CanonicalRowSecurity(sql string) (string, error) {
+	change, err := pgstatement.ParseRowSecurityChange(sql)
+	if err != nil {
+		return "", err
+	}
+	return change.CanonicalSQL(), nil
 }

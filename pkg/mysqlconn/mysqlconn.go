@@ -1,8 +1,12 @@
 package mysqlconn
 
 import (
+	"crypto/tls"
 	"database/sql"
 	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/block/mysql"
@@ -11,6 +15,19 @@ import (
 )
 
 var openSQL = sql.Open
+
+// nonVerifyingRDSKey identifies one RDS endpoint dialed under one
+// non-verifying TLS mode. The warning is deduplicated on this pair rather than
+// on the DSN so that credential rotation, a different database name, or a
+// different option set against the same endpoint does not re-warn, and so the
+// set holds no credentials and is bounded by the number of endpoints rather
+// than by the number of distinct DSNs a process resolves.
+type nonVerifyingRDSKey struct {
+	addr string
+	mode string
+}
+
+var warnedNonVerifyingRDS sync.Map
 
 // Default transport timeouts for SchemaBot-managed MySQL connections, applied
 // whenever the parsed value is unset — a DSN or option must set a positive
@@ -53,6 +70,33 @@ func WithConnectTimeout(d time.Duration) Option {
 	}
 }
 
+// WithUTCSession pins both halves of a connection's time handling to UTC: the
+// Go MySQL driver reads and writes DATETIME values as UTC (loc), and every
+// session runs with time_zone='+00:00', so NOW() and DEFAULT CURRENT_TIMESTAMP
+// produce the same reading as a UTC time.Time written by Go. SchemaBot's
+// storage compares Go-written timestamps against the session's NOW() in lease,
+// lock, and retry predicates, so the two must agree whatever the server's
+// system time zone is. Any time_zone the DSN carries is replaced; system
+// variable names are case-insensitive on the server, so every spelling goes.
+//
+// Use it for SchemaBot's own storage only. Target-database connections keep
+// the server's zone: their timestamps are application data this package hands
+// back unaltered.
+func WithUTCSession() Option {
+	return func(cfg *mysql.Config) {
+		cfg.Loc = time.UTC
+		for key := range cfg.Params {
+			if strings.EqualFold(key, "time_zone") {
+				delete(cfg.Params, key)
+			}
+		}
+		if cfg.Params == nil {
+			cfg.Params = map[string]string{}
+		}
+		cfg.Params["time_zone"] = "'+00:00'"
+	}
+}
+
 // driverName is block/mysql, Block's fork of go-sql-driver/mysql. It registers
 // itself as "block-mysql" rather than "mysql" so that a binary whose dependency
 // graph still reaches upstream can link both without two sql.Register calls
@@ -69,8 +113,8 @@ func WithConnectTimeout(d time.Duration) Option {
 const driverName = "block-mysql"
 
 // Open returns a MySQL connection using the same target-DSN normalization as
-// Spirit. Options customize the DSN (for example WithConnectTimeout) before the
-// pool is opened.
+// Spirit; ConnectionDSN lists the settings that normalization applies. Options
+// customize the DSN (for example WithConnectTimeout) before the pool is opened.
 func Open(dsn string, opts ...Option) (*sql.DB, error) {
 	connectionDSN, err := ConnectionDSN(dsn, opts...)
 	if err != nil {
@@ -125,10 +169,10 @@ func OpenReloadable(dsn string, reload func() (string, error), opts ...Option) (
 }
 
 // ConnectionDSN returns a MySQL DSN with required connection settings applied
-// (RDS TLS, client-side parameter interpolation, default transport timeouts),
-// plus any caller-supplied options (for example WithConnectTimeout). Settings
-// and options are applied on every return path so they take effect regardless
-// of whether the DSN also needs RDS TLS enhancement.
+// (RDS TLS, client-side parameter interpolation, and default transport
+// timeouts), plus any caller-supplied options (for example WithConnectTimeout).
+// Settings and options are applied on every return path so they take effect
+// regardless of whether the DSN also needs RDS TLS enhancement.
 func ConnectionDSN(dsn string, opts ...Option) (string, error) {
 	cfg, err := mysql.ParseDSN(dsn)
 	if err != nil {
@@ -138,11 +182,11 @@ func ConnectionDSN(dsn string, opts ...Option) (string, error) {
 	// the required settings and options directly to the parsed config and
 	// reassemble.
 	if cfg.TLSConfig != "" {
-		return requiredSettingsDSN(cfg, opts...), nil
+		return requiredSettingsDSN(cfg, opts...)
 	}
 	tlsMode, ok := tlsModeForHost(cfg.Addr)
 	if !ok {
-		return requiredSettingsDSN(cfg, opts...), nil
+		return requiredSettingsDSN(cfg, opts...)
 	}
 	dbConfig := dbconn.NewDBConfig()
 	dbConfig.TLSMode = tlsMode
@@ -156,7 +200,48 @@ func ConnectionDSN(dsn string, opts ...Option) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("parse enhanced DSN: %w", err)
 	}
-	return requiredSettingsDSN(enhanced, opts...), nil
+	return requiredSettingsDSN(enhanced, opts...)
+}
+
+// warnNonVerifyingRDSTLS logs once per RDS endpoint and TLS mode when the DSN
+// about to be dialed does not authenticate the server certificate. The
+// judgement is made on the TLS config the Go MySQL driver resolves from that
+// DSN, not on the spelling of its tls= value: the driver's inline modes, a
+// name registered with mysql.RegisterTLSConfig, and the trust store it injects
+// for an RDS host with no tls= at all are all judged by what they verify. A
+// config that skips the default verification but installs its own peer
+// verifier authenticates the server and does not warn. The mode is honored:
+// an operator who spelled out tls=false against an RDS host asked for it, and
+// refusing would turn a compatibility setting into an outage, so the warning
+// is the whole intervention.
+func warnNonVerifyingRDSTLS(dsn string) error {
+	resolved, err := mysql.ParseDSN(dsn)
+	if err != nil {
+		return fmt.Errorf("resolve TLS config of the DSN to dial: %w", err)
+	}
+	if !dbconn.IsRDSHost(resolved.Addr) || verifiesServerCertificate(resolved.TLS) {
+		return nil
+	}
+	key := nonVerifyingRDSKey{addr: resolved.Addr, mode: resolved.TLSConfig}
+	if _, loaded := warnedNonVerifyingRDS.LoadOrStore(key, struct{}{}); loaded {
+		return nil
+	}
+	slog.Warn("MySQL RDS connection uses a non-verifying TLS mode; the configured mode is honored for compatibility",
+		"host", resolved.Addr,
+		"tls_mode", resolved.TLSConfig,
+	)
+	return nil
+}
+
+// verifiesServerCertificate reports whether a resolved TLS config
+// authenticates the server: either through the default chain and hostname
+// verification, or through a custom peer verifier installed in its place. A
+// nil config is a plaintext connection.
+func verifiesServerCertificate(tc *tls.Config) bool {
+	if tc == nil {
+		return false
+	}
+	return !tc.InsecureSkipVerify || tc.VerifyPeerCertificate != nil
 }
 
 // requiredSettingsDSN applies any caller-supplied options, then default
@@ -167,7 +252,7 @@ func ConnectionDSN(dsn string, opts ...Option) (string, error) {
 // timeout wins while zero ("no timeout") and negative values — which the
 // driver would silently treat as unbounded — are replaced: a managed
 // connection is never unbounded.
-func requiredSettingsDSN(cfg *mysql.Config, opts ...Option) string {
+func requiredSettingsDSN(cfg *mysql.Config, opts ...Option) (string, error) {
 	for _, opt := range opts {
 		opt(cfg)
 	}
@@ -186,7 +271,11 @@ func requiredSettingsDSN(cfg *mysql.Config, opts ...Option) string {
 	// values and refuses to interpolate under charsets where escaping is
 	// unsafe.
 	cfg.InterpolateParams = true
-	return cfg.FormatDSN()
+	dsn := cfg.FormatDSN()
+	if err := warnNonVerifyingRDSTLS(dsn); err != nil {
+		return "", err
+	}
+	return dsn, nil
 }
 
 func tlsModeForHost(addr string) (string, bool) {

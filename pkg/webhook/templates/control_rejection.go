@@ -10,8 +10,8 @@ import (
 // ControlRejectionData is one operator control command that SchemaBot accepted
 // and then could not carry out.
 type ControlRejectionData struct {
-	// Operation is the control operation as the operator issued it (stop,
-	// cutover, revert, …).
+	// Operation is the control operation spelled as the command the operator
+	// typed (stop, cutover, skip-revert, …).
 	Operation string
 	// Message is the engine or driver explanation for the rejection. It is
 	// sanitized before rendering.
@@ -41,10 +41,15 @@ func RenderControlRejections(rejections []ControlRejectionData) string {
 			fmt.Fprintf(&sb, " (requested by `%s`)", sanitizeCommentError(r.RequestedBy))
 		}
 		if msg := sanitizeCommentError(r.Message); msg != "" {
-			fmt.Fprintf(&sb, ": %s", quoteBlockLines(msg))
+			fmt.Fprintf(&sb, ": %s", quoteBlockLines(errorDetailMarkdown(msg)))
 		}
 		sb.WriteString("\n")
 	}
-	sb.WriteString(">\n> The schema change is otherwise unaffected. Re-issue the command or reconcile the target environment.\n")
+	// Neither half of a "re-issue it, the change is otherwise unaffected"
+	// closing survives contact with the commands that reach this notice: a
+	// change that outran a cancel is live on the target, and a command refused
+	// because the apply is already terminal or in its revert phase is refused
+	// again the same way. The operator's reliable move is the target itself.
+	sb.WriteString(">\n> The schema change reached the state shown on its own. Reconcile the target environment if that is not the outcome you wanted.\n")
 	return sb.String()
 }

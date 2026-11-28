@@ -197,13 +197,10 @@ func TestCreateSetStatements(t *testing.T) {
 			want:   []string{"ALTER TABLE `t` ADD COLUMN `v` varchar(20)"},
 		},
 		{
-			// The MySQL parser reports one Split entry per statement, but the
-			// CREATE TABLE entry carries the whole script, so it is refused as
-			// multi-statement input rather than classified on its own.
 			name:       "MySQL multi-statement create set is unsupported",
 			parser:     mysqlParser,
 			script:     "CREATE TABLE `t` (`id` bigint); CREATE INDEX `t_id_idx` ON `t` (`id`)",
-			wantErrMsg: "classify statement 1 of 2 in multi-statement DDL script: expected a single statement",
+			wantErrMsg: "statement 2 is ALTER TABLE",
 		},
 	}
 
@@ -243,6 +240,7 @@ func TestPostgresParserClassify(t *testing.T) {
 		{"alter table", "ALTER TABLE users ADD COLUMN email TEXT", StatementAlterTable, "users"},
 		{"alter table rename column is an alteration", "ALTER TABLE users RENAME COLUMN email TO email_address", StatementAlterTable, "users"},
 		{"alter table rename constraint is an alteration", "ALTER TABLE users RENAME CONSTRAINT users_pk TO users_pkey", StatementAlterTable, "users"},
+		{"alter index rename is an alteration of its table", "ALTER INDEX public.users_email_key_new RENAME TO users_email_key", StatementAlterTable, ""},
 		{"alter table rename to is a table rename", "ALTER TABLE users RENAME TO customers", StatementRenameTable, "users"},
 		{"drop table", "DROP TABLE users", StatementDropTable, "users"},
 		{"drop table schema-qualified returns bare name", "DROP TABLE app.users", StatementDropTable, "users"},
@@ -251,6 +249,9 @@ func TestPostgresParserClassify(t *testing.T) {
 		{"create index names the indexed table", "CREATE INDEX idx_users_email ON users (email)", StatementCreateIndex, "users"},
 		{"drop index has no table name", "DROP INDEX idx_users_email", StatementDropIndex, ""},
 		{"create view", "CREATE VIEW active_users AS SELECT id FROM users", StatementCreateView, "active_users"},
+		{"alter type add value names the type", "ALTER TYPE order_status ADD VALUE 'paid' BEFORE 'shipped'", StatementAlterType, "order_status"},
+		{"alter type schema-qualified returns bare name", "ALTER TYPE app.order_status ADD VALUE 'paid'", StatementAlterType, "order_status"},
+		{"alter type rename value names the type", "ALTER TYPE app.order_status RENAME VALUE 'paid' TO 'settled'", StatementAlterType, "order_status"},
 		{"insert", "INSERT INTO users (id) VALUES (1)", StatementInsert, "users"},
 		{"update", "UPDATE users SET email = 'x'", StatementUpdate, "users"},
 		{"delete", "DELETE FROM users WHERE id = 1", StatementDelete, "users"},
@@ -333,6 +334,132 @@ func TestPostgresParserCanonicalize(t *testing.T) {
 	t.Run("multi-statement input is returned unchanged", func(t *testing.T) {
 		in := "DROP TABLE a; DROP TABLE b"
 		assert.Equal(t, in, p.Canonicalize(in))
+	})
+}
+
+// The unqualified canonical form is what two targets that map one namespace
+// to differently named physical schemas must agree on, so every relation
+// reference the engine qualifies — including the ones nested inside
+// constraints and the name lists of DROP — renders without its schema, while
+// the statement's meaning is otherwise untouched.
+func TestPostgresParserCanonicalizeUnqualified(t *testing.T) {
+	p := postgresStatementParser{}
+
+	t.Run("create table drops the qualifier on its relation and foreign key targets", func(t *testing.T) {
+		regionA := p.CanonicalizeUnqualified(`CREATE TABLE "app-region-a".orders (
+			id bigserial NOT NULL,
+			customer_id bigint REFERENCES "app-region-a".customers (id),
+			CONSTRAINT orders_pkey PRIMARY KEY (id),
+			CONSTRAINT orders_agency_fkey FOREIGN KEY (customer_id) REFERENCES "app-region-a".agency (id)
+		)`)
+		regionB := p.CanonicalizeUnqualified(`CREATE TABLE "app-region-b".orders (
+			id bigserial NOT NULL,
+			customer_id bigint REFERENCES "app-region-b".customers (id),
+			CONSTRAINT orders_pkey PRIMARY KEY (id),
+			CONSTRAINT orders_agency_fkey FOREIGN KEY (customer_id) REFERENCES "app-region-b".agency (id)
+		)`)
+		assert.Equal(t, regionA, regionB)
+		assert.NotContains(t, regionA, "app-region")
+		assert.Contains(t, regionA, "CREATE TABLE orders")
+		assert.Contains(t, regionA, "REFERENCES customers (id)")
+		assert.Contains(t, regionA, "REFERENCES agency (id)")
+	})
+
+	t.Run("create index drops the qualifier on its table", func(t *testing.T) {
+		got := p.CanonicalizeUnqualified(`CREATE UNIQUE INDEX uk_orders_customer ON "app-region-a".orders USING btree (customer_id, placed_at)`)
+		assert.Equal(t, "CREATE UNIQUE INDEX uk_orders_customer ON orders USING btree (customer_id, placed_at)", got)
+	})
+
+	t.Run("alter table drops the qualifier on its relation and on an added foreign key", func(t *testing.T) {
+		got := p.CanonicalizeUnqualified(`ALTER TABLE "app-region-a".orders ADD COLUMN export_prefix text, ADD CONSTRAINT orders_customer_fkey FOREIGN KEY (customer_id) REFERENCES "app-region-a".customers (id)`)
+		assert.Equal(t, "ALTER TABLE orders ADD COLUMN export_prefix text, ADD CONSTRAINT orders_customer_fkey FOREIGN KEY (customer_id) REFERENCES customers (id)", got)
+	})
+
+	t.Run("alter type reduces to the bare type name", func(t *testing.T) {
+		regionA := p.CanonicalizeUnqualified(`ALTER TYPE "app-region-a".order_status ADD VALUE 'paid' BEFORE 'shipped'`)
+		regionB := p.CanonicalizeUnqualified(`ALTER TYPE "app-region-b".order_status ADD VALUE 'paid' BEFORE 'shipped'`)
+		assert.Equal(t, regionA, regionB)
+		assert.Equal(t, "ALTER TYPE order_status ADD VALUE 'paid' BEFORE 'shipped'", regionA)
+	})
+
+	t.Run("drop table and drop index reduce to the bare object name", func(t *testing.T) {
+		assert.Equal(t, "DROP TABLE orders", p.CanonicalizeUnqualified(`DROP TABLE "app-region-a".orders`))
+		assert.Equal(t, "DROP INDEX uk_orders_customer", p.CanonicalizeUnqualified(`DROP INDEX "app-region-a".uk_orders_customer`))
+	})
+
+	t.Run("an index rename drops the qualifier on the renamed index", func(t *testing.T) {
+		assert.Equal(t, "ALTER INDEX uk_orders_customer_new RENAME TO uk_orders_customer",
+			p.CanonicalizeUnqualified(`ALTER INDEX "app-region-a".uk_orders_customer_new RENAME TO uk_orders_customer`))
+	})
+
+	t.Run("drop column keeps the explicit COLUMN keyword", func(t *testing.T) {
+		got := p.CanonicalizeUnqualified(`alter table "app-region-a".orders drop column legacy`)
+		assert.Equal(t, "ALTER TABLE orders DROP COLUMN legacy", got)
+	})
+
+	t.Run("unqualified input canonicalizes exactly like Canonicalize", func(t *testing.T) {
+		in := "create table orders(id bigint primary key, note text not null)"
+		assert.Equal(t, p.Canonicalize(in), p.CanonicalizeUnqualified(in))
+	})
+
+	t.Run("different relations stay different", func(t *testing.T) {
+		assert.NotEqual(t,
+			p.CanonicalizeUnqualified(`ALTER TABLE "app-region-a".orders ADD COLUMN note text`),
+			p.CanonicalizeUnqualified(`ALTER TABLE "app-region-a".payments ADD COLUMN note text`))
+	})
+
+	t.Run("unparseable and multi-statement input are returned unchanged", func(t *testing.T) {
+		assert.Equal(t, "THIS IS NOT SQL", p.CanonicalizeUnqualified("THIS IS NOT SQL"))
+		in := `DROP TABLE "app-region-a".a; DROP TABLE "app-region-a".b`
+		assert.Equal(t, in, p.CanonicalizeUnqualified(in))
+	})
+
+	t.Run("a catalog-qualified name reduces to the bare relation, not a two-part one", func(t *testing.T) {
+		assert.Equal(t, "ALTER TABLE orders ADD COLUMN c text",
+			p.CanonicalizeUnqualified(`ALTER TABLE cat."app-region-a".orders ADD COLUMN c text`))
+		assert.Equal(t, "CREATE INDEX i ON orders USING btree (c)",
+			p.CanonicalizeUnqualified(`CREATE INDEX i ON cat."app-region-a".orders (c)`))
+		assert.Equal(t, "DROP TABLE orders",
+			p.CanonicalizeUnqualified(`DROP TABLE cat."app-region-a".orders`))
+	})
+}
+
+// A relation the statement names in a schema that is not the statement's own
+// is not the physical rendering of this namespace's mapping, so two targets
+// that name different schemas there are genuinely diverged and the
+// unqualified form must keep them apart.
+func TestPostgresParserCanonicalizeUnqualifiedKeepsForeignSchemas(t *testing.T) {
+	p := postgresStatementParser{}
+
+	t.Run("a view body pointing at a different schema stays distinguishable", func(t *testing.T) {
+		regionA := p.CanonicalizeUnqualified(`CREATE VIEW "app-region-a".orders_enriched AS SELECT o.id FROM "app-region-a".orders o JOIN "reference-east".currency c ON c.code = o.currency`)
+		regionB := p.CanonicalizeUnqualified(`CREATE VIEW "app-region-b".orders_enriched AS SELECT o.id FROM "app-region-b".orders o JOIN "reference-west".currency c ON c.code = o.currency`)
+		assert.NotEqual(t, regionA, regionB, "a view reading a different foreign schema is drift, not noise")
+		assert.Contains(t, regionA, `FROM orders o JOIN "reference-east".currency c`)
+	})
+
+	t.Run("a foreign key into a different schema stays distinguishable", func(t *testing.T) {
+		regionA := p.CanonicalizeUnqualified(`ALTER TABLE "app-region-a".orders ADD CONSTRAINT fk FOREIGN KEY (code) REFERENCES "reference-east".currency (code)`)
+		regionB := p.CanonicalizeUnqualified(`ALTER TABLE "app-region-b".orders ADD CONSTRAINT fk FOREIGN KEY (code) REFERENCES "reference-west".currency (code)`)
+		assert.NotEqual(t, regionA, regionB, "a foreign key into a different foreign schema is drift, not noise")
+		assert.Equal(t, `ALTER TABLE orders ADD CONSTRAINT fk FOREIGN KEY (code) REFERENCES "reference-east".currency (code)`, regionA)
+	})
+
+	t.Run("a drop of an object in a different schema keeps its qualifier", func(t *testing.T) {
+		assert.Equal(t, `DROP TABLE orders, "reference-east".currency`,
+			p.CanonicalizeUnqualified(`DROP TABLE "app-region-a".orders, "reference-east".currency`))
+	})
+
+	t.Run("the statement's own schema is still cleared everywhere", func(t *testing.T) {
+		regionA := p.CanonicalizeUnqualified(`ALTER TABLE "app-region-a".orders ADD CONSTRAINT fk FOREIGN KEY (customer_id) REFERENCES "app-region-a".customers (id)`)
+		regionB := p.CanonicalizeUnqualified(`ALTER TABLE "app-region-b".orders ADD CONSTRAINT fk FOREIGN KEY (customer_id) REFERENCES "app-region-b".customers (id)`)
+		assert.Equal(t, regionA, regionB)
+		assert.NotContains(t, regionA, "app-region")
+	})
+
+	t.Run("an unqualified statement leaves every reference as written", func(t *testing.T) {
+		in := `ALTER TABLE orders ADD CONSTRAINT fk FOREIGN KEY (code) REFERENCES "reference-east".currency (code)`
+		assert.Equal(t, in, p.CanonicalizeUnqualified(in))
 	})
 }
 
@@ -519,8 +646,10 @@ func clearParseLocations(m protoreflect.Message) {
 	})
 }
 
-// The manual-remediation classifier reads the column's parsed constraints.
-// Generated, identity, and unrecognized constraint shapes fail closed, quoted
+// The manual-remediation classifier reads the column's parsed type and
+// constraints. Generated, identity, serial, and unrecognized constraint shapes
+// fail closed — serial by its type name, since it carries no constraint in the
+// parse tree — while a plain integer type stays metadata-only. Quoted
 // identifiers cannot mask a missing DEFAULT, and a function-call DEFAULT fails
 // closed because its volatility cannot be proven from the statement alone.
 // UNIQUE builds an index over the whole table so it is never automatic;
@@ -560,6 +689,70 @@ func TestPostgresAddColumnManualReason(t *testing.T) {
 			createDDL:  "CREATE TABLE metrics (a bigint, seq bigint GENERATED ALWAYS AS IDENTITY NOT NULL)",
 			columnName: "seq",
 			wantReason: "generated or identity, which rewrites the whole table under an exclusive lock",
+		},
+		{
+			name:       "identity nullable",
+			createDDL:  "CREATE TABLE metrics (a bigint, seq bigint GENERATED BY DEFAULT AS IDENTITY)",
+			columnName: "seq",
+			wantReason: "generated or identity, which rewrites the whole table under an exclusive lock",
+		},
+		{
+			name:       "serial",
+			createDDL:  "CREATE TABLE metrics (a bigint, seq serial)",
+			columnName: "seq",
+			wantReason: "serial, which fills every existing row from a sequence",
+		},
+		{
+			name:       "bigserial",
+			createDDL:  "CREATE TABLE metrics (a bigint, seq bigserial)",
+			columnName: "seq",
+			wantReason: "serial, which fills every existing row from a sequence",
+		},
+		{
+			name:       "smallserial",
+			createDDL:  "CREATE TABLE metrics (a bigint, seq smallserial)",
+			columnName: "seq",
+			wantReason: "serial, which fills every existing row from a sequence",
+		},
+		{
+			name:       "serial2",
+			createDDL:  "CREATE TABLE metrics (a bigint, seq serial2)",
+			columnName: "seq",
+			wantReason: "serial, which fills every existing row from a sequence",
+		},
+		{
+			name:       "serial4",
+			createDDL:  "CREATE TABLE metrics (a bigint, seq serial4)",
+			columnName: "seq",
+			wantReason: "serial, which fills every existing row from a sequence",
+		},
+		{
+			name:       "serial8",
+			createDDL:  "CREATE TABLE metrics (a bigint, seq serial8)",
+			columnName: "seq",
+			wantReason: "serial, which fills every existing row from a sequence",
+		},
+		{
+			name:       "uppercase bigserial",
+			createDDL:  "CREATE TABLE metrics (a bigint, seq BIGSERIAL)",
+			columnName: "seq",
+			wantReason: "serial, which fills every existing row from a sequence",
+		},
+		{
+			name:       "bigserial not null",
+			createDDL:  "CREATE TABLE metrics (a bigint, seq bigserial NOT NULL)",
+			columnName: "seq",
+			wantReason: "serial, which fills every existing row from a sequence",
+		},
+		{
+			name:       "plain bigint",
+			createDDL:  "CREATE TABLE metrics (a bigint, seq bigint)",
+			columnName: "seq",
+		},
+		{
+			name:       "plain integer with constant default",
+			createDDL:  "CREATE TABLE metrics (a bigint, seq integer DEFAULT 0 NOT NULL)",
+			columnName: "seq",
 		},
 		{
 			name:       "primary key",
@@ -618,6 +811,128 @@ func TestPostgresAddColumnManualReason(t *testing.T) {
 			columnName: "external_id",
 			wantReason: "volatility cannot be proven",
 		},
+		{
+			name:       "typecast volatile function default",
+			createDDL:  "CREATE TABLE applies (id bigint, external_id text DEFAULT gen_random_uuid()::text)",
+			columnName: "external_id",
+			wantReason: "volatility cannot be proven",
+		},
+		{
+			name:       "pg_catalog now default",
+			createDDL:  "CREATE TABLE applies (id bigint, created_at timestamptz DEFAULT pg_catalog.now() NOT NULL)",
+			columnName: "created_at",
+		},
+		{
+			name:       "pg_catalog transaction_timestamp default",
+			createDDL:  "CREATE TABLE applies (id bigint, created_at timestamptz DEFAULT pg_catalog.transaction_timestamp())",
+			columnName: "created_at",
+		},
+		{
+			name:       "pg_catalog statement_timestamp default",
+			createDDL:  "CREATE TABLE applies (id bigint, created_at timestamptz DEFAULT pg_catalog.statement_timestamp())",
+			columnName: "created_at",
+		},
+		{
+			name:       "typecast pg_catalog now default",
+			createDDL:  "CREATE TABLE applies (id bigint, created_at timestamptz DEFAULT pg_catalog.now()::timestamptz)",
+			columnName: "created_at",
+		},
+		{
+			// An unqualified call resolves through search_path when the ALTER
+			// runs, so a user function named now() could shadow the built-in.
+			name:       "unqualified now default",
+			createDDL:  "CREATE TABLE applies (id bigint, created_at timestamptz DEFAULT now() NOT NULL)",
+			columnName: "created_at",
+			wantReason: "volatility cannot be proven",
+		},
+		{
+			name:       "unqualified transaction_timestamp default",
+			createDDL:  "CREATE TABLE applies (id bigint, created_at timestamptz DEFAULT transaction_timestamp())",
+			columnName: "created_at",
+			wantReason: "volatility cannot be proven",
+		},
+		{
+			name:       "unqualified statement_timestamp default",
+			createDDL:  "CREATE TABLE applies (id bigint, created_at timestamptz DEFAULT statement_timestamp())",
+			columnName: "created_at",
+			wantReason: "volatility cannot be proven",
+		},
+		{
+			name:       "typecast unqualified now default",
+			createDDL:  "CREATE TABLE applies (id bigint, created_at timestamptz DEFAULT now()::timestamptz)",
+			columnName: "created_at",
+			wantReason: "volatility cannot be proven",
+		},
+		{
+			name:       "pg_catalog now default called with a star",
+			createDDL:  "CREATE TABLE applies (id bigint, created_at timestamptz DEFAULT pg_catalog.now(*))",
+			columnName: "created_at",
+			wantReason: "volatility cannot be proven",
+		},
+		{
+			name:       "pg_catalog now default with an argument",
+			createDDL:  "CREATE TABLE applies (id bigint, created_at timestamptz DEFAULT pg_catalog.now(1))",
+			columnName: "created_at",
+			wantReason: "volatility cannot be proven",
+		},
+		{
+			name:       "other schema now default",
+			createDDL:  "CREATE TABLE applies (id bigint, created_at timestamptz DEFAULT myschema.now())",
+			columnName: "created_at",
+			wantReason: "volatility cannot be proven",
+		},
+		{
+			name:       "window pg_catalog now default",
+			createDDL:  "CREATE TABLE applies (id bigint, created_at timestamptz DEFAULT pg_catalog.now() OVER ())",
+			columnName: "created_at",
+			wantReason: "volatility cannot be proven",
+		},
+		{
+			name:       "filtered pg_catalog now default",
+			createDDL:  "CREATE TABLE applies (id bigint, created_at timestamptz DEFAULT pg_catalog.now() FILTER (WHERE true))",
+			columnName: "created_at",
+			wantReason: "volatility cannot be proven",
+		},
+		{
+			name:       "pg_catalog clock_timestamp default",
+			createDDL:  "CREATE TABLE applies (id bigint, created_at timestamptz DEFAULT pg_catalog.clock_timestamp())",
+			columnName: "created_at",
+			wantReason: "volatility cannot be proven",
+		},
+		{
+			// A cast to a user type may run a VOLATILE cast function, which
+			// PostgreSQL evaluates for every existing row.
+			name:       "pg_catalog now default cast to a user type",
+			createDDL:  "CREATE TABLE applies (id bigint, created_at app.event_time DEFAULT pg_catalog.now()::app.event_time)",
+			columnName: "created_at",
+			wantReason: "volatility cannot be proven",
+		},
+		{
+			// The conversion into the column's user type is implicit, and as
+			// unproven as an explicit cast.
+			name:       "pg_catalog now default on a user-typed column",
+			createDDL:  "CREATE TABLE applies (id bigint, created_at app.event_time DEFAULT pg_catalog.now())",
+			columnName: "created_at",
+			wantReason: "volatility cannot be proven",
+		},
+		{
+			name:       "current_timestamp default on a user-typed column",
+			createDDL:  "CREATE TABLE applies (id bigint, created_at app.event_time DEFAULT CURRENT_TIMESTAMP)",
+			columnName: "created_at",
+			wantReason: "volatility cannot be proven",
+		},
+		{
+			name:       "random default",
+			createDDL:  "CREATE TABLE applies (id bigint, jitter float8 DEFAULT pg_catalog.random())",
+			columnName: "jitter",
+			wantReason: "volatility cannot be proven",
+		},
+		{
+			name:       "count star default",
+			createDDL:  "CREATE TABLE applies (id bigint, n bigint DEFAULT pg_catalog.count(*))",
+			columnName: "n",
+			wantReason: "volatility cannot be proven",
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -635,6 +950,32 @@ func TestPostgresAddColumnManualReason(t *testing.T) {
 		_, err := PostgresAddColumnManualReason("CREATE TABLE users (id bigint)", "email")
 		require.ErrorContains(t, err, `column "email" not found`)
 	})
+}
+
+// The serial verdict mirrors the server's transformColumnDefinition: a single
+// name that reaches the parser as one of the six serial spellings. A quoted
+// name keeps its case, so "BIGSERIAL" is an ordinary (nonexistent) type to the
+// server and is not refused here; a schema-qualified name is an ordinary type
+// lookup, so public.serial is not refused either.
+func TestPostgresAddColumnManualReasonSerialFollowsServerRule(t *testing.T) {
+	for _, tc := range []struct {
+		name, createDDL string
+		serial          bool
+	}{
+		{"quoted lowercase is serial", `CREATE TABLE metrics (a bigint, seq "bigserial")`, true},
+		{"quoted uppercase is not serial", `CREATE TABLE metrics (a bigint, seq "BIGSERIAL")`, false},
+		{"schema-qualified is not serial", `CREATE TABLE metrics (a bigint, seq public.serial)`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reason, err := PostgresAddColumnManualReason(tc.createDDL, "seq")
+			require.NoError(t, err)
+			if tc.serial {
+				assert.Contains(t, reason, "definition is serial")
+			} else {
+				assert.Empty(t, reason)
+			}
+		})
+	}
 }
 
 func TestPostgresParserCreateIndex(t *testing.T) {
@@ -656,6 +997,36 @@ func TestPostgresParserCreateIndex(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, unique)
 	assert.Empty(t, indexName, "a non-index statement is not an index expectation")
+}
+
+func TestPostgresDropTargets(t *testing.T) {
+	p := postgresStatementParser{}
+	tests := []struct {
+		name string
+		stmt string
+		want DropTargets
+		err  bool
+	}{
+		{"drop tables", "DROP TABLE a, b", DropTargets{Tables: 2}, false},
+		{"drop index", "DROP INDEX idx", DropTargets{Indexes: 1}, false},
+		{"drop indexes", "DROP INDEX a, b", DropTargets{Indexes: 2}, false},
+		{"drop column", "ALTER TABLE t DROP COLUMN IF EXISTS c", DropTargets{Columns: 1}, false},
+		{"drop primary key", "ALTER TABLE t DROP CONSTRAINT t_pkey", DropTargets{}, false},
+		{"create table", "CREATE TABLE t (id bigint)", DropTargets{}, false},
+		{"multiple statements", "DROP TABLE a; DROP TABLE b", DropTargets{}, true},
+		{"garbage", "this is not SQL", DropTargets{}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := p.DropTargets(tt.stmt)
+			if tt.err {
+				assert.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
 }
 
 // The two parser implementations must diverge where the grammars genuinely
@@ -726,12 +1097,28 @@ func TestPostgresCostScalesWithTableSize(t *testing.T) {
 		{"add generated column", `ALTER TABLE mutes ADD COLUMN total int GENERATED ALWAYS AS (a + b) STORED`, true},
 		{"add column references with default", `ALTER TABLE mutes ADD COLUMN parent_id bigint DEFAULT 1 REFERENCES parents (id)`, true},
 		{"add column with inline check", `ALTER TABLE mutes ADD COLUMN c int CHECK (c > 0)`, true},
+		{"add serial column", `ALTER TABLE mutes ADD COLUMN seq serial`, true},
+		{"add bigserial column", `ALTER TABLE mutes ADD COLUMN seq BIGSERIAL`, true},
+		{"add smallserial column", `ALTER TABLE mutes ADD COLUMN seq smallserial`, true},
+		{"add serial8 column", `ALTER TABLE mutes ADD COLUMN seq serial8`, true},
+		{"add identity column", `ALTER TABLE mutes ADD COLUMN seq bigint GENERATED BY DEFAULT AS IDENTITY`, true},
+		{"add plain bigint column", `ALTER TABLE mutes ADD COLUMN seq bigint`, false},
 		{"add column references without default", `ALTER TABLE mutes ADD COLUMN parent_id bigint REFERENCES parents (id)`, false},
 		{"add foreign key not valid", `ALTER TABLE mutes ADD CONSTRAINT fk_user FOREIGN KEY (user_id) REFERENCES users (id) NOT VALID`, false},
 		{"add check constraint not valid", `ALTER TABLE mutes ADD CONSTRAINT chk_positive CHECK (count > 0) NOT VALID`, false},
 		{"add column only", `ALTER TABLE mutes ADD COLUMN reason varchar(255)`, false},
 		{"add column with constant default", `ALTER TABLE mutes ADD COLUMN state text DEFAULT 'active'`, false},
 		{"add column with cast constant default", `ALTER TABLE mutes ADD COLUMN payload jsonb DEFAULT '{}'::jsonb`, false},
+		{"add column with current_timestamp default", `ALTER TABLE mutes ADD COLUMN created_at timestamptz DEFAULT CURRENT_TIMESTAMP`, true},
+		{"add not null column with current_date default", `ALTER TABLE mutes ADD COLUMN day date NOT NULL DEFAULT CURRENT_DATE`, true},
+		{"add column with cast current_timestamp default", `ALTER TABLE mutes ADD COLUMN day date DEFAULT CURRENT_TIMESTAMP::date`, true},
+		{"add column with precision localtimestamp default", `ALTER TABLE mutes ADD COLUMN seen_at timestamp DEFAULT LOCALTIMESTAMP(3)`, true},
+		{"add column with now default", `ALTER TABLE mutes ADD COLUMN created_at timestamptz DEFAULT now()`, true},
+		{"add column with pg_catalog now default", `ALTER TABLE mutes ADD COLUMN created_at timestamptz DEFAULT pg_catalog.now()`, true},
+		{"add column with cast pg_catalog now default", `ALTER TABLE mutes ADD COLUMN day date DEFAULT pg_catalog.now()::date`, true},
+		{"add enum column with a string default", `ALTER TABLE mutes ADD COLUMN status app.mute_status DEFAULT 'active'`, false},
+		{"add enum column with a cast string default", `ALTER TABLE mutes ADD COLUMN status app.mute_status DEFAULT 'active'::app.mute_status`, false},
+		{"add column with cast volatile function default", `ALTER TABLE mutes ADD COLUMN token text DEFAULT gen_random_uuid()::text`, true},
 		{"drop column", `ALTER TABLE mutes DROP COLUMN reason`, false},
 		{"set default", `ALTER TABLE mutes ALTER COLUMN count SET DEFAULT 0`, false},
 		{"drop not null", `ALTER TABLE mutes ALTER COLUMN reason DROP NOT NULL`, false},

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -72,7 +73,7 @@ func TestConflictCheckPreservesStoppedTask(t *testing.T) {
 	}
 	client := newNoActiveChangeClient("testdb", []*storage.Task{stopped})
 
-	resolved := client.tryResolveStaleTask(t.Context(), stopped, unleasedRunningApply("testdb"), "testdb")
+	resolved := client.tryResolveStaleTask(t.Context(), stopped, unleasedRunningApply("testdb"), "testdb", newConflictScanMemo())
 	assert.False(t, resolved, "stopped task must not be resolved as stale")
 	assert.Equal(t, state.Task.Stopped, stopped.State, "stopped task must remain resumable")
 	assert.Empty(t, stopped.ErrorMessage, "no abandoned-task error should be written to a stopped task")
@@ -101,7 +102,7 @@ func TestConflictCheckPreservesRetryableTask(t *testing.T) {
 	}
 	client := newNoActiveChangeClient("testdb", []*storage.Task{retryable})
 
-	resolved := client.tryResolveStaleTask(t.Context(), retryable, unleasedRunningApply("testdb"), "testdb")
+	resolved := client.tryResolveStaleTask(t.Context(), retryable, unleasedRunningApply("testdb"), "testdb", newConflictScanMemo())
 	assert.False(t, resolved, "retryable task must not be resolved as stale")
 	assert.Equal(t, state.Task.FailedRetryable, retryable.State, "retryable task must remain retryable")
 	assert.Equal(t, "engine connection reset", retryable.ErrorMessage, "original retry error must be preserved")
@@ -144,7 +145,7 @@ func TestConflictCheckHandlesProgressError(t *testing.T) {
 	}
 
 	require.NotPanics(t, func() {
-		resolved := client.tryResolveStaleTask(t.Context(), running, unleasedRunningApply("testdb"), "testdb")
+		resolved := client.tryResolveStaleTask(t.Context(), running, unleasedRunningApply("testdb"), "testdb", newConflictScanMemo())
 		assert.False(t, resolved, "task must not be resolved when the engine progress call errors")
 	})
 	assert.Equal(t, state.Task.Running, running.State, "task state must be left untouched on progress error")
@@ -171,14 +172,36 @@ func TestConflictCheckFailsAbandonedInFlightTask(t *testing.T) {
 				State:          inFlightState,
 			}
 			client := newNoActiveChangeClient("testdb", []*storage.Task{running})
+			apply := staleLeaseApply(1, storage.LeaseOwnerProcess()+"/driver-0")
 
-			resolved := client.tryResolveStaleTask(t.Context(), running, unleasedRunningApply("testdb"), "testdb")
+			resolved := client.tryResolveStaleTask(t.Context(), running, apply, "testdb", newConflictScanMemo())
 			assert.True(t, resolved, "abandoned in-flight task must be resolved")
 			assert.Equal(t, state.Task.Failed, running.State, "abandoned in-flight task must be failed")
 			assert.Contains(t, running.ErrorMessage, "server may have crashed")
 			assert.NotNil(t, running.CompletedAt)
 		})
 	}
+}
+
+// An in-flight task under an operation lease has no owner on its parent apply.
+// This process's idle engine cannot distinguish that live work from abandoned
+// work, so the task remains blocking for its driver or the elected reaper.
+func TestConflictCheckRefusesUnattributedNoActiveReport(t *testing.T) {
+	running := &storage.Task{
+		ID: 4, ApplyID: 41, TaskIdentifier: "task-operation-driven", Database: "testdb",
+		DatabaseType: storage.DatabaseTypeMySQL, TableName: "events", State: state.Task.Running,
+	}
+	client := newNoActiveChangeClient("testdb", []*storage.Task{running})
+	apply := staleLeaseApply(41, "")
+	client.storage.(*exactProgressStorage).applies = &mockApplyStore{apply: apply}
+	plan := &storage.Plan{Database: "testdb", DatabaseType: storage.DatabaseTypeMySQL}
+
+	_, _, err := client.checkActiveTaskConflict(t.Context(), plan, "", "", 0)
+	require.Error(t, err, "unattributed in-flight work must keep blocking")
+	assert.Contains(t, err.Error(), "schema change already in progress")
+	assert.Equal(t, state.Task.Running, running.State)
+	assert.Empty(t, running.ErrorMessage)
+	assert.Nil(t, running.CompletedAt)
 }
 
 // A sharded apply is dispatched one shard at a time, and different shards are
@@ -265,6 +288,35 @@ func TestConflictCheckCancelsOrphanedPendingTask(t *testing.T) {
 			assert.NotNil(t, orphan.CompletedAt)
 		})
 	}
+}
+
+// A terminal parent does not make a pending task orphaned while a sibling
+// operation drive still owns it. The operation lease remains authoritative, so
+// the task keeps blocking until that drive settles it.
+func TestConflictCheckPreservesTerminalApplyTaskWithFreshOperationLease(t *testing.T) {
+	operationID := int64(62)
+	pending := &storage.Task{
+		ID: 62, ApplyID: 62, ApplyOperationID: &operationID, TaskIdentifier: "task-live-sibling",
+		Database: "testdb", DatabaseType: storage.DatabaseTypeMySQL, TableName: "users", State: state.Task.Pending,
+	}
+	client := newNoActiveChangeClient("testdb", []*storage.Task{pending})
+	stor := client.storage.(*exactProgressStorage)
+	stor.applies = &mockApplyStore{apply: &storage.Apply{
+		ID: 62, ApplyIdentifier: "apply-terminal", Database: "testdb",
+		DatabaseType: storage.DatabaseTypeMySQL, State: state.Apply.Failed,
+	}}
+	stor.applyOperations = &mockApplyOperationStore{ops: map[int64]*storage.ApplyOperation{
+		62: {ID: 62, ApplyID: 62, LeaseOwner: "drive-host/77/driver-3", UpdatedAt: time.Now()},
+	}}
+	plan := &storage.Plan{Database: "testdb", DatabaseType: storage.DatabaseTypeMySQL}
+
+	_, _, err := client.checkActiveTaskConflict(t.Context(), plan, "", "", 0)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "schema change already in progress")
+	assert.Equal(t, state.Task.Pending, pending.State)
+	assert.Empty(t, pending.ErrorMessage)
+	assert.Nil(t, pending.CompletedAt)
 }
 
 // A pending task whose apply is still active is normal queued work — the drive
@@ -384,6 +436,56 @@ func TestConflictCheckKeepsOrphanWhenCancellationWriteFails(t *testing.T) {
 	assert.Equal(t, state.Task.Pending, orphan.State, "the task must be restored to pending for a clean retry")
 	assert.Empty(t, orphan.ErrorMessage)
 	assert.Nil(t, orphan.CompletedAt)
+}
+
+// A stale in-flight task only stops blocking once its settlement is durably
+// written, whether the engine's own terminal report settles it or its engine
+// has no active work and it is failed as abandoned. If storage refuses the
+// write, the conflict check must not report the task resolved: the new apply
+// would run alongside work storage still records as in flight. The task keeps
+// blocking and is left exactly as stored, so a later conflict check retries
+// the settlement cleanly.
+func TestConflictCheckKeepsStaleTaskWhenSettlementWriteFails(t *testing.T) {
+	engineReports := map[string]*engine.ProgressResult{
+		"own-process terminal report": {State: engine.StateCompleted, Message: "Complete"},
+		"abandoned in-flight work":    {State: engine.StatePending, Message: "No active schema change"},
+	}
+	writeErrors := map[string]error{
+		"storage unavailable": errors.New("storage down"),
+		"lease lost":          storage.ErrApplyLeaseLost,
+	}
+	for reportName, report := range engineReports {
+		for errName, writeErr := range writeErrors {
+			t.Run(reportName+"/"+errName, func(t *testing.T) {
+				running := &storage.Task{
+					ID: 15, ApplyID: 151, TaskIdentifier: "task-settlement-write-fails", Database: "testdb",
+					DatabaseType: storage.DatabaseTypeMySQL, TableName: "users", State: state.Task.Running,
+				}
+				client := newNoActiveChangeClient("testdb", []*storage.Task{running})
+				stor := client.storage.(*exactProgressStorage)
+				stor.tasks = &updateFailingTaskStore{
+					exactProgressTaskStore: stor.tasks.(*exactProgressTaskStore),
+					updateErr:              writeErr,
+				}
+				apply := staleLeaseApply(151, storage.LeaseOwnerProcess()+"/driver-0")
+				stor.applies = &mockApplyStore{apply: apply}
+				client.spiritEngine = &fakeControlEngine{progressResult: report}
+
+				resolved := client.tryResolveStaleTask(t.Context(), running, apply, "testdb", newConflictScanMemo())
+				assert.False(t, resolved, "a task whose settlement was refused must not be reported resolved")
+				assert.Equal(t, state.Task.Running, running.State, "the task keeps its stored state")
+				assert.Empty(t, running.ErrorMessage)
+				assert.Nil(t, running.CompletedAt)
+
+				plan := &storage.Plan{Database: "testdb", DatabaseType: storage.DatabaseTypeMySQL}
+				_, _, err := client.checkActiveTaskConflict(t.Context(), plan, "", "", 0)
+				require.Error(t, err, "the new apply must be refused while the unsettled task holds the database")
+				assert.Contains(t, err.Error(), "schema change already in progress")
+				assert.Equal(t, state.Task.Running, running.State)
+				assert.Nil(t, running.CompletedAt)
+			})
+		}
+	}
 }
 
 // updateFailingTaskStore serves tasks normally but fails every state write,
@@ -507,6 +609,573 @@ func TestConflictCheckStampsOwnProcessTerminalReport(t *testing.T) {
 	assert.NotNil(t, running.CompletedAt)
 }
 
+// An own-process failure report settles a stale task the way the drive would
+// have: a failure the engine marks retryable rests as failed_retryable with the
+// engine's reason and no completion stamp, so the drive that reclaims its apply
+// requeues it as a retry and the task keeps holding the database until then; a
+// non-retryable failure ends as failed with the same reason and admits the new
+// apply. Only the retryable failure asks for its apply to be paused for retry,
+// and a task that records no operation names none in that request.
+func TestConflictCheckSettlesOwnProcessFailureReportLikeTheDrive(t *testing.T) {
+	for name, tc := range map[string]struct {
+		retryable bool
+		wantState string
+		admits    bool
+	}{
+		"retryable failure":     {retryable: true, wantState: state.Task.FailedRetryable, admits: false},
+		"non-retryable failure": {retryable: false, wantState: state.Task.Failed, admits: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			running := &storage.Task{
+				ID: 15, ApplyID: 151, TaskIdentifier: "task-own-lease", Database: "testdb",
+				DatabaseType: storage.DatabaseTypeMySQL, TableName: "users", State: state.Task.Running,
+			}
+			client := newNoActiveChangeClient("testdb", []*storage.Task{running})
+			applies := &mockApplyStore{apply: staleLeaseApply(151, storage.LeaseOwnerProcess()+"/driver-0")}
+			client.storage.(*exactProgressStorage).applies = applies
+			client.spiritEngine = &fakeControlEngine{progressResult: &engine.ProgressResult{
+				State: engine.StateFailed, Message: "Failed", ErrorMessage: "lost connection to the target during the copy",
+				Retryable: tc.retryable,
+			}}
+
+			plan := &storage.Plan{Database: "testdb", DatabaseType: storage.DatabaseTypeMySQL}
+			_, _, err := client.checkActiveTaskConflict(t.Context(), plan, "", "", 0)
+			if tc.admits {
+				require.NoError(t, err, "a permanent failure ends the task and admits the new apply")
+				assert.NotNil(t, running.CompletedAt, "a permanent failure is stamped complete")
+			} else {
+				require.Error(t, err, "a retryable failure keeps holding the database until its retry settles it")
+				assert.Contains(t, err.Error(), "schema change already in progress")
+				assert.Nil(t, running.CompletedAt, "a retryable failure is not stamped complete")
+			}
+			assert.Equal(t, tc.wantState, running.State)
+			assert.Equal(t, "lost connection to the target during the copy", running.ErrorMessage, "the engine's failure reason must be kept")
+			if tc.retryable {
+				assert.Equal(t, []storage.StaleRetryableRequest{{
+					ApplyID: 151, ApplyLeaseToken: "token-stale",
+					ErrorMessage: "lost connection to the target during the copy",
+				}}, applies.staleRetryableRequests, "the apply is paused for retry under the lease token the check read, with no operation")
+			} else {
+				assert.Empty(t, applies.staleRetryableRequests, "a permanent failure does not pause its apply for retry")
+			}
+		})
+	}
+}
+
+// staleOperationOf is operation 151 of apply 151 in opState, last leased by a
+// driver whose heartbeat has gone stale.
+func staleOperationOf(opState string) *mockApplyOperationStore {
+	return &mockApplyOperationStore{ops: map[int64]*storage.ApplyOperation{
+		151: {
+			ID: 151, ApplyID: 151, Deployment: "testdb", State: opState,
+			LeaseOwner: storage.LeaseOwnerProcess() + "/driver-0", LeaseToken: "op-token-stale",
+			UpdatedAt: time.Now().Add(-2 * storage.ApplyLeaseStaleAfter),
+		},
+	}}
+}
+
+// retryableCopyFailure is this process's report of a copy that failed with an
+// error the engine marks retryable.
+var retryableCopyFailure = &engine.ProgressResult{
+	State: engine.StateFailed, Message: "Failed", ErrorMessage: "lost connection to the target during the copy",
+	Retryable: true,
+}
+
+// A drive in this process was copying `events` for an operation and died: the
+// apply and the operation both hold stale leases this process wrote, and the
+// engine remembers the copy failing with a retryable error. The conflict check
+// settles the task failed_retryable and pauses the apply for retry with it,
+// naming the operation and the lease tokens it read, so the apply's next
+// recovery is charged against the retry budget. The task keeps holding the
+// database and the refusal names the apply's new state.
+func TestConflictCheckPausesStaleApplyForRetryOnARetryableFailure(t *testing.T) {
+	running, client := operationDrivenTask(storage.LeaseOwnerProcess()+"/driver-0", staleOperationOf(state.ApplyOperation.Running))
+	applies := client.storage.(*exactProgressStorage).applies.(*mockApplyStore)
+	applies.staleRetryableMoves = true
+	client.spiritEngine = &fakeControlEngine{progressResult: retryableCopyFailure}
+
+	plan := &storage.Plan{Database: "testdb", DatabaseType: storage.DatabaseTypeMySQL}
+	_, _, err := client.checkActiveTaskConflict(t.Context(), plan, "", "", 0)
+
+	require.Error(t, err, "a task paused for retry keeps holding the database")
+	assert.Contains(t, err.Error(), "schema change already in progress")
+	assert.Contains(t, err.Error(), state.Apply.FailedRetryable, "the refusal names the apply's paused state")
+	assert.Equal(t, state.Task.FailedRetryable, running.State)
+	assert.Equal(t, []storage.StaleRetryableRequest{{
+		ApplyID: 151, ApplyLeaseToken: "token-stale",
+		OperationID: 151, OperationLeaseToken: "op-token-stale",
+		ErrorMessage: "lost connection to the target during the copy",
+	}}, applies.staleRetryableRequests, "the apply is paused once, with its operation, under the lease tokens the check read")
+	assert.Equal(t, state.Apply.FailedRetryable, applies.apply.State)
+}
+
+// tryResolveStaleTask never reports a task it paused for retry as resolved:
+// the task rests failed_retryable under a claimable apply and keeps blocking,
+// and the in-memory apply carries the stored transition.
+func TestTryResolveStaleTaskKeepsBlockingAfterPausingTheApplyForRetry(t *testing.T) {
+	running, client := operationDrivenTask(storage.LeaseOwnerProcess()+"/driver-0", staleOperationOf(state.ApplyOperation.Running))
+	applies := client.storage.(*exactProgressStorage).applies.(*mockApplyStore)
+	applies.staleRetryableMoves = true
+	client.spiritEngine = &fakeControlEngine{progressResult: retryableCopyFailure}
+	apply := staleLeaseApply(151, storage.LeaseOwnerProcess()+"/driver-0")
+
+	resolved := client.tryResolveStaleTask(t.Context(), running, apply, "testdb", newConflictScanMemo())
+
+	assert.False(t, resolved, "a task paused for retry keeps blocking the database")
+	assert.Equal(t, state.Task.FailedRetryable, running.State)
+	assert.Equal(t, state.Apply.FailedRetryable, apply.State)
+	assert.Equal(t, "lost connection to the target during the copy", apply.ErrorMessage)
+	assert.Empty(t, apply.LeaseOwner)
+	assert.Empty(t, apply.LeaseToken)
+	require.Len(t, applies.staleRetryableRequests, 1)
+}
+
+// When the apply cannot be paused for retry — another writer moved a row first,
+// a live drive holds a lease under it, or the write fails — the conflict check
+// behaves as it does without the pause: the task rests failed_retryable, the
+// apply stays running for the stale-active claim, and the dispatch is refused.
+func TestConflictCheckLeavesTheApplyActiveWhenThePauseIsRefused(t *testing.T) {
+	for name, pauseErr := range map[string]error{
+		"refused": nil,
+		"failed":  errors.New("deadlock found when trying to get lock"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			running, client := operationDrivenTask(storage.LeaseOwnerProcess()+"/driver-0", staleOperationOf(state.ApplyOperation.Running))
+			applies := client.storage.(*exactProgressStorage).applies.(*mockApplyStore)
+			applies.staleRetryableErr = pauseErr
+			client.spiritEngine = &fakeControlEngine{progressResult: retryableCopyFailure}
+
+			plan := &storage.Plan{Database: "testdb", DatabaseType: storage.DatabaseTypeMySQL}
+			_, _, err := client.checkActiveTaskConflict(t.Context(), plan, "", "", 0)
+
+			require.Error(t, err, "the task keeps holding the database")
+			assert.Contains(t, err.Error(), "schema change already in progress")
+			assert.Equal(t, state.Task.FailedRetryable, running.State)
+			assert.Len(t, applies.staleRetryableRequests, 1)
+			assert.Equal(t, state.Apply.Running, applies.apply.State, "the apply is left for the stale-active claim")
+			assert.Equal(t, "token-stale", applies.apply.LeaseToken)
+		})
+	}
+}
+
+// An operation parked at the cutover barrier is reserved for the cutover
+// claim. A retryable failure reported for its task rests the task
+// failed_retryable as before, but the apply is not paused for retry, so the
+// parked operation stays where the barrier expects it.
+func TestConflictCheckLeavesAnApplyAtTheCutoverBarrierUnpaused(t *testing.T) {
+	running, client := operationDrivenTask(storage.LeaseOwnerProcess()+"/driver-0", staleOperationOf(state.ApplyOperation.WaitingForCutover))
+	applies := client.storage.(*exactProgressStorage).applies.(*mockApplyStore)
+	applies.staleRetryableMoves = true
+	client.spiritEngine = &fakeControlEngine{progressResult: retryableCopyFailure}
+
+	plan := &storage.Plan{Database: "testdb", DatabaseType: storage.DatabaseTypeMySQL}
+	_, _, err := client.checkActiveTaskConflict(t.Context(), plan, "", "", 0)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "schema change already in progress")
+	assert.Equal(t, state.Task.FailedRetryable, running.State)
+	assert.Empty(t, applies.staleRetryableRequests, "an apply whose operation is parked at the barrier is not paused for retry")
+	assert.Equal(t, state.Apply.Running, applies.apply.State)
+}
+
+// An apply in a revert phase stays in it. Pausing it for retry would let the
+// retryable claim rewind it to running and a spent budget settle it failed,
+// erasing the stored phase that revert-phase handling owns. The task still
+// settles failed_retryable and keeps holding the database.
+func TestConflictCheckLeavesARevertPhaseApplyInItsPhase(t *testing.T) {
+	for name, phase := range map[string]struct{ apply, task string }{
+		"reverting":                             {apply: state.Apply.Reverting, task: state.Task.Reverting},
+		"skipping revert":                       {apply: state.Apply.SkippingRevert, task: state.Task.Running},
+		"task reverting before the apply moved": {apply: state.Apply.Running, task: state.Task.Reverting},
+	} {
+		t.Run(name, func(t *testing.T) {
+			running, client := operationDrivenTask(storage.LeaseOwnerProcess()+"/driver-0", staleOperationOf(state.ApplyOperation.Running))
+			applies := client.storage.(*exactProgressStorage).applies.(*mockApplyStore)
+			applies.staleRetryableMoves = true
+			client.spiritEngine = &fakeControlEngine{progressResult: retryableCopyFailure}
+			running.State = phase.task
+			apply := staleLeaseApply(151, storage.LeaseOwnerProcess()+"/driver-0")
+			apply.State = phase.apply
+			applies.apply = apply
+
+			resolved := client.tryResolveStaleTask(t.Context(), running, apply, "testdb", newConflictScanMemo())
+
+			assert.False(t, resolved, "the task keeps holding the database")
+			assert.Equal(t, state.Task.FailedRetryable, running.State)
+			assert.Empty(t, applies.staleRetryableRequests, "an apply in a revert phase is not paused for retry")
+			assert.Equal(t, phase.apply, apply.State, "the stored phase survives the settlement")
+			assert.Equal(t, "token-stale", apply.LeaseToken)
+		})
+	}
+}
+
+// A refused pause leaves the in-memory apply exactly as the conflict check
+// read it: the dispatch's refusal names the state storage still holds, and the
+// active-applies gauge is not moved for a transition that did not happen.
+func TestTryResolveStaleTaskKeepsTheApplyAsReadWhenThePauseIsRefused(t *testing.T) {
+	running, client := operationDrivenTask(storage.LeaseOwnerProcess()+"/driver-0", staleOperationOf(state.ApplyOperation.Running))
+	applies := client.storage.(*exactProgressStorage).applies.(*mockApplyStore)
+	applies.staleRetryableMoves = false
+	client.spiritEngine = &fakeControlEngine{progressResult: retryableCopyFailure}
+	apply := staleLeaseApply(151, storage.LeaseOwnerProcess()+"/driver-0")
+
+	resolved := client.tryResolveStaleTask(t.Context(), running, apply, "testdb", newConflictScanMemo())
+
+	assert.False(t, resolved)
+	require.Len(t, applies.staleRetryableRequests, 1, "the pause is attempted once")
+	assert.Equal(t, state.Apply.Running, apply.State, "a refused pause must not rewrite the in-memory apply")
+	assert.Equal(t, "token-stale", apply.LeaseToken)
+	assert.Equal(t, storage.LeaseOwnerProcess()+"/driver-0", apply.LeaseOwner)
+	assert.Empty(t, apply.ErrorMessage)
+}
+
+// An own-process stopped report settles a stale task as stopped, a resting
+// state: the copy keeps its checkpoint and the apply is still claimable, so the
+// task is not stamped complete, records no failure reason, and keeps holding
+// the database, the same hold every later conflict check gives a stopped task
+// under a claimable apply. The new apply is refused.
+func TestConflictCheckSettlesOwnProcessStoppedReportAsResting(t *testing.T) {
+	running := &storage.Task{
+		ID: 15, ApplyID: 151, TaskIdentifier: "task-own-lease", Database: "testdb",
+		DatabaseType: storage.DatabaseTypeMySQL, TableName: "users", State: state.Task.Running,
+	}
+	client := newNoActiveChangeClient("testdb", []*storage.Task{running})
+	applies := &mockApplyStore{apply: staleLeaseApply(151, storage.LeaseOwnerProcess()+"/driver-0"), staleRetryableMoves: true}
+	client.storage.(*exactProgressStorage).applies = applies
+	client.spiritEngine = &fakeControlEngine{progressResult: &engine.ProgressResult{State: engine.StateStopped, Message: "Stopped"}}
+
+	plan := &storage.Plan{Database: "testdb", DatabaseType: storage.DatabaseTypeMySQL}
+	_, _, err := client.checkActiveTaskConflict(t.Context(), plan, "", "", 0)
+	require.Error(t, err, "a stopped task under a claimable apply keeps holding the database")
+	assert.Contains(t, err.Error(), "schema change already in progress")
+	assert.Equal(t, state.Task.Stopped, running.State)
+	assert.Nil(t, running.CompletedAt, "a stopped task rests and is not stamped complete")
+	assert.Empty(t, running.ErrorMessage, "a stop is not a failure")
+	assert.Empty(t, applies.staleRetryableRequests, "a stop is not a failure, so its apply is not paused for retry")
+	assert.Equal(t, state.Apply.Running, applies.apply.State)
+}
+
+// A settled report writes the engine's failure reason only for a failure, falls
+// back to the report's message when the engine gives no detail, and never
+// replaces a reason the task already carries: that reason was written by the
+// drive that owned the task, which outranks this process's memory of the run.
+func TestConflictCheckSettlementWritesFailureReasonOnlyForFailures(t *testing.T) {
+	for name, tc := range map[string]struct {
+		stored     string
+		report     *engine.ProgressResult
+		wantState  string
+		wantReason string
+	}{
+		"completed report records no reason": {
+			report:     &engine.ProgressResult{State: engine.StateCompleted, Message: "Completed"},
+			wantState:  state.Task.Completed,
+			wantReason: "",
+		},
+		"failure without detail falls back to the report message": {
+			report:     &engine.ProgressResult{State: engine.StateFailed, Message: "Schema change failed"},
+			wantState:  state.Task.Failed,
+			wantReason: "Schema change failed",
+		},
+		"a reason the task already carries is kept": {
+			stored:     "earlier reason",
+			report:     &engine.ProgressResult{State: engine.StateFailed, ErrorMessage: "later reason"},
+			wantState:  state.Task.Failed,
+			wantReason: "earlier reason",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			running := &storage.Task{
+				ID: 15, ApplyID: 151, TaskIdentifier: "task-own-lease", Database: "testdb",
+				DatabaseType: storage.DatabaseTypeMySQL, TableName: "users", State: state.Task.Running,
+				ErrorMessage: tc.stored,
+			}
+			client := newNoActiveChangeClient("testdb", []*storage.Task{running})
+			client.storage.(*exactProgressStorage).applies = &mockApplyStore{apply: staleLeaseApply(151, storage.LeaseOwnerProcess()+"/driver-0")}
+			client.spiritEngine = &fakeControlEngine{progressResult: tc.report}
+
+			plan := &storage.Plan{Database: "testdb", DatabaseType: storage.DatabaseTypeMySQL}
+			_, _, err := client.checkActiveTaskConflict(t.Context(), plan, "", "", 0)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantState, running.State)
+			assert.Equal(t, tc.wantReason, running.ErrorMessage)
+		})
+	}
+}
+
+// A terminal report that names its tables settles a task only when the task's
+// table is among them. This process can have run a later schema change on the
+// same database under its own lease, so an own-process terminal report for a
+// different table is that later run's outcome and leaves the task blocking; the
+// same report naming the task's table settles it.
+func TestConflictCheckOwnProcessTerminalReportMustNameTaskTable(t *testing.T) {
+	for name, tc := range map[string]struct {
+		reported string
+		settles  bool
+	}{
+		"other table":  {reported: "orders", settles: false},
+		"task's table": {reported: "users", settles: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			running := &storage.Task{
+				ID: 14, ApplyID: 141, TaskIdentifier: "task-own-lease", Database: "testdb",
+				DatabaseType: storage.DatabaseTypeMySQL, TableName: "users", State: state.Task.Running,
+			}
+			client := newNoActiveChangeClient("testdb", []*storage.Task{running})
+			client.storage.(*exactProgressStorage).applies = &mockApplyStore{apply: staleLeaseApply(141, storage.LeaseOwnerProcess()+"/driver-0")}
+			client.spiritEngine = &fakeControlEngine{progressResult: &engine.ProgressResult{
+				State: engine.StateCompleted, Message: "Complete",
+				Tables: []engine.TableProgress{{Table: tc.reported, State: "complete", Progress: 100}},
+			}}
+
+			plan := &storage.Plan{Database: "testdb", DatabaseType: storage.DatabaseTypeMySQL}
+			_, _, err := client.checkActiveTaskConflict(t.Context(), plan, "", "", 0)
+			if !tc.settles {
+				require.Error(t, err, "a terminal report for another table must not settle the task")
+				assert.Contains(t, err.Error(), "schema change already in progress")
+				assert.Equal(t, state.Task.Running, running.State)
+				assert.Nil(t, running.CompletedAt)
+				return
+			}
+			require.NoError(t, err, "a terminal report naming the task's table settles it")
+			assert.Equal(t, state.Task.Completed, running.State)
+			assert.NotNil(t, running.CompletedAt)
+		})
+	}
+}
+
+// retainedTerminalReports are the outcomes the engine keeps reporting for the
+// last schema change it ran on a database after that work has ended.
+var retainedTerminalReports = map[string]*engine.ProgressResult{
+	"completed": {State: engine.StateCompleted, Message: "Complete"},
+	"failed":    {State: engine.StateFailed, Message: "Failed"},
+}
+
+// staleLeaseApply builds a running apply whose lease went stale while held by
+// owner, so the conflict check probes the engine rather than deferring to a
+// live driver.
+func staleLeaseApply(id int64, owner string) *storage.Apply {
+	return &storage.Apply{
+		ID: id, ApplyIdentifier: "apply-stale-lease", Database: "testdb",
+		DatabaseType: storage.DatabaseTypeMySQL, State: state.Apply.Running,
+		LeaseOwner: owner, LeaseToken: "token-stale",
+		UpdatedAt: time.Now().Add(-2 * storage.ApplyLeaseStaleAfter),
+	}
+}
+
+// An apply queued behind a finished one has a pending task and no lease yet,
+// while the engine still reports the finished apply's outcome for the same
+// database. That outcome is not the queued task's: the task has not started, so
+// it stays pending for its driver to run, and the next dispatch is refused
+// rather than admitted over queued work.
+func TestConflictCheckKeepsQueuedTaskPendingUnderAnEarlierRunsOutcome(t *testing.T) {
+	for name, report := range retainedTerminalReports {
+		t.Run(name, func(t *testing.T) {
+			queued := &storage.Task{
+				ID:             15,
+				ApplyID:        151,
+				TaskIdentifier: "task-queued",
+				Database:       "testdb",
+				DatabaseType:   storage.DatabaseTypeMySQL,
+				TableName:      "users",
+				State:          state.Task.Pending,
+			}
+			client := newNoActiveChangeClient("testdb", []*storage.Task{queued})
+			client.storage.(*exactProgressStorage).applies = &mockApplyStore{apply: &storage.Apply{
+				ID: 151, ApplyIdentifier: "apply-queued", Database: "testdb",
+				DatabaseType: storage.DatabaseTypeMySQL, State: state.Apply.Pending,
+			}}
+			client.spiritEngine = &fakeControlEngine{progressResult: report}
+
+			plan := &storage.Plan{Database: "testdb", DatabaseType: storage.DatabaseTypeMySQL}
+			_, _, err := client.checkActiveTaskConflict(t.Context(), plan, "", "", 0)
+			require.Error(t, err, "queued work must refuse a new apply")
+			assert.Contains(t, err.Error(), "schema change already in progress")
+			assert.Equal(t, state.Task.Pending, queued.State, "the queued task must stay pending so its driver runs it")
+			assert.Empty(t, queued.ErrorMessage)
+			assert.Nil(t, queued.CompletedAt)
+		})
+	}
+}
+
+// Even under a lease this process last held, a task that is not in flight has
+// no engine work a terminal report could be the outcome of. Pending, stopped,
+// and retryable tasks remain untouched rather than being settled from whichever
+// outcome the engine retained.
+func TestConflictCheckLeavesTaskNotInFlightUnderOwnProcessTerminalReport(t *testing.T) {
+	testCases := map[string]struct {
+		taskState string
+		reports   map[string]*engine.ProgressResult
+	}{
+		"pending":          {taskState: state.Task.Pending, reports: retainedTerminalReports},
+		"failed_retryable": {taskState: state.Task.FailedRetryable, reports: retainedTerminalReports},
+		"stopped": {taskState: state.Task.Stopped, reports: map[string]*engine.ProgressResult{
+			"stopped": {State: engine.StateStopped, Message: "Stopped"},
+		}},
+	}
+	for stateName, testCase := range testCases {
+		for reportName, report := range testCase.reports {
+			t.Run(stateName+"/"+reportName, func(t *testing.T) {
+				task := &storage.Task{
+					ID:             16,
+					ApplyID:        161,
+					TaskIdentifier: "task-not-in-flight",
+					Database:       "testdb",
+					DatabaseType:   storage.DatabaseTypeMySQL,
+					TableName:      "users",
+					State:          testCase.taskState,
+				}
+				client := newNoActiveChangeClient("testdb", []*storage.Task{task})
+				client.storage.(*exactProgressStorage).applies = &mockApplyStore{
+					apply: staleLeaseApply(161, storage.LeaseOwnerProcess()+"/driver-0"),
+				}
+				client.spiritEngine = &fakeControlEngine{progressResult: report}
+				plan := &storage.Plan{Database: "testdb", DatabaseType: storage.DatabaseTypeMySQL}
+
+				blocking, _ := client.findBlockingTask(t.Context(), []*storage.Task{task}, plan, "", "", 0, newConflictScanMemo())
+				require.True(t, blocking.blocks(), "a task that is not in flight must keep blocking")
+				assert.Equal(t, "task-not-in-flight", blocking.taskIdentifier)
+				assert.Equal(t, testCase.taskState, task.State, "the task must be left in its own state")
+				assert.Nil(t, task.CompletedAt)
+			})
+		}
+	}
+}
+
+// An in-flight task whose apply records no lease holder cannot be tied to this
+// process: the lease was released, or the work runs under an operation lease the
+// apply row does not carry, possibly on another process. A terminal report from
+// this process's engine memory therefore does not settle the task; it keeps
+// blocking for the driver that owns it.
+func TestConflictCheckRefusesUnattributedTerminalReport(t *testing.T) {
+	for name, report := range retainedTerminalReports {
+		t.Run(name, func(t *testing.T) {
+			running := &storage.Task{
+				ID:             17,
+				ApplyID:        171,
+				TaskIdentifier: "task-unattributed",
+				Database:       "testdb",
+				DatabaseType:   storage.DatabaseTypeMySQL,
+				TableName:      "users",
+				State:          state.Task.Running,
+			}
+			client := newNoActiveChangeClient("testdb", []*storage.Task{running})
+			client.storage.(*exactProgressStorage).applies = &mockApplyStore{apply: staleLeaseApply(171, "")}
+			client.spiritEngine = &fakeControlEngine{progressResult: report}
+			plan := &storage.Plan{Database: "testdb", DatabaseType: storage.DatabaseTypeMySQL}
+
+			blocking, _ := client.findBlockingTask(t.Context(), []*storage.Task{running}, plan, "", "", 0, newConflictScanMemo())
+			require.True(t, blocking.blocks(), "an unattributed terminal report must not settle the task")
+			assert.Equal(t, "task-unattributed", blocking.taskIdentifier)
+			assert.Equal(t, state.Task.Running, running.State, "the task must be left for its driver")
+			assert.Nil(t, running.CompletedAt)
+		})
+	}
+}
+
+// The conflict check re-probes a blocking task on each of its retry attempts. A
+// refusal to settle it from engine memory is one decision, so it is logged and
+// counted once per scan under its own reason, not once per attempt and not
+// under the foreign reason: an apply with no lease holder and one held by
+// another pod point at different causes, and a counter that multiplied by the
+// retry count would make any alert on it read ten times hot. The log and the
+// counter are asserted separately because either could regress alone.
+func TestConflictCheckLogsEachOwnershipRefusalOncePerScan(t *testing.T) {
+	reader := newTernMetricsReader(t)
+	running := &storage.Task{
+		ID: 18, ApplyID: 181, TaskIdentifier: "task-unattributed", Database: "testdb",
+		DatabaseType: storage.DatabaseTypeMySQL, TableName: "users", State: state.Task.Running,
+	}
+	client := newNoActiveChangeClient("testdb", []*storage.Task{running})
+	client.storage.(*exactProgressStorage).applies = &mockApplyStore{apply: staleLeaseApply(181, "")}
+	client.spiritEngine = &fakeControlEngine{progressResult: &engine.ProgressResult{State: engine.StateCompleted, Message: "Complete"}}
+	var records []capturedLog
+	client.logger = slog.New(captureHandler{records: &records})
+	plan := &storage.Plan{Database: "testdb", DatabaseType: storage.DatabaseTypeMySQL}
+
+	_, _, err := client.checkActiveTaskConflict(t.Context(), plan, "", "", 0)
+
+	require.Error(t, err, "the unattributed task keeps blocking through every attempt")
+	var unattributed, foreign int
+	for _, rec := range records {
+		if rec.level != slog.LevelWarn {
+			continue
+		}
+		switch {
+		case strings.Contains(rec.msg, "the apply records no lease holder"):
+			unattributed++
+		case strings.Contains(rec.msg, "last lease belongs to another process"):
+			foreign++
+		}
+	}
+	assert.Equal(t, 1, unattributed, "one refusal is reported once per scan, not once per retry attempt")
+	assert.Equal(t, 0, foreign, "an apply with no lease holder is reported under its own reason, not as a foreign lease")
+
+	points := collectCounterPoints(t, reader, "schemabot.conflict_check.ownership_blocks_total")
+	require.Len(t, points, 1, "one refusal is counted under one reason")
+	assert.Equal(t, int64(1), points[0].Value, "the counter records the refusal once per scan, not once per retry attempt")
+	assert.Equal(t, "unattributed_terminal_report", counterAttr(t, points[0], "reason"))
+	assert.Equal(t, "testdb", counterAttr(t, points[0], "database"))
+	assert.Equal(t, storage.DatabaseTypeMySQL, counterAttr(t, points[0], "database_type"))
+	assert.Equal(t, state.Task.Running, running.State, "the task is left for its driver")
+}
+
+// Every reason the conflict check can refuse to settle a task from engine
+// memory is counted once per scan under its own reason label. The label is
+// what an operator groups the counter by, so each reason is pinned by name
+// against the scenario that produces it: an apply with no lease holder and no
+// active report, a report from this process that names a different table, and
+// a terminal report from a lease held by another process.
+func TestConflictCheckCountsEachOwnershipRefusalReasonOncePerScan(t *testing.T) {
+	thisProcess := storage.LeaseOwnerProcess() + "/driver-0"
+	tests := []struct {
+		name       string
+		leaseOwner string
+		report     *engine.ProgressResult
+		reason     string
+	}{
+		{
+			name:       "no lease holder and no active report",
+			leaseOwner: "",
+			report:     &engine.ProgressResult{State: engine.StatePending, Message: "No active schema change"},
+			reason:     "unattributed_no_active_report",
+		},
+		{
+			name:       "report from this process names another table",
+			leaseOwner: thisProcess,
+			report:     &engine.ProgressResult{State: engine.StateCompleted, Message: "Complete", Tables: []engine.TableProgress{{Table: "orders"}}},
+			reason:     "terminal_report_other_table",
+		},
+		{
+			name:       "terminal report under a lease held by another process",
+			leaseOwner: "other-pod/12345/driver-0",
+			report:     &engine.ProgressResult{State: engine.StateCompleted, Message: "Complete"},
+			reason:     "foreign_terminal_report",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := newTernMetricsReader(t)
+			running := &storage.Task{
+				ID: 19, ApplyID: 191, TaskIdentifier: "task-refused", Database: "testdb",
+				DatabaseType: storage.DatabaseTypeMySQL, TableName: "users", State: state.Task.Running,
+			}
+			client := newNoActiveChangeClient("testdb", []*storage.Task{running})
+			client.storage.(*exactProgressStorage).applies = &mockApplyStore{apply: staleLeaseApply(191, tc.leaseOwner)}
+			client.spiritEngine = &fakeControlEngine{progressResult: tc.report}
+			plan := &storage.Plan{Database: "testdb", DatabaseType: storage.DatabaseTypeMySQL}
+
+			_, _, err := client.checkActiveTaskConflict(t.Context(), plan, "", "", 0)
+
+			require.Error(t, err, "the refused task keeps blocking through every attempt")
+			points := collectCounterPoints(t, reader, "schemabot.conflict_check.ownership_blocks_total")
+			require.Len(t, points, 1, "one refusal is counted under one reason")
+			assert.Equal(t, int64(1), points[0].Value, "the counter records the refusal once per scan, not once per retry attempt")
+			assert.Equal(t, tc.reason, counterAttr(t, points[0], "reason"))
+			assert.Equal(t, state.Task.Running, running.State, "the task is left for its driver")
+		})
+	}
+}
+
 // Crash recovery survives ownership gating: when the stale lease belongs to a
 // process that crashed (a restarted process has a new pid, so even the same pod
 // counts as another process) and the engine has no active work, the abandoned
@@ -538,6 +1207,260 @@ func TestConflictCheckFailsAbandonedTaskWithStaleForeignLease(t *testing.T) {
 	assert.NotNil(t, running.CompletedAt)
 }
 
+// operationDrivenTask builds a running task owned by operation 151 of apply
+// 151, the shape a multi-operation drive leaves: the drive heartbeats only its
+// operation row, so the parent apply's lease reads stale while still naming
+// parentOwner, and the engine probe has no active schema change to report.
+func operationDrivenTask(parentOwner string, operation storage.ApplyOperationStore) (*storage.Task, *LocalClient) {
+	operationID := int64(151)
+	running := &storage.Task{
+		ID: 15, ApplyID: 151, ApplyOperationID: &operationID, TaskIdentifier: "task-operation-driven",
+		Database: "testdb", DatabaseType: storage.DatabaseTypeMySQL, TableName: "events", State: state.Task.Running,
+	}
+	client := newNoActiveChangeClient("testdb", []*storage.Task{running})
+	stor := client.storage.(*exactProgressStorage)
+	stor.applies = &mockApplyStore{apply: staleLeaseApply(151, parentOwner)}
+	stor.applyOperations = operation
+	return running, client
+}
+
+// A multi-operation drive is copying `events` under a fresh lease on its own
+// operation row, while the parent apply's lease has gone stale and still names
+// an owner — this process's or another's. The engine probe reports no active
+// schema change, which would read as abandoned work if the parent's lease
+// decided alone. The operation's lease proves a live drive owns the task, so
+// the dispatch is refused, the task is left running for that drive, and the
+// refusal is counted once per scan under its own reason.
+func TestConflictCheckLeavesTaskOfALiveOperationDrive(t *testing.T) {
+	parentOwners := map[string]string{
+		"parent last leased by this process":    storage.LeaseOwnerProcess() + "/driver-0",
+		"parent last leased by another process": "other-host/4242/driver-0",
+	}
+	for name, parentOwner := range parentOwners {
+		t.Run(name, func(t *testing.T) {
+			reader := newTernMetricsReader(t)
+			running, client := operationDrivenTask(parentOwner, &mockApplyOperationStore{ops: map[int64]*storage.ApplyOperation{
+				151: {ID: 151, ApplyID: 151, LeaseOwner: "drive-host/77/driver-3", LeaseToken: "token-live", UpdatedAt: time.Now()},
+			}})
+			plan := &storage.Plan{Database: "testdb", DatabaseType: storage.DatabaseTypeMySQL}
+
+			_, _, err := client.checkActiveTaskConflict(t.Context(), plan, "", "", 0)
+
+			require.Error(t, err, "a task under a live operation drive must refuse the dispatch")
+			assert.Contains(t, err.Error(), "schema change already in progress")
+			assert.Equal(t, state.Task.Running, running.State, "the task is left running for its drive")
+			assert.Empty(t, running.ErrorMessage)
+			assert.Nil(t, running.CompletedAt)
+
+			points := collectCounterPoints(t, reader, "schemabot.conflict_check.ownership_blocks_total")
+			require.Len(t, points, 1, "one refusal is counted under one reason")
+			assert.Equal(t, int64(1), points[0].Value, "the counter records the refusal once per scan, not once per retry attempt")
+			assert.Equal(t, "fresh_operation_lease", counterAttr(t, points[0], "reason"))
+		})
+	}
+}
+
+// When the lease of the operation that owns an in-flight task cannot be read,
+// a live drive cannot be ruled out, so the idle engine report is not trusted:
+// the dispatch is refused and the task is left untouched rather than failed.
+func TestConflictCheckKeepsTaskWhenItsOperationLeaseIsUnreadable(t *testing.T) {
+	operationStores := map[string]storage.ApplyOperationStore{
+		"operation read fails":         &erroringApplyOperationStore{err: errors.New("storage down")},
+		"operation store not wired up": nil,
+		"operation row does not exist": &mockApplyOperationStore{ops: map[int64]*storage.ApplyOperation{}},
+		"operation belongs to another apply": &mockApplyOperationStore{ops: map[int64]*storage.ApplyOperation{
+			151: {ID: 151, ApplyID: 999},
+		}},
+	}
+	for name, operations := range operationStores {
+		t.Run(name, func(t *testing.T) {
+			reader := newTernMetricsReader(t)
+			running, client := operationDrivenTask(storage.LeaseOwnerProcess()+"/driver-0", operations)
+			plan := &storage.Plan{Database: "testdb", DatabaseType: storage.DatabaseTypeMySQL}
+
+			_, _, err := client.checkActiveTaskConflict(t.Context(), plan, "", "", 0)
+
+			require.Error(t, err, "an unreadable operation lease must keep the task blocking")
+			assert.Contains(t, err.Error(), "schema change already in progress")
+			assert.Equal(t, state.Task.Running, running.State, "the task must not be failed on an unproven lease")
+			assert.Empty(t, running.ErrorMessage)
+			assert.Nil(t, running.CompletedAt)
+
+			points := collectCounterPoints(t, reader, "schemabot.conflict_check.ownership_blocks_total")
+			require.Len(t, points, 1, "one refusal is counted under one reason")
+			assert.Equal(t, int64(1), points[0].Value, "the counter records the refusal once per scan, not once per retry attempt")
+			assert.Equal(t, "operation_lease_unreadable", counterAttr(t, points[0], "reason"))
+		})
+	}
+}
+
+// A claim that lands after the lease read but before settlement keeps the task
+// authoritative to its new drive. The storage write guard rejects settlement,
+// so dispatch remains blocked and the in-memory task is restored.
+func TestConflictCheckKeepsTaskWhenOperationIsClaimedDuringSettlement(t *testing.T) {
+	running, client := operationDrivenTask(storage.LeaseOwnerProcess()+"/driver-0", &mockApplyOperationStore{ops: map[int64]*storage.ApplyOperation{
+		151: {ID: 151, ApplyID: 151, LeaseOwner: "crashed-host/4242/driver-3", UpdatedAt: time.Now().Add(-2 * storage.ApplyLeaseStaleAfter)},
+	}})
+	store := client.storage.(*exactProgressStorage).tasks.(*exactProgressTaskStore)
+	store.updateErr = func(ctx context.Context, _ *storage.Task) error {
+		guard, ok := storage.OperationLeaseAbsenceFromContext(ctx)
+		require.True(t, ok, "settlement must carry the atomic operation lease guard")
+		assert.Equal(t, storage.OperationLeaseAbsence{ApplyID: 151, OperationID: 151}, guard)
+		return storage.ErrOperationLeaseActive
+	}
+	plan := &storage.Plan{Database: "testdb", DatabaseType: storage.DatabaseTypeMySQL}
+
+	_, _, err := client.checkActiveTaskConflict(t.Context(), plan, "", "", 0)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "schema change already in progress")
+	assert.Equal(t, state.Task.Running, running.State)
+	assert.Empty(t, running.ErrorMessage)
+	assert.Nil(t, running.CompletedAt)
+}
+
+// erroringApplyOperationStore fails every operation load, standing in for
+// storage that is unavailable while the conflict check runs.
+type erroringApplyOperationStore struct {
+	storage.ApplyOperationStore
+	err error
+}
+
+func (s *erroringApplyOperationStore) Get(context.Context, int64) (*storage.ApplyOperation, error) {
+	return nil, s.err
+}
+
+// missingApplyOperationStore answers every operation load the way the SQL
+// store answers a row that does not exist: no operation and no error.
+type missingApplyOperationStore struct{ storage.ApplyOperationStore }
+
+func (missingApplyOperationStore) Get(context.Context, int64) (*storage.ApplyOperation, error) {
+	return nil, nil
+}
+
+// A task that names an operation whose row does not exist cannot have its
+// lease read, so a live drive cannot be ruled out. The dispatch is refused and
+// the task is left untouched, exactly as when the read itself fails.
+func TestConflictCheckKeepsTaskWhenItsOperationRowIsMissing(t *testing.T) {
+	running, client := operationDrivenTask(storage.LeaseOwnerProcess()+"/driver-0", missingApplyOperationStore{})
+	plan := &storage.Plan{Database: "testdb", DatabaseType: storage.DatabaseTypeMySQL}
+
+	_, _, err := client.checkActiveTaskConflict(t.Context(), plan, "", "", 0)
+
+	require.Error(t, err, "a task whose operation row is missing must keep blocking")
+	assert.Contains(t, err.Error(), "schema change already in progress")
+	assert.Equal(t, state.Task.Running, running.State)
+	assert.Empty(t, running.ErrorMessage)
+	assert.Nil(t, running.CompletedAt)
+}
+
+// refuseGuardedTaskWrites makes the client's task store reject every write
+// that carries an operation lease absence guard, the storage answer when a
+// drive claims the operation between the conflict check's lease read and its
+// settlement write. Unguarded writes still succeed, so a settlement that
+// dropped the guard would land.
+func refuseGuardedTaskWrites(client *LocalClient) {
+	store := client.storage.(*exactProgressStorage).tasks.(*exactProgressTaskStore)
+	store.updateErr = func(ctx context.Context, _ *storage.Task) error {
+		if _, ok := storage.OperationLeaseAbsenceFromContext(ctx); !ok {
+			return nil
+		}
+		return storage.ErrOperationLeaseActive
+	}
+}
+
+// orphanUnderStaleOperation builds a pending task of a failed apply whose
+// operation is served by operations. The parent apply carries no lease, so
+// the orphan sweep reaches the operation's lease and, past it, the write.
+func orphanUnderStaleOperation(operations storage.ApplyOperationStore) (*storage.Task, *LocalClient) {
+	operationID := int64(62)
+	pending := &storage.Task{
+		ID: 62, ApplyID: 62, ApplyOperationID: &operationID, TaskIdentifier: "task-orphan-op",
+		Database: "testdb", DatabaseType: storage.DatabaseTypeMySQL, TableName: "users", State: state.Task.Pending,
+	}
+	client := newNoActiveChangeClient("testdb", []*storage.Task{pending})
+	stor := client.storage.(*exactProgressStorage)
+	stor.applies = &mockApplyStore{apply: &storage.Apply{
+		ID: 62, ApplyIdentifier: "apply-terminal", Database: "testdb",
+		DatabaseType: storage.DatabaseTypeMySQL, State: state.Apply.Failed,
+	}}
+	stor.applyOperations = operations
+	return pending, client
+}
+
+// The orphan sweep settles a task only under the operation lease guard, so a
+// drive that claims the operation between the lease read and the write keeps
+// the task: the refused write leaves it pending and still blocking.
+func TestConflictCheckOrphanSettlementCarriesOperationLeaseGuard(t *testing.T) {
+	pending, client := orphanUnderStaleOperation(&mockApplyOperationStore{ops: map[int64]*storage.ApplyOperation{
+		62: {ID: 62, ApplyID: 62, LeaseOwner: "crashed-host/1/driver-0", UpdatedAt: time.Now().Add(-2 * storage.ApplyLeaseStaleAfter)},
+	}})
+	refuseGuardedTaskWrites(client)
+	plan := &storage.Plan{Database: "testdb", DatabaseType: storage.DatabaseTypeMySQL}
+
+	_, _, err := client.checkActiveTaskConflict(t.Context(), plan, "", "", 0)
+
+	require.Error(t, err, "a refused guarded settlement keeps the task blocking")
+	assert.Contains(t, err.Error(), "schema change already in progress")
+	assert.Equal(t, state.Task.Pending, pending.State)
+	assert.Empty(t, pending.ErrorMessage)
+	assert.Nil(t, pending.CompletedAt)
+}
+
+// An orphan candidate whose operation lease cannot be read keeps blocking: the
+// sweep cannot prove no drive holds the operation, so it does not settle.
+func TestConflictCheckKeepsOrphanWhenItsOperationLeaseIsUnreadable(t *testing.T) {
+	pending, client := orphanUnderStaleOperation(&erroringApplyOperationStore{err: errors.New("storage down")})
+	plan := &storage.Plan{Database: "testdb", DatabaseType: storage.DatabaseTypeMySQL}
+
+	_, _, err := client.checkActiveTaskConflict(t.Context(), plan, "", "", 0)
+
+	require.Error(t, err, "an unreadable operation lease must keep the orphan candidate blocking")
+	assert.Contains(t, err.Error(), "schema change already in progress")
+	assert.Equal(t, state.Task.Pending, pending.State)
+	assert.Empty(t, pending.ErrorMessage)
+	assert.Nil(t, pending.CompletedAt)
+}
+
+// This process's own terminal engine report settles a task only under the
+// operation lease guard. A claim that lands first refuses the write, and the
+// task is left running and unchanged, with no completion stamp behind.
+func TestConflictCheckTerminalSettlementCarriesOperationLeaseGuard(t *testing.T) {
+	running, client := operationDrivenTask(storage.LeaseOwnerProcess()+"/driver-0", &mockApplyOperationStore{ops: map[int64]*storage.ApplyOperation{
+		151: {ID: 151, ApplyID: 151, LeaseOwner: "crashed-host/1/driver-3", UpdatedAt: time.Now().Add(-2 * storage.ApplyLeaseStaleAfter)},
+	}})
+	client.spiritEngine = &fakeControlEngine{progressResult: &engine.ProgressResult{State: engine.StateCompleted, Message: "Complete"}}
+	refuseGuardedTaskWrites(client)
+	plan := &storage.Plan{Database: "testdb", DatabaseType: storage.DatabaseTypeMySQL}
+
+	_, _, err := client.checkActiveTaskConflict(t.Context(), plan, "", "", 0)
+
+	require.Error(t, err, "a refused guarded settlement keeps the task blocking")
+	assert.Contains(t, err.Error(), "schema change already in progress")
+	assert.Equal(t, state.Task.Running, running.State)
+	assert.Empty(t, running.ErrorMessage)
+	assert.Nil(t, running.CompletedAt, "a refused settlement leaves no completion stamp behind")
+}
+
+// A task whose operation's drive has died is abandoned: the operation's lease
+// and the parent's have both gone stale, and the engine has no active schema
+// change. The task is failed so it stops blocking the database, exactly as when
+// the task records no operation at all.
+func TestConflictCheckFailsAbandonedTaskUnderAStaleOperationLease(t *testing.T) {
+	running, client := operationDrivenTask("crashed-host/4242/driver-0", &mockApplyOperationStore{ops: map[int64]*storage.ApplyOperation{
+		151: {ID: 151, ApplyID: 151, LeaseOwner: "crashed-host/4242/driver-3", LeaseToken: "token-crashed",
+			UpdatedAt: time.Now().Add(-2 * storage.ApplyLeaseStaleAfter)},
+	}})
+	plan := &storage.Plan{Database: "testdb", DatabaseType: storage.DatabaseTypeMySQL}
+
+	_, _, err := client.checkActiveTaskConflict(t.Context(), plan, "", "", 0)
+
+	require.NoError(t, err, "an abandoned task under stale operation and apply leases must be failed and unblock")
+	assert.Equal(t, state.Task.Failed, running.State)
+	assert.Contains(t, running.ErrorMessage, "server may have crashed")
+	assert.NotNil(t, running.CompletedAt)
+}
+
 // Once an abandoned in-flight task has been failed, it no longer blocks the
 // database, so a new apply is admitted.
 func TestConflictCheckAdmitsApplyAfterFailingAbandonedTask(t *testing.T) {
@@ -550,6 +1473,9 @@ func TestConflictCheckAdmitsApplyAfterFailingAbandonedTask(t *testing.T) {
 		State:          state.Task.Running,
 	}
 	client := newNoActiveChangeClient("testdb", []*storage.Task{running})
+	client.storage.(*exactProgressStorage).applies = &mockApplyStore{
+		apply: staleLeaseApply(1, storage.LeaseOwnerProcess()+"/driver-0"),
+	}
 
 	plan := &storage.Plan{Database: "testdb", DatabaseType: storage.DatabaseTypeMySQL}
 	_, _, err := client.checkActiveTaskConflict(t.Context(), plan, "", "", 0)
@@ -636,13 +1562,13 @@ func TestBlockingTaskDescribesTheApplyAndItsResolution(t *testing.T) {
 			want: []string{"table xfers", "task-holding", "failed_retryable", "retried or cancelled"},
 		},
 		{
-			name: "an apply parked at the cutover barrier holds its database until cut over",
+			name: "an apply parked at the cutover barrier holds its database until its cutover runs",
 			blocking: blockingTask{
 				taskIdentifier: "task-holding",
 				table:          "xfers",
 				apply:          &storage.Apply{ApplyIdentifier: "apply-holding", State: state.Apply.WaitingForCutover},
 			},
-			want: []string{"table xfers", "task-holding", "waiting_for_cutover", "cut over or cancelled"},
+			want: []string{"table xfers", "task-holding", "waiting_for_cutover", "until its cutover runs or it is cancelled"},
 		},
 		{
 			name: "an apply in its revert window rests holding its database, so a decision is owed",
@@ -847,6 +1773,7 @@ func restingStoppedTask() (*storage.Task, *storage.Apply) {
 	operationID := int64(11)
 	task := &storage.Task{
 		ID:               1,
+		ApplyID:          1,
 		TaskIdentifier:   "task-stopped",
 		Database:         "testdb",
 		DatabaseType:     storage.DatabaseTypeMySQL,

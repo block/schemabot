@@ -1,14 +1,18 @@
 package tern
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,6 +24,8 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
+	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/engine"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
@@ -512,9 +518,12 @@ func TestGRPCClient_Close(t *testing.T) {
 // server defaults to STATE_COMPLETED.
 type capturingTernServer struct {
 	ternv1.UnimplementedTernServer
-	mu                sync.Mutex
-	applyReq          *ternv1.ApplyRequest
-	applyErr          error
+	mu       sync.Mutex
+	applyReq *ternv1.ApplyRequest
+	applyErr error
+	// applyResponse, when set, is the answer to every Apply in place of an
+	// accepted dispatch.
+	applyResponse     *ternv1.ApplyResponse
 	remoteApplyID     string
 	remoteOperationID string
 	cancelApplyID     string
@@ -527,6 +536,7 @@ type capturingTernServer struct {
 	skipRevertApplyID string
 	revertApplyID     string
 	progressApplyID   string
+	progressCalls     int
 	progressReq       *ternv1.ProgressRequest
 	progressState     ternv1.State // state returned by Progress; 0 = STATE_COMPLETED
 	progressStateSet  bool
@@ -541,19 +551,61 @@ type capturingTernServer struct {
 	cancelErr         error
 	cutoverErr        error
 	cutoverAccepted   bool
-	cutoverMessage    string
-	startCalled       bool // tracks whether Start was actually invoked
-	stopCalls         int
-	cancelCalls       int
-	stopRefusal       string // when set, Stop answers Accepted=false with this reason
-	cancelRefusal     string // when set, Cancel answers Accepted=false with this reason
-	omitOperationKey  bool   // emulate a data plane that does not echo the operation key
+	// cutoverEchoesCommandID answers Cutover with the request's command id,
+	// as a data plane that records each command once does.
+	cutoverEchoesCommandID bool
+	cutoverMessage         string
+	startCalled            bool // tracks whether Start was actually invoked
+	startCalls             int
+	startCaller            string
+	// startHook, when set, runs on every Start with the call's 1-based number
+	// and returns that call's error in place of startErr.
+	startHook func(call int) error
+	stopCalls int
+	// progressCallsAtFirstStop is how many Progress calls came before the
+	// first Stop, so a test can tell when a drive delivered its stop.
+	progressCallsAtFirstStop int
+	cancelCalls              int
+	stopRefusal              string // when set, Stop answers Accepted=false with this reason
+	cancelRefusal            string // when set, Cancel answers Accepted=false with this reason
+	omitOperationKey         bool   // emulate a data plane that does not echo the operation key
+	echoOperationKey         string // when set, echoed in place of the derived key, emulating a response for another operation
+	// omitProgressScope emulates a data plane that ignores a progress
+	// request's apply_operation_id and answers for the whole apply.
+	omitProgressScope bool
+	// progressScopeEcho, when set, is echoed as the scope of every progress
+	// answer, emulating a data plane that answers for a different operation.
+	progressScopeEcho string
+	// progressApplyState is reported as the apply's state beside every scoped
+	// progress answer.
+	progressApplyState ternv1.State
+	// progressNeverStarts is reported on every scoped progress answer as the
+	// data plane's verdict that the operation will never start.
+	progressNeverStarts bool
+	cutoverReq          *ternv1.CutoverRequest
+	cutoverCalls        int
 }
 
 // dispatchOperationKeyEcho mirrors the data plane's operation key derivation
 // for the dispatch shapes these tests exercise, minus the stored-plan
 // validation a real data plane performs before answering.
 func dispatchOperationKeyEcho(req *ternv1.ApplyRequest) string {
+	target, err := dispatchMemberTarget(req)
+	if err != nil {
+		return ""
+	}
+	if target == "" {
+		return unqualifiedDispatchOperationKeyEcho(req)
+	}
+	if namespaces := vschemaOnlyDispatchNamespaces(req.DdlChanges); len(namespaces) > 0 {
+		return storage.TargetOperationKey(target, unqualifiedDispatchOperationKeyEcho(req))
+	}
+	return target
+}
+
+// unqualifiedDispatchOperationKeyEcho is a dispatch's operation key within its
+// target: the shard key, the finalizer key, or empty for whole-target work.
+func unqualifiedDispatchOperationKeyEcho(req *ternv1.ApplyRequest) string {
 	if len(req.TargetShards) == 1 {
 		changes, err := scopedDispatchDDLChanges(req.DdlChanges)
 		if err != nil {
@@ -583,13 +635,21 @@ func (s *capturingTernServer) Apply(_ context.Context, req *ternv1.ApplyRequest)
 	}
 	operationID := s.remoteOperationID
 	omitOperationKey := s.omitOperationKey
+	echoOperationKey := s.echoOperationKey
 	err := s.applyErr
+	applyResponse := s.applyResponse
 	s.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
+	if applyResponse != nil {
+		return applyResponse, nil
+	}
 	operationKey := ""
-	if !omitOperationKey {
+	switch {
+	case echoOperationKey != "":
+		operationKey = echoOperationKey
+	case !omitOperationKey:
 		operationKey = dispatchOperationKeyEcho(req)
 	}
 	return &ternv1.ApplyResponse{Accepted: true, ApplyId: applyID, ApplyOperationId: operationID, OperationKey: operationKey}, nil
@@ -599,7 +659,12 @@ func (s *capturingTernServer) Start(_ context.Context, req *ternv1.StartRequest)
 	s.mu.Lock()
 	s.startApplyID = req.ApplyId
 	s.startCalled = true
+	s.startCalls++
+	s.startCaller = req.Caller
 	err := s.startErr
+	if s.startHook != nil {
+		err = s.startHook(s.startCalls)
+	}
 	if err != nil {
 		s.mu.Unlock()
 		return nil, err
@@ -615,6 +680,9 @@ func (s *capturingTernServer) Stop(_ context.Context, req *ternv1.StopRequest) (
 	s.stopApplyID = req.ApplyId
 	s.stopCaller = req.Caller
 	s.stopCalls++
+	if s.stopCalls == 1 {
+		s.progressCallsAtFirstStop = s.progressCalls
+	}
 	err := s.stopErr
 	refusal := s.stopRefusal
 	s.mu.Unlock()
@@ -648,14 +716,21 @@ func (s *capturingTernServer) Cutover(_ context.Context, req *ternv1.CutoverRequ
 	s.mu.Lock()
 	s.cutoverApplyID = req.ApplyId
 	s.cutoverCaller = req.Caller
+	s.cutoverReq = &ternv1.CutoverRequest{ApplyId: req.ApplyId, Environment: req.Environment, Caller: req.Caller, ApplyOperationId: req.ApplyOperationId, ApplyOperationIds: slices.Clone(req.ApplyOperationIds), CommandId: req.CommandId}
+	s.cutoverCalls++
 	err := s.cutoverErr
 	accepted := s.cutoverAccepted
 	message := s.cutoverMessage
+	echo := s.cutoverEchoesCommandID
 	s.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
-	return &ternv1.CutoverResponse{Accepted: accepted, ErrorMessage: message}, nil
+	resp := &ternv1.CutoverResponse{Accepted: accepted, ErrorMessage: message}
+	if echo {
+		resp.CommandId = req.CommandId
+	}
+	return resp, nil
 }
 
 func (s *capturingTernServer) SkipRevert(_ context.Context, req *ternv1.SkipRevertRequest) (*ternv1.SkipRevertResponse, error) {
@@ -674,11 +749,20 @@ func (s *capturingTernServer) Revert(_ context.Context, req *ternv1.RevertReques
 
 func (s *capturingTernServer) Progress(_ context.Context, req *ternv1.ProgressRequest) (*ternv1.ProgressResponse, error) {
 	s.mu.Lock()
+	s.progressCalls++
 	s.progressReq = &ternv1.ProgressRequest{
-		ApplyId:     req.ApplyId,
-		Environment: req.Environment,
+		ApplyId:          req.ApplyId,
+		Environment:      req.Environment,
+		ApplyOperationId: req.ApplyOperationId,
 	}
 	s.progressApplyID = req.ApplyId
+	scopedTo := req.ApplyOperationId
+	if s.omitProgressScope {
+		scopedTo = ""
+	}
+	if s.progressScopeEcho != "" {
+		scopedTo = s.progressScopeEcho
+	}
 	ps := s.progressState
 	psSet := s.progressStateSet
 	if len(s.progressStates) > 0 {
@@ -693,6 +777,8 @@ func (s *capturingTernServer) Progress(_ context.Context, req *ternv1.ProgressRe
 	}
 	errorMessage := s.progressError
 	settled := s.progressSettled
+	applyState := s.progressApplyState
+	neverStarts := s.progressNeverStarts
 	err := s.progressErr
 	s.mu.Unlock()
 	if err != nil {
@@ -706,6 +792,9 @@ func (s *capturingTernServer) Progress(_ context.Context, req *ternv1.ProgressRe
 		Tables:                 tables,
 		ErrorMessage:           errorMessage,
 		SettledControlRequests: settled,
+		ApplyOperationId:       scopedTo,
+		ApplyState:             applyState,
+		OperationNeverStarts:   neverStarts,
 	}, nil
 }
 func (s *capturingTernServer) Logs(context.Context, *ternv1.LogsRequest) (*ternv1.LogsResponse, error) {
@@ -722,6 +811,12 @@ func (s *capturingTernServer) startWasCalled() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.startCalled
+}
+
+func (s *capturingTernServer) getProgressCallsAtFirstStop() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.progressCallsAtFirstStop
 }
 
 func (s *capturingTernServer) getStopApplyID() string {
@@ -797,9 +892,16 @@ func (s *capturingTernServer) getProgressRequest() *ternv1.ProgressRequest {
 		return nil
 	}
 	return &ternv1.ProgressRequest{
-		ApplyId:     s.progressReq.ApplyId,
-		Environment: s.progressReq.Environment,
+		ApplyId:          s.progressReq.ApplyId,
+		Environment:      s.progressReq.Environment,
+		ApplyOperationId: s.progressReq.ApplyOperationId,
 	}
+}
+
+func (s *capturingTernServer) getCutoverRequest() *ternv1.CutoverRequest {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cutoverReq
 }
 
 func (s *capturingTernServer) getApplyRequest() *ternv1.ApplyRequest {
@@ -813,8 +915,34 @@ type mockApplyStore struct {
 	storage.ApplyStore
 	apply           *storage.Apply
 	updateErr       error
+	laterUpdateErr  error // returned by every Update after the first successful one
 	updates         []*storage.Apply
 	revertSkippedAt *time.Time
+	// staleRetryableMoves is what MarkStaleApplyRetryable reports, and
+	// staleRetryableErr the error it returns; staleRetryableRequests records
+	// every request it was given.
+	staleRetryableMoves    bool
+	staleRetryableErr      error
+	staleRetryableRequests []storage.StaleRetryableRequest
+}
+
+// MarkStaleApplyRetryable records the request and, when configured to move the
+// apply, writes the transition the real store makes onto the stored apply.
+func (m *mockApplyStore) MarkStaleApplyRetryable(_ context.Context, req storage.StaleRetryableRequest) (bool, error) {
+	m.staleRetryableRequests = append(m.staleRetryableRequests, req)
+	if m.staleRetryableErr != nil {
+		return false, m.staleRetryableErr
+	}
+	if !m.staleRetryableMoves || m.apply == nil {
+		return false, nil
+	}
+	m.apply.State = state.Apply.FailedRetryable
+	m.apply.ErrorMessage = req.ErrorMessage
+	m.apply.CompletedAt = nil
+	m.apply.LeaseOwner = ""
+	m.apply.LeaseToken = ""
+	m.apply.LeaseAcquiredAt = nil
+	return true, nil
 }
 
 func (m *mockApplyStore) SetRevertSkipped(_ context.Context, _ int64, at time.Time) error {
@@ -841,6 +969,9 @@ func (m *mockApplyStore) Update(_ context.Context, apply *storage.Apply) error {
 	if m.updateErr != nil {
 		return m.updateErr
 	}
+	if m.laterUpdateErr != nil && len(m.updates) > 0 {
+		return m.laterUpdateErr
+	}
 	stored := *apply
 	m.apply = &stored
 	m.updates = append(m.updates, &stored)
@@ -862,6 +993,7 @@ type mockTaskStore struct {
 	updated             []*storage.Task
 	upsertedShards      []*storage.Task
 	upsertShardErr      error
+	upsertShardCalls    int
 }
 
 func (m *mockTaskStore) Get(context.Context, string) (*storage.Task, error) {
@@ -907,6 +1039,7 @@ func (m *mockTaskStore) Update(_ context.Context, task *storage.Task) error {
 }
 
 func (m *mockTaskStore) UpsertShardProgress(_ context.Context, task *storage.Task) error {
+	m.upsertShardCalls++
 	if m.upsertShardErr != nil {
 		return m.upsertShardErr
 	}
@@ -919,6 +1052,7 @@ type mockApplyLogStore struct {
 	storage.ApplyLogStore
 	logs        []*storage.ApplyLog
 	recentLimit int
+	lastFilter  storage.ApplyLogFilter
 }
 
 // Append records the line the way the real store does: a cancelled context is
@@ -941,12 +1075,24 @@ func (m *mockApplyLogStore) GetRecentByApply(_ context.Context, _ int64, limit i
 	return m.logs, nil
 }
 
+func (m *mockApplyLogStore) List(_ context.Context, filter storage.ApplyLogFilter) ([]*storage.ApplyLog, error) {
+	m.recentLimit = filter.Limit
+	m.lastFilter = filter
+	return m.logs, nil
+}
+
 type mockPlanStore struct {
 	storage.PlanStore
 	plan *storage.Plan
+	// byID, when set, answers GetByID per plan id instead of returning plan
+	// for every id, for applies whose operations run plans of their own.
+	byID map[int64]*storage.Plan
 }
 
-func (m *mockPlanStore) GetByID(context.Context, int64) (*storage.Plan, error) {
+func (m *mockPlanStore) GetByID(_ context.Context, id int64) (*storage.Plan, error) {
+	if m.byID != nil {
+		return m.byID[id], nil
+	}
 	return m.plan, nil
 }
 
@@ -957,7 +1103,7 @@ type mockStorage struct {
 	tasks           *mockTaskStore
 	plans           *mockPlanStore
 	logs            *mockApplyLogStore
-	controlRequests *testControlRequestStore
+	controlRequests storage.ControlRequestStore
 	operations      *mockApplyOperationStore
 }
 
@@ -969,6 +1115,28 @@ type mockApplyOperationStore struct {
 	ops          map[int64]*storage.ApplyOperation
 	saveErr      error
 	savedResumes []*storage.EngineResumeState
+	// operationIDWriteErr fails any SaveExternalID that carries a remote
+	// operation id, standing in for a pod that dies before that id reaches
+	// storage.
+	operationIDWriteErr error
+	// getByKeyErr fails GetByApplyDeploymentAndOperationKey.
+	getByKeyErr error
+	// markTerminalErr fails MarkTerminal.
+	markTerminalErr error
+	// listErr fails ListByApply.
+	listErr error
+}
+
+func (m *mockApplyOperationStore) GetByApplyDeploymentAndOperationKey(_ context.Context, applyID int64, deployment, operationKey string) (*storage.ApplyOperation, error) {
+	if m.getByKeyErr != nil {
+		return nil, m.getByKeyErr
+	}
+	for _, op := range m.ops {
+		if op.ApplyID == applyID && op.Deployment == deployment && op.OperationKey == operationKey {
+			return op, nil
+		}
+	}
+	return nil, nil
 }
 
 func (m *mockApplyOperationStore) Get(_ context.Context, id int64) (*storage.ApplyOperation, error) {
@@ -979,7 +1147,50 @@ func (m *mockApplyOperationStore) Get(_ context.Context, id int64) (*storage.App
 	return op, nil
 }
 
+// FailedSiblingHaltingOperation mirrors the storage rule over the mock's rows.
+func (m *mockApplyOperationStore) FailedSiblingHaltingOperation(_ context.Context, applyID, operationID int64) (*storage.ApplyOperation, error) {
+	ops := make([]*storage.ApplyOperation, 0, len(m.ops))
+	for _, op := range m.ops {
+		ops = append(ops, op)
+	}
+	return failedSiblingHaltingIn(ops, applyID, operationID), nil
+}
+
+// failedSiblingHaltingIn mirrors the storage rule for test stores: the
+// earliest failed work row of the same deployment and target halts
+// operationID, unless its own on_failure is continue or pause.
+func failedSiblingHaltingIn(ops []*storage.ApplyOperation, applyID, operationID int64) *storage.ApplyOperation {
+	var halted *storage.ApplyOperation
+	for _, op := range ops {
+		if op != nil && op.ID == operationID {
+			halted = op
+		}
+	}
+	if halted == nil || halted.ApplyID != applyID || halted.OperationKind == storage.ApplyOperationKindGroupFinalizer {
+		return nil
+	}
+	if halted.OnFailure == storage.OnFailureContinue || halted.OnFailure == storage.OnFailurePause {
+		return nil
+	}
+	var earliest *storage.ApplyOperation
+	for _, op := range ops {
+		if op == nil || op.ID == operationID || op.ApplyID != applyID || op.Deployment != halted.Deployment || op.Target != halted.Target {
+			continue
+		}
+		if op.OperationKind == storage.ApplyOperationKindGroupFinalizer || !state.IsState(op.State, state.ApplyOperation.Failed) {
+			continue
+		}
+		if earliest == nil || op.ID < earliest.ID {
+			earliest = op
+		}
+	}
+	return earliest
+}
+
 func (m *mockApplyOperationStore) ListByApply(_ context.Context, applyID int64) ([]*storage.ApplyOperation, error) {
+	if m.listErr != nil {
+		return nil, m.listErr
+	}
 	var ops []*storage.ApplyOperation
 	for _, op := range m.ops {
 		if op != nil && op.ApplyID == applyID {
@@ -1013,6 +1224,9 @@ func (m *mockApplyOperationStore) UpdateState(_ context.Context, id int64, newSt
 }
 
 func (m *mockApplyOperationStore) MarkTerminal(_ context.Context, id int64, newState string) error {
+	if m.markTerminalErr != nil {
+		return m.markTerminalErr
+	}
 	op, ok := m.ops[id]
 	if !ok {
 		return storage.ErrApplyOperationNotFound
@@ -1046,21 +1260,22 @@ func (m *mockApplyOperationStore) MarkFailed(_ context.Context, id int64, errMsg
 	return nil
 }
 
-func (m *mockApplyOperationStore) SaveExternalOperationID(_ context.Context, operationID int64, externalOperationID string) error {
-	if m.saveErr != nil {
-		return m.saveErr
-	}
-	op, ok := m.ops[operationID]
+func (m *mockApplyOperationStore) MarkFailedRetryable(_ context.Context, id int64, errMsg string) error {
+	op, ok := m.ops[id]
 	if !ok {
 		return storage.ErrApplyOperationNotFound
 	}
-	op.ExternalOperationID = externalOperationID
+	op.State = state.ApplyOperation.FailedRetryable
+	op.ErrorMessage = errMsg
 	return nil
 }
 
-func (m *mockApplyOperationStore) SaveExternalID(_ context.Context, applyID, operationID int64, externalID string) error {
+func (m *mockApplyOperationStore) SaveExternalID(_ context.Context, applyID, operationID int64, externalID, externalOperationID string) error {
 	if m.saveErr != nil {
 		return m.saveErr
+	}
+	if externalOperationID != "" && m.operationIDWriteErr != nil {
+		return m.operationIDWriteErr
 	}
 	op, ok := m.ops[operationID]
 	if !ok {
@@ -1070,6 +1285,9 @@ func (m *mockApplyOperationStore) SaveExternalID(_ context.Context, applyID, ope
 		return fmt.Errorf("apply_operation %d does not belong to apply %d: %w", operationID, applyID, storage.ErrApplyOperationNotFound)
 	}
 	op.ExternalID = externalID
+	if externalOperationID != "" {
+		op.ExternalOperationID = externalOperationID
+	}
 	return nil
 }
 
@@ -1239,6 +1457,10 @@ func TestGRPCClient_ResumeApplyDispatchesQueuedRemoteApply(t *testing.T) {
 	}
 	client, cleanup := testCapturingGRPCClient(t, server)
 	defer cleanup()
+	client.changeEventApp = func(database string) string {
+		assert.Equal(t, "testdb", database)
+		return "managed-app"
+	}
 
 	apply := &storage.Apply{
 		ID:              7,
@@ -1288,6 +1510,7 @@ func TestGRPCClient_ResumeApplyDispatchesQueuedRemoteApply(t *testing.T) {
 	assert.Equal(t, "testdb", req.Database)
 	assert.Equal(t, "testdb-target", req.Target)
 	assert.Equal(t, "true", req.Options["defer_cutover"])
+	assert.Equal(t, "managed-app", req.Options[changeEventAppOption])
 	require.Len(t, req.DdlChanges, 1)
 	assert.Equal(t, "users", req.DdlChanges[0].TableName)
 	assert.Equal(t, ternv1.ChangeType_CHANGE_TYPE_ALTER, req.DdlChanges[0].ChangeType)
@@ -1296,6 +1519,212 @@ func TestGRPCClient_ResumeApplyDispatchesQueuedRemoteApply(t *testing.T) {
 	require.NotNil(t, progressReq)
 	assert.Equal(t, "remote-dispatched-123", progressReq.ApplyId)
 	assert.Equal(t, "staging", progressReq.Environment)
+}
+
+// A stored task's statement is the input to its next dispatch, not only what
+// the operator surfaces render. A task on a non-primary deployment that took
+// that deployment's own spelling of its reviewed statement during a progress
+// tick, then paused in a retryable failure, is re-dispatched to the same
+// deployment carrying the adopted spelling rather than the primary's reviewed
+// text — the spelling is that deployment's own and has been proven the same
+// change (RV-1).
+func TestGRPCClient_ResumeApplyRedispatchesAdoptedStatementRendering(t *testing.T) {
+	const adopted = `CREATE INDEX idx_recall_consumer_uuid ON "app-region-b".recall USING btree (consumer_uuid)`
+	server := &capturingTernServer{
+		remoteApplyID: "remote-redispatched-recall",
+		progressTables: []*ternv1.TableProgress{{
+			Namespace:       "app",
+			TableName:       "recall",
+			Ddl:             adopted,
+			Status:          state.Task.Completed,
+			PercentComplete: 100,
+		}},
+	}
+	client, cleanup := testCapturingGRPCClient(t, server)
+	defer cleanup()
+
+	apply := &storage.Apply{
+		ID:              81,
+		ApplyIdentifier: "apply-region-b-retry",
+		PlanID:          99,
+		Database:        "app",
+		DatabaseType:    storage.DatabaseTypePostgres,
+		Environment:     "region-b",
+		State:           state.Apply.Pending,
+	}
+	task := &storage.Task{
+		ID:             82,
+		TaskIdentifier: "task-index-recall",
+		ApplyID:        apply.ID,
+		Namespace:      "app",
+		TableName:      "recall",
+		DDL:            adopted,
+		DDLAction:      "create",
+		State:          state.Task.FailedRetryable,
+		ErrorMessage:   "connection reset",
+	}
+	tasks := &mockTaskStore{tasks: []*storage.Task{task}}
+	client.storage = &mockStorage{
+		applies: &mockApplyStore{apply: apply},
+		tasks:   tasks,
+		plans: &mockPlanStore{plan: &storage.Plan{
+			ID:             apply.PlanID,
+			PlanIdentifier: "plan-region-b",
+		}},
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	require.NoError(t, client.ResumeApply(ctx, apply))
+
+	req := server.getApplyRequest()
+	require.NotNil(t, req, "expected the retryable task to be re-dispatched to remote Tern")
+	assert.Equal(t, "app", req.Database)
+	assert.Equal(t, "app", req.Target)
+	assert.Equal(t, "region-b", req.Environment)
+	require.Len(t, req.DdlChanges, 1)
+	assert.Equal(t, adopted, req.DdlChanges[0].Ddl)
+	assert.Equal(t, "recall", req.DdlChanges[0].TableName)
+
+	require.NotEmpty(t, tasks.updated, "expected the retryable task to be reset before dispatch")
+	reset := tasks.updated[0]
+	assert.Equal(t, state.Task.Pending, reset.State)
+	assert.Equal(t, 1, reset.Attempt)
+	assert.Empty(t, reset.ErrorMessage)
+	assert.Equal(t, adopted, reset.DDL)
+}
+
+// A member deployment re-plans the schema files it is handed, against its own
+// catalog, before it applies them. The reviewed `ignore_tables` has to travel
+// with the dispatch for that re-plan to reach the same verdict: a table the
+// repository withheld is live on the member and declared by no schema file, so
+// a member that re-plans without the list proposes dropping it and then fails
+// its own drift check against a plan it can never match. The reviewed
+// `drop_tables` travels for the mirror reason: a member that re-plans without
+// it leaves out the reviewed DROP TABLE and fails the same check.
+func TestGRPCClient_ResumeApplyDispatchCarriesIgnoreAndDropTables(t *testing.T) {
+	server := &capturingTernServer{
+		remoteApplyID: "remote-dispatched-ignore",
+		progressTables: []*ternv1.TableProgress{{
+			Namespace:       "default",
+			TableName:       "users",
+			Status:          state.Task.Completed,
+			PercentComplete: 100,
+		}},
+	}
+	client, cleanup := testCapturingGRPCClient(t, server)
+	defer cleanup()
+
+	apply := &storage.Apply{
+		ID:              7,
+		ApplyIdentifier: "apply-control-queued",
+		PlanID:          99,
+		Database:        "testdb",
+		DatabaseType:    storage.DatabaseTypeMySQL,
+		Environment:     "staging",
+		State:           state.Apply.Pending,
+	}
+	apply.SetOptions(storage.ApplyOptions{Target: "testdb-target"})
+	task := &storage.Task{
+		ID:             11,
+		TaskIdentifier: "task-users",
+		ApplyID:        apply.ID,
+		TableName:      "users",
+		DDL:            "ALTER TABLE users ADD COLUMN email varchar(255)",
+		DDLAction:      "alter",
+		Namespace:      "default",
+		State:          state.Task.Pending,
+	}
+	plan := &storage.Plan{
+		ID:             apply.PlanID,
+		PlanIdentifier: "plan-remote-queued",
+		SchemaFiles: schema.SchemaFiles{
+			"default": {Files: map[string]string{"users.sql": "CREATE TABLE `users` (`id` bigint, `email` varchar(255))"}},
+		},
+		Namespaces: map[string]*storage.NamespacePlanData{"default": {}},
+	}
+	plan.RecordIgnoreTables([]string{"flyway_schema_history", "legacy_audit"})
+	plan.RecordDropTables([]string{"_users_old", "_users_new"})
+	client.storage = &mockStorage{
+		applies: &mockApplyStore{apply: apply},
+		tasks:   &mockTaskStore{tasks: []*storage.Task{task}},
+		plans:   &mockPlanStore{plan: plan},
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	require.NoError(t, client.ResumeApply(ctx, apply))
+
+	req := server.getApplyRequest()
+	require.NotNil(t, req, "expected the queued apply to be dispatched to remote Tern")
+	require.Contains(t, req.SchemaFiles, "default")
+	assert.Contains(t, req.SchemaFiles["default"].GetFiles(), "users.sql",
+		"the schema files the member re-plans are what the exclusions qualify")
+	assert.Equal(t, []string{"flyway_schema_history", "legacy_audit"}, req.IgnoreTables,
+		"the dispatch carries the reviewed entries: without them the member re-plans the withheld tables as drops")
+	assert.Equal(t, []string{"_users_new", "_users_old"}, req.DropTables,
+		"the dispatch carries the reviewed drop list: without it the member's re-plan leaves out the reviewed drops")
+}
+
+// The VSchema-only dispatch is the other hop that hands a plan to a member, and
+// it carries the plan's schema files so a member without the plan locally can
+// materialize one. The withheld tables belong to that materialized plan for the
+// same reason they belong to the DDL dispatch — a plan reconstructed without
+// them judges drift against a different set of tables than the one reviewed.
+func TestGRPCClient_ResumeApplyOperationVSchemaOnlyDispatchCarriesIgnoreTables(t *testing.T) {
+	server := &capturingTernServer{remoteApplyID: "remote-vschema-ignore"}
+	client, cleanup := testCapturingGRPCClient(t, server)
+	defer cleanup()
+
+	apply := &storage.Apply{
+		ID:              9,
+		ApplyIdentifier: "apply-vschema-only",
+		PlanID:          77,
+		Database:        "commerce",
+		DatabaseType:    storage.DatabaseTypeVitess,
+		Environment:     "staging",
+		State:           state.Apply.Pending,
+	}
+	apply.SetOptions(storage.ApplyOptions{Target: "commerce-target"})
+	operationID := int64(61)
+	vschema := `{"sharded":true,"vindexes":{"xxhash":{"type":"xxhash"}}}`
+	plan := &storage.Plan{
+		ID:             apply.PlanID,
+		PlanIdentifier: "plan-vschema-only",
+		SchemaFiles: schema.SchemaFiles{
+			"commerce": {Files: map[string]string{storage.VSchemaArtifactName: vschema}},
+		},
+		Namespaces: map[string]*storage.NamespacePlanData{
+			"commerce": {Artifacts: map[string]string{storage.VSchemaArtifactName: vschema}},
+		},
+	}
+	plan.RecordIgnoreTables([]string{"flyway_schema_history"})
+	client.storage = &mockStorage{
+		applies: &mockApplyStore{apply: apply},
+		tasks:   &mockTaskStore{},
+		plans:   &mockPlanStore{plan: plan},
+		operations: &mockApplyOperationStore{ops: map[int64]*storage.ApplyOperation{
+			operationID: {
+				ID:            operationID,
+				ApplyID:       apply.ID,
+				Deployment:    "commerce-deployment",
+				OperationKind: storage.ApplyOperationKindWork,
+				State:         state.ApplyOperation.Pending,
+			},
+		}},
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	require.NoError(t, client.ResumeApplyOperation(ctx, apply, operationID))
+
+	req := server.getApplyRequest()
+	require.NotNil(t, req, "expected the work operation to dispatch a VSchema apply to remote Tern")
+	require.Contains(t, req.SchemaFiles, "commerce")
+	assert.Contains(t, req.SchemaFiles["commerce"].GetFiles(), storage.VSchemaArtifactName,
+		"the plan a member materializes is built from these files")
+	assert.Equal(t, []string{"flyway_schema_history"}, req.IgnoreTables,
+		"a member materializing its plan from this dispatch records the reviewed entries with it")
 }
 
 // A shard work operation (key "namespace/shard/table") whose tasks carry no
@@ -2037,6 +2466,75 @@ func TestGRPCClient_ResumeApplyOperationDispatchParksBarrierCutoverRemotely(t *t
 		"the automatic barrier decision must not be persisted onto the shared apply options")
 }
 
+// After a data-plane outage, a rollout's parent reads failed_retryable while a
+// sibling target waits for its own retry. This target was already copying when
+// the outage hit, and its redispatch claim moved it back to running. When the
+// data plane reports it parked at the cutover barrier, the drive parks and
+// returns, freeing the target for the cutover claim. It does not keep polling
+// a parked target because the rollout parent reads failed_retryable.
+func TestGRPCClient_ResumeApplyOperationParksRedispatchedOperationUnderRetryableParent(t *testing.T) {
+	server := &capturingTernServer{
+		progressState:    ternv1.State_STATE_WAITING_FOR_CUTOVER,
+		progressStateSet: true,
+		progressTables: []*ternv1.TableProgress{{
+			Namespace:       "default",
+			TableName:       "users",
+			Status:          state.Task.WaitingForCutover,
+			PercentComplete: 100,
+		}},
+	}
+	client, cleanup := testCapturingGRPCClient(t, server)
+	defer cleanup()
+
+	apply := &storage.Apply{
+		ID:              7,
+		ApplyIdentifier: "apply-retryable-parent",
+		PlanID:          99,
+		Database:        "testdb",
+		DatabaseType:    storage.DatabaseTypeMySQL,
+		Environment:     "staging",
+		State:           state.Apply.FailedRetryable,
+	}
+	apply.SetOptions(storage.ApplyOptions{Target: "testdb-target"})
+	operationID := int64(42)
+	siblingID := int64(43)
+	task := &storage.Task{
+		ID:               11,
+		TaskIdentifier:   "task-users",
+		ApplyID:          apply.ID,
+		ApplyOperationID: &operationID,
+		TableName:        "users",
+		DDL:              "ALTER TABLE users ADD COLUMN email varchar(255)",
+		DDLAction:        "alter",
+		Namespace:        "default",
+		State:            state.Task.Running,
+	}
+	applyStore := &mockApplyStore{apply: apply}
+	client.storage = &mockStorage{
+		applies: applyStore,
+		tasks: &mockTaskStore{
+			tasks:           []*storage.Task{task},
+			getByApplyIDErr: errors.New("whole-apply task load must not be used for operation-scoped resume"),
+		},
+		plans: &mockPlanStore{plan: &storage.Plan{ID: apply.PlanID, PlanIdentifier: "plan-retryable-parent"}},
+		operations: &mockApplyOperationStore{ops: map[int64]*storage.ApplyOperation{
+			operationID: {ID: operationID, ApplyID: apply.ID, Deployment: "west", State: state.ApplyOperation.Running,
+				CutoverPolicy: storage.CutoverPolicyBarrier, EngineResumeContext: "remote-op-west-1"},
+			siblingID: {ID: siblingID, ApplyID: apply.ID, Deployment: "east", State: state.ApplyOperation.FailedRetryable,
+				CutoverPolicy: storage.CutoverPolicyBarrier},
+		}},
+		logs: &mockApplyLogStore{},
+	}
+
+	// A generous deadline: the drive must return promptly at the barrier, not
+	// run until the deadline.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, client.ResumeApplyOperation(ctx, apply, operationID))
+	assert.Equal(t, state.Task.WaitingForCutover, task.State, "the target's task records the barrier")
+	assert.Empty(t, applyStore.updates, "the rollout parent is owned by the projection, so the drive never writes it")
+}
+
 func TestGRPCClient_ResumeApplyOperationDispatchDoesNotDeferRollingCutover(t *testing.T) {
 	// A multi-deployment apply under the default rolling policy serializes copy
 	// and cutover per deployment, so its copy drive must NOT defer cutover — the
@@ -2426,10 +2924,12 @@ func TestGRPCClient_ResumeApplyCancelsUndispatchedApply(t *testing.T) {
 		controlRequests: controlRequests,
 	}
 
+	reader := newTernMetricsReader(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 	require.NoError(t, client.ResumeApply(ctx, apply))
 
+	assert.Equal(t, int64(-1), activeAppliesDelta(t, reader), "the cancel releases the apply from the active-apply gauge")
 	assert.Empty(t, server.getCancelApplyID(), "no remote cancel should be sent for an undispatched apply")
 	assert.Empty(t, server.getApplyRequest(), "an apply cancelled before dispatch must never be dispatched")
 	assert.Equal(t, state.Apply.Cancelled, apply.State)
@@ -2438,6 +2938,58 @@ func TestGRPCClient_ResumeApplyCancelsUndispatchedApply(t *testing.T) {
 	cancelReq, err := controlRequests.GetPending(t.Context(), apply.ID, storage.ControlOperationCancel)
 	require.NoError(t, err)
 	assert.Nil(t, cancelReq, "the cancel request must be completed, not left pending for the next claim")
+}
+
+func TestGRPCClient_ResumeApplyStopsUndispatchedApply(t *testing.T) {
+	// An apply stopped before it was ever dispatched has no remote apply to
+	// address. The drive settles it in control-plane storage — the apply row
+	// stopped and the durable stop request completed — and sends nothing to
+	// the data plane.
+	server := &capturingTernServer{}
+	client, cleanup := testCapturingGRPCClient(t, server)
+	defer cleanup()
+
+	apply := &storage.Apply{
+		ID:              6,
+		ApplyIdentifier: "apply-undispatched-stop",
+		PlanID:          99,
+		Database:        "testdb",
+		DatabaseType:    storage.DatabaseTypeMySQL,
+		Environment:     "staging",
+		State:           state.Apply.Pending,
+	}
+	task := &storage.Task{
+		ID:             11,
+		TaskIdentifier: "task-users",
+		ApplyID:        apply.ID,
+		TableName:      "users",
+		State:          state.Task.Pending,
+	}
+	controlRequests := &testControlRequestStore{requests: []*storage.ApplyControlRequest{{
+		ApplyID:     apply.ID,
+		Operation:   storage.ControlOperationStop,
+		Status:      storage.ControlRequestPending,
+		RequestedBy: "cli:alice",
+	}}}
+	client.storage = &mockStorage{
+		applies:         &mockApplyStore{apply: apply},
+		tasks:           &mockTaskStore{tasks: []*storage.Task{task}},
+		logs:            &mockApplyLogStore{},
+		controlRequests: controlRequests,
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	require.NoError(t, client.ResumeApply(ctx, apply))
+
+	assert.Empty(t, server.getStopApplyID(), "no remote stop should be sent for an undispatched apply")
+	assert.Empty(t, server.getApplyRequest(), "an apply stopped before dispatch must not be dispatched")
+	assert.Equal(t, state.Apply.Stopped, apply.State)
+
+	stopReq, err := controlRequests.GetByOperation(t.Context(), apply.ID, storage.ControlOperationStop)
+	require.NoError(t, err)
+	require.NotNil(t, stopReq)
+	assert.Equal(t, storage.ControlRequestCompleted, stopReq.Status, "the stop request must be completed, not left pending for the next claim")
 }
 
 func TestGRPCClient_ResumeApplyOperationCancelsUndispatchedOperationWithoutCompletingApplyCancel(t *testing.T) {
@@ -2621,188 +3173,128 @@ func TestGRPCClient_ResumeApplyOperationCancelsOperationStoppedBeforeDispatch(t 
 	assert.NotNil(t, cancelReq, "the apply-level cancel request must remain pending for sibling operations")
 }
 
-func TestGRPCClient_ResumeApplyAmbiguousDispatchResolvesPendingCancel(t *testing.T) {
-	// An apply that is running with no remote apply id may or may not have
-	// created a remote apply whose dispatch response was lost, so a pending
-	// cancel cannot be satisfied locally without risking an orphan. The drive
-	// leaves the cancel to the dispatch ambiguity guard, which fails the apply
-	// closed and fails the pending cancel with the same message — a failed apply
-	// is never claimed again, so nothing later could answer the request, and the
-	// operator must see the rejection rather than a command pending forever.
-	server := &capturingTernServer{}
-	client, cleanup := testCapturingGRPCClient(t, server)
-	defer cleanup()
-
-	apply := &storage.Apply{
-		ID:              9,
-		ApplyIdentifier: "apply-ambiguous-cancel",
-		PlanID:          99,
-		Database:        "testdb",
-		DatabaseType:    storage.DatabaseTypeMySQL,
-		Environment:     "staging",
-		State:           state.Apply.Running,
+func TestGRPCClient_ResumeApplyLostDispatchDeliversPendingControlRequests(t *testing.T) {
+	// An apply running with no remote apply id may have a remote apply whose
+	// dispatch response was lost, so a pending stop or cancel cannot be
+	// satisfied locally: that would report the change stopped or cancelled
+	// while it kept running on the target. The drive re-sends the dispatch under
+	// its original key, recovers the remote apply id, and delivers the
+	// operator's command to the remote apply that actually exists. Cancel is
+	// the stronger intent, so it is delivered first when both are pending.
+	// The remote apply here has already completed, so each request settles on
+	// that real outcome: a stop is satisfied by the finished change, and a
+	// cancel is refused because the change is already live on the target.
+	cancelTooLate := "the schema change completed before the cancel could take effect"
+	testCases := []struct {
+		name         string
+		requests     []storage.ControlOperation
+		wantCancelID string
+		wantStopID   string
+		wantStatus   map[storage.ControlOperation]storage.ControlRequestStatus
+		wantMessage  map[storage.ControlOperation]string
+	}{
+		{
+			name:         "cancel",
+			requests:     []storage.ControlOperation{storage.ControlOperationCancel},
+			wantCancelID: "remote-recovered",
+			wantStatus:   map[storage.ControlOperation]storage.ControlRequestStatus{storage.ControlOperationCancel: storage.ControlRequestFailed},
+			wantMessage:  map[storage.ControlOperation]string{storage.ControlOperationCancel: cancelTooLate},
+		},
+		{
+			name:       "stop",
+			requests:   []storage.ControlOperation{storage.ControlOperationStop},
+			wantStopID: "remote-recovered",
+			wantStatus: map[storage.ControlOperation]storage.ControlRequestStatus{storage.ControlOperationStop: storage.ControlRequestCompleted},
+		},
+		{
+			name:         "cancel and stop",
+			requests:     []storage.ControlOperation{storage.ControlOperationCancel, storage.ControlOperationStop},
+			wantCancelID: "remote-recovered",
+			wantStatus: map[storage.ControlOperation]storage.ControlRequestStatus{
+				storage.ControlOperationCancel: storage.ControlRequestFailed,
+				storage.ControlOperationStop:   storage.ControlRequestCompleted,
+			},
+			wantMessage: map[storage.ControlOperation]string{storage.ControlOperationCancel: cancelTooLate},
+		},
 	}
-	task := &storage.Task{
-		ID:             11,
-		TaskIdentifier: "task-users",
-		ApplyID:        apply.ID,
-		TableName:      "users",
-		State:          state.Task.Running,
-	}
-	controlRequests := &testControlRequestStore{requests: []*storage.ApplyControlRequest{{
-		ApplyID:     apply.ID,
-		Operation:   storage.ControlOperationCancel,
-		Status:      storage.ControlRequestPending,
-		RequestedBy: "cli:alice",
-	}}}
-	client.storage = &mockStorage{
-		applies:         &mockApplyStore{apply: apply},
-		tasks:           &mockTaskStore{tasks: []*storage.Task{task}},
-		logs:            &mockApplyLogStore{},
-		controlRequests: controlRequests,
-	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := &capturingTernServer{remoteApplyID: "remote-recovered"}
+			client, cleanup := testCapturingGRPCClient(t, server)
+			defer cleanup()
 
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-	defer cancel()
+			apply := &storage.Apply{
+				ID:              9,
+				ApplyIdentifier: "apply-lost-dispatch-control",
+				PlanID:          99,
+				Database:        "testdb",
+				DatabaseType:    storage.DatabaseTypeMySQL,
+				Environment:     "staging",
+				State:           state.Apply.Running,
+			}
+			task := &storage.Task{
+				ID:             11,
+				TaskIdentifier: "task-users",
+				ApplyID:        apply.ID,
+				TableName:      "users",
+				State:          state.Task.Running,
+			}
+			controlRequests := &testControlRequestStore{}
+			for _, op := range tc.requests {
+				controlRequests.requests = append(controlRequests.requests, &storage.ApplyControlRequest{
+					ApplyID:     apply.ID,
+					Operation:   op,
+					Status:      storage.ControlRequestPending,
+					RequestedBy: "cli:alice",
+				})
+			}
+			client.storage = &mockStorage{
+				applies:         &mockApplyStore{apply: apply},
+				tasks:           &mockTaskStore{tasks: []*storage.Task{task}},
+				logs:            &mockApplyLogStore{},
+				controlRequests: controlRequests,
+				plans:           &mockPlanStore{plan: &storage.Plan{ID: apply.PlanID, PlanIdentifier: "plan-lost-dispatch-control"}},
+			}
 
-	err := client.ResumeApply(ctx, apply)
-	require.Error(t, err, "the ambiguity guard fails the apply closed rather than cancelling work it cannot account for")
-	assert.Empty(t, server.getCancelApplyID(), "no remote cancel is addressable without a remote apply id")
-	assert.Equal(t, state.Apply.Failed, apply.State)
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
 
-	cancelReq, err := controlRequests.GetByOperation(t.Context(), apply.ID, storage.ControlOperationCancel)
-	require.NoError(t, err)
-	require.NotNil(t, cancelReq)
-	assert.Equal(t, storage.ControlRequestFailed, cancelReq.Status, "the guard must fail the pending cancel so the operator sees the rejection")
-	assert.Contains(t, cancelReq.ErrorMessage, "remote dispatch state is ambiguous")
-}
+			require.NoError(t, client.ResumeApply(ctx, apply))
 
-func TestGRPCClient_ResumeApplyAmbiguousDispatchResolvesPendingStop(t *testing.T) {
-	// A stop carries the same orphan risk as a cancel: an apply running with no
-	// remote apply id may already have a remote apply the control plane cannot
-	// see, and settling the stop locally would report the change stopped while it
-	// ran on to cutover — with the apply left terminal, nothing would ever
-	// revisit it. The drive leaves the stop to the dispatch ambiguity guard,
-	// which fails the apply closed and fails the pending stop with the same
-	// message, since a failed apply is never claimed again.
-	server := &capturingTernServer{}
-	client, cleanup := testCapturingGRPCClient(t, server)
-	defer cleanup()
-
-	apply := &storage.Apply{
-		ID:              9,
-		ApplyIdentifier: "apply-ambiguous-stop",
-		PlanID:          99,
-		Database:        "testdb",
-		DatabaseType:    storage.DatabaseTypeMySQL,
-		Environment:     "staging",
-		State:           state.Apply.Running,
-	}
-	task := &storage.Task{
-		ID:             11,
-		TaskIdentifier: "task-users",
-		ApplyID:        apply.ID,
-		TableName:      "users",
-		State:          state.Task.Running,
-	}
-	controlRequests := &testControlRequestStore{requests: []*storage.ApplyControlRequest{{
-		ApplyID:     apply.ID,
-		Operation:   storage.ControlOperationStop,
-		Status:      storage.ControlRequestPending,
-		RequestedBy: "cli:alice",
-	}}}
-	client.storage = &mockStorage{
-		applies:         &mockApplyStore{apply: apply},
-		tasks:           &mockTaskStore{tasks: []*storage.Task{task}},
-		logs:            &mockApplyLogStore{},
-		controlRequests: controlRequests,
-	}
-
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-	defer cancel()
-
-	err := client.ResumeApply(ctx, apply)
-	require.Error(t, err, "the ambiguity guard fails the apply closed rather than reporting a stop it cannot account for")
-	assert.Empty(t, server.getStopApplyID(), "no remote stop is addressable without a remote apply id")
-	assert.Equal(t, state.Apply.Failed, apply.State, "the apply must not be recorded stopped while remote work may still be running")
-	assert.Equal(t, state.Task.Failed, task.State)
-
-	stopReq, err := controlRequests.GetByOperation(t.Context(), apply.ID, storage.ControlOperationStop)
-	require.NoError(t, err)
-	require.NotNil(t, stopReq)
-	assert.Equal(t, storage.ControlRequestFailed, stopReq.Status, "the guard must fail the pending stop so the operator sees the rejection")
-	assert.Contains(t, stopReq.ErrorMessage, "remote dispatch state is ambiguous")
-}
-
-func TestGRPCClient_ResumeApplyAmbiguousDispatchResolvesPendingCancelAndStop(t *testing.T) {
-	// An operator who cancels an unresponsive apply and then stops it leaves both
-	// requests pending. The drive processes cancel first, so a stop path that
-	// settled locally would take over from the unhandled cancel and route around
-	// the dispatch ambiguity guard entirely. Both requests must defer to the
-	// guard, and the guard must fail both once it has failed the apply closed.
-	server := &capturingTernServer{}
-	client, cleanup := testCapturingGRPCClient(t, server)
-	defer cleanup()
-
-	apply := &storage.Apply{
-		ID:              9,
-		ApplyIdentifier: "apply-ambiguous-cancel-stop",
-		PlanID:          99,
-		Database:        "testdb",
-		DatabaseType:    storage.DatabaseTypeMySQL,
-		Environment:     "staging",
-		State:           state.Apply.Running,
-	}
-	task := &storage.Task{
-		ID:             11,
-		TaskIdentifier: "task-users",
-		ApplyID:        apply.ID,
-		TableName:      "users",
-		State:          state.Task.Running,
-	}
-	controlRequests := &testControlRequestStore{requests: []*storage.ApplyControlRequest{
-		{ApplyID: apply.ID, Operation: storage.ControlOperationCancel, Status: storage.ControlRequestPending, RequestedBy: "cli:alice"},
-		{ApplyID: apply.ID, Operation: storage.ControlOperationStop, Status: storage.ControlRequestPending, RequestedBy: "cli:alice"},
-	}}
-	client.storage = &mockStorage{
-		applies:         &mockApplyStore{apply: apply},
-		tasks:           &mockTaskStore{tasks: []*storage.Task{task}},
-		logs:            &mockApplyLogStore{},
-		controlRequests: controlRequests,
-	}
-
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-	defer cancel()
-
-	err := client.ResumeApply(ctx, apply)
-	require.Error(t, err, "a second pending request must not carry the drive past the ambiguity guard")
-	assert.Equal(t, state.Apply.Failed, apply.State)
-	assert.Empty(t, server.getCancelApplyID())
-	assert.Empty(t, server.getStopApplyID())
-
-	for _, op := range []storage.ControlOperation{storage.ControlOperationCancel, storage.ControlOperationStop} {
-		req, err := controlRequests.GetByOperation(t.Context(), apply.ID, op)
-		require.NoError(t, err)
-		require.NotNilf(t, req, "the %s request must exist", op)
-		assert.Equalf(t, storage.ControlRequestFailed, req.Status, "the guard must fail the pending %s request so the operator sees the rejection", op)
-		assert.Contains(t, req.ErrorMessage, "remote dispatch state is ambiguous")
+			req := server.getApplyRequest()
+			require.NotNil(t, req, "the drive must re-send the dispatch rather than settle the request locally")
+			assert.Equal(t, remoteApplyIdempotencyKey(apply, wholeApplyTaskScope()), req.IdempotencyKey)
+			assert.Equal(t, "remote-recovered", apply.ExternalID)
+			assert.Equal(t, state.Apply.Completed, apply.State)
+			assert.Equal(t, tc.wantCancelID, server.getCancelApplyID())
+			assert.Equal(t, tc.wantStopID, server.getStopApplyID())
+			for _, op := range tc.requests {
+				got, err := controlRequests.GetByOperation(t.Context(), apply.ID, op)
+				require.NoError(t, err)
+				require.NotNilf(t, got, "the %s request must exist", op)
+				assert.Equalf(t, tc.wantStatus[op], got.Status, "the %s request must settle on the remote apply's outcome", op)
+				assert.Containsf(t, got.ErrorMessage, tc.wantMessage[op], "the %s request message", op)
+				assert.NotContainsf(t, got.ErrorMessage, "ambiguous", "the %s request must settle on a real outcome", op)
+			}
+		})
 	}
 }
 
-func TestGRPCClient_ResumeApplyOperationAmbiguousDispatchLeavesApplyCancelPending(t *testing.T) {
-	// An operation recorded past its first dispatch with no remote apply id is
-	// the ambiguous lost-dispatch shape, and the guard fails that operation
-	// closed. The apply-level cancel request is shared across deployments, so
-	// the guard must leave it pending: a sibling with its own remote apply still
-	// needs to observe the command, and the operator projection settles the
-	// request once the parent apply derives terminal.
-	server := &capturingTernServer{}
+func TestGRPCClient_ResumeApplyOperationLostDispatchLeavesApplyCancelPending(t *testing.T) {
+	// An operation recorded past its first dispatch with no remote apply id may
+	// have a remote apply whose dispatch response was lost. The drive re-sends
+	// the operation's dispatch under its deployment's unchanged key and stores
+	// the remote apply id on the operation. The apply-level cancel request is
+	// shared across deployments, so the drive leaves it pending: a sibling with
+	// its own remote apply still needs to observe the command, and the operator
+	// projection settles the request once the parent apply derives terminal.
+	server := &capturingTernServer{remoteApplyID: "remote-west"}
 	client, cleanup := testCapturingGRPCClient(t, server)
 	defer cleanup()
 
 	apply := &storage.Apply{
 		ID:              7,
-		ApplyIdentifier: "apply-multi-op-ambiguous-cancel",
+		ApplyIdentifier: "apply-multi-op-lost-dispatch-cancel",
 		PlanID:          99,
 		Database:        "testdb",
 		DatabaseType:    storage.DatabaseTypeMySQL,
@@ -2835,14 +3327,22 @@ func TestGRPCClient_ResumeApplyOperationAmbiguousDispatchLeavesApplyCancelPendin
 		logs:            &mockApplyLogStore{},
 		controlRequests: controlRequests,
 		operations:      operationStore,
+		plans:           &mockPlanStore{plan: &storage.Plan{ID: apply.PlanID, PlanIdentifier: "plan-multi-op-lost-dispatch"}},
 	}
 
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 
-	err := client.ResumeApplyOperation(ctx, apply, operationID)
-	require.Error(t, err, "the ambiguity guard fails the operation closed rather than cancelling work it cannot account for")
-	assert.Empty(t, server.getCancelApplyID(), "no remote cancel is addressable without a remote apply id")
+	require.NoError(t, client.ResumeApplyOperation(ctx, apply, operationID))
+
+	req := server.getApplyRequest()
+	require.NotNil(t, req, "the drive must re-send the operation's dispatch")
+	scope, err := client.loadOperationApplyTaskScope(t.Context(), apply, operationID)
+	require.NoError(t, err)
+	assert.Equal(t, remoteApplyIdempotencyKey(apply, scope), req.IdempotencyKey, "the re-sent dispatch must carry the deployment's unchanged key")
+	assert.Equal(t, "remote-west", operationStore.ops[operationID].ExternalID)
+	assert.Equal(t, "remote-east", operationStore.ops[siblingID].EngineResumeContext, "the sibling's remote id must be untouched")
+	assert.Equal(t, "remote-west", server.getCancelApplyID(), "the cancel must reach the recovered remote apply")
 
 	cancelReq, err := controlRequests.GetPending(t.Context(), apply.ID, storage.ControlOperationCancel)
 	require.NoError(t, err)
@@ -2997,9 +3497,9 @@ func TestGRPCClient_DriverForwardsTheOperatorOnStopAndCancel(t *testing.T) {
 		apply := newApply("apply-grpc-cancel-caller", "remote-grpc-cancel-caller")
 		client.storage = newStorage(apply, storage.ControlOperationCancel)
 
-		handled, err := client.processPendingCancelControlRequest(t.Context(), apply, wholeApplyTaskScope())
+		standDown, err := client.processPendingCancelControlRequest(t.Context(), apply, wholeApplyTaskScope())
 		require.NoError(t, err)
-		require.True(t, handled)
+		require.True(t, standDown)
 		assert.Equal(t, "cli:alice", server.getCancelCaller(),
 			"the data plane must record the operator who issued the cancel, not the forwarding path")
 	})
@@ -3052,9 +3552,9 @@ func TestGRPCClient_ProcessPendingCancelControlRequestCompletesWholeApply(t *tes
 		controlRequests: controlRequests,
 	}
 
-	handled, err := client.processPendingCancelControlRequest(t.Context(), apply, wholeApplyTaskScope())
+	standDown, err := client.processPendingCancelControlRequest(t.Context(), apply, wholeApplyTaskScope())
 	require.NoError(t, err)
-	assert.True(t, handled)
+	assert.True(t, standDown)
 	assert.Equal(t, "remote-grpc-cancel", server.getCancelApplyID())
 	assert.Equal(t, state.Apply.Cancelled, applyStore.apply.State)
 	assert.Equal(t, state.Task.Cancelled, task.State)
@@ -3151,9 +3651,9 @@ func TestGRPCClient_CancelPathMirrorsSettledControlRejections(t *testing.T) {
 		controlRequests: controlRequests,
 	}
 
-	handled, err := client.processPendingCancelControlRequest(t.Context(), apply, wholeApplyTaskScope())
+	standDown, err := client.processPendingCancelControlRequest(t.Context(), apply, wholeApplyTaskScope())
 	require.NoError(t, err)
-	require.True(t, handled)
+	require.True(t, standDown)
 
 	rejected, err := controlRequests.GetByOperation(t.Context(), apply.ID, storage.ControlOperationRevert)
 	require.NoError(t, err)
@@ -3222,9 +3722,9 @@ func TestGRPCClient_ProcessPendingCancelOperationLeavesApplyCancelPending(t *tes
 	}
 	scope := applyTaskScope{applyOperationID: operationID, operation: operation, multiOperation: true}
 
-	handled, err := client.processPendingCancelControlRequest(t.Context(), apply, scope)
+	standDown, err := client.processPendingCancelControlRequest(t.Context(), apply, scope)
 	require.NoError(t, err)
-	assert.True(t, handled)
+	assert.True(t, standDown)
 	assert.Equal(t, "remote-op-west", server.getCancelApplyID())
 	assert.Equal(t, state.Task.Cancelled, task.State)
 	assert.Equal(t, state.Apply.Running, apply.State)
@@ -3287,9 +3787,9 @@ func TestGRPCClient_ProcessPendingCancelReconcilesAlreadyTerminalRemote(t *testi
 		controlRequests: controlRequests,
 	}
 
-	handled, err := client.processPendingCancelControlRequest(t.Context(), apply, wholeApplyTaskScope())
+	standDown, err := client.processPendingCancelControlRequest(t.Context(), apply, wholeApplyTaskScope())
 	require.NoError(t, err)
-	assert.True(t, handled)
+	assert.True(t, standDown)
 	assert.Equal(t, state.Apply.Cancelled, applyStore.apply.State)
 	assert.Equal(t, state.Task.Cancelled, task.State)
 	assert.True(t, hasLogEvent(logs.logs, storage.LogEventCancelRequested))
@@ -3340,9 +3840,9 @@ func TestGRPCClient_ProcessPendingCancelKeepsRequestWhenRemoteStillActive(t *tes
 		controlRequests: controlRequests,
 	}
 
-	handled, err := client.processPendingCancelControlRequest(t.Context(), apply, wholeApplyTaskScope())
+	standDown, err := client.processPendingCancelControlRequest(t.Context(), apply, wholeApplyTaskScope())
 	require.Error(t, err)
-	assert.True(t, handled)
+	assert.True(t, standDown)
 	assert.Equal(t, state.Apply.Running, applyStore.apply.State)
 	cancelReq, getErr := controlRequests.GetPending(t.Context(), apply.ID, storage.ControlOperationCancel)
 	require.NoError(t, getErr)
@@ -3408,9 +3908,9 @@ func TestGRPCClient_ProcessPendingCancelAlreadyTerminalRemoteLeavesApplyCancelPe
 	}
 	scope := applyTaskScope{applyOperationID: operationID, operation: operation, multiOperation: true}
 
-	handled, err := client.processPendingCancelControlRequest(t.Context(), apply, scope)
+	standDown, err := client.processPendingCancelControlRequest(t.Context(), apply, scope)
 	require.NoError(t, err)
-	assert.True(t, handled)
+	assert.True(t, standDown)
 	assert.Equal(t, state.Task.Cancelled, task.State)
 	assert.Equal(t, state.Apply.Running, apply.State)
 	cancelReq, err := controlRequests.GetPending(t.Context(), apply.ID, storage.ControlOperationCancel)
@@ -3462,9 +3962,9 @@ func TestGRPCClient_ProcessPendingCancelKeepsRequestWhenRemoteStopped(t *testing
 		controlRequests: controlRequests,
 	}
 
-	handled, err := client.processPendingCancelControlRequest(t.Context(), apply, wholeApplyTaskScope())
+	standDown, err := client.processPendingCancelControlRequest(t.Context(), apply, wholeApplyTaskScope())
 	require.Error(t, err)
-	assert.True(t, handled)
+	assert.True(t, standDown)
 	assert.Equal(t, state.Apply.Stopped, applyStore.apply.State)
 	cancelReq, getErr := controlRequests.GetPending(t.Context(), apply.ID, storage.ControlOperationCancel)
 	require.NoError(t, getErr)
@@ -3475,7 +3975,7 @@ func TestGRPCClient_ProcessPendingCancelStaysPendingWhileAcceptedRemoteStillStop
 	// The success-path counterpart of the stopped-remote guard: the remote
 	// accepts the Cancel and stores it durably, but its progress still reads
 	// stopped — the cancel has not taken effect there yet. The request must
-	// stay pending (handled=false) so a later drive reconciles once the
+	// stay pending (standDown=false) so a later drive reconciles once the
 	// remote's own driver consumes the cancel; completing it here would
 	// freeze the stored apply at stopped after the remote cancels.
 	server := &capturingTernServer{
@@ -3515,9 +4015,9 @@ func TestGRPCClient_ProcessPendingCancelStaysPendingWhileAcceptedRemoteStillStop
 		controlRequests: controlRequests,
 	}
 
-	handled, err := client.processPendingCancelControlRequest(t.Context(), apply, wholeApplyTaskScope())
+	standDown, err := client.processPendingCancelControlRequest(t.Context(), apply, wholeApplyTaskScope())
 	require.NoError(t, err)
-	assert.False(t, handled, "a stopped remote keeps the accepted cancel pending; the drive must not complete it")
+	assert.False(t, standDown, "a stopped remote keeps the accepted cancel pending; the drive must not complete it")
 	assert.Equal(t, 1, server.getCancelCalls(), "the cancel must be forwarded to the remote")
 	assert.Equal(t, state.Apply.Stopped, applyStore.apply.State)
 	cancelReq, getErr := controlRequests.GetPending(t.Context(), apply.ID, storage.ControlOperationCancel)
@@ -3578,9 +4078,9 @@ func TestGRPCClient_ProcessPendingCancelSyncsTasksWhenCancelStepObservesRemoteSt
 		controlRequests: controlRequests,
 	}
 
-	handled, err := client.processPendingCancelControlRequest(t.Context(), apply, wholeApplyTaskScope())
+	standDown, err := client.processPendingCancelControlRequest(t.Context(), apply, wholeApplyTaskScope())
 	require.NoError(t, err)
-	assert.False(t, handled, "a stopped remote keeps the accepted cancel pending; the drive must not complete it")
+	assert.False(t, standDown, "a stopped remote keeps the accepted cancel pending; the drive must not complete it")
 	assert.Equal(t, state.Apply.Stopped, applyStore.apply.State, "the parent apply must be persisted with the stopped snapshot")
 	assert.Equal(t, state.Task.Stopped, task.State, "the stored task must be synced to the remote's stopped state alongside the parent")
 	cancelReq, getErr := controlRequests.GetPending(t.Context(), apply.ID, storage.ControlOperationCancel)
@@ -3654,9 +4154,9 @@ func TestGRPCClient_ProcessPendingCancelReconcilesCompletedRemote(t *testing.T) 
 	// A cancel can lose the race against the remote finishing: the remote
 	// settles completed before the cancel lands, and the re-sent Cancel is
 	// rejected as already terminal. The reconcile must adopt the remote's
-	// actual outcome — completed, not cancelled — and record which remote
-	// terminal state settled the request so operators reading the apply log
-	// are not misled into thinking the cancel won.
+	// actual outcome — completed, not cancelled — and resolve the operator's
+	// cancel as a command that did not take effect, so neither the apply log
+	// nor the PR comment implies the cancel won.
 	server := &capturingTernServer{
 		cancelErr:        status.Error(codes.Internal, "apply remote-grpc-cancel is already terminal (state: completed)"),
 		progressState:    ternv1.State_STATE_COMPLETED,
@@ -3704,20 +4204,29 @@ func TestGRPCClient_ProcessPendingCancelReconcilesCompletedRemote(t *testing.T) 
 		controlRequests: controlRequests,
 	}
 
-	handled, err := client.processPendingCancelControlRequest(t.Context(), apply, wholeApplyTaskScope())
+	standDown, err := client.processPendingCancelControlRequest(t.Context(), apply, wholeApplyTaskScope())
 	require.NoError(t, err)
-	assert.True(t, handled)
+	assert.True(t, standDown)
 	assert.Equal(t, state.Apply.Completed, applyStore.apply.State)
 	cancelReq, err := controlRequests.GetPending(t.Context(), apply.ID, storage.ControlOperationCancel)
 	require.NoError(t, err)
 	assert.Nil(t, cancelReq)
-	var eventMessage string
+	settled, err := controlRequests.GetByOperation(t.Context(), apply.ID, storage.ControlOperationCancel)
+	require.NoError(t, err)
+	require.NotNil(t, settled)
+	assert.Equal(t, storage.ControlRequestFailed, settled.Status,
+		"a cancel the remote outran did not take effect, so it must resolve as a rejection the PR comment can surface")
+	assert.Contains(t, settled.ErrorMessage, "the schema change completed before the cancel could take effect")
+	var event *storage.ApplyLog
 	for _, log := range logs.logs {
 		if log.EventType == storage.LogEventCancelRequested {
-			eventMessage = log.Message
+			event = log
 		}
 	}
-	assert.Contains(t, eventMessage, fmt.Sprintf("remote state: %s", state.Apply.Completed))
+	require.NotNil(t, event)
+	assert.Equal(t, storage.LogLevelWarn, event.Level)
+	assert.Contains(t, event.Message, "Cancel did not take effect")
+	assert.Contains(t, event.Message, "(caller: cli:alice)")
 }
 
 func TestGRPCClient_ProcessPendingCancelReconcilesFailedRemoteWithErrorMessage(t *testing.T) {
@@ -3771,14 +4280,21 @@ func TestGRPCClient_ProcessPendingCancelReconcilesFailedRemoteWithErrorMessage(t
 		controlRequests: controlRequests,
 	}
 
-	handled, err := client.processPendingCancelControlRequest(t.Context(), apply, wholeApplyTaskScope())
+	standDown, err := client.processPendingCancelControlRequest(t.Context(), apply, wholeApplyTaskScope())
 	require.NoError(t, err)
-	assert.True(t, handled)
+	assert.True(t, standDown)
 	assert.Equal(t, state.Apply.Failed, applyStore.apply.State)
 	assert.Equal(t, "copy row chunk: disk full", applyStore.apply.ErrorMessage)
-	cancelReq, err := controlRequests.GetPending(t.Context(), apply.ID, storage.ControlOperationCancel)
+	pending, err := controlRequests.GetPending(t.Context(), apply.ID, storage.ControlOperationCancel)
 	require.NoError(t, err)
-	assert.Nil(t, cancelReq)
+	assert.Nil(t, pending)
+	cancelReq, err := controlRequests.GetByOperation(t.Context(), apply.ID, storage.ControlOperationCancel)
+	require.NoError(t, err)
+	require.NotNil(t, cancelReq)
+	assert.Equal(t, storage.ControlRequestFailed, cancelReq.Status,
+		"the remote failed before the cancel landed, so the command did not take effect")
+	assert.Contains(t, cancelReq.ErrorMessage, "before the cancel could take effect",
+		"the stored reason is what the operator reads back when they look for the command's effect")
 }
 
 func TestGRPCClient_ProcessPendingCancelProgressFailureKeepsRequestPending(t *testing.T) {
@@ -3818,9 +4334,9 @@ func TestGRPCClient_ProcessPendingCancelProgressFailureKeepsRequestPending(t *te
 		controlRequests: controlRequests,
 	}
 
-	handled, err := client.processPendingCancelControlRequest(t.Context(), apply, wholeApplyTaskScope())
+	standDown, err := client.processPendingCancelControlRequest(t.Context(), apply, wholeApplyTaskScope())
 	require.Error(t, err)
-	assert.True(t, handled)
+	assert.True(t, standDown)
 	assert.Equal(t, state.Apply.Running, applyStore.apply.State)
 	cancelReq, getErr := controlRequests.GetPending(t.Context(), apply.ID, storage.ControlOperationCancel)
 	require.NoError(t, getErr)
@@ -4560,7 +5076,8 @@ func TestGRPCClient_ResumeApplyLogsRemoteLifecycle(t *testing.T) {
 		messages = append(messages, log.Message)
 	}
 	assert.Contains(t, messages, "Apply dispatched to remote Tern: target=testdb-target deployment=us-west remote_apply_id=remote-lifecycle-123")
-	assert.Contains(t, messages, "Remote task users changed state: pending -> completed")
+	assert.True(t, hasStateTransitionLog(logs.logs, "Remote task users changed state", state.Task.Pending, state.Task.Completed),
+		"expected the remote task transition in logs: %v", messages)
 	assert.True(t, hasLogMessageContaining(logs.logs, "Remote apply reached terminal state: completed"),
 		"expected final remote apply state in logs: %v", messages)
 	assert.Equal(t, state.Task.Completed, task.State)
@@ -5168,6 +5685,18 @@ func TestApplyStateFromRemoteProgress(t *testing.T) {
 			},
 			expected: state.Apply.CuttingOver,
 		},
+		{
+			name:        "a cutover the data plane started after an unanswered call advances a restored waiting_for_cutover",
+			storedState: state.Apply.WaitingForCutover,
+			remoteState: state.Apply.CuttingOver,
+			expected:    state.Apply.CuttingOver,
+		},
+		{
+			name:        "a revert window the data plane opened after an unanswered call advances a restored waiting_for_cutover",
+			storedState: state.Apply.WaitingForCutover,
+			remoteState: state.Apply.RevertWindow,
+			expected:    state.Apply.RevertWindow,
+		},
 	}
 
 	for _, tc := range tests {
@@ -5259,7 +5788,7 @@ func TestGRPCClient_SyncStoredTasksFromRemoteTasksUsesRemoteTaskState(t *testing
 			assert.Equal(t, tc.wantStoredTaskState, storedTask.State)
 			assert.Equal(t, tc.wantProgress, storedTask.ProgressPercent)
 			assert.Equal(t, tc.wantCompletedAt, storedTask.CompletedAt != nil)
-			assert.True(t, hasLogMessageContaining(logs.logs, "Remote task users changed state: running -> "+tc.wantStoredTaskState))
+			assert.True(t, hasStateTransitionLog(logs.logs, "Remote task users changed state", state.Task.Running, tc.wantStoredTaskState))
 		})
 	}
 }
@@ -5615,9 +6144,9 @@ func TestGRPCClient_RemoteRetryablePauseKeepsDrivePollingToCompletion(t *testing
 		assert.False(t, state.IsState(update.State, state.Apply.Failed, state.Apply.FailedRetryable),
 			"a retryable pause must never persist a failed or failed_retryable apply row while the drive polls, got %s", update.State)
 	}
-	assert.True(t, hasLogMessageContaining(logs.logs, "Remote task users changed state: pending -> failed_retryable"),
+	assert.True(t, hasStateTransitionLog(logs.logs, "Remote task users changed state", state.Task.Pending, state.Task.FailedRetryable),
 		"the task row must mirror the data-plane pause")
-	assert.True(t, hasLogMessageContaining(logs.logs, "Remote task users changed state: failed_retryable -> running"),
+	assert.True(t, hasStateTransitionLog(logs.logs, "Remote task users changed state", state.Task.FailedRetryable, state.Task.Running),
 		"the task row must follow the data plane's next recovery attempt")
 }
 
@@ -5697,9 +6226,9 @@ func TestGRPCClient_FailedRetryableWireStateKeepsDrivePollingToCompletion(t *tes
 		assert.False(t, state.IsState(update.State, state.Apply.Failed, state.Apply.FailedRetryable),
 			"a retryable pause must never persist a failed or failed_retryable apply row while the drive polls, got %s", update.State)
 	}
-	assert.True(t, hasLogMessageContaining(logs.logs, "Remote task users changed state: pending -> failed_retryable"),
+	assert.True(t, hasStateTransitionLog(logs.logs, "Remote task users changed state", state.Task.Pending, state.Task.FailedRetryable),
 		"the task row must mirror the data-plane pause")
-	assert.True(t, hasLogMessageContaining(logs.logs, "Remote task users changed state: failed_retryable -> running"),
+	assert.True(t, hasStateTransitionLog(logs.logs, "Remote task users changed state", state.Task.FailedRetryable, state.Task.Running),
 		"the task row must follow the data plane's next recovery attempt")
 }
 
@@ -5886,9 +6415,9 @@ func TestGRPCClient_ProcessPendingStopSyncDoesNotTerminalizeDuringRetryablePause
 		controlRequests: controlRequests,
 	}
 
-	handled, err := client.processPendingStopControlRequest(t.Context(), apply, wholeApplyTaskScope())
+	standDown, err := client.processPendingStopControlRequest(t.Context(), apply, wholeApplyTaskScope())
 	require.NoError(t, err)
-	assert.False(t, handled, "a paused remote is not settled: the drive must keep polling for the stop to land")
+	assert.False(t, standDown, "a paused remote is not settled: the drive must keep polling for the stop to land")
 	assert.False(t, state.IsTerminalApplyState(apply.State),
 		"the in-memory apply must not be terminalized from a paused remote snapshot, got %s", apply.State)
 	for _, update := range applyStore.updates {
@@ -5899,6 +6428,51 @@ func TestGRPCClient_ProcessPendingStopSyncDoesNotTerminalizeDuringRetryablePause
 	stopReq, err := controlRequests.GetPending(t.Context(), apply.ID, storage.ControlOperationStop)
 	require.NoError(t, err)
 	assert.NotNil(t, stopReq, "the durable stop request must stay pending for the remote to consume")
+}
+
+// TestGRPCClient_StopSupersedesPendingCutover covers a remote deferred-cutover
+// apply whose stop landed on the data plane while a cutover queued before it
+// was still pending. Completing the stop fails that cutover with a reason the
+// operator can act on, so a later start cannot carry it into a table swap.
+func TestGRPCClient_StopSupersedesPendingCutover(t *testing.T) {
+	client, cleanup := testCapturingGRPCClient(t, &capturingTernServer{})
+	defer cleanup()
+
+	apply := &storage.Apply{
+		ID:              7,
+		ApplyIdentifier: "apply-grpc-stop-supersedes-cutover",
+		ExternalID:      "remote-grpc-stop-supersedes-cutover",
+		PlanID:          99,
+		Database:        "testdb",
+		DatabaseType:    storage.DatabaseTypeMySQL,
+		Environment:     "staging",
+		State:           state.Apply.WaitingForCutover,
+	}
+	controlRequests := &testControlRequestStore{requests: []*storage.ApplyControlRequest{
+		{ID: 1, ApplyID: apply.ID, Operation: storage.ControlOperationCutover, Status: storage.ControlRequestPending, RequestedBy: "cli:alice"},
+		{ID: 2, ApplyID: apply.ID, Operation: storage.ControlOperationStop, Status: storage.ControlRequestPending, RequestedBy: "cli:bob"},
+	}}
+	storedApply := *apply
+	storedApply.State = state.Apply.Stopped
+	client.storage = &mockStorage{
+		applies:         &mockApplyStore{apply: &storedApply},
+		tasks:           &mockTaskStore{},
+		logs:            &mockApplyLogStore{},
+		controlRequests: controlRequests,
+	}
+
+	_, err := client.processPendingStopControlRequest(t.Context(), apply, wholeApplyTaskScope())
+	require.NoError(t, err)
+
+	stopReq, err := controlRequests.GetByOperation(t.Context(), apply.ID, storage.ControlOperationStop)
+	require.NoError(t, err)
+	require.NotNil(t, stopReq)
+	assert.Equal(t, storage.ControlRequestCompleted, stopReq.Status)
+	cutoverReq, err := controlRequests.GetByOperation(t.Context(), apply.ID, storage.ControlOperationCutover)
+	require.NoError(t, err)
+	require.NotNil(t, cutoverReq)
+	assert.Equal(t, storage.ControlRequestFailed, cutoverReq.Status)
+	assert.Equal(t, cutoverSupersededByStopMessage, cutoverReq.ErrorMessage)
 }
 
 func TestGRPCClient_ProcessPendingCancelSyncDoesNotTerminalizeDuringRetryablePause(t *testing.T) {
@@ -5946,9 +6520,9 @@ func TestGRPCClient_ProcessPendingCancelSyncDoesNotTerminalizeDuringRetryablePau
 		controlRequests: controlRequests,
 	}
 
-	handled, err := client.processPendingCancelControlRequest(t.Context(), apply, wholeApplyTaskScope())
+	standDown, err := client.processPendingCancelControlRequest(t.Context(), apply, wholeApplyTaskScope())
 	require.NoError(t, err)
-	assert.False(t, handled, "a paused remote is not settled: the drive must keep polling for the cancel to land")
+	assert.False(t, standDown, "a paused remote is not settled: the drive must keep polling for the cancel to land")
 	assert.Equal(t, 1, server.cancelCalls, "the cancel must still be relayed to the data plane")
 	assert.False(t, state.IsTerminalApplyState(apply.State),
 		"the in-memory apply must not be terminalized from a paused remote snapshot, got %s", apply.State)
@@ -6263,6 +6837,109 @@ func TestGRPCClient_SyncStoredTasksFromRemoteTasksAttributesEachStatementToItsOw
 	assert.Equal(t, 40, addName.ProgressPercent)
 }
 
+func TestGRPCClient_SyncStoredTasksFromRemoteTasksMatchesDeploymentRenderingAndAdoptsIt(t *testing.T) {
+	// A non-primary deployment stores and reports each statement as its own
+	// engine emitted it, qualified with its own physical schema, while the
+	// control plane's task rows carry the reviewed text. Two statements on one
+	// table must each still find their own progress row, and once the
+	// canonical comparison has proven a row the same change, the stored task
+	// takes the deployment's spelling so the PR comment shows the statement as
+	// that deployment runs it. The adoption has to reach the row that is
+	// written: the next tick re-reads its tasks from storage, and a rendering
+	// that only lived on the in-memory task would be adopted — and logged —
+	// again on every tick for the life of the apply.
+	now := time.Date(2026, 9, 21, 5, 0, 0, 0, time.UTC)
+	const (
+		reviewedCreate = `CREATE TABLE "app-region-a".recall (id bigint NOT NULL, consumer_uuid text, CONSTRAINT recall_pkey PRIMARY KEY (id))`
+		reviewedIndex  = `CREATE INDEX idx_recall_consumer_uuid ON "app-region-a".recall USING btree (consumer_uuid)`
+		renderedCreate = `CREATE TABLE "app-region-b".recall (id bigint NOT NULL, consumer_uuid text, CONSTRAINT recall_pkey PRIMARY KEY (id))`
+		renderedIndex  = `CREATE INDEX idx_recall_consumer_uuid ON "app-region-b".recall USING btree (consumer_uuid)`
+		adoptionLog    = "stored gRPC task takes the deployment's rendering of its statement"
+	)
+	storedApply := &storage.Apply{ID: 71, ApplyIdentifier: "apply-region-b", DatabaseType: "postgres", State: state.Apply.Running}
+	createTask := &storage.Task{
+		ID: 72, TaskIdentifier: "task-create-recall", ApplyID: storedApply.ID,
+		Namespace: "app", TableName: "recall", DDL: reviewedCreate, State: state.Task.Running,
+	}
+	indexTask := &storage.Task{
+		ID: 73, TaskIdentifier: "task-index-recall", ApplyID: storedApply.ID,
+		Namespace: "app", TableName: "recall", DDL: reviewedIndex, State: state.Task.Pending,
+	}
+	var records []capturedLog
+	tasks := &mockTaskStore{tasks: []*storage.Task{createTask, indexTask}}
+	client := &GRPCClient{
+		logger:  slog.New(captureHandler{records: &records}),
+		storage: &mockStorage{tasks: tasks, logs: &mockApplyLogStore{}},
+	}
+	adoptionLogs := func() int {
+		n := 0
+		for _, r := range records {
+			if r.msg == adoptionLog {
+				n++
+			}
+		}
+		return n
+	}
+
+	err := client.syncStoredTasksFromRemoteTasks(t.Context(), storedApply, []*storage.Task{createTask, indexTask}, []*ternv1.TableProgress{
+		{TaskId: "remote-1", Namespace: "app", TableName: "recall", Ddl: renderedCreate, Status: state.Task.Completed, PercentComplete: 100},
+		{TaskId: "remote-2", Namespace: "app", TableName: "recall", Ddl: renderedIndex, Status: state.Task.Running, PercentComplete: 40},
+	}, now)
+	require.NoError(t, err)
+
+	// The rows handed to storage carry the adopted spelling alongside the
+	// mirrored progress; the in-memory tasks are not the evidence.
+	require.Len(t, tasks.updated, 2)
+	persistedCreate, persistedIndex := tasks.updated[0], tasks.updated[1]
+	assert.Equal(t, state.Task.Completed, persistedCreate.State)
+	assert.Equal(t, 100, persistedCreate.ProgressPercent)
+	assert.Equal(t, renderedCreate, persistedCreate.DDL)
+	assert.Equal(t, state.Task.Running, persistedIndex.State)
+	assert.Equal(t, 40, persistedIndex.ProgressPercent)
+	assert.Equal(t, renderedIndex, persistedIndex.DDL)
+	assert.Equal(t, 2, adoptionLogs(), "each statement is adopted once")
+
+	// A later tick re-reads the persisted rows and sees the same remote
+	// spelling; nothing is adopted or logged again.
+	err = client.syncStoredTasksFromRemoteTasks(t.Context(), storedApply, []*storage.Task{persistedCreate, persistedIndex}, []*ternv1.TableProgress{
+		{TaskId: "remote-1", Namespace: "app", TableName: "recall", Ddl: renderedCreate, Status: state.Task.Completed, PercentComplete: 100},
+		{TaskId: "remote-2", Namespace: "app", TableName: "recall", Ddl: renderedIndex, Status: state.Task.Completed, PercentComplete: 100},
+	}, now.Add(time.Second))
+	require.NoError(t, err)
+	require.Len(t, tasks.updated, 4)
+	assert.Equal(t, renderedIndex, tasks.updated[3].DDL)
+	assert.Equal(t, state.Task.Completed, tasks.updated[3].State)
+	assert.Equal(t, 2, adoptionLogs(), "a persisted rendering is not adopted again on the next tick")
+}
+
+func TestRemoteStatementRenderingKeepsReviewedTextUnlessProvenSameChange(t *testing.T) {
+	canon, err := StatementCanonicalizerForDatabaseType("postgres", slog.New(slog.DiscardHandler))
+	require.NoError(t, err)
+	stored := &storage.Task{Namespace: "app", TableName: "recall", DDL: `CREATE INDEX idx_recall_consumer_uuid ON "app-region-a".recall (consumer_uuid)`}
+
+	t.Run("same text is not rewritten", func(t *testing.T) {
+		_, ok := remoteStatementRendering(stored, &ternv1.TableProgress{Ddl: stored.DDL + "\n"}, canon)
+		assert.False(t, ok)
+	})
+	t.Run("blank remote DDL keeps the reviewed text", func(t *testing.T) {
+		_, ok := remoteStatementRendering(stored, &ternv1.TableProgress{}, canon)
+		assert.False(t, ok)
+	})
+	t.Run("a different change on the table keeps the reviewed text", func(t *testing.T) {
+		_, ok := remoteStatementRendering(stored, &ternv1.TableProgress{Ddl: `CREATE INDEX idx_recall_agency ON "app-region-b".recall (agency_id)`}, canon)
+		assert.False(t, ok)
+	})
+	t.Run("without a canonicalizer nothing is adopted", func(t *testing.T) {
+		_, ok := remoteStatementRendering(stored, &ternv1.TableProgress{Ddl: `CREATE INDEX idx_recall_consumer_uuid ON "app-region-b".recall (consumer_uuid)`}, nil)
+		assert.False(t, ok)
+	})
+	t.Run("the same change in the deployment's spelling is adopted", func(t *testing.T) {
+		rendering, ok := remoteStatementRendering(stored, &ternv1.TableProgress{Ddl: ` CREATE INDEX idx_recall_consumer_uuid ON "app-region-b".recall (consumer_uuid) `}, canon)
+		require.True(t, ok)
+		assert.Equal(t, `CREATE INDEX idx_recall_consumer_uuid ON "app-region-b".recall (consumer_uuid)`, rendering)
+	})
+}
+
 func TestGRPCClient_SyncShardProgressFromRemote(t *testing.T) {
 	// A remote Tern Progress response carries per-shard ShardProgress. The control
 	// plane is a reader/mirror, so it must encode those into per-(table, shard) task
@@ -6276,7 +6953,9 @@ func TestGRPCClient_SyncShardProgressFromRemote(t *testing.T) {
 		return &storage.Task{
 			ID: 41, TaskIdentifier: "task-shard-sync", ApplyID: apply.ID,
 			ApplyOperationID: &opID, Namespace: "commerce_sharded", TableName: "customers",
-			State: state.Task.Running,
+			State:         state.Task.Running,
+			ExecutionMode: engine.ExecutionModeDirect,
+			ModeReason:    "instant metadata change",
 		}
 	}
 	remoteTables := func() []*ternv1.TableProgress {
@@ -6314,6 +6993,12 @@ func TestGRPCClient_SyncShardProgressFromRemote(t *testing.T) {
 		assert.Equal(t, opID, *byShard["-80"].ApplyOperationID)
 		assert.Equal(t, "commerce_sharded", byShard["-80"].Namespace)
 		assert.Equal(t, "customers", byShard["-80"].TableName)
+		// The admission verdict is carried too, so a per-shard row is never
+		// stored without the mode the drive admitted the table under.
+		for shard, row := range byShard {
+			assert.Equal(t, engine.ExecutionModeDirect, row.ExecutionMode, "shard %s", shard)
+			assert.Equal(t, "instant metadata change", row.ModeReason, "shard %s", shard)
+		}
 		assert.Equal(t, int64(100), byShard["-80"].RowsCopied)
 		assert.Equal(t, 100, byShard["-80"].ProgressPercent) // 100/100
 		assert.Equal(t, 25, byShard["80-"].ProgressPercent)  // 50/200
@@ -6362,6 +7047,80 @@ func TestGRPCClient_SyncShardProgressFromRemote(t *testing.T) {
 			assert.NotEmpty(t, s.Shard, "no per-shard row may be stored without a shard name")
 		}
 	})
+
+	t.Run("stops at the first shard once the reconcile context ends", func(t *testing.T) {
+		// A drive stopping on shutdown or lease release cancels its reconcile
+		// context. Every remaining shard write would fail the same way, so the
+		// encode stops after the first one and logs the stop once instead of an
+		// error per shard. A cancel is routine and logs at Info; a reconcile
+		// that ran out of time logs at Warn.
+		tests := []struct {
+			name      string
+			endCtx    func(ctx context.Context) (context.Context, context.CancelFunc)
+			ctxErr    error
+			wantMsg   string
+			wantLevel string
+		}{
+			{
+				name: "cancelled",
+				endCtx: func(ctx context.Context) (context.Context, context.CancelFunc) {
+					ctx, cancel := context.WithCancel(ctx)
+					cancel()
+					return ctx, cancel
+				},
+				ctxErr:    context.Canceled,
+				wantMsg:   "stopping remote per-shard progress encode: reconcile context was cancelled",
+				wantLevel: "INFO",
+			},
+			{
+				name: "deadline passed",
+				endCtx: func(ctx context.Context) (context.Context, context.CancelFunc) {
+					return context.WithDeadline(ctx, time.Now().Add(-time.Second))
+				},
+				ctxErr:    context.DeadlineExceeded,
+				wantMsg:   "stopping remote per-shard progress encode: reconcile context deadline passed",
+				wantLevel: "WARN",
+			},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				storedTask := newStoredTask()
+				tasks := &mockTaskStore{tasks: []*storage.Task{storedTask}}
+				var logs bytes.Buffer
+				client := &GRPCClient{
+					storage: &mockStorage{tasks: tasks, logs: &mockApplyLogStore{}},
+					logger:  slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
+				}
+				ctx, cancel := tt.endCtx(storage.WithApplyLease(t.Context(), storage.ApplyLease{ApplyID: apply.ID, Token: "lease-tok"}))
+				defer cancel()
+				tasks.upsertShardErr = fmt.Errorf("look up shard task: %w", tt.ctxErr)
+
+				client.syncShardProgressFromRemote(ctx, apply, storedTask, remoteTables()[0].Shards, now)
+
+				assert.Equal(t, 1, tasks.upsertShardCalls, "no shard write may follow the first one once the context has ended")
+				assert.NotContains(t, logs.String(), "failed to encode remote per-shard progress")
+				stop := logEntryWithMessage(t, logs.String(), tt.wantMsg)
+				assert.Equal(t, tt.wantLevel, stop["level"])
+				assert.Equal(t, remoteTables()[0].Shards[0].Shard, stop["shard"])
+			})
+		}
+	})
+}
+
+// logEntryWithMessage decodes the JSON log lines in logs and returns the one
+// entry whose msg is want, failing the test unless exactly one matches.
+func logEntryWithMessage(t *testing.T, logs, want string) map[string]any {
+	t.Helper()
+	var matches []map[string]any
+	for line := range strings.SplitSeq(strings.TrimSpace(logs), "\n") {
+		var entry map[string]any
+		require.NoError(t, json.Unmarshal([]byte(line), &entry), "log line is JSON: %s", line)
+		if entry["msg"] == want {
+			matches = append(matches, entry)
+		}
+	}
+	require.Len(t, matches, 1, "exactly one %q log entry in:\n%s", want, logs)
+	return matches[0]
 }
 
 func TestGRPCClient_SyncUnchangedProgressAdvancesUpdatedAt(t *testing.T) {
@@ -6946,6 +7705,17 @@ func hasLogMessageContaining(logs []*storage.ApplyLog, want string) bool {
 	return false
 }
 
+// hasStateTransitionLog reports whether logs hold an entry with exactly this
+// message whose old and new states are the given ones.
+func hasStateTransitionLog(logs []*storage.ApplyLog, message, oldState, newState string) bool {
+	for _, log := range logs {
+		if log.Message == message && log.OldState == oldState && log.NewState == newState {
+			return true
+		}
+	}
+	return false
+}
+
 func hasLogEvent(logs []*storage.ApplyLog, eventType string) bool {
 	for _, log := range logs {
 		if log.EventType == eventType {
@@ -7099,53 +7869,6 @@ func TestGRPCClient_MarkRemoteApplyFailedReturnsTaskLoadError(t *testing.T) {
 	assert.Contains(t, err.Error(), "load tasks after remote gRPC apply failed")
 	assert.Contains(t, err.Error(), "task storage unavailable")
 	assert.Equal(t, state.Apply.Running, applyStore.apply.State)
-}
-
-func TestGRPCClient_ResumeApplyRejectsAmbiguousRemoteDispatchState(t *testing.T) {
-	// A stale active gRPC apply without an external_id is ambiguous: the prior
-	// driver may have sent the remote Apply RPC and crashed before persisting the
-	// returned data-plane ID. Fail closed instead of dispatching a duplicate
-	// remote schema change.
-	server := &capturingTernServer{remoteApplyID: "remote-duplicate"}
-	client, cleanup := testCapturingGRPCClient(t, server)
-	defer cleanup()
-
-	apply := &storage.Apply{
-		ID:              8,
-		ApplyIdentifier: "apply-ambiguous-dispatch",
-		PlanID:          100,
-		Database:        "testdb",
-		DatabaseType:    storage.DatabaseTypeMySQL,
-		Environment:     "staging",
-		State:           state.Apply.Running,
-	}
-	task := &storage.Task{
-		ID:             12,
-		TaskIdentifier: "task-ambiguous-dispatch",
-		ApplyID:        apply.ID,
-		TableName:      "users",
-		State:          state.Task.Running,
-	}
-	client.storage = &mockStorage{
-		applies: &mockApplyStore{apply: apply},
-		tasks:   &mockTaskStore{tasks: []*storage.Task{task}},
-		plans: &mockPlanStore{plan: &storage.Plan{
-			ID:             apply.PlanID,
-			PlanIdentifier: "plan-ambiguous-dispatch",
-		}},
-	}
-
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-	defer cancel()
-	err := client.ResumeApply(ctx, apply)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "remote dispatch state is ambiguous")
-
-	assert.Nil(t, server.getApplyRequest(), "ambiguous apply should not be dispatched to remote Tern")
-	assert.Equal(t, state.Apply.Failed, apply.State)
-	assert.Contains(t, apply.ErrorMessage, "remote dispatch state is ambiguous")
-	assert.Equal(t, state.Task.Failed, task.State)
-	assert.Contains(t, task.ErrorMessage, "remote dispatch state is ambiguous")
 }
 
 func TestGRPCClient_ResumeApplyDoesNotFailStateWhenRemoteDispatchOutcomeIsAmbiguous(t *testing.T) {
@@ -7313,16 +8036,24 @@ func TestGRPCClient_QueuedRemoteDispatchPredicate(t *testing.T) {
 // pending→running in a separate transaction before the drive runs, so a freshly
 // claimed operation reaches dispatch in running with no per-operation remote id
 // yet. That first dispatch must proceed — a running operation with an empty
-// remote id is not the ambiguous crash case the whole-apply path rejects.
+// remote id is not the ambiguous crash case the whole-apply path rejects. A
+// stop settles an operation with no remote id in storage alone, whether or not
+// it had been claimed, so the start that resumes it dispatches it under the
+// deployment's unchanged key: a dispatch that had reached the data plane is
+// replayed there rather than duplicated.
 func TestGRPCClient_QueuedRemoteDispatchPredicate_OperationScope(t *testing.T) {
 	tests := []struct {
 		name     string
 		opState  string
 		remoteID string
+		started  bool
 		multiOp  bool
 		want     bool
 	}{
 		{name: "multi-op running without remote id dispatches", opState: state.ApplyOperation.Running, multiOp: true, want: true},
+		{name: "multi-op resuming that never started dispatches", opState: state.ApplyOperation.Resuming, multiOp: true, want: true},
+		{name: "multi-op resuming that was claimed before its stop dispatches", opState: state.ApplyOperation.Resuming, started: true, multiOp: true, want: true},
+		{name: "multi-op resuming with remote id does not dispatch", opState: state.ApplyOperation.Resuming, remoteID: "remote-apply-123", multiOp: true, want: false},
 		{name: "multi-op pending without remote id dispatches", opState: state.ApplyOperation.Pending, multiOp: true, want: true},
 		{name: "multi-op running with remote id does not dispatch", opState: state.ApplyOperation.Running, remoteID: "remote-apply-123", multiOp: true, want: false},
 		{name: "multi-op terminal without remote id does not dispatch", opState: state.ApplyOperation.Completed, multiOp: true, want: false},
@@ -7334,13 +8065,18 @@ func TestGRPCClient_QueuedRemoteDispatchPredicate_OperationScope(t *testing.T) {
 			// The parent apply is running because a sibling deployment is active;
 			// the per-operation remote id (not apply.ExternalID) governs dispatch.
 			apply := &storage.Apply{State: state.Apply.Running}
+			operation := &storage.ApplyOperation{
+				State:               tt.opState,
+				EngineResumeContext: tt.remoteID,
+			}
+			if tt.started {
+				startedAt := time.Now()
+				operation.StartedAt = &startedAt
+			}
 			scope := applyTaskScope{
 				applyOperationID: 1,
-				operation: &storage.ApplyOperation{
-					State:               tt.opState,
-					EngineResumeContext: tt.remoteID,
-				},
-				multiOperation: tt.multiOp,
+				operation:        operation,
+				multiOperation:   tt.multiOp,
 			}
 			assert.Equal(t, tt.want, shouldDispatchQueuedRemoteApply(apply, scope))
 		})
@@ -7511,6 +8247,114 @@ func TestGRPCClient_ResumeApplyPublishesResumingUntilDataPlaneLeavesStopped(t *t
 	startReq, err := controlRequests.GetPending(t.Context(), apply.ID, storage.ControlOperationStart)
 	require.NoError(t, err)
 	assert.Nil(t, startReq, "the start control request must be completed once the resume is driven")
+}
+
+// The gRPC drive's two requeue writes report a refusal the same way the local
+// drive does: as ErrTaskRequeueRefused wrapping the storage error, with the
+// task left as storage holds it, so the operator counts the exit under its own
+// reason. The retry requeue runs before dispatch; the start requeue runs after
+// the data plane accepted the start, and its error says so.
+func TestGRPCClient_RefusedTaskRequeueIsTyped(t *testing.T) {
+	storageErr := errors.New("storage unavailable")
+	apply := &storage.Apply{ID: 1, ApplyIdentifier: "apply-grpc-requeue-refused", Database: "testdb", Environment: "staging"}
+	cases := []struct {
+		name     string
+		task     *storage.Task
+		requeue  func(c *GRPCClient, ctx context.Context, tasks []*storage.Task) error
+		wantText string
+	}{
+		{
+			name: "retryable task before dispatch",
+			task: &storage.Task{TaskIdentifier: "t-retry", ApplyID: 1, TableName: "users", State: state.Task.FailedRetryable, ErrorMessage: "connection reset", Attempt: 2},
+			requeue: func(c *GRPCClient, ctx context.Context, tasks []*storage.Task) error {
+				return c.prepareDispatchTasks(ctx, apply, tasks)
+			},
+			wantText: "retryable task t-retry for queued gRPC apply apply-grpc-requeue-refused before dispatch",
+		},
+		{
+			name: "stopped task after the data plane accepted the start",
+			task: &storage.Task{TaskIdentifier: "t-stopped", ApplyID: 1, TableName: "users", State: state.Task.Stopped},
+			requeue: func(c *GRPCClient, ctx context.Context, _ []*storage.Task) error {
+				return c.requeueStoppedTasksForRemoteStart(ctx, apply, wholeApplyTaskScope())
+			},
+			wantText: "stopped task t-stopped for gRPC apply apply-grpc-requeue-refused after the data plane accepted the start",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client, cleanup := testCapturingGRPCClient(t, &capturingTernServer{})
+			defer cleanup()
+			arrived := *tc.task
+			taskStore := &mockTaskStore{tasks: []*storage.Task{tc.task}, updateErr: storageErr}
+			client.storage = &mockStorage{applies: &mockApplyStore{apply: apply}, tasks: taskStore, logs: &mockApplyLogStore{}}
+
+			err := tc.requeue(client, t.Context(), []*storage.Task{tc.task})
+
+			require.ErrorIs(t, err, ErrTaskRequeueRefused)
+			require.ErrorIs(t, err, storageErr)
+			assert.ErrorContains(t, err, tc.wantText)
+			assert.Equal(t, arrived, *tc.task, "a refused requeue leaves the task as storage holds it")
+		})
+	}
+}
+
+func TestGRPCClient_RefusedStartRequeueIsRetriedByTheNextClaim(t *testing.T) {
+	// The data plane accepts an operator's start, then storage refuses the
+	// write that requeues the stopped task. The drive exits with the task row
+	// still stopped and the start request still pending. By the next claim the
+	// data plane has left stopped, so that claim adopts the running state; it
+	// must still requeue the stopped task before completing the start request,
+	// or the row would stay pinned at stopped while the data plane copies.
+	server := &capturingTernServer{
+		progressStates: []ternv1.State{ternv1.State_STATE_STOPPED},
+	}
+	client, cleanup := testCapturingGRPCClient(t, server)
+	defer cleanup()
+
+	storedApply := &storage.Apply{
+		ID: 1, ApplyIdentifier: "apply-start-requeue-retry", Database: "testdb", Environment: "staging",
+		ExternalID: "remote-start-requeue-retry", State: state.Apply.Stopped,
+	}
+	controlRequests := &testControlRequestStore{requests: []*storage.ApplyControlRequest{{
+		ApplyID: storedApply.ID, Operation: storage.ControlOperationStart, Status: storage.ControlRequestPending,
+	}}}
+	task := &storage.Task{TaskIdentifier: "t-stopped", ApplyID: 1, TableName: "users", State: state.Task.Stopped}
+	taskStore := &mockTaskStore{tasks: []*storage.Task{task}, updateErr: errors.New("storage unavailable")}
+	client.storage = &mockStorage{
+		applies:         &mockApplyStore{apply: storedApply},
+		tasks:           taskStore,
+		logs:            &mockApplyLogStore{},
+		controlRequests: controlRequests,
+	}
+
+	firstClaim := *storedApply
+	err := client.ResumeApply(t.Context(), &firstClaim)
+	require.ErrorIs(t, err, ErrTaskRequeueRefused)
+	assert.True(t, server.startWasCalled(), "the data plane accepted the start before the requeue was refused")
+	assert.Equal(t, state.Task.Stopped, task.State, "a refused requeue leaves the task row stopped")
+	pending, err := controlRequests.GetPending(t.Context(), storedApply.ID, storage.ControlOperationStart)
+	require.NoError(t, err)
+	require.NotNil(t, pending, "the start request stays pending while its requeue is refused")
+
+	taskStore.updateErr = nil
+	server.mu.Lock()
+	server.startCalled = false
+	server.progressStates = []ternv1.State{ternv1.State_STATE_RUNNING, ternv1.State_STATE_RUNNING}
+	server.mu.Unlock()
+
+	secondClaim := *storedApply
+	require.NoError(t, client.ResumeApply(t.Context(), &secondClaim))
+	assert.False(t, server.startWasCalled(), "a data plane that already left stopped is not started again")
+	var requeued bool
+	for _, written := range taskStore.updated {
+		if written.TaskIdentifier == task.TaskIdentifier && state.IsState(written.State, state.Task.Pending) {
+			requeued = true
+		}
+	}
+	assert.True(t, requeued, "the next claim requeues the stopped task to pending")
+	pending, err = controlRequests.GetPending(t.Context(), storedApply.ID, storage.ControlOperationStart)
+	require.NoError(t, err)
+	assert.Nil(t, pending, "the start request completes once the requeue lands")
 }
 
 func TestGRPCClient_RequeueStoppedTasksForRemoteStart(t *testing.T) {
@@ -7870,7 +8714,7 @@ func TestGRPCClient_ProcessPendingCutoverWaitsWhenNotReady(t *testing.T) {
 // A pending skip-revert request on a revert-window apply is the operator's retry
 // path: the drive proxies SkipRevert to the data plane, records revert_skipped,
 // and completes the request. Once the apply has left the revert window, the
-// request is moot and is completed without another engine call.
+// outcome it reaches answers the request without another engine call.
 func TestGRPCClient_ProcessPendingSkipRevert(t *testing.T) {
 	newApply := func(s string) *storage.Apply {
 		return &storage.Apply{
@@ -7907,21 +8751,36 @@ func TestGRPCClient_ProcessPendingSkipRevert(t *testing.T) {
 		assert.Nil(t, pending, "request completed after a successful skip")
 	})
 
-	t.Run("apply already left the revert window: completes without an engine call", func(t *testing.T) {
-		server := &capturingTernServer{}
-		client, cleanup := testCapturingGRPCClient(t, server)
-		defer cleanup()
-		apply := newApply(state.Apply.Completed)
-		store, controlRequests, _ := newStore(apply)
-		client.storage = store
+	// Outside the window the drive makes no engine call. A settled apply answers
+	// the request by its outcome, the same answer the local drive gives: only a
+	// completed apply is the skip-revert having taken effect. An apply still
+	// skipping the revert keeps the request pending for the terminal settlement.
+	for _, tc := range []struct {
+		applyState string
+		wantStatus storage.ControlRequestStatus
+	}{
+		{applyState: state.Apply.Completed, wantStatus: storage.ControlRequestCompleted},
+		{applyState: state.Apply.Reverted, wantStatus: storage.ControlRequestFailed},
+		{applyState: state.Apply.Failed, wantStatus: storage.ControlRequestFailed},
+		{applyState: state.Apply.SkippingRevert, wantStatus: storage.ControlRequestPending},
+	} {
+		t.Run("apply left the revert window as "+tc.applyState+": no engine call", func(t *testing.T) {
+			server := &capturingTernServer{}
+			client, cleanup := testCapturingGRPCClient(t, server)
+			defer cleanup()
+			apply := newApply(tc.applyState)
+			store, controlRequests, _ := newStore(apply)
+			client.storage = store
 
-		err := client.processPendingSkipRevertControlRequest(t.Context(), apply, apply.ExternalID)
-		require.NoError(t, err)
-		assert.Empty(t, server.getSkipRevertApplyID(), "no engine call once the revert window is gone")
-		pending, err := controlRequests.GetPending(t.Context(), apply.ID, storage.ControlOperationSkipRevert)
-		require.NoError(t, err)
-		assert.Nil(t, pending, "moot request completed")
-	})
+			err := client.processPendingSkipRevertControlRequest(t.Context(), apply, apply.ExternalID)
+			require.NoError(t, err)
+			assert.Empty(t, server.getSkipRevertApplyID(), "no engine call once the revert window is gone")
+			got, err := controlRequests.GetByOperation(t.Context(), apply.ID, storage.ControlOperationSkipRevert)
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			assert.Equal(t, tc.wantStatus, got.Status)
+		})
+	}
 }
 
 func TestGRPCClient_ProcessPendingRevert(t *testing.T) {
@@ -7959,21 +8818,43 @@ func TestGRPCClient_ProcessPendingRevert(t *testing.T) {
 		assert.Nil(t, pending, "request completed after a successful revert")
 	})
 
-	t.Run("apply already left the revert window: completes without an engine call", func(t *testing.T) {
-		server := &capturingTernServer{}
-		client, cleanup := testCapturingGRPCClient(t, server)
-		defer cleanup()
-		apply := newApply(state.Apply.Completed)
-		store, controlRequests := newStore(apply)
-		client.storage = store
+	// Outside the window the drive makes no engine call. A settled apply answers
+	// the request by its outcome, the same answer the local drive gives: only a
+	// reverted apply is the revert having taken effect. A revert window that
+	// expired into a completed apply left the change live, so the revert is
+	// answered as not applied. An apply still reverting or skipping the revert
+	// keeps the request pending for the terminal settlement.
+	for _, tc := range []struct {
+		applyState string
+		wantStatus storage.ControlRequestStatus
+		wantError  string
+	}{
+		{applyState: state.Apply.Reverted, wantStatus: storage.ControlRequestCompleted},
+		{applyState: state.Apply.Completed, wantStatus: storage.ControlRequestFailed,
+			wantError: "the schema change completed before the revert could take effect; the change is live on the target"},
+		{applyState: state.Apply.Failed, wantStatus: storage.ControlRequestFailed,
+			wantError: "the schema change reached Failed before the revert could take effect"},
+		{applyState: state.Apply.Reverting, wantStatus: storage.ControlRequestPending},
+		{applyState: state.Apply.SkippingRevert, wantStatus: storage.ControlRequestPending},
+	} {
+		t.Run("apply left the revert window as "+tc.applyState+": no engine call", func(t *testing.T) {
+			server := &capturingTernServer{}
+			client, cleanup := testCapturingGRPCClient(t, server)
+			defer cleanup()
+			apply := newApply(tc.applyState)
+			store, controlRequests := newStore(apply)
+			client.storage = store
 
-		err := client.processPendingRevertControlRequest(t.Context(), apply, apply.ExternalID)
-		require.NoError(t, err)
-		assert.Empty(t, server.getRevertApplyID(), "no engine call once the revert window is gone")
-		pending, err := controlRequests.GetPending(t.Context(), apply.ID, storage.ControlOperationRevert)
-		require.NoError(t, err)
-		assert.Nil(t, pending, "moot request completed")
-	})
+			err := client.processPendingRevertControlRequest(t.Context(), apply, apply.ExternalID)
+			require.NoError(t, err)
+			assert.Empty(t, server.getRevertApplyID(), "no engine call once the revert window is gone")
+			got, err := controlRequests.GetByOperation(t.Context(), apply.ID, storage.ControlOperationRevert)
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			assert.Equal(t, tc.wantStatus, got.Status)
+			assert.Equal(t, tc.wantError, got.ErrorMessage)
+		})
+	}
 }
 
 func TestGRPCClient_ProcessPendingCutoverWaitsWhileRecovering(t *testing.T) {
@@ -8053,8 +8934,9 @@ func TestGRPCClient_ResumeApplyCutoverErrorFailsPendingRequest(t *testing.T) {
 		RequestedBy: "cli:alice",
 	}}}
 	logs := &mockApplyLogStore{}
+	applies := &mockApplyStore{apply: &storedApply}
 	client.storage = &mockStorage{
-		applies:         &mockApplyStore{apply: &storedApply},
+		applies:         applies,
 		tasks:           &mockTaskStore{tasks: []*storage.Task{task}},
 		logs:            logs,
 		controlRequests: controlRequests,
@@ -8071,6 +8953,386 @@ func TestGRPCClient_ResumeApplyCutoverErrorFailsPendingRequest(t *testing.T) {
 	assert.Equal(t, storage.ControlRequestFailed, controlRequests.requests[0].Status)
 	assert.Contains(t, controlRequests.requests[0].ErrorMessage, "remote cutover failed")
 	assert.True(t, hasLogMessageContaining(logs.logs, "Remote cutover failed for apply apply-cutover-error (remote remote-cutover-error) (caller: cli:alice)"))
+	assert.Equal(t, state.Apply.WaitingForCutover, applies.apply.State, "stored apply returns to the state it held before the cutover was sent")
+}
+
+// nilCutoverResponseClient answers Cutover with neither a response nor an
+// error, which a real gRPC transport cannot produce but a client can.
+type nilCutoverResponseClient struct {
+	ternv1.TernClient
+}
+
+func (nilCutoverResponseClient) Cutover(context.Context, *ternv1.CutoverRequest, ...grpc.CallOption) (*ternv1.CutoverResponse, error) {
+	return nil, nil
+}
+
+// An apply parked at waiting_for_cutover gets an operator cutover that the data
+// plane does not accept: the call fails, comes back empty, or is refused. The
+// request fails visibly and the stored apply returns to waiting_for_cutover
+// rather than staying at cutting_over with no cutover behind it, so a fresh
+// operator cutover is recorded as a new request and the next drive sends it.
+func TestGRPCClient_ProcessPendingCutoverNotAcceptedRestoresApplyState(t *testing.T) {
+	tests := []struct {
+		name           string
+		configure      func(server *capturingTernServer, client *GRPCClient)
+		wantErr        string
+		wantRequestErr string
+	}{
+		{
+			name: "call fails with data plane unavailable",
+			configure: func(server *capturingTernServer, _ *GRPCClient) {
+				server.cutoverErr = status.Error(codes.Unavailable, "remote cutover unavailable")
+			},
+			wantErr:        "remote cutover unavailable",
+			wantRequestErr: "remote cutover failed",
+		},
+		{
+			name: "data plane returns no response",
+			configure: func(_ *capturingTernServer, client *GRPCClient) {
+				client.client = nilCutoverResponseClient{TernClient: client.client}
+			},
+			wantErr:        "the data plane returned neither a response nor an error",
+			wantRequestErr: "the data plane returned neither a response nor an error",
+		},
+		{
+			name: "data plane refuses the cutover",
+			configure: func(server *capturingTernServer, _ *GRPCClient) {
+				server.cutoverMessage = "cutover is not ready on the data plane"
+			},
+			wantErr:        "cutover is not ready on the data plane",
+			wantRequestErr: "cutover is not ready on the data plane",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := &capturingTernServer{}
+			client, cleanup := testCapturingGRPCClient(t, server)
+			defer cleanup()
+			connectedClient := client.client
+			tt.configure(server, client)
+
+			apply, applies, controlRequests := newParkedCutoverApply(client)
+
+			err := client.processPendingCutoverControlRequest(t.Context(), apply, wholeApplyTaskScope())
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantErr)
+			assert.Equal(t, state.Apply.WaitingForCutover, apply.State)
+			assert.Equal(t, state.Apply.WaitingForCutover, applies.apply.State)
+			require.Len(t, applies.updates, 2)
+			assert.Equal(t, state.Apply.CuttingOver, applies.updates[0].State)
+			assert.Equal(t, state.Apply.WaitingForCutover, applies.updates[1].State)
+			require.Len(t, controlRequests.requests, 1)
+			assert.Equal(t, storage.ControlRequestFailed, controlRequests.requests[0].Status)
+			assert.Contains(t, controlRequests.requests[0].ErrorMessage, tt.wantRequestErr)
+
+			// The operator comments cutover again. The stored apply is waiting
+			// for cutover, so the API records a new durable request rather than
+			// answering that a cutover is already in progress.
+			reissueCutoverAndAssertSent(t, server, client, connectedClient, apply, applies, controlRequests)
+		})
+	}
+}
+
+// When the cutover is not accepted and the write restoring the pre-cutover
+// state also fails, the request stays pending instead of failing: the next
+// drive re-sends the cutover from the stored cutting_over rather than leaving
+// the apply wedged behind a failed request.
+func TestGRPCClient_ProcessPendingCutoverRestoreFailureKeepsRequestPending(t *testing.T) {
+	server := &capturingTernServer{
+		cutoverErr: status.Error(codes.Unavailable, "remote cutover unavailable"),
+	}
+	client, cleanup := testCapturingGRPCClient(t, server)
+	defer cleanup()
+	apply, applies, controlRequests := newParkedCutoverApply(client)
+	applies.laterUpdateErr = errors.New("storage write unavailable")
+
+	err := client.processPendingCutoverControlRequest(t.Context(), apply, wholeApplyTaskScope())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "remote cutover unavailable")
+	assert.Contains(t, err.Error(), "restore apply apply-cutover-not-accepted to waiting_for_cutover after unaccepted cutover: storage write unavailable")
+	assert.Equal(t, state.Apply.CuttingOver, apply.State, "in-memory apply matches the stored row")
+	assert.Equal(t, state.Apply.CuttingOver, applies.apply.State)
+	pending, err := controlRequests.GetPending(t.Context(), apply.ID, storage.ControlOperationCutover)
+	require.NoError(t, err)
+	require.NotNil(t, pending, "request stays pending so the next drive re-sends the cutover")
+
+	applies.laterUpdateErr = nil
+	server.mu.Lock()
+	server.cutoverErr = nil
+	server.cutoverAccepted = true
+	server.cutoverApplyID = ""
+	server.mu.Unlock()
+	require.NoError(t, client.processPendingCutoverControlRequest(t.Context(), apply, wholeApplyTaskScope()))
+	assert.Equal(t, "remote-cutover-not-accepted", server.getCutoverApplyID())
+	assert.Equal(t, storage.ControlRequestCompleted, controlRequests.requests[0].Status)
+	assert.Equal(t, state.Apply.CuttingOver, applies.apply.State)
+}
+
+// A drive that re-sends a still-pending cutover finds the apply already stored
+// as cutting_over by the drive that first sent it. When the data plane refuses
+// the re-send, the apply is returned to the state its tasks derive, so the
+// operator can command cutover again instead of being told one is in
+// progress. A derivation that is not a state a cutover can be requested from
+// is never written: tasks already cutting over or completed on the data plane,
+// or an apply with no task rows, are left for the progress sync to settle.
+func TestGRPCClient_RefusedResentCutoverRestoresStateFromTasks(t *testing.T) {
+	tests := []struct {
+		name        string
+		taskStates  []string
+		wantState   string
+		wantUpdates int
+	}{
+		{
+			name:        "tasks parked at waiting_for_cutover",
+			taskStates:  []string{state.Task.WaitingForCutover},
+			wantState:   state.Apply.WaitingForCutover,
+			wantUpdates: 1,
+		},
+		{
+			name:        "one task parked while another still copies",
+			taskStates:  []string{state.Task.WaitingForCutover, state.Task.Running},
+			wantState:   state.Apply.Running,
+			wantUpdates: 1,
+		},
+		{
+			name:        "tasks already cutting over on the data plane",
+			taskStates:  []string{state.Task.CuttingOver},
+			wantState:   state.Apply.CuttingOver,
+			wantUpdates: 0,
+		},
+		{
+			name:        "tasks completed on the data plane",
+			taskStates:  []string{state.Task.Completed},
+			wantState:   state.Apply.CuttingOver,
+			wantUpdates: 0,
+		},
+		{
+			name:        "no task rows",
+			taskStates:  nil,
+			wantState:   state.Apply.CuttingOver,
+			wantUpdates: 0,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := &capturingTernServer{cutoverMessage: "cutover is not ready on the data plane"}
+			client, cleanup := testCapturingGRPCClient(t, server)
+			defer cleanup()
+			connectedClient := client.client
+
+			apply, applies, controlRequests := newParkedCutoverApply(client)
+			apply.State = state.Apply.CuttingOver
+			applies.apply.State = state.Apply.CuttingOver
+			tasks := make([]*storage.Task, 0, len(tt.taskStates))
+			for i, taskState := range tt.taskStates {
+				tasks = append(tasks, &storage.Task{
+					ID:             int64(i + 1),
+					ApplyID:        apply.ID,
+					TaskIdentifier: fmt.Sprintf("task-cutover-resent-%d", i+1),
+					TableName:      fmt.Sprintf("table_%d", i+1),
+					State:          taskState,
+				})
+			}
+			client.storage.(*mockStorage).tasks = &mockTaskStore{tasks: tasks}
+
+			err := client.processPendingCutoverControlRequest(t.Context(), apply, wholeApplyTaskScope())
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "cutover is not ready on the data plane")
+			assert.Equal(t, tt.wantState, apply.State)
+			assert.Equal(t, tt.wantState, applies.apply.State)
+			assert.Len(t, applies.updates, tt.wantUpdates, "the stored cutting_over is not re-marked; only the restore writes")
+			require.Len(t, controlRequests.requests, 1)
+			assert.Equal(t, storage.ControlRequestFailed, controlRequests.requests[0].Status)
+			assert.Contains(t, controlRequests.requests[0].ErrorMessage, "cutover is not ready on the data plane")
+
+			if state.IsState(tt.wantState, state.Apply.CuttingOver) {
+				return
+			}
+			reissueCutoverAndAssertSent(t, server, client, connectedClient, apply, applies, controlRequests)
+		})
+	}
+}
+
+// A re-sent cutover whose refusal cannot be mapped back to a pre-cutover state,
+// because the task rows cannot be read, fails the drive before the cutover is
+// sent: the request stays pending for the next drive rather than being refused
+// and leaving the apply stored as cutting_over with no way to restore it.
+func TestGRPCClient_ResentCutoverFailsClosedWhenTasksCannotBeRead(t *testing.T) {
+	server := &capturingTernServer{}
+	client, cleanup := testCapturingGRPCClient(t, server)
+	defer cleanup()
+
+	apply, applies, controlRequests := newParkedCutoverApply(client)
+	apply.State = state.Apply.CuttingOver
+	applies.apply.State = state.Apply.CuttingOver
+	client.storage.(*mockStorage).tasks = &mockTaskStore{getByApplyIDErr: errors.New("task store unavailable")}
+
+	err := client.processPendingCutoverControlRequest(t.Context(), apply, wholeApplyTaskScope())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "load tasks for apply apply-cutover-not-accepted before re-sending cutover: task store unavailable")
+	assert.Empty(t, server.getCutoverApplyID(), "cutover is not sent when the restore target is unknown")
+	assert.Equal(t, state.Apply.CuttingOver, applies.apply.State)
+	assert.Empty(t, applies.updates)
+	pending, err := controlRequests.GetPending(t.Context(), apply.ID, storage.ControlOperationCutover)
+	require.NoError(t, err)
+	require.NotNil(t, pending, "request stays pending so the next drive re-sends the cutover")
+}
+
+// Under an operation-only lease the parent apply row is not the drive's to
+// write: the mark before the cutover stays in memory, and so does the restore
+// when the data plane refuses it. The request is still failed, so the operator
+// sees the refusal and can command cutover again.
+func TestGRPCClient_RefusedCutoverUnderOperationLeaseNeverWritesParentApply(t *testing.T) {
+	server := &capturingTernServer{cutoverMessage: "cutover is not ready on the data plane"}
+	client, cleanup := testCapturingGRPCClient(t, server)
+	defer cleanup()
+
+	apply, applies, controlRequests := newParkedCutoverApply(client)
+	ctx := storage.WithOperationLease(t.Context(), storage.OperationLease{
+		ApplyID:     apply.ID,
+		OperationID: 7,
+		Owner:       "host/1/driver-0",
+		Token:       "operation-token",
+	})
+
+	err := client.processPendingCutoverControlRequest(ctx, apply, wholeApplyTaskScope())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cutover is not ready on the data plane")
+	assert.Equal(t, state.Apply.WaitingForCutover, apply.State, "the in-memory mark is undone")
+	assert.Equal(t, state.Apply.WaitingForCutover, applies.apply.State)
+	assert.Empty(t, applies.updates, "neither the mark nor the restore writes the parent row")
+	require.Len(t, controlRequests.requests, 1)
+	assert.Equal(t, storage.ControlRequestFailed, controlRequests.requests[0].Status)
+}
+
+// newParkedCutoverApply wires client storage with a whole-apply drive parked at
+// waiting_for_cutover and a pending operator cutover request.
+func newParkedCutoverApply(client *GRPCClient) (*storage.Apply, *mockApplyStore, *testControlRequestStore) {
+	apply := &storage.Apply{
+		ID:              1,
+		ApplyIdentifier: "apply-cutover-not-accepted",
+		Database:        "testdb",
+		DatabaseType:    storage.DatabaseTypeVitess,
+		Environment:     "staging",
+		ExternalID:      "remote-cutover-not-accepted",
+		State:           state.Apply.WaitingForCutover,
+	}
+	storedApply := *apply
+	applies := &mockApplyStore{apply: &storedApply}
+	controlRequests := &testControlRequestStore{requests: []*storage.ApplyControlRequest{{
+		ApplyID:     apply.ID,
+		Operation:   storage.ControlOperationCutover,
+		Status:      storage.ControlRequestPending,
+		RequestedBy: "cli:alice",
+	}}}
+	client.storage = &mockStorage{
+		applies: applies,
+		tasks: &mockTaskStore{tasks: []*storage.Task{{
+			ID:             1,
+			ApplyID:        apply.ID,
+			TaskIdentifier: "task-cutover-not-accepted",
+			TableName:      "users",
+			State:          state.Task.WaitingForCutover,
+		}}},
+		logs:            &mockApplyLogStore{},
+		controlRequests: controlRequests,
+	}
+	return apply, applies, controlRequests
+}
+
+// reissueCutoverAndAssertSent records a fresh operator cutover request, lets
+// the data plane accept it, and asserts the next drive pass sends and completes it.
+func reissueCutoverAndAssertSent(t *testing.T, server *capturingTernServer, client *GRPCClient, connectedClient ternv1.TernClient, apply *storage.Apply, applies *mockApplyStore, controlRequests *testControlRequestStore) {
+	t.Helper()
+	_, alreadyPending, err := controlRequests.RequestPending(t.Context(), &storage.ApplyControlRequest{
+		ApplyID:     apply.ID,
+		Operation:   storage.ControlOperationCutover,
+		Status:      storage.ControlRequestPending,
+		RequestedBy: "cli:bob",
+	})
+	require.NoError(t, err)
+	require.False(t, alreadyPending)
+
+	client.client = connectedClient
+	server.mu.Lock()
+	server.cutoverErr = nil
+	server.cutoverAccepted = true
+	server.cutoverMessage = ""
+	server.cutoverApplyID = ""
+	server.mu.Unlock()
+
+	require.NoError(t, client.processPendingCutoverControlRequest(t.Context(), apply, wholeApplyTaskScope()))
+	assert.Equal(t, "remote-cutover-not-accepted", server.getCutoverApplyID())
+	assert.Equal(t, "cli:bob", server.getCutoverCaller())
+	pending, err := controlRequests.GetPending(t.Context(), apply.ID, storage.ControlOperationCutover)
+	require.NoError(t, err)
+	assert.Nil(t, pending)
+	assert.Equal(t, storage.ControlRequestCompleted, controlRequests.requests[0].Status)
+	assert.Equal(t, state.Apply.CuttingOver, applies.apply.State)
+}
+
+func TestGRPCClient_UnansweredCutoverStaysPendingAndIsResent(t *testing.T) {
+	// A cutover call that ends without an answer may still have reached the
+	// data plane, which records the cutover durably and swaps on its own. The
+	// request therefore stays pending instead of telling the operator the
+	// cutover did not take effect, and the next drive re-sends it; the data
+	// plane answers the re-send as accepted and the request completes.
+	server := &capturingTernServer{
+		cutoverErr: status.Error(codes.DeadlineExceeded, "context deadline exceeded"),
+	}
+	client, cleanup := testCapturingGRPCClient(t, server)
+	defer cleanup()
+
+	apply := &storage.Apply{
+		ID:              1,
+		ApplyIdentifier: "apply-cutover-unanswered",
+		Database:        "testdb",
+		DatabaseType:    storage.DatabaseTypeVitess,
+		Environment:     "staging",
+		ExternalID:      "remote-cutover-unanswered",
+		State:           state.Apply.WaitingForCutover,
+	}
+	storedApply := *apply
+	task := &storage.Task{
+		ID:             1,
+		ApplyID:        apply.ID,
+		TaskIdentifier: "task-cutover-unanswered",
+		TableName:      "users",
+		State:          state.Task.WaitingForCutover,
+	}
+	controlRequests := &testControlRequestStore{requests: []*storage.ApplyControlRequest{{
+		ApplyID:     apply.ID,
+		Operation:   storage.ControlOperationCutover,
+		Status:      storage.ControlRequestPending,
+		RequestedBy: "cli:alice",
+	}}}
+	client.storage = &mockStorage{
+		applies:         &mockApplyStore{apply: &storedApply},
+		tasks:           &mockTaskStore{tasks: []*storage.Task{task}},
+		logs:            &mockApplyLogStore{},
+		controlRequests: controlRequests,
+	}
+
+	err := client.processPendingCutoverControlRequest(t.Context(), apply, wholeApplyTaskScope())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "outcome unknown, request left pending")
+	assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
+	assert.Equal(t, "remote-cutover-unanswered", server.getCutoverApplyID())
+	require.Len(t, controlRequests.requests, 1)
+	assert.Equal(t, storage.ControlRequestPending, controlRequests.requests[0].Status)
+	assert.Empty(t, controlRequests.requests[0].ErrorMessage)
+	assert.Equal(t, state.Apply.CuttingOver, apply.State)
+
+	server.mu.Lock()
+	server.cutoverErr = nil
+	server.cutoverAccepted = true
+	server.cutoverApplyID = ""
+	server.mu.Unlock()
+
+	require.NoError(t, client.processPendingCutoverControlRequest(t.Context(), apply, wholeApplyTaskScope()))
+	assert.Equal(t, "remote-cutover-unanswered", server.getCutoverApplyID(), "the next drive re-sends the cutover")
+	require.Len(t, controlRequests.requests, 1)
+	assert.Equal(t, storage.ControlRequestCompleted, controlRequests.requests[0].Status)
 }
 
 func TestGRPCClient_ResumeApplyCompletesQueuedStartWhenRemoteAlreadyActive(t *testing.T) {
@@ -8624,55 +9886,37 @@ func TestRemoteApplyIdempotencyKey(t *testing.T) {
 		"distinct deployments must produce distinct keys")
 }
 
-// TestRemoteApplyIdempotencyKey_GenerationRotation verifies that a
-// deployment-scoped key rotates only on the operation's own dispatch
-// generation. The shared apply.Attempt advances when any sibling operation of
-// any deployment is redispatched, so a key derived from it would rotate under
-// an unrelated deployment's orphaned dispatch and duplicate its remote apply;
-// the deployment key must ignore it. The operation's own attempt advances only
-// on that operation's deliberate retry, which is exactly when the retried work
-// must dispatch fresh.
-func TestRemoteApplyIdempotencyKey_GenerationRotation(t *testing.T) {
-	opScope := func(parentAttempt, opAttempt int) (*storage.Apply, applyTaskScope) {
+// TestRemoteApplyIdempotencyKey_StableAcrossAttempts verifies that a
+// deployment-scoped key moves with neither attempt counter. The shared
+// apply.Attempt advances when any sibling operation of any deployment is
+// redispatched, and the operation's own attempt advances when its dispatch
+// failed before it attached. A deployment has exactly one data-plane apply, so
+// either rotation would reach the data plane as a new generation that takes the
+// deployment over from the apply its siblings are still running on.
+func TestRemoteApplyIdempotencyKey_StableAcrossAttempts(t *testing.T) {
+	opScope := func(parentAttempt, opAttempt int, operationKey string) (*storage.Apply, applyTaskScope) {
 		return &storage.Apply{ApplyIdentifier: "apply-abc123", Attempt: parentAttempt},
 			applyTaskScope{
 				applyOperationID: 1,
-				operation:        &storage.ApplyOperation{Deployment: "region-a", OperationKey: "commerce/users", Attempt: opAttempt},
+				operation:        &storage.ApplyOperation{Deployment: "region-a", OperationKey: operationKey, Attempt: opAttempt},
 				multiOperation:   true,
 			}
 	}
 
-	apply0, scope0 := opScope(0, 0)
+	apply0, scope0 := opScope(0, 0, "commerce/-80/users")
 	base := remoteApplyIdempotencyKey(apply0, scope0)
 
-	// A sibling deployment's retry advances the shared parent attempt while
-	// this deployment's dispatch is still orphaned mid-flight. Its key must not
-	// move, so the re-drive reuses the original dispatch instead of starting a
-	// duplicate remote apply.
-	applySiblingRetried, scopeOrphaned := opScope(3, 0)
+	applySiblingRetried, scopeOrphaned := opScope(3, 0, "commerce/-80/users")
 	assert.Equal(t, base, remoteApplyIdempotencyKey(applySiblingRetried, scopeOrphaned),
 		"the shared apply attempt must not rotate an orphaned deployment's key")
 
-	// The operation's own deliberate retry rotates the key so the retried work
-	// dispatches a fresh remote apply.
-	applyRetried, scopeRetried := opScope(1, 1)
-	assert.NotEqual(t, base, remoteApplyIdempotencyKey(applyRetried, scopeRetried),
-		"an operation's own advanced attempt must rotate the deployment key")
+	applyRetried, scopeRetried := opScope(1, 2, "commerce/-80/users")
+	assert.Equal(t, base, remoteApplyIdempotencyKey(applyRetried, scopeRetried),
+		"an operation's own retry must land on its deployment's one remote apply")
 
-	// A retry key is stable across a re-dispatch of the same attempt, so an
-	// orphaned retry dispatch is reused rather than duplicated.
-	assert.Equal(t, remoteApplyIdempotencyKey(applyRetried, scopeRetried),
-		remoteApplyIdempotencyKey(applyRetried, scopeRetried),
-		"the retry key must be stable within one attempt")
-
-	// A retry redispatches only its own operation — siblings that succeeded
-	// never dispatch again — so sibling retries must not share a remote apply:
-	// each retried operation gets its own operation-scoped key.
-	_, scopeSiblingRetried := opScope(1, 1)
-	scopeSiblingRetried.operation.OperationKey = "commerce/80-/users"
-	assert.NotEqual(t, remoteApplyIdempotencyKey(applyRetried, scopeRetried),
-		remoteApplyIdempotencyKey(applyRetried, scopeSiblingRetried),
-		"retried siblings must dispatch to distinct operation-scoped remote applies")
+	_, scopeSiblingRetried := opScope(1, 1, "commerce/80-/users")
+	assert.Equal(t, base, remoteApplyIdempotencyKey(applyRetried, scopeSiblingRetried),
+		"a retried sibling shares the deployment's key like every other sibling")
 }
 
 // A deployment-keyed dispatch carries the generation manifest — the full
@@ -8725,22 +9969,99 @@ func TestGenerationOperationKeys(t *testing.T) {
 	assert.Equal(t, []string{"commerce/-80/users"}, scopeOther.generationOperationKeys(),
 		"a deployment's manifest never includes another deployment's operations")
 
-	// A deliberate retry dispatches under an operation-scoped key, so its
-	// manifest declares only its own operation: the retry's remote apply never
-	// receives siblings, and declaring them would hold it open forever.
+	// A retry dispatches under its deployment's key onto the same remote
+	// apply, so it declares the same generation its first dispatch did.
+	firstDispatch := scope.generationOperationKeys()
 	scope.operation.Attempt = 1
-	assert.Equal(t, []string{"commerce/80-/users"}, scope.generationOperationKeys(),
-		"a retry's manifest is its own operation key alone")
+	assert.Equal(t, firstDispatch, scope.generationOperationKeys(),
+		"a retry declares the generation its deployment's remote apply already holds")
+}
+
+// A member settled at creation never dispatches, regardless of whether the
+// rollout uses work or finalizer operations. Pending task-less operations and
+// siblings that already dispatched still belong to the generation, and target
+// qualification depends on the full rollout, including its converged member.
+func TestGenerationOperationKeys_ConvergedMembers(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		name    string
+		sibling storage.ApplyOperation
+		include bool
+	}{
+		{name: "converged work", sibling: storage.ApplyOperation{State: state.ApplyOperation.Completed, OperationKind: storage.ApplyOperationKindWork}},
+		{name: "converged finalizer", sibling: storage.ApplyOperation{State: state.ApplyOperation.Completed, OperationKind: storage.ApplyOperationKindGroupFinalizer}},
+		{name: "pending taskless work", sibling: storage.ApplyOperation{State: state.ApplyOperation.Pending, OperationKind: storage.ApplyOperationKindWork}, include: true},
+		{name: "pending finalizer", sibling: storage.ApplyOperation{State: state.ApplyOperation.Pending, OperationKind: storage.ApplyOperationKindGroupFinalizer}, include: true},
+		{name: "completed started work", sibling: storage.ApplyOperation{State: state.ApplyOperation.Completed, StartedAt: &now}, include: true},
+		{name: "completed started finalizer", sibling: storage.ApplyOperation{State: state.ApplyOperation.Completed, OperationKind: storage.ApplyOperationKindGroupFinalizer, StartedAt: &now}, include: true},
+		{name: "completed remote apply", sibling: storage.ApplyOperation{State: state.ApplyOperation.Completed, ExternalID: "remote-apply"}, include: true},
+		{name: "completed legacy remote apply", sibling: storage.ApplyOperation{State: state.ApplyOperation.Completed, EngineResumeContext: "remote-apply"}, include: true},
+		{name: "completed remote operation", sibling: storage.ApplyOperation{State: state.ApplyOperation.Completed, ExternalOperationID: "remote-operation"}, include: true},
+		{name: "failed never started", sibling: storage.ApplyOperation{State: state.ApplyOperation.Failed}, include: true},
+		{name: "stopped never started", sibling: storage.ApplyOperation{State: state.ApplyOperation.Stopped}, include: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sibling := tc.sibling
+			sibling.ID, sibling.ApplyID = 2, 100
+			sibling.Deployment, sibling.Target, sibling.OperationKey = "default", "payments-001", "payments-001"
+			if sibling.OperationKind == storage.ApplyOperationKindGroupFinalizer {
+				sibling.OperationKey += "/group_finalizer"
+			}
+			ops := &mockApplyOperationStore{ops: map[int64]*storage.ApplyOperation{
+				1: {ID: 1, ApplyID: 100, Deployment: "default", Target: "payments-002", OperationKey: "payments-002/commerce/80-/users", State: state.ApplyOperation.Pending},
+				2: &sibling,
+				3: {ID: 3, ApplyID: 100, Deployment: "other", Target: "payments-003", OperationKey: "payments-003"},
+			}}
+			client := &GRPCClient{storage: &mockStorage{operations: ops}}
+			apply := &storage.Apply{ID: 100, ApplyIdentifier: "apply-converged-member"}
+			scope, err := client.loadOperationApplyTaskScope(t.Context(), apply, 1)
+			require.NoError(t, err)
+			want := []string{"payments-002/commerce/80-/users"}
+			if tc.include {
+				want = append([]string{sibling.OperationKey}, want...)
+			}
+			assert.Equal(t, want, scope.generationOperationKeys())
+			assert.Equal(t, "payments-002", scope.memberTarget, "the converged target still qualifies the working member's dispatch")
+
+			ops.ops[1].State, ops.ops[1].StartedAt = state.ApplyOperation.Completed, &now
+			completed, err := client.loadOperationApplyTaskScope(t.Context(), apply, 1)
+			require.NoError(t, err)
+			assert.Equal(t, want, completed.generationOperationKeys(), "completion after dispatch must not narrow the generation")
+			completed.operation.Attempt = 1
+			assert.Equal(t, want, completed.generationOperationKeys(), "a retry lands on the same remote apply and declares the same generation")
+		})
+	}
+}
+
+// A dispatch always declares its own key. The manifest is built from the rows
+// of the claimed operation's deployment, and the claimed row is the one key
+// this dispatch is about to send, so it stays in the manifest even when its
+// row has the shape of a converged placeholder: a data plane must never
+// receive an operation its generation does not list.
+func TestGenerationOperationKeys_ClaimedOperationAlwaysDeclaresItself(t *testing.T) {
+	ops := &mockApplyOperationStore{ops: map[int64]*storage.ApplyOperation{
+		1: {ID: 1, ApplyID: 100, Deployment: "default", Target: "payments-001", OperationKey: "payments-001/commerce/80-/users", State: state.ApplyOperation.Completed},
+		2: {ID: 2, ApplyID: 100, Deployment: "default", Target: "payments-002", OperationKey: "payments-002/commerce/80-/users", State: state.ApplyOperation.Completed},
+		3: {ID: 3, ApplyID: 100, Deployment: "default", Target: "payments-003", OperationKey: "payments-003/commerce/80-/users", State: state.ApplyOperation.Pending},
+	}}
+	require.True(t, ops.ops[1].IsConvergedPlaceholder(), "the claimed row has the placeholder shape")
+	client := &GRPCClient{storage: &mockStorage{operations: ops}}
+	apply := &storage.Apply{ID: 100, ApplyIdentifier: "apply-claimed-placeholder"}
+
+	scope, err := client.loadOperationApplyTaskScope(t.Context(), apply, 1)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"payments-001/commerce/80-/users", "payments-003/commerce/80-/users"}, scope.generationOperationKeys(),
+		"the claimed operation declares itself; the converged sibling is left out")
 }
 
 // The idempotency key and the generation manifest are derived independently
-// from the same scope, so they must rotate together on a deliberate retry: a
-// rotated key paired with a still-full manifest (or an unrotated key paired
-// with a narrowed one) creates a remote apply whose declared operation set can
-// never attach, holding it Running under the completion gate forever. This
-// exercises both derivations on one scope object across the attempt boundary
-// so the pairing cannot drift apart unnoticed.
-func TestRetryRotatesKeyAndManifestTogether(t *testing.T) {
+// from the same scope, so they must hold together across a retry: a key that
+// moved to a new generation paired with the deployment's manifest (or the
+// deployment's key paired with a narrowed manifest) creates a remote apply
+// whose declared operation set can never attach, holding it Running under the
+// completion gate forever. This exercises both derivations on one scope object
+// across the attempt boundary so the pairing cannot drift apart unnoticed.
+func TestRetryKeepsKeyAndManifestTogether(t *testing.T) {
 	apply := &storage.Apply{ApplyIdentifier: "apply-abc123"}
 	scope := applyTaskScope{
 		applyOperationID: 1,
@@ -8752,20 +10073,15 @@ func TestRetryRotatesKeyAndManifestTogether(t *testing.T) {
 		deploymentOperationKeys: []string{"commerce/-80/users", "commerce/80-/users", "commerce/group_finalizer"},
 	}
 
-	// First dispatch: a deployment-scoped key paired with the full deployment
-	// manifest, so the shared remote apply knows every sibling it must await.
 	firstKey := remoteApplyIdempotencyKey(apply, scope)
 	assert.Equal(t, scope.deploymentOperationKeys, scope.generationOperationKeys(),
 		"a first dispatch pairs its deployment key with the full deployment manifest")
 
-	// The operation's deliberate retry: the same scope must rotate the key to
-	// operation scope AND narrow the manifest to the retried operation alone —
-	// the retry's remote apply receives exactly this one operation.
 	scope.operation.Attempt = 1
-	assert.NotEqual(t, firstKey, remoteApplyIdempotencyKey(apply, scope),
-		"a deliberate retry rotates to an operation-scoped key")
-	assert.Equal(t, []string{"commerce/80-/users"}, scope.generationOperationKeys(),
-		"the retry narrows the manifest to its own operation in the same step as the key rotation")
+	assert.Equal(t, firstKey, remoteApplyIdempotencyKey(apply, scope),
+		"a retry keeps its deployment's key")
+	assert.Equal(t, scope.deploymentOperationKeys, scope.generationOperationKeys(),
+		"a retry keeps the deployment manifest its key's remote apply holds")
 }
 
 // A deployment-keyed dispatch shares one remote apply across sibling
@@ -9295,4 +10611,539 @@ func TestGRPCClient_StoppedTasklessOperationStaysStoppedWithoutAStartRequest(t *
 	assert.False(t, server.startWasCalled(), "no operator start means no restart of the target")
 	assert.True(t, state.IsState(operations.ops[operationID].State, state.ApplyOperation.Stopped),
 		"the operation stays stopped, but is %q", operations.ops[operationID].State)
+}
+
+// supersededFakeObserver is a ProgressObserver whose publish authority can be
+// permanently lost, mirroring a comment observer whose apply lease was taken
+// over by a newer owner.
+type supersededFakeObserver struct {
+	superseded    atomic.Bool
+	progressCalls atomic.Int32
+}
+
+func (o *supersededFakeObserver) OnProgress(*storage.Apply, []*storage.Task) {
+	o.progressCalls.Add(1)
+}
+
+func (o *supersededFakeObserver) OnTerminal(*storage.Apply, []*storage.Task) {}
+
+func (o *supersededFakeObserver) Superseded() bool { return o.superseded.Load() }
+
+// A poller must only clear the observer it was driving. When a newer
+// registration replaced the superseded observer between reads, the replacement
+// stays registered so the running poller keeps driving it; clearing blindly
+// would leave the replacement registered-looking but never polled.
+func TestClearObserverIfCurrent(t *testing.T) {
+	oldObs := &supersededFakeObserver{}
+	newObs := &supersededFakeObserver{}
+	oldReg := &observerRegistration{observer: oldObs}
+	newReg := &observerRegistration{observer: newObs}
+	client := &GRPCClient{observers: map[int64]*observerRegistration{1: oldReg}}
+
+	client.observers[1] = newReg
+	assert.False(t, client.clearObserverIfCurrent(1, oldReg),
+		"a replaced observer must not clear its replacement")
+	assert.Same(t, newObs, client.getObserver(1), "the replacement stays registered")
+
+	assert.True(t, client.clearObserverIfCurrent(1, newReg),
+		"the current observer clears itself")
+	assert.Nil(t, client.getObserver(1))
+}
+
+// A superseded observer never publishes again — the new apply owner's observer
+// carries the apply — so its poll loop unregisters it and exits instead of
+// re-reading storage and re-logging the lost lease on every tick for the rest
+// of the apply.
+func TestObserverPollStopsForSupersededObserver(t *testing.T) {
+	const applyID int64 = 77
+	obs := &supersededFakeObserver{}
+	obs.superseded.Store(true)
+	// The apply is live and readable: only the supersession check, not a
+	// terminal state or a storage failure, may stop this poll.
+	client := &GRPCClient{
+		storage: &mockStorage{
+			applies: &mockApplyStore{apply: &storage.Apply{
+				ID: applyID, ApplyIdentifier: "apply-superseded", State: state.Apply.Running,
+			}},
+			tasks: &mockTaskStore{},
+		},
+		observerPollInterval: 10 * time.Millisecond,
+	}
+
+	client.SetObserver(applyID, obs)
+
+	require.Eventually(t, func() bool {
+		return client.getObserver(applyID) == nil
+	}, 5*time.Second, 10*time.Millisecond,
+		"the poll loop must unregister a superseded observer and stop")
+	assert.Zero(t, obs.progressCalls.Load(), "a superseded observer receives no further progress callbacks")
+}
+
+// A rollout member planned against its own live schema names its plan on its
+// operation row, and the dispatch must run that plan rather than the apply's —
+// the apply's plan describes the primary's target, so dispatching it would send
+// one target's DDL to another and record the wrong plan identifier against the
+// member's work.
+func TestApplyTaskScopePlanID(t *testing.T) {
+	apply := &storage.Apply{ApplyIdentifier: "apply-1", PlanID: 10}
+
+	t.Run("a whole-apply drive runs the apply's plan", func(t *testing.T) {
+		planID, err := applyTaskScope{}.planID(apply)
+		require.NoError(t, err)
+		assert.Equal(t, int64(10), planID)
+	})
+
+	t.Run("a member that shares the reviewed plan runs the apply's plan", func(t *testing.T) {
+		scope := applyTaskScope{operation: &storage.ApplyOperation{ID: 1, Target: "testapp-001"}}
+		planID, err := scope.planID(apply)
+		require.NoError(t, err)
+		assert.Equal(t, int64(10), planID)
+	})
+
+	t.Run("a member planned on its own runs its own plan", func(t *testing.T) {
+		scope := applyTaskScope{operation: &storage.ApplyOperation{ID: 2, Target: "testapp-002", PlanID: 11}}
+		planID, err := scope.planID(apply)
+		require.NoError(t, err)
+		assert.Equal(t, int64(11), planID)
+	})
+
+	t.Run("an operation with no plan on either row is not dispatchable", func(t *testing.T) {
+		scope := applyTaskScope{operation: &storage.ApplyOperation{ID: 3, Deployment: "eu"}}
+		_, err := scope.planID(&storage.Apply{ApplyIdentifier: "apply-2"})
+		require.Error(t, err)
+	})
+
+	t.Run("a whole-apply drive with no plan is not dispatchable", func(t *testing.T) {
+		_, err := applyTaskScope{}.planID(&storage.Apply{ApplyIdentifier: "apply-3"})
+		require.Error(t, err)
+	})
+}
+
+// deadlineRecordingTernServer records the deadline each RPC arrives with, so a
+// test can read the bound the client attached without waiting it out.
+type deadlineRecordingTernServer struct {
+	ternv1.UnimplementedTernServer
+	mu        sync.Mutex
+	deadlines map[string]time.Duration
+}
+
+func (s *deadlineRecordingTernServer) record(ctx context.Context, method string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.deadlines == nil {
+		s.deadlines = map[string]time.Duration{}
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		s.deadlines[method] = time.Until(deadline)
+	}
+}
+
+func (s *deadlineRecordingTernServer) remaining(method string) (time.Duration, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d, ok := s.deadlines[method]
+	return d, ok
+}
+
+func (s *deadlineRecordingTernServer) Progress(ctx context.Context, _ *ternv1.ProgressRequest) (*ternv1.ProgressResponse, error) {
+	s.record(ctx, ternv1.Tern_Progress_FullMethodName)
+	return &ternv1.ProgressResponse{}, nil
+}
+
+func (s *deadlineRecordingTernServer) Plan(ctx context.Context, _ *ternv1.PlanRequest) (*ternv1.PlanResponse, error) {
+	s.record(ctx, ternv1.Tern_Plan_FullMethodName)
+	return &ternv1.PlanResponse{}, nil
+}
+
+// assertDeadlineNear asserts a recorded deadline sits just under want: the
+// client attached it, and it is the bound for this method rather than some
+// other one.
+func assertDeadlineNear(t *testing.T, server *deadlineRecordingTernServer, method string, want time.Duration) {
+	t.Helper()
+	got, ok := server.remaining(method)
+	require.True(t, ok, "%s must reach the server with a deadline", method)
+	assert.LessOrEqual(t, got, want, method)
+	assert.Greater(t, got, want-10*time.Second, method)
+}
+
+// A driver calls the data plane on a context with no deadline while its
+// heartbeat keeps the lease alive. The production client attaches a default
+// deadline to every such call, so a data plane that stops answering fails the
+// call instead of holding the apply forever.
+func TestGRPCClientAttachesDefaultDeadlines(t *testing.T) {
+	server := &deadlineRecordingTernServer{}
+	client := newRetryTestClient(t, server)
+
+	_, err := client.Progress(t.Context(), &ternv1.ProgressRequest{ApplyId: "tern-1"})
+	require.NoError(t, err)
+	_, err = client.Plan(t.Context(), &ternv1.PlanRequest{Database: "orders"})
+	require.NoError(t, err)
+
+	assertDeadlineNear(t, server, ternv1.Tern_Progress_FullMethodName, grpcControlRPCDeadline)
+	assertDeadlineNear(t, server, ternv1.Tern_Plan_FullMethodName, grpcHeavyRPCDeadline)
+}
+
+// A caller that sets its own deadline keeps it, even one longer than the
+// default: an operator's storage schema apply carries a convergence budget
+// that can outlast the heavy bound, and the default must not cut it short.
+func TestGRPCClientKeepsTheCallerDeadline(t *testing.T) {
+	server := &deadlineRecordingTernServer{}
+	client := newRetryTestClient(t, server)
+
+	callerBound := grpcHeavyRPCDeadline + 10*time.Minute
+	ctx, cancel := context.WithTimeout(t.Context(), callerBound)
+	defer cancel()
+	_, err := client.Plan(ctx, &ternv1.PlanRequest{Database: "orders"})
+	require.NoError(t, err)
+
+	assertDeadlineNear(t, server, ternv1.Tern_Plan_FullMethodName, callerBound)
+}
+
+// hangingTernServer never answers Progress, standing in for a data plane
+// behind a black-holed connection.
+type hangingTernServer struct {
+	ternv1.UnimplementedTernServer
+}
+
+func (s *hangingTernServer) Progress(ctx context.Context, _ *ternv1.ProgressRequest) (*ternv1.ProgressResponse, error) {
+	<-ctx.Done()
+	return nil, status.FromContextError(ctx.Err()).Err()
+}
+
+// A call the data plane never answers returns DEADLINE_EXCEEDED at the default
+// bound. The bound is injected short so the test does not wait out the
+// production one.
+func TestDefaultRPCDeadlineEndsAHungCall(t *testing.T) {
+	lis, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "localhost:0")
+	require.NoError(t, err)
+	grpcServer := grpc.NewServer()
+	ternv1.RegisterTernServer(grpcServer, &hangingTernServer{})
+	go func() { _ = grpcServer.Serve(lis) }()
+	t.Cleanup(grpcServer.Stop)
+
+	conn, err := grpc.NewClient(lis.Addr().String(),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithUnaryInterceptor(defaultRPCDeadlineInterceptor(func(string) time.Duration { return 100 * time.Millisecond })),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { utils.CloseAndLog(conn) })
+
+	start := time.Now()
+	_, err = ternv1.NewTernClient(conn).Progress(t.Context(), &ternv1.ProgressRequest{ApplyId: "tern-1"})
+	require.Error(t, err)
+	assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
+	assert.Less(t, time.Since(start), 10*time.Second, "the call must return at the default deadline")
+}
+
+// Every Tern RPC is assigned a bound on purpose. An RPC added later lands in
+// no class and fails here, so its author decides whether the short control
+// bound would cut its legitimate work off.
+func TestGRPCMethodDeadlineCoversEveryTernRPC(t *testing.T) {
+	heavy := map[string]bool{
+		ternv1.Tern_Apply_FullMethodName:                   true,
+		ternv1.Tern_Plan_FullMethodName:                    true,
+		ternv1.Tern_PlanDiff_FullMethodName:                true,
+		ternv1.Tern_CompareSchemaFileChange_FullMethodName: true,
+		ternv1.Tern_PullSchema_FullMethodName:              true,
+		ternv1.Tern_Revert_FullMethodName:                  true,
+		ternv1.Tern_SkipRevert_FullMethodName:              true,
+		ternv1.Tern_StorageSchemaPlan_FullMethodName:       true,
+	}
+	control := map[string]bool{
+		ternv1.Tern_Progress_FullMethodName:          true,
+		ternv1.Tern_BatchProgress_FullMethodName:     true,
+		ternv1.Tern_Logs_FullMethodName:              true,
+		ternv1.Tern_Cutover_FullMethodName:           true,
+		ternv1.Tern_Health_FullMethodName:            true,
+		ternv1.Tern_Stop_FullMethodName:              true,
+		ternv1.Tern_Cancel_FullMethodName:            true,
+		ternv1.Tern_Start_FullMethodName:             true,
+		ternv1.Tern_DriverCapacity_FullMethodName:    true,
+		ternv1.Tern_ResolveNamespaces_FullMethodName: true,
+	}
+
+	require.Empty(t, ternv1.Tern_ServiceDesc.Streams, "streaming RPCs bypass the unary deadline interceptor")
+	for _, m := range ternv1.Tern_ServiceDesc.Methods {
+		method := "/" + ternv1.Tern_ServiceDesc.ServiceName + "/" + m.MethodName
+		switch {
+		case heavy[method]:
+			assert.Equal(t, grpcHeavyRPCDeadline, grpcMethodDeadline(method), method)
+		case control[method]:
+			assert.Equal(t, grpcControlRPCDeadline, grpcMethodDeadline(method), method)
+		case method == ternv1.Tern_StorageSchemaApply_FullMethodName:
+			assert.Greater(t, grpcMethodDeadline(method), apitypes.MaxStorageApplyTimeout,
+				"a storage convergence may run for the longest budget a request names")
+		default:
+			t.Errorf("%s has no deadline class; add it to the heavy or control list", method)
+		}
+	}
+}
+
+// switchableApplyStore serves one apply whose state a test changes while a
+// poller reads it.
+type switchableApplyStore struct {
+	storage.ApplyStore
+	mu    sync.Mutex
+	apply storage.Apply
+	// gets counts reads, so a test can wait for the poller to tick.
+	gets atomic.Int32
+}
+
+func (s *switchableApplyStore) Get(context.Context, int64) (*storage.Apply, error) {
+	s.gets.Add(1)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	apply := s.apply
+	return &apply, nil
+}
+
+// switchableStorage serves a switchableApplyStore in place of the mock store.
+type switchableStorage struct {
+	*mockStorage
+	applies *switchableApplyStore
+}
+
+func (s *switchableStorage) Applies() storage.ApplyStore { return s.applies }
+
+func (s *switchableApplyStore) setState(applyState string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.apply.State = applyState
+}
+
+// blockingTerminalObserver holds OnTerminal until released, standing in for a
+// comment observer still publishing its terminal comment and Check Run.
+type blockingTerminalObserver struct {
+	entered  chan struct{}
+	release  chan struct{}
+	progress atomic.Int32
+	terminal atomic.Int32
+}
+
+func newBlockingTerminalObserver() *blockingTerminalObserver {
+	return &blockingTerminalObserver{entered: make(chan struct{}, 1), release: make(chan struct{})}
+}
+
+func (o *blockingTerminalObserver) OnProgress(*storage.Apply, []*storage.Task) {
+	o.progress.Add(1)
+}
+
+func (o *blockingTerminalObserver) OnTerminal(*storage.Apply, []*storage.Task) {
+	o.terminal.Add(1)
+	select {
+	case o.entered <- struct{}{}:
+	default:
+	}
+	<-o.release
+}
+
+// nonComparableObserver is a valid ProgressObserver whose dynamic type cannot
+// be compared: comparing two of them as interface values panics.
+type nonComparableObserver struct {
+	*blockingTerminalObserver
+	labels []string
+}
+
+// Starting a stopped apply registers a new observer for it while the stopped
+// observer may still be publishing its terminal update. The poll loop that
+// delivered the stop must hand the apply to the new observer rather than
+// clear it: the new registration started no poller of its own, so clearing it
+// leaves the resumed apply with no progress or terminal updates at all. The
+// hand-off must not depend on the observers being comparable.
+func TestObserverPollKeepsAnObserverRegisteredDuringTerminal(t *testing.T) {
+	for name, wrap := range map[string]func(*blockingTerminalObserver) ProgressObserver{
+		"pointer observer": func(o *blockingTerminalObserver) ProgressObserver { return o },
+		"non-comparable observer": func(o *blockingTerminalObserver) ProgressObserver {
+			return nonComparableObserver{o, []string{"resume"}}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			const applyID int64 = 78
+			applies := &switchableApplyStore{apply: storage.Apply{
+				ID: applyID, ApplyIdentifier: "apply-resumed", State: state.Apply.Stopped,
+			}}
+			client := &GRPCClient{
+				storage:              &switchableStorage{mockStorage: &mockStorage{tasks: &mockTaskStore{}}, applies: applies},
+				observerPollInterval: 10 * time.Millisecond,
+			}
+
+			stopped := newBlockingTerminalObserver()
+			client.SetObserver(applyID, wrap(stopped))
+			select {
+			case <-stopped.entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the stopped apply never reached its observer's OnTerminal")
+			}
+
+			resumed := newBlockingTerminalObserver()
+			close(resumed.release)
+			applies.setState(state.Apply.Running)
+			client.SetObserver(applyID, wrap(resumed))
+			close(stopped.release)
+
+			require.Eventually(t, func() bool { return resumed.progress.Load() > 0 },
+				5*time.Second, 10*time.Millisecond,
+				"the resumed apply's observer must receive progress")
+
+			applies.setState(state.Apply.Completed)
+			require.Eventually(t, func() bool { return resumed.terminal.Load() == 1 && client.getObserver(applyID) == nil },
+				5*time.Second, 10*time.Millisecond,
+				"the resumed apply's observer must receive its terminal update and then be cleared")
+			assert.Equal(t, int32(1), stopped.terminal.Load(), "the stopped observer's terminal update runs once")
+		})
+	}
+}
+
+// panickingTerminalObserver panics in OnTerminal once released, standing in
+// for an observer whose terminal update fails while a start registers its
+// replacement.
+type panickingTerminalObserver struct {
+	*blockingTerminalObserver
+}
+
+func (o *panickingTerminalObserver) OnTerminal(apply *storage.Apply, tasks []*storage.Task) {
+	o.blockingTerminalObserver.OnTerminal(apply, tasks)
+	panic("terminal update failed")
+}
+
+// newHandoffTestClient returns a client polling a stopped apply, and waits for
+// stopped's OnTerminal to start.
+func newHandoffTestClient(t *testing.T, applyID int64, stopped ProgressObserver, entered <-chan struct{}, grace time.Duration) (*GRPCClient, *switchableApplyStore) {
+	t.Helper()
+	applies := &switchableApplyStore{apply: storage.Apply{
+		ID: applyID, ApplyIdentifier: "apply-resumed", State: state.Apply.Stopped,
+	}}
+	client := &GRPCClient{
+		storage:              &switchableStorage{mockStorage: &mockStorage{tasks: &mockTaskStore{}}, applies: applies},
+		observerPollInterval: 10 * time.Millisecond,
+		observerHandoffGrace: grace,
+	}
+	client.SetObserver(applyID, stopped)
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the stopped apply never reached its observer's OnTerminal")
+	}
+	return client, applies
+}
+
+// waitForTicks waits until the poller has read the apply n more times.
+func waitForTicks(t *testing.T, applies *switchableApplyStore, n int32) {
+	t.Helper()
+	start := applies.gets.Load()
+	require.Eventually(t, func() bool { return applies.gets.Load() >= start+n },
+		5*time.Second, 5*time.Millisecond, "the poller stopped ticking")
+}
+
+// On a single-operation apply, a start registers its observer before the
+// drive moves the row out of stopped. The poller must not hand that observer
+// the stop it already delivered, nor clear it: it waits for the row to move.
+func TestObserverPollHoldsTheStopBackFromAnObserverRegisteredWhileStopped(t *testing.T) {
+	const applyID int64 = 79
+	stopped := newBlockingTerminalObserver()
+	client, applies := newHandoffTestClient(t, applyID, stopped, stopped.entered, time.Hour)
+
+	resumed := newBlockingTerminalObserver()
+	close(resumed.release)
+	client.SetObserver(applyID, resumed)
+	close(stopped.release)
+
+	waitForTicks(t, applies, 5)
+	assert.Equal(t, int32(0), resumed.terminal.Load(), "the resumed observer must not receive the earlier stop")
+	assert.Same(t, resumed, client.getObserver(applyID), "the resumed observer must stay registered")
+
+	applies.setState(state.Apply.Running)
+	require.Eventually(t, func() bool { return resumed.progress.Load() > 0 },
+		5*time.Second, 10*time.Millisecond, "the resumed apply's observer must receive progress")
+	applies.setState(state.Apply.Completed)
+	require.Eventually(t, func() bool { return resumed.terminal.Load() == 1 && client.getObserver(applyID) == nil },
+		5*time.Second, 10*time.Millisecond, "the resumed apply's observer must receive its terminal update and then be cleared")
+	assert.Equal(t, int32(1), stopped.terminal.Load())
+}
+
+// Once the resumed apply runs, the handoff is over. A second stop within the
+// grace is a new stop, so its observer receives it at once, exactly once.
+func TestObserverPollDeliversASecondStopAfterTheApplyResumes(t *testing.T) {
+	const applyID int64 = 83
+	stopped := newBlockingTerminalObserver()
+	client, applies := newHandoffTestClient(t, applyID, stopped, stopped.entered, time.Hour)
+
+	resumed := newBlockingTerminalObserver()
+	close(resumed.release)
+	client.SetObserver(applyID, resumed)
+	close(stopped.release)
+
+	applies.setState(state.Apply.Running)
+	require.Eventually(t, func() bool { return resumed.progress.Load() > 0 },
+		5*time.Second, 10*time.Millisecond, "the resumed apply's observer must receive progress")
+
+	applies.setState(state.Apply.Stopped)
+	require.Eventually(t, func() bool { return resumed.terminal.Load() == 1 && client.getObserver(applyID) == nil },
+		5*time.Second, 10*time.Millisecond, "the second stop must reach the resumed observer before the grace ends")
+	// Clearing the observer ends the poll, so nothing can deliver it again.
+	assert.Equal(t, int32(1), stopped.terminal.Load())
+}
+
+// A start that never moves the row out of stopped did not resume the apply.
+// Once the grace passes, its observer receives the stop and is cleared, so
+// the poller does not tick a stopped apply forever.
+func TestObserverPollDeliversTheStopOnceTheHandoffGracePasses(t *testing.T) {
+	const applyID int64 = 80
+	stopped := newBlockingTerminalObserver()
+	client, _ := newHandoffTestClient(t, applyID, stopped, stopped.entered, 50*time.Millisecond)
+
+	resumed := newBlockingTerminalObserver()
+	close(resumed.release)
+	client.SetObserver(applyID, resumed)
+	close(stopped.release)
+
+	require.Eventually(t, func() bool { return resumed.terminal.Load() == 1 && client.getObserver(applyID) == nil },
+		5*time.Second, 10*time.Millisecond, "the observer of a start that never resumed must receive the stop and be cleared")
+}
+
+// If the stopped observer's terminal update panics after a start registered
+// its replacement, the replacement must still be polled rather than deleted.
+func TestObserverPollKeepsAReplacementWhenTheTerminalUpdatePanics(t *testing.T) {
+	const applyID int64 = 81
+	inner := newBlockingTerminalObserver()
+	client, applies := newHandoffTestClient(t, applyID, &panickingTerminalObserver{inner}, inner.entered, time.Hour)
+
+	resumed := newBlockingTerminalObserver()
+	close(resumed.release)
+	client.SetObserver(applyID, resumed)
+	close(inner.release)
+
+	waitForTicks(t, applies, 2)
+	applies.setState(state.Apply.Running)
+	require.Eventually(t, func() bool { return resumed.progress.Load() > 0 },
+		5*time.Second, 10*time.Millisecond, "the replacement must be polled after the panic")
+	applies.setState(state.Apply.Completed)
+	require.Eventually(t, func() bool { return resumed.terminal.Load() == 1 && client.getObserver(applyID) == nil },
+		5*time.Second, 10*time.Millisecond)
+}
+
+// Routed calls re-attach the observer already registered. That is not a
+// replacement, so the observer receives its terminal update once.
+func TestObserverPollTreatsAReattachedObserverAsTheSameRegistration(t *testing.T) {
+	const applyID int64 = 82
+	stopped := newBlockingTerminalObserver()
+	client, applies := newHandoffTestClient(t, applyID, stopped, stopped.entered, time.Hour)
+
+	client.SetObserver(applyID, stopped)
+	close(stopped.release)
+
+	require.Eventually(t, func() bool { return client.getObserver(applyID) == nil },
+		5*time.Second, 10*time.Millisecond, "the observer is cleared after its terminal update")
+	waitForTicks(t, applies, 0)
+	assert.Equal(t, int32(1), stopped.terminal.Load())
+}
+
+// A remote task's state change names the shard on a sharded target, so an
+// operator reading the apply's log can find a slow or failed shard, and never
+// repeats the states the log entry already carries.
+func TestRemoteTaskStateChangeMessageNamesTheShard(t *testing.T) {
+	assert.Equal(t, "Remote task users changed state",
+		remoteTaskStateChangeMessage(&storage.Task{TableName: "users"}))
+	assert.Equal(t, "Remote task users on shard 80-c0 changed state",
+		remoteTaskStateChangeMessage(&storage.Task{TableName: "users", Shard: "80-c0"}))
 }

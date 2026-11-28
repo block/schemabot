@@ -1,8 +1,11 @@
 package tern
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -116,7 +119,7 @@ func TestPollForCompletionAtomic_LostEngineWorkTargetConverged(t *testing.T) {
 	}
 	client, apply, tasks, _ := lostWorkAtomicPollFixture(eng, lostWorkTrustBudgetReached)
 
-	client.pollForCompletionAtomic(t.Context(), apply, tasks, nil, nil, map[string]string{}, false)
+	require.NoError(t, client.pollForCompletionAtomic(t.Context(), apply, tasks, nil, nil, map[string]string{}, false))
 
 	assert.Equal(t, state.Apply.Completed, apply.State, "a converged target settles the apply through the normal completed flow")
 	require.NotNil(t, apply.CompletedAt)
@@ -152,7 +155,7 @@ func TestPollForCompletionAtomic_LostEngineWorkTargetNotConverged(t *testing.T) 
 	}
 	client, apply, tasks, _ := lostWorkAtomicPollFixture(eng, lostWorkTrustBudgetReached)
 
-	client.pollForCompletionAtomic(t.Context(), apply, tasks, nil, nil, map[string]string{}, false)
+	require.NoError(t, client.pollForCompletionAtomic(t.Context(), apply, tasks, nil, nil, map[string]string{}, false))
 
 	assert.Equal(t, state.Apply.FailedRetryable, apply.State, "a lost change the target still needs pauses the apply for retry, never fails it permanently")
 	assert.Nil(t, apply.CompletedAt, "a retryable apply carries no completion timestamp")
@@ -181,7 +184,7 @@ func TestPollForCompletionAtomic_LostEngineWorkVerificationErrorsAreBounded(t *t
 	client, apply, tasks, _ := lostWorkAtomicPollFixture(eng, lostWorkTrustBudgetReached)
 	client.storage.(*exactProgressStorage).plans = &scriptedPlanStore{err: fmt.Errorf("storage read failed")}
 
-	client.pollForCompletionAtomic(t.Context(), apply, tasks, nil, nil, map[string]string{}, false)
+	require.NoError(t, client.pollForCompletionAtomic(t.Context(), apply, tasks, nil, nil, map[string]string{}, false))
 
 	assert.Equal(t, state.Apply.FailedRetryable, apply.State, "an unverifiable target pauses the apply retryable, never permanently failed")
 	assert.Contains(t, apply.ErrorMessage, "could not be verified")
@@ -210,7 +213,7 @@ func TestPollForCompletionAtomic_StaleEngineSnapshotSelfHeals(t *testing.T) {
 	}
 	client, apply, tasks, taskStore := lostWorkAtomicPollFixture(eng, lostWorkTrustBudgetAmple)
 
-	client.pollForCompletionAtomic(t.Context(), apply, tasks, nil, nil, map[string]string{}, false)
+	require.NoError(t, client.pollForCompletionAtomic(t.Context(), apply, tasks, nil, nil, map[string]string{}, false))
 
 	assert.Equal(t, state.Apply.Completed, apply.State)
 	for _, task := range tasks {
@@ -247,7 +250,7 @@ func TestPollForCompletionAtomic_LostEngineWorkLeavesSettledTasksUntouched(t *te
 	payments.State = state.Task.Completed
 	payments.CompletedAt = &completedEarlier
 
-	client.pollForCompletionAtomic(t.Context(), apply, tasks, nil, nil, map[string]string{}, false)
+	require.NoError(t, client.pollForCompletionAtomic(t.Context(), apply, tasks, nil, nil, map[string]string{}, false))
 
 	assert.Equal(t, state.Task.FailedRetryable, orders.State, "the in-flight task still settles from the target read")
 	assert.Equal(t, state.Task.Completed, payments.State, "a terminal task is never re-settled")
@@ -273,7 +276,7 @@ func TestPollForCompletionAtomic_LostEngineWorkNeverCompletesRevertPhaseTasks(t 
 	}
 	client, apply, tasks, _ := lostWorkAtomicPollFixtureInState(eng, lostWorkTrustBudgetReached, state.Task.Reverting)
 
-	client.pollForCompletionAtomic(t.Context(), apply, tasks, nil, nil, map[string]string{}, false)
+	require.NoError(t, client.pollForCompletionAtomic(t.Context(), apply, tasks, nil, nil, map[string]string{}, false))
 
 	assert.Equal(t, state.Apply.FailedRetryable, apply.State, "a lost revert pauses the apply for retry, never completes it")
 	for _, task := range tasks {
@@ -301,7 +304,7 @@ func TestPollForCompletionAtomic_LostEngineWorkSettlesRevertPhaseTasksWhenVerifi
 	forward.State = state.Task.Running
 	client.storage.(*exactProgressStorage).plans = &scriptedPlanStore{err: fmt.Errorf("storage read failed")}
 
-	client.pollForCompletionAtomic(t.Context(), apply, tasks, nil, nil, map[string]string{}, false)
+	require.NoError(t, client.pollForCompletionAtomic(t.Context(), apply, tasks, nil, nil, map[string]string{}, false))
 
 	assert.Equal(t, state.Apply.FailedRetryable, apply.State, "an unverifiable target pauses the apply retryable, never permanently failed")
 	assert.Equal(t, state.Task.FailedRetryable, reverting.State, "a lost revert rests retryable without ever reading the target")
@@ -310,6 +313,49 @@ func TestPollForCompletionAtomic_LostEngineWorkSettlesRevertPhaseTasksWhenVerifi
 	assert.Equal(t, state.Task.FailedRetryable, forward.State, "the task that needed verifying falls to the bounded error budget")
 	assert.Contains(t, forward.ErrorMessage, "could not be verified")
 	assert.Equal(t, 0, eng.planCalls, "a failed plan read settles nothing by re-plan; the engine is never consulted")
+}
+
+// A peer takes the lease while this drive is settling work its engine lost.
+// The settlement write is refused because the lease is gone, not because the
+// target could not be read, so the drive exits at that write instead of
+// counting the refusal against the verification budget and going on to pause
+// an apply another driver now owns.
+func TestPollForCompletionAtomic_LostWorkSettlementRefusedByLeaseLossExits(t *testing.T) {
+	for name, taskState := range map[string]string{
+		"verified settlement":     state.Task.Running,
+		"revert-phase settlement": state.Task.Reverting,
+	} {
+		t.Run(name, func(t *testing.T) {
+			eng := &lostWorkEngine{
+				phaseSequenceEngine: phaseSequenceEngine{results: []*engine.ProgressResult{{State: engine.StatePending}}},
+				planResult:          &engine.PlanResult{NoChanges: true},
+			}
+			client, apply, tasks, recording := lostWorkAtomicPollFixtureInState(eng, lostWorkTrustBudgetReached, taskState)
+			refusing := &settlementRefusingTaskStore{
+				stateRecordingTaskStore: recording,
+				err:                     fmt.Errorf("task update: %w", storage.ErrApplyLeaseLost),
+				refusals:                -1,
+			}
+			st := client.storage.(*exactProgressStorage)
+			st.tasks = refusing
+
+			require.NoError(t, client.pollForCompletionAtomic(t.Context(), apply, tasks, nil, nil, map[string]string{}, false),
+				"a drive displaced by lease loss hands the apply back without an error")
+
+			// The ticks inside the trust budget still project the tasks' own
+			// in-flight state onto the apply; what a displaced driver must never
+			// write is the retryable pause its budget would have reached.
+			stored, err := st.applies.Get(t.Context(), apply.ID)
+			require.NoError(t, err)
+			assert.NotEqual(t, state.Apply.FailedRetryable, stored.State, "a displaced driver never pauses the apply for retry")
+			assert.False(t, state.IsTerminalApplyState(stored.State), "a displaced driver never finalizes the apply; stored state was %q", stored.State)
+			assert.NotEqual(t, state.Apply.FailedRetryable, apply.State, "the drive's own apply claims no verdict either")
+			assert.Equal(t, 1, refusing.refused, "the drive stops at the first refused settlement instead of retrying it as a verification failure")
+			for _, task := range tasks {
+				assert.Equal(t, taskState, task.State, "the in-memory tasks are left as stored")
+			}
+		})
+	}
 }
 
 // A shard-scoped dispatch tags its tasks with the shard they ran on, while
@@ -331,7 +377,7 @@ func TestPollForCompletionAtomic_LostEngineWorkNeverCompletesShardTasksOnWholeNa
 	tasks[0].Shard = "-80"
 	tasks[1].Shard = "80-"
 
-	client.pollForCompletionAtomic(t.Context(), apply, tasks, nil, nil, map[string]string{}, false)
+	require.NoError(t, client.pollForCompletionAtomic(t.Context(), apply, tasks, nil, nil, map[string]string{}, false))
 
 	assert.Equal(t, state.Apply.FailedRetryable, apply.State, "an unattributable shard settles the apply retryable, never completed")
 	assert.Nil(t, apply.CompletedAt, "a retryable apply carries no completion timestamp")
@@ -367,7 +413,7 @@ func TestPollForCompletionAtomic_LostEngineWorkSettlesShardTasksOnPerShardReplan
 	orders.Shard = "-80"
 	payments.Shard = "-80"
 
-	client.pollForCompletionAtomic(t.Context(), apply, tasks, nil, nil, map[string]string{}, false)
+	require.NoError(t, client.pollForCompletionAtomic(t.Context(), apply, tasks, nil, nil, map[string]string{}, false))
 
 	assert.Equal(t, state.Apply.FailedRetryable, apply.State, "the shard still needing a change pauses the apply for retry")
 	assert.Equal(t, state.Task.FailedRetryable, orders.State, "the table this shard still needs is retryable")
@@ -375,4 +421,361 @@ func TestPollForCompletionAtomic_LostEngineWorkSettlesShardTasksOnPerShardReplan
 	assert.Equal(t, state.Task.Completed, payments.State, "a shard-keyed re-plan settles the table whose change landed on that shard")
 	require.NotNil(t, payments.CompletedAt)
 	assert.Equal(t, 100, payments.ProgressPercent)
+}
+
+// A grouped engine refused the target because another run of a schema change
+// still holds it has not failed the schema change. The drive hands the apply
+// back with every row as it stands, so no retry attempt is spent, and the
+// driver that next claims it starts the work again once the holder lets go.
+func TestPollForCompletionAtomic_TargetHeldHandsBackWithoutAFailure(t *testing.T) {
+	eng := &phaseSequenceEngine{results: []*engine.ProgressResult{{
+		State: engine.StateFailed, TargetHeld: true,
+		ErrorMessage: "could not acquire advisory lock: lock is held by another connection",
+	}}}
+	client, apply, tasks, recording := lostWorkAtomicPollFixture(eng, lostWorkTrustBudgetAmple)
+
+	require.NoError(t, client.pollForCompletionAtomic(t.Context(), apply, tasks, nil, nil, map[string]string{}, false))
+
+	assert.Equal(t, 1, eng.calls, "the drive hands back at the refusal")
+	assert.Equal(t, state.Apply.Running, apply.State, "the apply is not paused or failed")
+	assert.Nil(t, apply.CompletedAt)
+	for _, task := range tasks {
+		assert.Equal(t, state.Task.Running, task.State, "table %s", task.TableName)
+		assert.Empty(t, task.ErrorMessage, "table %s", task.TableName)
+	}
+	assert.Empty(t, recording.states, "no failure verdict is written")
+	assertApplyLogContains(t, client, "held by another run of a schema change")
+}
+
+// A grouped start that gets past a refusal ends that hold. A later refusal is
+// a new hold, measured from its own start, so it neither reports the earlier
+// hold's duration nor has its escalation suppressed by the earlier one.
+func TestPollForCompletionAtomic_StartedWorkEndsTheHold(t *testing.T) {
+	eng := &phaseSequenceEngine{results: []*engine.ProgressResult{
+		{State: engine.StateRunning},
+		{State: engine.StateFailed, TargetHeld: true, ErrorMessage: "could not acquire advisory lock: lock is held by another connection"},
+	}}
+	client, apply, tasks, _ := lostWorkAtomicPollFixture(eng, lostWorkTrustBudgetAmple)
+	earlier := time.Now().Add(-90 * time.Second)
+	client.targetHeld.waits = map[targetHeldKey]*targetHeldWait{{applyID: apply.ID}: {since: earlier, lastSeen: earlier, escalated: true}}
+
+	require.NoError(t, client.pollForCompletionAtomic(t.Context(), apply, tasks, nil, nil, map[string]string{}, false))
+
+	require.Equal(t, 2, eng.calls, "the drive polls the started work, then hands back at the refusal")
+	hold := client.targetHeld.waits[targetHeldKey{applyID: apply.ID}]
+	require.NotNil(t, hold, "the later refusal is recorded")
+	assert.Less(t, time.Since(hold.since), time.Minute, "the new hold is measured from its own refusal")
+	assert.False(t, hold.escalated, "the earlier hold's escalation does not carry over")
+}
+
+// Every grouped tick persists each task row, and the operator reads those rows
+// as the drive's liveness. A write that storage refuses outright, or one that
+// keeps failing, ends the drive with its own error instead of polling on until
+// the frozen rows read as a stalled drive. The apply is left active for a later
+// drive.
+func TestPollForCompletionAtomic_ProgressWriteThatCannotLandEndsTheDrive(t *testing.T) {
+	cases := []struct {
+		name      string
+		err       error
+		wantPolls int
+	}{
+		{"rejected value", fmt.Errorf("update task: %w: out of range value for column 'eta_seconds'", storage.ErrValueRejected), 1},
+		{"persistent failure", errors.New("storage down"), maxConsecutiveProgressPollErrors},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			eng := &phaseSequenceEngine{results: []*engine.ProgressResult{{State: engine.StateRunning}}}
+			client, apply, tasks, recording := lostWorkAtomicPollFixture(eng, lostWorkTrustBudgetAmple)
+			refusing := &progressRefusingTaskStore{stateRecordingTaskStore: recording, err: tc.err, refusals: -1}
+			client.storage.(*exactProgressStorage).tasks = refusing
+
+			require.NoError(t, client.pollForCompletionAtomic(t.Context(), apply, tasks, nil, nil, map[string]string{}, false))
+
+			assert.Equal(t, tc.wantPolls, eng.calls)
+			assert.Equal(t, tc.wantPolls*len(tasks), refusing.refused, "every task's write is attempted on every tick")
+			assert.Equal(t, state.Apply.Running, apply.State, "the apply stays active for a later drive")
+			assert.Empty(t, recording.states)
+			assertApplyLogContains(t, client, "Task progress could not be recorded")
+		})
+	}
+}
+
+// A peer takes the lease while a grouped apply is copying. The next tick's
+// progress writes are refused because the lease is gone, though storage would
+// still accept a terminal write. The drive exits at that tick without an
+// error. It must not count the refusal as a failed write and poll on, and it
+// must not complete, fail, or pause the apply or its tasks, since another
+// driver now owns them.
+func TestPollForCompletionAtomic_ProgressWriteRefusedByLeaseLossExits(t *testing.T) {
+	eng := &phaseSequenceEngine{results: []*engine.ProgressResult{{State: engine.StateRunning}, {State: engine.StateCompleted}}}
+	client, apply, tasks, recording := lostWorkAtomicPollFixture(eng, lostWorkTrustBudgetAmple)
+	refusing := &progressRefusingTaskStore{
+		stateRecordingTaskStore: recording,
+		err:                     fmt.Errorf("task update: %w", storage.ErrApplyLeaseLost),
+		refusals:                -1,
+	}
+	st := client.storage.(*exactProgressStorage)
+	st.tasks = refusing
+
+	require.NoError(t, client.pollForCompletionAtomic(t.Context(), apply, tasks, nil, nil, map[string]string{}, false),
+		"a drive displaced by lease loss hands the apply back without an error")
+
+	assert.Equal(t, 1, eng.calls, "no further poll after the refused tick")
+	assert.GreaterOrEqual(t, refusing.refused, 1, "the refused tick did attempt its progress writes")
+	assert.LessOrEqual(t, refusing.refused, len(tasks), "no write is attempted beyond the one tick")
+	assert.Empty(t, recording.states, "no task write lands, terminal or otherwise")
+	for _, task := range tasks {
+		assert.Equal(t, state.Task.Running, task.State, "the in-memory tasks are left in flight")
+		assert.Nil(t, task.CompletedAt)
+	}
+	assert.Equal(t, state.Apply.Running, apply.State, "the drive's own apply claims no verdict")
+	stored, err := st.applies.Get(t.Context(), apply.ID)
+	require.NoError(t, err)
+	assert.Equal(t, state.Apply.Running, stored.State, "a displaced driver never completes, fails, or pauses the stored apply")
+	assert.Nil(t, stored.CompletedAt)
+	logs := st.logs.(*mockApplyLogStore)
+	for _, entry := range logs.logs {
+		assert.NotContains(t, entry.Message, "Task progress could not be recorded", "a lease loss is not reported as a write failure")
+	}
+}
+
+// An engine's throttle reason is display text whose length the engine does not
+// bound. Copied onto a task, it always fits its column, so a long reason can
+// never refuse the progress write that carries it.
+func TestApplyEngineTableDisplayFields_BoundsTheThrottleReason(t *testing.T) {
+	task := &storage.Task{}
+	reason := "replica lag\n| " + strings.Repeat("x", 1000)
+
+	applyEngineTableDisplayFields(task, &engine.TableProgress{Throttled: true, ThrottleReason: reason})
+
+	assert.True(t, task.Throttled)
+	assert.Equal(t, engine.SanitizeThrottleReason(reason), task.ThrottleReason)
+	assert.LessOrEqual(t, len(task.ThrottleReason), 255, "the reason fits the throttle_reason column")
+	assert.True(t, strings.HasPrefix(task.ThrottleReason, "replica lag / x"))
+}
+
+// erroringProgressEngine is an externally authoritative engine whose every
+// progress poll fails with a transient error, as when the provider's API is
+// rate limiting or unreachable while the deploy request keeps running.
+type erroringProgressEngine struct {
+	engine.Engine
+	calls int
+}
+
+func (e *erroringProgressEngine) Name() string { return "planetscale" }
+
+func (e *erroringProgressEngine) ProgressIsExternallyAuthoritative() bool { return true }
+
+func (e *erroringProgressEngine) Progress(context.Context, *engine.ProgressRequest) (*engine.ProgressResult, error) {
+	e.calls++
+	return nil, errors.New("get deploy request: rate limited")
+}
+
+// A Vitess apply's deploy request keeps running on the provider whatever the
+// drive concludes. When every progress poll fails, the drive cannot see the
+// work, which says nothing about its health, so once the poll's error budget
+// is spent the apply pauses as failed_retryable for a later claim to reattach
+// to the same deploy request. It is never failed outright over live work.
+func TestPollForCompletionAtomic_VitessProgressOutagePausesApplyForRetry(t *testing.T) {
+	eng := &erroringProgressEngine{}
+	client, apply, tasks, recording := lostWorkAtomicPollFixture(eng, lostWorkTrustBudgetAmple)
+
+	require.NoError(t, client.pollForCompletionAtomic(t.Context(), apply, tasks, nil, nil, map[string]string{}, false))
+
+	assert.Equal(t, maxConsecutiveProgressPollErrors, eng.calls, "the poll spends its whole error budget first")
+	assert.Equal(t, state.Apply.FailedRetryable, apply.State)
+	assert.Contains(t, apply.ErrorMessage, fmt.Sprintf("progress polling failed after %d consecutive errors", maxConsecutiveProgressPollErrors))
+	assert.Contains(t, apply.ErrorMessage, "rate limited")
+	for _, task := range tasks {
+		assert.Equal(t, state.Task.FailedRetryable, task.State, "task %s", task.TaskIdentifier)
+	}
+	assert.NotContains(t, recording.states, state.Task.Failed, "no task is failed outright")
+}
+
+// Once a Vitess apply has cut over and its revert window is open, the
+// revert-phase task states are what make a recovery claim reattach to the
+// deploy request instead of settling the tasks from a schema comparison that
+// matches the reviewed target until a revert lands. A progress outage in that
+// phase therefore never pauses the apply as failed_retryable, which would
+// rewrite those states and let recovery complete an apply the provider can
+// still revert: no task is ever written failed_retryable, and the apply is
+// failed rather than left for a recovery to settle as completed.
+func TestPollForCompletionAtomic_VitessProgressOutageInRevertWindowDoesNotPause(t *testing.T) {
+	eng := &erroringProgressEngine{}
+	client, apply, tasks, recording := lostWorkAtomicPollFixtureInState(eng, lostWorkTrustBudgetAmple, state.Task.RevertWindow)
+	apply.State = state.Apply.RevertWindow
+	client.storage.(*exactProgressStorage).applies.(*snapshotApplyStore).stored.State = state.Apply.RevertWindow
+
+	require.NoError(t, client.pollForCompletionAtomic(t.Context(), apply, tasks, nil, nil, map[string]string{}, false))
+
+	assert.Equal(t, maxConsecutiveProgressPollErrors, eng.calls, "the poll spends its whole error budget first")
+	assert.Equal(t, state.Apply.Failed, apply.State, "a revert-phase apply is not paused for a recovery to settle from schema")
+	assert.Contains(t, apply.ErrorMessage, fmt.Sprintf("progress polling failed after %d consecutive errors", maxConsecutiveProgressPollErrors))
+	assert.NotContains(t, recording.states, state.Task.FailedRetryable, "no revert-phase task is rewritten failed_retryable")
+	for _, task := range tasks {
+		assert.NotEqual(t, state.Task.Completed, task.State, "task %s", task.TaskIdentifier)
+	}
+}
+
+// An apply is waiting for its deploy and the engine refuses the automatic
+// start with a permanent error. The refusal can never succeed on a retry, so
+// the drive fails the apply with the engine's message, which names the next
+// step, and does not ask the engine to start again. The failure is visible:
+// the pending start is answered with it and the PR's observer is told the
+// apply reached a terminal state.
+func TestPollForCompletionAtomic_AutoDeployPermanentRefusalFailsApply(t *testing.T) {
+	eng := &fakeControlEngine{
+		progressResult: &engine.ProgressResult{State: engine.StateWaitingForDeploy},
+		startErr:       engine.NewPermanentError("deploy request #9 needs approval; turn off approvals, then run a new plan and apply."),
+	}
+	client, apply, tasks, _ := lostWorkAtomicPollFixture(eng, lostWorkTrustBudgetAmple)
+	startReq := &storage.ApplyControlRequest{ApplyID: apply.ID, Operation: storage.ControlOperationStart, Status: storage.ControlRequestPending, RequestedBy: "cli:alice"}
+	client.storage.(*exactProgressStorage).controlRequests.(*testControlRequestStore).requests = []*storage.ApplyControlRequest{startReq}
+	observer := &terminalRecordingObserver{}
+	client.SetObserver(apply.ID, observer)
+	// The bound only matters if the drive wrongly keeps polling, which would
+	// otherwise never return.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	require.NoError(t, client.pollForCompletionAtomic(ctx, apply, tasks, nil, nil, map[string]string{}, false))
+
+	assert.Equal(t, 1, eng.startCount, "a permanent refusal is never retried")
+	assert.Equal(t, state.Apply.Failed, apply.State)
+	assert.Equal(t, "deploy could not start: deploy request #9 needs approval; turn off approvals, then run a new plan and apply.", apply.ErrorMessage)
+	for _, task := range tasks {
+		assert.Equal(t, state.Task.Failed, task.State, "task %s", task.TaskIdentifier)
+	}
+	assert.Equal(t, storage.ControlRequestFailed, startReq.Status, "the pending start is answered with the failure")
+	require.Len(t, observer.terminal, 1, "the observer posts the terminal summary")
+	assert.Equal(t, state.Apply.Failed, observer.terminal[0].State)
+}
+
+// retiredThenRefusedEngine retires the change it refuses to start, as the
+// PlanetScale engine closes a deploy request whose deploy it was refused, so
+// progress reports the change cancelled once Start answers.
+type retiredThenRefusedEngine struct{ *fakeControlEngine }
+
+func (e *retiredThenRefusedEngine) Start(context.Context, *engine.ControlRequest) (*engine.ControlResult, error) {
+	e.startCount++
+	e.progressResult = &engine.ProgressResult{State: engine.StateCancelled}
+	return nil, engine.NewPermanentError("deploy request #9 needs approval; turn off approvals, then run a new plan and apply.")
+}
+
+// An apply is waiting for its deploy, and the engine refuses the automatic
+// start permanently and retires the change so nothing can deploy it later.
+// The engine then reports the change cancelled, which still means nothing is
+// running, so the drive fails the apply with the refusal's message rather
+// than reporting a cancel nobody asked for.
+func TestHandleAtomicProgressTick_AutoDeployPermanentRefusalThatRetiresTheChangeFailsApply(t *testing.T) {
+	eng := &retiredThenRefusedEngine{&fakeControlEngine{progressResult: &engine.ProgressResult{State: engine.StateWaitingForDeploy}}}
+	client, apply, tasks, _ := lostWorkAtomicPollFixture(eng, lostWorkTrustBudgetAmple)
+	ps := &atomicPollState{lastProgressLog: time.Now()}
+
+	done := client.handleAtomicProgressTick(t.Context(), eng, apply, tasks, &engine.Credentials{}, nil, ps, map[string]string{}, false)
+
+	assert.True(t, done, "the drive stops")
+	require.NoError(t, ps.terminalErr)
+	assert.Equal(t, 1, eng.startCount)
+	assert.Equal(t, 2, eng.progressCalls, "the drive re-reads progress before failing")
+	assert.Equal(t, state.Apply.Failed, apply.State)
+	assert.Equal(t, "deploy could not start: deploy request #9 needs approval; turn off approvals, then run a new plan and apply.", apply.ErrorMessage)
+	for _, task := range tasks {
+		assert.Equal(t, state.Task.Failed, task.State, "task %s", task.TaskIdentifier)
+	}
+}
+
+// startedThenRefusedEngine starts the deploy and then answers Start with a
+// permanent refusal, standing in for an engine that breaks the Start contract.
+type startedThenRefusedEngine struct{ *fakeControlEngine }
+
+func (e *startedThenRefusedEngine) Start(context.Context, *engine.ControlRequest) (*engine.ControlResult, error) {
+	e.startCount++
+	e.progressResult = &engine.ProgressResult{State: engine.StateRunning}
+	return nil, engine.NewPermanentError("deploy request #9 could not be deployed")
+}
+
+// The drive never fails an apply whose deploy the engine reports running, even
+// when Start answered with a permanent refusal: failing it would leave the
+// deploy with nothing tracking it. The apply keeps going and the drive follows
+// the engine's state.
+func TestHandleAtomicProgressTick_AutoDeployPermanentRefusalWhileDeployRunsKeepsApply(t *testing.T) {
+	eng := &startedThenRefusedEngine{&fakeControlEngine{progressResult: &engine.ProgressResult{State: engine.StateWaitingForDeploy}}}
+	client, apply, tasks, _ := lostWorkAtomicPollFixture(eng, lostWorkTrustBudgetAmple)
+	ps := &atomicPollState{lastProgressLog: time.Now()}
+
+	done := client.handleAtomicProgressTick(t.Context(), eng, apply, tasks, &engine.Credentials{}, nil, ps, map[string]string{}, false)
+
+	assert.False(t, done, "the drive keeps polling")
+	assert.Equal(t, 2, eng.progressCalls, "the drive re-reads progress before failing")
+	assert.False(t, state.IsTerminalApplyState(apply.State), "the apply is not settled, got %q", apply.State)
+	assert.NoError(t, ps.terminalErr)
+}
+
+// failingUpdateApplyStore refuses every apply write while reads still succeed.
+type failingUpdateApplyStore struct{ *snapshotApplyStore }
+
+func (s *failingUpdateApplyStore) Update(context.Context, *storage.Apply) error {
+	return errors.New("storage unavailable")
+}
+
+// When the failure of a permanently refused deploy cannot be recorded, the
+// drive stops and returns that write error, so its owner exits for operator
+// retry rather than reporting the drive finished.
+func TestHandleAtomicProgressTick_AutoDeployPermanentRefusalUnrecordedFailureStopsDrive(t *testing.T) {
+	eng := &fakeControlEngine{
+		progressResult: &engine.ProgressResult{State: engine.StateWaitingForDeploy},
+		startErr:       engine.NewPermanentError("deploy request #9 could not be deployed"),
+	}
+	client, apply, tasks, _ := lostWorkAtomicPollFixture(eng, lostWorkTrustBudgetAmple)
+	store := client.storage.(*exactProgressStorage)
+	store.applies = &failingUpdateApplyStore{store.applies.(*snapshotApplyStore)}
+	ps := &atomicPollState{lastProgressLog: time.Now()}
+
+	done := client.handleAtomicProgressTick(t.Context(), eng, apply, tasks, &engine.Credentials{}, nil, ps, map[string]string{}, false)
+
+	assert.True(t, done, "the drive stops")
+	require.Error(t, ps.terminalErr)
+	assert.Contains(t, ps.terminalErr.Error(), "storage unavailable")
+}
+
+// An apply deferring its deploy waits for the operator, so the drive never
+// asks the engine to start it, whatever the engine would answer.
+func TestHandleAtomicProgressTick_DeferDeployNeverAutoStarts(t *testing.T) {
+	eng := &fakeControlEngine{
+		progressResult: &engine.ProgressResult{State: engine.StateWaitingForDeploy},
+		startErr:       engine.NewPermanentError("deploy request #9 could not be deployed"),
+	}
+	client, apply, tasks, _ := lostWorkAtomicPollFixture(eng, lostWorkTrustBudgetAmple)
+	ps := &atomicPollState{lastProgressLog: time.Now()}
+
+	done := client.handleAtomicProgressTick(t.Context(), eng, apply, tasks, &engine.Credentials{}, nil, ps, map[string]string{"defer_deploy": "true"}, false)
+
+	assert.False(t, done, "the drive keeps waiting for the operator")
+	assert.Zero(t, eng.startCount, "the engine is never asked to start")
+	assert.False(t, state.IsTerminalApplyState(apply.State), "the apply is not settled, got %q", apply.State)
+}
+
+// Any other Start error may clear on its own, so the drive logs it and asks the
+// engine to start again on the next poll while the apply keeps waiting for its
+// deploy.
+func TestHandleAtomicProgressTick_AutoDeployTransientErrorRetriesNextPoll(t *testing.T) {
+	eng := &fakeControlEngine{
+		progressResult: &engine.ProgressResult{State: engine.StateWaitingForDeploy},
+		startErr:       errors.New("start deploy request: connection reset"),
+	}
+	client, apply, tasks, _ := lostWorkAtomicPollFixture(eng, lostWorkTrustBudgetAmple)
+	ps := &atomicPollState{lastProgressLog: time.Now()}
+
+	for tick := 1; tick <= 2; tick++ {
+		done := client.handleAtomicProgressTick(t.Context(), eng, apply, tasks, &engine.Credentials{}, nil, ps, map[string]string{}, false)
+		assert.False(t, done, "tick %d: the drive keeps polling", tick)
+		assert.Equal(t, tick, eng.startCount, "tick %d: the engine is asked to start again", tick)
+	}
+
+	assert.False(t, state.IsTerminalApplyState(apply.State), "the apply is not settled, got %q", apply.State)
+	assert.NoError(t, ps.terminalErr)
+	for _, task := range tasks {
+		assert.False(t, state.IsTerminalTaskState(task.State), "task %s is not settled, got %q", task.TaskIdentifier, task.State)
+	}
 }

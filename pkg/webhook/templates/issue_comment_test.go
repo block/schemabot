@@ -1,6 +1,7 @@
 package templates
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/block/schemabot/pkg/apitypes"
@@ -43,10 +44,19 @@ func TestRenderUnsupportedDatabaseFlagRollbackConfirm(t *testing.T) {
 }
 
 func TestRenderControlMissingApplyID(t *testing.T) {
-	rendered := RenderControlMissingApplyID("stop")
+	rendered := RenderControlMissingApplyID("", "stop", "")
 	assert.Contains(t, rendered, "Missing Apply ID")
-	assert.Contains(t, rendered, "schemabot stop <apply-id> -e <environment>")
-	assert.Contains(t, rendered, "schemabot status")
+	assert.Contains(t, rendered, "Usage: `schemabot stop <apply-id> -e <environment>`")
+	assert.Contains(t, rendered, "Use `schemabot status -e ENVIRONMENT` to find the apply ID.")
+
+	// The status lookup is a CLI command, so it starts with the cli name and
+	// names the environment the command did; the usage line is the PR-comment
+	// command and keeps the bot's trigger word.
+	t.Run("cli name and environment", func(t *testing.T) {
+		rendered := RenderControlMissingApplyID("acme schemabot", "stop", "staging")
+		assert.Contains(t, rendered, "Usage: `schemabot stop <apply-id> -e <environment>`")
+		assert.Contains(t, rendered, "Use `acme schemabot status -e staging` to find the apply ID.")
+	})
 }
 
 func TestRenderStopCommandAccepted(t *testing.T) {
@@ -71,6 +81,36 @@ func TestRenderStopCommandAcceptedAlreadyRequested(t *testing.T) {
 		Status:      apitypes.ControlStatusAlreadyRequested,
 	})
 	assert.Contains(t, rendered, "Stop was already requested")
+}
+
+// A stop that withdraws a start which had not taken effect says the schema
+// change stays stopped and how to resume it, and lists no tasks as stopped,
+// since none were.
+func TestRenderStopCommandAcceptedStartWithdrawn(t *testing.T) {
+	rendered := RenderStopCommandAccepted(StopCommandAcceptedData{
+		ApplyID:      "apply_abc123",
+		Environment:  "staging",
+		RequestedBy:  "alice",
+		Status:       apitypes.ControlStatusStartWithdrawn,
+		StoppedCount: 2,
+	})
+	assert.Contains(t, rendered, "Stop Request Accepted")
+	assert.Contains(t, rendered, "this stop withdrew it. The schema change stays stopped; start it again to resume.")
+	assert.NotContains(t, rendered, "Tasks selected for stop")
+	assert.NotContains(t, rendered, "SchemaBot will stop this schema change")
+}
+
+func TestRenderStartWithdrawn(t *testing.T) {
+	assert.Equal(t, "## Start Withdrawn\n\n"+
+		"**Apply**: `apply_abc123`\n"+
+		"**Environment**: `staging`\n"+
+		"**Stopped by**: @alice\n"+
+		"\nA stop arrived before the start requested earlier took effect, so the start was withdrawn. The schema change stays stopped; start it again to resume.\n",
+		RenderStartWithdrawn(StartWithdrawnData{ApplyID: "apply_abc123", Environment: "staging", StoppedBy: "alice"}))
+
+	anonymous := RenderStartWithdrawn(StartWithdrawnData{ApplyID: "apply_abc123", Environment: "staging"})
+	assert.NotContains(t, anonymous, "Stopped by", "a stop whose caller is not a GitHub user names no one")
+	assert.Contains(t, anonymous, "so the start was withdrawn")
 }
 
 func TestRenderCancelCommandAccepted(t *testing.T) {
@@ -176,12 +216,30 @@ func TestRenderResumeSupersededProgressComment(t *testing.T) {
 		NewCommentID: 2222222222,
 		PreviousBody: "## Schema Change Progress\n\nStopped at 21%",
 	})
-	assert.Contains(t, rendered, "Schema change resumed")
-	assert.Contains(t, rendered, "https://github.com/acme/testapp/pull/42#issuecomment-2222222222")
+	assert.True(t, strings.HasPrefix(rendered,
+		"Progress before the stop — the schema change resumed in [a new progress comment](https://github.com/acme/testapp/pull/42#issuecomment-2222222222).\n\n"),
+		"the headline names the period the comment covered before the resume that ended it: %s", rendered)
 	assert.Contains(t, rendered, "<details>")
 	assert.Contains(t, rendered, "<summary>Progress before the stop</summary>")
 	assert.Contains(t, rendered, "Stopped at 21%",
 		"the superseded body is preserved inside the fold")
+}
+
+// TestRenderCutoverCommandSupersededProgressComment verifies the frozen body
+// written over a deferred apply's progress comment once the operator's cutover
+// takes effect: it links the successor comment and folds the
+// waiting-for-cutover rendering, cutover command and all, into a details block
+// so it stays on the PR as a record without reading as a live prompt.
+func TestRenderCutoverCommandSupersededProgressComment(t *testing.T) {
+	rendered := RenderCutoverCommandSupersededProgressComment(SupersededProgressData{
+		Repo:         "acme/testapp",
+		PR:           42,
+		NewCommentID: 2222222222,
+		PreviousBody: "## Schema Change Status — Production\n\n**Status**: Waiting for Cutover",
+	})
+	assert.True(t, strings.HasPrefix(rendered,
+		"Progress before the cutover — the cutover is tracked in [a new progress comment](https://github.com/acme/testapp/pull/42#issuecomment-2222222222).\n\n"), rendered)
+	assert.Contains(t, rendered, "<details>\n<summary>Progress before the cutover</summary>\n\n## Schema Change Status — Production\n\n**Status**: Waiting for Cutover\n\n</details>\n")
 }
 
 // TestRenderSupersededProgressComment verifies the frozen body written over a
@@ -205,40 +263,34 @@ func TestRenderSupersededProgressComment(t *testing.T) {
 		"the generic fold does not claim a resume caused it")
 }
 
-// TestIsSupersededProgressComment verifies the frozen-body predicate accepts
-// every frozen flavor — so a freeze retry never folds a frozen body inside a
-// second fold — and rejects live bodies, including ones that open with the
-// same words as a flavor prefix, so a freeze retry never skips a comment that
-// still needs folding.
-func TestIsSupersededProgressComment(t *testing.T) {
-	shared := SupersededProgressData{
+// TestIsFrozenByEarlierRelease verifies the check that finishes a freeze an
+// earlier release owed: it accepts every frozen body those releases wrote — so
+// finishing the freeze never folds a frozen body inside a second fold — and
+// rejects live bodies, including ones that open with the same words as a
+// prefix, so a comment that still needs folding is never skipped.
+func TestIsFrozenByEarlierRelease(t *testing.T) {
+	for _, prefix := range earlierReleaseFrozenPrefixes {
+		body := renderSupersededFold(prefix+" — progress continues in", "Earlier progress",
+			"acme/testapp", 42, 1, "old")
+		assert.Truef(t, IsFrozenByEarlierRelease(body),
+			"a body an earlier release froze under %q is recognized as frozen", prefix)
+	}
+
+	generic := RenderSupersededProgressComment(SupersededProgressData{
 		Repo: "acme/testapp", PR: 42, NewCommentID: 1, PreviousBody: "old",
-	}
-	frozen := map[string]string{
-		"resume":      RenderResumeSupersededProgressComment(shared),
-		"revert":      RenderRevertSupersededProgressComment(shared),
-		"skip-revert": RenderSkipRevertSupersededProgressComment(shared),
-		"cutover":     RenderCutoverSupersededComment(shared),
-		"generic":     RenderSupersededProgressComment(shared),
-		// A volume-frozen body has no renderer anymore, but bodies written by a
-		// release that had one are still on GitHub and must stay recognizable.
-		"volume": renderSupersededFold(volumeSupersededPrefix+" **8/11** — progress continues in",
-			"Progress before the volume change",
-			shared.Repo, shared.PR, shared.NewCommentID, shared.PreviousBody),
-	}
-	for flavor, body := range frozen {
-		assert.Truef(t, IsSupersededProgressComment(body),
-			"a %s-frozen body is recognized as frozen", flavor)
-	}
+	})
+	assert.True(t, IsFrozenByEarlierRelease(generic),
+		"the generic fold the current release still writes is recognized as frozen")
 
 	live := map[string]string{
 		"progress body":            "## Schema Change Status — Staging",
 		"cutover-complete wording": "Cutover complete — the schema change is finalizing.",
+		"cutover-started wording":  "Cutover started by the operator.",
 		"reverting wording":        "Schema change reverting — see the table below.",
 		"skip-revert wording":      "Revert skipped by the operator.",
 	}
 	for name, body := range live {
-		assert.Falsef(t, IsSupersededProgressComment(body),
+		assert.Falsef(t, IsFrozenByEarlierRelease(body),
 			"a live %s is not frozen", name)
 	}
 }

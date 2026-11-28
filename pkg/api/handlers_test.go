@@ -1,6 +1,7 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -22,6 +23,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/engine"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
@@ -32,6 +34,7 @@ import (
 type mockStorage struct {
 	pingErr       error
 	webhookEvents storage.WebhookEventStore
+	driverPools   memoryDriverPools
 }
 
 func (m *mockStorage) Locks() storage.LockStore                     { return nil }
@@ -45,12 +48,76 @@ func (m *mockStorage) PlanComments() storage.PlanCommentStore       { return nil
 func (m *mockStorage) ApplyOperations() storage.ApplyOperationStore { return nil }
 func (m *mockStorage) Checks() storage.CheckStore                   { return nil }
 func (m *mockStorage) Settings() storage.SettingsStore              { return nil }
+func (m *mockStorage) Freezes() storage.FreezeStore                 { return nil }
+func (m *mockStorage) FreezeOverrides() storage.FreezeOverrideStore { return nil }
 func (m *mockStorage) WebhookEvents() storage.WebhookEventStore     { return m.webhookEvents }
 func (m *mockStorage) MergeGateRequests() storage.MergeGateRequestStore {
 	return nil
 }
+func (m *mockStorage) DriverPools() storage.DriverPoolStore {
+	return &m.driverPools
+}
 func (m *mockStorage) Ping(ctx context.Context) error { return m.pingErr }
 func (m *mockStorage) Close() error                   { return nil }
+
+// memoryDriverPools is an in-memory driver pool store whose
+// heartbeats are always live. With hang set, a heartbeat answers only when its
+// context ends, as a storage call that stops responding would. With pruneErr
+// or listErr set, every prune or list fails with it.
+type memoryDriverPools struct {
+	mu       sync.Mutex
+	servers  map[string]storage.DriverPool
+	beats    int
+	prunes   int
+	hang     bool
+	pruneErr error
+	listErr  error
+}
+
+func (m *memoryDriverPools) Heartbeat(ctx context.Context, server *storage.DriverPool) error {
+	m.mu.Lock()
+	hang := m.hang
+	m.mu.Unlock()
+	if hang {
+		<-ctx.Done()
+		return fmt.Errorf("heartbeat %s: %w", server.ServerID, ctx.Err())
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.servers == nil {
+		m.servers = map[string]storage.DriverPool{}
+	}
+	m.servers[server.ServerID] = *server
+	m.beats++
+	return nil
+}
+
+func (m *memoryDriverPools) PruneStale(context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.prunes++
+	return m.pruneErr
+}
+
+func (m *memoryDriverPools) Deregister(_ context.Context, serverID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.servers, serverID)
+	return nil
+}
+
+func (m *memoryDriverPools) ListLive(context.Context) ([]*storage.DriverPool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.listErr != nil {
+		return nil, m.listErr
+	}
+	servers := make([]*storage.DriverPool, 0, len(m.servers))
+	for _, server := range m.servers {
+		servers = append(servers, &server)
+	}
+	return servers, nil
+}
 
 type mockPlanLookupStore struct {
 	plan *storage.Plan
@@ -62,6 +129,9 @@ func (m *mockPlanLookupStore) Get(context.Context, string) (*storage.Plan, error
 	return m.plan, m.err
 }
 func (m *mockPlanLookupStore) GetByID(context.Context, int64) (*storage.Plan, error) { return nil, nil }
+func (m *mockPlanLookupStore) GetListAnchor(context.Context, string) (*storage.PlanListAnchor, error) {
+	return nil, nil
+}
 func (m *mockPlanLookupStore) GetByLock(context.Context, int64) ([]*storage.Plan, error) {
 	return nil, nil
 }
@@ -71,6 +141,9 @@ func (m *mockPlanLookupStore) GetByPR(context.Context, string, int) ([]*storage.
 func (m *mockPlanLookupStore) List(context.Context, storage.ListPlansOptions) ([]*storage.Plan, error) {
 	return nil, nil
 }
+func (m *mockPlanLookupStore) UpdateRoute(context.Context, string, string, string, string) error {
+	return nil
+}
 func (m *mockPlanLookupStore) Delete(context.Context, int64) error           { return nil }
 func (m *mockPlanLookupStore) DeleteByPR(context.Context, string, int) error { return nil }
 
@@ -78,6 +151,18 @@ type capturingPlanStore struct {
 	mockPlanLookupStore
 	created   *storage.Plan
 	createErr error
+	// routed records each UpdateRoute call as "plan_id deployment/target",
+	// followed by " narrowed to <member>" for a narrowed plan.
+	routed []string
+}
+
+func (s *capturingPlanStore) UpdateRoute(_ context.Context, planIdentifier, deployment, target, narrowedTo string) error {
+	call := planIdentifier + " " + deployment + "/" + target
+	if narrowedTo != "" {
+		call += " narrowed to " + narrowedTo
+	}
+	s.routed = append(s.routed, call)
+	return nil
 }
 
 func (s *capturingPlanStore) Create(_ context.Context, plan *storage.Plan) (int64, error) {
@@ -90,10 +175,20 @@ func (s *capturingPlanStore) Create(_ context.Context, plan *storage.Plan) (int6
 
 type mockStorageWithPlanLookup struct {
 	mockStorage
-	plans storage.PlanStore
+	plans      storage.PlanStore
+	operations storage.ApplyOperationStore
 }
 
 func (m *mockStorageWithPlanLookup) Plans() storage.PlanStore { return m.plans }
+
+// ApplyOperations serves an apply that recorded no operations unless the test
+// sets its own.
+func (m *mockStorageWithPlanLookup) ApplyOperations() storage.ApplyOperationStore {
+	if m.operations == nil {
+		return &staticApplyOperationStore{}
+	}
+	return m.operations
+}
 
 type mockStorageWithApplyStores struct {
 	mockStorage
@@ -104,6 +199,8 @@ type mockStorageWithApplyStores struct {
 	applyLogs  storage.ApplyLogStore
 	controls   storage.ControlRequestStore
 	operations storage.ApplyOperationStore
+	freezes    storage.FreezeStore
+	overrides  storage.FreezeOverrideStore
 }
 
 func (m *mockStorageWithApplyStores) Plans() storage.PlanStore         { return m.plans }
@@ -121,14 +218,48 @@ func (m *mockStorageWithApplyStores) ApplyOperations() storage.ApplyOperationSto
 	return m.operations
 }
 
-type staticApplyOperationStore struct {
+// stubApplyOperationStore is what an operation-store double embeds instead of
+// the bare interface. Embedding the interface alone leaves every method a double
+// does not implement as a nil call, which is the behavior wanted for a method
+// the scenario never reaches — it fails loudly. The handback a drive performs on
+// its way out, and the requeue for a pending start it performs on its way in,
+// are the exceptions: every drive makes those calls, so with a bare interface
+// every double would have to implement them, and any that did not would panic
+// inside the drive rather than fail its test.
+//
+// The defaults report nothing cleared and nothing requeued, which is what a
+// real store returns when no row is in an ended state under the drive's lease
+// and no start is pending. A double whose scenario turns on either overrides it.
+type stubApplyOperationStore struct {
 	storage.ApplyOperationStore
-	operations      []*storage.ApplyOperation
-	err             error
-	resumeStateByOp map[int64]*storage.EngineResumeState
-	resumeStateErr  error
-	reaped          []*storage.ReapedOperation
-	reapErr         error
+}
+
+func (stubApplyOperationStore) ReleaseFinishedClaim(context.Context, storage.OperationLease) (bool, error) {
+	return false, nil
+}
+
+func (stubApplyOperationStore) RequeueNeverStartedForStartByApply(context.Context, int64) (int64, error) {
+	return 0, nil
+}
+
+type staticApplyOperationStore struct {
+	stubApplyOperationStore
+	operations []*storage.ApplyOperation
+	err        error
+	reaped     []*storage.ReapedOperation
+	reapErr    error
+}
+
+func (s *staticApplyOperationStore) Get(_ context.Context, id int64) (*storage.ApplyOperation, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
+	for _, op := range s.operations {
+		if op.ID == id {
+			return op, nil
+		}
+	}
+	return nil, nil
 }
 
 func (s *staticApplyOperationStore) ListByApply(_ context.Context, applyID int64) ([]*storage.ApplyOperation, error) {
@@ -161,16 +292,6 @@ func (s *staticApplyOperationStore) ListByApplies(_ context.Context, applyIDs []
 	return operations, nil
 }
 
-func (s *staticApplyOperationStore) GetEngineResumeState(_ context.Context, operationID int64) (*storage.EngineResumeState, error) {
-	if s.resumeStateErr != nil {
-		return nil, s.resumeStateErr
-	}
-	if rs, ok := s.resumeStateByOp[operationID]; ok {
-		return rs, nil
-	}
-	return nil, storage.ErrEngineResumeStateNotFound
-}
-
 // ReapStranded is called by the stranded-operation reaper, which starts with the
 // operator, so every double reachable from the operator lifecycle answers it. It
 // can return settlements and an error together, the way a pass that fails partway
@@ -183,7 +304,28 @@ type staticPlanStore struct {
 	storage.PlanStore
 	plan      *storage.Plan
 	plansByID map[int64]*storage.Plan
-	err       error
+	// memberPlans are the plans stored for the members of a review round,
+	// listed by the round the apply was created from.
+	memberPlans []*storage.Plan
+	err         error
+	// errByID fails GetByID for the listed plan IDs only.
+	errByID map[int64]error
+}
+
+func (s *staticPlanStore) List(_ context.Context, opts storage.ListPlansOptions) ([]*storage.Plan, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
+	if opts.PrimaryPlanIdentifier == "" {
+		return s.memberPlans, nil
+	}
+	var matched []*storage.Plan
+	for _, plan := range s.memberPlans {
+		if plan.PrimaryPlanIdentifier == opts.PrimaryPlanIdentifier {
+			matched = append(matched, plan)
+		}
+	}
+	return matched, nil
 }
 
 func (s *staticPlanStore) Get(context.Context, string) (*storage.Plan, error) {
@@ -193,6 +335,9 @@ func (s *staticPlanStore) Get(context.Context, string) (*storage.Plan, error) {
 func (s *staticPlanStore) GetByID(_ context.Context, id int64) (*storage.Plan, error) {
 	if s.err != nil {
 		return nil, s.err
+	}
+	if err := s.errByID[id]; err != nil {
+		return nil, err
 	}
 	if s.plansByID != nil {
 		return s.plansByID[id], nil
@@ -205,6 +350,25 @@ type staticApplyStore struct {
 	apply   *storage.Apply
 	applies []*storage.Apply
 	err     error
+	// revertSkipped records the apply IDs SetRevertSkipped was called for.
+	revertSkipped []int64
+}
+
+// GetInProgress returns the store's applies, as the SQL store returns the
+// applies not yet terminal.
+func (s *staticApplyStore) GetInProgress(context.Context) ([]*storage.Apply, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
+	if s.apply != nil {
+		return append([]*storage.Apply{s.apply}, s.applies...), nil
+	}
+	return s.applies, nil
+}
+
+// GetUnsettled returns the store's applies, as GetInProgress does.
+func (s *staticApplyStore) GetUnsettled(ctx context.Context) ([]*storage.Apply, error) {
+	return s.GetInProgress(ctx)
 }
 
 func (s *staticApplyStore) GetByApplyIdentifier(_ context.Context, applyIdentifier string) (*storage.Apply, error) {
@@ -224,7 +388,41 @@ func (s *staticApplyStore) GetByApplyIdentifier(_ context.Context, applyIdentifi
 func (s *staticApplyStore) Get(context.Context, int64) (*storage.Apply, error) {
 	return s.apply, s.err
 }
-func (s *staticApplyStore) SetRevertSkipped(context.Context, int64, time.Time) error {
+
+// finishedAfterReadApplyStore hands a lookup a copy of the apply in readState
+// while the stored row is already finished: the view a handler holds when a
+// driver finishes the apply after the handler read it. Update refuses stopped
+// over a settled row the way the storage finished-apply guard does, and Get returns
+// the stored row.
+type finishedAfterReadApplyStore struct {
+	storage.ApplyStore
+	stored         *storage.Apply
+	readState      string
+	refusedUpdates int
+}
+
+func (s *finishedAfterReadApplyStore) GetByApplyIdentifier(context.Context, string) (*storage.Apply, error) {
+	read := *s.stored
+	read.State = s.readState
+	read.CompletedAt = nil
+	return &read, nil
+}
+
+func (s *finishedAfterReadApplyStore) Get(context.Context, int64) (*storage.Apply, error) {
+	stored := *s.stored
+	return &stored, nil
+}
+
+func (s *finishedAfterReadApplyStore) Update(_ context.Context, apply *storage.Apply) error {
+	if state.IsState(apply.State, state.Apply.Stopped) && state.IsState(s.stored.State, state.SettledApplyStates...) {
+		s.refusedUpdates++
+		return fmt.Errorf("apply %s is %s: %w", s.stored.ApplyIdentifier, s.stored.State, storage.ErrApplyReopenRefused)
+	}
+	*s.stored = *apply
+	return nil
+}
+func (s *staticApplyStore) SetRevertSkipped(_ context.Context, id int64, _ time.Time) error {
+	s.revertSkipped = append(s.revertSkipped, id)
 	return nil
 }
 
@@ -261,6 +459,46 @@ func (s *staticApplyStore) GetByDatabase(_ context.Context, database, dbType, en
 	}
 	return []*storage.Apply{s.apply}, nil
 }
+
+// GetRecent mirrors the SQL store's paging over the fixture rows: the rows
+// matching the database and environment byte-for-byte, below AfterID when it
+// is set, by row id descending, cut to the limit.
+func (s *staticApplyStore) GetRecent(_ context.Context, filter storage.RecentAppliesFilter) ([]*storage.Apply, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
+	var applies []*storage.Apply
+	for _, apply := range s.applies {
+		if filter.Database != "" && apply.Database != filter.Database {
+			continue
+		}
+		if filter.Environment != "" && apply.Environment != filter.Environment {
+			continue
+		}
+		if filter.AfterID > 0 && apply.ID >= filter.AfterID {
+			continue
+		}
+		applies = append(applies, apply)
+	}
+	slices.SortFunc(applies, func(a, b *storage.Apply) int { return cmp.Compare(b.ID, a.ID) })
+	if filter.Limit > 0 && len(applies) > filter.Limit {
+		applies = applies[:filter.Limit]
+	}
+	return applies, nil
+}
+
+// GetLatestByDatabase returns the first fixture row GetByDatabase matches;
+// fixtures list their applies newest first.
+func (s *staticApplyStore) GetLatestByDatabase(ctx context.Context, database, dbType, environment string) (*storage.Apply, error) {
+	applies, err := s.GetByDatabase(ctx, database, dbType, environment)
+	if err != nil {
+		return nil, err
+	}
+	if len(applies) == 0 {
+		return nil, nil
+	}
+	return applies[0], nil
+}
 func (s *staticApplyStore) Update(_ context.Context, apply *storage.Apply) error {
 	s.apply = apply
 	return s.err
@@ -283,6 +521,18 @@ func (s *recentApplyStore) GetRecent(_ context.Context, filter storage.RecentApp
 		return applies[:filter.Limit], nil
 	}
 	return applies, nil
+}
+
+func (s *recentApplyStore) GetByApplyIdentifier(_ context.Context, applyIdentifier string) (*storage.Apply, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
+	for _, apply := range s.applies {
+		if apply.ApplyIdentifier == applyIdentifier {
+			return apply, nil
+		}
+	}
+	return nil, nil
 }
 
 func (s *recentApplyStore) CountRecentByState(_ context.Context, filter storage.RecentAppliesFilter) (map[string]int, error) {
@@ -333,6 +583,7 @@ func (s *memoryControlRequestStore) RequestPending(_ context.Context, req *stora
 			existing.ErrorMessage = ""
 			existing.Metadata = append(existing.Metadata[:0], req.Metadata...)
 			existing.CompletedAt = nil
+			existing.Revision++
 			return cloneControlRequest(existing), false, nil
 		}
 	}
@@ -341,6 +592,30 @@ func (s *memoryControlRequestStore) RequestPending(_ context.Context, req *stora
 	stored.ID = s.nextID
 	s.requests = append(s.requests, stored)
 	return cloneControlRequest(stored), false, nil
+}
+
+func (s *memoryControlRequestStore) RequestPendingCommand(ctx context.Context, req *storage.ApplyControlRequest) (*storage.ApplyControlRequest, bool, error) {
+	commandID, err := req.ControlCommandID()
+	if err != nil {
+		return nil, false, err
+	}
+	existing, err := s.GetByOperation(ctx, req.ApplyID, req.Operation)
+	if err != nil {
+		return nil, false, err
+	}
+	if settled, err := existing.SettledByControlCommand(commandID); err != nil {
+		return nil, false, err
+	} else if settled {
+		return existing, false, nil
+	}
+	return s.RequestPending(ctx, req)
+}
+
+func (s *memoryControlRequestStore) RequestPendingSuperseding(ctx context.Context, req *storage.ApplyControlRequest, superseded storage.ControlOperation) (*storage.ApplyControlRequest, bool, error) {
+	if err := s.CompletePending(ctx, req.ApplyID, superseded); err != nil {
+		return nil, false, err
+	}
+	return s.RequestPending(ctx, req)
 }
 
 func (s *memoryControlRequestStore) GetPending(_ context.Context, applyID int64, operation storage.ControlOperation) (*storage.ApplyControlRequest, error) {
@@ -367,6 +642,45 @@ func (s *memoryControlRequestStore) GetByOperation(_ context.Context, applyID in
 	return nil, nil
 }
 
+// ListPending and ListSettled return the latest request of each operation on
+// the apply, filtered by whether it is pending, ordered by operation.
+func (s *memoryControlRequestStore) ListPending(_ context.Context, applyID int64) ([]*storage.ApplyControlRequest, error) {
+	return s.latestByOperation(applyID, true), nil
+}
+
+func (s *memoryControlRequestStore) ListSettled(_ context.Context, applyID int64) ([]*storage.ApplyControlRequest, error) {
+	return s.latestByOperation(applyID, false), nil
+}
+
+func (s *memoryControlRequestStore) ListByApply(_ context.Context, applyID int64) ([]*storage.ApplyControlRequest, error) {
+	return append(s.latestByOperation(applyID, true), s.latestByOperation(applyID, false)...), nil
+}
+
+func (s *memoryControlRequestStore) latestByOperation(applyID int64, pending bool) []*storage.ApplyControlRequest {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	latest := make(map[storage.ControlOperation]*storage.ApplyControlRequest)
+	for _, req := range s.requests {
+		if req.ApplyID == applyID {
+			latest[req.Operation] = req
+		}
+	}
+	var out []*storage.ApplyControlRequest
+	for _, req := range latest {
+		if (req.Status == storage.ControlRequestPending) == pending {
+			out = append(out, cloneControlRequest(req))
+		}
+	}
+	slices.SortFunc(out, func(a, b *storage.ApplyControlRequest) int {
+		return strings.Compare(string(a.Operation), string(b.Operation))
+	})
+	return out
+}
+
+func (s *memoryControlRequestStore) ListStrandedPending(context.Context, int) ([]*storage.StrandedControlRequest, error) {
+	return nil, nil
+}
+
 func (s *memoryControlRequestStore) CompletePending(_ context.Context, applyID int64, operation storage.ControlOperation) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -388,6 +702,22 @@ func (s *memoryControlRequestStore) FailPending(_ context.Context, applyID int64
 		}
 	}
 	return nil
+}
+
+func (s *memoryControlRequestStore) SettlePendingRevision(_ context.Context, target *storage.ApplyControlRequest, status storage.ControlRequestStatus, errorMessage string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, req := range s.requests {
+		if req.ID != target.ID || req.Revision != target.Revision || req.Status != storage.ControlRequestPending {
+			continue
+		}
+		req.Status = status
+		if status == storage.ControlRequestFailed {
+			req.ErrorMessage = errorMessage
+		}
+		return true, nil
+	}
+	return false, nil
 }
 
 func cloneControlRequest(req *storage.ApplyControlRequest) *storage.ApplyControlRequest {
@@ -553,7 +883,19 @@ func (s *capturingApplyStore) CheckLease(context.Context, storage.ApplyLease) er
 	return nil
 }
 
-func (s *capturingApplyStore) ExpireRetryable(context.Context) ([]*storage.RetryableApplyExpiration, error) {
+func (s *capturingApplyStore) ExpireRetryable(context.Context, []string, int) ([]*storage.RetryableApplyExpiration, error) {
+	return nil, nil
+}
+
+func (s *capturingApplyStore) ListAppliesHeldByEndedOperation(context.Context, []string, int) ([]*storage.EndedOperationApply, error) {
+	return nil, nil
+}
+
+func (s *capturingApplyStore) SettleAppliesStoppedForEndedOperation(context.Context, int) ([]*storage.EndedOperationApply, error) {
+	return nil, nil
+}
+
+func (s *capturingApplyStore) ExpireRetryableOperations(context.Context, int) ([]*storage.RetryableOperationExpiration, error) {
 	return nil, nil
 }
 
@@ -567,7 +909,7 @@ const queuedOperationLeaseToken = "op-lease-token"
 // operation claim, which signals the apply store's findCh — one observable
 // signal per tick — and leases the first captured row exactly once.
 type queuedOperationClaimStore struct {
-	storage.ApplyOperationStore
+	stubApplyOperationStore
 	applies    *capturingApplyStore
 	mu         sync.Mutex
 	claimed    bool
@@ -589,7 +931,7 @@ func (s *queuedOperationClaimStore) FindNextApplyOperationCutover(context.Contex
 	return nil, nil
 }
 
-func (s *queuedOperationClaimStore) FindNextApplyOperation(_ context.Context, owner string) (*storage.ApplyOperation, error) {
+func (s *queuedOperationClaimStore) FindNextApplyOperation(_ context.Context, owner string, _ ...storage.OperationClaimOption) (*storage.ApplyOperation, error) {
 	s.applies.mu.Lock()
 	findCh := s.applies.findCh
 	s.applies.mu.Unlock()
@@ -761,12 +1103,14 @@ func (s *noopApplyLogStore) Append(context.Context, *storage.ApplyLog) error {
 // chronological order, recording the limit each read asked for.
 type windowedApplyLogStore struct {
 	storage.ApplyLogStore
-	available int
-	lastLimit int
+	available  int
+	lastLimit  int
+	lastFilter storage.ApplyLogFilter
 }
 
 func (s *windowedApplyLogStore) List(_ context.Context, filter storage.ApplyLogFilter) ([]*storage.ApplyLog, error) {
 	s.lastLimit = filter.Limit
+	s.lastFilter = filter
 	count := min(s.available, filter.Limit)
 	logs := make([]*storage.ApplyLog, 0, count)
 	for id := s.available - count + 1; id <= s.available; id++ {
@@ -797,26 +1141,45 @@ func hasApplyLogMessageContaining(logs []*storage.ApplyLog, want string) bool {
 
 // mockTernClient implements tern.Client for testing.
 type mockTernClient struct {
-	healthErr                error
-	planResp                 *ternv1.PlanResponse
-	planErr                  error
-	planReq                  *ternv1.PlanRequest
-	planDiffResp             *ternv1.PlanDiffResponse
-	planDiffErr              error
-	planDiffReq              *ternv1.PlanRequest
-	pullSchemaResp           *ternv1.PullSchemaResponse
-	pullSchemaErr            error
-	pullSchemaReq            *ternv1.PullSchemaRequest
-	pullSchemaReqs           []*ternv1.PullSchemaRequest
-	pullSchemaHook           func(*ternv1.PullSchemaRequest) (*ternv1.PullSchemaResponse, error)
-	applyResp                *ternv1.ApplyResponse
-	applyErr                 error
-	applyReq                 *ternv1.ApplyRequest
-	progressResp             *ternv1.ProgressResponse
-	progressErr              error
-	progressReq              *ternv1.ProgressRequest
-	logsReqs                 []*ternv1.LogsRequest
-	logsHook                 func(*ternv1.LogsRequest) (*ternv1.LogsResponse, error)
+	compareMu   sync.Mutex
+	compareReqs []*ternv1.CompareSchemaFileChangeRequest
+	// compareDeadlines holds each comparison's context deadline, the zero
+	// time when it had none.
+	compareDeadlines []time.Time
+	compareResp      *ternv1.CompareSchemaFileChangeResponse
+	compareErr       error
+	healthErr        error
+	planResp         *ternv1.PlanResponse
+	planErr          error
+	planReq          *ternv1.PlanRequest
+	planDiffResp     *ternv1.PlanDiffResponse
+	planDiffErr      error
+	planDiffReq      *ternv1.PlanRequest
+	// planDiffMu guards planDiffReq: a rollout plan diffs its members
+	// concurrently, so one client can serve several diffs at once.
+	planDiffMu     sync.Mutex
+	pullSchemaResp *ternv1.PullSchemaResponse
+	pullSchemaErr  error
+	pullSchemaReq  *ternv1.PullSchemaRequest
+	pullSchemaReqs []*ternv1.PullSchemaRequest
+	pullSchemaMu   sync.Mutex
+	pullSchemaHook func(*ternv1.PullSchemaRequest) (*ternv1.PullSchemaResponse, error)
+	applyResp      *ternv1.ApplyResponse
+	applyErr       error
+	applyReq       *ternv1.ApplyRequest
+	progressResp   *ternv1.ProgressResponse
+	progressErr    error
+	progressReq    *ternv1.ProgressRequest
+	// logsMu guards logsReqs: an apply that fanned out reads its data planes
+	// concurrently, so one client can serve several reads at once.
+	logsMu   sync.Mutex
+	logsReqs []*ternv1.LogsRequest
+	logsHook func(*ternv1.LogsRequest) (*ternv1.LogsResponse, error)
+	// logsStall, when set, holds every Logs call open until it is closed or
+	// the call's own context expires, so a test can stall a data plane the way
+	// an unreachable one stalls: the call fails on its deadline rather than
+	// running on past it.
+	logsStall                chan struct{}
 	stopResp                 *ternv1.StopResponse
 	stopErr                  error
 	stopReq                  *ternv1.StopRequest // captured request
@@ -845,12 +1208,37 @@ type mockTernClient struct {
 	observerApplyID          int64
 	observer                 tern.ProgressObserver
 	isRemote                 bool
+	// resolveNamespacesMu guards resolveNamespacesReqs: a shared schema check
+	// resolves each peer's namespaces, possibly through one client.
+	resolveNamespacesMu   sync.Mutex
+	resolveNamespacesReqs []*ternv1.ResolveNamespacesRequest
+	// resolveNamespacesHook answers ResolveNamespaces. When nil, each
+	// namespace resolves to itself, the way an unpinned target resolves it.
+	resolveNamespacesHook func(context.Context, *ternv1.ResolveNamespacesRequest) (*ternv1.ResolveNamespacesResponse, error)
 }
 
 func (m *mockTernClient) Health(ctx context.Context) error { return m.healthErr }
+func (m *mockTernClient) ResolveNamespaces(ctx context.Context, req *ternv1.ResolveNamespacesRequest) (*ternv1.ResolveNamespacesResponse, error) {
+	m.resolveNamespacesMu.Lock()
+	m.resolveNamespacesReqs = append(m.resolveNamespacesReqs, req)
+	hook := m.resolveNamespacesHook
+	m.resolveNamespacesMu.Unlock()
+	if hook != nil {
+		return hook(ctx, req)
+	}
+	schemas := make(map[string]string, len(req.Namespaces))
+	for _, ns := range req.Namespaces {
+		schemas[ns] = ns
+	}
+	return &ternv1.ResolveNamespacesResponse{Schemas: schemas}, nil
+}
 func (m *mockTernClient) PullSchema(ctx context.Context, req *ternv1.PullSchemaRequest) (*ternv1.PullSchemaResponse, error) {
+	// A multi-target pull fans its members out concurrently, so several
+	// goroutines record through this one client.
+	m.pullSchemaMu.Lock()
 	m.pullSchemaReq = req
 	m.pullSchemaReqs = append(m.pullSchemaReqs, req)
+	m.pullSchemaMu.Unlock()
 	if m.pullSchemaHook != nil {
 		return m.pullSchemaHook(req)
 	}
@@ -866,8 +1254,25 @@ func (m *mockTernClient) Plan(ctx context.Context, req *ternv1.PlanRequest) (*te
 	}
 	return nil, m.planErr
 }
+func (m *mockTernClient) CompareSchemaFileChange(ctx context.Context, req *ternv1.CompareSchemaFileChangeRequest) (*ternv1.CompareSchemaFileChangeResponse, error) {
+	m.compareMu.Lock()
+	defer m.compareMu.Unlock()
+	m.compareReqs = append(m.compareReqs, req)
+	deadline, _ := ctx.Deadline()
+	m.compareDeadlines = append(m.compareDeadlines, deadline)
+	if m.compareErr != nil {
+		return nil, m.compareErr
+	}
+	if m.compareResp == nil {
+		return nil, fmt.Errorf("mock tern client has no schema file comparison response")
+	}
+	return m.compareResp, nil
+}
+
 func (m *mockTernClient) PlanDiff(ctx context.Context, req *ternv1.PlanRequest) (*ternv1.PlanDiffResponse, error) {
+	m.planDiffMu.Lock()
 	m.planDiffReq = req
+	m.planDiffMu.Unlock()
 	if m.planDiffResp != nil {
 		return m.planDiffResp, m.planDiffErr
 	}
@@ -887,12 +1292,28 @@ func (m *mockTernClient) Progress(ctx context.Context, req *ternv1.ProgressReque
 	}
 	return nil, m.progressErr
 }
-func (m *mockTernClient) Logs(_ context.Context, req *ternv1.LogsRequest) (*ternv1.LogsResponse, error) {
+func (m *mockTernClient) Logs(ctx context.Context, req *ternv1.LogsRequest) (*ternv1.LogsResponse, error) {
+	// A real client fails a call made on an expired context rather than
+	// answering it, which is what makes a caller's deadline mean anything.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.logsMu.Lock()
 	m.logsReqs = append(m.logsReqs, req)
+	m.logsMu.Unlock()
+	// A stalled data plane holds the call open until its deadline passes, as a
+	// real one does — it does not keep running after the caller has given up.
+	if m.logsStall != nil {
+		select {
+		case <-m.logsStall:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	if m.logsHook != nil {
 		return m.logsHook(req)
 	}
-	return &ternv1.LogsResponse{}, nil
+	return &ternv1.LogsResponse{Target: req.GetTarget(), Shard: req.GetShard()}, nil
 }
 
 // An apply with more history than the requested window returns exactly the
@@ -919,6 +1340,26 @@ func TestHandleLogsReportsTruncatedWindow(t *testing.T) {
 	require.Len(t, response.Logs, 3, "the extra entry is a probe, not part of the window")
 	assert.Equal(t, "entry 10", response.Logs[0].Message)
 	assert.Equal(t, "entry 12", response.Logs[2].Message)
+}
+
+// Logs for an apply ID the server never stored are a typed not_found error
+// that names the ID, so a --json caller can branch on the code and an
+// operator sees which ID to check.
+func TestHandleLogsReportsAnUnknownApplyAsNotFound(t *testing.T) {
+	service := New(&mockStorageWithApplyStores{
+		applies:   &staticApplyStore{},
+		applyLogs: &windowedApplyLogStore{},
+	}, testServerConfig(), nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/logs?apply_id=apply-missing", nil)
+	w := httptest.NewRecorder()
+	service.handleLogsWithoutDatabase(w, req)
+
+	require.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
+	var resp apitypes.ErrorResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, apitypes.ErrCodeNotFound, resp.ErrorCode)
+	assert.Equal(t, `no schema change found for apply "apply-missing" on this server`, resp.Error)
 }
 
 // An apply whose whole history fits the window is reported complete, so the
@@ -1031,6 +1472,310 @@ func TestHandleDeploymentLogsKeepsTruncationDetectableAtTheRemoteCap(t *testing.
 	assert.Equal(t, "entry 2", response.Sources[0].Logs[0].Message)
 }
 
+// A rollout across two targets reads one target's control-plane history on
+// its own: the read is narrowed to that target's operations and echoes the
+// target, so a client can tell it from an unscoped answer. A read without a
+// target stays the whole apply's, and a target the apply never ran on is
+// refused with the targets it does run on, so a typo is corrected from the
+// error rather than mistaken for a quiet target.
+func TestHandleLogsScopesToTarget(t *testing.T) {
+	apply := &storage.Apply{ID: 15, ApplyIdentifier: "apply-control", Database: "orders", DatabaseType: storage.DatabaseTypeMySQL, Environment: "staging"}
+	operations := []*storage.ApplyOperation{
+		{ID: 1, ApplyID: apply.ID, Deployment: "region-a", OperationKind: storage.ApplyOperationKindWork, Target: "shop-001"},
+		{ID: 2, ApplyID: apply.ID, Deployment: "region-a", OperationKind: storage.ApplyOperationKindWork, Target: "shop-002"},
+	}
+	logStore := &windowedApplyLogStore{available: 2}
+	service := New(&mockStorageWithApplyStores{
+		applies:    &staticApplyStore{apply: apply},
+		applyLogs:  logStore,
+		operations: &staticApplyOperationStore{operations: operations},
+	}, testServerConfig(), nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/logs?apply_id=apply-control&target=shop-002", nil)
+	w := httptest.NewRecorder()
+	service.handleLogsWithoutDatabase(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, []int64{2}, logStore.lastFilter.OperationIDs)
+	var scoped apitypes.LogsResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &scoped))
+	assert.Equal(t, "shop-002", scoped.Target)
+
+	req = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/logs?apply_id=apply-control", nil)
+	w = httptest.NewRecorder()
+	service.handleLogsWithoutDatabase(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Nil(t, logStore.lastFilter.OperationIDs, "a read without a target is the whole apply's")
+	var unscoped apitypes.LogsResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &unscoped))
+	assert.Empty(t, unscoped.Target)
+
+	req = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/logs?apply_id=apply-control&target=shop-003", nil)
+	w = httptest.NewRecorder()
+	service.handleLogsWithoutDatabase(w, req)
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	assert.Contains(t, w.Body.String(), `target \"shop-003\" has no operations in apply \"apply-control\"; its targets are shop-001, shop-002`)
+}
+
+// An apply whose operations name no target has no per-target history to read,
+// so a target read is refused with what to do instead, on the control-plane
+// read and on a deployment read alike, rather than an error listing no targets.
+func TestHandleLogsRefusesTargetOnUntargetedApply(t *testing.T) {
+	apply := &storage.Apply{ID: 19, ApplyIdentifier: "apply-control", Database: "orders", DatabaseType: storage.DatabaseTypeMySQL, Environment: "staging"}
+	operations := []*storage.ApplyOperation{
+		{ID: 1, ApplyID: apply.ID, Deployment: "region-a", OperationKind: storage.ApplyOperationKindWork, ExternalID: "remote-a"},
+	}
+	client := &mockTernClient{isRemote: true}
+	service := New(&mockStorageWithApplyStores{
+		applies:    &staticApplyStore{apply: apply},
+		applyLogs:  &windowedApplyLogStore{available: 1},
+		operations: &staticApplyOperationStore{operations: operations},
+	}, testServerConfig(), map[string]tern.Client{"region-a/staging": client}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/logs?apply_id=apply-control&target=shop-001", nil)
+	w := httptest.NewRecorder()
+	service.handleLogsWithoutDatabase(w, req)
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	assert.Contains(t, w.Body.String(), `apply \"apply-control\" has no per-target operations; omit target`)
+
+	req = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/logs?apply_id=apply-control&deployment=region-a&target=shop-001", nil)
+	w = httptest.NewRecorder()
+	service.handleLogsWithoutDatabase(w, req)
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	assert.Contains(t, w.Body.String(), `deployment \"region-a\" of apply \"apply-control\" has no per-target operations; omit target`)
+	assert.Empty(t, client.logsReqs, "a refused target fetches nothing")
+}
+
+// A deployment read scoped to one target fetches only that target's
+// data-plane source and asks the data plane for that target's entries; a
+// target with no operations on the deployment is refused before any fetch.
+func TestHandleDeploymentLogsScopesToTarget(t *testing.T) {
+	apply := &storage.Apply{ID: 16, ApplyIdentifier: "apply-control", Database: "orders", DatabaseType: storage.DatabaseTypeMySQL, Environment: "staging"}
+	operations := []*storage.ApplyOperation{
+		{ApplyID: apply.ID, Deployment: "region-a", OperationKind: storage.ApplyOperationKindWork, Target: "shop-001", ExternalID: "remote-a"},
+		{ApplyID: apply.ID, Deployment: "region-a", OperationKind: storage.ApplyOperationKindWork, Target: "shop-002", ExternalID: "remote-a"},
+		{ApplyID: apply.ID, Deployment: "region-b", OperationKind: storage.ApplyOperationKindWork, Target: "shop-003", ExternalID: "remote-b"},
+	}
+	client := &mockTernClient{isRemote: true}
+	service := New(&mockStorageWithApplyStores{
+		applies:    &staticApplyStore{apply: apply},
+		operations: &staticApplyOperationStore{operations: operations},
+	}, testServerConfig(), map[string]tern.Client{"region-a/staging": client}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/logs?apply_id=apply-control&deployment=region-a&target=shop-002", nil)
+	w := httptest.NewRecorder()
+	service.handleLogsWithoutDatabase(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Len(t, client.logsReqs, 1)
+	assert.Equal(t, "remote-a", client.logsReqs[0].ApplyId)
+	assert.Equal(t, "shop-002", client.logsReqs[0].Target)
+	var response apitypes.DeploymentLogsResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+	require.Len(t, response.Sources, 1)
+	require.Len(t, response.Sources[0].Operations, 1)
+	assert.Equal(t, "shop-002", response.Sources[0].Operations[0].Target)
+	assert.Equal(t, "shop-002", response.Target)
+
+	req = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/logs?apply_id=apply-control&deployment=region-a&target=shop-003", nil)
+	w = httptest.NewRecorder()
+	service.handleLogsWithoutDatabase(w, req)
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	assert.Contains(t, w.Body.String(), `target \"shop-003\" has no operations in deployment \"region-a\" of apply \"apply-control\"; its targets are shop-001, shop-002`)
+	assert.Len(t, client.logsReqs, 1, "a refused target fetches nothing")
+}
+
+// During a rolling upgrade a data plane that predates target reads ignores the
+// target and returns every target's entries. The control plane refuses that
+// source with an upgrade hint rather than showing the whole history as one
+// target's log.
+func TestHandleDeploymentLogsRefusesUnnarrowedTargetRead(t *testing.T) {
+	apply := &storage.Apply{ID: 16, ApplyIdentifier: "apply-control", Database: "orders", DatabaseType: storage.DatabaseTypeMySQL, Environment: "staging"}
+	operations := []*storage.ApplyOperation{
+		{ApplyID: apply.ID, Deployment: "region-a", OperationKind: storage.ApplyOperationKindWork, Target: "shop-001", ExternalID: "remote-a"},
+		{ApplyID: apply.ID, Deployment: "region-a", OperationKind: storage.ApplyOperationKindWork, Target: "shop-002", ExternalID: "remote-a"},
+	}
+	client := &mockTernClient{isRemote: true, logsHook: func(*ternv1.LogsRequest) (*ternv1.LogsResponse, error) {
+		return &ternv1.LogsResponse{ApplyId: "remote-a", Logs: []*ternv1.ApplyLog{{Id: 1, Level: "info", EventType: "info", Source: "schemabot", Message: "Operation attached: shop-001", CreatedAt: "2026-11-05T10:00:00Z"}}}, nil
+	}}
+	service := New(&mockStorageWithApplyStores{
+		applies:    &staticApplyStore{apply: apply},
+		operations: &staticApplyOperationStore{operations: operations},
+	}, testServerConfig(), map[string]tern.Client{"region-a/staging": client}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/logs?apply_id=apply-control&deployment=region-a&target=shop-002", nil)
+	w := httptest.NewRecorder()
+	service.handleLogsWithoutDatabase(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	var response apitypes.DeploymentLogsResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+	assert.Empty(t, response.Sources, "an unnarrowed read is never shown as the target's log")
+	require.Len(t, response.Errors, 1)
+	assert.Equal(t, "remote-a", response.Errors[0].ExternalID)
+	assert.Equal(t, "shop-002", response.Errors[0].Target)
+	assert.Equal(t, "UnsupportedCapability", response.Errors[0].Code)
+	assert.Equal(t, "upgrade_required", response.Errors[0].Reason)
+	assert.Equal(t, "The selected data plane does not support reading one target's logs; upgrade it or omit --target.", response.Errors[0].Message)
+
+	req = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/logs?apply_id=apply-control&deployment=region-a", nil)
+	w = httptest.NewRecorder()
+	service.handleLogsWithoutDatabase(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	var unscoped apitypes.DeploymentLogsResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &unscoped))
+	assert.Len(t, unscoped.Sources, 2, "a read that names no target asks for no narrowing, so any data plane answers it")
+	assert.Empty(t, unscoped.Errors)
+}
+
+// A sharded rollout reads one shard's control-plane history on its own, alone
+// or within one target, since shard names repeat across targets. A shard the
+// target never ran on is refused with the shards it does run on, and an apply
+// not divided by shard is refused rather than answered with its whole log.
+func TestHandleLogsScopesToShard(t *testing.T) {
+	apply := &storage.Apply{ID: 17, ApplyIdentifier: "apply-control", Database: "orders", DatabaseType: storage.DatabaseTypeMySQL, Environment: "staging"}
+	operations := []*storage.ApplyOperation{
+		{ID: 1, ApplyID: apply.ID, Deployment: "region-a", OperationKind: storage.ApplyOperationKindWork, Target: "shop-001", OperationKey: storage.TargetOperationKey("shop-001", storage.ShardOperationKey("main", "-80", "orders"))},
+		{ID: 2, ApplyID: apply.ID, Deployment: "region-a", OperationKind: storage.ApplyOperationKindWork, Target: "shop-001", OperationKey: storage.TargetOperationKey("shop-001", storage.ShardOperationKey("main", "80-", "orders"))},
+		{ID: 3, ApplyID: apply.ID, Deployment: "region-a", OperationKind: storage.ApplyOperationKindWork, Target: "shop-002", OperationKey: storage.TargetOperationKey("shop-002", storage.ShardOperationKey("main", "-80", "orders"))},
+		{ID: 4, ApplyID: apply.ID, Deployment: "region-a", OperationKind: storage.ApplyOperationKindWork, Target: "shop-003", OperationKey: storage.TargetOperationKey("shop-003", "")},
+	}
+	logStore := &windowedApplyLogStore{available: 2}
+	service := New(&mockStorageWithApplyStores{
+		applies:    &staticApplyStore{apply: apply},
+		applyLogs:  logStore,
+		operations: &staticApplyOperationStore{operations: operations},
+	}, testServerConfig(), nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	read := func(query string) *httptest.ResponseRecorder {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/logs?apply_id=apply-control&"+query, nil)
+		w := httptest.NewRecorder()
+		service.handleLogsWithoutDatabase(w, req)
+		return w
+	}
+
+	w := read("shard=-80")
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, []int64{1, 3}, logStore.lastFilter.OperationIDs)
+	var scoped apitypes.LogsResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &scoped))
+	assert.Equal(t, "-80", scoped.Shard)
+	assert.Empty(t, scoped.Target)
+
+	w = read("target=shop-001&shard=-80")
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, []int64{1}, logStore.lastFilter.OperationIDs)
+
+	w = read("target=shop-002&shard=80-")
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	assert.Contains(t, w.Body.String(), `shard \"80-\" has no operations in target \"shop-002\" of apply \"apply-control\"; its shards are -80`)
+
+	w = read("target=shop-003&shard=-80")
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	assert.Contains(t, w.Body.String(), `target \"shop-003\" of apply \"apply-control\" runs no per-shard operations; omit shard`)
+}
+
+// A sharded apply on a single target keys its operations by shard alone, with
+// no target in front, so --shard narrows the read without --target.
+func TestHandleLogsScopesSingleTargetApplyToShard(t *testing.T) {
+	apply := &storage.Apply{ID: 17, ApplyIdentifier: "apply-control", Database: "orders", DatabaseType: storage.DatabaseTypeMySQL, Environment: "staging"}
+	operations := []*storage.ApplyOperation{
+		{ID: 1, ApplyID: apply.ID, Deployment: "region-a", OperationKind: storage.ApplyOperationKindWork, Target: "orders", OperationKey: storage.ShardOperationKey("main", "-80", "orders")},
+		{ID: 2, ApplyID: apply.ID, Deployment: "region-a", OperationKind: storage.ApplyOperationKindWork, Target: "orders", OperationKey: storage.ShardOperationKey("main", "80-", "orders")},
+		{ID: 3, ApplyID: apply.ID, Deployment: "region-a", OperationKind: storage.ApplyOperationKindWork, Target: "orders", OperationKey: storage.ShardOperationKey("main", "80-", "customers")},
+	}
+	logStore := &windowedApplyLogStore{available: 2}
+	service := New(&mockStorageWithApplyStores{
+		applies:    &staticApplyStore{apply: apply},
+		applyLogs:  logStore,
+		operations: &staticApplyOperationStore{operations: operations},
+	}, testServerConfig(), nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	read := func(query string) *httptest.ResponseRecorder {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/logs?apply_id=apply-control&"+query, nil)
+		w := httptest.NewRecorder()
+		service.handleLogsWithoutDatabase(w, req)
+		return w
+	}
+
+	w := read("shard=80-")
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, []int64{2, 3}, logStore.lastFilter.OperationIDs, "every table's operation on the shard")
+	var scoped apitypes.LogsResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &scoped))
+	assert.Equal(t, "80-", scoped.Shard)
+	assert.Empty(t, scoped.Target)
+
+	w = read("shard=c0-")
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	assert.Contains(t, w.Body.String(), `shard \"c0-\" has no operations in apply \"apply-control\"; its shards are -80, 80-`)
+}
+
+// A deployment read scoped to one shard asks the shared data-plane apply for
+// that shard's entries and credits only the operations keyed to it, so the
+// other shards' operations are not listed as the source of lines they did not
+// write.
+func TestHandleDeploymentLogsScopesToShard(t *testing.T) {
+	apply := &storage.Apply{ID: 18, ApplyIdentifier: "apply-control", Database: "orders", DatabaseType: storage.DatabaseTypeMySQL, Environment: "staging"}
+	operations := []*storage.ApplyOperation{
+		{ApplyID: apply.ID, Deployment: "region-a", OperationKind: storage.ApplyOperationKindWork, Target: "shop-001", OperationKey: storage.ShardOperationKey("main", "-80", "orders"), ExternalID: "remote-a"},
+		{ApplyID: apply.ID, Deployment: "region-a", OperationKind: storage.ApplyOperationKindWork, Target: "shop-001", OperationKey: storage.ShardOperationKey("main", "80-", "orders"), ExternalID: "remote-a"},
+	}
+	client := &mockTernClient{isRemote: true}
+	service := New(&mockStorageWithApplyStores{
+		applies:    &staticApplyStore{apply: apply},
+		operations: &staticApplyOperationStore{operations: operations},
+	}, testServerConfig(), map[string]tern.Client{"region-a/staging": client}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/logs?apply_id=apply-control&deployment=region-a&shard=80-", nil)
+	w := httptest.NewRecorder()
+	service.handleLogsWithoutDatabase(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Len(t, client.logsReqs, 1)
+	assert.Equal(t, "remote-a", client.logsReqs[0].ApplyId)
+	assert.Equal(t, "80-", client.logsReqs[0].Shard)
+	var response apitypes.DeploymentLogsResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+	require.Len(t, response.Sources, 1)
+	require.Len(t, response.Sources[0].Operations, 1)
+	assert.Equal(t, "main/80-/orders", response.Sources[0].Operations[0].OperationKey)
+	assert.Equal(t, "80-", response.Shard)
+
+	req = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/logs?apply_id=apply-control&deployment=region-a&shard=c0-", nil)
+	w = httptest.NewRecorder()
+	service.handleLogsWithoutDatabase(w, req)
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	assert.Contains(t, w.Body.String(), `shard \"c0-\" has no operations in deployment \"region-a\" of apply \"apply-control\"; its shards are -80, 80-`)
+	assert.Len(t, client.logsReqs, 1, "a refused shard fetches nothing")
+}
+
+// During a rolling upgrade a data plane that predates shard reads ignores the
+// shard and returns every shard's entries. The control plane refuses that
+// source with an upgrade hint rather than showing the whole history as one
+// shard's log.
+func TestHandleDeploymentLogsRefusesUnnarrowedShardRead(t *testing.T) {
+	apply := &storage.Apply{ID: 18, ApplyIdentifier: "apply-control", Database: "orders", DatabaseType: storage.DatabaseTypeMySQL, Environment: "staging"}
+	operations := []*storage.ApplyOperation{
+		{ApplyID: apply.ID, Deployment: "region-a", OperationKind: storage.ApplyOperationKindWork, Target: "shop-001", OperationKey: storage.ShardOperationKey("main", "-80", "orders"), ExternalID: "remote-a"},
+		{ApplyID: apply.ID, Deployment: "region-a", OperationKind: storage.ApplyOperationKindWork, Target: "shop-001", OperationKey: storage.ShardOperationKey("main", "80-", "orders"), ExternalID: "remote-a"},
+	}
+	client := &mockTernClient{isRemote: true, logsHook: func(*ternv1.LogsRequest) (*ternv1.LogsResponse, error) {
+		return &ternv1.LogsResponse{ApplyId: "remote-a", Logs: []*ternv1.ApplyLog{{Id: 1, Level: "info", EventType: "info", Source: "schemabot", Message: "Copy started on -80", CreatedAt: "2026-11-05T10:00:00Z"}}}, nil
+	}}
+	service := New(&mockStorageWithApplyStores{
+		applies:    &staticApplyStore{apply: apply},
+		operations: &staticApplyOperationStore{operations: operations},
+	}, testServerConfig(), map[string]tern.Client{"region-a/staging": client}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/logs?apply_id=apply-control&deployment=region-a&shard=80-", nil)
+	w := httptest.NewRecorder()
+	service.handleLogsWithoutDatabase(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	var response apitypes.DeploymentLogsResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+	assert.Empty(t, response.Sources, "an unnarrowed read is never shown as the shard's log")
+	require.Len(t, response.Errors, 1)
+	assert.Equal(t, "remote-a", response.Errors[0].ExternalID)
+	assert.Equal(t, "UnsupportedCapability", response.Errors[0].Code)
+	assert.Equal(t, "upgrade_required", response.Errors[0].Reason)
+	assert.Equal(t, "The selected data plane does not support reading one shard's logs; upgrade it or omit --shard.", response.Errors[0].Message)
+}
+
 func TestDeploymentLogEntryRejectsMalformedRecords(t *testing.T) {
 	_, err := deploymentLogEntry("remote-a", &ternv1.ApplyLog{CreatedAt: "not-a-time", MetadataJson: []byte(`{}`)})
 	require.ErrorContains(t, err, "created_at")
@@ -1049,18 +1794,30 @@ func TestDeploymentLogEntryRejectsMalformedRecords(t *testing.T) {
 
 func TestDeploymentLogErrorIsSanitizedAndIncludesProvenance(t *testing.T) {
 	fetch := &deploymentLogFetch{target: "cluster-a", externalID: "remote-a", operations: []*apitypes.LogOperationProvenance{{OperationKey: "commerce/-80/orders", Target: "cluster-a", OperationKind: "work"}}}
-	got := deploymentLogError(fetch, status.Error(codes.Unavailable, "dial secret.example:443"))
+	got := deploymentLogError(fetch, logScope{}, status.Error(codes.Unavailable, "dial secret.example:443"))
 	assert.Equal(t, "RemoteLogReadFailed", got.Code)
 	assert.NotContains(t, got.Message, "secret.example")
 	assert.Equal(t, fetch.operations, got.Operations)
 
-	got = deploymentLogError(fetch, status.Error(codes.Unimplemented, "method Logs not implemented"))
+	got = deploymentLogError(fetch, logScope{}, status.Error(codes.Unimplemented, "method Logs not implemented"))
 	assert.Equal(t, "UnsupportedCapability", got.Code)
 	assert.Equal(t, "upgrade_required", got.Reason)
 
+	// A read the data plane finds nothing for is never presented as worth
+	// retrying, and a shard read names the way to see the source's entries.
+	got = deploymentLogError(fetch, logScope{shard: "-80"}, status.Error(codes.NotFound, "apply remote-a runs no per-shard operations on target cluster-a"))
+	assert.Equal(t, "RemoteLogNotFound", got.Code)
+	assert.Equal(t, "remote_log_not_found", got.Reason)
+	assert.Equal(t, "The selected data plane records no operation on this shard; read the log without --shard.", got.Message)
+	assert.NotContains(t, got.Message, "retry")
+
+	got = deploymentLogError(fetch, logScope{}, status.Error(codes.NotFound, "apply remote-a not found"))
+	assert.Equal(t, "RemoteLogNotFound", got.Code)
+	assert.Equal(t, "The selected data plane has no log for this apply; check server logs.", got.Message)
+
 	// The gRPC client wraps Unimplemented with upgrade guidance before it
 	// reaches this mapping; detection must see through the wrapping.
-	got = deploymentLogError(fetch, fmt.Errorf("selected data plane does not support log reads; upgrade that data plane: %w", status.Error(codes.Unimplemented, "method Logs not implemented")))
+	got = deploymentLogError(fetch, logScope{}, fmt.Errorf("selected data plane does not support log reads; upgrade that data plane: %w", status.Error(codes.Unimplemented, "method Logs not implemented")))
 	assert.Equal(t, "UnsupportedCapability", got.Code)
 	assert.Equal(t, "upgrade_required", got.Reason)
 
@@ -1409,18 +2166,20 @@ func newControlTestServiceWithTasks(client tern.Client, apply *storage.Apply, ta
 // on: the control request a rejection is recorded against, and the apply log an
 // operator reads.
 type controlTestStores struct {
+	applies   *staticApplyStore
 	controls  *memoryControlRequestStore
 	applyLogs *capturingApplyLogStore
 }
 
 func newControlTestServiceWithStores(client tern.Client, apply *storage.Apply, tasks []*storage.Task) (*Service, *controlTestStores) {
 	stores := &controlTestStores{
+		applies:   &staticApplyStore{apply: apply},
 		controls:  &memoryControlRequestStore{},
 		applyLogs: &capturingApplyLogStore{},
 	}
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	svc := New(&mockStorageWithApplyStores{
-		applies:   &staticApplyStore{apply: apply},
+		applies:   stores.applies,
 		tasks:     &capturingTaskStore{tasks: tasks},
 		controls:  stores.controls,
 		applyLogs: stores.applyLogs,
@@ -1528,9 +2287,20 @@ func TestExecutePlanSourcePolicy(t *testing.T) {
 		assert.Empty(t, plans.created.SchemaPath)
 	})
 
-	t.Run("duplicate plan identifier is tolerated", func(t *testing.T) {
+	// A planner that shares the service's storage stores the row for a plan
+	// with changes first, stamped with the database it was configured with as
+	// the deployment. The service keeps that row and restamps it with the
+	// rollout member it planned, so the apply can find the primary target by it.
+	t.Run("duplicate plan identifier keeps the stored row on the planned route", func(t *testing.T) {
 		svc, _, plans := newPolicyService()
 		plans.createErr = storage.ErrPlanIDExists
+		plans.plan = &storage.Plan{
+			PlanIdentifier: "plan-source-policy",
+			Database:       "payments",
+			Environment:    "staging",
+			Deployment:     "payments",
+			Target:         "payments-staging-target",
+		}
 		pr := int32(1)
 
 		resp, err := svc.ExecutePlan(t.Context(), PlanRequest{
@@ -1548,6 +2318,52 @@ func TestExecutePlanSourcePolicy(t *testing.T) {
 		require.NotNil(t, resp)
 		require.NotNil(t, plans.created)
 		assert.Equal(t, "schema/payments", plans.created.SchemaPath)
+		assert.Equal(t, []string{"plan-source-policy " + DefaultDeployment + "/payments-staging-target"}, plans.routed)
+	})
+
+	t.Run("duplicate plan identifier already on the planned route is kept as is", func(t *testing.T) {
+		svc, _, plans := newPolicyService()
+		plans.createErr = storage.ErrPlanIDExists
+		plans.plan = &storage.Plan{
+			PlanIdentifier: "plan-source-policy",
+			Database:       "payments",
+			Environment:    "staging",
+			Deployment:     DefaultDeployment,
+			Target:         "payments-staging-target",
+		}
+		pr := int32(1)
+
+		_, err := svc.ExecutePlan(t.Context(), PlanRequest{
+			Database:    "payments",
+			Environment: "staging",
+			Type:        storage.DatabaseTypeMySQL,
+			SchemaFiles: schemaFiles,
+			Repository:  "octocat/hello-world",
+			PullRequest: &pr,
+		})
+
+		require.NoError(t, err)
+		assert.Empty(t, plans.routed)
+	})
+
+	t.Run("duplicate plan identifier for another database fails the plan", func(t *testing.T) {
+		svc, _, plans := newPolicyService()
+		plans.createErr = storage.ErrPlanIDExists
+		plans.plan = &storage.Plan{PlanIdentifier: "plan-source-policy", Database: "orders", Environment: "staging"}
+		pr := int32(1)
+
+		_, err := svc.ExecutePlan(t.Context(), PlanRequest{
+			Database:    "payments",
+			Environment: "staging",
+			Type:        storage.DatabaseTypeMySQL,
+			SchemaFiles: schemaFiles,
+			Repository:  "octocat/hello-world",
+			PullRequest: &pr,
+		})
+
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "collides with a stored plan for database \"orders\"")
+		assert.Empty(t, plans.routed)
 	})
 }
 
@@ -1881,6 +2697,51 @@ func TestExecutePullSchemaLintsPulledTables(t *testing.T) {
 	assert.Contains(t, string(cleanJSON), `"lint":[]`)
 }
 
+// A PostgreSQL pull with lint runs the PostgreSQL schema audit over each
+// rendered table — CREATE TABLE plus its CREATE INDEX statements — and reports
+// the shape rules that have a PostgreSQL analog: primary key presence and
+// type, float columns, and table name case.
+func TestExecutePullSchemaLintsPostgresNamespaces(t *testing.T) {
+	mockClient := &mockTernClient{
+		pullSchemaResp: &ternv1.PullSchemaResponse{
+			Database:    "ledger",
+			Type:        storage.DatabaseTypePostgres,
+			Environment: "production",
+			Namespaces: map[string]*ternv1.PulledNamespace{
+				"public": {Tables: map[string]string{
+					"orders": "CREATE TABLE orders (\n    id integer NOT NULL,\n    customer_id bigint NOT NULL,\n    CONSTRAINT orders_pkey PRIMARY KEY (id)\n);\n\nCREATE INDEX orders_customer_id_idx ON orders (customer_id);\n",
+					"events": "CREATE TABLE events (\n    occurred_at timestamp with time zone NOT NULL,\n    weight real\n);\n",
+				}},
+				"billing": {Tables: map[string]string{
+					"invoices": "CREATE TABLE invoices (\n    id bigint NOT NULL,\n    total numeric(12,2) NOT NULL,\n    CONSTRAINT invoices_pkey PRIMARY KEY (id)\n);\n",
+				}},
+			},
+			TableCount: 3,
+		},
+	}
+	svc := newTypeVocabularyService(t, &mockStorageWithApplyStores{
+		plans:   &staticPlanStore{},
+		applies: &staticApplyStore{},
+	}, mockClient, "ledger", storage.DatabaseTypePostgres, "primary")
+
+	resp, err := svc.ExecutePullSchema(t.Context(), apitypes.PullSchemaRequest{
+		Database:    "ledger",
+		Environment: "production",
+		Type:        storage.DatabaseTypePostgres,
+		Lint:        true,
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	assert.Equal(t, []*apitypes.LintViolationResponse{
+		{Table: "events", Linter: "primary_key", Severity: "warning", Message: "No primary key defined"},
+		{Table: "events", Column: "weight", Linter: "has_float", Severity: "warning", Message: `Column "weight" in table "events" uses "real" data type`},
+		{Table: "orders", Column: "id", Linter: "primary_key", Severity: "warning", Message: `Primary key column "id" in table "orders" uses "integer"; allowed types: bigint, uuid`},
+	}, resp.Namespaces["public"].Lint)
+	require.NotNil(t, resp.Namespaces["billing"].Lint)
+	assert.Empty(t, resp.Namespaces["billing"].Lint)
+}
+
 // Every pulled table entry must be a CREATE TABLE statement: the linters
 // silently pass over other statement kinds, so a namespace containing one
 // would produce a partial audit. The whole request fails instead — even when
@@ -1965,10 +2826,26 @@ func TestPullSchemaHandlerRejectsLintFailuresAsBadRequest(t *testing.T) {
 			wantBody: "expected CREATE TABLE",
 		},
 		{
-			name:         "unsupported dialect",
+			name:         "non-CREATE PostgreSQL table entry",
 			databaseType: storage.DatabaseTypePostgres,
+			client: &mockTernClient{
+				pullSchemaResp: &ternv1.PullSchemaResponse{
+					Database:    "orders",
+					Type:        storage.DatabaseTypePostgres,
+					Environment: "production",
+					Namespaces: map[string]*ternv1.PulledNamespace{
+						"public": {Tables: map[string]string{"users": "ALTER TABLE users ADD COLUMN note text;\n"}},
+					},
+					TableCount: 1,
+				},
+			},
+			wantBody: "expected CREATE TABLE",
+		},
+		{
+			name:         "dialect without a schema audit",
+			databaseType: "cockroach",
 			client:       &mockTernClient{},
-			wantBody:     "schema linting on pull is not supported for postgres databases",
+			wantBody:     "schema linting on pull is not supported for cockroach databases",
 		},
 	}
 	for _, tt := range tests {
@@ -2041,15 +2918,16 @@ func TestExecutePullSchemaLintOffByDefault(t *testing.T) {
 	assert.Nil(t, resp.Namespaces["orders"].Lint)
 }
 
-// The schema linters parse MySQL-family DDL only, so a lint request against
-// any other dialect fails closed before the pull is dispatched — silently
-// returning zero violations would read as a clean audit.
+// The schema audits cover the MySQL family and PostgreSQL. A lint request
+// against a database of any other configured type fails closed before the
+// pull is dispatched — silently returning zero violations would read as a
+// clean audit.
 func TestExecutePullSchemaRejectsLintForUnsupportedDialect(t *testing.T) {
 	mockClient := &mockTernClient{}
 	cfg := &ServerConfig{
 		Databases: map[string]DatabaseConfig{
 			"ledger": {
-				Type: storage.DatabaseTypePostgres,
+				Type: "cockroach",
 				Environments: map[string]EnvironmentConfig{
 					"production": {Target: "ledger-production", Deployment: "primary"},
 				},
@@ -2075,7 +2953,7 @@ func TestExecutePullSchemaRejectsLintForUnsupportedDialect(t *testing.T) {
 
 	var lintDialectErr *unsupportedLintDialectError
 	require.ErrorAs(t, err, &lintDialectErr)
-	assert.Equal(t, storage.DatabaseTypePostgres, lintDialectErr.DatabaseType)
+	assert.Equal(t, "cockroach", lintDialectErr.DatabaseType)
 	assert.Nil(t, mockClient.pullSchemaReq)
 }
 
@@ -2272,6 +3150,255 @@ func TestPullSchemaHandlerRoutesPrimaryDeployment(t *testing.T) {
 	require.NotNil(t, euClient.pullSchemaReq, "primary deployment should be pulled")
 	assert.Equal(t, "orders-eu", euClient.pullSchemaReq.Target)
 	assert.Nil(t, usClient.pullSchemaReq, "non-primary deployment must not be pulled")
+}
+
+// newAppScopedPullService configures one production deployment with a MySQL
+// database per entry in apps (database name → app identifier, empty for no
+// app), backed by the given tern client, for pull-by-app tests.
+func newAppScopedPullService(t *testing.T, apps map[string]string, client *mockTernClient) *Service {
+	t.Helper()
+	databases := make(map[string]DatabaseConfig, len(apps))
+	for database, app := range apps {
+		databases[database] = DatabaseConfig{
+			Type: storage.DatabaseTypeMySQL,
+			App:  app,
+			Environments: map[string]EnvironmentConfig{
+				"production": {Target: database + "-production", Deployment: "us"},
+			},
+		}
+	}
+	cfg := &ServerConfig{
+		Databases:       databases,
+		TernDeployments: TernConfig{"us": {"production": "tern.example.com:80"}},
+	}
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	return New(&mockStorage{}, cfg, map[string]tern.Client{"us/production": client}, logger)
+}
+
+// A pull request may select its database by app identifier instead of name.
+// The app resolves through server config to the one database declaring it,
+// the pull routes exactly as a by-name request would, and the response echoes
+// both the resolved database and its app. App matching is case-insensitive
+// like every other request key.
+func TestPullSchemaHandlerSelectsDatabaseByApp(t *testing.T) {
+	client := &mockTernClient{
+		pullSchemaResp: &ternv1.PullSchemaResponse{
+			Database:    "orders",
+			Type:        storage.DatabaseTypeMySQL,
+			Environment: "production",
+			Namespaces: map[string]*ternv1.PulledNamespace{
+				"orders": {Tables: map[string]string{"users": "CREATE TABLE `users` (`id` bigint NOT NULL);\n"}},
+			},
+			TableCount: 1,
+		},
+	}
+	svc := newAppScopedPullService(t, map[string]string{"orders": "commerce", "accounts": ""}, client)
+	mux := http.NewServeMux()
+	svc.ConfigureRoutes(mux)
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/pull", strings.NewReader(`{"app":"CoMmErCe","environment":"production"}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.NotNil(t, client.pullSchemaReq, "resolved database should be pulled")
+	assert.Equal(t, "orders", client.pullSchemaReq.Database)
+	assert.Equal(t, "orders-production", client.pullSchemaReq.Target)
+	assert.Contains(t, w.Body.String(), `"database":"orders"`)
+	assert.Contains(t, w.Body.String(), `"app":"commerce"`)
+}
+
+// A by-name pull of a database that declares an app echoes the app, so every
+// pull response carries the grouping identifier regardless of the selector.
+func TestPullSchemaHandlerEchoesAppOnByNamePull(t *testing.T) {
+	client := &mockTernClient{
+		pullSchemaResp: &ternv1.PullSchemaResponse{
+			Database:    "orders",
+			Type:        storage.DatabaseTypeMySQL,
+			Environment: "production",
+			Namespaces: map[string]*ternv1.PulledNamespace{
+				"orders": {Tables: map[string]string{"users": "CREATE TABLE `users` (`id` bigint NOT NULL);\n"}},
+			},
+			TableCount: 1,
+		},
+	}
+	svc := newAppScopedPullService(t, map[string]string{"orders": "commerce"}, client)
+	mux := http.NewServeMux()
+	svc.ConfigureRoutes(mux)
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/pull", strings.NewReader(`{"database":"orders","environment":"production"}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), `"app":"commerce"`)
+}
+
+// An app no configured database declares fails closed instead of guessing,
+// and the request never reaches a data plane.
+func TestPullSchemaHandlerRejectsUnknownApp(t *testing.T) {
+	client := &mockTernClient{}
+	svc := newAppScopedPullService(t, map[string]string{"orders": "commerce"}, client)
+	mux := http.NewServeMux()
+	svc.ConfigureRoutes(mux)
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/pull", strings.NewReader(`{"app":"nosuch","environment":"production"}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), `app \"nosuch\" has no configured databases`)
+	assert.Nil(t, client.pullSchemaReq, "unresolvable app must not reach the data plane")
+}
+
+// A pull reads one database, so an app declared by several databases is
+// rejected with the candidates named — the caller picks, not the server.
+func TestPullSchemaHandlerRejectsAppNamingSeveralDatabases(t *testing.T) {
+	client := &mockTernClient{}
+	svc := newAppScopedPullService(t, map[string]string{"orders": "commerce", "billing": "commerce"}, client)
+	mux := http.NewServeMux()
+	svc.ConfigureRoutes(mux)
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/pull", strings.NewReader(`{"app":"commerce","environment":"production"}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), "declared by 2 databases")
+	assert.Contains(t, w.Body.String(), "billing, orders")
+	assert.Nil(t, client.pullSchemaReq, "ambiguous app must not reach the data plane")
+}
+
+// Database and app are two ways to select the same target; a request naming
+// both is rejected rather than trusting them to agree.
+func TestPullSchemaHandlerRejectsDatabaseWithApp(t *testing.T) {
+	client := &mockTernClient{}
+	svc := newAppScopedPullService(t, map[string]string{"orders": "commerce"}, client)
+	mux := http.NewServeMux()
+	svc.ConfigureRoutes(mux)
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/pull", strings.NewReader(`{"database":"orders","app":"commerce","environment":"production"}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), "set exactly one")
+	assert.Nil(t, client.pullSchemaReq, "rejected request must not reach the data plane")
+}
+
+// An empty app string is the same as an absent one: a client that always
+// emits the field selects by name without tripping the exactly-one rule, and
+// a request with both selectors empty is told to provide one.
+func TestPullSchemaHandlerTreatsEmptyAppAsUnset(t *testing.T) {
+	client := &mockTernClient{
+		pullSchemaResp: &ternv1.PullSchemaResponse{
+			Database:    "orders",
+			Type:        storage.DatabaseTypeMySQL,
+			Environment: "production",
+			Namespaces: map[string]*ternv1.PulledNamespace{
+				"orders": {Tables: map[string]string{"users": "CREATE TABLE `users` (`id` bigint NOT NULL);\n"}},
+			},
+			TableCount: 1,
+		},
+	}
+	svc := newAppScopedPullService(t, map[string]string{"orders": "commerce"}, client)
+	mux := http.NewServeMux()
+	svc.ConfigureRoutes(mux)
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/pull", strings.NewReader(`{"database":"orders","app":"","environment":"production"}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+	req = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/pull", strings.NewReader(`{"database":"","app":"","environment":"production"}`))
+	req.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), "database or app is required")
+}
+
+// Surrounding whitespace on the app selector is trimmed before resolution,
+// matching the list endpoint's ?app= filter, so the same identifier resolves
+// through either surface.
+func TestPullSchemaHandlerTrimsAppWhitespace(t *testing.T) {
+	client := &mockTernClient{
+		pullSchemaResp: &ternv1.PullSchemaResponse{
+			Database:    "orders",
+			Type:        storage.DatabaseTypeMySQL,
+			Environment: "production",
+			Namespaces: map[string]*ternv1.PulledNamespace{
+				"orders": {Tables: map[string]string{"users": "CREATE TABLE `users` (`id` bigint NOT NULL);\n"}},
+			},
+			TableCount: 1,
+		},
+	}
+	svc := newAppScopedPullService(t, map[string]string{"orders": "commerce"}, client)
+	mux := http.NewServeMux()
+	svc.ConfigureRoutes(mux)
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/pull", strings.NewReader(`{"app":"  CoMmErCe  ","environment":"production"}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var resp apitypes.PullSchemaResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, "orders", resp.Database)
+	assert.Equal(t, "commerce", resp.App)
+}
+
+// Environment is validated before the app resolves, so a request missing the
+// environment is told exactly that — not handed a resolution error for a
+// selector the server never needed to look up.
+func TestPullSchemaHandlerRequiresEnvironmentForAppPulls(t *testing.T) {
+	client := &mockTernClient{}
+	svc := newAppScopedPullService(t, map[string]string{"orders": "commerce"}, client)
+	mux := http.NewServeMux()
+	svc.ConfigureRoutes(mux)
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/pull", strings.NewReader(`{"app":"nonexistent"}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), "environment is required")
+	assert.NotContains(t, w.Body.String(), "no configured databases", "the app must not resolve before the request shape is validated")
+}
+
+// A pull of a database that declares no app omits the field from the response
+// instead of reporting an empty grouping value, mirroring the databases list.
+func TestPullSchemaHandlerOmitsAppForUndeclaredDatabase(t *testing.T) {
+	client := &mockTernClient{
+		pullSchemaResp: &ternv1.PullSchemaResponse{
+			Database:    "accounts",
+			Type:        storage.DatabaseTypeMySQL,
+			Environment: "production",
+			Namespaces: map[string]*ternv1.PulledNamespace{
+				"accounts": {Tables: map[string]string{"users": "CREATE TABLE `users` (`id` bigint NOT NULL);\n"}},
+			},
+			TableCount: 1,
+		},
+	}
+	svc := newAppScopedPullService(t, map[string]string{"accounts": ""}, client)
+	mux := http.NewServeMux()
+	svc.ConfigureRoutes(mux)
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/pull", strings.NewReader(`{"database":"accounts","environment":"production"}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.NotContains(t, w.Body.String(), `"app"`)
 }
 
 // newTypeVocabularyService configures one database on a single production
@@ -2991,7 +4118,11 @@ func TestCreateStoredApplyFansOutOperationsForResolvedTargets(t *testing.T) {
 		controls:  &memoryControlRequestStore{},
 	}, cfg, map[string]tern.Client{}, logger)
 
-	apply, storedApplyID, err := svc.createStoredApply(t.Context(), executeApplyTestPlan(), ApplyRequest{Environment: "staging"}, nil, "apply-fanout")
+	// A rollout-wide apply runs from the rollout primary's plan.
+	plan := executeApplyTestPlan()
+	plan.Deployment = "default-a"
+	plan.Target = "testdb-a"
+	apply, storedApplyID, err := svc.createStoredApply(t.Context(), plan, ApplyRequest{Environment: "staging"}, nil, "apply-fanout")
 
 	require.NoError(t, err)
 	assert.Equal(t, int64(123), storedApplyID)
@@ -3453,6 +4584,129 @@ func TestDatabaseListFiltersByConfiguredCustomType(t *testing.T) {
 	assert.Equal(t, "cockroach", resp.Databases[0].Type)
 }
 
+// The list reports each database's configured app identifier and filters on
+// it, so a caller holding only an app name can find its databases. An app no
+// configured database declares is rejected — fail closed, like the type
+// filter and app-scoped commands — rather than silently matching nothing.
+func TestDatabaseListReportsAndFiltersByApp(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	svc := New(&mockStorage{}, &ServerConfig{
+		Databases: map[string]DatabaseConfig{
+			"orders": {
+				Type: storage.DatabaseTypeMySQL,
+				App:  "commerce",
+				Environments: map[string]EnvironmentConfig{
+					"production": {Target: "orders-prod", Deployment: "us"},
+				},
+			},
+			"billing": {
+				Type: storage.DatabaseTypeMySQL,
+				App:  "commerce",
+				Environments: map[string]EnvironmentConfig{
+					"production": {Target: "billing-prod", Deployment: "us"},
+				},
+			},
+			"accounts": {
+				Type: storage.DatabaseTypeMySQL,
+				Environments: map[string]EnvironmentConfig{
+					"production": {Target: "accounts-prod", Deployment: "us"},
+				},
+			},
+		},
+		TernDeployments: TernConfig{"us": {"production": "us.example:9090"}},
+	}, nil, logger)
+	mux := http.NewServeMux()
+	svc.ConfigureRoutes(mux)
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/databases", nil)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var resp apitypes.DatabaseListResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.Len(t, resp.Databases, 3)
+	assert.Equal(t, "accounts", resp.Databases[0].Database)
+	assert.Empty(t, resp.Databases[0].App)
+	assert.Equal(t, "billing", resp.Databases[1].Database)
+	assert.Equal(t, "commerce", resp.Databases[1].App)
+	assert.Equal(t, "orders", resp.Databases[2].Database)
+	assert.Equal(t, "commerce", resp.Databases[2].App)
+
+	// A database with no app omits the field entirely instead of reporting
+	// an empty grouping value.
+	assert.NotContains(t, w.Body.String(), `"app":""`)
+
+	// The app filter is exact and case-insensitive, composing with the
+	// other filters.
+	req = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/databases?app=CoMmErCe", nil)
+	w = httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.Len(t, resp.Databases, 2)
+	assert.Equal(t, "billing", resp.Databases[0].Database)
+	assert.Equal(t, "orders", resp.Databases[1].Database)
+
+	req = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/databases?app=commerce&name=ord", nil)
+	w = httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.Len(t, resp.Databases, 1)
+	assert.Equal(t, "orders", resp.Databases[0].Database)
+
+	req = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/databases?app=nosuch", nil)
+	w = httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), `app \"nosuch\" has no configured databases`)
+}
+
+// The app and type filters compose: each is validated against the whole
+// configured universe, so a valid app narrowed by a valid type it has no
+// databases of returns an empty list, not an error — the same contract the
+// type and name filters already share.
+func TestDatabaseListCombinesAppAndTypeFilters(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	svc := New(&mockStorage{}, &ServerConfig{
+		Databases: map[string]DatabaseConfig{
+			"orders": {
+				Type: storage.DatabaseTypeMySQL,
+				App:  "commerce",
+				Environments: map[string]EnvironmentConfig{
+					"production": {Target: "orders-prod", Deployment: "us"},
+				},
+			},
+			"ledger": {
+				Type: storage.DatabaseTypeVitess,
+				App:  "books",
+				Environments: map[string]EnvironmentConfig{
+					"production": {Target: "ledger-prod", Deployment: "us"},
+				},
+			},
+		},
+		TernDeployments: TernConfig{"us": {"production": "us.example:9090"}},
+	}, nil, logger)
+	mux := http.NewServeMux()
+	svc.ConfigureRoutes(mux)
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/databases?app=commerce&type=mysql", nil)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var resp apitypes.DatabaseListResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.Len(t, resp.Databases, 1)
+	assert.Equal(t, "orders", resp.Databases[0].Database)
+
+	req = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/databases?app=commerce&type=vitess", nil)
+	w = httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Empty(t, resp.Databases, "a valid app with no databases of the valid type filters to empty, not to an error")
+}
+
 func TestDatabaseListRejectsInvalidDeploymentTopology(t *testing.T) {
 	_, err := databaseListResponse(&ServerConfig{
 		Databases: map[string]DatabaseConfig{
@@ -3463,7 +4717,7 @@ func TestDatabaseListRejectsInvalidDeploymentTopology(t *testing.T) {
 				},
 			},
 		},
-	}, "", "")
+	}, "", "", "")
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `database "orders" environment "production" deployments map is empty`)
@@ -3529,6 +4783,69 @@ func TestProgressByApplyIDDisplaysStoredStateNotLiveProto(t *testing.T) {
 		"displayed state must come from the stored apply state, not the live engine proto")
 }
 
+func TestProgressByApplyIDOverlaysTaskTimestampsByCanonicalStatement(t *testing.T) {
+	// A deployment's progress projection spells each statement as its own
+	// engine emitted it, qualified with its own physical schema, while the
+	// stored task rows carry the reviewed text. The per-table timestamps live
+	// only on the task rows, so each projected statement must find its task by
+	// canonical form: two statements on one table each get their own
+	// timestamps, and a projected statement that is a different change on
+	// that table gets none rather than a sibling's.
+	started := time.Date(2026, 9, 21, 5, 0, 0, 0, time.UTC)
+	completed := started.Add(2 * time.Minute)
+	indexStarted := started.Add(3 * time.Minute)
+	const (
+		reviewedCreate = `CREATE TABLE "app-region-a".recall (id bigint NOT NULL, consumer_uuid text, CONSTRAINT recall_pkey PRIMARY KEY (id))`
+		reviewedIndex  = `CREATE INDEX idx_recall_consumer_uuid ON "app-region-a".recall USING btree (consumer_uuid)`
+		renderedCreate = `CREATE TABLE "app-region-b".recall (id bigint NOT NULL, consumer_uuid text, CONSTRAINT recall_pkey PRIMARY KEY (id))`
+		renderedIndex  = `CREATE INDEX idx_recall_consumer_uuid ON "app-region-b".recall USING btree (consumer_uuid)`
+		renderedOther  = `CREATE INDEX idx_recall_agency ON "app-region-b".recall USING btree (agency_id)`
+	)
+	mock := &mockTernClient{
+		isRemote: true,
+		progressResp: &ternv1.ProgressResponse{
+			ApplyId: "remote-apply-canon",
+			State:   ternv1.State_STATE_RUNNING,
+			Tables: []*ternv1.TableProgress{
+				{Namespace: "app", TableName: "recall", Ddl: renderedCreate, Status: state.Task.Completed, PercentComplete: 100},
+				{Namespace: "app", TableName: "recall", Ddl: renderedIndex, Status: state.Task.Running, PercentComplete: 40},
+				{Namespace: "app", TableName: "recall", Ddl: renderedOther, Status: state.Task.Pending},
+			},
+		},
+	}
+	apply := activeTestApply("apply-canon-overlay")
+	apply.ExternalID = "remote-apply-canon"
+	apply.DatabaseType = storage.DatabaseTypePostgres
+	tasks := []*storage.Task{
+		{ID: 1, TaskIdentifier: "task-create", ApplyID: apply.ID, Namespace: "app", TableName: "recall", DDL: reviewedCreate, State: state.Task.Completed, StartedAt: &started, CompletedAt: &completed},
+		{ID: 2, TaskIdentifier: "task-index", ApplyID: apply.ID, Namespace: "app", TableName: "recall", DDL: reviewedIndex, State: state.Task.Running, StartedAt: &indexStarted},
+	}
+	svc := newControlTestServiceWithTasks(mock, apply, tasks)
+	mux := http.NewServeMux()
+	svc.ConfigureRoutes(mux)
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/progress/apply/apply-canon-overlay", nil)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var resp apitypes.ProgressResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.Len(t, resp.Tables, 3)
+
+	assert.Equal(t, renderedCreate, resp.Tables[0].DDL, "the projection keeps the deployment's own spelling")
+	assert.Equal(t, started.Format(time.RFC3339), resp.Tables[0].StartedAt)
+	assert.Equal(t, completed.Format(time.RFC3339), resp.Tables[0].CompletedAt)
+
+	assert.Equal(t, renderedIndex, resp.Tables[1].DDL)
+	assert.Equal(t, indexStarted.Format(time.RFC3339), resp.Tables[1].StartedAt)
+	assert.Empty(t, resp.Tables[1].CompletedAt)
+
+	assert.Equal(t, renderedOther, resp.Tables[2].DDL)
+	assert.Empty(t, resp.Tables[2].StartedAt, "a different change on the table must not borrow a sibling's timestamps")
+	assert.Empty(t, resp.Tables[2].CompletedAt)
+}
+
 func TestProgressByApplyIDOnlySendsApplyIDAndEnvironment(t *testing.T) {
 	// Remote progress lookups use the apply ID as the stable routing key. The
 	// data plane should not need database routing hints to interpret that ID.
@@ -3553,6 +4870,138 @@ func TestProgressByApplyIDOnlySendsApplyIDAndEnvironment(t *testing.T) {
 	require.NotNil(t, mock.progressReq)
 	assert.Equal(t, "remote-active-remote", mock.progressReq.ApplyId)
 	assert.Equal(t, "staging", mock.progressReq.Environment)
+}
+
+// An active apply whose tern client cannot be resolved answers differently by
+// cause. A deployment missing from the server config is a 404 that names the
+// config gap. A deployment that is configured but whose client cannot be built,
+// such as a secret that fails to resolve, is a 503 with a fixed message that
+// never echoes the underlying error, so the CLI reports an outage instead of
+// "no schema change found".
+func TestProgressByApplyIDWhenTernClientIsUnavailable(t *testing.T) {
+	const credentialFragment = "credential-fragment-not-for-clients"
+
+	tests := []struct {
+		name         string
+		deployment   string
+		config       *ServerConfig
+		wantStatus   int
+		wantCode     string
+		wantContains string
+	}{
+		{
+			name:       "client construction fails",
+			deployment: "ledger",
+			config: &ServerConfig{
+				Databases: map[string]DatabaseConfig{
+					"ledger": {
+						Type: storage.DatabaseTypeVitess,
+						Environments: map[string]EnvironmentConfig{
+							"staging": {
+								DSN:            "root@tcp(localhost:3306)/ledger",
+								Organization:   "acme",
+								TokenSecretRef: credentialFragment,
+							},
+						},
+					},
+				},
+			},
+			wantStatus:   http.StatusServiceUnavailable,
+			wantCode:     apitypes.ErrCodeEngineUnavailable,
+			wantContains: "a SchemaBot operator can find the cause in the server log",
+		},
+		{
+			name:         "named deployment is not in the server config",
+			deployment:   "ledger",
+			config:       &ServerConfig{},
+			wantStatus:   http.StatusNotFound,
+			wantCode:     apitypes.ErrCodeDeploymentNotFound,
+			wantContains: `no tern client configured for database "testdb"`,
+		},
+		{
+			name:         "default deployment is not in the server config",
+			deployment:   DefaultDeployment,
+			config:       &ServerConfig{},
+			wantStatus:   http.StatusNotFound,
+			wantCode:     apitypes.ErrCodeDeploymentNotFound,
+			wantContains: `no tern client configured for database "testdb"`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			apply := activeTestApply("apply-no-client")
+			apply.Deployment = tc.deployment
+			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+			svc := New(&mockStorageWithApplyStores{
+				applies: &staticApplyStore{apply: apply},
+				tasks:   &capturingTaskStore{},
+			}, tc.config, nil, logger)
+			mux := http.NewServeMux()
+			svc.ConfigureRoutes(mux)
+
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/progress/apply/apply-no-client", nil)
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, req)
+
+			require.Equal(t, tc.wantStatus, w.Code, w.Body.String())
+			var resp apitypes.ErrorResponse
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+			assert.Equal(t, tc.wantCode, resp.ErrorCode)
+			assert.Contains(t, resp.Error, tc.wantContains)
+			assert.NotContains(t, w.Body.String(), credentialFragment)
+		})
+	}
+}
+
+// An active apply whose engine fails the progress request answers 503 with the
+// same fixed message as a client that cannot be built. The engine's error can
+// name a target and its connection details, for example when a target's client
+// is built on the request, so the response never echoes it.
+func TestProgressByApplyIDAnswers503WhenEngineProgressFails(t *testing.T) {
+	const connectionFragment = "connection-fragment-not-for-clients"
+	mock := &mockTernClient{isRemote: true, progressErr: errors.New("create local client for target \"ledger\": dial " + connectionFragment)}
+	apply := activeTestApply("apply-engine-down")
+	apply.ExternalID = "remote-engine-down"
+	svc := newControlTestService(mock, apply)
+	mux := http.NewServeMux()
+	svc.ConfigureRoutes(mux)
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/progress/apply/apply-engine-down", nil)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusServiceUnavailable, w.Code, w.Body.String())
+	var resp apitypes.ErrorResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, apitypes.ErrCodeEngineUnavailable, resp.ErrorCode)
+	assert.Equal(t, "SchemaBot could not read this apply's progress from its schema change engine. "+
+		"Retry in a moment. If it keeps failing, a SchemaBot operator can find the cause in the server log.", resp.Error)
+	assert.NotContains(t, w.Body.String(), connectionFragment)
+}
+
+func TestExecuteApplySchemaCapAllowsOnlyPinnedRollback(t *testing.T) {
+	plan := executeApplyTestPlan()
+	plan.Repository, plan.PullRequest = "org/repo", 42
+	applies := &capturingApplyStore{}
+	svc, _ := newQueueApplyTestService(plan, &mockTernClient{}, applies)
+	svc.config.Repos = map[string]RepoConfig{plan.Repository: {PRSchemaCap: &PRSchemaCapConfig{Limit: 5}}}
+	held := errors.New("closed pull request exceeds the schema cap")
+	svc.OnPRSchemaAdmission = func(context.Context, string, int, string) error { return held }
+
+	req := ApplyRequest{PlanID: plan.PlanIdentifier, Environment: plan.Environment, ExpectedLockOwner: "org/repo#42"}
+	for _, pin := range []string{"", plan.PlanIdentifier, storage.RollbackPendingPlanPrefix + "other-plan"} {
+		req.ExpectedPendingPlanID = pin
+		_, _, err := svc.ExecuteApply(t.Context(), req)
+		require.ErrorIs(t, err, held)
+		require.Nil(t, applies.apply)
+	}
+	req.ExpectedPendingPlanID = storage.RollbackPendingPlanPrefix + plan.PlanIdentifier
+	resp, _, err := svc.ExecuteApply(t.Context(), req)
+	require.NoError(t, err)
+	require.True(t, resp.Accepted)
+	require.Equal(t, req.ExpectedPendingPlanID, applies.apply.ExpectedPendingPlanID)
+	require.Equal(t, req.ExpectedLockOwner, applies.apply.ExpectedLockOwner)
 }
 
 func TestExecuteApplyQueuesLocalApplyForOperator(t *testing.T) {
@@ -3717,6 +5166,74 @@ func TestExecuteApplyRejectsBlockedStoredPlan(t *testing.T) {
 	assert.Zero(t, applyID)
 	assert.Contains(t, err.Error(), "blocked change")
 	assert.Contains(t, err.Error(), "cannot be executed safely as written")
+	assert.Nil(t, applies.apply)
+	assert.Empty(t, tasks.tasks)
+}
+
+func TestExecuteApplyListsIndependentBlockedCauses(t *testing.T) {
+	plan := executeApplyTestPlan()
+	change := &plan.Namespaces["testdb"].Tables[0]
+	change.ExecutionMode = engine.ExecutionModeBlocked
+	change.ModeReason = engine.JoinBlockedCauses([]string{
+		"planner requires a rewrite; choose a supported statement",
+		"table exceeds the native-safe size ceiling; use an online path",
+	})
+
+	applies := &capturingApplyStore{}
+	tasks := &capturingTaskStore{}
+	applies.taskStore = tasks
+	svc := New(&mockStorageWithApplyStores{
+		plans:     &staticPlanStore{plan: plan},
+		applies:   applies,
+		tasks:     tasks,
+		locks:     &emptyLockStore{},
+		applyLogs: &noopApplyLogStore{},
+	}, testServerConfig(), map[string]tern.Client{
+		"default/staging": &mockTernClient{},
+	}, slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError})))
+
+	resp, applyID, err := svc.ExecuteApply(t.Context(), ApplyRequest{PlanID: "plan-1", Environment: "staging"})
+
+	require.Error(t, err)
+	assert.Nil(t, resp)
+	assert.Zero(t, applyID)
+	assert.Contains(t, err.Error(), ":\n- planner requires a rewrite; choose a supported statement\n- table exceeds the native-safe size ceiling; use an online path")
+	assert.Nil(t, applies.apply)
+	assert.Empty(t, tasks.tasks)
+}
+
+func TestExecuteApplyRejectsBlockedUnsafeStoredPlanAsBlocked(t *testing.T) {
+	plan := executeApplyTestPlan()
+	change := &plan.Namespaces["testdb"].Tables[0]
+	change.IsUnsafe = true
+	change.UnsafeReason = "DROP COLUMN removes data"
+	change.ExecutionMode = "blocked"
+	change.ModeReason = "statement cannot be executed safely as written"
+
+	applies := &capturingApplyStore{}
+	tasks := &capturingTaskStore{}
+	applies.taskStore = tasks
+	svc := New(&mockStorageWithApplyStores{
+		plans:     &staticPlanStore{plan: plan},
+		applies:   applies,
+		tasks:     tasks,
+		locks:     &emptyLockStore{},
+		applyLogs: &noopApplyLogStore{},
+	}, testServerConfig(), map[string]tern.Client{
+		"default/staging": &mockTernClient{},
+	}, slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError})))
+
+	resp, applyID, err := svc.ExecuteApply(t.Context(), ApplyRequest{
+		PlanID:      "plan-1",
+		Environment: "staging",
+	})
+
+	require.Error(t, err)
+	assert.Nil(t, resp)
+	assert.Zero(t, applyID)
+	assert.Contains(t, err.Error(), "blocked change")
+	assert.Contains(t, err.Error(), "cannot be executed safely as written")
+	assert.NotContains(t, err.Error(), "allow_unsafe")
 	assert.Nil(t, applies.apply)
 	assert.Empty(t, tasks.tasks)
 }
@@ -3937,6 +5454,10 @@ func TestProgressFromLocalStorageIncludesOperationProgressAndTableDeployment(t *
 	require.Len(t, resp.Tables, 2)
 	assert.Equal(t, "deploy-a", resp.Tables[0].Deployment)
 	assert.Equal(t, "deploy-b", resp.Tables[1].Deployment)
+	// One deployment can address several targets, so the deployment alone does
+	// not say which target a table's copy is running against.
+	assert.Equal(t, "target-a", resp.Tables[0].Target)
+	assert.Equal(t, "target-b", resp.Tables[1].Target)
 }
 
 func newActiveProgressServiceWithOperations(client tern.Client, apply *storage.Apply, operations storage.ApplyOperationStore) *Service {
@@ -4138,7 +5659,8 @@ func TestProgressFromLocalStorageSingleDeploymentOmitsOperationFields(t *testing
 // display fields (branch, deploy-request URL, instant/deferred flags). The
 // engine is not polled on the storage path, so these are read from the durable
 // engine resume state persisted on the apply's operation — the "let me look at
-// what happened" case must not lose the deploy-request link.
+// what happened" case must not lose the deploy-request link. Where the
+// persisted progress metadata carries the same key, the resume state wins.
 func TestProgressFromLocalStorageOverlaysDisplayMetadataFromResumeState(t *testing.T) {
 	opID := int64(77)
 	apply := &storage.Apply{
@@ -4156,10 +5678,11 @@ func TestProgressFromLocalStorageOverlaysDisplayMetadataFromResumeState(t *testi
 		}},
 		operations: &staticApplyOperationStore{
 			operations: []*storage.ApplyOperation{
-				{ID: opID, ApplyID: apply.ID, Deployment: "testdb", Target: "testdb", State: state.ApplyOperation.Completed},
-			},
-			resumeStateByOp: map[int64]*storage.EngineResumeState{
-				opID: {ApplyOperationID: opID, Metadata: `{"branch_name":"schemabot-testdb-123","deploy_request_url":"https://app.planetscale.com/org/testdb/deploy-requests/42","is_instant":true,"deferred_deploy":true}`},
+				{
+					ID: opID, ApplyID: apply.ID, Deployment: "testdb", Target: "testdb", State: state.ApplyOperation.Completed,
+					ProgressMetadata:     `{"phase":"completed","branch_name":"progress-branch"}`,
+					EngineResumeMetadata: `{"branch_name":"schemabot-testdb-123","deploy_request_url":"https://app.planetscale.com/org/testdb/deploy-requests/42","is_instant":true,"deferred_deploy":true}`,
+				},
 			},
 		},
 	}, testServerConfig(), nil, slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError})))
@@ -4172,6 +5695,124 @@ func TestProgressFromLocalStorageOverlaysDisplayMetadataFromResumeState(t *testi
 	assert.Equal(t, "https://app.planetscale.com/org/testdb/deploy-requests/42", resp.Metadata["deploy_request_url"])
 	assert.Equal(t, "true", resp.Metadata["is_instant"])
 	assert.Equal(t, "true", resp.Metadata["deferred_deploy"])
+	assert.Equal(t, "completed", resp.Metadata["phase"])
+}
+
+// A completed PostgreSQL apply served from storage surfaces the position the
+// engine last reported (phase, step, statement) from the progress metadata the
+// driver persisted on the operation. The engine is not polled on the storage
+// path and has no resume state to decode, so this is the only source of these
+// fields once the apply has settled.
+func TestProgressFromLocalStorageOverlaysPersistedProgressMetadata(t *testing.T) {
+	opID := int64(78)
+	apply := &storage.Apply{
+		ID:              32,
+		ApplyIdentifier: "apply_pg_completed",
+		Database:        "shop",
+		DatabaseType:    storage.DatabaseTypePostgres,
+		Environment:     "staging",
+		Engine:          storage.EnginePostgres,
+		State:           state.Apply.Completed,
+	}
+	svc := New(&mockStorageWithApplyStores{
+		tasks: &capturingTaskStore{tasks: []*storage.Task{
+			{ApplyID: apply.ID, ApplyOperationID: &opID, TaskIdentifier: "task_orders", TableName: "orders", Namespace: "public", DDLAction: "alter", DDL: "ALTER TABLE public.orders ADD COLUMN note text", State: state.Task.Completed, Database: "shop", DatabaseType: storage.DatabaseTypePostgres, Engine: storage.EnginePostgres, Environment: "staging"},
+		}},
+		operations: &staticApplyOperationStore{
+			operations: []*storage.ApplyOperation{
+				{
+					ID: opID, ApplyID: apply.ID, Deployment: "shop", Target: "shop", State: state.ApplyOperation.Completed,
+					ProgressMetadata: `{"phase":"completed","step":"2","steps_total":"2","statement":"ALTER TABLE public.orders ADD COLUMN note text","elapsed_ms":"1834"}`,
+				},
+			},
+		},
+	}, testServerConfig(), nil, slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError})))
+
+	resp, err := svc.progressFromLocalStorage(t.Context(), apply)
+
+	require.NoError(t, err)
+	resp.Metadata["phase"] = "caller-phase"
+	overlayStoredDisplayMetadata(resp, apply, []*storage.ApplyOperation{{ProgressMetadata: `{"phase":"stored-phase"}`}})
+	assert.Equal(t, map[string]string{
+		"phase": "caller-phase", "step": "2", "steps_total": "2",
+		"statement": "ALTER TABLE public.orders ADD COLUMN note text", "elapsed_ms": "1834",
+	}, resp.Metadata)
+}
+
+// On a multi-operation apply the top-level metadata has one slot per key, so
+// the operations are overlaid in creation order: the first-created operation
+// supplies the generic position fields and later operations fill only the keys
+// it left empty. The same operation wins on every poll, so consecutive reads
+// never flip between deployments.
+func TestProgressFromLocalStorageOverlaysOperationsInCreationOrder(t *testing.T) {
+	firstOpID, secondOpID := int64(80), int64(81)
+	apply := &storage.Apply{
+		ID:              34,
+		ApplyIdentifier: "apply_pg_two_ops",
+		Database:        "shop",
+		DatabaseType:    storage.DatabaseTypePostgres,
+		Environment:     "staging",
+		Engine:          storage.EnginePostgres,
+		State:           state.Apply.Running,
+	}
+	svc := New(&mockStorageWithApplyStores{
+		tasks: &capturingTaskStore{tasks: []*storage.Task{
+			{ApplyID: apply.ID, ApplyOperationID: &firstOpID, TaskIdentifier: "task_orders_a", TableName: "orders", Namespace: "public", DDLAction: "alter", DDL: "ALTER TABLE public.orders ADD COLUMN note text", State: state.Task.Completed, Database: "shop", DatabaseType: storage.DatabaseTypePostgres, Engine: storage.EnginePostgres, Environment: "staging"},
+			{ApplyID: apply.ID, ApplyOperationID: &secondOpID, TaskIdentifier: "task_orders_b", TableName: "orders", Namespace: "public", DDLAction: "alter", DDL: "ALTER TABLE public.orders ADD COLUMN note text", State: state.Task.Running, Database: "shop", DatabaseType: storage.DatabaseTypePostgres, Engine: storage.EnginePostgres, Environment: "staging"},
+		}},
+		operations: &staticApplyOperationStore{
+			operations: []*storage.ApplyOperation{
+				{
+					ID: firstOpID, ApplyID: apply.ID, Deployment: "shop-a", Target: "shop-a", State: state.ApplyOperation.Completed,
+					ProgressMetadata: `{"phase":"completed","step":"2","steps_total":"2"}`,
+				},
+				{
+					ID: secondOpID, ApplyID: apply.ID, Deployment: "shop-b", Target: "shop-b", State: state.ApplyOperation.Running,
+					ProgressMetadata: `{"phase":"preflight","step":"1","steps_total":"2","statement":"ALTER TABLE public.orders ADD COLUMN note text"}`,
+				},
+			},
+		},
+	}, testServerConfig(), nil, slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError})))
+
+	for range 5 {
+		resp, err := svc.progressFromLocalStorage(t.Context(), apply)
+
+		require.NoError(t, err)
+		assert.Equal(t, map[string]string{
+			"phase": "completed", "step": "2", "steps_total": "2",
+			"statement": "ALTER TABLE public.orders ADD COLUMN note text",
+		}, resp.Metadata)
+	}
+}
+
+// Malformed persisted progress metadata degrades to a response without those
+// fields; it never fails the progress request.
+func TestProgressFromLocalStorageToleratesMalformedProgressMetadata(t *testing.T) {
+	opID := int64(79)
+	apply := &storage.Apply{
+		ID:              33,
+		ApplyIdentifier: "apply_pg_bad_metadata",
+		Database:        "shop",
+		DatabaseType:    storage.DatabaseTypePostgres,
+		Environment:     "staging",
+		Engine:          storage.EnginePostgres,
+		State:           state.Apply.Failed,
+	}
+	svc := New(&mockStorageWithApplyStores{
+		tasks: &capturingTaskStore{tasks: []*storage.Task{
+			{ApplyID: apply.ID, ApplyOperationID: &opID, TaskIdentifier: "task_orders", TableName: "orders", Namespace: "public", DDLAction: "alter", DDL: "ALTER TABLE public.orders ADD COLUMN note text", State: state.Task.Failed, Database: "shop", DatabaseType: storage.DatabaseTypePostgres, Engine: storage.EnginePostgres, Environment: "staging"},
+		}},
+		operations: &staticApplyOperationStore{
+			operations: []*storage.ApplyOperation{
+				{ID: opID, ApplyID: apply.ID, Deployment: "shop", Target: "shop", State: state.ApplyOperation.Failed, ProgressMetadata: `{"phase":`},
+			},
+		},
+	}, testServerConfig(), nil, slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError})))
+
+	resp, err := svc.progressFromLocalStorage(t.Context(), apply)
+
+	require.NoError(t, err)
+	assert.Empty(t, resp.Metadata["phase"])
 }
 
 // An apply with no engine resume state (e.g. one that predates resume-state
@@ -4226,6 +5867,33 @@ func TestValidateRollbackSourceApplyAcceptsLatestCompletedApplyWithOriginalFiles
 	assert.Equal(t, int64(10), gotPlan.ID)
 }
 
+// A rollback source request accepts the apply's environment in any letter
+// case, as the rollback plan route does, and still refuses a different
+// environment.
+func TestValidateRollbackSourceApplyFoldsEnvironmentCase(t *testing.T) {
+	now := time.Now().UTC()
+	apply := rollbackGuardrailApply("apply_latest", 1, 10, now)
+	svc := newRollbackGuardrailService(apply, rollbackGuardrailPlan(10, true), []*storage.Task{
+		rollbackGuardrailTask(1, 10, now),
+	})
+
+	gotApply, gotPlan, err := svc.ValidateRollbackSourceApply(t.Context(), RollbackSourceRequest{
+		ApplyIdentifier: "apply_latest",
+		Environment:     "StAgInG",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, apply, gotApply)
+	require.NotNil(t, gotPlan)
+	assert.Equal(t, int64(10), gotPlan.ID)
+
+	_, _, err = svc.ValidateRollbackSourceApply(t.Context(), RollbackSourceRequest{
+		ApplyIdentifier: "apply_latest",
+		Environment:     "Production",
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `belongs to environment "staging", not "production"`)
+}
+
 func TestValidateRollbackSourceApplyRequiresEnvironment(t *testing.T) {
 	now := time.Now().UTC()
 	apply := rollbackGuardrailApply("apply_latest", 1, 10, now)
@@ -4276,6 +5944,32 @@ func TestValidateRollbackSourceApplyRejectsPlanWithoutOriginalFiles(t *testing.T
 	assert.Contains(t, err.Error(), "no stored original schema files")
 }
 
+// A plan that could not save a namespace's schema recorded which tables kept
+// it from saving. The refused rollback names them with why, and names the way
+// to undo the change.
+func TestValidateRollbackSourceApplyNamesTheTablesThatKeptThePlanFromSaving(t *testing.T) {
+	now := time.Now().UTC()
+	apply := rollbackGuardrailApply("apply_blocked", 1, 10, now)
+	plan := rollbackGuardrailPlan(10, false)
+	plan.Namespaces["orders"].RollbackBlockers = []storage.RollbackBlocker{
+		{Table: "documents", Reason: "row security is managed on this table"},
+		{Table: "notes", Reason: "row security is managed on this table"},
+	}
+	svc := newRollbackGuardrailService(apply, plan, []*storage.Task{rollbackGuardrailTask(1, 10, now)})
+
+	_, _, err := svc.ValidateRollbackSourceApply(t.Context(), RollbackSourceRequest{
+		ApplyIdentifier: "apply_blocked",
+		Environment:     "staging",
+		Repository:      "org/repo",
+		PullRequest:     1,
+	})
+
+	require.Error(t, err)
+	assert.Equal(t, "apply apply_blocked can't be rolled back: when it was planned, SchemaBot couldn't save the current schema of these tables in namespace orders: "+
+		"documents (row security is managed on this table), notes (row security is managed on this table). "+
+		"To undo the change, revert the schema files in a new pull request.", err.Error())
+}
+
 func TestValidateRollbackSourceApplyRejectsPlannerSourceMismatchForOlderApply(t *testing.T) {
 	now := time.Now().UTC()
 	older := rollbackGuardrailApply("apply_older", 1, 10, now.Add(-time.Minute))
@@ -4297,6 +5991,69 @@ func TestValidateRollbackSourceApplyRejectsPlannerSourceMismatchForOlderApply(t 
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "current rollback planner would select")
+}
+
+// A rollout whose targets are each planned against their own schema runs every
+// target but the primary from a member plan bound to the primary, so the latest
+// task can point at a member plan of the apply's own review round. That task is
+// still this apply's work and passes the source check. A task on a plan bound
+// to some other review round, or on a plan that is no longer stored, is
+// rejected for good. A plan that fails to load is a storage failure the caller
+// can retry, never a verdict on the task.
+func TestValidateRollbackSourceApplyAcceptsMemberPlanOfTheApplysRound(t *testing.T) {
+	now := time.Now().UTC()
+	for _, tc := range []struct {
+		name          string
+		memberPrimary string
+		memberMissing bool
+		memberLoadErr error
+		wantErr       string
+		wantTerminal  bool
+	}{
+		{name: "member plan of the apply's round", memberPrimary: "plan-primary"},
+		{name: "member plan of another round", memberPrimary: "plan-other", wantErr: "latest schema change task for database orders points to plan 11", wantTerminal: true},
+		{name: "member plan no longer stored", memberMissing: true, wantErr: "latest schema change task for database orders points to plan 11", wantTerminal: true},
+		{name: "member plan fails to load", memberPrimary: "plan-primary", memberLoadErr: errors.New("connection refused"), wantErr: "load plan 11 of rollback source task"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			apply := rollbackGuardrailApply("apply_rollout", 1, 10, now)
+			primary := rollbackGuardrailPlan(10, true)
+			primary.PlanIdentifier = "plan-primary"
+			plans := map[int64]*storage.Plan{10: primary}
+			if !tc.memberMissing {
+				member := rollbackGuardrailPlan(11, true)
+				member.PlanIdentifier = "plan-member"
+				member.PrimaryPlanIdentifier = tc.memberPrimary
+				plans[11] = member
+			}
+			svc := newRollbackGuardrailServiceWithApplies([]*storage.Apply{apply}, plans,
+				[]*storage.Task{rollbackGuardrailTask(1, 11, now)})
+			if tc.memberLoadErr != nil {
+				svc.storage.Plans().(*staticPlanStore).errByID = map[int64]error{11: tc.memberLoadErr}
+			}
+
+			_, gotPlan, err := svc.ValidateRollbackSourceApply(t.Context(), RollbackSourceRequest{
+				ApplyIdentifier: "apply_rollout",
+				Environment:     "staging",
+				Repository:      "org/repo",
+				PullRequest:     1,
+			})
+
+			if tc.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErr)
+				var terminal *terminalControlError
+				assert.Equal(t, tc.wantTerminal, errors.As(err, &terminal), "whether retrying the same request can succeed")
+				if tc.memberLoadErr != nil {
+					assert.ErrorIs(t, err, tc.memberLoadErr, "the storage failure stays in the chain for the caller")
+				}
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, gotPlan)
+			assert.Equal(t, int64(10), gotPlan.ID, "the source plan stays the apply's primary plan")
+		})
+	}
 }
 
 func TestValidateRollbackSourceApplyScopesLatestCompletedTaskByEnvironment(t *testing.T) {
@@ -4528,6 +6285,7 @@ func TestHandleStatusDeploymentFilterProjectsMatchingOperation(t *testing.T) {
 	assert.Equal(t, "remote-operation-202", resp.Applies[0].ExternalOperationID)
 	assert.Equal(t, "deploy-a", resp.Applies[0].Deployment)
 	assert.Equal(t, state.Apply.Completed, resp.Applies[0].State)
+	assert.Equal(t, state.Apply.Running, resp.Applies[0].ApplyState, "the parent's state is reported beside the operation's, since the apply still holds the deployment")
 }
 
 // A deployment applied per shard has exactly one data-plane apply, so the
@@ -4719,22 +6477,24 @@ func TestHandleStatusFailedFilter(t *testing.T) {
 	assert.Equal(t, "duplicate column name 'status'", resp.Applies[0].ErrorMessage)
 }
 
-func TestParseStatusLimit(t *testing.T) {
+func TestParseApplyListLimit(t *testing.T) {
 	for _, tt := range []struct {
-		name      string
-		target    string
-		want      int
-		wantError bool
+		name         string
+		target       string
+		defaultLimit int
+		want         int
+		wantError    bool
 	}{
-		{name: "default", target: "/api/status", want: defaultStatusLimit},
-		{name: "custom", target: "/api/status?limit=50", want: 50},
-		{name: "clamped", target: "/api/status?limit=5000", want: maxStatusLimit},
-		{name: "zero", target: "/api/status?limit=0", wantError: true},
-		{name: "not a number", target: "/api/status?limit=lots", wantError: true},
+		{name: "status default", target: "/api/status", defaultLimit: defaultStatusLimit, want: defaultStatusLimit},
+		{name: "history default", target: "/api/history/orders", defaultLimit: defaultHistoryLimit, want: maxStatusLimit},
+		{name: "custom", target: "/api/status?limit=50", defaultLimit: defaultStatusLimit, want: 50},
+		{name: "clamped", target: "/api/status?limit=5000", defaultLimit: defaultStatusLimit, want: maxStatusLimit},
+		{name: "zero", target: "/api/status?limit=0", defaultLimit: defaultStatusLimit, wantError: true},
+		{name: "not a number", target: "/api/status?limit=lots", defaultLimit: defaultStatusLimit, wantError: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, tt.target, nil)
-			got, err := parseStatusLimit(req)
+			got, err := parseApplyListLimit(req, tt.defaultLimit)
 			if tt.wantError {
 				require.Error(t, err)
 				return
@@ -5011,6 +6771,19 @@ func TestServiceClose(t *testing.T) {
 	assert.NoError(t, svc.Close())
 }
 
+// serveApplyRequest sends body to POST /api/apply through the service's routes
+// and returns the recorded response.
+func serveApplyRequest(t *testing.T, svc *Service, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	mux := http.NewServeMux()
+	svc.ConfigureRoutes(mux)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/apply", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+	return w
+}
+
 func TestApplyHandler(t *testing.T) {
 	t.Run("returns bad request for unsupported apply feature", func(t *testing.T) {
 		plan := executeApplyTestPlan()
@@ -5032,6 +6805,108 @@ func TestApplyHandler(t *testing.T) {
 		assert.Equal(t, apitypes.ErrCodeInvalidRequest, resp.ErrorCode)
 		assert.Equal(t, `apply rejected: database "testdb": deferred cutover is not supported for database_type: postgres`, resp.Error)
 		assert.Nil(t, applies.apply)
+	})
+
+	// A caller naming a plan_id SchemaBot never stored gets a 404 telling them
+	// to check the ID, not a 500 that reads like a server outage.
+	t.Run("returns not found for an unknown plan", func(t *testing.T) {
+		applies := &capturingApplyStore{}
+		svc, tasks := newQueueApplyTestService(nil, &mockTernClient{}, applies)
+
+		w := serveApplyRequest(t, svc, `{"plan_id":"plan-missing","environment":"staging"}`)
+
+		require.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
+		var resp apitypes.ErrorResponse
+		require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+		assert.Equal(t, apitypes.ErrCodeNotFound, resp.ErrorCode)
+		assert.Equal(t, "apply rejected: plan not found: plan-missing; check the plan_id or create a new plan", resp.Error)
+		assert.Nil(t, applies.apply, "an unknown plan must not store an apply")
+		assert.Empty(t, tasks.tasks)
+	})
+
+	// A plan store that reports a missing plan through the ErrPlanNotFound
+	// sentinel instead of a nil plan gets the same 404, not the 500 reserved
+	// for a read that actually failed.
+	t.Run("returns not found when the store reports the missing plan as an error", func(t *testing.T) {
+		logger := slog.New(slog.DiscardHandler)
+		plans := &mockPlanLookupStore{err: storage.ErrPlanNotFound}
+		svc := New(&mockStorageWithPlanLookup{plans: plans}, testServerConfig(), nil, logger)
+
+		w := serveApplyRequest(t, svc, `{"plan_id":"plan-missing","environment":"staging"}`)
+
+		require.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
+		var resp apitypes.ErrorResponse
+		require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+		assert.Equal(t, apitypes.ErrCodeNotFound, resp.ErrorCode)
+		assert.Equal(t, "apply rejected: plan not found: plan-missing; check the plan_id or create a new plan", resp.Error)
+	})
+
+	// A plan reviewed for staging is refused when the caller asks to apply it
+	// to production: the request is wrong, so it is a 400 naming both
+	// environments, and nothing is queued against production.
+	t.Run("returns bad request when the plan was created for another environment", func(t *testing.T) {
+		applies := &capturingApplyStore{}
+		svc, tasks := newQueueApplyTestService(executeApplyTestPlan(), &mockTernClient{}, applies)
+
+		w := serveApplyRequest(t, svc, `{"plan_id":"plan-1","environment":"production"}`)
+
+		require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+		var resp apitypes.ErrorResponse
+		require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+		assert.Equal(t, apitypes.ErrCodeInvalidRequest, resp.ErrorCode)
+		assert.Equal(t, `apply rejected: plan plan-1 was created for environment "staging", not "production"; apply it to "staging" or create a plan for "production"`, resp.Error)
+		assert.Nil(t, applies.apply, "a mismatched environment must not store an apply")
+		assert.Empty(t, tasks.tasks)
+	})
+
+	// A stored plan missing either routing field is a 400 naming that field:
+	// the request cannot supply what the plan lacks, so the caller is told to
+	// create a new plan. Both fields are checked because each has its own
+	// branch, and nothing is queued for either.
+	t.Run("returns bad request when the plan lacks routing metadata", func(t *testing.T) {
+		missingDeployment := executeApplyTestPlan()
+		missingDeployment.Deployment = ""
+		missingTarget := executeApplyTestPlan()
+		missingTarget.Target = ""
+
+		cases := map[string]*storage.Plan{
+			"deployment": missingDeployment,
+			"target":     missingTarget,
+		}
+		for field, plan := range cases {
+			t.Run(field, func(t *testing.T) {
+				applies := &capturingApplyStore{}
+				svc, tasks := newQueueApplyTestService(plan, &mockTernClient{}, applies)
+
+				w := serveApplyRequest(t, svc, `{"plan_id":"plan-1","environment":"staging"}`)
+
+				require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+				var resp apitypes.ErrorResponse
+				require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+				assert.Equal(t, apitypes.ErrCodeInvalidRequest, resp.ErrorCode)
+				assert.Equal(t, fmt.Sprintf(`apply rejected: plan plan-1 is missing server-side routing metadata field %q; create a new plan and retry apply`, field), resp.Error)
+				assert.Nil(t, applies.apply, "a plan without routing metadata must not store an apply")
+				assert.Empty(t, tasks.tasks)
+			})
+		}
+	})
+
+	// When the plan read itself fails, the apply is a server failure: a 500
+	// with the storage error code, and the raw storage error (which can carry
+	// hostnames) stays in the server log rather than the response.
+	t.Run("returns internal error without storage detail when the plan lookup fails", func(t *testing.T) {
+		logger := slog.New(slog.DiscardHandler)
+		storageErr := errors.New("dial tcp 10.0.0.5:3306: connect: connection refused")
+		svc := New(&mockStorageWithPlanLookup{plans: &mockPlanLookupStore{err: storageErr}}, testServerConfig(), nil, logger)
+
+		w := serveApplyRequest(t, svc, `{"plan_id":"plan-1","environment":"staging"}`)
+
+		require.Equal(t, http.StatusInternalServerError, w.Code, w.Body.String())
+		var resp apitypes.ErrorResponse
+		require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+		assert.Equal(t, apitypes.ErrCodeStorageError, resp.ErrorCode)
+		assert.Equal(t, "apply failed: failed to get plan plan-1; see server logs, then retry", resp.Error)
+		assert.NotContains(t, w.Body.String(), "10.0.0.5")
 	})
 
 	t.Run("returns conflict when an active apply already exists", func(t *testing.T) {
@@ -5070,7 +6945,7 @@ func TestApplyHandler(t *testing.T) {
 		var resp apitypes.ErrorResponse
 		require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
 		assert.Equal(t, apitypes.ErrCodeActiveApplyExists, resp.ErrorCode)
-		assert.Contains(t, resp.Error, storage.ErrActiveApplyExists.Error())
+		assert.Equal(t, "apply blocked: another apply is still in progress on this database. Wait for it to finish, then apply again.", resp.Error)
 	})
 
 	t.Run("allows direct stored plans without source metadata", func(t *testing.T) {
@@ -5373,6 +7248,229 @@ func TestControlHandlersRejectClientDatabase(t *testing.T) {
 			assert.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
 			assert.Contains(t, w.Body.String(), "unknown field")
 			assert.Contains(t, w.Body.String(), "database")
+		})
+	}
+}
+
+// A request body holds exactly one JSON value. A body that carries a second
+// object or stray text after it is refused with nothing done: acting on the
+// first value alone would carry out a request other than the one the caller
+// sent. The same body without the trailing data reaches its work, so each probe
+// is shown to see the work it reports as absent.
+func TestRequestHandlersRefuseDataAfterTheJSONValue(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+	routes := []struct {
+		name string
+		path string
+		body string
+		// serve builds the service the request is sent to and returns a probe
+		// that reports whether the request reached the work it asks for.
+		serve func(t *testing.T) (*Service, func() bool)
+	}{
+		{
+			name: "pull",
+			path: "/api/pull",
+			body: `{"database":"orders","environment":"production","type":"mysql"}`,
+			serve: func(t *testing.T) (*Service, func() bool) {
+				t.Helper()
+				client := &mockTernClient{pullSchemaResp: &ternv1.PullSchemaResponse{
+					Database: "orders", Type: storage.DatabaseTypeMySQL, Environment: "production",
+				}}
+				cfg := &ServerConfig{
+					Databases: map[string]DatabaseConfig{
+						"orders": {
+							Type:         storage.DatabaseTypeMySQL,
+							Environments: map[string]EnvironmentConfig{"production": {Target: "orders-production", Deployment: DefaultDeployment}},
+						},
+					},
+					TernDeployments: TernConfig{DefaultDeployment: {"production": "localhost:9090"}},
+				}
+				svc := New(&mockStorageWithApplyStores{plans: &staticPlanStore{}, applies: &staticApplyStore{}}, cfg,
+					map[string]tern.Client{DefaultDeployment + "/production": client}, logger)
+				return svc, func() bool { return client.pullSchemaReq != nil }
+			},
+		},
+		{
+			name: "plan",
+			path: "/api/plan",
+			body: `{"database":"payments","environment":"staging","type":"mysql","schema_files":{"payments":{"files":{"users.sql":"CREATE TABLE users (id bigint primary key)"}}}}`,
+			serve: func(t *testing.T) (*Service, func() bool) {
+				t.Helper()
+				client := &mockTernClient{planResp: &ternv1.PlanResponse{PlanId: "plan-trailing-data"}}
+				plans := &capturingPlanStore{}
+				cfg := &ServerConfig{
+					Databases: map[string]DatabaseConfig{
+						"payments": {
+							Type:         storage.DatabaseTypeMySQL,
+							Environments: map[string]EnvironmentConfig{"staging": {Target: "payments-staging-target", Deployment: DefaultDeployment}},
+						},
+					},
+					TernDeployments: TernConfig{DefaultDeployment: {"staging": "localhost:9090"}},
+				}
+				svc := New(&mockStorageWithPlanLookup{plans: plans}, cfg,
+					map[string]tern.Client{DefaultDeployment + "/staging": client}, logger)
+				return svc, func() bool { return client.planReq != nil || plans.created != nil }
+			},
+		},
+		{
+			name: "apply",
+			path: "/api/apply",
+			body: `{"plan_id":"plan-1","environment":"staging"}`,
+			serve: func(t *testing.T) (*Service, func() bool) {
+				t.Helper()
+				applies := &capturingApplyStore{}
+				svc, _ := newExecuteApplyTestService(&mockTernClient{isRemote: true}, applies)
+				return svc, func() bool {
+					applies.mu.Lock()
+					defer applies.mu.Unlock()
+					return applies.apply != nil
+				}
+			},
+		},
+		{
+			name: "stop",
+			path: "/api/stop",
+			body: `{"apply_id":"apply-123","environment":"staging"}`,
+			serve: func(t *testing.T) (*Service, func() bool) {
+				t.Helper()
+				client := &mockTernClient{stopResp: &ternv1.StopResponse{Accepted: true, StoppedCount: 1}}
+				svc, stores := newControlTestServiceWithStores(client, activeTestApply("apply-123"), nil)
+				return svc, func() bool {
+					stores.controls.mu.Lock()
+					defer stores.controls.mu.Unlock()
+					return len(stores.controls.requests) > 0 || client.stopReq != nil
+				}
+			},
+		},
+		{
+			name: "rollback plan",
+			path: "/api/rollback/plan",
+			body: `{"apply_id":"apply_latest","environment":"staging"}`,
+			serve: func(t *testing.T) (*Service, func() bool) {
+				t.Helper()
+				now := time.Now().UTC()
+				plan := rollbackGuardrailPlan(10, true)
+				plan.Target = "orders"
+				apply := rollbackGuardrailApply("apply_latest", 1, 10, now)
+				apply.Deployment = DefaultDeployment
+				// Tern refuses the rollback plan, so the probe sees the request
+				// reach Tern without the handler going on to store a plan.
+				client := &mockTernClient{planErr: errors.New("tern is unavailable")}
+				svc := New(&mockStorageWithApplyStores{
+					plans:   &staticPlanStore{plansByID: map[int64]*storage.Plan{plan.ID: plan}},
+					applies: &staticApplyStore{applies: []*storage.Apply{apply}},
+					tasks:   &capturingTaskStore{tasks: []*storage.Task{rollbackGuardrailTask(1, 10, now)}},
+				}, testServerConfig(), map[string]tern.Client{DefaultDeployment + "/staging": client}, logger)
+				return svc, func() bool { return client.planReq != nil }
+			},
+		},
+	}
+
+	send := func(t *testing.T, svc *Service, path, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		mux := http.NewServeMux()
+		svc.ConfigureRoutes(mux)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		return w
+	}
+
+	// More white space than the body limit allows, after a valid value.
+	pastTheLimit := strings.Repeat(" ", maxAPIRequestBodyBytes)
+
+	for _, route := range routes {
+		t.Run(route.name+" without trailing data reaches its work", func(t *testing.T) {
+			svc, reached := route.serve(t)
+			w := send(t, svc, route.path, route.body)
+
+			assert.NotEqual(t, http.StatusBadRequest, w.Code, w.Body.String())
+			assert.True(t, reached(), "the request reaches its work: %s", w.Body.String())
+		})
+
+		// A client that posts a file ending in a newline sends white space
+		// after the value, which is not data.
+		t.Run(route.name+" followed by a newline reaches its work", func(t *testing.T) {
+			svc, reached := route.serve(t)
+			w := send(t, svc, route.path, route.body+"\r\n\n")
+
+			assert.NotEqual(t, http.StatusBadRequest, w.Code, w.Body.String())
+			assert.True(t, reached(), "the request reaches its work: %s", w.Body.String())
+		})
+
+		t.Run(route.name+" followed by white space past the body limit answers 413", func(t *testing.T) {
+			svc, reached := route.serve(t)
+			w := send(t, svc, route.path, route.body+pastTheLimit)
+
+			assert.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
+			assert.False(t, reached(), "nothing is done for a body over the limit")
+		})
+
+		trailing := map[string]string{
+			"a second object": route.body + `{"environment":"production"}`,
+			"stray text":      route.body + ` xx`,
+		}
+		for name, body := range trailing {
+			t.Run(route.name+" followed by "+name+" is refused", func(t *testing.T) {
+				svc, reached := route.serve(t)
+				w := send(t, svc, route.path, body)
+
+				assert.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+				var resp apitypes.ErrorResponse
+				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+				assert.Equal(t, "invalid request body: the body must hold one JSON value, but more data follows it", resp.Error)
+				assert.Equal(t, apitypes.ErrCodeInvalidRequest, resp.ErrorCode)
+				assert.False(t, reached(), "nothing is done for a body that was refused")
+			})
+		}
+	}
+}
+
+// Every control operation and both checks routes decode their body strictly,
+// so each is listed here rather than covered through one representative: a
+// route that decodes its own body would otherwise slip past. Trailing data is
+// refused before the route looks anything up, and the same body with a
+// trailing newline gets past the decode to the route's own answer.
+func TestEveryControlAndChecksRouteRefusesDataAfterTheJSONValue(t *testing.T) {
+	routes := map[string]string{
+		"/api/stop":              `{"apply_id":"apply-missing","environment":"staging"}`,
+		"/api/start":             `{"apply_id":"apply-missing","environment":"staging"}`,
+		"/api/cutover":           `{"apply_id":"apply-missing","environment":"staging"}`,
+		"/api/cancel":            `{"apply_id":"apply-missing","environment":"staging"}`,
+		"/api/release":           `{"apply_id":"apply-missing","environment":"staging"}`,
+		"/api/revert":            `{"apply_id":"apply-missing","environment":"staging"}`,
+		"/api/skip-revert":       `{"apply_id":"apply-missing","environment":"staging"}`,
+		"/api/checks/scan":       `{}`,
+		"/api/checks/synthesize": `{}`,
+	}
+	send := func(t *testing.T, path, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		svc, stores := newControlTestServiceWithStores(&mockTernClient{}, nil, nil)
+		mux := http.NewServeMux()
+		svc.ConfigureRoutes(mux)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		stores.controls.mu.Lock()
+		defer stores.controls.mu.Unlock()
+		assert.Empty(t, stores.controls.requests, "no control request is recorded")
+		return w
+	}
+
+	for path, body := range routes {
+		t.Run(path, func(t *testing.T) {
+			refused := send(t, path, body+` {"environment":"production"}`)
+			assert.Equal(t, http.StatusBadRequest, refused.Code, refused.Body.String())
+			assert.Contains(t, refused.Body.String(), "more data follows it")
+
+			unknown := send(t, path, `{"surprise":true}`)
+			assert.Equal(t, http.StatusBadRequest, unknown.Code, unknown.Body.String())
+			assert.Contains(t, unknown.Body.String(), `unknown field \"surprise\"`)
+
+			accepted := send(t, path, body+"\n")
+			assert.NotContains(t, accepted.Body.String(), "invalid request body", "a trailing newline gets past the decode")
 		})
 	}
 }
@@ -5958,6 +8056,69 @@ func TestStartHandler(t *testing.T) {
 		assert.Equal(t, int64(1), resp.StartedCount)
 	})
 
+	// The handler reads a running apply with a pending stop, and the data plane
+	// reports it stopped; before the handler records that, a driver finishes
+	// the apply. Storage refuses to write stopped over the completed row, so
+	// the start is refused for the verdict that won, nothing is queued, and the
+	// stop request stays pending for whoever finished the apply.
+	t.Run("refuses start when the apply finished during the remote stop check", func(t *testing.T) {
+		mock := &mockTernClient{
+			isRemote: true,
+			progressResp: &ternv1.ProgressResponse{
+				State: ternv1.State_STATE_STOPPED,
+				Tables: []*ternv1.TableProgress{{
+					TableName: "users",
+					Status:    state.Task.Stopped,
+				}},
+			},
+		}
+		completedAt := time.Now().Add(-time.Second)
+		stored := activeTestApply("apply-remote-stop-finished")
+		stored.ExternalID = "remote-apply-stop-finished"
+		stored.State = state.Apply.Completed
+		stored.CompletedAt = &completedAt
+		applies := &finishedAfterReadApplyStore{stored: stored, readState: state.Apply.Running}
+		controls := &memoryControlRequestStore{}
+		logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+		svc := New(&mockStorageWithApplyStores{
+			applies:  applies,
+			tasks:    &capturingTaskStore{},
+			controls: controls,
+		}, testServerConfig(), map[string]tern.Client{
+			"default/staging": mock,
+		}, logger)
+		_, alreadyPending, err := controls.RequestPending(t.Context(), &storage.ApplyControlRequest{
+			ApplyID:     stored.ID,
+			Operation:   storage.ControlOperationStop,
+			Status:      storage.ControlRequestPending,
+			RequestedBy: "cli:stopper",
+		})
+		require.NoError(t, err)
+		require.False(t, alreadyPending)
+		mux := http.NewServeMux()
+		svc.ConfigureRoutes(mux)
+
+		body := `{"environment": "staging", "apply_id": "apply-remote-stop-finished", "caller": "cli:starter"}`
+		req := httptest.NewRequestWithContext(t.Context(), "POST", "/api/start", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+
+		assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+		assert.Contains(t, w.Body.String(), state.Apply.Completed, "the refusal names the stored verdict")
+		require.NotNil(t, mock.progressReq)
+		assert.Nil(t, mock.startReq)
+		assert.Equal(t, state.Apply.Completed, stored.State, "the finished apply keeps its verdict")
+		assert.Equal(t, 1, applies.refusedUpdates, "the handler tried to record stopped exactly once")
+		pendingStop, err := controls.GetPending(t.Context(), stored.ID, storage.ControlOperationStop)
+		require.NoError(t, err)
+		require.NotNil(t, pendingStop, "the stop request stays with whoever finished the apply")
+		assert.Equal(t, "cli:stopper", pendingStop.RequestedBy)
+		pendingStart, err := controls.GetPending(t.Context(), stored.ID, storage.ControlOperationStart)
+		require.NoError(t, err)
+		assert.Nil(t, pendingStart, "no start is queued against a finished apply")
+	})
+
 	t.Run("returns already requested for remote duplicate after operator claim", func(t *testing.T) {
 		mock := &mockTernClient{
 			isRemote: true,
@@ -6255,6 +8416,7 @@ func TestCutoverHandler(t *testing.T) {
 		err := json.NewDecoder(retryW.Body).Decode(&resp)
 		require.NoError(t, err)
 		assert.True(t, resp.Accepted)
+		assert.Equal(t, apitypes.ControlStatusAlreadyRequested, resp.Status, "the retry joined the pending request and recorded nothing new")
 	})
 
 	t.Run("returns accepted without queuing when cutover already in progress", func(t *testing.T) {
@@ -6348,6 +8510,45 @@ func TestCutoverHandler(t *testing.T) {
 		err = json.NewDecoder(w.Body).Decode(&resp)
 		require.NoError(t, err)
 		assert.Contains(t, resp.Error, "recovering after restart")
+	})
+
+	// A remote data plane can still report waiting-for-cutover after SchemaBot
+	// recorded the apply as terminal. The stored terminal state wins: the request
+	// is refused up front rather than recorded as accepted and failed later.
+	t.Run("rejects cutover against a terminal apply while remote still reports waiting for cutover", func(t *testing.T) {
+		for _, terminal := range []string{state.Apply.Failed, state.Apply.Cancelled, state.Apply.Completed} {
+			t.Run(terminal, func(t *testing.T) {
+				mock := &mockTernClient{
+					isRemote: true,
+					progressResp: &ternv1.ProgressResponse{
+						State: ternv1.State_STATE_WAITING_FOR_CUTOVER,
+					},
+				}
+				apply := activeTestApply("apply-terminal-cutover")
+				apply.ExternalID = "remote-terminal-cutover"
+				apply.State = terminal
+				svc := newControlTestService(mock, apply)
+				mux := http.NewServeMux()
+				svc.ConfigureRoutes(mux)
+
+				body := `{"environment": "staging", "apply_id": "apply-terminal-cutover", "caller": "cli:cutter"}`
+				req := httptest.NewRequestWithContext(t.Context(), "POST", "/api/cutover", strings.NewReader(body))
+				req.Header.Set("Content-Type", "application/json")
+				w := httptest.NewRecorder()
+				mux.ServeHTTP(w, req)
+
+				assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+				assert.Nil(t, mock.cutoverReq)
+				controlReq, err := svc.storage.ControlRequests().GetPending(t.Context(), apply.ID, storage.ControlOperationCutover)
+				require.NoError(t, err)
+				assert.Nil(t, controlReq, "no cutover request is recorded against a terminal apply")
+
+				var resp apitypes.ErrorResponse
+				err = json.NewDecoder(w.Body).Decode(&resp)
+				require.NoError(t, err)
+				assert.Contains(t, resp.Error, "schema change is not waiting for cutover (current state: "+terminal+")")
+			})
+		}
 	})
 
 	t.Run("queues cutover when remote progress reaches cutting over before stored state", func(t *testing.T) {
@@ -6542,6 +8743,64 @@ func TestRevertHandler(t *testing.T) {
 		assert.Equal(t, "staging", mock.revertReq.Environment)
 	})
 
+	// A multi-operation apply drives each operation against its own deployment,
+	// so an immediate call keyed on one apply id would revert one operation and
+	// leave its siblings. The durable request is queued and the operator fans it
+	// out instead.
+	t.Run("skips the immediate call for a multi-operation apply", func(t *testing.T) {
+		mock := &mockTernClient{revertResp: &ternv1.RevertResponse{Accepted: true}}
+		apply := activeTestApply("apply-rev-multi")
+		apply.State = state.Apply.RevertWindow
+		apply.Engine = storage.EnginePlanetScale
+		apply.DatabaseType = storage.DatabaseTypeVitess
+		svc := newControlTestServiceWithOperations(mock, apply, nil, []*storage.ApplyOperation{
+			{ID: 1, ApplyID: apply.ID, Deployment: "deploy-a", Target: "target-a", State: state.ApplyOperation.RevertWindow},
+			{ID: 2, ApplyID: apply.ID, Deployment: "deploy-b", Target: "target-b", State: state.ApplyOperation.RevertWindow},
+		})
+		mux := http.NewServeMux()
+		svc.ConfigureRoutes(mux)
+
+		body := `{"environment": "staging", "apply_id": "apply-rev-multi"}`
+		req := httptest.NewRequestWithContext(t.Context(), "POST", "/api/revert", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+
+		assert.Equal(t, http.StatusAccepted, w.Code, w.Body.String())
+		assert.Nil(t, mock.revertReq, "the immediate revert must not reach a single deployment")
+		pending, err := svc.storage.ControlRequests().GetPending(t.Context(), apply.ID, storage.ControlOperationRevert)
+		require.NoError(t, err)
+		assert.NotNil(t, pending, "the durable revert request stays queued for the operator")
+	})
+
+	// When the operation count cannot be read the apply may span several
+	// operations, and an accepted immediate call would complete the request
+	// before the siblings receive it. The request stays pending for the driver.
+	t.Run("skips the immediate call when the operation count is unknown", func(t *testing.T) {
+		mock := &mockTernClient{revertResp: &ternv1.RevertResponse{Accepted: true}}
+		apply := activeTestApply("apply-rev-count-unknown")
+		apply.State = state.Apply.RevertWindow
+		apply.Engine = storage.EnginePlanetScale
+		apply.DatabaseType = storage.DatabaseTypeVitess
+		svc := newControlTestServiceWithOperations(mock, apply, nil, nil)
+		svc.storage.(*mockStorageWithApplyStores).operations.(*staticApplyOperationStore).err = errors.New("operation store unavailable")
+		mux := http.NewServeMux()
+		svc.ConfigureRoutes(mux)
+
+		body := `{"environment": "staging", "apply_id": "apply-rev-count-unknown"}`
+		req := httptest.NewRequestWithContext(t.Context(), "POST", "/api/revert", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+
+		assert.Equal(t, http.StatusAccepted, w.Code, w.Body.String())
+		assert.Nil(t, mock.revertReq, "the immediate revert must not reach a single deployment")
+		pending, err := svc.storage.ControlRequests().GetPending(t.Context(), apply.ID, storage.ControlOperationRevert)
+		require.NoError(t, err)
+		require.NotNil(t, pending, "the durable revert request stays queued for the driver")
+		assert.Equal(t, storage.ControlRequestPending, pending.Status)
+	})
+
 	t.Run("requires apply_id", func(t *testing.T) {
 		mock := &mockTernClient{}
 		svc := newControlTestService(mock, activeTestApply("apply-active-revert"))
@@ -6584,6 +8843,57 @@ func TestSkipRevertHandler(t *testing.T) {
 		require.NotNil(t, mock.skipRevertReq)
 		assert.Equal(t, "apply-skip456", mock.skipRevertReq.ApplyId)
 		assert.Equal(t, "staging", mock.skipRevertReq.Environment)
+	})
+
+	t.Run("skips the immediate call for a multi-operation apply", func(t *testing.T) {
+		mock := &mockTernClient{skipRevertResp: &ternv1.SkipRevertResponse{Accepted: true}}
+		apply := activeTestApply("apply-skip-multi")
+		apply.State = state.Apply.RevertWindow
+		apply.Engine = storage.EnginePlanetScale
+		apply.DatabaseType = storage.DatabaseTypeVitess
+		svc := newControlTestServiceWithOperations(mock, apply, nil, []*storage.ApplyOperation{
+			{ID: 1, ApplyID: apply.ID, Deployment: "deploy-a", Target: "target-a", State: state.ApplyOperation.RevertWindow},
+			{ID: 2, ApplyID: apply.ID, Deployment: "deploy-b", Target: "target-b", State: state.ApplyOperation.RevertWindow},
+		})
+		mux := http.NewServeMux()
+		svc.ConfigureRoutes(mux)
+
+		body := `{"environment": "staging", "apply_id": "apply-skip-multi"}`
+		req := httptest.NewRequestWithContext(t.Context(), "POST", "/api/skip-revert", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+
+		assert.Equal(t, http.StatusAccepted, w.Code, w.Body.String())
+		assert.Nil(t, mock.skipRevertReq, "the immediate skip-revert must not reach a single deployment")
+		pending, err := svc.storage.ControlRequests().GetPending(t.Context(), apply.ID, storage.ControlOperationSkipRevert)
+		require.NoError(t, err)
+		assert.NotNil(t, pending, "the durable skip-revert request stays queued for the operator")
+	})
+
+	t.Run("skips the immediate call when the operation count is unknown", func(t *testing.T) {
+		mock := &mockTernClient{skipRevertResp: &ternv1.SkipRevertResponse{Accepted: true}}
+		apply := activeTestApply("apply-skip-count-unknown")
+		apply.State = state.Apply.RevertWindow
+		apply.Engine = storage.EnginePlanetScale
+		apply.DatabaseType = storage.DatabaseTypeVitess
+		svc := newControlTestServiceWithOperations(mock, apply, nil, nil)
+		svc.storage.(*mockStorageWithApplyStores).operations.(*staticApplyOperationStore).err = errors.New("operation store unavailable")
+		mux := http.NewServeMux()
+		svc.ConfigureRoutes(mux)
+
+		body := `{"environment": "staging", "apply_id": "apply-skip-count-unknown"}`
+		req := httptest.NewRequestWithContext(t.Context(), "POST", "/api/skip-revert", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+
+		assert.Equal(t, http.StatusAccepted, w.Code, w.Body.String())
+		assert.Nil(t, mock.skipRevertReq, "the immediate skip-revert must not reach a single deployment")
+		pending, err := svc.storage.ControlRequests().GetPending(t.Context(), apply.ID, storage.ControlOperationSkipRevert)
+		require.NoError(t, err)
+		require.NotNil(t, pending, "the durable skip-revert request stays queued for the driver")
+		assert.Equal(t, storage.ControlRequestPending, pending.Status)
 	})
 
 	t.Run("requires apply_id", func(t *testing.T) {
@@ -6986,4 +9296,74 @@ func TestSetRevertSkippedMetadata(t *testing.T) {
 	now := time.Now()
 	setRevertSkippedMetadata(resp, &storage.Apply{RevertSkippedAt: &now})
 	assert.Equal(t, "true", resp.Metadata["revert_skipped"], "flag set once revert_skipped_at is present")
+}
+
+// A gRPC apply is polled from two sources over its life: control-plane storage
+// while it is queued and once it is terminal, and the data plane's own progress
+// while it runs. The data plane mints its own task identifiers and knows
+// nothing of the control plane's operation rows, so a watcher keying its
+// per-table state on task_id would otherwise see the same statement under two
+// identities. Every source must report the stored task's identity and rollout
+// member.
+func TestProgressByApplyIDReportsOneTaskIdentityAcrossProgressSources(t *testing.T) {
+	const (
+		reviewed = "ALTER TABLE orders ADD COLUMN status INT"
+		rendered = "alter table `orders` add column `status` int"
+	)
+	opID := int64(41)
+	mock := &mockTernClient{
+		isRemote: true,
+		progressResp: &ternv1.ProgressResponse{
+			ApplyId: "remote-apply-identity",
+			State:   ternv1.State_STATE_RUNNING,
+			Tables: []*ternv1.TableProgress{
+				{Namespace: "testdb", TableName: "orders", Ddl: rendered, Status: state.Task.Running, TaskId: "task-data-plane", PercentComplete: 40},
+			},
+		},
+	}
+	apply := activeTestApply("apply-task-identity")
+	apply.ExternalID = ""
+	tasks := []*storage.Task{
+		{ID: 1, TaskIdentifier: "task-control-plane", ApplyID: apply.ID, ApplyOperationID: &opID, Namespace: "testdb", TableName: "orders", DDL: reviewed, State: state.Task.Pending},
+	}
+	operations := []*storage.ApplyOperation{
+		{ID: opID, ApplyID: apply.ID, Deployment: "commerce-a", Target: "shop-001", State: state.ApplyOperation.Running},
+	}
+	svc := newControlTestServiceWithOperations(mock, apply, tasks, operations)
+	mux := http.NewServeMux()
+	svc.ConfigureRoutes(mux)
+
+	poll := func(t *testing.T) *apitypes.TableProgressResponse {
+		t.Helper()
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/progress/apply/apply-task-identity", nil)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		var resp apitypes.ProgressResponse
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		require.Len(t, resp.Tables, 1)
+		return resp.Tables[0]
+	}
+	assertIdentity := func(t *testing.T, tbl *apitypes.TableProgressResponse) {
+		t.Helper()
+		assert.Equal(t, "task-control-plane", tbl.TaskID)
+		assert.Equal(t, "commerce-a", tbl.Deployment)
+		assert.Equal(t, "shop-001", tbl.Target)
+	}
+
+	queued := poll(t)
+	require.Nil(t, mock.progressReq, "a queued remote apply is served from storage")
+	assertIdentity(t, queued)
+
+	apply.ExternalID = "remote-apply-identity"
+	tasks[0].State = state.Task.Running
+	active := poll(t)
+	require.NotNil(t, mock.progressReq, "an active remote apply is proxied to the data plane")
+	assert.Equal(t, rendered, active.DDL, "the projection keeps the deployment's own spelling")
+	assert.Equal(t, int32(40), active.PercentComplete, "live figures come from the data plane")
+	assertIdentity(t, active)
+
+	apply.State = state.Apply.Completed
+	tasks[0].State = state.Task.Completed
+	assertIdentity(t, poll(t))
 }

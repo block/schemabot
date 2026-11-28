@@ -25,6 +25,16 @@ import (
 // no applies keep their not-found and empty results.
 func TestDatabaseReadHandlersCanonicalizePathAndQuery(t *testing.T) {
 	applies := []*storage.Apply{
+		// The newest apply for testdb is in another environment, so a read
+		// scoped to staging only finds apply-history when the handler passes
+		// the environment on.
+		{
+			ID:              9,
+			ApplyIdentifier: "apply-production",
+			Database:        "testdb",
+			DatabaseType:    storage.DatabaseTypeMySQL,
+			Environment:     "production",
+		},
 		{
 			ID:              7,
 			ApplyIdentifier: "apply-history",
@@ -70,14 +80,13 @@ func TestDatabaseReadHandlersCanonicalizePathAndQuery(t *testing.T) {
 			},
 		},
 		{
-			name:     "history for a database without applies",
+			name:     "history for a database that is neither configured nor recorded",
 			target:   "/api/history/UnKnOwN?environment=StAgInG",
-			wantCode: http.StatusOK,
+			wantCode: http.StatusNotFound,
 			assertBody: func(t *testing.T, body []byte) {
-				var resp apitypes.DatabaseHistoryResponse
+				var resp apitypes.ErrorResponse
 				require.NoError(t, json.Unmarshal(body, &resp))
-				assert.Equal(t, "unknown", resp.Database)
-				assert.Empty(t, resp.Applies)
+				assert.Equal(t, `database "unknown" is not configured on this server and has no recorded applies. Run schemabot databases to list the configured ones`, resp.Error)
 			},
 		},
 		{
@@ -117,11 +126,13 @@ func TestDatabaseReadHandlersCanonicalizePathAndQuery(t *testing.T) {
 			},
 		},
 		{
-			name:     "logs for a database without applies",
+			name:     "logs for a database that is neither configured nor recorded",
 			target:   "/api/logs/UnKnOwN?environment=StAgInG",
-			wantCode: http.StatusOK,
+			wantCode: http.StatusNotFound,
 			assertBody: func(t *testing.T, body []byte) {
-				assert.JSONEq(t, `{"logs":[]}`, string(body))
+				var resp apitypes.ErrorResponse
+				require.NoError(t, json.Unmarshal(body, &resp))
+				assert.Equal(t, `database "unknown" is not configured on this server and has no recorded applies. Run schemabot databases to list the configured ones`, resp.Error)
 			},
 		},
 		{

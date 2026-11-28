@@ -47,10 +47,9 @@ const (
 	retryableRecoveryFreshnessDays = 1
 )
 
-const applyTargetLockReleaseTimeout = 5 * time.Second
-
 // applyStore implements storage.ApplyStore using MySQL.
 type applyStore struct {
+	events     *changeEventRecorder
 	db         *rebindDB
 	dialect    Dialect
 	identity   identityInserter
@@ -132,6 +131,45 @@ func claimableApplyStates() []string {
 	}
 }
 
+// retryRestartableApplyStates lists the active states whose work a retry
+// restarts from running. It is the set MarkStaleApplyRetryable moves out of,
+// and it is deliberately narrower than claimableApplyStates(): "states a
+// driver can be reclaimed in" and "states a retry can honestly re-enter" are
+// different questions.
+//
+// The retryable claim writes running over whatever the apply was, and that is
+// the right answer only while the apply is still copying, or staging the
+// change before any rows move (the deploy setup phases, which DeriveApplyState
+// ranks with running for the same reason). An apply waiting for a deploy, at
+// or past its cutover, or in its revert window has work behind it that running
+// does not describe: rewinding it would announce a copy the engine is not
+// doing, and an exhausted budget would then settle failed a change that has
+// already cut over. Those applies stay with the stale-active claim, which
+// rotates the lease and leaves the state alone.
+//
+// Recovering is one of them. It is entered only from waiting_for_cutover, when
+// a resume finds the engine's cutover checkpoint and reattaches to it, so the
+// copy is already behind it; the resume path reads the state to know it must
+// look for that checkpoint rather than re-plan. The cost of leaving it out is
+// that a driver that keeps dying during the reattach is never charged to the
+// retry budget; the stale-active claim keeps rotating the lease instead, as it
+// does for waiting_for_cutover itself.
+func retryRestartableApplyStates() []string {
+	return []string{
+		state.Apply.Running,
+		state.Apply.RunningDegraded,
+		state.Apply.CatchingUp,
+		state.Apply.Checksumming,
+		state.Apply.PostChecksum,
+		state.Apply.Resuming,
+		state.Apply.PreparingBranch,
+		state.Apply.ApplyingBranchChanges,
+		state.Apply.ValidatingBranch,
+		state.Apply.CreatingDeployRequest,
+		state.Apply.ValidatingDeployRequest,
+	}
+}
+
 func terminalApplyStates() []string {
 	return []string{
 		state.Apply.Completed,
@@ -168,6 +206,19 @@ func canonicalizeApplyIdentity(apply *storage.Apply) {
 	apply.Environment = storage.CanonicalKey(apply.Environment)
 }
 
+// canonicalizeApplyState stores the state in its canonical form. The state
+// guards compare the stored column against the canonical constants, and
+// PostgreSQL compares strings case-sensitively, so a non-canonical value such
+// as COMPLETED would read as unsettled there and take a settled write
+// unguarded. An empty state is left as it is rather than normalized to the
+// no-active-change sentinel, which is not an apply state.
+func canonicalizeApplyState(apply *storage.Apply) {
+	if apply.State == "" {
+		return
+	}
+	apply.State = state.NormalizeState(apply.State)
+}
+
 func placeholders(count int) string {
 	return strings.TrimSuffix(strings.Repeat("?,", count), ",")
 }
@@ -183,6 +234,90 @@ func stringArgs(values []string) []any {
 func nonTerminalApplyStatePredicate(column string) (string, []any) {
 	terminalStates := terminalApplyStates()
 	return fmt.Sprintf("%s NOT IN (%s)", column, placeholders(len(terminalStates))), stringArgs(terminalStates)
+}
+
+func unsettledApplyStatePredicate(column string) (string, []any) {
+	settled := settledApplyStates()
+	return fmt.Sprintf("%s NOT IN (%s)", column, placeholders(len(settled))), stringArgs(settled)
+}
+
+// wouldReopenFinishedApply reports whether writing newState over a row in
+// currentState would hand a finished apply back to a path that can drive it.
+// An active state reopens any terminal row. Stopped reopens a settled row,
+// because a stopped apply can be claimed to resume. Every other terminal write
+// leaves a finished apply finished, so cancelling a stopped apply is allowed.
+func wouldReopenFinishedApply(currentState, newState string) bool {
+	if isActiveApplyState(newState) {
+		return state.IsTerminalApplyState(currentState)
+	}
+	if state.IsState(newState, state.Apply.Stopped) {
+		return state.IsState(currentState, settledApplyStates()...)
+	}
+	return false
+}
+
+// wouldRewriteSettledOutcome reports whether writing newState over a row in
+// currentState would replace one settled outcome with a different one, such
+// as a late cancel recording a completed apply as cancelled. The settled row is
+// what happened on the database; rewriting the same outcome, for example to
+// refresh a failure message, changes nothing about it.
+func wouldRewriteSettledOutcome(currentState, newState string) bool {
+	if !state.IsState(newState, settledApplyStates()...) {
+		return false
+	}
+	return state.IsState(currentState, settledApplyStates()...) && !state.IsState(currentState, newState)
+}
+
+// finishedApplyGuardPredicate is the SQL form of wouldReopenFinishedApply and
+// wouldRewriteSettledOutcome: the WHERE predicate that lets a general update
+// land only on a row it neither reopens nor gives a different outcome. ok is
+// false when newState can do neither to any row, so the write is unguarded.
+func finishedApplyGuardPredicate(column, newState string) (predicate string, args []any, ok bool) {
+	if isActiveApplyState(newState) {
+		predicate, args = nonTerminalApplyStatePredicate(column)
+		return predicate, args, true
+	}
+	if state.IsState(newState, state.Apply.Stopped) {
+		predicate, args = unsettledApplyStatePredicate(column)
+		return predicate, args, true
+	}
+	if state.IsState(newState, settledApplyStates()...) {
+		unsettled, unsettledArgs := unsettledApplyStatePredicate(column)
+		predicate = fmt.Sprintf("(%s OR %s = ?)", unsettled, column)
+		return predicate, append(unsettledArgs, state.NormalizeState(newState)), true
+	}
+	return "", nil, false
+}
+
+// ensureFinishedApplyGuardHeld resolves a zero-rows result from an update that
+// carried the finished-apply guard. Zero rows is ambiguous: the write may have
+// changed nothing, the row may not exist, or the guard may have refused a
+// finished row. The row's current state tells these apart, so each surfaces as
+// its own cause.
+func ensureFinishedApplyGuardHeld(ctx context.Context, db queryRower, apply *storage.Apply) error {
+	// The two dialects reach the finished row by different routes. On MySQL,
+	// InnoDB's locking read returns the latest committed row whatever the
+	// transaction's snapshot, so a finishing write another writer committed
+	// mid-update is exactly what the guard refused. On PostgreSQL under
+	// REPEATABLE READ, a row another writer changed after this transaction's
+	// snapshot raises a serialization failure instead, from the guarded UPDATE
+	// or from this read. Update retries the whole attempt through
+	// withLockRetry, and the retry's fresh snapshot sees the finished row.
+	var currentState string
+	err := db.QueryRowContext(ctx, `SELECT state FROM applies WHERE id = ? FOR UPDATE`, apply.ID).Scan(&currentState)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("apply %s does not exist for update to state %s: %w", apply.ApplyIdentifier, apply.State, storage.ErrApplyNotFound)
+	}
+	if err != nil {
+		return fmt.Errorf("re-read apply %s after guarded update to state %s: %w", apply.ApplyIdentifier, apply.State, err)
+	}
+	if wouldReopenFinishedApply(currentState, apply.State) {
+		return fmt.Errorf("apply %s is %s; update to %s would reopen it: %w", apply.ApplyIdentifier, currentState, apply.State, storage.ErrApplyReopenRefused)
+	}
+	if wouldRewriteSettledOutcome(currentState, apply.State) {
+		return fmt.Errorf("apply %s already settled as %s; update to %s would rewrite its outcome: %w", apply.ApplyIdentifier, currentState, apply.State, storage.ErrApplyOutcomeSettled)
+	}
+	return nil
 }
 
 func beginApplyWriteTx(ctx context.Context, beginner txBeginner, operation string) (*applyWriteTx, error) {
@@ -279,54 +414,11 @@ func acquireApplyTargetLockConn(ctx context.Context, db *rebindDB, locker namedl
 }
 
 func releaseApplyTargetLockConn(ctx context.Context, locker namedlock.Locker, conn *rebindConn, lockName, operation string) {
-	if conn == nil {
-		return
-	}
-
-	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), applyTargetLockReleaseTimeout)
-	defer cancel()
-
-	released, err := locker.Release(releaseCtx, conn.lockerConn(), lockName)
-	switch {
-	case err != nil:
-		slog.WarnContext(releaseCtx, "failed to release apply target lock; discarding connection",
-			"operation", operation,
-			"lock", lockName,
-			"error", err)
-		discardApplyTargetLockConn(releaseCtx, conn, lockName, operation)
-	case !released:
-		slog.WarnContext(releaseCtx, "apply target lock was not held by this session; discarding connection",
-			"operation", operation,
-			"lock", lockName)
-		discardApplyTargetLockConn(releaseCtx, conn, lockName, operation)
-	}
-
-	closeApplyTargetLockConn(releaseCtx, conn, lockName, operation)
-}
-
-// discardApplyTargetLockConn marks the pinned connection as bad so the pool
-// destroys it instead of reusing a session whose advisory-lock state is
-// uncertain.
-func discardApplyTargetLockConn(ctx context.Context, conn *rebindConn, lockName, operation string) {
-	if err := conn.discardBadConn(); err != nil {
-		slog.WarnContext(ctx, "failed to discard apply target lock connection",
-			"operation", operation,
-			"lock", lockName,
-			"error", err)
-	}
+	releaseLockConn(ctx, locker, conn, lockName, "apply target lock", "operation", operation, "lock", lockName)
 }
 
 func closeApplyTargetLockConn(ctx context.Context, conn *rebindConn, lockName, operation string) {
-	err := conn.Close()
-	if err == nil || errors.Is(err, sql.ErrConnDone) {
-		// ErrConnDone means the session was already retired by a preceding
-		// discard; there is nothing left to release.
-		return
-	}
-	slog.WarnContext(ctx, "failed to close apply target lock connection",
-		"operation", operation,
-		"lock", lockName,
-		"error", err)
+	closeLockConn(ctx, conn, "apply target lock", "operation", operation, "lock", lockName)
 }
 
 // dedupeDeployments returns the input deployments as a sorted, de-duplicated
@@ -388,20 +480,136 @@ func operationDeploymentsForApply(ctx context.Context, tx *rebindTx, applyID int
 // is matched against both the parent applies.deployment (the primary) and the
 // apply_operations.deployment rows, so single-operation applies (where the two
 // are equal) behave exactly as before.
+//
+// A terminal parent keeps its whole target set reserved while any of its
+// operations is still in progress (checkNoInProgressRolloutForTargets).
 func checkNoActiveApplyForTargets(ctx context.Context, tx *rebindTx, dialect Dialect, database, dbType, environment string, deployments []string, excludeApplyID int64) error {
 	deployments = dedupeDeployments(deployments)
 	if len(deployments) == 0 {
 		return fmt.Errorf("active apply target requires at least one deployment for %s/%s/%s", database, dbType, environment)
 	}
+	holders, err := activeApplyHoldersForTargets(ctx, tx, dialect, database, dbType, environment, deployments, excludeApplyID)
+	if err != nil {
+		return err
+	}
+	if len(holders) > 0 {
+		return activeApplyExistsError(database, dbType, environment, deployments, holders[0])
+	}
+	return checkNoInProgressRolloutForTargets(ctx, tx, dialect, database, dbType, environment, deployments, excludeApplyID)
+}
 
+// checkNoActiveApplyForNewGeneration is checkNoActiveApplyForTargets for the
+// creation of an apply that carries a generation manifest: the first dispatch
+// of a deployment-keyed generation. It admits the new generation past one kind
+// of holder only, an earlier generation held open waiting for operations that
+// never attached (settledManifestHold), and returns the holders it admitted
+// past so the create can record the handoff on them (markAdmittedPast). The
+// dispatcher starts a new generation on a deployment only once it is done with
+// every earlier one there, so those operations can no longer arrive, and the
+// earlier generation has no work left to protect: everything that attached to
+// it has settled. Every other holder blocks exactly as it does for any apply.
+func checkNoActiveApplyForNewGeneration(ctx context.Context, tx *rebindTx, dialect Dialect, database, dbType, environment string, deployments []string) ([]activeApplyHolder, error) {
+	deployments = dedupeDeployments(deployments)
+	if len(deployments) == 0 {
+		return nil, fmt.Errorf("active apply target requires at least one deployment for %s/%s/%s", database, dbType, environment)
+	}
+	holders, err := activeApplyHoldersForTargets(ctx, tx, dialect, database, dbType, environment, deployments, 0)
+	if err != nil {
+		return nil, err
+	}
+	for _, holder := range holders {
+		held, err := settledManifestHold(ctx, tx, holder)
+		if err != nil {
+			return nil, err
+		}
+		if !held {
+			return nil, activeApplyExistsError(database, dbType, environment, deployments, holder)
+		}
+		slog.WarnContext(ctx, "admitting a new generation past an earlier one held open for operations that never attached; the new generation takes over its work and its driver settles it on its next pass",
+			"database", database, "database_type", dbType, "environment", environment, "deployments", deployments,
+			"held_apply_id", holder.identifier)
+	}
+	if err := checkNoInProgressRolloutForTargets(ctx, tx, dialect, database, dbType, environment, deployments, 0); err != nil {
+		return nil, err
+	}
+	return holders, nil
+}
+
+// checkNoActiveApplyForCreate runs the admission check for a new apply's
+// targets and returns the holders it was admitted past. An apply that declares
+// a generation manifest is the first dispatch of a new generation, which only
+// an earlier generation's manifest hold cannot block; every other apply is held
+// to the plain check and is never admitted past anything.
+func checkNoActiveApplyForCreate(ctx context.Context, tx *rebindTx, dialect Dialect, apply *storage.Apply, deployments []string) ([]activeApplyHolder, error) {
+	if len(apply.ExpectedOperationKeys) > 0 {
+		return checkNoActiveApplyForNewGeneration(ctx, tx, dialect, apply.Database, apply.DatabaseType, apply.Environment, deployments)
+	}
+	return nil, checkNoActiveApplyForTargets(ctx, tx, dialect, apply.Database, apply.DatabaseType, apply.Environment, deployments, 0)
+}
+
+// markAdmittedPast records successor as the apply that took over the work of
+// a held generation it was admitted past. It runs in the create's transaction,
+// under the apply target lock, so the newer apply and the handoff become
+// visible together: an attach to the held apply, which takes the same lock,
+// either lands before both or sees the marker and is refused. The marker is
+// the same write-once superseded_by that a dispatch records on a stopped apply
+// whose copy it takes over (MarkSuperseded): the held apply can never be
+// started again, it stops reserving its targets, and its driver settles it
+// over what attached.
+func markAdmittedPast(ctx context.Context, tx *rebindTx, holder activeApplyHolder, successor string) error {
+	result, err := tx.ExecContext(ctx,
+		`UPDATE applies SET superseded_by = ?, updated_at = updated_at WHERE id = ? AND superseded_by = ''`,
+		successor, holder.id)
+	if err != nil {
+		return fmt.Errorf("record apply %s taking over held apply %s: %w", successor, holder.identifier, err)
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("read rows affected recording apply %s taking over held apply %s: %w", successor, holder.identifier, err)
+	}
+	if rows != 1 {
+		return fmt.Errorf("record apply %s taking over held apply %s: the held apply already names a successor: %w", successor, holder.identifier, storage.ErrApplyAlreadySuperseded)
+	}
+	return nil
+}
+
+func activeApplyExistsError(database, dbType, environment string, deployments []string, holder activeApplyHolder) error {
+	return &storage.ActiveApplyError{
+		HolderApplyID: holder.identifier,
+		HolderState:   holder.state,
+		Database:      database,
+		Environment:   environment,
+		Detail:        fmt.Sprintf("active apply %s (state %s) exists for %s/%s/%s deployments %v", holder.identifier, holder.state, database, dbType, environment, deployments),
+	}
+}
+
+// activeApplyHolder is a non-terminal apply reserving one of the deployments
+// an admission check asked about.
+type activeApplyHolder struct {
+	id         int64
+	identifier string
+	state      string
+}
+
+// activeApplyHoldersForTargets returns every non-terminal apply that reserves
+// one of the deployments, through its primary deployment or any of its
+// operations.
+//
+// An apply whose work another apply took over (superseded_by) reserves
+// nothing. Only a held generation that a newer one was admitted past is still
+// non-terminal when it carries the marker: it has no work in flight, no
+// operation can attach to it, and it can never be started again, so its
+// driver's remaining pass only settles it.
+func activeApplyHoldersForTargets(ctx context.Context, tx *rebindTx, dialect Dialect, database, dbType, environment string, deployments []string, excludeApplyID int64) ([]activeApplyHolder, error) {
 	statePredicate, stateArgs := nonTerminalApplyStatePredicate("a.state")
 	deploymentPlaceholders := placeholders(len(deployments))
 	query := fmt.Sprintf(`
-		SELECT 1 FROM applies a%s
+		SELECT a.id, a.apply_identifier, a.state FROM applies a%s
 		WHERE a.database_name = ?
 		AND a.database_type = ?
 		AND a.environment = ?
 		AND %s
+		AND a.superseded_by = ''
 		AND (
 			a.deployment IN (%s)
 			OR EXISTS (
@@ -419,17 +627,188 @@ func checkNoActiveApplyForTargets(ctx context.Context, tx *rebindTx, dialect Dia
 		query += " AND a.id != ?"
 		args = append(args, excludeApplyID)
 	}
+	query += " ORDER BY a.id"
+
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("check active applies for %s/%s/%s deployments %v: %w", database, dbType, environment, deployments, err)
+	}
+	defer utils.CloseAndLog(rows)
+	var holders []activeApplyHolder
+	for rows.Next() {
+		var holder activeApplyHolder
+		if err := rows.Scan(&holder.id, &holder.identifier, &holder.state); err != nil {
+			return nil, fmt.Errorf("scan active apply for %s/%s/%s deployments %v: %w", database, dbType, environment, deployments, err)
+		}
+		holders = append(holders, holder)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate active applies for %s/%s/%s deployments %v: %w", database, dbType, environment, deployments, err)
+	}
+	return holders, nil
+}
+
+// settledManifestHold reports whether an active apply is an earlier generation
+// held open only by its generation manifest: the operator's projection keeps it
+// running because declared operations never attached, while everything that
+// did attach has settled. It must be running, declare a manifest, have at
+// least one attached operation and at least one declared operation missing,
+// and carry no unsettled operation and no unfinished task, so it provably has
+// no engine work in flight. The verdict over what attached must also be one
+// the projection holds for the manifest (state.IsManifestGatedVerdict): a
+// generation whose attached operations failed or were cancelled settles on
+// its own and was never held. Anything else is a live apply.
+func settledManifestHold(ctx context.Context, tx *rebindTx, holder activeApplyHolder) (bool, error) {
+	if !state.IsState(holder.state, state.Apply.Running) {
+		return false, nil
+	}
+	var manifestJSON []byte
+	if err := tx.QueryRowContext(ctx, `SELECT expected_operation_keys FROM applies WHERE id = ?`, holder.id).Scan(&manifestJSON); err != nil {
+		return false, fmt.Errorf("load generation manifest of active apply %s: %w", holder.identifier, err)
+	}
+	if len(manifestJSON) == 0 {
+		return false, nil
+	}
+	held := &storage.Apply{ApplyIdentifier: holder.identifier}
+	if err := json.Unmarshal(manifestJSON, &held.ExpectedOperationKeys); err != nil {
+		return false, fmt.Errorf("unmarshal expected_operation_keys for apply %s: %w", holder.identifier, err)
+	}
+
+	rows, err := tx.QueryContext(ctx, `SELECT operation_key, state FROM apply_operations WHERE apply_id = ?`, holder.id)
+	if err != nil {
+		return false, fmt.Errorf("list operations of active apply %s: %w", holder.identifier, err)
+	}
+	defer utils.CloseAndLog(rows)
+	var ops []*storage.ApplyOperation
+	for rows.Next() {
+		op := &storage.ApplyOperation{}
+		if err := rows.Scan(&op.OperationKey, &op.State); err != nil {
+			return false, fmt.Errorf("scan operation of active apply %s: %w", holder.identifier, err)
+		}
+		ops = append(ops, op)
+	}
+	if err := rows.Err(); err != nil {
+		return false, fmt.Errorf("iterate operations of active apply %s: %w", holder.identifier, err)
+	}
+	if len(ops) == 0 || len(held.MissingExpectedOperationKeys(ops)) == 0 {
+		return false, nil
+	}
+	opStates := make([]string, len(ops))
+	for i, op := range ops {
+		if !slices.Contains(settledApplyStates(), state.NormalizeState(op.State)) {
+			return false, nil
+		}
+		opStates[i] = op.State
+	}
+	if !state.IsManifestGatedVerdict(state.DeriveApplyState(opStates)) {
+		return false, nil
+	}
+
+	var unfinished int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM tasks WHERE apply_id = ? AND state NOT IN (`+terminalTaskStatesSQL+`)`, holder.id).Scan(&unfinished); err != nil {
+		return false, fmt.Errorf("count unfinished tasks of active apply %s: %w", holder.identifier, err)
+	}
+	return unfinished == 0, nil
+}
+
+// operationInProgressPredicate matches an operation row, under the given
+// alias, that is still in progress: one a driver has started and that has not
+// reached a terminal state.
+//
+// Two non-terminal states are not in progress, because no driver works them
+// while their parent's verdict stands:
+//   - pending: the claim refuses to start an operation whose parent is
+//     terminal, and the stranded reaper later settles the row.
+//   - failed_retryable: the retry claim resumes an operation only while its
+//     parent is retryable or active. An operation-lease redispatch moves the
+//     row to running, so it is in progress by state like any running row. A
+//     parent-lease redispatch leaves the state alone for the whole drive and
+//     clears its lease when the drive ends, so for that one a fresh lease is
+//     what tells a retry in progress from an idle row.
+//
+// A running operation is in progress by state alone, not by lease. When its
+// driver dies, the stale-active claim re-leases it whatever the parent's state
+// and the drive settles it from the terminal parent, which is what ends it.
+// Gating on a fresh lease instead would end the reservation while a live
+// driver's heartbeat lags.
+//
+// An operation parked at a cutover barrier has no such release. The
+// stale-active claim leaves it to the cutover claim, and the cutover claim
+// will not start it behind a failed earlier sibling under halt. It keeps the
+// rollout's targets reserved anyway: the engine may still hold the run that
+// parked it, so releasing the targets on the row's state alone would admit a
+// second drive beside that run.
+func operationInProgressPredicate(dialect Dialect, alias string) (string, []any) {
+	notInProgress := terminalApplyStates()
+	notInProgress = append(notInProgress, state.ApplyOperation.Pending, state.ApplyOperation.FailedRetryable)
+	freshLeaseAfter := dialect.RelativeTime(TimestampPrecisionDefault, BeforeCurrentTime,
+		LiteralIntervalAmount(uint64(storage.ApplyLeaseStaleAfter.Microseconds())), IntervalMicrosecond)
+	clause := fmt.Sprintf(`(
+			%[1]s.state NOT IN (%[2]s)
+			OR (%[1]s.state = ? AND %[1]s.lease_owner <> '' AND %[1]s.updated_at >= %[3]s)
+		)`, alias, placeholders(len(notInProgress)), freshLeaseAfter)
+	args := stringArgs(notInProgress)
+	args = append(args, state.ApplyOperation.FailedRetryable)
+	return clause, args
+}
+
+// checkNoInProgressRolloutForTargets keeps a terminal parent's whole target set
+// reserved while any of its operations is in progress. A rollout's parent can
+// record a terminal verdict while an operation is still in progress: a
+// sibling's failure can terminalize the parent before the projection
+// re-derives it. Until that operation reaches a terminal state the rollout is
+// still live. Its drive can reopen the parent (ST-1), and the reopened rollout
+// can then start its pending operations, so its targets stay reserved exactly
+// as an active parent's would. The parent check above covers active parents.
+func checkNoInProgressRolloutForTargets(ctx context.Context, tx *rebindTx, dialect Dialect, database, dbType, environment string, deployments []string, excludeApplyID int64) error {
+	parentStates := terminalApplyStates()
+	inProgress, inProgressArgs := operationInProgressPredicate(dialect, "busy")
+	deploymentPlaceholders := placeholders(len(deployments))
+	query := fmt.Sprintf(`
+		SELECT a.apply_identifier, a.state, busy.deployment, busy.state
+		FROM applies a%s
+		JOIN apply_operations busy ON busy.apply_id = a.id
+		WHERE a.database_name = ?
+		AND a.database_type = ?
+		AND a.environment = ?
+		AND a.state IN (%s)
+		AND %s
+		AND (
+			a.deployment IN (%s)
+			OR EXISTS (
+				SELECT 1 FROM apply_operations o
+				WHERE o.apply_id = a.id
+				AND o.deployment IN (%s)
+			)
+		)
+	`, dialect.IndexHint("idx_database_env_deployment"), placeholders(len(parentStates)), inProgress, deploymentPlaceholders, deploymentPlaceholders)
+	args := []any{database, dbType, environment}
+	args = append(args, stringArgs(parentStates)...)
+	args = append(args, inProgressArgs...)
+	args = append(args, stringArgs(deployments)...)
+	args = append(args, stringArgs(deployments)...)
+	if excludeApplyID > 0 {
+		query += " AND a.id != ?"
+		args = append(args, excludeApplyID)
+	}
 	query += " LIMIT 1"
 
-	var exists int
-	err := tx.QueryRowContext(ctx, query, args...).Scan(&exists)
+	var holderIdentifier, holderState, busyDeployment, busyState string
+	err := tx.QueryRowContext(ctx, query, args...).Scan(&holderIdentifier, &holderState, &busyDeployment, &busyState)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("check active applies for %s/%s/%s deployments %v: %w", database, dbType, environment, deployments, err)
+		return fmt.Errorf("check in-progress rollouts for %s/%s/%s deployments %v: %w", database, dbType, environment, deployments, err)
 	}
-	return fmt.Errorf("active apply exists for %s/%s/%s deployments %v: %w", database, dbType, environment, deployments, storage.ErrActiveApplyExists)
+	return &storage.ActiveApplyError{
+		HolderApplyID: holderIdentifier,
+		HolderState:   holderState,
+		Database:      database,
+		Environment:   environment,
+		Detail: fmt.Sprintf("apply %s (state %s) still has a %s operation on deployment %s and holds its targets among %v for %s/%s/%s",
+			holderIdentifier, holderState, busyState, busyDeployment, deployments, database, dbType, environment),
+	}
 }
 
 func applyLeaseFromContext(ctx context.Context, applyID int64) (storage.ApplyLease, bool, error) {
@@ -522,7 +901,11 @@ func applyTargetForUpdate(ctx context.Context, db queryRower, apply *storage.App
 
 // Create stores a new apply and returns its ID.
 func (s *applyStore) Create(ctx context.Context, apply *storage.Apply) (int64, error) {
+	if len(apply.TakesOverApplyIDs) > 0 {
+		return 0, fmt.Errorf("create apply %s: taking over stopped applies is recorded only by the create paths that write rows in one transaction", apply.ApplyIdentifier)
+	}
 	canonicalizeApplyIdentity(apply)
+	canonicalizeApplyState(apply)
 
 	// Ensure options has valid JSON (empty object if nil)
 	options := apply.Options
@@ -548,6 +931,12 @@ func (s *applyStore) Create(ctx context.Context, apply *storage.Apply) (int64, e
 	if err := verifyExpectedLockIntent(ctx, writeTx.tx, apply); err != nil {
 		return 0, err
 	}
+	if err := pinRecordedLock(ctx, writeTx.tx, apply); err != nil {
+		return 0, err
+	}
+	if err := checkFreezeEpochGuard(ctx, writeTx.tx); err != nil {
+		return 0, fmt.Errorf("create apply %s: %w", apply.ApplyIdentifier, err)
+	}
 
 	if lockTarget {
 		if err := checkNoActiveApplyForTargets(ctx, writeTx.tx, s.dialect, apply.Database, apply.DatabaseType, apply.Environment, []string{apply.Deployment}, 0); err != nil {
@@ -568,7 +957,7 @@ func (s *applyStore) Create(ctx context.Context, apply *storage.Apply) (int64, e
 	`,
 		apply.ApplyIdentifier, apply.LockID, apply.PlanID, apply.Database, apply.DatabaseType,
 		apply.Repository, apply.PullRequest, apply.Environment, apply.Deployment, apply.Caller, apply.InstallationID, apply.ExternalID, nullString(apply.IdempotencyKey), expectedOperationKeys, apply.Engine,
-		apply.State, apply.ErrorMessage, string(options), apply.Attempt,
+		apply.State, storedMessage(ctx, "applies.error_message", apply.ErrorMessage, apply.LogAttrs), string(options), apply.Attempt,
 	)
 	if err != nil {
 		if s.classifier.IsDuplicateKey(err) {
@@ -639,7 +1028,10 @@ func (s *applyStore) CreateWithGroupedOperations(ctx context.Context, apply *sto
 // under an existing apply. The parent applies row is locked and re-read inside
 // the transaction so the attach cannot race a concurrent terminalization; the
 // apply's target reservation and idempotency key are untouched — the attach
-// adds work to the reservation the apply already holds.
+// adds work to the reservation the apply already holds. Each stopped apply
+// named in apply.TakesOverApplyIDs is stamped as taken over by this apply in the
+// same transaction (markTakenOver), after the target lock is held, so the
+// attached operation and the handoff become visible together or not at all.
 func (s *applyStore) AttachOperationWithTasks(ctx context.Context, apply *storage.Apply, operation *storage.ApplyOperation, tasks []*storage.Task) error {
 	if apply == nil {
 		return fmt.Errorf("attach operation: apply is nil")
@@ -660,15 +1052,26 @@ func (s *applyStore) AttachOperationWithTasks(ctx context.Context, apply *storag
 		}
 	}
 
+	// The target lock is taken before the transaction begins, as every write
+	// that checks the target reservation takes it, so the transaction's
+	// snapshot is taken under the lock and sees the handoff of any create
+	// admitted past this apply before it (markAdmittedPast).
 	const opName = "attach operation to apply"
-	writeTx, err := beginApplyWriteTx(ctx, s.db, opName)
+	database, dbType, environment, _, err := applyTargetForUpdate(ctx, s.db, apply)
+	if err != nil {
+		return err
+	}
+	if !hasApplyTarget(database, dbType, environment) {
+		return attachTargetMissingError(ctx, s.db, apply, operation)
+	}
+	writeTx, err := beginApplyTargetWriteTx(ctx, s.db, s.locker, opName, database, dbType, environment)
 	if err != nil {
 		return err
 	}
 	defer writeTx.close(ctx, opName)
 
-	var currentState string
-	err = writeTx.tx.QueryRowContext(ctx, `SELECT state FROM applies WHERE id = ? FOR UPDATE`, apply.ID).Scan(&currentState)
+	var currentState, supersededBy string
+	err = writeTx.tx.QueryRowContext(ctx, `SELECT state, superseded_by FROM applies WHERE id = ? FOR UPDATE`, apply.ID).Scan(&currentState, &supersededBy)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("attach operation %s to apply %s: %w", operation.OperationKey, apply.ApplyIdentifier, storage.ErrApplyNotFound)
 	}
@@ -676,7 +1079,22 @@ func (s *applyStore) AttachOperationWithTasks(ctx context.Context, apply *storag
 		return fmt.Errorf("lock apply %s to attach operation %s: %w", apply.ApplyIdentifier, operation.OperationKey, err)
 	}
 	if !isActiveApplyState(currentState) {
-		return fmt.Errorf("attach operation %s to apply %s in state %s: %w", operation.OperationKey, apply.ApplyIdentifier, currentState, storage.ErrApplyNotActive)
+		return &storage.ApplyNotActiveError{
+			ApplyID: apply.ApplyIdentifier,
+			State:   currentState,
+			Detail:  fmt.Sprintf("attach operation %s to apply %s in state %s", operation.OperationKey, apply.ApplyIdentifier, currentState),
+		}
+	}
+	// A newer generation admitted past this one took over its work
+	// (markAdmittedPast). A late operation of this generation must not join
+	// it, whatever state the newer apply has reached since: it would run work
+	// the newer apply now owns.
+	if supersededBy != "" {
+		return fmt.Errorf("attach operation %s to apply %s: apply %s took over its work: %w", operation.OperationKey, apply.ApplyIdentifier, supersededBy, storage.ErrApplyTakenOver)
+	}
+
+	if err := requireAttachKeyingMatches(ctx, writeTx.tx, apply, operation); err != nil {
+		return err
 	}
 
 	operation.ApplyID = apply.ID
@@ -692,6 +1110,14 @@ func (s *applyStore) AttachOperationWithTasks(ctx context.Context, apply *storag
 		}
 		task.ID = taskID
 	}
+	for _, holderID := range apply.TakesOverApplyIDs {
+		if holderID == apply.ID {
+			return fmt.Errorf("attach operation %s to apply %s: an apply cannot take over its own work", operation.OperationKey, apply.ApplyIdentifier)
+		}
+		if err := markTakenOver(ctx, writeTx.tx, holderID, apply.ApplyIdentifier); err != nil {
+			return err
+		}
+	}
 
 	if err := writeTx.commit(); err != nil {
 		return fmt.Errorf("commit %s: %w", opName, err)
@@ -699,8 +1125,81 @@ func (s *applyStore) AttachOperationWithTasks(ctx context.Context, apply *storag
 	return nil
 }
 
+// attachTargetMissingError explains why an attach found no target to lock:
+// the apply row is gone, or it exists without the target metadata the
+// exclusivity check needs.
+func attachTargetMissingError(ctx context.Context, db queryRower, apply *storage.Apply, operation *storage.ApplyOperation) error {
+	var exists int
+	err := db.QueryRowContext(ctx, `SELECT 1 FROM applies WHERE id = ?`, apply.ID).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("attach operation %s to apply %s: %w", operation.OperationKey, apply.ApplyIdentifier, storage.ErrApplyNotFound)
+	}
+	if err != nil {
+		return fmt.Errorf("check apply %s exists to attach operation %s: %w", apply.ApplyIdentifier, operation.OperationKey, err)
+	}
+	return fmt.Errorf("attach operation %s to apply %s: apply is missing target metadata for the exclusivity check", operation.OperationKey, apply.ApplyIdentifier)
+}
+
+// requireAttachKeyingMatches refuses an attach whose operation is keyed by
+// its target when the deployment's existing operations of the apply are not,
+// or the reverse. It runs under the apply's row lock, which serializes every
+// attach to the apply, so two attaches of different shapes cannot both pass.
+//
+// It compares work operations only. A group_finalizer's key cannot say on its
+// own whether it leads with a target ("orders/group_finalizer" is both target
+// orders' deployment-scoped finalizer and namespace orders' finalizer), so a
+// target-keyed finalizer attaches beside its target's work, and the apply's
+// recorded key shape (storage.ApplyOptions.OperationKeysLeadWithTarget), which
+// the dispatch checks before attaching, is what holds finalizers to one shape.
+func requireAttachKeyingMatches(ctx context.Context, tx *rebindTx, apply *storage.Apply, operation *storage.ApplyOperation) error {
+	if operation.OperationKind == storage.ApplyOperationKindGroupFinalizer {
+		return nil
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT id, operation_key, operation_kind, target FROM apply_operations WHERE apply_id = ? AND deployment = ?`, apply.ID, operation.Deployment)
+	if err != nil {
+		return fmt.Errorf("list deployment %s operations of apply %s to attach operation %s: %w", operation.Deployment, apply.ApplyIdentifier, operation.OperationKey, err)
+	}
+	defer utils.CloseAndLog(rows)
+
+	attachKeyedByTarget := operation.KeyedByTarget()
+	for rows.Next() {
+		existing := &storage.ApplyOperation{Deployment: operation.Deployment}
+		if err := rows.Scan(&existing.ID, &existing.OperationKey, &existing.OperationKind, &existing.Target); err != nil {
+			return fmt.Errorf("scan deployment %s operation of apply %s to attach operation %s: %w", operation.Deployment, apply.ApplyIdentifier, operation.OperationKey, err)
+		}
+		if existing.OperationKind == storage.ApplyOperationKindGroupFinalizer {
+			continue
+		}
+		if existing.KeyedByTarget() != attachKeyedByTarget {
+			return fmt.Errorf("attach operation %q (target %q) to apply %s: deployment %s already holds apply_operation %d keyed %q for target %q: %w",
+				operation.OperationKey, operation.Target, apply.ApplyIdentifier, operation.Deployment, existing.ID, existing.OperationKey, existing.Target, storage.ErrApplyOperationKeyingMismatch)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate deployment %s operations of apply %s to attach operation %s: %w", operation.Deployment, apply.ApplyIdentifier, operation.OperationKey, err)
+	}
+	return nil
+}
+
+// createWithRows creates an apply and its child rows in one transaction. The
+// whole create retries on a transient conflict: admission past a held
+// generation writes the held apply's row (markAdmittedPast), which its driver's
+// heartbeat can update concurrently, and on PostgreSQL that surfaces as a
+// serialization failure that a fresh snapshot resolves.
 func (s *applyStore) createWithRows(ctx context.Context, apply *storage.Apply, opName string, newDeployments []string, writeRows applyCreateWriter) (int64, error) {
+	var id int64
+	err := withLockRetry(ctx, s.classifier, fmt.Sprintf("%s %s", opName, apply.ApplyIdentifier), func() error {
+		var err error
+		id, err = s.createWithRowsOnce(ctx, apply, opName, newDeployments, writeRows)
+		return err
+	})
+	return id, err
+}
+
+// createWithRowsOnce runs one attempt of createWithRows in its own transaction.
+func (s *applyStore) createWithRowsOnce(ctx context.Context, apply *storage.Apply, opName string, newDeployments []string, writeRows applyCreateWriter) (int64, error) {
 	canonicalizeApplyIdentity(apply)
+	canonicalizeApplyState(apply)
 
 	// Ensure options has valid JSON (empty object if nil)
 	options := apply.Options
@@ -726,9 +1225,17 @@ func (s *applyStore) createWithRows(ctx context.Context, apply *storage.Apply, o
 	if err := verifyExpectedLockIntent(ctx, writeTx.tx, apply); err != nil {
 		return 0, err
 	}
+	if err := pinRecordedLock(ctx, writeTx.tx, apply); err != nil {
+		return 0, err
+	}
+	if err := checkFreezeEpochGuard(ctx, writeTx.tx); err != nil {
+		return 0, fmt.Errorf("%s %s: %w", opName, apply.ApplyIdentifier, err)
+	}
 
+	var admittedPast []activeApplyHolder
 	if lockTarget {
-		if err := checkNoActiveApplyForTargets(ctx, writeTx.tx, s.dialect, apply.Database, apply.DatabaseType, apply.Environment, newDeployments, 0); err != nil {
+		admittedPast, err = checkNoActiveApplyForCreate(ctx, writeTx.tx, s.dialect, apply, newDeployments)
+		if err != nil {
 			return 0, err
 		}
 	}
@@ -746,7 +1253,7 @@ func (s *applyStore) createWithRows(ctx context.Context, apply *storage.Apply, o
 	`,
 		apply.ApplyIdentifier, apply.LockID, apply.PlanID, apply.Database, apply.DatabaseType,
 		apply.Repository, apply.PullRequest, apply.Environment, apply.Deployment, apply.Caller, apply.InstallationID, apply.ExternalID, nullString(apply.IdempotencyKey), expectedOperationKeys, apply.Engine,
-		apply.State, apply.ErrorMessage, string(options), apply.Attempt,
+		apply.State, storedMessage(ctx, "applies.error_message", apply.ErrorMessage, apply.LogAttrs), string(options), apply.Attempt,
 	)
 	if err != nil {
 		if s.classifier.IsDuplicateKey(err) {
@@ -758,12 +1265,56 @@ func (s *applyStore) createWithRows(ctx context.Context, apply *storage.Apply, o
 	if err := writeRows(ctx, writeTx.tx, apply, id); err != nil {
 		return 0, err
 	}
+	for _, holder := range admittedPast {
+		if err := markAdmittedPast(ctx, writeTx.tx, holder, apply.ApplyIdentifier); err != nil {
+			return 0, err
+		}
+	}
+	for _, holderID := range apply.TakesOverApplyIDs {
+		if err := markTakenOver(ctx, writeTx.tx, holderID, apply.ApplyIdentifier); err != nil {
+			return 0, err
+		}
+	}
 
 	if err := writeTx.commit(); err != nil {
 		return 0, fmt.Errorf("commit %s: %w", opName, err)
 	}
 
 	return id, nil
+}
+
+// markTakenOver records successor as the apply that took over a stopped apply's
+// unfinished work, in the transaction that creates the successor or attaches the
+// operation that takes the work over. It is the same write-once superseded_by
+// marker MarkSuperseded writes, so a failure here rolls the create or attach back
+// and leaves no takeover without its handoff.
+//
+// The first successor to record a handoff owns the marker. A holder already
+// stamped by an earlier successor is left alone and is not an error: the stopped
+// apply is refused either way, and reassigning the marker would resolve an
+// ambiguous takeover by overwriting.
+func markTakenOver(ctx context.Context, tx *rebindTx, holderID int64, successor string) error {
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE applies SET superseded_by = ?, updated_at = updated_at WHERE id = ? AND superseded_by = ''`,
+		successor, holderID); err != nil {
+		return fmt.Errorf("record apply %s taking over stopped apply %d: %w", successor, holderID, err)
+	}
+	// The read-back locks the row so it reads the latest committed marker, as the
+	// UPDATE did. A plain read inside the create's snapshot can predate a marker
+	// another writer committed since, and would report an earlier successor's
+	// stamp as unset.
+	var stored string
+	err := tx.QueryRowContext(ctx, `SELECT superseded_by FROM applies WHERE id = ? FOR UPDATE`, holderID).Scan(&stored)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("record apply %s taking over stopped apply %d: %w", successor, holderID, storage.ErrApplyNotFound)
+	}
+	if err != nil {
+		return fmt.Errorf("read superseded_by of stopped apply %d taken over by apply %s: %w", holderID, successor, err)
+	}
+	if stored == "" {
+		return fmt.Errorf("record apply %s taking over stopped apply %d: the marker is still unset after the write", successor, holderID)
+	}
+	return nil
 }
 
 // verifyExpectedLockIntent locks and validates the webhook apply intent in the
@@ -799,6 +1350,50 @@ func verifyExpectedLockIntent(ctx context.Context, tx *rebindTx, apply *storage.
 	}
 	apply.LockID = lockID
 	return nil
+}
+
+// pinRecordedLock locks the lock row an apply records as its lock, in the
+// transaction that inserts the apply, so a release that checks for applies
+// recording the row before it deletes it either sees this apply or deletes
+// the row first and makes this create refuse. An apply with an expected lock
+// owner already locked its row in verifyExpectedLockIntent, and an apply that
+// records no lock has no row to pin.
+//
+// It returns ErrLockNotFound when no lock is held for the apply's database
+// any more, and ErrLockReplaced when a different lock row holds it.
+func pinRecordedLock(ctx context.Context, tx *rebindTx, apply *storage.Apply) error {
+	if apply.ExpectedLockOwner != "" || apply.LockID == 0 {
+		return nil
+	}
+	database := storage.CanonicalKey(apply.Database)
+	databaseType := storage.CanonicalKey(apply.DatabaseType)
+	var lockID int64
+	err := tx.QueryRowContext(ctx, `
+		SELECT id
+		FROM locks
+		WHERE id = ? AND database_name = ? AND database_type = ?
+		FOR UPDATE
+	`, apply.LockID, database, databaseType).Scan(&lockID)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("lock row %d recorded by apply %s for %s/%s: %w", apply.LockID, apply.ApplyIdentifier, apply.Database, apply.DatabaseType, err)
+	}
+	var currentID int64
+	err = tx.QueryRowContext(ctx, `
+		SELECT id FROM locks WHERE database_name = ? AND database_type = ?
+	`, database, databaseType).Scan(&currentID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("apply %s records lock row %d for %s/%s, which was released: %w",
+			apply.ApplyIdentifier, apply.LockID, apply.Database, apply.DatabaseType, storage.ErrLockNotFound)
+	}
+	if err != nil {
+		return fmt.Errorf("read the lock for %s/%s after apply %s found its lock row %d gone: %w",
+			apply.Database, apply.DatabaseType, apply.ApplyIdentifier, apply.LockID, err)
+	}
+	return fmt.Errorf("apply %s records lock row %d for %s/%s, which lock row %d replaced: %w",
+		apply.ApplyIdentifier, apply.LockID, apply.Database, apply.DatabaseType, currentID, storage.ErrLockReplaced)
 }
 
 func insertApplyTasksAndOperations(ctx context.Context, tx *rebindTx, identity identityInserter, classifier ErrorClassifier, apply *storage.Apply, applyID int64, tasks []*storage.Task, operations []*storage.ApplyOperation) error {
@@ -877,6 +1472,17 @@ func insertApplyTasksAndOperations(ctx context.Context, tx *rebindTx, identity i
 	return nil
 }
 
+// needsTasksToBeDrivable reports whether an operation has to carry tasks for a
+// drive to have work to claim. A group_finalizer rebuilds its work from the
+// plan, and an operation stored already terminal is never claimed at all, so
+// neither can strand a driver by arriving empty.
+func needsTasksToBeDrivable(op *storage.ApplyOperation) bool {
+	if op.OperationKind == storage.ApplyOperationKindGroupFinalizer {
+		return false
+	}
+	return !state.IsApplyOperationTerminal(op.State)
+}
+
 func insertApplyGroupedOperations(ctx context.Context, tx *rebindTx, identity identityInserter, classifier ErrorClassifier, apply *storage.Apply, applyID int64, groups []*storage.ApplyOperationWithTasks) error {
 	if len(groups) == 0 {
 		return fmt.Errorf("create apply %s: grouped operations are empty", apply.ApplyIdentifier)
@@ -893,10 +1499,13 @@ func insertApplyGroupedOperations(ctx context.Context, tx *rebindTx, identity id
 			return fmt.Errorf("create apply %s deployment %s: grouped operation is missing its operation row", apply.ApplyIdentifier, deployment)
 		}
 		// A group_finalizer carries no tasks — it applies namespace-level work
-		// reconstructed from the plan at drive time. Every work operation must
-		// have at least one task so operation-scoped drives fail closed on bad
-		// scoping.
-		if len(group.Tasks) == 0 && group.Operation.OperationKind != storage.ApplyOperationKindGroupFinalizer {
+		// reconstructed from the plan at drive time. A rollout member whose own
+		// plan found nothing to change carries none either, and is recorded
+		// already terminal so the apply covers every member it addressed.
+		// Every other work operation must have at least one task, so an
+		// operation-scoped drive fails closed on bad scoping rather than
+		// claiming work it cannot find.
+		if len(group.Tasks) == 0 && needsTasksToBeDrivable(group.Operation) {
 			return fmt.Errorf("create apply %s deployment %s: grouped work operation has no tasks", apply.ApplyIdentifier, deployment)
 		}
 
@@ -988,6 +1597,7 @@ func (s *applyStore) GetByLock(ctx context.Context, lockID int64) ([]*storage.Ap
 // Update updates apply state and fields.
 func (s *applyStore) Update(ctx context.Context, apply *storage.Apply) error {
 	canonicalizeApplyIdentity(apply)
+	canonicalizeApplyState(apply)
 
 	// A drive that holds only an operation lease must never write the parent
 	// applies row directly: under fan-out the parent state is owned solely by
@@ -1005,6 +1615,19 @@ func (s *applyStore) Update(ctx context.Context, apply *storage.Apply) error {
 	if err != nil {
 		return err
 	}
+	// The whole write retries on a transient conflict. On PostgreSQL a writer
+	// that finishes the apply after this transaction's snapshot surfaces as a
+	// serialization failure rather than as a row the guard refused; the retry
+	// takes a fresh snapshot, sees the finished row, and refuses it as such.
+	return withLockRetry(ctx, s.classifier, fmt.Sprintf("update apply %d", apply.ID), func() error {
+		return s.updateOnce(ctx, apply, lease, hasLease)
+	})
+}
+
+// updateOnce runs one attempt of Update in its own transaction.
+func (s *applyStore) updateOnce(ctx context.Context, apply *storage.Apply, lease storage.ApplyLease, hasLease bool) error {
+	var err error
+	finishSelected := s.events.selectsApplyFinish(apply)
 	lockTarget := isActiveApplyState(apply.State)
 	database, dbType, environment, deployment := apply.Database, apply.DatabaseType, apply.Environment, apply.Deployment
 	if lockTarget && (!hasApplyTarget(database, dbType, environment) || deployment == "") {
@@ -1042,7 +1665,7 @@ func (s *applyStore) Update(ctx context.Context, apply *storage.Apply) error {
 
 	optionsUpdate := ""
 	args := []any{
-		apply.State, apply.ErrorMessage,
+		apply.State, storedMessage(ctx, "applies.error_message", apply.ErrorMessage, apply.LogAttrs),
 		apply.ExternalID,
 	}
 	if len(apply.Options) > 0 {
@@ -1055,44 +1678,118 @@ func (s *applyStore) Update(ctx context.Context, apply *storage.Apply) error {
 		leasePredicate = " AND lease_token = ?"
 		args = append(args, lease.Token)
 	}
+	// A finished apply stays finished whoever writes it, and a settled outcome
+	// keeps the outcome it recorded. The guard is evaluated against the stored
+	// row, so a caller holding an in-memory copy from before another writer
+	// finished the apply can neither hand it back to a driver nor overwrite
+	// what it recorded.
+	finishedPredicate := ""
+	guardPredicate, guardArgs, finishedGuarded := finishedApplyGuardPredicate("state", apply.State)
+	if finishedGuarded {
+		finishedPredicate = " AND " + guardPredicate
+		args = append(args, guardArgs...)
+	}
 
 	// The recovery budget (attempt) is deliberately not written here. It is
 	// owned by the insert at create time and by the claim transition's atomic
 	// attempt + 1: a driver's in-memory copy goes stale the moment the stored
 	// budget is adjusted out-of-band mid-drive, and persisting it absolutely
 	// would silently reset that adjustment and re-open expired recovery.
-	result, err := writeTx.tx.ExecContext(ctx, fmt.Sprintf(`
+	statement := fmt.Sprintf(`
 		UPDATE applies
 		SET state = ?, error_message = ?,
 		    external_id = ?%s, started_at = ?, completed_at = ?, updated_at = NOW()
-		WHERE id = ?%s
-	`, optionsUpdate, leasePredicate), args...)
-	if err != nil {
-		return fmt.Errorf("update apply %d: %w", apply.ID, err)
+		WHERE id = ?%s%s
+	`, optionsUpdate, leasePredicate, finishedPredicate)
+
+	// The first write matches a real terminal transition. An idempotent
+	// write still uses the original statement to preserve its other updates.
+	var result sql.Result
+	var terminalTransition bool
+	if finishSelected {
+		result, err = writeTx.tx.ExecContext(ctx, statement+" AND state <> ?", append(args, apply.State)...)
+		if err != nil {
+			return fmt.Errorf("update apply %d: %w", apply.ID, err)
+		}
+		rows, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("read apply update rows affected for apply %d: %w", apply.ID, err)
+		}
+		terminalTransition = rows > 0
 	}
-	if hasLease {
+	if !terminalTransition {
+		result, err = writeTx.tx.ExecContext(ctx, statement, args...)
+		if err != nil {
+			return fmt.Errorf("update apply %d: %w", apply.ID, err)
+		}
+	}
+	if hasLease || finishedGuarded {
 		rows, err := result.RowsAffected()
 		if err != nil {
 			return fmt.Errorf("read apply update rows affected for apply %d: %w", apply.ID, err)
 		}
 		if rows == 0 {
-			if err := ensureApplyLeaseStillOwned(ctx, writeTx.tx, lease); err != nil {
-				return err
+			// A lost lease outranks a refusal from the finished-apply guard:
+			// the caller no longer owns the apply at all, which is the cause it
+			// needs to act on.
+			if hasLease {
+				if err := ensureApplyLeaseStillOwned(ctx, writeTx.tx, lease); err != nil {
+					return err
+				}
+			}
+			if finishedGuarded {
+				if err := ensureFinishedApplyGuardHeld(ctx, writeTx.tx, apply); err != nil {
+					return err
+				}
 			}
 		}
 	}
 	if err := writeTx.commit(); err != nil {
 		return fmt.Errorf("commit update apply %d: %w", apply.ID, err)
 	}
+	if terminalTransition {
+		s.events.finishApply(ctx, apply.ID, apply.State, true)
+	}
 	return nil
 }
 
+// derivedStateUpdate renders the rollout projection's compare-and-swap over
+// applies for the store's dialect, with guardPredicate appended to the
+// id-and-expected-state match. The operation-lease guard joins the leased
+// operation row, so its statement goes through the dialect's joined-UPDATE
+// rendering; the other guards produce a portable single-table UPDATE. Both
+// shapes render one SET list and address applies through the "a" alias, so
+// guardPredicate qualifies apply columns with it. The four SET placeholders
+// bind newState, errorMessage, startedAt and completedAt ahead of the
+// predicate's. started_at is stamped only when it is still NULL so the
+// projection can move the parent into an active state without ever rewinding
+// a recorded start.
+func derivedStateUpdate(dialect Dialect, joinLeasedOperation bool, guardPredicate string) string {
+	assignments := []JoinedUpdateAssignment{
+		{Column: "state", Expr: "?"},
+		{Column: "error_message", Expr: "?"},
+		{Column: "started_at", Expr: "COALESCE(a.started_at, ?)"},
+		{Column: "completed_at", Expr: "?"},
+		{Column: "updated_at", Expr: "NOW()"},
+	}
+	predicate := "a.id = ? AND a.state = ?" + guardPredicate
+	if joinLeasedOperation {
+		return dialect.JoinedUpdate("applies", "a", "apply_operations", "ao", "ao.apply_id = a.id", assignments, predicate)
+	}
+	sets := make([]string, len(assignments))
+	for i, assignment := range assignments {
+		sets[i] = assignment.Column + " = " + assignment.Expr
+	}
+	return "UPDATE applies a SET " + strings.Join(sets, ", ") + " WHERE " + predicate
+}
+
 // derivedStateGuard is the lease authorization for a rollout-projection write.
-// predicate is appended to the CAS UPDATE's WHERE clause and predicateArgs holds
-// its bind values; ensureStillOwned re-checks ownership on a zero-rows result so
-// the caller can fail closed on a lost lease (nil for an unguarded write).
+// query is the complete CAS UPDATE; it binds the projected values, then applyID
+// and expectedState, then predicateArgs. ensureStillOwned re-checks ownership
+// on a zero-rows result so the caller can fail closed on a lost lease (nil for
+// an unguarded write).
 type derivedStateGuard struct {
-	predicate        string
+	query            string
 	predicateArgs    []any
 	ensureStillOwned func(ctx context.Context, db queryRower) error
 }
@@ -1102,7 +1799,16 @@ type derivedStateGuard struct {
 // mirroring taskStore.Update: a multi-operation drive advances the parent only
 // through the projection, scoped to an operation that still holds its token and
 // belongs to applyID. The apply-lease path keeps the single-operation behavior.
-func derivedStateGuardForContext(ctx context.Context, applyID int64) (derivedStateGuard, error) {
+//
+// The operation token lives on a different row from the one being written, so
+// the operation-lease statement joins that row and checks it through
+// LeaseTokenFence. A re-lease rotates the operation token and then writes the
+// parent apply in the same transaction; a token check that did not lock the
+// operation row would read it from the projection's snapshot, wait out the
+// re-lease on the parent row, and pass against the token it had just replaced.
+// The join binds the leased operation to the apply being written, so an
+// operation that belongs to another apply cannot authorize the projection.
+func derivedStateGuardForContext(ctx context.Context, dialect Dialect, applyID int64) (derivedStateGuard, error) {
 	if opLease, ok := storage.OperationLeaseFromContext(ctx); ok {
 		if !opLease.Valid() {
 			return derivedStateGuard{}, fmt.Errorf("invalid operation lease for apply %d: %w", applyID, storage.ErrApplyLeaseLost)
@@ -1111,11 +1817,8 @@ func derivedStateGuardForContext(ctx context.Context, applyID int64) (derivedSta
 			return derivedStateGuard{}, fmt.Errorf("operation lease for apply %d cannot write derived state for apply %d: %w", opLease.ApplyID, applyID, storage.ErrApplyLeaseLost)
 		}
 		return derivedStateGuard{
-			predicate: ` AND EXISTS (
-				SELECT 1 FROM apply_operations ao
-				WHERE ao.id = ? AND ao.apply_id = ? AND ao.lease_token = ?
-			)`,
-			predicateArgs: []any{opLease.OperationID, applyID, opLease.Token},
+			query:         derivedStateUpdate(dialect, true, " AND ao.id = ? AND "+dialect.LeaseTokenFence("apply_operations", "ao", "id", "lease_token")),
+			predicateArgs: []any{opLease.OperationID, opLease.Token},
 			ensureStillOwned: func(ctx context.Context, db queryRower) error {
 				return ensureOperationLeaseOwnsApply(ctx, db, opLease, applyID)
 			},
@@ -1128,7 +1831,7 @@ func derivedStateGuardForContext(ctx context.Context, applyID int64) (derivedSta
 	}
 	if hasLease {
 		return derivedStateGuard{
-			predicate:     " AND lease_token = ?",
+			query:         derivedStateUpdate(dialect, false, " AND a.lease_token = ?"),
 			predicateArgs: []any{lease.Token},
 			ensureStillOwned: func(ctx context.Context, db queryRower) error {
 				return ensureApplyLeaseStillOwned(ctx, db, lease)
@@ -1136,7 +1839,7 @@ func derivedStateGuardForContext(ctx context.Context, applyID int64) (derivedSta
 		}, nil
 	}
 
-	return derivedStateGuard{}, nil
+	return derivedStateGuard{query: derivedStateUpdate(dialect, false, "")}, nil
 }
 
 // ensureOperationLeaseOwnsApply returns ErrApplyLeaseLost unless the operation
@@ -1166,21 +1869,15 @@ func ensureOperationLeaseOwnsApply(ctx context.Context, db queryRower, lease sto
 // miss (state no longer matches) returns swapped=false so the caller can skip
 // side-effects and reconcile on the next poll.
 func (s *applyStore) UpdateDerivedState(ctx context.Context, applyID int64, expectedState, newState, errorMessage string, startedAt, completedAt *time.Time) (bool, error) {
-	guard, err := derivedStateGuardForContext(ctx, applyID)
+	guard, err := derivedStateGuardForContext(ctx, s.dialect, applyID)
 	if err != nil {
 		return false, err
 	}
 
-	// started_at is stamped only when it is still NULL so the projection can move
-	// the parent into an active state without ever rewinding a recorded start.
-	args := []any{newState, errorMessage, startedAt, completedAt, applyID, expectedState}
+	args := []any{newState, storedMessage(ctx, "applies.error_message", errorMessage, nil), startedAt, completedAt, applyID, expectedState}
 	args = append(args, guard.predicateArgs...)
 
-	result, err := s.db.ExecContext(ctx, fmt.Sprintf(`
-		UPDATE applies
-		SET state = ?, error_message = ?, started_at = COALESCE(started_at, ?), completed_at = ?, updated_at = NOW()
-		WHERE id = ? AND state = ?%s
-	`, guard.predicate), args...)
+	result, err := s.db.ExecContext(ctx, guard.query, args...)
 	if err != nil {
 		return false, fmt.Errorf("compare-and-swap derived apply state for apply %d (%q -> %q): %w", applyID, expectedState, newState, err)
 	}
@@ -1189,6 +1886,9 @@ func (s *applyStore) UpdateDerivedState(ctx context.Context, applyID int64, expe
 		return false, fmt.Errorf("read derived apply state rows affected for apply %d: %w", applyID, err)
 	}
 	if rows > 0 {
+		if !state.IsState(expectedState, newState) {
+			s.events.finishApply(ctx, applyID, newState, false)
+		}
 		return true, nil
 	}
 
@@ -1241,6 +1941,24 @@ func (s *applyStore) GetInProgress(ctx context.Context) ([]*storage.Apply, error
 	return scanApplies(rows)
 }
 
+// GetUnsettled returns all applies in unsettled states: the non-terminal ones
+// and the stopped ones a driver may still claim.
+func (s *applyStore) GetUnsettled(ctx context.Context) ([]*storage.Apply, error) {
+	statePredicate, args := unsettledApplyStatePredicate("state")
+	rows, err := s.db.QueryContext(ctx, fmt.Sprintf(`
+		SELECT `+applyColumns+`
+		FROM applies
+		WHERE %s
+		ORDER BY created_at DESC
+	`, statePredicate), args...)
+	if err != nil {
+		return nil, fmt.Errorf("query unsettled applies: %w", err)
+	}
+	defer utils.CloseAndLog(rows)
+
+	return scanApplies(rows)
+}
+
 // FindStuckPendingApplies returns pending applies older than olderThan that
 // carry child rows — the child-rows arm of the claim predicate (see
 // ClaimApplyByID), so every row returned is one a driver should already have
@@ -1285,12 +2003,17 @@ func (s *applyStore) FindStuckPendingApplies(ctx context.Context, olderThan time
 // filter selects.
 func recentAppliesWhere(filter storage.RecentAppliesFilter) ([]string, []any) {
 	filter.Environment = storage.CanonicalKey(filter.Environment)
+	filter.Database = storage.CanonicalKey(filter.Database)
 
 	var where []string
 	var args []any
 	if filter.Environment != "" {
 		where = append(where, "environment = ?")
 		args = append(args, filter.Environment)
+	}
+	if filter.Database != "" {
+		where = append(where, "database_name = ?")
+		args = append(args, filter.Database)
 	}
 	if filter.Deployment != "" {
 		where = append(where, `(deployment = ? OR EXISTS (
@@ -1309,6 +2032,11 @@ func recentAppliesWhere(filter storage.RecentAppliesFilter) ([]string, []any) {
 		where = append(where, fmt.Sprintf("state NOT IN (%s)", placeholders(len(terminal))))
 		args = append(args, stringArgs(terminal)...)
 	}
+	if filter.FinishedOnly {
+		terminal := terminalApplyStates()
+		where = append(where, fmt.Sprintf("state IN (%s)", placeholders(len(terminal))))
+		args = append(args, stringArgs(terminal)...)
+	}
 	if !filter.UpdatedSince.IsZero() {
 		activity, activityArgs := recentAppliesLastActivity(filter)
 		where = append(where, activity+" >= ?")
@@ -1319,25 +2047,23 @@ func recentAppliesWhere(filter storage.RecentAppliesFilter) ([]string, []any) {
 }
 
 // recentAppliesLastActivity is the most recent activity on an apply, across the
-// apply row and its operation rows. The status views both window and sort on it,
-// so a time window and the ordering inside it agree on what recent means.
+// apply row and its operation rows. The status list's time window bounds on it.
 //
 // updated_at is the lease heartbeat a driver refreshes on every tick, so it
 // tracks work in flight rather than when the apply was requested. Creation time
-// does not: a copy that runs for days keeps sinking as newer applies are
-// created against other databases, until the one schema change still touching a
-// production table falls outside the page an operator sees, while the summary
-// counts — which ignore the limit — still report it as running.
+// does not: a window on it would drop a copy that has run for days while it is
+// still the one schema change touching a production table, while the summary
+// counts would still report it as running.
 //
-// The operation rows have to be part of the key because an operation-scoped
+// The operation rows have to be part of the window because an operation-scoped
 // drive is refused a parent heartbeat by design: parent liveness belongs to the
 // parent lease, so a fanned-out apply advances apply_operations.updated_at every
 // tick while applies.updated_at stays frozen at its last parent state change.
-// Keying on the apply row alone would sink exactly the multi-deployment rollout
-// that is still copying rows.
+// Windowing on the apply row alone would drop exactly the multi-deployment
+// rollout that is still copying rows.
 //
 // GREATEST keeps whichever row moved last, so an apply whose own state changed
-// after its operations went quiet still sorts by its own timestamp.
+// after its operations went quiet is still windowed on its own timestamp.
 //
 // Under a deployment filter the operation half is scoped to that deployment, so
 // the view answers for the deployment an operator asked about: a rollout whose
@@ -1360,104 +2086,32 @@ func recentAppliesLastActivity(filter storage.RecentAppliesFilter) (string, []an
 	)`, args
 }
 
-// recentAppliesActivityAlias names the last-activity value once it has been
-// projected by recentAppliesSelect, so the sort keys reference a column instead
-// of repeating the subquery.
-const recentAppliesActivityAlias = "last_activity"
-
-// recentAppliesListAlias is the name the projected rows take in the outer query.
-const recentAppliesListAlias = "recent"
-
-// recentAppliesSelect projects the filtered applies along with their last
-// activity, for the outer query to sort.
+// GetRecent returns applies matching the filter, newest first by when each was
+// created, starting below filter.AfterID when it is set.
 //
-// The list projects last activity here rather than deriving it inside its ORDER
-// BY because most of the sort keys need it: evaluated in place, its subquery over
-// the operation rows runs again for every key on every candidate row, and the
-// query spends most of its time re-deriving a value it already has. Projected
-// once, the sort keys are plain column references.
-//
-// Args are appended in the order their placeholders appear in the statement —
-// the projected expression precedes the predicates that follow FROM.
-func recentAppliesSelect(filter storage.RecentAppliesFilter) (string, []any) {
-	activity, args := recentAppliesLastActivity(filter)
-	query := "SELECT " + applyColumns + ", " + activity + " AS " + recentAppliesActivityAlias +
-		" FROM applies"
-	where, whereArgs := recentAppliesWhere(filter)
+// The order is the row id, which never changes once an apply exists. That is
+// what makes the list safe to page: an apply that starts, finishes, or is
+// retried between two requests keeps its place, so a walk from the last apply
+// of each page lists every matching apply once. A new apply takes a higher id
+// and lands above every page already read. An order on state or activity would
+// move applies across the page boundary mid-walk, skipping or repeating them.
+// Callers that need in-flight work first ask for it separately with ActiveOnly.
+func (s *applyStore) GetRecent(ctx context.Context, filter storage.RecentAppliesFilter) ([]*storage.Apply, error) {
+	query := "SELECT " + applyColumns + " FROM applies"
+	where, args := recentAppliesWhere(filter)
+	if filter.AfterID > 0 {
+		where = append(where, "id < ?")
+		args = append(args, filter.AfterID)
+	}
 	if len(where) > 0 {
 		query += " WHERE " + strings.Join(where, " AND ")
 	}
-	return query, append(args, whereArgs...)
-}
-
-// recentAppliesOrderBy sorts the status list into a live group and a quiet
-// group, and orders each by the key that means something for it.
-//
-// An apply is live when a driver is still on it: recent activity *and* a
-// non-terminal state. Both halves are load-bearing. Activity alone would call a
-// just-finished apply live for as long as its last heartbeat stays fresh, and
-// then sort it by start time among the running work. State alone would float an
-// abandoned apply — pending with no driver, or retryable that nothing is
-// retrying — above the work actually in flight, forever. Together they say what
-// an operator means by "running now": something is driving it, and it has not
-// finished. An apply stopped and never resumed is terminal, so it stays quiet.
-//
-// Activity is bucketed rather than compared because every driver refreshes its
-// heartbeat on the same short interval: live rows all carry a timestamp from
-// within one interval, so ordering on the timestamp itself would put whichever
-// driver ticked most recently first and reshuffle the top of the list between one
-// status call and the next. The bucket bound is the lease staleness window — the
-// same bound the claim queries use to decide whether a driver still holds a row,
-// so "live" means one thing across the system.
-//
-// Inside the live group the key is when the apply started, oldest first: the
-// risk of a schema change grows with how long it has been holding a table, and
-// the order is stable as time passes, so a newly started apply joins the bottom
-// of the group instead of displacing every row above it. Applies still starting
-// up have no started_at yet and fall back to their creation time.
-//
-// The quiet group keeps last activity, which for a finished apply is when it
-// finished, so the most recently settled work reads first.
-func (s *applyStore) recentAppliesOrderBy() (string, []any) {
-	liveWindow := s.dialect.RelativeTime(TimestampPrecisionDefault, BeforeCurrentTime,
-		LiteralIntervalAmount(uint64(storage.ApplyLeaseStaleAfter.Microseconds())), IntervalMicrosecond)
-	terminal := terminalApplyStates()
-	col := func(name string) string { return recentAppliesListAlias + "." + name }
-	isLive := fmt.Sprintf("(%s >= %s AND %s NOT IN (%s))",
-		col(recentAppliesActivityAlias), liveWindow, col("state"), placeholders(len(terminal)))
-
-	orderBy := fmt.Sprintf(`
-		ORDER BY %s DESC,
-			CASE WHEN %s THEN COALESCE(%s, %s) END ASC,
-			%s DESC,
-			%s DESC
-	`, isLive, isLive, col("started_at"), col("created_at"), col(recentAppliesActivityAlias), col("id"))
-
-	// The predicate is spelled out per key it appears in, so its states bind once
-	// per occurrence. A column alias is not visible to sibling expressions in the
-	// select list that produced it, so hoisting the predicate into that select
-	// would mean repeating the activity subquery rather than referencing it —
-	// paying per row to save a handful of constant binds. Each occurrence is a
-	// state comparison against an already-projected column, so the repetition
-	// costs nothing per row.
-	args := stringArgs(terminal)
-	args = append(args, stringArgs(terminal)...)
-	return orderBy, args
-}
-
-// GetRecent returns applies matching the filter, in-flight work first.
-func (s *applyStore) GetRecent(ctx context.Context, filter storage.RecentAppliesFilter) ([]*storage.Apply, error) {
-	inner, args := recentAppliesSelect(filter)
-	orderBy, orderArgs := s.recentAppliesOrderBy()
-	query := "SELECT " + applyColumns +
-		" FROM (" + inner + ") AS " + recentAppliesListAlias +
-		orderBy + " LIMIT ?"
-	args = append(args, orderArgs...)
+	query += " ORDER BY id DESC LIMIT ?"
 	args = append(args, filter.Limit)
 
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("list recent applies (continuing after an earlier page: %t): %w", filter.AfterID > 0, err)
 	}
 	defer utils.CloseAndLog(rows)
 
@@ -1514,15 +2168,59 @@ func (s *applyStore) CountRecentByState(ctx context.Context, filter storage.Rece
 // because another active apply owns the target or because the apply was
 // superseded (the start request is failed in either case; see
 // persistApplyClaim).
+//
+// Resuming a stopped apply re-checks its target under the apply target lock,
+// and that lock is taken before the apply row is locked, the order every write
+// that checks the target reservation uses. The first claim attempt finds that
+// the apply needs the lock and ends its transaction, releasing the row; the
+// lock is then taken and the claim runs again under it. A claim that held the
+// row while waiting for the lock could wait on a create that holds the lock and
+// is stamping this apply as taken over (markTakenOver), while that create waits
+// on the row.
 func (s *applyStore) ClaimApplyByID(ctx context.Context, applyID int64, owner string) (*storage.Apply, error) {
 	if owner == "" {
 		return nil, fmt.Errorf("operator owner is required to claim apply %d: %w", applyID, storage.ErrApplyLeaseLost)
 	}
+	apply, outcome, err := s.claimApplyByIDOnce(ctx, applyID, owner, "")
+	if err != nil {
+		return nil, err
+	}
+	if outcome != claimNeedsTargetLock {
+		return apply, nil
+	}
+
+	database, dbType, environment, _, err := applyTargetForUpdate(ctx, s.db, apply)
+	if err != nil {
+		return nil, err
+	}
+	conn, lockName, err := acquireApplyTargetLockConn(ctx, s.db, s.locker, database, dbType, environment)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseApplyTargetLockConn(ctx, s.locker, conn, lockName, "claim stopped apply")
+
+	apply, outcome, err = s.claimApplyByIDOnce(ctx, applyID, owner, lockName)
+	if err != nil {
+		return nil, err
+	}
+	if outcome == claimNeedsTargetLock {
+		return nil, fmt.Errorf("claim stopped apply %d (%s) on %s/%s/%s: the claim still needs the apply target lock it holds", applyID, apply.ApplyIdentifier, database, dbType, environment)
+	}
+	return apply, nil
+}
+
+// claimApplyByIDOnce runs one claim attempt of ClaimApplyByID in its own
+// transaction. heldTargetLock names the apply target lock the caller already
+// holds, or is empty when it holds none. It returns the claimed apply only for
+// an acquired claim; for claimNeedsTargetLock it returns the selected apply so
+// the caller can take that apply's target lock, after this attempt's
+// transaction has released the row.
+func (s *applyStore) claimApplyByIDOnce(ctx context.Context, applyID int64, owner, heldTargetLock string) (*storage.Apply, claimOutcome, error) {
 	// Read committed keeps concurrent SKIP LOCKED claims from taking next-key
 	// range locks that can serialize drivers across otherwise independent targets.
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
-		return nil, fmt.Errorf("begin claim apply %d transaction: %w", applyID, err)
+		return nil, claimLostRace, fmt.Errorf("begin claim apply %d transaction: %w", applyID, err)
 	}
 	defer rollbackTx(ctx, tx, "claim apply by id")
 
@@ -1631,28 +2329,31 @@ func (s *applyStore) ClaimApplyByID(ctx context.Context, applyID int64, owner st
 
 	apply, err := scanApplyInto(row)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil // apply does not exist, is locked, or is not claimable
+		return nil, claimLostRace, nil // apply does not exist, is locked, or is not claimable
 	}
 	if err != nil {
-		return nil, fmt.Errorf("query claimable apply %d: %w", applyID, err)
+		return nil, claimLostRace, fmt.Errorf("query claimable apply %d: %w", applyID, err)
 	}
 
-	outcome, err := persistApplyClaim(ctx, s.db, s.locker, s.dialect, tx, apply, owner)
+	outcome, err := persistApplyClaim(ctx, s.dialect, tx, apply, owner, heldTargetLock)
 	if err != nil {
-		return nil, err
+		return nil, claimLostRace, err
+	}
+	if outcome == claimNeedsTargetLock {
+		return apply, outcome, nil
 	}
 	if outcome.claimedAndComplete() {
-		return apply, nil
+		return apply, outcome, nil
 	}
 	if outcome != claimAcquired {
-		return nil, nil
+		return nil, outcome, nil
 	}
 
 	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("commit claim apply %d (%s): %w", apply.ID, apply.ApplyIdentifier, err)
+		return nil, claimLostRace, fmt.Errorf("commit claim apply %d (%s): %w", apply.ID, apply.ApplyIdentifier, err)
 	}
 
-	return apply, nil
+	return apply, outcome, nil
 }
 
 // FindNextApplyForStopReconciliation claims one apply eligible for stop
@@ -1698,12 +2399,12 @@ func (s *applyStore) FindNextApplyForStopReconciliation(ctx context.Context, own
 	activeOpStatePlaceholders := placeholders(len(activeOpStates))
 
 	queryArgs := stringArgs(parentStates)
-	queryArgs = append(queryArgs, storage.ControlOperationStop, storage.ControlRequestPending)
+	queryArgs = append(queryArgs, storage.ControlOperationStop, storage.ControlOperationCancel, storage.ControlRequestPending)
 	queryArgs = append(queryArgs, state.ApplyOperation.Pending)
 	queryArgs = append(queryArgs, stringArgs(activeOpStates)...)
 
 	// The claim itself rotates the lease (persistApplyClaim stamps
-	// lease_acquired_at), so a lease newer than the stop request's last write
+	// lease_acquired_at), so a lease newer than the request's last write
 	// means this request was already claimed for reconciliation — re-matching
 	// it every poll would consume the driver's tick before the operation claim
 	// runs and starve the rest of the ladder whenever the reconciliation that
@@ -1719,7 +2420,7 @@ func (s *applyStore) FindNextApplyForStopReconciliation(ctx context.Context, own
 			AND EXISTS (
 				SELECT 1
 				FROM apply_control_requests cr
-				WHERE cr.apply_id = a.id AND cr.operation = ? AND cr.status = ?
+				WHERE cr.apply_id = a.id AND cr.operation IN (?, ?) AND cr.status = ?
 					AND (
 						a.lease_acquired_at IS NULL
 						OR a.lease_acquired_at < cr.updated_at
@@ -1755,7 +2456,7 @@ func (s *applyStore) FindNextApplyForStopReconciliation(ctx context.Context, own
 	// stopped apply reaches this path — terminal states are excluded above — so
 	// claimAcquiredCommitted, the stopped-only outcome, cannot occur and the
 	// caller always commits an acquired claim).
-	outcome, err := persistApplyClaim(ctx, s.db, s.locker, s.dialect, tx, apply, owner)
+	outcome, err := persistApplyClaim(ctx, s.dialect, tx, apply, owner, "")
 	if err != nil {
 		return nil, err
 	}
@@ -1796,9 +2497,18 @@ func (s *applyStore) FindNextApplyForOperationProjection(ctx context.Context, ow
 	// Any operation not in a terminal state can still move the parent on its own,
 	// so the parent is not stranded and this path leaves it alone. That includes
 	// pending operations: a pending row under a non-terminal parent is queued
-	// work for the operation claim, not residue.
+	// work for the operation claim, not residue. The exception is a row no claim
+	// will ever start — a finalizer whose work failed, a table step behind one
+	// that can never pass, or a member still queued under a rollout a
+	// fail-closed failure has already ended. The derivation this claim hands
+	// the parent to settles the rollout without those rows (state.RolloutChildren
+	// marks the first two Orphaned, and state.DeriveRolloutApplyState records a
+	// fail-closed verdict over the third), so the selection has to read them as
+	// settled too, or a parent whose last live row failed waits forever on a
+	// row that never moves.
 	settledOpStates := terminalApplyStates()
 	settledOpStatePlaceholders := placeholders(len(settledOpStates))
+	neverStartedOp := `(` + orphanedOperationSQL(s.dialect, "unsettled") + ` OR ` + heldBackByFailClosedFailureSQL("unsettled") + `)`
 
 	// The staleness gate is what keeps this off live rollouts. A driver that is
 	// mid-projection still holds a fresh lease, so only a parent whose owner has
@@ -1807,6 +2517,8 @@ func (s *applyStore) FindNextApplyForOperationProjection(ctx context.Context, ow
 
 	queryArgs := stringArgs(parentStates)
 	queryArgs = append(queryArgs, stringArgs(settledOpStates)...)
+	queryArgs = append(queryArgs, orphanedOperationArgs()...)
+	queryArgs = append(queryArgs, heldBackByFailClosedFailureArgs()...)
 
 	row := tx.QueryRowContext(ctx, fmt.Sprintf(`
 		SELECT %s
@@ -1823,11 +2535,12 @@ func (s *applyStore) FindNextApplyForOperationProjection(ctx context.Context, ow
 				FROM apply_operations unsettled
 				WHERE unsettled.apply_id = a.id
 					AND unsettled.state NOT IN (%s)
+					AND NOT %s
 			)
 		ORDER BY a.created_at
 		LIMIT 1
 		FOR UPDATE SKIP LOCKED
-	`, applyColumns, parentStatePlaceholders, staleClaimCutoff, settledOpStatePlaceholders), queryArgs...)
+	`, applyColumns, parentStatePlaceholders, staleClaimCutoff, settledOpStatePlaceholders, neverStartedOp), queryArgs...)
 
 	apply, err := scanApplyInto(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1840,7 +2553,7 @@ func (s *applyStore) FindNextApplyForOperationProjection(ctx context.Context, ow
 	// persistApplyClaim rotates the lease and refreshes the heartbeat. Refreshing
 	// it is what bounds re-claim churn: a parent the projection cannot settle is
 	// not reconsidered until the staleness window elapses again.
-	outcome, err := persistApplyClaim(ctx, s.db, s.locker, s.dialect, tx, apply, owner)
+	outcome, err := persistApplyClaim(ctx, s.dialect, tx, apply, owner, "")
 	if err != nil {
 		return nil, err
 	}
@@ -1879,6 +2592,11 @@ const (
 	// claimRefusedActiveTarget, the pending start control request was failed and
 	// committed inside persistApplyClaim.
 	claimRefusedSuperseded
+	// claimNeedsTargetLock means a stopped→running claim must re-check its
+	// target under the apply target lock, which the caller does not hold. Nothing
+	// was written; the caller rolls back to release the row, takes the lock, and
+	// claims again under it.
+	claimNeedsTargetLock
 )
 
 // claimedAndComplete reports whether the outcome both acquired the claim and
@@ -1905,14 +2623,17 @@ func (o claimOutcome) claimedAndComplete() bool {
 // the operator sees why. A stopped apply whose unfinished work another apply
 // took over (superseded_by) is refused and its pending start request failed the
 // same way — but where the active-target refusal clears once the other apply
-// settles, the superseded refusal is permanent.
+// settles, the superseded refusal is permanent. heldTargetLock names the apply
+// target lock the caller already holds; a stopped→running claim made without it
+// returns claimNeedsTargetLock rather than waiting for the lock with the row
+// locked.
 //
 // A stopped apply with a pending cancel request is claimed to deliver the
 // cancel, not to resume: the pending cancel routes the claim to
 // claimStoppedApplyForCancel, which rotates only the lease. Cancel wins over a
 // simultaneously pending start — resuming a copy the operator asked to discard
 // is never the right answer.
-func persistApplyClaim(ctx context.Context, db *rebindDB, locker namedlock.Locker, dialect Dialect, tx *rebindTx, apply *storage.Apply, owner string) (claimOutcome, error) {
+func persistApplyClaim(ctx context.Context, dialect Dialect, tx *rebindTx, apply *storage.Apply, owner, heldTargetLock string) (claimOutcome, error) {
 	leaseToken := uuid.NewString()
 	leaseAcquiredAt := time.Now()
 	apply.LeaseOwner = owner
@@ -1927,7 +2648,7 @@ func persistApplyClaim(ctx context.Context, db *rebindDB, locker namedlock.Locke
 		if cancelPending {
 			return claimStoppedApplyForCancel(ctx, tx, apply, owner, leaseToken)
 		}
-		return claimStoppedApplyUnderTargetLock(ctx, db, locker, dialect, tx, apply, owner, leaseToken)
+		return claimStoppedApplyUnderTargetLock(ctx, dialect, tx, apply, owner, leaseToken, heldTargetLock)
 	}
 
 	if isStartingClaim(apply.State) {
@@ -1953,10 +2674,15 @@ func persistApplyClaim(ctx context.Context, db *rebindDB, locker namedlock.Locke
 }
 
 // claimStoppedApplyUnderTargetLock drives the full stopped→resuming claim while
-// holding the apply-target lock: re-check the one-active-apply-per-target
+// the caller holds the apply-target lock: re-check the one-active-apply-per-target
 // invariant, then either transition+commit or refuse+commit. It commits inside
 // the lock so a concurrent create cannot add a second active apply between the
-// re-check and the commit. The lock is released only after the commit.
+// re-check and the commit; the caller releases the lock only after the commit.
+//
+// The caller takes the lock before the transaction that locks this row, the
+// order every write that checks the target reservation uses, so heldTargetLock
+// must name the lock for this apply's target. A claim made without it returns
+// claimNeedsTargetLock once the row-only checks pass, and writes nothing.
 //
 // It first asserts in-transaction that the durable start request the claim
 // predicate matched on is still pending, so a stopped apply can never reach
@@ -1964,7 +2690,7 @@ func persistApplyClaim(ctx context.Context, db *rebindDB, locker namedlock.Locke
 // request can be settled between the claim SELECT and this read — by the cancel
 // routing above, or by another driver that already resumed the apply — and
 // backing off then is the correct outcome, not an error.
-func claimStoppedApplyUnderTargetLock(ctx context.Context, db *rebindDB, locker namedlock.Locker, dialect Dialect, tx *rebindTx, apply *storage.Apply, owner, leaseToken string) (claimOutcome, error) {
+func claimStoppedApplyUnderTargetLock(ctx context.Context, dialect Dialect, tx *rebindTx, apply *storage.Apply, owner, leaseToken, heldTargetLock string) (claimOutcome, error) {
 	startPending, err := hasPendingControlRequestTx(ctx, tx, apply.ID, storage.ControlOperationStart)
 	if err != nil {
 		return claimLostRace, err
@@ -1983,20 +2709,25 @@ func claimStoppedApplyUnderTargetLock(ctx context.Context, db *rebindDB, locker 
 		return claimLostRace, fmt.Errorf("stopped apply %d (%s) is missing target metadata for claim re-check", apply.ID, apply.ApplyIdentifier)
 	}
 
-	// The handoff marker is checked before the target lock because it is a fact
-	// about this row alone, which the claim already holds FOR UPDATE. It also
+	// The handoff marker does not need the target lock to refuse, because it is
+	// a fact about this row alone, which the claim holds FOR UPDATE. It also
 	// outlives the successor: once that apply settles, the target is free again
 	// and the one-active-apply re-check below would let this claim through even
-	// though its work was already taken over.
+	// though its work was already taken over. A create that takes this apply over
+	// writes the marker under the target lock, so the claim made under that lock
+	// reads a marker committed while it waited.
 	if apply.SupersededBy != "" {
 		return refuseStoppedClaimForSupersededApply(ctx, tx, apply, owner, database, dbType, environment)
 	}
 
-	conn, lockName, err := acquireApplyTargetLockConn(ctx, db, locker, database, dbType, environment)
-	if err != nil {
-		return claimLostRace, err
+	if heldTargetLock == "" {
+		slog.DebugContext(ctx, "operator: stopped apply needs the apply target lock to resume; releasing the row to claim again under the lock",
+			append(apply.LogAttrs(), "lease_owner", owner)...)
+		return claimNeedsTargetLock, nil
 	}
-	defer releaseApplyTargetLockConn(ctx, locker, conn, lockName, "claim stopped apply")
+	if lockName := applyTargetLockName(database, dbType, environment); lockName != heldTargetLock {
+		return claimLostRace, fmt.Errorf("stopped apply %d (%s) targets %s/%s/%s, which the held apply target lock does not cover", apply.ID, apply.ApplyIdentifier, database, dbType, environment)
+	}
 
 	deployments, err := operationDeploymentsForApply(ctx, tx, apply.ID)
 	if err != nil {
@@ -2154,7 +2885,7 @@ func failPendingStartControlRequestTx(ctx context.Context, tx *rebindTx, applyID
 		UPDATE apply_control_requests
 		SET status = ?, error_message = ?, completed_at = COALESCE(completed_at, NOW()), updated_at = NOW()
 		WHERE apply_id = ? AND operation = ? AND status = ?
-	`, storage.ControlRequestFailed, reason, applyID, storage.ControlOperationStart, storage.ControlRequestPending)
+	`, storage.ControlRequestFailed, storedMessage(ctx, "apply_control_requests.error_message", reason, nil), applyID, storage.ControlOperationStart, storage.ControlRequestPending)
 	if err != nil {
 		return fmt.Errorf("update apply_control_requests for apply %d: %w", applyID, err)
 	}
@@ -2238,6 +2969,19 @@ func (s *applyStore) MarkSuperseded(ctx context.Context, applyID int64, successo
 	return nil
 }
 
+// GetSupersededBy reads only the superseded_by column. See storage.ApplyStore.
+func (s *applyStore) GetSupersededBy(ctx context.Context, applyID int64) (string, error) {
+	var successor string
+	err := s.db.QueryRowContext(ctx, `SELECT superseded_by FROM applies WHERE id = ?`, applyID).Scan(&successor)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", fmt.Errorf("read superseded_by: %w", storage.ErrApplyNotFound)
+	}
+	if err != nil {
+		return "", fmt.Errorf("read superseded_by: %w", err)
+	}
+	return successor, nil
+}
+
 // ReleaseClaim clears the lease fields and backdates the heartbeat past the
 // staleness window, guarded on the lease token, so the row is re-claimable on
 // the next poll. State is intentionally untouched: a released apply is
@@ -2268,6 +3012,135 @@ func (s *applyStore) ReleaseClaim(ctx context.Context, lease storage.ApplyLease)
 		return false, fmt.Errorf("read release claim rows affected for apply %d: %w", lease.ApplyID, err)
 	}
 	return rows > 0, nil
+}
+
+// MarkStaleApplyRetryable moves a stale, still-active apply, and the named
+// operation with it, to failed_retryable in one transaction. See
+// storage.ApplyStore for the contract.
+func (s *applyStore) MarkStaleApplyRetryable(ctx context.Context, req storage.StaleRetryableRequest) (bool, error) {
+	if req.ApplyID <= 0 {
+		return false, fmt.Errorf("mark stale apply retryable: apply id must be positive, got %d", req.ApplyID)
+	}
+	if req.OperationID < 0 {
+		return false, fmt.Errorf("mark stale apply %d retryable: operation id must not be negative, got %d", req.ApplyID, req.OperationID)
+	}
+	var moved bool
+	err := withLockRetry(ctx, s.classifier, fmt.Sprintf("mark stale apply %d retryable", req.ApplyID), func() error {
+		var err error
+		moved, err = s.markStaleApplyRetryableOnce(ctx, req)
+		return err
+	})
+	return moved, err
+}
+
+// markStaleApplyRetryableOnce runs one attempt of MarkStaleApplyRetryable.
+//
+// Rows are taken in the order the operation claim takes them: the operation
+// row first, then the parent apply, then the parent's other operations. The
+// claim locks the operation, then charges the parent's budget, so the two
+// transactions never wait on each other in opposite orders.
+//
+// The parent is locked before the sibling leases are read, and the siblings
+// are locked with SKIP LOCKED, so a sibling claim that already holds its
+// operation row shows up as a row this transaction could not lock and the
+// parent is left alone. Read without those locks, the fresh-lease check would
+// only be a candidate filter: a sibling claim could commit between the check
+// and the apply write and the parent would move out from under a live drive.
+//
+// Every refusal is logged at debug with the row that refused, because the
+// caller sees only false and the four reasons want different triage: the
+// operation moved or was reclaimed, the apply row is gone, a sibling drive
+// holds the parent, or the apply itself moved or was reclaimed.
+func (s *applyStore) markStaleApplyRetryableOnce(ctx context.Context, req storage.StaleRetryableRequest) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return false, fmt.Errorf("begin mark stale apply %d retryable transaction: %w", req.ApplyID, err)
+	}
+	defer rollbackTx(ctx, tx, "mark stale apply retryable")
+
+	activeStates := retryRestartableApplyStates()
+	activeStatePlaceholders := placeholders(len(activeStates))
+	staleCutoff := s.dialect.RelativeTime(TimestampPrecisionDefault, BeforeCurrentTime, LiteralIntervalAmount(uint64(storage.ApplyLeaseStaleAfter.Microseconds())), IntervalMicrosecond)
+	// A lease is fresh only while it has an owner and a heartbeat inside the
+	// staleness window, the reading Apply.HasFreshLease and
+	// ApplyOperation.HasFreshLease give it.
+	notFreshlyLeased := fmt.Sprintf("(lease_owner = '' OR updated_at < %s)", staleCutoff)
+
+	if req.OperationID != 0 {
+		opArgs := []any{state.ApplyOperation.FailedRetryable, nullString(storedMessage(ctx, "apply_operations.error_message", req.ErrorMessage, nil)), req.OperationID, req.ApplyID}
+		opArgs = append(opArgs, stringArgs(activeStates)...)
+		opArgs = append(opArgs, req.OperationLeaseToken)
+		result, err := tx.ExecContext(ctx, fmt.Sprintf(`
+			UPDATE apply_operations
+			SET state = ?, error_message = ?, completed_at = NULL,
+			    lease_owner = '', lease_token = '', lease_acquired_at = NULL,
+			    updated_at = NOW()
+			WHERE id = ? AND apply_id = ? AND state IN (%s) AND lease_token = ?
+				AND %s
+		`, activeStatePlaceholders, notFreshlyLeased), opArgs...)
+		if err != nil {
+			return false, fmt.Errorf("mark stale apply_operation %d of apply %d retryable: %w", req.OperationID, req.ApplyID, err)
+		}
+		rows, err := result.RowsAffected()
+		if err != nil {
+			return false, fmt.Errorf("read mark stale apply_operation %d retryable rows affected: %w", req.OperationID, err)
+		}
+		if rows == 0 {
+			slog.DebugContext(ctx, "stale apply retry refused: the operation row is no longer the stale, restartable row the caller observed; it moved, was reclaimed, or belongs to another apply",
+				"apply_row_id", req.ApplyID, "apply_operation_row_id", req.OperationID)
+			return false, nil
+		}
+	}
+
+	var lockedApplyID int64
+	err = tx.QueryRowContext(ctx, `SELECT id FROM applies WHERE id = ? FOR UPDATE`, req.ApplyID).Scan(&lockedApplyID)
+	if errors.Is(err, sql.ErrNoRows) {
+		slog.DebugContext(ctx, "stale apply retry refused: the apply row is gone",
+			"apply_row_id", req.ApplyID, "apply_operation_row_id", req.OperationID)
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("lock apply %d for stale retry: %w", req.ApplyID, err)
+	}
+
+	undriven, err := s.lockUndrivenApplies(ctx, tx, "stale retry", []int64{req.ApplyID})
+	if err != nil {
+		return false, err
+	}
+	if !undriven[req.ApplyID] {
+		slog.DebugContext(ctx, "stale apply retry refused: a sibling drive holds a fresh operation lease under the apply; the parent stays as it is",
+			"apply_row_id", req.ApplyID, "apply_operation_row_id", req.OperationID)
+		return false, nil
+	}
+
+	applyArgs := []any{state.Apply.FailedRetryable, storedMessage(ctx, "applies.error_message", req.ErrorMessage, nil), req.ApplyID}
+	applyArgs = append(applyArgs, stringArgs(activeStates)...)
+	applyArgs = append(applyArgs, req.ApplyLeaseToken)
+	result, err := tx.ExecContext(ctx, fmt.Sprintf(`
+		UPDATE applies
+		SET state = ?, error_message = ?, completed_at = NULL,
+		    lease_owner = '', lease_token = '', lease_acquired_at = NULL,
+		    updated_at = NOW()
+		WHERE id = ? AND state IN (%s) AND lease_token = ?
+			AND %s
+	`, activeStatePlaceholders, notFreshlyLeased), applyArgs...)
+	if err != nil {
+		return false, fmt.Errorf("mark stale apply %d retryable: %w", req.ApplyID, err)
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("read mark stale apply %d retryable rows affected: %w", req.ApplyID, err)
+	}
+	if rows == 0 {
+		slog.DebugContext(ctx, "stale apply retry refused: the apply row is no longer the stale, restartable row the caller observed; it moved past the copy or was reclaimed",
+			"apply_row_id", req.ApplyID, "apply_operation_row_id", req.OperationID)
+		return false, nil
+	}
+
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("commit mark stale apply %d retryable: %w", req.ApplyID, err)
+	}
+	return true, nil
 }
 
 func (s *applyStore) Heartbeat(ctx context.Context, applyID int64) error {
@@ -2314,25 +3187,252 @@ func (s *applyStore) CheckLease(ctx context.Context, lease storage.ApplyLease) e
 	return ensureApplyLeaseStillOwned(ctx, s.db, lease)
 }
 
-// ExpireRetryable transitions failed_retryable applies that exhausted their
-// retry budget or recovery freshness window to permanent failed. Returns the
-// applies updated.
-func (s *applyStore) ExpireRetryable(ctx context.Context) ([]*storage.RetryableApplyExpiration, error) {
+// WithExclusiveTarget runs fn under the apply target's advisory lock, having
+// first refused to run it at all if another active apply owns the target. The
+// lock, held for the whole of fn, is what fn relies on; the re-check only
+// decides whether fn runs. It excludes SchemaBot's own applies and nothing
+// else, so fn stays responsible for anything a schema change run from outside
+// SchemaBot could own.
+func (s *applyStore) WithExclusiveTarget(ctx context.Context, apply *storage.Apply, fn func(context.Context) error) error {
+	if apply == nil {
+		return fmt.Errorf("apply is required to hold its target exclusively")
+	}
+	if fn == nil {
+		return fmt.Errorf("work function is required to hold apply %d's target exclusively", apply.ID)
+	}
+
+	database, dbType, environment, deployment, err := applyTargetForUpdate(ctx, s.db, apply)
+	if err != nil {
+		return err
+	}
+	if !hasApplyTarget(database, dbType, environment) {
+		return fmt.Errorf("apply %d (%s) is missing target metadata for an exclusive target hold", apply.ID, apply.ApplyIdentifier)
+	}
+
+	conn, lockName, err := acquireApplyTargetLockConn(ctx, s.db, s.locker, database, dbType, environment)
+	if err != nil {
+		return err
+	}
+	defer releaseApplyTargetLockConn(ctx, s.locker, conn, lockName, "hold apply target")
+
+	// The re-check runs in its own transaction, which is finished before fn
+	// starts: it only reads, so it ends by rollback and writes nothing to
+	// commit. The advisory lock, not an open transaction, is what keeps a
+	// competing apply out for the duration, and fn touches the target database
+	// rather than storage, so holding a storage transaction open across it
+	// would pin a connection for as long as the target work takes.
+	if err := s.checkTargetUnclaimed(ctx, conn, apply, database, dbType, environment, deployment); err != nil {
+		return err
+	}
+
+	return fn(ctx)
+}
+
+// WithTargetHeld runs fn under the named apply target's advisory lock. See
+// storage.ApplyStore for the contract: unlike WithExclusiveTarget it refuses
+// nothing, so fn runs alongside the applies that already own the target, and
+// the lock only keeps the next apply write on the target waiting until fn
+// returns.
+func (s *applyStore) WithTargetHeld(ctx context.Context, database, dbType, environment string, fn func(context.Context) error) error {
+	if fn == nil {
+		return fmt.Errorf("work function is required to hold apply target %s/%s/%s", database, dbType, environment)
+	}
+	database = storage.CanonicalKey(database)
+	dbType = storage.CanonicalKey(dbType)
+	environment = storage.CanonicalKey(environment)
+	if !hasApplyTarget(database, dbType, environment) {
+		return fmt.Errorf("apply target %s/%s/%s is incomplete: database, type, and environment are all required to hold it", database, dbType, environment)
+	}
+
+	conn, lockName, err := acquireApplyTargetLockConn(ctx, s.db, s.locker, database, dbType, environment)
+	if err != nil {
+		return err
+	}
+	defer releaseApplyTargetLockConn(ctx, s.locker, conn, lockName, "hold apply target")
+
+	return fn(ctx)
+}
+
+// checkTargetUnclaimed reports whether any active apply other than this one
+// owns the target, as ErrActiveApplyExists.
+func (s *applyStore) checkTargetUnclaimed(ctx context.Context, conn *rebindConn, apply *storage.Apply, database, dbType, environment, deployment string) error {
+	tx, err := conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		return fmt.Errorf("begin exclusive target check for apply %d: %w", apply.ID, err)
+	}
+	defer rollbackTx(ctx, tx, "hold apply target")
+
+	deployments, err := operationDeploymentsForApply(ctx, tx, apply.ID)
+	if err != nil {
+		return err
+	}
+	deployments = append(deployments, deployment)
+	return checkNoActiveApplyForTargets(ctx, tx, s.dialect, database, dbType, environment, deployments, apply.ID)
+}
+
+// retryableExpiryLockName is the advisory lock that elects one instance to
+// expire retryable applies per pass. Instance-wide for the same reason as the
+// reaper's other sweeps: the pass scans every target's applies, so there is
+// nothing to scope it to. It is a separate lock so the sweeps never serialize on
+// each other.
+const retryableExpiryLockName = "schemabot_retryable_expiry"
+
+// retryableExpirySweep identifies the retryable-apply expiry sweep to the shared
+// election wrapper.
+var retryableExpirySweep = strandedSweep{
+	lockName: retryableExpiryLockName,
+	busy:     storage.ErrRetryableExpiryBusy,
+	subject:  "expired retryable applies",
+}
+
+// branchReconcileLockName elects the one instance that reconciles engine
+// branches each pass. The pass lists every PlanetScale database this process
+// executes against, so there is nothing to scope it to.
+const branchReconcileLockName = "schemabot_branch_reconcile"
+
+// branchReconcileSweep identifies the branch reconcile pass to the shared
+// election.
+var branchReconcileSweep = strandedSweep{
+	lockName: branchReconcileLockName,
+	busy:     storage.ErrBranchReconcileBusy,
+	subject:  "engine branches",
+}
+
+// WithBranchReconcileElection runs fn on the elected instance, holding the
+// lock until fn returns. See storage.ApplyStore for the contract.
+func (s *applyStore) WithBranchReconcileElection(ctx context.Context, fn func(context.Context) error) error {
+	if fn == nil {
+		return fmt.Errorf("work function is required to reconcile engine branches under election")
+	}
+	_, err := reapUnderElection(ctx, s.db, s.locker, branchReconcileSweep,
+		func(ctx context.Context) ([]struct{}, error) {
+			return nil, fn(ctx)
+		})
+	return err
+}
+
+// storageRetentionLockName elects the one instance that purges old rows from
+// SchemaBot's own tables each pass. One lock covers every table the purge
+// handles, so tables added later share a single election and never purge in
+// parallel with each other.
+const storageRetentionLockName = "schemabot_storage_retention"
+
+// storageRetentionSweep identifies the storage retention pass to the shared
+// election.
+var storageRetentionSweep = strandedSweep{
+	lockName: storageRetentionLockName,
+	busy:     storage.ErrStorageRetentionBusy,
+	subject:  "old storage rows",
+}
+
+// WithStorageRetentionElection runs fn on the elected instance, holding the
+// lock until fn returns. See storage.ApplyStore for the contract.
+func (s *applyStore) WithStorageRetentionElection(ctx context.Context, fn func(context.Context) error) error {
+	if fn == nil {
+		return fmt.Errorf("work function is required to purge old storage rows under election")
+	}
+	_, err := reapUnderElection(ctx, s.db, s.locker, storageRetentionSweep,
+		func(ctx context.Context) ([]struct{}, error) {
+			return nil, fn(ctx)
+		})
+	return err
+}
+
+// ExpireRetryable elects one instance per pass and expires under the lock. See
+// storage.ApplyStore for the contract.
+func (s *applyStore) ExpireRetryable(ctx context.Context, endedOperationStopTypes []string, limit int) ([]*storage.RetryableApplyExpiration, error) {
+	expired, err := reapUnderElection(ctx, s.db, s.locker, retryableExpirySweep,
+		func(ctx context.Context) ([]*storage.RetryableApplyExpiration, error) {
+			return s.expireRetryable(ctx, endedOperationStopTypes, limit)
+		})
+	if err == nil {
+		for _, result := range expired {
+			s.events.offerReapedApplyFinish(result.Apply)
+		}
+	}
+	return expired, err
+}
+
+// expireRetryable transitions failed_retryable applies that exhausted their
+// retry budget or recovery freshness window to permanent failed, without
+// electing an instance. ExpireRetryable is the entry point that holds the lock;
+// this is separate so the expiry itself can be exercised on its own.
+func (s *applyStore) expireRetryable(ctx context.Context, endedOperationStopTypes []string, limit int) ([]*storage.RetryableApplyExpiration, error) {
+	if limit <= 0 {
+		return nil, fmt.Errorf("expire retryable applies: limit must be positive, got %d", limit)
+	}
+
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return nil, fmt.Errorf("begin expire retryable applies transaction: %w", err)
 	}
 	defer rollbackTx(ctx, tx, "expire retryable applies")
 
+	// An apply is taken whole or not at all, and only when no driver holds an
+	// operation under it. The FOR UPDATE below takes the parent row, which
+	// serializes this against an apply-level claim but says nothing about an
+	// operation-level one: a driver holding only an operation lease never bumps
+	// the parent, so under fan-out the parent sits failed_retryable on one
+	// deployment's spent retry budget while a sibling deployment drives
+	// underneath it, and both selection arms reach it there — the budget arm as
+	// soon as the last redispatch consumes it, the freshness arm whenever that
+	// sibling's copy outlives the window, which is likeliest on exactly the
+	// tables that take longest.
+	//
+	// Writing that sibling's rows would be unrecoverable rather than merely
+	// wrong. A terminal stored task is the durable final answer the drive
+	// reconciles forward from (ST-4), so the live drive never moves it back: the
+	// healthy deployment settles failed on a verdict no driver wrote.
+	//
+	// Passing over the apply costs nothing but a pass. This runs as a sweep, so
+	// an apply it declines is offered again on the next one, once that drive has
+	// ended or its lease has gone stale.
+	undrivenApply := undrivenApplyGate(s.dialect)
+
+	// Oldest first, so a backlog drains in the order it accumulated rather than
+	// leaving the same tail unexpired every pass.
+	//
+	// The ordering rides an index on (state, updated_at) rather than sorting.
+	// That is what makes the LIMIT bound the work: without an index in the
+	// ordering's own direction the sort has to see every failed_retryable row
+	// before it can take the first page, so the lease gate below would be
+	// evaluated once per row in the state rather than once per row returned.
+	//
+	// An apply SchemaBot stopped because an operation ended before a deferred
+	// cutover is settled by SettleAppliesStoppedForEndedOperation instead. That
+	// settlement keeps the stopped operations' tasks stopped, with their saved
+	// work, where this one would fail them. An apply that sweep is about to
+	// stop is passed over too: its held operations may all be parked at the
+	// cutover, which leaves no driver to keep this pass off it, and expiring it
+	// first would fail the apply with those operations still holding their
+	// targets.
+	endedOperationStop, endedOperationStopArgs := "", []any(nil)
+	if len(endedOperationStopTypes) > 0 {
+		held, heldArgs := s.heldByEndedOperationSQL(endedOperationStopTypes)
+		endedOperationStop, endedOperationStopArgs = "AND NOT ("+held+")", heldArgs
+	}
+	args := append([]any{state.Apply.FailedRetryable}, retryBudgetSpentArgs()...)
+	args = append(args, retryableRecoveryFreshnessDays,
+		storage.ControlOperationStop, storage.ControlRequestPending, storage.EndedOperationStopCaller)
+	args = append(args, endedOperationStopArgs...)
+	args = append(args, limit)
 	rows, err := tx.QueryContext(ctx, `
 		SELECT `+applyColumns+`
 		FROM applies
 		WHERE state = ? AND (
-			attempt >= ?
+			`+retryBudgetSpentSQL+`
 			OR updated_at < `+s.dialect.RelativeTime(TimestampPrecisionDefault, BeforeCurrentTime, ParameterIntervalAmount(), IntervalDay)+`
 		)
+			AND NOT EXISTS (
+				SELECT 1 FROM apply_control_requests req
+				WHERE req.apply_id = applies.id AND req.operation = ? AND req.status = ? AND req.requested_by = ?
+			)
+			`+endedOperationStop+`
+			AND `+undrivenApply+`
+		ORDER BY updated_at
+		LIMIT ?
 		FOR UPDATE
-	`, state.Apply.FailedRetryable, maxRecoveryAttempts, retryableRecoveryFreshnessDays)
+	`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query expired retryable applies: %w", err)
 	}
@@ -2348,48 +3448,65 @@ func (s *applyStore) ExpireRetryable(ctx context.Context) ([]*storage.RetryableA
 		return nil, nil
 	}
 
+	// The selection is only a candidate scan: operation-only drivers never
+	// claim the parent. Lock their rows too and recheck leases so a claim or
+	// heartbeat that won after the scan causes the whole apply to be deferred.
+	// AttachOperationWithTasks locks the parent, so no new sibling can attach
+	// while we establish and hold this complete set of operation locks.
+	applies, err = s.lockUndrivenCandidates(ctx, tx, "retryable expiry", applies)
+	if err != nil {
+		return nil, err
+	}
+	if len(applies) == 0 {
+		if err := tx.Commit(); err != nil {
+			return nil, fmt.Errorf("commit deferred expire retryable applies: %w", err)
+		}
+		return nil, nil
+	}
+
+	budgetSpent, err := retryBudgetSpentApplies(ctx, tx, applies)
+	if err != nil {
+		return nil, err
+	}
 	applyIDs := make([]any, 0, len(applies))
 	expirations := make([]*storage.RetryableApplyExpiration, 0, len(applies))
 	for _, apply := range applies {
 		applyIDs = append(applyIDs, apply.ID)
 		expirations = append(expirations, &storage.RetryableApplyExpiration{
 			Apply:  apply,
-			Reason: retryableExpirationReason(apply),
+			Reason: retryableExpirationReason(budgetSpent[apply.ID]),
 		})
 	}
 
-	// Both task writes below take only rows whose operation no driver is part-way
-	// through driving. The FOR UPDATE above locks the parent applies row, which
-	// serializes this against an apply-level claim but says nothing about an
-	// operation-level one: a driver holding only an operation lease never bumps
-	// the parent, so under fan-out the parent sits failed_retryable on one
-	// deployment's spent retry budget while a sibling deployment drives
-	// underneath it, and both selection arms reach it there — the budget arm as
-	// soon as the last redispatch consumes it, the freshness arm whenever that
-	// sibling's copy outlives the window, which is likeliest on exactly the
-	// tables that take longest.
+	// The writes below carry no gate of their own, and each way a drive can be
+	// claimed is excluded by a different thing.
 	//
-	// Writing that sibling's rows would be unrecoverable rather than merely
-	// wrong. A terminal stored task is the durable final answer the drive
-	// reconciles forward from (ST-4), so the live drive never moves it back: the
-	// healthy deployment settles failed on a verdict no driver wrote.
+	// A parent-lease drive cannot start here. Starting one means first claiming
+	// its operation and then passing ClaimApplyByID. For an apply with no
+	// failed_retryable operation, the claim's predicate is the complement of
+	// this selection term for term: expiry takes attempt >= maxRecoveryAttempts
+	// OR a lapsed freshness window, and the claim's retryable clause requires
+	// attempt < maxRecoveryAttempts AND a live one. failed_retryable is also
+	// absent from claimableApplyStates(), so the claim's stale-lease clause
+	// cannot reach one either. That disjointness is pinned as a pair rather than
+	// per side — see
+	// TestApplyStore_ExpireRetryableAndTheParentClaimNeverAdmitTheSameApply.
+	// Once a failed_retryable operation has spent its own budget, expiry takes
+	// the apply whatever the parent's attempt reads, and the claim may still
+	// admit it: the operation's final redispatch spends its last attempt before
+	// the parent claim runs. The operation lease that redispatch holds is what
+	// excludes expiry then, through the lease gate rechecked above. The parent
+	// FOR UPDATE is the backstop: ClaimApplyByID reads the same row FOR UPDATE
+	// SKIP LOCKED, so a driver that had already taken an operation row releases
+	// that lease instead of driving it (reconcileUnclaimableParent).
 	//
-	// This is expiry's only pass at the apply — the write below takes it out of
-	// failed_retryable and its own selection never matches it again — so the gate
-	// is undrivenOperationGate rather than the reaper's unleasedOperationGate.
-	// The reaper's reading of the lease would shield an ordinary single-deployment
-	// apply for a staleness window after its last drive settled, and here that is
-	// not a deferral but the write not happening at all, leaving the apply's own
-	// tables reporting a retry that has already been given up on.
-	//
-	// A live sibling's rows are still the sibling's to finish, and if that drive
-	// dies the two task sweeps close them out against the verdict written below,
-	// which is a settled state and so their precondition (RC-1, RC-2). The sweeps
-	// mirror the parent's verdict rather than drawing the cancel/fail distinction
-	// below, so a pending row held by a live sibling settles failed rather than
-	// cancelled — coarser attribution, on a table queued under a deployment that
-	// was genuinely running.
-	undrivenOperation, undrivenOperationArgs := undrivenOperationGate(s.dialect)
+	// An operation-lease drive is excluded by the locks taken just above instead,
+	// because the parent FOR UPDATE says nothing about it: a multi-operation
+	// drive never calls ClaimApplyByID, and FindNextApplyOperation locks
+	// apply_operations while reading applies only inside EXISTS subqueries, which
+	// take no lock. Both the parent and every operation are now locked and the
+	// lease gate was rechecked under those locks, so claims and heartbeats cannot
+	// change operation ownership until these writes commit (OW-8, ST-4).
 
 	// A pending task never started: it was blocked behind the failure that made
 	// the apply retryable, so expiring the apply cancels it — mirroring how a
@@ -2398,13 +3515,11 @@ func (s *applyStore) ExpireRetryable(ctx context.Context) ([]*storage.RetryableA
 	// work.
 	cancelArgs := []any{state.Task.Cancelled, state.Task.Pending}
 	cancelArgs = append(cancelArgs, applyIDs...)
-	cancelArgs = append(cancelArgs, undrivenOperationArgs...)
 	_, err = tx.ExecContext(ctx, fmt.Sprintf(`
 		UPDATE tasks
 		SET state = ?, completed_at = COALESCE(completed_at, NOW()), updated_at = NOW()
 		WHERE state = ? AND apply_id IN (%s)
-			AND %s
-	`, placeholders(len(applyIDs)), undrivenOperation), cancelArgs...)
+	`, placeholders(len(applyIDs))), cancelArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("cancel pending tasks for expired retryable applies: %w", err)
 	}
@@ -2412,13 +3527,11 @@ func (s *applyStore) ExpireRetryable(ctx context.Context) ([]*storage.RetryableA
 	taskArgs := []any{state.Task.Failed}
 	taskArgs = append(taskArgs, stringArgs(state.TerminalTaskStates)...)
 	taskArgs = append(taskArgs, applyIDs...)
-	taskArgs = append(taskArgs, undrivenOperationArgs...)
 	_, err = tx.ExecContext(ctx, fmt.Sprintf(`
 		UPDATE tasks
 		SET state = ?, completed_at = COALESCE(completed_at, NOW()), updated_at = NOW()
 		WHERE state NOT IN (%s) AND apply_id IN (%s)
-			AND %s
-	`, placeholders(len(state.TerminalTaskStates)), placeholders(len(applyIDs)), undrivenOperation), taskArgs...)
+	`, placeholders(len(state.TerminalTaskStates)), placeholders(len(applyIDs))), taskArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("expire retryable tasks: %w", err)
 	}
@@ -2433,15 +3546,6 @@ func (s *applyStore) ExpireRetryable(ctx context.Context) ([]*storage.RetryableA
 	// rollout has already failed. Only failed_retryable rows are flipped — a
 	// successor parked at waiting_for_cutover is a healthy deployment that must
 	// still be allowed to cut over, so it is left untouched.
-	//
-	// This one carries no lease gate, unlike the task writes above, and the
-	// asymmetry is deliberate. A skipped failed_retryable operation would have no
-	// second writer: the operation reaper sweeps only pending rows, and this pass
-	// never revisits the apply because the write below takes it out of
-	// failed_retryable. It would sit there permanently, holding the very
-	// deployment-order gate this write exists to release. Task rows have the two
-	// task sweeps behind them, so skipping one defers the write rather than
-	// dropping it.
 	opArgs := append([]any{state.ApplyOperation.Failed, state.ApplyOperation.FailedRetryable}, applyIDs...)
 	_, err = tx.ExecContext(ctx, fmt.Sprintf(`
 		UPDATE apply_operations
@@ -2473,11 +3577,438 @@ func (s *applyStore) ExpireRetryable(ctx context.Context) ([]*storage.RetryableA
 	return expirations, nil
 }
 
-func retryableExpirationReason(apply *storage.Apply) storage.RetryableExpirationReason {
-	if apply.Attempt >= maxRecoveryAttempts {
+// ExpireRetryableOperations elects one instance per pass and expires under the
+// lock. See storage.ApplyStore for the contract.
+func (s *applyStore) ExpireRetryableOperations(ctx context.Context, limit int) ([]*storage.RetryableOperationExpiration, error) {
+	return reapUnderElection(ctx, s.db, s.locker, retryableExpirySweep,
+		func(ctx context.Context) ([]*storage.RetryableOperationExpiration, error) {
+			return s.expireRetryableOperations(ctx, limit)
+		})
+}
+
+// expireRetryableOperations transitions failed_retryable operation rows under
+// running_degraded applies whose retry budget or recovery freshness window is
+// spent to permanent failed, without electing an instance.
+// ExpireRetryableOperations is the entry point that holds the lock; this is
+// separate so the expiry itself can be exercised on its own.
+//
+// It is the degraded-rollout counterpart of expireRetryable. A rollout under
+// which one deployment halt-failed while another paused failed_retryable is
+// derived running_degraded, and the projection holds it there — nothing moves
+// the parent back to failed_retryable — so the paused row is the one piece of
+// retryable work expireRetryable's selection cannot see. This is the path that
+// retires the row once its retry budget is spent or its recovery window has
+// closed. Without it the row parks until an operator cancels, holding the
+// rollout open and blocking every deployment ordered behind it. The operation
+// claim's redispatch of the same row is this pass's complement: the claim
+// admits the row while it is within budget and its window and charges each
+// redispatch to the row's budget, so a paused row is either the claim's to
+// retry or this pass's to retire, never both and never neither.
+//
+// Only the paused rows and their tasks are written. The parent keeps its state
+// and heartbeat: once its last unsettled row has settled, the rollout
+// projection re-derives the parent from its operations and publishes the
+// verdict, which is the same path a drive takes when it settles the last row
+// itself.
+func (s *applyStore) expireRetryableOperations(ctx context.Context, limit int) ([]*storage.RetryableOperationExpiration, error) {
+	if limit <= 0 {
+		return nil, fmt.Errorf("expire retryable operations: limit must be positive, got %d", limit)
+	}
+
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return nil, fmt.Errorf("begin expire retryable operations transaction: %w", err)
+	}
+	defer rollbackTx(ctx, tx, "expire retryable operations")
+
+	// The same gate expireRetryable applies, for the same reason: a driver
+	// holding a sibling under this parent is live work whose rows this pass
+	// must not write over, and the parent FOR UPDATE alone says nothing about an
+	// operation-level lease. The eligibility arms read the same budget and the
+	// same window the operation claim reads when it redispatches a paused row
+	// under a degraded rollout, so a row this pass takes is one no claim would
+	// have admitted, and a row a claim would admit is never taken.
+	undrivenApply := undrivenApplyGate(s.dialect)
+
+	// The budget is each operation's own (retryBudgetSpentSQL), so the paused
+	// row's attempt is what decides the budget arm, as it does for
+	// expireRetryable. The window is the paused row's own as well: nothing
+	// writes the parent when a member pauses under a rollout that is already
+	// degraded, so the parent's clock would run from the failure that degraded
+	// it and a member that copied for longer than the window would be retired
+	// on its first pause. The row's updated_at is the lease heartbeat its last
+	// driver left, which is when that member last made progress. The window
+	// arm holds only once every paused row has aged past it, since every
+	// paused row under the apply is retired together.
+	args := append([]any{state.Apply.RunningDegraded}, retryBudgetSpentArgs()...)
+	args = append(args, state.ApplyOperation.FailedRetryable, retryableRecoveryFreshnessDays, state.ApplyOperation.FailedRetryable, limit)
+	rows, err := tx.QueryContext(ctx, `
+		SELECT `+applyColumns+`
+		FROM applies
+		WHERE state = ? AND (
+			`+retryBudgetSpentSQL+`
+			OR NOT EXISTS (
+				SELECT 1 FROM apply_operations fresh
+				WHERE fresh.apply_id = applies.id AND fresh.state = ?
+					AND fresh.updated_at >= `+s.dialect.RelativeTime(TimestampPrecisionDefault, BeforeCurrentTime, ParameterIntervalAmount(), IntervalDay)+`
+			)
+		)
+			AND EXISTS (
+				SELECT 1 FROM apply_operations paused
+				WHERE paused.apply_id = applies.id AND paused.state = ?
+			)
+			AND `+undrivenApply+`
+		ORDER BY updated_at
+		LIMIT ?
+		FOR UPDATE
+	`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("query degraded applies with expired retryable operations: %w", err)
+	}
+	applies, err := scanApplies(rows)
+	utils.CloseAndLog(rows)
+	if err != nil {
+		return nil, fmt.Errorf("scan degraded applies with expired retryable operations: %w", err)
+	}
+	if len(applies) == 0 {
+		if err := tx.Commit(); err != nil {
+			return nil, fmt.Errorf("commit empty expire retryable operations: %w", err)
+		}
+		return nil, nil
+	}
+
+	applies, err = s.lockUndrivenCandidates(ctx, tx, "retryable operation expiry", applies)
+	if err != nil {
+		return nil, err
+	}
+	if len(applies) == 0 {
+		if err := tx.Commit(); err != nil {
+			return nil, fmt.Errorf("commit deferred expire retryable operations: %w", err)
+		}
+		return nil, nil
+	}
+
+	budgetSpent, err := retryBudgetSpentApplies(ctx, tx, applies)
+	if err != nil {
+		return nil, err
+	}
+
+	// Every operation row of every remaining apply is now locked by this
+	// transaction, so the paused rows read here are the rows written below.
+	parentsByID := make(map[int64]*storage.Apply, len(applies))
+	applyIDs := make([]any, 0, len(applies))
+	for _, apply := range applies {
+		parentsByID[apply.ID] = apply
+		applyIDs = append(applyIDs, apply.ID)
+	}
+	pausedArgs := append([]any{state.ApplyOperation.FailedRetryable}, applyIDs...)
+	pausedRows, err := tx.QueryContext(ctx, fmt.Sprintf(`
+		SELECT %s
+		FROM apply_operations
+		WHERE state = ? AND apply_id IN (%s)
+		ORDER BY apply_id, id
+	`, applyOperationColumns, placeholders(len(applyIDs))), pausedArgs...)
+	if err != nil {
+		return nil, fmt.Errorf("query expired retryable operations of %d degraded applies: %w", len(applies), err)
+	}
+	paused, err := scanApplyOperations(pausedRows)
+	utils.CloseAndLog(pausedRows)
+	if err != nil {
+		return nil, fmt.Errorf("scan expired retryable operations of %d degraded applies: %w", len(applies), err)
+	}
+	operationIDs := make([]any, 0, len(paused))
+	expirations := make([]*storage.RetryableOperationExpiration, 0, len(paused))
+	pausedUnder := make(map[int64]bool, len(applies))
+	for _, op := range paused {
+		parent, ok := parentsByID[op.ApplyID]
+		if !ok {
+			return nil, fmt.Errorf("expire retryable operations: apply_operation %d belongs to apply %d, which was not selected", op.ID, op.ApplyID)
+		}
+		pausedUnder[parent.ID] = true
+		operationIDs = append(operationIDs, op.ID)
+		expirations = append(expirations, &storage.RetryableOperationExpiration{
+			Apply:     parent,
+			Operation: op,
+			Reason:    retryableExpirationReason(budgetSpent[parent.ID]),
+		})
+	}
+	// A candidate whose paused row settled between the selection and the lock
+	// scan lost a race with another writer, and that writer's outcome stands.
+	// It is left for the next pass to read afresh rather than failing the
+	// batch over an apply that has nothing left to retire.
+	for _, apply := range applies {
+		if !pausedUnder[apply.ID] {
+			slog.WarnContext(ctx, "expire retryable operations: the paused operation settled between the selection and the lock scan; the rollout is read again on the next pass",
+				apply.LogAttrs()...)
+		}
+	}
+	if len(paused) == 0 {
+		if err := tx.Commit(); err != nil {
+			return nil, fmt.Errorf("commit expire retryable operations with nothing left to retire: %w", err)
+		}
+		return nil, nil
+	}
+
+	// Tasks settle the way expireRetryable settles them, scoped to the paused
+	// rows: a pending task was queued behind the failure and is cancelled, and
+	// anything else still open is failed. A sibling's tasks are never reached,
+	// because every task under a multi-operation apply carries the operation it
+	// belongs to.
+	cancelArgs := []any{state.Task.Cancelled, state.Task.Pending}
+	cancelArgs = append(cancelArgs, operationIDs...)
+	_, err = tx.ExecContext(ctx, fmt.Sprintf(`
+		UPDATE tasks
+		SET state = ?, completed_at = COALESCE(completed_at, NOW()), updated_at = NOW()
+		WHERE state = ? AND apply_operation_id IN (%s)
+	`, placeholders(len(operationIDs))), cancelArgs...)
+	if err != nil {
+		return nil, fmt.Errorf("cancel pending tasks for expired retryable operations: %w", err)
+	}
+
+	taskArgs := []any{state.Task.Failed}
+	taskArgs = append(taskArgs, stringArgs(state.TerminalTaskStates)...)
+	taskArgs = append(taskArgs, operationIDs...)
+	_, err = tx.ExecContext(ctx, fmt.Sprintf(`
+		UPDATE tasks
+		SET state = ?, completed_at = COALESCE(completed_at, NOW()), updated_at = NOW()
+		WHERE state NOT IN (%s) AND apply_operation_id IN (%s)
+	`, placeholders(len(state.TerminalTaskStates)), placeholders(len(operationIDs))), taskArgs...)
+	if err != nil {
+		return nil, fmt.Errorf("expire tasks of retryable operations: %w", err)
+	}
+
+	opArgs := []any{state.ApplyOperation.Failed, state.ApplyOperation.FailedRetryable}
+	opArgs = append(opArgs, operationIDs...)
+	_, err = tx.ExecContext(ctx, fmt.Sprintf(`
+		UPDATE apply_operations
+		SET state = ?, completed_at = COALESCE(completed_at, NOW()), updated_at = NOW()
+		WHERE state = ? AND id IN (%s)
+	`, placeholders(len(operationIDs))), opArgs...)
+	if err != nil {
+		return nil, fmt.Errorf("expire retryable operations: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit expire retryable operations: %w", err)
+	}
+	now := time.Now()
+	for _, op := range paused {
+		op.State = state.ApplyOperation.Failed
+		op.CompletedAt = &now
+		op.UpdatedAt = now
+	}
+	return expirations, nil
+}
+
+// lockUndrivenCandidates narrows a candidate set whose parent rows tx already
+// holds FOR UPDATE to the applies whose complete operation set could be locked
+// and still reads as undriven under those locks. The order of the candidates
+// is preserved. purpose names the caller's transaction in errors.
+func (s *applyStore) lockUndrivenCandidates(ctx context.Context, tx *rebindTx, purpose string, candidates []*storage.Apply) ([]*storage.Apply, error) {
+	candidateIDs := make([]int64, 0, len(candidates))
+	for _, apply := range candidates {
+		candidateIDs = append(candidateIDs, apply.ID)
+	}
+	undriven, err := s.lockUndrivenApplies(ctx, tx, purpose, candidateIDs)
+	if err != nil {
+		return nil, err
+	}
+	eligible := make([]*storage.Apply, 0, len(candidates))
+	for _, apply := range candidates {
+		if undriven[apply.ID] {
+			eligible = append(eligible, apply)
+		}
+	}
+	return eligible, nil
+}
+
+// lockUndrivenApplies requires every parent row to be locked by tx. It reports,
+// per apply, whether that apply's complete operation set could be locked and
+// still reads as undriven afterwards. The decision stays per apply: one
+// candidate holding a live operation lease defers itself and nothing else.
+//
+// SKIP LOCKED avoids waiting for a claim that holds an operation and needs the
+// parent to consume retry budget: waiting here would invert that lock order.
+// A row a claim holds is therefore absent from the lock scan rather than waited
+// on, which is why the locked rows are counted against a separate total instead
+// of being trusted as the whole set — an aggregate over the same statement
+// would only ever see the rows the lock succeeded on.
+//
+// The lock scan imposes no ordering. Its rows are only counted per apply, and
+// SKIP LOCKED means no lock here ever waits, so acquisition order cannot form a
+// cycle. Ordering it would only add a sort of the whole candidate set, taken
+// while the blocking parent locks are held.
+//
+// Three statements over the whole candidate set rather than three per candidate:
+// the expiry transaction holds blocking parent locks for as long as this runs,
+// and AttachOperationWithTasks waits on those, so the cost of the recheck is
+// paid by anything attaching an operation to one of these applies. Errors carry
+// the candidate count rather than an apply id because the pass is one
+// transaction — a failure rolls the whole batch back, so no single apply is the
+// one that failed. purpose names the caller's transaction in those errors.
+func (s *applyStore) lockUndrivenApplies(ctx context.Context, tx *rebindTx, purpose string, applyIDs []int64) (map[int64]bool, error) {
+	undriven := make(map[int64]bool, len(applyIDs))
+	if len(applyIDs) == 0 {
+		return undriven, nil
+	}
+	args := make([]any, 0, len(applyIDs))
+	for _, id := range applyIDs {
+		args = append(args, id)
+	}
+	in := placeholders(len(applyIDs))
+
+	locked := make(map[int64]int, len(applyIDs))
+	rows, err := tx.QueryContext(ctx, fmt.Sprintf(`
+		SELECT apply_id FROM apply_operations
+		WHERE apply_id IN (%s)
+		FOR UPDATE SKIP LOCKED
+	`, in), args...)
+	if err != nil {
+		return nil, fmt.Errorf("lock operations for %s of %d applies: %w", purpose, len(applyIDs), err)
+	}
+	for rows.Next() {
+		var applyID int64
+		if err := rows.Scan(&applyID); err != nil {
+			utils.CloseAndLog(rows)
+			return nil, fmt.Errorf("scan locked operation for %s of %d applies: %w", purpose, len(applyIDs), err)
+		}
+		locked[applyID]++
+	}
+	err = rows.Err()
+	utils.CloseAndLog(rows)
+	if err != nil {
+		return nil, fmt.Errorf("read locked operations for %s of %d applies: %w", purpose, len(applyIDs), err)
+	}
+
+	total := make(map[int64]int, len(applyIDs))
+	totalRows, err := tx.QueryContext(ctx, fmt.Sprintf(`
+		SELECT apply_id, COUNT(*) FROM apply_operations
+		WHERE apply_id IN (%s)
+		GROUP BY apply_id
+	`, in), args...)
+	if err != nil {
+		return nil, fmt.Errorf("count operations for %s of %d applies: %w", purpose, len(applyIDs), err)
+	}
+	for totalRows.Next() {
+		var applyID int64
+		var count int
+		if err := totalRows.Scan(&applyID, &count); err != nil {
+			utils.CloseAndLog(totalRows)
+			return nil, fmt.Errorf("scan operation count for %s of %d applies: %w", purpose, len(applyIDs), err)
+		}
+		total[applyID] = count
+	}
+	err = totalRows.Err()
+	utils.CloseAndLog(totalRows)
+	if err != nil {
+		return nil, fmt.Errorf("read operation counts for %s of %d applies: %w", purpose, len(applyIDs), err)
+	}
+
+	// The bound inside the gate repeats the candidate list, so its placeholders
+	// are bound a second time.
+	gateArgs := make([]any, 0, len(args)*2)
+	gateArgs = append(gateArgs, args...)
+	gateArgs = append(gateArgs, args...)
+
+	unleased := make(map[int64]bool, len(applyIDs))
+	gateRows, err := tx.QueryContext(ctx, fmt.Sprintf(`
+		SELECT id FROM applies
+		WHERE id IN (%s) AND %s
+	`, in, undrivenApplyGateBoundedTo(s.dialect, in)), gateArgs...)
+	if err != nil {
+		return nil, fmt.Errorf("recheck operation leases for %s of %d applies: %w", purpose, len(applyIDs), err)
+	}
+	for gateRows.Next() {
+		var applyID int64
+		if err := gateRows.Scan(&applyID); err != nil {
+			utils.CloseAndLog(gateRows)
+			return nil, fmt.Errorf("scan lease recheck for %s of %d applies: %w", purpose, len(applyIDs), err)
+		}
+		unleased[applyID] = true
+	}
+	err = gateRows.Err()
+	utils.CloseAndLog(gateRows)
+	if err != nil {
+		return nil, fmt.Errorf("read lease recheck for %s of %d applies: %w", purpose, len(applyIDs), err)
+	}
+
+	// An apply with no operations has nothing to lock and nothing holding a
+	// lease over it, so both counts are zero and the gate admits it.
+	for _, id := range applyIDs {
+		undriven[id] = locked[id] == total[id] && unleased[id]
+	}
+	return undriven, nil
+}
+
+func retryableExpirationReason(budgetSpent bool) storage.RetryableExpirationReason {
+	if budgetSpent {
 		return storage.RetryableExpirationAttemptBudget
 	}
 	return storage.RetryableExpirationRecoveryWindow
+}
+
+// retryBudgetSpentSQL, correlated to an applies row, holds when the apply's
+// retry budget is spent. The budget is each operation's own, so it is spent
+// when a failed_retryable operation has used all of its retries, which no
+// redispatch can then run again, whatever the apply's attempt reads: the
+// operation's attempt advances when it is claimed, before the parent claim
+// that raises the apply's, so a parent claim that then fails leaves the apply
+// behind. With no failed_retryable operation, the apply's own attempt decides.
+// A sibling that spent its retries and then succeeded raises the apply's
+// attempt, which records the highest of any operation, but spends nothing for
+// a failed_retryable operation that has retries left. Bind it with
+// retryBudgetSpentArgs.
+const retryBudgetSpentSQL = `(
+	EXISTS (
+		SELECT 1 FROM apply_operations o
+		WHERE o.apply_id = applies.id AND o.state = ? AND o.attempt >= ?
+	)
+	OR (
+		applies.attempt >= ?
+		AND NOT EXISTS (
+			SELECT 1 FROM apply_operations o
+			WHERE o.apply_id = applies.id AND o.state = ? AND o.attempt < ?
+		)
+	)
+)`
+
+// retryBudgetSpentArgs returns the arguments retryBudgetSpentSQL binds, in
+// placeholder order.
+func retryBudgetSpentArgs() []any {
+	return []any{
+		state.ApplyOperation.FailedRetryable, maxRecoveryAttempts,
+		maxRecoveryAttempts,
+		state.ApplyOperation.FailedRetryable, maxRecoveryAttempts,
+	}
+}
+
+// retryBudgetSpentApplies reports which of applies have spent their retry
+// budget (retryBudgetSpentSQL), so an expiry can say whether the budget or
+// the recovery window ended the apply.
+func retryBudgetSpentApplies(ctx context.Context, tx *rebindTx, applies []*storage.Apply) (map[int64]bool, error) {
+	args := retryBudgetSpentArgs()
+	for _, apply := range applies {
+		args = append(args, apply.ID)
+	}
+	rows, err := tx.QueryContext(ctx, fmt.Sprintf(`
+		SELECT id FROM applies
+		WHERE `+retryBudgetSpentSQL+` AND id IN (%s)
+	`, placeholders(len(applies))), args...)
+	if err != nil {
+		return nil, fmt.Errorf("read which expiring applies spent their retry budget: %w", err)
+	}
+	defer utils.CloseAndLog(rows)
+	spent := make(map[int64]bool, len(applies))
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan expiring apply that spent its retry budget: %w", err)
+		}
+		spent[id] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read which expiring applies spent their retry budget: %w", err)
+	}
+	return spent, nil
 }
 
 // GetByDatabase returns applies for a specific database and optionally filtered by dbType and environment.
@@ -2512,21 +4043,70 @@ func (s *applyStore) GetByDatabase(ctx context.Context, database, dbType, enviro
 	return scanApplies(rows)
 }
 
+// GetLatestByDatabase returns the most recently created apply for a database,
+// or nil when it has none. An empty dbType or environment is not used as a
+// filter. Applies created in the same instant are ordered by id, so the answer
+// does not depend on how the database breaks the tie.
+func (s *applyStore) GetLatestByDatabase(ctx context.Context, database, dbType, environment string) (*storage.Apply, error) {
+	database = storage.CanonicalKey(database)
+	dbType = storage.CanonicalKey(dbType)
+	environment = storage.CanonicalKey(environment)
+
+	query := `
+		SELECT ` + applyColumns + `
+		FROM applies
+		WHERE database_name = ?`
+	args := []any{database}
+
+	if dbType != "" {
+		query += " AND database_type = ?"
+		args = append(args, dbType)
+	}
+	if environment != "" {
+		query += " AND environment = ?"
+		args = append(args, environment)
+	}
+	query += " ORDER BY created_at DESC, id DESC LIMIT 1"
+
+	apply, err := scanApply(s.db.QueryRowContext(ctx, query, args...))
+	if err != nil {
+		return nil, fmt.Errorf("query latest apply for database %s: %w", database, err)
+	}
+	return apply, nil
+}
+
 // FindMissingSummaryComment returns GitHub-backed applies that reached a
 // terminal state recently but whose progress comment was never followed by a
-// summary comment. Used to post missing summaries after restart.
+// summary comment. Used by summary reconciliation to post missing summaries.
 //
-// Three forms of "missing" qualify: no summary marker at all (the publisher
+// Four forms of "missing" qualify: no summary marker at all (the publisher
 // never ran); a superseded marker (a stop's summary consumed by a resume
 // rotation, so the summary for the current terminal state was never posted);
-// and a summary claim sentinel (github_comment_id = 0) stale for longer than
+// a posted marker whose summarized state is not the apply's state (a stop's
+// summary still active when the started apply reached its next terminal
+// state, or one a resume rotated past after it did); and a summary claim sentinel (github_comment_id = 0) stale for longer than
 // storage.SummaryClaimStaleAfter (the publisher claimed, then crashed before
 // posting). A fresh sentinel is an in-flight publish and is left alone.
 //
-// Recency is judged per state family: most terminal states stamp completed_at,
-// but a stopped apply is resumable and keeps completed_at NULL, so it qualifies
-// by updated_at instead.
-func (s *applyStore) FindMissingSummaryComment(ctx context.Context) ([]*storage.Apply, error) {
+// Recency (storage.MissingSummaryLookback) and the settledFor floor are judged
+// per state family: most terminal states stamp completed_at, but a stopped
+// apply is resumable and keeps completed_at NULL, so it qualifies by updated_at
+// instead.
+func (s *applyStore) FindMissingSummaryComment(ctx context.Context, settledFor time.Duration, limit int) ([]*storage.Apply, error) {
+	// The settle floor compares the same timestamp recency does: completed_at
+	// for most terminal states, updated_at for a resumable stop.
+	settled := "TRUE"
+	var settledArgs []any
+	if settledFor > 0 {
+		settledBefore := s.dialect.RelativeTime(TimestampPrecisionDefault, BeforeCurrentTime, ParameterIntervalAmount(), IntervalSecond)
+		settled = "((a.state = ? AND a.updated_at <= " + settledBefore + ") OR (a.state != ? AND a.completed_at <= " + settledBefore + "))"
+		seconds := int64(settledFor / time.Second)
+		settledArgs = []any{state.Apply.Stopped, seconds, state.Apply.Stopped, seconds}
+	}
+	args := []any{state.Apply.Completed, state.Apply.Failed, state.Apply.Reverted, state.Apply.Cancelled,
+		state.Apply.Stopped, int64(storage.SummaryClaimStaleAfter.Seconds())}
+	args = append(args, settledArgs...)
+	args = append(args, limit)
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT `+applyColumnsForApplyAlias+`
 		FROM applies a
@@ -2536,19 +4116,21 @@ func (s *applyStore) FindMissingSummaryComment(ctx context.Context) ([]*storage.
 		  AND a.pull_request > 0
 		  AND a.installation_id > 0
 		  AND (
-			(a.state IN (?, ?, ?, ?) AND a.completed_at > `+s.dialect.RelativeTime(TimestampPrecisionDefault, BeforeCurrentTime, LiteralIntervalAmount(1), IntervalHour)+`)
-			OR (a.state = ? AND a.updated_at > `+s.dialect.RelativeTime(TimestampPrecisionDefault, BeforeCurrentTime, LiteralIntervalAmount(1), IntervalHour)+`)
+			(a.state IN (?, ?, ?, ?) AND a.completed_at > `+s.dialect.RelativeTime(TimestampPrecisionDefault, BeforeCurrentTime, LiteralIntervalAmount(missingSummaryLookbackHours), IntervalHour)+`)
+			OR (a.state = ? AND a.updated_at > `+s.dialect.RelativeTime(TimestampPrecisionDefault, BeforeCurrentTime, LiteralIntervalAmount(missingSummaryLookbackHours), IntervalHour)+`)
 		  )
 		  AND (
 			acs.id IS NULL
 			OR acs.superseded_at IS NOT NULL
+			OR (acs.github_comment_id != 0 AND acs.summarized_state IS NOT NULL AND acs.summarized_state != a.state)
 			OR (acs.github_comment_id = 0 AND acs.updated_at < `+s.dialect.RelativeTime(TimestampPrecisionDefault, BeforeCurrentTime, ParameterIntervalAmount(), IntervalSecond)+`)
 		  )
+		  AND `+settled+`
 		ORDER BY a.updated_at DESC
-	`, state.Apply.Completed, state.Apply.Failed, state.Apply.Reverted, state.Apply.Cancelled,
-		state.Apply.Stopped, int64(storage.SummaryClaimStaleAfter.Seconds()))
+		LIMIT ?
+	`, args...)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("find terminal applies missing a summary comment: %w", err)
 	}
 	defer utils.CloseAndLog(rows)
 
@@ -2556,11 +4138,64 @@ func (s *applyStore) FindMissingSummaryComment(ctx context.Context) ([]*storage.
 	for rows.Next() {
 		apply, err := scanApplyInto(rows)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("scan terminal apply missing a summary comment: %w", err)
 		}
 		applies = append(applies, apply)
 	}
-	return applies, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate terminal applies missing a summary comment: %w", err)
+	}
+	return applies, nil
+}
+
+// missingSummaryLookbackHours is storage.MissingSummaryLookback in the whole
+// hours the interval literal takes.
+const missingSummaryLookbackHours = uint64(storage.MissingSummaryLookback / time.Hour)
+
+// FindTerminalWithInProgressCheck returns terminal applies whose stored check
+// state still names them as the in-progress apply. The newer-apply guard
+// mirrors CompleteForApply's, so an apply the refresh could not complete is
+// never returned.
+func (s *applyStore) FindTerminalWithInProgressCheck(ctx context.Context, limit int) ([]*storage.Apply, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT `+applyColumnsForApplyAlias+`
+		FROM checks c
+		JOIN applies a ON a.id = c.apply_id
+		WHERE c.status = ?
+		  AND a.repository != ''
+		  AND a.pull_request > 0
+		  AND a.installation_id > 0
+		  AND a.state IN (?, ?, ?, ?)
+		  AND NOT EXISTS (
+		    SELECT 1
+		    FROM applies newer
+		    WHERE newer.repository = c.repository
+		      AND newer.pull_request = c.pull_request
+		      AND newer.environment = c.environment
+		      AND newer.database_type = c.database_type
+		      AND newer.database_name = c.database_name
+		      AND newer.id > a.id
+		  )
+		ORDER BY a.updated_at DESC
+		LIMIT ?
+	`, checkStatusInProgress, state.Apply.Completed, state.Apply.Failed, state.Apply.Reverted, state.Apply.Cancelled, limit)
+	if err != nil {
+		return nil, fmt.Errorf("find terminal applies with in-progress stored check state: %w", err)
+	}
+	defer utils.CloseAndLog(rows)
+
+	var applies []*storage.Apply
+	for rows.Next() {
+		apply, err := scanApplyInto(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan terminal apply with in-progress stored check state: %w", err)
+		}
+		applies = append(applies, apply)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate terminal applies with in-progress stored check state: %w", err)
+	}
+	return applies, nil
 }
 
 // GetByPR returns all applies for a PR.
@@ -2606,74 +4241,6 @@ func (s *applyStore) ExistsForDatabaseHead(ctx context.Context, repo string, pr 
 		return false, fmt.Errorf("check applies for %s#%d database %s (%s) head %s: %w", repo, pr, database, databaseType, headSHA, err)
 	}
 	return exists, nil
-}
-
-// Delete removes an apply by ID, along with its per-deployment
-// apply_operations rows, in a single transaction. Deleting the children
-// transactionally prevents orphan operation rows that the operator claim loop
-// would otherwise re-claim forever (their parent lookup returns nil).
-func (s *applyStore) Delete(ctx context.Context, id int64) error {
-	const opName = "delete apply"
-	writeTx, err := beginApplyWriteTx(ctx, s.db, opName)
-	if err != nil {
-		return err
-	}
-	defer writeTx.close(ctx, opName)
-
-	if _, err := writeTx.tx.ExecContext(ctx, `
-		DELETE FROM apply_operations WHERE apply_id = ?
-	`, id); err != nil {
-		return fmt.Errorf("delete apply_operations for apply %d: %w", id, err)
-	}
-
-	result, err := writeTx.tx.ExecContext(ctx, `
-		DELETE FROM applies WHERE id = ?
-	`, id)
-	if err != nil {
-		return fmt.Errorf("delete apply %d: %w", id, err)
-	}
-	if err := checkRowsAffected(result, storage.ErrApplyNotFound); err != nil {
-		return err
-	}
-
-	if err := writeTx.commit(); err != nil {
-		return fmt.Errorf("commit delete apply %d: %w", id, err)
-	}
-	return nil
-}
-
-// DeleteByPR removes all applies for a PR, along with their per-deployment
-// apply_operations rows, in a single transaction. Deleting the children
-// transactionally prevents orphan operation rows that the operator claim loop
-// would otherwise re-claim forever (their parent lookup returns nil).
-func (s *applyStore) DeleteByPR(ctx context.Context, repo string, pr int) error {
-	repo = storage.CanonicalKey(repo)
-
-	const opName = "delete applies by PR"
-	writeTx, err := beginApplyWriteTx(ctx, s.db, opName)
-	if err != nil {
-		return err
-	}
-	defer writeTx.close(ctx, opName)
-
-	deleteOperations := s.dialect.JoinedDelete(
-		"apply_operations", "ao", "applies", "a", "a.id = ao.apply_id",
-		"a.repository = ? AND a.pull_request = ?",
-	)
-	if _, err := writeTx.tx.ExecContext(ctx, deleteOperations, repo, pr); err != nil {
-		return fmt.Errorf("delete apply_operations for PR %s#%d: %w", repo, pr, err)
-	}
-
-	if _, err := writeTx.tx.ExecContext(ctx, `
-		DELETE FROM applies WHERE repository = ? AND pull_request = ?
-	`, repo, pr); err != nil {
-		return fmt.Errorf("delete applies for PR %s#%d: %w", repo, pr, err)
-	}
-
-	if err := writeTx.commit(); err != nil {
-		return fmt.Errorf("commit delete applies for PR %s#%d: %w", repo, pr, err)
-	}
-	return nil
 }
 
 // scanApply scans a single apply row, returning nil if not found.

@@ -3,10 +3,12 @@ package api
 import (
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 
 	"github.com/block/schemabot/pkg/apitypes"
-	"github.com/block/schemabot/pkg/ddl"
+	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/proto/ternconv"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/storage"
@@ -39,7 +41,19 @@ func protoPulledNamespacesToAPI(namespaces map[string]*ternv1.PulledNamespace) m
 			Artifacts:        artifacts,
 			NamespaceCatalog: protoNamespaceCatalogToAPI(pulled.NamespaceCatalog),
 			TableCatalog:     protoTableCatalogToAPI(pulled.TableCatalog),
+			SkippedTables:    protoSkippedTablesToAPI(pulled.SkippedTables),
 		}
+	}
+	return result
+}
+
+func protoSkippedTablesToAPI(skipped []*ternv1.SkippedTable) []apitypes.SkippedTable {
+	if len(skipped) == 0 {
+		return nil
+	}
+	result := make([]apitypes.SkippedTable, 0, len(skipped))
+	for _, table := range skipped {
+		result = append(result, apitypes.SkippedTable{Table: table.GetTable(), Reason: table.GetReason()})
 	}
 	return result
 }
@@ -167,15 +181,39 @@ func protoSchemaFilesToAPI(sf map[string]*ternv1.SchemaFiles) map[string]*apityp
 // field crosses the boundary with one edit.
 func tableChangeResponseFromProto(t *ternv1.TableChange) *apitypes.TableChangeResponse {
 	return &apitypes.TableChangeResponse{
-		TableName:     t.TableName,
-		Namespace:     t.Namespace,
-		DDL:           t.Ddl,
-		ChangeType:    protoChangeTypeToOperation(t.ChangeType),
-		IsUnsafe:      t.IsUnsafe,
-		UnsafeReason:  t.UnsafeReason,
-		ExecutionMode: t.ExecutionMode,
-		ModeReason:    t.ModeReason,
+		TableName:        t.TableName,
+		Namespace:        t.Namespace,
+		DDL:              t.Ddl,
+		ChangeType:       protoChangeTypeToOperation(t.ChangeType),
+		IsUnsafe:         t.IsUnsafe,
+		UnsafeReason:     t.UnsafeReason,
+		ExecutionMode:    t.ExecutionMode,
+		ModeReason:       t.ModeReason,
+		EstimatedRows:    t.EstimatedRows,
+		ShardCount:       int(t.ShardCount),
+		LargestShardRows: t.LargestShardRows,
+		EstimatedBytes:   t.EstimatedBytes,
+		CollationChanges: collationChangesFromProto(t.CollationChanges),
 	}
+}
+
+func collationChangesFromProto(changes []*ternv1.CollationChange) []apitypes.CollationChange {
+	if len(changes) == 0 {
+		return nil
+	}
+	out := make([]apitypes.CollationChange, len(changes))
+	for i, c := range changes {
+		out[i] = apitypes.CollationChange{
+			Column:         c.GetColumn(),
+			From:           c.GetFromCollation(),
+			To:             c.GetToCollation(),
+			Case:           c.GetCaseComparison(),
+			TrailingSpaces: c.GetTrailingSpaceComparison(),
+			CanMergeValues: c.GetCanMergeValues(),
+			UniqueIndexes:  c.GetUniqueIndexes(),
+		}
+	}
+	return out
 }
 
 // planResponseFromProto converts a protobuf PlanResponse to an HTTP PlanResponse.
@@ -196,6 +234,9 @@ func planResponseFromProto(resp *ternv1.PlanResponse) *apitypes.PlanResponse {
 		apiSC := &apitypes.SchemaChangeResponse{
 			Namespace: sc.Namespace,
 			Metadata:  sc.Metadata,
+		}
+		for _, b := range sc.GetRollbackBlockers() {
+			apiSC.RollbackBlockers = append(apiSC.RollbackBlockers, apitypes.SkippedTable{Table: b.GetTable(), Reason: b.GetReason()})
 		}
 		for _, t := range sc.TableChanges {
 			apiSC.TableChanges = append(apiSC.TableChanges, tableChangeResponseFromProto(t))
@@ -237,8 +278,140 @@ func planResponseFromProto(resp *ternv1.PlanResponse) *apitypes.PlanResponse {
 	}
 
 	httpResp.ExistingCopies = existingCopiesFromProto(resp.ExistingCopies)
+	httpResp.ExemptTables = exemptTablesFromProto(resp.ExemptTables)
+	httpResp.UnmatchedDropTables = resp.GetUnmatchedDropTables()
 
 	return httpResp
+}
+
+func exemptTablesFromProto(groups []*ternv1.ExemptTables) []*apitypes.ExemptTablesResponse {
+	result := make([]*apitypes.ExemptTablesResponse, 0, len(groups))
+	for _, group := range groups {
+		if group == nil {
+			continue
+		}
+		result = append(result, &apitypes.ExemptTablesResponse{
+			Namespace: group.Namespace,
+			Tables:    group.Tables,
+			Reason:    group.Reason,
+		})
+	}
+	return result
+}
+
+// withheldTablesFromProto returns the live tables a plan reports it withheld
+// on the repository's instruction, across every namespace and sorted. The
+// planner exempts tables for reasons of its own as well — an engine's archive
+// naming convention — and only the config's own exclusions answer whether a
+// configured entry matched anything.
+func withheldTablesFromProto(groups []*ternv1.ExemptTables) []string {
+	var tables []string
+	for _, group := range groups {
+		if group == nil || group.Reason != engine.ExemptReasonIgnoreTables {
+			continue
+		}
+		tables = append(tables, group.Tables...)
+	}
+	slices.Sort(tables)
+	return slices.Compact(tables)
+}
+
+// splitEntriesSkippedByNaming separates, from ignore_tables entries that
+// withheld nothing, the ones naming a live table the planner already skips by
+// a naming convention, such as a "_" table on MySQL. Those entries did reach a
+// table; they are redundant rather than mistaken, and the plan discloses the
+// table under the convention.
+func splitEntriesSkippedByNaming(unmatched []string, groups []*ternv1.ExemptTables) (stillUnmatched, redundant []string) {
+	skipped := make(map[string]bool)
+	for _, group := range groups {
+		if group == nil || group.Reason == engine.ExemptReasonIgnoreTables {
+			continue
+		}
+		for _, table := range group.Tables {
+			skipped[table] = true
+		}
+	}
+	for _, entry := range unmatched {
+		if skipped[entry] {
+			redundant = append(redundant, entry)
+			continue
+		}
+		stillUnmatched = append(stillUnmatched, entry)
+	}
+	return stillUnmatched, redundant
+}
+
+// plannedDropsWithheldBy returns the tables the plan proposes dropping, in its
+// namespace changes or its per-shard changes, that ignored withholds, sorted. A
+// planner that honored the config never sees those tables, so any such drop
+// comes from one that was never shown the exclusion, or could not read it.
+func plannedDropsWithheldBy(changes []*ternv1.SchemaChange, shards []*ternv1.ShardPlan, ignored engine.IgnoredTables) []string {
+	if ignored.Empty() {
+		return nil
+	}
+	var dropped []string
+	for _, drop := range plannedTableDrops(changes, shards) {
+		if ignored.Withholds(drop.table) {
+			dropped = append(dropped, drop.table)
+		}
+	}
+	slices.Sort(dropped)
+	return slices.Compact(dropped)
+}
+
+// dropTablesEntriesStillSkipped returns, in the order the config lists them,
+// the drop_tables entries the plan does not drop although it still discloses
+// them as tables the planner skips by a naming convention. A planner that read
+// drop_tables would have dropped such a table instead of skipping it, so these
+// entries reached a data plane that did not apply the list.
+func dropTablesEntriesStillSkipped(entries []string, changes []*ternv1.SchemaChange, shards []*ternv1.ShardPlan, groups []*ternv1.ExemptTables) []string {
+	if len(entries) == 0 {
+		return nil
+	}
+	skipped := make(map[string]bool)
+	for _, group := range groups {
+		if group == nil || group.Reason == engine.ExemptReasonIgnoreTables {
+			continue
+		}
+		for _, table := range group.Tables {
+			skipped[table] = true
+		}
+	}
+	dropped := make(map[string]bool)
+	for _, drop := range plannedTableDrops(changes, shards) {
+		dropped[drop.table] = true
+	}
+	var stillSkipped []string
+	for _, entry := range entries {
+		if skipped[entry] && !dropped[entry] && !slices.Contains(stillSkipped, entry) {
+			stillSkipped = append(stillSkipped, entry)
+		}
+	}
+	return stillSkipped
+}
+
+// dropTablesEntriesUnmatched returns, in the order the config lists them, the
+// drop_tables entries the plan neither drops nor still skips by a naming
+// convention: entries naming no live table on the target, ordinarily because
+// the drop already landed or the entry has a typo. stillSkipped is what
+// dropTablesEntriesStillSkipped reported, which is a different answer and is
+// left out here.
+func dropTablesEntriesUnmatched(entries, stillSkipped []string, changes []*ternv1.SchemaChange, shards []*ternv1.ShardPlan) []string {
+	if len(entries) == 0 {
+		return nil
+	}
+	dropped := make(map[string]bool)
+	for _, drop := range plannedTableDrops(changes, shards) {
+		dropped[drop.table] = true
+	}
+	var unmatched []string
+	for _, entry := range entries {
+		if dropped[entry] || slices.Contains(stillSkipped, entry) || slices.Contains(unmatched, entry) {
+			continue
+		}
+		unmatched = append(unmatched, entry)
+	}
+	return unmatched
 }
 
 // existingCopiesFromProto carries the target's unfinished copies through to the
@@ -292,7 +465,11 @@ func protoChangesToNamespaces(changes []*ternv1.SchemaChange, schemaFiles map[st
 				nsData.OriginalFiles = map[string]string{}
 			}
 		}
+		for _, b := range sc.GetRollbackBlockers() {
+			nsData.RollbackBlockers = append(nsData.RollbackBlockers, storage.RollbackBlocker{Table: b.GetTable(), Reason: b.GetReason()})
+		}
 		nsData.Metadata = storage.VSchemaPlanMetadata(sc.Metadata)
+		nsData.Finalize = sc.Metadata[engine.MetadataNeedsFinalizer] == "true"
 		if sc.Metadata[storage.PlanMetadataVSchemaChanged] == "true" {
 			if nsFiles := schemaFiles[ns]; nsFiles != nil {
 				if vschema := nsFiles.Files[storage.VSchemaArtifactName]; vschema != "" {
@@ -358,57 +535,13 @@ func protoShardPlansToStorage(shards []*ternv1.ShardPlan) ([]storage.ShardPlan, 
 	return out, nil
 }
 
-// protoChangeTypeToOperation converts a proto ChangeType enum to a storage operation string.
+// protoChangeTypeToOperation converts a proto change type to a storage operation.
+// Unmapped values use "other" because storage retains unsupported change types.
 func protoChangeTypeToOperation(ct ternv1.ChangeType) string {
-	switch ct {
-	case ternv1.ChangeType_CHANGE_TYPE_CREATE:
-		return ddl.StatementTypeToOp(ddl.StatementCreateTable)
-	case ternv1.ChangeType_CHANGE_TYPE_ALTER:
-		return ddl.StatementTypeToOp(ddl.StatementAlterTable)
-	case ternv1.ChangeType_CHANGE_TYPE_DROP:
-		return ddl.StatementTypeToOp(ddl.StatementDropTable)
-	case ternv1.ChangeType_CHANGE_TYPE_CREATE_INDEX:
-		return ddl.StatementTypeToOp(ddl.StatementCreateIndex)
-	case ternv1.ChangeType_CHANGE_TYPE_DROP_INDEX:
-		return ddl.StatementTypeToOp(ddl.StatementDropIndex)
-	case ternv1.ChangeType_CHANGE_TYPE_RENAME:
-		return ddl.StatementTypeToOp(ddl.StatementRenameTable)
-	case ternv1.ChangeType_CHANGE_TYPE_TRUNCATE:
-		return ddl.StatementTypeToOp(ddl.StatementTruncateTable)
-	case ternv1.ChangeType_CHANGE_TYPE_CREATE_VIEW:
-		return ddl.StatementTypeToOp(ddl.StatementCreateView)
-	case ternv1.ChangeType_CHANGE_TYPE_VSCHEMA:
-		return "vschema_update"
-	default:
-		return "other"
+	if op, ok := ternconv.ChangeTypeToOp(ct); ok {
+		return op
 	}
-}
-
-// changeTypeToProto converts operation string to proto ChangeType enum.
-func changeTypeToProto(op string) ternv1.ChangeType {
-	if strings.EqualFold(op, "vschema_update") {
-		return ternv1.ChangeType_CHANGE_TYPE_VSCHEMA
-	}
-	switch ddl.OpToStatementType(op) {
-	case ddl.StatementCreateTable:
-		return ternv1.ChangeType_CHANGE_TYPE_CREATE
-	case ddl.StatementAlterTable:
-		return ternv1.ChangeType_CHANGE_TYPE_ALTER
-	case ddl.StatementDropTable:
-		return ternv1.ChangeType_CHANGE_TYPE_DROP
-	case ddl.StatementCreateIndex:
-		return ternv1.ChangeType_CHANGE_TYPE_CREATE_INDEX
-	case ddl.StatementDropIndex:
-		return ternv1.ChangeType_CHANGE_TYPE_DROP_INDEX
-	case ddl.StatementRenameTable:
-		return ternv1.ChangeType_CHANGE_TYPE_RENAME
-	case ddl.StatementTruncateTable:
-		return ternv1.ChangeType_CHANGE_TYPE_TRUNCATE
-	case ddl.StatementCreateView:
-		return ternv1.ChangeType_CHANGE_TYPE_CREATE_VIEW
-	default:
-		return ternv1.ChangeType_CHANGE_TYPE_OTHER
-	}
+	return "other"
 }
 
 // protoToSchemaFiles converts proto SchemaFiles to the engine's schema.SchemaFiles,

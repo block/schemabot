@@ -24,6 +24,7 @@ import (
 	"net"
 	"regexp"
 	"strconv"
+	"strings"
 
 	"github.com/block/mysql"
 )
@@ -32,6 +33,43 @@ import (
 // rather than guessing at it, so callers are expected to log the underlying
 // error with the target identifiers.
 const Generic = "The schema change failed on the target; see the server logs for the reason."
+
+// GenericRenderedLogs is what an unrecognized failure reports on a surface
+// that carries the engine's own lines with it. It says the same thing Generic
+// says — this package still has no account of the code — but sends the reader
+// to the logs in front of them rather than to a server they may not be able to
+// reach. Only a surface that renders those lines may use it: see
+// PointToRenderedLogs.
+const GenericRenderedLogs = "The schema change failed on the target; the engine's account of it is in the logs below."
+
+// PointToRenderedLogs rewrites a reason for a surface that renders the
+// engine's own lines beside it. Only the generic sentence is rewritten, and
+// only its pointer: a reason chosen by code already says what an operator
+// should do, and the connection-family sentences send them to a server log for
+// a failure the engine never got far enough to describe. A reason this package
+// did not write, or one that points somewhere else, is returned unchanged.
+func PointToRenderedLogs(reason string) string {
+	if !strings.HasPrefix(reason, Generic) {
+		return reason
+	}
+	return GenericRenderedLogs + strings.TrimPrefix(reason, Generic)
+}
+
+// GenericOnShard is Generic for one shard of a sharded apply. A sharded apply
+// runs the same change on every shard of a keyspace, so the part that failed
+// is a shard, and "the target" would read as a rollout target instead.
+const GenericOnShard = "The schema change failed on the shard; see the server logs for the reason."
+
+// OnShard rewrites a reason for a shard of a sharded apply. Only the generic
+// sentence is rewritten, and only its noun, so any code it carries stays. A
+// reason this package did not write, or a sentence chosen by code, is
+// returned unchanged.
+func OnShard(reason string) string {
+	if !strings.HasPrefix(reason, Generic) {
+		return reason
+	}
+	return GenericOnShard + strings.TrimPrefix(reason, Generic)
+}
 
 // Unreachable is what a failure to reach the target at all reports. It is kept
 // apart from Generic because the two send an operator to different places: one
@@ -61,6 +99,7 @@ var reasons = map[int]string{
 	1048: "A row held NULL in a column that cannot be null. When a change adds NOT NULL, backfill the existing NULLs before applying it.",
 	1062: "Existing rows hold duplicate values for a unique key. Resolve the duplicates before applying a change that adds or narrows that key.",
 	1264: "An existing value is out of range for the column's target type. Widen the type or correct the data before applying the change.",
+	1265: "An existing value would be truncated by the column's target type or length. Correct the data or choose a compatible type before applying the change.",
 	1292: "An existing value would be truncated by the column's target type. Correct the data or choose a compatible type before applying the change.",
 	1364: "A row had no value for a column that has no default. Give the column a default, or backfill the rows, before applying the change.",
 	1366: "An existing value cannot be stored in the column's target type. Correct the data or choose a compatible type before applying the change.",
@@ -72,6 +111,8 @@ var reasons = map[int]string{
 	1050: "The table already exists on the target.",
 	1146: "The table does not exist on the target.",
 	1091: "The column, index, or constraint does not exist on the target.",
+	1142: "The target's user lacks a privilege this change needs. Grant it, then apply the change again.",
+	1235: "The target's MySQL version does not support this change. Rewrite the statement, then apply it again.",
 	1205: "The change timed out waiting for a lock on the target. Retrying when the table is quieter usually clears it.",
 	1213: "The target rolled the change back after a deadlock. Retrying usually clears it.",
 
@@ -229,10 +270,12 @@ func render(code int) string {
 // that a rendered reason is one of them.
 func Authored() map[string]bool {
 	all := map[string]bool{
-		Generic:        true,
-		Unreachable:    true,
-		ConnectionLost: true,
-		Timeout:        true,
+		Generic:             true,
+		GenericRenderedLogs: true,
+		GenericOnShard:      true,
+		Unreachable:         true,
+		ConnectionLost:      true,
+		Timeout:             true,
 	}
 	for _, reason := range reasons {
 		all[reason] = true

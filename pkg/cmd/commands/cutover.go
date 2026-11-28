@@ -1,22 +1,25 @@
 package commands
 
 import (
+	"context"
 	"fmt"
+	"strings"
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/client"
-	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/state"
 )
 
 // CutoverCmd triggers cutover for a deferred schema change.
 type CutoverCmd struct {
 	ControlFlags
-	Watch bool `short:"w" help:"Watch progress until completion" default:"true" negatable:""`
+	Watch    bool   `short:"w" help:"Watch progress until completion" default:"true" negatable:""`
+	Override string `help:"Why this change can't wait. It lets the change through a freeze, or asks a freeze approver to, as the server's override policy says" name:"override"`
+	JSON     bool   `help:"Print one JSON acknowledgement of the request instead of text. Implies --no-watch"`
 }
 
 // Run executes the cutover command.
-func (cmd *CutoverCmd) Run(g *Globals) error {
+func (cmd *CutoverCmd) Run(ctx context.Context, g *Globals) error {
 	if err := cmd.RequireApplyID(); err != nil {
 		return err
 	}
@@ -27,7 +30,7 @@ func (cmd *CutoverCmd) Run(g *Globals) error {
 
 	// Check current state first
 	var result *apitypes.ProgressResponse
-	err = withLoading("Loading schema change progress...", true, func() error {
+	err = withLoading("Loading schema change progress...", !cmd.JSON, func() error {
 		var loadErr error
 		result, loadErr = client.GetProgress(ep, cmd.ApplyID)
 		return loadErr
@@ -35,8 +38,11 @@ func (cmd *CutoverCmd) Run(g *Globals) error {
 	if err == nil {
 		populateControlDisplayFields(&cmd.Database, result)
 		if state.IsState(result.State, state.Apply.Completed) {
+			if cmd.JSON {
+				return writeControlAck("cutover", cmd.ControlFlags, controlOutcomeNoChange, result.State)
+			}
 			fmt.Println("✓ Schema change already complete")
-			tables := ddl.FilterInternalTablesTyped(result.Tables)
+			tables := result.Tables
 			if len(tables) > 0 {
 				fmt.Println("Tables:")
 				for _, tbl := range tables {
@@ -51,11 +57,12 @@ func (cmd *CutoverCmd) Run(g *Globals) error {
 
 	// Trigger cutover
 	var cutoverResult *apitypes.ControlResponse
-	err = withLoading("Requesting cutover...", true, func() error {
+	err = withLoading("Requesting cutover...", !cmd.JSON, func() error {
 		var cutoverErr error
-		cutoverResult, cutoverErr = client.CallCutoverAPI(ep, cmd.Environment, cmd.ApplyID)
+		cutoverResult, cutoverErr = client.CallCutoverAPIWithOverride(ep, cmd.Environment, cmd.ApplyID, cmd.Override)
 		return cutoverErr
 	})
+	err = reportChangeGate(err, cmd.Environment, "cutover", strings.TrimSpace(cmd.Override) != "", cmd.JSON)
 	if err != nil {
 		return err
 	}
@@ -64,9 +71,15 @@ func (cmd *CutoverCmd) Run(g *Globals) error {
 		return err
 	}
 
-	if cutoverResult.Status == apitypes.ControlStatusAlreadyInProgress {
+	if cmd.JSON {
+		return writeControlAck("cutover", cmd.ControlFlags, controlOutcomeFor(cutoverResult.Status), progressState(result))
+	}
+	switch cutoverResult.Status {
+	case apitypes.ControlStatusAlreadyInProgress:
 		fmt.Println("✓ Cutover already in progress.")
-	} else {
+	case apitypes.ControlStatusAlreadyRequested:
+		fmt.Println("✓ Cutover already requested.")
+	default:
 		fmt.Println("✓ Cutover requested successfully.")
 	}
 	fmt.Println("🔄 Cutting over...")
@@ -77,5 +90,5 @@ func (cmd *CutoverCmd) Run(g *Globals) error {
 	}
 
 	// Watch progress until completion - cutover already triggered, so skip waiting instructions
-	return WatchApplyProgressAfterCutover(ep, cmd.ApplyID)
+	return WatchApplyProgressAfterCutover(ctx, ep, cmd.ApplyID, cmd.Environment)
 }

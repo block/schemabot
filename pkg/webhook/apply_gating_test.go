@@ -13,6 +13,7 @@ import (
 
 	"github.com/block/schemabot/pkg/api"
 	ghclient "github.com/block/schemabot/pkg/github"
+	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
 func TestFilterNonPassingNonSchemaBotChecks(t *testing.T) {
@@ -351,6 +352,47 @@ func TestFilterInProgressNonSchemaBotChecks(t *testing.T) {
 	assert.Equal(t, "pending", inProgress[2].State)
 }
 
+// Any status other than "completed" means the check has not concluded, so the
+// gate treats it as unfinished: "waiting" (an Actions job paused on an
+// environment protection rule), "requested", and statuses GitHub has not
+// defined yet all block apply as in progress, and none of them is evaluated
+// as a non-passing completed check.
+func TestFilterInProgressNonSchemaBotChecks_UnfinishedStatusesFailClosed(t *testing.T) {
+	statuses := []ghclient.PRCheckStatus{
+		{Name: "Deploy / production-approval", Status: "waiting", Conclusion: ""},
+		{Name: "CI / integration", Status: "requested", Conclusion: ""},
+		{Name: "Security scan", Status: "some_future_status", Conclusion: ""},
+		{Name: "CI / lint", Status: "completed", Conclusion: "success"},
+	}
+
+	inProgress := filterInProgressNonSchemaBotChecks(statuses, nil)
+	require.Len(t, inProgress, 3)
+	assert.Equal(t, templates.BlockingCheck{Name: "Deploy / production-approval", State: "waiting"}, inProgress[0])
+	assert.Equal(t, templates.BlockingCheck{Name: "CI / integration", State: "requested"}, inProgress[1])
+	assert.Equal(t, templates.BlockingCheck{Name: "Security scan", State: "some_future_status"}, inProgress[2])
+
+	assert.Empty(t, filterNonPassingNonSchemaBotChecks(statuses, nil),
+		"unfinished checks block as in progress, not as completed checks with a failing conclusion")
+}
+
+// A check whose status is missing entirely (the API returned no status, or a
+// check-run was mapped without one) is not "completed", so it is unfinished and
+// blocks apply like any other status the gate does not recognize. Treating an
+// empty status as finished would let a check pass without ever having reported.
+func TestFilterInProgressNonSchemaBotChecks_MissingStatusFailsClosed(t *testing.T) {
+	statuses := []ghclient.PRCheckStatus{
+		{Name: "CI / tests", Status: "", Conclusion: ""},
+		{Name: "CI / lint", Status: "completed", Conclusion: "success"},
+	}
+
+	inProgress := filterInProgressNonSchemaBotChecks(statuses, nil)
+	require.Len(t, inProgress, 1)
+	assert.Equal(t, templates.BlockingCheck{Name: "CI / tests", State: ""}, inProgress[0])
+
+	assert.Empty(t, filterNonPassingNonSchemaBotChecks(statuses, nil),
+		"a check with no status blocks as unfinished, not as a completed check with a failing conclusion")
+}
+
 func TestFilterInProgressNonSchemaBotChecks_RequiredChecks(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -570,7 +612,7 @@ func TestEnforcePassingChecks(t *testing.T) {
 			assert.Contains(t, body, "Commit statuses")
 			assert.NotContains(t, body, "Resource not accessible", "should not expose raw GitHub API error")
 		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for permission error comment")
+			require.FailNow(t, "timed out waiting for permission error comment")
 		}
 	})
 
@@ -612,7 +654,7 @@ func TestEnforcePassingChecks(t *testing.T) {
 			assert.Contains(t, body, "Apply Blocked")
 			assert.Contains(t, body, "Unable to verify")
 		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for API failure comment")
+			require.FailNow(t, "timed out waiting for API failure comment")
 		}
 	})
 
@@ -690,7 +732,7 @@ func TestEnforcePassingChecks(t *testing.T) {
 			assert.Contains(t, body, "CI / tests")
 			assert.Contains(t, body, "failure")
 		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for failing-checks comment")
+			require.FailNow(t, "timed out waiting for failing-checks comment")
 		}
 	})
 
@@ -736,7 +778,7 @@ func TestEnforcePassingChecks(t *testing.T) {
 			assert.Contains(t, body, "CI / tests")
 			assert.Contains(t, body, "cancelled")
 		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for cancelled-checks comment")
+			require.FailNow(t, "timed out waiting for cancelled-checks comment")
 		}
 	})
 
@@ -834,7 +876,7 @@ func TestEnforcePassingChecks(t *testing.T) {
 			assert.Contains(t, body, "CI / tests")
 			assert.Contains(t, body, "failure")
 		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for failing-checks comment")
+			require.FailNow(t, "timed out waiting for failing-checks comment")
 		}
 	})
 
@@ -884,7 +926,7 @@ func TestEnforcePassingChecks(t *testing.T) {
 				"a never-reported check must not get the wait-and-retry remediation")
 			assert.NotContains(t, body, "Required Review", "the passing required check should not be listed as blocking")
 		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for missing-required-check comment")
+			require.FailNow(t, "timed out waiting for missing-required-check comment")
 		}
 	})
 
@@ -934,7 +976,7 @@ func TestEnforcePassingChecks(t *testing.T) {
 			assert.NotContains(t, body, "Cannot apply while PR checks are still running",
 				"never-reported required checks must not get the wait-and-retry remediation")
 		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for missing-required-checks comment")
+			require.FailNow(t, "timed out waiting for missing-required-checks comment")
 		}
 	})
 
@@ -1024,7 +1066,7 @@ func TestEnforcePassingChecks(t *testing.T) {
 			assert.Contains(t, body, "| `Security scan` | not reported |")
 			assert.Contains(t, body, "Verify the name in `required_checks` matches the check exactly and that it runs on this PR")
 		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for combined in-progress and not-reported comment")
+			require.FailNow(t, "timed out waiting for combined in-progress and not-reported comment")
 		}
 	})
 
@@ -1117,9 +1159,57 @@ func TestEnforcePassingChecks(t *testing.T) {
 		case body := <-comments:
 			assert.Contains(t, body, "still running")
 		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for in-progress-checks comment")
+			require.FailNow(t, "timed out waiting for in-progress-checks comment")
 		}
 	})
+
+	// A check run that is waiting on an environment approval, requested but
+	// not yet queued, or in a status GitHub adds later has not concluded, so
+	// apply must block and name the check with its status rather than proceed.
+	for _, status := range []string{"waiting", "requested", "some_future_status"} {
+		t.Run("unfinished status "+status+" blocks apply", func(t *testing.T) {
+			client, mux := setupGitHubServer(t)
+			comments := make(chan string, 10)
+
+			registerCheckStatusRESTHandlers(mux, []checkStatusNode{
+				{Typename: "CheckRun", Name: "Deploy / production-approval", Status: status, Conclusion: "", AppSlug: "github-actions"},
+				{Typename: "CheckRun", Name: "CI / tests", Status: "completed", Conclusion: "success", AppSlug: "github-actions"},
+			})
+
+			mux.HandleFunc("POST /repos/octocat/hello-world/issues/1/comments", func(w http.ResponseWriter, r *http.Request) {
+				var body struct {
+					Body string `json:"body"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				comments <- body.Body
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": 99})
+			})
+
+			installClient := ghclient.NewInstallationClient(client, testLogger())
+			factory := &fakeClientFactory{client: installClient}
+
+			service := api.New(nil, &api.ServerConfig{}, nil, testLogger())
+			h := &Handler{
+				service:   service,
+				ghClients: ghclient.NewSingleClientSet(defaultAppName, factory),
+				logger:    testLogger(),
+			}
+
+			blocked, err := h.enforcePassingChecks(t.Context(), installClient, "octocat/hello-world", 1, 12345, "abc123", "staging", false)
+			require.NoError(t, err)
+			assert.True(t, blocked, "a check in status %q has not concluded and must block apply", status)
+
+			select {
+			case body := <-comments:
+				assert.Contains(t, body, "Cannot apply while PR checks are still running:")
+				assert.Contains(t, body, "| `Deploy / production-approval` | "+status+" |")
+				assert.NotContains(t, body, "CI / tests")
+			case <-time.After(2 * time.Second):
+				require.FailNow(t, "timed out waiting for in-progress-checks comment")
+			}
+		})
+	}
 
 	t.Run("variant app slug excluded from gate", func(t *testing.T) {
 		client, mux := setupGitHubServer(t)
@@ -1201,7 +1291,7 @@ func TestEnforceOpenPR(t *testing.T) {
 				"state":  state,
 				"merged": merged,
 				"head":   map[string]any{"ref": "feature-branch", "sha": "abc123"},
-				"base":   map[string]any{"ref": "main", "sha": "def456"},
+				"base":   map[string]any{"ref": "main", "sha": "def456", "repo": map[string]any{"default_branch": "main"}},
 				"user":   map[string]any{"login": "alice"},
 			})
 		})
@@ -1225,7 +1315,7 @@ func TestEnforceOpenPR(t *testing.T) {
 			assert.Contains(t, body, "Retry")
 			assert.NotContains(t, body, "Resource not accessible", "raw GitHub error text must never render in PR markdown")
 		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for evaluation-failure comment")
+			require.FailNow(t, "timed out waiting for evaluation-failure comment")
 		}
 	})
 
@@ -1255,7 +1345,7 @@ func TestEnforceOpenPR(t *testing.T) {
 		case body := <-comments:
 			assert.Contains(t, body, "Apply Blocked: PR Is Closed")
 		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for closed-PR block comment")
+			require.FailNow(t, "timed out waiting for closed-PR block comment")
 		}
 	})
 
@@ -1271,7 +1361,7 @@ func TestEnforceOpenPR(t *testing.T) {
 		case body := <-comments:
 			assert.Contains(t, body, "Apply Blocked: PR Is Closed")
 		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for closed-PR block comment")
+			require.FailNow(t, "timed out waiting for closed-PR block comment")
 		}
 	})
 
@@ -1287,7 +1377,7 @@ func TestEnforceOpenPR(t *testing.T) {
 		case body := <-comments:
 			assert.Contains(t, body, "Apply Blocked: PR Is Merged")
 		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for merged-PR block comment")
+			require.FailNow(t, "timed out waiting for merged-PR block comment")
 		}
 	})
 

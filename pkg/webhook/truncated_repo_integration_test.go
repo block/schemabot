@@ -37,7 +37,7 @@ func newE2EHandlerWithConfigDirHints(t *testing.T, svc *api.Service, client *gh.
 	installClient := ghclient.NewInstallationClientWithSlug(client, logger, "schemabot")
 	installClient.SetConfigDirHints(svc.Config())
 	factory := &fakeClientFactory{client: installClient}
-	return NewHandler(svc, factory, nil, logger)
+	return NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 }
 
 // setupFakeGitHubForPlanOnTruncatedRepo simulates the GitHub API of a
@@ -71,16 +71,19 @@ func setupFakeGitHubForPlanOnTruncatedRepoWithPRState(t *testing.T, mux *http.Se
 				SHA: new("abc123"),
 			},
 			Base: &gh.PullRequestBranch{
-				Ref: new("main"),
-				SHA: new("def456"),
+				Ref:  new("main"),
+				SHA:  new("def456"),
+				Repo: &gh.Repository{DefaultBranch: new("main")},
 			},
 			User: &gh.User{Login: new("testuser")},
 		})
 	})
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1/files", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode([]*gh.CommitFile{{
-			Filename: new("docs/readme.md"),
-			Status:   new("modified"),
+			Filename:  new("docs/readme.md"),
+			Status:    new("modified"),
+			Additions: new(4),
+			Deletions: new(2),
 		}})
 	})
 
@@ -248,12 +251,12 @@ func TestE2EPlanCommandOnNoSchemaChangesPRRecreatesPassingCheck(t *testing.T) {
 
 	select {
 	case body := <-result.comments:
-		assert.Contains(t, body, "No Managed Schema Changes")
+		assert.Contains(t, body, "No Schema Files Changed")
 		assert.Contains(t, body, "abc123")
 		assert.NotContains(t, body, "truncated repository tree")
 		assert.NotContains(t, body, "Plan Failed")
 	case <-time.After(30 * time.Second):
-		t.Fatal(`timed out waiting for the "No Managed Schema Changes" comment`)
+		require.FailNow(t, `timed out waiting for the "No Schema Files Changed" comment`)
 	}
 
 	select {
@@ -262,7 +265,7 @@ func TestE2EPlanCommandOnNoSchemaChangesPRRecreatesPassingCheck(t *testing.T) {
 		assert.Equal(t, "completed", cr.Status)
 		assert.Equal(t, "success", cr.Conclusion)
 	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for passing check run")
+		require.FailNow(t, "timed out waiting for passing check run")
 	}
 }
 
@@ -300,12 +303,12 @@ func TestE2EPlanCommandOnClosedPRRefusesToRecreateChecks(t *testing.T) {
 		assert.Contains(t, body, "is closed")
 		assert.Contains(t, body, "open PRs")
 	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for closed-PR error comment")
+		require.FailNow(t, "timed out waiting for closed-PR error comment")
 	}
 
 	select {
 	case cr := <-result.checkRuns:
-		t.Fatalf("no Check Run should be created for a closed PR, got %q (%s/%s)", cr.Name, cr.Status, cr.Conclusion)
+		require.FailNow(t, fmt.Sprintf("no Check Run should be created for a closed PR, got %q (%s/%s)", cr.Name, cr.Status, cr.Conclusion))
 	default:
 	}
 }
@@ -358,7 +361,7 @@ func TestE2EPlanCommandOnTruncatedRepoDiscoversConfigViaConfiguredDirs(t *testin
 		assert.Contains(t, body, "CREATE TABLE")
 		assert.Contains(t, body, "users")
 	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for plan comment")
+		require.FailNow(t, "timed out waiting for plan comment")
 	}
 }
 
@@ -393,9 +396,11 @@ func TestE2EPlanCommandOnTruncatedRepoWithoutConfiguredDirsFailsClosed(t *testin
 
 	select {
 	case body := <-result.comments:
-		assert.Contains(t, body, "Plan Failed")
+		assert.Contains(t, body, "Repository Too Large to Search")
 		assert.Contains(t, body, "truncated repository tree")
+		assert.Contains(t, body, "`allowed_dirs`")
+		assert.NotContains(t, body, "Database Not Found")
 	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for failure comment")
+		require.FailNow(t, "timed out waiting for failure comment")
 	}
 }

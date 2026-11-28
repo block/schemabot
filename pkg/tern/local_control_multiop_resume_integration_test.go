@@ -6,7 +6,10 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"sync"
 	"testing"
@@ -16,6 +19,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/changeevents"
 	"github.com/block/schemabot/pkg/engine"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/state"
@@ -26,7 +30,8 @@ import (
 // re-plan result is configurable so a test can choose whether the driven task
 // still has remaining work; Apply can be forced to reject or error so the
 // failure and retry paths are exercised without a real backend; Stop can be
-// forced to report the change already completed; and its progress can be
+// forced to report the change already completed; Cancel can be forced to
+// refuse; and its progress can be
 // declared externally authoritative so terminal-truth reconciliation runs.
 type multiOpResumeEngine struct {
 	engine.Engine
@@ -36,7 +41,10 @@ type multiOpResumeEngine struct {
 	rejectApply           bool
 	applyErr              error
 	stopErr               error
+	cancelErr             error
+	cancelCalls           int
 	authoritativeProgress bool
+	applyCalls            int
 }
 
 func (e *multiOpResumeEngine) Name() string { return "multi-op-resume" }
@@ -50,6 +58,7 @@ func (e *multiOpResumeEngine) Plan(context.Context, *engine.PlanRequest) (*engin
 func (e *multiOpResumeEngine) Apply(context.Context, *engine.ApplyRequest) (*engine.ApplyResult, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.applyCalls++
 	if e.applyErr != nil {
 		return nil, e.applyErr
 	}
@@ -76,6 +85,16 @@ func (e *multiOpResumeEngine) Stop(context.Context, *engine.ControlRequest) (*en
 	return &engine.ControlResult{Accepted: true}, nil
 }
 
+func (e *multiOpResumeEngine) Cancel(context.Context, *engine.ControlRequest) (*engine.ControlResult, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.cancelCalls++
+	if e.cancelErr != nil {
+		return nil, e.cancelErr
+	}
+	return &engine.ControlResult{Accepted: true}, nil
+}
+
 func (e *multiOpResumeEngine) ProgressIsExternallyAuthoritative() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -88,21 +107,22 @@ const multiOpResumeDDL = "ALTER TABLE `users` ADD COLUMN `email` VARCHAR(255)"
 // owned by the operator's rollout projection: two operation rows, with the
 // drive's own operation leased and carrying the fixture's tasks.
 type multiOpResumeFixture struct {
-	stor    storage.Storage
-	client  *LocalClient
-	eng     *multiOpResumeEngine
-	apply   *storage.Apply
-	opID    int64
-	opCtx   context.Context
-	tasks   []*storage.Task
-	leaseDB *sql.DB
+	stor        storage.Storage
+	client      *LocalClient
+	eng         *multiOpResumeEngine
+	apply       *storage.Apply
+	opID        int64
+	siblingOpID int64
+	opCtx       context.Context
+	tasks       []*storage.Task
+	leaseDB     *sql.DB
 }
 
 // newMultiOpResumeFixture seeds a running two-operation apply with the given
 // task states scoped to the first operation, stamps that operation's lease, and
 // returns a context carrying the operation lease alone — the shape of an
 // operator's operation-scoped drive claim.
-func newMultiOpResumeFixture(t *testing.T, taskStates []string) *multiOpResumeFixture {
+func newMultiOpResumeFixture(t *testing.T, taskStates []string, opts ...storage.Option) *multiOpResumeFixture {
 	t.Helper()
 	_, dsn := setupMySQLContainer(t)
 	setupStorageSchema(t, dsn)
@@ -110,7 +130,7 @@ func newMultiOpResumeFixture(t *testing.T, taskStates []string) *multiOpResumeFi
 	cleanupTestTables(t, dsn)
 
 	ctx := t.Context()
-	stor := createStorage(t, dsn)
+	stor := createStorage(t, dsn, opts...)
 	t.Cleanup(func() { utils.CloseAndLog(stor) })
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
@@ -162,7 +182,7 @@ func newMultiOpResumeFixture(t *testing.T, taskStates []string) *multiOpResumeFi
 		State:      state.ApplyOperation.Running,
 	})
 	require.NoError(t, err)
-	_, err = stor.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+	siblingOpID, err := stor.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
 		ApplyID:    applyID,
 		Deployment: "testdb-sibling",
 		Target:     "testdb-sibling",
@@ -209,7 +229,7 @@ func newMultiOpResumeFixture(t *testing.T, taskStates []string) *multiOpResumeFi
 
 	return &multiOpResumeFixture{
 		stor: stor, client: client, eng: eng,
-		apply: apply, opID: opID, opCtx: opCtx, tasks: tasks, leaseDB: leaseDB,
+		apply: apply, opID: opID, siblingOpID: siblingOpID, opCtx: opCtx, tasks: tasks, leaseDB: leaseDB,
 	}
 }
 
@@ -257,6 +277,51 @@ func TestLocalClient_SequentialOperationResumeDrivesTasksWithoutParentWrites(t *
 	assert.Equal(t, state.Task.Completed, f.taskState(t, f.tasks[0]),
 		"the operation's task must be driven to completion")
 	f.requireParentUntouched(t)
+}
+
+// The first operation drive of a multi-operation apply finds the parent still
+// queued: pending, never started. The drive dispatches its tasks to the engine
+// and leaves the parent's running state to the operator's projection. Its
+// drive-start running write would be refused under the operation lease, and
+// standing down on that refusal would leave every task pending and repeat the
+// stand-down on every later claim, so the schema change would never start.
+func TestLocalClient_OperationFirstDispatchDrivesTasksWithoutParentWrites(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+	modes := map[string][]byte{
+		"sequential": nil,
+		"grouped":    []byte(`{"defer_cutover":"true"}`),
+	}
+	for mode, options := range modes {
+		t.Run(mode, func(t *testing.T) {
+			f := newMultiOpResumeFixture(t, []string{state.Task.Pending})
+			_, err := f.leaseDB.ExecContext(t.Context(),
+				"UPDATE `applies` SET `state` = ?, `started_at` = NULL WHERE `id` = ?",
+				state.Apply.Pending, f.apply.ID)
+			require.NoError(t, err)
+			f.apply.State = state.Apply.Pending
+			f.apply.StartedAt = nil
+			f.apply.Options = options
+			f.eng.planChanges = []engine.SchemaChange{{
+				Namespace:    "testdb",
+				TableChanges: []engine.TableChange{{Table: "users", DDL: multiOpResumeDDL}},
+			}}
+
+			require.NoError(t, f.client.ResumeApplyOperation(f.opCtx, f.apply, f.opID),
+				"the first dispatch under the operation lease must reach the engine")
+
+			assert.Equal(t, 1, f.eng.applyCalls, "the operation's task must be handed to the engine")
+			assert.Equal(t, state.Task.Completed, f.taskState(t, f.tasks[0]),
+				"the operation's task must be driven to completion")
+			parent, err := f.stor.Applies().Get(t.Context(), f.apply.ID)
+			require.NoError(t, err)
+			require.NotNil(t, parent)
+			assert.Equal(t, state.Apply.Pending, parent.State,
+				"the parent applies row is the projection's to advance; the drive must not write it running")
+			assert.Nil(t, parent.StartedAt, "the parent's started time is the projection's to record")
+		})
+	}
 }
 
 // When the resume re-plan finds no remaining work for the operation's tasks,
@@ -363,9 +428,27 @@ func TestLocalClient_OperationDrivePendingStartTriggersDeployWithoutParentWrites
 	if testing.Short() {
 		t.Skip("skipping integration test in short mode")
 	}
-	f := newMultiOpResumeFixture(t, []string{state.Task.WaitingForDeploy})
+	delivered := make(chan string, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		body, err := io.ReadAll(req.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		delivered <- string(body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
+	sender, err := changeevents.New([]changeevents.Destination{{
+		URL: server.URL, Environments: []string{localClientTestEnvironment},
+		Events: []string{changeevents.OperationStarted, changeevents.OperationFinished},
+		Body:   `{{json .Description}}`,
+	}}, slog.Default())
+	require.NoError(t, err)
+	t.Cleanup(sender.Close)
+	f := newMultiOpResumeFixture(t, []string{state.Task.WaitingForDeploy}, storage.WithChangeEvents(sender, nil, slog.Default()))
 	ctx := t.Context()
-	_, err := f.leaseDB.ExecContext(ctx, "UPDATE `applies` SET `state` = ? WHERE `id` = ?",
+	_, err = f.leaseDB.ExecContext(ctx, "UPDATE `applies` SET `state` = ? WHERE `id` = ?",
 		state.Apply.WaitingForDeploy, f.apply.ID)
 	require.NoError(t, err)
 	f.apply.State = state.Apply.WaitingForDeploy
@@ -378,7 +461,11 @@ func TestLocalClient_OperationDrivePendingStartTriggersDeployWithoutParentWrites
 	require.NoError(t, err)
 	require.False(t, alreadyPending)
 
-	require.NoError(t, f.client.ResumeApplyOperation(f.opCtx, f.apply, f.opID),
+	op, err := f.stor.ApplyOperations().Get(ctx, f.opID)
+	require.NoError(t, err)
+	require.NotNil(t, op)
+	drive := storage.WithOperationChangeAttempt(f.opCtx, op)
+	require.NoError(t, f.client.ResumeApplyOperation(drive, f.apply, f.opID),
 		"consuming a pending start under the operation lease must not abort on a parent-write refusal")
 
 	assert.Equal(t, state.Task.Completed, f.taskState(t, f.tasks[0]),
@@ -392,6 +479,16 @@ func TestLocalClient_OperationDrivePendingStartTriggersDeployWithoutParentWrites
 	require.NoError(t, err)
 	assert.NotNil(t, startReq,
 		"the start request must stay pending so sibling operations' deferred-deploy claims can still fire")
+
+	// Commit the operation outcome as the operator does after the drive.
+	require.NoError(t, f.stor.ApplyOperations().MarkCompleted(drive, f.opID))
+	select {
+	case description := <-delivered:
+		want := fmt.Sprintf("operation.finished apply=%s operation=%d deployment=testdb attempt=1 outcome=completed", f.apply.ApplyIdentifier, f.opID)
+		require.JSONEq(t, fmt.Sprintf("%q", want), description)
+	case <-time.After(5 * time.Second):
+		t.Fatal("deferred deploy did not report its committed outcome")
+	}
 }
 
 // A stop that races the engine's own completion on an operation-scoped drive
@@ -418,6 +515,49 @@ func TestLocalClient_OperationStopAgainstCompletedEngineSettlesTasksNotParent(t 
 
 	assert.Equal(t, state.Task.Completed, f.taskState(t, f.tasks[0]),
 		"the task must adopt the engine's completed outcome")
+	f.requireParentUntouched(t)
+}
+
+// multiOpTargetDrainerEngine is multiOpResumeEngine for an engine that runs
+// each target as its own schema change, so the stop sweep sends a stop per task
+// with live work.
+type multiOpTargetDrainerEngine struct {
+	*multiOpResumeEngine
+}
+
+func (e *multiOpTargetDrainerEngine) DrainContext(context.Context) error { return nil }
+
+func (e *multiOpTargetDrainerEngine) DrainTargetContext(context.Context, engine.DrainTarget) error {
+	return nil
+}
+
+// On an operation-scoped drive of an engine that runs each target separately,
+// every target the stop reaches has already completed. Each task adopts the
+// engine's completed outcome and the stop is accepted; the parent completed
+// write stays the operator's projection to make, exactly as when a single
+// engine stop races completion.
+func TestLocalClient_OperationStopAgainstEveryCompletedTargetSettlesTasksNotParent(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+	f := newMultiOpResumeFixture(t, []string{state.Task.Running, state.Task.Running})
+	f.eng.stopErr = engine.NewAlreadyCompletedError("schema change already completed on the engine")
+	f.client.spiritEngine = &multiOpTargetDrainerEngine{multiOpResumeEngine: f.eng}
+
+	resp, err := f.client.stopOwnedApply(f.opCtx, &ternv1.StopRequest{
+		ApplyId:     f.apply.ApplyIdentifier,
+		Environment: f.apply.Environment,
+	}, "integration-test")
+	require.NoError(t, err,
+		"a stop that finds every target completed must settle, not error, under the operation lease")
+	require.NotNil(t, resp)
+	assert.True(t, resp.Accepted, "the settle resolves the stop as accepted")
+	assert.Equal(t, int64(2), resp.SkippedCount)
+
+	for _, task := range f.tasks {
+		assert.Equal(t, state.Task.Completed, f.taskState(t, task),
+			"task %s must adopt the engine's completed outcome", task.TaskIdentifier)
+	}
 	f.requireParentUntouched(t)
 }
 
@@ -452,4 +592,157 @@ func TestLocalClient_OperationDriveAdoptsEngineTerminalTruthWithoutParentWrites(
 	require.NoError(t, err)
 	assert.NotNil(t, cancelReq,
 		"the mooted cancel request is the projection's to complete once the parent settles")
+}
+
+// Two shards of one apply copy under their own operations, each driven by its
+// own drive on this data plane, when the operator stops the apply. Each drive
+// consumes the stop at its own checkpoint and records it on its own shard's
+// task under its own lease, so both operations settle stopped right away and
+// none waits for a lease to go stale. The first drive to consume the stop
+// leaves the other shard's task alone and does not wake the other drive, which
+// would hand its operation back unsettled.
+func TestLocalClient_StopSettlesEachOperationUnderItsOwnLease(t *testing.T) {
+	requireEachOperationSettlesUnderItsOwnLease(t, storage.ControlOperationStop, state.Task.Stopped)
+}
+
+// The cancel twin of the stop case above.
+func TestLocalClient_CancelSettlesEachOperationUnderItsOwnLease(t *testing.T) {
+	requireEachOperationSettlesUnderItsOwnLease(t, storage.ControlOperationCancel, state.Task.Cancelled)
+}
+
+// An apply has a shard operation copying a table and a second operation with
+// no tasks of its own, such as a VSchema-only change, each driven under its own
+// lease, when the operator stops it. The task-less operation's drive consumes
+// the stop first: it settles its own operation row and leaves the shard's task
+// and the apply row alone, so the request stays pending for the shard's drive,
+// which then records the stop on its task. Neither drive fails the request.
+func TestLocalClient_StopSettlesATasklessOperationBesideATaskedOne(t *testing.T) {
+	requireTasklessOperationSettlesBesideTaskedOne(t, storage.ControlOperationStop, state.ApplyOperation.Stopped, state.Task.Stopped)
+}
+
+// The cancel twin of the stop case above.
+func TestLocalClient_CancelSettlesATasklessOperationBesideATaskedOne(t *testing.T) {
+	requireTasklessOperationSettlesBesideTaskedOne(t, storage.ControlOperationCancel, state.ApplyOperation.Cancelled, state.Task.Cancelled)
+}
+
+func requireTasklessOperationSettlesBesideTaskedOne(t *testing.T, operation storage.ControlOperation, wantOperationState, wantTaskState string) {
+	t.Helper()
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+	f := newMultiOpResumeFixture(t, []string{state.Task.Running})
+	f.client.spiritEngine = &multiOpTargetDrainerEngine{multiOpResumeEngine: f.eng}
+	ctx := t.Context()
+
+	// The sibling operation owns no tasks.
+	_, err := f.leaseDB.ExecContext(ctx, `
+		UPDATE apply_operations SET lease_owner = ?, lease_token = ?, lease_acquired_at = NOW() WHERE id = ?
+	`, "taskless-driver", "taskless-token", f.siblingOpID)
+	require.NoError(t, err)
+	tasklessCtx := storage.WithOperationLease(ctx, storage.OperationLease{
+		ApplyID: f.apply.ID, OperationID: f.siblingOpID, Owner: "taskless-driver", Token: "taskless-token",
+	})
+
+	_, alreadyPending, err := f.stor.ControlRequests().RequestPending(ctx, &storage.ApplyControlRequest{
+		ApplyID:     f.apply.ID,
+		Operation:   operation,
+		Status:      storage.ControlRequestPending,
+		RequestedBy: "integration-test",
+	})
+	require.NoError(t, err)
+	require.False(t, alreadyPending)
+
+	consume := func(opCtx context.Context) (bool, error) {
+		if operation == storage.ControlOperationStop {
+			return f.client.processPendingStopControlRequest(opCtx, f.apply)
+		}
+		return f.client.processPendingCancelControlRequest(opCtx, f.apply)
+	}
+	operationState := func(id int64) string {
+		op, err := f.stor.ApplyOperations().Get(ctx, id)
+		require.NoError(t, err)
+		require.NotNil(t, op)
+		return op.State
+	}
+
+	standDown, err := consume(tasklessCtx)
+	require.NoError(t, err, "the task-less operation's drive must settle its own operation, not fail over the sibling's tasks")
+	assert.True(t, standDown, "the task-less operation's drive stands down after consuming the request")
+	assert.Equal(t, wantOperationState, operationState(f.siblingOpID), "the task-less operation settles under its own lease")
+	assert.Equal(t, state.ApplyOperation.Running, operationState(f.opID), "the shard operation is its own drive's to settle")
+	assert.Equal(t, state.Task.Running, f.taskState(t, f.tasks[0]), "the shard's task is its own drive's to record")
+	requireControlRequestStatus(t, f.stor, f.apply.ID, operation, storage.ControlRequestPending)
+	f.requireParentUntouched(t)
+
+	standDown, err = consume(f.opCtx)
+	require.NoError(t, err, "the shard's drive must record the still-pending request on its own task")
+	assert.True(t, standDown, "the shard's drive stands down after consuming the request")
+	assert.Equal(t, wantTaskState, f.taskState(t, f.tasks[0]), "the shard's drive records the request on its own task")
+	assert.Equal(t, wantOperationState, operationState(f.siblingOpID))
+	f.requireParentUntouched(t)
+}
+
+func requireEachOperationSettlesUnderItsOwnLease(t *testing.T, operation storage.ControlOperation, wantTaskState string) {
+	t.Helper()
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+	f := newMultiOpResumeFixture(t, []string{state.Task.Running})
+	f.client.spiritEngine = &multiOpTargetDrainerEngine{multiOpResumeEngine: f.eng}
+	ctx := t.Context()
+
+	sibling := *f.tasks[0]
+	sibling.ID = 0
+	sibling.TaskIdentifier = f.tasks[0].TaskIdentifier + "-sibling"
+	sibling.ApplyOperationID = &f.siblingOpID
+	sibling.Shard = "80-"
+	_, err := f.stor.Tasks().Create(ctx, &sibling)
+	require.NoError(t, err)
+	_, err = f.leaseDB.ExecContext(ctx, `
+		UPDATE apply_operations SET lease_owner = ?, lease_token = ?, lease_acquired_at = NOW() WHERE id = ?
+	`, "sibling-driver", "sibling-token", f.siblingOpID)
+	require.NoError(t, err)
+	siblingCtx := storage.WithOperationLease(ctx, storage.OperationLease{
+		ApplyID: f.apply.ID, OperationID: f.siblingOpID, Owner: "sibling-driver", Token: "sibling-token",
+	})
+
+	_, alreadyPending, err := f.stor.ControlRequests().RequestPending(ctx, &storage.ApplyControlRequest{
+		ApplyID:     f.apply.ID,
+		Operation:   operation,
+		Status:      storage.ControlRequestPending,
+		RequestedBy: "integration-test",
+	})
+	require.NoError(t, err)
+	require.False(t, alreadyPending)
+
+	// The client's current drive is the sibling's.
+	var siblingWoken bool
+	f.client.setApplyCancel(func(error) { siblingWoken = true })
+
+	consume := func(opCtx context.Context) (bool, error) {
+		if operation == storage.ControlOperationStop {
+			return f.client.processPendingStopControlRequest(opCtx, f.apply)
+		}
+		return f.client.processPendingCancelControlRequest(opCtx, f.apply)
+	}
+
+	standDown, err := consume(f.opCtx)
+	require.NoError(t, err, "the first drive must record the request on its own operation's task only")
+	assert.True(t, standDown, "the first drive stands down after consuming the request")
+	assert.Equal(t, wantTaskState, f.taskState(t, f.tasks[0]), "the first drive records the request on its own task")
+	assert.Equal(t, state.Task.Running, f.taskState(t, &sibling),
+		"the sibling's task is the sibling drive's to record, under its own lease")
+	assert.False(t, siblingWoken, "the sibling's drive keeps running so it consumes the request at its next checkpoint")
+	requireControlRequestStatus(t, f.stor, f.apply.ID, operation, storage.ControlRequestPending)
+
+	standDown, err = consume(siblingCtx)
+	require.NoError(t, err, "the sibling drive must record the still-pending request on its own task")
+	assert.True(t, standDown, "the sibling drive stands down after consuming the request")
+	assert.Equal(t, wantTaskState, f.taskState(t, &sibling), "the sibling drive records the request on its own task")
+	assert.Equal(t, wantTaskState, f.taskState(t, f.tasks[0]))
+	assert.False(t, siblingWoken)
+	if operation == storage.ControlOperationCancel {
+		assert.Equal(t, 2, f.eng.cancelCalls, "each drive cancels its own shard's engine work")
+	}
+	f.requireParentUntouched(t)
 }

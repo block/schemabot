@@ -65,11 +65,33 @@ func (e *Engine) Progress(ctx context.Context, req *engine.ProgressRequest) (*en
 		return nil, fmt.Errorf("get deploy request: %w", err)
 	}
 
-	engineState := deployStateToEngineState(dr.DeploymentState)
+	engineState, knownState := deployStateToEngineState(dr.DeploymentState)
+	if !knownState {
+		e.logger.Warn("unknown planetscale deploy request state; reporting the apply as running until planetscale reports a known state",
+			"database", req.Database, "deploy_request", dr.Number, "deployment_state", dr.DeploymentState)
+	}
+	message := deployStateToMessage(dr.DeploymentState)
 
 	// Deferred deploy: the deploy request is ready but hasn't been triggered yet.
 	if meta.DeferredDeploy && dr.DeploymentState == deployState.Ready {
 		engineState = engine.StateWaitingForDeploy
+	}
+
+	// A deploy request closed before it was deployed keeps the deployment state
+	// it had (pending or ready), so read from that alone it would still look
+	// like a deploy waiting to start. Nothing can start it any more: a cancel
+	// or stop retires an undeployed deploy request by closing it, and so does
+	// an operator closing it in the PlanetScale UI. It is the cancelled outcome,
+	// and reporting it as such is what lets the apply settle — the
+	// waiting-for-deploy timeout stops the deploy request and then relies on
+	// this poll to read the result, as the cutover timeout does.
+	if deployRequestClosedUndeployed(dr) {
+		engineState = engine.StateCancelled
+		message = fmt.Sprintf("Deploy request #%d closed before it was deployed", dr.Number)
+	}
+
+	if dr.DeploymentState == deployState.InProgressCancel {
+		e.warnOnCancelInFlightTooLong(req.Database, dr)
 	}
 
 	// Recover the instant DDL flag for an apply whose metadata was persisted
@@ -149,7 +171,7 @@ func (e *Engine) Progress(ctx context.Context, req *engine.ProgressRequest) (*en
 
 	result := &engine.ProgressResult{
 		State:       engineState,
-		Message:     deployStateToMessage(dr.DeploymentState),
+		Message:     message,
 		ResumeState: req.ResumeState,
 		Metadata:    psDisplayMetadata(meta),
 	}
@@ -229,6 +251,46 @@ func (e *Engine) Progress(ctx context.Context, req *engine.ProgressRequest) (*en
 	}
 
 	return result, nil
+}
+
+// cancelInFlightWarnAfter is how long a deploy request may sit in
+// in_progress_cancel before each progress poll warns that the cancel has not
+// settled. The apply stays active for as long as the cancel is in flight, and
+// nothing on SchemaBot's side ends that wait, so the warning is what makes a
+// stuck cancel visible to an operator.
+const cancelInFlightWarnAfter = 15 * time.Minute
+
+const cancelInFlightTooLongLog = "deploy request cancel has not settled; the apply stays active until PlanetScale reports the deploy request cancelled or failed; check the deploy request's deployment status in PlanetScale"
+
+// warnOnCancelInFlightTooLong warns when a deploy request has stayed in
+// in_progress_cancel for longer than cancelInFlightWarnAfter. The outcome is
+// unchanged: the deploy request keeps reading as running until it settles on
+// cancelled or failed. The elapsed time is measured from the deploy request's
+// last update, which for a request sitting in in_progress_cancel is no
+// earlier than when it entered that state, so the warning never fires early.
+func (e *Engine) warnOnCancelInFlightTooLong(database string, dr *ps.DeployRequest) {
+	if dr.UpdatedAt.IsZero() {
+		e.logger.Debug("deploy request reports no update time; cannot tell how long its cancel has been in flight",
+			"database", database,
+			"deploy_request", dr.Number,
+			"deployment_state", dr.DeploymentState)
+		return
+	}
+	elapsed := e.clock().Sub(dr.UpdatedAt)
+	if elapsed <= cancelInFlightWarnAfter {
+		e.logger.Debug("deploy request cancel in flight",
+			"database", database,
+			"deploy_request", dr.Number,
+			"deployment_state", dr.DeploymentState,
+			"elapsed", elapsed.Round(time.Second).String())
+		return
+	}
+	e.logger.Warn(cancelInFlightTooLongLog,
+		"database", database,
+		"deploy_request", dr.Number,
+		"deployment_state", dr.DeploymentState,
+		"elapsed", elapsed.Round(time.Second).String(),
+		"warn_after", cancelInFlightWarnAfter.String())
 }
 
 // baselineContextRetention bounds how much terminal history
@@ -598,6 +660,13 @@ func (e *Engine) queryVitessMigrations(ctx context.Context, client psclient.PSCl
 		return nil, 0, vitessMigrationRow{}, false
 	}
 
+	for _, r := range allRows {
+		if !state.IsKnownVitessState(r.Status) {
+			e.logger.Warn("unknown vitess schema change status; showing the table as running until vitess reports a known status",
+				"database", database, "keyspace", r.Keyspace, "shard", r.Shard, "table", r.Table, "vitess_status", r.Status)
+		}
+	}
+
 	tables, overallProgress := aggregateShardProgress(allRows)
 	failed, shardFailed := failedShard(allRows)
 	return tables, overallProgress, failed, shardFailed
@@ -612,7 +681,7 @@ func (e *Engine) queryVitessMigrations(ctx context.Context, client psclient.PSCl
 func failedShard(rows []vitessMigrationRow) (vitessMigrationRow, bool) {
 	failed := make([]vitessMigrationRow, 0, len(rows))
 	for _, r := range rows {
-		if r.Status == state.Vitess.Failed && strings.TrimSpace(r.Message) != "" {
+		if state.IsState(r.Status, state.Vitess.Failed) && strings.TrimSpace(r.Message) != "" {
 			failed = append(failed, r)
 		}
 	}
@@ -632,7 +701,7 @@ func failedShard(rows []vitessMigrationRow) (vitessMigrationRow, bool) {
 }
 
 // showVitessMigrationsForKeyspace connects to vtgate and runs
-// SHOW VITESS_MIGRATIONS LIKE '<context>' for a single keyspace.
+// SHOW VITESS_MIGRATIONS FROM `<keyspace>` LIKE '<context>' for a single keyspace.
 // If migrationContext is empty, returns all migrations.
 func (e *Engine) showVitessMigrationsForKeyspace(ctx context.Context, dsn, keyspace, migrationContext string) ([]vitessMigrationRow, error) {
 	if migrationContext != "" {
@@ -646,23 +715,10 @@ func (e *Engine) showVitessMigrationsForKeyspace(ctx context.Context, dsn, keysp
 		return nil, fmt.Errorf("get vtgate connection for keyspace %s: %w", keyspace, err)
 	}
 
-	conn, err := db.Conn(ctx)
+	query := showVitessMigrationsQuery(keyspace, migrationContext)
+	rows, err := db.QueryContext(ctx, query)
 	if err != nil {
-		return nil, fmt.Errorf("get connection: %w", err)
-	}
-	defer utils.CloseAndLog(conn)
-
-	if _, err := conn.ExecContext(ctx, "USE `"+keyspace+"`"); err != nil {
-		return nil, fmt.Errorf("use keyspace %s: %w", keyspace, err)
-	}
-
-	query := "SHOW VITESS_MIGRATIONS"
-	if migrationContext != "" {
-		query += " LIKE '" + migrationContext + "'"
-	}
-	rows, err := conn.QueryContext(ctx, query)
-	if err != nil {
-		return nil, fmt.Errorf("show vitess_migrations: %w", err)
+		return nil, fmt.Errorf("show vitess_migrations for keyspace %s: %w", keyspace, err)
 	}
 	defer utils.CloseAndLog(rows)
 
@@ -679,8 +735,7 @@ func (e *Engine) showVitessMigrationsForKeyspace(ctx context.Context, dsn, keysp
 			colPtrs[i] = &colValues[i]
 		}
 		if err := rows.Scan(colPtrs...); err != nil {
-			e.logger.Debug("scan vitess_migrations row", "keyspace", keyspace, "error", err)
-			continue
+			return nil, fmt.Errorf("scan vitess_migrations row for keyspace %s: %w", keyspace, err)
 		}
 		colMap := make(map[string]string)
 		for i, col := range columns {
@@ -738,6 +793,20 @@ func (e *Engine) showVitessMigrationsForKeyspace(ctx context.Context, dsn, keysp
 		result = append(result, row)
 	}
 	return result, rows.Err()
+}
+
+// showVitessMigrationsQuery builds the SHOW VITESS_MIGRATIONS statement for one
+// keyspace. The keyspace is named in the statement rather than selected with
+// USE, so the query leaves no session state on the pooled vtgate connection:
+// the pool is shared with other readers, and a connection handed back still
+// switched to this keyspace would silently point the next reader at the wrong
+// keyspace. migrationContext must already have passed validateMigrationContext.
+func showVitessMigrationsQuery(keyspace, migrationContext string) string {
+	query := "SHOW VITESS_MIGRATIONS FROM `" + strings.ReplaceAll(keyspace, "`", "``") + "`"
+	if migrationContext != "" {
+		query += " LIKE '" + migrationContext + "'"
+	}
+	return query
 }
 
 // validateMigrationContext rejects migration context strings containing unsafe characters.
@@ -927,7 +996,7 @@ func aggregateShardProgress(rows []vitessMigrationRow) ([]engine.TableProgress, 
 			// briefly renders as ready for cutover until Vitess recomputes the flag once
 			// the copy restarts. This affects display only — apply state comes from the
 			// deploy request.
-			shardState := state.EffectiveVitessState(sh.status, sh.readyToComplete)
+			shardState := effectiveShardState(sh.status, sh.readyToComplete)
 
 			shardPct := min(sh.progress, 100)
 			shardCopied := sh.rowsCopied
@@ -1006,6 +1075,18 @@ func aggregateShardProgress(rows []vitessMigrationRow) ([]engine.TableProgress, 
 	return tables, overallProgress
 }
 
+// effectiveShardState resolves the state a shard is shown in. A status
+// SchemaBot recognizes is resolved with the ready_to_complete flag. A status it
+// does not recognize is kept as Vitess reported it, even with the flag set:
+// the flag says the copy has finished, and nothing says what the unrecognized
+// status means for the cutover.
+func effectiveShardState(status string, readyToComplete bool) string {
+	if !state.IsKnownVitessState(status) {
+		return state.EffectiveVitessState(status, false)
+	}
+	return state.EffectiveVitessState(status, readyToComplete)
+}
+
 // resolveTableState merges a shard's state into the current table state.
 // A table has one Vitess migration per shard, each in a different state.
 // This picks the "worst" state so the table reflects the least-progressed shard:
@@ -1015,6 +1096,9 @@ func aggregateShardProgress(rows []vitessMigrationRow) ([]engine.TableProgress, 
 //	queued            — at least one shard not started, none running or failed
 //	ready_to_complete — all shards done copying, waiting for cutover
 //	complete          — all shards finished (initial value)
+//
+// A status Vitess reports that SchemaBot does not recognize counts as running:
+// nothing says that shard is done, so the table must not read as complete.
 func resolveTableState(tableState, shardState string) string {
 	switch shardState {
 	case state.Vitess.Failed, state.Vitess.Cancelled:
@@ -1030,6 +1114,12 @@ func resolveTableState(tableState, shardState string) string {
 	case state.Vitess.ReadyToComplete:
 		if tableState == state.Vitess.Complete {
 			return state.Vitess.ReadyToComplete
+		}
+	case state.Vitess.Complete:
+		// A finished shard leaves the table state as the other shards set it.
+	default:
+		if tableState != state.Vitess.Failed {
+			return state.Vitess.Running
 		}
 	}
 	return tableState

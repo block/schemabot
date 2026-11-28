@@ -4,7 +4,10 @@ package sqlstore
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,6 +17,7 @@ import (
 	"github.com/block/schemabot/pkg/namedlock"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/testutil"
 )
 
 // An operation lease scopes a task update to the task's own operation and is
@@ -95,6 +99,68 @@ func TestTaskStore_OperationLeaseGuardsUpdate(t *testing.T) {
 	reloaded, err = store.Tasks().Get(ctx, "task_oplease_users")
 	require.NoError(t, err)
 	assert.Equal(t, state.Task.Completed, reloaded.State)
+}
+
+// An operation lease absence guard is the conflict check's settlement write: it
+// holds no lease of its own and lands only while no drive holds the task's
+// operation. A heartbeated operation lease refuses the write and leaves the row
+// untouched; once the lease has aged past the reclaim window the write lands.
+func TestTaskStore_OperationLeaseAbsenceGuardsUpdate(t *testing.T) {
+	clearTables(t)
+	ctx := t.Context()
+	store := NewMySQL(testDB)
+
+	lock := createTestLock(t, store, "testdb", "mysql")
+	apply := createTestApply(t, store, lock, "apply_task_opabsence", 1)
+
+	opID, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+		ApplyID: apply.ID, Deployment: "region-a", Target: "payments",
+	})
+	require.NoError(t, err)
+	stampOperationLease(t, opID, "driver", "op-token")
+
+	now := time.Now()
+	taskID, err := store.Tasks().Create(ctx, &storage.Task{
+		TaskIdentifier:   "task_opabsence_users",
+		ApplyID:          apply.ID,
+		ApplyOperationID: &opID,
+		PlanID:           apply.PlanID,
+		Database:         apply.Database,
+		DatabaseType:     apply.DatabaseType,
+		Engine:           storage.EngineSpirit,
+		Environment:      apply.Environment,
+		State:            state.Task.Running,
+		TableName:        "users",
+		DDL:              "ALTER TABLE `users` ADD COLUMN email VARCHAR(255)",
+		DDLAction:        "ALTER",
+		Options:          []byte("{}"),
+		CreatedAt:        now,
+		UpdatedAt:        now,
+	})
+	require.NoError(t, err)
+
+	task, err := store.Tasks().Get(ctx, "task_opabsence_users")
+	require.NoError(t, err)
+	require.NotNil(t, task)
+	task.ID = taskID
+	guarded := storage.WithOperationLeaseAbsent(ctx, storage.OperationLeaseAbsence{ApplyID: apply.ID, OperationID: opID})
+
+	task.State = state.Task.Failed
+	require.ErrorIs(t, store.Tasks().Update(guarded, task), storage.ErrOperationLeaseActive,
+		"a drive heartbeating the operation keeps the task")
+	reloaded, err := store.Tasks().Get(ctx, "task_opabsence_users")
+	require.NoError(t, err)
+	assert.Equal(t, state.Task.Running, reloaded.State)
+
+	_, err = testDB.ExecContext(ctx,
+		`UPDATE apply_operations SET updated_at = DATE_SUB(NOW(), INTERVAL ? SECOND) WHERE id = ?`,
+		int64((storage.ApplyLeaseStaleAfter + time.Minute).Seconds()), opID)
+	require.NoError(t, err)
+
+	require.NoError(t, store.Tasks().Update(guarded, task), "a stale operation lease no longer holds the task")
+	reloaded, err = store.Tasks().Get(ctx, "task_opabsence_users")
+	require.NoError(t, err)
+	assert.Equal(t, state.Task.Failed, reloaded.State)
 }
 
 // CountByApplyID reports every task row an apply owns — unsharded drive rows
@@ -340,6 +406,8 @@ func TestTaskStore_ThrottleRoundTrip(t *testing.T) {
 		DDLAction:      "ALTER",
 		Throttled:      true,
 		ThrottleReason: "replica-lag 12s > 10s",
+		ExecutionMode:  "blocked",
+		ModeReason:     "requires privileges unavailable to the engine",
 		CreatedAt:      now,
 		UpdatedAt:      now,
 	})
@@ -350,6 +418,8 @@ func TestTaskStore_ThrottleRoundTrip(t *testing.T) {
 	require.NotNil(t, got)
 	assert.True(t, got.Throttled)
 	assert.Equal(t, "replica-lag 12s > 10s", got.ThrottleReason)
+	assert.Equal(t, "blocked", got.ExecutionMode)
+	assert.Equal(t, "requires privileges unavailable to the engine", got.ModeReason)
 
 	got.Throttled = false
 	got.ThrottleReason = ""
@@ -358,6 +428,71 @@ func TestTaskStore_ThrottleRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, cleared.Throttled, "the pause clears when the throttler releases")
 	assert.Empty(t, cleared.ThrottleReason)
+	assert.Equal(t, "blocked", cleared.ExecutionMode, "the admitting verdict survives an update that touched other columns")
+	assert.Equal(t, "requires privileges unavailable to the engine", cleared.ModeReason)
+}
+
+// An engine's ETA and throttle reason are display values it may report past
+// what their columns hold, as a copy over a sparse primary key can. The
+// progress write fits them to the columns instead of being refused, so the row
+// keeps updating, and the caller's task carries the values the row holds.
+// A value storage refuses outright comes back as storage.ErrValueRejected, so
+// the drive can tell it apart from a write a retry would land.
+func TestTaskStore_UpdateBoundsEngineReportedValuesAndReportsRejectedValues(t *testing.T) {
+	clearTables(t)
+	ctx := t.Context()
+	store := NewMySQL(testDB)
+
+	lock := createTestLock(t, store, "testapp", "mysql")
+	apply := createTestApply(t, store, lock, "apply_eta", 1)
+	now := time.Now()
+	_, err := store.Tasks().Create(ctx, &storage.Task{
+		TaskIdentifier: "task_eta",
+		ApplyID:        apply.ID,
+		PlanID:         apply.PlanID,
+		Database:       apply.Database,
+		DatabaseType:   apply.DatabaseType,
+		Engine:         storage.EngineSpirit,
+		Environment:    apply.Environment,
+		State:          state.Task.Running,
+		Namespace:      "testapp",
+		TableName:      "users",
+		DDL:            "ALTER TABLE `users` ADD INDEX `idx_email` (`email`)",
+		DDLAction:      "ALTER",
+		ETASeconds:     -1,
+		ThrottleReason: strings.Repeat("x", 300),
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	})
+	require.NoError(t, err)
+
+	task, err := store.Tasks().Get(ctx, "task_eta")
+	require.NoError(t, err)
+	require.NotNil(t, task)
+	assert.Zero(t, task.ETASeconds, "a negative estimate is stored as no estimate")
+	assert.Equal(t, strings.Repeat("x", 254)+"…", task.ThrottleReason, "the insert fits the reason to its column")
+	task.ETASeconds = math.MaxInt32 + 1_000_000
+	task.ThrottleReason = strings.Repeat("é", 300)
+	task.RowsCopied = 42
+	require.NoError(t, store.Tasks().Update(ctx, task), "engine values past their columns do not refuse the progress write")
+
+	stored, err := store.Tasks().Get(ctx, "task_eta")
+	require.NoError(t, err)
+	assert.Equal(t, math.MaxInt32, stored.ETASeconds)
+	assert.Equal(t, strings.Repeat("é", 254)+"…", stored.ThrottleReason, "the reason is cut on a character boundary")
+	assert.Equal(t, int64(42), stored.RowsCopied, "the rest of the progress lands with it")
+	assert.Equal(t, stored.ETASeconds, task.ETASeconds, "the caller's task holds what the row holds")
+	assert.Equal(t, stored.ThrottleReason, task.ThrottleReason)
+
+	stored.ETASeconds = -5
+	require.NoError(t, store.Tasks().Update(ctx, stored))
+	reread, err := store.Tasks().Get(ctx, "task_eta")
+	require.NoError(t, err)
+	assert.Zero(t, reread.ETASeconds, "a negative estimate is stored as no estimate")
+
+	reread.ExecutionMode = strings.Repeat("x", 60)
+	err = store.Tasks().Update(ctx, reread)
+	require.ErrorIs(t, err, storage.ErrValueRejected, "a value the column cannot hold is reported as rejected")
 }
 
 // A sharded work operation's operation key identifies which shard task is real
@@ -673,11 +808,22 @@ func TestTaskStore_UpsertShardProgress(t *testing.T) {
 	assert.Equal(t, state.Task.Completed, got[0].State, "a lost lease must not overwrite the shard row")
 	assert.Equal(t, 100, got[0].ProgressPercent)
 
-	// A different shard under the same operation is a separate row.
-	require.NoError(t, store.Tasks().UpsertShardProgress(opCtx("op-token"), shardTask("80-")))
+	// A different shard under the same operation is a separate row. The insert
+	// fits the engine's display values to their columns rather than being
+	// refused over them.
+	second := shardTask("80-")
+	second.ETASeconds = math.MaxInt32 + 1_000_000
+	second.ThrottleReason = strings.Repeat("x", 300)
+	require.NoError(t, store.Tasks().UpsertShardProgress(opCtx("op-token"), second))
 	got, err = store.Tasks().GetShardProgressByApplyOperationID(ctx, opID)
 	require.NoError(t, err)
-	assert.Len(t, got, 2, "a different shard is its own per-shard task row")
+	require.Len(t, got, 2, "a different shard is its own per-shard task row")
+	for _, row := range got {
+		if row.Shard == "80-" {
+			assert.Equal(t, math.MaxInt32, row.ETASeconds)
+			assert.Equal(t, strings.Repeat("x", 254)+"…", row.ThrottleReason)
+		}
+	}
 
 	// A row targeting a different operation than the held lease is refused, so
 	// the lease cannot gate a write that points at another operation.
@@ -801,6 +947,246 @@ func TestTaskStore_UpsertShardProgressUnderApplyLease(t *testing.T) {
 	crossApply := shardTask("a0-")
 	crossApply.ApplyOperationID = &otherOpID // belongs to otherApply, not the leased apply
 	require.ErrorContains(t, store.Tasks().UpsertShardProgress(applyCtx("apply-token"), crossApply), "belongs to apply")
+}
+
+// missingInsert reports every guarded insert as a miss without running it, so
+// a test can reach the branch where the fence let nothing through while the
+// lease still reads as current — a path real SQL cannot produce today.
+type missingInsert struct{ identityInserter }
+
+func (missingInsert) InsertGuardedID(context.Context, queryExecer, string, ...any) (int64, bool, error) {
+	return 0, false, nil
+}
+
+// racingShardInsert writes the shard's row through the real inserter just
+// before the store's own insert runs, modelling a row that appears after
+// UpsertShardProgress looked the shard up and found nothing.
+type racingShardInsert struct {
+	identityInserter
+	race func()
+}
+
+func (r racingShardInsert) InsertGuardedID(ctx context.Context, exec queryExecer, query string, args ...any) (int64, bool, error) {
+	if r.race != nil {
+		r.race()
+	}
+	return r.identityInserter.InsertGuardedID(ctx, exec, query, args...)
+}
+
+// Storage keeps one row per shard of an operation's table even when the
+// store's lookup misses a row that is written before its insert. A new shard
+// row takes an identifier derived from its key, so the unique index on
+// task_identifier refuses the second insert, and the store writes the
+// progress onto the row that won. A row holding that identifier under another
+// key is never written over.
+func TestMySQLUpsertShardProgressKeepsOneRowPerShard(t *testing.T) {
+	testUpsertShardProgressKeepsOneRowPerShard(t, func(t *testing.T) *Storage {
+		clearTables(t)
+		return NewMySQL(testDB)
+	})
+}
+
+func TestPostgresUpsertShardProgressKeepsOneRowPerShard(t *testing.T) {
+	_, db := testutil.StartPostgres(t, "shard_row_unique")
+	applyPostgresTestSchema(t, db)
+	testUpsertShardProgressKeepsOneRowPerShard(t, func(t *testing.T) *Storage {
+		clearPostgresTables(t, db)
+		return NewPostgres(db)
+	})
+}
+
+func testUpsertShardProgressKeepsOneRowPerShard(t *testing.T, newStore func(*testing.T) *Storage) {
+	ctx := t.Context()
+	store := newStore(t)
+	lock := createTestLock(t, store, "shard_unique_db", "vitess")
+	apply := createTestApply(t, store, lock, "apply_shard_unique", 941)
+	opID, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+		ApplyID: apply.ID, Deployment: "region-a", Target: "payments",
+	})
+	require.NoError(t, err)
+	_, err = store.db.ExecContext(ctx, `UPDATE apply_operations SET lease_owner = ?, lease_token = ?, lease_acquired_at = NOW() WHERE id = ?`,
+		"driver", "op-token", opID)
+	require.NoError(t, err)
+	opCtx := storage.WithOperationLease(ctx, storage.OperationLease{ApplyID: apply.ID, OperationID: opID, Owner: "driver", Token: "op-token"})
+	shardTask := func(table string, progress int) *storage.Task {
+		now := time.Now()
+		return &storage.Task{
+			TaskIdentifier: fmt.Sprintf("caller-chosen-%s-%d", table, progress), ApplyID: apply.ID, ApplyOperationID: &opID,
+			PlanID: apply.PlanID, Database: apply.Database, DatabaseType: apply.DatabaseType,
+			Engine: storage.EnginePlanetScale, Environment: apply.Environment,
+			State: state.Task.Running, Namespace: "payments", TableName: table, Shard: "-80",
+			DDL: "ALTER TABLE `users` ADD COLUMN `email` varchar(255)", DDLAction: "ALTER",
+			ProgressPercent: progress, CreatedAt: now, UpdatedAt: now,
+		}
+	}
+	realInserter := store.tasks.identity
+	t.Cleanup(func() { store.tasks.identity = realInserter })
+
+	t.Run("a row written after the lookup takes the progress", func(t *testing.T) {
+		store.tasks.identity = racingShardInsert{identityInserter: realInserter, race: func() {
+			store.tasks.identity = realInserter
+			require.NoError(t, store.Tasks().UpsertShardProgress(opCtx, shardTask("users", 10)))
+		}}
+
+		task := shardTask("users", 40)
+		require.NoError(t, store.Tasks().UpsertShardProgress(opCtx, task))
+
+		got, err := store.Tasks().GetShardProgressByApplyOperationID(ctx, opID)
+		require.NoError(t, err)
+		require.Len(t, got, 1, "the shard keeps one row")
+		assert.Equal(t, 40, got[0].ProgressPercent, "the later write's progress lands on the row that won")
+		assert.Equal(t, got[0].ID, task.ID)
+		assert.Equal(t, shardTaskIdentifier(opID, "payments", "users", "-80"), got[0].TaskIdentifier)
+	})
+
+	t.Run("table names differing only in case are separate shards on every dialect", func(t *testing.T) {
+		store.tasks.identity = realInserter
+		require.NoError(t, store.Tasks().UpsertShardProgress(opCtx, shardTask("ledger", 10)))
+		require.NoError(t, store.Tasks().UpsertShardProgress(opCtx, shardTask("Ledger", 20)))
+		require.NoError(t, store.Tasks().UpsertShardProgress(opCtx, shardTask("ledger", 50)))
+
+		lower := loadTask(t, store, shardTaskIdentifier(opID, "payments", "ledger", "-80"))
+		upper := loadTask(t, store, shardTaskIdentifier(opID, "payments", "Ledger", "-80"))
+		assert.Equal(t, "ledger", lower.TableName)
+		assert.Equal(t, 50, lower.ProgressPercent, "the re-upsert updates its own table's row")
+		assert.Equal(t, "Ledger", upper.TableName)
+		assert.Equal(t, 20, upper.ProgressPercent, "the other spelling's row is untouched")
+	})
+
+	t.Run("a row holding the identifier under another key is not written over", func(t *testing.T) {
+		store.tasks.identity = realInserter
+		orders := shardTask("orders", 5)
+		require.NoError(t, store.Tasks().UpsertShardProgress(opCtx, orders))
+		_, err := store.db.ExecContext(ctx, `UPDATE tasks SET task_identifier = ? WHERE id = ?`,
+			shardTaskIdentifier(opID, "payments", "invoices", "-80"), orders.ID)
+		require.NoError(t, err)
+
+		err = store.Tasks().UpsertShardProgress(opCtx, shardTask("invoices", 70))
+
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "refused as a duplicate")
+		stored := loadTask(t, store, shardTaskIdentifier(opID, "payments", "invoices", "-80"))
+		assert.Equal(t, "orders", stored.TableName)
+		assert.Equal(t, 5, stored.ProgressPercent, "the other key's row keeps its own progress")
+	})
+
+	t.Run("the same table and shard under another operation or namespace keeps its own row", func(t *testing.T) {
+		store.tasks.identity = realInserter
+		otherOpID, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+			ApplyID: apply.ID, Deployment: "region-b", Target: "payments",
+		})
+		require.NoError(t, err)
+		_, err = store.db.ExecContext(ctx, `UPDATE apply_operations SET lease_owner = ?, lease_token = ?, lease_acquired_at = NOW() WHERE id = ?`,
+			"driver", "other-op-token", otherOpID)
+		require.NoError(t, err)
+		otherOpCtx := storage.WithOperationLease(ctx, storage.OperationLease{ApplyID: apply.ID, OperationID: otherOpID, Owner: "driver", Token: "other-op-token"})
+		otherOperation := shardTask("accounts", 20)
+		otherOperation.ApplyOperationID = &otherOpID
+		otherNamespace := shardTask("accounts", 30)
+		otherNamespace.Namespace = "ledger"
+
+		require.NoError(t, store.Tasks().UpsertShardProgress(opCtx, shardTask("accounts", 10)))
+		require.NoError(t, store.Tasks().UpsertShardProgress(otherOpCtx, otherOperation))
+		require.NoError(t, store.Tasks().UpsertShardProgress(opCtx, otherNamespace))
+
+		progressByNamespace := map[string]int{}
+		rows, err := store.Tasks().GetShardProgressByApplyOperationID(ctx, opID)
+		require.NoError(t, err)
+		for _, row := range rows {
+			if row.TableName == "accounts" {
+				progressByNamespace[row.Namespace] = row.ProgressPercent
+			}
+		}
+		assert.Equal(t, map[string]int{"payments": 10, "ledger": 30}, progressByNamespace,
+			"the operation keeps one row per namespace for the same table and shard")
+		other, err := store.Tasks().GetShardProgressByApplyOperationID(ctx, otherOpID)
+		require.NoError(t, err)
+		require.Len(t, other, 1, "the other operation keeps its own row for the same table and shard")
+		assert.Equal(t, 20, other[0].ProgressPercent)
+	})
+
+	t.Run("an insert refused for a reason other than a duplicate is returned without a re-read", func(t *testing.T) {
+		insertErr := errors.New("connection reset by peer")
+		store.tasks.identity = failingInsert{err: insertErr}
+
+		err := store.Tasks().UpsertShardProgress(opCtx, shardTask("receipts", 10))
+
+		require.ErrorIs(t, err, insertErr)
+		assert.NotContains(t, err.Error(), "refused as a duplicate", "only a duplicate-key refusal is re-read")
+	})
+}
+
+// failingInsert fails every guarded insert with a fixed error without running
+// it, standing in for a write that storage refused for a reason other than a
+// duplicate key.
+type failingInsert struct {
+	identityInserter
+	err error
+}
+
+func (f failingInsert) InsertGuardedID(context.Context, queryExecer, string, ...any) (int64, bool, error) {
+	return 0, false, f.err
+}
+
+// A guarded shard insert that writes nothing while the lease is still current
+// must not report success: no row exists and task.ID is still zero, so the
+// caller would carry on as if its progress row were stored. Both lease paths
+// match ApplyLogs().Append and return an error that is not a lease loss.
+func TestTaskStore_UpsertShardProgressReportsMissUnderCurrentLease(t *testing.T) {
+	clearTables(t)
+	ctx := t.Context()
+	store := NewMySQL(testDB)
+	lock := createTestLock(t, store, "probe_shard_miss_db", "vitess")
+	apply := createTestApply(t, store, lock, "apply_probe_shard_miss", 939)
+	opID, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+		ApplyID: apply.ID, Deployment: "region-a", Target: "payments",
+	})
+	require.NoError(t, err)
+	realInserter := store.tasks.identity
+	store.tasks.identity = missingInsert{realInserter}
+	t.Cleanup(func() { store.tasks.identity = realInserter })
+
+	shardTask := func() *storage.Task {
+		now := time.Now()
+		return &storage.Task{
+			TaskIdentifier: "task_shard_miss", ApplyID: apply.ID, ApplyOperationID: &opID,
+			PlanID: apply.PlanID, Database: apply.Database, DatabaseType: apply.DatabaseType,
+			Engine: storage.EnginePlanetScale, Environment: apply.Environment,
+			State: state.Task.Running, Namespace: "payments", TableName: "users", Shard: "-80",
+			DDL: "ALTER TABLE `users` ADD COLUMN `email` varchar(255)", DDLAction: "ALTER",
+			ProgressPercent: 20, CreatedAt: now, UpdatedAt: now,
+		}
+	}
+
+	t.Run("apply lease", func(t *testing.T) {
+		_, err := testDB.ExecContext(ctx, `
+			UPDATE applies SET lease_owner = ?, lease_token = ?, lease_acquired_at = NOW() WHERE id = ?
+		`, "driver-a", "apply-token", apply.ID)
+		require.NoError(t, err)
+		ownerCtx := storage.WithApplyLease(ctx, storage.ApplyLease{ApplyID: apply.ID, Owner: "driver-a", Token: "apply-token"})
+
+		task := shardTask()
+		err = store.Tasks().UpsertShardProgress(ownerCtx, task)
+		require.Error(t, err, "no shard row was written, yet UpsertShardProgress returned nil with task.ID=%d", task.ID)
+		assert.NotErrorIs(t, err, storage.ErrApplyLeaseLost, "a miss under a current lease is not a lease loss")
+		assert.ErrorContains(t, err, "matched no rows despite current lease")
+		assert.Zero(t, task.ID)
+	})
+
+	t.Run("operation lease", func(t *testing.T) {
+		_, err := testDB.ExecContext(ctx, `
+			UPDATE apply_operations SET lease_owner = ?, lease_token = ? WHERE id = ?
+		`, "driver-a", "op-token", opID)
+		require.NoError(t, err)
+		ownerCtx := storage.WithOperationLease(ctx, storage.OperationLease{ApplyID: apply.ID, OperationID: opID, Owner: "driver-a", Token: "op-token"})
+
+		task := shardTask()
+		err = store.Tasks().UpsertShardProgress(ownerCtx, task)
+		require.Error(t, err, "no shard row was written, yet UpsertShardProgress returned nil with task.ID=%d", task.ID)
+		assert.NotErrorIs(t, err, storage.ErrApplyLeaseLost, "a miss under a current lease is not a lease loss")
+		assert.ErrorContains(t, err, "matched no rows despite current lease")
+		assert.Zero(t, task.ID)
+	})
 }
 
 // The object-ownership lookup answers "which pull requests have changed this
@@ -1125,20 +1511,22 @@ func leasedOperationFor(t *testing.T, store *Storage, apply *storage.Apply, depl
 
 // attachTaskToOperation puts the task under the operation, the way a drive's
 // own task rows are created.
-func attachTaskToOperation(t *testing.T, identifier string, operationID int64) {
+func attachTaskToOperation(t *testing.T, store *Storage, identifier string, operationID int64) {
 	t.Helper()
-	_, err := testDB.ExecContext(t.Context(),
+	_, err := store.db.ExecContext(t.Context(),
 		"UPDATE tasks SET apply_operation_id = ? WHERE task_identifier = ?", operationID, identifier)
 	require.NoError(t, err)
 }
 
 // backdateOperationHeartbeat ages the operation's lease heartbeat, which is what
-// the claim path reads to decide the lease is re-claimable.
-func backdateOperationHeartbeat(t *testing.T, operationID int64, age time.Duration) {
+// the claim path reads to decide the lease is re-claimable. The age is taken
+// from the server's clock, the one the claim compares against, so the session
+// time zone cannot move it.
+func backdateOperationHeartbeat(t *testing.T, store *Storage, operationID int64, age time.Duration) {
 	t.Helper()
-	_, err := testDB.ExecContext(t.Context(),
-		"UPDATE apply_operations SET updated_at = NOW() - INTERVAL ? SECOND WHERE id = ?",
-		int64(age.Seconds()), operationID)
+	heartbeat := store.applyOperations.dialect.RelativeTime(TimestampPrecisionDefault, BeforeCurrentTime, LiteralIntervalAmount(uint64(age.Microseconds())), IntervalMicrosecond)
+	_, err := store.db.ExecContext(t.Context(),
+		fmt.Sprintf("UPDATE apply_operations SET updated_at = %s WHERE id = ?", heartbeat), operationID)
 	require.NoError(t, err)
 }
 
@@ -1336,6 +1724,35 @@ func TestTaskStore_ReapStrandedActive_SettlesTasksUnderSettledParents(t *testing
 	}
 }
 
+// The reaper settles a stranded task under a failed parent with the parent's
+// explanation. An explanation past the column's width is stored cut to fit, so
+// the settle lands instead of being refused on every sweep. The parent row
+// stored its own message cut already, so the long message is given in the
+// parent the sweep read rather than written to the parent row.
+func TestTaskStore_ReapStrandedActive_CutsAnOverLongParentFailureToFit(t *testing.T) {
+	clearTables(t)
+	ctx := t.Context()
+	store := NewMySQL(testDB)
+
+	lock := createTestLock(t, store, "reap_active_long_failure_db", "mysql")
+	parent := createTestApplyWithStateAndEnv(t, store, lock, "apply_reap_active_long_failure", 1, state.Apply.Failed, "staging")
+	backdateApplyUpdatedAt(t, parent.ID, strandedActiveParentQuiescence+time.Minute)
+	task := createRetryableReapTask(t, store, parent, "task_reap_active_long_failure", "users", state.Task.Running, "")
+	backdateTaskUpdatedAt(t, task.TaskIdentifier, strandedActiveTaskQuiescence+time.Minute)
+	parent.ErrorMessage = "x" + strings.Repeat("é", 40_000)
+
+	settled, err := store.tasks.reapStrandedActiveTask(ctx, task, parent)
+	require.NoError(t, err, "settling under a parent with a long failure message is stored")
+	assert.True(t, settled)
+	reloaded, err := store.Tasks().Get(ctx, task.TaskIdentifier)
+	require.NoError(t, err)
+	require.NotNil(t, reloaded)
+	assert.Equal(t, state.Task.Failed, reloaded.State)
+	want := "x" + strings.Repeat("é", 32_765) + "…"
+	assert.Equal(t, len(want), len(reloaded.ErrorMessage), "stored length in bytes")
+	assert.True(t, want == reloaded.ErrorMessage, "the parent's failure is cut on a character boundary")
+}
+
 // The guarded write re-verifies the row's state, so a task a driver advanced
 // between the sweep's scan and its write belongs to that driver, not the reaper.
 func TestTaskStore_ReapStrandedActive_SkipsRowThatLeftTheStateItWasReadIn(t *testing.T) {
@@ -1461,7 +1878,7 @@ func TestTaskStore_ReapStrandedActive_KeepsTaskWhoseOperationADriverHolds(t *tes
 
 	held := leasedOperationFor(t, store, parent, "region-a")
 	task := createRetryableReapTask(t, store, parent, "task_reap_active_lease", "users", state.Task.Running, "")
-	attachTaskToOperation(t, task.TaskIdentifier, held)
+	attachTaskToOperation(t, store, task.TaskIdentifier, held)
 	backdateTaskUpdatedAt(t, task.TaskIdentifier, strandedActiveTaskQuiescence+time.Minute)
 
 	settled, err := store.tasks.reapStrandedActive(ctx, 10)
@@ -1471,7 +1888,7 @@ func TestTaskStore_ReapStrandedActive_KeepsTaskWhoseOperationADriverHolds(t *tes
 
 	// The driver goes away without releasing: its heartbeat ages past the point
 	// where a peer would take the operation from it.
-	backdateOperationHeartbeat(t, held, storage.ApplyLeaseStaleAfter+time.Minute)
+	backdateOperationHeartbeat(t, store, held, storage.ApplyLeaseStaleAfter+time.Minute)
 
 	settled, err = store.tasks.reapStrandedActive(ctx, 10)
 	require.NoError(t, err)
@@ -1492,9 +1909,9 @@ func TestTaskStore_ReapStrandedActive_SkipsRowWhoseOperationWasClaimedAfterTheSc
 	backdateApplyUpdatedAt(t, parent.ID, strandedActiveParentQuiescence+time.Minute)
 
 	unheld := leasedOperationFor(t, store, parent, "region-a")
-	backdateOperationHeartbeat(t, unheld, storage.ApplyLeaseStaleAfter+time.Minute)
+	backdateOperationHeartbeat(t, store, unheld, storage.ApplyLeaseStaleAfter+time.Minute)
 	task := createRetryableReapTask(t, store, parent, "task_reap_active_reclaim", "users", state.Task.Running, "")
-	attachTaskToOperation(t, task.TaskIdentifier, unheld)
+	attachTaskToOperation(t, store, task.TaskIdentifier, unheld)
 	backdateTaskUpdatedAt(t, task.TaskIdentifier, strandedActiveTaskQuiescence+time.Minute)
 
 	// The scan selected the row; before the write lands, a peer reclaims the
@@ -1520,14 +1937,14 @@ func TestTaskStore_ReapStrandedRetryable_KeepsTaskWhoseOperationADriverHolds(t *
 
 	held := leasedOperationFor(t, store, parent, "region-a")
 	task := createRetryableReapTask(t, store, parent, "task_reap_retryable_lease", "users", state.Task.FailedRetryable, "copy failed")
-	attachTaskToOperation(t, task.TaskIdentifier, held)
+	attachTaskToOperation(t, store, task.TaskIdentifier, held)
 
 	settled, err := store.tasks.reapStrandedRetryable(ctx, 10)
 	require.NoError(t, err)
 	assert.Empty(t, settled, "a driver holds the operation, so the retry promise is not the reaper's to retire")
 	assertTaskState(t, store, task.TaskIdentifier, state.Task.FailedRetryable)
 
-	backdateOperationHeartbeat(t, held, storage.ApplyLeaseStaleAfter+time.Minute)
+	backdateOperationHeartbeat(t, store, held, storage.ApplyLeaseStaleAfter+time.Minute)
 
 	settled, err = store.tasks.reapStrandedRetryable(ctx, 10)
 	require.NoError(t, err)
@@ -1549,9 +1966,9 @@ func TestTaskStore_ReapStrandedRetryable_SkipsRowWhoseOperationWasClaimedAfterTh
 	backdateApplyUpdatedAt(t, parent.ID, strandedRetryableQuiescence+time.Minute)
 
 	unheld := leasedOperationFor(t, store, parent, "region-a")
-	backdateOperationHeartbeat(t, unheld, storage.ApplyLeaseStaleAfter+time.Minute)
+	backdateOperationHeartbeat(t, store, unheld, storage.ApplyLeaseStaleAfter+time.Minute)
 	task := createRetryableReapTask(t, store, parent, "task_reap_retryable_reclaim", "users", state.Task.FailedRetryable, "copy failed")
-	attachTaskToOperation(t, task.TaskIdentifier, unheld)
+	attachTaskToOperation(t, store, task.TaskIdentifier, unheld)
 
 	// The scan selected the row; before the write lands, a peer reclaims the
 	// stale operation and starts heartbeating it.
@@ -1579,16 +1996,16 @@ func TestTaskStore_ReapStrandedActive_LeaseCoversOnlyItsOwnOperationsRows(t *tes
 
 	held := leasedOperationFor(t, store, parent, "region-a")
 	abandoned := leasedOperationFor(t, store, parent, "region-b")
-	backdateOperationHeartbeat(t, abandoned, storage.ApplyLeaseStaleAfter+time.Minute)
+	backdateOperationHeartbeat(t, store, abandoned, storage.ApplyLeaseStaleAfter+time.Minute)
 
 	// Both rows are stale by every window the sweep applies, so the only thing
 	// that can tell them apart is which operation each one belongs to.
 	live := createRetryableReapTask(t, store, parent, "task_reap_fanout_live", "users", state.Task.Running, "")
-	attachTaskToOperation(t, live.TaskIdentifier, held)
+	attachTaskToOperation(t, store, live.TaskIdentifier, held)
 	backdateTaskUpdatedAt(t, live.TaskIdentifier, strandedActiveTaskQuiescence+time.Minute)
 
 	stranded := createRetryableReapTask(t, store, parent, "task_reap_fanout_stranded", "orders", state.Task.Running, "")
-	attachTaskToOperation(t, stranded.TaskIdentifier, abandoned)
+	attachTaskToOperation(t, store, stranded.TaskIdentifier, abandoned)
 	backdateTaskUpdatedAt(t, stranded.TaskIdentifier, strandedActiveTaskQuiescence+time.Minute)
 
 	settled, err := store.tasks.reapStrandedActive(ctx, 10)
@@ -1615,12 +2032,12 @@ func TestTaskStore_ReapStrandedActive_KeepsTaskWhoseHeartbeatIsInsideTheStalenes
 
 	held := leasedOperationFor(t, store, parent, "region-a")
 	task := createRetryableReapTask(t, store, parent, "task_reap_active_window", "users", state.Task.Running, "")
-	attachTaskToOperation(t, task.TaskIdentifier, held)
+	attachTaskToOperation(t, store, task.TaskIdentifier, held)
 	backdateTaskUpdatedAt(t, task.TaskIdentifier, strandedActiveTaskQuiescence+time.Minute)
 
 	// A heartbeat old enough to look idle, but well inside the window a peer
 	// would have to wait out before taking the operation.
-	backdateOperationHeartbeat(t, held, storage.ApplyLeaseStaleAfter/2)
+	backdateOperationHeartbeat(t, store, held, storage.ApplyLeaseStaleAfter/2)
 
 	settled, err := store.tasks.reapStrandedActive(ctx, 10)
 	require.NoError(t, err)
@@ -1629,7 +2046,7 @@ func TestTaskStore_ReapStrandedActive_KeepsTaskWhoseHeartbeatIsInsideTheStalenes
 
 	// One second past the window is where the claim path would let a peer take
 	// it, and that is where the row becomes the reaper's.
-	backdateOperationHeartbeat(t, held, storage.ApplyLeaseStaleAfter+time.Second)
+	backdateOperationHeartbeat(t, store, held, storage.ApplyLeaseStaleAfter+time.Second)
 
 	settled, err = store.tasks.reapStrandedActive(ctx, 10)
 	require.NoError(t, err)
@@ -1653,7 +2070,7 @@ func TestTaskStore_ReapStrandedActive_ReapsTaskWhoseOperationHasNoLeaseOwner(t *
 	unowned := leasedOperationFor(t, store, parent, "region-a")
 	clearOperationLeaseOwner(t, unowned)
 	task := createRetryableReapTask(t, store, parent, "task_reap_active_unowned", "users", state.Task.Running, "")
-	attachTaskToOperation(t, task.TaskIdentifier, unowned)
+	attachTaskToOperation(t, store, task.TaskIdentifier, unowned)
 	backdateTaskUpdatedAt(t, task.TaskIdentifier, strandedActiveTaskQuiescence+time.Minute)
 
 	settled, err := store.tasks.reapStrandedActive(ctx, 10)
@@ -1678,16 +2095,16 @@ func TestTaskStore_ReapStrandedActive_LeasedRowDoesNotSpendTheScanLimit(t *testi
 
 	held := leasedOperationFor(t, store, parent, "region-a")
 	abandoned := leasedOperationFor(t, store, parent, "region-b")
-	backdateOperationHeartbeat(t, abandoned, storage.ApplyLeaseStaleAfter+time.Minute)
+	backdateOperationHeartbeat(t, store, abandoned, storage.ApplyLeaseStaleAfter+time.Minute)
 
 	// The leased row is created first, so the sweep's created_at, id ordering
 	// offers it before the stranded one.
 	live := createRetryableReapTask(t, store, parent, "task_reap_budget_live", "users", state.Task.Running, "")
-	attachTaskToOperation(t, live.TaskIdentifier, held)
+	attachTaskToOperation(t, store, live.TaskIdentifier, held)
 	backdateTaskUpdatedAt(t, live.TaskIdentifier, strandedActiveTaskQuiescence+time.Minute)
 
 	stranded := createRetryableReapTask(t, store, parent, "task_reap_budget_stranded", "orders", state.Task.Running, "")
-	attachTaskToOperation(t, stranded.TaskIdentifier, abandoned)
+	attachTaskToOperation(t, store, stranded.TaskIdentifier, abandoned)
 	backdateTaskUpdatedAt(t, stranded.TaskIdentifier, strandedActiveTaskQuiescence+time.Minute)
 
 	settled, err := store.tasks.reapStrandedActive(ctx, 1)
@@ -1709,13 +2126,13 @@ func TestTaskStore_ReapStrandedRetryable_LeasedRowDoesNotSpendTheScanLimit(t *te
 
 	held := leasedOperationFor(t, store, parent, "region-a")
 	abandoned := leasedOperationFor(t, store, parent, "region-b")
-	backdateOperationHeartbeat(t, abandoned, storage.ApplyLeaseStaleAfter+time.Minute)
+	backdateOperationHeartbeat(t, store, abandoned, storage.ApplyLeaseStaleAfter+time.Minute)
 
 	live := createRetryableReapTask(t, store, parent, "task_reap_rbudget_live", "users", state.Task.FailedRetryable, "copy failed")
-	attachTaskToOperation(t, live.TaskIdentifier, held)
+	attachTaskToOperation(t, store, live.TaskIdentifier, held)
 
 	stranded := createRetryableReapTask(t, store, parent, "task_reap_rbudget_stranded", "orders", state.Task.FailedRetryable, "copy failed")
-	attachTaskToOperation(t, stranded.TaskIdentifier, abandoned)
+	attachTaskToOperation(t, store, stranded.TaskIdentifier, abandoned)
 
 	settled, err := store.tasks.reapStrandedRetryable(ctx, 1)
 	require.NoError(t, err)

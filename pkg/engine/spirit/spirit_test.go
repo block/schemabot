@@ -129,7 +129,6 @@ func TestBuildSpiritTableProgress(t *testing.T) {
 		assert.Equal(t, int64(45000), users.RowsCopied)
 		assert.Equal(t, int64(100000), users.RowsTotal)
 		assert.Equal(t, 45, users.Progress)
-		assert.Equal(t, "45000/100000 45% copyRows", users.ProgressDetail)
 		assert.Equal(t, int64(90), users.ETASeconds)
 
 		orders := got[1]
@@ -147,32 +146,36 @@ func TestBuildSpiritTableProgress(t *testing.T) {
 		require.Len(t, got, 1)
 		assert.Equal(t, int64(0), got[0].ETASeconds, "no row total means no ETA")
 		assert.Equal(t, 0, got[0].Progress)
-		assert.Empty(t, got[0].ProgressDetail)
 	})
 
-	// A completed copy is a count, not an estimate: the reported total is
-	// reconciled to the copied rows whether the statistics estimate landed
-	// high or low, so the table shows a consistent 100% with matching rows.
-	t.Run("completed copy reconciles the estimated total to the copied count", func(t *testing.T) {
+	// Spirit counts the rows its copy inserted, which falls short of the
+	// table's size whenever the copy skipped rows, so a finished copy keeps
+	// the cardinality estimate as its total unless the count exceeds it.
+	t.Run("completed copy keeps the estimate unless the count exceeds it", func(t *testing.T) {
 		prog := status.Progress{
 			Tables: []status.TableProgress{
 				{TableName: "users", RowsCopied: 3261100506, RowsTotal: 3291032158, IsComplete: true},
 				{TableName: "orders", RowsCopied: 1200, RowsTotal: 1000, IsComplete: true},
+				{TableName: "events", RowsCopied: 1, RowsTotal: 200000, IsComplete: true},
 			},
 		}
 		got := buildSpiritTableProgress(prog, status.CopyRows, ddlByTable, tableNamespace)
-		require.Len(t, got, 2)
+		require.Len(t, got, 3)
 
 		estimateHigh := got[0]
 		assert.Equal(t, int64(3261100506), estimateHigh.RowsCopied)
-		assert.Equal(t, int64(3261100506), estimateHigh.RowsTotal)
+		assert.Equal(t, int64(3291032158), estimateHigh.RowsTotal, "a short count does not prove the estimate high")
 		assert.Equal(t, 100, estimateHigh.Progress)
-		assert.Equal(t, "3261100506/3261100506 100% copyRows", estimateHigh.ProgressDetail)
 
 		estimateLow := got[1]
 		assert.Equal(t, int64(1200), estimateLow.RowsCopied)
-		assert.Equal(t, int64(1200), estimateLow.RowsTotal)
+		assert.Equal(t, int64(1200), estimateLow.RowsTotal, "a count above the estimate proves it low")
 		assert.Equal(t, 100, estimateLow.Progress)
+
+		duplicatesDropped := got[2]
+		assert.Equal(t, int64(1), duplicatesDropped.RowsCopied)
+		assert.Equal(t, int64(200000), duplicatesDropped.RowsTotal, "rows a new UNIQUE key dropped leave the table's size alone")
+		assert.Equal(t, 100, duplicatesDropped.Progress)
 	})
 
 	// During Spirit's post-copy phases every table copy is already complete,
@@ -210,7 +213,7 @@ func TestBuildSpiritTableProgress(t *testing.T) {
 	})
 
 	// Spirit's checksum estimate is runner-wide and only populated during the
-	// verify phase, when every table copy is complete — it must reach
+	// verification phase, when every table copy is complete — it must reach
 	// completed tables or it would never render at all.
 	t.Run("checksum progress reaches completed tables", func(t *testing.T) {
 		prog := status.Progress{
@@ -228,7 +231,7 @@ func TestBuildSpiritTableProgress(t *testing.T) {
 
 	// Spirit's throttle status is runner-wide but only meaningful to tables
 	// participating in the paced phase: a table still copying, or every table
-	// during the checksum verify. A table whose copy finished while others
+	// during the checksum verification. A table whose copy finished while others
 	// still copy must not render as paused by their throttling.
 	t.Run("throttle reaches copying tables, not completed ones", func(t *testing.T) {
 		prog := status.Progress{
@@ -263,7 +266,7 @@ func TestBuildSpiritTableProgress(t *testing.T) {
 		assert.Empty(t, got[0].ThrottleReason)
 	})
 
-	// The checksum verify runs only after every copy completes, so a throttled
+	// The checksum verification runs only after every copy completes, so a throttled
 	// verify is stamped on the completed tables — otherwise it would never
 	// surface at all.
 	t.Run("throttle reaches completed tables during checksum", func(t *testing.T) {

@@ -7,7 +7,7 @@
 - [Capability matrix](#capability-matrix)
 - [What the terms mean](#what-the-terms-mean)
 - [Why the differences exist](#why-the-differences-exist)
-- [What GA and early alpha mean](#what-ga-and-early-alpha-mean)
+- [What GA, beta, and alpha mean](#what-ga-beta-and-alpha-mean)
 - [Load management](#load-management)
 - [Dropped tables](#dropped-tables)
 - [Reading further](#reading-further)
@@ -24,6 +24,8 @@ engine is what touches your tables.
 | Spirit | MySQL | [Spirit](https://github.com/block/spirit) |
 | PlanetScale | Vitess | [PlanetScale deploy requests](https://planetscale.com/docs/vitess/schema-changes/deploy-requests) |
 | pg-sprite | PostgreSQL | [pg-sprite](https://github.com/block/pg-sprite) |
+
+For primary key choices and online copy progress, see the [MySQL guide](mysql.md).
 
 Engines are adapters rather than implementations. None of them reimplements online schema change;
 each one drives existing machinery and translates between it and the rest of SchemaBot. In every
@@ -50,12 +52,12 @@ stay put, where this page moves as engines gain features.
 | | Spirit (MySQL) | PlanetScale (Vitess) | pg-sprite (PostgreSQL) |
 |---|---|---|---|
 | **Cheap native path tried first** | yes, instant DDL | yes, instant DDL | yes, attempted under budgets that cancel a rewrite |
-| **Online DDL (copy and swap)** | yes, when instant is not possible | yes, when instant is not possible | planned; meanwhile a rewrite is refused above a size limit and cancelled by its budget below it |
-| **Escape hatch for refused statements** | direct execution: opt-in, size-bounded, separately confirmed | none, excluded by design | none, native execution is already the only path |
+| **Online DDL (copy and swap)** | yes, when instant is not possible | yes, when instant is not possible | planned; meanwhile a predicted rewrite is blocked at plan, and a mispredicted one is cancelled by its budget |
+| **Escape hatch for refused statements** | direct execution: on by default, size-bounded | none, excluded by design | none, native execution is already the only path |
 | **`stop`** | yes | no | planned |
 | **`start`** | yes | deferred deploys only | planned |
 | **Deferred cutover** | yes | yes | planned |
-| **`cancel`** | yes | yes | planned |
+| **`cancel`** | yes | yes | concurrent index builds only |
 | **`revert` / `skip-revert`** | no | yes | no |
 | **Throttling** | automatic, on live target signals | automatic, on live cluster signals; plus an operator-set rate on a running change | planned, on replica and slot lag; meanwhile a statement is cancelled at its budget rather than slowed |
 | **Adaptive pacing** | yes | no | planned |
@@ -91,7 +93,7 @@ Every row of the matrix, in a line each.
 | **Cutover** | The swap: moving traffic from the original table to the new one. It is the shortest phase of a copy, but it is a phase and not an instant, and it is the part that takes a lock. |
 | **Deferred cutover** | Holding a finished copy at that point until an operator asks for the swap, instead of swapping as soon as the copy is ready. |
 | **Revert window** | A period after cutover in which the original table still exists, so the change can be undone. |
-| **Direct execution** | Running a statement as ordinary DDL against the database, with no copy. Two separate bounds apply: a configured timeout caps how long it waits to acquire the lock, so a busy table fails fast instead of queueing behind an open transaction, and a table size limit in the policy is what bounds how long writes are blocked once it has the lock. |
+| **Direct execution** | Running a statement as ordinary DDL against the database, with no copy. Two separate bounds apply: a configured timeout caps how long it waits to acquire the lock, and the transactions blocking it are killed before that timeout runs out; a table size limit in the policy bounds how long writes are blocked once it has the lock. |
 | **Throttling** | Holding the copy back while the database is under pressure. |
 | **Adaptive pacing** | Continuously adjusting how hard the copy pushes based on how the database is responding, rather than only starting and stopping it. |
 | **Quarantine** | Renaming a dropped table aside and keeping it for a while instead of dropping it outright. |
@@ -167,7 +169,7 @@ the lock. That refusal becomes the routing signal into copy and swap when pg-spr
 This is what happens when the cheap path is not possible. The engine builds a new table, backfills
 it, keeps it in sync with ongoing writes, and swaps it in. That is what lets a large table change
 without a long lock, and it is why the change becomes a long-running process with phases:
-something is in flight, so there is something to pause, to slow down, and to cut over when you
+something is in flight, so there is something to pause, something to slow down, and a cutover to run when you
 choose. Every control operation in the matrix exists because of it.
 
 What drives the copy decides who can report on it:
@@ -223,20 +225,21 @@ which table the engine chooses to keep, not where the change ran.
 
 ### Direct execution
 
-This is a third path, MySQL only, and it is deliberately hard to turn on. Some statements can
-never run through a copy: dropping a primary key and adding a foreign key are the usual examples.
-By default they block the apply. An operator can enable a policy, per environment, that lets those
-statements run as ordinary MySQL DDL instead. The policy covers only tables under a configured row
-count, and the PR asks for a second, explicit confirmation before anything runs.
+This is a third path, MySQL only, and it is deliberately bounded. Some statements can never run
+through a copy: dropping a primary key and adding a foreign key are the usual examples. By default
+they run as ordinary MySQL DDL when the table holds at most 100MiB of data and indexes, and block
+the apply above that. An operator can replace that policy server-wide or per environment, bounding
+it by row count or by bytes instead, or turn it off so those statements always block. The plan
+comment discloses each statement that will run this way.
 
 What runs then is not an online change. It is synchronous, it blocks writes to the table for its
-full duration, nothing throttles it, nothing checkpoints it, and it cannot be reverted. The row
-count in the policy is what bounds that outage, since how long the table is blocked scales with
-its size. The other bound is on the way in: native DDL queues on the table's metadata lock behind
+full duration, nothing throttles it, and nothing checkpoints it. The size bound in the policy is
+what bounds that outage, since how long the table is blocked scales with its size. The other bound is on the way in: native DDL queues on the table's metadata lock behind
 any open transaction that has touched it, and everything arriving after queues behind the DDL, so
 a statement that cannot take the lock quickly stalls all traffic to the table rather than just
-waiting. Direct statements run with a short lock acquisition timeout, so a busy table fails the
-apply fast instead. What the policy replaces is worse: someone running the same statement by hand
+waiting. Direct statements run with a short lock acquisition timeout and kill the transactions
+blocking the lock, as Spirit does for its own DDL; a blocker that is unsafe to kill (an explicit
+`LOCK TABLES`, or a very large transaction) fails the apply fast instead. What the policy replaces is worse: someone running the same statement by hand
 against the database, with no plan, no audit trail, and no size limit. Vitess is excluded by
 design, because raw DDL sent to vtgate would bypass the online DDL machinery that engine exists to
 use. [direct-execution.md](direct-execution.md) covers the gate in full.
@@ -250,35 +253,48 @@ PostgreSQL transaction that either commits or fails.
 
 Most of what the PostgreSQL column is missing follows from that, rather than from anything
 permanent about the engine. The control operations arrive with the copy rather than before it,
-because with no long-running copy there is nothing to pause and no swap to cut over. `revert` is
+because with no long-running copy there is nothing to pause and no cutover to run. `revert` is
 the exception: it needs the engine to keep the pre-cutover table, which is the retention decision
 described above, and it is not on the PostgreSQL roadmap today.
 
 Until the copy lands, a PostgreSQL change is kept safe by bounding work rather than pacing it. Only
 a small set of statement shapes is allowed at all, which is why a `DROP TABLE` never reaches the
-database. Above the configured table size limit, anything that might rewrite is refused before it
-runs. Below it, the bounded attempt described above is what stands in for a copy: the change is
-tried once, and a rewrite is cancelled by its own budget rather than allowed to hold a lock. Some
+database. A statement the planner predicts will rewrite the table is blocked at plan time, whatever
+the table's size, and any other `ALTER TABLE` is refused above the configured table size limit
+unless it changes only the catalog (see [Catalog-only changes](postgresql.md#catalog-only-changes)).
+Below it, the bounded attempt described above is what stands in for a copy: the change is tried
+once, and if the prediction was wrong and it does rewrite, its own budget cancels it rather than
+letting it hold a lock. Some
 statements skip the gamble because PostgreSQL has a genuinely online form of them, and the planner
 substitutes it: an index build becomes `CREATE INDEX CONCURRENTLY`, and a constraint is added `NOT
-VALID` and then validated. Those still sit under the size limit, which is checked once at plan time
-and again in the session that executes, so a table that grew past the limit in between is refused
-rather than run. [postgresql.md](postgresql.md) has
+VALID` and then validated. The constraint steps still sit under the size limit, which is checked
+once at plan time and again in the session that executes, so a table that grew past the limit in
+between is refused rather than run. `CREATE INDEX CONCURRENTLY` is exempt from the size limit and
+is bounded by its own duration budget instead. [postgresql.md](postgresql.md) has
 the full boundary and is worth reading before you point SchemaBot at a PostgreSQL database; it
 tracks the engine more closely than this page does.
 
-## What GA and early alpha mean
+## What GA, beta, and alpha mean
 
-The engine badges on the [README](../README.md) are claims about capability, and this is where
-they are defined. An engine is **GA** when it can do the two things below. **Early alpha** means
-it cannot yet, and that what is missing is written on this page rather than left for you to
-discover against a database.
+Every engine in the [README](../README.md) carries a badge: GA, beta, or alpha. The badge tells
+you how much of your schema that engine can change today. It is not a safety rating. At every
+level, an engine refuses a change it cannot run safely and tells you why, rather than running it
+anyway.
 
-Maturity is a capability question, not a safety one. An engine below GA is narrower rather than
-looser: fewer classes of change can be executed and fewer operations are available against one
-that is running, but at the edge of that envelope it behaves the same as any other engine. That
-part is [invariants.md](invariants.md)'s, and most of what is in there is not about engines at
-all.
+- **GA** engines can change any table, however large, and keep you in control while a change
+  runs. The two requirements below spell out what that takes.
+- **Beta** engines handle a clear, documented set of changes. Anything outside that set is refused
+  with the reason, and most of it is blocked when you plan it, so you find out on the pull
+  request rather than in production. The engine's guide lists what is not GA yet, including the
+  checks that can only run once the change does.
+- **Alpha** engines are experimental and still being built. Expect significant changes between
+  releases, both in what they can do and in how they work. Their guide may not list every gap
+  yet, so read it before you rely on one.
+
+Below GA, an engine is narrower, not looser. It runs fewer kinds of change and offers fewer
+controls once a change is running, but whatever it does run follows the same safety rules as every
+other engine. Those rules live in [invariants.md](invariants.md), and most of them have nothing to
+do with engines.
 
 **Online DDL.** An engine that can only run what the database does natively cannot change a large
 table at all, so the harder half of a real schema gets blocked instead of applied. Falling back to
@@ -301,7 +317,7 @@ MySQL engine is GA without them.
 
 Everything else in the matrix is a difference rather than a gap. Adaptive pacing and a drop
 quarantine each make an engine better in their own way, and an engine without one is not below the
-bar. Direct execution says nothing about maturity in either direction: it is an opt-in escape
+bar. Direct execution says nothing about maturity in either direction: it is a size-bounded escape
 hatch for statements no copy can run, and the engine that lacks it lacks it on purpose.
 
 ## Load management
@@ -379,7 +395,7 @@ copy, watching read-replica lag and replication slot lag.
 
 None of this is a promise about your workload. Capacity you are already using is capacity the
 change will compete for, and the protection you get is the engine's, not SchemaBot's.
-[throttle.md](throttle.md) explains each throttle signal and what a sustained one means.
+For MySQL, [throttling](mysql.md#throttling) explains each Spirit throttle signal and what a sustained one means.
 
 ## Dropped tables
 
@@ -408,7 +424,8 @@ place to keep data.
   guarantees deliberately do not cover.
 - [postgresql.md](postgresql.md) for the full PostgreSQL support envelope: which plans are
   blocked, which statements are admitted, and how each refusal is reported.
-- [throttle.md](throttle.md) for what each throttle signal means when you see one.
+- [vitess.md](vitess.md) for the PlanetScale service token permissions the Vitess engine needs.
+- [mysql.md](mysql.md#throttling) for what each Spirit throttle signal means when you see one.
 - [pending-drops.md](pending-drops.md) for the quarantine lifecycle.
 - [direct-execution.md](direct-execution.md) for when a change runs directly instead of through a
   copy.

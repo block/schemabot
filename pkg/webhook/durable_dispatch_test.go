@@ -1,6 +1,7 @@
 package webhook
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -33,6 +34,7 @@ type durableWebhookTestStorage struct {
 	webhookEvents storage.WebhookEventStore
 	locks         storage.LockStore
 	applies       storage.ApplyStore
+	settings      storage.SettingsStore
 }
 
 func (s *durableWebhookTestStorage) WebhookEvents() storage.WebhookEventStore {
@@ -65,6 +67,10 @@ func TestDurableWebhookTestStorageDefaults(t *testing.T) {
 	require.NotNil(t, s.Locks())
 	require.NotNil(t, s.Applies())
 	require.NotNil(t, s.Checks())
+}
+
+func (s *durableWebhookTestStorage) Settings() storage.SettingsStore {
+	return s.settings
 }
 
 type recordingWebhookEventStore struct {
@@ -110,6 +116,11 @@ func (s *recordingWebhookEventStore) Create(_ context.Context, event *storage.We
 	if copy.State == "" {
 		copy.State = storage.WebhookEventPending
 	}
+	// Mirror the real store's updated_at, which every insert stamps. A test
+	// that seeds an older write time keeps it.
+	if copy.UpdatedAt.IsZero() {
+		copy.UpdatedAt = time.Now()
+	}
 	s.events[key] = &copy
 	return true, nil
 }
@@ -136,12 +147,27 @@ func (s *recordingWebhookEventStore) HasEventForHead(_ context.Context, provider
 			event.PullRequest == pullRequest && event.HeadSHA == headSHA &&
 			event.Event == "pull_request" && isAutoPlannablePullRequestAction(event.Action) &&
 			event.State != storage.WebhookEventSuperseded &&
-			(event.State != storage.WebhookEventFailed ||
-				!strings.HasPrefix(event.DeliveryID, storage.SynthesizedWebhookDeliveryIDPrefix)) {
+			(event.State != storage.WebhookEventFailed || failedOrganicRowInCoolOff(event)) {
 			return true, nil
 		}
 	}
 	return false, nil
+}
+
+// failedOrganicRowInCoolOff mirrors the real store's rule for a failed row:
+// only an organic delivery that failed less than
+// storage.WebhookEventFailedCoverageCoolOff ago still covers its head. A row
+// without a completion time is measured from its last write, as the real
+// query's COALESCE(completed_at, updated_at) does.
+func failedOrganicRowInCoolOff(event *storage.WebhookEvent) bool {
+	if strings.HasPrefix(event.DeliveryID, storage.SynthesizedWebhookDeliveryIDPrefix) {
+		return false
+	}
+	failedAt := event.UpdatedAt
+	if event.CompletedAt != nil {
+		failedAt = *event.CompletedAt
+	}
+	return time.Since(failedAt) < storage.WebhookEventFailedCoverageCoolOff
 }
 
 func (s *recordingWebhookEventStore) FindNext(context.Context, string, time.Duration) (*storage.WebhookEvent, error) {
@@ -156,8 +182,16 @@ func (s *recordingWebhookEventStore) MarkCompleted(context.Context, int64, strin
 	return errors.New("MarkCompleted not implemented by recordingWebhookEventStore")
 }
 
+func (s *recordingWebhookEventStore) MarkSuperseded(context.Context, int64, string) error {
+	return errors.New("MarkSuperseded not implemented by recordingWebhookEventStore")
+}
+
 func (s *recordingWebhookEventStore) MarkFailed(context.Context, int64, string, string, *time.Time) error {
 	return errors.New("MarkFailed not implemented by recordingWebhookEventStore")
+}
+
+func (s *recordingWebhookEventStore) MarkFailedUncharged(context.Context, int64, string, string, time.Time) error {
+	return errors.New("MarkFailedUncharged not implemented by recordingWebhookEventStore")
 }
 
 func (s *recordingWebhookEventStore) MarkFailedPermanent(context.Context, int64, string, string) error {
@@ -178,6 +212,14 @@ func (s *recordingWebhookEventStore) SupersedeIfCovered(context.Context, *storag
 
 func (s *recordingWebhookEventStore) InboxStats(context.Context) (*storage.WebhookInboxStats, error) {
 	return nil, errors.New("InboxStats not implemented by recordingWebhookEventStore")
+}
+
+func (s *recordingWebhookEventStore) DeleteTerminalOlderThan(context.Context, time.Duration, int) (int64, error) {
+	return 0, errors.New("DeleteTerminalOlderThan not implemented by recordingWebhookEventStore")
+}
+
+func (s *recordingWebhookEventStore) CountTerminalOlderThan(context.Context, time.Duration) (int64, error) {
+	return 0, errors.New("CountTerminalOlderThan not implemented by recordingWebhookEventStore")
 }
 
 func (s *recordingWebhookEventStore) TerminateStuckProcessing(_ context.Context, reason string) (int64, error) {
@@ -212,7 +254,7 @@ func TestDurablePullRequestWebhookQueuesAndAcks(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	service := api.New(&durableWebhookTestStorage{webhookEvents: events}, &api.ServerConfig{}, nil, logger)
 	clientFactory := &fakeClientFactory{forInstallationStarted: make(chan struct{})}
-	h := NewHandler(service, clientFactory, nil, logger, WithDurableWebhookDispatch())
+	h := NewHandler(service, clientFactory, nil, logger, WithDurableWebhookDispatch(), WithInsecureSkipSignatureVerification())
 
 	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{action: "opened", headSHA: "head-sha"}, nil)
 	req.Header.Set(headerDeliveryID, "delivery-1")
@@ -235,7 +277,7 @@ func TestDurablePullRequestWebhookQueuesAndAcks(t *testing.T) {
 
 	select {
 	case <-clientFactory.forInstallationStarted:
-		t.Fatal("durable request path should not create a GitHub client")
+		require.FailNow(t, "durable request path should not create a GitHub client")
 	default:
 	}
 }
@@ -246,7 +288,7 @@ func TestDurablePullRequestWebhookCanonicalizesRepository(t *testing.T) {
 	service := api.New(&durableWebhookTestStorage{webhookEvents: events}, &api.ServerConfig{
 		Repos: map[string]api.RepoConfig{"mixedcase/sample-repo": {}},
 	}, nil, logger)
-	h := NewHandler(service, &fakeClientFactory{}, nil, logger, WithDurableWebhookDispatch())
+	h := NewHandler(service, &fakeClientFactory{}, nil, logger, WithDurableWebhookDispatch(), WithInsecureSkipSignatureVerification())
 
 	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{
 		action: "opened", repo: "MixedCase/Sample-Repo", headSHA: "MixedCaseSHA", headRef: "MixedCaseBranch",
@@ -274,7 +316,7 @@ func TestDurablePullRequestWebhookDeduplicatesDelivery(t *testing.T) {
 	events := newRecordingWebhookEventStore()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	service := api.New(&durableWebhookTestStorage{webhookEvents: events}, &api.ServerConfig{}, nil, logger)
-	h := NewHandler(service, &fakeClientFactory{}, nil, logger, WithDurableWebhookDispatch())
+	h := NewHandler(service, &fakeClientFactory{}, nil, logger, WithDurableWebhookDispatch(), WithInsecureSkipSignatureVerification())
 
 	for range 2 {
 		req := buildPRWebhookRequest(t, prWebhookPayloadOpts{action: "synchronize"}, nil)
@@ -327,11 +369,14 @@ type scriptedWebhookEventStore struct {
 	// outcome channel send so tests can exercise the storage-failure paths.
 	markCompletedErr       error
 	markFailedErr          error
+	markSupersededErr      error
 	markFailedPermanentErr error
 	releaseErr             error
 
 	completed       chan scriptedWebhookOutcome
+	superseded      chan scriptedWebhookOutcome
 	failed          chan scriptedWebhookFailure
+	failedUncharged chan scriptedWebhookFailure
 	failedPermanent chan scriptedWebhookPermanentFailure
 	released        chan scriptedWebhookOutcome
 }
@@ -359,7 +404,9 @@ func newScriptedWebhookEventStore(queue ...*storage.WebhookEvent) *scriptedWebho
 		recordingWebhookEventStore: *newRecordingWebhookEventStore(),
 		queue:                      queue,
 		completed:                  make(chan scriptedWebhookOutcome, 8),
+		superseded:                 make(chan scriptedWebhookOutcome, 8),
 		failed:                     make(chan scriptedWebhookFailure, 8),
+		failedUncharged:            make(chan scriptedWebhookFailure, 8),
 		failedPermanent:            make(chan scriptedWebhookPermanentFailure, 8),
 		released:                   make(chan scriptedWebhookOutcome, 8),
 	}
@@ -429,11 +476,24 @@ func (s *scriptedWebhookEventStore) MarkCompleted(_ context.Context, id int64, l
 	return nil
 }
 
+func (s *scriptedWebhookEventStore) MarkSuperseded(_ context.Context, id int64, leaseToken string) error {
+	if s.markSupersededErr != nil {
+		return s.markSupersededErr
+	}
+	s.superseded <- scriptedWebhookOutcome{id: id, leaseToken: leaseToken}
+	return nil
+}
+
 func (s *scriptedWebhookEventStore) MarkFailed(_ context.Context, id int64, leaseToken string, errMsg string, retryAfter *time.Time) error {
 	if s.markFailedErr != nil {
 		return s.markFailedErr
 	}
 	s.failed <- scriptedWebhookFailure{id: id, leaseToken: leaseToken, errMsg: errMsg, retryAfter: retryAfter}
+	return nil
+}
+
+func (s *scriptedWebhookEventStore) MarkFailedUncharged(_ context.Context, id int64, leaseToken string, errMsg string, retryAfter time.Time) error {
+	s.failedUncharged <- scriptedWebhookFailure{id: id, leaseToken: leaseToken, errMsg: errMsg, retryAfter: &retryAfter}
 	return nil
 }
 
@@ -463,7 +523,7 @@ func newDurableDriverHandler(t *testing.T, store storage.WebhookEventStore, conf
 	if factory == nil {
 		factory = &fakeClientFactory{}
 	}
-	return NewHandler(service, factory, nil, logger, WithDurableWebhookDispatch())
+	return NewHandler(service, factory, nil, logger, WithDurableWebhookDispatch(), WithInsecureSkipSignatureVerification())
 }
 
 // newDurableDriverHarness builds a durable-dispatch Handler backed by a stub
@@ -498,7 +558,7 @@ func newDurableDriverHarness(
 		config = &api.ServerConfig{}
 	}
 	service := api.New(st, config, nil, logger)
-	return NewHandler(service, &fakeClientFactory{client: installClient}, nil, logger, WithDurableWebhookDispatch()), comments
+	return NewHandler(service, &fakeClientFactory{client: installClient}, nil, logger, WithDurableWebhookDispatch(), WithInsecureSkipSignatureVerification()), comments
 }
 
 func durablePullRequestEvent(t *testing.T) *storage.WebhookEvent {
@@ -560,7 +620,7 @@ func TestDurableWebhookDriverCompletesUnsupportedEvent(t *testing.T) {
 		require.Equal(t, int64(1), outcome.id)
 		require.Equal(t, "token-1", outcome.leaseToken)
 	default:
-		t.Fatal("expected unsupported event to be marked completed")
+		require.FailNow(t, "expected unsupported event to be marked completed")
 	}
 	require.Empty(t, store.failed)
 }
@@ -580,7 +640,7 @@ func TestDurableWebhookDriverFailsMalformedPullRequestTerminally(t *testing.T) {
 	case failure := <-store.failedPermanent:
 		require.Contains(t, failure.errMsg, "decode durable pull_request delivery")
 	default:
-		t.Fatal("expected malformed event to be dead-lettered")
+		require.FailNow(t, "expected malformed event to be dead-lettered")
 	}
 	require.Empty(t, store.failed, "a malformed payload is deterministic and must not burn retry budget")
 	require.Empty(t, store.completed)
@@ -657,7 +717,7 @@ func TestDurableWebhookDriverFailsUnparseableTenantTerminally(t *testing.T) {
 	case failure := <-store.failedPermanent:
 		require.Contains(t, failure.errMsg, "unparseable tenant ID")
 	default:
-		t.Fatal("expected unparseable tenant to be dead-lettered")
+		require.FailNow(t, "expected unparseable tenant to be dead-lettered")
 	}
 	require.Empty(t, store.failed, "a corrupted persisted tenant is deterministic and must not burn retry budget")
 	require.Empty(t, store.completed)
@@ -736,7 +796,7 @@ func TestDurableWebhookDriverFailsPRFileCapTerminally(t *testing.T) {
 		require.Contains(t, failure.errMsg, "reached GitHub API limit")
 		require.Contains(t, failure.errMsg, "config discovery is incomplete")
 	default:
-		t.Fatal("expected an over-cap PR to be dead-lettered")
+		require.FailNow(t, "expected an over-cap PR to be dead-lettered")
 	}
 	require.Empty(t, store.failed, "GitHub's per-PR file cap is deterministic and must not burn retry budget")
 	require.Empty(t, store.completed, "a delivery SchemaBot could not plan must not be completed")
@@ -757,12 +817,13 @@ func TestDurableWebhookDriverRetriesBootstrapFailure(t *testing.T) {
 		require.True(t, failure.retryAfter.After(before), "retry must be scheduled in the future")
 		require.Contains(t, failure.errMsg, "installation token unavailable")
 	default:
-		t.Fatal("expected bootstrap failure to be marked failed")
+		require.FailNow(t, "expected bootstrap failure to be marked failed")
 	}
 	require.Empty(t, store.completed)
 }
 
 func TestDurableWebhookDriverCompletesUnregisteredRepo(t *testing.T) {
+	reader := newDispatchMetricsReader(t)
 	store := newScriptedWebhookEventStore(durablePullRequestEvent(t))
 	config := &api.ServerConfig{Repos: map[string]api.RepoConfig{"other/repo": {}}}
 	factory := &fakeClientFactory{forInstallationStarted: make(chan struct{})}
@@ -773,14 +834,15 @@ func TestDurableWebhookDriverCompletesUnregisteredRepo(t *testing.T) {
 	select {
 	case <-store.completed:
 	default:
-		t.Fatal("expected unregistered-repo event to be marked completed")
+		require.FailNow(t, "expected unregistered-repo event to be marked completed")
 	}
 	require.Empty(t, store.failed)
 	select {
 	case <-factory.forInstallationStarted:
-		t.Fatal("unregistered repo must not create a GitHub client")
+		require.FailNow(t, "unregistered repo must not create a GitHub client")
 	default:
 	}
+	requireUnregisteredRepositoryCounted(t, reader, "pull_request", "opened")
 }
 
 // A claimed auto-plan delivery covered by a newer delivery for the same PR —
@@ -794,7 +856,7 @@ func TestDurableWebhookDriverSupersedesCoveredAutoPlan(t *testing.T) {
 	factory, fetches := newLiveHeadGitHubFactory(t, "newer-head", "open")
 	h := newDurableDriverHandler(t, store, nil, factory)
 	h.durableWebhookProcessOverride = func(context.Context, *storage.WebhookEvent) (bool, error) {
-		t.Error("a superseded delivery must not be processed")
+		assert.Fail(t, "a superseded delivery must not be processed")
 		return false, nil
 	}
 
@@ -815,7 +877,7 @@ func TestDurableWebhookDriverSupersedesAutoPlanForClosedPR(t *testing.T) {
 	factory, _ := newLiveHeadGitHubFactory(t, "head-sha", "closed")
 	h := newDurableDriverHandler(t, store, nil, factory)
 	h.durableWebhookProcessOverride = func(context.Context, *storage.WebhookEvent) (bool, error) {
-		t.Error("a superseded delivery must not be processed")
+		assert.Fail(t, "a superseded delivery must not be processed")
 		return false, nil
 	}
 
@@ -914,6 +976,50 @@ func TestDurableWebhookDriverProcessesWhenLiveHeadFetchFails(t *testing.T) {
 	require.Zero(t, supersedes, "an unconfirmed head must never reach the supersede write")
 }
 
+// The synchronize quiet period defers only pushes. An opened or reopened PR
+// has no earlier head to coalesce with, so it is claimable at once, while a
+// synchronize delivery waits out the window.
+func TestDurablePullRequestWebhookDefersOnlySynchronize(t *testing.T) {
+	const quietPeriod = time.Minute
+	for _, tc := range []struct {
+		name        string
+		quietPeriod time.Duration
+		action      string
+		wantDefer   bool
+	}{
+		{"opened is never deferred", quietPeriod, "opened", false},
+		{"reopened is never deferred", quietPeriod, "reopened", false},
+		{"synchronize waits out the quiet period", quietPeriod, "synchronize", true},
+		{"synchronize is claimable at once without a quiet period", 0, "synchronize", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events := newRecordingWebhookEventStore()
+			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+			service := api.New(&durableWebhookTestStorage{webhookEvents: events}, &api.ServerConfig{}, nil, logger)
+			h := NewHandler(service, &fakeClientFactory{}, nil, logger,
+				WithDurableWebhookDispatch(), WithSynchronizeQuietPeriod(tc.quietPeriod), WithInsecureSkipSignatureVerification())
+
+			req := buildPRWebhookRequest(t, prWebhookPayloadOpts{action: tc.action, beforeSHA: "previous-head", headSHA: "head-sha"}, nil)
+			req.Header.Set(headerDeliveryID, "delivery-1")
+			rr := httptest.NewRecorder()
+			h.ServeHTTP(rr, req)
+			require.Equal(t, http.StatusOK, rr.Code)
+
+			event, err := events.GetByDeliveryID(t.Context(), storage.ProviderGitHub, "delivery-1")
+			require.NoError(t, err)
+			require.NotNil(t, event)
+			assert.Equal(t, tc.action, event.Action)
+			if !tc.wantDefer {
+				assert.Nil(t, event.RetryAfter, "the delivery must be claimable as soon as it is stored")
+				return
+			}
+			require.NotNil(t, event.RetryAfter)
+			assert.Equal(t, event.ReceivedAt.Add(quietPeriod), *event.RetryAfter,
+				"the delivery must wait out the quiet period measured from its receipt")
+		})
+	}
+}
+
 // A claimed delivery without a stored head SHA cannot be verified against the
 // live PR, so it processes normally rather than being discarded on an
 // unverifiable comparison.
@@ -985,7 +1091,7 @@ func TestDurableWebhookDriverStopsWhenSupersedeLosesLease(t *testing.T) {
 	factory, _ := newLiveHeadGitHubFactory(t, "newer-head", "open")
 	h := newDurableDriverHandler(t, store, nil, factory)
 	h.durableWebhookProcessOverride = func(context.Context, *storage.WebhookEvent) (bool, error) {
-		t.Error("a lease-lost delivery must not be processed")
+		assert.Fail(t, "a lease-lost delivery must not be processed")
 		return false, nil
 	}
 
@@ -1043,7 +1149,7 @@ func TestDurableWebhookHeartbeatLossCancelsRun(t *testing.T) {
 	select {
 	case <-runCtx.Done():
 	case <-time.After(durableWebhookTestDeadline):
-		t.Fatal("expected heartbeat lease loss to cancel the run context")
+		require.FailNow(t, "expected heartbeat lease loss to cancel the run context")
 	}
 	require.ErrorIs(t, stop(), storage.ErrWebhookEventLeaseLost)
 }
@@ -1066,6 +1172,194 @@ func TestDurableWebhookHeartbeatLossSkipsCompletion(t *testing.T) {
 	require.Empty(t, store.failed, "delivery must be left processing so lease expiry hands it to another driver")
 }
 
+func TestDurableWebhookRetryDelay(t *testing.T) {
+	tests := []struct {
+		name    string
+		attempt int
+		want    time.Duration
+	}{
+		{"non-positive attempt is treated as the first", 0, time.Minute},
+		{"negative attempt is treated as the first", -3, time.Minute},
+		{"first failure waits the base delay", 1, time.Minute},
+		{"second failure doubles it", 2, 2 * time.Minute},
+		{"third failure doubles again", 3, 4 * time.Minute},
+		{"fourth failure is the last retry the budget allows", 4, 8 * time.Minute},
+		{"doubling stops at the cap", 5, durableWebhookRetryMaxDelay},
+		{"a very large attempt stays at the cap", 1 << 30, durableWebhookRetryMaxDelay},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, durableWebhookRetryDelay(tt.attempt))
+		})
+	}
+}
+
+// Every retry the attempt budget allows must wait longer than the one before,
+// and the whole schedule must still fit the budget: the last claim (the
+// terminal one) schedules no retry.
+func TestDurableWebhookRetryDelayGrowsAcrossTheAttemptBudget(t *testing.T) {
+	var previous, total time.Duration
+	for attempt := 1; attempt < maxDurableWebhookAttempts; attempt++ {
+		delay := durableWebhookRetryDelay(attempt)
+		assert.Greater(t, delay, previous, "attempt %d must wait longer than the one before", attempt)
+		previous = delay
+		total += delay
+	}
+	assert.Greater(t, total, 10*time.Minute, "the retries must outlast a ten minute GitHub outage")
+}
+
+// The random extra on a retry wait stays between zero and its limit, so a
+// wait is never shorter than the backoff delay and never more than a quarter
+// longer.
+func TestDurableWebhookRetryJitterStaysWithinItsLimit(t *testing.T) {
+	assert.Zero(t, durableWebhookRetryJitter(0))
+	assert.Zero(t, durableWebhookRetryJitter(-time.Second))
+	limit := durableWebhookRetryDelay(1) / 4
+	for range 1000 {
+		jitter := durableWebhookRetryJitter(limit)
+		require.GreaterOrEqual(t, jitter, time.Duration(0))
+		require.LessOrEqual(t, jitter, limit)
+	}
+}
+
+// The retry wait is the backoff delay plus the random extra, which is given a
+// quarter of the delay as its limit. The cap applies before the extra, so the
+// longest wait is a quarter more than the cap.
+func TestDurableWebhookRetryWaitAddsUpToAQuarterOfTheDelay(t *testing.T) {
+	noJitter := func(time.Duration) time.Duration { return 0 }
+	fullJitter := func(limit time.Duration) time.Duration { return limit }
+	for attempt := 1; attempt <= maxDurableWebhookAttempts; attempt++ {
+		delay := durableWebhookRetryDelay(attempt)
+		assert.Equal(t, delay, durableWebhookRetryWait(attempt, noJitter), "attempt %d with no extra", attempt)
+		assert.Equal(t, delay+delay/4, durableWebhookRetryWait(attempt, fullJitter), "attempt %d with the full extra", attempt)
+	}
+	assert.Equal(t, durableWebhookRetryMaxDelay*5/4, durableWebhookRetryWait(1<<30, fullJitter))
+}
+
+// The driver stores a later retry time after each consecutive failure of the
+// same delivery, following durableWebhookRetryDelay plus up to a quarter more.
+func TestDurableWebhookDriverBacksOffBetweenRetries(t *testing.T) {
+	for attempt := 1; attempt < maxDurableWebhookAttempts; attempt++ {
+		t.Run(fmt.Sprintf("failure_%d", attempt), func(t *testing.T) {
+			event := durablePullRequestEvent(t)
+			event.Attempts = attempt - 1 // FindNext claim increments to attempt
+			store := newScriptedWebhookEventStore(event)
+			h := newDurableDriverHandler(t, store, nil, nil)
+			h.durableWebhookProcessOverride = func(context.Context, *storage.WebhookEvent) (bool, error) {
+				return true, errors.New("github unavailable")
+			}
+
+			before := time.Now()
+			h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+			after := time.Now()
+
+			var failure scriptedWebhookFailure
+			select {
+			case failure = <-store.failed:
+			default:
+				require.FailNow(t, "expected the failed delivery to be marked for retry")
+			}
+			require.NotNil(t, failure.retryAfter, "a failure under the attempt cap must stay retryable")
+			delay := durableWebhookRetryDelay(attempt)
+			longest := delay + delay/4
+			assert.False(t, failure.retryAfter.Before(before.Add(delay)), "retry must wait at least %s", delay)
+			assert.False(t, failure.retryAfter.After(after.Add(longest)), "retry must not wait longer than %s", longest)
+		})
+	}
+}
+
+// The driver adds the random extra to the backoff delay when it stores the
+// retry time, using the delivery's attempt to pick the delay.
+func TestDurableWebhookDriverSpreadsRetriesWithJitter(t *testing.T) {
+	const attempt = 3
+	event := durablePullRequestEvent(t)
+	event.Attempts = attempt - 1 // FindNext claim increments to attempt
+	store := newScriptedWebhookEventStore(event)
+	h := newDurableDriverHandler(t, store, nil, nil)
+	h.durableWebhookProcessOverride = func(context.Context, *storage.WebhookEvent) (bool, error) {
+		return true, errors.New("github unavailable")
+	}
+	var gotLimit time.Duration
+	h.durableWebhookRetryJitterOverride = func(limit time.Duration) time.Duration {
+		gotLimit = limit
+		return limit
+	}
+
+	before := time.Now()
+	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+	after := time.Now()
+
+	var failure scriptedWebhookFailure
+	select {
+	case failure = <-store.failed:
+	default:
+		require.FailNow(t, "expected the failed delivery to be marked for retry")
+	}
+	require.NotNil(t, failure.retryAfter)
+	delay := durableWebhookRetryDelay(attempt)
+	assert.Equal(t, delay/4, gotLimit, "the extra is limited to a quarter of the delay")
+	want := delay + delay/4
+	assert.False(t, failure.retryAfter.Before(before.Add(want)), "retry must wait the delay plus the extra, %s", want)
+	assert.False(t, failure.retryAfter.After(after.Add(want)), "retry must wait the delay plus the extra, %s", want)
+}
+
+// The failure log tells an operator how many attempts the delivery has used
+// and when it runs next, and carries the head SHA it was planning. A terminal
+// failure has no next run, so it logs no retry time.
+func TestDurableWebhookDriverLogsAttemptsAndRetryTime(t *testing.T) {
+	tests := []struct {
+		name          string
+		priorAttempts int
+		wantRetry     bool
+	}{
+		{name: "retrying", priorAttempts: 2, wantRetry: true},
+		{name: "terminal at the attempt cap", priorAttempts: maxDurableWebhookAttempts - 1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			event := durablePullRequestEvent(t)
+			event.Attempts = tc.priorAttempts
+			store := newScriptedWebhookEventStore(event)
+			h := newDurableDriverHandler(t, store, nil, nil)
+			var logs bytes.Buffer
+			h.logger = slog.New(slog.NewJSONHandler(&logs, nil))
+			h.durableWebhookProcessOverride = func(context.Context, *storage.WebhookEvent) (bool, error) {
+				return true, errors.New("github unavailable")
+			}
+
+			require.True(t, h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0"))
+
+			var failure scriptedWebhookFailure
+			select {
+			case failure = <-store.failed:
+			default:
+				require.FailNow(t, "expected the failed delivery to be marked failed")
+			}
+			var matched int
+			for line := range strings.Lines(logs.String()) {
+				var entry map[string]any
+				require.NoError(t, json.Unmarshal([]byte(line), &entry))
+				if entry["msg"] != "durable webhook driver recorded delivery failure" {
+					continue
+				}
+				matched++
+				assert.Equal(t, event.HeadSHA, entry["head_sha"])
+				assert.Equal(t, float64(tc.priorAttempts+1), entry["attempts"])
+				if tc.wantRetry {
+					require.NotNil(t, failure.retryAfter)
+					assert.Equal(t, "retrying", entry["disposition"])
+					assert.Equal(t, failure.retryAfter.UTC().Format(time.RFC3339), entry["retry_at"])
+				} else {
+					require.Nil(t, failure.retryAfter)
+					assert.Equal(t, "failed", entry["disposition"])
+					assert.NotContains(t, entry, "retry_at")
+				}
+			}
+			assert.Equal(t, 1, matched, "exactly one delivery failure log line: %s", logs.String())
+		})
+	}
+}
+
 func TestDurableWebhookDriverStopsRetryingAtAttemptCap(t *testing.T) {
 	event := durablePullRequestEvent(t)
 	event.Attempts = maxDurableWebhookAttempts - 1 // FindNext claim increments to the cap
@@ -1080,13 +1374,15 @@ func TestDurableWebhookDriverStopsRetryingAtAttemptCap(t *testing.T) {
 		require.Nil(t, failure.retryAfter, "delivery at the attempt cap must fail terminally")
 		require.Contains(t, failure.errMsg, "installation token unavailable")
 	default:
-		t.Fatal("expected exhausted delivery to be marked failed")
+		require.FailNow(t, "expected exhausted delivery to be marked failed")
 	}
 	require.Empty(t, store.completed)
 }
 
-// An acknowledged command receives one sanitized terminal answer when its
-// final drive fails, using the repository and PR carried by the stored payload.
+// An acknowledged command receives one terminal answer when its final drive
+// fails, using the repository and PR carried by the stored payload. An error
+// SchemaBot did not write is answered with a fixed line that names no
+// hostname, and the server log carries the error itself.
 func TestDurableWebhookDriverPostsTerminalCommandCommentAtAttemptCap(t *testing.T) {
 	event := durableIssueCommentEvent("schemabot apply -e production")
 	event.Repository = "wrong/denormalized-repo"
@@ -1098,8 +1394,10 @@ func TestDurableWebhookDriverPostsTerminalCommandCommentAtAttemptCap(t *testing.
 	mux.HandleFunc("POST /repos/octocat/hello-world/issues/7/comments", commentRecorder(t, comments))
 	installClient := ghclient.NewInstallationClient(client, testLogger())
 	h := newDurableDriverHandler(t, store, nil, &fakeClientFactory{client: installClient})
+	var logs bytes.Buffer
+	h.logger = slog.New(slog.NewJSONHandler(&logs, nil))
 	h.durableWebhookProcessOverride = func(context.Context, *storage.WebhookEvent) (bool, error) {
-		return true, errors.New("dial tcp db.internal.example.com:3306: unavailable")
+		return true, fmt.Errorf("apply command plan: %w", errors.New("dial tcp 10.1.2.3:3306: connect: connection refused"))
 	}
 
 	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
@@ -1108,9 +1406,40 @@ func TestDurableWebhookDriverPostsTerminalCommandCommentAtAttemptCap(t *testing.
 	require.Nil(t, failure.retryAfter)
 	body := requireComment(t, comments, "terminal command answer")
 	require.Contains(t, body, "Apply Failed")
-	require.Contains(t, body, "could not complete this command after retrying")
-	require.Contains(t, body, "[endpoint redacted]")
-	require.NotContains(t, body, "db.internal.example.com")
+	require.Contains(t, body, "> SchemaBot could not complete the command. Run the command again; if it fails again, the SchemaBot server logs have the cause.")
+	require.NotContains(t, body, "10.1.2.3")
+	require.NotContains(t, body, "connection refused")
+	require.Contains(t, logs.String(), "durable webhook delivery exhausted its retry budget and is now terminal")
+	require.Contains(t, logs.String(), "10.1.2.3:3306: connect: connection refused")
+}
+
+// An apply that kept failing because its remote deployment never answered is
+// answered, once its retries run out, with the deployment and target to look
+// at and without the transport error.
+func TestDurableWebhookDriverNamesTheUnreachableDeploymentAtAttemptCap(t *testing.T) {
+	event := durableIssueCommentEvent("schemabot apply -e staging")
+	event.Attempts = maxDurableWebhookAttempts - 1
+	store := newScriptedWebhookEventStore(event)
+	client, mux := setupGitHubServer(t)
+	comments := make(chan string, 1)
+	mux.HandleFunc("POST /repos/octocat/hello-world/issues/7/comments", commentRecorder(t, comments))
+	installClient := ghclient.NewInstallationClient(client, testLogger())
+	h := newDurableDriverHandler(t, store, nil, &fakeClientFactory{client: installClient})
+	h.durableWebhookProcessOverride = func(context.Context, *storage.WebhookEvent) (bool, error) {
+		return true, fmt.Errorf("apply command plan octocat/hello-world#7: %w", &api.RemoteDeploymentUnavailableError{
+			Deployment: "tenant-a", Target: "orders-staging",
+			Err: errors.New("rpc error: code = Unavailable desc = dial tcp 10.0.4.17:9090: connect: connection refused"),
+		})
+	}
+
+	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+	<-store.failed
+	body := requireComment(t, comments, "terminal command answer")
+	assert.Contains(t, body, "SchemaBot could not complete this command after retrying, because it could not reach the remote deployment `tenant-a` for target `orders-staging`. "+
+		"Comment the command again once that deployment is healthy; the SchemaBot server logs have the cause.")
+	assert.NotContains(t, body, "10.0.4.17")
+	assert.NotContains(t, body, "connection refused")
 }
 
 // Retry exhaustion for non-command deliveries remains operator-facing only
@@ -1177,7 +1506,7 @@ func TestDurableWebhookDrainProcessesBacklogInOnePass(t *testing.T) {
 		select {
 		case <-store.completed:
 		default:
-			t.Fatalf("expected delivery %d of 3 to be drained in a single pass", i+1)
+			require.FailNow(t, fmt.Sprintf("expected delivery %d of 3 to be drained in a single pass", i+1))
 		}
 	}
 	require.Empty(t, store.failed)
@@ -1200,7 +1529,7 @@ func TestDurableWebhookDriverRecoversPanic(t *testing.T) {
 		require.Contains(t, failure.errMsg, "panic processing durable webhook delivery")
 		require.Contains(t, failure.errMsg, "poison payload")
 	default:
-		t.Fatal("expected recovered panic to be recorded as a delivery failure")
+		require.FailNow(t, "expected recovered panic to be recorded as a delivery failure")
 	}
 	require.Empty(t, store.completed)
 }
@@ -1225,7 +1554,7 @@ func TestDurableWebhookShutdownReleasesClaim(t *testing.T) {
 	case released := <-store.released:
 		require.Equal(t, "token-1", released.leaseToken)
 	default:
-		t.Fatal("expected shutdown-cancelled claim to be released")
+		require.FailNow(t, "expected shutdown-cancelled claim to be released")
 	}
 	require.Empty(t, store.failed, "shutdown cancellation must not consume the attempt budget")
 	require.Empty(t, store.completed)
@@ -1253,7 +1582,7 @@ func TestDurableWebhookShutdownReleasesClaimWhenCancelErrorIsStringified(t *test
 	case released := <-store.released:
 		require.Equal(t, "token-1", released.leaseToken)
 	default:
-		t.Fatal("expected shutdown-cancelled claim to be released even when the cancel error is stringified")
+		require.FailNow(t, "expected shutdown-cancelled claim to be released even when the cancel error is stringified")
 	}
 	require.Empty(t, store.failed, "shutdown cancellation must not consume the attempt budget")
 	require.Empty(t, store.completed)
@@ -1285,7 +1614,7 @@ func TestDurableWebhookHeartbeatTransientErrorKeepsRunAlive(t *testing.T) {
 	select {
 	case <-store.completed:
 	default:
-		t.Fatal("expected delivery to complete despite transient heartbeat errors")
+		require.FailNow(t, "expected delivery to complete despite transient heartbeat errors")
 	}
 	require.Empty(t, store.failed)
 }
@@ -1306,7 +1635,7 @@ func TestDurableWebhookDispatchLifecycleDrainsQueuedEvent(t *testing.T) {
 	case outcome := <-store.completed:
 		require.Equal(t, "token-1", outcome.leaseToken)
 	case <-time.After(durableWebhookTestDeadline):
-		t.Fatal("expected driver pool to drain the queued event")
+		require.FailNow(t, "expected driver pool to drain the queued event")
 	}
 
 	h.StopDurableWebhookDispatch()

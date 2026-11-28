@@ -3,7 +3,9 @@ package tern
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -38,7 +40,7 @@ func TestDriftGuard_MatchMaterializes(t *testing.T) {
 	store := &fakePlanStore{getFn: func(string) (*storage.Plan, error) { return nil, nil }, createID: 5}
 	c := newPlanMaterializeClientWithPlan(store, alterUsersEmailPlan())
 
-	got, err := c.planForApplyRequest(t.Context(), &ternv1.ApplyRequest{
+	got, _, err := c.planForApplyRequest(t.Context(), &ternv1.ApplyRequest{
 		PlanId: "plan_ok",
 		DdlChanges: []*ternv1.TableChange{
 			{TableName: "users", Ddl: "ALTER TABLE `users` ADD COLUMN `email` varchar(255)", ChangeType: ternv1.ChangeType_CHANGE_TYPE_ALTER, Namespace: "testapp"},
@@ -48,6 +50,158 @@ func TestDriftGuard_MatchMaterializes(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	assert.Equal(t, int64(5), got.ID)
+}
+
+// bookkeepingTable is a live table no schema file declares, the shape
+// ignore_tables exists for.
+const bookkeepingTable = "flyway_schema_history"
+
+// replanWithoutWithheldTable is a re-plan against a deployment whose live schema
+// holds an undeclared bookkeeping table beside the reviewed ALTER. Naming that
+// table in the request withholds it from the planner; leaving it out is the
+// difference between a re-plan that reproduces the reviewed DDL and one that
+// also proposes dropping the table.
+func replanWithoutWithheldTable(ignore []string) *engine.PlanResult {
+	result := alterUsersEmailPlan()
+	if slices.Contains(ignore, bookkeepingTable) {
+		return result
+	}
+	result.Changes[0].TableChanges = append(result.Changes[0].TableChanges, engine.TableChange{
+		Table:     bookkeepingTable,
+		Operation: ddl.StatementDropTable,
+		DDL:       "DROP TABLE `" + bookkeepingTable + "`",
+	})
+	return result
+}
+
+// newBookkeepingTableDriftClient returns a materialize client whose re-plan sees
+// that undeclared live table and records the exclusions it was shown.
+func newBookkeepingTableDriftClient(store storage.PlanStore, shown *[]string) *LocalClient {
+	c := newPlanMaterializeClient(store)
+	c.config.TargetDSN = "user:pass@tcp(127.0.0.1:3306)/testapp"
+	c.spiritEngine = fakePlanEngine{
+		planFn: func(_ context.Context, req *engine.PlanRequest) (*engine.PlanResult, error) {
+			*shown = req.IgnoreTables
+			return replanWithoutWithheldTable(req.IgnoreTables), nil
+		},
+	}
+	return c
+}
+
+// A plan that withheld a live table from the planner records what it withheld,
+// and the dispatch carries that record. The drift guard's re-plan has to be
+// shown the same exclusions: the withheld table has no declaring schema file, so
+// a re-plan that sees it proposes dropping it — a change the reviewed DDL cannot
+// contain — and the guard would refuse every apply of such a plan on a
+// deployment that never planned locally.
+func TestDriftGuard_WithheldTablesTravelToTheReplan(t *testing.T) {
+	store := &fakePlanStore{getFn: func(string) (*storage.Plan, error) { return nil, nil }, createID: 9}
+	var shown []string
+	c := newBookkeepingTableDriftClient(store, &shown)
+
+	got, _, err := c.planForApplyRequest(t.Context(), &ternv1.ApplyRequest{
+		PlanId:       "plan_withheld",
+		IgnoreTables: []string{bookkeepingTable},
+		DdlChanges: []*ternv1.TableChange{
+			{TableName: "users", Ddl: "ALTER TABLE `users` ADD COLUMN `email` varchar(255)", ChangeType: ternv1.ChangeType_CHANGE_TYPE_ALTER, Namespace: "testapp"},
+		},
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Equal(t, int64(9), got.ID)
+	assert.Equal(t, []string{bookkeepingTable}, shown,
+		"the re-plan is shown the plan's own record of what it withheld")
+}
+
+// The materialized row has to carry the exclusions too, not just the drift
+// check that let it through. A rollback or resume on this deployment reads what
+// was withheld back off the stored plan, and a plan that forgot it re-plans the
+// withheld tables as drops.
+func TestDriftGuard_MaterializedPlanRecordsIgnoreTables(t *testing.T) {
+	store := &fakePlanStore{getFn: func(string) (*storage.Plan, error) { return nil, nil }, createID: 11}
+	var shown []string
+	c := newBookkeepingTableDriftClient(store, &shown)
+
+	_, _, err := c.planForApplyRequest(t.Context(), &ternv1.ApplyRequest{
+		PlanId:       "plan_withheld",
+		IgnoreTables: []string{bookkeepingTable},
+		DdlChanges: []*ternv1.TableChange{
+			{TableName: "users", Ddl: "ALTER TABLE `users` ADD COLUMN `email` varchar(255)", ChangeType: ternv1.ChangeType_CHANGE_TYPE_ALTER, Namespace: "testapp"},
+		},
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, store.created)
+	assert.Equal(t, []string{bookkeepingTable}, store.created.IgnoreTables(),
+		"a later re-plan on this deployment withholds what the reviewed plan withheld")
+}
+
+// A plan that dropped a table its drop_tables named was reviewed with that
+// DROP TABLE, and the drift guard's re-plan has to be asked to drop the same
+// table to reproduce it: the table is one the engine skips by its name, so a
+// re-plan without the list leaves the drop out and the guard would refuse the
+// apply as drift. The materialized row records the list too, so a later
+// rollback or resume on this deployment re-plans the same drop.
+func TestDriftGuard_DropTablesTravelToTheReplanAndTheMaterializedPlan(t *testing.T) {
+	const leftover = "_users_old"
+	store := &fakePlanStore{getFn: func(string) (*storage.Plan, error) { return nil, nil }, createID: 12}
+	c := newPlanMaterializeClient(store)
+	c.config.TargetDSN = "user:pass@tcp(127.0.0.1:3306)/testapp"
+	var shown []string
+	c.spiritEngine = fakePlanEngine{
+		planFn: func(_ context.Context, req *engine.PlanRequest) (*engine.PlanResult, error) {
+			shown = req.DropTables
+			result := alterUsersEmailPlan()
+			if slices.Contains(req.DropTables, leftover) {
+				result.Changes[0].TableChanges = append(result.Changes[0].TableChanges, engine.TableChange{
+					Table:     leftover,
+					Operation: ddl.StatementDropTable,
+					DDL:       "DROP TABLE `" + leftover + "`",
+				})
+			}
+			return result, nil
+		},
+	}
+
+	got, _, err := c.planForApplyRequest(t.Context(), &ternv1.ApplyRequest{
+		PlanId:     "plan_drops",
+		DropTables: []string{leftover},
+		DdlChanges: []*ternv1.TableChange{
+			{TableName: "users", Ddl: "ALTER TABLE `users` ADD COLUMN `email` varchar(255)", ChangeType: ternv1.ChangeType_CHANGE_TYPE_ALTER, Namespace: "testapp"},
+			{TableName: leftover, Ddl: "DROP TABLE `" + leftover + "`", ChangeType: ternv1.ChangeType_CHANGE_TYPE_DROP, Namespace: "testapp"},
+		},
+	})
+
+	require.NoError(t, err, "the re-plan proposes the reviewed drop, so there is no drift")
+	require.NotNil(t, got)
+	assert.Equal(t, int64(12), got.ID)
+	assert.Equal(t, []string{leftover}, shown, "the re-plan is shown the plan's own drop list")
+	require.NotNil(t, store.created)
+	assert.Equal(t, []string{leftover}, store.created.DropTables(),
+		"a later re-plan on this deployment drops what the reviewed plan dropped")
+}
+
+// The exclusion comes from the dispatched plan's record and from nowhere else: a
+// dispatch that withheld nothing gets a re-plan that sees the whole live schema,
+// so the drop the reviewed DDL does not carry is drift and fails closed.
+func TestDriftGuard_NoWithheldRecordStillSeesTheWholeSchema(t *testing.T) {
+	store := &fakePlanStore{getFn: func(string) (*storage.Plan, error) { return nil, nil }, createID: 10}
+	var shown []string
+	c := newBookkeepingTableDriftClient(store, &shown)
+
+	_, _, err := c.planForApplyRequest(t.Context(), &ternv1.ApplyRequest{
+		PlanId: "plan_exposed",
+		DdlChanges: []*ternv1.TableChange{
+			{TableName: "users", Ddl: "ALTER TABLE `users` ADD COLUMN `email` varchar(255)", ChangeType: ternv1.ChangeType_CHANGE_TYPE_ALTER, Namespace: "testapp"},
+		},
+	})
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "local schema has drifted from the reviewed plan")
+	assert.False(t, engine.IsRetryable(err), "a redispatch carries the same reviewed DDL against the same drifted schema")
+	assert.Contains(t, err.Error(), bookkeepingTable)
+	assert.Empty(t, shown, "nothing was withheld, so the re-plan is shown no exclusions")
 }
 
 // Whitespace and quoting differences between the recomputed DDL and the reviewed
@@ -64,7 +218,7 @@ func TestDriftGuard_CanonicalizationTolerant(t *testing.T) {
 	store := &fakePlanStore{getFn: func(string) (*storage.Plan, error) { return nil, nil }, createID: 6}
 	c := newPlanMaterializeClientWithPlan(store, recomputed)
 
-	_, err := c.planForApplyRequest(t.Context(), &ternv1.ApplyRequest{
+	_, _, err := c.planForApplyRequest(t.Context(), &ternv1.ApplyRequest{
 		PlanId: "plan_canon",
 		DdlChanges: []*ternv1.TableChange{
 			{TableName: "users", Ddl: "ALTER TABLE `users` ADD COLUMN `email` varchar(255)", ChangeType: ternv1.ChangeType_CHANGE_TYPE_ALTER, Namespace: "testapp"},
@@ -80,7 +234,7 @@ func TestDriftGuard_MissingReviewedChangeFailsClosed(t *testing.T) {
 	store := &fakePlanStore{getFn: func(string) (*storage.Plan, error) { return nil, nil }}
 	c := newPlanMaterializeClientWithPlan(store, &engine.PlanResult{}) // recomputes no changes
 
-	_, err := c.planForApplyRequest(t.Context(), &ternv1.ApplyRequest{
+	_, _, err := c.planForApplyRequest(t.Context(), &ternv1.ApplyRequest{
 		PlanId: "plan_drift",
 		DdlChanges: []*ternv1.TableChange{
 			{TableName: "users", Ddl: "ALTER TABLE `users` ADD COLUMN `email` varchar(255)", ChangeType: ternv1.ChangeType_CHANGE_TYPE_ALTER, Namespace: "testapp"},
@@ -89,6 +243,7 @@ func TestDriftGuard_MissingReviewedChangeFailsClosed(t *testing.T) {
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "drifted")
+	assert.False(t, engine.IsRetryable(err), "a redispatch carries the same reviewed DDL against the same drifted schema")
 	assert.Contains(t, err.Error(), "re-plan against the current live schema", "the error must tell a blocked operator how to recover")
 	assert.Nil(t, store.created, "must not materialize a drifted plan")
 }
@@ -99,7 +254,7 @@ func TestDriftGuard_UnexpectedLocalChangeFailsClosed(t *testing.T) {
 	store := &fakePlanStore{getFn: func(string) (*storage.Plan, error) { return nil, nil }}
 	c := newPlanMaterializeClientWithPlan(store, alterUsersEmailPlan())
 
-	_, err := c.planForApplyRequest(t.Context(), &ternv1.ApplyRequest{
+	_, _, err := c.planForApplyRequest(t.Context(), &ternv1.ApplyRequest{
 		PlanId: "plan_extra",
 		DdlChanges: []*ternv1.TableChange{
 			{TableName: "orders", Ddl: "CREATE TABLE `orders` (`id` bigint)", ChangeType: ternv1.ChangeType_CHANGE_TYPE_CREATE, Namespace: "testapp"},
@@ -108,6 +263,7 @@ func TestDriftGuard_UnexpectedLocalChangeFailsClosed(t *testing.T) {
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "drifted")
+	assert.False(t, engine.IsRetryable(err), "a redispatch carries the same reviewed DDL against the same drifted schema")
 }
 
 // Different DDL for the same table/operation is drift even though the
@@ -116,7 +272,7 @@ func TestDriftGuard_DifferentDDLSameTableFailsClosed(t *testing.T) {
 	store := &fakePlanStore{getFn: func(string) (*storage.Plan, error) { return nil, nil }}
 	c := newPlanMaterializeClientWithPlan(store, alterUsersEmailPlan())
 
-	_, err := c.planForApplyRequest(t.Context(), &ternv1.ApplyRequest{
+	_, _, err := c.planForApplyRequest(t.Context(), &ternv1.ApplyRequest{
 		PlanId: "plan_diff_ddl",
 		DdlChanges: []*ternv1.TableChange{
 			{TableName: "users", Ddl: "ALTER TABLE `users` ADD COLUMN `phone` varchar(255)", ChangeType: ternv1.ChangeType_CHANGE_TYPE_ALTER, Namespace: "testapp"},
@@ -125,6 +281,7 @@ func TestDriftGuard_DifferentDDLSameTableFailsClosed(t *testing.T) {
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "drifted")
+	assert.False(t, engine.IsRetryable(err), "a redispatch carries the same reviewed DDL against the same drifted schema")
 }
 
 // A shard-scoped apply is drift-checked against this deployment's re-plan
@@ -134,17 +291,77 @@ func TestDriftGuard_ShardScopedMatchMaterializes(t *testing.T) {
 	store := &fakePlanStore{getFn: func(string) (*storage.Plan, error) { return nil, nil }, createID: 8}
 	c := newPlanMaterializeClientWithPlan(store, alterUsersEmailShardPlan("-80"))
 
-	got, err := c.planForApplyRequest(t.Context(), &ternv1.ApplyRequest{
-		PlanId:       "plan_shard_ok",
-		TargetShards: []string{"-80"},
-		DdlChanges: []*ternv1.TableChange{
-			{TableName: "users", Ddl: "ALTER TABLE `users` ADD COLUMN `email` varchar(255)", ChangeType: ternv1.ChangeType_CHANGE_TYPE_ALTER, Namespace: "testapp"},
-		},
-	})
+	got, _, err := c.planForApplyRequest(t.Context(), alterUsersEmailDispatch("plan_shard_ok", "-80"))
 
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	assert.Equal(t, int64(8), got.ID)
+}
+
+// A shard dispatch for a plan this deployment has not stored, and that carries
+// no schema files, is refused before anything is re-planned or stored: there
+// is no reviewed schema to judge the shard's change against. The refusal is
+// permanent and names the next step.
+func TestDriftGuard_ShardScopedWithoutSchemaFilesIsRefusedWhenItMaterializesThePlan(t *testing.T) {
+	var replans atomic.Int32
+	store := &fakePlanStore{getFn: func(string) (*storage.Plan, error) { return nil, nil }, createID: 8}
+	c := newPlanMaterializeClientWithPlan(store, alterUsersEmailShardPlan("-80"))
+	c.spiritEngine = fakePlanEngine{planFn: func(context.Context, *engine.PlanRequest) (*engine.PlanResult, error) {
+		replans.Add(1)
+		return alterUsersEmailShardPlan("-80"), nil
+	}}
+	req := alterUsersEmailDispatch("plan_not_stored", "-80")
+	req.SchemaFiles = nil
+
+	got, _, err := c.planForApplyRequest(t.Context(), req)
+
+	require.Error(t, err, "a shard dispatch with no schema files has nothing to be re-planned against")
+	assert.Contains(t, err.Error(), "carries no schema files")
+	assert.Contains(t, err.Error(), missingSchemaFilesRecoveryHint)
+	assert.False(t, engine.IsRetryable(err))
+	assert.Nil(t, got)
+	assert.Zero(t, replans.Load(), "the refusal comes before the re-plan")
+	assert.Nil(t, store.created, "nothing is stored for a refused dispatch")
+}
+
+// A namespace declared empty (every table in it dropped) is still a reviewed
+// schema to re-plan against, so a shard dispatch carrying one passes the
+// schema files gate and reaches the re-plan, on both the stored-plan path and
+// the path that materializes the plan.
+func TestShardDispatchWithADeclaredEmptyNamespaceIsReplanned(t *testing.T) {
+	declaredEmpty := map[string]*ternv1.SchemaFiles{"testapp": {Files: map[string]string{}}}
+
+	t.Run("stored plan", func(t *testing.T) {
+		var replans atomic.Int32
+		c := newPlanMaterializeClientWithPlan(&fakePlanStore{}, alterUsersEmailShardPlan("-80"))
+		c.spiritEngine = fakePlanEngine{planFn: func(context.Context, *engine.PlanRequest) (*engine.PlanResult, error) {
+			replans.Add(1)
+			return alterUsersEmailShardPlan("-80"), nil
+		}}
+		req := alterUsersEmailDispatch("plan_declared_empty", "-80")
+		req.SchemaFiles = declaredEmpty
+		plan := &storage.Plan{ID: 35, PlanIdentifier: "plan_declared_empty", Namespaces: map[string]*storage.NamespacePlanData{"testapp": {Tables: []storage.TableChange{
+			{Namespace: "testapp", Table: "users", Operation: "alter", DDL: "ALTER TABLE `users` ADD COLUMN `email` varchar(255)"},
+		}}}}
+		scope, err := c.dispatchScopeForApply(plan, req)
+		require.NoError(t, err)
+
+		require.NoError(t, c.verifyShardDispatchAgainstLiveSchema(t.Context(), req, &scope))
+		assert.Equal(t, int32(1), replans.Load())
+	})
+
+	t.Run("materialized plan", func(t *testing.T) {
+		store := &fakePlanStore{getFn: func(string) (*storage.Plan, error) { return nil, nil }, createID: 9}
+		c := newPlanMaterializeClientWithPlan(store, alterUsersEmailShardPlan("-80"))
+		req := alterUsersEmailDispatch("plan_declared_empty_materialized", "-80")
+		req.SchemaFiles = declaredEmpty
+
+		got, _, err := c.planForApplyRequest(t.Context(), req)
+
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, int64(9), got.ID)
+	})
 }
 
 // A shard-scoped apply whose reviewed DDL targets one shard but whose live
@@ -154,16 +371,79 @@ func TestDriftGuard_ShardScopedWrongShardFailsClosed(t *testing.T) {
 	store := &fakePlanStore{getFn: func(string) (*storage.Plan, error) { return nil, nil }}
 	c := newPlanMaterializeClientWithPlan(store, alterUsersEmailShardPlan("80-"))
 
-	_, err := c.planForApplyRequest(t.Context(), &ternv1.ApplyRequest{
-		PlanId:       "plan_shard_drift",
-		TargetShards: []string{"-80"},
-		DdlChanges: []*ternv1.TableChange{
-			{TableName: "users", Ddl: "ALTER TABLE `users` ADD COLUMN `email` varchar(255)", ChangeType: ternv1.ChangeType_CHANGE_TYPE_ALTER, Namespace: "testapp"},
-		},
-	})
+	_, _, err := c.planForApplyRequest(t.Context(), alterUsersEmailDispatch("plan_shard_drift", "-80"))
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "drifted")
+	assert.False(t, engine.IsRetryable(err), "a redispatch carries the same reviewed DDL against the same drifted schema")
+	assert.Nil(t, store.created, "must not materialize a drifted shard plan")
+}
+
+// twoTableShardPlan is a shard's re-plan holding changes to two tables, the
+// reviewed ALTER on users and a change to orders.
+func twoTableShardPlan(shard, usersDDL string) *engine.PlanResult {
+	result := alterUsersEmailShardPlan(shard)
+	result.Changes[0].TableChanges[0].DDL = usersDDL
+	result.Changes[0].TableChanges = append(result.Changes[0].TableChanges, engine.TableChange{
+		Table:     "orders",
+		Operation: ddl.StatementAlterTable,
+		DDL:       "ALTER TABLE `orders` ADD COLUMN `note` varchar(255)",
+	})
+	return result
+}
+
+// firstUsersShardDispatch is the first dispatch of a sharded plan: one shard,
+// carrying only the users change, with no stored plan row to attach to.
+func firstUsersShardDispatch(planID string) *ternv1.ApplyRequest {
+	return alterUsersEmailDispatch(planID, "-80")
+}
+
+// A shard dispatch carries one table's change, while this deployment's re-plan
+// of the shard lists every table the shard still needs. The first dispatch of a
+// sharded plan with two changed tables on one shard therefore materializes: the
+// shard's other table is another operation's work, not drift in this one.
+func TestDriftGuard_ShardScopedIgnoresOtherTablesOnTheShard(t *testing.T) {
+	store := &fakePlanStore{getFn: func(string) (*storage.Plan, error) { return nil, nil }, createID: 8}
+	c := newPlanMaterializeClientWithPlan(store, twoTableShardPlan("-80", "ALTER TABLE `users` ADD COLUMN `email` varchar(255)"))
+
+	got, _, err := c.planForApplyRequest(t.Context(), firstUsersShardDispatch("plan_shard_two_tables"))
+
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Equal(t, int64(8), got.ID)
+}
+
+// The table a shard dispatch carries is still held to the reviewed DDL when the
+// shard has other tables to change: this shard would add email as varchar(100),
+// so the reviewed varchar(255) has drifted and the dispatch is refused.
+func TestDriftGuard_ShardScopedDispatchedTableDriftFailsClosed(t *testing.T) {
+	store := &fakePlanStore{getFn: func(string) (*storage.Plan, error) { return nil, nil }}
+	c := newPlanMaterializeClientWithPlan(store, twoTableShardPlan("-80", "ALTER TABLE `users` ADD COLUMN `email` varchar(100)"))
+
+	_, _, err := c.planForApplyRequest(t.Context(), firstUsersShardDispatch("plan_shard_two_tables_drift"))
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "drifted")
+	assert.False(t, engine.IsRetryable(err), "a redispatch carries the same reviewed DDL against the same drifted shard")
+	assert.Nil(t, store.created, "must not materialize a drifted shard plan")
+}
+
+// A shard whose re-plan still has work, but none of it on the table the
+// dispatch carries, has drifted on that table: this shard would change orders
+// only, so the reviewed users change is refused rather than waved through with
+// the shard's other work.
+func TestDriftGuard_ShardScopedDispatchedTableAbsentFromReplanFailsClosed(t *testing.T) {
+	store := &fakePlanStore{getFn: func(string) (*storage.Plan, error) { return nil, nil }}
+	result := twoTableShardPlan("-80", "ALTER TABLE `users` ADD COLUMN `email` varchar(255)")
+	result.Changes[0].TableChanges = result.Changes[0].TableChanges[1:]
+	c := newPlanMaterializeClientWithPlan(store, result)
+
+	_, _, err := c.planForApplyRequest(t.Context(), firstUsersShardDispatch("plan_shard_users_absent"))
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "drifted")
+	assert.Contains(t, err.Error(), "testapp[-80].users/alter", "the refusal names the dispatched table this shard would not change")
+	assert.False(t, engine.IsRetryable(err), "a redispatch carries the same reviewed DDL against the same drifted shard")
 	assert.Nil(t, store.created, "must not materialize a drifted shard plan")
 }
 
@@ -173,7 +453,7 @@ func TestDriftGuard_MultipleTargetShardsFailsClosed(t *testing.T) {
 	store := &fakePlanStore{getFn: func(string) (*storage.Plan, error) { return nil, nil }}
 	c := newPlanMaterializeClientWithPlan(store, alterUsersEmailShardPlan("-80"))
 
-	_, err := c.planForApplyRequest(t.Context(), &ternv1.ApplyRequest{
+	_, _, err := c.planForApplyRequest(t.Context(), &ternv1.ApplyRequest{
 		PlanId:       "plan_shard_multi",
 		TargetShards: []string{"-80", "80-"},
 		DdlChanges: []*ternv1.TableChange{
@@ -192,7 +472,7 @@ func TestDriftGuard_VSchemaParityFailsClosed(t *testing.T) {
 	// Recomputed plan has the table change but no vschema change.
 	c := newPlanMaterializeClientWithPlan(store, alterUsersEmailPlan())
 
-	_, err := c.planForApplyRequest(t.Context(), &ternv1.ApplyRequest{
+	_, _, err := c.planForApplyRequest(t.Context(), &ternv1.ApplyRequest{
 		PlanId: "plan_vschema",
 		DdlChanges: []*ternv1.TableChange{
 			{TableName: "users", Ddl: "ALTER TABLE `users` ADD COLUMN `email` varchar(255)", ChangeType: ternv1.ChangeType_CHANGE_TYPE_ALTER, Namespace: "testapp"},
@@ -213,7 +493,7 @@ func TestDriftGuard_VSchemaParityMatches(t *testing.T) {
 	store := &fakePlanStore{getFn: func(string) (*storage.Plan, error) { return nil, nil }, createID: 9}
 	c := newPlanMaterializeClientWithPlan(store, recomputed)
 
-	_, err := c.planForApplyRequest(t.Context(), &ternv1.ApplyRequest{
+	_, _, err := c.planForApplyRequest(t.Context(), &ternv1.ApplyRequest{
 		PlanId: "plan_vschema_ok",
 		DdlChanges: []*ternv1.TableChange{
 			{TableName: "VSchema: testapp", ChangeType: ternv1.ChangeType_CHANGE_TYPE_VSCHEMA, Namespace: "testapp"},
@@ -238,7 +518,7 @@ func TestDriftGuard_RecomputeErrorFailsClosed(t *testing.T) {
 		},
 	}
 
-	_, err := c.planForApplyRequest(t.Context(), &ternv1.ApplyRequest{
+	_, _, err := c.planForApplyRequest(t.Context(), &ternv1.ApplyRequest{
 		PlanId: "plan_engine_err",
 		DdlChanges: []*ternv1.TableChange{
 			{TableName: "users", Ddl: "ALTER TABLE `users` ADD COLUMN `email` varchar(255)", ChangeType: ternv1.ChangeType_CHANGE_TYPE_ALTER, Namespace: "testapp"},
@@ -278,12 +558,22 @@ func TestCanonicalDDLForDrift_FailsClosed(t *testing.T) {
 	})
 
 	t.Run("multi-statement DDL is rejected", func(t *testing.T) {
-		// The parser rejects multi-statement input, so a destructive trailing
-		// statement cannot hide behind the classification of the first one and
-		// mask drift. It must fail closed instead.
+		// The only multi-statement shape drift admits is a greenfield create
+		// set, so a script of two ALTERs is refused at its first statement: a
+		// destructive trailing statement cannot hide behind the classification
+		// of the first one and mask drift. It must fail closed instead.
 		_, err := canonicalDDLForDrift(parser, "ALTER TABLE `users` ADD COLUMN `email` varchar(255); ALTER TABLE `users` ADD COLUMN `phone` varchar(255)")
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "parsed as 2 statements")
+		assert.Contains(t, err.Error(), "statement 1 is ALTER TABLE; a multi-statement DDL script must start with CREATE TABLE")
+	})
+
+	t.Run("destructive statement after CREATE TABLE is rejected", func(t *testing.T) {
+		// The first statement is a CREATE TABLE that would classify on its own,
+		// so the refusal has to come from the create set's shape rule: the
+		// trailing DROP TABLE is named as the statement that breaks it.
+		_, err := canonicalDDLForDrift(parser, "CREATE TABLE `users` (`id` bigint NOT NULL, PRIMARY KEY (`id`)); DROP TABLE `orders`")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "statement 2 is DROP TABLE; a multi-statement DDL script must be a CREATE TABLE followed only by CREATE INDEX statements on that table")
 	})
 
 	t.Run("DML is rejected", func(t *testing.T) {
@@ -428,7 +718,7 @@ func TestDriftMultisetFromPlanResult_SelectsParserByDatabaseType(t *testing.T) {
 	}
 
 	pg := &LocalClient{config: LocalConfig{Type: storage.DatabaseTypePostgres}}
-	ms, err := pg.driftMultisetFromPlanResult(planResult(), false, "")
+	ms, _, err := pg.driftMultisetFromPlanResult(planResult(), false, "")
 	require.NoError(t, err)
 	require.Len(t, ms, 1)
 	for key := range ms {
@@ -438,7 +728,65 @@ func TestDriftMultisetFromPlanResult_SelectsParserByDatabaseType(t *testing.T) {
 	}
 
 	my := &LocalClient{config: LocalConfig{Type: storage.DatabaseTypeMySQL}}
-	_, err = my.driftMultisetFromPlanResult(planResult(), false, "")
+	_, _, err = my.driftMultisetFromPlanResult(planResult(), false, "")
 	require.Error(t, err, "PostgreSQL-only DDL must not parse under a MySQL-typed client")
 	assert.Contains(t, err.Error(), "DDL rejected by the statement parser")
+}
+
+func TestCanonicalDDLForDrift_RowSecurity(t *testing.T) {
+	parser := driftParserForDialect(t, schema.DialectPostgres)
+	reviewed := `
+ DROP POLICY readers ON staging.documents;
+ CREATE POLICY readers ON staging.documents FOR SELECT TO PUBLIC USING (owner_id = auth.uid());
+ `
+	canonical, err := canonicalDDLForDrift(parser, reviewed)
+	require.NoError(t, err)
+	same, err := canonicalDDLForDrift(parser, `
+ drop policy "readers" on "staging"."documents";
+ create policy "readers" on "staging"."documents" for select to public using (owner_id=auth.uid());
+ `)
+	require.NoError(t, err)
+	assert.Equal(t, canonical, same)
+	mapped, err := canonicalDDLForDrift(parser, `
+ DROP POLICY readers ON production.documents;
+ CREATE POLICY readers ON production.documents FOR SELECT TO PUBLIC USING (owner_id = auth.uid());
+ `)
+	require.NoError(t, err)
+	assert.NotEqual(t, canonical, mapped, "RLS review retains its physical target; a different schema needs a fresh review")
+	for _, tt := range []struct{ name, sql string }{
+		{"order", `
+ CREATE POLICY readers ON staging.documents FOR SELECT TO PUBLIC USING (owner_id = auth.uid());
+ DROP POLICY readers ON staging.documents;
+ `},
+		{"predicate", `
+ DROP POLICY readers ON staging.documents;
+ CREATE POLICY readers ON staging.documents FOR SELECT TO PUBLIC USING (true);
+ `},
+		{"helper schema", `
+ DROP POLICY readers ON staging.documents;
+ CREATE POLICY readers ON staging.documents FOR SELECT TO PUBLIC USING (owner_id = other_auth.uid());
+ `},
+		{"duplicate", `
+ DROP POLICY readers ON staging.documents;
+ DROP POLICY readers ON staging.documents;
+ CREATE POLICY readers ON staging.documents FOR SELECT TO PUBLIC USING (owner_id = auth.uid());
+ `},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			changed, err := canonicalDDLForDrift(parser, tt.sql)
+			require.NoError(t, err)
+			assert.NotEqual(t, canonical, changed)
+		})
+	}
+	t.Run("mixed structural operation refuses", func(t *testing.T) {
+		_, err := canonicalDDLForDrift(parser, `
+ DROP POLICY readers ON staging.documents;
+ ALTER TABLE staging.documents ADD COLUMN title text;
+ `)
+		require.Error(t, err)
+	})
+	t.Run("MySQL does not admit PostgreSQL policies", func(t *testing.T) {
+		_, err := canonicalDDLForDrift(driftParserForDialect(t, schema.DialectMySQL), reviewed)
+		require.Error(t, err)
+	})
 }

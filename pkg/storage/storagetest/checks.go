@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/checkstate"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 )
@@ -49,7 +50,12 @@ func TestChecks(t *testing.T, h Harness) {
 		checks, err = store.Checks().GetByPR(ctx, "MIXEDCASE/SAMPLE-REPO", 123)
 		require.NoError(t, err)
 		require.Len(t, checks, 1)
-		require.NoError(t, store.Checks().DeleteByPRRetainingBlockingApplyOwned(ctx, "MixedCase/Sample-Repo", 123, false))
+		removable, err := store.Checks().ListRemovableOnPRClose(ctx, "MixedCase/Sample-Repo", 123, false)
+		require.NoError(t, err)
+		require.Len(t, removable, 1)
+		kept, err := store.Checks().DeleteListedIfUnchanged(ctx, removable)
+		require.NoError(t, err)
+		assert.Empty(t, kept)
 		checks, err = store.Checks().GetByPR(ctx, "mixedcase/sample-repo", 123)
 		require.NoError(t, err)
 		assert.Empty(t, checks)
@@ -438,6 +444,37 @@ func TestChecks(t *testing.T, h Harness) {
 		assert.Equal(t, "in_progress", stored.Status)
 	})
 
+	// A driver that cancels a forward apply before any task completed releases
+	// the check while still holding the apply lease, so the write carries both
+	// the no-completed-task guard and the lease fence. The check is released.
+	t.Run("MarkActionRequiredReleasesCancelledApplyUnderItsLease", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+
+		lock := CreateLock(t, store, "cancel_release_lease_db", storage.DatabaseTypeMySQL)
+		apply := CreateClaimedApply(t, store, lock, "cancel-release-under-lease", 713, "driver-a")
+		require.True(t, apply.Lease().Valid(), "the cancelled apply's driver still holds its lease")
+		apply.State = state.Apply.Cancelled
+		check := &storage.Check{
+			Repository: lock.Repository, PullRequest: lock.PullRequest, HeadSHA: "abc",
+			Environment: apply.Environment, DatabaseType: lock.DatabaseType, DatabaseName: lock.DatabaseName,
+			ApplyID: apply.ID, HasChanges: true, Status: "in_progress",
+		}
+		require.NoError(t, store.Checks().Upsert(ctx, check))
+
+		check.Status = "completed"
+		check.Conclusion = "action_required"
+		updated, err := store.Checks().MarkActionRequiredForApply(ctx, check, apply)
+		require.NoError(t, err)
+		assert.True(t, updated)
+
+		stored, err := store.Checks().Get(ctx, lock.Repository, lock.PullRequest, apply.Environment, lock.DatabaseType, lock.DatabaseName)
+		require.NoError(t, err)
+		require.NotNil(t, stored)
+		assert.Equal(t, "action_required", stored.Conclusion)
+		assert.Zero(t, stored.ApplyID, "a safely cancelled forward apply releases its ownership of the check")
+	})
+
 	// Retained cancellation state requires completed forward-task evidence and
 	// remains owned by the cancelled apply, including when reconciliation
 	// repairs an older completed failure row.
@@ -602,18 +639,302 @@ func TestChecks(t *testing.T, h Harness) {
 		assert.Empty(t, stored.ChangeSummary)
 	})
 
+	// The rollout target counts describe the change summary, so every write
+	// that replaces the summary replaces them and every write that keeps the
+	// summary keeps them, including a write that keeps a preserved block.
+	// Settling a stale row clears the summary, so it clears the counts too.
+	t.Run("RolloutTargetsTravelWithChangeSummary", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		get := func(database string) *storage.Check {
+			t.Helper()
+			stored, err := store.Checks().Get(ctx, "org/repo", 321, "production", storage.DatabaseTypeMySQL, database)
+			require.NoError(t, err)
+			require.NotNil(t, stored)
+			return stored
+		}
+
+		plan := &storage.Check{
+			Repository: "org/repo", PullRequest: 321, HeadSHA: "sha-1",
+			Environment: "production", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "rollout_db",
+			HasChanges: true, Status: "completed", Conclusion: "action_required",
+			ChangeSummary: "1 alter · pending on all 4 targets", RolloutTargets: 4, RolloutTargetsWithWork: 4,
+		}
+		requirePlanResultStored(t, ctx, store, plan, storage.PlanDriftClean)
+		stored := get("rollout_db")
+		assert.Equal(t, 4, stored.RolloutTargets)
+		assert.Equal(t, 4, stored.RolloutTargetsWithWork)
+
+		replan := *plan
+		replan.HeadSHA = "sha-2"
+		replan.ChangeSummary = "1 alter · pending on 1 of 4 targets: `shop-004`"
+		replan.RolloutTargetsWithWork = 1
+		requirePlanResultStored(t, ctx, store, &replan, storage.PlanDriftClean)
+		stored = get("rollout_db")
+		assert.Equal(t, replan.ChangeSummary, stored.ChangeSummary)
+		assert.Equal(t, 4, stored.RolloutTargets)
+		assert.Equal(t, 1, stored.RolloutTargetsWithWork, "a plan's write replaces the counts with its summary")
+
+		transition := replan
+		transition.ChangeSummary = ""
+		transition.RolloutTargets, transition.RolloutTargetsWithWork = 0, 0
+		require.NoError(t, store.Checks().Upsert(ctx, &transition))
+		stored = get("rollout_db")
+		assert.Equal(t, replan.ChangeSummary, stored.ChangeSummary)
+		assert.Equal(t, 4, stored.RolloutTargets, "a write that keeps the summary keeps the counts")
+		assert.Equal(t, 1, stored.RolloutTargetsWithWork)
+
+		stale := transition
+		stale.HasChanges = false
+		stale.Conclusion = "success"
+		marked, err := store.Checks().MarkStalePlanSuccessful(ctx, &stale, stale.HeadSHA)
+		require.NoError(t, err)
+		require.True(t, marked)
+		stored = get("rollout_db")
+		assert.Empty(t, stored.ChangeSummary, "settling a stale row writes its empty summary")
+		assert.Zero(t, stored.RolloutTargets, "settling a stale row clears the counts with its summary")
+		assert.Zero(t, stored.RolloutTargetsWithWork)
+
+		single := replan
+		single.HeadSHA = "sha-3"
+		single.ChangeSummary = "1 alter"
+		single.RolloutTargets, single.RolloutTargetsWithWork = 0, 0
+		require.NoError(t, store.Checks().Upsert(ctx, &single))
+		stored = get("rollout_db")
+		assert.Equal(t, "1 alter", stored.ChangeSummary)
+		assert.Zero(t, stored.RolloutTargets, "a summary naming no rollout clears the counts")
+		assert.Zero(t, stored.RolloutTargetsWithWork)
+
+		blocked := &storage.Check{
+			Repository: "org/repo", PullRequest: 321, HeadSHA: "sha-1",
+			Environment: "production", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "rollout_blocked_db",
+			HasChanges: true, Status: "completed", Conclusion: "failure",
+			BlockingReason: storage.ReviewTimeDeploymentDriftBlockingReason, ChangeSummary: "targets diverged at review time",
+		}
+		requirePlanResultStored(t, ctx, store, blocked, storage.PlanDriftBlocked)
+		notEvaluated := *plan
+		notEvaluated.DatabaseName = "rollout_blocked_db"
+		notEvaluated.HeadSHA = "sha-2"
+		requirePlanResultStored(t, ctx, store, &notEvaluated, storage.PlanDriftNotEvaluated)
+		stored = get("rollout_blocked_db")
+		assert.Equal(t, "targets diverged at review time", stored.ChangeSummary)
+		assert.Zero(t, stored.RolloutTargets, "a preserved block keeps its summary and the counts that go with it")
+		assert.Zero(t, stored.RolloutTargetsWithWork)
+	})
+
+	// A plan's refusal describes its change summary, as the rollout counts do,
+	// so it is written and kept with the summary. A preserved block keeps the
+	// absence of one, so a later plan never marks a blocked row refused.
+	t.Run("PlanRefusedTravelsWithChangeSummary", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		get := func(database string) *storage.Check {
+			t.Helper()
+			stored, err := store.Checks().Get(ctx, "org/repo", 322, "production", storage.DatabaseTypePostgres, database)
+			require.NoError(t, err)
+			require.NotNil(t, stored)
+			return stored
+		}
+
+		plan := &storage.Check{
+			Repository: "org/repo", PullRequest: 322, HeadSHA: "sha-1",
+			Environment: "production", DatabaseType: storage.DatabaseTypePostgres, DatabaseName: "refused_db",
+			HasChanges: true, Status: "completed", Conclusion: "failure",
+			ChangeSummary: "1 index drop", PlanRefused: true,
+		}
+		requirePlanResultStored(t, ctx, store, plan, storage.PlanDriftClean)
+		assert.True(t, get("refused_db").PlanRefused, "the first plan's write records the refusal")
+
+		replan := *plan
+		replan.HeadSHA = "sha-2"
+		requirePlanResultStored(t, ctx, store, &replan, storage.PlanDriftClean)
+		assert.True(t, get("refused_db").PlanRefused, "a plan's write over an existing row records the refusal")
+
+		transition := replan
+		transition.ChangeSummary = ""
+		transition.PlanRefused = false
+		require.NoError(t, store.Checks().Upsert(ctx, &transition))
+		assert.True(t, get("refused_db").PlanRefused, "a write that keeps the summary keeps the refusal")
+
+		stale := transition
+		stale.HasChanges = false
+		stale.Conclusion = "success"
+		marked, err := store.Checks().MarkStalePlanSuccessful(ctx, &stale, stale.HeadSHA)
+		require.NoError(t, err)
+		require.True(t, marked)
+		assert.False(t, get("refused_db").PlanRefused, "settling a stale row clears the refusal with its summary")
+
+		errored := replan
+		errored.HeadSHA = "sha-3"
+		errored.ChangeSummary = "plan failed"
+		errored.PlanRefused = false
+		requirePlanResultStored(t, ctx, store, &errored, storage.PlanDriftClean)
+		assert.False(t, get("refused_db").PlanRefused, "a plan's write that is no refusal clears it")
+
+		refusedAgain := replan
+		refusedAgain.HeadSHA = "sha-4"
+		require.NoError(t, store.Checks().Upsert(ctx, &refusedAgain))
+		assert.True(t, get("refused_db").PlanRefused, "an upsert that carries a summary records its refusal")
+
+		blocked := &storage.Check{
+			Repository: "org/repo", PullRequest: 322, HeadSHA: "sha-1",
+			Environment: "production", DatabaseType: storage.DatabaseTypePostgres, DatabaseName: "refused_blocked_db",
+			HasChanges: true, Status: "completed", Conclusion: "failure",
+			BlockingReason: storage.ReviewTimeDeploymentDriftBlockingReason, ChangeSummary: "targets diverged at review time",
+		}
+		requirePlanResultStored(t, ctx, store, blocked, storage.PlanDriftBlocked)
+		notEvaluated := *plan
+		notEvaluated.DatabaseName = "refused_blocked_db"
+		notEvaluated.HeadSHA = "sha-2"
+		requirePlanResultStored(t, ctx, store, &notEvaluated, storage.PlanDriftNotEvaluated)
+		assert.False(t, get("refused_blocked_db").PlanRefused, "a preserved block keeps its summary and stays unrefused")
+	})
+
+	// A namespace placement refusal is a review-time block too: a write that did
+	// not re-evaluate the review keeps it, and one that did clears it.
+	t.Run("PlanPlacementBlockDisposition", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+
+		blocked := &storage.Check{
+			Repository: "org/repo", PullRequest: 124, HeadSHA: "sha-1",
+			Environment: "production", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "placement_db",
+			Status: "completed", Conclusion: "failure",
+			BlockingReason: storage.NamespacePlacementRefusedBlockingReason,
+			ChangeSummary:  "namespace placement refused the plan",
+		}
+		requirePlanResultStored(t, ctx, store, blocked, storage.PlanDriftBlocked)
+
+		notEvaluated := &storage.Check{
+			Repository: "org/repo", PullRequest: 124, HeadSHA: "sha-2",
+			Environment: "production", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "placement_db",
+			Status: "completed", Conclusion: "success",
+		}
+		requirePlanResultStored(t, ctx, store, notEvaluated, storage.PlanDriftNotEvaluated)
+
+		stored, err := store.Checks().Get(ctx, "org/repo", 124, "production", storage.DatabaseTypeMySQL, "placement_db")
+		require.NoError(t, err)
+		require.NotNil(t, stored)
+		assert.Equal(t, "sha-2", stored.HeadSHA)
+		assert.Equal(t, "failure", stored.Conclusion, "a write that did not re-plan the placement keeps the block")
+		assert.Equal(t, storage.NamespacePlacementRefusedBlockingReason, stored.BlockingReason)
+		assert.Equal(t, "namespace placement refused the plan", stored.ChangeSummary)
+
+		clean := *notEvaluated
+		clean.HeadSHA = "sha-3"
+		requirePlanResultStored(t, ctx, store, &clean, storage.PlanDriftClean)
+
+		stored, err = store.Checks().Get(ctx, "org/repo", 124, "production", storage.DatabaseTypeMySQL, "placement_db")
+		require.NoError(t, err)
+		require.NotNil(t, stored)
+		assert.Equal(t, "success", stored.Conclusion)
+		assert.Empty(t, stored.BlockingReason)
+	})
+
+	// A guard block never replaces a block the writer asked to preserve: the row
+	// keeps its reason, conclusion, summary, and apply ownership, and only its
+	// head SHA moves so the current-head aggregate still reads it. Any other
+	// row takes the guard block, a row an in-progress apply owns refuses it,
+	// and a missing row is created with it.
+	t.Run("UpsertGuardBlockDisposition", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+
+		lock := CreateLock(t, store, "guard_db", storage.DatabaseTypeMySQL)
+		finished := CreateApplyWithStateAndEnv(t, store, lock, "apply-guard-finished", 710, state.Apply.Completed, "production")
+		guard := func(database, headSHA string) *storage.Check {
+			return &storage.Check{
+				Repository: "org/repo", PullRequest: 125, HeadSHA: headSHA,
+				Environment: "production", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: database,
+				HasChanges: true, Status: "completed", Conclusion: "failure",
+				BlockingReason: "guard_reason", ChangeSummary: "guard summary",
+			}
+		}
+		get := func(database string) *storage.Check {
+			stored, err := store.Checks().Get(ctx, "org/repo", 125, "production", storage.DatabaseTypeMySQL, database)
+			require.NoError(t, err)
+			require.NotNil(t, stored)
+			return stored
+		}
+
+		require.NoError(t, store.Checks().Upsert(ctx, &storage.Check{
+			Repository: "org/repo", PullRequest: 125, HeadSHA: "sha-1",
+			Environment: "production", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "kept_db",
+			ApplyID: finished.ID, HasChanges: true, Status: "completed", Conclusion: "action_required",
+			BlockingReason: "kept_reason", ErrorMessage: "kept message", ChangeSummary: "kept summary",
+		}))
+		stored, err := store.Checks().UpsertGuardBlock(ctx, guard("kept_db", "sha-2"), []string{"other_reason", "kept_reason"})
+		require.NoError(t, err)
+		assert.True(t, stored)
+		kept := get("kept_db")
+		assert.Equal(t, "sha-2", kept.HeadSHA)
+		assert.Equal(t, "kept_reason", kept.BlockingReason, "a preserved block is never replaced by a guard")
+		assert.Equal(t, "action_required", kept.Conclusion)
+		assert.Equal(t, "kept message", kept.ErrorMessage)
+		assert.Equal(t, "kept summary", kept.ChangeSummary)
+		assert.Equal(t, finished.ID, kept.ApplyID)
+
+		require.NoError(t, store.Checks().Upsert(ctx, &storage.Check{
+			Repository: "org/repo", PullRequest: 125, HeadSHA: "sha-1",
+			Environment: "production", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "replaced_db",
+			ApplyID: finished.ID, Status: "completed", Conclusion: "success",
+		}))
+		stored, err = store.Checks().UpsertGuardBlock(ctx, guard("replaced_db", "sha-2"), []string{"kept_reason"})
+		require.NoError(t, err)
+		assert.True(t, stored)
+		replaced := get("replaced_db")
+		assert.Equal(t, "guard_reason", replaced.BlockingReason)
+		assert.Equal(t, "failure", replaced.Conclusion)
+		assert.Equal(t, "guard summary", replaced.ChangeSummary)
+		assert.Zero(t, replaced.ApplyID)
+
+		running := CreateApplyWithStateAndEnv(t, store, lock, "apply-guard-running", 711, state.Apply.Running, "production")
+		require.NoError(t, store.Checks().Upsert(ctx, &storage.Check{
+			Repository: "org/repo", PullRequest: 125, HeadSHA: "sha-1",
+			Environment: "production", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "owned_db",
+			ApplyID: running.ID, HasChanges: true, Status: "in_progress",
+		}))
+		stored, err = store.Checks().UpsertGuardBlock(ctx, guard("owned_db", "sha-2"), []string{"kept_reason"})
+		require.NoError(t, err)
+		assert.False(t, stored, "a row an in-progress apply owns refuses the guard block")
+		owned := get("owned_db")
+		assert.Equal(t, "in_progress", owned.Status)
+		assert.Empty(t, owned.BlockingReason)
+		assert.Equal(t, running.ID, owned.ApplyID)
+
+		stored, err = store.Checks().UpsertGuardBlock(ctx, guard("fresh_db", "sha-2"), []string{"kept_reason"})
+		require.NoError(t, err)
+		assert.True(t, stored)
+		assert.Equal(t, "guard_reason", get("fresh_db").BlockingReason)
+	})
+
 	t.Run("MarkStalePlanSuccessful", func(t *testing.T) {
 		ctx := t.Context()
 		store := h.NewStorage(t)
-		planOnly := &storage.Check{Repository: "org/repo", PullRequest: 123, HeadSHA: "old", Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "stale_db", HasChanges: true, Status: "completed", Conclusion: "action_required"}
+		planOnly := &storage.Check{Repository: "org/repo", PullRequest: 123, HeadSHA: "old", Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "stale_db", HasChanges: true, Status: "completed", Conclusion: "action_required",
+			ChangeSummary: "1 alter", RolloutTargets: 3, RolloutTargetsWithWork: 2, PlanRefused: true}
 		require.NoError(t, store.Checks().Upsert(ctx, planOnly))
 		success := *planOnly
 		success.HeadSHA = "new"
 		success.HasChanges = false
 		success.Conclusion = "success"
-		marked, err := store.Checks().MarkStalePlanSuccessful(ctx, &success)
+		success.ChangeSummary = ""
+		success.RolloutTargets, success.RolloutTargetsWithWork = 0, 0
+		success.PlanRefused = false
+		marked, err := store.Checks().MarkStalePlanSuccessful(ctx, &success, planOnly.HeadSHA)
 		require.NoError(t, err)
 		assert.True(t, marked)
+		// The earlier head's plan no longer describes the row: an empty summary
+		// and zero counts are written as given, not kept from the old plan.
+		settled, err := store.Checks().Get(ctx, "org/repo", 123, "staging", storage.DatabaseTypeMySQL, "stale_db")
+		require.NoError(t, err)
+		require.NotNil(t, settled)
+		assert.Equal(t, "new", settled.HeadSHA)
+		assert.Equal(t, "success", settled.Conclusion)
+		assert.Empty(t, settled.ChangeSummary)
+		assert.Zero(t, settled.RolloutTargets)
+		assert.Zero(t, settled.RolloutTargetsWithWork)
+		assert.False(t, settled.PlanRefused)
 
 		lock := CreateLock(t, store, "guarded_stale_db", storage.DatabaseTypeMySQL)
 		apply := CreateApplyWithStateAndEnv(t, store, lock, "stale-guard", 710, state.Apply.Running, "staging")
@@ -624,7 +945,7 @@ func TestChecks(t *testing.T, h Harness) {
 		guarded.HasChanges = false
 		guarded.Status = "completed"
 		guarded.Conclusion = "success"
-		marked, err = store.Checks().MarkStalePlanSuccessful(ctx, guarded)
+		marked, err = store.Checks().MarkStalePlanSuccessful(ctx, guarded, "old")
 		require.NoError(t, err)
 		assert.False(t, marked)
 
@@ -636,7 +957,7 @@ func TestChecks(t *testing.T, h Harness) {
 		owned.HeadSHA = "new"
 		owned.ApplyID = 0
 		owned.Conclusion = "success"
-		marked, err = store.Checks().MarkStalePlanSuccessful(ctx, owned)
+		marked, err = store.Checks().MarkStalePlanSuccessful(ctx, owned, "old")
 		require.NoError(t, err)
 		assert.False(t, marked)
 		stored, err := store.Checks().Get(ctx, "org/repo", 123, "staging", storage.DatabaseTypeMySQL, "owned_completed_stale_db")
@@ -644,6 +965,428 @@ func TestChecks(t *testing.T, h Harness) {
 		require.NotNil(t, stored)
 		assert.Equal(t, "action_required", stored.Conclusion)
 		assert.Equal(t, apply.ID, stored.ApplyID)
+	})
+
+	// Two plans settle the same plan-only row. The plan for commit B reads it on
+	// commit A, but the plan for the newer commit C settles it first. The slower
+	// write for B must leave the row on C, or C's aggregate would read the row
+	// as left on an earlier commit and wait for a plan that may never come.
+	t.Run("MarkStalePlanSuccessfulLeavesRowANewerWriteMoved", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		read := &storage.Check{Repository: "org/repo", PullRequest: 123, HeadSHA: "sha-a", Environment: "sandbox", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "moved_db", Status: "completed", Conclusion: "failure"}
+		require.NoError(t, store.Checks().Upsert(ctx, read))
+
+		newer := *read
+		newer.HeadSHA = "sha-c"
+		newer.Conclusion = "success"
+		marked, err := store.Checks().MarkStalePlanSuccessful(ctx, &newer, "sha-a")
+		require.NoError(t, err)
+		require.True(t, marked)
+
+		older := *read
+		older.HeadSHA = "sha-b"
+		older.Conclusion = "success"
+		marked, err = store.Checks().MarkStalePlanSuccessful(ctx, &older, "sha-a")
+		require.NoError(t, err)
+		assert.False(t, marked)
+		stored, err := store.Checks().Get(ctx, "org/repo", 123, "sandbox", storage.DatabaseTypeMySQL, "moved_db")
+		require.NoError(t, err)
+		require.NotNil(t, stored)
+		assert.Equal(t, "sha-c", stored.HeadSHA, "the newer write keeps the row")
+		assert.Equal(t, "success", stored.Conclusion)
+	})
+
+	// A plan-only row no plan can store again is removed, and removing it again
+	// is a no-op that still reports it gone. A row an apply owns, or one a
+	// newer write moved off the head the caller read it at, is kept.
+	t.Run("DeleteStalePlanOnly", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		get := func(name string) *storage.Check {
+			stored, err := store.Checks().Get(ctx, "org/repo", 123, "sandbox", storage.DatabaseTypeMySQL, name)
+			require.NoError(t, err)
+			return stored
+		}
+		planOnly := &storage.Check{Repository: "org/repo", PullRequest: 123, HeadSHA: "sha-a", Environment: "sandbox", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "removed_db", Status: "completed", Conclusion: "action_required", HasChanges: true}
+		require.NoError(t, store.Checks().Upsert(ctx, planOnly))
+		removed, err := store.Checks().DeleteStalePlanOnly(ctx, planOnly, "sha-a")
+		require.NoError(t, err)
+		assert.True(t, removed)
+		assert.Nil(t, get("removed_db"))
+		removed, err = store.Checks().DeleteStalePlanOnly(ctx, planOnly, "sha-a")
+		require.NoError(t, err)
+		assert.True(t, removed, "a row already gone counts as removed")
+
+		moved := &storage.Check{Repository: "org/repo", PullRequest: 123, HeadSHA: "sha-c", Environment: "sandbox", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "moved_db", Status: "completed", Conclusion: "success"}
+		require.NoError(t, store.Checks().Upsert(ctx, moved))
+		removed, err = store.Checks().DeleteStalePlanOnly(ctx, moved, "sha-a")
+		require.NoError(t, err)
+		assert.False(t, removed)
+		require.NotNil(t, get("moved_db"))
+		assert.Equal(t, "sha-c", get("moved_db").HeadSHA, "a newer write keeps the row")
+
+		lock := CreateLock(t, store, "owned_removed_db", storage.DatabaseTypeMySQL)
+		apply := CreateApplyWithStateAndEnv(t, store, lock, "removed-env-guard", 711, state.Apply.Running, "sandbox")
+		owned := &storage.Check{Repository: "org/repo", PullRequest: 123, HeadSHA: "sha-a", Environment: "sandbox", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "owned_removed_db", ApplyID: apply.ID, HasChanges: true, Status: "in_progress"}
+		require.NoError(t, store.Checks().Upsert(ctx, owned))
+		removed, err = store.Checks().DeleteStalePlanOnly(ctx, owned, "sha-a")
+		require.NoError(t, err)
+		assert.False(t, removed)
+		require.NotNil(t, get("owned_removed_db"))
+		assert.Equal(t, apply.ID, get("owned_removed_db").ApplyID, "an apply-owned row is never removed")
+	})
+
+	// Stale cleanup reads an in-progress apply-owned row, the apply completes,
+	// and only then does cleanup record that the schema change left the PR. The
+	// block must settle the completed row as action_required on the new commit,
+	// never rewind it to in_progress as if the apply were still running.
+	t.Run("BlockStaleStartedApplyAfterApplyCompleted", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "removed_after_complete_db", storage.DatabaseTypeMySQL)
+		apply := CreateApplyWithStateAndEnv(t, store, lock, "removed-after-complete", 713, state.Apply.Running, "staging")
+		require.NoError(t, store.Checks().Upsert(ctx, &storage.Check{
+			Repository: lock.Repository, PullRequest: lock.PullRequest, HeadSHA: "sha-a",
+			Environment: "staging", DatabaseType: lock.DatabaseType, DatabaseName: lock.DatabaseName,
+			ApplyID: apply.ID, HasChanges: true, Status: "in_progress",
+		}))
+
+		cleanupRead := getCheck(t, store, lock.DatabaseName)
+		require.Equal(t, "in_progress", cleanupRead.Status)
+
+		completion := *getCheck(t, store, lock.DatabaseName)
+		completion.Status = "completed"
+		completion.Conclusion = "success"
+		completion.HasChanges = false
+		updated, err := store.Checks().CompleteForApply(ctx, &completion, apply)
+		require.NoError(t, err)
+		require.True(t, updated)
+
+		cleanupRead.BlockingReason = storage.SchemaRemovedAfterApplyStartedBlockingReason
+		cleanupRead.ErrorMessage = "schema change removed after apply started"
+		blocked, err := store.Checks().BlockStaleStartedApply(ctx, cleanupRead, "sha-b")
+		require.NoError(t, err)
+		require.True(t, blocked)
+		assert.Equal(t, "sha-b", cleanupRead.HeadSHA)
+		assert.Equal(t, "completed", cleanupRead.Status)
+		assert.Equal(t, "action_required", cleanupRead.Conclusion)
+
+		stored := getCheck(t, store, lock.DatabaseName)
+		assert.Equal(t, "completed", stored.Status, "a completed apply must not be shown as running again")
+		assert.Equal(t, "action_required", stored.Conclusion)
+		assert.Equal(t, "sha-b", stored.HeadSHA)
+		assert.Equal(t, storage.SchemaRemovedAfterApplyStartedBlockingReason, stored.BlockingReason)
+		assert.Equal(t, "schema change removed after apply started", stored.ErrorMessage)
+		assert.True(t, stored.HasChanges)
+		assert.Equal(t, apply.ID, stored.ApplyID)
+	})
+
+	// The driver reads the row, stale cleanup blocks it on a newer commit, and
+	// the driver then completes from its earlier read. The completion must not
+	// write the block away: the row lands action_required on the newer commit
+	// with the schema-removed reason the operator reconciles from.
+	t.Run("CompleteForApplyKeepsStaleCleanupBlock", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "removed_before_complete_db", storage.DatabaseTypeMySQL)
+		apply := CreateApplyWithStateAndEnv(t, store, lock, "removed-before-complete", 714, state.Apply.Running, "staging")
+		require.NoError(t, store.Checks().Upsert(ctx, &storage.Check{
+			Repository: lock.Repository, PullRequest: lock.PullRequest, HeadSHA: "sha-a",
+			Environment: "staging", DatabaseType: lock.DatabaseType, DatabaseName: lock.DatabaseName,
+			ApplyID: apply.ID, HasChanges: true, Status: "in_progress",
+		}))
+
+		driverRead := getCheck(t, store, lock.DatabaseName)
+
+		cleanup := *getCheck(t, store, lock.DatabaseName)
+		cleanup.BlockingReason = storage.SchemaRemovedAfterApplyStartedBlockingReason
+		cleanup.ErrorMessage = "schema change removed after apply started"
+		blocked, err := store.Checks().BlockStaleStartedApply(ctx, &cleanup, "sha-b")
+		require.NoError(t, err)
+		require.True(t, blocked)
+		assert.Equal(t, "in_progress", cleanup.Status, "a running apply stays in_progress while it owns the row")
+
+		driverRead.Status = "completed"
+		driverRead.Conclusion = "success"
+		driverRead.HasChanges = false
+		driverRead.BlockingReason = ""
+		driverRead.ErrorMessage = ""
+		updated, err := store.Checks().CompleteForApply(ctx, driverRead, apply)
+		require.NoError(t, err)
+		require.True(t, updated)
+		assert.Equal(t, "action_required", driverRead.Conclusion, "the caller sees the block that was kept, not the success it asked for")
+		assert.Equal(t, "sha-b", driverRead.HeadSHA)
+		assert.Equal(t, storage.SchemaRemovedAfterApplyStartedBlockingReason, driverRead.BlockingReason)
+		assert.Equal(t, "schema change removed after apply started", driverRead.ErrorMessage)
+		assert.True(t, driverRead.HasChanges)
+
+		stored := getCheck(t, store, lock.DatabaseName)
+		assert.Equal(t, "completed", stored.Status)
+		assert.Equal(t, "action_required", stored.Conclusion, "a completion must not turn a schema-removed block green")
+		assert.Equal(t, "sha-b", stored.HeadSHA)
+		assert.Equal(t, storage.SchemaRemovedAfterApplyStartedBlockingReason, stored.BlockingReason)
+		assert.Equal(t, "schema change removed after apply started", stored.ErrorMessage)
+		assert.True(t, stored.HasChanges)
+		assert.Equal(t, apply.ID, stored.ApplyID)
+	})
+
+	// An apply that released the row after stale cleanup read it — here a
+	// completed rollback — owns the outcome: the cleanup block writes nothing.
+	t.Run("BlockStaleStartedApplyLeavesReleasedRow", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "removed_after_release_db", storage.DatabaseTypeMySQL)
+		rollback := CreateApplyWithStateAndEnv(t, store, lock, "removed-after-release", 715, state.Apply.Completed, "staging")
+		require.NoError(t, store.Checks().Upsert(ctx, &storage.Check{
+			Repository: lock.Repository, PullRequest: lock.PullRequest, HeadSHA: "sha-a",
+			Environment: "staging", DatabaseType: lock.DatabaseType, DatabaseName: lock.DatabaseName,
+			ApplyID: rollback.ID, HasChanges: true, Status: "in_progress",
+		}))
+		cleanupRead := getCheck(t, store, lock.DatabaseName)
+
+		release := *getCheck(t, store, lock.DatabaseName)
+		release.Status = "completed"
+		release.Conclusion = "action_required"
+		release.BlockingReason = "rollback_completed"
+		updated, err := store.Checks().MarkActionRequiredForApply(ctx, &release, rollback)
+		require.NoError(t, err)
+		require.True(t, updated)
+
+		cleanupRead.BlockingReason = storage.SchemaRemovedAfterApplyStartedBlockingReason
+		blocked, err := store.Checks().BlockStaleStartedApply(ctx, cleanupRead, "sha-b")
+		require.NoError(t, err)
+		assert.False(t, blocked)
+
+		stored := getCheck(t, store, lock.DatabaseName)
+		assert.Equal(t, "sha-a", stored.HeadSHA)
+		assert.Equal(t, "action_required", stored.Conclusion)
+		assert.Equal(t, "rollback_completed", stored.BlockingReason)
+		assert.Zero(t, stored.ApplyID)
+
+		_, err = store.Checks().BlockStaleStartedApply(ctx, &storage.Check{
+			Repository: lock.Repository, PullRequest: lock.PullRequest, HeadSHA: "sha-a",
+			Environment: "staging", DatabaseType: lock.DatabaseType, DatabaseName: "missing_db",
+		}, "sha-b")
+		require.ErrorIs(t, err, storage.ErrCheckNotFound)
+	})
+
+	// Two pushes are handled on two pods. Both cleanups read the row on commit
+	// A; the cleanup for the newer commit C writes first. The slower cleanup
+	// for the older commit B must not move the row back onto B, which is no
+	// longer the PR head.
+	t.Run("BlockStaleStartedApplyYieldsToNewerCommitsCleanup", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "removed_late_cleanup_db", storage.DatabaseTypeMySQL)
+		apply := CreateApplyWithStateAndEnv(t, store, lock, "removed-late-cleanup", 716, state.Apply.Running, "staging")
+		seedApplyOwnedCheck(t, store, lock, apply.ID)
+		cleanupB := getCheck(t, store, lock.DatabaseName)
+		cleanupC := getCheck(t, store, lock.DatabaseName)
+		redeliveredC := getCheck(t, store, lock.DatabaseName)
+
+		cleanupC.BlockingReason = storage.SchemaRemovedAfterApplyStartedBlockingReason
+		blocked, err := store.Checks().BlockStaleStartedApply(ctx, cleanupC, "sha-c")
+		require.NoError(t, err)
+		require.True(t, blocked)
+
+		cleanupB.BlockingReason = storage.SchemaRemovedAfterApplyStartedBlockingReason
+		blocked, err = store.Checks().BlockStaleStartedApply(ctx, cleanupB, "sha-b")
+		require.NoError(t, err)
+		assert.False(t, blocked, "the older commit's cleanup must not move the row back")
+
+		stored := getCheck(t, store, lock.DatabaseName)
+		assert.Equal(t, "sha-c", stored.HeadSHA)
+		assert.Equal(t, "in_progress", stored.Status)
+		assert.Equal(t, storage.SchemaRemovedAfterApplyStartedBlockingReason, stored.BlockingReason)
+		assert.Equal(t, apply.ID, stored.ApplyID)
+
+		// A redelivery of C's push that read the row on A before C's cleanup
+		// wrote still lands: the row already names the head it is writing.
+		redeliveredC.BlockingReason = storage.SchemaRemovedAfterApplyStartedBlockingReason
+		blocked, err = store.Checks().BlockStaleStartedApply(ctx, redeliveredC, "sha-c")
+		require.NoError(t, err)
+		assert.True(t, blocked, "a cleanup for the head the row already names must still land")
+	})
+
+	// A different apply claims the row after stale cleanup read it. The block
+	// belongs to the apply cleanup read, so it must not land on the new
+	// apply's row, and the new apply's success must still land green.
+	t.Run("BlockStaleStartedApplyYieldsToNewerApplyClaim", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "removed_new_claim_db", storage.DatabaseTypeMySQL)
+		first := CreateApplyWithStateAndEnv(t, store, lock, "removed-new-claim-first", 717, state.Apply.Completed, "staging")
+		seedApplyOwnedCheck(t, store, lock, first.ID)
+		cleanupRead := getCheck(t, store, lock.DatabaseName)
+
+		second := CreateApplyWithStateAndEnv(t, store, lock, "removed-new-claim-second", 718, state.Apply.Running, "staging")
+		seedApplyOwnedCheck(t, store, lock, second.ID)
+
+		cleanupRead.BlockingReason = storage.SchemaRemovedAfterApplyStartedBlockingReason
+		blocked, err := store.Checks().BlockStaleStartedApply(ctx, cleanupRead, "sha-b")
+		require.NoError(t, err)
+		assert.False(t, blocked, "a block read under one apply must not land on another apply's row")
+
+		stored := getCheck(t, store, lock.DatabaseName)
+		assert.Equal(t, "sha-a", stored.HeadSHA)
+		assert.Empty(t, stored.BlockingReason)
+		assert.Equal(t, second.ID, stored.ApplyID)
+
+		stored.Status = "completed"
+		stored.Conclusion = "success"
+		stored.HasChanges = false
+		updated, err := store.Checks().CompleteForApply(ctx, stored, second)
+		require.NoError(t, err)
+		require.True(t, updated)
+		completed := getCheck(t, store, lock.DatabaseName)
+		assert.Equal(t, "success", completed.Conclusion)
+		assert.Empty(t, completed.BlockingReason)
+	})
+
+	// The apply fails after stale cleanup blocked its row. The failure lands
+	// as written, and the schema-removed block stays with the newer commit.
+	t.Run("CompleteForApplyKeepsStaleCleanupBlockOnFailure", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "removed_then_failed_db", storage.DatabaseTypeMySQL)
+		apply := CreateApplyWithStateAndEnv(t, store, lock, "removed-then-failed", 719, state.Apply.Running, "staging")
+		seedApplyOwnedCheck(t, store, lock, apply.ID)
+		driverRead := getCheck(t, store, lock.DatabaseName)
+
+		cleanup := getCheck(t, store, lock.DatabaseName)
+		cleanup.BlockingReason = storage.SchemaRemovedAfterApplyStartedBlockingReason
+		cleanup.ErrorMessage = "schema change removed after apply started"
+		blocked, err := store.Checks().BlockStaleStartedApply(ctx, cleanup, "sha-b")
+		require.NoError(t, err)
+		require.True(t, blocked)
+
+		driverRead.Status = "completed"
+		driverRead.Conclusion = "failure"
+		driverRead.ErrorMessage = "apply failed"
+		updated, err := store.Checks().CompleteForApply(ctx, driverRead, apply)
+		require.NoError(t, err)
+		require.True(t, updated)
+
+		stored := getCheck(t, store, lock.DatabaseName)
+		assert.Equal(t, "completed", stored.Status)
+		assert.Equal(t, "failure", stored.Conclusion, "a failed completion lands as the caller wrote it")
+		assert.Equal(t, "sha-b", stored.HeadSHA)
+		assert.Equal(t, storage.SchemaRemovedAfterApplyStartedBlockingReason, stored.BlockingReason)
+		assert.Equal(t, "schema change removed after apply started", stored.ErrorMessage)
+	})
+
+	// A completion that itself records the schema-removed block on a row that
+	// does not carry it yet is an ordinary completion: every column takes the
+	// caller's value, because each one is decided from the reason stored
+	// before the write, not the one the write sets.
+	t.Run("CompleteForApplyDecidesFromStoredBlockingReason", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "removed_by_completion_db", storage.DatabaseTypeMySQL)
+		apply := CreateApplyWithStateAndEnv(t, store, lock, "removed-by-completion", 720, state.Apply.Running, "staging")
+		seedApplyOwnedCheck(t, store, lock, apply.ID)
+
+		completion := getCheck(t, store, lock.DatabaseName)
+		completion.HeadSHA = "sha-b"
+		completion.Status = "completed"
+		completion.Conclusion = "action_required"
+		completion.HasChanges = false
+		completion.BlockingReason = storage.SchemaRemovedAfterApplyStartedBlockingReason
+		completion.ErrorMessage = "recorded by the completion"
+		updated, err := store.Checks().CompleteForApply(ctx, completion, apply)
+		require.NoError(t, err)
+		require.True(t, updated)
+
+		stored := getCheck(t, store, lock.DatabaseName)
+		assert.Equal(t, "sha-b", stored.HeadSHA)
+		assert.False(t, stored.HasChanges)
+		assert.Equal(t, "action_required", stored.Conclusion)
+		assert.Equal(t, storage.SchemaRemovedAfterApplyStartedBlockingReason, stored.BlockingReason)
+		assert.Equal(t, "recorded by the completion", stored.ErrorMessage)
+	})
+
+	// Retrying a failed plan replaces old success with blocking evidence, while
+	// preserving both live and completed apply provenance and stronger blocks.
+	t.Run("MarkPlanPending", func(t *testing.T) {
+		for _, scenario := range []string{"missing", "success", "completed apply", "running apply", "guard block"} {
+			t.Run(scenario, func(t *testing.T) {
+				ctx := t.Context()
+				store := h.NewStorage(t)
+				lock := CreateLock(t, store, "pending_plan_db", storage.DatabaseTypeMySQL)
+				check := &storage.Check{Repository: lock.Repository, PullRequest: lock.PullRequest, HeadSHA: "same-head", Environment: "staging", DatabaseType: lock.DatabaseType, DatabaseName: lock.DatabaseName, Status: checkstate.StatusCompleted, Conclusion: checkstate.ConclusionSuccess}
+				if scenario == "completed apply" || scenario == "running apply" {
+					apply := CreateApplyWithStateAndEnv(t, store, lock, "pending-plan", 730, state.Apply.Running, "staging")
+					check.ApplyID = apply.ID
+					if scenario == "running apply" {
+						check.Status, check.Conclusion = checkstate.StatusInProgress, ""
+					}
+				}
+				if scenario == "guard block" {
+					check.Conclusion, check.BlockingReason = checkstate.ConclusionActionRequired, storage.SchemaRemovedAfterApplyStartedBlockingReason
+				}
+				if scenario != "missing" {
+					require.NoError(t, store.Checks().Upsert(ctx, check))
+				}
+				require.NoError(t, store.Checks().MarkPlanPending(ctx, check))
+				stored, err := store.Checks().Get(ctx, check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName)
+				require.NoError(t, err)
+				require.NotNil(t, stored)
+				assert.Equal(t, check.ApplyID, stored.ApplyID)
+				assert.Equal(t, check.BlockingReason, stored.BlockingReason)
+				if scenario == "running apply" {
+					assert.Equal(t, checkstate.StatusInProgress, stored.Status)
+					assert.Empty(t, stored.Conclusion)
+				} else {
+					assert.Equal(t, checkstate.StatusCompleted, stored.Status)
+					assert.Equal(t, checkstate.ConclusionActionRequired, stored.Conclusion)
+				}
+				if scenario == "success" || scenario == "missing" || scenario == "completed apply" {
+					assert.Equal(t, "Waiting for a fresh plan", stored.ChangeSummary)
+					assert.True(t, stored.HasChanges)
+					stored.Conclusion = checkstate.ConclusionSuccess
+					stored.HasChanges = false
+					written, err := store.Checks().UpsertPlanResult(ctx, stored, storage.PlanDriftClean)
+					require.NoError(t, err)
+					require.True(t, written)
+					refreshed, err := store.Checks().Get(ctx, check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName)
+					require.NoError(t, err)
+					assert.Equal(t, checkstate.ConclusionSuccess, refreshed.Conclusion)
+				}
+			})
+		}
+	})
+
+	t.Run("AggregateRenderTravelsWithUpsert", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		missing, err := store.Checks().GetAggregateRender(ctx, "octocat/render", 7, "staging", checkstate.AggregateSentinel, checkstate.AggregateSentinel)
+		require.NoError(t, err)
+		assert.Nil(t, missing, "a missing row has no render")
+
+		aggregate := &storage.Check{
+			Repository: "octocat/render", PullRequest: 7, HeadSHA: "abc123",
+			Environment: "Staging", DatabaseType: checkstate.AggregateSentinel, DatabaseName: checkstate.AggregateSentinel,
+			CheckRunID: 99, Status: "in_progress",
+			AggregateRender: []byte(`{"CheckRunID":99,"Status":"in_progress"}`),
+		}
+		require.NoError(t, store.Checks().Upsert(ctx, aggregate))
+		render, err := store.Checks().GetAggregateRender(ctx, "OCTOCAT/RENDER", 7, "STAGING", checkstate.AggregateSentinel, checkstate.AggregateSentinel)
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"CheckRunID":99,"Status":"in_progress"}`, string(render))
+
+		stored, err := store.Checks().Get(ctx, "octocat/render", 7, "staging", checkstate.AggregateSentinel, checkstate.AggregateSentinel)
+		require.NoError(t, err)
+		require.NotNil(t, stored)
+		assert.Nil(t, stored.AggregateRender, "other reads do not load the render")
+
+		aggregate.AggregateRender = nil
+		aggregate.Status = "completed"
+		aggregate.Conclusion = "success"
+		require.NoError(t, store.Checks().Upsert(ctx, aggregate))
+		cleared, err := store.Checks().GetAggregateRender(ctx, "octocat/render", 7, "staging", checkstate.AggregateSentinel, checkstate.AggregateSentinel)
+		require.NoError(t, err)
+		assert.Nil(t, cleared, "an upsert without a render clears the stored one")
 	})
 
 	t.Run("ClearAggregateBlock", func(t *testing.T) {
@@ -714,7 +1457,7 @@ func TestChecks(t *testing.T, h Harness) {
 		assert.Zero(t, stored.ApplyID)
 	})
 
-	t.Run("DeleteByPRRetainingBlockingApplyOwned", func(t *testing.T) {
+	t.Run("ListRemovableOnPRClose_RetainsBlockingApplyOwned", func(t *testing.T) {
 		for _, merged := range []bool{true, false} {
 			t.Run(map[bool]string{true: "Merged", false: "Unmerged"}[merged], func(t *testing.T) {
 				ctx := t.Context()
@@ -729,17 +1472,23 @@ func TestChecks(t *testing.T, h Harness) {
 				for _, row := range rows {
 					require.NoError(t, store.Checks().Upsert(ctx, row))
 				}
-				require.NoError(t, store.Checks().DeleteByPRRetainingBlockingApplyOwned(ctx, "org/repo", 123, merged))
+				removable, err := store.Checks().ListRemovableOnPRClose(ctx, "org/repo", 123, merged)
+				require.NoError(t, err)
+				if merged {
+					assert.Equal(t, []string{"plan_only", "successful"}, checkDatabaseNames(removable), "a merged close removes plan-only rows and apply-owned rows that concluded successfully")
+				} else {
+					assert.Equal(t, []string{"plan_only"}, checkDatabaseNames(removable), "an unmerged close removes plan-only rows only")
+				}
+				kept, err := store.Checks().DeleteListedIfUnchanged(ctx, removable)
+				require.NoError(t, err)
+				assert.Empty(t, kept, "rows unchanged since the listing are deleted, not kept")
+
 				remaining, err := store.Checks().GetByPR(ctx, "org/repo", 123)
 				require.NoError(t, err)
-				names := make([]string, len(remaining))
-				for i, row := range remaining {
-					names[i] = row.DatabaseName
-				}
 				if merged {
-					assert.Equal(t, []string{"applying", "blocking"}, names, "an in_progress apply-owned row is retained on a merged close even when concluded success")
+					assert.Equal(t, []string{"applying", "blocking"}, checkDatabaseNames(remaining), "an in_progress apply-owned row is retained on a merged close even when concluded success")
 				} else {
-					assert.Equal(t, []string{"applying", "blocking", "successful"}, names)
+					assert.Equal(t, []string{"applying", "blocking", "successful"}, checkDatabaseNames(remaining))
 				}
 
 				otherPR, err := store.Checks().GetByPR(ctx, "org/repo", 456)
@@ -895,6 +1644,98 @@ func TestChecks(t *testing.T, h Harness) {
 		assert.True(t, flipped, "a redelivered flip still reports the gate closed")
 	})
 
+	// A close lists the PR's plan-only rows, and before the delete runs the PR
+	// reopens: its apply stores a new plan result on one listed row and an
+	// apply claims another, a third listed row is deleted by someone else, and
+	// a database new to the PR gets its first row. The delete removes only the
+	// listed row still exactly as listed, and reports the two written again
+	// as kept with their current values.
+	t.Run("DeleteListedIfUnchanged_KeepsRowsWrittenSinceTheListing", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		planRow := func(database, headSHA string, checkRunID int64) *storage.Check {
+			return &storage.Check{
+				Repository: "org/repo", PullRequest: 123, HeadSHA: headSHA,
+				Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: database,
+				CheckRunID: checkRunID, HasChanges: true, Status: "completed", Conclusion: "action_required",
+			}
+		}
+		for _, database := range []string{"untouched", "replanned", "claimed", "gone"} {
+			require.NoError(t, store.Checks().Upsert(ctx, planRow(database, "sha-closed", 100)))
+		}
+		removable, err := store.Checks().ListRemovableOnPRClose(ctx, "org/repo", 123, false)
+		require.NoError(t, err)
+		require.Equal(t, []string{"untouched", "replanned", "claimed", "gone"}, checkDatabaseNames(removable), "rows are listed in the order they were created")
+
+		require.NoError(t, store.Checks().Upsert(ctx, planRow("replanned", "sha-reopened", 200)))
+		claim := planRow("claimed", "sha-closed", 100)
+		claim.ApplyID = 7
+		claim.Status = "in_progress"
+		claim.Conclusion = ""
+		require.NoError(t, store.Checks().Upsert(ctx, claim))
+		gone, err := store.Checks().Get(ctx, "org/repo", 123, "staging", storage.DatabaseTypeMySQL, "gone")
+		require.NoError(t, err)
+		require.NotNil(t, gone)
+		require.NoError(t, store.Checks().Delete(ctx, gone.ID))
+		require.NoError(t, store.Checks().Upsert(ctx, planRow("added", "sha-reopened", 300)))
+
+		kept, err := store.Checks().DeleteListedIfUnchanged(ctx, removable)
+		require.NoError(t, err)
+		require.Equal(t, []string{"replanned", "claimed"}, checkDatabaseNames(kept), "rows written since the listing are kept and reported")
+		for _, row := range kept {
+			switch row.DatabaseName {
+			case "claimed":
+				assert.Equal(t, int64(7), row.ApplyID, "a kept row is reported with its current values")
+				assert.Equal(t, "in_progress", row.Status)
+			case "replanned":
+				assert.Equal(t, "sha-reopened", row.HeadSHA, "a kept row is reported with its current values")
+				assert.Equal(t, int64(200), row.CheckRunID)
+			}
+		}
+
+		remaining, err := store.Checks().GetByPR(ctx, "org/repo", 123)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"added", "claimed", "replanned"}, checkDatabaseNames(remaining),
+			"only the listed row still as listed is deleted; a row inserted since the listing is not touched")
+	})
+
+	// A close lists the PR's aggregate row, and before the delete runs a
+	// reopen refolds the aggregate: only its render changes, in the same
+	// second as the listed write, so every other column still matches. The
+	// delete keeps the row, because the render is compared with the rest.
+	t.Run("DeleteListedIfUnchanged_KeepsARenderOnlyRewriteInTheSameSecond", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		aggregate := func(render string) *storage.Check {
+			return &storage.Check{
+				Repository: "org/repo", PullRequest: 123, HeadSHA: "sha-closed",
+				Environment: "staging", DatabaseType: "aggregate", DatabaseName: "aggregate",
+				CheckRunID: 100, HasChanges: true, Status: "completed", Conclusion: "action_required",
+				AggregateRender: []byte(render),
+			}
+		}
+		require.NoError(t, store.Checks().Upsert(ctx, aggregate(`{"targets": 1}`)))
+		removable, err := store.Checks().ListRemovableOnPRClose(ctx, "org/repo", 123, false)
+		require.NoError(t, err)
+		require.Len(t, removable, 1)
+		assert.JSONEq(t, `{"targets": 1}`, string(removable[0].AggregateRender), "the listing carries the render it compares")
+
+		require.NoError(t, store.Checks().Upsert(ctx, aggregate(`{"targets": 2}`)))
+		current, err := store.Checks().Get(ctx, "org/repo", 123, "staging", "aggregate", "aggregate")
+		require.NoError(t, err)
+		require.NotNil(t, current)
+		// The rewrite landed in the listed write's second.
+		removable[0].UpdatedAt = current.UpdatedAt
+
+		kept, err := store.Checks().DeleteListedIfUnchanged(ctx, removable)
+		require.NoError(t, err)
+		require.Len(t, kept, 1, "a render-only rewrite is kept and reported")
+		assert.JSONEq(t, `{"targets": 2}`, string(kept[0].AggregateRender))
+		render, err := store.Checks().GetAggregateRender(ctx, "org/repo", 123, "staging", "aggregate", "aggregate")
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"targets": 2}`, string(render), "the rewritten aggregate is not deleted")
+	})
+
 	t.Run("Upsert_DBError", func(t *testing.T) {
 		store := h.NewUnreachableStorage(t)
 		err := store.Checks().Upsert(t.Context(), &storage.Check{
@@ -922,12 +1763,28 @@ func TestChecks(t *testing.T, h Harness) {
 		_, err := h.NewUnreachableStorage(t).Checks().UpsertPlanResult(t.Context(), check, storage.PlanDriftClean)
 		require.Error(t, err)
 	})
+	t.Run("UpsertGuardBlock_DBError", func(t *testing.T) {
+		_, err := h.NewUnreachableStorage(t).Checks().UpsertGuardBlock(t.Context(), &storage.Check{
+			Repository: "org/repo", PullRequest: 123, HeadSHA: "sha",
+			Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "errors_db",
+			Status: "completed", Conclusion: "failure", BlockingReason: "guard_reason",
+		}, []string{"kept_reason"})
+		require.Error(t, err)
+	})
 	t.Run("RecoverApplyOwnedCheckWithNoOpPlan_DBError", func(t *testing.T) {
 		_, err := h.NewUnreachableStorage(t).Checks().RecoverApplyOwnedCheckWithNoOpPlan(t.Context(), check)
 		require.Error(t, err)
 	})
+	t.Run("DeleteStalePlanOnly_DBError", func(t *testing.T) {
+		_, err := h.NewUnreachableStorage(t).Checks().DeleteStalePlanOnly(t.Context(), check, check.HeadSHA)
+		require.Error(t, err)
+	})
 	t.Run("MarkStalePlanSuccessful_DBError", func(t *testing.T) {
-		_, err := h.NewUnreachableStorage(t).Checks().MarkStalePlanSuccessful(t.Context(), check)
+		_, err := h.NewUnreachableStorage(t).Checks().MarkStalePlanSuccessful(t.Context(), check, check.HeadSHA)
+		require.Error(t, err)
+	})
+	t.Run("BlockStaleStartedApply_DBError", func(t *testing.T) {
+		_, err := h.NewUnreachableStorage(t).Checks().BlockStaleStartedApply(t.Context(), check, "sha-b")
 		require.Error(t, err)
 	})
 	t.Run("ClearAggregateBlock_DBError", func(t *testing.T) {
@@ -946,6 +1803,10 @@ func TestChecks(t *testing.T, h Harness) {
 		_, err := h.NewUnreachableStorage(t).Checks().Get(t.Context(), "org/repo", 123, "staging", storage.DatabaseTypeMySQL, "errors_db")
 		require.Error(t, err)
 	})
+	t.Run("GetAggregateRender_DBError", func(t *testing.T) {
+		_, err := h.NewUnreachableStorage(t).Checks().GetAggregateRender(t.Context(), "octocat/render", 7, "staging", checkstate.AggregateSentinel, checkstate.AggregateSentinel)
+		require.Error(t, err)
+	})
 	t.Run("GetByCheckRunID_DBError", func(t *testing.T) {
 		_, err := h.NewUnreachableStorage(t).Checks().GetByCheckRunID(t.Context(), 1)
 		require.Error(t, err)
@@ -959,9 +1820,45 @@ func TestChecks(t *testing.T, h Harness) {
 		require.Error(t, err)
 	})
 	t.Run("Delete_DBError", func(t *testing.T) { require.Error(t, h.NewUnreachableStorage(t).Checks().Delete(t.Context(), 1)) })
-	t.Run("DeleteByPRRetainingBlockingApplyOwned_DBError", func(t *testing.T) {
-		require.Error(t, h.NewUnreachableStorage(t).Checks().DeleteByPRRetainingBlockingApplyOwned(t.Context(), "org/repo", 123, false))
+	t.Run("ListRemovableOnPRClose_DBError", func(t *testing.T) {
+		_, err := h.NewUnreachableStorage(t).Checks().ListRemovableOnPRClose(t.Context(), "org/repo", 123, false)
+		require.Error(t, err)
 	})
+	t.Run("DeleteListedIfUnchanged_DBError", func(t *testing.T) {
+		_, err := h.NewUnreachableStorage(t).Checks().DeleteListedIfUnchanged(t.Context(), []*storage.Check{{ID: 1, Repository: "org/repo", PullRequest: 123}})
+		require.Error(t, err)
+	})
+}
+
+// checkDatabaseNames returns the database name of each row, in order.
+func checkDatabaseNames(checks []*storage.Check) []string {
+	names := make([]string, len(checks))
+	for i, check := range checks {
+		names[i] = check.DatabaseName
+	}
+	return names
+}
+
+// getCheck reads the staging per-database row for databaseName on org/repo#123
+// and requires that it exists.
+func getCheck(t *testing.T, store storage.Storage, databaseName string) *storage.Check {
+	t.Helper()
+	check, err := store.Checks().Get(t.Context(), "org/repo", 123, "staging", storage.DatabaseTypeMySQL, databaseName)
+	require.NoError(t, err)
+	require.NotNil(t, check, "stored check state for %s", databaseName)
+	return check
+}
+
+// seedApplyOwnedCheck stores the staging per-database row for lock's database
+// as an in-progress row the apply with row ID applyID owns on commit sha-a, the
+// way an apply start claims it.
+func seedApplyOwnedCheck(t *testing.T, store storage.Storage, lock *storage.Lock, applyID int64) {
+	t.Helper()
+	require.NoError(t, store.Checks().Upsert(t.Context(), &storage.Check{
+		Repository: lock.Repository, PullRequest: lock.PullRequest, HeadSHA: "sha-a",
+		Environment: "staging", DatabaseType: lock.DatabaseType, DatabaseName: lock.DatabaseName,
+		ApplyID: applyID, HasChanges: true, Status: "in_progress",
+	}))
 }
 
 // requirePlanResultStored writes a plan result and asserts it landed, for the

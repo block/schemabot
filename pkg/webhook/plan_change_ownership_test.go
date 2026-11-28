@@ -1,11 +1,17 @@
 package webhook
 
 import (
+	"maps"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/lint"
+	"github.com/block/schemabot/pkg/ui"
 	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
@@ -28,7 +34,7 @@ func TestPlannedDestructiveTables_CollectsFromBothViews(t *testing.T) {
 		}},
 	}
 
-	assert.Equal(t, []string{"audit_log", "orders"}, plannedDestructiveTables(planResp))
+	assert.Equal(t, []string{"audit_log", "orders"}, destructiveTables(plannedDestructiveStatements(planResp)))
 }
 
 // An ALTER that destroys something a table keeps — a dropped column, a dropped
@@ -46,20 +52,22 @@ func TestPlannedDestructiveTables_CollectsUnsafeAlters(t *testing.T) {
 		}},
 	}
 
-	assert.Equal(t, []string{"customers", "orders"}, plannedDestructiveTables(planResp),
+	assert.Equal(t, []string{"customers", "orders"}, destructiveTables(plannedDestructiveStatements(planResp)),
 		"an additive alter stays out; a destructive one is attributed by its table")
 }
 
-// The unsafe gate reads only the namespace-level changes: a destructive change
-// visible only on an individual shard is outside it, so applying never
-// solicits --allow-unsafe consent for that table.
-func TestUnsafeGateTables_OmitsShardOnlyDestruction(t *testing.T) {
+// Every attributed table is one the --allow-unsafe gate solicits consent for,
+// a drop confined to one divergent shard included, so no attributed
+// destruction reaches an automatic apply unconsented. The gate also covers a
+// created table's lint error, which destroys nothing and is not attributed.
+func TestUnsafeGateCoversEveryAttributedTable(t *testing.T) {
 	planResp := &apitypes.PlanResponse{
 		Changes: []*apitypes.SchemaChangeResponse{{
 			Namespace: "keyspace",
 			TableChanges: []*apitypes.TableChangeResponse{
 				{TableName: "orders", ChangeType: "drop"},
 				{TableName: "users", ChangeType: "alter"},
+				{TableName: "stations", ChangeType: "create", IsUnsafe: true, UnsafeReason: "column `opened_at` is TIMESTAMP, which overflows in 2038"},
 			},
 		}},
 		Shards: []*apitypes.ShardPlanResponse{{
@@ -72,11 +80,41 @@ func TestUnsafeGateTables_OmitsShardOnlyDestruction(t *testing.T) {
 		}},
 	}
 
-	gated := unsafeGateTables(planResp)
+	gated := make([]string, 0)
+	for _, unsafe := range planResp.UnsafeChanges() {
+		gated = append(gated, unsafe.Table)
+	}
 
-	assert.Contains(t, gated, "orders", "a namespace-level drop passes through the opt-in gate")
-	assert.NotContains(t, gated, "audit_log", "a shard-only drop never solicits consent")
-	assert.NotContains(t, gated, "users", "an additive alter is not gated at all")
+	assert.Subset(t, gated, destructiveTables(plannedDestructiveStatements(planResp)), "every attributed table is gated")
+	assert.ElementsMatch(t, []string{"audit_log", "orders", "stations"}, gated,
+		"a shard-only drop solicits consent, an additive alter is not gated at all")
+	assert.Equal(t, []string{"audit_log", "orders"}, destructiveTables(plannedDestructiveStatements(planResp)),
+		"the created table's lint error is gated but not attributed")
+}
+
+// A table the plan creates is not on the target yet, so an unsafe finding on
+// it, such as a lint error on one of its columns, destroys nothing and is not
+// attributed, even when another open pull request last changed a table by
+// that name. An unsafe ALTER beside it still is.
+func TestPlannedDestructiveTables_LeavesOutCreatedTables(t *testing.T) {
+	planResp := &apitypes.PlanResponse{
+		Changes: []*apitypes.SchemaChangeResponse{{
+			Namespace: "keyspace",
+			TableChanges: []*apitypes.TableChangeResponse{
+				{TableName: "stations", ChangeType: "create", IsUnsafe: true, UnsafeReason: "column `opened_at` is TIMESTAMP, which overflows in 2038"},
+				{TableName: "docks", ChangeType: "alter", IsUnsafe: true, UnsafeReason: "DROP COLUMN discards the column's data"},
+			},
+		}},
+		Shards: []*apitypes.ShardPlanResponse{{
+			Namespace: "keyspace",
+			Shard:     "-80",
+			Changes: []*apitypes.TableChangeResponse{
+				{TableName: "bikes", ChangeType: "create", IsUnsafe: true, UnsafeReason: "column `serviced_at` is TIMESTAMP, which overflows in 2038"},
+			},
+		}},
+	}
+
+	assert.Equal(t, []string{"docks"}, destructiveTables(plannedDestructiveStatements(planResp)))
 }
 
 func TestPlannedDestructiveTables_NoDestructiveChanges(t *testing.T) {
@@ -87,8 +125,8 @@ func TestPlannedDestructiveTables_NoDestructiveChanges(t *testing.T) {
 		}},
 	}
 
-	assert.Empty(t, plannedDestructiveTables(planResp))
-	assert.Empty(t, plannedDestructiveTables(nil))
+	assert.Empty(t, destructiveTables(plannedDestructiveStatements(planResp)))
+	assert.Empty(t, destructiveTables(plannedDestructiveStatements(nil)))
 }
 
 func TestRenderPlanComment_AttributedChangeNamesOwnerAndStillOffersApply(t *testing.T) {
@@ -109,7 +147,7 @@ func TestRenderPlanComment_AttributedChangeNamesOwnerAndStillOffersApply(t *test
 
 	rendered := templates.RenderPlanComment(data)
 
-	assert.Contains(t, rendered, "🛑 **Check before applying**: 1 destructive change SchemaBot cannot attribute to this PR")
+	assert.Contains(t, rendered, "⚠️ **Check before applying**: 1 destructive change SchemaBot cannot attribute to this PR")
 	assert.Contains(t, rendered, "[block/schemabot#42](https://github.com/block/schemabot/pull/42)")
 	// Reconciling the live database to the declared schema stays the operator's
 	// call, so the attribution informs the decision without removing it.
@@ -170,39 +208,8 @@ func TestRenderPlanComment_LockedApplyCommentOmitsAttributedChanges(t *testing.T
 	data.LockAcquired = ""
 	planRendered := templates.RenderPlanComment(data)
 
-	assert.Contains(t, planRendered, "🛑 **Check before applying**")
+	assert.Contains(t, planRendered, "⚠️ **Check before applying**")
 	assert.Contains(t, planRendered, "[block/schemabot#42](https://github.com/block/schemabot/pull/42)")
-}
-
-// A destructive change confined to individual shards never passes through the
-// --allow-unsafe opt-in gate, so consent for it was never solicited: the
-// locked auto-apply comment keeps the disclosure — it is the operator's only
-// notice of that destruction.
-func TestRenderPlanComment_LockedApplyCommentKeepsUngatedAttributedChange(t *testing.T) {
-	data := templates.PlanCommentData{
-		Database:    "testdb",
-		Environment: "staging",
-		IsMySQL:     true,
-		Changes: []templates.KeyspaceChangeData{{
-			Keyspace:   "testdb",
-			Statements: []string{"ALTER TABLE `drinks` DROP COLUMN `test`"},
-		}},
-		AttributedChanges: []templates.AttributedChangeData{{
-			Table:             "drinks",
-			Repository:        "block/schemabot",
-			PullRequest:       42,
-			OutsideUnsafeGate: true,
-		}},
-		IsLocked:     true,
-		LockOwner:    "block/schemabot#7",
-		LockAcquired: "2026-08-22 00:13:52 UTC",
-	}
-
-	rendered := templates.RenderPlanComment(data)
-
-	assert.Contains(t, rendered, "🔒 **Lock acquired by**")
-	assert.Contains(t, rendered, "🛑 **Check before applying**")
-	assert.Contains(t, rendered, "[block/schemabot#42](https://github.com/block/schemabot/pull/42)")
 }
 
 // A locked comment downgraded to manual confirmation pauses for apply-confirm,
@@ -222,16 +229,20 @@ func TestRenderPlanComment_ManualConfirmationKeepsAttributedChanges(t *testing.T
 			Repository:  "block/schemabot",
 			PullRequest: 42,
 		}},
-		IsLocked:                   true,
-		LockOwner:                  "block/schemabot#7",
-		LockAcquired:               "2026-08-22 00:13:52 UTC",
-		AutoConfirmDowngradeReason: "Could not verify plan — confirm manually",
+		IsLocked:                  true,
+		LockOwner:                 "block/schemabot#7",
+		LockAcquired:              "2026-08-22 00:13:52 UTC",
+		PendingManualConfirmation: true,
+		PausedApplyCause: &templates.PausedApplyCauseData{
+			Heading: "The plan this apply would be checked against could not be read",
+		},
 	}
 
 	rendered := templates.RenderPlanComment(data)
 
-	assert.Contains(t, rendered, "⚠️ **Automatic apply paused**")
-	assert.Contains(t, rendered, "🛑 **Check before applying**")
+	assert.Contains(t, rendered, "⚠️ **The plan this apply would be checked against could not be read**")
+	assert.Contains(t, rendered, "**Confirmation required** — review the plan above, then confirm manually:")
+	assert.Contains(t, rendered, "⚠️ **Check before applying**")
 	assert.Contains(t, rendered, "[block/schemabot#42](https://github.com/block/schemabot/pull/42)")
 	assert.Contains(t, rendered, "schemabot apply-confirm -e staging")
 }
@@ -260,7 +271,7 @@ func TestRenderUnsafeChangesBlocked_CarriesAttributedChange(t *testing.T) {
 
 	rendered := templates.RenderUnsafeChangesBlocked(data)
 
-	assert.Contains(t, rendered, "🛑 **Check before applying**")
+	assert.Contains(t, rendered, "⚠️ **Check before applying**")
 	assert.Contains(t, rendered, "[block/schemabot#42](https://github.com/block/schemabot/pull/42)")
 	assert.Contains(t, rendered, "--allow-unsafe")
 }
@@ -302,9 +313,119 @@ func TestRenderMultiEnvPlanComment_AttributedChangeAnnotatesItsOwnEnvironmentOnl
 		Errors: map[string]string{},
 	})
 
-	assert.Contains(t, rendered, "🛑 **Check before applying**")
+	assert.Contains(t, rendered, "⚠️ **Check before applying**")
 	// The sequence walks the environments in order and is offered in full: the
 	// attribution belongs to staging's drop, not to production's unrelated add.
 	assert.Contains(t, rendered, "▶️ **To apply**")
 	assert.Contains(t, rendered, "schemabot apply -e staging")
+}
+
+// A target that runs its own plan can drop something on a table the primary
+// plan leaves alone, so the ownership lookup covers the tables of every
+// unsafe change the rendered target plans carry beyond the primary plan's,
+// each once, and leaves out VSchema changes, which are no table's, and
+// changes that create their table, which destroy nothing. A rollout
+// the comment does not render target plans for adds nothing.
+func TestTargetPlanDestructiveTables(t *testing.T) {
+	drift := &templates.DeploymentDriftData{
+		Computed: true, Clean: true, Independent: true,
+		Deployments: []templates.DeploymentDriftEntry{{Deployment: "primary", Target: "eu", Primary: true}, {Deployment: "primary", Target: "us"}, {Deployment: "primary", Target: "ap"}},
+		Plans: []templates.DeploymentPlanGroup{
+			{Members: []string{"primary/eu"}, Primary: true},
+			{Members: []string{"primary/us", "primary/ap"}, Changes: []templates.KeyspaceChangeData{{Keyspace: "testapp", Statements: []string{"ALTER TABLE `users` DROP COLUMN `legacy`"}}},
+				UnsafeChanges: []templates.UnsafeChangeData{
+					{Table: "users", Reason: "DROP COLUMN removes data", ChangeType: "alter"},
+					{Table: "users", Reason: "DROP INDEX removes an index", ChangeType: "alter", Targets: []string{"primary/ap"}, TotalTargets: 2},
+					{Table: "reconcile_state", Reason: "DROP TABLE removes all data", ChangeType: "drop", Targets: []string{"primary/us"}, TotalTargets: 2},
+					{Table: "testapp/vschema.json", Reason: "removes vindex", ChangeType: apitypes.VSchemaChangeType},
+					{Table: "stations", Reason: "column `opened_at` is TIMESTAMP, which overflows in 2038", ChangeType: "create"},
+				}},
+		},
+	}
+	assert.Equal(t, []string{"reconcile_state", "users"}, destructiveTables(targetPlanDestructiveStatements(drift)))
+
+	drift.Clean = false
+	assert.Empty(t, destructiveTables(targetPlanDestructiveStatements(drift)), "a blocked rollup renders no target plans")
+	assert.Empty(t, destructiveTables(targetPlanDestructiveStatements(nil)))
+}
+
+// destructiveTables lists the tables of a statements-by-table map in order.
+func destructiveTables(statements map[string][]string) []string {
+	return slices.Sorted(maps.Keys(statements))
+}
+
+// The engine names the column an unsafe finding concerns. The plan comment
+// keys that column by the finding as the change's unsafe reason lists it, so
+// each finding of a compound ALTER TABLE is attributed by its own clause. A
+// finding that names no column, and a warning, add nothing, and a message that
+// carries the reason separator still keys the one finding it became.
+func TestPlanUnsafeChanges_KeysEachFindingToItsColumn(t *testing.T) {
+	dropEmail := `Unsafe operation detected: "DROP COLUMN ` + "`email`" + `"`
+	dropNickname := `Unsafe operation detected: "DROP COLUMN ` + "`nickname`" + `"; data is lost`
+	planResp := &apitypes.PlanResponse{
+		Changes: []*apitypes.SchemaChangeResponse{{
+			Namespace: "keyspace",
+			TableChanges: []*apitypes.TableChangeResponse{{
+				TableName: "users", ChangeType: "alter", IsUnsafe: true,
+				DDL:          "ALTER TABLE `users` DROP COLUMN `email`, DROP COLUMN `nickname`, DROP PRIMARY KEY",
+				UnsafeReason: lintReasonOf(dropEmail, dropNickname, "Unsafe operation detected: DROP PRIMARY KEY"),
+			}},
+		}},
+		LintResults: []*apitypes.LintViolationResponse{
+			{Severity: "error", Table: "users", Column: "email", Message: dropEmail},
+			{Severity: "error", Table: "users", Column: "nickname", Message: dropNickname},
+			{Severity: "error", Table: "users", Message: "Unsafe operation detected: DROP PRIMARY KEY"},
+			{Severity: "warning", Table: "users", Column: "name", Message: "column `name` has no default"},
+		},
+	}
+
+	unsafe := planUnsafeChanges(planResp)
+	require.Len(t, unsafe, 1)
+	assert.Equal(t, map[string]string{
+		ui.LintReasons(lint.UnsafeFindingText(dropEmail))[0]:    "email",
+		ui.LintReasons(lint.UnsafeFindingText(dropNickname))[0]: "nickname",
+	}, unsafe[0].FindingColumns)
+	for finding := range unsafe[0].FindingColumns {
+		assert.Contains(t, ui.LintReasons(unsafe[0].Reason), finding, "each key is a finding the reason lists")
+	}
+}
+
+// Two clauses of one ALTER TABLE drop different columns with the same finding
+// text. The reason lists both findings, but the text alone cannot say which
+// line is which column, so that text is keyed to no column and both lines are
+// matched against the whole statement. A finding with its own text still keys
+// its column.
+func TestPlanUnsafeChanges_LeavesFindingTextSharedByTwoColumnsUnkeyed(t *testing.T) {
+	dropsData := "Unsafe operation detected: dropping a column discards its data"
+	dropNickname := `Unsafe operation detected: "DROP COLUMN ` + "`nickname`" + `"`
+	planResp := &apitypes.PlanResponse{
+		Changes: []*apitypes.SchemaChangeResponse{{
+			Namespace: "keyspace",
+			TableChanges: []*apitypes.TableChangeResponse{{
+				TableName: "users", ChangeType: "alter", IsUnsafe: true,
+				DDL:          "ALTER TABLE `users` DROP COLUMN `email`, DROP COLUMN `phone`, DROP COLUMN `nickname`",
+				UnsafeReason: lintReasonOf(dropsData, dropsData, dropNickname),
+			}},
+		}},
+		LintResults: []*apitypes.LintViolationResponse{
+			{Severity: "error", Table: "users", Column: "email", Message: dropsData},
+			{Severity: "error", Table: "users", Column: "phone", Message: dropsData},
+			{Severity: "error", Table: "users", Column: "nickname", Message: dropNickname},
+		},
+	}
+
+	unsafe := planUnsafeChanges(planResp)
+	require.Len(t, unsafe, 1)
+	assert.Equal(t, map[string]string{
+		ui.LintReasons(lint.UnsafeFindingText(dropNickname))[0]: "nickname",
+	}, unsafe[0].FindingColumns)
+}
+
+// lintReasonOf joins error messages the way the engine's unsafe reason does.
+func lintReasonOf(messages ...string) string {
+	findings := make([]string, len(messages))
+	for i, m := range messages {
+		findings[i] = lint.UnsafeFindingText(m)
+	}
+	return strings.Join(findings, "; ")
 }

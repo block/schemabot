@@ -60,7 +60,7 @@ func newCheckSuiteIngressHandler(t *testing.T, store storage.WebhookEventStore, 
 	service := api.New(&durableWebhookTestStorage{webhookEvents: store}, &api.ServerConfig{Repos: repos}, nil, logger)
 	factory := &fakeClientFactory{}
 	return NewHandler(service, factory, nil, logger,
-		append([]HandlerOption{WithDurableWebhookDispatch(), WithCheckSuiteRecovery()}, opts...)...)
+		append([]HandlerOption{WithDurableWebhookDispatch(), WithCheckSuiteRecovery(), WithInsecureSkipSignatureVerification()}, opts...)...)
 }
 
 // newCheckSuiteProcessHandler builds a recovery-enabled handler whose GitHub
@@ -69,10 +69,10 @@ func newCheckSuiteProcessHandler(t *testing.T, store storage.WebhookEventStore, 
 	t.Helper()
 	ghc, mux := setupGitHubServer(t)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	service := api.New(&durableWebhookTestStorage{webhookEvents: store}, &api.ServerConfig{Repos: repos}, nil, logger)
+	service := api.New(&durableWebhookTestStorage{webhookEvents: store, settings: newMemorySettingsStore()}, &api.ServerConfig{Repos: repos}, nil, logger)
 	factory := &fakeClientFactory{client: ghclient.NewInstallationClient(ghc, logger)}
 	h := NewHandler(service, factory, nil, logger,
-		append([]HandlerOption{WithDurableWebhookDispatch(), WithCheckSuiteRecovery()}, opts...)...)
+		append([]HandlerOption{WithDurableWebhookDispatch(), WithCheckSuiteRecovery(), WithInsecureSkipSignatureVerification()}, opts...)...)
 	return h, mux
 }
 
@@ -153,14 +153,14 @@ func writeSinglePR(t *testing.T, w http.ResponseWriter, number int, state, headS
 		"state":  state,
 		"merged": state == "closed",
 		"head":   map[string]any{"sha": headSHA, "ref": "feature"},
-		"base":   map[string]any{"ref": "main"},
+		"base":   map[string]any{"ref": "main", "repo": map[string]any{"default_branch": "main"}},
 		"user":   map[string]any{"login": "octocat"},
 	}))
 }
 
 // coveringAutoPlanRow is an organic pull_request delivery that already plans
 // the head, so recovery must no-op on it.
-func coveringAutoPlanRow(t *testing.T, store storage.WebhookEventStore, pr int, headSHA string) {
+func coveringAutoPlanRow(t *testing.T, store storage.WebhookEventStore, pr int, headSHA, state string) {
 	t.Helper()
 	_, err := store.Create(t.Context(), &storage.WebhookEvent{
 		Provider:    storage.ProviderGitHub,
@@ -170,6 +170,7 @@ func coveringAutoPlanRow(t *testing.T, store storage.WebhookEventStore, pr int, 
 		Repository:  "octocat/hello-world",
 		PullRequest: pr,
 		HeadSHA:     headSHA,
+		State:       state,
 		Payload:     []byte(`{}`),
 	})
 	require.NoError(t, err)
@@ -225,28 +226,23 @@ func TestCheckSuiteWebhookCanonicalizesRepository(t *testing.T) {
 	assert.Equal(t, "MixedCaseSHA", row.HeadSHA)
 }
 
-// Only "requested" carries recovery work: "rerequested" re-plans through
-// check_run.rerequested and "completed" is pure noise, so neither may occupy
-// an inbox row.
-func TestCheckSuiteWebhookIgnoresNonRequestedActions(t *testing.T) {
-	for _, action := range []string{"rerequested", "completed"} {
-		t.Run(action, func(t *testing.T) {
-			store := newRecordingWebhookEventStore()
-			h := newCheckSuiteIngressHandler(t, store, map[string]api.RepoConfig{"octocat/hello-world": {}})
+// "completed" fires on every commit and carries no work, so it must not
+// occupy an inbox row.
+func TestCheckSuiteWebhookIgnoresCompletedAction(t *testing.T) {
+	store := newRecordingWebhookEventStore()
+	h := newCheckSuiteIngressHandler(t, store, map[string]api.RepoConfig{"octocat/hello-world": {}})
 
-			req := buildCheckSuiteWebhookRequest(t, action, "suite-sha", "feature", 7)
-			req.Header.Set(headerDeliveryID, "delivery-cs-1")
-			rr := httptest.NewRecorder()
+	req := buildCheckSuiteWebhookRequest(t, "completed", "suite-sha", "feature", 7)
+	req.Header.Set(headerDeliveryID, "delivery-cs-1")
+	rr := httptest.NewRecorder()
 
-			h.ServeHTTP(rr, req)
+	h.ServeHTTP(rr, req)
 
-			require.Equal(t, http.StatusOK, rr.Code)
-			require.JSONEq(t, `{"message":"check_suite action ignored"}`, rr.Body.String())
-			row, err := store.GetByDeliveryID(t.Context(), storage.ProviderGitHub, "delivery-cs-1")
-			require.NoError(t, err)
-			require.Nil(t, row)
-		})
-	}
+	require.Equal(t, http.StatusOK, rr.Code)
+	require.JSONEq(t, `{"message":"check_suite action ignored"}`, rr.Body.String())
+	row, err := store.GetByDeliveryID(t.Context(), storage.ProviderGitHub, "delivery-cs-1")
+	require.NoError(t, err)
+	require.Nil(t, row)
 }
 
 // Without the recovery option the delivery is acknowledged and dropped — the
@@ -257,7 +253,7 @@ func TestCheckSuiteWebhookIgnoredWhenRecoveryDisabled(t *testing.T) {
 	service := api.New(&durableWebhookTestStorage{webhookEvents: store}, &api.ServerConfig{
 		Repos: map[string]api.RepoConfig{"octocat/hello-world": {}},
 	}, nil, logger)
-	h := NewHandler(service, &fakeClientFactory{}, nil, logger, WithDurableWebhookDispatch())
+	h := NewHandler(service, &fakeClientFactory{}, nil, logger, WithDurableWebhookDispatch(), WithInsecureSkipSignatureVerification())
 
 	req := buildCheckSuiteWebhookRequest(t, "requested", "suite-sha", "feature", 7)
 	req.Header.Set(headerDeliveryID, "delivery-cs-1")
@@ -281,7 +277,7 @@ func TestCheckSuiteWebhookIgnoredWhenDurableDispatchDisabled(t *testing.T) {
 	service := api.New(&durableWebhookTestStorage{webhookEvents: store}, &api.ServerConfig{
 		Repos: map[string]api.RepoConfig{"octocat/hello-world": {}},
 	}, nil, logger)
-	h := NewHandler(service, &fakeClientFactory{}, nil, logger, WithCheckSuiteRecovery())
+	h := NewHandler(service, &fakeClientFactory{}, nil, logger, WithCheckSuiteRecovery(), WithInsecureSkipSignatureVerification())
 
 	req := buildCheckSuiteWebhookRequest(t, "requested", "suite-sha", "feature", 7)
 	req.Header.Set(headerDeliveryID, "delivery-cs-1")
@@ -299,6 +295,7 @@ func TestCheckSuiteWebhookIgnoredWhenDurableDispatchDisabled(t *testing.T) {
 // A delivery from a repository outside the allowlist is acknowledged without
 // occupying an inbox row.
 func TestCheckSuiteWebhookRejectsUnregisteredRepo(t *testing.T) {
+	reader := newDispatchMetricsReader(t)
 	store := newRecordingWebhookEventStore()
 	h := newCheckSuiteIngressHandler(t, store, map[string]api.RepoConfig{"octocat/other-repo": {}})
 
@@ -313,6 +310,7 @@ func TestCheckSuiteWebhookRejectsUnregisteredRepo(t *testing.T) {
 	row, err := store.GetByDeliveryID(t.Context(), storage.ProviderGitHub, "delivery-cs-1")
 	require.NoError(t, err)
 	require.Nil(t, row)
+	requireUnregisteredRepositoryCounted(t, reader, "check_suite", "requested")
 }
 
 // check_suite.requested fires for every push to every branch, but GitHub
@@ -410,20 +408,39 @@ func TestCheckSuiteWebhookDedupesRedelivery(t *testing.T) {
 // grace and planned the head, so processing finds coverage and synthesizes
 // nothing.
 func TestDurableCheckSuiteCoveredHeadNoOps(t *testing.T) {
-	store := newRecordingWebhookEventStore()
-	coveringAutoPlanRow(t, store, 7, "suite-sha")
-	h, mux := newCheckSuiteProcessHandler(t, store, map[string]api.RepoConfig{"octocat/hello-world": {}})
-	mux.HandleFunc("/repos/octocat/hello-world/pulls/7", func(w http.ResponseWriter, _ *http.Request) {
-		writeSinglePR(t, w, 7, "open", "suite-sha")
-	})
+	for _, tc := range []struct {
+		name            string
+		withObservation bool
+	}{
+		{name: "current delivery", withObservation: true},
+		{name: "legacy delivery"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newRecordingWebhookEventStore()
+			coveringAutoPlanRow(t, store, 7, "suite-sha", storage.WebhookEventCompleted)
+			h, mux := newCheckSuiteProcessHandler(t, store, map[string]api.RepoConfig{"octocat/hello-world": {}})
+			if tc.withObservation {
+				recordMainTargetObservation(t, h, "octocat/hello-world", 7, "suite-sha", "delivery-organic-1")
+			}
 
-	retry, err := h.processDurableCheckSuite(t.Context(), durableCheckSuiteEvent(t, "suite-sha", 7))
+			mux.HandleFunc("/repos/octocat/hello-world/pulls/7", func(w http.ResponseWriter, _ *http.Request) {
+				writeSinglePR(t, w, 7, "open", "suite-sha")
+			})
 
-	require.NoError(t, err)
-	require.False(t, retry)
-	row, err := store.GetByDeliveryID(t.Context(), storage.ProviderGitHub, synthesizedDeliveryGUID("octocat/hello-world", 7, "suite-sha"))
-	require.NoError(t, err)
-	require.Nil(t, row, "a covered head must not get a recovery row")
+			retry, err := h.processDurableCheckSuite(t.Context(), durableCheckSuiteEvent(t, "suite-sha", 7))
+
+			require.NoError(t, err)
+			require.False(t, retry)
+			row, err := store.GetByDeliveryID(t.Context(), storage.ProviderGitHub, reconcileMainTargetGUID("octocat/hello-world", 7, "suite-sha"))
+			require.NoError(t, err)
+			require.Nil(t, row, "a covered head must not get a recovery row")
+			if !tc.withObservation {
+				observed, err := h.loadPRTargetObservation(t.Context(), "octocat/hello-world", 7)
+				require.NoError(t, err)
+				require.Nil(t, observed, "legacy coverage does not create a target observation")
+			}
+		})
+	}
 }
 
 // The recovery case: an open PR still at the suite head has no auto-plan
@@ -440,7 +457,7 @@ func TestDurableCheckSuiteSynthesizesMissingCoverage(t *testing.T) {
 
 	require.NoError(t, err)
 	require.False(t, retry)
-	row, err := store.GetByDeliveryID(t.Context(), storage.ProviderGitHub, synthesizedDeliveryGUID("octocat/hello-world", 7, "suite-sha"))
+	row, err := store.GetByDeliveryID(t.Context(), storage.ProviderGitHub, reconcileMainTargetGUID("octocat/hello-world", 7, "suite-sha"))
 	require.NoError(t, err)
 	require.NotNil(t, row)
 	assert.Equal(t, "pull_request", row.Event)
@@ -464,7 +481,7 @@ func TestDurableCheckSuiteCanonicalizesStoredRepository(t *testing.T) {
 
 	require.NoError(t, err)
 	require.False(t, retry)
-	row, err := store.GetByDeliveryID(t.Context(), storage.ProviderGitHub, synthesizedDeliveryGUID("octocat/hello-world", 7, "suite-sha"))
+	row, err := store.GetByDeliveryID(t.Context(), storage.ProviderGitHub, reconcileMainTargetGUID("octocat/hello-world", 7, "suite-sha"))
 	require.NoError(t, err)
 	require.NotNil(t, row)
 	assert.Equal(t, "octocat/hello-world", row.Repository)
@@ -490,7 +507,7 @@ func TestDurableCheckSuiteSynthesizesPerPR(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, retry)
 	for _, pr := range []int{7, 8} {
-		row, err := store.GetByDeliveryID(t.Context(), storage.ProviderGitHub, synthesizedDeliveryGUID("octocat/hello-world", pr, "suite-sha"))
+		row, err := store.GetByDeliveryID(t.Context(), storage.ProviderGitHub, reconcileMainTargetGUID("octocat/hello-world", pr, "suite-sha"))
 		require.NoError(t, err)
 		require.NotNil(t, row, "PR %d must get its own recovery row", pr)
 	}
@@ -520,7 +537,7 @@ func TestDurableCheckSuiteSkipsClosedAndMovedPRs(t *testing.T) {
 
 			require.NoError(t, err)
 			require.False(t, retry)
-			row, err := store.GetByDeliveryID(t.Context(), storage.ProviderGitHub, synthesizedDeliveryGUID("octocat/hello-world", 7, "suite-sha"))
+			row, err := store.GetByDeliveryID(t.Context(), storage.ProviderGitHub, reconcileMainTargetGUID("octocat/hello-world", 7, "suite-sha"))
 			require.NoError(t, err)
 			require.Nil(t, row)
 		})
@@ -544,10 +561,10 @@ func TestDurableCheckSuiteEmptyPayloadFallsBackToOpenPRScan(t *testing.T) {
 
 	require.NoError(t, err)
 	require.False(t, retry)
-	row, err := store.GetByDeliveryID(t.Context(), storage.ProviderGitHub, synthesizedDeliveryGUID("octocat/hello-world", 7, "suite-sha"))
+	row, err := store.GetByDeliveryID(t.Context(), storage.ProviderGitHub, reconcileMainTargetGUID("octocat/hello-world", 7, "suite-sha"))
 	require.NoError(t, err)
 	require.NotNil(t, row, "the open PR at the suite head must be recovered")
-	other, err := store.GetByDeliveryID(t.Context(), storage.ProviderGitHub, synthesizedDeliveryGUID("octocat/hello-world", 8, "other-sha"))
+	other, err := store.GetByDeliveryID(t.Context(), storage.ProviderGitHub, reconcileMainTargetGUID("octocat/hello-world", 8, "other-sha"))
 	require.NoError(t, err)
 	require.Nil(t, other, "PRs at other heads must be untouched")
 }
@@ -584,7 +601,7 @@ func TestDurableCheckSuiteTruncatedOpenPRWalkStillRecoversVisitedMatches(t *test
 
 	require.NoError(t, err)
 	require.False(t, retry)
-	row, err := store.GetByDeliveryID(t.Context(), storage.ProviderGitHub, synthesizedDeliveryGUID("octocat/hello-world", 7, "suite-sha"))
+	row, err := store.GetByDeliveryID(t.Context(), storage.ProviderGitHub, reconcileMainTargetGUID("octocat/hello-world", 7, "suite-sha"))
 	require.NoError(t, err)
 	require.NotNil(t, row, "a PR matched on a visited page must still be recovered")
 }
@@ -637,7 +654,7 @@ func TestDurableCheckSuiteSameRepoEmptyPRListSkipsOpenPRWalk(t *testing.T) {
 
 	require.NoError(t, err)
 	require.False(t, retry)
-	row, err := store.GetByDeliveryID(t.Context(), storage.ProviderGitHub, synthesizedDeliveryGUID("octocat/hello-world", 7, "suite-sha"))
+	row, err := store.GetByDeliveryID(t.Context(), storage.ProviderGitHub, reconcileMainTargetGUID("octocat/hello-world", 7, "suite-sha"))
 	require.NoError(t, err)
 	require.Nil(t, row)
 }
@@ -647,8 +664,9 @@ func TestDurableCheckSuiteSameRepoEmptyPRListSkipsOpenPRWalk(t *testing.T) {
 // an uncovered sibling in the same pass still gets its recovery row.
 func TestDurableCheckSuiteMixedCoverageSynthesizesOnlyUncovered(t *testing.T) {
 	store := newRecordingWebhookEventStore()
-	coveringAutoPlanRow(t, store, 7, "suite-sha")
+	coveringAutoPlanRow(t, store, 7, "suite-sha", storage.WebhookEventPending)
 	h, mux := newCheckSuiteProcessHandler(t, store, map[string]api.RepoConfig{"octocat/hello-world": {}})
+	recordMainTargetObservation(t, h, "octocat/hello-world", 7, "suite-sha")
 	for _, pr := range []string{"7", "8"} {
 		mux.HandleFunc("/repos/octocat/hello-world/pulls/"+pr, func(w http.ResponseWriter, r *http.Request) {
 			num := 7
@@ -663,10 +681,10 @@ func TestDurableCheckSuiteMixedCoverageSynthesizesOnlyUncovered(t *testing.T) {
 
 	require.NoError(t, err)
 	require.False(t, retry)
-	covered, err := store.GetByDeliveryID(t.Context(), storage.ProviderGitHub, synthesizedDeliveryGUID("octocat/hello-world", 7, "suite-sha"))
+	covered, err := store.GetByDeliveryID(t.Context(), storage.ProviderGitHub, reconcileMainTargetGUID("octocat/hello-world", 7, "suite-sha"))
 	require.NoError(t, err)
 	require.Nil(t, covered, "the covered PR must not get a recovery row")
-	uncovered, err := store.GetByDeliveryID(t.Context(), storage.ProviderGitHub, synthesizedDeliveryGUID("octocat/hello-world", 8, "suite-sha"))
+	uncovered, err := store.GetByDeliveryID(t.Context(), storage.ProviderGitHub, reconcileMainTargetGUID("octocat/hello-world", 8, "suite-sha"))
 	require.NoError(t, err)
 	require.NotNil(t, uncovered, "the uncovered sibling must still be recovered")
 }
@@ -689,7 +707,7 @@ func TestDurableCheckSuiteDriverFailsMalformedTerminally(t *testing.T) {
 	case failure := <-store.failedPermanent:
 		require.Contains(t, failure.errMsg, "decode durable check_suite delivery")
 	default:
-		t.Fatal("expected malformed check_suite delivery to be dead-lettered")
+		require.FailNow(t, "expected malformed check_suite delivery to be dead-lettered")
 	}
 	require.Empty(t, store.failed, "a malformed payload is deterministic and must not burn retry budget")
 	require.Empty(t, store.completed)
@@ -700,7 +718,7 @@ func TestDurableCheckSuiteDriverFailsMalformedTerminally(t *testing.T) {
 // another recovery attempt.
 func TestDurableCheckSuiteResynthesizesFailedRecoveryRow(t *testing.T) {
 	store := newRecordingWebhookEventStore()
-	guid := synthesizedDeliveryGUID("octocat/hello-world", 7, "suite-sha")
+	guid := reconcileMainTargetGUID("octocat/hello-world", 7, "suite-sha")
 	_, err := store.Create(t.Context(), &storage.WebhookEvent{
 		Provider:    storage.ProviderGitHub,
 		DeliveryID:  guid,
@@ -714,6 +732,7 @@ func TestDurableCheckSuiteResynthesizesFailedRecoveryRow(t *testing.T) {
 	})
 	require.NoError(t, err)
 	h, mux := newCheckSuiteProcessHandler(t, store, map[string]api.RepoConfig{"octocat/hello-world": {}})
+
 	mux.HandleFunc("/repos/octocat/hello-world/pulls/7", func(w http.ResponseWriter, _ *http.Request) {
 		writeSinglePR(t, w, 7, "open", "suite-sha")
 	})
@@ -726,6 +745,51 @@ func TestDurableCheckSuiteResynthesizesFailedRecoveryRow(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, row)
 	assert.Equal(t, storage.WebhookEventPending, row.State, "the failed recovery row must be reopened")
+}
+
+// An organic plan delivery that exhausted its retries covers its head against
+// the check_suite signal for the same cool-off it does against the
+// reconciler. Within the cool-off the signal leaves the head to the
+// operator's GitHub Redeliver; once it passes, the signal enqueues the
+// recovery delivery that plans the head.
+func TestDurableCheckSuiteRecoversFailedOrganicRowOnlyAfterCoolOff(t *testing.T) {
+	tests := []struct {
+		name          string
+		failedAgo     time.Duration
+		wantRecovered bool
+	}{
+		{name: "within the cool-off the head is left alone", failedAgo: 5 * time.Minute},
+		{name: "past the cool-off a recovery delivery is enqueued", failedAgo: storage.WebhookEventFailedCoverageCoolOff + time.Minute, wantRecovered: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := newRecordingWebhookEventStore()
+			seedFailedOrganicDelivery(t, store, time.Now().Add(-tt.failedAgo))
+			h, mux := newCheckSuiteProcessHandler(t, store, map[string]api.RepoConfig{"octocat/hello-world": {}})
+			recordMainTargetObservation(t, h, "octocat/hello-world", 7, "head-sha", "organic-github-guid")
+			mux.HandleFunc("/repos/octocat/hello-world/pulls/7", func(w http.ResponseWriter, _ *http.Request) {
+				writeSinglePR(t, w, 7, "open", "head-sha")
+			})
+
+			retry, err := h.processDurableCheckSuite(t.Context(), durableCheckSuiteEvent(t, "head-sha", 7))
+
+			require.NoError(t, err)
+			require.False(t, retry)
+			row, err := store.GetByDeliveryID(t.Context(), storage.ProviderGitHub, reconcileMainTargetGUID("octocat/hello-world", 7, "head-sha"))
+			require.NoError(t, err)
+			if tt.wantRecovered {
+				require.NotNil(t, row, "a recovery delivery is enqueued for the head")
+				assert.Equal(t, storage.WebhookEventPending, row.State)
+				assert.Equal(t, webhookReconcileSynthesizedAction, row.Action)
+			} else {
+				assert.Nil(t, row, "no recovery delivery is enqueued during the cool-off")
+			}
+			organic, err := store.GetByDeliveryID(t.Context(), storage.ProviderGitHub, "organic-github-guid")
+			require.NoError(t, err)
+			require.NotNil(t, organic)
+			assert.Equal(t, storage.WebhookEventFailed, organic.State, "the organic row stays failed")
+		})
+	}
 }
 
 // GitHub API failures while resolving the suite head are transient: the
@@ -746,6 +810,7 @@ func TestDurableCheckSuiteGitHubFailureRetries(t *testing.T) {
 // Config can change between enqueue and claim: a repository deregistered in
 // the interim must not have work synthesized for it.
 func TestDurableCheckSuiteRevalidatesAllowlist(t *testing.T) {
+	reader := newDispatchMetricsReader(t)
 	store := newRecordingWebhookEventStore()
 	h, _ := newCheckSuiteProcessHandler(t, store, map[string]api.RepoConfig{"octocat/other-repo": {}})
 
@@ -753,9 +818,10 @@ func TestDurableCheckSuiteRevalidatesAllowlist(t *testing.T) {
 
 	require.NoError(t, err)
 	require.False(t, retry)
-	row, err := store.GetByDeliveryID(t.Context(), storage.ProviderGitHub, synthesizedDeliveryGUID("octocat/hello-world", 7, "suite-sha"))
+	row, err := store.GetByDeliveryID(t.Context(), storage.ProviderGitHub, reconcileMainTargetGUID("octocat/hello-world", 7, "suite-sha"))
 	require.NoError(t, err)
 	require.Nil(t, row)
+	requireUnregisteredRepositoryCounted(t, reader, "check_suite", "requested")
 }
 
 // The kill switch must stop synthesis with a restart, including rows already
@@ -768,13 +834,13 @@ func TestDurableCheckSuiteHonorsKillSwitchForQueuedRows(t *testing.T) {
 		Repos: map[string]api.RepoConfig{"octocat/hello-world": {}},
 	}, nil, logger)
 	factory := &fakeClientFactory{client: ghclient.NewInstallationClient(ghc, logger)}
-	h := NewHandler(service, factory, nil, logger, WithDurableWebhookDispatch())
+	h := NewHandler(service, factory, nil, logger, WithDurableWebhookDispatch(), WithInsecureSkipSignatureVerification())
 
 	retry, err := h.processDurableCheckSuite(t.Context(), durableCheckSuiteEvent(t, "suite-sha", 7))
 
 	require.NoError(t, err)
 	require.False(t, retry)
-	row, err := store.GetByDeliveryID(t.Context(), storage.ProviderGitHub, synthesizedDeliveryGUID("octocat/hello-world", 7, "suite-sha"))
+	row, err := store.GetByDeliveryID(t.Context(), storage.ProviderGitHub, reconcileMainTargetGUID("octocat/hello-world", 7, "suite-sha"))
 	require.NoError(t, err)
 	require.Nil(t, row)
 }

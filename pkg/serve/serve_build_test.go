@@ -2,18 +2,29 @@ package serve
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/block/spirit/pkg/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	"github.com/block/schemabot/pkg/api"
+	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
+	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/storage/mysqlstore"
 	"github.com/block/schemabot/pkg/tern"
 )
@@ -28,9 +39,13 @@ type stubTernClient struct{ tern.Client }
 // Run own the listener.
 func TestServerRegisterGRPCRegistersTernService(t *testing.T) {
 	logger := slog.New(slog.DiscardHandler)
+	cfg := &api.ServerConfig{}
+	store := mysqlstore.New(nil)
 	srv := &Server{
+		cfg:             cfg,
 		dataPlaneClient: stubTernClient{},
-		svc:             api.New(mysqlstore.New(nil), &api.ServerConfig{}, nil, logger),
+		svc:             api.New(store, cfg, nil, logger),
+		storage:         store,
 		logger:          logger,
 	}
 
@@ -149,6 +164,72 @@ func TestForwardAuthEnforcedThroughServerHandler(t *testing.T) {
 		// that a write-group member is permitted to perform the write.
 		assert.Equal(t, http.StatusBadRequest, rec.Code)
 	})
+}
+
+// A freeze.groups member passes the forward-auth write gate and reaches the
+// freeze handler, which rejects this empty body with 400, while every other
+// admin write still refuses them with 403 in its handler.
+func TestFreezeGroupAdmittedThroughServerHandler(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+	cfg := &api.ServerConfig{
+		Auth: api.AuthConfig{
+			Type: "forward_auth",
+			ForwardAuth: api.ForwardAuthSettings{
+				TrustedProxyCIDRs: []string{"192.0.2.0/24"},
+				GroupsHeader:      "X-Forwarded-Capabilities",
+				WriteGroups:       []string{"owners"},
+			},
+		},
+		Freeze: api.FreezeConfig{Groups: []string{"incident-commanders"}},
+	}
+	overrides := &approverRecordingOverrides{}
+	svc := api.New(overrideStorage{Storage: mysqlstore.New(nil), overrides: overrides}, cfg, nil, logger)
+	webhook, err := buildWebhookRuntime(cfg, svc, logger)
+	require.NoError(t, err)
+	authz, err := buildServerAuthorizer(t.Context(), cfg, logger)
+	require.NoError(t, err)
+	handler := (&Server{cfg: cfg, svc: svc, logger: logger, webhook: webhook, authz: authz}).Handler()
+
+	post := func(path string) int {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, nil)
+		req.RemoteAddr = "192.0.2.1:1234"
+		req.Header.Set("X-Forwarded-User", "ida")
+		req.Header.Set("X-Forwarded-Capabilities", "incident-commanders")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	assert.Equal(t, http.StatusBadRequest, post("/api/freezes"))
+	assert.Equal(t, http.StatusForbidden, post("/api/settings"))
+	// Approving an override is the third freeze write: the middleware admits
+	// ida, the handler verifies her and reaches storage's approval.
+	assert.Equal(t, http.StatusNotFound, post("/api/freezes/overrides/ovr-1/approve"))
+	assert.Equal(t, "ida", overrides.approver)
+}
+
+// overrideStorage swaps in a fake override store so the approve route can
+// reach storage without a database.
+type overrideStorage struct {
+	storage.Storage
+	overrides storage.FreezeOverrideStore
+}
+
+func (s overrideStorage) FreezeOverrides() storage.FreezeOverrideStore { return s.overrides }
+
+// approverRecordingOverrides holds one request asked for outside a pull
+// request, records who approved it and then reports it gone.
+type approverRecordingOverrides struct {
+	storage.FreezeOverrideStore
+	approver string
+}
+
+func (o *approverRecordingOverrides) Get(_ context.Context, identifier string) (*storage.FreezeOverrideRequest, error) {
+	return &storage.FreezeOverrideRequest{Identifier: identifier, RequestedBy: "rita"}, nil
+}
+
+func (o *approverRecordingOverrides) Approve(_ context.Context, _, approver string) (*storage.FreezeOverrideRequest, error) {
+	o.approver = approver
+	return nil, storage.ErrFreezeOverrideNotFound
 }
 
 // Configuring the service-caller lane (trusted_gateway_spiffe +
@@ -317,4 +398,315 @@ func TestForwardAuthOperatorScopingThroughServerHandler(t *testing.T) {
 		handler.ServeHTTP(rec, operatorRequest(t, http.MethodGet, "/api/databases", ""))
 		assert.Equal(t, http.StatusOK, rec.Code)
 	})
+}
+
+// A GitHub App ID that resolves to something other than a non-negative integer
+// fails server startup with an error naming the setting, instead of the server
+// coming up with the webhook endpoint quietly disabled. Every other way the
+// credentials are unusable — not configured at all, the placeholder 0 the
+// deployment templates seed before an App exists, or a secret reference that
+// does not resolve yet — still starts the server, with the webhook endpoint
+// answering 503 until the credentials arrive.
+func TestBuildWebhookRuntimeGitHubAppID(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+
+	t.Run("malformed app-id fails startup", func(t *testing.T) {
+		cfg := &api.ServerConfig{GitHub: api.GitHubConfig{AppID: "abc", PrivateKey: "some-key", WebhookSecret: "secret"}}
+		svc := api.New(mysqlstore.New(nil), cfg, nil, logger)
+
+		_, err := buildWebhookRuntime(cfg, svc, logger)
+		require.ErrorIs(t, err, api.ErrInvalidGitHubAppID)
+		assert.Contains(t, err.Error(), "github: app-id must be a positive integer")
+		assert.NotContains(t, err.Error(), "abc", "the resolved value must not appear in the error")
+	})
+
+	startsDisabled := func(t *testing.T, cfg *api.ServerConfig) {
+		t.Helper()
+		svc := api.New(mysqlstore.New(nil), cfg, nil, logger)
+
+		runtime, err := buildWebhookRuntime(cfg, svc, logger)
+		require.NoError(t, err)
+		require.NotNil(t, runtime.handler)
+
+		rec := httptest.NewRecorder()
+		runtime.handler.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook", nil))
+		assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	}
+
+	t.Run("unset app-id starts with the webhook endpoint disabled", func(t *testing.T) {
+		t.Setenv("GITHUB_APP_ID", "")
+		startsDisabled(t, &api.ServerConfig{})
+	})
+
+	t.Run("placeholder zero app-id starts with the webhook endpoint disabled", func(t *testing.T) {
+		startsDisabled(t, &api.ServerConfig{GitHub: api.GitHubConfig{AppID: "0", PrivateKey: "some-key", WebhookSecret: "secret"}})
+	})
+
+	t.Run("unresolvable app-id reference starts with the webhook endpoint disabled", func(t *testing.T) {
+		nonexistent := filepath.Join(t.TempDir(), "nonexistent-app-id")
+		startsDisabled(t, &api.ServerConfig{GitHub: api.GitHubConfig{AppID: "file:" + nonexistent, PrivateKey: "some-key", WebhookSecret: "secret"}})
+	})
+}
+
+// A server with GitHub App credentials but an empty webhook secret could never
+// prove a delivery came from GitHub, so it refuses to start in single-App and
+// in multi-App mode rather than serving the webhook endpoint unverified.
+func TestBuildWebhookRuntimeRefusesEmptyWebhookSecret(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+
+	t.Run("single App", func(t *testing.T) {
+		cfg := &api.ServerConfig{GitHub: api.GitHubConfig{AppID: "123", PrivateKey: "some-key", WebhookSecret: ""}}
+		_, err := buildWebhookRuntime(cfg, api.New(mysqlstore.New(nil), cfg, nil, logger), logger)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "webhook secret is empty")
+	})
+
+	t.Run("multi App", func(t *testing.T) {
+		cfg := &api.ServerConfig{Apps: map[string]api.GitHubAppConfig{"a": {AppID: "1001", PrivateKey: "k", WebhookSecret: ""}}}
+		_, err := buildWebhookRuntime(cfg, api.New(mysqlstore.New(nil), cfg, nil, logger), logger)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "webhook secret resolved to empty value")
+	})
+
+	t.Run("single App rotating to an empty repo-webhook secret", func(t *testing.T) {
+		t.Setenv("SCHEMABOT_TEST_REPO_WEBHOOK_SECRET", "")
+		cfg := &api.ServerConfig{GitHub: api.GitHubConfig{
+			AppID: "123", PrivateKey: "some-key", WebhookSecret: "secret",
+			RepoWebhookSecret: "env:SCHEMABOT_TEST_REPO_WEBHOOK_SECRET", PreviousRepoWebhookSecret: "old-repo-secret",
+		}}
+		_, err := buildWebhookRuntime(cfg, api.New(mysqlstore.New(nil), cfg, nil, logger), logger)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "github.repo-webhook-secret resolved to an empty value")
+	})
+
+	t.Run("single App with a previous webhook secret that resolves to empty", func(t *testing.T) {
+		t.Setenv("SCHEMABOT_TEST_OLD_WEBHOOK_SECRET", "")
+		cfg := &api.ServerConfig{GitHub: api.GitHubConfig{
+			AppID: "123", PrivateKey: "some-key", WebhookSecret: "secret",
+			PreviousWebhookSecret: "env:SCHEMABOT_TEST_OLD_WEBHOOK_SECRET",
+		}}
+		_, err := buildWebhookRuntime(cfg, api.New(mysqlstore.New(nil), cfg, nil, logger), logger)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "previous-webhook-secret is set but resolved to an empty value")
+	})
+
+	t.Run("multi App with a previous repo-webhook secret", func(t *testing.T) {
+		cfg := &api.ServerConfig{Apps: map[string]api.GitHubAppConfig{"a": {
+			AppID: "1001", PrivateKey: "k", WebhookSecret: "s", PreviousRepoWebhookSecret: "old-repo-secret",
+		}}}
+		_, err := buildWebhookRuntime(cfg, api.New(mysqlstore.New(nil), cfg, nil, logger), logger)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "repository webhooks are not served when apps: is configured")
+	})
+}
+
+// A server configured mid-rotation accepts a delivery signed with the secret
+// being rotated out, in single-App mode for App and repository webhooks and in
+// multi-App mode, and still refuses one signed with any other secret. The
+// delivery goes through the handler the runtime builds, so the test covers the
+// startup wiring from config to handler and not only the handler options.
+func TestBuildWebhookRuntimeAcceptsTheSecretBeingRotatedOut(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+	// A ping is authenticated and then ignored, so it needs no storage.
+	body := []byte(`{"zen":"Keep it logically awesome."}`)
+	sign := func(secret string) string {
+		mac := hmac.New(sha256.New, []byte(secret))
+		mac.Write(body)
+		return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	}
+
+	tests := []struct {
+		name    string
+		cfg     *api.ServerConfig
+		headers map[string]string
+	}{
+		{
+			name: "single App",
+			cfg: &api.ServerConfig{GitHub: api.GitHubConfig{
+				AppID: "123", PrivateKey: "some-key", WebhookSecret: "new-secret", PreviousWebhookSecret: "old-secret",
+			}},
+		},
+		{
+			name: "single App repository webhook",
+			cfg: &api.ServerConfig{GitHub: api.GitHubConfig{
+				AppID: "123", PrivateKey: "some-key", WebhookSecret: "app-secret",
+				RepoWebhookSecret: "new-secret", PreviousRepoWebhookSecret: "old-secret",
+			}},
+			headers: map[string]string{"X-GitHub-Hook-Installation-Target-Type": "repository"},
+		},
+		{
+			name: "multi App",
+			cfg: &api.ServerConfig{Apps: map[string]api.GitHubAppConfig{"a": {
+				AppID: "1001", PrivateKey: "k", WebhookSecret: "new-secret", PreviousWebhookSecret: "old-secret",
+			}}},
+			headers: map[string]string{
+				"X-GitHub-Hook-Installation-Target-Type": "integration",
+				"X-GitHub-Hook-Installation-Target-ID":   "1001",
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rt, err := buildWebhookRuntime(tc.cfg, api.New(mysqlstore.New(nil), tc.cfg, nil, logger), logger)
+			require.NoError(t, err)
+			for signWith, wantCode := range map[string]int{
+				"new-secret":   http.StatusOK,
+				"old-secret":   http.StatusOK,
+				"other-secret": http.StatusUnauthorized,
+			} {
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook", strings.NewReader(string(body)))
+				req.Header.Set("X-GitHub-Event", "ping")
+				req.Header.Set("X-Hub-Signature-256", sign(signWith))
+				for k, v := range tc.headers {
+					req.Header.Set(k, v)
+				}
+				rec := httptest.NewRecorder()
+				rt.handler.ServeHTTP(rec, req)
+				assert.Equal(t, wantCode, rec.Code, "delivery signed with %s", signWith)
+			}
+		})
+	}
+}
+
+// staticStorageSchemaService stands in for the adapter bound to an instance's
+// own storage, answering with a report no other source could have produced.
+type staticStorageSchemaService struct{ database string }
+
+func (s staticStorageSchemaService) StorageSchemaPlan(context.Context, *ternv1.StorageSchemaPlanRequest) (*ternv1.StorageSchemaPlanResponse, error) {
+	return &ternv1.StorageSchemaPlanResponse{Report: &ternv1.StorageSchemaReport{Database: s.database}}, nil
+}
+
+func (s staticStorageSchemaService) StorageSchemaApply(context.Context, *ternv1.StorageSchemaApplyRequest) (*ternv1.StorageSchemaApplyResponse, error) {
+	return &ternv1.StorageSchemaApplyResponse{
+		Planned:   &ternv1.StorageSchemaReport{Database: s.database},
+		Remaining: &ternv1.StorageSchemaReport{Database: s.database},
+	}, nil
+}
+
+// The gRPC endpoint answers for this instance's own storage only when
+// RegisterGRPC hands the adapter to the Tern server. Registering the service
+// and then dropping the option leaves a data plane that is reachable, healthy,
+// and refuses every storage schema request as Unimplemented — which a caller
+// reads as a release too old to serve them, and an operator chases as a version
+// skew that does not exist. So the RPC is driven over a real connection, and
+// both wirings are checked: with an adapter the instance's own report comes
+// back, and without one the refusal is the Unimplemented that means what it
+// says.
+func TestServerRegisterGRPCThreadsStorageSchemaService(t *testing.T) {
+	const database = "schemabot_storage_fixture"
+	for _, tc := range []struct {
+		name          string
+		storageSchema tern.StorageSchemaService
+		wantCode      codes.Code
+	}{
+		{name: "adapter registered", storageSchema: staticStorageSchemaService{database: database}, wantCode: codes.OK},
+		{name: "no adapter", wantCode: codes.Unimplemented},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := slog.New(slog.DiscardHandler)
+			cfg := &api.ServerConfig{}
+			store := mysqlstore.New(nil)
+			srv := &Server{
+				cfg:             cfg,
+				dataPlaneClient: stubTernClient{},
+				svc:             api.New(store, cfg, nil, logger),
+				storage:         store,
+				logger:          logger,
+				storageSchema:   tc.storageSchema,
+			}
+
+			client := dialRegisteredTernServer(t, srv)
+			resp, err := client.StorageSchemaPlan(t.Context(), &ternv1.StorageSchemaPlanRequest{})
+
+			require.Equal(t, tc.wantCode, status.Code(err), "unexpected gRPC code (error: %v)", err)
+			if tc.wantCode != codes.OK {
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, database, resp.GetReport().GetDatabase(),
+				"the plan must come from the adapter bound to this instance's storage")
+		})
+	}
+}
+
+// driverPoolsStorage is storage whose driver pools answer
+// ListLive with fixed servers.
+type driverPoolsStorage struct {
+	storage.Storage
+	servers []*storage.DriverPool
+}
+
+func (s driverPoolsStorage) DriverPools() storage.DriverPoolStore {
+	return liveDriverPools{servers: s.servers}
+}
+
+type liveDriverPools struct {
+	storage.DriverPoolStore
+	servers []*storage.DriverPool
+}
+
+func (s liveDriverPools) ListLive(context.Context) ([]*storage.DriverPool, error) {
+	return s.servers, nil
+}
+
+// A control plane checks a deferred apply against what this instance reports
+// over gRPC, so the registration an embedder gets reports the live servers of
+// its own storage and the max_drivers_per_apply its own drivers run one apply
+// under, the default when the config leaves it unset.
+func TestServerRegisterGRPCReportsDriverCapacity(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		maxDriversPerApply int
+		want               int32
+	}{
+		{name: "configured", maxDriversPerApply: 6, want: 6},
+		{name: "unset", want: storage.DefaultMaxDriversPerApply},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := slog.New(slog.DiscardHandler)
+			cfg := &api.ServerConfig{MaxDriversPerApply: tc.maxDriversPerApply}
+			store := driverPoolsStorage{servers: []*storage.DriverPool{
+				{ServerID: "host-a/1/operator", Drivers: 4},
+			}}
+			srv := &Server{
+				cfg:             cfg,
+				dataPlaneClient: stubTernClient{},
+				svc:             api.New(mysqlstore.New(nil), cfg, nil, logger),
+				storage:         store,
+				logger:          logger,
+			}
+
+			resp, err := dialRegisteredTernServer(t, srv).DriverCapacity(t.Context(), &ternv1.DriverCapacityRequest{})
+
+			require.NoError(t, err)
+			assert.Equal(t, int32(1), resp.GetLiveServers())
+			assert.Equal(t, int32(4), resp.GetDrivers())
+			assert.Equal(t, int32(3), resp.GetDeferredCutoverDrivers())
+			assert.Equal(t, tc.want, resp.GetMaxDriversPerApply())
+		})
+	}
+}
+
+// dialRegisteredTernServer serves srv's own RegisterGRPC registration on a
+// loopback listener and returns a client for it, so what is exercised is the
+// registration an embedder gets rather than a hand-built server.
+func dialRegisteredTernServer(t *testing.T, srv *Server) ternv1.TernClient {
+	t.Helper()
+
+	gs := grpc.NewServer()
+	require.NoError(t, srv.RegisterGRPC(t.Context(), gs))
+
+	lis, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "localhost:0")
+	require.NoError(t, err)
+	go func() {
+		_ = gs.Serve(lis)
+	}()
+
+	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		utils.CloseAndLog(conn)
+		gs.Stop()
+	})
+	return ternv1.NewTernClient(conn)
 }

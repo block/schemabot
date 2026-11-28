@@ -1,10 +1,12 @@
 package ui
 
 import (
+	"math"
 	"strings"
 	"testing"
 
 	"github.com/block/schemabot/pkg/state"
+	"github.com/block/schemabot/pkg/state/statetest"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -40,15 +42,19 @@ func TestFormatApproxBytes(t *testing.T) {
 	}{
 		{0, "~0 B"},
 		{812, "~812 B"},
-		{1_000, "~1 KB"},
-		{112_640, "~112.6 KB"},
-		{999_949_999, "~999.9 MB"},
-		{999_950_000, "~1 GB"},
+		{1_000, "~1.0 KB"},
+		{112_640, "~113 KB"},
+		{99_949, "~99.9 KB"},
+		{99_950, "~100 KB"},
+		{999_499_999, "~999 MB"},
+		{999_500_000, "~1.0 GB"},
 		{1_130_000_000, "~1.1 GB"},
 		{23_400_000_000, "~23.4 GB"},
-		{999_950_000_000, "~1 TB"},
-		{48_000_000_000_000, "~48 TB"},
-		{999_950_000_000_000, "~1 PB"},
+		{186_000_000_000, "~186 GB"},
+		{186_400_000_000, "~186 GB"},
+		{999_500_000_000, "~1.0 TB"},
+		{48_000_000_000_000, "~48.0 TB"},
+		{999_500_000_000_000, "~1.0 PB"},
 		{-5, "~0 B"},
 	}
 	for _, tt := range tests {
@@ -56,29 +62,43 @@ func TestFormatApproxBytes(t *testing.T) {
 	}
 }
 
-func TestTableStatePriority(t *testing.T) {
-	tests := []struct {
-		state    string
-		expected int
-	}{
-		{state.Task.Running, 0},
-		{state.Task.CuttingOver, 0},
-		{state.Task.WaitingForCutover, 1},
-		{state.Task.Recovering, 1},
-		{state.Task.Pending, 2},
-		{state.Task.Failed, 3},
-		{state.Task.Stopped, 3},
-		{state.Task.Completed, 4},
-		{state.Task.Cancelled, 4},
-		{state.Task.Reverted, 4},
-		{"unknown_state", 2}, // default
-	}
+// A copy line carries the table's planned size after its row counts, and
+// nothing when the plan had no estimate.
+func TestFormatTableSizeClause(t *testing.T) {
+	bytes := int64(23_400_000_000)
+	assert.Equal(t, " · ~23.4 GB", FormatTableSizeClause(&bytes))
+	zero := int64(0)
+	assert.Equal(t, " · ~0 B", FormatTableSizeClause(&zero))
+	assert.Empty(t, FormatTableSizeClause(nil))
+}
 
-	for _, tt := range tests {
-		t.Run(tt.state, func(t *testing.T) {
-			assert.Equal(t, tt.expected, TableStatePriority(tt.state))
-		})
-	}
+// Every task state has a pinned place in the table listing, so a state added
+// to pkg/state fails here until the listing says where it goes. A failure or
+// halt leads, then work in progress, then queued tables, then settled ones.
+// States the priority does not name, and statuses it does not recognize, list
+// with pending.
+func TestTableStatePriority(t *testing.T) {
+	task := state.Task
+	statetest.AssertRanks(t, statetest.Every(t, state.Task), map[string]int{
+		task.Failed:            0,
+		task.FailedRetryable:   1,
+		task.Stopped:           2,
+		task.Cancelled:         3,
+		task.Running:           4,
+		task.CatchingUp:        4,
+		task.Checksumming:      4,
+		task.PostChecksum:      4,
+		task.CuttingOver:       4,
+		task.WaitingForCutover: 5,
+		task.Recovering:        5,
+		task.Pending:           6,
+		task.WaitingForDeploy:  6,
+		task.RevertWindow:      6,
+		task.Reverting:         6,
+		task.Completed:         7,
+		task.Reverted:          7,
+	}, TableStatePriority)
+	assert.Equal(t, 6, TableStatePriority("unknown_state"))
 }
 
 func TestVSchemaStatusLabel(t *testing.T) {
@@ -103,31 +123,6 @@ func TestProgressBarActivity(t *testing.T) {
 	assert.Equal(t, ProgressBarRowCopy(100), bar)
 }
 
-func TestFormatETA(t *testing.T) {
-	tests := []struct {
-		name    string
-		seconds int64
-		want    string
-	}{
-		{"zero", 0, "0s"},
-		{"sub-minute", 45, "45s"},
-		{"exactly a minute", 60, "1m 0s"},
-		{"minutes and seconds", 195, "3m 15s"},
-		{"exactly an hour", 3600, "1h 0m"},
-		{"hours and minutes", 3700, "1h 1m"},
-		{"just under a day", 86399, "23h 59m"},
-		{"exactly a day", 86400, "1d 0h"},
-		{"days and hours", 180000, "2d 2h"},
-		{"multi-week copy", 1814400, "21d 0h"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, FormatETA(tt.seconds))
-		})
-	}
-}
-
 func TestRowCopyDisplayPercent(t *testing.T) {
 	assert.Equal(t, 0, RowCopyDisplayPercent(0, 0))
 	assert.Equal(t, 1, RowCopyDisplayPercent(0, 42))
@@ -136,11 +131,50 @@ func TestRowCopyDisplayPercent(t *testing.T) {
 	assert.Equal(t, 100, RowCopyDisplayPercent(145, 42))
 }
 
+func TestRecoveringCopyingRows(t *testing.T) {
+	assert.True(t, RecoveringCopyingRows(1_000, 0))
+	assert.True(t, RecoveringCopyingRows(1_000, 99))
+	assert.False(t, RecoveringCopyingRows(1_000, 100), "a finished copy is not still copying")
+	assert.False(t, RecoveringCopyingRows(0, 40), "no row total yet, so no copy to report")
+}
+
+func TestChecksumDisplayPercent(t *testing.T) {
+	// No total yet, or nothing verified: an empty bar.
+	assert.Equal(t, 0, ChecksumDisplayPercent(0, 0))
+	assert.Equal(t, 0, ChecksumDisplayPercent(500, 0))
+	assert.Equal(t, 0, ChecksumDisplayPercent(0, 1_000_000))
+
+	// At least 1% once verification has begun, so the bar shows it started.
+	assert.Equal(t, 1, ChecksumDisplayPercent(4, 1_000))
+	assert.Equal(t, 1, ChecksumDisplayPercent(1, 1_000_000))
+
+	// Rounded down, so a checksum in its final stretch never fills the bar.
+	assert.Equal(t, 21, ChecksumDisplayPercent(321_450, 1_466_232))
+	assert.Equal(t, 99, ChecksumDisplayPercent(997_500, 1_000_000))
+	assert.Equal(t, 99, ChecksumDisplayPercent(999_999, 1_000_000))
+	assert.Equal(t, 100, ChecksumDisplayPercent(1_000_000, 1_000_000))
+
+	// A verified count past the estimated total stays at 100%.
+	assert.Equal(t, 100, ChecksumDisplayPercent(1_200_000, 1_000_000))
+}
+
 func TestRowCopyFraction(t *testing.T) {
 	assert.InDelta(t, 45.37, RowCopyFraction(45, 453_700, 1_000_000), 0.0001)
 	assert.InDelta(t, 100, RowCopyFraction(99, 1_100_000, 1_000_000), 0.0001)
 	assert.InDelta(t, 45, RowCopyFraction(45, 0, 0), 0.0001)
 	assert.InDelta(t, 100, RowCopyFraction(145, 0, 0), 0.0001)
+	assert.InDelta(t, 100, RowCopyFraction(100, 1, 200_000), 0.0001, "a copy the engine finished short of its total is done")
+}
+
+// A copy covers the rows it copied, clamped to its total, or the whole total
+// once the engine reports it finished short of the total.
+func TestCopyCoveredRows(t *testing.T) {
+	assert.Equal(t, int64(50_000), CopyCoveredRows(25, 50_000, 200_000))
+	assert.Equal(t, int64(200_000), CopyCoveredRows(100, 1, 200_000))
+	assert.Equal(t, int64(200_000), CopyCoveredRows(100, 0, 200_000))
+	assert.Equal(t, int64(200_000), CopyCoveredRows(100, 250_000, 200_000))
+	assert.Equal(t, int64(0), CopyCoveredRows(0, 0, 200_000))
+	assert.Equal(t, int64(0), CopyCoveredRows(100, 0, 0))
 }
 
 func TestFormatRowCopyPercent(t *testing.T) {
@@ -160,8 +194,14 @@ func TestFormatRowCopyPercent(t *testing.T) {
 	// Capped at 99.99% while copied rows still trail the total: "100.00%"
 	// reads as done, and a copy in its final stretch is not.
 	assert.Equal(t, "99.99%", FormatRowCopyPercent(99, 999_999_999, 1_000_000_000))
-	assert.Equal(t, "99.99%", FormatRowCopyPercent(100, 43_234_523_344, 43_234_523_345))
+	assert.Equal(t, "99.99%", FormatRowCopyPercent(99, 43_234_523_344, 43_234_523_345))
 	assert.Equal(t, "99.99%", FormatRowCopyPercent(99, 99_999, 100_000))
+
+	// An engine reports 100 short of the total only when it declares the copy
+	// finished, as when the copy skipped rows, so the copy reads as done.
+	assert.Equal(t, "100.00%", FormatRowCopyPercent(100, 43_234_523_344, 43_234_523_345))
+	assert.Equal(t, "100.00%", FormatRowCopyPercent(100, 1, 200_000))
+	assert.Equal(t, "100.00%", FormatRowCopyPercent(100, 0, 200_000))
 
 	// Without row counts, the engine's whole-number percent renders clamped;
 	// a copy that has begun with no total falls back to "<1%".
@@ -286,6 +326,35 @@ func TestCodeQuoteIdentifiers(t *testing.T) {
 	}
 }
 
+// An engine-reported statement renders as a single line of bounded width on
+// every surface: line breaks, tabs, and control bytes fold into single spaces,
+// text within the bound passes through untouched, and text past it is cut to
+// exactly the bound with a trailing ellipsis.
+func TestClampStatement(t *testing.T) {
+	atBound := strings.Repeat("x", MaxStatementRunes)
+	tests := []struct {
+		name   string
+		input  string
+		expect string
+	}{
+		{name: "empty", input: "", expect: ""},
+		{name: "plain statement unchanged", input: "CREATE INDEX idx ON t (c)", expect: "CREATE INDEX idx ON t (c)"},
+		{name: "newlines tabs and control bytes fold to one space", input: "CREATE INDEX\r\n\tidx\x1b[31m ON t (c)", expect: "CREATE INDEX idx [31m ON t (c)"},
+		{name: "surrounding whitespace dropped", input: "  ALTER TABLE t ADD c int \n", expect: "ALTER TABLE t ADD c int"},
+		{name: "exactly at the bound passes through", input: atBound, expect: atBound},
+		{name: "one past the bound is cut with an ellipsis", input: atBound + "y", expect: strings.Repeat("x", MaxStatementRunes-1) + "…"},
+		{name: "cut counts runes not bytes", input: strings.Repeat("é", MaxStatementRunes+5), expect: strings.Repeat("é", MaxStatementRunes-1) + "…"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := ClampStatement(tt.input)
+			assert.Equal(t, tt.expect, got)
+			assert.LessOrEqual(t, len([]rune(got)), MaxStatementRunes)
+		})
+	}
+}
+
 // A byte count reads as a magnitude: bytes below a kibibyte, and one decimal
 // place with a binary unit above it, so a table's footprint is scannable.
 func TestFormatBytesBinary(t *testing.T) {
@@ -308,6 +377,57 @@ func TestFormatBytesBinary(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, tt.expect, FormatBytesBinary(tt.input))
+		})
+	}
+}
+
+func TestFormatNumber(t *testing.T) {
+	tests := []struct {
+		name   string
+		input  int64
+		expect string
+	}{
+		{name: "zero", input: 0, expect: "0"},
+		{name: "three digits are not grouped", input: 999, expect: "999"},
+		{name: "first group boundary", input: 1000, expect: "1,000"},
+		{name: "six digits", input: 123456, expect: "123,456"},
+		{name: "seven digits", input: 1234567, expect: "1,234,567"},
+		{name: "largest value", input: math.MaxInt64, expect: "9,223,372,036,854,775,807"},
+		{name: "small negative", input: -999, expect: "-999"},
+		{name: "negative keeps its sign out of the groups", input: -123456, expect: "-123,456"},
+		{name: "negative first group boundary", input: -1000, expect: "-1,000"},
+		{name: "smallest value", input: math.MinInt64, expect: "-9,223,372,036,854,775,808"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.expect, FormatNumber(tt.input))
+		})
+	}
+}
+
+// The engine counts rows inserted during the copy, so rows copied can pass the
+// estimated total. Progress shows the total and says the estimate was exceeded;
+// an unknown total (zero) shows the count as reported.
+func TestRowCopyEstimateHelpers(t *testing.T) {
+	tests := []struct {
+		name         string
+		copied       int64
+		total        int64
+		wantClamped  int64
+		wantExceeded bool
+	}{
+		{name: "copy under the estimate", copied: 400, total: 1000, wantClamped: 400, wantExceeded: false},
+		{name: "copy exactly at the estimate", copied: 1000, total: 1000, wantClamped: 1000, wantExceeded: false},
+		{name: "copy past the estimate", copied: 1200, total: 1000, wantClamped: 1000, wantExceeded: true},
+		{name: "unknown total", copied: 1200, total: 0, wantClamped: 1200, wantExceeded: false},
+		{name: "nothing copied yet", copied: 0, total: 1000, wantClamped: 0, wantExceeded: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.wantClamped, ClampRows(tt.copied, tt.total))
+			assert.Equal(t, tt.wantExceeded, EstimateExceeded(tt.copied, tt.total))
 		})
 	}
 }

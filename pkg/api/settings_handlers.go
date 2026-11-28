@@ -2,11 +2,18 @@ package api
 
 import (
 	"cmp"
-	"encoding/json"
+	"fmt"
 	"net/http"
+	"strings"
+
+	"github.com/block/schemabot/pkg/storage"
 )
 
-// handleSettingsList returns all settings.
+// handleSettingsList returns the operator settings. Rows that components keep
+// for their own state share the settings table but are not settings an
+// operator chooses, so the listing leaves them out; handleSettingsGet still
+// returns one by key. The route matches a single path segment, so a caller
+// percent-encodes a key that contains a slash.
 func (s *Service) handleSettingsList(w http.ResponseWriter, r *http.Request) {
 	settings, err := s.storage.Settings().List(r.Context())
 	if err != nil {
@@ -22,6 +29,9 @@ func (s *Service) handleSettingsList(w http.ResponseWriter, r *http.Request) {
 	}
 	result := make([]settingDTO, 0, len(settings))
 	for _, setting := range settings {
+		if storage.IsComponentStateSettingKey(setting.Key) {
+			continue
+		}
 		result = append(result, settingDTO{Key: setting.Key, Value: setting.Value})
 	}
 
@@ -58,11 +68,19 @@ func (s *Service) handleSettingsGet(w http.ResponseWriter, r *http.Request) {
 
 // handleSettingsSet creates or updates a setting.
 func (s *Service) handleSettingsSet(w http.ResponseWriter, r *http.Request) {
+	// Settings are deployment-wide, so there is no database to scope a grant
+	// to: admin-only. Nothing in the body decides that, so the check runs
+	// before the body is read and a caller who may not write settings gets
+	// the same refusal whatever they sent.
+	if !s.authorizeDirectAdminWrite(w, r, "settings_set") {
+		return
+	}
+
 	var req struct {
 		Key   string `json:"key"`
 		Value string `json:"value"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeStrictJSONBody(r, &req); err != nil {
 		s.writeBodyDecodeError(w, err)
 		return
 	}
@@ -72,9 +90,55 @@ func (s *Service) handleSettingsSet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Settings are deployment-wide, so there is no database to scope a grant
-	// to: admin-only.
-	if !s.authorizeDirectAdminWrite(w, r, "settings_set") {
+	// The key is measured before it is logged or checked further, so an
+	// oversized key is never echoed into the logs or the response.
+	if len(req.Key) > storage.MaxSettingKeyBytes {
+		s.logger.Warn("refused settings write to a key longer than storage holds", "key_bytes", len(req.Key),
+			"max_key_bytes", storage.MaxSettingKeyBytes, "caller", cmp.Or(resolveCaller(r.Context(), ""), "unknown"))
+		s.writeError(w, http.StatusBadRequest,
+			fmt.Sprintf("setting key is %d bytes; the limit is %d bytes", len(req.Key), storage.MaxSettingKeyBytes))
+		return
+	}
+
+	// Storage can treat a key with an accented or full-width letter, or an
+	// invisible character, as naming another key's row. Printable ASCII keys
+	// differ to storage only by letter case, which the check below allows for.
+	if !storage.IsPrintableASCIISettingKey(req.Key) {
+		s.logger.Warn("refused settings write to a key with characters outside printable ASCII", "key", req.Key,
+			"caller", cmp.Or(resolveCaller(r.Context(), ""), "unknown"))
+		s.writeError(w, http.StatusBadRequest,
+			fmt.Sprintf("setting key %q must contain only printable ASCII characters", req.Key))
+		return
+	}
+
+	// Component-state rows share the settings table but belong to the
+	// component that writes them; an operator value there would silently
+	// steer that component, so the API reads them but never writes them.
+	if storage.IsComponentStateSettingKey(req.Key) {
+		s.logger.Warn("refused settings write to a component-state key", "key", req.Key,
+			"caller", cmp.Or(resolveCaller(r.Context(), ""), "unknown"))
+		s.writeError(w, http.StatusBadRequest,
+			fmt.Sprintf("%q is kept by SchemaBot itself and cannot be set through the settings API", req.Key))
+		return
+	}
+
+	// Storage rejects a value past its column, which would reach the caller as
+	// a 500; refuse it here and say what the limit is.
+	if len(req.Value) > storage.MaxSettingValueBytes {
+		s.logger.Warn("refused settings write of a value larger than storage holds", "key", req.Key,
+			"value_bytes", len(req.Value), "max_value_bytes", storage.MaxSettingValueBytes,
+			"caller", cmp.Or(resolveCaller(r.Context(), ""), "unknown"))
+		s.writeError(w, http.StatusBadRequest,
+			fmt.Sprintf("setting value is %d bytes; the limit is %d bytes", len(req.Value), storage.MaxSettingValueBytes))
+		return
+	}
+
+	// PostgreSQL text cannot hold a NUL character, so refuse it on every
+	// dialect rather than answer a 500 on one of them.
+	if strings.IndexByte(req.Value, 0) >= 0 {
+		s.logger.Warn("refused settings write of a value with a NUL character", "key", req.Key,
+			"caller", cmp.Or(resolveCaller(r.Context(), ""), "unknown"))
+		s.writeError(w, http.StatusBadRequest, "setting value contains a NUL character, which storage cannot hold")
 		return
 	}
 
@@ -85,7 +149,9 @@ func (s *Service) handleSettingsSet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.logger.Info("setting updated", "key", req.Key, "value", req.Value,
+	// The value is not logged: a setting can hold anything an operator
+	// stores, and the API response already returns it to the caller.
+	s.logger.Info("setting updated", "key", req.Key, "value_bytes", len(req.Value),
 		"caller", cmp.Or(resolveCaller(r.Context(), ""), "unknown"))
 
 	s.writeJSON(w, http.StatusOK, map[string]any{

@@ -2,6 +2,50 @@
 
 SchemaBot exposes metrics via OpenTelemetry. All metrics are available at `GET /metrics` (Prometheus format) and optionally pushed via OTLP when `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
 
+## Process heartbeat and permanent webhook failures
+
+`schemabot.telemetry.heartbeat` is registered once during telemetry setup and
+observes `1` on every collection, without storage access or event traffic. Its
+Prometheus name is `schemabot_telemetry_heartbeat_ratio`: the exporter adds
+`_ratio` to gauges with unit `1`. Alert on its absence using
+deployment identity from infrastructure tags such as service, deployment `env`,
+tenant, and cluster. `environment="unknown"` remains a process metric attribute;
+apply and command `environment` labels continue to describe the schema target.
+The heartbeat proves metric collection for a live process, not storage, webhook
+processing, every replica, or log ingestion. Inbox snapshot failures retain their
+own counter. Verify the actual exporter names and infrastructure tags before
+activating monitors; do not sum OTLP and OpenMetrics aliases of the same data.
+
+Permanent dispatch failures use the existing `schemabot.webhook.events_total`
+counter with `status="durable_dispatch_failed_permanent"` and `failure_reason`:
+
+| Reason | Meaning |
+| --- | --- |
+| `pr_file_cap` | Typed incomplete PR-file listing; split the PR to make discovery complete |
+| `invalid_payload` | Stored delivery could not be decoded |
+| `unresolved_route` | Stored installation identity is permanently unresolvable |
+| `other` | Any unclassified permanent processing failure |
+
+The reason is emitted only after the lease-guarded permanent-failure write
+succeeds, replacing the prior event increment. Failed writes, lease loss, and
+retries emit no permanent event. Aggregate consumers retain the same metric and
+status; reason labels add no dimensions to the dispatch-duration histogram.
+Exclude only `pr_file_cap` from actionable alerts. Unknown and legacy unlabeled
+failures remain actionable during mixed-version rollout. Metrics are best-effort:
+a crash after persistence can miss a sample; stored deliveries remain authoritative.
+
+The built-in Prometheus exporter retains the counter name
+`schemabot_webhook_events_total`. It exposes the existing remote-command counters
+as `schemabot_remote_control_requests_rejected_total` and
+`schemabot_remote_control_requests_stale_resends_total`. These exceptional counters
+remain absent until an event occurs; absence is not a health signal. Confirm their
+Datadog names after collection mapping before activating alerts.
+
+The paired structured log carries `failure_reason`, delivery `origin`, and the
+existing delivery/repository/PR identifiers. For `origin="organic"`, fix the cause
+and use GitHub Redeliver. For `origin="synthesized"`, use a new head push or re-run
+the SchemaBot check to create fresh work. Origin stays out of the counter labels.
+
 ## Custom Metrics
 
 Every SchemaBot-owned metric emits a non-empty `environment` attribute. Metrics
@@ -11,7 +55,8 @@ available, such as `repository`, `github_app`, and `installation_id`.
 
 | Metric | Type | Attributes | Description |
 |---|---|---|---|
-| `schemabot.plans.total` | Counter | repository, database, environment, status | Total plan operations |
+| `schemabot.telemetry.heartbeat` | Observable gauge | environment | Constant `1` on every collection, including idle processes and storage outages; unit `1` |
+| `schemabot.plans.total` | Counter | repository, database, deployment, environment, status | Plan attempts, each counted once by the API; `success` only once the plan is stored |
 | `schemabot.plan.duration_seconds` | Histogram | repository, database, environment, status | Plan execution time |
 | `schemabot.applies.total` | Counter | repository, database, environment, status | Total apply operations |
 | `schemabot.apply.duration_seconds` | Histogram | repository, database, environment, status | Apply API call time |
@@ -21,27 +66,43 @@ available, such as `repository`, `github_app`, and `installation_id`.
 | `schemabot.source_policy.blocks_total` | Counter | operation, database, environment, reason | Trusted-source plan/apply requests blocked by source policy |
 | `schemabot.pr_command_actor_authorization.total` | Counter | command, database, environment, repository, status, reason | GitHub PR command actor authorization decisions |
 | `schemabot.schema_request.errors_total` | Counter | repository, command, database, environment, reason | Schema request errors by reason |
-| `schemabot.active_applies` | UpDownCounter | database, environment | In-progress applies |
+| `schemabot.active_applies` | UpDownCounter | database, deployment, environment | Applies holding their database: counted from acceptance until the apply settles. A stopped apply stays counted, so a value that stays non-zero can be applies parked on an operator's start or cancel rather than work in flight; a retryable pause is not counted |
 | `schemabot.check_ownership_misses_total` | Counter | operation, repository, database, database_type, environment | Guarded check updates skipped because ownership changed |
 | `schemabot.promotion.config_error_blocks_total` | Counter | repository, database, environment | Applies blocked because the target environment is absent from the configured promotion order |
 | `schemabot.status_check_operations_total` | Counter | operation, status, repository, database, database_type, environment | Status-check storage and GitHub operations |
-| `schemabot.webhook.events_total` | Counter | environment, app_name, event_type, action, repository, status | GitHub webhook events (`action` is omitted for events that carry none; `repository` is omitted for the `repo_not_configured` status — see [Webhook Ownership Rejections](#webhook-ownership-rejections)) |
-| `schemabot.webhook.unregistered_repository_ignored_total` | Counter | environment, app_name, event_type, action, repository | Webhook events ignored because the repository is not configured |
+| `schemabot.webhook.events_total` | Counter | environment, app_name, event_type, action, repository, status, failure_reason | GitHub webhook events (`failure_reason` only on permanent dispatch failures) (`action` is omitted for events that carry none; `repository` is omitted for any delivery from a repository this deployment does not manage: always for `repo_not_configured`, and for other statuses such as `processed`, `ignored` and the `durable_*` statuses when the repository is missing from `repos:` — see [Webhook Ownership Rejections](#webhook-ownership-rejections)) |
+| `schemabot.webhook.unregistered_repository_ignored_total` | Counter | environment, app_name, event_type, action | Webhook events ignored because the repository is not configured (`action` is omitted for events that carry none, such as `push`; no `repository` label: any repository that installs the App can deliver, so the log line for each ignored event names it instead, at warn level, or at debug level for a `push` handled on the request path) |
 | `schemabot.webhook.inbox_depth` | Gauge | environment, state | Durable webhook inbox rows by state |
+| `schemabot.webhook.inbox_claimable_depth` | Gauge | environment | Rows ready to claim now; excludes scheduled work, active leases and exhausted retries. Use max across replicas sharing an inbox. |
 | `schemabot.webhook.inbox_oldest_claimable_age_seconds` | Gauge | environment | Age of the oldest ready-to-claim durable webhook inbox row |
 | `schemabot.webhook.inbox_stuck_processing` | Gauge | environment | Durable webhook inbox rows stuck in processing past the attempt cap |
 | `schemabot.webhook.inbox_stats_collection_failures` | Counter | environment | Failed durable webhook inbox metric snapshots (liveness signal for the inbox gauges) |
+| `schemabot.environment.frozen` | Gauge | environment, scope | `1` while a freeze of this scope is in effect in the environment, else `0`. `scope` is `environment` for a whole-environment freeze and `partial` for one narrowed to some deployments or databases; both are reported for every environment the instance serves, from one snapshot taken every 30s by the database clock, so a scrape never mixes two snapshots. Exported as `schemabot_environment_frozen`. |
+| `schemabot.environment.freeze_open_seconds` | Gauge | environment | Age in seconds of the oldest open-ended freeze in effect, `0` when none is. Planned freezes have an end time and are not counted. Alert on it to catch a forgotten incident freeze. |
+| `schemabot.environment.frozen_collection_failures` | Counter | environment | Failed freeze snapshots (liveness signal for the frozen gauge) |
+| `schemabot.change_gate.refusals` | Counter | environment, gate, checkpoint | Applies, starts and cutovers refused by a change gate, once per blocking gate (`freeze`) |
+| `schemabot.change_gate.overrides` | Counter | environment, gate, checkpoint | Applies, starts and cutovers an approved override request let through a change gate, once per overridden gate |
+| `schemabot.change_gate.errors` | Counter | environment, checkpoint | Change gate checks that failed, refusing the change with a retryable 503 (`start`, `resume`, `cutover`) |
 | `schemabot.webhook.check_suite_recovery_total` | Counter | environment, repository, outcome | Durable check_suite recovery outcomes (`covered`, `synthesized`, `resynthesized`, `already_queued` per candidate PR; `no_pr_at_ingress`, `no_open_pr`, `truncated` per delivery) |
-| `schemabot.webhook.inbox_dispatch_lag_seconds` | Histogram | environment, event_type, repository | Time from webhook receipt to the delivery's first dispatch claim |
+| `schemabot.webhook.inbox_dispatch_lag_seconds` | Histogram | environment, event_type, repository | Time from webhook receipt to the delivery's first dispatch claim (`repository` is omitted for a repository this deployment does not manage, as on `schemabot.webhook.events_total`) |
 | `schemabot.webhook.dispatch_duration_seconds` | Histogram | environment, event_type, outcome | Duration of one durable webhook dispatch claim by outcome (deliberately no repository label — see the ledger note below) |
 | `schemabot.github.requests_total` | Counter | environment, operation, category, resource, status, repository, github_app, installation_id | GitHub API request attempts observed by SchemaBot, including attempts that never produced a response |
+| `schemabot.github.primary_rate_limit_rejections_total` | Counter | environment, operation, resource, github_app, installation_id, origin | Primary quota refusals at HTTP, local prevention, or the configured quota reserve; investigate shared quota usage and blocked work (see guidance below) |
+| `schemabot.github.secondary_rate_limit_cooldown_reports_total` | Counter | environment, operation, resource, github_app, installation_id, disposition | Parsed secondary cooldown decisions, including accepted and exceeded allowances |
+| `schemabot.github.wait_duration_seconds` | Histogram (seconds) | environment, operation, resource, github_app, installation_id, layer, reason | Actual elapsed outer read-retry waits, including cancellation/deadline interruptions |
 | `schemabot.github.pr_file_cap_exceeded_total` | Counter | environment, repository, schema_visible | Auto-plan runs failed closed because the PR changes more files than GitHub will report for a single PR. Deterministic per PR, not an outage. Every over-cap PR gets the same cap-specific blocking check; `schema_visible` records whether the reported files include a schema or config path (`true`: the PR plausibly carries a schema change that needs a smaller PR; `false`: the visible files look like a pure refactor) |
-| `schemabot.github.rate_limit.limit` | Gauge | environment, operation, resource, repository, github_app, installation_id | GitHub primary rate limit for the observed API resource |
-| `schemabot.github.rate_limit.remaining` | Gauge | environment, operation, resource, repository, github_app, installation_id | GitHub primary rate limit requests remaining for the observed API resource |
-| `schemabot.github.rate_limit.used` | Gauge | environment, operation, resource, repository, github_app, installation_id | GitHub primary rate limit requests used for the observed API resource |
+| `schemabot.github.symlink_modes_unread_total` | Counter | environment, repository | Changed paths treated as not symlinks because GitHub refused the diff (or gave no mode for a pure rename), truncated the tree listing, and no configured schema directories bound the paths. Reading them would cost requests per non-schema file (AV-15). A nonzero rate means a symlink-only schema change in that repository may go unplanned; set `allowed_dirs` on every database the repository serves |
+| `schemabot.github.rate_limit.limit` | Observable gauge | environment, operation, resource, repository, github_app, installation_id | GitHub primary rate limit for the observed API resource |
+| `schemabot.github.rate_limit.remaining` | Observable gauge | environment, operation, resource, repository, github_app, installation_id | GitHub primary rate limit requests remaining for the observed API resource |
+| `schemabot.github.rate_limit.observation_age_seconds` | Observable gauge | environment, operation, resource, github_app, installation_id | Age of the latest trustworthy installation snapshot; rises past the export age only when the quota probe cannot read the budget |
+| `schemabot.github.rate_limit.unobserved_installations` | Observable gauge | environment, operation, resource, github_app | Installations serving configured repositories whose core budget is unknown: no fresh snapshot, or the owner's installation could not be resolved. Every App reports 1 from server start until its probe's first pass resolves its targets; a quota gate requires 0 alongside the `remaining` threshold |
+| `schemabot.github.rate_limit.used` | Observable gauge | environment, operation, resource, repository, github_app, installation_id | GitHub primary rate limit requests used for the observed API resource |
 | `schemabot.control_operations_total` | Counter | operation, database, environment, status | Control operations (cutover, stop, start, etc.) |
+| `schemabot.target.probe.total` | Counter | database_type, environment, outcome | Startup connectivity probes of enumerated targets, by outcome. This counter sits below the volume bar in [Does it belong in a metric?](#does-it-belong-in-a-metric) — one observation per target per process start — and earns its place as a deploy-time alert instead: a fleet-wide rollout produces a burst of observations at once, and any non-`success` outcome in that burst is a rotated credential, dropped grant, or unreachable target found before the first schema change reaches it. Alert on `outcome != success` per environment after each deploy. Target is omitted to bound cardinality; the paired warn log names it |
 | `schemabot.remote_control_requests.rejected_total` | Counter | operation, engine, database, deployment, environment | Control requests a remote data plane accepted and its own driver then failed, mirrored back so the operator learns the command never took effect — see [Control Operations](#control-operations) |
 | `schemabot.remote_control_requests.stale_resends_total` | Counter | operation, database, deployment, environment | Retransmissions of a stop/cancel request the data plane accepted but has not consumed past the stale threshold — see [Control Operations](#control-operations) |
+| `schemabot.target.client_evictions.total` | Counter | database_type, environment, reason | Data-plane client generations the target router replaced. `dsn_changed` is a resolver returning a new connection identity for a route (a credential rotation under `dsn_from`); a rate well above the rotation cadence means the resolver's DSN is unstable and clients are being rebuilt per request. `auth_invalid_credentials`, `auth_no_access`, and `auth_no_database` are a routed read failing target authentication on the generation, which the router evicts before its single retry; alert on these as well as `dsn_changed` to see credential failures. Target is omitted to bound cardinality; the paired info log names it |
+| `schemabot.target.auth_retries.total` | Counter | operation, database_type, environment, classification, outcome | Single automatic retries of routed reads after an authentication-classified target failure, by outcome: `success`, `failed`, `resolve_error` (the target could not be re-resolved or its client rebuilt), or `suppressed` (a failed retry armed the route's cooldown and this read returned the failure without retrying). A sustained `failed` or `suppressed` rate means target credentials or grants are unstable; target is omitted to bound cardinality and the paired log names it |
 | `schemabot.remote_apply_dedup_total` | Counter | database, environment, outcome | Idempotency-keyed dispatches replayed against their existing operation on the keyed apply — see [Remote Apply Attaches](#remote-apply-attaches) |
 | `schemabot.remote_apply_attach_total` | Counter | database, environment, outcome | Sibling dispatches resolved into an existing deployment-keyed apply — see [Remote Apply Attaches](#remote-apply-attaches) |
 | `schemabot.remote_apply_key_echo_mismatch_total` | Counter | database, environment | Remote dispatches refused fail-closed because the data plane's accepted response echoed a different operation key than the dispatch derives — see [Remote Apply Attaches](#remote-apply-attaches) |
@@ -58,7 +119,7 @@ available, such as `repository`, `github_app`, and `installation_id`.
 | `schemabot.operator.stuck_pending_scan_failures` | Counter | environment | Failed stuck-pending apply scans (liveness signal for the gauge above) |
 | `schemabot.operator.stranded_operations_reaped_total` | Counter | database, deployment, environment, parent_state | Pending apply operations the reaper settled from an already-settled parent apply. `deployment` is the reaped operation's own. A one-time burst is the historical backlog draining; a climbing rate means a producer is terminalizing parents without settling their children |
 | `schemabot.engine.unrecognized_task_status_total` | Counter | database, database_type, engine, environment | Engine- or data-plane-reported task statuses with no task-state mapping. The fail-open default renders the affected work as Running, so any sustained rate means an engine or data-plane version introduced a status SchemaBot cannot classify — add an explicit mapping in `pkg/state`. The status itself is not an attribute: it is engine-controlled text with no bound on distinct values, and this counter fires only during a mapping gap. The paired drive warn carries the raw status with the task identifiers |
-| `schemabot.storage_schema.destructive_refusals_total` | Counter | table, operation, scope, environment | Destructive storage-schema DDL statements the startup bootstrap (`EnsureSchema`) refused to execute. `scope` says whether the safe clauses of the statement still ran. A nonzero rate means a starting binary's embedded schema no longer declares a table or column that exists in the storage database — expected briefly from older pods during a rolling deploy or rollback. `environment` is always `unknown`: the bootstrap precedes any schema change environment |
+| `schemabot.storage_schema.destructive_refusals_total` | Counter | table, operation, environment | Destructive storage-schema DDL statements the startup bootstrap (`EnsureSchema`) refused to execute. A refused statement does not run at all, so this counts statements the storage schema is still missing. A nonzero rate means a starting binary's embedded schema no longer declares a table, column, index, or constraint that exists in the storage database — expected briefly from older pods during a rolling deploy or rollback. `environment` is always `unknown`: the bootstrap precedes any schema change environment |
 | `schemabot.drop_table.already_absent_total` | Counter | database, environment | DROP TABLE targets that were already absent when the apply reached them |
 | `schemabot.pending_drops.tables_moved_total` | Counter | database, environment | Dropped tables quarantined into the pending drops database |
 | `schemabot.pending_drops.cleanup_dropped_total` | Counter | database, environment | Expired quarantined tables permanently dropped by the cleaner |
@@ -99,7 +160,7 @@ available, such as `repository`, `github_app`, and `installation_id`.
 
 **status** (PR command actor authorization): `allowed`, `denied`, `error`, `skipped`, `unknown`
 
-**reason** (PR command actor authorization): `disabled`, `allowed_admin_team`, `allowed_admin_user`, `allowed_repo_admin_team`, `allowed_repo_admin_user`, `allowed_operator_team`, `allowed_operator_user`, `missing_actor`, `missing_server_config`, `missing_database_config`, `no_configured_principal`, `not_authorized`, `github_error`, `unknown`
+**reason** (PR command actor authorization): `disabled`, `allowed_admin_team`, `allowed_admin_user`, `allowed_repo_admin_team`, `allowed_repo_admin_user`, `allowed_operator_team`, `allowed_operator_user`, `allowed_command_app`, `missing_actor`, `missing_server_config`, `missing_database_config`, `no_configured_principal`, `not_authorized`, `github_error`, `unknown`
 
 **operation** (check ownership): `apply_finished`, `apply_cancelled_finished`, `rollback_finished`
 
@@ -115,33 +176,31 @@ available, such as `repository`, `github_app`, and `installation_id`.
 
 **operation** (locks): `acquire`, `release`
 
-**status** (locks): `success`, `conflict`, `not_found`, `not_owned`, `error`
+**status** (locks): `success`, `conflict`, `not_found`, `not_owned`, `no_acquirer` (a scoped acquire refused because there is no verified acquirer to record; the log line carries the reason), `in_use` (a release that named a lock row kept it because an apply that can still change runs under it; the log line names the apply), `error`
 
 **event_type** (webhooks): `create`, `issues`, `issue_comment`, `pull_request`, `pull_request_review`, `pull_request_review_comment`, `check_run`, `check_suite`, `ping`, `push`
 
 **action** (webhooks): common GitHub actions for the subscribed webhook events, such as `created`, `opened`, `synchronize`, `submitted`, `edited`, `closed`, `requested`, `completed` (omitted for events without actions like `ping` and `push`)
 
-**status** (webhooks): `processed`, `invalid_signature`, `ignored`, `repo_not_configured`, `app_repo_mismatch`, `installation_resolution_failed`, `durable_enqueue_failed`, `durable_command_not_ready`, `durable_command_routing_blocked`, `durable_command_unrouted`, `durable_dispatch_started`, `durable_dispatch_retrying`, `durable_dispatch_failed`, `durable_dispatch_failed_permanent`, `durable_dispatch_completed`, `durable_dispatch_superseded`
+**status** (webhooks): `processed`, `invalid_signature`, `ignored`, `repo_not_configured`, `app_repo_mismatch`, `installation_resolution_failed`, `durable_enqueue_failed`, `durable_command_not_ready`, `durable_command_routing_blocked`, `durable_command_unrouted`, `durable_dispatch_started`, `durable_dispatch_retrying`, `durable_dispatch_quota_reserve_deferred`, `durable_dispatch_rate_limit_deferred`, `durable_dispatch_failed`, `durable_dispatch_failed_permanent`, `durable_dispatch_completed`, `durable_dispatch_superseded`
 
 **state** (webhook inbox): `pending`, `processing`, `failed_retryable`, `completed`, `failed`, `failed_permanent`, `superseded`, `unknown`
 
-**outcome** (webhook dispatch): `completed`, `failed`, `failed_permanent`, `retrying`, `superseded`, `released`, `lease_lost`, `finish_error`, `unknown`
+**outcome** (webhook dispatch): `completed`, `failed`, `failed_permanent`, `retrying`, `quota_reserve_deferred`, `rate_limit_deferred`, `superseded`, `released`, `lease_lost`, `finish_error`, `unknown`
 
-**operation** (GitHub API): `add_comment_reaction`, `create_check_run`, `create_issue_comment`, `create_installation_access_token`, `edit_issue_comment`, `fetch_app_slug`, `fetch_blob`, `fetch_file_content`, `fetch_git_tree`, `fetch_pull_request`, `get_combined_status`, `get_team_membership`, `graphql_minimize_comment`, `graphql_status_check_rollup`, `list_check_runs_for_ref`, `list_pr_files`, `list_reviews`, `list_team_members`, `request_reviewers`, `unknown`, `update_check_run`
+**operation** (GitHub API): `add_comment_reaction`, `compare_commits`, `create_check_run`, `create_installation_access_token`, `create_issue_comment`, `delete_issue_comment`, `edit_issue_comment`, `fetch_app_slug`, `fetch_blob`, `fetch_branch_rules`, `fetch_diff`, `fetch_file_content`, `fetch_git_tree`, `fetch_issue_comment`, `fetch_pull_request`, `fetch_rate_limit`, `fetch_ref`, `fetch_repository`, `fetch_repository_installation`, `get_combined_status`, `get_team`, `get_team_membership`, `graphql_branch_protection`, `graphql_merge_queue_entries`, `graphql_minimize_comment`, `graphql_status_check_rollup`, `graphql_tree_entries`, `list_app_installations`, `list_check_runs_for_ref`, `list_issue_timeline`, `list_matching_refs`, `list_pr_files`, `list_pull_requests`, `list_pull_requests_for_commit`, `list_reviews`, `list_team_members`, `remove_issue_label`, `request_reviewers`, `unknown`, `update_check_run`
 
 **category** (GitHub API): `auth`, `read`, `write`, `unknown`
 
 **resource** (GitHub API): `core`, `graphql`, `search`, `code_search`, `integration_manifest`, `source_import`, `code_scanning_upload`, `actions_runner_registration`, `scim`, `dependency_snapshots`, `dependency_sbom`, `audit_log`
 
-**status** (GitHub API): `success`, `error`, `not_found` (a 404 answer to a read operation — an expected "no" from probes like schemabot.yaml lookups; 404s on auth and write operations stay `error`), `transport_error` (no HTTP response: dial/TLS failure or deadline — the signature of GitHub being unreachable), `cancelled` (SchemaBot cancelled the request itself, e.g. during shutdown), `unknown`
+**status** (GitHub API): `success`, `error`, `not_found` (a 404 answer to a read operation — an expected "no" from probes like schemabot.yaml lookups; 404s on auth and write operations stay `error`), `not_modified` (a 304 answer to a conditional pull request read — the pull request is unchanged, SchemaBot reuses its stored copy, and GitHub does not count the request against the primary rate limit), `transport_error` (no HTTP response: dial/TLS failure or deadline — the signature of GitHub being unreachable), `cancelled` (SchemaBot cancelled the request itself, e.g. during shutdown), `suppressed` (a write SchemaBot refused to send because the repository is `listen_only`; it never reached GitHub), `unknown`
 
-**reason** (operator claim failures): `expire_retryable_error`, `missing_lease_token`, `operation_storage_error`, `missing_operation_lease_token`, `operation_set_list_error`, `operation_set_missing`, `operation_task_inspect_error`, `operation_cutover_storage_error`, `missing_operation_cutover_lease_token`, `operation_cutover_set_list_error`, `operation_cutover_set_invalid`, `operation_parent_load_error`, `operation_parent_missing`, `operation_parent_claim_error`, `operation_parent_not_claimable`, `operation_parent_release_error`, `operation_lease_release_error`, `operation_lease_recheck_error`, `operation_lease_recheck_missing`, `operation_lease_rotated`, `operation_lease_released_by_peer`, `missing_operation_deployment`, `stop_reconciliation_claim_error`, `stop_reconciliation_missing_lease_token`, `operation_projection_claim_error`, `operation_projection_missing_lease_token`, `stranded_reaper_error`, `stranded_task_reaper_error`, `unknown`
+**reason** (operator claim failures): `expire_retryable_error`, `expire_degraded_retry_error`, `missing_lease_token`, `operation_storage_error`, `operation_claim_contention_exhausted`, `missing_operation_lease_token`, `operation_set_list_error`, `operation_set_missing`, `operation_task_inspect_error`, `operation_cutover_storage_error`, `missing_operation_cutover_lease_token`, `operation_cutover_set_list_error`, `operation_cutover_set_invalid`, `operation_parent_load_error`, `operation_parent_missing`, `operation_parent_claim_error`, `operation_parent_not_claimable`, `operation_parent_release_error`, `operation_lease_release_error`, `operation_lease_recheck_error`, `operation_lease_recheck_missing`, `operation_lease_rotated`, `operation_lease_released_by_peer`, `missing_operation_deployment`, `stop_reconciliation_claim_error`, `stop_reconciliation_missing_lease_token`, `operation_projection_claim_error`, `operation_projection_missing_lease_token`, `stranded_reaper_error`, `stranded_task_reaper_error`, `stranded_active_task_reaper_error`, `stranded_control_request_reaper_error`, `branch_reconcile_error`, `unknown`
 
-**reason** (operator resume failures): `missing_deployment`, `no_client`, `resume_error`, `lease_lost`, `retry_budget_exhausted`, `recovery_window_expired`
+**reason** (operator resume failures): `missing_deployment`, `no_client`, `resume_error`, `lease_lost`, `lease_presumed_lost`, `retry_budget_exhausted`, `recovery_window_expired`, `drive_panic`, `drive_stalled`, `operation_no_tasks`, `apply_tasks_not_loaded`, `apply_task_row_missing`, `task_requeue_refused` (storage refused the write putting a task back to `pending` for a retry or a start; the task row stays at rest and the next claim retries the requeue), `task_verdict_refused` (storage refused the write recording a task's terminal outcome; the apply stays active, an operation drive's row is left claimable, and the next claim settles the apply from the stored task rows), `remote_operation_never_starts` (the data plane settled the remote apply a rollout member belongs to before that member started, so it will never run there; the drive settled the member's tasks the way the remote apply settled and the rollout derives its verdict from them), `remote_dispatch_unresolved` (a drive re-sent the dispatch of active work whose remote apply id never reached storage, and the data plane gave no verdict; the apply stays active with its attempt unchanged and the next claim, about once per lease staleness window, re-sends the same idempotency key, so a sustained rate means a data plane that is not answering), `post_terminal_reconcile` (the drive stored the apply's terminal outcome but an answer owed after it, such as completing the pending start, did not land; the operator's post-drive settlement retries it, and the reaper's stranded control-request sweep answers what that settlement could not once the apply is quiescent)
 
-**operation** (storage schema refusals): `alter`, `drop` — the statement types Spirit's unsafe vocabulary can flag
-
-**scope** (storage schema refusals): `split` (a mixed ALTER executed its safe clauses and refused only the destructive remainder), `whole` (nothing in the statement ran — either the whole statement was destructive or its clauses could not be partitioned)
+**operation** (storage schema refusals): `alter`, `drop` — the statement types the plan's linters can flag as unsafe
 
 ### Webhook Ownership Rejections
 
@@ -161,6 +220,22 @@ cardinality. Do not build a query that facets `repo_not_configured` by
 repository; the rejection's debug log line carries the repository name for
 one-off triage. `app_repo_mismatch` does carry `repository`, because a declared
 repository is a bounded set.
+
+The ownership check does not see every unmanaged delivery. It runs only when
+`apps:` is configured, and it is skipped for repository-level webhooks, so in a
+single-App deployment or for a repository-level webhook a delivery from a
+repository missing from `repos:` gets past it. Such a delivery keeps the status
+it would have had, such as `processed` once a handler answers "repository not
+registered" or `ignored` for an event type SchemaBot does not handle, and is
+counted without the `repository` attribute, for the same cardinality reason.
+The same applies to the `durable_enqueue_failed` and `durable_dispatch_*`
+statuses of a closed pull request, which is queued before the allowlist check,
+and to its `schemabot.webhook.inbox_dispatch_lag_seconds` sample. The
+delivery's log line names the repository.
+
+When `repos:` is empty, every repository counts as managed, so every
+repository that sends a delivery keeps its name on the series. List the
+repositories in `repos:` to bound the `repository` attribute.
 
 Both statuses are rejections: the request fails closed with 401 either way, and
 the severity split exists only so a warn-level triage scan stays actionable.
@@ -264,12 +339,95 @@ should be investigated before relying on branch-protection state.
 
 ### GitHub API Usage
 
-`schemabot.github.rate_limit.remaining` is the most direct primary-rate-limit
-signal. Group it by `github_app`, `installation_id`, and `resource` to see which
-GitHub App deployment, installation, and rate-limit bucket is closest to
-exhaustion. The same labels on `schemabot.github.rate_limit.limit` and
-`schemabot.github.rate_limit.used` show the observed budget size and consumption
-for the latest response.
+`schemabot.github.rate_limit.remaining{operation="rate_limit_snapshot"}`
+reports the latest trustworthy installation budget, without a repository label.
+Group by `github_app`, `installation_id`, and `resource`, taking the minimum
+across replicas. Snapshots require a named App, positive installation ID, valid
+remaining/limit headers, and a reset time after the response was received.
+They disappear from collection when older than 120 seconds, and not before:
+a snapshot whose window resets stays exported until a newer reading replaces
+it or it ages out, so a routine hourly reset never turns an installation that
+is being read into an unknown budget. A snapshot is a reading of bounded age,
+not a lower bound on the budget: requests made since it was read, by this
+replica or any other consumer of the installation, are not in it, across a
+reset or not. A headroom threshold should leave room for what the
+installation can spend within the export age. Repeated scrapes,
+local quota refusals and secondary cooldown waits do not refresh observation age.
+Within one window the lowest allowance seen is kept, in any receipt order, even
+when GitHub later reports more; a later response with more remaining still
+refreshes the observation time, so an installation that is read keeps its
+snapshot exported. Expiry follows the latest receipt in the window, and a
+response recorded late never moves it later than its own receipt time. When a
+response reports a different reset time, the one received most recently says
+which window is current, and a new window can increase the allowance. That
+holds when the reset time moves earlier too: GitHub can report one reset time
+and then an earlier one for the rest of the window, and the snapshot follows
+the newer readings instead of ageing out on the first. A response received
+before the current snapshot never replaces it with another window. Each reset
+time that has not yet passed keeps its own lowest allowance, so a window that
+becomes current again still exports the depletion already seen in it, whatever
+order the responses are recorded in. The number of reset times kept per
+installation is bounded; past the bound the least recently reported is dropped.
+
+Webhook traffic refreshes a snapshot from the headers of every response, and
+the server's GitHub quota probe refreshes it while there is no traffic: once a
+minute it reads `GET /rate_limit` for each installation it is responsible for.
+GitHub does not count that read against the budget it reports, and it is
+recorded like any other request, as `operation="fetch_rate_limit"`. An idle
+server therefore keeps exporting its installations' budgets.
+
+The probe is responsible for the installations that serve the App's configured
+repositories. It resolves them on every pass with one installation lookup per
+repository owner (`GET /repos/{owner}/{repo}/installation` through the App
+JWT, which does not spend an installation's budget), so an App that is
+reinstalled is followed to its new installation within a pass. An installation of the App on an account the server
+serves no repository of is not read, so its untouched budget neither stands in
+for a serving installation running low nor fails a quota gate; it exports a
+snapshot only while it has traffic of its own. A server whose config lists no
+repositories may serve any repository, so its probe reads every active
+installation of the App instead (`operation="list_app_installations"`).
+
+`schemabot.github.rate_limit.unobserved_installations` makes a missing budget
+visible. It counts the probe's installations with no snapshot read within the
+export age (a reset does not count: see above), plus
+each configured owner whose installation the probe could not resolve on its
+last pass, plus one when the last pass could not list the App's installations
+at all, plus one when the probe has not reported its targets within the
+snapshot export age (webhook traffic keeps known installations' snapshots
+fresh, so only the targets' own age shows that the probe has stalled). A 404, meaning the App is not installed on that repository, is not
+counted: no installation serves it. Neither is an installation its owner has
+suspended, which cannot mint the token a budget read needs and serves no work
+until it is unsuspended. Because a missing series cannot lower a
+`min`, a headroom gate checks both: `min` of the snapshot `remaining` at or
+above its threshold, and `max` of `unobserved_installations` at 0. Treat no
+data on either query as a failure. The budget read is
+never refused locally for an exhausted primary budget, so an installation that
+has spent its whole budget still reports 0 rather than aging out to unknown;
+secondary cooldowns still apply to it.
+
+Only a server configured with a GitHub App runs the probe, one per App. A server
+without App credentials serves a disabled webhook endpoint and starts no probe,
+so a deployment that only runs schema changes and never talks to GitHub sends
+no probe requests and exports no snapshot. Every replica of a server with an App
+runs its own probe, so the reads scale with replicas: 20 replicas make 20
+installation lookups per owner and 20 budget reads per installation each minute.
+None of those reads spends the core budget. Each replica exports the same budget
+under its own series, so query the snapshot with an aggregation across replicas
+(`min` for headroom), not a single series.
+
+`schemabot.github.rate_limit.observation_age_seconds` continues increasing after
+snapshot expiry. Above 120 seconds the budget is unknown, which means the
+probe could not read it, for example because GitHub was unreachable or the
+installation's token exchange failed. The probe logs a warning naming the installation for each failed read.
+Endpoint heartbeat monitoring independently covers missing scrapes. Missing
+quota must not be interpreted as zero or recovery.
+
+The other operation/repository series on `remaining`, `limit` and `used` retain
+the latest diagnostic response values; they can be stale and must not enter a
+quota paging query. All three are observable gauges, registered once with
+`RegisterGitHubRateLimitMetrics` when installing the global metrics provider;
+provider callbacks own the collection state. Server telemetry registers them
+automatically. Embedders configuring their own provider must register them too.
 
 `schemabot.github.requests_total` is the request-volume signal. Group it by
 `category` to separate ordinary reads from content-generating writes. The
@@ -287,8 +445,9 @@ when a `not_found` rate looks anomalous.
 
 Useful dashboard views:
 
-1. Minimum `schemabot.github.rate_limit.remaining` by `github_app`,
-   `installation_id`, and `resource`.
+1. Minimum `schemabot.github.rate_limit.remaining{operation="rate_limit_snapshot"}` by `github_app`,
+   `installation_id`, and `resource`, next to the maximum
+   `schemabot.github.rate_limit.unobserved_installations` by `github_app`.
 2. Request rate from `schemabot.github.requests_total` by `category`,
    `operation`, and `status`.
 3. Write request rate by `github_app` and `installation_id` to spot
@@ -335,14 +494,16 @@ When a dispatch's idempotency key already maps to an apply, the data plane
 resolves the dispatch by its derived operation key: a matching operation row is
 an idempotent replay (counted on `schemabot.remote_apply_dedup_total`, with
 `outcome` naming the path that resolved the key — `hit`, `conflict_race`,
-`create_race`, or `key_collision_refused`), and a missing row attaches the
+`create_race`, or `key_collision_refused`; `create_race` covers a winner found
+at the create itself and one found after this dispatch's drift check failed
+because the winner had already run the change), and a missing row attaches the
 dispatch as a new sibling
 operation, counted on `schemabot.remote_apply_attach_total`:
 
 | Outcome | Meaning | Operator action |
 |---|---|---|
 | `attached` | A sibling dispatch added its operation and tasks to the deployment's shared keyed apply. | None — this is the normal fan-out event; its rate tracks sharded dispatch volume. |
-| `attach_race` | A concurrent same-operation attach lost the unique-index insert and was resolved to the winner's row. | None in isolation — the dispatch replayed the winner. A sustained rate means a caller is double-dispatching the same operation; the paired info log carries the apply and operation key. |
+| `attach_race` | A concurrent same-operation attach won, found either at the unique-index insert or after this dispatch's drift check failed, and the dispatch was resolved to the winner's row. | None in isolation — the dispatch replayed the winner. A sustained rate means a caller is double-dispatching the same operation; the paired info log carries the apply and operation key. |
 | `terminal_refused` | The shared apply was already terminal, so the attach was refused fail-closed. | Investigate: the deployment's remaining operations cannot join a finished apply. The caller must re-dispatch under a fresh generation; the paired warn log names the apply, its state, and the refused operation key. |
 
 On the control plane, `schemabot.remote_apply_key_echo_mismatch_total` counts
@@ -429,7 +590,7 @@ Reason values:
 
 | Reason | Meaning |
 |---|---|
-| `scoped_lane_disabled` | No database has `operator_groups`; the decision is the plain admin gate. |
+| `scoped_lane_disabled` | No database has `operator_groups` and `freeze.groups` is empty; the decision is the plain admin gate. |
 | `target_unresolved` | The stored plan named by the request failed to load or does not exist, so no target database was available to authorize against. |
 | `admin_allow` | Allowed via deployment `write_groups` membership. |
 | `scoped_allow` | Allowed via the target database's `operator_groups` grant. |
@@ -438,10 +599,13 @@ Reason values:
 | `not_database_operator` | Caller's groups do not match the target database's `operator_groups`. |
 | `environment_not_allowed` | Target environment is outside `operator_environments`. |
 | `missing_database_config` | The target database is not configured. |
+| `freeze_allow` | Freeze write allowed via `freeze.groups` membership. |
+| `not_freeze_admin` | Freeze write denied: caller is in neither `write_groups` nor `freeze.groups`. |
+| `not_freeze_approver` | Freeze override approval denied: caller is not in `freeze.groups`; `write_groups` do not approve. |
 
 Operation names mirror the mutating endpoints (`plan`, `apply`, control
 operations, `lock_acquire`/`lock_release`/`lock_force_release`, and the
-admin-only `checks_*`, `webhook_redrive`, `settings_set`). Unrecognized
+admin-only `checks_*`, `settings_set`, and the freeze writes `freeze_create`/`freeze_lift`/`freeze_override_approve`). Unrecognized
 operation, status, or reason values are recorded as `unknown` to keep
 cardinality bounded. `database` and `environment` use the `unknown` sentinel
 when the operation has no such dimension (admin-only operations have no single
@@ -451,13 +615,12 @@ failed before the target resolved.
 ### Rate Limits
 
 `schemabot.rate_limit_decisions.total` tracks the request-budget decisions made
-by the API's rate-limited endpoints (today `POST /api/pull`). Both outcomes are
-counted, so `decision=limit` has a denominator and a client approaching its
-budget shows up as a rising share of one endpoint's traffic before any request
-is actually refused.
+by `POST /api/pull` and `GET /api/checks/inspect`. Both outcomes are counted, so
+`decision=limit` has a denominator and a client approaching its budget shows up
+as a rising share of one endpoint's traffic before any request is refused.
 
-`scope` says which of the two budgets was consulted, and they answer different
-questions:
+`scope` says which budget was consulted. Pull requests consult both scopes;
+check inspection has only a caller budget.
 
 | Scope | Keyed on | A sustained `limit` rate means |
 |---|---|---|
@@ -470,12 +633,12 @@ per client per database. Every limited request logs both alongside the
 advertised retry delay, so a spike on this counter is triaged from the WARN
 logs, not by slicing the metric.
 
-`environment` arrives in the request body, so it is clamped to a configured
-environment before it is recorded and appears as `unconfigured` otherwise. A
-budget is still keyed on the environment the request named — an unroutable
-request spends budget like any other — so a rising `unconfigured` share means
-clients are asking for environments this server does not serve. The unclamped
-name is in the log.
+`environment` is clamped to a configured environment before it is recorded and
+appears as `unconfigured` otherwise. Pull budgets are still keyed on the
+environment the request named, so a rising `unconfigured` share on that
+endpoint means clients are asking for environments this server does not serve.
+Check inspection validates the environment before recording or spending its
+budget. The unclamped name is in the log.
 
 Budgets are enforced per server process, so a fleet-wide `limit` rate is the sum
 across replicas and the effective ceiling is `replicas ×` the configured rate.
@@ -487,13 +650,18 @@ The `otelhttp` middleware automatically produces standard HTTP metrics for every
 
 | Metric | Type | Attributes | Description |
 |---|---|---|---|
-| `http.server.request.duration` | Histogram | environment, http.request.method, http.response.status_code | Request latency by method and status code |
+| `http.server.request.duration` | Histogram | environment, http.request.method, http.response.status_code, http.route | Request latency by method, status code, and route |
 | `http.server.request.body.size` | Histogram | environment | Request body sizes |
 | `http.server.response.body.size` | Histogram | environment | Response body sizes |
 
 SchemaBot attaches `environment="unknown"` to these process-wide HTTP metrics
 because routing-level request metrics do not belong to one schema change
 environment. Environment-specific operation metrics use the real environment.
+
+`http.route` is the route pattern the request matched, such as
+`/api/history/{database}`, never the request path, so its values are bounded by
+the route table. It is set for requests the auth middleware rejects as well as
+ones it lets through. A request that matches no route omits it.
 
 ## Adding New Metrics
 
@@ -549,3 +717,74 @@ func RecordXxx(ctx context.Context, database, environment, status string) {
 ```
 
 The OTel SDK deduplicates instruments with the same name, so calling `Int64Counter` on every invocation is safe and cheap after the first registration.
+
+## GitHub quota, cooldown reports and retry waiting
+
+HTTP attempt metrics remain unchanged. A primary quota rejection increments
+`primary_rate_limit_rejections_total` once at its producing layer, with
+`origin=http` for an actual quota response, `origin=local` for a prevented
+request, and `origin=reserve` for a schema file, blob, or tree read SchemaBot
+did not send because the installation's core quota was at its configured
+`quota-reserve` (see [GitHub quota reserve](../../docs/configuration.md#github-quota-reserve)).
+A bypass advisory is not a local rejection. Generic permission failures
+remain HTTP errors. HTTP-origin quota rejections intentionally overlap HTTP
+errors; never add these counters together into one error total.
+Quota refusals with a missing or unrecognized resource header still count as
+HTTP-origin rejections with `resource=unknown`; their response handling is unchanged.
+
+Each HTTP-origin primary quota detection also emits a `GitHub primary quota exhausted`
+warning with `repo`, `operation`, `github_app`, `installation_id`, `resource`, and
+`reset_time` (UTC). Local refusals do not emit this warning. Missing or unfamiliar
+resources use `unknown`; requests without repository attribution use `repo=unknown`.
+Repeated HTTP detections can still produce repeated warnings, including for
+unknown buckets that the limiter cannot cache.
+
+On a quota alert, find this warning for the installation/resource and check the
+reset time. The logged repository encountered exhaustion; it is not necessarily
+the repository that consumed the shared budget. Compare `requests_total` volume
+by repository and operation for that installation/resource before exhaustion to
+locate excess traffic, then reduce avoidable requests or repeated backfills. After
+reset, verify fresh successful checks for affected repositories before declaring
+recovery. Keep the rejection counter as the direct alert signal, including
+locally blocked calls; use the warning for investigation context.
+
+Secondary limiter callbacks emit one report with disposition: `accepted`,
+`single_sleep_limit_exceeded`, or `total_sleep_limit_exceeded`. The existing
+five-second per-sleep allowance is unchanged. No total allowance is enabled in
+production; the internal constructor registers its callback together with any
+explicit total allowance. Callers supplying dependency context overrides must
+retain the instrumentation callbacks when overriding allowances.
+
+These are limiter decisions before any sleep. One accepted report can delay
+many callers; shared waiters and cancelled inner sleeps add no reports. Declined
+cooldowns can report repeatedly during one throttling episode. Display report
+counts separately by disposition. Alert tuning initially selects only repeated
+`single_sleep_limit_exceeded` reports; accepted reports stay diagnostic.
+
+`wait_duration_seconds` observes only positive outer waits at `layer=read_retry`,
+with `reason=secondary_rate_limit` for typed secondary errors or
+`reason=transient_error` otherwise. Its count/distribution describe individual
+waits; its sum is aggregate actual caller-seconds and includes interrupted waits.
+A killed process can lose an in-flight observation. Do not infer final logical
+operation failure rates from cooldown reports or outer waits. Retry policy and
+dependency versions are unchanged.
+
+All three instruments omit repository, PR, SHA, reset timestamps and error text.
+Unavailable App/installation/resource/operation identities use explicit `unknown`.
+The Prometheus registry exports the counter names with dots replaced by
+underscores (retaining `_total`), and the histogram as
+`schemabot_github_wait_duration_seconds_{bucket,sum,count}`. Datadog collection
+can rename these; verify each org's counter, sum and count mappings in staging.
+Never sum dotted OTLP and OpenMetrics aliases. Event-driven absence is not a
+health signal; retain heartbeat coverage. Baseline cooldown reports and outer
+waiting separately before choosing warning thresholds. Quota silence alone does
+not prove blocked checks recovered: verify fresh successful work for the same
+installation/resource.
+
+## GitHub branch protection reads
+
+PR target eligibility attributes its bounded non-default-branch reads to the
+existing `schemabot.github.requests_total` operation values `fetch_branch_rules`
+and `graphql_branch_protection`. Default-target PRs make neither request. Compare
+these reads and remaining installation budgets during rollout; a permission
+failure blocks target evaluation and requires fixing the App's read access.
