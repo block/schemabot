@@ -30,23 +30,42 @@ const (
 // PlanRefusalStatus is the FAILED_PRECONDITION status a data plane answers a
 // refused plan with: the refusal's text as the message and, when the refusal
 // names statements in the schema files, those statements as a PlanRefusal
-// detail, both bounded as the constants above say, with what they leave out
-// counted. A caller that predates the detail reads the message alone, which
-// lists the problems that fit.
+// detail, both bounded by BoundPlanRefusal, with what they leave out counted.
+// A caller that predates the detail reads the message alone, which lists the
+// problems that fit.
 func PlanRefusalStatus(message string, problems []engine.PlanProblem) (*status.Status, error) {
-	st := status.New(codes.FailedPrecondition, boundRefusalMessage(message))
+	message, listed, omitted := BoundPlanRefusal(message, problems)
+	st := status.New(codes.FailedPrecondition, message)
 	if len(problems) == 0 {
 		return st, nil
 	}
-	listed := problems[:min(len(problems), maxPlanRefusalProblems)]
 	detailed, err := st.WithDetails(&ternv1.PlanRefusal{
 		Problems: planProblemsToProto(listed),
-		Omitted:  clampCount(len(problems) - len(listed)),
+		Omitted:  clampCount(omitted),
 	})
 	if err != nil {
 		return st, fmt.Errorf("attach %d plan problems to the refusal status: %w", len(problems), err)
 	}
 	return detailed, nil
+}
+
+// BoundPlanRefusal bounds a refusal for an answer that leaves the process, as
+// the constants above say: the message to its first lines that fit, and the
+// problems to the first maxPlanRefusalProblems, each field cut to what a
+// caller shows. It returns how many problems it left out. A refusal already
+// bounded comes back unchanged.
+func BoundPlanRefusal(message string, problems []engine.PlanProblem) (string, []engine.PlanProblem, int) {
+	listed := problems[:min(len(problems), maxPlanRefusalProblems)]
+	bounded := make([]engine.PlanProblem, len(listed))
+	for i, p := range listed {
+		bounded[i] = engine.PlanProblem{
+			File:      cutToBytes(p.File, maxPlanProblemFileBytes),
+			Line:      int(clampLine(p.Line)),
+			Message:   cutToBytes(p.Message, maxPlanProblemMessageBytes),
+			Statement: cutToBytes(p.Statement, maxPlanProblemStatementBytes),
+		}
+	}
+	return boundRefusalMessage(message), bounded, len(problems) - len(listed)
 }
 
 // PlanProblemsFromStatus returns the statements a refused plan's status lists
@@ -81,10 +100,10 @@ func planProblemsToProto(problems []engine.PlanProblem) []*ternv1.PlanProblem {
 	out := make([]*ternv1.PlanProblem, len(problems))
 	for i, p := range problems {
 		out[i] = &ternv1.PlanProblem{
-			File:      cutToBytes(p.File, maxPlanProblemFileBytes),
+			File:      p.File,
 			Line:      clampLine(p.Line),
-			Message:   cutToBytes(p.Message, maxPlanProblemMessageBytes),
-			Statement: cutToBytes(p.Statement, maxPlanProblemStatementBytes),
+			Message:   p.Message,
+			Statement: p.Statement,
 		}
 	}
 	return out
@@ -110,15 +129,21 @@ func boundRefusalMessage(message string) string {
 		size += len(line) + 1
 		kept++
 	}
+	keptText := strings.Join(lines[:kept], "\n")
 	if kept == 0 {
-		return cutToBytes(lines[0], maxPlanRefusalMessageBytes)
+		// The first line alone does not fit: keep as much of it as leaves
+		// room for the count.
+		keptText, kept = cutToBytes(lines[0], budget), 1
 	}
 	omitted := len(lines) - kept
+	if omitted == 0 {
+		return keptText
+	}
 	noun := "lines"
 	if omitted == 1 {
 		noun = "line"
 	}
-	return fmt.Sprintf("%s\n… %d more %s not shown", strings.Join(lines[:kept], "\n"), omitted, noun)
+	return fmt.Sprintf("%s\n… %d more %s not shown", keptText, omitted, noun)
 }
 
 // clampLine narrows a line number to the wire's int32. A line past its range,

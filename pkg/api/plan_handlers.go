@@ -1882,10 +1882,12 @@ func authoredMessage(err error) (string, bool) {
 
 // refusedSchema answers a plan that failed for the declared schema as written
 // with 422 schema_refused, the refusal's own text and the statements it
-// names, and reports whether it did. The text names the remedy, a change to the files or a condition to
-// wait for, and until it is followed planning again gets the same answer. It
-// is the request's answer rather than a server fault, and a client that
-// retries a 5xx would only repeat it.
+// names, and reports whether it did. The text names the remedy, a change to
+// the files or a condition to wait for, and until it is followed planning
+// again gets the same answer. It is the request's answer rather than a server
+// fault, and a client that retries a 5xx would only repeat it. The answer is
+// bounded the way a remote data plane bounds its own, whichever engine
+// refused, so a file set with hundreds of refusals still gets a small body.
 func (s *Service) refusedSchema(w http.ResponseWriter, req PlanRequest, err error) bool {
 	text, ok := schemaRefusalText(err)
 	if !ok {
@@ -1894,6 +1896,8 @@ func (s *Service) refusedSchema(w http.ResponseWriter, req PlanRequest, err erro
 	s.logger.Warn("plan refused for the declared schema as written",
 		"database", req.Database, "environment", req.Environment, "repository", req.Repository, "error", err)
 	problems, omitted := PlanRefusalProblems(err)
+	text, problems, cut := ternconv.BoundPlanRefusal(text, problems)
+	omitted += cut
 	s.writeJSON(w, http.StatusUnprocessableEntity, apitypes.ErrorResponse{
 		Error:           "plan failed: " + text,
 		ErrorCode:       apitypes.ErrCodeSchemaRefused,

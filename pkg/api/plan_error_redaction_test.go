@@ -612,3 +612,36 @@ func TestHandlePlanListsTheRefusedStatements(t *testing.T) {
 		})
 	}
 }
+
+// A local engine that refuses 40 statements, one with a long function body,
+// answers like a remote data plane: the first 25 statements listed, each
+// field cut, the other 15 counted in problems_omitted, and the error text
+// bounded.
+func TestHandlePlanBoundsALocalRefusal(t *testing.T) {
+	var problems []engine.PlanProblem
+	for i := range 40 {
+		problems = append(problems, engine.PlanProblem{
+			File:      "app/orders.sql",
+			Line:      i + 1,
+			Message:   "SchemaBot doesn't manage this function. Remove the statement from the file, and manage the function outside SchemaBot.",
+			Statement: "CREATE FUNCTION f() RETURNS trigger AS $$" + strings.Repeat(" PERFORM 1;", 2000) + " $$ LANGUAGE plpgsql",
+		})
+	}
+	client := &mockTernClient{planErr: &engine.PlanRefusedError{
+		Err: &engine.PlanProblemsError{Problems: problems}, Problems: problems,
+	}}
+	svc := withheldDropService(&capturingPlanStore{}, client)
+
+	rec := postJSON(t, svc.handlePlan, "/api/plan", redactionPlanRequest())
+
+	require.Equal(t, http.StatusUnprocessableEntity, rec.Code, rec.Body.String())
+	var resp apitypes.ErrorResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Len(t, resp.Problems, 25)
+	assert.Equal(t, 15, resp.ProblemsOmitted)
+	assert.Equal(t, 1, resp.Problems[0].Line)
+	assert.Less(t, len(resp.Problems[0].Statement), 300, "a long statement is cut")
+	assert.True(t, strings.HasPrefix(resp.Problems[0].Statement, "CREATE FUNCTION f() RETURNS trigger AS $$"))
+	assert.Less(t, len(resp.Error), 4200, "the error text is bounded")
+	assert.Contains(t, resp.Error, "more lines not shown")
+}

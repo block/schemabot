@@ -114,4 +114,11 @@ func TestPlanRefusalStatusBoundsItsMessage(t *testing.T) {
 	require.NoError(t, err)
 	assert.LessOrEqual(t, len(long.Message()), maxPlanRefusalMessageBytes)
 	assert.True(t, utf8.ValidString(long.Message()), "a single long line is cut on a rune boundary")
+	assert.NotContains(t, long.Message(), "not shown", "nothing follows a single line")
+
+	longFirst, err := PlanRefusalStatus(strings.Repeat("a", maxPlanRefusalMessageBytes-10)+"\n"+lines[1]+"\n"+lines[2], nil)
+	require.NoError(t, err)
+	assert.LessOrEqual(t, len(longFirst.Message()), maxPlanRefusalMessageBytes)
+	assert.True(t, strings.HasSuffix(longFirst.Message(), "\n… 2 more lines not shown"),
+		"a first line too long to keep whole still counts the lines after it")
 }

@@ -609,17 +609,14 @@ func (c *LocalClient) physicalSchemaFiles(schemaFiles schema.SchemaFiles) (schem
 	return physicalFiles, nil
 }
 
-// canonicalizePlanResult rewrites every namespace the engine reported back to
-// the canonical name the caller requested: the planned changes and the two
-// disclosures (existing copies, exempt tables) that name a namespace an
-// operator will go and look at. A plan that only carries a disclosure must
-// canonicalize it too, or the physical name leaks onto the review surface.
 // canonicalizePlanRefusal locates a refusal's statements under the namespaces
 // the schema files declare, not the physical ones the engine planned against,
 // so the files' author finds each statement where it lives in the repository.
 // The refusal's text is rebuilt from the relocated statements and still wraps
 // the engine's errors. Any other error, and a refusal that names no
-// statements, is returned unchanged.
+// statements, is returned unchanged. A statement it cannot relocate fails the
+// plan with an error that quotes the refusal's text but is not a refusal, so
+// it never reads as a file the author can fix.
 func (c *LocalClient) canonicalizePlanRefusal(err error) error {
 	refusal, ok := errors.AsType[*engine.PlanRefusedError](err)
 	if !ok || len(refusal.Problems) == 0 {
@@ -629,11 +626,11 @@ func (c *LocalClient) canonicalizePlanRefusal(err error) error {
 	for i, problem := range refusal.Problems {
 		physical, file, found := strings.Cut(problem.File, "/")
 		if !found {
-			return fmt.Errorf("canonicalize refused statement location %q: the engine named no namespace", problem.File)
+			return fmt.Errorf("canonicalize refused statement location %q: the engine named no namespace; the refusal was: %s", problem.File, err.Error())
 		}
 		canonical, cerr := c.canonicalNamespace(physical)
 		if cerr != nil {
-			return fmt.Errorf("canonicalize refused statement location %q: %w", problem.File, cerr)
+			return fmt.Errorf("canonicalize refused statement location %q: %w; the refusal was: %s", problem.File, cerr, err.Error())
 		}
 		problems[i] = problem
 		problems[i].File = canonical + "/" + file
@@ -648,6 +645,11 @@ func (c *LocalClient) canonicalizePlanRefusal(err error) error {
 	}
 }
 
+// canonicalizePlanResult rewrites every namespace the engine reported back to
+// the canonical name the caller requested: the planned changes and the two
+// disclosures (existing copies, exempt tables) that name a namespace an
+// operator will go and look at. A plan that only carries a disclosure must
+// canonicalize it too, or the physical name leaks onto the review surface.
 func (c *LocalClient) canonicalizePlanResult(result *engine.PlanResult) error {
 	for i := range result.Changes {
 		canonical, err := c.canonicalNamespace(result.Changes[i].Namespace)

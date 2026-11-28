@@ -84,5 +84,6 @@ func TestPlanRefusalNamingAnUnmappedNamespaceFails(t *testing.T) {
 	_, err := client.planWithEngine(t.Context(), &ternv1.PlanRequest{}, "testapp", files)
 
 	require.ErrorContains(t, err, `canonicalize refused statement location "other_schema/orders.sql"`)
+	assert.Contains(t, err.Error(), "the refusal was: SchemaBot can't plan 1 statement", "the error quotes the refusal it could not relocate")
 	assert.False(t, engine.IsPlanRefused(err))
 }
