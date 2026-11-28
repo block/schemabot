@@ -16,7 +16,7 @@ func TestFormatSamplePullShowsTheDownloadAgainstItsSize(t *testing.T) {
 	assert.Equal(t, "1.1 GiB of 2.4 GiB · 45%",
 		formatSamplePull(localdemo.PullProgress{Downloaded: 1_160_000_000, Total: 2_576_980_378, Layers: 12, Fetched: 4}))
 	assert.Equal(t, "0 B of 2.0 GiB · 0%", formatSamplePull(localdemo.PullProgress{Total: 2 * gib, Layers: 12}))
-	assert.Equal(t, "300.0 MiB downloaded", formatSamplePull(localdemo.PullProgress{Downloaded: 300 << 20, Layers: 3}))
+	assert.Equal(t, "300.0 MiB downloaded · 1 of 3 layers", formatSamplePull(localdemo.PullProgress{Downloaded: 300 << 20, Layers: 3, Fetched: 1}))
 	assert.Equal(t, "Unpacking · 7 of 12 layers",
 		formatSamplePull(localdemo.PullProgress{Downloaded: 2 * gib, Total: 2 * gib, Layers: 12, Fetched: 12, Unpacked: 7}))
 }
@@ -48,7 +48,23 @@ func TestSamplePullMilestonesStepByBytesWhenTheSizeIsUnknown(t *testing.T) {
 	for downloaded := int64(0); downloaded < 600<<20; downloaded += 8 << 20 {
 		milestones.observe(localdemo.PullProgress{Downloaded: downloaded, Layers: 2})
 	}
-	assert.Equal(t, "    0 B downloaded\n    256.0 MiB downloaded\n    512.0 MiB downloaded\n", out.String())
+	assert.Equal(t, "    0 B downloaded · 0 of 2 layers\n    256.0 MiB downloaded · 0 of 2 layers\n    512.0 MiB downloaded · 0 of 2 layers\n", out.String())
+}
+
+// Docker gives a layer's size only once it starts downloading it, so the
+// size arrives partway through. The line that first knows it prints at once,
+// and tenths count from there.
+func TestSamplePullMilestonesPrintTheSizeAsSoonAsItIsKnown(t *testing.T) {
+	var out bytes.Buffer
+	milestones := &samplePullMilestones{out: &out}
+	milestones.observe(localdemo.PullProgress{Downloaded: 300 << 20, Layers: 4, Fetched: 1})
+	milestones.observe(localdemo.PullProgress{Downloaded: 310 << 20, Total: 1000 << 20, Layers: 4, Fetched: 1})
+	milestones.observe(localdemo.PullProgress{Downloaded: 320 << 20, Total: 1000 << 20, Layers: 4, Fetched: 1})
+	milestones.observe(localdemo.PullProgress{Downloaded: 400 << 20, Total: 1000 << 20, Layers: 4, Fetched: 2})
+
+	assert.Equal(t, "    300.0 MiB downloaded · 1 of 4 layers\n"+
+		"    310.0 MiB of 1000.0 MiB · 31%\n"+
+		"    400.0 MiB of 1000.0 MiB · 40%\n", out.String())
 }
 
 // The line under a step shows how far its download has come, and goes away

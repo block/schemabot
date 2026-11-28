@@ -5,8 +5,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"log/slog"
-	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -40,9 +38,9 @@ func (p Progress) pull(progress PullProgress) {
 }
 
 // PullProgress is how far an image download has come. Downloaded and Total
-// count compressed bytes over the layers this download fetches. Total is the
-// size the registry lists for those layers, and zero when the registry could
-// not be asked. Layers is how many layers the download fetches, Fetched how
+// count compressed bytes over the layers this download fetches. Total is zero
+// until the daemon has given the size of every layer, which it does as each
+// one starts downloading. Layers is how many layers the download fetches, Fetched how
 // many of those have finished downloading, and Unpacked how many are unpacked.
 type PullProgress struct {
 	Downloaded int64
@@ -61,10 +59,6 @@ func (p PullProgress) Unpacking() bool {
 // pullReportInterval spaces progress reports. The daemon reports each layer
 // many times a second, far more often than anyone can read a changing number.
 const pullReportInterval = 100 * time.Millisecond
-
-// registrySizeTimeout bounds the registry lookup that sizes a download, so a
-// registry that does not answer delays the download itself only briefly.
-const registrySizeTimeout = 10 * time.Second
 
 // pullImage downloads image through the daemon at endpoint, reporting progress
 // as it goes. It uses the credentials the docker CLI would use for the image's
@@ -87,25 +81,8 @@ func pullImage(ctx context.Context, endpoint, image string, report func(PullProg
 		return fmt.Errorf("connect to Docker at %s: %w", endpoint, err)
 	}
 	defer utils.CloseAndLog(docker)
-	version, err := docker.ServerVersion(ctx, client.ServerVersionOptions{})
-	if err != nil {
-		return fmt.Errorf("read Docker version: %w", err)
-	}
 
 	tracker := newPullTracker()
-	// The size is only for display, so a registry that cannot be asked, or is
-	// slow to answer, leaves the download running and reports bytes without a
-	// total.
-	sizeCtx, cancelSize := context.WithTimeout(ctx, registrySizeTimeout)
-	sizes, err := imageLayerSizes(sizeCtx, http.DefaultClient, named, version.Os, version.Arch, creds)
-	cancelSize()
-	if err != nil {
-		slog.Debug("sample image size unavailable; download progress will show bytes without a total",
-			"image", image, "error", err)
-	} else {
-		tracker.sizes = sizes
-	}
-
 	stream, err := docker.ImagePull(ctx, image, client.ImagePullOptions{RegistryAuth: encodedAuth})
 	if err != nil {
 		return fmt.Errorf("pull sample image %s: %w", image, err)
@@ -146,15 +123,13 @@ const (
 // pullTracker folds the daemon's per-layer messages into one progress figure.
 // The daemon names each layer by the first twelve hex digits of its digest.
 type pullTracker struct {
-	// sizes is each layer's compressed size from the registry, by short ID.
-	sizes map[string]int64
 	// layers is where each layer this download fetches has reached.
 	layers map[string]layerState
 	// held is the layers the daemon already holds, which it does not download.
 	held       map[string]bool
 	downloaded map[string]int64
-	// reported is a layer's size as the daemon gave it while downloading, used
-	// when the registry did not list it.
+	// reported is a layer's compressed size, as the daemon gives it once the
+	// layer starts downloading.
 	reported map[string]int64
 }
 
@@ -174,11 +149,6 @@ func (t *pullTracker) observe(message jsonstream.Message) bool {
 	id := message.ID
 	if !isShortLayerID(id) {
 		return false
-	}
-	if t.sizes != nil {
-		if _, listed := t.sizes[id]; !listed {
-			return false
-		}
 	}
 	switch message.Status {
 	case "Already exists":
@@ -227,26 +197,27 @@ func (t *pullTracker) advance(id string, state layerState) bool {
 	return true
 }
 
-// progress sums the layers this download fetches. With sizes from the
-// registry that is every listed layer the daemon does not already hold, from
-// the first message on; without them it is the layers the daemon has
-// announced so far.
+// progress sums the layers this download fetches. The daemon gives a layer's
+// size only once that layer starts downloading, so the total is reported once
+// every layer has started or finished, and stays fixed from then on. A layer
+// small enough to finish between the daemon's reports never gives a size, and
+// adds nothing to either figure.
 func (t *pullTracker) progress() PullProgress {
 	var p PullProgress
-	if t.sizes == nil {
-		for id, state := range t.layers {
-			countLayer(&p, state, t.reported[id], t.downloaded[id])
+	var total int64
+	sized := true
+	for id, state := range t.layers {
+		countLayer(&p, state, t.reported[id], t.downloaded[id])
+		size, known := t.reported[id]
+		if !known && state < layerFetched {
+			sized = false
 		}
-		return p
+		total += size
 	}
-	for id, size := range t.sizes {
-		if t.held[id] {
-			continue
-		}
-		p.Total += size
-		countLayer(&p, t.layers[id], size, t.downloaded[id])
+	if sized && total > 0 {
+		p.Total = total
+		p.Downloaded = min(p.Downloaded, p.Total)
 	}
-	p.Downloaded = min(p.Downloaded, p.Total)
 	return p
 }
 

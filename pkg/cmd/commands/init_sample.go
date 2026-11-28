@@ -257,22 +257,23 @@ func formatSamplePull(p localdemo.PullProgress) string {
 	case p.Total > 0:
 		return fmt.Sprintf("%s of %s · %d%%", ui.FormatBytesBinary(p.Downloaded), ui.FormatBytesBinary(p.Total), p.Downloaded*100/p.Total)
 	default:
-		return ui.FormatBytesBinary(p.Downloaded) + " downloaded"
+		return fmt.Sprintf("%s downloaded · %d of %d layers", ui.FormatBytesBinary(p.Downloaded), p.Fetched, p.Layers)
 	}
 }
 
 // samplePullUnsizedStep is how many bytes apart download progress is printed
-// when the registry did not report the image's size.
+// before Docker has given the image's full size.
 const samplePullUnsizedStep = 256 << 20
 
 // samplePullMilestones prints a download's progress to output that cannot be
-// redrawn in place: every tenth of the download, or every
-// samplePullUnsizedStep bytes when its size is unknown, then once when
-// unpacking starts. The first report prints at once, so the size shows before
-// any of it has arrived.
+// redrawn in place: every samplePullUnsizedStep bytes until Docker has given
+// the image's full size, then at once and every tenth of the download, then
+// once when unpacking starts. The first report prints at once, so the
+// download shows before any of it has arrived.
 type samplePullMilestones struct {
 	out       io.Writer
 	printed   bool
+	sized     bool
 	milestone int64
 	unpacking bool
 }
@@ -288,6 +289,11 @@ func (m *samplePullMilestones) observe(p localdemo.PullProgress) {
 	}
 	milestone := p.Downloaded / samplePullUnsizedStep
 	if p.Total > 0 {
+		if !m.sized {
+			// The size just became known: print it now, and count tenths
+			// from here rather than byte steps.
+			m.sized, m.printed = true, false
+		}
 		milestone = p.Downloaded * 10 / p.Total
 	}
 	if m.printed && milestone <= m.milestone {
