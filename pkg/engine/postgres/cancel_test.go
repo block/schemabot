@@ -244,15 +244,16 @@ func TestCancelReportsACompletionThatBeatTheSignal(t *testing.T) {
 
 // A cancel over a change that has already failed has nothing left to stop: it
 // is accepted, and the failure the change settled on travels with the answer.
-func TestCancelIsAcceptedOverAFailedChange(t *testing.T) {
+func TestCancelIsRefusedOverAFailedChange(t *testing.T) {
 	tracker := &fakeBuildTracker{}
 	eng, drive := runningDrive(t, tracker, true)
 	drive.settleOnSignal(t, tracker, engine.StateFailed)
 
 	result, err := eng.Cancel(t.Context(), cancelRequest())
-	require.NoError(t, err)
-	assert.True(t, result.Accepted)
-	assert.Contains(t, result.Message, "already failed")
+	require.Error(t, err)
+	assert.Nil(t, result)
+	assert.True(t, engine.IsSettledOutcome(err), "a failed change is a settled outcome: %v", err)
+	assert.Contains(t, err.Error(), "failed before the cancel took effect")
 }
 
 // A cancel that arrives after the drive published answers from that result
@@ -263,9 +264,10 @@ func TestCancelAnswersFromATerminalResult(t *testing.T) {
 		state         engine.State
 		wantAccepted  bool
 		wantCompleted bool
+		wantSettled   bool
 	}{
 		{name: "cancelled", state: engine.StateCancelled, wantAccepted: true},
-		{name: "failed", state: engine.StateFailed, wantAccepted: true},
+		{name: "failed", state: engine.StateFailed, wantSettled: true},
 		{name: "completed", state: engine.StateCompleted, wantCompleted: true},
 	}
 	for _, tc := range tests {
@@ -281,6 +283,11 @@ func TestCancelAnswersFromATerminalResult(t *testing.T) {
 			if tc.wantCompleted {
 				require.Error(t, err)
 				assert.True(t, engine.IsAlreadyCompleted(err))
+				return
+			}
+			if tc.wantSettled {
+				require.Error(t, err)
+				assert.True(t, engine.IsSettledOutcome(err))
 				return
 			}
 			require.NoError(t, err)
@@ -776,9 +783,10 @@ func TestCancelDuringCommitFailsClosedOnTheUnknownOutcome(t *testing.T) {
 			eng.markSingleTransactionStep(key)
 			tracker.SetLockHolderWait(&progress.LockHolderWait{PID: 4242, Table: "public.users", Waited: 3 * time.Second, Limit: 30 * time.Second})
 
-			result, err := eng.Cancel(t.Context(), &engine.ControlRequest{ResumeState: &engine.ResumeState{MigrationContext: key}})
-			require.NoError(t, err)
-			assert.True(t, result.Accepted)
+			_, err := eng.Cancel(t.Context(), &engine.ControlRequest{ResumeState: &engine.ResumeState{MigrationContext: key}})
+			require.Error(t, err)
+			assert.True(t, engine.IsSettledOutcome(err), "the unknown outcome is refused as settled, so the failure stands: %v", err)
+			assert.Contains(t, err.Error(), "committed is unknown")
 
 			terminal := pollProgress(t, eng, key)
 			assert.Equal(t, engine.StateFailed, terminal.State)

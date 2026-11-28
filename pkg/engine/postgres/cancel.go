@@ -144,9 +144,10 @@ func (e *Engine) Cancel(ctx context.Context, req *engine.ControlRequest) (*engin
 
 // settledCancel answers a cancel from the terminal result the drive published.
 // A completed change is reported as such so the caller reconciles to the
-// outcome that actually landed; a cancelled or failed change has no work left
-// to stop, so the cancel is accepted over it, carrying the failure detail so
-// the operator sees what the change settled on.
+// outcome that actually landed. A failed change is refused as a settled
+// outcome: the failure, such as a statement whose commit outcome is unknown,
+// is what the operator has to act on, so it stands and the apply is never
+// recorded as cancelled over it.
 func (e *Engine) settledCancel(key string, tracked *trackedApply) (*engine.ControlResult, error) {
 	e.mu.Lock()
 	state, detail, logger, build := tracked.result.State, tracked.result.ErrorMessage, tracked.logger, tracked.cancellableBuild
@@ -160,9 +161,12 @@ func (e *Engine) settledCancel(key string, tracked *trackedApply) (*engine.Contr
 		}
 		return &engine.ControlResult{Accepted: true, Message: "Index build cancelled"}, nil
 	case engine.StateFailed:
-		logger.Info("PostgreSQL cancel accepted over a schema change that had already failed",
+		logger.Info("PostgreSQL cancel refused: the schema change had already failed, and the failure stands",
 			"task_id", key, "detail", detail)
-		return &engine.ControlResult{Accepted: true, Message: "Schema change had already failed before the cancel: " + detail}, nil
+		if detail == "" {
+			return nil, engine.NewSettledOutcomeError("cancel rejected: the PostgreSQL schema change for apply %q failed before the cancel took effect", key)
+		}
+		return nil, engine.NewSettledOutcomeError("cancel rejected: the PostgreSQL schema change for apply %q failed before the cancel took effect: %s", key, detail)
 	default:
 		return nil, fmt.Errorf("cancel PostgreSQL schema change for apply %q: the drive settled in state %q, which cancel has no answer for", key, state)
 	}

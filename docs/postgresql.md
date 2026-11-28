@@ -600,7 +600,7 @@ index it left, once it proves nothing still builds it.
 | The build stopped, but the server would not drop the index concurrently | `cancelled`. The summary names the index, under its quarantine name, for you to drop |
 | The build stopped, but SchemaBot could not tell which index was left | `cancelled`. The summary gives both possible names and the catalog query that finds it |
 | The build finished before the signal landed | Completed |
-| The apply had already failed | `cancelled`, with the failure detail |
+| The apply had already failed, or the cancel ended a commit whose outcome is unknown | `failed`, with the failure detail. The cancel is refused, so the failure stands |
 | The build did not stop within SchemaBot's wait | Still running. The next cancel waits again |
 
 Cleanup has a short time limit of its own, so a slow cleanup cannot turn a

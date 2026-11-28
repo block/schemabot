@@ -2298,6 +2298,51 @@ func TestLocalClient_PendingCancelResolvesPostgresLastStepDecline(t *testing.T) 
 	assert.False(t, standDown, "a resolved decline must not be re-consumed on the next drive claim")
 }
 
+// An operator cancels a PostgreSQL apply while its step commits, and the cancel
+// ends the commit, so whether the statement landed on the server is unknown.
+// The engine refuses the cancel as a settled outcome naming that failure. The
+// drive resolves the request as failed with the engine's reason and keeps
+// going: neither the running step, the step queued behind it, nor the apply is
+// recorded cancelled, so the drive's next poll records the failure that tells
+// the operator to inspect the target. The engine's own tests pin the refusal;
+// this pins the stored state the drive leaves.
+func TestLocalClient_PendingCancelKeepsAPostgresUnknownCommitOutcome(t *testing.T) {
+	apply := &storage.Apply{
+		ID:              42,
+		ApplyIdentifier: "apply-postgres-cancel-during-commit",
+		Database:        "testdb",
+		DatabaseType:    storage.DatabaseTypePostgres,
+		State:           state.Apply.Running,
+	}
+	running := &storage.Task{ID: 7, ApplyID: apply.ID, TaskIdentifier: "task-add-column", State: state.Task.Running}
+	queued := &storage.Task{ID: 8, ApplyID: apply.ID, TaskIdentifier: "task-add-index", State: state.Task.Pending}
+	controlRequests := &testControlRequestStore{requests: []*storage.ApplyControlRequest{{
+		ApplyID:     apply.ID,
+		Operation:   storage.ControlOperationCancel,
+		Status:      storage.ControlRequestPending,
+		RequestedBy: "cli:alice",
+	}}}
+	const reason = `cancel rejected: the PostgreSQL schema change for apply "task-add-column" failed before the cancel took effect: whether the statement for "users" committed is unknown; inspect the target catalog before re-running`
+	eng := &controlCaptureEngine{cancelErr: engine.NewSettledOutcomeError("%s", reason)}
+	client := newPostgresControlTestClientWithEngine(apply, []*storage.Task{running, queued}, controlRequests, eng)
+
+	standDown, err := client.processPendingCancelControlRequest(t.Context(), apply)
+
+	require.NoError(t, err)
+	assert.False(t, standDown, "the drive must keep going and record the engine's failure, not an operator cancel")
+	assert.Equal(t, state.Apply.Running, apply.State, "the apply must be left for the drive's poll to record the failure")
+	assert.Equal(t, state.Task.Running, running.State, "the step whose commit outcome is unknown must not be recorded cancelled")
+	assert.Equal(t, state.Task.Pending, queued.State, "the queued step must not be recorded cancelled over the failure")
+	pending, err := controlRequests.GetPending(t.Context(), apply.ID, storage.ControlOperationCancel)
+	require.NoError(t, err)
+	assert.Nil(t, pending, "the durable cancel request must be resolved, not re-sent on every claim")
+	resolved, err := controlRequests.GetByOperation(t.Context(), apply.ID, storage.ControlOperationCancel)
+	require.NoError(t, err)
+	require.NotNil(t, resolved)
+	assert.Equal(t, storage.ControlRequestFailed, resolved.Status)
+	assert.Equal(t, reason, resolved.ErrorMessage, "the failed request names the unknown outcome and the catalog check")
+}
+
 // An operator cancels a PostgreSQL apply while its first step runs a statement
 // that cannot be interrupted and a second step waits behind it. The cancel
 // stays pending rather than failing, and the wait is put on the apply's
