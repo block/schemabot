@@ -755,15 +755,29 @@ func CallSkipRevertAPI(endpoint, environment, applyID string) (*apitypes.Control
 // ExitWithJSON outputs a JSON error response and exits with code 1.
 // Returns nil so callers can use: return ExitWithJSON(...)
 func ExitWithJSON(code, message string) error {
-	resp := map[string]any{
-		"error": map[string]string{
-			"code":    code,
-			"message": message,
-		},
+	return exitWithJSONError(map[string]any{"code": code, "message": message})
+}
+
+// ExitWithPlanRefusalJSON is ExitWithJSON for a failed plan request. A
+// schema_refused answer also lists, under "problems", each statement the
+// refusal names, with its file, line and what to change, and under
+// "problems_omitted" how many more it names without listing them.
+func ExitWithPlanRefusalJSON(code string, err error) error {
+	detail := map[string]any{"code": code, "message": err.Error()}
+	if apiErr, ok := errors.AsType[*APIError](err); ok && len(apiErr.Problems) > 0 {
+		detail["problems"] = apiErr.Problems
+		if apiErr.ProblemsOmitted > 0 {
+			detail["problems_omitted"] = apiErr.ProblemsOmitted
+		}
 	}
+	return exitWithJSONError(detail)
+}
+
+// exitWithJSONError writes {"error": detail} to stdout and exits with code 1.
+func exitWithJSONError(detail map[string]any) error {
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
-	_ = enc.Encode(resp)
+	_ = enc.Encode(map[string]any{"error": detail})
 	os.Exit(1)
 	return nil // unreachable, but satisfies return type
 }
@@ -899,7 +913,7 @@ func ReleaseLock(endpoint, database, dbType, owner string) error {
 			// that would grant access, so only the ownership error code maps
 			// to ErrLockNotOwned; other denials surface the server's message.
 			if apiErr.Status == http.StatusForbidden && apiErr.ErrorCode == apitypes.ErrCodeLockNotOwned {
-				return ErrLockNotOwned
+				return &lockRefusalError{sentinel: ErrLockNotOwned, response: apiErr}
 			}
 			if apiErr.Status == http.StatusNotFound {
 				return ErrLockNotFound
@@ -928,7 +942,7 @@ func ReleaseLockIfUnused(endpoint, database, dbType, owner string, id int64) err
 	}
 	switch {
 	case apiErr.Status == http.StatusForbidden && apiErr.ErrorCode == apitypes.ErrCodeLockNotOwned:
-		return ErrLockNotOwned
+		return &lockRefusalError{sentinel: ErrLockNotOwned, response: apiErr}
 	case apiErr.Status == http.StatusNotFound:
 		return ErrLockNotFound
 	case apiErr.Status == http.StatusConflict && apiErr.ErrorCode == apitypes.ErrCodeLockReplaced:
@@ -958,17 +972,48 @@ func (e *LockInUseError) Error() string {
 	return fmt.Sprintf("lock is in use by apply %s (%s)", e.Holder.ApplyID, e.Holder.State)
 }
 
-// ForceReleaseLock releases a lock regardless of owner (admin override).
-func ForceReleaseLock(endpoint, database, dbType string) error {
-	err := doSendBody(endpoint, http.MethodDelete, "/api/locks", map[string]any{
+// ForceReleaseLock releases the lock row id regardless of owner (admin
+// override), and only while that row still holds the lock. The caller showed
+// or checked that lock before releasing it, so a lock released and taken
+// again in between is left held and ErrLockReplaced is returned. An id below
+// 1, from a server that does not report lock ids, releases whatever lock is
+// held, as such a server does with every force release. So does a server that
+// reports lock ids but refuses one on a forced release: it has no release
+// pinned to a row, and releases whatever lock is held for every caller.
+func ForceReleaseLock(endpoint, database, dbType string, id int64) error {
+	body := map[string]any{
 		"database":      database,
 		"database_type": dbType,
 		"force":         true,
-	})
+	}
+	if id >= 1 {
+		body["id"] = id
+	}
+	err := doSendBody(endpoint, http.MethodDelete, "/api/locks", body)
+	if id >= 1 && refusesPinnedForceRelease(err) {
+		delete(body, "id")
+		err = doSendBody(endpoint, http.MethodDelete, "/api/locks", body)
+	}
 	if IsNotFound(err) {
 		return ErrLockNotFound
 	}
+	if apiErr, ok := errors.AsType[*APIError](err); ok && apiErr.Status == http.StatusConflict && apiErr.ErrorCode == apitypes.ErrCodeLockReplaced {
+		return &lockRefusalError{sentinel: ErrLockReplaced, response: apiErr}
+	}
 	return err
+}
+
+// pinnedForceRefusal is the refusal a server that predates the pinned forced
+// release answers a forced release naming a lock id with. It carries no error
+// code, so its text is the only way to tell it from any other bad request.
+const pinnedForceRefusal = "id cannot be combined with force"
+
+// refusesPinnedForceRelease reports whether err is a server refusing a forced
+// release because it names a lock id, which that server cannot pin a forced
+// release to.
+func refusesPinnedForceRelease(err error) bool {
+	apiErr, ok := errors.AsType[*APIError](err)
+	return ok && apiErr.Status == http.StatusBadRequest && apiErr.ErrorCode == "" && strings.HasPrefix(apiErr.Message, pinnedForceRefusal)
 }
 
 // GetLock retrieves lock information for a database.
@@ -1005,6 +1050,19 @@ var (
 	ErrLockNotFound = fmt.Errorf("lock not found")
 	ErrLockReplaced = fmt.Errorf("lock was released and taken again since")
 )
+
+// lockRefusalError is a lock sentinel error, such as ErrLockNotOwned, with
+// the server's response kept reachable through Unwrap, so a --json failure
+// still carries the server's error code. It matches its sentinel with
+// errors.Is and prints the sentinel's text.
+type lockRefusalError struct {
+	sentinel error
+	response *APIError
+}
+
+func (e *lockRefusalError) Error() string        { return e.sentinel.Error() }
+func (e *lockRefusalError) Is(target error) bool { return target == e.sentinel }
+func (e *lockRefusalError) Unwrap() error        { return e.response }
 
 // StatusOptions controls the status list request.
 type StatusOptions struct {

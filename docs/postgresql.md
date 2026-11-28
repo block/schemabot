@@ -69,8 +69,8 @@ early release.
 - Creating a table together with its indexes.
 - Adding a foreign key to an existing table, or creating a table that has
   one. See [Foreign keys](#foreign-keys).
-- Dropping a foreign key the schema file left out, after you approve the drop
-  with `--allow-unsafe`. See [Foreign keys](#foreign-keys).
+- Dropping or changing a foreign key, after you approve the drop with
+  `--allow-unsafe`. See [Foreign keys](#foreign-keys).
 - Dropping a table whose schema file was deleted, after you approve the drop
   with `--allow-unsafe`. See [Tables with no schema file](#tables-with-no-schema-file).
 - Adding labels to an existing enum type. See [Enum types](#enum-types).
@@ -86,7 +86,7 @@ early release.
 | `ALTER TABLE` on a table larger than the size limit, unless it only changes the catalog | Blocked, for the same reason |
 | Dropping a foreign key a schema file cannot declare, or one the plan would drop before its replacement is in place | Blocked. See [Foreign keys](#foreign-keys) |
 | Creating an enum type, or removing or reordering its labels | Blocked |
-| `stop`, `start`, `cutover`, deferred cutover, `revert`, `skip-revert` | Not available. Only an index build can be cancelled. See [Unsupported workflow features](#unsupported-workflow-features) |
+| `stop`, `start`, `cutover`, deferred cutover, `revert`, `skip-revert` | Not available. `cancel` is, within the limits in [Control operations](#control-operations). See [Unsupported workflow features](#unsupported-workflow-features) |
 | Some changes to a partitioned table's parent | Refused when the apply runs. See [Partitioned tables](#partitioned-tables) |
 | Row-level security changes and structural changes to one existing table in the same plan | Blocked. See [Row-level security](#row-level-security) |
 | Pulling every table shape | `pull` skips a table it cannot write completely and names it, rather than writing a partial file. `onboard` and `init` add it to `ignore_tables`. See [Schema pull](#schema-pull) |
@@ -216,15 +216,17 @@ If your tables belong to a dedicated owner role, read
 | Row-level security policies on an existing table | Run in one transaction, after you explicitly approve them, because they change who can read rows. See [Row-level security](#row-level-security) |
 | A new table with row-level security | Runs in one transaction: the table, its RLS setting, and its policies, so the table never exists without them. It holds no rows, so it needs no approval. See [Row-level security](#row-level-security) |
 | Adding a foreign key | Runs in two steps: `ADD CONSTRAINT ... NOT VALID`, then `VALIDATE CONSTRAINT`, which checks existing rows while writes continue. See [Foreign keys](#foreign-keys) |
-| Dropping a foreign key | Runs as `DROP CONSTRAINT` after you approve it with `--allow-unsafe`, and the plan names the key. A key the file moves to a new name is dropped only after the new key is added and validated. See [Foreign keys](#foreign-keys) |
+| Dropping a foreign key | Runs as `DROP CONSTRAINT` after you approve it with `--allow-unsafe`, and the plan names the key. It takes a brief `ACCESS EXCLUSIVE` lock on both tables. A key changed under the same name runs as one statement that drops it and adds the new key `NOT VALID`, then `VALIDATE CONSTRAINT`. A key the file moves to a new name is dropped only after the new key is added and validated. See [Foreign keys](#foreign-keys) |
 | Making a column `NOT NULL` | Runs in four steps on a table up to the size limit: a helper `CHECK (column IS NOT NULL) NOT VALID`, `VALIDATE CONSTRAINT`, which checks existing rows while writes continue, `SET NOT NULL`, which uses the validated check instead of scanning, and the helper's drop. If a row holds `NULL`, the validation fails, names the helper, and ends the apply without retrying: a retry cannot pass until the rows change. SchemaBot then removes the helper the apply added, so writes are not checked for `NULL` meanwhile. Fix those rows, then plan and apply again. A helper that was already on the table stays, and the plan starts at its validation. Cancelling the apply removes a helper the apply added the same way. Two cases keep the helper: a plan that also drops a constraint the table had, where SchemaBot keeps every constraint on the table so it never ends up with no rule, and an apply that ran out of retries. The apply log names a kept helper and the statement that drops it |
 | Dropping a column, or a column's `NOT NULL` | Runs after you approve it with `--allow-unsafe`, and the plan names the column. A dropped column's values are deleted, and reverting the file does not bring them back. A dropped `NOT NULL` lets the column hold `NULL`, so putting it back means fixing those rows first. See [Dropping a column or constraint](#dropping-a-column-or-constraint) |
 | Renaming a column in the schema file | Plans as a drop of the old column and an add of the new one, so the old column's values are deleted. To keep them, add the new column, copy the values, and drop the old column in a later change. See [Renaming a column or table](pre-merge-workflow.md#renaming-a-column-or-table) |
 | A table with no schema file, or a deleted file | Runs as `DROP TABLE` after you approve it with `--allow-unsafe`, as on MySQL. Archive tables and `ignore_tables` entries are left alone. See [Tables with no schema file](#tables-with-no-schema-file) |
 
-Once a statement starts, it runs until it commits or its timeout ends it; it
-cannot be paused. An index build is the one change you can cancel while it
-runs. [Unsupported workflow features](#unsupported-workflow-features)
+Once a statement holds its lock, it runs until it commits or its timeout ends
+it; it cannot be paused. A cancel ends an index build while it runs, a step
+still waiting for its lock, and every step that has not started. See
+[Control operations](#control-operations).
+[Unsupported workflow features](#unsupported-workflow-features)
 lists the SchemaBot controls that do not apply to PostgreSQL.
 
 The [reference](#supported-changes) below covers every rule behind this
@@ -564,12 +566,22 @@ you to plan again.
 
 ### Control operations
 
-You can cancel two kinds of change while they run: a concurrent index build on
-an existing table, and a partitioned index build. Every other statement
-commits or fails on its own, so SchemaBot records a cancel of it and then
-declines it. A declined cancel of a `VALIDATE CONSTRAINT` says when the scan
-ends on its own: within `postgres.validate_max_duration`. If the scan runs
-out, the constraint stays `NOT VALID` and still checks new writes.
+A cancel ends the schema change at the first point where it can stop without
+leaving a table half-changed:
+
+- **An index build** stops while it runs: a concurrent build on an existing
+  table, or a partitioned build.
+- **A step waiting for its lock** stops before its statement runs, and the
+  table is unchanged. The step waits while another session holds a lock it
+  needs, and the apply's progress names that session.
+- **Any other running statement** commits or fails on its own. The cancel
+  waits for it, and no step after it starts. If it is the last step, the
+  cancel is declined and the schema change completes.
+
+A cancel that waits says so on the apply's timeline. A declined cancel of a
+`VALIDATE CONSTRAINT` says when the scan ends on its own: within
+`postgres.validate_max_duration`. If the scan runs out, the constraint stays
+`NOT VALID` and still checks new writes.
 
 **How a cancel reaches the build.** SchemaBot signals the build's backend. If
 the signal cannot reach it, for example because the build has not started or
@@ -588,7 +600,7 @@ index it left, once it proves nothing still builds it.
 | The build stopped, but the server would not drop the index concurrently | `cancelled`. The summary names the index, under its quarantine name, for you to drop |
 | The build stopped, but SchemaBot could not tell which index was left | `cancelled`. The summary gives both possible names and the catalog query that finds it |
 | The build finished before the signal landed | Completed |
-| The apply had already failed | `cancelled`, with the failure detail |
+| The apply had already failed, or the cancel ended a commit whose outcome is unknown | `failed`, with the failure detail. The cancel is refused, so the failure stands |
 | The build did not stop within SchemaBot's wait | Still running. The next cancel waits again |
 
 Cleanup has a short time limit of its own, so a slow cleanup cannot turn a
@@ -692,7 +704,9 @@ reason, even when the plan shows them as native:
 
 - A concurrent index build on the parent
 - Adopting an existing index on the parent
-- A `NOT VALID` foreign key, before PostgreSQL 18
+
+Before PostgreSQL 18, the plan itself blocks a `NOT VALID` foreign key on a
+parent.
 
 ### Enum types
 
@@ -925,6 +939,7 @@ plan Check Run fails:
 |---|---|
 | Partitioned, a partition's parent, or in an inheritance hierarchy | The drop reaches tables or rows the plan does not show |
 | Referenced by a foreign key of a table that stays | PostgreSQL refuses the drop without `CASCADE` |
+| Referenced by a foreign key a schema file declares, whether the key is live, changed in the same plan, or new | The key references the table once the plan's other steps run |
 | Referenced by a foreign key in another namespace | Drops in different namespaces have no guaranteed order |
 | Read by a view, a function, a policy, or another object that stays, including another table's default that draws from its sequence | PostgreSQL refuses the drop without `CASCADE` |
 | Owned by a role the engine role cannot act as | Only a table's owner can drop it. The reason gives the grant to run |
@@ -979,10 +994,11 @@ ones it leaves out.
 | Adds a foreign key to an existing table | `ADD CONSTRAINT ... NOT VALID`, then `VALIDATE CONSTRAINT`. Both run |
 | Creates a table that has a foreign key | The `CREATE TABLE`, with the key. It runs |
 | Leaves out a live foreign key | `DROP CONSTRAINT`. It runs after you approve it with `--allow-unsafe` |
+| Changes a live foreign key under the same name, such as adding `ON DELETE CASCADE` | One `DROP CONSTRAINT ..., ADD CONSTRAINT ... NOT VALID` statement, then `VALIDATE CONSTRAINT`. Both run after you approve the drop |
 | Leaves out a live foreign key to a table the same plan drops | The table's drop is blocked, because the plan still counts the key as a reference from a table that stays, and that blocks the whole plan. Leave out the key in one pull request and delete the table's file in the next |
 | Moves a foreign key to a new name | The new key's `ADD CONSTRAINT ... NOT VALID` and `VALIDATE CONSTRAINT`, then the old key's `DROP CONSTRAINT`, so the rows stay checked throughout. All run, and the drop needs `--allow-unsafe` |
 | Changes a foreign key under the same name on a partitioned table, or in a plan that also drops or retypes a column | The old key would be dropped before the new one is in place, so the drop is blocked. Declare the changed key under a new name, or make the column change in its own pull request |
-| Has a foreign key into another namespace | Cannot be declared. The plan stays blocked until the foreign key is removed from the database |
+| Has a foreign key into another namespace, or one that references its own table through a standalone unique index | Cannot be declared. The `DROP CONSTRAINT` is blocked, and so is the plan, until the key is removed from the database |
 
 A file can declare a foreign key only when the referenced table already exists
 in the same namespace and the reference is unqualified. A table the same plan
@@ -1015,9 +1031,18 @@ the apply added the same way.
 **How a dropped key runs.** The `DROP CONSTRAINT` takes `ACCESS EXCLUSIVE` on
 the table and the referenced table, under the 3-second `lock_timeout`, and
 changes only the catalog. Under that lock the apply checks that the key still
-has the definition the plan showed, and drops nothing if it changed. A dropped
-foreign key is usually one the file left out: to keep it, declare it in the
-file and plan again.
+has the definition the plan showed. If another session replaced it after the
+plan, nothing is dropped and the apply tells you to plan again. Reverting the
+pull request that added a key plans this drop.
+
+**When a dropped key is a surprise.** A planned drop is usually a key the file
+left out. To keep it, declare it in the file and plan again.
+
+**A changed key.** One statement drops the old key and adds the new one
+`NOT VALID`, so every write is checked against one or the other. When
+existing rows break the new key, the validation fails and leaves it
+`NOT VALID`, still checking new writes. Fix the rows, and the next plan is
+only the validation.
 
 **Declaring tables that have foreign keys.** `pull` writes them:
 
@@ -1087,14 +1112,12 @@ PostgreSQL targets do not support:
 - **Deferred cutover** (`--defer-cutover`). PostgreSQL DDL has no table swap
   to defer, so the apply is rejected before it is queued.
 - **`stop`, `start`, `cutover`, `revert`, or `skip-revert`.**
-- **`cancel` of anything but an index build.** See
-  [Control operations](#control-operations).
+- **`cancel` of a running statement other than an index build.** The cancel
+  waits for it, as [Control operations](#control-operations) describes.
 
 SchemaBot refuses a `stop` before recording anything, and names what to do
 instead: `cancel` for a lone index build, or following the apply's progress
-for anything else. It records a `cancel` of a statement that is not an index
-build and then declines it. Either way, the apply runs on until it completes
-or fails.
+for anything else. The apply runs on until it completes or fails.
 
 To interrupt a running statement yourself, find its backend in
 `pg_stat_activity` and run `pg_cancel_backend` from your own database session.
@@ -1607,8 +1630,8 @@ bounds, and invalid indexes are described in their own words instead.
 - A namespace cannot be rolled back when one of its managed tables has RLS
   and a foreign key. A schema file cannot declare both on one table yet.
 - The originals carry foreign keys. Rolling back a plan that added a foreign
-  key shows the key's drop as a blocked step, since SchemaBot does not drop
-  foreign keys yet.
+  key plans its `DROP CONSTRAINT`, which runs after you approve it with
+  `--allow-unsafe`.
 - A namespace cannot be rolled back when one of its managed tables has a
   foreign key to or from another namespace, or is referenced by a table the
   plan does not manage.
@@ -1752,7 +1775,7 @@ A declined operation is refused at one of two layers:
 | `engine.Engine.Apply` | Implemented | Starts bounded native DDL or a greenfield create sequence in this process; a concurrent index build runs outside a transaction as PostgreSQL requires. | [`pkg/engine/postgres/apply.go`](../pkg/engine/postgres/apply.go) |
 | `engine.Engine.Progress` | Implemented | Reads the apply record held by this engine instance and augments a running concurrent index build from PostgreSQL's progress view. | [`pkg/engine/postgres/apply.go`](../pkg/engine/postgres/apply.go) |
 | `engine.Engine.Stop` | Typed decline at drive time | A concurrent index build has no resumable midpoint, while other statements commit or fail on their own; the durable request resolves terminally and never settles the apply as stopped or cancelled. | [`pkg/engine/postgres/postgres.go`](../pkg/engine/postgres/postgres.go), [`pkg/tern/local_control.go`](../pkg/tern/local_control.go) |
-| `engine.Engine.Cancel` | Implemented for concurrent and partitioned index builds; typed decline for plain DDL | PostgreSQL can cancel the build backend or its apply context, but plain DDL has no separately managed work to cancel safely. | [`pkg/engine/postgres/cancel.go`](../pkg/engine/postgres/cancel.go) |
+| `engine.Engine.Cancel` | Implemented for concurrent and partitioned index builds, and for a single-transaction step still waiting for its lock; a typed decline for the running step only otherwise, which the drive holds pending until the next step | PostgreSQL can cancel the build backend or its apply context. A step waiting outside the lock queue has not run its statement, so ending its context changes nothing. A statement that holds its lock has no separately managed work to cancel safely, so the cancel takes effect before the next step instead. | [`pkg/engine/postgres/cancel.go`](../pkg/engine/postgres/cancel.go), [`pkg/tern/local_control.go`](../pkg/tern/local_control.go) |
 | `engine.Engine.Start` | Typed decline at drive time | Stop cannot create a stopped engine phase, so there is nothing to resume. | [`pkg/engine/postgres/postgres.go`](../pkg/engine/postgres/postgres.go), [`pkg/tern/local_control.go`](../pkg/tern/local_control.go) |
 | `engine.Engine.Cutover` | Typed decline at drive time | DDL changes the target directly; there is no deferred table swap to trigger. | [`pkg/engine/postgres/postgres.go`](../pkg/engine/postgres/postgres.go), [`pkg/tern/local_control.go`](../pkg/tern/local_control.go) |
 | `engine.Engine.Revert` | Refused at intake; typed decline never reached | Each successful statement commits directly and creates no revert window, so the API refuses the request before any engine is consulted and the driver never enters the state from which it would call the engine. | [`pkg/api/control_handlers.go`](../pkg/api/control_handlers.go), [`pkg/engine/postgres/postgres.go`](../pkg/engine/postgres/postgres.go) |
