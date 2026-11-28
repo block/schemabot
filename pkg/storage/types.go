@@ -312,6 +312,14 @@ const ReviewTimeDeploymentDriftBlockingReason = "review_time_deployment_drift"
 // re-evaluates placement can lift it.
 const NamespacePlacementRefusedBlockingReason = "namespace_placement_refused"
 
+// ReviewTimeBlockingReasons returns the blocking reasons that only a plan which
+// re-evaluates review-time state may lift. A write that did not re-run that
+// evaluation, such as an apply-time plan or a merge gate re-plan failure,
+// leaves a row carrying one of these reasons blocked by it.
+func ReviewTimeBlockingReasons() []string {
+	return []string{ReviewTimeDeploymentDriftBlockingReason, NamespacePlacementRefusedBlockingReason}
+}
+
 // SchemaRemovedAfterApplyStartedBlockingReason is the stable
 // Check.BlockingReason value for a row whose schema change left the PR after
 // an apply started. CompleteForApply keeps a row carrying this reason blocked,

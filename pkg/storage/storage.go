@@ -381,19 +381,26 @@ type CheckStore interface {
 	// Used for cross-PR coordination (blocking other PRs when one is applying).
 	GetByDatabase(ctx context.Context, repo, environment, dbType, database string) ([]*Check, error)
 
-	// GetByTarget returns all stored check state for a target across all
-	// repositories and PRs. The merge gate fan-out uses it: a CLI/gRPC apply
-	// carries no repository, so the fan-out must find every PR whose plan was
-	// computed against the target's previous live schema regardless of repo.
-	GetByTarget(ctx context.Context, environment, dbType, database string) ([]*Check, error)
+	// GetByTarget returns one page of stored check state for a target across
+	// all repositories and PRs: at most limit rows with an id greater than
+	// afterID, in id order. A caller reads every page by passing the last
+	// row's id as the next afterID until a page comes back short. The merge
+	// gate fan-out uses it: a CLI/gRPC apply carries no repository, so the
+	// fan-out must find every PR whose plan was computed against the target's
+	// previous live schema regardless of repo.
+	GetByTarget(ctx context.Context, environment, dbType, database string, afterID int64, limit int) ([]*Check, error)
 
 	// MarkBlockedForFailedRefresh flips stored check state to a blocking
 	// conclusion after a merge gate re-plan failed, so a plan computed
 	// against a schema that has since changed cannot keep passing. The update
 	// is conditional on the head SHA the refresher read: a racing synchronize
-	// that already re-planned a newer commit wins and is preserved. It also
-	// never touches an in-progress apply-owned row — a started apply's
-	// lifecycle stays authoritative. Returns true when the row was flipped.
+	// that already re-planned a newer commit wins and is preserved. It never
+	// touches an apply-owned row, in flight or settled, because the apply's
+	// lifecycle stays authoritative, and it leaves a row blocked for a
+	// review-time reason (ReviewTimeBlockingReasons) blocked by that reason.
+	// Returns true when the row carries a completed blocking conclusion at
+	// this head and no apply owns it, whether this call wrote the block or one
+	// was already stored; false when a newer head or an apply owns the row.
 	MarkBlockedForFailedRefresh(ctx context.Context, check *Check) (bool, error)
 
 	// Delete removes stored check state by ID.
@@ -941,7 +948,11 @@ type MergeGateRequestStore interface {
 	// that other PRs are gated against has moved, and no request exists to
 	// re-plan them. Recovering that case needs an operator to reconcile the
 	// environment, which is why it is deliberately not automated here.
-	FindCompletedAppliesMissingRequest(ctx context.Context, lookback time.Duration) ([]*Apply, error)
+	//
+	// It returns at most limit applies, oldest completion first. The next
+	// sweep pass picks up the rest, since a backfilled apply no longer
+	// matches.
+	FindCompletedAppliesMissingRequest(ctx context.Context, lookback time.Duration, limit int) ([]*Apply, error)
 
 	// TerminateStuckProcessing marks as terminally failed every processing row
 	// whose lease has expired and whose attempts have reached

@@ -116,13 +116,25 @@ func newMergeGateRecordService(storedState string) (*Service, *capturingMergeGat
 }
 
 // TestRecordMergeGateOnlyOnTerminalSuccess verifies that only an apply whose
-// stored state is completed records a merge gate request. A failed, stopped,
-// or cancelled apply can still reopen or resume and reach more cutovers, and
-// requests are unique per apply, so recording at one of those outcomes would
-// fan out too early and never again. A pass that did not derive completed
-// returns before reading storage.
+// stored state is completed records a merge gate request. A failed or stopped
+// apply can still reopen or resume and reach more cutovers, and requests are
+// unique per apply, so recording at one of those outcomes would fan out too
+// early and never again. A pass that derived failed or cancelled reloads the
+// apply only to name it in the log that sibling PRs are not re-planned; any
+// other pass that did not derive completed returns before reading storage.
 func TestRecordMergeGateOnlyOnTerminalSuccess(t *testing.T) {
-	for _, derived := range []string{state.Apply.Running, state.Apply.Failed, state.Apply.Stopped, state.Apply.Cancelled, state.Apply.Reverted} {
+	for _, derived := range []string{state.Apply.Failed, state.Apply.Cancelled} {
+		t.Run("derived "+derived+" records nothing and reloads the apply only for the log", func(t *testing.T) {
+			svc, gateStore, applies := newMergeGateRecordService(derived)
+			svc.OnMergeGateRecorded = func() { t.Error("consumer woken for an apply that ended without completing") }
+
+			svc.recordMergeGateIfApplyResolved(t.Context(), 0, 7, derived)
+
+			assert.Empty(t, gateStore.recorded)
+			assert.Equal(t, 1, applies.gets, "the apply is reloaded once to name it in the log")
+		})
+	}
+	for _, derived := range []string{state.Apply.Running, state.Apply.Stopped, state.Apply.Reverted} {
 		t.Run("derived "+derived+" records nothing and reads nothing", func(t *testing.T) {
 			svc, gateStore, applies := newMergeGateRecordService(state.Apply.Completed)
 			svc.OnMergeGateRecorded = func() { t.Error("consumer woken for a pass that did not derive completed") }
