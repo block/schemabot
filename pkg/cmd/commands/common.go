@@ -764,6 +764,21 @@ func sameLockHeldBefore(before, lock *client.LockInfo) bool {
 	return before != nil && before.Owner == lock.Owner && before.ID == lock.ID
 }
 
+// planErrorsRefusal refuses a plan the server reported errors for. Under JSON
+// output the error itself names each plan error, as the other refusals do
+// there; otherwise the errors are listed on stdout and the error says only
+// that the plan has errors. what names the plan, such as "rollback plan".
+func planErrorsRefusal(what string, planErrors []string, format OutputFormat) error {
+	if format == OutputFormatJSON {
+		return fmt.Errorf("%s has errors: %s", what, strings.Join(planErrors, "; "))
+	}
+	fmt.Println("Errors:")
+	for _, e := range planErrors {
+		fmt.Printf("  - %s\n", e)
+	}
+	return fmt.Errorf("%s has errors", what)
+}
+
 func buildApplyOptions(planResult *apitypes.PlanResponse, deferCutover, deferDeploy, skipRevert, allowUnsafe bool, branch string, watch bool, format OutputFormat) map[string]string {
 	options := make(map[string]string)
 	isPlanetScale := planResult != nil && state.IsPlanetScaleEngine(planResult.Engine)
@@ -772,7 +787,7 @@ func buildApplyOptions(planResult *apitypes.PlanResponse, deferCutover, deferDep
 	}
 	// TUI mode: defer deploy so the user can review the deploy request diff
 	// on PlanetScale before triggering. Non-interactive modes auto-deploy.
-	if isPlanetScale && (deferDeploy || (watch && format == OutputFormatInteractive)) {
+	if isPlanetScale && (deferDeploy || (watch && format.interactive())) {
 		options["defer_deploy"] = "true"
 	}
 	if skipRevert {

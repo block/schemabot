@@ -651,8 +651,8 @@ type controlWatch struct {
 // where in the command's output the watch began.
 const controlWatchMarker = "[watching]\n"
 
-// stubControlWatch stands in for the terminal watch that start and release
-// follow by default. It records every watch entered and prints
+// stubControlWatch stands in for the interactive watch that apply, rollback,
+// start and release open. It records every watch entered and prints
 // controlWatchMarker in place of the progress display.
 func stubControlWatch(t *testing.T) *[]controlWatch {
 	t.Helper()

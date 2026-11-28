@@ -263,6 +263,22 @@ func TestRollbackJSONOutput(t *testing.T) {
 		assert.Equal(t, []string{"POST /api/rollback/plan", "GET /api/status", "GET /api/locks/shop/mysql", "POST /api/locks/acquire", "POST /api/apply"}, requests())
 	})
 
+	t.Run("a plan with errors is refused in the error", func(t *testing.T) {
+		t.Setenv("SCHEMABOT_TOKEN", "fictional-rollback-test")
+		erroredPlan := indexPlan
+		erroredPlan.Errors = []string{"orders: column `status` no longer exists", "refunds: table is missing"}
+		endpoint, requests, applyOptions := rollbackAPIServer(t, erroredPlan)
+		var runErr error
+		output := captureStdout(func() {
+			cmd := RollbackCmd{ApplyID: "apply-example-90", Environment: "production", AutoApprove: true, Output: OutputFormatJSON}
+			runErr = cmd.Run(t.Context(), &Globals{Endpoint: endpoint})
+		})
+		require.EqualError(t, runErr, "rollback plan has errors: orders: column `status` no longer exists; refunds: table is missing")
+		assert.NotContains(t, output, "Errors:")
+		assert.Equal(t, []string{"POST /api/rollback/plan", "GET /api/status"}, requests())
+		assert.Empty(t, applyOptions())
+	})
+
 	t.Run("an unsafe rollback is refused in the error", func(t *testing.T) {
 		t.Setenv("SCHEMABOT_TOKEN", "fictional-rollback-test")
 		endpoint, requests, applyOptions := rollbackAPIServer(t, dropPlan)
@@ -331,6 +347,33 @@ func TestRollbackWatchesInLogAndJSONFormats(t *testing.T) {
 		output, _, runErr := run(t, state.Apply.Failed, OutputFormatJSON)
 		require.Error(t, runErr, output)
 	})
+}
+
+// A watched rollback in the interactive format, including one built without
+// its format flag's default, opens the interactive watcher and defers a
+// PlanetScale deploy so the operator can review the deploy request first, as
+// apply does.
+func TestRollbackInteractiveWatchDefersThePlanetScaleDeploy(t *testing.T) {
+	plan := apitypes.PlanResponse{PlanID: "plan-example-rollback", Database: "shop", DatabaseType: "mysql", Environment: "production", Engine: "planetscale",
+		Changes: []*apitypes.SchemaChangeResponse{{Namespace: "shop", TableChanges: []*apitypes.TableChangeResponse{{TableName: "orders", ChangeType: "alter", DDL: "ALTER TABLE `orders` ADD INDEX `idx_status` (`status`);"}}}}}
+	for name, format := range map[string]OutputFormat{"interactive": OutputFormatInteractive, "no format set": ""} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("SCHEMABOT_TOKEN", "fictional-rollback-test")
+			watches := stubControlWatch(t)
+			endpoint, _, applyOptions := rollbackAPIServer(t, plan)
+			var runErr error
+			output := captureStdout(func() {
+				cmd := RollbackCmd{ApplyID: "apply-example-90", Environment: "production", AutoApprove: true, Watch: true, Output: format}
+				runErr = cmd.Run(t.Context(), &Globals{Endpoint: endpoint})
+			})
+			require.NoError(t, runErr, output)
+			submitted := applyOptions()
+			require.Len(t, submitted, 1)
+			assert.Equal(t, "true", submitted[0]["defer_deploy"])
+			require.Len(t, *watches, 1, "the interactive watcher opens on the rollback")
+			assert.Equal(t, "apply-example-91", (*watches)[0].applyID)
+		})
+	}
 }
 
 // An interactive watch defers a PlanetScale deploy so the operator can review

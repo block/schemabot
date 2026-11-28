@@ -56,11 +56,7 @@ func (cmd *RollbackCmd) Run(ctx context.Context, g *Globals) error {
 
 	// Check for errors
 	if len(planResult.Errors) > 0 {
-		fmt.Println("Errors:")
-		for _, e := range planResult.Errors {
-			fmt.Printf("  - %s\n", e)
-		}
-		return fmt.Errorf("rollback plan has errors")
+		return planErrorsRefusal("rollback plan", planResult.Errors, cmd.Output)
 	}
 
 	// Check if there are any changes (DDL or VSchema)

@@ -1622,8 +1622,9 @@ $ echo $?
 1
 ```
 
-`apply -o json` controls its progress stream; it is not a single JSON response
-for the entire command, which also prints the plan and other messages.
+`apply -o json` and `rollback -o json` control their progress stream; it is not
+a single JSON response for the entire command, which also prints the plan and
+other messages.
 `progress --json` prints one snapshot of the change and never opens the
 interactive watcher.
 
