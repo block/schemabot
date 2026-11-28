@@ -755,15 +755,29 @@ func CallSkipRevertAPI(endpoint, environment, applyID string) (*apitypes.Control
 // ExitWithJSON outputs a JSON error response and exits with code 1.
 // Returns nil so callers can use: return ExitWithJSON(...)
 func ExitWithJSON(code, message string) error {
-	resp := map[string]any{
-		"error": map[string]string{
-			"code":    code,
-			"message": message,
-		},
+	return exitWithJSONError(map[string]any{"code": code, "message": message})
+}
+
+// ExitWithPlanRefusalJSON is ExitWithJSON for a failed plan request. A
+// schema_refused answer also lists, under "problems", each statement the
+// refusal names, with its file, line and what to change, and under
+// "problems_omitted" how many more it names without listing them.
+func ExitWithPlanRefusalJSON(code string, err error) error {
+	detail := map[string]any{"code": code, "message": err.Error()}
+	if apiErr, ok := errors.AsType[*APIError](err); ok && len(apiErr.Problems) > 0 {
+		detail["problems"] = apiErr.Problems
+		if apiErr.ProblemsOmitted > 0 {
+			detail["problems_omitted"] = apiErr.ProblemsOmitted
+		}
 	}
+	return exitWithJSONError(detail)
+}
+
+// exitWithJSONError writes {"error": detail} to stdout and exits with code 1.
+func exitWithJSONError(detail map[string]any) error {
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
-	_ = enc.Encode(resp)
+	_ = enc.Encode(map[string]any{"error": detail})
 	os.Exit(1)
 	return nil // unreachable, but satisfies return type
 }

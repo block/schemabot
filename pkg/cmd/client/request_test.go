@@ -111,6 +111,30 @@ func TestDoPostIntoErrorStatusReturnsAPIError(t *testing.T) {
 	assert.Contains(t, apiErr.Message, "not in its revert window")
 }
 
+// A schema_refused answer's problems reach the caller with the error, so
+// plan --json can list each refused statement.
+func TestAPIErrorCarriesTheRefusedStatements(t *testing.T) {
+	srv := controlStatusServer(t, http.StatusUnprocessableEntity, `{
+		"error": "plan failed: SchemaBot can't plan 1 statement in the schema files.",
+		"error_code": "schema_refused",
+		"problems": [{"file": "app/orders.sql", "line": 2, "message": "SchemaBot doesn't manage this comment.", "statement": "COMMENT ON TABLE orders IS 'orders'"}],
+		"problems_omitted": 3
+	}`)
+
+	err := doPostInto(srv.URL, "/api/plan", map[string]string{"database": "orders"}, &struct{}{})
+
+	var apiErr *APIError
+	require.ErrorAs(t, err, &apiErr)
+	assert.Equal(t, apitypes.ErrCodeSchemaRefused, apiErr.ErrorCode)
+	assert.Equal(t, []apitypes.PlanProblem{{
+		File:      "app/orders.sql",
+		Line:      2,
+		Message:   "SchemaBot doesn't manage this comment.",
+		Statement: "COMMENT ON TABLE orders IS 'orders'",
+	}}, apiErr.Problems)
+	assert.Equal(t, 3, apiErr.ProblemsOmitted)
+}
+
 // An error message is printed to the operator's terminal as is, so the
 // escape sequences a server or a proxy in front of it put in one are removed
 // first, from a JSON error and from a raw body alike.
