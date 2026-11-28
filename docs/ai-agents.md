@@ -105,8 +105,8 @@ formatted for a terminal.
 |---|---|
 | `databases`, `status`, `progress`, `list-plans`, `logs`, `locks`, `plan`, `pull`, `init`, `settings`, `freeze list`, `freeze show`, `freeze override`, `checks show` | `--json` |
 
-`apply -o json` streams progress as the change runs rather than returning a
-single JSON document. `progress --json` prints one snapshot and never opens
+`apply -o json` and `rollback -o json` stream progress as the change runs
+rather than returning a single JSON document. `progress --json` prints one snapshot and never opens
 the interactive watcher.
 
 For more output options, see

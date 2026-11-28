@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
@@ -219,4 +220,51 @@ func TestRollbackCmd_BlockedPlanRefusesBeforeLock(t *testing.T) {
 	assert.NotContains(t, output, "Do you want to apply this rollback?")
 	assert.Equal(t, []string{"POST /api/rollback/plan", "GET /api/status"}, requests())
 	assert.Empty(t, applyOptions())
+}
+
+// A rollback with -o json and --no-watch ends its stdout with the submitted
+// apply as one JSON object, as apply does, so a script reads the new apply ID
+// without parsing text. An unsafe rollback under -o json is refused with an
+// error that names each unsafe change and the command that allows it, since
+// JSON output prints no warning block.
+func TestRollbackJSONOutput(t *testing.T) {
+	indexPlan := apitypes.PlanResponse{PlanID: "plan-example-rollback", Database: "shop", DatabaseType: "mysql", Environment: "production",
+		Changes: []*apitypes.SchemaChangeResponse{{Namespace: "shop", TableChanges: []*apitypes.TableChangeResponse{{TableName: "orders", ChangeType: "alter", DDL: "ALTER TABLE `orders` ADD INDEX `idx_status` (`status`);"}}}}}
+	dropPlan := apitypes.PlanResponse{PlanID: "plan-example-rollback", Database: "shop", DatabaseType: "mysql", Environment: "production",
+		Changes: []*apitypes.SchemaChangeResponse{{Namespace: "shop", TableChanges: []*apitypes.TableChangeResponse{{TableName: "refunds", ChangeType: "drop", DDL: "DROP TABLE `refunds`;"}}}}}
+
+	t.Run("submission ends stdout with the new apply", func(t *testing.T) {
+		t.Setenv("SCHEMABOT_TOKEN", "fictional-rollback-test")
+		endpoint, requests, _ := rollbackAPIServer(t, indexPlan)
+		var runErr error
+		output := captureStdout(func() {
+			cmd := RollbackCmd{ApplyID: "apply-example-90", Environment: "production", AutoApprove: true, Output: OutputFormatJSON}
+			runErr = cmd.Run(t.Context(), &Globals{Endpoint: endpoint})
+		})
+		require.NoError(t, runErr)
+		lines := strings.Split(strings.TrimSpace(output), "\n")
+		var submitted map[string]string
+		require.NoError(t, json.Unmarshal([]byte(lines[len(lines)-1]), &submitted), output)
+		assert.Equal(t, map[string]string{"apply_id": "apply-example-91", "database": "shop", "environment": "production"}, submitted)
+		assert.NotContains(t, output, "Rollback started")
+		assert.Equal(t, []string{"POST /api/rollback/plan", "GET /api/status", "GET /api/locks/shop/mysql", "POST /api/locks/acquire", "POST /api/apply"}, requests())
+	})
+
+	t.Run("an unsafe rollback is refused in the error", func(t *testing.T) {
+		t.Setenv("SCHEMABOT_TOKEN", "fictional-rollback-test")
+		endpoint, requests, applyOptions := rollbackAPIServer(t, dropPlan)
+		var runErr error
+		output := stripAnsi(captureStdout(func() {
+			cmd := RollbackCmd{ApplyID: "apply-example-90", Environment: "production", AutoApprove: true, Output: OutputFormatJSON}
+			runErr = cmd.Run(t.Context(), &Globals{Endpoint: endpoint})
+		}))
+		require.Error(t, runErr)
+		assert.NotErrorIs(t, runErr, ErrSilent)
+		assert.Contains(t, runErr.Error(), "1 unsafe change(s) detected")
+		assert.Contains(t, runErr.Error(), "refunds: DROP TABLE removes all data")
+		assert.Contains(t, runErr.Error(), "rollback apply-example-90 -e production --allow-unsafe")
+		assert.NotContains(t, output, "Apply blocked")
+		assert.Equal(t, []string{"POST /api/rollback/plan", "GET /api/status"}, requests())
+		assert.Empty(t, applyOptions())
+	})
 }
