@@ -83,7 +83,11 @@ func (cmd *InitCmd) prepareSample(ctx context.Context, g *Globals) error {
 		if !cmd.JSON {
 			milestones := &samplePullMilestones{out: os.Stdout}
 			progress = localdemo.Progress{
-				Step: func(stage string) { fmt.Println("  " + stage) },
+				Step: func(stage string) {
+					// Each download prints its own milestones from the start.
+					milestones.reset()
+					fmt.Println("  " + stage)
+				},
 				Pull: milestones.observe,
 			}
 		}
@@ -276,6 +280,12 @@ type samplePullMilestones struct {
 	sized     bool
 	milestone int64
 	unpacking bool
+}
+
+// reset starts a new download's milestones. A Vitess setup can download two
+// images, and the second must print its own progress and unpacking.
+func (m *samplePullMilestones) reset() {
+	*m = samplePullMilestones{out: m.out}
 }
 
 func (m *samplePullMilestones) observe(p localdemo.PullProgress) {

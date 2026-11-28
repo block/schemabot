@@ -126,3 +126,13 @@ func TestEncodeRegistryAuthMatchesTheDockerCLI(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, registry.AuthConfig{ServerAddress: "https://index.docker.io/v1/", IdentityToken: "identity"}, decode(token))
 }
+
+// Only a socket or named pipe is pulled through the API client. A tcp
+// endpoint can need its context's TLS certificates, which only the docker CLI
+// reads.
+func TestSocketEndpointIsOnlyASocketOrPipe(t *testing.T) {
+	assert.True(t, socketEndpoint("unix:///var/run/docker.sock"))
+	assert.True(t, socketEndpoint("npipe:////./pipe/docker_engine"))
+	assert.False(t, socketEndpoint("tcp://127.0.0.1:2376"))
+	assert.False(t, socketEndpoint("tcp://localhost:2375"))
+}

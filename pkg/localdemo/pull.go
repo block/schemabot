@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -64,6 +65,17 @@ const pullReportInterval = 100 * time.Millisecond
 // as it goes. It uses the credentials the docker CLI would use for the image's
 // registry, so a download counts against the same account as a docker pull.
 func pullImage(ctx context.Context, endpoint, image string, report func(PullProgress)) error {
+	if !socketEndpoint(endpoint) {
+		// A tcp endpoint can need its Docker context's TLS certificates, which
+		// the API client does not read from the context store. The docker CLI
+		// does, so it downloads the image, without byte-level progress.
+		slog.Debug("pulling sample image through the docker CLI; its progress is not shown",
+			"image", image, "endpoint", endpoint)
+		if _, err := run(ctx, nil, "pull", image); err != nil {
+			return fmt.Errorf("pull sample image %s: %w", image, err)
+		}
+		return nil
+	}
 	named, err := reference.ParseNormalizedNamed(image)
 	if err != nil {
 		return fmt.Errorf("parse sample image %s: %w", image, err)
@@ -238,6 +250,12 @@ func countLayer(p *PullProgress, state layerState, size, downloaded int64) {
 		p.Unpacked++
 		p.Downloaded += max(size, downloaded)
 	}
+}
+
+// socketEndpoint reports whether endpoint is a local socket or named pipe,
+// which the API client reaches with no settings beyond the address.
+func socketEndpoint(endpoint string) bool {
+	return strings.HasPrefix(endpoint, "unix://") || strings.HasPrefix(endpoint, "npipe://")
 }
 
 func isShortLayerID(id string) bool {

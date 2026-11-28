@@ -67,6 +67,24 @@ func TestSamplePullMilestonesPrintTheSizeAsSoonAsItIsKnown(t *testing.T) {
 		"    400.0 MiB of 1000.0 MiB · 40%\n", out.String())
 }
 
+// A setup that downloads two images prints the second's progress and
+// unpacking from its start, rather than counting on from the first.
+func TestSamplePullMilestonesStartOverForEachDownload(t *testing.T) {
+	var out bytes.Buffer
+	milestones := &samplePullMilestones{out: &out}
+	const total = 100 << 20
+	milestones.observe(localdemo.PullProgress{Downloaded: total, Total: total, Layers: 2, Fetched: 1})
+	milestones.observe(localdemo.PullProgress{Downloaded: total, Total: total, Layers: 2, Fetched: 2})
+	milestones.reset()
+	milestones.observe(localdemo.PullProgress{Total: 2 * total, Layers: 3})
+	milestones.observe(localdemo.PullProgress{Downloaded: 2 * total, Total: 2 * total, Layers: 3, Fetched: 3})
+
+	assert.Equal(t, "    100.0 MiB of 100.0 MiB · 100%\n"+
+		"    Unpacking 2 layers\n"+
+		"    0 B of 200.0 MiB · 0%\n"+
+		"    Unpacking 3 layers\n", out.String())
+}
+
 // The line under a step shows how far its download has come, and goes away
 // when the next step starts.
 func TestInitProgressShowsADetailUnderTheCurrentStepOnly(t *testing.T) {
