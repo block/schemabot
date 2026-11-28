@@ -157,6 +157,16 @@ func (s *mergeGateRequestStore) ClaimNext(ctx context.Context, owner string, lea
 		return nil, fmt.Errorf("load claimed merge gate request %d: %w", id, err)
 	}
 
+	// The highest id visible now bounds which siblings this claim may
+	// coalesce. Ids are allocated at insert and a request is inserted only
+	// after its apply completed, so every request at or below this id belongs
+	// to an apply that finished before the claim, and therefore before the
+	// fan-out that follows it.
+	var coalesceThroughID int64
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM merge_gate_requests`).Scan(&coalesceThroughID); err != nil {
+		return nil, fmt.Errorf("read coalesce cutoff for merge gate request %d: %w", req.ID, err)
+	}
+
 	leaseToken := uuid.NewString()
 	now := time.Now()
 	leaseExpiresAt := now.Add(leaseDuration)
@@ -185,21 +195,28 @@ func (s *mergeGateRequestStore) ClaimNext(ctx context.Context, owner string, lea
 	req.LeaseExpiresAt = &leaseExpiresAt
 	req.RetryAfter = nil
 	req.UpdatedAt = now
+	req.CoalesceThroughID = coalesceThroughID
 
 	return req, nil
 }
 
-func (s *mergeGateRequestStore) PendingForTarget(ctx context.Context, environment, databaseType, databaseName string, excludeID int64) ([]*storage.MergeGateRequest, error) {
-	environment = storage.CanonicalKey(environment)
-	databaseType = storage.CanonicalKey(databaseType)
-	databaseName = storage.CanonicalKey(databaseName)
+func (s *mergeGateRequestStore) PendingForTarget(ctx context.Context, claimed *storage.MergeGateRequest) ([]*storage.MergeGateRequest, error) {
+	if claimed == nil {
+		return nil, fmt.Errorf("pending merge gate requests: claimed request is required")
+	}
+	if claimed.CoalesceThroughID <= 0 {
+		return nil, fmt.Errorf("pending merge gate requests for request %d: no coalesce cutoff; the request did not come from ClaimNext", claimed.ID)
+	}
+	environment := storage.CanonicalKey(claimed.Environment)
+	databaseType := storage.CanonicalKey(claimed.DatabaseType)
+	databaseName := storage.CanonicalKey(claimed.DatabaseName)
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT `+mergeGateColumns+`
 		FROM merge_gate_requests
 		WHERE environment = ? AND database_type = ? AND database_name = ?
-		  AND state = ? AND id != ?
+		  AND state = ? AND id != ? AND id <= ?
 		ORDER BY created_at, id
-	`, environment, databaseType, databaseName, storage.MergeGatePending, excludeID)
+	`, environment, databaseType, databaseName, storage.MergeGatePending, claimed.ID, claimed.CoalesceThroughID)
 	if err != nil {
 		return nil, fmt.Errorf("query pending merge gate requests for %s/%s in %s: %w",
 			databaseType, databaseName, environment, err)

@@ -3659,6 +3659,12 @@ type MergeGateRequest struct {
 	CompletedAt    *time.Time
 	CreatedAt      time.Time
 	UpdatedAt      time.Time
+	// CoalesceThroughID is set by ClaimNext and is not stored. It is the
+	// highest request id that existed when the claim committed. A request is
+	// recorded only after its apply completed, so every request at or below
+	// this id belongs to an apply the claimed fan-out already sees.
+	// PendingForTarget coalesces only those.
+	CoalesceThroughID int64
 }
 
 // WebhookEvent is a durable inbox row for one SCM/webhook delivery.
