@@ -2909,16 +2909,16 @@ func (s *Service) logUnrecordedMergeGate(ctx context.Context, driverID int, appl
 	const msg = "operator: apply ended without completing; no merge gate request recorded, so sibling PR checks against the target are not re-planned and must be re-run if the apply changed the schema"
 	apply, err := s.storage.Applies().Get(ctx, applyID)
 	if err != nil {
-		s.logger.Info(msg, "driver", driverID, "derived_state", derivedState,
+		s.logger.Warn(msg, "driver", driverID, "derived_state", derivedState,
 			"error", fmt.Errorf("reload apply %d for log identifiers: %w", applyID, err))
 		return
 	}
 	if apply == nil {
-		s.logger.Info(msg, "driver", driverID, "derived_state", derivedState,
+		s.logger.Warn(msg, "driver", driverID, "derived_state", derivedState,
 			"error", fmt.Errorf("reload apply %d for log identifiers: %w", applyID, storage.ErrApplyNotFound))
 		return
 	}
-	s.logger.Info(msg, append(apply.LogAttrs(), "driver", driverID, "derived_state", derivedState)...)
+	s.logger.Warn(msg, append(apply.LogAttrs(), "driver", driverID, "derived_state", derivedState)...)
 }
 
 // operationLeaseVerdict is what a pre-drive lease re-check concluded. The three
