@@ -3,6 +3,7 @@
 package postgres
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/block/pg-sprite/pkg/schemadiff"
@@ -62,4 +63,40 @@ CREATE INDEX groups_area_idx ON groups (area);`,
 			assert.Contains(t, err.Error(), tc.statement)
 		})
 	}
+}
+
+// An event trigger on the target fires on the planner's scratch replay too,
+// and can raise any SQLSTATE with any text, including data its owners keep
+// private. When such code rejects a statement of the file, the refusal is
+// SchemaBot's own text naming the SQLSTATE and the fix, and the raised
+// message stays in the cause, which only the server log records.
+func TestEnginePlanRefusalKeepsAMessageCodeRaisedOutOfTheRefusalText(t *testing.T) {
+	dsn, db := testutil.StartPostgres(t, "plan_desired_statement_raised_test")
+	_, err := db.ExecContext(t.Context(), `CREATE TABLE public.groups (id bigint PRIMARY KEY, area text NOT NULL);
+		CREATE FUNCTION public.refuse_index() RETURNS event_trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			RAISE EXCEPTION 'customer secret@example.com' USING ERRCODE = '22023';
+		END $$;
+		CREATE EVENT TRIGGER refuse_index ON ddl_command_end WHEN TAG IN ('CREATE INDEX') EXECUTE FUNCTION public.refuse_index()`)
+	require.NoError(t, err)
+
+	req := &engine.PlanRequest{
+		Database: "plan_desired_statement_raised_test",
+		SchemaFiles: schema.SchemaFiles{"public": {Files: map[string]string{"groups.sql": `CREATE TABLE groups (id bigint PRIMARY KEY, area text NOT NULL);
+CREATE INDEX groups_area_idx ON groups (area);`}}},
+		Credentials: &engine.Credentials{DSN: dsn},
+	}
+
+	_, err = New().Plan(t.Context(), req)
+	require.Error(t, err)
+	require.True(t, engine.IsPlanRefused(err), "code rejecting a statement of the file is a plan refusal: %v", err)
+	assert.ErrorIs(t, err, schemadiff.ErrDesiredStatementRejected)
+	refusal, ok := errors.AsType[*engine.PlanRefusedError](err)
+	require.True(t, ok)
+	text, authored := refusal.AuthoredText()
+	assert.False(t, authored, "the refusal is SchemaBot's own text")
+	assert.Contains(t, text, "raised SQLSTATE 22023")
+	assert.Contains(t, text, "pgsprite_scratch_")
+	assert.NotContains(t, text, "secret")
+	assert.Contains(t, err.Error(), "secret@example.com", "the raised message stays in the cause for the server log")
 }

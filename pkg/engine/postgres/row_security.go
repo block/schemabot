@@ -11,6 +11,7 @@ import (
 	"github.com/block/pg-sprite/pkg/plan"
 	"github.com/block/pg-sprite/pkg/schemadiff"
 	"github.com/block/pg-sprite/pkg/statement"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/block/schemabot/pkg/engine"
@@ -76,6 +77,11 @@ func planRowSecurityTableDefinition(ctx context.Context, pool *pgxpool.Pool, nam
 // which also carries its schema change runner, so the sentinels are named here
 // until a lighter pg-sprite package exports a predicate over that set.
 func plannerRefusal(err error) error {
+	if code, ok := desiredStatementRaisedByCode(err); ok {
+		return &engine.PlanRefusedError{Err: engine.OperatorErrorf(err,
+			"code on the database, such as an event trigger, raised SQLSTATE %s while SchemaBot planned a statement of the schema file in a schema named %s<suffix>; its message is in the server log. Have the code allow DDL in a schema whose name starts with %s, then plan again",
+			code, scratchSchemaPrefix, scratchSchemaPrefix)}
+	}
 	switch {
 	case errors.Is(err, statement.ErrMultipleCreateTables),
 		errors.Is(err, statement.ErrDisallowedStatement),
@@ -94,6 +100,30 @@ func plannerRefusal(err error) error {
 		return &engine.PlanRefusedError{Err: err}
 	}
 	return err
+}
+
+// desiredStatementRaisedByCode returns the SQLSTATE of a rejected statement
+// of the schema file that code on the database raised rather than the
+// server itself, and whether err is one. The server reports where such an
+// error was raised, as the function and line that raised it, and leaves
+// that context empty for an error it raises running the statement. The
+// raised message is written by the target's owners and can carry anything,
+// so the refusal renders SchemaBot's own text and the message stays in the
+// cause, which only the server log records. A raise with P0001 or P0004 is
+// refused before the planner's error reaches here (databaseCodeRefusal);
+// this covers any other SQLSTATE code chose to raise.
+func desiredStatementRaisedByCode(err error) (string, bool) {
+	if !errors.Is(err, schemadiff.ErrDesiredStatementRejected) {
+		return "", false
+	}
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return "", false
+	}
+	if pgErr.Where == "" {
+		return "", false
+	}
+	return pgErr.Code, true
 }
 
 // referencedTableRemedy names the fix for a foreign key the planner cannot
