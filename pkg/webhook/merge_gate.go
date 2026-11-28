@@ -76,6 +76,7 @@ const (
 	mergeGateOutcomeSkippedPRClosed   = "skipped_pr_closed"
 	mergeGateOutcomeSkippedNotManaged = "skipped_not_managed"
 	mergeGateOutcomeSkippedSuperseded = "skipped_superseded"
+	mergeGateOutcomeSkippedCurrent    = "skipped_current"
 )
 
 // StartMergeGateProcessor starts the background driver that consumes
@@ -301,6 +302,7 @@ func (h *Handler) driveClaimedMergeGate(ctx context.Context, store storage.Merge
 		pending = nil
 	}
 	siblings := h.coveredMergeGateSiblings(req, pending)
+	req.CoveredThroughID = coveredThroughID(req, siblings)
 
 	runCtx, cancelRun := context.WithCancel(ctx)
 	stopHeartbeat := h.startMergeGateHeartbeat(runCtx, req, cancelRun)
@@ -470,6 +472,18 @@ func (h *Handler) fanOutMergeGate(ctx context.Context, req *storage.MergeGateReq
 				"apply_id", req.ApplyIdentifier, "repo", check.Repository, "pr", check.PullRequest,
 				"environment", req.Environment, "database_type", req.DatabaseType,
 				"database", req.DatabaseName)
+			continue
+		}
+		if plannedThroughCoveredRequests(check, req) {
+			// A plan that started after every covered apply completed already
+			// stored this result, so re-planning would compute the same thing.
+			// This also keeps a retry to the siblings that failed.
+			h.logger.Info("merge gate skipping sibling PR whose stored plan already reflects the schema change",
+				"apply_id", req.ApplyIdentifier, "repo", check.Repository, "pr", check.PullRequest,
+				"environment", req.Environment, "database_type", req.DatabaseType,
+				"database", req.DatabaseName, "planned_through_request_id", check.PlannedThroughRequestID,
+				"covered_through_request_id", req.CoveredThroughID)
+			metrics.RecordMergeGatePROutcome(ctx, req.DatabaseName, req.Environment, mergeGateOutcomeSkippedCurrent)
 			continue
 		}
 		targets = append(targets, check)
@@ -653,7 +667,7 @@ func (h *Handler) refreshPRPlanForTarget(ctx context.Context, req *storage.Merge
 		return h.blockCheckForFailedRefresh(prCtx, client, req, check,
 			fmt.Errorf("verify shared schema ignore lists: %w", err))
 	}
-	planProto, planResp, err := h.executePlanProtoWithTransientRetry(prCtx, planReq, repo, pr)
+	planProto, planResp, planOrder, err := h.executePlanProtoWithTransientRetry(prCtx, planReq, repo, pr)
 	if err != nil {
 		return h.blockCheckForFailedRefresh(prCtx, client, req, check,
 			fmt.Errorf("re-plan against changed schema: %w", err))
@@ -662,6 +676,7 @@ func (h *Handler) refreshPRPlanForTarget(ctx context.Context, req *storage.Merge
 	// Roll up every deployment's diff against the refreshed plan so drift on a
 	// non-primary deployment fails the check closed, exactly as at review time.
 	drift, _ := h.reviewTimeDrift(prCtx, planReq, planProto, planResp, repo, pr)
+	drift.planOrder = planOrder
 	if drift.admissionErr != nil {
 		return h.blockCheckForFailedRefresh(prCtx, client, req, check,
 			fmt.Errorf("admit re-planned rollout: %w", drift.admissionErr))
@@ -706,6 +721,13 @@ func (h *Handler) refreshPRPlanForTarget(ctx context.Context, req *storage.Merge
 			"environment", req.Environment, "database_type", req.DatabaseType,
 			"database", req.DatabaseName, "planned_head_sha", schemaResult.HeadSHA)
 		metrics.RecordMergeGatePROutcome(ctx, req.DatabaseName, req.Environment, mergeGateOutcomeSkippedPRClosed)
+		return nil
+	case planCheckSupersededByNewerPlan:
+		h.logger.Info("merge gate re-plan not stored: a plan that started after a newer apply on the target already stored its result",
+			"apply_id", req.ApplyIdentifier, "repo", repo, "pr", pr,
+			"environment", req.Environment, "database_type", req.DatabaseType,
+			"database", req.DatabaseName, "planned_head_sha", schemaResult.HeadSHA)
+		metrics.RecordMergeGatePROutcome(ctx, req.DatabaseName, req.Environment, mergeGateOutcomeSkippedSuperseded)
 		return nil
 	}
 	h.updateAggregateCheck(prCtx, client, repo, pr, sha)
@@ -834,6 +856,9 @@ func (h *Handler) failStoredCheckClosed(ctx context.Context, req *storage.MergeG
 	blocked.HasChanges = true
 	blocked.BlockingReason = schemaChangedReplanFailedBlock.blockingReason
 	blocked.ErrorMessage = schemaChangedReplanFailedBlock.message
+	// The block stands for every covered apply, so a plan that started
+	// before them cannot replace it.
+	blocked.PlannedThroughRequestID = req.CoveredThroughID
 	blocked.ChangeSummary = sanitizeSummaryCell(fmt.Sprintf(
 		"schema for %s in %s changed (apply %s); re-plan failed — see server logs",
 		req.DatabaseName, req.Environment, req.ApplyIdentifier))
@@ -983,6 +1008,27 @@ func (h *Handler) releaseInterruptedMergeGate(ctx context.Context, store storage
 	h.logger.Info("merge gate driver stopped mid-fan-out and handed the request back with its attempt refunded",
 		"apply_id", req.ApplyIdentifier, "environment", req.Environment,
 		"database_type", req.DatabaseType, "database", req.DatabaseName, "error", fanErr)
+}
+
+// coveredThroughID returns the highest id among the claimed request and the
+// pending siblings its fan-out covers.
+func coveredThroughID(req *storage.MergeGateRequest, siblings []*storage.MergeGateRequest) int64 {
+	through := req.ID
+	for _, sibling := range siblings {
+		through = max(through, sibling.ID)
+	}
+	return through
+}
+
+// plannedThroughCoveredRequests reports whether a sibling's stored plan
+// started after every apply the fan-out covers completed. A row the merge
+// gate failed closed is never current: its marker stands for the block, not
+// for a plan, and a retry must re-plan it to release it.
+func plannedThroughCoveredRequests(check *storage.Check, req *storage.MergeGateRequest) bool {
+	if check.BlockingReason == schemaChangedReplanFailedBlock.blockingReason {
+		return false
+	}
+	return check.PlannedThroughRequestID >= req.CoveredThroughID
 }
 
 // isOriginatingChange reports whether a stored check belongs to the change

@@ -42,6 +42,12 @@ var (
 	// ErrCheckNotFound is returned when a check does not exist.
 	ErrCheckNotFound = errors.New("check not found")
 
+	// ErrCheckPlannedThroughNewerRequest is returned when an ordered plan
+	// result is refused because the stored row was already planned through a
+	// newer merge gate request (PlanOrder). The stored result reflects a newer
+	// schema, so the refusal is a correct outcome, not a failure.
+	ErrCheckPlannedThroughNewerRequest = errors.New("check already planned through a newer merge gate request")
+
 	// ErrSettingNotFound is returned when a setting does not exist.
 	ErrSettingNotFound = errors.New("setting not found")
 

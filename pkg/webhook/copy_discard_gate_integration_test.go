@@ -140,7 +140,7 @@ func (f discardGateFixture) disclosingPlan(t *testing.T) (string, []storage.Disc
 	require.NoError(t, err)
 
 	prNumber := int32(1)
-	_, planResp, err := f.handler.executePlanProtoWithTransientRetry(t.Context(), api.PlanRequest{
+	_, planResp, _, err := f.handler.executePlanProtoWithTransientRetry(t.Context(), api.PlanRequest{
 		Database:          schemaResult.Database,
 		Environment:       "staging",
 		Type:              schemaResult.Type,
@@ -464,7 +464,7 @@ func TestE2EReplanDiscardingCopyDowngradesToConfirm(t *testing.T) {
 	// The plan the operator reviewed: made while the target holds no copy, so
 	// it discloses none.
 	prNumber := int32(pr)
-	_, planResp, err := h.executePlanProtoWithTransientRetry(t.Context(), api.PlanRequest{
+	_, planResp, _, err := h.executePlanProtoWithTransientRetry(t.Context(), api.PlanRequest{
 		Database:          schemaResult.Database,
 		Environment:       "staging",
 		Type:              schemaResult.Type,

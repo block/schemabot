@@ -62,6 +62,10 @@ type reviewDriftOutcome struct {
 	// column names the targets the apply runs on rather than calling them
 	// pending, which would go stale once the apply lands.
 	dispatchesApply bool
+	// planOrder is the plan's position among the target's merge gate
+	// requests (executePlanProtoWithTransientRetry). Zero, unordered, for a
+	// block written with no plan behind it, which storage never refuses.
+	planOrder storage.PlanOrder
 }
 
 // changeSummary composes the check's Change column from the primary plan's
@@ -334,9 +338,21 @@ func (h *Handler) storePlanFailedCheck(ctx context.Context, client *ghclient.Ins
 // plan and then reconciles same-head apply-owned stored check state when the manual
 // plan proves the target already matches the PR schema.
 func (h *Handler) storeManualPlanCheckRecord(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, schema *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, environment string, drift reviewDriftOutcome) (string, bool, error) {
-	headSHA, check, _, err := h.upsertPlanCheckRecord(ctx, client, repo, pr, schema, planResp, environment, drift, "")
+	headSHA, check, write, err := h.upsertPlanCheckRecord(ctx, client, repo, pr, schema, planResp, environment, drift, "")
 	if err != nil {
 		return headSHA, false, err
+	}
+	if write == planCheckSupersededByNewerPlan {
+		// A newer plan's result is stored. This plan is older than it, so it
+		// cannot prove the target matches the PR and must not release an
+		// apply's check state.
+		h.logger.Info("manual plan was older than the stored result; skipping apply-owned no-op recovery",
+			"repo", repo,
+			"pr", pr,
+			"database", schema.Database,
+			"database_type", schema.Type,
+			"environment", environment)
+		return headSHA, false, nil
 	}
 
 	// A drift-blocked check is not a clean no-op plan even when the primary's own
@@ -446,6 +462,10 @@ const (
 	// planCheckTargetMissing: the PR closed and its check state was deleted
 	// while the plan ran, so the result had no row to land on.
 	planCheckTargetMissing
+	// planCheckSupersededByNewerPlan: the stored result was planned after a
+	// newer merge gate request than this plan saw, so it reflects a newer
+	// schema and stays.
+	planCheckSupersededByNewerPlan
 )
 
 // upsertPlanCheckRecord verifies the planned head is still the PR's current
@@ -600,7 +620,29 @@ func (h *Handler) upsertPlanCheckRecord(ctx context.Context, client *ghclient.In
 	if driftBlocked && len(drift.preserve) > 0 {
 		stored, err = h.service.Storage().Checks().UpsertGuardBlock(ctx, check, drift.preserve)
 	} else {
-		stored, err = h.service.Storage().Checks().UpsertPlanResult(ctx, check, drift.planDriftState())
+		stored, err = h.service.Storage().Checks().UpsertPlanResult(ctx, check, drift.planDriftState(), drift.planOrder)
+	}
+	if errors.Is(err, storage.ErrCheckPlannedThroughNewerRequest) {
+		// This plan read the live schema before an apply on the target
+		// completed, and a plan that ran after it already stored its result.
+		metrics.RecordStatusCheckOperation(ctx, metrics.StatusCheckOperation{
+			Operation:    "plan_check_recorded",
+			Repository:   repo,
+			Database:     schema.Database,
+			DatabaseType: schema.Type,
+			Environment:  environment,
+			Status:       "superseded",
+		})
+		h.logger.Info("plan check result not stored: a plan that started after a newer apply on the target already stored its result, and that result stays",
+			"repo", repo,
+			"pr", pr,
+			"head_sha", headSHA,
+			"environment", environment,
+			"database_type", schema.Type,
+			"database", schema.Database,
+			"planned_through_request_id", drift.planOrder.ThroughRequestID,
+			"error", err)
+		return headSHA, check, planCheckSupersededByNewerPlan, nil
 	}
 	if errors.Is(err, storage.ErrCheckNotFound) {
 		// The PR closed and its check state was cleaned up while this plan ran.

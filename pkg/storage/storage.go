@@ -279,7 +279,12 @@ type CheckStore interface {
 	// state was cleaned up while the plan ran — returns ErrCheckNotFound rather
 	// than a refusal, so callers never report a vanished gate as one an apply
 	// is holding.
-	UpsertPlanResult(ctx context.Context, check *Check, drift PlanDriftState) (stored bool, err error)
+	//
+	// order places the write among the target's merge gate requests. An
+	// ordered write older than the stored result returns
+	// ErrCheckPlannedThroughNewerRequest and leaves the row as it is; the row's
+	// PlannedThroughRequestID only ever grows.
+	UpsertPlanResult(ctx context.Context, check *Check, drift PlanDriftState, order PlanOrder) (stored bool, err error)
 
 	// UpsertGuardBlock records a guard block over plan-derived check state. Like
 	// UpsertPlanResult it refuses (stored=false) while an in-progress apply owns
@@ -401,6 +406,9 @@ type CheckStore interface {
 	// Returns true when the row carries a completed blocking conclusion at
 	// this head and no apply owns it, whether this call wrote the block or one
 	// was already stored; false when a newer head or an apply owns the row.
+	// The row's PlannedThroughRequestID rises to check.PlannedThroughRequestID
+	// when that is higher, so a plan that started before the failed refresh
+	// cannot replace the block.
 	MarkBlockedForFailedRefresh(ctx context.Context, check *Check) (bool, error)
 
 	// Delete removes stored check state by ID.
@@ -903,6 +911,11 @@ type MergeGateRequestStore interface {
 	// keeps its own fan-out however late the caller reads its siblings.
 	// Returns an error when claimed did not come from ClaimNext.
 	PendingForTarget(ctx context.Context, claimed *MergeGateRequest) ([]*MergeGateRequest, error)
+
+	// LatestIDForTarget returns the highest request id recorded for the
+	// target in any state, or zero when none was. A plan reads it before it
+	// reads the live schema, and the result is the plan's PlanOrder.
+	LatestIDForTarget(ctx context.Context, environment, dbType, database string) (int64, error)
 
 	// Heartbeat extends the lease on a claimed request so a fan-out that spans
 	// many PRs can outlive the initial lease without being reclaimed

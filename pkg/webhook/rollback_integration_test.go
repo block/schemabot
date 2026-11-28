@@ -1150,8 +1150,8 @@ func (s *recordingCheckStore) Upsert(ctx context.Context, check *storage.Check) 
 	return err
 }
 
-func (s *recordingCheckStore) UpsertPlanResult(ctx context.Context, check *storage.Check, drift storage.PlanDriftState) (bool, error) {
-	stored, err := s.CheckStore.UpsertPlanResult(ctx, check, drift)
+func (s *recordingCheckStore) UpsertPlanResult(ctx context.Context, check *storage.Check, drift storage.PlanDriftState, order storage.PlanOrder) (bool, error) {
+	stored, err := s.CheckStore.UpsertPlanResult(ctx, check, drift, order)
 	if err == nil && stored {
 		s.record("upsert_plan_result", check.DatabaseName, check.Status, check.Conclusion)
 	}

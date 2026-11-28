@@ -516,3 +516,22 @@ func scanMergeGateRequestInto(row scanner) (*storage.MergeGateRequest, error) {
 	}
 	return &req, nil
 }
+
+// LatestIDForTarget returns the highest request id recorded for the target in
+// any state, or zero when the target has none. It reads through the
+// idx_merge_gate_target index.
+func (s *mergeGateRequestStore) LatestIDForTarget(ctx context.Context, environment, dbType, database string) (int64, error) {
+	environment = storage.CanonicalKey(environment)
+	dbType = storage.CanonicalKey(dbType)
+	database = storage.CanonicalKey(database)
+	var latest sql.NullInt64
+	err := s.db.QueryRowContext(ctx, `
+		SELECT MAX(id)
+		FROM merge_gate_requests
+		WHERE environment = ? AND database_type = ? AND database_name = ?
+	`, environment, dbType, database).Scan(&latest)
+	if err != nil {
+		return 0, fmt.Errorf("read latest merge gate request for %s/%s in %s: %w", dbType, database, environment, err)
+	}
+	return latest.Int64, nil
+}

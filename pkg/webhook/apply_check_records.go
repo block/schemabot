@@ -46,7 +46,7 @@ func (h *Handler) storeApplyCheckRecord(ctx context.Context, client *ghclient.In
 // records: drift not evaluated, so a stored drift block stays, and the
 // rollout's member work, so the row names the targets the apply runs on.
 func primaryPlanApplyOutcome(rollout reviewDriftOutcome) reviewDriftOutcome {
-	return reviewDriftOutcome{state: driftNotEvaluated, work: rollout.work, dispatchesApply: true}
+	return reviewDriftOutcome{state: driftNotEvaluated, work: rollout.work, dispatchesApply: true, planOrder: rollout.planOrder}
 }
 
 // applyChangeSummary is the Change column an apply's row carries from the

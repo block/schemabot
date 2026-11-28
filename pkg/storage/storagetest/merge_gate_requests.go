@@ -654,6 +654,35 @@ func TestMergeGateRequests(t *testing.T, h Harness) {
 		require.Error(t, err)
 	})
 
+	// A plan reads the newest request for its target before it reads the
+	// schema. The read covers every state and ignores other targets, and a
+	// target with no request reads zero.
+	t.Run("LatestIDForTarget", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+
+		latest, err := store.MergeGateRequests().LatestIDForTarget(ctx, "staging", storage.DatabaseTypeMySQL, "db_latest")
+		require.NoError(t, err)
+		assert.Zero(t, latest, "a target with no request reads zero")
+
+		first := record(t, store, "apply_latest_1", "staging", "db_latest", 81)
+		second := record(t, store, "apply_latest_2", "staging", "db_latest", 82)
+		record(t, store, "apply_latest_other_env", "production", "db_latest", 83)
+		record(t, store, "apply_latest_other_db", "staging", "db_latest_other", 84)
+
+		claimed := claimExpecting(t, store, first.ID)
+		require.NoError(t, store.MergeGateRequests().MarkCompleted(ctx, claimed.ID, claimed.LeaseToken))
+
+		latest, err = store.MergeGateRequests().LatestIDForTarget(ctx, "staging", storage.DatabaseTypeMySQL, "db_latest")
+		require.NoError(t, err)
+		assert.Equal(t, second.ID, latest, "the newest request for the target, whatever its state")
+	})
+
+	t.Run("LatestIDForTarget_DBError", func(t *testing.T) {
+		_, err := h.NewUnreachableStorage(t).MergeGateRequests().LatestIDForTarget(t.Context(), "staging", storage.DatabaseTypeMySQL, "db")
+		require.Error(t, err)
+	})
+
 	t.Run("PendingForTarget_DBError", func(t *testing.T) {
 		_, err := h.NewUnreachableStorage(t).MergeGateRequests().PendingForTarget(t.Context(), &storage.MergeGateRequest{
 			ID:                1,
