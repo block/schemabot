@@ -1150,6 +1150,8 @@ func invalidIndexWordingFor(invalidErr *executor.InvalidIndexError, cleanup *dat
 		}
 	case executor.CodeDataFault:
 		return dataFaultIndexWording(invalidErr, cleanup)
+	case executor.CodeResourceExhausted:
+		return resourceExhaustedIndexWording(invalidErr)
 	default:
 		// CodeInvalidIndexUnproven and any future verdict fail safe with
 		// investigation steps: the index under the name may be healthy.
@@ -1232,6 +1234,38 @@ func dataFaultIndexWording(invalidErr *executor.InvalidIndexError, cleanup *data
 		w.remedyRest = rerunRemoves
 	}
 	return w
+}
+
+// resourceExhaustedIndexWording words a concurrent build that failed because
+// the server ran out of a resource or hit a configured limit. Every rerun
+// fails the same way until an operator frees the resource or raises the
+// limit, so that is the remedy's lead. The engine does not drop the leftover
+// itself, as it does for a data fault, since a server short of a resource is
+// the wrong one to send more work; the rerun's recovery removes it once it
+// proves no build holds it.
+func resourceExhaustedIndexWording(invalidErr *executor.InvalidIndexError) invalidIndexWording {
+	w := invalidIndexWording{
+		causeBefore: "index ",
+		causeAfter:  " was not built: the server ran out of a resource or hit a configured limit" + sqlstateSuffix(invalidErr.Build),
+		lead:        "free the resource or raise the limit",
+		remedyRest:  ", then re-run; the rerun removes the invalid index once it proves no build holds it",
+	}
+	if errors.Is(invalidErr.Cleanup, executor.ErrBuildLeftInvalidIndex) {
+		w.causeAfter += ", and its invalid leftover " + leftoverStillChecks(invalidErr.Build)
+	} else {
+		w.causeAfter += ", and an invalid index not proven its own holds the name"
+	}
+	return w
+}
+
+// sqlstateSuffix is the " (SQLSTATE)" a cause ends with when the server
+// reported one, which is the handle an operator searches the server log by.
+func sqlstateSuffix(err error) string {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code != "" {
+		return " (" + pgErr.Code + ")"
+	}
+	return ""
 }
 
 // quarantinedNames lists the names quarantined entries carry on the table,
@@ -1925,6 +1959,15 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		return &refusal{reason: "data-fault",
 			cause:  fmt.Sprintf("the rows of %s do not fit the shape the planned statement gives them", quotedTable(table)),
 			remedy: "correct the data or the statement, then " + replanRemedy}, true
+	case executor.CodeResourceExhausted:
+		// The server ran out of a resource or hit a configured limit (disk,
+		// memory, temp_file_limit). Every rerun fails the same way until an
+		// operator frees the resource or raises the limit. The typed
+		// invalid-index path replaces this cause and remedy with the index's
+		// own; this mapping keeps the vocabulary total.
+		return &refusal{reason: "resource-exhausted",
+			cause:  fmt.Sprintf("the server ran out of a resource or hit a configured limit while changing %s", quotedTable(table)),
+			remedy: "free the resource or raise the limit, then re-run"}, true
 	case executor.CodeBudgetStatementExceeded:
 		// Normally consumed upstream by the typed BudgetError arm, which
 		// renders the budget's own figures; this mapping keeps the outcome

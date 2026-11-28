@@ -122,24 +122,26 @@ func TestTableChangesNamesWhyAForeignKeyDropIsRefused(t *testing.T) {
 			want:   changed,
 		},
 		{
-			// A plan that drops a column and adds another runs its drops
-			// first, so a new key name does not help; the column change goes
-			// first.
+			// A plan that drops a column beside an added column that may
+			// rewrite the table runs its drops first, so a new key name does
+			// not help; the column change goes first.
 			name: "key dropped in a plan that also drops a column and adds one",
 			report: ordersReport(
 				executedStatement(schemadiff.ChangeDropColumn, "ALTER TABLE public.orders DROP COLUMN legacy"),
 				executedStatement(schemadiff.ChangeAddColumn, "ALTER TABLE public.orders ADD COLUMN placed_at timestamptz DEFAULT now()"),
-				refusedForeignKeyDropStatement(verdict.CauseChangedForeignKey),
+				refusedForeignKeyDropStatement(verdict.CauseColumnFirstForeignKey),
 				readd,
 			),
 			want: columnFirst,
 		},
 		{
-			// Dropping a column alone does not move the plan's drops first,
-			// so a key changed under the same name keeps its own remedy.
-			name: "key changed under the same name in a plan that only drops a column",
+			// On a partitioned table, a nullable added column does not move
+			// the drops first, so the planner refuses the key for its own
+			// name and the new-name remedy is the one that unblocks it.
+			name: "key changed under the same name beside a column drop and a nullable add",
 			report: ordersReport(
 				executedStatement(schemadiff.ChangeDropColumn, "ALTER TABLE public.orders DROP COLUMN legacy"),
+				executedStatement(schemadiff.ChangeAddColumn, "ALTER TABLE public.orders ADD COLUMN note text"),
 				refusedForeignKeyDropStatement(verdict.CauseChangedForeignKey),
 				readd,
 			),
@@ -149,7 +151,7 @@ func TestTableChangesNamesWhyAForeignKeyDropIsRefused(t *testing.T) {
 			name: "key dropped in a plan that also retypes a column",
 			report: ordersReport(
 				executedStatement(schemadiff.ChangeAlterType, "ALTER TABLE public.orders ALTER COLUMN user_id TYPE bigint"),
-				refusedForeignKeyDropStatement(verdict.CauseChangedForeignKey),
+				refusedForeignKeyDropStatement(verdict.CauseColumnFirstForeignKey),
 				executedStatement(schemadiff.ChangeValidateForeignKey, "ALTER TABLE public.orders VALIDATE CONSTRAINT orders_user_id_fkey"),
 			),
 			want: columnFirst,
