@@ -1564,3 +1564,37 @@ func TestCommandPlanCommentData_StampsRequestTime(t *testing.T) {
 	assert.Contains(t, templates.RenderPlanComment(data), "at 2026-02-03 04:05:06 UTC")
 	assert.Contains(t, templates.RenderBlockedChangesApplyRejected(data), "at 2026-02-03 04:05:06 UTC")
 }
+
+// A plan holds a foreign-key drop the engine refuses and a column drop that
+// needs consent. The PR comment lists the refused drop once, under what
+// cannot be applied, and its unsafe issues list only the column drop that
+// consent can make run, the same way the CLI plan renders it.
+func TestPlanCommentListsARefusedUnsafeChangeOnce(t *testing.T) {
+	const (
+		refusedUnsafeReason = `statement drops foreign key "orders_region_id_fkey" from table "orders"`
+		refusedCause        = `drops foreign key "orders_region_id_fkey", which a schema file cannot declare`
+	)
+	planResp := &apitypes.PlanResponse{
+		Database:     "shop",
+		DatabaseType: "postgres",
+		Engine:       "postgres",
+		Changes: []*apitypes.SchemaChangeResponse{{Namespace: "public", TableChanges: []*apitypes.TableChangeResponse{
+			{TableName: "orders", DDL: "ALTER TABLE public.orders DROP CONSTRAINT orders_region_id_fkey", ChangeType: "alter",
+				IsUnsafe: true, UnsafeReason: refusedUnsafeReason, ExecutionMode: "blocked", ModeReason: `statement for table "orders" ` + refusedCause},
+			{TableName: "items", DDL: "ALTER TABLE public.items DROP COLUMN legacy", ChangeType: "alter",
+				IsUnsafe: true, UnsafeReason: `statement drops column "legacy" from table "items"`},
+		}}},
+	}
+	data := buildPlanCommentData(&ghclient.SchemaRequestResult{Database: "shop", Type: "postgres"}, planResp, "staging", "", "octocat", "", "schemabot")
+	body := templates.RenderPlanComment(data)
+
+	_, issues, found := strings.Cut(body, "**Issues**")
+	require.True(t, found, "the column drop is listed as an unsafe issue:\n%s", body)
+	blocked, _, found := strings.Cut(body, "**Issues**")
+	require.True(t, found)
+	assert.Contains(t, issues, ": 1 unsafe change detected\n1. `items`: statement drops column `legacy` from table `items`")
+	assert.NotContains(t, issues, "orders", "the refused drop is not offered for consent")
+	assert.Equal(t, 1, strings.Count(body, refusedCause), "the refused drop is listed once")
+	assert.Contains(t, blocked, "**Cannot apply**")
+	assert.Contains(t, blocked, refusedCause)
+}

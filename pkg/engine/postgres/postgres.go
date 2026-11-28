@@ -372,6 +372,11 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		schemaChange := engine.SchemaChange{Namespace: namespace}
 		files := sortedKeys(ns.Files)
 		desiredTables := make(map[string]bool, len(files))
+		// declaredReferrers names, per table, the declared tables whose
+		// schema file has a foreign key referencing it. Such a table stays
+		// referenced after the plan, whatever the live keys look like, so
+		// the plan never drops it.
+		declaredReferrers := map[string][]string{}
 		// rowSecurityTables are the tables whose file declares row security,
 		// so the rollback baseline declares their live row security too, even
 		// when the live table has none.
@@ -433,6 +438,9 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 				if !ok {
 					return nil, fmt.Errorf("plan PostgreSQL schema in %q/%q: the parse admitted no planner input", namespace, filename)
 				}
+				for _, referenced := range desired.ReferencedTables() {
+					declaredReferrers[referenced] = append(declaredReferrers[referenced], desired.Table())
+				}
 				if err := removedRowSecurity.check(ctx, desired.Table()); err != nil {
 					return nil, plannerRefusal(fmt.Errorf("plan PostgreSQL schema in %q/%q: %w", namespace, filename, err))
 				}
@@ -442,11 +450,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 				}
 			}
 			desiredTables[table] = true
-			crossNamespace, err := crossNamespaceForeignKeysForDrops(ctx, pool, namespace, report)
-			if err != nil {
-				return nil, err
-			}
-			changes, tiers, unrecognized, err := tableChanges(report, crossNamespace, parser)
+			changes, tiers, unrecognized, err := tableChanges(report, parser)
 			if err != nil {
 				return nil, fmt.Errorf("render PostgreSQL plan for table %q in namespace %q: %w", table, namespace, err)
 			}
@@ -482,7 +486,11 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		if err := ignored.RefuseDeclared(namespace, sortedKeys(desiredTables)); err != nil {
 			return nil, &engine.PlanRefusedError{Err: err}
 		}
-		drops, exempt, withheld, err := undeclaredTableDrops(ctx, pool, req.Database, namespace, desiredTables, ignored, parser)
+		droppedConstraints, err := plannedConstraintDrops(schemaChange.TableChanges)
+		if err != nil {
+			return nil, fmt.Errorf("read the constraint drops planned in namespace %q: %w", namespace, err)
+		}
+		drops, exempt, withheld, err := undeclaredTableDrops(ctx, pool, req.Database, namespace, desiredTables, declaredReferrers, droppedConstraints, ignored, parser)
 		if err != nil {
 			return nil, fmt.Errorf("compare live tables against schema files in namespace %q: %w", namespace, err)
 		}
@@ -609,42 +617,16 @@ const tierUnderived preflight.Tier = -1
 // shape has no tier carries tierUnderived. unrecognized carries one entry per
 // statement whose verdict is a placeholder for planner vocabulary this build
 // does not map, for the caller to log with the plan's identifiers.
-// crossNamespaceForeignKeysForDrops reads the live table's foreign keys into
-// another namespace when the planner refuses to drop a foreign key, so the
-// refusal can say when the key is one of them; a plan whose foreign-key drops
-// all run never reads the catalog. The live table must exist, since only a
-// live constraint can be dropped, so a missing row is an error rather than a
-// table without foreign keys.
-func crossNamespaceForeignKeysForDrops(ctx context.Context, pool *pgxpool.Pool, namespace string, report pgplan.Report) ([]string, error) {
-	if !slices.ContainsFunc(report.Statements, refusedForeignKeyDrop) {
-		return nil, nil
-	}
-	keys, err := foreignKeysFor(ctx, pool, namespace, []string{report.Table})
-	if err != nil {
-		return nil, err
-	}
-	if len(keys) != 1 {
-		return nil, fmt.Errorf("table %q in namespace %q left the catalog while the plan was reading its foreign keys; retry the plan", report.Table, namespace)
-	}
-	return keys[0].crossNamespaceForeignKeys, nil
-}
-
 // tableChanges maps a table's planned statements to the changes the operator
-// reviews. crossNamespaceForeignKeys names the live table's foreign keys into
-// another namespace, which a schema file cannot declare, so a refused drop of
-// one of them says so.
-func tableChanges(report pgplan.Report, crossNamespaceForeignKeys []string, parser ddl.StatementParser) ([]engine.TableChange, []preflight.Tier, []unrecognizedPlannerVocabulary, error) {
-	foreignKeys, err := foreignKeyDropFactsFor(report, crossNamespaceForeignKeys)
-	if err != nil {
-		return nil, nil, nil, err
-	}
+// reviews.
+func tableChanges(report pgplan.Report, parser ddl.StatementParser) ([]engine.TableChange, []preflight.Tier, []unrecognizedPlannerVocabulary, error) {
 	// Each statement's verdict is derived once and reused for both the
 	// greenfield decision and the rendering, so a placeholder verdict is
 	// reported once per statement.
 	verdicts := make([]stepVerdict, len(report.Statements))
 	var unrecognized []unrecognizedPlannerVocabulary
 	for i, statement := range report.Statements {
-		verdicts[i] = executionVerdict(report.FormatVersion, statement, report.Table, foreignKeys)
+		verdicts[i] = executionVerdict(report.FormatVersion, statement, report.Table)
 		if verdicts[i].unrecognized != nil {
 			unrecognized = append(unrecognized, *verdicts[i].unrecognized)
 		}
@@ -1267,7 +1249,7 @@ func concurrentIndexDropStatement(sql string) (bool, error) {
 // schema files. The naming convention is the per-table exemption;
 // ignore_namespaces is the per-namespace one. Each exempt table is logged
 // and returned on the plan so the PR comment discloses what the plan skipped.
-func undeclaredTableDrops(ctx context.Context, pool *pgxpool.Pool, database, namespace string, declared map[string]bool, ignored engine.IgnoredTables, parser ddl.StatementParser) ([]engine.TableChange, []string, []string, error) {
+func undeclaredTableDrops(ctx context.Context, pool *pgxpool.Pool, database, namespace string, declared map[string]bool, declaredReferrers map[string][]string, droppedConstraints map[string]map[string]bool, ignored engine.IgnoredTables, parser ddl.StatementParser) ([]engine.TableChange, []string, []string, error) {
 	// ListManagedTables omits partitions, which follow their parent, and
 	// extension-owned tables, which belong to their extension: no file can
 	// declare either, and the server refuses to drop an extension's table.
@@ -1313,9 +1295,16 @@ func undeclaredTableDrops(ctx context.Context, pool *pgxpool.Pool, database, nam
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("read undeclared table %q: %w", name, err)
 		}
+		m.IncomingForeignKeys = withoutPlannedDrops(namespace, m.IncomingForeignKeys, droppedConstraints)
 		models[name] = m
 		if refused[name], err = tableDropRefusals(ctx, pool, namespace, name); err != nil {
 			return nil, nil, nil, err
+		}
+		// A foreign key a schema file declares references the table after
+		// the plan, whether the key is live, replaced in the plan, or new, so
+		// PostgreSQL would refuse the drop once the plan's other changes ran.
+		if referrers := declaredReferrers[name]; len(referrers) > 0 {
+			refused[name] = append(refused[name], declaredReferenceDropReason(referrers))
 		}
 	}
 	plan := planTableDrops(namespace, models, refused)
@@ -1364,67 +1353,6 @@ func undeclaredTableDrop(namespace, table string, parser ddl.StatementParser) (e
 		IsUnsafe:     true,
 		UnsafeReason: sanitizeReasonText(fmt.Sprintf("statement drops table %q: every row in it is deleted, and reverting the schema file creates the table again empty", table)),
 	}, nil
-}
-
-// quoteAll wraps each name in double quotes so a list of identifiers reads
-// unambiguously inside a reason sentence.
-func quoteAll(names []string) []string {
-	quoted := make([]string, len(names))
-	for i, name := range names {
-		quoted[i] = fmt.Sprintf("%q", name)
-	}
-	return quoted
-}
-
-// tableForeignKeys is one table's foreign key constraint names on each side,
-// as the catalog reports them.
-type tableForeignKeys struct {
-	name                      string
-	foreignKeys               []string
-	crossNamespaceForeignKeys []string
-	referencedBy              []string
-}
-
-// foreignKeysFor reads the foreign key constraint names on each side of every
-// named table in the namespace.
-func foreignKeysFor(ctx context.Context, pool *pgxpool.Pool, namespace string, names []string) ([]tableForeignKeys, error) {
-	rows, err := pool.Query(ctx, `
-		SELECT c.relname,
-		       COALESCE((SELECT pg_catalog.array_agg(con.conname ORDER BY con.conname)
-		                 FROM pg_catalog.pg_constraint con
-		                 WHERE con.conrelid OPERATOR(pg_catalog.=) c.oid
-		                   AND con.contype OPERATOR(pg_catalog.=) 'f'), '{}'),
-		       COALESCE((SELECT pg_catalog.array_agg(con.conname ORDER BY con.conname)
-		                 FROM pg_catalog.pg_constraint con
-		                 JOIN pg_catalog.pg_class ref ON ref.oid OPERATOR(pg_catalog.=) con.confrelid
-		                 WHERE con.conrelid OPERATOR(pg_catalog.=) c.oid
-		                   AND con.contype OPERATOR(pg_catalog.=) 'f'
-		                   AND ref.relnamespace OPERATOR(pg_catalog.<>) c.relnamespace), '{}'),
-		       COALESCE((SELECT pg_catalog.array_agg(con.conname ORDER BY con.conname)
-		                 FROM pg_catalog.pg_constraint con
-		                 WHERE con.confrelid OPERATOR(pg_catalog.=) c.oid
-		                   AND con.conrelid OPERATOR(pg_catalog.<>) c.oid
-		                   AND con.contype OPERATOR(pg_catalog.=) 'f'), '{}')
-		FROM pg_catalog.pg_class c
-		JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
-		WHERE n.nspname OPERATOR(pg_catalog.=) $1
-		  AND c.relname OPERATOR(pg_catalog.=) ANY($2::pg_catalog.text[])`, namespace, names)
-	if err != nil {
-		return nil, fmt.Errorf("list foreign keys for declarable tables in namespace %q: %w", namespace, err)
-	}
-	defer rows.Close()
-	keys := make([]tableForeignKeys, 0, len(names))
-	for rows.Next() {
-		var key tableForeignKeys
-		if err := rows.Scan(&key.name, &key.foreignKeys, &key.crossNamespaceForeignKeys, &key.referencedBy); err != nil {
-			return nil, fmt.Errorf("scan foreign keys for declarable table in namespace %q: %w", namespace, err)
-		}
-		keys = append(keys, key)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("read foreign keys for declarable tables in namespace %q: %w", namespace, err)
-	}
-	return keys, nil
 }
 
 func hasExecutableChanges(changes []engine.TableChange) bool {
@@ -1554,7 +1482,7 @@ func singleLine(s string) string {
 // guidance code the planner added after the mapping was written — still renders a blocked placeholder,
 // and is reported on the verdict so the caller can log it with the
 // identifiers this function does not have.
-func executionVerdict(formatVersion int, statement pgplan.Statement, table string, foreignKeys *foreignKeyDropFacts) stepVerdict {
+func executionVerdict(formatVersion int, statement pgplan.Statement, table string) stepVerdict {
 	if formatVersion != pgplan.FormatVersion {
 		return stepVerdict{
 			mode:         engine.ExecutionModeBlocked,
@@ -1604,8 +1532,11 @@ func executionVerdict(formatVersion int, statement pgplan.Statement, table strin
 		if reason, ok := createShapeRefusalReason(statement.Cause, table); ok {
 			return blocked(reason)
 		}
-		if statement.Cause == "" && refusedForeignKeyDrop(statement) && statement.Drops != nil {
-			return blocked(foreignKeyDropRefusalReason(table, statement.Drops.Name, foreignKeys))
+		if statement.Cause == "" && refusedForeignKeyDrop(statement) {
+			reason, unknown := foreignKeyDropRefusalReason(statement, table)
+			refusal := blocked(reason)
+			refusal.unrecognized = unknown
+			return refusal
 		}
 		if statement.Kind == schemadiff.ChangeSetGeneratedExpression {
 			return blocked(generatedExpressionRefusalReason(table))
@@ -1837,83 +1768,57 @@ func rewriteRequiredReason(guidance suggest.Guidance, table string) (string, boo
 	return fmt.Sprintf("statement for table %q %s", table, reason), true
 }
 
+// quoteAll wraps each name in double quotes so a list of identifiers reads
+// unambiguously inside a reason sentence.
+func quoteAll(names []string) []string {
+	quoted := make([]string, len(names))
+	for i, name := range names {
+		quoted[i] = fmt.Sprintf("%q", name)
+	}
+	return quoted
+}
+
 // refusedForeignKeyDrop reports a foreign-key drop the planner refuses. Every
 // other foreign-key drop runs as a destructive, checked DROP CONSTRAINT.
 func refusedForeignKeyDrop(statement pgplan.Statement) bool {
 	return statement.Kind == schemadiff.ChangeDropForeignKey && statement.Reason == verdict.ReasonDeclarativeForeignKey
 }
 
-// foreignKeyDropFacts is what the reason for a refused foreign-key drop reads
-// beyond the statement, so it can name the one cause that applies.
-// crossNamespace names the live table's foreign keys into another namespace.
-// readded names the foreign keys the plan adds, so a key it drops and adds
-// again under the same name is told apart. dropsFirst reports a plan that
-// drops or retypes a column and also adds or validates a foreign key, which
-// runs its drops first.
-//
-// The planner gives all of these causes one refusal reason, so this reads
-// them from the plan's statement kinds and the live catalog. A cause on the
-// planner's refusal would replace this.
-type foreignKeyDropFacts struct {
-	crossNamespace []string
-	readded        []string
-	dropsFirst     bool
-}
-
-// foreignKeyDropFactsFor collects the facts for a report's refused
-// foreign-key drops. It returns nil for a report without one, which is all
-// a reason needs to know.
-func foreignKeyDropFactsFor(report pgplan.Report, crossNamespaceForeignKeys []string) (*foreignKeyDropFacts, error) {
-	if !slices.ContainsFunc(report.Statements, refusedForeignKeyDrop) {
-		return nil, nil
-	}
-	facts := &foreignKeyDropFacts{crossNamespace: crossNamespaceForeignKeys}
-	dropsOrRetypesColumn, installsForeignKey := false, false
-	for _, statement := range report.Statements {
-		switch statement.Kind {
-		case schemadiff.ChangeDropColumn, schemadiff.ChangeAlterType:
-			dropsOrRetypesColumn = true
-		case schemadiff.ChangeValidateForeignKey:
-			installsForeignKey = true
-		case schemadiff.ChangeAddForeignKey:
-			installsForeignKey = true
-			ops, err := pgstatement.ParseOps(statement.SQL)
-			if err != nil {
-				return nil, fmt.Errorf("parse planned foreign key for table %q: %w", report.Table, err)
-			}
-			for _, op := range ops {
-				if op.Kind == pgstatement.OpAddConstraint && op.Name != "" {
-					facts.readded = append(facts.readded, op.Name)
-				}
-			}
-		}
-	}
-	facts.dropsFirst = dropsOrRetypesColumn && installsForeignKey
-	return facts, nil
-}
-
-// foreignKeyDropRefusalReason renders the planner's refusal of a
-// foreign-key drop, which the plan shows for review and the engine does not
-// run. A key into another namespace, or any other key a schema file cannot
-// declare, is planned as a drop whatever the file says, so removal outside
-// SchemaBot is the only way forward. A key dropped before the foreign key
-// that replaces it is in place would leave writes checked against no key in
-// between, so the remedy is the change that puts the replacement first.
-func foreignKeyDropRefusalReason(table, key string, facts *foreignKeyDropFacts) string {
-	if facts == nil {
-		facts = &foreignKeyDropFacts{}
-	}
-	const removeOutside = "the plan stays blocked until the key is removed outside SchemaBot through a separately reviewed process"
-	switch {
-	case slices.Contains(facts.crossNamespace, key):
-		return fmt.Sprintf("statement for table %q drops foreign key %q, which references another namespace, so a schema file cannot declare it and SchemaBot does not drop it; %s", table, key, removeOutside)
-	case facts.dropsFirst:
-		return fmt.Sprintf("statement for table %q drops foreign key %q in a plan that also drops or changes the type of a column on the table, and such a plan runs its drops first, so writes would be checked against no foreign key until the plan's new one is in place; SchemaBot does not apply it, so make the column change and the foreign key change in separate pull requests", table, key)
-	case slices.Contains(facts.readded, key):
-		return fmt.Sprintf("statement for table %q drops foreign key %q before the plan adds its changed definition under the same name, so writes in between would be checked against no foreign key; SchemaBot does not apply it, so declare the changed key under a new name and re-plan, and the new key is added and validated before the old one is dropped", table, key)
+// foreignKeyDropRefusalReason renders the planner's refusal of a foreign-key
+// drop, which the plan shows for review and the engine does not run. The
+// planner names the cause, and each cause has its own way forward. A key a
+// schema file cannot declare is planned as a drop whatever the file says, so
+// it can only be removed outside SchemaBot. A key changed under the same name
+// would be dropped before its new definition is added, leaving writes checked
+// against no key in between, so the remedy declares the change under a new
+// name, which adds and validates the new key before the old one is dropped.
+// A plan that also retypes a column, or drops one beside an added column that
+// may rewrite the table, runs its drops first, so a new name does not help
+// there; the column change goes in its own pull request first. A cause this
+// build does not know is returned for the caller to log, with a
+// sentence that is true for every cause.
+func foreignKeyDropRefusalReason(statement pgplan.Statement, table string) (string, *unrecognizedPlannerVocabulary) {
+	key := droppedForeignKey(statement)
+	switch statement.RefusalCause {
+	case verdict.CauseUndeclarableForeignKey:
+		return fmt.Sprintf("statement for table %q drops %s, which a schema file cannot declare because it references another namespace or references its own table through a standalone unique index, so SchemaBot does not drop it; the plan stays blocked until the key is removed outside SchemaBot through a separately reviewed process", table, key), nil
+	case verdict.CauseChangedForeignKey:
+		return fmt.Sprintf("statement for table %q drops %s before the plan adds its changed definition under the same name, so writes in between would be checked against no foreign key; SchemaBot does not apply it, so declare the changed key under a new name and re-plan, and the new key is added and validated before the old one is dropped", table, key), nil
+	case verdict.CauseColumnFirstForeignKey:
+		return fmt.Sprintf("statement for table %q drops %s in a plan that also drops or changes the type of a column on the table, and such a plan runs its drops first, so writes would be checked against no foreign key until the plan's new one is in place; SchemaBot does not apply it, so make the column change in its own pull request, then the foreign key change", table, key), nil
 	default:
-		return fmt.Sprintf("statement for table %q drops foreign key %q, which a schema file cannot declare, so SchemaBot does not drop it; %s", table, key, removeOutside)
+		return fmt.Sprintf("statement for table %q drops %s, which SchemaBot does not apply; if the file changes the key, declare the changed key under a new name and re-plan, otherwise the plan stays blocked until the key is removed outside SchemaBot through a separately reviewed process", table, key),
+			&unrecognizedPlannerVocabulary{kind: "refusal_cause", value: string(statement.RefusalCause)}
 	}
+}
+
+// droppedForeignKey names the key a refused drop removes, or "a foreign key"
+// when the planner left no record of it.
+func droppedForeignKey(statement pgplan.Statement) string {
+	if statement.Drops != nil && statement.Drops.Name != "" {
+		return fmt.Sprintf("foreign key %q", statement.Drops.Name)
+	}
+	return "a foreign key"
 }
 
 // copyAndSwapRefusalReason refuses a statement only a full copy of the table
