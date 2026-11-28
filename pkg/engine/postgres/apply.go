@@ -1237,7 +1237,7 @@ func dataFaultIndexWording(invalidErr *executor.InvalidIndexError, cleanup *data
 }
 
 // resourceExhaustedIndexWording words a concurrent build that failed because
-// the server ran out of a resource or hit a configured limit. Every rerun
+// the server ran out of a resource or hit a limit. Every rerun
 // fails the same way until an operator frees the resource or raises the
 // limit, so that is the remedy's lead. The engine does not drop the leftover
 // itself, as it does for a data fault, since a server short of a resource is
@@ -1268,18 +1268,16 @@ const (
 	sqlstateConfigurationLimitExceeded = "53400"
 )
 
-// maxLimitMessageLen bounds the server message a configured-limit cause
-// quotes; the server composes it, but it is still unbounded input.
-const maxLimitMessageLen = 160
-
 // resourceExhaustedCause names what a build ran out of, by the SQLSTATE the
-// server reported, and the remedy's lead that frees it. A configured limit
-// is named by the server's own message, which states the setting and its
-// value and quotes no row data; no other message is rendered.
+// server reported, and the remedy's lead that frees it. No server message
+// is rendered: a function an expression index evaluates can raise any of
+// these codes with row data in its text. The one configured limit a build
+// commonly hits, temp_file_limit, is recognized by the server's exact
+// wording and named in SchemaBot's own words.
 func resourceExhaustedCause(build error) (cause, lead string) {
 	var pgErr *pgconn.PgError
 	if !errors.As(build, &pgErr) {
-		return "the server ran out of a resource or hit a configured limit", "free the resource or raise the limit"
+		return "the server ran out of a resource or hit a limit", "free the resource or raise the limit"
 	}
 	switch pgErr.Code {
 	case sqlstateDiskFull:
@@ -1289,23 +1287,39 @@ func resourceExhaustedCause(build error) (cause, lead string) {
 	case sqlstateTooManyConnections:
 		return "the server had no connection slot left (" + pgErr.Code + ")", "free connection slots or raise max_connections"
 	case sqlstateConfigurationLimitExceeded:
-		if message := clampRunes(sanitizeReasonText(pgErr.Message), maxLimitMessageLen); message != "" {
-			return "the server hit a configured limit: " + message + " (" + pgErr.Code + ")", "raise that limit"
+		if limit, ok := tempFileLimit(pgErr.Message); ok {
+			return "the build hit temp_file_limit of " + limit + "kB (" + pgErr.Code + ")", "raise temp_file_limit"
 		}
 		return "the server hit a configured limit (" + pgErr.Code + ")", "raise the limit"
 	default:
-		return "the server ran out of a resource or hit a configured limit" + sqlstateSuffix(build), "free the resource or raise the limit"
+		return "the server ran out of a resource or hit a limit" + sqlstateSuffix(build), "free the resource or raise the limit"
 	}
 }
 
-// clampRunes cuts s to at most limit runes, ending a cut with an ellipsis.
-func clampRunes(s string, limit int) string {
-	runes := []rune(s)
-	if len(runes) <= limit {
-		return s
+// tempFileLimit returns the kilobyte value from the server's
+// temp_file_limit message, and false for any other text. Only the exact
+// wording the server composes, with a value of at most ten digits, is
+// accepted, so nothing a function raised can pass through.
+func tempFileLimit(message string) (string, bool) {
+	value, ok := strings.CutPrefix(message, "temporary file size exceeds temp_file_limit (")
+	if !ok {
+		return "", false
 	}
-	return string(runes[:limit-1]) + "…"
+	value, ok = strings.CutSuffix(value, "kB)")
+	if !ok || value == "" || len(value) > maxTempFileLimitDigits {
+		return "", false
+	}
+	for _, r := range value {
+		if r < '0' || r > '9' {
+			return "", false
+		}
+	}
+	return value, true
 }
+
+// maxTempFileLimitDigits is the width of the largest temp_file_limit the
+// server accepts, an int of kilobytes.
+const maxTempFileLimitDigits = 10
 
 // sqlstateSuffix is the " (SQLSTATE)" a cause ends with when the server
 // reported one, which is the handle an operator searches the server log by.
@@ -2015,7 +2029,7 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		// invalid-index path replaces this cause and remedy with the index's
 		// own; this mapping keeps the vocabulary total.
 		return &refusal{reason: "resource-exhausted",
-			cause:  fmt.Sprintf("the server ran out of a resource or hit a configured limit while changing %s", quotedTable(table)),
+			cause:  fmt.Sprintf("the server ran out of a resource or hit a limit while changing %s", quotedTable(table)),
 			remedy: "free the resource or raise the limit, then re-run"}, true
 	case executor.CodeBudgetStatementExceeded:
 		// Normally consumed upstream by the typed BudgetError arm, which

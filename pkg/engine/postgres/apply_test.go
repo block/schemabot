@@ -1196,7 +1196,7 @@ func TestCatalogAndRowRefusalsNameTheirRemedies(t *testing.T) {
 			cause:  `the rows of "users" do not fit the shape the planned statement gives them`,
 			remedy: "correct the data or the statement, then re-plan against the current schema"},
 		{code: executor.CodeResourceExhausted, reason: "resource-exhausted",
-			cause:  `the server ran out of a resource or hit a configured limit while changing "users"`,
+			cause:  `the server ran out of a resource or hit a limit while changing "users"`,
 			remedy: "free the resource or raise the limit, then re-run"},
 		{code: executor.CodeDroppedIndexDrift, reason: "planned-object-drift",
 			cause:  `the index or constraint the planned statement for "users" names changed after planning`,
@@ -1498,6 +1498,14 @@ func TestEveryRefusalLeadSurvivesStatusReasonClamp(t *testing.T) {
 			pastFirstStep: true, namesIndex: true},
 		"invalid index the server will not drop": {cause: &executor.InvalidIndexError{Schema: widest, Index: widest, Table: widest, Cleanup: executor.ErrInvalidIndexNotDroppable},
 			pastFirstStep: true, namesIndex: true},
+	}
+	for code, message := range map[string]string{
+		"53100": "", "53200": "", "53300": "", "53400": "", "53000": "",
+		"53400 temp_file_limit": "temporary file size exceeds temp_file_limit (2147483647kB)",
+	} {
+		cases["invalid index the server had no resource for, "+code] = sweepCase{cause: &executor.InvalidIndexError{Schema: widest, Index: widest, Table: widest,
+			Build: &pgconn.PgError{Code: code[:5], Message: message}, Cleanup: executor.ErrBuildLeftInvalidIndex},
+			pastFirstStep: true, namesIndex: true}
 	}
 	pastFirstStepCodes := map[executor.Code]bool{
 		executor.CodeCreateCollision:          true,
@@ -4698,15 +4706,20 @@ func TestClassifyRefusalNamesAResourceExhaustedIndexBuild(t *testing.T) {
 			detail: `index "public"."users_email_idx" was not built: the server had no connection slot left (53300), and its invalid leftover is still checked on every write; ` +
 				`free connection slots or raise max_connections` + remedyRest,
 		},
-		"configured limit names the setting": {
+		"temp_file_limit is named with its value": {
 			build: &pgconn.PgError{Code: "53400", Message: "temporary file size exceeds temp_file_limit (8192kB)"}, cleanup: executor.ErrBuildLeftInvalidIndex,
-			detail: `index "public"."users_email_idx" was not built: the server hit a configured limit: temporary file size exceeds temp_file_limit (8192kB) (53400), and its invalid leftover is still checked on every write; ` +
-				`raise that limit` + remedyRest,
+			detail: `index "public"."users_email_idx" was not built: the build hit temp_file_limit of 8192kB (53400), and its invalid leftover is still checked on every write; ` +
+				`raise temp_file_limit` + remedyRest,
 		},
-		"configured limit message is made single-line": {
-			build: &pgconn.PgError{Code: "53400", Message: "limit | one\nline"}, cleanup: executor.ErrBuildLeftInvalidIndex,
-			detail: `index "public"."users_email_idx" was not built: the server hit a configured limit: limit / one line (53400), and its invalid leftover is still checked on every write; ` +
-				`raise that limit` + remedyRest,
+		"a configured limit raised with other text renders none of it": {
+			build: &pgconn.PgError{Code: "53400", Message: "row value secret@example.com exceeds limit"}, cleanup: executor.ErrBuildLeftInvalidIndex,
+			detail: `index "public"."users_email_idx" was not built: the server hit a configured limit (53400), and its invalid leftover is still checked on every write; ` +
+				`raise the limit` + remedyRest,
+		},
+		"a temp_file_limit lookalike carrying text renders none of it": {
+			build: &pgconn.PgError{Code: "53400", Message: "temporary file size exceeds temp_file_limit (secret@example.com kB)"}, cleanup: executor.ErrBuildLeftInvalidIndex,
+			detail: `index "public"."users_email_idx" was not built: the server hit a configured limit (53400), and its invalid leftover is still checked on every write; ` +
+				`raise the limit` + remedyRest,
 		},
 		"configured limit without a message": {
 			build: &pgconn.PgError{Code: "53400"}, cleanup: executor.ErrBuildLeftInvalidIndex,
@@ -4715,7 +4728,7 @@ func TestClassifyRefusalNamesAResourceExhaustedIndexBuild(t *testing.T) {
 		},
 		"another insufficient resource": {
 			build: &pgconn.PgError{Code: "53000"}, cleanup: executor.ErrBuildLeftInvalidIndex,
-			detail: `index "public"."users_email_idx" was not built: the server ran out of a resource or hit a configured limit (53000), and its invalid leftover is still checked on every write; ` +
+			detail: `index "public"."users_email_idx" was not built: the server ran out of a resource or hit a limit (53000), and its invalid leftover is still checked on every write; ` +
 				`free the resource or raise the limit` + remedyRest,
 		},
 	} {
@@ -4729,6 +4742,7 @@ func TestClassifyRefusalNamesAResourceExhaustedIndexBuild(t *testing.T) {
 			assert.Equal(t, "resource-exhausted", r.reason)
 			assert.Equal(t, tc.detail, r.detail)
 			assert.NotContains(t, r.detail, "base/16384", "a disk-full path is never rendered")
+			assert.NotContains(t, r.detail, "secret", "no text a function raised is rendered")
 		})
 	}
 }
