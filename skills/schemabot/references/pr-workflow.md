@@ -27,7 +27,7 @@ Each takes the apply ID and environment from the progress comment. Which ones ap
 |---|---|---|
 | `schemabot stop <apply-id> -e <env>` | Pause a running change, keeping its progress | `mysql` |
 | `schemabot start <apply-id> -e <env>` | Resume a stopped change from where it stopped | `mysql`; on `vitess`, a deferred deploy only |
-| `schemabot cancel <apply-id> -e <env>` | End a change for good; nothing resumes it | `mysql`, `vitess`; on `postgres`, a concurrent index build only |
+| `schemabot cancel <apply-id> -e <env>` | End a change for good; nothing resumes it | `mysql`, `vitess`, `postgres`; on `postgres`, a running statement other than an index build finishes first |
 | `schemabot cutover <apply-id> -e <env>` | Run the cutover of a change applied with `--defer-cutover` | `mysql`, `vitess` |
 | `schemabot release <apply-id> -e <env>` | Let a rollout continue after it paused on a failure | any rollout configured to pause |
 | `schemabot revert <apply-id> -e <env>` | Undo a completed change while its revert window is open | `vitess` |
