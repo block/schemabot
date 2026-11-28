@@ -195,7 +195,10 @@ func TestE2EPRCloseCleanupSkipsReopenedPR(t *testing.T) {
 }
 
 // TestE2EStaleCheckCleanup verifies that checks for databases no longer in the PR
-// are marked as success on synchronize.
+// are marked as success on synchronize. The earlier commit's plan of the removed
+// database said "1 alter" on 2 of 3 targets; once the database leaves the PR its
+// row carries no change summary or rollout counts, so the aggregate does not show
+// a schema change the PR no longer makes.
 func TestE2EStaleCheckCleanup(t *testing.T) {
 	dbName := "webhook_stale_check"
 	svc := setupE2EService(t, dbName)
@@ -212,6 +215,10 @@ func TestE2EStaleCheckCleanup(t *testing.T) {
 		HasChanges:   true,
 		Status:       "completed",
 		Conclusion:   "action_required",
+		// The earlier commit's plan of the removed database.
+		ChangeSummary:          "1 alter",
+		RolloutTargets:         3,
+		RolloutTargetsWithWork: 2,
 	})
 	require.NoError(t, err)
 
@@ -261,6 +268,14 @@ func TestE2EStaleCheckCleanup(t *testing.T) {
 		}
 		return check.Conclusion == "success"
 	}, 10*time.Second, 200*time.Millisecond, "stale check should be updated to success")
+	removed, err := svc.Storage().Checks().Get(t.Context(), "octocat/hello-world", 1, "staging", "mysql", "removed_database")
+	require.NoError(t, err)
+	require.NotNil(t, removed)
+	assert.False(t, removed.HasChanges)
+	assert.Empty(t, removed.ChangeSummary, "a database the PR no longer touches has no change summary")
+	assert.Zero(t, removed.RolloutTargets)
+	assert.Zero(t, removed.RolloutTargetsWithWork)
+	assert.Equal(t, "—", changeSummaryLabel(removed))
 
 	// The active check (dbName) should still exist (may be updated by auto-plan)
 	check, err := svc.Storage().Checks().Get(t.Context(), "octocat/hello-world", 1, "staging", "mysql", dbName)
