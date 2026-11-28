@@ -144,11 +144,14 @@ func (cmd *UnlockCmd) Run(g *Globals) error {
 			return lockErr
 		})
 		if getErr != nil || existingLock == nil {
-			return fmt.Errorf("lock is not owned by you")
+			return err
 		}
 		if cmd.JSON {
-			return fmt.Errorf("the lock on %s (%s) is held by %s, so it was not released; only its owner can release it, or use --force",
-				database, dbType, ui.TerminalSafeLine(existingLock.Owner))
+			return &refusalError{
+				text: fmt.Sprintf("the lock on %s (%s) is held by %s, so it was not released; only its owner can release it, or use --force",
+					database, dbType, ui.TerminalSafeLine(existingLock.Owner)),
+				cause: err,
+			}
 		}
 		templates.WriteUnlockNotOwned(database, dbType, existingLock.Owner)
 		return ErrSilent

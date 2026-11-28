@@ -899,7 +899,7 @@ func ReleaseLock(endpoint, database, dbType, owner string) error {
 			// that would grant access, so only the ownership error code maps
 			// to ErrLockNotOwned; other denials surface the server's message.
 			if apiErr.Status == http.StatusForbidden && apiErr.ErrorCode == apitypes.ErrCodeLockNotOwned {
-				return ErrLockNotOwned
+				return &lockNotOwnedError{response: apiErr}
 			}
 			if apiErr.Status == http.StatusNotFound {
 				return ErrLockNotFound
@@ -928,7 +928,7 @@ func ReleaseLockIfUnused(endpoint, database, dbType, owner string, id int64) err
 	}
 	switch {
 	case apiErr.Status == http.StatusForbidden && apiErr.ErrorCode == apitypes.ErrCodeLockNotOwned:
-		return ErrLockNotOwned
+		return &lockNotOwnedError{response: apiErr}
 	case apiErr.Status == http.StatusNotFound:
 		return ErrLockNotFound
 	case apiErr.Status == http.StatusConflict && apiErr.ErrorCode == apitypes.ErrCodeLockReplaced:
@@ -1005,6 +1005,18 @@ var (
 	ErrLockNotFound = fmt.Errorf("lock not found")
 	ErrLockReplaced = fmt.Errorf("lock was released and taken again since")
 )
+
+// lockNotOwnedError is ErrLockNotOwned with the server's response kept
+// reachable through Unwrap, so a --json failure still carries the server's
+// error code. It matches ErrLockNotOwned with errors.Is and prints the same
+// text.
+type lockNotOwnedError struct {
+	response *APIError
+}
+
+func (e *lockNotOwnedError) Error() string        { return ErrLockNotOwned.Error() }
+func (e *lockNotOwnedError) Is(target error) bool { return target == ErrLockNotOwned }
+func (e *lockNotOwnedError) Unwrap() error        { return e.response }
 
 // StatusOptions controls the status list request.
 type StatusOptions struct {

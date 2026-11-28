@@ -2,6 +2,7 @@ package commands
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -338,14 +339,16 @@ func TestUnlockAcknowledgesInJSON(t *testing.T) {
 func TestUnlockRefusesAnotherOwnersLockInJSON(t *testing.T) {
 	const otherOwner = "acme/store#42"
 	for _, tc := range []struct {
-		name    string
-		cmd     UnlockCmd
-		wantErr string
+		name     string
+		cmd      UnlockCmd
+		wantErr  string
+		wantCode string
 	}{
 		{"without --force", UnlockCmd{Database: "games", Type: "mysql"},
-			"the lock on games (mysql) is held by " + otherOwner + ", so it was not released; only its owner can release it, or use --force"},
+			"the lock on games (mysql) is held by " + otherOwner + ", so it was not released; only its owner can release it, or use --force",
+			apitypes.ErrCodeLockNotOwned},
 		{"--force without --auto-approve", UnlockCmd{Database: "games", Type: "mysql", Force: true},
-			"the lock on games (mysql) is held by " + otherOwner + " and --json cannot ask for confirmation, so it was not released; add -y to release it without asking"},
+			"the lock on games (mysql) is held by " + otherOwner + " and --json cannot ask for confirmation, so it was not released; add -y to release it without asking", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := unlockJSONServer(t, "mysql", otherOwner)
@@ -357,6 +360,13 @@ func TestUnlockRefusesAnotherOwnersLockInJSON(t *testing.T) {
 
 			require.EqualError(t, runErr, tc.wantErr)
 			assert.Empty(t, out)
+			apiErr, ok := errors.AsType[*client.APIError](runErr)
+			if tc.wantCode == "" {
+				assert.False(t, ok, "a refusal the CLI makes on its own carries no server error")
+			} else {
+				require.True(t, ok, "the refusal keeps the server's error for --json")
+				assert.Equal(t, tc.wantCode, apiErr.ErrorCode)
+			}
 		})
 	}
 }
