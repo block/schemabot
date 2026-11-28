@@ -108,7 +108,7 @@ func TestCheckSuiteRerunWebhookQueuesImmediately(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, rr.Code)
 	require.JSONEq(t, `{"message":"check_suite re-run queued"}`, rr.Body.String())
-	row, err := store.GetByDeliveryID(t.Context(), storage.WebhookProviderGitHub, "delivery-rerun-1")
+	row, err := store.GetByDeliveryID(t.Context(), storage.ProviderGitHub, "delivery-rerun-1")
 	require.NoError(t, err)
 	require.NotNil(t, row)
 	require.Equal(t, "check_suite", row.Event)
@@ -130,7 +130,7 @@ func TestCheckSuiteRerunWebhookIgnoresHeadWithoutOpenPR(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, rr.Code)
 	require.JSONEq(t, `{"message":"check_suite re-run ignored without an open PR"}`, rr.Body.String())
-	row, err := store.GetByDeliveryID(t.Context(), storage.WebhookProviderGitHub, "delivery-rerun-1")
+	row, err := store.GetByDeliveryID(t.Context(), storage.ProviderGitHub, "delivery-rerun-1")
 	require.NoError(t, err)
 	require.Nil(t, row)
 }
@@ -280,7 +280,7 @@ func TestCheckSuiteRerunWebhookPlansSynchronously(t *testing.T) {
 	require.Equal(t, http.StatusOK, rr.Code)
 	require.JSONEq(t, `{"message":"check_suite re-run processed"}`, rr.Body.String())
 	require.Equal(t, int64(1), planned.Load(), "the open PR is planned in the request")
-	row, err := store.GetByDeliveryID(t.Context(), storage.WebhookProviderGitHub, "delivery-rerun-sync")
+	row, err := store.GetByDeliveryID(t.Context(), storage.ProviderGitHub, "delivery-rerun-sync")
 	require.NoError(t, err)
 	require.Nil(t, row, "no inbox row is stored with durable dispatch off")
 }

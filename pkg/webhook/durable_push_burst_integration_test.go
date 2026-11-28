@@ -140,7 +140,7 @@ func (f *pushBurstFixture) drive(t *testing.T, wantDeliveryID string) string {
 		claimed = next
 	}
 	f.h.driveClaimedDurableWebhook(ctx, 0, f.store, claimed)
-	row, err := f.store.GetByDeliveryID(ctx, storage.WebhookProviderGitHub, wantDeliveryID)
+	row, err := f.store.GetByDeliveryID(ctx, storage.ProviderGitHub, wantDeliveryID)
 	require.NoError(t, err)
 	require.NotNil(t, row)
 	return row.State
@@ -294,7 +294,7 @@ func TestE2EDurableDispatchSupersedesAPushWhoseHeadMovesDuringDiscovery(t *testi
 	f.push(t, "discovery-push", "abc123", claimedHead)
 
 	assert.Equal(t, storage.WebhookEventSuperseded, f.drive(t, "discovery-push"))
-	covered, err := f.store.HasEventForHead(t.Context(), storage.WebhookProviderGitHub, "octocat/hello-world", 1, claimedHead)
+	covered, err := f.store.HasEventForHead(t.Context(), storage.ProviderGitHub, "octocat/hello-world", 1, claimedHead)
 	require.NoError(t, err)
 	assert.False(t, covered, "a head that was never planned as the PR's head must not read as covered")
 	assert.Empty(t, f.result.comments, "nothing is published for a head the PR moved past")

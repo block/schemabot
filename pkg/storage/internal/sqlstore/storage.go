@@ -16,23 +16,24 @@ import (
 
 // Storage implements the storage.Storage interface over database/sql.
 type Storage struct {
-	changeEvents    *changeEventRecorder
-	db              *rebindDB
-	locks           *lockStore
-	plans           *planStore
-	applies         *applyStore
-	tasks           *taskStore
-	applyLogs       *applyLogStore
-	controlRequests *controlRequestStore
-	applyComments   *applyCommentStore
-	planComments    *planCommentStore
-	applyOperations *applyOperationStore
-	checks          *checkStore
-	settings        *settingsStore
-	freezes         *freezeStore
-	freezeOverrides *freezeOverrideStore
-	webhookEvents   *webhookEventStore
-	driverPools     *driverPoolStore
+	changeEvents      *changeEventRecorder
+	db                *rebindDB
+	locks             *lockStore
+	plans             *planStore
+	applies           *applyStore
+	tasks             *taskStore
+	applyLogs         *applyLogStore
+	controlRequests   *controlRequestStore
+	applyComments     *applyCommentStore
+	planComments      *planCommentStore
+	applyOperations   *applyOperationStore
+	checks            *checkStore
+	settings          *settingsStore
+	freezes           *freezeStore
+	freezeOverrides   *freezeOverrideStore
+	mergeGateRequests *mergeGateRequestStore
+	webhookEvents     *webhookEventStore
+	driverPools       *driverPoolStore
 }
 
 var _ storage.Storage = (*Storage)(nil)
@@ -89,22 +90,23 @@ func NewWithDependencies(deps Dependencies) *Storage {
 		maxDriversPerApply = storage.DefaultMaxDriversPerApply
 	}
 	store := &Storage{
-		db:              rdb,
-		locks:           &lockStore{db: rdb, dialect: deps.Dialect, identity: deps.Identity, classifier: deps.Classifier},
-		plans:           &planStore{db: rdb, identity: deps.Identity, classifier: deps.Classifier},
-		applies:         &applyStore{db: rdb, dialect: deps.Dialect, identity: deps.Identity, locker: deps.Locker, classifier: deps.Classifier},
-		tasks:           &taskStore{db: rdb, dialect: deps.Dialect, identity: deps.Identity, locker: deps.Locker, classifier: deps.Classifier},
-		applyLogs:       &applyLogStore{db: rdb, dialect: deps.Dialect, identity: deps.Identity},
-		controlRequests: &controlRequestStore{db: rdb, identity: deps.Identity, classifier: deps.Classifier, dialect: deps.Dialect, locker: deps.Locker},
-		applyComments:   &applyCommentStore{db: rdb, dialect: deps.Dialect},
-		planComments:    &planCommentStore{db: rdb, identity: deps.Identity, dialect: deps.Dialect},
-		applyOperations: &applyOperationStore{db: rdb, dialect: deps.Dialect, identity: deps.Identity, locker: deps.Locker, classifier: deps.Classifier, maxDriversPerApply: maxDriversPerApply},
-		checks:          &checkStore{db: rdb, dialect: deps.Dialect, classifier: deps.Classifier},
-		settings:        &settingsStore{db: rdb, dialect: deps.Dialect, classifier: deps.Classifier},
-		freezes:         &freezeStore{db: rdb, dialect: deps.Dialect, identity: deps.Identity, classifier: deps.Classifier},
-		freezeOverrides: &freezeOverrideStore{db: rdb, dialect: deps.Dialect, identity: deps.Identity, classifier: deps.Classifier},
-		webhookEvents:   &webhookEventStore{db: rdb, dialect: deps.Dialect, identity: deps.Identity, classifier: deps.Classifier},
-		driverPools:     &driverPoolStore{db: rdb, dialect: deps.Dialect},
+		db:                rdb,
+		locks:             &lockStore{db: rdb, dialect: deps.Dialect, identity: deps.Identity, classifier: deps.Classifier},
+		plans:             &planStore{db: rdb, identity: deps.Identity, classifier: deps.Classifier},
+		applies:           &applyStore{db: rdb, dialect: deps.Dialect, identity: deps.Identity, locker: deps.Locker, classifier: deps.Classifier},
+		tasks:             &taskStore{db: rdb, dialect: deps.Dialect, identity: deps.Identity, locker: deps.Locker, classifier: deps.Classifier},
+		applyLogs:         &applyLogStore{db: rdb, dialect: deps.Dialect, identity: deps.Identity},
+		controlRequests:   &controlRequestStore{db: rdb, identity: deps.Identity, classifier: deps.Classifier, dialect: deps.Dialect, locker: deps.Locker},
+		applyComments:     &applyCommentStore{db: rdb, dialect: deps.Dialect},
+		planComments:      &planCommentStore{db: rdb, identity: deps.Identity, dialect: deps.Dialect},
+		applyOperations:   &applyOperationStore{db: rdb, dialect: deps.Dialect, identity: deps.Identity, locker: deps.Locker, classifier: deps.Classifier, maxDriversPerApply: maxDriversPerApply},
+		checks:            &checkStore{db: rdb, dialect: deps.Dialect, classifier: deps.Classifier},
+		settings:          &settingsStore{db: rdb, dialect: deps.Dialect, classifier: deps.Classifier},
+		freezes:           &freezeStore{db: rdb, dialect: deps.Dialect, identity: deps.Identity, classifier: deps.Classifier},
+		freezeOverrides:   &freezeOverrideStore{db: rdb, dialect: deps.Dialect, identity: deps.Identity, classifier: deps.Classifier},
+		mergeGateRequests: &mergeGateRequestStore{db: rdb, dialect: deps.Dialect, identity: deps.Identity, classifier: deps.Classifier},
+		webhookEvents:     &webhookEventStore{db: rdb, dialect: deps.Dialect, identity: deps.Identity, classifier: deps.Classifier},
+		driverPools:       &driverPoolStore{db: rdb, dialect: deps.Dialect},
 	}
 	if deps.Options.ChangeEvents != nil {
 		logger := deps.Options.ChangeEventLog
@@ -187,6 +189,11 @@ func (s *Storage) FreezeOverrides() storage.FreezeOverrideStore {
 // WebhookEvents returns the durable webhook event inbox store.
 func (s *Storage) WebhookEvents() storage.WebhookEventStore {
 	return s.webhookEvents
+}
+
+// MergeGateRequests returns the durable merge gate request store.
+func (s *Storage) MergeGateRequests() storage.MergeGateRequestStore {
+	return s.mergeGateRequests
 }
 
 // DriverPools returns the store of each server's driver pool.

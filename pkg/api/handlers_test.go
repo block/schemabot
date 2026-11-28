@@ -51,6 +51,9 @@ func (m *mockStorage) Settings() storage.SettingsStore              { return nil
 func (m *mockStorage) Freezes() storage.FreezeStore                 { return nil }
 func (m *mockStorage) FreezeOverrides() storage.FreezeOverrideStore { return nil }
 func (m *mockStorage) WebhookEvents() storage.WebhookEventStore     { return m.webhookEvents }
+func (m *mockStorage) MergeGateRequests() storage.MergeGateRequestStore {
+	return nil
+}
 func (m *mockStorage) DriverPools() storage.DriverPoolStore {
 	return &m.driverPools
 }

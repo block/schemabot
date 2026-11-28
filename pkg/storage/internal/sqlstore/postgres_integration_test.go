@@ -1369,7 +1369,7 @@ func TestPostgresPurgeKeepsARowReopenedWhileTheDeleteWaits(t *testing.T) {
 	}
 	require.NoError(t, result.err)
 	assert.Equal(t, int64(0), result.deleted, "the reopened row is no longer old or finished")
-	event, err := store.WebhookEvents().GetByDeliveryID(ctx, storage.WebhookProviderGitHub, deliveryID)
+	event, err := store.WebhookEvents().GetByDeliveryID(ctx, storage.ProviderGitHub, deliveryID)
 	require.NoError(t, err)
 	require.NotNil(t, event, "a row reopened while the delete waited must survive")
 	assert.Equal(t, storage.WebhookEventPending, event.State)

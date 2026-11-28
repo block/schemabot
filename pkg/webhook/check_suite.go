@@ -160,7 +160,7 @@ func (h *Handler) handleCheckSuite(ctx context.Context, metricApp string, w http
 
 	retryAfter := time.Now().Add(h.checkSuiteRecoveryGrace)
 	event := &storage.WebhookEvent{
-		Provider:   storage.WebhookProviderGitHub,
+		Provider:   storage.ProviderGitHub,
 		DeliveryID: deliveryID,
 		Event:      "check_suite",
 		Action:     payload.Action,
@@ -459,7 +459,7 @@ func (h *Handler) handleCheckSuiteRerequest(ctx context.Context, metricApp strin
 	}
 
 	event := &storage.WebhookEvent{
-		Provider:   storage.WebhookProviderGitHub,
+		Provider:   storage.ProviderGitHub,
 		DeliveryID: deliveryID,
 		Event:      "check_suite",
 		Action:     payload.Action,

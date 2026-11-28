@@ -276,7 +276,7 @@ func snapshotPublicationTarget(ctx context.Context, client *ghclient.Installatio
 // and check-suite recovery share both the target observation and the identity
 // of an already queued recovery, so concurrent signals converge on one delivery.
 func (h *Handler) recoveryTargetCovered(ctx context.Context, store storage.WebhookEventStore, repo string, pr int, headSHA, observation string) (bool, error) {
-	found, err := store.HasEventForHead(ctx, storage.WebhookProviderGitHub, repo, pr, headSHA)
+	found, err := store.HasEventForHead(ctx, storage.ProviderGitHub, repo, pr, headSHA)
 	if err != nil {
 		return false, fmt.Errorf("read head coverage: %w", err)
 	}
@@ -291,7 +291,7 @@ func (h *Handler) recoveryTargetCovered(ctx context.Context, store storage.Webho
 		if observed.DeliveryID == "" {
 			return true, nil
 		}
-		delivery, err := store.GetByDeliveryID(ctx, storage.WebhookProviderGitHub, observed.DeliveryID)
+		delivery, err := store.GetByDeliveryID(ctx, storage.ProviderGitHub, observed.DeliveryID)
 		if err != nil {
 			return false, fmt.Errorf("read observed target delivery: %w", err)
 		}
@@ -310,7 +310,7 @@ func (h *Handler) recoveryTargetCovered(ctx context.Context, store storage.Webho
 			}
 		}
 	}
-	queued, err := store.GetByDeliveryID(ctx, storage.WebhookProviderGitHub, recoveryGUIDForObservation(repo, pr, headSHA, observation, observed))
+	queued, err := store.GetByDeliveryID(ctx, storage.ProviderGitHub, recoveryGUIDForObservation(repo, pr, headSHA, observation, observed))
 	if err != nil {
 		return false, fmt.Errorf("read target recovery delivery: %w", err)
 	}
