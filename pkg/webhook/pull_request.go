@@ -651,8 +651,9 @@ func (h *Handler) dispatchAutoPlanForPR(ctx context.Context, client *ghclient.In
 	h.cleanupStaleChecks(repo, pr, headSHA, installationID, affectedDatabases)
 
 	if len(configs) > 0 {
-		// A database this head dropped gets no new plan comment, so nothing
-		// else retires the one an earlier head left for it.
+		// A database this head dropped, or now plans under another type, gets
+		// no new plan comment under its old type, so nothing else retires the
+		// one an earlier head left for it.
 		h.retirePlanCommentsForRemovedDatabases(ctx, client, repo, pr, headSHA, prInfo, affectedDatabases)
 	}
 

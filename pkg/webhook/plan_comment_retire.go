@@ -306,13 +306,16 @@ func (h *Handler) retireStalePlanCommentsForPR(ctx context.Context, client *ghcl
 }
 
 // retirePlanCommentsForRemovedDatabases retires the plan comments of databases
-// the PR's head no longer plans under any type. A plan comment is retired by the
-// next comment posted for its own database, so a database the head drops gets
-// no post and its earlier-head comment stays expanded, still showing DDL this
-// head does not propose and its apply prompt. A database the head still plans,
-// under any type, is left to its own plan's sweep, as are comments that render
-// the current head. snapshot is the PR as discovery read it when it computed
-// affectedDatabases. Nothing reaches GitHub unless a comment needs retiring.
+// the PR's head no longer plans under the same name and type. A plan comment is
+// retired by the next comment posted for its own database and type, so a
+// database the head drops gets no post and its earlier-head comment stays
+// expanded, still showing DDL this head does not propose and its apply prompt.
+// The same holds for a database whose type changed: the post under its new type
+// never lists the comment under its old type. A database the head still plans
+// under the same type is left to its own plan's sweep, as are comments that
+// render the current head. snapshot is the PR as discovery read it when it
+// computed affectedDatabases. Nothing reaches GitHub unless a comment needs
+// retiring.
 func (h *Handler) retirePlanCommentsForRemovedDatabases(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, headSHA string, snapshot *ghclient.PullRequestInfo, affectedDatabases map[checkDatabaseKey]bool) {
 	if headSHA == "" {
 		h.logger.Info("skipping plan comment sweep for removed databases because the delivery carries no head to compare against",
@@ -361,15 +364,12 @@ func (h *Handler) retirePlanCommentsForRemovedDatabases(ctx context.Context, cli
 }
 
 // planCommentsForRemovedDatabases returns the comments among priors that
-// render an earlier head for a database the PR's head no longer plans.
+// render an earlier head for a database the PR's head no longer plans under
+// the comment's name and type.
 func planCommentsForRemovedDatabases(priors []*storage.PlanComment, affectedDatabases map[checkDatabaseKey]bool, headSHA string) []*storage.PlanComment {
-	plannedNames := make(map[string]bool, len(affectedDatabases))
-	for key := range affectedDatabases {
-		plannedNames[key.databaseName] = true
-	}
 	var removed []*storage.PlanComment
 	for _, prior := range priors {
-		if plannedNames[storage.CanonicalKey(prior.DatabaseName)] {
+		if affectedDatabases[newCheckDatabaseKey(prior.DatabaseName, prior.DatabaseType)] {
 			continue
 		}
 		if prior.HeadSHA == headSHA {

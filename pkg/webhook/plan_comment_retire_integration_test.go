@@ -677,26 +677,41 @@ func TestRemovedDatabasePlanCommentSweepKeepsApplyOwnedUnderMinimizePolicy(t *te
 	assert.Empty(t, unretiredHeads(t, st, repo, 42, "ledger", "mysql"))
 }
 
-// TestRemovedDatabasePlanCommentSweepKeepsDatabaseUnderNewType covers a
-// database whose type changes while the PR is open. The head still plans the
-// database under its new type, so its comment under the old type is not a
-// removed database's comment and stays expanded.
-func TestRemovedDatabasePlanCommentSweepKeepsDatabaseUnderNewType(t *testing.T) {
+// TestRemovedDatabasePlanCommentSweepRetiresDatabaseUnderOldType covers a
+// database whose type changes while the PR is open: orders is planned as mysql
+// at head A and as strata at head B. Head B's strata plan retires only strata
+// comments, so the sweep deletes the head-A mysql comment, which would
+// otherwise keep showing mysql DDL and its apply prompt. The strata comment is
+// left to the strata plan's own sweep.
+func TestRemovedDatabasePlanCommentSweepRetiresDatabaseUnderOldType(t *testing.T) {
 	const repo = "org/plan-retire-removed-database-new-type"
 	h, st, fake := setupPlanCommentHandler(t, repo, true)
 
-	insertPlanCommentRow(t, st, repo, 42, "orders", "staging", "shaA", 9001, "IC_orders_shaA")
+	insertPlanCommentRow(t, st, repo, 42, "orders", "staging", "shaA", 9001, "IC_orders_mysql_shaA")
+	require.NoError(t, st.PlanComments().Insert(t.Context(), &storage.PlanComment{
+		Repository:       repo,
+		PullRequest:      42,
+		DatabaseName:     "orders",
+		DatabaseType:     "strata",
+		EnvironmentScope: "staging",
+		HeadSHA:          "shaA",
+		GitHubCommentID:  9002,
+		GitHubNodeID:     "IC_orders_strata_shaA",
+	}))
 	fake.setCurrentHead("shaB")
 
 	client, err := h.clientForRepo(repo, 12345)
 	require.NoError(t, err)
-	planned := map[checkDatabaseKey]bool{newCheckDatabaseKey("Orders", "strata"): true}
+	planned := map[checkDatabaseKey]bool{newCheckDatabaseKey("Orders", "Strata"): true}
 	h.retirePlanCommentsForRemovedDatabases(t.Context(), client, repo, 42, "shaB", discoverySnapshot("shaB"), planned)
 
-	assert.Empty(t, fake.deletedCommentIDs())
+	assert.Equal(t, []int64{9001}, fake.deletedCommentIDs(),
+		"only the comment under the database's old type is deleted")
 	assert.Empty(t, fake.minimizedNodes())
-	assert.Equal(t, 0, fake.prFetchCount())
-	assert.Equal(t, []string{"shaA"}, unretiredHeads(t, st, repo, 42, "orders", "mysql"))
+	assert.Empty(t, unretiredHeads(t, st, repo, 42, "orders", "mysql"))
+	assert.Equal(t, []string{"shaA"}, unretiredHeads(t, st, repo, 42, "orders", "strata"),
+		"the comment under the planned type is left to its own plan's sweep")
+	assert.Equal(t, 0, fake.createCount(), "the sweep posts no comment")
 }
 
 // TestPlanCommentSupersedeMinimizePolicyMinimizes covers the minimize-based
