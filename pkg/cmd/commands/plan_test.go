@@ -1107,3 +1107,39 @@ func TestWritePlanBody_ShowsDropOfUnderscoreTable(t *testing.T) {
 		})
 	}
 }
+
+// A plan holds a foreign-key drop the engine refuses and a column drop that
+// needs consent. The refused drop is listed once, under what cannot be
+// applied, and the unsafe changes list only the column drop that consent can
+// make run. The PR comment renders the same plan the same way.
+func TestOutputPlanResultListsARefusedUnsafeChangeOnce(t *testing.T) {
+	output := captureStdout(func() { OutputPlanResult(refusedAndUnsafePlan(), "shop", "staging", ".", false) })
+	unsafe, blocked, found := strings.Cut(output, "Cannot apply")
+	require.True(t, found, "the refused change is listed as one the plan cannot apply:\n%s", output)
+	assert.Contains(t, unsafe, "items: statement drops column \"legacy\" from table \"items\"")
+	assert.NotContains(t, unsafe, refusedDropUnsafeReason, "the refused drop is not offered for consent")
+	assert.Equal(t, 1, strings.Count(output, refusedDropCause), "the refused drop is listed once")
+	assert.Contains(t, blocked, refusedDropCause)
+}
+
+const (
+	refusedDropUnsafeReason = `statement drops foreign key "orders_region_id_fkey" from table "orders"`
+	refusedDropCause        = `drops foreign key "orders_region_id_fkey", which a schema file cannot declare`
+	refusedDropModeReason   = `statement for table "orders" ` + refusedDropCause
+)
+
+// refusedAndUnsafePlan is a PostgreSQL plan with one refused unsafe change and
+// one unsafe change that consent can make run.
+func refusedAndUnsafePlan() *apitypes.PlanResponse {
+	return &apitypes.PlanResponse{
+		Database:     "shop",
+		DatabaseType: "postgres",
+		Engine:       "postgres",
+		Changes: []*apitypes.SchemaChangeResponse{{Namespace: "public", TableChanges: []*apitypes.TableChangeResponse{
+			{TableName: "orders", DDL: "ALTER TABLE public.orders DROP CONSTRAINT orders_region_id_fkey", ChangeType: "alter",
+				IsUnsafe: true, UnsafeReason: refusedDropUnsafeReason, ExecutionMode: "blocked", ModeReason: refusedDropModeReason},
+			{TableName: "items", DDL: "ALTER TABLE public.items DROP COLUMN legacy", ChangeType: "alter",
+				IsUnsafe: true, UnsafeReason: `statement drops column "legacy" from table "items"`},
+		}}},
+	}
+}
