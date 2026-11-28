@@ -27,6 +27,7 @@ func TestQuoteNameMatchesPostgreSQLQuoting(t *testing.T) {
 		"qualified":              {parts: []string{"public", "users"}, want: `"public"."users"`},
 		"unicode":                {parts: []string{"café"}, want: `"café"`},
 		"newline":                {parts: []string{"a\nb"}, want: `"a\nb"`},
+		"zero-width space":       {parts: []string{"a\u200bb"}, want: `"a\u200bb"`},
 		"byte that is not UTF-8": {parts: []string{"caf\xe9"}, want: `"caf\xe9"`},
 		"empty":                  {parts: []string{""}, want: `""`},
 	} {
