@@ -309,8 +309,9 @@ func unlockJSONServer(t *testing.T, heldType, owner string) *httptest.Server {
 }
 
 // unlock --json prints one acknowledgement naming the database and type: the
-// lock was released (with the previous owner when --force took it), or no
-// lock was held under that type (naming the type one is held under).
+// lock was released (with the previous owner when --force took another
+// owner's lock), or no lock was held under that type (naming the type one is
+// held under).
 func TestUnlockAcknowledgesInJSON(t *testing.T) {
 	const otherOwner = "acme/store#42"
 	for _, tc := range []struct {
@@ -324,6 +325,8 @@ func TestUnlockAcknowledgesInJSON(t *testing.T) {
 			unlockAck{Outcome: unlockOutcomeReleased}},
 		{"forced release", "mysql", otherOwner, UnlockCmd{Database: "games", Type: "mysql", Force: true, AutoApprove: true},
 			unlockAck{Outcome: unlockOutcomeReleased, PreviousOwner: otherOwner}},
+		{"forced release of the caller's own lock", "mysql", client.GenerateCLIOwner(), UnlockCmd{Database: "games", Type: "mysql", Force: true},
+			unlockAck{Outcome: unlockOutcomeReleased}},
 		{"no lock under the type", "vitess", otherOwner, UnlockCmd{Database: "games", Type: "mysql"},
 			unlockAck{Outcome: unlockOutcomeNoLock, LockedAsType: "vitess"}},
 	} {

@@ -40,7 +40,8 @@ type unlockAck struct {
 	Database     string `json:"database"`
 	DatabaseType string `json:"database_type"`
 	Outcome      string `json:"outcome"`
-	// PreviousOwner is the owner of a lock --force released.
+	// PreviousOwner is the owner of another owner's lock --force released,
+	// and empty when the lock released was this command's own.
 	PreviousOwner string `json:"previous_owner,omitempty"`
 	// LockedAsType is the database type a lock on this database is held
 	// under, when no lock was found under the requested type.
@@ -129,7 +130,11 @@ func (cmd *UnlockCmd) Run(g *Globals) error {
 			return fmt.Errorf("force release lock: %w", err)
 		}
 		if cmd.JSON {
-			return writeJSON(unlockAck{Operation: "unlock", Database: database, DatabaseType: dbType, Outcome: unlockOutcomeReleased, PreviousOwner: existingLock.Owner})
+			ack := unlockAck{Operation: "unlock", Database: database, DatabaseType: dbType, Outcome: unlockOutcomeReleased}
+			if heldByAnotherOwner(existingLock, owner) {
+				ack.PreviousOwner = existingLock.Owner
+			}
+			return writeJSON(ack)
 		}
 		templates.WriteLockForceReleased(database, dbType, existingLock.Owner)
 		return nil
