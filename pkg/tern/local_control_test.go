@@ -580,6 +580,36 @@ func TestLocalClient_StopOwnedApplyReturnsMySQLEngineStopError(t *testing.T) {
 	assert.Nil(t, apply.CompletedAt)
 }
 
+// A stop that the engine answers with "already completed" while a step is
+// queued behind the running one still stops the queued step: the running step
+// finished on the engine and keeps its outcome, and the queued step, which
+// never started, is stopped so a start can resume it.
+func TestLocalClient_StopOutrunByTheRunningStepStillStopsTheQueuedStep(t *testing.T) {
+	apply := &storage.Apply{
+		ID:              42,
+		ApplyIdentifier: "apply-mysql-stop-step-finished",
+		State:           state.Apply.Running,
+		Database:        "testdb",
+		DatabaseType:    storage.DatabaseTypeMySQL,
+		Environment:     "staging",
+	}
+	running := &storage.Task{ID: 7, ApplyID: apply.ID, TaskIdentifier: "task-running", Database: "testdb", Namespace: "testdb", State: state.Task.Running}
+	queued := &storage.Task{ID: 8, ApplyID: apply.ID, TaskIdentifier: "task-queued", Database: "testdb", Namespace: "testdb", State: state.Task.Pending}
+	eng := &controlCaptureEngine{stopErr: engine.NewAlreadyCompletedError("schema change already completed")}
+	client := newMySQLControlTestClient(apply, []*storage.Task{running, queued}, eng)
+
+	resp, err := client.stopOwnedApply(t.Context(), &ternv1.StopRequest{ApplyId: apply.ApplyIdentifier}, "")
+
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	assert.True(t, resp.Accepted)
+	assert.Equal(t, int64(1), resp.StoppedCount)
+	assert.Empty(t, resp.ErrorMessage, "the stop took effect on the queued step, so it is not reported as already completed")
+	assert.Equal(t, state.Task.Completed, running.State, "the step that finished on the engine keeps its outcome")
+	assert.Equal(t, state.Task.Stopped, queued.State, "the queued step never started, so it is stopped")
+	assert.Equal(t, state.Apply.Stopped, apply.State)
+}
+
 // Sequential MySQL applies can contain tasks from multiple namespaces, but only
 // one Spirit operation is live at a time. Stop and the post-stop progress
 // snapshot must use the namespace for the task that had live engine work, not a
