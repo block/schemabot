@@ -56,11 +56,7 @@ func (cmd *RevertCmd) Run(g *Globals) error {
 		return err
 	}
 	if cmd.JSON {
-		outcome := controlOutcomeRequested
-		if resp.Status == apitypes.ControlStatusAlreadyRequested {
-			outcome = controlOutcomeAlreadyRequested
-		}
-		return writeControlAck("revert", cmd.ControlFlags, outcome, progressState(result))
+		return writeControlAck("revert", cmd.ControlFlags, controlOutcomeFor(resp.Status), progressState(result))
 	}
 	target := formatControlTarget(cmd.ApplyID, cmd.Database, cmd.Environment)
 	if resp.Status == apitypes.ControlStatusAlreadyRequested {

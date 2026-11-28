@@ -60,7 +60,7 @@ func (cmd *ReleaseCmd) Run(g *Globals) error {
 	}
 
 	if cmd.JSON {
-		return writeControlAck("release", cmd.ControlFlags, controlOutcomeRequested, curState)
+		return writeControlAck("release", cmd.ControlFlags, controlOutcomeFor(releaseResult.Status), curState)
 	}
 	templates.WriteReleaseSuccess(templates.ReleaseData{
 		Database:    cmd.Database,

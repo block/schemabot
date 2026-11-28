@@ -8393,6 +8393,7 @@ func TestCutoverHandler(t *testing.T) {
 		err := json.NewDecoder(retryW.Body).Decode(&resp)
 		require.NoError(t, err)
 		assert.True(t, resp.Accepted)
+		assert.Equal(t, apitypes.ControlStatusAlreadyRequested, resp.Status, "the retry joined the pending request and recorded nothing new")
 	})
 
 	t.Run("returns accepted without queuing when cutover already in progress", func(t *testing.T) {

@@ -72,15 +72,14 @@ func (cmd *CutoverCmd) Run(ctx context.Context, g *Globals) error {
 	}
 
 	if cmd.JSON {
-		outcome := controlOutcomeRequested
-		if cutoverResult.Status == apitypes.ControlStatusAlreadyInProgress {
-			outcome = controlOutcomeAlreadyRequested
-		}
-		return writeControlAck("cutover", cmd.ControlFlags, outcome, progressState(result))
+		return writeControlAck("cutover", cmd.ControlFlags, controlOutcomeFor(cutoverResult.Status), progressState(result))
 	}
-	if cutoverResult.Status == apitypes.ControlStatusAlreadyInProgress {
+	switch cutoverResult.Status {
+	case apitypes.ControlStatusAlreadyInProgress:
 		fmt.Println("✓ Cutover already in progress.")
-	} else {
+	case apitypes.ControlStatusAlreadyRequested:
+		fmt.Println("✓ Cutover already requested.")
+	default:
 		fmt.Println("✓ Cutover requested successfully.")
 	}
 	fmt.Println("🔄 Cutting over...")

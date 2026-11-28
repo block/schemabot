@@ -79,7 +79,7 @@ func (cmd *StartCmd) Run(g *Globals) error {
 	}
 
 	if cmd.JSON {
-		return writeControlAck("start", cmd.ControlFlags, controlOutcomeRequested, curState)
+		return writeControlAck("start", cmd.ControlFlags, controlOutcomeFor(startResult.Status), curState)
 	}
 	if !cmd.Watch {
 		templates.WriteStartNoWatch(cmd.ApplyID, cmd.Database, cmd.Environment)
