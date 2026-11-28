@@ -170,7 +170,7 @@ func refuseEnumTypeDeclaredTwice(namespace string, files map[string]pgstatement.
 // escape string constant (E'...'), so the reason stays on one visible line
 // and still reads as SQL that spells the same label.
 func enumLabelLiteral(label string) string {
-	if !needsEscapeStringConstant(label) {
+	if !hasUnprintable(label) {
 		return "'" + strings.ReplaceAll(label, "'", "''") + "'"
 	}
 	var b strings.Builder
@@ -193,20 +193,6 @@ func enumLabelLiteral(label string) string {
 	}
 	b.WriteByte('\'')
 	return b.String()
-}
-
-// needsEscapeStringConstant reports whether s holds a character that does
-// not print or a byte that is not valid UTF-8, which a standard string
-// constant could only carry raw.
-func needsEscapeStringConstant(s string) bool {
-	for len(s) > 0 {
-		r, size := utf8.DecodeRuneInString(s)
-		if r == utf8.RuneError && size == 1 || !strconv.IsPrint(r) {
-			return true
-		}
-		s = s[size:]
-	}
-	return false
 }
 
 // escapeStringRune is the backslash escape PostgreSQL reads back as r inside

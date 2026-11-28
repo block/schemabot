@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/block/pg-sprite/pkg/executor"
@@ -264,14 +265,21 @@ func TestEnumTypeRefusals(t *testing.T) {
 			err: &enumTypeError{label: "paid", err: fmt.Errorf("add label: %w: %w", executor.ErrEnumLabelExists,
 				&pgconn.PgError{Code: "42710", Message: `enum label "paid" already exists`})},
 			reason: "planned-object-drift",
-			detail: `enum type "order_status" already has label "paid", which another change added after planning; re-plan against the current schema`,
+			detail: `enum type "order_status" already has label 'paid', which another change added after planning; re-plan against the current schema`,
 		},
 		{
 			name: "placement label renamed after planning",
 			err: &enumTypeError{label: "packed", neighbor: "shipped", err: fmt.Errorf("add label: %w: %w", executor.ErrEnumNeighborMissing,
 				&pgconn.PgError{Code: "22023", Message: `"shipped" is not an existing enum label`})},
 			reason: "planned-object-drift",
-			detail: `"packed" is placed next to label "shipped", which another change renamed or removed from enum type "order_status" after planning; re-plan against the current schema`,
+			detail: `'packed' is placed next to label 'shipped', which another change renamed or removed from enum type "order_status" after planning; re-plan against the current schema`,
+		},
+		{
+			name: "label whose constant outgrows a plain one is cut",
+			err: &enumTypeError{label: strings.Repeat("\a", maxIdentifierLength), err: fmt.Errorf("add label: %w: %w", executor.ErrEnumLabelExists,
+				&pgconn.PgError{Code: "42710", Message: "enum label already exists"})},
+			reason: "planned-object-drift",
+			detail: `enum type "order_status" already has label E'` + strings.Repeat(`\x07`, 14) + `...', which another change added after planning; re-plan against the current schema`,
 		},
 		{
 			name:   "engine invariant violated",

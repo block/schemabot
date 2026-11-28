@@ -119,12 +119,12 @@ func enumTypeRefusal(err error, typeName string) *refusal {
 	}
 	if errors.Is(err, executor.ErrEnumLabelExists) {
 		return &refusal{reason: "planned-object-drift",
-			cause:  fmt.Sprintf("enum type %s already has label %s, which another change added after planning", quotedTable(typeName), quotedTable(enumErr.label)),
+			cause:  fmt.Sprintf("enum type %s already has label %s, which another change added after planning", quotedTable(typeName), quotedLabel(enumErr.label)),
 			remedy: replanRemedy}
 	}
 	if errors.Is(err, executor.ErrEnumNeighborMissing) {
 		return &refusal{reason: "planned-object-drift",
-			cause:  fmt.Sprintf("%s is placed next to label %s, which another change renamed or removed from enum type %s after planning", quotedTable(enumErr.label), quotedTable(enumErr.neighbor), quotedTable(typeName)),
+			cause:  fmt.Sprintf("%s is placed next to label %s, which another change renamed or removed from enum type %s after planning", quotedLabel(enumErr.label), quotedLabel(enumErr.neighbor), quotedTable(typeName)),
 			remedy: replanRemedy}
 	}
 	if executor.OutcomeCode(err) == executor.CodeInvariantViolation {

@@ -74,10 +74,10 @@ func TestDestructiveReasonNeutralizesTheFindingSeparatorInTheTableName(t *testin
 // reviewer sees the name the statement actually drops.
 func TestDestructiveReasonEscapesInvisibleCharactersInNames(t *testing.T) {
 	got := destructiveReason(droppedStatement(schemadiff.DroppedColumn, "zw\u200bcol"), "rtl\u202ename", false)
-	assert.Equal(t, `statement drops column "zw\u200bcol" from table "rtl\u202ename": its values are deleted, and reverting the schema file does not bring them back`, got)
+	assert.Equal(t, `statement drops column U&"zw\200bcol" from table U&"rtl\202ename": its values are deleted, and reverting the schema file does not bring them back`, got)
 
 	got = destructiveReason(droppedStatement(schemadiff.DroppedIndex, "a\nb; c"), "users", false)
-	assert.Equal(t, `statement drops index "a\nb, c" from table "users": queries that use it lose it, and putting it back means building it again`, got)
+	assert.Equal(t, `statement drops index U&"a\000ab, c" from table "users": queries that use it lose it, and putting it back means building it again`, got)
 	assert.Len(t, ui.LintReasons(got), 1, "the reason renders as one finding")
 }
 

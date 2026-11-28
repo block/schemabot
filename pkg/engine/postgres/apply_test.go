@@ -145,7 +145,7 @@ func TestClassifyRefusal(t *testing.T) {
 				Unclaimed: []string{"users\npkey1"},
 			},
 			wantReason:    "create-name-mismatch",
-			wantDetail:    []string{`"users/pkey"`, `"users\npkey1"`},
+			wantDetail:    []string{`"users/pkey"`, `U&"users\000apkey1"`},
 			wantNotDetail: []string{"|", "\n"},
 		},
 		{
@@ -706,8 +706,8 @@ func TestQuotedTableBoundsEscapedNames(t *testing.T) {
 		{name: "a backslash is left as written", table: `back\slash`, want: `"back\slash"`},
 		{name: "quotes throughout", table: strings.Repeat(`"`, maxIdentifierLength), want: `"` + strings.Repeat(`""`, 30) + `..."`},
 		{name: "multi-byte runes behind doubled quotes", table: strings.Repeat(`"`, 20) + strings.Repeat("é", 21), want: `"` + strings.Repeat(`""`, 20) + strings.Repeat("é", 10) + `..."`},
-		{name: "a control character is escaped", table: "a\nb", want: `"a\nb"`},
-		{name: "a byte that is not UTF-8 is escaped", table: "caf\xe9", want: `"caf\xe9"`},
+		{name: "a control character is escaped", table: "a\nb", want: `U&"a\000ab"`},
+		{name: "a byte that is not UTF-8 is escaped", table: "caf\xe9", want: `U&"caf\xe9"`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -3685,7 +3685,7 @@ func TestCancelledIndexCleanupDetailSanitizesIdentifier(t *testing.T) {
 		dropped: []executor.DroppedIndex{{Schema: "public", Index: "pgsprite_abandoned_42", IndexOID: 42}},
 	}
 
-	assert.Equal(t, `Concurrent index build cancelled; invalid index "public"."users/email\nidx" was removed`, cancelledIndexCleanupDetail(err))
+	assert.Equal(t, `Concurrent index build cancelled; invalid index "public".U&"users/email\000aidx" was removed`, cancelledIndexCleanupDetail(err))
 }
 
 func TestBuildIndexConcurrentlyCleansUpCancelledBuildWithUnobservableBuilder(t *testing.T) {

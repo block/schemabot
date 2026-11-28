@@ -1273,7 +1273,7 @@ func sqlstateSuffix(err error) string {
 func quarantinedNames(skipped []executor.QuarantinedIndex) string {
 	names := make([]string, 0, len(skipped))
 	for _, entry := range skipped {
-		names = append(names, fmt.Sprintf("%s.%s", quoteName(entry.Schema), quoteName(entry.Index)))
+		names = append(names, quoteName(entry.Schema, entry.Index))
 	}
 	return strings.Join(names, ", ")
 }
@@ -2139,15 +2139,29 @@ const quotedTableWidth = len(`"`) + 63 + len(`"`)
 
 // quotedTable renders a table name for a refusal cause whose remedy is
 // pinned inside the narrowest surface's clamp. The rendering is the quoted
-// identifier, bounded at quotedTableWidth: quoting escapes a quote, a
-// backslash, or a control character into more bytes than the identifier
-// carries, and an identifier of legal length may be made of such characters,
-// so a name is cut when its quoted form would take more than the room a
-// plain name of the same legal length takes. The cut costs the operator
-// nothing they rely on — every surface renders the detail beside the table
-// it belongs to.
+// identifier, bounded at quotedTableWidth: quoting doubles an embedded
+// double quote and writes a character that does not print as an escape of
+// several bytes, and an identifier of legal length may be made of such
+// characters, so a name is cut when its quoted form would take more than the
+// room a plain name of the same legal length takes. The cut costs the
+// operator nothing they rely on — every surface renders the detail beside
+// the table it belongs to.
 func quotedTable(table string) string {
 	return boundedQuote(table, quotedTableWidth)
+}
+
+// quotedLabelWidth bounds the rendering of an enum label in a refusal cause
+// the way quotedTableWidth bounds a table name: the string constant of a
+// label of the maximum legal length whose characters need no escaping.
+const quotedLabelWidth = len(`'`) + 63 + len(`'`)
+
+// quotedLabel renders an enum label for a refusal cause as the string
+// constant the plan reason writes, bounded at quotedLabelWidth for the same
+// reason quotedTable bounds a table name: doubling a single quote, the E
+// prefix and the escape of a character that does not print can make the
+// constant of a legal label wider than a plain one.
+func quotedLabel(label string) string {
+	return boundedRendering(label, quotedLabelWidth, enumLabelLiteral, `'`)
 }
 
 // quotedCutMark ends a quoted identifier that was cut to fit its width, in
@@ -2161,22 +2175,32 @@ const (
 
 // boundedQuote renders an identifier quoted inside a byte width: the quoted
 // form when it fits, otherwise the longest prefix that fits with the cut
-// mark in place of its closing quote. The prefix is cut on a rune boundary,
-// and by requoting rather than slicing the quoted form, so a cut never
-// splits an escape sequence.
+// mark in place of its closing quote.
 func boundedQuote(name string, width int) string {
-	if q := quoteName(name); len(q) <= width {
-		return q
+	return boundedRendering(name, width, func(s string) string { return quoteName(s) }, `"`)
+}
+
+// boundedRendering renders s inside a byte width: the whole rendering when
+// it fits, otherwise the rendering of the longest prefix that fits with
+// "..." and the closing quote in place of its own closing quote. The prefix
+// is cut on a rune boundary, and by rendering the prefix rather than
+// slicing the whole rendering, so a cut never splits an escape sequence or
+// a doubled quote.
+func boundedRendering(s string, width int, render func(string) string, closing string) string {
+	if whole := render(s); len(whole) <= width {
+		return whole
 	}
-	kept := `"`
-	for i := range name {
-		q := quoteName(name[:i])
-		if len(q)-len(`"`)+len(quotedCutMark) > width {
+	cutMark := "..." + closing
+	empty := render("")
+	kept := empty[:len(empty)-len(closing)]
+	for i := range s {
+		prefix := render(s[:i])
+		if len(prefix)-len(closing)+len(cutMark) > width {
 			break
 		}
-		kept = q[:len(q)-len(`"`)]
+		kept = prefix[:len(prefix)-len(closing)]
 	}
-	return kept + quotedCutMark
+	return kept + cutMark
 }
 
 // mismatchNames renders the missing names and the owned names inside one
@@ -3137,12 +3161,12 @@ func cancelledIndexCleanupDetail(err error) string {
 	if !errors.As(err, &cleanup) {
 		return ""
 	}
-	name := fmt.Sprintf("%s.%s", quoteName(cleanup.verdict.Schema), quoteName(cleanup.verdict.Index))
+	name := quoteName(cleanup.verdict.Schema, cleanup.verdict.Index)
 	if cleanup.cleaned {
 		return sanitizeReasonText(cleanedIndexDetail(name, cleanup.dropped, cleanup.skipped))
 	}
 	if cleanup.existing != nil && !cleanup.identityUncertain {
-		name = fmt.Sprintf("%s.%s", quoteName(cleanup.existing.Schema), quoteName(cleanup.existing.Index))
+		name = quoteName(cleanup.existing.Schema, cleanup.existing.Index)
 		return sanitizeReasonText(fmt.Sprintf("Concurrent index build cancelled; invalid index %s remains until an operator removes it; see the PostgreSQL invalid-index recovery guidance", name))
 	}
 	return sanitizeReasonText(fmt.Sprintf("Concurrent index build cancelled; the invalid index remains under %s or an identity-derived pgsprite_abandoned_<oid> name; query pg_index joined to pg_class for invalid indexes on the table, then follow the PostgreSQL invalid-index recovery guidance", name))
