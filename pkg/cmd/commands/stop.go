@@ -75,7 +75,7 @@ func (cmd *StopCmd) Run(g *Globals) error {
 		return nil
 	}
 	if refusal, ok := stopUnsupportedRefusal(err, cmd.ApplyID, cmd.Environment); ok {
-		return errors.New(refusal)
+		return &refusalError{text: refusal, cause: err}
 	}
 	if err != nil {
 		return err
