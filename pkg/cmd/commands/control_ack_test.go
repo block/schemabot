@@ -218,6 +218,13 @@ func TestCancelAcknowledgesHowTheCancelSettledInJSON(t *testing.T) {
 				{Operation: "cancel", Status: "pending", Revision: revision},
 			},
 		}, controlAck{Outcome: controlOutcomeRequested, EndState: state.Apply.Failed}},
+		{"overtaken with the request still pending", controlTestStub{
+			controlBody:       apitypes.CancelResponse{Accepted: true, ControlRequestRevision: &revision},
+			stateAfterControl: state.Apply.Completed,
+			controlRequestsAfterControl: []apitypes.ControlRequestOutcome{
+				{Operation: "cancel", Status: "pending", Revision: revision},
+			},
+		}, controlAck{Outcome: controlOutcomeOvertaken, EndState: state.Apply.Completed}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stub := tc.stub

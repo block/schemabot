@@ -140,7 +140,7 @@ func (cmd *CancelCmd) Run(g *Globals) error {
 			ApplyID:     cmd.ApplyID,
 			State:       settled.state,
 		})
-	case settled.state != "" && !settled.requestPending():
+	case settled.state != "" && !settled.stillEnding():
 		templates.WriteCancelOvertaken(templates.CancelOvertakenData{
 			Database:    cmd.Database,
 			Environment: cmd.Environment,
@@ -180,7 +180,7 @@ func (cmd *CancelCmd) writeSettledAck(before string, settled cancelSettlement, l
 		ack.Outcome = controlOutcomeCancelled
 	case settled.state != "" && settled.request.completed():
 		ack.Outcome = controlOutcomeTookEffect
-	case settled.state != "" && !settled.requestPending():
+	case settled.state != "" && !settled.stillEnding():
 		ack.Outcome = controlOutcomeOvertaken
 	default:
 		ack.Outcome = controlOutcomeRequested
@@ -204,12 +204,13 @@ type cancelSettlement struct {
 	request *cancelRequest
 }
 
-// requestPending reports whether this cancel's request was still waiting on a
-// driver when the wait ended. An apply can end failed with its cancel still
-// pending, as when one shard failed and the cancel has yet to end the rest, so
-// the cancel is still requested rather than overtaken.
-func (s cancelSettlement) requestPending() bool {
-	return s.request != nil && !s.request.settled()
+// stillEnding reports whether the apply failed while this cancel's request was
+// still waiting on a driver. A failed rollout can have parts still running, as
+// when one shard failed and the cancel has yet to end the rest, so the cancel
+// is still requested rather than overtaken. A completed apply has nothing left
+// for the cancel to end, so a cancel still pending there was overtaken.
+func (s cancelSettlement) stillEnding() bool {
+	return state.IsState(s.state, state.Apply.Failed) && s.request != nil && !s.request.settled()
 }
 
 // cancelRequest is this cancel's request as the progress API reports it.
