@@ -1628,9 +1628,12 @@ for the entire command, which also prints the plan and other messages.
 `progress --json` prints one snapshot of the change and never opens the
 interactive watcher.
 
-A control command with `--json` prints one acknowledgement and never watches.
-It says what SchemaBot did with the request, not that the change has taken
-effect, so follow the apply with `progress --json` to see the effect:
+A control command with `--json` prints one acknowledgement and never opens
+the watcher. It says what SchemaBot did with the request, not that the change
+has taken effect, so follow the apply with `progress --json` to see the
+effect. `cancel --json` is the exception: it waits briefly for the cancel to
+settle and reports what happened, as described below. `unlock --json` has no
+apply to follow:
 
 ```console
 $ schemabot cutover apply-example-73 -e staging --json

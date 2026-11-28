@@ -63,6 +63,6 @@ schemabot logs apply-3f9a2c71
 ## Use it from an agent
 
 - Prefer `--json` where a command offers it (`databases`, `status`, `progress`, `list-plans`, `logs`, `locks`, `plan`, `pull`), and `status --json` or `progress --json` for a snapshot.
-- A control command (`cutover`, `start`, `stop`, `cancel`, `release`, `revert`, `skip-revert`, `unlock`) with `--json` prints one acknowledgement, whose `outcome` says whether SchemaBot recorded the request, and never watches. It is not the effect: follow the apply with `progress --json`.
+- A control command (`cutover`, `start`, `stop`, `cancel`, `release`, `revert`, `skip-revert`, `unlock`) with `--json` prints one acknowledgement, whose `outcome` says whether SchemaBot recorded the request, and never opens the watcher. It is not the effect: follow the apply with `progress --json`. `cancel --json` waits up to 30 seconds for the cancel to settle and reports what happened; `unlock --json` has no apply to follow. Running either is still decided by `command-policy.md`: `cancel` and `unlock` are handed over in production, `unlock --force` is never run, and `-y` or `--auto-approve` is never added to answer for the person.
 - Never run a watching `progress`: it runs until the change finishes, and its keys change the apply. Take a `status`, `progress --no-watch`, or `progress --json` snapshot and check again later.
 - [Use the CLI from scripts and agents](https://github.com/block/schemabot/blob/main/docs/cli.md#use-the-cli-from-scripts-and-agents) covers exit codes and output formats.
