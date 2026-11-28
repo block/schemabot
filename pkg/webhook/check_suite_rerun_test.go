@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/api"
+	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/storage"
 )
 
@@ -76,6 +77,19 @@ func serveChangedFileModes(t *testing.T, mux *http.ServeMux) {
 		}
 		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{"merge_base_commit": map[string]string{"sha": "merge-base"}}))
 	})
+}
+
+// newRerunHandler builds a handler whose GitHub client talks to a fake
+// server, with only the options given: no durable dispatch and no recovery
+// unless the caller asks for them.
+func newRerunHandler(t *testing.T, store storage.WebhookEventStore, opts ...HandlerOption) (*Handler, *http.ServeMux) {
+	t.Helper()
+	ghc, mux := setupGitHubServer(t)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	service := api.New(&durableWebhookTestStorage{webhookEvents: store, settings: newMemorySettingsStore()},
+		&api.ServerConfig{Repos: map[string]api.RepoConfig{"octocat/hello-world": {}}}, nil, logger)
+	factory := &fakeClientFactory{client: ghclient.NewInstallationClient(ghc, logger)}
+	return NewHandler(service, factory, nil, logger, append([]HandlerOption{WithInsecureSkipSignatureVerification()}, opts...)...), mux
 }
 
 // An operator presses Re-run all checks. The delivery is queued at once, not
@@ -175,7 +189,7 @@ func TestDurableCheckSuiteRerunRetriesGitHubFailure(t *testing.T) {
 	retry, err := h.processDurableCheckSuite(t.Context(), durableCheckSuiteRerunEvent(t, durableCheckSuiteEvent(t, "suite-sha", 7)))
 
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "verify current head for durable check_suite rerequest")
+	require.Contains(t, err.Error(), "verify current head for check_suite rerequest")
 	require.True(t, retry)
 }
 
@@ -215,7 +229,7 @@ func TestDurableCheckSuiteRerunRetriesAfterPlanningTheRest(t *testing.T) {
 	retry, err := h.processDurableCheckSuite(t.Context(), durableCheckSuiteRerunEvent(t, durableCheckSuiteEvent(t, "suite-sha", 7, 8)))
 
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "verify current head for durable check_suite rerequest")
+	require.Contains(t, err.Error(), "verify current head for check_suite rerequest")
 	require.True(t, retry)
 	require.Equal(t, int64(1), planned.Load(), "the PR after the failure is still planned")
 }
@@ -232,4 +246,59 @@ func TestDurableCheckSuiteRerunRevalidatesAllowlist(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, retry)
 	require.Equal(t, int64(0), discovery.Load())
+}
+
+// The recovery kill switch silences only the grace-deferred recovery pass. A
+// claimed Re-run all checks row is an operator's direct request, so it still
+// plans the open PR at the suite head with the switch off.
+func TestDurableCheckSuiteRerunPlansWithRecoveryDisabled(t *testing.T) {
+	store := newRecordingWebhookEventStore()
+	h, mux := newRerunHandler(t, store, WithDurableWebhookDispatch())
+	serveChangedFileModes(t, mux)
+	planned := serveRerunPR(t, mux, 7, "open", "suite-sha")
+
+	retry, err := h.processDurableCheckSuite(t.Context(), durableCheckSuiteRerunEvent(t, durableCheckSuiteEvent(t, "suite-sha", 7)))
+
+	require.NoError(t, err)
+	require.False(t, retry)
+	require.Equal(t, int64(1), planned.Load(), "the re-run plans the open PR with recovery off")
+}
+
+// With durable dispatch off, Re-run all checks plans in the webhook request
+// itself: the open PR is planned and GitHub gets a 200.
+func TestCheckSuiteRerunWebhookPlansSynchronously(t *testing.T) {
+	store := newRecordingWebhookEventStore()
+	h, mux := newRerunHandler(t, store)
+	serveChangedFileModes(t, mux)
+	planned := serveRerunPR(t, mux, 7, "open", "suite-sha")
+
+	req := buildCheckSuiteWebhookRequest(t, checkSuiteRerunAction, "suite-sha", "feature", 7)
+	req.Header.Set(headerDeliveryID, "delivery-rerun-sync")
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+
+	require.Equal(t, http.StatusOK, rr.Code)
+	require.JSONEq(t, `{"message":"check_suite re-run processed"}`, rr.Body.String())
+	require.Equal(t, int64(1), planned.Load(), "the open PR is planned in the request")
+	row, err := store.GetByDeliveryID(t.Context(), storage.WebhookProviderGitHub, "delivery-rerun-sync")
+	require.NoError(t, err)
+	require.Nil(t, row, "no inbox row is stored with durable dispatch off")
+}
+
+// With durable dispatch off there is no inbox to retry from, so a GitHub
+// failure answers 500 and GitHub's redelivery is the retry.
+func TestCheckSuiteRerunWebhookSynchronousFailureReturns500(t *testing.T) {
+	store := newRecordingWebhookEventStore()
+	h, mux := newRerunHandler(t, store)
+	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/7", func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "boom", http.StatusInternalServerError)
+	})
+
+	req := buildCheckSuiteWebhookRequest(t, checkSuiteRerunAction, "suite-sha", "feature", 7)
+	req.Header.Set(headerDeliveryID, "delivery-rerun-sync-fail")
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+
+	require.Equal(t, http.StatusInternalServerError, rr.Code)
+	require.Contains(t, rr.Body.String(), "failed to re-run checks")
 }

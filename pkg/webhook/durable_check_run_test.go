@@ -335,9 +335,10 @@ func serveCheckRunPRHead(t *testing.T, mux *http.ServeMux, currentHeadSHA string
 	t.Helper()
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/7", func(w http.ResponseWriter, _ *http.Request) {
 		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{
-			"head": map[string]any{"sha": currentHeadSHA, "ref": "feature-branch"},
-			"base": map[string]any{"sha": "def456", "ref": "main", "repo": map[string]any{"default_branch": "main"}},
-			"user": map[string]any{"login": "testuser"},
+			"state": "open",
+			"head":  map[string]any{"sha": currentHeadSHA, "ref": "feature-branch"},
+			"base":  map[string]any{"sha": "def456", "ref": "main", "repo": map[string]any{"default_branch": "main"}},
+			"user":  map[string]any{"login": "testuser"},
 		}))
 	})
 }
@@ -418,7 +419,7 @@ func TestDurableCheckRunDriverRetriesHeadVerificationFailure(t *testing.T) {
 	select {
 	case failure := <-store.failed:
 		require.NotNil(t, failure.retryAfter, "head-verification failure must stay retryable")
-		require.Contains(t, failure.errMsg, "verify current head for durable check_run rerequest")
+		require.Contains(t, failure.errMsg, "verify current head for check_run rerequest")
 	default:
 		require.FailNow(t, "expected head-verification failure to be marked failed")
 	}
@@ -470,7 +471,7 @@ func TestDurableCheckRunDriverFailsPRFileCapTerminally(t *testing.T) {
 
 	select {
 	case failure := <-store.failedPermanent:
-		require.Contains(t, failure.errMsg, "auto-plan for durable check_run rerequest")
+		require.Contains(t, failure.errMsg, "auto-plan for check_run rerequest")
 		require.Contains(t, failure.errMsg, "reached GitHub API limit")
 	default:
 		require.FailNow(t, "expected an over-cap rerequest to be dead-lettered")

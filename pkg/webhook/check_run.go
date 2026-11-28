@@ -270,7 +270,9 @@ func (h *Handler) handleCheckRunRerequest(ctx context.Context, metricApp string,
 	}
 	defer cancel()
 
-	prInfo, err := client.FetchPullRequest(ctx, repo, pr)
+	// One uncached read answers both questions below: is the PR open, and is
+	// the re-run head still its head.
+	prInfo, err := client.FetchPullRequestNoCache(ctx, repo, pr)
 	if err != nil {
 		h.logger.Error("failed to read pull request for check_run rerequest",
 			"repo", repo,
@@ -282,18 +284,19 @@ func (h *Handler) handleCheckRunRerequest(ctx context.Context, metricApp string,
 		h.writeError(w, http.StatusInternalServerError, "failed to read pull request")
 		return
 	}
-	if prInfo.IsClosed() {
-		// A closed PR is read-only history; see replanRerunRequest.
-		h.logger.Info("check_run rerequest ignored because the PR is closed; a closed PR is not planned again",
+	if !prInfo.IsOpen() {
+		// Only an open PR is planned again; see replanRerunRequest.
+		h.logger.Info("check_run rerequest ignored because the PR is not open; only an open PR is planned again",
 			"repo", repo,
 			"pr", pr,
 			"head_sha", payload.CheckRun.HeadSHA,
+			"pr_state", prInfo.State,
 			"check_run_id", payload.CheckRun.ID,
 			"check_name", payload.CheckRun.Name)
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "check_run rerequest ignored for closed PR"})
 		return
 	}
-	if !h.verifyHeadSHAStillCurrentForPR(ctx, client, repo, pr, payload.CheckRun.HeadSHA, "check_run_rerequest") {
+	if current, _ := h.verifyPublicationPRInfo(ctx, client, repo, pr, payload.CheckRun.HeadSHA, "check_run_rerequest", prInfo); !current {
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "check_run rerequest ignored for stale head SHA"})
 		return
 	}

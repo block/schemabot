@@ -1452,10 +1452,11 @@ type rerunRequest struct {
 // replanRerunRequest plans the PR again at the head the Re-run named, after
 // reading the live PR. It stops without planning in two cases:
 //
-//   - The PR is closed. A closed PR, merged or not, is read-only history:
+//   - The PR is not open. A closed PR, merged or not, is read-only history:
 //     applies are refused on it and close cleanup removes its stored check
 //     state, so a re-plan would recreate deleted rows and post a plan nobody
-//     can act on.
+//     can act on. A state that is neither open nor closed is treated the
+//     same way, so an unrecognized state fails closed.
 //   - The PR's head moved. Planning the old head would list the current
 //     PR's files against an old config snapshot, and the newer push already
 //     enqueued its own delivery.
@@ -1470,12 +1471,12 @@ func (h *Handler) replanRerunRequest(ctx, runCtx context.Context, client *ghclie
 			Repository: req.repo,
 			Status:     "error",
 		})
-		return true, fmt.Errorf("verify current head for durable %s %s (%s#%d): %w", req.kind.label, req.deliveryID, req.repo, req.pr, err)
+		return true, fmt.Errorf("verify current head for %s %s (%s#%d): %w", req.kind.label, req.deliveryID, req.repo, req.pr, err)
 	}
-	if prInfo.IsClosed() {
-		h.logger.Info("durable re-run ignored because the PR is closed; a closed PR is not planned again",
+	if !prInfo.IsOpen() {
+		h.logger.Info("re-run ignored because the PR is not open; only an open PR is planned again",
 			"kind", req.kind.label, "delivery_id", req.deliveryID, "repo", req.repo, "pr", req.pr,
-			"head_sha", req.headSHA)
+			"head_sha", req.headSHA, "pr_state", prInfo.State)
 		return false, nil
 	}
 	if prInfo.HeadSHA != req.headSHA {
@@ -1484,7 +1485,7 @@ func (h *Handler) replanRerunRequest(ctx, runCtx context.Context, client *ghclie
 			Repository: req.repo,
 			Status:     "stale",
 		})
-		h.logger.Info("durable re-run ignored because head SHA is no longer current for PR",
+		h.logger.Info("re-run ignored because head SHA is no longer current for PR",
 			"kind", req.kind.label, "delivery_id", req.deliveryID, "repo", req.repo, "pr", req.pr,
 			"stale_head_sha", req.headSHA, "current_head_sha", prInfo.HeadSHA)
 		return false, nil
@@ -1492,14 +1493,14 @@ func (h *Handler) replanRerunRequest(ctx, runCtx context.Context, client *ghclie
 
 	message, planErr := h.runAutoPlanForPR(ctx, client, req.repo, req.pr, req.headSHA, req.installationID, req.kind.source, req.kind.source, "", req.deliveryID)
 	if planErr != nil {
-		return !autoPlanFailureIsPermanent(planErr), fmt.Errorf("auto-plan for durable %s %s (%s#%d): %w", req.kind.label, req.deliveryID, req.repo, req.pr, planErr)
+		return !autoPlanFailureIsPermanent(planErr), fmt.Errorf("auto-plan for %s %s (%s#%d): %w", req.kind.label, req.deliveryID, req.repo, req.pr, planErr)
 	}
 	if ctxErr := runCtx.Err(); ctxErr != nil {
 		// The run was cancelled (shutdown or lease loss) — the dispatch may be
 		// partial, so keep the delivery retryable instead of completing it.
-		return true, fmt.Errorf("durable %s %s run cancelled during auto-plan dispatch: %w", req.kind.label, req.deliveryID, ctxErr)
+		return true, fmt.Errorf("%s %s run cancelled during auto-plan dispatch: %w", req.kind.label, req.deliveryID, ctxErr)
 	}
-	h.logger.Info("durable re-run auto-plan dispatched",
+	h.logger.Info("re-run auto-plan dispatched",
 		"kind", req.kind.label, "repo", req.repo, "pr", req.pr, "head_sha", req.headSHA,
 		"delivery_id", req.deliveryID, "outcome", message)
 	return false, nil
