@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -19,6 +20,7 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/proto/ternconv"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/routing"
 	"github.com/block/schemabot/pkg/storage"
@@ -558,4 +560,89 @@ func TestHandlePlanListsARefusedRolloutMemberWithItsRefusal(t *testing.T) {
 	assert.Equal(t, "eu/testapp-002", resp.Rollout.Attention[0].Member)
 	assert.Equal(t, "unplanned", resp.Rollout.Attention[0].Reason)
 	assert.Equal(t, "refused: "+refusal, resp.Rollout.Attention[0].Detail)
+}
+
+// A plan refused for two statements in app/orders.sql answers 422
+// schema_refused with both statements listed under problems, each with its
+// file, line and fix, from a local engine and from a remote data plane alike.
+// A remote data plane's count of statements it left out is passed on.
+func TestHandlePlanListsTheRefusedStatements(t *testing.T) {
+	problems := []engine.PlanProblem{
+		{File: "app/orders.sql", Line: 2, Message: "SchemaBot doesn't manage this comment.", Statement: "COMMENT ON TABLE orders IS 'orders'"},
+		{File: "app/orders.sql", Line: 3, Message: "SchemaBot doesn't manage this trigger.", Statement: "CREATE TRIGGER orders_touch BEFORE UPDATE ON orders"},
+	}
+	want := []apitypes.PlanProblem{
+		{File: "app/orders.sql", Line: 2, Message: "SchemaBot doesn't manage this comment.", Statement: "COMMENT ON TABLE orders IS 'orders'"},
+		{File: "app/orders.sql", Line: 3, Message: "SchemaBot doesn't manage this trigger.", Statement: "CREATE TRIGGER orders_touch BEFORE UPDATE ON orders"},
+	}
+	text := engine.PlanProblemsText(problems)
+	// The remote detail lists 25 statements, so of 27 it leaves 2 out.
+	remote, err := ternconv.PlanRefusalStatus(text, append(slices.Clone(problems), slices.Repeat(problems[:1], 25)...))
+	require.NoError(t, err)
+
+	tests := []struct {
+		name        string
+		client      *mockTernClient
+		wantOmitted int
+	}{
+		{
+			name: "local engine",
+			client: &mockTernClient{planErr: &engine.PlanRefusedError{
+				Err: &engine.PlanProblemsError{Problems: problems}, Problems: problems,
+			}},
+		},
+		{
+			name:        "remote data plane",
+			client:      &mockTernClient{isRemote: true, planErr: remote.Err()},
+			wantOmitted: len(problems),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := withheldDropService(&capturingPlanStore{}, tt.client)
+
+			rec := postJSON(t, svc.handlePlan, "/api/plan", redactionPlanRequest())
+
+			require.Equal(t, http.StatusUnprocessableEntity, rec.Code, rec.Body.String())
+			var resp apitypes.ErrorResponse
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+			assert.Equal(t, apitypes.ErrCodeSchemaRefused, resp.ErrorCode)
+			assert.Equal(t, want, resp.Problems[:len(want)])
+			assert.Equal(t, tt.wantOmitted, resp.ProblemsOmitted)
+		})
+	}
+}
+
+// A local engine that refuses 40 statements, one with a long function body,
+// answers like a remote data plane: the first 25 statements listed, each
+// field cut, the other 15 counted in problems_omitted, and the error text
+// bounded.
+func TestHandlePlanBoundsALocalRefusal(t *testing.T) {
+	var problems []engine.PlanProblem
+	for i := range 40 {
+		problems = append(problems, engine.PlanProblem{
+			File:      "app/orders.sql",
+			Line:      i + 1,
+			Message:   "SchemaBot doesn't manage this function. Remove the statement from the file, and manage the function outside SchemaBot.",
+			Statement: "CREATE FUNCTION f() RETURNS trigger AS $$" + strings.Repeat(" PERFORM 1;", 2000) + " $$ LANGUAGE plpgsql",
+		})
+	}
+	client := &mockTernClient{planErr: &engine.PlanRefusedError{
+		Err: &engine.PlanProblemsError{Problems: problems}, Problems: problems,
+	}}
+	svc := withheldDropService(&capturingPlanStore{}, client)
+
+	rec := postJSON(t, svc.handlePlan, "/api/plan", redactionPlanRequest())
+
+	require.Equal(t, http.StatusUnprocessableEntity, rec.Code, rec.Body.String())
+	var resp apitypes.ErrorResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Len(t, resp.Problems, 25)
+	assert.Equal(t, 15, resp.ProblemsOmitted)
+	assert.Equal(t, 1, resp.Problems[0].Line)
+	assert.Less(t, len(resp.Problems[0].Statement), 300, "a long statement is cut")
+	assert.True(t, strings.HasPrefix(resp.Problems[0].Statement, "CREATE FUNCTION f() RETURNS trigger AS $$"))
+	assert.Less(t, len(resp.Error), 4200, "the error text is bounded")
+	assert.Equal(t, 25, strings.Count(resp.Error, "\n- app/orders.sql"), "the text lists the problems the response lists")
+	assert.True(t, strings.HasSuffix(resp.Error, "\n…and 15 more problems not shown."), resp.Error)
 }

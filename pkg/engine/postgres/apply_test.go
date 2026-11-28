@@ -1195,6 +1195,9 @@ func TestCatalogAndRowRefusalsNameTheirRemedies(t *testing.T) {
 		{code: executor.CodeDataFault, reason: "data-fault",
 			cause:  `the rows of "users" do not fit the shape the planned statement gives them`,
 			remedy: "correct the data or the statement, then re-plan against the current schema"},
+		{code: executor.CodeResourceExhausted, reason: "resource-exhausted",
+			cause:  `the server ran out of a resource or hit a configured limit while changing "users"`,
+			remedy: "free the resource or raise the limit, then re-run"},
 		{code: executor.CodeDroppedIndexDrift, reason: "planned-object-drift",
 			cause:  `the index or constraint the planned statement for "users" names changed after planning`,
 			remedy: "re-plan against the current schema"},
@@ -2110,6 +2113,10 @@ type scriptedExecutor struct {
 	released    chan struct{}
 	releaseOnce sync.Once
 	run         func(tracker *progress.Tracker) error
+	// ended, when set, is what the executor returns when the drive's
+	// context ends while it is parked; otherwise it returns the context's
+	// error.
+	ended func(ctxErr error) error
 }
 
 // applyEnvelope is what the drive handed the executor: the change as the
@@ -2138,6 +2145,9 @@ func (s *scriptedExecutor) execute(ctx context.Context, _ targetConn, change nat
 	select {
 	case <-s.released:
 	case <-ctx.Done():
+		if s.ended != nil {
+			return s.ended(ctx.Err())
+		}
 		return ctx.Err()
 	}
 	return s.run(tracker)
@@ -2496,7 +2506,8 @@ func TestCancelOfAValidationNamesItsBound(t *testing.T) {
 	_, err = eng.Cancel(t.Context(), &engine.ControlRequest{ResumeState: &engine.ResumeState{MigrationContext: key}})
 	require.Error(t, err)
 	assert.True(t, engine.IsUnsupportedOperation(err))
-	assert.Equal(t, "cancel is supported for PostgreSQL index builds only: this constraint validation ends on its own within 1d (validate_max_duration), and leaves the constraint NOT VALID if the scan does not finish", err.Error())
+	assert.True(t, engine.DeclinesRunningStepOnly(err), "the decline speaks for the running validation, so a queued step can still be cancelled")
+	assert.Equal(t, "a running constraint validation cannot be cancelled: it ends on its own within 1d (validate_max_duration), and leaves the constraint NOT VALID if the scan does not finish", err.Error())
 	assert.Equal(t, engine.StateRunning, pollProgress(t, eng, key).State, "a refused cancel leaves the validation running")
 
 	ctx, cancel := context.WithTimeout(t.Context(), backgroundApplyDeadline)
@@ -4653,6 +4664,41 @@ func failedDataFaultDrop(name string, found error) error {
 		Build: &pgconn.PgError{Code: "23505"}, Cleanup: executor.ErrBuildLeftInvalidIndex}
 	return &dataFaultIndexCleanupError{err: verdict, verdict: verdict,
 		existing: &executor.InvalidIndexError{Schema: name, Index: name, Table: name, Cleanup: found}}
+}
+
+// A concurrent build that fails because the server ran out of a resource, or
+// hit a configured limit, fails the same way on every rerun, so the apply is
+// refused at once and names the resource as the fix. The leftover stays for
+// the rerun's recovery to remove: the engine sends no more work to a server
+// short of a resource.
+func TestClassifyRefusalNamesAResourceExhaustedIndexBuild(t *testing.T) {
+	diskFull := &pgconn.PgError{Code: "53100"}
+	for name, tc := range map[string]struct {
+		cleanup error
+		detail  string
+	}{
+		"own leftover": {
+			cleanup: executor.ErrBuildLeftInvalidIndex,
+			detail: `index "public"."users_email_idx" was not built: the server ran out of a resource or hit a configured limit (53100), and its invalid leftover is still checked on every write; ` +
+				`free the resource or raise the limit, then re-run; the rerun removes the invalid index once it proves no build holds it`,
+		},
+		"leftover not proven its own": {
+			cleanup: executor.ErrAbandonmentUnproven,
+			detail: `index "public"."users_email_idx" was not built: the server ran out of a resource or hit a configured limit (53100), and an invalid index not proven its own holds the name; ` +
+				`free the resource or raise the limit, then re-run; the rerun removes the invalid index once it proves no build holds it`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			verdict := &executor.InvalidIndexError{Schema: "public", Index: "users_email_idx", Table: "users",
+				Build: diskFull, Cleanup: tc.cleanup}
+			require.Equal(t, executor.CodeResourceExhausted, verdict.Code())
+
+			r := classifyRefusal(verdict, "users")
+			require.NotNil(t, r)
+			assert.Equal(t, "resource-exhausted", r.reason)
+			assert.Equal(t, tc.detail, r.detail)
+		})
+	}
 }
 
 // A unique build that fails on duplicate rows leaves an invalid index that

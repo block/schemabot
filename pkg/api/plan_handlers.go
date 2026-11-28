@@ -1881,11 +1881,13 @@ func authoredMessage(err error) (string, bool) {
 }
 
 // refusedSchema answers a plan that failed for the declared schema as written
-// with 422 schema_refused and the refusal's own text, and reports whether it
-// did. The text names the remedy, a change to the files or a condition to
-// wait for, and until it is followed planning again gets the same answer. It
-// is the request's answer rather than a server fault, and a client that
-// retries a 5xx would only repeat it.
+// with 422 schema_refused, the refusal's own text and the statements it
+// names, and reports whether it did. The text names the remedy, a change to
+// the files or a condition to wait for, and until it is followed planning
+// again gets the same answer. It is the request's answer rather than a server
+// fault, and a client that retries a 5xx would only repeat it. The answer is
+// bounded the way a remote data plane bounds its own, whichever engine
+// refused, so a file set with hundreds of refusals still gets a small body.
 func (s *Service) refusedSchema(w http.ResponseWriter, req PlanRequest, err error) bool {
 	text, ok := schemaRefusalText(err)
 	if !ok {
@@ -1893,8 +1895,29 @@ func (s *Service) refusedSchema(w http.ResponseWriter, req PlanRequest, err erro
 	}
 	s.logger.Warn("plan refused for the declared schema as written",
 		"database", req.Database, "environment", req.Environment, "repository", req.Repository, "error", err)
-	s.writeErrorCode(w, http.StatusUnprocessableEntity, apitypes.ErrCodeSchemaRefused, "plan failed: "+text)
+	problems, omitted := PlanRefusalProblems(err)
+	text, problems, cut := ternconv.BoundPlanRefusal(text, problems)
+	omitted += cut
+	s.writeJSON(w, http.StatusUnprocessableEntity, apitypes.ErrorResponse{
+		Error:           "plan failed: " + text,
+		ErrorCode:       apitypes.ErrCodeSchemaRefused,
+		Problems:        planProblemsToAPI(problems),
+		ProblemsOmitted: omitted,
+	})
 	return true
+}
+
+// planProblemsToAPI converts a refusal's statements to the API's shape, nil
+// when there are none.
+func planProblemsToAPI(problems []engine.PlanProblem) []apitypes.PlanProblem {
+	if len(problems) == 0 {
+		return nil
+	}
+	out := make([]apitypes.PlanProblem, len(problems))
+	for i, p := range problems {
+		out[i] = apitypes.PlanProblem{File: p.File, Line: p.Line, Message: p.Message, Statement: p.Statement}
+	}
+	return out
 }
 
 // authoredPlanFailureText returns the text of a plan failure that is meant for

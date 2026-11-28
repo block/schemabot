@@ -6,6 +6,7 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/caller"
+	"github.com/block/schemabot/pkg/storage"
 )
 
 // RenderRollbackMissingArguments renders the message posted when `schemabot rollback`
@@ -100,8 +101,11 @@ type StartWithdrawnData struct {
 
 // CancelCommandAcceptedData contains data for a PR comment cancel acknowledgement.
 type CancelCommandAcceptedData struct {
-	ApplyID        string
-	Environment    string
+	ApplyID     string
+	Environment string
+	// DatabaseType selects the wording for how the cancel lands: on
+	// PostgreSQL a running step that cannot be interrupted finishes first.
+	DatabaseType   string
 	RequestedBy    string
 	Status         string
 	CancelledCount int64
@@ -194,6 +198,11 @@ func RenderStartWithdrawn(data StartWithdrawnData) string {
 // comment cancel command records durable cancel intent.
 func RenderCancelCommandAccepted(data CancelCommandAcceptedData) string {
 	statusLine := "Cancel request accepted. SchemaBot will permanently cancel this schema change; status remains available from the PR progress comment or CLI."
+	if data.DatabaseType == storage.DatabaseTypePostgres {
+		statusLine = "Cancel request accepted. SchemaBot will permanently cancel this schema change. " +
+			"A step that cannot be interrupted finishes first, and no step after it starts; if it is the last step, the schema change completes instead. " +
+			"Status remains available from the PR progress comment or CLI."
+	}
 	if data.Status == apitypes.ControlStatusAlreadyRequested {
 		statusLine = "Cancel was already requested. SchemaBot will keep the existing cancel request pending until the operator owner finishes it."
 	}

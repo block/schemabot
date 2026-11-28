@@ -305,6 +305,81 @@ func (h *Handler) retireStalePlanCommentsForPR(ctx context.Context, client *ghcl
 	h.retireSupersededPlanCommentRows(ctx, client, priors, headSHA, nil)
 }
 
+// retirePlanCommentsForRemovedDatabases retires the plan comments of databases
+// the PR's head no longer plans under the same name and type. A plan comment is
+// retired by the next comment posted for its own database and type, so a
+// database the head drops gets no post and its earlier-head comment stays
+// expanded, still showing DDL this head does not propose and its apply prompt.
+// The same holds for a database whose type changed: the post under its new type
+// never lists the comment under its old type. A database the head still plans
+// under the same type is left to its own plan's sweep, as are comments that
+// render the current head. snapshot is the PR as discovery read it when it
+// computed affectedDatabases. Nothing reaches GitHub unless a comment needs
+// retiring.
+func (h *Handler) retirePlanCommentsForRemovedDatabases(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, headSHA string, snapshot *ghclient.PullRequestInfo, affectedDatabases map[checkDatabaseKey]bool) {
+	if headSHA == "" {
+		h.logger.Info("skipping plan comment sweep for removed databases because the delivery carries no head to compare against",
+			"repo", repo, "pr", pr)
+		return
+	}
+
+	priors, err := h.service.Storage().PlanComments().ListUnretiredForRepoPR(ctx, repo, pr)
+	if err != nil {
+		h.logger.Error("failed to list the PR's plan comments; plan comments for databases this head no longer plans stay visible until the next sweep",
+			"repo", repo, "pr", pr, "head_sha", headSHA, "error", err)
+		return
+	}
+
+	removed := planCommentsForRemovedDatabases(priors, affectedDatabases, headSHA)
+	if len(removed) == 0 {
+		h.logger.Debug("no plan comments to retire for databases this head no longer plans",
+			"repo", repo, "pr", pr, "head_sha", headSHA)
+		return
+	}
+
+	// The planned set came from discovery against snapshot. A push changes the
+	// head, and a retarget keeps the head but changes which commits the PR
+	// proposes, so either one can put a database back in the PR. Retire only
+	// while the PR still matches what discovery read.
+	_, moved, err := h.revalidateAutoPlanInputs(ctx, client, repo, pr, headSHA, snapshot)
+	if err != nil && ctx.Err() != nil {
+		h.logger.Info("skipping plan comment sweep for removed databases because its run has ended; their plan comments stay visible until the next sweep",
+			"repo", repo, "pr", pr, "head_sha", headSHA, "cause", context.Cause(ctx), "error", err)
+		return
+	}
+	if err != nil {
+		h.logger.Error("failed to re-verify the PR before retiring plan comments for removed databases; they stay visible until the next sweep",
+			"repo", repo, "pr", pr, "head_sha", headSHA, "error", err)
+		return
+	}
+	if moved != autoPlanInputsUnchanged {
+		h.logger.Info("skipping plan comment sweep for removed databases because the PR moved after discovery; the event that moved it sweeps instead",
+			"repo", repo, "pr", pr, "head_sha", headSHA, "head_moved", moved == autoPlanHeadMoved)
+		return
+	}
+
+	h.logger.Info("retiring plan comments for databases this head no longer plans",
+		"repo", repo, "pr", pr, "head_sha", headSHA, "comments", len(removed))
+	h.retireSupersededPlanCommentRows(ctx, client, removed, headSHA, nil)
+}
+
+// planCommentsForRemovedDatabases returns the comments among priors that
+// render an earlier head for a database the PR's head no longer plans under
+// the comment's name and type.
+func planCommentsForRemovedDatabases(priors []*storage.PlanComment, affectedDatabases map[checkDatabaseKey]bool, headSHA string) []*storage.PlanComment {
+	var removed []*storage.PlanComment
+	for _, prior := range priors {
+		if affectedDatabases[newCheckDatabaseKey(prior.DatabaseName, prior.DatabaseType)] {
+			continue
+		}
+		if prior.HeadSHA == headSHA {
+			continue
+		}
+		removed = append(removed, prior)
+	}
+	return removed
+}
+
 // planSweepHeadIsCurrent reports whether headSHA is still the PR's head. The
 // sweep's head comes from the delivery's cached PR fetch or from the plan
 // that produced a posted comment, so a concurrent push can make it stale:

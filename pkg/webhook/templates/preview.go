@@ -2779,19 +2779,19 @@ func PreviewCommentMultiEnvPlanRefusedStatements() string {
 				{
 					File:      "testapp/accounts.sql",
 					Line:      7,
-					Message:   "SchemaBot doesn't manage comments. Remove the COMMENT statement from this file and set the comment on the database directly.",
+					Message:   "SchemaBot doesn't manage this comment. Remove the statement from the file, and manage the comment outside SchemaBot.",
 					Statement: "COMMENT ON TABLE accounts IS 'People who can place orders'",
 				},
 				{
 					File:      "testapp/orders.sql",
 					Line:      12,
-					Message:   "SchemaBot doesn't manage functions. Create set_updated_at() outside SchemaBot and remove it from this file.",
+					Message:   "SchemaBot doesn't manage this function. Remove the statement from the file, and manage the function outside SchemaBot.",
 					Statement: "CREATE FUNCTION set_updated_at() RETURNS trigger AS $$\nBEGIN\n  NEW.updated_at := now();\n  RETURN NEW;\nEND;\n$$ LANGUAGE plpgsql",
 				},
 				{
 					File:      "testapp/orders.sql",
 					Line:      19,
-					Message:   "SchemaBot doesn't manage triggers. Create orders_updated_at outside SchemaBot and remove it from this file.",
+					Message:   "SchemaBot doesn't manage this trigger. Remove the statement from the file, and manage the trigger outside SchemaBot.",
 					Statement: "CREATE TRIGGER orders_updated_at BEFORE UPDATE ON orders\n  FOR EACH ROW EXECUTE FUNCTION set_updated_at()",
 				},
 			}},

@@ -1462,7 +1462,8 @@ refusal (`resolveOrRetryRevertPhaseRequest` and `resolveOrRetryAutoSkipRevert`,
 terminal resolution of a typed unsupported-operation
 decline (`failPendingRequestForUnsupportedOperation`, `pkg/tern/local_control.go`), reached from
 the stop and cancel paths in that file and from the revert and skip-revert paths in
-`pkg/tern/local_apply_grouped.go`, the Spirit engine's bounded wait for the runner a stop or
+`pkg/tern/local_apply_grouped.go`, the pending hold of a cancel declined for the running step only
+while a later step is queued (`deferCancelToNextStep`, `pkg/tern/local_control.go`), the Spirit engine's bounded wait for the runner a stop or
 cancel interrupted (`waitForInterruptedRunner`, `pkg/engine/spirit/control.go`) and the drive's
 resend of a stop or cancel the engine has not settled while it holds the claim
 (`sendUntilSettled`, `pkg/tern/local_control.go`), the engine contract suite, which holds every engine to that
@@ -2089,7 +2090,8 @@ belongs to the target that will run the statement: a deployment that applies a p
 plan itself re-plans against its own live schema and judges the apply on that verdict, not the
 planning deployment's. *Enforced:* plan-time execution verdicts (`pkg/engine`; for PostgreSQL the
 privilege, size, and partitioned index shape gates in `pkg/engine/postgres/postgres.go` and the
-table drop gates in `pkg/engine/postgres/table_drop.go`, plus RLS admission refusals
+table drop gates in `pkg/engine/postgres/table_drop.go`, plus the schema file parse refusals in
+`pkg/engine/postgres/desired_file_refusal.go`, RLS admission refusals
 in `pkg/engine/postgres/row_security.go` and enum type refusals, the type privilege gate, and
 blocked label additions in `pkg/engine/postgres/enum_type.go` that abort plan creation or mark the
 plan blocked, and the apply-time gates in `pkg/engine/postgres/row_security_apply.go` and
