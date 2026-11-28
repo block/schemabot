@@ -216,8 +216,15 @@ func IsSettledOutcome(err error) bool {
 // engine, not the database: the operation may still be possible out of band
 // at the database itself, and the decline reason should tell the operator
 // how when it is.
+//
+// A decline with RunningStepOnly set speaks for the step the engine is
+// running now rather than for the database type: that step cannot be
+// interrupted, but it ends on its own, and a later step could still honor the
+// operation. The decline is terminal for the engine call all the same; whether
+// the durable request waits for the next step is the caller's decision.
 type UnsupportedOperationError struct {
-	Err error
+	Err             error
+	RunningStepOnly bool
 }
 
 func (e *UnsupportedOperationError) Error() string { return e.Err.Error() }
@@ -233,6 +240,22 @@ func NewUnsupportedOperationError(msg string, args ...any) error {
 		return &UnsupportedOperationError{Err: errors.New(msg)}
 	}
 	return &UnsupportedOperationError{Err: fmt.Errorf(msg, args...)}
+}
+
+// NewRunningStepDeclineError builds a typed unsupported-operation decline
+// that applies only to the step the engine is running (RunningStepOnly), with
+// msg handled as in NewUnsupportedOperationError.
+func NewRunningStepDeclineError(msg string, args ...any) error {
+	decline, _ := AsUnsupportedOperation(NewUnsupportedOperationError(msg, args...))
+	decline.RunningStepOnly = true
+	return decline
+}
+
+// DeclinesRunningStepOnly reports whether err is an unsupported-operation
+// decline that applies only to the step the engine is running.
+func DeclinesRunningStepOnly(err error) bool {
+	decline, ok := AsUnsupportedOperation(err)
+	return ok && decline.RunningStepOnly
 }
 
 // AsUnsupportedOperation extracts the unsupported-operation decline from

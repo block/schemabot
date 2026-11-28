@@ -299,6 +299,13 @@ type LocalClient struct {
 	// The durable request in storage stays the source of truth: losing this
 	// record on a restart costs at most one repeated trigger per operation.
 	cutoverSharesTaken sync.Map // cutoverShareKey -> struct{}
+
+	// cancelDeferralsAnnounced records the cancel commands whose wait for the
+	// running step this client has already put on the apply's timeline, so a
+	// drive that sends the same cancel at every poll records the wait once.
+	// The durable request stays the source of truth: losing this record on a
+	// restart costs at most one repeated timeline entry per command.
+	cancelDeferralsAnnounced sync.Map // cancelDeferralKey -> struct{}
 }
 
 type applyCancelHandle struct {

@@ -160,6 +160,20 @@ type nativeApply struct {
 	// constraint; it is set only for such a statement.
 	validateMaxDuration time.Duration
 	cancelRequested     func() bool
+	// enterSingleTransactionStep records, for Cancel, that the drive has
+	// reached a step that waits outside the lock queue and then runs its one
+	// statement in one transaction (see Engine.cancelStepAwaitingLock). Nil
+	// in tests that run the executor without an engine.
+	enterSingleTransactionStep func()
+}
+
+// markSingleTransactionStep records that the change has reached its single
+// transactional statement, so a cancel during the lock wait ahead of it can
+// end the apply before the statement runs.
+func (c nativeApply) markSingleTransactionStep() {
+	if c.enterSingleTransactionStep != nil {
+		c.enterSingleTransactionStep()
+	}
 }
 
 // durationBoundedValidation reports whether the change validates a NOT VALID
@@ -561,6 +575,7 @@ func (e *Engine) runOptimisticApply(ctx context.Context, conn targetConn, change
 		ceiling = validationCeiling(e.validateMaxDuration)
 		change.validateMaxDuration = e.validateMaxDuration
 	}
+	change.enterSingleTransactionStep = func() { e.markSingleTransactionStep(key) }
 	ctx, cancel := context.WithTimeout(ctx, ceiling)
 	defer cancel()
 	// Every terminal result carries the executor's final position: the
@@ -591,7 +606,7 @@ func (e *Engine) runOptimisticApply(ctx context.Context, conn targetConn, change
 	}
 
 	var invalidErr *executor.InvalidIndexError
-	if isCancellation(err) && cancelRequested() {
+	if isCancellation(err) && cancelRequested() && !outcomeUnknown(err) {
 		// The cancellation is the operator's only when this engine recorded
 		// that it acted on the apply: a backend cancelled from outside
 		// SchemaBot is a failure the next drive retries, never a cancel
@@ -608,6 +623,12 @@ func (e *Engine) runOptimisticApply(ctx context.Context, conn targetConn, change
 		detail := cancelledIndexCleanupDetail(err)
 		if detail == "" && errors.As(err, &invalidErr) {
 			detail = invalidIndexDetail(invalidErr)
+		}
+		if detail == "" && !change.durationBoundedIndexBuild() {
+			// Outside an index build, only a step awaiting its lock is
+			// cancelled. Its one transaction either never started or
+			// rolled back, so the step changed nothing.
+			detail = stepCancelledDetail
 		}
 		if detail == "" {
 			detail = "Concurrent index build cancelled"
@@ -670,6 +691,10 @@ func (e *Engine) runOptimisticApply(ctx context.Context, conn targetConn, change
 	result.Retryable = failure.retryable
 	publish(result)
 }
+
+// stepCancelledDetail is the outcome of a step cancelled while it waited for
+// its lock: its statement did not commit, so the table is as it was.
+const stepCancelledDetail = "Cancelled before the statement committed; this step left the table unchanged"
 
 // applyFailure is the drive-facing disposition of an operational apply
 // failure: the operator detail and whether a retry can succeed. Refusals never
@@ -2398,6 +2423,7 @@ func executeOptimistic(ctx context.Context, conn targetConn, change nativeApply,
 		if change.validateMaxDuration <= 0 {
 			return fmt.Errorf("validate reviewed constraint %q on PostgreSQL table %q: validation bound is not set", change.validates.Constraint, change.table)
 		}
+		change.markSingleTransactionStep()
 		if err := executor.ExecuteNativeValidatingWithProgress(ctx, pool, table, statement, executor.Budget{
 			LockTimeout: validationLockBudget(change.validateMaxDuration), StatementTimeout: change.validateMaxDuration,
 		}, executor.DefaultRetryPolicy(), *change.validates, tracker); err != nil {
@@ -2410,6 +2436,7 @@ func executeOptimistic(ctx context.Context, conn targetConn, change nativeApply,
 		// pg-sprite reads the index again under the table's lock and
 		// refuses with ErrAdoptedIndexDrift, attaching nothing, when it no
 		// longer has the definition the plan matched.
+		change.markSingleTransactionStep()
 		if err := executor.ExecuteNativeAdoptingWithProgress(ctx, pool, table, statement, executor.Budget{
 			LockTimeout: optimisticLockTimeout, StatementTimeout: optimisticStatementLimit,
 		}, executor.DefaultRetryPolicy(), *change.adopts, tracker); err != nil {
@@ -2429,6 +2456,7 @@ func executeOptimistic(ctx context.Context, conn targetConn, change nativeApply,
 		}
 		return nil
 	}
+	change.markSingleTransactionStep()
 	if err := executor.ExecuteNativeWithProgress(ctx, pool, table, statement, executor.Budget{
 		LockTimeout: optimisticLockTimeout, StatementTimeout: optimisticStatementLimit,
 	}, executor.DefaultRetryPolicy(), tracker); err != nil {

@@ -17,6 +17,7 @@ import (
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/state"
+	"github.com/block/schemabot/pkg/storage"
 )
 
 const controlTestApplyID = "apply-0f1e2d3c4b5a6978"
@@ -47,6 +48,8 @@ type controlTestStub struct {
 	// progressDelayAfterControl, when set, holds every progress lookup made
 	// after the control request has arrived for that long before answering.
 	progressDelayAfterControl time.Duration
+	// databaseType is the database type the progress lookup reports.
+	databaseType string
 }
 
 // controlTestServer serves a schema change in the given state and answers the
@@ -96,6 +99,7 @@ func serveControlTestStub(t *testing.T, stub controlTestStub) (*httptest.Server,
 			assert.NoError(t, json.NewEncoder(w).Encode(apitypes.ProgressResponse{
 				State:           currentState,
 				Database:        "orders",
+				DatabaseType:    stub.databaseType,
 				ApplyID:         controlTestApplyID,
 				ControlRequests: controlRequests,
 			}))
@@ -263,24 +267,44 @@ func TestCancelCmdCancelsAStoppedSchemaChange(t *testing.T) {
 // command that watches it end, so an operator does not start a new apply
 // that would be refused.
 func TestCancelCmdReportsACancelThatHasNotTakenEffect(t *testing.T) {
-	server, requests := serveControlTestStub(t, controlTestStub{
-		applyState:  state.Apply.Running,
-		controlPath: "/api/cancel",
-		controlBody: apitypes.CancelResponse{Accepted: true, CancelledCount: 1},
-	})
+	for _, tc := range []struct {
+		databaseType string
+		recorded     string
+	}{
+		{
+			databaseType: storage.DatabaseTypeMySQL,
+			recorded:     "The cancel is recorded. The schema change is still running and ends when SchemaBot next picks it up.\n",
+		},
+		{
+			// A PostgreSQL step that cannot be interrupted finishes before
+			// the cancel lands, so the output says the wait can outlast the
+			// next pickup.
+			databaseType: storage.DatabaseTypePostgres,
+			recorded:     "The cancel is recorded. The schema change is still running and ends when SchemaBot next picks it up, or after its running step if that step cannot be interrupted.\n",
+		},
+	} {
+		t.Run(tc.databaseType, func(t *testing.T) {
+			server, requests := serveControlTestStub(t, controlTestStub{
+				applyState:   state.Apply.Running,
+				controlPath:  "/api/cancel",
+				controlBody:  apitypes.CancelResponse{Accepted: true, CancelledCount: 1},
+				databaseType: tc.databaseType,
+			})
 
-	cmd := CancelCmd{ControlFlags: controlTestFlags(), AutoApprove: true, settleTimeout: 30 * time.Millisecond, settlePollInterval: 10 * time.Millisecond}
-	out, err := runControlCmd(server.URL, cmd.Run)
-	require.NoError(t, err)
-	assertSentOnce(t, *requests)
-	assert.Equal(t, "⏳ Cancel requested\n\n"+
-		"Database:    orders\n"+
-		"Environment: staging\n"+
-		"Cancelling:  1 table(s)\n\n"+
-		"The cancel is recorded. The schema change is still running and ends when SchemaBot next picks it up.\n"+
-		"A new apply is refused until it ends.\n\n"+
-		"To watch it end:\n"+
-		"  schemabot progress "+controlTestApplyID+" -e staging\n", out)
+			cmd := CancelCmd{ControlFlags: controlTestFlags(), AutoApprove: true, settleTimeout: 30 * time.Millisecond, settlePollInterval: 10 * time.Millisecond}
+			out, err := runControlCmd(server.URL, cmd.Run)
+			require.NoError(t, err)
+			assertSentOnce(t, *requests)
+			assert.Equal(t, "⏳ Cancel requested\n\n"+
+				"Database:    orders\n"+
+				"Environment: staging\n"+
+				"Cancelling:  1 table(s)\n\n"+
+				tc.recorded+
+				"A new apply is refused until it ends.\n\n"+
+				"To watch it end:\n"+
+				"  schemabot progress "+controlTestApplyID+" -e staging\n", out)
+		})
+	}
 }
 
 // A rollout can end failed while its cancel is still pending, as when one
@@ -361,7 +385,7 @@ func TestCancelCmdReportsASchemaChangeThatEndedFirst(t *testing.T) {
 // names the command that watches the change finish, rather than claiming a
 // cancel or leaving the operator waiting for one.
 func TestCancelCmdReportsADeclinedCancel(t *testing.T) {
-	const reason = "cancel is supported for PostgreSQL index builds only: this schema change runs as plain DDL that commits or fails on its own"
+	const reason = "a running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own"
 	server, requests := serveControlTestStub(t, controlTestStub{
 		applyState:  state.Apply.Running,
 		controlPath: "/api/cancel",

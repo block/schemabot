@@ -2225,6 +2225,40 @@ func TestEngineCancelConcurrentIndexBuild(t *testing.T) {
 	assert.False(t, exists, "operator cancellation must not leave an invalid index")
 }
 
+// An operator cancel reaches an ADD COLUMN while it waits for an open writer
+// on the table to finish. The step's statement never runs: the apply settles
+// cancelled, the table keeps its columns, and the writer is never blocked by a
+// queued ACCESS EXCLUSIVE request.
+func TestEngineCancelStepWaitingForItsLock(t *testing.T) {
+	dsn, db := testutil.StartPostgres(t, "cancel_lock_wait_test")
+	_, err := db.ExecContext(t.Context(), "CREATE TABLE public.orders (id bigint PRIMARY KEY, ref text)")
+	require.NoError(t, err)
+	writer := holdOrdersWriter(t, db)
+	defer writer.release(t)
+
+	eng := New()
+	_, err = eng.Apply(t.Context(), applyRequest(dsn, "orders", "ALTER TABLE public.orders ADD COLUMN note text"))
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		got, progressErr := eng.Progress(t.Context(), &engine.ProgressRequest{ResumeState: &engine.ResumeState{MigrationContext: applyTaskID("orders")}})
+		return progressErr == nil && got.Metadata["lock_holder_pid"] != ""
+	}, postgresApplyDeadline, 10*time.Millisecond, "the step never reported waiting for the open writer")
+
+	result, err := eng.Cancel(t.Context(), cancelRequestFor("orders"))
+	require.NoError(t, err)
+	assert.True(t, result.Accepted)
+	assert.Equal(t, "Schema change cancelled before its statement committed", result.Message)
+
+	got := awaitPostgresProgress(t, eng, "orders")
+	assert.Equal(t, engine.StateCancelled, got.State)
+	assert.Equal(t, stepCancelledDetail, got.ErrorMessage)
+	writer.release(t)
+	var columns int
+	err = db.QueryRowContext(t.Context(), `SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'orders' AND column_name = 'note'`).Scan(&columns)
+	require.NoError(t, err)
+	assert.Zero(t, columns, "a cancelled step must leave the table unchanged")
+}
+
 // An operator cancel during a recovery build removes both the pre-existing
 // debris and the recovery build's own invalid index before settling cancelled.
 func TestEngineCancelConcurrentIndexRecoveryBuild(t *testing.T) {
