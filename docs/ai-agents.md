@@ -104,7 +104,7 @@ formatted for a terminal.
 | Commands | JSON option |
 |---|---|
 | `databases`, `status`, `progress`, `list-plans`, `logs`, `locks`, `plan`, `pull`, `init`, `settings`, `freeze list`, `freeze show`, `freeze override`, `checks show` | `--json` |
-| `cutover`, `start`, `stop`, `release`, `revert`, `skip-revert` | `--json`, one acknowledgement of the request |
+| `cutover`, `start`, `stop`, `cancel`, `release`, `revert`, `skip-revert`, `unlock` | `--json`, one acknowledgement of the request |
 
 `apply -o json` and `rollback -o json` stream progress as the change runs
 rather than returning a single JSON document. `progress --json` prints one

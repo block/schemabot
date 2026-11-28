@@ -327,9 +327,13 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 				if !cmd.AutoApprove && !sameLockHeld(takeover, existingLock) {
 					return errLockChangedSincePrompt(cfg.Database, cfg.Type, existingLock)
 				}
-				if err := withLoading("Releasing database lock...", cmd.Output != OutputFormatJSON, func() error {
-					return client.ForceReleaseLock(ep, cfg.Database, cfg.Type)
-				}); err != nil {
+				err := withLoading("Releasing database lock...", cmd.Output != OutputFormatJSON, func() error {
+					return client.ForceReleaseLock(ep, cfg.Database, cfg.Type, existingLock.ID)
+				})
+				if errors.Is(err, client.ErrLockReplaced) {
+					return errLockReplacedSinceChecked(cfg.Database, cfg.Type, "nothing was applied", err)
+				}
+				if err != nil {
 					return fmt.Errorf("force release lock: %w", err)
 				}
 				templates.WriteLockForceReleased(cfg.Database, cfg.Type, existingLock.Owner)

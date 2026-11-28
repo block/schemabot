@@ -3,6 +3,7 @@ package commands
 import (
 	"context"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/block/schemabot/pkg/apitypes"
@@ -24,6 +25,7 @@ const (
 type CancelCmd struct {
 	ControlFlags
 	AutoApprove bool `short:"y" help:"Skip confirmation prompt" name:"auto-approve"`
+	JSON        bool `help:"Print one JSON acknowledgement of how the cancel settled instead of text. Requires --auto-approve"`
 
 	// settleTimeout and settlePollInterval override the wait bounds above;
 	// zero uses them.
@@ -40,9 +42,14 @@ func (cmd *CancelCmd) Run(g *Globals) error {
 	if err != nil {
 		return err
 	}
+	// --json leaves no room for a prompt, and a cancel cannot be resumed, so
+	// the operator's approval has to arrive as a flag.
+	if cmd.JSON && !cmd.AutoApprove {
+		return fmt.Errorf("cancel --json cannot ask for confirmation; pass --auto-approve to cancel apply %s permanently", cmd.ApplyID)
+	}
 
 	var result *apitypes.ProgressResponse
-	err = withLoading("Loading schema change progress...", true, func() error {
+	err = withLoading("Loading schema change progress...", !cmd.JSON, func() error {
 		var loadErr error
 		result, loadErr = client.GetProgress(ep, cmd.ApplyID)
 		return loadErr
@@ -54,10 +61,16 @@ func (cmd *CancelCmd) Run(g *Globals) error {
 
 	curState := result.State
 	if state.IsState(curState, state.NoActiveChange) || curState == "" {
+		if cmd.JSON {
+			return writeControlAck(cancelOperation, cmd.ControlFlags, controlOutcomeNoChange, curState)
+		}
 		fmt.Printf("No active schema change for %s\n", formatControlTarget(cmd.ApplyID, cmd.Database, cmd.Environment))
 		return nil
 	}
 	if applyHasEnded(curState) {
+		if cmd.JSON {
+			return writeControlAck(cancelOperation, cmd.ControlFlags, controlOutcomeNoChange, curState)
+		}
 		fmt.Printf("Schema change already terminal (state: %s) - nothing to cancel\n", curState)
 		return nil
 	}
@@ -81,7 +94,7 @@ func (cmd *CancelCmd) Run(g *Globals) error {
 	}
 
 	var cancelResult *apitypes.CancelResponse
-	err = withLoading("Cancelling schema change...", true, func() error {
+	err = withLoading("Cancelling schema change...", !cmd.JSON, func() error {
 		var cancelErr error
 		cancelResult, cancelErr = client.CallCancelAPI(ep, cmd.Environment, cmd.ApplyID)
 		return cancelErr
@@ -94,7 +107,7 @@ func (cmd *CancelCmd) Run(g *Globals) error {
 	}
 
 	var settled cancelSettlement
-	lookupErr := withLoading("Waiting for the schema change to end...", true, func() error {
+	lookupErr := withLoading("Waiting for the schema change to end...", !cmd.JSON, func() error {
 		var awaitErr error
 		settled, awaitErr = cmd.awaitEnd(ep, cancelRequestMatcher{
 			accepted: cancelResult.ControlRequestRevision,
@@ -102,6 +115,9 @@ func (cmd *CancelCmd) Run(g *Globals) error {
 		})
 		return awaitErr
 	})
+	if cmd.JSON {
+		return cmd.writeSettledAck(curState, settled, lookupErr)
+	}
 	switch {
 	case settled.state == "" && settled.request.declined():
 		templates.WriteCancelDeclined(templates.CancelDeclinedData{
@@ -124,7 +140,7 @@ func (cmd *CancelCmd) Run(g *Globals) error {
 			ApplyID:     cmd.ApplyID,
 			State:       settled.state,
 		})
-	case settled.state != "":
+	case settled.state != "" && !settled.stillEnding():
 		templates.WriteCancelOvertaken(templates.CancelOvertakenData{
 			Database:    cmd.Database,
 			Environment: cmd.Environment,
@@ -137,10 +153,42 @@ func (cmd *CancelCmd) Run(g *Globals) error {
 			Environment:    cmd.Environment,
 			ApplyID:        cmd.ApplyID,
 			CancelledCount: int(cancelResult.CancelledCount),
+			EndState:       settled.state,
 			LookupErr:      lookupErr,
 		})
 	}
 	return nil
+}
+
+// writeSettledAck prints how the cancel settled for --json, by the same cases
+// the text output distinguishes. A wait that could not read the apply still
+// acknowledges the recorded request, and the read error goes to stderr.
+func (cmd *CancelCmd) writeSettledAck(before string, settled cancelSettlement, lookupErr error) error {
+	ack := controlAck{
+		Operation:   cancelOperation,
+		ApplyID:     cmd.ApplyID,
+		Database:    cmd.Database,
+		Environment: cmd.Environment,
+		State:       before,
+		EndState:    settled.state,
+	}
+	switch {
+	case settled.state == "" && settled.request.declined():
+		ack.Outcome = controlOutcomeDeclined
+		ack.Reason = settled.request.ErrorMessage
+	case state.IsState(settled.state, state.Apply.Cancelled):
+		ack.Outcome = controlOutcomeCancelled
+	case settled.state != "" && settled.request.completed():
+		ack.Outcome = controlOutcomeTookEffect
+	case settled.state != "" && !settled.stillEnding():
+		ack.Outcome = controlOutcomeOvertaken
+	default:
+		ack.Outcome = controlOutcomeRequested
+		if lookupErr != nil {
+			fmt.Fprintf(os.Stderr, "The cancel is recorded, but its state could not be read: %v\n", lookupErr)
+		}
+	}
+	return writeJSON(ack)
 }
 
 // cancelOperation is the control operation name the progress API reports a
@@ -154,6 +202,15 @@ const cancelOperation = "cancel"
 type cancelSettlement struct {
 	state   string
 	request *cancelRequest
+}
+
+// stillEnding reports whether the apply failed while this cancel's request was
+// still waiting on a driver. A failed rollout can have parts still running, as
+// when one shard failed and the cancel has yet to end the rest, so the cancel
+// is still requested rather than overtaken. A completed apply has nothing left
+// for the cancel to end, so a cancel still pending there was overtaken.
+func (s cancelSettlement) stillEnding() bool {
+	return state.IsState(s.state, state.Apply.Failed) && s.request != nil && !s.request.settled()
 }
 
 // cancelRequest is this cancel's request as the progress API reports it.
