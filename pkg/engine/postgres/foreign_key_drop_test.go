@@ -102,6 +102,7 @@ func TestTableChangesNamesWhyAForeignKeyDropIsRefused(t *testing.T) {
 	require.NoError(t, err)
 	const undeclarable = `statement for table "orders" drops foreign key "orders_user_id_fkey", which a schema file cannot declare because it references another namespace or references its own table through a standalone unique index, so SchemaBot does not drop it; the plan stays blocked until the key is removed outside SchemaBot through a separately reviewed process`
 	const changed = `statement for table "orders" drops foreign key "orders_user_id_fkey" before the plan adds its changed definition under the same name, so writes in between would be checked against no foreign key; SchemaBot does not apply it, so declare the changed key under a new name and re-plan, and the new key is added and validated before the old one is dropped`
+	const columnFirst = `statement for table "orders" drops foreign key "orders_user_id_fkey" in a plan that also drops or changes the type of a column on the table, and such a plan runs its drops first, so writes would be checked against no foreign key until the plan's new one is in place; SchemaBot does not apply it, so make the column change in its own pull request, then the foreign key change`
 	readd := executedStatement(schemadiff.ChangeAddForeignKey, "ALTER TABLE public.orders ADD CONSTRAINT orders_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users (id) ON DELETE CASCADE")
 	for _, tt := range []struct {
 		name   string
@@ -121,13 +122,48 @@ func TestTableChangesNamesWhyAForeignKeyDropIsRefused(t *testing.T) {
 			want:   changed,
 		},
 		{
-			name: "key changed under the same name in a plan that also drops a column",
+			// A plan that drops a column and adds another runs its drops
+			// first, so a new key name does not help; the column change goes
+			// first.
+			name: "key dropped in a plan that also drops a column and adds one",
+			report: ordersReport(
+				executedStatement(schemadiff.ChangeDropColumn, "ALTER TABLE public.orders DROP COLUMN legacy"),
+				executedStatement(schemadiff.ChangeAddColumn, "ALTER TABLE public.orders ADD COLUMN placed_at timestamptz DEFAULT now()"),
+				refusedForeignKeyDropStatement(verdict.CauseChangedForeignKey),
+				readd,
+			),
+			want: columnFirst,
+		},
+		{
+			// Dropping a column alone does not move the plan's drops first,
+			// so a key changed under the same name keeps its own remedy.
+			name: "key changed under the same name in a plan that only drops a column",
 			report: ordersReport(
 				executedStatement(schemadiff.ChangeDropColumn, "ALTER TABLE public.orders DROP COLUMN legacy"),
 				refusedForeignKeyDropStatement(verdict.CauseChangedForeignKey),
 				readd,
 			),
 			want: changed,
+		},
+		{
+			name: "key dropped in a plan that also retypes a column",
+			report: ordersReport(
+				executedStatement(schemadiff.ChangeAlterType, "ALTER TABLE public.orders ALTER COLUMN user_id TYPE bigint"),
+				refusedForeignKeyDropStatement(verdict.CauseChangedForeignKey),
+				executedStatement(schemadiff.ChangeValidateForeignKey, "ALTER TABLE public.orders VALIDATE CONSTRAINT orders_user_id_fkey"),
+			),
+			want: columnFirst,
+		},
+		{
+			// A key a file cannot declare keeps its own remedy whatever else
+			// the plan changes.
+			name: "undeclarable key in a plan that also retypes a column",
+			report: ordersReport(
+				executedStatement(schemadiff.ChangeAlterType, "ALTER TABLE public.orders ALTER COLUMN user_id TYPE bigint"),
+				refusedForeignKeyDropStatement(verdict.CauseUndeclarableForeignKey),
+				readd,
+			),
+			want: undeclarable,
 		},
 		{
 			// Without the planner's record of the key there is no name to

@@ -628,6 +628,13 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser) ([]engine.Ta
 			unrecognized = append(unrecognized, *verdicts[i].unrecognized)
 		}
 	}
+	if columnChangeRunsDropsFirst(report) {
+		for i, statement := range report.Statements {
+			if refusedForeignKeyDrop(statement) && statement.RefusalCause == verdict.CauseChangedForeignKey {
+				verdicts[i].reason = columnFirstForeignKeyDropReason(statement, report.Table)
+			}
+		}
+	}
 	if isGreenfieldCreateSet(report, verdicts) {
 		change, tier, err := greenfieldCreateSet(report, parser)
 		if err != nil {
@@ -1792,10 +1799,7 @@ func refusedForeignKeyDrop(statement pgplan.Statement) bool {
 // A cause this build does not know is returned for the caller to log, with a
 // sentence that is true for every cause.
 func foreignKeyDropRefusalReason(statement pgplan.Statement, table string) (string, *unrecognizedPlannerVocabulary) {
-	key := "a foreign key"
-	if statement.Drops != nil && statement.Drops.Name != "" {
-		key = fmt.Sprintf("foreign key %q", statement.Drops.Name)
-	}
+	key := droppedForeignKey(statement)
 	switch statement.RefusalCause {
 	case verdict.CauseUndeclarableForeignKey:
 		return fmt.Sprintf("statement for table %q drops %s, which a schema file cannot declare because it references another namespace or references its own table through a standalone unique index, so SchemaBot does not drop it; the plan stays blocked until the key is removed outside SchemaBot through a separately reviewed process", table, key), nil
@@ -1805,6 +1809,40 @@ func foreignKeyDropRefusalReason(statement pgplan.Statement, table string) (stri
 		return fmt.Sprintf("statement for table %q drops %s, which SchemaBot does not apply; if the file changes the key, declare the changed key under a new name and re-plan, otherwise the plan stays blocked until the key is removed outside SchemaBot through a separately reviewed process", table, key),
 			&unrecognizedPlannerVocabulary{kind: "refusal_cause", value: string(statement.RefusalCause)}
 	}
+}
+
+// droppedForeignKey names the key a refused drop removes, or "a foreign key"
+// when the planner left no record of it.
+func droppedForeignKey(statement pgplan.Statement) string {
+	if statement.Drops != nil && statement.Drops.Name != "" {
+		return fmt.Sprintf("foreign key %q", statement.Drops.Name)
+	}
+	return "a foreign key"
+}
+
+// columnChangeRunsDropsFirst reports a plan that changes its columns first
+// and also adds or validates a foreign key: one that retypes a column, or
+// drops a column and adds another. The planner runs such a plan's drops first
+// and refuses every foreign-key drop in it with the cause it also gives a key
+// changed under the same name. Declaring the key under a new name does not
+// unblock this plan; making the column change in its own pull request does. A
+// refusal cause of its own from the planner would replace this check.
+func columnChangeRunsDropsFirst(report pgplan.Report) bool {
+	hasKind := func(kind schemadiff.ChangeKind) bool {
+		return slices.ContainsFunc(report.Statements, func(st pgplan.Statement) bool { return st.Kind == kind })
+	}
+	changesColumn := hasKind(schemadiff.ChangeAlterType) ||
+		(hasKind(schemadiff.ChangeDropColumn) && hasKind(schemadiff.ChangeAddColumn))
+	installsForeignKey := slices.ContainsFunc(report.Statements, func(st pgplan.Statement) bool {
+		return st.Kind == schemadiff.ChangeAddForeignKey || st.Kind == schemadiff.ChangeValidateForeignKey
+	})
+	return changesColumn && installsForeignKey
+}
+
+// columnFirstForeignKeyDropReason renders a refused foreign-key drop in a plan
+// that also drops or retypes a column, whose drops run first.
+func columnFirstForeignKeyDropReason(statement pgplan.Statement, table string) string {
+	return fmt.Sprintf("statement for table %q drops %s in a plan that also drops or changes the type of a column on the table, and such a plan runs its drops first, so writes would be checked against no foreign key until the plan's new one is in place; SchemaBot does not apply it, so make the column change in its own pull request, then the foreign key change", table, droppedForeignKey(statement))
 }
 
 // copyAndSwapRefusalReason refuses a statement only a full copy of the table
