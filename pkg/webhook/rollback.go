@@ -322,6 +322,20 @@ func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr in
 		return false, nil
 	}
 
+	// A reverse plan the engine blocks guarantees the rollback fails, so it is
+	// rejected before anything is pinned: no rollback-confirm can succeed, and
+	// holding the lock would only force a manual unlock.
+	if planResp.HasBlockedChanges() {
+		releaseErr := h.releaseRollbackLockAfterRejectedPlan(ctx, database, dbType, lockOwner, lockAcquiredByCommand)
+		h.logRollbackLockReleaseFailure(repo, pr, database, dbType, lockOwner, releaseErr)
+		h.logger.Info("rollback rejected: the reverse plan contains engine-blocked changes; nothing was pinned",
+			append(apply.LogAttrs(), "command", action.Rollback, "plan_id", planResp.PlanID)...)
+		commentData := h.rollbackPlanCommentData(apply, planResp, requestedBy)
+		commentData.BlockedChanges = templates.BlockedChangesData(planResp)
+		h.postComment(repo, pr, installationID, templates.RenderBlockedChangesRollbackRejected(commentData))
+		return false, nil
+	}
+
 	lock := &storage.Lock{
 		DatabaseName:  database,
 		DatabaseType:  dbType,
@@ -770,6 +784,18 @@ func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string
 	// apply. The refusal leaves the lock pin in place, so re-issuing the
 	// command with the flag confirms the same plan.
 	if h.blockRollbackUnsafeWithoutOptIn(repo, pr, installationID, rollbackPlan, environment, requestedBy, result) {
+		return false, nil
+	}
+
+	// --defer-cutover has nothing to defer when every change runs as direct
+	// execution. The refusal keeps the lock pin, so confirming again without
+	// the flag runs the same plan.
+	if result.DeferCutover && rollbackPlan.AllChangesDirect() {
+		h.logger.Info("rollback-confirm rejected: --defer-cutover on a rollback plan whose every change runs as direct execution; the pending rollback is kept",
+			"repo", repo, "pr", pr, "database", database, "database_type", dbType,
+			"environment", environment, "plan_id", rollbackPlan.PlanIdentifier)
+		h.postCommandError(repo, pr, installationID, action.RollbackConfirm, environment, requestedBy,
+			fmt.Sprintf(msgDeferCutoverAllDirectRollbackConfirm, templates.TenantCommand("schemabot "+action.RollbackConfirm, environment, h.deploymentTenant())))
 		return false, nil
 	}
 

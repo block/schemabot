@@ -410,6 +410,30 @@ func TestHandleRollbackConfirmBlockKeepsDeferCutoverInTheRetry(t *testing.T) {
 	assertRollbackLockPinKept(t, locks)
 }
 
+// A rollback whose every change runs as direct execution has no cutover to
+// defer, so rollback-confirm with --defer-cutover is refused with the command
+// to re-issue without the flag, and the lock keeps pinning the rollback plan so
+// that command confirms it.
+func TestHandleRollbackConfirmRejectsDeferCutoverOnAllDirectPlan(t *testing.T) {
+	locks := &actorAuthLockStore{locks: []*storage.Lock{prOwnedRollbackLock()}}
+	h, comments := newRollbackConfirmHandler(t, locks, testLogger(), []storage.TableChange{{
+		Table:         "users",
+		DDL:           "ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`)",
+		Operation:     "alter",
+		ExecutionMode: engine.ExecutionModeDirect,
+	}}, nil)
+
+	retry, err := h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "hubot",
+		CommandResult{Action: action.RollbackConfirm, Environment: "staging", DeferCutover: true})
+	require.NoError(t, err)
+	assert.False(t, retry, "the refusal is the command's answer, not a retryable failure")
+
+	body := requireComment(t, comments, "rollback-confirm --defer-cutover refusal")
+	assert.Contains(t, body, "`--defer-cutover` has no effect on this rollback: every change runs directly as native DDL")
+	assert.Contains(t, body, "Re-run `schemabot rollback-confirm -e staging` without the flag.")
+	assertRollbackLockPinKept(t, locks)
+}
+
 // A rollback of a sharded keyspace whose shards diverge carries a column drop
 // only one shard needs. The namespace-level view shows only the safe column
 // add, so the refusal must read the per-shard changes: it names the drop with

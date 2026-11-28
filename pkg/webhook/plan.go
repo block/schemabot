@@ -1555,6 +1555,11 @@ func plannedShardCount(shards []*apitypes.ShardPlanResponse) int {
 // cutover to defer, so the flag is refused instead of silently ignored.
 const msgDeferCutoverAllDirect = "`--defer-cutover` has no effect on this plan: every change runs directly as native DDL, which has no cutover to defer. Re-run without the flag."
 
+// msgDeferCutoverAllDirectRollbackConfirm rejects --defer-cutover on a
+// rollback-confirm whose pinned plan runs every change as direct execution.
+// The pending rollback is kept, so the command without the flag confirms it.
+const msgDeferCutoverAllDirectRollbackConfirm = "`--defer-cutover` has no effect on this rollback: every change runs directly as native DDL, which has no cutover to defer. The pending rollback is kept. Re-run `%s` without the flag."
+
 // msgDeferCutoverAllDirectConfirm rejects --defer-cutover at confirm time on
 // an all-direct plan. The rejection preserves the pending confirmation — the
 // lock still pins the plan the operator confirmed against — so the recovery
