@@ -575,11 +575,22 @@ func TestMergeGateRequests(t *testing.T, h Harness) {
 		failedLock := CreateLockWithPR(t, store, "db_sweep_4", storage.DatabaseTypeMySQL, "org/repo", 84)
 		CreateApplyWithStateAndEnv(t, store, failedLock, "apply_sweep_failed", 0, state.Apply.Failed, "staging")
 
-		applies, err := store.MergeGateRequests().FindCompletedAppliesMissingRequest(ctx, time.Hour)
+		applies, err := store.MergeGateRequests().FindCompletedAppliesMissingRequest(ctx, time.Hour, 10)
 		require.NoError(t, err)
 		require.Len(t, applies, 1)
 		assert.Equal(t, missing.ApplyIdentifier, applies[0].ApplyIdentifier)
 		assert.Equal(t, "db_sweep_1", applies[0].Database)
+
+		// A batch returns the oldest completions first, so a backlog drains
+		// in order across sweep passes.
+		older := completeApply("apply_sweep_older", "db_sweep_5", 85, time.Now().UTC().Add(-10*time.Minute))
+		applies, err = store.MergeGateRequests().FindCompletedAppliesMissingRequest(ctx, time.Hour, 1)
+		require.NoError(t, err)
+		require.Len(t, applies, 1)
+		assert.Equal(t, older.ApplyIdentifier, applies[0].ApplyIdentifier)
+
+		_, err = store.MergeGateRequests().FindCompletedAppliesMissingRequest(ctx, time.Hour, 0)
+		require.Error(t, err, "a batch size of zero is refused rather than read as unbounded")
 	})
 
 	// A driver is hard-killed on the request's final attempt, leaving it
@@ -688,7 +699,7 @@ func TestMergeGateRequests(t *testing.T, h Harness) {
 	})
 
 	t.Run("FindCompletedAppliesMissingRequest_DBError", func(t *testing.T) {
-		_, err := h.NewUnreachableStorage(t).MergeGateRequests().FindCompletedAppliesMissingRequest(t.Context(), time.Hour)
+		_, err := h.NewUnreachableStorage(t).MergeGateRequests().FindCompletedAppliesMissingRequest(t.Context(), time.Hour, 10)
 		require.Error(t, err)
 	})
 

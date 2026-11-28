@@ -141,7 +141,7 @@ func (s *checkStore) UpsertPlanResult(ctx context.Context, check *storage.Check,
 	// that re-ran the rollup (clean or blocked) may rewrite it.
 	var preserve []string
 	if drift == storage.PlanDriftNotEvaluated {
-		preserve = []string{storage.ReviewTimeDeploymentDriftBlockingReason, storage.NamespacePlacementRefusedBlockingReason}
+		preserve = storage.ReviewTimeBlockingReasons()
 	}
 	return s.upsertPlanResultPreserving(ctx, check, preserve)
 }
@@ -1037,10 +1037,14 @@ func (s *checkStore) GetByDatabase(ctx context.Context, repo, environment, dbTyp
 	return scanChecks(rows)
 }
 
-// GetByTarget returns all checks for a target across all repositories and PRs.
-// The merge gate fan-out uses it: a CLI/gRPC apply carries no repository, so
-// the fan-out must find every PR planned against the target regardless of repo.
-func (s *checkStore) GetByTarget(ctx context.Context, environment, dbType, database string) ([]*storage.Check, error) {
+// GetByTarget returns one page of checks for a target across all repositories
+// and PRs, in id order after afterID. The merge gate fan-out uses it: a
+// CLI/gRPC apply carries no repository, so the fan-out must find every PR
+// planned against the target regardless of repo.
+func (s *checkStore) GetByTarget(ctx context.Context, environment, dbType, database string, afterID int64, limit int) ([]*storage.Check, error) {
+	if limit <= 0 {
+		return nil, fmt.Errorf("check page size for target %s/%s in %s must be positive, got %d", dbType, database, environment, limit)
+	}
 	environment = storage.CanonicalKey(environment)
 	dbType = storage.CanonicalKey(dbType)
 	database = storage.CanonicalKey(database)
@@ -1048,10 +1052,12 @@ func (s *checkStore) GetByTarget(ctx context.Context, environment, dbType, datab
 		SELECT `+checkColumns+`
 		FROM checks
 		WHERE environment = ? AND database_type = ? AND database_name = ?
-		ORDER BY repository, pull_request
-	`, environment, dbType, database)
+		  AND id > ?
+		ORDER BY id
+		LIMIT ?
+	`, environment, dbType, database, afterID, limit)
 	if err != nil {
-		return nil, fmt.Errorf("query checks for target %s/%s in %s: %w", dbType, database, environment, err)
+		return nil, fmt.Errorf("query checks for target %s/%s in %s after id %d: %w", dbType, database, environment, afterID, err)
 	}
 	defer utils.CloseAndLog(rows)
 
@@ -1064,14 +1070,16 @@ func (s *checkStore) GetByTarget(ctx context.Context, environment, dbType, datab
 // a newer commit does not match and is preserved.
 //
 // Two guards keep the write from laundering a block that is already correct:
-// an apply-owned row is never touched, because a started apply's own lifecycle
-// is what releases it; and a row already blocked for review-time deployment
-// drift keeps that reason, because the reviewed plan's block outranks a
-// re-plan failure and the operator resolves it by re-reviewing, not by
-// re-planning. Returns true when the row blocks merge after this call —
-// whether this call wrote the block or one was already stored.
+// an apply-owned row is never touched, in flight or settled, because the
+// apply's own lifecycle is what releases it; and a row already blocked for a
+// review-time reason keeps that reason, because the reviewed plan's block
+// outranks a re-plan failure and only a plan that re-evaluates it may lift it.
+// Returns true when the row carries a completed blocking conclusion at this
+// head and no apply owns it, whether this call wrote the block or one was
+// already stored.
 func (s *checkStore) MarkBlockedForFailedRefresh(ctx context.Context, check *storage.Check) (bool, error) {
 	canonicalizeCheck(check)
+	reviewTimeReasons := storage.ReviewTimeBlockingReasons()
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE checks
 		SET has_changes = ?,
@@ -1085,11 +1093,10 @@ func (s *checkStore) MarkBlockedForFailedRefresh(ctx context.Context, check *sto
 		  AND environment = ? AND database_type = ? AND database_name = ?
 		  AND head_sha = ?
 		  AND apply_id IS NULL
-		  AND COALESCE(blocking_reason, '') != ?
-	`, check.HasChanges, check.Status, check.Conclusion, check.BlockingReason, check.ErrorMessage, nullString(check.ChangeSummary),
+		  AND COALESCE(blocking_reason, '') NOT IN (`+placeholders(len(reviewTimeReasons))+`)
+	`, append([]any{check.HasChanges, check.Status, check.Conclusion, check.BlockingReason, check.ErrorMessage, nullString(check.ChangeSummary),
 		check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName,
-		check.HeadSHA,
-		storage.ReviewTimeDeploymentDriftBlockingReason)
+		check.HeadSHA}, stringArgs(reviewTimeReasons)...)...)
 	if err != nil {
 		return false, fmt.Errorf("mark check blocked for failed refresh %s#%d %s/%s/%s (head %s): %w",
 			check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName, check.HeadSHA, err)
@@ -1106,7 +1113,7 @@ func (s *checkStore) MarkBlockedForFailedRefresh(ctx context.Context, check *sto
 	// Under changed-rows semantics, RowsAffected is 0 both when a guard
 	// excluded the row and when the row already held the values this call
 	// would have written. Re-read to tell these apart: a row that already
-	// blocks merge at this head is the outcome the caller asked for, and
+	// holds a block at this head is the outcome the caller asked for, and
 	// reporting it as a failed flip would send the caller looking for a
 	// gate that is in fact closed.
 	current, err := s.Get(ctx, check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName)
@@ -1118,15 +1125,19 @@ func (s *checkStore) MarkBlockedForFailedRefresh(ctx context.Context, check *sto
 		return false, fmt.Errorf("check vanished after no-op blocked-for-failed-refresh update %s#%d %s/%s/%s",
 			check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName)
 	}
-	return blocksMergeAtHead(current, check.HeadSHA), nil
+	return holdsPlanBlockAtHead(current, check.HeadSHA), nil
 }
 
-// blocksMergeAtHead reports whether stored check state blocks merge for the
-// given commit. A block recorded against a different head does not count: the
-// aggregate gate evaluates the current head, so a stale row's block is not the
-// gate the caller is asking about.
-func blocksMergeAtHead(check *storage.Check, headSHA string) bool {
-	return check.HeadSHA == headSHA &&
+// holdsPlanBlockAtHead reports whether stored check state carries a completed
+// blocking conclusion for the given commit with no apply owning the row: the
+// block MarkBlockedForFailedRefresh writes, or one it leaves in place. A block
+// recorded against a different head does not count, because the aggregate gate
+// evaluates the current head. An apply-owned row also blocks merge while its
+// apply is in flight (MG-3), but through the apply's lifecycle, which the
+// write refused to touch, so it is not reported here.
+func holdsPlanBlockAtHead(check *storage.Check, headSHA string) bool {
+	return check.ApplyID == 0 &&
+		check.HeadSHA == headSHA &&
 		check.Status == "completed" &&
 		check.Conclusion != checkConclusionSuccess
 }

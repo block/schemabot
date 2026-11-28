@@ -1527,13 +1527,56 @@ func TestChecks(t *testing.T, h Harness) {
 			}))
 		}
 
-		checks, err := store.Checks().GetByTarget(ctx, "Staging", "MySQL", "DB_Target")
+		checks, err := store.Checks().GetByTarget(ctx, "Staging", "MySQL", "DB_Target", 0, 10)
 		require.NoError(t, err)
 		require.Len(t, checks, 2)
 		assert.Equal(t, "org/repo-a", checks[0].Repository)
 		assert.Equal(t, 1, checks[0].PullRequest)
 		assert.Equal(t, "org/repo-b", checks[1].Repository)
 		assert.Equal(t, 2, checks[1].PullRequest)
+	})
+
+	// A busy target keeps stored check state for every PR that ever planned
+	// against it, so the fan-out reads it in pages. Walking the pages by the
+	// last row's id visits every row once, in id order, and a short page ends
+	// the walk.
+	t.Run("GetByTargetPages", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+
+		for pr := 1; pr <= 5; pr++ {
+			require.NoError(t, store.Checks().Upsert(ctx, &storage.Check{
+				Repository:   "org/repo",
+				PullRequest:  pr,
+				HeadSHA:      "sha",
+				Environment:  "staging",
+				DatabaseType: storage.DatabaseTypeMySQL,
+				DatabaseName: "db_paged",
+				Status:       "completed",
+				Conclusion:   "success",
+			}))
+		}
+
+		var prs, pageSizes []int
+		var afterID int64
+		for {
+			page, err := store.Checks().GetByTarget(ctx, "staging", storage.DatabaseTypeMySQL, "db_paged", afterID, 2)
+			require.NoError(t, err)
+			pageSizes = append(pageSizes, len(page))
+			for _, check := range page {
+				assert.Greater(t, check.ID, afterID, "a page holds only rows after the previous page")
+				prs = append(prs, check.PullRequest)
+				afterID = check.ID
+			}
+			if len(page) < 2 {
+				break
+			}
+		}
+		assert.Equal(t, []int{1, 2, 3, 4, 5}, prs)
+		assert.Equal(t, []int{2, 2, 1}, pageSizes)
+
+		_, err := store.Checks().GetByTarget(ctx, "staging", storage.DatabaseTypeMySQL, "db_paged", 0, 0)
+		require.Error(t, err, "a page size of zero is refused rather than read as unbounded")
 	})
 
 	// After a merge gate re-plan fails, the stored check is failed closed —
@@ -1596,6 +1639,8 @@ func TestChecks(t *testing.T, h Harness) {
 		assert.Equal(t, "success", got.Conclusion, "the newer head's stored result is preserved")
 
 		// In-progress apply-owned row: the started apply stays authoritative.
+		// The row blocks merge through its apply (MG-3), not through a block
+		// this call holds, so the call reports false.
 		owned := seed(103, "head-owned", "in_progress", 424242)
 		flipped, err = flip(owned)
 		require.NoError(t, err)
@@ -1631,6 +1676,20 @@ func TestChecks(t *testing.T, h Harness) {
 		require.NoError(t, err)
 		assert.Equal(t, storage.ReviewTimeDeploymentDriftBlockingReason, got.BlockingReason,
 			"the drift block is not laundered into a re-plan failure")
+
+		// A namespace placement refusal is a review-time block too, and keeps
+		// its reason the same way.
+		refused := seed(107, "head-refused", "completed", 0)
+		refused.Conclusion = "action_required"
+		refused.BlockingReason = storage.NamespacePlacementRefusedBlockingReason
+		require.NoError(t, store.Checks().Upsert(ctx, refused))
+		flipped, err = flip(refused)
+		require.NoError(t, err)
+		assert.True(t, flipped, "the row blocks merge after the call")
+		got, err = store.Checks().Get(ctx, "org/repo", 107, "staging", storage.DatabaseTypeMySQL, "db_block")
+		require.NoError(t, err)
+		assert.Equal(t, storage.NamespacePlacementRefusedBlockingReason, got.BlockingReason,
+			"the placement refusal is not laundered into a re-plan failure")
 
 		// Redelivery: the same flip applied twice reports the gate closed both
 		// times, so a caller on a dialect that reports changed rows does not
@@ -1746,7 +1805,7 @@ func TestChecks(t *testing.T, h Harness) {
 	})
 
 	t.Run("GetByTarget_DBError", func(t *testing.T) {
-		_, err := h.NewUnreachableStorage(t).Checks().GetByTarget(t.Context(), "staging", storage.DatabaseTypeMySQL, "errors_db")
+		_, err := h.NewUnreachableStorage(t).Checks().GetByTarget(t.Context(), "staging", storage.DatabaseTypeMySQL, "errors_db", 0, 10)
 		require.Error(t, err)
 	})
 
