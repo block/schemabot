@@ -5,8 +5,8 @@
 // PR with stored check state against that target planned against a schema that
 // no longer exists. These tests exercise the durable merge gate request lifecycle
 // end to end against the real webhook harness: recording at the operator drive
-// tail, the backstop sweep, the sibling PR fan-out with attribution, the
-// fail-closed flip when a re-plan fails, the in-flight apply guard,
+// tail, the backstop sweep, the paged read of the target's stored check
+// state, the sibling PR fan-out with attribution, the fail-closed flip when a re-plan fails, the in-flight apply guard,
 // same-target request coalescing, and the recorded-request kick that drains
 // without waiting for a poll tick.
 
@@ -601,4 +601,40 @@ func TestE2EMergeGateKeepsSiblingFromDifferentChangePending(t *testing.T) {
 		assert.Equal(t, storage.MergeGateCompleted, finished.State, req.ApplyIdentifier)
 		assert.Equal(t, 1, finished.Attempts, "%s runs its own fan-out", req.ApplyIdentifier)
 	}
+}
+
+// TestE2EMergeGateListsEveryTargetCheckAcrossPages seeds one more stored
+// check row than a page holds on one target and verifies the fan-out's read
+// returns every row exactly once, in id order. A read that stopped after the
+// first page would leave the last sibling PR's stale plan in place.
+func TestE2EMergeGateListsEveryTargetCheckAcrossPages(t *testing.T) {
+	svc := setupE2EServiceWithConfig(t, &api.ServerConfig{})
+	h := newE2EHandler(t, svc, gh.NewClient(nil))
+	dbName := fmt.Sprintf("paged_target_%d", time.Now().UnixNano())
+
+	seeded := mergeGateCheckPageSize + 1
+	for pr := 1; pr <= seeded; pr++ {
+		seedRefreshTargetCheck(t, svc, pr, "staging", dbName, "completed", "success", "")
+	}
+	seedRefreshTargetCheck(t, svc, 1, "production", dbName, "completed", "success", "")
+
+	checks, err := h.listTargetChecks(t.Context(), &storage.MergeGateRequest{
+		ApplyIdentifier: "apply-paged-target",
+		Environment:     "staging",
+		DatabaseType:    "mysql",
+		DatabaseName:    dbName,
+	})
+	require.NoError(t, err)
+	require.Len(t, checks, seeded)
+	seenPRs := make(map[int]bool, seeded)
+	for i, check := range checks {
+		assert.Equal(t, "staging", check.Environment)
+		assert.Equal(t, dbName, check.DatabaseName)
+		assert.False(t, seenPRs[check.PullRequest], "PR %d listed twice", check.PullRequest)
+		seenPRs[check.PullRequest] = true
+		if i > 0 {
+			assert.Greater(t, check.ID, checks[i-1].ID)
+		}
+	}
+	assert.Len(t, seenPRs, seeded)
 }

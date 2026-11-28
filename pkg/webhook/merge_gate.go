@@ -46,6 +46,15 @@ const (
 	// GitHub API or the plan engine.
 	mergeGatePRConcurrency = 3
 
+	// mergeGateCheckPageSize is how many stored check rows the fan-out reads
+	// per query. A busy target keeps a row for every PR that ever planned
+	// against it, so the fan-out walks them in pages instead of one query.
+	mergeGateCheckPageSize = 200
+
+	// mergeGateSweepBatchSize bounds how many completed applies one sweep
+	// pass backfills. The oldest go first, and the next pass takes the rest.
+	mergeGateSweepBatchSize = 100
+
 	// maxMergeGateAttempts aliases the store's claim ceiling so the drive
 	// records a retryable failure as terminal on the same attempt at which
 	// ClaimNext would stop handing the request out.
@@ -169,7 +178,7 @@ func (h *Handler) runMergeGatePass(ctx context.Context, owner string) {
 // apply's terminal write and its drive-tail recording cannot lose the fan-out.
 func (h *Handler) sweepMergeGateRequests(ctx context.Context) {
 	store := h.mergeGateStore()
-	applies, err := store.FindCompletedAppliesMissingRequest(ctx, h.mergeGateSweepLookback)
+	applies, err := store.FindCompletedAppliesMissingRequest(ctx, h.mergeGateSweepLookback, mergeGateSweepBatchSize)
 	if err != nil {
 		h.logger.Error("merge gate sweep failed to find completed applies missing a merge gate request; drive-tail gaps stay unbackfilled until the next pass", "error", err)
 		return
@@ -408,6 +417,26 @@ func (h *Handler) safeFanOutMergeGate(ctx context.Context, req *storage.MergeGat
 	return h.fanOutMergeGate(ctx, req)
 }
 
+// listTargetChecks reads every stored check row for the request's target,
+// one page at a time. A failed page fails the whole read: a fan-out that
+// skipped part of the target could leave a stale plan passing.
+func (h *Handler) listTargetChecks(ctx context.Context, req *storage.MergeGateRequest) ([]*storage.Check, error) {
+	var checks []*storage.Check
+	var afterID int64
+	for {
+		page, err := h.service.Storage().Checks().GetByTarget(ctx, req.Environment, req.DatabaseType, req.DatabaseName, afterID, mergeGateCheckPageSize)
+		if err != nil {
+			return nil, fmt.Errorf("list stored check state for target %s/%s in %s after id %d for merge gate of apply %s: %w",
+				req.DatabaseType, req.DatabaseName, req.Environment, afterID, req.ApplyIdentifier, err)
+		}
+		checks = append(checks, page...)
+		if len(page) < mergeGateCheckPageSize {
+			return checks, nil
+		}
+		afterID = page[len(page)-1].ID
+	}
+}
+
 // fanOutMergeGate re-plans every sibling PR whose stored check state
 // targets the request's (environment, database type, database). A returned
 // error means at least one PR was neither refreshed nor safely failed closed,
@@ -416,10 +445,9 @@ func (h *Handler) safeFanOutMergeGate(ctx context.Context, req *storage.MergeGat
 func (h *Handler) fanOutMergeGate(ctx context.Context, req *storage.MergeGateRequest) error {
 	// Aggregate rows never match: their database type and name are the
 	// aggregate sentinel, not a real target.
-	checks, err := h.service.Storage().Checks().GetByTarget(ctx, req.Environment, req.DatabaseType, req.DatabaseName)
+	checks, err := h.listTargetChecks(ctx, req)
 	if err != nil {
-		return fmt.Errorf("list stored check state for target %s/%s in %s: %w",
-			req.DatabaseType, req.DatabaseName, req.Environment, err)
+		return err
 	}
 
 	var targets []*storage.Check
@@ -664,9 +692,9 @@ func (h *Handler) blockCheckForFailedRefresh(ctx context.Context, client *ghclie
 			req.Environment, req.ApplyIdentifier, err)
 	}
 	if !flipped {
-		// The head-SHA condition (or the in-flight apply-owned guard) refused
-		// the write: a racing synchronize re-planned a newer head, or an apply
-		// claimed the row. Either way the newer write is authoritative.
+		// The head-SHA condition or the apply-owned guard refused the write: a
+		// racing synchronize re-planned a newer head, or an apply owns the row,
+		// in flight or settled. Either way the newer write is authoritative.
 		h.logger.Info("merge gate fail-closed flip superseded by a racing write; the newer stored check state is authoritative",
 			"apply_id", req.ApplyIdentifier, "repo", check.Repository, "pr", check.PullRequest,
 			"environment", req.Environment, "database_type", req.DatabaseType,
