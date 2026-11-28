@@ -1237,17 +1237,18 @@ func dataFaultIndexWording(invalidErr *executor.InvalidIndexError, cleanup *data
 }
 
 // resourceExhaustedIndexWording words a concurrent build that failed because
-// the server ran out of a resource or hit a configured limit. Every rerun
+// the server ran out of a resource or hit a limit. Every rerun
 // fails the same way until an operator frees the resource or raises the
 // limit, so that is the remedy's lead. The engine does not drop the leftover
 // itself, as it does for a data fault, since a server short of a resource is
 // the wrong one to send more work; the rerun's recovery removes it once it
 // proves no build holds it.
 func resourceExhaustedIndexWording(invalidErr *executor.InvalidIndexError) invalidIndexWording {
+	cause, lead := resourceExhaustedCause(invalidErr.Build)
 	w := invalidIndexWording{
 		causeBefore: "index ",
-		causeAfter:  " was not built: the server ran out of a resource or hit a configured limit" + sqlstateSuffix(invalidErr.Build),
-		lead:        "free the resource or raise the limit",
+		causeAfter:  " was not built: " + cause,
+		lead:        lead,
 		remedyRest:  ", then re-run; the rerun removes the invalid index once it proves no build holds it",
 	}
 	if errors.Is(invalidErr.Cleanup, executor.ErrBuildLeftInvalidIndex) {
@@ -1257,6 +1258,74 @@ func resourceExhaustedIndexWording(invalidErr *executor.InvalidIndexError) inval
 	}
 	return w
 }
+
+// SQLSTATEs of class 53, insufficient resources, that a build can fail
+// with.
+const (
+	sqlstateDiskFull                   = "53100"
+	sqlstateOutOfMemory                = "53200"
+	sqlstateTooManyConnections         = "53300"
+	sqlstateConfigurationLimitExceeded = "53400"
+)
+
+// resourceExhaustedCause names what a build ran out of, by the SQLSTATE the
+// server reported, and the remedy's lead that frees it. No server message
+// is rendered: a function an expression index evaluates can raise any of
+// these codes with row data in its text. Each of the first two codes names
+// two resources, because the server raises it for both: 53100 for a full
+// disk and for a parallel build's shared memory segment that cannot grow,
+// and 53200 for memory and for a full lock table. The one configured limit
+// a build
+// commonly hits, temp_file_limit, is recognized by the server's exact
+// wording and named in SchemaBot's own words. Any other configured-limit
+// code may come from a function the index calls rather than a setting, so
+// its remedy names both.
+func resourceExhaustedCause(build error) (cause, lead string) {
+	var pgErr *pgconn.PgError
+	if !errors.As(build, &pgErr) {
+		return "the server ran out of a resource or hit a limit", "free the resource or raise the limit"
+	}
+	switch pgErr.Code {
+	case sqlstateDiskFull:
+		return "the server ran out of disk or shared memory space (" + pgErr.Code + ")", "free disk space or shared memory on the server"
+	case sqlstateOutOfMemory:
+		return "the server ran out of memory or locks (" + pgErr.Code + ")", "lower maintenance_work_mem or raise max_locks_per_transaction"
+	case sqlstateTooManyConnections:
+		return "the server had no connection slot left (" + pgErr.Code + ")", "free connection slots or raise max_connections"
+	case sqlstateConfigurationLimitExceeded:
+		if limit, ok := tempFileLimit(pgErr.Message); ok {
+			return "the build hit temp_file_limit of " + limit + "kB (" + pgErr.Code + ")", "raise temp_file_limit"
+		}
+		return "a setting or an index function hit a limit (" + pgErr.Code + ")", "raise the setting or fix the function"
+	default:
+		return "the server ran out of a resource or hit a limit" + sqlstateSuffix(build), "free the resource or raise the limit"
+	}
+}
+
+// tempFileLimit returns the kilobyte value from the server's
+// temp_file_limit message, and false for any other text. Only the exact
+// wording the server composes, with a value of at most ten digits, is
+// accepted, so nothing a function raised can pass through.
+func tempFileLimit(message string) (string, bool) {
+	value, ok := strings.CutPrefix(message, "temporary file size exceeds temp_file_limit (")
+	if !ok {
+		return "", false
+	}
+	value, ok = strings.CutSuffix(value, "kB)")
+	if !ok || value == "" || len(value) > maxTempFileLimitDigits {
+		return "", false
+	}
+	for _, r := range value {
+		if r < '0' || r > '9' {
+			return "", false
+		}
+	}
+	return value, true
+}
+
+// maxTempFileLimitDigits is the width of the largest temp_file_limit the
+// server accepts, an int of kilobytes.
+const maxTempFileLimitDigits = 10
 
 // sqlstateSuffix is the " (SQLSTATE)" a cause ends with when the server
 // reported one, which is the handle an operator searches the server log by.
@@ -1966,7 +2035,7 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		// invalid-index path replaces this cause and remedy with the index's
 		// own; this mapping keeps the vocabulary total.
 		return &refusal{reason: "resource-exhausted",
-			cause:  fmt.Sprintf("the server ran out of a resource or hit a configured limit while changing %s", quotedTable(table)),
+			cause:  fmt.Sprintf("the server ran out of a resource or hit a limit while changing %s", quotedTable(table)),
 			remedy: "free the resource or raise the limit, then re-run"}, true
 	case executor.CodeBudgetStatementExceeded:
 		// Normally consumed upstream by the typed BudgetError arm, which
