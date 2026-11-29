@@ -115,6 +115,13 @@ func renderRollbackUnsafeChangesBlocked(data PlanCommentData, budget *ddlBlockBu
 	}
 	writePlanSummary(&sb, data, totalStatements, keyspaceUpdates)
 
+	// The retry below confirms this same plan, so the refusal discloses its
+	// direct execution too: those statements block writes to their tables and
+	// cannot be reverted, whichever comment the operator confirms from.
+	if len(data.DirectChanges) > 0 {
+		writeDirectChanges(&sb, data.DirectChanges, data.DatabaseType, data.IsMySQL, data.directNotesDeferCutover())
+	}
+
 	// The retry keeps every option the rejected command carried, so following
 	// it changes only the consent, never how the rollback runs.
 	retryCommand := TenantCommand("schemabot rollback-confirm", data.Environment, data.Tenant)

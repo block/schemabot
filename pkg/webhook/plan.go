@@ -1411,22 +1411,28 @@ func shardedUnsafeChanges(shards []*apitypes.ShardPlanResponse) []templates.Unsa
 	return out
 }
 
-// namespacesWithUnsafeShardChanges names the namespaces whose unsafe table
-// changes shardedUnsafeChanges already lists from the per-shard view.
-func namespacesWithUnsafeShardChanges(shards []*apitypes.ShardPlanResponse) map[string]bool {
+// namespacesWithShardChanges names the namespaces where a per-shard change
+// matches disclose. A plan comment lists those namespaces' disclosed changes
+// from the per-shard view, and every other namespace from its namespace-level
+// table view, so the unsafe and direct disclosures share one view rule.
+func namespacesWithShardChanges(shards []*apitypes.ShardPlanResponse, disclose func(*apitypes.TableChangeResponse) bool) map[string]bool {
 	namespaces := make(map[string]bool)
 	for _, sp := range shards {
 		if sp == nil {
 			continue
 		}
-		for _, t := range sp.Changes {
-			if _, ok := t.DisclosedUnsafeChange(); ok {
-				namespaces[sp.Namespace] = true
-				break
-			}
+		if slices.ContainsFunc(sp.Changes, disclose) {
+			namespaces[sp.Namespace] = true
 		}
 	}
 	return namespaces
+}
+
+// isDisclosedUnsafeChange reports whether a table change is one the unsafe
+// section of a plan comment discloses.
+func isDisclosedUnsafeChange(t *apitypes.TableChangeResponse) bool {
+	_, ok := t.DisclosedUnsafeChange()
+	return ok
 }
 
 // planUnsafeChanges lists a plan's unsafe changes for a comment, leaving out
@@ -1445,7 +1451,7 @@ func planUnsafeChanges(planResp *apitypes.PlanResponse) []templates.UnsafeChange
 		return nil
 	}
 	unsafe := shardedUnsafeChanges(planResp.Shards)
-	shardViewNamespaces := namespacesWithUnsafeShardChanges(planResp.Shards)
+	shardViewNamespaces := namespacesWithShardChanges(planResp.Shards, isDisclosedUnsafeChange)
 	for _, sc := range planResp.Changes {
 		if sc == nil || shardViewNamespaces[sc.Namespace] {
 			continue
@@ -1577,7 +1583,7 @@ func planDirectChanges(planResp *apitypes.PlanResponse) []templates.DirectChange
 		return nil
 	}
 	direct := shardedDirectChanges(planResp.Shards)
-	shardViewNamespaces := namespacesWithDirectShardChanges(planResp.Shards)
+	shardViewNamespaces := namespacesWithShardChanges(planResp.Shards, (*apitypes.TableChangeResponse).DirectExecution)
 	for _, sc := range planResp.Changes {
 		if sc == nil || shardViewNamespaces[sc.Namespace] {
 			continue
@@ -1593,24 +1599,6 @@ func planDirectChanges(planResp *apitypes.PlanResponse) []templates.DirectChange
 		}
 	}
 	return direct
-}
-
-// namespacesWithDirectShardChanges names the namespaces whose direct table
-// changes shardedDirectChanges already lists from the per-shard view.
-func namespacesWithDirectShardChanges(shards []*apitypes.ShardPlanResponse) map[string]bool {
-	namespaces := make(map[string]bool)
-	for _, sp := range shards {
-		if sp == nil {
-			continue
-		}
-		for _, t := range sp.Changes {
-			if t.DirectExecution() {
-				namespaces[sp.Namespace] = true
-				break
-			}
-		}
-	}
-	return namespaces
 }
 
 // shardedDirectChanges collects direct-execution per-shard changes, grouped by
