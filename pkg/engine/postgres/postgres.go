@@ -1976,7 +1976,7 @@ func droppedConstraintReason(name, table, definition string) string {
 	case strings.HasPrefix(definition, "UNIQUE "):
 		return fmt.Sprintf("statement drops unique constraint %s from table %s: rows written after the drop are not checked against %s, so they can repeat its values, and adding it back fails once any do", findingName(name), findingName(table), def)
 	case strings.HasPrefix(definition, "FOREIGN KEY "):
-		return fmt.Sprintf("statement drops foreign key %s from table %s: rows written after the drop are not checked against %s, so they can point at rows that do not exist", findingName(name), findingName(table), def)
+		return fmt.Sprintf("statement drops foreign key %s from table %s: rows written after the drop are not checked against %s, so they can point at rows that do not exist. To keep the key, declare it in the table's schema file, or run pull to write the file with it", findingName(name), findingName(table), def)
 	case strings.HasPrefix(definition, "CHECK "):
 		return fmt.Sprintf("statement drops check constraint %s from table %s: rows written after the drop are not checked against %s", findingName(name), findingName(table), def)
 	default:

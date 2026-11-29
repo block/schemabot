@@ -90,7 +90,7 @@ func TestEnginePlanForeignKeys(t *testing.T) {
 	require.True(t, ok, "the undeclared live foreign key is planned as a drop")
 	assert.Empty(t, dropFK.ExecutionMode, dropFK.ModeReason)
 	assert.True(t, dropFK.IsUnsafe, "a foreign-key drop needs --allow-unsafe")
-	assert.Equal(t, `statement drops foreign key "payments_order_id_fkey" from table "payments": rows written after the drop are not checked against FOREIGN KEY (order_id) REFERENCES orders(id), so they can point at rows that do not exist`, dropFK.UnsafeReason)
+	assert.Equal(t, `statement drops foreign key "payments_order_id_fkey" from table "payments": rows written after the drop are not checked against FOREIGN KEY (order_id) REFERENCES orders(id), so they can point at rows that do not exist. To keep the key, declare it in the table's schema file, or run pull to write the file with it`, dropFK.UnsafeReason)
 	assert.Contains(t, dropFK.Metadata, reviewedDropMetadataKey, "the plan records the key it reviewed, so the apply can check it")
 
 	assert.Equal(t, []string{

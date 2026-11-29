@@ -27,8 +27,9 @@ const platformAuthSchema = `
 
 // An application table whose foreign key references a table in a schema no
 // schema file manages, such as a hosting platform's users, pulls with the
-// reference schema-qualified. The pulled file plans nothing against the same
-// database, and the plan captures a rollback baseline that carries the key.
+// reference schema-qualified. The pulled files plan nothing against the same
+// database, and a change to one captures a rollback baseline that carries the
+// key.
 func TestPullAndPlanAForeignKeyIntoAnUnmanagedSchema(t *testing.T) {
 	const database = "fk_unmanaged_pull_test"
 	eng, credentials := pullForeignKeyTarget(t, database, platformAuthSchema+`
@@ -43,6 +44,10 @@ func TestPullAndPlanAForeignKeyIntoAnUnmanagedSchema(t *testing.T) {
 	assert.Contains(t, pulled.Tables["profiles"], `REFERENCES auth.users(id) ON DELETE CASCADE`)
 
 	files := pulledSchemaFiles(response)
+	unchanged, err := New().Plan(t.Context(), &engine.PlanRequest{Database: database, SchemaFiles: files, Credentials: credentials})
+	require.NoError(t, err)
+	assert.Empty(t, unchanged.Changes, "the pulled files describe the database, the key included, so they plan nothing")
+
 	files["app"].Files["profiles.sql"] = withColumn(t, pulled.Tables["profiles"], `"user_id" uuid NOT NULL`, `"bio" text`)
 	planned, err := New().Plan(t.Context(), &engine.PlanRequest{Database: database, SchemaFiles: files, Credentials: credentials})
 	require.NoError(t, err)
