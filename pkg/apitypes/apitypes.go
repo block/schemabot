@@ -2258,6 +2258,34 @@ type ProgressResponse struct {
 	// against this apply, so a caller that issued one can tell whether it took
 	// effect. Set only on apply-id lookups.
 	ControlRequests []ControlRequestOutcome `json:"control_requests,omitempty"`
+	// LeftConstraints names the constraints a cancelled schema change added
+	// and could not remove, which still check writes on the target. Empty
+	// when nothing it added is left.
+	LeftConstraints []LeftConstraint `json:"left_constraints,omitempty"`
+}
+
+// LeftConstraint is one constraint a cancelled schema change left on a live
+// table, and what SchemaBot is doing about it.
+type LeftConstraint struct {
+	// Deployment is the deployment whose target holds the constraint.
+	Deployment string `json:"deployment"`
+	// Table is the schema-qualified table the constraint is on.
+	Table string `json:"table"`
+	// Name is the constraint's name.
+	Name string `json:"name"`
+	// Effect is what the constraint does to writes, phrased to follow "it".
+	Effect string `json:"effect"`
+	// Removal is the statement that drops it.
+	Removal string `json:"removal"`
+	// Retrying reports that SchemaBot still retries dropping it. It is false
+	// once SchemaBot stopped retrying, which leaves the drop to the operator.
+	Retrying bool `json:"retrying"`
+	// NextAttemptAt is when the next retry runs (RFC 3339). Set only while
+	// Retrying.
+	NextAttemptAt string `json:"next_attempt_at,omitempty"`
+	// StoppedBecause is why SchemaBot stopped retrying. Set only once it
+	// stopped.
+	StoppedBecause string `json:"stopped_because,omitempty"`
 }
 
 // ControlRequestOutcome is where one control request against an apply stands.

@@ -91,3 +91,20 @@ func renderControlRejections(rejections []templates.ControlRejectionData, logger
 func controlRejectionSection(ctx context.Context, stor storage.Storage, logger controlRejectionLogger, apply *storage.Apply, baseBody string) string {
 	return renderControlRejections(loadControlRejections(ctx, stor, logger, apply), logger, apply, baseBody)
 }
+
+// leftConstraintsSection returns the rendered section naming the constraints
+// a cancelled schema change left, or nothing when the comment has no room for
+// it under the GitHub comment size limit. The apply log names the same
+// constraints and their drops, so a comment posted without the section still
+// leaves the operator a way to find them.
+func leftConstraintsSection(section string, logger controlRejectionLogger, apply *storage.Apply, baseBody string) string {
+	if section == "" {
+		return ""
+	}
+	if len(baseBody)+len(section) > templates.GitHubIssueCommentMaxChars-templates.CommentChromeHeadroom {
+		logger.Error("comment body leaves no room for the constraints a cancelled schema change left under the GitHub comment size limit; posting without them",
+			append(apply.LogAttrs(), "comment_chars", len(baseBody))...)
+		return ""
+	}
+	return section
+}

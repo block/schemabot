@@ -71,6 +71,10 @@ func (s *stubApplyStore) Get(context.Context, int64) (*storage.Apply, error) {
 
 func (s *stubStorage) Tasks() storage.TaskStore { return stubTaskStore{} }
 
+// ArtifactReleases returns no store: the stub records no release, so a
+// summary names no constraint left on the target.
+func (s *stubStorage) ArtifactReleases() storage.ArtifactReleaseStore { return nil }
+
 func (s *stubStorage) ControlRequests() storage.ControlRequestStore {
 	return stubControlRequestStore{settled: s.settled, reads: s.settledReads}
 }

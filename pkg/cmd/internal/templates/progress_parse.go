@@ -46,6 +46,9 @@ type ProgressData struct {
 	// StoppedByFreeze names the freeze that stopped the apply, nil when an
 	// operator stopped it or it is not stopped.
 	StoppedByFreeze *apitypes.FreezeStopRef
+	// LeftConstraints names the constraints a cancelled schema change added
+	// and could not remove, empty when it left none.
+	LeftConstraints []apitypes.LeftConstraint
 }
 
 // RendersOperationSections reports whether progress renders a section per
@@ -207,6 +210,7 @@ func ParseProgressResponse(result *apitypes.ProgressResponse) ProgressData {
 		MaxOperationsAtOnce: result.MaxOperationsAtOnce,
 
 		StoppedByFreeze: result.StoppedByFreeze,
+		LeftConstraints: result.LeftConstraints,
 	}
 	if step, err := apitypes.ParseProgressStep(result.Metadata); err != nil {
 		slog.Warn("progress output omits the statement position because the progress metadata is malformed", "apply_id", result.ApplyID, "error", err)
