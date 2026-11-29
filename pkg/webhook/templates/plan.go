@@ -153,14 +153,16 @@ type AttributedChangeData struct {
 }
 
 // UndoesAttributedWork reports whether a planned change, as ReadPlannedChange
-// read its statement, would undo something the attributed pull request did to its table: drop or
-// change an object the owner added, changed or built an index or constraint
-// on, put back an object the owner dropped, or drop the table itself. A change
-// that touches only objects the owner never did is this pull request's own,
-// so it is not attributed, even on a table the owner created. Anything the match cannot read (an unresolved
-// owner, unknown owner changes, a missing parser, or a statement that does not
-// parse) counts as undoing the owner's work, since over-attributing is the
-// safe direction.
+// read its statement, would undo something the attributed pull request did to
+// its table. That is dropping or changing an object the owner added, changed,
+// or built an index or constraint on; putting back an object the owner
+// dropped; or dropping the table itself.
+//
+// A change that touches only objects the owner never touched belongs to this
+// pull request, so it is not attributed, even when the owner created the
+// table. Anything the match cannot read counts as undoing the owner's work,
+// since over-attributing is the safe direction: an unresolved owner, unknown
+// owner changes, a missing parser, or a statement that does not parse.
 func UndoesAttributedWork(a AttributedChangeData, planned *ddl.ObjectChanges) bool {
 	return undoesOwnerWork(a, planned, "")
 }
