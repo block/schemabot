@@ -39,3 +39,13 @@ func TestDonePageNamesTheAccount(t *testing.T) {
 	assert.Contains(t, org, "<b>schemabot-ada</b> is installed on acme-corp.")
 	assert.Contains(t, org, "Including ones acme-corp creates later.")
 }
+
+// The connected page counts every chosen repository, including those past
+// the page GitHub listed.
+func TestDonePageCountsEveryChosenRepo(t *testing.T) {
+	repos := []string{"a/1", "a/2", "a/3", "a/4", "a/5", "a/6", "a/7"}
+	d := newDoneData("127.0.0.1:4321", "schemabot-ada", Installation{Account: "acme-corp", AccountIsOrg: true, Repos: repos, RepoCount: 150})
+	assert.Equal(t, 150, d.Total)
+	assert.Equal(t, repos[:5], d.Repos)
+	assert.Equal(t, 145, d.More)
+}

@@ -54,11 +54,11 @@ type doneData struct {
 const maxShownRepos = 5
 
 func newDoneData(address, slug string, inst Installation) doneData {
-	d := doneData{pageData: pageData{Step: 3, Address: address}, Slug: slug, Account: inst.Account, AccountIsOrg: inst.AccountIsOrg, AllRepos: inst.AllRepos, Total: len(inst.Repos), Repos: inst.Repos}
+	d := doneData{pageData: pageData{Step: 3, Address: address}, Slug: slug, Account: inst.Account, AccountIsOrg: inst.AccountIsOrg, AllRepos: inst.AllRepos, Total: inst.RepoTotal(), Repos: inst.Repos}
 	if len(d.Repos) > maxShownRepos {
-		d.More = len(d.Repos) - maxShownRepos
 		d.Repos = d.Repos[:maxShownRepos]
 	}
+	d.More = d.Total - len(d.Repos)
 	return d
 }
 

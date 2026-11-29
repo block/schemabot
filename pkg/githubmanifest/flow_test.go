@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -132,7 +133,8 @@ func TestRunCreatesAppAndSavesCredentials(t *testing.T) {
 			assert.Equal(t, "/organizations/acme-corp/settings/apps/new", action.Path)
 			assert.Equal(t, "schemabot-acme", m.Name)
 			assert.Equal(t, origin(t, local)+"/callback", m.RedirectURL)
-			assert.Equal(t, origin(t, local)+"/installed", m.SetupURL)
+			assert.True(t, strings.HasPrefix(m.SetupURL, origin(t, local)+"/installed/"), m.SetupURL)
+			assert.Greater(t, len(m.SetupURL), len(origin(t, local)+"/installed/"), "the setup URL carries this run's token")
 
 			// An install redirect before the App exists is turned away.
 			get(t, m.SetupURL+"?installation_id=42&setup_action=install", http.StatusConflict)
@@ -205,6 +207,9 @@ func TestRunNotesAnInstallRequest(t *testing.T) {
 		Open: func(local string) error {
 			action, m := loadStartPage(t, local)
 			get(t, m.RedirectURL+"?code=one-time-code&state="+action.Query().Get("state"), http.StatusSeeOther)
+			// Without this run's token in the path, the callback is refused.
+			get(t, origin(t, local)+"/installed?setup_action=request", http.StatusNotFound)
+			get(t, origin(t, local)+"/installed/wrong-token?setup_action=request", http.StatusNotFound)
 			go func() {
 				defer close(requestDone)
 				body, _ := getAsync(t, m.SetupURL+"?setup_action=request", http.StatusOK)

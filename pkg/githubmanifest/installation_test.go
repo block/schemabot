@@ -23,18 +23,35 @@ import (
 // repositories that token can see.
 func fakeInstallationAPI(t *testing.T, selection string) *url.URL {
 	t.Helper()
+	return fakeInstallationAPIWith(t, fakeInstall{selection: selection, total: 2})
+}
+
+// fakeInstall shapes the installation fakeInstallationAPIWith answers for.
+type fakeInstall struct {
+	selection string
+	suspended bool
+	// total is the total_count GitHub reports, which can exceed the page.
+	total int
+}
+
+func fakeInstallationAPIWith(t *testing.T, fake fakeInstall) *url.URL {
+	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		auth := r.Header.Get("Authorization")
 		w.Header().Set("Content-Type", "application/json")
 		var body any
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/app/installations/42" && strings.HasPrefix(auth, "Bearer "):
-			body = map[string]any{"id": 42, "account": map[string]any{"login": "acme-corp", "type": "Organization"}, "repository_selection": selection}
+			inst := map[string]any{"id": 42, "account": map[string]any{"login": "acme-corp", "type": "Organization"}, "repository_selection": fake.selection}
+			if fake.suspended {
+				inst["suspended_at"] = "2026-01-01T00:00:00Z"
+			}
+			body = inst
 		case r.Method == http.MethodPost && r.URL.Path == "/app/installations/42/access_tokens" && strings.HasPrefix(auth, "Bearer "):
 			w.WriteHeader(http.StatusCreated)
 			body = map[string]any{"token": "installation-token", "expires_at": "2099-01-01T00:00:00Z"}
 		case r.Method == http.MethodGet && r.URL.Path == "/installation/repositories" && auth == "token installation-token":
-			body = map[string]any{"total_count": 2, "repositories": []map[string]any{
+			body = map[string]any{"total_count": fake.total, "repositories": []map[string]any{
 				{"full_name": "acme-corp/api"}, {"full_name": "acme-corp/web"},
 			}}
 		default:
@@ -67,7 +84,27 @@ func TestVerifyInstallationListsChosenRepos(t *testing.T) {
 	api := fakeInstallationAPI(t, "selected")
 	got, err := VerifyInstallation(t.Context(), api, savedWithRealKey(t), 42)
 	require.NoError(t, err)
-	assert.Equal(t, Installation{ID: 42, Account: "acme-corp", AccountIsOrg: true, Repos: []string{"acme-corp/api", "acme-corp/web"}}, got)
+	assert.Equal(t, Installation{ID: 42, Account: "acme-corp", AccountIsOrg: true, Repos: []string{"acme-corp/api", "acme-corp/web"}, RepoCount: 2}, got)
+}
+
+// More chosen repositories than one page holds are counted from GitHub's
+// total, not from the page.
+func TestVerifyInstallationCountsEveryChosenRepo(t *testing.T) {
+	api := fakeInstallationAPIWith(t, fakeInstall{selection: "selected", total: 150})
+	got, err := VerifyInstallation(t.Context(), api, savedWithRealKey(t), 42)
+	require.NoError(t, err)
+	assert.Equal(t, 150, got.RepoTotal())
+}
+
+// A suspended installation cannot mint tokens, so it is refused whatever
+// repositories it covers.
+func TestVerifyInstallationRefusesASuspendedInstallation(t *testing.T) {
+	for _, selection := range []string{"all", "selected"} {
+		api := fakeInstallationAPIWith(t, fakeInstall{selection: selection, suspended: true, total: 2})
+		_, err := VerifyInstallation(t.Context(), api, savedWithRealKey(t), 42)
+		require.ErrorIs(t, err, errInstallationSuspended, selection)
+		assert.ErrorContains(t, err, "installation 42 of app schemabot-acme on acme-corp", selection)
+	}
 }
 
 // An installation on every repository needs no list.

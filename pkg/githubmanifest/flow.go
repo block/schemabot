@@ -103,6 +103,13 @@ func Run(ctx context.Context, cfg Config) (Saved, error) {
 	if err != nil {
 		return Saved{}, err
 	}
+	// GitHub's redirect after the install carries no state, so the setup
+	// URL carries a third secret: without it, another local process could
+	// end the run by claiming the install was only requested.
+	installToken, err := randomToken()
+	if err != nil {
+		return Saved{}, err
+	}
 	action, err := newAppURL(cfg.GitHubURL, cfg.Options.Org, state)
 	if err != nil {
 		return Saved{}, err
@@ -112,7 +119,7 @@ func Run(ctx context.Context, cfg Config) (Saved, error) {
 		return Saved{}, fmt.Errorf("listen on a loopback port: %w", err)
 	}
 	local := "http://" + listener.Addr().String()
-	manifestJSON, err := Build(cfg.Options, local+"/callback", local+"/installed")
+	manifestJSON, err := Build(cfg.Options, local+"/callback", local+"/installed/"+installToken)
 	if err != nil {
 		if closeErr := listener.Close(); closeErr != nil {
 			slog.Warn("close the GitHub App setup listener", "address", local, "error", closeErr)
@@ -121,20 +128,21 @@ func Run(ctx context.Context, cfg Config) (Saved, error) {
 	}
 
 	f := &flow{
-		cfg:        cfg,
-		ctx:        ctx,
-		host:       listener.Addr().String(),
-		state:      state,
-		startToken: startToken,
-		action:     action,
-		manifest:   string(manifestJSON),
-		done:       make(chan outcome, 1),
-		installed:  make(chan Installation, 1),
+		cfg:          cfg,
+		ctx:          ctx,
+		host:         listener.Addr().String(),
+		state:        state,
+		startToken:   startToken,
+		installToken: installToken,
+		action:       action,
+		manifest:     string(manifestJSON),
+		done:         make(chan outcome, 1),
+		installed:    make(chan Installation, 1),
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /start/{token}", f.start)
 	mux.HandleFunc("GET /callback", f.callback)
-	mux.HandleFunc("GET /installed", f.installedCallback)
+	mux.HandleFunc("GET /installed/{token}", f.installedCallback)
 	srv := &http.Server{Handler: f.requireLoopbackHost(mux), ReadHeaderTimeout: 10 * time.Second}
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve(listener) }()
@@ -212,14 +220,15 @@ func randomToken() (string, error) {
 
 // flow serves one run's pages.
 type flow struct {
-	cfg        Config
-	ctx        context.Context
-	host       string
-	state      string
-	startToken string
-	action     string
-	manifest   string
-	done       chan outcome
+	cfg          Config
+	ctx          context.Context
+	host         string
+	state        string
+	startToken   string
+	installToken string
+	action       string
+	manifest     string
+	done         chan outcome
 
 	installed chan Installation
 
@@ -321,6 +330,11 @@ func (f *flow) callback(w http.ResponseWriter, r *http.Request) {
 // App. The redirect carries no state, so the installation it names is
 // confirmed with GitHub, as the App, before the run accepts it.
 func (f *flow) installedCallback(w http.ResponseWriter, r *http.Request) {
+	if subtle.ConstantTimeCompare([]byte(r.PathValue("token")), []byte(f.installToken)) != 1 {
+		slog.Warn("refused a GitHub App install callback without this run's token", "address", f.host)
+		http.NotFound(w, r)
+		return
+	}
 	saved, ok := f.createdApp()
 	if !ok {
 		slog.Warn("GitHub App install callback arrived before the App was created", "address", r.Host)
@@ -353,6 +367,12 @@ func (f *flow) installedCallback(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), exchangeTimeout)
 	defer cancel()
 	inst, err := f.cfg.VerifyInstallation(ctx, saved, id)
+	if errors.Is(err, errInstallationSuspended) {
+		slog.Warn("the GitHub App installation is suspended", "app", saved.App.Slug, "installation_id", id, "error", err)
+		f.renderMessage(w, http.StatusConflict, 2, "SchemaBot is installed but suspended",
+			"Unsuspend it in the account's GitHub App settings, then reload this page.")
+		return
+	}
 	if err != nil {
 		slog.Warn("could not confirm the GitHub App installation", "app", saved.App.Slug, "installation_id", id, "error", err)
 		f.renderMessage(w, http.StatusBadGateway, 2, "SchemaBot could not confirm the install",

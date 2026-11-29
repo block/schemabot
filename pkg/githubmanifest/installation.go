@@ -2,6 +2,7 @@ package githubmanifest
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -23,12 +24,25 @@ type Installation struct {
 	// AllRepos is true when the App can see every repository of Account.
 	AllRepos bool
 	// Repos are the full names of the repositories the App can see, when
-	// the user chose them one by one.
+	// the user chose them one by one. It holds at most one page of them.
 	Repos []string
+	// RepoCount is how many repositories the user chose, which can be more
+	// than Repos names.
+	RepoCount int
 	// Requested is true when the user could not install the App and asked
 	// an organization owner to approve the install instead.
 	Requested bool
 }
+
+// RepoTotal is how many repositories the App can see when the user chose
+// them one by one.
+func (i Installation) RepoTotal() int {
+	return max(i.RepoCount, len(i.Repos))
+}
+
+// errInstallationSuspended is returned for an installation its account has
+// suspended: it cannot mint tokens, so SchemaBot cannot use it.
+var errInstallationSuspended = errors.New("the installation is suspended")
 
 // maxListedRepos bounds how many repositories VerifyInstallation lists.
 const maxListedRepos = 100
@@ -53,6 +67,9 @@ func VerifyInstallation(ctx context.Context, apiURL *url.URL, saved Saved, id in
 	if err != nil {
 		return Installation{}, fmt.Errorf("look up installation %d of app %s: %w", id, saved.App.Slug, err)
 	}
+	if inst.SuspendedAt != nil {
+		return Installation{}, fmt.Errorf("installation %d of app %s on %s: %w", id, saved.App.Slug, inst.GetAccount().GetLogin(), errInstallationSuspended)
+	}
 	out := Installation{
 		ID:           id,
 		Account:      inst.GetAccount().GetLogin(),
@@ -74,5 +91,6 @@ func VerifyInstallation(ctx context.Context, apiURL *url.URL, saved Saved, id in
 	for _, repo := range repos.Repositories {
 		out.Repos = append(out.Repos, repo.GetFullName())
 	}
+	out.RepoCount = repos.GetTotalCount()
 	return out, nil
 }

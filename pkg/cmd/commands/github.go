@@ -185,10 +185,12 @@ func installSummary(saved githubmanifest.Saved) string {
 		return "Installed on " + installedOn(*inst) + ", on every repository.\n"
 	}
 	repos := inst.Repos
-	more := ""
 	if len(repos) > maxPrintedRepos {
-		more = fmt.Sprintf(" and %d more", len(repos)-maxPrintedRepos)
 		repos = repos[:maxPrintedRepos]
+	}
+	more := ""
+	if rest := inst.RepoTotal() - len(repos); rest > 0 {
+		more = fmt.Sprintf(" and %d more", rest)
 	}
 	return "Installed on " + installedOn(*inst) + ": " + strings.Join(repos, ", ") + more + ".\n"
 }

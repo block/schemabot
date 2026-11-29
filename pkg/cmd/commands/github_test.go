@@ -136,6 +136,9 @@ func TestInstallSummary(t *testing.T) {
 	saved.Installation = &githubmanifest.Installation{Account: "acme-corp", AccountIsOrg: true, Repos: []string{"a/1", "a/2", "a/3", "a/4", "a/5", "a/6", "a/7"}}
 	assert.Equal(t, "Installed on acme-corp: a/1, a/2, a/3, a/4, a/5 and 2 more.\n", installSummary(saved))
 
+	saved.Installation = &githubmanifest.Installation{Account: "acme-corp", AccountIsOrg: true, Repos: []string{"a/1", "a/2", "a/3", "a/4", "a/5", "a/6", "a/7"}, RepoCount: 150}
+	assert.Equal(t, "Installed on acme-corp: a/1, a/2, a/3, a/4, a/5 and 145 more.\n", installSummary(saved))
+
 	saved.Installation = &githubmanifest.Installation{Account: "ada", Repos: []string{"ada/schemabot-test"}}
 	assert.Equal(t, "Installed on your account ada: ada/schemabot-test.\n", installSummary(saved))
 
