@@ -235,6 +235,9 @@ type Handler struct {
 	// for the next poll tick; buffered so one pending kick coalesces any
 	// number of concurrent recordings.
 	mergeGateKick chan struct{}
+	// mergeGatePRChanges remembers which databases each PR head changes, so
+	// merge gate fan-outs discover a sibling's files once per head.
+	mergeGatePRChanges *prChangesCache
 
 	logger                     *slog.Logger
 	priorEnvCheckMaxAttempts   int
@@ -438,6 +441,7 @@ func NewHandlerWithDispatch(service *api.Service, ghClients github.ClientSet, we
 		mergeGateLeaseDuration:      defaultMergeGateLeaseDuration,
 		mergeGateSweepLookback:      defaultMergeGateSweepLookback,
 		mergeGateKick:               make(chan struct{}, 1),
+		mergeGatePRChanges:          newPRChangesCache(),
 		webhookReconcileScanClaim:   defaultWebhookReconcileScanClaim,
 		checkSuiteRecoveryGrace:     defaultCheckSuiteRecoveryGrace,
 		priorEnvCheckMaxAttempts:    defaultPriorEnvCheckMaxAttempts,

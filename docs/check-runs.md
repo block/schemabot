@@ -696,6 +696,7 @@ Run output remains human-readable and may change.
 | `managed_dir_missing_config` | Aggregate row | The PR changes schema files under a directory SchemaBot manages, but no `schemabot.yaml` resolves for them, for example because the PR removed the config and kept the schema changes. Restore the config, or remove the schema changes. |
 | `review_time_deployment_drift` | Per-database row | A deployment's live schema differs from the reviewed plan, or could not be confirmed to match it. Reconcile the deployment, then plan again once the deployments match. |
 | `schema_changed_replan_failed` | Per-database row | Another apply changed this database's live schema after the PR's plan, and the merge gate could not re-plan the PR against the new schema. Re-run the check or push a commit to re-plan. The re-plan error is in the server logs. |
+| `schema_changed_replan_deferred` | Per-database row | Another apply changed this database's live schema after the PR's plan, and the merge gate blocked the check instead of re-planning it. One apply re-plans at most 10 sibling PRs: those that could still merge first, most recently updated first. Re-run the check or push a commit to re-plan. |
 
 Generic plan and apply errors can still publish `completed` / `failure` without
 a stable `blocking_reason` when the error is not one of the explicit classes

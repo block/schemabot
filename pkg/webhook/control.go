@@ -211,10 +211,11 @@ func runControlCommand[R any](
 	if err != nil {
 		// The gate has already logged the client-creation failure and, unless
 		// a durable driver will retry it, posted its authorization-unavailable
-		// comment; it fails closed for this delivery. A GitHub App resolution failure is deterministic per
-		// deployment config, so a re-drive reproduces it and the error is
-		// recorded on the delivery instead; any other cause (an installation
-		// token fetch, for example) may clear on a later attempt.
+		// comment; it fails closed for this delivery. A GitHub App resolution
+		// failure is deterministic per deployment config, so a re-drive
+		// reproduces it and the error is recorded on the delivery instead; any
+		// other cause (an installation token fetch, for example) may clear on
+		// a later attempt.
 		wrapped := fmt.Errorf("%s command actor authorization client %s#%d: %w", actionName, repo, pr, err)
 		return controlOutcome[R]{retry: !errors.Is(err, errGitHubAppResolution), err: wrapped}
 	}

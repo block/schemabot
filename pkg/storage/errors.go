@@ -48,6 +48,13 @@ var (
 	// schema, so the refusal is a correct outcome, not a failure.
 	ErrCheckPlannedThroughNewerRequest = errors.New("check already planned through a newer merge gate request")
 
+	// ErrCheckHeadMovedPastBlock is returned when a merge gate block is
+	// refused because the row moved to a newer head whose stored plan read the
+	// live schema before the block's position. That plan predates the schema
+	// change the block stands for, so the newer head must be evaluated again
+	// before the merge gate request can complete.
+	ErrCheckHeadMovedPastBlock = errors.New("check moved to a newer head whose plan predates the merge gate block")
+
 	// ErrSettingNotFound is returned when a setting does not exist.
 	ErrSettingNotFound = errors.New("setting not found")
 
@@ -109,6 +116,11 @@ var (
 	// ErrActiveApplyExists is returned when another active apply already exists
 	// for the same database, type, and environment.
 	ErrActiveApplyExists = errors.New("active apply already exists")
+
+	// ErrRollbackPlanAlreadyApplied is returned when a pinned rollback plan
+	// already produced an apply. A rollback plan runs once (ST-2), so storage
+	// refuses a second apply from it in the transaction that would create it.
+	ErrRollbackPlanAlreadyApplied = errors.New("rollback plan already produced an apply")
 
 	// ErrApplyTakenOver is returned when an operation would attach to an
 	// apply whose work a newer apply took over (Apply.SupersededBy). The older

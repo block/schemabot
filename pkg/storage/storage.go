@@ -143,6 +143,10 @@ type Storage interface {
 	// DriverPools returns the driver pool of each server running an operator.
 	DriverPools() DriverPoolStore
 
+	// ArtifactReleases returns the artifact releases that left a constraint
+	// on a live table, which a later pass retries.
+	ArtifactReleases() ArtifactReleaseStore
+
 	// Ping verifies the database connection is alive.
 	Ping(ctx context.Context) error
 
@@ -396,20 +400,38 @@ type CheckStore interface {
 	GetByTarget(ctx context.Context, environment, dbType, database string, afterID int64, limit int) ([]*Check, error)
 
 	// MarkBlockedForFailedRefresh flips stored check state to a blocking
-	// conclusion after a merge gate re-plan failed, so a plan computed
-	// against a schema that has since changed cannot keep passing. The update
+	// conclusion after a merge gate re-plan failed or was deferred, so a plan
+	// computed against a schema that has since changed cannot keep passing. The update
 	// is conditional on the head SHA the refresher read: a racing synchronize
 	// that already re-planned a newer commit wins and is preserved. It never
-	// touches an apply-owned row, in flight or settled, because the apply's
-	// lifecycle stays authoritative, and it leaves a row blocked for a
-	// review-time reason (ReviewTimeBlockingReasons) blocked by that reason.
+	// touches a row an apply in flight owns, or a settled apply's row that
+	// already blocks, because the apply's lifecycle stays authoritative; a
+	// settled apply's row that still passes is blocked and keeps its apply ID.
+	// It leaves a row alone when its stored plan already read the live schema
+	// through check.PlannedThroughRequestID, since that plan is newer than the
+	// block, and it leaves a row blocked for a review-time reason
+	// (ReviewTimeBlockingReasons) blocked by that reason.
 	// Returns true when the row carries a completed blocking conclusion at
-	// this head and no apply owns it, whether this call wrote the block or one
-	// was already stored; false when a newer head or an apply owns the row.
+	// this head and no apply in flight owns it, whether this call wrote the
+	// block or one was already stored; false when an apply, or a plan that
+	// covers the block, owns the row. A row that moved to a newer head is left
+	// alone, and returns false when the newer head's stored plan covers the
+	// block and ErrCheckHeadMovedPastBlock when it does not, because that plan
+	// predates the schema change and the newer head must be evaluated again.
 	// The row's PlannedThroughRequestID rises to check.PlannedThroughRequestID
 	// when that is higher, so a plan that started before the failed refresh
 	// cannot replace the block.
 	MarkBlockedForFailedRefresh(ctx context.Context, check *Check) (bool, error)
+
+	// RaiseMergeGateBlockPosition raises the plan position of a row that
+	// still holds the merge gate block check.BlockingReason at check.HeadSHA,
+	// with no apply owning it, to check.PlannedThroughRequestID when that is
+	// higher. It writes nothing else, so the block's message and summary stay
+	// as the request that wrote it published them. The raise is what keeps a
+	// plan that read the live schema before a later apply from replacing the
+	// block. Returns false, writing nothing, when the row no longer holds that
+	// block at that head; the caller then blocks the row again in full.
+	RaiseMergeGateBlockPosition(ctx context.Context, check *Check) (bool, error)
 
 	// Delete removes stored check state by ID.
 	Delete(ctx context.Context, id int64) error
@@ -615,6 +637,53 @@ type DriverPoolStore interface {
 	// ListLive returns the servers that heartbeated within
 	// DriverPoolLiveWindow, ordered by server ID.
 	ListLive(ctx context.Context) ([]*DriverPool, error)
+}
+
+// ArtifactReleaseStore records each artifact release that left a constraint
+// it added on a live table, such as a helper that rejects writes, because
+// something held the table when the release tried to drop it. The record is
+// what lets a later pass retry the release once the table is free, and what
+// tells an operator the constraint is still there until then. Each apply
+// operation has at most one row, and so does an apply without operations.
+//
+// A retry owns a release only through the claim ClaimNext hands it: every
+// write of a retry's outcome carries the claim's token and changes nothing
+// once another claim has replaced it, so a retry that outlived its claim
+// cannot reopen or settle a release another retry now owns.
+type ArtifactReleaseStore interface {
+	// RecordPending records the first release of an apply operation that
+	// left release.Remaining on its target, as a pending release whose next
+	// attempt is retryAfter from now at the database's clock. It reports
+	// false, and changes nothing, when the operation already has a release:
+	// that one's retries cover the same constraints.
+	RecordPending(ctx context.Context, release *ArtifactRelease, retryAfter time.Duration) (bool, error)
+
+	// ClaimNext claims the pending release whose next attempt has been due
+	// the longest at the database's clock, moving its next attempt hold from
+	// now and giving it a new claim token, or returns nil when none is due.
+	// A retry records its outcome before hold passes; one whose instance
+	// died is claimed again once it has.
+	//
+	// One instance claims at a time, guarded by an advisory lock;
+	// ErrArtifactReleaseRetryBusy reports that another instance holds it.
+	ClaimNext(ctx context.Context, hold time.Duration) (*ArtifactRelease, error)
+
+	// RecordRetry records that the claimed release's retry left remaining on
+	// the target, counting the attempt, storing lastError, ending the claim
+	// and setting the next attempt retryAfter from now. It reports whether
+	// the claim was still the release's, and changes nothing when it was
+	// not.
+	RecordRetry(ctx context.Context, claimed *ArtifactRelease, remaining []ReleaseConstraint, lastError string, retryAfter time.Duration) (bool, error)
+
+	// Settle ends the claimed release with status, which is
+	// ArtifactReleaseCompleted or ArtifactReleaseAbandoned, recording reason
+	// as its last error and clearing the remaining constraints only when the
+	// release completed. It reports whether the claim was still the
+	// release's, and changes nothing when it was not.
+	Settle(ctx context.Context, claimed *ArtifactRelease, status ArtifactReleaseStatus, reason string) (bool, error)
+
+	// ListByApply returns the apply's releases, by operation.
+	ListByApply(ctx context.Context, applyID int64) ([]*ArtifactRelease, error)
 }
 
 // WebhookEventStore manages durable webhook inbox rows. It is the storage
@@ -1161,6 +1230,11 @@ type ApplyStore interface {
 	// used as a filter, as for GetByDatabase.
 	GetLatestByDatabase(ctx context.Context, database, dbType, environment string) (*Apply, error)
 
+	// GetNextOnDeployment returns the first apply created after apply on its
+	// database, type and environment that targets deployment, as its own
+	// deployment or as one of its operations', or nil when there is none.
+	GetNextOnDeployment(ctx context.Context, apply *Apply, deployment string) (*Apply, error)
+
 	// Update updates apply state and fields.
 	// Returns ErrActiveApplyExists when moving an apply into an active state
 	// would overlap another active apply for the same database, database type,
@@ -1646,6 +1720,11 @@ var ErrBranchReconcileBusy = errors.New("another instance is reconciling engine 
 // retention lock, so this pass did no work. It is an expected outcome on every
 // instance but one, not a failure.
 var ErrStorageRetentionBusy = errors.New("another instance is purging old storage rows")
+
+// ErrArtifactReleaseRetryBusy reports that another instance holds the lock
+// for claiming artifact releases due a retry this pass. It is an expected
+// outcome on every instance but one, not a failure.
+var ErrArtifactReleaseRetryBusy = errors.New("another instance is claiming artifact releases due a retry")
 
 // ErrEndedOperationStopBusy reports that another instance holds the lock for
 // listing applies held by an ended operation this pass.

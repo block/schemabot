@@ -34,6 +34,7 @@ type Storage struct {
 	mergeGateRequests *mergeGateRequestStore
 	webhookEvents     *webhookEventStore
 	driverPools       *driverPoolStore
+	artifactReleases  *artifactReleaseStore
 }
 
 var _ storage.Storage = (*Storage)(nil)
@@ -107,6 +108,7 @@ func NewWithDependencies(deps Dependencies) *Storage {
 		mergeGateRequests: &mergeGateRequestStore{db: rdb, dialect: deps.Dialect, identity: deps.Identity, classifier: deps.Classifier},
 		webhookEvents:     &webhookEventStore{db: rdb, dialect: deps.Dialect, identity: deps.Identity, classifier: deps.Classifier},
 		driverPools:       &driverPoolStore{db: rdb, dialect: deps.Dialect},
+		artifactReleases:  &artifactReleaseStore{db: rdb, dialect: deps.Dialect, locker: deps.Locker, classifier: deps.Classifier},
 	}
 	if deps.Options.ChangeEvents != nil {
 		logger := deps.Options.ChangeEventLog
@@ -199,6 +201,12 @@ func (s *Storage) MergeGateRequests() storage.MergeGateRequestStore {
 // DriverPools returns the store of each server's driver pool.
 func (s *Storage) DriverPools() storage.DriverPoolStore {
 	return s.driverPools
+}
+
+// ArtifactReleases returns the store of artifact releases that left a
+// constraint on a live table.
+func (s *Storage) ArtifactReleases() storage.ArtifactReleaseStore {
+	return s.artifactReleases
 }
 
 // Ping verifies the database connection is alive.

@@ -725,6 +725,33 @@ func (r *TargetRouter) ResumeApplyOperationCutover(ctx context.Context, apply *s
 	})
 }
 
+// RetryArtifactRelease retries a claimed artifact release on the client that
+// executes against its apply's stored target. The route is acquired for the
+// retry and released when it returns, as for any other request, so a
+// rotation cannot close the client under it.
+func (r *TargetRouter) RetryArtifactRelease(ctx context.Context, release *storage.ArtifactRelease) error {
+	if release == nil {
+		return fmt.Errorf("retry artifact release: release is required")
+	}
+	apply, err := r.storage.Applies().Get(ctx, release.ApplyID)
+	if err != nil {
+		return fmt.Errorf("load apply %d to route its artifact release retry: %w", release.ApplyID, err)
+	}
+	if apply == nil {
+		return fmt.Errorf("route artifact release retry for apply %d: %w", release.ApplyID, storage.ErrApplyNotFound)
+	}
+	gen, err := r.clientForStoredApply(ctx, apply)
+	if err != nil {
+		return fmt.Errorf("route %s's artifact release retry: %w", apply.ApplyIdentifier, err)
+	}
+	defer r.release(gen)
+	retrier, ok := gen.client.(ArtifactReleaseRetrier)
+	if !ok {
+		return fmt.Errorf("route %s's artifact release retry: the target's client cannot retry artifact releases", apply.ApplyIdentifier)
+	}
+	return retrier.RetryArtifactRelease(ctx, release)
+}
+
 // resumeOnOwner routes a resume to the generation that already drives the
 // apply, or to the current generation when none does, and records that
 // generation as the apply's driving owner before handing it the drive. A

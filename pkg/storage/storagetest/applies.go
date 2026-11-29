@@ -22,6 +22,74 @@ import (
 func TestApplies(t *testing.T, h Harness) {
 	t.Run("EndedOperation", func(t *testing.T) { testEndedOperationApplies(t, h) })
 
+	// A rollback plan runs once. Rollback `rbplan-1` is pinned on the lock and
+	// its first confirm stored apply_rb1, which has since completed, so the
+	// active-apply gate no longer holds the database. A second confirm with
+	// the same pin is still refused, by the plan already having an apply, on
+	// both create paths. A forward apply from the same plan, which carries no
+	// rollback pin, is not affected.
+	t.Run("PinnedRollbackPlanStoresOneApply", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		const owner = "org/repo#123"
+		const pin = storage.RollbackPendingPlanPrefix + "rbplan-1"
+		require.NoError(t, store.Locks().Acquire(ctx, &storage.Lock{
+			DatabaseName:  "rollback_once_db",
+			DatabaseType:  storage.DatabaseTypeMySQL,
+			Repository:    "org/repo",
+			PullRequest:   123,
+			Owner:         owner,
+			PendingPlanID: pin,
+		}))
+		rollbackApply := func(id, pending string) *storage.Apply {
+			return &storage.Apply{
+				ApplyIdentifier:       id,
+				ExpectedLockOwner:     owner,
+				ExpectedPendingPlanID: pending,
+				PlanID:                20,
+				Database:              "rollback_once_db",
+				DatabaseType:          storage.DatabaseTypeMySQL,
+				Repository:            "org/repo",
+				PullRequest:           123,
+				Environment:           "staging",
+				Deployment:            "default",
+				Engine:                storage.EngineSpirit,
+				State:                 state.Apply.Pending,
+			}
+		}
+
+		firstID, err := store.Applies().Create(ctx, rollbackApply("apply_rb1", pin))
+		require.NoError(t, err)
+		first, err := store.Applies().Get(ctx, firstID)
+		require.NoError(t, err)
+		require.NotNil(t, first)
+		first.State = state.Apply.Completed
+		require.NoError(t, store.Applies().Update(ctx, first))
+
+		_, err = store.Applies().Create(ctx, rollbackApply("apply_rb2", pin))
+		require.ErrorIs(t, err, storage.ErrRollbackPlanAlreadyApplied)
+		assert.Contains(t, err.Error(), "apply_rb1")
+
+		_, err = store.Applies().CreateWithTasks(ctx, rollbackApply("apply_rb3", pin), nil)
+		require.ErrorIs(t, err, storage.ErrRollbackPlanAlreadyApplied)
+
+		byPlan, err := store.Applies().GetByPlan(ctx, 20)
+		require.NoError(t, err)
+		require.NotNil(t, byPlan)
+		assert.Equal(t, "apply_rb1", byPlan.ApplyIdentifier)
+
+		require.NoError(t, store.Locks().AcquireIfPendingPlanID(ctx, &storage.Lock{
+			DatabaseName:  "rollback_once_db",
+			DatabaseType:  storage.DatabaseTypeMySQL,
+			Repository:    "org/repo",
+			PullRequest:   123,
+			Owner:         owner,
+			PendingPlanID: "forward-plan",
+		}, pin))
+		_, err = store.Applies().Create(ctx, rollbackApply("apply_forward", "forward-plan"))
+		require.NoError(t, err)
+	})
+
 	t.Run("IdentityKeys_AreCaseInsensitive", func(t *testing.T) {
 		ctx := t.Context()
 		store := h.NewStorage(t)
@@ -130,6 +198,66 @@ func TestApplies(t *testing.T, h Harness) {
 		require.NotNil(t, latestOfAnyType)
 		assert.Equal(t, otherTypeID, latestOfAnyType.ID)
 		assert.Equal(t, storage.DatabaseTypeVitess, latestOfAnyType.DatabaseType)
+	})
+
+	// A cancelled apply's artifact release is retried only while no later apply
+	// exists on the deployment it released. The lookup finds the first apply
+	// created after it on that deployment, whether the later apply names the
+	// deployment itself or runs an operation there, and ignores earlier applies,
+	// other deployments, and other environments.
+	t.Run("GetNextOnDeployment_MatchesTheApplyOrAnOperation", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "next_db", storage.DatabaseTypePostgres)
+		create := func(identifier, environment, deployment string) *storage.Apply {
+			apply := &storage.Apply{
+				ApplyIdentifier: identifier,
+				LockID:          lock.ID,
+				Database:        "next_db",
+				DatabaseType:    storage.DatabaseTypePostgres,
+				Environment:     environment,
+				Deployment:      deployment,
+				State:           state.Apply.Completed,
+			}
+			id, err := store.Applies().Create(ctx, apply)
+			require.NoError(t, err)
+			apply.ID = id
+			return apply
+		}
+		create("apply_next_earlier", "staging", "primary")
+		cancelled := create("apply_next_cancelled", "staging", "primary")
+		create("apply_next_other_deployment", "staging", "replica")
+		create("apply_next_other_environment", "production", "primary")
+
+		none, err := store.Applies().GetNextOnDeployment(ctx, cancelled, "primary")
+		require.NoError(t, err)
+		assert.Nil(t, none, "only earlier applies and other targets exist")
+
+		later := &storage.Apply{
+			ApplyIdentifier: "apply_next_operation",
+			LockID:          lock.ID,
+			Database:        "next_db",
+			DatabaseType:    storage.DatabaseTypePostgres,
+			Environment:     "staging",
+			Deployment:      "default",
+			State:           state.Apply.Completed,
+		}
+		task := newTask(later, "task_apply_next_operation", "users", time.Now())
+		op := &storage.ApplyOperation{Deployment: "primary", OperationKey: "primary", State: state.ApplyOperation.Completed}
+		laterID, err := store.Applies().CreateWithTasksAndOperations(ctx, later, []*storage.Task{task}, []*storage.ApplyOperation{op})
+		require.NoError(t, err)
+		create("apply_next_after", "staging", "primary")
+
+		next, err := store.Applies().GetNextOnDeployment(ctx, cancelled, "primary")
+		require.NoError(t, err)
+		require.NotNil(t, next)
+		assert.Equal(t, laterID, next.ID, "an operation on the deployment counts, and the first later apply wins")
+		assert.Equal(t, "apply_next_operation", next.ApplyIdentifier)
+
+		onReplica, err := store.Applies().GetNextOnDeployment(ctx, cancelled, "replica")
+		require.NoError(t, err)
+		require.NotNil(t, onReplica)
+		assert.Equal(t, "apply_next_other_deployment", onReplica.ApplyIdentifier)
 	})
 
 	// An operator walks the recent-applies list page by page, each page starting
@@ -2329,6 +2457,10 @@ func TestApplies(t *testing.T, h Harness) {
 		},
 		"GetLatestByDatabase_DBError": func(t *testing.T, store storage.ApplyStore) error {
 			_, err := store.GetLatestByDatabase(t.Context(), "db", storage.DatabaseTypeMySQL, "staging")
+			return err
+		},
+		"GetNextOnDeployment_DBError": func(t *testing.T, store storage.ApplyStore) error {
+			_, err := store.GetNextOnDeployment(t.Context(), &storage.Apply{ID: 1, Database: "db", DatabaseType: storage.DatabaseTypePostgres, Environment: "staging"}, "primary")
 			return err
 		},
 		"Update_DBError": func(t *testing.T, store storage.ApplyStore) error {
