@@ -1,4 +1,4 @@
-{{/* The setup pages: "start" sends the manifest to GitHub, "install" shows the saved credentials and links to the installation page, and "message" explains why the setup stopped. */}}
+{{/* The setup pages: "start" sends the manifest to GitHub, "done" confirms where the App was installed, and "message" explains why the setup stopped. */}}
 {{define "top"}}<!doctype html>
 <html lang="en">
 <head>
@@ -89,7 +89,7 @@ footer code { background: transparent; padding: 0; }
 </style>
 </head>
 <body>
-<main class="{{if eq .Step 2}}done{{end}}">
+<main class="{{if eq .Step 3}}done{{end}}">
   <div class="pair" aria-hidden="true">
     <div class="tile">{{logo}}</div>
     <div class="link"><i></i><i></i><i></i></div>
@@ -98,8 +98,8 @@ footer code { background: transparent; padding: 0; }
 {{end}}
 
 {{define "bottom"}}
-  <div class="progress" aria-label="Step {{.Step}} of 2">
-    <span class="on"></span><span class="{{if ge .Step 2}}on{{end}}"></span>
+  <div class="progress" aria-label="Step {{.Step}} of 3">
+    <span class="on"></span><span class="{{if ge .Step 2}}on{{end}}"></span><span class="{{if ge .Step 3}}on{{end}}"></span>
   </div>
 </main>
 <footer>Running on this machine · <code>{{.Address}}</code></footer>
@@ -164,21 +164,20 @@ footer code { background: transparent; padding: 0; }
 </html>
 {{end}}
 
-{{define "install"}}{{template "top" .}}
-  <h1>Install SchemaBot</h1>
-  <p class="sub">Choose the repositories it should watch. One is enough to start.</p>
+{{define "done"}}{{template "top" .}}
+  <h1>SchemaBot is connected</h1>
+  <p class="sub"><b>{{.Slug}}</b> is installed on {{if not .AccountIsOrg}}your account {{end}}{{.Account}}.</p>
   <div class="card">
     <div class="section">
       <div class="status">
         <div class="check">{{check}}</div>
-        <div><b>{{.Slug}}</b> created<span>Its keys are saved on this machine, readable only by you.</span></div>
+        {{if .AllRepos}}<div><b>Watching every repository</b><span>Including ones {{if .AccountIsOrg}}{{.Account}} creates{{else}}you create{{end}} later.</span></div>
+        {{else}}<div><b>Watching {{.Total}} {{if eq .Total 1}}repository{{else}}repositories{{end}}</b><span>{{range $i, $r := .Repos}}{{if $i}}, {{end}}{{$r}}{{end}}{{if .More}} and {{.More}} more{{end}}</span></div>
+        {{end}}
       </div>
     </div>
-    <div class="actions">
-      <a class="btn" href="{{.InstallURL}}">{{ghmark}}<span>Install on GitHub</span></a>
-      <p class="fine">Then add the config from your terminal to your SchemaBot server.</p>
-    </div>
   </div>
+  <p class="fine">You can close this tab. Next, follow the steps in your terminal.</p>
 {{template "bottom" .}}
 </body>
 </html>

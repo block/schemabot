@@ -336,6 +336,9 @@ func openTargetPool(ctx context.Context, creds *engine.Credentials) (*pgxpool.Po
 	pool, err := dbconn.NewPool(ctx, poolCfg)
 	if err != nil {
 		utils.CloseAndLog(db)
+		if refusal := sessionEndpointRefusal(err); refusal != nil {
+			return nil, nil, refusal
+		}
 		return nil, nil, fmt.Errorf("open pg-sprite pool: %w", err)
 	}
 	return pool, func() {

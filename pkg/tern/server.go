@@ -221,6 +221,16 @@ func callerAbandonedHealthCheck(ctx context.Context) bool {
 func (s *Server) PullSchema(ctx context.Context, req *ternv1.PullSchemaRequest) (*ternv1.PullSchemaResponse, error) {
 	resp, err := s.client.PullSchema(ctx, req)
 	if err != nil {
+		if refusal, ok := errors.AsType[*engine.PlanRefusedError](err); ok {
+			// The target refused what the pull needs, and every retry meets the
+			// same target. The caller reads the refusal's own text; the wraps
+			// this server added and the refusal's cause can name the host, so
+			// they stay in this log.
+			s.logger.WarnContext(ctx, "pull schema refused; the caller is answered with the refusal's text",
+				"database", req.GetDatabase(), "environment", req.GetEnvironment(), "error", err)
+			text, _ := refusal.AuthoredText()
+			return nil, status.Error(codes.FailedPrecondition, text)
+		}
 		return nil, status.Error(pullSchemaErrorCode(err), err.Error())
 	}
 	return resp, nil

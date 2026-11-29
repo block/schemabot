@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"os/user"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -17,8 +16,9 @@ import (
 	"github.com/block/schemabot/pkg/githubmanifest"
 )
 
-// createAppTimeout bounds how long create-app waits for the user to click
-// Create on GitHub.
+// createAppTimeout bounds how long create-app waits in the browser. Creating
+// the App on GitHub and then installing it share this one budget, so a user
+// who takes most of it to create the App has the rest to install it.
 const createAppTimeout = 15 * time.Minute
 
 // GitHubCmd groups the commands that manage the GitHub App SchemaBot runs as.
@@ -89,11 +89,34 @@ func (cmd *GitHubCreateAppCmd) Run(ctx context.Context) error {
 			_, err := fmt.Fprintln(out, "GitHub created the App. Saving its credentials; don't interrupt.")
 			return err
 		},
+		Installing: func() error {
+			_, err := fmt.Fprint(out, "Saved. Waiting for you to install the App on GitHub; Ctrl-C skips this step.\n\n")
+			return err
+		},
 	})
 	if err != nil {
 		return fmt.Errorf("create GitHub App %s: %w", name, err)
 	}
-	return writeCreatedApp(out, saved, cmd.WebhookURL)
+	return writeCreatedApp(out, saved, cmd.WebhookURL, configIntro(dir, saved))
+}
+
+// configIntro introduces the github: config block. schemabot serve uses a
+// saved App on its own only when it is the one App saved under root, so the
+// block is optional then and required otherwise.
+func configIntro(root string, saved githubmanifest.Saved) string {
+	const required = "Add this to your SchemaBot server config:"
+	found, err := githubmanifest.FindSaved(root)
+	if err != nil {
+		return fmt.Sprintf("Could not check %s for other saved Apps (%v). schemabot serve will not start until that directory reads cleanly, or until this is in its config.\n%s", root, err, required)
+	}
+	switch {
+	case len(found) == 1 && found[0].Dir == saved.Dir:
+		return "schemabot serve uses this App when its config sets no app-id, private-key or webhook-secret. To name it in the config instead:"
+	case len(found) > 1:
+		return fmt.Sprintf("Other GitHub Apps are saved in %s, so schemabot serve needs this in its config to use this one:", root)
+	default:
+		return required
+	}
 }
 
 // printSetupURL prints the local setup page's URL, so the user can open it by
@@ -128,16 +151,12 @@ func (cmd *GitHubCreateAppCmd) resolveCredentialsDir() (string, error) {
 	if cmd.credentialsDir != "" {
 		return cmd.credentialsDir, nil
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("find the home directory for ~/.schemabot/credentials: %w", err)
-	}
-	return filepath.Join(home, ".schemabot", "credentials"), nil
+	return githubmanifest.DefaultCredentialsDir()
 }
 
 // writeCreatedApp tells the user what was created, where its credentials
 // are, and the config that points at them. It never prints a secret.
-func writeCreatedApp(w io.Writer, saved githubmanifest.Saved, webhookURL string) error {
+func writeCreatedApp(w io.Writer, saved githubmanifest.Saved, webhookURL, intro string) error {
 	app := saved.App
 	settings := app.SettingsURL(githubmanifest.DefaultGitHubURL)
 	webhook := "Webhook URL: " + webhookURL + "\n"
@@ -151,19 +170,47 @@ func writeCreatedApp(w io.Writer, saved githubmanifest.Saved, webhookURL string)
 	_, err = fmt.Fprintf(w, `Created GitHub App %s (ID %d).
 Saved its credentials to %s
 
-Install it on the repositories SchemaBot should watch:
-  %s
-
 %s
-Add this to your SchemaBot server config:
+%s
+%s
 
 %s
 Lost a credential? Generate a new private key or webhook secret in the App's settings; the App itself stays.
-`, app.Slug, app.ID, saved.Dir, app.InstallURL(), webhook, config)
+`, app.Slug, app.ID, saved.Dir, installSummary(saved), webhook, intro, config)
 	if err != nil {
 		return fmt.Errorf("print the created App: %w", err)
 	}
 	return nil
+}
+
+// installSummary says where the App was installed, or how to install it when
+// the run ended before the user did.
+func installSummary(saved githubmanifest.Saved) string {
+	inst := saved.Installation
+	if inst == nil {
+		return "Install it on the repositories SchemaBot should watch:\n  " + saved.App.InstallURL() + "\n"
+	}
+	if inst.Requested {
+		return "Install requested: an owner of the organization has to approve it on GitHub.\n"
+	}
+	if inst.AllRepos {
+		return "Installed on " + installedOn(*inst) + ", on every repository.\n"
+	}
+	repos, rest := inst.ShownRepos()
+	more := ""
+	if rest > 0 {
+		more = fmt.Sprintf(" and %d more", rest)
+	}
+	return "Installed on " + installedOn(*inst) + ": " + strings.Join(repos, ", ") + more + ".\n"
+}
+
+// installedOn names where the App is installed: the organization, or "your
+// account <login>" for the personal account of the user who installed it.
+func installedOn(inst githubmanifest.Installation) string {
+	if inst.AccountIsOrg {
+		return inst.Account
+	}
+	return "your account " + inst.Account
 }
 
 // githubConfigBlock renders the server config's github: block for the saved
