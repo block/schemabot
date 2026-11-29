@@ -1062,7 +1062,7 @@ func TestUnknownEnvironmentDefersOnAggregateParticipant(t *testing.T) {
 
 	t.Run("leader still rejects an unknown environment once", func(t *testing.T) {
 		leader := aggregateLeaderConfig()
-		leader.AllowedEnvironments = []string{"staging", "production"}
+		leader.AllowedEnvironments = []string{"production"}
 		rr, comments := serveUnknownEnvCommand(t, leader, "schemabot apply -e prodction")
 
 		assert.Contains(t, rr.Body.String(), "unknown environment")
@@ -1426,14 +1426,20 @@ func TestAggregateLeaderAnswersUnscopedGuidanceWithRespondToUnscopedOff(t *testi
 }
 
 // A repository can have one aggregate leader per environment. Both receive an
-// unscoped command that no deployment can act on, and only the leader serving
-// the first environment in the promotion order answers it, so the command
-// gets one reply. The other leader logs which deployment answers.
+// unscoped command that no deployment can act on. The leader serving the first
+// environment in the promotion order answers it. The other leader has
+// respond_to_unscoped off, which tells it that another deployment answers, so
+// the command gets one reply and that leader logs which deployment answers.
 func TestSplitLeadersAnswerUnscopedGuidanceOnce(t *testing.T) {
 	for _, comment := range []string{"schemabot help", "schemabot frobnicate", "schemabot plan -e stagng"} {
 		t.Run(comment, func(t *testing.T) {
-			staging := newFleetLeader(t, splitLeaderConfig("staging", nil))
-			production := newFleetLeader(t, splitLeaderConfig("production", nil))
+			off := false
+			stagingConfig := splitLeaderConfig("staging", nil)
+			stagingConfig.RespondToUnscoped = &off
+			productionConfig := splitLeaderConfig("production", nil)
+			productionConfig.RespondToUnscoped = &off
+			staging := newFleetLeader(t, stagingConfig)
+			production := newFleetLeader(t, productionConfig)
 
 			staging.comment(t, comment)
 			production.comment(t, comment)
@@ -1443,6 +1449,31 @@ func TestSplitLeadersAnswerUnscopedGuidanceOnce(t *testing.T) {
 			assert.Empty(t, production.comments, "the production leader leaves the reply to the staging leader")
 			assert.Contains(t, production.logs.String(), "another deployment posts it")
 			assert.Contains(t, production.logs.String(), `responder="the aggregate leader serving staging"`)
+		})
+	}
+}
+
+// A sole aggregate leader can serve only production, so it does not serve
+// staging, the first environment in the default promotion order. It cannot tell
+// from its own config that no other leader serves staging. It therefore answers
+// unscoped guidance while respond_to_unscoped is on, which is the default, and
+// the command never goes unanswered.
+func TestSoleLeaderOutsideTheFirstEnvironmentAnswersUnscopedGuidance(t *testing.T) {
+	for _, tc := range []struct {
+		comment  string
+		contains string
+	}{
+		{comment: "schemabot help", contains: "schemabot"},
+		{comment: "schemabot frobnicate", contains: "Invalid Command"},
+		{comment: "schemabot plan -e prodction", contains: "Invalid Environment"},
+	} {
+		t.Run(tc.comment, func(t *testing.T) {
+			leader := newFleetLeader(t, splitLeaderConfig("production", nil))
+
+			leader.comment(t, tc.comment)
+
+			assert.Contains(t, requireComment(t, leader.comments, "sole leader's reply"), tc.contains)
+			assert.Empty(t, leader.comments, "the sole leader replies once")
 		})
 	}
 }

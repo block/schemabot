@@ -2954,12 +2954,17 @@ leaving `respond_to_unscoped` enabled there and setting it to `false` on the
 others. Operators can still direct help to a specific deployment with
 `schemabot help --tenant <name>` or `schemabot help -t <name>`.
 
-On a repository with an aggregate role, the roles pick the one deployment that
-answers help, unrecognized commands, and a malformed, missing, or unknown `-e`,
-and `respond_to_unscoped` does not apply. Participants always leave these
-replies to the leader. Where several leaders split the repository's
-environments, the leader serving the first environment in `environment_order`
-answers, as it does for Database Not Registered.
+On a repository with an aggregate role, the roles pick the deployment that
+answers help, unrecognized commands, and a malformed, missing, or unknown `-e`.
+Participants always leave these replies to the leader. The leader serving the
+first environment in `environment_order` (`staging` when `environment_order` is
+unset, since the default order is `staging`, `production`) always answers,
+whatever `respond_to_unscoped` says. A leader that does not serve that
+environment cannot tell whether another leader does, so it follows
+`respond_to_unscoped`. A sole leader answers with the default setting. Where
+several leaders split the repository's environments, set
+`respond_to_unscoped: false` on every leader except the one serving the first
+environment, so the command gets one reply.
 
 ### How it works
 

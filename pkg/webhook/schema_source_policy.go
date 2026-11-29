@@ -228,12 +228,15 @@ func (h *Handler) silentOnUnscopedFanOut(repo, tenant string) bool {
 // not, it names the deployment that does, for the skip's log line.
 //
 // Every deployment on the repository receives the command, so exactly one must
-// answer. On a repository with an aggregate role the roles pick it, whatever
-// respond_to_unscoped says: participants defer to the leaders, and of the
-// leaders the one serving the first environment in the promotion order
-// answers, as it does for Database Not Registered. A single leader serving
-// every environment always answers. Deployments on a repository without an
-// aggregate role follow respond_to_unscoped.
+// answer, and silence is only correct when this deployment knows another one
+// answers. On a repository with an aggregate role, participants defer to the
+// leaders. A leader serving the first environment in the promotion order
+// always answers, whatever respond_to_unscoped says. A leader that does not
+// serve it cannot tell from its own config whether another leader does, so it
+// answers unless respond_to_unscoped is off, which is the operator saying that
+// another deployment answers. A sole leader therefore answers whichever
+// environments it serves. Deployments on a repository without an aggregate role
+// follow respond_to_unscoped.
 func (h *Handler) unscopedGuidanceResponder(repo string) (bool, string) {
 	config, ok := h.serverConfig()
 	if !ok {
@@ -244,7 +247,10 @@ func (h *Handler) unscopedGuidanceResponder(repo string) (bool, string) {
 		return false, "the aggregate leader"
 	case api.AggregateRoleLeader:
 		servesFirst, firstEnvironment := config.ServesFirstPromotionEnvironment()
-		return servesFirst, "the aggregate leader serving " + firstEnvironment
+		if servesFirst {
+			return true, ""
+		}
+		return config.ShouldRespondToUnscoped(), "the aggregate leader serving " + firstEnvironment
 	default:
 		return config.ShouldRespondToUnscoped(), "the deployment with respond_to_unscoped enabled"
 	}
