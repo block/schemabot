@@ -194,6 +194,17 @@ var reviewTimeDeploymentDriftBlock = checkBlockReason{
 	message:        "One or more deployments differ from the reviewed plan, or could not be confirmed to match it; reconcile the deployment drift or replan once the deployments match before this check can pass.",
 }
 
+// schemaChangedReplanFailedBlock is used when the live schema of a check's
+// target changed after its plan was computed (another apply reached terminal
+// success there) and the merge gate fan-out could not re-plan the PR. The
+// stored check fails closed: a plan computed against a schema that no longer
+// exists must not keep passing. The raw re-plan error stays in the server
+// logs; only this fixed message is rendered on the PR.
+var schemaChangedReplanFailedBlock = checkBlockReason{
+	blockingReason: checkstate.BlockSchemaChangedReplanFailed,
+	message:        "This database's live schema changed after the plan, and SchemaBot could not re-plan the PR. Re-run this check or push a commit to re-plan.",
+}
+
 // namespacePlacementRefusedBlock is used when an environment's plan was refused
 // for a reason its namespace placement owns (planRefusedByNamespacePlacement):
 // its targets entries and the schema files disagree on where a namespace lives,
@@ -279,5 +290,6 @@ var allCheckBlockReasons = []checkBlockReason{
 	narrowedApplyBlock,
 	planFailedUnrecordedBlock,
 	sourcePolicyRefusedBlock,
+	schemaChangedReplanFailedBlock,
 	{blockingReason: participantUnresolvedBlockingReason},
 }

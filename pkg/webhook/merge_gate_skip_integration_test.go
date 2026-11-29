@@ -1,0 +1,321 @@
+//go:build integration
+
+// Merge gate skip and retry paths. A sibling PR is left alone when it closed,
+// when its head no longer manages the target, or when a newer head replaced
+// the one the re-plan ran on; each leaves the stored check state as it was and
+// completes the request. A sibling PR whose state cannot be read keeps the
+// request retryable instead of guessing, until the final attempt fails its
+// stored check state closed.
+
+package webhook
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"testing"
+	"time"
+
+	"github.com/block/spirit/pkg/utils"
+	gh "github.com/google/go-github/v86/github"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/block/schemabot/pkg/api"
+	"github.com/block/schemabot/pkg/storage"
+)
+
+// mergeGateSkipHarness is a sibling PR (#1) with stored check state against
+// one target, served by a fake GitHub whose PR state each test shapes.
+type mergeGateSkipHarness struct {
+	svc     *api.Service
+	handler *Handler
+	github  *planFlowResult
+	dbName  string
+	seeded  *storage.Check
+	logs    *syncBuffer
+}
+
+func newMergeGateSkipHarness(t *testing.T, dbName, configDatabase string) *mergeGateSkipHarness {
+	t.Helper()
+	clearMergeGateRequests(t)
+	svc := setupE2EService(t, dbName)
+
+	mux := http.NewServeMux()
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	client := gh.NewClient(nil)
+	client.BaseURL, _ = url.Parse(server.URL + "/")
+
+	schemaFiles := map[string]string{
+		"users.sql": "CREATE TABLE `users` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `name` varchar(255) NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;",
+	}
+	github := setupFakeGitHubForPlan(t, mux, schemaFiles, fmt.Sprintf("database: %s\ntype: mysql\n", configDatabase), configDatabase)
+
+	seeded := seedRefreshTargetCheck(t, svc, 1, "staging", dbName,
+		checkStatusCompleted, checkConclusionSuccess, "planned before the schema change")
+	// The drive's logs name the branch it took, which is the only thing that
+	// tells the skip paths apart: each leaves the stored check as it was.
+	logs := &syncBuffer{}
+	handler := newE2EHandler(t, svc, client)
+	handler.logger = slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	return &mergeGateSkipHarness{svc: svc, handler: handler, github: github, dbName: dbName, seeded: seeded, logs: logs}
+}
+
+// drain records one request for the target and drives it, returning the
+// request as storage holds it afterwards.
+func (m *mergeGateSkipHarness) drain(t *testing.T, applyID int64) *storage.MergeGateRequest {
+	t.Helper()
+	recordRefreshRequest(t, m.svc, &storage.MergeGateRequest{
+		ApplyID:         applyID,
+		ApplyIdentifier: fmt.Sprintf("apply_mergegate_skip_%d_%d", applyID, time.Now().UnixNano()),
+		Environment:     "staging",
+		DatabaseType:    "mysql",
+		DatabaseName:    m.dbName,
+		RequestedBy:     "cli:tester@host",
+	})
+	m.handler.drainMergeGateRequests(t.Context(), mergeGateTestLeaseOwner)
+	finished, err := m.svc.Storage().MergeGateRequests().GetByApplyID(t.Context(), applyID)
+	require.NoError(t, err)
+	require.NotNil(t, finished)
+	return finished
+}
+
+// assertCheckUntouched verifies the sibling PR's stored check state is still
+// the plan seeded before the schema change.
+func (m *mergeGateSkipHarness) assertCheckUntouched(t *testing.T) {
+	t.Helper()
+	after, err := m.svc.Storage().Checks().Get(t.Context(), "octocat/hello-world", 1, "staging", "mysql", m.dbName)
+	require.NoError(t, err)
+	require.NotNil(t, after)
+	assert.Equal(t, m.seeded.HeadSHA, after.HeadSHA)
+	assert.Equal(t, m.seeded.Conclusion, after.Conclusion)
+	assert.Equal(t, m.seeded.ChangeSummary, after.ChangeSummary)
+	assert.Empty(t, after.BlockingReason)
+}
+
+// A closed sibling PR no longer gates a merge, so the request completes
+// without re-planning it or failing its stored check closed.
+func TestE2EMergeGateSkipsClosedSiblingPR(t *testing.T) {
+	m := newMergeGateSkipHarness(t, "webhook_mergegate_closed", "webhook_mergegate_closed")
+	closed := "closed"
+	m.github.PRState.Store(&closed)
+
+	finished := m.drain(t, 91000101)
+
+	assert.Contains(t, m.logs.String(), "merge gate skipping closed PR")
+	m.assertCheckUntouched(t)
+	assert.Equal(t, storage.MergeGateCompleted, finished.State)
+}
+
+// A sibling PR whose current head no longer manages the target has nothing to
+// re-plan there. That is a determinate answer, not uncertainty, so its stored
+// check state is left alone and the request completes.
+func TestE2EMergeGateSkipsSiblingPRThatNoLongerManagesTarget(t *testing.T) {
+	m := newMergeGateSkipHarness(t, "webhook_mergegate_unmanaged", "webhook_mergegate_other")
+
+	finished := m.drain(t, 91000102)
+
+	assert.Contains(t, m.logs.String(), "merge gate skipping PR that no longer manages the target")
+	m.assertCheckUntouched(t)
+	assert.Equal(t, storage.MergeGateCompleted, finished.State)
+}
+
+// A push that lands while the sibling PR re-plans makes the re-plan's head
+// stale. The newer head's own plan is authoritative, so the stale result is
+// not stored, the check is not failed closed, and the request completes.
+func TestE2EMergeGateSupersededByNewerSiblingHead(t *testing.T) {
+	m := newMergeGateSkipHarness(t, "webhook_mergegate_superseded", "webhook_mergegate_superseded")
+	m.github.HeadSHAs = []string{"abc123", "abc123", "newsha456"}
+
+	finished := m.drain(t, 91000103)
+
+	assert.Contains(t, m.logs.String(), "merge gate superseded by a newer PR head")
+	m.assertCheckUntouched(t)
+	assert.Equal(t, storage.MergeGateCompleted, finished.State)
+}
+
+// When the sibling PR's state cannot be read, the drive cannot tell whether
+// the PR still needs a re-plan. The request is recorded as failed with a retry
+// time and stays claimable, and the stored check state is left alone.
+func TestE2EMergeGateRetriesWhenSiblingPRCannotBeRead(t *testing.T) {
+	m := newMergeGateSkipHarness(t, "webhook_mergegate_retry", "webhook_mergegate_retry")
+	m.github.FailFirstPRRead.Store(true)
+
+	finished := m.drain(t, 91000104)
+
+	assert.Contains(t, m.logs.String(), "merge gate driver recorded a fan-out failure")
+	m.assertCheckUntouched(t)
+	assert.Equal(t, storage.MergeGateFailed, finished.State)
+	assert.Equal(t, 1, finished.Attempts)
+	require.NotNil(t, finished.RetryAfter, "a failure under the attempt cap is retryable")
+	assert.True(t, finished.RetryAfter.After(time.Now()))
+	assert.Contains(t, finished.LastError, "verify PR state for merge gate")
+}
+
+// When the sibling PR's state still cannot be read on the request's final
+// attempt, no retry is left to re-plan it. Its stored check state is failed
+// closed with a storage write, so a stale plan never keeps passing because
+// GitHub stayed unavailable for the whole retry budget, and the request
+// completes.
+func TestE2EMergeGateFinalAttemptFailsUnreadableSiblingClosed(t *testing.T) {
+	m := newMergeGateSkipHarness(t, "webhook_mergegate_final", "webhook_mergegate_final")
+	m.github.FailFirstPRRead.Store(true)
+	applyID := int64(91000105)
+	recordRefreshRequest(t, m.svc, &storage.MergeGateRequest{
+		ApplyID:         applyID,
+		ApplyIdentifier: fmt.Sprintf("apply_mergegate_final_%d", time.Now().UnixNano()),
+		Environment:     "staging",
+		DatabaseType:    "mysql",
+		DatabaseName:    m.dbName,
+		RequestedBy:     "cli:tester@host",
+	})
+	setMergeGateAttempts(t, applyID, maxMergeGateAttempts-1)
+
+	m.handler.drainMergeGateRequests(t.Context(), mergeGateTestLeaseOwner)
+
+	finished, err := m.svc.Storage().MergeGateRequests().GetByApplyID(t.Context(), applyID)
+	require.NoError(t, err)
+	require.NotNil(t, finished)
+	assert.Equal(t, storage.MergeGateCompleted, finished.State)
+	assert.Equal(t, maxMergeGateAttempts, finished.Attempts)
+	assert.Contains(t, m.logs.String(), "retry budget exhausted")
+
+	after, err := m.svc.Storage().Checks().Get(t.Context(), "octocat/hello-world", 1, "staging", "mysql", m.dbName)
+	require.NoError(t, err)
+	require.NotNil(t, after)
+	assert.Equal(t, m.seeded.HeadSHA, after.HeadSHA)
+	assert.Equal(t, checkConclusionActionRequired, after.Conclusion)
+	assert.Equal(t, schemaChangedReplanFailedBlock.blockingReason, after.BlockingReason)
+	assert.Contains(t, after.ChangeSummary, "re-plan failed")
+}
+
+// When GitHub stays unavailable through the request's final attempt, the
+// sibling's stored check state still fails closed, but the Check Run that
+// branch protection reads cannot be updated. A durable re-plan of the PR head
+// is queued so the Check Run catches up once GitHub answers, and the request
+// fails instead of recording a completion the Check Run does not reflect.
+func TestE2EMergeGateFinalAttemptQueuesCheckRunCatchUpWhenPublishFails(t *testing.T) {
+	m := newMergeGateSkipHarness(t, "webhook_mergegate_catchup", "webhook_mergegate_catchup")
+	m.github.FailAllPRReads.Store(true)
+	applyID := int64(91000106)
+	req := &storage.MergeGateRequest{
+		ApplyID:         applyID,
+		ApplyIdentifier: fmt.Sprintf("apply_mergegate_catchup_%d", time.Now().UnixNano()),
+		Environment:     "staging",
+		DatabaseType:    "mysql",
+		DatabaseName:    m.dbName,
+		RequestedBy:     "cli:tester@host",
+	}
+	recordRefreshRequest(t, m.svc, req)
+	setMergeGateAttempts(t, applyID, maxMergeGateAttempts-1)
+
+	m.handler.drainMergeGateRequests(t.Context(), mergeGateTestLeaseOwner)
+
+	finished, err := m.svc.Storage().MergeGateRequests().GetByApplyID(t.Context(), applyID)
+	require.NoError(t, err)
+	require.NotNil(t, finished)
+	assert.Equal(t, storage.MergeGateFailed, finished.State)
+	assert.Equal(t, maxMergeGateAttempts, finished.Attempts)
+	assert.Nil(t, finished.RetryAfter, "the final attempt's failure is terminal")
+	assert.Contains(t, finished.LastError, "its Check Run was not updated")
+
+	after, err := m.svc.Storage().Checks().Get(t.Context(), "octocat/hello-world", 1, "staging", "mysql", m.dbName)
+	require.NoError(t, err)
+	require.NotNil(t, after)
+	assert.Equal(t, checkConclusionActionRequired, after.Conclusion)
+	assert.Equal(t, schemaChangedReplanFailedBlock.blockingReason, after.BlockingReason)
+
+	guid := synthesizedDeliveryGUID("octocat/hello-world", 1, m.seeded.HeadSHA, mergeGateCatchUpIdentity(req))
+	assert.Contains(t, finished.LastError, guid)
+	queued, err := m.svc.Storage().WebhookEvents().GetByDeliveryID(t.Context(), storage.ProviderGitHub, guid)
+	require.NoError(t, err)
+	require.NotNil(t, queued, "a durable re-plan of the sibling's head is queued")
+	assert.Equal(t, "pull_request", queued.Event)
+	assert.Equal(t, 1, queued.PullRequest)
+	assert.Equal(t, m.seeded.HeadSHA, queued.HeadSHA)
+	assert.NotEmpty(t, queued.TenantID)
+
+	// Once GitHub answers again, the queued delivery re-plans the head against
+	// the changed schema and the Check Run shows that result, not the stale pass.
+	m.github.FailAllPRReads.Store(false)
+	retry, err := m.handler.processDurableWebhookEvent(t.Context(), queued)
+	require.NoError(t, err)
+	assert.False(t, retry)
+
+	caughtUp := awaitCompletedAggregateCheckRun(t, m.github)
+	assert.Equal(t, m.seeded.HeadSHA, caughtUp.HeadSHA)
+	assert.Equal(t, checkConclusionActionRequired, caughtUp.Conclusion)
+	replanned, err := m.svc.Storage().Checks().Get(t.Context(), "octocat/hello-world", 1, "staging", "mysql", m.dbName)
+	require.NoError(t, err)
+	require.NotNil(t, replanned)
+	assert.NotEqual(t, schemaChangedReplanFailedBlock.blockingReason, replanned.BlockingReason, "the re-plan replaced the fail-closed block")
+	assert.NotEqual(t, m.seeded.ChangeSummary, replanned.ChangeSummary, "the re-plan stored a fresh result")
+}
+
+// A final attempt whose context ends while it re-plans a sibling, because the
+// driver lost its lease or the process is shutting down, still fails the
+// sibling's stored check state closed. No driver claims the request again, so
+// skipping the flip would leave the sibling passing on a stale plan.
+func TestE2EMergeGateFinalAttemptFailsSiblingClosedAfterContextEnds(t *testing.T) {
+	m := newMergeGateSkipHarness(t, "webhook_mergegate_final_cancel", "webhook_mergegate_final_cancel")
+	m.github.FailAllPRReads.Store(true)
+	applyID := int64(91000107)
+	req := &storage.MergeGateRequest{
+		ApplyID:         applyID,
+		ApplyIdentifier: fmt.Sprintf("apply_mergegate_final_cancel_%d", time.Now().UnixNano()),
+		Environment:     "staging",
+		DatabaseType:    "mysql",
+		DatabaseName:    m.dbName,
+		RequestedBy:     "cli:tester@host",
+	}
+	recordRefreshRequest(t, m.svc, req)
+	setMergeGateAttempts(t, applyID, maxMergeGateAttempts-1)
+
+	driveCtx, cancelDrive := context.WithCancel(t.Context())
+	t.Cleanup(cancelDrive)
+	cancelOnRead := func() { cancelDrive() }
+	m.github.BeforePRRead.Store(&cancelOnRead)
+	m.handler.drainMergeGateRequests(driveCtx, mergeGateTestLeaseOwner)
+	m.github.BeforePRRead.Store(nil)
+
+	after, err := m.svc.Storage().Checks().Get(t.Context(), "octocat/hello-world", 1, "staging", "mysql", m.dbName)
+	require.NoError(t, err)
+	require.NotNil(t, after)
+	assert.Equal(t, checkConclusionActionRequired, after.Conclusion)
+	assert.Equal(t, schemaChangedReplanFailedBlock.blockingReason, after.BlockingReason)
+	assert.Contains(t, m.logs.String(), "failing the sibling's stored check state closed on a detached context")
+}
+
+// awaitCompletedAggregateCheckRun returns the next completed aggregate Check
+// Run the fake GitHub receives.
+func awaitCompletedAggregateCheckRun(t *testing.T, github *planFlowResult) checkRunCapture {
+	t.Helper()
+	deadline := time.After(webhookIntegrationPollDeadline)
+	for {
+		select {
+		case cr := <-github.checkRuns:
+			if cr.Name == "SchemaBot" && cr.Status == checkStatusCompleted {
+				return cr
+			}
+		case <-deadline:
+			require.FailNow(t, "timed out waiting for a completed aggregate Check Run")
+		}
+	}
+}
+
+// setMergeGateAttempts sets the attempts already spent on the request for an
+// apply, so a test can drive the request's final attempt.
+func setMergeGateAttempts(t *testing.T, applyID int64, attempts int) {
+	t.Helper()
+	db, err := sql.Open("block-mysql", e2eSchemabotDSN)
+	require.NoError(t, err)
+	defer utils.CloseAndLog(db)
+	require.NoError(t, db.PingContext(t.Context()))
+	_, err = db.ExecContext(t.Context(), "UPDATE merge_gate_requests SET attempts = ? WHERE apply_id = ?", attempts, applyID)
+	require.NoError(t, err)
+}

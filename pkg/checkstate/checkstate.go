@@ -89,6 +89,7 @@ const (
 	BlockPlanRefusedBySourcePolicy        = "plan_refused_by_source_policy"
 	BlockReviewTimeDeploymentDrift        = storage.ReviewTimeDeploymentDriftBlockingReason
 	BlockNamespacePlacementRefused        = storage.NamespacePlacementRefusedBlockingReason
+	BlockSchemaChangedReplanFailed        = "schema_changed_replan_failed"
 )
 
 // blockClass is what a durable blocking reason means for the operator reading
@@ -144,6 +145,7 @@ var blockClasses = map[string]blockClass{
 	BlockNarrowedApply:                    blockGuard,
 	BlockPlanFailedUnrecorded:             blockGuard,
 	BlockPlanRefusedBySourcePolicy:        blockGuard,
+	BlockSchemaChangedReplanFailed:        blockGuard,
 	BlockParticipantUnresolved:            blockAwaitingReport,
 }
 
