@@ -3,6 +3,7 @@
 package postgres
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -98,7 +99,9 @@ func cancelPlannedStepWaitingForItsLock(t *testing.T, dsn string, change engine.
 		return progressErr == nil && got.Metadata["lock_holder_pid"] != ""
 	}, postgresApplyDeadline, 10*time.Millisecond, "the drop never reported waiting for the open writer")
 
-	result, err := eng.Cancel(t.Context(), cancelRequestFor(change.Table))
+	cancelCtx, cancel := context.WithTimeout(t.Context(), postgresApplyDeadline)
+	defer cancel()
+	result, err := eng.Cancel(cancelCtx, cancelRequestFor(change.Table))
 	require.NoError(t, err)
 	assert.True(t, result.Accepted)
 	assert.Equal(t, "Schema change cancelled before its statement committed", result.Message)
