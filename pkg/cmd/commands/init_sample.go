@@ -35,7 +35,7 @@ func (cmd *InitCmd) prepareSample(ctx context.Context, g *Globals) error {
 	if !cmd.Sample {
 		return nil
 	}
-	if cmd.DSN != "" || cmd.StorageDSN != "" || cmd.Integrated || cmd.Database != "" || len(cmd.Namespaces) > 0 {
+	if cmd.setsOwnSetup() {
 		return fmt.Errorf("--sample creates its own database and connections; do not combine it with database, connection, storage, or namespace flags")
 	}
 	if g.Endpoint != "" || g.Token != "" || os.Getenv("SCHEMABOT_ENDPOINT") != "" || os.Getenv("SCHEMABOT_TOKEN") != "" {

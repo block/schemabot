@@ -784,6 +784,11 @@ A block an operator owes a target a reconciliation for is not an exception to th
 too, by a person reconciling the target and then planning it — what it must not do is converge on
 its own, since that would clear the block without the divergence behind it being addressed.
 
+A block that stands in for a re-plan the merge gate's per-apply bound left out is the other
+exception. It converges by the PR's next plan: a re-run, a push, or a later apply with a re-plan slot
+left for it. SchemaBot does not retry it on its own, because that
+retry would spend the GitHub requests the bound exists to cap.
+
 *Enforced:* stale-check reconciliation (`pkg/webhook/check_records.go`), aggregate re-evaluation
 (`pkg/webhook/check_aggregate.go`, `pkg/webhook/checks_backfill.go`), the re-plan a settled
 apply owes a PR whose head moved past the commit its check names (`pkg/webhook/handler.go`),
@@ -877,6 +882,23 @@ multi-environment plans in `pkg/webhook/plan.go`, and before an apply or apply-c
 while `assertBaseSchemaStillCurrent` (`pkg/webhook/schema_freshness.go`) finds no base branch
 change to the other database's inputs.
 
+### MG-15: Another apply never blocks a pull request that leaves the database alone
+
+When an apply changes a database's live schema, SchemaBot re-plans only the open pull requests whose
+own changes reach that database's schema or config. A pull request whose files leave the database
+alone cannot change its schema by merging, so its stored check state is left as it was. A pull
+request leaves the database alone only when discovery proves it; a changed schema file no config
+claims could be one of the database's inputs, so it keeps the pull request gated. *Breaks if
+violated:* a pull request with no schema change for the database is blocked from merging after
+someone else's apply, because its branch's older copy of the schema reads as reverting that apply.
+*Enforced:* `siblingStillGated` and `prChangesTarget` in `pkg/webhook/merge_gate_triage.go`, which
+read the same discovery an auto-plan uses to pick its databases (`readPRPlanDiscovery` in
+`pkg/webhook/pr_plan_discovery.go`) and reuse a remembered one across a default branch move only
+when `carryPRSchemaReach` finds the move left every compared path and the PR's merge base as they
+were, checked by `triageMergeGateSiblings` before any re-plan slot
+is assigned or any new deferral is written, and by `refreshPRPlanForTarget` before it re-plans a
+sibling the triage did not read.
+
 ## Apply state machine (ST)
 
 Canonical model: [apply-lifecycle.md](apply-lifecycle.md) and
@@ -952,12 +974,17 @@ There is no revival path from `failed`. Plans are diffs, so a fresh plan and app
 already-landed work, whereas a revival path would re-run stored DDL against a database that may
 have drifted since. A rollout whose `failed` verdict is corrected back to `running_degraded` (ST-1)
 is not revived: its failed operation stays failed and is never run again. *Enforced:* by absence
-and by one refusal. No write re-runs a failed operation, and the rollout projection is the only
+and by two refusals. No write re-runs a failed operation, and the rollout projection is the only
 write that moves a failed apply to an active state (ST-1); a start on a stopped apply whose
 operation holds a failed task is refused with that failure (`failedTaskRefusingStart`,
-`pkg/tern/local_control_resume.go`). An operation row carries no terminal-state guard in storage:
-the lease fence of OW-2, not a state predicate, stops a drive that has ended or lost its lease from
-writing over a terminal operation (`operationWriteGuard`,
+`pkg/tern/local_control_resume.go`); and a rollback-confirm whose pinned rollback plan already
+produced an apply names that apply instead of storing another (`answerRollbackAlreadyConfirmed`,
+`pkg/webhook/rollback.go`); storage refuses a second apply from a pinned rollback plan in the
+transaction that creates it, so two concurrent confirms store one apply between them
+(`refuseConsumedRollbackPlan`, `pkg/storage/internal/sqlstore/applies.go`).
+An operation row carries no terminal-state guard in storage: the lease fence of OW-2, not a state
+predicate, stops a drive that has ended or lost its lease from writing over a terminal operation
+(`operationWriteGuard`,
 `pkg/storage/internal/sqlstore/apply_operations.go`). For a drive that ended, the fence holds once
 its end has handed the lease back (`ReleaseFinishedClaim`, called by
 `releaseFinishedOperationClaim` in `pkg/api/operator.go`), pinned by

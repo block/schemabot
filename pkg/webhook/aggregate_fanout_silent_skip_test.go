@@ -1025,7 +1025,9 @@ func TestRollbackMissingApplyIDDefersToLeader(t *testing.T) {
 func TestUnknownEnvironmentDefersOnAggregateParticipant(t *testing.T) {
 	serveUnknownEnvCommand := func(t *testing.T, cfg *api.ServerConfig, comment string) (*httptest.ResponseRecorder, chan string) {
 		t.Helper()
-		cfg.AllowedEnvironments = []string{"production"}
+		if cfg.AllowedEnvironments == nil {
+			cfg.AllowedEnvironments = []string{"production"}
+		}
 		h, _, comments := newFanOutSkipHandler(t, cfg)
 
 		req := buildWebhookRequest(t, webhookPayloadOpts{comment: comment, isPR: true}, nil)
@@ -1059,7 +1061,9 @@ func TestUnknownEnvironmentDefersOnAggregateParticipant(t *testing.T) {
 	})
 
 	t.Run("leader still rejects an unknown environment once", func(t *testing.T) {
-		rr, comments := serveUnknownEnvCommand(t, aggregateLeaderConfig(), "schemabot apply -e prodction")
+		leader := aggregateLeaderConfig()
+		leader.AllowedEnvironments = []string{"production"}
+		rr, comments := serveUnknownEnvCommand(t, leader, "schemabot apply -e prodction")
 
 		assert.Contains(t, rr.Body.String(), "unknown environment")
 		body := requireComment(t, comments, "invalid environment comment")
@@ -1332,4 +1336,144 @@ func TestCommandAcknowledgmentFollowsOwnership(t *testing.T) {
 			})
 		}
 	})
+}
+
+// A fleet sets respond_to_unscoped to false on every deployment so that only
+// one deployment answers an unscoped command. On an aggregate repo the
+// participants already defer guidance replies to the leader, so the leader
+// answers help, an unrecognized command, and a malformed, missing, or unknown
+// environment regardless of that setting; otherwise nobody would reply. A
+// participant, and a deployment on a repo without an aggregate role, still
+// follow the setting and stay silent.
+func TestAggregateLeaderAnswersUnscopedGuidanceWithRespondToUnscopedOff(t *testing.T) {
+	respondOff := func(cfg *api.ServerConfig) *api.ServerConfig {
+		off := false
+		cfg.RespondToUnscoped = &off
+		cfg.AllowedEnvironments = []string{"staging", "production"}
+		return cfg
+	}
+	serve := func(t *testing.T, cfg *api.ServerConfig, comment string) (*httptest.ResponseRecorder, chan string) {
+		t.Helper()
+		h, _, comments := newFanOutSkipHandler(t, cfg)
+		req := buildWebhookRequest(t, webhookPayloadOpts{comment: comment, isPR: true}, nil)
+		rr := httpResponseRecorder()
+		h.ServeHTTP(rr, req)
+		require.Equal(t, http.StatusOK, rr.Code)
+		return rr, comments
+	}
+
+	leaderCases := []struct {
+		name     string
+		comment  string
+		response string
+		contains string
+	}{
+		{name: "help", comment: "schemabot help", response: "help posted", contains: "schemabot"},
+		{name: "unrecognized command", comment: "schemabot frobnicate", response: "invalid command", contains: "Invalid Command"},
+		{name: "malformed environment", comment: "schemabot apply -e production--allow-unsafe", response: "invalid environment value", contains: "Invalid Environment"},
+		{name: "missing environment", comment: "schemabot rollback apply-123", response: "missing environment flag", contains: "Missing Environment"},
+		{name: "unknown environment", comment: "schemabot plan -e stagng", response: "unknown environment", contains: "Invalid Environment"},
+	}
+	for _, tc := range leaderCases {
+		t.Run("leader answers "+tc.name, func(t *testing.T) {
+			rr, comments := serve(t, respondOff(aggregateLeaderConfig()), tc.comment)
+
+			assert.Contains(t, rr.Body.String(), tc.response)
+			body := requireComment(t, comments, tc.name+" reply")
+			assert.Contains(t, body, tc.contains)
+		})
+	}
+
+	t.Run("leader lists the known environments for an unknown one", func(t *testing.T) {
+		_, comments := serve(t, respondOff(aggregateLeaderConfig()), "schemabot plan -e stagng")
+
+		body := requireComment(t, comments, "unknown environment reply")
+		assert.Contains(t, body, "staging")
+		assert.Contains(t, body, "production")
+	})
+
+	silentCases := []struct {
+		name string
+		cfg  func() *api.ServerConfig
+	}{
+		{name: "participant", cfg: aggregateParticipantConfig},
+		{name: "repo without an aggregate role", cfg: nonAggregateConfig},
+	}
+	for _, tc := range silentCases {
+		t.Run(tc.name+" stays silent on help", func(t *testing.T) {
+			rr, comments := serve(t, respondOff(tc.cfg()), "schemabot help")
+
+			assert.Contains(t, rr.Body.String(), "unscoped command skipped")
+			assert.Empty(t, comments)
+		})
+	}
+
+	// A participant that leaves respond_to_unscoped on still defers to the
+	// leader, so a fleet whose settings disagree posts one reply, not two.
+	t.Run("participant with respond_to_unscoped on defers help to the leader", func(t *testing.T) {
+		participant := newFleetLeader(t, aggregateParticipantConfig())
+		leader := newFleetLeader(t, respondOff(aggregateLeaderConfig()))
+
+		participant.comment(t, "schemabot help")
+		leader.comment(t, "schemabot help")
+
+		assert.Empty(t, participant.comments, "the participant leaves help to the leader")
+		assert.Contains(t, participant.logs.String(), "skipping help reply; another deployment posts it")
+		assert.Contains(t, participant.logs.String(), `responder="the aggregate leader"`)
+		assert.Contains(t, requireComment(t, leader.comments, "leader's help reply"), "schemabot")
+		assert.Empty(t, leader.comments, "the leader replies once")
+	})
+}
+
+// A repository can have one aggregate leader per environment. Both receive an
+// unscoped command that no deployment can act on. The leader serving the first
+// environment in the promotion order answers it. The other leader has
+// respond_to_unscoped off, which tells it that another deployment answers, so
+// the command gets one reply and that leader logs which deployment answers.
+func TestSplitLeadersAnswerUnscopedGuidanceOnce(t *testing.T) {
+	for _, comment := range []string{"schemabot help", "schemabot frobnicate", "schemabot plan -e stagng"} {
+		t.Run(comment, func(t *testing.T) {
+			off := false
+			stagingConfig := splitLeaderConfig("staging", nil)
+			stagingConfig.RespondToUnscoped = &off
+			productionConfig := splitLeaderConfig("production", nil)
+			productionConfig.RespondToUnscoped = &off
+			staging := newFleetLeader(t, stagingConfig)
+			production := newFleetLeader(t, productionConfig)
+
+			staging.comment(t, comment)
+			production.comment(t, comment)
+
+			requireComment(t, staging.comments, "staging leader's reply")
+			assert.Empty(t, staging.comments, "the staging leader replies once")
+			assert.Empty(t, production.comments, "the production leader leaves the reply to the staging leader")
+			assert.Contains(t, production.logs.String(), "another deployment posts it")
+			assert.Contains(t, production.logs.String(), `responder="the aggregate leader serving staging"`)
+		})
+	}
+}
+
+// A sole aggregate leader can serve only production, so it does not serve
+// staging, the first environment in the default promotion order. It cannot tell
+// from its own config that no other leader serves staging. It therefore answers
+// unscoped guidance while respond_to_unscoped is on, which is the default, and
+// the command never goes unanswered.
+func TestSoleLeaderOutsideTheFirstEnvironmentAnswersUnscopedGuidance(t *testing.T) {
+	for _, tc := range []struct {
+		comment  string
+		contains string
+	}{
+		{comment: "schemabot help", contains: "schemabot"},
+		{comment: "schemabot frobnicate", contains: "Invalid Command"},
+		{comment: "schemabot plan -e prodction", contains: "Invalid Environment"},
+	} {
+		t.Run(tc.comment, func(t *testing.T) {
+			leader := newFleetLeader(t, splitLeaderConfig("production", nil))
+
+			leader.comment(t, tc.comment)
+
+			assert.Contains(t, requireComment(t, leader.comments, "sole leader's reply"), tc.contains)
+			assert.Empty(t, leader.comments, "the sole leader replies once")
+		})
+	}
 }

@@ -2727,12 +2727,24 @@ func RecordMergeGateRecordFailure(ctx context.Context, database, environment str
 //     gate anything.
 //   - "skipped_not_managed": the PR no longer manages schema for the target
 //     (config removed or database dropped from the PR's schema files).
+//   - "skipped_no_schema_change": the files the PR proposes against the
+//     default branch touch nothing the target's plan reads, so merging the PR
+//     cannot change the target's schema; its row was left untouched.
 //   - "skipped_superseded": a racing write (a synchronize that re-planned a
 //     newer head, or an apply that claimed the row) landed first and is
 //     authoritative; the refresh yielded to it. A plan that started after a
 //     newer apply on the target storing its result first counts here too.
 //   - "skipped_current": the PR's stored plan started after every apply the
 //     fan-out covers completed, so it already reflects the schema change.
+//   - "deferred_replan": the apply had more siblings than the re-plan cap,
+//     so the PR was not re-planned and its stored check was flipped to
+//     blocking until the PR is re-planned. A steady rate means databases
+//     with many open PRs.
+//   - "skipped_deferred": an earlier fan-out already deferred the PR's
+//     re-plan and this one had no slot for it either, so it raised the
+//     block's position to this apply in storage. The stored check keeps
+//     blocking until the PR is re-run, pushed, or given a slot by a later
+//     apply.
 func RecordMergeGatePROutcome(ctx context.Context, database, environment, outcome string) {
 	addCounter(ctx, "schemabot.merge_gate.pr_refreshes_total",
 		"Total per-PR outcomes of merge gate fan-out after a target schema changed", "{refresh}",

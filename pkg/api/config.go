@@ -212,7 +212,11 @@ type ServerConfig struct {
 	//   - stop/start     (scoped to an apply ID)
 	//   - cutover        (scoped to an apply ID)
 	//
-	// Defaults to true (respond to all commands).
+	// Defaults to true (respond to all commands). On a repository with an
+	// aggregate role, participants never answer these commands and the leader
+	// serving the first environment in the promotion order always answers them,
+	// whatever this says. Only a leader that does not serve that environment
+	// follows it: setting it to false tells that leader another leader answers.
 	RespondToUnscoped *bool `yaml:"respond_to_unscoped"`
 
 	// SkipUnrequiredBranches skips plans, applies, and Check Runs on PRs whose

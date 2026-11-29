@@ -2824,7 +2824,7 @@ space, like `-e production--allow-unsafe`) or simply absent from
 `allowed_environments`, `environment_order`, and every database's routing
 environments — belongs to no instance, so it is rejected with an
 invalid-environment comment listing the configured environments. The
-rejection follows the `respond_to_unscoped` policy so exactly one instance
+rejection follows the `respond_to_unscoped` policy (on a repository with an aggregate role, the leader serving the first environment answers instead) so exactly one instance
 responds, and is acknowledged with an eyes reaction. Because
 `environment_order` doubles as the fleet-wide environment roster for this
 routing decision, keep it complete on every instance.
@@ -2953,6 +2953,18 @@ one deployment to answer untargeted `schemabot help` and invalid commands by
 leaving `respond_to_unscoped` enabled there and setting it to `false` on the
 others. Operators can still direct help to a specific deployment with
 `schemabot help --tenant <name>` or `schemabot help -t <name>`.
+
+On a repository with an aggregate role, the roles pick the deployment that
+answers help, unrecognized commands, and a malformed, missing, or unknown `-e`.
+Participants always leave these replies to the leader. The leader serving the
+first environment in `environment_order` (`staging` when `environment_order` is
+unset, since the default order is `staging`, `production`) always answers,
+whatever `respond_to_unscoped` says. A leader that does not serve that
+environment cannot tell whether another leader does, so it follows
+`respond_to_unscoped`. A sole leader answers with the default setting. Where
+several leaders split the repository's environments, set
+`respond_to_unscoped: false` on every leader except the one serving the first
+environment, so the command gets one reply.
 
 ### How it works
 

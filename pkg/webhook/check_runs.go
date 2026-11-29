@@ -205,6 +205,17 @@ var schemaChangedReplanFailedBlock = checkBlockReason{
 	message:        "This database's live schema changed after the plan, and SchemaBot could not re-plan the PR. Re-run this check or push a commit to re-plan.",
 }
 
+// schemaChangedReplanDeferredBlock is used when the live schema of a check's
+// target changed after its plan was computed and the merge gate fan-out did
+// not re-plan the PR, because the apply had more sibling PRs than it
+// re-plans. The stored check fails closed until the PR is re-planned: by a
+// re-run, a push, or a later fan-out that ranks it among its most recent
+// siblings.
+var schemaChangedReplanDeferredBlock = checkBlockReason{
+	blockingReason: checkstate.BlockSchemaChangedReplanDeferred,
+	message:        "This database's live schema changed after the plan. Re-run this check or push a commit to re-plan it against the new schema.",
+}
+
 // namespacePlacementRefusedBlock is used when an environment's plan was refused
 // for a reason its namespace placement owns (planRefusedByNamespacePlacement):
 // its targets entries and the schema files disagree on where a namespace lives,
@@ -291,5 +302,6 @@ var allCheckBlockReasons = []checkBlockReason{
 	planFailedUnrecordedBlock,
 	sourcePolicyRefusedBlock,
 	schemaChangedReplanFailedBlock,
+	schemaChangedReplanDeferredBlock,
 	{blockingReason: participantUnresolvedBlockingReason},
 }

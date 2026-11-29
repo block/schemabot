@@ -625,7 +625,7 @@ func BlockedChangeNotices(result *apitypes.PlanResponse) []BlockedChange {
 	for _, bc := range result.BlockedChanges() {
 		var causes []string
 		for _, cause := range engine.BlockedCauses(bc.Reason) {
-			if cause = presentation.InlineError(cause); cause != "" {
+			if cause = presentation.InlineBlockedCause(cause); cause != "" {
 				causes = append(causes, cause)
 			}
 		}

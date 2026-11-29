@@ -466,6 +466,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 					"vocabulary", vocabulary.kind,
 					"value", vocabulary.value)
 			}
+			result.LintViolations = append(result.LintViolations, plannerWarnings(report, table)...)
 			changes, err = blockMissingPrivileges(ctx, pool, req.Database, report, changes, tiers, tableOwner)
 			if err != nil {
 				return nil, fmt.Errorf("verify privileges for table %q in namespace %q: %w", table, namespace, err)
@@ -708,12 +709,21 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser) ([]engine.Ta
 			// Verdict reasons quote the table name, a planner-sourced
 			// identifier, so the reserved cause separator is neutralized
 			// before the reason becomes one cause of the verdict.
+			unsafeReason := destructiveReason(statement, table, addsColumn)
+			risks := statementRiskReasons(statement, table)
+			if len(risks) > 0 {
+				findings := risks
+				if unsafeReason != "" {
+					findings = append([]string{unsafeReason}, risks...)
+				}
+				unsafeReason = strings.Join(findings, "; ")
+			}
 			changes = append(changes, engine.TableChange{
 				Table:         table,
 				Operation:     operation,
 				DDL:           sql,
-				IsUnsafe:      statement.Destructive,
-				UnsafeReason:  destructiveReason(statement, table, addsColumn),
+				IsUnsafe:      statement.Destructive || len(risks) > 0,
+				UnsafeReason:  unsafeReason,
 				ExecutionMode: stepMode,
 				ModeReason:    engine.SanitizeBlockedCause(stepReason),
 				Metadata:      metadata,

@@ -353,6 +353,22 @@ func ReviewTimeBlockingReasons() []string {
 	return []string{ReviewTimeDeploymentDriftBlockingReason, NamespacePlacementRefusedBlockingReason}
 }
 
+// MergeGateReplanFailedBlockingReason and MergeGateReplanDeferredBlockingReason
+// are the stable Check.BlockingReason values the merge gate writes when it
+// blocks a sibling PR instead of storing a plan: its re-plan failed, or it had
+// no re-plan slot. A row carrying one holds a block, not a plan, so its plan
+// position records the block's position rather than how far a plan reached.
+const (
+	MergeGateReplanFailedBlockingReason   = "schema_changed_replan_failed"
+	MergeGateReplanDeferredBlockingReason = "schema_changed_replan_deferred"
+)
+
+// MergeGateBlockingReasons lists the blocking reasons the merge gate writes in
+// place of a plan.
+func MergeGateBlockingReasons() []string {
+	return []string{MergeGateReplanFailedBlockingReason, MergeGateReplanDeferredBlockingReason}
+}
+
 // SchemaRemovedAfterApplyStartedBlockingReason is the stable
 // Check.BlockingReason value for a row whose schema change left the PR after
 // an apply started. CompleteForApply keeps a row carrying this reason blocked,
