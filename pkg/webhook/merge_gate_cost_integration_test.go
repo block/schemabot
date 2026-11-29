@@ -199,8 +199,20 @@ func TestE2EMergeGateGitHubRequestsDoNotGrowWithAppliesTimesSiblings(t *testing.
 		}
 		return prs
 	}
-	// mostRecent names the cap's worth of siblings with the latest stored
-	// activity, newer rows first on a tie: the PRs the next apply re-plans.
+	// mostRecent names the cap's worth of siblings the next apply re-plans.
+	// Siblings that could pass rank first, then those that already block, then
+	// those an earlier apply deferred, each most recently updated first and
+	// newer rows first on a tie.
+	tier := func(check *storage.Check) int {
+		switch {
+		case replanAlreadyDeferred(check):
+			return 2
+		case concludedBlocking(check):
+			return 1
+		default:
+			return 0
+		}
+	}
 	mostRecent := func() map[int]bool {
 		t.Helper()
 		var checks []*storage.Check
@@ -211,6 +223,9 @@ func TestE2EMergeGateGitHubRequestsDoNotGrowWithAppliesTimesSiblings(t *testing.
 			checks = append(checks, check)
 		}
 		slices.SortFunc(checks, func(a, b *storage.Check) int {
+			if c := cmp.Compare(tier(a), tier(b)); c != 0 {
+				return c
+			}
 			if c := b.UpdatedAt.Compare(a.UpdatedAt); c != 0 {
 				return c
 			}
