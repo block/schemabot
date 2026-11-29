@@ -84,7 +84,7 @@ func TestTableChangesRunsAForeignKeyDropAsAReviewedUnsafeStep(t *testing.T) {
 	assert.Empty(t, change.ExecutionMode, "the drop runs")
 	assert.Empty(t, change.ModeReason)
 	assert.True(t, change.IsUnsafe)
-	assert.Equal(t, `statement drops foreign key "orders_user_id_fkey" from table "orders": rows written after the drop are not checked against FOREIGN KEY (user_id) REFERENCES users(id), so they can point at rows that do not exist`, change.UnsafeReason)
+	assert.Equal(t, `statement drops foreign key "orders_user_id_fkey" from table "orders": rows written after the drop are not checked against FOREIGN KEY (user_id) REFERENCES users(id), so they can point at rows that do not exist. To keep the key, declare it in the table's schema file, or run pull to write the file with it`, change.UnsafeReason)
 
 	reviewed, err := reviewedDropForApply("app", change, change.DDL)
 	require.NoError(t, err)

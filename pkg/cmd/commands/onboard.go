@@ -312,6 +312,12 @@ func buildOnboardWritePlan(schemaRoot string, resp *apitypes.PullSchemaResponse,
 		if err := rejectCaseCollisions("table in "+namespace, tableNames); err != nil {
 			return nil, err
 		}
+		// An enum type's file sits beside the table files, so its name must
+		// not collide with a table's on a case-insensitive filesystem either.
+		enumTypeNames := slices.Sorted(maps.Keys(pulled.EnumTypes))
+		if err := rejectCaseCollisions("table or enum type in "+namespace, slices.Concat(tableNames, enumTypeNames)); err != nil {
+			return nil, err
+		}
 		// The filter above matches as written, because an entry must never
 		// withhold a table it does not name, while the engines refuse a
 		// declared-and-ignored table with case folded. A live DATABASECHANGELOG under an
@@ -333,7 +339,7 @@ func buildOnboardWritePlan(schemaRoot string, resp *apitypes.PullSchemaResponse,
 				Reason:    group.Reason,
 			})
 		}
-		if len(tableNames) == 0 && len(pulled.Artifacts) == 0 {
+		if len(tableNames) == 0 && len(enumTypeNames) == 0 && len(pulled.Artifacts) == 0 {
 			// Keep empty scope explicit: a comment-only SQL file declares no tables
 			// while preserving the namespace for future plans and version control.
 			// A namespace whose every table is withheld lands here too — the
@@ -350,6 +356,12 @@ func buildOnboardWritePlan(schemaRoot string, resp *apitypes.PullSchemaResponse,
 			} else {
 				files[filepath.Join(namespacePrefix, namespace, tableName+".sql")] = content
 			}
+		}
+		for _, enumTypeName := range enumTypeNames {
+			if err := validateRelativePathPart("enum type", enumTypeName); err != nil {
+				return nil, err
+			}
+			files[filepath.Join(namespacePrefix, namespace, enumTypeName+".sql")] = pulled.EnumTypes[enumTypeName]
 		}
 		if vschema := pulled.Artifacts["vschema.json"]; vschema != "" {
 			files[filepath.Join(namespacePrefix, namespace, "vschema.json")] = vschema

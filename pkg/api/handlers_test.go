@@ -57,8 +57,34 @@ func (m *mockStorage) MergeGateRequests() storage.MergeGateRequestStore {
 func (m *mockStorage) DriverPools() storage.DriverPoolStore {
 	return &m.driverPools
 }
+func (m *mockStorage) ArtifactReleases() storage.ArtifactReleaseStore {
+	return noArtifactReleases{}
+}
 func (m *mockStorage) Ping(ctx context.Context) error { return m.pingErr }
 func (m *mockStorage) Close() error                   { return nil }
+
+// noArtifactReleases is an artifact release store with no rows.
+type noArtifactReleases struct{}
+
+func (noArtifactReleases) RecordPending(context.Context, *storage.ArtifactRelease, time.Duration) (bool, error) {
+	return false, errors.New("mock storage records no artifact releases")
+}
+
+func (noArtifactReleases) ClaimNext(context.Context, time.Duration) (*storage.ArtifactRelease, error) {
+	return nil, nil
+}
+
+func (noArtifactReleases) RecordRetry(context.Context, *storage.ArtifactRelease, []storage.ReleaseConstraint, string, time.Duration) (bool, error) {
+	return false, nil
+}
+
+func (noArtifactReleases) Settle(context.Context, *storage.ArtifactRelease, storage.ArtifactReleaseStatus, string) (bool, error) {
+	return false, nil
+}
+
+func (noArtifactReleases) ListByApply(context.Context, int64) ([]*storage.ArtifactRelease, error) {
+	return nil, nil
+}
 
 // memoryDriverPools is an in-memory driver pool store whose
 // heartbeats are always live. With hang set, a heartbeat answers only when its
@@ -2627,6 +2653,10 @@ func TestExecutePullSchemaPullsRequestedNamespaces(t *testing.T) {
 	assert.Equal(t, ternv1.PullCatalogDetail_PULL_CATALOG_DETAIL_DETAILED, mockClient.pullSchemaReqs[0].CatalogDetail)
 	assert.Equal(t, "orders_audit_production", mockClient.pullSchemaReqs[1].Namespace)
 	assert.Equal(t, ternv1.PullCatalogDetail_PULL_CATALOG_DETAIL_DETAILED, mockClient.pullSchemaReqs[1].CatalogDetail)
+	for _, req := range mockClient.pullSchemaReqs {
+		assert.Equal(t, []string{"orders_production", "orders_audit_production"}, req.ImportNamespaces,
+			"every call names the whole import, so a reference between its namespaces meets the plan's rules")
+	}
 }
 
 // A pull with lint requested audits the live schema without planning a
@@ -9366,4 +9396,59 @@ func TestProgressByApplyIDReportsOneTaskIdentityAcrossProgressSources(t *testing
 	apply.State = state.Apply.Completed
 	tasks[0].State = state.Task.Completed
 	assertIdentity(t, poll(t))
+}
+
+// A pull the target refuses, such as one whose DSN reaches a transaction-mode
+// pooler, is answered 400 with the refusal's own text, whether a local engine
+// refused or a remote data plane answered FailedPrecondition. Every retry meets
+// the same target, so it is not a 500 to retry, and the refusal's cause, which
+// can name the host, stays in the server log.
+func TestPullSchemaHandlerAnswersARefusalWithItsText(t *testing.T) {
+	const refusal = "the connection to the target does not keep one PostgreSQL session"
+	tests := []struct {
+		name   string
+		client *mockTernClient
+	}{
+		{
+			name: "local engine refusal",
+			client: &mockTernClient{pullSchemaErr: fmt.Errorf("pull PostgreSQL schema: %w", &engine.PlanRefusedError{
+				Err: engine.OperatorErrorf(errors.New("dial db.internal.example:6543: advisory lock seen by a second connection"), "%s", refusal),
+			})},
+		},
+		{
+			name:   "remote data plane refusal",
+			client: &mockTernClient{isRemote: true, pullSchemaErr: status.Error(codes.FailedPrecondition, refusal)},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &ServerConfig{
+				Databases: map[string]DatabaseConfig{
+					"orders": {
+						Type: storage.DatabaseTypePostgres,
+						Environments: map[string]EnvironmentConfig{
+							"production": {Target: "orders-production", Deployment: "primary"},
+						},
+					},
+				},
+				TernDeployments: TernConfig{"primary": {"production": "tern.example.com:80"}},
+			}
+			logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+			svc := New(&mockStorage{}, cfg, map[string]tern.Client{"primary/production": tt.client}, logger)
+			mux := http.NewServeMux()
+			svc.ConfigureRoutes(mux)
+
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/pull", strings.NewReader(`{"database":"orders","environment":"production","type":"postgres"}`))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, req)
+
+			require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+			var body apitypes.ErrorResponse
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+			assert.Equal(t, apitypes.ErrCodeInvalidRequest, body.ErrorCode)
+			assert.Equal(t, "pull schema failed: "+refusal, body.Error)
+			assert.NotContains(t, w.Body.String(), "db.internal.example")
+		})
+	}
 }

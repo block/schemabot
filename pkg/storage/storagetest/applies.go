@@ -200,6 +200,66 @@ func TestApplies(t *testing.T, h Harness) {
 		assert.Equal(t, storage.DatabaseTypeVitess, latestOfAnyType.DatabaseType)
 	})
 
+	// A cancelled apply's artifact release is retried only while no later apply
+	// exists on the deployment it released. The lookup finds the first apply
+	// created after it on that deployment, whether the later apply names the
+	// deployment itself or runs an operation there, and ignores earlier applies,
+	// other deployments, and other environments.
+	t.Run("GetNextOnDeployment_MatchesTheApplyOrAnOperation", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "next_db", storage.DatabaseTypePostgres)
+		create := func(identifier, environment, deployment string) *storage.Apply {
+			apply := &storage.Apply{
+				ApplyIdentifier: identifier,
+				LockID:          lock.ID,
+				Database:        "next_db",
+				DatabaseType:    storage.DatabaseTypePostgres,
+				Environment:     environment,
+				Deployment:      deployment,
+				State:           state.Apply.Completed,
+			}
+			id, err := store.Applies().Create(ctx, apply)
+			require.NoError(t, err)
+			apply.ID = id
+			return apply
+		}
+		create("apply_next_earlier", "staging", "primary")
+		cancelled := create("apply_next_cancelled", "staging", "primary")
+		create("apply_next_other_deployment", "staging", "replica")
+		create("apply_next_other_environment", "production", "primary")
+
+		none, err := store.Applies().GetNextOnDeployment(ctx, cancelled, "primary")
+		require.NoError(t, err)
+		assert.Nil(t, none, "only earlier applies and other targets exist")
+
+		later := &storage.Apply{
+			ApplyIdentifier: "apply_next_operation",
+			LockID:          lock.ID,
+			Database:        "next_db",
+			DatabaseType:    storage.DatabaseTypePostgres,
+			Environment:     "staging",
+			Deployment:      "default",
+			State:           state.Apply.Completed,
+		}
+		task := newTask(later, "task_apply_next_operation", "users", time.Now())
+		op := &storage.ApplyOperation{Deployment: "primary", OperationKey: "primary", State: state.ApplyOperation.Completed}
+		laterID, err := store.Applies().CreateWithTasksAndOperations(ctx, later, []*storage.Task{task}, []*storage.ApplyOperation{op})
+		require.NoError(t, err)
+		create("apply_next_after", "staging", "primary")
+
+		next, err := store.Applies().GetNextOnDeployment(ctx, cancelled, "primary")
+		require.NoError(t, err)
+		require.NotNil(t, next)
+		assert.Equal(t, laterID, next.ID, "an operation on the deployment counts, and the first later apply wins")
+		assert.Equal(t, "apply_next_operation", next.ApplyIdentifier)
+
+		onReplica, err := store.Applies().GetNextOnDeployment(ctx, cancelled, "replica")
+		require.NoError(t, err)
+		require.NotNil(t, onReplica)
+		assert.Equal(t, "apply_next_other_deployment", onReplica.ApplyIdentifier)
+	})
+
 	// An operator walks the recent-applies list page by page, each page starting
 	// below the last apply the previous one showed, while a new apply is created
 	// between pages. Every apply that existed when the walk began is listed
@@ -2397,6 +2457,10 @@ func TestApplies(t *testing.T, h Harness) {
 		},
 		"GetLatestByDatabase_DBError": func(t *testing.T, store storage.ApplyStore) error {
 			_, err := store.GetLatestByDatabase(t.Context(), "db", storage.DatabaseTypeMySQL, "staging")
+			return err
+		},
+		"GetNextOnDeployment_DBError": func(t *testing.T, store storage.ApplyStore) error {
+			_, err := store.GetNextOnDeployment(t.Context(), &storage.Apply{ID: 1, Database: "db", DatabaseType: storage.DatabaseTypePostgres, Environment: "staging"}, "primary")
 			return err
 		},
 		"Update_DBError": func(t *testing.T, store storage.ApplyStore) error {

@@ -313,11 +313,18 @@ Whatever the provider, connect to the read-write primary through a direct or
 session-mode endpoint. This applies to every target and to SchemaBot's own
 storage:
 
-- **Targets.** A transaction-mode pooler can move a schema change's session
-  settings, such as its `statement_timeout`, onto another client's backend.
-  SchemaBot does not detect a pooler on a target DSN.
+- **Targets.** A transaction-mode or statement-mode pooler can move a schema
+  change's session settings, such as its `statement_timeout`, onto another
+  client's backend. SchemaBot refuses such a target when it plans or pulls,
+  and says which endpoint to use instead. A PgBouncer in session mode also
+  needs `lock_timeout`, `statement_timeout` and `extra_float_digits` in its
+  `ignore_startup_parameters`, and `IntervalStyle` too before PgBouncer 1.20.
+  Without them it refuses SchemaBot's login. A PgBouncer in transaction mode
+  with its defaults refuses the login the same way, so the refusal names both
+  fixes: the settings for a session-mode pooler, the endpoint for any other.
 - **Storage.** SchemaBot coordinates its instances with session-scoped
-  advisory locks. See [SchemaBot storage](#schemabot-storage).
+  advisory locks, so it refuses to start on a pooled storage DSN. See
+  [SchemaBot storage](#schemabot-storage).
 
 Your application keeps whatever pooling it already uses.
 
@@ -1033,10 +1040,26 @@ ones it leaves out.
 | Leaves out a live foreign key to a table the same plan drops | The table's drop is blocked, because the plan still counts the key as a reference from a table that stays, and that blocks the whole plan. Leave out the key in one pull request and delete the table's file in the next |
 | Moves a foreign key to a new name | The new key's `ADD CONSTRAINT ... NOT VALID` and `VALIDATE CONSTRAINT`, then the old key's `DROP CONSTRAINT`, so the rows stay checked throughout. All run, and the drop needs `--allow-unsafe` |
 | Changes a foreign key under the same name on a partitioned table, or in a plan that also drops or retypes a column | The old key would be dropped before the new one is in place, so the drop is blocked. Declare the changed key under a new name, or make the column change in its own pull request |
-| Has a foreign key into another namespace, or one that references its own table through a standalone unique index | Cannot be declared. The `DROP CONSTRAINT` is blocked, and so is the plan, until the key is removed from the database |
+| Has a foreign key into another namespace that has schema files, or one that references its own table through a standalone unique index | Cannot be declared. The `DROP CONSTRAINT` is blocked, and so is the plan, until the key is removed from the database |
 
-A file can declare a foreign key only when the referenced table already exists
-in the same namespace and the reference is unqualified. A table the same plan
+A foreign key into the file's own namespace is declared unqualified. One into
+a schema that has no schema files, such as the `auth` schema a hosting
+platform owns, is declared with the schema: `REFERENCES auth.users (id)`.
+`pull` writes both the same way. The plan reads the referenced table and never
+changes it.
+
+A key into another namespace that has schema files is refused, because a plan
+of that namespace could change the table under the key. Keep tables that
+reference each other in one namespace. "Has schema files" is decided for each
+plan: a namespace that `ignore_namespaces` leaves out of a plan counts as
+unmanaged in it, so the same key can plan in one environment and be refused in
+another, and onboarding a namespace later turns keys into it into refusals.
+
+A key into `public` is refused too, whether the file is in `public` or another
+namespace, because every plan reads `public` on its search path. Keep the
+referenced table in the file's own namespace.
+
+The referenced table must already exist on the target. A table the same plan
 creates does not count: create the referenced table first, then add the key.
 
 **How an added key runs.** Each step commits on its own:
@@ -1092,7 +1115,7 @@ Which tables depends on the case:
 
 | The foreign key | Tables skipped | Why |
 |---|---|---|
-| Crosses namespaces | Both | A file cannot reference a table in another namespace |
+| Crosses into another namespace the import manages, or into `public` | Both | A plan refuses a key into either |
 | Sits on a partition | The referenced table, with a reason that names the partition's key | A partition has no file of its own. Declare the key on the partitioned parent |
 | Sits on a table with no file of its own, such as one an extension owns | The referenced table | The key would be lost from the baseline |
 | References its own table through a standalone unique index | The referencing table | The file would declare the key before the index exists. Make the index an immediate `UNIQUE` constraint to pull it. A deferrable one does not count |
@@ -1196,7 +1219,7 @@ you select JSON output. Each PostgreSQL schema is a SchemaBot namespace.
 **Tables it cannot describe.** Some tables cannot round-trip through the
 schema file format. These include tables with:
 
-- A foreign key `pull` cannot write: into another namespace, on a partition,
+- A foreign key `pull` cannot write: into another namespace it pulls, on a partition,
   on a table with row-level security, or referencing its own table through a
   standalone unique index. See [Foreign keys](#foreign-keys)
 - Table inheritance, or `UNLOGGED`
@@ -1668,8 +1691,9 @@ bounds, and invalid indexes are described in their own words instead.
   key plans its `DROP CONSTRAINT`, which runs after you approve it with
   `--allow-unsafe`.
 - A namespace cannot be rolled back when one of its managed tables has a
-  foreign key to or from another namespace, or is referenced by a table the
-  plan does not manage.
+  foreign key into another namespace that has schema files, is referenced
+  from another schema, or is referenced by a table the plan does not manage.
+  A key into a schema without schema files is carried like any other.
 - A namespace cannot be rolled back when one of its managed tables holds a
   foreign key added `NOT VALID`. A schema file declares every key as
   validated, so rolling back would run a `VALIDATE` the forward apply never
@@ -1821,7 +1845,7 @@ A declined operation is refused at one of two layers:
 | `engine.DeferredCutoverSignalChecker.DeferredCutoverSignalExists` | Not applicable; not implemented | Direct DDL has no deferred cutover gate or durable table-swap signal. | [`pkg/engine/engine.go`](../pkg/engine/engine.go), [`pkg/engine/postgres/postgres.go`](../pkg/engine/postgres/postgres.go) |
 | `engine.ExternallyAuthoritativeProgress.ProgressIsExternallyAuthoritative` | Not applicable; not implemented | Progress is held in the engine instance's in-memory apply map, not in an external service that every instance can query authoritatively. | [`pkg/engine/postgres/apply.go`](../pkg/engine/postgres/apply.go) |
 | `engine.SynchronousWorkRegistration.RegistersWorkSynchronously` | Implemented; returns `true` | `Apply` claims the tracked progress entry before returning and has no remote provisioning phase. | [`pkg/engine/postgres/postgres.go`](../pkg/engine/postgres/postgres.go) |
-| `engine.CancelledArtifactReleaser.ReleaseCancelledArtifacts` | Implemented | PostgreSQL creates no copy tables. A cancelled `SET NOT NULL` can leave the helper `CHECK` its first step added, which rejects NULL writes until it is dropped, so the release drops each helper pg-sprite recognizes on the apply's tables that a task of the apply that ran added, through the checked drop, and names any it cannot drop with the statement that does. A helper the apply took over from an earlier run stays. An invalid concurrent index is removed by the cancel itself before it settles. | [`pkg/engine/postgres/cancelled_artifacts.go`](../pkg/engine/postgres/cancelled_artifacts.go), [`pkg/engine/postgres/cancel.go`](../pkg/engine/postgres/cancel.go) |
+| `engine.CancelledArtifactReleaser.ReleaseCancelledArtifacts` | Implemented | PostgreSQL creates no copy tables. A cancelled `SET NOT NULL` can leave the helper `CHECK` its first step added, which rejects NULL writes until it is dropped, so the release drops each helper pg-sprite recognizes on the apply's tables that a task of the apply that ran added, through the checked drop, and names any it cannot drop with the statement that does. When a transaction holding the table keeps the drop from getting its lock, SchemaBot retries it a minute later, then at doubling intervals up to every 30 minutes, until the helper is gone. Each deployment the apply ran on is retried on its own. A retry drops only the helper the cancel recorded: if a different constraint now has its name, it stays. Retrying stops once another apply is created on the same deployment, since that apply was planned with the helper there, and the apply log names the statement that drops it. Until the helper is gone, `progress` and the PR summary name it, what it rejects, and the statement that drops it. A helper the apply took over from an earlier run stays. An invalid concurrent index is removed by the cancel itself before it settles. | [`pkg/engine/postgres/cancelled_artifacts.go`](../pkg/engine/postgres/cancelled_artifacts.go), [`pkg/engine/postgres/cancel.go`](../pkg/engine/postgres/cancel.go), [`pkg/tern/local_artifact_release_retry.go`](../pkg/tern/local_artifact_release_retry.go) |
 | `engine.FailedArtifactReleaser.ReleaseFailedArtifacts` | Implemented | When rows break a validation and the apply fails for good, the `SET NOT NULL` helper `CHECK` that a task of the apply added stays on the table and rejects NULL writes. The release drops it the same way a cancel does, and leaves a helper that was there before the apply. A foreign key or `CHECK` the apply added `NOT VALID` and was still validating is dropped the same way, and one that was there before stays. | [`pkg/engine/postgres/cancelled_artifacts.go`](../pkg/engine/postgres/cancelled_artifacts.go) |
 | `engine.CancelledResumeStateReclaimer.ReclaimCancelledResumeState` | Not applicable; not implemented | Each statement runs in this process against the target directly; nothing is set up in a remote service ahead of the work that owns its teardown, so a cancel that lands between drives finds no stored resume state naming work to reclaim. | [`pkg/engine/engine.go`](../pkg/engine/engine.go), [`pkg/engine/postgres/apply.go`](../pkg/engine/postgres/apply.go) |
 | `engine.ControlResumeValidator.ValidateControlResumeState` | Not applicable; not implemented | Control requests use `ResumeState.MigrationContext` only as the in-memory apply key and have no opaque, operation-specific remote state to validate. | [`pkg/engine/postgres/apply.go`](../pkg/engine/postgres/apply.go), [`pkg/engine/postgres/cancel.go`](../pkg/engine/postgres/cancel.go) |

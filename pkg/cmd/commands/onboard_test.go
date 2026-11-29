@@ -1324,3 +1324,71 @@ func TestOnboardWritePlanSeparatesASkippedTablesLeftoverFile(t *testing.T) {
 	assert.Empty(t, strays, "the leftover file is not an absent table to restore")
 	assert.Equal(t, []string{filepath.Join(root, "public", "accounts.sql")}, withheldStrays)
 }
+
+// A PostgreSQL pull carries each enum type as its own schema file. Onboarding
+// writes it beside the table files, so a repository built from the files can
+// create the type before the table whose column uses it.
+func TestBuildOnboardWritePlanWritesPostgresEnumTypeFiles(t *testing.T) {
+	root := t.TempDir()
+	plan, err := buildOnboardWritePlan(root, &apitypes.PullSchemaResponse{
+		Database:    "shop",
+		Type:        "postgres",
+		Environment: "production",
+		TableCount:  1,
+		Namespaces: map[string]*apitypes.PulledNamespace{
+			"public": {
+				Tables:    map[string]string{"orders": "CREATE TABLE orders (id bigint PRIMARY KEY, status order_status NOT NULL);\n"},
+				EnumTypes: map[string]string{"order_status": "CREATE TYPE order_status AS ENUM ('pending', 'shipped');\n"},
+			},
+		},
+	}, client.PlanExclusions{})
+	require.NoError(t, err)
+	require.NoError(t, plan.write())
+
+	enumType, err := os.ReadFile(filepath.Join(root, "public", "order_status.sql"))
+	require.NoError(t, err)
+	assert.Equal(t, "CREATE TYPE order_status AS ENUM ('pending', 'shipped');\n", string(enumType))
+	assert.FileExists(t, filepath.Join(root, "public", "orders.sql"))
+	assert.NoFileExists(t, filepath.Join(root, "public", "schema.sql"))
+}
+
+// A namespace holding only enum types declares them, so it needs no empty
+// declaration to keep the namespace.
+func TestBuildOnboardWritePlanWritesAnEnumOnlyNamespace(t *testing.T) {
+	root := t.TempDir()
+	plan, err := buildOnboardWritePlan(root, &apitypes.PullSchemaResponse{
+		Database:    "shop",
+		Type:        "postgres",
+		Environment: "production",
+		Namespaces: map[string]*apitypes.PulledNamespace{
+			"public": {EnumTypes: map[string]string{"mood": "CREATE TYPE mood AS ENUM ('happy', 'sad');\n"}},
+		},
+	}, client.PlanExclusions{})
+	require.NoError(t, err)
+	require.NoError(t, plan.write())
+
+	assert.FileExists(t, filepath.Join(root, "public", "mood.sql"))
+	assert.NoFileExists(t, filepath.Join(root, "public", "schema.sql"))
+}
+
+// An enum type and a table whose names differ only in case would write two
+// files one case-insensitive filesystem holds as one, so onboarding refuses
+// before writing anything.
+func TestBuildOnboardWritePlanRefusesAnEnumTypeCollidingWithATable(t *testing.T) {
+	root := t.TempDir()
+	_, err := buildOnboardWritePlan(root, &apitypes.PullSchemaResponse{
+		Database:    "shop",
+		Type:        "postgres",
+		Environment: "production",
+		TableCount:  1,
+		Namespaces: map[string]*apitypes.PulledNamespace{
+			"public": {
+				Tables:    map[string]string{"Status": "CREATE TABLE \"Status\" (id bigint PRIMARY KEY);\n"},
+				EnumTypes: map[string]string{"status": "CREATE TYPE status AS ENUM ('on', 'off');\n"},
+			},
+		},
+	}, client.PlanExclusions{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "table or enum type in public")
+	assert.NoDirExists(t, filepath.Join(root, "public"))
+}

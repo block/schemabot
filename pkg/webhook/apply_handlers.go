@@ -1511,11 +1511,12 @@ func (h *Handler) unlockCommandCore(parent context.Context, issuedAt time.Time, 
 	// admin/operator for each affected database before any lock is released.
 	// Locks are not environment-scoped, so authorization is enforced per
 	// database without an environment.
-	client, err := h.actorAuthorizationClient(repo, pr, installationID, requestedBy, locks[0].DatabaseName, "", action.Unlock)
+	client, err := h.actorAuthorizationClient(repo, pr, installationID, requestedBy, locks[0].DatabaseName, "", action.Unlock, result.SuppressRetryComments)
 	if err != nil {
 		// The gate has already logged the client-creation failure and posted
-		// its best-effort authorization-unavailable comment; it fails closed
-		// for this delivery. A GitHub App resolution failure is deterministic
+		// its best-effort authorization-unavailable comment, unless a durable
+		// attempt withheld it for the driver's terminal answer; it fails
+		// closed for this delivery. A GitHub App resolution failure is deterministic
 		// per deployment config, so a re-drive reproduces it and the error is
 		// recorded on the delivery instead; any other cause (an installation
 		// token fetch, for example) may clear on a later attempt.

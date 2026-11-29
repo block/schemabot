@@ -86,8 +86,8 @@ const maxTablesInFilterError = 20
 // client-side projection over the API response: each namespace keeps only the
 // matching tables with their catalog entries and lint findings, a namespace
 // left with no match drops out entirely, and the table count reflects what
-// remains. Artifacts are namespace-scoped rather than per-table, so a
-// table-filtered pull omits them. A filter that matches no table in any
+// remains. Artifacts and enum types are namespace-scoped rather than
+// per-table, so a table-filtered pull omits them. A filter that matches no table in any
 // pulled namespace is an error, so a typo never reads as an empty but
 // successful pull.
 func filterPullSchemaTables(resp *apitypes.PullSchemaResponse, filter string) error {
@@ -124,6 +124,7 @@ func filterPullSchemaTables(resp *apitypes.PullSchemaResponse, filter string) er
 		ns.Tables = keptTables
 		ns.SkippedTables = matchedSkipped[name]
 		ns.Artifacts = nil
+		ns.EnumTypes = nil
 		if ns.NamespaceCatalog != nil {
 			ns.NamespaceCatalog.TableCount = int32(len(keptTables))
 		}
@@ -173,6 +174,11 @@ func filterPullTargetDivergence(resp *apitypes.PullSchemaResponse, needle string
 		}
 		kept := make([]apitypes.DivergedTable, 0, len(target.DivergedTables))
 		for _, table := range target.DivergedTables {
+			// The filtered schema carries no enum types, so neither does the
+			// divergence printed beside it.
+			if table.Kind != "" {
+				continue
+			}
 			if !strings.Contains(strings.ToLower(table.Table), needle) {
 				continue
 			}

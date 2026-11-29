@@ -73,6 +73,21 @@ func pgBouncerDSN(host, port, database string) string {
 // share or rotate backends, which is the behavior under test.
 func StartPostgresBehindPgBouncer(t *testing.T, database string, mode PgBouncerPoolMode) (pooledDSN, directDSN string) {
 	t.Helper()
+	return startPostgresBehindPgBouncer(t, database, mode, "")
+}
+
+// StartPostgresBehindPgBouncerIgnoring is StartPostgresBehindPgBouncer with
+// PgBouncer's ignore_startup_parameters set to ignored, a comma-separated list.
+// PgBouncer refuses a login that sends a startup parameter it neither tracks
+// nor ignores, so a client that sends its session settings that way reaches
+// the pool mode under test only once they are listed here.
+func StartPostgresBehindPgBouncerIgnoring(t *testing.T, database string, mode PgBouncerPoolMode, ignored string) (pooledDSN, directDSN string) {
+	t.Helper()
+	return startPostgresBehindPgBouncer(t, database, mode, ignored)
+}
+
+func startPostgresBehindPgBouncer(t *testing.T, database string, mode PgBouncerPoolMode, ignoredStartupParameters string) (pooledDSN, directDSN string) {
+	t.Helper()
 	ctx := t.Context()
 
 	nw, err := tcnetwork.New(ctx)
@@ -103,27 +118,31 @@ func StartPostgresBehindPgBouncer(t *testing.T, database string, mode PgBouncerP
 	directDSN, err = ContainerConnectionString(ctx, pg, "sslmode=disable")
 	require.NoError(t, err, "failed to get postgres connection string")
 
+	env := map[string]string{
+		"DB_HOST":     pgBouncerUpstreamAlias,
+		"DB_PORT":     "5432",
+		"DB_USER":     pgBouncerUser,
+		"DB_PASSWORD": pgBouncerPassword,
+		"DB_NAME":     database,
+		"POOL_MODE":   string(mode),
+		"LISTEN_PORT": pgBouncerPort,
+		"AUTH_TYPE":   "scram-sha-256",
+		// pgx prepares statements by default, which a transaction-mode
+		// pooler can only carry across backends when it tracks them
+		// itself. Without this the pooler fails the driver's queries
+		// outright instead of serving them from the wrong session,
+		// which is not the configuration operators actually run.
+		"MAX_PREPARED_STATEMENTS": "100",
+		"MAX_CLIENT_CONN":         "50",
+		"DEFAULT_POOL_SIZE":       "5",
+	}
+	if ignoredStartupParameters != "" {
+		env["IGNORE_STARTUP_PARAMETERS"] = ignoredStartupParameters
+	}
 	bouncer, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: testcontainers.ContainerRequest{
-			Image: pgBouncerImage,
-			Env: map[string]string{
-				"DB_HOST":     pgBouncerUpstreamAlias,
-				"DB_PORT":     "5432",
-				"DB_USER":     pgBouncerUser,
-				"DB_PASSWORD": pgBouncerPassword,
-				"DB_NAME":     database,
-				"POOL_MODE":   string(mode),
-				"LISTEN_PORT": pgBouncerPort,
-				"AUTH_TYPE":   "scram-sha-256",
-				// pgx prepares statements by default, which a transaction-mode
-				// pooler can only carry across backends when it tracks them
-				// itself. Without this the pooler fails the driver's queries
-				// outright instead of serving them from the wrong session,
-				// which is not the configuration operators actually run.
-				"MAX_PREPARED_STATEMENTS": "100",
-				"MAX_CLIENT_CONN":         "50",
-				"DEFAULT_POOL_SIZE":       "5",
-			},
+			Image:        pgBouncerImage,
+			Env:          env,
 			ExposedPorts: []string{pgBouncerPort + "/tcp"},
 			Networks:     []string{nw.Name},
 			// Readiness is gated on a real query through the pooler, not on the

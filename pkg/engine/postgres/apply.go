@@ -2663,6 +2663,7 @@ func executeReviewedDrop(ctx context.Context, pool *pgxpool.Pool, table prefligh
 		Concurrent: executor.ConcurrentBudget{Overall: optimisticStatementLimit},
 		Validate:   executor.ValidateBudget{LockTimeout: optimisticLockTimeout, Overall: optimisticStatementLimit},
 	}
+	change.markSingleTransactionStep()
 	if _, err := executor.RunSequenceAsStep(ctx, pool, table, []string{statement}, budget, executor.DefaultRetryPolicy(), change.adopts, nil, change.dropped, at); err != nil {
 		return fmt.Errorf("drop reviewed %s %q on PostgreSQL table %q: %w", change.dropped.Kind, change.dropped.Name, change.table, err)
 	}

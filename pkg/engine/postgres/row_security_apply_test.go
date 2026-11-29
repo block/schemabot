@@ -43,12 +43,12 @@ func TestValidateRowSecurityApply(t *testing.T) {
      document_id bigint REFERENCES documents (id)
  );
  `
-	// A schema-qualified reference is refused by ordinary admission, so this
+	// A schema-qualified table name is refused by ordinary admission, so this
 	// companion fails the apply check, and the error names its file.
-	const qualifiedReferenceCompanion = `
- CREATE TABLE orders (
+	const qualifiedNameCompanion = `
+ CREATE TABLE other.orders (
      id bigint PRIMARY KEY,
-     document_id bigint REFERENCES other.documents (id)
+     document_id bigint REFERENCES documents (id)
  );
  `
 	// Another table's row security declaration is the ordinary case for a
@@ -73,7 +73,7 @@ func TestValidateRowSecurityApply(t *testing.T) {
 		{name: "duplicate file", namespace: "public", table: "documents", definition: desired, duplicate: true, wantError: "multiple row security declarations"},
 		{name: "admitted ordinary companion", namespace: "public", table: "documents", definition: desired, companion: ordinaryCompanion},
 		{name: "admitted foreign-key companion", namespace: "public", table: "documents", definition: desired, companion: foreignKeyCompanion},
-		{name: "unsupported ordinary companion", namespace: "public", table: "documents", definition: desired, companion: qualifiedReferenceCompanion,
+		{name: "unsupported ordinary companion", namespace: "public", table: "documents", definition: desired, companion: qualifiedNameCompanion,
 			wantError: `parse schema file "orders.sql"`, wantErrorIs: pgstatement.ErrQualifiedName},
 		{name: "other table's row security companion", namespace: "public", table: "documents", definition: desired, companion: rowSecurityCompanion},
 		{name: "deferred cutover", namespace: "public", table: "documents", definition: desired, deferCutover: true, wantError: "do not support deferred cutover"},

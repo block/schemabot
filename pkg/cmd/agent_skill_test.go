@@ -340,6 +340,7 @@ var cliCommandKinds = map[string]cliKind{
 	"settings":   cliChangesSchemaBot,
 	"checks":     cliChangesSchemaBot,
 	"storage":    cliChangesSchemaBot,
+	"github":     cliChangesSchemaBot,
 	"serve":      cliRunsAServer,
 	"local":      cliRunsAServer,
 }

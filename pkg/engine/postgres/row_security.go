@@ -21,11 +21,18 @@ import (
 // Table-only definitions use the ordinary planner. Managed RLS definitions
 // are handled separately as atomic operations before reaching this function.
 // INV: RV-4 — refuse unsupported changes before apply admission.
-func planPostgresDefinition(ctx context.Context, pool *pgxpool.Pool, namespace string, desired statement.DesiredSchema) (plan.Report, string, error) {
+func planPostgresDefinition(ctx context.Context, pool *pgxpool.Pool, namespace string, desired statement.DesiredSchema, reachReader *foreignKeyReachReader) (plan.Report, string, error) {
+	reach, err := reachReader.read(ctx)
+	if err != nil {
+		return plan.Report{}, desired.Table(), fmt.Errorf("plan PostgreSQL table %q: %w", desired.Table(), err)
+	}
+	if err := reach.refuseUnreachable(namespace, desired); err != nil {
+		return plan.Report{}, desired.Table(), fmt.Errorf("plan PostgreSQL table %q: %w%s", desired.Table(), err, referencedTableRemedy(err))
+	}
 	// Table-only declarations manage structure, not row security. This keeps
 	// existing files and pre-RLS rollback baselines compatible; the ordinary
 	// planner leaves live policies and settings unchanged.
-	report, err := diffplan.Plan(ctx, pool, diffplan.Request{Schema: namespace, Desired: desired})
+	report, err := diffplan.Plan(ctx, pool, diffplan.Request{Schema: namespace, Desired: desired, ForeignKeySchemas: reach.schemas()})
 	if err != nil {
 		return plan.Report{}, desired.Table(), fmt.Errorf("plan PostgreSQL table %q: %w%s", desired.Table(), err, referencedTableRemedy(err))
 	}
@@ -65,7 +72,8 @@ func planRowSecurityTableDefinition(ctx context.Context, pool *pgxpool.Pool, nam
 // planner refuses while it builds the table (a partition or inheritance
 // declaration, a constraint repeated within one file, an expression whose text
 // never settles), a change no ALTER can converge, a foreign key to a table the
-// target lacks, a statement of the file the server rejects while the planner
+// target lacks or a schema the plan may not reach (see foreignKeyReach), a
+// statement of the file the server rejects while the planner
 // builds the table on its scratch schema (a duplicate name, a type with no
 // operator class for its index, a column that does not exist), policies that
 // read each other back, and the parser's own
@@ -92,6 +100,11 @@ func plannerRefusal(namespace, filename string, err error) error {
 		errors.Is(err, schemadiff.ErrExpressionUnsettled),
 		errors.Is(err, schemadiff.ErrUnsupportedChange),
 		errors.Is(err, schemadiff.ErrReferencedTableNotFound),
+		errors.Is(err, schemadiff.ErrForeignKeySchemaNotAllowed),
+		errors.Is(err, statement.ErrForeignKeyIntoSystemSchema),
+		errors.Is(err, errForeignKeyIntoManagedNamespace),
+		errors.Is(err, errForeignKeyIntoReservedSchema),
+		errors.Is(err, errForeignKeyIntoMissingSchema),
 		errors.Is(err, schemadiff.ErrDesiredStatementRejected),
 		errors.Is(err, executor.ErrPolicyRecursion),
 		errors.As(err, new(*removedRowSecurityError)):

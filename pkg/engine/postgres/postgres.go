@@ -336,6 +336,9 @@ func openTargetPool(ctx context.Context, creds *engine.Credentials) (*pgxpool.Po
 	pool, err := dbconn.NewPool(ctx, poolCfg)
 	if err != nil {
 		utils.CloseAndLog(db)
+		if refusal := sessionEndpointRefusal(err); refusal != nil {
+			return nil, nil, refusal
+		}
 		return nil, nil, fmt.Errorf("open pg-sprite pool: %w", err)
 	}
 	return pool, func() {
@@ -359,6 +362,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 	if err != nil {
 		return nil, err
 	}
+	reach := newForeignKeyReachReader(pool, namespaces)
 	result := &engine.PlanResult{}
 	for _, namespace := range namespaces {
 		ns := req.SchemaFiles[namespace]
@@ -444,7 +448,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 				if err := removedRowSecurity.check(ctx, desired.Table()); err != nil {
 					return nil, plannerRefusal(namespace, filename, err)
 				}
-				report, table, err = planPostgresDefinition(ctx, pool, namespace, desired)
+				report, table, err = planPostgresDefinition(ctx, pool, namespace, desired, reach)
 				if err != nil {
 					return nil, plannerRefusal(namespace, filename, err)
 				}
@@ -511,7 +515,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 			// Only a namespace with changes needs a rollback baseline, so
 			// the render is paid once per changed namespace rather than for
 			// every namespace the schema files declare.
-			schemaChange.OriginalFiles, schemaChange.RollbackBlockers, err = captureOriginalFiles(ctx, pool, req.Database, namespace, desiredTables, rowSecurityTables, ignored)
+			schemaChange.OriginalFiles, schemaChange.RollbackBlockers, err = captureOriginalFiles(ctx, pool, req.Database, namespace, desiredTables, rowSecurityTables, ignored, reach)
 			schemaChange.OriginalFilesCaptured = len(schemaChange.RollbackBlockers) == 0
 			if err != nil {
 				return nil, err
@@ -573,8 +577,12 @@ func refuseTableDeclaredTwice(namespace string, files map[string]pgstatement.Des
 // not, so its cost grows with the namespace rather than with the change; the
 // introspections run concurrently within the pool's ceiling, so the wall
 // time grows more slowly than the table count does.
-func captureOriginalFiles(ctx context.Context, pool *pgxpool.Pool, database, namespace string, declared, rowSecurityDeclared map[string]bool, ignored engine.IgnoredTables) (files map[string]string, blockers []engine.RollbackBlocker, err error) {
-	originalTables, renderErrors, err := renderPostgresTables(ctx, pool, database, namespace, rollbackBaseline(declared, rowSecurityDeclared, ignored))
+func captureOriginalFiles(ctx context.Context, pool *pgxpool.Pool, database, namespace string, declared, rowSecurityDeclared map[string]bool, ignored engine.IgnoredTables, reachReader *foreignKeyReachReader) (files map[string]string, blockers []engine.RollbackBlocker, err error) {
+	reach, err := reachReader.read(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("capture original PostgreSQL schema in namespace %q: %w", namespace, err)
+	}
+	originalTables, renderErrors, err := renderPostgresTables(ctx, pool, database, namespace, rollbackBaseline(declared, rowSecurityDeclared, ignored, reach.schemas()))
 	if err != nil {
 		return nil, nil, fmt.Errorf("capture original PostgreSQL schema in namespace %q: %w", namespace, err)
 	}
@@ -1971,7 +1979,7 @@ func droppedConstraintReason(name, table, definition string) string {
 	case strings.HasPrefix(definition, "UNIQUE "):
 		return fmt.Sprintf("statement drops unique constraint %s from table %s: rows written after the drop are not checked against %s, so they can repeat its values, and adding it back fails once any do", findingName(name), findingName(table), def)
 	case strings.HasPrefix(definition, "FOREIGN KEY "):
-		return fmt.Sprintf("statement drops foreign key %s from table %s: rows written after the drop are not checked against %s, so they can point at rows that do not exist", findingName(name), findingName(table), def)
+		return fmt.Sprintf("statement drops foreign key %s from table %s: rows written after the drop are not checked against %s, so they can point at rows that do not exist. To keep the key, declare it in the table's schema file, or run pull to write the file with it", findingName(name), findingName(table), def)
 	case strings.HasPrefix(definition, "CHECK "):
 		return fmt.Sprintf("statement drops check constraint %s from table %s: rows written after the drop are not checked against %s", findingName(name), findingName(table), def)
 	default:
