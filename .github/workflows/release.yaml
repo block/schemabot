@@ -48,15 +48,20 @@ jobs:
     needs: release
     runs-on: ubuntu-latest
     permissions: {}
+    # A failed formula update shows on this job without marking the release
+    # workflow as failed; the release itself has already published.
+    continue-on-error: true
     steps:
       - name: Create a block/homebrew-tap token
         id: tap-token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # actions/create-github-app-token@v3.3.0
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         with:
           app-id: ${{ secrets.BLOCK_HOMEBREW_TAP_APP_ID }}
           private-key: ${{ secrets.BLOCK_HOMEBREW_TAP_PRIVATE_KEY }}
           owner: block
           repositories: homebrew-tap
+          # Dispatching bump-formula.yaml needs only actions: write on the tap.
+          permission-actions: write
 
       - name: Trigger the formula bump
         env:
