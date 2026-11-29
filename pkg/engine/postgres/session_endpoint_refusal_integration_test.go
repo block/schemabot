@@ -77,3 +77,32 @@ func TestEnginePlansAndPullsATargetBehindASessionPooler(t *testing.T) {
 		&ternv1.PullSchemaRequest{Database: database, Type: "postgres", Environment: "test", Namespace: "public"})
 	require.NoError(t, err)
 }
+
+// A session-mode PgBouncer with its default ignore_startup_parameters refuses
+// the lock and statement timeouts SchemaBot sends at login. Plan and pull both
+// refuse the target with text that names the settings to add to that list,
+// and nothing from the connection error, so the pooler's host stays out of
+// what the owner reads.
+func TestEngineNamesTheSettingsASessionPoolerRefuses(t *testing.T) {
+	const database = "session_pooled_default_target"
+	pooledDSN, _ := testutil.StartPostgresBehindPgBouncerIgnoring(t, database, testutil.PgBouncerSessionPooling, "extra_float_digits")
+	pooled, err := url.Parse(pooledDSN)
+	require.NoError(t, err)
+	files := schema.SchemaFiles{"public": {Files: map[string]string{"accounts.sql": "CREATE TABLE accounts (id bigint PRIMARY KEY);"}}}
+
+	assertRefused := func(t *testing.T, err error) {
+		t.Helper()
+		refusal, ok := errors.AsType[*engine.PlanRefusedError](err)
+		require.True(t, ok, "want a refusal, got %v", err)
+		text, _ := refusal.AuthoredText()
+		assert.Equal(t, refusedStartupParameterRefusal, text)
+		assert.NotContains(t, text, pooled.Hostname())
+	}
+
+	_, err = New().Plan(t.Context(), &engine.PlanRequest{Database: database, SchemaFiles: files, Credentials: &engine.Credentials{DSN: pooledDSN}})
+	assertRefused(t, err)
+
+	_, err = NewForTarget(0, 0, database, &engine.Credentials{DSN: pooledDSN}).PullSchema(t.Context(),
+		&ternv1.PullSchemaRequest{Database: database, Type: "postgres", Environment: "test", Namespace: "public"})
+	assertRefused(t, err)
+}

@@ -2484,6 +2484,17 @@ func executeOptimistic(ctx context.Context, conn targetConn, change nativeApply,
 	}
 	defer pool.Close()
 
+	if change.rowSecurity != nil {
+		// The plan resolved the file's names against the target's extension
+		// schemas, and the reviewed statements carry them, so the apply
+		// resolves them the same way.
+		widened, err := withTargetExtensionSchemasRLS(ctx, pool, change.namespace, *change.rowSecurity)
+		if err != nil {
+			return fmt.Errorf("apply table %q.%q with its row security: %w", change.namespace, change.table, err)
+		}
+		change.rowSecurity = &widened
+	}
+
 	if change.rowSecurity != nil && change.createsTable {
 		_, err := executor.ExecuteReviewedCreateWithRowSecurity(ctx, pool, change.namespace, tableOwner, *change.rowSecurity, change.reviewedSecurity, executor.Budget{
 			LockTimeout: optimisticLockTimeout, StatementTimeout: optimisticStatementLimit,
@@ -2807,6 +2818,12 @@ func executeCreate(ctx context.Context, pool *pgxpool.Pool, change nativeApply, 
 	desired, err := pgstatement.ParseDesired(strings.Join(unqualified, ";\n"))
 	if err != nil {
 		return fmt.Errorf("parse planned CREATE TABLE for table %q: %w", change.table, err)
+	}
+	// The plan resolved the file's unqualified names against the target's
+	// extension schemas, so the create resolves them the same way.
+	desired, err = withTargetExtensionSchemas(ctx, pool, change.namespace, desired)
+	if err != nil {
+		return fmt.Errorf("create table %q: %w", change.table, err)
 	}
 	role, err := preflight.CheckCreatePrivilegesAs(ctx, pool, change.namespace, tableOwner)
 	if err != nil {

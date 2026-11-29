@@ -2814,7 +2814,8 @@ func TestEngineApplyConcurrentIndexRecoveryFailureIsNotCompletion(t *testing.T) 
 	assert.Equal(t, "refused", progress.Metadata["phase"])
 	assert.False(t, progress.Retryable, "a build the table's rows violate fails the same way on every rerun")
 	assert.Equal(t, `index "public"."orders_ref_key" was not built: rows duplicate its key (23505), and its invalid leftover was dropped; `+
-		`correct the rows, then re-run`, progress.ErrorMessage)
+		`correct the rows, then re-run; list them with `+
+		"`"+`SELECT "ref", count(*) FROM "public"."orders" WHERE "ref" IS NOT NULL GROUP BY "ref" HAVING count(*) > 1 LIMIT 20`+"`", progress.ErrorMessage)
 	assert.NotContains(t, progress.ErrorMessage, "ref-collision", "the server's unique-violation text never reaches the operator surface")
 	assertNoInvalidIndexOn(t, db, "orders")
 }
@@ -2839,7 +2840,8 @@ func TestEngineApplyConcurrentUniqueIndexOnDuplicateRowsDropsItsLeftover(t *test
 	assert.Equal(t, "refused", progress.Metadata["phase"])
 	assert.False(t, progress.Retryable)
 	assert.Equal(t, `index "public"."products_sku_key" was not built: rows duplicate its key (23505), and its invalid leftover was dropped; `+
-		`correct the rows, then re-run`, progress.ErrorMessage)
+		`correct the rows, then re-run; list them with `+
+		"`"+`SELECT (lower(sku)), count(*) FROM "public"."products" WHERE (lower(sku)) IS NOT NULL GROUP BY (lower(sku)) HAVING count(*) > 1 LIMIT 20`+"`", progress.ErrorMessage)
 	assertNoInvalidIndexOn(t, db, "products")
 
 	_, err = db.ExecContext(t.Context(), "INSERT INTO public.products (id, sku) VALUES (3, 'Sku-1')")

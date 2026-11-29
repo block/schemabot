@@ -14,7 +14,17 @@ import (
 const pooledTargetRefusal = "the connection to the target does not keep one PostgreSQL session, which is how a transaction-mode or statement-mode connection pooler behaves " +
 	"(PgBouncer in transaction mode, or a hosted platform's pooled endpoint). SchemaBot keeps its lock and statement timeouts on that session, so it does not run through one. " +
 	"Point the target's DSN at the direct endpoint or a session-mode endpoint (on hosted PostgreSQL usually the same host on a different port; " +
-	"a PgBouncer in session mode also needs lock_timeout, statement_timeout and extra_float_digits in its ignore_startup_parameters), then try again"
+	"a PgBouncer in session mode also needs lock_timeout, statement_timeout and extra_float_digits in its ignore_startup_parameters, " +
+	"and IntervalStyle too before PgBouncer 1.20), then try again"
+
+// refusedStartupParameterRefusal is what an owner reads when a pooler in front
+// of the target refuses a setting SchemaBot sends at login. A session-mode
+// PgBouncer does this unless its ignore_startup_parameters lists the setting,
+// so the refusal names the list it needs. SchemaBot sets each setting again
+// once connected, so ignoring them at login loses nothing.
+const refusedStartupParameterRefusal = "the connection pooler in front of the target refused a setting SchemaBot sends when it connects. " +
+	"Add lock_timeout, statement_timeout and extra_float_digits to the pooler's ignore_startup_parameters " +
+	"(and IntervalStyle too on PgBouncer older than 1.20), or point the target's DSN at the direct endpoint, then try again"
 
 // sessionEndpointRefusal turns pg-sprite's refusal of a connection that does
 // not keep one session into a refusal the owner reads, and returns nil for
@@ -22,9 +32,17 @@ const pooledTargetRefusal = "the connection to the target does not keep one Post
 // endpoint is a transaction-mode or statement-mode pooler, and every retry
 // meets the same endpoint, so the answer is the owner's to act on rather than
 // a server fault to retry.
+//
+// A pooler that refuses a startup parameter is a different fault with a
+// different fix, the pooler's ignore_startup_parameters, so it gets its own
+// text.
 func sessionEndpointRefusal(err error) error {
-	if !errors.Is(err, dbconn.ErrNoSessionAffinity) && !errors.Is(err, dbconn.ErrSessionSettingsDiscarded) {
+	switch {
+	case errors.Is(err, dbconn.ErrStartupParameterRefused):
+		return &engine.PlanRefusedError{Err: engine.OperatorErrorf(err, "%s", refusedStartupParameterRefusal)}
+	case errors.Is(err, dbconn.ErrNoSessionAffinity), errors.Is(err, dbconn.ErrSessionSettingsDiscarded):
+		return &engine.PlanRefusedError{Err: engine.OperatorErrorf(err, "%s", pooledTargetRefusal)}
+	default:
 		return nil
 	}
-	return &engine.PlanRefusedError{Err: engine.OperatorErrorf(err, "%s", pooledTargetRefusal)}
 }

@@ -318,7 +318,9 @@ storage:
   client's backend. SchemaBot refuses such a target when it plans or pulls,
   and says which endpoint to use instead. A PgBouncer in session mode also
   needs `lock_timeout`, `statement_timeout` and `extra_float_digits` in its
-  `ignore_startup_parameters`.
+  `ignore_startup_parameters`, and `IntervalStyle` too before PgBouncer 1.20.
+  Without them it refuses SchemaBot's login, and SchemaBot names the settings
+  to add.
 - **Storage.** SchemaBot coordinates its instances with session-scoped
   advisory locks, so it refuses to start on a pooled storage DSN. See
   [SchemaBot storage](#schemabot-storage).
