@@ -331,7 +331,7 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 					return client.ForceReleaseLock(ep, cfg.Database, cfg.Type, existingLock.ID)
 				})
 				if errors.Is(err, client.ErrLockReplaced) {
-					return errLockReplacedSinceChecked(cfg.Database, cfg.Type, "nothing was applied", err)
+					return errLockReplacedSinceChecked(ep, cfg.Database, cfg.Type, "nothing was applied", cmd.Output != OutputFormatJSON, err)
 				}
 				if err != nil {
 					return fmt.Errorf("force release lock: %w", err)
