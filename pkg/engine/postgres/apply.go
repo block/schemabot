@@ -679,8 +679,9 @@ func (e *Engine) runOptimisticApply(ctx context.Context, conn targetConn, change
 		logger.Error("PostgreSQL concurrent index build left or found an invalid index",
 			"namespace", change.namespace, "table", change.table,
 			"index_schema", invalidErr.Schema, "index", invalidErr.Index, "error", err)
-		result := progressResult(engine.StateFailed, "failed", started, change,
-			withDuplicateRows(invalidIndexDetail(invalidErr), invalidErr, change.failedStep(err)))
+		cause, remedy := invalidIndexAdvice(invalidErr, nil, "")
+		detail := detailWithFinder(cause, duplicateRowsFinder(invalidErr, change.failedStep(err)), clauseSeparator+remedy)
+		result := progressResult(engine.StateFailed, "failed", started, change, detail)
 		result.Retryable = invalidIndexRetryable(invalidErr)
 		publish(result)
 		return
@@ -696,7 +697,10 @@ func (e *Engine) runOptimisticApply(ctx context.Context, conn targetConn, change
 			append([]any{"namespace", change.namespace, "table", change.table, "reason", r.reason, "error", err}, catalogErrorLogAttrs(err)...)...)
 		detail := recoveryContextDetail(err, r.detail)
 		if errors.As(err, &invalidErr) {
-			detail = withDuplicateRows(detail, invalidErr, change.failedStep(err))
+			if finder := duplicateRowsFinder(invalidErr, change.failedStep(err)); finder != "" {
+				cause, remedy := r.clauses(err)
+				detail = detailWithFinder(recoveryLead(err)+cause, finder, remedy)
+			}
 		}
 		publish(progressResult(engine.StateFailed, "refused", started, change, detail))
 		return
@@ -1362,18 +1366,18 @@ func quarantinedNames(skipped []executor.QuarantinedIndex) string {
 	return strings.Join(names, ", ")
 }
 
-// withDuplicateRows adds to an index build's failure the query that lists
-// the duplicate keys, when the build failed because existing rows duplicate
-// the key of the unique index it builds.
-func withDuplicateRows(detail string, invalidErr *executor.InvalidIndexError, step failedStep) string {
+// duplicateRowsFinder is the query that lists the duplicate keys when an
+// index build failed because existing rows duplicate the key of the unique
+// index it builds, or "" for any other failure.
+func duplicateRowsFinder(invalidErr *executor.InvalidIndexError, step failedStep) string {
 	if invalidErr.Code() != executor.CodeDataFault {
-		return detail
+		return ""
 	}
 	rows, ok := findViolatingRows(invalidErr.Build, step)
-	if !ok || rows.fault != rowFaultDuplicateKey || rows.query == "" {
-		return detail
+	if !ok || rows.fault != rowFaultDuplicateKey {
+		return ""
 	}
-	return detailWithFinder(detail, rows.query, "")
+	return rows.query
 }
 
 // dataFaultRows says how the rows broke the index, by the SQLSTATE the
@@ -1497,19 +1501,27 @@ func classifyRefusal(err error, table string) *refusal {
 // TABLE is told to re-plan, because the plan that produced the sequence no
 // longer matches the target.
 func (r *refusal) compose(err error) {
-	clauses := []string{r.cause}
+	cause, remedy := r.clauses(err)
+	r.detail = sanitizeReasonText(cause + remedy)
+}
+
+// clauses splits the detail compose builds where a finder query goes: the
+// cause with the failed step's clause, and the remedy with the separator in
+// front of it, or "" when the refusal has none.
+func (r *refusal) clauses(err error) (cause, remedy string) {
+	cause = r.cause
 	if clause := sequenceStepClause(err); clause != "" {
-		clauses = append(clauses, clause)
+		cause += clauseSeparator + clause
 	}
-	remedy := r.remedy
+	remedy = r.remedy
 	var stepErr *executor.SequenceStepError
 	if remedy == "" && errors.As(err, &stepErr) && stepErr.Step > 1 {
 		remedy = replanRemedy
 	}
 	if remedy != "" {
-		clauses = append(clauses, remedy)
+		remedy = clauseSeparator + remedy
 	}
-	r.detail = sanitizeReasonText(strings.Join(clauses, clauseSeparator))
+	return cause, remedy
 }
 
 const (

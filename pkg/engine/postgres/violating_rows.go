@@ -74,6 +74,11 @@ func findViolatingRows(err error, step failedStep) (violatingRows, bool) {
 	if !errors.As(err, &pgErr) {
 		return violatingRows{}, false
 	}
+	switch pgErr.Code {
+	case sqlstateUniqueViolation, sqlstateForeignKeyViolation, sqlstateCheckViolation, sqlstateNotNullViolation:
+	default:
+		return violatingRows{}, false
+	}
 	check, checks := stepRowCheck(step)
 	switch pgErr.Code {
 	case sqlstateUniqueViolation:

@@ -292,18 +292,34 @@ func sanitizeCellError(msg string) string {
 // as inline code, which notifies nobody; a code span the message already holds
 // is left as written, since a mention inside it is already inert.
 //
-// The message is HTML-escaped first and the mentions are written afterwards, so
-// the markup added for a mention is never escaped and a character reference such
-// as &#64; becomes the text "&amp;#64;" instead of the @ it names. Escaping
-// leaves backticks alone, so the code spans found in the escaped text are the
-// ones in the original. A backslash before a backtick is kept, so an escaped
-// backtick opens no span here, as it opens none on GitHub.
+// Text outside a code span is HTML-escaped and its mentions are written
+// afterwards, so the markup added for a mention is never escaped and a
+// character reference such as &#64; becomes the text "&amp;#64;" instead of
+// the @ it names. A code span on one line is left as written: GitHub shows a
+// code span's text literally and decodes no character reference in it, so
+// escaping would show `count(*) &gt; 1` where a query the operator pastes
+// needs `count(*) > 1`. A span that runs across lines is escaped, since a
+// continuation line that starts with markup would open an HTML block before
+// the span is read. Escaping leaves backticks alone, so spans are found the
+// same way in either text. A backslash before a backtick is kept, so an
+// escaped backtick opens no span here, as it opens none on GitHub.
 //
 // Every renderer that puts an error message into PR comment markdown goes
 // through this function, so a new one has one place to get mention handling
 // from (AV-8).
 func errorDetailMarkdown(sanitized string) string {
-	return mapOutsideCodeSpans(html.EscapeString(sanitized), true, codeMentionTags)
+	return mapCodeSpans(sanitized, true, func(prose string) string {
+		return codeMentionTags(html.EscapeString(prose))
+	}, escapeMultilineCodeSpan)
+}
+
+// escapeMultilineCodeSpan HTML-escapes a code span that runs across lines and
+// leaves a span on one line as written.
+func escapeMultilineCodeSpan(span string) string {
+	if strings.Contains(span, "\n") {
+		return html.EscapeString(span)
+	}
+	return span
 }
 
 // quoteBlockLines keeps a multi-line message inside a Markdown blockquote by

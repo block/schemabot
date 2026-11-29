@@ -182,9 +182,9 @@ func TestEngineApplyPartitionedUniqueIndexOnDuplicateRowsDropsThePartitionsLefto
 	// so the detail is matched around it; the partition it names is where
 	// the rows to correct are.
 	assert.Regexp(t, `^index "public"\."ledger_ref_key_p\d+" \("ledger_2026"\) was not built: rows duplicate its key \(23505\), `+
-		`and its invalid leftover was dropped; correct the rows, then re-run; list them with `+
+		`and its invalid leftover was dropped; list them with `+
 		"`"+`SELECT ref, day, count\(\*\) FROM public\.ledger WHERE ref IS NOT NULL AND day IS NOT NULL `+
-		`GROUP BY 1, 2 HAVING count\(\*\) > 1 LIMIT 20`+"`$", progress.ErrorMessage)
+		`GROUP BY 1, 2 HAVING count\(\*\) > 1 LIMIT 20`+"`; correct the rows, then re-run$", progress.ErrorMessage)
 	assertNoInvalidIndexOn(t, db, "ledger_2026")
 
 	_, err = db.ExecContext(t.Context(), "INSERT INTO public.ledger (ref, day) VALUES ('c', '2026-04-01'), ('c', '2026-04-01')")
