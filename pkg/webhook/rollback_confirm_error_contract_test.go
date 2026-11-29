@@ -11,6 +11,7 @@ import (
 
 	"github.com/block/schemabot/pkg/api"
 	ghclient "github.com/block/schemabot/pkg/github"
+	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/webhook/action"
 )
@@ -30,16 +31,60 @@ import (
 // guards, which are defensive against the concrete api.Service.
 
 // rollbackConfirmTestStorage provides the stores the rollback-confirm command
-// core touches: locks for the pinned-rollback resolution and release, and
-// plans for loading the pinned rollback plan.
+// core touches: locks for the pinned-rollback resolution and release, plans
+// for loading the pinned rollback plan, and applies for checking whether that
+// plan already ran. A nil applies store reports that no plan has an apply.
 type rollbackConfirmTestStorage struct {
 	emptyStorage
-	locks storage.LockStore
-	plans storage.PlanStore
+	locks   storage.LockStore
+	plans   storage.PlanStore
+	applies storage.ApplyStore
 }
 
 func (s *rollbackConfirmTestStorage) Locks() storage.LockStore { return s.locks }
 func (s *rollbackConfirmTestStorage) Plans() storage.PlanStore { return s.plans }
+
+func (s *rollbackConfirmTestStorage) Applies() storage.ApplyStore {
+	if s.applies == nil {
+		return s.emptyStorage.Applies()
+	}
+	return s.applies
+}
+
+// rollbackConfirmTestApplyStore answers the already-ran lookup: the apply
+// stored for each plan row ID, or a read failure. It counts the lookups so a
+// test can prove the lookup never ran.
+type rollbackConfirmTestApplyStore struct {
+	emptyApplyStore
+	byPlan map[int64]*storage.Apply
+	err    error
+
+	lookups int
+}
+
+func (s *rollbackConfirmTestApplyStore) GetByPlan(_ context.Context, planID int64) (*storage.Apply, error) {
+	s.lookups++
+	if s.err != nil {
+		return nil, s.err
+	}
+	return s.byPlan[planID], nil
+}
+
+// priorRollbackApply is the apply an earlier rollback-confirm stored from the
+// pinned rollback plan, in the given state.
+func priorRollbackApply(applyState string) *storage.Apply {
+	plan := pinnedRollbackPlan()
+	return &storage.Apply{
+		ApplyIdentifier: "apply_rb1",
+		PlanID:          plan.ID,
+		Database:        plan.Database,
+		DatabaseType:    plan.DatabaseType,
+		Environment:     plan.Environment,
+		Repository:      plan.Repository,
+		PullRequest:     plan.PullRequest,
+		State:           applyState,
+	}
+}
 
 type rollbackConfirmTestLockStore struct {
 	storage.LockStore
@@ -258,6 +303,135 @@ func TestRollbackConfirmCommandCoreTransientFailuresAreRetryable(t *testing.T) {
 		assert.Equal(t, 1, lockStore.releaseCalls)
 		body := requireComment(t, comments, "release failure comment")
 		assert.Contains(t, body, "failed to release the lock")
+	})
+
+	// Whether the pinned plan already ran decides whether confirming it again
+	// would store a second apply, so a failed lookup runs nothing and stays
+	// retryable: a re-drive repeats the lookup.
+	t.Run("already-ran lookup failure is retryable", func(t *testing.T) {
+		client, mux := setupGitHubServer(t)
+		comments := recordComments(t, mux)
+		lockStore := &rollbackConfirmTestLockStore{locks: []*storage.Lock{pinnedRollbackLock()}}
+		st := pinnedRollbackStorage(lockStore, pinnedRollbackPlan())
+		st.applies = &rollbackConfirmTestApplyStore{err: errors.New("storage read failed")}
+		h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
+
+		retry, err := h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", rollbackConfirmCommand())
+
+		require.Error(t, err)
+		assert.True(t, retry, "an unanswered already-ran lookup must stay retryable, not become the command's answer")
+		assert.Zero(t, lockStore.releaseCalls, "nothing may be released while the lookup is unanswered")
+		body := requireComment(t, comments, "already-ran lookup failure comment")
+		assert.Contains(t, body, "SchemaBot could not check whether this rollback plan already ran in `staging`, so nothing ran. "+rollbackRetryAdvice)
+		assert.NotContains(t, body, "storage read failed")
+	})
+
+	// Under the durable driver the same failure posts nothing: the driver
+	// re-drives the command and answers once it settles.
+	t.Run("already-ran lookup failure under the durable driver posts nothing", func(t *testing.T) {
+		client, mux := setupGitHubServer(t)
+		comments := recordComments(t, mux)
+		st := pinnedRollbackStorage(&rollbackConfirmTestLockStore{locks: []*storage.Lock{pinnedRollbackLock()}}, pinnedRollbackPlan())
+		st.applies = &rollbackConfirmTestApplyStore{err: errors.New("storage read failed")}
+		h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
+		command := rollbackConfirmCommand()
+		command.SuppressRetryComments = true
+
+		retry, err := h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", command)
+
+		require.Error(t, err)
+		assert.True(t, retry, "the durable driver must re-drive an unanswered already-ran lookup")
+		assert.Empty(t, comments, "a retryable failure under the durable driver must not post")
+	})
+}
+
+// A rollback plan runs once. The lock keeps pinning the plan after its
+// rollback apply is stored, so a second rollback-confirm finds the same plan;
+// the answer names the apply the plan already produced and starts nothing.
+func TestRollbackConfirmCommandCoreAnswersAPlanThatAlreadyRan(t *testing.T) {
+	t.Run("plan still running is terminal and starts nothing", func(t *testing.T) {
+		client, mux := setupGitHubServer(t)
+		comments := recordComments(t, mux)
+		lockStore := &rollbackConfirmTestLockStore{locks: []*storage.Lock{pinnedRollbackLock()}}
+		st := pinnedRollbackStorage(lockStore, pinnedRollbackPlan())
+		applies := &rollbackConfirmTestApplyStore{byPlan: map[int64]*storage.Apply{20: priorRollbackApply(state.Apply.Running)}}
+		st.applies = applies
+		h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
+
+		retry, err := h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", rollbackConfirmCommand())
+
+		require.NoError(t, err)
+		assert.False(t, retry, "a plan that already produced an apply is the command's answer")
+		assert.Equal(t, 1, applies.lookups)
+		assert.Zero(t, lockStore.releaseCalls, "the running rollback still needs its lock")
+		assert.False(t, h.service.HasPendingObserver("orders", "default", "staging"),
+			"no observer may be registered for an apply the command did not start")
+		body := requireComment(t, comments, "already running comment")
+		assert.Contains(t, body, "## Rollback Already Running")
+		assert.Contains(t, body, "This rollback plan is already running as apply `apply_rb1`, so nothing new was started.")
+		assert.NotContains(t, body, "Rollback Started")
+	})
+
+	t.Run("plan that completed is terminal and starts nothing", func(t *testing.T) {
+		client, mux := setupGitHubServer(t)
+		comments := recordComments(t, mux)
+		lockStore := &rollbackConfirmTestLockStore{locks: []*storage.Lock{pinnedRollbackLock()}}
+		st := pinnedRollbackStorage(lockStore, pinnedRollbackPlan())
+		st.applies = &rollbackConfirmTestApplyStore{byPlan: map[int64]*storage.Apply{20: priorRollbackApply(state.Apply.Completed)}}
+		h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
+
+		retry, err := h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", rollbackConfirmCommand())
+
+		require.NoError(t, err)
+		assert.False(t, retry, "a plan that already ran is the command's answer")
+		assert.Zero(t, lockStore.releaseCalls)
+		body := requireComment(t, comments, "already ran comment")
+		assert.Contains(t, body, "## Rollback Already Ran")
+		assert.Contains(t, body, "This rollback plan already ran as apply `apply_rb1` and completed, so nothing new was started.")
+		assert.NotContains(t, body, "schemabot rollback")
+	})
+
+	t.Run("plan that failed is terminal and names a new rollback", func(t *testing.T) {
+		client, mux := setupGitHubServer(t)
+		comments := recordComments(t, mux)
+		lockStore := &rollbackConfirmTestLockStore{locks: []*storage.Lock{pinnedRollbackLock()}}
+		st := pinnedRollbackStorage(lockStore, pinnedRollbackPlan())
+		st.applies = &rollbackConfirmTestApplyStore{byPlan: map[int64]*storage.Apply{20: priorRollbackApply(state.Apply.Failed)}}
+		h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
+
+		retry, err := h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", rollbackConfirmCommand())
+
+		require.NoError(t, err)
+		assert.False(t, retry, "a plan that already ran is the command's answer")
+		assert.Zero(t, lockStore.releaseCalls)
+		body := requireComment(t, comments, "already ran comment")
+		assert.Contains(t, body, "## Rollback Already Ran")
+		assert.Contains(t, body, "This rollback plan already ran as apply `apply_rb1`, which ended `"+state.Apply.Failed+"`, so nothing new was started. "+
+			"To roll back again, run `schemabot rollback <apply-id> -e staging` to make a new rollback plan, then confirm it with `schemabot rollback-confirm -e staging`.")
+	})
+
+	// The lookup runs after the authorization gate, so an actor the gate blocks
+	// learns only that they are not authorized, never whether a rollback ran
+	// (AZ-4).
+	t.Run("unauthorized actor gets the authorization answer, not the lookup", func(t *testing.T) {
+		client, mux := setupGitHubServer(t)
+		comments := recordComments(t, mux)
+		st := pinnedRollbackStorage(&rollbackConfirmTestLockStore{locks: []*storage.Lock{pinnedRollbackLock()}}, pinnedRollbackPlan())
+		applies := &rollbackConfirmTestApplyStore{byPlan: map[int64]*storage.Apply{20: priorRollbackApply(state.Apply.Completed)}}
+		st.applies = applies
+		cfg := actorAuthTestConfig(true, func(cfg *api.ServerConfig) {
+			cfg.PRCommandAuthorization.AdminUsers = []string{"hubot"}
+		})
+		h := actorAuthStorageTestHandler(cfg, st, ghclient.NewInstallationClient(client, testLogger()))
+
+		retry, err := h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "mona", rollbackConfirmCommand())
+
+		require.NoError(t, err)
+		assert.False(t, retry)
+		assert.Zero(t, applies.lookups, "the already-ran lookup must not run for an actor the gate blocked")
+		body := requireComment(t, comments, "authorization block comment")
+		assert.Contains(t, body, "SchemaBot Command Not Authorized")
+		assert.NotContains(t, body, "apply_rb1")
 	})
 }
 

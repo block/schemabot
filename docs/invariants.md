@@ -949,10 +949,12 @@ There is no revival path from `failed`. Plans are diffs, so a fresh plan and app
 already-landed work, whereas a revival path would re-run stored DDL against a database that may
 have drifted since. A rollout whose `failed` verdict is corrected back to `running_degraded` (ST-1)
 is not revived: its failed operation stays failed and is never run again. *Enforced:* by absence
-and by one refusal. No write re-runs a failed operation, and the rollout projection is the only
+and by two refusals. No write re-runs a failed operation, and the rollout projection is the only
 write that moves a failed apply to an active state (ST-1); a start on a stopped apply whose
 operation holds a failed task is refused with that failure (`failedTaskRefusingStart`,
-`pkg/tern/local_control_resume.go`). An operation row carries no terminal-state guard in storage:
+`pkg/tern/local_control_resume.go`); and a rollback-confirm whose pinned rollback plan already
+produced an apply names that apply instead of storing another (`answerRollbackAlreadyConfirmed`,
+`pkg/webhook/rollback.go`). An operation row carries no terminal-state guard in storage:
 the lease fence of OW-2, not a state predicate, stops a drive that has ended or lost its lease from
 writing over a terminal operation (`operationWriteGuard`,
 `pkg/storage/internal/sqlstore/apply_operations.go`). For a drive that ended, the fence holds once

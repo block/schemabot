@@ -86,6 +86,10 @@ func (s *emptyApplyStore) GetByApplyIdentifier(ctx context.Context, applyIdentif
 	return nil, nil
 }
 
+func (s *emptyApplyStore) GetByPlan(context.Context, int64) (*storage.Apply, error) {
+	return nil, nil
+}
+
 func (s *emptyApplyStore) FindMissingSummaryComment(context.Context, time.Duration, int) ([]*storage.Apply, error) {
 	return nil, nil
 }

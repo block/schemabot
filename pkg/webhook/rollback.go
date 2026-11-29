@@ -11,6 +11,7 @@ import (
 	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/apitypes"
 	ghclient "github.com/block/schemabot/pkg/github"
+	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/webhook/action"
 	"github.com/block/schemabot/pkg/webhook/templates"
@@ -733,6 +734,15 @@ func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string
 		return false, nil
 	}
 
+	// A rollback plan runs once. The lock keeps pinning the plan after its
+	// rollback apply is stored, so a second rollback-confirm — a repeated
+	// comment, or a re-drive of this one — resolves the same plan and would
+	// store a second apply from it. The check runs after the authorization
+	// gate so it cannot tell an unauthorized actor whether a rollback ran.
+	if done, retry, err := h.answerRollbackAlreadyConfirmed(ctx, repo, pr, installationID, requestedBy, environment, rollbackPlan, result); done {
+		return retry, err
+	}
+
 	// If no changes remain, release the lock and notify. The release is
 	// conditioned on the observed pending plan so a newer same-owner intent
 	// acquired after the resolution above stays intact; a mismatch or missing
@@ -911,6 +921,42 @@ func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string
 	progressBody := formatProgressComment(apply, nil, nil, h.deploymentTenant(), freshProgressCommentCadence())
 	h.postInitialProgressComment(ctx, repo, pr, installationID, apply, progressBody)
 	return false, nil
+}
+
+// answerRollbackAlreadyConfirmed answers a rollback-confirm whose pinned
+// rollback plan already produced an apply, and reports done=true with the
+// command's disposition when it did. Nothing runs on that path: the answer
+// names the existing apply and is terminal. A failed lookup is also done: it
+// proves nothing either way, so the command stops before anything runs and
+// stays retryable. done=false means no apply exists for the plan and the
+// confirm proceeds.
+func (h *Handler) answerRollbackAlreadyConfirmed(ctx context.Context, repo string, pr int, installationID int64, requestedBy, environment string, plan *storage.Plan, result CommandResult) (done, retry bool, err error) {
+	existing, err := h.service.Storage().Applies().GetByPlan(ctx, plan.ID)
+	if err != nil {
+		h.logger.Error("rollback-confirm could not check whether the pinned rollback plan already ran; nothing ran",
+			"repo", repo, "pr", pr, "database", plan.Database, "database_type", plan.DatabaseType,
+			"environment", environment, "plan_id", plan.PlanIdentifier, "command", action.RollbackConfirm, "error", err)
+		if !result.SuppressRetryComments {
+			h.postCommandError(repo, pr, installationID, action.RollbackConfirm, environment, requestedBy,
+				fmt.Sprintf("SchemaBot could not check whether this rollback plan already ran in `%s`, so nothing ran. %s", environment, rollbackRetryAdvice))
+		}
+		return true, true, fmt.Errorf("rollback-confirm command look up apply for rollback plan %s %s#%d: %w", plan.PlanIdentifier, repo, pr, err)
+	}
+	if existing == nil {
+		return false, false, nil
+	}
+	h.logger.Info("rollback-confirm found that the pinned rollback plan already produced an apply; nothing new was started",
+		append(existing.LogAttrs(), "command", action.RollbackConfirm, "plan_id", plan.PlanIdentifier)...)
+	h.postComment(repo, pr, installationID, templates.RenderRollbackAlreadyConfirmed(templates.RollbackAlreadyConfirmedData{
+		Database:    plan.Database,
+		Environment: environment,
+		ApplyID:     existing.ApplyIdentifier,
+		State:       existing.State,
+		Finished:    state.IsTerminalApplyState(existing.State),
+		Completed:   state.IsState(existing.State, state.Apply.Completed),
+		Tenant:      h.deploymentTenant(),
+	}))
+	return true, false, nil
 }
 
 // blockRollbackUnsafeWithoutOptIn posts the unsafe-changes refusal and reports
