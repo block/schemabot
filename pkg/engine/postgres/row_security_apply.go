@@ -228,6 +228,7 @@ var rowSecurityShapePhrases = []struct {
 	{schemadiff.ErrUnrenderableUnattachedIndex, "it is a partitioned table with an index that is not attached on every partition"},
 	{schemadiff.ErrUnrenderablePartitionedRowSecurity, "it is a partitioned table"},
 	{schemadiff.ErrUnrenderableRowSecurity, "its row security settings are of a kind SchemaBot cannot compare yet"},
+	{schemadiff.ErrUnrenderableEncoding, "its definition holds text that is not valid UTF-8, such as bytes a SQL_ASCII database stores unconverted"},
 }
 
 // rowSecurityShapePhrase names the shape, or says only that the table's
