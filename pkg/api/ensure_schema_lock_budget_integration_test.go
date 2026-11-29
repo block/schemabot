@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"log/slog"
 	"sync"
 	"testing"
@@ -29,8 +30,12 @@ type expiringContext struct {
 	once sync.Once
 }
 
+// newExpiringContext also expires the context when parent ends, so a test that
+// ends early still stops the convergence it started.
 func newExpiringContext(parent context.Context) *expiringContext {
-	return &expiringContext{Context: parent, done: make(chan struct{})}
+	c := &expiringContext{Context: parent, done: make(chan struct{})}
+	context.AfterFunc(parent, c.expire)
+	return c
 }
 
 func (c *expiringContext) Done() <-chan struct{} { return c.done }
@@ -50,17 +55,25 @@ func (c *expiringContext) expire() { c.once.Do(func() { close(c.done) }) }
 // has been spent, which is what a queue long enough to consume the whole budget
 // looks like from the front of it. It spends the budget itself when the lock
 // wait begins, so the work before the wait, however slow the machine, never
-// races the budget. It embeds the real Postgres locker so the release the
-// caller defers runs the genuine statement.
+// races the budget. It records the wait it was asked for, and fails if the
+// spent budget does not reach the lock wait within ensureSchemaFinishDeadline.
+// It embeds the real Postgres locker so the release the caller defers runs the
+// genuine statement.
 type queueAtTheDeadlineLocker struct {
 	namedlock.Postgres
 	spendBudget func()
+	waited      *time.Duration
 }
 
-func (l queueAtTheDeadlineLocker) Acquire(ctx context.Context, _ *sql.Conn, _ string, _ time.Duration) (bool, error) {
+func (l queueAtTheDeadlineLocker) Acquire(ctx context.Context, _ *sql.Conn, _ string, wait time.Duration) (bool, error) {
+	*l.waited = wait
 	l.spendBudget()
-	<-ctx.Done()
-	return true, nil
+	select {
+	case <-ctx.Done():
+		return true, nil
+	case <-time.After(ensureSchemaFinishDeadline):
+		return false, errors.New("the spent convergence budget never reached the lock wait")
+	}
 }
 
 // A convergence that waits out its whole budget in the advisory-lock queue and
@@ -76,9 +89,11 @@ func TestEnsureSchemaPostgresRefusesALockGrantedWithNoBudgetLeft(t *testing.T) {
 	o := newEnsureSchemaOptions(WithDialect(schema.DialectPostgres))
 	parent := newExpiringContext(t.Context())
 
-	err := ensurePostgresSchema(parent, dsn, logger, o, queueAtTheDeadlineLocker{spendBudget: parent.expire})
+	var waited time.Duration
+	err := ensurePostgresSchema(parent, dsn, logger, o, queueAtTheDeadlineLocker{spendBudget: parent.expire, waited: &waited})
 
 	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Equal(t, o.convergenceTimeout, waited, "the lock wait is given the convergence's budget")
 	assert.Contains(t, err.Error(), "which the lock wait consumed")
 	assert.Contains(t, err.Error(), o.convergenceTimeout.String())
 	assert.Contains(t, logs.String(), "the wait consumed the whole budget")
