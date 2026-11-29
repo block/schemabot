@@ -323,6 +323,32 @@ func TestExitedDuringStartupIgnoresAnotherStartsFailure(t *testing.T) {
 	assert.Equal(t, "local runtime exited during startup: parse config file: field later not found (full log: "+filepath.Join(dir, "runtime.log")+")", err.Error())
 }
 
+// A runtime that exited with an error reports that error in status once its
+// lease is free, so an operator who missed the start's output still learns
+// why it stopped. A clean exit, or a manifest that cannot be read, reports the
+// state alone.
+func TestStatusReportsWhyAStoppedRuntimeExited(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.Chmod(dir, 0700))
+	manager := Manager{Dir: dir}
+	id := filepath.Base(dir)
+
+	require.NoError(t, writeJSON(filepath.Join(dir, "manifest.json"), Record{ID: id, Generation: "g", State: "failed", Failure: "parse config file: field later not found"}))
+	r, err := manager.Status(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, Record{ID: id, Generation: "g", State: "stopped", Failure: "parse config file: field later not found"}, r)
+
+	require.NoError(t, writeJSON(filepath.Join(dir, "manifest.json"), Record{ID: id, Generation: "g", State: "ready"}))
+	r, err = manager.Status(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, Record{ID: id, State: "stopped"}, r)
+
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "manifest.json"), []byte("{"), 0600))
+	r, err = manager.Status(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, Record{ID: id, State: "stopped"}, r)
+}
+
 // Run joins the errors that end it, such as a failed start and a failed
 // shutdown, one per line. The recorded reason is one line that keeps the
 // break between them.

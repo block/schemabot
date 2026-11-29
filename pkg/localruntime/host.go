@@ -43,7 +43,9 @@ func Run(ctx context.Context, dir, generation string, run func(context.Context, 
 	}
 	// This generation owns the manifest now. Record the error that ends it
 	// before the deferred close releases the lease, so a caller waiting on the
-	// lease reads it as soon as the lease is free.
+	// lease reads it as soon as the lease is free. "failed" means Run returned
+	// an error, at any point: a startup failure, or a shutdown that errored
+	// after a requested stop. It is not only a failed start.
 	defer func() {
 		if err != nil {
 			m.recordFailure(generation, err)

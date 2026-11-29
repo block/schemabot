@@ -248,6 +248,25 @@ func (m Manager) exitedDuringStartup(watched string) error {
 	return fmt.Errorf("local runtime exited during startup; inspect %s", path)
 }
 
+// stoppedRecord is the status of a runtime whose lease is free. When its last
+// generation recorded the error that ended it, the record carries that error
+// and generation, so an operator who missed the start's output still learns
+// why the runtime exited. A manifest that cannot be read leaves the state
+// alone: a stopped runtime's leftovers never make status fail.
+func (m Manager) stoppedRecord() Record {
+	stopped := Record{ID: filepath.Base(m.Dir), State: "stopped"}
+	r, err := m.record()
+	if err != nil {
+		slog.Debug("local runtime is stopped and its manifest could not be read; reporting the state alone", "runtime", stopped.ID, "error", err)
+		return stopped
+	}
+	if r.Failure != "" {
+		stopped.Generation = r.Generation
+		stopped.Failure = r.Failure
+	}
+	return stopped
+}
+
 // Status never starts a process, including when configuration or storage is gone.
 func (m Manager) Status(ctx context.Context) (Record, error) {
 	if _, err := os.Stat(m.Dir); os.IsNotExist(err) {
@@ -262,7 +281,7 @@ func (m Manager) Status(ctx context.Context) (Record, error) {
 	}
 	if free {
 		utils.CloseAndLog(lease)
-		return Record{ID: filepath.Base(m.Dir), State: "stopped"}, nil
+		return m.stoppedRecord(), nil
 	}
 	r, err := m.record()
 	if err != nil {
