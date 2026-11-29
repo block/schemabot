@@ -110,6 +110,11 @@ var (
 	// for the same database, type, and environment.
 	ErrActiveApplyExists = errors.New("active apply already exists")
 
+	// ErrRollbackPlanAlreadyApplied is returned when a pinned rollback plan
+	// already produced an apply. A rollback plan runs once (ST-2), so storage
+	// refuses a second apply from it in the transaction that would create it.
+	ErrRollbackPlanAlreadyApplied = errors.New("rollback plan already produced an apply")
+
 	// ErrApplyTakenOver is returned when an operation would attach to an
 	// apply whose work a newer apply took over (Apply.SupersededBy). The older
 	// apply can only settle over what it already attached.

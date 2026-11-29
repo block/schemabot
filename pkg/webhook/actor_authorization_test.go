@@ -819,6 +819,15 @@ func (s *actorAuthApplyStore) GetByDatabase(_ context.Context, _, _, _ string) (
 	return nil, nil
 }
 
+// GetByPlan serves the rollback-confirm already-ran check with the one apply
+// this store holds, when that apply was created from the requested plan.
+func (s *actorAuthApplyStore) GetByPlan(_ context.Context, planID int64) (*storage.Apply, error) {
+	if s.apply == nil || s.apply.PlanID != planID {
+		return nil, nil
+	}
+	return s.apply, nil
+}
+
 type actorAuthPlanStore struct {
 	storage.PlanStore
 	apply *storage.Apply
