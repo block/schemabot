@@ -3,11 +3,12 @@ package commands
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/user"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -17,8 +18,9 @@ import (
 	"github.com/block/schemabot/pkg/githubmanifest"
 )
 
-// createAppTimeout bounds how long create-app waits for the user to click
-// Create on GitHub.
+// createAppTimeout bounds how long create-app waits in the browser. Creating
+// the App on GitHub and then installing it share this one budget, so a user
+// who takes most of it to create the App has the rest to install it.
 const createAppTimeout = 15 * time.Minute
 
 // GitHubCmd groups the commands that manage the GitHub App SchemaBot runs as.
@@ -33,6 +35,7 @@ type GitHubCreateAppCmd struct {
 	Org        string `help:"Create the App under this GitHub organization instead of your personal account"`
 	WebhookURL string `name:"webhook-url" help:"Public https URL GitHub sends events to; without it, set one later in the App's settings"`
 	NoBrowser  bool   `name:"no-browser" help:"Print the setup URL instead of opening a browser"`
+	SchemaDir  string `name:"schema-dir" short:"s" default:"schema" help:"Schema files a test repository starts with, if you ask the setup page for one"`
 
 	// Test seams: zero in production, where they default to the real
 	// implementations.
@@ -40,6 +43,8 @@ type GitHubCreateAppCmd struct {
 	credentialsDir string
 	username       string
 	out            io.Writer
+	gh             ghCLI
+	lookPath       func(string) (string, error)
 }
 
 // Run creates the App, saves its credentials under
@@ -70,6 +75,13 @@ func (cmd *GitHubCreateAppCmd) Run(ctx context.Context) error {
 	if run == nil {
 		run = githubmanifest.Run
 	}
+	gh, lookPath := cmd.gh, cmd.lookPath
+	if gh == nil {
+		gh = runGH
+	}
+	if lookPath == nil {
+		lookPath = exec.LookPath
+	}
 
 	opts := githubmanifest.Options{Name: name, Org: cmd.Org, WebhookURL: cmd.WebhookURL}
 	if err := opts.Validate(); err != nil {
@@ -79,21 +91,46 @@ func (cmd *GitHubCreateAppCmd) Run(ctx context.Context) error {
 		return fmt.Errorf("print the setup steps: %w", err)
 	}
 
+	offer := testRepoOffer(ctx, cmd.SchemaDir, gh, lookPath, out)
 	ctx, cancel := context.WithTimeout(ctx, createAppTimeout)
 	defer cancel()
 	saved, err := run(ctx, githubmanifest.Config{
 		Options:        opts,
 		CredentialsDir: dir,
 		Open:           open,
+		TestRepo:       offer,
 		Exchanging: func() error {
 			_, err := fmt.Fprintln(out, "GitHub created the App. Saving its credentials; don't interrupt.")
+			return err
+		},
+		Installing: func() error {
+			_, err := fmt.Fprint(out, "Saved. Waiting for you to install the App on GitHub; Ctrl-C skips this step.\n\n")
 			return err
 		},
 	})
 	if err != nil {
 		return fmt.Errorf("create GitHub App %s: %w", name, err)
 	}
-	return writeCreatedApp(out, saved, cmd.WebhookURL)
+	return writeCreatedApp(out, saved, cmd.WebhookURL, configIntro(dir, saved))
+}
+
+// configIntro introduces the github: config block. schemabot serve uses a
+// saved App on its own only when it is the one App saved under root, so the
+// block is optional then and required otherwise.
+func configIntro(root string, saved githubmanifest.Saved) string {
+	const required = "Add this to your SchemaBot server config:"
+	found, err := githubmanifest.FindSaved(root)
+	if err != nil {
+		return fmt.Sprintf("Could not check %s for other saved Apps (%v). schemabot serve will not start until that directory reads cleanly, or until this is in its config.\n%s", root, err, required)
+	}
+	switch {
+	case len(found) == 1 && found[0].Dir == saved.Dir:
+		return "schemabot serve uses this App when its config sets no app-id, private-key or webhook-secret. To name it in the config instead:"
+	case len(found) > 1:
+		return fmt.Sprintf("Other GitHub Apps are saved in %s, so schemabot serve needs this in its config to use this one:", root)
+	default:
+		return required
+	}
 }
 
 // printSetupURL prints the local setup page's URL, so the user can open it by
@@ -128,16 +165,12 @@ func (cmd *GitHubCreateAppCmd) resolveCredentialsDir() (string, error) {
 	if cmd.credentialsDir != "" {
 		return cmd.credentialsDir, nil
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("find the home directory for ~/.schemabot/credentials: %w", err)
-	}
-	return filepath.Join(home, ".schemabot", "credentials"), nil
+	return githubmanifest.DefaultCredentialsDir()
 }
 
 // writeCreatedApp tells the user what was created, where its credentials
 // are, and the config that points at them. It never prints a secret.
-func writeCreatedApp(w io.Writer, saved githubmanifest.Saved, webhookURL string) error {
+func writeCreatedApp(w io.Writer, saved githubmanifest.Saved, webhookURL, intro string) error {
 	app := saved.App
 	settings := app.SettingsURL(githubmanifest.DefaultGitHubURL)
 	webhook := "Webhook URL: " + webhookURL + "\n"
@@ -151,19 +184,70 @@ func writeCreatedApp(w io.Writer, saved githubmanifest.Saved, webhookURL string)
 	_, err = fmt.Fprintf(w, `Created GitHub App %s (ID %d).
 Saved its credentials to %s
 
-Install it on the repositories SchemaBot should watch:
-  %s
-
+%s%s
 %s
-Add this to your SchemaBot server config:
+%s
 
 %s
 Lost a credential? Generate a new private key or webhook secret in the App's settings; the App itself stays.
-`, app.Slug, app.ID, saved.Dir, app.InstallURL(), webhook, config)
+`, app.Slug, app.ID, saved.Dir, installSummary(saved), testRepoSummary(saved), webhook, intro, config)
 	if err != nil {
 		return fmt.Errorf("print the created App: %w", err)
 	}
 	return nil
+}
+
+// installSummary says where the App was installed, or how to install it when
+// the run ended before the user did.
+func installSummary(saved githubmanifest.Saved) string {
+	inst := saved.Installation
+	if inst == nil {
+		return "Install it on the repositories SchemaBot should watch:\n  " + saved.App.InstallURL() + "\n"
+	}
+	if inst.Requested {
+		return "Install requested: an owner of the organization has to approve it on GitHub.\n"
+	}
+	if inst.AllRepos {
+		return "Installed on " + installedOn(*inst) + ", on every repository.\n"
+	}
+	repos, rest := inst.ShownRepos()
+	more := ""
+	if rest > 0 {
+		more = fmt.Sprintf(" and %d more", rest)
+	}
+	return "Installed on " + installedOn(*inst) + ": " + strings.Join(repos, ", ") + more + ".\n"
+}
+
+// installedOn names where the App is installed: the organization, or "your
+// account <login>" for the personal account of the user who installed it.
+func installedOn(inst githubmanifest.Installation) string {
+	if inst.AccountIsOrg {
+		return inst.Account
+	}
+	return "your account " + inst.Account
+}
+
+// testRepoSummary names the test repository the run created, or says why it
+// could not. Empty when the user did not ask for one.
+func testRepoSummary(saved githubmanifest.Saved) string {
+	switch {
+	case saved.TestRepoErr != nil:
+		return "\n" + testRepoFailure(saved.TestRepoErr)
+	case saved.TestRepo != nil:
+		return "\nTest repository: " + saved.TestRepo.URL + " (private). Open a pull request there that edits a file under schema/ to try a schema change.\n"
+	default:
+		return ""
+	}
+}
+
+// testRepoFailure says why there is no usable test repository, naming one
+// that GitHub created but setup could not finish.
+func testRepoFailure(err error) string {
+	var incomplete *githubmanifest.IncompleteTestRepoError
+	if errors.As(err, &incomplete) {
+		return fmt.Sprintf("Test repository %s was created, but setting it up failed: %v\nAdd your schema files under schema/ there yourself, or delete it on GitHub.\n", incomplete.Repo.URL, incomplete.Err)
+	}
+	return "No test repository: " + err.Error() + "\n"
 }
 
 // githubConfigBlock renders the server config's github: block for the saved

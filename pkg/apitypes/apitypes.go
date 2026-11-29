@@ -2047,6 +2047,10 @@ type TableChangeResponse struct {
 	// Display only, like EstimatedRows. Nil when no estimate was available.
 	EstimatedBytes *int64 `json:"estimated_bytes,omitempty"`
 
+	// CatalogOnly reports that the engine proved this change touches only the
+	// database's catalog, so its cost does not grow with the table.
+	CatalogOnly bool `json:"catalog_only,omitempty"`
+
 	// CollationChanges lists the existing columns whose collation this change
 	// moves, with how each move changes the way values compare. Empty when
 	// the change re-collates no column, or the engine does not report it.
@@ -2091,6 +2095,21 @@ const (
 // engine deterministically refuses this change: an apply will fail on it.
 func (t *TableChangeResponse) EngineBlocked() bool {
 	return t != nil && strings.EqualFold(t.ExecutionMode, executionModeBlocked)
+}
+
+// LabeledCatalogOnly reports whether the change is labelled catalog-only
+// (LabelsCatalogOnly).
+func (t *TableChangeResponse) LabeledCatalogOnly() bool {
+	return t != nil && LabelsCatalogOnly(t.CatalogOnly, t.ExecutionMode)
+}
+
+// LabelsCatalogOnly reports whether a change is labelled catalog-only: the
+// engine proved it touches only the catalog and it runs. A blocked change
+// runs nowhere, so its cost is not the reviewer's question. The CLI and the
+// PR comment both decide the label here, from the API response or from the
+// data plane's plan.
+func LabelsCatalogOnly(catalogOnly bool, executionMode string) bool {
+	return catalogOnly && !strings.EqualFold(executionMode, executionModeBlocked)
 }
 
 // DirectExecution reports whether the planner's execution-mode verdict routes

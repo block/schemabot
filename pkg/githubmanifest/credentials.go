@@ -59,6 +59,15 @@ type Saved struct {
 	Dir           string
 	PrivateKey    string
 	WebhookSecret string
+	// Installation is where the user installed the App, or nil when the run
+	// ended before they did.
+	Installation *Installation
+	// TestRepo is the test repository created for the App, or nil when the
+	// user did not ask for one or creating it failed.
+	TestRepo *TestRepo
+	// TestRepoErr is why the test repository the user asked for was not
+	// created. The App was created and saved all the same.
+	TestRepoErr error
 }
 
 // appFromConfig checks that GitHub returned everything SchemaBot needs to run

@@ -285,10 +285,7 @@ func (l *ownerWorkLookup) ownerChanges(ctx context.Context, ref storage.TableRef
 				append(logAttrs, "task_id", task.TaskIdentifier, "error", err)...)
 			return nil
 		}
-		merged.Added = append(merged.Added, changes.Added...)
-		merged.Dropped = append(merged.Dropped, changes.Dropped...)
-		merged.Modified = append(merged.Modified, changes.Modified...)
-		merged.Referenced = append(merged.Referenced, changes.Referenced...)
+		merged.Merge(changes)
 	}
 	if matched == 0 {
 		l.h.logger.Warn("planned destructive changes are attributed to the owning pull request without matching objects: none of its stored tasks changed the table",

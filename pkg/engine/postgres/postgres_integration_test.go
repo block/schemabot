@@ -1068,7 +1068,8 @@ func TestRenderPostgresTablesIntrospectsConcurrentlyInListingOrder(t *testing.T)
 func TestEnginePlanPrivilegeRefusal(t *testing.T) {
 	dsn, db := testutil.StartPostgres(t, "plan_privilege_test")
 	_, err := db.ExecContext(t.Context(), `
-		CREATE TABLE public.users (id bigint PRIMARY KEY);
+		CREATE TABLE public.users (id bigint PRIMARY KEY, email varchar(10));
+		CREATE INDEX users_email_idx ON public.users (email);
 		CREATE ROLE app_owner;
 		ALTER TABLE public.users OWNER TO app_owner;
 		CREATE ROLE plan_limited LOGIN PASSWORD 'plan_limited';
@@ -1083,7 +1084,7 @@ func TestEnginePlanPrivilegeRefusal(t *testing.T) {
 		Database: "plan_privilege_test",
 		SchemaFiles: schema.SchemaFiles{
 			"public": {Files: map[string]string{
-				"users.sql": "CREATE TABLE users (id bigint PRIMARY KEY, created_at timestamptz DEFAULT now())",
+				"users.sql": "CREATE TABLE users (id bigint PRIMARY KEY, email varchar(20)); CREATE INDEX users_email_idx ON users (email)",
 			}},
 		},
 		Credentials: &engine.Credentials{DSN: limitedDSN.String()},
@@ -1162,13 +1163,13 @@ func TestEnginePlanPrivilegeRefusalPerTier(t *testing.T) {
 // touch only the catalog and the ceiling applies.
 func TestEnginePlanTableSizeRefusal(t *testing.T) {
 	dsn, db := testutil.StartPostgres(t, "plan_size_limit_test")
-	_, err := db.ExecContext(t.Context(), "CREATE TABLE public.users (id bigint PRIMARY KEY)")
+	_, err := db.ExecContext(t.Context(), "CREATE TABLE public.users (id bigint PRIMARY KEY, email varchar(10)); CREATE INDEX users_email_idx ON public.users (email)")
 	require.NoError(t, err)
 	req := &engine.PlanRequest{
 		Database: "plan_size_limit_test",
 		SchemaFiles: schema.SchemaFiles{
 			"public": {Files: map[string]string{
-				"users.sql": "CREATE TABLE users (id bigint PRIMARY KEY, created_at timestamptz DEFAULT now())",
+				"users.sql": "CREATE TABLE users (id bigint PRIMARY KEY, email varchar(20)); CREATE INDEX users_email_idx ON users (email)",
 			}},
 		},
 		Credentials: &engine.Credentials{DSN: dsn},
@@ -1182,7 +1183,7 @@ func TestEnginePlanTableSizeRefusal(t *testing.T) {
 	assert.Equal(t, engine.ExecutionModeBlocked, change.ExecutionMode)
 	assert.Contains(t, change.ModeReason, `statement for table "users":`)
 	assert.Contains(t, change.ModeReason, "over the 1 B limit")
-	assert.Contains(t, change.ModeReason, "limit SchemaBot sets for a native-safe apply")
+	assert.Contains(t, change.ModeReason, "limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit")
 	// The blocked table still shows the size the ceiling measured. It has
 	// never been analyzed, so the row count is omitted rather than zero.
 	var size int64
@@ -1228,13 +1229,13 @@ func TestEnginePlanOversizedTableAdmitsCatalogOnlyChange(t *testing.T) {
 // identifier on the renderer's behalf.
 func TestEnginePlanTableSizeRefusalKeepsTableNameVerbatim(t *testing.T) {
 	dsn, db := testutil.StartPostgres(t, "plan_size_limit_odd_name_test")
-	_, err := db.ExecContext(t.Context(), `CREATE TABLE public."odd|users" (id bigint PRIMARY KEY)`)
+	_, err := db.ExecContext(t.Context(), `CREATE TABLE public."odd|users" (id bigint PRIMARY KEY, email varchar(10)); CREATE INDEX odd_users_email_idx ON public."odd|users" (email)`)
 	require.NoError(t, err)
 	req := &engine.PlanRequest{
 		Database: "plan_size_limit_odd_name_test",
 		SchemaFiles: schema.SchemaFiles{
 			"public": {Files: map[string]string{
-				"odd_users.sql": `CREATE TABLE "odd|users" (id bigint PRIMARY KEY, created_at timestamptz DEFAULT now())`,
+				"odd_users.sql": `CREATE TABLE "odd|users" (id bigint PRIMARY KEY, email varchar(20)); CREATE INDEX odd_users_email_idx ON "odd|users" (email)`,
 			}},
 		},
 		Credentials: &engine.Credentials{DSN: dsn},
@@ -1255,13 +1256,13 @@ func TestEnginePlanTableSizeRefusalKeepsTableNameVerbatim(t *testing.T) {
 // index build executable under its duration policy.
 func TestEnginePlanOversizedTableAdmitsConcurrentIndex(t *testing.T) {
 	dsn, db := testutil.StartPostgres(t, "plan_oversized_concurrent_index_test")
-	_, err := db.ExecContext(t.Context(), "CREATE TABLE public.users (id bigint PRIMARY KEY)")
+	_, err := db.ExecContext(t.Context(), "CREATE TABLE public.users (id bigint PRIMARY KEY, email varchar(10)); CREATE INDEX users_email_idx ON public.users (email)")
 	require.NoError(t, err)
 	req := &engine.PlanRequest{
 		Database: "plan_oversized_concurrent_index_test",
 		SchemaFiles: schema.SchemaFiles{
 			"public": {Files: map[string]string{
-				"users.sql": "CREATE TABLE users (id bigint PRIMARY KEY, created_at timestamptz DEFAULT now()); CREATE INDEX users_created_at_idx ON users (created_at)",
+				"users.sql": "CREATE TABLE users (id bigint PRIMARY KEY, email varchar(20)); CREATE INDEX users_email_idx ON users (email); CREATE INDEX users_id_email_idx ON users (id, email)",
 			}},
 		},
 		Credentials: &engine.Credentials{DSN: dsn},
@@ -1885,7 +1886,8 @@ func TestEngineApplyCreateIfNotExistsRefusal(t *testing.T) {
 func TestEngineApplyPrivilegeRefusal(t *testing.T) {
 	dsn, db := testutil.StartPostgres(t, "privilege_test")
 	_, err := db.ExecContext(t.Context(), `
-		CREATE TABLE public.users (id bigint PRIMARY KEY);
+		CREATE TABLE public.users (id bigint PRIMARY KEY, email varchar(10));
+		CREATE INDEX users_email_idx ON public.users (email);
 		CREATE ROLE app_owner;
 		ALTER TABLE public.users OWNER TO app_owner;
 		CREATE ROLE limited LOGIN PASSWORD 'limited';
@@ -1926,11 +1928,11 @@ func TestEngineApplyTableNotFoundRefusal(t *testing.T) {
 // and the ALTER is not proven to touch only the catalog.
 func TestEngineApplyTableSizeRefusal(t *testing.T) {
 	dsn, db := testutil.StartPostgres(t, "size_limit_test")
-	_, err := db.ExecContext(t.Context(), "CREATE TABLE public.users (id bigint PRIMARY KEY)")
+	_, err := db.ExecContext(t.Context(), "CREATE TABLE public.users (id bigint PRIMARY KEY, email varchar(10)); CREATE INDEX users_email_idx ON public.users (email)")
 	require.NoError(t, err)
 
 	eng := NewWithTableSizeLimit(1)
-	_, err = eng.Apply(t.Context(), applyRequest(dsn, "users", "ALTER TABLE public.users ADD COLUMN created_at timestamptz DEFAULT now()"))
+	_, err = eng.Apply(t.Context(), applyRequest(dsn, "users", "ALTER TABLE public.users ALTER COLUMN email TYPE varchar(20)"))
 	require.NoError(t, err)
 	progress := awaitPostgresProgress(t, eng, "users")
 	assert.Equal(t, engine.StateFailed, progress.State)
@@ -2088,7 +2090,7 @@ func assertColumnAbsent(t *testing.T, db *sql.DB, table, column string) {
 // rewrite ceiling, while a native ALTER on that table remains refused.
 func TestEngineApplyOversizedTableUsesKindSpecificBounds(t *testing.T) {
 	dsn, db := testutil.StartPostgres(t, "oversized_kind_bounds_test")
-	_, err := db.ExecContext(t.Context(), "CREATE TABLE public.users (id bigint PRIMARY KEY, email text)")
+	_, err := db.ExecContext(t.Context(), "CREATE TABLE public.users (id bigint PRIMARY KEY, email varchar(10))")
 	require.NoError(t, err)
 
 	eng := NewWithOptions(1, postgresApplyDeadline)
@@ -2105,7 +2107,7 @@ func TestEngineApplyOversizedTableUsesKindSpecificBounds(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, valid)
 
-	_, err = eng.Apply(t.Context(), applyRequest(dsn, "users", "ALTER TABLE public.users ADD COLUMN created_at timestamptz DEFAULT now()"))
+	_, err = eng.Apply(t.Context(), applyRequest(dsn, "users", "ALTER TABLE public.users ALTER COLUMN email TYPE varchar(20)"))
 	require.NoError(t, err)
 	progress = awaitPostgresProgress(t, eng, "users")
 	assert.Equal(t, engine.StateFailed, progress.State)

@@ -116,6 +116,7 @@ type manifest struct {
 	URL                string            `json:"url"`
 	HookAttributes     hookAttributes    `json:"hook_attributes"`
 	RedirectURL        string            `json:"redirect_url"`
+	SetupURL           string            `json:"setup_url"`
 	Public             bool              `json:"public"`
 	DefaultPermissions map[string]string `json:"default_permissions"`
 	DefaultEvents      []string          `json:"default_events"`
@@ -128,7 +129,7 @@ type hookAttributes struct {
 
 // Build returns the manifest for opts. redirectURL is where GitHub sends the
 // user, with the one-time code, after they click Create.
-func Build(opts Options, redirectURL string) ([]byte, error) {
+func Build(opts Options, redirectURL, setupURL string) ([]byte, error) {
 	if err := opts.Validate(); err != nil {
 		return nil, err
 	}
@@ -141,6 +142,7 @@ func Build(opts Options, redirectURL string) ([]byte, error) {
 		URL:                "https://github.com/block/schemabot",
 		HookAttributes:     hookAttributes{URL: webhookURL, Active: true},
 		RedirectURL:        redirectURL,
+		SetupURL:           setupURL,
 		Public:             false,
 		DefaultPermissions: Permissions,
 		DefaultEvents:      Events,

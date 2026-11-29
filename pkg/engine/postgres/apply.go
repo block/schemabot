@@ -2712,7 +2712,13 @@ func executeReviewedDrop(ctx context.Context, pool *pgxpool.Pool, table prefligh
 // lock does not grow with the table. The proof is made here rather than
 // read from the plan, because the table, its column types, and the
 // functions a default calls can all change between plan and apply. A proof
-// that cannot be made leaves the size refusal standing.
+// that cannot be made leaves the size refusal standing. Another session's DDL
+// can still change what the proof read in the moment before the statement
+// takes its lock, such as dropping the validated CHECK a SET NOT NULL relies
+// on. The statement then runs under the native statement budget like every
+// other native statement, so one that turns out to scan or rewrite the table
+// is cancelled and rolled back within that budget rather than running long
+// under its lock.
 func checkTableUnlessCatalogOnly(ctx context.Context, pool *pgxpool.Pool, change nativeApply, statement pgstatement.Statement, limit int64, logger *slog.Logger) (preflight.PreflightedTable, error) {
 	table, err := preflight.CheckTable(ctx, pool, change.namespace, change.table, limit)
 	var sizeErr *preflight.SizeError
@@ -3385,17 +3391,18 @@ const tableSizeLimitOption = "postgres.native_safe_table_size_limit_bytes"
 
 // tableTooLargeRefusal says how big the table is against the limit, in units
 // a person reads, and names the option that sets it. It says whose limit this
-// is because, read cold, a size refusal sounds like a property of PostgreSQL
-// or of the change, when it is SchemaBot's own conservatism for the
-// native-safe path. Two sizes that round to the same figure are given in
-// bytes, so the table never reads as no larger than its limit.
+// is, and what it guards against, because, read cold, a size refusal sounds
+// like a property of PostgreSQL or of the change, when it is SchemaBot's own
+// bound on a change whose lock lasts as long as its pass over the rows. Two
+// sizes that round to the same figure are given in bytes, so the table never
+// reads as no larger than its limit.
 func tableTooLargeRefusal(sizeErr *preflight.SizeError) *refusal {
 	size, limit := ui.FormatBytesBinary(sizeErr.TotalBytes), ui.FormatBytesBinary(sizeErr.LimitBytes)
 	if size == limit {
 		size, limit = fmt.Sprintf("%d bytes", sizeErr.TotalBytes), fmt.Sprintf("%d bytes", sizeErr.LimitBytes)
 	}
 	return &refusal{reason: "table-too-large",
-		cause:  fmt.Sprintf("the table is %s with its indexes, over the %s limit SchemaBot sets for a native-safe apply, not a PostgreSQL limit", size, limit),
+		cause:  fmt.Sprintf("the table is %s with its indexes, over the %s limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit", size, limit),
 		remedy: fmt.Sprintf("raise %s to change a table this size, then plan again", tableSizeLimitOption)}
 }
 
