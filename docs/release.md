@@ -87,25 +87,26 @@ Pushing a `vX.Y.Z` tag triggers two workflows:
 
 | Workflow | Artifacts |
 | --- | --- |
-| `Release` (GoReleaser) | `schemabot` binaries for linux/amd64, linux/arm64, darwin/arm64, plus checksums, attached to a GitHub Release |
+| `Release` (GoReleaser) | `schemabot` binaries for linux/amd64, linux/arm64, darwin/arm64, plus checksums, attached to a GitHub Release; then a formula update opened in `block/homebrew-tap` |
 | `Docker & Helm` | `ghcr.io/block/schemabot:vX.Y.Z` and the Helm chart at `oci://ghcr.io/block/charts/schemabot` |
 
 Nothing else is required. There is no manual artifact step.
 
 ## Update Homebrew
 
-After the release artifacts are available, update the formula in
-[block/homebrew-tap](https://github.com/block/homebrew-tap). Its bump workflow downloads each
-platform archive, records its checksum, and opens a formula update for review:
+The `Release` workflow's `homebrew` job updates the formula in
+[block/homebrew-tap](https://github.com/block/homebrew-tap) on every tag. It triggers the tap's
+bump workflow, which downloads each platform archive, records its checksum, and opens a formula
+update for review. Merge that PR after its checks pass. Users then receive the release with
+`brew upgrade block/tap/schemabot`; Homebrew maintains the `schemabot` command on PATH.
+
+If the `homebrew` job fails, the release itself is unaffected. Fix the cause, then re-run the
+job, or trigger the bump by hand:
 
 ```bash
 gh workflow run bump-formula.yaml --repo block/homebrew-tap \
   -f repo=block/schemabot -f formula=schemabot -f tag=vX.Y.Z
 ```
-
-Replace `vX.Y.Z` with the tag just released. Merge the generated formula PR after its checks
-pass. Users then receive that release with `brew upgrade block/tap/schemabot`; Homebrew
-maintains the `schemabot` command on PATH.
 
 The formula supports Apple Silicon macOS and Linux arm64/amd64, matching the published
 archives. Verify `schemabot init` from a fresh application directory before advertising a
