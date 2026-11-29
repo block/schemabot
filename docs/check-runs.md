@@ -597,6 +597,119 @@ Recompute aggregate check
 A successful rollback returns the check to `action_required` because the target
 environment no longer contains the PR's desired schema changes.
 
+### After an apply completes
+
+When an apply completes, the live schema of its database changes. Every other
+open PR with a plan for that database planned against the old schema, so its
+stored check state may be wrong in either direction: a change it planned may
+already be there, or its DDL may no longer fit. SchemaBot re-plans those PRs.
+This runs for every apply that completes, including a rollback, whichever
+surface started it: a PR comment, the CLI, or the gRPC API. For CLI and gRPC
+applies, which have no PR of their own, it is the only thing that keeps other
+PRs' checks honest.
+
+Example: a CLI apply adds an index to `orders` in production. Two open PRs have
+passing checks on `orders`: PR 101 adds a column, and PR 102's author has since
+undone their change to `orders`.
+
+```text
+schemabot apply -d orders -e production
+                    │
+                    ▼
+┌──────────────────────────────────────┐
+│ 1. Apply driver runs the change      │  SchemaBot's storage and
+│    ALTER TABLE orders ADD INDEX ...  │  the target. No GitHub.
+│    state -> completed                │
+└───────────────────┬──────────────────┘
+                    │  same drive step: one storage write
+                    ▼
+┌──────────────────────────────────────┐
+│ 2. Record a merge gate request       │
+│    target: production / orders       │
+└───────────────────┬──────────────────┘
+                    │  the apply is finished here
+- - - - - - - - - - - - - - - - - - - -  background, any server
+                    │
+                    ▼
+┌──────────────────────────────────────┐
+│ 3. Processor claims the request      │
+│    (woken at once, else within 30s)  │
+└───────────────────┬──────────────────┘
+                    │
+                    ▼
+┌──────────────────────────────────────┐
+│ 4. Find stored checks on orders      │
+│    PR 101 adds orders.note   passing │
+│    PR 102 undid its change   passing │
+└───────────────────┬──────────────────┘
+                    │
+                    ▼
+┌──────────────────────────────────────┐
+│ 5. Read each PR from GitHub:         │  GitHub calls
+│    does it still change orders?      │  start here
+│    PR 101 yes -> re-plan             │
+│    PR 102 no  -> left alone          │
+└───────────────────┬──────────────────┘
+                    │
+                    ▼
+┌──────────────────────────────────────┐
+│ 6. Re-plan PR 101 against the live   │
+│    schema and update its check       │
+└──────────────────────────────────────┘
+```
+
+Steps 1 and 2 are all the apply itself does. The apply driver never waits on
+GitHub, so a GitHub outage cannot slow down or fail an apply, from the CLI or
+from a PR. Steps 3 to 6 run in a background loop that every SchemaBot server
+starts. Any server can claim a request, and a lease keeps two servers from
+working the same one.
+
+Which PRs get re-planned:
+
+- The PR that ran the apply is skipped. Its own apply already updated its
+  check.
+- A PR whose stored plan started after the apply finished is skipped. It
+  already planned against the new schema.
+- A PR whose check row belongs to an apply still in flight is left to that
+  apply ([MG-5](invariants.md#mg-5-apply-owned-check-rows-are-released-only-by-their-owner)).
+- A PR that no longer changes the database keeps its check as it was
+  ([MG-15](invariants.md#mg-15-another-apply-never-blocks-a-pull-request-that-leaves-the-database-alone)).
+- One request fully re-plans at most 10 PRs, at most 3 at a time. PRs whose
+  checks could pass go first, most recently updated first. A PR past the limit
+  is blocked with `schema_changed_replan_deferred` and re-plans on its next
+  push, on a re-run of the check, or in a later request with a slot left.
+- A re-plan that fails, for example because the PR's DDL no longer fits the
+  new schema, blocks the PR with `schema_changed_replan_failed`. See
+  [Blocking Reasons](#blocking-reasons).
+
+If GitHub is down during steps 5 and 6, the request is retried:
+
+```text
+attempt 1 fails ─► retry in 1 min ─► ... ─► attempt 5 fails
+                                                  │
+                                                  ▼
+                         PR 101's stored check set to failing
+                         (storage write only, no GitHub call)
+                                                  │
+                                                  ▼
+                         its Check Run is updated once GitHub is back
+```
+
+So an outage only delays the other PRs, and while it lasts they end up blocked,
+never passing on a plan made against the old schema ([MG-1](invariants.md#mg-1-uncertainty-is-never-converted-into-a-passing-check)).
+
+Each pass of the loop also does two kinds of cleanup:
+
+- **Backfill.** It records a request for any apply that completed in the last
+  6 hours without one, such as when a server stopped between steps 1 and 2.
+- **Stuck requests.** It finishes a request whose server stopped on the last
+  attempt, first setting its PRs' stored checks to failing.
+
+An apply that ends `failed` or `cancelled` records no request, even though its
+earlier tables may already have changed. The apply driver logs a warning that
+names the apply. Comment `schemabot plan -e <environment>` on each open PR that
+changes that database to re-plan it.
+
 ### Unlock And Close
 
 ```text
