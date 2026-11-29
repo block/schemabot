@@ -36,6 +36,9 @@ func pulledSchemaFiles(response *ternv1.PullSchemaResponse) schema.SchemaFiles {
 		for table, content := range pulled.GetTables() {
 			tables[table+".sql"] = content
 		}
+		for enumType, content := range pulled.GetEnumTypes() {
+			tables[enumType+".sql"] = content
+		}
 		files[namespace] = &schema.Namespace{Files: tables}
 	}
 	return files

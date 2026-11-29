@@ -348,6 +348,28 @@ A clean audit returns `lint: []`; an omitted field means lint was not requested.
 Pull runs schema-shape rules only. Rules about proposed changes, such as unsafe
 drops, require a plan. See [lint and safety levels](lint-and-safety-levels.md#auditing-a-live-schema-pull---lint).
 
+### Enum types
+
+A PostgreSQL namespace that declares enum types returns them in `enum_types`,
+each a `CREATE TYPE` listing its labels in order. Write each to its own file
+beside the table files: a table whose column uses the type cannot be created
+without it. On a database with several targets, each target's enum types are
+compared too, and a difference is listed with `"kind": "enum_type"`.
+
+```json
+{
+  "database": "shop",
+  "environment": "production",
+  "namespaces": {
+    "public": {
+      "tables": {"orders": "CREATE TABLE orders (id bigint PRIMARY KEY, state order_state NOT NULL);"},
+      "enum_types": {"order_state": "CREATE TYPE order_state AS ENUM ('pending', 'shipped');"}
+    }
+  },
+  "table_count": 1
+}
+```
+
 ### Skip tables schema files cannot describe
 
 A PostgreSQL pull refuses the whole request when one table has a shape schema

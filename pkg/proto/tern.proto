@@ -506,6 +506,12 @@ message PulledNamespace {
   // them in full, in name order. Set only when the request asked for
   // skip_unrepresentable_tables.
   repeated SkippedTable skipped_tables = 5;
+  // Enum type name → the schema file that declares it, for each enum type the
+  // namespace declares as a standalone schema object, listing its labels in
+  // order. A table's column can use the type, so a baseline without these
+  // files cannot create its tables. An engine whose enums live only in column
+  // definitions leaves it empty.
+  map<string, string> enum_types = 6;
 }
 
 // SkippedTable is a live table a pull, or a plan's rollback capture, left
