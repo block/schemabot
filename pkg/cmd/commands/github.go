@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"os/user"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -98,7 +97,26 @@ func (cmd *GitHubCreateAppCmd) Run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("create GitHub App %s: %w", name, err)
 	}
-	return writeCreatedApp(out, saved, cmd.WebhookURL)
+	return writeCreatedApp(out, saved, cmd.WebhookURL, configIntro(dir, saved))
+}
+
+// configIntro introduces the github: config block. schemabot serve uses a
+// saved App on its own only when it is the one App saved under root, so the
+// block is optional then and required otherwise.
+func configIntro(root string, saved githubmanifest.Saved) string {
+	const required = "Add this to your SchemaBot server config:"
+	found, err := githubmanifest.FindSaved(root)
+	if err != nil {
+		return fmt.Sprintf("Could not check %s for other saved Apps (%v), so schemabot serve may not find this one on its own.\n%s", root, err, required)
+	}
+	switch {
+	case len(found) == 1 && found[0].Dir == saved.Dir:
+		return "schemabot serve uses this App when its config has no github: section. To name it in the config instead:"
+	case len(found) > 1:
+		return fmt.Sprintf("Other GitHub Apps are saved in %s, so schemabot serve needs this in its config to use this one:", root)
+	default:
+		return required
+	}
 }
 
 // printSetupURL prints the local setup page's URL, so the user can open it by
@@ -133,16 +151,12 @@ func (cmd *GitHubCreateAppCmd) resolveCredentialsDir() (string, error) {
 	if cmd.credentialsDir != "" {
 		return cmd.credentialsDir, nil
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("find the home directory for ~/.schemabot/credentials: %w", err)
-	}
-	return filepath.Join(home, ".schemabot", "credentials"), nil
+	return githubmanifest.DefaultCredentialsDir()
 }
 
 // writeCreatedApp tells the user what was created, where its credentials
 // are, and the config that points at them. It never prints a secret.
-func writeCreatedApp(w io.Writer, saved githubmanifest.Saved, webhookURL string) error {
+func writeCreatedApp(w io.Writer, saved githubmanifest.Saved, webhookURL, intro string) error {
 	app := saved.App
 	settings := app.SettingsURL(githubmanifest.DefaultGitHubURL)
 	webhook := "Webhook URL: " + webhookURL + "\n"
@@ -158,11 +172,11 @@ Saved its credentials to %s
 
 %s
 %s
-Add this to your SchemaBot server config:
+%s
 
 %s
 Lost a credential? Generate a new private key or webhook secret in the App's settings; the App itself stays.
-`, app.Slug, app.ID, saved.Dir, installSummary(saved), webhook, config)
+`, app.Slug, app.ID, saved.Dir, installSummary(saved), webhook, intro, config)
 	if err != nil {
 		return fmt.Errorf("print the created App: %w", err)
 	}
