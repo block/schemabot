@@ -63,7 +63,7 @@ func TestEnginePlanRefusesWhatThePlanningRoleCannotRead(t *testing.T) {
 			"public":  {Files: map[string]string{"users.sql": "CREATE TABLE users (id bigint PRIMARY KEY, email text)"}},
 		})
 		assert.True(t, engine.IsPlanRefused(err), "%v", err)
-		assert.EqualError(t, err, `grant SchemaBot's role the privilege this error names, then re-plan: permission denied for schema billing (SQLSTATE 42501; file "billing"/"invoices.sql")`)
+		assert.EqualError(t, err, `grant SchemaBot's role the privilege this error names, or remove what needs it from the file, then re-plan: permission denied for schema billing (SQLSTATE 42501; file "billing"/"invoices.sql")`)
 	})
 
 	t.Run("a table a foreign key references that the role cannot read", func(t *testing.T) {
@@ -83,6 +83,6 @@ func TestEnginePlanRefusesWhatThePlanningRoleCannotRead(t *testing.T) {
 			"users.sql": "CREATE TABLE users (id bigint PRIMARY KEY, email text)",
 		}}})
 		assert.True(t, engine.IsPlanRefused(err), "%v", err)
-		assert.EqualError(t, err, `grant SchemaBot's role the privilege this error names, then re-plan: permission denied for database `+database+` (SQLSTATE 42501; file "public"/"users.sql")`)
+		assert.EqualError(t, err, `grant SchemaBot's role the privilege this error names, or remove what needs it from the file, then re-plan: permission denied for database `+database+` (SQLSTATE 42501; file "public"/"users.sql")`)
 	})
 }

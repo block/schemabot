@@ -120,7 +120,9 @@ func (e *planningPrivilegeError) Unwrap() error { return e.err }
 // pg-sprite checked the privilege itself, its PrivilegeError carries the exact
 // GRANT, and the refusal names it with the catalog check that verifies it.
 // Otherwise the server's insufficient_privilege message names the object, and
-// the refusal says to grant the privilege it names.
+// the refusal says to grant the privilege it names or to remove what needs it:
+// the scratch build also runs the file's own statement, so a clause the role
+// may not use, such as a tablespace it cannot create in, raises the same code.
 //
 // The text leads with the remedy and ends with the file, so a renderer that
 // clamps it loses the context before the GRANT. It carries the server's
@@ -142,7 +144,7 @@ func planningPrivilegeRefusal(namespace, filename string, wrapped error) *planni
 		}
 		text += fmt.Sprintf(" (file %q/%q; verified by: %s)", namespace, filename, privilege.Check)
 	} else if denied, ok := errors.AsType[*pgconn.PgError](wrapped); ok && denied.Code == sqlstateInsufficientPrivilege {
-		text = fmt.Sprintf("grant SchemaBot's role the privilege this error names, then re-plan: %s (SQLSTATE %s; file %q/%q)", denied.Message, denied.Code, namespace, filename)
+		text = fmt.Sprintf("grant SchemaBot's role the privilege this error names, or remove what needs it from the file, then re-plan: %s (SQLSTATE %s; file %q/%q)", denied.Message, denied.Code, namespace, filename)
 	} else {
 		return nil
 	}
