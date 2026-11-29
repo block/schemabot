@@ -28,7 +28,10 @@ type lockTestServer struct {
 	releaseStatus int
 	releaseBody   any
 	lookupStatus  int
-	listStatus    int
+	// lookupStatusLater, when non-zero, makes every lookup after the first
+	// fail with that status.
+	lookupStatusLater int
+	listStatus        int
 	// refuseForcedID answers a forced release that names a lock id as a
 	// server with no release pinned to a lock row does: a bad request with
 	// no error code.
@@ -61,6 +64,11 @@ func (s *lockTestServer) start(t *testing.T) string {
 			s.reads = append(s.reads, r.URL.Path)
 			if s.lookupStatus != 0 {
 				w.WriteHeader(s.lookupStatus)
+				assert.NoError(t, json.NewEncoder(w).Encode(lockReadFailure))
+				return
+			}
+			if s.lookupStatusLater != 0 && len(s.reads) > 1 {
+				w.WriteHeader(s.lookupStatusLater)
 				assert.NoError(t, json.NewEncoder(w).Encode(lockReadFailure))
 				return
 			}

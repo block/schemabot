@@ -131,8 +131,10 @@ func TestUnlockCmdForceConfirmedReleasesAnotherOwnersLock(t *testing.T) {
 func TestUnlockCmdForceLeavesALockTakenAgainSinceItWasChecked(t *testing.T) {
 	ownLock := anotherOwnersLock()
 	ownLock.Owner = client.GenerateCLIOwner()
+	// The holder names itself, so its owner carries a right-to-left override
+	// that the message must not pass to the terminal.
 	takenAgain := &client.LockInfo{
-		ID: 9, Database: "orders", DatabaseType: "mysql", Owner: "octo-org/orders#9",
+		ID: 9, Database: "orders", DatabaseType: "mysql", Owner: "octo-org/\u202eorders#9",
 		Repository: "octo-org/orders", PullRequest: 9, CreatedAt: time.Now(),
 	}
 	for _, tc := range []struct {
@@ -170,6 +172,26 @@ func TestUnlockCmdForceLeavesALockTakenAgainSinceItWasChecked(t *testing.T) {
 			assert.Equal(t, float64(tc.held.ID), srv.releases[0]["id"], "the release names the lock that was checked")
 		})
 	}
+}
+
+// When the lock cannot be read again after the refusal, the command does not
+// know who holds it, so it names no holder and does not claim the lock is
+// free; it still says nothing was released.
+func TestUnlockCmdForceLockTakenAgainAndReadFails(t *testing.T) {
+	srv := &lockTestServer{
+		held:              anotherOwnersLock(),
+		lookupStatusLater: http.StatusInternalServerError,
+		releaseStatus:     http.StatusConflict,
+		releaseBody:       apitypes.ErrorResponse{Error: "replaced", ErrorCode: apitypes.ErrCodeLockReplaced},
+	}
+	endpoint := srv.start(t)
+	withoutTerminal(t)
+	cmd := UnlockCmd{Database: "orders", Type: "mysql", Force: true, AutoApprove: true}
+
+	_, err := runLockCmd(endpoint, cmd.Run)
+	require.EqualError(t, err, "the lock on orders (mysql) was released and taken again after it was checked, so nothing was released; run the command again to review the lock held now")
+	require.ErrorIs(t, err, client.ErrLockReplaced)
+	assert.Len(t, srv.reads, 2, "the lock is read once before the release and once after the refusal")
 }
 
 // A server that predates the pinned forced release refuses a forced release

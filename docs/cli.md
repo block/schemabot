@@ -626,11 +626,11 @@ the lock and since when, then ask you to answer `yes` before they take it from
 another owner. A lock you hold yourself, or no lock, brings no question. `-y`
 skips the question, so scripts keep working. With no terminal to answer on and
 no `-y`, the command refuses, names the holder, and changes nothing.
-On a server that reports lock IDs and can pin a forced release to one, the
-release names the lock it checked: if that lock is released and taken again
-before the release arrives, nothing is released, and the command names who
-holds the lock now so you can review it and run the command again. A server
-that cannot releases whichever lock is held when the release arrives.
+On a server that can pin a forced release to a lock ID, a lock released and
+taken again before the release arrives is not released, and the command names
+the lock held now, or says none is, so you can review it and run the command
+again. A server that cannot releases whichever lock is held when the release
+arrives.
 See [locks](schema-intelligence.md#check-locks) for the inspection request and
 response, and [access rules](auth.md#what-read-and-write-access-include) for
 who may act.

@@ -75,7 +75,7 @@ func errLockReplacedSinceChecked(ep, database, dbType, notDone string, showLoadi
 	var text string
 	switch {
 	case err != nil:
-		slog.Debug("could not read the lock held now after a forced release was refused because the lock was taken again",
+		slog.Warn("could not read the lock held now after a forced release was refused because the lock was taken again; the refusal will not name the holder",
 			"database", database, "database_type", dbType, "error", err)
 		text = fmt.Sprintf("the lock on %s (%s) was released and taken again after it was checked, so %s; run the command again to review the lock held now",
 			database, dbType, notDone)
