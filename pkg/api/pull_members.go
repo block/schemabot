@@ -312,6 +312,9 @@ func (s *Service) pullRolloutMembers(
 	}
 	for i := range canonical {
 		maps.DeleteFunc(canonical[i], func(key namespaceTable, _ string) bool {
+			if key.kind != "" {
+				return false
+			}
 			_, ok := skipped[key.namespace][key.table]
 			return ok
 		})
@@ -445,16 +448,21 @@ func withholdSkippedTables(content *ternv1.PulledNamespace, skipped map[string]s
 	}
 }
 
-// namespaceTable identifies one pulled table within its namespace.
+// namespaceTable identifies one pulled schema object within its namespace.
+// kind is empty for a table and apitypes.DivergedEnumType for an enum type, so
+// a table and an enum type that share a name are compared separately.
 type namespaceTable struct {
 	namespace string
+	kind      string
 	table     string
 }
 
 // canonicalTablesByNamespace reduces a pulled schema to the canonical form of
-// each table's DDL, which is what two targets are compared by: a difference in
-// whitespace or keyword case is the same schema, and must not be reported as
-// divergence.
+// each table's and each enum type's DDL, which is what two targets are compared
+// by: a difference in whitespace or keyword case is the same schema, and must
+// not be reported as divergence. Enum types are compared because the schema a
+// pull returns carries the baseline's enum types, and a target whose labels
+// differ would otherwise read as agreeing with it.
 //
 // Canonicalization re-renders the parsed tree in the order it was written, so it
 // does not reorder clauses. Two targets holding the same columns and indexes in
@@ -465,7 +473,8 @@ type namespaceTable struct {
 // comparison order-insensitive belongs in the dialect's canonical form, where
 // every consumer of it would benefit, not in a set comparison built here.
 //
-// A table whose DDL the dialect's parser cannot canonicalize fails the request.
+// A table or enum type whose DDL the dialect's parser cannot canonicalize fails
+// the request.
 // Comparing raw text for it would report every formatting difference as a
 // schema difference, and skipping it would drop a table out of the comparison
 // without saying so.
@@ -485,14 +494,21 @@ func canonicalTablesByNamespace(parser ddl.StatementParser, pulled *ternv1.PullS
 			}
 			canonical[namespaceTable{namespace: namespace, table: table}] = parser.Canonicalize(tableDDL)
 		}
+		for enumType, enumDDL := range ns.EnumTypes {
+			if _, _, err := parser.Classify(enumDDL); err != nil {
+				return nil, fmt.Errorf("namespace %q enum type %q: DDL rejected by the statement parser: %w", namespace, enumType, err)
+			}
+			canonical[namespaceTable{namespace: namespace, kind: apitypes.DivergedEnumType, table: enumType}] = parser.Canonicalize(enumDDL)
+		}
 	}
 	return canonical, nil
 }
 
-// divergedTables reports every table the two targets do not agree on, sorted for
-// a stable response body. A table only one target holds is as much a divergence
-// as a table both hold with different DDL, so all three cases are reported
-// together and distinguished by Difference.
+// divergedTables reports every table and enum type the two targets do not agree
+// on, sorted for a stable response body: tables before enum types within a
+// namespace. An object only one target holds is as much a divergence as one
+// both hold with different DDL, so all three cases are reported together and
+// distinguished by Difference.
 func divergedTables(primary, member map[namespaceTable]string) []apitypes.DivergedTable {
 	diverged := make([]apitypes.DivergedTable, 0)
 	for key, primaryDDL := range primary {
@@ -514,6 +530,9 @@ func divergedTables(primary, member map[namespaceTable]string) []apitypes.Diverg
 		if diverged[i].Namespace != diverged[j].Namespace {
 			return diverged[i].Namespace < diverged[j].Namespace
 		}
+		if diverged[i].Kind != diverged[j].Kind {
+			return diverged[i].Kind < diverged[j].Kind
+		}
 		return diverged[i].Table < diverged[j].Table
 	})
 	if len(diverged) == 0 {
@@ -523,5 +542,5 @@ func divergedTables(primary, member map[namespaceTable]string) []apitypes.Diverg
 }
 
 func divergedTable(key namespaceTable, difference string) apitypes.DivergedTable {
-	return apitypes.DivergedTable{Namespace: key.namespace, Table: key.table, Difference: difference}
+	return apitypes.DivergedTable{Namespace: key.namespace, Table: key.table, Kind: key.kind, Difference: difference}
 }

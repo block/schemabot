@@ -38,7 +38,7 @@ JOIN pg_catalog.pg_namespace AS n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
 WHERE n.nspname OPERATOR(pg_catalog.=) $1 AND c.relname OPERATOR(pg_catalog.=) $2`
 
 // PullSchema exports tables that the PostgreSQL declarative format can
-// represent. A table's own foreign keys and storage parameters are written
+// represent, and every enum type of each namespace as a file of its own. A table's own foreign keys and storage parameters are written
 // into its file. A user trigger or a table or column comment is left out of
 // the file and left in place: no plan or apply reads or changes it, so the
 // table is still managed. It refuses tables with table inheritance, a table
@@ -87,7 +87,11 @@ func (e *Engine) PullSchema(ctx context.Context, req *ternv1.PullSchemaRequest) 
 		if err != nil {
 			return nil, fmt.Errorf("pull PostgreSQL database %q: %w", e.pullDatabase, err)
 		}
-		pulled := &ternv1.PulledNamespace{Tables: tables}
+		enumTypes, err := renderPostgresEnumTypes(ctx, pool, namespace)
+		if err != nil {
+			return nil, fmt.Errorf("pull PostgreSQL database %q: %w", e.pullDatabase, err)
+		}
+		pulled := &ternv1.PulledNamespace{Tables: tables, EnumTypes: enumTypes}
 		if skip {
 			skipped, err := skippedTables(tableErrors)
 			if err != nil {
@@ -542,4 +546,23 @@ func inheritanceRefusal(namespace, table string) *tableRefusal {
 		detail: "carries objects the declarative format does not represent: table inheritance",
 		reason: "schema files cannot describe its table inheritance",
 	}
+}
+
+// renderPostgresEnumTypes returns the schema file of each enum type in the
+// namespace, keyed by type name. A baseline needs them: a table whose column
+// uses a type cannot be created from its file until the type exists, so a
+// pull that wrote the tables alone would leave a repository no plan can
+// build. An extension's enum types come with the extension and are not
+// written. A type holding the empty label, which a schema file cannot
+// declare, refuses the pull with the label named.
+func renderPostgresEnumTypes(ctx context.Context, pool *pgxpool.Pool, namespace string) (map[string]string, error) {
+	enumTypes, err := schemadiff.ListEnumTypes(ctx, pool, namespace)
+	if err != nil {
+		return nil, fmt.Errorf("list enum types in namespace %q: %w", namespace, err)
+	}
+	files := make(map[string]string, len(enumTypes))
+	for _, enumType := range enumTypes {
+		files[enumType.Name] = schemadiff.RenderEnumType(enumType)
+	}
+	return files, nil
 }

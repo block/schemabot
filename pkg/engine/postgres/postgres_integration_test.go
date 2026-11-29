@@ -68,6 +68,50 @@ func TestEnginePullSchema(t *testing.T) {
 	assert.Contains(t, response.Namespaces["app"].Tables["accounts"], "accounts_balance_idx")
 }
 
+// An enum type in the pulled schema comes back as its own file, rendered as a
+// CREATE TYPE the desired-schema parser reads as that enum, with its labels in
+// declaration order. Planning the pulled files, the enum's file beside the
+// table that uses it, against the same database plans no changes, so the
+// baseline an owner commits already describes the type, and a label the
+// owner then adds to that file plans as an ADD VALUE.
+func TestEnginePullSchemaWritesEnumTypeFiles(t *testing.T) {
+	const database = "pull_enum_test"
+	dsn, db := testutil.StartPostgres(t, database)
+	_, err := db.ExecContext(t.Context(), `
+		CREATE SCHEMA app;
+		CREATE TYPE app.order_status AS ENUM ('pending', 'shipped', 'delivered');
+		CREATE TABLE app.orders (id bigint PRIMARY KEY, status app.order_status NOT NULL DEFAULT 'pending')`)
+	require.NoError(t, err)
+	credentials := &engine.Credentials{DSN: dsn}
+
+	response, err := NewForTarget(0, 0, database, credentials).PullSchema(t.Context(), &ternv1.PullSchemaRequest{Namespace: "app"})
+	require.NoError(t, err)
+	pulled := response.Namespaces["app"]
+	require.NotNil(t, pulled)
+	assert.Equal(t, int32(1), response.TableCount)
+	assert.Equal(t, []string{"orders"}, slices.Sorted(maps.Keys(pulled.Tables)))
+	require.Equal(t, []string{"order_status"}, slices.Sorted(maps.Keys(pulled.EnumTypes)))
+	enumFile := pulled.EnumTypes["order_status"]
+	assert.Contains(t, enumFile, "CREATE TYPE")
+	assert.Contains(t, enumFile, "order_status")
+	assert.Less(t, strings.Index(enumFile, "'pending'"), strings.Index(enumFile, "'shipped'"))
+	assert.Less(t, strings.Index(enumFile, "'shipped'"), strings.Index(enumFile, "'delivered'"))
+
+	files := pulledSchemaFiles(response)
+	planned, err := New().Plan(t.Context(), &engine.PlanRequest{Database: database, SchemaFiles: files, Credentials: credentials})
+	require.NoError(t, err)
+	assert.Empty(t, planned.Changes, "the pulled enum and table files describe the live schema")
+
+	files["app"].Files["order_status.sql"] = strings.Replace(enumFile, "'delivered'", "'delivered', 'returned'", 1)
+	planned, err = New().Plan(t.Context(), &engine.PlanRequest{Database: database, SchemaFiles: files, Credentials: credentials})
+	require.NoError(t, err)
+	require.Len(t, planned.Changes, 1)
+	require.Len(t, planned.Changes[0].TableChanges, 1)
+	change := planned.Changes[0].TableChanges[0]
+	assert.Equal(t, "order_status", change.Table)
+	assert.Equal(t, "ALTER TYPE app.order_status ADD VALUE 'returned'", change.DDL)
+}
+
 // TestEnginePullSchemaRejectsMissingSchema proves a request for a schema that
 // does not exist fails instead of producing an empty baseline that a typo
 // could be mistaken for a schema with no tables.

@@ -9,8 +9,11 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/block/pg-sprite/pkg/statement"
+
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/glyph"
+	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/ui"
 )
 
@@ -31,11 +34,19 @@ func WritePullSchema(resp *apitypes.PullSchemaResponse) {
 		rows = append(rows, BoxRow{Label: "Namespaces", Value: strconv.Itoa(len(resp.Namespaces))})
 	}
 	rows = append(rows, BoxRow{Label: "Tables", Value: strconv.Itoa(int(resp.TableCount))})
+	if enumTypes := pulledEnumTypeCount(resp); enumTypes > 0 {
+		rows = append(rows, BoxRow{Label: "Enum types", Value: strconv.Itoa(enumTypes)})
+	}
 	if skipped := pulledSkippedCount(resp); skipped > 0 {
 		rows = append(rows, BoxRow{Label: "Skipped", Value: fmt.Sprintf("%s %d %s, not in the output", glyph.Attention, skipped, ui.Pluralize("table", skipped))})
 	}
 	WriteBox(rows, "", nil)
 	writeTargetDivergence(resp)
+
+	// Every namespace's enum types print before any namespace's tables: a
+	// table can use an enum type from another namespace, and it can only be
+	// created after that type.
+	writePulledEnumTypes(resp)
 
 	for _, name := range sortedKeys(resp.Namespaces) {
 		ns := resp.Namespaces[name]
@@ -44,6 +55,7 @@ func WritePullSchema(resp *apitypes.PullSchemaResponse) {
 			emphasis("`"+name+"`"), len(ns.Tables), ui.Pluralize("table", len(ns.Tables)))))
 		writePulledLint(ns.Lint)
 		writePulledSkippedTables(ns.SkippedTables)
+		writeNamespaceContext(resp.Type, name)
 
 		for _, table := range sortedKeys(ns.Tables) {
 			fmt.Println()
@@ -64,6 +76,54 @@ func WritePullSchema(resp *apitypes.PullSchemaResponse) {
 			fmt.Println(body)
 		}
 	}
+}
+
+// writePulledEnumTypes prints each namespace's enum types under a heading of
+// their own, in namespace order. A pulled type is named without its
+// namespace, as its schema file is, so each section first sets the
+// namespace the statements run in.
+func writePulledEnumTypes(resp *apitypes.PullSchemaResponse) {
+	for _, name := range sortedKeys(resp.Namespaces) {
+		enumTypes := resp.Namespaces[name].EnumTypes
+		if len(enumTypes) == 0 {
+			continue
+		}
+		fmt.Println()
+		fmt.Println(annotation(fmt.Sprintf("-- Namespace %s — %d %s",
+			emphasis("`"+name+"`"), len(enumTypes), ui.Pluralize("enum type", len(enumTypes)))))
+		writeNamespaceContext(resp.Type, name)
+		for _, enumType := range sortedKeys(enumTypes) {
+			fmt.Println()
+			stmt := terminateStatement(enumTypes[enumType])
+			if ui.Colors {
+				stmt = FormatSQL(stmt)
+			}
+			fmt.Println(stmt)
+		}
+	}
+}
+
+// writeNamespaceContext prints the statement that makes namespace the one the
+// unqualified statements below it run in. A PostgreSQL pull names its types
+// and tables without their schema, as their schema files do, so without it
+// two namespaces' sections would create into one schema. Other engines print
+// nothing.
+func writeNamespaceContext(databaseType, namespace string) {
+	if databaseType != storage.DatabaseTypePostgres {
+		return
+	}
+	path := statement.QuoteIdent(namespace)
+	if namespace != "public" {
+		// The pulled DDL names a type from public, such as citext or a public
+		// enum type, without its schema, as the server does when public is on
+		// the search path.
+		path += ", public"
+	}
+	stmt := "SET search_path TO " + path + ";"
+	if ui.Colors {
+		stmt = FormatSQL(stmt)
+	}
+	fmt.Println(stmt)
 }
 
 // divergenceLabels phrases each difference for a reader looking at the schema
@@ -151,9 +211,8 @@ func writeTargetDivergence(resp *apitypes.PullSchemaResponse) {
 		case target.Primary:
 			parts = append(parts, "primary target, holds none of the namespaces below")
 		}
-		if n := len(target.DivergedTables); n > 0 {
-			parts = append(parts, fmt.Sprintf("%d %s %s from %s",
-				n, ui.Pluralize("table", n), ui.PluralizeLabel("differs", "differ", n), baseline))
+		if objects := divergedObjectCounts(target.DivergedTables); objects != "" {
+			parts = append(parts, objects+" from "+baseline)
 		}
 		if len(parts) == 0 {
 			if holdsAny(target, resp.Namespaces) {
@@ -171,9 +230,37 @@ func writeTargetDivergence(resp *apitypes.PullSchemaResponse) {
 				// reported, since dropping it would understate the divergence.
 				label = table.Difference
 			}
-			fmt.Println(annotation(fmt.Sprintf("--   %s.%s: %s", table.Namespace, table.Table, label)))
+			name := table.Namespace + "." + table.Table
+			if table.Kind == apitypes.DivergedEnumType {
+				name += " (enum type)"
+			}
+			fmt.Println(annotation(fmt.Sprintf("--   %s: %s", name, label)))
 		}
 	}
+}
+
+// divergedObjectCounts phrases how many tables and enum types differ, such as
+// "2 tables and 1 enum type differ". It returns "" when nothing differs.
+func divergedObjectCounts(diverged []apitypes.DivergedTable) string {
+	var tables, enumTypes int
+	for _, object := range diverged {
+		if object.Kind == apitypes.DivergedEnumType {
+			enumTypes++
+		} else {
+			tables++
+		}
+	}
+	var counts []string
+	if tables > 0 {
+		counts = append(counts, fmt.Sprintf("%d %s", tables, ui.Pluralize("table", tables)))
+	}
+	if enumTypes > 0 {
+		counts = append(counts, fmt.Sprintf("%d %s", enumTypes, ui.Pluralize("enum type", enumTypes)))
+	}
+	if len(counts) == 0 {
+		return ""
+	}
+	return strings.Join(counts, " and ") + " " + ui.PluralizeLabel("differs", "differ", tables+enumTypes)
 }
 
 // reportsNonPrimaryBaseline reports whether any difference listed is against a
@@ -445,4 +532,13 @@ func sortedKeys[V any](m map[string]V) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// pulledEnumTypeCount counts the enum types across every pulled namespace.
+func pulledEnumTypeCount(resp *apitypes.PullSchemaResponse) int {
+	count := 0
+	for _, ns := range resp.Namespaces {
+		count += len(ns.EnumTypes)
+	}
+	return count
 }

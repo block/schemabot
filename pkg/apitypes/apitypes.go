@@ -727,6 +727,12 @@ type PulledNamespace struct {
 	// their schema file cannot describe them in full, in name order. Set only
 	// when the request asked for SkipUnrepresentableTables.
 	SkippedTables []SkippedTable `json:"skipped_tables,omitempty"`
+	// EnumTypes maps each enum type the namespace declares as a standalone
+	// schema object to the schema file that declares it. A pulled baseline
+	// writes each as its own file, since the tables whose columns use a type
+	// cannot be created without it. An engine whose enums live only in column
+	// definitions leaves it empty.
+	EnumTypes map[string]string `json:"enum_types,omitempty"`
 }
 
 // SkippedTable is a live table a pull, or a plan's rollback capture, left
@@ -892,12 +898,18 @@ func BaselineTarget(targets []*TargetDivergence, namespace string) int {
 	})
 }
 
-// DivergedTable names one table two targets do not agree on, and how.
+// DivergedTable names one schema object two targets do not agree on, and how.
+// Table is the object's name. Kind is empty for a table and DivergedEnumType
+// for an enum type the namespace declares as a standalone schema object.
 type DivergedTable struct {
 	Namespace  string `json:"namespace"`
 	Table      string `json:"table"`
+	Kind       string `json:"kind,omitempty"`
 	Difference string `json:"difference"`
 }
+
+// DivergedEnumType is the DivergedTable.Kind of an enum type.
+const DivergedEnumType = "enum_type"
 
 // DatabaseListResponse is the HTTP response body for GET /api/databases.
 type DatabaseListResponse struct {

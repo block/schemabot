@@ -42,6 +42,7 @@ func protoPulledNamespacesToAPI(namespaces map[string]*ternv1.PulledNamespace) m
 			NamespaceCatalog: protoNamespaceCatalogToAPI(pulled.NamespaceCatalog),
 			TableCatalog:     protoTableCatalogToAPI(pulled.TableCatalog),
 			SkippedTables:    protoSkippedTablesToAPI(pulled.SkippedTables),
+			EnumTypes:        maps.Clone(pulled.EnumTypes),
 		}
 	}
 	return result
