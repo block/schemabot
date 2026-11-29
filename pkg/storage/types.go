@@ -1999,10 +1999,17 @@ const (
 	ArtifactReleaseAbandoned ArtifactReleaseStatus = "abandoned"
 )
 
-// ArtifactRelease is one apply's row in artifact_releases.
+// ArtifactRelease is one row in artifact_releases: the release of one apply
+// operation's artifacts, or of the apply's own when it has no operations.
 type ArtifactRelease struct {
 	// ApplyID points to applies.id.
 	ApplyID int64
+	// ApplyOperationID points to apply_operations.id, or is 0 for a release
+	// of an apply that runs without operations.
+	ApplyOperationID int64
+	// Deployment is the deployment the release ran against, which is where
+	// a retry runs.
+	Deployment string
 	// Outcome is how the apply stopped, which picks the release to retry,
 	// such as "cancelled".
 	Outcome string
@@ -2013,7 +2020,10 @@ type ArtifactRelease struct {
 	Attempts int
 	// LastError is why the last attempt left a constraint, or why the
 	// release was settled.
-	LastError     string
+	LastError string
+	// ClaimToken is set on a release ClaimNext returned, and names that
+	// claim: only a write that carries it records the retry's outcome.
+	ClaimToken    string
 	NextAttemptAt time.Time
 	CompletedAt   *time.Time
 	CreatedAt     time.Time
@@ -2026,6 +2036,10 @@ type ReleaseConstraint struct {
 	Table string `json:"table"`
 	// Name is the constraint's name.
 	Name string `json:"name"`
+	// Definition is the constraint's definition as the release read it. A
+	// retry drops a constraint under Name only while its definition still
+	// matches, so one replaced under the name since is left alone.
+	Definition string `json:"definition"`
 	// Effect is what the constraint does to writes, phrased to follow "it".
 	Effect string `json:"effect"`
 	// Removal is the statement that drops it.

@@ -5,8 +5,10 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/storage"
 )
 
 // A release that keeps leaving a constraint is retried a minute later, then
@@ -45,4 +47,44 @@ func TestWithoutReportedDropsOnlyConstraintsAlreadyReported(t *testing.T) {
 	assert.Len(t, result.RemainingConstraints, 2, "the engine's result is left as it was")
 
 	assert.Same(t, result, withoutReported(result, nil), "a first release reports everything")
+}
+
+// A cancelled apply that ran on two deployments releases each operation's
+// tasks on their own, in operation order, and an apply without operations
+// releases its tasks as one group.
+func TestTasksByOperationGroupsEachOperationsTasks(t *testing.T) {
+	operation := func(id int64) *int64 { return &id }
+	first := &storage.Task{TaskIdentifier: "task_a", ApplyOperationID: operation(4)}
+	second := &storage.Task{TaskIdentifier: "task_b", ApplyOperationID: operation(3)}
+	third := &storage.Task{TaskIdentifier: "task_c", ApplyOperationID: operation(4)}
+
+	groups := tasksByOperation([]*storage.Task{first, nil, second, third})
+	require.Len(t, groups, 2)
+	assert.Equal(t, int64(3), groups[0].operationID)
+	assert.Equal(t, []*storage.Task{second}, groups[0].tasks)
+	assert.Equal(t, int64(4), groups[1].operationID)
+	assert.Equal(t, []*storage.Task{first, third}, groups[1].tasks)
+
+	unsplit := tasksByOperation([]*storage.Task{{TaskIdentifier: "task_d"}, {TaskIdentifier: "task_e"}})
+	require.Len(t, unsplit, 1)
+	assert.Zero(t, unsplit[0].operationID)
+	assert.Len(t, unsplit[0].tasks, 2)
+}
+
+// A retry may drop only the constraints the earlier release recorded as left,
+// each with the definition it had then. A constraint the apply added that the
+// earlier release already removed is not the retry's to touch.
+func TestRetriedConstraintsNarrowsToWhatTheReleaseLeft(t *testing.T) {
+	added := map[string][]string{
+		"users":  {"users_name_not_null_check", "users_email_not_null_check"},
+		"orders": {"orders_note_not_null_check"},
+	}
+	left := map[string]string{
+		constraintKey("public.users", "users_name_not_null_check"): "CHECK ((name IS NOT NULL)) NOT VALID",
+	}
+
+	narrowed, definitions := retriedConstraints("public", added, left)
+	assert.Equal(t, map[string][]string{"users": {"users_name_not_null_check"}}, narrowed)
+	assert.Equal(t, map[string]string{"users_name_not_null_check": "CHECK ((name IS NOT NULL)) NOT VALID"}, definitions["users"])
+	assert.Empty(t, definitions["orders"], "a table the release left nothing on gives the engine an empty map, so it drops nothing there")
 }

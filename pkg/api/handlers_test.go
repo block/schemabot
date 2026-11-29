@@ -66,19 +66,23 @@ func (m *mockStorage) Close() error                   { return nil }
 // noArtifactReleases is an artifact release store with no rows.
 type noArtifactReleases struct{}
 
-func (noArtifactReleases) RecordPending(context.Context, *storage.ArtifactRelease, time.Duration) error {
-	return errors.New("mock storage records no artifact releases")
+func (noArtifactReleases) RecordPending(context.Context, *storage.ArtifactRelease, time.Duration) (bool, error) {
+	return false, errors.New("mock storage records no artifact releases")
 }
 
-func (noArtifactReleases) Settle(context.Context, int64, storage.ArtifactReleaseStatus, string) (bool, error) {
-	return false, nil
-}
-
-func (noArtifactReleases) ClaimDue(context.Context, int, time.Duration) ([]*storage.ArtifactRelease, error) {
+func (noArtifactReleases) ClaimNext(context.Context, time.Duration) (*storage.ArtifactRelease, error) {
 	return nil, nil
 }
 
-func (noArtifactReleases) Get(context.Context, int64) (*storage.ArtifactRelease, error) {
+func (noArtifactReleases) RecordRetry(context.Context, *storage.ArtifactRelease, []storage.ReleaseConstraint, string, time.Duration) (bool, error) {
+	return false, nil
+}
+
+func (noArtifactReleases) Settle(context.Context, *storage.ArtifactRelease, storage.ArtifactReleaseStatus, string) (bool, error) {
+	return false, nil
+}
+
+func (noArtifactReleases) ListByApply(context.Context, int64) ([]*storage.ArtifactRelease, error) {
 	return nil, nil
 }
 

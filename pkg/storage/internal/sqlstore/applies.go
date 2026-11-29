@@ -4113,6 +4113,29 @@ func (s *applyStore) GetLatestByDatabase(ctx context.Context, database, dbType, 
 	return apply, nil
 }
 
+// GetNextOnDeployment returns the first apply after apply on its target that
+// targets deployment through the apply row or one of its operations.
+func (s *applyStore) GetNextOnDeployment(ctx context.Context, apply *storage.Apply, deployment string) (*storage.Apply, error) {
+	if apply == nil {
+		return nil, fmt.Errorf("apply is required to find the next apply on its deployment")
+	}
+	database := storage.CanonicalKey(apply.Database)
+	dbType := storage.CanonicalKey(apply.DatabaseType)
+	environment := storage.CanonicalKey(apply.Environment)
+	next, err := scanApply(s.db.QueryRowContext(ctx, `
+		SELECT `+applyColumns+`
+		FROM applies
+		WHERE database_name = ? AND database_type = ? AND environment = ? AND id > ?
+			AND (deployment = ? OR EXISTS (
+				SELECT 1 FROM apply_operations WHERE apply_operations.apply_id = applies.id AND apply_operations.deployment = ?))
+		ORDER BY id LIMIT 1`,
+		database, dbType, environment, apply.ID, deployment, deployment))
+	if err != nil {
+		return nil, fmt.Errorf("query the next apply after %s on deployment %q: %w", apply.ApplyIdentifier, deployment, err)
+	}
+	return next, nil
+}
+
 // FindMissingSummaryComment returns GitHub-backed applies that reached a
 // terminal state recently but whose progress comment was never followed by a
 // summary comment. Used by summary reconciliation to post missing summaries.

@@ -108,7 +108,7 @@ func NewWithDependencies(deps Dependencies) *Storage {
 		mergeGateRequests: &mergeGateRequestStore{db: rdb, dialect: deps.Dialect, identity: deps.Identity, classifier: deps.Classifier},
 		webhookEvents:     &webhookEventStore{db: rdb, dialect: deps.Dialect, identity: deps.Identity, classifier: deps.Classifier},
 		driverPools:       &driverPoolStore{db: rdb, dialect: deps.Dialect},
-		artifactReleases:  &artifactReleaseStore{db: rdb, dialect: deps.Dialect, locker: deps.Locker},
+		artifactReleases:  &artifactReleaseStore{db: rdb, dialect: deps.Dialect, locker: deps.Locker, classifier: deps.Classifier},
 	}
 	if deps.Options.ChangeEvents != nil {
 		logger := deps.Options.ChangeEventLog

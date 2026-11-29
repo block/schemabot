@@ -379,6 +379,13 @@ type ReleaseArtifactsRequest struct {
 	// in AddedConstraints. One the schema change wanted left unvalidated is
 	// in neither, and stays.
 	ValidatedConstraints map[string][]string
+	// LeftDefinitions is set only when SchemaBot retries a release that left
+	// constraints on the target. It maps, per table and constraint name, the
+	// definition each constraint had when the earlier release left it. The
+	// engine drops a constraint only while its definition under that name is
+	// unchanged, and reports one that differs as preexisting: it was replaced
+	// under the name since, so it is not the one the apply added.
+	LeftDefinitions map[string]map[string]string
 }
 
 // ReleaseArtifactsResult reports what a release reclaimed and what it left
@@ -425,6 +432,9 @@ type EngineConstraint struct {
 	Table string
 	// Name is the constraint's name.
 	Name string
+	// Definition is the constraint's definition as the engine read it,
+	// which a retry of the release checks before it drops the constraint.
+	Definition string
 	// Effect says what the constraint does to writes while it stays, such
 	// as `rejects writes that leave "email" NULL`.
 	Effect string

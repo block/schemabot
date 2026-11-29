@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"log/slog"
 	"testing"
+	"time"
 
 	"github.com/block/spirit/pkg/utils"
 	"github.com/stretchr/testify/assert"
@@ -34,16 +35,13 @@ func TestLocalClientPostgresRetriesTheHelperDropALockHolderBlocked(t *testing.T)
 	rig := cancelSetNotNullBehindAReader(t, "release_retry")
 
 	require.NoError(t, rig.reader.Rollback())
-	pending := pendingRelease(t, rig.stor, rig.apply.ID)
-	require.NoError(t, rig.client.RetryArtifactRelease(t.Context(), pending))
+	require.NoError(t, rig.client.RetryArtifactRelease(t.Context(), rig.claim(t)))
 
 	assert.Zero(t, checkConstraintCount(t, rig.targetDB, releaseRetryHelper), "the retry drops the helper once the reader ends")
 	_, err := rig.targetDB.ExecContext(t.Context(), `INSERT INTO public.users VALUES (3, NULL)`)
 	require.NoError(t, err, "a NULL write lands again, as it did before the apply")
 
-	release, err := rig.stor.ArtifactReleases().Get(t.Context(), rig.apply.ID)
-	require.NoError(t, err)
-	require.NotNil(t, release)
+	release := onlyRelease(t, rig.stor, rig.apply.ID)
 	assert.Equal(t, storage.ArtifactReleaseCompleted, release.Status)
 	assert.Empty(t, release.Remaining)
 
@@ -81,13 +79,10 @@ func TestLocalClientPostgresStopsRetryingAHelperDropOnceALaterApplyExists(t *tes
 	require.True(t, later.Accepted, later.ErrorMessage)
 
 	require.NoError(t, rig.reader.Rollback())
-	pending := pendingRelease(t, rig.stor, rig.apply.ID)
-	require.NoError(t, rig.client.RetryArtifactRelease(t.Context(), pending))
+	require.NoError(t, rig.client.RetryArtifactRelease(t.Context(), rig.claim(t)))
 
 	assert.Equal(t, 1, checkConstraintCount(t, rig.targetDB, releaseRetryHelper), "the retry leaves the helper the later apply was planned against")
-	release, err := rig.stor.ArtifactReleases().Get(t.Context(), rig.apply.ID)
-	require.NoError(t, err)
-	require.NotNil(t, release)
+	release := onlyRelease(t, rig.stor, rig.apply.ID)
 	assert.Equal(t, storage.ArtifactReleaseAbandoned, release.Status)
 	assert.Contains(t, release.LastError, later.ApplyId)
 
@@ -101,15 +96,51 @@ func TestLocalClientPostgresStopsRetryingAHelperDropOnceALaterApplyExists(t *tes
 		"the cancel's release and the stopped retry each name the statement that drops the helper")
 }
 
+// The same cancel leaves the helper behind a reader. Before the retry runs,
+// someone drops it and adds a different rule under the same name. The retry
+// was authorized to drop only the constraint the release recorded, so it
+// leaves the replacement in place, says so in the apply log, and completes:
+// the constraint the schema change added is gone.
+func TestLocalClientPostgresRetryLeavesAConstraintReplacedUnderTheSameName(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	rig := cancelSetNotNullBehindAReader(t, "release_replaced")
+
+	require.NoError(t, rig.reader.Rollback())
+	_, err := rig.targetDB.ExecContext(t.Context(), `
+		ALTER TABLE public.users DROP CONSTRAINT `+releaseRetryHelper+`;
+		ALTER TABLE public.users ADD CONSTRAINT `+releaseRetryHelper+` CHECK (name <> '') NOT VALID`)
+	require.NoError(t, err)
+	require.NoError(t, rig.client.RetryArtifactRelease(t.Context(), rig.claim(t)))
+
+	assert.Equal(t, 1, checkConstraintCount(t, rig.targetDB, releaseRetryHelper), "the retry leaves the replacement it was not authorized to drop")
+	_, err = rig.targetDB.ExecContext(t.Context(), `INSERT INTO public.users VALUES (3, '')`)
+	require.Error(t, err, "the replacement goes on checking writes")
+	release := onlyRelease(t, rig.stor, rig.apply.ID)
+	assert.Equal(t, storage.ArtifactReleaseCompleted, release.Status)
+	assert.Empty(t, release.Remaining)
+
+	logs, err := rig.stor.ApplyLogs().GetByApply(t.Context(), rig.apply.ID)
+	require.NoError(t, err)
+	assert.Equal(t, 1, countLogMessagesContaining(logs,
+		`Constraint users_name_not_null_check is still on public.users. No finished step of the cancelled schema change added it, so SchemaBot left it`),
+		"the apply log says the retry left the replacement")
+	assert.Zero(t, countLogMessagesContaining(logs, `Removed constraint users_name_not_null_check`),
+		"the retry does not report removing the replacement")
+}
+
 // releaseRetryRig is a cancelled SET NOT NULL whose release left the helper
 // behind an open reader.
 type releaseRetryRig struct {
-	database string
-	stor     storage.Storage
-	client   *LocalClient
-	targetDB *sql.DB
-	reader   *sql.Tx
-	apply    *storage.Apply
+	database   string
+	storageDSN string
+	stor       storage.Storage
+	client     *LocalClient
+	targetDB   *sql.DB
+	reader     *sql.Tx
+	apply      *storage.Apply
 }
 
 // cancelSetNotNullBehindAReader runs an apply making users.name NOT NULL,
@@ -126,6 +157,7 @@ func cancelSetNotNullBehindAReader(t *testing.T, database string) *releaseRetryR
 	_, storageDSN := setupMySQLContainer(t)
 	setupStorageSchema(t, storageDSN)
 	cleanupTasks(t, storageDSN)
+	cleanupArtifactReleases(t, storageDSN)
 	targetDSN, targetDB := testutil.StartPostgres(t, database)
 	_, err := targetDB.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY, name text);
@@ -184,6 +216,8 @@ func cancelSetNotNullBehindAReader(t *testing.T, database string) *releaseRetryR
 	assert.Equal(t, releaseRetryHelper, release.Remaining[0].Name)
 	assert.Equal(t, "public.users", release.Remaining[0].Table)
 	assert.Equal(t, `ALTER TABLE "public"."users" DROP CONSTRAINT "users_name_not_null_check"`, release.Remaining[0].Removal)
+	assert.Equal(t, "CHECK ((name IS NOT NULL)) NOT VALID", release.Remaining[0].Definition,
+		"the release records the definition it left, so a retry drops only that constraint")
 
 	logs, err := stor.ApplyLogs().GetByApply(t.Context(), apply.ID)
 	require.NoError(t, err)
@@ -191,15 +225,51 @@ func cancelSetNotNullBehindAReader(t *testing.T, database string) *releaseRetryR
 		`SchemaBot retries dropping users_name_not_null_check on public.users until the drop succeeds, starting in 1m0s`),
 		"the apply log says SchemaBot retries the drop")
 
-	return &releaseRetryRig{database: database, stor: stor, client: client, targetDB: targetDB, reader: reader, apply: apply}
+	return &releaseRetryRig{database: database, storageDSN: storageDSN, stor: stor, client: client, targetDB: targetDB, reader: reader, apply: apply}
+}
+
+// onlyRelease loads the one artifact release the apply recorded.
+func onlyRelease(t *testing.T, stor storage.Storage, applyID int64) *storage.ArtifactRelease {
+	t.Helper()
+	releases, err := stor.ArtifactReleases().ListByApply(t.Context(), applyID)
+	require.NoError(t, err)
+	require.Len(t, releases, 1, "the apply has no operations, so it records one release")
+	return releases[0]
 }
 
 // pendingRelease loads the apply's artifact release and checks it is pending.
 func pendingRelease(t *testing.T, stor storage.Storage, applyID int64) *storage.ArtifactRelease {
 	t.Helper()
-	release, err := stor.ArtifactReleases().Get(t.Context(), applyID)
-	require.NoError(t, err)
-	require.NotNil(t, release, "the release recorded what it left")
+	release := onlyRelease(t, stor, applyID)
 	require.Equal(t, storage.ArtifactReleasePending, release.Status)
 	return release
+}
+
+// claim makes the rig's pending release due now, rather than after its first
+// retry delay, and claims it as the operator's retry pass does.
+func (rig *releaseRetryRig) claim(t *testing.T) *storage.ArtifactRelease {
+	t.Helper()
+	db, err := sql.Open("block-mysql", rig.storageDSN)
+	require.NoError(t, err)
+	defer utils.CloseAndLog(db)
+	_, err = db.ExecContext(t.Context(),
+		"UPDATE artifact_releases SET next_attempt_at = NOW() - INTERVAL 1 SECOND WHERE apply_id = ? AND status = ?",
+		rig.apply.ID, string(storage.ArtifactReleasePending))
+	require.NoError(t, err)
+	claimed, err := rig.stor.ArtifactReleases().ClaimNext(t.Context(), time.Minute)
+	require.NoError(t, err)
+	require.NotNil(t, claimed, "the pending release is due")
+	require.Equal(t, rig.apply.ID, claimed.ApplyID)
+	return claimed
+}
+
+// cleanupArtifactReleases removes every recorded release, so a claim takes the
+// one this test's cancel recorded rather than one an earlier test left due.
+func cleanupArtifactReleases(t *testing.T, dsn string) {
+	t.Helper()
+	db, err := sql.Open("block-mysql", dsn)
+	require.NoError(t, err)
+	defer utils.CloseAndLog(db)
+	_, err = db.ExecContext(t.Context(), "DELETE FROM artifact_releases")
+	require.NoError(t, err)
 }

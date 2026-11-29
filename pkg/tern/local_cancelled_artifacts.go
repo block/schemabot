@@ -73,15 +73,60 @@ type namespaceArtifacts struct {
 // leftover artifacts are inert disk where an undeliverable cancel is a wedged
 // pull request.
 //
-// A constraint the release added and could not drop, such as a helper a lock
-// holder kept it from dropping, is recorded as a pending release, which the
-// operator retries until the constraint is gone (see RetryArtifactRelease).
+// Each operation's tasks are released on their own, since each operation runs
+// against its own deployment. A constraint a release added and could not
+// drop, such as a helper a lock holder kept it from dropping, is recorded as
+// that operation's pending release, which the operator retries until the
+// constraint is gone (see RetryArtifactRelease).
 func (c *LocalClient) releaseCancelledArtifacts(ctx context.Context, eng engine.Engine, apply *storage.Apply, tasks []*storage.Task) error {
-	remaining, err := c.releaseArtifacts(ctx, eng, apply, tasks, cancelledRelease)
-	if apply != nil && len(remaining) > 0 {
-		c.recordPendingRelease(ctx, apply, cancelledRelease, remaining, err)
+	if apply == nil {
+		_, err := c.releaseArtifacts(ctx, eng, apply, tasks, cancelledRelease)
+		return err
 	}
-	return err
+	var errs []error
+	for _, group := range tasksByOperation(tasks) {
+		remaining, err := c.releaseArtifacts(ctx, eng, apply, group.tasks, cancelledRelease)
+		if len(remaining) > 0 {
+			c.recordPendingRelease(ctx, apply, group.operationID, cancelledRelease, remaining, err)
+		}
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// operationTasks is the tasks of one apply operation, or of an apply that
+// runs without operations when operationID is 0.
+type operationTasks struct {
+	operationID int64
+	tasks       []*storage.Task
+}
+
+// tasksByOperation groups tasks by the apply operation each belongs to, in
+// operation order.
+func tasksByOperation(tasks []*storage.Task) []operationTasks {
+	byOperation := map[int64][]*storage.Task{}
+	for _, task := range tasks {
+		if task == nil {
+			continue
+		}
+		byOperation[taskOperationID(task)] = append(byOperation[taskOperationID(task)], task)
+	}
+	groups := make([]operationTasks, 0, len(byOperation))
+	for _, operationID := range slices.Sorted(maps.Keys(byOperation)) {
+		groups = append(groups, operationTasks{operationID: operationID, tasks: byOperation[operationID]})
+	}
+	return groups
+}
+
+// taskOperationID is the apply operation task belongs to, or 0 for a task of
+// an apply that runs without operations.
+func taskOperationID(task *storage.Task) int64 {
+	if task.ApplyOperationID == nil {
+		return 0
+	}
+	return *task.ApplyOperationID
 }
 
 // artifactRelease is one way a schema change can stop short with its
@@ -94,6 +139,17 @@ type artifactRelease struct {
 	// constraints an earlier attempt already told the apply log are still on
 	// the target, so a retry that leaves them again does not repeat it.
 	reported map[string]bool
+	// left is set only on a retry. It holds, by schema-qualified table and
+	// constraint, the definition each constraint the earlier release left
+	// had then, and it is all the retry may drop: a constraint the apply
+	// added that the earlier release removed, and one replaced under its
+	// name since, are not the retry's to touch.
+	left map[string]string
+	// beforeRelease, when set, runs under the hold on the target before
+	// anything is released, and an error from it releases nothing. A
+	// decision that a later write to the target could make stale belongs
+	// here, where no apply can be created until the release ends.
+	beforeRelease func(context.Context) error
 }
 
 var (
@@ -217,6 +273,11 @@ func (c *LocalClient) releaseArtifacts(ctx context.Context, eng engine.Engine, a
 
 	var remaining []engine.EngineConstraint
 	err := c.storage.Applies().WithExclusiveTarget(releaseCtx, apply, func(ctx context.Context) error {
+		if kind.beforeRelease != nil {
+			if err := kind.beforeRelease(ctx); err != nil {
+				return err
+			}
+		}
 		reclaimedAny := false
 		for _, namespace := range slices.Sorted(maps.Keys(byNamespace)) {
 			reclaimed, left, err := c.releaseNamespaceArtifacts(ctx, eng, apply, namespace, byNamespace[namespace], kind)
@@ -277,12 +338,17 @@ func (c *LocalClient) releaseNamespaceArtifacts(ctx context.Context, eng engine.
 	if err != nil {
 		return false, nil, fmt.Errorf("resolve the schema to reclaim artifacts in %s: %w", namespace, err)
 	}
+	added, leftDefinitions := artifacts.addedConstraints, map[string]map[string]string(nil)
+	if kind.left != nil {
+		added, leftDefinitions = retriedConstraints(physical, artifacts.addedConstraints, kind.left)
+	}
 	supported, result, err := kind.release(ctx, eng, &engine.ReleaseArtifactsRequest{
 		Database:             physical,
 		Tables:               artifacts.tables,
 		Credentials:          creds,
-		AddedConstraints:     artifacts.addedConstraints,
+		AddedConstraints:     added,
 		ValidatedConstraints: artifacts.validatedConstraints,
+		LeftDefinitions:      leftDefinitions,
 	})
 	if !supported {
 		// The engine leaves nothing on the target that this way of stopping
@@ -328,6 +394,28 @@ func withoutReported(result *engine.ReleaseArtifactsResult, reported map[string]
 		}
 	}
 	return &filtered
+}
+
+// retriedConstraints narrows added, the constraints the apply's tasks added
+// per table of the physical schema, to the ones an earlier release left,
+// and returns each one's recorded definition per table for the engine to
+// check before it drops it. Every table gets a definitions map, even an
+// empty one, so the engine reads the request as a retry.
+func retriedConstraints(physical string, added map[string][]string, left map[string]string) (map[string][]string, map[string]map[string]string) {
+	narrowed := make(map[string][]string, len(added))
+	definitions := make(map[string]map[string]string, len(added))
+	for table, names := range added {
+		definitions[table] = map[string]string{}
+		for _, name := range names {
+			definition, ok := left[constraintKey(physical+"."+table, name)]
+			if !ok {
+				continue
+			}
+			narrowed[table] = append(narrowed[table], name)
+			definitions[table][name] = definition
+		}
+	}
+	return narrowed, definitions
 }
 
 // constraintKey identifies a constraint by its schema-qualified table and
