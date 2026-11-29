@@ -1,0 +1,95 @@
+//go:build integration
+
+package postgres
+
+import (
+	"errors"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/schema"
+	"github.com/block/schemabot/pkg/testutil"
+)
+
+// A database that keeps its extensions in their own schema, on a search_path
+// of "$user", public, extensions, accepts an extension's type, function and
+// operator class written unqualified, the way its own examples write them.
+// SchemaBot resolves the schema files' names the same way: each edit plans,
+// applies, and then plans no changes. That holds for a column on an existing
+// table, a column default, an index's operator class, and a new table.
+func TestEngineResolvesExtensionNamesTheWayTheTargetDoes(t *testing.T) {
+	const database = "extension_names"
+	dsn, db := testutil.StartPostgres(t, database)
+	_, err := db.ExecContext(t.Context(), `
+		CREATE SCHEMA extensions;
+		CREATE EXTENSION hstore SCHEMA extensions;
+		CREATE EXTENSION pg_trgm SCHEMA extensions;
+		CREATE EXTENSION "uuid-ossp" SCHEMA extensions;
+		ALTER DATABASE extension_names SET search_path = "$user", public, extensions;
+		CREATE TABLE public.docs (id bigint PRIMARY KEY, title text NOT NULL)`)
+	require.NoError(t, err)
+
+	const docs = "CREATE TABLE docs (id bigint PRIMARY KEY, title text NOT NULL, extra hstore, ext_id uuid DEFAULT uuid_generate_v4());\n" +
+		"CREATE INDEX docs_title_trgm ON docs USING gin (title gin_trgm_ops);"
+	files := schema.SchemaFiles{"public": {Files: map[string]string{
+		"docs.sql":  docs,
+		"notes.sql": "CREATE TABLE notes (id bigint PRIMARY KEY, tags hstore);",
+	}}}
+	eng := New()
+	plan, err := eng.Plan(t.Context(), &engine.PlanRequest{Database: database, SchemaFiles: files, Credentials: &engine.Credentials{DSN: dsn}})
+	require.NoError(t, err)
+	for _, outcome := range applyPlannedSteps(t, eng, dsn, plan) {
+		require.Equal(t, engine.StateCompleted, outcome.State, outcome.ErrorMessage)
+	}
+
+	var extra, extID, opclass, tags string
+	require.NoError(t, db.QueryRowContext(t.Context(), `
+		SELECT pg_catalog.format_type(a.atttypid, a.atttypmod)
+		FROM pg_catalog.pg_attribute a WHERE a.attrelid = 'public.docs'::regclass AND a.attname = 'extra'`).Scan(&extra))
+	require.NoError(t, db.QueryRowContext(t.Context(), `
+		SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid)
+		FROM pg_catalog.pg_attrdef d JOIN pg_catalog.pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum
+		WHERE d.adrelid = 'public.docs'::regclass AND a.attname = 'ext_id'`).Scan(&extID))
+	require.NoError(t, db.QueryRowContext(t.Context(), `
+		SELECT n.nspname || '.' || o.opcname
+		FROM pg_catalog.pg_index i
+		JOIN pg_catalog.pg_opclass o ON o.oid = i.indclass[0]
+		JOIN pg_catalog.pg_namespace n ON n.oid = o.opcnamespace
+		WHERE i.indexrelid = 'public.docs_title_trgm'::regclass`).Scan(&opclass))
+	require.NoError(t, db.QueryRowContext(t.Context(), `
+		SELECT pg_catalog.format_type(a.atttypid, a.atttypmod)
+		FROM pg_catalog.pg_attribute a WHERE a.attrelid = 'public.notes'::regclass AND a.attname = 'tags'`).Scan(&tags))
+	// This connection opened before the database's search_path changed, so
+	// it prints each extension object qualified: each name resolved to the
+	// extension's own object.
+	assert.Equal(t, "extensions.hstore", extra)
+	assert.Equal(t, "extensions.uuid_generate_v4()", extID)
+	assert.Equal(t, "extensions.gin_trgm_ops", opclass)
+	assert.Equal(t, "extensions.hstore", tags)
+
+	replan, err := eng.Plan(t.Context(), &engine.PlanRequest{Database: database, SchemaFiles: files, Credentials: &engine.Credentials{DSN: dsn}})
+	require.NoError(t, err)
+	assert.True(t, replan.NoChanges, "the applied tables match their files, got %+v", replan.Changes)
+}
+
+// Only the target's own search_path widens what a name resolves to. An
+// extension installed in a schema that path does not reach is not found from
+// psql either, so the plan refuses the file as written, naming the type.
+func TestEngineLeavesAnExtensionOffTheSearchPathUnresolved(t *testing.T) {
+	const database = "extension_off_path"
+	dsn, db := testutil.StartPostgres(t, database)
+	_, err := db.ExecContext(t.Context(), `
+		CREATE SCHEMA extensions;
+		CREATE EXTENSION hstore SCHEMA extensions;
+		CREATE TABLE public.docs (id bigint PRIMARY KEY)`)
+	require.NoError(t, err)
+
+	files := schema.SchemaFiles{"public": {Files: map[string]string{"docs.sql": "CREATE TABLE docs (id bigint PRIMARY KEY, extra hstore);"}}}
+	_, err = New().Plan(t.Context(), &engine.PlanRequest{Database: database, SchemaFiles: files, Credentials: &engine.Credentials{DSN: dsn}})
+	refusal, ok := errors.AsType[*engine.PlanRefusedError](err)
+	require.True(t, ok, "want a refusal, got %v", err)
+	assert.Contains(t, refusal.Error(), `type "hstore" does not exist`)
+}
