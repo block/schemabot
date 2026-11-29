@@ -693,9 +693,10 @@ func TestCheckRunRerequestIgnoresClosedPR(t *testing.T) {
 		require.NoError(t, json.NewEncoder(w).Encode([]map[string]any{}))
 	})
 	h := &Handler{
-		service:   api.New(&emptyStorage{}, &api.ServerConfig{AllowedEnvironments: []string{"staging"}}, nil, testLogger()),
-		ghClients: ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())}),
-		logger:    testLogger(),
+		insecureSkipSignatureVerification: true,
+		service:                           api.New(&emptyStorage{}, &api.ServerConfig{AllowedEnvironments: []string{"staging"}}, nil, testLogger()),
+		ghClients:                         ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())}),
+		logger:                            testLogger(),
 	}
 
 	req := buildCheckRunWebhookRequest(t, checkRunWebhookPayloadOpts{
