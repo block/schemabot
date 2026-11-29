@@ -13,9 +13,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/block/spirit/pkg/utils"
+
+	"github.com/block/schemabot/pkg/ui"
 )
 
 const pollInterval = 100 * time.Millisecond
@@ -87,6 +90,10 @@ func (m Manager) Ensure(ctx context.Context) (Connection, error) {
 	if err != nil {
 		return Connection{}, err
 	}
+	// The log is shared by every start, so a child this call started is read
+	// from where its own output begins. A child another caller started is read
+	// from the log's end.
+	logStart := int64(-1)
 	if available {
 		// Setup may have published a registration after the initial read. The
 		// startup lease prevents registration from superseding this snapshot
@@ -96,7 +103,7 @@ func (m Manager) Ensure(ctx context.Context) (Connection, error) {
 			utils.CloseAndLog(lease)
 			return Connection{}, fmt.Errorf("read runtime configuration: %w", err)
 		}
-		err = m.start(ctx, lease, config, binary)
+		logStart, err = m.start(ctx, lease, config, binary)
 		utils.CloseAndLog(lease)
 		if err != nil {
 			return Connection{}, err
@@ -158,7 +165,7 @@ func (m Manager) Ensure(ctx context.Context) (Connection, error) {
 		}
 		if free {
 			utils.CloseAndLog(probe)
-			return Connection{}, fmt.Errorf("local runtime exited during startup; inspect %s", filepath.Join(m.Dir, "runtime.log"))
+			return Connection{}, m.exitedDuringStartup(logStart)
 		}
 		select {
 		case <-ctx.Done():
@@ -168,36 +175,36 @@ func (m Manager) Ensure(ctx context.Context) (Connection, error) {
 	}
 }
 
-func (m Manager) start(ctx context.Context, lease *os.File, config []byte, binary string) error {
+func (m Manager) start(ctx context.Context, lease *os.File, config []byte, binary string) (int64, error) {
 	generation, err := randomID()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	token, err := randomID()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	r := Record{ID: filepath.Base(m.Dir), Generation: generation, Binary: binary, Config: digest(config), Version: m.Version, State: "starting"}
 	if err := writeAtomic(filepath.Join(m.Dir, "token"), []byte(token)); err != nil {
-		return err
+		return 0, err
 	}
 	if err := writeAtomic(filepath.Join(m.Dir, "active.yaml"), config); err != nil {
-		return err
+		return 0, err
 	}
 	if err := writeJSON(filepath.Join(m.Dir, "manifest.json"), r); err != nil {
-		return err
+		return 0, err
 	}
 	log, err := os.OpenFile(filepath.Join(m.Dir, "runtime.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer utils.CloseAndLog(log)
 	info, err := log.Stat()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
-		return fmt.Errorf("runtime log must be a private regular file")
+		return 0, fmt.Errorf("runtime log must be a private regular file")
 	}
 	cmd := exec.CommandContext(context.WithoutCancel(ctx), m.Binary, "local", "managed", "--directory", m.Dir, "--generation", generation)
 	cmd.Dir = m.Dir
@@ -206,7 +213,7 @@ func (m Manager) start(ctx context.Context, lease *os.File, config []byte, binar
 	cmd.Stderr = log
 	detach(cmd, lease)
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("start local runtime: %w", err)
+		return 0, fmt.Errorf("start local runtime: %w", err)
 	}
 	// The supervisor CLI is not the lifetime owner of the child. Wait reaps it if
 	// this caller happens to remain alive, without tying execution to its context.
@@ -215,7 +222,57 @@ func (m Manager) start(ctx context.Context, lease *os.File, config []byte, binar
 			slog.Debug("local runtime exited", "runtime", r.ID, "error", err)
 		}
 	}()
-	return nil
+	return info.Size(), nil
+}
+
+// startupLogTail bounds how much of the runtime log a failed startup reads to
+// find the child's last line.
+const startupLogTail = 8 << 10
+
+// exitedDuringStartup is the error for a child that exited before it was
+// ready. It carries the child's last log line, which is the reason it gave,
+// such as a configuration file it could not parse, so the reader does not have
+// to open the log to learn it. logStart is where this start's output begins,
+// or -1 when another caller started the child.
+func (m Manager) exitedDuringStartup(logStart int64) error {
+	path := filepath.Join(m.Dir, "runtime.log")
+	line, err := lastLogLine(path, logStart)
+	if err != nil {
+		slog.Warn("local runtime exited during startup and its log could not be read", "runtime", filepath.Base(m.Dir), "log", path, "error", err)
+	}
+	if line == "" {
+		return fmt.Errorf("local runtime exited during startup; inspect %s", path)
+	}
+	return fmt.Errorf("local runtime exited during startup: %s (full log: %s)", line, path)
+}
+
+// lastLogLine returns the last non-empty line written to the log at or after
+// offset, or in its tail when offset is -1, without the CLI's "Error: " label
+// and made safe to print on one line.
+func lastLogLine(path string, offset int64) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", fmt.Errorf("open runtime log: %w", err)
+	}
+	defer utils.CloseAndLog(f)
+	info, err := f.Stat()
+	if err != nil {
+		return "", fmt.Errorf("stat runtime log: %w", err)
+	}
+	from := min(max(info.Size()-startupLogTail, offset, 0), info.Size())
+	data := make([]byte, info.Size()-from)
+	if _, err := f.ReadAt(data, from); err != nil && err != io.EOF {
+		return "", fmt.Errorf("read runtime log: %w", err)
+	}
+	lines := strings.Split(strings.TrimRight(string(data), "\r\n\t "), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" {
+			continue
+		}
+		return ui.TerminalSafeLine(strings.TrimPrefix(line, "Error: ")), nil
+	}
+	return "", nil
 }
 
 // Status never starts a process, including when configuration or storage is gone.
