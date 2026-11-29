@@ -83,7 +83,9 @@ func TestMain(m *testing.M) {
 			return server.Close()
 		})
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "Error: "+err.Error())
+			// Like the CLI's main, report the error in color after Run returns,
+			// which is after the lease is released.
+			fmt.Fprintln(os.Stderr, "\x1b[31mError: "+err.Error()+"\x1b[0m")
 			os.Exit(1)
 		}
 		os.Exit(0)
@@ -283,8 +285,10 @@ func TestEnsureWaitsForTransientDegradation(t *testing.T) {
 
 // A child that exits before it is ready, such as on a configuration file it
 // cannot parse, is reported with the reason it gave, so the reader does not
-// have to open the runtime log to learn it. The log keeps every start's
-// output, and the report names only the failed start's own reason.
+// have to open the runtime log to learn it. The child records the reason
+// before it releases its lease, so the report is complete even though the
+// colored line the CLI prints lands in the log afterwards, and each start
+// reports only its own reason.
 func TestEnsureReportsWhyTheRuntimeExitedDuringStartup(t *testing.T) {
 	dir := t.TempDir()
 	require.NoError(t, os.Chmod(dir, 0700))
@@ -300,4 +304,20 @@ func TestEnsureReportsWhyTheRuntimeExitedDuringStartup(t *testing.T) {
 		require.Error(t, err)
 		assert.Equal(t, "local runtime exited during startup: parse config file: field "+field+" not found (full log: "+filepath.Join(dir, "runtime.log")+")", err.Error())
 	}
+}
+
+// A start that a later start has already replaced reports no reason, since
+// the reason in the manifest belongs to the other start, and points at the
+// log instead.
+func TestExitedDuringStartupIgnoresAnotherStartsFailure(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.Chmod(dir, 0700))
+	manager := Manager{Dir: dir}
+	require.NoError(t, writeJSON(filepath.Join(dir, "manifest.json"), Record{ID: filepath.Base(dir), Generation: "later", State: "failed", Failure: "parse config file: field later not found"}))
+
+	err := manager.exitedDuringStartup("earlier")
+	assert.Equal(t, "local runtime exited during startup; inspect "+filepath.Join(dir, "runtime.log"), err.Error())
+
+	err = manager.exitedDuringStartup("later")
+	assert.Equal(t, "local runtime exited during startup: parse config file: field later not found (full log: "+filepath.Join(dir, "runtime.log")+")", err.Error())
 }
