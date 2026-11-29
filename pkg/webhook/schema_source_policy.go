@@ -222,6 +222,35 @@ func (h *Handler) silentOnUnscopedFanOut(repo, tenant string) bool {
 	return config.AggregateRoleForRepo(repo) != ""
 }
 
+// answersUnscopedGuidanceReplies reports whether this deployment posts the
+// guidance reply to an unscoped (no -t) command that no deployment can act on:
+// help, an unrecognized command, and a malformed, missing, or unknown -e. On
+// an aggregate repo the participants defer these replies to the leader, so the
+// leader answers whatever its respond_to_unscoped setting says; silencing it
+// would leave the command with no reply at all. Every other deployment follows
+// respond_to_unscoped, which picks one responder among deployments that share
+// a repo without an aggregate role.
+func (h *Handler) answersUnscopedGuidanceReplies(repo string) bool {
+	config, ok := h.serverConfig()
+	if !ok {
+		return true
+	}
+	if config.IsAggregateLeaderForRepo(repo) {
+		return true
+	}
+	return config.ShouldRespondToUnscoped()
+}
+
+// unscopedReplyResponder names the deployment expected to post an unscoped
+// guidance reply that this one skips, for the skip's log line.
+func (h *Handler) unscopedReplyResponder(repo string) string {
+	config, ok := h.serverConfig()
+	if ok && config.AggregateRoleForRepo(repo) == api.AggregateRoleParticipant {
+		return "aggregate leader"
+	}
+	return "the deployment with respond_to_unscoped enabled"
+}
+
 // silentUsageErrorOnUnscopedFanOut reports whether a usage-error reply (a bad
 // or missing flag or argument) to an unscoped (no -t) command should be a
 // logged silent skip on this deployment. A usage error is decidable by every

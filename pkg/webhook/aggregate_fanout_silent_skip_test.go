@@ -1333,3 +1333,74 @@ func TestCommandAcknowledgmentFollowsOwnership(t *testing.T) {
 		}
 	})
 }
+
+// A fleet sets respond_to_unscoped to false on every deployment so that only
+// one deployment answers an unscoped command. On an aggregate repo the
+// participants already defer guidance replies to the leader, so the leader
+// answers help, an unrecognized command, and a malformed, missing, or unknown
+// environment regardless of that setting; otherwise nobody would reply. A
+// participant, and a deployment on a repo without an aggregate role, still
+// follow the setting and stay silent.
+func TestAggregateLeaderAnswersUnscopedGuidanceWithRespondToUnscopedOff(t *testing.T) {
+	respondOff := func(cfg *api.ServerConfig) *api.ServerConfig {
+		off := false
+		cfg.RespondToUnscoped = &off
+		cfg.AllowedEnvironments = []string{"staging", "production"}
+		return cfg
+	}
+	serve := func(t *testing.T, cfg *api.ServerConfig, comment string) (*httptest.ResponseRecorder, chan string) {
+		t.Helper()
+		h, _, comments := newFanOutSkipHandler(t, cfg)
+		req := buildWebhookRequest(t, webhookPayloadOpts{comment: comment, isPR: true}, nil)
+		rr := httpResponseRecorder()
+		h.ServeHTTP(rr, req)
+		require.Equal(t, http.StatusOK, rr.Code)
+		return rr, comments
+	}
+
+	leaderCases := []struct {
+		name     string
+		comment  string
+		response string
+		contains string
+	}{
+		{name: "help", comment: "schemabot help", response: "help posted", contains: "schemabot"},
+		{name: "unrecognized command", comment: "schemabot frobnicate", response: "invalid command", contains: "Invalid Command"},
+		{name: "malformed environment", comment: "schemabot apply -e production--allow-unsafe", response: "invalid environment value", contains: "Invalid Environment"},
+		{name: "missing environment", comment: "schemabot rollback apply-123", response: "missing environment flag", contains: "Missing Environment"},
+		{name: "unknown environment", comment: "schemabot plan -e stagng", response: "unknown environment", contains: "Invalid Environment"},
+	}
+	for _, tc := range leaderCases {
+		t.Run("leader answers "+tc.name, func(t *testing.T) {
+			rr, comments := serve(t, respondOff(aggregateLeaderConfig()), tc.comment)
+
+			assert.Contains(t, rr.Body.String(), tc.response)
+			body := requireComment(t, comments, tc.name+" reply")
+			assert.Contains(t, body, tc.contains)
+		})
+	}
+
+	t.Run("leader lists the known environments for an unknown one", func(t *testing.T) {
+		_, comments := serve(t, respondOff(aggregateLeaderConfig()), "schemabot plan -e stagng")
+
+		body := requireComment(t, comments, "unknown environment reply")
+		assert.Contains(t, body, "staging")
+		assert.Contains(t, body, "production")
+	})
+
+	silentCases := []struct {
+		name string
+		cfg  func() *api.ServerConfig
+	}{
+		{name: "participant", cfg: aggregateParticipantConfig},
+		{name: "repo without an aggregate role", cfg: nonAggregateConfig},
+	}
+	for _, tc := range silentCases {
+		t.Run(tc.name+" stays silent on help", func(t *testing.T) {
+			rr, comments := serve(t, respondOff(tc.cfg()), "schemabot help")
+
+			assert.Contains(t, rr.Body.String(), "unscoped command skipped")
+			assert.Empty(t, comments)
+		})
+	}
+}
