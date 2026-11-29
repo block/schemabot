@@ -623,7 +623,7 @@ schemabot apply -s schema/orders -e production
 │    ALTER TABLE orders ADD INDEX ...  │  the target. No GitHub.
 │    state -> completed                │
 └───────────────────┬──────────────────┘
-                    │  same drive step: one storage write
+                    │  same drive step, then a second storage write
                     ▼
 ┌──────────────────────────────────────┐
 │ 2. Record a merge gate request       │
