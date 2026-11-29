@@ -615,7 +615,7 @@ production. Two open PRs have passing checks for `orders`: PR 101 adds a
 column, and PR 102 no longer changes `orders` at all.
 
 ```text
-schemabot apply -d orders -e production
+schemabot apply -s schema/orders -e production
                     │
                     ▼
 ┌──────────────────────────────────────┐
@@ -660,9 +660,10 @@ schemabot apply -d orders -e production
 └──────────────────────────────────────┘
 ```
 
-Steps 1 and 2 are all the apply itself does. The apply driver never waits on
-GitHub, so a GitHub outage cannot slow down or fail an apply, from the CLI or
-from a PR. Steps 3 to 6 run in a background loop that every SchemaBot server
+Steps 1 and 2 make no GitHub calls, so a GitHub outage cannot slow down or
+fail a CLI apply. A PR apply also posts its summary comment and updates its own
+check, but only after step 1 has stored the completed state: an outage can
+delay that comment, never undo the apply. Steps 3 to 6 run in a background loop that every SchemaBot server
 starts. Any server can claim a request, and a lease keeps two servers from
 working the same one.
 
@@ -676,15 +677,17 @@ Which PRs get re-planned:
   apply ([MG-5](invariants.md#mg-5-apply-owned-check-rows-are-released-only-by-their-owner)).
 - A PR that no longer changes the database keeps its check as it was
   ([MG-15](invariants.md#mg-15-another-apply-never-blocks-a-pull-request-that-leaves-the-database-alone)).
-- One request fully re-plans at most 10 PRs, at most 3 at a time. PRs whose
+- Each attempt at a request re-plans at most 10 PRs, 3 at a time. PRs whose
   checks could pass go first, most recently updated first. A PR past the limit
   is blocked with `schema_changed_replan_deferred` and re-plans on its next
-  push, on a re-run of the check, or in a later request with a slot left.
+  push, on a re-run of the check, or in a later request with a slot left. A
+  retry hands out its 10 slots again and skips the PRs already re-planned.
 - A re-plan that fails, for example because the PR's DDL no longer fits the
   new schema, blocks the PR with `schema_changed_replan_failed`. See
   [Blocking Reasons](#blocking-reasons).
 
-If GitHub is down during steps 5 and 6, the request is retried:
+If GitHub is down during steps 5 and 6, the request is retried. Until the last
+attempt fails, PR 101's stored check and its Check Run keep their old result.
 
 ```text
 attempt 1 fails ─► retry in 1 min ─► ... ─► attempt 5 fails
@@ -694,11 +697,18 @@ attempt 1 fails ─► retry in 1 min ─► ... ─► attempt 5 fails
                          (storage write only, no GitHub call)
                                                   │
                                                   ▼
-                         its Check Run is updated once GitHub is back
+                         a re-plan of PR 101 is queued; it updates
+                         the Check Run once GitHub answers
 ```
 
-So an outage only delays the other PRs, and while it lasts they end up blocked,
-never passing on a plan made against the old schema ([MG-1](invariants.md#mg-1-uncertainty-is-never-converted-into-a-passing-check)).
+The stored check never passes on a plan made against the old schema
+([MG-1](invariants.md#mg-1-uncertainty-is-never-converted-into-a-passing-check)).
+Branch protection reads the Check Run, though, and that can only change once
+GitHub answers. A Check Run that was green before the apply stays green until
+the queued re-plan updates it. That re-plan has its own retry budget, and if it
+runs out SchemaBot logs an error and the Check Run stays as it was. After an
+outage, make sure each open PR on that database shows a refreshed SchemaBot
+check, and re-run the check on any that do not.
 
 Each pass of the loop also does two kinds of cleanup:
 
