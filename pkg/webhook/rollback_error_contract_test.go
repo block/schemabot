@@ -571,31 +571,44 @@ func TestRollbackCommandCoreWithholdsRetryableCommentsUnderDurableDriver(t *test
 	sourceTasks := func() *rollbackTestTaskStore {
 		return &rollbackTestTaskStore{tasks: []*storage.Task{latestCompletedSourceTask()}}
 	}
+	unavailable := func() tern.Client {
+		return &rollbackPlanTernClient{planErr: grpcstatus.Error(grpccodes.Unavailable, "connection refused")}
+	}
 	tests := []struct {
 		name    string
-		storage func() *rollbackTestStorage
-		remote  bool
+		storage func() storage.Storage
+		// tern serves the source apply's remote deployment; nil keeps the
+		// plan local.
+		tern func() tern.Client
 	}{
-		{name: "apply lookup failure", storage: func() *rollbackTestStorage {
+		{name: "storage not configured", storage: func() storage.Storage { return nil }},
+		{name: "apply store not configured", storage: func() storage.Storage { return &rollbackTestStorage{} }},
+		{name: "apply lookup failure", storage: func() storage.Storage {
 			return &rollbackTestStorage{applies: &rollbackTestApplyStore{err: errors.New("storage read failed")}}
 		}},
-		{name: "source plan read failure", storage: func() *rollbackTestStorage {
+		{name: "source plan read failure", storage: func() storage.Storage {
 			return &rollbackTestStorage{applies: sourceApply(), plans: &rollbackTestPlanStore{err: errors.New("storage read failed")}, tasks: &rollbackTestTaskStore{}}
 		}},
-		{name: "revalidation failure after lock acquisition", storage: func() *rollbackTestStorage {
+		{name: "lock store not configured", storage: func() storage.Storage { return validRollbackStorage(nil) }},
+		{name: "revalidation failure after lock acquisition", storage: func() storage.Storage {
 			return &rollbackTestStorage{applies: sourceApply(), plans: &rollbackFlakyPlanStore{plan: capturedSourcePlan(), failAfter: 1}, tasks: sourceTasks(), locks: &rollbackTestLockStore{}}
 		}},
-		{name: "rollback plan source read failure", storage: func() *rollbackTestStorage {
+		{name: "rollback plan source read failure", storage: func() storage.Storage {
 			return &rollbackTestStorage{applies: sourceApply(), plans: &rollbackFlakyPlanStore{plan: capturedSourcePlan(), failAfter: 2}, tasks: sourceTasks(), locks: &rollbackTestLockStore{}}
 		}},
-		{name: "lock status read failure", storage: func() *rollbackTestStorage {
+		{name: "lock status read failure", storage: func() storage.Storage {
 			return validRollbackStorage(&rollbackTestLockStore{getErr: errors.New("storage read failed")})
 		}},
-		{name: "lock acquire failure", storage: func() *rollbackTestStorage {
+		{name: "lock acquire failure", storage: func() storage.Storage {
 			return validRollbackStorage(&rollbackTestLockStore{acquireErr: errors.New("storage write failed")})
 		}},
-		{name: "remote plan unavailability", remote: true, storage: func() *rollbackTestStorage {
+		{name: "remote plan unavailability", tern: unavailable, storage: func() storage.Storage {
 			return remotePlanRollbackStorage(&rollbackTestLockStore{})
+		}},
+		{name: "plan pin failure", tern: rollbackPlanWithOneChange, storage: func() storage.Storage {
+			st := remotePlanRollbackStorage(&pinFailsLockStore{rollbackTestLockStore: &rollbackTestLockStore{}})
+			st.plans = &planStoringPlanStore{rollbackTestPlanStore: st.plans.(*rollbackTestPlanStore)}
+			return st
 		}},
 	}
 	for _, tt := range tests {
@@ -603,9 +616,8 @@ func TestRollbackCommandCoreWithholdsRetryableCommentsUnderDurableDriver(t *test
 			client, mux := setupGitHubServer(t)
 			comments := recordComments(t, mux)
 			h := unlockTestHandler(t, tt.storage(), ghclient.NewInstallationClient(client, testLogger()))
-			if tt.remote {
-				h.service.RegisterTernClient("tenant-a", "staging",
-					&rollbackPlanTernClient{planErr: grpcstatus.Error(grpccodes.Unavailable, "connection refused")})
+			if tt.tern != nil {
+				h.service.RegisterTernClient("tenant-a", "staging", tt.tern())
 			}
 			command := rollbackCommand()
 			command.SuppressRetryComments = true
@@ -617,6 +629,39 @@ func TestRollbackCommandCoreWithholdsRetryableCommentsUnderDurableDriver(t *test
 			assert.Empty(t, comments, "a retryable exit under the durable driver must not post a comment")
 		})
 	}
+}
+
+// pinFailsLockStore takes the command's lock on the first Acquire and fails
+// the second, which pins the rollback plan, with a transient storage error.
+type pinFailsLockStore struct {
+	*rollbackTestLockStore
+}
+
+func (s *pinFailsLockStore) Acquire(ctx context.Context, lock *storage.Lock) error {
+	if err := s.rollbackTestLockStore.Acquire(ctx, lock); err != nil {
+		return err
+	}
+	if s.acquireCalls > 1 {
+		return errors.New("storage write failed")
+	}
+	return nil
+}
+
+// rollbackPlanWithOneChange is a remote deployment that returns a rollback
+// plan dropping one index, so the command reaches the pin.
+func rollbackPlanWithOneChange() tern.Client {
+	return &rollbackPlanTernClient{planResp: &ternv1.PlanResponse{
+		PlanId: "plan-rollback",
+		Changes: []*ternv1.SchemaChange{{
+			Namespace: "default",
+			TableChanges: []*ternv1.TableChange{{
+				Namespace:  "default",
+				TableName:  "users",
+				Ddl:        "ALTER TABLE `users` DROP INDEX `idx_email`",
+				ChangeType: ternv1.ChangeType_CHANGE_TYPE_ALTER,
+			}},
+		}},
+	}}
 }
 
 // Terminal outcomes are the command's answer — a missing apply ID, an apply

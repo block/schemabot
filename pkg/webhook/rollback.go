@@ -67,9 +67,10 @@ func (h *Handler) handleRollbackCommand(repo string, pr int, installationID int6
 // the core classifies retryable: the gate still fails closed for this
 // delivery, but the outcome is not the command's answer.
 //
-// A posted PR comment does not imply a terminal disposition: retryable sites
-// post best-effort error comments too, so a durable driver re-driving one may
-// post the same comment again.
+// A posted PR comment does not imply a terminal disposition: under
+// synchronous handling retryable sites post best-effort error comments too.
+// Under the durable driver they post nothing, and the driver posts the one
+// terminal answer if every attempt fails.
 //
 // The parent context scopes the command beyond its own timeout: the
 // synchronous wrapper passes context.Background(), while the durable driver
