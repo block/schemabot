@@ -12,6 +12,7 @@ package webhook
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -440,7 +441,52 @@ func TestE2EMergeGateDeferralRetriesWhenSiblingMovedToUnplannedHead(t *testing.T
 	assert.Equal(t, checkConclusionSuccess, got.Conclusion, "the new head is not blocked blind")
 	assert.Empty(t, got.BlockingReason)
 	assert.Zero(t, got.PlannedThroughRequestID)
-	assert.Contains(t, m.logs.String(), "merge gate retrying: a sibling PR moved to a newer head")
+	assert.Contains(t, m.logs.String(), "merge gate re-evaluating: a sibling PR moved to a newer head")
+}
+
+// A sibling PR is pushed while the request's final attempt fails it closed,
+// and the new head's plan read the schema before this apply ran. No retry
+// follows, so the final attempt reads the row again and blocks the new head
+// instead of leaving it passing on a plan older than the schema change.
+func TestE2EMergeGateFinalAttemptFailsMovedSiblingHeadClosed(t *testing.T) {
+	m := newMergeGateSkipHarness(t, "webhook_mergegate_final_moved", "webhook_mergegate_final_moved")
+	applyID := int64(91000112)
+	recordRefreshRequest(t, m.svc, &storage.MergeGateRequest{
+		ApplyID:         applyID,
+		ApplyIdentifier: fmt.Sprintf("apply_mergegate_final_moved_%d", time.Now().UnixNano()),
+		Environment:     "staging",
+		DatabaseType:    "mysql",
+		DatabaseName:    m.dbName,
+		RequestedBy:     "cli:tester@host",
+	})
+	req, err := m.svc.Storage().MergeGateRequests().GetByApplyID(t.Context(), applyID)
+	require.NoError(t, err)
+	require.NotNil(t, req)
+
+	sibling, err := m.svc.Storage().Checks().Get(t.Context(), "octocat/hello-world", 1, "staging", "mysql", m.dbName)
+	require.NoError(t, err)
+	require.NotNil(t, sibling)
+	pushed := *sibling
+	pushed.ID = 0
+	pushed.HeadSHA = "pushedsha789"
+	pushed.PlannedThroughRequestID = 0
+	require.NoError(t, m.svc.Storage().Checks().Upsert(t.Context(), &pushed))
+	m.github.HeadSHAs = []string{"pushedsha789"}
+
+	err = m.handler.failClosedOnFinalAttempt(t.Context(), req, sibling, errors.New("re-plan failed on the final attempt"))
+	require.NoError(t, err)
+
+	got, err := m.svc.Storage().Checks().Get(t.Context(), "octocat/hello-world", 1, "staging", "mysql", m.dbName)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Equal(t, "pushedsha789", got.HeadSHA)
+	assert.Equal(t, checkConclusionActionRequired, got.Conclusion, "the new head is failed closed")
+	assert.Equal(t, schemaChangedReplanFailedBlock.blockingReason, got.BlockingReason)
+	assert.Equal(t, req.ID, got.PlannedThroughRequestID)
+	published := awaitCompletedAggregateCheckRun(t, m.github)
+	assert.Equal(t, "pushedsha789", published.HeadSHA)
+	assert.Equal(t, checkConclusionActionRequired, published.Conclusion)
+	assert.Contains(t, m.logs.String(), "merge gate final attempt failing the sibling PR's newer head closed")
 }
 
 // An apply defers a sibling PR's re-plan, and a later apply to the same

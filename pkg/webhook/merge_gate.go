@@ -69,6 +69,10 @@ const (
 	// the stuck sweep.
 	mergeGateFinalFlipTimeout = 30 * time.Second
 
+	// maxFinalFlipHeadReads bounds how many times a final-attempt flip reads
+	// a sibling's row again after a push moved it to a newer head.
+	maxFinalFlipHeadReads = 3
+
 	// mergeGateReplanCap bounds how many sibling PRs one request re-plans in
 	// full. A re-plan costs about as many GitHub requests as an auto-plan,
 	// and every sibling shares the installation's quota with every other PR
@@ -920,7 +924,7 @@ func (h *Handler) blockCheckForFailedRefresh(ctx context.Context, client *ghclie
 // Run catches up once GitHub recovers, and the error fails the request rather
 // than recording it as completed.
 func (h *Handler) failClosedAfterRetriesExhausted(ctx context.Context, req *storage.MergeGateRequest, check *storage.Check, cause error) error {
-	flipped, err := h.failStoredCheckClosed(ctx, req, check, fmt.Errorf("retry budget exhausted: %w", cause))
+	check, flipped, err := h.failCurrentHeadClosed(ctx, req, check, fmt.Errorf("retry budget exhausted: %w", cause))
 	if err != nil {
 		return errors.Join(cause, err)
 	}
@@ -936,6 +940,46 @@ func (h *Handler) failClosedAfterRetriesExhausted(ctx context.Context, req *stor
 		return h.queueCheckRunCatchUp(ctx, req, check, installationID, err)
 	}
 	return nil
+}
+
+// failCurrentHeadClosed fails a sibling's stored check state closed at the
+// head the row holds now, and returns the row it blocked. No retry follows the
+// final attempt, so a push that moved the row past the head the fan-out read
+// must not end the request with the new head passing on a plan older than this
+// schema change. When storage refuses the block for that reason, the row is
+// read again and the block is written at its current head. A head that keeps
+// moving is bounded by maxFinalFlipHeadReads and returned as an error, which
+// leaves the request for the stuck sweep.
+func (h *Handler) failCurrentHeadClosed(ctx context.Context, req *storage.MergeGateRequest, check *storage.Check, cause error) (*storage.Check, bool, error) {
+	for read := 1; ; read++ {
+		flipped, err := h.failStoredCheckClosed(ctx, req, check, cause)
+		if !errors.Is(err, storage.ErrCheckHeadMovedPastBlock) {
+			return check, flipped, err
+		}
+		if read == maxFinalFlipHeadReads {
+			return check, false, fmt.Errorf("fail %s#%d closed for apply %s: the PR head moved on each of %d reads: %w",
+				check.Repository, check.PullRequest, req.ApplyIdentifier, read, err)
+		}
+		current, getErr := h.service.Storage().Checks().Get(ctx, check.Repository, check.PullRequest,
+			check.Environment, check.DatabaseType, check.DatabaseName)
+		if getErr != nil {
+			return check, false, fmt.Errorf("re-read %s#%d to fail its newer head closed for apply %s: %w",
+				check.Repository, check.PullRequest, req.ApplyIdentifier, errors.Join(err, getErr))
+		}
+		if current == nil {
+			h.logger.Info("merge gate final attempt found the sibling PR's stored check removed after its head moved; nothing is left to fail closed",
+				"apply_id", req.ApplyIdentifier, "repo", check.Repository, "pr", check.PullRequest,
+				"environment", req.Environment, "database_type", req.DatabaseType,
+				"database", req.DatabaseName, "check_head_sha", check.HeadSHA)
+			return check, false, nil
+		}
+		h.logger.Info("merge gate final attempt failing the sibling PR's newer head closed",
+			"apply_id", req.ApplyIdentifier, "repo", check.Repository, "pr", check.PullRequest,
+			"environment", req.Environment, "database_type", req.DatabaseType,
+			"database", req.DatabaseName, "check_head_sha", check.HeadSHA,
+			"current_head_sha", current.HeadSHA)
+		check = current
+	}
 }
 
 // publishFailedClosedCheck folds the PR's aggregate Check Run once after a
@@ -1109,9 +1153,10 @@ func (h *Handler) storeMergeGateBlock(ctx context.Context, req *storage.MergeGat
 	flipped, err := h.service.Storage().Checks().MarkBlockedForFailedRefresh(ctx, &blocked)
 	if errors.Is(err, storage.ErrCheckHeadMovedPastBlock) {
 		// A push landed after the fan-out read the row, and the new head's
-		// plan read the live schema before this schema change. The attempt
-		// fails so the retry reads the new head and re-plans or blocks it.
-		h.logger.Info("merge gate retrying: a sibling PR moved to a newer head whose plan predates the schema change",
+		// plan read the live schema before this schema change. The write
+		// fails so the caller reads the new head again: a retry re-plans or
+		// blocks it, and a final attempt blocks it.
+		h.logger.Info("merge gate re-evaluating: a sibling PR moved to a newer head whose plan predates the schema change",
 			"apply_id", req.ApplyIdentifier, "repo", check.Repository, "pr", check.PullRequest,
 			"environment", req.Environment, "database_type", req.DatabaseType,
 			"database", req.DatabaseName, "check_head_sha", check.HeadSHA,
