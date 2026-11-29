@@ -964,6 +964,16 @@ func (c *LocalClient) pullSchemaFromEngine(ctx context.Context, req *ternv1.Pull
 		}
 		engineReq = proto.Clone(req).(*ternv1.PullSchemaRequest)
 		engineReq.Namespace = physical
+		for i, namespace := range engineReq.ImportNamespaces {
+			if namespace == "" {
+				continue
+			}
+			physical, resolveErr := c.physicalNamespace(namespace)
+			if resolveErr != nil {
+				return nil, fmt.Errorf("resolve PostgreSQL import namespace: %w", resolveErr)
+			}
+			engineReq.ImportNamespaces[i] = physical
+		}
 	}
 	resp, err := puller.PullSchema(ctx, engineReq)
 	if err != nil {

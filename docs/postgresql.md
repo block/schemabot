@@ -1043,7 +1043,14 @@ changes it.
 
 A key into another namespace that has schema files is refused, because a plan
 of that namespace could change the table under the key. Keep tables that
-reference each other in one namespace.
+reference each other in one namespace. "Has schema files" is decided for each
+plan: a namespace that `ignore_namespaces` leaves out of a plan counts as
+unmanaged in it, so the same key can plan in one environment and be refused in
+another, and onboarding a namespace later turns keys into it into refusals.
+
+A key into `public` is refused too, whether the file is in `public` or another
+namespace, because every plan reads `public` on its search path. Keep the
+referenced table in the file's own namespace.
 
 The referenced table must already exist on the target. A table the same plan
 creates does not count: create the referenced table first, then add the key.
@@ -1101,7 +1108,7 @@ Which tables depends on the case:
 
 | The foreign key | Tables skipped | Why |
 |---|---|---|
-| Crosses namespaces | Both | A file cannot reference a table in another namespace |
+| Crosses into another namespace the import manages, or into `public` | Both | A plan refuses a key into either |
 | Sits on a partition | The referenced table, with a reason that names the partition's key | A partition has no file of its own. Declare the key on the partitioned parent |
 | Sits on a table with no file of its own, such as one an extension owns | The referenced table | The key would be lost from the baseline |
 | References its own table through a standalone unique index | The referencing table | The file would declare the key before the index exists. Make the index an immediate `UNIQUE` constraint to pull it. A deferrable one does not count |

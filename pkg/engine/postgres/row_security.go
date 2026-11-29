@@ -100,6 +100,7 @@ func plannerRefusal(err error) error {
 		errors.Is(err, statement.ErrForeignKeyIntoSystemSchema),
 		errors.Is(err, errForeignKeyIntoManagedNamespace),
 		errors.Is(err, errForeignKeyIntoReservedSchema),
+		errors.Is(err, errForeignKeyIntoMissingSchema),
 		errors.Is(err, schemadiff.ErrDesiredStatementRejected),
 		errors.Is(err, executor.ErrPolicyRecursion),
 		errors.As(err, new(*removedRowSecurityError)):

@@ -98,19 +98,22 @@ func TestApplyAForeignKeyIntoAnUnmanagedSchema(t *testing.T) {
 // A foreign key may reach only a schema no schema file manages. One into
 // another namespace the plan manages, into a schema the target lacks, or
 // into a schema SchemaBot or the server reserves is refused as a plan
-// refusal, with what to change.
+// refusal, with what to change. So is one into public, from public itself
+// or from another namespace, since public is on every plan's search path.
 func TestPlanRefusesAForeignKeyIntoASchemaItMayNotReach(t *testing.T) {
 	const database = "fk_unreachable_test"
 	dsn, db := testutil.StartPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), platformAuthSchema+`
 		CREATE SCHEMA billing;
-		CREATE TABLE billing.accounts (id bigint PRIMARY KEY)`)
+		CREATE TABLE billing.accounts (id bigint PRIMARY KEY);
+		CREATE TABLE public.users (id bigint PRIMARY KEY)`)
 	require.NoError(t, err)
 	credentials := &engine.Credentials{DSN: dsn}
 	billing := map[string]string{"accounts.sql": `CREATE TABLE accounts (id bigint PRIMARY KEY)`}
 
 	tests := []struct {
 		name      string
+		namespace string
 		reference string
 		managed   schema.SchemaFiles
 		sentinel  error
@@ -126,8 +129,19 @@ func TestPlanRefusesAForeignKeyIntoASchemaItMayNotReach(t *testing.T) {
 		{
 			name:      "a schema the target lacks",
 			reference: "ledger.entries (id)",
-			sentinel:  schemadiff.ErrReferencedTableNotFound,
-			wantErr:   `references "ledger"."entries", and schema "ledger" does not exist on the target`,
+			sentinel:  errForeignKeyIntoMissingSchema,
+			wantErr:   `references "ledger"."entries", and schema "ledger" does not exist on the target. Create the schema and its table on the target first, or remove the key`,
+		},
+		{
+			name:      "public from another namespace",
+			reference: "public.users (id)",
+			sentinel:  schemadiff.ErrForeignKeySchemaNotAllowed,
+		},
+		{
+			name:      "public from public, qualified",
+			namespace: "public",
+			reference: "public.users (id)",
+			sentinel:  schemadiff.ErrForeignKeySchemaNotAllowed,
 		},
 		{
 			name:      "a schema SchemaBot reserves",
@@ -144,7 +158,11 @@ func TestPlanRefusesAForeignKeyIntoASchemaItMayNotReach(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			files := schema.SchemaFiles{"app": {Files: map[string]string{
+			namespace := tt.namespace
+			if namespace == "" {
+				namespace = "app"
+			}
+			files := schema.SchemaFiles{namespace: {Files: map[string]string{
 				"orders.sql": `CREATE TABLE orders (id bigint PRIMARY KEY, ref_id bigint REFERENCES ` + tt.reference + `)`,
 			}}}
 			maps.Copy(files, tt.managed)
@@ -153,6 +171,8 @@ func TestPlanRefusesAForeignKeyIntoASchemaItMayNotReach(t *testing.T) {
 			assert.True(t, engine.IsPlanRefused(err), "the refusal must be typed: %v", err)
 			assert.ErrorIs(t, err, tt.sentinel)
 			assert.Contains(t, err.Error(), tt.wantErr)
+			assert.NotContains(t, err.Error(), "apply the referenced table first",
+				"the referenced table exists, so creating it first is not the remedy")
 		})
 	}
 }

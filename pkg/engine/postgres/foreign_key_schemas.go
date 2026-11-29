@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/block/pg-sprite/pkg/schemadiff"
 	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -91,6 +90,10 @@ var errForeignKeyIntoManagedNamespace = errors.New("a foreign key references a t
 // SchemaBot reserves for itself or the server.
 var errForeignKeyIntoReservedSchema = errors.New("a foreign key references a table in a schema SchemaBot reserves")
 
+// errForeignKeyIntoMissingSchema refuses a foreign key into a schema the
+// target does not have.
+var errForeignKeyIntoMissingSchema = errors.New("a foreign key references a table in a schema the target does not have")
+
 // refuseUnreachable refuses the first foreign key of the file that
 // references a schema it may not reach, naming why in the file author's
 // terms. A key into the table's own namespace, qualified, is left to the
@@ -109,8 +112,8 @@ func (r foreignKeyReach) refuseUnreachable(namespace string, desired statement.D
 			return fmt.Errorf("%w: the foreign key on %s references %s. Remove the key",
 				errForeignKeyIntoReservedSchema, quoteName(desired.Table()), quoteName(ref.Schema, ref.Name))
 		default:
-			return fmt.Errorf("%w: the foreign key on %s references %s, and schema %s does not exist on the target",
-				schemadiff.ErrReferencedTableNotFound, quoteName(desired.Table()), quoteName(ref.Schema, ref.Name), quoteName(ref.Schema))
+			return fmt.Errorf("%w: the foreign key on %s references %s, and schema %s does not exist on the target. Create the schema and its table on the target first, or remove the key",
+				errForeignKeyIntoMissingSchema, quoteName(desired.Table()), quoteName(ref.Schema, ref.Name), quoteName(ref.Schema))
 		}
 	}
 	return nil
