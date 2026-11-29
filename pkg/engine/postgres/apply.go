@@ -1289,9 +1289,9 @@ func resourceExhaustedCause(build error) (cause, lead string) {
 	case sqlstateDiskFull:
 		return "the server ran out of disk or shared memory space (" + pgErr.Code + ")", "free disk space or shared memory on the server"
 	case sqlstateOutOfMemory:
-		return "the server ran out of memory or locks (" + pgErr.Code + ")", "lower maintenance_work_mem or raise max_locks_per_transaction"
+		return "the server ran out of memory or locks (" + pgErr.Code + ")", "lower maintenance_work_mem or raise max_locks_per_transaction, which takes a restart"
 	case sqlstateTooManyConnections:
-		return "the server had no connection slot left (" + pgErr.Code + ")", "free connection slots or raise max_connections"
+		return "the server had no connection slot left (" + pgErr.Code + ")", "free connection slots or raise max_connections, which takes a restart"
 	case sqlstateConfigurationLimitExceeded:
 		if limit, ok := tempFileLimit(pgErr.Message); ok {
 			return "the build hit temp_file_limit of " + limit + "kB (" + pgErr.Code + ")", "raise temp_file_limit"
