@@ -101,6 +101,7 @@ func TestFilterPullSchemaTablesKeepsSubstringMatches(t *testing.T) {
 					"payments":      "CREATE TABLE `payments` (`id` bigint NOT NULL);",
 				},
 				Artifacts:        map[string]string{"vschema": "{}"},
+				EnumTypes:        map[string]string{"mood": "CREATE TYPE mood AS ENUM ('happy');\n"},
 				NamespaceCatalog: &apitypes.NamespaceCatalog{Name: "orders", Engine: "mysql", TableCount: 3},
 				TableCatalog: map[string]*apitypes.TableCatalog{
 					"users":    {Name: "users"},
@@ -127,6 +128,7 @@ func TestFilterPullSchemaTablesKeepsSubstringMatches(t *testing.T) {
 		"user_settings": "CREATE TABLE `user_settings` (`id` bigint NOT NULL);",
 	}, ns.Tables)
 	assert.Nil(t, ns.Artifacts, "namespace-scoped artifacts must be omitted from a table-filtered pull")
+	assert.Nil(t, ns.EnumTypes, "namespace-scoped enum types must be omitted from a table-filtered pull")
 	require.NotNil(t, ns.NamespaceCatalog)
 	assert.Equal(t, int32(len(ns.Tables)), ns.NamespaceCatalog.TableCount, "the namespace catalog count must match the filtered tables")
 	assert.Equal(t, map[string]*apitypes.TableCatalog{"users": {Name: "users"}}, ns.TableCatalog)
@@ -281,4 +283,39 @@ func TestFilterPullSchemaTablesKeepsMatchingSkippedTables(t *testing.T) {
 	require.Contains(t, resp.Namespaces, "billing", "a namespace whose only match is a skipped table stays")
 	assert.Empty(t, resp.Namespaces["billing"].Tables)
 	assert.Equal(t, []apitypes.SkippedTable{{Table: "audit_ledger", Reason: "table inheritance cannot be rendered as a desired schema"}}, resp.Namespaces["billing"].SkippedTables)
+}
+
+// A table filter leaves enum types out of the printed schema, so the
+// divergence beside it leaves them out too. Enum types are not tables, so
+// dropping them leaves each target's table count alone.
+func TestFilterPullSchemaTablesDropsEnumTypeDivergence(t *testing.T) {
+	resp := &apitypes.PullSchemaResponse{
+		Database:    "orders",
+		Type:        "postgres",
+		Environment: "production",
+		Namespaces: map[string]*apitypes.PulledNamespace{
+			"app": {
+				Tables:    map[string]string{"users": "CREATE TABLE users (id bigint PRIMARY KEY);"},
+				EnumTypes: map[string]string{"user_state": "CREATE TYPE user_state AS ENUM ('active');"},
+			},
+		},
+		TableCount: 1,
+		Targets: []*apitypes.TargetDivergence{
+			{Deployment: "eu", Target: "orders-001", TableCount: 1, Primary: true},
+			{Deployment: "eu", Target: "orders-002", TableCount: 1, DivergedTables: []apitypes.DivergedTable{
+				{Namespace: "app", Table: "users", Difference: apitypes.DivergenceDiffers},
+				{Namespace: "app", Table: "user_state", Kind: apitypes.DivergedEnumType, Difference: apitypes.DivergenceOnlyOnPrimary},
+				{Namespace: "app", Table: "users_tier", Kind: apitypes.DivergedEnumType, Difference: apitypes.DivergenceOnlyOnTarget},
+			}},
+		},
+	}
+
+	require.NoError(t, filterPullSchemaTables(resp, "user"))
+
+	assert.Nil(t, resp.Namespaces["app"].EnumTypes)
+	diverged := resp.Targets[1]
+	assert.Equal(t, []apitypes.DivergedTable{
+		{Namespace: "app", Table: "users", Difference: apitypes.DivergenceDiffers},
+	}, diverged.DivergedTables)
+	assert.Equal(t, int32(1), diverged.TableCount)
 }

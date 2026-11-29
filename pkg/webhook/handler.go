@@ -30,6 +30,7 @@ import (
 	"github.com/block/schemabot/pkg/metrics"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
 // defaultAppName is the synthetic App name used when SchemaBot runs against
@@ -235,6 +236,9 @@ type Handler struct {
 	// for the next poll tick; buffered so one pending kick coalesces any
 	// number of concurrent recordings.
 	mergeGateKick chan struct{}
+	// mergeGatePRChanges remembers which databases each PR head changes, so
+	// merge gate fan-outs discover a sibling's files once per head.
+	mergeGatePRChanges *prChangesCache
 
 	logger                     *slog.Logger
 	priorEnvCheckMaxAttempts   int
@@ -438,6 +442,7 @@ func NewHandlerWithDispatch(service *api.Service, ghClients github.ClientSet, we
 		mergeGateLeaseDuration:      defaultMergeGateLeaseDuration,
 		mergeGateSweepLookback:      defaultMergeGateSweepLookback,
 		mergeGateKick:               make(chan struct{}, 1),
+		mergeGatePRChanges:          newPRChangesCache(),
 		webhookReconcileScanClaim:   defaultWebhookReconcileScanClaim,
 		checkSuiteRecoveryGrace:     defaultCheckSuiteRecoveryGrace,
 		priorEnvCheckMaxAttempts:    defaultPriorEnvCheckMaxAttempts,
@@ -1136,8 +1141,10 @@ func (h *Handler) ReconcileMissingSummaryComments(ctx context.Context) {
 		view := h.shardedPlans.resolve(ctx, h.service.Storage(), apply, ops)
 		stoppedByFreeze := h.service.StoppedByFreeze(ctx, apply)
 		rejections := loadControlRejections(ctx, h.service.Storage(), h.logger, apply)
+		leftConstraints := templates.RenderLeftConstraints(api.LeftConstraints(ctx, h.service.Storage(), h.logger, apply), namesDeployments(ops, err))
 		renderBody := func(apply *storage.Apply) string {
 			body := formatApplySummaryComment(apply, ops, released, tasks, display, nil, view, h.deploymentTenant(), h.cliName(), stoppedByFreeze)
+			body += leftConstraintsSection(leftConstraints, h.logger, apply, body)
 			return body + renderControlRejections(rejections, h.logger, apply, body)
 		}
 		summaryBody := summaryWithFailureLogs(ctx, h.service.Storage(), h.engineLogReader(), h.logger, apply, renderBody)

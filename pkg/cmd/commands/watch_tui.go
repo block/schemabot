@@ -51,6 +51,9 @@ type WatchModel struct {
 	// stoppedByFreeze names the freeze that stopped the apply, nil when an
 	// operator stopped it or it is not stopped.
 	stoppedByFreeze *apitypes.FreezeStopRef
+	// leftConstraints are the constraints a cancelled schema change added and
+	// could not remove, empty when it left none.
+	leftConstraints []apitypes.LeftConstraint
 	// errorMsg is the error the view shows. It is display text only: a failed
 	// poll the watch is still retrying or a refused control request leaves it
 	// set while the watch carries on, so it does not decide the exit status.
@@ -98,22 +101,23 @@ type progressMsg struct {
 	state        string
 	tables       []templates.TableProgress
 	operations   []templates.ProgressOperation
-	released     bool                    // apply-level release latch: a released pause runs degraded, not paused
-	sharded      bool                    // one change fanned out across its keyspaces' shards
-	atOnce       int                     // how many of the apply's operations the server runs at once
-	deferCutover bool                    // the apply waits for an operator at each cutover
-	stoppedBy    *apitypes.FreezeStopRef // the freeze that stopped the apply, nil when none did
-	errorMsg     string                  // Human-readable error message
-	failed       bool                    // true when the API call didn't return usable progress data
-	retryable    bool                    // when failed, whether the TUI should keep polling
-	retryAfter   time.Duration           // when failed, the delay the response asked for before the next poll
-	applyID      string                  // Populated from progress responses
-	database     string                  // Populated from apply-id progress responses
-	environment  string                  // Populated from apply-id progress responses
-	engine       string                  // Engine name (e.g., "Spirit", "PlanetScale")
-	metadata     map[string]string       // Engine metadata (e.g., deploy_request_url)
-	buildWork    apitypes.BuildWork      // the engine's index build in flight, if any
-	stepsTotal   int                     // statements the engine runs for the apply
+	released     bool                      // apply-level release latch: a released pause runs degraded, not paused
+	sharded      bool                      // one change fanned out across its keyspaces' shards
+	atOnce       int                       // how many of the apply's operations the server runs at once
+	deferCutover bool                      // the apply waits for an operator at each cutover
+	stoppedBy    *apitypes.FreezeStopRef   // the freeze that stopped the apply, nil when none did
+	left         []apitypes.LeftConstraint // constraints a cancelled schema change could not remove
+	errorMsg     string                    // Human-readable error message
+	failed       bool                      // true when the API call didn't return usable progress data
+	retryable    bool                      // when failed, whether the TUI should keep polling
+	retryAfter   time.Duration             // when failed, the delay the response asked for before the next poll
+	applyID      string                    // Populated from progress responses
+	database     string                    // Populated from apply-id progress responses
+	environment  string                    // Populated from apply-id progress responses
+	engine       string                    // Engine name (e.g., "Spirit", "PlanetScale")
+	metadata     map[string]string         // Engine metadata (e.g., deploy_request_url)
+	buildWork    apitypes.BuildWork        // the engine's index build in flight, if any
+	stepsTotal   int                       // statements the engine runs for the apply
 }
 
 type cutoverResultMsg struct {
@@ -236,6 +240,7 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.maxOperationsAtOnce = msg.atOnce
 		m.deferCutover = msg.deferCutover
 		m.stoppedByFreeze = msg.stoppedBy
+		m.leftConstraints = msg.left
 		m.errorMsg = msg.errorMsg
 		m.buildWork = msg.buildWork
 		m.stepsTotal = msg.stepsTotal

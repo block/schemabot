@@ -1,0 +1,193 @@
+{{/* The setup pages: "start" sends the manifest to GitHub, "install" shows the saved credentials and links to the installation page, and "message" explains why the setup stopped. */}}
+{{define "top"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Connect SchemaBot to GitHub</title>
+<link rel="icon" href="data:image/svg+xml,{{logoURL}}">
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #fafaf9; --surface: #ffffff; --ink: #18181b; --ink-2: #3f3f46; --muted: #71717a; --faint: #a1a1aa;
+  --line: #e4e4e7; --line-2: #f4f4f5; --accent: #0d9488; --accent-soft: #f0fdfa; --accent-line: #99f6e4;
+  --btn: #18181b; --btn-ink: #fafafa; --btn-hover: #27272a; --ok: #059669; --ring: rgba(13,148,136,.35);
+  --shadow: 0 1px 2px rgba(0,0,0,.04), 0 8px 24px -12px rgba(0,0,0,.10); --seg-on: #ffffff;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0c0c0e; --surface: #141417; --ink: #f4f4f5; --ink-2: #d4d4d8; --muted: #a1a1aa; --faint: #71717a;
+    --line: #27272a; --line-2: #1c1c20; --accent: #2dd4bf; --accent-soft: #0f2a27; --accent-line: #115e59;
+    --btn: #fafafa; --btn-ink: #18181b; --btn-hover: #e4e4e7; --ok: #34d399; --ring: rgba(45,212,191,.35); --seg-on: #2a2a30;
+    --shadow: 0 1px 2px rgba(0,0,0,.4), 0 12px 32px -16px rgba(0,0,0,.6);
+  }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body { margin: 0; background: var(--bg); color: var(--ink);
+  font: 14.5px/1.55 ui-sans-serif, -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased; display: flex; flex-direction: column; }
+main { flex: 1; width: 100%; max-width: 440px; margin: 0 auto; padding: 72px 16px 40px; }
+.pair { display: flex; align-items: center; justify-content: center; gap: 14px; margin-bottom: 28px; }
+.tile { width: 56px; height: 56px; border-radius: 14px; background: var(--surface); border: 1px solid var(--line);
+  box-shadow: var(--shadow); display: grid; place-items: center; }
+.tile svg { width: 38px; height: 38px; }
+.tile.gh svg { width: 28px; height: 28px; fill: var(--ink); }
+.link { display: flex; gap: 4px; }
+.link i { width: 4px; height: 4px; border-radius: 50%; background: var(--faint); opacity: .5; animation: pulse 1.6s infinite ease-in-out; }
+.link i:nth-child(2) { animation-delay: .2s; } .link i:nth-child(3) { animation-delay: .4s; }
+.done .link i { animation: none; background: var(--ok); opacity: 1; }
+@keyframes pulse { 0%, 100% { opacity: .25; } 50% { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .link i { animation: none; opacity: .6; } }
+h1 { font-size: 22px; line-height: 1.25; font-weight: 600; letter-spacing: -0.015em; text-align: center; margin: 0 0 8px; }
+.sub { text-align: center; color: var(--muted); margin: 0 auto 28px; max-width: 40ch; }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 16px; box-shadow: var(--shadow); overflow: hidden; }
+.section { padding: 18px 20px; }
+.section + .section { border-top: 1px solid var(--line-2); }
+.label { font-size: 12px; font-weight: 500; color: var(--muted); margin: 0 0 10px; }
+.seg { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 4px; background: var(--line-2); border-radius: 10px; }
+.seg button { appearance: none; border: 0; background: transparent; color: var(--muted); font: inherit; font-weight: 500;
+  padding: 7px 10px; border-radius: 7px; cursor: pointer; transition: background .15s, color .15s; }
+.seg button[aria-pressed="true"] { background: var(--seg-on); color: var(--ink); box-shadow: 0 1px 2px rgba(0,0,0,.08); }
+.seg button:focus-visible, .btn:focus-visible, input:focus-visible, summary:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+input[type=text] { width: 100%; margin-top: 10px; padding: 9px 12px; border: 1px solid var(--line); border-radius: 9px;
+  background: var(--surface); color: var(--ink); font: inherit; }
+input[type=text]::placeholder { color: var(--faint); }
+.hint { font-size: 12.5px; color: var(--muted); margin: 10px 0 0; }
+ul.perms { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+ul.perms li { display: grid; grid-template-columns: 18px 1fr; gap: 10px; align-items: start; }
+ul.perms svg { width: 16px; height: 16px; margin-top: 2px; stroke: var(--accent); fill: none; stroke-width: 2; }
+.perm-name { color: var(--ink); font-weight: 500; }
+.perm-access { color: var(--faint); font-size: 12px; margin-left: 6px; }
+.perm-why { color: var(--muted); font-size: 13px; display: block; }
+details summary { list-style: none; cursor: pointer; display: flex; justify-content: space-between; align-items: center;
+  font-size: 12px; font-weight: 500; color: var(--muted); border-radius: 6px; }
+details summary::-webkit-details-marker { display: none; }
+details summary svg { width: 14px; height: 14px; stroke: var(--faint); fill: none; stroke-width: 2; transition: transform .15s; }
+details[open] summary svg { transform: rotate(180deg); }
+details[open] summary { margin-bottom: 14px; }
+.actions { padding: 20px; }
+.btn { display: flex; align-items: center; justify-content: center; gap: 10px; width: 100%; padding: 11px 16px; border: 0;
+  border-radius: 10px; background: var(--btn); color: var(--btn-ink); font: inherit; font-weight: 500; font-size: 14.5px;
+  text-decoration: none; cursor: pointer; transition: background .15s, transform .05s; }
+.btn:hover { background: var(--btn-hover); }
+.btn:active { transform: translateY(1px); }
+.btn svg { width: 18px; height: 18px; fill: currentColor; }
+.fine { font-size: 12px; color: var(--faint); text-align: center; margin: 12px 0 0; }
+.status { display: flex; align-items: center; gap: 10px; }
+.check { width: 22px; height: 22px; border-radius: 50%; background: var(--ok); display: grid; place-items: center; flex: none; }
+.check svg { width: 12px; height: 12px; stroke: #fff; fill: none; stroke-width: 3; }
+.status b { font-weight: 500; }
+.status span { color: var(--muted); font-size: 13px; display: block; }
+code { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--line-2); padding: 1px 5px; border-radius: 5px; word-break: break-all; }
+.progress { display: flex; justify-content: center; gap: 6px; margin: 28px 0 0; }
+.progress span { width: 22px; height: 3px; border-radius: 3px; background: var(--line); }
+.progress span.on { background: var(--accent); }
+footer { text-align: center; font-size: 12px; color: var(--faint); padding: 0 16px 28px; }
+footer code { background: transparent; padding: 0; }
+.err { color: var(--muted); text-align: center; }
+</style>
+</head>
+<body>
+<main class="{{if eq .Step 2}}done{{end}}">
+  <div class="pair" aria-hidden="true">
+    <div class="tile">{{logo}}</div>
+    <div class="link"><i></i><i></i><i></i></div>
+    <div class="tile gh">{{ghmark}}</div>
+  </div>
+{{end}}
+
+{{define "bottom"}}
+  <div class="progress" aria-label="Step {{.Step}} of 2">
+    <span class="on"></span><span class="{{if ge .Step 2}}on{{end}}"></span>
+  </div>
+</main>
+<footer>Running on this machine · <code>{{.Address}}</code></footer>
+{{end}}
+
+{{define "start"}}{{template "top" .}}
+  <h1>Connect SchemaBot to GitHub</h1>
+  <p class="sub">SchemaBot plans every schema change in your pull requests, flags the unsafe ones, applies them online from a PR comment, and holds the merge until they are live.</p>
+  <div class="card">
+    <div class="section">
+      <p class="label">Create <b>{{.Name}}</b> under</p>
+      <div class="seg" role="group" aria-label="App owner">
+        <button type="button" id="mine" aria-pressed="{{if .Org}}false{{else}}true{{end}}">Your account</button>
+        <button type="button" id="org" aria-pressed="{{if .Org}}true{{else}}false{{end}}">An organization</button>
+      </div>
+      <input type="text" id="orgname" placeholder="Organization name" value="{{.Org}}"{{if not .Org}} hidden{{end}} autocomplete="off" spellcheck="false" aria-label="Organization name">
+      <p class="hint" id="ownerhint">{{if .Org}}You need to be an owner of the organization.{{else}}Good for trying it out. Choose an organization for shared repositories.{{end}}</p>
+    </div>
+    <div class="section">
+      <details>
+        <summary>What SchemaBot will be able to do<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></summary>
+        <ul class="perms">
+        {{range .Grants}}<li>{{check}}<div><span class="perm-name">{{.Name}}</span><span class="perm-access">{{.Access}}</span><span class="perm-why">{{.Why}}</span></div></li>
+        {{end}}</ul>
+      </details>
+    </div>
+    <div class="actions" id="owner" data-github="{{.GitHubURL}}" data-state="{{.State}}">
+      <form method="post" action="{{.Action}}">
+        <input type="hidden" name="manifest" value="{{.Manifest}}">
+        <button class="btn" type="submit">{{ghmark}}<span>Continue with GitHub</span></button>
+      </form>
+      <p class="fine">GitHub shows the App with every setting filled in. You confirm it there.</p>
+    </div>
+  </div>
+{{template "bottom" .}}
+<script>
+(function () {
+  var mine = document.getElementById('mine'), org = document.getElementById('org');
+  var name = document.getElementById('orgname'), form = document.forms[0];
+  var hint = document.getElementById('ownerhint'), owner = document.getElementById('owner');
+  var mineHint = 'Good for trying it out. Choose an organization for shared repositories.';
+  var orgHint = 'You need to be an owner of the organization.';
+  function set(isOrg) {
+    mine.setAttribute('aria-pressed', String(!isOrg));
+    org.setAttribute('aria-pressed', String(isOrg));
+    name.hidden = !isOrg;
+    hint.textContent = isOrg ? orgHint : mineHint;
+    if (isOrg) name.focus();
+  }
+  mine.onclick = function () { set(false); };
+  org.onclick = function () { set(true); };
+  form.onsubmit = function (e) {
+    var base = owner.dataset.github, state = encodeURIComponent(owner.dataset.state);
+    if (name.hidden) { form.action = base + '/settings/apps/new?state=' + state; return; }
+    var o = name.value.trim();
+    if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(o)) { e.preventDefault(); name.focus(); name.setAttribute('aria-invalid', 'true'); return; }
+    form.action = base + '/organizations/' + encodeURIComponent(o) + '/settings/apps/new?state=' + state;
+  };
+})();
+</script>
+</body>
+</html>
+{{end}}
+
+{{define "install"}}{{template "top" .}}
+  <h1>Install SchemaBot</h1>
+  <p class="sub">Choose the repositories it should watch. One is enough to start.</p>
+  <div class="card">
+    <div class="section">
+      <div class="status">
+        <div class="check">{{check}}</div>
+        <div><b>{{.Slug}}</b> created<span>Its keys are saved on this machine, readable only by you.</span></div>
+      </div>
+    </div>
+    <div class="actions">
+      <a class="btn" href="{{.InstallURL}}">{{ghmark}}<span>Install on GitHub</span></a>
+      <p class="fine">Then add the config from your terminal to your SchemaBot server.</p>
+    </div>
+  </div>
+{{template "bottom" .}}
+</body>
+</html>
+{{end}}
+
+{{define "message"}}{{template "top" .}}
+  <h1>{{.Title}}</h1>
+  <p class="sub">{{.Detail}}</p>
+{{template "bottom" .}}
+</body>
+</html>
+{{end}}

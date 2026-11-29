@@ -17,8 +17,8 @@ import (
 // which plans as a drop of note and an add of memo, and drops the index on
 // note the file no longer declares. The drop's unsafe reason
 // tells the reviewer that note's values are deleted, that a revert does not
-// bring them back, what goes with the column, and how to rename it without
-// losing them.
+// bring them back, and how to rename it without losing them. The index has
+// its own reason as its own drop.
 func TestEnginePlanColumnRenameNamesTheDroppedColumn(t *testing.T) {
 	const database = "plan_column_rename_test"
 	dsn, db := testutil.StartPostgres(t, database)
@@ -55,9 +55,8 @@ func TestEnginePlanColumnRenameNamesTheDroppedColumn(t *testing.T) {
 	assert.Equal(t, map[string]string{
 		"DROP INDEX CONCURRENTLY public.notes_note_idx": `statement drops index "notes_note_idx" from table "notes": queries that use it lose it, and putting it back means building it again`,
 		"ALTER TABLE public.notes DROP note": `statement drops column "note" from table "notes": its values are deleted, and reverting the schema file does not bring them back. ` +
-			`It also drops index notes_note_idx: CREATE INDEX notes_note_idx ON public.notes USING btree (note). ` +
 			`This plan also adds a column to the table, and SchemaBot does not rename columns. To rename one, add the new column, copy the values into it, and drop the old column in a later change`,
-	}, byDDL, "the index the file no longer declares and the column are the plan's two drops")
+	}, byDDL, "the index the file no longer declares and the column are the plan's two drops, and the column's reason does not repeat the index the plan already drops")
 }
 
 // A schema file widens the unique constraint orders_email_key and narrows the
@@ -109,7 +108,7 @@ func TestEnginePlanDropReasonsNameWhatStopsBeingChecked(t *testing.T) {
 		`statement replaces constraint "orders_email_key" on table "orders" with the index built as "orders_email_key_new", dropping the old definition in the same step that attaches the new one: the table keeps the constraint throughout, and from then on its old definition no longer applies`,
 		`statement replaces constraint "orders_qty_check" on table "orders", dropping the old definition in the same step that adds the new one: every write is checked against one of them, the next step checks existing rows against the new one, and from then on the old definition no longer applies`,
 		`statement drops check constraint "orders_code_check" from table "orders": rows written after the drop are not checked against CHECK ((code <> ''::text))`,
-		`statement drops foreign key "orders_account_fkey" from table "orders": rows written after the drop are not checked against FOREIGN KEY (account_id) REFERENCES accounts(id), so they can point at rows that do not exist`,
+		`statement drops foreign key "orders_account_fkey" from table "orders": rows written after the drop are not checked against FOREIGN KEY (account_id) REFERENCES accounts(id), so they can point at rows that do not exist. To keep the key, declare it in the table's schema file, or run pull to write the file with it`,
 		`statement drops unique index "orders_org_uq" from table "orders": rows written after the drop can repeat the values it keeps unique, and building it again fails once any do`,
 	}, reasons)
 }

@@ -84,7 +84,7 @@ func (e *Engine) verifyBranchMatchesDesiredWithRetry(ctx context.Context, client
 			}
 			e.logger.Info("PlanetScale is taking a schema snapshot of the branch; validating again once it finishes",
 				"database", database, "branch", branch, "attempt", attempt, "snapshot_wait_left", (snapshotRetryWait - time.Since(snapshotSince)).Round(time.Second))
-		case isVSchemaDifferenceError(err):
+		case errors.Is(err, errVSchemaDifference):
 			boundedFailures++
 			e.logger.Debug("VSchema validation attempt failed (API may be stale)",
 				"branch", branch, "attempt", attempt, "error", err)
@@ -110,12 +110,10 @@ func (e *Engine) verifyBranchMatchesDesiredWithRetry(ctx context.Context, client
 	}
 }
 
-// isVSchemaDifferenceError reports whether a validation failed because the
-// branch VSchema differs from the desired one, which a stale API read can
-// cause and a later read can clear.
-func isVSchemaDifferenceError(err error) bool {
-	return strings.Contains(err.Error(), "unexpected VSchema difference")
-}
+// errVSchemaDifference is a validation that found the branch VSchema differs
+// from the desired one, which a stale API read can cause and a later read can
+// clear.
+var errVSchemaDifference = errors.New("unexpected VSchema difference")
 
 // verifyBranchMatchesDesired validates that the branch schema matches the
 // desired schema files for all keyspaces. Fetches DDL schema directly via
@@ -178,7 +176,7 @@ func (e *Engine) verifyBranchMatchesDesired(ctx context.Context, client psclient
 		}
 
 		if vschemaChanged {
-			return fmt.Errorf("keyspace %s has unexpected VSchema difference after apply — VSchema may not have been applied to the branch", ks)
+			return fmt.Errorf("keyspace %s has %w after apply — VSchema may not have been applied to the branch", ks, errVSchemaDifference)
 		}
 	}
 
@@ -714,13 +712,17 @@ func (e *Engine) createBranch(ctx context.Context, client psclient.PSClient, org
 	})
 	if err != nil {
 		// Idempotent: if branch exists, return it
-		if strings.Contains(err.Error(), "Name has already been taken") {
-			e.logger.Info("branch already exists, reusing", "branch", branchName)
-			return client.GetBranch(ctx, &ps.GetDatabaseBranchRequest{
+		if isBranchNameTakenError(err) {
+			e.logger.Info("branch already exists, reusing", "organization", org, "database", database, "branch", branchName)
+			existing, err := client.GetBranch(ctx, &ps.GetDatabaseBranchRequest{
 				Organization: org,
 				Database:     database,
 				Branch:       branchName,
 			})
+			if err != nil {
+				return nil, fmt.Errorf("read branch %s of database %s to reuse it after its name was reported taken: %w", branchName, database, err)
+			}
+			return existing, nil
 		}
 		return nil, fmt.Errorf("create branch %s: %w", branchName, err)
 	}

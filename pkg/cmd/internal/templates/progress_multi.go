@@ -49,6 +49,7 @@ func writeMultiDeploymentProgress(data ProgressData) {
 	}
 	fmt.Print(FormatThrottleReference(data.Tables))
 	fmt.Print(FormatRolloutFooter(view))
+	writeLeftConstraints(data, true)
 }
 
 // ProgressOperationsForPresentation maps the parsed progress operations to the

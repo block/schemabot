@@ -5,6 +5,7 @@
 ## Table of Contents
 
 - [Before You Start](#before-you-start)
+- [Create the App from the CLI](#create-the-app-from-the-cli)
 - [1. Create a GitHub App](#1-create-a-github-app)
 - [2. Generate a Private Key](#2-generate-a-private-key)
 - [3. Install the App](#3-install-the-app)
@@ -33,6 +34,32 @@ If you already ran [`schemabot init`](init.md), you can try the PR workflow from
      npx smee-client --url https://smee.io/your-channel --target http://localhost:8080/webhook
      ```
    - **On a deployed server**, use its public URL, `https://your-domain.com/webhook`. See [Webhook Ingress](#webhook-ingress).
+
+## Create the App from the CLI
+
+`schemabot github create-app` creates the App described in steps 1 to 3, with the same permissions and events. You click **Create GitHub App** and then **Install** in your browser. There are no keys to download or copy.
+
+```bash
+schemabot github create-app --org acme-corp --webhook-url https://schemabot.acme.example/webhook
+```
+
+- `--org` creates the App under an organization. Without it, the App belongs to your personal account.
+- `--name` sets the App's name, which must be unique on GitHub. The default is `schemabot-<org>`, or `schemabot-<your username>`.
+- `--webhook-url` is where GitHub sends events. Without it, set the URL later under **Webhook** in the App's settings. Until then, GitHub records each delivery as failed.
+- `--no-browser` prints the setup URL instead of opening a browser. The URL is on `127.0.0.1`, so open it on the same machine.
+
+The credentials are saved in `~/.schemabot/credentials/github-app-<slug>/`, in files only you can read:
+
+| File | Holds |
+|------|-------|
+| `private-key.pem` | The App's private key |
+| `webhook-secret` | The secret GitHub signs deliveries with |
+| `client-secret` | The App's OAuth client secret |
+| `app.json` | The App's ID, slug, owner, and URL. No secrets |
+
+The command prints a `github:` block that points at these files. Add it to your server config and continue at [5. Start SchemaBot](#5-start-schemabot). The command never replaces saved credentials: if a directory for the slug already exists, it saves the new App's under `github-app-<slug>-2`, and the printed `github:` block points there. If you lose a file, generate a new private key or webhook secret in the App's settings. The App and its installs stay.
+
+Steps 1 to 4 below create and configure the same App by hand.
 
 ## 1. Create a GitHub App
 

@@ -14,6 +14,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/apitypes"
@@ -83,6 +84,45 @@ func TestInitWizardNonInteractive(t *testing.T) {
 	err := cmd.collectInputs(t.Context(), &Globals{})
 	require.ErrorContains(t, err, "--database")
 	require.ErrorContains(t, err, "--namespace")
+}
+
+// An agent runs init without a terminal. With nothing named, the error offers
+// both ways forward: the flags (with --integrated beside --storage-dsn) and a
+// sample that needs no database of its own. Once a target is named, the
+// sample is no longer offered.
+func TestInitMissingInputsNamesTheWaysForward(t *testing.T) {
+	bare := InitCmd{NonInteractive: true}
+	err := bare.collectInputsWithTerminalState(t.Context(), &Globals{}, false, false)
+	require.EqualError(t, err, "initialization needs --database, --environment, --type, --dsn, --storage-dsn (or --integrated), --namespace; "+
+		"provide them, or run init with terminal input and output to be asked; "+
+		"to try SchemaBot on a disposable local database instead, run init --sample")
+
+	for _, named := range []InitCmd{
+		{NonInteractive: true, DSN: "env:DATABASE_URL"},
+		{NonInteractive: true, Database: "shop"},
+		{NonInteractive: true, Namespaces: []string{"public"}},
+		{NonInteractive: true, Environment: "staging"},
+	} {
+		err := named.collectInputsWithTerminalState(t.Context(), &Globals{}, false, false)
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "--sample")
+		assert.Contains(t, err.Error(), "--storage-dsn (or --integrated)")
+	}
+
+	for _, storage := range []InitCmd{
+		{NonInteractive: true, Integrated: true},
+		{NonInteractive: true, StorageDSN: "env:STORAGE_URL"},
+	} {
+		err := storage.collectInputsWithTerminalState(t.Context(), &Globals{}, false, false)
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "storage-dsn")
+		assert.NotContains(t, err.Error(), "--sample")
+	}
+
+	development := InitCmd{NonInteractive: true, Type: "postgres", Environment: "development"}
+	err = development.collectInputsWithTerminalState(t.Context(), &Globals{}, false, false)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "run init --sample")
 }
 func TestInitWizardMissingVariableAndNarrowTerminal(t *testing.T) {
 	t.Setenv("DATABASE_URL", "")
@@ -736,6 +776,35 @@ func TestInitCompletionNamesSkippedTables(t *testing.T) {
 
 	output = initCompletion(&initResult{SchemaDir: "schema", Profile: "default", Tables: 1}, "development", "default", "schemabot")
 	require.NotContains(t, output, "Not managed")
+}
+
+// An import that left out every table it found does not report the schema
+// as ready: it says SchemaBot manages none of them, names each with its
+// reason, and points at the step that works, a new table's schema file in
+// the namespace directory the schema tree shows.
+func TestInitCompletionWhenEveryTableIsSkipped(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "public"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "public", "schema.sql"), []byte("-- empty"), 0o600))
+	t.Chdir(root)
+	output := stripAnsi(initCompletion(&initResult{SchemaDir: ".", Profile: "default", SkippedTables: []initSkippedTable{
+		{Namespace: "public", Table: "audit_log", Reason: "unlogged tables cannot be rendered as a desired schema"},
+		{Namespace: "public", Table: "events_raw", Reason: "unlogged tables cannot be rendered as a desired schema"},
+	}}, "development", "default", "schemabot"))
+	require.NotContains(t, output, "Your schema is ready")
+	require.NotContains(t, output, "Make your first edit")
+	require.Equal(t, "\n  No tables imported\n\n  0 of 2 tables · SchemaBot manages none of them yet.\n\n"+
+		"  "+root+string(filepath.Separator)+"\n"+
+		"  └── public/\n"+
+		"      └── schema.sql\n\n"+
+		"  ⚠️  Not managed: 2 tables have no schema file, so schemabot.yaml lists them in ignore_tables:\n"+
+		"    public.audit_log: unlogged tables cannot be rendered as a desired schema\n"+
+		"    public.events_raw: unlogged tables cannot be rendered as a desired schema\n\n"+
+		"  SchemaBot leaves them alone. To manage a new table, add its schema file to its namespace directory above, then review the plan:\n\n"+
+		"    schemabot plan -s . -e development\n\n", output)
+
+	empty := stripAnsi(initCompletion(&initResult{SchemaDir: "schema", Profile: "default"}, "development", "default", "schemabot"))
+	require.Contains(t, empty, "Your schema is ready", "an empty namespace is ready for its first table")
 }
 
 func TestInitSkippedTablesFlattensEveryNamespace(t *testing.T) {

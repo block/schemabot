@@ -471,6 +471,13 @@ message PullSchemaRequest {
   // schema file is planned as a drop. An engine that can describe every table
   // never skips one.
   bool skip_unrepresentable_tables = 7;
+  // import_namespaces lists every namespace the same import pulls, for a
+  // caller that pulls them one call at a time. The engine treats each as
+  // managed by the files the import writes, as it treats the namespace this
+  // call pulls, so a reference into one of them meets the rules a plan of
+  // those files applies. Empty means this call's namespaces are the whole
+  // import.
+  repeated string import_namespaces = 8;
 }
 
 enum PullCatalogDetail {
@@ -499,6 +506,12 @@ message PulledNamespace {
   // them in full, in name order. Set only when the request asked for
   // skip_unrepresentable_tables.
   repeated SkippedTable skipped_tables = 5;
+  // Enum type name → the schema file that declares it, for each enum type the
+  // namespace declares as a standalone schema object, listing its labels in
+  // order. A table's column can use the type, so a baseline without these
+  // files cannot create its tables. An engine whose enums live only in column
+  // definitions leaves it empty.
+  map<string, string> enum_types = 6;
 }
 
 // SkippedTable is a live table a pull, or a plan's rollback capture, left

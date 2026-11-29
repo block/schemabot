@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -819,6 +820,15 @@ func (s *actorAuthApplyStore) GetByDatabase(_ context.Context, _, _, _ string) (
 	return nil, nil
 }
 
+// GetByPlan serves the rollback-confirm already-ran check with the one apply
+// this store holds, when that apply was created from the requested plan.
+func (s *actorAuthApplyStore) GetByPlan(_ context.Context, planID int64) (*storage.Apply, error) {
+	if s.apply == nil || s.apply.PlanID != planID {
+		return nil, nil
+	}
+	return s.apply, nil
+}
+
 type actorAuthPlanStore struct {
 	storage.PlanStore
 	apply *storage.Apply
@@ -1428,4 +1438,79 @@ func registerApplyDiscoveryEndpointsDeclaring(t *testing.T, mux *http.ServeMux, 
 			"encoding": "base64",
 		}))
 	})
+}
+
+// failFirstClientFactory fails its first ForInstallation call and serves its
+// client afterwards, the way an installation token fetch that clears a moment
+// later behaves: the authorization client cannot be created, yet a comment
+// posted right after it lands on the PR.
+type failFirstClientFactory struct {
+	fakeClientFactory
+	calls atomic.Int32
+}
+
+func (f *failFirstClientFactory) ForInstallation(installationID int64) (*ghclient.InstallationClient, error) {
+	if f.calls.Add(1) == 1 {
+		return nil, errors.New("installation token unavailable")
+	}
+	return f.fakeClientFactory.ForInstallation(installationID)
+}
+
+// A transient failure to create the authorization client is retryable. A
+// durable attempt withholds the authorization-unavailable comment, because
+// the driver re-drives the command and posts one terminal answer if every
+// attempt fails; synchronous handling has no driver, so the comment is the
+// command's answer. Either way the command fails closed and is retryable.
+func TestTransientAuthorizationClientFailureCommentsOnlyWithoutDurableRetry(t *testing.T) {
+	cores := []struct {
+		name string
+		run  func(t *testing.T, ghClients ghclient.ClientSet, suppress bool) (bool, error)
+	}{
+		{
+			name: "unlock",
+			run: func(t *testing.T, ghClients ghclient.ClientSet, suppress bool) (bool, error) {
+				lockStore := &unlockTestLockStore{locks: []*storage.Lock{prOwnedOrdersLock()}}
+				st := &unlockTestStorage{locks: lockStore, applies: &noActiveAppliesStore{}}
+				h := actorAuthClientSetTestHandler(t, st, ghClients)
+				retry, err := h.unlockCommandCore(t.Context(), time.Now(), "octocat/hello-world", 1, 12345, "testuser",
+					CommandResult{Action: action.Unlock, SuppressRetryComments: suppress})
+				assert.Zero(t, lockStore.releaseCalls, "no lock may be released when the authorization gate cannot run")
+				return retry, err
+			},
+		},
+		{
+			name: "rollback",
+			run: func(t *testing.T, ghClients ghclient.ClientSet, suppress bool) (bool, error) {
+				st := &rollbackTestStorage{applies: &rollbackTestApplyStore{apply: completedSourceApply()}}
+				h := actorAuthClientSetTestHandler(t, st, ghClients)
+				result := rollbackCommand()
+				result.SuppressRetryComments = suppress
+				return h.rollbackCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "testuser", result)
+			},
+		},
+	}
+	for _, core := range cores {
+		t.Run(core.name, func(t *testing.T) {
+			for _, durable := range []bool{true, false} {
+				t.Run(fmt.Sprintf("durable=%t", durable), func(t *testing.T) {
+					client, mux := setupGitHubServer(t)
+					comments := recordComments(t, mux)
+					factory := &failFirstClientFactory{fakeClientFactory: fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())}}
+
+					retry, err := core.run(t, ghclient.NewSingleClientSet(defaultAppName, factory), durable)
+
+					require.Error(t, err)
+					assert.NotErrorIs(t, err, errGitHubAppResolution)
+					assert.True(t, retry, "a transient authorization client-creation failure must stay retryable")
+					if durable {
+						assert.Len(t, comments, 0, "a durable attempt must leave the answer to the driver's terminal comment")
+						return
+					}
+					body := requireComment(t, comments, "authorization-unavailable comment")
+					assert.Contains(t, body, "SchemaBot Authorization Check Failed")
+					assert.Contains(t, body, "No schema change was started")
+				})
+			}
+		})
+	}
 }

@@ -420,20 +420,28 @@ func tableDropForApply(database, namespace string, tc engine.TableChange, statem
 // with a warning, as the MySQL engine skips one: a resumed apply meets the
 // tables its earlier attempt dropped, and anything else that removed the
 // table is worth an operator's attention but not a failed apply.
-func executeTableDrop(ctx context.Context, pool *pgxpool.Pool, change nativeApply, tracker *progress.Tracker, logger *slog.Logger) (err error) {
+//
+// While a reader or writer holds the table, the drop waits outside the lock
+// queue and progress names the holder. A cancel during that wait ends the
+// step before the drop requests the table's lock, so the table stays.
+func executeTableDrop(ctx context.Context, pool *pgxpool.Pool, change nativeApply, tracker *progress.Tracker, logger *slog.Logger) error {
 	if tracker == nil {
 		return fmt.Errorf("drop PostgreSQL table %q: progress tracker is required", change.table)
 	}
-	tracker.Start(1, progress.OperationOptimistic)
-	defer func() { tracker.Finish(err) }()
 	// A table that is gone fails the check as not found; the drop below
 	// then reads its absence under its own transaction and skips it.
 	if _, err := preflight.CheckPrivileges(ctx, pool, change.namespace, change.table, preflight.Requirement{Tier: tableDropTier}); err != nil && !errors.Is(err, preflight.ErrTableNotFound) {
-		return fmt.Errorf("check privileges to drop PostgreSQL table %q.%q: %w", change.namespace, change.table, err)
+		refused := fmt.Errorf("check privileges to drop PostgreSQL table %q.%q: %w", change.namespace, change.table, err)
+		// pg-sprite starts and finishes the tracker once the drop runs, so a
+		// refusal before it records the one step it would have run.
+		tracker.Start(1, progress.OperationOptimistic)
+		tracker.Finish(refused)
+		return refused
 	}
-	err = executor.ExecuteDropTable(ctx, pool, change.namespace, change.table, change.droppedTable, executor.Budget{
+	change.markSingleTransactionStep()
+	err := executor.ExecuteDropTableWithProgress(ctx, pool, change.namespace, change.table, change.droppedTable, executor.Budget{
 		LockTimeout: optimisticLockTimeout, StatementTimeout: optimisticStatementLimit,
-	}, executor.DefaultRetryPolicy())
+	}, executor.DefaultRetryPolicy(), tracker)
 	if errors.Is(err, executor.ErrTableNotFound) {
 		logger.Warn("DROP TABLE target is already absent; nothing to drop",
 			"database", change.database, "namespace", change.namespace, "table", change.table)
