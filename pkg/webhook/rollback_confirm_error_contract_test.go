@@ -17,7 +17,7 @@ import (
 )
 
 // rollbackConfirmCommandCore returns a durability disposition (retry, err)
-// that a future durable issue_comment driver consumes. The synchronous goSafe
+// that the durable issue_comment driver consumes. The synchronous goSafe
 // wrapper discards it, so these tests pin the contract directly on the core.
 //
 // Exits at or after the ExecuteApply dispatch are terminal regardless of
@@ -358,6 +358,82 @@ func TestRollbackConfirmCommandCoreTransientFailuresAreRetryable(t *testing.T) {
 		require.Error(t, err)
 		assert.True(t, retry, "the durable driver must re-drive an unanswered already-ran lookup")
 		assert.Empty(t, comments, "a retryable failure under the durable driver must not post")
+	})
+}
+
+// Under the durable driver a retryable failure posts nothing: the driver
+// re-drives the command and posts the one terminal answer if every attempt
+// fails. A deterministic rejection is the command's answer, so it still posts.
+func TestRollbackConfirmCommandCoreWithholdsRetryableCommentsUnderTheDurableDriver(t *testing.T) {
+	durableCommand := func() CommandResult {
+		command := rollbackConfirmCommand()
+		command.SuppressRetryComments = true
+		return command
+	}
+
+	t.Run("lock list read failure posts nothing", func(t *testing.T) {
+		client, mux := setupGitHubServer(t)
+		comments := recordComments(t, mux)
+		st := &rollbackConfirmTestStorage{
+			locks: &rollbackConfirmTestLockStore{listErr: errors.New("storage read failed")},
+		}
+		h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
+
+		retry, err := h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", durableCommand())
+
+		require.Error(t, err)
+		assert.True(t, retry, "the durable driver must re-drive an unread pending rollback")
+		assert.Empty(t, comments, "a retryable failure under the durable driver must not post")
+	})
+
+	t.Run("pinned plan read failure posts nothing", func(t *testing.T) {
+		client, mux := setupGitHubServer(t)
+		comments := recordComments(t, mux)
+		st := &rollbackConfirmTestStorage{
+			locks: &rollbackConfirmTestLockStore{locks: []*storage.Lock{pinnedRollbackLock()}},
+			plans: &rollbackConfirmTestPlanStore{err: errors.New("storage read failed")},
+		}
+		h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
+
+		retry, err := h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", durableCommand())
+
+		require.Error(t, err)
+		assert.True(t, retry, "the durable driver must re-drive an unread pinned plan")
+		assert.Empty(t, comments, "a retryable failure under the durable driver must not post")
+	})
+
+	t.Run("failed lock release with nothing to roll back posts nothing", func(t *testing.T) {
+		client, mux := setupGitHubServer(t)
+		comments := recordComments(t, mux)
+		lockStore := &rollbackConfirmTestLockStore{
+			locks:      []*storage.Lock{pinnedRollbackLock()},
+			releaseErr: errors.New("storage write failed"),
+		}
+		st := pinnedRollbackStorage(lockStore, emptyPinnedRollbackPlan())
+		h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
+
+		retry, err := h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", durableCommand())
+
+		require.Error(t, err)
+		assert.True(t, retry, "the durable driver must re-drive a failed release so the lock is not stranded")
+		assert.Equal(t, 1, lockStore.releaseCalls)
+		assert.Empty(t, comments, "a retryable failure under the durable driver must not post")
+	})
+
+	t.Run("foreign rollback lock still posts its rejection", func(t *testing.T) {
+		client, mux := setupGitHubServer(t)
+		comments := recordComments(t, mux)
+		lock := pinnedRollbackLock()
+		lock.Owner = "octocat/hello-world#2"
+		st := pinnedRollbackStorage(&rollbackConfirmTestLockStore{locks: []*storage.Lock{lock}}, pinnedRollbackPlan())
+		h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
+
+		retry, err := h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", durableCommand())
+
+		require.NoError(t, err)
+		assert.False(t, retry, "a lock held by another PR is the command's answer")
+		body := requireComment(t, comments, "foreign lock rejection comment")
+		assert.Contains(t, body, "belongs to octocat/hello-world#2")
 	})
 }
 

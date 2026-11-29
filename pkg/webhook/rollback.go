@@ -698,9 +698,14 @@ func isRollbackConfirmRejection(err error) bool {
 // classifies retryable: the gate still fails closed for this delivery, but
 // the outcome is not the command's answer.
 //
-// A posted PR comment does not imply a terminal disposition: retryable sites
-// post best-effort error comments too, so a durable driver re-driving one may
-// post the same comment again.
+// A posted PR comment does not imply a terminal disposition: under
+// synchronous handling retryable sites post best-effort error comments too.
+// Under the durable driver they post nothing, and the driver posts the one
+// terminal answer if every attempt fails.
+//
+// A re-drive after the rollback apply was stored resolves the same pinned
+// plan, finds the apply that plan already produced, and answers with it
+// instead of storing a second one.
 //
 // The parent context scopes the command beyond its own timeout: the
 // synchronous wrapper passes context.Background(), while the durable driver
@@ -735,10 +740,17 @@ func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string
 	if err != nil {
 		h.logger.Error("failed to resolve rollback-confirm plan; nothing was confirmed and nothing ran",
 			"repo", repo, "pr", pr, "environment", environment, "command", action.RollbackConfirm, "error", err)
-		h.postCommandError(repo, pr, installationID, action.RollbackConfirm, environment, requestedBy,
-			rollbackConfirmPlanFailureMessage(err, environment))
 		if isRollbackConfirmRejection(err) {
+			h.postCommandError(repo, pr, installationID, action.RollbackConfirm, environment, requestedBy,
+				rollbackConfirmPlanFailureMessage(err, environment))
 			return false, nil
+		}
+		if result.SuppressRetryComments {
+			h.logger.Debug("withholding the rollback-confirm plan resolution error comment because the durable driver will retry the command",
+				"repo", repo, "pr", pr, "environment", environment, "command", action.RollbackConfirm)
+		} else {
+			h.postCommandError(repo, pr, installationID, action.RollbackConfirm, environment, requestedBy,
+				rollbackConfirmPlanFailureMessage(err, environment))
 		}
 		return true, fmt.Errorf("rollback-confirm command resolve pinned plan %s#%d environment %s: %w", repo, pr, environment, err)
 	}
@@ -801,8 +813,13 @@ func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string
 				"repo", repo, "pr", pr, "database", database,
 				"database_type", dbType, "environment", environment,
 				"lock_owner", lockOwner, "error", relErr)
-			h.postComment(repo, pr, installationID,
-				templates.RenderRollbackAlreadyRolledBackLockHeld(database, environment, lockOwner, h.deploymentTenant()))
+			if result.SuppressRetryComments {
+				h.logger.Debug("withholding the rollback-confirm lock release error comment because the durable driver will retry the command",
+					"repo", repo, "pr", pr, "database", database, "environment", environment, "command", action.RollbackConfirm)
+			} else {
+				h.postComment(repo, pr, installationID,
+					templates.RenderRollbackAlreadyRolledBackLockHeld(database, environment, lockOwner, h.deploymentTenant()))
+			}
 			return true, fmt.Errorf("rollback-confirm command release lock with nothing to roll back %s#%d database %s type %s owner %s: %w",
 				repo, pr, database, dbType, lockOwner, relErr)
 		}
