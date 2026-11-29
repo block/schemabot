@@ -130,8 +130,10 @@ func TestRunCreatesAppAndSavesCredentials(t *testing.T) {
 			callback := m.RedirectURL + "?" + url.Values{
 				"code": {"one-time-code"}, "state": {action.Query().Get("state")},
 			}.Encode()
-			_, location := get(t, callback, http.StatusSeeOther)
-			assert.Equal(t, "https://github.com/apps/schemabot-acme/installations/new", location)
+			body, _ := get(t, callback, http.StatusOK)
+			assert.Contains(t, body, `href="https://github.com/apps/schemabot-acme/installations/new"`)
+			assert.Contains(t, body, "<b>schemabot-acme</b> created")
+			assert.Contains(t, body, filepath.Join(root, "github-app-schemabot-acme"))
 			return nil
 		},
 	})
@@ -161,7 +163,7 @@ func TestRunIgnoresCallbackWithForeignState(t *testing.T) {
 			get(t, m.RedirectURL+"?state="+action.Query().Get("state"), http.StatusBadRequest)
 			assert.Equal(t, int32(0), calls.Load(), "a rejected callback never reaches GitHub")
 
-			get(t, m.RedirectURL+"?code=one-time-code&state="+action.Query().Get("state"), http.StatusSeeOther)
+			get(t, m.RedirectURL+"?code=one-time-code&state="+action.Query().Get("state"), http.StatusOK)
 			return nil
 		},
 	})
@@ -240,7 +242,7 @@ func TestRunServesOnlyThePrintedURLOnTheLoopbackHost(t *testing.T) {
 			getWithHost(t, callback, "attacker.example:80", http.StatusMisdirectedRequest)
 			assert.Equal(t, int32(0), calls.Load(), "a refused request never reaches GitHub")
 
-			get(t, callback, http.StatusSeeOther)
+			get(t, callback, http.StatusOK)
 			return nil
 		},
 	})
@@ -283,7 +285,7 @@ func TestRunFinishesCallbackThatBeganBeforeInterrupt(t *testing.T) {
 					return
 				}
 				defer resp.Body.Close()
-				assert.Equal(t, http.StatusSeeOther, resp.StatusCode)
+				assert.Equal(t, http.StatusOK, resp.StatusCode)
 			}()
 			<-exchanging
 			cancel()

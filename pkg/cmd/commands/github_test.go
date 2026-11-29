@@ -49,7 +49,7 @@ func TestGitHubCreateAppForOrganization(t *testing.T) {
 
 	assert.Equal(t, githubmanifest.Options{Name: "schemabot-acme-corp", Org: "acme-corp"}, got.Options)
 	assert.Equal(t, "/home/ada/.schemabot/credentials", got.CredentialsDir)
-	assert.Equal(t, `Creating GitHub App schemabot-acme-corp. In the browser, click Create GitHub App, then choose the repositories to install it on.
+	assert.Equal(t, `Creating GitHub App schemabot-acme-corp. Finish in the browser: create the App on GitHub, then install it on the repositories SchemaBot should watch.
 
 Open this URL in your browser to create the App:
 
@@ -58,7 +58,7 @@ Open this URL in your browser to create the App:
 Created GitHub App schemabot-acme-corp (ID 123456).
 Saved its credentials to /home/ada/.schemabot/credentials/github-app-schemabot-acme-corp
 
-Install it on the repositories SchemaBot should watch, if the browser didn't take you there:
+Install it on the repositories SchemaBot should watch:
   https://github.com/apps/schemabot-acme-corp/installations/new
 
 Webhook URL: not set. GitHub can't send SchemaBot events until you set one in the App's settings:

@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"html/template"
 	"log/slog"
 	"net"
 	"net/http"
@@ -22,7 +21,7 @@ const (
 	// the App's credentials.
 	exchangeTimeout = 30 * time.Second
 	// shutdownTimeout bounds how long the local server waits for the final
-	// redirect to reach the browser before it closes.
+	// page to reach the browser before it closes.
 	shutdownTimeout = 5 * time.Second
 )
 
@@ -56,8 +55,8 @@ type outcome struct {
 // Run creates a GitHub App from a manifest and saves its credentials. It
 // serves a page on a loopback port that posts the manifest to GitHub, waits
 // for GitHub to redirect back after the user clicks Create, exchanges the
-// one-time code for the App's credentials, saves them, and sends the browser
-// on to the App's installation page. It returns when the credentials are
+// one-time code for the App's credentials, saves them, and shows the browser
+// a page that links to the App's installation page. It returns when the credentials are
 // saved, the exchange fails, or ctx ends.
 func Run(ctx context.Context, cfg Config) (Saved, error) {
 	if cfg.GitHubURL == "" {
@@ -194,7 +193,7 @@ func (f *flow) requireLoopbackHost(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Host != f.host {
 			slog.Warn("refused a GitHub App setup request for another host", "host", r.Host, "address", f.host)
-			renderMessage(w, http.StatusMisdirectedRequest, "This address is not the setup running in your terminal",
+			f.renderMessage(w, http.StatusMisdirectedRequest, "This address is not the setup running in your terminal",
 				"Open the URL the terminal printed.")
 			return
 		}
@@ -209,9 +208,16 @@ func (f *flow) start(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	render(w, http.StatusOK, startPage, struct {
-		Action, Manifest, Name string
-	}{f.action, f.manifest, f.cfg.Options.Name})
+	render(w, http.StatusOK, "start", startData{
+		pageData:  pageData{Step: 1, Address: f.host},
+		Name:      f.cfg.Options.Name,
+		Org:       f.cfg.Options.Org,
+		Action:    f.action,
+		GitHubURL: f.cfg.GitHubURL,
+		State:     f.state,
+		Manifest:  f.manifest,
+		Grants:    grants(),
+	})
 }
 
 // callback receives GitHub's redirect after the user clicks Create.
@@ -219,21 +225,21 @@ func (f *flow) callback(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()
 	if subtle.ConstantTimeCompare([]byte(query.Get("state")), []byte(f.state)) != 1 {
 		slog.Warn("ignored a GitHub App setup callback whose state does not match this run", "address", r.Host)
-		renderMessage(w, http.StatusBadRequest, "This link does not belong to the setup running in your terminal",
+		f.renderMessage(w, http.StatusBadRequest, "This link does not belong to the setup running in your terminal",
 			"Start over from the terminal.")
 		return
 	}
 	code := query.Get("code")
 	if code == "" {
 		slog.Warn("GitHub App setup callback arrived without a code", "address", r.Host)
-		renderMessage(w, http.StatusBadRequest, "GitHub did not send back a code",
+		f.renderMessage(w, http.StatusBadRequest, "GitHub did not send back a code",
 			"Go back to GitHub and click Create GitHub App.")
 		return
 	}
 
 	if !f.claim() {
 		slog.Info("GitHub App setup callback arrived after the setup finished or stopped", "address", r.Host)
-		renderMessage(w, http.StatusConflict, "This setup has already finished or stopped", "See the terminal for the result.")
+		f.renderMessage(w, http.StatusConflict, "This setup has already finished or stopped", "See the terminal for the result.")
 		return
 	}
 
@@ -244,12 +250,17 @@ func (f *flow) callback(w http.ResponseWriter, r *http.Request) {
 	}
 	saved, err := f.complete(code)
 	if err != nil {
-		renderMessage(w, http.StatusBadGateway, "SchemaBot could not finish setting up the App",
+		f.renderMessage(w, http.StatusBadGateway, "SchemaBot could not finish setting up the App",
 			"See the terminal for what happened and what to do next.")
 		f.done <- outcome{err: err}
 		return
 	}
-	http.Redirect(w, r, saved.App.InstallURL(), http.StatusSeeOther)
+	render(w, http.StatusOK, "install", installData{
+		pageData:   pageData{Step: 2, Address: f.host},
+		Slug:       saved.App.Slug,
+		Dir:        saved.Dir,
+		InstallURL: saved.App.InstallURL(),
+	})
 	f.done <- outcome{saved: saved}
 }
 
@@ -294,33 +305,3 @@ func exchangeFailure(err error) string {
 	}
 	return "the request to GitHub failed"
 }
-
-func render(w http.ResponseWriter, status int, page *template.Template, data any) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(status)
-	if err := page.Execute(w, data); err != nil {
-		slog.Warn("render GitHub App setup page", "page", page.Name(), "error", err)
-	}
-}
-
-func renderMessage(w http.ResponseWriter, status int, title, detail string) {
-	render(w, status, messagePage, struct{ Title, Detail string }{title, detail})
-}
-
-var startPage = template.Must(template.New("start").Parse(`<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>Create the SchemaBot GitHub App</title></head>
-<body>
-<form method="post" action="{{.Action}}">
-<input type="hidden" name="manifest" value="{{.Manifest}}">
-<p>Taking you to GitHub to create <strong>{{.Name}}</strong>.</p>
-<button type="submit">Continue to GitHub</button>
-</form>
-<script>document.forms[0].submit()</script>
-</body></html>
-`))
-
-var messagePage = template.Must(template.New("message").Parse(`<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>{{.Title}}</title></head>
-<body><h1>{{.Title}}</h1><p>{{.Detail}}</p></body></html>
-`))

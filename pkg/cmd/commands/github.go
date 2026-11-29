@@ -75,7 +75,7 @@ func (cmd *GitHubCreateAppCmd) Run(ctx context.Context) error {
 	if err := opts.Validate(); err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintf(out, "Creating GitHub App %s. In the browser, click Create GitHub App, then choose the repositories to install it on.\n\n", name); err != nil {
+	if _, err := fmt.Fprintf(out, "Creating GitHub App %s. Finish in the browser: create the App on GitHub, then install it on the repositories SchemaBot should watch.\n\n", name); err != nil {
 		return fmt.Errorf("print the setup steps: %w", err)
 	}
 
@@ -151,7 +151,7 @@ func writeCreatedApp(w io.Writer, saved githubmanifest.Saved, webhookURL string)
 	_, err = fmt.Fprintf(w, `Created GitHub App %s (ID %d).
 Saved its credentials to %s
 
-Install it on the repositories SchemaBot should watch, if the browser didn't take you there:
+Install it on the repositories SchemaBot should watch:
   %s
 
 %s
