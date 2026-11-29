@@ -1860,6 +1860,46 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		return &refusal{reason: "attach-partition-default-window",
 			cause:  fmt.Sprintf("%s has a DEFAULT partition, so a write into the new range fails until the attach commits; nothing ran", quotedTable(table)),
 			remedy: "attach the partition outside SchemaBot, through a separately reviewed process, then " + replanRemedy}, true
+	case executor.CodeAttachPartitionBoundUnprovable:
+		// The attach proves the bound with a CHECK the server accepts; for
+		// this partition key or these bound values none can be derived, so
+		// every rerun stops at the same place.
+		return &refusal{reason: "attach-partition-bound-unprovable",
+			cause:  fmt.Sprintf("no CHECK can prove the bound of the partition to attach to %s; nothing changed", quotedTable(table)),
+			remedy: "attach the partition outside SchemaBot, then " + replanRemedy}, true
+	case executor.CodeAttachPartitionProofNameTaken:
+		// The occupant of the CHECK's name is left alone, so only an operator
+		// freeing the name changes the outcome.
+		return &refusal{reason: "attach-partition-proof-name-taken",
+			cause:  fmt.Sprintf("another constraint holds a name a CHECK of the attach to %s needs", quotedTable(table)),
+			remedy: "drop or rename the constraint that holds the name, then " + replanRemedy}, true
+	case executor.CodeAttachPartitionColumnMissing:
+		return &refusal{reason: "attach-partition-column-missing",
+			cause:  fmt.Sprintf("the table to attach to %s lacks a column the parent declares NOT NULL", quotedTable(table)),
+			remedy: "add the column to the table, then " + replanRemedy}, true
+	case executor.CodeAttachPartitionNotNullNotValid:
+		// Setting the column NOT NULL would validate the constraint under
+		// ACCESS EXCLUSIVE; validating it first takes a weaker lock.
+		return &refusal{reason: "attach-partition-not-null-not-valid",
+			cause:  fmt.Sprintf("a NOT VALID not-null constraint on the table to attach to %s would be validated under an exclusive lock", quotedTable(table)),
+			remedy: "validate the constraint on the table, then " + replanRemedy}, true
+	case executor.CodeAttachPartitionColumnRowType:
+		return &refusal{reason: "attach-partition-column-row-type",
+			cause:  fmt.Sprintf("a composite-type column of the table to attach to %s must become NOT NULL, which needs a scan", quotedTable(table)),
+			remedy: "set the column NOT NULL outside SchemaBot, then " + replanRemedy}, true
+	case executor.CodeAttachPartitionIndexUnsupported:
+		// Such as an EXCLUDE constraint's index or a DEFERRABLE key's.
+		return &refusal{reason: "attach-partition-index-unsupported",
+			cause:  fmt.Sprintf("%s has an index or key the attach cannot build on the table; nothing was built for it", quotedTable(table)),
+			remedy: "attach the partition outside SchemaBot, then " + replanRemedy}, true
+	case executor.CodeAttachPartitionForeignKeyUnsupported:
+		return &refusal{reason: "attach-partition-foreign-key-unsupported",
+			cause:  fmt.Sprintf("%s has a foreign key the attach cannot add to the table; nothing was added for it", quotedTable(table)),
+			remedy: "attach the partition outside SchemaBot, then " + replanRemedy}, true
+	case executor.CodeAttachPartitionUnderAnotherBound:
+		return &refusal{reason: "attach-partition-under-another-bound",
+			cause:  fmt.Sprintf("the table is already a partition of %s under another bound and was left as it is", quotedTable(table)),
+			remedy: "detach it, or declare its current bound in the schema file, then " + replanRemedy}, true
 	case executor.CodeTimeZoneDrift:
 		// The planner keeps a change between timestamp and timestamptz in
 		// place only in UTC, and the session the change ran in is not; nothing
@@ -2074,12 +2114,15 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		executor.CodeInvalidIndexBuilderUnobservable, executor.CodeInvalidIndexUnproven,
 		executor.CodePartitionedIndexUnsettled, executor.CodePartitionedKeyUnsettled,
 		executor.CodePartitionedForeignKeyUnsettled, executor.CodePartitionedForeignKeyLeafChanged,
-		executor.CodeDetachInterrupted, executor.CodeSlotLagExceeded, executor.CodeExecutionFailed:
+		executor.CodeDetachInterrupted, executor.CodeAttachPartitionParentChanged, executor.CodeAttachPartitionNotReady,
+		executor.CodeSlotLagExceeded, executor.CodeExecutionFailed:
 		// Operational outcomes: a bounded lock race, the caller's own
 		// context ending or an external stop, an invalid-index state a retry
 		// recovers or an operator clears or waits out, a partitioned index,
 		// key, or foreign key build that a rerun resumes, a concurrent detach that running the
-		// same statement again finishes, a copy-and-swap run stopped at the
+		// same statement again finishes, an online attach whose parent changed
+		// under it or whose table is not yet ready, which a rerun brings up to
+		// the parent, a copy-and-swap run stopped at the
 		// slot lag ceiling that resumes once the lag drops, or a failure
 		// outside the typed set. A retry can succeed once conditions change, so
 		// none is a permanent refusal.
