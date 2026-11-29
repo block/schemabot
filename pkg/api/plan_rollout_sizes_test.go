@@ -129,3 +129,30 @@ func TestMemberSizedTables_JudgesEveryShardsStatement(t *testing.T) {
 
 	assert.Empty(t, MemberSizedTables(entry(addColumn, addColumn, addColumn)))
 }
+
+// A table whose every change on the member is labelled catalog-only gets no
+// size, even when its DDL alone could rewrite the table. One unlabelled
+// change, on any shard, or a blocked change keeps the size.
+func TestMemberSizedTables_SkipsTablesEveryChangeOfWhichIsCatalogOnly(t *testing.T) {
+	widen := "ALTER TABLE public.orders ALTER COLUMN code TYPE varchar(20);"
+	bytes := int64(120_000_000_000)
+	entry := func(namespaceChange *ternv1.TableChange, shardChanges ...*ternv1.TableChange) DeploymentRollupEntry {
+		namespaceChange.TableName, namespaceChange.Namespace, namespaceChange.Ddl = "orders", "public", widen
+		namespaceChange.ChangeType, namespaceChange.EstimatedBytes = ternv1.ChangeType_CHANGE_TYPE_ALTER, &bytes
+		var shards []*ternv1.ShardPlan
+		for _, c := range shardChanges {
+			c.TableName, c.Ddl = "orders", widen
+			shards = append(shards, &ternv1.ShardPlan{Namespace: "public", Changes: []*ternv1.TableChange{c}})
+		}
+		return DeploymentRollupEntry{DatabaseType: "postgres", Deployment: "prod", Target: "orders-001", ChangeSet: tern.ChangeSet{
+			Changes: []*ternv1.SchemaChange{{Namespace: "public", TableChanges: []*ternv1.TableChange{namespaceChange}}},
+			Shards:  shards,
+		}}
+	}
+
+	assert.Empty(t, MemberSizedTables(entry(&ternv1.TableChange{CatalogOnly: true})))
+	assert.Empty(t, MemberSizedTables(entry(&ternv1.TableChange{CatalogOnly: true}, &ternv1.TableChange{CatalogOnly: true})))
+	assert.Len(t, MemberSizedTables(entry(&ternv1.TableChange{})), 1)
+	assert.Len(t, MemberSizedTables(entry(&ternv1.TableChange{CatalogOnly: true}, &ternv1.TableChange{})), 1, "an unlabelled shard keeps the size")
+	assert.Len(t, MemberSizedTables(entry(&ternv1.TableChange{CatalogOnly: true, ExecutionMode: "blocked"})), 1, "a blocked change is not labelled")
+}

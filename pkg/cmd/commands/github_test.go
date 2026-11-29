@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -73,6 +74,76 @@ Add this to your SchemaBot server config:
 
 Lost a credential? Generate a new private key or webhook secret in the App's settings; the App itself stays.
 `, out.String())
+}
+
+// A user creates the App and installs it on three repositories: the command
+// says when not to interrupt, says when Ctrl-C only skips the install, and
+// ends with where the App is installed instead of an install link.
+func TestGitHubCreateAppReportsEachStep(t *testing.T) {
+	var out bytes.Buffer
+	cmd := &GitHubCreateAppCmd{
+		Org:            "acme-corp",
+		NoBrowser:      true,
+		credentialsDir: "/home/ada/.schemabot/credentials",
+		out:            &out,
+		run: func(_ context.Context, cfg githubmanifest.Config) (githubmanifest.Saved, error) {
+			require.NoError(t, cfg.Open("http://127.0.0.1:4321/"))
+			require.NoError(t, cfg.Exchanging())
+			require.NoError(t, cfg.Installing())
+			saved := createdApp()
+			saved.Installation = &githubmanifest.Installation{
+				ID: 42, Account: "acme-corp", AccountIsOrg: true,
+				Repos: []string{"acme-corp/orders", "acme-corp/payments", "acme-corp/inventory"},
+			}
+			return saved, nil
+		},
+	}
+
+	require.NoError(t, cmd.Run(t.Context()))
+
+	assert.True(t, strings.HasPrefix(out.String(), `Creating GitHub App schemabot-acme-corp. Finish in the browser: create the App on GitHub, then install it on the repositories SchemaBot should watch.
+
+Open this URL in your browser to create the App:
+
+  http://127.0.0.1:4321/
+
+GitHub created the App. Saving its credentials; don't interrupt.
+Saved. Waiting for you to install the App on GitHub; Ctrl-C skips this step.
+
+Created GitHub App schemabot-acme-corp (ID 123456).
+Saved its credentials to /home/ada/.schemabot/credentials/github-app-schemabot-acme-corp
+
+Installed on acme-corp: acme-corp/orders, acme-corp/payments, acme-corp/inventory.
+
+Webhook URL: not set.`), out.String())
+}
+
+// The summary says where the App was installed, or how to install it when
+// the run ended first.
+func TestInstallSummary(t *testing.T) {
+	saved := createdApp()
+	assert.Equal(t, "Install it on the repositories SchemaBot should watch:\n  https://github.com/apps/schemabot-acme-corp/installations/new\n", installSummary(saved))
+
+	saved.Installation = &githubmanifest.Installation{Requested: true}
+	assert.Equal(t, "Install requested: an owner of the organization has to approve it on GitHub.\n", installSummary(saved))
+
+	saved.Installation = &githubmanifest.Installation{Account: "acme-corp", AccountIsOrg: true, AllRepos: true}
+	assert.Equal(t, "Installed on acme-corp, on every repository.\n", installSummary(saved))
+
+	saved.Installation = &githubmanifest.Installation{Account: "acme-corp", AccountIsOrg: true, Repos: []string{"acme-corp/api", "acme-corp/web"}}
+	assert.Equal(t, "Installed on acme-corp: acme-corp/api, acme-corp/web.\n", installSummary(saved))
+
+	saved.Installation = &githubmanifest.Installation{Account: "acme-corp", AccountIsOrg: true, Repos: []string{"a/1", "a/2", "a/3", "a/4", "a/5", "a/6", "a/7"}}
+	assert.Equal(t, "Installed on acme-corp: a/1, a/2, a/3, a/4, a/5 and 2 more.\n", installSummary(saved))
+
+	saved.Installation = &githubmanifest.Installation{Account: "acme-corp", AccountIsOrg: true, Repos: []string{"a/1", "a/2", "a/3", "a/4", "a/5", "a/6", "a/7"}, RepoCount: 150}
+	assert.Equal(t, "Installed on acme-corp: a/1, a/2, a/3, a/4, a/5 and 145 more.\n", installSummary(saved))
+
+	saved.Installation = &githubmanifest.Installation{Account: "ada", Repos: []string{"ada/schemabot-test"}}
+	assert.Equal(t, "Installed on your account ada: ada/schemabot-test.\n", installSummary(saved))
+
+	saved.Installation = &githubmanifest.Installation{Account: "ada", AllRepos: true}
+	assert.Equal(t, "Installed on your account ada, on every repository.\n", installSummary(saved))
 }
 
 func TestGitHubCreateAppNamesAndWebhook(t *testing.T) {

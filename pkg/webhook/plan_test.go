@@ -1598,3 +1598,37 @@ func TestPlanCommentListsARefusedUnsafeChangeOnce(t *testing.T) {
 	assert.Contains(t, blocked, "**Cannot apply**")
 	assert.Contains(t, blocked, refusedCause)
 }
+
+// A widen the engine proved catalog-only carries the label and no size line,
+// even though the DDL alone could rewrite the table. A table with one
+// unlabelled change keeps its size line, and a blocked change that still has
+// CatalogOnly set renders neither the label nor a free pass on its size.
+func TestBuildPlanCommentData_CatalogOnlyTablesGetNoSizeLine(t *testing.T) {
+	schema := &ghclient.SchemaRequestResult{Database: "orders", Type: "postgres"}
+	bytes := int64(1_130_000_000)
+	widen := "ALTER TABLE public.users ALTER COLUMN code TYPE varchar(20);"
+	widenOrders := "ALTER TABLE public.orders ALTER COLUMN code TYPE varchar(20);"
+	notNull := "ALTER TABLE public.orders ALTER COLUMN code SET NOT NULL;"
+	blocked := "ALTER TABLE public.lines ALTER COLUMN code TYPE varchar(20);"
+	planResp := &apitypes.PlanResponse{
+		Changes: []*apitypes.SchemaChangeResponse{{
+			Namespace: "public",
+			TableChanges: []*apitypes.TableChangeResponse{
+				{TableName: "users", DDL: widen, ChangeType: "alter", EstimatedBytes: &bytes, CatalogOnly: true},
+				{TableName: "orders", DDL: widenOrders, ChangeType: "alter", EstimatedBytes: &bytes, CatalogOnly: true},
+				{TableName: "orders", DDL: notNull, ChangeType: "alter", EstimatedBytes: &bytes},
+				{TableName: "lines", DDL: blocked, ChangeType: "alter", EstimatedBytes: &bytes, CatalogOnly: true, ExecutionMode: "blocked"},
+			},
+		}},
+	}
+
+	data := buildPlanCommentData(schema, planResp, "staging", "", "testuser", "", "")
+
+	require.Len(t, data.Changes, 1)
+	assert.Equal(t, map[string]bool{widen: true, widenOrders: true}, data.Changes[0].CatalogOnly)
+	var sized []string
+	for _, s := range data.Changes[0].TableSizes {
+		sized = append(sized, s.Table)
+	}
+	assert.Equal(t, []string{"orders", "lines"}, sized)
+}

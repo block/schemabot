@@ -12,13 +12,14 @@ import (
 // needs, so the App created on a laptop is the App a hosted deployment keeps.
 func TestBuildRequestsProductionPermissionsAndEvents(t *testing.T) {
 	data, err := Build(Options{Name: "schemabot-acme", WebhookURL: "https://schemabot.acme.example/webhook"},
-		"http://127.0.0.1:4321/callback")
+		"http://127.0.0.1:4321/callback", "http://127.0.0.1:4321/installed")
 	require.NoError(t, err)
 
 	var got manifest
 	require.NoError(t, json.Unmarshal(data, &got))
 	assert.Equal(t, "schemabot-acme", got.Name)
 	assert.Equal(t, "http://127.0.0.1:4321/callback", got.RedirectURL)
+	assert.Equal(t, "http://127.0.0.1:4321/installed", got.SetupURL)
 	assert.Equal(t, hookAttributes{URL: "https://schemabot.acme.example/webhook", Active: true}, got.HookAttributes)
 	assert.False(t, got.Public, "the App is private to the account that creates it")
 	assert.Equal(t, map[string]string{
@@ -32,7 +33,7 @@ func TestBuildRequestsProductionPermissionsAndEvents(t *testing.T) {
 // Without a webhook URL the manifest points at an address that never
 // resolves, so GitHub records failed deliveries until the user sets one.
 func TestBuildWithoutWebhookURLUsesUnresolvableAddress(t *testing.T) {
-	data, err := Build(Options{Name: "schemabot-acme"}, "http://127.0.0.1:4321/callback")
+	data, err := Build(Options{Name: "schemabot-acme"}, "http://127.0.0.1:4321/callback", "http://127.0.0.1:4321/installed")
 	require.NoError(t, err)
 
 	var got manifest

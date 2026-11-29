@@ -194,6 +194,7 @@ func tableChangeResponseFromProto(t *ternv1.TableChange) *apitypes.TableChangeRe
 		ShardCount:       int(t.ShardCount),
 		LargestShardRows: t.LargestShardRows,
 		EstimatedBytes:   t.EstimatedBytes,
+		CatalogOnly:      t.CatalogOnly,
 		CollationChanges: collationChangesFromProto(t.CollationChanges),
 	}
 }

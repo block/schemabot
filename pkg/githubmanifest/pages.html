@@ -1,4 +1,4 @@
-{{/* The setup pages: "start" sends the manifest to GitHub, "install" shows the saved credentials and links to the installation page, and "message" explains why the setup stopped. */}}
+{{/* The setup pages: "start" sends the manifest to GitHub, "done" confirms where the App was installed, and "message" explains why the setup stopped. */}}
 {{define "top"}}<!doctype html>
 <html lang="en">
 <head>
@@ -86,10 +86,16 @@ code { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; background: va
 footer { text-align: center; font-size: 12px; color: var(--faint); padding: 0 16px 28px; }
 footer code { background: transparent; padding: 0; }
 .err { color: var(--muted); text-align: center; }
+.opt { display: grid; grid-template-columns: 18px 1fr; gap: 10px; align-items: start; cursor: pointer; }
+.opt input { width: 16px; height: 16px; margin: 2px 0 0; accent-color: var(--accent); }
+.opt b { font-weight: 500; }
+.opt span span { color: var(--muted); font-size: 13px; display: block; }
+.opt.off { cursor: default; color: var(--faint); }
+.status a { color: inherit; }
 </style>
 </head>
 <body>
-<main class="{{if eq .Step 2}}done{{end}}">
+<main class="{{if eq .Step 3}}done{{end}}">
   <div class="pair" aria-hidden="true">
     <div class="tile">{{logo}}</div>
     <div class="link"><i></i><i></i><i></i></div>
@@ -98,8 +104,8 @@ footer code { background: transparent; padding: 0; }
 {{end}}
 
 {{define "bottom"}}
-  <div class="progress" aria-label="Step {{.Step}} of 2">
-    <span class="on"></span><span class="{{if ge .Step 2}}on{{end}}"></span>
+  <div class="progress" aria-label="Step {{.Step}} of 3">
+    <span class="on"></span><span class="{{if ge .Step 2}}on{{end}}"></span><span class="{{if ge .Step 3}}on{{end}}"></span>
   </div>
 </main>
 <footer>Running on this machine · <code>{{.Address}}</code></footer>
@@ -126,7 +132,12 @@ footer code { background: transparent; padding: 0; }
         {{end}}</ul>
       </details>
     </div>
-    <div class="actions" id="owner" data-github="{{.GitHubURL}}" data-state="{{.State}}">
+    {{with .TestRepo}}<div class="section">
+      <label class="opt{{if .Unavailable}} off{{end}}"><input type="checkbox" id="testrepo"{{if .Unavailable}} disabled{{end}}>
+        <span><b>Also create a private test repository</b><span>{{if .Unavailable}}{{.Unavailable}}{{else}}Holds your schema files, so you can try a schema change in a pull request.{{end}}</span></span></label>
+      <p class="hint" id="testrepoerr" role="alert" hidden>SchemaBot could not save this choice. Check that the setup is still running in your terminal, then click Continue again.</p>
+    </div>
+    {{end}}<div class="actions" id="owner" data-github="{{.GitHubURL}}" data-state="{{.State}}">
       <form method="post" action="{{.Action}}">
         <input type="hidden" name="manifest" value="{{.Manifest}}">
         <button class="btn" type="submit">{{ghmark}}<span>Continue with GitHub</span></button>
@@ -151,12 +162,26 @@ footer code { background: transparent; padding: 0; }
   }
   mine.onclick = function () { set(false); };
   org.onclick = function () { set(true); };
+  var testRepo = document.getElementById('testrepo'), choiceErr = document.getElementById('testrepoerr');
+  var submit = form.querySelector('button[type=submit]');
+  // The form posts to GitHub, so the test repository choice is saved here
+  // first. Leaving only once it is saved means a ticked box is never lost.
+  function sendChoiceThenGo(e) {
+    if (!testRepo || testRepo.disabled) return;
+    e.preventDefault();
+    submit.disabled = true;
+    choiceErr.hidden = true;
+    fetch(location.pathname + '/test-repo', { method: 'POST', body: testRepo.checked ? '1' : '0' })
+      .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); form.submit(); })
+      .catch(function () { submit.disabled = false; choiceErr.hidden = false; });
+  }
   form.onsubmit = function (e) {
     var base = owner.dataset.github, state = encodeURIComponent(owner.dataset.state);
-    if (name.hidden) { form.action = base + '/settings/apps/new?state=' + state; return; }
+    if (name.hidden) { form.action = base + '/settings/apps/new?state=' + state; sendChoiceThenGo(e); return; }
     var o = name.value.trim();
     if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(o)) { e.preventDefault(); name.focus(); name.setAttribute('aria-invalid', 'true'); return; }
     form.action = base + '/organizations/' + encodeURIComponent(o) + '/settings/apps/new?state=' + state;
+    sendChoiceThenGo(e);
   };
 })();
 </script>
@@ -164,21 +189,27 @@ footer code { background: transparent; padding: 0; }
 </html>
 {{end}}
 
-{{define "install"}}{{template "top" .}}
-  <h1>Install SchemaBot</h1>
-  <p class="sub">Choose the repositories it should watch. One is enough to start.</p>
+{{define "done"}}{{template "top" .}}
+  <h1>SchemaBot is connected</h1>
+  <p class="sub"><b>{{.Slug}}</b> is installed on {{if not .AccountIsOrg}}your account {{end}}{{.Account}}.</p>
   <div class="card">
     <div class="section">
       <div class="status">
         <div class="check">{{check}}</div>
-        <div><b>{{.Slug}}</b> created<span>Its keys are saved on this machine, readable only by you.</span></div>
+        {{if .AllRepos}}<div><b>Watching every repository</b><span>Including ones {{if .AccountIsOrg}}{{.Account}} creates{{else}}you create{{end}} later.</span></div>
+        {{else}}<div><b>Watching {{.Total}} {{if eq .Total 1}}repository{{else}}repositories{{end}}</b><span>{{range $i, $r := .Repos}}{{if $i}}, {{end}}{{$r}}{{end}}{{if .More}} and {{.More}} more{{end}}</span></div>
+        {{end}}
       </div>
     </div>
-    <div class="actions">
-      <a class="btn" href="{{.InstallURL}}">{{ghmark}}<span>Install on GitHub</span></a>
-      <p class="fine">Then add the config from your terminal to your SchemaBot server.</p>
+    {{with .TestRepo}}<div class="section">
+      <div class="status">
+        <div class="check">{{check}}</div>
+        <div><b>Test repository ready</b><span><a href="{{.URL}}">{{.FullName}}</a> holds your schema files.</span></div>
+      </div>
     </div>
+    {{end}}
   </div>
+  <p class="fine">You can close this tab. Next, follow the steps in your terminal.</p>
 {{template "bottom" .}}
 </body>
 </html>

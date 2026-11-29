@@ -7,9 +7,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"strconv"
 	"sync"
 	"time"
 
@@ -44,6 +46,17 @@ type Config struct {
 	// the run starts saving its credentials. Interrupting the process from
 	// here on strands the App's keys, so the CLI asks the user to wait.
 	Exchanging func() error
+	// Installing, when set, is called once the App's credentials are saved
+	// and the run waits for the user to install it. Interrupting from here
+	// on is safe, so the CLI says so.
+	Installing func() error
+	// VerifyInstallation confirms an installation GitHub's setup redirect
+	// names belongs to the new App. Nil means VerifyInstallation against
+	// Client's API.
+	VerifyInstallation func(ctx context.Context, saved Saved, id int64) (Installation, error)
+	// TestRepo, when set, has the setup page offer a test repository. Nil
+	// leaves the page without the option.
+	TestRepo *TestRepoOffer
 }
 
 // outcome is how one run of the flow ended.
@@ -52,12 +65,14 @@ type outcome struct {
 	err   error
 }
 
-// Run creates a GitHub App from a manifest and saves its credentials. It
-// serves a page on a loopback port that posts the manifest to GitHub, waits
-// for GitHub to redirect back after the user clicks Create, exchanges the
-// one-time code for the App's credentials, saves them, and shows the browser
-// a page that links to the App's installation page. It returns when the credentials are
-// saved, the exchange fails, or ctx ends.
+// Run creates a GitHub App from a manifest, saves its credentials, and waits
+// for the user to install it. It serves a page on a loopback port that posts
+// the manifest to GitHub, waits for GitHub to redirect back after the user
+// clicks Create, exchanges the one-time code for the App's credentials, saves
+// them, and sends the browser on to the App's installation page. After the
+// user installs the App, GitHub redirects back once more and the run confirms
+// the installation. It returns an error only when the App's credentials were
+// not saved: once they are, ending ctx returns them without an installation.
 func Run(ctx context.Context, cfg Config) (Saved, error) {
 	if cfg.GitHubURL == "" {
 		cfg.GitHubURL = DefaultGitHubURL
@@ -70,6 +85,12 @@ func Run(ctx context.Context, cfg Config) (Saved, error) {
 	}
 	if cfg.Open == nil {
 		return Saved{}, fmt.Errorf("a browser opener is required")
+	}
+	if cfg.VerifyInstallation == nil {
+		apiURL := cfg.Client.BaseURL
+		cfg.VerifyInstallation = func(ctx context.Context, saved Saved, id int64) (Installation, error) {
+			return VerifyInstallation(ctx, apiURL, saved, id)
+		}
 	}
 	if err := cfg.Options.Validate(); err != nil {
 		return Saved{}, err
@@ -86,6 +107,13 @@ func Run(ctx context.Context, cfg Config) (Saved, error) {
 	if err != nil {
 		return Saved{}, err
 	}
+	// GitHub's redirect after the install carries no state, so the setup
+	// URL carries a third secret: without it, another local process could
+	// end the run by claiming the install was only requested.
+	installToken, err := randomToken()
+	if err != nil {
+		return Saved{}, err
+	}
 	action, err := newAppURL(cfg.GitHubURL, cfg.Options.Org, state)
 	if err != nil {
 		return Saved{}, err
@@ -95,7 +123,7 @@ func Run(ctx context.Context, cfg Config) (Saved, error) {
 		return Saved{}, fmt.Errorf("listen on a loopback port: %w", err)
 	}
 	local := "http://" + listener.Addr().String()
-	manifestJSON, err := Build(cfg.Options, local+"/callback")
+	manifestJSON, err := Build(cfg.Options, local+"/callback", local+"/installed/"+installToken)
 	if err != nil {
 		if closeErr := listener.Close(); closeErr != nil {
 			slog.Warn("close the GitHub App setup listener", "address", local, "error", closeErr)
@@ -104,18 +132,22 @@ func Run(ctx context.Context, cfg Config) (Saved, error) {
 	}
 
 	f := &flow{
-		cfg:        cfg,
-		ctx:        ctx,
-		host:       listener.Addr().String(),
-		state:      state,
-		startToken: startToken,
-		action:     action,
-		manifest:   string(manifestJSON),
-		done:       make(chan outcome, 1),
+		cfg:          cfg,
+		ctx:          ctx,
+		host:         listener.Addr().String(),
+		state:        state,
+		startToken:   startToken,
+		installToken: installToken,
+		action:       action,
+		manifest:     string(manifestJSON),
+		done:         make(chan outcome, 1),
+		installed:    make(chan Installation, 1),
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /start/{token}", f.start)
+	mux.HandleFunc("POST /start/{token}/test-repo", f.chooseTestRepo)
 	mux.HandleFunc("GET /callback", f.callback)
+	mux.HandleFunc("GET /installed/{token}", f.installedCallback)
 	srv := &http.Server{Handler: f.requireLoopbackHost(mux), ReadHeaderTimeout: 10 * time.Second}
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve(listener) }()
@@ -134,12 +166,23 @@ func Run(ctx context.Context, cfg Config) (Saved, error) {
 		slog.Warn("could not open the browser; open the printed URL by hand", "address", local, "error", err)
 	}
 
+	saved, err := f.waitForCreate(serveErr)
+	if err != nil {
+		return Saved{}, err
+	}
+	saved.Installation = f.waitForInstall(saved, serveErr)
+	return saved, nil
+}
+
+// waitForCreate waits until GitHub has created the App and its credentials
+// are saved, the exchange fails, or the run ends first.
+func (f *flow) waitForCreate(serveErr <-chan error) (Saved, error) {
 	select {
 	case o := <-f.done:
 		return o.saved, o.err
 	case err := <-serveErr:
-		return Saved{}, fmt.Errorf("serve the GitHub App setup page at %s: %w", local, err)
-	case <-ctx.Done():
+		return Saved{}, fmt.Errorf("serve the GitHub App setup page at %s: %w", f.host, err)
+	case <-f.ctx.Done():
 		if !f.claim() {
 			// A callback got there first and is finishing: by now GitHub has
 			// created the App, so report what happened to its credentials
@@ -147,7 +190,34 @@ func Run(ctx context.Context, cfg Config) (Saved, error) {
 			o := <-f.done
 			return o.saved, o.err
 		}
-		return Saved{}, fmt.Errorf("waiting for GitHub to create the App: %w", ctx.Err())
+		return Saved{}, fmt.Errorf("waiting for GitHub to create the App: %w", f.ctx.Err())
+	}
+}
+
+// waitForInstall waits for GitHub's redirect after the user installs the App.
+// The credentials are already saved, so an interruption or a server failure
+// ends the wait without an installation rather than with an error.
+func (f *flow) waitForInstall(saved Saved, serveErr <-chan error) *Installation {
+	if err := f.ctx.Err(); err != nil {
+		// The user interrupted while the credentials were being saved, so the
+		// run ends here instead of asking them to wait for the install.
+		slog.Info("skipped waiting for the GitHub App to be installed", "app", saved.App.Slug, "reason", err)
+		return nil
+	}
+	if f.cfg.Installing != nil {
+		if err := f.cfg.Installing(); err != nil {
+			slog.Warn("could not tell the user the run is waiting for the install", "app", saved.App.Slug, "error", err)
+		}
+	}
+	select {
+	case inst := <-f.installed:
+		return &inst
+	case err := <-serveErr:
+		slog.Warn("the GitHub App setup server stopped before the App was installed", "app", saved.App.Slug, "address", f.host, "error", err)
+		return nil
+	case <-f.ctx.Done():
+		slog.Info("stopped waiting for the GitHub App to be installed", "app", saved.App.Slug, "reason", f.ctx.Err())
+		return nil
 	}
 }
 
@@ -159,19 +229,26 @@ func randomToken() (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-// flow serves one run's two pages.
+// flow serves one run's pages.
 type flow struct {
-	cfg        Config
-	ctx        context.Context
-	host       string
-	state      string
-	startToken string
-	action     string
-	manifest   string
-	done       chan outcome
+	cfg          Config
+	ctx          context.Context
+	host         string
+	state        string
+	startToken   string
+	installToken string
+	action       string
+	manifest     string
+	done         chan outcome
 
-	mu      sync.Mutex
-	claimed bool
+	installed chan Installation
+
+	mu         sync.Mutex
+	claimed    bool
+	created    *Saved
+	installEnd bool
+	// wantTestRepo is the user's choice on the start page.
+	wantTestRepo bool
 }
 
 // claim ends the run for whichever comes first: a callback that will finish
@@ -193,7 +270,7 @@ func (f *flow) requireLoopbackHost(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Host != f.host {
 			slog.Warn("refused a GitHub App setup request for another host", "host", r.Host, "address", f.host)
-			f.renderMessage(w, http.StatusMisdirectedRequest, "This address is not the setup running in your terminal",
+			f.renderMessage(w, http.StatusMisdirectedRequest, 1, "This address is not the setup running in your terminal",
 				"Open the URL the terminal printed.")
 			return
 		}
@@ -201,14 +278,25 @@ func (f *flow) requireLoopbackHost(next http.Handler) http.Handler {
 	})
 }
 
+// hasStartToken reports whether the request's path carries this run's start
+// token.
+func (f *flow) hasStartToken(r *http.Request) bool {
+	return subtle.ConstantTimeCompare([]byte(r.PathValue("token")), []byte(f.startToken)) == 1
+}
+
 // start posts the manifest to GitHub from the user's browser.
 func (f *flow) start(w http.ResponseWriter, r *http.Request) {
-	if subtle.ConstantTimeCompare([]byte(r.PathValue("token")), []byte(f.startToken)) != 1 {
+	if !f.hasStartToken(r) {
 		slog.Warn("refused a GitHub App setup page request without this run's token", "address", f.host)
 		http.NotFound(w, r)
 		return
 	}
+	var offer *testRepoView
+	if f.cfg.TestRepo != nil {
+		offer = &testRepoView{Unavailable: f.cfg.TestRepo.Unavailable}
+	}
 	render(w, http.StatusOK, "start", startData{
+		TestRepo:  offer,
 		pageData:  pageData{Step: 1, Address: f.host},
 		Name:      f.cfg.Options.Name,
 		Org:       f.cfg.Options.Org,
@@ -220,26 +308,59 @@ func (f *flow) start(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// chooseTestRepo records whether the user asked for a test repository. The
+// start page sends it just before the browser leaves for GitHub, since the
+// form itself posts to GitHub and never reaches this server.
+func (f *flow) chooseTestRepo(w http.ResponseWriter, r *http.Request) {
+	if !f.hasStartToken(r) {
+		slog.Warn("refused a test repository choice without this run's token", "address", f.host)
+		http.NotFound(w, r)
+		return
+	}
+	if f.cfg.TestRepo == nil || f.cfg.TestRepo.Unavailable != "" {
+		slog.Warn("refused a test repository choice this run does not offer", "address", f.host)
+		http.Error(w, "this setup does not offer a test repository", http.StatusConflict)
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 8))
+	if err != nil {
+		slog.Warn("could not read the test repository choice", "address", f.host, "error", err)
+		http.Error(w, "unreadable choice", http.StatusBadRequest)
+		return
+	}
+	want := string(body) == "1"
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.claimed {
+		slog.Info("test repository choice arrived after GitHub created the App; keeping the earlier choice", "address", f.host)
+		http.Error(w, "the App was already created", http.StatusConflict)
+		return
+	}
+	f.wantTestRepo = want
+	slog.Debug("recorded the test repository choice", "address", f.host, "create", want)
+	w.WriteHeader(http.StatusNoContent)
+}
+
 // callback receives GitHub's redirect after the user clicks Create.
 func (f *flow) callback(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()
 	if subtle.ConstantTimeCompare([]byte(query.Get("state")), []byte(f.state)) != 1 {
 		slog.Warn("ignored a GitHub App setup callback whose state does not match this run", "address", r.Host)
-		f.renderMessage(w, http.StatusBadRequest, "This link does not belong to the setup running in your terminal",
+		f.renderMessage(w, http.StatusBadRequest, 1, "This link does not belong to the setup running in your terminal",
 			"Start over from the terminal.")
 		return
 	}
 	code := query.Get("code")
 	if code == "" {
 		slog.Warn("GitHub App setup callback arrived without a code", "address", r.Host)
-		f.renderMessage(w, http.StatusBadRequest, "GitHub did not send back a code",
+		f.renderMessage(w, http.StatusBadRequest, 1, "GitHub did not send back a code",
 			"Go back to GitHub and click Create GitHub App.")
 		return
 	}
 
 	if !f.claim() {
 		slog.Info("GitHub App setup callback arrived after the setup finished or stopped", "address", r.Host)
-		f.renderMessage(w, http.StatusConflict, "This setup has already finished or stopped", "See the terminal for the result.")
+		f.renderMessage(w, http.StatusConflict, 2, "This setup has already finished or stopped", "See the terminal for the result.")
 		return
 	}
 
@@ -250,17 +371,135 @@ func (f *flow) callback(w http.ResponseWriter, r *http.Request) {
 	}
 	saved, err := f.complete(code)
 	if err != nil {
-		f.renderMessage(w, http.StatusBadGateway, "SchemaBot could not finish setting up the App",
+		f.renderMessage(w, http.StatusBadGateway, 1, "SchemaBot could not finish setting up the App",
 			"See the terminal for what happened and what to do next.")
 		f.done <- outcome{err: err}
 		return
 	}
-	render(w, http.StatusOK, "install", installData{
-		pageData:   pageData{Step: 2, Address: f.host},
-		Slug:       saved.App.Slug,
-		InstallURL: saved.App.InstallURL(),
-	})
+	installURL := saved.App.InstallURL()
+	if f.wantsTestRepo() {
+		repo, err := f.createTestRepo(saved.App)
+		if err != nil {
+			saved.TestRepoErr = err
+		} else {
+			saved.TestRepo = &repo
+			installURL = saved.App.installURLFor(repo)
+		}
+	}
+	f.mu.Lock()
+	f.created = &saved
+	f.mu.Unlock()
+	http.Redirect(w, r, installURL, http.StatusSeeOther)
 	f.done <- outcome{saved: saved}
+}
+
+func (f *flow) wantsTestRepo() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.wantTestRepo
+}
+
+// createTestRepo makes the test repository the user asked for. Like the
+// code exchange, it finishes even if the run is interrupted meanwhile, so a
+// repository is never left half pushed.
+func (f *flow) createTestRepo(app App) (TestRepo, error) {
+	if app.Owner == "" {
+		slog.Warn("GitHub did not say who owns the new App; not creating a test repository", "app", app.Slug)
+		return TestRepo{}, fmt.Errorf("GitHub did not say who owns App %s, so no test repository was created", app.Slug)
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(f.ctx), testRepoTimeout)
+	defer cancel()
+	repo, err := f.cfg.TestRepo.Create(ctx, app.Owner)
+	var incomplete *IncompleteTestRepoError
+	if errors.As(err, &incomplete) {
+		slog.Warn("created the test repository but could not finish it", "app", app.Slug, "repository", incomplete.Repo.FullName, "error", incomplete.Err)
+		return TestRepo{}, incomplete
+	}
+	if err != nil {
+		slog.Warn("could not create the test repository", "app", app.Slug, "owner", app.Owner, "error", err)
+		return TestRepo{}, fmt.Errorf("create a test repository under %s: %w", app.Owner, err)
+	}
+	slog.Debug("created the test repository", "app", app.Slug, "repository", repo.FullName)
+	return repo, nil
+}
+
+// installedCallback receives GitHub's redirect after the user installs the
+// App. The redirect carries no state, so the installation it names is
+// confirmed with GitHub, as the App, before the run accepts it.
+func (f *flow) installedCallback(w http.ResponseWriter, r *http.Request) {
+	if subtle.ConstantTimeCompare([]byte(r.PathValue("token")), []byte(f.installToken)) != 1 {
+		slog.Warn("refused a GitHub App install callback without this run's token", "address", f.host)
+		http.NotFound(w, r)
+		return
+	}
+	saved, ok := f.createdApp()
+	if !ok {
+		slog.Warn("GitHub App install callback arrived before the App was created", "address", r.Host)
+		f.renderMessage(w, http.StatusConflict, 1, "Create the App first", "Open the URL the terminal printed.")
+		return
+	}
+	query := r.URL.Query()
+	if query.Get("setup_action") == "request" {
+		slog.Info("GitHub App install was requested from an organization owner", "app", saved.App.Slug)
+		f.renderMessage(w, http.StatusOK, 2, "Waiting for an organization owner",
+			"GitHub asked the organization's owners to approve the install. SchemaBot can see its repositories once one of them does.")
+		f.endInstall(Installation{Requested: true})
+		return
+	}
+	rawID := query.Get("installation_id")
+	if rawID == "" {
+		slog.Warn("GitHub App install callback arrived without an installation ID", "app", saved.App.Slug)
+		f.renderMessage(w, http.StatusBadRequest, 2, "GitHub did not say where SchemaBot was installed",
+			"Install it from the link in your terminal.")
+		return
+	}
+	id, err := strconv.ParseInt(rawID, 10, 64)
+	if err != nil {
+		slog.Warn("GitHub App install callback carried an unreadable installation ID", "app", saved.App.Slug, "installation_id", rawID, "error", err)
+		f.renderMessage(w, http.StatusBadRequest, 2, "GitHub did not say where SchemaBot was installed",
+			"Install it from the link in your terminal.")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), exchangeTimeout)
+	defer cancel()
+	inst, err := f.cfg.VerifyInstallation(ctx, saved, id)
+	if errors.Is(err, errInstallationSuspended) {
+		slog.Warn("the GitHub App installation is suspended", "app", saved.App.Slug, "installation_id", id, "error", err)
+		f.renderMessage(w, http.StatusConflict, 2, "SchemaBot is installed but suspended",
+			"Unsuspend it in the account's GitHub App settings, then reload this page.")
+		return
+	}
+	if err != nil {
+		slog.Warn("could not confirm the GitHub App installation", "app", saved.App.Slug, "installation_id", id, "error", err)
+		f.renderMessage(w, http.StatusBadGateway, 2, "SchemaBot could not confirm the install",
+			"Reload this page to try again, or press Ctrl-C in the terminal to finish without it.")
+		return
+	}
+	render(w, http.StatusOK, "done", newDoneData(f.host, saved, inst))
+	f.endInstall(inst)
+}
+
+// createdApp returns the saved App once GitHub has created it.
+func (f *flow) createdApp() (Saved, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.created == nil {
+		return Saved{}, false
+	}
+	return *f.created, true
+}
+
+// endInstall reports the first confirmed install to the run; a later one,
+// such as a reload of the final page, changes nothing.
+func (f *flow) endInstall(inst Installation) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.installEnd {
+		return
+	}
+	f.installEnd = true
+	f.installed <- inst
 }
 
 // complete trades the one-time code for the App's credentials and saves them.

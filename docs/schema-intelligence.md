@@ -127,6 +127,26 @@ the message, and correct the request before sending it again. A request with no
 }
 ```
 
+A PostgreSQL target that SchemaBot cannot run against also answers `400` with
+`invalid_request`, because every retry meets the same target. Here the fix is
+on the target, not in the request: the message says what to change. The usual
+case is a DSN that points at a PgBouncer with its default
+`ignore_startup_parameters`, which refuses SchemaBot's login in every pool
+mode:
+
+```json
+{
+  "error": "pull schema failed: the connection pooler in front of the target refused a setting SchemaBot sends when it connects. On a session-mode pooler, add lock_timeout, statement_timeout and extra_float_digits to its ignore_startup_parameters (and IntervalStyle too on PgBouncer older than 1.20). A transaction-mode or statement-mode pooler is not supported either way: point the target's DSN at the direct endpoint or a session-mode endpoint. Then try again",
+  "error_code": "invalid_request"
+}
+```
+
+A transaction-mode pooler that accepts the login gets a refusal that names the
+direct or session-mode endpoint instead. `POST /api/plan` refuses the same
+target with the same text, answered as `422` with `error_code`
+`schema_refused`; see
+[Refused at plan time](apply-lifecycle.md#refused-at-plan-time).
+
 Two pull answers carry no `error_code`, so match their HTTP status instead. A
 `500` means the pull failed inside SchemaBot; retry it, and if it keeps
 failing, the server logs name the cause. A `501` means the database's engine
@@ -1860,6 +1880,19 @@ This also applies to a whole rollout, where it is reported before any member
 the rollout refuses, to an apply narrowed with `--target`, and to `rollback`,
 whose refusal starts `rollback refused:`. No apply is submitted and no lock is
 acquired or released.
+
+A table change carries `"catalog_only": true` when the engine proved it
+touches only the catalog, so its cost does not grow with the table, such as a
+PostgreSQL `ADD COLUMN` with no default. `schemabot plan` and the PR comment
+both label it with the same SQL comment, and a table whose every change
+carries it gets no size line. A change the engine refuses carries
+`"catalog_only": false` and no label, since it never runs:
+
+```text
+     ~ orders
+       -- changes the catalog only; no table rewrite
+       ALTER TABLE public.orders ADD COLUMN note text;
+```
 
 History records executions. Plans describe what was proposed.
 `GET /api/plans` lists stored plans, filterable by `database`, `environment`,

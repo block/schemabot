@@ -1661,8 +1661,9 @@ one, so this is the connection string you get by following their setup docs:
 | Pooled, session pool mode | `6432` | Yes: one backend per client connection |
 | Pooled, transaction pool mode | `6543`, `6432` | No: refused at startup |
 
-Pooling a PostgreSQL *target* database is unaffected: this applies only to
-SchemaBot's own storage database.
+A PostgreSQL *target* behind a transaction-mode pooler is refused too, when
+SchemaBot plans or pulls it. [Where it runs](postgresql.md#where-it-runs)
+lists the endpoint to use on each provider.
 
 ### Resyncing PostgreSQL identity sequences
 
