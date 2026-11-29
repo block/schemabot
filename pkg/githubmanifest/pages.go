@@ -50,15 +50,9 @@ type doneData struct {
 	More int
 }
 
-// maxShownRepos bounds how many repositories the final page names.
-const maxShownRepos = 5
-
 func newDoneData(address, slug string, inst Installation) doneData {
-	d := doneData{pageData: pageData{Step: 3, Address: address}, Slug: slug, Account: inst.Account, AccountIsOrg: inst.AccountIsOrg, AllRepos: inst.AllRepos, Total: inst.RepoTotal(), Repos: inst.Repos}
-	if len(d.Repos) > maxShownRepos {
-		d.Repos = d.Repos[:maxShownRepos]
-	}
-	d.More = d.Total - len(d.Repos)
+	d := doneData{pageData: pageData{Step: 3, Address: address}, Slug: slug, Account: inst.Account, AccountIsOrg: inst.AccountIsOrg, AllRepos: inst.AllRepos, Total: inst.RepoTotal()}
+	d.Repos, d.More = inst.ShownRepos()
 	return d
 }
 

@@ -36,7 +36,17 @@ type fakeInstall struct {
 
 func fakeInstallationAPIWith(t *testing.T, fake fakeInstall) *url.URL {
 	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(installationAPI(t, fake))
+	t.Cleanup(srv.Close)
+	base, err := url.Parse(srv.URL + "/")
+	require.NoError(t, err)
+	return base
+}
+
+// installationAPI is the handler behind fakeInstallationAPIWith.
+func installationAPI(t *testing.T, fake fakeInstall) http.HandlerFunc {
+	t.Helper()
+	return func(w http.ResponseWriter, r *http.Request) {
 		auth := r.Header.Get("Authorization")
 		w.Header().Set("Content-Type", "application/json")
 		var body any
@@ -59,22 +69,23 @@ func fakeInstallationAPIWith(t *testing.T, fake fakeInstall) *url.URL {
 			return
 		}
 		assert.NoError(t, json.NewEncoder(w).Encode(body))
-	}))
-	t.Cleanup(srv.Close)
-	base, err := url.Parse(srv.URL + "/")
+	}
+}
+
+// realKeyPEM is a private key GitHub's JWT signing accepts.
+func realKeyPEM(t *testing.T) []byte {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(t, err)
-	return base
+	return pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
 }
 
 // savedWithRealKey is a saved App whose private key GitHub's JWT signing
 // accepts.
 func savedWithRealKey(t *testing.T) Saved {
 	t.Helper()
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	require.NoError(t, err)
 	path := filepath.Join(t.TempDir(), PrivateKeyFile)
-	data := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
-	require.NoError(t, os.WriteFile(path, data, 0o600))
+	require.NoError(t, os.WriteFile(path, realKeyPEM(t), 0o600))
 	return Saved{App: App{ID: 123456, Slug: "schemabot-acme"}, PrivateKey: path}
 }
 
@@ -113,6 +124,19 @@ func TestVerifyInstallationOnAllRepos(t *testing.T) {
 	got, err := VerifyInstallation(t.Context(), api, savedWithRealKey(t), 42)
 	require.NoError(t, err)
 	assert.Equal(t, Installation{ID: 42, Account: "acme-corp", AccountIsOrg: true, AllRepos: true}, got)
+}
+
+// The terminal and the final page name the first few repositories and count
+// the rest, including those beyond the listed page.
+func TestShownReposNamesTheFirstFewAndCountsTheRest(t *testing.T) {
+	repos := []string{"acme-corp/a", "acme-corp/b", "acme-corp/c", "acme-corp/d", "acme-corp/e", "acme-corp/f"}
+	names, more := Installation{Repos: repos, RepoCount: 150}.ShownRepos()
+	assert.Equal(t, repos[:5], names)
+	assert.Equal(t, 145, more)
+
+	names, more = Installation{Repos: repos[:2], RepoCount: 2}.ShownRepos()
+	assert.Equal(t, repos[:2], names)
+	assert.Equal(t, 0, more)
 }
 
 // GitHub answers only for the App's own installations, so another ID fails.

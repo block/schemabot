@@ -193,6 +193,12 @@ func (f *flow) waitForCreate(serveErr <-chan error) (Saved, error) {
 // The credentials are already saved, so an interruption or a server failure
 // ends the wait without an installation rather than with an error.
 func (f *flow) waitForInstall(saved Saved, serveErr <-chan error) *Installation {
+	if err := f.ctx.Err(); err != nil {
+		// The user interrupted while the credentials were being saved, so the
+		// run ends here instead of asking them to wait for the install.
+		slog.Info("skipped waiting for the GitHub App to be installed", "app", saved.App.Slug, "reason", err)
+		return nil
+	}
 	if f.cfg.Installing != nil {
 		if err := f.cfg.Installing(); err != nil {
 			slog.Warn("could not tell the user the run is waiting for the install", "app", saved.App.Slug, "error", err)
@@ -344,7 +350,7 @@ func (f *flow) installedCallback(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()
 	if query.Get("setup_action") == "request" {
 		slog.Info("GitHub App install was requested from an organization owner", "app", saved.App.Slug)
-		f.renderMessage(w, http.StatusOK, 3, "Waiting for an organization owner",
+		f.renderMessage(w, http.StatusOK, 2, "Waiting for an organization owner",
 			"GitHub asked the organization's owners to approve the install. SchemaBot can see its repositories once one of them does.")
 		f.endInstall(Installation{Requested: true})
 		return

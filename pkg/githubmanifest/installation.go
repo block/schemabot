@@ -40,6 +40,20 @@ func (i Installation) RepoTotal() int {
 	return max(i.RepoCount, len(i.Repos))
 }
 
+// maxShownRepos bounds how many repositories the terminal and the final page
+// name, so the two say the same thing.
+const maxShownRepos = 5
+
+// ShownRepos returns the repositories to name and how many more the App can
+// see beyond them.
+func (i Installation) ShownRepos() (names []string, more int) {
+	names = i.Repos
+	if len(names) > maxShownRepos {
+		names = names[:maxShownRepos]
+	}
+	return names, i.RepoTotal() - len(names)
+}
+
 // errInstallationSuspended is returned for an installation its account has
 // suspended: it cannot mint tokens, so SchemaBot cannot use it.
 var errInstallationSuspended = errors.New("the installation is suspended")

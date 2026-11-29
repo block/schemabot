@@ -214,6 +214,7 @@ func TestRunNotesAnInstallRequest(t *testing.T) {
 				defer close(requestDone)
 				body, _ := getAsync(t, m.SetupURL+"?setup_action=request", http.StatusOK)
 				assert.Contains(t, body, "Waiting for an organization owner")
+				assert.NotContains(t, body, `<main class="done">`, "nothing is installed yet")
 			}()
 			return nil
 		},
@@ -406,10 +407,15 @@ func TestRunFinishesCallbackThatBeganBeforeInterrupt(t *testing.T) {
 	})
 
 	var callbackDone chan struct{}
+	installing := 0
 	saved, err := Run(ctx, Config{
 		Options:        Options{Name: "schemabot-acme"},
 		Client:         client,
 		CredentialsDir: filepath.Join(t.TempDir(), "credentials"),
+		Installing: func() error {
+			installing++
+			return nil
+		},
 		Open: func(local string) error {
 			action, m := loadStartPage(t, local)
 			callback := m.RedirectURL + "?code=one-time-code&state=" + action.Query().Get("state")
@@ -437,5 +443,96 @@ func TestRunFinishesCallbackThatBeganBeforeInterrupt(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, int64(123456), saved.App.ID)
+	assert.Nil(t, saved.Installation)
+	assert.Zero(t, installing, "an interrupted run does not ask the user to wait for the install")
 	<-callbackDone
+}
+
+// GitHub can redirect back for an installation that is suspended, or without
+// saying which installation it made. Each page says what to do, and the
+// suspended one keeps its promise: once the install is unsuspended, reloading
+// the page finishes the run.
+func TestRunAsksToReloadASuspendedInstall(t *testing.T) {
+	client, _ := fakeGitHub(t, "one-time-code")
+	ctx, cancel := context.WithTimeout(t.Context(), flowDeadline)
+	defer cancel()
+
+	var verified atomic.Int32
+	installDone := make(chan struct{})
+	saved, err := Run(ctx, Config{
+		Options:        Options{Name: "schemabot-acme"},
+		Client:         client,
+		CredentialsDir: filepath.Join(t.TempDir(), "credentials"),
+		VerifyInstallation: func(_ context.Context, _ Saved, id int64) (Installation, error) {
+			if verified.Add(1) == 1 {
+				return Installation{}, fmt.Errorf("installation %d: %w", id, errInstallationSuspended)
+			}
+			return Installation{ID: id, Account: "acme-corp", AccountIsOrg: true, AllRepos: true}, nil
+		},
+		Open: func(local string) error {
+			action, m := loadStartPage(t, local)
+			get(t, m.RedirectURL+"?code=one-time-code&state="+action.Query().Get("state"), http.StatusSeeOther)
+			go func() {
+				defer close(installDone)
+				body, _ := getAsync(t, m.SetupURL+"?setup_action=install", http.StatusBadRequest)
+				assert.Contains(t, body, "GitHub did not say where SchemaBot was installed")
+				body, _ = getAsync(t, m.SetupURL+"?installation_id=42&setup_action=install", http.StatusConflict)
+				assert.Contains(t, body, "SchemaBot is installed but suspended")
+				assert.Contains(t, body, "reload this page")
+				body, _ = getAsync(t, m.SetupURL+"?installation_id=42&setup_action=install", http.StatusOK)
+				assert.Contains(t, body, "SchemaBot is connected")
+			}()
+			return nil
+		},
+	})
+	require.NoError(t, err)
+	<-installDone
+	assert.Equal(t, int32(2), verified.Load())
+	require.NotNil(t, saved.Installation)
+	assert.Equal(t, int64(42), saved.Installation.ID)
+}
+
+// Without an injected verifier, the run confirms the install with the GitHub
+// API the client points at, signing as the App it just created.
+func TestRunConfirmsTheInstallWithGitHub(t *testing.T) {
+	cfg := testAppConfig()
+	cfg.PEM = new(string(realKeyPEM(t)))
+	api := installationAPI(t, fakeInstall{selection: "selected", total: 2})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if m := conversionURL.FindStringSubmatch(r.URL.Path); m != nil && r.Method == http.MethodPost && m[1] == "one-time-code" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			assert.NoError(t, json.NewEncoder(w).Encode(cfg))
+			return
+		}
+		api(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	client := github.NewClient(srv.Client())
+	base, err := url.Parse(srv.URL + "/")
+	require.NoError(t, err)
+	client.BaseURL = base
+
+	ctx, cancel := context.WithTimeout(t.Context(), flowDeadline)
+	defer cancel()
+	installDone := make(chan struct{})
+	saved, err := Run(ctx, Config{
+		Options:        Options{Name: "schemabot-acme"},
+		Client:         client,
+		CredentialsDir: filepath.Join(t.TempDir(), "credentials"),
+		Open: func(local string) error {
+			action, m := loadStartPage(t, local)
+			get(t, m.RedirectURL+"?code=one-time-code&state="+action.Query().Get("state"), http.StatusSeeOther)
+			go func() {
+				defer close(installDone)
+				body, _ := getAsync(t, m.SetupURL+"?installation_id=42&setup_action=install", http.StatusOK)
+				assert.Contains(t, body, "acme-corp/api, acme-corp/web")
+			}()
+			return nil
+		},
+	})
+	require.NoError(t, err)
+	<-installDone
+	require.NotNil(t, saved.Installation)
+	assert.Equal(t, Installation{ID: 42, Account: "acme-corp", AccountIsOrg: true, Repos: []string{"acme-corp/api", "acme-corp/web"}, RepoCount: 2}, *saved.Installation)
 }

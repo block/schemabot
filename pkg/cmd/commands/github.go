@@ -17,8 +17,9 @@ import (
 	"github.com/block/schemabot/pkg/githubmanifest"
 )
 
-// createAppTimeout bounds how long create-app waits for the user to click
-// Create on GitHub.
+// createAppTimeout bounds how long create-app waits in the browser. Creating
+// the App on GitHub and then installing it share this one budget, so a user
+// who takes most of it to create the App has the rest to install it.
 const createAppTimeout = 15 * time.Minute
 
 // GitHubCmd groups the commands that manage the GitHub App SchemaBot runs as.
@@ -168,9 +169,6 @@ Lost a credential? Generate a new private key or webhook secret in the App's set
 	return nil
 }
 
-// maxPrintedRepos bounds how many repositories the install summary names.
-const maxPrintedRepos = 5
-
 // installSummary says where the App was installed, or how to install it when
 // the run ended before the user did.
 func installSummary(saved githubmanifest.Saved) string {
@@ -184,12 +182,9 @@ func installSummary(saved githubmanifest.Saved) string {
 	if inst.AllRepos {
 		return "Installed on " + installedOn(*inst) + ", on every repository.\n"
 	}
-	repos := inst.Repos
-	if len(repos) > maxPrintedRepos {
-		repos = repos[:maxPrintedRepos]
-	}
+	repos, rest := inst.ShownRepos()
 	more := ""
-	if rest := inst.RepoTotal() - len(repos); rest > 0 {
+	if rest > 0 {
 		more = fmt.Sprintf(" and %d more", rest)
 	}
 	return "Installed on " + installedOn(*inst) + ": " + strings.Join(repos, ", ") + more + ".\n"
