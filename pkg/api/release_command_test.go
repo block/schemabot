@@ -1,0 +1,173 @@
+package api
+
+import (
+	"net/http"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/state"
+	"github.com/block/schemabot/pkg/storage"
+)
+
+// pausedReleaseCommandApply is a rollout paused after an on_failure=pause
+// failure, the one state a release command acts on.
+func pausedReleaseCommandApply() *storage.Apply {
+	return &storage.Apply{ID: 3, ApplyIdentifier: "apply-pause", State: state.Apply.Paused, Environment: "staging"}
+}
+
+// storedReleaseCommand returns the apply's stored release request.
+func storedReleaseCommand(t *testing.T, control *memoryControlRequestStore, applyID int64) *storage.ApplyControlRequest {
+	t.Helper()
+	stored, err := control.GetByOperation(t.Context(), applyID, storage.ControlOperationRelease)
+	require.NoError(t, err)
+	require.NotNil(t, stored)
+	return stored
+}
+
+// A release command that names its operator command, as a redelivered PR
+// comment does, runs once per command. A re-send of a command that already
+// settled the release answers with that outcome, even after the rollout moved
+// on from the pause, and never re-arms a failed release the operator did not
+// ask to retry.
+func TestExecuteReleaseForApply_RecordsEachCommandOnce(t *testing.T) {
+	command := storage.NewControlCommandID(3, 1001)
+
+	t.Run("records the release with the command it carries", func(t *testing.T) {
+		control := &memoryControlRequestStore{}
+		svc := newReleaseTestService(pauseRolloutOps(), control)
+
+		resp, httpStatus, err := svc.executeReleaseForApply(t.Context(), pausedReleaseCommandApply(), "alice", command)
+		require.NoError(t, err)
+		assert.True(t, resp.Accepted)
+		assert.Empty(t, resp.Status)
+		assert.Equal(t, http.StatusOK, httpStatus)
+		stored := storedReleaseCommand(t, control, 3)
+		assert.Equal(t, storage.ControlRequestPending, stored.Status)
+		commandID, err := stored.ControlCommandID()
+		require.NoError(t, err)
+		assert.Equal(t, command, commandID)
+	})
+
+	t.Run("a re-send while the release is pending joins it", func(t *testing.T) {
+		control := &memoryControlRequestStore{}
+		svc := newReleaseTestService(pauseRolloutOps(), control)
+		_, _, err := svc.executeReleaseForApply(t.Context(), pausedReleaseCommandApply(), "alice", command)
+		require.NoError(t, err)
+		first := storedReleaseCommand(t, control, 3)
+
+		resp, httpStatus, err := svc.executeReleaseForApply(t.Context(), pausedReleaseCommandApply(), "alice", command)
+		require.NoError(t, err)
+		assert.True(t, resp.Accepted)
+		assert.Equal(t, apitypes.ControlStatusAlreadyRequested, resp.Status)
+		assert.Equal(t, http.StatusAccepted, httpStatus)
+		assert.Equal(t, first.Revision, storedReleaseCommand(t, control, 3).Revision)
+	})
+
+	t.Run("a re-send after the release completed answers already handled once the rollout moved on", func(t *testing.T) {
+		control := &memoryControlRequestStore{}
+		svc := newReleaseTestService(pauseRolloutOps(), control)
+		_, _, err := svc.executeReleaseForApply(t.Context(), pausedReleaseCommandApply(), "alice", command)
+		require.NoError(t, err)
+		require.NoError(t, control.CompletePending(t.Context(), 3, storage.ControlOperationRelease))
+		completed := storedReleaseCommand(t, control, 3)
+		resumed := pausedReleaseCommandApply()
+		resumed.State = state.Apply.Running
+
+		resp, httpStatus, err := svc.executeReleaseForApply(t.Context(), resumed, "alice", command)
+		require.NoError(t, err, "a re-send of a settled command is answered, not rejected for the rollout's current state")
+		assert.True(t, resp.Accepted)
+		assert.Equal(t, apitypes.ControlStatusAlreadyHandled, resp.Status)
+		assert.Empty(t, resp.ErrorMessage)
+		assert.Equal(t, http.StatusAccepted, httpStatus)
+		stored := storedReleaseCommand(t, control, 3)
+		assert.Equal(t, storage.ControlRequestCompleted, stored.Status)
+		assert.Equal(t, completed.Revision, stored.Revision)
+	})
+
+	t.Run("a re-send after the release failed names the failure and does not retry it", func(t *testing.T) {
+		control := &memoryControlRequestStore{}
+		svc := newReleaseTestService(pauseRolloutOps(), control)
+		_, _, err := svc.executeReleaseForApply(t.Context(), pausedReleaseCommandApply(), "alice", command)
+		require.NoError(t, err)
+		require.NoError(t, control.FailPending(t.Context(), 3, storage.ControlOperationRelease, "deployment eu-west is still failing"))
+		failed := storedReleaseCommand(t, control, 3)
+
+		resp, _, err := svc.executeReleaseForApply(t.Context(), pausedReleaseCommandApply(), "alice", command)
+		require.NoError(t, err)
+		assert.Equal(t, apitypes.ControlStatusAlreadyHandled, resp.Status)
+		assert.Equal(t, "deployment eu-west is still failing", resp.ErrorMessage)
+		stored := storedReleaseCommand(t, control, 3)
+		assert.Equal(t, storage.ControlRequestFailed, stored.Status, "the failed release stays failed")
+		assert.Equal(t, failed.Revision, stored.Revision)
+
+		retried, _, err := svc.executeReleaseForApply(t.Context(), pausedReleaseCommandApply(), "alice", storage.NewControlCommandID(3, 1002))
+		require.NoError(t, err)
+		assert.Empty(t, retried.Status, "a new command retries the failed release")
+		stored = storedReleaseCommand(t, control, 3)
+		assert.Equal(t, storage.ControlRequestPending, stored.Status)
+		assert.Equal(t, failed.Revision+1, stored.Revision)
+	})
+
+	t.Run("a delayed re-send of an earlier command answers with the newer command's outcome", func(t *testing.T) {
+		control := &memoryControlRequestStore{}
+		svc := newReleaseTestService(pauseRolloutOps(), control)
+		_, _, err := svc.executeReleaseForApply(t.Context(), pausedReleaseCommandApply(), "alice", command)
+		require.NoError(t, err)
+		require.NoError(t, control.FailPending(t.Context(), 3, storage.ControlOperationRelease, "deployment eu-west is still failing"))
+
+		resp, _, err := svc.executeReleaseForApply(t.Context(), pausedReleaseCommandApply(), "alice", storage.NewControlCommandID(3, 1000))
+		require.NoError(t, err)
+		assert.Equal(t, apitypes.ControlStatusAlreadyHandled, resp.Status)
+		assert.Equal(t, storage.ControlRequestFailed, storedReleaseCommand(t, control, 3).Status)
+	})
+}
+
+// createControlRequest tells a request it recorded, one already pending, and
+// one its command already settled apart, so a caller never reads a settled
+// row as freshly recorded.
+func TestCreateControlRequest_Outcome(t *testing.T) {
+	command := storage.NewControlCommandID(3, 1001)
+
+	t.Run("records, then joins the pending request", func(t *testing.T) {
+		control := &memoryControlRequestStore{}
+		svc := newReleaseTestService(pauseRolloutOps(), control)
+
+		_, outcome, err := svc.createControlRequest(t.Context(), pausedReleaseCommandApply(), storage.ControlOperationRelease, "alice", command, releaseControlRequestMetadata{})
+		require.NoError(t, err)
+		assert.Equal(t, controlRequestRecorded, outcome)
+
+		_, outcome, err = svc.createControlRequest(t.Context(), pausedReleaseCommandApply(), storage.ControlOperationRelease, "alice", command, releaseControlRequestMetadata{})
+		require.NoError(t, err)
+		assert.Equal(t, controlRequestAlreadyPending, outcome)
+	})
+
+	t.Run("returns the row its command settled without re-arming it", func(t *testing.T) {
+		control := &memoryControlRequestStore{}
+		svc := newReleaseTestService(pauseRolloutOps(), control)
+		_, _, err := svc.createControlRequest(t.Context(), pausedReleaseCommandApply(), storage.ControlOperationRelease, "alice", command, releaseControlRequestMetadata{})
+		require.NoError(t, err)
+		require.NoError(t, control.FailPending(t.Context(), 3, storage.ControlOperationRelease, "deployment eu-west is still failing"))
+
+		settled, outcome, err := svc.createControlRequest(t.Context(), pausedReleaseCommandApply(), storage.ControlOperationRelease, "alice", command, releaseControlRequestMetadata{})
+		require.NoError(t, err)
+		assert.Equal(t, controlRequestSettledByCommand, outcome)
+		assert.Equal(t, storage.ControlRequestFailed, settled.Status)
+		assert.Equal(t, "deployment eu-west is still failing", settled.ErrorMessage)
+	})
+
+	t.Run("a request that names no command re-arms a settled row", func(t *testing.T) {
+		control := &memoryControlRequestStore{}
+		svc := newReleaseTestService(pauseRolloutOps(), control)
+		_, _, err := svc.createControlRequest(t.Context(), pausedReleaseCommandApply(), storage.ControlOperationRelease, "alice", command, releaseControlRequestMetadata{})
+		require.NoError(t, err)
+		require.NoError(t, control.FailPending(t.Context(), 3, storage.ControlOperationRelease, "deployment eu-west is still failing"))
+
+		rearmed, outcome, err := svc.createControlRequest(t.Context(), pausedReleaseCommandApply(), storage.ControlOperationRelease, "alice", "", releaseControlRequestMetadata{})
+		require.NoError(t, err)
+		assert.Equal(t, controlRequestRecorded, outcome)
+		assert.Equal(t, storage.ControlRequestPending, rearmed.Status)
+	})
+}
