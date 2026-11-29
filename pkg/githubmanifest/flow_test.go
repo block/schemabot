@@ -34,9 +34,16 @@ var (
 // has clicked Create: 201 with the App's credentials for the expected code.
 func fakeGitHub(t *testing.T, code string) (*github.Client, *atomic.Int32) {
 	t.Helper()
+	return fakeGitHubWithHook(t, code, func() {})
+}
+
+// fakeGitHubWithHook is fakeGitHub that calls hook before it answers.
+func fakeGitHubWithHook(t *testing.T, code string, hook func()) (*github.Client, *atomic.Int32) {
+	t.Helper()
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
+		hook()
 		m := conversionURL.FindStringSubmatch(r.URL.Path)
 		if r.Method != http.MethodPost || m == nil || m[1] != code {
 			http.NotFound(w, r)
@@ -73,8 +80,17 @@ func loadStartPage(t *testing.T, local string) (action *url.URL, m manifest) {
 // returns the body and the Location header.
 func get(t *testing.T, target string, wantStatus int) (body, location string) {
 	t.Helper()
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, target, nil)
+	return getWithHost(t, target, "", wantStatus)
+}
+
+// getWithHost is get with the Host header set to host, when it is not empty.
+func getWithHost(t *testing.T, target, host string, wantStatus int) (body, location string) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(context.WithoutCancel(t.Context()), http.MethodGet, target, nil)
 	require.NoError(t, err)
+	if host != "" {
+		req.Host = host
+	}
 	resp, err := (&http.Client{CheckRedirect: noRedirects, Timeout: flowDeadline}).Do(req)
 	require.NoError(t, err)
 	defer resp.Body.Close()
@@ -102,7 +118,7 @@ func TestRunCreatesAppAndSavesCredentials(t *testing.T) {
 			action, m := loadStartPage(t, local)
 			assert.Equal(t, "/organizations/acme-corp/settings/apps/new", action.Path)
 			assert.Equal(t, "schemabot-acme", m.Name)
-			assert.Equal(t, local+"callback", m.RedirectURL)
+			assert.Equal(t, origin(t, local)+"/callback", m.RedirectURL)
 
 			// GitHub redirects back to the manifest's redirect URL with the
 			// state it was given.
@@ -185,4 +201,90 @@ func TestRunStopsWhenContextEnds(t *testing.T) {
 		},
 	})
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+func origin(t *testing.T, local string) string {
+	t.Helper()
+	u, err := url.Parse(local)
+	require.NoError(t, err)
+	return u.Scheme + "://" + u.Host
+}
+
+// The start page carries the run's state, so only the URL the terminal
+// printed serves it, and neither page answers a request addressed to another
+// host, as a page rebinding its hostname to the loopback address would send.
+func TestRunServesOnlyThePrintedURLOnTheLoopbackHost(t *testing.T) {
+	client, calls := fakeGitHub(t, "one-time-code")
+	ctx, cancel := context.WithTimeout(t.Context(), flowDeadline)
+	defer cancel()
+
+	saved, err := Run(ctx, Config{
+		Options:        Options{Name: "schemabot-acme"},
+		Client:         client,
+		CredentialsDir: filepath.Join(t.TempDir(), "credentials"),
+		Open: func(local string) error {
+			base := origin(t, local)
+			get(t, base+"/", http.StatusNotFound)
+			get(t, base+"/start/guess", http.StatusNotFound)
+			getWithHost(t, local, "attacker.example:80", http.StatusMisdirectedRequest)
+
+			action, m := loadStartPage(t, local)
+			callback := m.RedirectURL + "?code=one-time-code&state=" + action.Query().Get("state")
+			getWithHost(t, callback, "attacker.example:80", http.StatusMisdirectedRequest)
+			assert.Equal(t, int32(0), calls.Load(), "a refused request never reaches GitHub")
+
+			get(t, callback, http.StatusSeeOther)
+			return nil
+		},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "schemabot-acme", saved.App.Slug)
+}
+
+// When the run is interrupted after GitHub has redirected back, the exchange
+// still finishes and the run reports the saved credentials: the code is
+// single use, so abandoning it would strand the App's keys.
+func TestRunFinishesCallbackThatBeganBeforeInterrupt(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), flowDeadline)
+	defer cancel()
+	exchanging := make(chan struct{})
+	release := make(chan struct{})
+	client, _ := fakeGitHubWithHook(t, "one-time-code", func() {
+		close(exchanging)
+		<-release
+	})
+
+	var callbackDone chan struct{}
+	saved, err := Run(ctx, Config{
+		Options:        Options{Name: "schemabot-acme"},
+		Client:         client,
+		CredentialsDir: filepath.Join(t.TempDir(), "credentials"),
+		Open: func(local string) error {
+			action, m := loadStartPage(t, local)
+			callback := m.RedirectURL + "?code=one-time-code&state=" + action.Query().Get("state")
+			callbackDone = make(chan struct{})
+			// require must not fail the test from this goroutine, so the
+			// callback is checked with assert.
+			go func() {
+				defer close(callbackDone)
+				req, err := http.NewRequestWithContext(context.WithoutCancel(t.Context()), http.MethodGet, callback, nil)
+				if !assert.NoError(t, err) {
+					return
+				}
+				resp, err := (&http.Client{CheckRedirect: noRedirects, Timeout: flowDeadline}).Do(req)
+				if !assert.NoError(t, err) {
+					return
+				}
+				defer resp.Body.Close()
+				assert.Equal(t, http.StatusSeeOther, resp.StatusCode)
+			}()
+			<-exchanging
+			cancel()
+			close(release)
+			return nil
+		},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int64(123456), saved.App.ID)
+	<-callbackDone
 }

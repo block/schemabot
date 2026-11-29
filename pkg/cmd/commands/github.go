@@ -1,13 +1,18 @@
 package commands
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
 	"os"
 	"os/user"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
+
+	"gopkg.in/yaml.v3"
 
 	"github.com/block/schemabot/pkg/githubmanifest"
 )
@@ -135,7 +140,11 @@ func writeCreatedApp(w io.Writer, saved githubmanifest.Saved, webhookURL string)
 	if webhookURL == "" {
 		webhook = "Webhook URL: not set. GitHub can't send SchemaBot events until you set one in the App's settings:\n  " + settings + "\n"
 	}
-	_, err := fmt.Fprintf(w, `Created GitHub App %s (ID %d).
+	config, err := githubConfigBlock(saved)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(w, `Created GitHub App %s (ID %d).
 Saved its credentials to %s
 
 Install it on the repositories SchemaBot should watch, if the browser didn't take you there:
@@ -144,15 +153,44 @@ Install it on the repositories SchemaBot should watch, if the browser didn't tak
 %s
 Add this to your SchemaBot server config:
 
-  github:
-    app-id: "%d"
-    private-key: "file:%s"
-    webhook-secret: "file:%s"
-
+%s
 Lost a credential? Generate a new private key or webhook secret in the App's settings; the App itself stays.
-`, app.Slug, app.ID, saved.Dir, app.InstallURL(), webhook, app.ID, saved.PrivateKey, saved.WebhookSecret)
+`, app.Slug, app.ID, saved.Dir, app.InstallURL(), webhook, config)
 	if err != nil {
 		return fmt.Errorf("print the created App: %w", err)
 	}
 	return nil
+}
+
+// githubConfigBlock renders the server config's github: block for the saved
+// App, indented for the terminal. The YAML encoder double-quotes and escapes
+// each value, so any path the home directory produces reads back unchanged.
+func githubConfigBlock(saved githubmanifest.Saved) (string, error) {
+	quoted := func(value string) *yaml.Node {
+		return &yaml.Node{Kind: yaml.ScalarNode, Style: yaml.DoubleQuotedStyle, Value: value}
+	}
+	key := func(name string) *yaml.Node {
+		return &yaml.Node{Kind: yaml.ScalarNode, Value: name}
+	}
+	block := &yaml.Node{Kind: yaml.MappingNode, Content: []*yaml.Node{
+		key("app-id"), quoted(strconv.FormatInt(saved.App.ID, 10)),
+		key("private-key"), quoted("file:" + saved.PrivateKey),
+		key("webhook-secret"), quoted("file:" + saved.WebhookSecret),
+	}}
+	doc := &yaml.Node{Kind: yaml.MappingNode, Content: []*yaml.Node{key("github"), block}}
+
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(doc); err != nil {
+		return "", fmt.Errorf("encode the github config block: %w", err)
+	}
+	if err := enc.Close(); err != nil {
+		return "", fmt.Errorf("encode the github config block: %w", err)
+	}
+	var b strings.Builder
+	for line := range strings.Lines(buf.String()) {
+		b.WriteString("  " + line)
+	}
+	return b.String(), nil
 }

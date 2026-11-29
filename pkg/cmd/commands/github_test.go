@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 
 	"github.com/block/schemabot/pkg/githubmanifest"
 )
@@ -119,4 +120,26 @@ func TestGitHubCreateAppReportsFlowFailure(t *testing.T) {
 		},
 	}
 	require.EqualError(t, cmd.Run(t.Context()), "create GitHub App schemabot-acme: GitHub refused the code")
+}
+
+// Paths that YAML would read differently, such as a Windows home directory
+// with backslashes, come back unchanged from the printed block.
+func TestGitHubConfigBlockEscapesPaths(t *testing.T) {
+	saved := githubmanifest.Saved{
+		App:           githubmanifest.App{ID: 7},
+		PrivateKey:    `C:\Users\ada "x"\private-key.pem`,
+		WebhookSecret: `C:\Users\ada "x"\webhook-secret`,
+	}
+	block, err := githubConfigBlock(saved)
+	require.NoError(t, err)
+
+	var got struct {
+		GitHub map[string]string `yaml:"github"`
+	}
+	require.NoError(t, yaml.Unmarshal([]byte(block), &got))
+	assert.Equal(t, map[string]string{
+		"app-id":         "7",
+		"private-key":    "file:" + saved.PrivateKey,
+		"webhook-secret": "file:" + saved.WebhookSecret,
+	}, got.GitHub)
 }

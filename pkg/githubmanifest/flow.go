@@ -72,7 +72,14 @@ func Run(ctx context.Context, cfg Config) (Saved, error) {
 		return Saved{}, err
 	}
 
-	state, err := randomState()
+	state, err := randomToken()
+	if err != nil {
+		return Saved{}, err
+	}
+	// The start page carries the state, so it is served only under a second
+	// secret path: another local user, or a web page that rebinds a hostname
+	// to the loopback address, cannot read the state without it.
+	startToken, err := randomToken()
 	if err != nil {
 		return Saved{}, err
 	}
@@ -91,17 +98,19 @@ func Run(ctx context.Context, cfg Config) (Saved, error) {
 	}
 
 	f := &flow{
-		cfg:      cfg,
-		ctx:      ctx,
-		state:    state,
-		action:   action,
-		manifest: string(manifestJSON),
-		done:     make(chan outcome, 1),
+		cfg:        cfg,
+		ctx:        ctx,
+		host:       listener.Addr().String(),
+		state:      state,
+		startToken: startToken,
+		action:     action,
+		manifest:   string(manifestJSON),
+		done:       make(chan outcome, 1),
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /{$}", f.start)
+	mux.HandleFunc("GET /start/{token}", f.start)
 	mux.HandleFunc("GET /callback", f.callback)
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{Handler: f.requireLoopbackHost(mux), ReadHeaderTimeout: 10 * time.Second}
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve(listener) }()
 	defer func() {
@@ -114,8 +123,9 @@ func Run(ctx context.Context, cfg Config) (Saved, error) {
 
 	// The opener prints the URL before it tries the browser, so a failed
 	// launch leaves the user a link to open by hand; keep waiting for it.
-	if err := cfg.Open(local + "/"); err != nil {
-		slog.Warn("could not open the browser; open the printed URL by hand", "url", local+"/", "error", err)
+	startURL := local + "/start/" + startToken
+	if err := cfg.Open(startURL); err != nil {
+		slog.Warn("could not open the browser; open the printed URL by hand", "address", local, "error", err)
 	}
 
 	select {
@@ -124,33 +134,74 @@ func Run(ctx context.Context, cfg Config) (Saved, error) {
 	case err := <-serveErr:
 		return Saved{}, fmt.Errorf("serve the GitHub App setup page at %s: %w", local, err)
 	case <-ctx.Done():
+		if !f.claim() {
+			// A callback got there first and is finishing: by now GitHub has
+			// created the App, so report what happened to its credentials
+			// rather than an interruption that hides them.
+			o := <-f.done
+			return o.saved, o.err
+		}
 		return Saved{}, fmt.Errorf("waiting for GitHub to create the App: %w", ctx.Err())
 	}
 }
 
-func randomState() (string, error) {
+func randomToken() (string, error) {
 	b := make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {
-		return "", fmt.Errorf("generate state: %w", err)
+		return "", fmt.Errorf("generate a random token: %w", err)
 	}
 	return hex.EncodeToString(b), nil
 }
 
 // flow serves one run's two pages.
 type flow struct {
-	cfg      Config
-	ctx      context.Context
-	state    string
-	action   string
-	manifest string
-	done     chan outcome
+	cfg        Config
+	ctx        context.Context
+	host       string
+	state      string
+	startToken string
+	action     string
+	manifest   string
+	done       chan outcome
 
-	mu       sync.Mutex
-	finished bool
+	mu      sync.Mutex
+	claimed bool
+}
+
+// claim ends the run for whichever comes first: a callback that will finish
+// it, or the run giving up. It reports whether the caller won.
+func (f *flow) claim() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.claimed {
+		return false
+	}
+	f.claimed = true
+	return true
+}
+
+// requireLoopbackHost refuses a request addressed to any host but the
+// loopback address the server listens on, which is what a page rebinding its
+// own hostname to 127.0.0.1 would send.
+func (f *flow) requireLoopbackHost(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != f.host {
+			slog.Warn("refused a GitHub App setup request for another host", "host", r.Host, "address", f.host)
+			renderMessage(w, http.StatusMisdirectedRequest, "This address is not the setup running in your terminal",
+				"Open the URL the terminal printed.")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // start posts the manifest to GitHub from the user's browser.
-func (f *flow) start(w http.ResponseWriter, _ *http.Request) {
+func (f *flow) start(w http.ResponseWriter, r *http.Request) {
+	if subtle.ConstantTimeCompare([]byte(r.PathValue("token")), []byte(f.startToken)) != 1 {
+		slog.Warn("refused a GitHub App setup page request without this run's token", "address", f.host)
+		http.NotFound(w, r)
+		return
+	}
 	render(w, http.StatusOK, startPage, struct {
 		Action, Manifest, Name string
 	}{f.action, f.manifest, f.cfg.Options.Name})
@@ -173,14 +224,11 @@ func (f *flow) callback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.finished {
-		slog.Info("GitHub App setup callback arrived after the setup finished", "address", r.Host)
-		renderMessage(w, http.StatusConflict, "This setup has already finished", "See the terminal for the result.")
+	if !f.claim() {
+		slog.Info("GitHub App setup callback arrived after the setup finished or stopped", "address", r.Host)
+		renderMessage(w, http.StatusConflict, "This setup has already finished or stopped", "See the terminal for the result.")
 		return
 	}
-	f.finished = true
 
 	saved, err := f.complete(code)
 	if err != nil {
@@ -196,9 +244,10 @@ func (f *flow) callback(w http.ResponseWriter, r *http.Request) {
 // complete trades the one-time code for the App's credentials and saves them.
 // Once GitHub has created the App, a failure here leaves an App on GitHub
 // whose credentials SchemaBot does not have, so each error says how to
-// recover.
+// recover. It finishes even if the run is interrupted meanwhile: the code
+// is single use, so abandoning the exchange would strand the App's keys.
 func (f *flow) complete(code string) (Saved, error) {
-	ctx, cancel := context.WithTimeout(f.ctx, exchangeTimeout)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(f.ctx), exchangeTimeout)
 	defer cancel()
 	appConfig, _, err := f.cfg.Client.Apps.CompleteAppManifest(ctx, code)
 	if err != nil {

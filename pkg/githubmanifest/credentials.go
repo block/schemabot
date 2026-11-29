@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 
 	"github.com/google/go-github/v86/github"
 )
@@ -166,8 +167,13 @@ func ensurePrivateDir(dir string) error {
 	if err != nil {
 		return fmt.Errorf("check %s: %w", dir, err)
 	}
-	if !info.IsDir() || info.Mode().Perm()&0o077 != 0 {
-		return fmt.Errorf("credential directory %s must be private (0700) and not a symlink", dir)
+	if !info.IsDir() {
+		return fmt.Errorf("credential directory %s must be a directory, not a symlink", dir)
+	}
+	// Windows reports synthetic permission bits, so there the directory's
+	// ACLs protect it and the mode is not checked.
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
+		return fmt.Errorf("credential directory %s must be private (0700)", dir)
 	}
 	return nil
 }
