@@ -3562,7 +3562,7 @@ func writeDirectChanges(sb *strings.Builder, changes []DirectChangeData, databas
 func writeEngineReasonItem(sb *strings.Builder, table, reason string) {
 	causes := make([]string, 0)
 	for _, cause := range engine.BlockedCauses(reason) {
-		if cause = presentation.InlineError(cause); cause != "" {
+		if cause = presentation.InlineBlockedCause(cause); cause != "" {
 			causes = append(causes, cause)
 		}
 	}

@@ -33,16 +33,11 @@ import (
 func dependentObjectCauses(decisions []planner.Decision) ([]string, *unrecognizedPlannerVocabulary) {
 	var causes []string
 	for _, d := range decisions {
-		if len(d.DependentViews) > 0 {
-			causes = append(causes, viewsCause(d))
-		}
-		cause, unknown := recreatableAndGeneratedCause(d)
+		blockers, unknown := blockingObjectCauses(d)
 		if unknown != nil {
 			return nil, unknown
 		}
-		if cause != "" {
-			causes = append(causes, cause)
-		}
+		causes = append(causes, blockers...)
 		if len(d.DependentPublications) > 0 {
 			causes = append(causes, publicationsCause(d.Kind, d.DependentPublications))
 		}
@@ -68,7 +63,7 @@ func dependentObjectCauses(decisions []planner.Decision) ([]string, *unrecognize
 // Every surface clamps a cause, so the steps come before the list of what
 // to restore, and the sentence carries no explanation a reader can do
 // without.
-func viewsCause(d planner.Decision) string {
+func viewsCause(d planner.Decision) (string, *unrecognizedPlannerVocabulary) {
 	readers := viewReaders(d)
 	var recipe string
 	switch d.Kind {
@@ -79,19 +74,132 @@ func viewsCause(d planner.Decision) string {
 		recipe = fmt.Sprintf("it drops a column that %s; outside SchemaBot, in one transaction, drop %s, drop the column, and recreate %s without it",
 			readers, viewsToDrop(d), viewsToRecreate(d))
 	default:
-		return fmt.Sprintf("it changes or drops a column that %s; drop or redefine %s outside SchemaBot", readers, viewsNoun(d))
+		return fmt.Sprintf("it changes or drops a column that %s; drop or redefine %s outside SchemaBot", readers, viewsNoun(d)), nil
 	}
 	recipe += ", restoring " + viewsRestore(d)
-	if k := len(d.DependentMaterializedViews); k > 0 {
-		recipe += fmt.Sprintf("; readers of %s wait while %s query runs again before commit",
-			plural(k, "the materialized view", "the materialized views"), plural(k, "its", "their"))
+	if d.Kind == pgstatement.OpAlterColumnType {
+		lock, unknown := retypeLock(d)
+		if unknown != nil {
+			return "", unknown
+		}
+		recipe += lock
 	}
-	return recipe
+	return recipe + materializedViewsWait(d), nil
 }
 
-// viewReaders names the views and materialized views that read the column,
-// each under its own kind, with the verb that agrees with them.
+// blockingObjectCauses gives the causes for the views, policies, triggers,
+// and generated columns that read the column. A type change that views and
+// any of the others block gets one recipe that moves them all out of the
+// way at once, since PostgreSQL refuses the change while any of them
+// stands and a recipe per kind would each fail while the others stand.
+func blockingObjectCauses(d planner.Decision) ([]string, *unrecognizedPlannerVocabulary) {
+	if retypeBlockedByViewsAndOthers(d) {
+		cause, unknown := retypeBlockedByViewsAndOthersCause(d)
+		if unknown != nil {
+			return nil, unknown
+		}
+		return []string{cause}, nil
+	}
+	var causes []string
+	if len(d.DependentViews) > 0 {
+		cause, unknown := viewsCause(d)
+		if unknown != nil {
+			return nil, unknown
+		}
+		causes = append(causes, cause)
+	}
+	cause, unknown := recreatableAndGeneratedCause(d)
+	if unknown != nil {
+		return nil, unknown
+	}
+	if cause != "" {
+		causes = append(causes, cause)
+	}
+	return causes, nil
+}
+
+// retypeBlockedByViewsAndOthers reports a type change that views and also
+// policies, triggers, or generated columns block.
+func retypeBlockedByViewsAndOthers(d planner.Decision) bool {
+	others := len(d.DependentPolicies)+len(d.DependentTriggers)+len(d.DependentGeneratedColumns) > 0
+	return d.Kind == pgstatement.OpAlterColumnType && len(d.DependentViews) > 0 && others
+}
+
+// retypeBlockedByViewsAndOthersCause gives the one path past a type change
+// that views and policies, triggers, or generated columns all block: drop
+// every one of them, change the column, and recreate them in one
+// transaction, which never leaves the table without a policy or a reader
+// without a view.
+func retypeBlockedByViewsAndOthersCause(d planner.Decision) (string, *unrecognizedPlannerVocabulary) {
+	lock, unknown := retypeLock(d)
+	if unknown != nil {
+		return "", unknown
+	}
+	readers := []string{viewNames(d)}
+	drop := []string{viewsToDrop(d)}
+	if named, n := recreatableDependents(d); n > 0 {
+		readers = append(readers, named)
+		drop = append(drop, recreatableDependentsNoun(d))
+	}
+	if g := len(d.DependentGeneratedColumns); g > 0 {
+		readers = append(readers, plural(g, "generated column ", "generated columns ")+strings.Join(d.DependentGeneratedColumns, ", "))
+		drop = append(drop, plural(g, "the generated column", "the generated columns"))
+	}
+	return fmt.Sprintf("it changes the type of a column that %s read; outside SchemaBot, in one transaction, drop %s, change the column, and recreate them, restoring %s%s%s",
+		listing(readers), listing(drop), viewsMetadata(d), lock, materializedViewsWait(d)), nil
+}
+
+// retypeLock names what the one-transaction path costs the table's readers
+// and writers when the type change rewrites the table, or when a generated
+// column added back is stored, which rewrites it too. A change that
+// rewrites nothing holds its lock only as long as the catalog changes take.
+func retypeLock(d planner.Decision) (string, *unrecognizedPlannerVocabulary) {
+	switch d.DependentFix {
+	case planner.DependentFixExpandContract:
+		return ", which blocks the table's reads and writes while it is rewritten", nil
+	case planner.DependentFixRecreateAroundChange:
+		if len(d.DependentGeneratedColumns) > 0 {
+			return ", which blocks the table's reads and writes until it commits, through a rewrite when a generated column added back is stored", nil
+		}
+		return "", nil
+	}
+	return "", &unrecognizedPlannerVocabulary{kind: "dependent_fix", value: string(d.DependentFix)}
+}
+
+// materializedViewsWait names the wait a recreated materialized view puts
+// its readers through: its query runs again before the transaction
+// commits.
+func materializedViewsWait(d planner.Decision) string {
+	k := len(d.DependentMaterializedViews)
+	if k == 0 {
+		return ""
+	}
+	return fmt.Sprintf("; readers of %s wait while %s query runs again before commit",
+		plural(k, "the materialized view", "the materialized views"), plural(k, "its", "their"))
+}
+
+// listing joins names as prose: "a", "a and b", or "a, b, and c".
+func listing(parts []string) string {
+	switch len(parts) {
+	case 0:
+		return ""
+	case 1:
+		return parts[0]
+	case 2:
+		return parts[0] + " and " + parts[1]
+	}
+	return strings.Join(parts[:len(parts)-1], ", ") + ", and " + parts[len(parts)-1]
+}
+
+// viewReaders names the views and materialized views that read the column
+// with the verb that agrees with them.
 func viewReaders(d planner.Decision) string {
+	return viewNames(d) + " " + plural(len(d.DependentViews), "reads", "read")
+}
+
+// viewNames names the views and materialized views that read the column,
+// each under its own kind.
+func viewNames(d planner.Decision) string {
 	var views, materialized []string
 	for _, name := range d.DependentViews {
 		if slices.Contains(d.DependentMaterializedViews, name) {
@@ -107,7 +215,7 @@ func viewReaders(d planner.Decision) string {
 	if n := len(materialized); n > 0 {
 		parts = append(parts, plural(n, "materialized view ", "materialized views ")+strings.Join(materialized, ", "))
 	}
-	return strings.Join(parts, " and ") + " " + plural(len(d.DependentViews), "reads", "read")
+	return strings.Join(parts, " and ")
 }
 
 // viewsNoun is the pronoun-free name of the readers for the steps that act
@@ -120,7 +228,7 @@ func viewsNoun(d planner.Decision) string {
 	case n:
 		return plural(n, "the materialized view", "the materialized views")
 	}
-	return "them"
+	return plural(n-k, "the view", "the views") + " and " + plural(k, "the materialized view", "the materialized views")
 }
 
 // viewsRestore names what a recreated view loses and the path restores:
@@ -142,6 +250,20 @@ func viewsRestore(d planner.Decision) string {
 		return "their grants, comments, owners, and indexes"
 	}
 	return "their grants, comments, and owners, and " + plural(k, "the materialized view's", "the materialized views'") + " indexes"
+}
+
+// viewsMetadata names what a recreated view loses for a recipe that also
+// recreates other objects, where "its" or "their" could be read as theirs.
+func viewsMetadata(d planner.Decision) string {
+	dropped := len(d.DependentViewDropOrder)
+	if dropped == 0 {
+		dropped = len(d.DependentViews)
+	}
+	restore := plural(dropped, "the view's grants, comment, and owner", "the views' grants, comments, and owners")
+	if k := len(d.DependentMaterializedViews); k > 0 {
+		restore += ", and " + plural(k, "the materialized view's", "the materialized views'") + " indexes"
+	}
+	return restore
 }
 
 // viewsToDrop names the views the manual path drops: the views that read
