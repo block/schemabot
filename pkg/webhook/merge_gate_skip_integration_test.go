@@ -182,6 +182,26 @@ func TestE2EMergeGateReplansPRThatChangesSchemaFilesOutsideEveryConfig(t *testin
 	assert.Equal(t, storage.MergeGateCompleted, finished.State)
 }
 
+// A PR that edits a schema file outside every config is re-planned, because
+// discovery cannot rule the target out. When the re-plan then finds that no
+// config on the PR's branch manages the target, that is a determinate answer,
+// not uncertainty: the stored check state is left alone and the request
+// completes.
+func TestE2EMergeGateSkipsReplannedPRThatDoesNotManageTheTarget(t *testing.T) {
+	const canonical = "canonical/shard/orders.sql"
+	canonicalOnly := []*gh.CommitFile{{Filename: new(canonical), Status: new("modified"), Additions: new(1), Deletions: new(1)}}
+	m := newMergeGateSkipHarnessInRepository(t, "webhook_mergegate_unmanaged_replan", "webhook_mergegate_other_replan", canonicalOnly, []string{canonical})
+
+	finished := m.drain(t, 91000110)
+
+	logs := m.logs.String()
+	assert.Contains(t, logs, "merge gate re-planning PR that changes schema files outside every config")
+	assert.Contains(t, logs, "merge gate skipping PR that no longer manages the target")
+	assert.NotContains(t, logs, "merge gate re-planned")
+	m.assertCheckUntouched(t)
+	assert.Equal(t, storage.MergeGateCompleted, finished.State)
+}
+
 // A push that lands while the sibling PR re-plans makes the re-plan's head
 // stale. The newer head's own plan is authoritative, so the stale result is
 // not stored, the check is not failed closed, and the request completes.

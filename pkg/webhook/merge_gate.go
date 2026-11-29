@@ -628,8 +628,9 @@ func (h *Handler) safeRefreshPRPlanForTarget(ctx context.Context, req *storage.M
 
 // refreshPRPlanForTarget re-plans one sibling PR's stored check state against
 // the target's live schema. It returns nil when the PR was refreshed or safely
-// skipped (closed, in-flight-owned, no longer managed, or superseded by a
-// racing write), and nil when a re-plan failure was durably failed closed. A
+// skipped (closed, in-flight-owned, changing no schema for the target, no
+// longer managed, or superseded by a racing write), and nil when a re-plan
+// failure was durably failed closed. A
 // returned error means the PR was neither refreshed nor failed closed, so the
 // request must be retried.
 func (h *Handler) refreshPRPlanForTarget(ctx context.Context, req *storage.MergeGateRequest, check *storage.Check) error {
