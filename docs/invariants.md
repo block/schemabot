@@ -784,6 +784,11 @@ A block an operator owes a target a reconciliation for is not an exception to th
 too, by a person reconciling the target and then planning it — what it must not do is converge on
 its own, since that would clear the block without the divergence behind it being addressed.
 
+A block that stands in for a re-plan the merge gate's per-apply bound left out is the other
+exception. It converges by the PR's next plan: a re-run, a push, or a later apply with a re-plan slot
+left for it. SchemaBot does not retry it on its own, because that
+retry would spend the GitHub requests the bound exists to cap.
+
 *Enforced:* stale-check reconciliation (`pkg/webhook/check_records.go`), aggregate re-evaluation
 (`pkg/webhook/check_aggregate.go`, `pkg/webhook/checks_backfill.go`), the re-plan a settled
 apply owes a PR whose head moved past the commit its check names (`pkg/webhook/handler.go`),
@@ -883,12 +888,14 @@ When an apply changes a database's live schema, SchemaBot re-plans only the open
 own changes reach that database's schema or config. A pull request whose files leave the database
 alone cannot change its schema by merging, so its stored check state is left as it was. A pull
 request leaves the database alone only when discovery proves it; a changed schema file no config
-claims could be one of the database's inputs, so it keeps the pull request re-planned. *Breaks if
+claims could be one of the database's inputs, so it keeps the pull request gated. *Breaks if
 violated:* a pull request with no schema change for the database is blocked from merging after
 someone else's apply, because its branch's older copy of the schema reads as reverting that apply.
-*Enforced:* `prChangesTarget` in `pkg/webhook/merge_gate.go`, which reads the same discovery an
-auto-plan uses to pick its databases (`readPRPlanDiscovery` in `pkg/webhook/pr_plan_discovery.go`),
-checked by `refreshPRPlanForTarget` before any re-plan.
+*Enforced:* `siblingStillGated` and `prChangesTarget` in `pkg/webhook/merge_gate_triage.go`, which
+read the same discovery an auto-plan uses to pick its databases (`readPRPlanDiscovery` in
+`pkg/webhook/pr_plan_discovery.go`), checked by `triageMergeGateSiblings` before any re-plan slot
+is assigned or any new deferral is written, and by `refreshPRPlanForTarget` before it re-plans a
+sibling the triage did not read.
 
 ## Apply state machine (ST)
 

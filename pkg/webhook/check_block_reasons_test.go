@@ -95,6 +95,7 @@ func declaredCheckBlockReasonVars(t *testing.T) map[string]string {
 		"BlockPlanFailedUnrecorded":             checkstate.BlockPlanFailedUnrecorded,
 		"BlockPlanRefusedBySourcePolicy":        checkstate.BlockPlanRefusedBySourcePolicy,
 		"BlockSchemaChangedReplanFailed":        checkstate.BlockSchemaChangedReplanFailed,
+		"BlockSchemaChangedReplanDeferred":      checkstate.BlockSchemaChangedReplanDeferred,
 	}
 
 	found := map[string]string{}
