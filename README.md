@@ -112,7 +112,7 @@ Guides and reference:
 - [Configuration](./docs/configuration.md): Set things up for your environment
 - [Storage schema](./docs/storage-schema.md): Keep SchemaBot’s own bookkeeping database converged across deploys
 - [Authentication](./docs/auth.md): Choose who can read and change your databases
-- [Freeze an environment](./docs/freeze.md): Hold schema changes for a code freeze or an incident, and let one through when it can't wait
+- [Freeze an environment](./docs/freeze.md): Hold schema changes during a code freeze or an incident
 - [AI agents](./docs/ai-agents.md): Give your agent the schema, the plan, and clear boundaries
 - [Agent skill](./skills/schemabot/SKILL.md): Drop a ready-made SchemaBot skill into Claude Code, Codex, or goose
 - [Safety invariants](./docs/invariants.md): Understand the guardrails behind each change
