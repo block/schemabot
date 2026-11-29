@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/engine"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/schema"
@@ -153,4 +154,80 @@ func TestEngineCompareSchemaFileChangeResolvesExtensionNames(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.True(t, resp.GetSame(), resp.GetReason())
+}
+
+// A schema the target keeps extensions in can also hold the application's own
+// objects. The schema files may use only an extension's objects there, so a
+// column default that resolves to the application's make_id() refuses the
+// plan and names the function, on an existing table and on a new one, while a
+// new table that uses only the extension's type plans.
+func TestEnginePlanRefusesAnApplicationObjectInAnExtensionSchema(t *testing.T) {
+	const database = "extension_mixed"
+	dsn, db := testutil.StartPostgres(t, database)
+	_, err := db.ExecContext(t.Context(), `
+		CREATE SCHEMA extensions;
+		CREATE EXTENSION hstore SCHEMA extensions;
+		CREATE FUNCTION extensions.make_id() RETURNS bigint LANGUAGE sql AS 'SELECT 1';
+		ALTER DATABASE extension_mixed SET search_path = "$user", public, extensions;
+		CREATE TABLE public.docs (id bigint PRIMARY KEY)`)
+	require.NoError(t, err)
+
+	plan := func(files map[string]string) (*engine.PlanResult, error) {
+		return New().Plan(t.Context(), &engine.PlanRequest{Database: database,
+			SchemaFiles: schema.SchemaFiles{"public": {Files: files}}, Credentials: &engine.Credentials{DSN: dsn}})
+	}
+	const docs = "CREATE TABLE docs (id bigint PRIMARY KEY);"
+	for name, files := range map[string]map[string]string{
+		"existing table": {"docs.sql": "CREATE TABLE docs (id bigint PRIMARY KEY, n bigint DEFAULT make_id());"},
+		"new table":      {"docs.sql": docs, "notes.sql": "CREATE TABLE notes (id bigint PRIMARY KEY DEFAULT make_id(), tags hstore);"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := plan(files)
+			refusal, ok := errors.AsType[*engine.PlanRefusedError](err)
+			require.True(t, ok, "want a refusal, got %v", err)
+			assert.Contains(t, refusal.Error(), "the table uses an object in an extension schema that no extension installs: function make_id() in schema extensions")
+		})
+	}
+
+	result, err := plan(map[string]string{"docs.sql": docs, "notes.sql": "CREATE TABLE notes (id bigint PRIMARY KEY, tags hstore);"})
+	require.NoError(t, err)
+	require.Len(t, result.Changes, 1)
+	require.Len(t, result.Changes[0].TableChanges, 1)
+	assert.Equal(t, "notes", result.Changes[0].TableChanges[0].Table)
+	assert.Equal(t, ddl.StatementCreateTable, result.Changes[0].TableChanges[0].Operation)
+}
+
+// The plan cannot see an object that moves after it. Here the reviewed
+// create's make_id() resolved to the application's function in public when
+// it was planned, and by the time the apply runs that function lives in the
+// extension schema instead. The create refuses with a detail that names the
+// function and what to change, creates nothing, and is not retried.
+func TestEngineApplyRefusesAnApplicationObjectMovedIntoAnExtensionSchema(t *testing.T) {
+	dsn, db := testutil.StartPostgres(t, "app")
+	_, err := db.ExecContext(t.Context(), `
+		CREATE SCHEMA extensions;
+		CREATE EXTENSION hstore SCHEMA extensions;
+		CREATE FUNCTION public.make_id() RETURNS bigint LANGUAGE sql AS 'SELECT 1';
+		ALTER DATABASE app SET search_path = "$user", public, extensions`)
+	require.NoError(t, err)
+
+	files := schema.SchemaFiles{"public": {Files: map[string]string{"notes.sql": "CREATE TABLE notes (id bigint PRIMARY KEY DEFAULT make_id(), tags hstore);"}}}
+	eng := New()
+	plan, err := eng.Plan(t.Context(), &engine.PlanRequest{Database: "app", SchemaFiles: files, Credentials: &engine.Credentials{DSN: dsn}})
+	require.NoError(t, err)
+
+	_, err = db.ExecContext(t.Context(), `
+		DROP FUNCTION public.make_id();
+		CREATE FUNCTION extensions.make_id() RETURNS bigint LANGUAGE sql AS 'SELECT 1'`)
+	require.NoError(t, err)
+
+	outcomes := applyPlannedSteps(t, eng, dsn, plan)
+	require.Len(t, outcomes, 1)
+	assert.Equal(t, engine.StateFailed, outcomes[0].State)
+	assert.Equal(t, `table "notes" uses function make_id() in extension schema "extensions", which no extension installs; `+
+		"move the object out of that schema, or stop listing the schema as an extension schema, then re-plan against the current schema",
+		outcomes[0].ErrorMessage)
+	var exists bool
+	require.NoError(t, db.QueryRowContext(t.Context(), "SELECT to_regclass('public.notes') IS NOT NULL").Scan(&exists))
+	assert.False(t, exists)
 }

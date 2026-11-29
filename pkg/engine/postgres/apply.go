@@ -1569,6 +1569,17 @@ func refusalForCause(err error, table string) *refusal {
 	if r := enumTypeRefusal(err, table); r != nil {
 		return r
 	}
+	// A table that uses an application's own object in a listed extension
+	// schema is refused by the create itself, as the plan refuses it. The
+	// file has to change, or the object has to move, so a retry of the same
+	// create is refused the same way.
+	var nonExtensionErr *schemadiff.NonExtensionObjectError
+	if errors.As(err, &nonExtensionErr) {
+		return &refusal{reason: "non-extension-object",
+			cause: fmt.Sprintf("table %s uses %s in extension schema %s, which no extension installs",
+				quotedTable(table), nonExtensionErr.Object, quoteName(nonExtensionErr.Schema)),
+			remedy: "move the object out of that schema, or stop listing the schema as an extension schema, then " + replanRemedy}
+	}
 	var privilegeErr *preflight.PrivilegeError
 	if errors.As(err, &privilegeErr) {
 		object := "on table " + quotedTable(table)

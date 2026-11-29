@@ -155,6 +155,15 @@ func TestClassifyRefusal(t *testing.T) {
 			wantDetail: []string{`the CREATE TABLE for "users" committed but the table does not own a name the schema file claims`, createNameMismatchRemedy},
 		},
 		{
+			name:       "an application object in an extension schema refuses the create",
+			err:        fmt.Errorf("execute: %w", &schemadiff.NonExtensionObjectError{Schema: "extensions", Object: "function make_id()"}),
+			wantReason: "non-extension-object",
+			wantDetail: []string{
+				`table "users" uses function make_id() in extension schema "extensions", which no extension installs`,
+				"move the object out of that schema, or stop listing the schema as an extension schema, then re-plan against the current schema",
+			},
+		},
+		{
 			name:       "create owner mismatch leaves the committed table untouched",
 			err:        &executor.CreateOwnerMismatchError{Expected: "app_owner", Actual: "engine"},
 			wantReason: "create-owner-mismatch",
