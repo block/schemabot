@@ -1212,7 +1212,7 @@ func (h *Handler) runPRCloseCleanup(ctx context.Context, repo string, pr int, in
 		return false, fmt.Errorf("read applies for closed PR %s#%d: %w", repo, pr, err)
 	}
 
-	inFlight := h.inFlightAppliesForClosedPR(ctx, repo, pr, applies)
+	inFlight := h.inFlightAppliesForClosedPR(ctx, repo, applies)
 
 	// List the stored check state this close removes before releasing any
 	// lock: once a lock is released, a reopened PR can take it again and
@@ -1339,7 +1339,7 @@ type closedPRDatabase struct {
 // counted because it blocks close cleanup: the database stays locked and the
 // PR's stored check state stays in place until the apply reaches a terminal
 // state.
-func (h *Handler) inFlightAppliesForClosedPR(ctx context.Context, repo string, pr int, applies []*storage.Apply) map[closedPRDatabase]bool {
+func (h *Handler) inFlightAppliesForClosedPR(ctx context.Context, repo string, applies []*storage.Apply) map[closedPRDatabase]bool {
 	inFlight := make(map[closedPRDatabase]bool)
 	for _, a := range applies {
 		if state.IsTerminalApplyState(a.State) {
@@ -1356,10 +1356,7 @@ func (h *Handler) inFlightAppliesForClosedPR(ctx context.Context, repo string, p
 			Status:       "blocked",
 		})
 		h.logger.Warn("retaining lock and check state for closed PR with in-flight apply; close cleanup skipped for this database",
-			"repo", repo, "pr", pr,
-			"database", a.Database, "database_type", a.DatabaseType,
-			"environment", a.Environment,
-			"apply_id", a.ID, "apply_identifier", a.ApplyIdentifier, "apply_state", a.State)
+			a.LogAttrs()...)
 	}
 	return inFlight
 }

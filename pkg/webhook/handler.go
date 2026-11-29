@@ -701,8 +701,11 @@ func (h *Handler) publishApplyAggregate(ctx context.Context, a *storage.Apply, f
 		return nil, nil, false
 	}
 	if ownedOnly && checkRecord.ApplyID != a.ID {
-		h.logger.Debug("observer: skipping aggregate check update, another apply owns the stored check state",
-			append(fields(), "check_apply_id", checkRecord.ApplyID)...)
+		// Naming the owner costs a lookup, so it is paid only when the line is kept.
+		if h.logger.Enabled(ctx, slog.LevelDebug) {
+			h.logger.Debug("observer: skipping aggregate check update, another apply owns the stored check state",
+				append(fields(), "check_apply_id", h.checkOwnerApplyID(ctx, checkRecord, nil))...)
+		}
 		return nil, nil, false
 	}
 	// The stored row names the commit the apply started on. Which commit
@@ -784,7 +787,7 @@ func (h *Handler) replanAfterTerminalApply(a *storage.Apply, check *storage.Chec
 		"environment", a.Environment,
 		"check_head_sha", check.HeadSHA,
 		"head_sha", prInfo.HeadSHA,
-		"check_apply_id", check.ApplyID,
+		"check_apply_id", h.checkOwnerApplyID(context.Background(), check, []*storage.Apply{a}),
 		"check_conclusion", check.Conclusion,
 		"pr_state", prInfo.State,
 	}

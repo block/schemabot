@@ -836,7 +836,7 @@ func (h *Handler) reconcileStaleChecks(ctx context.Context, client *ghclient.Ins
 				h.logger.Debug("skipping in_progress check without matching apply",
 					"repo", repo, "pr", pr,
 					"database", check.DatabaseName, "database_type", check.DatabaseType,
-					"environment", check.Environment, "check_apply_id", check.ApplyID,
+					"environment", check.Environment, "check_apply_id", h.checkOwnerApplyID(ctx, check, applies),
 					"check_head_sha", check.HeadSHA)
 			}
 			continue
@@ -848,24 +848,18 @@ func (h *Handler) reconcileStaleChecks(ctx context.Context, client *ghclient.Ins
 			// worth a trace.
 			if check.Status == checkStatusInProgress {
 				h.logger.Debug("skipping in_progress check because latest apply is not terminal",
-					"repo", repo, "pr", pr,
-					"database", check.DatabaseName, "database_type", check.DatabaseType,
-					"environment", check.Environment,
-					"apply_id", apply.ID, "apply_identifier", apply.ApplyIdentifier,
-					"apply_state", apply.State, "check_apply_id", check.ApplyID,
-					"check_head_sha", check.HeadSHA)
+					append(apply.LogAttrs(),
+						"check_apply_id", h.checkOwnerApplyID(ctx, check, applies),
+						"check_head_sha", check.HeadSHA)...)
 			}
 			continue
 		}
 
 		h.logger.Info("reconciling stale check from the latest apply's terminal outcome",
-			"repo", repo, "pr", pr,
-			"database", check.DatabaseName, "database_type", check.DatabaseType,
-			"environment", check.Environment,
-			"apply_id", apply.ID, "apply_identifier", apply.ApplyIdentifier,
-			"apply_state", apply.State, "check_apply_id", check.ApplyID,
-			"check_status", check.Status, "check_conclusion", check.Conclusion,
-			"check_head_sha", check.HeadSHA)
+			append(apply.LogAttrs(),
+				"check_apply_id", h.checkOwnerApplyID(ctx, check, applies),
+				"check_status", check.Status, "check_conclusion", check.Conclusion,
+				"check_head_sha", check.HeadSHA)...)
 
 		updated, err := h.updateCheckRecordForApplyResult(ctx, repo, pr, apply)
 		if err != nil {
@@ -1014,10 +1008,7 @@ func (h *Handler) updateCheckRecordForApplyResult(ctx context.Context, repo stri
 	if state.IsState(apply.State, state.Apply.Stopped) {
 		recordOutcome("noop")
 		h.logger.Info("apply stopped; leaving check in_progress so a resume can complete it",
-			"repo", repo, "pr", pr, "database", apply.Database,
-			"database_type", apply.DatabaseType, "environment", apply.Environment,
-			"apply_id", apply.ID, "apply_identifier", apply.ApplyIdentifier,
-			"check_status", check.Status)
+			append(apply.LogAttrs(), "check_status", check.Status)...)
 		return false, nil
 	}
 
@@ -1162,20 +1153,16 @@ func (h *Handler) updateCheckRecordForApplyResult(ctx context.Context, repo stri
 			msg = "skipping narrowed apply action_required update because a newer apply supersedes it"
 		}
 		h.logger.Warn(msg,
-			"repo", repo, "pr", pr, "database", apply.Database,
-			"database_type", apply.DatabaseType, "environment", apply.Environment,
-			"apply_id", apply.ID, "apply_identifier", apply.ApplyIdentifier,
-			"apply_state", apply.State, "check_apply_id", check.ApplyID,
-			"check_status", check.Status, "check_head_sha", check.HeadSHA)
+			append(apply.LogAttrs(),
+				"check_apply_id", h.checkOwnerApplyID(ctx, check, nil),
+				"check_status", check.Status, "check_head_sha", check.HeadSHA)...)
 		return false, nil
 	}
 
 	h.logger.Info("stored check state updated after apply",
-		"repo", repo, "pr", pr, "database", apply.Database,
-		"database_type", apply.DatabaseType, "environment", apply.Environment,
-		"apply_id", apply.ID, "apply_identifier", apply.ApplyIdentifier,
-		"apply_state", apply.State, "conclusion", check.Conclusion,
-		"blocking_reason", check.BlockingReason)
+		append(apply.LogAttrs(),
+			"conclusion", check.Conclusion,
+			"blocking_reason", check.BlockingReason)...)
 	recordOutcome("success")
 	return true, nil
 }
@@ -1187,3 +1174,38 @@ func setCancelledApplyRetainedFailure(check *storage.Check) {
 	check.BlockingReason = applyCancelledAfterTaskCompletedBlock.blockingReason
 	check.ErrorMessage = applyCancelledAfterTaskCompletedBlock.message
 }
+
+// checkOwnerApplyID names the apply that owns a stored check row by its string
+// identifier, the handle operators search logs and the CLI with, so a skip line
+// can be compared against the apply_id beside it. The row only stores the
+// owner's internal row id. The caller passes any applies it already holds, and
+// a lookup resolves the owner only when none of them match.
+func (h *Handler) checkOwnerApplyID(ctx context.Context, check *storage.Check, loaded []*storage.Apply) string {
+	if check.ApplyID == 0 {
+		return ""
+	}
+	for _, a := range loaded {
+		if a != nil && a.ID == check.ApplyID {
+			return a.ApplyIdentifier
+		}
+	}
+	owner, err := h.service.Storage().Applies().Get(ctx, check.ApplyID)
+	if err != nil {
+		h.logger.Debug("could not look up the apply that owns the stored check state; the log line will name the owner as unknown",
+			"repo", check.Repository, "pr", check.PullRequest,
+			"database", check.DatabaseName, "database_type", check.DatabaseType,
+			"environment", check.Environment, "error", err)
+		return checkOwnerUnknown
+	}
+	if owner == nil {
+		h.logger.Debug("the apply that owns the stored check state no longer exists; the log line will name the owner as unknown",
+			"repo", check.Repository, "pr", check.PullRequest,
+			"database", check.DatabaseName, "database_type", check.DatabaseType,
+			"environment", check.Environment)
+		return checkOwnerUnknown
+	}
+	return owner.ApplyIdentifier
+}
+
+// checkOwnerUnknown stands in for an owning apply that could not be resolved.
+const checkOwnerUnknown = "unknown"
