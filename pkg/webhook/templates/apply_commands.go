@@ -298,17 +298,50 @@ func writeUnsafeChangesRejection(sb *strings.Builder, data PlanCommentData, reje
 // through, so the comment carries no retry instructions — the guidance is to
 // rewrite the change or contact the operators.
 func RenderBlockedChangesApplyRejected(data PlanCommentData) string {
+	return renderBlockedChangesRejected(data, blockedApplyRejection)
+}
+
+// RenderBlockedChangesRollbackRejected renders the rejection comment for a
+// rollback whose reverse plan contains statements the schema change engine
+// refuses. Nothing is pinned, so the comment offers no rollback-confirm; the
+// guidance is to undo the change with a new PR instead.
+func RenderBlockedChangesRollbackRejected(data PlanCommentData) string {
+	return renderBlockedChangesRejected(data, blockedRollbackRejection)
+}
+
+// blockedRejection holds the words that differ between an apply and a
+// rollback refused for engine-blocked changes.
+type blockedRejection struct {
+	title   string
+	heading string
+	fix     string
+}
+
+var (
+	blockedApplyRejection = blockedRejection{
+		title:   "Schema Change Plan",
+		heading: "Apply rejected",
+		fix:     presentation.BlockedChangesFix,
+	}
+	blockedRollbackRejection = blockedRejection{
+		title:   "Schema Rollback Plan",
+		heading: "Rollback rejected",
+		fix:     "SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply, open a PR that changes the schema back with that fix made, or contact your SchemaBot operators for help.",
+	}
+)
+
+func renderBlockedChangesRejected(data PlanCommentData, words blockedRejection) string {
 	return renderWithinCommentLimit(countPlanDDLBlocks(data.Changes), 0, func(budget *ddlBlockBudget) string {
-		return renderBlockedChangesApplyRejected(data, budget)
+		return renderBlockedChangesRejectedBody(data, words, budget)
 	})
 }
 
-func renderBlockedChangesApplyRejected(data PlanCommentData, budget *ddlBlockBudget) string {
+func renderBlockedChangesRejectedBody(data PlanCommentData, words blockedRejection, budget *ddlBlockBudget) string {
 	var sb strings.Builder
 
 	// Render the full plan first (DDL, summary) so the user can see what was
 	// planned — but without a lock or confirm footer.
-	writeEnvironmentTitle(&sb, "Schema Change Plan", data.Environment)
+	writeEnvironmentTitle(&sb, words.title, data.Environment)
 
 	writePlanMetadata(&sb, data)
 	writePlanAttribution(&sb, data)
@@ -325,11 +358,11 @@ func renderBlockedChangesApplyRejected(data PlanCommentData, budget *ddlBlockBud
 
 	sb.WriteString("---\n\n")
 	n := blockedStatementCount(data.BlockedChanges)
-	fmt.Fprintf(&sb, "**"+glyph.Refused+" Apply rejected**: %d planned %s the engine refuses to execute\n", n, pluralize("change", n))
+	fmt.Fprintf(&sb, "**"+glyph.Refused+" %s**: %d planned %s the engine refuses to execute\n", words.heading, n, pluralize("change", n))
 	for _, c := range data.BlockedChanges {
 		writeEngineReasonItem(&sb, blockedChangeLabel(c), c.Reason)
 	}
-	sb.WriteString("\n" + presentation.BlockedChangesFix + "\n")
+	sb.WriteString("\n" + words.fix + "\n")
 
 	return appendAgentHint(sb.String(), data.AgentHint)
 }

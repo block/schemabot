@@ -2112,7 +2112,9 @@ to an existing apply or creating one from a stored plan row its re-planned scope
 `pkg/tern/local_client.go`), and the CLI's `apply` and `rollback`
 refusing the namespace and shard verdicts of the plan they submit (a rollout's primary plan)
 before prompting or locking (`blockedPlanError` over `PlanResponse.FirstBlockedChange`, in
-`pkg/cmd/commands/apply.go`, called there and from `pkg/cmd/commands/rollback.go`), with a materialized plan carrying
+`pkg/cmd/commands/apply.go`, called there and from `pkg/cmd/commands/rollback.go`), and the pull request `rollback`
+command refusing a reverse plan with a blocked change before pinning it (`rollbackCommandCore` in
+`pkg/webhook/rollback.go`), with a materialized plan carrying
 the applying deployment's own re-plan verdicts (`pkg/tern/local_plan_drift.go`), task rows copying
 that admitting deployment's verdict at creation (`pkg/tern/local_client.go`,
 `pkg/tern/local_plan_drift.go`), and fresh and resumed

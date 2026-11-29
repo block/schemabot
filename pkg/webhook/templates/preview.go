@@ -4093,6 +4093,27 @@ func PreviewCommentRollbackPlanDirect() string {
 	})
 }
 
+// PreviewCommentRollbackBlockedRejected renders the rejection posted when a
+// rollback's reverse plan contains a statement the engine refuses: the table
+// grew past the direct execution bound since the apply ran, so restoring its
+// composite primary key can run neither directly nor through Spirit.
+func PreviewCommentRollbackBlockedRejected() string {
+	return RenderBlockedChangesRollbackRejected(PlanCommentData{
+		Database:     "testapp",
+		Environment:  "staging",
+		RequestedBy:  previewRequestedBy,
+		IsMySQL:      true,
+		DatabaseType: "mysql",
+		ApplyID:      "apply_8c2f4e1a",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "testapp",
+			Statements: []string{"ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`, `tenant_id`)"},
+		}},
+		BlockedChanges: previewBlockedChanges(previewBlockedChange("users",
+			"Spirit cannot change a primary key, and the table has ~48,200 rows, over the 10,000 row bound for direct execution")),
+	})
+}
+
 // PreviewCommentRollbackUnsafeBlocked renders the refusal posted when
 // rollback-confirm is given without --allow-unsafe on that rollback plan.
 func PreviewCommentRollbackUnsafeBlocked() string {
