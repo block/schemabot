@@ -157,10 +157,10 @@ cp ~/.schemabot/runtimes/<name>/runtime.yaml ~/schemabot-server.yaml
 github:
   app-id: "123456"                                # From step 1
   private-key: "file:/path/to/private-key.pem"    # From step 2
-  webhook-secret: "your-webhook-secret"           # From step 1
+  webhook-secret: "env:GITHUB_WEBHOOK_SECRET"      # From step 1
 ```
 
-Leave the rest as `init` wrote it. That config names one environment, `development`, so the PR commands below use `-e development` where the examples say `-e staging`.
+Leave the rest as `init` wrote it. That config names one environment: the one you gave `init`, which is `development` unless you chose another. The PR commands below use it where the examples say `-e staging`.
 
 That config also leaves API authentication off, and `schemabot serve` listens on every network interface, so anyone who can reach port 8080 can read and change your database. The webhook secret protects only `/webhook`. Run it only where other machines cannot reach that port, such as behind a firewall that blocks incoming connections, or set up authentication first (see [Run locally](auth.md#run-locally)).
 
@@ -309,7 +309,7 @@ Open a PR that modifies a schema file, then comment:
 schemabot plan -e staging
 ```
 
-With the config `schemabot init` wrote, comment `schemabot plan -e development`.
+With the config `schemabot init` wrote, name the environment you gave `init` instead, such as `schemabot plan -e development`.
 
 SchemaBot will:
 1. React with :eyes: to acknowledge the command
