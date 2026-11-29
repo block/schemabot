@@ -76,9 +76,10 @@ func (e *Engine) PullSchema(ctx context.Context, req *ternv1.PullSchemaRequest) 
 	if response.Database == "" {
 		response.Database = e.pullDatabase
 	}
-	// The pulled namespaces are the ones their files will manage, so a key
-	// into one of them is refused as a plan of those files would refuse it.
-	reach, err := readForeignKeyReach(ctx, pool, namespaces)
+	// The namespaces the import pulls, in this call and in the caller's
+	// others, are the ones their files will manage, so a key into one of them
+	// is refused as a plan of those files would refuse it.
+	reach, err := readForeignKeyReach(ctx, pool, slices.Concat(namespaces, req.GetImportNamespaces()))
 	if err != nil {
 		return nil, fmt.Errorf("pull PostgreSQL database %q: %w", e.pullDatabase, err)
 	}

@@ -84,6 +84,10 @@ func (s *Service) pullTargetSchema(
 		Environment: req.Environment,
 		Namespaces:  make(map[string]*ternv1.PulledNamespace),
 	}
+	// Each namespace is pulled in its own call, so every call names the whole
+	// set: a reference from one pulled namespace into another is held to the
+	// rules a plan of the files from all of them applies.
+	importNamespaces := slices.DeleteFunc(slices.Clone(namespaces), func(namespace string) bool { return namespace == "" })
 	for _, namespace := range namespaces {
 		resp, pullErr := client.PullSchema(ctx, &ternv1.PullSchemaRequest{
 			Database:      req.Database,
@@ -95,6 +99,7 @@ func (s *Service) pullTargetSchema(
 			// Passed through rather than decided here: only the caller knows
 			// whether it reports every skipped table.
 			SkipUnrepresentableTables: req.SkipUnrepresentableTables,
+			ImportNamespaces:          importNamespaces,
 		})
 		if pullErr != nil {
 			span.RecordError(pullErr, trace.WithAttributes(attribute.String("namespace", namespace)))

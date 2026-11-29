@@ -156,3 +156,43 @@ func TestPlanRefusesAForeignKeyIntoASchemaItMayNotReach(t *testing.T) {
 		})
 	}
 }
+
+// An import that pulls app and billing one call at a time names both in every
+// call. app.orders references billing.accounts, a key between two namespaces
+// the import manages, which a plan refuses, so the pull skips orders rather
+// than writing a file the plan would refuse, and skips billing.accounts, which
+// only orders references. app.profiles references the unmanaged auth schema
+// and is written with its key. The files from both calls, with the skipped
+// tables in ignore_tables, plan nothing.
+func TestPullEachNamespaceOfAnImportAndPlanThemTogether(t *testing.T) {
+	const database = "fk_import_namespaces_test"
+	eng, credentials := pullForeignKeyTarget(t, database, platformAuthSchema+`
+		CREATE SCHEMA billing;
+		CREATE TABLE billing.accounts (id bigint PRIMARY KEY);
+		CREATE TABLE app.orders (id bigint PRIMARY KEY, account_id bigint NOT NULL REFERENCES billing.accounts (id));
+		CREATE TABLE app.profiles (id bigint PRIMARY KEY, user_id uuid NOT NULL REFERENCES auth.users (id))`)
+
+	importNamespaces := []string{"app", "billing"}
+	files := schema.SchemaFiles{}
+	var skipped []string
+	for _, namespace := range importNamespaces {
+		response, err := eng.PullSchema(t.Context(), &ternv1.PullSchemaRequest{
+			Namespace:                 namespace,
+			SkipUnrepresentableTables: true,
+			ImportNamespaces:          importNamespaces,
+		})
+		require.NoError(t, err)
+		maps.Copy(files, pulledSchemaFiles(response))
+		pulled := response.Namespaces[namespace]
+		require.Len(t, pulled.SkippedTables, 1)
+		skipped = append(skipped, pulled.SkippedTables[0].Table)
+	}
+	assert.Equal(t, []string{"orders", "accounts"}, skipped)
+	assert.Contains(t, files["app"].Files["profiles.sql"], "REFERENCES auth.users(id)")
+
+	planned, err := New().Plan(t.Context(), &engine.PlanRequest{
+		Database: database, SchemaFiles: files, Credentials: credentials, IgnoreTables: skipped,
+	})
+	require.NoError(t, err)
+	assert.Empty(t, planned.Changes, "the files every call wrote describe the database together")
+}
