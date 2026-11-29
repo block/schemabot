@@ -628,6 +628,46 @@ func TestEnsureSchema_DropsAnInvisibleSurplusIndexByDefault(t *testing.T) {
 		"once the unique index is dropped, the colliding row must be accepted")
 }
 
+// The embedded schema no longer declares apply_logs' indexes on level and
+// event_type, which nothing reads. An install that skipped the release that
+// hid them still holds them visible, so the boot refuses the drop and keeps
+// both. An install upgraded through that release holds them invisible, so
+// the next default-policy boot drops both, and a repeat boot finds the
+// storage schema up to date.
+func TestEnsureSchema_DropsTheRetiredApplyLogsIndexes(t *testing.T) {
+	ctx := t.Context()
+	sdb, db := openEnsureSchemaDatabase(t)
+	dsn := sdb.DSN
+	var seedBuf syncBuffer
+	require.NoError(t, EnsureSchema(dsn, slog.New(slog.NewTextHandler(&seedBuf, nil))))
+
+	_, err := db.ExecContext(ctx, "ALTER TABLE `apply_logs` ADD INDEX `idx_level` (`level`), ADD INDEX `idx_event_type` (`event_type`)")
+	require.NoError(t, err)
+
+	var refuseBuf syncBuffer
+	require.NoError(t, EnsureSchema(dsn, slog.New(slog.NewTextHandler(&refuseBuf, nil))))
+	for _, index := range []string{"idx_level", "idx_event_type"} {
+		assert.True(t, testutil.IndexExists(t, db, sdb.Name, "apply_logs", index), "visible %s must be refused, not dropped", index)
+		assert.Contains(t, refuseBuf.String(), index)
+	}
+	assert.Contains(t, refuseBuf.String(), "refusing destructive storage-schema change")
+
+	_, err = db.ExecContext(ctx, "ALTER TABLE `apply_logs` ALTER INDEX `idx_level` INVISIBLE, ALTER INDEX `idx_event_type` INVISIBLE")
+	require.NoError(t, err)
+
+	var dropBuf syncBuffer
+	require.NoError(t, EnsureSchema(dsn, slog.New(slog.NewTextHandler(&dropBuf, nil))))
+	for _, index := range []string{"idx_level", "idx_event_type"} {
+		assert.False(t, testutil.IndexExists(t, db, sdb.Name, "apply_logs", index), "invisible %s must be dropped by the default policy", index)
+	}
+	assert.NotContains(t, dropBuf.String(), "refusing destructive storage-schema change")
+
+	var repeatBuf syncBuffer
+	require.NoError(t, EnsureSchema(dsn, slog.New(slog.NewTextHandler(&repeatBuf, nil))))
+	assert.Contains(t, repeatBuf.String(), "storage schema up-to-date")
+	assert.NotContains(t, repeatBuf.String(), "applying storage schema changes")
+}
+
 // Hiding an index is only the first half of removing it while every running
 // pod is on a binary that no longer declares it. A binary that still declares
 // the index declares it visible, and its differ treats the visibility as part
@@ -661,63 +701,6 @@ func TestEnsureSchema_MakesAHiddenDeclaredIndexVisibleAgain(t *testing.T) {
 	assert.Contains(t, logs, "ALTER INDEX `"+declaredIndex+"` VISIBLE")
 	assert.NotContains(t, logs, "refusing destructive storage-schema change",
 		"a visibility change removes nothing and is not a destructive refusal")
-}
-
-// The embedded schema declares the two unused `apply_logs` indexes invisible, so
-// that every pod of a release stops planning around them before a later release
-// drops them. A fresh install creates them invisible. A database bootstrapped by
-// the previous release holds them visible, and the next boot hides them: a
-// visibility change removes nothing, so it runs under the default policy with no
-// refusal, and a repeat boot finds nothing left to do.
-func TestEnsureSchema_HidesAnIndexDeclaredInvisible(t *testing.T) {
-	ctx := t.Context()
-	var logBuf syncBuffer
-	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
-
-	sdb, db := openEnsureSchemaDatabase(t)
-	dsn := sdb.DSN
-	hiddenIndexes := []string{"idx_level", "idx_event_type"}
-
-	require.NoError(t, EnsureSchema(dsn, logger))
-	for _, index := range hiddenIndexes {
-		assert.Equal(t, "NO", indexVisibility(t, db, sdb.Name, "apply_logs", index),
-			"a fresh install must create %s invisible", index)
-	}
-
-	// A database bootstrapped by the previous release holds both visible.
-	for _, index := range hiddenIndexes {
-		_, err := db.ExecContext(ctx,
-			fmt.Sprintf("ALTER TABLE `apply_logs` ALTER INDEX `%s` VISIBLE", index))
-		require.NoError(t, err)
-		require.Equal(t, "YES", indexVisibility(t, db, sdb.Name, "apply_logs", index))
-	}
-
-	var hideBuf syncBuffer
-	hideLogger := slog.New(slog.NewTextHandler(&hideBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	require.NoError(t, EnsureSchema(dsn, hideLogger), "hiding an index must not fail startup")
-
-	hideLogs := hideBuf.String()
-	for _, index := range hiddenIndexes {
-		assert.Equal(t, "NO", indexVisibility(t, db, sdb.Name, "apply_logs", index),
-			"the default policy must hide %s", index)
-		assert.Contains(t, hideLogs, "ALTER INDEX `"+index+"` INVISIBLE")
-	}
-	assert.NotContains(t, hideLogs, "refusing destructive storage-schema change",
-		"a visibility change removes nothing and is not a destructive refusal")
-	assert.NotContains(t, hideLogs, "withholding the destructive clauses")
-
-	// The live definition must match the embedded one, so a repeat boot is a no-op.
-	var repeatBuf syncBuffer
-	repeatLogger := slog.New(slog.NewTextHandler(&repeatBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	require.NoError(t, EnsureSchema(dsn, repeatLogger))
-	assert.NotContains(t, repeatBuf.String(), "ALTER TABLE", "a repeat boot must find no schema change to run")
-
-	// The embedded file spells the visibility the way MySQL prints it, so the
-	// canonical form Spirit diffs against is the one that is stored.
-	var table, createTable string
-	require.NoError(t, db.QueryRowContext(ctx, "SHOW CREATE TABLE `apply_logs`").Scan(&table, &createTable))
-	assert.Contains(t, createTable, "KEY `idx_level` (`level`) /*!80000 INVISIBLE */")
-	assert.Contains(t, createTable, "KEY `idx_event_type` (`event_type`) /*!80000 INVISIBLE */")
 }
 
 // indexVisibility reports MySQL's IS_VISIBLE flag ("YES" or "NO") for one index.
