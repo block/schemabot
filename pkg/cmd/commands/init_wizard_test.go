@@ -101,6 +101,7 @@ func TestInitMissingInputsNamesTheWaysForward(t *testing.T) {
 		{NonInteractive: true, DSN: "env:DATABASE_URL"},
 		{NonInteractive: true, Database: "shop"},
 		{NonInteractive: true, Namespaces: []string{"public"}},
+		{NonInteractive: true, Environment: "staging"},
 	} {
 		err := named.collectInputsWithTerminalState(t.Context(), &Globals{}, false, false)
 		require.Error(t, err)
@@ -108,10 +109,20 @@ func TestInitMissingInputsNamesTheWaysForward(t *testing.T) {
 		assert.Contains(t, err.Error(), "--storage-dsn (or --integrated)")
 	}
 
-	integrated := InitCmd{NonInteractive: true, Integrated: true, Database: "shop"}
-	err = integrated.collectInputsWithTerminalState(t.Context(), &Globals{}, false, false)
+	for _, storage := range []InitCmd{
+		{NonInteractive: true, Integrated: true},
+		{NonInteractive: true, StorageDSN: "env:STORAGE_URL"},
+	} {
+		err := storage.collectInputsWithTerminalState(t.Context(), &Globals{}, false, false)
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "storage-dsn")
+		assert.NotContains(t, err.Error(), "--sample")
+	}
+
+	development := InitCmd{NonInteractive: true, Type: "postgres", Environment: "development"}
+	err = development.collectInputsWithTerminalState(t.Context(), &Globals{}, false, false)
 	require.Error(t, err)
-	assert.NotContains(t, err.Error(), "storage-dsn")
+	assert.Contains(t, err.Error(), "run init --sample")
 }
 func TestInitWizardMissingVariableAndNarrowTerminal(t *testing.T) {
 	t.Setenv("DATABASE_URL", "")
