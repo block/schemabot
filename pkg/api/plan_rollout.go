@@ -376,7 +376,33 @@ func planGroupKey(e DeploymentRollupEntry) string {
 		record(sp.GetNamespace(), sp.GetShard(), sp.GetChanges())
 	}
 	slices.Sort(verdicts)
-	return e.PlanFingerprint + "\x1e" + strings.Join(verdicts, "\x1e")
+	return CatalogOnlyKey(e) + "\x1e" + strings.Join(verdicts, "\x1e")
+}
+
+// CatalogOnlyKey is the entry's plan fingerprint together with the
+// catalog-only label of every change. Each target proves a change
+// catalog-only against its own catalog, so members that run the same DDL
+// can differ in which statements carry the label. A group shows its first
+// member's labels, so a display group keyed by this never shows a label
+// that is not every member's. The fingerprint itself stays the work alone,
+// which is what drift and dedupe compare.
+func CatalogOnlyKey(e DeploymentRollupEntry) string {
+	var labeled []string
+	record := func(namespace, shard string, changes []*ternv1.TableChange) {
+		for _, tc := range changes {
+			if apitypes.LabelsCatalogOnly(tc.GetCatalogOnly(), tc.GetExecutionMode()) {
+				labeled = append(labeled, strings.Join([]string{namespace, shard, tc.GetTableName(), tc.GetDdl()}, "\x00"))
+			}
+		}
+	}
+	for _, sc := range e.ChangeSet.Changes {
+		record(sc.GetNamespace(), "", sc.GetTableChanges())
+	}
+	for _, sp := range e.ChangeSet.Shards {
+		record(sp.GetNamespace(), sp.GetShard(), sp.GetChanges())
+	}
+	slices.Sort(labeled)
+	return e.PlanFingerprint + "\x1d" + strings.Join(labeled, "\x1d")
 }
 
 // RolloutUnrenderedError refuses a rollout-wide plan or apply of an

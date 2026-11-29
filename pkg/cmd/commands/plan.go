@@ -844,7 +844,9 @@ func planFingerprint(result *apitypes.PlanResponse) string {
 
 	var ddls []string
 	for _, tbl := range result.RenderedTables() {
-		ddls = append(ddls, renderedNamespace(tbl.Namespace, result.Database)+":"+tbl.ChangeType+":"+tbl.TableName+":"+tbl.DDL)
+		// The catalog-only label renders above the DDL, so two environments
+		// that run the same DDL with different proofs render apart.
+		ddls = append(ddls, fmt.Sprintf("%s:%s:%s:%t:%s", renderedNamespace(tbl.Namespace, result.Database), tbl.ChangeType, tbl.TableName, tbl.LabeledCatalogOnly(), tbl.DDL))
 	}
 	namespacesWithDDL := map[string]bool{}
 	for _, tbl := range result.RenderedTables() {

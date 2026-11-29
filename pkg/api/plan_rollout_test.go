@@ -131,6 +131,33 @@ func TestPlanRollout_SameDDLUnderDifferentExecutionModesSplitsGroups(t *testing.
 	}, rollout.Refused[0])
 }
 
+// Each target proves a change catalog-only against its own catalog, so targets
+// that run the same DDL can differ in which statements carry the label. A
+// group's changes carry its first member's labels, so testapp-002's proven
+// change is its own group rather than shown under testapp-001's.
+func TestPlanRollout_SameDDLUnderDifferentCatalogOnlyLabelsSplitsGroups(t *testing.T) {
+	ddl := "ALTER TABLE `users` ADD COLUMN `email` varchar(255)"
+	proven := alterUsersDiff(ddl)
+	proven.Changes[0].TableChanges[0].CatalogOnly = true
+	svc := multiTargetService(t, &mockTernClient{planDiffResp: proven}, reviewedPlanStore(t, reviewedUsersPlan(ddl), "testapp-001"))
+
+	rollout, err := svc.planRollout(t.Context(), planDiffReq(t), reviewedUsersPlan(ddl),
+		&apitypes.PlanResponse{Deployment: "eu", Target: "testapp-001"})
+	require.NoError(t, err)
+	require.NotNil(t, rollout)
+	require.Len(t, rollout.Groups, 2, "the same DDL under different catalog-only labels is two groups")
+
+	assert.Equal(t, []string{"eu/testapp-001"}, rollout.Groups[0].Members)
+	require.Len(t, rollout.Groups[0].Changes, 1)
+	require.Len(t, rollout.Groups[0].Changes[0].TableChanges, 1)
+	assert.False(t, rollout.Groups[0].Changes[0].TableChanges[0].LabeledCatalogOnly())
+
+	assert.Equal(t, []string{"eu/testapp-002"}, rollout.Groups[1].Members)
+	require.Len(t, rollout.Groups[1].Changes, 1)
+	require.Len(t, rollout.Groups[1].Changes[0].TableChanges, 1)
+	assert.True(t, rollout.Groups[1].Changes[0].TableChanges[0].LabeledCatalogOnly())
+}
+
 // Targets that run the same DDL directly are still separate groups when the
 // reasons for their verdicts differ: the reason carries the target's own table
 // size, and a group's changes carry one reason for every member it names. So

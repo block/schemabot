@@ -235,6 +235,20 @@ func TestPlanFingerprint_RefusalSetsPlansApart(t *testing.T) {
 	assert.NotEqual(t, production, otherReason, "refusals for different reasons set the plans apart")
 }
 
+// Each environment proves a change catalog-only against its own catalog, and
+// the label renders above the DDL, so two environments that run the same DDL
+// with different proofs render apart rather than under the first one's label.
+func TestPlanFingerprint_CatalogOnlyLabelSetsPlansApart(t *testing.T) {
+	change := func(catalogOnly bool) *apitypes.TableChangeResponse {
+		return &apitypes.TableChangeResponse{
+			DDL: "ALTER TABLE accounts ALTER COLUMN display_name SET NOT NULL", ChangeType: "ALTER", TableName: "accounts",
+			CatalogOnly: catalogOnly,
+		}
+	}
+	assert.NotEqual(t, planFingerprint(planWithTables(change(false))), planFingerprint(planWithTables(change(true))))
+	assert.Equal(t, planFingerprint(planWithTables(change(true))), planFingerprint(planWithTables(change(true))))
+}
+
 func TestPlanFingerprint_DifferentPlans(t *testing.T) {
 	plan1 := planWithTables(
 		&apitypes.TableChangeResponse{

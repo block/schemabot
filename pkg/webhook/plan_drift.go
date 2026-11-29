@@ -258,7 +258,10 @@ func deploymentPlanGroups(rollup api.PlanRollup) []templates.DeploymentPlanGroup
 	// rollup that did not pass has to key the members itself.
 	byPlan := make(map[string]int, len(rollup.Entries))
 	for i, e := range rollup.Entries {
-		at, ok := byPlan[e.PlanFingerprint]
+		// A group renders its first member's catalog-only labels, so members
+		// whose labels differ are kept apart.
+		key := api.CatalogOnlyKey(e)
+		at, ok := byPlan[key]
 		if !ok {
 			groups = append(groups, templates.DeploymentPlanGroup{
 				Primary: i == 0,
@@ -266,7 +269,7 @@ func deploymentPlanGroups(rollup api.PlanRollup) []templates.DeploymentPlanGroup
 				PlanID:  e.PlanIdentifier,
 			})
 			at = len(groups) - 1
-			byPlan[e.PlanFingerprint] = at
+			byPlan[key] = at
 		}
 		groups[at].Members = append(groups[at].Members, names[i])
 		for _, bc := range memberBlockedChanges(e.ChangeSet) {

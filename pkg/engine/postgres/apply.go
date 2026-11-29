@@ -2678,7 +2678,13 @@ func executeReviewedDrop(ctx context.Context, pool *pgxpool.Pool, table prefligh
 // lock does not grow with the table. The proof is made here rather than
 // read from the plan, because the table, its column types, and the
 // functions a default calls can all change between plan and apply. A proof
-// that cannot be made leaves the size refusal standing.
+// that cannot be made leaves the size refusal standing. Another session's DDL
+// can still change what the proof read in the moment before the statement
+// takes its lock, such as dropping the validated CHECK a SET NOT NULL relies
+// on. The statement then runs under the native statement budget like every
+// other native statement, so one that turns out to scan or rewrite the table
+// is cancelled and rolled back within that budget rather than running long
+// under its lock.
 func checkTableUnlessCatalogOnly(ctx context.Context, pool *pgxpool.Pool, change nativeApply, statement pgstatement.Statement, limit int64, logger *slog.Logger) (preflight.PreflightedTable, error) {
 	table, err := preflight.CheckTable(ctx, pool, change.namespace, change.table, limit)
 	var sizeErr *preflight.SizeError
