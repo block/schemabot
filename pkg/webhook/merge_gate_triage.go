@@ -32,8 +32,13 @@ type prSchemaReach struct {
 	// inputPaths are the paths discovery compared against defaultTip: every
 	// schema, config, and schema symlink path the PR changes, renames'
 	// previous paths included. A default branch move that changes none of
-	// them, nor a directory above one, leaves every comparison as it was.
+	// them, nor a path above or below one, leaves every comparison as it was.
 	inputPaths []string
+	// carryable is set when the default branch tip read before discovery
+	// listed the PR's files is defaultTip, so the listing and the comparisons
+	// saw the same tip. A reach whose tip moved during discovery is never
+	// carried, because its file list may come from an older merge base.
+	carryable bool
 	// mergeBase is the merge base of the PR's head and defaultTip. GitHub
 	// lists a PR's changed files from that commit, so the PR changes the same
 	// files at a newer tip only while it stays the same. It is empty until the
@@ -161,13 +166,14 @@ func readDefaultBranchMove(ctx context.Context, client *ghclient.InstallationCli
 	return move
 }
 
-// changesAnyPath reports whether the move changed one of paths or a path
-// above one of them. A change above a path, such as a directory replaced by a
-// symlink, changes what the path resolves to.
+// changesAnyPath reports whether the move changed one of paths, a path above
+// one of them, or a path below one. A change above a path, such as a directory
+// replaced by a symlink, changes what the path resolves to. A change below one
+// changes it too when the path is a directory, whose tree discovery compared.
 func (move defaultBranchMove) changesAnyPath(paths []string) (string, bool) {
 	for _, changed := range move.paths {
 		for _, p := range paths {
-			if p == changed || strings.HasPrefix(p, changed+"/") {
+			if p == changed || strings.HasPrefix(p, changed+"/") || strings.HasPrefix(changed, p+"/") {
 				return changed, true
 			}
 		}
@@ -341,6 +347,13 @@ func (h *Handler) prChangesTarget(ctx context.Context, client *ghclient.Installa
 		return false, err
 	}
 	if !ok {
+		// The tip is read before discovery lists the PR's files, so a reach
+		// whose discovery compared against the same tip is known to have
+		// listed them at that tip too.
+		listedAt, err := tips.resolve(ctx, client, repo)
+		if err != nil {
+			return false, fmt.Errorf("resolve the default branch tip before discovering %s#%d: %w", repo, pr, err)
+		}
 		// The fan-out has no webhook delivery, so the discovery logs carry none.
 		discovery, err := h.readPRPlanDiscovery(ctx, client, repo, pr, prInfo, "merge_gate", "")
 		if err != nil {
@@ -351,6 +364,7 @@ func (h *Handler) prChangesTarget(ctx context.Context, client *ghclient.Installa
 			outsideConfigs: schemaPathsOutsideConfigs(discovery.files, discovery.discovered),
 			defaultTip:     discovery.defaultTip,
 			inputPaths:     ghclient.DiscoveryInputPaths(discovery.changedFiles),
+			carryable:      discovery.defaultTip == listedAt,
 		}
 		h.mergeGatePRChanges.put(key, reach)
 	}
@@ -404,8 +418,9 @@ func (h *Handler) rememberedPRSchemaReach(ctx context.Context, client *ghclient.
 //
 //   - The PR targets the default branch, so GitHub lists its files from its
 //     merge base with that branch.
-//   - The move changed none of the paths discovery compared, no directory
-//     above one, and no schema symlink, so each of those paths reads the same
+//   - Discovery listed the PR's files at the tip it compared against.
+//   - The move changed none of the paths discovery compared, no path above
+//     or below one, and no schema symlink, so each of those paths reads the same
 //     at both tips.
 //   - The PR's merge base with the new tip is its merge base with the old one,
 //     so the PR still changes the same files.
@@ -422,6 +437,9 @@ func (h *Handler) carryPRSchemaReach(ctx context.Context, client *ghclient.Insta
 	}
 	if !prTargetsDefaultBranch(prInfo) {
 		return rediscover("the PR targets a branch other than the default branch", "base_ref", prInfo.BaseRef)
+	}
+	if !reach.carryable {
+		return rediscover("the default branch moved while the PR was being discovered")
 	}
 	move := tips.move(ctx, client, key.repo, reach.defaultTip, tip)
 	if move.err != nil {
