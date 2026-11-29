@@ -1776,7 +1776,7 @@ func TestCommittedCreatePrefixDetail(t *testing.T) {
 func TestClassifyApplyFailureCommittedCreatePrefix(t *testing.T) {
 	err := &executor.SequenceStepError{Step: 2, Total: 3, Err: errors.New("server failure")}
 
-	failure := classifyApplyFailure(err, "users", nil)
+	failure := classifyApplyFailure(err, failedStep{table: "users"})
 
 	assert.False(t, failure.retryable)
 	assert.True(t, failure.committedPrefix)
@@ -1796,10 +1796,10 @@ func TestClassifyApplyFailureBrokenForeignKey(t *testing.T) {
 		ConstraintName: "orders_user_id_fkey",
 	})
 
-	failure := classifyApplyFailure(err, "orders", nil)
+	failure := classifyApplyFailure(err, failedStep{table: "orders"})
 
 	assert.False(t, failure.retryable, "rows that break the key keep breaking it until someone fixes them")
-	assert.Equal(t, `existing rows in "orders" break foreign key "orders_user_id_fkey"; fix those rows, then apply again`, failure.detail)
+	assert.Equal(t, `existing rows in "orders" break foreign key "orders_user_id_fkey": they reference rows that do not exist; add the missing rows or change the references, then apply again`, failure.detail)
 	assert.NotContains(t, failure.detail, "99")
 }
 
@@ -1811,7 +1811,7 @@ func TestClassifyApplyFailureDuplicateKey(t *testing.T) {
 		ConstraintName: "users_email_key",
 	})
 
-	failure := classifyApplyFailure(err, "users", nil)
+	failure := classifyApplyFailure(err, failedStep{table: "users"})
 
 	assert.False(t, failure.retryable, "duplicates stay until someone removes or merges them")
 	assert.Equal(t, `existing rows in "users" hold duplicate values that unique key "users_email_key" does not allow; remove or merge the duplicates, then apply again`, failure.detail)
@@ -1824,7 +1824,7 @@ func TestClassifyApplyFailureDuplicateKey(t *testing.T) {
 func TestClassifyApplyFailureTooManyColumns(t *testing.T) {
 	err := fmt.Errorf("execute: %w", &pgconn.PgError{Code: "54011", Message: "tables can have at most 1600 columns"})
 
-	failure := classifyApplyFailure(err, "events", nil)
+	failure := classifyApplyFailure(err, failedStep{table: "events"})
 
 	assert.False(t, failure.retryable, "the table stays at the limit until someone rebuilds it")
 	assert.Equal(t, `"events", or one of its partitions or child tables, has reached PostgreSQL's limit of 1,600 columns, which counts dropped columns until the table is rebuilt (SQLSTATE 54011); `+
@@ -1836,20 +1836,22 @@ func TestClassifyApplyFailureTooManyColumns(t *testing.T) {
 // the apply fails for good and says to apply again. A lost lock budget and a
 // dropped connection can clear on their own, so the drive keeps retrying them.
 func TestClassifyApplyFailureRetriesOnlyWhatARetryCanClear(t *testing.T) {
-	validates := &schemadiff.ConstraintValidation{Constraint: "users_name_not_null_check"}
-	brokenCheck := fmt.Errorf("validate: %w", &pgconn.PgError{Code: sqlstateCheckViolation, ConstraintName: "users_name_not_null_check"})
+	const validateSQL = `ALTER TABLE users VALIDATE CONSTRAINT users_name_check`
+	validates := &schemadiff.ConstraintValidation{Constraint: "users_name_check", Def: "CHECK ((length(name) > 0)) NOT VALID"}
+	brokenCheck := fmt.Errorf("validate: %w", &pgconn.PgError{Code: sqlstateCheckViolation, ConstraintName: "users_name_check"})
 	lockBudget := fmt.Errorf("validate: %w", &executor.BudgetError{Cause: executor.CauseLock, Budget: 3 * time.Second, Attempts: 3})
 	connection := fmt.Errorf("validate: %w", &pgconn.ConnectError{})
 
-	check := classifyApplyFailure(brokenCheck, "users", validates)
+	check := classifyApplyFailure(brokenCheck, failedStep{schema: "public", table: "users", sql: validateSQL, validates: validates})
 	assert.False(t, check.retryable, "rows that break the check do not change between retries")
-	assert.Equal(t, `existing rows in "users" break check constraint "users_name_not_null_check"; fix those rows, then apply again`, check.detail)
+	assert.Equal(t, `existing rows in "users" break check constraint "users_name_check"; `+
+		"list them with `SELECT * FROM \"public\".\"users\" WHERE NOT (length(name) > 0) LIMIT 20`; fix those rows, then apply again", check.detail)
 
-	budget := classifyApplyFailure(lockBudget, "users", validates)
+	budget := classifyApplyFailure(lockBudget, failedStep{table: "users", sql: validateSQL, validates: validates})
 	assert.True(t, budget.retryable, "lock contention can subside before the next retry")
 	assert.True(t, budget.lockBudget)
 
-	dropped := classifyApplyFailure(connection, "users", validates)
+	dropped := classifyApplyFailure(connection, failedStep{table: "users", sql: validateSQL, validates: validates})
 	assert.True(t, dropped.retryable, "a connection can come back before the next retry")
 	assert.Equal(t, "PostgreSQL schema change failed; see server logs", dropped.detail)
 }
@@ -1862,7 +1864,7 @@ func TestClassifyApplyFailureRaisedByDatabaseCode(t *testing.T) {
 	for _, code := range []string{sqlstateRaiseException, sqlstateAssertFailure} {
 		raised := fmt.Errorf("execute: %w", &pgconn.PgError{Code: code, Message: "DROP TABLE is blocked by the DBA policy"})
 
-		failure := classifyApplyFailure(raised, "orders", nil)
+		failure := classifyApplyFailure(raised, failedStep{table: "orders"})
 
 		assert.False(t, failure.retryable, code)
 		assert.Equal(t, `a trigger or function in the database refused the statement on "orders" (SQLSTATE `+code+
@@ -1904,7 +1906,7 @@ func TestInvalidIndexBuildRaisedByDatabaseCodeIsTerminal(t *testing.T) {
 // A failure no classifier recognizes stays retryable and names the server's
 // SQLSTATE when it has one, never the server's message.
 func TestClassifyApplyFailureNamesAnUnclassifiedSQLSTATE(t *testing.T) {
-	failure := classifyApplyFailure(fmt.Errorf("execute: %w", &pgconn.PgError{Code: "XX000", Message: "internal detail"}), "orders", nil)
+	failure := classifyApplyFailure(fmt.Errorf("execute: %w", &pgconn.PgError{Code: "XX000", Message: "internal detail"}), failedStep{table: "orders"})
 
 	assert.True(t, failure.retryable)
 	assert.Equal(t, "PostgreSQL schema change failed (SQLSTATE XX000); see server logs", failure.detail)
@@ -1916,7 +1918,7 @@ func TestClassifyApplyFailureNamesAnUnclassifiedSQLSTATE(t *testing.T) {
 func TestClassifyApplyFailureMissingGrant(t *testing.T) {
 	err := fmt.Errorf("add foreign key: %w", &pgconn.PgError{Code: "42501", Message: "permission denied for table users"})
 
-	failure := classifyApplyFailure(err, "orders", nil)
+	failure := classifyApplyFailure(err, failedStep{table: "orders"})
 
 	assert.True(t, failure.retryable)
 	assert.Equal(t, `the engine role lacks a privilege the statement on "orders" needs, such as REFERENCES on the table a foreign key references; the server log names it; grant it, then retry`, failure.detail)
@@ -1938,19 +1940,19 @@ func TestClassifyApplyFailureDependentObjects(t *testing.T) {
 	}
 
 	t.Run("names the dependents", func(t *testing.T) {
-		failure := classifyApplyFailure(refusal("publication of table orders in publication orders_pub depends on column amt of table orders\nview order_totals depends on column amt of table orders"), "orders", nil)
+		failure := classifyApplyFailure(refusal("publication of table orders in publication orders_pub depends on column amt of table orders\nview order_totals depends on column amt of table orders"), failedStep{table: "orders"})
 		assert.False(t, failure.retryable, "the dependency stays until someone removes it")
 		assert.Equal(t, `other objects depend on what the statement on "orders" drops: publication of table orders in publication orders_pub depends on column amt of table orders, view order_totals depends on column amt of table orders; remove the dependency, then apply again`, failure.detail)
 	})
 
 	t.Run("cuts a long list", func(t *testing.T) {
-		failure := classifyApplyFailure(refusal(strings.Repeat("view v depends on column amt of table orders\n", 20)), "orders", nil)
+		failure := classifyApplyFailure(refusal(strings.Repeat("view v depends on column amt of table orders\n", 20)), failedStep{table: "orders"})
 		assert.Contains(t, failure.detail, "…; remove the dependency, then apply again")
 		assert.Less(t, len([]rune(failure.detail)), maxDependentObjectsDetailLen+120)
 	})
 
 	t.Run("points at the server log without a list", func(t *testing.T) {
-		failure := classifyApplyFailure(refusal(""), "orders", nil)
+		failure := classifyApplyFailure(refusal(""), failedStep{table: "orders"})
 		assert.False(t, failure.retryable)
 		assert.Equal(t, `other objects depend on what the statement on "orders" drops, such as a publication that names the column; the server log names them; remove the dependency, then apply again`, failure.detail)
 	})
@@ -4171,7 +4173,7 @@ func TestRecoveryFailureDetailNamesTheAbandonedIndex(t *testing.T) {
 	t.Run("lost proof lock stays retryable and names the index before the lock remedy", func(t *testing.T) {
 		err := wrap(&executor.BudgetError{Cause: executor.CauseLock, Budget: 5 * time.Second})
 		require.Nil(t, classifyRefusal(err, "orders"), "a lock budget lost during recovery is operational")
-		failure := classifyApplyFailure(err, "orders", nil)
+		failure := classifyApplyFailure(err, failedStep{table: "orders"})
 		assert.True(t, failure.retryable)
 		assert.True(t, failure.lockBudget)
 		detail := recoveryContextDetail(err, failure.detail)
@@ -4608,38 +4610,131 @@ func TestOnlyAConcurrentIndexBuildSetsTheApplyPercent(t *testing.T) {
 	}
 }
 
-// TestBrokenCheckDetailNamesOnlyTheValidatedConstraint proves the
-// broken-rows detail is given only when the failed step validates the check
-// the server names. A check violation from a step that validates nothing, or
-// one naming a different constraint than the step validates, is not about
-// the rows the validation checks, so it falls through to the generic
-// failure. The detail is built from the constraint name, never the server's
-// message, which can quote row values.
-func TestBrokenCheckDetailNamesOnlyTheValidatedConstraint(t *testing.T) {
+// A check violation gets the broken-rows detail only when the failed step
+// validates the check the server names. A check violation from a step that
+// validates nothing, or one naming a different constraint than the step
+// validates, is not about the rows the validation checks, so it falls through
+// to the generic failure. The detail is built from the constraint name and
+// the reviewed definition, never the server's message, which can quote row
+// values.
+func TestFindViolatingRowsNamesOnlyTheValidatedCheck(t *testing.T) {
 	violation := &pgconn.PgError{
 		Code:           sqlstateCheckViolation,
-		ConstraintName: "accounts_display_name_not_null_check",
-		Message:        `check constraint "accounts_display_name_not_null_check" of relation "accounts" is violated by some row`,
-		Detail:         "Failing row contains (2, null).",
+		ConstraintName: "accounts_balance_check",
+		Message:        `check constraint "accounts_balance_check" of relation "accounts" is violated by some row`,
+		Detail:         "Failing row contains (2, -5).",
 	}
-	validates := &schemadiff.ConstraintValidation{Constraint: "accounts_display_name_not_null_check"}
+	validates := &schemadiff.ConstraintValidation{Constraint: "accounts_balance_check", Def: "CHECK ((balance >= 0)) NOT VALID"}
+	step := failedStep{schema: "public", table: "accounts", sql: "ALTER TABLE accounts VALIDATE CONSTRAINT accounts_balance_check", validates: validates}
 
-	detail, ok := brokenCheckDetail(fmt.Errorf("validate: %w", violation), "accounts", validates)
+	rows, ok := findViolatingRows(fmt.Errorf("validate: %w", violation), step)
 	require.True(t, ok)
-	assert.Equal(t, `existing rows in "accounts" break check constraint "accounts_display_name_not_null_check"; fix those rows, then apply again`, detail)
+	detail := rowFaultDetail(rows, step.table)
+	assert.Equal(t, `existing rows in "accounts" break check constraint "accounts_balance_check"; `+
+		"list them with `SELECT * FROM \"public\".\"accounts\" WHERE NOT (balance >= 0) LIMIT 20`; fix those rows, then apply again", detail)
 	assert.NotContains(t, detail, "Failing row")
+	assert.NotContains(t, detail, "-5")
 
-	_, ok = brokenCheckDetail(violation, "accounts", nil)
+	_, ok = findViolatingRows(violation, failedStep{table: "accounts", sql: "ALTER TABLE accounts ALTER COLUMN balance TYPE numeric"})
 	assert.False(t, ok, "a step that validates nothing gets no broken-rows detail")
 
-	_, ok = brokenCheckDetail(violation, "accounts", &schemadiff.ConstraintValidation{Constraint: "accounts_other_check"})
+	other := step
+	other.validates = &schemadiff.ConstraintValidation{Constraint: "accounts_other_check", Def: "CHECK ((balance < 100)) NOT VALID"}
+	other.sql = "ALTER TABLE accounts VALIDATE CONSTRAINT accounts_other_check"
+	_, ok = findViolatingRows(violation, other)
 	assert.False(t, ok, "a violation of another constraint is not the validated one")
 
-	_, ok = brokenCheckDetail(&pgconn.PgError{Code: sqlstateForeignKeyViolation, ConstraintName: validates.Constraint}, "accounts", validates)
-	assert.False(t, ok, "only a check violation is a broken check")
-
-	_, ok = brokenCheckDetail(errors.New("connection reset"), "accounts", validates)
+	_, ok = findViolatingRows(errors.New("connection reset"), step)
 	assert.False(t, ok, "an error that is not a server error is not a broken check")
+}
+
+// Each way existing rows can break the constraint or index a step adds names
+// its own fix and, where the reviewed statement gives the key, a bounded query
+// that lists the rows. The query comes from the statement, never from the
+// server's DETAIL, which quotes row values.
+func TestFindViolatingRowsNamesEachFaultAndItsRows(t *testing.T) {
+	cases := []struct {
+		name   string
+		err    *pgconn.PgError
+		step   failedStep
+		detail string
+	}{
+		{
+			name: "duplicates under a unique index",
+			err:  &pgconn.PgError{Code: sqlstateUniqueViolation, ConstraintName: "users_email_key", Detail: "Key (email)=(ada@example.com) is duplicated."},
+			step: failedStep{schema: "app", table: "users", sql: "CREATE UNIQUE INDEX CONCURRENTLY users_email_key ON app.users (lower(email)) WHERE deleted_at IS NULL"},
+			detail: `existing rows in "users" hold duplicate values that unique key "users_email_key" does not allow; ` +
+				"list them with `SELECT (lower(email)), count(*) FROM \"app\".\"users\" WHERE (lower(email)) IS NOT NULL AND (deleted_at IS NULL) GROUP BY (lower(email)) HAVING count(*) > 1 LIMIT 20`; " +
+				"remove or merge the duplicates, then apply again",
+		},
+		{
+			name: "duplicates under a unique key that treats NULLs as equal",
+			err:  &pgconn.PgError{Code: sqlstateUniqueViolation, ConstraintName: "users_team_handle_key"},
+			step: failedStep{schema: "app", table: "users", sql: "ALTER TABLE app.users ADD CONSTRAINT users_team_handle_key UNIQUE NULLS NOT DISTINCT (team_id, handle)"},
+			detail: `existing rows in "users" hold duplicate values that unique key "users_team_handle_key" does not allow; ` +
+				"list them with `SELECT \"team_id\", \"handle\", count(*) FROM \"app\".\"users\" GROUP BY \"team_id\", \"handle\" HAVING count(*) > 1 LIMIT 20`; " +
+				"remove or merge the duplicates, then apply again",
+		},
+		{
+			name: "rows that reference a missing parent",
+			err:  &pgconn.PgError{Code: sqlstateForeignKeyViolation, ConstraintName: "orders_user_id_fkey", Detail: `Key (user_id)=(99) is not present in table "users".`},
+			step: failedStep{schema: "app", table: "orders", sql: "ALTER TABLE app.orders VALIDATE CONSTRAINT orders_user_id_fkey",
+				validates: &schemadiff.ConstraintValidation{Constraint: "orders_user_id_fkey", Def: "FOREIGN KEY (user_id) REFERENCES app.users(id) NOT VALID"}},
+			detail: `existing rows in "orders" reference rows missing from "app"."users", so they break foreign key "orders_user_id_fkey"; ` +
+				"list them with `SELECT c.\"user_id\" FROM \"app\".\"orders\" c WHERE c.\"user_id\" IS NOT NULL AND NOT EXISTS (SELECT FROM \"app\".\"users\" p WHERE p.\"id\" = c.\"user_id\") LIMIT 20`; " +
+				"add the missing rows or change the references, then apply again",
+		},
+		{
+			name: "MATCH FULL rows with a partly NULL key",
+			err:  &pgconn.PgError{Code: sqlstateForeignKeyViolation, ConstraintName: "lines_order_fkey", Detail: matchFullMixedNullsDetail},
+			step: failedStep{schema: "app", table: "lines", sql: "ALTER TABLE app.lines ADD CONSTRAINT lines_order_fkey FOREIGN KEY (shop_id, order_id) REFERENCES app.orders (shop_id, id) MATCH FULL"},
+			detail: `existing rows in "lines" set some but not all columns of foreign key "lines_order_fkey", which MATCH FULL does not allow; ` +
+				"list them with `SELECT \"shop_id\", \"order_id\" FROM \"app\".\"lines\" WHERE num_nulls(\"shop_id\", \"order_id\") BETWEEN 1 AND 1 LIMIT 20`; " +
+				"set every column of the key or none of them, then apply again",
+		},
+		{
+			name: "NULLs under the check a SET NOT NULL validates first",
+			err:  &pgconn.PgError{Code: sqlstateCheckViolation, ConstraintName: "users_name_not_null"},
+			step: failedStep{schema: "app", table: "users", sql: "ALTER TABLE app.users VALIDATE CONSTRAINT users_name_not_null",
+				validates: &schemadiff.ConstraintValidation{Constraint: "users_name_not_null", Def: "CHECK ((name IS NOT NULL)) NOT VALID"}},
+			detail: `existing rows in "users" hold NULL in column "name", which NOT NULL does not allow; ` +
+				"list them with `SELECT * FROM \"app\".\"users\" WHERE \"name\" IS NULL LIMIT 20`; give each of them a value, then apply again",
+		},
+		{
+			name: "NULLs under SET NOT NULL",
+			err:  &pgconn.PgError{Code: sqlstateNotNullViolation, ColumnName: "name"},
+			step: failedStep{schema: "app", table: "users", sql: "ALTER TABLE app.users ALTER COLUMN name SET NOT NULL"},
+			detail: `existing rows in "users" hold NULL in column "name", which NOT NULL does not allow; ` +
+				"list them with `SELECT * FROM \"app\".\"users\" WHERE \"name\" IS NULL LIMIT 20`; give each of them a value, then apply again",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rows, ok := findViolatingRows(fmt.Errorf("apply: %w", tc.err), tc.step)
+			require.True(t, ok)
+			detail := rowFaultDetail(rows, tc.step.table)
+			assert.Equal(t, tc.detail, detail)
+			assert.NotContains(t, detail, "ada@example.com")
+			assert.NotContains(t, detail, "99")
+		})
+	}
+}
+
+// A finder query too long to read, or one that cannot be shown as inline
+// code, is left out rather than cut, since a cut query does not run. The
+// detail still names the fault and the fix.
+func TestFindViolatingRowsLeavesOutAQueryItCannotShow(t *testing.T) {
+	long := strings.Repeat("x", maxViolatingRowsQueryLen)
+	step := failedStep{schema: "app", table: "users", sql: fmt.Sprintf("ALTER TABLE app.users ADD CONSTRAINT users_name_check CHECK (name <> '%s')", long)}
+	rows, ok := findViolatingRows(&pgconn.PgError{Code: sqlstateCheckViolation, ConstraintName: "users_name_check"}, step)
+	require.True(t, ok)
+	assert.Empty(t, rows.query)
+	assert.Equal(t, `existing rows in "users" break check constraint "users_name_check"; fix those rows, then apply again`, rowFaultDetail(rows, step.table))
+
+	step.sql = "ALTER TABLE app.users ADD CONSTRAINT users_name_check CHECK (name <> 'a`b')"
+	rows, ok = findViolatingRows(&pgconn.PgError{Code: sqlstateCheckViolation, ConstraintName: "users_name_check"}, step)
+	require.True(t, ok)
+	assert.Empty(t, rows.query, "a backtick would end the inline code early")
 }
 
 // A size refusal reads in units a person compares at a glance and names the

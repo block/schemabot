@@ -176,6 +176,11 @@ func (c nativeApply) markSingleTransactionStep() {
 	}
 }
 
+// failedStep is the change as a failure on the table's rows explains it.
+func (c nativeApply) failedStep() failedStep {
+	return failedStep{schema: c.namespace, table: c.table, sql: c.sql, validates: c.validates}
+}
+
 // durationBoundedValidation reports whether the change validates a NOT VALID
 // constraint. The scan takes SHARE UPDATE EXCLUSIVE and rewrites nothing, so
 // reads and writes continue through it however long it runs: it is bounded by
@@ -656,7 +661,7 @@ func (e *Engine) runOptimisticApply(ctx context.Context, conn targetConn, change
 			"namespace", change.namespace, "table", change.table,
 			"index_schema", invalidErr.Schema, "index", invalidErr.Index, "error", err)
 		result := progressResult(engine.StateFailed, "failed", started, change,
-			invalidIndexDetail(invalidErr))
+			withDuplicateRows(invalidIndexDetail(invalidErr), invalidErr, change.failedStep()))
 		result.Retryable = invalidIndexRetryable(invalidErr)
 		publish(result)
 		return
@@ -670,11 +675,15 @@ func (e *Engine) runOptimisticApply(ctx context.Context, conn targetConn, change
 		// because it is published to GitHub.
 		logger.Warn("PostgreSQL schema change refused",
 			append([]any{"namespace", change.namespace, "table", change.table, "reason", r.reason, "error", err}, catalogErrorLogAttrs(err)...)...)
-		publish(progressResult(engine.StateFailed, "refused", started, change, recoveryContextDetail(err, r.detail)))
+		detail := recoveryContextDetail(err, r.detail)
+		if errors.As(err, &invalidErr) {
+			detail = withDuplicateRows(detail, invalidErr, change.failedStep())
+		}
+		publish(progressResult(engine.StateFailed, "refused", started, change, detail))
 		return
 	}
 
-	failure := classifyApplyFailure(err, change.table, change.validates)
+	failure := classifyApplyFailure(err, change.failedStep())
 	failure.detail = recoveryContextDetail(err, failure.detail)
 	switch {
 	case failure.committedPrefix:
@@ -716,7 +725,8 @@ type applyFailure struct {
 // blocked would falsely tell the operator retrying cannot succeed. validates
 // is the plan's record of the constraint the failed step validates, or nil
 // when the step validates none.
-func classifyApplyFailure(err error, table string, validates *schemadiff.ConstraintValidation) applyFailure {
+func classifyApplyFailure(err error, step failedStep) applyFailure {
+	table := step.table
 	if detail, committed := committedCreatePrefixDetail(err, table); committed {
 		return applyFailure{detail: detail, committedPrefix: true}
 	}
@@ -742,14 +752,8 @@ func classifyApplyFailure(err error, table string, validates *schemadiff.Constra
 	// an answer that cannot change. A constraint the apply added is then
 	// dropped, so the re-apply after the data fix plans it again; one the
 	// table already had stays, and the re-apply resumes at its validation.
-	if detail, ok := brokenForeignKeyDetail(err, table); ok {
-		return applyFailure{detail: detail}
-	}
-	if detail, ok := brokenCheckDetail(err, table, validates); ok {
-		return applyFailure{detail: detail}
-	}
-	if detail, ok := duplicateKeyDetail(err, table); ok {
-		return applyFailure{detail: detail}
+	if rows, ok := findViolatingRows(err, step); ok {
+		return applyFailure{detail: rowFaultDetail(rows, table)}
 	}
 	// A table at the column limit stays there until someone rebuilds it, so
 	// every retry of a column add meets the same limit.
@@ -928,67 +932,48 @@ func dependentObjectsDetail(err error, table string) (string, bool) {
 // that existing rows do not satisfy.
 const sqlstateForeignKeyViolation = "23503"
 
-// brokenForeignKeyDetail names the foreign key whose validation failed on
-// existing rows. A new apply finishes it once the owner fixes the rows. The
-// drive removes the key when this apply added it NOT VALID, and leaves one
-// that was already on the table, so the detail does not say the key stays:
-// the apply log says what became of it. The detail is built from the server's
-// typed fields, never its message, because the message quotes the offending
-// row's values.
-func brokenForeignKeyDetail(err error, table string) (string, bool) {
-	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) || pgErr.Code != sqlstateForeignKeyViolation {
-		return "", false
-	}
-	return sanitizeReasonText(fmt.Sprintf(
-		"existing rows in %s break foreign key %s; fix those rows, then apply again",
-		quoteName(table), quoteName(pgErr.ConstraintName))), true
-}
-
 // sqlstateCheckViolation is the SQLSTATE the server raises when a row breaks
 // a check constraint, which for a validation step means existing rows do not
 // satisfy the constraint the plan added NOT VALID.
 const sqlstateCheckViolation = "23514"
-
-// brokenCheckDetail names the check constraint whose validation failed on
-// existing rows. It applies only when the failed step validates the
-// constraint the server names. A new apply finishes it once the owner fixes
-// the rows. For the helper check a SET NOT NULL validates, those are the rows
-// that hold NULL in the column, and the drive removes the helper when this
-// apply added it, so the detail does not say the constraint stays: the apply
-// log says what became of it. The detail is built from the server's typed
-// fields, never its message, because the message can quote row values.
-func brokenCheckDetail(err error, table string, validates *schemadiff.ConstraintValidation) (string, bool) {
-	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) || pgErr.Code != sqlstateCheckViolation {
-		return "", false
-	}
-	if validates == nil || pgErr.ConstraintName != validates.Constraint {
-		return "", false
-	}
-	return sanitizeReasonText(fmt.Sprintf(
-		"existing rows in %s break check constraint %s; fix those rows, then apply again",
-		quoteName(table), quoteName(pgErr.ConstraintName))), true
-}
 
 // sqlstateUniqueViolation is the SQLSTATE the server raises when rows hold
 // duplicate values a unique key does not allow, which for a schema change
 // means adding a unique constraint that existing rows break.
 const sqlstateUniqueViolation = "23505"
 
-// duplicateKeyDetail names the unique key that existing rows break. The
-// statement that adds the key runs in one transaction, so it leaves nothing
-// behind, and a new apply adds the key once the owner removes or merges the
-// duplicates. The detail is built from the server's typed fields, never its
-// message or detail, because those quote the duplicated values.
-func duplicateKeyDetail(err error, table string) (string, bool) {
-	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) || pgErr.Code != sqlstateUniqueViolation {
-		return "", false
+// rowFaultDetail says how existing rows broke the constraint or index the
+// step adds or validates, how to list them, and what to change. A new apply
+// finishes the step once the owner fixes the rows. The drive removes a
+// constraint this apply added NOT VALID and leaves one that was already on
+// the table, so the detail does not say the constraint stays: the apply log
+// says what became of it. The detail is built from the server's typed fields
+// and the reviewed statement, never the server's message or DETAIL, because
+// those quote the offending rows' values.
+func rowFaultDetail(rows violatingRows, table string) string {
+	var cause, fix string
+	switch rows.fault {
+	case rowFaultDuplicateKey:
+		cause = fmt.Sprintf("existing rows in %s hold duplicate values that unique key %s does not allow", quoteName(table), quoteName(rows.constraint))
+		fix = "remove or merge the duplicates, then apply again"
+	case rowFaultMissingParent:
+		if rows.parent != "" {
+			cause = fmt.Sprintf("existing rows in %s reference rows missing from %s, so they break foreign key %s", quoteName(table), rows.parent, quoteName(rows.constraint))
+		} else {
+			cause = fmt.Sprintf("existing rows in %s break foreign key %s: they reference rows that do not exist", quoteName(table), quoteName(rows.constraint))
+		}
+		fix = "add the missing rows or change the references, then apply again"
+	case rowFaultMixedNullKey:
+		cause = fmt.Sprintf("existing rows in %s set some but not all columns of foreign key %s, which MATCH FULL does not allow", quoteName(table), quoteName(rows.constraint))
+		fix = "set every column of the key or none of them, then apply again"
+	case rowFaultFailedCheck:
+		cause = fmt.Sprintf("existing rows in %s break check constraint %s", quoteName(table), quoteName(rows.constraint))
+		fix = "fix those rows, then apply again"
+	case rowFaultNullColumn:
+		cause = fmt.Sprintf("existing rows in %s hold NULL in column %s, which NOT NULL does not allow", quoteName(table), quoteName(rows.column))
+		fix = "give each of them a value, then apply again"
 	}
-	return sanitizeReasonText(fmt.Sprintf(
-		"existing rows in %s hold duplicate values that unique key %s does not allow; remove or merge the duplicates, then apply again",
-		quoteName(table), quoteName(pgErr.ConstraintName))), true
+	return sanitizeReasonText(cause + rows.findThem() + "; " + fix)
 }
 
 // sqlstateTooManyColumns is the SQLSTATE of a statement that would give a
@@ -1345,6 +1330,20 @@ func quarantinedNames(skipped []executor.QuarantinedIndex) string {
 		names = append(names, quoteName(entry.Schema, entry.Index))
 	}
 	return strings.Join(names, ", ")
+}
+
+// withDuplicateRows adds to an index build's failure the query that lists
+// the duplicate keys, when the build failed because existing rows duplicate
+// the key of the unique index it builds.
+func withDuplicateRows(detail string, invalidErr *executor.InvalidIndexError, step failedStep) string {
+	if invalidErr.Code() != executor.CodeDataFault {
+		return detail
+	}
+	rows, ok := findViolatingRows(invalidErr.Build, step)
+	if !ok || rows.fault != rowFaultDuplicateKey || rows.query == "" {
+		return detail
+	}
+	return sanitizeReasonText(detail + rows.findThem())
 }
 
 // dataFaultRows says how the rows broke the index, by the SQLSTATE the
