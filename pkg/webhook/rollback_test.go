@@ -15,6 +15,7 @@ import (
 
 	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/engine"
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/webhook/action"
@@ -486,6 +487,31 @@ func TestRollbackPlanCommentData_ListsUnsafeChanges(t *testing.T) {
 	assert.NotContains(t, templates.RenderRollbackPlanComment(safe), "unsafe")
 }
 
+// A rollback plan whose reverse statement runs as direct execution names the
+// table and the planner's reason on the rollback plan comment, as the apply
+// plan comment does, so rollback-confirm consents to a plan that showed it.
+func TestRollbackPlanCommentData_DisclosesDirectExecution(t *testing.T) {
+	apply := &storage.Apply{ApplyIdentifier: "apply_5d2e8a", Database: "orders", Environment: "staging", DatabaseType: "mysql"}
+	restoreKey := &apitypes.TableChangeResponse{TableName: "users", Namespace: "orders", ChangeType: "alter",
+		DDL:           "ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`)",
+		ExecutionMode: engine.ExecutionModeDirect, ModeReason: "the table has ~1,240 rows"}
+	addNote := &apitypes.TableChangeResponse{TableName: "orders", Namespace: "orders", ChangeType: "alter",
+		DDL: "ALTER TABLE `orders` ADD COLUMN `note` varchar(255)"}
+	planResp := &apitypes.PlanResponse{
+		PlanID:  "plan_rb_direct",
+		Changes: []*apitypes.SchemaChangeResponse{{Namespace: "orders", TableChanges: []*apitypes.TableChangeResponse{restoreKey, addNote}}},
+	}
+
+	data := (&Handler{}).rollbackPlanCommentData(apply, planResp, "testuser")
+	require.Len(t, data.DirectChanges, 1)
+	assert.Equal(t, "users", data.DirectChanges[0].Table)
+	assert.Equal(t, "the table has ~1,240 rows", data.DirectChanges[0].Reason)
+
+	body := templates.RenderRollbackPlanComment(data)
+	assert.Contains(t, body, "⚙️ **Direct execution**: 1 change will run as native MySQL DDL, not through Spirit")
+	assert.Contains(t, body, "- `users`: the table has \\~1,240 rows")
+}
+
 // A rollback that drops a column on every shard carries the drop both on the
 // namespace-level view and on each shard row. The comment lists it once, from
 // the shard rows, rather than counting the collapsed duplicate as a second
@@ -506,6 +532,35 @@ func TestPlanUnsafeChangesListsAUniformShardDropOnce(t *testing.T) {
 	require.Len(t, unsafe, 1)
 	assert.Equal(t, "orders", unsafe[0].Table)
 	assert.Equal(t, []string{"-80", "80-"}, unsafe[0].Shards)
+}
+
+// A rollback plan with a direct change on one shard of a sharded namespace and
+// a direct change in an unsharded namespace discloses both, so the operator
+// sees every table whose writes will block before confirming.
+func TestPlanDirectChangesListsEveryNamespaceOfAMixedPlan(t *testing.T) {
+	events := &apitypes.TableChangeResponse{TableName: "events", Namespace: "commerce", ChangeType: "alter",
+		ExecutionMode: "direct", ModeReason: "the table has ~1,240 rows"}
+	codes := &apitypes.TableChangeResponse{TableName: "codes", Namespace: "lookup", ChangeType: "alter",
+		ExecutionMode: "direct", ModeReason: "the table has ~300 rows"}
+	planResp := &apitypes.PlanResponse{
+		PlanID: "plan_rb_mixed_direct",
+		Changes: []*apitypes.SchemaChangeResponse{
+			{Namespace: "commerce", TableChanges: []*apitypes.TableChangeResponse{events}},
+			{Namespace: "lookup", TableChanges: []*apitypes.TableChangeResponse{codes}},
+		},
+		Shards: []*apitypes.ShardPlanResponse{
+			{Namespace: "commerce", Shard: "-80", Changes: []*apitypes.TableChangeResponse{events}},
+			{Namespace: "commerce", Shard: "80-"},
+		},
+	}
+
+	direct := planDirectChanges(planResp)
+	require.Len(t, direct, 2)
+	assert.Equal(t, "events", direct[0].Table)
+	assert.Equal(t, []string{"-80"}, direct[0].Shards)
+	assert.Equal(t, "codes", direct[1].Table)
+	assert.Equal(t, "the table has ~300 rows", direct[1].Reason)
+	assert.Empty(t, direct[1].Shards)
 }
 
 // A rollback whose stored plan removes a vindex is refused without

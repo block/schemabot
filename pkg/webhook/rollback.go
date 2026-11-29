@@ -408,7 +408,9 @@ func (h *Handler) rollbackPlanCommentData(apply *storage.Apply, planResp *apityp
 
 // rollbackCommentData builds the comment data for a rollback plan, naming every
 // unsafe change it carries, a divergent shard's included, so the change an
-// operator consents to with --allow-unsafe is one the comment showed.
+// operator consents to with --allow-unsafe is one the comment showed. It names
+// every change that runs as direct execution too, since rollback-confirm runs
+// those as native DDL that blocks writes and cannot be reverted.
 func (h *Handler) rollbackCommentData(database, dbType, environment, sourceApplyID string, planResp *apitypes.PlanResponse, requestedBy string) templates.PlanCommentData {
 	commentData := templates.PlanCommentData{
 		Database:         database,
@@ -425,6 +427,7 @@ func (h *Handler) rollbackCommentData(database, dbType, environment, sourceApply
 	}
 
 	commentData.Changes = rollbackKeyspaceChanges(planResp.Changes)
+	commentData.DirectChanges = planDirectChanges(planResp)
 	if unsafe := planUnsafeChanges(planResp); len(unsafe) > 0 {
 		commentData.HasUnsafeChanges = true
 		commentData.UnsafeChanges = unsafe
