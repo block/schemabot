@@ -2328,6 +2328,12 @@ history. With `apply_id`, the database in the path must be the apply's
 database; anything else returns `400` with `error_code` `invalid_request`,
 naming the apply's database.
 
+When the server sets `storage_retention.apply_logs`, the storage retention pass
+deletes the entries of an apply that settled longer ago than that window, so
+such an apply also returns an empty `logs` list, the same as one that never
+logged. Its state and history are unchanged. See
+[Apply log window](configuration.md#apply-log-window).
+
 The database-independent route, `GET /api/logs?apply_id=apply-example-73`,
 returns the same shape. The default window is the latest 50 entries, returned
 oldest first. Set `limit` to request a larger window. When `truncated` is true,

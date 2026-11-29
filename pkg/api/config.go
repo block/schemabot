@@ -445,6 +445,12 @@ type StorageRetentionConfig struct {
 	// delivery redeliverable, or than a raised webhook reconcile window; see
 	// serve.Build.
 	WebhookEvents string `yaml:"webhook_events,omitempty"`
+
+	// ApplyLogs is how long the log entries of a settled apply stay after the
+	// apply completed, as a Go duration string (e.g. "2160h"). There is no
+	// default: when it is not set, apply logs are never deleted, even with the
+	// pass enabled.
+	ApplyLogs string `yaml:"apply_logs,omitempty"`
 }
 
 const (
@@ -479,6 +485,13 @@ const (
 	// reconciler reads with its default lookback; a raised lookback is checked
 	// in serve.Build, which is where the lookback is resolved.
 	MinStorageRetentionWebhookEvents = 72 * time.Hour
+
+	// MinStorageRetentionApplyLogs bounds storage_retention.apply_logs from
+	// below. The missing-summary repair re-posts the summary of an apply that
+	// settled within storage.MissingSummaryLookback, folding in its failure
+	// log lines, so a shorter window would delete them before that reader is
+	// done (AV-18).
+	MinStorageRetentionApplyLogs = storage.MissingSummaryLookback
 )
 
 // StorageRetentionEnabled reports whether this process should run the storage
@@ -523,6 +536,26 @@ func (c *ServerConfig) StorageRetentionWebhookEvents() (time.Duration, error) {
 	return window, nil
 }
 
+// StorageRetentionApplyLogs returns how long the log entries of a settled apply
+// are kept, and whether a window is set. There is no default window: when
+// storage_retention.apply_logs is not set it reports false and apply logs are
+// never purged. A window shorter than MinStorageRetentionApplyLogs is refused.
+func (c *ServerConfig) StorageRetentionApplyLogs() (time.Duration, bool, error) {
+	if c.StorageRetention.ApplyLogs == "" {
+		return 0, false, nil
+	}
+	window, err := parsePositiveDuration("storage_retention.apply_logs", c.StorageRetention.ApplyLogs, 0)
+	if err != nil {
+		return 0, false, err
+	}
+	if window < MinStorageRetentionApplyLogs {
+		return 0, false, fmt.Errorf("storage_retention.apply_logs is %s, shorter than the %s the missing-summary repair still reads an apply's failure log lines for; "+
+			"set storage_retention.apply_logs to at least %s",
+			window, MinStorageRetentionApplyLogs, MinStorageRetentionApplyLogs)
+	}
+	return window, true, nil
+}
+
 // StorageRetentionBatchSize returns how many rows one purge delete removes,
 // falling back to the default when not configured.
 func (c *ServerConfig) StorageRetentionBatchSize() (int, error) {
@@ -553,6 +586,9 @@ func (c *ServerConfig) validateStorageRetention() error {
 		return err
 	}
 	if _, err := c.StorageRetentionWebhookEvents(); err != nil {
+		return err
+	}
+	if _, _, err := c.StorageRetentionApplyLogs(); err != nil {
 		return err
 	}
 	return nil
