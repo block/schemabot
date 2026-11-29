@@ -11,10 +11,18 @@ import (
 
 // RenderLeftConstraints renders the section of a PR summary that names each
 // constraint a cancelled schema change added and could not remove: what it
-// does to writes, whether SchemaBot still retries the drop, and the statement
-// that drops it. It renders nothing when the change left nothing.
-func RenderLeftConstraints(left []apitypes.LeftConstraint) string {
-	notices := presentation.ReadLeftConstraints(left, inlineCode)
+// does to writes, whether SchemaBot was still retrying the drop, and the
+// statement that drops it. The summary is posted once and not refreshed, so
+// it reads as of when it was posted. nameDeployment names each constraint's
+// deployment, for an apply that ran on more than one. It renders nothing when
+// the change left nothing.
+func RenderLeftConstraints(left []apitypes.LeftConstraint, nameDeployment bool) string {
+	notices := presentation.ReadLeftConstraints(left, presentation.LeftConstraintView{
+		Code:           inlineCode,
+		Text:           escapeInlineMarkdown,
+		NameDeployment: nameDeployment,
+		Snapshot:       true,
+	})
 	if len(notices) == 0 {
 		return ""
 	}

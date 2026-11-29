@@ -92,6 +92,13 @@ func controlRejectionSection(ctx context.Context, stor storage.Storage, logger c
 	return renderControlRejections(loadControlRejections(ctx, stor, logger, apply), logger, apply, baseBody)
 }
 
+// namesDeployments reports whether a summary names the deployment of each
+// constraint a cancelled schema change left: when the apply ran on more than
+// one, and when its operations could not be read, so the summary cannot tell.
+func namesDeployments(ops []*storage.ApplyOperation, opsErr error) bool {
+	return opsErr != nil || len(ops) > 1
+}
+
 // leftConstraintsSection returns the rendered section naming the constraints
 // a cancelled schema change left, or nothing when the comment has no room for
 // it under the GitHub comment size limit. The apply log names the same

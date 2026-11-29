@@ -203,6 +203,7 @@ func (m WatchModel) writeMultiDeploymentOutcome(b *strings.Builder, model presen
 		b.WriteString(templates.FormatApplyFailedHeadline() + outcomeCounts(model, groups) + "\n")
 	case state.IsState(model.State, state.Apply.Cancelled):
 		b.WriteString("🚫 Schema change cancelled" + outcomeCounts(model, groups) + "\n")
+		m.writeLeftConstraints(b, true)
 	case state.IsState(model.State, state.Apply.Reverted):
 		b.WriteString("↩️ Schema change reverted" + outcomeCounts(model, groups) + "\n")
 	}

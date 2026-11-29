@@ -21,23 +21,42 @@ type LeftConstraintNotice struct {
 	Removal string
 }
 
+// LeftConstraintView is how a surface renders the constraints a cancelled
+// schema change left.
+type LeftConstraintView struct {
+	// Code formats an identifier for the surface, such as wrapping it in
+	// backticks for markdown. It is applied to the constraint, table, and
+	// deployment names.
+	Code func(string) string
+	// Text makes engine-supplied prose safe for the surface, such as
+	// escaping markdown. It is applied to the constraint's effect and to why
+	// SchemaBot stopped retrying, after they are collapsed to one line.
+	Text func(string) string
+	// NameDeployment names each constraint's deployment, for an apply that
+	// ran on more than one or whose deployments the surface cannot tell.
+	NameDeployment bool
+	// Snapshot marks a surface that is written once and not refreshed, such
+	// as a posted PR summary. It reads as of when it was written, since a
+	// retry may drop the constraint afterwards.
+	Snapshot bool
+}
+
 // ReadLeftConstraints reads what a cancelled schema change left on the
-// target. code formats an identifier for the surface, such as wrapping it in
-// backticks for markdown; it is applied to the constraint, table, and
-// deployment names. A headline names the deployment only when the
-// constraints are on more than one, since otherwise the apply already says
-// where it ran.
-func ReadLeftConstraints(left []apitypes.LeftConstraint, code func(string) string) []LeftConstraintNotice {
-	nameDeployment := spansDeployments(left)
+// target, as view renders it.
+func ReadLeftConstraints(left []apitypes.LeftConstraint, view LeftConstraintView) []LeftConstraintNotice {
 	notices := make([]LeftConstraintNotice, 0, len(left))
 	for _, c := range left {
-		where := code(c.Table)
-		if nameDeployment {
-			where = fmt.Sprintf("%s on deployment %s", code(c.Table), code(c.Deployment))
+		where := view.Code(c.Table)
+		if view.NameDeployment {
+			where = fmt.Sprintf("%s on deployment %s", view.Code(c.Table), view.Code(c.Deployment))
 		}
-		status, action := leftConstraintStatus(c)
+		verb := "is still on"
+		if view.Snapshot {
+			verb = "was left on"
+		}
+		status, action := leftConstraintStatus(c, view)
 		notices = append(notices, LeftConstraintNotice{
-			Headline:    fmt.Sprintf("Constraint %s is still on %s and %s. The cancelled schema change added it.", code(c.Name), where, oneLine(c.Effect)),
+			Headline:    fmt.Sprintf("Constraint %s %s %s and %s. The cancelled schema change added it.", view.Code(c.Name), verb, where, view.Text(oneLine(c.Effect))),
 			Status:      status,
 			ActionLabel: action,
 			Removal:     c.Removal,
@@ -47,31 +66,28 @@ func ReadLeftConstraints(left []apitypes.LeftConstraint, code func(string) strin
 }
 
 // leftConstraintStatus says whether SchemaBot still retries dropping c, and
-// how to introduce the statement that drops it now.
-func leftConstraintStatus(c apitypes.LeftConstraint) (status, action string) {
+// how to introduce the statement that drops it. A snapshot says what was
+// true when it was written and asks the reader to drop the constraint only
+// if it is still there.
+func leftConstraintStatus(c apitypes.LeftConstraint, view LeftConstraintView) (status, action string) {
 	if !c.Retrying {
 		status = "SchemaBot stopped retrying the drop."
 		if reason := oneLine(c.StoppedBecause); reason != "" {
-			status = fmt.Sprintf("SchemaBot stopped retrying the drop because %s.", strings.TrimSuffix(reason, "."))
+			status = fmt.Sprintf("SchemaBot stopped retrying the drop because %s.", view.Text(strings.TrimSuffix(reason, ".")))
+		}
+		if view.Snapshot {
+			return status, "If it is still there, drop it with:"
 		}
 		return status, "Drop it with:"
 	}
-	status = "SchemaBot retries dropping it until the drop succeeds."
+	next := ""
 	if at, err := time.Parse(time.RFC3339, c.NextAttemptAt); err == nil {
-		status = fmt.Sprintf("SchemaBot retries dropping it until the drop succeeds, next at %s.", at.UTC().Format("15:04 UTC"))
+		next = ", next at " + at.UTC().Format("15:04 UTC")
 	}
-	return status, "To drop it now:"
-}
-
-// spansDeployments reports whether the constraints are on more than one
-// deployment.
-func spansDeployments(left []apitypes.LeftConstraint) bool {
-	for _, c := range left {
-		if c.Deployment != left[0].Deployment {
-			return true
-		}
+	if view.Snapshot {
+		return fmt.Sprintf("When this was posted, SchemaBot was retrying the drop%s.", next), "If it is still there and you cannot wait, drop it with:"
 	}
-	return false
+	return fmt.Sprintf("SchemaBot retries dropping it until the drop succeeds%s.", next), "To drop it now:"
 }
 
 // oneLine collapses s to one line of printable text.

@@ -1125,7 +1125,7 @@ func (o *CommentObserver) summaryCommentFromOps(ctx context.Context, apply *stor
 	}
 	stoppedByFreeze := api.StoppedByFreeze(ctx, o.stor, o.logger, apply)
 	rejections := loadControlRejections(ctx, o.stor, o.logger, apply)
-	leftConstraints := templates.RenderLeftConstraints(api.LeftConstraints(ctx, o.stor, o.logger, apply))
+	leftConstraints := templates.RenderLeftConstraints(api.LeftConstraints(ctx, o.stor, o.logger, apply), namesDeployments(ops, opsErr))
 	renderBody := func(apply *storage.Apply) string {
 		var body string
 		if opsErr != nil {

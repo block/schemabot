@@ -184,6 +184,7 @@ func (m WatchModel) progressSections() (string, string) {
 		f.WriteString("\n\n")
 		f.WriteString("🚫 Schema change cancelled.\n")
 		f.WriteString("The deploy request has been cancelled. Start a new apply to retry.\n")
+		m.writeLeftConstraints(&f, false)
 	case state.IsState(m.state, state.Apply.Reverted):
 		f.WriteString("\n\n")
 		f.WriteString("↩️ Schema change reverted.\n")
@@ -449,4 +450,16 @@ func (m WatchModel) detachedView() string {
 		fmt.Fprintf(&b, "Find apply:  %s\n", cliname.Command("status", "-d", m.database, "-e", m.environment))
 	}
 	return b.String()
+}
+
+// writeLeftConstraints writes each constraint a cancelled schema change
+// added and could not remove, wrapped to the window. nameDeployment names
+// each constraint's deployment, for an apply that ran on more than one.
+func (m WatchModel) writeLeftConstraints(b *strings.Builder, nameDeployment bool) {
+	for _, notice := range templates.LeftConstraintsText(m.leftConstraints, nameDeployment) {
+		b.WriteString("\n")
+		for line := range strings.SplitSeq(notice, "\n") {
+			b.WriteString(m.wrapToWindow(line) + "\n")
+		}
+	}
 }
