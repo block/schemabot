@@ -4,6 +4,7 @@
 
 ## Table of Contents
 
+- [Before You Start](#before-you-start)
 - [1. Create a GitHub App](#1-create-a-github-app)
 - [2. Generate a Private Key](#2-generate-a-private-key)
 - [3. Install the App](#3-install-the-app)
@@ -21,6 +22,18 @@
 
 This guide walks through creating a GitHub App, configuring SchemaBot to receive webhooks, and adding the `schemabot.yaml` config to your repositories.
 
+If you already ran [`schemabot init`](init.md), you can try the PR workflow from your laptop before deploying anything. Start with [Before You Start](#before-you-start), then follow the steps in order; each one says what changes for a laptop.
+
+## Before You Start
+
+1. **Put your schema directory on GitHub.** SchemaBot reads `schemabot.yaml` and the schema files from the PR branch, so the directory `init` wrote (`schema/` by default) must be in a GitHub repository you can install an App on.
+2. **Get a webhook URL.** GitHub delivers PR comments to SchemaBot's `POST /webhook` endpoint.
+   - **On a laptop**, use [smee.io](https://smee.io), which GitHub [recommends](https://docs.github.com/en/webhooks/using-webhooks/handling-webhook-deliveries#setup) for webhook development. Open https://smee.io, click **Start a new channel**, and keep the channel URL for step 1. Then forward the channel to SchemaBot, and leave this running:
+     ```bash
+     npx smee-client --url https://smee.io/your-channel --target http://localhost:8080/webhook
+     ```
+   - **On a deployed server**, use its public URL, `https://your-domain.com/webhook`. See [Webhook Ingress](#webhook-ingress).
+
 ## 1. Create a GitHub App
 
 Go to **Settings > Developer settings > GitHub Apps > New GitHub App** ([direct link](https://github.com/settings/apps/new)).
@@ -30,7 +43,7 @@ Go to **Settings > Developer settings > GitHub Apps > New GitHub App** ([direct 
 | Field | Value |
 |-------|-------|
 | **GitHub App name** | `SchemaBot` (or your preferred name) |
-| **Homepage URL** | Your SchemaBot deployment URL |
+| **Homepage URL** | Your SchemaBot deployment URL, or the repository URL when trying it from a laptop |
 | **Description** | Declarative schema change orchestration via PR comments |
 
 ### Webhook
@@ -38,7 +51,7 @@ Go to **Settings > Developer settings > GitHub Apps > New GitHub App** ([direct 
 | Field | Value |
 |-------|-------|
 | **Active** | Checked |
-| **Webhook URL** | `https://your-domain.com/webhook` |
+| **Webhook URL** | Your smee channel URL on a laptop, or `https://your-domain.com/webhook` |
 | **Webhook secret** | Generate a random secret (save it for later) |
 
 Generate a webhook secret:
@@ -107,7 +120,22 @@ You can restrict it to specific repositories or grant access to all repositories
 
 ## 4. Configure SchemaBot
 
-Add the `github:` section to your SchemaBot server config (`config.yaml`):
+**If you ran `schemabot init`**, it already wrote a full server config, with storage and your database, at `~/.schemabot/runtimes/<name>/runtime.yaml` (`ls ~/.schemabot/runtimes/` shows the name). Copy it, and fill in its empty `github:` block:
+
+```bash
+cp ~/.schemabot/runtimes/<name>/runtime.yaml ~/schemabot-server.yaml
+```
+
+```yaml
+github:
+  app-id: "123456"                                # From step 1
+  private-key: "file:/path/to/private-key.pem"    # From step 2
+  webhook-secret: "your-webhook-secret"           # From step 1
+```
+
+Leave the rest as `init` wrote it. That config names one environment, `development`, so the PR commands below use `-e development` where the examples say `-e staging`.
+
+**Otherwise**, add the `github:` section to your SchemaBot server config (`config.yaml`):
 
 ```yaml
 storage:
@@ -142,8 +170,10 @@ For AWS deployments, see [deploy/aws/](../deploy/aws/) which stores credentials 
 
 ## 5. Start SchemaBot
 
+Point `SCHEMABOT_CONFIG_FILE` at the config from step 4:
+
 ```bash
-schemabot serve
+SCHEMABOT_CONFIG_FILE=~/schemabot-server.yaml schemabot serve
 ```
 
 You should see:
@@ -153,7 +183,11 @@ You should see:
 {"level":"INFO","msg":"starting server","port":"8080"}
 ```
 
+If the log says `GitHub App not configured — webhook endpoint disabled` instead, the `github:` block is still empty. On a laptop, keep this running alongside the smee client from [Before You Start](#before-you-start).
+
 ## 6. Add `schemabot.yaml` Config to Your Repository
+
+If you ran `schemabot init`, it already wrote this directory, and [Before You Start](#before-you-start) put it on GitHub. Skip to step 7.
 
 You don't have to write the schema directory by hand. Once the database is registered in the
 server config (step 4), `schemabot onboard -d mydb -e staging -s ./schema` pulls the live
@@ -246,6 +280,8 @@ Open a PR that modifies a schema file, then comment:
 schemabot plan -e staging
 ```
 
+With the config `schemabot init` wrote, comment `schemabot plan -e development`.
+
 SchemaBot will:
 1. React with :eyes: to acknowledge the command
 2. Fetch the `schemabot.yaml` config and schema files from the PR branch
@@ -298,15 +334,7 @@ See [deploy/aws/](../deploy/aws/) for a complete example using App Runner.
 
 If SchemaBot runs on Kubernetes, pods aren't publicly accessible by default. You'll need an ingress path — for example, an API Gateway or reverse proxy in front of an internal load balancer, or an ingress controller like nginx or Traefik with a route to `/webhook`.
 
-For local development and PR testing, [smee.io](https://smee.io) can proxy GitHub webhooks to your machine — [recommended by GitHub](https://docs.github.com/en/webhooks/using-webhooks/handling-webhook-deliveries#setup) for webhook development. This lets you test the full PR workflow (comment `schemabot plan`, receive webhook, process command) without deploying anything:
-
-1. Visit https://smee.io and create a new channel
-2. Temporarily set the GitHub App's **Webhook URL** to the smee channel URL
-3. Run the smee client locally:
-   ```bash
-   npx smee-client --url https://smee.io/your-channel --target http://localhost:8080/webhook
-   ```
-4. Switch the webhook URL back to your production endpoint when done
+For local development and PR testing, [smee.io](https://smee.io) proxies GitHub webhooks to your machine, so you can test the full PR workflow without deploying anything. [Before You Start](#before-you-start) sets it up. To test against an App that already serves a deployment, temporarily set its **Webhook URL** to the smee channel URL, and switch it back to your production endpoint when done.
 
 ### IP Allowlisting
 
