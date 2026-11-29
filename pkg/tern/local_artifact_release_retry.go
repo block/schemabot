@@ -284,8 +284,8 @@ func (c *LocalClient) abandonSupersededRelease(ctx context.Context, apply, later
 		append(attrs, "later_apply_id", later.ApplyIdentifier)...)
 	for _, constraint := range release.Remaining {
 		c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelWarn, storage.LogEventInfo, storage.LogSourceSchemaBot,
-			fmt.Sprintf("SchemaBot stopped retrying the drop of constraint %s on %s because %s. It %s until it is dropped. Drop it with: %s",
-				constraint.Name, constraint.Table, reason, constraint.Effect, constraint.Removal), "", "")
+			fmt.Sprintf("SchemaBot stopped retrying the drop of constraint %s on %s because %s. It %s until it is dropped. Once %s finishes, if its schema does not keep the constraint, drop it with: %s",
+				constraint.Name, constraint.Table, reason, constraint.Effect, later.ApplyIdentifier, constraint.Removal), "", "")
 	}
 	return nil
 }

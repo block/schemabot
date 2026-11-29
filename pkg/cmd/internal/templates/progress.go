@@ -166,6 +166,7 @@ func WriteProgress(data ProgressData) {
 		fmt.Printf("\n  %s%s%s\n", ANSIRed, data.ErrorMessage, ANSIReset)
 	}
 	writeStoppedByFreeze(data)
+	writeLeftConstraints(data, false)
 	if data.Sharded {
 		if note := ShardedStoppedAtCutoverNote(data.State, data.Operations, data.Tables, data.Released); note != "" {
 			fmt.Printf("\n  ⏹️ %s\n", note)

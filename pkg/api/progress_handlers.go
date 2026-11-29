@@ -586,6 +586,7 @@ func (s *Service) handleProgressByApplyID(w http.ResponseWriter, r *http.Request
 	// says which freeze stopped it, as the stored path does.
 	httpResp.StoppedByFreeze = s.StoppedByFreeze(r.Context(), apply)
 	httpResp.ControlRequests = s.progressControlRequests(r.Context(), apply)
+	httpResp.LeftConstraints = LeftConstraints(r.Context(), s.storage, s.logger, apply)
 	if apply.StartedAt != nil {
 		httpResp.StartedAt = apply.StartedAt.Format(time.RFC3339)
 	}
@@ -1509,6 +1510,7 @@ func (s *Service) progressFromLocalStorage(ctx context.Context, apply *storage.A
 	overlayStoredDisplayMetadata(httpResp, apply, stored.rows)
 	httpResp.StoppedByFreeze = s.StoppedByFreeze(ctx, apply)
 	httpResp.ControlRequests = s.progressControlRequests(ctx, apply)
+	httpResp.LeftConstraints = LeftConstraints(ctx, s.storage, s.logger, apply)
 
 	rows := make([]*apitypes.TableProgressResponse, 0, len(tasks))
 	for _, task := range tasks {

@@ -947,6 +947,70 @@ ever sent, and when the requests cannot be read.
 ]
 ```
 
+`left_constraints` names the constraints a cancelled schema change added and
+could not remove, which still check writes on the target. On PostgreSQL that is
+the helper `CHECK` a cancelled `SET NOT NULL` adds, when a transaction holding
+the table kept the cancel from dropping it. Each entry carries the `deployment`
+whose target holds it, the `table`, the constraint's `name`, its `effect` on
+writes, and the `removal` statement that drops it. `retrying` is `true` while
+SchemaBot retries the drop on that deployment, and `next_attempt_at` says when
+the next retry runs. It is `false` once SchemaBot stopped retrying, and
+`stopped_because` says why, such as another apply created on the same
+deployment; the drop is then the operator's. `later_apply` names the first
+apply created after this one on that deployment, which was planned with the
+constraint in place, and `later_apply_finished` is `true` once it reached a
+terminal state; drop the constraint only after it finishes, and only if its
+schema does not keep the constraint. `later_apply_unchecked` is `true` when
+SchemaBot could not read whether such an apply exists, so check for one
+before dropping the constraint. The field is absent when the apply
+left nothing, once retries dropped everything it left, and when the record
+cannot be read; the apply log names the same constraints either way.
+
+```json
+"left_constraints": [
+  {
+    "deployment": "primary",
+    "table": "public.users",
+    "name": "users_name_not_null_check",
+    "effect": "rejects writes that break CHECK (name IS NOT NULL)",
+    "removal": "ALTER TABLE \"public\".\"users\" DROP CONSTRAINT \"users_name_not_null_check\"",
+    "retrying": true,
+    "next_attempt_at": "2026-03-04T17:31:00Z"
+  }
+]
+```
+
+`schemabot progress` prints each one below the progress box:
+
+```
+  ⚠️ Constraint users_name_not_null_check is still on public.users and rejects writes that break CHECK (name IS NOT NULL). The cancelled schema change added it.
+     SchemaBot retries dropping it until the drop succeeds, next at 17:31 UTC. To drop it now:
+     ALTER TABLE "public"."users" DROP CONSTRAINT "users_name_not_null_check"
+```
+
+Once a later apply on the deployment stops the retries, the entry names it:
+
+```json
+"left_constraints": [
+  {
+    "deployment": "primary",
+    "table": "public.users",
+    "name": "users_name_not_null_check",
+    "effect": "rejects writes that break CHECK (name IS NOT NULL)",
+    "removal": "ALTER TABLE \"public\".\"users\" DROP CONSTRAINT \"users_name_not_null_check\"",
+    "retrying": false,
+    "stopped_because": "apply-7f3c9e2a was created on the same target, and it was planned against the table with the constraint on it",
+    "later_apply": "apply-7f3c9e2a"
+  }
+]
+```
+
+```
+  ⚠️ Constraint users_name_not_null_check is still on public.users and rejects writes that break CHECK (name IS NOT NULL). The cancelled schema change added it.
+     SchemaBot stopped retrying the drop because apply-7f3c9e2a was created on the same target, and it was planned against the table with the constraint on it. Once apply-7f3c9e2a finishes, if its schema does not keep it, drop it with:
+     ALTER TABLE "public"."users" DROP CONSTRAINT "users_name_not_null_check"
+```
+
 An unknown `apply_id` answers `404` with `error_code` `not_found`. When the apply
 exists but the server cannot read its progress from the data plane that runs it,
 the route answers `503` with `error_code` `engine_unavailable`. That covers a

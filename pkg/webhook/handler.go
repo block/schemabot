@@ -30,6 +30,7 @@ import (
 	"github.com/block/schemabot/pkg/metrics"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
 // defaultAppName is the synthetic App name used when SchemaBot runs against
@@ -1140,8 +1141,10 @@ func (h *Handler) ReconcileMissingSummaryComments(ctx context.Context) {
 		view := h.shardedPlans.resolve(ctx, h.service.Storage(), apply, ops)
 		stoppedByFreeze := h.service.StoppedByFreeze(ctx, apply)
 		rejections := loadControlRejections(ctx, h.service.Storage(), h.logger, apply)
+		leftConstraints := templates.RenderLeftConstraints(api.LeftConstraints(ctx, h.service.Storage(), h.logger, apply), namesDeployments(ops, err))
 		renderBody := func(apply *storage.Apply) string {
 			body := formatApplySummaryComment(apply, ops, released, tasks, display, nil, view, h.deploymentTenant(), h.cliName(), stoppedByFreeze)
+			body += leftConstraintsSection(leftConstraints, h.logger, apply, body)
 			return body + renderControlRejections(rejections, h.logger, apply, body)
 		}
 		summaryBody := summaryWithFailureLogs(ctx, h.service.Storage(), h.engineLogReader(), h.logger, apply, renderBody)
