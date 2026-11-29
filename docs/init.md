@@ -163,6 +163,14 @@ If schema files already exist, the review screen explains that they will be veri
 database, engine, and namespace scope, and preserves their contents. Differences from the live
 database stop setup with the plan details; they are not applied automatically.
 
+## Connect GitHub
+
+When the schema is ready, setup asks whether to connect GitHub so SchemaBot plans every pull request. Press Enter to continue in the same terminal with the steps of [`schemabot github create-app`](github-app-setup.md#create-the-app-from-the-cli): create the App in your browser, optionally create a private test repository holding the schema files setup just wrote, and install the App. Answer `n` to skip; setup prints the command to run later.
+
+With `--sample`, this gives a complete trial on throwaway infrastructure: a local sample database, a GitHub App, and a private test repository to open pull requests against.
+
+Setup does not ask when a GitHub App is already saved or when it runs with `--non-interactive`; it prints the command instead. `--json` output is unchanged.
+
 ## Use an agent or script
 
 Supply the same decisions as flags. Both `--non-interactive` and `--json` suppress prompts;
