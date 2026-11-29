@@ -1643,7 +1643,7 @@ func (ic *InstallationClient) fetchPRFiles(ctx context.Context, repo string, pr 
 	if err != nil {
 		return nil, err
 	}
-	mergeBase, err := ic.mergeBaseSHA(ctx, repo, tip, prInfo.HeadSHA)
+	mergeBase, err := ic.MergeBaseSHA(ctx, repo, tip, prInfo.HeadSHA)
 	if err != nil {
 		return nil, fmt.Errorf("find the merge base of PR %s#%d to read which changed files are symlinks: %w", repo, pr, err)
 	}
@@ -2069,7 +2069,7 @@ func (ic *InstallationClient) SchemaPathsChangedSinceMergeBase(ctx context.Conte
 	if err != nil {
 		return nil, "", err
 	}
-	mergeBaseSHA, err := ic.mergeBaseSHA(ctx, repo, baseTipSHA, headSHA)
+	mergeBaseSHA, err := ic.MergeBaseSHA(ctx, repo, baseTipSHA, headSHA)
 	if err != nil {
 		return nil, baseTipSHA, err
 	}
@@ -2225,10 +2225,10 @@ func (ic *InstallationClient) PRSchemaChangeUnchangedSince(ctx context.Context, 
 		return result, err
 	}
 	result.BaseTipSHA = baseTipSHA
-	if result.ApprovedMergeBaseSHA, err = ic.mergeBaseSHA(ctx, repo, baseTipSHA, approvedSHA); err != nil {
+	if result.ApprovedMergeBaseSHA, err = ic.MergeBaseSHA(ctx, repo, baseTipSHA, approvedSHA); err != nil {
 		return result, err
 	}
-	if result.HeadMergeBaseSHA, err = ic.mergeBaseSHA(ctx, repo, baseTipSHA, headSHA); err != nil {
+	if result.HeadMergeBaseSHA, err = ic.MergeBaseSHA(ctx, repo, baseTipSHA, headSHA); err != nil {
 		return result, err
 	}
 	if result.BaseMovedForward, err = ic.isAncestorOrSame(ctx, repo, result.ApprovedMergeBaseSHA, result.HeadMergeBaseSHA); err != nil {
@@ -2769,15 +2769,15 @@ func (ic *InstallationClient) isAncestorOrSame(ctx context.Context, repo, ancest
 	if ancestorSHA == descendantSHA {
 		return true, nil
 	}
-	mergeBase, err := ic.mergeBaseSHA(ctx, repo, ancestorSHA, descendantSHA)
+	mergeBase, err := ic.MergeBaseSHA(ctx, repo, ancestorSHA, descendantSHA)
 	if err != nil {
 		return false, err
 	}
 	return mergeBase == ancestorSHA, nil
 }
 
-// mergeBaseSHA returns the merge base of baseSHA and headSHA.
-func (ic *InstallationClient) mergeBaseSHA(ctx context.Context, repo, baseSHA, headSHA string) (string, error) {
+// MergeBaseSHA returns the merge base of baseSHA and headSHA.
+func (ic *InstallationClient) MergeBaseSHA(ctx context.Context, repo, baseSHA, headSHA string) (string, error) {
 	owner, repoName := splitRepo(repo)
 	comparison, err := retryGitHubUnavailableRead(ctx, ic, metrics.GitHubOperationCompareCommits, "find merge base", []any{"repo", repo, "base_sha", baseSHA, "head_sha", headSHA}, func(ctx context.Context) (*gh.CommitsComparison, error) {
 		comparison, _, err := ic.client.Repositories.CompareCommits(ctx, owner, repoName, baseSHA, headSHA, &gh.ListOptions{PerPage: 1})

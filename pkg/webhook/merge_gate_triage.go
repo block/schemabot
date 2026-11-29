@@ -29,6 +29,16 @@ type prSchemaReach struct {
 	// from it. It is empty when the PR changes no schema or config file, and
 	// then the answer depends on the PR's commits alone.
 	defaultTip string
+	// inputPaths are the paths discovery compared against defaultTip: every
+	// schema, config, and schema symlink path the PR changes, renames'
+	// previous paths included. A default branch move that changes none of
+	// them, nor a directory above one, leaves every comparison as it was.
+	inputPaths []string
+	// mergeBase is the merge base of the PR's head and defaultTip. GitHub
+	// lists a PR's changed files from that commit, so the PR changes the same
+	// files at a newer tip only while it stays the same. It is empty until the
+	// reach is first carried to a newer tip.
+	mergeBase string
 }
 
 // prChangesCache remembers each PR head's schema reach, so the merge gate reads
@@ -73,14 +83,96 @@ func (c *prChangesCache) put(key prPlanDiscoveryKey, reach prSchemaReach) {
 // so every remembered schema reach in that fan-out is checked against the same
 // commit for one GitHub request per repository. Only a resolved tip is pinned:
 // a failed lookup is returned to the sibling that made it and retried by the
-// next. A nil memo resolves the tip on every call.
+// next. It also remembers what each move of a default branch to its pinned tip
+// changed, so the siblings discovered against the same older tip share one
+// comparison. A nil memo resolves the tip and reads each move on every call.
 type defaultTipMemo struct {
 	mu     sync.Mutex
 	byRepo map[string]string
+	moves  map[defaultBranchMoveKey]*memoizedMove
 }
 
 func newDefaultTipMemo() *defaultTipMemo {
-	return &defaultTipMemo{byRepo: make(map[string]string)}
+	return &defaultTipMemo{byRepo: make(map[string]string), moves: make(map[defaultBranchMoveKey]*memoizedMove)}
+}
+
+// memoizedMove reads one move once, however many siblings ask for it at the
+// same time.
+type memoizedMove struct {
+	once sync.Once
+	move defaultBranchMove
+}
+
+type defaultBranchMoveKey struct {
+	repo, from, to string
+}
+
+// defaultBranchMove is what changed on a repository's default branch between
+// two of its tips.
+type defaultBranchMove struct {
+	// paths is every path the move changed, renames' previous paths included.
+	paths []string
+	// symlinks reports whether the move added, repointed, or removed a schema
+	// symlink, which can change what a path resolves to without changing the
+	// path itself.
+	symlinks bool
+	// err is why the move could not be read, such as a history that is not
+	// linear or more changed files than GitHub lists. No remembered answer is
+	// carried across a move that could not be read.
+	err error
+}
+
+// move reads what the default branch changed between from and to, once per
+// fan-out for each pair. A failed read is remembered for the fan-out too: the
+// siblings it affects are discovered again, which is always correct.
+func (m *defaultTipMemo) move(ctx context.Context, client *ghclient.InstallationClient, repo, from, to string) defaultBranchMove {
+	if m == nil {
+		return readDefaultBranchMove(ctx, client, repo, from, to)
+	}
+	key := defaultBranchMoveKey{repo: repo, from: from, to: to}
+	m.mu.Lock()
+	entry, ok := m.moves[key]
+	if !ok {
+		entry = &memoizedMove{}
+		m.moves[key] = entry
+	}
+	m.mu.Unlock()
+	entry.once.Do(func() {
+		entry.move = readDefaultBranchMove(ctx, client, repo, from, to)
+	})
+	return entry.move
+}
+
+func readDefaultBranchMove(ctx context.Context, client *ghclient.InstallationClient, repo, from, to string) defaultBranchMove {
+	files, err := client.FetchChangedFilesBetween(ctx, repo, from, to)
+	if err != nil {
+		return defaultBranchMove{err: fmt.Errorf("compare default branch tips %s...%s: %w", from, to, err)}
+	}
+	var move defaultBranchMove
+	for _, file := range files {
+		move.paths = append(move.paths, file.Filename)
+		if file.PreviousFilename != "" {
+			move.paths = append(move.paths, file.PreviousFilename)
+		}
+		if file.Symlink || file.PreviousSymlink || file.VacatedDirectoryLink {
+			move.symlinks = true
+		}
+	}
+	return move
+}
+
+// changesAnyPath reports whether the move changed one of paths or a path
+// above one of them. A change above a path, such as a directory replaced by a
+// symlink, changes what the path resolves to.
+func (move defaultBranchMove) changesAnyPath(paths []string) (string, bool) {
+	for _, changed := range move.paths {
+		for _, p := range paths {
+			if p == changed || strings.HasPrefix(p, changed+"/") {
+				return changed, true
+			}
+		}
+	}
+	return "", false
 }
 
 func (m *defaultTipMemo) resolve(ctx context.Context, client *ghclient.InstallationClient, repo string) (string, error) {
@@ -258,6 +350,7 @@ func (h *Handler) prChangesTarget(ctx context.Context, client *ghclient.Installa
 			databases:      checkDatabaseKeysForConfigs(discovery.managed),
 			outsideConfigs: schemaPathsOutsideConfigs(discovery.files, discovery.discovered),
 			defaultTip:     discovery.defaultTip,
+			inputPaths:     ghclient.DiscoveryInputPaths(discovery.changedFiles),
 		}
 		h.mergeGatePRChanges.put(key, reach)
 	}
@@ -277,8 +370,8 @@ func (h *Handler) prChangesTarget(ctx context.Context, client *ghclient.Installa
 // rememberedPRSchemaReach returns the schema reach remembered for a PR head
 // while it still holds. Discovery keeps a schema or config file only when it
 // differs from the default branch tip, so an answer compared against a tip that
-// has since moved is not reused: the PR can now differ from the new tip in a
-// file the old answer left out. A GitHub failure while resolving the tip is
+// has since moved is reused only when carryPRSchemaReach proves the move left
+// every comparison as it was. A GitHub failure while resolving the tip is
 // returned, so the request retries rather than trusting the old answer.
 func (h *Handler) rememberedPRSchemaReach(ctx context.Context, client *ghclient.InstallationClient, req *storage.MergeGateRequest, key prPlanDiscoveryKey, prInfo *ghclient.PullRequestInfo, tips *defaultTipMemo) (prSchemaReach, bool, error) {
 	reach, ok := h.mergeGatePRChanges.get(key)
@@ -292,14 +385,84 @@ func (h *Handler) rememberedPRSchemaReach(ctx context.Context, client *ghclient.
 	if err != nil {
 		return prSchemaReach{}, false, fmt.Errorf("resolve the default branch tip to check the remembered discovery of %s#%d: %w", key.repo, key.pr, err)
 	}
-	if tip != reach.defaultTip {
-		h.logger.Info("merge gate discovering PR again; the default branch moved since its last discovery",
-			"apply_id", req.ApplyIdentifier, "repo", key.repo, "pr", key.pr, "head_sha", prInfo.HeadSHA,
-			"environment", req.Environment, "database_type", req.DatabaseType,
-			"database", req.DatabaseName, "discovered_against", reach.defaultTip, "default_tip_sha", tip)
+	if tip == reach.defaultTip {
+		return reach, true, nil
+	}
+	carried, ok := h.carryPRSchemaReach(ctx, client, req, key, prInfo, reach, tip, tips)
+	if !ok {
 		return prSchemaReach{}, false, nil
 	}
-	return reach, true, nil
+	h.mergeGatePRChanges.put(key, carried)
+	return carried, true, nil
+}
+
+// carryPRSchemaReach carries a PR head's remembered schema reach to a newer
+// default branch tip when the move cannot have changed it, so a default branch
+// that moves between applies costs a monorepo one comparison per fan-out and
+// one merge base read per sibling instead of every sibling's discovery. The
+// reach holds at the new tip when all of these hold:
+//
+//   - The PR targets the default branch, so GitHub lists its files from its
+//     merge base with that branch.
+//   - The move changed none of the paths discovery compared, no directory
+//     above one, and no schema symlink, so each of those paths reads the same
+//     at both tips.
+//   - The PR's merge base with the new tip is its merge base with the old one,
+//     so the PR still changes the same files.
+//
+// Anything else, a GitHub failure included, discovers the PR again, which is
+// always correct, and logs why.
+func (h *Handler) carryPRSchemaReach(ctx context.Context, client *ghclient.InstallationClient, req *storage.MergeGateRequest, key prPlanDiscoveryKey, prInfo *ghclient.PullRequestInfo, reach prSchemaReach, tip string, tips *defaultTipMemo) (prSchemaReach, bool) {
+	rediscover := func(reason string, attrs ...any) (prSchemaReach, bool) {
+		h.logger.Info("merge gate discovering PR again; the default branch moved since its last discovery",
+			append([]any{"apply_id", req.ApplyIdentifier, "repo", key.repo, "pr", key.pr, "head_sha", prInfo.HeadSHA,
+				"environment", req.Environment, "database_type", req.DatabaseType, "database", req.DatabaseName,
+				"discovered_against", reach.defaultTip, "default_tip_sha", tip, "reason", reason}, attrs...)...)
+		return prSchemaReach{}, false
+	}
+	if !prTargetsDefaultBranch(prInfo) {
+		return rediscover("the PR targets a branch other than the default branch", "base_ref", prInfo.BaseRef)
+	}
+	move := tips.move(ctx, client, key.repo, reach.defaultTip, tip)
+	if move.err != nil {
+		return rediscover("what the default branch changed could not be read", "error", move.err)
+	}
+	if move.symlinks {
+		return rediscover("the default branch changed a schema symlink")
+	}
+	if changed, ok := move.changesAnyPath(reach.inputPaths); ok {
+		return rediscover("the default branch changed a path the PR's discovery compared", "changed_path", changed)
+	}
+	before := reach.mergeBase
+	if before == "" {
+		mergeBase, err := client.MergeBaseSHA(ctx, key.repo, reach.defaultTip, prInfo.HeadSHA)
+		if err != nil {
+			return rediscover("the PR's merge base with the earlier tip could not be read", "error", err)
+		}
+		before = mergeBase
+	}
+	after, err := client.MergeBaseSHA(ctx, key.repo, tip, prInfo.HeadSHA)
+	if err != nil {
+		return rediscover("the PR's merge base with the new tip could not be read", "error", err)
+	}
+	if after != before {
+		return rediscover("the PR's merge base moved, so it can change different files", "merge_base_before", before, "merge_base_after", after)
+	}
+	h.logger.Debug("merge gate carried PR's remembered discovery to the new default branch tip; the move changed nothing it compared",
+		"apply_id", req.ApplyIdentifier, "repo", key.repo, "pr", key.pr, "head_sha", prInfo.HeadSHA,
+		"environment", req.Environment, "database_type", req.DatabaseType, "database", req.DatabaseName,
+		"discovered_against", reach.defaultTip, "default_tip_sha", tip, "merge_base", after)
+	reach.defaultTip = tip
+	reach.mergeBase = after
+	return reach, true
+}
+
+// prTargetsDefaultBranch reports whether the PR merges into the default branch
+// and belongs to no stack, so the default branch is the base GitHub lists its
+// files against.
+func prTargetsDefaultBranch(prInfo *ghclient.PullRequestInfo) bool {
+	return prInfo.BaseRef != "" && prInfo.BaseRef == prInfo.DefaultBranch &&
+		prInfo.StackBaseRef == "" && !prInfo.NativeStack
 }
 
 // schemaPathsOutsideConfigs returns the changed schema paths, including changed
