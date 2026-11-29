@@ -95,6 +95,7 @@ func TestPlannerRefusalTypesOnlyPlannerDeclines(t *testing.T) {
 		schemadiff.ErrDesiredInherits,
 		schemadiff.ErrDesiredConstraintMerged,
 		schemadiff.ErrExpressionUnsettled,
+		schemadiff.ErrDesiredStatementRejected,
 		executor.ErrPolicyRecursion,
 	}
 	for _, decline := range declines {
