@@ -135,6 +135,8 @@ github:
 
 Leave the rest as `init` wrote it. That config names one environment, `development`, so the PR commands below use `-e development` where the examples say `-e staging`.
 
+That config also leaves API authentication off, and `schemabot serve` listens on every network interface, so anyone who can reach port 8080 can read and change your database. The webhook secret protects only `/webhook`. Run it only where other machines cannot reach that port, such as behind a firewall that blocks incoming connections, or set up authentication first (see [Run locally](auth.md#run-locally)).
+
 **Otherwise**, add the `github:` section to your SchemaBot server config (`config.yaml`):
 
 ```yaml
@@ -170,10 +172,10 @@ For AWS deployments, see [deploy/aws/](../deploy/aws/) which stores credentials 
 
 ## 5. Start SchemaBot
 
-Point `SCHEMABOT_CONFIG_FILE` at the config from step 4:
+Point `SCHEMABOT_CONFIG_FILE` at the config from step 4: the copy of init's config, or your own `config.yaml`:
 
 ```bash
-SCHEMABOT_CONFIG_FILE=~/schemabot-server.yaml schemabot serve
+SCHEMABOT_CONFIG_FILE=~/schemabot-server.yaml schemabot serve   # or SCHEMABOT_CONFIG_FILE=/path/to/config.yaml
 ```
 
 You should see:
