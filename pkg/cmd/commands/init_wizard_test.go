@@ -778,6 +778,27 @@ func TestInitCompletionNamesSkippedTables(t *testing.T) {
 	require.NotContains(t, output, "Not managed")
 }
 
+// An import that left out every table it found does not report the schema
+// as ready: it says SchemaBot manages none of them, names each with its
+// reason, and points at the step that works, a new table's schema file.
+func TestInitCompletionWhenEveryTableIsSkipped(t *testing.T) {
+	output := stripAnsi(initCompletion(&initResult{SchemaDir: "schema", Profile: "default", SkippedTables: []initSkippedTable{
+		{Namespace: "public", Table: "audit_log", Reason: "unlogged tables cannot be rendered as a desired schema"},
+		{Namespace: "public", Table: "events_raw", Reason: "unlogged tables cannot be rendered as a desired schema"},
+	}}, "development", "default", "schemabot"))
+	require.NotContains(t, output, "Your schema is ready")
+	require.NotContains(t, output, "Make your first edit")
+	require.Equal(t, "\n  No tables imported\n\n  0 of 2 tables · SchemaBot manages none of them yet.\n\n"+
+		"  ⚠️  Not managed: 2 tables have no schema file, so schemabot.yaml lists them in ignore_tables:\n"+
+		"    public.audit_log: unlogged tables cannot be rendered as a desired schema\n"+
+		"    public.events_raw: unlogged tables cannot be rendered as a desired schema\n\n"+
+		"  SchemaBot leaves them alone. To manage a new table, add its schema file under schema, then review the plan:\n\n"+
+		"    schemabot plan -s schema -e development\n\n", output)
+
+	empty := stripAnsi(initCompletion(&initResult{SchemaDir: "schema", Profile: "default"}, "development", "default", "schemabot"))
+	require.Contains(t, empty, "Your schema is ready", "an empty namespace is ready for its first table")
+}
+
 func TestInitSkippedTablesFlattensEveryNamespace(t *testing.T) {
 	require.Equal(t, []initSkippedTable{
 		{Namespace: "billing", Table: "ledger", Reason: "schema files cannot describe its table inheritance"},

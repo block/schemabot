@@ -133,6 +133,24 @@ the files. A successful setup ends with:
 The command names the profile with `--profile` only when the connection was saved under a
 profile that is not your default, so the next step works as printed.
 
+A table its schema file cannot describe is left out and listed in `ignore_tables`, so
+SchemaBot leaves it alone. When that is every table setup found, it says so instead of
+reporting success:
+
+```text
+  No tables imported
+
+  0 of 2 tables · SchemaBot manages none of them yet.
+
+  ⚠️  Not managed: 2 tables have no schema file, so schemabot.yaml lists them in ignore_tables:
+    public.audit_log: unlogged tables cannot be rendered as a desired schema
+    public.events_raw: unlogged tables cannot be rendered as a desired schema
+
+  SchemaBot leaves them alone. To manage a new table, add its schema file under schema, then review the plan:
+
+    schemabot plan -s schema -e development
+```
+
 An empty namespace gets an explicit marker in `schema.sql` that preserves its scope. Keep that
 marker until you add your
 first table declaration there when you are ready; setup does not invent a sample table.

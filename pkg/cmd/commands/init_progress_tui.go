@@ -182,12 +182,33 @@ func initCompletion(result *initResult, environment, defaultProfile, invocation 
 	if result.Profile != defaultProfile {
 		next += " --profile " + initShellArg(result.Profile)
 	}
+	if initManagesNoTable(result) {
+		return initNoneManaged(result, next)
+	}
 	noun := "tables"
 	if result.Tables == 1 {
 		noun = "table"
 	}
 	heading := lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#1A7F37", Dark: "#3FB950"}).Render("✓ Your schema is ready")
 	return fmt.Sprintf("\n  %s\n\n  %d %s · Baseline plan: no changes.\n\n%s\n%s  Make your first edit, then review the plan:\n\n    %s\n\n", heading, result.Tables, noun, initSchemaTree(result.SchemaDir), initSkippedSummary(result.SkippedTables), next)
+}
+
+// initManagesNoTable reports whether the import left out every table it
+// found, so SchemaBot manages none of them.
+func initManagesNoTable(result *initResult) bool {
+	return result.Tables == 0 && len(result.SkippedTables) > 0
+}
+
+// initNoneManaged is the completion for an import that left out every table
+// it found. Nothing is ready to manage, so it says so instead of reporting
+// success, and names the step that does work: a new table in its own schema
+// file.
+func initNoneManaged(result *initResult, next string) string {
+	heading := lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#9A6700", Dark: "#D29922"}).Render("No tables imported")
+	found := len(result.SkippedTables)
+	return fmt.Sprintf("\n  %s\n\n  0 of %d %s · SchemaBot manages none of them yet.\n\n%s  SchemaBot leaves %s alone. To manage a new table, add its schema file under %s, then review the plan:\n\n    %s\n\n",
+		heading, found, ui.PluralizeLabel("table", "tables", found), initSkippedSummary(result.SkippedTables),
+		ui.PluralizeLabel("it", "them", found), initTerminalText(result.SchemaDir), next)
 }
 
 // initSkippedSummary names the tables the import left out, one per line, so
