@@ -61,7 +61,7 @@ var permissionDisplay = []struct {
 	{"pull_requests", "Pull requests", "Read pull requests, their changed files and reviews"},
 	{"issues", "Issues", "Post plan and apply comments and react to commands"},
 	{"checks", "Checks", "Hold the merge with a Check Run until the schema change is applied"},
-	{"contents", "Contents", "Read schemabot.yaml, the schema files and CODEOWNERS"},
+	{"contents", "Contents", "Read schemabot.yaml and the schema files"},
 	{"statuses", "Commit statuses", "Read commit statuses for the passing-checks gate"},
 	{"merge_queues", "Merge queues", "Publish checks on merge-queue commits"},
 	{"members", "Members", "Check team membership for reviews and PR commands"},
