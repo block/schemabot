@@ -207,11 +207,11 @@ func runControlCommand[R any](
 	if apply == nil {
 		return controlOutcome[R]{retry: retry, err: err}
 	}
-	client, err := h.actorAuthorizationClient(repo, pr, installationID, requestedBy, apply.Database, result.Environment, actionName)
+	client, err := h.actorAuthorizationClient(repo, pr, installationID, requestedBy, apply.Database, result.Environment, actionName, result.SuppressRetryComments)
 	if err != nil {
-		// The gate has already logged the client-creation failure and posted
-		// its authorization-unavailable comment; it fails closed for this
-		// delivery. A GitHub App resolution failure is deterministic per
+		// The gate has already logged the client-creation failure and, unless
+		// a durable driver will retry it, posted its authorization-unavailable
+		// comment; it fails closed for this delivery. A GitHub App resolution failure is deterministic per
 		// deployment config, so a re-drive reproduces it and the error is
 		// recorded on the delivery instead; any other cause (an installation
 		// token fetch, for example) may clear on a later attempt.

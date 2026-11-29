@@ -167,6 +167,53 @@ func TestControlCommandCoreAuthoredRefusalIsTerminal(t *testing.T) {
 	assert.Contains(t, body, "stop is not supported for this schema change; use cancel to permanently cancel it")
 }
 
+// Once the operation has returned without an error it has been decided, and a
+// re-drive would run it a second time. Whether it answered with nothing,
+// rejected the command or accepted it, the shared lifecycle reports no retry,
+// even under the durable driver; only the rejection and the empty answer
+// post, because an accepted command's core posts its own acknowledgement.
+func TestRunControlCommandNeverRetriesADecidedOperation(t *testing.T) {
+	tests := []struct {
+		name     string
+		response *apitypes.StopResponse
+		accepted bool
+		comment  string
+	}{
+		{name: "no response", comment: "SchemaBot accepted the stop command but returned no response"},
+		{name: "not accepted", response: &apitypes.StopResponse{ErrorMessage: "apply is already stopping"}, comment: "apply is already stopping"},
+		{name: "accepted", response: &apitypes.StopResponse{Accepted: true}, accepted: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client, mux := setupGitHubServer(t)
+			comments := recordComments(t, mux)
+			st := &planControlStorage{applies: &planControlApplyStore{apply: controlOperationTestApply(storage.EngineSpirit)}}
+			h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
+			calls := 0
+
+			outcome := runControlCommand(h, t.Context(), "octocat/hello-world", 1, 12345, "testuser", durableControlCommandResult(), action.Stop,
+				func(context.Context, apitypes.ControlRequest) (*apitypes.StopResponse, error) {
+					calls++
+					return tt.response, nil
+				},
+				func(r *apitypes.StopResponse) bool { return r.Accepted },
+				func(r *apitypes.StopResponse) string { return r.ErrorMessage })
+
+			require.Equal(t, 1, calls, "the operation must have run")
+			require.NoError(t, outcome.err)
+			assert.False(t, outcome.retry, "a decided operation must not be re-driven")
+			if tt.accepted {
+				assert.Same(t, tt.response, outcome.resp, "an accepted command hands its response to the core")
+				assert.Empty(t, comments)
+				return
+			}
+			assert.Nil(t, outcome.resp)
+			body := requireComment(t, comments, "decided operation comment")
+			assert.Contains(t, body, tt.comment)
+		})
+	}
+}
+
 // The authorization gate fails closed on every path. A gate that could not
 // evaluate its inputs, or whose client could not be created, may authorize
 // cleanly on a later attempt, so the core reports it as retryable. A block on
