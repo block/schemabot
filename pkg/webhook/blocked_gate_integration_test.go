@@ -3,11 +3,14 @@
 package webhook
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,6 +22,7 @@ import (
 
 	"github.com/block/schemabot/pkg/api"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
+	"github.com/block/schemabot/pkg/storage"
 )
 
 // pkSwapSchema is a schema file declaring a composite primary key on a table
@@ -108,6 +112,82 @@ const pkNarrowSchema = "CREATE TABLE `users` (\n" +
 func TestE2ERollbackRejectedOnBlockedReversePlan(t *testing.T) {
 	dbName := "webhook_rb_blocked_gate"
 	svc := setupE2EService(t, dbName)
+	body := runBlockedReverseRollback(t, svc, dbName, func() {})
+	assert.Contains(t, body, "## Schema Rollback Plan")
+	assert.Contains(t, body, "the engine refuses to execute")
+	assert.Contains(t, body, "`users`")
+	assert.NotContains(t, body, "rollback-confirm", "a rollback that cannot run offers no confirmation")
+	assert.NotContains(t, body, "--allow-unsafe", "a guaranteed failure must not coach an unsafe override")
+
+	lock, err := svc.Storage().Locks().Get(t.Context(), dbName, "mysql")
+	require.NoError(t, err)
+	assert.Nil(t, lock, "a rejected rollback must not leave the database locked")
+}
+
+// The same blocked rollback, but another command for the PR pins a rollback
+// plan on the lock while this one is planning. The rejection releases only
+// the lock it took, with no plan pinned, so the newer pin stays in place for
+// its own rollback-confirm.
+func TestE2EBlockedRollbackKeepsANewerPin(t *testing.T) {
+	dbName := "webhook_rb_blocked_newer_pin"
+	locks := &pinBeforeConditionalRelease{pin: &storage.Lock{
+		DatabaseName: dbName, DatabaseType: "mysql", Owner: "octocat/hello-world#1",
+		Repository: "octocat/hello-world", PullRequest: 1,
+		PendingPlanID: rollbackPendingPlanID("plan_newer_rollback"),
+	}}
+	svc := setupE2EServiceWithStorage(t, dbName, func(st storage.Storage) storage.Storage {
+		locks.LockStore = st.Locks()
+		return &pinBeforeConditionalReleaseStorage{Storage: st, locks: locks}
+	})
+
+	body := runBlockedReverseRollback(t, svc, dbName, func() { locks.armed.Store(true) })
+	assert.Contains(t, body, "the engine refuses to execute")
+	require.True(t, locks.pinned.Load(), "the newer pin must land before the rejected rollback releases the lock")
+
+	lock, err := svc.Storage().Locks().Get(t.Context(), dbName, "mysql")
+	require.NoError(t, err)
+	require.NotNil(t, lock, "the newer pin must survive the rejected rollback")
+	assert.Equal(t, rollbackPendingPlanID("plan_newer_rollback"), lock.PendingPlanID)
+}
+
+// pinBeforeConditionalRelease pins a newer same-PR plan on the lock just
+// before the first conditional release after it is armed, the interleaving of
+// another command for the PR pinning while a rollback plans.
+type pinBeforeConditionalRelease struct {
+	storage.LockStore
+	pin    *storage.Lock
+	armed  atomic.Bool
+	pinned atomic.Bool
+	once   sync.Once
+}
+
+func (l *pinBeforeConditionalRelease) ReleaseIfPendingPlanID(ctx context.Context, database, dbType, owner, pendingPlanID string) (bool, error) {
+	if l.armed.Load() {
+		var pinErr error
+		l.once.Do(func() {
+			pinErr = l.Acquire(ctx, l.pin)
+			l.pinned.Store(pinErr == nil)
+		})
+		if pinErr != nil {
+			return false, fmt.Errorf("pin newer rollback plan before release: %w", pinErr)
+		}
+	}
+	return l.LockStore.ReleaseIfPendingPlanID(ctx, database, dbType, owner, pendingPlanID)
+}
+
+type pinBeforeConditionalReleaseStorage struct {
+	storage.Storage
+	locks *pinBeforeConditionalRelease
+}
+
+func (s *pinBeforeConditionalReleaseStorage) Locks() storage.LockStore { return s.locks }
+
+// runBlockedReverseRollback narrows the users primary key through a PR apply,
+// grows the table past the direct execution bound, then comments a rollback of
+// that apply and returns the rejection comment. beforeRollback runs just
+// before the comment is sent.
+func runBlockedReverseRollback(t *testing.T, svc *api.Service, dbName string, beforeRollback func()) string {
+	t.Helper()
 	ctx := t.Context()
 	svc.Config().DirectExecution = &api.DirectExecutionConfig{Enabled: true, MaxTableRows: 5}
 	seedPKSwapTargetTable(t, dbName)
@@ -149,6 +229,7 @@ func TestE2ERollbackRejectedOnBlockedReversePlan(t *testing.T) {
 		fmt.Sprintf("database: %s\ntype: mysql\n", dbName), dbName)
 	h := newE2EHandler(t, svc, client)
 
+	beforeRollback()
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, buildWebhookRequest(t, webhookPayloadOpts{
 		comment: fmt.Sprintf("schemabot rollback %s -e staging", narrowApply.ApplyIdentifier),
@@ -156,16 +237,7 @@ func TestE2ERollbackRejectedOnBlockedReversePlan(t *testing.T) {
 	}, nil))
 	require.Equal(t, http.StatusOK, rr.Code)
 
-	body := awaitCommentContaining(t, result, "Rollback rejected")
-	assert.Contains(t, body, "## Schema Rollback Plan")
-	assert.Contains(t, body, "the engine refuses to execute")
-	assert.Contains(t, body, "`users`")
-	assert.NotContains(t, body, "rollback-confirm", "a rollback that cannot run offers no confirmation")
-	assert.NotContains(t, body, "--allow-unsafe", "a guaranteed failure must not coach an unsafe override")
-
-	lock, err := svc.Storage().Locks().Get(ctx, dbName, "mysql")
-	require.NoError(t, err)
-	assert.Nil(t, lock, "a rejected rollback must not leave the database locked")
+	return awaitCommentContaining(t, result, "Rollback rejected")
 }
 
 // growUsersPastDirectBound inserts more rows into users than the test's

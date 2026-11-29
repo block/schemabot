@@ -430,7 +430,59 @@ func TestHandleRollbackConfirmRejectsDeferCutoverOnAllDirectPlan(t *testing.T) {
 
 	body := requireComment(t, comments, "rollback-confirm --defer-cutover refusal")
 	assert.Contains(t, body, "`--defer-cutover` has no effect on this rollback: every change runs directly as native DDL")
-	assert.Contains(t, body, "Re-run `schemabot rollback-confirm -e staging` without the flag.")
+	assert.Contains(t, body, "Re-run `schemabot rollback-confirm -e staging`, without `--defer-cutover`.")
+	assertRollbackLockPinKept(t, locks)
+}
+
+// An all-direct rollback with an unsafe change, confirmed with --defer-cutover
+// and no consent, is refused for the unsafe change first. Its retry command
+// leaves out --defer-cutover, which rollback-confirm would refuse on this
+// plan, so following it confirms the rollback in one more step.
+func TestHandleRollbackConfirmUnsafeRetryDropsDeferCutoverOnAllDirectPlan(t *testing.T) {
+	locks := &actorAuthLockStore{locks: []*storage.Lock{prOwnedRollbackLock()}}
+	h, comments := newRollbackConfirmHandler(t, locks, testLogger(), []storage.TableChange{{
+		Table:         "users",
+		DDL:           "ALTER TABLE `users` DROP COLUMN `legacy`",
+		Operation:     "alter",
+		IsUnsafe:      true,
+		UnsafeReason:  `Column "legacy" is dropped`,
+		ExecutionMode: engine.ExecutionModeDirect,
+	}}, nil)
+
+	retry, err := h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "hubot",
+		CommandResult{Action: action.RollbackConfirm, Environment: "staging", DeferCutover: true})
+	require.NoError(t, err)
+	assert.False(t, retry)
+
+	body := requireComment(t, comments, "rollback unsafe-changes refusal")
+	assert.Contains(t, body, "**⛔ Rollback rejected**: 1 unsafe change detected")
+	assertPasteableCommand(t, body, "schemabot rollback-confirm -e staging")
+	assert.NotContains(t, body, "--defer-cutover")
+	assertRollbackLockPinKept(t, locks)
+}
+
+// The same plan confirmed with --allow-unsafe and --defer-cutover passes the
+// unsafe gate and is refused for the flag that has nothing to defer. The
+// offered command keeps --allow-unsafe, so it confirms the rollback rather
+// than hitting the unsafe refusal.
+func TestHandleRollbackConfirmDeferCutoverRefusalKeepsUnsafeConsent(t *testing.T) {
+	locks := &actorAuthLockStore{locks: []*storage.Lock{prOwnedRollbackLock()}}
+	h, comments := newRollbackConfirmHandler(t, locks, testLogger(), []storage.TableChange{{
+		Table:         "users",
+		DDL:           "ALTER TABLE `users` DROP COLUMN `legacy`",
+		Operation:     "alter",
+		IsUnsafe:      true,
+		UnsafeReason:  `Column "legacy" is dropped`,
+		ExecutionMode: engine.ExecutionModeDirect,
+	}}, nil)
+
+	retry, err := h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "hubot",
+		CommandResult{Action: action.RollbackConfirm, Environment: "staging", AllowUnsafe: true, DeferCutover: true})
+	require.NoError(t, err)
+	assert.False(t, retry)
+
+	body := requireComment(t, comments, "rollback-confirm --defer-cutover refusal")
+	assert.Contains(t, body, "Re-run `schemabot rollback-confirm -e staging --allow-unsafe`, without `--defer-cutover`.")
 	assertRollbackLockPinKept(t, locks)
 }
 

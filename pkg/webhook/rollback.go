@@ -577,8 +577,16 @@ func (h *Handler) releaseRollbackLockAfterRejectedPlan(ctx context.Context, data
 	}
 	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackLockReleaseTimeout)
 	defer cancel()
-	if err := h.service.Storage().Locks().Release(releaseCtx, database, dbType, lockOwner); err != nil {
+	// The command took the lock with no pending plan, so it releases the lock
+	// only while it still has none. Another command for the same PR may have
+	// pinned a plan since; that pin is newer and is left in place.
+	released, err := h.service.Storage().Locks().ReleaseIfPendingPlanID(releaseCtx, database, dbType, lockOwner, "")
+	if err != nil {
 		return fmt.Errorf("release rollback lock database %s type %s owner %s: %w", database, dbType, lockOwner, err)
+	}
+	if !released {
+		h.logger.Info("rollback lock was not released: it is gone or another command for the PR pinned a plan on it since; leaving the current lock state untouched",
+			"database", database, "database_type", dbType, "lock_owner", lockOwner)
 	}
 	return nil
 }
@@ -789,13 +797,18 @@ func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string
 
 	// --defer-cutover has nothing to defer when every change runs as direct
 	// execution. The refusal keeps the lock pin, so confirming again without
-	// the flag runs the same plan.
+	// the flag runs the same plan. The offered command keeps the consent the
+	// operator already gave, so it drops only --defer-cutover.
 	if result.DeferCutover && rollbackPlan.AllChangesDirect() {
 		h.logger.Info("rollback-confirm rejected: --defer-cutover on a rollback plan whose every change runs as direct execution; the pending rollback is kept",
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 			"environment", environment, "plan_id", rollbackPlan.PlanIdentifier)
+		retryCommand := templates.TenantCommand("schemabot "+action.RollbackConfirm, environment, h.deploymentTenant())
+		if result.AllowUnsafe {
+			retryCommand += " --allow-unsafe"
+		}
 		h.postCommandError(repo, pr, installationID, action.RollbackConfirm, environment, requestedBy,
-			fmt.Sprintf(msgDeferCutoverAllDirectRollbackConfirm, templates.TenantCommand("schemabot "+action.RollbackConfirm, environment, h.deploymentTenant())))
+			fmt.Sprintf(msgDeferCutoverAllDirectRollbackConfirm, retryCommand))
 		return false, nil
 	}
 
@@ -961,7 +974,10 @@ func (h *Handler) blockRollbackUnsafeWithoutOptIn(repo string, pr int, installat
 	commentData := h.rollbackCommentData(plan.Database, plan.DatabaseType, environment, "", planResp, requestedBy)
 	commentData.HasUnsafeChanges = true
 	commentData.UnsafeChanges = unsafe
-	commentData.DeferCutover = result.DeferCutover
+	// The retry repeats --defer-cutover only where it has a cutover to defer.
+	// On an all-direct plan rollback-confirm refuses the flag, so repeating it
+	// would make the command this refusal offers fail too.
+	commentData.DeferCutover = result.DeferCutover && !plan.AllChangesDirect()
 	h.logger.Info("rollback-confirm blocked by unsafe changes without --allow-unsafe; the lock still pins the rollback plan",
 		"repo", repo, "pr", pr, "database", plan.Database, "database_type", plan.DatabaseType,
 		"environment", environment, "plan_id", plan.PlanIdentifier, "unsafe", len(unsafe))
