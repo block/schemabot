@@ -412,6 +412,11 @@ message CompareSchemaFileChangeRequest {
   string head_base = 7;
   // The file at the head.
   string head = 8;
+  // Namespace the plan runs the file in, so the comparison resolves its
+  // unqualified names as the plan does. Empty when the caller cannot tell,
+  // as for a file reached through a symlink, and the engine then uses its
+  // own comparison schema.
+  string namespace = 9;
 }
 
 // CompareSchemaFileChangeResponse is the comparison's verdict.

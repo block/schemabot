@@ -450,7 +450,12 @@ type CompareSchemaFileChangeRequest struct {
 	// The file at the head's merge base.
 	HeadBase string `protobuf:"bytes,7,opt,name=head_base,json=headBase,proto3" json:"head_base,omitempty"`
 	// The file at the head.
-	Head          string `protobuf:"bytes,8,opt,name=head,proto3" json:"head,omitempty"`
+	Head string `protobuf:"bytes,8,opt,name=head,proto3" json:"head,omitempty"`
+	// Namespace the plan runs the file in, so the comparison resolves its
+	// unqualified names as the plan does. Empty when the caller cannot tell,
+	// as for a file reached through a symlink, and the engine then uses its
+	// own comparison schema.
+	Namespace     string `protobuf:"bytes,9,opt,name=namespace,proto3" json:"namespace,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -537,6 +542,13 @@ func (x *CompareSchemaFileChangeRequest) GetHeadBase() string {
 func (x *CompareSchemaFileChangeRequest) GetHead() string {
 	if x != nil {
 		return x.Head
+	}
+	return ""
+}
+
+func (x *CompareSchemaFileChangeRequest) GetNamespace() string {
+	if x != nil {
+		return x.Namespace
 	}
 	return ""
 }
@@ -6016,7 +6028,7 @@ const file_tern_proto_rawDesc = "" +
 	"\n" +
 	"FilesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xfc\x01\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x9a\x02\n" +
 	"\x1eCompareSchemaFileChangeRequest\x12\x1a\n" +
 	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12\x12\n" +
 	"\x04type\x18\x02 \x01(\tR\x04type\x12 \n" +
@@ -6025,7 +6037,8 @@ const file_tern_proto_rawDesc = "" +
 	"\rapproved_base\x18\x05 \x01(\tR\fapprovedBase\x12\x1a\n" +
 	"\bapproved\x18\x06 \x01(\tR\bapproved\x12\x1b\n" +
 	"\thead_base\x18\a \x01(\tR\bheadBase\x12\x12\n" +
-	"\x04head\x18\b \x01(\tR\x04head\"M\n" +
+	"\x04head\x18\b \x01(\tR\x04head\x12\x1c\n" +
+	"\tnamespace\x18\t \x01(\tR\tnamespace\"M\n" +
 	"\x1fCompareSchemaFileChangeResponse\x12\x12\n" +
 	"\x04same\x18\x01 \x01(\bR\x04same\x12\x16\n" +
 	"\x06reason\x18\x02 \x01(\tR\x06reason\"\xa4\x01\n" +

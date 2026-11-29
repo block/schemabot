@@ -156,6 +156,37 @@ func TestEngineCompareSchemaFileChangeResolvesExtensionNames(t *testing.T) {
 	assert.True(t, resp.GetSame(), resp.GetReason())
 }
 
+// A namespace can hold an extension beside the application's own objects.
+// The plan runs the namespace's files there, so their unqualified names
+// resolve to its own objects first, and the namespace is not an extension
+// schema. The approval comparison replays the files in the same namespace, so
+// a default that calls the application's make_id() beside the namespace's own
+// hstore compares on its statements rather than being refused.
+func TestEngineCompareSchemaFileChangeRunsTheFileInItsNamespace(t *testing.T) {
+	const database = "extension_namespace_compare"
+	dsn, db := testutil.StartPostgres(t, database)
+	_, err := db.ExecContext(t.Context(), `
+		CREATE SCHEMA app;
+		CREATE EXTENSION hstore SCHEMA app;
+		CREATE FUNCTION app.make_id() RETURNS bigint LANGUAGE sql AS 'SELECT 1';
+		ALTER DATABASE extension_namespace_compare SET search_path = "$user", public, app`)
+	require.NoError(t, err)
+
+	docs := func(columns string) string {
+		return "CREATE TABLE docs (id bigint PRIMARY KEY DEFAULT make_id(), extra hstore" + columns + ");"
+	}
+	eng := NewForTarget(0, 0, database, &engine.Credentials{DSN: dsn})
+	resp, err := eng.CompareSchemaFileChange(t.Context(), &ternv1.CompareSchemaFileChangeRequest{
+		Database: database, Type: "postgres", Environment: "test", Namespace: "app",
+		ApprovedBase: docs(""),
+		Approved:     docs(", note text"),
+		HeadBase:     docs(", total bigint"),
+		Head:         docs(", total bigint, note text"),
+	})
+	require.NoError(t, err)
+	assert.True(t, resp.GetSame(), resp.GetReason())
+}
+
 // A schema the target keeps extensions in can also hold the application's own
 // objects. The schema files may use only an extension's objects there, so a
 // column default that resolves to the application's make_id() refuses the

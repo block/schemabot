@@ -764,6 +764,32 @@ it next to, or the type's name now pointing to a different type.
 An enum type is not a table, so it never counts as an undeclared table to
 drop.
 
+### Extension schemas
+
+Many databases install their extensions in a schema of their own and put it on
+the search path, as in `search_path = "$user", public, extensions`. A table
+file can then say `hstore` or `DEFAULT gen_random_uuid()` without naming the
+schema, just as it would in psql.
+
+The plan resolves a file's unqualified names in this order:
+
+1. The schema the file is planned in.
+2. `public`.
+3. Each schema on the target's own `search_path` that holds an installed
+   extension, in search-path order. System schemas are left out.
+
+A schema with no extension in it is never searched, so a name cannot reach a
+table or function in another application schema. The file may use only
+objects an extension installs from those schemas. A table that uses an
+application's own function or type there, such as `DEFAULT make_id()` with
+`make_id()` defined in `extensions`, is blocked at plan time. Move the object
+out of that schema, then plan again.
+
+The plan records the list of extension schemas it resolved against. The apply
+reads the list again and is refused if a schema was added, removed, or
+reordered since, because a name could now bind to a different object. Plan
+again so the review covers how the names resolve.
+
 ## Blocked plans
 
 A plan is blocked when any of its statements cannot run as native DDL. That
@@ -1160,6 +1186,8 @@ applying the same plan again meets the same refusal.
 | A `VALIDATE CONSTRAINT` ran past `postgres.validate_max_duration` | Refused. The constraint stays `NOT VALID` and checks new writes. Raise the setting, then apply again |
 | An apply ran past the 5-minute ceiling | Retryable |
 | A new table's name is taken, its schema is missing, or its shape is refused | Refused. See [Greenfield tables](#greenfield-tables) |
+| The extension schemas on the target's `search_path` changed since the plan, for a new table or a table with row security | Refused. Plan again. See [Extension schemas](#extension-schemas) |
+| A new table uses an object in an extension schema that no extension installs | Refused. Move the object out of that schema, then plan again |
 | A later step of a new table's set failed | Refused. The earlier steps stay committed. Follow the failure's fix, or plan again |
 | An index build failed | See [When a build fails](#when-a-build-fails) |
 | A column add on a table that has used up PostgreSQL's 1,600 column numbers, or on a partitioned or inherited table one of whose partitions or children has. Dropped columns keep theirs until the table is rebuilt | Refused (SQLSTATE `54011`). Copy whichever table is full into a new one to reclaim them, since `VACUUM FULL` does not, then apply again |
