@@ -2727,6 +2727,9 @@ func RecordMergeGateRecordFailure(ctx context.Context, database, environment str
 //     gate anything.
 //   - "skipped_not_managed": the PR no longer manages schema for the target
 //     (config removed or database dropped from the PR's schema files).
+//   - "skipped_no_schema_change": the files the PR proposes against the
+//     default branch touch nothing the target's plan reads, so merging the PR
+//     cannot change the target's schema; its row was left untouched.
 //   - "skipped_superseded": a racing write (a synchronize that re-planned a
 //     newer head, or an apply that claimed the row) landed first and is
 //     authoritative; the refresh yielded to it. A plan that started after a

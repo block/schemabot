@@ -76,6 +76,7 @@ const (
 	mergeGateOutcomeSkippedInFlight   = "skipped_in_flight"
 	mergeGateOutcomeSkippedPRClosed   = "skipped_pr_closed"
 	mergeGateOutcomeSkippedNotManaged = "skipped_not_managed"
+	mergeGateOutcomeSkippedNoChange   = "skipped_no_schema_change"
 	mergeGateOutcomeSkippedSuperseded = "skipped_superseded"
 	mergeGateOutcomeSkippedCurrent    = "skipped_current"
 )
@@ -676,6 +677,25 @@ func (h *Handler) refreshPRPlanForTarget(ctx context.Context, req *storage.Merge
 		return nil
 	}
 
+	// A re-plan reads the database's schema from the PR's branch whether or
+	// not the PR changes it, so a PR that leaves the database alone would plan
+	// as reverting the apply that triggered this fan-out. Merging such a PR
+	// cannot change the database's schema, so it is left untouched.
+	changes, err := h.prChangesTarget(prCtx, client, req, repo, pr, prInfo)
+	if err != nil {
+		return fmt.Errorf("discover which databases %s#%d changes for merge gate (target %s/%s in %s, apply %s): %w",
+			repo, pr, req.DatabaseType, req.DatabaseName, req.Environment, req.ApplyIdentifier, err)
+	}
+	if !changes {
+		h.logger.Info("merge gate skipping PR that changes no schema for the target; merging it cannot change the database's schema",
+			"apply_id", req.ApplyIdentifier, "repo", repo, "pr", pr, "head_sha", prInfo.HeadSHA,
+			"environment", req.Environment, "database_type", req.DatabaseType,
+			"database", req.DatabaseName, "check_id", check.ID,
+			"check_conclusion", check.Conclusion)
+		metrics.RecordMergeGatePROutcome(ctx, req.DatabaseName, req.Environment, mergeGateOutcomeSkippedNoChange)
+		return nil
+	}
+
 	schemaResult, err := h.createManagedSchemaRequestFromPR(prCtx, client, repo, pr, req.Environment, req.DatabaseName, action.Plan)
 	if err != nil {
 		if isMergeGateNotManagedError(err) {
@@ -1015,6 +1035,19 @@ func (h *Handler) startMergeGateHeartbeat(ctx context.Context, req *storage.Merg
 // determinate "this PR does not manage the target here" answer — safe to skip
 // — as opposed to uncertainty (GitHub unavailability, storage failure), which
 // must fail closed or retry.
+// prChangesTarget reports whether the PR's own plan would cover the merge gate
+// request's database: whether the files the PR proposes against the default
+// branch touch that database's schema or config. It uses the same discovery an
+// auto-plan uses to pick the databases it plans.
+func (h *Handler) prChangesTarget(ctx context.Context, client *ghclient.InstallationClient, req *storage.MergeGateRequest, repo string, pr int, prInfo *ghclient.PullRequestInfo) (bool, error) {
+	// The fan-out has no webhook delivery, so the discovery logs carry none.
+	discovery, err := h.readPRPlanDiscovery(ctx, client, repo, pr, prInfo, "merge_gate", "")
+	if err != nil {
+		return false, err
+	}
+	return checkDatabaseKeysForConfigs(discovery.managed)[newCheckDatabaseKey(req.DatabaseName, req.DatabaseType)], nil
+}
+
 func isMergeGateNotManagedError(err error) bool {
 	var dbNotFound *ghclient.DatabaseNotFoundError
 	var outsideAllowedDirs *schemaConfigOutsideAllowedDirsError
