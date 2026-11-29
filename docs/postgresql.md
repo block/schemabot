@@ -913,7 +913,18 @@ failing afterwards:
 | Change | What breaks | What to do |
 |---|---|---|
 | Changes a column that a PL/pgSQL trigger function reads as `NEW.column` or `OLD.column` | PostgreSQL records no dependency for that read, so the trigger fails on every row it fires on | Change the trigger function first |
-| Drops or retypes a column, or makes one `NOT NULL`, on a table a subscription writes | The subscription stops at the publisher's next change for the table and retries it in a loop. The publisher keeps WAL until it catches up | Make the same change on the publisher first |
+| Changes a table a subscription writes so it cannot take what the publisher still sends | The subscription stops at the publisher's next change for the table and retries it in a loop. The publisher keeps WAL until it catches up | The step the plan names for the change, below |
+
+Which side changes first depends on the change:
+
+| Change on the subscriber | What to do |
+|---|---|
+| Drops a column | Drop it on the publisher first, or take it out of the publication |
+| Changes a column's type | Change it here first only if the new type accepts every value the publisher sends, as a wider type does. Otherwise change it on the publisher first |
+| Makes a column `NOT NULL` | Make it `NOT NULL` on the publisher first |
+| Adds a `NOT NULL` column with no `DEFAULT` | Give it a `DEFAULT`, or add it without `NOT NULL` and set `NOT NULL` once the publisher sends it |
+| Drops the index or constraint the replica identity uses | Point `REPLICA IDENTITY` at another unique index first, unless the publisher sends whole rows |
+| Renames the table or a column, or moves the table to another schema | Pause writes on the publisher until the subscription catches up, then make the change on both sides |
 
 These carry a warning, because whether they are safe depends on something the
 plan cannot see:
@@ -921,8 +932,9 @@ plan cannot see:
 | Change | Warning |
 |---|---|
 | Changes a column of a table whose trigger function SchemaBot cannot read for it, such as one in another language or one that runs dynamic SQL | Read the trigger function before applying |
-| Adds a unique, primary key, or `CHECK` rule to a table a subscription writes | A row the publisher sends later can break the rule and stop replication at that row |
-| Adds a column or creates a table that a publication sends, while a `pgoutput` slot may read it | A subscriber that does not have the column or table yet stops at the first change that carries it. Add it on every subscriber first |
+| Adds a unique, primary key, or `CHECK` rule to a table a subscription writes | A row the publisher sends later can break the rule and stop replication at that row. Add the same rule on the publisher first |
+| Adds a column that a publication sends, while a `pgoutput` slot may read it | A subscriber that does not have the column yet stops at the first change that carries it. Add the column on each subscriber first |
+| Creates a table that a publication sends, while a `pgoutput` slot may read it | Create the table on each subscriber first, apply, then run `ALTER SUBSCRIPTION ... REFRESH PUBLICATION` on each subscriber |
 
 ### Tables with no schema file
 

@@ -6,6 +6,7 @@ import (
 	pgplan "github.com/block/pg-sprite/pkg/plan"
 	"github.com/block/pg-sprite/pkg/planner"
 	"github.com/block/pg-sprite/pkg/router"
+	pgstatement "github.com/block/pg-sprite/pkg/statement"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -59,11 +60,12 @@ func TestTableChangesMarksAChangeATriggerReadsUnsafe(t *testing.T) {
 
 // A column drop on a table a subscription writes stops that subscription at
 // the publisher's next change. The plan marks it unsafe with one finding for
-// the dropped values and one for the subscription.
+// the dropped values and one for the subscription, which says to drop the
+// column on the publisher first.
 func TestTableChangesAddsAStoppedSubscriptionToADropsReason(t *testing.T) {
 	report := existingTableReport("ALTER TABLE public.orders DROP COLUMN note",
-		planner.Decision{StopsSubscriptions: []string{`"orders_sub"`}},
-		planner.Decision{StopsSubscriptions: []string{`"orders_sub"`}})
+		planner.Decision{Kind: pgstatement.OpDropColumn, StopsSubscriptions: []string{`"orders_sub"`}},
+		planner.Decision{Kind: pgstatement.OpDropColumn, StopsSubscriptions: []string{`"orders_sub"`}})
 	report.Statements[0].Destructive = true
 
 	change := planOrders(t, report)
@@ -72,7 +74,25 @@ func TestTableChangesAddsAStoppedSubscriptionToADropsReason(t *testing.T) {
 	reasons := ui.LintReasons(change.UnsafeReason)
 	require.Len(t, reasons, 2)
 	assert.Equal(t, `statement removes live structure from table "orders"`, reasons[0])
-	assert.Equal(t, `statement leaves table "orders" unable to take a change that subscription "orders_sub" still receives from the publisher: replication stops at that change and retries it in a loop, and the publisher keeps WAL until it catches up. Make the same change on the publisher first`, reasons[1])
+	assert.Equal(t, `statement leaves table "orders" unable to take a change that subscription "orders_sub" still receives from the publisher: replication stops at that change and retries it in a loop, and the publisher keeps WAL until it catches up. Drop the column on the publisher first, or take it out of the publication, then run the change here`, reasons[1])
+}
+
+// Which side changes first depends on the operation: a wider type can go on
+// the subscriber first, while an added NOT NULL column needs a DEFAULT
+// rather than the publisher going first. Each operation's step is its own
+// finding, and a step that joins two clauses stays one finding.
+func TestStatementRiskReasonsGiveEachOperationsStepForAStoppedSubscription(t *testing.T) {
+	reasons := statementRiskReasons(pgplan.Statement{Decisions: []planner.Decision{
+		{Kind: pgstatement.OpAlterColumnType, StopsSubscriptions: []string{`"orders_sub"`}},
+		{Kind: pgstatement.OpAddColumn, StopsSubscriptions: []string{`"orders_sub"`, `"audit_sub"`}},
+	}}, "orders")
+
+	require.Len(t, reasons, 2)
+	assert.Equal(t, `statement leaves table "orders" unable to take a change that subscription "orders_sub" still receives from the publisher: replication stops at that change and retries it in a loop, and the publisher keeps WAL until it catches up. Run the change here first only if the new type accepts every value the publisher sends, as a wider type does, otherwise change the type on the publisher first, so it sends only values the new type accepts`, reasons[0])
+	assert.Equal(t, `statement leaves table "orders" unable to take a change that subscriptions "orders_sub", "audit_sub" still receive from the publisher: replication stops at that change and retries it in a loop, and the publisher keeps WAL until it catches up. Give the column a DEFAULT, or add it without NOT NULL and set NOT NULL once the publisher sends it`, reasons[1])
+	for _, reason := range reasons {
+		assert.Len(t, ui.LintReasons(reason), 1, "each step renders as one finding")
+	}
 }
 
 // A planner-rendered name that holds the finding separator does not split
@@ -99,16 +119,17 @@ func TestTableChangesLeavesAChangeWithoutOutsideRisksSafe(t *testing.T) {
 
 // Findings whose safety depends on something the plan cannot see are
 // warnings for the reviewer, one of each kind for the table, naming every
-// object the planner reported once.
+// object the planner reported once and the planner's next step.
 func TestPlannerWarningsNameWhatTheReviewerMustCheck(t *testing.T) {
 	report := existingTableReport("ALTER TABLE public.orders ADD COLUMN note text",
 		planner.Decision{
+			Kind:                    pgstatement.OpAddColumn,
 			UncheckedTriggers:       []string{`"orders_sync" ON "public"."orders" (function "public"."sync"() language plpython3u)`},
 			MayStallSubscriptions:   []string{`"orders_sub"`},
 			ReplicatingPublications: []string{`"orders_pub"`},
 			ReplicationSlots:        []string{`"cdc"`, `"replica"`},
 		},
-		planner.Decision{ReplicatingPublications: []string{`"orders_pub"`}})
+		planner.Decision{Kind: pgstatement.OpAddColumn, ReplicatingPublications: []string{`"orders_pub"`}})
 
 	assert.Equal(t, []engine.LintViolation{
 		{
@@ -117,13 +138,26 @@ func TestPlannerWarningsNameWhatTheReviewerMustCheck(t *testing.T) {
 		},
 		{
 			Table: "orders", Linter: linterSubscriptionMayStall, Severity: "warning",
-			Message: `Subscription "orders_sub" writes table "orders", and the new rule can reject a row the publisher sends later, which stops replication at that row. Check that the publisher's rows meet the rule before applying`,
+			Message: `Subscription "orders_sub" writes table "orders", and the new rule can reject a row the publisher sends later, which stops replication at that row. Add the same rule on the publisher first, so it never sends a row that breaks it`,
 		},
 		{
 			Table: "orders", Linter: linterReplicatingPublication, Severity: "warning",
-			Message: `Publication "orders_pub" sends this change to logical replication, read by slots "cdc", "replica". A subscriber that does not have the new column or table stops at the first change that carries it. Add it on every subscriber before applying`,
+			Message: `Publication "orders_pub" sends this change to logical replication, read by slots "cdc", "replica". A subscriber that does not have the new column or table stops at the first change that carries it. Add the column on each subscriber first, then run the change here`,
 		},
 	}, plannerWarnings(report, "orders"))
+}
+
+// A created table reaches a subscriber only after its subscription is
+// refreshed, so its publication warning gives that order instead of the
+// added column's.
+func TestPlannerWarningsGiveACreatedTablesOrderOfWork(t *testing.T) {
+	report := existingTableReport("CREATE TABLE public.orders (id bigint PRIMARY KEY)",
+		planner.Decision{Kind: pgstatement.OpCreateTable, ReplicatingPublications: []string{`"all_tables"`}, ReplicationSlots: []string{`"cdc"`}})
+
+	assert.Equal(t, []engine.LintViolation{{
+		Table: "orders", Linter: linterReplicatingPublication, Severity: "warning",
+		Message: `Publication "all_tables" sends this change to logical replication, read by slot "cdc". A subscriber that does not have the new column or table stops at the first change that carries it. Create the table on each subscriber first, run the change here, then run ALTER SUBSCRIPTION ... REFRESH PUBLICATION on each subscriber`,
+	}}, plannerWarnings(report, "orders"))
 }
 
 // A plan with no outside findings raises no warnings.
