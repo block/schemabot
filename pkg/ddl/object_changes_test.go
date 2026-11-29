@@ -29,9 +29,14 @@ func TestTiDBObjectChanges(t *testing.T) {
 			name: "create table names its columns and keys",
 			stmt: "CREATE TABLE `Orders` (id bigint, Total int, PRIMARY KEY (id), KEY idx_total (Total), CONSTRAINT fk_c FOREIGN KEY (id) REFERENCES c (id))",
 			want: ObjectChanges{
-				Added:      objs(tbl("orders"), col("id"), col("total"), idx("primary"), idx("idx_total"), cons("fk_c")),
+				Added:      objs(tbl("orders"), col("id"), col("total"), idx("primary"), idx("idx_total"), cons("fk_c"), idx("fk_c")),
 				Referenced: objs(col("id"), col("total")),
 			},
+		},
+		{
+			name: "an unnamed foreign key adds an unnamed index for its backing index",
+			stmt: "ALTER TABLE events ADD FOREIGN KEY (ref) REFERENCES refs (id)",
+			want: ObjectChanges{Referenced: objs(col("ref")), Unnamed: []SchemaObjectKind{ObjectConstraint, ObjectIndex}},
 		},
 		{
 			name: "drop tables",

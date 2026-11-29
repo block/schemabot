@@ -240,7 +240,10 @@ func alterSpecObjectChanges(changes *ObjectChanges, table string, spec *ast.Alte
 
 // addMySQLConstraint records a constraint a statement adds, and the columns
 // it covers. Keys are indexes in MySQL; foreign keys and checks are
-// constraints.
+// constraints. A foreign key also adds the index MySQL builds to back it
+// when no existing index covers its columns. That index takes the key's
+// name, or its first column's when the key has none, so an unnamed foreign
+// key records an unnamed index too.
 func addMySQLConstraint(changes *ObjectChanges, table string, c *ast.Constraint) {
 	if c == nil {
 		return
@@ -250,6 +253,7 @@ func addMySQLConstraint(changes *ObjectChanges, table string, c *ast.Constraint)
 		changes.add(ObjectIndex, mysqlPrimaryKeyName)
 	case ast.ConstraintForeignKey:
 		changes.addKey(ObjectConstraint, lowerName(c.Name))
+		changes.addKey(ObjectIndex, lowerName(c.Name))
 	case ast.ConstraintCheck:
 		changes.addKey(ObjectConstraint, lowerName(c.Name))
 		changes.reference(ObjectTable, table)

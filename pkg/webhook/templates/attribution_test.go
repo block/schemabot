@@ -70,6 +70,20 @@ func TestUndoesAttributedWork(t *testing.T) {
 			want:    true,
 		},
 		{
+			name:    "dropping the index backing a foreign key the owner added without naming it",
+			parser:  mysql,
+			owner:   []string{"ALTER TABLE `events` ADD FOREIGN KEY (`ref`) REFERENCES `refs` (`id`)"},
+			planned: "ALTER TABLE `events` DROP INDEX `ref`",
+			want:    true,
+		},
+		{
+			name:    "dropping the index backing a foreign key the owner named",
+			parser:  mysql,
+			owner:   []string{"ALTER TABLE `events` ADD CONSTRAINT `fk_ref` FOREIGN KEY (`ref`) REFERENCES `refs` (`id`)"},
+			planned: "ALTER TABLE `events` DROP INDEX `fk_ref`",
+			want:    true,
+		},
+		{
 			name:    "postgres: dropping an index the owner created without naming it",
 			parser:  postgres,
 			owner:   []string{"CREATE INDEX ON events (created_at)"},
