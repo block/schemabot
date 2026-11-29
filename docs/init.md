@@ -142,11 +142,15 @@ reporting success:
 
   0 of 2 tables · SchemaBot manages none of them yet.
 
+  /path/to/schema/
+  └── public/
+      └── schema.sql
+
   ⚠️  Not managed: 2 tables have no schema file, so schemabot.yaml lists them in ignore_tables:
     public.audit_log: unlogged tables cannot be rendered as a desired schema
     public.events_raw: unlogged tables cannot be rendered as a desired schema
 
-  SchemaBot leaves them alone. To manage a new table, add its schema file under schema, then review the plan:
+  SchemaBot leaves them alone. To manage a new table, add its schema file to its namespace directory above, then review the plan:
 
     schemabot plan -s schema -e development
 ```

@@ -202,13 +202,14 @@ func initManagesNoTable(result *initResult) bool {
 // initNoneManaged is the completion for an import that left out every table
 // it found. Nothing is ready to manage, so it says so instead of reporting
 // success, and names the step that does work: a new table in its own schema
-// file.
+// file. The schema tree shows the namespace directories setup wrote, which
+// is where that file goes.
 func initNoneManaged(result *initResult, next string) string {
 	heading := lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#9A6700", Dark: "#D29922"}).Render("No tables imported")
 	found := len(result.SkippedTables)
-	return fmt.Sprintf("\n  %s\n\n  0 of %d %s · SchemaBot manages none of them yet.\n\n%s  SchemaBot leaves %s alone. To manage a new table, add its schema file under %s, then review the plan:\n\n    %s\n\n",
-		heading, found, ui.PluralizeLabel("table", "tables", found), initSkippedSummary(result.SkippedTables),
-		ui.PluralizeLabel("it", "them", found), initTerminalText(result.SchemaDir), next)
+	return fmt.Sprintf("\n  %s\n\n  0 of %d %s · SchemaBot manages none of them yet.\n\n%s\n%s  SchemaBot leaves %s alone. To manage a new table, add its schema file to its namespace directory above, then review the plan:\n\n    %s\n\n",
+		heading, found, ui.PluralizeLabel("table", "tables", found), initSchemaTree(result.SchemaDir), initSkippedSummary(result.SkippedTables),
+		ui.PluralizeLabel("it", "them", found), next)
 }
 
 // initSkippedSummary names the tables the import left out, one per line, so
