@@ -133,7 +133,6 @@ func TestRunCreatesAppAndSavesCredentials(t *testing.T) {
 			body, _ := get(t, callback, http.StatusOK)
 			assert.Contains(t, body, `href="https://github.com/apps/schemabot-acme/installations/new"`)
 			assert.Contains(t, body, "<b>schemabot-acme</b> created")
-			assert.Contains(t, body, filepath.Join(root, "github-app-schemabot-acme"))
 			return nil
 		},
 	})

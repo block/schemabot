@@ -258,7 +258,6 @@ func (f *flow) callback(w http.ResponseWriter, r *http.Request) {
 	render(w, http.StatusOK, "install", installData{
 		pageData:   pageData{Step: 2, Address: f.host},
 		Slug:       saved.App.Slug,
-		Dir:        saved.Dir,
 		InstallURL: saved.App.InstallURL(),
 	})
 	f.done <- outcome{saved: saved}

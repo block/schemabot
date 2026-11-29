@@ -38,7 +38,6 @@ type startData struct {
 type installData struct {
 	pageData
 	Slug       string
-	Dir        string
 	InstallURL string
 }
 

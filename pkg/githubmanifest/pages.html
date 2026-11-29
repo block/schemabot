@@ -166,17 +166,17 @@ footer code { background: transparent; padding: 0; }
 
 {{define "install"}}{{template "top" .}}
   <h1>Install SchemaBot</h1>
-  <p class="sub">Pick the repositories SchemaBot should watch. One test repository is enough to start.</p>
+  <p class="sub">Choose the repositories it should watch. One is enough to start.</p>
   <div class="card">
     <div class="section">
       <div class="status">
         <div class="check">{{check}}</div>
-        <div><b>{{.Slug}}</b> created<span>Saved to <code>{{.Dir}}</code>, readable only by you</span></div>
+        <div><b>{{.Slug}}</b> created<span>Its keys are saved on this machine, readable only by you.</span></div>
       </div>
     </div>
     <div class="actions">
       <a class="btn" href="{{.InstallURL}}">{{ghmark}}<span>Install on GitHub</span></a>
-      <p class="fine">Then add the config the terminal printed to your SchemaBot server.</p>
+      <p class="fine">Then add the config from your terminal to your SchemaBot server.</p>
     </div>
   </div>
 {{template "bottom" .}}
