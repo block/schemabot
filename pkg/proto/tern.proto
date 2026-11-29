@@ -499,6 +499,10 @@ message PulledNamespace {
   // them in full, in name order. Set only when the request asked for
   // skip_unrepresentable_tables.
   repeated SkippedTable skipped_tables = 5;
+  // Enum type name → the schema file that declares it, a CREATE TYPE ... AS
+  // ENUM listing its labels in order. PostgreSQL only; a table's column can
+  // use the type, so a baseline without these files cannot create its tables.
+  map<string, string> enum_types = 6;
 }
 
 // SkippedTable is a live table a pull, or a plan's rollback capture, left

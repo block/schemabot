@@ -31,6 +31,9 @@ func WritePullSchema(resp *apitypes.PullSchemaResponse) {
 		rows = append(rows, BoxRow{Label: "Namespaces", Value: strconv.Itoa(len(resp.Namespaces))})
 	}
 	rows = append(rows, BoxRow{Label: "Tables", Value: strconv.Itoa(int(resp.TableCount))})
+	if enumTypes := pulledEnumTypeCount(resp); enumTypes > 0 {
+		rows = append(rows, BoxRow{Label: "Enum types", Value: strconv.Itoa(enumTypes)})
+	}
 	if skipped := pulledSkippedCount(resp); skipped > 0 {
 		rows = append(rows, BoxRow{Label: "Skipped", Value: fmt.Sprintf("%s %d %s, not in the output", glyph.Attention, skipped, ui.Pluralize("table", skipped))})
 	}
@@ -40,10 +43,25 @@ func WritePullSchema(resp *apitypes.PullSchemaResponse) {
 	for _, name := range sortedKeys(resp.Namespaces) {
 		ns := resp.Namespaces[name]
 		fmt.Println()
-		fmt.Println(annotation(fmt.Sprintf("-- Namespace %s — %d %s",
-			emphasis("`"+name+"`"), len(ns.Tables), ui.Pluralize("table", len(ns.Tables)))))
+		heading := fmt.Sprintf("-- Namespace %s — %d %s",
+			emphasis("`"+name+"`"), len(ns.Tables), ui.Pluralize("table", len(ns.Tables)))
+		if n := len(ns.EnumTypes); n > 0 {
+			heading += fmt.Sprintf(", %d %s", n, ui.Pluralize("enum type", n))
+		}
+		fmt.Println(annotation(heading))
 		writePulledLint(ns.Lint)
 		writePulledSkippedTables(ns.SkippedTables)
+
+		// Enum types print first: a table whose column uses one can only be
+		// created after it, so the output stays runnable as written.
+		for _, enumType := range sortedKeys(ns.EnumTypes) {
+			fmt.Println()
+			stmt := terminateStatement(ns.EnumTypes[enumType])
+			if ui.Colors {
+				stmt = FormatSQL(stmt)
+			}
+			fmt.Println(stmt)
+		}
 
 		for _, table := range sortedKeys(ns.Tables) {
 			fmt.Println()
@@ -445,4 +463,13 @@ func sortedKeys[V any](m map[string]V) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// pulledEnumTypeCount counts the enum types across every pulled namespace.
+func pulledEnumTypeCount(resp *apitypes.PullSchemaResponse) int {
+	count := 0
+	for _, ns := range resp.Namespaces {
+		count += len(ns.EnumTypes)
+	}
+	return count
 }

@@ -101,6 +101,7 @@ func TestFilterPullSchemaTablesKeepsSubstringMatches(t *testing.T) {
 					"payments":      "CREATE TABLE `payments` (`id` bigint NOT NULL);",
 				},
 				Artifacts:        map[string]string{"vschema": "{}"},
+				EnumTypes:        map[string]string{"mood": "CREATE TYPE mood AS ENUM ('happy');\n"},
 				NamespaceCatalog: &apitypes.NamespaceCatalog{Name: "orders", Engine: "mysql", TableCount: 3},
 				TableCatalog: map[string]*apitypes.TableCatalog{
 					"users":    {Name: "users"},
@@ -127,6 +128,7 @@ func TestFilterPullSchemaTablesKeepsSubstringMatches(t *testing.T) {
 		"user_settings": "CREATE TABLE `user_settings` (`id` bigint NOT NULL);",
 	}, ns.Tables)
 	assert.Nil(t, ns.Artifacts, "namespace-scoped artifacts must be omitted from a table-filtered pull")
+	assert.Nil(t, ns.EnumTypes, "namespace-scoped enum types must be omitted from a table-filtered pull")
 	require.NotNil(t, ns.NamespaceCatalog)
 	assert.Equal(t, int32(len(ns.Tables)), ns.NamespaceCatalog.TableCount, "the namespace catalog count must match the filtered tables")
 	assert.Equal(t, map[string]*apitypes.TableCatalog{"users": {Name: "users"}}, ns.TableCatalog)

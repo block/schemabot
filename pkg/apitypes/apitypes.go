@@ -727,6 +727,10 @@ type PulledNamespace struct {
 	// their schema file cannot describe them in full, in name order. Set only
 	// when the request asked for SkipUnrepresentableTables.
 	SkippedTables []SkippedTable `json:"skipped_tables,omitempty"`
+	// EnumTypes maps each PostgreSQL enum type in the namespace to the schema
+	// file that declares it. A pulled baseline writes each as its own file,
+	// since the tables whose columns use a type cannot be created without it.
+	EnumTypes map[string]string `json:"enum_types,omitempty"`
 }
 
 // SkippedTable is a live table a pull, or a plan's rollback capture, left

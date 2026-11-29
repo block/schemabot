@@ -70,6 +70,62 @@ func TestWritePullSchema_RendersSchemaAsExecutableSQL(t *testing.T) {
 		"a non-JSON artifact passes through unchanged, with CRLF normalized")
 }
 
+// A PostgreSQL pull that carries enum types counts them in the summary box and
+// the namespace heading, and prints each CREATE TYPE before the tables, so a
+// table whose column uses the type can be created after it when the output
+// runs as written.
+func TestWritePullSchema_RendersEnumTypesBeforeTables(t *testing.T) {
+	setColors(t, false)
+	out := captureStdout(t, func() {
+		WritePullSchema(&apitypes.PullSchemaResponse{
+			Database:    "orders-db",
+			Type:        "postgres",
+			Environment: "staging",
+			TableCount:  1,
+			Namespaces: map[string]*apitypes.PulledNamespace{
+				"app": {
+					Tables: map[string]string{
+						"orders": "CREATE TABLE app.orders (id bigint NOT NULL, status app.order_status NOT NULL);\n",
+					},
+					EnumTypes: map[string]string{
+						"order_status": "CREATE TYPE app.order_status AS ENUM ('pending', 'shipped');\n",
+						"currency":     "CREATE TYPE app.currency AS ENUM ('usd', 'eur')\n",
+					},
+				},
+			},
+		})
+	})
+
+	assert.Contains(t, out, "Enum types:")
+	assert.Contains(t, out, "-- Namespace `app` — 1 table, 2 enum types\n")
+	assert.Contains(t, out, "CREATE TYPE app.currency AS ENUM ('usd', 'eur');\n",
+		"a missing terminator is added")
+	assert.Contains(t, out, "CREATE TYPE app.order_status AS ENUM ('pending', 'shipped');\n")
+	assert.NotContains(t, out, ");;", "an existing terminator must not be doubled")
+	assert.Less(t, strings.Index(out, "CREATE TYPE app.currency"), strings.Index(out, "CREATE TYPE app.order_status"),
+		"enum types render in name order")
+	assert.Less(t, strings.Index(out, "CREATE TYPE app.order_status"), strings.Index(out, "CREATE TABLE app.orders"),
+		"enum types render before the tables that use them")
+}
+
+// A pull with no enum types shows neither the box row nor the heading suffix.
+func TestWritePullSchema_OmitsEnumTypesWhenNone(t *testing.T) {
+	setColors(t, false)
+	out := captureStdout(t, func() {
+		WritePullSchema(&apitypes.PullSchemaResponse{
+			Database:   "orders-db",
+			Type:       "postgres",
+			TableCount: 1,
+			Namespaces: map[string]*apitypes.PulledNamespace{
+				"app": {Tables: map[string]string{"orders": "CREATE TABLE app.orders (id bigint NOT NULL);\n"}},
+			},
+		})
+	})
+
+	assert.NotContains(t, out, "Enum types")
+	assert.Contains(t, out, "-- Namespace `app` — 1 table\n")
+}
+
 // A pull that asked for linting renders the audit as SQL comments under the
 // namespace header, so the output stays executable. An explicit empty audit
 // reads as clean; a pull without linting shows no lint line at all.
