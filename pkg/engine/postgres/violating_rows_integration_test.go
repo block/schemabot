@@ -37,9 +37,9 @@ func TestEngineApplyMatchFullForeignKeyOverAPartlyNullRow(t *testing.T) {
 	require.Len(t, outcomes, 2, "the add completes and the validation fails")
 	require.Equal(t, engine.StateCompleted, outcomes[0].State, outcomes[0].ErrorMessage)
 	require.Equal(t, engine.StateFailed, outcomes[1].State)
-	assert.Equal(t, `existing rows in "lines" set some but not all columns of foreign key "lines_order_fkey", which MATCH FULL does not allow; `+
-		"list them with `SELECT \"shop_id\", \"order_id\" FROM \"public\".\"lines\" WHERE num_nulls(\"shop_id\", \"order_id\") BETWEEN 1 AND 1 LIMIT 20`; "+
-		"set every column of the key or none of them, then apply again", outcomes[1].ErrorMessage)
+	assert.Equal(t, `existing rows in "lines" break MATCH FULL foreign key "lines_order_fkey"; `+
+		"list them with `SELECT c.shop_id, c.order_id FROM ONLY public.lines c WHERE num_nulls(c.shop_id, c.order_id) BETWEEN 1 AND 1 OR (c.shop_id IS NOT NULL AND c.order_id IS NOT NULL AND NOT EXISTS (SELECT FROM public.orders p WHERE p.shop_id = c.shop_id AND p.id = c.order_id)) LIMIT 20`; "+
+		"add the missing rows to public.orders, or set every key column or none, then apply again", outcomes[1].ErrorMessage)
 	assert.False(t, outcomes[1].Retryable, "a retry cannot pass until someone fixes the row")
 	assert.Equal(t, []string{"1"}, finderQueryRows(t, db, outcomes[1].ErrorMessage), "the query lists the partly NULL row")
 }
@@ -65,7 +65,7 @@ func TestEngineApplyUniqueIndexOverDuplicateRows(t *testing.T) {
 	failed := outcomes[len(outcomes)-1]
 	require.Equal(t, engine.StateFailed, failed.State)
 	assert.Contains(t, failed.ErrorMessage,
-		"list them with `SELECT \"email\", count(*) FROM \"public\".\"users\" WHERE \"email\" IS NOT NULL GROUP BY \"email\" HAVING count(*) > 1 LIMIT 20`")
+		"list them with `SELECT email, count(*) FROM ONLY public.users WHERE email IS NOT NULL GROUP BY 1 HAVING count(*) > 1 LIMIT 20`")
 	assert.NotContains(t, failed.ErrorMessage, "ada@example.com")
 	assert.Equal(t, []string{"ada@example.com"}, finderQueryRows(t, db, failed.ErrorMessage), "the query lists the duplicated email, not the NULLs")
 }

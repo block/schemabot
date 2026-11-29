@@ -196,7 +196,7 @@ var setNotNullOverANullRowFiles = map[string]string{
 // over the row with no display name: it names the column and hands the owner
 // a query that lists the rows.
 const nullDisplayNameDetail = `existing rows in "accounts" hold NULL in column "display_name", which NOT NULL does not allow; ` +
-	"list them with `SELECT * FROM \"public\".\"accounts\" WHERE \"display_name\" IS NULL LIMIT 20`; give each of them a value, then apply again"
+	"list them with `SELECT * FROM public.accounts WHERE display_name IS NULL LIMIT 20`; give each of them a value, then apply again"
 
 // failSetNotNullOverANullRow plans display_name NOT NULL over a table where
 // one row holds a null, applies the plan, and checks it stops at the helper's
