@@ -1721,7 +1721,7 @@ func publishersOf(publications []string) string {
 	for i, name := range publications {
 		quoted[i] = quoteName(name)
 	}
-	return fmt.Sprintf("%s %s would publish", plural(len(publications), "publication", "publications"), strings.Join(quoted, ", "))
+	return planner.DependentsPhrase("publication", "publications", quoted) + " would publish"
 }
 
 // rebuildWithoutIntegerKeyReason is the sentence for a change that needs a
