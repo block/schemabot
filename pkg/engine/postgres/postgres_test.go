@@ -177,7 +177,7 @@ var createShapeRefusalSentences = map[executor.CreateShapeCause]string{
 	executor.CreateShapeDuplicateName:       `statement for table "users" declares the same relation name more than once; give every table, index, constraint, and sequence a unique name`,
 	executor.CreateShapeMultipleOperations:  `statement for table "users" contains multiple create operations in one statement; split them into separate CREATE TABLE or CREATE INDEX statements`,
 	executor.CreateShapeUnsupportedKind:     `statement for table "users" uses a statement kind SchemaBot's PostgreSQL create path does not support; use CREATE TABLE or CREATE INDEX, or create the object outside SchemaBot`,
-	executor.CreateShapePublishedWithoutKey: `statement for table "users" declares no primary key, and a publication on the target publishes every new table's updates and deletes in its schema, so every UPDATE and DELETE on it would fail; add a primary key to its CREATE TABLE`,
+	executor.CreateShapePublishedWithoutKey: `statement for table "users" declares no primary key, and a publication on the target publishes the updates or deletes of every new table in its schema, so each published UPDATE or DELETE on it would fail; add a primary key to its CREATE TABLE`,
 }
 
 // Every create shape cause the planner can report renders as the sentence

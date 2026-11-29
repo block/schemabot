@@ -1703,7 +1703,7 @@ func createShapeRefusalReason(cause executor.CreateShapeCause, table string) (st
 	case executor.CreateShapeUnsupportedKind:
 		reason = "uses a statement kind SchemaBot's PostgreSQL create path does not support; use CREATE TABLE or CREATE INDEX, or create the object outside SchemaBot"
 	case executor.CreateShapePublishedWithoutKey:
-		reason = "declares no primary key, and a publication on the target publishes every new table's updates and deletes in its schema, so every UPDATE and DELETE on it would fail; add a primary key to its CREATE TABLE"
+		reason = "declares no primary key, and a publication on the target publishes the updates or deletes of every new table in its schema, so each published UPDATE or DELETE on it would fail; add a primary key to its CREATE TABLE"
 	default:
 		return "", false
 	}
