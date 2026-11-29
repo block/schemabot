@@ -8,6 +8,7 @@ import (
 	"github.com/block/pg-sprite/pkg/schemadiff"
 	"github.com/jackc/pgx/v5/pgconn"
 	pganalyze "github.com/pganalyze/pg_query_go/v6"
+	pgquery "github.com/wasilibs/go-pgquery"
 )
 
 // failedStep is the statement whose failure on the table's rows is being
@@ -314,7 +315,7 @@ func notNullCheckColumn(expr *pganalyze.Node) (string, bool) {
 
 // parseSingle parses sql as one statement.
 func parseSingle(sql string) (*pganalyze.Node, bool) {
-	tree, err := pganalyze.Parse(sql)
+	tree, err := pgquery.Parse(sql)
 	if err != nil || len(tree.GetStmts()) != 1 {
 		return nil, false
 	}
@@ -328,12 +329,12 @@ func deparseExpr(expr *pganalyze.Node) (string, bool) {
 	if expr == nil {
 		return "", false
 	}
-	tree, err := pganalyze.Parse("SELECT WHERE true")
+	tree, err := pgquery.Parse("SELECT WHERE true")
 	if err != nil || len(tree.GetStmts()) != 1 {
 		return "", false
 	}
 	tree.GetStmts()[0].GetStmt().GetSelectStmt().WhereClause = expr
-	sql, err := pganalyze.Deparse(tree)
+	sql, err := pgquery.Deparse(tree)
 	if err != nil {
 		return "", false
 	}
