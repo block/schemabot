@@ -39,10 +39,16 @@ func pulledTables(tables map[string]string) *ternv1.PullSchemaResponse {
 // production environment routes to env.
 func pullTargetService(t *testing.T, env EnvironmentConfig, clients map[string]tern.Client) *Service {
 	t.Helper()
+	return pullTargetServiceOfType(t, storage.DatabaseTypeMySQL, env, clients)
+}
+
+// pullTargetServiceOfType is pullTargetService for a database of the given type.
+func pullTargetServiceOfType(t *testing.T, databaseType string, env EnvironmentConfig, clients map[string]tern.Client) *Service {
+	t.Helper()
 	cfg := &ServerConfig{
 		Databases: map[string]DatabaseConfig{
 			"testapp": {
-				Type:         storage.DatabaseTypeMySQL,
+				Type:         databaseType,
 				Environments: map[string]EnvironmentConfig{"production": env},
 			},
 		},
@@ -563,4 +569,79 @@ func TestExecutePullSchema_SkippedTableInANamespaceTheBaselineLacks(t *testing.T
 		{Table: "events", Reason: "schema files cannot describe its table inheritance"},
 	}, resp.Namespaces["testapp_0"].SkippedTables)
 	assertTableCountMatchesNamespaces(t, resp)
+}
+
+// pulledPostgresNamespace builds a one-namespace PostgreSQL pull response
+// holding the given tables and enum types.
+func pulledPostgresNamespace(tables, enumTypes map[string]string) *ternv1.PullSchemaResponse {
+	return &ternv1.PullSchemaResponse{
+		Database:    "testapp",
+		Type:        storage.DatabaseTypePostgres,
+		Environment: "production",
+		Namespaces:  map[string]*ternv1.PulledNamespace{"public": {Tables: tables, EnumTypes: enumTypes}},
+		TableCount:  int32(len(tables)),
+	}
+}
+
+// The schema a pull returns carries the primary's enum types, so a target whose
+// enum types differ does not hold that schema, even when every table agrees.
+// Each enum type a target holds with other labels, lacks, or holds alone is
+// reported as an enum type, apart from tables, and a difference in formatting
+// alone is not reported.
+func TestExecutePullSchema_ReportsEnumTypeDivergence(t *testing.T) {
+	const accounts = "CREATE TABLE accounts (id bigint PRIMARY KEY, state account_state NOT NULL);"
+	client := newPerTargetPullClient(map[string]*ternv1.PullSchemaResponse{
+		"testapp-001": pulledPostgresNamespace(map[string]string{"accounts": accounts}, map[string]string{
+			"account_state": "CREATE TYPE account_state AS ENUM ('open', 'closed');",
+			"mood":          "CREATE TYPE mood AS ENUM ('happy', 'sad');",
+			"tier":          "CREATE TYPE tier AS ENUM ('free', 'paid');",
+		}),
+		"testapp-002": pulledPostgresNamespace(map[string]string{"accounts": accounts}, map[string]string{
+			"account_state": "CREATE TYPE account_state AS ENUM ('open');",
+			"tier":          "create type tier as enum ('free',   'paid');",
+			"region":        "CREATE TYPE region AS ENUM ('eu', 'us');",
+		}),
+	}, nil)
+	svc := pullTargetServiceOfType(t, storage.DatabaseTypePostgres, multiTargetPullEnv(), map[string]tern.Client{"eu/production": client})
+
+	req := pullRequest()
+	req.Type = storage.DatabaseTypePostgres
+	resp, err := svc.ExecutePullSchema(t.Context(), req)
+	require.NoError(t, err)
+
+	require.Len(t, resp.Targets, 2)
+	diverged := resp.Targets[1]
+	assert.Equal(t, "testapp-002", diverged.Target)
+	assert.Equal(t, int32(1), diverged.TableCount, "enum types are not counted as tables")
+	assert.Equal(t, []apitypes.DivergedTable{
+		{Namespace: "public", Table: "account_state", Kind: apitypes.DivergedEnumType, Difference: apitypes.DivergenceDiffers},
+		{Namespace: "public", Table: "mood", Kind: apitypes.DivergedEnumType, Difference: apitypes.DivergenceOnlyOnPrimary},
+		{Namespace: "public", Table: "region", Kind: apitypes.DivergedEnumType, Difference: apitypes.DivergenceOnlyOnTarget},
+	}, diverged.DivergedTables)
+}
+
+// A table the environment skips is left out of the comparison, but an enum
+// type of the same name is a different object and is still compared.
+func TestExecutePullSchema_ComparesAnEnumTypeNamedLikeASkippedTable(t *testing.T) {
+	primary := pulledPostgresNamespace(map[string]string{}, map[string]string{
+		"events": "CREATE TYPE events AS ENUM ('created');",
+	})
+	primary.Namespaces["public"].SkippedTables = []*ternv1.SkippedTable{{Table: "events", Reason: "schema files cannot describe its table inheritance"}}
+	client := newPerTargetPullClient(map[string]*ternv1.PullSchemaResponse{
+		"testapp-001": primary,
+		"testapp-002": pulledPostgresNamespace(map[string]string{}, map[string]string{
+			"events": "CREATE TYPE events AS ENUM ('created', 'deleted');",
+		}),
+	}, nil)
+	svc := pullTargetServiceOfType(t, storage.DatabaseTypePostgres, multiTargetPullEnv(), map[string]tern.Client{"eu/production": client})
+
+	req := pullRequest()
+	req.Type = storage.DatabaseTypePostgres
+	resp, err := svc.ExecutePullSchema(t.Context(), req)
+	require.NoError(t, err)
+
+	require.Len(t, resp.Targets, 2)
+	assert.Equal(t, []apitypes.DivergedTable{
+		{Namespace: "public", Table: "events", Kind: apitypes.DivergedEnumType, Difference: apitypes.DivergenceDiffers},
+	}, resp.Targets[1].DivergedTables)
 }

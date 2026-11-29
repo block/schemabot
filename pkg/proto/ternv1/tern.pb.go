@@ -861,9 +861,11 @@ type PulledNamespace struct {
 	// them in full, in name order. Set only when the request asked for
 	// skip_unrepresentable_tables.
 	SkippedTables []*SkippedTable `protobuf:"bytes,5,rep,name=skipped_tables,json=skippedTables,proto3" json:"skipped_tables,omitempty"`
-	// Enum type name → the schema file that declares it, a CREATE TYPE ... AS
-	// ENUM listing its labels in order. PostgreSQL only; a table's column can
-	// use the type, so a baseline without these files cannot create its tables.
+	// Enum type name → the schema file that declares it, for each enum type the
+	// namespace declares as a standalone schema object, listing its labels in
+	// order. A table's column can use the type, so a baseline without these
+	// files cannot create its tables. An engine whose enums live only in column
+	// definitions leaves it empty.
 	EnumTypes     map[string]string `protobuf:"bytes,6,rep,name=enum_types,json=enumTypes,proto3" json:"enum_types,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

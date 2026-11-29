@@ -112,7 +112,14 @@ func writeNamespaceContext(databaseType, namespace string) {
 	if databaseType != storage.DatabaseTypePostgres {
 		return
 	}
-	stmt := "SET search_path TO " + statement.QuoteIdent(namespace) + ";"
+	path := statement.QuoteIdent(namespace)
+	if namespace != "public" {
+		// The pulled DDL names a type from public, such as citext or a public
+		// enum type, without its schema, as the server does when public is on
+		// the search path.
+		path += ", public"
+	}
+	stmt := "SET search_path TO " + path + ";"
 	if ui.Colors {
 		stmt = FormatSQL(stmt)
 	}
@@ -204,9 +211,8 @@ func writeTargetDivergence(resp *apitypes.PullSchemaResponse) {
 		case target.Primary:
 			parts = append(parts, "primary target, holds none of the namespaces below")
 		}
-		if n := len(target.DivergedTables); n > 0 {
-			parts = append(parts, fmt.Sprintf("%d %s %s from %s",
-				n, ui.Pluralize("table", n), ui.PluralizeLabel("differs", "differ", n), baseline))
+		if objects := divergedObjectCounts(target.DivergedTables); objects != "" {
+			parts = append(parts, objects+" from "+baseline)
 		}
 		if len(parts) == 0 {
 			if holdsAny(target, resp.Namespaces) {
@@ -224,9 +230,37 @@ func writeTargetDivergence(resp *apitypes.PullSchemaResponse) {
 				// reported, since dropping it would understate the divergence.
 				label = table.Difference
 			}
-			fmt.Println(annotation(fmt.Sprintf("--   %s.%s: %s", table.Namespace, table.Table, label)))
+			name := table.Namespace + "." + table.Table
+			if table.Kind == apitypes.DivergedEnumType {
+				name += " (enum type)"
+			}
+			fmt.Println(annotation(fmt.Sprintf("--   %s: %s", name, label)))
 		}
 	}
+}
+
+// divergedObjectCounts phrases how many tables and enum types differ, such as
+// "2 tables and 1 enum type differ". It returns "" when nothing differs.
+func divergedObjectCounts(diverged []apitypes.DivergedTable) string {
+	var tables, enumTypes int
+	for _, object := range diverged {
+		if object.Kind == apitypes.DivergedEnumType {
+			enumTypes++
+		} else {
+			tables++
+		}
+	}
+	var counts []string
+	if tables > 0 {
+		counts = append(counts, fmt.Sprintf("%d %s", tables, ui.Pluralize("table", tables)))
+	}
+	if enumTypes > 0 {
+		counts = append(counts, fmt.Sprintf("%d %s", enumTypes, ui.Pluralize("enum type", enumTypes)))
+	}
+	if len(counts) == 0 {
+		return ""
+	}
+	return strings.Join(counts, " and ") + " " + ui.PluralizeLabel("differs", "differ", tables+enumTypes)
 }
 
 // reportsNonPrimaryBaseline reports whether any difference listed is against a

@@ -174,6 +174,11 @@ func filterPullTargetDivergence(resp *apitypes.PullSchemaResponse, needle string
 		}
 		kept := make([]apitypes.DivergedTable, 0, len(target.DivergedTables))
 		for _, table := range target.DivergedTables {
+			// The filtered schema carries no enum types, so neither does the
+			// divergence printed beside it.
+			if table.Kind != "" {
+				continue
+			}
 			if !strings.Contains(strings.ToLower(table.Table), needle) {
 				continue
 			}

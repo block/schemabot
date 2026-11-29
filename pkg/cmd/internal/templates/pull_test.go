@@ -99,8 +99,8 @@ func TestWritePullSchema_RendersEnumTypesBeforeTables(t *testing.T) {
 	})
 
 	assert.Contains(t, out, "Enum types:")
-	assert.Contains(t, out, "-- Namespace `app` — 2 enum types\nSET search_path TO app;\n")
-	assert.Contains(t, out, "-- Namespace `app` — 1 table\nSET search_path TO app;\n")
+	assert.Contains(t, out, "-- Namespace `app` — 2 enum types\nSET search_path TO app, public;\n")
+	assert.Contains(t, out, "-- Namespace `app` — 1 table\nSET search_path TO app, public;\n")
 	assert.Contains(t, out, "CREATE TYPE currency AS ENUM ('usd', 'eur');\n",
 		"a missing terminator is added")
 	assert.Contains(t, out, "CREATE TYPE order_status AS ENUM ('pending', 'shipped');\n")
@@ -135,7 +135,7 @@ func TestWritePullSchema_RendersEveryNamespacesEnumTypesBeforeAnyTable(t *testin
 
 	enumType := strings.Index(out, "CREATE TYPE invoice_state")
 	require.NotEqual(t, -1, enumType)
-	assert.Less(t, strings.Index(out, "SET search_path TO billing;"), enumType,
+	assert.Less(t, strings.Index(out, "SET search_path TO billing, public;"), enumType,
 		"the type is created in its own namespace")
 	assert.Less(t, enumType, strings.Index(out, "CREATE TABLE orders"),
 		"the type in billing renders before the table in app that uses it")
@@ -166,13 +166,13 @@ func TestWritePullSchema_SetsTheNamespaceOfEachSection(t *testing.T) {
 	})
 
 	assert.Equal(t, []string{
-		`SET search_path TO "Billing";`,
+		`SET search_path TO "Billing", public;`,
 		"CREATE TYPE status AS ENUM ('open', 'paid');",
-		"SET search_path TO app;",
+		"SET search_path TO app, public;",
 		"CREATE TYPE status AS ENUM ('pending', 'shipped');",
-		`SET search_path TO "Billing";`,
+		`SET search_path TO "Billing", public;`,
 		"CREATE TABLE invoices (id bigint NOT NULL, state status NOT NULL);",
-		"SET search_path TO app;",
+		"SET search_path TO app, public;",
 		"CREATE TABLE orders (id bigint NOT NULL, state status NOT NULL);",
 	}, sqlStatements(out), "each statement runs in the namespace it was pulled from; a name that needs quoting is quoted")
 }
@@ -637,4 +637,70 @@ func TestWriteOnboardSkippedTables(t *testing.T) {
 	assert.Contains(t, out, "Not managed in namespace public: 1 table has no schema file, so schemabot.yaml lists it in ignore_tables:\n  audit_log: unlogged tables cannot be rendered as a desired schema\n")
 
 	assert.Empty(t, captureStdout(t, func() { WriteOnboardSkippedTables("public", nil) }))
+}
+
+// A target whose enum types differ from the schema below says how many tables
+// and how many enum types differ, and labels each enum type as one, so an
+// operator does not go looking for a table that is not there.
+func TestWritePullSchema_RendersEnumTypeDivergence(t *testing.T) {
+	setColors(t, false)
+	out := captureStdout(t, func() {
+		WritePullSchema(&apitypes.PullSchemaResponse{
+			Database:    "orders-db",
+			Type:        "postgres",
+			Environment: "production",
+			TableCount:  1,
+			Namespaces: map[string]*apitypes.PulledNamespace{
+				"app": {Tables: map[string]string{"orders": "CREATE TABLE orders (id bigint PRIMARY KEY);\n"}},
+			},
+			Targets: []*apitypes.TargetDivergence{
+				{Deployment: "eu", Target: "orders-001", TableCount: 1, Primary: true},
+				{Deployment: "eu", Target: "orders-002", TableCount: 1, DivergedTables: []apitypes.DivergedTable{
+					{Namespace: "app", Table: "orders", Difference: apitypes.DivergenceDiffers},
+					{Namespace: "app", Table: "order_state", Kind: apitypes.DivergedEnumType, Difference: apitypes.DivergenceDiffers},
+					{Namespace: "app", Table: "tier", Kind: apitypes.DivergedEnumType, Difference: apitypes.DivergenceOnlyOnTarget},
+				}},
+				{Deployment: "eu", Target: "orders-003", TableCount: 1, DivergedTables: []apitypes.DivergedTable{
+					{Namespace: "app", Table: "order_state", Kind: apitypes.DivergedEnumType, Difference: apitypes.DivergenceOnlyOnPrimary},
+				}},
+			},
+		})
+	})
+
+	assert.Contains(t, out, "-- Target `orders-002` — 1 table and 2 enum types differ from the primary target\n")
+	assert.Contains(t, out, "--   app.orders: differs\n")
+	assert.Contains(t, out, "--   app.order_state (enum type): differs\n")
+	assert.Contains(t, out, "--   app.tier (enum type): extra\n")
+	assert.Contains(t, out, "-- Target `orders-003` — 1 enum type differs from the primary target\n")
+}
+
+// A table outside public can use a type from public, such as citext. The
+// pulled DDL names it unqualified, so the section keeps public on its search
+// path, and the printed output runs as printed. public's own section sets
+// public alone.
+func TestWritePullSchema_KeepsPublicOnTheSearchPath(t *testing.T) {
+	setColors(t, false)
+	out := captureStdout(t, func() {
+		WritePullSchema(&apitypes.PullSchemaResponse{
+			Database:   "orders-db",
+			Type:       "postgres",
+			TableCount: 2,
+			Namespaces: map[string]*apitypes.PulledNamespace{
+				"app": {Tables: map[string]string{"users": "CREATE TABLE users (id bigint NOT NULL, email citext NOT NULL, tier tier NOT NULL);\n"}},
+				"public": {
+					Tables:    map[string]string{"accounts": "CREATE TABLE accounts (id bigint NOT NULL);\n"},
+					EnumTypes: map[string]string{"tier": "CREATE TYPE tier AS ENUM ('free', 'paid');\n"},
+				},
+			},
+		})
+	})
+
+	assert.Equal(t, []string{
+		"SET search_path TO public;",
+		"CREATE TYPE tier AS ENUM ('free', 'paid');",
+		"SET search_path TO app, public;",
+		"CREATE TABLE users (id bigint NOT NULL, email citext NOT NULL, tier tier NOT NULL);",
+		"SET search_path TO public;",
+		"CREATE TABLE accounts (id bigint NOT NULL);",
+	}, sqlStatements(out))
 }
