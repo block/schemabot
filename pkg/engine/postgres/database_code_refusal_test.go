@@ -47,3 +47,30 @@ func TestDatabaseCodeRefusal(t *testing.T) {
 	assert.Same(t, other, databaseCodeRefusal("app", other))
 	assert.NoError(t, databaseCodeRefusal("app", nil))
 }
+
+// Code that raises any SQLSTATE during planning is refused, because the
+// server names the raising function in the error's context. A context the
+// server writes for its own error names no function, so a timeout in a
+// parallel worker or a tuple lock wait passes through as it came.
+func TestRaisedWhilePlanning(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err    *pgconn.PgError
+		raised bool
+	}{
+		"PL/pgSQL frame":                    {err: &pgconn.PgError{Code: "42501", Where: "PL/pgSQL function public.guard() line 3 at RAISE"}, raised: true},
+		"SQL function frame":                {err: &pgconn.PgError{Code: "23514", Where: `SQL function "guard" statement 1`}, raised: true},
+		"frame below a statement line":      {err: &pgconn.PgError{Code: "XX000", Where: "SQL statement \"SELECT 1\"\nPL/pgSQL function public.guard() line 5 at PERFORM"}, raised: true},
+		"raise exception without a context": {err: &pgconn.PgError{Code: "P0001"}, raised: true},
+		"parallel worker":                   {err: &pgconn.PgError{Code: "57014", Where: "parallel worker"}},
+		"tuple lock wait":                   {err: &pgconn.PgError{Code: "57014", Where: `while locking tuple (0,1) in relation "groups"`}},
+		"server's own error":                {err: &pgconn.PgError{Code: "42P07"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			code, ok := raisedWhilePlanning(fmt.Errorf("introspect: %w", tc.err))
+			assert.Equal(t, tc.raised, ok)
+			if tc.raised {
+				assert.Equal(t, tc.err.Code, code)
+			}
+		})
+	}
+}

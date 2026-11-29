@@ -63,7 +63,10 @@ func planRowSecurityTableDefinition(ctx context.Context, pool *pgxpool.Pool, nam
 // planner refuses while it builds the table (a partition or inheritance
 // declaration, a constraint repeated within one file, an expression whose text
 // never settles), a change no ALTER can converge, a foreign key to a table the
-// target lacks, policies that read each other back, and the parser's own
+// target lacks, a statement of the file the server rejects while the planner
+// builds the table on its scratch schema (a duplicate name, a type with no
+// operator class for its index, a column that does not exist), policies that
+// read each other back, and the parser's own
 // refusals when a planner reaches them. Each is fixed by editing the schema
 // files. Any other failure, such as a lost connection or a missing privilege,
 // is returned as it came. A file the parser does not admit never reaches a
@@ -85,6 +88,7 @@ func plannerRefusal(err error) error {
 		errors.Is(err, schemadiff.ErrExpressionUnsettled),
 		errors.Is(err, schemadiff.ErrUnsupportedChange),
 		errors.Is(err, schemadiff.ErrReferencedTableNotFound),
+		errors.Is(err, schemadiff.ErrDesiredStatementRejected),
 		errors.Is(err, executor.ErrPolicyRecursion),
 		errors.As(err, new(*removedRowSecurityError)):
 		return &engine.PlanRefusedError{Err: err}
