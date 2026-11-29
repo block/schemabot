@@ -1,0 +1,74 @@
+package githubmanifest
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+
+	"github.com/bradleyfalzon/ghinstallation/v2"
+	"github.com/google/go-github/v86/github"
+)
+
+// Installation is where the user installed the App.
+type Installation struct {
+	ID int64
+	// Account is the user or organization the App is installed on.
+	Account string
+	// AllRepos is true when the App can see every repository of Account.
+	AllRepos bool
+	// Repos are the full names of the repositories the App can see, when
+	// the user chose them one by one.
+	Repos []string
+	// Requested is true when the user could not install the App and asked
+	// an organization owner to approve the install instead.
+	Requested bool
+}
+
+// maxListedRepos bounds how many repositories VerifyInstallation lists.
+const maxListedRepos = 100
+
+// VerifyInstallation asks GitHub, as the saved App, about installation id.
+// GitHub answers only for the App's own installations, so a callback naming
+// any other installation is refused. apiURL is GitHub's API origin.
+func VerifyInstallation(ctx context.Context, apiURL *url.URL, saved Saved, id int64) (Installation, error) {
+	key, err := os.ReadFile(saved.PrivateKey)
+	if err != nil {
+		return Installation{}, fmt.Errorf("read the private key of app %s: %w", saved.App.Slug, err)
+	}
+	appTransport, err := ghinstallation.NewAppsTransport(http.DefaultTransport, saved.App.ID, key)
+	if err != nil {
+		return Installation{}, fmt.Errorf("sign as app %s: %w", saved.App.Slug, err)
+	}
+	appTransport.BaseURL = strings.TrimSuffix(apiURL.String(), "/")
+	appClient := github.NewClient(&http.Client{Transport: appTransport})
+	appClient.BaseURL = apiURL
+
+	inst, _, err := appClient.Apps.GetInstallation(ctx, id)
+	if err != nil {
+		return Installation{}, fmt.Errorf("look up installation %d of app %s: %w", id, saved.App.Slug, err)
+	}
+	out := Installation{
+		ID:       id,
+		Account:  inst.GetAccount().GetLogin(),
+		AllRepos: inst.GetRepositorySelection() == "all",
+	}
+	if out.AllRepos {
+		return out, nil
+	}
+
+	installTransport := ghinstallation.NewFromAppsTransport(appTransport, id)
+	installTransport.BaseURL = appTransport.BaseURL
+	installClient := github.NewClient(&http.Client{Transport: installTransport})
+	installClient.BaseURL = apiURL
+	repos, _, err := installClient.Apps.ListRepos(ctx, &github.ListOptions{PerPage: maxListedRepos})
+	if err != nil {
+		return Installation{}, fmt.Errorf("list the repositories of installation %d of app %s: %w", id, saved.App.Slug, err)
+	}
+	for _, repo := range repos.Repositories {
+		out.Repos = append(out.Repos, repo.GetFullName())
+	}
+	return out, nil
+}

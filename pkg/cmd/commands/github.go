@@ -89,6 +89,10 @@ func (cmd *GitHubCreateAppCmd) Run(ctx context.Context) error {
 			_, err := fmt.Fprintln(out, "GitHub created the App. Saving its credentials; don't interrupt.")
 			return err
 		},
+		Installing: func() error {
+			_, err := fmt.Fprint(out, "Saved. Waiting for you to install the App on GitHub; Ctrl-C skips this step.\n\n")
+			return err
+		},
 	})
 	if err != nil {
 		return fmt.Errorf("create GitHub App %s: %w", name, err)
@@ -151,19 +155,42 @@ func writeCreatedApp(w io.Writer, saved githubmanifest.Saved, webhookURL string)
 	_, err = fmt.Fprintf(w, `Created GitHub App %s (ID %d).
 Saved its credentials to %s
 
-Install it on the repositories SchemaBot should watch:
-  %s
-
+%s
 %s
 Add this to your SchemaBot server config:
 
 %s
 Lost a credential? Generate a new private key or webhook secret in the App's settings; the App itself stays.
-`, app.Slug, app.ID, saved.Dir, app.InstallURL(), webhook, config)
+`, app.Slug, app.ID, saved.Dir, installSummary(saved), webhook, config)
 	if err != nil {
 		return fmt.Errorf("print the created App: %w", err)
 	}
 	return nil
+}
+
+// maxPrintedRepos bounds how many repositories the install summary names.
+const maxPrintedRepos = 5
+
+// installSummary says where the App was installed, or how to install it when
+// the run ended before the user did.
+func installSummary(saved githubmanifest.Saved) string {
+	inst := saved.Installation
+	if inst == nil {
+		return "Install it on the repositories SchemaBot should watch:\n  " + saved.App.InstallURL() + "\n"
+	}
+	if inst.Requested {
+		return "Install requested: an owner of the organization has to approve it on GitHub.\n"
+	}
+	if inst.AllRepos {
+		return "Installed on " + inst.Account + ", on every repository.\n"
+	}
+	repos := inst.Repos
+	more := ""
+	if len(repos) > maxPrintedRepos {
+		more = fmt.Sprintf(" and %d more", len(repos)-maxPrintedRepos)
+		repos = repos[:maxPrintedRepos]
+	}
+	return "Installed on " + inst.Account + ": " + strings.Join(repos, ", ") + more + ".\n"
 }
 
 // githubConfigBlock renders the server config's github: block for the saved

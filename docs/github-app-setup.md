@@ -24,7 +24,7 @@ This guide walks through creating a GitHub App, configuring SchemaBot to receive
 
 ## Create the App from the CLI
 
-`schemabot github create-app` creates the App described in steps 1 to 3, with the same permissions and events. You click **Create GitHub App** and then **Install** in your browser. There are no keys to download or copy.
+`schemabot github create-app` creates the App described in steps 1 to 4, with the same permissions and events, and installs it. In your browser you click **Continue with GitHub**, then **Create GitHub App**, then pick the repositories and click **Install**. There are no keys to download or copy. The command confirms the install with GitHub and prints where SchemaBot is installed. Press Ctrl-C to skip the install and do it later; the credentials are already saved by then.
 
 ```bash
 schemabot github create-app --org acme-corp --webhook-url https://schemabot.acme.example/webhook

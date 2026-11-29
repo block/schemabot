@@ -3,6 +3,7 @@ package githubmanifest
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"html"
 	"io"
 	"net/http"
@@ -103,14 +104,16 @@ func getWithHost(t *testing.T, target, host string, wantStatus int) (body, locat
 // A user runs the flow, their browser posts the manifest to GitHub, they click
 // Create, and GitHub redirects back with a one-time code: SchemaBot trades the
 // code for the App's credentials, saves them, and sends the browser on to the
-// App's installation page.
+// App's installation page. Once the user installs the App, GitHub redirects
+// back again, and the run confirms the installation before it reports it.
 func TestRunCreatesAppAndSavesCredentials(t *testing.T) {
 	client, _ := fakeGitHub(t, "one-time-code")
 	root := filepath.Join(t.TempDir(), "credentials")
 	ctx, cancel := context.WithTimeout(t.Context(), flowDeadline)
 	defer cancel()
 
-	exchanged := 0
+	exchanged, installing := 0, 0
+	installDone := make(chan struct{})
 	saved, err := Run(ctx, Config{
 		Options:        Options{Name: "schemabot-acme", Org: "acme-corp"},
 		Client:         client,
@@ -119,30 +122,157 @@ func TestRunCreatesAppAndSavesCredentials(t *testing.T) {
 			exchanged++
 			return nil
 		},
+		Installing: func() error {
+			installing++
+			return nil
+		},
+		VerifyInstallation: verifyOnly(42, Installation{ID: 42, Account: "acme-corp", Repos: []string{"acme-corp/api", "acme-corp/web"}}),
 		Open: func(local string) error {
 			action, m := loadStartPage(t, local)
 			assert.Equal(t, "/organizations/acme-corp/settings/apps/new", action.Path)
 			assert.Equal(t, "schemabot-acme", m.Name)
 			assert.Equal(t, origin(t, local)+"/callback", m.RedirectURL)
+			assert.Equal(t, origin(t, local)+"/installed", m.SetupURL)
+
+			// An install redirect before the App exists is turned away.
+			get(t, m.SetupURL+"?installation_id=42&setup_action=install", http.StatusConflict)
 
 			// GitHub redirects back to the manifest's redirect URL with the
 			// state it was given.
 			callback := m.RedirectURL + "?" + url.Values{
 				"code": {"one-time-code"}, "state": {action.Query().Get("state")},
 			}.Encode()
-			body, _ := get(t, callback, http.StatusOK)
-			assert.Contains(t, body, `href="https://github.com/apps/schemabot-acme/installations/new"`)
-			assert.Contains(t, body, "<b>schemabot-acme</b> created")
+			_, location := get(t, callback, http.StatusSeeOther)
+			assert.Equal(t, "https://github.com/apps/schemabot-acme/installations/new", location)
+
+			// After the install, GitHub redirects to the setup URL. An
+			// installation GitHub does not confirm for this App is refused.
+			go func() {
+				defer close(installDone)
+				install := func(id string, want int) string {
+					req, err := http.NewRequestWithContext(context.WithoutCancel(t.Context()), http.MethodGet,
+						m.SetupURL+"?installation_id="+id+"&setup_action=install", nil)
+					if !assert.NoError(t, err) {
+						return ""
+					}
+					resp, err := (&http.Client{Timeout: flowDeadline}).Do(req)
+					if !assert.NoError(t, err) {
+						return ""
+					}
+					defer resp.Body.Close()
+					assert.Equal(t, want, resp.StatusCode)
+					body, err := io.ReadAll(resp.Body)
+					assert.NoError(t, err)
+					return string(body)
+				}
+				install("7", http.StatusBadGateway)
+				install("not-a-number", http.StatusBadRequest)
+				body := install("42", http.StatusOK)
+				assert.Contains(t, body, "SchemaBot is connected")
+				assert.Contains(t, body, "Watching 2 repositories")
+				assert.Contains(t, body, "acme-corp/api, acme-corp/web")
+			}()
 			return nil
 		},
 	})
 	require.NoError(t, err)
+	<-installDone
 	assert.Equal(t, 1, exchanged, "the user is told once that the credentials are being saved")
+	assert.Equal(t, 1, installing, "the user is told once that the run waits for the install")
 	assert.Equal(t, int64(123456), saved.App.ID)
 	assert.Equal(t, filepath.Join(root, "github-app-schemabot-acme", "private-key.pem"), saved.PrivateKey)
 	key, err := os.ReadFile(saved.PrivateKey)
 	require.NoError(t, err)
 	assert.Contains(t, string(key), "BEGIN RSA PRIVATE KEY")
+	require.NotNil(t, saved.Installation)
+	assert.Equal(t, Installation{ID: 42, Account: "acme-corp", Repos: []string{"acme-corp/api", "acme-corp/web"}}, *saved.Installation)
+}
+
+// A user who may not install the App on their organization asks an owner to
+// approve it instead: the run ends with the request noted and the credentials
+// saved, since the install happens later on GitHub.
+func TestRunNotesAnInstallRequest(t *testing.T) {
+	client, _ := fakeGitHub(t, "one-time-code")
+	ctx, cancel := context.WithTimeout(t.Context(), flowDeadline)
+	defer cancel()
+
+	requestDone := make(chan struct{})
+	saved, err := Run(ctx, Config{
+		Options:            Options{Name: "schemabot-acme", Org: "acme-corp"},
+		Client:             client,
+		CredentialsDir:     filepath.Join(t.TempDir(), "credentials"),
+		VerifyInstallation: verifyOnly(0, Installation{}),
+		Open: func(local string) error {
+			action, m := loadStartPage(t, local)
+			get(t, m.RedirectURL+"?code=one-time-code&state="+action.Query().Get("state"), http.StatusSeeOther)
+			go func() {
+				defer close(requestDone)
+				body, _ := getAsync(t, m.SetupURL+"?setup_action=request", http.StatusOK)
+				assert.Contains(t, body, "Waiting for an organization owner")
+			}()
+			return nil
+		},
+	})
+	require.NoError(t, err)
+	<-requestDone
+	require.NotNil(t, saved.Installation)
+	assert.True(t, saved.Installation.Requested)
+}
+
+// Once the credentials are saved, ending the run before the user installs
+// the App returns them without an installation instead of an error.
+func TestRunReturnsCredentialsWhenStoppedBeforeInstall(t *testing.T) {
+	client, _ := fakeGitHub(t, "one-time-code")
+	ctx, cancel := context.WithTimeout(t.Context(), flowDeadline)
+	defer cancel()
+
+	saved, err := Run(ctx, Config{
+		Options:        Options{Name: "schemabot-acme"},
+		Client:         client,
+		CredentialsDir: filepath.Join(t.TempDir(), "credentials"),
+		Installing: func() error {
+			cancel()
+			return nil
+		},
+		Open: func(local string) error {
+			action, m := loadStartPage(t, local)
+			get(t, m.RedirectURL+"?code=one-time-code&state="+action.Query().Get("state"), http.StatusSeeOther)
+			return nil
+		},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "schemabot-acme", saved.App.Slug)
+	assert.Nil(t, saved.Installation)
+}
+
+// verifyOnly confirms installation id as inst and refuses any other, the way
+// GitHub answers only for the App's own installations.
+func verifyOnly(id int64, inst Installation) func(context.Context, Saved, int64) (Installation, error) {
+	return func(_ context.Context, _ Saved, got int64) (Installation, error) {
+		if got != id {
+			return Installation{}, fmt.Errorf("installation %d is not this App's", got)
+		}
+		return inst, nil
+	}
+}
+
+// getAsync is get for use off the test goroutine: it checks with assert, so
+// a failure is reported without stopping the goroutine with require.
+func getAsync(t *testing.T, target string, wantStatus int) (body string, ok bool) {
+	req, err := http.NewRequestWithContext(context.WithoutCancel(t.Context()), http.MethodGet, target, nil)
+	if !assert.NoError(t, err) {
+		return "", false
+	}
+	resp, err := (&http.Client{CheckRedirect: noRedirects, Timeout: flowDeadline}).Do(req)
+	if !assert.NoError(t, err) {
+		return "", false
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if !assert.NoError(t, err) {
+		return "", false
+	}
+	return string(data), assert.Equal(t, wantStatus, resp.StatusCode)
 }
 
 // A redirect that does not carry this run's state is turned away without
@@ -156,13 +286,17 @@ func TestRunIgnoresCallbackWithForeignState(t *testing.T) {
 		Options:        Options{Name: "schemabot-acme"},
 		Client:         client,
 		CredentialsDir: filepath.Join(t.TempDir(), "credentials"),
+		Installing: func() error {
+			cancel()
+			return nil
+		},
 		Open: func(local string) error {
 			action, m := loadStartPage(t, local)
 			get(t, m.RedirectURL+"?code=one-time-code&state=forged", http.StatusBadRequest)
 			get(t, m.RedirectURL+"?state="+action.Query().Get("state"), http.StatusBadRequest)
 			assert.Equal(t, int32(0), calls.Load(), "a rejected callback never reaches GitHub")
 
-			get(t, m.RedirectURL+"?code=one-time-code&state="+action.Query().Get("state"), http.StatusOK)
+			get(t, m.RedirectURL+"?code=one-time-code&state="+action.Query().Get("state"), http.StatusSeeOther)
 			return nil
 		},
 	})
@@ -230,6 +364,10 @@ func TestRunServesOnlyThePrintedURLOnTheLoopbackHost(t *testing.T) {
 		Options:        Options{Name: "schemabot-acme"},
 		Client:         client,
 		CredentialsDir: filepath.Join(t.TempDir(), "credentials"),
+		Installing: func() error {
+			cancel()
+			return nil
+		},
 		Open: func(local string) error {
 			base := origin(t, local)
 			get(t, base+"/", http.StatusNotFound)
@@ -241,7 +379,7 @@ func TestRunServesOnlyThePrintedURLOnTheLoopbackHost(t *testing.T) {
 			getWithHost(t, callback, "attacker.example:80", http.StatusMisdirectedRequest)
 			assert.Equal(t, int32(0), calls.Load(), "a refused request never reaches GitHub")
 
-			get(t, callback, http.StatusOK)
+			get(t, callback, http.StatusSeeOther)
 			return nil
 		},
 	})
@@ -284,7 +422,7 @@ func TestRunFinishesCallbackThatBeganBeforeInterrupt(t *testing.T) {
 					return
 				}
 				defer resp.Body.Close()
-				assert.Equal(t, http.StatusOK, resp.StatusCode)
+				assert.Equal(t, http.StatusSeeOther, resp.StatusCode)
 			}()
 			<-exchanging
 			cancel()
