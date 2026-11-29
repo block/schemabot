@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/tern"
 )
 
@@ -33,11 +35,14 @@ type targetStatementComparer struct {
 	pr          int
 	database    string
 	environment string
-	budget      time.Duration
+	// schemaPath is the database's schema directory, which says what
+	// namespace the plan runs each file in.
+	schemaPath string
+	budget     time.Duration
 
 	mu       sync.Mutex
 	deadline time.Time // set by the first comparison
-	answers  map[[4]string]targetComparison
+	answers  map[[5]string]targetComparison
 }
 
 // targetComparison is the target's answer for one set of four files.
@@ -46,23 +51,43 @@ type targetComparison struct {
 	reason string
 }
 
-func (h *Handler) newTargetStatementComparer(repo string, pr int, database, environment string) *targetStatementComparer {
+func (h *Handler) newTargetStatementComparer(repo string, pr int, database, environment, schemaPath string) *targetStatementComparer {
 	return &targetStatementComparer{
-		h: h, repo: repo, pr: pr, database: database, environment: environment,
+		h: h, repo: repo, pr: pr, database: database, environment: environment, schemaPath: schemaPath,
 		budget:  targetComparisonBudget,
-		answers: make(map[[4]string]targetComparison),
+		answers: make(map[[5]string]targetComparison),
 	}
+}
+
+// planNamespace returns the namespace a plan runs the schema file at
+// filePath in: the directory it sits in under schemaPath, or schemaPath's own
+// name for a file at its top. ok is false for a file outside schemaPath, as
+// when the comparison followed a symlink to reach it, since only the link's
+// name says the namespace then.
+func planNamespace(schemaPath, filePath, environment string) (string, bool) {
+	root := path.Clean(schemaPath)
+	relative, inside := strings.CutPrefix(path.Clean(filePath), root+"/")
+	if !inside {
+		return "", false
+	}
+	namespace, _ := schema.NamespaceForRelativePath(relative, path.Base(root), environment)
+	return namespace, true
 }
 
 // compare is a ghclient.SchemaFileChangeComparer. An error proves nothing,
 // so the file counts as changed; when ctx itself was cancelled, the caller
 // reports the evaluation as cancelled instead.
 func (c *targetStatementComparer) compare(ctx context.Context, filePath, approvedBase, approved, headBase, head string) (bool, string, error) {
-	key := [4]string{approvedBase, approved, headBase, head}
 	logAttrs := []any{"repo", c.repo, "pr", c.pr, "database", c.database, "environment", c.environment, "path", filePath}
 	if path.Ext(filePath) != ".sql" {
 		return false, fmt.Sprintf("a PostgreSQL database applies only .sql files, so %s is not compared", path.Base(filePath)), nil
 	}
+	namespace, ok := planNamespace(c.schemaPath, filePath, c.environment)
+	if !ok {
+		c.h.logger.Debug("review gate: the schema file is outside the schema path, so the target compares it without its namespace",
+			append(logAttrs, "schema_path", c.schemaPath)...)
+	}
+	key := [5]string{namespace, approvedBase, approved, headBase, head}
 
 	// The gate checks approvals one at a time, so holding the lock across
 	// the call costs nothing and keeps the deadline and answers consistent.
@@ -83,7 +108,7 @@ func (c *targetStatementComparer) compare(ctx context.Context, filePath, approve
 
 	compareCtx, cancel := context.WithDeadline(ctx, c.deadline)
 	defer cancel()
-	same, reason, err := c.h.service.CompareSchemaFileChange(compareCtx, c.database, c.environment, approvedBase, approved, headBase, head)
+	same, reason, err := c.h.service.CompareSchemaFileChange(compareCtx, c.database, c.environment, namespace, approvedBase, approved, headBase, head)
 	if err != nil {
 		switch {
 		case ctx.Err() != nil:

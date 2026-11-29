@@ -396,6 +396,14 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		// shapeRefusals are the tables whose row security the path cannot
 		// manage. Each is fixed in its own file, so the plan lists them all.
 		var shapeRefusals []error
+		// extensions are the schemas the namespace's files' unqualified
+		// names also resolve against, the way the target's own sessions
+		// resolve them. Each change a table file plans records them, so an
+		// apply that rebuilds the table from its file resolves the same way.
+		extensions, err := targetExtensionSchemas(ctx, pool, namespace)
+		if err != nil {
+			return nil, fmt.Errorf("plan PostgreSQL schema in namespace %q: %w", namespace, err)
+		}
 		for _, filename := range files {
 			file := parsed[filename]
 			// An enum type is not a table: it stays out of desiredTables,
@@ -413,6 +421,10 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 			var table string
 			if rowSecurity, ok := file.RowSecurity(); ok {
 				rowSecurityTables[rowSecurity.Table()] = true
+				rowSecurity, err = rowSecurity.WithExtensionSchemas(extensions...)
+				if err != nil {
+					return nil, fmt.Errorf("plan PostgreSQL schema in %q/%q: resolve table %q against extension schemas %v: %w", namespace, filename, file.Table(), extensions, err)
+				}
 				// A file whose row security matches the live table plans its
 				// table definition like any other file, below. A row security
 				// delta, or a table that does not exist yet, is one reviewed
@@ -432,6 +444,9 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 					if err != nil {
 						return nil, plannerRefusal(fmt.Errorf("plan PostgreSQL schema in %q/%q: %w", namespace, filename, err))
 					}
+					if err := recordExtensionSchemas(rlsChanges, extensions); err != nil {
+						return nil, fmt.Errorf("plan PostgreSQL schema in %q/%q: %w", namespace, filename, err)
+					}
 					desiredTables[file.Table()] = true
 					schemaChange.TableChanges = append(schemaChange.TableChanges, rlsChanges...)
 					continue
@@ -447,6 +462,10 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 				}
 				if err := removedRowSecurity.check(ctx, desired.Table()); err != nil {
 					return nil, plannerRefusal(fmt.Errorf("plan PostgreSQL schema in %q/%q: %w", namespace, filename, err))
+				}
+				desired, err = desired.WithExtensionSchemas(extensions...)
+				if err != nil {
+					return nil, fmt.Errorf("plan PostgreSQL schema in %q/%q: resolve table %q against extension schemas %v: %w", namespace, filename, file.Table(), extensions, err)
 				}
 				report, table, err = planPostgresDefinition(ctx, pool, namespace, desired, reach)
 				if err != nil {
@@ -478,6 +497,9 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 			changes, err = blockOversizedTable(ctx, pool, req.Database, report, changes, tableSizeLimit)
 			if err != nil {
 				return nil, fmt.Errorf("verify size for table %q in namespace %q: %w", table, namespace, err)
+			}
+			if err := recordExtensionSchemas(changes, extensions); err != nil {
+				return nil, fmt.Errorf("plan PostgreSQL table %q in namespace %q: %w", table, namespace, err)
 			}
 			schemaChange.TableChanges = append(schemaChange.TableChanges, changes...)
 		}

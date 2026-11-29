@@ -120,6 +120,11 @@ const (
 )
 
 type nativeApply struct {
+	// extensionSchemas are the extension schemas the plan resolved the
+	// table file's unqualified names against. An apply that rebuilds the
+	// table from its file confirms the target still has exactly these, then
+	// resolves against them.
+	extensionSchemas []string
 	rowSecurity      *pgstatement.DesiredWithRowSecurity
 	reviewedSecurity []string
 	// createsTable marks a row security apply that creates its table, in
@@ -356,6 +361,21 @@ func validateOptimisticApply(req *engine.ApplyRequest) (nativeApply, error) {
 		return nativeApply{}, fmt.Errorf("apply PostgreSQL database %q: native-safe increment requires exactly one planned change", req.Database)
 	}
 	tc := req.Changes[0].TableChanges[0]
+	extensions, err := plannedExtensionSchemas(tc)
+	if err != nil {
+		slog.Warn("PostgreSQL apply admission could not read the plan's extension schemas", "database", req.Database, "table", tc.Table, "error", err)
+		return nativeApply{}, fmt.Errorf("apply PostgreSQL table %q: the plan's record of its extension schemas is unreadable; re-plan", tc.Table)
+	}
+	change, err := validateOptimisticShape(req, tc)
+	if err != nil {
+		return nativeApply{}, err
+	}
+	change.extensionSchemas = extensions
+	return change, nil
+}
+
+// validateOptimisticShape admits the one planned change by its shape.
+func validateOptimisticShape(req *engine.ApplyRequest, tc engine.TableChange) (nativeApply, error) {
 	if operation, err := pgstatement.ParseRowSecurityChange(tc.DDL); err == nil {
 		return validateRowSecurityApply(req, operation)
 	}
@@ -795,6 +815,11 @@ func classifyApplyFailure(err error, step failedStep) applyFailure {
 	}
 	if detail, ok := missingGrantDetail(err, table); ok {
 		return applyFailure{detail: led(detail), retryable: true}
+	}
+	// The target's extension schemas stay changed until someone changes the
+	// search_path back or re-plans, so a retry meets the same refusal.
+	if changed, ok := errors.AsType[*extensionSchemasChangedError](err); ok {
+		return applyFailure{detail: sanitizeReasonText(changed.Error())}
 	}
 	// A trigger or function in the database that raises on the statement,
 	// such as an event trigger a DBA installed to guard DDL, raises again on
@@ -1584,6 +1609,17 @@ func refusalForCause(err error, table string) *refusal {
 	// the type is named as the type's, not a table's.
 	if r := enumTypeRefusal(err, table); r != nil {
 		return r
+	}
+	// A table that uses an application's own object in a listed extension
+	// schema is refused by the create itself, as the plan refuses it. The
+	// file has to change, or the object has to move, so a retry of the same
+	// create is refused the same way.
+	var nonExtensionErr *schemadiff.NonExtensionObjectError
+	if errors.As(err, &nonExtensionErr) {
+		return &refusal{reason: "non-extension-object",
+			cause: fmt.Sprintf("table %s uses %s in extension schema %s, which no extension installs",
+				quotedTable(table), nonExtensionErr.Object, quoteName(nonExtensionErr.Schema)),
+			remedy: "move the object out of that schema, or stop listing the schema as an extension schema, then " + replanRemedy}
 	}
 	var privilegeErr *preflight.PrivilegeError
 	if errors.As(err, &privilegeErr) {
@@ -2526,6 +2562,19 @@ func executeOptimistic(ctx context.Context, conn targetConn, change nativeApply,
 	}
 	defer pool.Close()
 
+	if change.rowSecurity != nil {
+		// The plan resolved the file's names against the target's extension
+		// schemas, so the apply resolves them against the same ones.
+		if err := confirmExtensionSchemasUnchanged(ctx, pool, change.namespace, change.table, change.extensionSchemas); err != nil {
+			return fmt.Errorf("apply table %q.%q with its row security: %w", change.namespace, change.table, err)
+		}
+		widened, err := change.rowSecurity.WithExtensionSchemas(change.extensionSchemas...)
+		if err != nil {
+			return fmt.Errorf("apply table %q.%q with its row security: resolve against extension schemas %v: %w", change.namespace, change.table, change.extensionSchemas, err)
+		}
+		change.rowSecurity = &widened
+	}
+
 	if change.rowSecurity != nil && change.createsTable {
 		_, err := executor.ExecuteReviewedCreateWithRowSecurity(ctx, pool, change.namespace, tableOwner, *change.rowSecurity, change.reviewedSecurity, executor.Budget{
 			LockTimeout: optimisticLockTimeout, StatementTimeout: optimisticStatementLimit,
@@ -2860,6 +2909,15 @@ func executeCreate(ctx context.Context, pool *pgxpool.Pool, change nativeApply, 
 	desired, err := pgstatement.ParseDesired(strings.Join(unqualified, ";\n"))
 	if err != nil {
 		return fmt.Errorf("parse planned CREATE TABLE for table %q: %w", change.table, err)
+	}
+	// The plan resolved the file's unqualified names against the target's
+	// extension schemas, so the create resolves them against the same ones.
+	if err := confirmExtensionSchemasUnchanged(ctx, pool, change.namespace, change.table, change.extensionSchemas); err != nil {
+		return fmt.Errorf("create table %q: %w", change.table, err)
+	}
+	desired, err = desired.WithExtensionSchemas(change.extensionSchemas...)
+	if err != nil {
+		return fmt.Errorf("create table %q: resolve against extension schemas %v: %w", change.table, change.extensionSchemas, err)
 	}
 	role, err := preflight.CheckCreatePrivilegesAs(ctx, pool, change.namespace, tableOwner)
 	if err != nil {
