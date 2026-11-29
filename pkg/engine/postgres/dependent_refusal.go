@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/block/pg-sprite/pkg/planner"
@@ -59,39 +60,99 @@ func dependentObjectCauses(decisions []planner.Decision) ([]string, *unrecognize
 // the view failing in between, and a materialized view empty until it is
 // refreshed. The path drops and recreates the views around the change in
 // one transaction, which no reader sees half done. Views that read those
-// views are dropped with them, in the order PostgreSQL accepts, and a
-// materialized view recreated inside the transaction runs its query again
-// before the transaction commits, which readers wait for.
+// views are dropped with them, in the order PostgreSQL accepts. A
+// recreated view comes back without its grants, comment, and owner, and a
+// recreated materialized view without its indexes and with its query run
+// again before the transaction commits, so the path restores them there.
+//
+// Every surface clamps a cause, so the steps come before the list of what
+// to restore, and the sentence carries no explanation a reader can do
+// without.
 func viewsCause(d planner.Decision) string {
-	n := len(d.DependentViews)
-	views := plural(n, "view ", "views ") + strings.Join(d.DependentViews, ", ")
-	blocked := fmt.Sprintf("%s %s, which PostgreSQL refuses while %s %s", views, plural(n, "reads", "read"), plural(n, "the view", "the views"), plural(n, "stands", "stand"))
+	readers := viewReaders(d)
 	var recipe string
 	switch d.Kind {
 	case pgstatement.OpAlterColumnType:
-		recipe = fmt.Sprintf("it changes the type of a column that %s; outside SchemaBot, through a separately reviewed process, drop %s, change the column, and recreate %s in one transaction, so no reader finds a view missing",
-			blocked, viewsToDrop(d), viewsToRecreate(d))
+		recipe = fmt.Sprintf("it changes the type of a column that %s; outside SchemaBot, in one transaction, drop %s, change the column, and recreate %s",
+			readers, viewsToDrop(d), viewsToRecreate(d))
 	case pgstatement.OpDropColumn:
-		recipe = fmt.Sprintf("it drops a column that %s; outside SchemaBot, through a separately reviewed process, drop %s, drop the column, and recreate %s without it in one transaction, so no reader finds a view missing",
-			blocked, viewsToDrop(d), viewsToRecreate(d))
+		recipe = fmt.Sprintf("it drops a column that %s; outside SchemaBot, in one transaction, drop %s, drop the column, and recreate %s without it",
+			readers, viewsToDrop(d), viewsToRecreate(d))
 	default:
-		return fmt.Sprintf("it changes or drops a column that %s %s; drop or redefine %s outside SchemaBot", views, plural(n, "reads", "read"), plural(n, "the view", "the views"))
+		return fmt.Sprintf("it changes or drops a column that %s; drop or redefine %s outside SchemaBot", readers, viewsNoun(d))
 	}
+	recipe += ", restoring " + viewsRestore(d)
 	if k := len(d.DependentMaterializedViews); k > 0 {
-		recipe += fmt.Sprintf("; recreating %s %s %s query again before the transaction commits, and readers wait for it",
-			plural(k, "materialized view ", "materialized views ")+strings.Join(d.DependentMaterializedViews, ", "), plural(k, "runs", "run"), plural(k, "its", "their"))
+		recipe += fmt.Sprintf("; readers of %s wait while %s query runs again before commit",
+			plural(k, "the materialized view", "the materialized views"), plural(k, "its", "their"))
 	}
 	return recipe
 }
 
+// viewReaders names the views and materialized views that read the column,
+// each under its own kind, with the verb that agrees with them.
+func viewReaders(d planner.Decision) string {
+	var views, materialized []string
+	for _, name := range d.DependentViews {
+		if slices.Contains(d.DependentMaterializedViews, name) {
+			materialized = append(materialized, name)
+		} else {
+			views = append(views, name)
+		}
+	}
+	var parts []string
+	if n := len(views); n > 0 {
+		parts = append(parts, plural(n, "view ", "views ")+strings.Join(views, ", "))
+	}
+	if n := len(materialized); n > 0 {
+		parts = append(parts, plural(n, "materialized view ", "materialized views ")+strings.Join(materialized, ", "))
+	}
+	return strings.Join(parts, " and ") + " " + plural(len(d.DependentViews), "reads", "read")
+}
+
+// viewsNoun is the pronoun-free name of the readers for the steps that act
+// on them.
+func viewsNoun(d planner.Decision) string {
+	n, k := len(d.DependentViews), len(d.DependentMaterializedViews)
+	switch k {
+	case 0:
+		return plural(n, "the view", "the views")
+	case n:
+		return plural(n, "the materialized view", "the materialized views")
+	}
+	return "them"
+}
+
+// viewsRestore names what a recreated view loses and the path restores:
+// its grants, comment, and owner, and a materialized view's indexes.
+func viewsRestore(d planner.Decision) string {
+	dropped := len(d.DependentViewDropOrder)
+	if dropped == 0 {
+		dropped = len(d.DependentViews)
+	}
+	k := len(d.DependentMaterializedViews)
+	switch {
+	case dropped == 1 && k == 1:
+		return "its grants, comment, owner, and indexes"
+	case dropped == 1:
+		return "its grants, comment, and owner"
+	case k == 0:
+		return "their grants, comments, and owners"
+	case k == dropped:
+		return "their grants, comments, owners, and indexes"
+	}
+	return "their grants, comments, and owners, and " + plural(k, "the materialized view's", "the materialized views'") + " indexes"
+}
+
 // viewsToDrop names the views the manual path drops: the views that read
 // the column, or, when other views read those, every one of them in the
-// order PostgreSQL accepts.
+// order PostgreSQL accepts. The order mixes views and materialized views,
+// so it lists their names without a kind.
 func viewsToDrop(d planner.Decision) string {
 	if len(d.DependentViewDropOrder) > 0 {
-		return "views " + strings.Join(d.DependentViewDropOrder, ", ") + " in that order"
+		return strings.Join(d.DependentViewDropOrder, ", ") + " in that order"
 	}
-	return plural(len(d.DependentViews), "the view", "the views")
+	return viewsNoun(d)
 }
 
 // viewsToRecreate names the views the manual path recreates, the ones it
@@ -100,7 +161,7 @@ func viewsToRecreate(d planner.Decision) string {
 	if len(d.DependentViewDropOrder) > 0 {
 		return "them in reverse order"
 	}
-	return plural(len(d.DependentViews), "the view", "the views")
+	return viewsNoun(d)
 }
 
 // recreatableAndGeneratedCause gives the one path past the policies,
