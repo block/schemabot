@@ -849,6 +849,20 @@ func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string
 	applyResp, applyID, err := h.service.ExecuteApply(ctx, applyReq)
 	if err != nil {
 		h.service.ClearPendingObserver(pendingObserver)
+		if errors.Is(err, storage.ErrRollbackPlanAlreadyApplied) {
+			// Another confirm of this plan stored its apply after the check
+			// above read none, and storage refused this one in the create.
+			// Answer it the same way as a repeated confirm.
+			h.logger.Info("rollback-confirm lost the race to another confirm of the same rollback plan; storage refused a second apply",
+				"repo", repo, "pr", pr, "database", database, "database_type", dbType,
+				"environment", environment, "plan_id", rollbackPlan.PlanIdentifier, "error", err)
+			if done, retry, answerErr := h.answerRollbackAlreadyConfirmed(ctx, repo, pr, installationID, requestedBy, environment, rollbackPlan, result); done {
+				return retry, answerErr
+			}
+			h.logger.Error("storage refused a second apply from this rollback plan, but no apply for the plan was found; posting the generic rollback error",
+				"repo", repo, "pr", pr, "database", database, "database_type", dbType,
+				"environment", environment, "plan_id", rollbackPlan.PlanIdentifier)
+		}
 		if isChangeGateError(err) {
 			// The change gates never hold a pinned PR rollback (AZ-10), so
 			// this is defense in depth: should one refuse it, the refusal

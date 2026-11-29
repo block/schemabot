@@ -954,10 +954,12 @@ write that moves a failed apply to an active state (ST-1); a start on a stopped 
 operation holds a failed task is refused with that failure (`failedTaskRefusingStart`,
 `pkg/tern/local_control_resume.go`); and a rollback-confirm whose pinned rollback plan already
 produced an apply names that apply instead of storing another (`answerRollbackAlreadyConfirmed`,
-`pkg/webhook/rollback.go`). That check is a read before the create: two concurrent confirms of one
-plan are kept apart only while the first apply is active, by the create's active-apply refusal.
-An operation row carries no terminal-state guard in storage: the lease fence of OW-2, not a state predicate, stops a drive that has ended or lost its lease from
-writing over a terminal operation (`operationWriteGuard`,
+`pkg/webhook/rollback.go`); storage refuses a second apply from a pinned rollback plan in the
+transaction that creates it, so two concurrent confirms store one apply between them
+(`refuseConsumedRollbackPlan`, `pkg/storage/internal/sqlstore/applies.go`).
+An operation row carries no terminal-state guard in storage: the lease fence of OW-2, not a state
+predicate, stops a drive that has ended or lost its lease from writing over a terminal operation
+(`operationWriteGuard`,
 `pkg/storage/internal/sqlstore/apply_operations.go`). For a drive that ended, the fence holds once
 its end has handed the lease back (`ReleaseFinishedClaim`, called by
 `releaseFinishedOperationClaim` in `pkg/api/operator.go`), pinned by
