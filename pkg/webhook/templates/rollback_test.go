@@ -426,7 +426,19 @@ func TestRenderRollbackAlreadyConfirmedRunning(t *testing.T) {
 	assert.Contains(t, rendered, "## Rollback Already Running")
 	assert.Contains(t, rendered, "**Database**: `testapp` | **Environment**: `staging`")
 	assert.Contains(t, rendered, "This rollback plan is already running as apply `apply_rb1`, so nothing new was started. "+
-		"Its progress comment on this PR shows where it is.")
+		"Wait for it to finish, or stop it with `schemabot cancel apply_rb1 -e staging`.")
+	assert.NotContains(t, rendered, "schemabot rollback")
+}
+
+// A stopped rollback can still be resumed, so the answer names start and
+// cancel for it rather than a new rollback plan.
+func TestRenderRollbackAlreadyConfirmedStopped(t *testing.T) {
+	rendered := RenderRollbackAlreadyConfirmed(RollbackAlreadyConfirmedData{
+		Database: "testapp", Environment: "staging", ApplyID: "apply_rb1", State: "stopped", Finished: true, Stopped: true, Tenant: "acme",
+	})
+	assert.Contains(t, rendered, "## Rollback Already Started")
+	assert.Contains(t, rendered, "Resume it with `schemabot start apply_rb1 -e staging --tenant acme`, "+
+		"or end it with `schemabot cancel apply_rb1 -e staging --tenant acme`.")
 	assert.NotContains(t, rendered, "schemabot rollback")
 }
 
@@ -447,13 +459,14 @@ func TestRenderRollbackAlreadyConfirmedCompleted(t *testing.T) {
 // plan.
 func TestRenderRollbackAlreadyConfirmedFinished(t *testing.T) {
 	rendered := RenderRollbackAlreadyConfirmed(RollbackAlreadyConfirmedData{
-		Database: "testapp", Environment: "staging", ApplyID: "apply_rb1", State: "failed", Finished: true,
+		Database: "testapp", Environment: "staging", ApplyID: "apply_rb1", State: "failed", Finished: true, PartlyRanKnown: true,
 	})
 	assert.Contains(t, rendered, "## Rollback Already Ran")
 	assert.Contains(t, rendered, "**Database**: `testapp` | **Environment**: `staging`")
 	assert.Contains(t, rendered, "This rollback plan already ran as apply `apply_rb1`, which ended `failed`, so nothing new was started. "+
-		"To roll back again, run `schemabot rollback <apply-id> -e staging` to make a new rollback plan, "+
-		"then confirm it with `schemabot rollback-confirm -e staging`.")
+		"It changed nothing, so to roll back again, run `schemabot rollback -e staging` followed by the apply ID from the rollback plan comment "+
+		"to make a new rollback plan, then confirm it with `schemabot rollback-confirm -e staging`.")
+	assert.NotContains(t, rendered, "<apply-id>")
 	assert.NotContains(t, rendered, "--tenant")
 }
 
@@ -461,9 +474,9 @@ func TestRenderRollbackAlreadyConfirmedFinished(t *testing.T) {
 // pasting them addresses this deployment.
 func TestRenderRollbackAlreadyConfirmedFinishedTenant(t *testing.T) {
 	rendered := RenderRollbackAlreadyConfirmed(RollbackAlreadyConfirmedData{
-		Database: "testapp", Environment: "production", ApplyID: "apply_rb1", State: "failed", Finished: true, Tenant: "acme",
+		Database: "testapp", Environment: "production", ApplyID: "apply_rb1", State: "failed", Finished: true, PartlyRanKnown: true, Tenant: "acme",
 	})
-	assert.Contains(t, rendered, "`schemabot rollback <apply-id> -e production --tenant acme`")
+	assert.Contains(t, rendered, "`schemabot rollback -e production --tenant acme`")
 	assert.Contains(t, rendered, "`schemabot rollback-confirm -e production --tenant acme`")
 }
 
@@ -490,6 +503,7 @@ func TestRollbackTemplates_NoStrayWhitespace(t *testing.T) {
 		"AlreadyConfirmedRunning":   RenderRollbackAlreadyConfirmed(RollbackAlreadyConfirmedData{Database: "d", Environment: "e", ApplyID: "a", State: "running"}),
 		"AlreadyConfirmedCompleted": RenderRollbackAlreadyConfirmed(RollbackAlreadyConfirmedData{Database: "d", Environment: "e", ApplyID: "a", State: "completed", Finished: true, Completed: true}),
 		"AlreadyConfirmedFinished":  RenderRollbackAlreadyConfirmed(RollbackAlreadyConfirmedData{Database: "d", Environment: "e", ApplyID: "a", State: "failed", Finished: true}),
+		"AlreadyConfirmedStopped":   RenderRollbackAlreadyConfirmed(RollbackAlreadyConfirmedData{Database: "d", Environment: "e", ApplyID: "a", State: "stopped", Finished: true, Stopped: true}),
 	} {
 		assert.False(t, strings.HasPrefix(body, " ") || strings.HasPrefix(body, "\n"),
 			"%s body should not start with whitespace", name)

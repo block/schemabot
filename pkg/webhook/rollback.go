@@ -947,16 +947,42 @@ func (h *Handler) answerRollbackAlreadyConfirmed(ctx context.Context, repo strin
 	}
 	h.logger.Info("rollback-confirm found that the pinned rollback plan already produced an apply; nothing new was started",
 		append(existing.LogAttrs(), "command", action.RollbackConfirm, "plan_id", plan.PlanIdentifier)...)
-	h.postComment(repo, pr, installationID, templates.RenderRollbackAlreadyConfirmed(templates.RollbackAlreadyConfirmedData{
+	data := templates.RollbackAlreadyConfirmedData{
 		Database:    plan.Database,
 		Environment: environment,
 		ApplyID:     existing.ApplyIdentifier,
 		State:       existing.State,
 		Finished:    state.IsTerminalApplyState(existing.State),
 		Completed:   state.IsState(existing.State, state.Apply.Completed),
+		Stopped:     state.IsState(existing.State, state.Apply.Stopped),
 		Tenant:      h.deploymentTenant(),
-	}))
+	}
+	if data.Finished && !data.Completed && !data.Stopped {
+		data.PartlyRan, data.PartlyRanKnown = h.rollbackApplyPartlyRan(ctx, existing)
+	}
+	h.postComment(repo, pr, installationID, templates.RenderRollbackAlreadyConfirmed(data))
 	return true, false, nil
+}
+
+// rollbackApplyPartlyRan reports whether a rollback apply that failed or was
+// cancelled completed any of its tasks, and whether that could be read. Once
+// one did, the original apply no longer made the latest change, so a new
+// rollback plan of it is refused and the answer points at the schema files
+// instead. A failed read is logged and reported as unknown, and the answer
+// then covers both cases.
+func (h *Handler) rollbackApplyPartlyRan(ctx context.Context, rollbackApply *storage.Apply) (partlyRan, known bool) {
+	tasks, err := h.service.Storage().Tasks().GetByApplyID(ctx, rollbackApply.ID)
+	if err != nil {
+		h.logger.Warn("rollback-confirm could not read the tasks of the rollback apply that already ran; the answer will not say whether it changed the database",
+			append(rollbackApply.LogAttrs(), "command", action.RollbackConfirm, "error", err)...)
+		return false, false
+	}
+	for _, task := range tasks {
+		if state.IsState(task.State, state.Task.Completed) {
+			return true, true
+		}
+	}
+	return false, true
 }
 
 // blockRollbackUnsafeWithoutOptIn posts the unsafe-changes refusal and reports

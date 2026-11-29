@@ -32,13 +32,29 @@ import (
 
 // rollbackConfirmTestStorage provides the stores the rollback-confirm command
 // core touches: locks for the pinned-rollback resolution and release, plans
-// for loading the pinned rollback plan, and applies for checking whether that
-// plan already ran. A nil applies store reports that no plan has an apply.
+// for loading the pinned rollback plan, applies for checking whether that
+// plan already ran, and tasks for whether that apply changed anything. A nil
+// applies store reports that no plan has an apply.
 type rollbackConfirmTestStorage struct {
 	emptyStorage
 	locks   storage.LockStore
 	plans   storage.PlanStore
 	applies storage.ApplyStore
+	tasks   storage.TaskStore
+}
+
+func (s *rollbackConfirmTestStorage) Tasks() storage.TaskStore { return s.tasks }
+
+// rollbackConfirmTestTaskStore serves the tasks of the rollback apply that
+// already ran, or a read failure.
+type rollbackConfirmTestTaskStore struct {
+	storage.TaskStore
+	tasks []*storage.Task
+	err   error
+}
+
+func (s *rollbackConfirmTestTaskStore) GetByApplyID(context.Context, int64) ([]*storage.Task, error) {
+	return s.tasks, s.err
 }
 
 func (s *rollbackConfirmTestStorage) Locks() storage.LockStore { return s.locks }
@@ -368,8 +384,10 @@ func TestRollbackConfirmCommandCoreAnswersAPlanThatAlreadyRan(t *testing.T) {
 			"no observer may be registered for an apply the command did not start")
 		body := requireComment(t, comments, "already running comment")
 		assert.Contains(t, body, "## Rollback Already Running")
-		assert.Contains(t, body, "This rollback plan is already running as apply `apply_rb1`, so nothing new was started.")
+		assert.Contains(t, body, "This rollback plan is already running as apply `apply_rb1`, so nothing new was started. "+
+			"Wait for it to finish, or stop it with `schemabot cancel apply_rb1 -e staging`.")
 		assert.NotContains(t, body, "Rollback Started")
+		assert.Empty(t, comments, "the answer must be the only comment: nothing may be dispatched after it")
 	})
 
 	t.Run("plan that completed is terminal and starts nothing", func(t *testing.T) {
@@ -389,6 +407,28 @@ func TestRollbackConfirmCommandCoreAnswersAPlanThatAlreadyRan(t *testing.T) {
 		assert.Contains(t, body, "## Rollback Already Ran")
 		assert.Contains(t, body, "This rollback plan already ran as apply `apply_rb1` and completed, so nothing new was started.")
 		assert.NotContains(t, body, "schemabot rollback")
+		assert.Empty(t, comments, "the answer must be the only comment: nothing may be dispatched after it")
+	})
+
+	t.Run("plan that is stopped is terminal and names start and cancel", func(t *testing.T) {
+		client, mux := setupGitHubServer(t)
+		comments := recordComments(t, mux)
+		lockStore := &rollbackConfirmTestLockStore{locks: []*storage.Lock{pinnedRollbackLock()}}
+		st := pinnedRollbackStorage(lockStore, pinnedRollbackPlan())
+		st.applies = &rollbackConfirmTestApplyStore{byPlan: map[int64]*storage.Apply{20: priorRollbackApply(state.Apply.Stopped)}}
+		h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
+
+		retry, err := h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", rollbackConfirmCommand())
+
+		require.NoError(t, err)
+		assert.False(t, retry)
+		assert.Zero(t, lockStore.releaseCalls, "the stopped rollback still needs its lock")
+		body := requireComment(t, comments, "already started comment")
+		assert.Contains(t, body, "## Rollback Already Started")
+		assert.Contains(t, body, "This rollback plan already started as apply `apply_rb1`, which is stopped, so nothing new was started. "+
+			"Resume it with `schemabot start apply_rb1 -e staging`, or end it with `schemabot cancel apply_rb1 -e staging`.")
+		assert.NotContains(t, body, "schemabot rollback")
+		assert.Empty(t, comments, "the answer must be the only comment: nothing may be dispatched after it")
 	})
 
 	t.Run("plan that failed is terminal and names a new rollback", func(t *testing.T) {
@@ -397,6 +437,7 @@ func TestRollbackConfirmCommandCoreAnswersAPlanThatAlreadyRan(t *testing.T) {
 		lockStore := &rollbackConfirmTestLockStore{locks: []*storage.Lock{pinnedRollbackLock()}}
 		st := pinnedRollbackStorage(lockStore, pinnedRollbackPlan())
 		st.applies = &rollbackConfirmTestApplyStore{byPlan: map[int64]*storage.Apply{20: priorRollbackApply(state.Apply.Failed)}}
+		st.tasks = &rollbackConfirmTestTaskStore{tasks: []*storage.Task{{State: state.Task.Failed}}}
 		h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
 
 		retry, err := h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", rollbackConfirmCommand())
@@ -407,7 +448,55 @@ func TestRollbackConfirmCommandCoreAnswersAPlanThatAlreadyRan(t *testing.T) {
 		body := requireComment(t, comments, "already ran comment")
 		assert.Contains(t, body, "## Rollback Already Ran")
 		assert.Contains(t, body, "This rollback plan already ran as apply `apply_rb1`, which ended `"+state.Apply.Failed+"`, so nothing new was started. "+
-			"To roll back again, run `schemabot rollback <apply-id> -e staging` to make a new rollback plan, then confirm it with `schemabot rollback-confirm -e staging`.")
+			"It changed nothing, so to roll back again, run `schemabot rollback -e staging` followed by the apply ID from the rollback plan comment "+
+			"to make a new rollback plan, then confirm it with `schemabot rollback-confirm -e staging`.")
+		assert.Empty(t, comments, "the answer must be the only comment: nothing may be dispatched after it")
+	})
+
+	// Once a task of the failed rollback completed, the original apply no
+	// longer made the latest change, so a new rollback plan of it is refused;
+	// the answer names the schema files instead.
+	t.Run("plan that failed part-way points at the schema files", func(t *testing.T) {
+		client, mux := setupGitHubServer(t)
+		comments := recordComments(t, mux)
+		lockStore := &rollbackConfirmTestLockStore{locks: []*storage.Lock{pinnedRollbackLock()}}
+		st := pinnedRollbackStorage(lockStore, pinnedRollbackPlan())
+		st.applies = &rollbackConfirmTestApplyStore{byPlan: map[int64]*storage.Apply{20: priorRollbackApply(state.Apply.Failed)}}
+		st.tasks = &rollbackConfirmTestTaskStore{tasks: []*storage.Task{{State: state.Task.Completed}, {State: state.Task.Failed}}}
+		h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
+
+		retry, err := h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", rollbackConfirmCommand())
+
+		require.NoError(t, err)
+		assert.False(t, retry)
+		body := requireComment(t, comments, "already ran comment")
+		assert.Contains(t, body, "Part of it had already changed the database, so a new rollback plan of the original apply is refused. "+
+			"To finish, change the schema files in a PR to the schema you want and apply them.")
+		assert.NotContains(t, body, "schemabot rollback")
+		assert.Empty(t, comments, "the answer must be the only comment: nothing may be dispatched after it")
+	})
+
+	// When the tasks cannot be read the answer covers both cases, and the
+	// command still ends: the apply already ran either way.
+	t.Run("plan that failed with unreadable tasks names both ways on", func(t *testing.T) {
+		client, mux := setupGitHubServer(t)
+		comments := recordComments(t, mux)
+		lockStore := &rollbackConfirmTestLockStore{locks: []*storage.Lock{pinnedRollbackLock()}}
+		st := pinnedRollbackStorage(lockStore, pinnedRollbackPlan())
+		st.applies = &rollbackConfirmTestApplyStore{byPlan: map[int64]*storage.Apply{20: priorRollbackApply(state.Apply.Failed)}}
+		st.tasks = &rollbackConfirmTestTaskStore{err: errors.New("storage unavailable")}
+		h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
+
+		retry, err := h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", rollbackConfirmCommand())
+
+		require.NoError(t, err)
+		assert.False(t, retry)
+		body := requireComment(t, comments, "already ran comment")
+		assert.Contains(t, body, "To roll back again, run `schemabot rollback -e staging` followed by the apply ID from the rollback plan comment")
+		assert.Contains(t, body, "If that is refused because part of this rollback already changed the database, "+
+			"change the schema files in a PR to the schema you want and apply them instead.")
+		assert.NotContains(t, body, "storage unavailable")
+		assert.Empty(t, comments, "the answer must be the only comment: nothing may be dispatched after it")
 	})
 
 	// The lookup runs after the authorization gate, so an actor the gate blocks
