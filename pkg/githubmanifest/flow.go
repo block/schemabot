@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -53,6 +54,9 @@ type Config struct {
 	// names belongs to the new App. Nil means VerifyInstallation against
 	// Client's API.
 	VerifyInstallation func(ctx context.Context, saved Saved, id int64) (Installation, error)
+	// TestRepo, when set, has the setup page offer a test repository. Nil
+	// leaves the page without the option.
+	TestRepo *TestRepoOffer
 }
 
 // outcome is how one run of the flow ended.
@@ -141,6 +145,7 @@ func Run(ctx context.Context, cfg Config) (Saved, error) {
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /start/{token}", f.start)
+	mux.HandleFunc("POST /start/{token}/test-repo", f.chooseTestRepo)
 	mux.HandleFunc("GET /callback", f.callback)
 	mux.HandleFunc("GET /installed/{token}", f.installedCallback)
 	srv := &http.Server{Handler: f.requireLoopbackHost(mux), ReadHeaderTimeout: 10 * time.Second}
@@ -242,6 +247,8 @@ type flow struct {
 	claimed    bool
 	created    *Saved
 	installEnd bool
+	// wantTestRepo is the user's choice on the start page.
+	wantTestRepo bool
 }
 
 // claim ends the run for whichever comes first: a callback that will finish
@@ -271,14 +278,25 @@ func (f *flow) requireLoopbackHost(next http.Handler) http.Handler {
 	})
 }
 
+// hasStartToken reports whether the request's path carries this run's start
+// token.
+func (f *flow) hasStartToken(r *http.Request) bool {
+	return subtle.ConstantTimeCompare([]byte(r.PathValue("token")), []byte(f.startToken)) == 1
+}
+
 // start posts the manifest to GitHub from the user's browser.
 func (f *flow) start(w http.ResponseWriter, r *http.Request) {
-	if subtle.ConstantTimeCompare([]byte(r.PathValue("token")), []byte(f.startToken)) != 1 {
+	if !f.hasStartToken(r) {
 		slog.Warn("refused a GitHub App setup page request without this run's token", "address", f.host)
 		http.NotFound(w, r)
 		return
 	}
+	var offer *testRepoView
+	if f.cfg.TestRepo != nil {
+		offer = &testRepoView{Unavailable: f.cfg.TestRepo.Unavailable}
+	}
 	render(w, http.StatusOK, "start", startData{
+		TestRepo:  offer,
 		pageData:  pageData{Step: 1, Address: f.host},
 		Name:      f.cfg.Options.Name,
 		Org:       f.cfg.Options.Org,
@@ -288,6 +306,39 @@ func (f *flow) start(w http.ResponseWriter, r *http.Request) {
 		Manifest:  f.manifest,
 		Grants:    grants(),
 	})
+}
+
+// chooseTestRepo records whether the user asked for a test repository. The
+// start page sends it just before the browser leaves for GitHub, since the
+// form itself posts to GitHub and never reaches this server.
+func (f *flow) chooseTestRepo(w http.ResponseWriter, r *http.Request) {
+	if !f.hasStartToken(r) {
+		slog.Warn("refused a test repository choice without this run's token", "address", f.host)
+		http.NotFound(w, r)
+		return
+	}
+	if f.cfg.TestRepo == nil || f.cfg.TestRepo.Unavailable != "" {
+		slog.Warn("refused a test repository choice this run does not offer", "address", f.host)
+		http.Error(w, "this setup does not offer a test repository", http.StatusConflict)
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 8))
+	if err != nil {
+		slog.Warn("could not read the test repository choice", "address", f.host, "error", err)
+		http.Error(w, "unreadable choice", http.StatusBadRequest)
+		return
+	}
+	want := string(body) == "1"
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.claimed {
+		slog.Info("test repository choice arrived after GitHub created the App; keeping the earlier choice", "address", f.host)
+		http.Error(w, "the App was already created", http.StatusConflict)
+		return
+	}
+	f.wantTestRepo = want
+	slog.Debug("recorded the test repository choice", "address", f.host, "create", want)
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // callback receives GitHub's redirect after the user clicks Create.
@@ -325,11 +376,46 @@ func (f *flow) callback(w http.ResponseWriter, r *http.Request) {
 		f.done <- outcome{err: err}
 		return
 	}
+	installURL := saved.App.InstallURL()
+	if f.wantsTestRepo() {
+		repo, err := f.createTestRepo(saved.App)
+		if err != nil {
+			saved.TestRepoErr = err
+		} else {
+			saved.TestRepo = &repo
+			installURL = saved.App.installURLFor(repo)
+		}
+	}
 	f.mu.Lock()
 	f.created = &saved
 	f.mu.Unlock()
-	http.Redirect(w, r, saved.App.InstallURL(), http.StatusSeeOther)
+	http.Redirect(w, r, installURL, http.StatusSeeOther)
 	f.done <- outcome{saved: saved}
+}
+
+func (f *flow) wantsTestRepo() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.wantTestRepo
+}
+
+// createTestRepo makes the test repository the user asked for. Like the
+// code exchange, it finishes even if the run is interrupted meanwhile, so a
+// repository is never left half pushed.
+func (f *flow) createTestRepo(app App) (TestRepo, error) {
+	if app.Owner == "" {
+		slog.Warn("GitHub did not say who owns the new App; not creating a test repository", "app", app.Slug)
+		return TestRepo{}, fmt.Errorf("GitHub did not say who owns App %s, so no test repository was created", app.Slug)
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(f.ctx), testRepoTimeout)
+	defer cancel()
+	repo, err := f.cfg.TestRepo.Create(ctx, app.Owner)
+	if err != nil {
+		slog.Warn("could not create the test repository", "app", app.Slug, "owner", app.Owner, "error", err)
+		return TestRepo{}, fmt.Errorf("create a test repository under %s: %w", app.Owner, err)
+	}
+	slog.Info("created the test repository", "app", app.Slug, "repository", repo.FullName)
+	return repo, nil
 }
 
 // installedCallback receives GitHub's redirect after the user installs the
@@ -385,7 +471,7 @@ func (f *flow) installedCallback(w http.ResponseWriter, r *http.Request) {
 			"Reload this page to try again, or press Ctrl-C in the terminal to finish without it.")
 		return
 	}
-	render(w, http.StatusOK, "done", newDoneData(f.host, saved.App.Slug, inst))
+	render(w, http.StatusOK, "done", newDoneData(f.host, saved, inst))
 	f.endInstall(inst)
 }
 

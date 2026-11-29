@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/user"
 	"strconv"
 	"strings"
@@ -33,6 +34,7 @@ type GitHubCreateAppCmd struct {
 	Org        string `help:"Create the App under this GitHub organization instead of your personal account"`
 	WebhookURL string `name:"webhook-url" help:"Public https URL GitHub sends events to; without it, set one later in the App's settings"`
 	NoBrowser  bool   `name:"no-browser" help:"Print the setup URL instead of opening a browser"`
+	SchemaDir  string `name:"schema-dir" short:"s" default:"schema" help:"Schema files a test repository starts with, if you ask the setup page for one"`
 
 	// Test seams: zero in production, where they default to the real
 	// implementations.
@@ -40,6 +42,8 @@ type GitHubCreateAppCmd struct {
 	credentialsDir string
 	username       string
 	out            io.Writer
+	gh             ghCLI
+	lookPath       func(string) (string, error)
 }
 
 // Run creates the App, saves its credentials under
@@ -70,6 +74,13 @@ func (cmd *GitHubCreateAppCmd) Run(ctx context.Context) error {
 	if run == nil {
 		run = githubmanifest.Run
 	}
+	gh, lookPath := cmd.gh, cmd.lookPath
+	if gh == nil {
+		gh = runGH
+	}
+	if lookPath == nil {
+		lookPath = exec.LookPath
+	}
 
 	opts := githubmanifest.Options{Name: name, Org: cmd.Org, WebhookURL: cmd.WebhookURL}
 	if err := opts.Validate(); err != nil {
@@ -85,6 +96,7 @@ func (cmd *GitHubCreateAppCmd) Run(ctx context.Context) error {
 		Options:        opts,
 		CredentialsDir: dir,
 		Open:           open,
+		TestRepo:       testRepoOffer(ctx, cmd.SchemaDir, gh, lookPath, out),
 		Exchanging: func() error {
 			_, err := fmt.Fprintln(out, "GitHub created the App. Saving its credentials; don't interrupt.")
 			return err
@@ -170,13 +182,13 @@ func writeCreatedApp(w io.Writer, saved githubmanifest.Saved, webhookURL, intro 
 	_, err = fmt.Fprintf(w, `Created GitHub App %s (ID %d).
 Saved its credentials to %s
 
-%s
+%s%s
 %s
 %s
 
 %s
 Lost a credential? Generate a new private key or webhook secret in the App's settings; the App itself stays.
-`, app.Slug, app.ID, saved.Dir, installSummary(saved), webhook, intro, config)
+`, app.Slug, app.ID, saved.Dir, installSummary(saved), testRepoSummary(saved), webhook, intro, config)
 	if err != nil {
 		return fmt.Errorf("print the created App: %w", err)
 	}
@@ -211,6 +223,19 @@ func installedOn(inst githubmanifest.Installation) string {
 		return inst.Account
 	}
 	return "your account " + inst.Account
+}
+
+// testRepoSummary names the test repository the run created, or says why it
+// could not. Empty when the user did not ask for one.
+func testRepoSummary(saved githubmanifest.Saved) string {
+	switch {
+	case saved.TestRepo != nil:
+		return "\nTest repository: " + saved.TestRepo.URL + " (private). Open a pull request there that edits a file under schema/ to try a schema change.\n"
+	case saved.TestRepoErr != nil:
+		return "\nNo test repository: " + saved.TestRepoErr.Error() + "\n"
+	default:
+		return ""
+	}
 }
 
 // githubConfigBlock renders the server config's github: block for the saved

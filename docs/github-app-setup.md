@@ -47,6 +47,9 @@ schemabot github create-app --org acme-corp --webhook-url https://schemabot.acme
 - `--name` sets the App's name, which must be unique on GitHub. The default is `schemabot-<org>`, or `schemabot-<your username>`.
 - `--webhook-url` is where GitHub sends events. Without it, set the URL later under **Webhook** in the App's settings. Until then, GitHub records each delivery as failed.
 - `--no-browser` prints the setup URL instead of opening a browser. The URL is on `127.0.0.1`, so open it on the same machine.
+- `--schema-dir` is where `schemabot init` wrote your schema files (default `schema`). See the test repository below.
+
+To try SchemaBot on a repository of its own, tick **Also create a private test repository** before you click **Continue with GitHub**. After GitHub creates the App, the command creates a private `schemabot-test` repository under the same owner, with your schema files under `schema/`, and the Install screen opens with that repository selected. The option needs the schema files from `schemabot init` and the [GitHub CLI](https://cli.github.com) signed in with `gh auth login`; without them, the page says which is missing. The App gets no extra permissions for this: the repository is created with your own `gh` sign-in.
 
 The credentials are saved in `~/.schemabot/credentials/github-app-<slug>/`, in files only you can read:
 

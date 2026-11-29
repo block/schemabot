@@ -1,0 +1,243 @@
+package commands
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/block/schemabot/pkg/githubmanifest"
+)
+
+// testRepoName is the name create-app gives the test repository, with a
+// numeric suffix when the owner already has one by that name.
+const testRepoName = "schemabot-test"
+
+// maxTestRepoSuffix bounds the names tried before giving up.
+const maxTestRepoSuffix = 9
+
+// testRepoReadme opens the test repository, so whoever lands on it knows
+// what it is for.
+const testRepoReadme = `# SchemaBot test repository
+
+Created by ` + "`schemabot github create-app`" + ` to try SchemaBot out. The schema files are in ` + "`schema/`" + `.
+
+To try a schema change, open a pull request that edits a ` + "`.sql`" + ` file under ` + "`schema/`" + `. SchemaBot comments with the plan when its server is running and the App's webhook URL reaches it.
+`
+
+// ghCLI runs the GitHub CLI with stdin, returning its standard output.
+type ghCLI func(ctx context.Context, stdin []byte, args ...string) ([]byte, error)
+
+// runGH runs the gh binary on PATH.
+func runGH(ctx context.Context, stdin []byte, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "gh", args...)
+	if stdin != nil {
+		cmd.Stdin = bytes.NewReader(stdin)
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return stdout.Bytes(), fmt.Errorf("gh %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.Bytes(), nil
+}
+
+// testRepoOffer decides whether the setup page can offer a test repository,
+// and builds the function that creates it. The repository starts with the
+// schema files in schemaDir, so it needs those files and a signed-in gh.
+func testRepoOffer(ctx context.Context, schemaDir string, gh ghCLI, lookPath func(string) (string, error), out io.Writer) *githubmanifest.TestRepoOffer {
+	unavailable := func(reason string) *githubmanifest.TestRepoOffer {
+		return &githubmanifest.TestRepoOffer{Unavailable: reason}
+	}
+	files, err := initSchemaSnapshot(schemaDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return unavailable("Run schemabot init first: the test repository starts from its schema files.")
+		}
+		return unavailable(fmt.Sprintf("Could not read the schema files in %s: %v", schemaDir, err))
+	}
+	if _, ok := files["schemabot.yaml"]; !ok {
+		return unavailable(fmt.Sprintf("Run schemabot init first: %s has no schemabot.yaml.", schemaDir))
+	}
+	if _, err := lookPath("gh"); err != nil {
+		return unavailable("Install the GitHub CLI (gh) to create one from here.")
+	}
+	if _, err := gh(ctx, nil, "auth", "status", "--hostname", "github.com"); err != nil {
+		return unavailable("Sign in to the GitHub CLI with gh auth login to create one from here.")
+	}
+	return &githubmanifest.TestRepoOffer{
+		Create: func(ctx context.Context, owner string) (githubmanifest.TestRepo, error) {
+			return createTestRepo(ctx, gh, owner, files, out)
+		},
+	}
+}
+
+// createTestRepo makes a private repository under owner holding the schema
+// files under schema/. It writes them as one commit through GitHub's API, so
+// it needs no local git checkout or identity.
+func createTestRepo(ctx context.Context, gh ghCLI, owner string, files map[string]string, out io.Writer) (githubmanifest.TestRepo, error) {
+	name, err := freeTestRepoName(ctx, gh, owner)
+	if err != nil {
+		return githubmanifest.TestRepo{}, err
+	}
+	fullName := owner + "/" + name
+	if _, err := fmt.Fprintf(out, "Creating the private test repository %s with your schema files.\n", fullName); err != nil {
+		return githubmanifest.TestRepo{}, fmt.Errorf("print the test repository step: %w", err)
+	}
+	if _, err := gh(ctx, nil, "repo", "create", fullName, "--private", "--add-readme",
+		"--description", "Try SchemaBot out: open a pull request that changes a schema file"); err != nil {
+		return githubmanifest.TestRepo{}, fmt.Errorf("create %s: %w", fullName, err)
+	}
+
+	var repo struct {
+		ID            int64  `json:"id"`
+		HTMLURL       string `json:"html_url"`
+		DefaultBranch string `json:"default_branch"`
+		Owner         struct {
+			ID int64 `json:"id"`
+		} `json:"owner"`
+	}
+	if err := ghJSON(ctx, gh, nil, &repo, "api", "repos/"+fullName); err != nil {
+		return githubmanifest.TestRepo{}, fmt.Errorf("look up the new repository %s: %w", fullName, err)
+	}
+	if repo.ID == 0 || repo.Owner.ID == 0 || repo.DefaultBranch == "" {
+		return githubmanifest.TestRepo{}, fmt.Errorf("GitHub's answer for %s lacks its ID, owner ID, or default branch", fullName)
+	}
+	if err := pushSchemaFiles(ctx, gh, fullName, repo.DefaultBranch, files); err != nil {
+		return githubmanifest.TestRepo{}, fmt.Errorf("add the schema files to %s: %w", fullName, err)
+	}
+	return githubmanifest.TestRepo{FullName: fullName, URL: repo.HTMLURL, ID: repo.ID, OwnerID: repo.Owner.ID}, nil
+}
+
+// freeTestRepoName is the first of schemabot-test, schemabot-test-2, ...
+// that owner does not have yet.
+func freeTestRepoName(ctx context.Context, gh ghCLI, owner string) (string, error) {
+	for n := 1; n <= maxTestRepoSuffix; n++ {
+		name := testRepoName
+		if n > 1 {
+			name = fmt.Sprintf("%s-%d", testRepoName, n)
+		}
+		taken, err := repoExists(ctx, gh, owner+"/"+name)
+		if err != nil {
+			return "", err
+		}
+		if !taken {
+			return name, nil
+		}
+	}
+	return "", fmt.Errorf("%s already has repositories named %s through %s-%d", owner, testRepoName, testRepoName, maxTestRepoSuffix)
+}
+
+// repoExists asks GitHub for the repository. gh exits non-zero for any
+// error, so the answer comes from the HTTP status line --include prints.
+func repoExists(ctx context.Context, gh ghCLI, fullName string) (bool, error) {
+	stdout, err := gh(ctx, nil, "api", "--include", "--silent", "repos/"+fullName)
+	status, statusErr := httpStatus(stdout)
+	switch {
+	case statusErr != nil && err != nil:
+		return false, fmt.Errorf("check whether %s exists: %w", fullName, err)
+	case statusErr != nil:
+		return false, fmt.Errorf("check whether %s exists: %w", fullName, statusErr)
+	case status == 404:
+		return false, nil
+	case status == 200:
+		return true, nil
+	default:
+		return false, fmt.Errorf("check whether %s exists: GitHub answered HTTP %d", fullName, status)
+	}
+}
+
+// httpStatus reads the status code from the status line that starts gh's
+// --include output, such as "HTTP/2.0 404 Not Found".
+func httpStatus(response []byte) (int, error) {
+	line, _, _ := bufio.NewReader(bytes.NewReader(response)).ReadLine()
+	var proto string
+	var code int
+	if _, err := fmt.Sscanf(string(line), "%s %d", &proto, &code); err != nil || !strings.HasPrefix(proto, "HTTP/") {
+		return 0, fmt.Errorf("gh printed no HTTP status line")
+	}
+	return code, nil
+}
+
+// pushSchemaFiles commits the README and the schema files on top of the
+// branch's first commit: one tree, one commit, then the branch moves to it.
+func pushSchemaFiles(ctx context.Context, gh ghCLI, fullName, branch string, files map[string]string) error {
+	var ref struct {
+		Object struct {
+			SHA string `json:"sha"`
+		} `json:"object"`
+	}
+	if err := ghJSON(ctx, gh, nil, &ref, "api", "repos/"+fullName+"/git/ref/heads/"+branch); err != nil {
+		return fmt.Errorf("read branch %s: %w", branch, err)
+	}
+
+	type entry struct {
+		Path    string `json:"path"`
+		Mode    string `json:"mode"`
+		Type    string `json:"type"`
+		Content string `json:"content"`
+	}
+	entries := []entry{{Path: "README.md", Mode: "100644", Type: "blob", Content: testRepoReadme}}
+	paths := make([]string, 0, len(files))
+	for p := range files {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	for _, p := range paths {
+		entries = append(entries, entry{Path: path.Join("schema", filepath.ToSlash(p)), Mode: "100644", Type: "blob", Content: files[p]})
+	}
+	var tree struct {
+		SHA string `json:"sha"`
+	}
+	if err := ghJSONInput(ctx, gh, &tree, "repos/"+fullName+"/git/trees", map[string]any{"base_tree": ref.Object.SHA, "tree": entries}); err != nil {
+		return fmt.Errorf("write the file tree: %w", err)
+	}
+	var commit struct {
+		SHA string `json:"sha"`
+	}
+	if err := ghJSONInput(ctx, gh, &commit, "repos/"+fullName+"/git/commits", map[string]any{
+		"message": "Add schema files", "tree": tree.SHA, "parents": []string{ref.Object.SHA},
+	}); err != nil {
+		return fmt.Errorf("commit the files: %w", err)
+	}
+	body, err := json.Marshal(map[string]any{"sha": commit.SHA})
+	if err != nil {
+		return fmt.Errorf("encode the branch update: %w", err)
+	}
+	if _, err := gh(ctx, body, "api", "--method", "PATCH", "repos/"+fullName+"/git/refs/heads/"+branch, "--input", "-"); err != nil {
+		return fmt.Errorf("move branch %s to the new commit: %w", branch, err)
+	}
+	return nil
+}
+
+// ghJSONInput POSTs body to a GitHub API path through gh and decodes the
+// answer into v.
+func ghJSONInput(ctx context.Context, gh ghCLI, v any, apiPath string, body any) error {
+	input, err := json.Marshal(body)
+	if err != nil {
+		return fmt.Errorf("encode the request to %s: %w", apiPath, err)
+	}
+	return ghJSON(ctx, gh, input, v, "api", "--method", "POST", apiPath, "--input", "-")
+}
+
+// ghJSON runs gh and decodes its JSON output into v.
+func ghJSON(ctx context.Context, gh ghCLI, stdin []byte, v any, args ...string) error {
+	stdout, err := gh(ctx, stdin, args...)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(stdout, v); err != nil {
+		return fmt.Errorf("decode gh %s output: %w", strings.Join(args, " "), err)
+	}
+	return nil
+}

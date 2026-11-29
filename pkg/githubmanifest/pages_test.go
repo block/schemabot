@@ -28,7 +28,7 @@ func TestGrantsCoverPermissions(t *testing.T) {
 func TestDonePageNamesTheAccount(t *testing.T) {
 	render := func(inst Installation) string {
 		var b strings.Builder
-		require.NoError(t, pages.ExecuteTemplate(&b, "done", newDoneData("127.0.0.1:4321", "schemabot-ada", inst)))
+		require.NoError(t, pages.ExecuteTemplate(&b, "done", newDoneData("127.0.0.1:4321", Saved{App: App{Slug: "schemabot-ada"}}, inst)))
 		return b.String()
 	}
 	personal := render(Installation{Account: "ada", AllRepos: true})
@@ -44,7 +44,7 @@ func TestDonePageNamesTheAccount(t *testing.T) {
 // the page GitHub listed.
 func TestDonePageCountsEveryChosenRepo(t *testing.T) {
 	repos := []string{"a/1", "a/2", "a/3", "a/4", "a/5", "a/6", "a/7"}
-	d := newDoneData("127.0.0.1:4321", "schemabot-ada", Installation{Account: "acme-corp", AccountIsOrg: true, Repos: repos, RepoCount: 150})
+	d := newDoneData("127.0.0.1:4321", Saved{App: App{Slug: "schemabot-ada"}}, Installation{Account: "acme-corp", AccountIsOrg: true, Repos: repos, RepoCount: 150})
 	assert.Equal(t, 150, d.Total)
 	assert.Equal(t, repos[:5], d.Repos)
 	assert.Equal(t, 145, d.More)
