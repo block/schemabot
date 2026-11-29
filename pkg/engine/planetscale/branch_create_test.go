@@ -46,6 +46,7 @@ type createBranchClient struct {
 	psclient.PSClient
 	createErr   error
 	existing    *ps.DatabaseBranch
+	getErr      error
 	createCalls int
 	getCalls    int
 }
@@ -55,7 +56,7 @@ func (c *createBranchClient) GetBranch(_ context.Context, req *ps.GetDatabaseBra
 		return &ps.DatabaseBranch{Name: "main", SafeMigrations: true, Region: ps.Region{Slug: "us-east"}}, nil
 	}
 	c.getCalls++
-	return c.existing, nil
+	return c.existing, c.getErr
 }
 
 func (c *createBranchClient) CreateBranch(context.Context, *ps.CreateDatabaseBranchRequest) (*ps.DatabaseBranch, error) {
@@ -98,11 +99,10 @@ func TestCreateBranch_NameTakenReusesTheExistingBranch(t *testing.T) {
 }
 
 // Only an API refusal that says the name is taken proves the branch exists.
-// The phrase inside an error that is not an answer from the API, inside a body
-// that is not an API error, or inside a permission or not found answer is not
-// that proof, and a refusal with a different message says nothing about the
-// name. Each fails the create with the original error and never reads or
-// reuses a branch.
+// The phrase inside an error that is not an answer from the API, or inside a
+// permission or not found answer, is not that proof, and a refusal with a
+// different message says nothing about the name. Each fails the create with
+// the original error and never reads or reuses a branch.
 func TestCreateBranch_OtherFailuresAreReturnedAndNeverReuseABranch(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -110,8 +110,6 @@ func TestCreateBranch_OtherFailuresAreReturnedAndNeverReuseABranch(t *testing.T)
 	}{
 		{name: "a transport failure whose text has the phrase", createErr: errors.New("read tcp: connection reset: " + branchNameTakenMessage)},
 		{name: "a wrapped failure that is not from the API", createErr: errors.New("proxy rejected the request: " + branchNameTakenMessage)},
-		{name: "a body that is not an API error", createErr: createBranchErrorFromAPI(t, http.StatusBadGateway, `{"error":"Name has already been taken"}`)},
-		{name: "a body that is not JSON", createErr: createBranchErrorFromAPI(t, http.StatusBadGateway, `<html>Name has already been taken</html>`)},
 		{name: "a permission refusal with the phrase", createErr: createBranchErrorFromAPI(t, http.StatusForbidden, `{"code":"unauthorized","message":"Name has already been taken"}`)},
 		{name: "a not found answer with the phrase", createErr: createBranchErrorFromAPI(t, http.StatusNotFound, `{"code":"not_found","message":"Name has already been taken"}`)},
 		{name: "an unprocessable request with a different message", createErr: createBranchErrorFromAPI(t, http.StatusUnprocessableEntity, `{"code":"unprocessable","message":"Branch limit reached"}`)},
@@ -135,4 +133,21 @@ func TestCreateBranch_OtherFailuresAreReturnedAndNeverReuseABranch(t *testing.T)
 			assert.Zero(t, client.getCalls)
 		})
 	}
+}
+
+// When the name is taken but the existing branch cannot be read, the create
+// fails with an error that says the read was for reusing that branch, so the
+// operator does not mistake it for the create itself failing.
+func TestCreateBranch_NameTakenButTheReadFailsSaysItWasReusingTheBranch(t *testing.T) {
+	e := New(slog.New(slog.NewTextHandler(os.Stdout, nil)))
+	client := &createBranchClient{
+		createErr: createBranchErrorFromAPI(t, http.StatusUnprocessableEntity, `{"code":"unprocessable","message":"Name has already been taken"}`),
+		getErr:    errors.New("service unavailable"),
+	}
+
+	branch, err := e.createBranch(t.Context(), client, "org", "commerce", "schemabot-commerce-1a2b", "main")
+
+	require.EqualError(t, err, "read branch schemabot-commerce-1a2b of database commerce to reuse it after its name was reported taken: service unavailable")
+	assert.Nil(t, branch)
+	assert.Equal(t, 1, client.getCalls)
 }

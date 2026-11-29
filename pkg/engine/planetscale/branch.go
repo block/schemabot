@@ -715,12 +715,16 @@ func (e *Engine) createBranch(ctx context.Context, client psclient.PSClient, org
 	if err != nil {
 		// Idempotent: if branch exists, return it
 		if isBranchNameTakenError(err) {
-			e.logger.Info("branch already exists, reusing", "branch", branchName)
-			return client.GetBranch(ctx, &ps.GetDatabaseBranchRequest{
+			e.logger.Info("branch already exists, reusing", "organization", org, "database", database, "branch", branchName)
+			existing, err := client.GetBranch(ctx, &ps.GetDatabaseBranchRequest{
 				Organization: org,
 				Database:     database,
 				Branch:       branchName,
 			})
+			if err != nil {
+				return nil, fmt.Errorf("read branch %s of database %s to reuse it after its name was reported taken: %w", branchName, database, err)
+			}
+			return existing, nil
 		}
 		return nil, fmt.Errorf("create branch %s: %w", branchName, err)
 	}
