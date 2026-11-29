@@ -76,6 +76,15 @@ func (e *Engine) PullSchema(ctx context.Context, req *ternv1.PullSchemaRequest) 
 	if response.Database == "" {
 		response.Database = e.pullDatabase
 	}
+	// The namespaces the import pulls, in this call and in the caller's
+	// others, are the ones their files will manage, so a key into one of them
+	// is refused as a plan of those files would refuse it.
+	reach, err := readForeignKeyReach(ctx, pool, slices.Concat(namespaces, req.GetImportNamespaces()))
+	if err != nil {
+		return nil, fmt.Errorf("pull PostgreSQL database %q: %w", e.pullDatabase, err)
+	}
+	policy := pulledBaseline
+	policy.foreignKeySchemas = reach.schemas()
 	var renderErrors []error
 	skip := req.GetSkipUnrepresentableTables()
 	for _, namespace := range namespaces {
@@ -83,7 +92,7 @@ func (e *Engine) PullSchema(ctx context.Context, req *ternv1.PullSchemaRequest) 
 		// accountable for, so a pulled baseline declares exactly what a later
 		// plan would otherwise report as undeclared. Partitions and
 		// extension-owned tables have no file of their own and are left out.
-		tables, tableErrors, err := renderPostgresTables(ctx, pool, e.pullDatabase, namespace, pulledBaseline)
+		tables, tableErrors, err := renderPostgresTables(ctx, pool, e.pullDatabase, namespace, policy)
 		if err != nil {
 			return nil, fmt.Errorf("pull PostgreSQL database %q: %w", e.pullDatabase, err)
 		}
@@ -136,6 +145,11 @@ type baselinePolicy struct {
 	// referenced table whose incoming foreign key lives on a table the
 	// baseline does not write, since that key would be in no file.
 	includeForeignKeys bool
+	// foreignKeySchemas names the schemas, other than the table's own, a
+	// written foreign key may reference; the key is written with its
+	// reference schema-qualified. It is the list the plan of the written
+	// files is given, so a file carrying such a key plans.
+	foreignKeySchemas []string
 	// refuseNotValidForeignKeys refuses a table holding a foreign key added
 	// NOT VALID. The renderer writes every key as a validated one, so a
 	// baseline carrying it would plan a VALIDATE CONSTRAINT the forward apply
@@ -186,8 +200,9 @@ var pulledBaseline = baselinePolicy{
 // none, so a rollback of the first ENABLE or the first policy removes it
 // rather than leaving the new access rules in place. Every other table
 // without row security keeps a table-only file.
-func rollbackBaseline(declared, rowSecurityDeclared map[string]bool, ignored engine.IgnoredTables) baselinePolicy {
+func rollbackBaseline(declared, rowSecurityDeclared map[string]bool, ignored engine.IgnoredTables, foreignKeySchemas []string) baselinePolicy {
 	return baselinePolicy{
+		foreignKeySchemas:           foreignKeySchemas,
 		includeRowSecurity:          true,
 		declareRowSecurity:          rowSecurityDeclared,
 		includeForeignKeys:          true,
@@ -460,7 +475,7 @@ func renderPostgresTable(ctx context.Context, pool *pgxpool.Pool, namespace, tab
 			}}, nil
 		}
 	}
-	opts := schemadiff.RenderOptions{ForeignKeys: policy.includeForeignKeys, RowSecurity: policy.declareRowSecurity[table]}
+	opts := schemadiff.RenderOptions{ForeignKeys: policy.includeForeignKeys, ForeignKeySchemas: policy.foreignKeySchemas, RowSecurity: policy.declareRowSecurity[table]}
 	content, err := schemadiff.RenderWith(model, opts)
 	if policy.includeRowSecurity && errors.Is(err, schemadiff.ErrUnrenderableRowSecurity) {
 		opts.RowSecurity = true

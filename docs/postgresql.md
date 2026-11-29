@@ -1033,10 +1033,26 @@ ones it leaves out.
 | Leaves out a live foreign key to a table the same plan drops | The table's drop is blocked, because the plan still counts the key as a reference from a table that stays, and that blocks the whole plan. Leave out the key in one pull request and delete the table's file in the next |
 | Moves a foreign key to a new name | The new key's `ADD CONSTRAINT ... NOT VALID` and `VALIDATE CONSTRAINT`, then the old key's `DROP CONSTRAINT`, so the rows stay checked throughout. All run, and the drop needs `--allow-unsafe` |
 | Changes a foreign key under the same name on a partitioned table, or in a plan that also drops or retypes a column | The old key would be dropped before the new one is in place, so the drop is blocked. Declare the changed key under a new name, or make the column change in its own pull request |
-| Has a foreign key into another namespace, or one that references its own table through a standalone unique index | Cannot be declared. The `DROP CONSTRAINT` is blocked, and so is the plan, until the key is removed from the database |
+| Has a foreign key into another namespace that has schema files, or one that references its own table through a standalone unique index | Cannot be declared. The `DROP CONSTRAINT` is blocked, and so is the plan, until the key is removed from the database |
 
-A file can declare a foreign key only when the referenced table already exists
-in the same namespace and the reference is unqualified. A table the same plan
+A foreign key into the file's own namespace is declared unqualified. One into
+a schema that has no schema files, such as the `auth` schema a hosting
+platform owns, is declared with the schema: `REFERENCES auth.users (id)`.
+`pull` writes both the same way. The plan reads the referenced table and never
+changes it.
+
+A key into another namespace that has schema files is refused, because a plan
+of that namespace could change the table under the key. Keep tables that
+reference each other in one namespace. "Has schema files" is decided for each
+plan: a namespace that `ignore_namespaces` leaves out of a plan counts as
+unmanaged in it, so the same key can plan in one environment and be refused in
+another, and onboarding a namespace later turns keys into it into refusals.
+
+A key into `public` is refused too, whether the file is in `public` or another
+namespace, because every plan reads `public` on its search path. Keep the
+referenced table in the file's own namespace.
+
+The referenced table must already exist on the target. A table the same plan
 creates does not count: create the referenced table first, then add the key.
 
 **How an added key runs.** Each step commits on its own:
@@ -1092,7 +1108,7 @@ Which tables depends on the case:
 
 | The foreign key | Tables skipped | Why |
 |---|---|---|
-| Crosses namespaces | Both | A file cannot reference a table in another namespace |
+| Crosses into another namespace the import manages, or into `public` | Both | A plan refuses a key into either |
 | Sits on a partition | The referenced table, with a reason that names the partition's key | A partition has no file of its own. Declare the key on the partitioned parent |
 | Sits on a table with no file of its own, such as one an extension owns | The referenced table | The key would be lost from the baseline |
 | References its own table through a standalone unique index | The referencing table | The file would declare the key before the index exists. Make the index an immediate `UNIQUE` constraint to pull it. A deferrable one does not count |
@@ -1196,7 +1212,7 @@ you select JSON output. Each PostgreSQL schema is a SchemaBot namespace.
 **Tables it cannot describe.** Some tables cannot round-trip through the
 schema file format. These include tables with:
 
-- A foreign key `pull` cannot write: into another namespace, on a partition,
+- A foreign key `pull` cannot write: into another namespace it pulls, on a partition,
   on a table with row-level security, or referencing its own table through a
   standalone unique index. See [Foreign keys](#foreign-keys)
 - Table inheritance, or `UNLOGGED`
@@ -1668,8 +1684,9 @@ bounds, and invalid indexes are described in their own words instead.
   key plans its `DROP CONSTRAINT`, which runs after you approve it with
   `--allow-unsafe`.
 - A namespace cannot be rolled back when one of its managed tables has a
-  foreign key to or from another namespace, or is referenced by a table the
-  plan does not manage.
+  foreign key into another namespace that has schema files, is referenced
+  from another schema, or is referenced by a table the plan does not manage.
+  A key into a schema without schema files is carried like any other.
 - A namespace cannot be rolled back when one of its managed tables holds a
   foreign key added `NOT VALID`. A schema file declares every key as
   validated, so rolling back would run a `VALIDATE` the forward apply never

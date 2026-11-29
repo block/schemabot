@@ -761,8 +761,15 @@ type PullSchemaRequest struct {
 	// schema file is planned as a drop. An engine that can describe every table
 	// never skips one.
 	SkipUnrepresentableTables bool `protobuf:"varint,7,opt,name=skip_unrepresentable_tables,json=skipUnrepresentableTables,proto3" json:"skip_unrepresentable_tables,omitempty"`
-	unknownFields             protoimpl.UnknownFields
-	sizeCache                 protoimpl.SizeCache
+	// import_namespaces lists every namespace the same import pulls, for a
+	// caller that pulls them one call at a time. The engine treats each as
+	// managed by the files the import writes, as it treats the namespace this
+	// call pulls, so a reference into one of them meets the rules a plan of
+	// those files applies. Empty means this call's namespaces are the whole
+	// import.
+	ImportNamespaces []string `protobuf:"bytes,8,rep,name=import_namespaces,json=importNamespaces,proto3" json:"import_namespaces,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *PullSchemaRequest) Reset() {
@@ -842,6 +849,13 @@ func (x *PullSchemaRequest) GetSkipUnrepresentableTables() bool {
 		return x.SkipUnrepresentableTables
 	}
 	return false
+}
+
+func (x *PullSchemaRequest) GetImportNamespaces() []string {
+	if x != nil {
+		return x.ImportNamespaces
+	}
+	return nil
 }
 
 // PulledNamespace contains live schema content for a namespace. It describes
@@ -6017,7 +6031,7 @@ const file_tern_proto_rawDesc = "" +
 	"\x05scope\x18\x02 \x01(\tR\x05scope\x1a:\n" +
 	"\fSchemasEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x9e\x02\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xcb\x02\n" +
 	"\x11PullSchemaRequest\x12\x1a\n" +
 	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12\x12\n" +
 	"\x04type\x18\x02 \x01(\tR\x04type\x12 \n" +
@@ -6025,7 +6039,8 @@ const file_tern_proto_rawDesc = "" +
 	"\x06target\x18\x04 \x01(\tR\x06target\x12\x1c\n" +
 	"\tnamespace\x18\x05 \x01(\tR\tnamespace\x12A\n" +
 	"\x0ecatalog_detail\x18\x06 \x01(\x0e2\x1a.tern.v1.PullCatalogDetailR\rcatalogDetail\x12>\n" +
-	"\x1bskip_unrepresentable_tables\x18\a \x01(\bR\x19skipUnrepresentableTables\"\xc4\x05\n" +
+	"\x1bskip_unrepresentable_tables\x18\a \x01(\bR\x19skipUnrepresentableTables\x12+\n" +
+	"\x11import_namespaces\x18\b \x03(\tR\x10importNamespaces\"\xc4\x05\n" +
 	"\x0fPulledNamespace\x12<\n" +
 	"\x06tables\x18\x01 \x03(\v2$.tern.v1.PulledNamespace.TablesEntryR\x06tables\x12E\n" +
 	"\tartifacts\x18\x02 \x03(\v2'.tern.v1.PulledNamespace.ArtifactsEntryR\tartifacts\x12F\n" +

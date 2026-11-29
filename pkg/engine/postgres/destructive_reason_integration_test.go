@@ -108,7 +108,7 @@ func TestEnginePlanDropReasonsNameWhatStopsBeingChecked(t *testing.T) {
 		`statement replaces constraint "orders_email_key" on table "orders" with the index built as "orders_email_key_new", dropping the old definition in the same step that attaches the new one: the table keeps the constraint throughout, and from then on its old definition no longer applies`,
 		`statement replaces constraint "orders_qty_check" on table "orders", dropping the old definition in the same step that adds the new one: every write is checked against one of them, the next step checks existing rows against the new one, and from then on the old definition no longer applies`,
 		`statement drops check constraint "orders_code_check" from table "orders": rows written after the drop are not checked against CHECK ((code <> ''::text))`,
-		`statement drops foreign key "orders_account_fkey" from table "orders": rows written after the drop are not checked against FOREIGN KEY (account_id) REFERENCES accounts(id), so they can point at rows that do not exist`,
+		`statement drops foreign key "orders_account_fkey" from table "orders": rows written after the drop are not checked against FOREIGN KEY (account_id) REFERENCES accounts(id), so they can point at rows that do not exist. To keep the key, declare it in the table's schema file, or run pull to write the file with it`,
 		`statement drops unique index "orders_org_uq" from table "orders": rows written after the drop can repeat the values it keeps unique, and building it again fails once any do`,
 	}, reasons)
 }

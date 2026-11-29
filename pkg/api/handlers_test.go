@@ -2653,6 +2653,10 @@ func TestExecutePullSchemaPullsRequestedNamespaces(t *testing.T) {
 	assert.Equal(t, ternv1.PullCatalogDetail_PULL_CATALOG_DETAIL_DETAILED, mockClient.pullSchemaReqs[0].CatalogDetail)
 	assert.Equal(t, "orders_audit_production", mockClient.pullSchemaReqs[1].Namespace)
 	assert.Equal(t, ternv1.PullCatalogDetail_PULL_CATALOG_DETAIL_DETAILED, mockClient.pullSchemaReqs[1].CatalogDetail)
+	for _, req := range mockClient.pullSchemaReqs {
+		assert.Equal(t, []string{"orders_production", "orders_audit_production"}, req.ImportNamespaces,
+			"every call names the whole import, so a reference between its namespaces meets the plan's rules")
+	}
 }
 
 // A pull with lint requested audits the live schema without planning a

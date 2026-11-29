@@ -111,6 +111,20 @@ func TestPostgresPullRemapsRequestedAndDiscoveredNamespace(t *testing.T) {
 	}
 }
 
+// The namespaces of the whole import reach the engine by their physical
+// names too, so the engine's managed set holds the schemas it reads.
+func TestPostgresPullRemapsImportNamespaces(t *testing.T) {
+	fake := &namespaceCaptureEngine{}
+	client := postgresOverrideClient(fake)
+
+	_, err := client.pullSchemaFromEngine(t.Context(), &ternv1.PullSchemaRequest{Namespace: "svc", ImportNamespaces: []string{"svc"}})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"svc-database-qa"}, fake.pullRequest.ImportNamespaces)
+
+	_, err = client.pullSchemaFromEngine(t.Context(), &ternv1.PullSchemaRequest{Namespace: "svc", ImportNamespaces: []string{"svc", "other"}})
+	require.ErrorContains(t, err, `target does not authorize namespace "other"`)
+}
+
 func TestPostgresSchemaOverrideRejectsUnmappedCanonicalNamespace(t *testing.T) {
 	fake := &namespaceCaptureEngine{}
 	client := postgresOverrideClient(fake)

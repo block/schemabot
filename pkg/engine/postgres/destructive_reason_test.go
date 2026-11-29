@@ -143,7 +143,7 @@ func TestDestructiveReasonNamesWhatStopsBeingChecked(t *testing.T) {
 		{schemadiff.DroppedConstraint, "UNIQUE (a, v)",
 			`statement drops unique constraint "note" from table "users": rows written after the drop are not checked against UNIQUE (a, v), so they can repeat its values, and adding it back fails once any do`},
 		{schemadiff.DroppedConstraint, "FOREIGN KEY (account_id) REFERENCES accounts(id)",
-			`statement drops foreign key "note" from table "users": rows written after the drop are not checked against FOREIGN KEY (account_id) REFERENCES accounts(id), so they can point at rows that do not exist`},
+			`statement drops foreign key "note" from table "users": rows written after the drop are not checked against FOREIGN KEY (account_id) REFERENCES accounts(id), so they can point at rows that do not exist. To keep the key, declare it in the table's schema file, or run pull to write the file with it`},
 		{schemadiff.DroppedConstraint, "CHECK ((qty > 0))",
 			`statement drops check constraint "note" from table "users": rows written after the drop are not checked against CHECK ((qty > 0))`},
 		{schemadiff.DroppedConstraint, "EXCLUDE USING gist (during WITH &&)",

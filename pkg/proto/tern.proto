@@ -471,6 +471,13 @@ message PullSchemaRequest {
   // schema file is planned as a drop. An engine that can describe every table
   // never skips one.
   bool skip_unrepresentable_tables = 7;
+  // import_namespaces lists every namespace the same import pulls, for a
+  // caller that pulls them one call at a time. The engine treats each as
+  // managed by the files the import writes, as it treats the namespace this
+  // call pulls, so a reference into one of them meets the rules a plan of
+  // those files applies. Empty means this call's namespaces are the whole
+  // import.
+  repeated string import_namespaces = 8;
 }
 
 enum PullCatalogDetail {
