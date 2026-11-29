@@ -93,15 +93,41 @@ func releaseAddedHelpers(ctx context.Context, req *engine.ReleaseArtifactsReques
 			errs = append(errs, fmt.Errorf("find SET NOT NULL helper constraints on %s.%s: %w", req.Database, table, err))
 			continue
 		}
-		if err := releaseNotNullHelpers(ctx, pool, req.Database, table, helpers, req.AddedConstraints[table], outcome, result); err != nil {
+		left := leftDefinitions(req, table)
+		if err := releaseNotNullHelpers(ctx, pool, req.Database, table, helpers, req.AddedConstraints[table], left, outcome, result); err != nil {
 			errs = append(errs, err)
 		}
 		validating := withoutHelpers(req.ValidatedConstraints[table], helpers)
-		if err := releaseUnvalidatedConstraints(ctx, pool, req.Database, table, validating, req.AddedConstraints[table], outcome, result); err != nil {
+		if err := releaseUnvalidatedConstraints(ctx, pool, req.Database, table, validating, req.AddedConstraints[table], left, outcome, result); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	return result, errors.Join(errs...)
+}
+
+// leftDefinitions returns the definitions an earlier release of the same
+// schema change recorded for table's constraints, or nil on a first release.
+// A retry always passes a map, so a table it names nothing on gets an empty
+// one rather than nil.
+func leftDefinitions(req *engine.ReleaseArtifactsRequest, table string) map[string]string {
+	if req.LeftDefinitions == nil {
+		return nil
+	}
+	if left := req.LeftDefinitions[table]; left != nil {
+		return left
+	}
+	return map[string]string{}
+}
+
+// replacedSinceLeft reports whether the constraint under name is not the one
+// an earlier release left: on a retry, its definition differs from the one
+// recorded then, or nothing was recorded for it.
+func replacedSinceLeft(left map[string]string, name, definition string) bool {
+	if left == nil {
+		return false
+	}
+	recorded, ok := left[name]
+	return !ok || recorded != definition
 }
 
 // withoutHelpers returns the names in validating that do not name one of
@@ -123,7 +149,7 @@ func withoutHelpers(validating []string, helpers []schemadiff.DroppedObject) []s
 // validating names the constraints the apply's plan validates. A constraint
 // outside it is one the desired schema leaves unvalidated, or one the apply
 // replaced in place, and the release does not look at it.
-func releaseUnvalidatedConstraints(ctx context.Context, pool *pgxpool.Pool, schema, table string, validating, added []string, outcome string, result *engine.ReleaseArtifactsResult) error {
+func releaseUnvalidatedConstraints(ctx context.Context, pool *pgxpool.Pool, schema, table string, validating, added []string, left map[string]string, outcome string, result *engine.ReleaseArtifactsResult) error {
 	if len(validating) == 0 {
 		slog.Debug("no unvalidated constraint to release: the schema change validates none apart from its add",
 			"outcome", outcome, "schema", schema, "table", table)
@@ -136,13 +162,21 @@ func releaseUnvalidatedConstraints(ctx context.Context, pool *pgxpool.Pool, sche
 	var errs []error
 	for _, dropped := range constraints {
 		constraint := engine.EngineConstraint{
-			Table:  schema + "." + table,
-			Name:   dropped.Name,
-			Effect: "rejects writes that break " + strings.TrimSuffix(dropped.Definition, " NOT VALID"),
+			Table:      schema + "." + table,
+			Name:       dropped.Name,
+			Definition: dropped.Definition,
+			Effect:     "rejects writes that break " + strings.TrimSuffix(dropped.Definition, " NOT VALID"),
 		}
 		if !slices.Contains(added, dropped.Name) {
 			slog.Debug("left an unvalidated constraint in place: the schema change did not add it",
 				"outcome", outcome, "schema", schema, "table", table, "constraint", dropped.Name)
+			constraint.Removal = dropConstraintStatement(schema, table, dropped.Name)
+			result.PreexistingConstraints = append(result.PreexistingConstraints, constraint)
+			continue
+		}
+		if replacedSinceLeft(left, dropped.Name, dropped.Definition) {
+			slog.Warn("left a constraint in place: its definition changed since an earlier release left it, so it is not the one the schema change added",
+				"outcome", outcome, "schema", schema, "table", table, "constraint", dropped.Name, "definition", dropped.Definition)
 			constraint.Removal = dropConstraintStatement(schema, table, dropped.Name)
 			result.PreexistingConstraints = append(result.PreexistingConstraints, constraint)
 			continue
@@ -200,19 +234,27 @@ func unvalidatedConstraints(ctx context.Context, pool *pgxpool.Pool, schema, tab
 // or remaining on result. A helper the apply did not add was already on the
 // table, left by an earlier run or put there by another one, and stays; it is
 // recorded as preexisting, since it still checks writes.
-func releaseNotNullHelpers(ctx context.Context, pool *pgxpool.Pool, schema, table string, helpers []schemadiff.DroppedObject, added []string, outcome string, result *engine.ReleaseArtifactsResult) error {
+func releaseNotNullHelpers(ctx context.Context, pool *pgxpool.Pool, schema, table string, helpers []schemadiff.DroppedObject, added []string, left map[string]string, outcome string, result *engine.ReleaseArtifactsResult) error {
 	var errs []error
 	for _, helper := range helpers {
 		constraint := engine.EngineConstraint{
-			Table:  schema + "." + table,
-			Name:   helper.Name,
-			Effect: "rejects writes that break " + strings.TrimSuffix(helper.Definition, " NOT VALID"),
+			Table:      schema + "." + table,
+			Name:       helper.Name,
+			Definition: helper.Definition,
+			Effect:     "rejects writes that break " + strings.TrimSuffix(helper.Definition, " NOT VALID"),
 		}
 		if !slices.Contains(added, helper.Name) {
 			// The caller logs each recorded constraint with the apply's
 			// identifiers, so this line is for tracing the engine alone.
 			slog.Debug("left a SET NOT NULL helper constraint in place: the schema change did not add it",
 				"outcome", outcome, "schema", schema, "table", table, "constraint", helper.Name)
+			constraint.Removal = dropConstraintStatement(schema, table, helper.Name)
+			result.PreexistingConstraints = append(result.PreexistingConstraints, constraint)
+			continue
+		}
+		if replacedSinceLeft(left, helper.Name, helper.Definition) {
+			slog.Warn("left a SET NOT NULL helper constraint in place: its definition changed since an earlier release left it, so it is not the one the schema change added",
+				"outcome", outcome, "schema", schema, "table", table, "constraint", helper.Name, "definition", helper.Definition)
 			constraint.Removal = dropConstraintStatement(schema, table, helper.Name)
 			result.PreexistingConstraints = append(result.PreexistingConstraints, constraint)
 			continue

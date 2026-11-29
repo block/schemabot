@@ -1982,6 +1982,70 @@ type DriverPool struct {
 	UpdatedAt time.Time
 }
 
+// ArtifactReleaseStatus is where an artifact release that left a constraint
+// on a live table stands.
+type ArtifactReleaseStatus string
+
+const (
+	// ArtifactReleasePending is a release that left a constraint it added on
+	// the target, which a later pass retries.
+	ArtifactReleasePending ArtifactReleaseStatus = "pending"
+	// ArtifactReleaseCompleted is a release that has since removed every
+	// constraint it left.
+	ArtifactReleaseCompleted ArtifactReleaseStatus = "completed"
+	// ArtifactReleaseAbandoned is a release SchemaBot stopped retrying, such
+	// as one whose target a later apply has planned against, so the
+	// constraints it left are the operator's to drop.
+	ArtifactReleaseAbandoned ArtifactReleaseStatus = "abandoned"
+)
+
+// ArtifactRelease is one row in artifact_releases: the release of one apply
+// operation's artifacts, or of the apply's own when it has no operations.
+type ArtifactRelease struct {
+	// ApplyID points to applies.id.
+	ApplyID int64
+	// ApplyOperationID points to apply_operations.id, or is 0 for a release
+	// of an apply that runs without operations.
+	ApplyOperationID int64
+	// Deployment is the deployment the release ran against, which is where
+	// a retry runs.
+	Deployment string
+	// Outcome is how the apply stopped, which picks the release to retry,
+	// such as "cancelled".
+	Outcome string
+	Status  ArtifactReleaseStatus
+	// Remaining is the constraints the release left on the target.
+	Remaining []ReleaseConstraint
+	// Attempts counts the releases that left a constraint behind.
+	Attempts int
+	// LastError is why the last attempt left a constraint, or why the
+	// release was settled.
+	LastError string
+	// ClaimToken is set on a release ClaimNext returned, and names that
+	// claim: only a write that carries it records the retry's outcome.
+	ClaimToken    string
+	NextAttemptAt time.Time
+	CompletedAt   *time.Time
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
+}
+
+// ReleaseConstraint is a constraint an artifact release left on a live table.
+type ReleaseConstraint struct {
+	// Table is the schema-qualified table the constraint is on.
+	Table string `json:"table"`
+	// Name is the constraint's name.
+	Name string `json:"name"`
+	// Definition is the constraint's definition as the release read it. A
+	// retry drops a constraint under Name only while its definition still
+	// matches, so one replaced under the name since is left alone.
+	Definition string `json:"definition"`
+	// Effect is what the constraint does to writes, phrased to follow "it".
+	Effect string `json:"effect"`
+	// Removal is the statement that drops it.
+	Removal string `json:"removal"`
+}
+
 // ApplyOperation represents one child row in the apply_operations table:
 // the per-(deployment, operation_key) slice of a multi-operation apply, and the
 // unit of work the driver claim loop reconciles.

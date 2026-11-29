@@ -1462,7 +1462,13 @@ to, across a final read showing no unsettled apply uses it
 (`WithTargetHeld`, `pkg/tern/branch_reconcile.go`); on a data plane that
 resolves targets, the target held is the database and environment the
 target's applies were stored under, reached through the route those applies
-take (`TargetRouter.ReconcileRecentTargetBranches`).
+take (`TargetRouter.ReconcileRecentTargetBranches`); and the retry of a
+release that left a constraint a stopped apply added, which runs only for a
+release the elected retry pass claimed, records its outcome only while that
+claim is still the release's, and drops the constraint under the apply-target
+lock (`ClaimNext`, `RecordRetry` and `Settle`,
+`pkg/storage/internal/sqlstore/artifact_releases.go`; `RetryArtifactRelease`,
+`pkg/tern/local_artifact_release_retry.go`).
 
 ## Control operations (CO)
 
