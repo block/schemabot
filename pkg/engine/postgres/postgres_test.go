@@ -2113,7 +2113,7 @@ func TestExecutionVerdictForManyViewsKeepsTheRecipeWithinTheClamp(t *testing.T) 
 	clamped := presentation.InlineBlockedCause(verdict)
 	assert.Contains(t, clamped, `it changes the type of a column that 8 views and 2 materialized views read; `)
 	assert.Contains(t, clamped, `in one transaction that blocks the table's reads and writes until it commits, through the materialized views' queries, `)
-	assert.Contains(t, clamped, `restoring the views' grants, comments, owners, `+"options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults"+`, and the materialized views' indexes; drop the views in this order: "reporting"."order_rollup_by_region_00", then`)
+	assert.Contains(t, clamped, `restoring the views' grants, comments, owners, `+"options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults"+`, and the materialized views' grants, comments, owners, options, and indexes; drop the views in this order: "reporting"."order_rollup_by_region_00", then`)
 	assert.Equal(t, 1, strings.Count(clamped, `"reporting"."order_rollup_by_region_00"`), "each view is named once")
 }
 
@@ -2142,7 +2142,7 @@ func TestExecutionVerdictNamesTheObjectsThatBlockAColumnChange(t *testing.T) {
 		{
 			name:     "two views over a dropped column",
 			decision: planner.Decision{Reason: planner.ReasonDependentView, Kind: pgstatement.OpDropColumn, DependentViews: []string{`"public"."a"`, `"public"."b"`}},
-			want:     `statement for table "orders" is refused: it drops a column that views "public"."a", "public"."b" read; outside SchemaBot, in one transaction, drop the views and recreate them so they no longer read the column, restoring the views' grants, comments, owners, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults, then plan again`,
+			want:     `statement for table "orders" is refused: it drops a column that views "public"."a", "public"."b" read; outside SchemaBot, in one transaction, drop the views, then recreate them so they no longer read the column, restoring the views' grants, comments, owners, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults, then plan again`,
 		},
 		{
 			name: "a view another view reads, and a materialized view",
@@ -2152,7 +2152,7 @@ func TestExecutionVerdictNamesTheObjectsThatBlockAColumnChange(t *testing.T) {
 				DependentViewDropOrder:     []string{`"public"."report"`, `"public"."totals"`, `"public"."daily"`},
 				DependentMaterializedViews: []string{`"public"."daily"`},
 			},
-			want: `statement for table "orders" is refused: it changes the type of a column that a view and a materialized view read; outside SchemaBot, in one transaction that blocks the table's reads and writes until it commits, through the materialized view's query, drop the views, change the column, and recreate the views, restoring the views' grants, comments, owners, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults, and the materialized view's indexes; drop the views in this order: "public"."report", then "public"."totals", then "public"."daily", and recreate them in reverse, then plan again`,
+			want: `statement for table "orders" is refused: it changes the type of a column that a view and a materialized view read; outside SchemaBot, in one transaction that blocks the table's reads and writes until it commits, through the materialized view's query, drop the views, change the column, and recreate the views, restoring the views' grants, comments, owners, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults, and the materialized view's grants, comment, owner, options, and indexes; drop the views in this order: "public"."report", then "public"."totals", then "public"."daily", and recreate them in reverse, then plan again`,
 		},
 		{
 			name:     "a view over a retype that rewrites the table",
@@ -2177,7 +2177,7 @@ func TestExecutionVerdictNamesTheObjectsThatBlockAColumnChange(t *testing.T) {
 				DependentMaterializedViews: []string{`"public"."daily"`},
 				DependentTriggers:          []string{`"audit" ON "public"."orders"`},
 			},
-			want: `statement for table "orders" is refused: it changes the type of a column that view "public"."totals", materialized view "public"."daily", and trigger "audit" ON "public"."orders" read and rewrites the table, which SchemaBot cannot run yet; add a column of the new type, have the application write to both while you backfill it, change the trigger, the view, and the materialized view outside SchemaBot to read the new column, move the application's reads to it, and drop the old column once unused, each as its own change; change the view and the materialized view in one transaction, dropping and recreating them and restoring the views' grants, comments, owners, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults, and the materialized view's indexes; readers of the materialized view wait while its query runs again before commit, then plan again`,
+			want: `statement for table "orders" is refused: it changes the type of a column that view "public"."totals", materialized view "public"."daily", and trigger "audit" ON "public"."orders" read and rewrites the table, which SchemaBot cannot run yet; add a column of the new type, have the application write to both while you backfill it, change the trigger, the view, and the materialized view outside SchemaBot to read the new column, move the application's reads to it, and drop the old column once unused, each as its own change; change the view and the materialized view in one transaction, dropping and recreating them and restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults, and the materialized view's grants, comment, owner, options, and indexes; readers of the materialized view wait while its query runs again before commit, then plan again`,
 		},
 		{
 			name: "a view another view reads, and a policy, over a retyped column",
@@ -2196,7 +2196,7 @@ func TestExecutionVerdictNamesTheObjectsThatBlockAColumnChange(t *testing.T) {
 				DependentViews:             []string{`"public"."totals"`, `"public"."daily"`},
 				DependentMaterializedViews: []string{`"public"."daily"`},
 			},
-			want: `statement for table "orders" is refused: it drops a column that view "public"."totals" and materialized view "public"."daily" read; outside SchemaBot, in one transaction, drop the view and the materialized view and recreate them so they no longer read the column, restoring the views' grants, comments, owners, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults, and the materialized view's indexes; readers of the materialized view wait while its query runs again before commit, then plan again`,
+			want: `statement for table "orders" is refused: it drops a column that view "public"."totals" and materialized view "public"."daily" read; outside SchemaBot, in one transaction, drop the view and the materialized view, then recreate them so they no longer read the column, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults, and the materialized view's grants, comment, owner, options, and indexes; readers of the materialized view wait while its query runs again before commit, then plan again`,
 		},
 		{
 			name:     "two views",

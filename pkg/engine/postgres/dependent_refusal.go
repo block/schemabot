@@ -78,7 +78,7 @@ func viewsCause(d planner.Decision) (string, *unrecognizedPlannerVocabulary) {
 			viewReaders(d), lock, viewsNoun(d), viewsNoun(d), viewsRestore(d), viewsDropOrder(d)), nil
 	case pgstatement.OpDropColumn:
 		n := viewsDropped(d)
-		return fmt.Sprintf("it drops a column that %s; outside SchemaBot, in one transaction, drop %s and recreate %s so %s the column, restoring %s%s%s",
+		return fmt.Sprintf("it drops a column that %s; outside SchemaBot, in one transaction, drop %s, then recreate %s so %s the column, restoring %s%s%s",
 			viewReaders(d), viewsNoun(d), plural(n, "it", "them"), plural(n, "it no longer reads", "they no longer read"),
 			viewsRestore(d), materializedViewsWait(d), viewsDropOrder(d)), nil
 	}
@@ -304,7 +304,8 @@ func viewsDropped(d planner.Decision) int {
 // viewsRestore names what a dropped view takes with it, which the path
 // restores when it recreates the view: its grants, comment, owner, options
 // such as security_barrier and security_invoker, rules, INSTEAD OF
-// triggers, and column defaults, and a materialized view's indexes. A view
+// triggers, and column defaults, and a materialized view's grants,
+// comment, owner, options, and indexes. A view
 // recreated without its options can stop applying row security to its
 // callers, and an updatable view without its INSTEAD OF triggers refuses
 // writes, so the list is complete rather than a sample. pg-sprite states
@@ -312,14 +313,17 @@ func viewsDropped(d planner.Decision) int {
 // it there retires this copy.
 func viewsRestore(d planner.Decision) string {
 	n, k := viewsDropped(d), len(d.DependentMaterializedViews)
+	materialized := plural(k, "the materialized view's grants, comment, owner, options, and indexes",
+		"the materialized views' grants, comments, owners, options, and indexes")
 	if k == n {
-		return plural(n, "the materialized view's grants, comment, owner, options, and indexes",
-			"the materialized views' grants, comments, owners, options, and indexes")
+		return materialized
 	}
-	restore := plural(n, "the view's grants, comment, owner", "the views' grants, comments, owners") +
+	// A materialized view has no rules, INSTEAD OF triggers, or column
+	// defaults, so those are named for the plain views alone.
+	restore := plural(n-k, "the view's grants, comment, owner", "the views' grants, comments, owners") +
 		", options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults"
 	if k > 0 {
-		restore += ", and " + plural(k, "the materialized view's", "the materialized views'") + " indexes"
+		restore += ", and " + materialized
 	}
 	return restore
 }
