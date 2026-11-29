@@ -3,6 +3,7 @@ package commands
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -31,6 +32,32 @@ func (cmd *InitCmd) missingInputs() []string {
 		missing = append(missing, "namespace")
 	}
 	return missing
+}
+
+// missingInputsError names each missing flag and the ways forward. Storage
+// has two answers, so --integrated is named beside --storage-dsn. When no
+// target was named at all, a sample is offered too, since that needs no
+// flags and no database of the caller's own.
+func (cmd *InitCmd) missingInputsError(missing []string) error {
+	flags := make([]string, 0, len(missing))
+	for _, name := range missing {
+		if name == "storage-dsn" {
+			flags = append(flags, "--storage-dsn (or --integrated)")
+			continue
+		}
+		flags = append(flags, "--"+name)
+	}
+	message := fmt.Sprintf("initialization needs %s; provide them, or run init with terminal input and output to be asked", strings.Join(flags, ", "))
+	if !cmd.namesATarget() {
+		message += "; to try SchemaBot on a disposable local database instead, run init --sample"
+	}
+	return errors.New(message)
+}
+
+// namesATarget reports whether the caller pointed init at a database of
+// their own, in which case offering a sample would be noise.
+func (cmd *InitCmd) namesATarget() bool {
+	return strings.TrimSpace(cmd.DSN) != "" || strings.TrimSpace(cmd.Database) != "" || len(cmd.Namespaces) > 0
 }
 
 // engineSupported reports whether init can register this target. A Vitess
@@ -73,7 +100,7 @@ func (cmd *InitCmd) collectInputsWithTerminalState(ctx context.Context, g *Globa
 			}
 			return ErrSilent
 		}
-		return fmt.Errorf("initialization needs --%s; provide the missing flags or run init with terminal input and output", strings.Join(missing, ", --"))
+		return cmd.missingInputsError(missing)
 	}
 	if err := cmd.promptInputs(ctx, os.Stdin, os.Stdout, g); err != nil {
 		return err
