@@ -42,6 +42,20 @@ func (s *emptyStorage) PlanComments() storage.PlanCommentStore {
 	return &emptyPlanCommentStore{}
 }
 
+func (s *emptyStorage) MergeGateRequests() storage.MergeGateRequestStore {
+	return &emptyMergeGateRequestStore{}
+}
+
+// emptyMergeGateRequestStore has no merge gate requests, so every plan is
+// planned through request zero.
+type emptyMergeGateRequestStore struct {
+	storage.MergeGateRequestStore
+}
+
+func (s *emptyMergeGateRequestStore) LatestIDForTarget(context.Context, string, string, string) (int64, error) {
+	return 0, nil
+}
+
 type emptyPlanCommentStore struct {
 	storage.PlanCommentStore
 }
@@ -83,6 +97,10 @@ func (s *emptyApplyStore) GetByPR(ctx context.Context, repo string, pr int) ([]*
 }
 
 func (s *emptyApplyStore) GetByApplyIdentifier(ctx context.Context, applyIdentifier string) (*storage.Apply, error) {
+	return nil, nil
+}
+
+func (s *emptyApplyStore) GetByPlan(context.Context, int64) (*storage.Apply, error) {
 	return nil, nil
 }
 

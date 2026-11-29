@@ -2779,19 +2779,19 @@ func PreviewCommentMultiEnvPlanRefusedStatements() string {
 				{
 					File:      "testapp/accounts.sql",
 					Line:      7,
-					Message:   "SchemaBot doesn't manage comments. Remove the COMMENT statement from this file and set the comment on the database directly.",
+					Message:   "SchemaBot doesn't manage this comment. Remove the statement from the file, and manage the comment outside SchemaBot.",
 					Statement: "COMMENT ON TABLE accounts IS 'People who can place orders'",
 				},
 				{
 					File:      "testapp/orders.sql",
 					Line:      12,
-					Message:   "SchemaBot doesn't manage functions. Create set_updated_at() outside SchemaBot and remove it from this file.",
+					Message:   "SchemaBot doesn't manage this function. Remove the statement from the file, and manage the function outside SchemaBot.",
 					Statement: "CREATE FUNCTION set_updated_at() RETURNS trigger AS $$\nBEGIN\n  NEW.updated_at := now();\n  RETURN NEW;\nEND;\n$$ LANGUAGE plpgsql",
 				},
 				{
 					File:      "testapp/orders.sql",
 					Line:      19,
-					Message:   "SchemaBot doesn't manage triggers. Create orders_updated_at outside SchemaBot and remove it from this file.",
+					Message:   "SchemaBot doesn't manage this trigger. Remove the statement from the file, and manage the trigger outside SchemaBot.",
 					Statement: "CREATE TRIGGER orders_updated_at BEFORE UPDATE ON orders\n  FOR EACH ROW EXECUTE FUNCTION set_updated_at()",
 				},
 			}},
@@ -4070,6 +4070,48 @@ func sampleRollbackPlanUnsafeData() PlanCommentData {
 // consent its confirmation takes.
 func PreviewCommentRollbackPlanUnsafe() string {
 	return RenderRollbackPlanComment(sampleRollbackPlanUnsafeData())
+}
+
+// PreviewCommentRollbackPlanDirect renders a rollback plan comment whose
+// reverse statement runs as direct execution, disclosing it on the comment
+// rollback-confirm acts on.
+func PreviewCommentRollbackPlanDirect() string {
+	return RenderRollbackPlanComment(PlanCommentData{
+		Database:     "testapp",
+		Environment:  "staging",
+		RequestedBy:  previewRequestedBy,
+		IsMySQL:      true,
+		DatabaseType: "mysql",
+		ApplyID:      "apply_8c2f4e1a",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "testapp",
+			Statements: []string{"ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`)"},
+		}},
+		DirectChanges: []DirectChangeData{
+			{Table: "users", Reason: "the table has ~1,240 rows"},
+		},
+	})
+}
+
+// PreviewCommentRollbackBlockedRejected renders the rejection posted when a
+// rollback's reverse plan contains a statement the engine refuses: the table
+// grew past the direct execution bound since the apply ran, so restoring its
+// composite primary key can run neither directly nor through Spirit.
+func PreviewCommentRollbackBlockedRejected() string {
+	return RenderBlockedChangesRollbackRejected(PlanCommentData{
+		Database:     "testapp",
+		Environment:  "staging",
+		RequestedBy:  previewRequestedBy,
+		IsMySQL:      true,
+		DatabaseType: "mysql",
+		ApplyID:      "apply_8c2f4e1a",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "testapp",
+			Statements: []string{"ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`, `tenant_id`)"},
+		}},
+		BlockedChanges: previewBlockedChanges(previewBlockedChange("users",
+			"Spirit cannot change a primary key, and the table has ~48,200 rows, over the 10,000 row bound for direct execution")),
+	})
 }
 
 // PreviewCommentRollbackUnsafeBlocked renders the refusal posted when

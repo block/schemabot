@@ -11,6 +11,7 @@ import (
 	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/apitypes"
 	ghclient "github.com/block/schemabot/pkg/github"
+	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/webhook/action"
 	"github.com/block/schemabot/pkg/webhook/templates"
@@ -322,6 +323,20 @@ func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr in
 		return false, nil
 	}
 
+	// A reverse plan the engine blocks guarantees the rollback fails, so it is
+	// rejected before anything is pinned: no rollback-confirm can succeed, and
+	// holding the lock would only force a manual unlock.
+	if planResp.HasBlockedChanges() {
+		releaseErr := h.releaseRollbackLockAfterRejectedPlan(ctx, database, dbType, lockOwner, lockAcquiredByCommand)
+		h.logRollbackLockReleaseFailure(repo, pr, database, dbType, lockOwner, releaseErr)
+		h.logger.Info("rollback rejected: the reverse plan contains engine-blocked changes; nothing was pinned",
+			append(apply.LogAttrs(), "command", action.Rollback, "plan_id", planResp.PlanID)...)
+		commentData := h.rollbackPlanCommentData(apply, planResp, requestedBy)
+		commentData.BlockedChanges = templates.BlockedChangesData(planResp)
+		h.postComment(repo, pr, installationID, templates.RenderBlockedChangesRollbackRejected(commentData))
+		return false, nil
+	}
+
 	lock := &storage.Lock{
 		DatabaseName:  database,
 		DatabaseType:  dbType,
@@ -408,7 +423,9 @@ func (h *Handler) rollbackPlanCommentData(apply *storage.Apply, planResp *apityp
 
 // rollbackCommentData builds the comment data for a rollback plan, naming every
 // unsafe change it carries, a divergent shard's included, so the change an
-// operator consents to with --allow-unsafe is one the comment showed.
+// operator consents to with --allow-unsafe is one the comment showed. It names
+// every change that runs as direct execution too, since rollback-confirm runs
+// those as native DDL that blocks writes and cannot be reverted.
 func (h *Handler) rollbackCommentData(database, dbType, environment, sourceApplyID string, planResp *apitypes.PlanResponse, requestedBy string) templates.PlanCommentData {
 	commentData := templates.PlanCommentData{
 		Database:         database,
@@ -425,6 +442,7 @@ func (h *Handler) rollbackCommentData(database, dbType, environment, sourceApply
 	}
 
 	commentData.Changes = rollbackKeyspaceChanges(planResp.Changes)
+	commentData.DirectChanges = planDirectChanges(planResp)
 	if unsafe := planUnsafeChanges(planResp); len(unsafe) > 0 {
 		commentData.HasUnsafeChanges = true
 		commentData.UnsafeChanges = unsafe
@@ -560,8 +578,16 @@ func (h *Handler) releaseRollbackLockAfterRejectedPlan(ctx context.Context, data
 	}
 	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackLockReleaseTimeout)
 	defer cancel()
-	if err := h.service.Storage().Locks().Release(releaseCtx, database, dbType, lockOwner); err != nil {
+	// The command took the lock with no pending plan, so it releases the lock
+	// only while it still has none. Another command for the same PR may have
+	// pinned a plan since; that pin is newer and is left in place.
+	released, err := h.service.Storage().Locks().ReleaseIfPendingPlanID(releaseCtx, database, dbType, lockOwner, "")
+	if err != nil {
 		return fmt.Errorf("release rollback lock database %s type %s owner %s: %w", database, dbType, lockOwner, err)
+	}
+	if !released {
+		h.logger.Info("rollback lock was not released: it is gone or another command for the PR pinned a plan on it since; leaving the current lock state untouched",
+			"database", database, "database_type", dbType, "lock_owner", lockOwner)
 	}
 	return nil
 }
@@ -733,6 +759,15 @@ func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string
 		return false, nil
 	}
 
+	// A rollback plan runs once. The lock keeps pinning the plan after its
+	// rollback apply is stored, so a second rollback-confirm — a repeated
+	// comment, or a re-drive of this one — resolves the same plan and would
+	// store a second apply from it. The check runs after the authorization
+	// gate so it cannot tell an unauthorized actor whether a rollback ran.
+	if done, retry, err := h.answerRollbackAlreadyConfirmed(ctx, repo, pr, installationID, requestedBy, environment, rollbackPlan, result); done {
+		return retry, err
+	}
+
 	// If no changes remain, release the lock and notify. The release is
 	// conditioned on the observed pending plan so a newer same-owner intent
 	// acquired after the resolution above stays intact; a mismatch or missing
@@ -767,6 +802,23 @@ func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string
 	// apply. The refusal leaves the lock pin in place, so re-issuing the
 	// command with the flag confirms the same plan.
 	if h.blockRollbackUnsafeWithoutOptIn(repo, pr, installationID, rollbackPlan, environment, requestedBy, result) {
+		return false, nil
+	}
+
+	// --defer-cutover has nothing to defer when every change runs as direct
+	// execution. The refusal keeps the lock pin, so confirming again without
+	// the flag runs the same plan. The offered command keeps the consent the
+	// operator already gave, so it drops only --defer-cutover.
+	if result.DeferCutover && rollbackPlan.AllChangesDirect() {
+		h.logger.Info("rollback-confirm rejected: --defer-cutover on a rollback plan whose every change runs as direct execution; the pending rollback is kept",
+			"repo", repo, "pr", pr, "database", database, "database_type", dbType,
+			"environment", environment, "plan_id", rollbackPlan.PlanIdentifier)
+		retryCommand := templates.TenantCommand("schemabot "+action.RollbackConfirm, environment, h.deploymentTenant())
+		if result.AllowUnsafe {
+			retryCommand += " --allow-unsafe"
+		}
+		h.postCommandError(repo, pr, installationID, action.RollbackConfirm, environment, requestedBy,
+			fmt.Sprintf(msgDeferCutoverAllDirectRollbackConfirm, retryCommand))
 		return false, nil
 	}
 
@@ -839,6 +891,20 @@ func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string
 	applyResp, applyID, err := h.service.ExecuteApply(ctx, applyReq)
 	if err != nil {
 		h.service.ClearPendingObserver(pendingObserver)
+		if errors.Is(err, storage.ErrRollbackPlanAlreadyApplied) {
+			// Another confirm of this plan stored its apply after the check
+			// above read none, and storage refused this one in the create.
+			// Answer it the same way as a repeated confirm.
+			h.logger.Info("rollback-confirm lost the race to another confirm of the same rollback plan; storage refused a second apply",
+				"repo", repo, "pr", pr, "database", database, "database_type", dbType,
+				"environment", environment, "plan_id", rollbackPlan.PlanIdentifier, "error", err)
+			if done, retry, answerErr := h.answerRollbackAlreadyConfirmed(ctx, repo, pr, installationID, requestedBy, environment, rollbackPlan, result); done {
+				return retry, answerErr
+			}
+			h.logger.Error("storage refused a second apply from this rollback plan, but no apply for the plan was found; posting the generic rollback error",
+				"repo", repo, "pr", pr, "database", database, "database_type", dbType,
+				"environment", environment, "plan_id", rollbackPlan.PlanIdentifier)
+		}
 		if isChangeGateError(err) {
 			// The change gates never hold a pinned PR rollback (AZ-10), so
 			// this is defense in depth: should one refuse it, the refusal
@@ -913,6 +979,68 @@ func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string
 	return false, nil
 }
 
+// answerRollbackAlreadyConfirmed answers a rollback-confirm whose pinned
+// rollback plan already produced an apply, and reports done=true with the
+// command's disposition when it did. Nothing runs on that path: the answer
+// names the existing apply and is terminal. A failed lookup is also done: it
+// proves nothing either way, so the command stops before anything runs and
+// stays retryable. done=false means no apply exists for the plan and the
+// confirm proceeds.
+func (h *Handler) answerRollbackAlreadyConfirmed(ctx context.Context, repo string, pr int, installationID int64, requestedBy, environment string, plan *storage.Plan, result CommandResult) (done, retry bool, err error) {
+	existing, err := h.service.Storage().Applies().GetByPlan(ctx, plan.ID)
+	if err != nil {
+		h.logger.Error("rollback-confirm could not check whether the pinned rollback plan already ran; nothing ran",
+			"repo", repo, "pr", pr, "database", plan.Database, "database_type", plan.DatabaseType,
+			"environment", environment, "plan_id", plan.PlanIdentifier, "command", action.RollbackConfirm, "error", err)
+		if !result.SuppressRetryComments {
+			h.postCommandError(repo, pr, installationID, action.RollbackConfirm, environment, requestedBy,
+				fmt.Sprintf("SchemaBot could not check whether this rollback plan already ran in `%s`, so nothing ran. %s", environment, rollbackRetryAdvice))
+		}
+		return true, true, fmt.Errorf("rollback-confirm command look up apply for rollback plan %s %s#%d: %w", plan.PlanIdentifier, repo, pr, err)
+	}
+	if existing == nil {
+		return false, false, nil
+	}
+	h.logger.Info("rollback-confirm found that the pinned rollback plan already produced an apply; nothing new was started",
+		append(existing.LogAttrs(), "command", action.RollbackConfirm, "plan_id", plan.PlanIdentifier)...)
+	data := templates.RollbackAlreadyConfirmedData{
+		Database:    plan.Database,
+		Environment: environment,
+		ApplyID:     existing.ApplyIdentifier,
+		State:       existing.State,
+		Finished:    state.IsTerminalApplyState(existing.State),
+		Completed:   state.IsState(existing.State, state.Apply.Completed),
+		Stopped:     state.IsState(existing.State, state.Apply.Stopped),
+		Tenant:      h.deploymentTenant(),
+	}
+	if data.Finished && !data.Completed && !data.Stopped {
+		data.PartlyRan, data.PartlyRanKnown = h.rollbackApplyPartlyRan(ctx, existing)
+	}
+	h.postComment(repo, pr, installationID, templates.RenderRollbackAlreadyConfirmed(data))
+	return true, false, nil
+}
+
+// rollbackApplyPartlyRan reports whether a rollback apply that failed or was
+// cancelled completed any of its tasks, and whether that could be read. Once
+// one did, the original apply no longer made the latest change, so a new
+// rollback plan of it is refused and the answer points at the schema files
+// instead. A failed read is logged and reported as unknown, and the answer
+// then covers both cases.
+func (h *Handler) rollbackApplyPartlyRan(ctx context.Context, rollbackApply *storage.Apply) (partlyRan, known bool) {
+	tasks, err := h.service.Storage().Tasks().GetByApplyID(ctx, rollbackApply.ID)
+	if err != nil {
+		h.logger.Warn("rollback-confirm could not read the tasks of the rollback apply that already ran; the answer will not say whether it changed the database",
+			append(rollbackApply.LogAttrs(), "command", action.RollbackConfirm, "error", err)...)
+		return false, false
+	}
+	for _, task := range tasks {
+		if state.IsState(task.State, state.Task.Completed) {
+			return true, true
+		}
+	}
+	return false, true
+}
+
 // blockRollbackUnsafeWithoutOptIn posts the unsafe-changes refusal and reports
 // true when the pinned rollback plan carries an unsafe change and
 // rollback-confirm was not given --allow-unsafe. The refusal lists every unsafe
@@ -932,7 +1060,10 @@ func (h *Handler) blockRollbackUnsafeWithoutOptIn(repo string, pr int, installat
 	commentData := h.rollbackCommentData(plan.Database, plan.DatabaseType, environment, "", planResp, requestedBy)
 	commentData.HasUnsafeChanges = true
 	commentData.UnsafeChanges = unsafe
-	commentData.DeferCutover = result.DeferCutover
+	// The retry repeats --defer-cutover only where it has a cutover to defer.
+	// On an all-direct plan rollback-confirm refuses the flag, so repeating it
+	// would make the command this refusal offers fail too.
+	commentData.DeferCutover = result.DeferCutover && !plan.AllChangesDirect()
 	h.logger.Info("rollback-confirm blocked by unsafe changes without --allow-unsafe; the lock still pins the rollback plan",
 		"repo", repo, "pr", pr, "database", plan.Database, "database_type", plan.DatabaseType,
 		"environment", environment, "plan_id", plan.PlanIdentifier, "unsafe", len(unsafe))

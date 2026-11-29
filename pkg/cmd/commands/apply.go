@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -115,11 +116,7 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 
 	// Check for errors
 	if len(planResult.Errors) > 0 {
-		fmt.Println("Errors:")
-		for _, e := range planResult.Errors {
-			fmt.Printf("  - %s\n", e)
-		}
-		return fmt.Errorf("plan has errors")
+		return planErrorsRefusal("plan", planResult.Errors, cmd.Output)
 	}
 
 	// An apply runs on every member of a rollout, and one the server could
@@ -208,7 +205,7 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 
 	// Check for unsafe changes
 	if len(planResult.RolloutUnsafeChanges()) > 0 && !cmd.AllowUnsafe {
-		return blockUnsafeApply(planResult, cfg.Database, cmd.Environment, cfg.SchemaDir, cmd.Target, cmd.Output)
+		return blockUnsafeApply(planResult, cfg.Database, cmd.Environment, cfg.SchemaDir, cmd.Target, cmd.Override, cmd.Output)
 	}
 
 	// lockBefore is the lock this command saw held before it sent the
@@ -330,9 +327,13 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 				if !cmd.AutoApprove && !sameLockHeld(takeover, existingLock) {
 					return errLockChangedSincePrompt(cfg.Database, cfg.Type, existingLock)
 				}
-				if err := withLoading("Releasing database lock...", cmd.Output != OutputFormatJSON, func() error {
-					return client.ForceReleaseLock(ep, cfg.Database, cfg.Type)
-				}); err != nil {
+				err := withLoading("Releasing database lock...", cmd.Output != OutputFormatJSON, func() error {
+					return client.ForceReleaseLock(ep, cfg.Database, cfg.Type, existingLock.ID)
+				})
+				if errors.Is(err, client.ErrLockReplaced) {
+					return errLockReplacedSinceChecked(ep, cfg.Database, cfg.Type, "nothing was applied", cmd.Output != OutputFormatJSON, err)
+				}
+				if err != nil {
 					return fmt.Errorf("force release lock: %w", err)
 				}
 				templates.WriteLockForceReleased(cfg.Database, cfg.Type, existingLock.Owner)
@@ -562,6 +563,14 @@ const (
 	OutputFormatJSON        OutputFormat = "json"
 )
 
+// interactive reports whether the format opens the interactive watcher. Every
+// format other than log and json does, including the empty format of a
+// command built without its flag default, so the watcher and the options sent
+// with the apply read a format the same way.
+func (f OutputFormat) interactive() bool {
+	return f != OutputFormatLog && f != OutputFormatJSON
+}
+
 // WatchApplyProgressWithFormat polls the progress API by apply ID with the
 // specified output format. logHeartbeat controls the interval between progress
 // heartbeats in log mode (0 = default 10s).
@@ -578,7 +587,7 @@ func WatchApplyProgressWithFormat(ctx context.Context, endpoint, applyID, enviro
 	}
 
 	// Interactive format: use Bubbletea TUI
-	return watchApplyProgressByApplyIDWithEnvironment(endpoint, applyID, environment, allowControlActions)
+	return watchControlledApply(endpoint, applyID, environment, allowControlActions)
 }
 
 // WatchApplyProgressAfterCutover polls the progress API after cutover has been triggered.
@@ -662,26 +671,55 @@ func finishAfterCutover(result *apitypes.ProgressResponse, tables []*apitypes.Ta
 // so following the advice re-runs the change on that member and not across the
 // whole rollout.
 //
+// A freeze in effect would refuse that retry next, so the retry also carries
+// --override: the operator's own reason when this command gave one, or a
+// placeholder the server refuses until it is replaced with a real reason.
+//
 // JSON output prints neither the plan nor the warning, so the error itself
-// names each unsafe change and the command that permits them.
-func blockUnsafeApply(planResult *apitypes.PlanResponse, database, environment, schemaDir, target string, output OutputFormat) error {
+// names each unsafe change and the command that permits them, and, when the
+// retry carries the --override placeholder, the freezes it is for.
+func blockUnsafeApply(planResult *apitypes.PlanResponse, database, environment, schemaDir, target, override string, output OutputFormat) error {
 	unsafeChanges := planResult.RolloutUnsafeChanges()
 	retry := []string{"apply", "-s", initShellArg(schemaDir), "-e", initShellArg(environment)}
 	if target != "" {
 		retry = append(retry, "--target", initShellArg(target))
 	}
 	retry = append(retry, "--allow-unsafe")
+	switch {
+	case override != "":
+		retry = append(retry, "--override", initShellArg(override))
+	case anyFreezeInEffect(planResult.Freezes):
+		retry = append(retry, "--override", overrideReasonPlaceholder)
+	}
 	if output == OutputFormatJSON {
-		return errors.New(templates.UnsafeChangesBlockedSummary(unsafeChanges, retry))
+		summary := templates.UnsafeChangesBlockedSummary(unsafeChanges, retry)
+		if override == "" && anyFreezeInEffect(planResult.Freezes) {
+			summary += "; " + templates.FrozenRetrySummary(environment, planResult.Freezes)
+		}
+		return errors.New(summary)
 	}
 
-	// First show the plan so user can see what changes are proposed
+	// First show the plan so user can see what changes are proposed, and
+	// the freezes that would refuse the apply too, so allowing the unsafe
+	// changes is not followed by a second refusal the operator never saw.
 	OutputPlanResult(planResult, database, environment, schemaDir, true)
 	writeNarrowedTo(planResult)
+	writePlanFreezes(environment, planResult)
 
 	// Then show the unsafe changes warning
 	templates.WriteUnsafeChangesBlocked(unsafeChanges, retry)
 	return ErrSilent
+}
+
+// overrideReasonPlaceholder is the reason a suggested command carries in its
+// --override, already quoted for the shell. The server refuses a reason
+// still in angle brackets, so a command pasted unedited never overrides a
+// freeze.
+const overrideReasonPlaceholder = `"<why it can't wait>"`
+
+// anyFreezeInEffect reports whether one of freezes blocks changes now.
+func anyFreezeInEffect(freezes []apitypes.Freeze) bool {
+	return slices.ContainsFunc(freezes, func(f apitypes.Freeze) bool { return f.InEffect })
 }
 
 // blockedPlanError returns the refusal for a plan carrying a blocked

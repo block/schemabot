@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/block/pg-sprite/pkg/executor"
@@ -102,7 +103,18 @@ func TestEnumTypeChangesTakeThePlannerVerdict(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, changes, 1)
 		assert.Equal(t, engine.ExecutionModeBlocked, changes[0].ExecutionMode)
-		assert.Equal(t, `adding label "paid" to enum type "order_status" needs an execution path SchemaBot's PostgreSQL support does not provide yet`, changes[0].ModeReason)
+		assert.Equal(t, `adding label 'paid' to enum type "order_status" needs an execution path SchemaBot's PostgreSQL support does not provide yet`, changes[0].ModeReason)
+	})
+
+	t.Run("a label that does not print on one line reads as an escape string", func(t *testing.T) {
+		statement := enumLabelStatement(`ALTER TYPE public.order_status ADD VALUE E'paid\nlate\tback\\slash'`)
+		statement.Disposition = router.DispositionUnavailable
+		report := pgplan.Report{FormatVersion: pgplan.FormatVersion, Schema: "public", Type: "order_status", Statements: []pgplan.Statement{statement}}
+		changes, err := enumTypeChanges("app", "public", report, parser)
+		require.NoError(t, err)
+		require.Len(t, changes, 1)
+		assert.Equal(t, engine.ExecutionModeBlocked, changes[0].ExecutionMode)
+		assert.Equal(t, `adding label E'paid\nlate\tback\\slash' to enum type "order_status" needs an execution path SchemaBot's PostgreSQL support does not provide yet`, changes[0].ModeReason)
 	})
 }
 
@@ -137,7 +149,7 @@ func TestBlockEnumTypeWithoutAccess(t *testing.T) {
 		require.Len(t, changes, 2)
 		for _, change := range changes {
 			assert.Equal(t, engine.ExecutionModeBlocked, change.ExecutionMode)
-			assert.Equal(t, `the engine role lacks access to alter enum type "order_status"; provision with: GRANT "owner" TO "app" (verified by: pg_has_role(app, owner, 'USAGE'))`, change.ModeReason)
+			assert.Equal(t, `the engine role lacks access to alter enum type "order_status"; provision with: GRANT "owner" TO "app"`, change.ModeReason)
 		}
 	})
 
@@ -240,7 +252,7 @@ func TestEnumTypeRefusals(t *testing.T) {
 			err: &enumTypeError{err: fmt.Errorf("check enum type: %w", &preflight.PrivilegeError{Tier: preflight.TierAlterInPlace,
 				Check: "pg_has_role(app, owner, 'USAGE')", Grant: `GRANT "owner" TO "app"`, Hint: "if the owner is an administrative role, transfer the type instead"})},
 			reason: "insufficient-privileges",
-			detail: `the engine role lacks access to alter enum type "order_status"; provision with: GRANT "owner" TO "app" (verified by: pg_has_role(app, owner, 'USAGE')); if the owner is an administrative role, transfer the type instead`,
+			detail: `the engine role lacks access to alter enum type "order_status"; provision with: GRANT "owner" TO "app"; if the owner is an administrative role, transfer the type instead`,
 		},
 		{
 			name:   "type gone",
@@ -253,14 +265,21 @@ func TestEnumTypeRefusals(t *testing.T) {
 			err: &enumTypeError{label: "paid", err: fmt.Errorf("add label: %w: %w", executor.ErrEnumLabelExists,
 				&pgconn.PgError{Code: "42710", Message: `enum label "paid" already exists`})},
 			reason: "planned-object-drift",
-			detail: `enum type "order_status" already has label "paid", which another change added after planning; re-plan against the current schema`,
+			detail: `enum type "order_status" already has label 'paid', which another change added after planning; re-plan against the current schema`,
 		},
 		{
 			name: "placement label renamed after planning",
 			err: &enumTypeError{label: "packed", neighbor: "shipped", err: fmt.Errorf("add label: %w: %w", executor.ErrEnumNeighborMissing,
 				&pgconn.PgError{Code: "22023", Message: `"shipped" is not an existing enum label`})},
 			reason: "planned-object-drift",
-			detail: `"packed" is placed next to label "shipped", which another change renamed or removed from enum type "order_status" after planning; re-plan against the current schema`,
+			detail: `'packed' is placed next to label 'shipped', which another change renamed or removed from enum type "order_status" after planning; re-plan against the current schema`,
+		},
+		{
+			name: "label whose constant outgrows a plain one is cut",
+			err: &enumTypeError{label: strings.Repeat("\a", maxIdentifierLength), err: fmt.Errorf("add label: %w: %w", executor.ErrEnumLabelExists,
+				&pgconn.PgError{Code: "42710", Message: "enum label already exists"})},
+			reason: "planned-object-drift",
+			detail: `enum type "order_status" already has label E'` + strings.Repeat(`\x07`, 14) + `...', which another change added after planning; re-plan against the current schema`,
 		},
 		{
 			name:   "engine invariant violated",
@@ -289,4 +308,28 @@ func TestEnumTypeRefusals(t *testing.T) {
 			&pgconn.PgError{Code: "42710", Message: `enum label "paid" already exists`})}
 		assert.Contains(t, err.Error(), `enum label "paid" already exists`)
 	})
+}
+
+// An enum label renders as the string constant PostgreSQL reads back as the
+// same label: a standard constant while every character prints, and an
+// escape string constant once one does not, so the reason stays on one line.
+func TestEnumLabelLiteral(t *testing.T) {
+	for name, tc := range map[string]struct {
+		label string
+		want  string
+	}{
+		"plain":                  {label: "paid", want: `'paid'`},
+		"embedded single quote":  {label: "it's", want: `'it''s'`},
+		"backslash that prints":  {label: `back\slash`, want: `'back\slash'`},
+		"unicode that prints":    {label: "café", want: `'café'`},
+		"newline and backslash":  {label: "a\nb\\c", want: `E'a\nb\\c'`},
+		"bell":                   {label: "a\ab", want: `E'a\x07b'`},
+		"zero-width space":       {label: "a\u200bb", want: `E'a\u200bb'`},
+		"bidi override":          {label: "a\u202eb", want: `E'a\u202eb'`},
+		"byte that is not UTF-8": {label: "caf\xe9", want: `E'caf\xe9'`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.want, enumLabelLiteral(tc.label))
+		})
+	}
 }

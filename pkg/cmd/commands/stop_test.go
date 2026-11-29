@@ -2,6 +2,7 @@ package commands
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/state"
 )
 
@@ -140,6 +142,11 @@ func TestStopCmdNamesTheRemedyWithTheInvokedRoute(t *testing.T) {
 			require.Error(t, err)
 			assert.Equal(t, 1, *stopCalls)
 			assert.Equal(t, tt.want, err.Error())
+			// The refusal keeps the server's code, so a --json failure tells a
+			// caller which remedy applies without parsing the sentence.
+			apiErr, ok := errors.AsType[*client.APIError](err)
+			require.True(t, ok, "the refusal unwraps to the API error")
+			assert.Equal(t, tt.code, apiErr.ErrorCode)
 		})
 	}
 }

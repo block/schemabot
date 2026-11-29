@@ -21,7 +21,7 @@ const checkColumns = `id, repository, pull_request, head_sha,
 	environment, database_type, database_name,
 	check_run_id, apply_id, has_changes, status, conclusion,
 	blocking_reason, error_message, change_summary, rollout_targets, rollout_targets_with_work,
-	plan_refused, created_at, updated_at`
+	plan_refused, planned_through_request_id, created_at, updated_at`
 
 // removableCheckColumns is checkColumns with the aggregate render, for the
 // close cleanup listing and its delete. The render is compared with the rest,
@@ -135,15 +135,19 @@ func (s *checkStore) Upsert(ctx context.Context, check *storage.Check) error {
 // drift block: the block depends on live deployment state, not PR content, so
 // only a write that re-ran the rollup and found the deployments clean may clear
 // it. See storage.PlanDriftState.
-func (s *checkStore) UpsertPlanResult(ctx context.Context, check *storage.Check, drift storage.PlanDriftState) (bool, error) {
+//
+// order places the write among the target's merge gate requests: an ordered
+// write older than the stored result is refused with
+// storage.ErrCheckPlannedThroughNewerRequest.
+func (s *checkStore) UpsertPlanResult(ctx context.Context, check *storage.Check, drift storage.PlanDriftState, order storage.PlanOrder) (bool, error) {
 	// A not-evaluated write preserves an existing review-time block, a
 	// deployment drift block or a namespace placement refusal: only a write
 	// that re-ran the rollup (clean or blocked) may rewrite it.
 	var preserve []string
 	if drift == storage.PlanDriftNotEvaluated {
-		preserve = []string{storage.ReviewTimeDeploymentDriftBlockingReason, storage.NamespacePlacementRefusedBlockingReason}
+		preserve = storage.ReviewTimeBlockingReasons()
 	}
-	return s.upsertPlanResultPreserving(ctx, check, preserve)
+	return s.upsertPlanResultPreserving(ctx, check, preserve, order)
 }
 
 // UpsertGuardBlock records a guard block over plan-derived check state,
@@ -151,14 +155,17 @@ func (s *checkStore) UpsertPlanResult(ctx context.Context, check *storage.Check,
 // leaving a row whose stored blocking reason is in preserve blocked by that
 // reason. The row-level lock makes the read of the stored reason and the write
 // one decision, so a block a concurrent writer records is never replaced.
+//
+// A guard block is unordered: it is never refused for being older than the
+// stored plan result, because refusing it would drop the block.
 func (s *checkStore) UpsertGuardBlock(ctx context.Context, check *storage.Check, preserve []string) (bool, error) {
-	return s.upsertPlanResultPreserving(ctx, check, preserve)
+	return s.upsertPlanResultPreserving(ctx, check, preserve, storage.UnorderedPlan)
 }
 
 // upsertPlanResultPreserving writes plan-derived check state, keeping the
 // gating columns of an existing row whose stored blocking reason is in
-// preserve.
-func (s *checkStore) upsertPlanResultPreserving(ctx context.Context, check *storage.Check, preserve []string) (bool, error) {
+// preserve, and refusing an ordered write older than the stored result.
+func (s *checkStore) upsertPlanResultPreserving(ctx context.Context, check *storage.Check, preserve []string, order storage.PlanOrder) (bool, error) {
 	canonicalizeCheck(check)
 	var checkRunID any
 	if check.CheckRunID != 0 {
@@ -178,12 +185,12 @@ func (s *checkStore) upsertPlanResultPreserving(ctx context.Context, check *stor
 				repository, pull_request, head_sha,
 				environment, database_type, database_name,
 				check_run_id, apply_id, has_changes, status, conclusion, blocking_reason, error_message, change_summary,
-				rollout_targets, rollout_targets_with_work, plan_refused
-			) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				rollout_targets, rollout_targets_with_work, plan_refused, planned_through_request_id
+			) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`, check.Repository, check.PullRequest, check.HeadSHA,
 			check.Environment, check.DatabaseType, check.DatabaseName,
 			checkRunID, check.HasChanges, check.Status, check.Conclusion, check.BlockingReason, check.ErrorMessage, nullString(check.ChangeSummary),
-			check.RolloutTargets, check.RolloutTargetsWithWork, check.PlanRefused)
+			check.RolloutTargets, check.RolloutTargetsWithWork, check.PlanRefused, order.ThroughRequestID)
 		// Fast path: no existing check state for this PR/environment/database, so
 		// the insert is the complete write. Any non-duplicate error is a real
 		// storage failure; duplicate key means the row exists and needs the
@@ -196,7 +203,7 @@ func (s *checkStore) upsertPlanResultPreserving(ctx context.Context, check *stor
 			return err
 		}
 
-		stored, err = s.writePlanResultUnlessApplyOwned(ctx, check, preserve, checkRunID)
+		stored, err = s.writePlanResultUnlessApplyOwned(ctx, check, preserve, order, checkRunID)
 		return err
 	})
 	return stored, err
@@ -221,8 +228,9 @@ func (s *checkStore) upsertPlanResultPreserving(ctx context.Context, check *stor
 //
 // Returns storage.ErrCheckNotFound when the row is gone, which ownership cannot
 // account for: apply-owned rows are retained, so a target a refusal protects
-// still exists.
-func (s *checkStore) writePlanResultUnlessApplyOwned(ctx context.Context, check *storage.Check, preserve []string, checkRunID any) (bool, error) {
+// still exists. Returns storage.ErrCheckPlannedThroughNewerRequest when order
+// is older than the stored result, read under the same row lock.
+func (s *checkStore) writePlanResultUnlessApplyOwned(ctx context.Context, check *storage.Check, preserve []string, order storage.PlanOrder, checkRunID any) (bool, error) {
 	target := fmt.Sprintf("%s#%d %s/%s/%s",
 		check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName)
 
@@ -234,13 +242,14 @@ func (s *checkStore) writePlanResultUnlessApplyOwned(ctx context.Context, check 
 
 	var status string
 	var applyID sql.NullInt64
+	var plannedThrough int64
 	err = tx.QueryRowContext(ctx, `
-		SELECT status, apply_id
+		SELECT status, apply_id, planned_through_request_id
 		FROM checks
 		WHERE repository = ? AND pull_request = ?
 		  AND environment = ? AND database_type = ? AND database_name = ?
 		FOR UPDATE
-	`, check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName).Scan(&status, &applyID)
+	`, check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName).Scan(&status, &applyID, &plannedThrough)
 	if errors.Is(err, sql.ErrNoRows) {
 		// The row existed for the duplicate-key insert and was deleted before this
 		// read — the PR closed and its check state was cleaned up mid-plan. No
@@ -265,6 +274,16 @@ func (s *checkStore) writePlanResultUnlessApplyOwned(ctx context.Context, check 
 		return false, nil
 	}
 
+	// A plan that read the live schema before a newer merge gate request was
+	// recorded must not replace a result planned after it: the stored result
+	// already reflects that apply's schema and the older plan does not.
+	if order.OlderThan(plannedThrough) {
+		return false, fmt.Errorf("plan result for %s planned through merge gate request %d, stored result through %d: %w",
+			target, order.ThroughRequestID, plannedThrough, storage.ErrCheckPlannedThroughNewerRequest)
+	}
+	// The marker only grows. An unordered write carries zero and keeps it.
+	plannedThrough = max(plannedThrough, order.ThroughRequestID)
+
 	// A row whose stored blocking reason is in preserve keeps its full gating
 	// state: the write may refresh the head SHA and check run id so the
 	// current-head aggregate stays aligned, but it must not clear or replace the
@@ -283,7 +302,7 @@ func (s *checkStore) writePlanResultUnlessApplyOwned(ctx context.Context, check 
 		}
 		// Arguments follow the SET list: each CASE takes the preserved
 		// reasons, then the value the write records when the row is not kept.
-		args := []any{check.HeadSHA, checkRunID}
+		args := []any{check.HeadSHA, checkRunID, plannedThrough}
 		args = append(args, reasons...)
 		for _, value := range []any{check.HasChanges, check.Status, check.Conclusion, check.ErrorMessage, nullString(check.ChangeSummary),
 			check.RolloutTargets, check.RolloutTargetsWithWork, check.PlanRefused, check.BlockingReason} {
@@ -295,6 +314,7 @@ func (s *checkStore) writePlanResultUnlessApplyOwned(ctx context.Context, check 
 			UPDATE checks
 			SET head_sha = ?,
 			    check_run_id = ?,
+			    planned_through_request_id = ?,
 			    apply_id        = CASE WHEN `+kept+` THEN apply_id        ELSE NULL END,
 			    has_changes     = CASE WHEN `+kept+` THEN has_changes     ELSE ? END,
 			    status          = CASE WHEN `+kept+` THEN status          ELSE ? END,
@@ -324,11 +344,12 @@ func (s *checkStore) writePlanResultUnlessApplyOwned(ctx context.Context, check 
 			    rollout_targets = ?,
 			    rollout_targets_with_work = ?,
 			    plan_refused = ?,
+			    planned_through_request_id = ?,
 			    updated_at = `+s.dialect.CurrentTimestamp(TimestampPrecisionDefault)+`
 			WHERE repository = ? AND pull_request = ?
 			  AND environment = ? AND database_type = ? AND database_name = ?
 		`, check.HeadSHA, checkRunID, check.HasChanges, check.Status, check.Conclusion, check.BlockingReason, check.ErrorMessage, nullString(check.ChangeSummary),
-			check.RolloutTargets, check.RolloutTargetsWithWork, check.PlanRefused,
+			check.RolloutTargets, check.RolloutTargetsWithWork, check.PlanRefused, plannedThrough,
 			check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName)
 	}
 	if err != nil {
@@ -341,8 +362,12 @@ func (s *checkStore) writePlanResultUnlessApplyOwned(ctx context.Context, check 
 }
 
 // RecoverApplyOwnedCheckWithNoOpPlan updates same-head apply-owned stored check
-// state when a successful no-op plan proves the target already matches the PR schema.
-func (s *checkStore) RecoverApplyOwnedCheckWithNoOpPlan(ctx context.Context, check *storage.Check) (bool, error) {
+// state when a successful no-op plan proves the target already matches the PR
+// schema. An ordered plan older than the row's stored position is refused in
+// the same statement, because it read the live schema before a newer apply
+// changed it and cannot prove the target matches (MG-4). A recovery raises the
+// row's position to the plan's.
+func (s *checkStore) RecoverApplyOwnedCheckWithNoOpPlan(ctx context.Context, check *storage.Check, order storage.PlanOrder) (bool, error) {
 	canonicalizeCheck(check)
 	targets, withWork, refused := rolloutTargetsKeptWithSummary(check)
 	if !successfulNoOpPlanResult(check) {
@@ -365,19 +390,25 @@ func (s *checkStore) RecoverApplyOwnedCheckWithNoOpPlan(ctx context.Context, che
 		    blocking_reason = ?,
 		    error_message = ?,
 		    change_summary = COALESCE(NULLIF(?, ''), change_summary),`+rolloutTargetsKeptWithSummarySet+`
+		    planned_through_request_id = GREATEST(planned_through_request_id, ?),
 		    updated_at = `+s.dialect.CurrentTimestamp(TimestampPrecisionDefault)+`
 		WHERE repository = ? AND pull_request = ?
 		  AND environment = ? AND database_type = ? AND database_name = ?
 		  AND status = ? AND head_sha = ? AND apply_id IS NOT NULL
+		  AND (? OR planned_through_request_id <= ?)
 	`, check.HeadSHA, checkRunID, check.HasChanges, check.Status, check.Conclusion, check.BlockingReason, check.ErrorMessage, check.ChangeSummary, targets, withWork, refused,
+		order.ThroughRequestID,
 		check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName,
-		checkStatusInProgress, check.HeadSHA)
+		checkStatusInProgress, check.HeadSHA,
+		!order.Ordered, order.ThroughRequestID)
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("recover apply-owned check state with no-op plan %s#%d %s/%s/%s (head %s): %w",
+			check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName, check.HeadSHA, err)
 	}
 	rows, err := result.RowsAffected()
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("rows affected recovering apply-owned check state %s#%d %s/%s/%s: %w",
+			check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName, err)
 	}
 	return rows > 0, nil
 }
@@ -407,9 +438,13 @@ func successfulNoOpPlanResult(check *storage.Check) bool {
 // commit removes the database from the PR and no apply has started, the reviewed
 // plan is no longer part of the merge gate, so the plan-only drift block should
 // stop blocking. A started apply still owns the row and is left untouched.
+//
+// The change summary, rollout target counts, and plan refusal are written as
+// given, an empty summary included. They described the earlier head's plan,
+// which the PR no longer contains, so keeping them would show a schema change
+// the PR does not make.
 func (s *checkStore) MarkStalePlanSuccessful(ctx context.Context, check *storage.Check, readHeadSHA string) (bool, error) {
 	canonicalizeCheck(check)
-	targets, withWork, refused := rolloutTargetsKeptWithSummary(check)
 	var checkRunID any
 	if check.CheckRunID != 0 {
 		checkRunID = check.CheckRunID
@@ -425,13 +460,17 @@ func (s *checkStore) MarkStalePlanSuccessful(ctx context.Context, check *storage
 		    conclusion = ?,
 		    blocking_reason = ?,
 		    error_message = ?,
-		    change_summary = COALESCE(NULLIF(?, ''), change_summary),`+rolloutTargetsKeptWithSummarySet+`
+		    change_summary = ?,
+		    rollout_targets = ?,
+		    rollout_targets_with_work = ?,
+		    plan_refused = ?,
 		    updated_at = `+s.dialect.CurrentTimestamp(TimestampPrecisionDefault)+`
 		WHERE repository = ? AND pull_request = ?
 		  AND environment = ? AND database_type = ? AND database_name = ?
 		  AND status != ? AND apply_id IS NULL
 		  AND head_sha IN (?, ?)
-	`, check.HeadSHA, checkRunID, check.HasChanges, check.Status, check.Conclusion, check.BlockingReason, check.ErrorMessage, check.ChangeSummary, targets, withWork, refused,
+	`, check.HeadSHA, checkRunID, check.HasChanges, check.Status, check.Conclusion, check.BlockingReason, check.ErrorMessage,
+		nullString(check.ChangeSummary), check.RolloutTargets, check.RolloutTargetsWithWork, check.PlanRefused,
 		check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName,
 		checkStatusInProgress, readHeadSHA, check.HeadSHA)
 	if err != nil {
@@ -1029,6 +1068,275 @@ func (s *checkStore) GetByDatabase(ctx context.Context, repo, environment, dbTyp
 	return scanChecks(rows)
 }
 
+// GetByTarget returns one page of checks for a target across all repositories
+// and PRs, in id order after afterID. The merge gate fan-out uses it: a
+// CLI/gRPC apply carries no repository, so the fan-out must find every PR
+// planned against the target regardless of repo.
+func (s *checkStore) GetByTarget(ctx context.Context, environment, dbType, database string, afterID int64, limit int) ([]*storage.Check, error) {
+	if limit <= 0 {
+		return nil, fmt.Errorf("check page size for target %s/%s in %s must be positive, got %d", dbType, database, environment, limit)
+	}
+	environment = storage.CanonicalKey(environment)
+	dbType = storage.CanonicalKey(dbType)
+	database = storage.CanonicalKey(database)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT `+checkColumns+`
+		FROM checks
+		WHERE environment = ? AND database_type = ? AND database_name = ?
+		  AND id > ?
+		ORDER BY id
+		LIMIT ?
+	`, environment, dbType, database, afterID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("query checks for target %s/%s in %s after id %d: %w", dbType, database, environment, afterID, err)
+	}
+	defer utils.CloseAndLog(rows)
+
+	return scanChecks(rows)
+}
+
+// MarkBlockedForFailedRefresh flips stored check state to a blocking conclusion
+// after a merge gate re-plan failed or was deferred. The head SHA predicate
+// makes the write optimistic-concurrency: a racing synchronize that already
+// stored a result for a newer commit does not match and is preserved. When
+// that newer commit's plan read the live schema before the block's position,
+// the call returns ErrCheckHeadMovedPastBlock, so the merge gate evaluates the
+// newer head instead of leaving its stale pass in place.
+//
+// Three guards keep the write from replacing state that is already correct or
+// newer:
+//   - An apply in flight owns the row, and its lifecycle releases it (MG-5). A
+//     settled apply's row is blocked only while it still passes: its plan was
+//     computed against a schema that has since changed, so it must not keep
+//     passing (MG-1). A settled apply's row that already blocks keeps the
+//     apply's own result.
+//   - A row whose stored plan read the live schema after every apply the
+//     block covers already reflects them, so it is the newer write. A plan
+//     position stored with a merge gate block or a review-time block does not
+//     count: it records a block, not how far a plan reached.
+//   - A row already blocked for a review-time reason keeps that reason,
+//     because the reviewed plan's block outranks a re-plan failure and only a
+//     plan that re-evaluates it may lift it.
+//
+// When the write goes ahead, the row's plan position is raised to the block's,
+// so a plan that read the live schema before the covered applies completed
+// cannot replace the row afterwards (MG-1, MG-4). The row is read and written
+// under one row lock, so the position and the decision about which fields to
+// write cannot be split by a racing plan.
+//
+// Returns true when the row carries a completed blocking conclusion at this
+// head and no apply in flight owns it, whether this call wrote the block or
+// one was already stored.
+func (s *checkStore) MarkBlockedForFailedRefresh(ctx context.Context, check *storage.Check) (bool, error) {
+	canonicalizeCheck(check)
+	target := fmt.Sprintf("%s#%d %s/%s/%s (head %s)",
+		check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName, check.HeadSHA)
+
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return false, fmt.Errorf("begin mark check blocked for failed refresh %s: %w", target, err)
+	}
+	defer rollbackTx(ctx, tx, "mark check blocked for failed refresh")
+
+	var current storage.Check
+	var applyID sql.NullInt64
+	var blockingReason sql.NullString
+	err = tx.QueryRowContext(ctx, `
+		SELECT head_sha, apply_id, status, conclusion, blocking_reason, planned_through_request_id
+		FROM checks
+		WHERE repository = ? AND pull_request = ?
+		  AND environment = ? AND database_type = ? AND database_name = ?
+		FOR UPDATE
+	`, check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName).
+		Scan(&current.HeadSHA, &applyID, &current.Status, &current.Conclusion, &blockingReason, &current.PlannedThroughRequestID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, fmt.Errorf("check vanished before blocked-for-failed-refresh update %s", target)
+	}
+	if err != nil {
+		return false, fmt.Errorf("read check for blocked-for-failed-refresh update %s: %w", target, err)
+	}
+	current.ApplyID = applyID.Int64
+	current.BlockingReason = blockingReason.String
+
+	if current.ApplyID != 0 && !settledApplyStillPasses(&current) {
+		// An apply in flight owns the row, or a settled apply's result
+		// already blocks; either way the apply's lifecycle stays
+		// authoritative and this call changes nothing.
+		return false, nil
+	}
+	if current.HeadSHA != check.HeadSHA {
+		// A newer head owns the row, and the block was decided for the head
+		// the caller read, so it is never written here (MG-4). The newer
+		// head's state stands when it already reflects the block's applies.
+		// Otherwise its plan read the live schema before them and could keep
+		// passing, so the caller must evaluate the newer head again.
+		if newerHeadReflectsBlock(&current, check.PlannedThroughRequestID) {
+			return false, nil
+		}
+		return false, fmt.Errorf("%s moved to head %s, planned through merge gate request %d, before a block through %d: %w",
+			target, current.HeadSHA, current.PlannedThroughRequestID, check.PlannedThroughRequestID, storage.ErrCheckHeadMovedPastBlock)
+	}
+	if storedPlanCoversBlock(&current, check.PlannedThroughRequestID) {
+		// A plan that read the live schema after every covered apply already
+		// stored this row; it is the newer write.
+		return false, nil
+	}
+
+	if slices.Contains(storage.ReviewTimeBlockingReasons(), current.BlockingReason) {
+		_, err = tx.ExecContext(ctx, `
+			UPDATE checks
+			SET planned_through_request_id = GREATEST(planned_through_request_id, ?),
+			    updated_at = `+s.dialect.CurrentTimestamp(TimestampPrecisionDefault)+`
+			WHERE repository = ? AND pull_request = ?
+			  AND environment = ? AND database_type = ? AND database_name = ?
+		`, check.PlannedThroughRequestID,
+			check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName)
+		if err != nil {
+			return false, fmt.Errorf("raise plan position of review-time blocked check %s: %w", target, err)
+		}
+		if err := tx.Commit(); err != nil {
+			return false, fmt.Errorf("commit plan position of review-time blocked check %s: %w", target, err)
+		}
+		return holdsPlanBlockAtHead(&current, check.HeadSHA), nil
+	}
+
+	_, err = tx.ExecContext(ctx, `
+		UPDATE checks
+		SET has_changes = ?,
+		    status = ?,
+		    conclusion = ?,
+		    blocking_reason = ?,
+		    error_message = ?,
+		    change_summary = ?,
+		    planned_through_request_id = GREATEST(planned_through_request_id, ?),
+		    updated_at = `+s.dialect.CurrentTimestamp(TimestampPrecisionDefault)+`
+		WHERE repository = ? AND pull_request = ?
+		  AND environment = ? AND database_type = ? AND database_name = ?
+	`, check.HasChanges, check.Status, check.Conclusion, check.BlockingReason, check.ErrorMessage, nullString(check.ChangeSummary),
+		check.PlannedThroughRequestID,
+		check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName)
+	if err != nil {
+		return false, fmt.Errorf("mark check blocked for failed refresh %s: %w", target, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("commit check blocked for failed refresh %s: %w", target, err)
+	}
+	return true, nil
+}
+
+// settledApplyStillPasses reports whether an apply-owned row belongs to an
+// apply that settled and still passes. Only such a row can carry a stale pass
+// for a merge gate block to replace; an in-flight or stopped apply's row is in
+// progress, and a settled apply's failure already blocks.
+func settledApplyStillPasses(check *storage.Check) bool {
+	return check.Status == checkStatusCompleted && check.Conclusion == checkConclusionSuccess
+}
+
+// newerHeadReflectsBlock reports whether a row that moved to a newer head
+// already reflects every apply a block at blockThrough covers: a plan of that
+// head read the live schema after them, or the head already holds a block
+// recorded through them.
+func newerHeadReflectsBlock(current *storage.Check, blockThrough int64) bool {
+	if storedPlanCoversBlock(current, blockThrough) {
+		return true
+	}
+	return holdsPlanBlockAtHead(current, current.HeadSHA) && current.PlannedThroughRequestID >= blockThrough
+}
+
+// RaiseMergeGateBlockPosition raises the plan position of a row that still
+// holds the given merge gate block at the given head. The row is read and
+// written under one row lock, so a plan that replaced the block after the
+// caller read the row is seen and left alone.
+func (s *checkStore) RaiseMergeGateBlockPosition(ctx context.Context, check *storage.Check) (bool, error) {
+	canonicalizeCheck(check)
+	target := fmt.Sprintf("%s#%d %s/%s/%s (head %s)",
+		check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName, check.HeadSHA)
+	if !slices.Contains(storage.MergeGateBlockingReasons(), check.BlockingReason) {
+		return false, fmt.Errorf("raise plan position of %s: %q is not a merge gate blocking reason", target, check.BlockingReason)
+	}
+
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return false, fmt.Errorf("begin raise merge gate block position %s: %w", target, err)
+	}
+	defer rollbackTx(ctx, tx, "raise merge gate block position")
+
+	var current storage.Check
+	var applyID sql.NullInt64
+	var blockingReason sql.NullString
+	err = tx.QueryRowContext(ctx, `
+		SELECT head_sha, apply_id, status, conclusion, blocking_reason
+		FROM checks
+		WHERE repository = ? AND pull_request = ?
+		  AND environment = ? AND database_type = ? AND database_name = ?
+		FOR UPDATE
+	`, check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName).
+		Scan(&current.HeadSHA, &applyID, &current.Status, &current.Conclusion, &blockingReason)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, fmt.Errorf("check vanished before merge gate block position raise %s", target)
+	}
+	if err != nil {
+		return false, fmt.Errorf("read check for merge gate block position raise %s: %w", target, err)
+	}
+	current.ApplyID = applyID.Int64
+	current.BlockingReason = blockingReason.String
+	if !holdsPlanBlockAtHead(&current, check.HeadSHA) || current.BlockingReason != check.BlockingReason {
+		// A plan, a push, or an apply replaced the block after the caller
+		// read the row. The caller blocks the row again in full.
+		return false, nil
+	}
+
+	// updated_at is assigned to itself so MySQL's ON UPDATE does not move
+	// it: the raise records how far the block reaches, not activity on the
+	// PR, so it does not move the PR up the re-plan order.
+	_, err = tx.ExecContext(ctx, `
+		UPDATE checks
+		SET planned_through_request_id = GREATEST(planned_through_request_id, ?),
+		    updated_at = updated_at
+		WHERE repository = ? AND pull_request = ?
+		  AND environment = ? AND database_type = ? AND database_name = ?
+	`, check.PlannedThroughRequestID,
+		check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName)
+	if err != nil {
+		return false, fmt.Errorf("raise merge gate block position %s: %w", target, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("commit merge gate block position raise %s: %w", target, err)
+	}
+	return true, nil
+}
+
+// storedPlanCoversBlock reports whether the row's stored plan read the live
+// schema after every apply a block at blockThrough covers. A merge gate block
+// or a review-time block raises the position without a plan, so a row
+// carrying one never counts, and neither does a block with no position.
+func storedPlanCoversBlock(current *storage.Check, blockThrough int64) bool {
+	if blockThrough == 0 {
+		return false
+	}
+	if slices.Contains(storage.MergeGateBlockingReasons(), current.BlockingReason) {
+		return false
+	}
+	if slices.Contains(storage.ReviewTimeBlockingReasons(), current.BlockingReason) {
+		return false
+	}
+	return current.PlannedThroughRequestID >= blockThrough
+}
+
+// holdsPlanBlockAtHead reports whether stored check state carries a completed
+// blocking conclusion for the given commit with no apply owning the row: the
+// block MarkBlockedForFailedRefresh writes, or one it leaves in place. A block
+// recorded against a different head does not count, because the aggregate gate
+// evaluates the current head. An apply-owned row also blocks merge while its
+// apply is in flight (MG-3), but through the apply's lifecycle, which the
+// write refused to touch, so it is not reported here.
+func holdsPlanBlockAtHead(check *storage.Check, headSHA string) bool {
+	return check.ApplyID == 0 &&
+		check.HeadSHA == headSHA &&
+		check.Status == "completed" &&
+		check.Conclusion != checkConclusionSuccess
+}
+
 // Delete removes stored check state by ID.
 func (s *checkStore) Delete(ctx context.Context, id int64) error {
 	result, err := s.db.ExecContext(ctx, `DELETE FROM checks WHERE id = ?`, id)
@@ -1216,6 +1524,7 @@ func checkRowUnchanged(listed, current *storage.Check) bool {
 		listed.RolloutTargets == current.RolloutTargets &&
 		listed.RolloutTargetsWithWork == current.RolloutTargetsWithWork &&
 		listed.PlanRefused == current.PlanRefused &&
+		listed.PlannedThroughRequestID == current.PlannedThroughRequestID &&
 		bytes.Equal(listed.AggregateRender, current.AggregateRender) &&
 		listed.CreatedAt.Equal(current.CreatedAt) &&
 		listed.UpdatedAt.Equal(current.UpdatedAt)
@@ -1281,7 +1590,7 @@ func scanCheckInto(s scanner, extra ...any) (*storage.Check, error) {
 		&check.Environment, &check.DatabaseType, &check.DatabaseName,
 		&checkRunID, &applyID, &check.HasChanges, &check.Status, &conclusion,
 		&blockingReason, &errorMessage, &changeSummary, &check.RolloutTargets, &check.RolloutTargetsWithWork,
-		&check.PlanRefused, &check.CreatedAt, &check.UpdatedAt,
+		&check.PlanRefused, &check.PlannedThroughRequestID, &check.CreatedAt, &check.UpdatedAt,
 	}
 	err := s.Scan(append(dest, extra...)...)
 	if err != nil {

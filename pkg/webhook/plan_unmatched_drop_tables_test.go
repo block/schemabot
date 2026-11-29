@@ -79,7 +79,7 @@ func TestPlanComment_SaysWhichDropTablesEntryNamesNoTable(t *testing.T) {
 	planReq := planRetryTestRequest()
 	planReq.DropTables = []string{"_jobs_old", "_jobs_olds"}
 
-	_, planResp, err := h.executePlanProtoWithTransientRetry(t.Context(), planReq, "octocat/orders", 7)
+	_, planResp, _, err := h.executePlanProtoWithTransientRetry(t.Context(), planReq, "octocat/orders", 7)
 	require.NoError(t, err)
 
 	schema := &ghclient.SchemaRequestResult{Database: "orders", Type: "mysql"}

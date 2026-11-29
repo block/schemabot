@@ -1205,6 +1205,38 @@ func TestE2EAutoPlanNoChangesSupersedesPriorHeadPlan(t *testing.T) {
 	requireOnlyVisiblePlanComment(t, f, dbName, "abc123", true)
 }
 
+// A PR planned two databases at its prior head, then a push drops one of
+// them. The push's auto-plan posts a fresh comment for the database it still
+// plans, which retires that database's prior comment, but nothing is posted for
+// the dropped database. Its prior-head comment is deleted too, so the PR stops
+// showing DDL and an apply prompt for a database it no longer changes.
+func TestE2EAutoPlanRetiresPlanCommentOfDroppedDatabase(t *testing.T) {
+	dbName := "webhook_autoplan_dropped_sibling"
+	f := setupNoChangesAutoPlan(t, dbName)
+	registerCompareFiles(t, f.mux, "priorsha", "abc123", []*gh.CommitFile{{
+		Filename: new("schema/" + dbName + "/users.sql"),
+		Status:   new("modified"),
+	}})
+	insertPlanCommentRow(t, f.svc.Storage(), "octocat/hello-world", 1, dbName, "staging", "priorsha", 9001, "IC_kept_prior")
+	insertPlanCommentRow(t, f.svc.Storage(), "octocat/hello-world", 1, "dropped_db", "staging", "priorsha", 9002, "IC_dropped_prior")
+
+	f.synchronize(t, "priorsha", "abc123")
+
+	var deleted []string
+	for len(deleted) < 2 {
+		select {
+		case id := <-f.deleted:
+			deleted = append(deleted, id)
+		case <-time.After(webhookIntegrationPollDeadline):
+			require.FailNow(t, fmt.Sprintf("timed out waiting for both prior-head plan comments to be deleted; deleted so far: %v", deleted))
+		}
+	}
+	assert.ElementsMatch(t, []string{"9001", "9002"}, deleted)
+	assert.Empty(t, unretiredHeads(t, f.svc.Storage(), "octocat/hello-world", 1, "dropped_db", "mysql"),
+		"the dropped database has no visible plan comment")
+	requireOnlyVisiblePlanComment(t, f, dbName, "abc123", true)
+}
+
 // requireOnlyVisiblePlanComment waits until the slot's only visible plan
 // comment is the one posted at headSHA, recorded with the given outcome.
 func requireOnlyVisiblePlanComment(t *testing.T, f *autoPlanCommentFixture, dbName, headSHA string, upToDate bool) {

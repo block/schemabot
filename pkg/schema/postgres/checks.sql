@@ -17,6 +17,7 @@ CREATE TABLE checks (
   rollout_targets integer NOT NULL DEFAULT 0,
   rollout_targets_with_work integer NOT NULL DEFAULT 0,
   plan_refused boolean NOT NULL DEFAULT FALSE,
+  planned_through_request_id bigint NOT NULL DEFAULT 0,
   aggregate_render jsonb DEFAULT NULL,
   created_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -24,6 +25,7 @@ CREATE TABLE checks (
 );
 CREATE UNIQUE INDEX idx_checks_check_key ON checks (repository, pull_request, environment, database_type, database_name);
 CREATE INDEX idx_checks_repo_env_db ON checks (repository, environment, database_type, database_name);
+CREATE INDEX idx_checks_env_db ON checks (environment, database_type, database_name);
 CREATE INDEX idx_checks_repo_pr ON checks (repository, pull_request);
 CREATE INDEX idx_checks_check_run ON checks (check_run_id);
 CREATE INDEX idx_checks_apply_id ON checks (apply_id);

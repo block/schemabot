@@ -375,10 +375,11 @@ func WatchApplyProgressTUI(endpoint, database, environment string, allowControlA
 	return runWatchModel(model)
 }
 
-// WatchApplyProgressByApplyID watches progress using an apply ID instead of database/environment.
-func WatchApplyProgressByApplyID(endpoint, applyID string, allowControlActions bool) error {
-	return watchApplyProgressByApplyIDWithEnvironment(endpoint, applyID, "", allowControlActions)
-}
+// watchControlledApply is the interactive watch of an apply: the one apply
+// and rollback open in the interactive format, and the one start and release
+// follow by default. It needs a terminal, so it is a variable that tests can
+// stand in for.
+var watchControlledApply = watchApplyProgressByApplyIDWithEnvironment
 
 // watchApplyProgressByApplyIDWithEnvironment watches progress and keeps the
 // known environment available for control operations before the first progress payload.

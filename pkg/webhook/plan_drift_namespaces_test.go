@@ -93,7 +93,7 @@ func TestReviewTimeDrift_SelectingPrimaryMatchesItsOwnPlan(t *testing.T) {
 		SchemaFiles: map[string]*ternv1.SchemaFiles{"ns_0": files, "ns_1": files},
 	}
 
-	planProto, planResp, err := h.executePlanProtoWithTransientRetry(t.Context(), planReq, "octocat/orders", 7)
+	planProto, planResp, _, err := h.executePlanProtoWithTransientRetry(t.Context(), planReq, "octocat/orders", 7)
 	require.NoError(t, err)
 	outcome, _ := h.reviewTimeDrift(t.Context(), planReq, planProto, planResp, "octocat/orders", 7)
 

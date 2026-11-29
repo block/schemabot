@@ -28,7 +28,7 @@ type Storage interface {
 | `PlanStore` | Schema change plans (DDL, original schema for rollback) |
 | `ApplyStore` | Schema change execution state, heartbeat-based leasing |
 | `TaskStore` | Individual DDL tasks within an apply, progress tracking |
-| `ApplyLogStore` | Audit trail (state transitions, errors, progress events) |
+| `ApplyLogStore` | Event log (state transitions, errors, progress events); the entries of long-settled applies can be purged, so it is not a permanent record |
 | `ControlRequestStore` | Durable user control intent that can be recovered by drivers |
 | `CheckStore` | GitHub status check state |
 | `SettingsStore` | Admin-level key-value settings |
@@ -62,13 +62,33 @@ The apply store supports crash recovery through heartbeat-based leasing:
 ## Webhook Inbox Retention
 
 `webhook_events` stores the full JSON payload of every accepted delivery, so it
-grows without bound if never pruned. Terminal rows (`completed`, `failed`) are
-kept for dedup and forensics but only need to outlive GitHub's redelivery
-window (GitHub retains deliveries for 30 days). The intended retention policy
-is a periodic sweep that deletes terminal rows older than ~30 days, keyed on
-`idx_received_at`; it will land with the reconciliation/observability work
-rather than in the initial inbox. Until then the table is append-mostly and
-growth is bounded by webhook volume, not by retries.
+grows without bound if never pruned. Terminal rows (`completed`, `failed`,
+`failed_permanent`, `superseded`) are kept for forensics and because the
+reconciler counts a head as covered by its `completed` or `failed_permanent`
+row. The reconcile lookback measures how recently a PR was updated, not how old
+its head is, so purging the only covering row of a PR that is still active would
+make the reconciler plan its head again, and replay a dead-lettered head's
+failure. `DeleteTerminalOlderThan` therefore keeps the newest covering row of
+each PR: a covering row is deleted only when a newer `completed` or
+`failed_permanent` row (a higher row id) exists for the same repository and PR.
+A newer row still in flight covers its head now but can fail later, so it does
+not justify a delete. The id orders them, not `received_at`, because a
+redelivery resets `received_at` and keeps the id. The table keeps about one row
+per PR. Purging can still make the reconciler evaluate a PR once more, which is
+the safe direction: the keep is per PR, so a head the PR returns to later has
+lost its row, and the delivery that recorded the PR's current target (an old
+retarget, for example) can be deleted on age alone. Purging never makes an
+unplanned head read as planned. Rows
+that cover nothing (failed outside its cool-off, superseded, other event types)
+are deleted on age alone. GitHub lets an operator redeliver only deliveries from
+the past 3 days, and a redelivery reopens a terminal row anyway, so dedup needs
+nothing longer. `DeleteTerminalOlderThan` deletes in batches, selecting the page
+through `idx_received_at` and probing the PR index for a newer covering row.
+The storage retention pass calls it on a schedule once an operator turns on
+`storage_retention` (see [Configuration](../../docs/configuration.md)); until
+then the table is append-mostly and growth is bounded by webhook volume, not by
+retries. Deleting only finished rows that no reader needs is AV-18 in
+[invariants.md](../../docs/invariants.md).
 
 ## Key Types
 

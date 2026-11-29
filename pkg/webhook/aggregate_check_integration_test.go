@@ -809,9 +809,10 @@ func TestE2ECheckRunRerequestReplansCurrentPR(t *testing.T) {
 
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
-			Head: &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new("abc123")},
-			Base: &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
-			User: &gh.User{Login: new("testuser")},
+			State: new("open"),
+			Head:  &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new("abc123")},
+			Base:  &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
+			User:  &gh.User{Login: new("testuser")},
 		})
 	})
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1/files", func(w http.ResponseWriter, _ *http.Request) {
@@ -875,9 +876,10 @@ func TestE2ECheckRunRerequestIgnoresStaleHeadSHA(t *testing.T) {
 	var fileListCalls atomic.Int64
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
-			Head: &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new("newsha222")},
-			Base: &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
-			User: &gh.User{Login: new("testuser")},
+			State: new("open"),
+			Head:  &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new("newsha222")},
+			Base:  &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
+			User:  &gh.User{Login: new("testuser")},
 		})
 	})
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1/files", func(w http.ResponseWriter, _ *http.Request) {
@@ -1704,7 +1706,7 @@ func TestE2EManualPlanReplacesSettledFailedApplyOnlyWhenTargetMatches(t *testing
 			}},
 		}
 
-		_, check, err := h.upsertPlanCheckRecord(t.Context(), installClient, "octocat/hello-world", 1, schema, planResp, "staging", reviewDriftOutcome{})
+		_, check, _, err := h.upsertPlanCheckRecord(t.Context(), installClient, "octocat/hello-world", 1, schema, planResp, "staging", reviewDriftOutcome{}, "")
 		require.NoError(t, err)
 		require.NotNil(t, check)
 
@@ -1722,7 +1724,7 @@ func TestE2EManualPlanReplacesSettledFailedApplyOnlyWhenTargetMatches(t *testing
 			Changes: []*apitypes.SchemaChangeResponse{{Namespace: dbName}},
 		}
 
-		_, check, err := h.upsertPlanCheckRecord(t.Context(), installClient, "octocat/hello-world", 1, schema, planResp, "staging", reviewDriftOutcome{})
+		_, check, _, err := h.upsertPlanCheckRecord(t.Context(), installClient, "octocat/hello-world", 1, schema, planResp, "staging", reviewDriftOutcome{}, "")
 		require.NoError(t, err)
 		require.NotNil(t, check)
 
@@ -1752,7 +1754,7 @@ func TestE2EManualPlanReplacesSettledFailedApplyOnlyWhenTargetMatches(t *testing
 			Errors: []string{"lint failed for table payments"},
 		}
 
-		_, check, err := h.upsertPlanCheckRecord(t.Context(), installClient, "octocat/hello-world", 1, schema, planResp, "staging", reviewDriftOutcome{})
+		_, check, _, err := h.upsertPlanCheckRecord(t.Context(), installClient, "octocat/hello-world", 1, schema, planResp, "staging", reviewDriftOutcome{}, "")
 		require.NoError(t, err)
 		require.NotNil(t, check)
 

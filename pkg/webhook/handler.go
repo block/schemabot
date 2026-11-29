@@ -222,6 +222,23 @@ type Handler struct {
 	// before it plans. Zero dispatches synchronize deliveries immediately.
 	synchronizeQuietPeriod time.Duration
 
+	// Merge gate processor lifecycle (see merge_gate.go). The intervals
+	// have package defaults set at construction; tests override them directly.
+	mergeGatePollInterval  time.Duration
+	mergeGateLeaseDuration time.Duration
+	mergeGateSweepLookback time.Duration
+	mergeGateMu            sync.Mutex
+	mergeGateStop          chan struct{}
+	mergeGateCancel        context.CancelFunc
+	mergeGateWg            sync.WaitGroup
+	// mergeGateKick wakes the driver to run a pass now instead of waiting
+	// for the next poll tick; buffered so one pending kick coalesces any
+	// number of concurrent recordings.
+	mergeGateKick chan struct{}
+	// mergeGatePRChanges remembers which databases each PR head changes, so
+	// merge gate fan-outs discover a sibling's files once per head.
+	mergeGatePRChanges *prChangesCache
+
 	logger                     *slog.Logger
 	priorEnvCheckMaxAttempts   int
 	priorEnvCheckRetryInterval time.Duration
@@ -420,6 +437,11 @@ func NewHandlerWithDispatch(service *api.Service, ghClients github.ClientSet, we
 		webhookReconcileLookback:    defaultWebhookReconcileLookback,
 		webhookReconcileGrace:       defaultWebhookReconcileGrace,
 		webhookReconcileMaxPages:    defaultWebhookReconcileMaxPages,
+		mergeGatePollInterval:       defaultMergeGatePollInterval,
+		mergeGateLeaseDuration:      defaultMergeGateLeaseDuration,
+		mergeGateSweepLookback:      defaultMergeGateSweepLookback,
+		mergeGateKick:               make(chan struct{}, 1),
+		mergeGatePRChanges:          newPRChangesCache(),
 		webhookReconcileScanClaim:   defaultWebhookReconcileScanClaim,
 		checkSuiteRecoveryGrace:     defaultCheckSuiteRecoveryGrace,
 		priorEnvCheckMaxAttempts:    defaultPriorEnvCheckMaxAttempts,
@@ -518,6 +540,12 @@ func NewHandlerWithDispatch(service *api.Service, ghClients github.ClientSet, we
 			obs.OnTerminal(apply, tasks)
 			return nil
 		}
+
+		// Wake the merge gate processor as soon as a drive tail records a
+		// request, so sibling PR checks re-plan without waiting for the next
+		// poll tick. The durable request row stays the source of truth: a
+		// kick lost to a pod boundary only costs poll latency.
+		service.OnMergeGateRecorded = h.KickMergeGate
 	}
 
 	return h
@@ -655,8 +683,10 @@ func applyCheckLogFields(a *storage.Apply, logCtx string) func() []any {
 // re-plan is owed; prInfo is nil when the head could not be read and the
 // publish fell back to the apply's own commit. ownedOnly skips the publish when
 // the stored check state belongs to another apply. published is false when
-// nothing was published.
+// nothing was published. The outcome publishes even when the PR closes while
+// it is being published, since it reports what the apply did (MG-11).
 func (h *Handler) publishApplyAggregate(ctx context.Context, a *storage.Apply, fields func() []any, ownedOnly bool) (checkRecord *storage.Check, prInfo *github.PullRequestInfo, published bool) {
+	ctx = withApplyOutcomePublication(ctx)
 	ghInstClient, err := h.clientForRepo(a.Repository, a.InstallationID)
 	if err != nil {
 		h.logger.Warn("observer: aggregate check not refreshed for apply; cannot resolve GitHub App client",
@@ -675,8 +705,11 @@ func (h *Handler) publishApplyAggregate(ctx context.Context, a *storage.Apply, f
 		return nil, nil, false
 	}
 	if ownedOnly && checkRecord.ApplyID != a.ID {
-		h.logger.Debug("observer: skipping aggregate check update, another apply owns the stored check state",
-			append(fields(), "check_apply_id", checkRecord.ApplyID)...)
+		// Naming the owner costs a lookup, so it is paid only when the line is kept.
+		if h.logger.Enabled(ctx, slog.LevelDebug) {
+			h.logger.Debug("observer: skipping aggregate check update, another apply owns the stored check state",
+				append(fields(), "check_apply_id", h.checkOwnerApplyID(ctx, checkRecord, nil))...)
+		}
 		return nil, nil, false
 	}
 	// The stored row names the commit the apply started on. Which commit
@@ -758,7 +791,7 @@ func (h *Handler) replanAfterTerminalApply(a *storage.Apply, check *storage.Chec
 		"environment", a.Environment,
 		"check_head_sha", check.HeadSHA,
 		"head_sha", prInfo.HeadSHA,
-		"check_apply_id", check.ApplyID,
+		"check_apply_id", h.checkOwnerApplyID(context.Background(), check, []*storage.Apply{a}),
 		"check_conclusion", check.Conclusion,
 		"pr_state", prInfo.State,
 	}
@@ -1293,6 +1326,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		"repo", repo)
 
 	metricApp := metricAppName(appName)
+	// The ownership check above does not run for repository-level webhooks and
+	// passes every repository when no apps are configured, so a delivery from
+	// an unmanaged repository can still reach the statuses recorded below.
+	metricRepo := h.metricRepo(repo)
 
 	// Repo-level webhook deliveries carry no installation id in the payload, so
 	// resolve the shared App's installation for the repo and stash it on the
@@ -1321,7 +1358,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if sw.statusCode() >= http.StatusInternalServerError {
 			return
 		}
-		metrics.RecordWebhookEvent(ctx, metricApp, eventType, action, repo, "processed")
+		metrics.RecordWebhookEvent(ctx, metricApp, eventType, action, metricRepo, "processed")
 	}
 	switch eventType {
 	case "issue_comment":
@@ -1353,7 +1390,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.writeJSON(w, http.StatusOK, map[string]string{
 			"message": fmt.Sprintf("event type '%s' ignored", eventType),
 		})
-		metrics.RecordWebhookEvent(ctx, metricApp, eventType, action, repo, "ignored")
+		metrics.RecordWebhookEvent(ctx, metricApp, eventType, action, metricRepo, "ignored")
 	}
 }
 
@@ -1556,6 +1593,19 @@ func (h *Handler) shouldRunPassingAggregateChecks(ctx context.Context, repo, ope
 // resolution for repos this deployment does not manage.
 func (h *Handler) isRepoAllowed(repo string) bool {
 	return h.service == nil || h.service.Config().IsRepoAllowed(repo)
+}
+
+// metricRepo returns the repository to record on
+// schemabot.webhook.events_total: the repository itself when this deployment
+// manages it, and "" when it does not. Any repository that installs the App
+// can deliver, so recording an unmanaged repository's name would add a series
+// for every repository that sends one; the delivery's log line names it
+// instead.
+func (h *Handler) metricRepo(repo string) string {
+	if repo == "" || !h.isRepoAllowed(repo) {
+		return ""
+	}
+	return repo
 }
 
 // resolveRepoWebhookInstallation resolves the shared App's installation id for

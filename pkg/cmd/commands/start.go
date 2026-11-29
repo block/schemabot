@@ -15,6 +15,7 @@ type StartCmd struct {
 	ControlFlags
 	Watch    bool   `short:"w" help:"Watch progress until completion" default:"true" negatable:""`
 	Override string `help:"Why this change can't wait. It lets the change through a freeze, or asks a freeze approver to, as the server's override policy says" name:"override"`
+	JSON     bool   `help:"Print one JSON acknowledgement of the request instead of text. Implies --no-watch"`
 }
 
 // Run executes the start command.
@@ -29,7 +30,7 @@ func (cmd *StartCmd) Run(g *Globals) error {
 
 	// Check current state first
 	var result *apitypes.ProgressResponse
-	err = withLoading("Loading schema change progress...", true, func() error {
+	err = withLoading("Loading schema change progress...", !cmd.JSON, func() error {
 		var loadErr error
 		result, loadErr = client.GetProgress(ep, cmd.ApplyID)
 		return loadErr
@@ -41,13 +42,19 @@ func (cmd *StartCmd) Run(g *Globals) error {
 
 	curState := result.State
 	if state.IsState(curState, state.Apply.Completed) {
+		if cmd.JSON {
+			return writeControlAck("start", cmd.ControlFlags, controlOutcomeNoChange, curState)
+		}
 		fmt.Println("Schema change already complete - nothing to start")
 		return nil
 	}
 	if state.IsRunningApplyState(curState) || state.IsState(curState, state.Apply.CuttingOver) {
+		if cmd.JSON {
+			return writeControlAck("start", cmd.ControlFlags, controlOutcomeNoChange, curState)
+		}
 		fmt.Println("Schema change already running")
 		if cmd.Watch {
-			return WatchApplyProgressByApplyID(ep, cmd.ApplyID, true)
+			return watchControlledApply(ep, cmd.ApplyID, cmd.Environment, true)
 		}
 		return nil
 	}
@@ -57,12 +64,12 @@ func (cmd *StartCmd) Run(g *Globals) error {
 
 	// Call start API
 	var startResult *apitypes.StartResponse
-	err = withLoading("Starting schema change...", true, func() error {
+	err = withLoading("Starting schema change...", !cmd.JSON, func() error {
 		var startErr error
 		startResult, startErr = client.CallStartAPIWithOverride(ep, cmd.Environment, cmd.ApplyID, cmd.Override)
 		return startErr
 	})
-	err = reportChangeGate(err, cmd.Environment, "start", strings.TrimSpace(cmd.Override) != "", false)
+	err = reportChangeGate(err, cmd.Environment, "start", strings.TrimSpace(cmd.Override) != "", cmd.JSON)
 	if err != nil {
 		return err
 	}
@@ -71,6 +78,9 @@ func (cmd *StartCmd) Run(g *Globals) error {
 		return err
 	}
 
+	if cmd.JSON {
+		return writeControlAck("start", cmd.ControlFlags, controlOutcomeFor(startResult.Status), curState)
+	}
 	if !cmd.Watch {
 		templates.WriteStartNoWatch(cmd.ApplyID, cmd.Database, cmd.Environment)
 		return nil
@@ -85,5 +95,5 @@ func (cmd *StartCmd) Run(g *Globals) error {
 	})
 	fmt.Println()
 
-	return WatchApplyProgressByApplyID(ep, cmd.ApplyID, true)
+	return watchControlledApply(ep, cmd.ApplyID, cmd.Environment, true)
 }

@@ -14,6 +14,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/apitypes"
@@ -83,6 +84,45 @@ func TestInitWizardNonInteractive(t *testing.T) {
 	err := cmd.collectInputs(t.Context(), &Globals{})
 	require.ErrorContains(t, err, "--database")
 	require.ErrorContains(t, err, "--namespace")
+}
+
+// An agent runs init without a terminal. With nothing named, the error offers
+// both ways forward: the flags (with --integrated beside --storage-dsn) and a
+// sample that needs no database of its own. Once a target is named, the
+// sample is no longer offered.
+func TestInitMissingInputsNamesTheWaysForward(t *testing.T) {
+	bare := InitCmd{NonInteractive: true}
+	err := bare.collectInputsWithTerminalState(t.Context(), &Globals{}, false, false)
+	require.EqualError(t, err, "initialization needs --database, --environment, --type, --dsn, --storage-dsn (or --integrated), --namespace; "+
+		"provide them, or run init with terminal input and output to be asked; "+
+		"to try SchemaBot on a disposable local database instead, run init --sample")
+
+	for _, named := range []InitCmd{
+		{NonInteractive: true, DSN: "env:DATABASE_URL"},
+		{NonInteractive: true, Database: "shop"},
+		{NonInteractive: true, Namespaces: []string{"public"}},
+		{NonInteractive: true, Environment: "staging"},
+	} {
+		err := named.collectInputsWithTerminalState(t.Context(), &Globals{}, false, false)
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "--sample")
+		assert.Contains(t, err.Error(), "--storage-dsn (or --integrated)")
+	}
+
+	for _, storage := range []InitCmd{
+		{NonInteractive: true, Integrated: true},
+		{NonInteractive: true, StorageDSN: "env:STORAGE_URL"},
+	} {
+		err := storage.collectInputsWithTerminalState(t.Context(), &Globals{}, false, false)
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "storage-dsn")
+		assert.NotContains(t, err.Error(), "--sample")
+	}
+
+	development := InitCmd{NonInteractive: true, Type: "postgres", Environment: "development"}
+	err = development.collectInputsWithTerminalState(t.Context(), &Globals{}, false, false)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "run init --sample")
 }
 func TestInitWizardMissingVariableAndNarrowTerminal(t *testing.T) {
 	t.Setenv("DATABASE_URL", "")
@@ -520,7 +560,7 @@ func (r initBrokenTerminal) Read([]byte) (int, error) {
 
 func TestInitTerminalFailureJoinsCleanup(t *testing.T) {
 	started, cleaned := make(chan struct{}), make(chan struct{})
-	_, err := runInitProgress(t.Context(), "connect and verify", func(ctx context.Context, report func(string)) (*initResult, error) {
+	_, err := runInitProgress(t.Context(), "connect and verify", func(ctx context.Context, report, _ func(string)) (*initResult, error) {
 		defer close(cleaned)
 		close(started)
 		<-ctx.Done()
@@ -542,7 +582,7 @@ func TestInitTerminalFailureJoinsCleanup(t *testing.T) {
 // registration, and prints no interrupt notice.
 func TestInitTerminalFailureAfterRegistrationExitsOne(t *testing.T) {
 	started := make(chan struct{})
-	_, err := runInitProgress(t.Context(), "connect and verify", func(ctx context.Context, report func(string)) (*initResult, error) {
+	_, err := runInitProgress(t.Context(), "connect and verify", func(ctx context.Context, report, _ func(string)) (*initResult, error) {
 		close(started)
 		<-ctx.Done()
 		return nil, retainedInitError(ctx, fmt.Errorf("import live schema: %w", ctx.Err()))
@@ -582,7 +622,7 @@ func (initCancelKeyProgram) Send(tea.Msg) {}
 // with the interrupt status.
 func TestInitProgressCancelKeyAfterRegistrationExitsInterrupted(t *testing.T) {
 	running := make(chan struct{})
-	_, err := runInitProgressProgram(t.Context(), func(ctx context.Context, report func(string)) (*initResult, error) {
+	_, err := runInitProgressProgram(t.Context(), func(ctx context.Context, report, _ func(string)) (*initResult, error) {
 		close(running)
 		<-ctx.Done()
 		return nil, retainedInitError(ctx, fmt.Errorf("import live schema: %w", ctx.Err()))
@@ -605,7 +645,7 @@ func (initStartupFailure) Send(tea.Msg)            {}
 
 func TestInitTerminalStartupFailureDoesNotInitialize(t *testing.T) {
 	called := false
-	_, err := runInitProgressProgram(t.Context(), func(ctx context.Context, report func(string)) (*initResult, error) {
+	_, err := runInitProgressProgram(t.Context(), func(ctx context.Context, report, _ func(string)) (*initResult, error) {
 		called = true
 		return nil, nil
 	}, func(tea.Model) initProgressProgram { return initStartupFailure{} })
@@ -618,7 +658,7 @@ func TestInitCancelledBeforeWorkReturnsError(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	called := false
-	result, err := runInitProgress(ctx, "connect and verify", func(context.Context, func(string)) (*initResult, error) {
+	result, err := runInitProgress(ctx, "connect and verify", func(context.Context, func(string), func(string)) (*initResult, error) {
 		called = true
 		return &initResult{}, nil
 	}, tea.WithInput(nil), tea.WithOutput(io.Discard), tea.WithoutRenderer())

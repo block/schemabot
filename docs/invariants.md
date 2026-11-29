@@ -298,10 +298,10 @@ Tolerance stops at the wire, deliberately. The HTTP JSON API and the server conf
 fields they do not recognize, because there an unknown field is a caller's mistake or an
 operator's typo rather than a peer on a different release, and ignoring it would swallow intent.
 *Enforced:* the additive-only proto and storage-schema rules, checked before a tag
-([release.md](release.md)); strict decoding on the HTTP API handlers
-(`pkg/api/control_handlers.go`, `pkg/api/freeze_handlers.go`, `pkg/api/lock_handlers.go`,
-`pkg/api/plan_handlers.go`, `pkg/api/settings_handlers.go`, `pkg/api/storage_schema_handlers.go`,
-`pkg/api/webhook_ops_handlers.go`) and on config load
+([release.md](release.md)); strict decoding of the request body of every route `ConfigureRoutes` registers through
+`decodeStrictJSONBody` (`pkg/api/health_handlers.go`), whose strictness
+`TestDecodeStrictJSONBodyRefusesWhatItCannotActOnExactly` pins and which
+`TestEveryRequestBodyIsDecodedStrictly` holds every handler in `pkg/api` to; and on config load
 (`pkg/api/config.go`).
 
 ### AV-7: An acknowledged delivery is a promise
@@ -575,6 +575,34 @@ and `TestGitHubAppPermissionsAreRequiredOrGatedByConfig`
 (`pkg/api/github_app_permissions_test.go`), which fails when the setup guide lists a permission that
 is neither one existing installs grant nor optional behind a server config key.
 
+### AV-18: SchemaBot deletes its own rows only once nothing still reads them
+
+SchemaBot deletes a row from its own storage only when the work the row records is finished and no
+reader still depends on it. Work that is still waiting, running, or retrying is never deleted, and
+neither is the newest finished row a reader treats as proof the work was done. An older finished
+row may go once a newer one proves the same thing; a reader that misses it can only do work again,
+never skip work. Deletion runs from the
+maintenance loop, never from a request handler, and each delete repeats its own eligibility test, so
+the rule holds even when two instances delete at once.
+
+*Breaks if violated:* an acknowledged delivery is lost before it runs (AV-7), or the webhook
+reconciler finds no proof that a pull request's head was planned and plans it again, replaying a
+failure that was dead-lettered on purpose. *Enforced:* the storage retention pass
+(`pkg/api/storage_retention.go`); the purge predicate `webhookPurgeCandidate`, which deletes only
+terminal rows and keeps the newest row covering each pull request
+(`pkg/storage/internal/sqlstore/webhook_events.go`); the apply log purge eligibility
+`settledApplyLogEligibility`, which takes only settled applies past the window, and
+`undrivenSettledApply`, which keeps an apply a driver still leases
+(`pkg/storage/internal/sqlstore/apply_logs.go`); `StorageRetentionWebhookEvents`
+(`pkg/api/config.go`), which refuses a webhook inbox window shorter than GitHub's redelivery limit,
+and `StorageRetentionApplyLogs` there, which refuses an apply log window shorter than the
+missing-summary repair's lookback;
+`validateStorageRetentionWindows` (`pkg/serve/serve.go`, called from `Build`), which refuses to
+start with a window shorter than `ReconcileInboxCoverageWindow` (`pkg/webhook/durable_reconcile.go`);
+and `TestStorageRetentionPassPurgesOnlyOldFinishedRowsOnMySQL`,
+`TestStorageRetentionPassPurgesOnlyOldSettledApplyLogsOnMySQL`, and their PostgreSQL
+twins (`pkg/api/storage_retention_integration_test.go`).
+
 ## Merge gate (MG)
 
 The GitHub Check Run gate is the tier-0 safety feature: it is what stands between a schema PR
@@ -660,7 +688,10 @@ Work from an older head SHA never satisfies branch protection for a newer head, 
 while an apply is mutating the database never becomes the merge-gating source of truth.
 *Enforced:* the commit stamp each check row carries and the guard refusing a write whose commit is
 no longer the head (`pkg/webhook/check_records.go`); stale-webhook and mid-apply plan guards
-(`pkg/webhook/plan.go`); the promotion gate, which accepts a prior environment's result only when
+(`pkg/webhook/plan.go`); the plan position each plan reads before the schema
+(`executePlanProtoWithTransientRetry` in `pkg/webhook/plan_retry.go`), which storage uses to
+refuse a plan result older than the one it holds (`writePlanResultUnlessApplyOwned` in
+`pkg/storage/internal/sqlstore/checks.go`); the promotion gate, which accepts a prior environment's result only when
 it was recorded on the PR head (`pkg/webhook/check_prior_env.go`). MG-11 is the other direction: making sure a real outcome does reach the
 gating commit.
 
@@ -752,6 +783,11 @@ App, misconfigured check name), which blocks immediately and permanently.
 A block an operator owes a target a reconciliation for is not an exception to this. It converges
 too, by a person reconciling the target and then planning it — what it must not do is converge on
 its own, since that would clear the block without the divergence behind it being addressed.
+
+A block that stands in for a re-plan the merge gate's per-apply bound left out is the other
+exception. It converges by the PR's next plan: a re-run, a push, or a later apply with a re-plan slot
+left for it. SchemaBot does not retry it on its own, because that
+retry would spend the GitHub requests the bound exists to cap.
 
 *Enforced:* stale-check reconciliation (`pkg/webhook/check_records.go`), aggregate re-evaluation
 (`pkg/webhook/check_aggregate.go`, `pkg/webhook/checks_backfill.go`), the re-plan a settled
@@ -846,6 +882,23 @@ multi-environment plans in `pkg/webhook/plan.go`, and before an apply or apply-c
 while `assertBaseSchemaStillCurrent` (`pkg/webhook/schema_freshness.go`) finds no base branch
 change to the other database's inputs.
 
+### MG-15: Another apply never blocks a pull request that leaves the database alone
+
+When an apply changes a database's live schema, SchemaBot re-plans only the open pull requests whose
+own changes reach that database's schema or config. A pull request whose files leave the database
+alone cannot change its schema by merging, so its stored check state is left as it was. A pull
+request leaves the database alone only when discovery proves it; a changed schema file no config
+claims could be one of the database's inputs, so it keeps the pull request gated. *Breaks if
+violated:* a pull request with no schema change for the database is blocked from merging after
+someone else's apply, because its branch's older copy of the schema reads as reverting that apply.
+*Enforced:* `siblingStillGated` and `prChangesTarget` in `pkg/webhook/merge_gate_triage.go`, which
+read the same discovery an auto-plan uses to pick its databases (`readPRPlanDiscovery` in
+`pkg/webhook/pr_plan_discovery.go`) and reuse a remembered one across a default branch move only
+when `carryPRSchemaReach` finds the move left every compared path and the PR's merge base as they
+were, checked by `triageMergeGateSiblings` before any re-plan slot
+is assigned or any new deferral is written, and by `refreshPRPlanForTarget` before it re-plans a
+sibling the triage did not read.
+
 ## Apply state machine (ST)
 
 Canonical model: [apply-lifecycle.md](apply-lifecycle.md) and
@@ -921,12 +974,17 @@ There is no revival path from `failed`. Plans are diffs, so a fresh plan and app
 already-landed work, whereas a revival path would re-run stored DDL against a database that may
 have drifted since. A rollout whose `failed` verdict is corrected back to `running_degraded` (ST-1)
 is not revived: its failed operation stays failed and is never run again. *Enforced:* by absence
-and by one refusal. No write re-runs a failed operation, and the rollout projection is the only
+and by two refusals. No write re-runs a failed operation, and the rollout projection is the only
 write that moves a failed apply to an active state (ST-1); a start on a stopped apply whose
 operation holds a failed task is refused with that failure (`failedTaskRefusingStart`,
-`pkg/tern/local_control_resume.go`). An operation row carries no terminal-state guard in storage:
-the lease fence of OW-2, not a state predicate, stops a drive that has ended or lost its lease from
-writing over a terminal operation (`operationWriteGuard`,
+`pkg/tern/local_control_resume.go`); and a rollback-confirm whose pinned rollback plan already
+produced an apply names that apply instead of storing another (`answerRollbackAlreadyConfirmed`,
+`pkg/webhook/rollback.go`); storage refuses a second apply from a pinned rollback plan in the
+transaction that creates it, so two concurrent confirms store one apply between them
+(`refuseConsumedRollbackPlan`, `pkg/storage/internal/sqlstore/applies.go`).
+An operation row carries no terminal-state guard in storage: the lease fence of OW-2, not a state
+predicate, stops a drive that has ended or lost its lease from writing over a terminal operation
+(`operationWriteGuard`,
 `pkg/storage/internal/sqlstore/apply_operations.go`). For a drive that ended, the fence holds once
 its end has handed the lease back (`ReleaseFinishedClaim`, called by
 `releaseFinishedOperationClaim` in `pkg/api/operator.go`), pinned by
@@ -1203,7 +1261,9 @@ stops on its own (OW-3) rather than needing to guess from one failed write.
 *Breaks if violated:* a storage blip aborts a healthy copy that has been running for days.
 *Enforced:* the ownership checks in the drive loop, which stop the drive on a proven token change
 and retry everything else
-(`pkg/api/operator.go`), modelled in [storage-outage-behavior.md](storage-outage-behavior.md).
+(`pkg/api/operator.go`), and the local drive's poll, which rides out failed reads of its pending
+control requests for the staleness window before handing the apply back (`controlReadOutage`,
+`pkg/tern/control_read_outage.go`), modelled in [storage-outage-behavior.md](storage-outage-behavior.md).
 
 ### OW-5: One active apply per deployment
 
@@ -1438,7 +1498,11 @@ refusal (`resolveOrRetryRevertPhaseRequest` and `resolveOrRetryAutoSkipRevert`,
 terminal resolution of a typed unsupported-operation
 decline (`failPendingRequestForUnsupportedOperation`, `pkg/tern/local_control.go`), reached from
 the stop and cancel paths in that file and from the revert and skip-revert paths in
-`pkg/tern/local_apply_grouped.go`, the engine contract suite, which holds every engine to that
+`pkg/tern/local_apply_grouped.go`, the pending hold of a cancel declined for the running step only
+while a later step is queued (`deferCancelToNextStep`, `pkg/tern/local_control.go`), the Spirit engine's bounded wait for the runner a stop or
+cancel interrupted (`waitForInterruptedRunner`, `pkg/engine/spirit/control.go`) and the drive's
+resend of a stop or cancel the engine has not settled while it holds the claim
+(`sendUntilSettled`, `pkg/tern/local_control.go`), the engine contract suite, which holds every engine to that
 typed decline for a start, cutover, revert, or skip-revert it does not support
 (`pkg/engine/enginetest`), the claim arms that hand a pending cancel to a rollout's
 stopped and cutover-parked operations and a pending stop to its cutover-parked ones, and that keep
@@ -2062,7 +2126,8 @@ belongs to the target that will run the statement: a deployment that applies a p
 plan itself re-plans against its own live schema and judges the apply on that verdict, not the
 planning deployment's. *Enforced:* plan-time execution verdicts (`pkg/engine`; for PostgreSQL the
 privilege, size, and partitioned index shape gates in `pkg/engine/postgres/postgres.go` and the
-table drop gates in `pkg/engine/postgres/table_drop.go`, plus RLS admission refusals
+table drop gates in `pkg/engine/postgres/table_drop.go`, plus the schema file parse refusals in
+`pkg/engine/postgres/desired_file_refusal.go`, RLS admission refusals
 in `pkg/engine/postgres/row_security.go` and enum type refusals, the type privilege gate, and
 blocked label additions in `pkg/engine/postgres/enum_type.go` that abort plan creation or mark the
 plan blocked, and the apply-time gates in `pkg/engine/postgres/row_security_apply.go` and
@@ -2074,7 +2139,9 @@ to an existing apply or creating one from a stored plan row its re-planned scope
 `pkg/tern/local_client.go`), and the CLI's `apply` and `rollback`
 refusing the namespace and shard verdicts of the plan they submit (a rollout's primary plan)
 before prompting or locking (`blockedPlanError` over `PlanResponse.FirstBlockedChange`, in
-`pkg/cmd/commands/apply.go`, called there and from `pkg/cmd/commands/rollback.go`), with a materialized plan carrying
+`pkg/cmd/commands/apply.go`, called there and from `pkg/cmd/commands/rollback.go`), and the pull request `rollback`
+command refusing a reverse plan with a blocked change before pinning it (`rollbackCommandCore` in
+`pkg/webhook/rollback.go`), with a materialized plan carrying
 the applying deployment's own re-plan verdicts (`pkg/tern/local_plan_drift.go`), task rows copying
 that admitting deployment's verdict at creation (`pkg/tern/local_client.go`,
 `pkg/tern/local_plan_drift.go`), and fresh and resumed
@@ -2327,7 +2394,8 @@ its state so the retry uses the same execution authority.
 
 *Enforced:* `pkg/cmd/commands/init.go`, `pkg/cmd/commands/init_publish_darwin.go`,
 `pkg/cmd/commands/init_publish_linux.go`, `pkg/cmd/commands/init_publish_other.go`,
-`pkg/cmd/commands/init_sample.go`, and `pkg/localdemo/database.go`.
+`pkg/cmd/commands/init_sample.go`, `pkg/localdemo/database.go`, and
+`pkg/localdemo/vitess.go`.
 
 ### AZ-10: A freeze holds every new change it covers
 

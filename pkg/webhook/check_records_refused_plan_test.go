@@ -82,7 +82,7 @@ func TestPlanCheckWriteRefusedByInFlightApply(t *testing.T) {
 		Environment: env, DatabaseType: "mysql", DatabaseName: dbn,
 		HasChanges: true, Status: checkStatusCompleted, Conclusion: checkConclusionActionRequired,
 	}
-	stored, err := st.Checks().UpsertPlanResult(ctx, planned, storage.PlanDriftNotEvaluated)
+	stored, err := st.Checks().UpsertPlanResult(ctx, planned, storage.PlanDriftNotEvaluated, storage.UnorderedPlan)
 	require.NoError(t, err)
 	assert.False(t, stored, "the guard must report that it refused the plan write")
 
@@ -181,7 +181,7 @@ func TestCheckConvergesAfterSuccessfulApplyOnMovedHead(t *testing.T) {
 		Environment: env, DatabaseType: "mysql", DatabaseName: dbn,
 		Status: checkStatusCompleted, Conclusion: checkConclusionSuccess,
 	}
-	stored, err := st.Checks().UpsertPlanResult(ctx, refused, storage.PlanDriftNotEvaluated)
+	stored, err := st.Checks().UpsertPlanResult(ctx, refused, storage.PlanDriftNotEvaluated, storage.UnorderedPlan)
 	require.NoError(t, err)
 	require.False(t, stored, "the guard must refuse a plan write while the apply holds the check")
 
@@ -212,7 +212,7 @@ func TestCheckConvergesAfterSuccessfulApplyOnMovedHead(t *testing.T) {
 		Environment: env, DatabaseType: "mysql", DatabaseName: dbn,
 		Status: checkStatusCompleted, Conclusion: checkConclusionSuccess,
 	}
-	stored, err = st.Checks().UpsertPlanResult(ctx, replanned, storage.PlanDriftNotEvaluated)
+	stored, err = st.Checks().UpsertPlanResult(ctx, replanned, storage.PlanDriftNotEvaluated, storage.UnorderedPlan)
 	require.NoError(t, err)
 	require.True(t, stored, "a settled apply must leave the row open to a plan for the current commit")
 

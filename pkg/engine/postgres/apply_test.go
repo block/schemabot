@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"math"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -58,7 +57,6 @@ func TestClassifyRefusal(t *testing.T) {
 				"in-place changes that need ownership",
 				`table "users"`,
 				`GRANT "app_owner" TO "limited" WITH INHERIT TRUE`,
-				"pg_has_role(limited, app_owner, 'USAGE')",
 				"membership must be inheritable",
 			},
 		},
@@ -73,7 +71,6 @@ func TestClassifyRefusal(t *testing.T) {
 			wantReason: "insufficient-privileges",
 			wantDetail: []string{
 				`GRANT "app/owner" TO "evil role"`,
-				"pg_has_role(evil role, app/owner, 'USAGE')",
 				"membership must be inheritable",
 			},
 		},
@@ -148,7 +145,7 @@ func TestClassifyRefusal(t *testing.T) {
 				Unclaimed: []string{"users\npkey1"},
 			},
 			wantReason:    "create-name-mismatch",
-			wantDetail:    []string{`"users/pkey"`, `"users\npkey1"`},
+			wantDetail:    []string{`"users/pkey"`, `U&"users\000apkey1"`},
 			wantNotDetail: []string{"|", "\n"},
 		},
 		{
@@ -705,9 +702,12 @@ func TestQuotedTableBoundsEscapedNames(t *testing.T) {
 	}{
 		{name: "ordinary name", table: "users", want: `"users"`},
 		{name: "maximal plain name", table: longest, want: `"` + longest + `"`},
-		{name: "escapes within the width", table: `us"ers`, want: `"us\"ers"`},
-		{name: "quotes throughout", table: strings.Repeat(`"`, maxIdentifierLength), want: `"` + strings.Repeat(`\"`, 30) + `..."`},
-		{name: "multi-byte runes behind escapes", table: strings.Repeat(`\`, 20) + strings.Repeat("é", 21), want: `"` + strings.Repeat(`\\`, 20) + strings.Repeat("é", 10) + `..."`},
+		{name: "an embedded quote is doubled", table: `us"ers`, want: `"us""ers"`},
+		{name: "a backslash is left as written", table: `back\slash`, want: `"back\slash"`},
+		{name: "quotes throughout", table: strings.Repeat(`"`, maxIdentifierLength), want: `"` + strings.Repeat(`""`, 30) + `..."`},
+		{name: "multi-byte runes behind doubled quotes", table: strings.Repeat(`"`, 20) + strings.Repeat("é", 21), want: `"` + strings.Repeat(`""`, 20) + strings.Repeat("é", 10) + `..."`},
+		{name: "a control character is escaped", table: "a\nb", want: `U&"a\000ab"`},
+		{name: "a byte that is not UTF-8 is escaped", table: "caf\xe9", want: `U&"caf\xe9"`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -720,7 +720,7 @@ func TestQuotedTableBoundsEscapedNames(t *testing.T) {
 	}
 }
 
-// A cut never lands inside an escape sequence, because the kept prefix is
+// A cut never lands between the two quotes that stand for one, because the kept prefix is
 // requoted rather than sliced out of the quoted form, and a width too narrow
 // for anything but the mark still gets the mark, so a cause always shows
 // where a name stood. Every rendering is therefore a well-formed quoted
@@ -733,9 +733,9 @@ func TestBoundedQuoteCutsBetweenEscapes(t *testing.T) {
 		width int
 		want  string
 	}{
-		{name: "fits", ident: `ab"cd`, width: 8, want: `"ab\"cd"`},
+		{name: "fits", ident: `ab"cd`, width: 8, want: `"ab""cd"`},
 		{name: "cut before the escape it cannot fit", ident: `ab"cd`, width: 7, want: `"ab..."`},
-		{name: "cut keeps a whole escape when it fits", ident: `ab"cdef`, width: 9, want: `"ab\"..."`},
+		{name: "cut keeps a whole doubled quote when it fits", ident: `ab"cdef`, width: 9, want: `"ab""..."`},
 		{name: "cut that would land between the halves of an escape", ident: `a"""`, width: 7, want: `"a..."`},
 		{name: "width below the mark still gets the mark", ident: "users", width: 3, want: `"..."`},
 		{name: "empty name", ident: "", width: 2, want: `""`},
@@ -746,8 +746,8 @@ func TestBoundedQuoteCutsBetweenEscapes(t *testing.T) {
 
 			assert.Equal(t, tt.want, got)
 			assert.True(t, utf8.ValidString(got))
-			text, err := strconv.Unquote(got)
-			require.NoError(t, err, "a cut leaves a well-formed quoted string: %s", got)
+			text, err := unquoteName(got)
+			require.NoError(t, err, "a cut leaves a well-formed quoted name: %s", got)
 			kept := strings.TrimSuffix(text, "...")
 			assert.True(t, strings.HasPrefix(tt.ident, kept), "the kept text %q is a prefix of the identifier %q", kept, tt.ident)
 		})
@@ -839,25 +839,32 @@ func TestInvalidIndexNamesCutsTheIndexLast(t *testing.T) {
 // swept as refusals, with the step clauses they can carry, by
 // TestEveryRefusalLeadSurvivesStatusReasonClamp.
 func TestInvalidIndexDetailKeepsItsRemedyLeadInsideTheClamp(t *testing.T) {
-	widest := strings.Repeat(`"`, maxIdentifierLength)
+	for _, fixture := range identifierFixtures() {
+		t.Run(fixture.name, func(t *testing.T) { invalidIndexLeadsInsideTheClamp(t, fixture) })
+	}
+}
+
+func invalidIndexLeadsInsideTheClamp(t *testing.T, fixture identifierFixture) {
+	widest := fixture.ident
 	verdicts := map[string]*executor.InvalidIndexError{
-		"own leftover":                     {Cleanup: executor.ErrBuildLeftInvalidIndex},
-		"own leftover the bound cancelled": {Build: &executor.BudgetError{Cause: executor.CauseStatement, Budget: 36 * time.Hour}, Cleanup: executor.ErrBuildLeftInvalidIndex},
-		"abandoned":                        {Cleanup: executor.ErrAbandonedInvalidIndex},
-		"build in flight":                  {BuilderPID: math.MaxUint32, Cleanup: executor.ErrInvalidIndexBuildInFlight},
-		"builder unobservable":             {Cleanup: executor.ErrInvalidIndexBuilderUnobservable},
-		"on another table":                 {Cleanup: executor.ErrInvalidIndexOnOtherTable},
-		"the server will not drop":         {Cleanup: executor.ErrInvalidIndexNotDroppable},
-		"unproven":                         {Cleanup: errors.New("catalog read failed")},
+		"own leftover":                       {Cleanup: executor.ErrBuildLeftInvalidIndex},
+		"own leftover the bound cancelled":   {Build: &executor.BudgetError{Cause: executor.CauseStatement, Budget: 36 * time.Hour}, Cleanup: executor.ErrBuildLeftInvalidIndex},
+		"own leftover database code refused": {Build: &pgconn.PgError{Code: sqlstateRaiseException}, Cleanup: executor.ErrBuildLeftInvalidIndex},
+		"abandoned":                          {Cleanup: executor.ErrAbandonedInvalidIndex},
+		"build in flight":                    {BuilderPID: math.MaxUint32, Cleanup: executor.ErrInvalidIndexBuildInFlight},
+		"builder unobservable":               {Cleanup: executor.ErrInvalidIndexBuilderUnobservable},
+		"on another table":                   {Cleanup: executor.ErrInvalidIndexOnOtherTable},
+		"the server will not drop":           {Cleanup: executor.ErrInvalidIndexNotDroppable},
+		"unproven":                           {Cleanup: errors.New("catalog read failed")},
 	}
 	for name, verdict := range verdicts {
 		t.Run(name, func(t *testing.T) {
 			verdict.Schema, verdict.Index, verdict.Table = widest, widest, widest
 
 			detail := invalidIndexDetail(verdict)
-			_, remedy := invalidIndexAdvice(verdict, "")
+			_, remedy := invalidIndexAdvice(verdict, nil, "")
 
-			assert.NotContains(t, detail, widest, "no verdict renders an identifier raw")
+			fixture.assertNotRaw(t, detail)
 			lead := clauseSeparator + remedyLead(remedy)
 			at := strings.Index(detail, lead)
 			require.GreaterOrEqual(t, at, 0, detail)
@@ -889,6 +896,14 @@ func TestInvalidIndexRemedyLeadsWithTheInstruction(t *testing.T) {
 				Cleanup: executor.ErrBuildLeftInvalidIndex,
 			},
 			want: "the retry removes it",
+		},
+		{
+			name: "own leftover database code refused",
+			verdict: &executor.InvalidIndexError{
+				Build:   &pgconn.PgError{Code: sqlstateAssertFailure},
+				Cleanup: executor.ErrBuildLeftInvalidIndex,
+			},
+			want: "change the database code that refused it",
 		},
 		{
 			name:    "abandoned",
@@ -925,7 +940,7 @@ func TestInvalidIndexRemedyLeadsWithTheInstruction(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			tt.verdict.Schema, tt.verdict.Index = "public", "orders_ref_idx"
 
-			_, remedy := invalidIndexAdvice(tt.verdict, "")
+			_, remedy := invalidIndexAdvice(tt.verdict, nil, "")
 
 			assert.Equal(t, tt.want, remedyLead(remedy), remedy)
 		})
@@ -1188,6 +1203,9 @@ func TestCatalogAndRowRefusalsNameTheirRemedies(t *testing.T) {
 		{code: executor.CodeDataFault, reason: "data-fault",
 			cause:  `the rows of "users" do not fit the shape the planned statement gives them`,
 			remedy: "correct the data or the statement, then re-plan against the current schema"},
+		{code: executor.CodeResourceExhausted, reason: "resource-exhausted",
+			cause:  `the server ran out of a resource or hit a limit while changing "users"`,
+			remedy: "free the resource or raise the limit, then re-run"},
 		{code: executor.CodeDroppedIndexDrift, reason: "planned-object-drift",
 			cause:  `the index or constraint the planned statement for "users" names changed after planning`,
 			remedy: "re-plan against the current schema"},
@@ -1430,12 +1448,17 @@ const widestCreateSet = math.MaxInt32
 // renders it raw, fails here rather than on an operator's screen: an
 // identifier of legal length is always narrower raw than quoted, so the
 // width check alone cannot tell the two apart, and the detail is also
-// checked for the quoted form itself. The raw-form check discriminates
-// because the fixture is made of quote characters, which quoting escapes: a
-// plain fixture's quoted form would contain the fixture verbatim, so this
-// spelling is what the check relies on.
+// checked for the quoted form itself. The sweep runs once per spelling
+// identifierFixtures returns: the widest for the width check, and a probe
+// whose raw form a quoted rendering can never contain for the raw check.
 func TestEveryRefusalLeadSurvivesStatusReasonClamp(t *testing.T) {
-	widest := strings.Repeat(`"`, maxIdentifierLength)
+	for _, fixture := range identifierFixtures() {
+		t.Run(fixture.name, func(t *testing.T) { sweepRefusalLeads(t, fixture) })
+	}
+}
+
+func sweepRefusalLeads(t *testing.T, fixture identifierFixture) {
+	widest := fixture.ident
 	type sweepCase struct {
 		cause error
 		// pastFirstStep marks a refusal a step after the CREATE TABLE can
@@ -1475,11 +1498,27 @@ func TestEveryRefusalLeadSurvivesStatusReasonClamp(t *testing.T) {
 		"invalid index the rows violate": {cause: &executor.InvalidIndexError{Schema: widest, Index: widest, Table: widest,
 			Build: &pgconn.PgError{Code: "23505"}, Cleanup: executor.ErrBuildLeftInvalidIndex},
 			pastFirstStep: true, namesIndex: true},
+		"invalid index the rows violate, left quarantined": {cause: quarantinedDataFaultLeftover(widest),
+			pastFirstStep: true, namesIndex: true},
+		"invalid index the rows violate, beside another quarantined entry": {cause: mixedDataFaultSweep(widest),
+			pastFirstStep: true, namesIndex: true},
+		"invalid index the rows violate, drop failed after quarantining it": {cause: failedDataFaultDrop(widest, executor.ErrInvalidIndexBuilderUnobservable),
+			pastFirstStep: true, namesIndex: true},
+		"invalid index the rows violate, another build now holds the name": {cause: failedDataFaultDrop(widest, executor.ErrInvalidIndexBuildInFlight),
+			pastFirstStep: true, namesIndex: true},
 		"invalid index the rows violate, not proven its own": {cause: &executor.InvalidIndexError{Schema: widest, Index: widest, Table: widest,
 			Build: &pgconn.PgError{Code: "23505"}, Cleanup: executor.ErrAbandonmentUnproven},
 			pastFirstStep: true, namesIndex: true},
 		"invalid index the server will not drop": {cause: &executor.InvalidIndexError{Schema: widest, Index: widest, Table: widest, Cleanup: executor.ErrInvalidIndexNotDroppable},
 			pastFirstStep: true, namesIndex: true},
+	}
+	for code, message := range map[string]string{
+		"53100": "", "53200": "", "53300": "", "53400": "", "53000": "",
+		"53400 temp_file_limit": "temporary file size exceeds temp_file_limit (2147483647kB)",
+	} {
+		cases["invalid index the server had no resource for, "+code] = sweepCase{cause: &executor.InvalidIndexError{Schema: widest, Index: widest, Table: widest,
+			Build: &pgconn.PgError{Code: code[:5], Message: message}, Cleanup: executor.ErrBuildLeftInvalidIndex},
+			pastFirstStep: true, namesIndex: true}
 	}
 	pastFirstStepCodes := map[executor.Code]bool{
 		executor.CodeCreateCollision:          true,
@@ -1510,7 +1549,7 @@ func TestEveryRefusalLeadSurvivesStatusReasonClamp(t *testing.T) {
 
 				require.NotNil(t, r)
 				require.NotEmpty(t, r.detail)
-				assert.NotContains(t, r.detail, widest, "no refusal renders an identifier raw")
+				fixture.assertNotRaw(t, r.detail)
 				if !tc.typedSentence && !tc.namesIndex {
 					assert.Contains(t, r.detail, quotedTable(widest), "a refusal that names the table renders it quoted and bounded")
 				}
@@ -1674,7 +1713,7 @@ func TestRefusalAfterCommittedCreateStepKeepsOwnRemedy(t *testing.T) {
 			name:       "privilege refusal keeps its provisioning remedy",
 			err:        &preflight.PrivilegeError{Tier: preflight.TierCreateTable, Check: "has_schema_privilege(limited, 'public', 'CREATE')", Grant: `GRANT CREATE ON SCHEMA "public" TO "limited"`},
 			wantReason: "insufficient-privileges",
-			wantRemedy: `provision with: GRANT CREATE ON SCHEMA "public" TO "limited" (verified by: has_schema_privilege(limited, 'public', 'CREATE'))`,
+			wantRemedy: `provision with: GRANT CREATE ON SCHEMA "public" TO "limited"`,
 		},
 		{
 			name:       "refusal without a remedy gets a re-plan",
@@ -1779,6 +1818,19 @@ func TestClassifyApplyFailureDuplicateKey(t *testing.T) {
 	assert.NotContains(t, failure.detail, "ada@example.com")
 }
 
+// A column add on a table at PostgreSQL's column limit meets the same limit
+// on every retry, so the apply ends at once and names how to reclaim the
+// column numbers that dropped columns still hold.
+func TestClassifyApplyFailureTooManyColumns(t *testing.T) {
+	err := fmt.Errorf("execute: %w", &pgconn.PgError{Code: "54011", Message: "tables can have at most 1600 columns"})
+
+	failure := classifyApplyFailure(err, "events", nil)
+
+	assert.False(t, failure.retryable, "the table stays at the limit until someone rebuilds it")
+	assert.Equal(t, `"events", or one of its partitions or child tables, has reached PostgreSQL's limit of 1,600 columns, which counts dropped columns until the table is rebuilt (SQLSTATE 54011); `+
+		`copy whichever table is full into a new one to reclaim them (VACUUM FULL does not), then apply again`, failure.detail)
+}
+
 // Only a failure that a retry cannot clear ends the apply at once. Rows that
 // break a validated constraint stay broken until someone changes them, so
 // the apply fails for good and says to apply again. A lost lock budget and a
@@ -1802,6 +1854,62 @@ func TestClassifyApplyFailureRetriesOnlyWhatARetryCanClear(t *testing.T) {
 	assert.Equal(t, "PostgreSQL schema change failed; see server logs", dropped.detail)
 }
 
+// A trigger or function in the database that raises on the statement, such
+// as an event trigger a DBA installed to guard DDL, raises again on every
+// retry, so the apply ends at once. The detail names the SQLSTATE and the
+// server log, never the message, which is untrusted text.
+func TestClassifyApplyFailureRaisedByDatabaseCode(t *testing.T) {
+	for _, code := range []string{sqlstateRaiseException, sqlstateAssertFailure} {
+		raised := fmt.Errorf("execute: %w", &pgconn.PgError{Code: code, Message: "DROP TABLE is blocked by the DBA policy"})
+
+		failure := classifyApplyFailure(raised, "orders", nil)
+
+		assert.False(t, failure.retryable, code)
+		assert.Equal(t, `a trigger or function in the database refused the statement on "orders" (SQLSTATE `+code+
+			`); its message is in the server log; change or disable it, then apply again`, failure.detail)
+		assert.NotContains(t, failure.detail, "DBA policy")
+	}
+}
+
+// A trigger or function in the database that raises inside a concurrent
+// index build, such as a function an index expression calls, leaves the
+// build's own invalid index. The retry would remove that leftover only to
+// meet the same refusal, so the apply ends at once, and the detail names the
+// SQLSTATE and the code to change rather than promising a retry.
+func TestInvalidIndexBuildRaisedByDatabaseCodeIsTerminal(t *testing.T) {
+	for _, code := range []string{sqlstateRaiseException, sqlstateAssertFailure} {
+		err := fmt.Errorf("execute: %w", &executor.InvalidIndexError{
+			Schema: "public", Index: "orders_total_idx", Table: "orders",
+			Build:   fmt.Errorf("create index: %w", &pgconn.PgError{Code: code, Message: "total must be positive"}),
+			Cleanup: executor.ErrBuildLeftInvalidIndex,
+		})
+		var invalidErr *executor.InvalidIndexError
+		require.ErrorAs(t, err, &invalidErr)
+		require.False(t, invalidErr.Code().Permanent(), "the verdict stays on the operational path")
+
+		assert.False(t, invalidIndexRetryable(invalidErr), code)
+		assert.Equal(t, `this build left its own invalid index "public"."orders_total_idx" on the target after a trigger or function in the database refused it (SQLSTATE `+code+
+			`); change the database code that refused it, or disable it, then apply again; its message is in the server log, and the next apply removes the leftover and rebuilds the index`,
+			invalidIndexDetail(invalidErr))
+	}
+
+	other := &executor.InvalidIndexError{Schema: "public", Index: "orders_total_idx", Table: "orders",
+		Build: &pgconn.PgError{Code: "57014"}, Cleanup: executor.ErrBuildLeftInvalidIndex}
+	assert.True(t, invalidIndexRetryable(other), "any other build cause keeps the retry")
+	abandoned := &executor.InvalidIndexError{Schema: "public", Index: "orders_total_idx", Table: "orders",
+		Build: &pgconn.PgError{Code: sqlstateRaiseException}, Cleanup: executor.ErrAbandonedInvalidIndex}
+	assert.True(t, invalidIndexRetryable(abandoned), "only the build's own leftover carries the refusal")
+}
+
+// A failure no classifier recognizes stays retryable and names the server's
+// SQLSTATE when it has one, never the server's message.
+func TestClassifyApplyFailureNamesAnUnclassifiedSQLSTATE(t *testing.T) {
+	failure := classifyApplyFailure(fmt.Errorf("execute: %w", &pgconn.PgError{Code: "XX000", Message: "internal detail"}), "orders", nil)
+
+	assert.True(t, failure.retryable)
+	assert.Equal(t, "PostgreSQL schema change failed (SQLSTATE XX000); see server logs", failure.detail)
+}
+
 // A statement the server refuses for a missing grant, such as a foreign key
 // whose referenced table the engine role cannot reference, says a grant is
 // missing instead of reporting a generic failure.
@@ -1812,6 +1920,62 @@ func TestClassifyApplyFailureMissingGrant(t *testing.T) {
 
 	assert.True(t, failure.retryable)
 	assert.Equal(t, `the engine role lacks a privilege the statement on "orders" needs, such as REFERENCES on the table a foreign key references; the server log names it; grant it, then retry`, failure.detail)
+}
+
+// A statement the server refuses because other objects depend on what it
+// drops, such as a column a publication names, ends the apply at
+// once: the dependency stays until someone removes it, so retrying cannot
+// clear it. The detail names the dependents the server lists, on one line
+// and cut when the list runs long, since the owner cannot read the server
+// log.
+func TestClassifyApplyFailureDependentObjects(t *testing.T) {
+	refusal := func(detail string) error {
+		return fmt.Errorf("drop column: %w", &pgconn.PgError{
+			Code:    "2BP01",
+			Message: `cannot drop column amt of table orders because other objects depend on it`,
+			Detail:  detail,
+		})
+	}
+
+	t.Run("names the dependents", func(t *testing.T) {
+		failure := classifyApplyFailure(refusal("publication of table orders in publication orders_pub depends on column amt of table orders\nview order_totals depends on column amt of table orders"), "orders", nil)
+		assert.False(t, failure.retryable, "the dependency stays until someone removes it")
+		assert.Equal(t, `other objects depend on what the statement on "orders" drops: publication of table orders in publication orders_pub depends on column amt of table orders, view order_totals depends on column amt of table orders; remove the dependency, then apply again`, failure.detail)
+	})
+
+	t.Run("cuts a long list", func(t *testing.T) {
+		failure := classifyApplyFailure(refusal(strings.Repeat("view v depends on column amt of table orders\n", 20)), "orders", nil)
+		assert.Contains(t, failure.detail, "…; remove the dependency, then apply again")
+		assert.Less(t, len([]rune(failure.detail)), maxDependentObjectsDetailLen+120)
+	})
+
+	t.Run("points at the server log without a list", func(t *testing.T) {
+		failure := classifyApplyFailure(refusal(""), "orders", nil)
+		assert.False(t, failure.retryable)
+		assert.Equal(t, `other objects depend on what the statement on "orders" drops, such as a publication that names the column; the server log names them; remove the dependency, then apply again`, failure.detail)
+	})
+}
+
+// The server log carries the objects a dependent-objects or privilege
+// refusal names, which the operator-facing detail leaves out, and never a
+// constraint violation's DETAIL, which quotes row values.
+func TestCatalogErrorLogAttrs(t *testing.T) {
+	dependents := fmt.Errorf("drop column: %w", &pgconn.PgError{
+		Code:   "2BP01",
+		Detail: `publication of table orders in publication orders_pub depends on column amt of table orders`,
+		Hint:   `Use DROP ... CASCADE to drop the dependent objects too.`,
+	})
+	assert.Equal(t, []any{
+		"server_detail", `publication of table orders in publication orders_pub depends on column amt of table orders`,
+		"server_hint", `Use DROP ... CASCADE to drop the dependent objects too.`,
+	}, catalogErrorLogAttrs(dependents))
+
+	grant := &pgconn.PgError{Code: "42501"}
+	assert.Empty(t, catalogErrorLogAttrs(grant), "a refusal with no DETAIL or HINT logs neither")
+
+	duplicate := &pgconn.PgError{Code: "23505", Detail: `Key (email)=(ada@example.com) is duplicated.`}
+	assert.Nil(t, catalogErrorLogAttrs(duplicate))
+	assert.Nil(t, catalogErrorLogAttrs(errors.New("connection reset")))
 }
 
 func TestProgressResultReportsCreateSequenceLength(t *testing.T) {
@@ -1833,6 +1997,18 @@ func newTestTracker(t *testing.T) *progress.Tracker {
 	return tracker
 }
 
+// claimTracked claims a progress entry for key the way Apply does, failing the
+// test if the claim is refused. A claim that would have to wait for a running
+// entry fails once backgroundApplyDeadline passes rather than hanging.
+func claimTracked(t *testing.T, eng *Engine, key string, result *engine.ProgressResult, tracker *progress.Tracker, logger *slog.Logger, shape buildShape, cancelApply context.CancelFunc, owner string) chan struct{} {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), backgroundApplyDeadline)
+	defer cancel()
+	done, err := eng.claimProgress(ctx, key, result, tracker, logger, shape, cancelApply, owner)
+	require.NoError(t, err)
+	return done
+}
+
 // TestProgressReportsExecutorStepPosition proves a poll during execution
 // reads the step the executor is running from the pg-sprite tracker — not
 // the first-step position the engine recorded at accept — and carries that
@@ -1842,7 +2018,7 @@ func TestProgressReportsExecutorStepPosition(t *testing.T) {
 	eng := New()
 	change := nativeApply{namespace: "public", table: "widgets", sql: "CREATE TABLE public.widgets (id bigint PRIMARY KEY)", steps: 3}
 	tracker := newTestTracker(t)
-	eng.claimProgress("task-a", progressResult(engine.StateRunning, "preflight", time.Now(), change, ""), tracker, slog.Default(), buildShape{}, nil, "")
+	claimTracked(t, eng, "task-a", progressResult(engine.StateRunning, "preflight", time.Now(), change, ""), tracker, slog.Default(), buildShape{}, nil, "")
 	req := &engine.ProgressRequest{ResumeState: &engine.ResumeState{MigrationContext: "task-a"}}
 
 	before, err := eng.Progress(t.Context(), req)
@@ -1878,7 +2054,7 @@ func TestProgressMetadataIsStableWhilePositionIsUnchanged(t *testing.T) {
 	tracker := newTestTracker(t)
 	tracker.Start(3, progress.OperationAdmitting)
 	tracker.StartStep(2, progress.OperationBrief, "CREATE INDEX widgets_name_idx ON public.widgets (name)")
-	eng.claimProgress("task-a", progressResult(engine.StateRunning, "preflight", time.Now().Add(-time.Minute), change, ""), tracker, slog.Default(), buildShape{}, nil, "")
+	claimTracked(t, eng, "task-a", progressResult(engine.StateRunning, "preflight", time.Now().Add(-time.Minute), change, ""), tracker, slog.Default(), buildShape{}, nil, "")
 	req := &engine.ProgressRequest{ResumeState: &engine.ResumeState{MigrationContext: "task-a"}}
 
 	first, err := eng.Progress(t.Context(), req)
@@ -1925,7 +2101,7 @@ func TestPublishProgressKeepsTerminalPositionAsPublished(t *testing.T) {
 	eng := New()
 	change := nativeApply{namespace: "public", table: "widgets", sql: "CREATE TABLE public.widgets (id bigint PRIMARY KEY)", steps: 2}
 	tracker := newTestTracker(t)
-	eng.claimProgress("task-a", progressResult(engine.StateRunning, "preflight", time.Now(), change, ""), tracker, slog.Default(), buildShape{}, nil, "")
+	claimTracked(t, eng, "task-a", progressResult(engine.StateRunning, "preflight", time.Now(), change, ""), tracker, slog.Default(), buildShape{}, nil, "")
 	tracker.Start(2, progress.OperationAdmitting)
 	tracker.StartStep(2, progress.OperationBrief, "CREATE INDEX widgets_name_idx ON public.widgets (name)")
 	tracker.Finish(errors.New("boom"))
@@ -1958,6 +2134,10 @@ type scriptedExecutor struct {
 	released    chan struct{}
 	releaseOnce sync.Once
 	run         func(tracker *progress.Tracker) error
+	// ended, when set, is what the executor returns when the drive's
+	// context ends while it is parked; otherwise it returns the context's
+	// error.
+	ended func(ctxErr error) error
 }
 
 // applyEnvelope is what the drive handed the executor: the change as the
@@ -1986,6 +2166,9 @@ func (s *scriptedExecutor) execute(ctx context.Context, _ targetConn, change nat
 	select {
 	case <-s.released:
 	case <-ctx.Done():
+		if s.ended != nil {
+			return s.ended(ctx.Err())
+		}
 		return ctx.Err()
 	}
 	return s.run(tracker)
@@ -2344,7 +2527,8 @@ func TestCancelOfAValidationNamesItsBound(t *testing.T) {
 	_, err = eng.Cancel(t.Context(), &engine.ControlRequest{ResumeState: &engine.ResumeState{MigrationContext: key}})
 	require.Error(t, err)
 	assert.True(t, engine.IsUnsupportedOperation(err))
-	assert.Equal(t, "cancel is supported for PostgreSQL index builds only: this constraint validation ends on its own within 1d (validate_max_duration), and leaves the constraint NOT VALID if the scan does not finish", err.Error())
+	assert.True(t, engine.DeclinesRunningStepOnly(err), "the decline speaks for the running validation, so a queued step can still be cancelled")
+	assert.Equal(t, "a running constraint validation cannot be cancelled: it ends on its own within 1d (validate_max_duration), and leaves the constraint NOT VALID if the scan does not finish", err.Error())
 	assert.Equal(t, engine.StateRunning, pollProgress(t, eng, key).State, "a refused cancel leaves the validation running")
 
 	ctx, cancel := context.WithTimeout(t.Context(), backgroundApplyDeadline)
@@ -2468,7 +2652,7 @@ func TestProgressReadsTheTrackerOutsideTheEngineLock(t *testing.T) {
 	session := &blockingProgressSession{started: make(chan struct{}), release: make(chan struct{})}
 	tracker.SetConcurrentBuild(session, 42)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	eng.claimProgress("task-a", progressResult(engine.StateRunning, "preflight", time.Now(), change, ""), tracker, logger, buildShape{}, nil, "")
+	claimTracked(t, eng, "task-a", progressResult(engine.StateRunning, "preflight", time.Now(), change, ""), tracker, logger, buildShape{}, nil, "")
 
 	polled := make(chan error, 1)
 	go func() {
@@ -2484,7 +2668,7 @@ func TestProgressReadsTheTrackerOutsideTheEngineLock(t *testing.T) {
 	claimed := make(chan struct{})
 	go func() {
 		defer close(claimed)
-		eng.claimProgress("task-b", progressResult(engine.StateRunning, "preflight", time.Now(), change, ""), newTestTracker(t), logger, buildShape{}, nil, "")
+		claimTracked(t, eng, "task-b", progressResult(engine.StateRunning, "preflight", time.Now(), change, ""), newTestTracker(t), logger, buildShape{}, nil, "")
 		eng.publishProgress("task-b", progressResult(engine.StateCompleted, "completed", time.Now(), change, ""), logger)
 	}()
 	select {
@@ -2510,7 +2694,7 @@ func TestProgressNeverReadsTheTrackerForATerminalApply(t *testing.T) {
 	eng := New()
 	change := nativeApply{namespace: "public", table: "widgets", sql: "CREATE TABLE public.widgets (id bigint PRIMARY KEY)", steps: 2}
 	tracker, session := activeBuildTracker(t, errors.New("progress view unavailable"))
-	eng.claimProgress("task-a", progressResult(engine.StateRunning, "preflight", time.Now(), change, ""), tracker, slog.Default(), buildShape{}, nil, "")
+	claimTracked(t, eng, "task-a", progressResult(engine.StateRunning, "preflight", time.Now(), change, ""), tracker, slog.Default(), buildShape{}, nil, "")
 	terminal := progressResult(engine.StateFailed, "failed", time.Now(), change, "detail")
 	terminal.Metadata["step"] = "2"
 	eng.publishProgress("task-a", terminal, slog.Default())
@@ -2614,7 +2798,7 @@ func claimRunningIndexBuild(t *testing.T, eng *Engine, session *publishedIndexPr
 	tracker.StartStep(2, progress.OperationConcurrentIndex, "CREATE INDEX CONCURRENTLY widgets_name_idx ON public.widgets (name)")
 	tracker.SetAttempt(3)
 	tracker.SetConcurrentBuild(session, 42)
-	eng.claimProgress("task-a", progressResult(engine.StateRunning, "running", time.Now(), change, ""), tracker, slog.Default(), buildShape{}, nil, "")
+	claimTracked(t, eng, "task-a", progressResult(engine.StateRunning, "running", time.Now(), change, ""), tracker, slog.Default(), buildShape{}, nil, "")
 	return tracker
 }
 
@@ -2788,7 +2972,7 @@ func TestPartitionedBuildReportsEachPartitionsOwnPercent(t *testing.T) {
 	tracker.Start(3, progress.OperationBrief)
 	tracker.StartStep(2, progress.OperationConcurrentIndex, "CREATE INDEX CONCURRENTLY events_2025_kind_idx ON public.events_2025 (kind)")
 	tracker.SetConcurrentBuild(&publishedIndexProgressSession{row: &first}, 42)
-	eng.claimProgress("task-a", progressResult(engine.StateRunning, "running", time.Now(), change, ""), tracker, slog.Default(), change.buildShape(eng.validateMaxDuration), nil, "")
+	claimTracked(t, eng, "task-a", progressResult(engine.StateRunning, "running", time.Now(), change, ""), tracker, slog.Default(), change.buildShape(eng.validateMaxDuration), nil, "")
 	got := pollRunningIndexBuild(t, eng)
 	require.Equal(t, "2", got.Metadata["step"])
 	require.Equal(t, "21.88", got.Metadata["percent"])
@@ -2865,7 +3049,11 @@ func TestProgressStraddlingAReclaimDoesNotFloorToTheRetiredRecord(t *testing.T) 
 	session.row = &heapScan
 	session.onRead = func() {
 		session.onRead = nil
-		eng.claimProgress("task-a", progressResult(engine.StateRunning, "running", time.Now(), change, ""), tracker, slog.Default(), buildShape{}, nil, "")
+		// The first drive exits before the same identity is claimed again.
+		eng.mu.Lock()
+		close(eng.progress["task-a"].done)
+		eng.mu.Unlock()
+		claimTracked(t, eng, "task-a", progressResult(engine.StateRunning, "running", time.Now(), change, ""), tracker, slog.Default(), buildShape{}, nil, "")
 	}
 	got := pollRunningIndexBuild(t, eng)
 	assert.Equal(t, engine.StateRunning, got.State)
@@ -3023,7 +3211,7 @@ func TestProgressAnswersLastKnownPositionWhenTrackerReadFails(t *testing.T) {
 	tracker, _ := activeBuildTracker(t, errors.New("connection reset by peer"))
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logs, nil))
-	eng.claimProgress("task-a", progressResult(engine.StateRunning, "preflight", time.Now(), change, ""), tracker, logger, buildShape{}, nil, "")
+	claimTracked(t, eng, "task-a", progressResult(engine.StateRunning, "preflight", time.Now(), change, ""), tracker, logger, buildShape{}, nil, "")
 
 	got, err := eng.Progress(t.Context(), &engine.ProgressRequest{ResumeState: &engine.ResumeState{MigrationContext: "task-a"}})
 
@@ -3505,7 +3693,7 @@ func TestCancelledIndexCleanupDetailSanitizesIdentifier(t *testing.T) {
 		dropped: []executor.DroppedIndex{{Schema: "public", Index: "pgsprite_abandoned_42", IndexOID: 42}},
 	}
 
-	assert.Equal(t, `Concurrent index build cancelled; invalid index "public"."users/email\nidx" was removed`, cancelledIndexCleanupDetail(err))
+	assert.Equal(t, `Concurrent index build cancelled; invalid index "public".U&"users/email\000aidx" was removed`, cancelledIndexCleanupDetail(err))
 }
 
 func TestBuildIndexConcurrentlyCleansUpCancelledBuildWithUnobservableBuilder(t *testing.T) {
@@ -4012,6 +4200,17 @@ func TestRecoveryFailureDetailNamesTheAbandonedIndex(t *testing.T) {
 		assert.Equal(t, executor.CodeInvalidIndexUnproven, got.Code())
 	})
 
+	t.Run("a rebuild that fails on the table's rows keeps its own detail unprefixed", func(t *testing.T) {
+		rows := &executor.InvalidIndexError{Schema: "public", Index: "orders_ref_idx", Table: "orders",
+			Build: &pgconn.PgError{Code: "23505"}, Cleanup: executor.ErrBuildLeftInvalidIndex}
+		err := wrap(&dataFaultIndexCleanupError{err: rows, verdict: rows, cleaned: true,
+			dropped: []executor.DroppedIndex{{Schema: "public", Index: "pgsprite_abandoned_42", IndexOID: 42}}})
+		r := classifyRefusal(err, "orders")
+		require.NotNil(t, r)
+		detail := recoveryContextDetail(err, r.detail)
+		assert.Equal(t, `index "public"."orders_ref_idx" was not built: rows duplicate its key (23505), and its invalid leftover was dropped; correct the rows, then re-run`, detail)
+	})
+
 	t.Run("a failure outside any recovery is left alone", func(t *testing.T) {
 		detail := recoveryContextDetail(errors.New("connection reset"), "PostgreSQL schema change failed; see server logs")
 		assert.Equal(t, "PostgreSQL schema change failed; see server logs", detail)
@@ -4026,7 +4225,7 @@ func TestRecoveryFailureDetailNamesTheAbandonedIndex(t *testing.T) {
 func TestProgressIsKeyedToTheRequestingApply(t *testing.T) {
 	eng := New()
 	change := nativeApply{namespace: "public", table: "t_a", sql: "ALTER TABLE public.t_a ADD COLUMN a text"}
-	eng.claimProgress("task-a", progressResult(engine.StateCompleted, "completed", time.Now(), change, ""), newTestTracker(t), slog.Default(), buildShape{}, nil, "")
+	claimTracked(t, eng, "task-a", progressResult(engine.StateCompleted, "completed", time.Now(), change, ""), newTestTracker(t), slog.Default(), buildShape{}, nil, "")
 
 	tracked, err := eng.Progress(t.Context(), &engine.ProgressRequest{
 		ResumeState: &engine.ResumeState{MigrationContext: "task-a"},
@@ -4060,8 +4259,8 @@ func TestConcurrentAppliesEachAnswerForTheirOwnWork(t *testing.T) {
 	eng := New()
 	changeA := nativeApply{namespace: "public", table: "t_a", sql: "ALTER TABLE public.t_a ADD COLUMN a text"}
 	changeB := nativeApply{namespace: "public", table: "t_b", sql: "ALTER TABLE public.t_b ADD COLUMN b text"}
-	eng.claimProgress("task-a", progressResult(engine.StateRunning, "preflight", time.Now(), changeA, ""), newTestTracker(t), slog.Default(), buildShape{}, nil, "")
-	eng.claimProgress("task-b", progressResult(engine.StateRunning, "preflight", time.Now(), changeB, ""), newTestTracker(t), slog.Default(), buildShape{}, nil, "")
+	claimTracked(t, eng, "task-a", progressResult(engine.StateRunning, "preflight", time.Now(), changeA, ""), newTestTracker(t), slog.Default(), buildShape{}, nil, "")
+	claimTracked(t, eng, "task-b", progressResult(engine.StateRunning, "preflight", time.Now(), changeB, ""), newTestTracker(t), slog.Default(), buildShape{}, nil, "")
 
 	first, err := eng.Progress(t.Context(), &engine.ProgressRequest{
 		ResumeState: &engine.ResumeState{MigrationContext: "task-a"},
@@ -4089,10 +4288,10 @@ func TestClaimProgressRetiresSettledApplies(t *testing.T) {
 	settled := nativeApply{namespace: "public", table: "t_settled", sql: "ALTER TABLE public.t_settled ADD COLUMN a text"}
 	running := nativeApply{namespace: "public", table: "t_running", sql: "ALTER TABLE public.t_running ADD COLUMN b text"}
 	fresh := nativeApply{namespace: "public", table: "t_fresh", sql: "ALTER TABLE public.t_fresh ADD COLUMN c text"}
-	eng.claimProgress("task-settled", progressResult(engine.StateCompleted, "completed", time.Now(), settled, ""), newTestTracker(t), slog.Default(), buildShape{}, nil, "")
-	eng.claimProgress("task-running", progressResult(engine.StateRunning, "preflight", time.Now(), running, ""), newTestTracker(t), slog.Default(), buildShape{}, nil, "")
+	claimTracked(t, eng, "task-settled", progressResult(engine.StateCompleted, "completed", time.Now(), settled, ""), newTestTracker(t), slog.Default(), buildShape{}, nil, "")
+	claimTracked(t, eng, "task-running", progressResult(engine.StateRunning, "preflight", time.Now(), running, ""), newTestTracker(t), slog.Default(), buildShape{}, nil, "")
 
-	eng.claimProgress("task-fresh", progressResult(engine.StateRunning, "preflight", time.Now(), fresh, ""), newTestTracker(t), slog.Default(), buildShape{}, nil, "")
+	claimTracked(t, eng, "task-fresh", progressResult(engine.StateRunning, "preflight", time.Now(), fresh, ""), newTestTracker(t), slog.Default(), buildShape{}, nil, "")
 
 	retired, err := eng.Progress(t.Context(), &engine.ProgressRequest{
 		ResumeState: &engine.ResumeState{MigrationContext: "task-settled"},
@@ -4118,7 +4317,7 @@ func TestUntrackedApplyProgressIsDiscarded(t *testing.T) {
 	eng := New()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	changeB := nativeApply{namespace: "public", table: "t_b", sql: "ALTER TABLE public.t_b ADD COLUMN b text"}
-	eng.claimProgress("task-b", progressResult(engine.StateRunning, "preflight", time.Now(), changeB, ""), newTestTracker(t), slog.Default(), buildShape{}, nil, "")
+	claimTracked(t, eng, "task-b", progressResult(engine.StateRunning, "preflight", time.Now(), changeB, ""), newTestTracker(t), slog.Default(), buildShape{}, nil, "")
 
 	changeA := nativeApply{namespace: "public", table: "t_a", sql: "ALTER TABLE public.t_a ADD COLUMN a text"}
 	eng.publishProgress("task-a", progressResult(engine.StateCompleted, "completed", time.Now(), changeA, ""), logger)
@@ -4146,8 +4345,8 @@ func TestDrainStopsTrackingEverySchemaChange(t *testing.T) {
 	eng := New()
 	changeA := nativeApply{namespace: "public", table: "t_a", sql: "ALTER TABLE public.t_a ADD COLUMN a text"}
 	changeB := nativeApply{namespace: "public", table: "t_b", sql: "ALTER TABLE public.t_b ADD COLUMN b text"}
-	close(eng.claimProgress("task-a", progressResult(engine.StateCompleted, "completed", time.Now(), changeA, ""), newTestTracker(t), slog.Default(), buildShape{}, nil, ""))
-	close(eng.claimProgress("task-b", progressResult(engine.StateRunning, "preflight", time.Now(), changeB, ""), newTestTracker(t), slog.Default(), buildShape{}, nil, ""))
+	close(claimTracked(t, eng, "task-a", progressResult(engine.StateCompleted, "completed", time.Now(), changeA, ""), newTestTracker(t), slog.Default(), buildShape{}, nil, ""))
+	close(claimTracked(t, eng, "task-b", progressResult(engine.StateRunning, "preflight", time.Now(), changeB, ""), newTestTracker(t), slog.Default(), buildShape{}, nil, ""))
 
 	eng.Drain()
 
@@ -4454,4 +4653,220 @@ func TestTableTooLargeRefusalReadsInBinaryUnits(t *testing.T) {
 
 	r = tableTooLargeRefusal(&preflight.SizeError{TotalBytes: 1073741825, LimitBytes: 1073741824})
 	assert.Equal(t, "the table is 1073741825 bytes with its indexes, over the 1073741824 bytes limit SchemaBot sets for a native-safe apply, not a PostgreSQL limit", r.cause)
+}
+
+// quarantinedDataFaultLeftover is a unique build that failed on duplicate
+// rows and whose invalid leftover the cleanup quarantined but the server
+// would not drop concurrently, the longest data-fault wording, with every
+// identifier set to name.
+func quarantinedDataFaultLeftover(name string) error {
+	verdict := &executor.InvalidIndexError{Schema: name, Index: name, Table: name,
+		Build: &pgconn.PgError{Code: "23505"}, Cleanup: executor.ErrBuildLeftInvalidIndex}
+	return &dataFaultIndexCleanupError{err: verdict, verdict: verdict, cleaned: true,
+		skipped: []executor.QuarantinedIndex{{Schema: name, Index: "pgsprite_abandoned_42", IndexOID: 42}}}
+}
+
+// mixedDataFaultSweep is quarantinedDataFaultLeftover where the sweep also
+// dropped another entry, so the wording cannot say which one was the build's.
+func mixedDataFaultSweep(name string) error {
+	cleanup := func() *dataFaultIndexCleanupError {
+		target := &dataFaultIndexCleanupError{}
+		_ = errors.As(quarantinedDataFaultLeftover(name), &target)
+		return target
+	}()
+	cleanup.dropped = []executor.DroppedIndex{{Schema: name, Index: "pgsprite_abandoned_41", IndexOID: 41}}
+	return cleanup
+}
+
+// failedDataFaultDrop is a unique build that failed on duplicate rows whose
+// cleanup quarantined the leftover under name and then failed to drop it.
+func failedDataFaultDrop(name string, found error) error {
+	verdict := &executor.InvalidIndexError{Schema: name, Index: name, Table: name,
+		Build: &pgconn.PgError{Code: "23505"}, Cleanup: executor.ErrBuildLeftInvalidIndex}
+	return &dataFaultIndexCleanupError{err: verdict, verdict: verdict,
+		existing: &executor.InvalidIndexError{Schema: name, Index: name, Table: name, Cleanup: found}}
+}
+
+// A concurrent build that fails because the server ran out of a resource, or
+// hit a configured limit, fails the same way on every rerun, so the apply is
+// refused at once and names the resource as the fix. The leftover stays for
+// the rerun's recovery to remove: the engine sends no more work to a server
+// short of a resource.
+func TestClassifyRefusalNamesAResourceExhaustedIndexBuild(t *testing.T) {
+	const remedyRest = `, then re-run; the rerun removes the invalid index once it proves no build holds it`
+	for name, tc := range map[string]struct {
+		build   error
+		cleanup error
+		detail  string
+	}{
+		"disk full, own leftover": {
+			build: &pgconn.PgError{Code: "53100", Message: `could not extend file "base/16384/16390": No space left on device`}, cleanup: executor.ErrBuildLeftInvalidIndex,
+			detail: `index "public"."users_email_idx" was not built: the server ran out of disk or shared memory space (53100), and its invalid leftover is still checked on every write; ` +
+				`free disk space or shared memory on the server` + remedyRest,
+		},
+		"disk full, leftover not proven its own": {
+			build: &pgconn.PgError{Code: "53100"}, cleanup: executor.ErrAbandonmentUnproven,
+			detail: `index "public"."users_email_idx" was not built: the server ran out of disk or shared memory space (53100), and an invalid index not proven its own holds the name; ` +
+				`free disk space or shared memory on the server` + remedyRest,
+		},
+		"out of memory": {
+			build: &pgconn.PgError{Code: "53200"}, cleanup: executor.ErrBuildLeftInvalidIndex,
+			detail: `index "public"."users_email_idx" was not built: the server ran out of memory or locks (53200), and its invalid leftover is still checked on every write; ` +
+				`lower maintenance_work_mem or raise max_locks_per_transaction, which takes a restart` + remedyRest,
+		},
+		"no connection slot": {
+			build: &pgconn.PgError{Code: "53300"}, cleanup: executor.ErrBuildLeftInvalidIndex,
+			detail: `index "public"."users_email_idx" was not built: the server had no connection slot left (53300), and its invalid leftover is still checked on every write; ` +
+				`free connection slots or raise max_connections, which takes a restart` + remedyRest,
+		},
+		"temp_file_limit is named with its value": {
+			build: &pgconn.PgError{Code: "53400", Message: "temporary file size exceeds temp_file_limit (8192kB)"}, cleanup: executor.ErrBuildLeftInvalidIndex,
+			detail: `index "public"."users_email_idx" was not built: the build hit temp_file_limit of 8192kB (53400), and its invalid leftover is still checked on every write; ` +
+				`raise temp_file_limit` + remedyRest,
+		},
+		"a configured limit raised with other text renders none of it": {
+			build: &pgconn.PgError{Code: "53400", Message: "row value secret@example.com exceeds limit"}, cleanup: executor.ErrBuildLeftInvalidIndex,
+			detail: `index "public"."users_email_idx" was not built: a setting or an index function hit a limit (53400), and its invalid leftover is still checked on every write; ` +
+				`raise the setting or fix the function` + remedyRest,
+		},
+		"a temp_file_limit lookalike carrying text renders none of it": {
+			build: &pgconn.PgError{Code: "53400", Message: "temporary file size exceeds temp_file_limit (secret@example.com kB)"}, cleanup: executor.ErrBuildLeftInvalidIndex,
+			detail: `index "public"."users_email_idx" was not built: a setting or an index function hit a limit (53400), and its invalid leftover is still checked on every write; ` +
+				`raise the setting or fix the function` + remedyRest,
+		},
+		"configured limit without a message": {
+			build: &pgconn.PgError{Code: "53400"}, cleanup: executor.ErrBuildLeftInvalidIndex,
+			detail: `index "public"."users_email_idx" was not built: a setting or an index function hit a limit (53400), and its invalid leftover is still checked on every write; ` +
+				`raise the setting or fix the function` + remedyRest,
+		},
+		"another insufficient resource": {
+			build: &pgconn.PgError{Code: "53000"}, cleanup: executor.ErrBuildLeftInvalidIndex,
+			detail: `index "public"."users_email_idx" was not built: the server ran out of a resource or hit a limit (53000), and its invalid leftover is still checked on every write; ` +
+				`free the resource or raise the limit` + remedyRest,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			verdict := &executor.InvalidIndexError{Schema: "public", Index: "users_email_idx", Table: "users",
+				Build: tc.build, Cleanup: tc.cleanup}
+			require.Equal(t, executor.CodeResourceExhausted, verdict.Code())
+
+			r := classifyRefusal(verdict, "users")
+			require.NotNil(t, r)
+			assert.Equal(t, "resource-exhausted", r.reason)
+			assert.Equal(t, tc.detail, r.detail)
+			assert.NotContains(t, r.detail, "base/16384", "a disk-full path is never rendered")
+			assert.NotContains(t, r.detail, "secret", "no text a function raised is rendered")
+		})
+	}
+}
+
+// A unique build that fails on duplicate rows leaves an invalid index that
+// PostgreSQL still maintains on every write, so it rejects writes that
+// duplicate its key although the live schema declares no such rule. The
+// engine drops that leftover right away through pg-sprite's proven drop,
+// detached from the apply under its own bound, and the refusal says what
+// became of it; a leftover the build did not prove its own is never touched.
+func TestBuildIndexConcurrentlyDropsTheIndexADataFaultLeft(t *testing.T) {
+	duplicate := &pgconn.PgError{Code: "23505"}
+	expression := &pgconn.PgError{Code: "22012"}
+	own := func(build error) *executor.InvalidIndexError {
+		return &executor.InvalidIndexError{Schema: "public", Index: "users_email_idx", Table: "users",
+			Build: build, Cleanup: executor.ErrBuildLeftInvalidIndex}
+	}
+	for name, tc := range map[string]struct {
+		verdict *executor.InvalidIndexError
+		drop    dropScript
+		drops   int
+		detail  string
+	}{
+		"dropped": {
+			verdict: own(duplicate), drop: droppedOneIndex, drops: 1,
+			detail: `index "public"."users_email_idx" was not built: rows duplicate its key (23505), and its invalid leftover was dropped; correct the rows, then re-run`,
+		},
+		"dropped after an expression failed on a row": {
+			verdict: own(expression), drop: droppedOneIndex, drops: 1,
+			detail: `index "public"."users_email_idx" was not built: the rows violate it (22012), and its invalid leftover was dropped; correct the rows, then re-run`,
+		},
+		"already gone": {
+			verdict: own(duplicate), drop: droppedNothing, drops: 1,
+			detail: `index "public"."users_email_idx" was not built: rows duplicate its key (23505), and its invalid leftover was already gone; correct the rows, then re-run`,
+		},
+		"stepped over older debris": {
+			verdict: own(duplicate), drops: 1,
+			drop: func() (executor.IndexRecoveryReport, error) {
+				return executor.IndexRecoveryReport{Skipped: []executor.QuarantinedIndex{
+					{Schema: "public", Index: "pgsprite_abandoned_42", IndexOID: 42}}}, nil
+			},
+			detail: `index "public"."users_email_idx" was not built: rows duplicate its key (23505), and older invalid indexes stay quarantined; ` +
+				`an operator must drop them, named "public"."pgsprite_abandoned_42", since the server refuses to drop them concurrently (see the PostgreSQL invalid-index recovery guidance), then correct the rows and re-run`,
+		},
+		"dropped one entry and stepped over another": {
+			verdict: own(duplicate), drops: 1,
+			drop: func() (executor.IndexRecoveryReport, error) {
+				return executor.IndexRecoveryReport{
+					Dropped: []executor.DroppedIndex{{Schema: "public", Index: "pgsprite_abandoned_41", IndexOID: 41}},
+					Skipped: []executor.QuarantinedIndex{{Schema: "public", Index: "pgsprite_abandoned_42", IndexOID: 42}},
+				}, nil
+			},
+			detail: `index "public"."users_email_idx" was not built: rows duplicate its key (23505), and invalid indexes the server refuses to drop concurrently stay quarantined; ` +
+				`an operator must drop them, named "public"."pgsprite_abandoned_42" (see the PostgreSQL invalid-index recovery guidance), then correct the rows and re-run`,
+		},
+		"drop failed after quarantining the leftover": {
+			verdict: own(duplicate), drops: 1,
+			drop: dropFailed(&executor.InvalidIndexError{Schema: "public", Index: "pgsprite_abandoned_42", Table: "users",
+				Cleanup: executor.ErrInvalidIndexBuilderUnobservable}),
+			detail: `index "public"."users_email_idx" was not built: rows duplicate its key (23505), and its invalid leftover still rejects writes that duplicate its key; ` +
+				`an operator must drop it, named "public"."pgsprite_abandoned_42" (see the PostgreSQL invalid-index recovery guidance), then correct the rows and re-run`,
+		},
+		"another build now holds the name": {
+			verdict: own(duplicate), drops: 1,
+			drop: dropFailed(&executor.InvalidIndexError{Schema: "public", Index: "users_email_idx", Table: "users",
+				BuilderPID: 7, Cleanup: executor.ErrInvalidIndexBuildInFlight}),
+			detail: `index "public"."users_email_idx" was not built: rows duplicate its key (23505), and another build now holds the name; ` +
+				`correct the rows, then re-run once that build ends; leave its index, "public"."users_email_idx", alone`,
+		},
+		"drop failed without saying where the leftover is": {
+			verdict: own(duplicate), drop: dropFailed(errors.New("lock not granted")), drops: 1,
+			detail: `index "public"."users_email_idx" was not built: rows duplicate its key (23505), and its invalid leftover still rejects writes that duplicate its key; ` +
+				`an operator must drop it, under this name or a pgsprite_abandoned_<oid> name (see the PostgreSQL invalid-index recovery guidance), then correct the rows and re-run`,
+		},
+		"not proven its own": {
+			verdict: &executor.InvalidIndexError{Schema: "public", Index: "users_email_idx", Table: "users",
+				Build: duplicate, Cleanup: executor.ErrAbandonmentUnproven},
+			detail: `index "public"."users_email_idx" was not built: rows duplicate its key (23505), and an invalid index not proven its own holds the name; ` +
+				`correct the rows, then re-run; the rerun removes the invalid index once it proves no build holds it`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			drop := tc.drop
+			if drop == nil {
+				drop = dropFailed(errors.New("no drop is expected"))
+			}
+			// The apply's context is cancelled as the build fails, so the
+			// drop proves it runs detached from it.
+			applyCtx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			calls := scriptConcurrentIndex(t, func() error { cancel(); return tc.verdict }, func() error {
+				return errors.New("no rebuild is expected")
+			}, drop)
+
+			before := time.Now()
+			err := buildIndexConcurrently(applyCtx, nil, concurrentIndexChange(time.Hour), newTestTracker(t), slog.New(slog.DiscardHandler))
+
+			require.Error(t, err)
+			r := classifyRefusal(err, "users")
+			require.NotNil(t, r)
+			assert.Equal(t, "data-fault", r.reason)
+			assert.Equal(t, tc.detail, r.detail)
+			require.Len(t, calls.drop, tc.drops)
+			if tc.drops == 0 {
+				return
+			}
+			assert.Equal(t, concurrentIndexDDL, calls.drop[0].sql)
+			assert.Equal(t, executor.ConcurrentBudget{CallerOwned: true}, calls.drop[0].budget)
+			assert.NoError(t, calls.drop[0].ctxErr)
+			require.True(t, calls.drop[0].hasDeadline)
+			assert.WithinDuration(t, before.Add(dataFaultIndexCleanupBound), calls.drop[0].deadline, time.Second)
+		})
+	}
 }

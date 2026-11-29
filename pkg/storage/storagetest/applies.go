@@ -22,6 +22,74 @@ import (
 func TestApplies(t *testing.T, h Harness) {
 	t.Run("EndedOperation", func(t *testing.T) { testEndedOperationApplies(t, h) })
 
+	// A rollback plan runs once. Rollback `rbplan-1` is pinned on the lock and
+	// its first confirm stored apply_rb1, which has since completed, so the
+	// active-apply gate no longer holds the database. A second confirm with
+	// the same pin is still refused, by the plan already having an apply, on
+	// both create paths. A forward apply from the same plan, which carries no
+	// rollback pin, is not affected.
+	t.Run("PinnedRollbackPlanStoresOneApply", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		const owner = "org/repo#123"
+		const pin = storage.RollbackPendingPlanPrefix + "rbplan-1"
+		require.NoError(t, store.Locks().Acquire(ctx, &storage.Lock{
+			DatabaseName:  "rollback_once_db",
+			DatabaseType:  storage.DatabaseTypeMySQL,
+			Repository:    "org/repo",
+			PullRequest:   123,
+			Owner:         owner,
+			PendingPlanID: pin,
+		}))
+		rollbackApply := func(id, pending string) *storage.Apply {
+			return &storage.Apply{
+				ApplyIdentifier:       id,
+				ExpectedLockOwner:     owner,
+				ExpectedPendingPlanID: pending,
+				PlanID:                20,
+				Database:              "rollback_once_db",
+				DatabaseType:          storage.DatabaseTypeMySQL,
+				Repository:            "org/repo",
+				PullRequest:           123,
+				Environment:           "staging",
+				Deployment:            "default",
+				Engine:                storage.EngineSpirit,
+				State:                 state.Apply.Pending,
+			}
+		}
+
+		firstID, err := store.Applies().Create(ctx, rollbackApply("apply_rb1", pin))
+		require.NoError(t, err)
+		first, err := store.Applies().Get(ctx, firstID)
+		require.NoError(t, err)
+		require.NotNil(t, first)
+		first.State = state.Apply.Completed
+		require.NoError(t, store.Applies().Update(ctx, first))
+
+		_, err = store.Applies().Create(ctx, rollbackApply("apply_rb2", pin))
+		require.ErrorIs(t, err, storage.ErrRollbackPlanAlreadyApplied)
+		assert.Contains(t, err.Error(), "apply_rb1")
+
+		_, err = store.Applies().CreateWithTasks(ctx, rollbackApply("apply_rb3", pin), nil)
+		require.ErrorIs(t, err, storage.ErrRollbackPlanAlreadyApplied)
+
+		byPlan, err := store.Applies().GetByPlan(ctx, 20)
+		require.NoError(t, err)
+		require.NotNil(t, byPlan)
+		assert.Equal(t, "apply_rb1", byPlan.ApplyIdentifier)
+
+		require.NoError(t, store.Locks().AcquireIfPendingPlanID(ctx, &storage.Lock{
+			DatabaseName:  "rollback_once_db",
+			DatabaseType:  storage.DatabaseTypeMySQL,
+			Repository:    "org/repo",
+			PullRequest:   123,
+			Owner:         owner,
+			PendingPlanID: "forward-plan",
+		}, pin))
+		_, err = store.Applies().Create(ctx, rollbackApply("apply_forward", "forward-plan"))
+		require.NoError(t, err)
+	})
+
 	t.Run("IdentityKeys_AreCaseInsensitive", func(t *testing.T) {
 		ctx := t.Context()
 		store := h.NewStorage(t)

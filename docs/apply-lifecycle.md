@@ -73,7 +73,7 @@ per statement).
         │    └─ task         one per DDL statement (per shard on sharded Vitess)
         ├─ control requests  durable operator commands — stop/start/cancel,
         │                    cutover, release, revert/skip-revert
-        ├─ apply logs        audit trail — powers `schemabot logs`
+        ├─ apply logs        event log — powers `schemabot logs`
         └─ comments          tracked PR comments — progress + summary recovery
 
  checks   per-database rows -> one aggregate GitHub Check Run
@@ -270,9 +270,31 @@ target, such as `USAGE` on a schema. Follow it, then plan again; repeating the
 request before then gets the same answer. A `5xx` is a server fault, and a
 retry may succeed.
 
+When the refusal is about statements in the schema files, `problems` lists
+each one, and `plan --json` repeats the list in its error:
+
+```json
+{
+  "error": "plan failed: SchemaBot can't plan the schema files. Fix this problem, then plan again:\n- app/orders.sql, line 2: SchemaBot doesn't manage this comment. Remove the statement from the file, and manage the comment outside SchemaBot.",
+  "error_code": "schema_refused",
+  "problems": [
+    {
+      "file": "app/orders.sql",
+      "line": 2,
+      "message": "SchemaBot doesn't manage this comment. Remove the statement from the file, and manage the comment outside SchemaBot.",
+      "statement": "COMMENT ON TABLE orders IS 'customer orders'"
+    }
+  ]
+}
+```
+
+A remote data plane lists at most 25 statements and counts the rest in
+`problems_omitted`.
+
 In a rollout, a member the engine refuses is listed under the rollout's
 members needing attention, with the refusal as its detail, and the response
-is `200` for the members that planned.
+is `200` for the members that planned. The pull request's plan comment names
+the member with the same detail.
 
 ## Refused before an apply exists
 
@@ -461,15 +483,6 @@ sent after SchemaBot's is answered by SchemaBot's, so the apply still ends
 
 ## Guidance for agents
 
-- Treat terminal states as facts, not obstacles. If an apply is `failed`,
-  `cancelled`, or `reverted`, the next action is always a fresh plan — never a
-  mutation of the existing apply.
-- `failed_retryable` means wait. Recovery is automatic; re-planning while it is
-  still retrying will be blocked because the apply still counts as active on
-  its target.
-- Use the apply identifier (the user-facing string, not a numeric row ID) when
-  querying status, reading logs, or issuing control commands.
-- Control commands (`stop`, `start`, `cancel`, `cutover`, and the rest) are the
-  only supported way to influence a live apply. They are recorded durably
-  before they are acknowledged, so a command survives pod restarts and lease
-  handovers — issue it once and watch the status or PR comment for the effect.
+An agent with the [SchemaBot agent skill](ai-agents.md#install-the-agent-skill) reads these
+states for itself: a final state means a fresh plan, and `failed_retryable`
+means wait. Its [apply states](../skills/schemabot/references/refusals-and-failures.md#apply-states) reference has the details.

@@ -836,6 +836,23 @@ func HasDiscoveryInputFiles(files []PRFile) bool {
 	return slices.ContainsFunc(files, isDiscoveryInputPRFile)
 }
 
+// DiscoveryInputPaths returns the current and previous path of every changed
+// file that could resolve a database: the paths whose content at the default
+// branch tip decides whether a pull request proposes them.
+func DiscoveryInputPaths(files []PRFile) []string {
+	var paths []string
+	for _, file := range files {
+		if !isDiscoveryInputPRFile(file) {
+			continue
+		}
+		paths = append(paths, file.Filename)
+		if file.PreviousFilename != "" {
+			paths = append(paths, file.PreviousFilename)
+		}
+	}
+	return paths
+}
+
 func isAddedPRFile(status string) bool {
 	return strings.EqualFold(status, "added")
 }

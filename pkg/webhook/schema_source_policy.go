@@ -222,6 +222,56 @@ func (h *Handler) silentOnUnscopedFanOut(repo, tenant string) bool {
 	return config.AggregateRoleForRepo(repo) != ""
 }
 
+// unscopedGuidanceResponder reports whether this deployment posts the guidance
+// reply to an unscoped (no -t) command that no deployment can act on: help, an
+// unrecognized command, and a malformed, missing, or unknown -e. When it does
+// not, it names the deployment that does, for the skip's log line.
+//
+// Every deployment on the repository receives the command, so exactly one must
+// answer, and silence is only correct when this deployment knows another one
+// answers. On a repository with an aggregate role, participants defer to the
+// leaders. A leader serving the first environment in the promotion order
+// always answers, whatever respond_to_unscoped says. A leader that does not
+// serve it cannot tell from its own config whether another leader does, so it
+// answers unless respond_to_unscoped is off, which is the operator saying that
+// another deployment answers. A sole leader therefore answers whichever
+// environments it serves. Deployments on a repository without an aggregate role
+// follow respond_to_unscoped.
+func (h *Handler) unscopedGuidanceResponder(repo string) (bool, string) {
+	config, ok := h.serverConfig()
+	if !ok {
+		return true, ""
+	}
+	switch config.AggregateRoleForRepo(repo) {
+	case api.AggregateRoleParticipant:
+		return false, "the aggregate leader"
+	case api.AggregateRoleLeader:
+		servesFirst, firstEnvironment := config.ServesFirstPromotionEnvironment()
+		if servesFirst {
+			return true, ""
+		}
+		return config.ShouldRespondToUnscoped(), "the aggregate leader serving " + firstEnvironment
+	default:
+		return config.ShouldRespondToUnscoped(), "the deployment with respond_to_unscoped enabled"
+	}
+}
+
+// skipsUnscopedGuidance reports whether this deployment leaves the guidance
+// reply to an unscoped command to another deployment, and logs the skip with
+// the deployment that answers when it does. A -t-scoped command named this
+// deployment, so its answer always surfaces.
+func (h *Handler) skipsUnscopedGuidance(repo, tenant, reply string, attrs ...any) bool {
+	if tenant != "" {
+		return false
+	}
+	answers, responder := h.unscopedGuidanceResponder(repo)
+	if answers {
+		return false
+	}
+	h.logger.Info("skipping "+reply+" reply; another deployment posts it", append(attrs, "responder", responder)...)
+	return true
+}
+
 // silentUsageErrorOnUnscopedFanOut reports whether a usage-error reply (a bad
 // or missing flag or argument) to an unscoped (no -t) command should be a
 // logged silent skip on this deployment. A usage error is decidable by every

@@ -132,7 +132,9 @@ func (h *Handler) handlePullRequest(ctx context.Context, metricApp string, w htt
 				h.logger.Error("failed to enqueue durable PR close cleanup",
 					"repo", payload.Repository.FullName, "pr", payload.PullRequest.Number,
 					"delivery_id", deliveryID, "error", err)
-				metrics.RecordWebhookEvent(ctx, metricApp, "pull_request", payload.Action, payload.Repository.FullName, "durable_enqueue_failed")
+				// Close cleanup is queued before the repository allowlist check,
+				// so the repository may be one this deployment does not manage.
+				metrics.RecordWebhookEvent(ctx, metricApp, "pull_request", payload.Action, h.metricRepo(payload.Repository.FullName), "durable_enqueue_failed")
 				h.writeError(w, http.StatusInternalServerError, "failed to enqueue webhook delivery")
 				return
 			}
@@ -456,6 +458,10 @@ type autoPlanDispatch struct {
 	// changedFiles counts the files the PR proposes against the default
 	// branch, as a size hint for the plan a deferred dispatch skipped.
 	changedFiles int
+	// headMoved means the PR's head had moved past the dispatched head, so
+	// nothing was planned for it. The push that moved the head has its own
+	// delivery, which plans the new head.
+	headMoved bool
 }
 
 // dispatchAutoPlanForPR is runAutoPlanForPR with options; see its comment.
@@ -489,7 +495,9 @@ func (h *Handler) dispatchAutoPlanForPR(ctx context.Context, client *ghclient.In
 		return autoPlanDispatch{message: "target eligibility could not be verified"}, fmt.Errorf("evaluate target for %s#%d: %w", repo, pr, err)
 	}
 	if prInfo.HeadSHA != headSHA {
-		return autoPlanDispatch{message: "auto-plan discarded because the PR moved during discovery"}, nil
+		h.logger.Info("discarding auto-plan because the PR head moved past the delivery's head before discovery; the push that moved it plans the new head",
+			"repo", repo, "pr", pr, "head_sha", headSHA, "current_head_sha", prInfo.HeadSHA, "source", source, "delivery_id", deliveryID)
+		return autoPlanDispatch{message: "auto-plan discarded because the PR moved during discovery", headMoved: true}, nil
 	}
 	if err := h.recordPRTargetObservation(ctx, repo, pr, prInfo, decision, deliveryID); err != nil {
 		h.logger.Error("auto-plan could not record PR target observation", "repo", repo, "pr", pr, "head_sha", headSHA, "source", source, "delivery_id", deliveryID, "error", err)
@@ -549,7 +557,7 @@ func (h *Handler) dispatchAutoPlanForPR(ctx context.Context, client *ghclient.In
 		h.logger.Info("discarding auto-plan because the PR moved while it was being discovered; the event that moved it re-plans",
 			"repo", repo, "pr", pr, "head_sha", headSHA, "base_ref", baseRef,
 			"source", source, "delivery_id", deliveryID)
-		return autoPlanDispatch{message: "auto-plan discarded because the PR moved during discovery"}, nil
+		return autoPlanDispatch{message: "auto-plan discarded because the PR moved during discovery", headMoved: moved == autoPlanHeadMoved}, nil
 	}
 
 	changedFiles, files := discovery.changedFiles, discovery.files
@@ -599,7 +607,7 @@ func (h *Handler) dispatchAutoPlanForPR(ctx context.Context, client *ghclient.In
 			})
 		}
 		if errors.Is(err, errPRSchemaMoved) {
-			return autoPlanDispatch{message: err.Error()}, nil
+			return autoPlanDispatch{message: err.Error(), headMoved: errors.Is(err, errPRSchemaHeadMoved)}, nil
 		}
 		if errors.Is(err, errPRSchemaCapHeld) {
 			h.retireStalePlanCommentsForPR(ctx, client, repo, pr, headSHA)
@@ -641,6 +649,13 @@ func (h *Handler) dispatchAutoPlanForPR(ctx context.Context, client *ghclient.In
 	// SHA. This runs to completion before any plan below launches, so every
 	// plan's aggregate fold sees the rows cleanup settles.
 	h.cleanupStaleChecks(repo, pr, headSHA, installationID, affectedDatabases)
+
+	if len(configs) > 0 {
+		// A database this head dropped, or now plans under another type, gets
+		// no new plan comment under its old type, so nothing else retires the
+		// one an earlier head left for it.
+		h.retirePlanCommentsForRemovedDatabases(ctx, client, repo, pr, headSHA, prInfo, affectedDatabases)
+	}
 
 	if len(configs) == 0 {
 		h.logger.Info("no schema files in PR, skipping auto-plan", "repo", repo, "pr", pr, "head_sha", headSHA, "source", source, "delivery_id", deliveryID)
@@ -1197,7 +1212,7 @@ func (h *Handler) runPRCloseCleanup(ctx context.Context, repo string, pr int, in
 		return false, fmt.Errorf("read applies for closed PR %s#%d: %w", repo, pr, err)
 	}
 
-	inFlight := h.inFlightAppliesForClosedPR(ctx, repo, pr, applies)
+	inFlight := h.inFlightAppliesForClosedPR(ctx, repo, applies)
 
 	// List the stored check state this close removes before releasing any
 	// lock: once a lock is released, a reopened PR can take it again and
@@ -1324,7 +1339,7 @@ type closedPRDatabase struct {
 // counted because it blocks close cleanup: the database stays locked and the
 // PR's stored check state stays in place until the apply reaches a terminal
 // state.
-func (h *Handler) inFlightAppliesForClosedPR(ctx context.Context, repo string, pr int, applies []*storage.Apply) map[closedPRDatabase]bool {
+func (h *Handler) inFlightAppliesForClosedPR(ctx context.Context, repo string, applies []*storage.Apply) map[closedPRDatabase]bool {
 	inFlight := make(map[closedPRDatabase]bool)
 	for _, a := range applies {
 		if state.IsTerminalApplyState(a.State) {
@@ -1341,10 +1356,7 @@ func (h *Handler) inFlightAppliesForClosedPR(ctx context.Context, repo string, p
 			Status:       "blocked",
 		})
 		h.logger.Warn("retaining lock and check state for closed PR with in-flight apply; close cleanup skipped for this database",
-			"repo", repo, "pr", pr,
-			"database", a.Database, "database_type", a.DatabaseType,
-			"environment", a.Environment,
-			"apply_id", a.ID, "apply_identifier", a.ApplyIdentifier, "apply_state", a.State)
+			a.LogAttrs()...)
 	}
 	return inFlight
 }
@@ -1894,6 +1906,13 @@ func (h *Handler) markStalePlanOnlyCheckStateSuccessful(ctx context.Context, rep
 	check.ApplyID = 0
 	check.BlockingReason = ""
 	check.ErrorMessage = ""
+	// The current head no longer touches this database, so nothing the earlier
+	// head's plan said about it still applies: the aggregate row shows no
+	// change summary and no rollout progress.
+	check.ChangeSummary = ""
+	check.RolloutTargets = 0
+	check.RolloutTargetsWithWork = 0
+	check.PlanRefused = false
 
 	// The success write is guarded against in-flight apply-owned rows: an apply
 	// that started after this cleanup read the row must keep blocking the PR.

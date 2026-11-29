@@ -2,6 +2,7 @@ package commands
 
 import (
 	"fmt"
+	"log/slog"
 	"os"
 
 	"github.com/block/schemabot/pkg/cmd/client"
@@ -55,6 +56,37 @@ func errLockTakeoverUnidentified(database, dbType string, lock *client.LockInfo,
 func errLockChangedSincePrompt(database, dbType string, lock *client.LockInfo) error {
 	return fmt.Errorf("the lock on %s (%s) is now held by %s, a lock you were not shown, so nothing was changed; run the command again to review it",
 		database, dbType, ui.TerminalSafeLine(lock.Owner))
+}
+
+// errLockReplacedSinceChecked is the refusal for a force release whose lock
+// was released and taken again after the command checked it. The server left
+// the lock held now as it is, so the refusal reads it and names who holds it,
+// and says what is true without the holder when that read fails. notDone says
+// what the command left undone, showLoading whether to show a spinner while
+// reading, and cause is the server's refusal, kept so --json reports its
+// error code.
+func errLockReplacedSinceChecked(ep, database, dbType, notDone string, showLoading bool, cause error) error {
+	var current *client.LockInfo
+	err := withLoading("Checking database lock...", showLoading, func() error {
+		var lockErr error
+		current, lockErr = client.GetLock(ep, database, dbType)
+		return lockErr
+	})
+	var text string
+	switch {
+	case err != nil:
+		slog.Warn("could not read the lock held now after a forced release was refused because the lock was taken again; the refusal will not name the holder",
+			"database", database, "database_type", dbType, "error", err)
+		text = fmt.Sprintf("the lock on %s (%s) was released and taken again after it was checked, so %s; run the command again to review the lock held now",
+			database, dbType, notDone)
+	case current == nil:
+		text = fmt.Sprintf("the lock on %s (%s) was released and taken again after it was checked, and no lock is held on it now, so %s; run the command again if you still need to",
+			database, dbType, notDone)
+	default:
+		text = fmt.Sprintf("the lock on %s (%s) was released and taken again after it was checked and is now held by %s, so %s; run the command again to review it",
+			database, dbType, ui.TerminalSafeLine(current.Owner), notDone)
+	}
+	return &refusalError{text: text, cause: cause}
 }
 
 // errLockTakeoverNeedsApproval is the refusal for a forced command that would

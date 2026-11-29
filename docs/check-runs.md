@@ -693,6 +693,10 @@ Run output remains human-readable and may change.
 | `plan_failed_unrecorded` | Aggregate row | An environment could not plan, and its failing per-database row could not be stored, so stored check state holds nothing of the failure. No plan command releases it; a re-run of the check or a new commit re-plans every environment and does. |
 | `plan_refused_by_source_policy` | Aggregate row | The database's source policy refused a plan because the PR's repository or schema directory is not authorized for it. No per-database row is stored on behalf of a refused source, so without the block a later plan of another environment could fold the refused environment's earlier passing row to green. No plan command releases it; once the policy authorizes the PR, a re-run of the check or a new commit re-plans every environment and does. A re-plan the policy still refuses posts the block again. |
 | `narrowed_apply` | Per-database row | The rollout is going one target at a time (`--target`), so nothing yet shows the other targets have the change. It does not replace a reconciliation, review-time drift, or namespace placement block already on the row: the narrowed apply evaluated none of them. An apply or plan of the whole environment (`schemabot apply -e <environment>`) replaces it with its own result. |
+| `managed_dir_missing_config` | Aggregate row | The PR changes schema files under a directory SchemaBot manages, but no `schemabot.yaml` resolves for them, for example because the PR removed the config and kept the schema changes. Restore the config, or remove the schema changes. |
+| `review_time_deployment_drift` | Per-database row | A deployment's live schema differs from the reviewed plan, or could not be confirmed to match it. Reconcile the deployment, then plan again once the deployments match. |
+| `schema_changed_replan_failed` | Per-database row | Another apply changed this database's live schema after the PR's plan, and the merge gate could not re-plan the PR against the new schema. Re-run the check or push a commit to re-plan. The re-plan error is in the server logs. |
+| `schema_changed_replan_deferred` | Per-database row | Another apply changed this database's live schema after the PR's plan, and the merge gate blocked the check instead of re-planning it. One apply re-plans at most 10 sibling PRs: those that could still merge first, most recently updated first. Re-run the check or push a commit to re-plan. |
 
 Generic plan and apply errors can still publish `completed` / `failure` without
 a stable `blocking_reason` when the error is not one of the explicit classes
@@ -1165,10 +1169,16 @@ Retrying sooner is refused the same way, so SchemaBot retries at the reset
 time GitHub reports, plus up to 30 seconds, and for three hours after the
 event arrived that wait does not use up an attempt. After that each refusal
 uses one of the five attempts, so a delivery that GitHub keeps refusing still
-ends. While a delivery waits for the reset, its head can carry no SchemaBot
-check, or the check it already had, because the same limit refuses the check
-write. Make the SchemaBot check a required status check so that a head with no
-check cannot be merged in the meantime.
+ends. If GitHub refuses a delivery with a reset that had already passed on
+the server's clock before the delivery became due, on its first try or a
+retry, the SchemaBot server's clock is ahead of GitHub's. The next retry then
+waits as long as that reset is overdue on the server's clock, at least 10
+seconds and at most 10 minutes, plus up to 30 seconds, so each wait roughly
+doubles instead of asking GitHub again every few seconds. A warning naming
+the reset and the server's time is logged. While a delivery waits for the reset, its head can
+carry no SchemaBot check, or the check it already had, because the same limit
+refuses the check write. Make the SchemaBot check a required status check so
+that a head with no check cannot be merged in the meantime.
 
 The read is made once, before cleanup starts. A PR that reopens while cleanup
 is already running is not seen by that cleanup, which finishes as if the PR

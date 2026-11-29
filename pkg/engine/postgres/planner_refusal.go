@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/block/pg-sprite/pkg/planner"
+	"github.com/block/pg-sprite/pkg/preflight"
 
 	"github.com/block/schemabot/pkg/engine"
 )
@@ -27,6 +28,35 @@ var plannerRefusalClauses = map[planner.Reason]string{
 		"make the change outside SchemaBot through a separately reviewed process",
 }
 
+// plannerRefusalClauseFuncs holds the clause for each refusing planner
+// reason whose decision carries what the clause names. A column-limit
+// decision names the tables at the limit, the altered table or its
+// partitions and inheritance children, and how many column numbers are left,
+// so the clause points the operator at the tables to rebuild.
+var plannerRefusalClauseFuncs = map[planner.Reason]func(planner.Decision) string{
+	planner.ReasonColumnLimit: func(d planner.Decision) string {
+		return "it adds a column to " + planner.ColumnLimitSubject(d.ColumnLimit) +
+			", and a dropped column keeps its number until its table is rebuilt; " + columnLimitFix(d.ColumnLimit)
+	},
+}
+
+// columnLimitNoneFree is the state pg-sprite's column-limit help ends with
+// when the table has no column number left. The subject already says every
+// number is used, and the refusal sentence ends with the step after the fix,
+// so the fix drops it rather than put that step after a state. An exported
+// rebuild phrase in pg-sprite, apart from the help's closing state, retires
+// this trim.
+const columnLimitNoneFree = "; until then no column number is free"
+
+// columnLimitFix is pg-sprite's column-limit help without its closing state.
+func columnLimitFix(numbers *preflight.ColumnNumbers) string {
+	help := planner.ColumnLimitHelp(numbers)
+	if fix, trimmed := strings.CutSuffix(help, columnLimitNoneFree); trimmed {
+		return fix
+	}
+	return help
+}
+
 // dependentRefusalReasons are the planner reasons whose refusal names the
 // objects in the way, which dependentObjectCauses renders.
 var dependentRefusalReasons = []planner.Reason{
@@ -34,6 +64,7 @@ var dependentRefusalReasons = []planner.Reason{
 	planner.ReasonDependentPolicy,
 	planner.ReasonDependentTrigger,
 	planner.ReasonDependentGeneratedColumn,
+	planner.ReasonDependentPublication,
 	planner.ReasonPartitionKey,
 }
 
@@ -45,23 +76,28 @@ var dependentRefusalReasons = []planner.Reason{
 // beside reasons that render, since a sentence naming only the known fixes
 // would tell the operator that following them is enough; the caller renders
 // the generic refusal and reports the reason as planner vocabulary that
-// moved. It reports false when no operation names a cause this function
-// renders.
+// moved. A manual path for the objects in the way that this build has no
+// sentence for is returned as unknown the same way. It reports false when
+// no operation names a cause this function renders.
 //
 // Dependent object names come from the catalog, so the composed reason is
 // collapsed to one line and its blocked-cause separator neutralized, as for
 // every other reason built from a database identifier.
-func operationRefusalReason(decisions []planner.Decision, table string) (reason string, unknown planner.Reason, ok bool) {
-	clauses, unknown := plannerRefusalClauseList(decisions)
-	if unknown != "" {
+func operationRefusalReason(decisions []planner.Decision, table string) (reason string, unknown *unrecognizedPlannerVocabulary, ok bool) {
+	clauses, unknownReason := plannerRefusalClauseList(decisions)
+	if unknownReason != "" {
+		return "", &unrecognizedPlannerVocabulary{kind: "refusal_reason", value: string(unknownReason)}, false
+	}
+	causes, unknown := dependentObjectCauses(decisions)
+	if unknown != nil {
 		return "", unknown, false
 	}
-	causes := append(dependentObjectCauses(decisions), clauses...)
+	causes = append(causes, clauses...)
 	if len(causes) == 0 {
-		return "", "", false
+		return "", nil, false
 	}
-	reason = fmt.Sprintf("statement for table %q is refused: %s, then plan again", table, strings.Join(causes, "; and "))
-	return engine.SanitizeBlockedCause(singleLine(reason)), "", true
+	reason = fmt.Sprintf("statement for table %s is refused: %s, then plan again", quoteName(table), strings.Join(causes, "; and "))
+	return engine.SanitizeBlockedCause(singleLine(reason)), nil, true
 }
 
 // plannerRefusalClauseList returns the clause for each distinct reason the
@@ -73,6 +109,9 @@ func plannerRefusalClauseList(decisions []planner.Decision) (clauses []string, u
 			continue
 		}
 		clause, known := plannerRefusalClauses[d.Reason]
+		if render, detailed := plannerRefusalClauseFuncs[d.Reason]; detailed {
+			clause, known = render(d), true
+		}
 		if !known {
 			return nil, d.Reason
 		}

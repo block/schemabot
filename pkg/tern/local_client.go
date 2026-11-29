@@ -239,6 +239,12 @@ type LocalClient struct {
 	// as its wait on a held target. Tests may lower it to drive many polls quickly.
 	taskPollIntervalOverride time.Duration
 
+	// controlReadOutageWindowOverride, when positive, replaces
+	// storage.ApplyLeaseStaleAfter as how long a drive keeps polling while it
+	// cannot read its apply's pending control requests. Tests may lower it to
+	// observe the hand-back.
+	controlReadOutageWindowOverride time.Duration
+
 	// progressPollJitter, when set, replaces rand.Int64N as the source of the
 	// random amount progressPollWait takes off a backed-off wait. It returns a
 	// value in [0, n). Tests set it to pin the schedule.
@@ -293,6 +299,13 @@ type LocalClient struct {
 	// The durable request in storage stays the source of truth: losing this
 	// record on a restart costs at most one repeated trigger per operation.
 	cutoverSharesTaken sync.Map // cutoverShareKey -> struct{}
+
+	// cancelDeferralsAnnounced records the cancel commands whose wait for the
+	// running step this client has already put on the apply's timeline, so a
+	// drive that sends the same cancel at every poll records the wait once.
+	// The durable request stays the source of truth: losing this record on a
+	// restart costs at most one repeated timeline entry per command.
+	cancelDeferralsAnnounced sync.Map // cancelDeferralKey -> struct{}
 }
 
 type applyCancelHandle struct {
@@ -601,6 +614,42 @@ func (c *LocalClient) physicalSchemaFiles(schemaFiles schema.SchemaFiles) (schem
 		physicalFiles[physical] = files
 	}
 	return physicalFiles, nil
+}
+
+// canonicalizePlanRefusal locates a refusal's statements under the namespaces
+// the schema files declare, not the physical ones the engine planned against,
+// so the files' author finds each statement where it lives in the repository.
+// The refusal's text is rebuilt from the relocated statements and still wraps
+// the engine's errors. Any other error, and a refusal that names no
+// statements, is returned unchanged. A statement it cannot relocate fails the
+// plan with an error that quotes the refusal's text but is not a refusal, so
+// it never reads as a file the author can fix.
+func (c *LocalClient) canonicalizePlanRefusal(err error) error {
+	refusal, ok := errors.AsType[*engine.PlanRefusedError](err)
+	if !ok || len(refusal.Problems) == 0 {
+		return err
+	}
+	problems := make([]engine.PlanProblem, len(refusal.Problems))
+	for i, problem := range refusal.Problems {
+		physical, file, found := strings.Cut(problem.File, "/")
+		if !found {
+			return fmt.Errorf("canonicalize refused statement location %q: the engine named no namespace; the refusal was: %s", problem.File, err.Error())
+		}
+		canonical, cerr := c.canonicalNamespace(physical)
+		if cerr != nil {
+			return fmt.Errorf("canonicalize refused statement location %q: %w; the refusal was: %s", problem.File, cerr, err.Error())
+		}
+		problems[i] = problem
+		problems[i].File = canonical + "/" + file
+	}
+	causes := []error{refusal.Err}
+	if text, ok := errors.AsType[*engine.PlanProblemsError](refusal.Err); ok {
+		causes = text.Causes
+	}
+	return &engine.PlanRefusedError{
+		Err:      &engine.PlanProblemsError{Problems: problems, Causes: causes},
+		Problems: problems,
+	}
 }
 
 // canonicalizePlanResult rewrites every namespace the engine reported back to
@@ -1895,6 +1944,9 @@ func (c *LocalClient) PlanDiff(ctx context.Context, req *ternv1.PlanRequest) (*t
 		// caller refuses to discard what it cannot see.
 		ExistingCopies:         c.protoExistingCopies(result, c.runningCopiesForPlan(ctx, result, req.Environment, localPlanTarget(req, c.config.Database))),
 		ExistingCopiesReported: result.ExistingCopiesChecked,
+		// The caller reports a rollout's entry as naming no table only when
+		// every member's diff says so, so each member reports its own.
+		UnmatchedDropTables: result.UnmatchedDropTables,
 	}, nil
 }
 
@@ -2045,6 +2097,9 @@ func (c *LocalClient) planWithEngine(ctx context.Context, req *ternv1.PlanReques
 		}
 		result, err := eng.Plan(ctx, planReq)
 		if err != nil {
+			if c.remapsPostgresNamespaces() {
+				return nil, c.canonicalizePlanRefusal(err)
+			}
 			return nil, err
 		}
 		if c.remapsPostgresNamespaces() {

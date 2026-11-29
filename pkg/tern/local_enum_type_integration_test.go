@@ -153,7 +153,7 @@ func TestLocalClientEnumTypeFileLabelAddedAfterPlanning(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, tasks, 3)
 	assert.Equal(t, state.Task.Failed, tasks[0].State)
-	assert.Contains(t, tasks[0].ErrorMessage, `enum type "order_status" already has label "packed", which another change added after planning; re-plan against the current schema`)
+	assert.Contains(t, tasks[0].ErrorMessage, `enum type "order_status" already has label 'packed', which another change added after planning; re-plan against the current schema`)
 	for _, task := range tasks[1:] {
 		assert.NotEqual(t, state.Task.Completed, task.State, "steps after the refused one never run")
 	}

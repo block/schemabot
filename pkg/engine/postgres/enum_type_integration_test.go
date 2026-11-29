@@ -105,6 +105,8 @@ func TestEnginePlanEnumTypeFileBlockedWithoutOwnership(t *testing.T) {
 	dsn, db := testutil.StartPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TYPE public.order_status AS ENUM ('new', 'shipped');
+		CREATE ROLE app_owner;
+		ALTER TYPE public.order_status OWNER TO app_owner;
 		CREATE ROLE planner LOGIN PASSWORD 'planner';
 		GRANT CONNECT ON DATABASE `+database+` TO planner;
 		GRANT USAGE ON SCHEMA public TO planner`)
@@ -124,7 +126,7 @@ func TestEnginePlanEnumTypeFileBlockedWithoutOwnership(t *testing.T) {
 	for _, change := range changes {
 		assert.Equal(t, engine.ExecutionModeBlocked, change.ExecutionMode)
 		assert.Contains(t, change.ModeReason, `the engine role lacks access to alter enum type "order_status"`)
-		assert.Contains(t, change.ModeReason, `provision with: GRANT "schemabot" TO "planner"`)
+		assert.Contains(t, change.ModeReason, `provision with: GRANT "app_owner" TO "planner"`)
 	}
 }
 
@@ -328,7 +330,7 @@ func TestEngineApplyEnumLabelAddedAfterPlanning(t *testing.T) {
 	assert.Equal(t, engine.StateFailed, refused.State)
 	assert.Equal(t, "refused", refused.Metadata["phase"])
 	assert.False(t, refused.Retryable, "running the same statement again meets the same label")
-	assert.Equal(t, `enum type "order_status" already has label "paid", which another change added after planning; re-plan against the current schema`, refused.ErrorMessage)
+	assert.Equal(t, `enum type "order_status" already has label 'paid', which another change added after planning; re-plan against the current schema`, refused.ErrorMessage)
 	assert.Equal(t, []string{"new", "paid", "shipped"}, liveLabels(t, db), "the refused step changed nothing")
 
 	fresh, err := eng.Plan(t.Context(), &engine.PlanRequest{Database: database, SchemaFiles: files, Credentials: &engine.Credentials{DSN: dsn}})
@@ -371,7 +373,7 @@ func TestEngineApplyEnumPlacementLabelRenamedAfterPlanning(t *testing.T) {
 	assert.Equal(t, engine.StateFailed, refused.State)
 	assert.Equal(t, "refused", refused.Metadata["phase"])
 	assert.False(t, refused.Retryable, "running the same statement again meets the same missing label")
-	assert.Equal(t, `"packed" is placed next to label "shipped", which another change renamed or removed from enum type "order_status" after planning; re-plan against the current schema`, refused.ErrorMessage)
+	assert.Equal(t, `'packed' is placed next to label 'shipped', which another change renamed or removed from enum type "order_status" after planning; re-plan against the current schema`, refused.ErrorMessage)
 	assert.Equal(t, []string{"new", "sent"}, liveLabels(t, db), "the refused step changed nothing")
 }
 
@@ -384,6 +386,8 @@ func TestEngineApplyEnumLabelRefusedWithoutOwnership(t *testing.T) {
 	dsn, db := testutil.StartPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TYPE public.order_status AS ENUM ('new', 'shipped');
+		CREATE ROLE app_owner;
+		ALTER TYPE public.order_status OWNER TO app_owner;
 		CREATE ROLE applier LOGIN PASSWORD 'applier';
 		GRANT CONNECT ON DATABASE `+database+` TO applier;
 		GRANT USAGE ON SCHEMA public TO applier`)
@@ -405,7 +409,7 @@ func TestEngineApplyEnumLabelRefusedWithoutOwnership(t *testing.T) {
 	assert.Equal(t, "refused", progress.Metadata["phase"])
 	assert.False(t, progress.Retryable)
 	assert.Contains(t, progress.ErrorMessage, `the engine role lacks access to alter enum type "order_status"`)
-	assert.Contains(t, progress.ErrorMessage, `GRANT "schemabot" TO "applier"`)
+	assert.Contains(t, progress.ErrorMessage, `provision with: GRANT "app_owner" TO "applier"`)
 	assert.Equal(t, []string{"new", "shipped"}, liveLabels(t, db))
 }
 

@@ -155,7 +155,8 @@ func (h *Handler) loadApplyForPRControl(ctx context.Context, repo string, pr int
 // returns the typed response only when the operation was accepted. It loads and
 // authorizes the apply, executes the operation, and converts any failure
 // (error, missing response, or rejection) into a PR comment. On a non-nil
-// return the caller renders the operation-specific acceptance comment.
+// return the caller renders the operation-specific acceptance comment, with
+// the apply the command acted on.
 func runControlCommand[R any](
 	h *Handler,
 	ctx context.Context,
@@ -165,10 +166,10 @@ func runControlCommand[R any](
 	execute func(ctx context.Context, req apitypes.ControlRequest) (*R, error),
 	accepted func(*R) bool,
 	errorMessage func(*R) string,
-) *R {
+) (*R, *storage.Apply) {
 	apply, ok := h.loadApplyForPRControl(ctx, repo, pr, installationID, requestedBy, result, actionName)
 	if !ok {
-		return nil
+		return nil, nil
 	}
 	client, err := h.actorAuthorizationClient(repo, pr, installationID, requestedBy, apply.Database, result.Environment, actionName)
 	if err != nil {
@@ -176,7 +177,7 @@ func runControlCommand[R any](
 		// classify the cause; the gate has already logged the failure and
 		// posted the authorization-unavailable comment, and the command
 		// stops here (fail closed).
-		return nil
+		return nil, nil
 	}
 	// Control commands are not durable cores, so an authorization evaluation
 	// failure and a merit denial both stop the command here; the gate has
@@ -185,7 +186,7 @@ func runControlCommand[R any](
 	// gate's comment is the user's only answer and must never be suppressed.
 	blocked, authErr := h.enforcePRCommandActorAuthorization(ctx, client, repo, pr, installationID, requestedBy, apply.Database, apply.DatabaseType, result.Environment, actionName, false)
 	if authErr != nil || blocked {
-		return nil
+		return nil, nil
 	}
 
 	caller := formatGitHubCaller(requestedBy, repo, pr)
@@ -207,11 +208,11 @@ func runControlCommand[R any](
 		h.logControlCommandError(actionName, repo, pr, result.ApplyID, result.Environment, requestedBy, err)
 		if isChangeGateError(err) {
 			h.postChangeGateRefusal(repo, pr, installationID, actionName, result.Environment, requestedBy, err)
-			return nil
+			return nil, nil
 		}
 		h.postCommandError(repo, pr, installationID, actionName, result.Environment, requestedBy,
 			controlOperationFailureMessage(err, actionName, result.ApplyID, result.Environment))
-		return nil
+		return nil, nil
 	}
 	if resp == nil {
 		h.logger.Error(actionName+" PR command returned no response",
@@ -222,7 +223,7 @@ func runControlCommand[R any](
 			"requested_by", requestedBy)
 		h.postCommandError(repo, pr, installationID, actionName, result.Environment, requestedBy,
 			fmt.Sprintf("SchemaBot accepted the %s command but returned no response", actionName))
-		return nil
+		return nil, nil
 	}
 	if !accepted(resp) {
 		detail := errorMessage(resp)
@@ -237,9 +238,9 @@ func runControlCommand[R any](
 			"requested_by", requestedBy,
 			"error_message", errorMessage(resp))
 		h.postCommandError(repo, pr, installationID, actionName, result.Environment, requestedBy, detail)
-		return nil
+		return nil, nil
 	}
-	return resp
+	return resp, apply
 }
 
 // withPullRequestOverrideRequester marks ctx with the commenter asking for an
@@ -275,7 +276,7 @@ func (h *Handler) handleStopCommand(repo string, pr int, installationID int64, r
 	ctx, cancel := h.commandContext(context.Background(), commandTimeout)
 	defer cancel()
 
-	resp := runControlCommand(h, ctx, repo, pr, installationID, requestedBy, result, action.Stop,
+	resp, _ := runControlCommand(h, ctx, repo, pr, installationID, requestedBy, result, action.Stop,
 		h.service.ExecuteStop,
 		func(r *apitypes.StopResponse) bool { return r.Accepted },
 		func(r *apitypes.StopResponse) string { return r.ErrorMessage })
@@ -308,7 +309,7 @@ func (h *Handler) handleCancelCommand(repo string, pr int, installationID int64,
 	ctx, cancel := h.commandContext(context.Background(), commandTimeout)
 	defer cancel()
 
-	resp := runControlCommand(h, ctx, repo, pr, installationID, requestedBy, result, action.Cancel,
+	resp, apply := runControlCommand(h, ctx, repo, pr, installationID, requestedBy, result, action.Cancel,
 		h.service.ExecuteCancel,
 		func(r *apitypes.CancelResponse) bool { return r.Accepted },
 		func(r *apitypes.CancelResponse) string { return r.ErrorMessage })
@@ -328,6 +329,7 @@ func (h *Handler) handleCancelCommand(repo string, pr int, installationID int64,
 	h.postComment(repo, pr, installationID, templates.RenderCancelCommandAccepted(templates.CancelCommandAcceptedData{
 		ApplyID:        result.ApplyID,
 		Environment:    result.Environment,
+		DatabaseType:   apply.DatabaseType,
 		RequestedBy:    requestedBy,
 		Status:         resp.Status,
 		CancelledCount: resp.CancelledCount,
@@ -341,7 +343,7 @@ func (h *Handler) handleStartCommand(repo string, pr int, installationID int64, 
 	ctx, cancel := h.commandContext(context.Background(), commandTimeout)
 	defer cancel()
 
-	resp := runControlCommand(h, ctx, repo, pr, installationID, requestedBy, result, action.Start,
+	resp, _ := runControlCommand(h, ctx, repo, pr, installationID, requestedBy, result, action.Start,
 		h.service.ExecuteStart,
 		func(r *apitypes.StartResponse) bool { return r.Accepted },
 		func(r *apitypes.StartResponse) string { return r.ErrorMessage })
@@ -445,7 +447,7 @@ func (h *Handler) handleReleaseCommand(repo string, pr int, installationID int64
 	ctx, cancel := h.commandContext(context.Background(), commandTimeout)
 	defer cancel()
 
-	resp := runControlCommand(h, ctx, repo, pr, installationID, requestedBy, result, action.Release,
+	resp, _ := runControlCommand(h, ctx, repo, pr, installationID, requestedBy, result, action.Release,
 		h.service.ExecuteRelease,
 		func(r *apitypes.ReleaseResponse) bool { return r.Accepted },
 		func(r *apitypes.ReleaseResponse) string { return r.ErrorMessage })
@@ -474,7 +476,7 @@ func (h *Handler) handleCutoverCommand(repo string, pr int, installationID int64
 	ctx, cancel := h.commandContext(context.Background(), commandTimeout)
 	defer cancel()
 
-	resp := runControlCommand(h, ctx, repo, pr, installationID, requestedBy, result, action.Cutover,
+	resp, _ := runControlCommand(h, ctx, repo, pr, installationID, requestedBy, result, action.Cutover,
 		h.service.ExecuteCutover,
 		func(r *apitypes.ControlResponse) bool { return r.Accepted },
 		func(r *apitypes.ControlResponse) string { return r.ErrorMessage })
@@ -501,7 +503,7 @@ func (h *Handler) handleSkipRevertCommand(repo string, pr int, installationID in
 	ctx, cancel := h.commandContext(context.Background(), commandTimeout)
 	defer cancel()
 
-	resp := runControlCommand(h, ctx, repo, pr, installationID, requestedBy, result, action.SkipRevert,
+	resp, _ := runControlCommand(h, ctx, repo, pr, installationID, requestedBy, result, action.SkipRevert,
 		h.service.ExecuteSkipRevert,
 		func(r *apitypes.ControlResponse) bool { return r.Accepted },
 		func(r *apitypes.ControlResponse) string { return r.ErrorMessage })
@@ -526,7 +528,7 @@ func (h *Handler) handleRevertCommand(repo string, pr int, installationID int64,
 	ctx, cancel := h.commandContext(context.Background(), commandTimeout)
 	defer cancel()
 
-	resp := runControlCommand(h, ctx, repo, pr, installationID, requestedBy, result, action.Revert,
+	resp, _ := runControlCommand(h, ctx, repo, pr, installationID, requestedBy, result, action.Revert,
 		h.service.ExecuteRevert,
 		func(r *apitypes.ControlResponse) bool { return r.Accepted },
 		func(r *apitypes.ControlResponse) string { return r.ErrorMessage })

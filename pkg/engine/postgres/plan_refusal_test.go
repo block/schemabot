@@ -100,6 +100,7 @@ func TestPlannerRefusalTypesOnlyPlannerDeclines(t *testing.T) {
 		schemadiff.ErrDesiredInherits,
 		schemadiff.ErrDesiredConstraintMerged,
 		schemadiff.ErrExpressionUnsettled,
+		schemadiff.ErrDesiredStatementRejected,
 		executor.ErrPolicyRecursion,
 	}
 	for _, decline := range declines {
@@ -223,22 +224,22 @@ func TestPlanRefusesFileThePlannerDoesNotAdmit(t *testing.T) {
 		"two tables in one file": {
 			sql:      "CREATE TABLE a (id bigint PRIMARY KEY); CREATE TABLE b (id bigint PRIMARY KEY)",
 			sentinel: statement.ErrMultipleCreateTables,
-			wantErr:  "desired schema must contain exactly one CREATE TABLE",
+			wantErr:  "A schema file declares one table. Move this table to a file of its own.",
 		},
 		"a change statement in it": {
 			sql:      "DROP TABLE a",
 			sentinel: statement.ErrDisallowedStatement,
-			wantErr:  "statement kind not allowed in a desired schema: DROP TABLE a",
+			wantErr:  "Remove this statement. To drop a table, delete its file.",
 		},
 		"a schema-qualified table name": {
 			sql:      `CREATE TABLE "public"."a" (id bigint PRIMARY KEY)`,
 			sentinel: statement.ErrQualifiedName,
-			wantErr:  "desired schema statements must use unqualified names: public.a",
+			wantErr:  "Remove the schema name.",
 		},
 		"a foreign key to a schema-qualified table": {
 			sql:      `CREATE TABLE a (id bigint PRIMARY KEY, b_id bigint REFERENCES "public"."b"("id"))`,
 			sentinel: statement.ErrQualifiedName,
-			wantErr:  "desired schema statements must use unqualified names",
+			wantErr:  "Remove the schema name.",
 		},
 		"a syntax error": {
 			sql:      "CREATE TABLE a (id bigint PRIMARY KEY",
@@ -252,7 +253,7 @@ func TestPlanRefusesFileThePlannerDoesNotAdmit(t *testing.T) {
 			require.Error(t, err)
 			assert.True(t, engine.IsPlanRefused(err), "the refusal must be typed")
 			assert.ErrorIs(t, err, tc.sentinel)
-			assert.Contains(t, err.Error(), `plan PostgreSQL schema in "public"/"a.sql": `)
+			assert.Contains(t, err.Error(), "\n- public/a.sql, line 1: ")
 			assert.Contains(t, err.Error(), tc.wantErr)
 		})
 	}
@@ -275,10 +276,16 @@ func TestPlanRefusalLocatesASyntaxError(t *testing.T) {
 	assert.Equal(t, "  name text text", problem.Statement)
 }
 
-// A refusal that is not a syntax error names no line, so it lists no problem.
-func TestPlanRefusalOfAQualifiedNameListsNoProblem(t *testing.T) {
+// A refused statement is located at its line too, with what to change, so a
+// renderer points the file's author at it as it does a syntax error.
+func TestPlanRefusalLocatesAQualifiedName(t *testing.T) {
 	_, err := planSchemas(t.Context(), nil, planRequestWithFiles(map[string]string{"a.sql": "CREATE TABLE public.a (id bigint PRIMARY KEY)"}), DefaultNativeSafeTableSizeLimitBytes, "")
 	var refusal *engine.PlanRefusedError
 	require.ErrorAs(t, err, &refusal)
-	assert.Empty(t, refusal.Problems)
+	assert.Equal(t, []engine.PlanProblem{{
+		File:      "public/a.sql",
+		Line:      1,
+		Message:   "A schema file names objects without their schema, which comes from the file's directory. Remove the schema name.",
+		Statement: "CREATE TABLE public.a (id bigint PRIMARY KEY)",
+	}}, refusal.Problems)
 }

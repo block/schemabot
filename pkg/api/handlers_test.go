@@ -51,6 +51,9 @@ func (m *mockStorage) Settings() storage.SettingsStore              { return nil
 func (m *mockStorage) Freezes() storage.FreezeStore                 { return nil }
 func (m *mockStorage) FreezeOverrides() storage.FreezeOverrideStore { return nil }
 func (m *mockStorage) WebhookEvents() storage.WebhookEventStore     { return m.webhookEvents }
+func (m *mockStorage) MergeGateRequests() storage.MergeGateRequestStore {
+	return nil
+}
 func (m *mockStorage) DriverPools() storage.DriverPoolStore {
 	return &m.driverPools
 }
@@ -1337,6 +1340,26 @@ func TestHandleLogsReportsTruncatedWindow(t *testing.T) {
 	require.Len(t, response.Logs, 3, "the extra entry is a probe, not part of the window")
 	assert.Equal(t, "entry 10", response.Logs[0].Message)
 	assert.Equal(t, "entry 12", response.Logs[2].Message)
+}
+
+// Logs for an apply ID the server never stored are a typed not_found error
+// that names the ID, so a --json caller can branch on the code and an
+// operator sees which ID to check.
+func TestHandleLogsReportsAnUnknownApplyAsNotFound(t *testing.T) {
+	service := New(&mockStorageWithApplyStores{
+		applies:   &staticApplyStore{},
+		applyLogs: &windowedApplyLogStore{},
+	}, testServerConfig(), nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/logs?apply_id=apply-missing", nil)
+	w := httptest.NewRecorder()
+	service.handleLogsWithoutDatabase(w, req)
+
+	require.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
+	var resp apitypes.ErrorResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, apitypes.ErrCodeNotFound, resp.ErrorCode)
+	assert.Equal(t, `no schema change found for apply "apply-missing" on this server`, resp.Error)
 }
 
 // An apply whose whole history fits the window is reported complete, so the
@@ -8393,6 +8416,7 @@ func TestCutoverHandler(t *testing.T) {
 		err := json.NewDecoder(retryW.Body).Decode(&resp)
 		require.NoError(t, err)
 		assert.True(t, resp.Accepted)
+		assert.Equal(t, apitypes.ControlStatusAlreadyRequested, resp.Status, "the retry joined the pending request and recorded nothing new")
 	})
 
 	t.Run("returns accepted without queuing when cutover already in progress", func(t *testing.T) {

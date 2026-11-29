@@ -931,6 +931,9 @@ func (s *applyStore) Create(ctx context.Context, apply *storage.Apply) (int64, e
 	if err := verifyExpectedLockIntent(ctx, writeTx.tx, apply); err != nil {
 		return 0, err
 	}
+	if err := refuseConsumedRollbackPlan(ctx, writeTx.tx, apply); err != nil {
+		return 0, err
+	}
 	if err := pinRecordedLock(ctx, writeTx.tx, apply); err != nil {
 		return 0, err
 	}
@@ -1225,6 +1228,9 @@ func (s *applyStore) createWithRowsOnce(ctx context.Context, apply *storage.Appl
 	if err := verifyExpectedLockIntent(ctx, writeTx.tx, apply); err != nil {
 		return 0, err
 	}
+	if err := refuseConsumedRollbackPlan(ctx, writeTx.tx, apply); err != nil {
+		return 0, err
+	}
 	if err := pinRecordedLock(ctx, writeTx.tx, apply); err != nil {
 		return 0, err
 	}
@@ -1350,6 +1356,36 @@ func verifyExpectedLockIntent(ctx context.Context, tx *rebindTx, apply *storage.
 	}
 	apply.LockID = lockID
 	return nil
+}
+
+// refuseConsumedRollbackPlan refuses an apply confirmed from a lock-pinned
+// rollback plan when that plan already produced an apply. A rollback plan runs
+// once (ST-2), and the pin stays on the lock after its apply is stored, so the
+// refusal has to happen here, in the transaction that inserts the apply. It
+// runs after verifyExpectedLockIntent has locked the pinned lock row, so two
+// confirms of one plan take turns: the second reads the first one's apply,
+// whatever state that apply has reached by then. The read is a locking read
+// so it sees the latest committed apply rather than an older snapshot.
+func refuseConsumedRollbackPlan(ctx context.Context, tx *rebindTx, apply *storage.Apply) error {
+	if !strings.HasPrefix(apply.ExpectedPendingPlanID, storage.RollbackPendingPlanPrefix) {
+		return nil
+	}
+	var existing string
+	err := tx.QueryRowContext(ctx, `
+		SELECT apply_identifier
+		FROM applies
+		WHERE plan_id = ?
+		ORDER BY id
+		LIMIT 1
+		FOR UPDATE
+	`, apply.PlanID).Scan(&existing)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("check whether rollback plan %d already produced an apply before creating apply %s: %w", apply.PlanID, apply.ApplyIdentifier, err)
+	}
+	return fmt.Errorf("create apply %s: rollback plan %d already ran as apply %s: %w", apply.ApplyIdentifier, apply.PlanID, existing, storage.ErrRollbackPlanAlreadyApplied)
 }
 
 // pinRecordedLock locks the lock row an apply records as its lock, in the
@@ -1573,6 +1609,8 @@ func (s *applyStore) GetByPlan(ctx context.Context, planID int64) (*storage.Appl
 		SELECT `+applyColumns+`
 		FROM applies
 		WHERE plan_id = ?
+		ORDER BY id
+		LIMIT 1
 	`, planID)
 
 	return scanApply(row)
@@ -3305,6 +3343,33 @@ func (s *applyStore) WithBranchReconcileElection(ctx context.Context, fn func(co
 		return fmt.Errorf("work function is required to reconcile engine branches under election")
 	}
 	_, err := reapUnderElection(ctx, s.db, s.locker, branchReconcileSweep,
+		func(ctx context.Context) ([]struct{}, error) {
+			return nil, fn(ctx)
+		})
+	return err
+}
+
+// storageRetentionLockName elects the one instance that purges old rows from
+// SchemaBot's own tables each pass. One lock covers every table the purge
+// handles, so tables added later share a single election and never purge in
+// parallel with each other.
+const storageRetentionLockName = "schemabot_storage_retention"
+
+// storageRetentionSweep identifies the storage retention pass to the shared
+// election.
+var storageRetentionSweep = strandedSweep{
+	lockName: storageRetentionLockName,
+	busy:     storage.ErrStorageRetentionBusy,
+	subject:  "old storage rows",
+}
+
+// WithStorageRetentionElection runs fn on the elected instance, holding the
+// lock until fn returns. See storage.ApplyStore for the contract.
+func (s *applyStore) WithStorageRetentionElection(ctx context.Context, fn func(context.Context) error) error {
+	if fn == nil {
+		return fmt.Errorf("work function is required to purge old storage rows under election")
+	}
+	_, err := reapUnderElection(ctx, s.db, s.locker, storageRetentionSweep,
 		func(ctx context.Context) ([]struct{}, error) {
 			return nil, fn(ctx)
 		})

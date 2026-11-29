@@ -2,6 +2,7 @@ package commands
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/glyph"
 )
@@ -116,7 +118,98 @@ func TestUnlockCmdForceConfirmedReleasesAnotherOwnersLock(t *testing.T) {
 	assert.Contains(t, out, unlockTakeoverWarning+unlockTakeoverPrompt)
 	assert.Contains(t, out, "Force released lock for orders (mysql)\n   Previous owner: octo-org/orders#7\n")
 	require.Len(t, srv.releases, 1)
-	assert.Equal(t, map[string]any{"database": "orders", "database_type": "mysql", "force": true}, srv.releases[0])
+	assert.Equal(t, map[string]any{"database": "orders", "database_type": "mysql", "force": true, "id": float64(3)}, srv.releases[0],
+		"the release names the lock the prompt showed")
+}
+
+// A forced unlock names the lock it checked, so a lock released and taken
+// again before the release arrives stays held. That holds whether the checked
+// lock was another owner's, released with -y, or the caller's own, released
+// without a question. The command reads the lock again, names who holds it
+// now, says nothing was released, and keeps the server's error code for
+// --json.
+func TestUnlockCmdForceLeavesALockTakenAgainSinceItWasChecked(t *testing.T) {
+	ownLock := anotherOwnersLock()
+	ownLock.Owner = client.GenerateCLIOwner()
+	// The holder names itself, so its owner carries a right-to-left override
+	// that the message must not pass to the terminal.
+	takenAgain := &client.LockInfo{
+		ID: 9, Database: "orders", DatabaseType: "mysql", Owner: "octo-org/\u202eorders#9",
+		Repository: "octo-org/orders", PullRequest: 9, CreatedAt: time.Now(),
+	}
+	for _, tc := range []struct {
+		name string
+		held *client.LockInfo
+		cmd  UnlockCmd
+	}{
+		{"another owner's lock with -y", anotherOwnersLock(), UnlockCmd{Force: true, AutoApprove: true}},
+		{"another owner's lock with -y, --json", anotherOwnersLock(), UnlockCmd{Force: true, AutoApprove: true, JSON: true}},
+		{"the caller's own lock, --json", ownLock, UnlockCmd{Force: true, JSON: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := &lockTestServer{
+				held:          tc.held,
+				heldLater:     takenAgain,
+				releaseStatus: http.StatusConflict,
+				releaseBody: apitypes.ErrorResponse{
+					Error:     "lock on database \"orders\" is no longer the lock this release named",
+					ErrorCode: apitypes.ErrCodeLockReplaced,
+				},
+			}
+			endpoint := srv.start(t)
+			withoutTerminal(t)
+			cmd := tc.cmd
+			cmd.Database, cmd.Type = "orders", "mysql"
+
+			out, err := runLockCmd(endpoint, cmd.Run)
+			require.EqualError(t, err, "the lock on orders (mysql) was released and taken again after it was checked and is now held by octo-org/orders#9, so nothing was released; run the command again to review it")
+			require.ErrorIs(t, err, client.ErrLockReplaced)
+			apiErr, ok := errors.AsType[*client.APIError](err)
+			require.True(t, ok, "the refusal keeps the server's error for --json")
+			assert.Equal(t, apitypes.ErrCodeLockReplaced, apiErr.ErrorCode)
+			assert.NotContains(t, out, "Force released")
+			require.Len(t, srv.releases, 1)
+			assert.Equal(t, float64(tc.held.ID), srv.releases[0]["id"], "the release names the lock that was checked")
+		})
+	}
+}
+
+// When the lock cannot be read again after the refusal, the command does not
+// know who holds it, so it names no holder and does not claim the lock is
+// free; it still says nothing was released.
+func TestUnlockCmdForceLockTakenAgainAndReadFails(t *testing.T) {
+	srv := &lockTestServer{
+		held:              anotherOwnersLock(),
+		lookupStatusLater: http.StatusInternalServerError,
+		releaseStatus:     http.StatusConflict,
+		releaseBody:       apitypes.ErrorResponse{Error: "replaced", ErrorCode: apitypes.ErrCodeLockReplaced},
+	}
+	endpoint := srv.start(t)
+	withoutTerminal(t)
+	cmd := UnlockCmd{Database: "orders", Type: "mysql", Force: true, AutoApprove: true}
+
+	_, err := runLockCmd(endpoint, cmd.Run)
+	require.EqualError(t, err, "the lock on orders (mysql) was released and taken again after it was checked, so nothing was released; run the command again to review the lock held now")
+	require.ErrorIs(t, err, client.ErrLockReplaced)
+	assert.Len(t, srv.reads, 2, "the lock is read once before the release and once after the refusal")
+}
+
+// A server that predates the pinned forced release refuses a forced release
+// naming a lock id. The forced unlock then releases the lock the way that
+// server releases every forced unlock, whichever lock is held, so upgrading
+// the CLI before the server keeps --force working.
+func TestUnlockCmdForceFallsBackOnAServerWithoutPinnedRelease(t *testing.T) {
+	srv := &lockTestServer{held: anotherOwnersLock(), refuseForcedID: true, releaseStatus: http.StatusOK, releaseBody: map[string]any{}}
+	endpoint := srv.start(t)
+	withoutTerminal(t)
+
+	out, err := runLockCmd(endpoint, (&UnlockCmd{Database: "orders", Type: "mysql", Force: true, AutoApprove: true}).Run)
+	require.NoError(t, err)
+	assert.Contains(t, out, "Force released lock for orders (mysql)\n")
+	require.Len(t, srv.releases, 2)
+	assert.Equal(t, float64(3), srv.releases[0]["id"], "the first release names the lock that was checked")
+	assert.Equal(t, map[string]any{"database": "orders", "database_type": "mysql", "force": true}, srv.releases[1],
+		"the retry releases whichever lock is held, as that server does")
 }
 
 // With -y a forced unlock asks nothing, even with no terminal, so scripts that
@@ -225,6 +318,9 @@ func TestForcedTakeoverIsRefusedWhenTheServerReportsNoLockID(t *testing.T) {
 // releases it receives and counts the acquires.
 type forceApplyServer struct {
 	locks []string
+	// releaseReplaced answers every release as a lock released and taken
+	// again since the command checked it.
+	releaseReplaced bool
 
 	mu       sync.Mutex
 	lookups  int
@@ -265,6 +361,12 @@ func (s *forceApplyServer) start(t *testing.T) string {
 			var sent map[string]any
 			assert.NoError(t, json.NewDecoder(r.Body).Decode(&sent))
 			s.releases = append(s.releases, sent)
+			if s.releaseReplaced {
+				w.WriteHeader(http.StatusConflict)
+				_, writeErr := w.Write([]byte(`{"error":"lock replaced","error_code":"` + apitypes.ErrCodeLockReplaced + `"}`))
+				assert.NoError(t, writeErr)
+				return
+			}
 			_, writeErr := w.Write([]byte(`{}`))
 			assert.NoError(t, writeErr)
 		case "POST /api/locks/acquire":
@@ -321,8 +423,46 @@ func TestForcedApplyConfirmedBreaksAnotherOwnersLock(t *testing.T) {
 	assert.Contains(t, out, applyTakeoverWarning+applyTakeoverPrompt)
 	assert.Contains(t, out, "Force released lock for testdb (mysql)\n   Previous owner: cli:alice@build-host\n")
 	require.Len(t, srv.releases, 1)
-	assert.Equal(t, map[string]any{"database": "testdb", "database_type": "mysql", "force": true}, srv.releases[0])
+	assert.Equal(t, map[string]any{"database": "testdb", "database_type": "mysql", "force": true, "id": float64(5)}, srv.releases[0],
+		"the release names the lock the prompt showed")
 	assert.Equal(t, 1, srv.acquires)
+}
+
+// A forced apply names the lock it checked when it breaks it, so a lock
+// released and taken again before the release arrives stays held, and the
+// apply stops without taking the lock or applying anything. It reads the lock
+// again and names who holds it now, or says none is held.
+func TestForcedApplyLeavesALockTakenAgainSinceItWasChecked(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		heldNow string
+		wantErr string
+	}{
+		{
+			name:    "held by another owner now",
+			heldNow: lockBody(t, 9, "cli:bob@build-host"),
+			wantErr: "the lock on testdb (mysql) was released and taken again after it was checked and is now held by cli:bob@build-host, so nothing was applied; run the command again to review it",
+		},
+		{
+			name:    "released again since",
+			heldNow: "",
+			wantErr: "the lock on testdb (mysql) was released and taken again after it was checked, and no lock is held on it now, so nothing was applied; run the command again if you still need to",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := &forceApplyServer{locks: []string{lockBody(t, 5, "cli:alice@build-host"), tc.heldNow}, releaseReplaced: true}
+			endpoint := srv.start(t)
+			withoutTerminal(t)
+
+			out, err := srv.run(t, endpoint, true)
+			require.EqualError(t, err, tc.wantErr)
+			require.ErrorIs(t, err, client.ErrLockReplaced)
+			assert.NotContains(t, out, "Force released")
+			require.Len(t, srv.releases, 1)
+			assert.Equal(t, float64(5), srv.releases[0]["id"])
+			assert.Zero(t, srv.acquires, "the apply never takes the lock")
+		})
+	}
 }
 
 // With -y a forced apply shows no lock prompt and needs no terminal, so

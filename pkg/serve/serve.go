@@ -181,6 +181,10 @@ type webhookRuntime struct {
 	// quotaProbes keep each App's installation budgets observed while the
 	// server has no GitHub traffic of its own, one probe per App.
 	quotaProbes []*ghclient.QuotaProbe
+	// startMergeGateProcessor and stopMergeGateProcessor run the processor
+	// that re-plans sibling PR checks after a target's schema changes.
+	startMergeGateProcessor func(context.Context)
+	stopMergeGateProcessor  func()
 }
 
 // startQuotaProbes starts every App's quota probe. Every App is marked
@@ -661,6 +665,9 @@ func registerPlanetScaleMTLS(cfg *api.ServerConfig, logger *slog.Logger) error {
 // resources (Close). Run is Build plus SchemaBot's own gRPC/HTTP listeners.
 func Build(ctx context.Context, cfg *api.ServerConfig, opts ...Option) (*Server, error) {
 	if err := cfg.ValidateExperimentalStrata(); err != nil {
+		return nil, err
+	}
+	if err := validateStorageRetentionWindows(cfg); err != nil {
 		return nil, err
 	}
 	o := options{logger: slog.Default()}
@@ -1214,16 +1221,17 @@ func (s *Server) MetricsHandler() http.Handler {
 }
 
 // Start launches the server's background work: the operator driver pool
-// (dispatches queued applies and recovers stale ones), the remote-deployment
-// health monitor, the webhook inbox monitor (emits durable-inbox depth/backlog
-// metrics), the startup target probe, the GitHub quota probe (keeps each App
-// installation's budget observed while no deliveries arrive), and the
-// pending-drops cleaner — all of which run until ctx is
-// canceled or Close is called. It also kicks off a one-shot terminal outcome
-// reconciliation that, once started, runs independently of ctx (it repairs
-// interrupted terminal comments and checks and must not be cut short by a request context)
-// until Close bounds it; it runs before the operator so recovered applies attach
-// observers first.
+// (dispatches queued applies and recovers stale ones), the merge gate
+// processor (re-plans sibling PR checks after a target's schema changes), the
+// remote-deployment health monitor, the webhook inbox monitor (emits
+// durable-inbox depth/backlog metrics), the startup target probe, the GitHub
+// quota probe (keeps each App installation's budget observed while no
+// deliveries arrive), and the pending-drops cleaner — all of which run until
+// ctx is canceled or Close is called. It also kicks off a one-shot terminal
+// outcome reconciliation that, once started, runs independently of ctx (it
+// repairs interrupted terminal comments and checks and must not be cut short
+// by a request context) until Close bounds it; it runs before the operator so
+// recovered applies attach observers first.
 //
 // The operator starts claiming work as soon as Start returns, so an embedder
 // binds its own listeners before calling it: a process that then fails to bind
@@ -1235,6 +1243,12 @@ func (s *Server) Start(ctx context.Context) {
 	}
 	if s.webhook.startDurableWebhookDispatch != nil {
 		s.webhook.startDurableWebhookDispatch(ctx)
+	}
+	// The merge gate processor starts before the operator on purpose: no
+	// apply the operator drives may ever run while the processor that drains
+	// its merge gate request is not yet up. Keep this order.
+	if s.webhook.startMergeGateProcessor != nil {
+		s.webhook.startMergeGateProcessor(ctx)
 	}
 	s.webhook.startQuotaProbes(ctx)
 	s.svc.StartOperator(ctx)
@@ -1289,8 +1303,8 @@ func (s *Server) stopTargetProbe() {
 }
 
 // Close releases the resources the Server owns and returns all cleanup errors
-// encountered, joined together. It stops the startup target probe and the
-// pending-drops cleaner, stops the
+// encountered, joined together. It stops the startup target probe, the
+// pending-drops cleaner, and the merge gate processor, stops the
 // operator (before closing the gRPC client it built, see below), shuts down
 // telemetry (best-effort: flush failures are logged, not returned), closes
 // that gRPC fallback client, and closes the service. svc.Close
@@ -1311,6 +1325,9 @@ func (s *Server) Close() error {
 	s.stopTargetProbe()
 	s.webhook.stopQuotaProbes()
 	s.svc.StopPendingDropsCleaner()
+	if s.webhook.stopMergeGateProcessor != nil {
+		s.webhook.stopMergeGateProcessor()
+	}
 	if s.webhook.stopDurableWebhookDispatch != nil {
 		s.webhook.stopDurableWebhookDispatch()
 	}
@@ -1604,6 +1621,8 @@ func buildSingleAppWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Servi
 		handler:                        handler,
 		reconcileTerminalApplyOutcomes: handler.ReconcileTerminalApplyOutcomes,
 		quotaProbes:                    []*ghclient.QuotaProbe{newQuotaProbe(serverConfig, ghClient, "default", logger)},
+		startMergeGateProcessor:        handler.StartMergeGateProcessor,
+		stopMergeGateProcessor:         handler.StopMergeGateProcessor,
 	}, nil
 }
 
@@ -1741,6 +1760,8 @@ func buildMultiAppWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Servic
 		handler:                        handler,
 		reconcileTerminalApplyOutcomes: handler.ReconcileTerminalApplyOutcomes,
 		quotaProbes:                    quotaProbes,
+		startMergeGateProcessor:        handler.StartMergeGateProcessor,
+		stopMergeGateProcessor:         handler.StopMergeGateProcessor,
 	}, nil
 }
 
@@ -1824,6 +1845,39 @@ func parseWebhookReconcileScanBounds(logger *slog.Logger) (maxPages int, lookbac
 		}
 	}
 	return maxPages, lookback
+}
+
+// validateStorageRetentionWindows refuses a storage_retention window that would
+// delete rows the webhook reconciler still reads. The fixed floor, GitHub's
+// redelivery limit, is api.MinStorageRetentionWebhookEvents and is checked by
+// the config itself; a raised reconcile lookback can lift the floor above it,
+// and that lookback is resolved from WEBHOOK_RECONCILE_LOOKBACK in this
+// package, so this is the one place that knows both the configured window and
+// the lookback in force. It fails startup rather than clamping, because a
+// silently raised window would hide that the operator's value was wrong.
+//
+// A server that does not run the webhook reconciler is checked too: it shares
+// its storage with deployments that do, and a deployment that omits the
+// variable runs the default lookback.
+func validateStorageRetentionWindows(cfg *api.ServerConfig) error {
+	if !cfg.StorageRetentionEnabled() {
+		return nil
+	}
+	window, err := cfg.StorageRetentionWebhookEvents()
+	if err != nil {
+		return err
+	}
+	// The malformed-value diagnosis belongs to the one place that applies the
+	// lookback, so this check reads it quietly.
+	_, lookback := parseWebhookReconcileScanBounds(slog.New(slog.DiscardHandler))
+	coverage := webhook.ReconcileInboxCoverageWindow(lookback)
+	if window >= coverage.Total() {
+		return nil
+	}
+	return fmt.Errorf("storage_retention.webhook_events is %s, shorter than the %s the webhook reconciler still reads: "+
+		"its lookback is %s (WEBHOOK_RECONCILE_LOOKBACK, or its default when unset) plus a %s grace plus a %s failed-delivery cool-off; "+
+		"set storage_retention.webhook_events to at least %s, or shorten WEBHOOK_RECONCILE_LOOKBACK",
+		window, coverage.Total(), coverage.Lookback, coverage.Grace, coverage.FailedCoverageCoolOff, coverage.Total())
 }
 
 // maxSynchronizeQuietPeriod caps WEBHOOK_SYNCHRONIZE_QUIET_PERIOD. Every push

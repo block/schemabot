@@ -17,8 +17,9 @@ import (
 // not print a second line. A refusal is a failure, not a retry: the same
 // request is refused again until the freeze ends or an approver acts.
 //
-// quiet keeps stdout clean for a caller parsing it (-o json): the refusal then
-// travels in the error, which main writes to stderr.
+// quiet keeps stdout to one document for a caller parsing it (-o json): the
+// refusal then travels in the error, which main writes to stdout as the JSON
+// error with the server's code.
 func reportChangeGate(err error, environment, operation string, overrideAsked, quiet bool) error {
 	apiErr, ok := errors.AsType[*client.APIError](err)
 	if !ok {
@@ -35,7 +36,7 @@ func reportChangeGate(err error, environment, operation string, overrideAsked, q
 			Message:         apiErr.Message,
 		}
 		if quiet {
-			return &changeGateRefusal{text: strings.Join(templates.ChangeGateRefusedText(data), " "), cause: err}
+			return &refusalError{text: strings.Join(templates.ChangeGateRefusedText(data), " "), cause: err}
 		}
 		templates.WriteChangeGateRefused(data)
 		return fmt.Errorf("%w: %w", ErrSilent, err)
@@ -45,13 +46,15 @@ func reportChangeGate(err error, environment, operation string, overrideAsked, q
 	return err
 }
 
-// changeGateRefusal is a refusal reported in the error, for -o json. Its text
-// is the template's, which keeps server strings terminal-safe; the API error
-// stays reachable through Unwrap for lock cleanup but is never printed.
-type changeGateRefusal struct {
+// refusalError is a server refusal the CLI words itself. Its text is the
+// CLI's, which keeps server strings terminal-safe and names commands with the
+// route this CLI was invoked with. The API error stays reachable through
+// Unwrap, so lock cleanup still sees it and a --json failure still carries the
+// server's error code, but its message is never printed.
+type refusalError struct {
 	text  string
 	cause error
 }
 
-func (e *changeGateRefusal) Error() string { return e.text }
-func (e *changeGateRefusal) Unwrap() error { return e.cause }
+func (e *refusalError) Error() string { return e.text }
+func (e *refusalError) Unwrap() error { return e.cause }

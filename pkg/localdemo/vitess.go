@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -73,19 +74,12 @@ func localscaleImage(version string) string {
 // inside it. The cluster itself is rebuilt from the seed schema whenever the
 // container restarts, so the sample is a demonstration rather than a database
 // to keep work in.
-func ensureVitess(ctx context.Context, project, version string, report func(string)) (Database, error) {
-	report("Checking Docker")
-	if err := requireLocalDocker(ctx); err != nil {
+func ensureVitess(ctx context.Context, project, version string, progress Progress) (Database, error) {
+	progress.step("Checking Docker")
+	endpoint, err := requireLocalDocker(ctx)
+	if err != nil {
 		return Database{}, err
 	}
-	storage, err := ensureSQL(ctx, sqlSample{
-		project: project, engine: "mysql", label: "vitess-storage",
-		seed: "CREATE DATABASE schemabot;\n", seedStage: "Preparing SchemaBot's own database",
-	}, report)
-	if err != nil {
-		return Database{}, fmt.Errorf("prepare the sample's state database: %w", err)
-	}
-
 	name, err := sampleName(project, "vitess")
 	if err != nil {
 		return Database{}, err
@@ -96,11 +90,56 @@ func ensureVitess(ctx context.Context, project, version string, report func(stri
 	if err != nil {
 		return Database{}, err
 	}
-	if strings.TrimSpace(string(listed)) == "" {
-		report("Preparing " + image + " (downloading if needed)")
-		if err = ensureImage(ctx, image); err != nil {
+	needsCluster := strings.TrimSpace(string(listed)) == ""
+	needsImage := false
+	if needsCluster {
+		present, err := imagePresent(ctx, image)
+		if err != nil {
 			return Database{}, err
 		}
+		needsImage = !present
+	}
+
+	// The cluster image and the state database are independent: one is
+	// downloaded, the other is a second container that starts and seeds itself.
+	// Download while the state database comes up, so the state database costs
+	// nothing on the run where the download dominates setup.
+	var pulled chan error
+	cancelPull := context.CancelFunc(func() {})
+	pullProgress := &gatedPull{report: progress.pull}
+	if needsImage {
+		var pullCtx context.Context
+		pullCtx, cancelPull = context.WithCancel(ctx)
+		defer cancelPull()
+		pulled = make(chan error, 1)
+		go func() { pulled <- pullImage(pullCtx, endpoint, image, pullProgress.observe) }()
+	}
+
+	storage, err := ensureSQL(ctx, sqlSample{
+		project: project, engine: "mysql", label: "vitess-storage",
+		seed:        "CREATE DATABASE schemabot;\n",
+		createStage: "Creating SchemaBot's own database",
+		seedStage:   "Preparing SchemaBot's own database",
+	}, progress)
+	if err != nil {
+		return Database{}, errors.Join(
+			fmt.Errorf("prepare the sample's state database: %w", err),
+			abandonPull(pulled, cancelPull),
+		)
+	}
+
+	if needsImage {
+		// The step is reported here rather than when the download starts, so
+		// the printed steps follow the state database's in the order setup
+		// waits on them, and the download's progress shows only under its own
+		// step.
+		progress.step("Downloading " + image)
+		pullProgress.show()
+		if err = <-pulled; err != nil {
+			return Database{}, err
+		}
+	}
+	if needsCluster {
 		// The API port and the proxy ports are reserved as one block, so the
 		// proxy ports can never include the API port. The proxy ports are
 		// published at an offset, so two projects can each run a sample without
@@ -133,7 +172,7 @@ func ensureVitess(ctx context.Context, project, version string, report func(stri
 		return Database{}, fmt.Errorf("container %s is not this project's sample; refusing to use it", name)
 	}
 	if c.State.Status == "created" {
-		report("Preparing sample keyspace and tables")
+		progress.step("Preparing sample keyspace and tables")
 		proxyBase, err := sampleProxyBase(c)
 		if err != nil {
 			return Database{}, fmt.Errorf("read the proxy ports of new sample %s: %w", name, err)
@@ -143,7 +182,7 @@ func ensureVitess(ctx context.Context, project, version string, report func(stri
 		}
 	}
 	if !c.State.Running {
-		report("Starting your sample cluster")
+		progress.step("Starting your sample cluster")
 		if _, err = run(ctx, nil, "start", name); err != nil {
 			if c.State.Status == "created" {
 				// A container that never started holds no data. Removing it
@@ -178,7 +217,7 @@ func ensureVitess(ctx context.Context, project, version string, report func(stri
 		Namespace:    sampleVitessDatabase,
 	}
 
-	report("Waiting for the cluster to come up")
+	progress.step("Waiting for the cluster to come up")
 	if err := waitForLocalscale(ctx, name, result.APIURL); err != nil {
 		return Database{}, err
 	}
@@ -212,6 +251,26 @@ func sampleProxyBase(c container) (int, error) {
 		return 0, fmt.Errorf("proxy port %d is published on %q: %w", sampleProxyPortStart, bindings[0].HostPort, err)
 	}
 	return port, nil
+}
+
+// abandonPull settles the cluster image download when setup stops before it
+// needs the image. A download that already failed returns its own error, so
+// both causes reach the user at once instead of the second only on the retry.
+// One still running is cancelled and waited for, so no docker pull outlives
+// setup; the error it then returns is the cancellation this function caused,
+// which says nothing about the image, so it is not reported.
+func abandonPull(pulled <-chan error, cancel context.CancelFunc) error {
+	if pulled == nil {
+		return nil
+	}
+	select {
+	case err := <-pulled:
+		return err
+	default:
+	}
+	cancel()
+	<-pulled
+	return nil
 }
 
 // sampleProxyPortMap reads what host port each of the container's proxy ports

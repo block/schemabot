@@ -494,11 +494,13 @@ func cleanSingleLintReason(reason string) string {
 // dropped") is left alone. Two quoted shapes carry spaces and are still
 // unambiguously SQL: an operation or statement fragment led by a DDL keyword
 // ("DROP TABLE `t`", "TRUNCATE PARTITION"), and a type or key part followed
-// by attribute words ("int(11) unsigned", "created_at DESC").
+// by attribute words ("int(11) unsigned", "created_at DESC"). A doubled
+// double quote inside a token is how PostgreSQL spells a quote in a name
+// ("a""b"), so it stays part of the one identifier.
 var (
-	doubleQuotedIdentifier = regexp.MustCompile(`"([A-Za-z0-9_$.(),']+)"`)
+	doubleQuotedIdentifier = regexp.MustCompile(`"((?:[A-Za-z0-9_$.(),']|"")+)"`)
 	quotedSQLFragment      = regexp.MustCompile(`"((?:ALTER|CREATE|DROP|RENAME|TRUNCATE|DISCARD|COALESCE)\b[^"]*)"`)
-	quotedTokenWithSuffix  = regexp.MustCompile(`"([A-Za-z0-9_$.(),']+(?: (?:unsigned|signed|zerofill|precision|varying|DESC))+)"`)
+	quotedTokenWithSuffix  = regexp.MustCompile(`"((?:[A-Za-z0-9_$.(),']|"")+(?: (?:unsigned|signed|zerofill|precision|varying|DESC))+)"`)
 )
 
 // codeSpan wraps content in a markdown inline code span. Content that itself

@@ -118,9 +118,9 @@ type indexDropInterruptedError struct {
 
 func (e *indexDropInterruptedError) Error() string {
 	if e.timedOut {
-		return fmt.Sprintf("the concurrent drop of index %q ran past %s and was cancelled", e.index, e.limit)
+		return fmt.Sprintf("the concurrent drop of index %s ran past %s and was cancelled", quoteName(e.index), e.limit)
 	}
-	return fmt.Sprintf("the concurrent drop of index %q was cancelled before it finished", e.index)
+	return fmt.Sprintf("the concurrent drop of index %s was cancelled before it finished", quoteName(e.index))
 }
 
 func (e *indexDropInterruptedError) Unwrap() error { return e.err }

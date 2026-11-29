@@ -83,7 +83,7 @@ func TestAggregateReplanRequiresReplacementEvidence(t *testing.T) {
 					return
 				}
 				for _, row := range rows {
-					stored, err := checks.UpsertPlanResult(ctx, row, storage.PlanDriftClean)
+					stored, err := checks.UpsertPlanResult(ctx, row, storage.PlanDriftClean, storage.UnorderedPlan)
 					require.NoError(t, err)
 					require.True(t, stored)
 					if row.Environment == "sandbox" {

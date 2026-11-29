@@ -109,10 +109,30 @@ the non-reserved namespaces.
 Supply concrete live namespace names when selecting them. `{env}` and `$ENV`
 are schema-directory placeholders, so both are rejected in `--namespace` and
 `POST /api/pull` `namespaces` arguments. A namespace argument that is not one
-concrete, unreserved name, or that repeats, answers `400` with `error_code`
-`invalid_request` and says what to change. When the deployment that serves the
-database cannot be reached, pull answers `503` with `error_code`
-`engine_unavailable`; retry after a short wait.
+concrete, unreserved name, or that repeats, answers `400` and says what to
+change. When the deployment that serves the database cannot be reached, pull
+answers `503` with `error_code` `engine_unavailable`; retry after a short wait.
+
+Every `400` from `POST /api/pull` carries `error_code` `invalid_request`,
+whatever the request got wrong: a missing or conflicting `database`, `app`, or
+`environment`, a route the server does not configure, a namespace no target
+selects, or a lint request the server cannot audit. Match the code rather than
+the message, and correct the request before sending it again. A request with no
+`environment` answers:
+
+```json
+{
+  "error": "environment is required",
+  "error_code": "invalid_request"
+}
+```
+
+Two pull answers carry no `error_code`, so match their HTTP status instead. A
+`500` means the pull failed inside SchemaBot; retry it, and if it keeps
+failing, the server logs name the cause. A `501` means the database's engine
+does not support pull, so sending the request again cannot succeed.
+
+Pull a database's schema from the CLI:
 
 ```sh
 schemabot pull -d shop -e production
@@ -206,10 +226,10 @@ The CLI adds this line above the table's SQL:
 -- Table `orders` — rows ~18,402,551, size ~4.0 GiB (engine estimates)
 ```
 
-To see the structured payload, add `-o json`:
+To see the structured payload, add `--json`:
 
 ```sh
-schemabot pull -d shop -e production --table orders --catalog-detail detailed -o json
+schemabot pull -d shop -e production --table orders --catalog-detail detailed --json
 ```
 
 The pretty view keeps columns and indexes in the SQL instead of repeating them.
@@ -541,7 +561,7 @@ naming it and the selectable ones, rather than answered with an empty schema:
 ```json
 {
   "error": "database \"orders\" environment \"production\" has no targets entry selecting namespaces [shop_l]; the selectable namespaces are [shop_0, shop_1]",
-  "error_code": ""
+  "error_code": "invalid_request"
 }
 ```
 
@@ -632,6 +652,15 @@ false. Every apply created before the walk began is listed exactly once.
 anything else returns `400` naming the mismatch. The response echoes `limit`,
 `max_limit`, and `starting_after`. `schemabot status -d` follows every page,
 so it always lists the whole history.
+
+A first page with no applies tells a mistyped name from an empty history. A
+database that is neither configured on the server nor named by any recorded
+apply returns `404`, and so does an environment the configured database does
+not have. The error carries `error_code` `not_found`, names the database
+and, for an environment, lists the ones it has. A database the server no
+longer configures keeps its recorded history, and a configured environment
+with no applies is an empty page. A server that configures no databases
+answers with the empty page, since it has no list to check the name against.
 
 Start with the database and environment you inspected:
 
@@ -753,6 +782,8 @@ uses the target database dialect and preserves quoted names and values. If
 without choosing another dialect.
 
 While an apply runs, `GET /api/progress/apply/{apply_id}` is the live view.
+`schemabot progress <apply_id> --json` prints one snapshot of the same
+document and never opens the interactive watcher.
 Table entries identify the DDL and task state. Available metrics depend on the
 engine and execution phase: copying can report rows and percent complete;
 `eta_seconds` is an estimate and may be omitted. Do not interpret an absent ETA
@@ -909,7 +940,7 @@ ever sent, and when the requests cannot be read.
     "operation": "cancel",
     "status": "failed",
     "revision": 0,
-    "error_message": "cancel is supported for PostgreSQL index builds only: this schema change runs as plain DDL that commits or fails on its own",
+    "error_message": "a running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own",
     "requested_by": "cli:alice",
     "settled_at": "2026-03-04T17:22:41Z"
   }
@@ -928,9 +959,10 @@ retrying does not fix. When the server cannot read the apply or its tasks from
 its own storage, or the apply has no deployment recorded, the route answers
 `500` with `error_code` `storage_error` and a fixed message that names the apply
 and leaves the cause in the server logs; clients retry it as a transient failure.
-`schemabot status <apply_id>` prints "No schema change found" only for the
-unknown `apply_id`. It reports every other error answer as an error and exits
-non-zero.
+`schemabot status <apply_id>` reports an unknown `apply_id` as "no schema
+change found" and exits non-zero, as it does for every other error answer.
+With `--json`, it writes the error to stdout as
+`{"error": {"code": "not_found", "message": "…"}}`.
 
 <details>
 <summary>Request and response example</summary>
@@ -2010,8 +2042,10 @@ A `drop_tables` entry that names no live table on the target plans nothing.
 The planner reports it in `unmatched_drop_tables`, in the order the config
 lists the entries, and the PR comment and CLI print one line per entry for the
 first 20 and count the rest in one more line. On a plan with a `rollout`, the
-field describes the primary target only, and neither the PR comment nor the
-CLI prints it. Like
+field describes the primary target only, and `rollout.unmatched_drop_tables`
+lists the entries that name no table on any target. The PR comment and CLI
+print that list instead, so an entry another target still drops a table for
+is not reported. It is empty when a target could not be planned. Like
 `exempt_tables`, the field is carried on the response to the plan request only
 and is omitted when every entry matched.
 
@@ -2289,6 +2323,16 @@ Without `apply_id`, `GET /api/logs/{database}?environment=…` reads the newest
 apply for the database in that environment, which is the one created last. When
 two applies were created in the same instant, the same one is read every time.
 A database with no applies in that environment returns an empty `logs` list.
+A database or environment that does not exist returns `404`, the same as
+history. With `apply_id`, the database in the path must be the apply's
+database; anything else returns `400` with `error_code` `invalid_request`,
+naming the apply's database.
+
+When the server sets `storage_retention.apply_logs`, the storage retention pass
+deletes the entries of an apply that settled longer ago than that window, so
+such an apply also returns an empty `logs` list, the same as one that never
+logged. Its state and history are unchanged. See
+[Apply log window](configuration.md#apply-log-window).
 
 The database-independent route, `GET /api/logs?apply_id=apply-example-73`,
 returns the same shape. The default window is the latest 50 entries, returned
@@ -2296,6 +2340,11 @@ oldest first. Set `limit` to request a larger window. When `truncated` is true,
 older entries exist; increasing the limit reads further back. There is no
 pagination cursor. Remote deployment logs cap the window at 999 entries per
 source, so increasing the limit cannot always recover the whole lifecycle.
+
+An `apply_id` the server never stored answers `404` with `error_code`
+`not_found` and a message that names the ID. `schemabot logs <apply_id>`
+exits non-zero for it, and with `--json` writes
+`{"error": {"code": "not_found", "message": "…"}}` to stdout.
 
 ### Read one target's log
 
@@ -2598,6 +2647,9 @@ Response excerpt (illustrative values):
 }
 ```
 
+`schemabot locks --json` prints the same document. With no locks held,
+`locks` is an empty list.
+
 </details>
 
 ## Give a tool read-only access
@@ -2625,7 +2677,7 @@ complement the live snapshot; they are not a stream of every schema change
 made by any means.
 
 The CLI exposes the same reads: `schemabot status`, `databases`, `list-plans`,
-and `logs` accept `--json`; `schemabot pull` uses `-o json`.
+`logs`, and `pull` accept `--json`.
 
 ## What SchemaBot does not remember
 

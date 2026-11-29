@@ -1025,6 +1025,8 @@ func TestEnginePlanPrivilegeRefusal(t *testing.T) {
 	dsn, db := testutil.StartPostgres(t, "plan_privilege_test")
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY);
+		CREATE ROLE app_owner;
+		ALTER TABLE public.users OWNER TO app_owner;
 		CREATE ROLE plan_limited LOGIN PASSWORD 'plan_limited';
 		GRANT CONNECT, CREATE ON DATABASE plan_privilege_test TO plan_limited;
 		GRANT USAGE ON SCHEMA public TO plan_limited`)
@@ -1051,10 +1053,8 @@ func TestEnginePlanPrivilegeRefusal(t *testing.T) {
 	assert.Equal(t, engine.ExecutionModeBlocked, change.ExecutionMode)
 	assert.Contains(t, change.ModeReason, "in-place changes that need ownership",
 		"the reason must name the tier whose access is missing")
-	assert.Contains(t, change.ModeReason, "provision with: GRANT",
-		"the reason must carry the exact provisioning statement")
-	assert.Contains(t, change.ModeReason, "pg_has_role(plan_limited,",
-		"the reason must carry the exact failed catalog check")
+	assert.Contains(t, change.ModeReason, `provision with: GRANT "app_owner" TO "plan_limited"`,
+		"the reason must carry the exact provisioning statement, granting the owner's access to the engine role")
 	causes := engine.BlockedCauses(change.ModeReason)
 	require.Len(t, causes, 2, "the privilege gap and the size ceiling are independent causes")
 	assert.Contains(t, causes[0], "in-place changes that need ownership", "the privilege cause comes first")
@@ -1410,7 +1410,7 @@ func TestEnginePlanUndeclaredTableIsUnsafeDrop(t *testing.T) {
 		{"events", hierarchy},
 		{"ping", cycle},
 		{"pong", cycle},
-		{"tags", `foreign key constraint(s) "events.events_tag_id_fkey" of tables that stay reference it`},
+		{"tags", `foreign key "events.events_tag_id_fkey" of a table that stays references it`},
 		{"users_history", hierarchy},
 	}
 	changes := result.Changes[0].TableChanges
@@ -1604,15 +1604,6 @@ func TestLiveTablesUnderShadowingSearchPath(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{"events", "invoices", "orders", "users"}, pulled,
 		"every live table must be enumerated, and only the partition and the extension-owned table left out, despite the shadowing search_path")
-
-	keys, err := foreignKeysFor(t.Context(), pool, "public", pulled)
-	require.NoError(t, err)
-	assert.ElementsMatch(t, []tableForeignKeys{
-		{name: "events", foreignKeys: []string{}, crossNamespaceForeignKeys: []string{}, referencedBy: []string{}},
-		{name: "invoices", foreignKeys: []string{"invoices_account_id_fkey"}, crossNamespaceForeignKeys: []string{"invoices_account_id_fkey"}, referencedBy: []string{}},
-		{name: "orders", foreignKeys: []string{"orders_user_id_fkey"}, crossNamespaceForeignKeys: []string{}, referencedBy: []string{}},
-		{name: "users", foreignKeys: []string{}, crossNamespaceForeignKeys: []string{}, referencedBy: []string{"orders_user_id_fkey"}},
-	}, keys, "every table's foreign keys must be read from the real catalog")
 
 	users, err := schemadiff.Introspect(t.Context(), pool, "public", "users")
 	require.NoError(t, err)
@@ -1851,6 +1842,8 @@ func TestEngineApplyPrivilegeRefusal(t *testing.T) {
 	dsn, db := testutil.StartPostgres(t, "privilege_test")
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY);
+		CREATE ROLE app_owner;
+		ALTER TABLE public.users OWNER TO app_owner;
 		CREATE ROLE limited LOGIN PASSWORD 'limited';
 		GRANT CONNECT ON DATABASE privilege_test TO limited;
 		GRANT USAGE ON SCHEMA public TO limited`)
@@ -1866,7 +1859,7 @@ func TestEngineApplyPrivilegeRefusal(t *testing.T) {
 	assert.Equal(t, engine.StateFailed, progress.State)
 	assert.Equal(t, "refused", progress.Metadata["phase"])
 	assert.False(t, progress.Retryable, "a refusal is permanent; the drive must not offer a retry")
-	assert.Contains(t, progress.ErrorMessage, "GRANT")
+	assert.Contains(t, progress.ErrorMessage, `provision with: GRANT "app_owner" TO "limited"`)
 }
 
 // TestEngineApplyTableNotFoundRefusal proves a change targeting a table that
@@ -2223,6 +2216,40 @@ func TestEngineCancelConcurrentIndexBuild(t *testing.T) {
 	assert.False(t, exists, "operator cancellation must not leave an invalid index")
 }
 
+// An operator cancel reaches an ADD COLUMN while it waits for an open writer
+// on the table to finish. The step's statement never runs: the apply settles
+// cancelled, the table keeps its columns, and the writer is never blocked by a
+// queued ACCESS EXCLUSIVE request.
+func TestEngineCancelStepWaitingForItsLock(t *testing.T) {
+	dsn, db := testutil.StartPostgres(t, "cancel_lock_wait_test")
+	_, err := db.ExecContext(t.Context(), "CREATE TABLE public.orders (id bigint PRIMARY KEY, ref text)")
+	require.NoError(t, err)
+	writer := holdOrdersWriter(t, db)
+	defer writer.release(t)
+
+	eng := New()
+	_, err = eng.Apply(t.Context(), applyRequest(dsn, "orders", "ALTER TABLE public.orders ADD COLUMN note text"))
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		got, progressErr := eng.Progress(t.Context(), &engine.ProgressRequest{ResumeState: &engine.ResumeState{MigrationContext: applyTaskID("orders")}})
+		return progressErr == nil && got.Metadata["lock_holder_pid"] != ""
+	}, postgresApplyDeadline, 10*time.Millisecond, "the step never reported waiting for the open writer")
+
+	result, err := eng.Cancel(t.Context(), cancelRequestFor("orders"))
+	require.NoError(t, err)
+	assert.True(t, result.Accepted)
+	assert.Equal(t, "Schema change cancelled before its statement committed", result.Message)
+
+	got := awaitPostgresProgress(t, eng, "orders")
+	assert.Equal(t, engine.StateCancelled, got.State)
+	assert.Equal(t, stepCancelledDetail, got.ErrorMessage)
+	writer.release(t)
+	var columns int
+	err = db.QueryRowContext(t.Context(), `SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'orders' AND column_name = 'note'`).Scan(&columns)
+	require.NoError(t, err)
+	assert.Zero(t, columns, "a cancelled step must leave the table unchanged")
+}
+
 // An operator cancel during a recovery build removes both the pre-existing
 // debris and the recovery build's own invalid index before settling cancelled.
 func TestEngineCancelConcurrentIndexRecoveryBuild(t *testing.T) {
@@ -2403,6 +2430,106 @@ func TestEngineApplyPartitionedParentConcurrentIndexRefusal(t *testing.T) {
 	assert.Equal(t, "refused", progress.Metadata["phase"])
 	assert.False(t, progress.Retryable, "a partitioned-parent refusal is permanent until the plan or target changes")
 	assert.Contains(t, progress.ErrorMessage, "cannot build parent-level indexes concurrently")
+}
+
+// An event trigger a DBA installed to guard DDL refuses the statement. The
+// trigger raises again on every retry, so the apply fails at once rather
+// than spending its retries, and the failure names the SQLSTATE and the
+// server log where the trigger's message is, without rendering the message.
+func TestEngineApplyRefusedByAnEventTriggerFailsAtOnce(t *testing.T) {
+	dsn, db := testutil.StartPostgres(t, "event_trigger_refusal_test")
+	_, err := db.ExecContext(t.Context(), "CREATE TABLE public.accounts (id bigint PRIMARY KEY)")
+	require.NoError(t, err)
+	_, err = db.ExecContext(t.Context(), `
+		CREATE FUNCTION public.block_alter() RETURNS event_trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			RAISE EXCEPTION 'ALTER TABLE is blocked by the DBA policy';
+		END $$`)
+	require.NoError(t, err)
+	_, err = db.ExecContext(t.Context(),
+		"CREATE EVENT TRIGGER block_alter ON ddl_command_start WHEN TAG IN ('ALTER TABLE') EXECUTE FUNCTION public.block_alter()")
+	require.NoError(t, err)
+
+	eng := New()
+	_, err = eng.Apply(t.Context(), applyRequest(dsn, "accounts", "ALTER TABLE public.accounts ADD COLUMN email text"))
+	require.NoError(t, err)
+	failed := awaitPostgresProgress(t, eng, "accounts")
+	require.Equal(t, engine.StateFailed, failed.State, "progress: %+v", failed)
+	assert.False(t, failed.Retryable, "the trigger refuses the statement the same way on every retry")
+	assert.Equal(t, `a trigger or function in the database refused the statement on "accounts" (SQLSTATE P0001); `+
+		`its message is in the server log; change or disable it, then apply again`, failed.ErrorMessage)
+	assert.NotContains(t, failed.ErrorMessage, "DBA policy")
+}
+
+// A table whose dropped columns have used up PostgreSQL's 1,600 column
+// numbers refuses a column add, even though it has one live column. The
+// table stays at the limit on every retry, so the apply fails at once and
+// says to rebuild the table, rather than spending its retries.
+func TestEngineApplyColumnAddOnATableAtTheColumnLimitFailsAtOnce(t *testing.T) {
+	dsn, db := testutil.StartPostgres(t, "column_limit_test")
+	setupCtx, cancel := context.WithTimeout(t.Context(), postgresApplyDeadline)
+	defer cancel()
+	_, err := db.ExecContext(setupCtx, `
+		CREATE TABLE public.events (id bigint PRIMARY KEY);
+		DO $$
+		BEGIN
+			FOR i IN 1..1599 LOOP
+				EXECUTE format('ALTER TABLE public.events ADD COLUMN c%s int', i);
+				EXECUTE format('ALTER TABLE public.events DROP COLUMN c%s', i);
+			END LOOP;
+		END $$`)
+	require.NoError(t, err)
+
+	eng := New()
+	_, err = eng.Apply(t.Context(), applyRequest(dsn, "events", "ALTER TABLE public.events ADD COLUMN kind text"))
+	require.NoError(t, err)
+	failed := awaitPostgresProgress(t, eng, "events")
+	require.Equal(t, engine.StateFailed, failed.State, "progress: %+v", failed)
+	assert.False(t, failed.Retryable, "the table stays at the limit until someone rebuilds it")
+	assert.Equal(t, `"events", or one of its partitions or child tables, has reached PostgreSQL's limit of 1,600 columns, which counts dropped columns until the table is rebuilt (SQLSTATE 54011); `+
+		`copy whichever table is full into a new one to reclaim them (VACUUM FULL does not), then apply again`, failed.ErrorMessage)
+}
+
+// A concurrent index build over a function that raises on one of the table's
+// rows fails the apply at once, since every retry meets the same row: the
+// failure names the index and the SQLSTATE and leaves out the function's
+// message, which can quote row values. Once the row is fixed, the next apply
+// removes the invalid index the failed build left and builds it valid.
+func TestEngineApplyConcurrentIndexRefusedByDatabaseCodeFailsAtOnce(t *testing.T) {
+	dsn, db := testutil.StartPostgres(t, "index_database_code_refusal_test")
+	_, err := db.ExecContext(t.Context(), `
+		CREATE TABLE public.orders (id bigint PRIMARY KEY, ref text);
+		INSERT INTO public.orders VALUES (1, 'ok'), (2, 'secret-ref');
+		CREATE FUNCTION public.checked_ref(value text) RETURNS text
+			LANGUAGE plpgsql IMMUTABLE AS $$
+		BEGIN
+			IF value = 'secret-ref' THEN
+				RAISE EXCEPTION 'ref % is not allowed', value;
+			END IF;
+			RETURN value;
+		END $$`)
+	require.NoError(t, err)
+	const build = "CREATE INDEX CONCURRENTLY orders_checked_ref_idx ON public.orders (public.checked_ref(ref))"
+
+	eng := New()
+	_, err = eng.Apply(t.Context(), applyRequest(dsn, "orders", build))
+	require.NoError(t, err)
+	failed := awaitPostgresProgress(t, eng, "orders")
+	require.Equal(t, engine.StateFailed, failed.State, "progress: %+v", failed)
+	assert.False(t, failed.Retryable, "the function raises on the same row on every retry")
+	assert.Contains(t, failed.ErrorMessage, "orders_checked_ref_idx")
+	assert.Contains(t, failed.ErrorMessage, "a trigger or function in the database refused it (SQLSTATE P0001)")
+	assert.NotContains(t, failed.ErrorMessage, "secret-ref")
+	assertIndexInvalid(t, db, "orders_checked_ref_idx")
+
+	_, err = db.ExecContext(t.Context(), "UPDATE public.orders SET ref = 'fixed' WHERE id = 2")
+	require.NoError(t, err)
+	retry := New()
+	_, err = retry.Apply(t.Context(), applyRequest(dsn, "orders", build))
+	require.NoError(t, err)
+	progress := awaitPostgresProgress(t, retry, "orders")
+	assert.Equal(t, engine.StateCompleted, progress.State, "progress: %+v", progress)
+	assertIndexValidWithoutDebris(t, db, "orders", "orders_checked_ref_idx")
 }
 
 // TestEngineApplyConcurrentIndexRecoversAbandonedInvalid proves an abandoned
@@ -2617,11 +2744,11 @@ func TestEngineHaltForShutdownEndsAParkedConcurrentBuild(t *testing.T) {
 // TestEngineApplyConcurrentIndexRecoveryFailureIsNotCompletion proves a
 // recovery that clears the abandoned entry but whose build then fails
 // reports the failure, never a completion: the abandoned invalid index is
-// removed, the unique build fails on duplicate rows and leaves its own
-// invalid index under the name, and the apply is refused naming that index —
-// while the catalog still shows it invalid, the state a completion would have
-// misreported as the index the schema declares. The refusal is permanent: a
-// rerun meets the same duplicate rows, so the operator corrects them first.
+// removed, the unique build fails on duplicate rows, and the apply is
+// refused naming the index. The invalid index that failed build left is
+// dropped too, so it does not go on rejecting writes the live schema allows.
+// The refusal is permanent: a rerun meets the same duplicate rows, so the
+// operator corrects them first.
 func TestEngineApplyConcurrentIndexRecoveryFailureIsNotCompletion(t *testing.T) {
 	dsn, db := testutil.StartPostgres(t, "recovery_failure_test")
 	_, err := db.ExecContext(t.Context(), "CREATE TABLE public.orders (id bigint PRIMARY KEY, ref text)")
@@ -2642,16 +2769,56 @@ func TestEngineApplyConcurrentIndexRecoveryFailureIsNotCompletion(t *testing.T) 
 	require.Equal(t, engine.StateFailed, progress.State, "progress: %+v", progress)
 	assert.Equal(t, "refused", progress.Metadata["phase"])
 	assert.False(t, progress.Retryable, "a build the table's rows violate fails the same way on every rerun")
-	assert.Equal(t, `recovering abandoned invalid index "public"."orders_ref_key" failed: `+
-		`the table's rows cannot be indexed by index "public"."orders_ref_key", and the failed build left it invalid on the target; `+
-		`correct the rows, then re-run; the rerun removes the invalid index once it proves no build holds it`, progress.ErrorMessage)
+	assert.Equal(t, `index "public"."orders_ref_key" was not built: rows duplicate its key (23505), and its invalid leftover was dropped; `+
+		`correct the rows, then re-run`, progress.ErrorMessage)
 	assert.NotContains(t, progress.ErrorMessage, "ref-collision", "the server's unique-violation text never reaches the operator surface")
+	assertNoInvalidIndexOn(t, db, "orders")
+}
 
-	var valid bool
-	err = db.QueryRowContext(t.Context(),
-		`SELECT i.indisvalid FROM pg_index i WHERE i.indexrelid = to_regclass('public.orders_ref_key')`).Scan(&valid)
+// A unique index the table's existing rows break: the build fails and
+// PostgreSQL leaves an invalid index behind. The apply is refused naming the
+// SQLSTATE, the engine drops the leftover so no rerun or later build meets
+// it, and the application can write the duplicate the live schema allows.
+func TestEngineApplyConcurrentUniqueIndexOnDuplicateRowsDropsItsLeftover(t *testing.T) {
+	dsn, db := testutil.StartPostgres(t, "data_fault_leftover_test")
+	_, err := db.ExecContext(t.Context(), "CREATE TABLE public.products (id bigint PRIMARY KEY, sku text)")
 	require.NoError(t, err)
-	assert.False(t, valid, "the failed unique build leaves its own invalid index under the name")
+	_, err = db.ExecContext(t.Context(), "INSERT INTO public.products (id, sku) VALUES (1, 'SKU-1'), (2, 'sku-1')")
+	require.NoError(t, err)
+
+	eng := New()
+	_, err = eng.Apply(t.Context(), applyRequest(dsn, "products",
+		"CREATE UNIQUE INDEX CONCURRENTLY products_sku_key ON public.products (lower(sku))"))
+	require.NoError(t, err)
+	progress := awaitPostgresProgress(t, eng, "products")
+	require.Equal(t, engine.StateFailed, progress.State, "progress: %+v", progress)
+	assert.Equal(t, "refused", progress.Metadata["phase"])
+	assert.False(t, progress.Retryable)
+	assert.Equal(t, `index "public"."products_sku_key" was not built: rows duplicate its key (23505), and its invalid leftover was dropped; `+
+		`correct the rows, then re-run`, progress.ErrorMessage)
+	assertNoInvalidIndexOn(t, db, "products")
+
+	_, err = db.ExecContext(t.Context(), "INSERT INTO public.products (id, sku) VALUES (3, 'Sku-1')")
+	require.NoError(t, err, "a write the live schema allows is not rejected by the failed build's index")
+}
+
+// assertNoInvalidIndexOn checks public.<table> carries no invalid index, under
+// its own name or a quarantine name.
+func assertNoInvalidIndexOn(t *testing.T, db *sql.DB, table string) {
+	t.Helper()
+	var invalid []string
+	rows, err := db.QueryContext(t.Context(), `
+		SELECT c.relname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+		WHERE i.indrelid = to_regclass('public.' || $1) AND NOT i.indisvalid`, table)
+	require.NoError(t, err)
+	defer utils.CloseAndLog(rows)
+	for rows.Next() {
+		var name string
+		require.NoError(t, rows.Scan(&name))
+		invalid = append(invalid, name)
+	}
+	require.NoError(t, rows.Err())
+	assert.Empty(t, invalid, "the failed build's invalid index is dropped")
 }
 
 // assertIndexValidWithoutDebris checks the named index on public.<table> is
@@ -3042,6 +3209,160 @@ func TestEnginePlanTableChangeBesideDeclaredRowSecurity(t *testing.T) {
 	})
 	require.ErrorAs(t, err, &refused)
 	assert.True(t, strings.HasSuffix(err.Error(), mixed), "a table change the planner refuses still reads as a mixed file: %s", err)
+}
+
+// Turning on row security for a table a foreign key references is a shape
+// the row security path cannot manage yet. The plan is refused with the
+// table and the foreign key named, so the author knows what to change and
+// planning again does not loop on an internal error.
+func TestEnginePlanRowSecurityOnAForeignKeyTable(t *testing.T) {
+	const database = "rls_foreign_key"
+	dsn, db := testutil.StartPostgres(t, database)
+	ctx, cancel := context.WithTimeout(t.Context(), postgresApplyDeadline)
+	defer cancel()
+	_, err := db.ExecContext(ctx, `
+  CREATE TABLE public.kinds (id bigint PRIMARY KEY);
+  CREATE TABLE public.cards (id bigint PRIMARY KEY, kind_id bigint CONSTRAINT cards_kind_fk REFERENCES public.kinds (id));
+ `)
+	require.NoError(t, err)
+
+	_, err = New().Plan(ctx, &engine.PlanRequest{
+		Database: database, Credentials: &engine.Credentials{DSN: dsn},
+		SchemaFiles: schema.SchemaFiles{"public": {Files: map[string]string{
+			"kinds.sql": "CREATE TABLE kinds (id bigint PRIMARY KEY);\n" +
+				"ALTER TABLE kinds ENABLE ROW LEVEL SECURITY;\n" +
+				"CREATE POLICY readers ON kinds FOR SELECT USING (true);\n",
+			"cards.sql": "CREATE TABLE cards (id bigint PRIMARY KEY, kind_id bigint CONSTRAINT cards_kind_fk REFERENCES kinds (id));\n",
+		}}},
+	})
+	var refused *engine.PlanRefusedError
+	require.ErrorAs(t, err, &refused)
+	assert.Equal(t, `SchemaBot does not manage row security on table "kinds" yet, because it is in a foreign key relationship ("cards.cards_kind_fk"); remove the row security statements from its schema file, then plan again`, refused.Error())
+}
+
+// Two files that turn on row security for tables the row security path
+// cannot manage, one in a foreign key relationship and one whose default
+// draws from a shared sequence, are refused together with a partitioned
+// table the target lacks: the refusal names every table, so the author
+// fixes every file before planning again, and the new table's refusal is a
+// plan refusal rather than an error the plan retries.
+func TestEnginePlanRowSecurityListsEveryRefusedTable(t *testing.T) {
+	const database = "rls_every_refusal"
+	dsn, db := testutil.StartPostgres(t, database)
+	ctx, cancel := context.WithTimeout(t.Context(), postgresApplyDeadline)
+	defer cancel()
+	_, err := db.ExecContext(ctx, `
+  CREATE TABLE public.kinds (id bigint PRIMARY KEY);
+  CREATE TABLE public.cards (id bigint PRIMARY KEY, kind_id bigint CONSTRAINT cards_kind_fk REFERENCES public.kinds (id));
+  CREATE SEQUENCE public.shared_ids;
+  CREATE TABLE public.words (id bigint PRIMARY KEY DEFAULT nextval('public.shared_ids'));
+ `)
+	require.NoError(t, err)
+
+	_, err = New().Plan(ctx, &engine.PlanRequest{
+		Database: database, Credentials: &engine.Credentials{DSN: dsn},
+		SchemaFiles: schema.SchemaFiles{"public": {Files: map[string]string{
+			"kinds.sql": "CREATE TABLE kinds (id bigint PRIMARY KEY);\n" +
+				"ALTER TABLE kinds ENABLE ROW LEVEL SECURITY;\n" +
+				"CREATE POLICY readers ON kinds FOR SELECT USING (true);\n",
+			"cards.sql": "CREATE TABLE cards (id bigint PRIMARY KEY, kind_id bigint CONSTRAINT cards_kind_fk REFERENCES kinds (id));\n",
+			"words.sql": "CREATE TABLE words (id bigint PRIMARY KEY DEFAULT nextval('shared_ids'));\n" +
+				"ALTER TABLE words ENABLE ROW LEVEL SECURITY;\n" +
+				"CREATE POLICY readers ON words FOR SELECT USING (true);\n",
+			"labels.sql": "CREATE TABLE labels (id bigint PRIMARY KEY) PARTITION BY RANGE (id);\n" +
+				"ALTER TABLE labels ENABLE ROW LEVEL SECURITY;\n" +
+				"CREATE POLICY readers ON labels FOR SELECT USING (true);\n",
+		}}},
+	})
+	var refused *engine.PlanRefusedError
+	require.ErrorAs(t, err, &refused)
+	assert.Equal(t, `SchemaBot does not manage row security on table "kinds" yet, because it is in a foreign key relationship ("cards.cards_kind_fk"); remove the row security statements from its schema file, then plan again
+SchemaBot does not manage row security on table "labels" yet, because it is a partitioned table; remove the row security statements from its schema file, then plan again
+SchemaBot does not manage row security on table "words" yet, because it has a column whose default draws from a sequence other than the one a serial column declares; remove the row security statements from its schema file, then plan again`, refused.Error())
+}
+
+// A table that already has row security and gains a foreign key later
+// keeps that row security whatever its file says. A policy change on it is
+// refused with the foreign key named, and the refusal asks for statements
+// that match the table's current settings and policies rather than their
+// removal, which would be refused in turn.
+func TestEnginePlanRowSecurityOnAForeignKeyTableThatHasRowSecurity(t *testing.T) {
+	const database = "rls_foreign_key_live"
+	dsn, db := testutil.StartPostgres(t, database)
+	ctx, cancel := context.WithTimeout(t.Context(), postgresApplyDeadline)
+	defer cancel()
+	_, err := db.ExecContext(ctx, `
+  CREATE TABLE public.kinds (id bigint PRIMARY KEY);
+  ALTER TABLE public.kinds ENABLE ROW LEVEL SECURITY;
+  CREATE POLICY readers ON public.kinds FOR SELECT USING (true);
+  CREATE TABLE public.cards (id bigint PRIMARY KEY, kind_id bigint CONSTRAINT cards_kind_fk REFERENCES public.kinds (id));
+ `)
+	require.NoError(t, err)
+
+	_, err = New().Plan(ctx, &engine.PlanRequest{
+		Database: database, Credentials: &engine.Credentials{DSN: dsn},
+		SchemaFiles: schema.SchemaFiles{"public": {Files: map[string]string{
+			"kinds.sql": "CREATE TABLE kinds (id bigint PRIMARY KEY);\n" +
+				"ALTER TABLE kinds ENABLE ROW LEVEL SECURITY;\n" +
+				"CREATE POLICY readers ON kinds FOR SELECT USING (id > 0);\n",
+			"cards.sql": "CREATE TABLE cards (id bigint PRIMARY KEY, kind_id bigint CONSTRAINT cards_kind_fk REFERENCES kinds (id));\n",
+		}}},
+	})
+	var refused *engine.PlanRefusedError
+	require.ErrorAs(t, err, &refused)
+	assert.Equal(t, `SchemaBot does not manage row security on table "kinds" yet, because it is in a foreign key relationship ("cards.cards_kind_fk"); make the row security statements in its schema file match the table's current settings and policies, then plan again`, refused.Error())
+}
+
+// A file that turns on row security with no policy, or drops a table's only
+// permissive policy, hides every row from every role subject to row
+// security, and a file whose only permissive policy is for SELECT refuses
+// every write. The plan says so in its unsafe reason; a permissive policy
+// for ALL grants every command, so it carries no such reason.
+func TestEnginePlanRowSecurityWithNoPolicyWarnsDenyAll(t *testing.T) {
+	const database = "rls_deny_all"
+	dsn, db := testutil.StartPostgres(t, database)
+	ctx, cancel := context.WithTimeout(t.Context(), postgresApplyDeadline)
+	defer cancel()
+	_, err := db.ExecContext(ctx, `
+  CREATE TABLE public.notes (id bigint PRIMARY KEY);
+  CREATE TABLE public.drafts (id bigint PRIMARY KEY);
+  ALTER TABLE public.drafts ENABLE ROW LEVEL SECURITY;
+  CREATE POLICY owners ON public.drafts USING (true);
+ `)
+	require.NoError(t, err)
+	planFile := func(table, rowSecurity string) engine.TableChange {
+		t.Helper()
+		result, err := New().Plan(ctx, &engine.PlanRequest{
+			Database: database, Credentials: &engine.Credentials{DSN: dsn},
+			SchemaFiles: schema.SchemaFiles{"public": {Files: map[string]string{
+				"notes.sql":    "CREATE TABLE notes (id bigint PRIMARY KEY);\n",
+				"drafts.sql":   "CREATE TABLE drafts (id bigint PRIMARY KEY);\nALTER TABLE drafts ENABLE ROW LEVEL SECURITY;\nCREATE POLICY owners ON drafts USING (true);\n",
+				table + ".sql": "CREATE TABLE " + table + " (id bigint PRIMARY KEY);\nALTER TABLE " + table + " ENABLE ROW LEVEL SECURITY;\n" + rowSecurity,
+			}}},
+		})
+		require.NoError(t, err)
+		require.Len(t, result.Changes, 1)
+		require.Len(t, result.Changes[0].TableChanges, 1)
+		return result.Changes[0].TableChanges[0]
+	}
+
+	const denyAll = "row security is on with no policy that grants access, so every role subject to it reads no rows, its inserts are refused, and its updates and deletes change no rows"
+	for name, tc := range map[string]struct{ table, rowSecurity, want string }{
+		"no policy":                       {table: "notes", want: denyAll},
+		"only a restrictive one":          {table: "notes", rowSecurity: "CREATE POLICY narrow ON notes AS RESTRICTIVE FOR SELECT USING (id > 0);\n", want: denyAll},
+		"its only permissive one dropped": {table: "drafts", want: denyAll},
+		"a permissive one for SELECT": {table: "notes", rowSecurity: "CREATE POLICY readers ON notes FOR SELECT USING (true);\n",
+			want: "no permissive policy grants INSERT, UPDATE, or DELETE, so every role subject to row security has its inserts refused, changes no rows with its updates, and changes no rows with its deletes"},
+	} {
+		change := planFile(tc.table, tc.rowSecurity)
+		assert.Equal(t, tc.table, change.Table, name)
+		assert.True(t, change.IsUnsafe, name)
+		assert.Contains(t, change.UnsafeReason, tc.want, name)
+	}
+
+	change := planFile("notes", "CREATE POLICY owners ON notes USING (true);\n")
+	assert.True(t, change.IsUnsafe)
+	assert.NotContains(t, change.UnsafeReason, "grants", "a permissive policy for ALL grants every command")
 }
 
 // Forward structural planning remains available for RLS tables and siblings.

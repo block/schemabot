@@ -2,18 +2,22 @@ package commands
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/alecthomas/kong"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/state"
+	"github.com/block/schemabot/pkg/storage"
 )
 
 const controlTestApplyID = "apply-0f1e2d3c4b5a6978"
@@ -44,6 +48,8 @@ type controlTestStub struct {
 	// progressDelayAfterControl, when set, holds every progress lookup made
 	// after the control request has arrived for that long before answering.
 	progressDelayAfterControl time.Duration
+	// databaseType is the database type the progress lookup reports.
+	databaseType string
 }
 
 // controlTestServer serves a schema change in the given state and answers the
@@ -93,6 +99,7 @@ func serveControlTestStub(t *testing.T, stub controlTestStub) (*httptest.Server,
 			assert.NoError(t, json.NewEncoder(w).Encode(apitypes.ProgressResponse{
 				State:           currentState,
 				Database:        "orders",
+				DatabaseType:    stub.databaseType,
 				ApplyID:         controlTestApplyID,
 				ControlRequests: controlRequests,
 			}))
@@ -260,10 +267,60 @@ func TestCancelCmdCancelsAStoppedSchemaChange(t *testing.T) {
 // command that watches it end, so an operator does not start a new apply
 // that would be refused.
 func TestCancelCmdReportsACancelThatHasNotTakenEffect(t *testing.T) {
+	for _, tc := range []struct {
+		databaseType string
+		recorded     string
+	}{
+		{
+			databaseType: storage.DatabaseTypeMySQL,
+			recorded:     "The cancel is recorded. The schema change is still running and ends when SchemaBot next picks it up.\n",
+		},
+		{
+			// A PostgreSQL step that cannot be interrupted finishes before
+			// the cancel lands, so the output says the wait can outlast the
+			// next pickup.
+			databaseType: storage.DatabaseTypePostgres,
+			recorded:     "The cancel is recorded. The schema change is still running and ends when SchemaBot next picks it up, or after its running step if that step cannot be interrupted.\n",
+		},
+	} {
+		t.Run(tc.databaseType, func(t *testing.T) {
+			server, requests := serveControlTestStub(t, controlTestStub{
+				applyState:   state.Apply.Running,
+				controlPath:  "/api/cancel",
+				controlBody:  apitypes.CancelResponse{Accepted: true, CancelledCount: 1},
+				databaseType: tc.databaseType,
+			})
+
+			cmd := CancelCmd{ControlFlags: controlTestFlags(), AutoApprove: true, settleTimeout: 30 * time.Millisecond, settlePollInterval: 10 * time.Millisecond}
+			out, err := runControlCmd(server.URL, cmd.Run)
+			require.NoError(t, err)
+			assertSentOnce(t, *requests)
+			assert.Equal(t, "⏳ Cancel requested\n\n"+
+				"Database:    orders\n"+
+				"Environment: staging\n"+
+				"Cancelling:  1 table(s)\n\n"+
+				tc.recorded+
+				"A new apply is refused until it ends.\n\n"+
+				"To watch it end:\n"+
+				"  schemabot progress "+controlTestApplyID+" -e staging\n", out)
+		})
+	}
+}
+
+// A rollout can end failed while its cancel is still pending, as when one
+// part failed and the cancel has yet to end the rest. The cancel is still
+// requested, not overtaken, and the output names the state the rollout ended
+// in.
+func TestCancelCmdReportsACancelStillPendingOnAFailedRollout(t *testing.T) {
+	revision := int64(4)
 	server, requests := serveControlTestStub(t, controlTestStub{
-		applyState:  state.Apply.Running,
-		controlPath: "/api/cancel",
-		controlBody: apitypes.CancelResponse{Accepted: true, CancelledCount: 1},
+		applyState:        state.Apply.Running,
+		controlPath:       "/api/cancel",
+		controlBody:       apitypes.CancelResponse{Accepted: true, CancelledCount: 1, ControlRequestRevision: &revision},
+		stateAfterControl: state.Apply.Failed,
+		controlRequestsAfterControl: []apitypes.ControlRequestOutcome{
+			{Operation: "cancel", Status: "pending", Revision: revision},
+		},
 	})
 
 	cmd := CancelCmd{ControlFlags: controlTestFlags(), AutoApprove: true, settleTimeout: 30 * time.Millisecond, settlePollInterval: 10 * time.Millisecond}
@@ -274,7 +331,7 @@ func TestCancelCmdReportsACancelThatHasNotTakenEffect(t *testing.T) {
 		"Database:    orders\n"+
 		"Environment: staging\n"+
 		"Cancelling:  1 table(s)\n\n"+
-		"The cancel is recorded. The schema change is still running and ends when SchemaBot next picks it up.\n"+
+		"The cancel is recorded. The schema change ended "+state.Apply.Failed+", and the cancel ends any part still running when SchemaBot next picks it up.\n"+
 		"A new apply is refused until it ends.\n\n"+
 		"To watch it end:\n"+
 		"  schemabot progress "+controlTestApplyID+" -e staging\n", out)
@@ -328,7 +385,7 @@ func TestCancelCmdReportsASchemaChangeThatEndedFirst(t *testing.T) {
 // names the command that watches the change finish, rather than claiming a
 // cancel or leaving the operator waiting for one.
 func TestCancelCmdReportsADeclinedCancel(t *testing.T) {
-	const reason = "cancel is supported for PostgreSQL index builds only: this schema change runs as plain DDL that commits or fails on its own"
+	const reason = "a running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own"
 	server, requests := serveControlTestStub(t, controlTestStub{
 		applyState:  state.Apply.Running,
 		controlPath: "/api/cancel",
@@ -634,4 +691,127 @@ func TestReleaseCmdReleasesAPausedRollout(t *testing.T) {
 		"Database:    orders\n"+
 		"Environment: staging\n\n"+
 		"Held deployments will resume. Use 'schemabot progress "+controlTestApplyID+" -e staging' to follow them.\n", out)
+}
+
+// controlWatch is one watch a control command entered.
+type controlWatch struct {
+	endpoint            string
+	applyID             string
+	environment         string
+	allowControlActions bool
+}
+
+// controlWatchMarker is the line the stand-in watch prints, so a test can see
+// where in the command's output the watch began.
+const controlWatchMarker = "[watching]\n"
+
+// stubControlWatch stands in for the interactive watch that apply, rollback,
+// start and release open. It records every watch entered and prints
+// controlWatchMarker in place of the progress display.
+func stubControlWatch(t *testing.T) *[]controlWatch {
+	t.Helper()
+	var watches []controlWatch
+	previous := watchControlledApply
+	watchControlledApply = func(endpoint, applyID, environment string, allowControlActions bool) error {
+		watches = append(watches, controlWatch{endpoint, applyID, environment, allowControlActions})
+		fmt.Print(controlWatchMarker)
+		return nil
+	}
+	t.Cleanup(func() { watchControlledApply = previous })
+	return &watches
+}
+
+// assertWatchedOnce checks that the command entered exactly one watch, on the
+// schema change and environment the operator named, with control keys on.
+func assertWatchedOnce(t *testing.T, endpoint string, watches []controlWatch) {
+	t.Helper()
+	assert.Equal(t, []controlWatch{{endpoint, controlTestApplyID, "staging", true}}, watches)
+}
+
+// Starting a stopped schema change with --watch, the default, sends one start
+// request, says how many tables resumed and how many were already complete,
+// and then follows the schema change.
+func TestStartCmdWatchesTheSchemaChangeItStarts(t *testing.T) {
+	watches := stubControlWatch(t)
+	server, requests := controlTestServer(t, state.Apply.Stopped, "/api/start",
+		apitypes.StartResponse{Accepted: true, StartedCount: 3, SkippedCount: 1})
+
+	cmd := StartCmd{ControlFlags: controlTestFlags(), Watch: true}
+	out, err := runControlCmd(server.URL, cmd.Run)
+	require.NoError(t, err)
+	assertSentOnce(t, *requests)
+	assert.Equal(t, "▶️  Schema change resumed\n\n"+
+		"Database:    orders\n"+
+		"Environment: staging\n"+
+		"Resumed:     3 table(s)\n"+
+		"Skipped:     1 table(s) (already complete)\n\n"+
+		"Resuming from checkpoint...\n\n"+
+		controlWatchMarker, out)
+	assertWatchedOnce(t, server.URL, *watches)
+}
+
+// A start with --watch on a schema change that is already running sends no
+// start request and follows the schema change that is running.
+func TestStartCmdWatchesASchemaChangeThatIsAlreadyRunning(t *testing.T) {
+	watches := stubControlWatch(t)
+	server, requests := controlTestServer(t, state.Apply.Running, "/api/start", apitypes.StartResponse{Accepted: true})
+
+	cmd := StartCmd{ControlFlags: controlTestFlags(), Watch: true}
+	out, err := runControlCmd(server.URL, cmd.Run)
+	require.NoError(t, err)
+	assert.Empty(t, *requests, "a schema change that is already running must not be sent a start")
+	assert.Equal(t, "Schema change already running\n"+controlWatchMarker, out)
+	assertWatchedOnce(t, server.URL, *watches)
+}
+
+// Releasing a paused rollout with --watch, the default, sends one release
+// request and then follows the deployments it was holding back.
+func TestReleaseCmdWatchesTheRolloutItReleases(t *testing.T) {
+	watches := stubControlWatch(t)
+	server, requests := controlTestServer(t, state.Apply.Paused, "/api/release", apitypes.ReleaseResponse{Accepted: true})
+
+	cmd := ReleaseCmd{ControlFlags: controlTestFlags(), Watch: true}
+	out, err := runControlCmd(server.URL, cmd.Run)
+	require.NoError(t, err)
+	assertSentOnce(t, *requests)
+	assert.Equal(t, "▶️  Paused rollout released\n\n"+
+		"Database:    orders\n"+
+		"Environment: staging\n\n"+
+		"Held deployments will resume. Use 'schemabot progress "+controlTestApplyID+" -e staging' to follow them.\n\n"+
+		controlWatchMarker, out)
+	assertWatchedOnce(t, server.URL, *watches)
+}
+
+// start and release follow the schema change unless the operator passes
+// --no-watch. The default lives in the flag declaration, so this parses the
+// commands the way the CLI does rather than building them by hand.
+func TestStartAndReleaseWatchByDefault(t *testing.T) {
+	for _, tc := range []struct {
+		args      []string
+		wantWatch bool
+	}{
+		{args: []string{"start", controlTestApplyID, "-e", "staging"}, wantWatch: true},
+		{args: []string{"start", controlTestApplyID, "-e", "staging", "--no-watch"}, wantWatch: false},
+		{args: []string{"release", controlTestApplyID, "-e", "staging"}, wantWatch: true},
+		{args: []string{"release", controlTestApplyID, "-e", "staging", "--no-watch"}, wantWatch: false},
+	} {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			var cli struct {
+				Globals
+				Start   StartCmd   `cmd:""`
+				Release ReleaseCmd `cmd:""`
+			}
+			parser, err := kong.New(&cli, kong.Name("schemabot"))
+			require.NoError(t, err)
+
+			_, err = parser.Parse(tc.args)
+			require.NoError(t, err)
+
+			watch := cli.Start.Watch
+			if tc.args[0] == "release" {
+				watch = cli.Release.Watch
+			}
+			assert.Equal(t, tc.wantWatch, watch)
+		})
+	}
 }
