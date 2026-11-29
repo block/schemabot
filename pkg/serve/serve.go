@@ -39,6 +39,7 @@ import (
 	"github.com/block/schemabot/pkg/inventory"
 	"github.com/block/schemabot/pkg/metrics"
 	"github.com/block/schemabot/pkg/mysqlconn"
+	"github.com/block/schemabot/pkg/namedlock"
 	"github.com/block/schemabot/pkg/panicsafe"
 	"github.com/block/schemabot/pkg/postgresconn"
 	"github.com/block/schemabot/pkg/schema"
@@ -911,6 +912,9 @@ func bootStorage(ctx context.Context, cfg *api.ServerConfig, dialect schema.Dial
 		if err == nil {
 			return db, dsn, nil
 		}
+		if storageRefusalIsPermanent(err) {
+			return nil, "", fmt.Errorf("storage refused on attempt %d, not retrying: %w", attempt, err)
+		}
 		if time.Until(deadline) < storageBootRetryInterval {
 			return nil, "", fmt.Errorf("storage not ready after %d attempts over %s: %w", attempt, storageBootRetryBudget, err)
 		}
@@ -925,6 +929,14 @@ func bootStorage(ctx context.Context, cfg *api.ServerConfig, dialect schema.Dial
 		case <-time.After(storageBootRetryInterval):
 		}
 	}
+}
+
+// storageRefusalIsPermanent reports whether a storage boot attempt failed for
+// a reason the next attempt meets again unchanged. A storage connection that
+// does not keep one PostgreSQL session is a property of the endpoint the DSN
+// names, and retrying it only hides the refusal's remedy behind a timeout.
+func storageRefusalIsPermanent(err error) bool {
+	return errors.Is(err, namedlock.ErrNoSessionAffinity)
 }
 
 // connectStorage runs a single storage boot attempt: resolve the DSN, apply

@@ -313,11 +313,18 @@ Whatever the provider, connect to the read-write primary through a direct or
 session-mode endpoint. This applies to every target and to SchemaBot's own
 storage:
 
-- **Targets.** A transaction-mode pooler can move a schema change's session
-  settings, such as its `statement_timeout`, onto another client's backend.
-  SchemaBot does not detect a pooler on a target DSN.
+- **Targets.** A transaction-mode or statement-mode pooler can move a schema
+  change's session settings, such as its `statement_timeout`, onto another
+  client's backend. SchemaBot refuses such a target when it plans or pulls,
+  and says which endpoint to use instead. A PgBouncer in session mode also
+  needs `lock_timeout`, `statement_timeout` and `extra_float_digits` in its
+  `ignore_startup_parameters`, and `IntervalStyle` too before PgBouncer 1.20.
+  Without them it refuses SchemaBot's login. A PgBouncer in transaction mode
+  with its defaults refuses the login the same way, so the refusal names both
+  fixes: the settings for a session-mode pooler, the endpoint for any other.
 - **Storage.** SchemaBot coordinates its instances with session-scoped
-  advisory locks. See [SchemaBot storage](#schemabot-storage).
+  advisory locks, so it refuses to start on a pooled storage DSN. See
+  [SchemaBot storage](#schemabot-storage).
 
 Your application keeps whatever pooling it already uses.
 

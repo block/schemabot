@@ -298,7 +298,10 @@ func (s *Service) handlePullSchema(w http.ResponseWriter, r *http.Request) {
 			s.writeErrorCode(w, http.StatusServiceUnavailable, apitypes.ErrCodeEngineUnavailable, pullUnavailableMessage(req.Database, req.Environment))
 			return
 		}
-		if text, ok := authoredMessage(err); ok {
+		// A refusal, such as a target reached through a transaction-mode
+		// pooler, is the request's answer: every retry meets the same target,
+		// so it is the owner's to fix and is answered with its own text.
+		if text, ok := authoredPlanFailureText(err); ok {
 			s.logger.Warn("pull schema rejected", "database", req.Database, "environment", req.Environment, "error", err)
 			s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeInvalidRequest, "pull schema failed: "+text)
 			return
