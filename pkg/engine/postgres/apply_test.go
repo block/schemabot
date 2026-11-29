@@ -4704,7 +4704,7 @@ func TestClassifyRefusalNamesAResourceExhaustedIndexBuild(t *testing.T) {
 		"no connection slot": {
 			build: &pgconn.PgError{Code: "53300"}, cleanup: executor.ErrBuildLeftInvalidIndex,
 			detail: `index "public"."users_email_idx" was not built: the server had no connection slot left (53300), and its invalid leftover is still checked on every write; ` +
-				`free connection slots or raise max_connections` + remedyRest,
+				`free connection slots or raise max_connections, which takes a restart` + remedyRest,
 		},
 		"temp_file_limit is named with its value": {
 			build: &pgconn.PgError{Code: "53400", Message: "temporary file size exceeds temp_file_limit (8192kB)"}, cleanup: executor.ErrBuildLeftInvalidIndex,
