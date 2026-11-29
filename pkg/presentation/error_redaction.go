@@ -12,6 +12,19 @@ import (
 // anything longer is clamped with a truncation marker.
 const MaxErrorLen = 500
 
+// MaxBlockedCauseLen bounds one cause of a refused change. A cause is the
+// engine's own sentence, but it lists the catalog objects in the way and
+// ends in the remedy, so it runs longer than an error and is bounded
+// further out: a list of a few schema-qualified names must not push the
+// remedy past the cut.
+const MaxBlockedCauseLen = 1000
+
+// InlineBlockedCause is one cause of a refused change made safe for a
+// single line: InlineError at MaxBlockedCauseLen.
+func InlineBlockedCause(cause string) string {
+	return strings.Join(strings.Fields(RedactError(cause, MaxBlockedCauseLen)), " ")
+}
+
 // InlineError is an untrusted error made safe for a single line: RedactError
 // at MaxErrorLen plus collapsing whitespace runs, including line breaks. It is
 // also the reason every surface groups failed members by, so the CLI and the
