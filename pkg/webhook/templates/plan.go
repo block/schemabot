@@ -153,14 +153,16 @@ type AttributedChangeData struct {
 }
 
 // UndoesAttributedWork reports whether a planned change, as ReadPlannedChange
-// read its statement, would undo something the attributed pull request did to its table: drop or
-// change an object the owner added, changed or built an index or constraint
-// on, put back an object the owner dropped, or drop the table itself. A change
-// that touches only objects the owner never did is this pull request's own,
-// so it is not attributed. Anything the match cannot read (an unresolved
-// owner, unknown owner changes, a missing parser, or a statement that does not
-// parse) counts as undoing the owner's work, since over-attributing is the
-// safe direction.
+// read its statement, would undo something the attributed pull request did to
+// its table. That is dropping or changing an object the owner added, changed,
+// or built an index or constraint on; putting back an object the owner
+// dropped; or dropping the table itself.
+//
+// A change that touches only objects the owner never touched belongs to this
+// pull request, so it is not attributed, even when the owner created the
+// table. Anything the match cannot read counts as undoing the owner's work,
+// since over-attributing is the safe direction: an unresolved owner, unknown
+// owner changes, a missing parser, or a statement that does not parse.
 func UndoesAttributedWork(a AttributedChangeData, planned *ddl.ObjectChanges) bool {
 	return undoesOwnerWork(a, planned, "")
 }
@@ -213,11 +215,24 @@ func undoesOwnerWork(a AttributedChangeData, planned *ddl.ObjectChanges, column 
 	if slices.ContainsFunc(destroyed, isTableObject) {
 		return true
 	}
-	ownerBuilt := slices.Concat(owner.Added, owner.Modified, owner.Referenced)
-	if len(destroyed) > 0 && slices.ContainsFunc(ownerBuilt, isTableObject) {
+	if len(destroyed) > 0 && ownerReachesUnnamedColumns(owner) {
 		return true
 	}
+	if slices.ContainsFunc(destroyed, func(o ddl.SchemaObject) bool { return slices.Contains(owner.Unnamed, o.Kind) }) {
+		return true
+	}
+	ownerBuilt := slices.Concat(owner.Added, owner.Modified, owner.Referenced)
 	return sharesObject(destroyed, ownerBuilt) || sharesObject(change.Added, owner.Dropped)
+}
+
+// ownerReachesUnnamedColumns reports whether the owner's statements touched
+// columns they do not name: an index or check over an expression, or a change
+// to the table as a whole. Any column dropped or changed may be one of them.
+// A table the owner created is not one: its CREATE TABLE names every column
+// and key it built, so a later drop of a column it never had is not the
+// owner's work.
+func ownerReachesUnnamedColumns(owner ddl.ObjectChanges) bool {
+	return slices.ContainsFunc(slices.Concat(owner.Modified, owner.Referenced), isTableObject)
 }
 
 // narrowToColumn keeps only what a statement does to one column, and reports
@@ -722,6 +737,11 @@ type KeyspaceChangeData struct {
 	// onto another collation, rendered under the table sizes (see
 	// writeCollationChangesSection).
 	CollationChanges []CollationChangeData
+	// CatalogOnly names, by statement, the changes the engine proved touch
+	// only the catalog, so each is labelled above its SQL and a reviewer
+	// reading a change to a large table can tell it costs the same at any
+	// size.
+	CatalogOnly map[string]bool
 
 	// Shards carries this keyspace's per-shard changes for a sharded plan. When
 	// set, the DDL is rendered per shard-group ("what applies where") instead of
@@ -2229,7 +2249,7 @@ func writeKeyspaceChanges(sb *strings.Builder, data PlanCommentData, budget *ddl
 			if len(ks.Shards) > 0 {
 				writeShardedPlanDDL(sb, ks.Shards, dialect, budget)
 			} else {
-				writePlanDDLBlocks(sb, ks.Statements, dialect, budget)
+				writeLabeledPlanDDLBlocks(sb, ks.Statements, ks.CatalogOnly, dialect, budget)
 			}
 		}
 	}
@@ -2525,6 +2545,21 @@ func formatTableSize(ts TableSizeData) string {
 // still rendered as written, and the reason is logged for triage.
 func writePlanDDLBlocks(sb *strings.Builder, statements []string, dialect schema.Dialect, budget *ddlBlockBudget) {
 	writeSQLFencedBlocks(sb, formatDDLBlocks(statements, dialect), budget)
+	sb.WriteString("\n")
+}
+
+// writeLabeledPlanDDLBlocks writes the blocks writePlanDDLBlocks does, with
+// presentation.CatalogOnlyLabel above each statement catalogOnly names. The
+// label sits inside the block, as a SQL comment, so it stays with its
+// statement and reads as part of the SQL rather than as another finding.
+func writeLabeledPlanDDLBlocks(sb *strings.Builder, statements []string, catalogOnly map[string]bool, dialect schema.Dialect, budget *ddlBlockBudget) {
+	blocks := formatDDLBlocks(statements, dialect)
+	for i, stmt := range statements {
+		if catalogOnly[stmt] {
+			blocks[i] = presentation.CatalogOnlyLabel + "\n" + blocks[i]
+		}
+	}
+	writeSQLFencedBlocks(sb, blocks, budget)
 	sb.WriteString("\n")
 }
 

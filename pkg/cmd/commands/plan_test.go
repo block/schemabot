@@ -235,6 +235,20 @@ func TestPlanFingerprint_RefusalSetsPlansApart(t *testing.T) {
 	assert.NotEqual(t, production, otherReason, "refusals for different reasons set the plans apart")
 }
 
+// Each environment proves a change catalog-only against its own catalog, and
+// the label renders above the DDL, so two environments that run the same DDL
+// with different proofs render apart rather than under the first one's label.
+func TestPlanFingerprint_CatalogOnlyLabelSetsPlansApart(t *testing.T) {
+	change := func(catalogOnly bool) *apitypes.TableChangeResponse {
+		return &apitypes.TableChangeResponse{
+			DDL: "ALTER TABLE accounts ALTER COLUMN display_name SET NOT NULL", ChangeType: "ALTER", TableName: "accounts",
+			CatalogOnly: catalogOnly,
+		}
+	}
+	assert.NotEqual(t, planFingerprint(planWithTables(change(false))), planFingerprint(planWithTables(change(true))))
+	assert.Equal(t, planFingerprint(planWithTables(change(true))), planFingerprint(planWithTables(change(true))))
+}
+
 func TestPlanFingerprint_DifferentPlans(t *testing.T) {
 	plan1 := planWithTables(
 		&apitypes.TableChangeResponse{
@@ -694,6 +708,22 @@ func TestWriteSQLChanges(t *testing.T) {
 	assert.Contains(t, plainOutput, "CREATE TABLE", "Expected CREATE TABLE DDL")
 	assert.Contains(t, plainOutput, "ALTER TABLE", "Expected ALTER TABLE DDL")
 	assert.Contains(t, plainOutput, "DROP TABLE", "Expected DROP TABLE DDL")
+}
+
+// The CLI plan labels a change the engine proved touches only the catalog
+// with the words the plan comment uses, above its DDL, and leaves the rest
+// unlabelled.
+func TestWriteSQLChangesLabelsCatalogOnly(t *testing.T) {
+	changes := []templates.DDLChange{
+		{ChangeType: "ALTER", TableName: "orders", DDL: "ALTER TABLE orders ALTER COLUMN note SET DEFAULT ''", CatalogOnly: true},
+		{ChangeType: "ALTER", TableName: "users", DDL: "ALTER TABLE users ALTER COLUMN name TYPE varchar(20)"},
+	}
+	output := stripAnsi(captureStdout(func() {
+		templates.WriteSQLChanges(changes, schema.DialectPostgres)
+	}))
+
+	assert.Contains(t, output, "     ~ orders\n       -- changes the catalog only; no table rewrite\n       ALTER TABLE orders")
+	assert.Equal(t, 1, strings.Count(output, "-- changes the catalog only"), output)
 }
 
 // The plan summary counts tables, not statements: the rows here name distinct

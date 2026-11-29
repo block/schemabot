@@ -727,6 +727,12 @@ type PulledNamespace struct {
 	// their schema file cannot describe them in full, in name order. Set only
 	// when the request asked for SkipUnrepresentableTables.
 	SkippedTables []SkippedTable `json:"skipped_tables,omitempty"`
+	// EnumTypes maps each enum type the namespace declares as a standalone
+	// schema object to the schema file that declares it. A pulled baseline
+	// writes each as its own file, since the tables whose columns use a type
+	// cannot be created without it. An engine whose enums live only in column
+	// definitions leaves it empty.
+	EnumTypes map[string]string `json:"enum_types,omitempty"`
 }
 
 // SkippedTable is a live table a pull, or a plan's rollback capture, left
@@ -892,12 +898,18 @@ func BaselineTarget(targets []*TargetDivergence, namespace string) int {
 	})
 }
 
-// DivergedTable names one table two targets do not agree on, and how.
+// DivergedTable names one schema object two targets do not agree on, and how.
+// Table is the object's name. Kind is empty for a table and DivergedEnumType
+// for an enum type the namespace declares as a standalone schema object.
 type DivergedTable struct {
 	Namespace  string `json:"namespace"`
 	Table      string `json:"table"`
+	Kind       string `json:"kind,omitempty"`
 	Difference string `json:"difference"`
 }
+
+// DivergedEnumType is the DivergedTable.Kind of an enum type.
+const DivergedEnumType = "enum_type"
 
 // DatabaseListResponse is the HTTP response body for GET /api/databases.
 type DatabaseListResponse struct {
@@ -2035,6 +2047,10 @@ type TableChangeResponse struct {
 	// Display only, like EstimatedRows. Nil when no estimate was available.
 	EstimatedBytes *int64 `json:"estimated_bytes,omitempty"`
 
+	// CatalogOnly reports that the engine proved this change touches only the
+	// database's catalog, so its cost does not grow with the table.
+	CatalogOnly bool `json:"catalog_only,omitempty"`
+
 	// CollationChanges lists the existing columns whose collation this change
 	// moves, with how each move changes the way values compare. Empty when
 	// the change re-collates no column, or the engine does not report it.
@@ -2079,6 +2095,21 @@ const (
 // engine deterministically refuses this change: an apply will fail on it.
 func (t *TableChangeResponse) EngineBlocked() bool {
 	return t != nil && strings.EqualFold(t.ExecutionMode, executionModeBlocked)
+}
+
+// LabeledCatalogOnly reports whether the change is labelled catalog-only
+// (LabelsCatalogOnly).
+func (t *TableChangeResponse) LabeledCatalogOnly() bool {
+	return t != nil && LabelsCatalogOnly(t.CatalogOnly, t.ExecutionMode)
+}
+
+// LabelsCatalogOnly reports whether a change is labelled catalog-only: the
+// engine proved it touches only the catalog and it runs. A blocked change
+// runs nowhere, so its cost is not the reviewer's question. The CLI and the
+// PR comment both decide the label here, from the API response or from the
+// data plane's plan.
+func LabelsCatalogOnly(catalogOnly bool, executionMode string) bool {
+	return catalogOnly && !strings.EqualFold(executionMode, executionModeBlocked)
 }
 
 // DirectExecution reports whether the planner's execution-mode verdict routes
@@ -2258,6 +2289,44 @@ type ProgressResponse struct {
 	// against this apply, so a caller that issued one can tell whether it took
 	// effect. Set only on apply-id lookups.
 	ControlRequests []ControlRequestOutcome `json:"control_requests,omitempty"`
+	// LeftConstraints names the constraints a cancelled schema change added
+	// and could not remove, which still check writes on the target. Empty
+	// when nothing it added is left.
+	LeftConstraints []LeftConstraint `json:"left_constraints,omitempty"`
+}
+
+// LeftConstraint is one constraint a cancelled schema change left on a live
+// table, and what SchemaBot is doing about it.
+type LeftConstraint struct {
+	// Deployment is the deployment whose target holds the constraint.
+	Deployment string `json:"deployment"`
+	// Table is the schema-qualified table the constraint is on.
+	Table string `json:"table"`
+	// Name is the constraint's name.
+	Name string `json:"name"`
+	// Effect is what the constraint does to writes, phrased to follow "it".
+	Effect string `json:"effect"`
+	// Removal is the statement that drops it.
+	Removal string `json:"removal"`
+	// Retrying reports that SchemaBot still retries dropping it. It is false
+	// once SchemaBot stopped retrying, which leaves the drop to the operator.
+	Retrying bool `json:"retrying"`
+	// NextAttemptAt is when the next retry runs (RFC 3339). Set only while
+	// Retrying.
+	NextAttemptAt string `json:"next_attempt_at,omitempty"`
+	// StoppedBecause is why SchemaBot stopped retrying. Set only once it
+	// stopped.
+	StoppedBecause string `json:"stopped_because,omitempty"`
+	// LaterApply is the first apply created after this one on the same
+	// deployment, set only once SchemaBot stopped retrying. It was planned
+	// with the constraint in place, so the constraint may be part of what it
+	// expects.
+	LaterApply string `json:"later_apply,omitempty"`
+	// LaterApplyFinished reports that LaterApply reached a terminal state.
+	LaterApplyFinished bool `json:"later_apply_finished,omitempty"`
+	// LaterApplyUnchecked reports that SchemaBot stopped retrying and could
+	// not read whether a later apply exists on the deployment.
+	LaterApplyUnchecked bool `json:"later_apply_unchecked,omitempty"`
 }
 
 // ControlRequestOutcome is where one control request against an apply stands.

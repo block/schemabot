@@ -127,6 +127,26 @@ the message, and correct the request before sending it again. A request with no
 }
 ```
 
+A PostgreSQL target that SchemaBot cannot run against also answers `400` with
+`invalid_request`, because every retry meets the same target. Here the fix is
+on the target, not in the request: the message says what to change. The usual
+case is a DSN that points at a PgBouncer with its default
+`ignore_startup_parameters`, which refuses SchemaBot's login in every pool
+mode:
+
+```json
+{
+  "error": "pull schema failed: the connection pooler in front of the target refused a setting SchemaBot sends when it connects. On a session-mode pooler, add lock_timeout, statement_timeout and extra_float_digits to its ignore_startup_parameters (and IntervalStyle too on PgBouncer older than 1.20). A transaction-mode or statement-mode pooler is not supported either way: point the target's DSN at the direct endpoint or a session-mode endpoint. Then try again",
+  "error_code": "invalid_request"
+}
+```
+
+A transaction-mode pooler that accepts the login gets a refusal that names the
+direct or session-mode endpoint instead. `POST /api/plan` refuses the same
+target with the same text, answered as `422` with `error_code`
+`schema_refused`; see
+[Refused at plan time](apply-lifecycle.md#refused-at-plan-time).
+
 Two pull answers carry no `error_code`, so match their HTTP status instead. A
 `500` means the pull failed inside SchemaBot; retry it, and if it keeps
 failing, the server logs name the cause. A `501` means the database's engine
@@ -347,6 +367,28 @@ question.
 A clean audit returns `lint: []`; an omitted field means lint was not requested.
 Pull runs schema-shape rules only. Rules about proposed changes, such as unsafe
 drops, require a plan. See [lint and safety levels](lint-and-safety-levels.md#auditing-a-live-schema-pull---lint).
+
+### Enum types
+
+A PostgreSQL namespace that declares enum types returns them in `enum_types`,
+each a `CREATE TYPE` listing its labels in order. Write each to its own file
+beside the table files: a table whose column uses the type cannot be created
+without it. On a database with several targets, each target's enum types are
+compared too, and a difference is listed with `"kind": "enum_type"`.
+
+```json
+{
+  "database": "shop",
+  "environment": "production",
+  "namespaces": {
+    "public": {
+      "tables": {"orders": "CREATE TABLE orders (id bigint PRIMARY KEY, state order_state NOT NULL);"},
+      "enum_types": {"order_state": "CREATE TYPE order_state AS ENUM ('pending', 'shipped');"}
+    }
+  },
+  "table_count": 1
+}
+```
 
 ### Skip tables schema files cannot describe
 
@@ -945,6 +987,70 @@ ever sent, and when the requests cannot be read.
     "settled_at": "2026-03-04T17:22:41Z"
   }
 ]
+```
+
+`left_constraints` names the constraints a cancelled schema change added and
+could not remove, which still check writes on the target. On PostgreSQL that is
+the helper `CHECK` a cancelled `SET NOT NULL` adds, when a transaction holding
+the table kept the cancel from dropping it. Each entry carries the `deployment`
+whose target holds it, the `table`, the constraint's `name`, its `effect` on
+writes, and the `removal` statement that drops it. `retrying` is `true` while
+SchemaBot retries the drop on that deployment, and `next_attempt_at` says when
+the next retry runs. It is `false` once SchemaBot stopped retrying, and
+`stopped_because` says why, such as another apply created on the same
+deployment; the drop is then the operator's. `later_apply` names the first
+apply created after this one on that deployment, which was planned with the
+constraint in place, and `later_apply_finished` is `true` once it reached a
+terminal state; drop the constraint only after it finishes, and only if its
+schema does not keep the constraint. `later_apply_unchecked` is `true` when
+SchemaBot could not read whether such an apply exists, so check for one
+before dropping the constraint. The field is absent when the apply
+left nothing, once retries dropped everything it left, and when the record
+cannot be read; the apply log names the same constraints either way.
+
+```json
+"left_constraints": [
+  {
+    "deployment": "primary",
+    "table": "public.users",
+    "name": "users_name_not_null_check",
+    "effect": "rejects writes that break CHECK (name IS NOT NULL)",
+    "removal": "ALTER TABLE \"public\".\"users\" DROP CONSTRAINT \"users_name_not_null_check\"",
+    "retrying": true,
+    "next_attempt_at": "2026-03-04T17:31:00Z"
+  }
+]
+```
+
+`schemabot progress` prints each one below the progress box:
+
+```
+  ⚠️ Constraint users_name_not_null_check is still on public.users and rejects writes that break CHECK (name IS NOT NULL). The cancelled schema change added it.
+     SchemaBot retries dropping it until the drop succeeds, next at 17:31 UTC. To drop it now:
+     ALTER TABLE "public"."users" DROP CONSTRAINT "users_name_not_null_check"
+```
+
+Once a later apply on the deployment stops the retries, the entry names it:
+
+```json
+"left_constraints": [
+  {
+    "deployment": "primary",
+    "table": "public.users",
+    "name": "users_name_not_null_check",
+    "effect": "rejects writes that break CHECK (name IS NOT NULL)",
+    "removal": "ALTER TABLE \"public\".\"users\" DROP CONSTRAINT \"users_name_not_null_check\"",
+    "retrying": false,
+    "stopped_because": "apply-7f3c9e2a was created on the same target, and it was planned against the table with the constraint on it",
+    "later_apply": "apply-7f3c9e2a"
+  }
+]
+```
+
+```
+  ⚠️ Constraint users_name_not_null_check is still on public.users and rejects writes that break CHECK (name IS NOT NULL). The cancelled schema change added it.
+     SchemaBot stopped retrying the drop because apply-7f3c9e2a was created on the same target, and it was planned against the table with the constraint on it. Once apply-7f3c9e2a finishes, if its schema does not keep it, drop it with:
+     ALTER TABLE "public"."users" DROP CONSTRAINT "users_name_not_null_check"
 ```
 
 An unknown `apply_id` answers `404` with `error_code` `not_found`. When the apply
@@ -1774,6 +1880,19 @@ This also applies to a whole rollout, where it is reported before any member
 the rollout refuses, to an apply narrowed with `--target`, and to `rollback`,
 whose refusal starts `rollback refused:`. No apply is submitted and no lock is
 acquired or released.
+
+A table change carries `"catalog_only": true` when the engine proved it
+touches only the catalog, so its cost does not grow with the table, such as a
+PostgreSQL `ADD COLUMN` with no default. `schemabot plan` and the PR comment
+both label it with the same SQL comment, and a table whose every change
+carries it gets no size line. A change the engine refuses carries
+`"catalog_only": false` and no label, since it never runs:
+
+```text
+     ~ orders
+       -- changes the catalog only; no table rewrite
+       ALTER TABLE public.orders ADD COLUMN note text;
+```
 
 History records executions. Plans describe what was proposed.
 `GET /api/plans` lists stored plans, filterable by `database`, `environment`,

@@ -91,6 +91,10 @@ func TestPlannerRefusalTypesOnlyPlannerDeclines(t *testing.T) {
 		statement.ErrEnumLabel,
 		schemadiff.ErrUnsupportedChange,
 		schemadiff.ErrReferencedTableNotFound,
+		schemadiff.ErrForeignKeySchemaNotAllowed,
+		errForeignKeyIntoManagedNamespace,
+		errForeignKeyIntoReservedSchema,
+		errForeignKeyIntoMissingSchema,
 		schemadiff.ErrDesiredPartitionOf,
 		schemadiff.ErrDesiredInherits,
 		schemadiff.ErrDesiredConstraintMerged,
@@ -148,11 +152,6 @@ func TestPlanRefusesFileThePlannerDoesNotAdmit(t *testing.T) {
 		},
 		"a schema-qualified table name": {
 			sql:      `CREATE TABLE "public"."a" (id bigint PRIMARY KEY)`,
-			sentinel: statement.ErrQualifiedName,
-			wantErr:  "Remove the schema name.",
-		},
-		"a foreign key to a schema-qualified table": {
-			sql:      `CREATE TABLE a (id bigint PRIMARY KEY, b_id bigint REFERENCES "public"."b"("id"))`,
 			sentinel: statement.ErrQualifiedName,
 			wantErr:  "Remove the schema name.",
 		},

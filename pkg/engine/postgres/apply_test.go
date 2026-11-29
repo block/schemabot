@@ -4648,11 +4648,11 @@ func TestBrokenCheckDetailNamesOnlyTheValidatedConstraint(t *testing.T) {
 func TestTableTooLargeRefusalReadsInBinaryUnits(t *testing.T) {
 	r := tableTooLargeRefusal(&preflight.SizeError{TotalBytes: 1556684800, LimitBytes: 1073741824})
 	assert.Equal(t, "table-too-large", r.reason)
-	assert.Equal(t, "the table is 1.4 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a native-safe apply, not a PostgreSQL limit", r.cause)
+	assert.Equal(t, "the table is 1.4 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit", r.cause)
 	assert.Equal(t, "raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again", r.remedy)
 
 	r = tableTooLargeRefusal(&preflight.SizeError{TotalBytes: 1073741825, LimitBytes: 1073741824})
-	assert.Equal(t, "the table is 1073741825 bytes with its indexes, over the 1073741824 bytes limit SchemaBot sets for a native-safe apply, not a PostgreSQL limit", r.cause)
+	assert.Equal(t, "the table is 1073741825 bytes with its indexes, over the 1073741824 bytes limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit", r.cause)
 }
 
 // quarantinedDataFaultLeftover is a unique build that failed on duplicate

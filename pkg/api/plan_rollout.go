@@ -277,7 +277,8 @@ type SizedTableChange struct {
 // list the same tables. Sizes are read from the member's own plan, since each
 // member applies to its own data. A table is listed once however many
 // statements change it, since each statement carries the whole table's
-// estimate, and tables the member creates are left out, having no data yet.
+// estimate. Tables the member creates are left out, having no data yet, and so
+// are tables whose every change is labelled catalog-only.
 // The namespace view carries the estimate, which for a sharded namespace is
 // summed across its shards, while every shard's DDL decides whether the
 // table's cost grows with its size. The tables come from the namespace view
@@ -286,6 +287,7 @@ type SizedTableChange struct {
 // never a table of their own. logAttrs identify the plan in logs.
 func MemberSizedTables(e DeploymentRollupEntry, logAttrs ...any) []SizedTableChange {
 	shardDDL := distinctShardDDL(e.ChangeSet.Shards)
+	catalogOnly := catalogOnlyMemberTables(e)
 	var sized []SizedTableChange
 	listed := make(map[memberTableRef]bool)
 	for _, sc := range e.ChangeSet.Changes {
@@ -298,6 +300,10 @@ func MemberSizedTables(e DeploymentRollupEntry, logAttrs ...any) []SizedTableCha
 			}
 			if tc.GetChangeType() == ternv1.ChangeType_CHANGE_TYPE_CREATE {
 				slog.Debug("table is created by this rollout member's plan; it has no size to show", attrs...)
+				continue
+			}
+			if catalogOnly[ref] {
+				slog.Debug("every change to the table on this rollout member is labelled catalog-only; it gets no size", attrs...)
 				continue
 			}
 			ddls := shardDDL[ref]
@@ -333,6 +339,42 @@ func distinctShardDDL(shards []*ternv1.ShardPlan) map[memberTableRef][]string {
 		}
 	}
 	return byTable
+}
+
+// catalogOnlyMemberTables lists the member's tables whose every change, in
+// the namespace view and on every shard, is labelled catalog-only. The size
+// rule reads DDL alone, and a change such as a type widen can rewrite or scan
+// in general while the engine proved this one touches only the catalog. One
+// unlabelled change, on any shard, keeps the table's size.
+func catalogOnlyMemberTables(e DeploymentRollupEntry) map[memberTableRef]bool {
+	labeled, unlabeled := make(map[memberTableRef]bool), make(map[memberTableRef]bool)
+	record := func(namespace string, tc *ternv1.TableChange) {
+		ref := memberTableRef{namespace, tc.GetTableName()}
+		switch {
+		case tc.GetDdl() == "":
+		case apitypes.LabelsCatalogOnly(tc.GetCatalogOnly(), tc.GetExecutionMode()):
+			labeled[ref] = true
+		default:
+			unlabeled[ref] = true
+		}
+	}
+	for _, sc := range e.ChangeSet.Changes {
+		for _, tc := range sc.GetTableChanges() {
+			record(sc.GetNamespace(), tc)
+		}
+	}
+	for _, sp := range e.ChangeSet.Shards {
+		for _, tc := range sp.GetChanges() {
+			record(sp.GetNamespace(), tc)
+		}
+	}
+	tables := make(map[memberTableRef]bool)
+	for ref := range labeled {
+		if !unlabeled[ref] {
+			tables[ref] = true
+		}
+	}
+	return tables
 }
 
 // memberTableSizes lists one rollout member's size estimate for each table
@@ -376,7 +418,33 @@ func planGroupKey(e DeploymentRollupEntry) string {
 		record(sp.GetNamespace(), sp.GetShard(), sp.GetChanges())
 	}
 	slices.Sort(verdicts)
-	return e.PlanFingerprint + "\x1e" + strings.Join(verdicts, "\x1e")
+	return CatalogOnlyKey(e) + "\x1e" + strings.Join(verdicts, "\x1e")
+}
+
+// CatalogOnlyKey is the entry's plan fingerprint together with the
+// catalog-only label of every change. Each target proves a change
+// catalog-only against its own catalog, so members that run the same DDL
+// can differ in which statements carry the label. A group shows its first
+// member's labels, so a display group keyed by this never shows a label
+// that is not every member's. The fingerprint itself stays the work alone,
+// which is what drift and dedupe compare.
+func CatalogOnlyKey(e DeploymentRollupEntry) string {
+	var labeled []string
+	record := func(namespace, shard string, changes []*ternv1.TableChange) {
+		for _, tc := range changes {
+			if apitypes.LabelsCatalogOnly(tc.GetCatalogOnly(), tc.GetExecutionMode()) {
+				labeled = append(labeled, strings.Join([]string{namespace, shard, tc.GetTableName(), tc.GetDdl()}, "\x00"))
+			}
+		}
+	}
+	for _, sc := range e.ChangeSet.Changes {
+		record(sc.GetNamespace(), "", sc.GetTableChanges())
+	}
+	for _, sp := range e.ChangeSet.Shards {
+		record(sp.GetNamespace(), sp.GetShard(), sp.GetChanges())
+	}
+	slices.Sort(labeled)
+	return e.PlanFingerprint + "\x1d" + strings.Join(labeled, "\x1d")
 }
 
 // RolloutUnrenderedError refuses a rollout-wide plan or apply of an

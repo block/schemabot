@@ -336,6 +336,9 @@ func openTargetPool(ctx context.Context, creds *engine.Credentials) (*pgxpool.Po
 	pool, err := dbconn.NewPool(ctx, poolCfg)
 	if err != nil {
 		utils.CloseAndLog(db)
+		if refusal := sessionEndpointRefusal(err); refusal != nil {
+			return nil, nil, refusal
+		}
 		return nil, nil, fmt.Errorf("open pg-sprite pool: %w", err)
 	}
 	return pool, func() {
@@ -359,6 +362,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 	if err != nil {
 		return nil, err
 	}
+	reach := newForeignKeyReachReader(pool, namespaces)
 	result := &engine.PlanResult{}
 	for _, namespace := range namespaces {
 		ns := req.SchemaFiles[namespace]
@@ -444,7 +448,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 				if err := removedRowSecurity.check(ctx, desired.Table()); err != nil {
 					return nil, plannerRefusal(fmt.Errorf("plan PostgreSQL schema in %q/%q: %w", namespace, filename, err))
 				}
-				report, table, err = planPostgresDefinition(ctx, pool, namespace, desired)
+				report, table, err = planPostgresDefinition(ctx, pool, namespace, desired, reach)
 				if err != nil {
 					return nil, plannerRefusal(fmt.Errorf("plan PostgreSQL schema in %q/%q: %w", namespace, filename, err))
 				}
@@ -511,7 +515,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 			// Only a namespace with changes needs a rollback baseline, so
 			// the render is paid once per changed namespace rather than for
 			// every namespace the schema files declare.
-			schemaChange.OriginalFiles, schemaChange.RollbackBlockers, err = captureOriginalFiles(ctx, pool, req.Database, namespace, desiredTables, rowSecurityTables, ignored)
+			schemaChange.OriginalFiles, schemaChange.RollbackBlockers, err = captureOriginalFiles(ctx, pool, req.Database, namespace, desiredTables, rowSecurityTables, ignored, reach)
 			schemaChange.OriginalFilesCaptured = len(schemaChange.RollbackBlockers) == 0
 			if err != nil {
 				return nil, err
@@ -520,6 +524,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		}
 	}
 	sizeDroppedTables(ctx, pool, req.Database, result.Changes)
+	unlabelBlockedChanges(result.Changes)
 	result.NoChanges = len(result.Changes) == 0
 	result.PlanID = engine.NewPlanID()
 	return result, nil
@@ -573,8 +578,12 @@ func refuseTableDeclaredTwice(namespace string, files map[string]pgstatement.Des
 // not, so its cost grows with the namespace rather than with the change; the
 // introspections run concurrently within the pool's ceiling, so the wall
 // time grows more slowly than the table count does.
-func captureOriginalFiles(ctx context.Context, pool *pgxpool.Pool, database, namespace string, declared, rowSecurityDeclared map[string]bool, ignored engine.IgnoredTables) (files map[string]string, blockers []engine.RollbackBlocker, err error) {
-	originalTables, renderErrors, err := renderPostgresTables(ctx, pool, database, namespace, rollbackBaseline(declared, rowSecurityDeclared, ignored))
+func captureOriginalFiles(ctx context.Context, pool *pgxpool.Pool, database, namespace string, declared, rowSecurityDeclared map[string]bool, ignored engine.IgnoredTables, reachReader *foreignKeyReachReader) (files map[string]string, blockers []engine.RollbackBlocker, err error) {
+	reach, err := reachReader.read(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("capture original PostgreSQL schema in namespace %q: %w", namespace, err)
+	}
+	originalTables, renderErrors, err := renderPostgresTables(ctx, pool, database, namespace, rollbackBaseline(declared, rowSecurityDeclared, ignored, reach.schemas()))
 	if err != nil {
 		return nil, nil, fmt.Errorf("capture original PostgreSQL schema in namespace %q: %w", namespace, err)
 	}
@@ -627,7 +636,7 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser) ([]engine.Ta
 	verdicts := make([]stepVerdict, len(report.Statements))
 	var unrecognized []unrecognizedPlannerVocabulary
 	for i, statement := range report.Statements {
-		verdicts[i] = executionVerdict(report.FormatVersion, statement, report.Table)
+		verdicts[i] = executionVerdict(report.FormatVersion, report.ServerVersion, statement, report.Table)
 		if verdicts[i].unrecognized != nil {
 			unrecognized = append(unrecognized, *verdicts[i].unrecognized)
 		}
@@ -645,6 +654,7 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser) ([]engine.Ta
 	})
 	changes := make([]engine.TableChange, 0, len(report.Statements))
 	tiers := make([]preflight.Tier, 0, len(report.Statements))
+	catalogOnly := catalogOnlySteps(report)
 	for i, statement := range report.Statements {
 		mode, reason := verdicts[i].mode, verdicts[i].reason
 		rendered := statement.ExecSQL
@@ -726,7 +736,10 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser) ([]engine.Ta
 				UnsafeReason:  unsafeReason,
 				ExecutionMode: stepMode,
 				ModeReason:    engine.SanitizeBlockedCause(stepReason),
-				Metadata:      metadata,
+				// Only a step that runs is labelled: a blocked one runs
+				// nowhere, so its cost is not the reviewer's question.
+				CatalogOnly: stepMode == "" && catalogOnly[sql],
+				Metadata:    metadata,
 			})
 			tiers = append(tiers, stepTier)
 		}
@@ -1197,15 +1210,23 @@ func partitionedIndexBuildSteps(report pgplan.Report) map[string]bool {
 // proved changes only the catalog, keyed by the DDL tableChanges renders for
 // them. A statement is proven only when every operation in it is
 // (planner.ProvenCatalogOnly); one unproven operation leaves all of its steps
-// under the size ceiling.
+// under the size ceiling. A statement pg-sprite runs as a safer sequence adds
+// the steps its decisions list as catalog-only, such as the NOT VALID step of
+// an added constraint, while the step that validates every row stays under
+// the ceiling.
 func catalogOnlySteps(report pgplan.Report) map[string]bool {
 	steps := make(map[string]bool)
 	for _, statement := range report.Statements {
-		if !planner.ProvenCatalogOnly(statement.Decisions) {
+		if planner.ProvenCatalogOnly(statement.Decisions) {
+			for _, sql := range statement.ExecSQL {
+				steps[sql] = true
+			}
 			continue
 		}
-		for _, sql := range statement.ExecSQL {
-			steps[sql] = true
+		for _, decision := range statement.Decisions {
+			for _, sql := range decision.CatalogOnlySteps {
+				steps[sql] = true
+			}
 		}
 	}
 	return steps
@@ -1388,6 +1409,21 @@ func blockAbsentTableDependents(changes []engine.TableChange, tiers []preflight.
 	}
 }
 
+// unlabelBlockedChanges clears CatalogOnly on every change a gate blocked.
+// The privilege, size and missing-table gates run after tableChanges set the
+// field, so a step proven catalog-only can still end up blocked. A blocked
+// change runs nowhere, so the plan never reports it catalog-only.
+func unlabelBlockedChanges(schemaChanges []engine.SchemaChange) {
+	for i := range schemaChanges {
+		changes := schemaChanges[i].TableChanges
+		for j := range changes {
+			if changes[j].ExecutionMode == engine.ExecutionModeBlocked {
+				changes[j].CatalogOnly = false
+			}
+		}
+	}
+}
+
 // blockExecutableChanges marks every still-executable change blocked with the
 // given reason, leaving changes that already carry a verdict untouched.
 func blockExecutableChanges(changes []engine.TableChange, reason string) {
@@ -1492,7 +1528,7 @@ func singleLine(s string) string {
 // guidance code the planner added after the mapping was written — still renders a blocked placeholder,
 // and is reported on the verdict so the caller can log it with the
 // identifiers this function does not have.
-func executionVerdict(formatVersion int, statement pgplan.Statement, table string) stepVerdict {
+func executionVerdict(formatVersion int, serverVersion string, statement pgplan.Statement, table string) stepVerdict {
 	if formatVersion != pgplan.FormatVersion {
 		return stepVerdict{
 			mode:         engine.ExecutionModeBlocked,
@@ -1549,7 +1585,7 @@ func executionVerdict(formatVersion int, statement pgplan.Statement, table strin
 			return refusal
 		}
 		if statement.Kind == schemadiff.ChangeSetGeneratedExpression {
-			return blocked(generatedExpressionRefusalReason(table))
+			return blocked(generatedExpressionRefusalReason(table, serverVersion))
 		}
 		reason, unknown, ok := operationRefusalReason(statement.Decisions, table)
 		if ok {
@@ -1868,9 +1904,35 @@ func copyAndSwapRefusalReason(table string, decisions []planner.Decision) string
 // often a live expression the file never caught up with, so the remedy offers
 // declaring the live expression first, which plans no change. A blocked step
 // blocks the whole plan, and a new expression may use a column the same plan
-// adds, so changing it has the rest of the plan applied first.
-func generatedExpressionRefusalReason(table string) string {
-	return fmt.Sprintf("statement for table %s changes a stored generated column's expression, which rewrites every row under a lock that blocks reads and writes, so SchemaBot does not apply it; to keep the live expression, declare it in the schema file and re-plan; to change it, declare the live expression to apply the rest of the plan first, then run this statement (PostgreSQL 17 or later) outside SchemaBot through a separately reviewed process and put the new expression back in the file", quoteName(table))
+// adds, so changing it has the rest of the plan applied first. SET EXPRESSION
+// exists from PostgreSQL 17, so a server known to be older is told the way
+// it can run instead; an unknown version keeps both.
+func generatedExpressionRefusalReason(table, serverVersion string) string {
+	change := "run this statement (PostgreSQL 17 or later) outside SchemaBot through a separately reviewed process"
+	major, ok := serverMajorVersion(serverVersion)
+	if !ok {
+		slog.Warn("server version unreadable; generated column refusal names the PostgreSQL 17 remedy only", "table", table, "server_version", serverVersion)
+	}
+	if ok && major < 17 {
+		change = fmt.Sprintf("drop the column and add it back with the new expression (PostgreSQL %d has no SET EXPRESSION) outside SchemaBot through a separately reviewed process", major)
+	}
+	return fmt.Sprintf("statement for table %s changes a stored generated column's expression, which rewrites every row under a lock that blocks reads and writes, so SchemaBot does not apply it; to keep the live expression, declare it in the schema file and re-plan; to change it, declare the live expression to apply the rest of the plan first, then %s and put the new expression back in the file", quoteName(table), change)
+}
+
+// serverMajorVersion reads the major version from a server_version string
+// such as "16.14 (Debian 16.14-1.pgdg13+1)". It reports false for a string
+// it cannot read, so a caller falls back to wording true on every version.
+func serverMajorVersion(serverVersion string) (int, bool) {
+	fields := strings.Fields(serverVersion)
+	if len(fields) == 0 {
+		return 0, false
+	}
+	major, _, _ := strings.Cut(fields[0], ".")
+	n, err := strconv.Atoi(major)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 // destructiveReason is the reviewer-facing reason a destructive step needs
@@ -1971,7 +2033,7 @@ func droppedConstraintReason(name, table, definition string) string {
 	case strings.HasPrefix(definition, "UNIQUE "):
 		return fmt.Sprintf("statement drops unique constraint %s from table %s: rows written after the drop are not checked against %s, so they can repeat its values, and adding it back fails once any do", findingName(name), findingName(table), def)
 	case strings.HasPrefix(definition, "FOREIGN KEY "):
-		return fmt.Sprintf("statement drops foreign key %s from table %s: rows written after the drop are not checked against %s, so they can point at rows that do not exist", findingName(name), findingName(table), def)
+		return fmt.Sprintf("statement drops foreign key %s from table %s: rows written after the drop are not checked against %s, so they can point at rows that do not exist. To keep the key, declare it in the table's schema file, or run pull to write the file with it", findingName(name), findingName(table), def)
 	case strings.HasPrefix(definition, "CHECK "):
 		return fmt.Sprintf("statement drops check constraint %s from table %s: rows written after the drop are not checked against %s", findingName(name), findingName(table), def)
 	default:

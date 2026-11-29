@@ -8,6 +8,7 @@ import (
 	"os"
 
 	"github.com/block/schemabot/pkg/api"
+	"github.com/block/schemabot/pkg/githubmanifest"
 	"github.com/block/schemabot/pkg/serve"
 )
 
@@ -30,6 +31,9 @@ func (cmd *ServeCmd) Run(ctx context.Context, g *Globals) error {
 	serverConfig, err := api.LoadServerConfig()
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
+	}
+	if err := useSavedGitHubApp(serverConfig, githubmanifest.DefaultCredentialsDir, logger); err != nil {
+		return err
 	}
 
 	return serve.Run(ctx, serverConfig,

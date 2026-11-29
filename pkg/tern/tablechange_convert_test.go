@@ -135,3 +135,22 @@ func TestTableChangeConversionsPreserveMetadata(t *testing.T) {
 	stored.Metadata["postgres_reviewed_drop"] = "changed"
 	assert.Equal(t, want, engineChange.Metadata, "conversion must copy the map, not share it")
 }
+
+// The engine's catalog-only proof reaches storage directly and over the
+// proto, so a stored plan labels the same changes a fresh one does.
+func TestTableChangeConversionsPreserveCatalogOnly(t *testing.T) {
+	engineChange := engine.TableChange{
+		Table:       "orders",
+		DDL:         "ALTER TABLE public.orders ALTER COLUMN note SET DEFAULT ''",
+		Operation:   ddl.StatementAlterTable,
+		CatalogOnly: true,
+	}
+	protoChange := protoTableChangeFromEngine(engineChange, "public")
+	assert.True(t, protoChange.CatalogOnly, "to proto")
+	for name, stored := range map[string]storage.TableChange{
+		"from engine": storageTableChangeFromEngine(engineChange, "public"),
+		"from proto":  StorageTableChangeFromProto(protoChange, "public", protoChange.TableName, protoChange.Ddl, "alter"),
+	} {
+		assert.True(t, stored.CatalogOnly, name)
+	}
+}

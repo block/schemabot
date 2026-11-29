@@ -1125,6 +1125,7 @@ func (o *CommentObserver) summaryCommentFromOps(ctx context.Context, apply *stor
 	}
 	stoppedByFreeze := api.StoppedByFreeze(ctx, o.stor, o.logger, apply)
 	rejections := loadControlRejections(ctx, o.stor, o.logger, apply)
+	leftConstraints := templates.RenderLeftConstraints(api.LeftConstraints(ctx, o.stor, o.logger, apply), namesDeployments(ops, opsErr))
 	renderBody := func(apply *storage.Apply) string {
 		var body string
 		if opsErr != nil {
@@ -1132,6 +1133,7 @@ func (o *CommentObserver) summaryCommentFromOps(ctx context.Context, apply *stor
 		} else {
 			body = formatApplySummaryComment(apply, ops, released, tasks, display, shardsByTable, view, o.tenant, o.cliName, stoppedByFreeze)
 		}
+		body += leftConstraintsSection(leftConstraints, o.logger, apply, body)
 		return body + renderControlRejections(rejections, o.logger, apply, body)
 	}
 	return summaryWithFailureLogs(ctx, o.stor, o.engineLogs, o.logger, apply, renderBody)

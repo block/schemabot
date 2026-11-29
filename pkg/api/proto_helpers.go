@@ -42,6 +42,7 @@ func protoPulledNamespacesToAPI(namespaces map[string]*ternv1.PulledNamespace) m
 			NamespaceCatalog: protoNamespaceCatalogToAPI(pulled.NamespaceCatalog),
 			TableCatalog:     protoTableCatalogToAPI(pulled.TableCatalog),
 			SkippedTables:    protoSkippedTablesToAPI(pulled.SkippedTables),
+			EnumTypes:        maps.Clone(pulled.EnumTypes),
 		}
 	}
 	return result
@@ -193,6 +194,7 @@ func tableChangeResponseFromProto(t *ternv1.TableChange) *apitypes.TableChangeRe
 		ShardCount:       int(t.ShardCount),
 		LargestShardRows: t.LargestShardRows,
 		EstimatedBytes:   t.EstimatedBytes,
+		CatalogOnly:      t.CatalogOnly,
 		CollationChanges: collationChangesFromProto(t.CollationChanges),
 	}
 }
