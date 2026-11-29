@@ -628,6 +628,46 @@ func TestEnsureSchema_DropsAnInvisibleSurplusIndexByDefault(t *testing.T) {
 		"once the unique index is dropped, the colliding row must be accepted")
 }
 
+// The embedded schema no longer declares apply_logs' indexes on level and
+// event_type, which nothing reads. An install that skipped the release that
+// hid them still holds them visible, so the boot refuses the drop and keeps
+// both. An install upgraded through that release holds them invisible, so
+// the next default-policy boot drops both, and a repeat boot finds the
+// storage schema up to date.
+func TestEnsureSchema_DropsTheRetiredApplyLogsIndexes(t *testing.T) {
+	ctx := t.Context()
+	sdb, db := openEnsureSchemaDatabase(t)
+	dsn := sdb.DSN
+	var seedBuf syncBuffer
+	require.NoError(t, EnsureSchema(dsn, slog.New(slog.NewTextHandler(&seedBuf, nil))))
+
+	_, err := db.ExecContext(ctx, "ALTER TABLE `apply_logs` ADD INDEX `idx_level` (`level`), ADD INDEX `idx_event_type` (`event_type`)")
+	require.NoError(t, err)
+
+	var refuseBuf syncBuffer
+	require.NoError(t, EnsureSchema(dsn, slog.New(slog.NewTextHandler(&refuseBuf, nil))))
+	for _, index := range []string{"idx_level", "idx_event_type"} {
+		assert.True(t, testutil.IndexExists(t, db, sdb.Name, "apply_logs", index), "visible %s must be refused, not dropped", index)
+		assert.Contains(t, refuseBuf.String(), index)
+	}
+	assert.Contains(t, refuseBuf.String(), "refusing destructive storage-schema change")
+
+	_, err = db.ExecContext(ctx, "ALTER TABLE `apply_logs` ALTER INDEX `idx_level` INVISIBLE, ALTER INDEX `idx_event_type` INVISIBLE")
+	require.NoError(t, err)
+
+	var dropBuf syncBuffer
+	require.NoError(t, EnsureSchema(dsn, slog.New(slog.NewTextHandler(&dropBuf, nil))))
+	for _, index := range []string{"idx_level", "idx_event_type"} {
+		assert.False(t, testutil.IndexExists(t, db, sdb.Name, "apply_logs", index), "invisible %s must be dropped by the default policy", index)
+	}
+	assert.NotContains(t, dropBuf.String(), "refusing destructive storage-schema change")
+
+	var repeatBuf syncBuffer
+	require.NoError(t, EnsureSchema(dsn, slog.New(slog.NewTextHandler(&repeatBuf, nil))))
+	assert.Contains(t, repeatBuf.String(), "storage schema up-to-date")
+	assert.NotContains(t, repeatBuf.String(), "applying storage schema changes")
+}
+
 // Hiding an index is only the first half of removing it while every running
 // pod is on a binary that no longer declares it. A binary that still declares
 // the index declares it visible, and its differ treats the visibility as part

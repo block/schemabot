@@ -822,8 +822,11 @@ read of `apply_logs` is bounded by `apply_id`, so no query uses an index on
   already made them invisible, which is why the drop needs no opt-in. Run
   `storage plan` to confirm nothing is outstanding.
   An install that skipped that earlier release still has them visible, so the
-  boot refuses the drop and logs the refusal at warn level. Once every pod runs
-  this release, make them invisible by hand, and the next boot drops them:
+  boot refuses the drop and logs the refusal at warn level, and each refusal
+  increments `schemabot.storage_schema.destructive_refusals_total`, so an alert
+  on that counter fires on every boot until the indexes are hidden. Once every
+  pod runs this release, make them invisible by hand, and the next boot drops
+  them:
 
   ```sql
   ALTER TABLE apply_logs ALTER INDEX idx_level INVISIBLE, ALTER INDEX idx_event_type INVISIBLE;
@@ -831,7 +834,10 @@ read of `apply_logs` is bounded by `apply_id`, so no query uses an index on
 - **PostgreSQL** keeps both until you drop them. Convergence there is
   additive-only, so the indexes `idx_apply_logs_level` and
   `idx_apply_logs_event_type` stay and keep costing a little on every write.
-  Nothing reads them, so dropping them is safe at any time:
+  Nothing reads them. Drop them once every pod runs this release: a pod on an
+  earlier release still declares them, and its next restart recreates a missing
+  one with a plain `CREATE INDEX` that blocks writes to `apply_logs` for the
+  whole build.
 
   ```sql
   DROP INDEX CONCURRENTLY idx_apply_logs_level;
@@ -841,3 +847,20 @@ read of `apply_logs` is bounded by `apply_id`, so no query uses an index on
   `DROP INDEX CONCURRENTLY` cannot run inside a transaction block, so run each
   statement on its own. Qualify the index name with its schema if the storage
   schema is not on your `search_path`.
+
+**Rolling back past this release rebuilds both indexes.** A release before this
+one declares them, so its first boot finds them missing and builds them inside
+the startup budget: on MySQL as a startup `ALTER` that copies `apply_logs`, on
+PostgreSQL as a plain `CREATE INDEX` that blocks writes to it. On a database with
+a long `apply_logs` history, create them by hand before rolling back, as in
+[Pre-creating indexes on a long-lived database](#pre-creating-indexes-on-a-long-lived-database),
+and the rolled-back boot finds them present:
+
+```sql
+-- MySQL: invisible, as the earlier release declares them
+ALTER TABLE apply_logs ADD INDEX idx_level (level) INVISIBLE, ADD INDEX idx_event_type (event_type) INVISIBLE;
+
+-- PostgreSQL: one statement at a time, outside a transaction block
+CREATE INDEX CONCURRENTLY idx_apply_logs_level ON apply_logs (level);
+CREATE INDEX CONCURRENTLY idx_apply_logs_event_type ON apply_logs (event_type);
+```
