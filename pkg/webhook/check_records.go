@@ -62,6 +62,10 @@ type reviewDriftOutcome struct {
 	// column names the targets the apply runs on rather than calling them
 	// pending, which would go stale once the apply lands.
 	dispatchesApply bool
+	// planOrder is the plan's position among the target's merge gate
+	// requests (executePlanProtoWithTransientRetry). Zero, unordered, for a
+	// block written with no plan behind it, which storage never refuses.
+	planOrder storage.PlanOrder
 }
 
 // changeSummary composes the check's Change column from the primary plan's
@@ -77,11 +81,11 @@ func (o reviewDriftOutcome) changeSummary(planSummary string) string {
 	case o.dispatchesApply && planSummary == "":
 		return w.scope()
 	case o.dispatchesApply:
-		return clampDriftSummary(planSummary + " · " + w.scope())
+		return sanitizeSummaryCell(planSummary + " · " + w.scope())
 	case planSummary == "":
 		return w.summary()
 	default:
-		return clampDriftSummary(planSummary + " · pending on " + w.scope())
+		return sanitizeSummaryCell(planSummary + " · pending on " + w.scope())
 	}
 }
 
@@ -183,7 +187,7 @@ func (w memberWork) summary() string {
 	if w.pending == 1 {
 		verb = "needs"
 	}
-	return clampDriftSummary(fmt.Sprintf("%d of %d targets %s this change: %s", w.pending, w.members, verb, w.namedPending()))
+	return sanitizeSummaryCell(fmt.Sprintf("%d of %d targets %s this change: %s", w.pending, w.members, verb, w.namedPending()))
 }
 
 // rolloutCounts returns the stored counts that go with a summary naming the
@@ -202,7 +206,7 @@ func (w memberWork) scope() string {
 	if w.pending == w.members {
 		return fmt.Sprintf("all %d targets", w.members)
 	}
-	return clampDriftSummary(fmt.Sprintf("%d of %d targets: %s", w.pending, w.members, w.namedPending()))
+	return sanitizeSummaryCell(fmt.Sprintf("%d of %d targets: %s", w.pending, w.members, w.namedPending()))
 }
 
 // namedPending names the targets with work in rollout order, counting those
@@ -258,12 +262,18 @@ func (o reviewDriftOutcome) planDriftState() storage.PlanDriftState {
 	}
 }
 
+// errPlanCheckHeadStale reports that a plan check record was not stored
+// because the PR head advanced past the planned head. The newer head's own
+// plan is authoritative, so callers racing a synchronize (for example the
+// merge gate fan-out) treat this as a benign skip rather than a failure.
+var errPlanCheckHeadStale = errors.New("plan head is no longer the PR's current head")
+
 // storePlanCheckRecord stores per-database check state after a plan is generated.
 // The state is used internally by the aggregate check to compute its overall status.
 // No per-database GitHub Check Run is created — only the aggregate is visible on the PR.
 // Returns the commit SHA used for the plan. Failures are non-fatal.
 func (h *Handler) storePlanCheckRecord(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, schema *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, environment string, drift reviewDriftOutcome) (string, error) {
-	headSHA, _, err := h.upsertPlanCheckRecord(ctx, client, repo, pr, schema, planResp, environment, drift)
+	headSHA, _, _, err := h.upsertPlanCheckRecord(ctx, client, repo, pr, schema, planResp, environment, drift, "")
 	return headSHA, err
 }
 
@@ -293,7 +303,7 @@ const namespacePlacementUnstoredSummary = "namespace placement refused the plan 
 // a clean rollup clears drift.
 func (h *Handler) storeNamespacePlacementCheck(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, schema *ghclient.SchemaRequestResult, environment string) (string, error) {
 	blocked := reviewDriftOutcome{state: driftBlocked, summary: namespacePlacementCheckSummary, block: namespacePlacementRefusedBlock}
-	headSHA, _, err := h.upsertPlanCheckRecord(ctx, client, repo, pr, schema, &apitypes.PlanResponse{}, environment, blocked)
+	headSHA, _, _, err := h.upsertPlanCheckRecord(ctx, client, repo, pr, schema, &apitypes.PlanResponse{}, environment, blocked, "")
 	return headSHA, err
 }
 
@@ -320,7 +330,7 @@ const planFailedUnstoredSummary = "SchemaBot could not plan this environment or 
 // planFailedCheckSummary.
 func (h *Handler) storePlanFailedCheck(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, schema *ghclient.SchemaRequestResult, environment string) (string, error) {
 	failed := &apitypes.PlanResponse{Errors: []string{planFailedCheckText}}
-	headSHA, _, err := h.upsertPlanCheckRecord(ctx, client, repo, pr, schema, failed, environment, reviewDriftOutcome{})
+	headSHA, _, _, err := h.upsertPlanCheckRecord(ctx, client, repo, pr, schema, failed, environment, reviewDriftOutcome{}, "")
 	return headSHA, err
 }
 
@@ -328,9 +338,21 @@ func (h *Handler) storePlanFailedCheck(ctx context.Context, client *ghclient.Ins
 // plan and then reconciles same-head apply-owned stored check state when the manual
 // plan proves the target already matches the PR schema.
 func (h *Handler) storeManualPlanCheckRecord(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, schema *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, environment string, drift reviewDriftOutcome) (string, bool, error) {
-	headSHA, check, err := h.upsertPlanCheckRecord(ctx, client, repo, pr, schema, planResp, environment, drift)
+	headSHA, check, write, err := h.upsertPlanCheckRecord(ctx, client, repo, pr, schema, planResp, environment, drift, "")
 	if err != nil {
 		return headSHA, false, err
+	}
+	if write == planCheckSupersededByNewerPlan {
+		// A newer plan's result is stored. This plan is older than it, so it
+		// cannot prove the target matches the PR and must not release an
+		// apply's check state.
+		h.logger.Info("manual plan was older than the stored result; skipping apply-owned no-op recovery",
+			"repo", repo,
+			"pr", pr,
+			"database", schema.Database,
+			"database_type", schema.Type,
+			"environment", environment)
+		return headSHA, false, nil
 	}
 
 	// A drift-blocked check is not a clean no-op plan even when the primary's own
@@ -347,7 +369,7 @@ func (h *Handler) storeManualPlanCheckRecord(ctx context.Context, client *ghclie
 		return headSHA, false, nil
 	}
 
-	recoveredApplyOwnedCheckState, err := h.service.Storage().Checks().RecoverApplyOwnedCheckWithNoOpPlan(ctx, check)
+	recoveredApplyOwnedCheckState, err := h.service.Storage().Checks().RecoverApplyOwnedCheckWithNoOpPlan(ctx, check, drift.planOrder)
 	if err != nil {
 		metrics.RecordStatusCheckOperation(ctx, metrics.StatusCheckOperation{
 			Operation:    "plan_check_recorded",
@@ -426,7 +448,35 @@ func planRefusalFailsCheck(databaseType string, planResp *apitypes.PlanResponse)
 	}
 }
 
-func (h *Handler) upsertPlanCheckRecord(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, schema *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, environment string, drift reviewDriftOutcome) (string, *storage.Check, error) {
+// planCheckWrite says what became of a plan result's stored check state.
+type planCheckWrite int
+
+const (
+	// planCheckNotWritten: the write did not happen; the returned error says why.
+	planCheckNotWritten planCheckWrite = iota
+	// planCheckStored: the plan result is the stored check state.
+	planCheckStored
+	// planCheckRefusedApplyOwned: an in-flight apply owns the row, and the
+	// guard that keeps its state refused the plan result.
+	planCheckRefusedApplyOwned
+	// planCheckTargetMissing: the PR closed and its check state was deleted
+	// while the plan ran, so the result had no row to land on.
+	planCheckTargetMissing
+	// planCheckSupersededByNewerPlan: the stored result was planned after a
+	// newer merge gate request than this plan saw, so it reflects a newer
+	// schema and stays.
+	planCheckSupersededByNewerPlan
+)
+
+// upsertPlanCheckRecord verifies the planned head is still the PR's current
+// head (returning errPlanCheckHeadStale when it is not) and upserts the
+// per-database stored check state for the plan. The returned planCheckWrite
+// says whether the result was stored, refused by an in-flight apply, or had
+// no row left to land on. refreshNote, when non-empty,
+// is a pre-sanitized attribution line the merge gate fan-out appends to the
+// stored change summary so the Change column says why an unchanged PR was
+// re-planned; ordinary plan writes pass "".
+func (h *Handler) upsertPlanCheckRecord(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, schema *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, environment string, drift reviewDriftOutcome, refreshNote string) (string, *storage.Check, planCheckWrite, error) {
 	// A plan narrowed to one rollout member says nothing about the others, so
 	// recording it would let one member's result stand for the whole rollout
 	// (MG-12). Refusing the write leaves the stored check state as the last
@@ -445,7 +495,7 @@ func (h *Handler) upsertPlanCheckRecord(ctx context.Context, client *ghclient.In
 			"repo", repo, "pr", pr, "head_sha", schema.HeadSHA,
 			"environment", environment, "database_type", schema.Type, "database", schema.Database,
 			"plan_id", planResp.PlanID, "narrowed_to", planResp.NarrowedTo)
-		return "", nil, fmt.Errorf("plan %s for repo %s pr %d environment %s database %s was narrowed to rollout member %s; a narrowed plan never records stored check state",
+		return "", nil, planCheckNotWritten, fmt.Errorf("plan %s for repo %s pr %d environment %s database %s was narrowed to rollout member %s; a narrowed plan never records stored check state",
 			planResp.PlanID, repo, pr, environment, schema.Database, planResp.NarrowedTo)
 	}
 	headSHA := schema.HeadSHA
@@ -458,7 +508,7 @@ func (h *Handler) upsertPlanCheckRecord(ctx context.Context, client *ghclient.In
 			Environment:  environment,
 			Status:       "error",
 		})
-		return "", nil, fmt.Errorf("schema request missing head SHA for stored check state repo %s pr %d environment %s database_type %s database %s",
+		return "", nil, planCheckNotWritten, fmt.Errorf("schema request missing head SHA for stored check state repo %s pr %d environment %s database_type %s database %s",
 			repo, pr, environment, schema.Type, schema.Database)
 	}
 
@@ -478,7 +528,7 @@ func (h *Handler) upsertPlanCheckRecord(ctx context.Context, client *ghclient.In
 			Environment:  environment,
 			Status:       "error",
 		})
-		return "", nil, fmt.Errorf("fetch PR for stored check state: %w", err)
+		return "", nil, planCheckNotWritten, fmt.Errorf("fetch PR for stored check state: %w", err)
 	}
 	if prInfo.HeadSHA != headSHA {
 		metrics.RecordStatusCheckOperation(ctx, metrics.StatusCheckOperation{
@@ -489,8 +539,8 @@ func (h *Handler) upsertPlanCheckRecord(ctx context.Context, client *ghclient.In
 			Environment:  environment,
 			Status:       "stale",
 		})
-		return headSHA, nil, fmt.Errorf("skip stale plan check record for repo %s pr %d environment %s database_type %s database %s: plan head SHA %s no longer matches current head SHA for PR %s",
-			repo, pr, environment, schema.Type, schema.Database, headSHA, prInfo.HeadSHA)
+		return headSHA, nil, planCheckNotWritten, fmt.Errorf("skip stale plan check record for repo %s pr %d environment %s database_type %s database %s: plan head SHA %s no longer matches current head SHA for PR %s: %w",
+			repo, pr, environment, schema.Type, schema.Database, headSHA, prInfo.HeadSHA, errPlanCheckHeadStale)
 	}
 
 	if prInfo.IsClosed() {
@@ -505,16 +555,16 @@ func (h *Handler) upsertPlanCheckRecord(ctx context.Context, client *ghclient.In
 		h.logger.Info("stored check state not written because the PR is closed",
 			"repo", repo, "pr", pr, "head_sha", headSHA, "environment", environment,
 			"database_type", schema.Type, "database", schema.Database, "merged", prInfo.Merged)
-		return headSHA, nil, fmt.Errorf("plan check record for repo %s pr %d environment %s database %s: %w",
+		return headSHA, nil, planCheckNotWritten, fmt.Errorf("plan check record for repo %s pr %d environment %s database %s: %w",
 			repo, pr, environment, schema.Database, errPRClosed)
 	}
 
 	decision, targetErr := h.evaluatePRTarget(ctx, client, repo, prInfo)
 	if targetErr != nil {
-		return headSHA, nil, targetErr
+		return headSHA, nil, planCheckNotWritten, targetErr
 	}
 	if !decision.Eligible {
-		return headSHA, nil, errPRTargetExcluded
+		return headSHA, nil, planCheckNotWritten, errPRTargetExcluded
 	}
 
 	// A check passes only when no rollout member has work (MG-12), so work on a
@@ -530,6 +580,9 @@ func (h *Handler) upsertPlanCheckRecord(ctx context.Context, client *ghclient.In
 	// block rides on BlockingReason + Conclusion so a stored drift block is
 	// legible and durable across write paths.
 	changeSummary := drift.changeSummary(summarizePlanChanges(schema, planResp, environment))
+	if refreshNote != "" {
+		changeSummary = appendRefreshNote(changeSummary, refreshNote)
+	}
 	rolloutTargets, rolloutTargetsWithWork := drift.work.rolloutCounts()
 	if len(planResp.Errors) > 0 {
 		// The errors are what the reader has to act on, and the plan comment
@@ -567,7 +620,29 @@ func (h *Handler) upsertPlanCheckRecord(ctx context.Context, client *ghclient.In
 	if driftBlocked && len(drift.preserve) > 0 {
 		stored, err = h.service.Storage().Checks().UpsertGuardBlock(ctx, check, drift.preserve)
 	} else {
-		stored, err = h.service.Storage().Checks().UpsertPlanResult(ctx, check, drift.planDriftState())
+		stored, err = h.service.Storage().Checks().UpsertPlanResult(ctx, check, drift.planDriftState(), drift.planOrder)
+	}
+	if errors.Is(err, storage.ErrCheckPlannedThroughNewerRequest) {
+		// This plan read the live schema before an apply on the target
+		// completed, and a plan that ran after it already stored its result.
+		metrics.RecordStatusCheckOperation(ctx, metrics.StatusCheckOperation{
+			Operation:    "plan_check_recorded",
+			Repository:   repo,
+			Database:     schema.Database,
+			DatabaseType: schema.Type,
+			Environment:  environment,
+			Status:       "superseded",
+		})
+		h.logger.Info("plan check result not stored: a plan that started after a newer apply on the target already stored its result, and that result stays",
+			"repo", repo,
+			"pr", pr,
+			"head_sha", headSHA,
+			"environment", environment,
+			"database_type", schema.Type,
+			"database", schema.Database,
+			"planned_through_request_id", drift.planOrder.ThroughRequestID,
+			"error", err)
+		return headSHA, check, planCheckSupersededByNewerPlan, nil
 	}
 	if errors.Is(err, storage.ErrCheckNotFound) {
 		// The PR closed and its check state was cleaned up while this plan ran.
@@ -588,7 +663,7 @@ func (h *Handler) upsertPlanCheckRecord(ctx context.Context, client *ghclient.In
 			"environment", environment,
 			"database_type", schema.Type,
 			"database", schema.Database)
-		return headSHA, check, nil
+		return headSHA, check, planCheckTargetMissing, nil
 	}
 	if err != nil {
 		metrics.RecordStatusCheckOperation(ctx, metrics.StatusCheckOperation{
@@ -599,7 +674,7 @@ func (h *Handler) upsertPlanCheckRecord(ctx context.Context, client *ghclient.In
 			Environment:  environment,
 			Status:       "error",
 		})
-		return headSHA, nil, fmt.Errorf("store check state: %w", err)
+		return headSHA, nil, planCheckNotWritten, fmt.Errorf("store check state: %w", err)
 	}
 	if !stored {
 		// The guard preserving in-progress apply-owned state refused this write.
@@ -623,7 +698,7 @@ func (h *Handler) upsertPlanCheckRecord(ctx context.Context, client *ghclient.In
 			"environment", environment,
 			"database_type", schema.Type,
 			"database", schema.Database)
-		return headSHA, check, nil
+		return headSHA, check, planCheckRefusedApplyOwned, nil
 	}
 
 	metrics.RecordStatusCheckOperation(ctx, metrics.StatusCheckOperation{
@@ -634,7 +709,7 @@ func (h *Handler) upsertPlanCheckRecord(ctx context.Context, client *ghclient.In
 		Environment:  environment,
 		Status:       "success",
 	})
-	return headSHA, check, nil
+	return headSHA, check, planCheckStored, nil
 }
 
 // summarizePlanChanges renders the per-database change summary stored on the
@@ -761,7 +836,7 @@ func (h *Handler) reconcileStaleChecks(ctx context.Context, client *ghclient.Ins
 				h.logger.Debug("skipping in_progress check without matching apply",
 					"repo", repo, "pr", pr,
 					"database", check.DatabaseName, "database_type", check.DatabaseType,
-					"environment", check.Environment, "check_apply_id", check.ApplyID,
+					"environment", check.Environment, "check_apply_id", h.checkOwnerApplyID(ctx, check, applies),
 					"check_head_sha", check.HeadSHA)
 			}
 			continue
@@ -773,24 +848,18 @@ func (h *Handler) reconcileStaleChecks(ctx context.Context, client *ghclient.Ins
 			// worth a trace.
 			if check.Status == checkStatusInProgress {
 				h.logger.Debug("skipping in_progress check because latest apply is not terminal",
-					"repo", repo, "pr", pr,
-					"database", check.DatabaseName, "database_type", check.DatabaseType,
-					"environment", check.Environment,
-					"apply_id", apply.ID, "apply_identifier", apply.ApplyIdentifier,
-					"apply_state", apply.State, "check_apply_id", check.ApplyID,
-					"check_head_sha", check.HeadSHA)
+					append(apply.LogAttrs(),
+						"check_apply_id", h.checkOwnerApplyID(ctx, check, applies),
+						"check_head_sha", check.HeadSHA)...)
 			}
 			continue
 		}
 
 		h.logger.Info("reconciling stale check from the latest apply's terminal outcome",
-			"repo", repo, "pr", pr,
-			"database", check.DatabaseName, "database_type", check.DatabaseType,
-			"environment", check.Environment,
-			"apply_id", apply.ID, "apply_identifier", apply.ApplyIdentifier,
-			"apply_state", apply.State, "check_apply_id", check.ApplyID,
-			"check_status", check.Status, "check_conclusion", check.Conclusion,
-			"check_head_sha", check.HeadSHA)
+			append(apply.LogAttrs(),
+				"check_apply_id", h.checkOwnerApplyID(ctx, check, applies),
+				"check_status", check.Status, "check_conclusion", check.Conclusion,
+				"check_head_sha", check.HeadSHA)...)
 
 		updated, err := h.updateCheckRecordForApplyResult(ctx, repo, pr, apply)
 		if err != nil {
@@ -939,10 +1008,7 @@ func (h *Handler) updateCheckRecordForApplyResult(ctx context.Context, repo stri
 	if state.IsState(apply.State, state.Apply.Stopped) {
 		recordOutcome("noop")
 		h.logger.Info("apply stopped; leaving check in_progress so a resume can complete it",
-			"repo", repo, "pr", pr, "database", apply.Database,
-			"database_type", apply.DatabaseType, "environment", apply.Environment,
-			"apply_id", apply.ID, "apply_identifier", apply.ApplyIdentifier,
-			"check_status", check.Status)
+			append(apply.LogAttrs(), "check_status", check.Status)...)
 		return false, nil
 	}
 
@@ -1087,20 +1153,16 @@ func (h *Handler) updateCheckRecordForApplyResult(ctx context.Context, repo stri
 			msg = "skipping narrowed apply action_required update because a newer apply supersedes it"
 		}
 		h.logger.Warn(msg,
-			"repo", repo, "pr", pr, "database", apply.Database,
-			"database_type", apply.DatabaseType, "environment", apply.Environment,
-			"apply_id", apply.ID, "apply_identifier", apply.ApplyIdentifier,
-			"apply_state", apply.State, "check_apply_id", check.ApplyID,
-			"check_status", check.Status, "check_head_sha", check.HeadSHA)
+			append(apply.LogAttrs(),
+				"check_apply_id", h.checkOwnerApplyID(ctx, check, nil),
+				"check_status", check.Status, "check_head_sha", check.HeadSHA)...)
 		return false, nil
 	}
 
 	h.logger.Info("stored check state updated after apply",
-		"repo", repo, "pr", pr, "database", apply.Database,
-		"database_type", apply.DatabaseType, "environment", apply.Environment,
-		"apply_id", apply.ID, "apply_identifier", apply.ApplyIdentifier,
-		"apply_state", apply.State, "conclusion", check.Conclusion,
-		"blocking_reason", check.BlockingReason)
+		append(apply.LogAttrs(),
+			"conclusion", check.Conclusion,
+			"blocking_reason", check.BlockingReason)...)
 	recordOutcome("success")
 	return true, nil
 }
@@ -1112,3 +1174,38 @@ func setCancelledApplyRetainedFailure(check *storage.Check) {
 	check.BlockingReason = applyCancelledAfterTaskCompletedBlock.blockingReason
 	check.ErrorMessage = applyCancelledAfterTaskCompletedBlock.message
 }
+
+// checkOwnerApplyID names the apply that owns a stored check row by its string
+// identifier, the handle operators search logs and the CLI with, so a skip line
+// can be compared against the apply_id beside it. The row only stores the
+// owner's internal row id. The caller passes any applies it already holds, and
+// a lookup resolves the owner only when none of them match.
+func (h *Handler) checkOwnerApplyID(ctx context.Context, check *storage.Check, loaded []*storage.Apply) string {
+	if check.ApplyID == 0 {
+		return ""
+	}
+	for _, a := range loaded {
+		if a != nil && a.ID == check.ApplyID {
+			return a.ApplyIdentifier
+		}
+	}
+	owner, err := h.service.Storage().Applies().Get(ctx, check.ApplyID)
+	if err != nil {
+		h.logger.Debug("could not look up the apply that owns the stored check state; the log line will name the owner as unknown",
+			"repo", check.Repository, "pr", check.PullRequest,
+			"database", check.DatabaseName, "database_type", check.DatabaseType,
+			"environment", check.Environment, "error", err)
+		return checkOwnerUnknown
+	}
+	if owner == nil {
+		h.logger.Debug("the apply that owns the stored check state no longer exists; the log line will name the owner as unknown",
+			"repo", check.Repository, "pr", check.PullRequest,
+			"database", check.DatabaseName, "database_type", check.DatabaseType,
+			"environment", check.Environment)
+		return checkOwnerUnknown
+	}
+	return owner.ApplyIdentifier
+}
+
+// checkOwnerUnknown stands in for an owning apply that could not be resolved.
+const checkOwnerUnknown = "unknown"

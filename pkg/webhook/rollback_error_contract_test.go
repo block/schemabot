@@ -189,7 +189,7 @@ type rollbackTestLockStore struct {
 
 	acquireCalls int
 	releaseCalls int
-	// released is set by Release and read from the fake GitHub server's
+	// released is set by ReleaseIfPendingPlanID and read from the fake GitHub server's
 	// goroutine, which checks whether the lock was released before a GitHub
 	// read.
 	released atomic.Bool
@@ -208,11 +208,11 @@ func (s *rollbackTestLockStore) Acquire(_ context.Context, _ *storage.Lock) erro
 	return s.acquireErr
 }
 
-func (s *rollbackTestLockStore) Release(ctx context.Context, _, _, _ string) error {
+func (s *rollbackTestLockStore) ReleaseIfPendingPlanID(ctx context.Context, _, _, _, _ string) (bool, error) {
 	s.releaseCalls++
 	s.released.Store(true)
 	s.releaseCtxErr = ctx.Err()
-	return s.releaseErr
+	return s.releaseErr == nil, s.releaseErr
 }
 
 // completedSourceApply is a rollback source apply that passes every guardrail:

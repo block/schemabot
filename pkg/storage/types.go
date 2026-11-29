@@ -297,6 +297,39 @@ const (
 	PlanDriftBlocked
 )
 
+// PlanOrder places a plan-result write among the merge gate requests of its
+// target, so a plan that read the live schema before an apply completed
+// cannot replace a result planned after it.
+//
+// An ordered write is refused with ErrCheckPlannedThroughNewerRequest when the
+// stored row is already planned through a newer request than the write. An
+// unordered write is always stored and leaves the stored marker as it is. Writes
+// that record a block with no plan behind it (a placement refusal, a narrowed
+// apply, a plan that could not run) are unordered: refusing one would drop a
+// block and leave an older passing result in place.
+type PlanOrder struct {
+	// Ordered marks a write that carries a plan's position.
+	Ordered bool
+	// ThroughRequestID is the newest merge gate request recorded for the
+	// target before the plan read the live schema; zero when none was.
+	ThroughRequestID int64
+}
+
+// UnorderedPlan is the PlanOrder of a write with no plan position.
+var UnorderedPlan = PlanOrder{}
+
+// OrderedPlan is the PlanOrder of a plan that started after every merge gate
+// request up to throughRequestID was recorded for its target.
+func OrderedPlan(throughRequestID int64) PlanOrder {
+	return PlanOrder{Ordered: true, ThroughRequestID: throughRequestID}
+}
+
+// OlderThan reports whether a row already planned through storedThrough
+// reflects a newer schema than this write, so the write must not replace it.
+func (o PlanOrder) OlderThan(storedThrough int64) bool {
+	return o.Ordered && storedThrough > o.ThroughRequestID
+}
+
 // ReviewTimeDeploymentDriftBlockingReason is the stable Check.BlockingReason
 // value for a review-time deployment drift block. It is defined here so the
 // plan-result write guard and the webhook block reason share one source of
@@ -396,6 +429,16 @@ type Check struct {
 	// the rollout counts. False for rows recorded before this field existed,
 	// which read as a failed plan rather than a refused one.
 	PlanRefused bool
+
+	// PlannedThroughRequestID is the newest merge gate request for this row's
+	// target that the stored plan result already reflects: the highest request
+	// id recorded for the target before that plan read the live schema. A
+	// request is recorded only after its apply completed, so a plan that
+	// started after a request was recorded saw that apply's schema. A plan
+	// result older than the stored one is refused (PlanOrder), and the merge
+	// gate fan-out skips a row already planned through the requests it covers.
+	// Zero when no ordered plan has written the row. It never decreases.
+	PlannedThroughRequestID int64
 
 	// AggregateRender is what an aggregate row's Check Run text was rendered
 	// from, so the text can be rendered again with newer rollout counts
@@ -3673,6 +3716,11 @@ type MergeGateRequest struct {
 	// this id belongs to an apply the claimed fan-out already sees.
 	// PendingForTarget coalesces only those.
 	CoalesceThroughID int64
+	// CoveredThroughID is set by the driver and is not stored. It is the
+	// highest id among the claimed request and the pending siblings its
+	// fan-out covers. A stored check planned through this id already
+	// reflects every covered apply.
+	CoveredThroughID int64
 }
 
 // ChangeKeyForPullRequest renders a GitHub pull request number as a merge

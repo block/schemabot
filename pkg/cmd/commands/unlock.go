@@ -124,7 +124,7 @@ func (cmd *UnlockCmd) Run(g *Globals) error {
 			return reportNoLockFound(ep, database, dbType, cmd.JSON)
 		}
 		if errors.Is(err, client.ErrLockReplaced) {
-			return errLockReplacedSinceChecked(database, dbType, "nothing was released", err)
+			return errLockReplacedSinceChecked(ep, database, dbType, "nothing was released", !cmd.JSON, err)
 		}
 		if err != nil {
 			return fmt.Errorf("force release lock: %w", err)

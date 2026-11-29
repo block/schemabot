@@ -46,7 +46,7 @@ func (h *Handler) storeApplyCheckRecord(ctx context.Context, client *ghclient.In
 // records: drift not evaluated, so a stored drift block stays, and the
 // rollout's member work, so the row names the targets the apply runs on.
 func primaryPlanApplyOutcome(rollout reviewDriftOutcome) reviewDriftOutcome {
-	return reviewDriftOutcome{state: driftNotEvaluated, work: rollout.work, dispatchesApply: true}
+	return reviewDriftOutcome{state: driftNotEvaluated, work: rollout.work, dispatchesApply: true, planOrder: rollout.planOrder}
 }
 
 // applyChangeSummary is the Change column an apply's row carries from the
@@ -91,14 +91,14 @@ func (s applyChangeSummary) applyTo(check *storage.Check) {
 // not it goes on to run. Rolling out one target at a time is an ordinary
 // rollout, so it names the next step rather than a problem.
 func narrowedApplyCheckSummary(target string) string {
-	return clampDriftSummary(fmt.Sprintf("rolling out `%s` alone; apply the rest of the environment to finish", target))
+	return sanitizeSummaryCell(fmt.Sprintf("rolling out `%s` alone; apply the rest of the environment to finish", target))
 }
 
 // narrowedApplyCompletedSummary is the stored Change column once an apply
 // narrowed to one target completes, so a reviewer reading the check sees which
 // target the rollout last reached.
 func narrowedApplyCompletedSummary(target string) string {
-	return clampDriftSummary(fmt.Sprintf("`%s` applied; apply the rest of the environment to finish", target))
+	return sanitizeSummaryCell(fmt.Sprintf("`%s` applied; apply the rest of the environment to finish", target))
 }
 
 // narrowedTargetName names the rollout member a narrowed plan or apply was
@@ -142,7 +142,7 @@ func (h *Handler) storeNarrowedApplyCheck(ctx context.Context, client *ghclient.
 		block:    narrowedApplyBlock,
 		preserve: narrowedApplyKeptBlockingReasons(),
 	}
-	headSHA, _, err := h.upsertPlanCheckRecord(ctx, client, repo, pr, schema, &apitypes.PlanResponse{}, environment, blocked)
+	headSHA, _, _, err := h.upsertPlanCheckRecord(ctx, client, repo, pr, schema, &apitypes.PlanResponse{}, environment, blocked, "")
 	if err != nil {
 		return headSHA, fmt.Errorf("block check for apply narrowed to %s: %w", planResp.NarrowedTo, err)
 	}

@@ -1529,7 +1529,7 @@ func executionVerdict(formatVersion int, statement pgplan.Statement, table strin
 		}
 		return rewrite
 	case router.DispositionRefuse:
-		if reason, ok := createShapeRefusalReason(statement.Cause, table); ok {
+		if reason, ok := createShapeRefusalReason(statement.Cause, table, statement.Publications); ok {
 			return blocked(reason)
 		}
 		if statement.Cause == "" && refusedForeignKeyDrop(statement) {
@@ -1681,7 +1681,7 @@ func partitionedIndexShapeVerdict(execSQL []string, table string) (stepVerdict, 
 // engine's: pgstatement.ParseDesired refuses CONCURRENTLY and every statement
 // kind other than CREATE TABLE and CREATE INDEX before a plan exists, so
 // through planSchemas those shapes fail parsing rather than reaching a verdict.
-func createShapeRefusalReason(cause executor.CreateShapeCause, table string) (string, bool) {
+func createShapeRefusalReason(cause executor.CreateShapeCause, table string, publications []string) (string, bool) {
 	var reason string
 	switch cause {
 	case executor.CreateShapePartitionOf:
@@ -1702,10 +1702,26 @@ func createShapeRefusalReason(cause executor.CreateShapeCause, table string) (st
 		reason = "contains multiple create operations in one statement; split them into separate CREATE TABLE or CREATE INDEX statements"
 	case executor.CreateShapeUnsupportedKind:
 		reason = "uses a statement kind SchemaBot's PostgreSQL create path does not support; use CREATE TABLE or CREATE INDEX, or create the object outside SchemaBot"
+	case executor.CreateShapePublishedWithoutKey:
+		reason = fmt.Sprintf("declares no primary key, and %s its updates or deletes, so each published UPDATE or DELETE on it would fail; add a primary key to its CREATE TABLE", publishersOf(publications))
 	default:
 		return "", false
 	}
 	return fmt.Sprintf("statement for table %s %s", quoteName(table), reason), true
+}
+
+// publishersOf names the publications that would publish a new table, as
+// the subject of a sentence about it. A plan from an engine that does not
+// name them still gets a true sentence.
+func publishersOf(publications []string) string {
+	if len(publications) == 0 {
+		return "a publication on the target would publish"
+	}
+	quoted := make([]string, len(publications))
+	for i, name := range publications {
+		quoted[i] = quoteName(name)
+	}
+	return planner.DependentsPhrase("publication", "publications", quoted) + " would publish"
 }
 
 // rebuildWithoutIntegerKeyReason is the sentence for a change that needs a

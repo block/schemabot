@@ -222,6 +222,20 @@ type Handler struct {
 	// before it plans. Zero dispatches synchronize deliveries immediately.
 	synchronizeQuietPeriod time.Duration
 
+	// Merge gate processor lifecycle (see merge_gate.go). The intervals
+	// have package defaults set at construction; tests override them directly.
+	mergeGatePollInterval  time.Duration
+	mergeGateLeaseDuration time.Duration
+	mergeGateSweepLookback time.Duration
+	mergeGateMu            sync.Mutex
+	mergeGateStop          chan struct{}
+	mergeGateCancel        context.CancelFunc
+	mergeGateWg            sync.WaitGroup
+	// mergeGateKick wakes the driver to run a pass now instead of waiting
+	// for the next poll tick; buffered so one pending kick coalesces any
+	// number of concurrent recordings.
+	mergeGateKick chan struct{}
+
 	logger                     *slog.Logger
 	priorEnvCheckMaxAttempts   int
 	priorEnvCheckRetryInterval time.Duration
@@ -420,6 +434,10 @@ func NewHandlerWithDispatch(service *api.Service, ghClients github.ClientSet, we
 		webhookReconcileLookback:    defaultWebhookReconcileLookback,
 		webhookReconcileGrace:       defaultWebhookReconcileGrace,
 		webhookReconcileMaxPages:    defaultWebhookReconcileMaxPages,
+		mergeGatePollInterval:       defaultMergeGatePollInterval,
+		mergeGateLeaseDuration:      defaultMergeGateLeaseDuration,
+		mergeGateSweepLookback:      defaultMergeGateSweepLookback,
+		mergeGateKick:               make(chan struct{}, 1),
 		webhookReconcileScanClaim:   defaultWebhookReconcileScanClaim,
 		checkSuiteRecoveryGrace:     defaultCheckSuiteRecoveryGrace,
 		priorEnvCheckMaxAttempts:    defaultPriorEnvCheckMaxAttempts,
@@ -518,6 +536,12 @@ func NewHandlerWithDispatch(service *api.Service, ghClients github.ClientSet, we
 			obs.OnTerminal(apply, tasks)
 			return nil
 		}
+
+		// Wake the merge gate processor as soon as a drive tail records a
+		// request, so sibling PR checks re-plan without waiting for the next
+		// poll tick. The durable request row stays the source of truth: a
+		// kick lost to a pod boundary only costs poll latency.
+		service.OnMergeGateRecorded = h.KickMergeGate
 	}
 
 	return h
@@ -677,8 +701,11 @@ func (h *Handler) publishApplyAggregate(ctx context.Context, a *storage.Apply, f
 		return nil, nil, false
 	}
 	if ownedOnly && checkRecord.ApplyID != a.ID {
-		h.logger.Debug("observer: skipping aggregate check update, another apply owns the stored check state",
-			append(fields(), "check_apply_id", checkRecord.ApplyID)...)
+		// Naming the owner costs a lookup, so it is paid only when the line is kept.
+		if h.logger.Enabled(ctx, slog.LevelDebug) {
+			h.logger.Debug("observer: skipping aggregate check update, another apply owns the stored check state",
+				append(fields(), "check_apply_id", h.checkOwnerApplyID(ctx, checkRecord, nil))...)
+		}
 		return nil, nil, false
 	}
 	// The stored row names the commit the apply started on. Which commit
@@ -760,7 +787,7 @@ func (h *Handler) replanAfterTerminalApply(a *storage.Apply, check *storage.Chec
 		"environment", a.Environment,
 		"check_head_sha", check.HeadSHA,
 		"head_sha", prInfo.HeadSHA,
-		"check_apply_id", check.ApplyID,
+		"check_apply_id", h.checkOwnerApplyID(context.Background(), check, []*storage.Apply{a}),
 		"check_conclusion", check.Conclusion,
 		"pr_state", prInfo.State,
 	}

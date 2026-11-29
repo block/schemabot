@@ -173,7 +173,7 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 	}
 
 	// Execute plan via the service
-	planProto, planResp, err := h.executePlanProtoWithTransientRetry(ctx, planReq, repo, pr)
+	planProto, planResp, planOrder, err := h.executePlanProtoWithTransientRetry(ctx, planReq, repo, pr)
 	if _, refused := errors.AsType[*api.PRSchemaAdmissionError](err); refused {
 		h.answerPRSchemaPlanRefusal(w, repo, pr, installationID, environment, requestedBy, err)
 		return
@@ -226,6 +226,7 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 	// Roll up every deployment's diff against the primary plan so drift on a
 	// non-primary deployment fails the check closed at review time.
 	drift, driftPreview := h.reviewTimeDrift(ctx, planReq, planProto, planResp, repo, pr)
+	drift.planOrder = planOrder
 	if drift.admissionErr != nil {
 		h.answerPRSchemaPlanRefusal(w, repo, pr, installationID, environment, requestedBy, drift.admissionErr)
 		return
@@ -902,7 +903,7 @@ func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant s
 			continue
 		}
 
-		planProto, planResp, err := h.executePlanProtoWithTransientRetry(ctx, planReq, repo, pr)
+		planProto, planResp, planOrder, err := h.executePlanProtoWithTransientRetry(ctx, planReq, repo, pr)
 		if _, refused := errors.AsType[*api.PRSchemaAdmissionError](err); refused {
 			if !isAutoPlan || !isPRSchemaRefusal(err) {
 				h.answerPRSchemaPlanRefusal(nil, repo, pr, installationID, env, requestedBy, err)
@@ -939,6 +940,7 @@ func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant s
 		// Roll up every deployment's diff against the primary plan so drift on a
 		// non-primary deployment fails the check closed at review time.
 		drift, driftPreview := h.reviewTimeDrift(ctx, planReq, planProto, planResp, repo, pr)
+		drift.planOrder = planOrder
 		if drift.admissionErr != nil {
 			h.answerPRSchemaPlanRefusal(nil, repo, pr, installationID, env, requestedBy, drift.admissionErr)
 			return
@@ -1411,22 +1413,28 @@ func shardedUnsafeChanges(shards []*apitypes.ShardPlanResponse) []templates.Unsa
 	return out
 }
 
-// namespacesWithUnsafeShardChanges names the namespaces whose unsafe table
-// changes shardedUnsafeChanges already lists from the per-shard view.
-func namespacesWithUnsafeShardChanges(shards []*apitypes.ShardPlanResponse) map[string]bool {
+// namespacesWithShardChanges names the namespaces where a per-shard change
+// matches disclose. A plan comment lists those namespaces' disclosed changes
+// from the per-shard view, and every other namespace from its namespace-level
+// table view, so the unsafe and direct disclosures share one view rule.
+func namespacesWithShardChanges(shards []*apitypes.ShardPlanResponse, disclose func(*apitypes.TableChangeResponse) bool) map[string]bool {
 	namespaces := make(map[string]bool)
 	for _, sp := range shards {
 		if sp == nil {
 			continue
 		}
-		for _, t := range sp.Changes {
-			if _, ok := t.DisclosedUnsafeChange(); ok {
-				namespaces[sp.Namespace] = true
-				break
-			}
+		if slices.ContainsFunc(sp.Changes, disclose) {
+			namespaces[sp.Namespace] = true
 		}
 	}
 	return namespaces
+}
+
+// isDisclosedUnsafeChange reports whether a table change is one the unsafe
+// section of a plan comment discloses.
+func isDisclosedUnsafeChange(t *apitypes.TableChangeResponse) bool {
+	_, ok := t.DisclosedUnsafeChange()
+	return ok
 }
 
 // planUnsafeChanges lists a plan's unsafe changes for a comment, leaving out
@@ -1445,7 +1453,7 @@ func planUnsafeChanges(planResp *apitypes.PlanResponse) []templates.UnsafeChange
 		return nil
 	}
 	unsafe := shardedUnsafeChanges(planResp.Shards)
-	shardViewNamespaces := namespacesWithUnsafeShardChanges(planResp.Shards)
+	shardViewNamespaces := namespacesWithShardChanges(planResp.Shards, isDisclosedUnsafeChange)
 	for _, sc := range planResp.Changes {
 		if sc == nil || shardViewNamespaces[sc.Namespace] {
 			continue
@@ -1547,6 +1555,11 @@ func plannedShardCount(shards []*apitypes.ShardPlanResponse) int {
 // cutover to defer, so the flag is refused instead of silently ignored.
 const msgDeferCutoverAllDirect = "`--defer-cutover` has no effect on this plan: every change runs directly as native DDL, which has no cutover to defer. Re-run without the flag."
 
+// msgDeferCutoverAllDirectRollbackConfirm rejects --defer-cutover on a
+// rollback-confirm whose pinned plan runs every change as direct execution.
+// The pending rollback is kept, so the command without the flag confirms it.
+const msgDeferCutoverAllDirectRollbackConfirm = "`--defer-cutover` has no effect on this rollback: every change runs directly as native DDL, which has no cutover to defer. The pending rollback is kept. Re-run `%s`, without `--defer-cutover`."
+
 // msgDeferCutoverAllDirectConfirm rejects --defer-cutover at confirm time on
 // an all-direct plan. The rejection preserves the pending confirmation — the
 // lock still pins the plan the operator confirmed against — so the recovery
@@ -1564,6 +1577,36 @@ const msgOtherTargetPlansUnverified = "SchemaBot could not verify the other targ
 // could not read what it needs to tell whether the apply's deferred cutover
 // fits. Nothing is held yet, so the command is safe to retry.
 const msgDeferredCutoverCapacityUnverified = "SchemaBot could not check whether it has the drivers this deferred cutover needs, so nothing was applied. Retry the command, and see server logs if it persists."
+
+// planDirectChanges lists the changes the direct execution policy routes to
+// native DDL. The view is chosen per namespace, as for unsafe changes: a
+// namespace with a direct per-shard change lists its changes per shard, and
+// every other namespace uses its namespace-level table view, so a plan mixing
+// a sharded namespace with an unsharded one discloses both. Every comment an
+// operator confirms a plan from discloses these, so apply and rollback plans
+// derive them here.
+func planDirectChanges(planResp *apitypes.PlanResponse) []templates.DirectChangeData {
+	if planResp == nil {
+		return nil
+	}
+	direct := shardedDirectChanges(planResp.Shards)
+	shardViewNamespaces := namespacesWithShardChanges(planResp.Shards, (*apitypes.TableChangeResponse).DirectExecution)
+	for _, sc := range planResp.Changes {
+		if sc == nil || shardViewNamespaces[sc.Namespace] {
+			continue
+		}
+		for _, t := range sc.TableChanges {
+			if !t.DirectExecution() {
+				continue
+			}
+			direct = append(direct, templates.DirectChangeData{
+				Table:  t.TableName,
+				Reason: t.ModeReason,
+			})
+		}
+	}
+	return direct
+}
 
 // shardedDirectChanges collects direct-execution per-shard changes, grouped by
 // (table, reason) so a change present on several shards lists them together
@@ -1895,26 +1938,7 @@ func buildPlanCommentData(schema *ghclient.SchemaRequestResult, planResp *apityp
 	// lists the same derivation, so both surfaces name the same changes.
 	data.BlockedChanges = templates.BlockedChangesData(planResp)
 
-	// Direct-execution changes — the policy routes these to native MySQL DDL,
-	// derived the same way as the blocked view.
-	if direct := shardedDirectChanges(planResp.Shards); len(direct) > 0 {
-		data.DirectChanges = direct
-	} else {
-		for _, sc := range planResp.Changes {
-			if sc == nil {
-				continue
-			}
-			for _, t := range sc.TableChanges {
-				if !t.DirectExecution() {
-					continue
-				}
-				data.DirectChanges = append(data.DirectChanges, templates.DirectChangeData{
-					Table:  t.TableName,
-					Reason: t.ModeReason,
-				})
-			}
-		}
-	}
+	data.DirectChanges = planDirectChanges(planResp)
 
 	data.DiscardedCopies, data.AdoptedCopies, data.RunningCopies = splitExistingCopies(planResp.ExistingCopies)
 

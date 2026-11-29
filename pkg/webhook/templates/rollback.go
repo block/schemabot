@@ -46,6 +46,13 @@ func renderRollbackPlanComment(data PlanCommentData, budget *ddlBlockBudget) str
 		writeUnsafeWarning(&sb, data.UnsafeChanges, nil, data.DatabaseType, data.IsMySQL, !footerSteps)
 	}
 
+	// Direct execution is disclosed on the comment rollback-confirm acts on,
+	// as it is on the apply plan comment: those statements block writes to
+	// their tables and cannot be reverted.
+	if len(data.DirectChanges) > 0 {
+		writeDirectChanges(&sb, data.DirectChanges, data.DatabaseType, data.IsMySQL, data.directNotesDeferCutover())
+	}
+
 	// Lint violations. Only the lint fold names a finding's rule here: the
 	// unsafe section lists changes, not findings, so error-severity findings
 	// link no guide.
@@ -107,6 +114,13 @@ func renderRollbackUnsafeChangesBlocked(data PlanCommentData, budget *ddlBlockBu
 		writeKeyspaceChanges(&sb, data, budget)
 	}
 	writePlanSummary(&sb, data, totalStatements, keyspaceUpdates)
+
+	// The retry below confirms this same plan, so the refusal discloses its
+	// direct execution too: those statements block writes to their tables and
+	// cannot be reverted, whichever comment the operator confirms from.
+	if len(data.DirectChanges) > 0 {
+		writeDirectChanges(&sb, data.DirectChanges, data.DatabaseType, data.IsMySQL, data.directNotesDeferCutover())
+	}
 
 	// The retry keeps every option the rejected command carried, so following
 	// it changes only the consent, never how the rollback runs.

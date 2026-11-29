@@ -324,6 +324,20 @@ func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr in
 		return false, nil
 	}
 
+	// A reverse plan the engine blocks guarantees the rollback fails, so it is
+	// rejected before anything is pinned: no rollback-confirm can succeed, and
+	// holding the lock would only force a manual unlock.
+	if planResp.HasBlockedChanges() {
+		releaseErr := h.releaseRollbackLockAfterRejectedPlan(ctx, database, dbType, lockOwner, lockAcquiredByCommand)
+		h.logRollbackLockReleaseFailure(repo, pr, database, dbType, lockOwner, releaseErr)
+		h.logger.Info("rollback rejected: the reverse plan contains engine-blocked changes; nothing was pinned",
+			append(apply.LogAttrs(), "command", action.Rollback, "plan_id", planResp.PlanID)...)
+		commentData := h.rollbackPlanCommentData(apply, planResp, requestedBy)
+		commentData.BlockedChanges = templates.BlockedChangesData(planResp)
+		h.postComment(repo, pr, installationID, templates.RenderBlockedChangesRollbackRejected(commentData))
+		return false, nil
+	}
+
 	lock := &storage.Lock{
 		DatabaseName:  database,
 		DatabaseType:  dbType,
@@ -411,7 +425,9 @@ func (h *Handler) rollbackPlanCommentData(apply *storage.Apply, planResp *apityp
 
 // rollbackCommentData builds the comment data for a rollback plan, naming every
 // unsafe change it carries, a divergent shard's included, so the change an
-// operator consents to with --allow-unsafe is one the comment showed.
+// operator consents to with --allow-unsafe is one the comment showed. It names
+// every change that runs as direct execution too, since rollback-confirm runs
+// those as native DDL that blocks writes and cannot be reverted.
 func (h *Handler) rollbackCommentData(database, dbType, environment, sourceApplyID string, planResp *apitypes.PlanResponse, requestedBy string) templates.PlanCommentData {
 	commentData := templates.PlanCommentData{
 		Database:         database,
@@ -428,6 +444,7 @@ func (h *Handler) rollbackCommentData(database, dbType, environment, sourceApply
 	}
 
 	commentData.Changes = rollbackKeyspaceChanges(planResp.Changes)
+	commentData.DirectChanges = planDirectChanges(planResp)
 	if unsafe := planUnsafeChanges(planResp); len(unsafe) > 0 {
 		commentData.HasUnsafeChanges = true
 		commentData.UnsafeChanges = unsafe
@@ -577,8 +594,16 @@ func (h *Handler) releaseRollbackLockAfterRejectedPlan(ctx context.Context, data
 	}
 	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackLockReleaseTimeout)
 	defer cancel()
-	if err := h.service.Storage().Locks().Release(releaseCtx, database, dbType, lockOwner); err != nil {
+	// The command took the lock with no pending plan, so it releases the lock
+	// only while it still has none. Another command for the same PR may have
+	// pinned a plan since; that pin is newer and is left in place.
+	released, err := h.service.Storage().Locks().ReleaseIfPendingPlanID(releaseCtx, database, dbType, lockOwner, "")
+	if err != nil {
 		return fmt.Errorf("release rollback lock database %s type %s owner %s: %w", database, dbType, lockOwner, err)
+	}
+	if !released {
+		h.logger.Info("rollback lock was not released: it is gone or another command for the PR pinned a plan on it since; leaving the current lock state untouched",
+			"database", database, "database_type", dbType, "lock_owner", lockOwner)
 	}
 	return nil
 }
@@ -787,6 +812,23 @@ func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string
 		return false, nil
 	}
 
+	// --defer-cutover has nothing to defer when every change runs as direct
+	// execution. The refusal keeps the lock pin, so confirming again without
+	// the flag runs the same plan. The offered command keeps the consent the
+	// operator already gave, so it drops only --defer-cutover.
+	if result.DeferCutover && rollbackPlan.AllChangesDirect() {
+		h.logger.Info("rollback-confirm rejected: --defer-cutover on a rollback plan whose every change runs as direct execution; the pending rollback is kept",
+			"repo", repo, "pr", pr, "database", database, "database_type", dbType,
+			"environment", environment, "plan_id", rollbackPlan.PlanIdentifier)
+		retryCommand := templates.TenantCommand("schemabot "+action.RollbackConfirm, environment, h.deploymentTenant())
+		if result.AllowUnsafe {
+			retryCommand += " --allow-unsafe"
+		}
+		h.postCommandError(repo, pr, installationID, action.RollbackConfirm, environment, requestedBy,
+			fmt.Sprintf(msgDeferCutoverAllDirectRollbackConfirm, retryCommand))
+		return false, nil
+	}
+
 	// Build apply options. The apply is marked as a rollback so the terminal
 	// check update lands action_required (the PR's change is reverted) even
 	// when an operator driver, not this command's observer, publishes the
@@ -949,7 +991,10 @@ func (h *Handler) blockRollbackUnsafeWithoutOptIn(repo string, pr int, installat
 	commentData := h.rollbackCommentData(plan.Database, plan.DatabaseType, environment, "", planResp, requestedBy)
 	commentData.HasUnsafeChanges = true
 	commentData.UnsafeChanges = unsafe
-	commentData.DeferCutover = result.DeferCutover
+	// The retry repeats --defer-cutover only where it has a cutover to defer.
+	// On an all-direct plan rollback-confirm refuses the flag, so repeating it
+	// would make the command this refusal offers fail too.
+	commentData.DeferCutover = result.DeferCutover && !plan.AllChangesDirect()
 	h.logger.Info("rollback-confirm blocked by unsafe changes without --allow-unsafe; the lock still pins the rollback plan",
 		"repo", repo, "pr", pr, "database", plan.Database, "database_type", plan.DatabaseType,
 		"environment", environment, "plan_id", plan.PlanIdentifier, "unsafe", len(unsafe))

@@ -313,11 +313,11 @@ type envPlanResultFailingCheckStore struct {
 	env string
 }
 
-func (s *envPlanResultFailingCheckStore) UpsertPlanResult(ctx context.Context, check *storage.Check, drift storage.PlanDriftState) (bool, error) {
+func (s *envPlanResultFailingCheckStore) UpsertPlanResult(ctx context.Context, check *storage.Check, drift storage.PlanDriftState, order storage.PlanOrder) (bool, error) {
 	if check.Environment == s.env {
 		return false, fmt.Errorf("store plan result for %s: injected failure", s.env)
 	}
-	return s.CheckStore.UpsertPlanResult(ctx, check, drift)
+	return s.CheckStore.UpsertPlanResult(ctx, check, drift, order)
 }
 
 // A pull request's staging and production checks both passed on an earlier

@@ -371,7 +371,7 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		Target: result.Target,
 	}
 
-	planProto, planResp, err := h.executePlanProtoWithTransientRetry(ctx, planReq, repo, pr)
+	planProto, planResp, planOrder, err := h.executePlanProtoWithTransientRetry(ctx, planReq, repo, pr)
 	if isPRSchemaRefusal(err) {
 		return false, nil
 	}
@@ -411,6 +411,7 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	// as it runs the primary plan: every gate below reads each target's plan,
 	// and the comment the apply posts renders every target's plan.
 	rollout, rolloutPreview := h.reviewTimeDrift(ctx, planReq, planProto, planResp, repo, pr)
+	rollout.planOrder = planOrder
 	if rollout.admissionErr != nil {
 		if isPRSchemaRefusal(rollout.admissionErr) {
 			return false, nil

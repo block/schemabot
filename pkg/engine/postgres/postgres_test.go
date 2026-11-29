@@ -168,15 +168,36 @@ func TestExecutionVerdict(t *testing.T) {
 // below derives completeness from the planner's closed set rather than from
 // this table, so a cause added upstream fails with the cause's name.
 var createShapeRefusalSentences = map[executor.CreateShapeCause]string{
-	executor.CreateShapePartitionOf:        `statement for table "users" declares PARTITION OF against a live parent, which SchemaBot's PostgreSQL create path does not support; create the partition outside SchemaBot or re-model the table`,
-	executor.CreateShapeInherits:           `statement for table "users" declares INHERITS against a live parent, which SchemaBot's PostgreSQL create path does not support; create the inheritance relationship outside SchemaBot or model a standalone table`,
-	executor.CreateShapeLike:               `statement for table "users" declares LIKE against a live source table, which SchemaBot's PostgreSQL create path does not support; declare the new table's columns and constraints explicitly`,
-	executor.CreateShapeOfType:             `statement for table "users" declares OF against a live composite type, which SchemaBot's PostgreSQL create path does not support; declare the new table's columns explicitly`,
-	executor.CreateShapeIfNotExists:        `statement for table "users" declares IF NOT EXISTS, which cannot verify that an existing relation has the requested shape; remove the clause and ensure the relation name is available`,
-	executor.CreateShapeConcurrently:       `statement for table "users" declares CONCURRENTLY for an index on a new table, which SchemaBot's PostgreSQL create path does not support; remove CONCURRENTLY so the index can be built before the table receives traffic`,
-	executor.CreateShapeDuplicateName:      `statement for table "users" declares the same relation name more than once; give every table, index, constraint, and sequence a unique name`,
-	executor.CreateShapeMultipleOperations: `statement for table "users" contains multiple create operations in one statement; split them into separate CREATE TABLE or CREATE INDEX statements`,
-	executor.CreateShapeUnsupportedKind:    `statement for table "users" uses a statement kind SchemaBot's PostgreSQL create path does not support; use CREATE TABLE or CREATE INDEX, or create the object outside SchemaBot`,
+	executor.CreateShapePartitionOf:         `statement for table "users" declares PARTITION OF against a live parent, which SchemaBot's PostgreSQL create path does not support; create the partition outside SchemaBot or re-model the table`,
+	executor.CreateShapeInherits:            `statement for table "users" declares INHERITS against a live parent, which SchemaBot's PostgreSQL create path does not support; create the inheritance relationship outside SchemaBot or model a standalone table`,
+	executor.CreateShapeLike:                `statement for table "users" declares LIKE against a live source table, which SchemaBot's PostgreSQL create path does not support; declare the new table's columns and constraints explicitly`,
+	executor.CreateShapeOfType:              `statement for table "users" declares OF against a live composite type, which SchemaBot's PostgreSQL create path does not support; declare the new table's columns explicitly`,
+	executor.CreateShapeIfNotExists:         `statement for table "users" declares IF NOT EXISTS, which cannot verify that an existing relation has the requested shape; remove the clause and ensure the relation name is available`,
+	executor.CreateShapeConcurrently:        `statement for table "users" declares CONCURRENTLY for an index on a new table, which SchemaBot's PostgreSQL create path does not support; remove CONCURRENTLY so the index can be built before the table receives traffic`,
+	executor.CreateShapeDuplicateName:       `statement for table "users" declares the same relation name more than once; give every table, index, constraint, and sequence a unique name`,
+	executor.CreateShapeMultipleOperations:  `statement for table "users" contains multiple create operations in one statement; split them into separate CREATE TABLE or CREATE INDEX statements`,
+	executor.CreateShapeUnsupportedKind:     `statement for table "users" uses a statement kind SchemaBot's PostgreSQL create path does not support; use CREATE TABLE or CREATE INDEX, or create the object outside SchemaBot`,
+	executor.CreateShapePublishedWithoutKey: `statement for table "users" declares no primary key, and a publication on the target would publish its updates or deletes, so each published UPDATE or DELETE on it would fail; add a primary key to its CREATE TABLE`,
+}
+
+// A keyless new table's refusal names the publications that would publish
+// it, so the reader knows which one to look at.
+func TestPublishedWithoutKeyNamesThePublications(t *testing.T) {
+	for _, tc := range []struct {
+		publications []string
+		subject      string
+	}{
+		{[]string{"cdc"}, `publication "cdc" would publish`},
+		{[]string{"audit", "cdc"}, `publications "audit", "cdc" would publish`},
+	} {
+		want := `statement for table "users" declares no primary key, and ` + tc.subject + ` its updates or deletes, so each published UPDATE or DELETE on it would fail; add a primary key to its CREATE TABLE`
+		assert.Equal(t, stepVerdict{mode: engine.ExecutionModeBlocked, reason: want},
+			executionVerdict(pgplan.FormatVersion, pgplan.Statement{
+				Disposition:  router.DispositionRefuse,
+				Cause:        executor.CreateShapePublishedWithoutKey,
+				Publications: tc.publications,
+			}, "users"))
+	}
 }
 
 // Every create shape cause the planner can report renders as the sentence
@@ -190,7 +211,7 @@ func TestCreateShapeRefusalReasonCoversEveryCause(t *testing.T) {
 			want, ok := createShapeRefusalSentences[cause]
 			require.True(t, ok, "no expected sentence for cause %q", cause)
 
-			got, ok := createShapeRefusalReason(cause, "users")
+			got, ok := createShapeRefusalReason(cause, "users", nil)
 			assert.True(t, ok)
 			assert.Equal(t, want, got)
 

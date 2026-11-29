@@ -200,7 +200,7 @@ func TestChecks(t *testing.T, h Harness) {
 			Repository: "org/repo", PullRequest: 123, HeadSHA: "new-sha",
 			Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "ownership_db",
 			HasChanges: false, Status: "completed", Conclusion: "success",
-		}, storage.PlanDriftClean)
+		}, storage.PlanDriftClean, storage.UnorderedPlan)
 		require.NoError(t, err)
 		assert.False(t, planStored, "a write the ownership guard refuses must report that it did not land")
 
@@ -244,13 +244,13 @@ func TestChecks(t *testing.T, h Harness) {
 		key.HasChanges = false
 		key.Status = "completed"
 		key.Conclusion = "success"
-		planStored, err := store.Checks().UpsertPlanResult(ctx, key, storage.PlanDriftClean)
+		planStored, err := store.Checks().UpsertPlanResult(ctx, key, storage.PlanDriftClean, storage.UnorderedPlan)
 		require.NoError(t, err)
 		assert.True(t, planStored)
 
 		// Rewriting the row with the values it already holds changes no columns.
 		// The write still landed, and must not be reported as a refusal.
-		planStored, err = store.Checks().UpsertPlanResult(ctx, key, storage.PlanDriftClean)
+		planStored, err = store.Checks().UpsertPlanResult(ctx, key, storage.PlanDriftClean, storage.UnorderedPlan)
 		require.NoError(t, err)
 		assert.True(t, planStored, "a repeated plan write that changes nothing still landed")
 
@@ -261,6 +261,57 @@ func TestChecks(t *testing.T, h Harness) {
 		assert.Equal(t, "completed", stored.Status)
 		assert.Equal(t, "success", stored.Conclusion)
 		assert.Zero(t, stored.ApplyID)
+	})
+
+	// Two plans for the same head race: one read the schema before an apply
+	// on the target completed, the other after. Whichever order they land in,
+	// the newer plan's result stays, and a block with no plan behind it
+	// always lands without lowering the marker.
+	t.Run("UpsertPlanResultOrdering", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+
+		plan := func(conclusion string) *storage.Check {
+			return &storage.Check{
+				Repository: "org/repo", PullRequest: 321, HeadSHA: "head",
+				Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "ordered_db",
+				HasChanges: true, Status: "completed", Conclusion: conclusion,
+			}
+		}
+		get := func() *storage.Check {
+			stored, err := store.Checks().Get(ctx, "org/repo", 321, "staging", storage.DatabaseTypeMySQL, "ordered_db")
+			require.NoError(t, err)
+			require.NotNil(t, stored)
+			return stored
+		}
+
+		stored, err := store.Checks().UpsertPlanResult(ctx, plan("success"), storage.PlanDriftClean, storage.OrderedPlan(7))
+		require.NoError(t, err)
+		require.True(t, stored)
+		assert.Equal(t, int64(7), get().PlannedThroughRequestID, "an insert records the plan's position")
+
+		stored, err = store.Checks().UpsertPlanResult(ctx, plan("neutral"), storage.PlanDriftClean, storage.OrderedPlan(5))
+		require.ErrorIs(t, err, storage.ErrCheckPlannedThroughNewerRequest)
+		assert.False(t, stored)
+		assert.Equal(t, "success", get().Conclusion, "the older plan does not replace the newer result")
+		assert.Equal(t, int64(7), get().PlannedThroughRequestID)
+
+		stored, err = store.Checks().UpsertPlanResult(ctx, plan("neutral"), storage.PlanDriftClean, storage.OrderedPlan(7))
+		require.NoError(t, err)
+		require.True(t, stored, "a plan through the same request lands")
+		assert.Equal(t, "neutral", get().Conclusion)
+
+		stored, err = store.Checks().UpsertPlanResult(ctx, plan("success"), storage.PlanDriftClean, storage.OrderedPlan(9))
+		require.NoError(t, err)
+		require.True(t, stored)
+		assert.Equal(t, int64(9), get().PlannedThroughRequestID, "a newer plan raises the marker")
+
+		stored, err = store.Checks().UpsertPlanResult(ctx, plan("action_required"), storage.PlanDriftClean, storage.UnorderedPlan)
+		require.NoError(t, err)
+		require.True(t, stored, "an unordered block always lands")
+		got := get()
+		assert.Equal(t, "action_required", got.Conclusion)
+		assert.Equal(t, int64(9), got.PlannedThroughRequestID, "an unordered write keeps the marker")
 	})
 
 	t.Run("RecoverApplyOwnedCheckWithNoOpPlan", func(t *testing.T) {
@@ -282,11 +333,11 @@ func TestChecks(t *testing.T, h Harness) {
 		}
 		// The ownership guard refuses this write — which is what the explicit
 		// recovery path below exists to resolve for a no-op plan on the same head.
-		planStored, err := store.Checks().UpsertPlanResult(ctx, noOp, storage.PlanDriftClean)
+		planStored, err := store.Checks().UpsertPlanResult(ctx, noOp, storage.PlanDriftClean, storage.UnorderedPlan)
 		require.NoError(t, err)
 		require.False(t, planStored)
 
-		recovered, err := store.Checks().RecoverApplyOwnedCheckWithNoOpPlan(ctx, noOp)
+		recovered, err := store.Checks().RecoverApplyOwnedCheckWithNoOpPlan(ctx, noOp, storage.UnorderedPlan)
 		require.NoError(t, err)
 		require.True(t, recovered)
 
@@ -298,6 +349,56 @@ func TestChecks(t *testing.T, h Harness) {
 		assert.False(t, stored.HasChanges)
 		assert.Zero(t, stored.ApplyID)
 		assert.Empty(t, stored.BlockingReason)
+	})
+
+	// A no-op plan that read the schema before a newer apply on the target
+	// completed cannot prove the target matches, so it does not release the
+	// apply's row. A plan at or past the row's position does, and the row
+	// takes that position.
+	t.Run("RecoverApplyOwnedCheckWithNoOpPlanOrdering", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+
+		lock := CreateLock(t, store, "recovery_order_db", storage.DatabaseTypeMySQL)
+		apply := CreateApplyWithStateAndEnv(t, store, lock, "apply-noop-order", 703, state.Apply.Running, "staging")
+		planned, err := store.Checks().UpsertPlanResult(ctx, &storage.Check{
+			Repository: "org/repo", PullRequest: 124, HeadSHA: "same-sha",
+			Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "recovery_order_db",
+			HasChanges: true, Status: "completed", Conclusion: "success",
+		}, storage.PlanDriftClean, storage.OrderedPlan(20))
+		require.NoError(t, err)
+		require.True(t, planned)
+		require.NoError(t, store.Checks().Upsert(ctx, &storage.Check{
+			Repository: "org/repo", PullRequest: 124, HeadSHA: "same-sha",
+			Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "recovery_order_db",
+			ApplyID: apply.ID, HasChanges: true, Status: "in_progress", BlockingReason: "schema_change_running",
+		}))
+		get := func() *storage.Check {
+			stored, err := store.Checks().Get(ctx, "org/repo", 124, "staging", storage.DatabaseTypeMySQL, "recovery_order_db")
+			require.NoError(t, err)
+			require.NotNil(t, stored)
+			return stored
+		}
+		require.Equal(t, int64(20), get().PlannedThroughRequestID, "the seed records the row's position")
+
+		noOp := &storage.Check{
+			Repository: "org/repo", PullRequest: 124, HeadSHA: "same-sha",
+			Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "recovery_order_db",
+			HasChanges: false, Status: "completed", Conclusion: "success",
+		}
+		recovered, err := store.Checks().RecoverApplyOwnedCheckWithNoOpPlan(ctx, noOp, storage.OrderedPlan(19))
+		require.NoError(t, err)
+		assert.False(t, recovered, "an older plan does not release the apply's row")
+		assert.Equal(t, "in_progress", get().Status)
+		assert.Equal(t, apply.ID, get().ApplyID)
+
+		recovered, err = store.Checks().RecoverApplyOwnedCheckWithNoOpPlan(ctx, noOp, storage.OrderedPlan(25))
+		require.NoError(t, err)
+		require.True(t, recovered)
+		got := get()
+		assert.Equal(t, "success", got.Conclusion)
+		assert.Zero(t, got.ApplyID)
+		assert.Equal(t, int64(25), got.PlannedThroughRequestID, "recovery records the plan's position")
 	})
 
 	t.Run("RecoverApplyOwnedCheckRequiresNoOpSuccess", func(t *testing.T) {
@@ -325,7 +426,7 @@ func TestChecks(t *testing.T, h Harness) {
 			plan.Environment = "staging"
 			plan.DatabaseType = storage.DatabaseTypeMySQL
 			plan.DatabaseName = "recovery_guard_db"
-			recovered, err := store.Checks().RecoverApplyOwnedCheckWithNoOpPlan(ctx, plan)
+			recovered, err := store.Checks().RecoverApplyOwnedCheckWithNoOpPlan(ctx, plan, storage.UnorderedPlan)
 			require.NoError(t, err, name)
 			assert.False(t, recovered, name)
 		}
@@ -1346,7 +1447,7 @@ func TestChecks(t *testing.T, h Harness) {
 					assert.True(t, stored.HasChanges)
 					stored.Conclusion = checkstate.ConclusionSuccess
 					stored.HasChanges = false
-					written, err := store.Checks().UpsertPlanResult(ctx, stored, storage.PlanDriftClean)
+					written, err := store.Checks().UpsertPlanResult(ctx, stored, storage.PlanDriftClean, storage.UnorderedPlan)
 					require.NoError(t, err)
 					require.True(t, written)
 					refreshed, err := store.Checks().Get(ctx, check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName)
@@ -1628,6 +1729,26 @@ func TestChecks(t *testing.T, h Harness) {
 		assert.Equal(t, "schema changed; re-plan failed", got.ChangeSummary)
 		assert.True(t, got.HasChanges)
 
+		// The flip raises the marker to the requests the block stands for and
+		// never lowers it.
+		raised := *current
+		raised.HeadSHA = "head-current"
+		raised.PlannedThroughRequestID = 12
+		flipped, err = flip(&raised)
+		require.NoError(t, err)
+		assert.True(t, flipped)
+		got, err = store.Checks().Get(ctx, "org/repo", 101, "staging", storage.DatabaseTypeMySQL, "db_block")
+		require.NoError(t, err)
+		assert.Equal(t, int64(12), got.PlannedThroughRequestID)
+		lower := raised
+		lower.PlannedThroughRequestID = 4
+		flipped, err = flip(&lower)
+		require.NoError(t, err)
+		assert.True(t, flipped)
+		got, err = store.Checks().Get(ctx, "org/repo", 101, "staging", storage.DatabaseTypeMySQL, "db_block")
+		require.NoError(t, err)
+		assert.Equal(t, int64(12), got.PlannedThroughRequestID, "the flip never lowers the marker")
+
 		// Stale head SHA: a racing synchronize stored a newer head; its result wins.
 		racing := seed(102, "head-old", "completed", 0)
 		seed(102, "head-new", "completed", 0)
@@ -1676,6 +1797,26 @@ func TestChecks(t *testing.T, h Harness) {
 		require.NoError(t, err)
 		assert.Equal(t, storage.ReviewTimeDeploymentDriftBlockingReason, got.BlockingReason,
 			"the drift block is not laundered into a re-plan failure")
+
+		// The drift row still takes the block's position, so a plan that read
+		// the schema before the covered applies cannot lift the drift block.
+		positioned := *drifted
+		positioned.PlannedThroughRequestID = 40
+		flipped, err = flip(&positioned)
+		require.NoError(t, err)
+		assert.True(t, flipped)
+		got, err = store.Checks().Get(ctx, "org/repo", 105, "staging", storage.DatabaseTypeMySQL, "db_block")
+		require.NoError(t, err)
+		assert.Equal(t, int64(40), got.PlannedThroughRequestID, "the review-time row takes the block's position")
+		assert.Equal(t, storage.ReviewTimeDeploymentDriftBlockingReason, got.BlockingReason)
+		olderClean := &storage.Check{
+			Repository: "org/repo", PullRequest: 105, HeadSHA: "head-drift",
+			Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "db_block",
+			Status: "completed", Conclusion: "success",
+		}
+		stored, err := store.Checks().UpsertPlanResult(ctx, olderClean, storage.PlanDriftClean, storage.OrderedPlan(39))
+		require.ErrorIs(t, err, storage.ErrCheckPlannedThroughNewerRequest)
+		assert.False(t, stored, "a plan older than the block does not lift the drift block")
 
 		// A namespace placement refusal is a review-time block too, and keeps
 		// its reason the same way.
@@ -1819,7 +1960,7 @@ func TestChecks(t *testing.T, h Harness) {
 	check := &storage.Check{Repository: "org/repo", PullRequest: 123, Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "errors_db", Status: "completed", Conclusion: "success"}
 	apply := &storage.Apply{ID: 1}
 	t.Run("UpsertPlanResult_DBError", func(t *testing.T) {
-		_, err := h.NewUnreachableStorage(t).Checks().UpsertPlanResult(t.Context(), check, storage.PlanDriftClean)
+		_, err := h.NewUnreachableStorage(t).Checks().UpsertPlanResult(t.Context(), check, storage.PlanDriftClean, storage.UnorderedPlan)
 		require.Error(t, err)
 	})
 	t.Run("UpsertGuardBlock_DBError", func(t *testing.T) {
@@ -1831,7 +1972,7 @@ func TestChecks(t *testing.T, h Harness) {
 		require.Error(t, err)
 	})
 	t.Run("RecoverApplyOwnedCheckWithNoOpPlan_DBError", func(t *testing.T) {
-		_, err := h.NewUnreachableStorage(t).Checks().RecoverApplyOwnedCheckWithNoOpPlan(t.Context(), check)
+		_, err := h.NewUnreachableStorage(t).Checks().RecoverApplyOwnedCheckWithNoOpPlan(t.Context(), check, storage.UnorderedPlan)
 		require.Error(t, err)
 	})
 	t.Run("DeleteStalePlanOnly_DBError", func(t *testing.T) {
@@ -1925,7 +2066,7 @@ func seedApplyOwnedCheck(t *testing.T, store storage.Storage, lock *storage.Lock
 // meaningless if the write had been refused.
 func requirePlanResultStored(t *testing.T, ctx context.Context, store storage.Storage, check *storage.Check, drift storage.PlanDriftState) {
 	t.Helper()
-	stored, err := store.Checks().UpsertPlanResult(ctx, check, drift)
+	stored, err := store.Checks().UpsertPlanResult(ctx, check, drift, storage.UnorderedPlan)
 	require.NoError(t, err)
 	require.True(t, stored, "plan result must land for %s/%s/%s", check.Environment, check.DatabaseType, check.DatabaseName)
 }
