@@ -1488,6 +1488,16 @@ func TestTransientAuthorizationClientFailureCommentsOnlyWithoutDurableRetry(t *t
 				return h.rollbackCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "testuser", result)
 			},
 		},
+		{
+			name: "stop",
+			run: func(t *testing.T, ghClients ghclient.ClientSet, suppress bool) (bool, error) {
+				st := &planControlStorage{applies: &planControlApplyStore{apply: controlOperationTestApply("spirit")}}
+				h := actorAuthClientSetTestHandler(t, st, ghClients)
+				result := planControlCommandResult()
+				result.SuppressRetryComments = suppress
+				return h.stopCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "testuser", result)
+			},
+		},
 	}
 	for _, core := range cores {
 		t.Run(core.name, func(t *testing.T) {

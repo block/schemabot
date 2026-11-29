@@ -181,6 +181,30 @@ func (c nativeApply) markSingleTransactionStep() {
 	}
 }
 
+// failedStep is the change as a failure on the table's rows explains it. A
+// failure after the table preflight carries whether the table was
+// partitioned, which decides the rows each finder reads; a failure before it
+// cannot be a row fault.
+func (c nativeApply) failedStep(err error) failedStep {
+	step := failedStep{schema: c.namespace, table: c.table, sql: c.sql, validates: c.validates}
+	var preflighted *preflightedStepError
+	if errors.As(err, &preflighted) {
+		step.partitioned = preflighted.partitioned
+	}
+	return step
+}
+
+// preflightedStepError is a failure of a statement that ran after the table
+// preflight, carrying what the preflight learned about the table. Its text
+// is the failure's own.
+type preflightedStepError struct {
+	partitioned bool
+	err         error
+}
+
+func (e *preflightedStepError) Error() string { return e.err.Error() }
+func (e *preflightedStepError) Unwrap() error { return e.err }
+
 // durationBoundedValidation reports whether the change validates a NOT VALID
 // constraint. The scan takes SHARE UPDATE EXCLUSIVE and rewrites nothing, so
 // reads and writes continue through it however long it runs: it is bounded by
@@ -675,8 +699,9 @@ func (e *Engine) runOptimisticApply(ctx context.Context, conn targetConn, change
 		logger.Error("PostgreSQL concurrent index build left or found an invalid index",
 			"namespace", change.namespace, "table", change.table,
 			"index_schema", invalidErr.Schema, "index", invalidErr.Index, "error", err)
-		result := progressResult(engine.StateFailed, "failed", started, change,
-			invalidIndexDetail(invalidErr))
+		cause, remedy := invalidIndexAdvice(invalidErr, nil, "")
+		detail := detailWithFinder(cause, duplicateRowsFinder(invalidErr, change.failedStep(err)), clauseSeparator+remedy)
+		result := progressResult(engine.StateFailed, "failed", started, change, detail)
 		result.Retryable = invalidIndexRetryable(invalidErr)
 		publish(result)
 		return
@@ -690,12 +715,18 @@ func (e *Engine) runOptimisticApply(ctx context.Context, conn targetConn, change
 		// because it is published to GitHub.
 		logger.Warn("PostgreSQL schema change refused",
 			append([]any{"namespace", change.namespace, "table", change.table, "reason", r.reason, "error", err}, catalogErrorLogAttrs(err)...)...)
-		publish(progressResult(engine.StateFailed, "refused", started, change, recoveryContextDetail(err, r.detail)))
+		detail := recoveryContextDetail(err, r.detail)
+		if errors.As(err, &invalidErr) {
+			if finder := duplicateRowsFinder(invalidErr, change.failedStep(err)); finder != "" {
+				cause, remedy := r.clauses(err)
+				detail = detailWithFinder(recoveryLead(err)+cause, finder, remedy)
+			}
+		}
+		publish(progressResult(engine.StateFailed, "refused", started, change, detail))
 		return
 	}
 
-	failure := classifyApplyFailure(err, change.table, change.validates)
-	failure.detail = recoveryContextDetail(err, failure.detail)
+	failure := classifyApplyFailure(err, change.failedStep(err))
 	switch {
 	case failure.committedPrefix:
 		logger.Error("PostgreSQL create set failed after committing a prefix",
@@ -735,10 +766,16 @@ type applyFailure struct {
 // merely lost a bounded race with concurrent lock holders, and marking it
 // blocked would falsely tell the operator retrying cannot succeed. validates
 // is the plan's record of the constraint the failed step validates, or nil
-// when the step validates none.
-func classifyApplyFailure(err error, table string, validates *schemadiff.ConstraintValidation) applyFailure {
+// when the step validates none. Every detail leads with the abandoned invalid
+// index a failed recovery was clearing, when there was one; a row fault takes
+// that lead into its cause, so its finder query is budgeted against the
+// detail as published.
+func classifyApplyFailure(err error, step failedStep) applyFailure {
+	table := step.table
+	lead := recoveryLead(err)
+	led := func(detail string) string { return withLead(lead, detail) }
 	if detail, committed := committedCreatePrefixDetail(err, table); committed {
-		return applyFailure{detail: detail, committedPrefix: true}
+		return applyFailure{detail: led(detail), committedPrefix: true}
 	}
 	var partitionedBoundErr *partitionedIndexBoundError
 	if errors.As(err, &partitionedBoundErr) {
@@ -746,12 +783,12 @@ func classifyApplyFailure(err error, table string, validates *schemadiff.Constra
 		// that finished at least one (a run that finished none is refused
 		// above) spends its retry on the partitions left rather than
 		// starting over.
-		return applyFailure{detail: partitionedBoundErr.Error() + "; the retry resumes from the partitions already built", retryable: true}
+		return applyFailure{detail: led(partitionedBoundErr.Error() + "; the retry resumes from the partitions already built"), retryable: true}
 	}
 	var budgetErr *executor.BudgetError
 	if errors.As(err, &budgetErr) {
 		return applyFailure{
-			detail:     budgetErr.Error() + "; retry once lock contention subsides",
+			detail:     led(budgetErr.Error() + "; retry once lock contention subsides"),
 			retryable:  true,
 			lockBudget: true,
 		}
@@ -762,28 +799,22 @@ func classifyApplyFailure(err error, table string, validates *schemadiff.Constra
 	// an answer that cannot change. A constraint the apply added is then
 	// dropped, so the re-apply after the data fix plans it again; one the
 	// table already had stays, and the re-apply resumes at its validation.
-	if detail, ok := brokenForeignKeyDetail(err, table); ok {
-		return applyFailure{detail: detail}
-	}
-	if detail, ok := brokenCheckDetail(err, table, validates); ok {
-		return applyFailure{detail: detail}
-	}
-	if detail, ok := duplicateKeyDetail(err, table); ok {
-		return applyFailure{detail: detail}
+	if rows, ok := findViolatingRows(err, step); ok {
+		return applyFailure{detail: rowFaultDetail(rows, table, lead)}
 	}
 	// A table at the column limit stays there until someone rebuilds it, so
 	// every retry of a column add meets the same limit.
 	if detail, ok := tooManyColumnsDetail(err, table); ok {
-		return applyFailure{detail: detail}
+		return applyFailure{detail: led(detail)}
 	}
 	// An object that depends on what the statement drops keeps depending on
 	// it until someone changes that object, so a retry meets the same
 	// refusal.
 	if detail, ok := dependentObjectsDetail(err, table); ok {
-		return applyFailure{detail: detail}
+		return applyFailure{detail: led(detail)}
 	}
 	if detail, ok := missingGrantDetail(err, table); ok {
-		return applyFailure{detail: detail, retryable: true}
+		return applyFailure{detail: led(detail), retryable: true}
 	}
 	// The target's extension schemas stay changed until someone changes the
 	// search_path back or re-plans, so a retry meets the same refusal.
@@ -794,9 +825,9 @@ func classifyApplyFailure(err error, table string, validates *schemadiff.Constra
 	// such as an event trigger a DBA installed to guard DDL, raises again on
 	// every retry until someone changes it.
 	if detail, ok := raisedByDatabaseCodeDetail(err, table); ok {
-		return applyFailure{detail: detail}
+		return applyFailure{detail: led(detail)}
 	}
-	return applyFailure{detail: unclassifiedFailureDetail(err), retryable: true}
+	return applyFailure{detail: led(unclassifiedFailureDetail(err)), retryable: true}
 }
 
 // sqlstateRaiseException and sqlstateAssertFailure are the SQLSTATEs of a
@@ -953,67 +984,55 @@ func dependentObjectsDetail(err error, table string) (string, bool) {
 // that existing rows do not satisfy.
 const sqlstateForeignKeyViolation = "23503"
 
-// brokenForeignKeyDetail names the foreign key whose validation failed on
-// existing rows. A new apply finishes it once the owner fixes the rows. The
-// drive removes the key when this apply added it NOT VALID, and leaves one
-// that was already on the table, so the detail does not say the key stays:
-// the apply log says what became of it. The detail is built from the server's
-// typed fields, never its message, because the message quotes the offending
-// row's values.
-func brokenForeignKeyDetail(err error, table string) (string, bool) {
-	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) || pgErr.Code != sqlstateForeignKeyViolation {
-		return "", false
-	}
-	return sanitizeReasonText(fmt.Sprintf(
-		"existing rows in %s break foreign key %s; fix those rows, then apply again",
-		quoteName(table), quoteName(pgErr.ConstraintName))), true
-}
-
 // sqlstateCheckViolation is the SQLSTATE the server raises when a row breaks
 // a check constraint, which for a validation step means existing rows do not
 // satisfy the constraint the plan added NOT VALID.
 const sqlstateCheckViolation = "23514"
-
-// brokenCheckDetail names the check constraint whose validation failed on
-// existing rows. It applies only when the failed step validates the
-// constraint the server names. A new apply finishes it once the owner fixes
-// the rows. For the helper check a SET NOT NULL validates, those are the rows
-// that hold NULL in the column, and the drive removes the helper when this
-// apply added it, so the detail does not say the constraint stays: the apply
-// log says what became of it. The detail is built from the server's typed
-// fields, never its message, because the message can quote row values.
-func brokenCheckDetail(err error, table string, validates *schemadiff.ConstraintValidation) (string, bool) {
-	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) || pgErr.Code != sqlstateCheckViolation {
-		return "", false
-	}
-	if validates == nil || pgErr.ConstraintName != validates.Constraint {
-		return "", false
-	}
-	return sanitizeReasonText(fmt.Sprintf(
-		"existing rows in %s break check constraint %s; fix those rows, then apply again",
-		quoteName(table), quoteName(pgErr.ConstraintName))), true
-}
 
 // sqlstateUniqueViolation is the SQLSTATE the server raises when rows hold
 // duplicate values a unique key does not allow, which for a schema change
 // means adding a unique constraint that existing rows break.
 const sqlstateUniqueViolation = "23505"
 
-// duplicateKeyDetail names the unique key that existing rows break. The
-// statement that adds the key runs in one transaction, so it leaves nothing
-// behind, and a new apply adds the key once the owner removes or merges the
-// duplicates. The detail is built from the server's typed fields, never its
-// message or detail, because those quote the duplicated values.
-func duplicateKeyDetail(err error, table string) (string, bool) {
-	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) || pgErr.Code != sqlstateUniqueViolation {
-		return "", false
+// rowFaultDetail says how existing rows broke the constraint or index the
+// step adds or validates, how to list them, and what to change. A new apply
+// finishes the step once the owner fixes the rows. The drive removes a
+// constraint this apply added NOT VALID and leaves one that was already on
+// the table, so the detail does not say the constraint stays: the apply log
+// says what became of it. The detail is built from the server's typed fields
+// and the reviewed statement, never the server's message or DETAIL, because
+// those quote the offending rows' values. lead, when not empty, opens the
+// cause, so the finder is kept only when it fits beside it.
+func rowFaultDetail(rows violatingRows, table, lead string) string {
+	var cause, fix string
+	switch rows.fault {
+	case rowFaultDuplicateKey:
+		cause = fmt.Sprintf("existing rows in %s hold duplicate values that unique key %s does not allow", quoteName(table), quoteName(rows.constraint))
+		fix = "remove or merge the duplicates, then apply again"
+	case rowFaultMissingParent:
+		if rows.parent != "" {
+			cause = fmt.Sprintf("existing rows in %s reference rows missing from %s, so they break foreign key %s", quoteName(table), rows.parent, quoteName(rows.constraint))
+		} else {
+			cause = fmt.Sprintf("existing rows in %s break foreign key %s: they reference rows that do not exist", quoteName(table), quoteName(rows.constraint))
+		}
+		fix = "add the missing rows or change the references, then apply again"
+	case rowFaultMatchFullKey:
+		// The cause stays short so the finder, which spells out both ways a
+		// row breaks the key, still fits the detail.
+		addParents := "add the missing parent rows"
+		if rows.parent != "" {
+			addParents = "add the missing rows to " + rows.parent
+		}
+		cause = fmt.Sprintf("existing rows in %s break MATCH FULL foreign key %s", quoteName(table), quoteName(rows.constraint))
+		fix = addParents + ", or set every key column or none, then apply again"
+	case rowFaultFailedCheck:
+		cause = fmt.Sprintf("existing rows in %s break check constraint %s", quoteName(table), quoteName(rows.constraint))
+		fix = "fix those rows, then apply again"
+	case rowFaultNullColumn:
+		cause = fmt.Sprintf("existing rows in %s hold NULL in column %s, which NOT NULL does not allow", quoteName(table), quoteName(rows.column))
+		fix = "give each of them a value, then apply again"
 	}
-	return sanitizeReasonText(fmt.Sprintf(
-		"existing rows in %s hold duplicate values that unique key %s does not allow; remove or merge the duplicates, then apply again",
-		quoteName(table), quoteName(pgErr.ConstraintName))), true
+	return detailWithFinder(lead+cause, rows.query, "; "+fix)
 }
 
 // sqlstateTooManyColumns is the SQLSTATE of a statement that would give a
@@ -1372,6 +1391,20 @@ func quarantinedNames(skipped []executor.QuarantinedIndex) string {
 	return strings.Join(names, ", ")
 }
 
+// duplicateRowsFinder is the query that lists the duplicate keys when an
+// index build failed because existing rows duplicate the key of the unique
+// index it builds, or "" for any other failure.
+func duplicateRowsFinder(invalidErr *executor.InvalidIndexError, step failedStep) string {
+	if invalidErr.Code() != executor.CodeDataFault {
+		return ""
+	}
+	rows, ok := findViolatingRows(invalidErr.Build, step)
+	if !ok || rows.fault != rowFaultDuplicateKey {
+		return ""
+	}
+	return rows.query
+}
+
 // dataFaultRows says how the rows broke the index, by the SQLSTATE the
 // server reported.
 func dataFaultRows(build error) string {
@@ -1493,19 +1526,27 @@ func classifyRefusal(err error, table string) *refusal {
 // TABLE is told to re-plan, because the plan that produced the sequence no
 // longer matches the target.
 func (r *refusal) compose(err error) {
-	clauses := []string{r.cause}
+	cause, remedy := r.clauses(err)
+	r.detail = sanitizeReasonText(cause + remedy)
+}
+
+// clauses splits the detail compose builds where a finder query goes: the
+// cause with the failed step's clause, and the remedy with the separator in
+// front of it, or "" when the refusal has none.
+func (r *refusal) clauses(err error) (cause, remedy string) {
+	cause = r.cause
 	if clause := sequenceStepClause(err); clause != "" {
-		clauses = append(clauses, clause)
+		cause += clauseSeparator + clause
 	}
-	remedy := r.remedy
+	remedy = r.remedy
 	var stepErr *executor.SequenceStepError
 	if remedy == "" && errors.As(err, &stepErr) && stepErr.Step > 1 {
 		remedy = replanRemedy
 	}
 	if remedy != "" {
-		clauses = append(clauses, remedy)
+		remedy = clauseSeparator + remedy
 	}
-	r.detail = sanitizeReasonText(strings.Join(clauses, clauseSeparator))
+	return cause, remedy
 }
 
 const (
@@ -2510,7 +2551,7 @@ func tableNotFoundRefusal(table string) *refusal {
 // executeOptimistic runs the planned change through pg-sprite's executors,
 // each feeding the tracker so a concurrent Progress poll reads the step and
 // statement in flight.
-func executeOptimistic(ctx context.Context, conn targetConn, change nativeApply, tableSizeLimit int64, tracker *progress.Tracker, logger *slog.Logger, tableOwner string) error {
+func executeOptimistic(ctx context.Context, conn targetConn, change nativeApply, tableSizeLimit int64, tracker *progress.Tracker, logger *slog.Logger, tableOwner string) (err error) {
 	poolCfg, err := spritePoolConfig(conn.dsn, conn.caCertPath)
 	if err != nil {
 		return fmt.Errorf("prepare pg-sprite apply pool for table %q: %w", change.table, err)
@@ -2590,6 +2631,11 @@ func executeOptimistic(ctx context.Context, conn targetConn, change nativeApply,
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if err != nil {
+			err = &preflightedStepError{partitioned: table.Partitioned(), err: err}
+		}
+	}()
 	if change.partitionedIndex {
 		// The build refuses a table that is no longer partitioned before it
 		// uses a session, so a plan made against a partitioned parent never
@@ -3557,16 +3603,31 @@ func nameConcurrentIndexBound(err error, bound, elapsed time.Duration) error {
 // lead past the narrowest operator surface, which truncates the detail from
 // the tail.
 func recoveryContextDetail(err error, detail string) string {
+	return withLead(recoveryLead(err), detail)
+}
+
+// recoveryLead is the clause recoveryContextDetail puts in front of a
+// detail, or "" when the failure needs none.
+func recoveryLead(err error) string {
 	var recoveryErr *indexRecoveryError
 	if !errors.As(err, &recoveryErr) {
-		return detail
+		return ""
 	}
 	var ownVerdict *executor.InvalidIndexError
 	if errors.As(recoveryErr.err, &ownVerdict) {
+		return ""
+	}
+	return fmt.Sprintf("recovering abandoned invalid index %s.%s failed: ",
+		quoteName(recoveryErr.verdict.Schema), quoteName(recoveryErr.verdict.Index))
+}
+
+// withLead puts lead in front of detail and sanitizes the whole; an empty
+// lead leaves the detail as it is.
+func withLead(lead, detail string) string {
+	if lead == "" {
 		return detail
 	}
-	return sanitizeReasonText(fmt.Sprintf("recovering abandoned invalid index %s.%s failed: %s",
-		quoteName(recoveryErr.verdict.Schema), quoteName(recoveryErr.verdict.Index), detail))
+	return sanitizeReasonText(lead + detail)
 }
 
 // Progress reports phase and statement position for the apply

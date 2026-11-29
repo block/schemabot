@@ -46,6 +46,16 @@ func TestErrorDetailMarkdown(t *testing.T) {
 			want: "`@octocat` and <code>@hubot</code>",
 		},
 		{
+			name: "a code span keeps a query's operators and quotes as written",
+			in:   "rows duplicate it; list them with `SELECT ref, count(*) FROM ONLY public.orders GROUP BY 1 HAVING count(*) > 1 LIMIT 20` & `WHERE ref <> 'x'`",
+			want: "rows duplicate it; list them with `SELECT ref, count(*) FROM ONLY public.orders GROUP BY 1 HAVING count(*) > 1 LIMIT 20` &amp; `WHERE ref <> 'x'`",
+		},
+		{
+			name: "a code span that runs across lines is escaped",
+			in:   "see `a\n<b>bold</b>` here",
+			want: "see `a\n&lt;b&gt;bold&lt;/b&gt;` here",
+		},
+		{
 			name: "HTML is still escaped",
 			in:   `<b>bold</b> & 'single' "double"`,
 			want: "&lt;b&gt;bold&lt;/b&gt; &amp; &#39;single&#39; &#34;double&#34;",
