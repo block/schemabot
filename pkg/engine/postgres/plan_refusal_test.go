@@ -151,11 +151,6 @@ func TestPlanRefusesFileThePlannerDoesNotAdmit(t *testing.T) {
 			sentinel: statement.ErrQualifiedName,
 			wantErr:  "Remove the schema name.",
 		},
-		"a foreign key to a schema-qualified table": {
-			sql:      `CREATE TABLE a (id bigint PRIMARY KEY, b_id bigint REFERENCES "public"."b"("id"))`,
-			sentinel: statement.ErrQualifiedName,
-			wantErr:  "Remove the schema name.",
-		},
 		"a syntax error": {
 			sql:      "CREATE TABLE a (id bigint PRIMARY KEY",
 			sentinel: statement.ErrParseDesired,

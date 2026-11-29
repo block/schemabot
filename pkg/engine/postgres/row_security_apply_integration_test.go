@@ -386,7 +386,7 @@ func TestCaptureOriginalFilesBlocksRowSecurityItCannotRender(t *testing.T) {
 	defer pool.Close()
 
 	for _, declared := range []map[string]bool{nil, {"documents": true}} {
-		files, blockers, err := captureOriginalFiles(t.Context(), pool, "capture_rls_fk", "public", nil, declared, engine.IgnoredTables{})
+		files, blockers, err := captureOriginalFiles(t.Context(), pool, "capture_rls_fk", "public", nil, declared, engine.IgnoredTables{}, newForeignKeyReachReader(pool, []string{"public"}))
 		require.NoError(t, err)
 		assert.Equal(t, []engine.RollbackBlocker{{Table: "documents", Reason: "foreign keys are not supported in desired row security"}}, blockers,
 			"whether or not the forward file declares row security, the table whose original cannot be written blocks the rollback")

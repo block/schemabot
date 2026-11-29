@@ -1,0 +1,153 @@
+//go:build integration
+
+package postgres
+
+import (
+	"maps"
+	"testing"
+
+	"github.com/block/pg-sprite/pkg/schemadiff"
+	"github.com/block/pg-sprite/pkg/statement"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/block/schemabot/pkg/engine"
+	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
+	"github.com/block/schemabot/pkg/schema"
+	"github.com/block/schemabot/pkg/testutil"
+)
+
+// platformAuthSchema stands in for a schema a hosting platform owns and no
+// schema file manages: its users table is the one an application's
+// profiles reference.
+const platformAuthSchema = `
+	CREATE SCHEMA auth;
+	CREATE TABLE auth.users (id uuid PRIMARY KEY, email text NOT NULL);
+	CREATE SCHEMA app;`
+
+// An application table whose foreign key references a table in a schema no
+// schema file manages, such as a hosting platform's users, pulls with the
+// reference schema-qualified. The pulled file plans nothing against the same
+// database, and the plan captures a rollback baseline that carries the key.
+func TestPullAndPlanAForeignKeyIntoAnUnmanagedSchema(t *testing.T) {
+	const database = "fk_unmanaged_pull_test"
+	eng, credentials := pullForeignKeyTarget(t, database, platformAuthSchema+`
+		CREATE TABLE app.profiles (id bigint PRIMARY KEY, user_id uuid NOT NULL REFERENCES auth.users (id) ON DELETE CASCADE)`)
+
+	response, err := eng.PullSchema(t.Context(), &ternv1.PullSchemaRequest{Namespace: "app"})
+	require.NoError(t, err)
+	pulled := response.Namespaces["app"]
+	require.NotNil(t, pulled)
+	assert.Empty(t, pulled.SkippedTables)
+	require.Contains(t, pulled.Tables, "profiles")
+	assert.Contains(t, pulled.Tables["profiles"], `REFERENCES auth.users(id) ON DELETE CASCADE`)
+
+	files := pulledSchemaFiles(response)
+	files["app"].Files["profiles.sql"] = withColumn(t, pulled.Tables["profiles"], `"user_id" uuid NOT NULL`, `"bio" text`)
+	planned, err := New().Plan(t.Context(), &engine.PlanRequest{Database: database, SchemaFiles: files, Credentials: credentials})
+	require.NoError(t, err)
+	require.Len(t, planned.Changes, 1)
+	require.Len(t, planned.Changes[0].TableChanges, 1)
+	assert.Contains(t, planned.Changes[0].TableChanges[0].DDL, "bio")
+	assert.Empty(t, planned.Changes[0].RollbackBlockers, "the key into the unmanaged schema renders in the rollback baseline")
+	assert.Contains(t, planned.Changes[0].OriginalFiles["profiles.sql"], `REFERENCES auth.users(id) ON DELETE CASCADE`)
+}
+
+// A foreign key a schema file adds into a schema no schema file manages
+// plans as any foreign key does, added NOT VALID and then validated, and
+// applies bound to the live referenced table, not to a copy.
+func TestApplyAForeignKeyIntoAnUnmanagedSchema(t *testing.T) {
+	const database = "fk_unmanaged_apply_test"
+	dsn, db := testutil.StartPostgres(t, database)
+	_, err := db.ExecContext(t.Context(), platformAuthSchema+`
+		CREATE TABLE app.profiles (id bigint PRIMARY KEY, user_id uuid NOT NULL)`)
+	require.NoError(t, err)
+	credentials := &engine.Credentials{DSN: dsn}
+
+	files := schema.SchemaFiles{"app": {Files: map[string]string{
+		"profiles.sql": `CREATE TABLE profiles (id bigint PRIMARY KEY, user_id uuid NOT NULL REFERENCES auth.users (id))`,
+	}}}
+	eng := New()
+	planned, err := eng.Plan(t.Context(), &engine.PlanRequest{Database: database, SchemaFiles: files, Credentials: credentials})
+	require.NoError(t, err)
+	require.Len(t, planned.Changes, 1)
+	steps := planned.Changes[0].TableChanges
+	require.Len(t, steps, 2, "the key is added NOT VALID, then validated in a step of its own")
+	assert.Equal(t, "profiles", steps[0].Table)
+	assert.Contains(t, steps[0].DDL, "FOREIGN KEY (user_id) REFERENCES auth.users (id) NOT VALID")
+	assert.Contains(t, steps[1].DDL, "VALIDATE CONSTRAINT")
+
+	outcomes := applyPlannedSteps(t, eng, dsn, planned)
+	require.Len(t, outcomes, 2)
+	for _, outcome := range outcomes {
+		assert.Equal(t, engine.StateCompleted, outcome.State, outcome.ErrorMessage)
+	}
+
+	var referenced string
+	require.NoError(t, db.QueryRowContext(t.Context(), `
+		SELECT confrelid::regclass::text FROM pg_catalog.pg_constraint
+		WHERE conrelid = 'app.profiles'::regclass AND contype = 'f'`).Scan(&referenced))
+	assert.Equal(t, "auth.users", referenced)
+}
+
+// A foreign key may reach only a schema no schema file manages. One into
+// another namespace the plan manages, into a schema the target lacks, or
+// into a schema SchemaBot or the server reserves is refused as a plan
+// refusal, with what to change.
+func TestPlanRefusesAForeignKeyIntoASchemaItMayNotReach(t *testing.T) {
+	const database = "fk_unreachable_test"
+	dsn, db := testutil.StartPostgres(t, database)
+	_, err := db.ExecContext(t.Context(), platformAuthSchema+`
+		CREATE SCHEMA billing;
+		CREATE TABLE billing.accounts (id bigint PRIMARY KEY)`)
+	require.NoError(t, err)
+	credentials := &engine.Credentials{DSN: dsn}
+	billing := map[string]string{"accounts.sql": `CREATE TABLE accounts (id bigint PRIMARY KEY)`}
+
+	tests := []struct {
+		name      string
+		reference string
+		managed   schema.SchemaFiles
+		sentinel  error
+		wantErr   string
+	}{
+		{
+			name:      "another managed namespace",
+			reference: "billing.accounts (id)",
+			managed:   schema.SchemaFiles{"billing": {Files: billing}},
+			sentinel:  errForeignKeyIntoManagedNamespace,
+			wantErr:   `the foreign key on "orders" references "billing"."accounts", and "billing" has schema files of its own`,
+		},
+		{
+			name:      "a schema the target lacks",
+			reference: "ledger.entries (id)",
+			sentinel:  schemadiff.ErrReferencedTableNotFound,
+			wantErr:   `references "ledger"."entries", and schema "ledger" does not exist on the target`,
+		},
+		{
+			name:      "a schema SchemaBot reserves",
+			reference: "_jobs.runs (id)",
+			sentinel:  errForeignKeyIntoReservedSchema,
+			wantErr:   `the foreign key on "orders" references "_jobs"."runs". Remove the key`,
+		},
+		{
+			name:      "a system schema",
+			reference: "pg_catalog.pg_class (oid)",
+			sentinel:  statement.ErrForeignKeyIntoSystemSchema,
+			wantErr:   `app/orders.sql, line 1: A foreign key cannot reference a table in a system schema`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			files := schema.SchemaFiles{"app": {Files: map[string]string{
+				"orders.sql": `CREATE TABLE orders (id bigint PRIMARY KEY, ref_id bigint REFERENCES ` + tt.reference + `)`,
+			}}}
+			maps.Copy(files, tt.managed)
+			_, err := New().Plan(t.Context(), &engine.PlanRequest{Database: database, SchemaFiles: files, Credentials: credentials})
+			require.Error(t, err)
+			assert.True(t, engine.IsPlanRefused(err), "the refusal must be typed: %v", err)
+			assert.ErrorIs(t, err, tt.sentinel)
+			assert.Contains(t, err.Error(), tt.wantErr)
+		})
+	}
+}

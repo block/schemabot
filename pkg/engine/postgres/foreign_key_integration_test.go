@@ -4,6 +4,7 @@ package postgres
 
 import (
 	"database/sql"
+	"maps"
 	"strings"
 	"testing"
 	"time"
@@ -21,9 +22,10 @@ import (
 // A schema whose files declare foreign keys plans: an added foreign key, on
 // an existing column or one the same plan adds, is planned to run, and so is a
 // new table that declares one. A live foreign key the file leaves out is
-// planned as a drop that runs and needs --allow-unsafe. A live foreign key
-// into another namespace cannot be declared, so its drop is shown for review
-// and blocked, and the reason says why.
+// planned as a drop that runs and needs --allow-unsafe, and so is one into a
+// schema no schema file manages, which a file may declare. A live foreign key
+// into another namespace that has schema files cannot be declared, so its
+// drop is shown for review and blocked, and the reason says why.
 func TestEnginePlanForeignKeys(t *testing.T) {
 	dsn, db := testutil.StartPostgres(t, "plan_foreign_keys_test")
 	_, err := db.ExecContext(t.Context(), `
@@ -33,7 +35,10 @@ func TestEnginePlanForeignKeys(t *testing.T) {
 		CREATE TABLE public.refunds (id bigint PRIMARY KEY);
 		CREATE SCHEMA billing;
 		CREATE TABLE billing.accounts (id bigint PRIMARY KEY);
-		CREATE TABLE public.invoices (id bigint PRIMARY KEY, account_id bigint NOT NULL REFERENCES billing.accounts (id))`)
+		CREATE TABLE public.invoices (id bigint PRIMARY KEY, account_id bigint NOT NULL REFERENCES billing.accounts (id));
+		CREATE SCHEMA auth;
+		CREATE TABLE auth.users (id bigint PRIMARY KEY);
+		CREATE TABLE public.sessions (id bigint PRIMARY KEY, user_id bigint NOT NULL REFERENCES auth.users (id))`)
 	require.NoError(t, err)
 	req := &engine.PlanRequest{
 		Database: "plan_foreign_keys_test",
@@ -44,7 +49,11 @@ func TestEnginePlanForeignKeys(t *testing.T) {
 				"payments.sql":  "CREATE TABLE payments (id bigint PRIMARY KEY, order_id bigint NOT NULL)",
 				"refunds.sql":   "CREATE TABLE refunds (id bigint PRIMARY KEY, order_id bigint REFERENCES orders (id))",
 				"invoices.sql":  "CREATE TABLE invoices (id bigint PRIMARY KEY, account_id bigint NOT NULL)",
+				"sessions.sql":  "CREATE TABLE sessions (id bigint PRIMARY KEY, user_id bigint NOT NULL)",
 				"shipments.sql": "CREATE TABLE shipments (id bigint PRIMARY KEY, order_id bigint NOT NULL REFERENCES orders (id))",
+			}},
+			"billing": {Files: map[string]string{
+				"accounts.sql": "CREATE TABLE accounts (id bigint PRIMARY KEY)",
 			}},
 		},
 		Credentials: &engine.Credentials{DSN: dsn},
@@ -84,8 +93,16 @@ func TestEnginePlanForeignKeys(t *testing.T) {
 	assert.Equal(t, `statement drops foreign key "payments_order_id_fkey" from table "payments": rows written after the drop are not checked against FOREIGN KEY (order_id) REFERENCES orders(id), so they can point at rows that do not exist`, dropFK.UnsafeReason)
 	assert.Contains(t, dropFK.Metadata, reviewedDropMetadataKey, "the plan records the key it reviewed, so the apply can check it")
 
+	assert.Equal(t, []string{
+		"ALTER TABLE public.sessions DROP CONSTRAINT sessions_user_id_fkey",
+	}, executableDDL(t, result, "sessions"), "the undeclared foreign key into an unmanaged schema is planned to run as a drop")
+	dropUnmanagedFK, ok := byDDL["ALTER TABLE public.sessions DROP CONSTRAINT sessions_user_id_fkey"]
+	require.True(t, ok, "the undeclared foreign key into an unmanaged schema is planned as a drop")
+	assert.Empty(t, dropUnmanagedFK.ExecutionMode, dropUnmanagedFK.ModeReason)
+	assert.True(t, dropUnmanagedFK.IsUnsafe, "a foreign-key drop needs --allow-unsafe")
+
 	dropCrossNamespaceFK, ok := byDDL["ALTER TABLE public.invoices DROP CONSTRAINT invoices_account_id_fkey"]
-	require.True(t, ok, "the undeclared foreign key into another namespace is planned as a drop")
+	require.True(t, ok, "the undeclared foreign key into another managed namespace is planned as a drop")
 	assert.Equal(t, engine.ExecutionModeBlocked, dropCrossNamespaceFK.ExecutionMode)
 	assert.Equal(t, `statement for table "invoices" drops foreign key "invoices_account_id_fkey", which a schema file cannot declare because it references another namespace or references its own table through a standalone unique index, so SchemaBot does not drop it; the plan stays blocked until the key is removed outside SchemaBot through a separately reviewed process`, dropCrossNamespaceFK.ModeReason)
 
@@ -721,8 +738,9 @@ func TestEnginePlanForeignKeyChangedUnderTheSameNameOnAPartitionedTable(t *testi
 	assert.Equal(t, `statement for table "orders" drops foreign key "orders_user_id_fkey" before the plan adds its changed definition under the same name, so writes in between would be checked against no foreign key; SchemaBot does not apply it, so declare the changed key under a new name and re-plan, and the new key is added and validated before the old one is dropped`, drop.ModeReason)
 }
 
-// A schema file cannot declare a foreign key into another namespace, so the
-// originals of a table holding one, or referenced by one, would leave the
+// A schema file cannot declare a foreign key into another namespace that has
+// schema files, nor one held by a table without a schema file, so the
+// originals of a table holding or referenced by such a key would leave the
 // key out. Such a namespace plans rollback-incapable, and the plan itself
 // still proceeds.
 func TestEnginePlanForeignKeyAcrossNamespacesIsRollbackIncapable(t *testing.T) {
@@ -730,13 +748,17 @@ func TestEnginePlanForeignKeyAcrossNamespacesIsRollbackIncapable(t *testing.T) {
 		name     string
 		database string
 		setup    string
+		managed  schema.SchemaFiles
 	}{
 		{
-			name:     "key into another namespace",
+			name:     "key into another managed namespace",
 			database: "rollback_fk_outgoing_test",
 			setup: `CREATE SCHEMA billing;
 				CREATE TABLE billing.accounts (id bigint PRIMARY KEY);
 				CREATE TABLE public.users (id bigint PRIMARY KEY, account_id bigint REFERENCES billing.accounts (id))`,
+			managed: schema.SchemaFiles{"billing": {Files: map[string]string{
+				"accounts.sql": "CREATE TABLE accounts (id bigint PRIMARY KEY)",
+			}}},
 		},
 		{
 			name:     "key from another namespace",
@@ -752,15 +774,18 @@ func TestEnginePlanForeignKeyAcrossNamespacesIsRollbackIncapable(t *testing.T) {
 			_, err := db.ExecContext(t.Context(), tt.setup)
 			require.NoError(t, err)
 
+			files := schema.SchemaFiles{"public": {Files: map[string]string{
+				"users.sql": "CREATE TABLE users (id bigint PRIMARY KEY, account_id bigint, email text)",
+			}}}
+			maps.Copy(files, tt.managed)
 			result, err := New().Plan(t.Context(), &engine.PlanRequest{
-				Database: tt.database,
-				SchemaFiles: schema.SchemaFiles{"public": {Files: map[string]string{
-					"users.sql": "CREATE TABLE users (id bigint PRIMARY KEY, account_id bigint, email text)",
-				}}},
+				Database:    tt.database,
+				SchemaFiles: files,
 				Credentials: &engine.Credentials{DSN: dsn},
 			})
 			require.NoError(t, err)
 			require.Len(t, result.Changes, 1)
+			assert.Equal(t, "public", result.Changes[0].Namespace)
 			assert.False(t, result.Changes[0].OriginalFilesCaptured)
 			assert.Nil(t, result.Changes[0].OriginalFiles)
 		})
