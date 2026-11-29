@@ -43,10 +43,16 @@ To try a schema change, open a pull request that edits a ` + "`.sql`" + ` file u
 // ghCLI runs the GitHub CLI with stdin, returning its standard output.
 type ghCLI func(ctx context.Context, stdin []byte, args ...string) ([]byte, error)
 
+// ghWaitDelay bounds how long a gh call outlives its deadline: a child it
+// started, such as a credential helper, can hold its output open after gh
+// itself is killed.
+const ghWaitDelay = 5 * time.Second
+
 // runGH runs the gh binary on PATH, always against github.com: the App lives
 // there, so the test repository has to as well.
 func runGH(ctx context.Context, stdin []byte, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "gh", args...)
+	cmd.WaitDelay = ghWaitDelay
 	cmd.Env = githubDotComEnv(os.Environ())
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)
@@ -111,7 +117,15 @@ func testRepoOffer(ctx context.Context, schemaDir string, gh ghCLI, lookPath fun
 	}
 	return &githubmanifest.TestRepoOffer{
 		Create: func(ctx context.Context, owner string) (githubmanifest.TestRepo, error) {
-			return createTestRepo(ctx, gh, owner, files, out)
+			repo, err := createTestRepo(ctx, gh, owner, files, out)
+			if err != nil {
+				// Say so before the browser moves on to the install, so the
+				// user does not install the App expecting a repository.
+				if _, printErr := fmt.Fprint(out, testRepoFailure(err)); printErr != nil {
+					slog.Warn("could not print the test repository failure", "owner", owner, "error", printErr)
+				}
+			}
+			return repo, err
 		},
 	}
 }
@@ -150,8 +164,8 @@ func createTestRepo(ctx context.Context, gh ghCLI, owner string, files map[strin
 	if err := ghJSON(ctx, gh, nil, &repo, "api", "repos/"+fullName); err != nil {
 		return incomplete(fmt.Errorf("look up the new repository: %w", err))
 	}
-	if repo.ID == 0 || repo.Owner.ID == 0 || repo.DefaultBranch == "" {
-		return incomplete(errors.New("GitHub's answer for it lacks its ID, owner ID, or default branch"))
+	if repo.ID == 0 || repo.Owner.ID == 0 || repo.DefaultBranch == "" || repo.HTMLURL == "" {
+		return incomplete(errors.New("GitHub's answer for it lacks its ID, owner ID, default branch, or URL"))
 	}
 	if err := pushSchemaFiles(ctx, gh, fullName, repo.DefaultBranch, files); err != nil {
 		return incomplete(fmt.Errorf("add the schema files: %w", err))
@@ -209,6 +223,34 @@ func httpStatus(response []byte) (int, error) {
 	return code, nil
 }
 
+// newBranchAttempts and newBranchRetryDelay bound how long pushSchemaFiles
+// waits for a repository created a moment ago: GitHub writes its first
+// commit asynchronously, so the branch can be missing at first.
+const newBranchAttempts = 5
+
+var newBranchRetryDelay = time.Second
+
+// readNewBranch reads the branch of a repository created a moment ago into
+// ref, trying again while GitHub may still be writing its first commit.
+func readNewBranch(ctx context.Context, gh ghCLI, fullName, branch string, ref any) error {
+	var err error
+	for attempt := 1; attempt <= newBranchAttempts; attempt++ {
+		if err = ghJSON(ctx, gh, nil, ref, "api", "repos/"+fullName+"/git/ref/heads/"+branch); err == nil {
+			return nil
+		}
+		if attempt == newBranchAttempts {
+			break
+		}
+		slog.Debug("the new repository's branch is not readable yet; trying again", "repository", fullName, "branch", branch, "attempt", attempt, "error", err)
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("read branch %s: %w", branch, errors.Join(err, ctx.Err()))
+		case <-time.After(newBranchRetryDelay):
+		}
+	}
+	return fmt.Errorf("read branch %s after %d attempts: %w", branch, newBranchAttempts, err)
+}
+
 // pushSchemaFiles commits the README and the schema files on top of the
 // branch's first commit: one tree, one commit, then the branch moves to it.
 func pushSchemaFiles(ctx context.Context, gh ghCLI, fullName, branch string, files map[string]string) error {
@@ -217,8 +259,8 @@ func pushSchemaFiles(ctx context.Context, gh ghCLI, fullName, branch string, fil
 			SHA string `json:"sha"`
 		} `json:"object"`
 	}
-	if err := ghJSON(ctx, gh, nil, &ref, "api", "repos/"+fullName+"/git/ref/heads/"+branch); err != nil {
-		return fmt.Errorf("read branch %s: %w", branch, err)
+	if err := readNewBranch(ctx, gh, fullName, branch, &ref); err != nil {
+		return err
 	}
 
 	type entry struct {

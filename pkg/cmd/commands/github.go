@@ -230,17 +230,24 @@ func installedOn(inst githubmanifest.Installation) string {
 // testRepoSummary names the test repository the run created, or says why it
 // could not. Empty when the user did not ask for one.
 func testRepoSummary(saved githubmanifest.Saved) string {
-	var incomplete *githubmanifest.IncompleteTestRepoError
 	switch {
-	case errors.As(saved.TestRepoErr, &incomplete):
-		return fmt.Sprintf("\nTest repository %s was created, but setting it up failed: %v\nAdd your schema files under schema/ there yourself, or delete it on GitHub.\n", incomplete.Repo.URL, incomplete.Err)
+	case saved.TestRepoErr != nil:
+		return "\n" + testRepoFailure(saved.TestRepoErr)
 	case saved.TestRepo != nil:
 		return "\nTest repository: " + saved.TestRepo.URL + " (private). Open a pull request there that edits a file under schema/ to try a schema change.\n"
-	case saved.TestRepoErr != nil:
-		return "\nNo test repository: " + saved.TestRepoErr.Error() + "\n"
 	default:
 		return ""
 	}
+}
+
+// testRepoFailure says why there is no usable test repository, naming one
+// that GitHub created but setup could not finish.
+func testRepoFailure(err error) string {
+	var incomplete *githubmanifest.IncompleteTestRepoError
+	if errors.As(err, &incomplete) {
+		return fmt.Sprintf("Test repository %s was created, but setting it up failed: %v\nAdd your schema files under schema/ there yourself, or delete it on GitHub.\n", incomplete.Repo.URL, incomplete.Err)
+	}
+	return "No test repository: " + err.Error() + "\n"
 }
 
 // githubConfigBlock renders the server config's github: block for the saved

@@ -215,6 +215,87 @@ func TestCreateTestRepoNamesARepositoryItCouldNotFinish(t *testing.T) {
 		testRepoSummary(githubmanifest.Saved{TestRepoErr: err}))
 }
 
+// GitHub writes a new repository's first commit asynchronously, so a branch
+// that is not readable yet is read again instead of leaving the repository
+// half set up.
+func TestCreateTestRepoWaitsForTheFirstCommit(t *testing.T) {
+	newBranchRetryDelay = time.Millisecond
+	t.Cleanup(func() { newBranchRetryDelay = time.Second })
+	gh := newFakeGH()
+	gh.taken["acme-corp/schemabot-test"] = true
+	misses := 0
+	slow := func(ctx context.Context, stdin []byte, args ...string) ([]byte, error) {
+		if strings.Join(args, " ") == "api repos/acme-corp/schemabot-test-2/git/ref/heads/main" && misses < 2 {
+			misses++
+			return nil, errors.New("gh: Git Repository is empty. (HTTP 409)")
+		}
+		return gh.run(ctx, stdin, args...)
+	}
+	repo, err := createTestRepo(t.Context(), slow, "acme-corp", map[string]string{"schemabot.yaml": "x"}, &bytes.Buffer{})
+	require.NoError(t, err)
+	assert.Equal(t, 2, misses)
+	assert.Equal(t, "https://github.com/acme-corp/schemabot-test-2", repo.URL)
+}
+
+// A branch that never becomes readable ends the attempt, naming the
+// repository it left behind.
+func TestCreateTestRepoGivesUpOnABranchThatNeverAppears(t *testing.T) {
+	newBranchRetryDelay = time.Millisecond
+	t.Cleanup(func() { newBranchRetryDelay = time.Second })
+	gh := newFakeGH()
+	gh.taken["acme-corp/schemabot-test"] = true
+	reads := 0
+	empty := func(ctx context.Context, stdin []byte, args ...string) ([]byte, error) {
+		if strings.Join(args, " ") == "api repos/acme-corp/schemabot-test-2/git/ref/heads/main" {
+			reads++
+			return nil, errors.New("gh: Git Repository is empty. (HTTP 409)")
+		}
+		return gh.run(ctx, stdin, args...)
+	}
+	_, err := createTestRepo(t.Context(), empty, "acme-corp", map[string]string{"schemabot.yaml": "x"}, &bytes.Buffer{})
+	var incomplete *githubmanifest.IncompleteTestRepoError
+	require.ErrorAs(t, err, &incomplete)
+	assert.Equal(t, newBranchAttempts, reads)
+	assert.Equal(t, "add the schema files: read branch main after 5 attempts: gh: Git Repository is empty. (HTTP 409)", incomplete.Err.Error())
+}
+
+// An answer for the new repository without its URL leaves it incomplete
+// rather than printing an empty link.
+func TestCreateTestRepoNeedsTheRepositoryURL(t *testing.T) {
+	gh := newFakeGH()
+	gh.taken["acme-corp/schemabot-test"] = true
+	noURL := func(ctx context.Context, stdin []byte, args ...string) ([]byte, error) {
+		if strings.Join(args, " ") == "api repos/acme-corp/schemabot-test-2" {
+			return []byte(`{"id":777,"default_branch":"main","owner":{"id":555}}`), nil
+		}
+		return gh.run(ctx, stdin, args...)
+	}
+	_, err := createTestRepo(t.Context(), noURL, "acme-corp", map[string]string{"schemabot.yaml": "x"}, &bytes.Buffer{})
+	var incomplete *githubmanifest.IncompleteTestRepoError
+	require.ErrorAs(t, err, &incomplete)
+	assert.Equal(t, "https://github.com/acme-corp/schemabot-test-2", incomplete.Repo.URL)
+	assert.Contains(t, incomplete.Err.Error(), "default branch, or URL")
+}
+
+// A test repository that fails is reported in the terminal as soon as it
+// fails, before the user installs the App expecting it.
+func TestTestRepoOfferReportsAFailureRightAway(t *testing.T) {
+	dir := writeSchemaDir(t, map[string]string{"schemabot.yaml": "database: shop\ntype: mysql\n"})
+	gh := newFakeGH()
+	failing := func(ctx context.Context, stdin []byte, args ...string) ([]byte, error) {
+		if strings.HasPrefix(strings.Join(args, " "), "repo create ") {
+			return nil, errors.New("gh: Name already exists on this account (HTTP 422)")
+		}
+		return gh.run(ctx, stdin, args...)
+	}
+	var out bytes.Buffer
+	offer := testRepoOffer(t.Context(), dir, failing, ghFound, &out)
+	require.NotNil(t, offer.Create)
+	_, err := offer.Create(t.Context(), "acme-corp")
+	require.Error(t, err)
+	assert.Contains(t, out.String(), "No test repository: create acme-corp/schemabot-test: gh: Name already exists on this account (HTTP 422)\n")
+}
+
 // Every gh call goes to github.com, whatever host the user picked for gh.
 func TestGitHubDotComEnvReplacesTheHost(t *testing.T) {
 	assert.Equal(t, []string{"HOME=/home/ada", "GH_HOST=github.com"}, githubDotComEnv([]string{"GH_HOST=github.example.com", "HOME=/home/ada"}))
