@@ -18,13 +18,19 @@ const pooledTargetRefusal = "the connection to the target does not keep one Post
 	"and IntervalStyle too before PgBouncer 1.20), then try again"
 
 // refusedStartupParameterRefusal is what an owner reads when a pooler in front
-// of the target refuses a setting SchemaBot sends at login. A session-mode
-// PgBouncer does this unless its ignore_startup_parameters lists the setting,
-// so the refusal names the list it needs. SchemaBot sets each setting again
-// once connected, so ignoring them at login loses nothing.
+// of the target refuses a setting SchemaBot sends at login. PgBouncer does
+// this in every pool mode unless its ignore_startup_parameters lists the
+// setting, and the login fails before SchemaBot can tell which mode the
+// pooler runs in. So the refusal names the list a session-mode pooler needs,
+// and says that a transaction-mode or statement-mode pooler needs a different
+// endpoint instead, so an owner behind one is not sent to edit the list only
+// to meet the next refusal. SchemaBot sets each setting again once
+// connected, so ignoring them at login loses nothing.
 const refusedStartupParameterRefusal = "the connection pooler in front of the target refused a setting SchemaBot sends when it connects. " +
-	"Add lock_timeout, statement_timeout and extra_float_digits to the pooler's ignore_startup_parameters " +
-	"(and IntervalStyle too on PgBouncer older than 1.20), or point the target's DSN at the direct endpoint, then try again"
+	"On a session-mode pooler, add lock_timeout, statement_timeout and extra_float_digits to its ignore_startup_parameters " +
+	"(and IntervalStyle too on PgBouncer older than 1.20). " +
+	"A transaction-mode or statement-mode pooler is not supported either way: point the target's DSN at the direct endpoint or a session-mode endpoint. " +
+	"Then try again"
 
 // sessionEndpointRefusal turns pg-sprite's refusal of a connection that does
 // not keep one session into a refusal the owner reads, and returns nil for
