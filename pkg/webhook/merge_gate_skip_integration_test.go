@@ -547,6 +547,63 @@ func TestE2EMergeGateLaterApplyRaisesDeferredSiblingPosition(t *testing.T) {
 	assert.Equal(t, checkConclusionActionRequired, readSibling().Conclusion)
 }
 
+// A later apply's final attempt cannot raise the position of a block an
+// earlier apply deferred, here because its context ended. No attempt follows,
+// so the sibling is failed closed at the later apply's position instead of
+// keeping a block that a plan made between the two applies could replace. An
+// attempt that is not final returns the error and is retried.
+func TestE2EMergeGateFinalAttemptFailsDeferredSiblingClosedWhenRaiseFails(t *testing.T) {
+	m := newMergeGateSkipHarness(t, "webhook_mergegate_raise_final", "webhook_mergegate_raise_final")
+	record := func(applyID int64) *storage.MergeGateRequest {
+		recordRefreshRequest(t, m.svc, &storage.MergeGateRequest{
+			ApplyID:         applyID,
+			ApplyIdentifier: fmt.Sprintf("apply_mergegate_raise_final_%d_%d", applyID, time.Now().UnixNano()),
+			Environment:     "staging",
+			DatabaseType:    "mysql",
+			DatabaseName:    m.dbName,
+			RequestedBy:     "cli:tester@host",
+		})
+		req, err := m.svc.Storage().MergeGateRequests().GetByApplyID(t.Context(), applyID)
+		require.NoError(t, err)
+		require.NotNil(t, req)
+		return req
+	}
+	readSibling := func() *storage.Check {
+		check, err := m.svc.Storage().Checks().Get(t.Context(), "octocat/hello-world", 1, "staging", "mysql", m.dbName)
+		require.NoError(t, err)
+		require.NotNil(t, check)
+		return check
+	}
+
+	first := record(91000113)
+	sibling := readSibling()
+	prCtx, cancel, client, err := m.handler.bootstrapMergeGateSibling(t.Context(), first, sibling)
+	t.Cleanup(cancel)
+	require.NoError(t, err)
+	require.NoError(t, m.handler.deferSiblingReplan(prCtx, client, first, sibling))
+	deferred := readSibling()
+	require.Equal(t, first.ID, deferred.PlannedThroughRequestID)
+
+	second := record(91000114)
+	require.True(t, deferredByEarlierRequest(deferred, second))
+	ended, end := context.WithCancel(t.Context())
+	end()
+
+	kept, err := m.handler.keepDeferredBlock(ended, second, deferred, false)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.True(t, kept)
+	assert.Equal(t, first.ID, readSibling().PlannedThroughRequestID, "an attempt that is not final leaves the row for its retry")
+
+	kept, err = m.handler.keepDeferredBlock(ended, second, deferred, true)
+	require.NoError(t, err)
+	assert.True(t, kept)
+	got := readSibling()
+	assert.Equal(t, second.ID, got.PlannedThroughRequestID, "the block now covers the later apply")
+	assert.Equal(t, schemaChangedReplanFailedBlock.blockingReason, got.BlockingReason)
+	assert.Equal(t, checkConclusionActionRequired, got.Conclusion)
+	assert.Contains(t, m.logs.String(), "merge gate final attempt could not raise a deferred sibling PR's block")
+}
+
 // A final attempt whose context ends while it re-plans a sibling, because the
 // driver lost its lease or the process is shutting down, still fails the
 // sibling's stored check state closed. No driver claims the request again, so

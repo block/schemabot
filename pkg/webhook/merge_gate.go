@@ -654,17 +654,12 @@ func (h *Handler) fanOutMergeGate(ctx context.Context, req *storage.MergeGateReq
 			// keeps a plan that read the live schema before this schema
 			// change from replacing the block. A re-run of the check, a push,
 			// or a later fan-out with a re-plan slot left over re-plans it.
-			raised, err := h.raiseDeferredBlock(ctx, req, check)
+			kept, err := h.keepDeferredBlock(ctx, req, check, finalAttempt)
 			if err != nil {
 				errs = append(errs, err)
 				continue
 			}
-			if raised {
-				h.logger.Info("merge gate leaving sibling PR deferred: an earlier fan-out already blocked it and this one has no re-plan slot for it",
-					"apply_id", req.ApplyIdentifier, "repo", check.Repository, "pr", check.PullRequest,
-					"environment", req.Environment, "database_type", req.DatabaseType,
-					"database", req.DatabaseName, "check_head_sha", check.HeadSHA)
-				metrics.RecordMergeGatePROutcome(ctx, req.DatabaseName, req.Environment, mergeGateOutcomeSkippedDeferred)
+			if kept {
 				continue
 			}
 		}
@@ -1210,6 +1205,38 @@ func (h *Handler) raiseDeferredBlock(ctx context.Context, req *storage.MergeGate
 			"database", req.DatabaseName, "check_head_sha", check.HeadSHA)
 	}
 	return ok, nil
+}
+
+// keepDeferredBlock keeps a block an earlier request deferred in place for
+// this request by raising its position. It reports true when the row needs
+// nothing more from this fan-out, and false when a write replaced the block
+// after the fan-out read the row, so the caller blocks the row again in full.
+//
+// No attempt follows a final one, so a raise that fails there would leave the
+// block at the earlier request's position, where a plan that read the schema
+// before this schema change could replace it. A final attempt fails the row
+// closed at this request's position instead, on a detached context.
+func (h *Handler) keepDeferredBlock(ctx context.Context, req *storage.MergeGateRequest, check *storage.Check, finalAttempt bool) (bool, error) {
+	raised, err := h.raiseDeferredBlock(ctx, req, check)
+	if err != nil {
+		if !finalAttempt {
+			return true, err
+		}
+		h.logger.Warn("merge gate final attempt could not raise a deferred sibling PR's block; failing its stored check state closed at this request's position",
+			"apply_id", req.ApplyIdentifier, "repo", check.Repository, "pr", check.PullRequest,
+			"environment", req.Environment, "database_type", req.DatabaseType,
+			"database", req.DatabaseName, "check_head_sha", check.HeadSHA, "error", err)
+		return true, h.failClosedOnFinalAttempt(ctx, req, check, err)
+	}
+	if !raised {
+		return false, nil
+	}
+	h.logger.Info("merge gate leaving sibling PR deferred: an earlier fan-out already blocked it and this one has no re-plan slot for it",
+		"apply_id", req.ApplyIdentifier, "repo", check.Repository, "pr", check.PullRequest,
+		"environment", req.Environment, "database_type", req.DatabaseType,
+		"database", req.DatabaseName, "check_head_sha", check.HeadSHA)
+	metrics.RecordMergeGatePROutcome(ctx, req.DatabaseName, req.Environment, mergeGateOutcomeSkippedDeferred)
+	return true, nil
 }
 
 // replanAlreadyDeferred reports whether a fan-out blocked this row instead of
