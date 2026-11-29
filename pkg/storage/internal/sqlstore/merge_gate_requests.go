@@ -413,23 +413,55 @@ func (s *mergeGateRequestStore) FindCompletedAppliesMissingRequest(ctx context.C
 	return applies, rows.Err()
 }
 
-func (s *mergeGateRequestStore) TerminateStuckProcessing(ctx context.Context, reason string) (int64, error) {
+// stuckProcessingPredicate matches a request whose driver stopped on its final
+// attempt: still processing, lease expired, attempts at the cap. ClaimNext
+// stops reclaiming at the cap, so nothing else ever moves such a row.
+const stuckProcessingPredicate = `state = ? AND lease_expires_at <= %s AND attempts >= ?`
+
+func (s *mergeGateRequestStore) stuckProcessingWhere() string {
+	return fmt.Sprintf(stuckProcessingPredicate, s.dialect.CurrentTimestamp(TimestampPrecisionMicrosecond))
+}
+
+func (s *mergeGateRequestStore) ListStuckProcessing(ctx context.Context) ([]*storage.MergeGateRequest, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT `+mergeGateColumns+`
+		FROM merge_gate_requests
+		WHERE `+s.stuckProcessingWhere()+`
+		ORDER BY id
+	`, storage.MergeGateProcessing, storage.MaxMergeGateAttempts)
+	if err != nil {
+		return nil, fmt.Errorf("query stuck processing merge gate requests: %w", err)
+	}
+	defer utils.CloseAndLog(rows)
+
+	var reqs []*storage.MergeGateRequest
+	for rows.Next() {
+		req, err := scanMergeGateRequestInto(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan stuck processing merge gate request: %w", err)
+		}
+		reqs = append(reqs, req)
+	}
+	return reqs, rows.Err()
+}
+
+func (s *mergeGateRequestStore) TerminateStuck(ctx context.Context, id int64, reason string) (bool, error) {
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE merge_gate_requests
 		SET state = ?, last_error = ?, completed_at = COALESCE(completed_at, NOW()),
 			lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL,
 			retry_after = NULL, updated_at = NOW()
-		WHERE state = ? AND lease_expires_at <= `+s.dialect.CurrentTimestamp(TimestampPrecisionMicrosecond)+` AND attempts >= ?
-	`, storage.MergeGateFailed, nullString(reason),
+		WHERE id = ? AND `+s.stuckProcessingWhere()+`
+	`, storage.MergeGateFailed, nullString(reason), id,
 		storage.MergeGateProcessing, storage.MaxMergeGateAttempts)
 	if err != nil {
-		return 0, fmt.Errorf("terminate stuck processing merge gate requests: %w", err)
+		return false, fmt.Errorf("terminate stuck processing merge gate request %d: %w", id, err)
 	}
 	rows, err := result.RowsAffected()
 	if err != nil {
-		return 0, fmt.Errorf("read terminate stuck processing merge gate rows affected: %w", err)
+		return false, fmt.Errorf("read terminate stuck processing merge gate request %d rows affected: %w", id, err)
 	}
-	return rows, nil
+	return rows > 0, nil
 }
 
 func (s *mergeGateRequestStore) mergeGateLeaseResult(ctx context.Context, result sql.Result, id int64, leaseToken string) error {

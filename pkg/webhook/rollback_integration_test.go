@@ -1158,8 +1158,8 @@ func (s *recordingCheckStore) UpsertPlanResult(ctx context.Context, check *stora
 	return stored, err
 }
 
-func (s *recordingCheckStore) RecoverApplyOwnedCheckWithNoOpPlan(ctx context.Context, check *storage.Check) (bool, error) {
-	updated, err := s.CheckStore.RecoverApplyOwnedCheckWithNoOpPlan(ctx, check)
+func (s *recordingCheckStore) RecoverApplyOwnedCheckWithNoOpPlan(ctx context.Context, check *storage.Check, order storage.PlanOrder) (bool, error) {
+	updated, err := s.CheckStore.RecoverApplyOwnedCheckWithNoOpPlan(ctx, check, order)
 	if err == nil && updated {
 		s.record("recover_apply_owned_check", check.DatabaseName, check.Status, check.Conclusion)
 	}

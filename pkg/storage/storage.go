@@ -296,7 +296,7 @@ type CheckStore interface {
 
 	// RecoverApplyOwnedCheckWithNoOpPlan updates same-head apply-owned stored check state
 	// from in_progress to a successful no-op plan result. Returns true when recovery occurred.
-	RecoverApplyOwnedCheckWithNoOpPlan(ctx context.Context, check *Check) (bool, error)
+	RecoverApplyOwnedCheckWithNoOpPlan(ctx context.Context, check *Check, order PlanOrder) (bool, error)
 
 	// MarkStalePlanSuccessful marks plan-only stored check state successful on
 	// check.HeadSHA when nothing will replace the row. It fails closed: the
@@ -915,6 +915,12 @@ type MergeGateRequestStore interface {
 	// LatestIDForTarget returns the highest request id recorded for the
 	// target in any state, or zero when none was. A plan reads it before it
 	// reads the live schema, and the result is the plan's PlanOrder.
+	//
+	// Stored check state keeps the highest position it has seen and refuses a
+	// plan with a lower one, so this value must never go down for a target.
+	// Rows in merge_gate_requests are therefore never deleted: removing the
+	// newest request for a target would make every later plan on its rows
+	// read as older than the stored result and be refused until the PR closes.
 	LatestIDForTarget(ctx context.Context, environment, dbType, database string) (int64, error)
 
 	// Heartbeat extends the lease on a claimed request so a fan-out that spans
@@ -967,11 +973,17 @@ type MergeGateRequestStore interface {
 	// matches.
 	FindCompletedAppliesMissingRequest(ctx context.Context, lookback time.Duration, limit int) ([]*Apply, error)
 
-	// TerminateStuckProcessing marks as terminally failed every processing row
-	// whose lease has expired and whose attempts have reached
-	// MaxMergeGateAttempts — a driver hard-killed on its final attempt.
-	// Returns the number of rows terminated.
-	TerminateStuckProcessing(ctx context.Context, reason string) (int64, error)
+	// ListStuckProcessing returns every processing request whose lease has
+	// expired and whose attempts have reached MaxMergeGateAttempts: a driver
+	// that stopped on its final attempt. ClaimNext never reclaims one, so the
+	// caller fails its target's sibling checks closed and then terminates it
+	// with TerminateStuck.
+	ListStuckProcessing(ctx context.Context) ([]*MergeGateRequest, error)
+
+	// TerminateStuck marks one request returned by ListStuckProcessing as
+	// terminally failed. It reports false when the request no longer matches,
+	// because another sweep already terminated it.
+	TerminateStuck(ctx context.Context, id int64, reason string) (bool, error)
 }
 
 // ListPlansOptions filters and bounds a plan listing. Zero-value fields are

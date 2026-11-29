@@ -597,7 +597,7 @@ func TestMergeGateRequests(t *testing.T, h Harness) {
 	// wedged in processing with an expired lease that ClaimNext will never
 	// hand out. The stuck sweep terminalizes exactly those rows; a wedged row
 	// still under the attempt cap stays reclaimable instead.
-	t.Run("TerminateStuckProcessing", func(t *testing.T) {
+	t.Run("StuckProcessing", func(t *testing.T) {
 		ctx := t.Context()
 		store := h.NewStorage(t)
 
@@ -613,14 +613,26 @@ func TestMergeGateRequests(t *testing.T, h Harness) {
 		require.NotNil(t, underCap)
 		require.Equal(t, reclaimable.ID, underCap.ID)
 
-		var terminated int64
+		var listed []*storage.MergeGateRequest
 		require.EventuallyWithT(t, func(collect *assert.CollectT) {
-			terminated, err = store.MergeGateRequests().TerminateStuckProcessing(ctx, "attempt cap with expired lease")
+			listed, err = store.MergeGateRequests().ListStuckProcessing(ctx)
 			if !assert.NoError(collect, err) {
 				return
 			}
-			assert.Equal(collect, int64(1), terminated)
+			assert.Len(collect, listed, 1)
 		}, pollDeadline, pollInterval)
+		require.Equal(t, stuck.ID, listed[0].ID, "only the capped row with an expired lease is stuck")
+		assert.Equal(t, "db_stuck_1", listed[0].DatabaseName)
+
+		terminated, err := store.MergeGateRequests().TerminateStuck(ctx, stuck.ID, "attempt cap with expired lease")
+		require.NoError(t, err)
+		assert.True(t, terminated)
+		terminated, err = store.MergeGateRequests().TerminateStuck(ctx, stuck.ID, "attempt cap with expired lease")
+		require.NoError(t, err)
+		assert.False(t, terminated, "a second sweep finds the request already terminated")
+		terminated, err = store.MergeGateRequests().TerminateStuck(ctx, underCap.ID, "attempt cap with expired lease")
+		require.NoError(t, err)
+		assert.False(t, terminated, "an under-cap row is not stuck")
 
 		got, err := store.MergeGateRequests().GetByApplyID(ctx, stuck.ApplyID)
 		require.NoError(t, err)
@@ -732,8 +744,10 @@ func TestMergeGateRequests(t *testing.T, h Harness) {
 		require.Error(t, err)
 	})
 
-	t.Run("TerminateStuckProcessing_DBError", func(t *testing.T) {
-		_, err := h.NewUnreachableStorage(t).MergeGateRequests().TerminateStuckProcessing(t.Context(), "sweep")
+	t.Run("StuckProcessing_DBError", func(t *testing.T) {
+		_, err := h.NewUnreachableStorage(t).MergeGateRequests().ListStuckProcessing(t.Context())
+		require.Error(t, err)
+		_, err = h.NewUnreachableStorage(t).MergeGateRequests().TerminateStuck(t.Context(), 1, "sweep")
 		require.Error(t, err)
 	})
 }

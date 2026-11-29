@@ -369,7 +369,7 @@ func (h *Handler) storeManualPlanCheckRecord(ctx context.Context, client *ghclie
 		return headSHA, false, nil
 	}
 
-	recoveredApplyOwnedCheckState, err := h.service.Storage().Checks().RecoverApplyOwnedCheckWithNoOpPlan(ctx, check)
+	recoveredApplyOwnedCheckState, err := h.service.Storage().Checks().RecoverApplyOwnedCheckWithNoOpPlan(ctx, check, drift.planOrder)
 	if err != nil {
 		metrics.RecordStatusCheckOperation(ctx, metrics.StatusCheckOperation{
 			Operation:    "plan_check_recorded",
