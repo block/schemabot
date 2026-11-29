@@ -71,21 +71,28 @@ func TestSaveWritesPrivateFiles(t *testing.T) {
 	require.Len(t, entries, 1, "no staging directory is left behind")
 }
 
-// A second App with the same slug never overwrites the first one's keys.
-func TestSaveRefusesExistingApp(t *testing.T) {
+// A second App with the same slug never overwrites the first one's keys: its
+// credentials go to the next free directory instead.
+func TestSaveKeepsExistingAppCredentials(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "credentials")
-	_, err := Save(root, testAppConfig())
+	first, err := Save(root, testAppConfig())
 	require.NoError(t, err)
 
 	replacement := testAppConfig()
 	replacement.PEM = new("another key")
-	_, err = Save(root, replacement)
-	require.ErrorContains(t, err, "credentials for app schemabot-acme already exist")
+	second, err := Save(root, replacement)
+	require.NoError(t, err)
+	assert.Equal(t, filepath.Join(root, "github-app-schemabot-acme-2"), second.Dir)
+	assert.Equal(t, filepath.Join(root, "github-app-schemabot-acme-2", "private-key.pem"), second.PrivateKey)
 
-	got, err := os.ReadFile(filepath.Join(root, "github-app-schemabot-acme", "private-key.pem"))
+	got, err := os.ReadFile(first.PrivateKey)
 	require.NoError(t, err)
 	assert.Contains(t, string(got), "key\n")
 	assert.NotContains(t, string(got), "another key")
+
+	got, err = os.ReadFile(second.PrivateKey)
+	require.NoError(t, err)
+	assert.Equal(t, "another key", string(got))
 }
 
 func TestSaveRefusesIncompleteAnswer(t *testing.T) {

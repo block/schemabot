@@ -110,10 +110,15 @@ func TestRunCreatesAppAndSavesCredentials(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), flowDeadline)
 	defer cancel()
 
+	exchanged := 0
 	saved, err := Run(ctx, Config{
 		Options:        Options{Name: "schemabot-acme", Org: "acme-corp"},
 		Client:         client,
 		CredentialsDir: root,
+		Exchanging: func() error {
+			exchanged++
+			return nil
+		},
 		Open: func(local string) error {
 			action, m := loadStartPage(t, local)
 			assert.Equal(t, "/organizations/acme-corp/settings/apps/new", action.Path)
@@ -131,6 +136,7 @@ func TestRunCreatesAppAndSavesCredentials(t *testing.T) {
 		},
 	})
 	require.NoError(t, err)
+	assert.Equal(t, 1, exchanged, "the user is told once that the credentials are being saved")
 	assert.Equal(t, int64(123456), saved.App.ID)
 	assert.Equal(t, filepath.Join(root, "github-app-schemabot-acme", "private-key.pem"), saved.PrivateKey)
 	key, err := os.ReadFile(saved.PrivateKey)
@@ -182,6 +188,7 @@ func TestRunFailsWhenGitHubRefusesCode(t *testing.T) {
 		},
 	})
 	require.ErrorContains(t, err, "delete it from your GitHub App settings and run this again")
+	assert.NotContains(t, err.Error(), "expired-code", "the error never prints the one-time code")
 	_, statErr := os.Stat(filepath.Join(root, "github-app-schemabot-acme"))
 	assert.ErrorIs(t, statErr, os.ErrNotExist)
 }

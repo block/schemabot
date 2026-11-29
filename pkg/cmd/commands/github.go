@@ -85,6 +85,10 @@ func (cmd *GitHubCreateAppCmd) Run(ctx context.Context) error {
 		Options:        opts,
 		CredentialsDir: dir,
 		Open:           open,
+		Exchanging: func() error {
+			_, err := fmt.Fprintln(out, "GitHub created the App. Saving its credentials; don't interrupt.")
+			return err
+		},
 	})
 	if err != nil {
 		return fmt.Errorf("create GitHub App %s: %w", name, err)

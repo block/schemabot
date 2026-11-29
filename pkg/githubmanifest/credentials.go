@@ -92,8 +92,10 @@ func appFromConfig(cfg *github.AppConfig) (App, error) {
 
 // Save writes the App's credentials to root/github-app-<slug>/: the private
 // key, webhook secret and client secret each in a private file, and the App's
-// public details in app.json. It never replaces an existing directory, so a
-// second App with the same slug cannot overwrite the first one's keys.
+// public details in app.json. It never replaces an existing directory: when an
+// earlier App with the same slug left its credentials behind, the new ones go
+// to the first free github-app-<slug>-N instead. The slug is known only after
+// GitHub has created the App, so refusing would strand the new App's keys.
 //
 // The files are written to a staging directory and moved into place in one
 // rename, so a failure part-way leaves no half-written App behind.
@@ -105,11 +107,9 @@ func Save(root string, cfg *github.AppConfig) (Saved, error) {
 	if err := ensurePrivateDir(root); err != nil {
 		return Saved{}, err
 	}
-	dir := filepath.Join(root, "github-app-"+app.Slug)
-	if _, err := os.Lstat(dir); err == nil {
-		return Saved{}, fmt.Errorf("credentials for app %s already exist at %s; move them aside to save new ones", app.Slug, dir)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return Saved{}, fmt.Errorf("check %s: %w", dir, err)
+	dir, err := freeAppDir(root, app.Slug)
+	if err != nil {
+		return Saved{}, err
 	}
 
 	staging, err := os.MkdirTemp(root, ".github-app-*")
@@ -152,6 +152,29 @@ func Save(root string, cfg *github.AppConfig) (Saved, error) {
 		PrivateKey:    filepath.Join(dir, PrivateKeyFile),
 		WebhookSecret: filepath.Join(dir, WebhookSecretFile),
 	}, nil
+}
+
+// maxAppDirs bounds how many directories freeAppDir tries for one slug.
+const maxAppDirs = 100
+
+// freeAppDir returns github-app-<slug> under root, or the first free
+// github-app-<slug>-N when that one is taken.
+func freeAppDir(root, slug string) (string, error) {
+	base := filepath.Join(root, "github-app-"+slug)
+	for n := 1; n <= maxAppDirs; n++ {
+		dir := base
+		if n > 1 {
+			dir = fmt.Sprintf("%s-%d", base, n)
+		}
+		_, err := os.Lstat(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			return dir, nil
+		}
+		if err != nil {
+			return "", fmt.Errorf("check %s: %w", dir, err)
+		}
+	}
+	return "", fmt.Errorf("credentials for app %s already fill %s through %s-%d; move old ones aside", slug, base, base, maxAppDirs)
 }
 
 // ensurePrivateDir creates dir, and its parent, readable by the owner only,

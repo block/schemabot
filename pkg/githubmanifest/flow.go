@@ -41,6 +41,10 @@ type Config struct {
 	// to GitHub with the manifest. It prints the URL before it tries to open
 	// a browser, so the user can always open it by hand.
 	Open func(url string) error
+	// Exchanging, when set, is called once GitHub has created the App and
+	// the run starts saving its credentials. Interrupting the process from
+	// here on strands the App's keys, so the CLI asks the user to wait.
+	Exchanging func() error
 }
 
 // outcome is how one run of the flow ended.
@@ -83,6 +87,10 @@ func Run(ctx context.Context, cfg Config) (Saved, error) {
 	if err != nil {
 		return Saved{}, err
 	}
+	action, err := newAppURL(cfg.GitHubURL, cfg.Options.Org, state)
+	if err != nil {
+		return Saved{}, err
+	}
 	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
 	if err != nil {
 		return Saved{}, fmt.Errorf("listen on a loopback port: %w", err)
@@ -90,10 +98,9 @@ func Run(ctx context.Context, cfg Config) (Saved, error) {
 	local := "http://" + listener.Addr().String()
 	manifestJSON, err := Build(cfg.Options, local+"/callback")
 	if err != nil {
-		return Saved{}, err
-	}
-	action, err := newAppURL(cfg.GitHubURL, cfg.Options.Org, state)
-	if err != nil {
+		if closeErr := listener.Close(); closeErr != nil {
+			slog.Warn("close the GitHub App setup listener", "address", local, "error", closeErr)
+		}
 		return Saved{}, err
 	}
 
@@ -230,6 +237,11 @@ func (f *flow) callback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if f.cfg.Exchanging != nil {
+		if err := f.cfg.Exchanging(); err != nil {
+			slog.Warn("could not tell the user the App's credentials are being saved", "address", r.Host, "error", err)
+		}
+	}
 	saved, err := f.complete(code)
 	if err != nil {
 		renderMessage(w, http.StatusBadGateway, "SchemaBot could not finish setting up the App",
@@ -251,8 +263,8 @@ func (f *flow) complete(code string) (Saved, error) {
 	defer cancel()
 	appConfig, _, err := f.cfg.Client.Apps.CompleteAppManifest(ctx, code)
 	if err != nil {
-		return Saved{}, fmt.Errorf("exchange GitHub's one-time code for the App's credentials: %w; "+
-			"GitHub may have created the App without SchemaBot receiving its keys: delete it from your GitHub App settings and run this again", err)
+		return Saved{}, fmt.Errorf("exchange GitHub's one-time code for the App's credentials: %s; "+
+			"GitHub may have created the App without SchemaBot receiving its keys: delete it from your GitHub App settings and run this again", exchangeFailure(err))
 	}
 	saved, err := Save(f.cfg.CredentialsDir, appConfig)
 	if errors.Is(err, errAppIncomplete) {
@@ -267,6 +279,20 @@ func (f *flow) complete(code string) (Saved, error) {
 			"generate a new private key and webhook secret at %s", app.Slug, err, app.SettingsURL(f.cfg.GitHubURL))
 	}
 	return saved, nil
+}
+
+// exchangeFailure describes a failed code exchange without the request URL,
+// whose path carries the one-time code: an error that printed it would put a
+// code GitHub may still redeem into the terminal.
+func exchangeFailure(err error) string {
+	var ghErr *github.ErrorResponse
+	if errors.As(err, &ghErr) && ghErr.Response != nil {
+		return fmt.Sprintf("GitHub answered HTTP %d", ghErr.Response.StatusCode)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "GitHub did not answer in time"
+	}
+	return "the request to GitHub failed"
 }
 
 func render(w http.ResponseWriter, status int, page *template.Template, data any) {
