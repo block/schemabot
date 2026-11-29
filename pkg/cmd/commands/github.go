@@ -3,6 +3,7 @@ package commands
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -90,13 +91,14 @@ func (cmd *GitHubCreateAppCmd) Run(ctx context.Context) error {
 		return fmt.Errorf("print the setup steps: %w", err)
 	}
 
+	offer := testRepoOffer(ctx, cmd.SchemaDir, gh, lookPath, out)
 	ctx, cancel := context.WithTimeout(ctx, createAppTimeout)
 	defer cancel()
 	saved, err := run(ctx, githubmanifest.Config{
 		Options:        opts,
 		CredentialsDir: dir,
 		Open:           open,
-		TestRepo:       testRepoOffer(ctx, cmd.SchemaDir, gh, lookPath, out),
+		TestRepo:       offer,
 		Exchanging: func() error {
 			_, err := fmt.Fprintln(out, "GitHub created the App. Saving its credentials; don't interrupt.")
 			return err
@@ -228,7 +230,10 @@ func installedOn(inst githubmanifest.Installation) string {
 // testRepoSummary names the test repository the run created, or says why it
 // could not. Empty when the user did not ask for one.
 func testRepoSummary(saved githubmanifest.Saved) string {
+	var incomplete *githubmanifest.IncompleteTestRepoError
 	switch {
+	case errors.As(saved.TestRepoErr, &incomplete):
+		return fmt.Sprintf("\nTest repository %s was created, but setting it up failed: %v\nAdd your schema files under schema/ there yourself, or delete it on GitHub.\n", incomplete.Repo.URL, incomplete.Err)
 	case saved.TestRepo != nil:
 		return "\nTest repository: " + saved.TestRepo.URL + " (private). Open a pull request there that edits a file under schema/ to try a schema change.\n"
 	case saved.TestRepoErr != nil:

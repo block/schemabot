@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -175,6 +176,49 @@ func TestCreateTestRepoGivesUpWhenNamesAreTaken(t *testing.T) {
 	_, err := createTestRepo(t.Context(), gh.run, "acme-corp", map[string]string{"schemabot.yaml": "x"}, &bytes.Buffer{})
 	require.Error(t, err)
 	assert.Equal(t, "acme-corp already has repositories named schemabot-test through schemabot-test-9", err.Error())
+}
+
+// A gh that hangs on the sign-in check costs only the test repository
+// offer: the check has its own short deadline, not the setup's.
+func TestTestRepoOfferTimesOutTheSignInCheck(t *testing.T) {
+	dir := writeSchemaDir(t, map[string]string{"schemabot.yaml": "database: shop\ntype: mysql\n"})
+	stalled := func(ctx context.Context, _ []byte, args ...string) ([]byte, error) {
+		deadline, ok := ctx.Deadline()
+		require.True(t, ok, "gh %s ran without a deadline", strings.Join(args, " "))
+		assert.LessOrEqual(t, time.Until(deadline), ghAuthCheckTimeout)
+		return nil, context.DeadlineExceeded
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	offer := testRepoOffer(ctx, dir, stalled, ghFound, &bytes.Buffer{})
+	assert.Equal(t, "The GitHub CLI (gh) did not answer in time, so this setup can't create one.", offer.Unavailable)
+	assert.Nil(t, offer.Create)
+}
+
+// Once GitHub has created the repository, a later failure names it, so the
+// user can finish or delete it instead of getting a second one on retry.
+func TestCreateTestRepoNamesARepositoryItCouldNotFinish(t *testing.T) {
+	gh := newFakeGH()
+	gh.taken["acme-corp/schemabot-test"] = true
+	failing := func(ctx context.Context, stdin []byte, args ...string) ([]byte, error) {
+		if strings.Join(args, " ") == "api --method POST repos/acme-corp/schemabot-test-2/git/trees --input -" {
+			return nil, errors.New("gh: Server Error (HTTP 502)")
+		}
+		return gh.run(ctx, stdin, args...)
+	}
+	_, err := createTestRepo(t.Context(), failing, "acme-corp", map[string]string{"schemabot.yaml": "x"}, &bytes.Buffer{})
+	var incomplete *githubmanifest.IncompleteTestRepoError
+	require.ErrorAs(t, err, &incomplete)
+	assert.Equal(t, githubmanifest.TestRepo{FullName: "acme-corp/schemabot-test-2", URL: "https://github.com/acme-corp/schemabot-test-2"}, incomplete.Repo)
+	assert.Equal(t, "add the schema files: write the file tree: gh: Server Error (HTTP 502)", incomplete.Err.Error())
+	assert.Equal(t, "\nTest repository https://github.com/acme-corp/schemabot-test-2 was created, but setting it up failed: add the schema files: write the file tree: gh: Server Error (HTTP 502)\nAdd your schema files under schema/ there yourself, or delete it on GitHub.\n",
+		testRepoSummary(githubmanifest.Saved{TestRepoErr: err}))
+}
+
+// Every gh call goes to github.com, whatever host the user picked for gh.
+func TestGitHubDotComEnvReplacesTheHost(t *testing.T) {
+	assert.Equal(t, []string{"HOME=/home/ada", "GH_HOST=github.com"}, githubDotComEnv([]string{"GH_HOST=github.example.com", "HOME=/home/ada"}))
+	assert.Equal(t, []string{"GH_HOST=github.com"}, githubDotComEnv(nil))
 }
 
 func TestHTTPStatus(t *testing.T) {

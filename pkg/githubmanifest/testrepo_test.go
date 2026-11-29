@@ -104,6 +104,40 @@ func TestRunContinuesWhenTestRepoFails(t *testing.T) {
 	assert.Contains(t, saved.TestRepoErr.Error(), "create a test repository under acme-corp: name already exists on this account")
 }
 
+// A repository GitHub created but setup could not finish reaches the caller
+// as itself, so the terminal can name it.
+func TestRunKeepsARepositoryItCouldNotFinish(t *testing.T) {
+	client, _ := fakeGitHub(t, "one-time-code")
+	ctx, cancel := context.WithTimeout(t.Context(), flowDeadline)
+	defer cancel()
+	half := TestRepo{FullName: "acme-corp/schemabot-test", URL: "https://github.com/acme-corp/schemabot-test"}
+	saved, err := Run(ctx, Config{
+		Options:        Options{Name: "schemabot-acme", Org: "acme-corp"},
+		Client:         client,
+		CredentialsDir: filepath.Join(t.TempDir(), "credentials"),
+		TestRepo: &TestRepoOffer{Create: func(context.Context, string) (TestRepo, error) {
+			return TestRepo{}, &IncompleteTestRepoError{Repo: half, Err: errors.New("add the schema files: HTTP 502")}
+		}},
+		Installing: func() error {
+			cancel()
+			return nil
+		},
+		Open: func(local string) error {
+			assert.Equal(t, http.StatusNoContent, postChoice(t, local+"/test-repo", "1"))
+			action, m := loadStartPage(t, local)
+			_, location := get(t, m.RedirectURL+"?code=one-time-code&state="+action.Query().Get("state"), http.StatusSeeOther)
+			assert.Equal(t, "https://github.com/apps/schemabot-acme/installations/new", location)
+			return nil
+		},
+	})
+	require.NoError(t, err)
+	assert.Nil(t, saved.TestRepo)
+	var incomplete *IncompleteTestRepoError
+	require.ErrorAs(t, saved.TestRepoErr, &incomplete)
+	assert.Equal(t, half, incomplete.Repo)
+	assert.Equal(t, "created acme-corp/schemabot-test but could not finish setting it up: add the schema files: HTTP 502", incomplete.Error())
+}
+
 // A user who leaves the box unticked gets no repository, and a run that
 // cannot offer one shows the reason and refuses the choice.
 func TestRunTestRepoOnlyWhenChosenAndOffered(t *testing.T) {

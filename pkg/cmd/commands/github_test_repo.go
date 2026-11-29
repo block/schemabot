@@ -8,12 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/block/schemabot/pkg/githubmanifest"
 )
@@ -24,6 +26,10 @@ const testRepoName = "schemabot-test"
 
 // maxTestRepoSuffix bounds the names tried before giving up.
 const maxTestRepoSuffix = 9
+
+// ghAuthCheckTimeout bounds the check that gh is signed in. The check runs
+// before the setup page opens, so a gh that hangs costs only the offer.
+const ghAuthCheckTimeout = 10 * time.Second
 
 // testRepoReadme opens the test repository, so whoever lands on it knows
 // what it is for.
@@ -37,9 +43,11 @@ To try a schema change, open a pull request that edits a ` + "`.sql`" + ` file u
 // ghCLI runs the GitHub CLI with stdin, returning its standard output.
 type ghCLI func(ctx context.Context, stdin []byte, args ...string) ([]byte, error)
 
-// runGH runs the gh binary on PATH.
+// runGH runs the gh binary on PATH, always against github.com: the App lives
+// there, so the test repository has to as well.
 func runGH(ctx context.Context, stdin []byte, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "gh", args...)
+	cmd.Env = githubDotComEnv(os.Environ())
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)
 	}
@@ -50,6 +58,25 @@ func runGH(ctx context.Context, stdin []byte, args ...string) ([]byte, error) {
 		return stdout.Bytes(), fmt.Errorf("gh %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
 	}
 	return stdout.Bytes(), nil
+}
+
+// signInCheckTimedOut tells a gh that ran out of time from one that answered
+// "not signed in". exec reports a deadline as the process being killed, so
+// the context says which it was.
+func signInCheckTimedOut(ctx context.Context, err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)
+}
+
+// githubDotComEnv is environ with GH_HOST set to github.com, replacing any
+// GitHub Enterprise host the user selected for gh.
+func githubDotComEnv(environ []string) []string {
+	env := make([]string, 0, len(environ)+1)
+	for _, kv := range environ {
+		if !strings.HasPrefix(kv, "GH_HOST=") {
+			env = append(env, kv)
+		}
+	}
+	return append(env, "GH_HOST=github.com")
 }
 
 // testRepoOffer decides whether the setup page can offer a test repository,
@@ -72,7 +99,14 @@ func testRepoOffer(ctx context.Context, schemaDir string, gh ghCLI, lookPath fun
 	if _, err := lookPath("gh"); err != nil {
 		return unavailable("Install the GitHub CLI (gh) to create one from here.")
 	}
-	if _, err := gh(ctx, nil, "auth", "status", "--hostname", "github.com"); err != nil {
+	authCtx, cancel := context.WithTimeout(ctx, ghAuthCheckTimeout)
+	defer cancel()
+	if _, err := gh(authCtx, nil, "auth", "status", "--hostname", "github.com"); err != nil {
+		if signInCheckTimedOut(authCtx, err) {
+			slog.Warn("gh auth status did not answer in time; not offering a test repository", "timeout", ghAuthCheckTimeout)
+			return unavailable("The GitHub CLI (gh) did not answer in time, so this setup can't create one.")
+		}
+		slog.Debug("gh is not signed in to github.com; not offering a test repository", "error", err)
 		return unavailable("Sign in to the GitHub CLI with gh auth login to create one from here.")
 	}
 	return &githubmanifest.TestRepoOffer{
@@ -98,6 +132,12 @@ func createTestRepo(ctx context.Context, gh ghCLI, owner string, files map[strin
 		"--description", "Try SchemaBot out: open a pull request that changes a schema file"); err != nil {
 		return githubmanifest.TestRepo{}, fmt.Errorf("create %s: %w", fullName, err)
 	}
+	// From here on the repository exists, so a failure names it rather
+	// than reading as if nothing was created.
+	incomplete := func(err error) (githubmanifest.TestRepo, error) {
+		created := githubmanifest.TestRepo{FullName: fullName, URL: githubmanifest.DefaultGitHubURL + "/" + fullName}
+		return githubmanifest.TestRepo{}, &githubmanifest.IncompleteTestRepoError{Repo: created, Err: err}
+	}
 
 	var repo struct {
 		ID            int64  `json:"id"`
@@ -108,13 +148,13 @@ func createTestRepo(ctx context.Context, gh ghCLI, owner string, files map[strin
 		} `json:"owner"`
 	}
 	if err := ghJSON(ctx, gh, nil, &repo, "api", "repos/"+fullName); err != nil {
-		return githubmanifest.TestRepo{}, fmt.Errorf("look up the new repository %s: %w", fullName, err)
+		return incomplete(fmt.Errorf("look up the new repository: %w", err))
 	}
 	if repo.ID == 0 || repo.Owner.ID == 0 || repo.DefaultBranch == "" {
-		return githubmanifest.TestRepo{}, fmt.Errorf("GitHub's answer for %s lacks its ID, owner ID, or default branch", fullName)
+		return incomplete(errors.New("GitHub's answer for it lacks its ID, owner ID, or default branch"))
 	}
 	if err := pushSchemaFiles(ctx, gh, fullName, repo.DefaultBranch, files); err != nil {
-		return githubmanifest.TestRepo{}, fmt.Errorf("add the schema files to %s: %w", fullName, err)
+		return incomplete(fmt.Errorf("add the schema files: %w", err))
 	}
 	return githubmanifest.TestRepo{FullName: fullName, URL: repo.HTMLURL, ID: repo.ID, OwnerID: repo.Owner.ID}, nil
 }
