@@ -877,6 +877,19 @@ multi-environment plans in `pkg/webhook/plan.go`, and before an apply or apply-c
 while `assertBaseSchemaStillCurrent` (`pkg/webhook/schema_freshness.go`) finds no base branch
 change to the other database's inputs.
 
+### MG-15: Another apply never blocks a pull request that leaves the database alone
+
+When an apply changes a database's live schema, SchemaBot re-plans only the open pull requests whose
+own changes reach that database's schema or config. A pull request whose files leave the database
+alone cannot change its schema by merging, so its stored check state is left as it was. A pull
+request leaves the database alone only when discovery proves it; a changed schema file no config
+claims could be one of the database's inputs, so it keeps the pull request re-planned. *Breaks if
+violated:* a pull request with no schema change for the database is blocked from merging after
+someone else's apply, because its branch's older copy of the schema reads as reverting that apply.
+*Enforced:* `prChangesTarget` in `pkg/webhook/merge_gate.go`, which reads the same discovery an
+auto-plan uses to pick its databases (`readPRPlanDiscovery` in `pkg/webhook/pr_plan_discovery.go`),
+checked by `refreshPRPlanForTarget` before any re-plan.
+
 ## Apply state machine (ST)
 
 Canonical model: [apply-lifecycle.md](apply-lifecycle.md) and

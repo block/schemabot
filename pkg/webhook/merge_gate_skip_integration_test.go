@@ -1,7 +1,7 @@
 //go:build integration
 
 // Merge gate skip and retry paths. A sibling PR is left alone when it closed,
-// when its head no longer manages the target, or when a newer head replaced
+// when it changes no schema for the target, or when a newer head replaced
 // the one the re-plan ran on; each leaves the stored check state as it was and
 // completes the request. A sibling PR whose state cannot be read keeps the
 // request retryable instead of guessing, until the final attempt fails its
@@ -42,6 +42,22 @@ type mergeGateSkipHarness struct {
 
 func newMergeGateSkipHarness(t *testing.T, dbName, configDatabase string) *mergeGateSkipHarness {
 	t.Helper()
+	return newMergeGateSkipHarnessWithPRFiles(t, dbName, configDatabase, nil)
+}
+
+// newMergeGateSkipHarnessWithPRFiles is newMergeGateSkipHarness with the PR's
+// changed files under test control. Nil serves the schema files as the PR's
+// own changes.
+func newMergeGateSkipHarnessWithPRFiles(t *testing.T, dbName, configDatabase string, prFiles []*gh.CommitFile) *mergeGateSkipHarness {
+	t.Helper()
+	return newMergeGateSkipHarnessInRepository(t, dbName, configDatabase, prFiles, nil)
+}
+
+// newMergeGateSkipHarnessInRepository is newMergeGateSkipHarnessWithPRFiles in
+// a repository that also holds otherFiles outside the schema directory, at a
+// different blob on the PR's branch than on the default branch.
+func newMergeGateSkipHarnessInRepository(t *testing.T, dbName, configDatabase string, prFiles []*gh.CommitFile, otherFiles []string) *mergeGateSkipHarness {
+	t.Helper()
 	clearMergeGateRequests(t)
 	svc := setupE2EService(t, dbName)
 
@@ -54,7 +70,8 @@ func newMergeGateSkipHarness(t *testing.T, dbName, configDatabase string) *merge
 	schemaFiles := map[string]string{
 		"users.sql": "CREATE TABLE `users` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `name` varchar(255) NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;",
 	}
-	github := setupFakeGitHubForPlan(t, mux, schemaFiles, fmt.Sprintf("database: %s\ntype: mysql\n", configDatabase), configDatabase)
+	configs := map[string]string{"schema/schemabot.yaml": fmt.Sprintf("database: %s\ntype: mysql\n", configDatabase)}
+	github := setupFakeGitHubForPlanInRepository(t, mux, schemaFiles, configs, configDatabase, prFiles, otherFiles)
 
 	seeded := seedRefreshTargetCheck(t, svc, 1, "staging", dbName,
 		checkStatusCompleted, checkConclusionSuccess, "planned before the schema change")
@@ -112,15 +129,75 @@ func TestE2EMergeGateSkipsClosedSiblingPR(t *testing.T) {
 	assert.Equal(t, storage.MergeGateCompleted, finished.State)
 }
 
-// A sibling PR whose current head no longer manages the target has nothing to
-// re-plan there. That is a determinate answer, not uncertainty, so its stored
-// check state is left alone and the request completes.
-func TestE2EMergeGateSkipsSiblingPRThatNoLongerManagesTarget(t *testing.T) {
+// A sibling PR whose changes are all to another database has nothing to
+// re-plan for the target. That is a determinate answer, not uncertainty, so its
+// stored check state is left alone and the request completes.
+func TestE2EMergeGateSkipsSiblingPRThatChangesAnotherDatabase(t *testing.T) {
 	m := newMergeGateSkipHarness(t, "webhook_mergegate_unmanaged", "webhook_mergegate_other")
 
 	finished := m.drain(t, 91000102)
 
-	assert.Contains(t, m.logs.String(), "merge gate skipping PR that no longer manages the target")
+	assert.Contains(t, m.logs.String(), "merge gate skipping PR that changes no schema for the target")
+	m.assertCheckUntouched(t)
+	assert.Equal(t, storage.MergeGateCompleted, finished.State)
+}
+
+// A PR once changed the target's schema, so it holds a passing check for it,
+// and a later commit took that change out: the PR now only edits a README. The
+// target's config and schema files are still on the PR's branch, from before
+// the apply that triggers the fan-out. Merging the PR cannot change the
+// target's schema, so its check stays green and nothing is re-planned. A
+// re-plan of the branch's files would read as reverting the apply and block a
+// PR that changes no schema.
+func TestE2EMergeGateLeavesPRThatNoLongerChangesTheSchemaGreen(t *testing.T) {
+	readmeOnly := []*gh.CommitFile{{Filename: new("README.md"), Status: new("modified"), Additions: new(1), Deletions: new(1)}}
+	m := newMergeGateSkipHarnessWithPRFiles(t, "webhook_mergegate_nochange", "webhook_mergegate_nochange", readmeOnly)
+
+	finished := m.drain(t, 91000108)
+
+	logs := m.logs.String()
+	assert.Contains(t, logs, "merge gate skipping PR that changes no schema for the target")
+	assert.NotContains(t, logs, "merge gate re-planned")
+	m.assertCheckUntouched(t)
+	assert.Equal(t, storage.MergeGateCompleted, finished.State)
+}
+
+// A namespace of the target can be a symlink to a directory outside every
+// config, such as schema/shard_001 pointing at canonical/shard. A PR that only
+// edits canonical/shard/orders.sql finds no config by walking up from that
+// file, yet it can change the target's schema. Discovery cannot rule the
+// target out, so the PR is re-planned rather than left on its passing check.
+func TestE2EMergeGateReplansPRThatChangesSchemaFilesOutsideEveryConfig(t *testing.T) {
+	const canonical = "canonical/shard/orders.sql"
+	canonicalOnly := []*gh.CommitFile{{Filename: new(canonical), Status: new("modified"), Additions: new(1), Deletions: new(1)}}
+	m := newMergeGateSkipHarnessInRepository(t, "webhook_mergegate_outside", "webhook_mergegate_outside", canonicalOnly, []string{canonical})
+
+	finished := m.drain(t, 91000109)
+
+	logs := m.logs.String()
+	assert.Contains(t, logs, "merge gate re-planning PR that changes schema files outside every config")
+	assert.Contains(t, logs, canonical)
+	assert.NotContains(t, logs, "merge gate skipping PR that changes no schema for the target")
+	assert.Contains(t, logs, "merge gate re-planned")
+	assert.Equal(t, storage.MergeGateCompleted, finished.State)
+}
+
+// A PR that edits a schema file outside every config is re-planned, because
+// discovery cannot rule the target out. When the re-plan then finds that no
+// config on the PR's branch manages the target, that is a determinate answer,
+// not uncertainty: the stored check state is left alone and the request
+// completes.
+func TestE2EMergeGateSkipsReplannedPRThatDoesNotManageTheTarget(t *testing.T) {
+	const canonical = "canonical/shard/orders.sql"
+	canonicalOnly := []*gh.CommitFile{{Filename: new(canonical), Status: new("modified"), Additions: new(1), Deletions: new(1)}}
+	m := newMergeGateSkipHarnessInRepository(t, "webhook_mergegate_unmanaged_replan", "webhook_mergegate_other_replan", canonicalOnly, []string{canonical})
+
+	finished := m.drain(t, 91000110)
+
+	logs := m.logs.String()
+	assert.Contains(t, logs, "merge gate re-planning PR that changes schema files outside every config")
+	assert.Contains(t, logs, "merge gate skipping PR that no longer manages the target")
+	assert.NotContains(t, logs, "merge gate re-planned")
 	m.assertCheckUntouched(t)
 	assert.Equal(t, storage.MergeGateCompleted, finished.State)
 }

@@ -18,6 +18,7 @@ import (
 	"os"
 	"runtime/debug"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -76,6 +77,7 @@ const (
 	mergeGateOutcomeSkippedInFlight   = "skipped_in_flight"
 	mergeGateOutcomeSkippedPRClosed   = "skipped_pr_closed"
 	mergeGateOutcomeSkippedNotManaged = "skipped_not_managed"
+	mergeGateOutcomeSkippedNoChange   = "skipped_no_schema_change"
 	mergeGateOutcomeSkippedSuperseded = "skipped_superseded"
 	mergeGateOutcomeSkippedCurrent    = "skipped_current"
 )
@@ -626,8 +628,9 @@ func (h *Handler) safeRefreshPRPlanForTarget(ctx context.Context, req *storage.M
 
 // refreshPRPlanForTarget re-plans one sibling PR's stored check state against
 // the target's live schema. It returns nil when the PR was refreshed or safely
-// skipped (closed, in-flight-owned, no longer managed, or superseded by a
-// racing write), and nil when a re-plan failure was durably failed closed. A
+// skipped (closed, in-flight-owned, changing no schema for the target, no
+// longer managed, or superseded by a racing write), and nil when a re-plan
+// failure was durably failed closed. A
 // returned error means the PR was neither refreshed nor failed closed, so the
 // request must be retried.
 func (h *Handler) refreshPRPlanForTarget(ctx context.Context, req *storage.MergeGateRequest, check *storage.Check) error {
@@ -673,6 +676,25 @@ func (h *Handler) refreshPRPlanForTarget(ctx context.Context, req *storage.Merge
 			"environment", req.Environment, "database_type", req.DatabaseType,
 			"database", req.DatabaseName, "merged", prInfo.Merged)
 		metrics.RecordMergeGatePROutcome(ctx, req.DatabaseName, req.Environment, mergeGateOutcomeSkippedPRClosed)
+		return nil
+	}
+
+	// A re-plan reads the database's schema from the PR's branch whether or
+	// not the PR changes it, so a PR that leaves the database alone would plan
+	// as reverting the apply that triggered this fan-out. Merging such a PR
+	// cannot change the database's schema, so it is left untouched.
+	changes, err := h.prChangesTarget(prCtx, client, req, repo, pr, prInfo)
+	if err != nil {
+		return fmt.Errorf("discover which databases %s#%d changes for merge gate (target %s/%s in %s, apply %s): %w",
+			repo, pr, req.DatabaseType, req.DatabaseName, req.Environment, req.ApplyIdentifier, err)
+	}
+	if !changes {
+		h.logger.Info("merge gate skipping PR that changes no schema for the target; merging it cannot change the database's schema",
+			"apply_id", req.ApplyIdentifier, "repo", repo, "pr", pr, "head_sha", prInfo.HeadSHA,
+			"environment", req.Environment, "database_type", req.DatabaseType,
+			"database", req.DatabaseName, "check_id", check.ID,
+			"check_conclusion", check.Conclusion)
+		metrics.RecordMergeGatePROutcome(ctx, req.DatabaseName, req.Environment, mergeGateOutcomeSkippedNoChange)
 		return nil
 	}
 
@@ -1009,6 +1031,44 @@ func (h *Handler) startMergeGateHeartbeat(ctx context.Context, req *storage.Merg
 		<-done
 		return heartbeatErr
 	}
+}
+
+// prChangesTarget reports whether the PR could change the merge gate request's
+// database: whether the files the PR proposes against the default branch touch
+// that database's schema or config. It uses the same discovery an auto-plan
+// uses to pick the databases it plans. A changed schema file or symlink that no
+// discovered config covers proves nothing either way, because a namespace of
+// the target can be a symlink to a directory outside every config, so such a
+// PR still counts as changing the target.
+func (h *Handler) prChangesTarget(ctx context.Context, client *ghclient.InstallationClient, req *storage.MergeGateRequest, repo string, pr int, prInfo *ghclient.PullRequestInfo) (bool, error) {
+	// The fan-out has no webhook delivery, so the discovery logs carry none.
+	discovery, err := h.readPRPlanDiscovery(ctx, client, repo, pr, prInfo, "merge_gate", "")
+	if err != nil {
+		return false, err
+	}
+	if checkDatabaseKeysForConfigs(discovery.managed)[newCheckDatabaseKey(req.DatabaseName, req.DatabaseType)] {
+		return true, nil
+	}
+	if outside := schemaPathsOutsideConfigs(discovery.files, discovery.discovered); len(outside) > 0 {
+		h.logger.Info("merge gate re-planning PR that changes schema files outside every config; a symlinked namespace of the target can read them",
+			"apply_id", req.ApplyIdentifier, "repo", repo, "pr", pr, "head_sha", prInfo.HeadSHA,
+			"environment", req.Environment, "database_type", req.DatabaseType,
+			"database", req.DatabaseName, "files", strings.Join(outside, ","))
+		return true, nil
+	}
+	return false, nil
+}
+
+// schemaPathsOutsideConfigs returns the changed schema paths, including changed
+// symlinks and the paths renames vacated, that no discovered config covers.
+func schemaPathsOutsideConfigs(files []ghclient.PRFile, configs []ghclient.DiscoveredConfig) []string {
+	var outside []string
+	for _, schemaPath := range ghclient.DiscoverySchemaPaths(files) {
+		if !schemaFileCoveredByConfig(schemaPath, configs) {
+			outside = append(outside, schemaPath)
+		}
+	}
+	return outside
 }
 
 // isMergeGateNotManagedError reports whether a schema discovery error is a
