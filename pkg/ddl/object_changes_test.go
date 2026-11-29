@@ -54,14 +54,14 @@ func TestTiDBObjectChanges(t *testing.T) {
 			want: ObjectChanges{Added: objs(idx("idx_created_at")), Referenced: objs(col("created_at"))},
 		},
 		{
-			name: "an index added without a name references the table",
+			name: "an index added without a name is recorded as unnamed",
 			stmt: "ALTER TABLE events ADD INDEX (created_at)",
-			want: ObjectChanges{Referenced: objs(tbl("events"), col("created_at"))},
+			want: ObjectChanges{Referenced: objs(col("created_at")), Unnamed: []SchemaObjectKind{ObjectIndex}},
 		},
 		{
 			name: "keys declared on an added column",
 			stmt: "ALTER TABLE events ADD COLUMN code int UNIQUE, ADD COLUMN id2 bigint PRIMARY KEY",
-			want: ObjectChanges{Added: objs(col("code"), col("id2"), idx("primary")), Referenced: objs(tbl("events"))},
+			want: ObjectChanges{Added: objs(col("code"), col("id2"), idx("primary")), Referenced: objs(col("code")), Unnamed: []SchemaObjectKind{ObjectIndex}},
 		},
 		{
 			name: "a column visibility change modifies that column",
@@ -178,7 +178,7 @@ func TestPostgresObjectChanges(t *testing.T) {
 			stmt: "CREATE TABLE orders (id bigint CONSTRAINT orders_pkey PRIMARY KEY, total int, CONSTRAINT total_positive CHECK (total > 0))",
 			want: ObjectChanges{
 				Added:      objs(tbl("orders"), col("id"), cons("orders_pkey"), col("total"), cons("total_positive")),
-				Referenced: objs(tbl("orders")),
+				Referenced: objs(col("id"), tbl("orders")),
 			},
 		},
 		{
@@ -192,19 +192,19 @@ func TestPostgresObjectChanges(t *testing.T) {
 			want: ObjectChanges{Added: objs(idx("idx_created_at")), Referenced: objs(col("created_at"), col("kind"))},
 		},
 		{
-			name: "an index created without a name references the table",
+			name: "an index created without a name is recorded as unnamed",
 			stmt: "CREATE INDEX ON events (created_at)",
-			want: ObjectChanges{Referenced: objs(tbl("events"), col("created_at"))},
+			want: ObjectChanges{Referenced: objs(col("created_at")), Unnamed: []SchemaObjectKind{ObjectIndex}},
 		},
 		{
 			name: "constraints declared on an added column",
 			stmt: "ALTER TABLE events ADD COLUMN code int NOT NULL UNIQUE, ADD COLUMN ref int CONSTRAINT fk_ref REFERENCES refs (id)",
-			want: ObjectChanges{Added: objs(col("code"), col("ref"), cons("fk_ref")), Referenced: objs(tbl("events"))},
+			want: ObjectChanges{Added: objs(col("code"), col("ref"), cons("fk_ref")), Referenced: objs(col("code"), col("ref")), Unnamed: []SchemaObjectKind{ObjectConstraint}},
 		},
 		{
-			name: "a table constraint added without a name references the table",
+			name: "a table constraint added without a name is recorded as unnamed",
 			stmt: "ALTER TABLE events ADD UNIQUE (ref)",
-			want: ObjectChanges{Referenced: objs(tbl("events"), col("ref"))},
+			want: ObjectChanges{Referenced: objs(col("ref")), Unnamed: []SchemaObjectKind{ObjectConstraint}},
 		},
 		{
 			name: "a partial index references the table its predicate reads",

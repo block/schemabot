@@ -157,7 +157,7 @@ type AttributedChangeData struct {
 // change an object the owner added, changed or built an index or constraint
 // on, put back an object the owner dropped, or drop the table itself. A change
 // that touches only objects the owner never did is this pull request's own,
-// so it is not attributed. Anything the match cannot read (an unresolved
+// so it is not attributed, even on a table the owner created. Anything the match cannot read (an unresolved
 // owner, unknown owner changes, a missing parser, or a statement that does not
 // parse) counts as undoing the owner's work, since over-attributing is the
 // safe direction.
@@ -213,11 +213,24 @@ func undoesOwnerWork(a AttributedChangeData, planned *ddl.ObjectChanges, column 
 	if slices.ContainsFunc(destroyed, isTableObject) {
 		return true
 	}
-	ownerBuilt := slices.Concat(owner.Added, owner.Modified, owner.Referenced)
-	if len(destroyed) > 0 && slices.ContainsFunc(ownerBuilt, isTableObject) {
+	if len(destroyed) > 0 && ownerReachesUnnamedColumns(owner) {
 		return true
 	}
+	if slices.ContainsFunc(destroyed, func(o ddl.SchemaObject) bool { return slices.Contains(owner.Unnamed, o.Kind) }) {
+		return true
+	}
+	ownerBuilt := slices.Concat(owner.Added, owner.Modified, owner.Referenced)
 	return sharesObject(destroyed, ownerBuilt) || sharesObject(change.Added, owner.Dropped)
+}
+
+// ownerReachesUnnamedColumns reports whether the owner's statements touched
+// columns they do not name: an index or check over an expression, or a change
+// to the table as a whole. Any column dropped or changed may be one of them.
+// A table the owner created is not one: its CREATE TABLE names every column
+// and key it built, so a later drop of a column it never had is not the
+// owner's work.
+func ownerReachesUnnamedColumns(owner ddl.ObjectChanges) bool {
+	return slices.ContainsFunc(slices.Concat(owner.Modified, owner.Referenced), isTableObject)
 }
 
 // narrowToColumn keeps only what a statement does to one column, and reports
