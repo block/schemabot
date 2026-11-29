@@ -240,9 +240,11 @@ func addMemberLint(group []templates.LintViolationData, member []*ternv1.LintVio
 // deploymentPlanGroups groups the rollout's members by the plan each would run,
 // one entry per distinct plan.
 //
-// Members are grouped on the plan fingerprint, which two members share exactly
-// when their plans are the same work — so a group can be described once and
-// attributed to all of its members without comparing every pair. Groups come out
+// Members are grouped on api.CatalogOnlyKey: the plan fingerprint, which two
+// members share exactly when their plans are the same work, together with the
+// catalog-only label of each change, which each member proves against its own
+// catalog — so a group can be described once and attributed to all of its
+// members without comparing every pair. Groups come out
 // in the rollout order of their first member, with the primary's group first:
 // the primary plan is the one an operator has already seen, and a fixed order
 // keeps a comment that is re-rendered on a later push from reshuffling under a

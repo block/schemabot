@@ -521,6 +521,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		}
 	}
 	sizeDroppedTables(ctx, pool, req.Database, result.Changes)
+	unlabelBlockedChanges(result.Changes)
 	result.NoChanges = len(result.Changes) == 0
 	result.PlanID = engine.NewPlanID()
 	return result, nil
@@ -1405,6 +1406,21 @@ func blockAbsentTableDependents(changes []engine.TableChange, tiers []preflight.
 	}
 }
 
+// unlabelBlockedChanges clears CatalogOnly on every change a gate blocked.
+// The privilege, size and missing-table gates run after tableChanges set the
+// field, so a step proven catalog-only can still end up blocked. A blocked
+// change runs nowhere, so the plan never reports it catalog-only.
+func unlabelBlockedChanges(schemaChanges []engine.SchemaChange) {
+	for i := range schemaChanges {
+		changes := schemaChanges[i].TableChanges
+		for j := range changes {
+			if changes[j].ExecutionMode == engine.ExecutionModeBlocked {
+				changes[j].CatalogOnly = false
+			}
+		}
+	}
+}
+
 // blockExecutableChanges marks every still-executable change blocked with the
 // given reason, leaving changes that already carry a verdict untouched.
 func blockExecutableChanges(changes []engine.TableChange, reason string) {
@@ -1895,7 +1911,7 @@ func generatedExpressionRefusalReason(table, serverVersion string) string {
 		slog.Warn("server version unreadable; generated column refusal names the PostgreSQL 17 remedy only", "table", table, "server_version", serverVersion)
 	}
 	if ok && major < 17 {
-		change = fmt.Sprintf("drop the column and add it back with the new expression outside SchemaBot through a separately reviewed process, since PostgreSQL %d has no SET EXPRESSION", major)
+		change = fmt.Sprintf("drop the column and add it back with the new expression (PostgreSQL %d has no SET EXPRESSION) outside SchemaBot through a separately reviewed process", major)
 	}
 	return fmt.Sprintf("statement for table %s changes a stored generated column's expression, which rewrites every row under a lock that blocks reads and writes, so SchemaBot does not apply it; to keep the live expression, declare it in the schema file and re-plan; to change it, declare the live expression to apply the rest of the plan first, then %s and put the new expression back in the file", quoteName(table), change)
 }

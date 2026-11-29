@@ -1864,8 +1864,9 @@ acquired or released.
 A table change carries `"catalog_only": true` when the engine proved it
 touches only the catalog, so its cost does not grow with the table, such as a
 PostgreSQL `ADD COLUMN` with no default. `schemabot plan` and the PR comment
-both label it with the same SQL comment. A change the engine refuses gets no
-label, since it never runs:
+both label it with the same SQL comment, and a table whose every change
+carries it gets no size line. A change the engine refuses carries
+`"catalog_only": false` and no label, since it never runs:
 
 ```text
      ~ orders

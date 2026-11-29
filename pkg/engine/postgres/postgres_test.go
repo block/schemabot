@@ -431,7 +431,7 @@ func TestExecutionVerdictGeneratedExpressionChange(t *testing.T) {
 	}{
 		{serverVersion: "", change: "run this statement (PostgreSQL 17 or later) outside SchemaBot through a separately reviewed process"},
 		{serverVersion: "17.6 (Debian 17.6-1.pgdg13+1)", change: "run this statement (PostgreSQL 17 or later) outside SchemaBot through a separately reviewed process"},
-		{serverVersion: "16.14 (Debian 16.14-1.pgdg13+1)", change: "drop the column and add it back with the new expression outside SchemaBot through a separately reviewed process, since PostgreSQL 16 has no SET EXPRESSION"},
+		{serverVersion: "16.14 (Debian 16.14-1.pgdg13+1)", change: "drop the column and add it back with the new expression (PostgreSQL 16 has no SET EXPRESSION) outside SchemaBot through a separately reviewed process"},
 		{serverVersion: "not a version", change: "run this statement (PostgreSQL 17 or later) outside SchemaBot through a separately reviewed process"},
 	} {
 		t.Run(tt.serverVersion, func(t *testing.T) {
@@ -2415,4 +2415,20 @@ func TestTableChangesLabelsProvenCatalogOnlySteps(t *testing.T) {
 	assert.False(t, changes[1].CatalogOnly, "unproven")
 	assert.Equal(t, engine.ExecutionModeBlocked, changes[2].ExecutionMode)
 	assert.False(t, changes[2].CatalogOnly, "blocked steps carry no cost label")
+}
+
+// A step proven catalog-only that a later gate blocks, such as a missing
+// grant, is not reported catalog-only: a blocked change runs nowhere. A
+// step that still runs keeps the field.
+func TestUnlabelBlockedChangesClearsOnlyBlockedSteps(t *testing.T) {
+	changes := []engine.SchemaChange{{Namespace: "public", TableChanges: []engine.TableChange{
+		{Table: "users", DDL: "ALTER TABLE public.users ADD COLUMN note text", CatalogOnly: true},
+		{Table: "orders", DDL: "ALTER TABLE public.orders ADD COLUMN note text", CatalogOnly: true, ExecutionMode: engine.ExecutionModeBlocked},
+	}}}
+
+	unlabelBlockedChanges(changes)
+
+	assert.True(t, changes[0].TableChanges[0].CatalogOnly)
+	assert.False(t, changes[0].TableChanges[1].CatalogOnly)
+	assert.Equal(t, engine.ExecutionModeBlocked, changes[0].TableChanges[1].ExecutionMode)
 }
