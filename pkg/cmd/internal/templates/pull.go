@@ -9,8 +9,11 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/block/pg-sprite/pkg/statement"
+
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/glyph"
+	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/ui"
 )
 
@@ -40,28 +43,19 @@ func WritePullSchema(resp *apitypes.PullSchemaResponse) {
 	WriteBox(rows, "", nil)
 	writeTargetDivergence(resp)
 
+	// Every namespace's enum types print before any namespace's tables: a
+	// table can use an enum type from another namespace, and it can only be
+	// created after that type.
+	writePulledEnumTypes(resp)
+
 	for _, name := range sortedKeys(resp.Namespaces) {
 		ns := resp.Namespaces[name]
 		fmt.Println()
-		heading := fmt.Sprintf("-- Namespace %s — %d %s",
-			emphasis("`"+name+"`"), len(ns.Tables), ui.Pluralize("table", len(ns.Tables)))
-		if n := len(ns.EnumTypes); n > 0 {
-			heading += fmt.Sprintf(", %d %s", n, ui.Pluralize("enum type", n))
-		}
-		fmt.Println(annotation(heading))
+		fmt.Println(annotation(fmt.Sprintf("-- Namespace %s — %d %s",
+			emphasis("`"+name+"`"), len(ns.Tables), ui.Pluralize("table", len(ns.Tables)))))
 		writePulledLint(ns.Lint)
 		writePulledSkippedTables(ns.SkippedTables)
-
-		// Enum types print first: a table whose column uses one can only be
-		// created after it, so the output stays runnable as written.
-		for _, enumType := range sortedKeys(ns.EnumTypes) {
-			fmt.Println()
-			stmt := terminateStatement(ns.EnumTypes[enumType])
-			if ui.Colors {
-				stmt = FormatSQL(stmt)
-			}
-			fmt.Println(stmt)
-		}
+		writeNamespaceContext(resp.Type, name)
 
 		for _, table := range sortedKeys(ns.Tables) {
 			fmt.Println()
@@ -82,6 +76,47 @@ func WritePullSchema(resp *apitypes.PullSchemaResponse) {
 			fmt.Println(body)
 		}
 	}
+}
+
+// writePulledEnumTypes prints each namespace's enum types under a heading of
+// their own, in namespace order. A pulled type is named without its
+// namespace, as its schema file is, so each section first sets the
+// namespace the statements run in.
+func writePulledEnumTypes(resp *apitypes.PullSchemaResponse) {
+	for _, name := range sortedKeys(resp.Namespaces) {
+		enumTypes := resp.Namespaces[name].EnumTypes
+		if len(enumTypes) == 0 {
+			continue
+		}
+		fmt.Println()
+		fmt.Println(annotation(fmt.Sprintf("-- Namespace %s — %d %s",
+			emphasis("`"+name+"`"), len(enumTypes), ui.Pluralize("enum type", len(enumTypes)))))
+		writeNamespaceContext(resp.Type, name)
+		for _, enumType := range sortedKeys(enumTypes) {
+			fmt.Println()
+			stmt := terminateStatement(enumTypes[enumType])
+			if ui.Colors {
+				stmt = FormatSQL(stmt)
+			}
+			fmt.Println(stmt)
+		}
+	}
+}
+
+// writeNamespaceContext prints the statement that makes namespace the one the
+// unqualified statements below it run in. A PostgreSQL pull names its types
+// and tables without their schema, as their schema files do, so without it
+// two namespaces' sections would create into one schema. Other engines print
+// nothing.
+func writeNamespaceContext(databaseType, namespace string) {
+	if databaseType != storage.DatabaseTypePostgres {
+		return
+	}
+	stmt := "SET search_path TO " + statement.QuoteIdent(namespace) + ";"
+	if ui.Colors {
+		stmt = FormatSQL(stmt)
+	}
+	fmt.Println(stmt)
 }
 
 // divergenceLabels phrases each difference for a reader looking at the schema

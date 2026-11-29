@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/glyph"
@@ -71,9 +72,10 @@ func TestWritePullSchema_RendersSchemaAsExecutableSQL(t *testing.T) {
 }
 
 // A PostgreSQL pull that carries enum types counts them in the summary box and
-// the namespace heading, and prints each CREATE TYPE before the tables, so a
-// table whose column uses the type can be created after it when the output
-// runs as written.
+// prints them in a section of their own, ahead of the namespace's tables, so
+// a table whose column uses a type can be created after it when the output
+// runs as written. Each section first sets the namespace its unqualified
+// statements run in.
 func TestWritePullSchema_RendersEnumTypesBeforeTables(t *testing.T) {
 	setColors(t, false)
 	out := captureStdout(t, func() {
@@ -85,11 +87,11 @@ func TestWritePullSchema_RendersEnumTypesBeforeTables(t *testing.T) {
 			Namespaces: map[string]*apitypes.PulledNamespace{
 				"app": {
 					Tables: map[string]string{
-						"orders": "CREATE TABLE app.orders (id bigint NOT NULL, status app.order_status NOT NULL);\n",
+						"orders": "CREATE TABLE orders (id bigint NOT NULL, status order_status NOT NULL);\n",
 					},
 					EnumTypes: map[string]string{
-						"order_status": "CREATE TYPE app.order_status AS ENUM ('pending', 'shipped');\n",
-						"currency":     "CREATE TYPE app.currency AS ENUM ('usd', 'eur')\n",
+						"order_status": "CREATE TYPE order_status AS ENUM ('pending', 'shipped');\n",
+						"currency":     "CREATE TYPE currency AS ENUM ('usd', 'eur')\n",
 					},
 				},
 			},
@@ -97,15 +99,102 @@ func TestWritePullSchema_RendersEnumTypesBeforeTables(t *testing.T) {
 	})
 
 	assert.Contains(t, out, "Enum types:")
-	assert.Contains(t, out, "-- Namespace `app` — 1 table, 2 enum types\n")
-	assert.Contains(t, out, "CREATE TYPE app.currency AS ENUM ('usd', 'eur');\n",
+	assert.Contains(t, out, "-- Namespace `app` — 2 enum types\nSET search_path TO app;\n")
+	assert.Contains(t, out, "-- Namespace `app` — 1 table\nSET search_path TO app;\n")
+	assert.Contains(t, out, "CREATE TYPE currency AS ENUM ('usd', 'eur');\n",
 		"a missing terminator is added")
-	assert.Contains(t, out, "CREATE TYPE app.order_status AS ENUM ('pending', 'shipped');\n")
+	assert.Contains(t, out, "CREATE TYPE order_status AS ENUM ('pending', 'shipped');\n")
 	assert.NotContains(t, out, ");;", "an existing terminator must not be doubled")
-	assert.Less(t, strings.Index(out, "CREATE TYPE app.currency"), strings.Index(out, "CREATE TYPE app.order_status"),
+	assert.Less(t, strings.Index(out, "CREATE TYPE currency"), strings.Index(out, "CREATE TYPE order_status"),
 		"enum types render in name order")
-	assert.Less(t, strings.Index(out, "CREATE TYPE app.order_status"), strings.Index(out, "CREATE TABLE app.orders"),
+	assert.Less(t, strings.Index(out, "CREATE TYPE order_status"), strings.Index(out, "CREATE TABLE orders"),
 		"enum types render before the tables that use them")
+}
+
+// A table may use an enum type kept in another namespace, including one that
+// sorts after its own. Every namespace's enum types print before any table,
+// so the type exists by the time the table that uses it is created.
+func TestWritePullSchema_RendersEveryNamespacesEnumTypesBeforeAnyTable(t *testing.T) {
+	setColors(t, false)
+	out := captureStdout(t, func() {
+		WritePullSchema(&apitypes.PullSchemaResponse{
+			Database:   "orders-db",
+			Type:       "postgres",
+			TableCount: 2,
+			Namespaces: map[string]*apitypes.PulledNamespace{
+				"app": {Tables: map[string]string{
+					"orders": "CREATE TABLE orders (id bigint NOT NULL, state billing.invoice_state NOT NULL);\n",
+				}},
+				"billing": {
+					Tables:    map[string]string{"invoices": "CREATE TABLE invoices (id bigint NOT NULL);\n"},
+					EnumTypes: map[string]string{"invoice_state": "CREATE TYPE invoice_state AS ENUM ('open', 'paid');\n"},
+				},
+			},
+		})
+	})
+
+	enumType := strings.Index(out, "CREATE TYPE invoice_state")
+	require.NotEqual(t, -1, enumType)
+	assert.Less(t, strings.Index(out, "SET search_path TO billing;"), enumType,
+		"the type is created in its own namespace")
+	assert.Less(t, enumType, strings.Index(out, "CREATE TABLE orders"),
+		"the type in billing renders before the table in app that uses it")
+	assert.Less(t, enumType, strings.Index(out, "CREATE TABLE invoices"))
+}
+
+// Two namespaces may each keep an enum type of the same name. Each section
+// sets its own namespace before its unqualified statements, so the two types
+// are created in their own schemas rather than colliding in one.
+func TestWritePullSchema_SetsTheNamespaceOfEachSection(t *testing.T) {
+	setColors(t, false)
+	out := captureStdout(t, func() {
+		WritePullSchema(&apitypes.PullSchemaResponse{
+			Database:   "orders-db",
+			Type:       "postgres",
+			TableCount: 2,
+			Namespaces: map[string]*apitypes.PulledNamespace{
+				"app": {
+					Tables:    map[string]string{"orders": "CREATE TABLE orders (id bigint NOT NULL, state status NOT NULL);\n"},
+					EnumTypes: map[string]string{"status": "CREATE TYPE status AS ENUM ('pending', 'shipped');\n"},
+				},
+				"Billing": {
+					Tables:    map[string]string{"invoices": "CREATE TABLE invoices (id bigint NOT NULL, state status NOT NULL);\n"},
+					EnumTypes: map[string]string{"status": "CREATE TYPE status AS ENUM ('open', 'paid');\n"},
+				},
+			},
+		})
+	})
+
+	assert.Equal(t, []string{
+		`SET search_path TO "Billing";`,
+		"CREATE TYPE status AS ENUM ('open', 'paid');",
+		"SET search_path TO app;",
+		"CREATE TYPE status AS ENUM ('pending', 'shipped');",
+		`SET search_path TO "Billing";`,
+		"CREATE TABLE invoices (id bigint NOT NULL, state status NOT NULL);",
+		"SET search_path TO app;",
+		"CREATE TABLE orders (id bigint NOT NULL, state status NOT NULL);",
+	}, sqlStatements(out), "each statement runs in the namespace it was pulled from; a name that needs quoting is quoted")
+}
+
+// A MySQL pull names each table without its database too, but sets no
+// namespace: the search path is a PostgreSQL statement.
+func TestWritePullSchema_SetsNoSearchPathOutsidePostgres(t *testing.T) {
+	setColors(t, false)
+	out := captureStdout(t, func() { WritePullSchema(pullSchemaPreviewResponse()) })
+	assert.NotContains(t, out, "search_path")
+}
+
+// sqlStatements returns the lines of a rendered pull that begin a SQL
+// statement, leaving out the summary box, comments, and blank lines.
+func sqlStatements(out string) []string {
+	var statements []string
+	for line := range strings.SplitSeq(out, "\n") {
+		if strings.HasPrefix(line, "SET ") || strings.HasPrefix(line, "CREATE ") {
+			statements = append(statements, line)
+		}
+	}
+	return statements
 }
 
 // A pull with no enum types shows neither the box row nor the heading suffix.
@@ -117,12 +206,13 @@ func TestWritePullSchema_OmitsEnumTypesWhenNone(t *testing.T) {
 			Type:       "postgres",
 			TableCount: 1,
 			Namespaces: map[string]*apitypes.PulledNamespace{
-				"app": {Tables: map[string]string{"orders": "CREATE TABLE app.orders (id bigint NOT NULL);\n"}},
+				"app": {Tables: map[string]string{"orders": "CREATE TABLE orders (id bigint NOT NULL);\n"}},
 			},
 		})
 	})
 
 	assert.NotContains(t, out, "Enum types")
+	assert.NotContains(t, out, "enum type")
 	assert.Contains(t, out, "-- Namespace `app` — 1 table\n")
 }
 
