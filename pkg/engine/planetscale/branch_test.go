@@ -3,6 +3,7 @@ package planetscale
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -863,7 +864,7 @@ func TestVerifyBranchMatchesDesiredWithRetry_TransientVSchemaReadErrors(t *testi
 	t.Run("retryable API error that never clears fails after the transient bound", func(t *testing.T) {
 		client := &transientVSchemaClient{always: &ps.Error{Code: ps.ErrRetry}}
 		err := validate(client)
-		require.ErrorContains(t, err, "branch schema still not validated after 18 attempts")
+		require.ErrorContains(t, err, fmt.Sprintf("branch schema still not validated after %d attempts", branchValidationAttempts))
 		assert.Equal(t, branchValidationAttempts, client.reads)
 	})
 
@@ -876,7 +877,7 @@ func TestVerifyBranchMatchesDesiredWithRetry_TransientVSchemaReadErrors(t *testi
 	t.Run("VSchema difference that never clears fails after the transient bound", func(t *testing.T) {
 		client := &laggingVSchemaClient{notFoundReads: branchValidationAttempts + 1, vschema: &ps.VSchema{Raw: desiredVSchema}, existing: []string{"commerce"}}
 		err := validate(client)
-		require.ErrorContains(t, err, "branch schema still not validated after 18 attempts")
+		require.ErrorContains(t, err, fmt.Sprintf("branch schema still not validated after %d attempts", branchValidationAttempts))
 		require.ErrorIs(t, err, errVSchemaDifference)
 		assert.Equal(t, branchValidationAttempts, client.reads)
 	})
