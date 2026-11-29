@@ -41,6 +41,10 @@ func TestMain(m *testing.M) {
 					return fmt.Errorf("unexpected runtime directory")
 				}
 			}
+			if strings.HasPrefix(string(data), "fail:") {
+				fmt.Fprintln(os.Stderr, "loading configuration")
+				return fmt.Errorf("parse config file: %s", strings.TrimPrefix(string(data), "fail:"))
+			}
 			if string(data) == "starting" {
 				<-ctx.Done()
 				return nil
@@ -79,7 +83,7 @@ func TestMain(m *testing.M) {
 			return server.Close()
 		})
 		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
+			fmt.Fprintln(os.Stderr, "Error: "+err.Error())
 			os.Exit(1)
 		}
 		os.Exit(0)
@@ -275,4 +279,25 @@ func TestEnsureWaitsForTransientDegradation(t *testing.T) {
 	status, err := manager.Status(ctx)
 	require.NoError(t, err)
 	require.Equal(t, connection.Generation, status.Generation)
+}
+
+// A child that exits before it is ready, such as on a configuration file it
+// cannot parse, is reported with the reason it gave, so the reader does not
+// have to open the runtime log to learn it. The log keeps every start's
+// output, and the report names only the failed start's own reason.
+func TestEnsureReportsWhyTheRuntimeExitedDuringStartup(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.Chmod(dir, 0700))
+	binary, err := os.Executable()
+	require.NoError(t, err)
+	manager := Manager{Dir: dir, Binary: binary, Version: "test"}
+	ctx, cancel := context.WithTimeout(t.Context(), testDeadline)
+	defer cancel()
+
+	for _, field := range []string{"first_field", "validate_max_duration"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "runtime.yaml"), []byte("fail:field "+field+" not found"), 0600))
+		_, err = manager.Ensure(ctx)
+		require.Error(t, err)
+		assert.Equal(t, "local runtime exited during startup: parse config file: field "+field+" not found (full log: "+filepath.Join(dir, "runtime.log")+")", err.Error())
+	}
 }

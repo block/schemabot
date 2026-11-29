@@ -56,3 +56,24 @@ func TestEngineRefusesATargetBehindATransactionPooler(t *testing.T) {
 		require.NoError(t, err)
 	})
 }
+
+// A session-mode PgBouncer gives each client connection one backend for its
+// lifetime, so the session settings stay where SchemaBot set them. Once its
+// ignore_startup_parameters lists the settings SchemaBot sends at login, a
+// target reached through it plans and pulls like a direct connection.
+func TestEnginePlansAndPullsATargetBehindASessionPooler(t *testing.T) {
+	const database = "session_pooled_target"
+	pooledDSN, _ := testutil.StartPostgresBehindPgBouncerIgnoring(t, database, testutil.PgBouncerSessionPooling,
+		"extra_float_digits,lock_timeout,statement_timeout")
+	files := schema.SchemaFiles{"public": {Files: map[string]string{"accounts.sql": "CREATE TABLE accounts (id bigint PRIMARY KEY);"}}}
+
+	plan, err := New().Plan(t.Context(), &engine.PlanRequest{Database: database, SchemaFiles: files, Credentials: &engine.Credentials{DSN: pooledDSN}})
+	require.NoError(t, err)
+	require.Len(t, plan.Changes, 1)
+	require.Len(t, plan.Changes[0].TableChanges, 1)
+	assert.Equal(t, "accounts", plan.Changes[0].TableChanges[0].Table)
+
+	_, err = NewForTarget(0, 0, database, &engine.Credentials{DSN: pooledDSN}).PullSchema(t.Context(),
+		&ternv1.PullSchemaRequest{Database: database, Type: "postgres", Environment: "test", Namespace: "public"})
+	require.NoError(t, err)
+}
