@@ -50,6 +50,14 @@ func newMergeGateSkipHarness(t *testing.T, dbName, configDatabase string) *merge
 // own changes.
 func newMergeGateSkipHarnessWithPRFiles(t *testing.T, dbName, configDatabase string, prFiles []*gh.CommitFile) *mergeGateSkipHarness {
 	t.Helper()
+	return newMergeGateSkipHarnessInRepository(t, dbName, configDatabase, prFiles, nil)
+}
+
+// newMergeGateSkipHarnessInRepository is newMergeGateSkipHarnessWithPRFiles in
+// a repository that also holds otherFiles outside the schema directory, at a
+// different blob on the PR's branch than on the default branch.
+func newMergeGateSkipHarnessInRepository(t *testing.T, dbName, configDatabase string, prFiles []*gh.CommitFile, otherFiles []string) *mergeGateSkipHarness {
+	t.Helper()
 	clearMergeGateRequests(t)
 	svc := setupE2EService(t, dbName)
 
@@ -62,7 +70,8 @@ func newMergeGateSkipHarnessWithPRFiles(t *testing.T, dbName, configDatabase str
 	schemaFiles := map[string]string{
 		"users.sql": "CREATE TABLE `users` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `name` varchar(255) NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;",
 	}
-	github := setupFakeGitHubForPlanWithPRFiles(t, mux, schemaFiles, fmt.Sprintf("database: %s\ntype: mysql\n", configDatabase), configDatabase, prFiles)
+	configs := map[string]string{"schema/schemabot.yaml": fmt.Sprintf("database: %s\ntype: mysql\n", configDatabase)}
+	github := setupFakeGitHubForPlanInRepository(t, mux, schemaFiles, configs, configDatabase, prFiles, otherFiles)
 
 	seeded := seedRefreshTargetCheck(t, svc, 1, "staging", dbName,
 		checkStatusCompleted, checkConclusionSuccess, "planned before the schema change")
@@ -150,6 +159,26 @@ func TestE2EMergeGateLeavesPRThatNoLongerChangesTheSchemaGreen(t *testing.T) {
 	assert.Contains(t, logs, "merge gate skipping PR that changes no schema for the target")
 	assert.NotContains(t, logs, "merge gate re-planned")
 	m.assertCheckUntouched(t)
+	assert.Equal(t, storage.MergeGateCompleted, finished.State)
+}
+
+// A namespace of the target can be a symlink to a directory outside every
+// config, such as schema/shard_001 pointing at canonical/shard. A PR that only
+// edits canonical/shard/orders.sql finds no config by walking up from that
+// file, yet it can change the target's schema. Discovery cannot rule the
+// target out, so the PR is re-planned rather than left on its passing check.
+func TestE2EMergeGateReplansPRThatChangesSchemaFilesOutsideEveryConfig(t *testing.T) {
+	const canonical = "canonical/shard/orders.sql"
+	canonicalOnly := []*gh.CommitFile{{Filename: new(canonical), Status: new("modified"), Additions: new(1), Deletions: new(1)}}
+	m := newMergeGateSkipHarnessInRepository(t, "webhook_mergegate_outside", "webhook_mergegate_outside", canonicalOnly, []string{canonical})
+
+	finished := m.drain(t, 91000109)
+
+	logs := m.logs.String()
+	assert.Contains(t, logs, "merge gate re-planning PR that changes schema files outside every config")
+	assert.Contains(t, logs, canonical)
+	assert.NotContains(t, logs, "merge gate skipping PR that changes no schema for the target")
+	assert.Contains(t, logs, "merge gate re-planned")
 	assert.Equal(t, storage.MergeGateCompleted, finished.State)
 }
 

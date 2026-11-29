@@ -18,6 +18,7 @@ import (
 	"os"
 	"runtime/debug"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -1031,17 +1032,42 @@ func (h *Handler) startMergeGateHeartbeat(ctx context.Context, req *storage.Merg
 	}
 }
 
-// prChangesTarget reports whether the PR's own plan would cover the merge gate
-// request's database: whether the files the PR proposes against the default
-// branch touch that database's schema or config. It uses the same discovery an
-// auto-plan uses to pick the databases it plans.
+// prChangesTarget reports whether the PR could change the merge gate request's
+// database: whether the files the PR proposes against the default branch touch
+// that database's schema or config. It uses the same discovery an auto-plan
+// uses to pick the databases it plans. A changed schema file or symlink that no
+// discovered config covers proves nothing either way, because a namespace of
+// the target can be a symlink to a directory outside every config, so such a
+// PR still counts as changing the target.
 func (h *Handler) prChangesTarget(ctx context.Context, client *ghclient.InstallationClient, req *storage.MergeGateRequest, repo string, pr int, prInfo *ghclient.PullRequestInfo) (bool, error) {
 	// The fan-out has no webhook delivery, so the discovery logs carry none.
 	discovery, err := h.readPRPlanDiscovery(ctx, client, repo, pr, prInfo, "merge_gate", "")
 	if err != nil {
 		return false, err
 	}
-	return checkDatabaseKeysForConfigs(discovery.managed)[newCheckDatabaseKey(req.DatabaseName, req.DatabaseType)], nil
+	if checkDatabaseKeysForConfigs(discovery.managed)[newCheckDatabaseKey(req.DatabaseName, req.DatabaseType)] {
+		return true, nil
+	}
+	if outside := schemaPathsOutsideConfigs(discovery.files, discovery.discovered); len(outside) > 0 {
+		h.logger.Info("merge gate re-planning PR that changes schema files outside every config; a symlinked namespace of the target can read them",
+			"apply_id", req.ApplyIdentifier, "repo", repo, "pr", pr, "head_sha", prInfo.HeadSHA,
+			"environment", req.Environment, "database_type", req.DatabaseType,
+			"database", req.DatabaseName, "files", strings.Join(outside, ","))
+		return true, nil
+	}
+	return false, nil
+}
+
+// schemaPathsOutsideConfigs returns the changed schema paths, including changed
+// symlinks and the paths renames vacated, that no discovered config covers.
+func schemaPathsOutsideConfigs(files []ghclient.PRFile, configs []ghclient.DiscoveredConfig) []string {
+	var outside []string
+	for _, schemaPath := range ghclient.DiscoverySchemaPaths(files) {
+		if !schemaFileCoveredByConfig(schemaPath, configs) {
+			outside = append(outside, schemaPath)
+		}
+	}
+	return outside
 }
 
 // isMergeGateNotManagedError reports whether a schema discovery error is a
