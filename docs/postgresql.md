@@ -221,6 +221,7 @@ If your tables belong to a dedicated owner role, read
 | Dropping a column, or a column's `NOT NULL` | Runs after you approve it with `--allow-unsafe`, and the plan names the column. A dropped column's values are deleted, and reverting the file does not bring them back. A dropped `NOT NULL` lets the column hold `NULL`, so putting it back means fixing those rows first. See [Dropping a column or constraint](#dropping-a-column-or-constraint) |
 | Renaming a column in the schema file | Plans as a drop of the old column and an add of the new one, so the old column's values are deleted. To keep them, add the new column, copy the values, and drop the old column in a later change. See [Renaming a column or table](pre-merge-workflow.md#renaming-a-column-or-table) |
 | A table with no schema file, or a deleted file | Runs as `DROP TABLE` after you approve it with `--allow-unsafe`, as on MySQL. Archive tables and `ignore_tables` entries are left alone. See [Tables with no schema file](#tables-with-no-schema-file) |
+| A change to a column a trigger reads, or to a table a subscription writes | Runs after you approve it with `--allow-unsafe`, because the apply succeeds and writes start failing afterwards. Changes whose safety depends on something the plan cannot see carry a warning instead. See [Triggers and logical replication](#triggers-and-logical-replication) |
 
 Once a statement holds its lock, it runs until it commits or its timeout ends
 it; it cannot be paused. A cancel ends an index build while it runs, a step
@@ -900,6 +901,40 @@ that drop cannot run there from that plan.
 **After upgrading.** Plans approved before SchemaBot recorded these objects
 have no record, so their drops are refused. That includes an apply still
 running during the upgrade. Plan again and apply the new plan.
+
+### Triggers and logical replication
+
+PostgreSQL lets some changes run even though they break something outside the
+table. The plan names each of them.
+
+These need `--allow-unsafe`, because the apply succeeds and writes start
+failing afterwards:
+
+| Change | What breaks | What to do |
+|---|---|---|
+| Changes a column that a PL/pgSQL trigger function reads as `NEW.column` or `OLD.column` | PostgreSQL records no dependency for that read, so the trigger fails on every row it fires on | Change the trigger function first |
+| Changes a table a subscription writes so it cannot take what the publisher still sends | The subscription stops at the publisher's next change for the table and retries it in a loop. The publisher keeps WAL until it catches up | The step the plan names for the change, below |
+
+Which side changes first depends on the change:
+
+| Change on the subscriber | What to do |
+|---|---|
+| Drops a column | Drop it on the publisher first, or take it out of the publication |
+| Changes a column's type | Change it here first only if the new type accepts every value the publisher sends, as a wider type does. Otherwise change it on the publisher first |
+| Makes a column `NOT NULL` | Make it `NOT NULL` on the publisher first |
+| Adds a `NOT NULL` column with no `DEFAULT` | Give it a `DEFAULT`, or add it without `NOT NULL` and set `NOT NULL` once the publisher sends it |
+| Drops the index or constraint the replica identity uses | Point `REPLICA IDENTITY` at another unique index first, unless the publisher sends whole rows |
+| Renames the table or a column, or moves the table to another schema | Pause writes on the publisher until the subscription catches up, then make the change on both sides |
+
+These carry a warning, because whether they are safe depends on something the
+plan cannot see:
+
+| Change | Warning |
+|---|---|
+| Changes a column of a table whose trigger function SchemaBot cannot read for it, such as one in another language or one that runs dynamic SQL | Read the trigger function before applying |
+| Adds a unique, primary key, or `CHECK` rule to a table a subscription writes | A row the publisher sends later can break the rule and stop replication at that row. Add the same rule on the publisher first |
+| Adds a column that a publication sends, while a `pgoutput` slot may read it | A subscriber that does not have the column yet stops at the first change that carries it. Add the column on each subscriber first |
+| Creates a table that a publication sends, while a `pgoutput` slot may read it | Create the table on each subscriber first, apply, then run `ALTER SUBSCRIPTION ... REFRESH PUBLICATION` on each subscriber |
 
 ### Tables with no schema file
 
