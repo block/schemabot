@@ -98,6 +98,18 @@ func (e *Engine) CompareSchemaFileChange(ctx context.Context, req *ternv1.Compar
 	}
 	defer closePool()
 
+	// The plan resolves each file's unqualified names against the target's
+	// extension schemas, so every version of the file is replayed the same
+	// way: a name the plan finds is found here too.
+	extensions, err := targetExtensionSchemas(ctx, pool, comparisonSchema)
+	if err != nil {
+		return nil, fmt.Errorf("compare PostgreSQL schema file for database %q: %w", e.pullDatabase, err)
+	}
+	for i := range desired {
+		if desired[i], err = desired[i].WithExtensionSchemas(extensions...); err != nil {
+			return nil, fmt.Errorf("compare PostgreSQL schema file for database %q: resolve table %s at the %s against extension schemas %v: %w", e.pullDatabase, table, files[i].name, extensions, err)
+		}
+	}
 	var models [len(files)]schemadiff.Model
 	for i, d := range desired {
 		// The schema sets the scratch search path the file's statements

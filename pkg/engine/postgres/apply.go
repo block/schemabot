@@ -120,6 +120,11 @@ const (
 )
 
 type nativeApply struct {
+	// extensionSchemas are the extension schemas the plan resolved the
+	// table file's unqualified names against. An apply that rebuilds the
+	// table from its file confirms the target still has exactly these, then
+	// resolves against them.
+	extensionSchemas []string
 	rowSecurity      *pgstatement.DesiredWithRowSecurity
 	reviewedSecurity []string
 	// createsTable marks a row security apply that creates its table, in
@@ -332,6 +337,21 @@ func validateOptimisticApply(req *engine.ApplyRequest) (nativeApply, error) {
 		return nativeApply{}, fmt.Errorf("apply PostgreSQL database %q: native-safe increment requires exactly one planned change", req.Database)
 	}
 	tc := req.Changes[0].TableChanges[0]
+	extensions, err := plannedExtensionSchemas(tc)
+	if err != nil {
+		slog.Warn("PostgreSQL apply admission could not read the plan's extension schemas", "database", req.Database, "table", tc.Table, "error", err)
+		return nativeApply{}, fmt.Errorf("apply PostgreSQL table %q: the plan's record of its extension schemas is unreadable; re-plan", tc.Table)
+	}
+	change, err := validateOptimisticShape(req, tc)
+	if err != nil {
+		return nativeApply{}, err
+	}
+	change.extensionSchemas = extensions
+	return change, nil
+}
+
+// validateOptimisticShape admits the one planned change by its shape.
+func validateOptimisticShape(req *engine.ApplyRequest, tc engine.TableChange) (nativeApply, error) {
 	if operation, err := pgstatement.ParseRowSecurityChange(tc.DDL); err == nil {
 		return validateRowSecurityApply(req, operation)
 	}
@@ -764,6 +784,11 @@ func classifyApplyFailure(err error, table string, validates *schemadiff.Constra
 	}
 	if detail, ok := missingGrantDetail(err, table); ok {
 		return applyFailure{detail: detail, retryable: true}
+	}
+	// The target's extension schemas stay changed until someone changes the
+	// search_path back or re-plans, so a retry meets the same refusal.
+	if changed, ok := errors.AsType[*extensionSchemasChangedError](err); ok {
+		return applyFailure{detail: sanitizeReasonText(changed.Error())}
 	}
 	// A trigger or function in the database that raises on the statement,
 	// such as an event trigger a DBA installed to guard DDL, raises again on
@@ -2487,11 +2512,13 @@ func executeOptimistic(ctx context.Context, conn targetConn, change nativeApply,
 
 	if change.rowSecurity != nil {
 		// The plan resolved the file's names against the target's extension
-		// schemas, and the reviewed statements carry them, so the apply
-		// resolves them the same way.
-		widened, err := withTargetExtensionSchemasRLS(ctx, pool, change.namespace, *change.rowSecurity)
-		if err != nil {
+		// schemas, so the apply resolves them against the same ones.
+		if err := confirmExtensionSchemasUnchanged(ctx, pool, change.namespace, change.table, change.extensionSchemas); err != nil {
 			return fmt.Errorf("apply table %q.%q with its row security: %w", change.namespace, change.table, err)
+		}
+		widened, err := change.rowSecurity.WithExtensionSchemas(change.extensionSchemas...)
+		if err != nil {
+			return fmt.Errorf("apply table %q.%q with its row security: resolve against extension schemas %v: %w", change.namespace, change.table, change.extensionSchemas, err)
 		}
 		change.rowSecurity = &widened
 	}
@@ -2821,10 +2848,13 @@ func executeCreate(ctx context.Context, pool *pgxpool.Pool, change nativeApply, 
 		return fmt.Errorf("parse planned CREATE TABLE for table %q: %w", change.table, err)
 	}
 	// The plan resolved the file's unqualified names against the target's
-	// extension schemas, so the create resolves them the same way.
-	desired, err = withTargetExtensionSchemas(ctx, pool, change.namespace, desired)
-	if err != nil {
+	// extension schemas, so the create resolves them against the same ones.
+	if err := confirmExtensionSchemasUnchanged(ctx, pool, change.namespace, change.table, change.extensionSchemas); err != nil {
 		return fmt.Errorf("create table %q: %w", change.table, err)
+	}
+	desired, err = desired.WithExtensionSchemas(change.extensionSchemas...)
+	if err != nil {
+		return fmt.Errorf("create table %q: resolve against extension schemas %v: %w", change.table, change.extensionSchemas, err)
 	}
 	role, err := preflight.CheckCreatePrivilegesAs(ctx, pool, change.namespace, tableOwner)
 	if err != nil {

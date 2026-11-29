@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/engine"
+	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/testutil"
 )
@@ -92,4 +93,64 @@ func TestEngineLeavesAnExtensionOffTheSearchPathUnresolved(t *testing.T) {
 	refusal, ok := errors.AsType[*engine.PlanRefusedError](err)
 	require.True(t, ok, "want a refusal, got %v", err)
 	assert.Contains(t, refusal.Error(), `type "hstore" does not exist`)
+}
+
+// A new table's reviewed CREATE reads the same whatever its unqualified names
+// bind to, so the plan records the extension schemas it resolved them
+// against. When the target's search_path reaches different ones by the time
+// the apply runs, here a schema put ahead of the one the plan used, the
+// apply refuses and creates nothing, asking for a re-plan.
+func TestEngineApplyRefusesWhenTheExtensionSchemasChangedSinceThePlan(t *testing.T) {
+	const database = "extension_path_changed"
+	dsn, db := testutil.StartPostgres(t, database)
+	_, err := db.ExecContext(t.Context(), `
+		CREATE SCHEMA extensions;
+		CREATE SCHEMA more;
+		CREATE EXTENSION hstore SCHEMA extensions;
+		CREATE EXTENSION citext SCHEMA more;
+		ALTER DATABASE extension_path_changed SET search_path = "$user", public, extensions`)
+	require.NoError(t, err)
+
+	files := schema.SchemaFiles{"public": {Files: map[string]string{"notes.sql": "CREATE TABLE notes (id bigint PRIMARY KEY, tags hstore);"}}}
+	eng := New()
+	plan, err := eng.Plan(t.Context(), &engine.PlanRequest{Database: database, SchemaFiles: files, Credentials: &engine.Credentials{DSN: dsn}})
+	require.NoError(t, err)
+	require.Len(t, plan.Changes, 1)
+	require.Len(t, plan.Changes[0].TableChanges, 1)
+	assert.Equal(t, `["extensions"]`, plan.Changes[0].TableChanges[0].Metadata[extensionSchemasMetadataKey])
+
+	_, err = db.ExecContext(t.Context(), `ALTER DATABASE extension_path_changed SET search_path = "$user", public, more, extensions`)
+	require.NoError(t, err)
+	outcomes := applyPlannedSteps(t, eng, dsn, plan)
+	require.Len(t, outcomes, 1)
+	assert.Equal(t, engine.StateFailed, outcomes[0].State)
+	assert.Contains(t, outcomes[0].ErrorMessage, "against the extension schemas extensions, but the target's search_path now reaches more, extensions; re-plan")
+
+	var exists bool
+	require.NoError(t, db.QueryRowContext(t.Context(), `SELECT pg_catalog.to_regclass('public.notes') IS NOT NULL`).Scan(&exists))
+	assert.False(t, exists, "the refused apply creates nothing")
+}
+
+// The approval comparison replays every version of a file the way the plan
+// does, so a file that names an extension's type unqualified compares on its
+// statements rather than failing to run and counting as changed.
+func TestEngineCompareSchemaFileChangeResolvesExtensionNames(t *testing.T) {
+	const database = "extension_compare"
+	dsn, db := testutil.StartPostgres(t, database)
+	_, err := db.ExecContext(t.Context(), `
+		CREATE SCHEMA extensions;
+		CREATE EXTENSION hstore SCHEMA extensions;
+		ALTER DATABASE extension_compare SET search_path = "$user", public, extensions`)
+	require.NoError(t, err)
+
+	eng := NewForTarget(0, 0, database, &engine.Credentials{DSN: dsn})
+	resp, err := eng.CompareSchemaFileChange(t.Context(), &ternv1.CompareSchemaFileChangeRequest{
+		Database: database, Type: "postgres", Environment: "test",
+		ApprovedBase: "CREATE TABLE docs (id bigint PRIMARY KEY, extra hstore);",
+		Approved:     "CREATE TABLE docs (id bigint PRIMARY KEY, extra hstore, note text);",
+		HeadBase:     "CREATE TABLE docs (id bigint PRIMARY KEY, extra hstore, total bigint);",
+		Head:         "CREATE TABLE docs (id bigint PRIMARY KEY, extra hstore, total bigint, note text);",
+	})
+	require.NoError(t, err)
+	assert.True(t, resp.GetSame(), resp.GetReason())
 }

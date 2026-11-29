@@ -2,10 +2,14 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"slices"
+	"strings"
 
-	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/block/schemabot/pkg/engine"
 )
 
 // extensionSchemasQuery lists, in search order, the schemas on the session's
@@ -55,32 +59,78 @@ func targetExtensionSchemas(ctx context.Context, pool *pgxpool.Pool, namespace s
 	return schemas, nil
 }
 
-// withTargetExtensionSchemas returns desired resolving its unqualified names
-// against the target's extension schemas as well, the way the target does.
-// Plan and apply both build the desired table through it, so a name resolves
-// to the same object in the plan and in the apply.
-func withTargetExtensionSchemas(ctx context.Context, pool *pgxpool.Pool, namespace string, desired statement.DesiredSchema) (statement.DesiredSchema, error) {
-	schemas, err := targetExtensionSchemas(ctx, pool, namespace)
-	if err != nil || len(schemas) == 0 {
-		return desired, err
+// extensionSchemasMetadataKey records, on each change a table file plans,
+// the extension schemas the plan resolved the file's unqualified names
+// against, in search order. An apply that rebuilds the table from its file,
+// a new table or a row security change, resolves the names the same way.
+const extensionSchemasMetadataKey = "postgres_extension_schemas"
+
+// recordExtensionSchemas records schemas on every change. A plan that
+// resolved against no extension schema records nothing.
+func recordExtensionSchemas(changes []engine.TableChange, schemas []string) error {
+	if len(schemas) == 0 {
+		return nil
 	}
-	widened, err := desired.WithExtensionSchemas(schemas...)
+	encoded, err := json.Marshal(schemas)
 	if err != nil {
-		return desired, fmt.Errorf("resolve table %q against extension schemas %v: %w", desired.Table(), schemas, err)
+		return fmt.Errorf("encode the extension schemas %v: %w", schemas, err)
 	}
-	return widened, nil
+	for i := range changes {
+		if changes[i].Metadata == nil {
+			changes[i].Metadata = map[string]string{}
+		}
+		changes[i].Metadata[extensionSchemasMetadataKey] = string(encoded)
+	}
+	return nil
 }
 
-// withTargetExtensionSchemasRLS is withTargetExtensionSchemas for a file that
-// declares row security.
-func withTargetExtensionSchemasRLS(ctx context.Context, pool *pgxpool.Pool, namespace string, desired statement.DesiredWithRowSecurity) (statement.DesiredWithRowSecurity, error) {
-	schemas, err := targetExtensionSchemas(ctx, pool, namespace)
-	if err != nil || len(schemas) == 0 {
-		return desired, err
+// plannedExtensionSchemas returns the extension schemas the plan recorded
+// for tc, or none when it recorded none.
+func plannedExtensionSchemas(tc engine.TableChange) ([]string, error) {
+	encoded, ok := tc.Metadata[extensionSchemasMetadataKey]
+	if !ok {
+		return nil, nil
 	}
-	widened, err := desired.WithExtensionSchemas(schemas...)
+	var schemas []string
+	if err := json.Unmarshal([]byte(encoded), &schemas); err != nil {
+		return nil, fmt.Errorf("read the extension schemas the plan recorded for table %q: %w", tc.Table, err)
+	}
+	return schemas, nil
+}
+
+// confirmExtensionSchemasUnchanged refuses an apply when the target's
+// extension schemas differ from the ones the plan resolved the file against.
+// The reviewed SQL is the same either way, but a schema added, removed or
+// reordered can change which object an unqualified name binds to, so the
+// apply stops and the operator re-plans.
+func confirmExtensionSchemasUnchanged(ctx context.Context, pool *pgxpool.Pool, namespace, table string, planned []string) error {
+	live, err := targetExtensionSchemas(ctx, pool, namespace)
 	if err != nil {
-		return desired, fmt.Errorf("resolve table %q against extension schemas %v: %w", desired.Table(), schemas, err)
+		return err
 	}
-	return widened, nil
+	if !slices.Equal(live, planned) {
+		return &extensionSchemasChangedError{table: table, planned: planned, live: live}
+	}
+	return nil
+}
+
+// extensionSchemasChangedError is an apply refused because the target's
+// extension schemas differ from the plan's. A retry meets the same path, so
+// the apply ends at once and the operator re-plans.
+type extensionSchemasChangedError struct {
+	table         string
+	planned, live []string
+}
+
+func (e *extensionSchemasChangedError) Error() string {
+	return fmt.Sprintf("the plan resolved table %q's unqualified names against the extension schemas %s, but the target's search_path now reaches %s; re-plan so the review covers how the names resolve",
+		e.table, schemaList(e.planned), schemaList(e.live))
+}
+
+// schemaList renders schemas for an operator message.
+func schemaList(schemas []string) string {
+	if len(schemas) == 0 {
+		return "(none)"
+	}
+	return strings.Join(schemas, ", ")
 }
