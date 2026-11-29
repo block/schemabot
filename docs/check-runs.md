@@ -599,18 +599,20 @@ environment no longer contains the PR's desired schema changes.
 
 ### After an apply completes
 
-When an apply completes, the live schema of its database changes. Every other
-open PR with a plan for that database planned against the old schema, so its
-stored check state may be wrong in either direction: a change it planned may
-already be there, or its DDL may no longer fit. SchemaBot re-plans those PRs.
-This runs for every apply that completes, including a rollback, whichever
-surface started it: a PR comment, the CLI, or the gRPC API. For CLI and gRPC
-applies, which have no PR of their own, it is the only thing that keeps other
-PRs' checks honest.
+Every open PR that changes a database has a plan, and that plan is based on
+the database's schema at the time. When an apply on that database completes,
+the schema changes and those plans can go stale: a change a PR plans may
+already be live, or its DDL may no longer apply. SchemaBot then re-plans those
+PRs against the new schema and updates their checks.
 
-Example: a CLI apply adds an index to `orders` in production. Two open PRs have
-passing checks on `orders`: PR 101 adds a column, and PR 102's author has since
-undone their change to `orders`.
+This runs after every apply that completes, rollbacks included, whether the
+apply starts from a PR comment, the CLI, or the gRPC API. A CLI or gRPC apply
+has no PR of its own, so this re-plan is the only thing that keeps other PRs'
+checks up to date.
+
+For example, a CLI apply adds an index to a table in the `orders` database in
+production. Two open PRs have passing checks for `orders`: PR 101 adds a
+column, and PR 102 no longer changes `orders` at all.
 
 ```text
 schemabot apply -d orders -e production
@@ -640,7 +642,7 @@ schemabot apply -d orders -e production
 ┌──────────────────────────────────────┐
 │ 4. Find stored checks on orders      │
 │    PR 101 adds orders.note   passing │
-│    PR 102 undid its change   passing │
+│    PR 102 leaves it alone    passing │
 └───────────────────┬──────────────────┘
                     │
                     ▼
