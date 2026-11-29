@@ -129,6 +129,19 @@ func TestTiDBObjectChanges(t *testing.T) {
 			want: ObjectChanges{Dropped: objs(idx("uq_ref"), cons("uq_ref"))},
 		},
 		{
+			name: "create table records the partitions it names",
+			stmt: "CREATE TABLE events (id bigint NOT NULL, created date NOT NULL, PRIMARY KEY (id, created)) PARTITION BY RANGE COLUMNS (created) (PARTITION p2020 VALUES LESS THAN ('2021-01-01'), PARTITION pmax VALUES LESS THAN (MAXVALUE))",
+			want: ObjectChanges{
+				Added:      objs(tbl("events"), col("id"), col("created"), idx("primary"), part("p2020"), part("pmax")),
+				Referenced: objs(col("id"), col("created")),
+			},
+		},
+		{
+			name: "create table partitioned by count names no partition",
+			stmt: "CREATE TABLE events (id bigint NOT NULL PRIMARY KEY) PARTITION BY HASH (id) PARTITIONS 4",
+			want: ObjectChanges{Added: objs(tbl("events"), col("id"), idx("primary")), Unnamed: []SchemaObjectKind{ObjectPartition}},
+		},
+		{
 			name: "drop partitions",
 			stmt: "ALTER TABLE events DROP PARTITION p2020, p2021",
 			want: ObjectChanges{Dropped: objs(part("p2020"), part("p2021"))},
@@ -214,6 +227,16 @@ func TestPostgresObjectChanges(t *testing.T) {
 		{
 			name: "an exclusion constraint with a predicate references the table",
 			stmt: "ALTER TABLE bookings ADD CONSTRAINT no_overlap EXCLUDE USING gist (room WITH =) WHERE (active)",
+			want: ObjectChanges{Added: objs(cons("no_overlap")), Referenced: objs(tbl("bookings"), col("room"))},
+		},
+		{
+			name: "an exclusion constraint references the columns it compares",
+			stmt: "ALTER TABLE bookings ADD EXCLUDE USING gist (room WITH =, during WITH &&)",
+			want: ObjectChanges{Unnamed: []SchemaObjectKind{ObjectConstraint}, Referenced: objs(col("room"), col("during"))},
+		},
+		{
+			name: "an exclusion constraint over an expression references the table",
+			stmt: "ALTER TABLE bookings ADD CONSTRAINT no_overlap EXCLUDE USING gist (tstzrange(starts, ends) WITH &&)",
 			want: ObjectChanges{Added: objs(cons("no_overlap")), Referenced: objs(tbl("bookings"))},
 		},
 		{

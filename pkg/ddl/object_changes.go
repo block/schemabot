@@ -139,6 +139,7 @@ func (tidbStatementParser) ObjectChanges(stmt string) (ObjectChanges, error) {
 		for _, c := range node.Constraints {
 			addMySQLConstraint(&changes, node.Table.Name.L, c)
 		}
+		addMySQLPartitions(&changes, node.Partition)
 	case *ast.DropTableStmt:
 		for _, table := range node.Tables {
 			changes.drop(ObjectTable, table.Name.L)
@@ -154,6 +155,22 @@ func (tidbStatementParser) ObjectChanges(stmt string) (ObjectChanges, error) {
 		}
 	}
 	return changes, nil
+}
+
+// addMySQLPartitions records the partitions a CREATE TABLE builds. A table
+// partitioned by count, such as PARTITIONS 4, names none of them, so its
+// partitions are recorded as unnamed and any partition matches.
+func addMySQLPartitions(changes *ObjectChanges, partition *ast.PartitionOptions) {
+	if partition == nil {
+		return
+	}
+	if len(partition.Definitions) == 0 {
+		changes.addKey(ObjectPartition, "")
+		return
+	}
+	for _, def := range partition.Definitions {
+		changes.addKey(ObjectPartition, def.Name.L)
+	}
 }
 
 // alterSpecObjectChanges records what one ALTER TABLE clause does to the
@@ -442,7 +459,8 @@ func alterCmdObjectChanges(changes *ObjectChanges, table string, cmd *pgproto.Al
 
 // addPostgresConstraint records a table constraint a statement adds, and the
 // columns it covers. A check, and an exclusion constraint with a predicate,
-// read an expression, so they reference the table.
+// read an expression, so they reference the table. An exclusion constraint's
+// operands are index elements, each a column or an expression.
 func addPostgresConstraint(changes *ObjectChanges, table string, c *pgproto.Constraint) {
 	changes.addKey(ObjectConstraint, c.GetConname())
 	if c.GetContype() == pgproto.ConstrType_CONSTR_CHECK || c.GetWhereClause() != nil {
@@ -451,6 +469,11 @@ func addPostgresConstraint(changes *ObjectChanges, table string, c *pgproto.Cons
 	for _, group := range [][]*pgproto.Node{c.GetKeys(), c.GetIncluding(), c.GetFkAttrs()} {
 		for _, key := range group {
 			changes.reference(ObjectColumn, key.GetString_().GetSval())
+		}
+	}
+	for _, exclusion := range c.GetExclusions() {
+		if items := exclusion.GetList().GetItems(); len(items) > 0 {
+			referencePostgresIndexElem(changes, table, items[0].GetIndexElem())
 		}
 	}
 }
