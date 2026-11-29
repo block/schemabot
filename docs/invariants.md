@@ -298,10 +298,10 @@ Tolerance stops at the wire, deliberately. The HTTP JSON API and the server conf
 fields they do not recognize, because there an unknown field is a caller's mistake or an
 operator's typo rather than a peer on a different release, and ignoring it would swallow intent.
 *Enforced:* the additive-only proto and storage-schema rules, checked before a tag
-([release.md](release.md)); strict decoding on the HTTP API handlers
-(`pkg/api/control_handlers.go`, `pkg/api/freeze_handlers.go`, `pkg/api/lock_handlers.go`,
-`pkg/api/plan_handlers.go`, `pkg/api/settings_handlers.go`, `pkg/api/storage_schema_handlers.go`,
-`pkg/api/webhook_ops_handlers.go`) and on config load
+([release.md](release.md)); strict decoding of the request body of every route `ConfigureRoutes` registers through
+`decodeStrictJSONBody` (`pkg/api/health_handlers.go`), whose strictness
+`TestDecodeStrictJSONBodyRefusesWhatItCannotActOnExactly` pins and which
+`TestEveryRequestBodyIsDecodedStrictly` holds every handler in `pkg/api` to; and on config load
 (`pkg/api/config.go`).
 
 ### AV-7: An acknowledged delivery is a promise
@@ -330,8 +330,8 @@ Sanitizing is a property of the rendering boundary rather than of each call site
 makes it hold: the callers that pass an error through to a comment do not individually decide to
 be careful. The unredacted error goes to the server log next to the repo, PR, environment,
 database, and command, so nothing is lost for triage. Inbound webhook payloads are size-bounded
-before decode. *Enforced:* the comment and table-cell sanitizers in
-`pkg/webhook/templates/common.go`, applied by the error renderers themselves
+before decode. *Enforced:* the comment and table-cell sanitizers and the error-detail
+escaper (`errorDetailMarkdown`) in `pkg/webhook/templates/common.go`, applied by the error renderers themselves
 (`pkg/webhook/templates/errors.go`); the code fences sized past any backtick run in their
 content, DDL fences drawing on a budget shared across the comment, and the code span that holds
 an identifier read from the PR's schema files, its `schemabot.yaml`, or a command's `-d` flag —
@@ -342,7 +342,8 @@ escaper that writes a mention as code and a character reference as text (`escape
 `pkg/webhook/templates/fence.go`), applied to a lint or unsafe change reason that quotes such
 names outside any code span (`markdownReason`, also there) and to engine reasons, exempt-table
 reasons, per-deployment apply refusals, and throttle reasons
-(`pkg/webhook/templates/plan.go`, `pkg/webhook/templates/apply.go`); the Check Run
+(`pkg/webhook/templates/plan.go`, `pkg/webhook/templates/apply.go`); the command error line
+(`userFacingError` in `pkg/webhook/error_comment.go`); the Check Run
 summary sanitizer and its markup escaper (`pkg/webhook/check_publisher.go`); the drift summary
 clamp (`pkg/webhook/plan_drift.go`); the log-text sanitizer applied to every line, level, and
 group heading in the failed-summary log fold (`pkg/webhook/templates/failure_logs.go`); the
@@ -574,6 +575,34 @@ and `TestGitHubAppPermissionsAreRequiredOrGatedByConfig`
 (`pkg/api/github_app_permissions_test.go`), which fails when the setup guide lists a permission that
 is neither one existing installs grant nor optional behind a server config key.
 
+### AV-18: SchemaBot deletes its own rows only once nothing still reads them
+
+SchemaBot deletes a row from its own storage only when the work the row records is finished and no
+reader still depends on it. Work that is still waiting, running, or retrying is never deleted, and
+neither is the newest finished row a reader treats as proof the work was done. An older finished
+row may go once a newer one proves the same thing; a reader that misses it can only do work again,
+never skip work. Deletion runs from the
+maintenance loop, never from a request handler, and each delete repeats its own eligibility test, so
+the rule holds even when two instances delete at once.
+
+*Breaks if violated:* an acknowledged delivery is lost before it runs (AV-7), or the webhook
+reconciler finds no proof that a pull request's head was planned and plans it again, replaying a
+failure that was dead-lettered on purpose. *Enforced:* the storage retention pass
+(`pkg/api/storage_retention.go`); the purge predicate `webhookPurgeCandidate`, which deletes only
+terminal rows and keeps the newest row covering each pull request
+(`pkg/storage/internal/sqlstore/webhook_events.go`); the apply log purge eligibility
+`settledApplyLogEligibility`, which takes only settled applies past the window, and
+`undrivenSettledApply`, which keeps an apply a driver still leases
+(`pkg/storage/internal/sqlstore/apply_logs.go`); `StorageRetentionWebhookEvents`
+(`pkg/api/config.go`), which refuses a webhook inbox window shorter than GitHub's redelivery limit,
+and `StorageRetentionApplyLogs` there, which refuses an apply log window shorter than the
+missing-summary repair's lookback;
+`validateStorageRetentionWindows` (`pkg/serve/serve.go`, called from `Build`), which refuses to
+start with a window shorter than `ReconcileInboxCoverageWindow` (`pkg/webhook/durable_reconcile.go`);
+and `TestStorageRetentionPassPurgesOnlyOldFinishedRowsOnMySQL`,
+`TestStorageRetentionPassPurgesOnlyOldSettledApplyLogsOnMySQL`, and their PostgreSQL
+twins (`pkg/api/storage_retention_integration_test.go`).
+
 ## Merge gate (MG)
 
 The GitHub Check Run gate is the tier-0 safety feature: it is what stands between a schema PR
@@ -659,7 +688,10 @@ Work from an older head SHA never satisfies branch protection for a newer head, 
 while an apply is mutating the database never becomes the merge-gating source of truth.
 *Enforced:* the commit stamp each check row carries and the guard refusing a write whose commit is
 no longer the head (`pkg/webhook/check_records.go`); stale-webhook and mid-apply plan guards
-(`pkg/webhook/plan.go`); the promotion gate, which accepts a prior environment's result only when
+(`pkg/webhook/plan.go`); the plan position each plan reads before the schema
+(`executePlanProtoWithTransientRetry` in `pkg/webhook/plan_retry.go`), which storage uses to
+refuse a plan result older than the one it holds (`writePlanResultUnlessApplyOwned` in
+`pkg/storage/internal/sqlstore/checks.go`); the promotion gate, which accepts a prior environment's result only when
 it was recorded on the PR head (`pkg/webhook/check_prior_env.go`). MG-11 is the other direction: making sure a real outcome does reach the
 gating commit.
 
@@ -749,8 +781,13 @@ waiting for a lucky comment or push. The exception is a block that no retry can 
 App, misconfigured check name), which blocks immediately and permanently.
 
 A block an operator owes a target a reconciliation for is not an exception to this. It converges
-too, by the operator reconciling the target — what it must not do is converge on its own, since
-that would clear the block without the divergence behind it being addressed.
+too, by a person reconciling the target and then planning it — what it must not do is converge on
+its own, since that would clear the block without the divergence behind it being addressed.
+
+A block that stands in for a re-plan the merge gate's per-apply bound left out is the other
+exception. It converges by the PR's next plan: a re-run, a push, or a later apply with a re-plan slot
+left for it. SchemaBot does not retry it on its own, because that
+retry would spend the GitHub requests the bound exists to cap.
 
 *Enforced:* stale-check reconciliation (`pkg/webhook/check_records.go`), aggregate re-evaluation
 (`pkg/webhook/check_aggregate.go`, `pkg/webhook/checks_backfill.go`), the re-plan a settled
@@ -845,6 +882,23 @@ multi-environment plans in `pkg/webhook/plan.go`, and before an apply or apply-c
 while `assertBaseSchemaStillCurrent` (`pkg/webhook/schema_freshness.go`) finds no base branch
 change to the other database's inputs.
 
+### MG-15: Another apply never blocks a pull request that leaves the database alone
+
+When an apply changes a database's live schema, SchemaBot re-plans only the open pull requests whose
+own changes reach that database's schema or config. A pull request whose files leave the database
+alone cannot change its schema by merging, so its stored check state is left as it was. A pull
+request leaves the database alone only when discovery proves it; a changed schema file no config
+claims could be one of the database's inputs, so it keeps the pull request gated. *Breaks if
+violated:* a pull request with no schema change for the database is blocked from merging after
+someone else's apply, because its branch's older copy of the schema reads as reverting that apply.
+*Enforced:* `siblingStillGated` and `prChangesTarget` in `pkg/webhook/merge_gate_triage.go`, which
+read the same discovery an auto-plan uses to pick its databases (`readPRPlanDiscovery` in
+`pkg/webhook/pr_plan_discovery.go`) and reuse a remembered one across a default branch move only
+when `carryPRSchemaReach` finds the move left every compared path and the PR's merge base as they
+were, checked by `triageMergeGateSiblings` before any re-plan slot
+is assigned or any new deferral is written, and by `refreshPRPlanForTarget` before it re-plans a
+sibling the triage did not read.
+
 ## Apply state machine (ST)
 
 Canonical model: [apply-lifecycle.md](apply-lifecycle.md) and
@@ -920,12 +974,17 @@ There is no revival path from `failed`. Plans are diffs, so a fresh plan and app
 already-landed work, whereas a revival path would re-run stored DDL against a database that may
 have drifted since. A rollout whose `failed` verdict is corrected back to `running_degraded` (ST-1)
 is not revived: its failed operation stays failed and is never run again. *Enforced:* by absence
-and by one refusal. No write re-runs a failed operation, and the rollout projection is the only
+and by two refusals. No write re-runs a failed operation, and the rollout projection is the only
 write that moves a failed apply to an active state (ST-1); a start on a stopped apply whose
 operation holds a failed task is refused with that failure (`failedTaskRefusingStart`,
-`pkg/tern/local_control_resume.go`). An operation row carries no terminal-state guard in storage:
-the lease fence of OW-2, not a state predicate, stops a drive that has ended or lost its lease from
-writing over a terminal operation (`operationWriteGuard`,
+`pkg/tern/local_control_resume.go`); and a rollback-confirm whose pinned rollback plan already
+produced an apply names that apply instead of storing another (`answerRollbackAlreadyConfirmed`,
+`pkg/webhook/rollback.go`); storage refuses a second apply from a pinned rollback plan in the
+transaction that creates it, so two concurrent confirms store one apply between them
+(`refuseConsumedRollbackPlan`, `pkg/storage/internal/sqlstore/applies.go`).
+An operation row carries no terminal-state guard in storage: the lease fence of OW-2, not a state
+predicate, stops a drive that has ended or lost its lease from writing over a terminal operation
+(`operationWriteGuard`,
 `pkg/storage/internal/sqlstore/apply_operations.go`). For a drive that ended, the fence holds once
 its end has handed the lease back (`ReleaseFinishedClaim`, called by
 `releaseFinishedOperationClaim` in `pkg/api/operator.go`), pinned by
@@ -1004,8 +1063,10 @@ settles to permanent `failed` when the attempt budget is spent or the recovery w
 *Enforced:* retry preparation in the drive loop (`pkg/api/operator.go`), the re-plan before a drive
 starts again a task another run held the table from (`pkg/tern/local_apply_sequential.go`), the
 resume re-plan that settles a task whose change already landed and whose stored resume state records
-no deploy request to reattach to (`pkg/tern/local_control_resume.go`),
-the group_finalizer drive, which pauses its task-less operation as `failed_retryable` on an error
+no deploy request to reattach to (`pkg/tern/local_control_resume.go`), the recovery that cannot
+re-plan an apply outside its revert phase or an absent deferred cutover signal, which pauses it
+for retry so each attempt is charged against the budget instead of leaving it running and claimable
+forever (`pauseForReplanFailure`, same file), the group_finalizer drive, which pauses its task-less operation as `failed_retryable` on an error
 retrying can cure instead of failing it (`driveGroupFinalizer`, same file), the conflict check,
 which pauses a stale apply for retry when its engine reports a retryable failure so the next
 recovery is charged against the budget (`pauseStaleApplyForRetry` in `pkg/tern/local_apply.go`),
@@ -1040,9 +1101,11 @@ it. A finalizer whose
 own work has failed can never start, so it holds later members exactly where that failure does and
 no longer, and it holds no target. Once an operator releases a paused rollout it stays released, with no path back to paused. An *unrecognized* `on_failure` value behaves like `halt`, never like `continue`.
 
-Failing closed decides the verdict, not when it is recorded. A fail-closed policy refuses new
-claims and cancels nothing, so a sibling deployment that a driver already started keeps working through
-the failure: the apply stays `running_degraded` until that sibling settles and only then takes
+Under `halt`, a member's failed work also ends the rest of that member's work that a driver already started:
+each driver of that member's work cancels its own work at its next checkpoint, except work whose
+cutover has begun, which finishes. Failing closed decides the verdict, not when it is recorded. A
+fail-closed policy cancels nothing in another member, so a sibling deployment that a driver already
+started keeps working through the failure: the apply stays `running_degraded` until that sibling settles and only then takes
 the `failed` verdict. A sibling that is merely pending, or that a stop caught before it started,
 holds nothing, since the same policy is what stops it from ever starting. Recording the verdict over live work would take `stop` and `cancel`
 away from the operator who still has work to stop. The target reservation survives it, since OW-5
@@ -1063,7 +1126,9 @@ without completing the request would refuse the start the hold exists to preserv
 each gate on earlier members and whose stopped+start arm holds a finalizer, and work that never
 started, to the same gate, with the failure exemption shared by every gate and the table-step
 boundary `rolloutStepGateSQL` and the same-member failure gate `sameMemberFailureGateSQL` in the
-work gate, and `FindNextApplyOperationCutover`, whose start
+work gate, with the same rule reaching started work through `FailedSiblingHaltingOperation` and the
+drive checkpoints that read it (`cancelForFailedSibling` and `cancelRemoteForFailedSibling`,
+`pkg/tern/same_member_halt.go`), and `FindNextApplyOperationCutover`, whose start
 arm gates on the hold rule `earlierSiblingHoldsCutoverSQL` that `CutoverBlocker` shares
 (`pkg/storage/internal/sqlstore/apply_operations.go`), pinned per policy on both dialects by the
 storage parity suite (`pkg/storage/storagetest/apply_operations.go`); on a data plane, an apply a
@@ -1114,7 +1179,9 @@ a fresh token, a heartbeat), so two processes can never pick up the same work. T
 every drive including the very first: the process that accepted the request gets no shortcut and
 claims the apply like any other driver. The wake signal sent after enqueueing only makes a driver
 check for claimable work sooner; it never hands work to a process directly. *Enforced:* the
-operator claim path (`pkg/api/operator.go`, `pkg/storage/internal/sqlstore/applies.go`).
+operator claim path (`pkg/api/operator.go`, `pkg/storage/internal/sqlstore/applies.go`), and the
+operation claim query (`pkg/storage/internal/sqlstore/apply_operations.go`), whose retry arms
+re-lease a row another driver holds only once that lease is stale.
 
 ### OW-2: Lease-scoped writes must hold the current token
 
@@ -1194,7 +1261,9 @@ stops on its own (OW-3) rather than needing to guess from one failed write.
 *Breaks if violated:* a storage blip aborts a healthy copy that has been running for days.
 *Enforced:* the ownership checks in the drive loop, which stop the drive on a proven token change
 and retry everything else
-(`pkg/api/operator.go`), modelled in [storage-outage-behavior.md](storage-outage-behavior.md).
+(`pkg/api/operator.go`), and the local drive's poll, which rides out failed reads of its pending
+control requests for the staleness window before handing the apply back (`controlReadOutage`,
+`pkg/tern/control_read_outage.go`), modelled in [storage-outage-behavior.md](storage-outage-behavior.md).
 
 ### OW-5: One active apply per deployment
 
@@ -1429,7 +1498,11 @@ refusal (`resolveOrRetryRevertPhaseRequest` and `resolveOrRetryAutoSkipRevert`,
 terminal resolution of a typed unsupported-operation
 decline (`failPendingRequestForUnsupportedOperation`, `pkg/tern/local_control.go`), reached from
 the stop and cancel paths in that file and from the revert and skip-revert paths in
-`pkg/tern/local_apply_grouped.go`, the engine contract suite, which holds every engine to that
+`pkg/tern/local_apply_grouped.go`, the pending hold of a cancel declined for the running step only
+while a later step is queued (`deferCancelToNextStep`, `pkg/tern/local_control.go`), the Spirit engine's bounded wait for the runner a stop or
+cancel interrupted (`waitForInterruptedRunner`, `pkg/engine/spirit/control.go`) and the drive's
+resend of a stop or cancel the engine has not settled while it holds the claim
+(`sendUntilSettled`, `pkg/tern/local_control.go`), the engine contract suite, which holds every engine to that
 typed decline for a start, cutover, revert, or skip-revert it does not support
 (`pkg/engine/enginetest`), the claim arms that hand a pending cancel to a rollout's
 stopped and cutover-parked operations and a pending stop to its cutover-parked ones, and that keep
@@ -1468,6 +1541,7 @@ cancel rejected over a deploy request that failed as a settled-outcome refusal
 refusal over a provider-settled failure its probe reads (`providerSettledChangeAsFailed`,
 `pkg/tern/local_control.go`) as the backstop; the in-process engine's
 settled outcome checks on stop and cancel (`pkg/engine/spirit/control.go`), including a
+cutover that has begun (`cutoverHasBegun`), which the run finishes on its own, and a
 completion its run records after the cancel, and its run's deference to a stop or cancel that
 interrupted it, which no failure the run records afterwards replaces (`setSchemaChangeFailed`,
 `pkg/engine/spirit/execution.go`, `pkg/engine/spirit/direct.go`).
@@ -1538,24 +1612,28 @@ identifier within its own database and environment scope (`resolveControlApply` 
 
 Only Spirit can pause a change. A Spirit stop checkpoints the copy, the apply settles as
 `stopped`, and `start` resumes it from there. A PlanetScale deploy request has no pause: it runs
-or it ends. The tempting shortcut is to honor a stop there by cancelling, since cancelling does
+or it ends. A PostgreSQL statement has none either: it runs until it commits or fails. The tempting shortcut is to honor a stop there by cancelling, since cancelling does
 take the load off the database. SchemaBot does not, because an operator asking to pause has said
 they intend to resume, and a cancel is permanent. The stop is refused instead, with a `400` naming
-`cancel` as the operation that does what the engine can actually do. Nothing durable is recorded,
+`cancel` as the operation that does what the engine can actually do, wherever it can. Nothing durable is recorded,
 so there is no request left pending against an engine that will never service it.
 
-The refusal is decided before any work is attempted, and it is enforced twice: once in the service
-method both the CLI and the PR surface reach, and again in the data plane on the target's database
-type, so a stop arriving by any route meets the same answer.
+The refusal is decided before any work is attempted, in the service method the CLI, the PR
+surface, and a freeze's stop sweep all reach. A stop that arrives by another route still meets a
+refusal that reports no pause, and each engine upholds that its own way. A PlanetScale stop is also
+refused at data-plane intake on the target's database type. A PostgreSQL stop that reaches the
+engine is declined with a typed unsupported-operation error, so the request settles as a command
+that did not take effect while the change runs on.
 
-Where a stop against such an engine does exist in storage, written by an earlier release, settling
-it must still not report a pause. Those records terminalize to `cancelled`, decided in one place
-from the database type rather than inferred wherever a result is rendered, and keyed on the type
+Where a PlanetScale stop does exist in storage, written by an earlier release, settling it must
+still not report a pause. Those records terminalize to `cancelled`, decided in one place from the
+database type rather than inferred wherever a result is rendered, and keyed on the type
 specifically so an apply that never reached a data plane settles the same way with no engine
 instance anywhere to ask. *Breaks if violated:* an operator asks for a pause, is told the change is
-`stopped`, waits to resume, and it is already dead. *Enforced:* the engine refusal
-(`pkg/api/control_handlers.go`, `pkg/tern/local_control.go`) and the single stop-terminality
-decision behind it (`pkg/tern/stop_terminality.go`).
+`stopped`, waits to resume, and it is already dead. *Enforced:* the intake refusal (`stopRefusals`,
+which classifies every engine, in `pkg/api/control_handlers.go`); the data-plane refusal
+(`pkg/tern/local_control.go`) and the stop-terminality decision behind it
+(`pkg/tern/stop_terminality.go`); and the PostgreSQL engine's `Stop` (`pkg/engine/postgres/postgres.go`).
 
 ### CO-9: Control operations are stateless
 
@@ -1747,9 +1825,13 @@ codepoints are identical in the CLI and in a PR comment, the bar is built from e
 terminal colors so it renders the same in both, and the multi-deployment rollup that decides what
 an apply is called is derived once from the operation rows and rendered by both. Only markup
 differs between surfaces, ANSI color against markdown emphasis, and colored output degrades to the
-same text byte for byte when it is not going to a terminal. *Enforced:* the severity vocabulary
-and its rules (`pkg/glyph`), the shared bar and its colors (`pkg/ui`), the shared rollup
-(`pkg/presentation`), and a custom analyzer run by the pre-commit hook that blocks a commit
+same text byte for byte when it is not going to a terminal. A duration reads one way on every
+surface too, as its two largest non-zero units, so an apply's run time, a revert window's time
+left, a table's ETA, and the watch view's running timers agree. *Enforced:* the severity vocabulary
+and its rules (`pkg/glyph`), the shared bar and its colors (`pkg/ui`), the shared duration
+formatter (`FormatHumanDuration` in `pkg/ui`, pinned by `TestDurationsReadTheSameOnEverySurface`
+and, for the watch view's timers, `TestWatchModel_TimersReadAsHumanDurations`),
+the shared rollup (`pkg/presentation`), and a custom analyzer run by the pre-commit hook that blocks a commit
 introducing a severity glyph as a literal outside its home package
 (`pkg/analyzers/severityglyphs`, `scripts/lint-fix.sh`).
 
@@ -1770,10 +1852,14 @@ While a rollout is copying a table on several targets, the table has one reading
 the percent beside its bar, the rows copied of the rows to copy, how many targets those rows cover,
 its planned size, and whether its ETA is a floor. That reading is derived once from the targets'
 progress and rendered by the CLI and the PR comment alike, so the two never disagree about how far
-one rollout has got. *Enforced:* the shared derivation (`SumTargetRows`, `PercentAcrossTargets`,
-`AcrossTargetsPercent`, and `TargetsTableSizeClause` in `pkg/presentation`), and a test that
-renders the same rollouts through both surfaces and fails when they read differently
-(`TestRolledUpTableReadsTheSameInTheCLIAndThePRComment` in `pkg/cmd/internal/templates`).
+one rollout has got. The table's state across its targets is likewise derived once, failure first and otherwise the
+least finished state any target is in (`RollupTaskStatus`), so a table that failed on one target
+never reads as in flight on one surface and failed on the other, and a table never reads further
+along than its slowest target. *Enforced:* the shared derivation (`SumTargetRows`, `PercentAcrossTargets`,
+`AcrossTargetsPercent`, `TargetsTableSizeClause`, and `RollupTaskStatus` in `pkg/presentation`), and
+tests that render the same rollouts through both surfaces and fail when they read differently
+(`TestRolledUpTableReadsTheSameInTheCLIAndThePRComment` and
+`TestRolledUpTableStatusReadsTheSameInTheCLIAndThePRComment` in `pkg/cmd/internal/templates`).
 
 ### UX-8: A table in flight reads the same on every surface, whichever engine runs it
 
@@ -1793,6 +1879,24 @@ that list complete. Its sharded counterpart (`TestShardedInFlightTableReadsTheSa
 covers a table copying across shards in the CLI, the sharded apply comment, and the apply status
 comment. These tests prove the surfaces read the same facts alike; which facts an engine reports is
 pinned by that engine's own progress tests.
+
+### UX-9: A sharded apply's failed shards read the same on every surface
+
+When shards of a sharded apply fail, the apply has one reading of the failure: which shards failed
+on their own work and how each is named, whether every one of them is still retrying, each distinct
+reason once with the shards it failed, and how far a failed table's failure reaches across its
+shards. That reading is
+derived once and rendered by the CLI and the PR comment alike, so one surface never blames a single
+shard while the other lists several reasons. *Enforced:* the shared derivation (`FailedMember`,
+`QualifyShardNames`, `SummarizeFailures`, and `FailedReach` in `pkg/presentation/failure_reasons.go`),
+each failed shard's reason read once (`ApplyOperation.FailureMessage` in `pkg/storage`, which the PR
+comment and the progress API both serve) and grouped on one redacted reason on both surfaces
+(`InlineError` in `pkg/presentation/error_redaction.go`), and tests that render the same failed shards through both surfaces and fail when they read
+differently (`TestShardFailureReasonsReadTheSameOnEverySurface`,
+`TestShardFailureReasonsGroupAcrossHostsOnEverySurface`, and
+`TestShardFailureNamesQualifyRepeatedShardsOnEverySurface` in `pkg/cmd/internal/templates`), with
+`TestWatchModel_ShardedApplyGroupsFailedShards` in `pkg/cmd/commands` pinning the watch view to the same
+callout.
 
 ## Recovery (RC)
 
@@ -1930,13 +2034,23 @@ the re-plan speaks for a shard-tagged task at all. `remainingPlannedChanges` on 
 path of the PlanetScale engine (`pkg/engine/planetscale/apply.go`) runs only reviewed DDL for the
 tables the branch still lacks, refuses a branch that differs outside the reviewed DDL, and
 validates the branch against the declared schema before creating or adopting the deploy request.
-On PostgreSQL, a statement that drops a table, a column, a constraint, or a NOT NULL runs only with the
+On PostgreSQL, a statement that drops a table, a column, a constraint, an index, or a NOT NULL runs only with the
 planner's record of that object, which the plan stores with the change and every apply path passes
-back, matching a task to its change by the statement's canonical form (`planChangeMetadata` in
+back, matching a task to the change it was created from by the position recorded on the task
+(`AssignPlanChangeOrdinals` in `pkg/storage/plan_change_ordinal.go`), and a task written without
+one by the statement's canonical form (`planChangeMetadata` in
 `pkg/tern/plan_change_metadata.go`); the apply refuses a drop with no record
 and drops nothing when the object no longer matches it under the table's lock
 (`reviewedDropForApply` and `executeReviewedDrop` in `pkg/engine/postgres/apply.go`;
 `tableDropForApply` and `executeTableDrop` in `pkg/engine/postgres/table_drop.go`).
+An index drop runs `DROP INDEX CONCURRENTLY`, which holds no lock between its check and the
+drop: the index is checked on the dropping session right before the drop, and an index another
+session renamed aside and replaced in that window is detected after the drop and refuses the
+apply (`indexDropForApply` and `executeIndexDrop` in `pkg/engine/postgres/index_drop.go`).
+A constraint that takes over an index, and the drop of an index the plan built a replacement
+for, run only with the planner's record of that index, and the apply checks the live index
+against it before acting (`reviewedAdoptionForApply` and `indexReplacementForApply` in
+`pkg/engine/postgres/reviewed_index.go`).
 The re-plan an apply runs after a confirmation, or after an automatic apply posts its plan, holds
 each statement the confirmed plan ran to the engine's record of the objects it acts on: a record
 that differs refuses the confirmation, or stops the automatic apply for manual confirmation
@@ -1967,7 +2081,7 @@ Unsafe changes (error-severity lint findings such as table and column drops) blo
 unfinished row copy, require the operator to confirm the specific consequences disclosed to
 them. The re-plan that runs just before execution re-checks that verdict, so a plan that changed
 after the confirmation stops rather than running something the operator never saw. *Enforced:* lint gates and the pull request apply flow, for both `apply` and `apply-confirm`
-(`pkg/api/plan_handlers.go`, `pkg/webhook/apply_gating.go`, `pkg/webhook/apply_execute.go`), including the refusal, at plan and again at apply creation, of a `drop_tables` entry that names a working table of an apply on the same database and environment that has not settled, a stopped one included, since a drop discloses no copy it discards (`refuseDropsOfUnsettledApplyWorkTables` in `pkg/api/drop_tables_work_tables.go`), the re-check that the work of every rollout member, the
+(`pkg/api/plan_handlers.go`, `pkg/webhook/apply_gating.go`, `pkg/webhook/apply_execute.go`), including the refusal, at plan and again at apply creation, of a `drop_tables` entry that names a working table of an apply on the same database and environment that has not settled, a stopped one included, since a drop discloses no copy it discards (`refuseDropsOfUnsettledApplyWorkTables` in `pkg/api/drop_tables_work_tables.go`), and the refusal, at plan and again at apply creation, of a `drop_tables` entry that names the cutover sentinel table, since dropping it runs a deferred cutover nobody requested (`NewDroppedTables` in `pkg/engine/drop_tables.go`, re-checked by `createStoredApply` in `pkg/api/plan_handlers.go`), the re-check that the work of every rollout member, the
 primary target's included, is what the confirmation, or the comment an automatic apply posted,
 was given against and carries no consequence it did not disclose (`confirmedConvergedTargetRound`, `confirmationCoversPrimaryTarget`, `confirmationCoversMemberWork` and `memberWorkRefusal` in
 `pkg/webhook/apply_member_work.go`), with an automatic apply running other members' work only once that comment has landed (`applyCommandCore` in `pkg/webhook/apply_handlers.go`), where every member's discarded copies take the same two-step confirm as the primary plan's, consent being recorded copy by copy with the target each is on and a copy the confirmation did not name stopping the apply again (`rolloutDiscardedCopies`, `rolloutDisclosedCopies` and `undisclosedDiscards` in `pkg/webhook/apply_member_work.go`, recorded on the lock as `DisclosedCopies`, disclosed under each target's plan by `writeTargetDiscardedCopies` in `pkg/webhook/templates/plan.go`) and a member counts as disclosing its copies only when its engine read the target for every one (`MemberCopiesUnreported` and `MemberDiscardedCopies` in `pkg/api/plan_rollup_work.go`, fed by `engine.PlanResult.ExistingCopiesChecked`); every rollout
@@ -2012,7 +2126,8 @@ belongs to the target that will run the statement: a deployment that applies a p
 plan itself re-plans against its own live schema and judges the apply on that verdict, not the
 planning deployment's. *Enforced:* plan-time execution verdicts (`pkg/engine`; for PostgreSQL the
 privilege, size, and partitioned index shape gates in `pkg/engine/postgres/postgres.go` and the
-table drop gates in `pkg/engine/postgres/table_drop.go`, plus RLS admission refusals
+table drop gates in `pkg/engine/postgres/table_drop.go`, plus the schema file parse refusals in
+`pkg/engine/postgres/desired_file_refusal.go`, RLS admission refusals
 in `pkg/engine/postgres/row_security.go` and enum type refusals, the type privilege gate, and
 blocked label additions in `pkg/engine/postgres/enum_type.go` that abort plan creation or mark the
 plan blocked, and the apply-time gates in `pkg/engine/postgres/row_security_apply.go` and
@@ -2024,7 +2139,9 @@ to an existing apply or creating one from a stored plan row its re-planned scope
 `pkg/tern/local_client.go`), and the CLI's `apply` and `rollback`
 refusing the namespace and shard verdicts of the plan they submit (a rollout's primary plan)
 before prompting or locking (`blockedPlanError` over `PlanResponse.FirstBlockedChange`, in
-`pkg/cmd/commands/apply.go`, called there and from `pkg/cmd/commands/rollback.go`), with a materialized plan carrying
+`pkg/cmd/commands/apply.go`, called there and from `pkg/cmd/commands/rollback.go`), and the pull request `rollback`
+command refusing a reverse plan with a blocked change before pinning it (`rollbackCommandCore` in
+`pkg/webhook/rollback.go`), with a materialized plan carrying
 the applying deployment's own re-plan verdicts (`pkg/tern/local_plan_drift.go`), task rows copying
 that admitting deployment's verdict at creation (`pkg/tern/local_client.go`,
 `pkg/tern/local_plan_drift.go`), and fresh and resumed
@@ -2195,7 +2312,7 @@ only under a deployment-wide grant. *Enforced:* the
 trust-anchor config, which refuses to start without one, and identity-precedence rules in the auth
 layer (`pkg/auth`); the scoped lock release and re-acquire in `pkg/api/lock_handlers.go`, the release
 pinned to the lock row it checked, or to the row the caller named when it sends one, and the
-re-acquire told which row its acquire created (`ReleaseByID`, `ReleaseByIDIfUnused` and `Acquire` in
+re-acquire told which row its acquire created (`ReleaseByID`, `ReleaseByIDIfUnused`, `ForceReleaseByID` and `Acquire` in
 `pkg/storage/internal/sqlstore/locks.go`).
 
 ### AZ-4: Applying takes an authorized actor
@@ -2277,7 +2394,8 @@ its state so the retry uses the same execution authority.
 
 *Enforced:* `pkg/cmd/commands/init.go`, `pkg/cmd/commands/init_publish_darwin.go`,
 `pkg/cmd/commands/init_publish_linux.go`, `pkg/cmd/commands/init_publish_other.go`,
-`pkg/cmd/commands/init_sample.go`, and `pkg/localdemo/database.go`.
+`pkg/cmd/commands/init_sample.go`, `pkg/localdemo/database.go`, and
+`pkg/localdemo/vitess.go`.
 
 ### AZ-10: A freeze holds every new change it covers
 

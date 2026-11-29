@@ -178,6 +178,10 @@ type PullSchemaOptions struct {
 	Namespaces    []string
 	CatalogDetail string
 	Lint          bool
+	// SkipUnrepresentableTables asks for every table schema files can describe
+	// and a list of the rest, instead of a refusal. A caller that writes the
+	// files must add every skipped table to ignore_tables.
+	SkipUnrepresentableTables bool
 }
 
 // CallPullSchemaAPI fetches live schema files for a database/environment pair.
@@ -199,6 +203,8 @@ func CallPullSchemaAPIWithContext(ctx context.Context, endpoint, database, dbTyp
 		Namespaces:    opts.Namespaces,
 		CatalogDetail: opts.CatalogDetail,
 		Lint:          opts.Lint,
+
+		SkipUnrepresentableTables: opts.SkipUnrepresentableTables,
 	}
 	var result apitypes.PullSchemaResponse
 	if err := doPostIntoWithClient(ctx, httpClient, endpoint, "/api/pull", req, &result); err != nil {
@@ -466,23 +472,21 @@ func CheckActiveSchemaChangeOnDeployment(endpoint, database, environment, deploy
 	})
 }
 
-func findActiveSchemaChange(endpoint, database, environment, deployment string, holds func(*apitypes.ActiveApplyResponse) bool) (*ActiveSchemaChange, error) {
-	var result apitypes.StatusResponse
-	query := url.Values{}
-	query.Set("environment", environment)
-	if deployment != "" {
-		query.Set("deployment", deployment)
-	}
-	query.Set("limit", "1000")
-	// Ask only for applies still holding a target. This runs on every apply and
-	// rollback preflight, and the answer never depends on settled history, so
-	// scanning it would make every schema change pay for the environment's whole
-	// past to learn whether one database is busy.
-	query.Set("active", "true")
-	if err := doGetInto(endpoint, "/api/status?"+query.Encode(), &result); err != nil {
-		return nil, err
-	}
+// activeSchemaChangePageSize is how many active applies one preflight request
+// asks for.
+const activeSchemaChangePageSize = 1000
 
+// maxActiveSchemaChangePages bounds how many pages the preflight reads. The list
+// holds every active apply in the environment, across databases, so one page is
+// already far more than any deployment has; reaching the bound means something
+// is wrong, and the preflight says so rather than reporting the database idle.
+const maxActiveSchemaChangePages = 20
+
+// findActiveSchemaChange reads the environment's active applies a page at a
+// time and returns the first that holds the database. It returns nil only when
+// it has read every active apply; when it cannot, it returns an error, since
+// "no active schema change" must never mean "not all of them were seen".
+func findActiveSchemaChange(endpoint, database, environment, deployment string, holds func(*apitypes.ActiveApplyResponse) bool) (*ActiveSchemaChange, error) {
 	// The operator's flags arrive in whatever case they were typed, and on
 	// MySQL a stored row written before storage folded its keys is still
 	// matched by the case-insensitive collation and returned in its original
@@ -493,22 +497,70 @@ func findActiveSchemaChange(endpoint, database, environment, deployment string, 
 	// back into the preflight.
 	database = storage.CanonicalKey(database)
 	environment = storage.CanonicalKey(environment)
-	for _, apply := range result.Applies {
-		if storage.CanonicalKey(apply.Database) != database || storage.CanonicalKey(apply.Environment) != environment {
-			continue
+
+	after := ""
+	for range maxActiveSchemaChangePages {
+		var result apitypes.StatusResponse
+		query := url.Values{}
+		query.Set("environment", environment)
+		// The server canonicalizes the database filter the same way, so this
+		// narrows every page to the one database; the comparison below stays
+		// for a server that ignores the filter.
+		query.Set("database", database)
+		if deployment != "" {
+			query.Set("deployment", deployment)
 		}
-		// The server already excluded terminal states; re-checking here keeps the
-		// answer correct if this ever reads a response that was not filtered.
-		activeState, active := activeStateOf(apply)
-		if !active {
-			continue
+		query.Set("limit", strconv.Itoa(activeSchemaChangePageSize))
+		// Ask only for applies still holding a target. This runs on every apply and
+		// rollback preflight, and the answer never depends on settled history, so
+		// scanning it would make every schema change pay for the environment's whole
+		// past to learn whether one database is busy.
+		query.Set("active", "true")
+		if after != "" {
+			query.Set("starting_after", after)
 		}
-		if !holds(apply) {
-			continue
+		if err := doGetInto(endpoint, "/api/status?"+query.Encode(), &result); err != nil {
+			if after != "" {
+				return nil, fmt.Errorf("fetch the active schema changes after apply %s: %w", after, err)
+			}
+			return nil, err
 		}
-		return &ActiveSchemaChange{State: activeState, ApplyID: apply.ApplyID}, nil
+		// A server that predates paging ignores starting_after and serves its
+		// first page again, so a page that does not echo the anchor is not the
+		// page after it.
+		if after != "" && result.StartingAfter != after {
+			return nil, fmt.Errorf("the server did not continue after apply %s; it predates paging, so the active schema changes cannot all be listed", after)
+		}
+
+		for _, apply := range result.Applies {
+			if storage.CanonicalKey(apply.Database) != database || storage.CanonicalKey(apply.Environment) != environment {
+				continue
+			}
+			// The server already excluded terminal states; re-checking here keeps the
+			// answer correct if this ever reads a response that was not filtered.
+			activeState, active := activeStateOf(apply)
+			if !active {
+				continue
+			}
+			if !holds(apply) {
+				continue
+			}
+			return &ActiveSchemaChange{State: activeState, ApplyID: apply.ApplyID}, nil
+		}
+
+		if !result.HasMore {
+			return nil, nil
+		}
+		if len(result.Applies) == 0 {
+			return nil, fmt.Errorf("the server reports more active schema changes in %s but listed none to continue from", environment)
+		}
+		next := result.Applies[len(result.Applies)-1].ApplyID
+		if next == after {
+			return nil, fmt.Errorf("the server reports more active schema changes in %s but served the page ending at apply %s again", environment, after)
+		}
+		after = next
 	}
-	return nil, nil
+	return nil, fmt.Errorf("there are more than %d active schema changes in %s, so the check for one on %s stopped without reading them all", maxActiveSchemaChangePages*activeSchemaChangePageSize, environment, database)
 }
 
 // activeStateOf reports whether a listed apply still holds its targets, and
@@ -703,15 +755,29 @@ func CallSkipRevertAPI(endpoint, environment, applyID string) (*apitypes.Control
 // ExitWithJSON outputs a JSON error response and exits with code 1.
 // Returns nil so callers can use: return ExitWithJSON(...)
 func ExitWithJSON(code, message string) error {
-	resp := map[string]any{
-		"error": map[string]string{
-			"code":    code,
-			"message": message,
-		},
+	return exitWithJSONError(map[string]any{"code": code, "message": message})
+}
+
+// ExitWithPlanRefusalJSON is ExitWithJSON for a failed plan request. A
+// schema_refused answer also lists, under "problems", each statement the
+// refusal names, with its file, line and what to change, and under
+// "problems_omitted" how many more it names without listing them.
+func ExitWithPlanRefusalJSON(code string, err error) error {
+	detail := map[string]any{"code": code, "message": err.Error()}
+	if apiErr, ok := errors.AsType[*APIError](err); ok && len(apiErr.Problems) > 0 {
+		detail["problems"] = apiErr.Problems
+		if apiErr.ProblemsOmitted > 0 {
+			detail["problems_omitted"] = apiErr.ProblemsOmitted
+		}
 	}
+	return exitWithJSONError(detail)
+}
+
+// exitWithJSONError writes {"error": detail} to stdout and exits with code 1.
+func exitWithJSONError(detail map[string]any) error {
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
-	_ = enc.Encode(resp)
+	_ = enc.Encode(map[string]any{"error": detail})
 	os.Exit(1)
 	return nil // unreachable, but satisfies return type
 }
@@ -720,14 +786,14 @@ func ExitWithJSON(code, message string) error {
 type LockInfo struct {
 	// ID identifies the lock row. It is zero from a server that does not
 	// report it.
-	ID           int64     `json:"id"`
+	ID           int64     `json:"id,omitempty"`
 	Database     string    `json:"database"`
 	DatabaseType string    `json:"database_type"`
 	Owner        string    `json:"owner"`
-	Repository   string    `json:"repository"`
-	PullRequest  int       `json:"pull_request"`
-	CreatedAt    time.Time `json:"created_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	Repository   string    `json:"repository,omitempty"`
+	PullRequest  int       `json:"pull_request,omitempty"`
+	CreatedAt    time.Time `json:"created_at,omitzero"`
+	UpdatedAt    time.Time `json:"updated_at,omitzero"`
 }
 
 // GenerateCLIOwner generates an owner identifier for CLI-based locks and the
@@ -847,7 +913,7 @@ func ReleaseLock(endpoint, database, dbType, owner string) error {
 			// that would grant access, so only the ownership error code maps
 			// to ErrLockNotOwned; other denials surface the server's message.
 			if apiErr.Status == http.StatusForbidden && apiErr.ErrorCode == apitypes.ErrCodeLockNotOwned {
-				return ErrLockNotOwned
+				return &lockRefusalError{sentinel: ErrLockNotOwned, response: apiErr}
 			}
 			if apiErr.Status == http.StatusNotFound {
 				return ErrLockNotFound
@@ -876,7 +942,7 @@ func ReleaseLockIfUnused(endpoint, database, dbType, owner string, id int64) err
 	}
 	switch {
 	case apiErr.Status == http.StatusForbidden && apiErr.ErrorCode == apitypes.ErrCodeLockNotOwned:
-		return ErrLockNotOwned
+		return &lockRefusalError{sentinel: ErrLockNotOwned, response: apiErr}
 	case apiErr.Status == http.StatusNotFound:
 		return ErrLockNotFound
 	case apiErr.Status == http.StatusConflict && apiErr.ErrorCode == apitypes.ErrCodeLockReplaced:
@@ -906,17 +972,48 @@ func (e *LockInUseError) Error() string {
 	return fmt.Sprintf("lock is in use by apply %s (%s)", e.Holder.ApplyID, e.Holder.State)
 }
 
-// ForceReleaseLock releases a lock regardless of owner (admin override).
-func ForceReleaseLock(endpoint, database, dbType string) error {
-	err := doSendBody(endpoint, http.MethodDelete, "/api/locks", map[string]any{
+// ForceReleaseLock releases the lock row id regardless of owner (admin
+// override), and only while that row still holds the lock. The caller showed
+// or checked that lock before releasing it, so a lock released and taken
+// again in between is left held and ErrLockReplaced is returned. An id below
+// 1, from a server that does not report lock ids, releases whatever lock is
+// held, as such a server does with every force release. So does a server that
+// reports lock ids but refuses one on a forced release: it has no release
+// pinned to a row, and releases whatever lock is held for every caller.
+func ForceReleaseLock(endpoint, database, dbType string, id int64) error {
+	body := map[string]any{
 		"database":      database,
 		"database_type": dbType,
 		"force":         true,
-	})
+	}
+	if id >= 1 {
+		body["id"] = id
+	}
+	err := doSendBody(endpoint, http.MethodDelete, "/api/locks", body)
+	if id >= 1 && refusesPinnedForceRelease(err) {
+		delete(body, "id")
+		err = doSendBody(endpoint, http.MethodDelete, "/api/locks", body)
+	}
 	if IsNotFound(err) {
 		return ErrLockNotFound
 	}
+	if apiErr, ok := errors.AsType[*APIError](err); ok && apiErr.Status == http.StatusConflict && apiErr.ErrorCode == apitypes.ErrCodeLockReplaced {
+		return &lockRefusalError{sentinel: ErrLockReplaced, response: apiErr}
+	}
 	return err
+}
+
+// pinnedForceRefusal is the refusal a server that predates the pinned forced
+// release answers a forced release naming a lock id with. It carries no error
+// code, so its text is the only way to tell it from any other bad request.
+const pinnedForceRefusal = "id cannot be combined with force"
+
+// refusesPinnedForceRelease reports whether err is a server refusing a forced
+// release because it names a lock id, which that server cannot pin a forced
+// release to.
+func refusesPinnedForceRelease(err error) bool {
+	apiErr, ok := errors.AsType[*APIError](err)
+	return ok && apiErr.Status == http.StatusBadRequest && apiErr.ErrorCode == "" && strings.HasPrefix(apiErr.Message, pinnedForceRefusal)
 }
 
 // GetLock retrieves lock information for a database.
@@ -953,6 +1050,19 @@ var (
 	ErrLockNotFound = fmt.Errorf("lock not found")
 	ErrLockReplaced = fmt.Errorf("lock was released and taken again since")
 )
+
+// lockRefusalError is a lock sentinel error, such as ErrLockNotOwned, with
+// the server's response kept reachable through Unwrap, so a --json failure
+// still carries the server's error code. It matches its sentinel with
+// errors.Is and prints the sentinel's text.
+type lockRefusalError struct {
+	sentinel error
+	response *APIError
+}
+
+func (e *lockRefusalError) Error() string        { return e.sentinel.Error() }
+func (e *lockRefusalError) Is(target error) bool { return target == e.sentinel }
+func (e *lockRefusalError) Unwrap() error        { return e.response }
 
 // StatusOptions controls the status list request.
 type StatusOptions struct {

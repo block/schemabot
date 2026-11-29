@@ -14,8 +14,10 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/cliname"
 )
 
@@ -82,6 +84,45 @@ func TestInitWizardNonInteractive(t *testing.T) {
 	err := cmd.collectInputs(t.Context(), &Globals{})
 	require.ErrorContains(t, err, "--database")
 	require.ErrorContains(t, err, "--namespace")
+}
+
+// An agent runs init without a terminal. With nothing named, the error offers
+// both ways forward: the flags (with --integrated beside --storage-dsn) and a
+// sample that needs no database of its own. Once a target is named, the
+// sample is no longer offered.
+func TestInitMissingInputsNamesTheWaysForward(t *testing.T) {
+	bare := InitCmd{NonInteractive: true}
+	err := bare.collectInputsWithTerminalState(t.Context(), &Globals{}, false, false)
+	require.EqualError(t, err, "initialization needs --database, --environment, --type, --dsn, --storage-dsn (or --integrated), --namespace; "+
+		"provide them, or run init with terminal input and output to be asked; "+
+		"to try SchemaBot on a disposable local database instead, run init --sample")
+
+	for _, named := range []InitCmd{
+		{NonInteractive: true, DSN: "env:DATABASE_URL"},
+		{NonInteractive: true, Database: "shop"},
+		{NonInteractive: true, Namespaces: []string{"public"}},
+		{NonInteractive: true, Environment: "staging"},
+	} {
+		err := named.collectInputsWithTerminalState(t.Context(), &Globals{}, false, false)
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "--sample")
+		assert.Contains(t, err.Error(), "--storage-dsn (or --integrated)")
+	}
+
+	for _, storage := range []InitCmd{
+		{NonInteractive: true, Integrated: true},
+		{NonInteractive: true, StorageDSN: "env:STORAGE_URL"},
+	} {
+		err := storage.collectInputsWithTerminalState(t.Context(), &Globals{}, false, false)
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "storage-dsn")
+		assert.NotContains(t, err.Error(), "--sample")
+	}
+
+	development := InitCmd{NonInteractive: true, Type: "postgres", Environment: "development"}
+	err = development.collectInputsWithTerminalState(t.Context(), &Globals{}, false, false)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "run init --sample")
 }
 func TestInitWizardMissingVariableAndNarrowTerminal(t *testing.T) {
 	t.Setenv("DATABASE_URL", "")
@@ -519,7 +560,7 @@ func (r initBrokenTerminal) Read([]byte) (int, error) {
 
 func TestInitTerminalFailureJoinsCleanup(t *testing.T) {
 	started, cleaned := make(chan struct{}), make(chan struct{})
-	_, err := runInitProgress(t.Context(), "connect and verify", func(ctx context.Context, report func(string)) (*initResult, error) {
+	_, err := runInitProgress(t.Context(), "connect and verify", func(ctx context.Context, report, _ func(string)) (*initResult, error) {
 		defer close(cleaned)
 		close(started)
 		<-ctx.Done()
@@ -541,7 +582,7 @@ func TestInitTerminalFailureJoinsCleanup(t *testing.T) {
 // registration, and prints no interrupt notice.
 func TestInitTerminalFailureAfterRegistrationExitsOne(t *testing.T) {
 	started := make(chan struct{})
-	_, err := runInitProgress(t.Context(), "connect and verify", func(ctx context.Context, report func(string)) (*initResult, error) {
+	_, err := runInitProgress(t.Context(), "connect and verify", func(ctx context.Context, report, _ func(string)) (*initResult, error) {
 		close(started)
 		<-ctx.Done()
 		return nil, retainedInitError(ctx, fmt.Errorf("import live schema: %w", ctx.Err()))
@@ -581,7 +622,7 @@ func (initCancelKeyProgram) Send(tea.Msg) {}
 // with the interrupt status.
 func TestInitProgressCancelKeyAfterRegistrationExitsInterrupted(t *testing.T) {
 	running := make(chan struct{})
-	_, err := runInitProgressProgram(t.Context(), func(ctx context.Context, report func(string)) (*initResult, error) {
+	_, err := runInitProgressProgram(t.Context(), func(ctx context.Context, report, _ func(string)) (*initResult, error) {
 		close(running)
 		<-ctx.Done()
 		return nil, retainedInitError(ctx, fmt.Errorf("import live schema: %w", ctx.Err()))
@@ -604,7 +645,7 @@ func (initStartupFailure) Send(tea.Msg)            {}
 
 func TestInitTerminalStartupFailureDoesNotInitialize(t *testing.T) {
 	called := false
-	_, err := runInitProgressProgram(t.Context(), func(ctx context.Context, report func(string)) (*initResult, error) {
+	_, err := runInitProgressProgram(t.Context(), func(ctx context.Context, report, _ func(string)) (*initResult, error) {
 		called = true
 		return nil, nil
 	}, func(tea.Model) initProgressProgram { return initStartupFailure{} })
@@ -617,7 +658,7 @@ func TestInitCancelledBeforeWorkReturnsError(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	called := false
-	result, err := runInitProgress(ctx, "connect and verify", func(context.Context, func(string)) (*initResult, error) {
+	result, err := runInitProgress(ctx, "connect and verify", func(context.Context, func(string), func(string)) (*initResult, error) {
 		called = true
 		return &initResult{}, nil
 	}, tea.WithInput(nil), tea.WithOutput(io.Discard), tea.WithoutRenderer())
@@ -722,4 +763,47 @@ func TestInitProgressHeading(t *testing.T) {
 			require.Contains(t, m.View(), "SchemaBot  /  "+heading)
 		})
 	}
+}
+
+// The import says which tables it left to the database and why, before the
+// next step, so the operator learns at setup that SchemaBot will not manage
+// them.
+func TestInitCompletionNamesSkippedTables(t *testing.T) {
+	output := stripAnsi(initCompletion(&initResult{SchemaDir: "schema", Profile: "default", Tables: 1, SkippedTables: []initSkippedTable{
+		{Namespace: "public", Table: "audit_log", Reason: "unlogged tables cannot be rendered as a desired schema"},
+	}}, "development", "default", "schemabot"))
+	require.Contains(t, output, "Not managed: 1 table has no schema file, so schemabot.yaml lists it in ignore_tables:\n    public.audit_log: unlogged tables cannot be rendered as a desired schema\n\n  Make your first edit")
+
+	output = initCompletion(&initResult{SchemaDir: "schema", Profile: "default", Tables: 1}, "development", "default", "schemabot")
+	require.NotContains(t, output, "Not managed")
+}
+
+func TestInitSkippedTablesFlattensEveryNamespace(t *testing.T) {
+	require.Equal(t, []initSkippedTable{
+		{Namespace: "billing", Table: "ledger", Reason: "schema files cannot describe its table inheritance"},
+		{Namespace: "public", Table: "audit_log", Reason: "unlogged tables cannot be rendered as a desired schema"},
+	}, initSkippedTables([]skippedTableGroup{
+		{Namespace: "billing", Tables: []apitypes.SkippedTable{{Table: "ledger", Reason: "schema files cannot describe its table inheritance"}}},
+		{Namespace: "public", Tables: []apitypes.SkippedTable{{Table: "audit_log", Reason: "unlogged tables cannot be rendered as a desired schema"}}},
+	}))
+	require.Nil(t, initSkippedTables(nil))
+}
+
+// The sample is how a Vitess target is set up: the organization and service
+// token the engine needs come from sample setup, not from flags. So the engine
+// check passes a Vitess sample through and sends anyone naming a Vitess
+// database by hand to the sample instead of failing with the SQL engines.
+func TestInitAcceptsVitessOnlyAsASample(t *testing.T) {
+	sample := InitCmd{
+		Database: "shop", Environment: "development", Type: "vitess", DSN: "env:APP",
+		StorageDSN: "env:STATE", Namespaces: []string{"shop"}, Sample: true, NonInteractive: true,
+	}
+	require.NoError(t, sample.collectInputsWithTerminalState(t.Context(), &Globals{}, false, false))
+
+	byHand := InitCmd{
+		Database: "shop", Environment: "development", Type: "vitess", DSN: "env:APP",
+		StorageDSN: "env:STATE", Namespaces: []string{"shop"}, NonInteractive: true,
+	}
+	err := byHand.collectInputsWithTerminalState(t.Context(), &Globals{}, false, false)
+	require.ErrorContains(t, err, "init --sample --type vitess")
 }

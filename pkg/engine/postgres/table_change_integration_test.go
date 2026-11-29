@@ -89,14 +89,14 @@ func TestEngineCompareSchemaFileChange(t *testing.T) {
 			wantSame:     true,
 		},
 		{
-			// The diff does not act on this clause, so the head runs only the
-			// approved ADD COLUMN.
+			// The storage mode is part of the column the head adds, so the
+			// head runs a statement the approval did not cover.
 			name:         "a column storage mode the head adds to the PR's column",
 			approvedBase: orders("id bigint PRIMARY KEY"),
 			approved:     orders("id bigint PRIMARY KEY, note text"),
 			headBase:     orders("id bigint PRIMARY KEY, total bigint"),
 			head:         orders("id bigint PRIMARY KEY, total bigint, note text STORAGE EXTERNAL"),
-			wantSame:     true,
+			wantReason:   "text STORAGE EXTERNAL",
 		},
 		{
 			name:         "index storage parameters the head changes on the default branch's index",

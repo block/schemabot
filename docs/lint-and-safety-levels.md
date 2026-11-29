@@ -69,6 +69,11 @@ storage, insert-order, and online-copy tradeoffs.
 
 ## Auto-fixing lint issues (`fix-lint`)
 
+`fix-lint` is not listed in `schemabot --help`. It runs, and this page
+documents it, but it is not advertised on the command line while a fixed
+file still comes back in the parser's canonical rendering rather than the
+`SHOW CREATE TABLE` form the rest of the schema directory keeps.
+
 `schemabot fix-lint -s <schema-dir>` rewrites the schema files in place to
 resolve the findings that have a mechanical fix, and lists the ones that need a
 human decision. `--dry-run` previews the fixes without writing anything. Run it
@@ -252,8 +257,10 @@ Blocked changes sit above unsafe changes on the ladder: the engine cannot
 execute the statement at all, so an apply is guaranteed to fail on it. There is
 no flag that lets a blocked change through — the guidance is to rewrite the
 statement as a supported schema change. Blocked changes render on the plan
-comment and again on the locked apply comment, and any apply command is
-rejected up front while they are present. The plan comment offers no apply
+comment, on the locked apply comment, and at the end of `schemabot plan`, which
+exits non-zero. Both surfaces list the same changes for the same reasons, and
+statements on one table refused for one reason are named once with their count.
+Any apply command is rejected up front while they are present. The plan comment offers no apply
 command for an environment with a blocked change; its footer offers the
 re-plan to run once the statement is rewritten. Local apply admission re-checks the
 whole stored plan before creating or attaching apply work, so a dispatch for

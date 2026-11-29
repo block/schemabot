@@ -30,7 +30,7 @@ func durableCheckRunRerequestEvent(t *testing.T) *storage.WebhookEvent {
 		"installation": {"id": 12345}
 	}`)
 	return &storage.WebhookEvent{
-		Provider:    storage.WebhookProviderGitHub,
+		Provider:    storage.ProviderGitHub,
 		DeliveryID:  "delivery-check-run-1",
 		Event:       "check_run",
 		Action:      "rerequested",
@@ -54,7 +54,7 @@ func durableCheckRunCompletedEvent(t *testing.T) *storage.WebhookEvent {
 		"installation": {"id": 12345}
 	}`)
 	return &storage.WebhookEvent{
-		Provider:    storage.WebhookProviderGitHub,
+		Provider:    storage.ProviderGitHub,
 		DeliveryID:  "delivery-check-run-completed-1",
 		Event:       "check_run",
 		Action:      "completed",
@@ -85,7 +85,7 @@ func TestDurableCheckRunCompletionQueuesAndAcks(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, rr.Code)
 	require.JSONEq(t, `{"message":"check_run completion queued"}`, rr.Body.String())
-	event, err := events.GetByDeliveryID(t.Context(), storage.WebhookProviderGitHub, "delivery-check-run-completed-1")
+	event, err := events.GetByDeliveryID(t.Context(), storage.ProviderGitHub, "delivery-check-run-completed-1")
 	require.NoError(t, err)
 	require.NotNil(t, event)
 	require.Equal(t, "check_run", event.Event)
@@ -165,7 +165,7 @@ func TestDurableCheckRunRerequestQueuesAndAcks(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, rr.Code)
 	require.JSONEq(t, `{"message":"check_run rerequest queued"}`, rr.Body.String())
-	event, err := events.GetByDeliveryID(t.Context(), storage.WebhookProviderGitHub, "delivery-check-run-1")
+	event, err := events.GetByDeliveryID(t.Context(), storage.ProviderGitHub, "delivery-check-run-1")
 	require.NoError(t, err)
 	require.NotNil(t, event)
 	require.Equal(t, "check_run", event.Event)
@@ -231,7 +231,7 @@ func TestDurableCheckRunRerequestSkipsNonSchemaBotCheck(t *testing.T) {
 // row cannot wedge the queue.
 func TestDurableCheckRunDriverCompletesUnsupportedAction(t *testing.T) {
 	store := newScriptedWebhookEventStore(&storage.WebhookEvent{
-		Provider:   storage.WebhookProviderGitHub,
+		Provider:   storage.ProviderGitHub,
 		DeliveryID: "delivery-check-run-created",
 		Event:      "check_run",
 		Action:     "created",
@@ -255,7 +255,7 @@ func TestDurableCheckRunDriverCompletesUnsupportedAction(t *testing.T) {
 // it (no retry) rather than crash-looping the fleet on a poison row.
 func TestDurableCheckRunDriverFailsMalformedTerminally(t *testing.T) {
 	store := newScriptedWebhookEventStore(&storage.WebhookEvent{
-		Provider:   storage.WebhookProviderGitHub,
+		Provider:   storage.ProviderGitHub,
 		DeliveryID: "delivery-check-run-malformed",
 		Event:      "check_run",
 		Payload:    []byte(`{not json`),
@@ -335,9 +335,10 @@ func serveCheckRunPRHead(t *testing.T, mux *http.ServeMux, currentHeadSHA string
 	t.Helper()
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/7", func(w http.ResponseWriter, _ *http.Request) {
 		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{
-			"head": map[string]any{"sha": currentHeadSHA, "ref": "feature-branch"},
-			"base": map[string]any{"sha": "def456", "ref": "main", "repo": map[string]any{"default_branch": "main"}},
-			"user": map[string]any{"login": "testuser"},
+			"state": "open",
+			"head":  map[string]any{"sha": currentHeadSHA, "ref": "feature-branch"},
+			"base":  map[string]any{"sha": "def456", "ref": "main", "repo": map[string]any{"default_branch": "main"}},
+			"user":  map[string]any{"login": "testuser"},
 		}))
 	})
 }
@@ -368,6 +369,39 @@ func TestDurableCheckRunDriverCompletesStaleHead(t *testing.T) {
 	require.Equal(t, int64(0), fileListCalls.Load(), "a stale rerequest must stop before config discovery")
 }
 
+// A durable rerequest on a closed PR completes without running discovery: a
+// closed PR is read-only history, and planning it again would recreate the
+// stored check state close cleanup removed.
+func TestDurableCheckRunDriverCompletesClosedPR(t *testing.T) {
+	store := newScriptedWebhookEventStore(durableCheckRunRerequestEvent(t))
+	ghClient, mux := setupGitHubServer(t)
+	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/7", func(w http.ResponseWriter, _ *http.Request) {
+		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+			"state": "closed",
+			"head":  map[string]any{"sha": "head-sha", "ref": "feature-branch"},
+			"base":  map[string]any{"sha": "def456", "ref": "main", "repo": map[string]any{"default_branch": "main"}},
+			"user":  map[string]any{"login": "testuser"},
+		}))
+	})
+	var fileListCalls atomic.Int64
+	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/7/files", func(w http.ResponseWriter, _ *http.Request) {
+		fileListCalls.Add(1)
+		require.NoError(t, json.NewEncoder(w).Encode([]map[string]any{}))
+	})
+	factory := &fakeClientFactory{client: ghclient.NewInstallationClient(ghClient, testLogger())}
+	h := newDurableDriverHandler(t, store, nil, factory)
+
+	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+	select {
+	case <-store.completed:
+	default:
+		require.FailNow(t, "expected a closed-PR rerequest to be marked completed")
+	}
+	require.Empty(t, store.failed)
+	require.Equal(t, int64(0), fileListCalls.Load(), "a closed PR is not planned again")
+}
+
 // A GitHub failure verifying the current head is uncertainty, not staleness, so
 // the delivery stays retryable rather than silently completing and dropping the
 // re-plan.
@@ -385,7 +419,7 @@ func TestDurableCheckRunDriverRetriesHeadVerificationFailure(t *testing.T) {
 	select {
 	case failure := <-store.failed:
 		require.NotNil(t, failure.retryAfter, "head-verification failure must stay retryable")
-		require.Contains(t, failure.errMsg, "verify current head for durable check_run rerequest")
+		require.Contains(t, failure.errMsg, "verify current head for check_run rerequest")
 	default:
 		require.FailNow(t, "expected head-verification failure to be marked failed")
 	}
@@ -437,7 +471,7 @@ func TestDurableCheckRunDriverFailsPRFileCapTerminally(t *testing.T) {
 
 	select {
 	case failure := <-store.failedPermanent:
-		require.Contains(t, failure.errMsg, "auto-plan for durable check_run rerequest")
+		require.Contains(t, failure.errMsg, "auto-plan for check_run rerequest")
 		require.Contains(t, failure.errMsg, "reached GitHub API limit")
 	default:
 		require.FailNow(t, "expected an over-cap rerequest to be dead-lettered")

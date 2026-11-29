@@ -851,17 +851,22 @@ func (c *LocalClient) stopOwnedApply(ctx context.Context, req *ternv1.StopReques
 	stopCreds, err := c.stopEngineForTasks(ctx, eng, tasks, targetApplyID)
 	if err != nil {
 		if engine.IsAlreadyCompleted(err) {
-			skippedCount, settleErr := c.settleControlForCompletedEngineChange(ctx, "stop", tasks, targetApplyID, targetApply, caller, err)
+			skippedCount, queued, settleErr := c.settleControlForCompletedEngineChange(ctx, "stop", tasks, targetApplyID, targetApply, caller, err)
 			if settleErr != nil {
 				return nil, settleErr
 			}
-			return &ternv1.StopResponse{
-				Accepted:     true,
-				SkippedCount: skippedCount,
-				ErrorMessage: "Schema change already completed before the stop; apply recorded as completed",
-			}, nil
+			if queued == 0 {
+				return &ternv1.StopResponse{
+					Accepted:     true,
+					SkippedCount: skippedCount,
+					ErrorMessage: "Schema change already completed before the stop; apply recorded as completed",
+				}, nil
+			}
+			// The step the engine was running completed; the steps queued
+			// behind it never started, so the stop applies to them.
+		} else {
+			return nil, fmt.Errorf("engine stop failed: %w", err)
 		}
-		return nil, fmt.Errorf("engine stop failed: %w", err)
 	}
 
 	// Cancel the apply goroutine's context so it stops iterating over tasks.
@@ -1006,17 +1011,22 @@ func (c *LocalClient) cancelOwnedApply(ctx context.Context, req *ternv1.CancelRe
 	applyCancel := c.currentApplyCancel()
 	if err := c.cancelEngineForTasks(ctx, eng, tasks, targetApplyID); err != nil {
 		if engine.IsAlreadyCompleted(err) {
-			skippedCount, settleErr := c.settleControlForCompletedEngineChange(ctx, "cancel", tasks, targetApplyID, targetApply, caller, err)
+			skippedCount, queued, settleErr := c.settleControlForCompletedEngineChange(ctx, "cancel", tasks, targetApplyID, targetApply, caller, err)
 			if settleErr != nil {
 				return nil, settleErr
 			}
-			return &ternv1.CancelResponse{
-				Accepted:     true,
-				SkippedCount: skippedCount,
-				ErrorMessage: "Schema change already completed before the cancel; apply recorded as completed",
-			}, nil
+			if queued == 0 {
+				return &ternv1.CancelResponse{
+					Accepted:     true,
+					SkippedCount: skippedCount,
+					ErrorMessage: "Schema change already completed before the cancel; apply recorded as completed",
+				}, nil
+			}
+			// The step the engine was running completed; the steps queued
+			// behind it never started, so the cancel applies to them.
+		} else {
+			return nil, fmt.Errorf("engine cancel failed: %w", err)
 		}
-		return nil, fmt.Errorf("engine cancel failed: %w", err)
 	}
 	// The drive is woken before the tasks are recorded cancelled: its engine
 	// run has just been cancelled underneath it, and a drive still running
@@ -1025,8 +1035,8 @@ func (c *LocalClient) cancelOwnedApply(ctx context.Context, req *ternv1.CancelRe
 	c.wakeDriveForControl(ctx, applyCancel, engine.ErrCancelledByOperator, targetApply, "cancel")
 
 	if targetApply != nil {
-		if err := c.releaseCancelledArtifacts(ctx, eng, targetApply, tasks); err != nil {
-			c.logSkippedArtifactRelease(ctx, targetApply, err)
+		if err := c.releaseCancelledArtifacts(ctx, eng, targetApply, c.tasksAfterCancel(ctx, targetApply, tasks)); err != nil {
+			c.logSkippedArtifactRelease(ctx, targetApply, cancelledRelease, err)
 		}
 		// The cancel is consumed at a drive checkpoint, where no engine call
 		// holds work the drive set up, so no drive's own cleanup reclaims work
@@ -1052,7 +1062,8 @@ func (c *LocalClient) cancelOwnedApply(ctx context.Context, req *ternv1.CancelRe
 		return nil, fmt.Errorf("cancel schema change on database %s: %w", c.config.Database, err)
 	}
 	if applyID > 0 && cancelledCount > 0 {
-		if opLease, operationScoped := operationLeaseOnlyDrive(ctx); operationScoped {
+		opLease, operationScoped := operationLeaseOnlyDrive(ctx)
+		if operationScoped {
 			c.leaveApplyRowToProjection(targetApply, opLease, state.Task.Cancelled)
 		} else if err := c.markApplyCancelled(ctx, applyID); err != nil {
 			return nil, err
@@ -1063,6 +1074,9 @@ func (c *LocalClient) cancelOwnedApply(ctx context.Context, req *ternv1.CancelRe
 		}
 		c.logApplyEvent(ctx, applyID, nil, storage.LogLevelInfo, storage.LogEventCancelRequested, storage.LogSourceSchemaBot,
 			eventMsg, "", "")
+		if !operationScoped {
+			c.notifyTerminalAfterCancel(ctx, applyID, targetApply)
+		}
 	}
 	if cancelledCount == 0 && skippedCount == 0 {
 		// No apply was resolved and the database has no targetable tasks: there
@@ -1662,10 +1676,12 @@ func (c *LocalClient) processPendingStopControlRequest(ctx context.Context, appl
 	}
 
 	stopCtx := context.WithoutCancel(ctx)
-	resp, err := c.stopOwnedApply(stopCtx, &ternv1.StopRequest{
-		ApplyId:     apply.ApplyIdentifier,
-		Environment: apply.Environment,
-	}, controlRequestCaller(controlReq))
+	resp, err := sendUntilSettled(ctx, c, logger, apply, "stop", storage.LogEventStopRequested, func() (*ternv1.StopResponse, error) {
+		return c.stopOwnedApply(stopCtx, &ternv1.StopRequest{
+			ApplyId:     apply.ApplyIdentifier,
+			Environment: apply.Environment,
+		}, controlRequestCaller(controlReq))
+	})
 	if err != nil {
 		if settled, settleErr := c.failPendingRequestForSettledOutcome(stopCtx, logger, apply, storage.ControlOperationStop, storage.LogEventStopRequested, controlReq, err); settled {
 			// The request is resolved terminally but no stop took effect: the
@@ -1753,15 +1769,22 @@ func (c *LocalClient) processPendingCancelControlRequest(ctx context.Context, ap
 	}
 
 	cancelCtx := context.WithoutCancel(ctx)
-	resp, err := c.cancelOwnedApply(cancelCtx, &ternv1.CancelRequest{
-		ApplyId:     apply.ApplyIdentifier,
-		Environment: apply.Environment,
-	}, controlRequestCaller(controlReq))
+	resp, err := sendUntilSettled(ctx, c, logger, apply, "cancel", storage.LogEventCancelRequested, func() (*ternv1.CancelResponse, error) {
+		return c.cancelOwnedApply(cancelCtx, &ternv1.CancelRequest{
+			ApplyId:     apply.ApplyIdentifier,
+			Environment: apply.Environment,
+		}, controlRequestCaller(controlReq))
+	})
 	if err != nil {
 		if settled, settleErr := c.failPendingRequestForSettledOutcome(cancelCtx, logger, apply, storage.ControlOperationCancel, storage.LogEventCancelRequested, controlReq, err); settled {
 			// See the stop counterpart: the change already settled, so the drive
 			// records that outcome rather than an operator cancel.
 			return false, settleErr
+		}
+		if deferred, deferErr := c.deferCancelToNextStep(cancelCtx, logger, apply, controlReq, err); deferErr != nil || deferred {
+			// The running step finishes on its own and the request stays
+			// pending, so nothing is cancelled yet and the drive keeps going.
+			return false, deferErr
 		}
 		if declined, declineErr := c.failPendingRequestForUnsupportedOperation(cancelCtx, logger, apply, storage.ControlOperationCancel, storage.LogEventCancelRequested, controlReq, err); declined {
 			// The request is resolved terminally but no cancel took effect:
@@ -1795,6 +1818,126 @@ func (c *LocalClient) processPendingCancelControlRequest(ctx context.Context, ap
 		return true, nil
 	}
 	return true, nil
+}
+
+// cancelDeferralKey names one cancel command: the request row and the revision
+// it was armed at.
+type cancelDeferralKey struct {
+	requestID int64
+	revision  int64
+}
+
+// deferCancelToNextStep keeps a cancel pending when the engine declined it for
+// the running step only and the operator's share of the apply still has steps
+// that have not started. The running step finishes on its own; the drive reads
+// the still-pending cancel before it starts the next step, where no engine
+// work is live, and cancels the apply there, so no queued step runs. Failing
+// the request instead would let every queued step run after the operator asked
+// for the schema change to end. With nothing queued there is no later step to
+// stop, so the caller declines the request, except under a drive that holds
+// only its operation's lease: the request is shared with sibling operations
+// that may still have steps queued, so it stays pending for them and for the
+// apply-state projection (CO-1). A step's statement is
+// bounded by its own timeouts, so the wait delays the cancel without wedging
+// the drive (CO-2). Returns deferred=false when the decline is not one for the
+// running step only.
+func (c *LocalClient) deferCancelToNextStep(ctx context.Context, logger *slog.Logger, apply *storage.Apply, controlReq *storage.ApplyControlRequest, declineErr error) (deferred bool, err error) {
+	if !engine.DeclinesRunningStepOnly(declineErr) {
+		return false, nil
+	}
+	tasks, err := c.storage.Tasks().GetByApplyID(ctx, apply.ID)
+	if err != nil {
+		return false, fmt.Errorf("process pending cancel for apply %s: %w; read its tasks to decide whether the cancel waits for the next step: %w", apply.ApplyIdentifier, declineErr, err)
+	}
+	queued := queuedTaskCount(c.operationShareOfTasks(ctx, tasks, apply, "cancel"))
+	if queued == 0 {
+		if _, operationScoped := operationLeaseOnlyDrive(ctx); operationScoped {
+			// The request is shared by every operation of the apply, and a
+			// sibling operation can still have steps queued that its own drive
+			// cancels at its next step boundary. Declining it from this share
+			// would fail the cancel for all of them, so the request stays
+			// pending and the apply-state projection settles it once every
+			// operation's outcome is known.
+			key := cancelDeferralKey{requestID: controlReq.ID, revision: controlReq.Revision}
+			if _, announced := c.cancelDeferralsAnnounced.LoadOrStore(key, struct{}{}); announced {
+				logger.Debug("cancel still pending for the other operations and the apply-state projection",
+					"requested_by", controlRequestCaller(controlReq))
+				return true, nil
+			}
+			logger.Info("cancel declined for the running step and this operation has no step queued behind it; the request stays pending for the other operations and the apply-state projection",
+				"requested_by", controlRequestCaller(controlReq), "state", apply.State, "error", declineErr)
+			return true, nil
+		}
+		logger.Info("cancel declined for the running step and no step is queued behind it; resolving the request as declined",
+			"requested_by", controlRequestCaller(controlReq), "state", apply.State, "error", declineErr)
+		return false, nil
+	}
+	reason := declineErr.Error()
+	if decline, ok := engine.AsUnsupportedOperation(declineErr); ok {
+		reason = decline.Error()
+	}
+	key := cancelDeferralKey{requestID: controlReq.ID, revision: controlReq.Revision}
+	if _, announced := c.cancelDeferralsAnnounced.LoadOrStore(key, struct{}{}); announced {
+		logger.Debug("cancel still waits for the running step to finish; the request stays pending",
+			"requested_by", controlRequestCaller(controlReq), "queued_steps", queued)
+		return true, nil
+	}
+	caller := controlRequestCaller(controlReq)
+	logger.Info("cancel waits for the running step to finish; the request stays pending and ends the schema change before the next step starts",
+		"requested_by", caller, "state", apply.State, "queued_steps", queued, "reason", reason)
+	c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelInfo, storage.LogEventCancelRequested, storage.LogSourceSchemaBot,
+		fmt.Sprintf("Cancel waits for the running step to finish (%s). It ends the schema change before the next step starts%s", reason, callerApplyLogSuffix(caller)), "", "")
+	return true, nil
+}
+
+// queuedTaskCount counts the tasks that have not started.
+func queuedTaskCount(tasks []*storage.Task) int {
+	var queued int
+	for _, task := range tasks {
+		if state.IsState(task.State, state.Task.Pending) {
+			queued++
+		}
+	}
+	return queued
+}
+
+// controlSettleRetryPause spaces the attempts of a stop or cancel the engine
+// has not settled yet, so an engine that reports it without waiting cannot
+// spin the drive.
+const controlSettleRetryPause = time.Second
+
+// sendUntilSettled sends a stop or cancel again while the engine reports that
+// the runner it interrupted has not returned (engine.NotSettledError), for as
+// long as this drive holds its claim. Only the engine that started the runner
+// can see it, and that engine is in this process, so the command is retried
+// here rather than handed back: a drive that exited would let a peer claim the
+// apply, and the peer's engine, which tracks no runner, would settle the
+// command while the runner here is still alive (OW-3). Each attempt is bounded
+// by the engine's own settle wait, so the drive's heartbeat keeps the claim,
+// and a lost claim or a shutdown ends the loop between attempts with the
+// request still pending. The first wait is recorded on the apply's timeline so
+// the operator sees why the command has not taken effect.
+func sendUntilSettled[R any](ctx context.Context, c *LocalClient, logger *slog.Logger, apply *storage.Apply, operation, event string, send func() (R, error)) (R, error) {
+	resp, err := send()
+	for attempt := 1; engine.IsNotSettled(err); attempt++ {
+		if attempt == 1 {
+			// Written past the drive's end, like the stop and cancel writes,
+			// so a drive that ends on its first wait still says why.
+			c.logApplyEvent(context.WithoutCancel(ctx), apply.ID, nil, storage.LogLevelWarn, event, storage.LogSourceSchemaBot,
+				fmt.Sprintf("The %s is waiting for the interrupted schema change to come down; SchemaBot keeps sending it until it does", operation), "", "")
+		}
+		select {
+		case <-ctx.Done():
+			logger.Warn(operation+" not settled and the drive is ending; leaving the request pending for the next drive",
+				append(apply.MutableLogAttrs(), "attempts", attempt, "error", err)...)
+			return resp, err
+		case <-time.After(controlSettleRetryPause):
+		}
+		logger.Warn(operation+" not settled; the interrupted runner is still alive, sending the "+operation+" again",
+			append(apply.MutableLogAttrs(), "attempts", attempt, "error", err)...)
+		resp, err = send()
+	}
+	return resp, err
 }
 
 // processPendingCancelOrStopControlRequest consumes whichever of the two the
@@ -2858,17 +3001,21 @@ func (c *LocalClient) settleTaskCompletedOnEngine(ctx context.Context, task *sto
 // settleControlForCompletedEngineChange terminalizes a stop or cancel that the
 // engine rejected because the schema change had already completed on its
 // backend before the operation arrived. The backend's terminal outcome is
-// authoritative: the change is live on the target, so the stored apply and its
-// still-active tasks settle to completed — recording them stopped or cancelled
-// would misrepresent a schema change that actually landed — and the accepted
-// settle lets the durable control request resolve, so the operator's claim
-// loop stops re-running an operation the engine will reject forever. Returns
-// the number of targeted tasks that were already terminal. An apply already in
-// a non-resumable terminal state keeps its outcome. operation names the
-// rejected verb ("stop" or "cancel") for logs and the apply event.
-func (c *LocalClient) settleControlForCompletedEngineChange(ctx context.Context, operation string, tasks []*storage.Task, targetApplyID int64, targetApply *storage.Apply, caller string, rejection error) (int64, error) {
+// authoritative: the change is live on the target, so the targeted tasks that
+// started settle to completed — recording them stopped or cancelled would
+// misrepresent a schema change that actually landed. A task that never started
+// ran no SQL, so the engine's completion is not its outcome: it stays queued
+// and the count of such tasks is returned, for the caller to apply the stop or
+// cancel to them. Only with none queued does the apply settle completed, so
+// the accepted settle lets the durable control request resolve and the
+// operator's claim loop stops re-running an operation the engine will reject
+// forever. Returns the number of targeted tasks that were already terminal and
+// the number still queued. An apply already in a non-resumable terminal state
+// keeps its outcome. operation names the rejected verb ("stop" or "cancel")
+// for logs and the apply event.
+func (c *LocalClient) settleControlForCompletedEngineChange(ctx context.Context, operation string, tasks []*storage.Task, targetApplyID int64, targetApply *storage.Apply, caller string, rejection error) (skipped, queued int64, err error) {
 	now := time.Now()
-	var completedCount, skippedCount, applyID int64
+	var completedCount, skippedCount, queuedCount, applyID int64
 	if targetApply != nil {
 		applyID = targetApply.ID
 	}
@@ -2883,13 +3030,30 @@ func (c *LocalClient) settleControlForCompletedEngineChange(ctx context.Context,
 			skippedCount++
 			continue
 		}
+		if state.IsState(task.State, state.Task.Pending) {
+			queuedCount++
+			continue
+		}
 		if err := c.settleTaskCompletedOnEngine(ctx, task, operation, now); err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 		completedCount++
 	}
 	if applyID == 0 {
-		return 0, fmt.Errorf("%s found the schema change already completed on the engine, but resolved no apply to settle: %w", operation, rejection)
+		return 0, 0, fmt.Errorf("%s found the schema change already completed on the engine, but resolved no apply to settle: %w", operation, rejection)
+	}
+	if queuedCount > 0 {
+		attrs := []any{"database", c.config.Database}
+		if targetApply != nil {
+			attrs = targetApply.LogAttrs()
+		}
+		c.logger.Info("engine rejected "+operation+" because the running step already completed; the step is recorded completed and the "+operation+" applies to the steps queued behind it",
+			append(attrs,
+				"requested_by", caller,
+				"completed_task_count", completedCount,
+				"queued_task_count", queuedCount,
+				"error", rejection)...)
+		return skippedCount, queuedCount, nil
 	}
 	// A multi-operation drive owns only its operation: the tasks settled above
 	// carry the completed outcome, the operator derives the operation row from
@@ -2908,26 +3072,26 @@ func (c *LocalClient) settleControlForCompletedEngineChange(ctx context.Context,
 				"completed_task_count", completedCount,
 				"terminal_task_count", skippedCount,
 				"error", rejection)...)
-		return skippedCount, nil
+		return skippedCount, 0, nil
 	}
 	apply, err := c.storage.Applies().Get(ctx, applyID)
 	if err != nil {
-		return 0, fmt.Errorf("load apply %d to settle %s for a completed schema change: %w", applyID, operation, err)
+		return 0, 0, fmt.Errorf("load apply %d to settle %s for a completed schema change: %w", applyID, operation, err)
 	}
 	if apply == nil {
-		return 0, fmt.Errorf("load apply %d to settle %s for a completed schema change: %w", applyID, operation, storage.ErrApplyNotFound)
+		return 0, 0, fmt.Errorf("load apply %d to settle %s for a completed schema change: %w", applyID, operation, storage.ErrApplyNotFound)
 	}
 	if state.IsTerminalApplyState(apply.State) && !state.IsState(apply.State, state.Apply.Stopped) {
 		c.logger.Info(operation+" found the schema change already completed on the engine and the apply already terminal; accepting without a state change",
 			append(apply.LogAttrs(), "requested_by", caller)...)
-		return skippedCount, nil
+		return skippedCount, 0, nil
 	}
 	previousState := apply.State
 	apply.State = state.Apply.Completed
 	apply.CompletedAt = &now
 	apply.UpdatedAt = now
 	if err := c.storage.Applies().Update(ctx, apply); err != nil {
-		return 0, fmt.Errorf("mark apply %s completed after %s found the schema change already completed on the engine: %w", apply.ApplyIdentifier, operation, err)
+		return 0, 0, fmt.Errorf("mark apply %s completed after %s found the schema change already completed on the engine: %w", apply.ApplyIdentifier, operation, err)
 	}
 	adjustActiveAppliesForTransition(ctx, apply, previousState)
 	c.logger.Warn("engine rejected "+operation+" because the schema change already completed; apply settled as completed",
@@ -2944,10 +3108,61 @@ func (c *LocalClient) settleControlForCompletedEngineChange(ctx context.Context,
 	// the stored request, so a request still pending here posts a summary that
 	// says nothing about the command the operator issued.
 	if err := SettlePendingCancelForResolvedApply(ctx, c.storage, c.logger, apply); err != nil {
-		return 0, fmt.Errorf("settle the pending cancel the completed schema change outran for apply %s: %w", apply.ApplyIdentifier, err)
+		return 0, 0, fmt.Errorf("settle the pending cancel the completed schema change outran for apply %s: %w", apply.ApplyIdentifier, err)
 	}
 	c.notifyTerminalObserver(apply, tasks)
-	return skippedCount, nil
+	return skippedCount, 0, nil
+}
+
+// notifyTerminalAfterCancel delivers the terminal notification for an apply a
+// cancel just settled. A cancel resolves the apply directly to a terminal state
+// and surfaces through the terminal summary, and the cancel path is the writer
+// that moved it there, so it owes the summary and Check Run refresh, the same
+// as the task-less cancel path and a failed drive do. The drive it woke cannot
+// deliver them: the cancel cancelled the drive's context, so the drive hands
+// the apply back without finalizing it. An observer held by a drive in another
+// process is delivered by that drive's finalization, which finds the apply
+// already terminal; the summary-marker claim keeps the two exactly-once. When
+// the reload fails the apply stays terminal and summary reconciliation posts
+// what this could not.
+func (c *LocalClient) notifyTerminalAfterCancel(ctx context.Context, applyID int64, target *storage.Apply) {
+	if c.getObserver(applyID) == nil {
+		c.logger.Debug("cancel settled an apply this process holds no observer for; the drive that holds it delivers the terminal summary",
+			c.cancelTargetLogAttrs(target)...)
+		return
+	}
+	apply, err := c.storage.Applies().Get(ctx, applyID)
+	if err != nil {
+		c.logger.Warn("cancel settled the apply but could not reload it to post the terminal summary; summary reconciliation posts it",
+			append(c.cancelTargetLogAttrs(target), "error", err)...)
+		return
+	}
+	if apply == nil {
+		c.logger.Warn("cancel settled an apply that could not be found on reload; no terminal summary is posted",
+			c.cancelTargetLogAttrs(target)...)
+		return
+	}
+	if !state.IsState(apply.State, state.Apply.Cancelled) {
+		c.logger.Warn("cancel settled the apply's tasks but the stored apply is not cancelled; no terminal summary is posted from the cancel path",
+			apply.LogAttrs()...)
+		return
+	}
+	tasks, err := c.storage.Tasks().GetByApplyID(ctx, applyID)
+	if err != nil {
+		c.logger.Warn("could not load tasks for the terminal summary after cancel; notifying without them",
+			append(apply.LogAttrs(), "error", err)...)
+		tasks = nil
+	}
+	c.notifyTerminalObserver(apply, tasks)
+}
+
+// cancelTargetLogAttrs returns the triage attributes of the apply a cancel
+// resolved, or the database alone when it resolved none.
+func (c *LocalClient) cancelTargetLogAttrs(target *storage.Apply) []any {
+	if target == nil {
+		return []any{"database", c.config.Database}
+	}
+	return target.LogAttrs()
 }
 
 // capitalizeControlVerb upper-cases the first letter of a control verb for use
@@ -3017,7 +3232,7 @@ func (c *LocalClient) activeTaskForControlApply(ctx context.Context, applyID, en
 // through the ControlResumeValidator gate below — engines own validation of
 // opaque ResumeState.Metadata before control calls.
 func (c *LocalClient) buildControlRequest(ctx context.Context, task *storage.Task, creds *engine.Credentials, eng engine.Engine, operation engine.ControlOperation) (*engine.ControlRequest, error) {
-	resumeState, err := c.loadStoredEngineResumeState(ctx, task, string(operation))
+	resumeState, err := c.taskEngineResumeState(ctx, task, string(operation))
 	if err != nil {
 		return nil, fmt.Errorf("load engine resume state for %s of task %s: %w", operation, task.TaskIdentifier, err)
 	}
@@ -3058,6 +3273,99 @@ func (c *LocalClient) loadStoredEngineResumeState(ctx context.Context, task *sto
 		return nil, fmt.Errorf("load persisted engine resume state for apply operation %d: %w", operationID, err)
 	}
 	return stored, nil
+}
+
+// taskEngineResumeState is the resume state a control or progress request for
+// task carries, so the request addresses the work the task's drive started:
+// the state persisted on the task's apply operation, or, when the engine
+// persisted none for a task driven on its own, the identity that drive sent
+// with the task's Apply call. An engine that echoes that identity back
+// persists nothing and keys its in-process tracking on it, so a request
+// without it names no work, and the engine answers that nothing runs while
+// the task's build is still running. A grouped drive sends its own context,
+// so a task it drives keeps whatever was persisted. Whether the drive groups
+// is read from the cutover decision it acts on, which includes a deferral it
+// makes on its own at a cutover barrier, not only the operator's option.
+func (c *LocalClient) taskEngineResumeState(ctx context.Context, task *storage.Task, purpose string) (*engine.ResumeState, error) {
+	stored, err := c.loadStoredEngineResumeState(ctx, task, purpose)
+	if err != nil {
+		return nil, err
+	}
+	if stored != nil {
+		return stored, nil
+	}
+	apply, err := c.storage.Applies().Get(ctx, task.ApplyID)
+	if err != nil {
+		return nil, fmt.Errorf("load the apply of task %s to address its engine work for %s: %w", task.TaskIdentifier, purpose, err)
+	}
+	if apply == nil {
+		return nil, fmt.Errorf("the apply of task %s does not exist; its engine work cannot be addressed for %s", task.TaskIdentifier, purpose)
+	}
+	deferCutover, err := c.taskDriveDefersCutover(ctx, apply, task)
+	if err != nil {
+		return nil, fmt.Errorf("decide how task %s is driven to address its engine work for %s: %w", task.TaskIdentifier, purpose, err)
+	}
+	if storage.GroupsEngineExecution(apply.DatabaseType, deferCutover) {
+		c.logger.Debug("grouped apply persisted no engine resume state; the engine request goes out without one",
+			append(task.LogAttrs(), "purpose", purpose)...)
+		return nil, nil
+	}
+	return sequentialDriveResumeState(task), nil
+}
+
+// taskDriveDefersCutover reports the cutover decision the drive of task acts
+// on: the operator's --defer-cutover, or the deferral an operation makes on
+// its own when it parks at a cutover barrier (see effectiveCopyDriveOptions).
+func (c *LocalClient) taskDriveDefersCutover(ctx context.Context, apply *storage.Apply, task *storage.Task) (bool, error) {
+	if apply.GetOptions().DeferCutover {
+		return true, nil
+	}
+	if !groupingFollowsCutoverDecision(apply.DatabaseType) {
+		// The engine groups, or never groups, whatever the drive decides
+		// about cutover, so the decision needs no read.
+		return false, nil
+	}
+	if task.ApplyOperationID == nil {
+		// Only an operation parks at a cutover barrier, so a task outside
+		// one runs on the operator's option alone.
+		return false, nil
+	}
+	store := c.storage.ApplyOperations()
+	if store == nil {
+		return false, fmt.Errorf("apply operation store is not configured")
+	}
+	operations, err := store.ListByApply(ctx, apply.ID)
+	if err != nil {
+		return false, fmt.Errorf("list apply operations of apply %s: %w", apply.ApplyIdentifier, err)
+	}
+	operation, err := taskOperation(task, operations)
+	if err != nil {
+		return false, fmt.Errorf("apply %s: %w", apply.ApplyIdentifier, err)
+	}
+	return effectiveCopyDriveOptions(apply, len(operations) > 1, operation).DeferCutover, nil
+}
+
+// groupingFollowsCutoverDecision reports whether a drive of databaseType
+// groups its tasks only when it defers cutover.
+func groupingFollowsCutoverDecision(databaseType string) bool {
+	return storage.GroupsEngineExecution(databaseType, true) != storage.GroupsEngineExecution(databaseType, false)
+}
+
+// taskOperation returns the apply operation task names among operations. A
+// task naming an operation the apply does not have is an error.
+func taskOperation(task *storage.Task, operations []*storage.ApplyOperation) (*storage.ApplyOperation, error) {
+	for _, operation := range operations {
+		if operation.ID == *task.ApplyOperationID {
+			return operation, nil
+		}
+	}
+	return nil, fmt.Errorf("task %s names apply operation %d, which the apply does not have", task.TaskIdentifier, *task.ApplyOperationID)
+}
+
+// sequentialDriveResumeState is the resume state a sequential drive sends with
+// task's Apply call, and so the identity its engine work is tracked under.
+func sequentialDriveResumeState(task *storage.Task) *engine.ResumeState {
+	return &engine.ResumeState{MigrationContext: task.TaskIdentifier}
 }
 
 // Revert reverts a completed schema change during the revert window.
@@ -3343,4 +3651,31 @@ func (c *LocalClient) cutOverBoundOperation(ctx context.Context, apply *storage.
 		return false, fmt.Errorf("process pending cutover for apply %s operation %d: %s", apply.ApplyIdentifier, operationID, errorMessage)
 	}
 	return true, nil
+}
+
+// tasksAfterCancel re-reads tasks once the cancel has reached the engine and
+// woken the drive. A step the drive finished between the first read and the
+// cancel, such as a brief ADD CONSTRAINT, is then seen as finished, so the
+// release attributes what it added. A failed read keeps the earlier snapshot,
+// which attributes less and so leaves more in place.
+func (c *LocalClient) tasksAfterCancel(ctx context.Context, apply *storage.Apply, tasks []*storage.Task) []*storage.Task {
+	fresh, err := c.storage.Tasks().GetByApplyID(ctx, apply.ID)
+	if err != nil {
+		c.logger.Warn("a cancel cannot re-read the apply's tasks, so the release reads them as they were before the cancel and removes only what those finished",
+			append(apply.LogAttrs(), "error", err)...)
+		return tasks
+	}
+	byIdentifier := make(map[string]*storage.Task, len(fresh))
+	for _, task := range fresh {
+		byIdentifier[task.TaskIdentifier] = task
+	}
+	reread := make([]*storage.Task, 0, len(tasks))
+	for _, task := range tasks {
+		if current, ok := byIdentifier[task.TaskIdentifier]; ok {
+			reread = append(reread, current)
+			continue
+		}
+		reread = append(reread, task)
+	}
+	return reread
 }

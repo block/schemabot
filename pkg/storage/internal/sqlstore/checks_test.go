@@ -84,7 +84,7 @@ func TestCheckStore_PlanWriteOnDeletedRowReportsCheckNotFound(t *testing.T) {
 		Status: "completed", Conclusion: "success",
 	}
 
-	landed, err := store.checks.writePlanResultUnlessApplyOwned(ctx, check, nil, nil)
+	landed, err := store.checks.writePlanResultUnlessApplyOwned(ctx, check, nil, storage.UnorderedPlan, nil)
 	require.ErrorIs(t, err, storage.ErrCheckNotFound)
 	assert.False(t, landed)
 }
@@ -108,11 +108,11 @@ func TestCheckStore_RepeatedPlanResultLandsUnderChangedRows(t *testing.T) {
 		Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "testdb",
 		HasChanges: true, Status: "completed", Conclusion: "action_required",
 	}
-	stored, err := store.Checks().UpsertPlanResult(ctx, result, storage.PlanDriftClean)
+	stored, err := store.Checks().UpsertPlanResult(ctx, result, storage.PlanDriftClean, storage.UnorderedPlan)
 	require.NoError(t, err)
 	assert.True(t, stored)
 
-	stored, err = store.Checks().UpsertPlanResult(ctx, result, storage.PlanDriftClean)
+	stored, err = store.Checks().UpsertPlanResult(ctx, result, storage.PlanDriftClean, storage.UnorderedPlan)
 	require.NoError(t, err)
 	assert.True(t, stored, "a plan rewriting the values the row already holds still landed")
 }

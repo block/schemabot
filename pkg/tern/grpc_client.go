@@ -5409,30 +5409,31 @@ func (c *GRPCClient) syncShardProgressFromRemote(ctx context.Context, storedAppl
 		}
 		// The store assigns the shard row's identifier from its key.
 		shardTask := &storage.Task{
-			ApplyID:          storedTask.ApplyID,
-			ApplyOperationID: storedTask.ApplyOperationID,
-			PlanID:           storedTask.PlanID,
-			Database:         storedTask.Database,
-			DatabaseType:     storedTask.DatabaseType,
-			Engine:           storedTask.Engine,
-			Repository:       storedTask.Repository,
-			PullRequest:      storedTask.PullRequest,
-			Environment:      storedTask.Environment,
-			Namespace:        storedTask.Namespace,
-			TableName:        storedTask.TableName,
-			Shard:            sh.Shard,
-			DDL:              storedTask.DDL,
-			DDLAction:        storedTask.DDLAction,
-			ExecutionMode:    storedTask.ExecutionMode,
-			ModeReason:       storedTask.ModeReason,
-			State:            shardState,
-			RowsCopied:       sh.RowsCopied,
-			RowsTotal:        sh.RowsTotal,
-			ProgressPercent:  pct,
-			ETASeconds:       int(sh.EtaSeconds),
-			CutoverAttempts:  int(sh.CutoverAttempts),
-			CreatedAt:        now,
-			UpdatedAt:        now,
+			ApplyID:           storedTask.ApplyID,
+			ApplyOperationID:  storedTask.ApplyOperationID,
+			PlanID:            storedTask.PlanID,
+			Database:          storedTask.Database,
+			DatabaseType:      storedTask.DatabaseType,
+			Engine:            storedTask.Engine,
+			Repository:        storedTask.Repository,
+			PullRequest:       storedTask.PullRequest,
+			Environment:       storedTask.Environment,
+			Namespace:         storedTask.Namespace,
+			TableName:         storedTask.TableName,
+			Shard:             sh.Shard,
+			DDL:               storedTask.DDL,
+			DDLAction:         storedTask.DDLAction,
+			PlanChangeOrdinal: storedTask.PlanChangeOrdinal,
+			ExecutionMode:     storedTask.ExecutionMode,
+			ModeReason:        storedTask.ModeReason,
+			State:             shardState,
+			RowsCopied:        sh.RowsCopied,
+			RowsTotal:         sh.RowsTotal,
+			ProgressPercent:   pct,
+			ETASeconds:        int(sh.EtaSeconds),
+			CutoverAttempts:   int(sh.CutoverAttempts),
+			CreatedAt:         now,
+			UpdatedAt:         now,
 		}
 		if err := c.storage.Tasks().UpsertShardProgress(ctx, shardTask); err != nil {
 			if errors.Is(err, storage.ErrApplyLeaseLost) {
@@ -5773,6 +5774,7 @@ func (c *GRPCClient) pollRemoteUntilDone(ctx context.Context, apply *storage.App
 	loggedWholeApplyProgress := false
 	var stoppedAfterStartDeadline time.Time
 	var lastDisplayBlob string
+	var siblingHaltSentAt time.Time
 	parked := newParkedPoll()
 	for {
 		select {
@@ -5786,6 +5788,11 @@ func (c *GRPCClient) pollRemoteUntilDone(ctx context.Context, apply *storage.App
 				return err
 			} else if standDown {
 				return nil
+			}
+			if err := c.cancelRemoteForFailedSibling(ctx, apply, scope, &siblingHaltSentAt); err != nil {
+				logger.WarnContext(ctx, "halting this operation behind a failed sibling failed; current apply owner will exit for operator retry",
+					append(apply.MutableLogAttrs(), "apply_operation_id", scope.applyOperationID, "error", err)...)
+				return err
 			}
 
 			// Poll progress from remote Tern

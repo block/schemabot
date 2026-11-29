@@ -51,6 +51,9 @@ func (m *mockStorage) Settings() storage.SettingsStore              { return nil
 func (m *mockStorage) Freezes() storage.FreezeStore                 { return nil }
 func (m *mockStorage) FreezeOverrides() storage.FreezeOverrideStore { return nil }
 func (m *mockStorage) WebhookEvents() storage.WebhookEventStore     { return m.webhookEvents }
+func (m *mockStorage) MergeGateRequests() storage.MergeGateRequestStore {
+	return nil
+}
 func (m *mockStorage) DriverPools() storage.DriverPoolStore {
 	return &m.driverPools
 }
@@ -347,6 +350,8 @@ type staticApplyStore struct {
 	apply   *storage.Apply
 	applies []*storage.Apply
 	err     error
+	// revertSkipped records the apply IDs SetRevertSkipped was called for.
+	revertSkipped []int64
 }
 
 // GetInProgress returns the store's applies, as the SQL store returns the
@@ -416,7 +421,8 @@ func (s *finishedAfterReadApplyStore) Update(_ context.Context, apply *storage.A
 	*s.stored = *apply
 	return nil
 }
-func (s *staticApplyStore) SetRevertSkipped(context.Context, int64, time.Time) error {
+func (s *staticApplyStore) SetRevertSkipped(_ context.Context, id int64, _ time.Time) error {
+	s.revertSkipped = append(s.revertSkipped, id)
 	return nil
 }
 
@@ -634,6 +640,41 @@ func (s *memoryControlRequestStore) GetByOperation(_ context.Context, applyID in
 		}
 	}
 	return nil, nil
+}
+
+// ListPending and ListSettled return the latest request of each operation on
+// the apply, filtered by whether it is pending, ordered by operation.
+func (s *memoryControlRequestStore) ListPending(_ context.Context, applyID int64) ([]*storage.ApplyControlRequest, error) {
+	return s.latestByOperation(applyID, true), nil
+}
+
+func (s *memoryControlRequestStore) ListSettled(_ context.Context, applyID int64) ([]*storage.ApplyControlRequest, error) {
+	return s.latestByOperation(applyID, false), nil
+}
+
+func (s *memoryControlRequestStore) ListByApply(_ context.Context, applyID int64) ([]*storage.ApplyControlRequest, error) {
+	return append(s.latestByOperation(applyID, true), s.latestByOperation(applyID, false)...), nil
+}
+
+func (s *memoryControlRequestStore) latestByOperation(applyID int64, pending bool) []*storage.ApplyControlRequest {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	latest := make(map[storage.ControlOperation]*storage.ApplyControlRequest)
+	for _, req := range s.requests {
+		if req.ApplyID == applyID {
+			latest[req.Operation] = req
+		}
+	}
+	var out []*storage.ApplyControlRequest
+	for _, req := range latest {
+		if (req.Status == storage.ControlRequestPending) == pending {
+			out = append(out, cloneControlRequest(req))
+		}
+	}
+	slices.SortFunc(out, func(a, b *storage.ApplyControlRequest) int {
+		return strings.Compare(string(a.Operation), string(b.Operation))
+	})
+	return out
 }
 
 func (s *memoryControlRequestStore) ListStrandedPending(context.Context, int) ([]*storage.StrandedControlRequest, error) {
@@ -1299,6 +1340,26 @@ func TestHandleLogsReportsTruncatedWindow(t *testing.T) {
 	require.Len(t, response.Logs, 3, "the extra entry is a probe, not part of the window")
 	assert.Equal(t, "entry 10", response.Logs[0].Message)
 	assert.Equal(t, "entry 12", response.Logs[2].Message)
+}
+
+// Logs for an apply ID the server never stored are a typed not_found error
+// that names the ID, so a --json caller can branch on the code and an
+// operator sees which ID to check.
+func TestHandleLogsReportsAnUnknownApplyAsNotFound(t *testing.T) {
+	service := New(&mockStorageWithApplyStores{
+		applies:   &staticApplyStore{},
+		applyLogs: &windowedApplyLogStore{},
+	}, testServerConfig(), nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/logs?apply_id=apply-missing", nil)
+	w := httptest.NewRecorder()
+	service.handleLogsWithoutDatabase(w, req)
+
+	require.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
+	var resp apitypes.ErrorResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, apitypes.ErrCodeNotFound, resp.ErrorCode)
+	assert.Equal(t, `no schema change found for apply "apply-missing" on this server`, resp.Error)
 }
 
 // An apply whose whole history fits the window is reported complete, so the
@@ -2105,18 +2166,20 @@ func newControlTestServiceWithTasks(client tern.Client, apply *storage.Apply, ta
 // on: the control request a rejection is recorded against, and the apply log an
 // operator reads.
 type controlTestStores struct {
+	applies   *staticApplyStore
 	controls  *memoryControlRequestStore
 	applyLogs *capturingApplyLogStore
 }
 
 func newControlTestServiceWithStores(client tern.Client, apply *storage.Apply, tasks []*storage.Task) (*Service, *controlTestStores) {
 	stores := &controlTestStores{
+		applies:   &staticApplyStore{apply: apply},
 		controls:  &memoryControlRequestStore{},
 		applyLogs: &capturingApplyLogStore{},
 	}
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	svc := New(&mockStorageWithApplyStores{
-		applies:   &staticApplyStore{apply: apply},
+		applies:   stores.applies,
 		tasks:     &capturingTaskStore{tasks: tasks},
 		controls:  stores.controls,
 		applyLogs: stores.applyLogs,
@@ -5804,6 +5867,33 @@ func TestValidateRollbackSourceApplyAcceptsLatestCompletedApplyWithOriginalFiles
 	assert.Equal(t, int64(10), gotPlan.ID)
 }
 
+// A rollback source request accepts the apply's environment in any letter
+// case, as the rollback plan route does, and still refuses a different
+// environment.
+func TestValidateRollbackSourceApplyFoldsEnvironmentCase(t *testing.T) {
+	now := time.Now().UTC()
+	apply := rollbackGuardrailApply("apply_latest", 1, 10, now)
+	svc := newRollbackGuardrailService(apply, rollbackGuardrailPlan(10, true), []*storage.Task{
+		rollbackGuardrailTask(1, 10, now),
+	})
+
+	gotApply, gotPlan, err := svc.ValidateRollbackSourceApply(t.Context(), RollbackSourceRequest{
+		ApplyIdentifier: "apply_latest",
+		Environment:     "StAgInG",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, apply, gotApply)
+	require.NotNil(t, gotPlan)
+	assert.Equal(t, int64(10), gotPlan.ID)
+
+	_, _, err = svc.ValidateRollbackSourceApply(t.Context(), RollbackSourceRequest{
+		ApplyIdentifier: "apply_latest",
+		Environment:     "Production",
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `belongs to environment "staging", not "production"`)
+}
+
 func TestValidateRollbackSourceApplyRequiresEnvironment(t *testing.T) {
 	now := time.Now().UTC()
 	apply := rollbackGuardrailApply("apply_latest", 1, 10, now)
@@ -5852,6 +5942,32 @@ func TestValidateRollbackSourceApplyRejectsPlanWithoutOriginalFiles(t *testing.T
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no stored original schema files")
+}
+
+// A plan that could not save a namespace's schema recorded which tables kept
+// it from saving. The refused rollback names them with why, and names the way
+// to undo the change.
+func TestValidateRollbackSourceApplyNamesTheTablesThatKeptThePlanFromSaving(t *testing.T) {
+	now := time.Now().UTC()
+	apply := rollbackGuardrailApply("apply_blocked", 1, 10, now)
+	plan := rollbackGuardrailPlan(10, false)
+	plan.Namespaces["orders"].RollbackBlockers = []storage.RollbackBlocker{
+		{Table: "documents", Reason: "row security is managed on this table"},
+		{Table: "notes", Reason: "row security is managed on this table"},
+	}
+	svc := newRollbackGuardrailService(apply, plan, []*storage.Task{rollbackGuardrailTask(1, 10, now)})
+
+	_, _, err := svc.ValidateRollbackSourceApply(t.Context(), RollbackSourceRequest{
+		ApplyIdentifier: "apply_blocked",
+		Environment:     "staging",
+		Repository:      "org/repo",
+		PullRequest:     1,
+	})
+
+	require.Error(t, err)
+	assert.Equal(t, "apply apply_blocked can't be rolled back: when it was planned, SchemaBot couldn't save the current schema of these tables in namespace orders: "+
+		"documents (row security is managed on this table), notes (row security is managed on this table). "+
+		"To undo the change, revert the schema files in a new pull request.", err.Error())
 }
 
 func TestValidateRollbackSourceApplyRejectsPlannerSourceMismatchForOlderApply(t *testing.T) {
@@ -8300,6 +8416,7 @@ func TestCutoverHandler(t *testing.T) {
 		err := json.NewDecoder(retryW.Body).Decode(&resp)
 		require.NoError(t, err)
 		assert.True(t, resp.Accepted)
+		assert.Equal(t, apitypes.ControlStatusAlreadyRequested, resp.Status, "the retry joined the pending request and recorded nothing new")
 	})
 
 	t.Run("returns accepted without queuing when cutover already in progress", func(t *testing.T) {

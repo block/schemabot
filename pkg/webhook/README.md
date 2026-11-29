@@ -73,10 +73,15 @@ GitHub sends POST /webhook
   |         SchemaBot check
   |
   +-- check_suite.requested
+  |     |
+  |     +-- Enqueue a grace-deferred recovery pass that synthesizes the
+  |         auto-plan delivery for open PR heads whose pull_request
+  |         delivery was lost
+  |
+  +-- check_suite.rerequested
         |
-        +-- Enqueue a grace-deferred recovery pass that synthesizes the
-            auto-plan delivery for open PR heads whose pull_request
-            delivery was lost
+        +-- Re-plan every open PR still at the suite head when a human
+            clicks "Re-run all checks"
 ```
 
 ## GitHub App Authentication

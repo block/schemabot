@@ -73,7 +73,7 @@ Under **Organization permissions**, grant:
 | Event | Purpose |
 |-------|---------|
 | **Check run** | Receive `check_run.rerequested` so a human clicking **Re-run** on a SchemaBot check re-plans the PR head |
-| **Check suite** | Receive `check_suite.requested` as a redundant auto-plan convergence signal: when the organic `pull_request` delivery for a push is lost upstream, SchemaBot recovers the missing auto-plan from the check suite instead of waiting for the next reconciler scan |
+| **Check suite** | Receive `check_suite.rerequested` when someone clicks **Re-run all checks**, which re-plans every open PR at that commit. Also receive `check_suite.requested` as a redundant auto-plan convergence signal: when the organic `pull_request` delivery for a push is lost upstream, SchemaBot recovers the missing auto-plan from the check suite instead of waiting for the next reconciler scan |
 | **Issue comment** | Receive `schemabot plan`, `schemabot help`, etc. from PR comments |
 | **Merge group** | Publish a passing SchemaBot check on a merge-queue commit so a required SchemaBot check does not block the merge queue (only needed if a repo uses a merge queue) |
 | **Pull request** | Auto-plan each affected database on PR open/synchronize/reopen and clean up locks and stored check state on close |
@@ -83,7 +83,7 @@ Subscribe to **Merge group**, not **Merge queue entry** — the two are distinct
 
 The **Push** event needs no new permission — **Contents: Read** above already unlocks it — so subscribing an existing App takes effect immediately on every installation, with no admin re-approval. Expect webhook delivery volume to rise once subscribed: GitHub sends a `push` event for every branch and tag push on installed repositories, and SchemaBot discards everything but default-branch pushes.
 
-The **Check suite** event likewise needs no new permission — **Checks: Read & Write** above already unlocks it — so subscribing takes effect immediately. It also raises delivery volume (GitHub sends `check_suite.requested` for every push to every branch), and SchemaBot acknowledges and drops every suite that has no open PR at its head. Without this subscription the recovery feature receives no deliveries and is silently inert: lost auto-plans then wait for the reconciler's next scan instead of converging within the recovery grace.
+The **Check suite** event likewise needs no new permission — **Checks: Read & Write** above already unlocks it — so subscribing takes effect immediately. It also raises delivery volume (GitHub sends `check_suite.requested` for every push to every branch), and SchemaBot acknowledges and drops every suite that has no open PR at its head. Without this subscription, **Re-run all checks** does nothing on SchemaBot checks, and the recovery feature receives no deliveries and is silently inert: lost auto-plans then wait for the reconciler's next scan instead of converging within the recovery grace.
 
 ### Where Can This GitHub App Be Installed?
 
@@ -317,6 +317,22 @@ GitHub publishes its webhook source IPs at https://api.github.com/meta (the `hoo
 If `webhook-secret` is set in the config, SchemaBot validates the `X-Hub-Signature-256` header on every webhook request using HMAC-SHA256. Requests with invalid or missing signatures are rejected with HTTP 401.
 
 If the secret is not set, signature validation is skipped (useful for local development).
+
+### Rotating the webhook secret
+
+GitHub signs each delivery with one secret, and changing it on GitHub takes effect immediately. To rotate without refusing deliveries, keep the old secret in the config as `previous-webhook-secret` while the change rolls out. SchemaBot accepts a delivery signed with either secret.
+
+1. Deploy the new secret as `webhook-secret` and the old one as `previous-webhook-secret`. SchemaBot reads secrets once at startup, so when the config points at a `secretsmanager:` or `file:` reference, changing the value behind it also needs a restart.
+2. Wait until every pod runs the new config, then change the webhook secret in the GitHub App settings to the new secret. A pod still on the old config refuses deliveries signed with the new secret, and a rolling deploy reaches pods at different times.
+3. Wait until deliveries have arrived since step 2 and none of them logged `webhook delivery verified with the secret being rotated out`, then remove `previous-webhook-secret` and deploy again. A quiet log on its own can also mean no deliveries arrived.
+
+```yaml
+github:
+  webhook-secret: "env:GITHUB_WEBHOOK_SECRET"                    # the new secret
+  previous-webhook-secret: "env:GITHUB_PREVIOUS_WEBHOOK_SECRET"  # the old secret, removed after step 3
+```
+
+`previous-repo-webhook-secret` does the same for `repo-webhook-secret`. In multi-App mode, each entry under `apps:` accepts its own `previous-webhook-secret`; repository webhooks are not served in multi-App mode, so `previous-repo-webhook-secret` there fails startup. Startup also fails when a previous secret is set without the matching current secret, or when either resolves to an empty value, such as an unset environment variable.
 
 ## Repository-level Webhooks (optional)
 

@@ -112,6 +112,27 @@ func (cf *ControlFlags) RequireApplyID() error {
 // and no additional "Error:" message should be printed.
 var ErrSilent = errors.New("silent error")
 
+// reportedInJSONResponse marks err as already reported by a --json command
+// whose response on stdout carries the failure, so main writes no second JSON
+// document after it. The message and the exit status are still err's.
+func reportedInJSONResponse(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &reportedError{err: err}
+}
+
+// reportedError is an error a command has already written in full. It reads
+// as the error it wraps and matches ErrSilent as well.
+type reportedError struct{ err error }
+
+func (e *reportedError) Error() string   { return e.err.Error() }
+func (e *reportedError) Unwrap() []error { return []error{ErrSilent, e.err} }
+
+// InJSONResponse marks the error as one a --json response on stdout carries,
+// which main still writes on stderr for the person at the terminal.
+func (e *reportedError) InJSONResponse() bool { return true }
+
 // CLIConfig represents the schemabot.yaml configuration file for CLI commands.
 // Database and Type are row-identity keys: LoadCLIConfig folds them with
 // storage.CanonicalKey so the CLI names the same identity the server stores,
@@ -562,6 +583,9 @@ func applyAndWatch(ctx context.Context, ep string, planResult *apitypes.PlanResp
 			"database":    database,
 			"environment": environment,
 		}
+		if applyResult.FreezeOverride != "" {
+			result["freeze_override"] = applyResult.FreezeOverride
+		}
 		enc := json.NewEncoder(os.Stdout)
 		_ = enc.Encode(result)
 		return applyID, nil
@@ -573,6 +597,7 @@ func applyAndWatch(ctx context.Context, ep string, planResult *apitypes.PlanResp
 	} else {
 		fmt.Printf("\n%s started successfully.\n", label)
 	}
+	templates.WriteFreezeOverrideUsed(applyResult.FreezeOverride, environment)
 
 	if !watch {
 		printWatchInstructions(applyID, database, environment)
@@ -686,6 +711,74 @@ func releaseUnsubmittedLock(ep, database, dbType, owner string, lockID int64, ca
 	}
 }
 
+// reportUnansweredLockAcquire is called when the request to take the database
+// lock failed after the server may have received it, so the lock may or may
+// not have been taken. It looks the lock up, tells the operator the one case
+// that applies, and returns the acquire failure, joined with the lookup
+// failure if there was one. The command submits nothing either way.
+//
+// before is the lock the command saw held before it sent the acquire, or nil.
+// A lock under this owner that is that same row was not taken by this
+// command: it may guard an apply an earlier command started, so it is left
+// alone. Any other row under this owner may be this acquire's, or one another
+// command of the same user on the same host took or reused, since they share
+// the owner. So it is released through the row-pinned release, which keeps a
+// lock an apply runs under, as for a lock a command took and never submitted
+// under. A lookup that reports no row ID gives neither the comparison nor a
+// row to release, so that lock is left in place and no unlock is offered.
+func reportUnansweredLockAcquire(ep, database, dbType, owner string, before *client.LockInfo, showLoading bool, acquireErr error) error {
+	cause := fmt.Errorf("acquire lock: %w", acquireErr)
+	var lock *client.LockInfo
+	err := withLoading("Checking database lock...", showLoading, func() error {
+		var lockErr error
+		lock, lockErr = client.GetLock(ep, database, dbType)
+		return lockErr
+	})
+	if err != nil {
+		templates.WriteAcquireUnknownLockUnchecked(database, dbType)
+		return errors.Join(cause, fmt.Errorf("look up lock for %s after the acquire failed: %w", database, err))
+	}
+	// The lookup answered and the message below says what it found, so the
+	// error does not repeat the request's advice to go and check.
+	cause = client.WithoutCheckAdvice(cause)
+	switch {
+	case lock == nil:
+		templates.WriteAcquireUnknownLockFree(database, dbType)
+	case lock.Owner != owner:
+		templates.WriteAcquireUnknownLockHeldByAnotherOwner(database, dbType, lock.Owner)
+	case lock.ID == 0:
+		templates.WriteAcquireUnknownLockWithoutID(database, dbType)
+	case sameLockHeldBefore(before, lock):
+		templates.WriteAcquireUnknownLockHeldBefore(database, dbType)
+	default:
+		templates.WriteAcquireUnknownLockHeldByOwner(database, dbType)
+		return releaseUnsubmittedLock(ep, database, dbType, owner, lock.ID, cause)
+	}
+	return cause
+}
+
+// sameLockHeldBefore reports whether lock, held under the command's owner and
+// carrying a row ID, is the row the command saw held under that owner before
+// it sent the acquire.
+func sameLockHeldBefore(before, lock *client.LockInfo) bool {
+	return before != nil && before.Owner == lock.Owner && before.ID == lock.ID
+}
+
+// planErrorsRefusal refuses a plan the server reported errors for. Under JSON
+// output the error itself names each plan error, as the other refusals do
+// there; otherwise the errors are listed on stdout and the error says only
+// that the plan has errors. what names the plan, such as "rollback plan".
+func planErrorsRefusal(what string, planErrors []string, format OutputFormat) error {
+	if format == OutputFormatJSON {
+		return fmt.Errorf("%s has errors: %s", what, strings.Join(planErrors, "; "))
+	}
+	fmt.Println("Errors:")
+	for _, e := range planErrors {
+		fmt.Printf("  - %s\n", e)
+	}
+	return fmt.Errorf("%s has errors", what)
+}
+
 func buildApplyOptions(planResult *apitypes.PlanResponse, deferCutover, deferDeploy, skipRevert, allowUnsafe bool, branch string, watch bool, format OutputFormat) map[string]string {
 	options := make(map[string]string)
 	isPlanetScale := planResult != nil && state.IsPlanetScaleEngine(planResult.Engine)
@@ -694,7 +787,7 @@ func buildApplyOptions(planResult *apitypes.PlanResponse, deferCutover, deferDep
 	}
 	// TUI mode: defer deploy so the user can review the deploy request diff
 	// on PlanetScale before triggering. Non-interactive modes auto-deploy.
-	if isPlanetScale && (deferDeploy || (watch && format == OutputFormatInteractive)) {
+	if isPlanetScale && (deferDeploy || (watch && format.interactive())) {
 		options["defer_deploy"] = "true"
 	}
 	if skipRevert {

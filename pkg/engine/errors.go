@@ -111,6 +111,30 @@ func IsOutcomeUnknown(err error) bool {
 	return errors.As(err, &unknown)
 }
 
+// NotSettledError wraps an error to indicate the engine took a control
+// operation, such as a stop or cancel, but the work it interrupted has not
+// come down within the engine's wait. The schema change keeps the outcome the
+// operation asked for, but that outcome is not settled while the work can
+// still change the target. It stays retryable: a caller consuming a durable
+// control request leaves the request pending and sends the operation again,
+// never resolving it as done or failed.
+type NotSettledError struct {
+	Err error
+}
+
+func (e *NotSettledError) Error() string { return e.Err.Error() }
+func (e *NotSettledError) Unwrap() error { return e.Err }
+
+// IsNotSettled reports whether err indicates the engine took a control
+// operation whose interrupted work has not come down yet.
+func IsNotSettled(err error) bool {
+	if err == nil {
+		return false
+	}
+	var notSettled *NotSettledError
+	return errors.As(err, &notSettled)
+}
+
 // AlreadyCompletedError wraps an error to indicate the engine's backend
 // rejected a control operation because the schema change had already completed
 // before the operation arrived. The backend's terminal outcome is
@@ -143,7 +167,8 @@ func IsAlreadyCompleted(err error) bool {
 
 // SettledOutcomeError wraps an error to indicate the engine refused a control
 // operation because the schema change had already settled on an outcome of its
-// own, such as failed or cancelled, that the operation must not replace. It is
+// own, such as failed or cancelled, or is committed to one, such as a cutover
+// that has begun, that the operation must not replace. It is
 // a refusal for this change at this moment, not a gap in what the engine
 // supports. Retrying can never succeed, because the outcome will not change
 // back, so a caller consuming a durable control request should resolve the
@@ -191,8 +216,15 @@ func IsSettledOutcome(err error) bool {
 // engine, not the database: the operation may still be possible out of band
 // at the database itself, and the decline reason should tell the operator
 // how when it is.
+//
+// A decline with RunningStepOnly set speaks for the step the engine is
+// running now rather than for the database type: that step cannot be
+// interrupted, but it ends on its own, and a later step could still honor the
+// operation. The decline is terminal for the engine call all the same; whether
+// the durable request waits for the next step is the caller's decision.
 type UnsupportedOperationError struct {
-	Err error
+	Err             error
+	RunningStepOnly bool
 }
 
 func (e *UnsupportedOperationError) Error() string { return e.Err.Error() }
@@ -208,6 +240,22 @@ func NewUnsupportedOperationError(msg string, args ...any) error {
 		return &UnsupportedOperationError{Err: errors.New(msg)}
 	}
 	return &UnsupportedOperationError{Err: fmt.Errorf(msg, args...)}
+}
+
+// NewRunningStepDeclineError builds a typed unsupported-operation decline
+// that applies only to the step the engine is running (RunningStepOnly), with
+// msg handled as in NewUnsupportedOperationError.
+func NewRunningStepDeclineError(msg string, args ...any) error {
+	decline, _ := AsUnsupportedOperation(NewUnsupportedOperationError(msg, args...))
+	decline.RunningStepOnly = true
+	return decline
+}
+
+// DeclinesRunningStepOnly reports whether err is an unsupported-operation
+// decline that applies only to the step the engine is running.
+func DeclinesRunningStepOnly(err error) bool {
+	decline, ok := AsUnsupportedOperation(err)
+	return ok && decline.RunningStepOnly
 }
 
 // AsUnsupportedOperation extracts the unsupported-operation decline from
@@ -236,12 +284,93 @@ func IsUnsupportedOperation(err error) bool {
 // wrapped message says what it is: usually a change to those files, and for
 // some refusals a change on the target, such as waiting until a table due to
 // be dropped has gone long enough without a write.
+//
+// When the refusal is about statements in the schema files, Problems lists
+// each one, located in its file, so the files' author can change them all in
+// one edit. Err still describes the whole refusal for callers that show only
+// text. A refusal with no Problems is about the target or the request as a
+// whole, and Err alone says what to do.
 type PlanRefusedError struct {
-	Err error
+	Err      error
+	Problems []PlanProblem
+}
+
+// PlanProblem is one statement in the schema files that the engine cannot plan
+// as written.
+type PlanProblem struct {
+	// File is the schema file's path under the schema root, such as
+	// "app/orders.sql".
+	File string
+	// Line is the 1-based line the statement starts on, or 0 when the engine
+	// cannot locate it.
+	Line int
+	// Message says what is wrong with the statement and what to change, for
+	// the file's author. It does not repeat the file, the line or the SQL.
+	Message string
+	// Statement is the statement's SQL as the file declares it. A renderer
+	// shows an excerpt, enough to recognize the statement.
+	Statement string
 }
 
 func (e *PlanRefusedError) Error() string { return e.Err.Error() }
 func (e *PlanRefusedError) Unwrap() error { return e.Err }
+
+// PlanProblemsError is the text of a refusal about statements in the schema
+// files: every problem listed for a reader that shows only text. It wraps the
+// errors behind the problems, so a caller can still match a parser's sentinel.
+type PlanProblemsError struct {
+	Problems []PlanProblem
+	Causes   []error
+}
+
+func (e *PlanProblemsError) Error() string { return PlanProblemsText(e.Problems) }
+
+func (e *PlanProblemsError) Unwrap() []error { return e.Causes }
+
+// PlanProblemsText is a refusal's text for a reader that shows only text, such
+// as the CLI: every problem on its own line, located in its file.
+func PlanProblemsText(problems []PlanProblem) string {
+	return PlanProblemsTextListing(problems, 0)
+}
+
+// PlanProblemsTextListing is the text of a refusal that lists the problems
+// given and counts omitted more it leaves out. The heading counts problems,
+// not statements, since a problem can be about a file as a whole.
+func PlanProblemsTextListing(listed []PlanProblem, omitted int) string {
+	var sb strings.Builder
+	sb.WriteString("SchemaBot can't plan the schema files. ")
+	sb.WriteString(FixProblemsHeading(len(listed) + omitted))
+	sb.WriteString(", then plan again:")
+	for _, problem := range listed {
+		sb.WriteString("\n- ")
+		sb.WriteString(problem.File)
+		if problem.Line > 0 {
+			fmt.Fprintf(&sb, ", line %d", problem.Line)
+		}
+		sb.WriteString(": ")
+		sb.WriteString(problem.Message)
+	}
+	if omitted > 0 {
+		fmt.Fprintf(&sb, "\n…and %s not shown.", MoreProblems(omitted))
+	}
+	return sb.String()
+}
+
+// FixProblemsHeading asks the files' author to fix n problems.
+func FixProblemsHeading(n int) string {
+	if n == 1 {
+		return "Fix this problem"
+	}
+	return fmt.Sprintf("Fix these %d problems", n)
+}
+
+// MoreProblems counts the n problems a listing leaves out.
+func MoreProblems(n int) string {
+	if n == 1 {
+		return "1 more problem"
+	}
+	return fmt.Sprintf("%d more problems", n)
+}
 
 // IsPlanRefused reports whether err indicates the engine declined to plan the
 // declared schema as written.

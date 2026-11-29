@@ -8,6 +8,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/ui"
 )
@@ -52,8 +54,12 @@ func TestHostileIdentifierNeverEscapesItsCodeSpan(t *testing.T) {
 		return RenderSchemaChangeReconciliationRequired(SchemaChangeReconciliationData{Items: []SchemaChangeReconciliationItem{item}})
 	}
 
+	var refusedStatement strings.Builder
+	writePlanProblems(&refusedStatement, RefusedStatements{Problems: []engine.PlanProblem{{File: hostileIdentifier, Line: 3, Message: "Triggers are not managed.", Statement: "CREATE TRIGGER t BEFORE UPDATE ON orders"}}}, newPlanProblemBudget())
+
 	surfaces := map[string]string{
 		"plan comment":                                 RenderPlanComment(plan),
+		"refused statement's schema file":              refusedStatement.String(),
 		"unmatched drop_tables entry":                  RenderPlanComment(PlanCommentData{Database: "testapp", Environment: "staging", IsMySQL: true, UnmatchedDropTables: []string{hostileIdentifier}}),
 		"unsafe changes rejection":                     RenderUnsafeChangesBlocked(plan),
 		"blocked changes rejection":                    RenderBlockedChangesApplyRejected(plan),
@@ -150,6 +156,18 @@ func TestHostileReasonStaysPlainTextInPlanComment(t *testing.T) {
 				assert.Contains(t, rendered, "1. `orders`: "+tt.written+"\n", name)
 			}
 			assert.Contains(t, RenderPlanComment(plan), "💡 **Lint Warnings**: 1 advisory finding\n1. `orders`: "+tt.written+"\n", "the lint line")
+
+			// An engine's refusal of a rollout member is shown as that
+			// member's detail, and quotes the schema files the same way.
+			refusedMember := PlanCommentData{
+				Database: "testapp", Environment: "staging", IsMySQL: true,
+				Changes: plan.Changes,
+				DeploymentDrift: &DeploymentDriftData{Computed: true, Independent: true, Deployments: []DeploymentDriftEntry{
+					{Deployment: "us", Primary: true, Class: "planned"},
+					{Deployment: "eu", Class: "errored", Detail: tt.reason},
+				}},
+			}
+			assert.Contains(t, RenderPlanComment(refusedMember), "- `eu` ❌ could not plan — "+tt.written+"\n", "the refused member's line")
 		})
 	}
 }
@@ -168,6 +186,7 @@ func TestMarkdownReasonKeepsWhatCodeQuoteIdentifiersWrites(t *testing.T) {
 		"has_timestamp: column seen_at uses TIMESTAMP",
 		"range predicates (>, >=, <, <=, BETWEEN) stop the optimizer using later columns",
 		"drops column nickname (data loss) and index idx_nick",
+		`statement drops column "a""b" from table "users"`,
 	} {
 		t.Run(reason, func(t *testing.T) {
 			assert.Equal(t, ui.CodeQuoteIdentifiers(reason), markdownReason(reason))
@@ -179,6 +198,9 @@ func TestMarkdownReasonKeepsWhatCodeQuoteIdentifiersWrites(t *testing.T) {
 	assert.Equal(t, `The index `+"`idx_a`"+` is marked "do not drop"`,
 		markdownReason(`The index "idx_a" is marked "do not drop"`),
 		"quoted prose is not an identifier and keeps its quotes")
+	assert.Equal(t, "statement drops column `a\"\"b` from table `users`",
+		markdownReason(`statement drops column "a""b" from table "users"`),
+		"a name with a doubled quote reads as one code span spelled as in SQL")
 }
 
 // Text a reason has inside a code span is left as written, and what surrounds
@@ -227,7 +249,7 @@ func TestMarkdownReasonDefusesEveryMention(t *testing.T) {
 		"`a`@octocat`b`@hubot",
 	} {
 		t.Run(reason, func(t *testing.T) {
-			mapOutsideCodeSpans(markdownReason(reason), func(prose string) string {
+			mapOutsideCodeSpans(markdownReason(reason), false, func(prose string) string {
 				assert.NotContains(t, prose, "@", "an @ outside a code span can notify")
 				assert.NotContains(t, strings.ReplaceAll(prose, `\&`, ""), "&", "an ampersand outside a code span can start a character reference that spells an @")
 				return prose
@@ -254,7 +276,7 @@ func TestRedactedReason(t *testing.T) {
 	for limit := 2; limit < 40; limit++ {
 		got := strings.TrimSuffix(RedactedReason("x [endpoint redacted] y", limit), "…")
 		if i := strings.LastIndexByte(got, '['); i >= 0 {
-			assert.True(t, strings.HasPrefix(got[i:], redactionMarker), "limit %d: %q", limit, got)
+			assert.True(t, strings.HasPrefix(got[i:], presentation.RedactionMarker), "limit %d: %q", limit, got)
 		}
 	}
 }

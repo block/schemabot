@@ -50,6 +50,13 @@ const ApplyTargetLockWait = 10 * time.Second
 // a terminal state are left for reconciliation/monitoring to surface.
 const MaxWebhookEventAttempts = 5
 
+// MaxWebhookEventPurgeBatch is the most rows one DeleteTerminalOlderThan call
+// may delete. The delete binds one placeholder per row, so a ceiling well under
+// the MySQL and PostgreSQL placeholder limits keeps one configured value from
+// building a statement the server refuses, and it bounds how long one delete
+// holds row locks on a table that stores whole payloads.
+const MaxWebhookEventPurgeBatch = 10000
+
 // Cutover policies control how a multi-member rollout sequences the copy and
 // cutover phases of its members: the deployments of a deployments map, or the
 // targets of a targets list, each ordered the same way. The value is resolved from the
@@ -290,6 +297,39 @@ const (
 	PlanDriftBlocked
 )
 
+// PlanOrder places a plan-result write among the merge gate requests of its
+// target, so a plan that read the live schema before an apply completed
+// cannot replace a result planned after it.
+//
+// An ordered write is refused with ErrCheckPlannedThroughNewerRequest when the
+// stored row is already planned through a newer request than the write. An
+// unordered write is always stored and leaves the stored marker as it is. Writes
+// that record a block with no plan behind it (a placement refusal, a narrowed
+// apply, a plan that could not run) are unordered: refusing one would drop a
+// block and leave an older passing result in place.
+type PlanOrder struct {
+	// Ordered marks a write that carries a plan's position.
+	Ordered bool
+	// ThroughRequestID is the newest merge gate request recorded for the
+	// target before the plan read the live schema; zero when none was.
+	ThroughRequestID int64
+}
+
+// UnorderedPlan is the PlanOrder of a write with no plan position.
+var UnorderedPlan = PlanOrder{}
+
+// OrderedPlan is the PlanOrder of a plan that started after every merge gate
+// request up to throughRequestID was recorded for its target.
+func OrderedPlan(throughRequestID int64) PlanOrder {
+	return PlanOrder{Ordered: true, ThroughRequestID: throughRequestID}
+}
+
+// OlderThan reports whether a row already planned through storedThrough
+// reflects a newer schema than this write, so the write must not replace it.
+func (o PlanOrder) OlderThan(storedThrough int64) bool {
+	return o.Ordered && storedThrough > o.ThroughRequestID
+}
+
 // ReviewTimeDeploymentDriftBlockingReason is the stable Check.BlockingReason
 // value for a review-time deployment drift block. It is defined here so the
 // plan-result write guard and the webhook block reason share one source of
@@ -304,6 +344,30 @@ const ReviewTimeDeploymentDriftBlockingReason = "review_time_deployment_drift"
 // not-evaluated write exactly like a drift block, since only a plan that
 // re-evaluates placement can lift it.
 const NamespacePlacementRefusedBlockingReason = "namespace_placement_refused"
+
+// ReviewTimeBlockingReasons returns the blocking reasons that only a plan which
+// re-evaluates review-time state may lift. A write that did not re-run that
+// evaluation, such as an apply-time plan or a merge gate re-plan failure,
+// leaves a row carrying one of these reasons blocked by it.
+func ReviewTimeBlockingReasons() []string {
+	return []string{ReviewTimeDeploymentDriftBlockingReason, NamespacePlacementRefusedBlockingReason}
+}
+
+// MergeGateReplanFailedBlockingReason and MergeGateReplanDeferredBlockingReason
+// are the stable Check.BlockingReason values the merge gate writes when it
+// blocks a sibling PR instead of storing a plan: its re-plan failed, or it had
+// no re-plan slot. A row carrying one holds a block, not a plan, so its plan
+// position records the block's position rather than how far a plan reached.
+const (
+	MergeGateReplanFailedBlockingReason   = "schema_changed_replan_failed"
+	MergeGateReplanDeferredBlockingReason = "schema_changed_replan_deferred"
+)
+
+// MergeGateBlockingReasons lists the blocking reasons the merge gate writes in
+// place of a plan.
+func MergeGateBlockingReasons() []string {
+	return []string{MergeGateReplanFailedBlockingReason, MergeGateReplanDeferredBlockingReason}
+}
 
 // SchemaRemovedAfterApplyStartedBlockingReason is the stable
 // Check.BlockingReason value for a row whose schema change left the PR after
@@ -374,6 +438,23 @@ type Check struct {
 	// rollout of several targets.
 	RolloutTargets         int
 	RolloutTargetsWithWork int
+
+	// PlanRefused records that the plan behind the change summary completed
+	// and named a change the engine refuses to run, with no plan errors and no
+	// durable block. It is written with ChangeSummary and kept with it, like
+	// the rollout counts. False for rows recorded before this field existed,
+	// which read as a failed plan rather than a refused one.
+	PlanRefused bool
+
+	// PlannedThroughRequestID is the newest merge gate request for this row's
+	// target that the stored plan result already reflects: the highest request
+	// id recorded for the target before that plan read the live schema. A
+	// request is recorded only after its apply completed, so a plan that
+	// started after a request was recorded saw that apply's schema. A plan
+	// result older than the stored one is refused (PlanOrder), and the merge
+	// gate fan-out skips a row already planned through the requests it covers.
+	// Zero when no ordered plan has written the row. It never decreases.
+	PlannedThroughRequestID int64
 
 	// AggregateRender is what an aggregate row's Check Run text was rendered
 	// from, so the text can be rendered again with newer rollout counts
@@ -853,6 +934,40 @@ func (op *ApplyOperation) KeyedByTarget() bool {
 	return op.OperationKey == TargetOperationKey(op.Target, "")
 }
 
+// TasksByOperation buckets tasks by their owning apply_operation, keeping
+// each operation's tasks in the order given. Tasks with no apply_operation_id
+// (legacy rows predating the per-deployment back-fill) are not attributable
+// to an operation and are omitted; in a genuine multi-deployment apply every
+// task carries the id.
+func TasksByOperation(tasks []*Task) map[int64][]*Task {
+	byOp := make(map[int64][]*Task)
+	for _, t := range tasks {
+		if t.ApplyOperationID == nil {
+			continue
+		}
+		byOp[*t.ApplyOperationID] = append(byOp[*t.ApplyOperationID], t)
+	}
+	return byOp
+}
+
+// FailureMessage is why the operation failed, as every surface reads it: its
+// own error message, or, when the row carries none, the first error among
+// tasks, the operation's own tasks in order. A remote failure records its
+// error on the operation's tasks, and the row may never be stamped with it,
+// so without the fallback a failed shard would show no reason on one surface
+// while another named it.
+func (op *ApplyOperation) FailureMessage(tasks []*Task) string {
+	if op.ErrorMessage != "" {
+		return op.ErrorMessage
+	}
+	for _, t := range tasks {
+		if t.ErrorMessage != "" {
+			return t.ErrorMessage
+		}
+	}
+	return ""
+}
+
 // PlanIDForOperation resolves which plan an operation executes: its own when it
 // has one, and its parent apply's otherwise. Members of one apply share the
 // apply's plan when they are planned together, and carry their own plan when
@@ -1048,6 +1163,13 @@ func (tc TableChange) UnsafeOptInReason() string {
 // question the same way.
 const VSchemaArtifactName = "vschema.json"
 
+// RollbackBlocker is a live table that kept a plan from saving its
+// namespace's current schema, and why.
+type RollbackBlocker struct {
+	Table  string `json:"table"`
+	Reason string `json:"reason"`
+}
+
 // NamespacePlanData contains plan data for a single namespace. OriginalFiles is
 // captured once for the namespace and applies to every table/artifact change in
 // Tables and Artifacts.
@@ -1057,6 +1179,13 @@ type NamespacePlanData struct {
 	OriginalFiles         map[string]string `json:"original_files,omitempty"`
 	OriginalFilesCaptured bool              `json:"original_files_captured,omitempty"`
 	Artifacts             map[string]string `json:"artifacts,omitempty"`
+
+	// RollbackBlockers names the live tables that kept the plan from saving
+	// the namespace's current schema, each with why. It is set exactly when
+	// OriginalFilesCaptured is false for a namespace the engine could have
+	// saved, so a stored plan says why its apply cannot be rolled back, as
+	// the response to the plan request did.
+	RollbackBlockers []RollbackBlocker `json:"rollback_blockers,omitempty"`
 
 	// Metadata is the subset of the engine's plan change-metadata that
 	// apply-time consumers read (see VSchemaPlanMetadata): the safety-gate
@@ -2935,6 +3064,13 @@ type Task struct {
 	// DDLAction is "alter", "create", or "drop".
 	DDLAction string
 
+	// PlanChangeOrdinal is the 1-based position, among the plan's changes to
+	// this task's namespace and table, of the change the task runs. It tells
+	// apart changes that carry the same statement, whose engine metadata can
+	// differ. 0 means unknown, as on a task written by an older binary; the
+	// drive then matches the task to its change by statement.
+	PlanChangeOrdinal int
+
 	// Progress tracking (for copy-based schema changes)
 	RowsCopied      int64 // Rows copied so far
 	RowsTotal       int64 // Total rows to copy
@@ -3058,13 +3194,31 @@ type ApplyComment struct {
 	// member's cutover, including an apply whose cutover request names none.
 	PostedCutoverOperationID *int64
 
-	// PendingFreezeCommentID records the GitHub comment ID of a progress
-	// comment this row's comment superseded whose frozen rendering has not yet
-	// landed on GitHub. It is written in the same upsert that tracks the
-	// successor, so a failed freeze edit (or a pod dying before it) leaves a
-	// durable marker any later observer can reconcile; it is cleared once the
-	// freeze lands. Nil means no freeze is owed.
+	// PendingFreezeCommentID is the owed-freeze marker an earlier release
+	// wrote: the GitHub comment ID of a superseded progress comment whose
+	// frozen rendering had not landed. That release did not store the frozen
+	// body, so finishing its marker reads the comment from GitHub to tell
+	// whether the freeze already landed. The current release never sets it;
+	// it records owed freezes in FreezeCommentID instead. The column is being
+	// retired; docs/storage-schema.md ("Retiring a column") has its plan.
 	PendingFreezeCommentID *int64
+
+	// FreezeCommentID records the GitHub comment ID of a progress comment
+	// this row's comment superseded whose frozen rendering has not yet landed
+	// on GitHub. It is written in the same upsert that tracks the successor,
+	// so a failed freeze edit (or a pod dying before it) leaves a durable
+	// marker any later observer can reconcile; it is cleared, together with
+	// FrozenBody, once the freeze lands. Nil means no freeze is owed. It is a
+	// separate column from PendingFreezeCommentID so a release that predates
+	// stored frozen bodies never acts on a freeze this release owes.
+	FreezeCommentID *int64
+
+	// FrozenBody is the frozen rendering owed to FreezeCommentID, stored
+	// before the GitHub edit is attempted. A retry sends this body again
+	// instead of reading the comment back, so retrying is idempotent whether
+	// or not an earlier edit landed. Nil means the body has not been rendered
+	// yet, which also means no edit for this freeze has been attempted.
+	FrozenBody *string
 
 	// EditCount tracks how many times this comment was edited.
 	EditCount int
@@ -3369,9 +3523,10 @@ type EngineResumeState struct {
 	Metadata         string
 }
 
-// Durable webhook event providers.
+// Durable code-host providers, shared by every table that attributes a row
+// to the code host it came from (webhook events, merge gate requests).
 const (
-	WebhookProviderGitHub = "github"
+	ProviderGitHub = "github"
 )
 
 // Durable webhook event states. Two states are terminal failures with
@@ -3399,9 +3554,12 @@ const (
 	WebhookEventFailedPermanent = "failed_permanent"
 
 	// WebhookEventSuperseded is the terminal state for an auto-plan delivery
-	// discarded at claim time because a newer covering delivery exists for the
-	// same pull request (see WebhookEventStore.SupersedeIfCovered). The row's
-	// work was never performed; the covering successor performs it instead.
+	// whose work was never performed: discarded at claim time because a newer
+	// covering delivery exists for the same pull request (see
+	// WebhookEventStore.SupersedeIfCovered), or found during processing to
+	// carry a head the pull request had already moved past (see
+	// WebhookEventStore.MarkSuperseded). The delivery for the newer head plans
+	// it instead.
 	WebhookEventSuperseded = "superseded"
 )
 
@@ -3468,6 +3626,19 @@ var WebhookEventStatesAll = []string{
 	WebhookEventSuperseded,
 }
 
+// WebhookEventStatesTerminal lists the webhook inbox states no driver or sweep
+// moves a row out of. Only an explicit GitHub Redeliver reopens such a row, so
+// these are the only states retention may delete. A completed or permanently
+// failed row is also what HasEventForHead counts as coverage for its head, so
+// DeleteTerminalOlderThan keeps the newest covering row of each pull request.
+// Purging never makes an unplanned head read as planned.
+var WebhookEventStatesTerminal = []string{
+	WebhookEventCompleted,
+	WebhookEventFailed,
+	WebhookEventFailedPermanent,
+	WebhookEventSuperseded,
+}
+
 // WebhookInboxStats is a point-in-time snapshot of the durable webhook inbox
 // used for steady-state observability.
 type WebhookInboxStats struct {
@@ -3492,6 +3663,90 @@ type WebhookInboxStats struct {
 	// StuckProcessing is the number of rows wedged in processing with an expired
 	// lease at the attempt cap — deliveries a driver can no longer reclaim.
 	StuckProcessing int64
+}
+
+// MaxMergeGateAttempts is the claim budget for merge gate requests: how
+// many times a request may be claimed before a failure is recorded as
+// terminal. Attempts increment on claim, so a request that keeps failing (for
+// example against a misconfigured repository) cannot retry forever.
+const MaxMergeGateAttempts = 5
+
+// Merge gate request states.
+const (
+	MergeGatePending    = "pending"
+	MergeGateProcessing = "processing"
+	MergeGateCompleted  = "completed"
+	MergeGateFailed     = "failed"
+)
+
+// MergeGateRequest is a durable request to re-evaluate stored check state
+// for every open change targeting one (environment, database_type,
+// database_name) after an apply successfully changed that target's live
+// schema. Plans and merge-gate statuses on sibling changes were computed
+// against the previous live schema, so each request fans out to those changes
+// and re-plans them; the request row is the durable record that the fan-out
+// must happen, surviving pod restarts and lease handovers.
+//
+// One row exists per originating apply (unique on apply_id), so recording is
+// idempotent and a sweep over recently completed applies can backfill any
+// request lost between the apply's terminal write and its recording.
+type MergeGateRequest struct {
+	ID int64
+	// ApplyID is the internal row id of the originating apply, used only for
+	// the uniqueness guard and sweep join. Logs and operator-facing text use
+	// ApplyIdentifier.
+	ApplyID int64
+	// ApplyIdentifier is the originating apply's user-facing string identifier,
+	// carried for attribution in refreshed check summaries and logs.
+	ApplyIdentifier string
+	Environment     string
+	DatabaseType    string
+	DatabaseName    string
+	// Provider names the code host the originating change lives on (for
+	// example "github"). Empty means the storage default, "github".
+	Provider string
+	// Repository and ChangeKey identify the change that originated the apply,
+	// when there is one. ChangeKey is the provider-scoped handle for the
+	// change within Repository — a PR number rendered as a string on GitHub;
+	// other providers use their own change identity. The fan-out excludes
+	// that change — its own apply lifecycle already updates its stored check
+	// state. Both are empty for CLI/gRPC applies, which have no originating
+	// change and therefore exclude nothing.
+	Repository string
+	ChangeKey  string
+	// RequestedBy is the originating apply's caller, carried for attribution.
+	RequestedBy    string
+	State          string
+	Attempts       int
+	LeaseOwner     string
+	LeaseToken     string
+	LeaseExpiresAt *time.Time
+	RetryAfter     *time.Time
+	LastError      string
+	CompletedAt    *time.Time
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
+	// CoalesceThroughID is set by ClaimNext and is not stored. It is the
+	// highest request id that existed when the claim committed. A request is
+	// recorded only after its apply completed, so every request at or below
+	// this id belongs to an apply the claimed fan-out already sees.
+	// PendingForTarget coalesces only those.
+	CoalesceThroughID int64
+	// CoveredThroughID is set by the driver and is not stored. It is the
+	// highest id among the claimed request and the pending siblings its
+	// fan-out covers. A stored check planned through this id already
+	// reflects every covered apply.
+	CoveredThroughID int64
+}
+
+// ChangeKeyForPullRequest renders a GitHub pull request number as a merge
+// gate change key. Zero (no originating PR) renders as the empty key, which
+// the fan-out treats as "exclude nothing".
+func ChangeKeyForPullRequest(pr int) string {
+	if pr <= 0 {
+		return ""
+	}
+	return strconv.Itoa(pr)
 }
 
 // WebhookEvent is a durable inbox row for one SCM/webhook delivery.

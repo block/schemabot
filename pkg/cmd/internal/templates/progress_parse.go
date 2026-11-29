@@ -39,6 +39,10 @@ type ProgressData struct {
 	// renders as one change, the way its PR comments do, however many shard
 	// and finalizer rows it has.
 	Sharded bool
+	// MaxOperationsAtOnce is how many of the apply's operations the server
+	// runs at once, stated beside a running rollout's counts. Zero when the
+	// server does not say.
+	MaxOperationsAtOnce int
 	// StoppedByFreeze names the freeze that stopped the apply, nil when an
 	// operator stopped it or it is not stopped.
 	StoppedByFreeze *apitypes.FreezeStopRef
@@ -136,6 +140,13 @@ type TableProgress struct {
 	// target left to run, so a target still pending on it never starts it and
 	// reads as not started rather than queued.
 	RolloutSettled bool
+	// ApplyFailed marks a table of an apply that ended failed. A table such an
+	// apply recorded cancelled before it started never ran because an earlier
+	// one failed, not because anyone cancelled it, so it reads as not run.
+	ApplyFailed bool
+	// Started reports that the engine began the table's change, which a step
+	// with no row progress, such as a validation, shows no other way.
+	Started bool
 	// Resuming marks a table of a resuming apply. While no target has moved
 	// it on from where the stop left it (presentation.AwaitingResume), its
 	// stopped progress is from before the stop and whether the copy continues
@@ -193,6 +204,8 @@ func ParseProgressResponse(result *apitypes.ProgressResponse) ProgressData {
 		Released:       result.Released,
 		Sharded:        result.Sharded,
 
+		MaxOperationsAtOnce: result.MaxOperationsAtOnce,
+
 		StoppedByFreeze: result.StoppedByFreeze,
 	}
 	if step, err := apitypes.ParseProgressStep(result.Metadata); err != nil {
@@ -200,21 +213,21 @@ func ParseProgressResponse(result *apitypes.ProgressResponse) ProgressData {
 	} else {
 		data.Step, data.StepsTotal, data.Statement = step.Step, step.StepsTotal, step.Statement
 	}
-	if work, err := apitypes.ParseBuildWork(result.Metadata); err != nil {
-		slog.Warn("progress output omits build work because the progress metadata is malformed", "apply_id", result.ApplyID, "error", err)
-	} else {
-		data.BuildWork = work
+	work, err := apitypes.ParseBuildWork(result.Metadata)
+	if err != nil {
+		slog.Warn("progress output omits part of the build work because the progress metadata is malformed", "apply_id", result.ApplyID, "error", err)
 	}
+	data.BuildWork = work
 	dialect := schema.DialectForDatabaseType(result.DatabaseType)
 
 	workByOperation := make(map[presentation.OperationRef]apitypes.BuildWork, len(result.Operations))
 	for _, op := range result.Operations {
-		if work, err := apitypes.ParseBuildWork(op.Metadata); err != nil {
-			slog.Warn("progress output omits an operation's build work because its progress metadata is malformed",
+		work, err := apitypes.ParseBuildWork(op.Metadata)
+		if err != nil {
+			slog.Warn("progress output omits part of an operation's build work because its progress metadata is malformed",
 				"apply_id", result.ApplyID, "deployment", op.Deployment, "operation_key", op.OperationKey, "error", err)
-		} else {
-			workByOperation[presentation.OperationRef{Deployment: op.Deployment, OperationKey: op.OperationKey}] = work
 		}
+		workByOperation[presentation.OperationRef{Deployment: op.Deployment, OperationKey: op.OperationKey}] = work
 		data.Operations = append(data.Operations, ProgressOperation{
 			Deployment:          op.Deployment,
 			OperationKey:        op.OperationKey,
@@ -265,6 +278,8 @@ func ParseProgressResponse(result *apitypes.ProgressResponse) ProgressData {
 			Throttled:           tbl.Throttled,
 			ThrottleReason:      ui.TerminalSafe(tbl.ThrottleReason),
 			IsInstant:           tbl.IsInstant,
+			ApplyFailed:         state.IsState(data.State, state.Apply.Failed),
+			Started:             tbl.StartedAt != "",
 		}
 		copies := make([]presentation.ShardCopy, 0, len(tbl.Shards))
 		for _, sh := range tbl.Shards {

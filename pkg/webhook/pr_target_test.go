@@ -166,7 +166,7 @@ func TestRecoveryReevaluatesTargetAtSameHead(t *testing.T) {
 				oldDecision.Target = "release"
 			}
 			require.NoError(t, h.recordPRTargetObservation(t.Context(), "octocat/hello-world", 7, prior, oldDecision))
-			_, err := store.Create(t.Context(), &storage.WebhookEvent{Provider: storage.WebhookProviderGitHub, DeliveryID: "old", Event: "pull_request", Action: "opened", Repository: "octocat/hello-world", PullRequest: 7, HeadSHA: "same-head", Payload: []byte(`{}`)})
+			_, err := store.Create(t.Context(), &storage.WebhookEvent{Provider: storage.ProviderGitHub, DeliveryID: "old", Event: "pull_request", Action: "opened", Repository: "octocat/hello-world", PullRequest: 7, HeadSHA: "same-head", Payload: []byte(`{}`)})
 			require.NoError(t, err)
 			listing := openPR(7, "same-head", time.Now().Add(-time.Hour))
 			if change == "release requirement" {
@@ -228,12 +228,12 @@ func TestTargetRecoveryRetriesDespiteEarlierOrganicHeadCoverage(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newRecordingWebhookEventStore()
 			h, mux := newReconcileTestHandler(t, store, map[string]api.RepoConfig{"octocat/hello-world": {}}, WithWebhookReconcileSynthesis())
-			_, err := store.Create(t.Context(), &storage.WebhookEvent{Provider: storage.WebhookProviderGitHub, DeliveryID: "old-target", Event: "pull_request", Action: "opened", Repository: "octocat/hello-world", PullRequest: 7, HeadSHA: "same-head", State: storage.WebhookEventCompleted, Payload: []byte(`{}`)})
+			_, err := store.Create(t.Context(), &storage.WebhookEvent{Provider: storage.ProviderGitHub, DeliveryID: "old-target", Event: "pull_request", Action: "opened", Repository: "octocat/hello-world", PullRequest: 7, HeadSHA: "same-head", State: storage.WebhookEventCompleted, Payload: []byte(`{}`)})
 			require.NoError(t, err)
 			info := &ghclient.PullRequestInfo{HeadSHA: "same-head", BaseRef: "main", DefaultBranch: "main"}
 			decision := ghclient.PRTargetEligibility{Target: "main", Eligible: true}
 			guid := synthesizedDeliveryGUID("octocat/hello-world", 7, "same-head", prTargetObservation(info, decision))
-			_, err = store.Create(t.Context(), &storage.WebhookEvent{Provider: storage.WebhookProviderGitHub, DeliveryID: guid, Event: "pull_request", Action: "synchronize", Repository: "octocat/hello-world", PullRequest: 7, HeadSHA: "same-head", State: storage.WebhookEventFailed, Payload: []byte(`{}`)})
+			_, err = store.Create(t.Context(), &storage.WebhookEvent{Provider: storage.ProviderGitHub, DeliveryID: guid, Event: "pull_request", Action: "synchronize", Repository: "octocat/hello-world", PullRequest: 7, HeadSHA: "same-head", State: storage.WebhookEventFailed, Payload: []byte(`{}`)})
 			require.NoError(t, err)
 			if tc.withObservation {
 				require.NoError(t, h.recordPRTargetObservation(t.Context(), "octocat/hello-world", 7, info, decision, guid))
@@ -245,7 +245,7 @@ func TestTargetRecoveryRetriesDespiteEarlierOrganicHeadCoverage(t *testing.T) {
 			assert.Equal(t, 1, scanned)
 			assert.Equal(t, 1, missing)
 			assert.Equal(t, 1, synthesized)
-			reopened, err := store.GetByDeliveryID(t.Context(), storage.WebhookProviderGitHub, guid)
+			reopened, err := store.GetByDeliveryID(t.Context(), storage.ProviderGitHub, guid)
 			require.NoError(t, err)
 			require.NotNil(t, reopened)
 			assert.Equal(t, storage.WebhookEventPending, reopened.State)
@@ -264,7 +264,7 @@ func TestRecoveryReevaluatesSameSHARoundTrip(t *testing.T) {
 			main := &ghclient.PullRequestInfo{HeadSHA: "same-head", BaseRef: "main", DefaultBranch: "main"}
 			mainDecision := ghclient.PRTargetEligibility{Target: "main", Eligible: true}
 			oldGUID := synthesizedDeliveryGUID("octocat/hello-world", 7, "same-head", prTargetObservation(main, mainDecision))
-			_, err := store.Create(t.Context(), &storage.WebhookEvent{Provider: storage.WebhookProviderGitHub, DeliveryID: oldGUID, Event: "pull_request", Action: "synchronize", Repository: "octocat/hello-world", PullRequest: 7, HeadSHA: "same-head", State: previousState, Payload: []byte(`{}`)})
+			_, err := store.Create(t.Context(), &storage.WebhookEvent{Provider: storage.ProviderGitHub, DeliveryID: oldGUID, Event: "pull_request", Action: "synchronize", Repository: "octocat/hello-world", PullRequest: 7, HeadSHA: "same-head", State: previousState, Payload: []byte(`{}`)})
 			require.NoError(t, err)
 			require.NoError(t, h.recordPRTargetObservation(t.Context(), "octocat/hello-world", 7, main, mainDecision, oldGUID))
 			excluded := &ghclient.PullRequestInfo{HeadSHA: "same-head", BaseRef: "parent", DefaultBranch: "main"}
@@ -276,7 +276,7 @@ func TestRecoveryReevaluatesSameSHARoundTrip(t *testing.T) {
 			assert.Equal(t, 1, scanned)
 			assert.Equal(t, 1, missing)
 			assert.Equal(t, 1, synthesized, "the return must get a fresh evaluation context")
-			old, err := store.GetByDeliveryID(t.Context(), storage.WebhookProviderGitHub, oldGUID)
+			old, err := store.GetByDeliveryID(t.Context(), storage.ProviderGitHub, oldGUID)
 			require.NoError(t, err)
 			assert.Equal(t, previousState, old.State, "retargeting preserves the earlier outcome")
 			_, missing, synthesized = h.reconcileRepoWebhookInbox(t.Context(), store, "octocat/hello-world")

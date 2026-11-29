@@ -13,6 +13,7 @@ import (
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/metrics"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
+	"github.com/block/schemabot/pkg/storage"
 )
 
 const (
@@ -61,7 +62,38 @@ func (h *Handler) planRetryDelay() time.Duration {
 // It returns the primary plan proto alongside the API response so
 // callers can feed it to the review-time drift rollup without re-planning or
 // reconstructing it from storage.
-func (h *Handler) executePlanProtoWithTransientRetry(ctx context.Context, planReq api.PlanRequest, repo string, pr int) (*ternv1.PlanResponse, *apitypes.PlanResponse, error) {
+//
+// It also returns the plan's position among the target's merge gate requests,
+// read before the first attempt reads the live schema. Every request at or
+// below it belongs to an apply that completed before the plan began, so the
+// plan reflects it. The check write carries the position, and storage refuses
+// it when the stored result was planned through a newer request.
+func (h *Handler) executePlanProtoWithTransientRetry(ctx context.Context, planReq api.PlanRequest, repo string, pr int) (*ternv1.PlanResponse, *apitypes.PlanResponse, storage.PlanOrder, error) {
+	order, err := h.planOrder(ctx, planReq)
+	if err != nil {
+		return nil, nil, storage.UnorderedPlan, err
+	}
+	planProto, planResp, err := h.executePlanProtoAttempts(ctx, planReq, repo, pr)
+	if err != nil {
+		return nil, nil, storage.UnorderedPlan, err
+	}
+	return planProto, planResp, order, nil
+}
+
+// planOrder reads the newest merge gate request recorded for the plan's
+// target. A storage failure fails the plan: a plan with no position could
+// replace a result planned after a newer apply.
+func (h *Handler) planOrder(ctx context.Context, planReq api.PlanRequest) (storage.PlanOrder, error) {
+	latest, err := h.service.Storage().MergeGateRequests().LatestIDForTarget(ctx, planReq.Environment, planReq.Type, planReq.Database)
+	if err != nil {
+		return storage.UnorderedPlan, fmt.Errorf("read plan position for %s/%s in %s: %w", planReq.Type, planReq.Database, planReq.Environment, err)
+	}
+	return storage.OrderedPlan(latest), nil
+}
+
+// executePlanProtoAttempts runs ExecutePlanProto, retrying transient remote
+// unavailability.
+func (h *Handler) executePlanProtoAttempts(ctx context.Context, planReq api.PlanRequest, repo string, pr int) (*ternv1.PlanResponse, *apitypes.PlanResponse, error) {
 	planProto, planResp, err := h.service.ExecutePlanProto(ctx, planReq)
 	if err == nil || !isTransientRemotePlanError(err) {
 		return planProto, planResp, err

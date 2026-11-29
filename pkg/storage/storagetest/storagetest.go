@@ -85,6 +85,7 @@ var parityFamilies = []parityFamily{
 	{storageMethod: "Tasks", test: TestTasks},
 	{storageMethod: "WebhookEvents", test: TestWebhookEvents},
 	{storageMethod: "Checks", test: TestChecks},
+	{storageMethod: "MergeGateRequests", test: TestMergeGateRequests},
 	{storageMethod: "DriverPools", test: TestDriverPools},
 }
 

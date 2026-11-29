@@ -27,14 +27,14 @@ import (
 // InitCmd accepts explicit inputs or collects missing decisions in a terminal.
 // Both routes use the same initialization workflow.
 type InitCmd struct {
-	Sample         bool         `help:"Start a disposable local MySQL or PostgreSQL database with sample tables (requires Docker)"`
+	Sample         bool         `help:"Start a disposable local MySQL, PostgreSQL, or Vitess database with sample tables (requires Docker)"`
 	NonInteractive bool         `name:"non-interactive" help:"Never prompt; report missing inputs instead"`
 	interactive    bool         `kong:"-"`
 	progress       func(string) `kong:"-"`
 	ReuseSchema    bool         `name:"reuse-schema" help:"Verify existing desired files without replacing them"`
 	Database       string       `short:"d" help:"Name to register for this database"`
 	Environment    string       `short:"e" help:"Environment to initialize"`
-	Type           string       `help:"Database engine: mysql or postgres"`
+	Type           string       `help:"Database engine: mysql, postgres, or vitess"`
 	DSN            string       `help:"Target connection as env:VARIABLE or file:/absolute/path (credentials stay out of schema files)"`
 	Integrated     bool         `help:"Create a separate schemabot database on the application server for SchemaBot state"`
 	StorageDSN     string       `name:"storage-dsn" help:"Existing separate state database as env:VARIABLE or file:/absolute/path; startup initializes SchemaBot metadata tables"`
@@ -42,6 +42,13 @@ type InitCmd struct {
 	Namespaces     []string     `name:"namespace" help:"Explicit namespace to import; repeat for multiple namespaces"`
 	Runtime        string       `default:"local" help:"Local runtime identity"`
 	JSON           bool         `name:"json" help:"Return the verified setup result as JSON"`
+
+	// Set by sample setup for a Vitess sample. The engine reaches such a target
+	// through a PlanetScale-compatible API, named by DSN, and reads shards and
+	// schema over the keyspace's own vtgate endpoint.
+	organization string `kong:"-"`
+	tokenRef     string `kong:"-"`
+	vtgateDSN    string `kong:"-"`
 }
 
 type initResult struct {
@@ -52,6 +59,27 @@ type initResult struct {
 	PlanID      string `json:"plan_id"`
 	Tables      int32  `json:"tables"`
 	Verified    bool   `json:"verified"`
+	// SkippedTables are live tables schema files cannot describe. The
+	// written schemabot.yaml lists each in ignore_tables, so SchemaBot leaves
+	// them alone.
+	SkippedTables []initSkippedTable `json:"skipped_tables,omitempty"`
+}
+
+// initSkippedTable is one table the import skipped, and why.
+type initSkippedTable struct {
+	Namespace string `json:"namespace"`
+	Table     string `json:"table"`
+	Reason    string `json:"reason"`
+}
+
+func initSkippedTables(groups []skippedTableGroup) []initSkippedTable {
+	var out []initSkippedTable
+	for _, group := range groups {
+		for _, table := range group.Tables {
+			out = append(out, initSkippedTable{Namespace: group.Namespace, Table: table.Table, Reason: table.Reason})
+		}
+	}
+	return out
 }
 
 func (cmd *InitCmd) Run(ctx context.Context, g *Globals) error {
@@ -111,7 +139,7 @@ func (cmd *InitCmd) initialize(ctx context.Context, g *Globals) (*initResult, er
 	if cmd.Integrated && cmd.StorageDSN != "" {
 		return nil, fmt.Errorf("choose --integrated or --storage-dsn, not both")
 	}
-	storage := api.StorageConfig{Dialect: cmd.Type, DSN: cmd.StorageDSN}
+	storage := api.StorageConfig{Dialect: storageDialect(cmd.Type), DSN: cmd.StorageDSN}
 	if cmd.Integrated {
 		storage.DSN = cmd.DSN
 		storage.Database = "schemabot"
@@ -186,11 +214,24 @@ func (cmd *InitCmd) initialize(ctx context.Context, g *Globals) (*initResult, er
 		return nil, err
 	}
 	if err := localsetup.CheckConnection(ctx, cmd.Type, targetDSN); err != nil {
-		return nil, unregisteredInitError(ctx, fmt.Errorf("check %s before registering runtime: %w", cmd.DSN, err), initCancelledBeforeRegistration)
+		return nil, unregisteredInitError(ctx, fmt.Errorf("check %s: %w", cmd.DSN, err), initCancelledBeforeRegistration)
+	}
+	connection := api.EnvironmentConfig{DSN: cmd.DSN}
+	// A Vitess target is reached through a PlanetScale-compatible API, so the
+	// engine needs the endpoint, the organization holding the database, and the
+	// service token, where a SQL engine needs only a connection string.
+	if cmd.Type == "vitess" {
+		connection.APIURL = targetDSN
+		connection.Organization = cmd.organization
+		connection.TokenSecretRef = cmd.tokenRef
+		// DSN on a Vitess environment is the vtgate MySQL endpoint, not the
+		// API: the engine queries shards and schema over it, and storage
+		// isolation reads it as the database connection it is.
+		connection.DSN = cmd.vtgateDSN
 	}
 	registration := localsetup.Registration{
 		Database: cmd.Database, Environment: cmd.Environment, Engine: cmd.Type,
-		Connection: api.EnvironmentConfig{DSN: cmd.DSN}, Storage: storage,
+		Connection: connection, Storage: storage,
 	}
 	if cmd.Integrated {
 		cmd.reportProgress("Preparing a separate schemabot database on your server...")
@@ -202,8 +243,8 @@ func (cmd *InitCmd) initialize(ctx context.Context, g *Globals) (*initResult, er
 		if err != nil {
 			return nil, err
 		}
-		if err := localsetup.CheckConnection(ctx, cmd.Type, stateDSN); err != nil {
-			return nil, unregisteredInitError(ctx, fmt.Errorf("check %s before registering runtime: %w", cmd.StorageDSN, err), initCancelledBeforeRegistration)
+		if err := localsetup.CheckConnection(ctx, storageDialect(cmd.Type), stateDSN); err != nil {
+			return nil, unregisteredInitError(ctx, fmt.Errorf("check %s: %w", cmd.StorageDSN, err), initCancelledBeforeRegistration)
 		}
 	}
 	_, err = localsetup.Register(manager, registration)
@@ -226,8 +267,9 @@ func (cmd *InitCmd) importBaseline(ctx context.Context, manager localruntime.Man
 		return nil, err
 	}
 	client.SetLocalAuth(connection.Token, connection.Endpoint)
+	var skipped []skippedTableGroup
 	cmd.reportProgress("Reading your live schema...")
-	pulled, err := client.CallPullSchemaAPIWithContext(ctx, connection.Endpoint, cmd.Database, cmd.Type, cmd.Environment, client.PullSchemaOptions{Namespaces: namespaces})
+	pulled, err := client.CallPullSchemaAPIWithContext(ctx, connection.Endpoint, cmd.Database, cmd.Type, cmd.Environment, client.PullSchemaOptions{Namespaces: namespaces, SkipUnrepresentableTables: true})
 	if err != nil {
 		return nil, fmt.Errorf("import live schema: %w", err)
 	}
@@ -237,6 +279,23 @@ func (cmd *InitCmd) importBaseline(ctx context.Context, manager localruntime.Man
 			return nil, err
 		}
 		if err := plan.write(); err != nil {
+			return nil, err
+		}
+		// The written config lists the tables the pull skipped in
+		// ignore_tables, so the baseline is verified with them withheld.
+		exclusions = plan.exclusions
+		skipped = plan.skipped
+	} else {
+		// The reused config keeps its own ignore_tables, so each table the
+		// pull skipped must already be withheld by it. A skipped table the
+		// config still manages would be read as dropped by the next plan.
+		// The tables are disclosed either way, so a rerun reports them as
+		// the first run did.
+		skipped, err = pulledSkippedTables(sortedPulledNamespaces(pulled), pulled.Namespaces)
+		if err != nil {
+			return nil, err
+		}
+		if err := requireReusedConfigWithholdsSkipped(exclusions, skipped); err != nil {
 			return nil, err
 		}
 	}
@@ -267,7 +326,7 @@ func (cmd *InitCmd) importBaseline(ctx context.Context, manager localruntime.Man
 	if _, err := client.RegisterLocalProfile(profile, cmd.Runtime); err != nil {
 		return nil, fmt.Errorf("verified schema is available at %s, but the profile could not be saved; rerun with the same inputs: %w", root, err)
 	}
-	return &initResult{Database: cmd.Database, Environment: cmd.Environment, Profile: profile, SchemaDir: root, PlanID: baseline.PlanID, Tables: pulled.TableCount, Verified: true}, nil
+	return &initResult{Database: cmd.Database, Environment: cmd.Environment, Profile: profile, SchemaDir: root, PlanID: baseline.PlanID, Tables: pulled.TableCount, Verified: true, SkippedTables: initSkippedTables(skipped)}, nil
 }
 
 // Only a stored, unchanged baseline authorizes publication of imported files.

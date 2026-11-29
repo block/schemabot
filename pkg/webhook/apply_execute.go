@@ -115,7 +115,7 @@ func (h *Handler) executeApply(
 		Target:           result.Target,
 	}
 
-	planProto, planResp, err := h.executePlanProtoWithTransientRetry(ctx, planReq, repo, pr)
+	planProto, planResp, planOrder, err := h.executePlanProtoWithTransientRetry(ctx, planReq, repo, pr)
 	if handleAdmissionError(err) {
 		return
 	}
@@ -227,6 +227,7 @@ func (h *Handler) executeApply(
 	// posted with every target's plan just before this re-plan. Work that comment
 	// did not show stops for a fresh confirmation or is refused.
 	rollout, rolloutPreview := h.reviewTimeDrift(ctx, planReq, planProto, planResp, repo, pr)
+	rollout.planOrder = planOrder
 	if handleAdmissionError(rollout.admissionErr) {
 		return
 	}
@@ -348,7 +349,10 @@ func (h *Handler) executeApply(
 			h.logger.Info("narrowed target already has the change; stored check state is left unchanged",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"plan_id", planResp.PlanID, "narrowed_to", planResp.NarrowedTo)
-		} else if headSHA, checkErr := h.storePlanCheckRecord(ctx, client, repo, pr, schemaResult, planResp, environment, rollout); checkErr != nil {
+		} else if headSHA, checkErr := h.storePlanCheckRecord(ctx, client, repo, pr, schemaResult, planResp, environment, rollout); errors.Is(checkErr, errPRClosed) {
+			h.logger.Info("no-changes check after apply not stored because the PR is closed; the aggregate check is left alone",
+				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment)
+		} else if checkErr != nil {
 			h.logger.Error("failed to record no-changes check after apply",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment, "error", checkErr)
 		} else if headSHA != "" {
@@ -744,7 +748,7 @@ func (h *Handler) executeApply(
 		h.rolloutApplyChangeSummary(schemaResult, planResp, environment, rollout.work)); err != nil {
 		h.logger.Error("failed to mark check in_progress for apply",
 			append(apply.LogAttrs(), "error", err)...)
-		h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy, "Apply was accepted, but SchemaBot could not update the required status check: "+err.Error())
+		h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy, applyCheckUpdateFailedMessage(database, environment, err))
 		return
 	}
 }
@@ -1705,7 +1709,7 @@ func (h *Handler) markAutoApplyCommentRefused(
 	defer cancel()
 	// The post wrapped the body with an empty environment, so the edit does too.
 	body := h.renderPRComment(repo, pr, "", templates.RenderPlanComment(data))
-	if err := client.EditIssueComment(editCtx, repo, comment.ID, body); err != nil {
+	if _, err := client.EditIssueComment(editCtx, repo, comment.ID, body); err != nil {
 		h.logger.Error("failed to edit the automatic apply comment after a change gate refused the apply; it still says the apply is running",
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 			"environment", environment, "comment_id", comment.ID, "error", err)

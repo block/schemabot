@@ -125,7 +125,7 @@ func TestIssueCommentGateBlockParity(t *testing.T) {
 // to the delivery's receipt time see a realistic value.
 func durableIssueCommentEvent(comment string) *storage.WebhookEvent {
 	return &storage.WebhookEvent{
-		Provider:    storage.WebhookProviderGitHub,
+		Provider:    storage.ProviderGitHub,
 		DeliveryID:  "delivery-issue-comment-1",
 		Event:       "issue_comment",
 		Action:      "created",
@@ -164,7 +164,7 @@ func TestDurableIssueCommentCommandQueuesAndAcks(t *testing.T) {
 
 			require.Equal(t, http.StatusOK, rr.Code)
 			require.JSONEq(t, fmt.Sprintf(`{"message":%q}`, tt.message), rr.Body.String())
-			event, err := events.GetByDeliveryID(t.Context(), storage.WebhookProviderGitHub, "delivery-issue-comment-1")
+			event, err := events.GetByDeliveryID(t.Context(), storage.ProviderGitHub, "delivery-issue-comment-1")
 			require.NoError(t, err)
 			require.NotNil(t, event)
 			require.Equal(t, "issue_comment", event.Event)
@@ -191,7 +191,7 @@ func TestIssueCommentWebhookCanonicalizesRepository(t *testing.T) {
 	h.DrainInProcessWebhookWork(t.Context())
 
 	require.Equal(t, http.StatusOK, rr.Code)
-	event, err := events.GetByDeliveryID(t.Context(), storage.WebhookProviderGitHub, "mixed-case-issue-comment")
+	event, err := events.GetByDeliveryID(t.Context(), storage.ProviderGitHub, "mixed-case-issue-comment")
 	require.NoError(t, err)
 	require.NotNil(t, event)
 	assert.Equal(t, "mixedcase/sample-repo", event.Repository)
@@ -639,7 +639,8 @@ func TestDurableIssueCommentDriverFinalAttemptPostsOneRetryFailure(t *testing.T)
 	require.Nil(t, failure.retryAfter)
 	body := requireComment(t, comments, "terminal unlock failure")
 	require.Contains(t, body, "Unlock Failed")
-	require.Contains(t, body, "could not complete this command after retrying")
+	require.Contains(t, body, "> SchemaBot could not complete the command. Run the command again; if it fails again, the SchemaBot server logs have the cause.")
+	require.NotContains(t, body, "lock lookup failed")
 	require.Empty(t, comments, "the final attempt must post only one answer")
 }
 

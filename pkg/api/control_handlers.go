@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/block/schemabot/pkg/auth"
 	"github.com/block/schemabot/pkg/caller"
 	"github.com/block/schemabot/pkg/metrics"
+	"github.com/block/schemabot/pkg/presentation"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/routing"
 	"github.com/block/schemabot/pkg/state"
@@ -27,6 +29,16 @@ func controlStatus(accepted bool) string {
 		return "success"
 	}
 	return "rejected"
+}
+
+// controlMetricStatus returns the control metric status for a failed control
+// operation: "rejected" when the requester can act on the error, "error" for an
+// internal failure.
+func controlMetricStatus(err error) string {
+	if controlOperationHTTPStatus(err) < http.StatusInternalServerError {
+		return "rejected"
+	}
+	return "error"
 }
 
 type controlOperationHTTPError struct {
@@ -99,9 +111,10 @@ func authoredTerminalControlf(format string, args ...any) error {
 	return &terminalControlError{err: err, shown: err.Error()}
 }
 
-// controlOperationErrorCode is the error code a rejection carries, empty for
-// one that carries none.
-func controlOperationErrorCode(err error) string {
+// ControlOperationErrorCode is the error code a rejection carries, empty for
+// one that carries none. The PR comment reads it to name a remedy in its own
+// command form, where the server's message names the CLI's.
+func ControlOperationErrorCode(err error) string {
 	if _, code, ok := changeGateErrorStatus(err); ok {
 		return code
 	}
@@ -110,6 +123,30 @@ func controlOperationErrorCode(err error) string {
 		return httpErr.code
 	}
 	return ""
+}
+
+// rollbackNotCapturedConflict refuses a rollback of an apply whose plan could
+// not save the current schema of a namespace. When the plan recorded which
+// tables kept it from saving, the refusal names them with why, as the plan
+// did before anyone applied it, and names the way to undo the change instead.
+func rollbackNotCapturedConflict(apply *storage.Apply, plan *storage.Plan) error {
+	for _, namespace := range slices.Sorted(maps.Keys(plan.Namespaces)) {
+		data := plan.Namespaces[namespace]
+		if data == nil || data.OriginalFilesCaptured || len(data.RollbackBlockers) == 0 {
+			continue
+		}
+		shown, more := presentation.RollbackBlockersShown(len(data.RollbackBlockers))
+		tables := make([]string, 0, shown+1)
+		for _, blocker := range data.RollbackBlockers[:shown] {
+			tables = append(tables, fmt.Sprintf("%s (%s)", blocker.Table, blocker.Reason))
+		}
+		if more > 0 {
+			tables = append(tables, presentation.RollbackBlockersMore(more))
+		}
+		return controlConflictf("apply %s can't be rolled back: when it was planned, SchemaBot couldn't save the current schema of these tables in namespace %s: %s. To undo the change, revert the schema files in a new pull request.",
+			apply.ApplyIdentifier, namespace, strings.Join(tables, ", "))
+	}
+	return controlConflictf("apply %s cannot be rolled back safely because its source plan has no stored original schema files", apply.ApplyIdentifier)
 }
 
 func controlOperationHTTPStatus(err error) int {
@@ -177,8 +214,11 @@ type RollbackSourceRequest struct {
 // ValidateRollbackSourceApply rejects rollback requests that cannot be mapped
 // unambiguously to the rollback planner's current source apply. Until rollback
 // planning targets a selected apply directly, only the latest completed source
-// apply with stored original schema is safe to roll back.
+// apply with stored original schema is safe to roll back. The environment is
+// folded with the same function the rollback plan route uses, so both entry
+// points accept the same spellings.
 func (s *Service) ValidateRollbackSourceApply(ctx context.Context, req RollbackSourceRequest) (*storage.Apply, *storage.Plan, error) {
+	req.Environment = storage.CanonicalKey(req.Environment)
 	if req.ApplyIdentifier == "" {
 		return nil, nil, controlHTTPErrorf(http.StatusBadRequest, "apply_id is required")
 	}
@@ -222,7 +262,7 @@ func (s *Service) ValidateRollbackSourceApply(ctx context.Context, req RollbackS
 		return apply, nil, terminalControlf("source plan %d not found for rollback apply %s", apply.PlanID, apply.ApplyIdentifier)
 	}
 	if !plan.HasOriginalFilesCapture() {
-		return apply, plan, controlConflictf("apply %s cannot be rolled back safely because its source plan has no stored original schema files", apply.ApplyIdentifier)
+		return apply, plan, rollbackNotCapturedConflict(apply, plan)
 	}
 
 	latestTask, err := latestCompletedTaskForRollback(ctx, taskStore, apply.Database, apply.DatabaseType, apply.Environment)
@@ -438,13 +478,15 @@ func controlMissingDeploymentMessage(operation, applyIdentifier string) string {
 		strings.ReplaceAll(operation, "_", "-"), applyIdentifier)
 }
 
-// authoredControlFailureMessage returns the text a 5xx control error shows the
+// AuthoredControlFailureMessage returns the text a control error shows the
 // requester, which SchemaBot wrote and which carries the next step. A typed
 // HTTP failure, such as the engine-unavailable 503, shows the message it was
 // built with, and a terminal control error shows its shown text. It reads the
 // text from the typed error itself, so anything an outer wrap added stays out
-// of it.
-func authoredControlFailureMessage(err error) (string, bool) {
+// of it. It reports false for an error with no such text, whose own text can
+// carry storage, driver, or engine detail and belongs in the server log, so a
+// PR comment names the failure in words of its own instead.
+func AuthoredControlFailureMessage(err error) (string, bool) {
 	if httpErr, ok := errors.AsType[*controlOperationHTTPError](err); ok {
 		return httpErr.err.Error(), true
 	}
@@ -473,15 +515,15 @@ func (s *Service) writeControlError(w http.ResponseWriter, opName string, apply 
 		s.logger.Error(opName+" failed", attrs...)
 		// The code is what tells a client that an engine-unavailable 503 is
 		// worth retrying.
-		code := controlOperationErrorCode(err)
-		if authored, ok := authoredControlFailureMessage(err); ok {
+		code := ControlOperationErrorCode(err)
+		if authored, ok := AuthoredControlFailureMessage(err); ok {
 			s.writeErrorCode(w, status, code, opName+" failed: "+authored)
 			return
 		}
 		s.writeErrorCode(w, status, code, controlInternalFailureMessage(opName, apply))
 	} else {
 		s.logger.Warn(opName+" rejected", attrs...)
-		s.writeErrorCode(w, status, controlOperationErrorCode(err), opName+" rejected: "+err.Error())
+		s.writeErrorCode(w, status, ControlOperationErrorCode(err), opName+" rejected: "+err.Error())
 	}
 }
 
@@ -580,14 +622,19 @@ func (s *Service) decodeControlRequest(w http.ResponseWriter, r *http.Request, o
 			append(apply.LogAttrs(),
 				"operation", operation, "error", err)...)
 		failure := controlTernClientFailure(apply, deployment, err)
-		s.writeErrorCode(w, controlOperationHTTPStatus(failure), controlOperationErrorCode(failure), failure.Error())
+		s.writeErrorCode(w, controlOperationHTTPStatus(failure), ControlOperationErrorCode(failure), failure.Error())
 		return nil, nil, "", false
 	}
 
 	return client, apply, resolvedApplyID, true
 }
 
+// controlTarget resolves the apply, environment check, and Tern client for an
+// in-process control request. The environment is folded with the same function
+// the HTTP prelude uses, so a spelling that one entry point accepts is accepted
+// by the other.
 func (s *Service) controlTarget(ctx context.Context, operation, applyIdentifier, environment string) (tern.Client, *storage.Apply, string, error) {
+	environment = storage.CanonicalKey(environment)
 	if applyIdentifier == "" {
 		return nil, nil, "", controlHTTPErrorf(http.StatusBadRequest, "apply_id is required")
 	}
@@ -620,7 +667,7 @@ func (s *Service) controlTarget(ctx context.Context, operation, applyIdentifier,
 		s.logger.Error("control request apply is missing stored deployment metadata",
 			append(apply.LogAttrs(),
 				"operation", operation, "error", err)...)
-		return nil, apply, "", err
+		return nil, apply, "", &terminalControlError{err: err, shown: controlMissingDeploymentMessage(operation, applyIdentifier)}
 	}
 	client, err := s.TernClient(deployment, apply.Environment)
 	if err != nil {
@@ -769,11 +816,7 @@ func (s *Service) handleCutover(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.rejectControlIfStopPending(r.Context(), "cutover", apply); err != nil {
-		status := "error"
-		if controlOperationHTTPStatus(err) < http.StatusInternalServerError {
-			status = "rejected"
-		}
-		metrics.RecordControlOperation(r.Context(), "cutover", apply.Database, apply.Deployment, apply.Environment, status)
+		metrics.RecordControlOperation(r.Context(), "cutover", apply.Database, apply.Deployment, apply.Environment, controlMetricStatus(err))
 		s.writeControlError(w, "cutover", apply, err)
 		return
 	}
@@ -830,7 +873,7 @@ func (s *Service) executeCutoverForApply(ctx context.Context, client tern.Client
 			append(apply.LogAttrs(),
 				"requested_by", caller, "original_requested_by", controlReq.RequestedBy)...)
 		s.wakeOperator(apply.ApplyIdentifier, apply.Database, apply.Environment)
-		return &apitypes.ControlResponse{Accepted: true}, http.StatusAccepted, nil
+		return &apitypes.ControlResponse{Accepted: true, Status: apitypes.ControlStatusAlreadyRequested}, http.StatusAccepted, nil
 	}
 	multiOp, err := s.applyHasMultipleOperations(ctx, apply)
 	if err != nil {
@@ -908,11 +951,7 @@ func (s *Service) executeCutoverForApply(ctx context.Context, client tern.Client
 	// request already pending or a cutover in progress was answered above.
 	admitCtx, overridden, err := s.checkChangeGatesForApply(ctx, changeGateCheckpointCutover, apply, caller, override)
 	if err != nil {
-		status := "rejected"
-		if controlOperationHTTPStatus(err) >= http.StatusInternalServerError {
-			status = "error"
-		}
-		metrics.RecordControlOperation(ctx, "cutover", apply.Database, apply.Deployment, apply.Environment, status)
+		metrics.RecordControlOperation(ctx, "cutover", apply.Database, apply.Deployment, apply.Environment, controlMetricStatus(err))
 		return nil, 0, err
 	}
 	cutoverReq := &storage.ApplyControlRequest{
@@ -964,7 +1003,7 @@ func (s *Service) executeCutoverForApply(ctx context.Context, client tern.Client
 			"requested_by", caller)...)
 	s.wakeOperator(apply.ApplyIdentifier, apply.Database, apply.Environment)
 	if alreadyPending {
-		return &apitypes.ControlResponse{Accepted: true}, http.StatusAccepted, nil
+		return &apitypes.ControlResponse{Accepted: true, Status: apitypes.ControlStatusAlreadyRequested}, http.StatusAccepted, nil
 	}
 	return &apitypes.ControlResponse{Accepted: true}, http.StatusOK, nil
 }
@@ -1327,7 +1366,7 @@ func (s *Service) handleStop(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	stopResp, httpStatus, err := s.executeStopForApply(r.Context(), client, apply, ternApplyID, req.Environment, req.Caller)
+	stopResp, httpStatus, err := s.executeStopForApply(r.Context(), client, apply, ternApplyID, req.Caller)
 	if err != nil {
 		s.writeControlError(w, "stop", apply, err)
 		return
@@ -1342,7 +1381,7 @@ func (s *Service) ExecuteStop(ctx context.Context, req apitypes.ControlRequest) 
 	if err != nil {
 		return nil, err
 	}
-	resp, _, err := s.executeStopForApply(ctx, client, apply, ternApplyID, req.Environment, req.Caller)
+	resp, _, err := s.executeStopForApply(ctx, client, apply, ternApplyID, req.Caller)
 	return resp, err
 }
 
@@ -1350,7 +1389,7 @@ func (s *Service) ExecuteStop(ctx context.Context, req apitypes.ControlRequest) 
 // immediate local stop. The returned HTTP status is meaningful only when
 // err == nil; every error path returns a zero status, and callers must derive
 // the response status from the error (e.g. via writeControlError).
-func (s *Service) executeStopForApply(ctx context.Context, client tern.Client, apply *storage.Apply, ternApplyID, environment, caller string) (*apitypes.StopResponse, int, error) {
+func (s *Service) executeStopForApply(ctx context.Context, client tern.Client, apply *storage.Apply, ternApplyID, caller string) (*apitypes.StopResponse, int, error) {
 	caller = resolveCaller(ctx, caller)
 	// SchemaBot's own stop of an apply whose deferred cutover can no longer
 	// run is told apart by its caller: the drive tail leaves it for the settle
@@ -1370,24 +1409,111 @@ func (s *Service) executeStopForApply(ctx context.Context, client tern.Client, a
 		metrics.RecordControlOperation(ctx, "stop", apply.Database, apply.Deployment, apply.Environment, "rejected")
 		return nil, 0, controlHTTPErrorf(http.StatusBadRequest, "the caller %q is reserved for the stop a freeze issues; send the stop under your own name", caller)
 	}
-	return s.stopApply(ctx, client, apply, ternApplyID, environment, caller)
+	return s.stopApply(ctx, client, apply, ternApplyID, caller)
+}
+
+// stopRefusal returns the operator-facing reason a stop of apply is refused,
+// and the error code that names its remedy for a client that renders the
+// command itself, or "" when the reason alone says what to do.
+type stopRefusal func(s *Service, ctx context.Context, apply *storage.Apply) (code, reason string)
+
+// stopRefusals maps every engine to how a stop of its schema change is
+// refused, or to nil when the engine can stop. An engine with no stopped
+// phase declines every stop, so accepting one would record an operator's
+// command that can never take effect; the stop is refused before anything is
+// recorded, with the remedy presentation.StopCommand offers.
+// TestStopRefusalsClassifyEveryEngine keeps the map complete.
+var stopRefusals = map[string]stopRefusal{
+	storage.EngineSpirit: nil,
+	storage.EngineStrata: nil,
+	storage.EnginePlanetScale: func(*Service, context.Context, *storage.Apply) (string, string) {
+		return "", "stop is not supported for this schema change; use cancel to permanently cancel it"
+	},
+	storage.EnginePostgres: (*Service).postgresStopRefusal,
+}
+
+// stopRefusalForEngine reports whether a stop of apply is refused, with the
+// operator-facing reason and the error code that names its remedy. An engine
+// outside stopRefusals is left to decline the stop itself.
+func (s *Service) stopRefusalForEngine(ctx context.Context, apply *storage.Apply) (code, reason string, refused bool) {
+	refusal := stopRefusals[apply.Engine]
+	if refusal == nil {
+		return "", "", false
+	}
+	code, reason = refusal(s, ctx, apply)
+	return code, reason, true
+}
+
+// postgresStopRefusal says why PostgreSQL refuses a stop and names what the
+// operator can do instead, with this apply's ID and environment filled in:
+// cancel for a concurrent index build that is its only statement, which is
+// what the PR comment offers, and following its progress for anything else,
+// which finishes on its own. The error code names the same remedy, so the CLI
+// can render the command with the route the operator invoked it with and the
+// PR comment can render it as a comment command or point at its progress
+// comment. progress is named with --no-watch because a watching progress can
+// stop or cancel the apply from its keys.
+func (s *Service) postgresStopRefusal(ctx context.Context, apply *storage.Apply) (string, string) {
+	cancel := fmt.Sprintf("`schemabot cancel %s -e %s`", apply.ApplyIdentifier, apply.Environment)
+	progress := fmt.Sprintf("`schemabot progress %s -e %s --no-watch`", apply.ApplyIdentifier, apply.Environment)
+	command, err := s.storedStopCommand(ctx, apply)
+	if err != nil {
+		s.logger.Warn("operator: could not read the apply's stored progress for a refused PostgreSQL stop; the refusal names the remedy for each kind of statement",
+			append(apply.LogAttrs(), "error", err)...)
+		return apitypes.ErrCodeStopUnsupported, "PostgreSQL can't pause a schema change. If it is a single index build, end it with " + cancel +
+			"; anything else finishes on its own. To follow it: " + progress
+	}
+	if command == presentation.StopCommandCancel {
+		return apitypes.ErrCodeStopUnsupportedCancel, "PostgreSQL can't pause an index build. To end it: " + cancel
+	}
+	return apitypes.ErrCodeStopUnsupportedFinishes, "PostgreSQL can't pause this schema change, and it finishes on its own. To follow it: " + progress
+}
+
+// storedStopCommand names the command presentation.StopCommand offers for
+// apply from the progress its operations last persisted, which is what the PR
+// comment offers too. An apply whose engine has published no progress yet
+// gets presentation.StopCommandNone, as the comment does.
+func (s *Service) storedStopCommand(ctx context.Context, apply *storage.Apply) (string, error) {
+	ops, err := s.storage.ApplyOperations().ListByApply(ctx, apply.ID)
+	if err != nil {
+		return "", fmt.Errorf("list operations of apply %s: %w", apply.ApplyIdentifier, err)
+	}
+	for _, op := range ops {
+		metadata, err := op.ParseProgressMetadata()
+		if err != nil {
+			return "", fmt.Errorf("read stored progress of apply %s operation %d: %w", apply.ApplyIdentifier, op.ID, err)
+		}
+		work, err := apitypes.ParseBuildWork(metadata)
+		if err != nil {
+			// The operation's name survives a malformed counter or lock wait,
+			// and it is all the command depends on.
+			s.logger.Warn("operator: part of the apply's stored build work is malformed; the stop command is read from the rest",
+				append(op.LogAttrs(), "error", err)...)
+		}
+		step, err := apitypes.ParseProgressStep(metadata)
+		if err != nil {
+			return "", fmt.Errorf("read stored statement position of apply %s operation %d: %w", apply.ApplyIdentifier, op.ID, err)
+		}
+		if command := presentation.StopCommand(apply.Engine, work, step.StepsTotal); command == presentation.StopCommandCancel {
+			return command, nil
+		}
+	}
+	return presentation.StopCommandNone, nil
 }
 
 // stopApply records durable stop intent for an apply under a caller already
 // resolved and checked, and attempts an immediate local stop. Its returns are
 // those of executeStopForApply.
-func (s *Service) stopApply(ctx context.Context, client tern.Client, apply *storage.Apply, ternApplyID, environment, caller string) (*apitypes.StopResponse, int, error) {
-	if apply.Engine == storage.EnginePlanetScale {
+func (s *Service) stopApply(ctx context.Context, client tern.Client, apply *storage.Apply, ternApplyID, caller string) (*apitypes.StopResponse, int, error) {
+	if code, refusal, refused := s.stopRefusalForEngine(ctx, apply); refused {
+		s.logger.Info("operator: refused a stop because the apply's engine has no stopped phase",
+			append(apply.LogAttrs(), "requested_by", caller)...)
 		metrics.RecordControlOperation(ctx, "stop", apply.Database, apply.Deployment, apply.Environment, "rejected")
-		return nil, 0, controlHTTPErrorf(http.StatusBadRequest, "stop is not supported for this schema change; use cancel to permanently cancel it")
+		return nil, 0, controlHTTPCodeErrorf(http.StatusBadRequest, code, "%s", refusal)
 	}
 	resp, responseStatus, err := s.queueStopForApplyOwner(ctx, apply, caller)
 	if err != nil {
-		status := "error"
-		if controlOperationHTTPStatus(err) < http.StatusInternalServerError {
-			status = "rejected"
-		}
-		metrics.RecordControlOperation(ctx, "stop", apply.Database, apply.Deployment, apply.Environment, status)
+		metrics.RecordControlOperation(ctx, "stop", apply.Database, apply.Deployment, apply.Environment, controlMetricStatus(err))
 		return nil, 0, err
 	}
 	metrics.RecordControlOperation(ctx, "stop", apply.Database, apply.Deployment, apply.Environment, controlStatus(resp.Accepted))
@@ -1419,7 +1545,7 @@ func (s *Service) stopApply(ctx context.Context, client tern.Client, apply *stor
 					"requested_by", caller)...)
 			responseStatus = ""
 		default:
-			s.tryImmediateStopAfterQueue(ctx, client, apply, ternApplyID, environment, caller)
+			s.tryImmediateStopAfterQueue(ctx, client, apply, ternApplyID, caller)
 		}
 		s.wakeOperator(apply.ApplyIdentifier, apply.Database, apply.Environment)
 	}
@@ -1437,7 +1563,12 @@ func (s *Service) stopApply(ctx context.Context, client tern.Client, apply *stor
 	}, httpStatus, nil
 }
 
-func (s *Service) tryImmediateStopAfterQueue(ctx context.Context, client tern.Client, apply *storage.Apply, ternApplyID, environment, caller string) {
+// immediateStopCompletionFailedLogMessage is the apply log entry for an
+// immediate stop the engine accepted but SchemaBot could not mark complete in
+// its own storage.
+const immediateStopCompletionFailedLogMessage = "Immediate stop accepted, but SchemaBot could not record it as complete; the durable stop request remains pending and the apply owner will retry it. If the apply does not reach stopped, check the server logs for this apply"
+
+func (s *Service) tryImmediateStopAfterQueue(ctx context.Context, client tern.Client, apply *storage.Apply, ternApplyID, caller string) {
 	// A multi-operation apply has no single data-plane apply id: each operation
 	// drives against its own deployment with its own remote apply. An apply-scoped
 	// immediate stop keyed on a single ternApplyID would stop at most one operation
@@ -1486,7 +1617,7 @@ func (s *Service) tryImmediateStopAfterQueue(ctx context.Context, client tern.Cl
 	}
 	resp, err := client.Stop(ctx, &ternv1.StopRequest{
 		ApplyId:     ternApplyID,
-		Environment: environment,
+		Environment: apply.Environment,
 		Caller:      caller,
 	})
 	if err != nil {
@@ -1518,11 +1649,14 @@ func (s *Service) tryImmediateStopAfterQueue(ctx context.Context, client tern.Cl
 	}
 	stopCompleted, err := s.completeImmediateStopRequestIfStopped(ctx, apply, caller)
 	if err != nil {
-		s.logger.Warn("immediate stop accepted but durable stop request completion failed; durable stop request remains pending for apply owner retry",
+		s.logger.Error("immediate stop accepted but durable stop request completion failed; durable stop request remains pending for apply owner retry",
 			append(apply.LogAttrs(),
-				"tern_apply_id", ternApplyID, "requested_by", caller, "stopped_count", resp.StoppedCount, "skipped_count", resp.SkippedCount, "error", err)...)
+				"operation", "complete_immediate_stop", "tern_apply_id", ternApplyID, "requested_by", caller, "stopped_count", resp.StoppedCount, "skipped_count", resp.SkippedCount, "error", err)...)
+		// The storage error is logged above with the identifiers that make it
+		// triageable. The apply log is operator-facing, so it carries the outcome
+		// and the next step rather than raw driver text naming hosts or addresses.
 		s.logControlOperationForApply(ctx, apply, caller, storage.LogEventStopRequested,
-			fmt.Sprintf("Immediate stop accepted but durable stop request completion failed; durable stop request remains pending: %v", err))
+			immediateStopCompletionFailedLogMessage)
 		return
 	}
 	if !stopCompleted {
@@ -1621,13 +1755,9 @@ func (s *Service) executeCancelForApply(ctx context.Context, client tern.Client,
 		metrics.RecordControlOperation(ctx, "cancel", apply.Database, apply.Deployment, apply.Environment, "rejected")
 		return nil, 0, controlConflictf("schema change is already terminal (current state: %s)", apply.State)
 	}
-	resp, responseStatus, err := s.queueCancelForApplyOwner(ctx, apply, caller)
+	resp, responseStatus, revision, err := s.queueCancelForApplyOwner(ctx, apply, caller)
 	if err != nil {
-		status := "error"
-		if controlOperationHTTPStatus(err) < http.StatusInternalServerError {
-			status = "rejected"
-		}
-		metrics.RecordControlOperation(ctx, "cancel", apply.Database, apply.Deployment, apply.Environment, status)
+		metrics.RecordControlOperation(ctx, "cancel", apply.Database, apply.Deployment, apply.Environment, controlMetricStatus(err))
 		return nil, 0, err
 	}
 	metrics.RecordControlOperation(ctx, "cancel", apply.Database, apply.Deployment, apply.Environment, controlStatus(resp.Accepted))
@@ -1644,6 +1774,9 @@ func (s *Service) executeCancelForApply(ctx context.Context, client tern.Client,
 		SkippedCount:   resp.SkippedCount,
 		Status:         responseStatus,
 	}
+	if resp.Accepted {
+		httpResp.ControlRequestRevision = &revision
+	}
 	httpStatus := http.StatusOK
 	if responseStatus == cancelResponseStatusAlreadyRequested {
 		httpStatus = http.StatusAccepted
@@ -1651,13 +1784,26 @@ func (s *Service) executeCancelForApply(ctx context.Context, client tern.Client,
 	return httpResp, httpStatus, nil
 }
 
-func (s *Service) queueCancelForApplyOwner(ctx context.Context, apply *storage.Apply, caller string) (*ternv1.CancelResponse, string, error) {
-	if resp, responseStatus, found, err := s.pendingCancelResponseIfPresent(ctx, apply); err != nil || found {
-		return resp, responseStatus, err
+// queueCancelForApplyOwner records the cancel, or joins the one already
+// pending, and returns the revision of that request alongside the response, so
+// a caller waiting on the outcome reads this request's settlement and not a
+// later one recorded on the same row.
+func (s *Service) queueCancelForApplyOwner(ctx context.Context, apply *storage.Apply, caller string) (*ternv1.CancelResponse, string, int64, error) {
+	var pendingRevision int64
+	resp, responseStatus, found, err := pendingControlResponseIfPresent(ctx, s, apply, storage.ControlOperationCancel, cancelResponseStatusAlreadyRequested,
+		func(controlReq *storage.ApplyControlRequest) (*ternv1.CancelResponse, error) {
+			pendingRevision = controlReq.Revision
+			return cancelResponseFromControlRequest(controlReq)
+		})
+	if err != nil {
+		return nil, "", 0, err
+	}
+	if found {
+		return resp, responseStatus, pendingRevision, nil
 	}
 	tasks, err := s.storage.Tasks().GetByApplyID(ctx, apply.ID)
 	if err != nil {
-		return nil, "", fmt.Errorf("get tasks for apply %s: %w", apply.ApplyIdentifier, err)
+		return nil, "", 0, fmt.Errorf("get tasks for apply %s: %w", apply.ApplyIdentifier, err)
 	}
 	cancelledCount, skippedCount := stopRequestCounts(tasks)
 	if cancelledCount == 0 && skippedCount == 0 {
@@ -1672,16 +1818,16 @@ func (s *Service) queueCancelForApplyOwner(ctx context.Context, apply *storage.A
 	}
 	controlReq, alreadyPending, err := s.createCancelControlRequest(ctx, apply, caller, cancelledCount, skippedCount)
 	if err != nil {
-		return nil, "", err
+		return nil, "", 0, err
 	}
 	if alreadyPending {
 		resp, err := cancelResponseFromControlRequest(controlReq)
 		if err != nil {
-			return nil, "", err
+			return nil, "", 0, err
 		}
-		return resp, cancelResponseStatusAlreadyRequested, nil
+		return resp, cancelResponseStatusAlreadyRequested, controlReq.Revision, nil
 	}
-	return &ternv1.CancelResponse{Accepted: true, CancelledCount: cancelledCount, SkippedCount: skippedCount}, "", nil
+	return &ternv1.CancelResponse{Accepted: true, CancelledCount: cancelledCount, SkippedCount: skippedCount}, "", controlReq.Revision, nil
 }
 
 func (s *Service) createCancelControlRequest(ctx context.Context, apply *storage.Apply, caller string, cancelledCount, skippedCount int64) (*storage.ApplyControlRequest, bool, error) {
@@ -1689,10 +1835,6 @@ func (s *Service) createCancelControlRequest(ctx context.Context, apply *storage
 		CancelledCount: cancelledCount,
 		SkippedCount:   skippedCount,
 	})
-}
-
-func (s *Service) pendingCancelResponseIfPresent(ctx context.Context, apply *storage.Apply) (*ternv1.CancelResponse, string, bool, error) {
-	return pendingControlResponseIfPresent(ctx, s, apply, storage.ControlOperationCancel, cancelResponseStatusAlreadyRequested, cancelResponseFromControlRequest)
 }
 
 func cancelResponseFromControlRequest(controlReq *storage.ApplyControlRequest) (*ternv1.CancelResponse, error) {
@@ -1922,15 +2064,34 @@ func (s *Service) stopQueuedStart(ctx context.Context, apply *storage.Apply, cal
 	}
 }
 
+// stopRequestCounts counts the tables a stop or cancel acts on and the tables
+// it leaves alone because they already finished. It counts tables, not tasks:
+// one table can carry several tasks, such as the steps of a staged change or
+// one task per shard, and the operator reads the count as tables. A table is
+// acted on while any of its tasks is still active. A task that names no table
+// covers several tables at once and counts as one.
 func stopRequestCounts(tasks []*storage.Task) (int64, int64) {
+	type tableKey struct {
+		namespace string
+		table     string
+		taskID    int64
+	}
+	active := make(map[tableKey]bool)
+	for _, task := range tasks {
+		key := tableKey{namespace: task.Namespace, table: task.TableName}
+		if task.TableName == "" {
+			key.taskID = task.ID
+		}
+		active[key] = active[key] || !state.IsTerminalTaskState(task.State)
+	}
 	var stoppedCount int64
 	var skippedCount int64
-	for _, task := range tasks {
-		if state.IsTerminalTaskState(task.State) {
-			skippedCount++
+	for _, isActive := range active {
+		if isActive {
+			stoppedCount++
 			continue
 		}
-		stoppedCount++
+		skippedCount++
 	}
 	return stoppedCount, skippedCount
 }
@@ -2147,19 +2308,11 @@ func (s *Service) executeStartForApply(ctx context.Context, client tern.Client, 
 		return nil, 0, err
 	}
 	if err := s.completeResolvedStopBeforeStart(ctx, client, apply, caller); err != nil {
-		status := "error"
-		if controlOperationHTTPStatus(err) < http.StatusInternalServerError {
-			status = "rejected"
-		}
-		metrics.RecordControlOperation(ctx, "start", apply.Database, apply.Deployment, apply.Environment, status)
+		metrics.RecordControlOperation(ctx, "start", apply.Database, apply.Deployment, apply.Environment, controlMetricStatus(err))
 		return nil, 0, err
 	}
 	if err := s.rejectControlIfStopPending(ctx, "start", apply); err != nil {
-		status := "error"
-		if controlOperationHTTPStatus(err) < http.StatusInternalServerError {
-			status = "rejected"
-		}
-		metrics.RecordControlOperation(ctx, "start", apply.Database, apply.Deployment, apply.Environment, status)
+		metrics.RecordControlOperation(ctx, "start", apply.Database, apply.Deployment, apply.Environment, controlMetricStatus(err))
 		return nil, 0, err
 	}
 
@@ -2215,11 +2368,7 @@ func (s *Service) executeStartForApply(ctx context.Context, client tern.Client, 
 	}
 	err = s.changeGateAdmissionError(ctx, changeGateCheckpointResume, apply.Environment, err)
 	if err != nil {
-		status := "error"
-		if controlOperationHTTPStatus(err) < http.StatusInternalServerError {
-			status = "rejected"
-		}
-		metrics.RecordControlOperation(ctx, "start", apply.Database, apply.Deployment, apply.Environment, status)
+		metrics.RecordControlOperation(ctx, "start", apply.Database, apply.Deployment, apply.Environment, controlMetricStatus(err))
 		return nil, 0, err
 	}
 
@@ -2773,11 +2922,7 @@ func (s *Service) acceptedReleaseResponse(ctx context.Context, apply *storage.Ap
 }
 
 func (s *Service) recordReleaseRejectionMetric(ctx context.Context, apply *storage.Apply, err error) {
-	status := "error"
-	if controlOperationHTTPStatus(err) < http.StatusInternalServerError {
-		status = "rejected"
-	}
-	metrics.RecordControlOperation(ctx, "release", apply.Database, apply.Deployment, apply.Environment, status)
+	metrics.RecordControlOperation(ctx, "release", apply.Database, apply.Deployment, apply.Environment, controlMetricStatus(err))
 }
 
 // releaseControlRequestMetadata is the (currently empty) metadata payload stored
@@ -2856,24 +3001,131 @@ func (s *Service) ExecuteRevert(ctx context.Context, req apitypes.ControlRequest
 // revert. The returned HTTP status is meaningful only when err == nil; error
 // paths return a zero status and callers derive it from the error.
 func (s *Service) executeRevertForApply(ctx context.Context, client tern.Client, apply *storage.Apply, ternApplyID, caller string) (*apitypes.ControlResponse, int, error) {
+	return s.executeRevertWindowControl(ctx, client, apply, ternApplyID, caller, revertControl)
+}
+
+// revertWindowControl holds what differs between the two controls an operator
+// can send while an apply is in its revert window: revert, which undoes the
+// change, and skip-revert, which makes it permanent.
+type revertWindowControl struct {
+	// metricOperation is the operation label recorded on the control metric.
+	metricOperation string
+	// name is how the control reads in logs and error messages.
+	name string
+	// title is name written for the start of a sentence.
+	title string
+	// operation is the durable control request this control records.
+	operation storage.ControlOperation
+	// logEvent is the apply log event recorded when an operator triggers it.
+	logEvent string
+	// oppositeOperation and oppositeName identify the contradicting control,
+	// which must not already be pending.
+	oppositeOperation storage.ControlOperation
+	oppositeName      string
+	// oppositePendingMessage is the conflict returned when the contradicting
+	// control is already pending.
+	oppositePendingMessage string
+	// callEngine sends the control to the data plane. It returns a nil result
+	// when the data plane answered without a response.
+	callEngine func(ctx context.Context, client tern.Client, ternApplyID, environment string) (*revertWindowEngineResult, error)
+	// recordAccepted runs after the data plane accepts the control and before the
+	// durable request is completed. It is nil when there is nothing to record.
+	recordAccepted func(ctx context.Context, s *Service, apply *storage.Apply)
+}
+
+// revertWindowEngineResult is the part of a data plane response that revert and
+// skip-revert share.
+type revertWindowEngineResult struct {
+	accepted     bool
+	errorMessage string
+}
+
+var revertControl = revertWindowControl{
+	metricOperation:        "revert",
+	name:                   "revert",
+	title:                  "Revert",
+	operation:              storage.ControlOperationRevert,
+	logEvent:               storage.LogEventRevertTriggered,
+	oppositeOperation:      storage.ControlOperationSkipRevert,
+	oppositeName:           "skip-revert",
+	oppositePendingMessage: "skip-revert is already pending for this schema change; the revert window is being closed and the change will become permanent",
+	callEngine: func(ctx context.Context, client tern.Client, ternApplyID, environment string) (*revertWindowEngineResult, error) {
+		resp, err := client.Revert(ctx, &ternv1.RevertRequest{
+			ApplyId:     ternApplyID,
+			Environment: environment,
+		})
+		if err != nil {
+			// Returned unwrapped so the caller's log line keeps the data plane's text.
+			return nil, err
+		}
+		if resp == nil {
+			return nil, nil
+		}
+		return &revertWindowEngineResult{accepted: resp.Accepted, errorMessage: resp.ErrorMessage}, nil
+	},
+}
+
+var skipRevertControl = revertWindowControl{
+	metricOperation:        "skip_revert",
+	name:                   "skip-revert",
+	title:                  "Skip-revert",
+	operation:              storage.ControlOperationSkipRevert,
+	logEvent:               storage.LogEventSkipRevertTriggered,
+	oppositeOperation:      storage.ControlOperationRevert,
+	oppositeName:           "revert",
+	oppositePendingMessage: "revert is already pending for this schema change; it is being undone",
+	callEngine: func(ctx context.Context, client tern.Client, ternApplyID, environment string) (*revertWindowEngineResult, error) {
+		resp, err := client.SkipRevert(ctx, &ternv1.SkipRevertRequest{
+			ApplyId:     ternApplyID,
+			Environment: environment,
+		})
+		if err != nil {
+			// Returned unwrapped so the caller's log line keeps the data plane's text.
+			return nil, err
+		}
+		if resp == nil {
+			return nil, nil
+		}
+		return &revertWindowEngineResult{accepted: resp.Accepted, errorMessage: resp.ErrorMessage}, nil
+	},
+	recordAccepted: func(ctx context.Context, s *Service, apply *storage.Apply) {
+		if apply.Engine == storage.EnginePlanetScale {
+			if err := s.storage.Applies().SetRevertSkipped(ctx, apply.ID, time.Now()); err != nil {
+				s.logger.Error("failed to record skip-revert on apply",
+					append(apply.LogAttrs(),
+						"error", err)...)
+			}
+		}
+	},
+}
+
+// executeRevertWindowControl records durable intent for a revert-window control
+// and attempts it immediately. The returned HTTP status is meaningful only when
+// err == nil; error paths return a zero status and callers derive it from the
+// error.
+func (s *Service) executeRevertWindowControl(ctx context.Context, client tern.Client, apply *storage.Apply, ternApplyID, caller string, control revertWindowControl) (*apitypes.ControlResponse, int, error) {
 	caller = resolveCaller(ctx, caller)
-	// Revert undoes a PlanetScale deploy request in its revert window; other
-	// engines hard-error it. Gate on the engine so a non-PlanetScale apply can
-	// never accumulate a permanently-pending revert request.
-	if apply.Engine != storage.EnginePlanetScale {
-		metrics.RecordControlOperation(ctx, "revert", apply.Database, apply.Deployment, apply.Environment, "rejected")
-		return nil, 0, controlConflictf("revert is only supported for PlanetScale schema changes")
+	recordMetric := func(status string) {
+		metrics.RecordControlOperation(ctx, control.metricOperation, apply.Database, apply.Deployment, apply.Environment, status)
 	}
-	// Revert is only meaningful while the apply is in its revert window; gating
-	// here keeps a non-revert-window apply from accumulating a permanently-pending
-	// revert request.
+	// Revert undoes a PlanetScale deploy request in its revert window and
+	// skip-revert closes that window; other engines hard-error both. Gate on the
+	// engine so a non-PlanetScale apply can never accumulate a permanently-pending
+	// request.
+	if apply.Engine != storage.EnginePlanetScale {
+		recordMetric("rejected")
+		return nil, 0, controlConflictf("%s is only supported for PlanetScale schema changes", control.name)
+	}
+	// Both controls are only meaningful while the apply is in its revert window;
+	// gating here keeps a non-revert-window apply from accumulating a
+	// permanently-pending request.
 	if !state.IsState(apply.State, state.Apply.RevertWindow) {
-		metrics.RecordControlOperation(ctx, "revert", apply.Database, apply.Deployment, apply.Environment, "rejected")
+		recordMetric("rejected")
 		return nil, 0, controlConflictf("schema change is not in its revert window (current state: %s)", apply.State)
 	}
 	controlStore := s.storage.ControlRequests()
 	if controlStore == nil {
-		metrics.RecordControlOperation(ctx, "revert", apply.Database, apply.Deployment, apply.Environment, "error")
+		recordMetric("error")
 		return nil, 0, fmt.Errorf("control request store is not available")
 	}
 
@@ -2882,85 +3134,85 @@ func (s *Service) executeRevertForApply(ctx context.Context, client tern.Client,
 	// instead of recording both and leaving the drive to pick a winner by
 	// ordering. The check is advisory — under a concurrent race the drive's
 	// ordering remains authoritative — but it catches the common sequential case.
-	skipRevertPending, err := controlStore.GetPending(ctx, apply.ID, storage.ControlOperationSkipRevert)
+	oppositePending, err := controlStore.GetPending(ctx, apply.ID, control.oppositeOperation)
 	if err != nil {
-		metrics.RecordControlOperation(ctx, "revert", apply.Database, apply.Deployment, apply.Environment, "error")
-		return nil, 0, fmt.Errorf("check pending skip-revert control request before revert for apply %s: %w", apply.ApplyIdentifier, err)
+		recordMetric("error")
+		return nil, 0, fmt.Errorf("check pending %s control request before %s for apply %s: %w", control.oppositeName, control.name, apply.ApplyIdentifier, err)
 	}
-	if skipRevertPending != nil {
-		metrics.RecordControlOperation(ctx, "revert", apply.Database, apply.Deployment, apply.Environment, "rejected")
-		return nil, 0, controlConflictf("skip-revert is already pending for this schema change; the revert window is being closed and the change will become permanent")
+	if oppositePending != nil {
+		recordMetric("rejected")
+		return nil, 0, controlConflictf("%s", control.oppositePendingMessage)
 	}
 
-	// Record durable revert intent before the engine call, so a comment-driven
-	// revert survives the API process dying before the call lands, and so the
-	// apply owner (the data-plane operator for a remote apply, not the webhook
-	// pod) can drive it to completion.
+	// Record durable intent before the engine call, so a comment-driven control
+	// survives the API process dying before the call lands, and so the apply
+	// owner (the data-plane operator for a remote apply, not the webhook pod) can
+	// drive it to completion.
 	_, alreadyPending, err := controlStore.RequestPending(ctx, &storage.ApplyControlRequest{
 		ApplyID:     apply.ID,
-		Operation:   storage.ControlOperationRevert,
+		Operation:   control.operation,
 		Status:      storage.ControlRequestPending,
 		RequestedBy: caller,
 	})
 	if err != nil {
-		metrics.RecordControlOperation(ctx, "revert", apply.Database, apply.Deployment, apply.Environment, "error")
-		return nil, 0, fmt.Errorf("record revert control request for apply %s: %w", apply.ApplyIdentifier, err)
+		recordMetric("error")
+		return nil, 0, fmt.Errorf("record %s control request for apply %s: %w", control.name, apply.ApplyIdentifier, err)
 	}
 	if alreadyPending {
-		// A prior revert request is already queued; do not re-drive the engine.
-		// The apply owner is completing the existing one.
-		metrics.RecordControlOperation(ctx, "revert", apply.Database, apply.Deployment, apply.Environment, "success")
-		s.logControlOperationForApply(ctx, apply, caller, storage.LogEventRevertTriggered, "Revert requested by user while revert request already pending")
+		// A prior request of the same kind is already queued; do not re-drive the
+		// engine. The apply owner is completing the existing one.
+		recordMetric("success")
+		s.logControlOperationForApply(ctx, apply, caller, control.logEvent, control.title+" requested by user while "+control.name+" request already pending")
 		s.wakeOperator(apply.ApplyIdentifier, apply.Database, apply.Environment)
 		return &apitypes.ControlResponse{Accepted: true, Status: apitypes.ControlStatusAlreadyRequested}, http.StatusAccepted, nil
 	}
-	s.logControlOperationForApply(ctx, apply, caller, storage.LogEventRevertTriggered, "Revert triggered by user")
+	s.logControlOperationForApply(ctx, apply, caller, control.logEvent, control.title+" triggered by user")
 
-	if s.immediateControlSkippedForMultiOperationApply(ctx, apply, "revert", caller) {
-		metrics.RecordControlOperation(ctx, "revert", apply.Database, apply.Deployment, apply.Environment, "success")
+	if s.immediateControlSkippedForMultiOperationApply(ctx, apply, control.name, caller) {
+		recordMetric("success")
 		s.wakeOperator(apply.ApplyIdentifier, apply.Database, apply.Environment)
 		return &apitypes.ControlResponse{Accepted: true}, http.StatusAccepted, nil
 	}
 
-	// Attempt the revert immediately. If it fails or this process dies, the
+	// Attempt the control immediately. If it fails or this process dies, the
 	// durable request remains pending for the apply owner to retry.
-	resp, err := client.Revert(ctx, &ternv1.RevertRequest{
-		ApplyId:     ternApplyID,
-		Environment: apply.Environment,
-	})
+	result, err := control.callEngine(ctx, client, ternApplyID, apply.Environment)
 	if err != nil {
-		metrics.RecordControlOperation(ctx, "revert", apply.Database, apply.Deployment, apply.Environment, "error")
-		s.logger.Warn("immediate revert failed; durable request remains pending for apply owner retry",
+		recordMetric("error")
+		s.logger.Warn("immediate "+control.name+" failed; durable request remains pending for apply owner retry",
 			append(apply.LogAttrs(), "error", err)...)
 		s.wakeOperator(apply.ApplyIdentifier, apply.Database, apply.Environment)
 		return &apitypes.ControlResponse{Accepted: true}, http.StatusAccepted, nil
 	}
-	if resp == nil {
-		metrics.RecordControlOperation(ctx, "revert", apply.Database, apply.Deployment, apply.Environment, "error")
-		s.logger.Warn("immediate revert returned no response; durable request remains pending for apply owner retry",
+	if result == nil {
+		recordMetric("error")
+		s.logger.Warn("immediate "+control.name+" returned no response; durable request remains pending for apply owner retry",
 			apply.LogAttrs()...)
 		s.wakeOperator(apply.ApplyIdentifier, apply.Database, apply.Environment)
 		return &apitypes.ControlResponse{Accepted: true}, http.StatusAccepted, nil
 	}
-	metrics.RecordControlOperation(ctx, "revert", apply.Database, apply.Deployment, apply.Environment, controlStatus(resp.Accepted))
+	recordMetric(controlStatus(result.accepted))
 
-	if resp.Accepted {
-		// The engine accepted the revert; the durable request's work is done.
-		if err := controlStore.CompletePending(ctx, apply.ID, storage.ControlOperationRevert); err != nil {
-			s.logger.Warn("failed to complete revert control request after immediate success; operator will reconcile",
+	if result.accepted {
+		if control.recordAccepted != nil {
+			control.recordAccepted(ctx, s, apply)
+		}
+		// The engine accepted the control; the durable request's work is done.
+		if err := controlStore.CompletePending(ctx, apply.ID, control.operation); err != nil {
+			s.logger.Warn("failed to complete "+control.name+" control request after immediate success; operator will reconcile",
 				append(apply.LogAttrs(), "error", err)...)
 		}
 	} else {
-		s.logger.Warn("revert was not accepted by the data plane",
-			append(apply.LogAttrs(), "error_message", resp.ErrorMessage)...)
-		if err := controlStore.FailPending(ctx, apply.ID, storage.ControlOperationRevert, apply.OperatorFacingMessage(resp.ErrorMessage)); err != nil {
-			s.logger.Warn("failed to fail rejected revert control request",
+		s.logger.Warn(control.name+" was not accepted by the data plane",
+			append(apply.LogAttrs(), "error_message", result.errorMessage)...)
+		if err := controlStore.FailPending(ctx, apply.ID, control.operation, apply.OperatorFacingMessage(result.errorMessage)); err != nil {
+			s.logger.Warn("failed to fail rejected "+control.name+" control request",
 				append(apply.LogAttrs(), "error", err)...)
 		}
 	}
 	s.wakeOperator(apply.ApplyIdentifier, apply.Database, apply.Environment)
 
-	return &apitypes.ControlResponse{Accepted: resp.Accepted, ErrorMessage: apply.OperatorFacingMessage(resp.ErrorMessage)}, http.StatusOK, nil
+	return &apitypes.ControlResponse{Accepted: result.accepted, ErrorMessage: apply.OperatorFacingMessage(result.errorMessage)}, http.StatusOK, nil
 }
 
 // immediateControlSkippedForMultiOperationApply reports whether the immediate
@@ -3023,116 +3275,7 @@ func (s *Service) ExecuteSkipRevert(ctx context.Context, req apitypes.ControlReq
 // immediate skip. The returned HTTP status is meaningful only when err == nil;
 // error paths return a zero status and callers derive it from the error.
 func (s *Service) executeSkipRevertForApply(ctx context.Context, client tern.Client, apply *storage.Apply, ternApplyID, caller string) (*apitypes.ControlResponse, int, error) {
-	caller = resolveCaller(ctx, caller)
-	// Skip-revert closes a PlanetScale revert window; other engines hard-error
-	// it. Gate on the engine so a non-PlanetScale apply can never accumulate a
-	// permanently-pending skip-revert request.
-	if apply.Engine != storage.EnginePlanetScale {
-		metrics.RecordControlOperation(ctx, "skip_revert", apply.Database, apply.Deployment, apply.Environment, "rejected")
-		return nil, 0, controlConflictf("skip-revert is only supported for PlanetScale schema changes")
-	}
-	// Skip-revert is only meaningful while the apply is in its revert window.
-	if !state.IsState(apply.State, state.Apply.RevertWindow) {
-		metrics.RecordControlOperation(ctx, "skip_revert", apply.Database, apply.Deployment, apply.Environment, "rejected")
-		return nil, 0, controlConflictf("schema change is not in its revert window (current state: %s)", apply.State)
-	}
-	controlStore := s.storage.ControlRequests()
-	if controlStore == nil {
-		metrics.RecordControlOperation(ctx, "skip_revert", apply.Database, apply.Deployment, apply.Environment, "error")
-		return nil, 0, fmt.Errorf("control request store is not available")
-	}
-
-	// Skip-revert and revert are mutually exclusive intents: one makes the
-	// change permanent, the other undoes it. Reject the contradiction up front
-	// instead of recording both and leaving the drive to pick a winner by
-	// ordering. The check is advisory — under a concurrent race the drive's
-	// ordering remains authoritative — but it catches the common sequential case.
-	revertPending, err := controlStore.GetPending(ctx, apply.ID, storage.ControlOperationRevert)
-	if err != nil {
-		metrics.RecordControlOperation(ctx, "skip_revert", apply.Database, apply.Deployment, apply.Environment, "error")
-		return nil, 0, fmt.Errorf("check pending revert control request before skip-revert for apply %s: %w", apply.ApplyIdentifier, err)
-	}
-	if revertPending != nil {
-		metrics.RecordControlOperation(ctx, "skip_revert", apply.Database, apply.Deployment, apply.Environment, "rejected")
-		return nil, 0, controlConflictf("revert is already pending for this schema change; it is being undone")
-	}
-
-	// Record durable skip-revert intent before the engine call, so a
-	// comment-driven skip-revert survives the API process dying before the call
-	// lands, and so the apply owner (the data-plane operator for a remote apply,
-	// not the webhook pod) can drive it to completion.
-	_, alreadyPending, err := controlStore.RequestPending(ctx, &storage.ApplyControlRequest{
-		ApplyID:     apply.ID,
-		Operation:   storage.ControlOperationSkipRevert,
-		Status:      storage.ControlRequestPending,
-		RequestedBy: caller,
-	})
-	if err != nil {
-		metrics.RecordControlOperation(ctx, "skip_revert", apply.Database, apply.Deployment, apply.Environment, "error")
-		return nil, 0, fmt.Errorf("record skip-revert control request for apply %s: %w", apply.ApplyIdentifier, err)
-	}
-	if alreadyPending {
-		// A prior skip-revert request is already queued; do not re-drive the
-		// engine. The apply owner is completing the existing one.
-		metrics.RecordControlOperation(ctx, "skip_revert", apply.Database, apply.Deployment, apply.Environment, "success")
-		s.logControlOperationForApply(ctx, apply, caller, storage.LogEventSkipRevertTriggered, "Skip-revert requested by user while skip-revert request already pending")
-		s.wakeOperator(apply.ApplyIdentifier, apply.Database, apply.Environment)
-		return &apitypes.ControlResponse{Accepted: true, Status: apitypes.ControlStatusAlreadyRequested}, http.StatusAccepted, nil
-	}
-	s.logControlOperationForApply(ctx, apply, caller, storage.LogEventSkipRevertTriggered, "Skip-revert triggered by user")
-
-	if s.immediateControlSkippedForMultiOperationApply(ctx, apply, "skip-revert", caller) {
-		metrics.RecordControlOperation(ctx, "skip_revert", apply.Database, apply.Deployment, apply.Environment, "success")
-		s.wakeOperator(apply.ApplyIdentifier, apply.Database, apply.Environment)
-		return &apitypes.ControlResponse{Accepted: true}, http.StatusAccepted, nil
-	}
-
-	// Attempt the skip immediately. If it fails or this process dies, the durable
-	// request remains pending for the apply owner to retry.
-	resp, err := client.SkipRevert(ctx, &ternv1.SkipRevertRequest{
-		ApplyId:     ternApplyID,
-		Environment: apply.Environment,
-	})
-	if err != nil {
-		metrics.RecordControlOperation(ctx, "skip_revert", apply.Database, apply.Deployment, apply.Environment, "error")
-		s.logger.Warn("immediate skip-revert failed; durable request remains pending for apply owner retry",
-			append(apply.LogAttrs(), "error", err)...)
-		s.wakeOperator(apply.ApplyIdentifier, apply.Database, apply.Environment)
-		return &apitypes.ControlResponse{Accepted: true}, http.StatusAccepted, nil
-	}
-	if resp == nil {
-		metrics.RecordControlOperation(ctx, "skip_revert", apply.Database, apply.Deployment, apply.Environment, "error")
-		s.logger.Warn("immediate skip-revert returned no response; durable request remains pending for apply owner retry",
-			apply.LogAttrs()...)
-		s.wakeOperator(apply.ApplyIdentifier, apply.Database, apply.Environment)
-		return &apitypes.ControlResponse{Accepted: true}, http.StatusAccepted, nil
-	}
-	metrics.RecordControlOperation(ctx, "skip_revert", apply.Database, apply.Deployment, apply.Environment, controlStatus(resp.Accepted))
-
-	if resp.Accepted {
-		if apply.Engine == storage.EnginePlanetScale {
-			if err := s.storage.Applies().SetRevertSkipped(ctx, apply.ID, time.Now()); err != nil {
-				s.logger.Error("failed to record skip-revert on apply",
-					append(apply.LogAttrs(),
-						"error", err)...)
-			}
-		}
-		// The engine accepted the skip; the durable request's work is done.
-		if err := controlStore.CompletePending(ctx, apply.ID, storage.ControlOperationSkipRevert); err != nil {
-			s.logger.Warn("failed to complete skip-revert control request after immediate success; operator will reconcile",
-				append(apply.LogAttrs(), "error", err)...)
-		}
-	} else {
-		s.logger.Warn("skip-revert was not accepted by the data plane",
-			append(apply.LogAttrs(), "error_message", resp.ErrorMessage)...)
-		if err := controlStore.FailPending(ctx, apply.ID, storage.ControlOperationSkipRevert, apply.OperatorFacingMessage(resp.ErrorMessage)); err != nil {
-			s.logger.Warn("failed to fail rejected skip-revert control request",
-				append(apply.LogAttrs(), "error", err)...)
-		}
-	}
-	s.wakeOperator(apply.ApplyIdentifier, apply.Database, apply.Environment)
-
-	return &apitypes.ControlResponse{Accepted: resp.Accepted, ErrorMessage: apply.OperatorFacingMessage(resp.ErrorMessage)}, http.StatusOK, nil
+	return s.executeRevertWindowControl(ctx, client, apply, ternApplyID, caller, skipRevertControl)
 }
 
 // RollbackPlanRequest is the HTTP request body for POST /api/rollback/plan.

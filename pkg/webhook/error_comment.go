@@ -2,16 +2,16 @@ package webhook
 
 import (
 	"errors"
-	"strings"
 
 	"github.com/block/schemabot/pkg/api"
+	ghclient "github.com/block/schemabot/pkg/github"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/tern"
+	"github.com/block/schemabot/pkg/webhook/action"
 	"github.com/block/schemabot/pkg/webhook/templates"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
-
-const remoteSchemaServiceUnavailableMessage = "SchemaBot could not reach the remote schema change service for this environment."
 
 // postCommandError posts a generic command-failure comment to the PR with a
 // consistent UTC timestamp.
@@ -35,6 +35,26 @@ func (h *Handler) postCommandError(
 	h.postCommandErrorLanded(repo, pr, installationID, commandName, environment, requestedBy, errorDetail)
 }
 
+// postPlanCommandError posts a failed plan command's error. A plan refused over
+// statements in the schema files lists each one with where it is, as the
+// multi-environment plan comment does, so the author can fix them all in one
+// push.
+func (h *Handler) postPlanCommandError(
+	repo string, pr int, installationID int64,
+	environment, requestedBy string, err error,
+) {
+	problems, omitted := api.PlanRefusalProblems(err)
+	h.postCommentBestEffortID(repo, pr, installationID, templates.RenderGenericError(templates.SchemaErrorData{
+		RequestedBy:  requestedBy,
+		Timestamp:    templates.NowFunc().UTC().Format("2006-01-02 15:04:05"),
+		Environment:  environment,
+		Environments: h.deploymentEnvironmentScope(environment),
+		CommandName:  action.Plan,
+		ErrorDetail:  userFacingError(err),
+		PlanProblems: templates.RefusedStatements{Problems: problems, Omitted: omitted},
+	}))
+}
+
 // postCommandErrorLanded is postCommandError reporting whether the comment
 // landed, for a caller whose own message points at it.
 func (h *Handler) postCommandErrorLanded(
@@ -47,7 +67,7 @@ func (h *Handler) postCommandErrorLanded(
 		Environment:  environment,
 		Environments: h.deploymentEnvironmentScope(environment),
 		CommandName:  commandName,
-		ErrorDetail:  userFacingErrorDetail(errorDetail),
+		ErrorDetail:  errorDetail,
 	})) != 0
 }
 
@@ -101,6 +121,16 @@ func (h *Handler) deploymentEnvironmentScope(environment string) []string {
 // config lists under drop_tables.
 const dropTablesCheckFailedMessage = "SchemaBot could not check whether an apply that may still resume needs a table listed under `drop_tables`, so the plan was refused. Run the command again; if it fails again, the SchemaBot server logs have the cause."
 
+// unexpectedFailureMessage is the PR comment line for a failure whose text
+// SchemaBot did not write, such as a storage, driver, GitHub client, or engine
+// error. That text can carry hostnames, addresses, and driver internals, so the
+// line names none of it and the caller logs the error with its identifiers.
+const unexpectedFailureMessage = "SchemaBot could not complete the command. " + rerunAdvice
+
+// userFacingError is the line a PR comment or check summary shows for a failed
+// command. Errors SchemaBot recognizes get a line it wrote. An error that marks
+// its own text as written for the person who ran the command shows that text.
+// Every other error shows unexpectedFailureMessage, never its own text (AV-8).
 func userFacingError(err error) string {
 	if message, ok := userFacingConfigNotAuthorizedError(err); ok {
 		return message
@@ -116,12 +146,66 @@ func userFacingError(err error) string {
 	}
 	var remoteErr *api.RemoteDeploymentUnavailableError
 	if errors.As(err, &remoteErr) {
-		return userFacingRemoteUnavailableError(remoteErr.Deployment, remoteErr.Target, err.Error())
+		return userFacingRemoteUnavailableError(remoteErr.Deployment, remoteErr.Target)
 	}
 	if status.Code(err) == codes.Unavailable {
-		return userFacingRemoteUnavailableError("", "", err.Error())
+		return userFacingRemoteUnavailableError("", "")
 	}
-	return err.Error()
+	if peerErr, ok := errors.AsType[*sharedSchemaPeerUnreadableError](err); ok {
+		return sharedSchemaPeerUnreadableMessage(peerErr)
+	}
+	// Authored text can still quote names from the pull request, such as a
+	// parser's complaint about a statement, so it is never trusted as given:
+	// InlineError strips control characters, redacts connection details,
+	// collapses line breaks so the text stays inside the blockquote or table
+	// row that holds it, and clamps it to the length every error detail on the
+	// pull request has.
+	if text, _, ok := api.AuthoredTextOf(err); ok {
+		if line := presentation.InlineError(text); line != "" {
+			return line
+		}
+	}
+	if message, ok := userFacingConfigDiscoveryError(err); ok {
+		return message
+	}
+	return unexpectedFailureMessage
+}
+
+// userFacingConfigDiscoveryError is the line for a schemabot.yaml discovery
+// failure. These sentinels carry no text of their own to publish, so each has a
+// line SchemaBot wrote that says what the author can do.
+func userFacingConfigDiscoveryError(err error) (string, bool) {
+	switch {
+	case errors.Is(err, ghclient.ErrConfigDiscoveryTruncated):
+		return "GitHub returned a truncated repository tree, so SchemaBot could not search this repository for `schemabot.yaml` configurations. " +
+			"Ask a SchemaBot operator to give each of this repository's databases an `allowed_dirs` entry naming its schema directory.", true
+	case errors.Is(err, ghclient.ErrNoConfig):
+		return "No `schemabot.yaml` configuration file was found in this repository. " +
+			"Add one in the directory that holds the `.sql` files declaring your tables, or use `-d` to name a database that already has one.", true
+	case errors.Is(err, ghclient.ErrInvalidConfig):
+		return "A `schemabot.yaml` in this repository is not valid. It must include the `database` and `type` fields; fix the file and push a commit.", true
+	case errors.Is(err, ghclient.ErrMultipleConfigs):
+		return "This repository has more than one `schemabot.yaml`, so SchemaBot cannot tell which database you mean. Use `-d` with the database name.", true
+	}
+	return "", false
+}
+
+// sharedSchemaPeerUnreadableMessage is the PR comment line for a shared schema
+// check that could not read the schema files of a database sharing a target
+// with the planned one. It names the peer, the planned database, and the
+// environment, then adds the reason only when the cause is text SchemaBot or a
+// parser wrote for the author, such as an unauthorized schema path or a file
+// that does not parse. Any other cause stays in the server logs.
+func sharedSchemaPeerUnreadableMessage(err *sharedSchemaPeerUnreadableError) string {
+	line := "SchemaBot could not read the schema files of `" + err.Peer + "`, which shares a target with `" + err.Database + "` in " + err.Environment +
+		", so it could not compare their ignore_tables."
+	if text, _, ok := api.AuthoredTextOf(err.Cause); ok {
+		line += " " + text
+	}
+	if safe := presentation.InlineError(line); safe != "" {
+		return safe
+	}
+	return unexpectedFailureMessage
 }
 
 // namespaceResolutionFailedMessage is the PR comment line for a shared schema
@@ -152,33 +236,25 @@ func userFacingConfigNotAuthorizedError(err error) (string, bool) {
 	return templates.RenderConfigNotAuthorizedLine(configErr.Database, configErr.SchemaPath), true
 }
 
-func userFacingErrorDetail(errorDetail string) string {
-	lowerDetail := strings.ToLower(errorDetail)
-	if isUserFacingRemoteUnavailableError(lowerDetail) {
-		return errorDetail
-	}
-	if strings.Contains(lowerDetail, strings.ToLower(remoteSchemaServiceUnavailableMessage)) {
-		return errorDetail
-	}
-	if strings.Contains(lowerDetail, "rpc error: code = unavailable") {
-		return userFacingRemoteUnavailableError("", "", errorDetail)
-	}
-	return errorDetail
+// userFacingRemoteUnavailableError is the PR comment line for a remote data
+// plane that did not answer. It names the deployment and target SchemaBot
+// tried to reach and never the transport error, which carries hostnames and
+// addresses. The caller logs that error with its identifiers.
+func userFacingRemoteUnavailableError(deployment, target string) string {
+	service, healthy := remoteServiceName(deployment, target)
+	return "SchemaBot could not reach the " + service + ". Run the command again once " + healthy + " is healthy; if it fails again, the SchemaBot server logs have the cause."
 }
 
-func isUserFacingRemoteUnavailableError(lowerDetail string) bool {
-	return strings.Contains(lowerDetail, "schemabot could not reach the remote ") && strings.Contains(lowerDetail, "raw error:")
-}
-
-func userFacingRemoteUnavailableError(deployment, target, rawError string) string {
-	service := "remote schema change service"
-	if deployment != "" && target != "" {
-		service = "remote deployment `" + deployment + "` for target `" + target + "`"
-	} else if deployment != "" {
-		service = "remote deployment `" + deployment + "`"
+// remoteServiceName names the remote data plane SchemaBot tried to reach, as
+// specifically as the deployment and target allow, and how a sentence asking
+// the reader to wait for it refers back to it.
+func remoteServiceName(deployment, target string) (service, healthy string) {
+	switch {
+	case deployment != "" && target != "":
+		return "remote deployment `" + deployment + "` for target `" + target + "`", "that deployment"
+	case deployment != "":
+		return "remote deployment `" + deployment + "`", "that deployment"
+	default:
+		return "remote schema change service", "the service"
 	}
-	if strings.Contains(strings.ToLower(rawError), "no healthy upstream") {
-		return "SchemaBot could not reach the " + service + ". No healthy upstream is available. The service or network path is unavailable; retry after the upstream is healthy. Raw error: " + rawError
-	}
-	return "SchemaBot could not reach the " + service + ". Retry after the service is healthy. Raw error: " + rawError
 }

@@ -149,6 +149,10 @@ type LocalConfig struct {
 	// must be rebuilt. Zero uses the engine default.
 	PostgresConcurrentIndexMaxDuration time.Duration
 
+	// PostgresValidateMaxDuration bounds one PostgreSQL VALIDATE CONSTRAINT
+	// scan. Zero uses the engine default.
+	PostgresValidateMaxDuration time.Duration
+
 	// Metadata holds engine-specific configuration as key-value pairs.
 	// The tern layer does not interpret these — it passes them through to the
 	// engine via Credentials.Metadata and reads specific keys as needed.
@@ -235,6 +239,17 @@ type LocalClient struct {
 	// as its wait on a held target. Tests may lower it to drive many polls quickly.
 	taskPollIntervalOverride time.Duration
 
+	// controlReadOutageWindowOverride, when positive, replaces
+	// storage.ApplyLeaseStaleAfter as how long a drive keeps polling while it
+	// cannot read its apply's pending control requests. Tests may lower it to
+	// observe the hand-back.
+	controlReadOutageWindowOverride time.Duration
+
+	// progressPollJitter, when set, replaces rand.Int64N as the source of the
+	// random amount progressPollWait takes off a backed-off wait. It returns a
+	// value in [0, n). Tests set it to pin the schedule.
+	progressPollJitter func(n int64) int64
+
 	// taskStallWarnIntervalOverride, when positive, replaces
 	// defaultTaskStallWarnInterval as the interval after which a polled task
 	// with no state or progress movement is warned about. Tests may lower it
@@ -284,6 +299,13 @@ type LocalClient struct {
 	// The durable request in storage stays the source of truth: losing this
 	// record on a restart costs at most one repeated trigger per operation.
 	cutoverSharesTaken sync.Map // cutoverShareKey -> struct{}
+
+	// cancelDeferralsAnnounced records the cancel commands whose wait for the
+	// running step this client has already put on the apply's timeline, so a
+	// drive that sends the same cancel at every poll records the wait once.
+	// The durable request stays the source of truth: losing this record on a
+	// restart costs at most one repeated timeline entry per command.
+	cancelDeferralsAnnounced sync.Map // cancelDeferralKey -> struct{}
 }
 
 type applyCancelHandle struct {
@@ -374,7 +396,7 @@ func NewLocalClient(cfg LocalConfig, stor storage.Storage, logger *slog.Logger) 
 		postgresEngine: postgres.NewForTarget(cfg.PostgresNativeSafeTableSizeLimitBytes, cfg.PostgresConcurrentIndexMaxDuration, cfg.Database, &engine.Credentials{
 			DSN:      cfg.TargetDSN,
 			Metadata: maps.Clone(cfg.Metadata),
-		}).WithTableOwner(cfg.TableOwner),
+		}).WithTableOwner(cfg.TableOwner).WithValidateMaxDuration(cfg.PostgresValidateMaxDuration),
 		customEngine:      customEngine,
 		psClientFunc:      psClientFunc,
 		logger:            logger,
@@ -592,6 +614,42 @@ func (c *LocalClient) physicalSchemaFiles(schemaFiles schema.SchemaFiles) (schem
 		physicalFiles[physical] = files
 	}
 	return physicalFiles, nil
+}
+
+// canonicalizePlanRefusal locates a refusal's statements under the namespaces
+// the schema files declare, not the physical ones the engine planned against,
+// so the files' author finds each statement where it lives in the repository.
+// The refusal's text is rebuilt from the relocated statements and still wraps
+// the engine's errors. Any other error, and a refusal that names no
+// statements, is returned unchanged. A statement it cannot relocate fails the
+// plan with an error that quotes the refusal's text but is not a refusal, so
+// it never reads as a file the author can fix.
+func (c *LocalClient) canonicalizePlanRefusal(err error) error {
+	refusal, ok := errors.AsType[*engine.PlanRefusedError](err)
+	if !ok || len(refusal.Problems) == 0 {
+		return err
+	}
+	problems := make([]engine.PlanProblem, len(refusal.Problems))
+	for i, problem := range refusal.Problems {
+		physical, file, found := strings.Cut(problem.File, "/")
+		if !found {
+			return fmt.Errorf("canonicalize refused statement location %q: the engine named no namespace; the refusal was: %s", problem.File, err.Error())
+		}
+		canonical, cerr := c.canonicalNamespace(physical)
+		if cerr != nil {
+			return fmt.Errorf("canonicalize refused statement location %q: %w; the refusal was: %s", problem.File, cerr, err.Error())
+		}
+		problems[i] = problem
+		problems[i].File = canonical + "/" + file
+	}
+	causes := []error{refusal.Err}
+	if text, ok := errors.AsType[*engine.PlanProblemsError](refusal.Err); ok {
+		causes = text.Causes
+	}
+	return &engine.PlanRefusedError{
+		Err:      &engine.PlanProblemsError{Problems: problems, Causes: causes},
+		Problems: problems,
+	}
 }
 
 // canonicalizePlanResult rewrites every namespace the engine reported back to
@@ -1886,6 +1944,9 @@ func (c *LocalClient) PlanDiff(ctx context.Context, req *ternv1.PlanRequest) (*t
 		// caller refuses to discard what it cannot see.
 		ExistingCopies:         c.protoExistingCopies(result, c.runningCopiesForPlan(ctx, result, req.Environment, localPlanTarget(req, c.config.Database))),
 		ExistingCopiesReported: result.ExistingCopiesChecked,
+		// The caller reports a rollout's entry as naming no table only when
+		// every member's diff says so, so each member reports its own.
+		UnmatchedDropTables: result.UnmatchedDropTables,
 	}, nil
 }
 
@@ -1930,6 +1991,7 @@ func (c *LocalClient) planResultToProtoChanges(result *engine.PlanResult) (chang
 				Metadata:              maps.Clone(sc.Metadata),
 				OriginalFiles:         sc.OriginalFiles,
 				OriginalFilesCaptured: sc.OriginalFilesCaptured,
+				RollbackBlockers:      protoRollbackBlockers(sc.RollbackBlockers),
 			}
 			protoByNS[ns] = protoSC
 			protoTableSeen[ns] = make(map[string]bool)
@@ -2014,16 +2076,30 @@ func (c *LocalClient) planWithEngine(ctx context.Context, req *ternv1.PlanReques
 		return nil, fmt.Errorf("no engine configured for type: %s", c.config.Type)
 	}
 	if c.config.Type != storage.DatabaseTypeMySQL {
+		var err error
 		engineSchemaFiles := schemaFiles
 		if c.remapsPostgresNamespaces() {
-			var err error
 			engineSchemaFiles, err = c.physicalSchemaFiles(schemaFiles)
 			if err != nil {
 				return nil, fmt.Errorf("prepare PostgreSQL plan namespaces: %w", err)
 			}
 		}
-		result, err := c.planNamespaceWithEngine(ctx, eng, req, database, engineSchemaFiles, c.credentials())
+		planReq := c.enginePlanRequest(req, database, engineSchemaFiles, c.credentials())
+		// A PostgreSQL file that leaves out structure the target has can mean
+		// "leave it alone" rather than "remove it", so the engine can look up
+		// what SchemaBot last applied to tell a removed declaration from one
+		// never made. The MySQL family plans everything a file leaves out as a
+		// removal, so no other engine reads the history.
+		if c.config.Type == storage.DatabaseTypePostgres {
+			if history := c.newAppliedHistory(req.Environment); history != nil {
+				planReq.AppliedSchemaFiles = history.LastApplied
+			}
+		}
+		result, err := eng.Plan(ctx, planReq)
 		if err != nil {
+			if c.remapsPostgresNamespaces() {
+				return nil, c.canonicalizePlanRefusal(err)
+			}
 			return nil, err
 		}
 		if c.remapsPostgresNamespaces() {
@@ -2077,6 +2153,12 @@ func (c *LocalClient) planWithEngine(ctx context.Context, req *ternv1.PlanReques
 }
 
 func (c *LocalClient) planNamespaceWithEngine(ctx context.Context, eng engine.Engine, req *ternv1.PlanRequest, database string, schemaFiles schema.SchemaFiles, creds *engine.Credentials) (*engine.PlanResult, error) {
+	return eng.Plan(ctx, c.enginePlanRequest(req, database, schemaFiles, creds))
+}
+
+// enginePlanRequest is the engine's request for a plan of schemaFiles on
+// database.
+func (c *LocalClient) enginePlanRequest(req *ternv1.PlanRequest, database string, schemaFiles schema.SchemaFiles, creds *engine.Credentials) *engine.PlanRequest {
 	// The grouping the apply will run under decides which stored progress it
 	// can continue, so a prediction made here has to use the caller's, not
 	// this engine's default. A caller that leaves the field absent predates
@@ -2091,7 +2173,7 @@ func (c *LocalClient) planNamespaceWithEngine(ctx context.Context, eng engine.En
 	// judged by, so a refused statement is resolved against the caller's
 	// policy here exactly as the apply resolves it later.
 	creds = credentialsWithStatedDirectExecution(creds, req.GetDirectExecution())
-	return eng.Plan(ctx, &engine.PlanRequest{
+	return &engine.PlanRequest{
 		Database:         database,
 		DatabaseType:     c.config.Type,
 		SchemaFiles:      schemaFiles,
@@ -2101,7 +2183,171 @@ func (c *LocalClient) planNamespaceWithEngine(ctx context.Context, eng engine.En
 		GroupedExecution: groupedExecution,
 		IgnoreTables:     req.GetIgnoreTables(),
 		DropTables:       req.GetDropTables(),
+	}
+}
+
+// appliedHistory answers a plan's lookups of the schema files SchemaBot last
+// applied, from the database's apply history in one environment. An apply
+// can leave a namespace out (an ignored or unselected namespace), and a
+// rollout member can apply a plan of its own, so each namespace is taken from
+// the newest completed apply whose plan for this deployment addressed it: an
+// apply that never touched a namespace cannot erase what an earlier one
+// applied there.
+//
+// The history is read only when the engine asks, and only as far back as the
+// namespace it asks about: completed applies are walked newest first, and
+// every namespace an apply's plans addressed is remembered on the way, so a
+// later lookup resumes where the walk stopped. A namespace no completed apply
+// addressed costs the whole walk, which only a plan that may be removing a
+// declaration pays for, and an unread namespace is never reported as never
+// applied. One plan uses one appliedHistory.
+type appliedHistory struct {
+	client      *LocalClient
+	environment string
+
+	mu        sync.Mutex
+	completed []*storage.Apply // nil until the applies are first read
+	next      int              // the next apply in completed to read
+	found     map[string]*schema.Namespace
+}
+
+// newAppliedHistory returns the history a PostgreSQL plan in environment
+// reads, or nil when it has none to read. An empty environment matches
+// nothing rather than every environment, so a plan that names none never
+// reads another environment's history.
+func (c *LocalClient) newAppliedHistory(environment string) *appliedHistory {
+	if environment == "" {
+		c.logger.Debug("plan names no environment; the engine plans without the schema files last applied",
+			"database", c.config.Database, "database_type", c.config.Type)
+		return nil
+	}
+	if c.storage == nil {
+		c.logger.Debug("client has no storage; the engine plans without the schema files last applied",
+			"database", c.config.Database, "database_type", c.config.Type, "environment", environment)
+		return nil
+	}
+	return &appliedHistory{client: c, environment: environment, found: make(map[string]*schema.Namespace)}
+}
+
+// LastApplied is the plan's engine.AppliedSchemaFiles. namespace is the
+// engine's, so a remapped target's physical name is read back to the name
+// the stored plans carry.
+func (h *appliedHistory) LastApplied(ctx context.Context, namespace string) (*schema.Namespace, error) {
+	c := h.client
+	stored := namespace
+	if c.remapsPostgresNamespaces() {
+		var err error
+		if stored, err = c.canonicalNamespace(namespace); err != nil {
+			return nil, fmt.Errorf("resolve the namespace %q the schema files last applied are stored under: %w", namespace, err)
+		}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if files, ok := h.found[stored]; ok {
+		return files, nil
+	}
+	if h.completed == nil {
+		applies, err := c.storage.Applies().GetByDatabase(ctx, c.config.Database, c.config.Type, h.environment)
+		if err != nil {
+			return nil, fmt.Errorf("load the applies of database %q in %s: %w", c.config.Database, h.environment, err)
+		}
+		h.completed = completedNewestFirst(applies)
+	}
+	for h.next < len(h.completed) {
+		apply := h.completed[h.next]
+		if err := h.read(ctx, apply); err != nil {
+			return nil, err
+		}
+		h.next++
+		if files, ok := h.found[stored]; ok {
+			return files, nil
+		}
+	}
+	c.logger.Debug("no completed apply addressed the namespace; its files are read as written",
+		"database", c.config.Database, "database_type", c.config.Type, "environment", h.environment,
+		"namespace", stored, "applies_read", len(h.completed))
+	return nil, nil
+}
+
+// read remembers each namespace apply's plans on this deployment addressed
+// that no newer apply did.
+func (h *appliedHistory) read(ctx context.Context, apply *storage.Apply) error {
+	c := h.client
+	planIDs, err := c.appliedPlanIDs(ctx, apply)
+	if err != nil {
+		return err
+	}
+	for _, planID := range planIDs {
+		plan, err := c.storage.Plans().GetByID(ctx, planID)
+		if err != nil {
+			return fmt.Errorf("load plan %d of completed apply %s on database %q: %w", planID, apply.ApplyIdentifier, c.config.Database, err)
+		}
+		if plan == nil {
+			return fmt.Errorf("plan %d of completed apply %s on database %q is not in storage", planID, apply.ApplyIdentifier, c.config.Database)
+		}
+		for namespace, files := range plan.SchemaFiles {
+			if _, seen := h.found[namespace]; !seen {
+				h.found[namespace] = files
+			}
+		}
+	}
+	return nil
+}
+
+// appliedPlanIDs returns the plans a completed apply ran on this deployment:
+// each of its operations on this deployment runs its own plan or the
+// apply's (storage.PlanIDForOperation). An apply with operations, none of
+// them on this deployment, was narrowed to other targets and ran nothing
+// here. An apply with no operations ran its own plan.
+func (c *LocalClient) appliedPlanIDs(ctx context.Context, apply *storage.Apply) ([]int64, error) {
+	ops, err := c.storage.ApplyOperations().ListByApply(ctx, apply.ID)
+	if err != nil {
+		return nil, fmt.Errorf("load the operations of completed apply %s on database %q: %w", apply.ApplyIdentifier, c.config.Database, err)
+	}
+	if len(ops) == 0 {
+		return []int64{apply.PlanID}, nil
+	}
+	var planIDs []int64
+	for _, op := range ops {
+		if op.Deployment != c.config.Database {
+			continue
+		}
+		planID, err := storage.PlanIDForOperation(apply, op)
+		if err != nil {
+			return nil, fmt.Errorf("resolve the plan completed apply %s ran on deployment %q: %w", apply.ApplyIdentifier, c.config.Database, err)
+		}
+		if !slices.Contains(planIDs, planID) {
+			planIDs = append(planIDs, planID)
+		}
+	}
+	if len(planIDs) == 0 {
+		c.logger.Debug("completed apply ran nothing on this deployment; it adds no schema files last applied",
+			append(apply.LogAttrs(), "operation_deployment", c.config.Database)...)
+	}
+	return planIDs, nil
+}
+
+// completedNewestFirst returns the completed applies of applies, the most
+// recently completed first.
+func completedNewestFirst(applies []*storage.Apply) []*storage.Apply {
+	var completed []*storage.Apply
+	for _, apply := range applies {
+		if state.IsState(apply.State, state.Apply.Completed) {
+			completed = append(completed, apply)
+		}
+	}
+	sort.SliceStable(completed, func(i, j int) bool {
+		a, b := completed[i].CompletedAt, completed[j].CompletedAt
+		switch {
+		case a == nil || b == nil:
+			return a != nil
+		case !a.Equal(*b):
+			return a.After(*b)
+		default:
+			return completed[i].ID > completed[j].ID
+		}
 	})
+	return completed
 }
 
 func (c *LocalClient) planMySQLNamespacesWithEngine(ctx context.Context, eng engine.Engine, req *ternv1.PlanRequest, schemaFiles schema.SchemaFiles) (*engine.PlanResult, error) {
@@ -2543,6 +2789,9 @@ func (c *LocalClient) namespacesFromEngineChanges(changes []engine.SchemaChange,
 			if nsData.OriginalFiles == nil {
 				nsData.OriginalFiles = map[string]string{}
 			}
+		}
+		if len(sc.RollbackBlockers) > 0 && nsData.RollbackBlockers == nil {
+			nsData.RollbackBlockers = storageRollbackBlockers(sc.RollbackBlockers)
 		}
 		// A sharded keyspace's SchemaChanges share one nsData, so merge the
 		// gate-facing VSchema metadata key by key: a sibling shard's change
@@ -3082,6 +3331,7 @@ func buildDispatchTasks(plan *storage.Plan, scope dispatchScope, environment, en
 			UpdatedAt:      now,
 		}
 	}
+	storage.AssignPlanChangeOrdinals(plan, tasks)
 	return tasks
 }
 

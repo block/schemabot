@@ -95,6 +95,7 @@ func TestPlannerRefusalTypesOnlyPlannerDeclines(t *testing.T) {
 		schemadiff.ErrDesiredInherits,
 		schemadiff.ErrDesiredConstraintMerged,
 		schemadiff.ErrExpressionUnsettled,
+		schemadiff.ErrDesiredStatementRejected,
 		executor.ErrPolicyRecursion,
 	}
 	for _, decline := range declines {
@@ -107,12 +108,14 @@ func TestPlannerRefusalTypesOnlyPlannerDeclines(t *testing.T) {
 		})
 	}
 
-	t.Run("a missing privilege is not a refusal", func(t *testing.T) {
-		wrapped := fmt.Errorf("plan PostgreSQL table %q: %w", "users", schemadiff.ErrReferencedTableNotReadable)
-		err := plannerRefusal(wrapped)
-		assert.False(t, engine.IsPlanRefused(err))
-		assert.Equal(t, wrapped, err)
-	})
+	for _, missing := range []error{schemadiff.ErrReferencedTableNotReadable, schemadiff.ErrReferencedTableNotReferenceable} {
+		t.Run("a missing privilege is not a refusal: "+missing.Error(), func(t *testing.T) {
+			wrapped := fmt.Errorf("plan PostgreSQL table %q: %w", "users", missing)
+			err := plannerRefusal(wrapped)
+			assert.False(t, engine.IsPlanRefused(err))
+			assert.Equal(t, wrapped, err)
+		})
+	}
 
 	t.Run("a lost connection is not a refusal", func(t *testing.T) {
 		lost := errors.New("write tcp 127.0.0.1:5432: connection reset by peer")
@@ -124,20 +127,39 @@ func TestPlannerRefusalTypesOnlyPlannerDeclines(t *testing.T) {
 
 // A schema file the desired-file parser does not admit is refused before any
 // database is read, and the refusal is typed like a planner decline, because
-// the remedy is the same: change the file. A file that does not parse at all
-// is an input error, not a refusal, and stays an ordinary error.
+// the remedy is the same: change the file. That holds for every error the
+// parse returns, a schema-qualified name and a syntax error included, so none
+// of them reads as an engine failure to plan again.
 func TestPlanRefusesFileThePlannerDoesNotAdmit(t *testing.T) {
 	refused := map[string]struct {
-		sql     string
-		wantErr string
+		sql      string
+		sentinel error
+		wantErr  string
 	}{
 		"two tables in one file": {
-			sql:     "CREATE TABLE a (id bigint PRIMARY KEY); CREATE TABLE b (id bigint PRIMARY KEY)",
-			wantErr: "desired schema must contain exactly one CREATE TABLE",
+			sql:      "CREATE TABLE a (id bigint PRIMARY KEY); CREATE TABLE b (id bigint PRIMARY KEY)",
+			sentinel: statement.ErrMultipleCreateTables,
+			wantErr:  "A schema file declares one table. Move this table to a file of its own.",
 		},
 		"a change statement in it": {
-			sql:     "DROP TABLE a",
-			wantErr: "statement kind not allowed in a desired schema: DROP TABLE a",
+			sql:      "DROP TABLE a",
+			sentinel: statement.ErrDisallowedStatement,
+			wantErr:  "Remove this statement. To drop a table, delete its file.",
+		},
+		"a schema-qualified table name": {
+			sql:      `CREATE TABLE "public"."a" (id bigint PRIMARY KEY)`,
+			sentinel: statement.ErrQualifiedName,
+			wantErr:  "Remove the schema name.",
+		},
+		"a foreign key to a schema-qualified table": {
+			sql:      `CREATE TABLE a (id bigint PRIMARY KEY, b_id bigint REFERENCES "public"."b"("id"))`,
+			sentinel: statement.ErrQualifiedName,
+			wantErr:  "Remove the schema name.",
+		},
+		"a syntax error": {
+			sql:      "CREATE TABLE a (id bigint PRIMARY KEY",
+			sentinel: statement.ErrParseDesired,
+			wantErr:  "syntax error at end of input",
 		},
 	}
 	for name, tc := range refused {
@@ -145,13 +167,40 @@ func TestPlanRefusesFileThePlannerDoesNotAdmit(t *testing.T) {
 			_, err := planSchemas(t.Context(), nil, planRequestWithFiles(map[string]string{"a.sql": tc.sql}), DefaultNativeSafeTableSizeLimitBytes, "")
 			require.Error(t, err)
 			assert.True(t, engine.IsPlanRefused(err), "the refusal must be typed")
+			assert.ErrorIs(t, err, tc.sentinel)
+			assert.Contains(t, err.Error(), "\n- public/a.sql, line 1: ")
 			assert.Contains(t, err.Error(), tc.wantErr)
 		})
 	}
+}
 
-	t.Run("a syntax error is not a refusal", func(t *testing.T) {
-		_, err := planSchemas(t.Context(), nil, planRequestWithFiles(map[string]string{"a.sql": "CREATE TABLE a (id bigint PRIMARY KEY"}), DefaultNativeSafeTableSizeLimitBytes, "")
-		require.Error(t, err)
-		assert.False(t, engine.IsPlanRefused(err))
-	})
+// A syntax error is about one line of one file, so the refusal locates it
+// there for a renderer to point at, with the parser's own words and the line
+// it stopped on.
+func TestPlanRefusalLocatesASyntaxError(t *testing.T) {
+	sql := "CREATE TABLE a (\n  id bigint PRIMARY KEY,\n  name text text\n)"
+	_, err := planSchemas(t.Context(), nil, planRequestWithFiles(map[string]string{"a.sql": sql}), DefaultNativeSafeTableSizeLimitBytes, "")
+	require.Error(t, err)
+	var refusal *engine.PlanRefusedError
+	require.ErrorAs(t, err, &refusal)
+	require.Len(t, refusal.Problems, 1)
+	problem := refusal.Problems[0]
+	assert.Equal(t, "public/a.sql", problem.File)
+	assert.Equal(t, 3, problem.Line)
+	assert.Equal(t, `The statement has a syntax error at column 13: syntax error at or near "text". Correct it in this file.`, problem.Message)
+	assert.Equal(t, "  name text text", problem.Statement)
+}
+
+// A refused statement is located at its line too, with what to change, so a
+// renderer points the file's author at it as it does a syntax error.
+func TestPlanRefusalLocatesAQualifiedName(t *testing.T) {
+	_, err := planSchemas(t.Context(), nil, planRequestWithFiles(map[string]string{"a.sql": "CREATE TABLE public.a (id bigint PRIMARY KEY)"}), DefaultNativeSafeTableSizeLimitBytes, "")
+	var refusal *engine.PlanRefusedError
+	require.ErrorAs(t, err, &refusal)
+	assert.Equal(t, []engine.PlanProblem{{
+		File:      "public/a.sql",
+		Line:      1,
+		Message:   "A schema file names objects without their schema, which comes from the file's directory. Remove the schema name.",
+		Statement: "CREATE TABLE public.a (id bigint PRIMARY KEY)",
+	}}, refusal.Problems)
 }

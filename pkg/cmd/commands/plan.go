@@ -2,7 +2,6 @@ package commands
 
 import (
 	"cmp"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -79,7 +78,7 @@ func (cmd *PlanCmd) Run(g *Globals) error {
 		})
 		if err != nil {
 			if cmd.JSON {
-				return client.ExitWithJSON("api_error", err.Error())
+				return client.ExitWithPlanRefusalJSON(planErrorCode(err), err)
 			}
 			if outputPlanRequestError(cfg.Database, "", err) {
 				return ErrSilent
@@ -103,7 +102,7 @@ func (cmd *PlanCmd) Run(g *Globals) error {
 		})
 		if err != nil {
 			if cmd.JSON {
-				return client.ExitWithJSON("api_error", err.Error())
+				return client.ExitWithPlanRefusalJSON(planErrorCode(err), err)
 			}
 			if outputPlanRequestError(cfg.Database, env, err) {
 				return ErrSilent
@@ -117,7 +116,7 @@ func (cmd *PlanCmd) Run(g *Globals) error {
 		if err := writeJSON(allResults); err != nil {
 			return err
 		}
-		return planRefusalExit(allResults)
+		return reportedInJSONResponse(firstPlanRefusal(allResults))
 	}
 
 	// Disclose ignore_namespaces once per distinct resolution: entries resolve
@@ -153,9 +152,20 @@ func (cmd *PlanCmd) Run(g *Globals) error {
 // already said what the refusal is, so the error is silent: only the exit
 // status is left to report, and stdout stays the plan alone.
 func planRefusalExit(results map[string]*apitypes.PlanResponse) error {
+	if err := firstPlanRefusal(results); err != nil {
+		return fmt.Errorf("%w: %w", err, ErrSilent)
+	}
+	return nil
+}
+
+// firstPlanRefusal names the first environment, in name order, whose plan apply
+// refuses whatever its flags, and nil when there is none. A --json plan
+// returns it as already reported in the response, so main still writes its
+// sentence on stderr for the person at the terminal.
+func firstPlanRefusal(results map[string]*apitypes.PlanResponse) error {
 	for _, env := range slices.Sorted(maps.Keys(results)) {
 		if refusal := planRefusal(results[env]); refusal != "" {
-			return fmt.Errorf("plan for environment %s %s: %w", env, refusal, ErrSilent)
+			return fmt.Errorf("plan for environment %s %s", env, refusal)
 		}
 	}
 	return nil
@@ -180,6 +190,17 @@ func planRefusal(plan *apitypes.PlanResponse) string {
 	return ""
 }
 
+// planErrorCode is the code `plan --json` reports for a failed plan request:
+// the API's own error code when it sent one, so a script can tell a refusal
+// of the schema files from a server fault, and "api_error" otherwise.
+func planErrorCode(err error) string {
+	var apiErr *client.APIError
+	if errors.As(err, &apiErr) && apiErr.ErrorCode != "" {
+		return apiErr.ErrorCode
+	}
+	return "api_error"
+}
+
 func outputPlanRequestError(database, environment string, err error) bool {
 	var apiErr *client.APIError
 	var connectionErr *client.ConnectionError
@@ -193,7 +214,12 @@ func outputPlanRequestError(database, environment string, err error) bool {
 		fmt.Printf("  Environment: %s\n", environment)
 	}
 	if apiErr != nil {
-		fmt.Printf("  API status: HTTP %d\n", apiErr.Status)
+		// A refusal of the schema files is answered by the remedy its text
+		// names, so the HTTP status, which reads as a server fault to retry,
+		// is left out.
+		if apiErr.ErrorCode != apitypes.ErrCodeSchemaRefused {
+			fmt.Printf("  API status: HTTP %d\n", apiErr.Status)
+		}
 		if apiErr.ErrorCode != "" {
 			fmt.Printf("  Error code: %s\n", apiErr.ErrorCode)
 		}
@@ -307,6 +333,13 @@ func withUnmatchedDropTablesInEveryPlan(results map[string]*apitypes.PlanRespons
 		}
 		copied := *result
 		copied.UnmatchedDropTables = common
+		// A rollout's section reads its own list, so it is narrowed too, on
+		// a copy that leaves the caller's response untouched.
+		if rollout := result.WholeRollout(); rollout != nil {
+			rolloutCopy := *rollout
+			rolloutCopy.UnmatchedDropTables = common
+			copied.Rollout = &rolloutCopy
+		}
 		narrowed[env] = &copied
 	}
 	return narrowed
@@ -395,6 +428,9 @@ func writeRolloutPlanBody(result *apitypes.PlanResponse, isApply bool) {
 			continue
 		}
 		writeChangeDetail(plans[i], work[i], isApply)
+		// Under its group's heading, a blocked change names the members it
+		// is refused on.
+		templates.WriteBlockedChanges(templates.BlockedChangeNotices(plans[i]), presentation.BlockedChangesHeading, presentation.BlockedChangesRemedy)
 		rolloutWork = append(rolloutWork, work[i])
 	}
 	if lint := result.LintNonErrors(); len(lint) > 0 {
@@ -413,19 +449,21 @@ func writeRolloutPlanBody(result *apitypes.PlanResponse, isApply bool) {
 		templates.WriteNoChanges()
 	}
 	templates.WriteExemptTables(result.ExemptTables)
-	// A rollout reports no unmatched drop_tables entries; see
-	// shownUnmatchedDropTables.
+	templates.WriteUnmatchedDropTables(shownUnmatchedDropTables(result))
+	// A rollout reports no rollback blockers: rollback is refused for an
+	// environment with more than one target whatever each member saved, so
+	// naming tables as the reason would point the reader at the wrong cause.
 }
 
 // shownUnmatchedDropTables is the unmatched drop_tables entries the plan
-// reports. A rollout plan reports none, as the PR comment does: the entries
-// describe the primary target alone, while every other member is planned with
-// the same list and drops a table it still has, so a line saying the entry
-// drops nothing could sit beside that member's DROP and tell the reader to
-// remove the entry the drop depends on.
+// reports. A rollout plan reports the entries no member matched, as the PR
+// comment does: the top-level list describes the primary target alone, while
+// every other member is planned with the same list and can drop a table it
+// still has, so a line saying the entry drops nothing could sit beside that
+// member's DROP and tell the reader to remove the entry the drop depends on.
 func shownUnmatchedDropTables(result *apitypes.PlanResponse) []string {
-	if result.WholeRollout() != nil {
-		return nil
+	if rollout := result.WholeRollout(); rollout != nil {
+		return rollout.UnmatchedDropTables
 	}
 	return result.UnmatchedDropTables
 }
@@ -628,6 +666,11 @@ func writeChangesBody(result *apitypes.PlanResponse, isApply bool) {
 	}
 	templates.WriteExemptTables(result.ExemptTables)
 	templates.WriteUnmatchedDropTables(shownUnmatchedDropTables(result))
+	templates.WriteRollbackBlockers(result.Changes)
+	// The plan closes on its verdict: a blocked change is refused whatever
+	// the apply's flags, so the last thing read is that it cannot apply and
+	// why, in plan and in apply's preview before its refusal.
+	templates.WriteBlockedChanges(templates.BlockedChangeNotices(result), presentation.BlockedChangesHeading, presentation.BlockedChangesRemedy)
 }
 
 // writePlanGuidance links the guides for the lint findings the output shows.
@@ -677,8 +720,9 @@ func writeChangeDetail(result *apitypes.PlanResponse, w planWork, isApply bool) 
 	templates.WriteChangeNotice(glyph.Attention, "Direct execution: runs as native MySQL DDL, not through Spirit, and blocks writes to the table while it runs:", directChangeNotices(result))
 
 	// Check for unsafe changes and show with ⚠️ (attention — the changes await consent)
-	// Skip in apply context — apply shows its own 🚨 warning via WriteUnsafeWarningAllowed
-	unsafeChanges := result.UnsafeChanges()
+	// Skip in apply context — apply shows its own 🚨 warning via WriteUnsafeWarningAllowed.
+	// A refused change is listed once, as refused, so it is left out here.
+	unsafeChanges := result.DisclosedUnsafeChanges()
 	if len(unsafeChanges) > 0 && !isApply {
 		templates.WriteUnsafeChangesWarning(unsafeChanges)
 	}
@@ -794,8 +838,7 @@ func sortEnvironments(envs []string) {
 func planFingerprint(result *apitypes.PlanResponse) string {
 	// Check for errors first
 	if len(result.Errors) > 0 {
-		data, _ := json.Marshal(result.Errors)
-		return "errors:" + string(data)
+		return fmt.Sprintf("errors:%q", result.Errors)
 	}
 
 	var ddls []string
@@ -826,6 +869,12 @@ func planFingerprint(result *apitypes.PlanResponse) string {
 	for _, change := range result.UnsafeChanges() {
 		unsafeFindings = append(unsafeFindings, change.Table+":"+change.ChangeType+":"+change.Reason)
 	}
+	// A refusal is part of what the plan's output says, so two plans that run
+	// the same DDL but are refused differently render apart.
+	var blocked []string
+	for _, bc := range result.BlockedChanges() {
+		blocked = append(blocked, fmt.Sprintf("%s:%s:%d:%s", bc.Table, bc.Reason, bc.Steps, strings.Join(bc.Shards, ",")))
+	}
 	var lint []string
 	for _, violation := range result.LintNonErrors() {
 		lint = append(lint, violation.Table+":"+violation.Message)
@@ -844,20 +893,15 @@ func planFingerprint(result *apitypes.PlanResponse) string {
 	sort.Strings(vschemas)
 	finalizes = slices.Compact(slices.Sorted(slices.Values(finalizes)))
 	sort.Strings(unsafeFindings)
+	sort.Strings(blocked)
 	sort.Strings(lint)
 	sort.Strings(exempt)
 	unmatchedDrops := slices.Sorted(slices.Values(result.UnmatchedDropTables))
 
-	data, _ := json.Marshal(struct {
-		DDLs      []string `json:"ddls"`
-		VSchemas  []string `json:"vschemas"`
-		Finalizes []string `json:"finalizes"`
-		Unsafe    []string `json:"unsafe"`
-		Lint      []string `json:"lint"`
-		Exempt    []string `json:"exempt"`
-		Unmatched []string `json:"unmatched_drop_tables"`
-	}{ddls, vschemas, finalizes, unsafeFindings, lint, exempt, unmatchedDrops})
-	return string(data)
+	// %q quotes every element, so no value can run into the next one and two
+	// different plans can never format to the same string.
+	return fmt.Sprintf("ddls=%q vschemas=%q finalizes=%q unsafe=%q blocked=%q lint=%q exempt=%q unmatched_drop_tables=%q",
+		ddls, vschemas, finalizes, unsafeFindings, blocked, lint, exempt, unmatchedDrops)
 }
 
 // renderedNamespace is the namespace a plan's output lists a change under: a

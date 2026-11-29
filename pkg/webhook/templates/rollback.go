@@ -2,10 +2,10 @@ package templates
 
 import (
 	"fmt"
-	"html"
 	"strings"
 
 	"github.com/block/schemabot/pkg/caller"
+	"github.com/block/schemabot/pkg/presentation"
 )
 
 // RenderRollbackPlanComment renders the rollback plan comment markdown.
@@ -44,6 +44,13 @@ func renderRollbackPlanComment(data PlanCommentData, budget *ddlBlockBudget) str
 	if data.HasUnsafeChanges && len(data.UnsafeChanges) > 0 {
 		_, footerSteps := planUnsafeConsent(data)
 		writeUnsafeWarning(&sb, data.UnsafeChanges, nil, data.DatabaseType, data.IsMySQL, !footerSteps)
+	}
+
+	// Direct execution is disclosed on the comment rollback-confirm acts on,
+	// as it is on the apply plan comment: those statements block writes to
+	// their tables and cannot be reverted.
+	if len(data.DirectChanges) > 0 {
+		writeDirectChanges(&sb, data.DirectChanges, data.DatabaseType, data.IsMySQL, data.directNotesDeferCutover())
 	}
 
 	// Lint violations. Only the lint fold names a finding's rule here: the
@@ -107,6 +114,13 @@ func renderRollbackUnsafeChangesBlocked(data PlanCommentData, budget *ddlBlockBu
 		writeKeyspaceChanges(&sb, data, budget)
 	}
 	writePlanSummary(&sb, data, totalStatements, keyspaceUpdates)
+
+	// The retry below confirms this same plan, so the refusal discloses its
+	// direct execution too: those statements block writes to their tables and
+	// cannot be reverted, whichever comment the operator confirms from.
+	if len(data.DirectChanges) > 0 {
+		writeDirectChanges(&sb, data.DirectChanges, data.DatabaseType, data.IsMySQL, data.directNotesDeferCutover())
+	}
 
 	// The retry keeps every option the rejected command carried, so following
 	// it changes only the consent, never how the rollback runs.
@@ -200,7 +214,7 @@ func RenderRollbackRejected(data RollbackRejectedData) string {
 // inside the `**Reason**: `...“ code span: full inline sanitization plus
 // neutralizing backticks so the reason cannot close the span.
 func sanitizedRollbackRejectionReason(reason string) string {
-	return strings.ReplaceAll(SanitizeInlineError(reason), "`", "'")
+	return strings.ReplaceAll(presentation.InlineError(reason), "`", "'")
 }
 
 // RenderRollbackBlockedByLock renders the message posted when a rollback cannot
@@ -346,6 +360,71 @@ func RenderRollbackAlreadyRolledBack(database, environment string) string {
 		database, environment)
 }
 
+// RollbackAlreadyConfirmedData names the apply a pinned rollback plan already
+// produced, for the answer to a rollback-confirm issued for that plan again.
+type RollbackAlreadyConfirmedData struct {
+	Database    string
+	Environment string
+	ApplyID     string
+	// State is the apply's stored state. Finished reports whether that state
+	// is terminal, and Completed whether the apply finished successfully.
+	State     string
+	Finished  bool
+	Completed bool
+	// Stopped reports whether the apply is stopped, which can still be
+	// resumed.
+	Stopped bool
+	// PartlyRan reports whether an apply that failed or was cancelled had
+	// already completed some of its tasks. A new rollback plan of the original
+	// apply is then refused, because that apply no longer made the latest
+	// change. PartlyRanKnown is false when the tasks could not be read.
+	PartlyRan      bool
+	PartlyRanKnown bool
+	// Tenant is the deployment's own tenant; when set, the suggested commands
+	// carry it so pasting one addresses this deployment.
+	Tenant string
+}
+
+// RenderRollbackAlreadyConfirmed renders the answer to a rollback-confirm
+// whose pinned rollback plan already produced an apply. A rollback plan runs
+// once, so nothing new starts. The answer names the step that applies to that
+// apply's state: wait or cancel while it runs, start or cancel once stopped,
+// nothing once completed, a new rollback plan when it failed before changing
+// anything, and the schema files when it failed part-way.
+func RenderRollbackAlreadyConfirmed(d RollbackAlreadyConfirmedData) string {
+	header := fmt.Sprintf("**Database**: `%s` | **Environment**: `%s`\n\n", d.Database, d.Environment)
+	cancelCmd := TenantCommand("schemabot cancel "+d.ApplyID, d.Environment, d.Tenant)
+	if !d.Finished {
+		return "## Rollback Already Running\n\n" + header +
+			fmt.Sprintf("This rollback plan is already running as apply `%s`, so nothing new was started. Wait for it to finish, or stop it with `%s`.", d.ApplyID, cancelCmd)
+	}
+	if d.Completed {
+		return "## Rollback Already Ran\n\n" + header +
+			fmt.Sprintf("This rollback plan already ran as apply `%s` and completed, so nothing new was started.", d.ApplyID)
+	}
+	if d.Stopped {
+		startCmd := TenantCommand("schemabot start "+d.ApplyID, d.Environment, d.Tenant)
+		return "## Rollback Already Started\n\n" + header +
+			fmt.Sprintf("This rollback plan already started as apply `%s`, which is stopped, so nothing new was started. "+
+				"Resume it with `%s`, or end it with `%s`.", d.ApplyID, startCmd, cancelCmd)
+	}
+	ended := fmt.Sprintf("This rollback plan already ran as apply `%s`, which ended `%s`, so nothing new was started. ", d.ApplyID, d.State)
+	rollbackCmd := TenantCommand("schemabot rollback", d.Environment, d.Tenant)
+	confirmCmd := TenantCommand("schemabot rollback-confirm", d.Environment, d.Tenant)
+	replan := fmt.Sprintf("run `%s` followed by the apply ID from the rollback plan comment to make a new rollback plan, then confirm it with `%s`", rollbackCmd, confirmCmd)
+	const viaSchemaFiles = "change the schema files in a PR to the schema you want and apply them"
+	switch {
+	case d.PartlyRanKnown && d.PartlyRan:
+		return "## Rollback Already Ran\n\n" + header + ended +
+			"Part of it had already changed the database, so a new rollback plan of the original apply is refused. To finish, " + viaSchemaFiles + "."
+	case d.PartlyRanKnown:
+		return "## Rollback Already Ran\n\n" + header + ended + "It changed nothing, so to roll back again, " + replan + "."
+	default:
+		return "## Rollback Already Ran\n\n" + header + ended + "To roll back again, " + replan +
+			". If that is refused because part of this rollback already changed the database, " + viaSchemaFiles + " instead."
+	}
+}
+
 // RenderRollbackAlreadyRolledBackLockHeld renders the message posted when
 // rollback-confirm finds no changes remain but the database lock could not be
 // released. The lock continues to block applies on the database until an
@@ -371,8 +450,8 @@ func RenderRollbackAlreadyRolledBackLockHeld(database, environment, lockOwner, t
 func RenderRollbackNotAccepted(database, environment, errorMessage string) string {
 	header := fmt.Sprintf("## Rollback Not Accepted\n\n"+
 		"**Database**: `%s` | **Environment**: `%s`\n\n", database, environment)
-	if msg := SanitizeInlineError(errorMessage); msg != "" {
-		return header + "The rollback was not accepted: " + html.EscapeString(msg)
+	if msg := presentation.InlineError(errorMessage); msg != "" {
+		return header + "The rollback was not accepted: " + errorDetailMarkdown(msg)
 	}
 	return header + "The rollback was not accepted."
 }

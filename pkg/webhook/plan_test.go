@@ -1072,27 +1072,37 @@ func TestRenderMultiEnvPlanComment_CollapseSummarySingular(t *testing.T) {
 	assert.Contains(t, rendered, "<summary>Show SQL (1 statement)</summary>")
 }
 
-func TestUserFacingErrorExplainsNoHealthyUpstream(t *testing.T) {
-	err := &api.RemoteDeploymentUnavailableError{
-		Deployment: "pie",
-		Target:     "orders-staging",
-		Err:        status.Error(codes.Unavailable, "no healthy upstream"),
-	}
+// A remote data plane that does not answer is named by deployment and target
+// on the PR. The transport error behind it, with its addresses, stays in the
+// server log.
+func TestUserFacingErrorHidesTheTransportErrorOfAnUnreachableRemoteDeployment(t *testing.T) {
+	const dialFailure = "dial tcp 10.1.2.3:3306: connect: connection refused"
 
-	got := userFacingError(err)
+	t.Run("a deployment and target", func(t *testing.T) {
+		got := userFacingError(&api.RemoteDeploymentUnavailableError{
+			Deployment: "pie",
+			Target:     "orders-staging",
+			Err:        status.Error(codes.Unavailable, dialFailure),
+		})
 
-	assert.Contains(t, got, "SchemaBot could not reach the remote deployment `pie`")
-	assert.Contains(t, got, "target `orders-staging`")
-	assert.Contains(t, got, "service or network path is unavailable")
-	assert.Contains(t, got, "Raw error: remote deployment \"pie\" target \"orders-staging\" unavailable: rpc error: code = Unavailable desc = no healthy upstream")
-}
+		assert.Equal(t, "SchemaBot could not reach the remote deployment `pie` for target `orders-staging`. Run the command again once that deployment is healthy; if it fails again, the SchemaBot server logs have the cause.", got)
+		assert.NotContains(t, got, "10.1.2.3")
+	})
+	t.Run("a deployment without a target", func(t *testing.T) {
+		got := userFacingError(&api.RemoteDeploymentUnavailableError{
+			Deployment: "pie",
+			Err:        status.Error(codes.Unavailable, dialFailure),
+		})
 
-func TestUserFacingErrorPreservesNonGRPCErrors(t *testing.T) {
-	err := errors.New("invalid DDL")
+		assert.Equal(t, "SchemaBot could not reach the remote deployment `pie`. Run the command again once that deployment is healthy; if it fails again, the SchemaBot server logs have the cause.", got)
+		assert.NotContains(t, got, "10.1.2.3")
+	})
+	t.Run("a gRPC unavailable status", func(t *testing.T) {
+		got := userFacingError(fmt.Errorf("plan orders/staging: %w", status.Error(codes.Unavailable, dialFailure)))
 
-	got := userFacingError(err)
-
-	assert.Equal(t, "invalid DDL", got)
+		assert.Equal(t, "SchemaBot could not reach the remote schema change service. Run the command again once the service is healthy; if it fails again, the SchemaBot server logs have the cause.", got)
+		assert.NotContains(t, got, "10.1.2.3")
+	})
 }
 
 // A plan refused because SchemaBot could not read whether an apply still
@@ -1123,16 +1133,6 @@ func TestUserFacingErrorExplainsConfigOutsideAllowedDirs(t *testing.T) {
 	assert.Contains(t, got, "SchemaBot found a `schemabot.yaml` configuration")
 	assert.Contains(t, got, "Schema directory: `services/orders/schema`")
 	assert.Contains(t, got, "`databases.orders.allowed_dirs`")
-}
-
-func TestUserFacingErrorDetailDoesNotWrapFormattedRemoteErrors(t *testing.T) {
-	formatted := "SchemaBot could not reach the remote deployment `pie` for target `orders-staging`. No healthy upstream is available. Raw error: rpc error: code = Unavailable desc = no healthy upstream"
-
-	got := userFacingErrorDetail(formatted)
-
-	assert.Equal(t, formatted, got)
-	assert.Equal(t, 1, strings.Count(got, "SchemaBot could not reach"))
-	assert.Equal(t, 1, strings.Count(got, "Raw error:"))
 }
 
 func TestRenderUnsafeChangesBlocked_UsedByApplyFlow(t *testing.T) {
@@ -1563,4 +1563,38 @@ func TestCommandPlanCommentData_StampsRequestTime(t *testing.T) {
 	assert.Equal(t, "plan_abc123", data.PlanID)
 	assert.Contains(t, templates.RenderPlanComment(data), "at 2026-02-03 04:05:06 UTC")
 	assert.Contains(t, templates.RenderBlockedChangesApplyRejected(data), "at 2026-02-03 04:05:06 UTC")
+}
+
+// A plan holds a foreign-key drop the engine refuses and a column drop that
+// needs consent. The PR comment lists the refused drop once, under what
+// cannot be applied, and its unsafe issues list only the column drop that
+// consent can make run, the same way the CLI plan renders it.
+func TestPlanCommentListsARefusedUnsafeChangeOnce(t *testing.T) {
+	const (
+		refusedUnsafeReason = `statement drops foreign key "orders_region_id_fkey" from table "orders"`
+		refusedCause        = `drops foreign key "orders_region_id_fkey", which a schema file cannot declare`
+	)
+	planResp := &apitypes.PlanResponse{
+		Database:     "shop",
+		DatabaseType: "postgres",
+		Engine:       "postgres",
+		Changes: []*apitypes.SchemaChangeResponse{{Namespace: "public", TableChanges: []*apitypes.TableChangeResponse{
+			{TableName: "orders", DDL: "ALTER TABLE public.orders DROP CONSTRAINT orders_region_id_fkey", ChangeType: "alter",
+				IsUnsafe: true, UnsafeReason: refusedUnsafeReason, ExecutionMode: "blocked", ModeReason: `statement for table "orders" ` + refusedCause},
+			{TableName: "items", DDL: "ALTER TABLE public.items DROP COLUMN legacy", ChangeType: "alter",
+				IsUnsafe: true, UnsafeReason: `statement drops column "legacy" from table "items"`},
+		}}},
+	}
+	data := buildPlanCommentData(&ghclient.SchemaRequestResult{Database: "shop", Type: "postgres"}, planResp, "staging", "", "octocat", "", "schemabot")
+	body := templates.RenderPlanComment(data)
+
+	_, issues, found := strings.Cut(body, "**Issues**")
+	require.True(t, found, "the column drop is listed as an unsafe issue:\n%s", body)
+	blocked, _, found := strings.Cut(body, "**Issues**")
+	require.True(t, found)
+	assert.Contains(t, issues, ": 1 unsafe change detected\n1. `items`: statement drops column `legacy` from table `items`")
+	assert.NotContains(t, issues, "orders", "the refused drop is not offered for consent")
+	assert.Equal(t, 1, strings.Count(body, refusedCause), "the refused drop is listed once")
+	assert.Contains(t, blocked, "**Cannot apply**")
+	assert.Contains(t, blocked, refusedCause)
 }

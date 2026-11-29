@@ -4,6 +4,7 @@
 package apitypes
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -79,6 +80,20 @@ type DeploymentLogError struct {
 	Message    string                    `json:"message"`
 }
 
+// Code and Reason pairs a DeploymentLogError carries. The server sets them and
+// the CLI matches on them to decide whether a source can ever be read, so both
+// sides use these constants rather than their own copies of the strings.
+const (
+	DeploymentLogCodeReadFailed        = "RemoteLogReadFailed"
+	DeploymentLogReasonReadFailed      = "remote_log_read_failed"
+	DeploymentLogCodeUnsupported       = "UnsupportedCapability"
+	DeploymentLogReasonUpgradeRequired = "upgrade_required"
+	DeploymentLogCodeNotFound          = "RemoteLogNotFound"
+	DeploymentLogReasonNotFound        = "remote_log_not_found"
+	DeploymentLogCodeMalformed         = "MalformedRemoteLog"
+	DeploymentLogReasonMalformed       = "malformed_remote_log"
+)
+
 // =============================================================================
 // Error Codes
 // =============================================================================
@@ -103,7 +118,11 @@ const (
 	ErrCodeRateLimited             = "rate_limited"              // Caller or target exceeded its request budget; retry after the advertised delay
 	ErrCodeUnsafeOptInRequired     = "unsafe_opt_in_required"    // Plan carries an unsafe change; retry with allow_unsafe=true to consent to it
 	ErrCodePlanBlocked             = "plan_blocked"              // Plan carries a change the engine refuses; no retry or option can apply it
+	ErrCodeSchemaRefused           = "schema_refused"            // Plan refused for the declared schema as written; follow the remedy the error names, then plan again, since an immediate retry gets the same answer
 	ErrCodeAlreadyStopped          = "already_stopped"           // Stop refused: the schema change is already stopped and no start is queued behind it
+	ErrCodeStopUnsupportedCancel   = "stop_unsupported_cancel"   // Stop refused: the engine can't pause this schema change; cancel ends it
+	ErrCodeStopUnsupportedFinishes = "stop_unsupported_finishes" // Stop refused: the engine can't pause this schema change, which finishes on its own; follow its progress
+	ErrCodeStopUnsupported         = "stop_unsupported"          // Stop refused: the engine can't pause this schema change; cancel ends it, and progress follows it if it finishes on its own
 	ErrCodeDeferredCutoverCapacity = "deferred_cutover_capacity" // --defer-cutover refused: the apply would hold more drivers at its cutover than are left for deferred work; apply without the flag
 	ErrCodeChangeGateRefused       = "change_gate_refused"       // Apply, start or cutover refused by a change gate, such as a freeze; the blockers say why
 	ErrCodeChangeGateUnavailable   = "change_gate_unavailable"   // SchemaBot could not check the change gates, so nothing started; retry
@@ -161,6 +180,32 @@ type ErrorResponse struct {
 	// LockHolder is the apply that kept a lock_in_use lock release from
 	// releasing the lock.
 	LockHolder *LockHolder `json:"lock_holder,omitempty"`
+
+	// Problems lists the statements in the schema files a schema_refused plan
+	// names, each with its file, line and what to change, so a script can
+	// point at every one. Absent when the refusal is about the target rather
+	// than the files.
+	Problems []PlanProblem `json:"problems,omitempty"`
+
+	// ProblemsOmitted counts the statements the refusal names beyond those
+	// in Problems, which a remote data plane leaves out to keep its answer
+	// bounded. The error text still describes the refusal as a whole.
+	ProblemsOmitted int `json:"problems_omitted,omitempty"`
+}
+
+// PlanProblem is one statement in the schema files that a plan refused.
+type PlanProblem struct {
+	// File is the schema file's path under the schema root, such as
+	// "app/orders.sql".
+	File string `json:"file"`
+	// Line is the 1-based line the statement starts on, absent when the
+	// refusal is of the file as a whole.
+	Line int `json:"line,omitempty"`
+	// Message says what is wrong with the statement and what to change.
+	Message string `json:"message"`
+	// Statement is the statement's SQL as the file declares it, possibly cut
+	// short.
+	Statement string `json:"statement,omitempty"`
 }
 
 // LockHolder is an apply that records a lock row as its lock and can still
@@ -678,6 +723,19 @@ type PulledNamespace struct {
 	// with no violations serializes as an explicit empty list so a clean
 	// audit is distinguishable from lint not being requested (omitted).
 	Lint []*LintViolationResponse `json:"lint,omitzero"`
+	// SkippedTables are the live tables the pull left out of Tables because
+	// their schema file cannot describe them in full, in name order. Set only
+	// when the request asked for SkipUnrepresentableTables.
+	SkippedTables []SkippedTable `json:"skipped_tables,omitempty"`
+}
+
+// SkippedTable is a live table a pull, or a plan's rollback capture, left
+// out, and why.
+type SkippedTable struct {
+	Table string `json:"table"`
+	// Reason says what the table carries that its schema file cannot
+	// describe.
+	Reason string `json:"reason"`
 }
 
 // NamespaceCatalog contains structured metadata for a pulled namespace.
@@ -750,6 +808,13 @@ type PullSchemaRequest struct {
 	// violations to each namespace, so a caller can audit a database's lint
 	// debt without planning a change. Off by default.
 	Lint bool `json:"lint,omitempty"`
+	// SkipUnrepresentableTables returns the rest of a namespace when some of
+	// its tables cannot be described by a schema file, naming each one in the
+	// namespace's SkippedTables, instead of refusing the whole pull. Off by
+	// default. A caller that writes schema files from the response must keep
+	// every skipped table out of the plan, such as with ignore_tables,
+	// because a table with no schema file is planned as a drop.
+	SkipUnrepresentableTables bool `json:"skip_unrepresentable_tables,omitempty"`
 }
 
 // PullSchemaResponse is the HTTP response body for POST /api/pull.
@@ -1055,6 +1120,12 @@ type PlanRolloutResponse struct {
 	// member rather than read from a group: each member applies to its own
 	// data. Members listed for attention are not included.
 	TableSizes []*PlanMemberTableSizeResponse `json:"table_sizes,omitempty"`
+	// UnmatchedDropTables lists the drop_tables entries that name no live
+	// table on any member, in the order the config lists them. The top-level
+	// UnmatchedDropTables describes the primary member alone, and an entry it
+	// lists can still drop a table on another member. Empty when a member
+	// could not be planned, since what its target holds is unknown.
+	UnmatchedDropTables []string `json:"unmatched_drop_tables,omitempty"`
 }
 
 // PlanMemberTableSizeResponse is one rollout member's plan-time size estimate
@@ -1213,7 +1284,7 @@ func (r *PlanResponse) RolloutUnsafeChanges() []UnsafeChange {
 	var result []UnsafeChange
 	seen := make(map[string]bool)
 	for _, plan := range r.MemberPlans() {
-		plan.eachUnsafeChange(func(namespace string, c UnsafeChange) {
+		plan.eachUnsafeChange((*TableChangeResponse).UnsafeChange, func(namespace string, c UnsafeChange) {
 			key := strings.Join([]string{namespace, c.Table, c.DDL, c.Reason}, "\x00")
 			if seen[key] {
 				return
@@ -1409,7 +1480,23 @@ func (r *PlanResponse) UnsafeChanges() []UnsafeChange {
 		return nil
 	}
 	var result []UnsafeChange
-	r.eachUnsafeChange(func(_ string, c UnsafeChange) {
+	r.eachUnsafeChange((*TableChangeResponse).UnsafeChange, func(_ string, c UnsafeChange) {
+		result = append(result, c)
+	})
+	return result
+}
+
+// DisclosedUnsafeChanges returns the unsafe changes a plan lists for the
+// operator's consent: UnsafeChanges without the changes the engine refuses.
+// A refused change fails the apply whatever the operator consents to, so it
+// is listed once, as refused, and never also as unsafe. Consent gates use
+// UnsafeChanges, which keeps every unsafe change.
+func (r *PlanResponse) DisclosedUnsafeChanges() []UnsafeChange {
+	if r == nil {
+		return nil
+	}
+	var result []UnsafeChange
+	r.eachUnsafeChange((*TableChangeResponse).DisclosedUnsafeChange, func(_ string, c UnsafeChange) {
 		result = append(result, c)
 	})
 	return result
@@ -1417,15 +1504,16 @@ func (r *PlanResponse) UnsafeChanges() []UnsafeChange {
 
 // eachUnsafeChange calls fn with each unsafe change in the plan and the
 // namespace it is in, in plan order: the namespace-level changes, then the
-// per-shard changes that do not repeat one of them.
-func (r *PlanResponse) eachUnsafeChange(fn func(namespace string, c UnsafeChange)) {
+// per-shard changes that do not repeat one of them. view decides which table
+// changes are unsafe and how each reads.
+func (r *PlanResponse) eachUnsafeChange(view func(*TableChangeResponse) (UnsafeChange, bool), fn func(namespace string, c UnsafeChange)) {
 	if r == nil {
 		return
 	}
 	type statement struct{ namespace, table, ddl string }
 	seen := make(map[statement]struct{})
 	add := func(namespace string, t *TableChangeResponse) {
-		unsafeChange, ok := t.UnsafeChange()
+		unsafeChange, ok := view(t)
 		if !ok {
 			return
 		}
@@ -1463,6 +1551,170 @@ func (r *PlanResponse) eachUnsafeChange(fn func(namespace string, c UnsafeChange
 // apply before it starts.
 func (r *PlanResponse) HasBlockedChanges() bool {
 	return r.FirstBlockedChange() != nil
+}
+
+// BlockedChange is a planned change its engine refuses to run. Statements on
+// one table refused for the same reason are named once, with how many there
+// are, and a change refused on several shards is named once, with the shards
+// it is refused on.
+type BlockedChange struct {
+	// Namespace is the change's namespace, or the plan's database for a change
+	// that names none.
+	Namespace string
+	// Table is the table's name, qualified with its namespace when the plan's
+	// blocked changes span more than one namespace, so two tables that share a
+	// name read apart.
+	Table  string
+	Reason string
+	// Steps is how many of the table's planned statements the reason refuses,
+	// counted once per shard.
+	Steps int
+	// Shards lists the shards the change is refused on, in plan order. It is
+	// empty for a change planned once for its namespace. TotalShards is the
+	// number of shards the plan covers in the namespace, so a renderer can say
+	// "all shards".
+	Shards      []string
+	TotalShards int
+}
+
+// BlockedChanges returns the plan's changes that carry the blocked verdict, in
+// plan order. Every surface that says a plan cannot be applied lists these,
+// so the CLI and the PR comment name the same changes for the same reasons.
+// A namespace with shard rows is read per shard, so a change refused on one
+// shard names it; a namespace without them is read from its namespace-level
+// changes, as RenderedTables reads a mixed plan.
+func (r *PlanResponse) BlockedChanges() []BlockedChange {
+	if r == nil {
+		return nil
+	}
+	shardsByNamespace := make(map[string][]*ShardPlanResponse)
+	var shardNamespaces []string
+	for _, sp := range r.Shards {
+		if sp == nil {
+			continue
+		}
+		if _, seen := shardsByNamespace[sp.Namespace]; !seen {
+			shardNamespaces = append(shardNamespaces, sp.Namespace)
+		}
+		shardsByNamespace[sp.Namespace] = append(shardsByNamespace[sp.Namespace], sp)
+	}
+
+	var grouped blockedChangeGroups
+	read := make(map[string]bool)
+	for _, sc := range r.Changes {
+		if sc == nil {
+			continue
+		}
+		shards, sharded := shardsByNamespace[sc.Namespace]
+		if sharded && !read[sc.Namespace] {
+			read[sc.Namespace] = true
+			grouped.addShards(cmp.Or(sc.Namespace, r.Database), shards)
+		}
+		// A refusal the shard rows do not carry is still the namespace's, and
+		// the apply gate refuses it, so the list names it beside the shards'.
+		// A namespace listed twice is read each time.
+		for _, t := range sc.TableChanges {
+			if !t.EngineBlocked() {
+				continue
+			}
+			namespace := cmp.Or(sc.Namespace, t.Namespace, r.Database)
+			if sharded && grouped.carriedByShards(namespace, t) {
+				continue
+			}
+			grouped.add(namespace, t).Steps++
+		}
+	}
+	// Shard rows for a namespace the namespace-level changes do not list are
+	// still the plan's work, so their refusals are listed too.
+	for _, ns := range shardNamespaces {
+		if !read[ns] {
+			grouped.addShards(cmp.Or(ns, r.Database), shardsByNamespace[ns])
+		}
+	}
+	return grouped.list()
+}
+
+// blockedChangeGroups collects blocked changes keyed by namespace, table and
+// reason, in the order each key is first seen.
+type blockedChangeGroups struct {
+	order []*BlockedChange
+	byKey map[[3]string]*BlockedChange
+}
+
+// add returns the group for the change's namespace, table and reason,
+// creating it on first sight.
+func (g *blockedChangeGroups) add(namespace string, t *TableChangeResponse) *BlockedChange {
+	k := [3]string{namespace, t.TableName, t.ModeReason}
+	if bc := g.byKey[k]; bc != nil {
+		return bc
+	}
+	if g.byKey == nil {
+		g.byKey = make(map[[3]string]*BlockedChange)
+	}
+	bc := &BlockedChange{Namespace: namespace, Table: t.TableName, Reason: withoutTableSubject(t.TableName, t.ModeReason)}
+	g.byKey[k] = bc
+	g.order = append(g.order, bc)
+	return bc
+}
+
+// carriedByShards reports whether a shard row already lists the change's
+// refusal, so the namespace-level copy of it is not counted twice.
+func (g *blockedChangeGroups) carriedByShards(namespace string, t *TableChangeResponse) bool {
+	bc := g.byKey[[3]string{namespace, t.TableName, t.ModeReason}]
+	return bc != nil && len(bc.Shards) > 0
+}
+
+// withoutTableSubject drops the engine's "statement for table "t"" lead-in
+// from each cause of a blocked reason. Every surface that lists blocked
+// changes names the table beside its reason, so the lead-in would say it
+// twice. A cause whose sentence continues from the lead-in, rather than after
+// a colon, keeps "the statement" as its subject.
+func withoutTableSubject(table, reason string) string {
+	subject := fmt.Sprintf("statement for table %q", table)
+	reason = strings.ReplaceAll(reason, subject+": ", "")
+	return strings.ReplaceAll(reason, subject+" ", "the statement ")
+}
+
+// addShards groups one namespace's blocked per-shard changes by table and
+// reason, so a change refused on several shards is listed once with them. Its
+// step count is the most statements any one shard carries for it.
+func (g *blockedChangeGroups) addShards(namespace string, shards []*ShardPlanResponse) {
+	for _, sp := range shards {
+		stepsOnShard := make(map[*BlockedChange]int)
+		for _, t := range sp.Changes {
+			if !t.EngineBlocked() {
+				continue
+			}
+			bc := g.add(namespace, t)
+			bc.TotalShards = len(shards)
+			if stepsOnShard[bc] == 0 {
+				bc.Shards = append(bc.Shards, sp.Shard)
+			}
+			stepsOnShard[bc]++
+			bc.Steps = max(bc.Steps, stepsOnShard[bc])
+		}
+	}
+}
+
+// list returns the groups in first-seen order, each table qualified with its
+// namespace when the groups span more than one.
+func (g *blockedChangeGroups) list() []BlockedChange {
+	if len(g.order) == 0 {
+		return nil
+	}
+	namespaces := make(map[string]bool)
+	for _, bc := range g.order {
+		namespaces[bc.Namespace] = true
+	}
+	out := make([]BlockedChange, 0, len(g.order))
+	for _, bc := range g.order {
+		change := *bc
+		if len(namespaces) > 1 && change.Namespace != "" {
+			change.Table = change.Namespace + "." + change.Table
+		}
+		out = append(out, change)
+	}
+	return out
 }
 
 // FirstBlockedChange returns the first planned change carrying the blocked
@@ -1740,6 +1992,10 @@ type SchemaChangeResponse struct {
 	Namespace    string                 `json:"namespace"`
 	TableChanges []*TableChangeResponse `json:"table_changes,omitempty"`
 	Metadata     map[string]string      `json:"metadata,omitempty"` // Engine-specific data (e.g., "vschema" → diff)
+	// RollbackBlockers are the live tables that kept the plan from capturing
+	// this namespace's original schema. An apply of the plan still runs, but
+	// it cannot be rolled back.
+	RollbackBlockers []SkippedTable `json:"rollback_blockers,omitempty"`
 }
 
 // TableChangeResponse represents a DDL change in the HTTP response.
@@ -1860,6 +2116,17 @@ func (t *TableChangeResponse) UnsafeChange() (UnsafeChange, bool) {
 	}, true
 }
 
+// DisclosedUnsafeChange returns the unsafe-change view of a table change a
+// plan lists for the operator's consent. A change the engine refuses is left
+// out: the apply fails on it whatever the operator consents to, so it is
+// disclosed once, as refused.
+func (t *TableChangeResponse) DisclosedUnsafeChange() (UnsafeChange, bool) {
+	if t.EngineBlocked() {
+		return UnsafeChange{}, false
+	}
+	return t.UnsafeChange()
+}
+
 // LintViolationResponse represents a lint violation in the HTTP response.
 type LintViolationResponse struct {
 	Message  string `json:"message"`
@@ -1876,6 +2143,9 @@ type ApplyResponse struct {
 	ApplyID      string `json:"apply_id,omitempty"`
 	ErrorCode    string `json:"error_code,omitempty"`
 	ErrorMessage string `json:"error_message,omitempty"`
+	// FreezeOverride is the override request that let this apply through
+	// the freezes holding its environment. Empty when no freeze held it.
+	FreezeOverride string `json:"freeze_override,omitempty"`
 }
 
 // ControlResponse is the HTTP response for simple control operations
@@ -1887,8 +2157,13 @@ type ControlResponse struct {
 }
 
 const (
+	// ControlStatusAlreadyInProgress answers a cutover that arrived while the
+	// apply was already cutting over.
 	ControlStatusAlreadyInProgress = "already_in_progress"
-	ControlStatusAlreadyRequested  = "already_requested"
+	// ControlStatusAlreadyRequested answers a control command that joined an
+	// earlier request for the same operation still pending, so nothing new
+	// was recorded.
+	ControlStatusAlreadyRequested = "already_requested"
 	// ControlStatusStartWithdrawn answers a stop that arrived while the
 	// schema change was stopped with a start queued that had not taken effect:
 	// the stop withdrew the start, and the schema change stays stopped.
@@ -1911,6 +2186,12 @@ type CancelResponse struct {
 	CancelledCount int64  `json:"cancelled_count"`
 	SkippedCount   int64  `json:"skipped_count"`
 	Status         string `json:"status,omitempty"`
+	// ControlRequestRevision is the revision of the cancel request this call
+	// recorded or joined. The progress API's control_requests entry for
+	// cancel carries the same revision until the request is re-armed by a
+	// later cancel, so a caller waiting on this cancel's outcome matches on
+	// it. Omitted when the cancel was not accepted.
+	ControlRequestRevision *int64 `json:"control_request_revision,omitempty"`
 }
 
 // StartResponse is the HTTP response for POST /api/start.
@@ -1963,10 +2244,52 @@ type ProgressResponse struct {
 	// VSchema change. Operations still lists every shard and finalizer row,
 	// but a client renders the apply as one change, the way its PR comments do.
 	Sharded bool `json:"sharded,omitempty"`
+	// MaxOperationsAtOnce is how many of the apply's operations the server's
+	// drivers run at once (its max_drivers_per_apply), set when the apply runs
+	// more than one operation. A client states it beside a running rollout's
+	// counts, so the operations queued behind it read as waiting their turn.
+	// Zero when the response does not say.
+	MaxOperationsAtOnce int `json:"max_operations_at_once,omitempty"`
 	// StoppedByFreeze names the freeze that stopped this apply, set only while
 	// the apply is stopped and the stop that stopped it was a freeze's (one
 	// with running "stop"), not an operator's.
 	StoppedByFreeze *FreezeStopRef `json:"stopped_by_freeze,omitempty"`
+	// ControlRequests is the latest request of each control operation made
+	// against this apply, so a caller that issued one can tell whether it took
+	// effect. Set only on apply-id lookups.
+	ControlRequests []ControlRequestOutcome `json:"control_requests,omitempty"`
+}
+
+// ControlRequestOutcome is where one control request against an apply stands.
+type ControlRequestOutcome struct {
+	// Operation is the control operation: "stop", "start", "cutover",
+	// "cancel", "revert", "skip_revert", or "release".
+	Operation string `json:"operation"`
+	// Status is "pending" until the schema change acts on the request, then
+	// "completed" when it took effect or "failed" when it did not.
+	Status string `json:"status"`
+	// Revision tells a request apart from an earlier one for the same
+	// operation: a new request after a settled one carries a higher revision.
+	Revision int64 `json:"revision"`
+	// ErrorMessage says why a failed request did not take effect.
+	ErrorMessage string `json:"error_message,omitempty"`
+	RequestedBy  string `json:"requested_by,omitempty"`
+	// SettledAt is when the request completed or failed, RFC 3339.
+	SettledAt string `json:"settled_at,omitempty"`
+}
+
+// ControlRequest returns the latest request of the named control operation,
+// or nil when none was made.
+func (r *ProgressResponse) ControlRequest(operation string) *ControlRequestOutcome {
+	if r == nil {
+		return nil
+	}
+	for i := range r.ControlRequests {
+		if r.ControlRequests[i].Operation == operation {
+			return &r.ControlRequests[i]
+		}
+	}
+	return nil
 }
 
 // FreezeStopRef names the freeze that stopped an apply.

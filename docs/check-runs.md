@@ -693,6 +693,10 @@ Run output remains human-readable and may change.
 | `plan_failed_unrecorded` | Aggregate row | An environment could not plan, and its failing per-database row could not be stored, so stored check state holds nothing of the failure. No plan command releases it; a re-run of the check or a new commit re-plans every environment and does. |
 | `plan_refused_by_source_policy` | Aggregate row | The database's source policy refused a plan because the PR's repository or schema directory is not authorized for it. No per-database row is stored on behalf of a refused source, so without the block a later plan of another environment could fold the refused environment's earlier passing row to green. No plan command releases it; once the policy authorizes the PR, a re-run of the check or a new commit re-plans every environment and does. A re-plan the policy still refuses posts the block again. |
 | `narrowed_apply` | Per-database row | The rollout is going one target at a time (`--target`), so nothing yet shows the other targets have the change. It does not replace a reconciliation, review-time drift, or namespace placement block already on the row: the narrowed apply evaluated none of them. An apply or plan of the whole environment (`schemabot apply -e <environment>`) replaces it with its own result. |
+| `managed_dir_missing_config` | Aggregate row | The PR changes schema files under a directory SchemaBot manages, but no `schemabot.yaml` resolves for them, for example because the PR removed the config and kept the schema changes. Restore the config, or remove the schema changes. |
+| `review_time_deployment_drift` | Per-database row | A deployment's live schema differs from the reviewed plan, or could not be confirmed to match it. Reconcile the deployment, then plan again once the deployments match. |
+| `schema_changed_replan_failed` | Per-database row | Another apply changed this database's live schema after the PR's plan, and the merge gate could not re-plan the PR against the new schema. Re-run the check or push a commit to re-plan. The re-plan error is in the server logs. |
+| `schema_changed_replan_deferred` | Per-database row | Another apply changed this database's live schema after the PR's plan, and the merge gate blocked the check instead of re-planning it. One apply re-plans at most 10 sibling PRs: those that could still merge first, most recently updated first. Re-run the check or push a commit to re-plan. |
 
 Generic plan and apply errors can still publish `completed` / `failure` without
 a stable `blocking_reason` when the error is not one of the explicit classes
@@ -758,8 +762,8 @@ The pull request is named however you already have it: by URL, by
 
 Each row carries a stable `reason` code, and the two that decide what to do
 next are `awaiting_replan_after_apply`, which SchemaBot converges on its own,
-and `reconciliation_owed`, which it never will. The command separates them
-under "Waiting on SchemaBot" and "Waiting on an operator" so the distinction
+and `reconciliation_owed`, which needs a person to act. The command separates
+them under "Waiting on SchemaBot" and "Waiting on an operator" so the distinction
 does not have to be inferred from a status and a conclusion. The full set of
 codes is defined in `pkg/checkstate`, and `--json` emits them alongside the
 `blocking` and `self_converging` flags for a script or an agent to branch on.
@@ -799,8 +803,13 @@ namespace counts once per shard, and a deployment whose plan could not be
 computed or compared shows no count rather than one read from an unusable plan.
 
 It reads state and never writes: recreating a missing Check Run is
-`checks backfill` below, and clearing a `reconciliation_owed` row means
-reconciling the target environment, not running a command.
+`checks backfill` below. SchemaBot never clears a `reconciliation_owed` row
+on its own (MG-10). Once the apply has settled, a person makes the pull
+request and the target agree, by applying the change again or changing the
+pull request to match the target. A change a rollback undid, or one the pull
+request no longer carries, is not applied again: the pull request changes to
+match the target. Then they comment the plan the row's `do:` line names. That plan clears the block once the two match, and otherwise
+lists what still differs.
 
 ### Backfilling missing Check Runs
 
@@ -1154,6 +1163,22 @@ that failed together do not all retry at the same moment. A GitHub outage
 that lasts longer, a suspended or removed App installation, or a deleted
 repository uses up those attempts. The lock then stays held and blocks other
 PRs on that database until an operator runs `schemabot unlock`.
+
+A retry that GitHub's primary rate limit refuses is the exception to that schedule.
+Retrying sooner is refused the same way, so SchemaBot retries at the reset
+time GitHub reports, plus up to 30 seconds, and for three hours after the
+event arrived that wait does not use up an attempt. After that each refusal
+uses one of the five attempts, so a delivery that GitHub keeps refusing still
+ends. If GitHub refuses a delivery with a reset that had already passed on
+the server's clock before the delivery became due, on its first try or a
+retry, the SchemaBot server's clock is ahead of GitHub's. The next retry then
+waits as long as that reset is overdue on the server's clock, at least 10
+seconds and at most 10 minutes, plus up to 30 seconds, so each wait roughly
+doubles instead of asking GitHub again every few seconds. A warning naming
+the reset and the server's time is logged. While a delivery waits for the reset, its head can
+carry no SchemaBot check, or the check it already had, because the same limit
+refuses the check write. Make the SchemaBot check a required status check so
+that a head with no check cannot be merged in the meantime.
 
 The read is made once, before cleanup starts. A PR that reopens while cleanup
 is already running is not seen by that cleanup, which finishes as if the PR
@@ -1604,7 +1629,8 @@ Common breakglass capabilities:
   <environment>` and `schemabot rollback <apply-id>`.
 - Inspect and release locks with `schemabot locks`, `schemabot unlock -d
   <database> -t <type>`, and `schemabot unlock -d <database> -t <type>
-  --force`.
+  --force`. A forced unlock of another owner's lock asks for confirmation
+  first; `-y` skips the question.
 
 Breakglass is still safety-critical. Operators should prefer the least
 surprising action, record what was done, and update the declarative schema or PR

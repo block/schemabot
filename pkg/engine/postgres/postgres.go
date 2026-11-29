@@ -62,6 +62,7 @@ type Engine struct {
 	// the production value.
 	optimisticApplyCeiling     time.Duration
 	concurrentIndexMaxDuration time.Duration
+	validateMaxDuration        time.Duration
 
 	// execute is a test seam standing in for executeOptimistic, so the apply
 	// drive — accept, claim, execute, terminal publish — can be exercised
@@ -89,6 +90,19 @@ type trackedApply struct {
 	// PostgreSQL change an operator can cancel, so the shape decides the
 	// answer before any server is asked.
 	cancellableBuild bool
+	// haltable records that a shutdown or a drive handing the apply back
+	// ends this apply's work rather than waiting for it: an index build or a
+	// constraint validation, which can run for hours. It is wider than
+	// cancellableBuild, which decides only what an operator can cancel.
+	haltable bool
+	// validationBound is set for a constraint validation: how long its scan
+	// may run before it is cut off.
+	validationBound time.Duration
+	// singleTransactionStep is set once the drive reaches a step that waits
+	// outside the lock queue for conflicting sessions to end and then runs
+	// its one statement in one transaction. A cancel while that step waits
+	// ends the drive before the statement is sent.
+	singleTransactionStep bool
 	// partitionedBuild records that the build runs one concurrent build per
 	// partition. A cancel signal reaches only the partition build in flight,
 	// which can finish before the signal lands, so Cancel also ends the
@@ -144,12 +158,23 @@ const DefaultConcurrentIndexMaxDuration = 24 * time.Hour
 // is not a build anyone waits for; it is the absence of a bound.
 const MaxConcurrentIndexMaxDuration = time.Duration(math.MaxInt32) * time.Millisecond
 
+// DefaultValidateMaxDuration bounds one VALIDATE CONSTRAINT scan. The scan
+// takes SHARE UPDATE EXCLUSIVE, so reads and writes continue through it, and
+// on a large table it is long by design, like a concurrent index build.
+const DefaultValidateMaxDuration = 24 * time.Hour
+
 // MinConcurrentIndexMaxDuration is the smallest bound the engine accepts for
 // one concurrent index build: statement_timeout is an integer millisecond
 // count, so anything shorter rounds to zero on the server, which disables
 // the timer instead of tightening it. The executor refuses such a budget as
 // unbounded; the engine never hands it one.
 const MinConcurrentIndexMaxDuration = time.Millisecond
+
+// MinValidateMaxDuration is the smallest bound the engine accepts for one
+// VALIDATE CONSTRAINT scan. The validation's lock wait gets half its bound
+// when the bound is shorter than the lock budget, and that half has to be a
+// whole millisecond for the server to honor it.
+const MinValidateMaxDuration = 2 * time.Millisecond
 
 // New creates a new PostgreSQL engine.
 func New() *Engine {
@@ -193,7 +218,27 @@ func NewWithOptions(tableSizeLimit int64, concurrentIndexMaxDuration time.Durati
 		tableSizeLimit:             tableSizeLimit,
 		optimisticApplyCeiling:     optimisticApplyCeiling,
 		concurrentIndexMaxDuration: concurrentIndexMaxDuration,
+		validateMaxDuration:        DefaultValidateMaxDuration,
 	}
+}
+
+// WithValidateMaxDuration sets the bound one VALIDATE CONSTRAINT scan runs
+// under. It is normalized as NewWithOptions normalizes the concurrent index
+// bound: a bound that is not positive adopts DefaultValidateMaxDuration, and
+// one outside what the server's statement_timeout can hold is clamped into
+// range. Server config validation refuses those values before they reach
+// here.
+func (e *Engine) WithValidateMaxDuration(d time.Duration) *Engine {
+	switch {
+	case d <= 0:
+		d = DefaultValidateMaxDuration
+	case d < MinValidateMaxDuration:
+		d = MinValidateMaxDuration
+	case d > MaxConcurrentIndexMaxDuration:
+		d = MaxConcurrentIndexMaxDuration
+	}
+	e.validateMaxDuration = d
+	return e
 }
 
 // NewForTarget creates a PostgreSQL engine with the target information needed
@@ -223,6 +268,12 @@ func (e *Engine) ConcurrentIndexMaxDuration() time.Duration {
 	return e.concurrentIndexMaxDuration
 }
 
+// ValidateMaxDuration exposes the bound one VALIDATE CONSTRAINT scan runs
+// under, for wiring verification and observability.
+func (e *Engine) ValidateMaxDuration() time.Duration {
+	return e.validateMaxDuration
+}
+
 // Name returns the engine identifier.
 func (e *Engine) Name() string {
 	return "postgres"
@@ -245,7 +296,11 @@ func (e *Engine) Plan(ctx context.Context, req *engine.PlanRequest) (*engine.Pla
 		return nil, fmt.Errorf("plan PostgreSQL database %q: %w", req.Database, err)
 	}
 	defer closePool()
-	return planSchemas(ctx, pool, req, e.tableSizeLimit, e.tableOwner)
+	result, err := planSchemas(ctx, pool, req, e.tableSizeLimit, e.tableOwner)
+	if err != nil {
+		return nil, databaseCodeRefusal(req.Database, err)
+	}
+	return result, nil
 }
 
 // openTargetPool opens the pg-sprite pool one engine operation runs on.
@@ -300,16 +355,14 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 	if err != nil {
 		return nil, fmt.Errorf("plan PostgreSQL database %q: %w", req.Database, err)
 	}
+	parsedFiles, err := parseSchemaFiles(req)
+	if err != nil {
+		return nil, err
+	}
 	result := &engine.PlanResult{}
 	for _, namespace := range namespaces {
 		ns := req.SchemaFiles[namespace]
-		if ns == nil {
-			return nil, fmt.Errorf("plan PostgreSQL namespace %q: schema files are required", namespace)
-		}
-		parsed, err := parseDesiredFiles(namespace, ns.Files)
-		if err != nil {
-			return nil, err
-		}
+		parsed := parsedFiles[namespace]
 		if err := refuseTableDeclaredTwice(namespace, parsed); err != nil {
 			return nil, err
 		}
@@ -319,6 +372,16 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		schemaChange := engine.SchemaChange{Namespace: namespace}
 		files := sortedKeys(ns.Files)
 		desiredTables := make(map[string]bool, len(files))
+		// declaredReferrers names, per table, the declared tables whose
+		// schema file has a foreign key referencing it. Such a table stays
+		// referenced after the plan, whatever the live keys look like, so
+		// the plan never drops it.
+		declaredReferrers := map[string][]string{}
+		// rowSecurityTables are the tables whose file declares row security,
+		// so the rollback baseline declares their live row security too, even
+		// when the live table has none.
+		rowSecurityTables := make(map[string]bool)
+		removedRowSecurity := newRemovedRowSecurityGate(req.Database, namespace, pool, req.AppliedSchemaFiles)
 		// Enum label additions lead the namespace's changes, whichever file
 		// sorts first. The apply runs the changes one at a time in this
 		// order, each committed before the next starts, so every label the
@@ -326,6 +389,9 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		// table change that names a new label still fails its own plan,
 		// since the table is planned against the live type.
 		var enumChanges []engine.TableChange
+		// shapeRefusals are the tables whose row security the path cannot
+		// manage. Each is fixed in its own file, so the plan lists them all.
+		var shapeRefusals []error
 		for _, filename := range files {
 			file := parsed[filename]
 			// An enum type is not a table: it stays out of desiredTables,
@@ -339,29 +405,52 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 				enumChanges = append(enumChanges, changes...)
 				continue
 			}
+			var report pgplan.Report
+			var table string
 			if rowSecurity, ok := file.RowSecurity(); ok {
-				rlsChanges, err := planRowSecurityOperation(ctx, pool, namespace, rowSecurity)
+				rowSecurityTables[rowSecurity.Table()] = true
+				// A file whose row security matches the live table plans its
+				// table definition like any other file, below. A row security
+				// delta, or a table that does not exist yet, is one reviewed
+				// operation of its own.
+				tableReport, matched, err := planRowSecurityTableDefinition(ctx, pool, namespace, rowSecurity)
 				if err != nil {
 					return nil, plannerRefusal(fmt.Errorf("plan PostgreSQL schema in %q/%q: %w", namespace, filename, err))
 				}
-				desiredTables[file.Table()] = true
-				schemaChange.TableChanges = append(schemaChange.TableChanges, rlsChanges...)
-				continue
-			}
-			desired, ok := file.Schema()
-			if !ok {
-				return nil, fmt.Errorf("plan PostgreSQL schema in %q/%q: the parse admitted no planner input", namespace, filename)
-			}
-			report, table, err := planPostgresDefinition(ctx, pool, namespace, desired)
-			if err != nil {
-				return nil, plannerRefusal(fmt.Errorf("plan PostgreSQL schema in %q/%q: %w", namespace, filename, err))
+				if !matched {
+					rlsChanges, err := planRowSecurityOperation(ctx, pool, namespace, rowSecurity, tableOwner)
+					if errors.As(err, new(*rowSecurityShapeError)) {
+						slog.Info("PostgreSQL plan refuses a table's row security shape; planning the other files to list every such table",
+							"database", req.Database, "namespace", namespace, "file", filename, "table", rowSecurity.Table(), "error", err)
+						shapeRefusals = append(shapeRefusals, err)
+						continue
+					}
+					if err != nil {
+						return nil, plannerRefusal(fmt.Errorf("plan PostgreSQL schema in %q/%q: %w", namespace, filename, err))
+					}
+					desiredTables[file.Table()] = true
+					schemaChange.TableChanges = append(schemaChange.TableChanges, rlsChanges...)
+					continue
+				}
+				report, table = tableReport, rowSecurity.Table()
+			} else {
+				desired, ok := file.Schema()
+				if !ok {
+					return nil, fmt.Errorf("plan PostgreSQL schema in %q/%q: the parse admitted no planner input", namespace, filename)
+				}
+				for _, referenced := range desired.ReferencedTables() {
+					declaredReferrers[referenced] = append(declaredReferrers[referenced], desired.Table())
+				}
+				if err := removedRowSecurity.check(ctx, desired.Table()); err != nil {
+					return nil, plannerRefusal(fmt.Errorf("plan PostgreSQL schema in %q/%q: %w", namespace, filename, err))
+				}
+				report, table, err = planPostgresDefinition(ctx, pool, namespace, desired)
+				if err != nil {
+					return nil, plannerRefusal(fmt.Errorf("plan PostgreSQL schema in %q/%q: %w", namespace, filename, err))
+				}
 			}
 			desiredTables[table] = true
-			crossNamespace, err := crossNamespaceForeignKeysForDrops(ctx, pool, namespace, report)
-			if err != nil {
-				return nil, err
-			}
-			changes, tiers, unrecognized, err := tableChanges(report, crossNamespace, parser)
+			changes, tiers, unrecognized, err := tableChanges(report, parser)
 			if err != nil {
 				return nil, fmt.Errorf("render PostgreSQL plan for table %q in namespace %q: %w", table, namespace, err)
 			}
@@ -377,6 +466,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 					"vocabulary", vocabulary.kind,
 					"value", vocabulary.value)
 			}
+			result.LintViolations = append(result.LintViolations, plannerWarnings(report, table)...)
 			changes, err = blockMissingPrivileges(ctx, pool, req.Database, report, changes, tiers, tableOwner)
 			if err != nil {
 				return nil, fmt.Errorf("verify privileges for table %q in namespace %q: %w", table, namespace, err)
@@ -387,6 +477,9 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 			}
 			schemaChange.TableChanges = append(schemaChange.TableChanges, changes...)
 		}
+		if len(shapeRefusals) > 0 {
+			return nil, &engine.PlanRefusedError{Err: errors.Join(shapeRefusals...)}
+		}
 		schemaChange.TableChanges = append(enumChanges, schemaChange.TableChanges...)
 		// A table the config withholds that a schema file also declares is a
 		// contradiction: the declaring file would keep managing the table while
@@ -394,7 +487,11 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		if err := ignored.RefuseDeclared(namespace, sortedKeys(desiredTables)); err != nil {
 			return nil, &engine.PlanRefusedError{Err: err}
 		}
-		drops, exempt, withheld, err := undeclaredTableDrops(ctx, pool, req.Database, namespace, desiredTables, ignored, parser)
+		droppedConstraints, err := plannedConstraintDrops(schemaChange.TableChanges)
+		if err != nil {
+			return nil, fmt.Errorf("read the constraint drops planned in namespace %q: %w", namespace, err)
+		}
+		drops, exempt, withheld, err := undeclaredTableDrops(ctx, pool, req.Database, namespace, desiredTables, declaredReferrers, droppedConstraints, ignored, parser)
 		if err != nil {
 			return nil, fmt.Errorf("compare live tables against schema files in namespace %q: %w", namespace, err)
 		}
@@ -414,7 +511,8 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 			// Only a namespace with changes needs a rollback baseline, so
 			// the render is paid once per changed namespace rather than for
 			// every namespace the schema files declare.
-			schemaChange.OriginalFiles, schemaChange.OriginalFilesCaptured, err = captureOriginalFiles(ctx, pool, req.Database, namespace, desiredTables, ignored)
+			schemaChange.OriginalFiles, schemaChange.RollbackBlockers, err = captureOriginalFiles(ctx, pool, req.Database, namespace, desiredTables, rowSecurityTables, ignored)
+			schemaChange.OriginalFilesCaptured = len(schemaChange.RollbackBlockers) == 0
 			if err != nil {
 				return nil, err
 			}
@@ -458,11 +556,13 @@ func refuseTableDeclaredTwice(namespace string, files map[string]pgstatement.Des
 // complete or it is nothing, and the two ways it can fall short end
 // differently. A table the engine read but pg-sprite's renderer refuses —
 // each shape it refuses is named by one of its ErrUnrenderable errors,
-// foreign keys on either side and inheritance among them — leaves captured
-// false, and RV-7 then refuses rollback for this plan rather than
-// reconstructing the originals; the plan itself still proceeds, because
+// inheritance among them — or that a foreign key on an unmanaged table or
+// in another namespace references, is returned as a blocker in place of the
+// files, and RV-7 then refuses rollback for this plan rather than
+// reconstructing the originals. The plan itself still proceeds, because
 // rollback capability is not a precondition for reviewing or applying the
-// change. A table the engine could not read — the listing named it and
+// change, and the blockers let the plan say why it cannot be rolled back
+// before anyone applies it. A table the engine could not read — the listing named it and
 // introspection cannot find or resolve it, a catalog query fails, the
 // context is cancelled — is an error that ends the plan, whether it is one
 // table's read or the namespace's: a catalog that could not be read
@@ -473,12 +573,20 @@ func refuseTableDeclaredTwice(namespace string, files map[string]pgstatement.Des
 // not, so its cost grows with the namespace rather than with the change; the
 // introspections run concurrently within the pool's ceiling, so the wall
 // time grows more slowly than the table count does.
-func captureOriginalFiles(ctx context.Context, pool *pgxpool.Pool, database, namespace string, declared map[string]bool, ignored engine.IgnoredTables) (files map[string]string, captured bool, err error) {
-	originalTables, renderErrors, err := renderPostgresTables(ctx, pool, database, namespace, rollbackBaseline(declared, ignored))
+func captureOriginalFiles(ctx context.Context, pool *pgxpool.Pool, database, namespace string, declared, rowSecurityDeclared map[string]bool, ignored engine.IgnoredTables) (files map[string]string, blockers []engine.RollbackBlocker, err error) {
+	originalTables, renderErrors, err := renderPostgresTables(ctx, pool, database, namespace, rollbackBaseline(declared, rowSecurityDeclared, ignored))
 	if err != nil {
-		return nil, false, fmt.Errorf("capture original PostgreSQL schema in namespace %q: %w", namespace, err)
+		return nil, nil, fmt.Errorf("capture original PostgreSQL schema in namespace %q: %w", namespace, err)
 	}
 	if len(renderErrors) > 0 {
+		refused, err := skippedTables(renderErrors)
+		if err != nil {
+			return nil, nil, fmt.Errorf("capture original PostgreSQL schema in namespace %q: %w", namespace, err)
+		}
+		blockers = make([]engine.RollbackBlocker, 0, len(refused))
+		for _, table := range refused {
+			blockers = append(blockers, engine.RollbackBlocker{Table: table.GetTable(), Reason: table.GetReason()})
+		}
 		// One representative cause is enough to start triage; the count says
 		// how far the namespace is from a complete baseline without the log
 		// line growing with the number of unrenderable tables.
@@ -487,13 +595,13 @@ func captureOriginalFiles(ctx context.Context, pool *pgxpool.Pool, database, nam
 			"namespace", namespace,
 			"unrenderable_tables", len(renderErrors),
 			"first_error", renderErrors[0])
-		return nil, false, nil
+		return nil, blockers, nil
 	}
 	files = make(map[string]string, len(originalTables))
 	for table, content := range originalTables {
 		files[table+".sql"] = content
 	}
-	return files, true, nil
+	return files, nil, nil
 }
 
 // tierUnderived marks a step whose privilege tier could not be derived: its
@@ -510,37 +618,16 @@ const tierUnderived preflight.Tier = -1
 // shape has no tier carries tierUnderived. unrecognized carries one entry per
 // statement whose verdict is a placeholder for planner vocabulary this build
 // does not map, for the caller to log with the plan's identifiers.
-// crossNamespaceForeignKeysForDrops reads the live table's foreign keys into
-// another namespace when the plan drops a foreign key, so the drop's remedy
-// can name them; a plan with no dropped foreign key never reads the catalog.
-// The live table must exist, since only a live constraint can be dropped, so
-// a missing row is an error rather than a table without foreign keys.
-func crossNamespaceForeignKeysForDrops(ctx context.Context, pool *pgxpool.Pool, namespace string, report pgplan.Report) ([]string, error) {
-	if !slices.ContainsFunc(report.Statements, func(s pgplan.Statement) bool { return s.Kind == schemadiff.ChangeDropForeignKey }) {
-		return nil, nil
-	}
-	keys, err := foreignKeysFor(ctx, pool, namespace, []string{report.Table})
-	if err != nil {
-		return nil, err
-	}
-	if len(keys) != 1 {
-		return nil, fmt.Errorf("table %q in namespace %q left the catalog while the plan was reading its foreign keys; retry the plan", report.Table, namespace)
-	}
-	return keys[0].crossNamespaceForeignKeys, nil
-}
-
 // tableChanges maps a table's planned statements to the changes the operator
-// reviews. crossNamespaceForeignKeys names the live table's foreign keys into
-// another namespace, which a schema file cannot declare, so a dropped foreign
-// key's remedy names them only when the table has any.
-func tableChanges(report pgplan.Report, crossNamespaceForeignKeys []string, parser ddl.StatementParser) ([]engine.TableChange, []preflight.Tier, []unrecognizedPlannerVocabulary, error) {
+// reviews.
+func tableChanges(report pgplan.Report, parser ddl.StatementParser) ([]engine.TableChange, []preflight.Tier, []unrecognizedPlannerVocabulary, error) {
 	// Each statement's verdict is derived once and reused for both the
 	// greenfield decision and the rendering, so a placeholder verdict is
 	// reported once per statement.
 	verdicts := make([]stepVerdict, len(report.Statements))
 	var unrecognized []unrecognizedPlannerVocabulary
 	for i, statement := range report.Statements {
-		verdicts[i] = executionVerdict(report.FormatVersion, statement, report.Table, crossNamespaceForeignKeys)
+		verdicts[i] = executionVerdict(report.FormatVersion, statement, report.Table)
 		if verdicts[i].unrecognized != nil {
 			unrecognized = append(unrecognized, *verdicts[i].unrecognized)
 		}
@@ -553,6 +640,9 @@ func tableChanges(report pgplan.Report, crossNamespaceForeignKeys []string, pars
 		return []engine.TableChange{change}, []preflight.Tier{tier}, unrecognized, nil
 	}
 
+	addsColumn := slices.ContainsFunc(report.Statements, func(st pgplan.Statement) bool {
+		return st.Kind == schemadiff.ChangeAddColumn
+	})
 	changes := make([]engine.TableChange, 0, len(report.Statements))
 	tiers := make([]preflight.Tier, 0, len(report.Statements))
 	for i, statement := range report.Statements {
@@ -585,25 +675,55 @@ func tableChanges(report pgplan.Report, crossNamespaceForeignKeys []string, pars
 				stepTier = tier
 			case stepMode == "":
 				stepMode = engine.ExecutionModeBlocked
-				stepReason = fmt.Sprintf("statement for table %q is a shape SchemaBot's PostgreSQL support does not execute yet; rewriting the change cannot make it eligible", table)
+				stepReason = fmt.Sprintf("statement for table %s is a shape SchemaBot's PostgreSQL support does not execute yet; rewriting the change cannot make it eligible", quoteName(table))
 			}
 			metadata, unrecordedDrop, err := stepDropMetadata(statement, sql)
 			if err != nil {
 				return nil, nil, nil, fmt.Errorf("record the reviewed drop for table %q: %w", report.Table, err)
 			}
+			validationMetadata, unrecordedValidation, err := stepValidationMetadata(statement, sql)
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("record the reviewed validation for table %q: %w", report.Table, err)
+			}
+			adoptionMetadata, unrecordedAdoption, err := stepAdoptionMetadata(statement, sql)
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("record the reviewed index adoption for table %q: %w", report.Table, err)
+			}
+			replacementMetadata, err := stepReplacementMetadata(statement, sql)
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("record the replacement index for table %q: %w", report.Table, err)
+			}
+			metadata = mergeStepMetadata(metadata, validationMetadata, adoptionMetadata, replacementMetadata)
 			if unrecordedDrop && stepMode == "" {
 				stepMode = engine.ExecutionModeBlocked
-				stepReason = fmt.Sprintf("statement for table %q drops an object the planner did not record, so the apply cannot check that it is still the object this plan reviewed; make the change outside SchemaBot", table)
+				stepReason = fmt.Sprintf("statement for table %s drops an object the planner did not record, so the apply cannot check that it is still the object this plan reviewed; make the change outside SchemaBot", quoteName(table))
+			}
+			if unrecordedAdoption && stepMode == "" {
+				stepMode = engine.ExecutionModeBlocked
+				stepReason = fmt.Sprintf("statement for table %s makes a constraint take over an index the planner did not record, so the apply cannot check that it is still the index this plan reviewed; make the change outside SchemaBot", quoteName(table))
+			}
+			if unrecordedValidation && stepMode == "" {
+				stepMode = engine.ExecutionModeBlocked
+				stepReason = fmt.Sprintf("statement for table %s validates a constraint the planner did not record, so the apply cannot check that it is still the constraint this plan reviewed; make the change outside SchemaBot", quoteName(table))
 			}
 			// Verdict reasons quote the table name, a planner-sourced
 			// identifier, so the reserved cause separator is neutralized
 			// before the reason becomes one cause of the verdict.
+			unsafeReason := destructiveReason(statement, table, addsColumn)
+			risks := statementRiskReasons(statement, table)
+			if len(risks) > 0 {
+				findings := risks
+				if unsafeReason != "" {
+					findings = append([]string{unsafeReason}, risks...)
+				}
+				unsafeReason = strings.Join(findings, "; ")
+			}
 			changes = append(changes, engine.TableChange{
 				Table:         table,
 				Operation:     operation,
 				DDL:           sql,
-				IsUnsafe:      statement.Destructive,
-				UnsafeReason:  destructiveReason(statement.Destructive, table),
+				IsUnsafe:      statement.Destructive || len(risks) > 0,
+				UnsafeReason:  unsafeReason,
 				ExecutionMode: stepMode,
 				ModeReason:    engine.SanitizeBlockedCause(stepReason),
 				Metadata:      metadata,
@@ -810,6 +930,7 @@ func blockMissingPrivilegesWithCheck(ctx context.Context, pool *pgxpool.Pool, da
 			// failure is not a fact about the target at all.
 			switch {
 			case r != nil && r.provisionable:
+				logFailedPrivilegeCheck(database, report, tier, err)
 				appendBlockedCauseAtTier(changes, tiers, tier, r.detail)
 			case r != nil:
 				slog.Warn("PostgreSQL privilege check refused the table; existing blocked plan verdicts remain unchanged",
@@ -834,6 +955,7 @@ func blockMissingPrivilegesWithCheck(ctx context.Context, pool *pgxpool.Pool, da
 		if errors.As(err, &privilegeErr) {
 			// Missing access is a property of this tier alone: steps at the
 			// other tiers keep their own verdicts, from their own checks.
+			logFailedPrivilegeCheck(database, report, tier, err)
 			blockChangesAtTier(changes, tiers, tier, r.detail)
 			continue
 		}
@@ -917,10 +1039,10 @@ func blockOversizedTableWithCheck(ctx context.Context, pool *pgxpool.Pool, datab
 	// their own delimiters at the rendering boundary, so the name reaches the
 	// operator as the relation it is. The blocked-cause separator is the one
 	// delimiter decoded before rendering, so it is neutralized here.
-	reason := engine.SanitizeBlockedCause(singleLine(fmt.Sprintf("statement for table %q: %s", report.Table, r.detail)))
+	reason := engine.SanitizeBlockedCause(singleLine(fmt.Sprintf("statement for table %s: %s", quoteName(report.Table), r.detail)))
 	var sizeErr *preflight.SizeError
 	if errors.As(err, &sizeErr) {
-		if err := blockRewriteSteps(changes, reason, partitionedIndexBuildSteps(report)); err != nil {
+		if err := blockRewriteSteps(changes, reason, partitionedIndexBuildSteps(report), catalogOnlySteps(report), fullCopySteps(report)); err != nil {
 			if fullyBlocked {
 				slog.Warn("PostgreSQL table size check could not classify a blocked step; existing blocked plan verdicts remain unchanged",
 					"database", database,
@@ -958,17 +1080,29 @@ func blockOversizedTableWithCheck(ctx context.Context, pool *pgxpool.Pool, datab
 // each is bounded by the concurrent index duration envelope rather than the
 // table size ceiling: a concurrent index build, and a step the planner routed
 // to the partitioned index build, named by partitionedBuilds, which builds one
-// partition at a time under that envelope per partition. An earlier blocked
-// verdict retains its reason and gains the independent size cause so the
-// operator can resolve both without another planning round trip.
+// partition at a time under that envelope per partition. A concurrent index
+// drop keeps its verdict because it reads no rows and rewrites nothing: it
+// waits out the table's open transactions and removes the index's files. A
+// step pg-sprite proved changes only the catalog, named by catalogOnly, keeps
+// its verdict too: it reads and writes no rows, so its cost does not grow
+// with the table. A reviewed VALIDATE CONSTRAINT, one carrying the planner's
+// record of the constraint it validates, keeps its verdict as well: its scan
+// grows with the table but holds SHARE UPDATE EXCLUSIVE, so reads and writes
+// continue through it, and it is bounded by the validation duration instead
+// of the size ceiling. An earlier blocked verdict retains its reason and gains
+// the independent size cause so the operator can resolve both without another
+// planning round trip. A step that needs a full copy of the table, named by
+// fullCopy, does not: SchemaBot does not run it at any size, so raising the
+// limit would not unblock it.
 // parser.Classify in tableChanges parsed every rendered statement, including
 // blocked steps, with the same single-statement requirements used here. A
 // statement that now fails to classify is therefore an invariant violation.
 // Every step is classified before any verdict is written, so a caller that
 // keeps the plan on that error keeps it exactly as it was rather than with
 // the size cause on some steps and not others.
-func blockRewriteSteps(changes []engine.TableChange, reason string, partitionedBuilds map[string]bool) error {
+func blockRewriteSteps(changes []engine.TableChange, reason string, partitionedBuilds, catalogOnly, fullCopy map[string]bool) error {
 	durationBounded := make([]bool, len(changes))
+	indexDrop := make([]bool, len(changes))
 	for i := range changes {
 		if changes[i].ExecutionMode != "" && changes[i].ExecutionMode != engine.ExecutionModeBlocked {
 			continue
@@ -977,13 +1111,29 @@ func blockRewriteSteps(changes []engine.TableChange, reason string, partitionedB
 		if err != nil {
 			return fmt.Errorf("classify planned statement for table %q: %w", changes[i].Table, err)
 		}
-		durationBounded[i] = concurrentIndex || partitionedBuilds[changes[i].DDL]
+		reviewedValidation, err := reviewedValidationStep(changes[i])
+		if err != nil {
+			return fmt.Errorf("classify planned statement for table %q: %w", changes[i].Table, err)
+		}
+		durationBounded[i] = concurrentIndex || partitionedBuilds[changes[i].DDL] || reviewedValidation
+		if indexDrop[i], err = concurrentIndexDropStatement(changes[i].DDL); err != nil {
+			return fmt.Errorf("classify planned statement for table %q: %w", changes[i].Table, err)
+		}
 	}
 	for i := range changes {
 		if changes[i].ExecutionMode != "" && changes[i].ExecutionMode != engine.ExecutionModeBlocked {
 			continue
 		}
 		if durationBounded[i] {
+			continue
+		}
+		if indexDrop[i] {
+			continue
+		}
+		if catalogOnly[changes[i].DDL] {
+			continue
+		}
+		if fullCopyKeepsItsVerdict(changes[i], fullCopy) {
 			continue
 		}
 		if changes[i].ExecutionMode == engine.ExecutionModeBlocked {
@@ -999,12 +1149,59 @@ func blockRewriteSteps(changes []engine.TableChange, reason string, partitionedB
 	return nil
 }
 
+// fullCopyKeepsItsVerdict reports whether a step is one the planner routed to
+// a full copy and already carries a blocked verdict, which is the only case
+// the size cause skips. A full-copy step that reaches the size check without
+// one takes the size verdict like any other step, so the exemption never
+// leaves a step on an oversized table runnable.
+func fullCopyKeepsItsVerdict(change engine.TableChange, fullCopy map[string]bool) bool {
+	return fullCopy[change.DDL] && change.ExecutionMode == engine.ExecutionModeBlocked
+}
+
+// fullCopySteps returns the planned steps of every statement the planner
+// routed to its copy-and-swap backend, keyed by the DDL tableChanges renders
+// for them. SchemaBot blocks each of them as needing a full copy of the table.
+func fullCopySteps(report pgplan.Report) map[string]bool {
+	steps := make(map[string]bool)
+	for _, statement := range report.Statements {
+		if statement.Backend != router.BackendCopyAndSwap {
+			continue
+		}
+		rendered := statement.ExecSQL
+		if len(rendered) == 0 {
+			rendered = []string{statement.SQL}
+		}
+		for _, sql := range rendered {
+			steps[sql] = true
+		}
+	}
+	return steps
+}
+
 // partitionedIndexBuildSteps returns the planned steps the planner routed to
 // the partitioned index build, keyed by the DDL tableChanges renders for them.
 func partitionedIndexBuildSteps(report pgplan.Report) map[string]bool {
 	steps := make(map[string]bool)
 	for _, statement := range report.Statements {
 		if statement.Execution != planner.ExecutionPartitionedIndexBuild {
+			continue
+		}
+		for _, sql := range statement.ExecSQL {
+			steps[sql] = true
+		}
+	}
+	return steps
+}
+
+// catalogOnlySteps returns the planned steps of every statement pg-sprite
+// proved changes only the catalog, keyed by the DDL tableChanges renders for
+// them. A statement is proven only when every operation in it is
+// (planner.ProvenCatalogOnly); one unproven operation leaves all of its steps
+// under the size ceiling.
+func catalogOnlySteps(report pgplan.Report) map[string]bool {
+	steps := make(map[string]bool)
+	for _, statement := range report.Statements {
+		if !planner.ProvenCatalogOnly(statement.Decisions) {
 			continue
 		}
 		for _, sql := range statement.ExecSQL {
@@ -1029,6 +1226,19 @@ func concurrentIndexStatement(sql string) (bool, error) {
 	return statement.Kind() == pgstatement.KindCreateIndex && statement.Concurrent(), nil
 }
 
+// concurrentIndexDropStatement reports whether sql is a single DROP INDEX
+// CONCURRENTLY of one index, the shape the apply runs through pg-sprite's
+// concurrent index drop. The plan and apply paths share this classification
+// so the two agree on which drops run outside the table size ceiling.
+func concurrentIndexDropStatement(sql string) (bool, error) {
+	statement, err := pgstatement.ParseOne(sql)
+	if err != nil {
+		return false, fmt.Errorf("parse PostgreSQL statement: %w", err)
+	}
+	return statement.Kind() == pgstatement.KindDropIndex && statement.Concurrent() &&
+		statement.IndexTarget() == pgstatement.IndexTargetSingleRelation, nil
+}
+
 // undeclaredTableDrops surfaces every live table in the namespace that no
 // schema file declares, whether its file was deleted or it was never declared
 // at all. Desired state is declarative: an undeclared table converges only by
@@ -1049,7 +1259,7 @@ func concurrentIndexStatement(sql string) (bool, error) {
 // schema files. The naming convention is the per-table exemption;
 // ignore_namespaces is the per-namespace one. Each exempt table is logged
 // and returned on the plan so the PR comment discloses what the plan skipped.
-func undeclaredTableDrops(ctx context.Context, pool *pgxpool.Pool, database, namespace string, declared map[string]bool, ignored engine.IgnoredTables, parser ddl.StatementParser) ([]engine.TableChange, []string, []string, error) {
+func undeclaredTableDrops(ctx context.Context, pool *pgxpool.Pool, database, namespace string, declared map[string]bool, declaredReferrers map[string][]string, droppedConstraints map[string]map[string]bool, ignored engine.IgnoredTables, parser ddl.StatementParser) ([]engine.TableChange, []string, []string, error) {
 	// ListManagedTables omits partitions, which follow their parent, and
 	// extension-owned tables, which belong to their extension: no file can
 	// declare either, and the server refuses to drop an extension's table.
@@ -1095,9 +1305,16 @@ func undeclaredTableDrops(ctx context.Context, pool *pgxpool.Pool, database, nam
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("read undeclared table %q: %w", name, err)
 		}
+		m.IncomingForeignKeys = withoutPlannedDrops(namespace, m.IncomingForeignKeys, droppedConstraints)
 		models[name] = m
 		if refused[name], err = tableDropRefusals(ctx, pool, namespace, name); err != nil {
 			return nil, nil, nil, err
+		}
+		// A foreign key a schema file declares references the table after
+		// the plan, whether the key is live, replaced in the plan, or new, so
+		// PostgreSQL would refuse the drop once the plan's other changes ran.
+		if referrers := declaredReferrers[name]; len(referrers) > 0 {
+			refused[name] = append(refused[name], declaredReferenceDropReason(referrers))
 		}
 	}
 	plan := planTableDrops(namespace, models, refused)
@@ -1144,69 +1361,8 @@ func undeclaredTableDrop(namespace, table string, parser ddl.StatementParser) (e
 		Operation:    operation,
 		DDL:          sql,
 		IsUnsafe:     true,
-		UnsafeReason: sanitizeReasonText(fmt.Sprintf("DROP TABLE removes all data from table %q", table)),
+		UnsafeReason: sanitizeReasonText(fmt.Sprintf("statement drops table %s: every row in it is deleted, and reverting the schema file creates the table again empty", quoteName(table))),
 	}, nil
-}
-
-// quoteAll wraps each name in double quotes so a list of identifiers reads
-// unambiguously inside a reason sentence.
-func quoteAll(names []string) []string {
-	quoted := make([]string, len(names))
-	for i, name := range names {
-		quoted[i] = fmt.Sprintf("%q", name)
-	}
-	return quoted
-}
-
-// tableForeignKeys is one table's foreign key constraint names on each side,
-// as the catalog reports them.
-type tableForeignKeys struct {
-	name                      string
-	foreignKeys               []string
-	crossNamespaceForeignKeys []string
-	referencedBy              []string
-}
-
-// foreignKeysFor reads the foreign key constraint names on each side of every
-// named table in the namespace.
-func foreignKeysFor(ctx context.Context, pool *pgxpool.Pool, namespace string, names []string) ([]tableForeignKeys, error) {
-	rows, err := pool.Query(ctx, `
-		SELECT c.relname,
-		       COALESCE((SELECT pg_catalog.array_agg(con.conname ORDER BY con.conname)
-		                 FROM pg_catalog.pg_constraint con
-		                 WHERE con.conrelid OPERATOR(pg_catalog.=) c.oid
-		                   AND con.contype OPERATOR(pg_catalog.=) 'f'), '{}'),
-		       COALESCE((SELECT pg_catalog.array_agg(con.conname ORDER BY con.conname)
-		                 FROM pg_catalog.pg_constraint con
-		                 JOIN pg_catalog.pg_class ref ON ref.oid OPERATOR(pg_catalog.=) con.confrelid
-		                 WHERE con.conrelid OPERATOR(pg_catalog.=) c.oid
-		                   AND con.contype OPERATOR(pg_catalog.=) 'f'
-		                   AND ref.relnamespace OPERATOR(pg_catalog.<>) c.relnamespace), '{}'),
-		       COALESCE((SELECT pg_catalog.array_agg(con.conname ORDER BY con.conname)
-		                 FROM pg_catalog.pg_constraint con
-		                 WHERE con.confrelid OPERATOR(pg_catalog.=) c.oid
-		                   AND con.conrelid OPERATOR(pg_catalog.<>) c.oid
-		                   AND con.contype OPERATOR(pg_catalog.=) 'f'), '{}')
-		FROM pg_catalog.pg_class c
-		JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
-		WHERE n.nspname OPERATOR(pg_catalog.=) $1
-		  AND c.relname OPERATOR(pg_catalog.=) ANY($2::pg_catalog.text[])`, namespace, names)
-	if err != nil {
-		return nil, fmt.Errorf("list foreign keys for declarable tables in namespace %q: %w", namespace, err)
-	}
-	defer rows.Close()
-	keys := make([]tableForeignKeys, 0, len(names))
-	for rows.Next() {
-		var key tableForeignKeys
-		if err := rows.Scan(&key.name, &key.foreignKeys, &key.crossNamespaceForeignKeys, &key.referencedBy); err != nil {
-			return nil, fmt.Errorf("scan foreign keys for declarable table in namespace %q: %w", namespace, err)
-		}
-		keys = append(keys, key)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("read foreign keys for declarable tables in namespace %q: %w", namespace, err)
-	}
-	return keys, nil
 }
 
 func hasExecutableChanges(changes []engine.TableChange) bool {
@@ -1227,7 +1383,7 @@ func blockAbsentTableDependents(changes []engine.TableChange, tiers []preflight.
 		if changes[i].ExecutionMode == "" && tiers[i] != preflight.TierCreateTable {
 			changes[i].ExecutionMode = engine.ExecutionModeBlocked
 			changes[i].ModeReason = sanitizeReasonText(fmt.Sprintf(
-				"table %q does not exist on the target; this statement depends on the statement that creates it — see that statement's verdict", table))
+				"table %s does not exist on the target; this statement depends on the statement that creates it — see that statement's verdict", quoteName(table)))
 		}
 	}
 }
@@ -1241,6 +1397,19 @@ func blockExecutableChanges(changes []engine.TableChange, reason string) {
 			changes[i].ModeReason = reason
 		}
 	}
+}
+
+// logFailedPrivilegeCheck records what a refusal that names something to
+// provision found missing. The refusal shows the grant to run, not the
+// catalog check behind it, so when an operator runs the grant and the next
+// plan refuses again, this line names the check that still failed.
+func logFailedPrivilegeCheck(database string, report pgplan.Report, tier preflight.Tier, err error) {
+	attrs := []any{"database", database, "namespace", report.Schema, "table", report.Table, "tier", tier}
+	if privilegeErr, ok := errors.AsType[*preflight.PrivilegeError](err); ok {
+		slog.Info("PostgreSQL plan blocked: the engine role lacks access the plan needs", append(attrs, "check", privilegeErr.Check)...)
+		return
+	}
+	slog.Info("PostgreSQL plan blocked: the target lacks something the plan needs", append(attrs, "error", err)...)
 }
 
 // blockChangesAtTier marks every still-executable change whose step requires
@@ -1319,15 +1488,15 @@ func singleLine(s string) string {
 
 // executionVerdict maps one planned statement to the verdict the operator
 // reviews. A planner value outside the vocabulary this mapping knows — a plan
-// contract, a disposition, a create shape cause, or a guidance code the planner
-// added after the mapping was written — still renders a blocked placeholder,
+// contract, a disposition, a create shape cause, a refusal reason, or a
+// guidance code the planner added after the mapping was written — still renders a blocked placeholder,
 // and is reported on the verdict so the caller can log it with the
 // identifiers this function does not have.
-func executionVerdict(formatVersion int, statement pgplan.Statement, table string, crossNamespaceForeignKeys []string) stepVerdict {
+func executionVerdict(formatVersion int, statement pgplan.Statement, table string) stepVerdict {
 	if formatVersion != pgplan.FormatVersion {
 		return stepVerdict{
 			mode:         engine.ExecutionModeBlocked,
-			reason:       fmt.Sprintf("statement for table %q has an unrecognized plan contract", table),
+			reason:       fmt.Sprintf("statement for table %s has an unrecognized plan contract", quoteName(table)),
 			unrecognized: &unrecognizedPlannerVocabulary{kind: "plan_contract", value: strconv.Itoa(formatVersion)},
 		}
 	}
@@ -1354,14 +1523,14 @@ func executionVerdict(formatVersion int, statement pgplan.Statement, table strin
 	switch statement.Disposition {
 	case router.DispositionUnavailable:
 		if statement.Backend == router.BackendCopyAndSwap {
-			return blocked(fmt.Sprintf("statement for table %q requires copy-and-swap, which is unavailable", table))
+			return blocked(copyAndSwapRefusalReason(table, statement.Decisions))
 		}
-		return blocked(fmt.Sprintf("statement for table %q requires an execution path SchemaBot's PostgreSQL support does not provide yet", table))
+		return blocked(fmt.Sprintf("statement for table %s requires an execution path SchemaBot's PostgreSQL support does not provide yet", quoteName(table)))
 	case router.DispositionRewriteRequired:
 		if reason, ok := rewriteRequiredReason(statement.Guidance, table); ok {
 			return blocked(reason)
 		}
-		rewrite := blocked(fmt.Sprintf("statement for table %q must be rewritten into a form the engine can execute natively, then re-planned", table))
+		rewrite := blocked(fmt.Sprintf("statement for table %s must be rewritten into a form the engine can execute natively, then re-planned", quoteName(table)))
 		// An absent guidance code leaves the generic sentence as the right
 		// one; only a code the mapping has no sentence for is vocabulary
 		// that moved.
@@ -1370,21 +1539,33 @@ func executionVerdict(formatVersion int, statement pgplan.Statement, table strin
 		}
 		return rewrite
 	case router.DispositionRefuse:
-		if reason, ok := createShapeRefusalReason(statement.Cause, table); ok {
+		if reason, ok := createShapeRefusalReason(statement.Cause, table, statement.Publications); ok {
 			return blocked(reason)
 		}
-		if statement.Cause == "" && statement.Reason == verdict.ReasonDeclarativeForeignKey {
-			return blocked(foreignKeyChangeRefusalReason(statement.Kind, table, crossNamespaceForeignKeys))
+		if statement.Cause == "" && refusedForeignKeyDrop(statement) {
+			reason, unknown := foreignKeyDropRefusalReason(statement, table)
+			refusal := blocked(reason)
+			refusal.unrecognized = unknown
+			return refusal
 		}
 		if statement.Kind == schemadiff.ChangeSetGeneratedExpression {
 			return blocked(generatedExpressionRefusalReason(table))
 		}
-		refused := blocked(fmt.Sprintf("statement for table %q is refused: it cannot be executed safely as written", table))
-		// An absent cause is a refusal from outside the create path and the
-		// generic sentence is the right one; only a cause the mapping has no
-		// sentence for is vocabulary that moved.
-		if statement.Cause != "" {
+		reason, unknown, ok := operationRefusalReason(statement.Decisions, table)
+		if ok {
+			return blocked(reason)
+		}
+		refused := blocked(fmt.Sprintf("statement for table %s is refused: it cannot be executed safely as written", quoteName(table)))
+		// An absent cause is a refusal from outside the create path and an
+		// absent refused decision leaves nothing to name, so the generic
+		// sentence is the right one; only a cause, a refusal reason, or a
+		// dependent fix the mapping has no sentence for is vocabulary that
+		// moved.
+		switch {
+		case statement.Cause != "":
 			refused.unrecognized = &unrecognizedPlannerVocabulary{kind: "create_shape_cause", value: string(statement.Cause)}
+		case unknown != nil:
+			refused.unrecognized = unknown
 		}
 		return refused
 	case router.DispositionExecute:
@@ -1393,20 +1574,20 @@ func executionVerdict(formatVersion int, statement pgplan.Statement, table strin
 		// statement is blocked in SchemaBot's words rather than reported as
 		// vocabulary that moved.
 		if statement.Backend == router.BackendCopyAndSwap {
-			return blocked(fmt.Sprintf("statement for table %q requires copy-and-swap, which SchemaBot's PostgreSQL support does not run yet", table))
+			return blocked(copyAndSwapRefusalReason(table, statement.Decisions))
 		}
 		// Execute on anything but the native route with native steps is a
 		// route or backend this build does not run, or a plan with nothing
 		// to run; the disposition itself is known, so the shape is what the
 		// triager needs to see.
-		verdict := blocked(fmt.Sprintf("statement for table %q has an unrecognized planner verdict", table))
+		verdict := blocked(fmt.Sprintf("statement for table %s has an unrecognized planner verdict", quoteName(table)))
 		verdict.unrecognized = &unrecognizedPlannerVocabulary{
 			kind:  "execute_shape",
 			value: fmt.Sprintf("route=%s backend=%s steps=%d", statement.Route, statement.Backend, len(statement.ExecSQL)),
 		}
 		return verdict
 	default:
-		verdict := blocked(fmt.Sprintf("statement for table %q has an unrecognized planner verdict", table))
+		verdict := blocked(fmt.Sprintf("statement for table %s has an unrecognized planner verdict", quoteName(table)))
 		verdict.unrecognized = &unrecognizedPlannerVocabulary{kind: "disposition", value: string(statement.Disposition)}
 		return verdict
 	}
@@ -1417,20 +1598,63 @@ func executionVerdict(formatVersion int, statement pgplan.Statement, table strin
 // statement's steps one at a time, each in its own transaction, and it runs a
 // partitioned index build's one step through pg-sprite's partition-by-partition
 // build, so either contract, or no steps at all, leaves the verdict to the
-// disposition and reports ok. A contract this build does not know is a blocked
-// verdict reported as vocabulary that moved, so the caller logs it: running
-// its steps one at a time may not be what the contract asks for.
+// disposition and reports ok. A blocking index drop runs only when the operator
+// accepts a lock on the whole partition tree, which SchemaBot has no way to
+// accept, so it is blocked with its remedy. A contract this build does not know
+// is a blocked verdict reported as vocabulary that moved, so the caller logs
+// it: running its steps one at a time may not be what the contract asks for.
 func executionContractVerdict(execution planner.Execution, table string) (stepVerdict, bool) {
 	switch execution {
 	case "", planner.ExecutionAutocommit, planner.ExecutionPartitionedIndexBuild:
 		return stepVerdict{}, true
+	case planner.ExecutionBlockingIndexDrop:
+		return stepVerdict{
+			mode:   engine.ExecutionModeBlocked,
+			reason: blockingIndexDropReason(table),
+		}, false
+	case planner.ExecutionPartitionedKeyBuild:
+		return stepVerdict{
+			mode:   engine.ExecutionModeBlocked,
+			reason: partitionedKeyBuildReason(table),
+		}, false
+	case planner.ExecutionPartitionedForeignKeyBuild:
+		return stepVerdict{
+			mode:   engine.ExecutionModeBlocked,
+			reason: partitionedForeignKeyBuildReason(table),
+		}, false
 	default:
 		return stepVerdict{
 			mode:         engine.ExecutionModeBlocked,
-			reason:       fmt.Sprintf("statement for table %q has an unrecognized planner verdict", table),
+			reason:       fmt.Sprintf("statement for table %s has an unrecognized planner verdict", quoteName(table)),
 			unrecognized: &unrecognizedPlannerVocabulary{kind: "execution", value: string(execution)},
 		}, false
 	}
+}
+
+// blockingIndexDropReason is the sentence for dropping an index of a
+// partitioned table. PostgreSQL cannot drop that index concurrently, so the
+// drop blocks reads and writes on the table and every partition until it
+// finishes.
+func blockingIndexDropReason(table string) string {
+	return fmt.Sprintf("statement for table %s drops an index of a partitioned table, which PostgreSQL cannot do without blocking reads and writes on the table and every partition until it finishes; drop the index outside SchemaBot when that lock is acceptable, then re-plan", quoteName(table))
+}
+
+// partitionedKeyBuildReason is the sentence for adding a primary key or
+// unique constraint to a partitioned table. Only the engine's partition by
+// partition build adds it online, and SchemaBot does not run that build, so
+// the step is blocked rather than run as written, which would build every
+// partition's index while reads and writes on the whole tree wait.
+func partitionedKeyBuildReason(table string) string {
+	return fmt.Sprintf("statement for table %s adds a primary key or unique constraint to a partitioned table, which SchemaBot cannot yet add without blocking reads and writes on the table and every partition while each partition's index builds; add the key outside SchemaBot, then re-plan", quoteName(table))
+}
+
+// partitionedForeignKeyBuildReason is the sentence for adding a foreign key
+// to a partitioned table on a server that cannot add it NOT VALID. Only the
+// engine's partition by partition build adds it online, and SchemaBot does
+// not run that build, so the step is blocked rather than run as written,
+// which would validate every partition while writes to the whole tree wait.
+func partitionedForeignKeyBuildReason(table string) string {
+	return fmt.Sprintf("statement for table %s adds a foreign key to a partitioned table, which SchemaBot cannot yet add on this PostgreSQL version without blocking writes to the table and every partition while each partition is checked; add the foreign key outside SchemaBot, then re-plan", quoteName(table))
 }
 
 // partitionedIndexShapeVerdict runs the partitioned index build's own shape
@@ -1442,7 +1666,7 @@ func partitionedIndexShapeVerdict(execSQL []string, table string) (stepVerdict, 
 	if len(execSQL) != 1 {
 		return stepVerdict{
 			mode:         engine.ExecutionModeBlocked,
-			reason:       fmt.Sprintf("statement for table %q has an unrecognized planner verdict", table),
+			reason:       fmt.Sprintf("statement for table %s has an unrecognized planner verdict", quoteName(table)),
 			unrecognized: &unrecognizedPlannerVocabulary{kind: "partitioned_index_build_steps", value: strconv.Itoa(len(execSQL))},
 		}, false
 	}
@@ -1451,11 +1675,11 @@ func partitionedIndexShapeVerdict(execSQL []string, table string) (stepVerdict, 
 		return stepVerdict{}, true
 	}
 	if r := classifyRefusal(err, table); r != nil {
-		return stepVerdict{mode: engine.ExecutionModeBlocked, reason: fmt.Sprintf("statement for table %q: %s", table, r.detail)}, false
+		return stepVerdict{mode: engine.ExecutionModeBlocked, reason: fmt.Sprintf("statement for table %s: %s", quoteName(table), r.detail)}, false
 	}
 	return stepVerdict{
 		mode:   engine.ExecutionModeBlocked,
-		reason: fmt.Sprintf("statement for table %q builds an index on a partitioned table in a shape SchemaBot's PostgreSQL support does not run", table),
+		reason: fmt.Sprintf("statement for table %s builds an index on a partitioned table in a shape SchemaBot's PostgreSQL support does not run", quoteName(table)),
 	}, false
 }
 
@@ -1467,7 +1691,7 @@ func partitionedIndexShapeVerdict(execSQL []string, table string) (stepVerdict, 
 // engine's: pgstatement.ParseDesired refuses CONCURRENTLY and every statement
 // kind other than CREATE TABLE and CREATE INDEX before a plan exists, so
 // through planSchemas those shapes fail parsing rather than reaching a verdict.
-func createShapeRefusalReason(cause executor.CreateShapeCause, table string) (string, bool) {
+func createShapeRefusalReason(cause executor.CreateShapeCause, table string, publications []string) (string, bool) {
 	var reason string
 	switch cause {
 	case executor.CreateShapePartitionOf:
@@ -1486,14 +1710,28 @@ func createShapeRefusalReason(cause executor.CreateShapeCause, table string) (st
 		reason = "declares the same relation name more than once; give every table, index, constraint, and sequence a unique name"
 	case executor.CreateShapeMultipleOperations:
 		reason = "contains multiple create operations in one statement; split them into separate CREATE TABLE or CREATE INDEX statements"
-	case executor.CreateShapeForeignKey:
-		reason = "declares a foreign key, which SchemaBot plans but does not apply on PostgreSQL yet; leave the foreign key out of the schema file to create the table, then add the foreign key outside SchemaBot and back to the file"
 	case executor.CreateShapeUnsupportedKind:
 		reason = "uses a statement kind SchemaBot's PostgreSQL create path does not support; use CREATE TABLE or CREATE INDEX, or create the object outside SchemaBot"
+	case executor.CreateShapePublishedWithoutKey:
+		reason = fmt.Sprintf("declares no primary key, and %s its updates or deletes, so each published UPDATE or DELETE on it would fail; add a primary key to its CREATE TABLE", publishersOf(publications))
 	default:
 		return "", false
 	}
-	return fmt.Sprintf("statement for table %q %s", table, reason), true
+	return fmt.Sprintf("statement for table %s %s", quoteName(table), reason), true
+}
+
+// publishersOf names the publications that would publish a new table, as
+// the subject of a sentence about it. A plan from an engine that does not
+// name them still gets a true sentence.
+func publishersOf(publications []string) string {
+	if len(publications) == 0 {
+		return "a publication on the target would publish"
+	}
+	quoted := make([]string, len(publications))
+	for i, name := range publications {
+		quoted[i] = quoteName(name)
+	}
+	return planner.DependentsPhrase("publication", "publications", quoted) + " would publish"
 }
 
 // rebuildWithoutIntegerKeyReason is the sentence for a change that needs a
@@ -1553,34 +1791,74 @@ func rewriteRequiredReason(guidance suggest.Guidance, table string) (string, boo
 	default:
 		return "", false
 	}
-	return fmt.Sprintf("statement for table %q %s", table, reason), true
+	return fmt.Sprintf("statement for table %s %s", quoteName(table), reason), true
 }
 
-// foreignKeyChangeRefusalReason renders the planner's refusal of a
-// foreign-key change on a live table. The plan shows the change so it can be
-// reviewed, but the engine does not run it, so the operator runs it
-// themselves. A blocked step blocks the whole plan, so an added foreign key
-// whose column the same plan adds cannot be run on its own: the remedy has
-// the rest of the plan applied first, without the foreign key. A dropped
-// foreign key is usually one the file left out rather than one the operator
-// means to remove, so its remedy offers declaring it first, which plans no
-// change and keeps the constraint. A foreign key into another namespace
-// cannot be declared, so when the table carries any, the remedy names them
-// and says removal is the only way forward for those.
-func foreignKeyChangeRefusalReason(kind schemadiff.ChangeKind, table string, crossNamespaceForeignKeys []string) string {
-	const unsupported = "which SchemaBot plans but does not apply on PostgreSQL yet"
-	switch kind {
-	case schemadiff.ChangeAddForeignKey:
-		return fmt.Sprintf("statement for table %q adds a foreign key, %s; leave the foreign key out of the schema file to apply the rest of the plan, then run this statement outside SchemaBot and add the foreign key back to the file", table, unsupported)
-	case schemadiff.ChangeDropForeignKey:
-		reason := fmt.Sprintf("statement for table %q drops a foreign key, %s; to keep the foreign key, declare it in the schema file and re-plan; to remove it, run this statement outside SchemaBot, then re-plan", table, unsupported)
-		if len(crossNamespaceForeignKeys) > 0 {
-			reason += fmt.Sprintf("; foreign key constraint(s) %s reference another namespace and cannot be declared, so the plan stays blocked until they are removed through a separately reviewed process",
-				strings.Join(quoteAll(crossNamespaceForeignKeys), ", "))
-		}
-		return reason
+// quoteAll wraps each name in double quotes so a list of identifiers reads
+// unambiguously inside a reason sentence.
+func quoteAll(names []string) []string {
+	quoted := make([]string, len(names))
+	for i, name := range names {
+		quoted[i] = quoteName(name)
 	}
-	return fmt.Sprintf("statement for table %q changes a foreign key, %s; leave the change out of the schema file to apply the rest of the plan, then run this statement outside SchemaBot and put the change back in the file", table, unsupported)
+	return quoted
+}
+
+// refusedForeignKeyDrop reports a foreign-key drop the planner refuses. Every
+// other foreign-key drop runs as a destructive, checked DROP CONSTRAINT.
+func refusedForeignKeyDrop(statement pgplan.Statement) bool {
+	return statement.Kind == schemadiff.ChangeDropForeignKey && statement.Reason == verdict.ReasonDeclarativeForeignKey
+}
+
+// foreignKeyDropRefusalReason renders the planner's refusal of a foreign-key
+// drop, which the plan shows for review and the engine does not run. The
+// planner names the cause, and each cause has its own way forward. A key a
+// schema file cannot declare is planned as a drop whatever the file says, so
+// it can only be removed outside SchemaBot. A key changed under the same name
+// would be dropped before its new definition is added, leaving writes checked
+// against no key in between, so the remedy declares the change under a new
+// name, which adds and validates the new key before the old one is dropped.
+// A plan that also retypes a column, or drops one beside an added column that
+// may rewrite the table, runs its drops first, so a new name does not help
+// there; the column change goes in its own pull request first. A cause this
+// build does not know is returned for the caller to log, with a
+// sentence that is true for every cause.
+func foreignKeyDropRefusalReason(statement pgplan.Statement, table string) (string, *unrecognizedPlannerVocabulary) {
+	key := droppedForeignKey(statement)
+	switch statement.RefusalCause {
+	case verdict.CauseUndeclarableForeignKey:
+		return fmt.Sprintf("statement for table %s drops %s, which a schema file cannot declare because it references another namespace or references its own table through a standalone unique index, so SchemaBot does not drop it; the plan stays blocked until the key is removed outside SchemaBot through a separately reviewed process", quoteName(table), key), nil
+	case verdict.CauseChangedForeignKey:
+		return fmt.Sprintf("statement for table %s drops %s before the plan adds its changed definition under the same name, so writes in between would be checked against no foreign key; SchemaBot does not apply it, so declare the changed key under a new name and re-plan, and the new key is added and validated before the old one is dropped", quoteName(table), key), nil
+	case verdict.CauseColumnFirstForeignKey:
+		return fmt.Sprintf("statement for table %s drops %s in a plan that also drops or changes the type of a column on the table, and such a plan runs its drops first, so writes would be checked against no foreign key until the plan's new one is in place; SchemaBot does not apply it, so make the column change in its own pull request, then the foreign key change", quoteName(table), key), nil
+	default:
+		return fmt.Sprintf("statement for table %s drops %s, which SchemaBot does not apply; if the file changes the key, declare the changed key under a new name and re-plan, otherwise the plan stays blocked until the key is removed outside SchemaBot through a separately reviewed process", quoteName(table), key),
+			&unrecognizedPlannerVocabulary{kind: "refusal_cause", value: string(statement.RefusalCause)}
+	}
+}
+
+// droppedForeignKey names the key a refused drop removes, or "a foreign key"
+// when the planner left no record of it.
+func droppedForeignKey(statement pgplan.Statement) string {
+	if statement.Drops != nil && statement.Drops.Name != "" {
+		return fmt.Sprintf("foreign key %s", quoteName(statement.Drops.Name))
+	}
+	return "a foreign key"
+}
+
+// copyAndSwapRefusalReason refuses a statement only a full copy of the table
+// can run. Whether the planning library has that route open or not, SchemaBot
+// does not drive it, so both read the same and name the two ways forward. A
+// stored generated column has no batched alternative, since only PostgreSQL
+// writes its values, so it gets its own sentence.
+func copyAndSwapRefusalReason(table string, decisions []planner.Decision) string {
+	if slices.ContainsFunc(decisions, func(d planner.Decision) bool { return d.Reason == planner.ReasonGeneratedStored }) {
+		return fmt.Sprintf("statement for table %s adds a stored generated column, which computes every row while a lock blocks reads and writes, and SchemaBot's PostgreSQL support does not run that yet; "+
+			"add the column outside SchemaBot through a separately reviewed process, then plan again", quoteName(table))
+	}
+	return fmt.Sprintf("statement for table %s: the change needs a full copy of the table, which SchemaBot's PostgreSQL support does not run yet; "+
+		"reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot", quoteName(table))
 }
 
 // generatedExpressionRefusalReason renders the planner's refusal of a changed
@@ -1592,14 +1870,151 @@ func foreignKeyChangeRefusalReason(kind schemadiff.ChangeKind, table string, cro
 // blocks the whole plan, and a new expression may use a column the same plan
 // adds, so changing it has the rest of the plan applied first.
 func generatedExpressionRefusalReason(table string) string {
-	return fmt.Sprintf("statement for table %q changes a stored generated column's expression, which rewrites every row under a lock that blocks reads and writes, so SchemaBot does not apply it; to keep the live expression, declare it in the schema file and re-plan; to change it, declare the live expression to apply the rest of the plan first, then run this statement (PostgreSQL 17 or later) outside SchemaBot through a separately reviewed process and put the new expression back in the file", table)
+	return fmt.Sprintf("statement for table %s changes a stored generated column's expression, which rewrites every row under a lock that blocks reads and writes, so SchemaBot does not apply it; to keep the live expression, declare it in the schema file and re-plan; to change it, declare the live expression to apply the rest of the plan first, then run this statement (PostgreSQL 17 or later) outside SchemaBot through a separately reviewed process and put the new expression back in the file", quoteName(table))
 }
 
-func destructiveReason(destructive bool, table string) string {
-	if !destructive {
+// destructiveReason is the reviewer-facing reason a destructive step needs
+// --allow-unsafe. It names what the step removes and what that costs, so a
+// reviewer can tell a dropped column's lost values from a swapped index. The
+// drop that completes a replacement names the index that replaces it: the old
+// object goes only while the new definition is built and valid, so what the
+// reviewer accepts is that the old definition stops applying, not that the
+// table loses it. addsColumn reports that the table's plan also adds a
+// column, which beside a dropped column is how a rename in the schema file
+// plans.
+//
+// The comment renders each "; "-separated part of a reason as its own
+// finding, so a reason is written as one finding and the identifiers in it
+// cannot split it.
+func destructiveReason(statement pgplan.Statement, table string, addsColumn bool) string {
+	if !statement.Destructive {
 		return ""
 	}
-	return fmt.Sprintf("statement removes live structure from table %q", table)
+	dropped := statement.Drops
+	if dropped == nil {
+		return fmt.Sprintf("statement removes live structure from table %s", findingName(table))
+	}
+	name := dropped.Name
+	if statement.ReplacedBy != "" {
+		noun := "index"
+		if dropped.Kind == schemadiff.DroppedConstraint {
+			noun = "constraint"
+		}
+		return fmt.Sprintf("statement replaces %s %s on table %s with the definition built as %s: the old %s is dropped only while that index is valid, and from then on its old definition no longer applies",
+			noun, findingName(name), findingName(table), findingName(statement.ReplacedBy), noun)
+	}
+	if replacesConstraintInPlace(statement) {
+		return inPlaceReplacementReason(statement, name, table)
+	}
+	switch dropped.Kind {
+	case schemadiff.DroppedColumn:
+		reason := fmt.Sprintf("statement drops column %s from table %s: its values are deleted, and reverting the schema file does not bring them back", findingName(name), findingName(table))
+		reason += droppedDependents(dropped.Dependents)
+		if addsColumn {
+			reason += ". This plan also adds a column to the table, and SchemaBot does not rename columns. To rename one, add the new column, copy the values into it, and drop the old column in a later change"
+		}
+		return reason
+	case schemadiff.DroppedNotNull:
+		return fmt.Sprintf("statement lets column %s of table %s hold NULL: once NULLs are written, making it NOT NULL again means fixing those rows first", findingName(name), findingName(table))
+	case schemadiff.DroppedConstraint:
+		return droppedConstraintReason(name, table, dropped.Definition)
+	case schemadiff.DroppedIndex:
+		if strings.HasPrefix(dropped.Definition, "CREATE UNIQUE INDEX ") {
+			return fmt.Sprintf("statement drops unique index %s from table %s: rows written after the drop can repeat the values it keeps unique, and building it again fails once any do", findingName(name), findingName(table))
+		}
+		return fmt.Sprintf("statement drops index %s from table %s: queries that use it lose it, and putting it back means building it again", findingName(name), findingName(table))
+	default:
+		return fmt.Sprintf("statement removes live structure from table %s", findingName(table))
+	}
+}
+
+// replacesConstraintInPlace reports a statement that drops a constraint and
+// adds its new definition under the same name in one ALTER TABLE, which is
+// how pg-sprite replaces a changed constraint in place: the statement's kind
+// is the add, and what it drops is the old definition. A foreign key and any
+// other constraint are classified apart only for routing; both are the same
+// in-place replacement here.
+func replacesConstraintInPlace(statement pgplan.Statement) bool {
+	if statement.Drops == nil || statement.Drops.Kind != schemadiff.DroppedConstraint {
+		return false
+	}
+	return statement.Kind == schemadiff.ChangeAddConstraint || statement.Kind == schemadiff.ChangeAddForeignKey
+}
+
+// inPlaceReplacementReason is the reason for a constraint replaced in place.
+// The table holds the constraint at every moment, so what the reviewer
+// accepts is that the old definition stops applying. A primary key or unique
+// constraint takes over an index built beforehand under a temporary name; a
+// CHECK or foreign key is added NOT VALID, and the step after it checks the
+// existing rows against the new definition.
+func inPlaceReplacementReason(statement pgplan.Statement, name, table string) string {
+	if statement.Adopts != nil {
+		return fmt.Sprintf("statement replaces constraint %s on table %s with the index built as %s, dropping the old definition in the same step that attaches the new one: the table keeps the constraint throughout, and from then on its old definition no longer applies",
+			findingName(name), findingName(table), findingName(statement.Adopts.Index))
+	}
+	return fmt.Sprintf("statement replaces constraint %s on table %s, dropping the old definition in the same step that adds the new one: every write is checked against one of them, the next step checks existing rows against the new one, and from then on the old definition no longer applies",
+		findingName(name), findingName(table))
+}
+
+// droppedConstraintReason is the reason for a constraint the plan drops
+// without replacing. It says which rule stops being checked by quoting the
+// definition PostgreSQL decompiles for it, whose leading keyword tells a
+// primary key, a unique constraint, a foreign key, and a CHECK apart.
+func droppedConstraintReason(name, table, definition string) string {
+	if definition == "" {
+		return fmt.Sprintf("statement drops constraint %s from table %s: rows written after the drop are not checked against it", findingName(name), findingName(table))
+	}
+	def := oneFinding(sanitizeStatementText(definition))
+	switch {
+	case strings.HasPrefix(definition, "PRIMARY KEY "):
+		return fmt.Sprintf("statement drops primary key %s from table %s: rows written after the drop are not checked against %s, so they can repeat its values, and while the table is in a publication that replicates updates and deletes, those fail until the table has another replica identity", findingName(name), findingName(table), def)
+	case strings.HasPrefix(definition, "UNIQUE "):
+		return fmt.Sprintf("statement drops unique constraint %s from table %s: rows written after the drop are not checked against %s, so they can repeat its values, and adding it back fails once any do", findingName(name), findingName(table), def)
+	case strings.HasPrefix(definition, "FOREIGN KEY "):
+		return fmt.Sprintf("statement drops foreign key %s from table %s: rows written after the drop are not checked against %s, so they can point at rows that do not exist", findingName(name), findingName(table), def)
+	case strings.HasPrefix(definition, "CHECK "):
+		return fmt.Sprintf("statement drops check constraint %s from table %s: rows written after the drop are not checked against %s", findingName(name), findingName(table), def)
+	default:
+		return fmt.Sprintf("statement drops constraint %s from table %s: rows written after the drop are not checked against %s", findingName(name), findingName(table), def)
+	}
+}
+
+// maxNamedDependents is how many of a dropped column's dependent objects
+// its reason names one by one before it counts the rest, so a column many
+// objects depend on still renders as one readable finding.
+const maxNamedDependents = 3
+
+// droppedDependents is one sentence per object that goes with a dropped
+// column, up to maxNamedDependents, each quoting the entry pg-sprite renders
+// for it ([schemadiff.Dependent.String]) whole, and then a count of the rest.
+// The entry is not split into a name and a definition: an object's name can
+// hold the separator between them, so a split could name the wrong object.
+func droppedDependents(dependents []string) string {
+	var b strings.Builder
+	for _, d := range dependents[:min(len(dependents), maxNamedDependents)] {
+		b.WriteString(". It also drops ")
+		b.WriteString(oneFinding(sanitizeStatementText(d)))
+	}
+	switch rest := len(dependents) - maxNamedDependents; {
+	case rest == 1:
+		b.WriteString(", and 1 more object")
+	case rest > 1:
+		fmt.Fprintf(&b, ", and %d more objects", rest)
+	}
+	return b.String()
+}
+
+// oneFinding is s on one line with the finding separator neutralized, so an
+// identifier quoted in an unsafe reason cannot split it into two findings.
+func oneFinding(s string) string {
+	return strings.ReplaceAll(singleLine(s), "; ", ", ")
+}
+
+// findingName is quoteName for an identifier inside an unsafe reason: the
+// name keeps every character quoteName renders, escapes included, and only
+// the finding separator is neutralized so the name cannot split the reason.
+func findingName(name string) string {
+	return strings.ReplaceAll(quoteName(name), "; ", ", ")
 }
 
 func sortedKeys[V any](values map[string]V) []string {
@@ -1617,9 +2032,11 @@ func sortedKeys[V any](values map[string]V) []string {
 // goroutine of this process with nothing to provision first, and the tracked
 // progress is claimed under the engine mutex before Apply returns. Because
 // progress is tracked per apply, a second apply on the same target cannot
-// displace a running one's entry, so the only ways an entry disappears are
-// Drain and the retirement of an already-terminal entry — neither of which can
-// erase work still in flight. A pending progress report for a task a driver
+// displace a running one's entry: an apply under another key leaves it alone,
+// and an apply under the same key waits for the running one to exit before it
+// claims anything. So the only ways an entry disappears are Drain and the
+// retirement of an already-terminal entry — neither of which can erase work
+// still in flight. A pending progress report for a task a driver
 // believes is in flight is therefore conclusive rather than a phase to wait out.
 func (e *Engine) RegistersWorkSynchronously() bool {
 	return true
@@ -1705,26 +2122,27 @@ func applyGoroutineExited(tracked *trackedApply) bool {
 }
 
 // HaltForShutdown brings this instance's in-flight concurrent index builds
-// down so the process can exit without leaving them running on the target
-// under a lease nobody renews. A concurrent build has no checkpoint: halting
-// it cancels the statement, and the invalid index it leaves is what the next
-// driver to claim the apply meets as abandoned debris and recovers before its
-// own build. Plain DDL is left to finish — its statements are bounded by
-// their own lock and statement timeouts, and interrupting a create set
-// mid-sequence would leave a committed prefix no later drive can complete.
+// and constraint validations down so the process can exit without leaving
+// them running on the target under a lease nobody renews. Neither has a
+// checkpoint: halting one cancels the statement. The invalid index a build
+// leaves is what the next driver to claim the apply meets as abandoned debris
+// and recovers before its own build; a cancelled validation rolls back and
+// leaves the constraint NOT VALID, still checking new writes, for the next
+// driver to validate. Plain DDL is left to finish — its statements are
+// bounded by their own lock and statement timeouts, and interrupting a create
+// set mid-sequence would leave a committed prefix no later drive can complete.
 //
 // This is not an operator cancel: no cancel is recorded on the tracked
-// applies, so the outcome the drive publishes for a halted build is the
-// failure its leftover index describes, and the apply stays active for
-// another driver to claim. The wait is bounded by ctx so a build that will
+// applies, so the outcome the drive publishes for halted work is a retryable
+// failure, and the apply stays active for another driver to claim. The wait is bounded by ctx so a build that will
 // not come down reports that the target may still be held instead of holding
 // shutdown open.
 func (e *Engine) HaltForShutdown(ctx context.Context) error {
 	e.mu.Lock()
-	halted := e.cancelIndexBuildsLocked(func(*trackedApply) bool { return true })
+	halted := e.haltLongRunningWorkLocked(func(*trackedApply) bool { return true })
 	e.mu.Unlock()
 	if halted > 0 {
-		slog.Info("PostgreSQL engine halting index builds for shutdown", "builds", halted)
+		slog.Info("PostgreSQL engine halting index builds and constraint validations for shutdown", "applies", halted)
 	}
 
 	// Wait off the calling goroutine so work that will not come down bounds
@@ -1749,7 +2167,7 @@ func (e *Engine) HaltForShutdown(ctx context.Context) error {
 func (e *Engine) HaltWorkOwnedBy(ctx context.Context, owner string) error {
 	e.mu.Lock()
 	owned := func(tracked *trackedApply) bool { return tracked.owner == owner }
-	halted := e.cancelIndexBuildsLocked(owned)
+	halted := e.haltLongRunningWorkLocked(owned)
 	var pending []chan struct{}
 	for _, tracked := range e.progress {
 		if owned(tracked) {
@@ -1758,7 +2176,7 @@ func (e *Engine) HaltWorkOwnedBy(ctx context.Context, owner string) error {
 	}
 	e.mu.Unlock()
 	if halted > 0 {
-		slog.Info("PostgreSQL engine halting the index builds a drive started as it returns", "builds", halted)
+		slog.Info("PostgreSQL engine halting the index builds and constraint validations a drive started as it returns", "applies", halted)
 	}
 
 	for _, done := range pending {
@@ -1771,12 +2189,13 @@ func (e *Engine) HaltWorkOwnedBy(ctx context.Context, owner string) error {
 	return nil
 }
 
-// cancelIndexBuildsLocked ends the running index builds that
-// selected picks and returns how many it ended. The caller holds e.mu.
-func (e *Engine) cancelIndexBuildsLocked(selected func(*trackedApply) bool) int {
+// haltLongRunningWorkLocked ends the running index builds and constraint
+// validations that selected picks and returns how many it ended. The caller
+// holds e.mu.
+func (e *Engine) haltLongRunningWorkLocked(selected func(*trackedApply) bool) int {
 	halted := 0
 	for _, tracked := range e.progress {
-		if selected(tracked) && tracked.cancellableBuild && !tracked.result.State.IsTerminal() && tracked.cancelApply != nil {
+		if selected(tracked) && tracked.haltable && !tracked.result.State.IsTerminal() && tracked.cancelApply != nil {
 			tracked.cancelApply()
 			halted++
 		}
@@ -1784,12 +2203,17 @@ func (e *Engine) cancelIndexBuildsLocked(selected func(*trackedApply) bool) int 
 	return halted
 }
 
+// stopUnsupportedReason is why PostgreSQL declines a stop that reaches the
+// engine. The control plane refuses a stop before recording it, with the
+// command to use instead, so this is the record for a stop that got past it.
+const stopUnsupportedReason = "PostgreSQL can't pause a schema change: an index build has no point to resume from, and other statements commit or fail on their own"
+
 // Stop declines: a concurrent index build has no resumable midpoint, so stop
 // would be a permanent cancel under a misleading name. Other PostgreSQL DDL
 // also has no engine phase to pause. The typed decline lets the control path
 // resolve a durable stop request terminally instead of retrying it.
 func (e *Engine) Stop(ctx context.Context, req *engine.ControlRequest) (*engine.ControlResult, error) {
-	return nil, engine.NewUnsupportedOperationError("stop is not supported for PostgreSQL schema changes: concurrent index builds have no resumable midpoint, and other statements commit or fail on their own")
+	return nil, engine.NewUnsupportedOperationError(stopUnsupportedReason)
 }
 
 // Start declines: PostgreSQL schema changes cannot be stopped, so there is
