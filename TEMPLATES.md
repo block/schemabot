@@ -627,6 +627,38 @@ schemabot apply -e staging
 </details>
 
 <details>
+<summary><a name="postgres-plan-catalogonly-change"></a><strong>Postgres Plan (Catalog-only Change)</strong></summary>
+
+
+## Schema Change Plan — Staging
+
+**Database**: `testapp` | **Type**: `PostgreSQL`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+#### Schema Name: `app`
+```sql
+-- changes the catalog only; no table rewrite
+ALTER TABLE app.orders ADD COLUMN note text;
+```
+
+```sql
+CREATE INDEX CONCURRENTLY orders_note_idx ON app.orders USING btree (note);
+```
+
+📋 **Plan**: **1** table to alter, **1** index to create
+
+
+---
+
+▶️ **To apply**, comment:
+```
+schemabot apply -e staging
+```
+
+</details>
+
+<details>
 <summary><a name="mysql-plan-ignore-tables"></a><strong>MySQL Plan (Ignore Tables)</strong></summary>
 
 
@@ -969,7 +1001,7 @@ ALTER TABLE orders ADD COLUMN notes text;
 
 ⛔ **Cannot apply**: 1 change the engine refuses to execute
 - `users`: adds a column together with a constraint, which builds or checks the constraint while the table is locked; add the column without the constraint and apply it, then add the constraint with a name as its own change
-  - the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a native-safe apply, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again
+  - the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again
 
 An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
 
@@ -1410,7 +1442,7 @@ ALTER TABLE orders ADD COLUMN notes text;
 
 **⛔ Apply rejected**: 1 planned change the engine refuses to execute
 - `users`: adds a column together with a constraint, which builds or checks the constraint while the table is locked; add the column without the constraint and apply it, then add the constraint with a name as its own change
-  - the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a native-safe apply, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again
+  - the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again
 
 Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
 
@@ -4267,7 +4299,7 @@ Options: ⏸️ Defer Cutover
 📋 Plan: 1 table to alter
 
 ⛔ Cannot apply: 4 changes the engine refuses to execute
-  - events (4 steps): the table is 1.4 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a native-safe apply, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again
+  - events (4 steps): the table is 1.4 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again
 
 An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
 

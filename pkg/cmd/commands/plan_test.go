@@ -696,6 +696,22 @@ func TestWriteSQLChanges(t *testing.T) {
 	assert.Contains(t, plainOutput, "DROP TABLE", "Expected DROP TABLE DDL")
 }
 
+// The CLI plan labels a change the engine proved touches only the catalog
+// with the words the plan comment uses, above its DDL, and leaves the rest
+// unlabelled.
+func TestWriteSQLChangesLabelsCatalogOnly(t *testing.T) {
+	changes := []templates.DDLChange{
+		{ChangeType: "ALTER", TableName: "orders", DDL: "ALTER TABLE orders ALTER COLUMN note SET DEFAULT ''", CatalogOnly: true},
+		{ChangeType: "ALTER", TableName: "users", DDL: "ALTER TABLE users ALTER COLUMN name TYPE varchar(20)"},
+	}
+	output := stripAnsi(captureStdout(func() {
+		templates.WriteSQLChanges(changes, schema.DialectPostgres)
+	}))
+
+	assert.Contains(t, output, "     ~ orders\n       -- changes the catalog only; no table rewrite\n       ALTER TABLE orders")
+	assert.Equal(t, 1, strings.Count(output, "-- changes the catalog only"), output)
+}
+
 // The plan summary counts tables, not statements: the rows here name distinct
 // tables so each one is a table to create, alter, or drop.
 func TestWritePlanSummary(t *testing.T) {

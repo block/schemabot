@@ -107,6 +107,10 @@ type DDLChange struct {
 	Namespace string
 	TableName string
 	DDL       string
+	// CatalogOnly marks a change the engine proved touches only the catalog,
+	// labelled above its DDL so a reader can tell it costs the same at any
+	// table size.
+	CatalogOnly bool
 }
 
 // NamespaceChange groups DDL and VSchema changes for a single namespace (keyspace/schema).
@@ -257,6 +261,9 @@ func WriteSQLChanges(changes []DDLChange, dialect schema.Dialect) {
 	for _, change := range combined {
 		// Table name line: "     ~ tablename:"
 		fmt.Printf(indentTable+"%s%s\n", progressSymbol(change.ChangeType), change.TableName)
+		if change.CatalogOnly {
+			fmt.Println(indentContent + ANSIDim + presentation.CatalogOnlyLabel + ANSIReset)
+		}
 		// DDL uses the target dialect; only MySQL statements are combined.
 		fmt.Print(formatProgressDDLForDialect(dialect, change.DDL))
 		fmt.Println()

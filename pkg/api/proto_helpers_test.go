@@ -562,3 +562,12 @@ func TestTableChangeResponseCarriesCollationChanges(t *testing.T) {
 	assert.Equal(t, want, fromProto.CollationChanges, "from proto")
 	assert.Equal(t, want, fromStorage.CollationChanges, "from storage")
 }
+
+// A plan response labels a catalog-only change whether it was planned just
+// now or read back from storage.
+func TestTableChangeResponseCarriesCatalogOnly(t *testing.T) {
+	fromProto := tableChangeResponseFromProto(&ternv1.TableChange{TableName: "orders", CatalogOnly: true})
+	fromStorage := tableChangeResponseFromStorage(storage.TableChange{Table: "orders", CatalogOnly: true})
+	assert.True(t, fromProto.CatalogOnly, "from proto")
+	assert.True(t, fromStorage.CatalogOnly, "from storage")
+}

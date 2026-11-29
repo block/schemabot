@@ -1755,6 +1755,17 @@ func shardDDLByTable(shards []*apitypes.ShardPlanResponse) map[planTableRef][]st
 	return byTable
 }
 
+// markCatalogOnly records statement as catalog-only on ks when labeled.
+func markCatalogOnly(ks *templates.KeyspaceChangeData, statement string, labeled bool) {
+	if !labeled {
+		return
+	}
+	if ks.CatalogOnly == nil {
+		ks.CatalogOnly = make(map[string]bool)
+	}
+	ks.CatalogOnly[statement] = true
+}
+
 // planCollationChanges lists the collation changes the engine reported for a
 // namespace's table changes, in plan order.
 func planCollationChanges(sc *apitypes.SchemaChangeResponse) []templates.CollationChangeData {
@@ -1924,6 +1935,7 @@ func buildPlanCommentData(schema *ghclient.SchemaRequestResult, planResp *apityp
 		ksData.CollationChanges = planCollationChanges(sc)
 		for _, t := range sc.TableChanges {
 			ksData.Statements = append(ksData.Statements, t.DDL)
+			markCatalogOnly(&ksData, t.DDL, t.LabeledCatalogOnly())
 		}
 		setNamespaceWork(&ksData, sc)
 		data.Changes = append(data.Changes, ksData)

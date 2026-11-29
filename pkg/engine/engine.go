@@ -888,6 +888,13 @@ type TableChange struct {
 	ExecutionMode string
 	ModeReason    string // Engine's reason for any non-empty ExecutionMode verdict
 
+	// CatalogOnly reports that the engine proved, against the live table,
+	// that this change touches only the database's catalog: it reads and
+	// writes no rows, so its cost does not grow with the table. False means
+	// unproven, not that the change rewrites the table. Display only; the
+	// engine's own verdicts decide what runs.
+	CatalogOnly bool
+
 	// EstimatedRows is the approximate number of rows in the table at plan
 	// time, for display only. Sourced from engine statistics, which may be
 	// stale — never an exact count and never a gate input. An engine that

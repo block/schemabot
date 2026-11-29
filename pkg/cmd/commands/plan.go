@@ -559,10 +559,11 @@ func collectPlanWork(result *apitypes.PlanResponse) planWork {
 	for _, tbl := range tables {
 		ns := renderedNamespace(tbl.Namespace, result.Database)
 		w.namespaceMap[ns] = append(w.namespaceMap[ns], templates.DDLChange{
-			ChangeType: tbl.ChangeType,
-			Namespace:  ns,
-			TableName:  tbl.TableName,
-			DDL:        tbl.DDL,
+			ChangeType:  tbl.ChangeType,
+			Namespace:   ns,
+			TableName:   tbl.TableName,
+			DDL:         tbl.DDL,
+			CatalogOnly: tbl.LabeledCatalogOnly(),
 		})
 	}
 	for _, c := range w.namespaceMap {

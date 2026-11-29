@@ -740,6 +740,10 @@ message TableChange {
   // what it does to how values sort and compare equal. Empty when the change
   // re-collates no column, and for an engine that does not report it.
   repeated CollationChange collation_changes = 14;
+  // catalog_only reports that the engine proved this change touches only the
+  // database's catalog, so its cost does not grow with the table. Display
+  // only.
+  bool catalog_only = 15;
 }
 
 // CollationChange is one existing column a planned change moves onto another
