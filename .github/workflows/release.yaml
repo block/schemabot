@@ -43,14 +43,15 @@ jobs:
   homebrew:
     # Opens a formula update in block/homebrew-tap for this release, so
     # `brew install block/tap/schemabot` tracks every release. It runs as its
-    # own job so a tap failure shows on its own and never marks the release
-    # itself as failed.
+    # own job after the release has published, so a tap failure turns the run
+    # red, which notifies whoever pushed the tag, and leaves the release itself
+    # in place.
     needs: release
+    # A pre-release tag (one with a hyphen, such as v1.2.0-rc.1) must not
+    # move the stable formula.
+    if: ${{ !contains(github.ref_name, '-') }}
     runs-on: ubuntu-latest
     permissions: {}
-    # A failed formula update shows on this job without marking the release
-    # workflow as failed; the release itself has already published.
-    continue-on-error: true
     steps:
       - name: Create a block/homebrew-tap token
         id: tap-token

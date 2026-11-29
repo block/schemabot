@@ -100,8 +100,12 @@ bump workflow, which downloads each platform archive, records its checksum, and 
 update for review. Merge that PR after its checks pass. Users then receive the release with
 `brew upgrade block/tap/schemabot`; Homebrew maintains the `schemabot` command on PATH.
 
-If the `homebrew` job fails, the release itself is unaffected. Fix the cause, then re-run the
-job, or trigger the bump by hand:
+A pre-release tag, one with a hyphen such as `v1.2.0-rc.1`, skips the job, so it never moves the
+stable formula.
+
+If the `homebrew` job fails, the `Release` run turns red and GitHub notifies whoever pushed the
+tag. The release itself is already published. Fix the cause, then re-run the job, or trigger the
+bump by hand:
 
 ```bash
 gh workflow run bump-formula.yaml --repo block/homebrew-tap \
