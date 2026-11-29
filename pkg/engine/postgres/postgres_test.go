@@ -2107,6 +2107,26 @@ func TestExecutionVerdictNamesTheObjectsThatBlockAColumnChange(t *testing.T) {
 			want:     `statement for table "orders" is refused: it changes or drops a column that view "public"."order_remarks" reads; drop or redefine the view outside SchemaBot, then plan again`,
 		},
 		{
+			name:     "a view over a retyped column",
+			decision: planner.Decision{Reason: planner.ReasonDependentView, Kind: pgstatement.OpAlterColumnType, DependentViews: []string{`"public"."order_remarks"`}},
+			want:     `statement for table "orders" is refused: it changes the type of a column that view "public"."order_remarks" reads, which PostgreSQL refuses while the view stands; outside SchemaBot, through a separately reviewed process, drop the view, change the column, and recreate the view in one transaction, so no reader finds a view missing, then plan again`,
+		},
+		{
+			name:     "two views over a dropped column",
+			decision: planner.Decision{Reason: planner.ReasonDependentView, Kind: pgstatement.OpDropColumn, DependentViews: []string{`"public"."a"`, `"public"."b"`}},
+			want:     `statement for table "orders" is refused: it drops a column that views "public"."a", "public"."b" read, which PostgreSQL refuses while the views stand; outside SchemaBot, through a separately reviewed process, drop the views, drop the column, and recreate the views without it in one transaction, so no reader finds a view missing, then plan again`,
+		},
+		{
+			name: "a view another view reads, and a materialized view",
+			decision: planner.Decision{
+				Reason: planner.ReasonDependentView, Kind: pgstatement.OpAlterColumnType,
+				DependentViews:             []string{`"public"."totals"`, `"public"."daily"`},
+				DependentViewDropOrder:     []string{`"public"."report"`, `"public"."totals"`, `"public"."daily"`},
+				DependentMaterializedViews: []string{`"public"."daily"`},
+			},
+			want: `statement for table "orders" is refused: it changes the type of a column that views "public"."totals", "public"."daily" read, which PostgreSQL refuses while the views stand; outside SchemaBot, through a separately reviewed process, drop views "public"."report", "public"."totals", "public"."daily" in that order, change the column, and recreate them in reverse order in one transaction, so no reader finds a view missing; recreating materialized view "public"."daily" runs its query again before the transaction commits, and readers wait for it, then plan again`,
+		},
+		{
 			name:     "two views",
 			decision: planner.Decision{Reason: planner.ReasonDependentView, DependentViews: []string{`"public"."a"`, `"public"."b"`}},
 			want:     `statement for table "orders" is refused: it changes or drops a column that views "public"."a", "public"."b" read; drop or redefine the views outside SchemaBot, then plan again`,

@@ -32,9 +32,8 @@ import (
 func dependentObjectCauses(decisions []planner.Decision) ([]string, *unrecognizedPlannerVocabulary) {
 	var causes []string
 	for _, d := range decisions {
-		if n := len(d.DependentViews); n > 0 {
-			causes = append(causes, fmt.Sprintf("it changes or drops a column that %s %s %s; drop or redefine %s outside SchemaBot",
-				plural(n, "view", "views"), strings.Join(d.DependentViews, ", "), plural(n, "reads", "read"), plural(n, "the view", "the views")))
+		if len(d.DependentViews) > 0 {
+			causes = append(causes, viewsCause(d))
 		}
 		cause, unknown := recreatableAndGeneratedCause(d)
 		if unknown != nil {
@@ -52,6 +51,56 @@ func dependentObjectCauses(decisions []planner.Decision) ([]string, *unrecognize
 		}
 	}
 	return causes, nil
+}
+
+// viewsCause gives the path past the views that read a column the
+// statement retypes or drops. SchemaBot does not manage views, so a view
+// dropped before an apply and recreated after it leaves every reader of
+// the view failing in between, and a materialized view empty until it is
+// refreshed. The path drops and recreates the views around the change in
+// one transaction, which no reader sees half done. Views that read those
+// views are dropped with them, in the order PostgreSQL accepts, and a
+// materialized view recreated inside the transaction runs its query again
+// before the transaction commits, which readers wait for.
+func viewsCause(d planner.Decision) string {
+	n := len(d.DependentViews)
+	views := plural(n, "view ", "views ") + strings.Join(d.DependentViews, ", ")
+	blocked := fmt.Sprintf("%s %s, which PostgreSQL refuses while %s %s", views, plural(n, "reads", "read"), plural(n, "the view", "the views"), plural(n, "stands", "stand"))
+	var recipe string
+	switch d.Kind {
+	case pgstatement.OpAlterColumnType:
+		recipe = fmt.Sprintf("it changes the type of a column that %s; outside SchemaBot, through a separately reviewed process, drop %s, change the column, and recreate %s in one transaction, so no reader finds a view missing",
+			blocked, viewsToDrop(d), viewsToRecreate(d))
+	case pgstatement.OpDropColumn:
+		recipe = fmt.Sprintf("it drops a column that %s; outside SchemaBot, through a separately reviewed process, drop %s, drop the column, and recreate %s without it in one transaction, so no reader finds a view missing",
+			blocked, viewsToDrop(d), viewsToRecreate(d))
+	default:
+		return fmt.Sprintf("it changes or drops a column that %s %s; drop or redefine %s outside SchemaBot", views, plural(n, "reads", "read"), plural(n, "the view", "the views"))
+	}
+	if k := len(d.DependentMaterializedViews); k > 0 {
+		recipe += fmt.Sprintf("; recreating %s %s %s query again before the transaction commits, and readers wait for it",
+			plural(k, "materialized view ", "materialized views ")+strings.Join(d.DependentMaterializedViews, ", "), plural(k, "runs", "run"), plural(k, "its", "their"))
+	}
+	return recipe
+}
+
+// viewsToDrop names the views the manual path drops: the views that read
+// the column, or, when other views read those, every one of them in the
+// order PostgreSQL accepts.
+func viewsToDrop(d planner.Decision) string {
+	if len(d.DependentViewDropOrder) > 0 {
+		return "views " + strings.Join(d.DependentViewDropOrder, ", ") + " in that order"
+	}
+	return plural(len(d.DependentViews), "the view", "the views")
+}
+
+// viewsToRecreate names the views the manual path recreates, the ones it
+// dropped, in reverse when the order matters.
+func viewsToRecreate(d planner.Decision) string {
+	if len(d.DependentViewDropOrder) > 0 {
+		return "them in reverse order"
+	}
+	return plural(len(d.DependentViews), "the view", "the views")
 }
 
 // recreatableAndGeneratedCause gives the one path past the policies,
