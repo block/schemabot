@@ -562,6 +562,63 @@ func TestRollbackCommandCoreTransientFailuresAreRetryable(t *testing.T) {
 	})
 }
 
+// Under the durable driver a retryable exit posts nothing: the driver re-drives
+// the command and posts the one terminal answer itself if every attempt fails,
+// so a comment from each attempt would repeat on the PR. Every retryable site
+// that posts a comment under synchronous handling is covered here.
+func TestRollbackCommandCoreWithholdsRetryableCommentsUnderDurableDriver(t *testing.T) {
+	sourceApply := func() *rollbackTestApplyStore { return &rollbackTestApplyStore{apply: completedSourceApply()} }
+	sourceTasks := func() *rollbackTestTaskStore {
+		return &rollbackTestTaskStore{tasks: []*storage.Task{latestCompletedSourceTask()}}
+	}
+	tests := []struct {
+		name    string
+		storage func() *rollbackTestStorage
+		remote  bool
+	}{
+		{name: "apply lookup failure", storage: func() *rollbackTestStorage {
+			return &rollbackTestStorage{applies: &rollbackTestApplyStore{err: errors.New("storage read failed")}}
+		}},
+		{name: "source plan read failure", storage: func() *rollbackTestStorage {
+			return &rollbackTestStorage{applies: sourceApply(), plans: &rollbackTestPlanStore{err: errors.New("storage read failed")}, tasks: &rollbackTestTaskStore{}}
+		}},
+		{name: "revalidation failure after lock acquisition", storage: func() *rollbackTestStorage {
+			return &rollbackTestStorage{applies: sourceApply(), plans: &rollbackFlakyPlanStore{plan: capturedSourcePlan(), failAfter: 1}, tasks: sourceTasks(), locks: &rollbackTestLockStore{}}
+		}},
+		{name: "rollback plan source read failure", storage: func() *rollbackTestStorage {
+			return &rollbackTestStorage{applies: sourceApply(), plans: &rollbackFlakyPlanStore{plan: capturedSourcePlan(), failAfter: 2}, tasks: sourceTasks(), locks: &rollbackTestLockStore{}}
+		}},
+		{name: "lock status read failure", storage: func() *rollbackTestStorage {
+			return validRollbackStorage(&rollbackTestLockStore{getErr: errors.New("storage read failed")})
+		}},
+		{name: "lock acquire failure", storage: func() *rollbackTestStorage {
+			return validRollbackStorage(&rollbackTestLockStore{acquireErr: errors.New("storage write failed")})
+		}},
+		{name: "remote plan unavailability", remote: true, storage: func() *rollbackTestStorage {
+			return remotePlanRollbackStorage(&rollbackTestLockStore{})
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client, mux := setupGitHubServer(t)
+			comments := recordComments(t, mux)
+			h := unlockTestHandler(t, tt.storage(), ghclient.NewInstallationClient(client, testLogger()))
+			if tt.remote {
+				h.service.RegisterTernClient("tenant-a", "staging",
+					&rollbackPlanTernClient{planErr: grpcstatus.Error(grpccodes.Unavailable, "connection refused")})
+			}
+			command := rollbackCommand()
+			command.SuppressRetryComments = true
+
+			retry, err := h.rollbackCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "testuser", command)
+
+			require.Error(t, err)
+			assert.True(t, retry, "the exit must stay retryable for the durable driver")
+			assert.Empty(t, comments, "a retryable exit under the durable driver must not post a comment")
+		})
+	}
+}
+
 // Terminal outcomes are the command's answer — a missing apply ID, an apply
 // that does not exist, an environment another instance owns, a deterministic
 // guardrail rejection, a lock held by another PR, or an authorization block on

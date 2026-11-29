@@ -103,13 +103,13 @@ func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr in
 	stor := h.service.Storage()
 	if stor == nil {
 		h.logger.Error("storage not configured for rollback", "repo", repo, "pr", pr, "apply_id", applyID)
-		h.postCommandError(repo, pr, installationID, action.Rollback, result.Environment, requestedBy, "Storage is not available")
+		h.postRollbackRetryableError(repo, pr, installationID, result.Environment, requestedBy, result.SuppressRetryComments, "Storage is not available")
 		return true, fmt.Errorf("rollback command %s#%d: storage not configured", repo, pr)
 	}
 	applyStore := stor.Applies()
 	if applyStore == nil {
 		h.logger.Error("apply store not configured for rollback", "repo", repo, "pr", pr, "apply_id", applyID)
-		h.postCommandError(repo, pr, installationID, action.Rollback, result.Environment, requestedBy, "Apply store is not available")
+		h.postRollbackRetryableError(repo, pr, installationID, result.Environment, requestedBy, result.SuppressRetryComments, "Apply store is not available")
 		return true, fmt.Errorf("rollback command %s#%d: apply store not configured", repo, pr)
 	}
 	apply, err := applyStore.GetByApplyIdentifier(ctx, applyID)
@@ -117,7 +117,7 @@ func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr in
 		h.logger.Error("failed to look up rollback apply; the rollback did not start",
 			"repo", repo, "pr", pr, "environment", result.Environment, "command", action.Rollback,
 			"apply_id", applyID, "error", err)
-		h.postCommandError(repo, pr, installationID, action.Rollback, result.Environment, requestedBy,
+		h.postRollbackRetryableError(repo, pr, installationID, result.Environment, requestedBy, result.SuppressRetryComments,
 			rollbackNotStartedMessage("look up the apply to roll back"))
 		return true, fmt.Errorf("rollback command apply lookup %s#%d apply %s: %w", repo, pr, applyID, err)
 	}
@@ -184,21 +184,21 @@ func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr in
 		PullRequest:             pr,
 		RequirePullRequestScope: true,
 	}); err != nil {
-		return h.handleRollbackSourceError(repo, pr, installationID, requestedBy, apply, applyID, result.Environment, err)
+		return h.handleRollbackSourceError(repo, pr, installationID, requestedBy, apply, applyID, result.Environment, result.SuppressRetryComments, err)
 	}
 
 	// Check for existing lock
 	lockStore := stor.Locks()
 	if lockStore == nil {
 		h.logger.Error("lock store not configured for rollback", "repo", repo, "pr", pr, "apply_id", applyID, "database", database, "database_type", dbType)
-		h.postCommandError(repo, pr, installationID, action.Rollback, environment, requestedBy, "Lock store is not available")
+		h.postRollbackRetryableError(repo, pr, installationID, environment, requestedBy, result.SuppressRetryComments, "Lock store is not available")
 		return true, fmt.Errorf("rollback command %s#%d: lock store not configured", repo, pr)
 	}
 	existingLock, err := lockStore.Get(ctx, database, dbType)
 	if err != nil {
 		h.logger.Error("failed to check lock; the rollback did not start",
 			append(apply.LogAttrs(), "command", action.Rollback, "error", err)...)
-		h.postCommandError(repo, pr, installationID, action.Rollback, environment, requestedBy,
+		h.postRollbackRetryableError(repo, pr, installationID, environment, requestedBy, result.SuppressRetryComments,
 			rollbackNotStartedMessage("check the lock for `"+database+"`"))
 		return true, fmt.Errorf("rollback command lock lookup %s#%d database %s: %w", repo, pr, database, err)
 	}
@@ -224,13 +224,14 @@ func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr in
 		}
 		if err := lockStore.Acquire(ctx, lock); err != nil {
 			h.logRollbackLockWriteFailure("acquire lock", apply, err)
-			h.postCommandError(repo, pr, installationID, action.Rollback, environment, requestedBy,
-				rollbackLockFailureMessage(err, database, "take the lock for `"+database+"`"))
+			message := rollbackLockFailureMessage(err, database, "take the lock for `"+database+"`")
 			if errors.Is(err, storage.ErrLockHeld) {
 				// Another command holds the lock now. The refusal is the
 				// command's answer, so a durable driver must not re-drive it.
+				h.postCommandError(repo, pr, installationID, action.Rollback, environment, requestedBy, message)
 				return false, nil
 			}
+			h.postRollbackRetryableError(repo, pr, installationID, environment, requestedBy, result.SuppressRetryComments, message)
 			return true, fmt.Errorf("rollback command acquire lock %s#%d database %s: %w", repo, pr, database, err)
 		}
 	}
@@ -249,7 +250,7 @@ func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr in
 		if !api.IsTerminalControlError(err) {
 			h.logger.Error("rollback source revalidation failed after lock acquisition; the rollback did not start",
 				append(apply.LogAttrs(), "command", action.Rollback, "error", err)...)
-			h.postCommandError(repo, pr, installationID, action.Rollback, environment, requestedBy,
+			h.postRollbackRetryableError(repo, pr, installationID, environment, requestedBy, result.SuppressRetryComments,
 				rollbackSourceFailureMessage(err))
 			return true, errors.Join(
 				fmt.Errorf("rollback command revalidate source apply %s#%d apply %s: %w", repo, pr, applyID, err),
@@ -303,13 +304,14 @@ func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr in
 		retryable := !api.IsTerminalControlError(err)
 		h.logger.Error("rollback plan failed; the rollback did not start",
 			append(apply.LogAttrs(), "command", action.Rollback, "retryable", retryable, "error", err)...)
-		h.postCommandError(repo, pr, installationID, action.Rollback, environment, requestedBy,
-			rollbackPlanFailureMessage(err, database, environment))
+		message := rollbackPlanFailureMessage(err, database, environment)
 		if retryable {
+			h.postRollbackRetryableError(repo, pr, installationID, environment, requestedBy, result.SuppressRetryComments, message)
 			return true, errors.Join(
 				fmt.Errorf("rollback command plan %s#%d apply %s: %w", repo, pr, applyID, err),
 				releaseErr)
 		}
+		h.postCommandError(repo, pr, installationID, action.Rollback, environment, requestedBy, message)
 		h.logRollbackLockReleaseFailure(repo, pr, database, dbType, lockOwner, releaseErr)
 		return false, nil
 	}
@@ -333,14 +335,15 @@ func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr in
 	if err := lockStore.Acquire(ctx, lock); err != nil {
 		releaseErr := h.releaseRollbackLockAfterRejectedPlan(ctx, database, dbType, lockOwner, lockAcquiredByCommand)
 		h.logRollbackLockWriteFailure("pin rollback plan on lock", apply, err, "plan_id", planResp.PlanID)
-		h.postCommandError(repo, pr, installationID, action.Rollback, environment, requestedBy,
-			rollbackLockFailureMessage(err, database, "save the rollback plan on the lock for `"+database+"`"))
+		message := rollbackLockFailureMessage(err, database, "save the rollback plan on the lock for `"+database+"`")
 		if errors.Is(err, storage.ErrLockHeld) {
 			// Another command holds the lock now. The refusal is the
 			// command's answer, so a durable driver must not re-drive it.
+			h.postCommandError(repo, pr, installationID, action.Rollback, environment, requestedBy, message)
 			h.logRollbackLockReleaseFailure(repo, pr, database, dbType, lockOwner, releaseErr)
 			return false, nil
 		}
+		h.postRollbackRetryableError(repo, pr, installationID, environment, requestedBy, result.SuppressRetryComments, message)
 		return true, errors.Join(
 			fmt.Errorf("rollback command pin plan on lock %s#%d database %s plan %s: %w", repo, pr, database, planResp.PlanID, err),
 			releaseErr)
@@ -445,7 +448,7 @@ func (h *Handler) rollbackCommentData(database, dbType, environment, sourceApply
 // validation failure and returns its durability disposition: a missing apply
 // and a guardrail rejection are deterministic answers, while an internal
 // validation failure stays retryable for a durable driver.
-func (h *Handler) handleRollbackSourceError(repo string, pr int, installationID int64, requestedBy string, apply *storage.Apply, applyID, environment string, err error) (bool, error) {
+func (h *Handler) handleRollbackSourceError(repo string, pr int, installationID int64, requestedBy string, apply *storage.Apply, applyID, environment string, suppressRetryComments bool, err error) (bool, error) {
 	if api.ControlOperationHTTPStatus(err) == http.StatusNotFound {
 		h.postComment(repo, pr, installationID, templates.RenderRollbackApplyNotFound(applyID))
 		return false, nil
@@ -458,7 +461,7 @@ func (h *Handler) handleRollbackSourceError(repo string, pr int, installationID 
 		h.logger.Error("rollback source validation failed; the rollback did not start",
 			"repo", repo, "pr", pr, "environment", environment, "database", database,
 			"command", action.Rollback, "apply_id", applyID, "error", err)
-		h.postCommandError(repo, pr, installationID, action.Rollback, environment, requestedBy,
+		h.postRollbackRetryableError(repo, pr, installationID, environment, requestedBy, suppressRetryComments,
 			rollbackSourceFailureMessage(err))
 		return true, fmt.Errorf("rollback command validate source apply %s#%d apply %s: %w", repo, pr, applyID, err)
 	}
@@ -473,6 +476,20 @@ func (h *Handler) handleRollbackSourceError(repo string, pr int, installationID 
 		"command", action.Rollback, "error", err)
 	h.postRollbackRejected(repo, pr, installationID, apply, applyID, environment, "", rollbackSourceFailureMessage(err))
 	return false, nil
+}
+
+// postRollbackRetryableError posts the error comment for a rollback exit that
+// returns a retryable disposition. Synchronous handling posts it as the
+// command's answer. The durable driver withholds it, because it re-drives the
+// command and posts the one terminal answer itself if every attempt fails;
+// posting here would repeat the comment on each attempt.
+func (h *Handler) postRollbackRetryableError(repo string, pr int, installationID int64, environment, requestedBy string, suppress bool, message string) {
+	if suppress {
+		h.logger.Debug("withholding the rollback error comment because the durable driver will retry the command",
+			"repo", repo, "pr", pr, "environment", environment, "command", action.Rollback)
+		return
+	}
+	h.postCommandError(repo, pr, installationID, action.Rollback, environment, requestedBy, message)
 }
 
 // postRollbackTerminalInvariant logs an internal terminal invariant violation
