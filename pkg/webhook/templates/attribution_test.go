@@ -19,10 +19,7 @@ func ownerDid(t *testing.T, parser ddl.StatementParser, stmts ...string) *ddl.Ob
 	for _, stmt := range stmts {
 		c, err := parser.ObjectChanges(stmt)
 		require.NoError(t, err)
-		merged.Added = append(merged.Added, c.Added...)
-		merged.Dropped = append(merged.Dropped, c.Dropped...)
-		merged.Modified = append(merged.Modified, c.Modified...)
-		merged.Referenced = append(merged.Referenced, c.Referenced...)
+		merged.Merge(c)
 	}
 	return &merged
 }
@@ -115,10 +112,38 @@ func TestUndoesAttributedWork(t *testing.T) {
 			want:    true,
 		},
 		{
-			name:    "dropping any column of a table the owner created",
+			name:    "dropping a column the owner's new table never had",
 			parser:  mysql,
 			owner:   []string{"CREATE TABLE `events` (`id` bigint, PRIMARY KEY (`id`))"},
 			planned: "ALTER TABLE `events` DROP COLUMN `payload`",
+			want:    false,
+		},
+		{
+			name:    "dropping a column the owner's new table declared",
+			parser:  mysql,
+			owner:   []string{"CREATE TABLE `events` (`id` bigint, `payload` json, PRIMARY KEY (`id`))"},
+			planned: "ALTER TABLE `events` DROP COLUMN `payload`",
+			want:    true,
+		},
+		{
+			name:    "postgres: dropping a column added by hand to a table the owner created",
+			parser:  postgres,
+			owner:   []string{"CREATE TABLE events (id bigint PRIMARY KEY, label text UNIQUE)"},
+			planned: "ALTER TABLE events DROP COLUMN hand_added_note",
+			want:    false,
+		},
+		{
+			name:    "postgres: dropping an index added by hand to a table the owner created",
+			parser:  postgres,
+			owner:   []string{"CREATE TABLE events (id bigint PRIMARY KEY, label text)"},
+			planned: "DROP INDEX CONCURRENTLY events_label_hand_idx",
+			want:    false,
+		},
+		{
+			name:    "postgres: dropping a column a check on the owner's new table reads",
+			parser:  postgres,
+			owner:   []string{"CREATE TABLE events (id bigint PRIMARY KEY, CHECK (id > 0))"},
+			planned: "ALTER TABLE events DROP COLUMN payload",
 			want:    true,
 		},
 		{
