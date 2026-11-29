@@ -217,6 +217,7 @@ func TestEngineApplyRefusesATableDropTheRoleCannotRun(t *testing.T) {
 	require.Len(t, outcomes, 1)
 	assert.Equal(t, engine.StateFailed, outcomes[0].State)
 	assert.Contains(t, outcomes[0].ErrorMessage, `provision with: GRANT "app_owner" TO "drop_limited"`)
+	assert.Equal(t, "1", outcomes[0].Metadata["steps_total"], "the refused drop reports the one step it would have run")
 	assert.True(t, testutil.PostgresTableExists(t, db, "public", "legacy_users"))
 }
 

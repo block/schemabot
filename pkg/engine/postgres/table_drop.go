@@ -431,7 +431,12 @@ func executeTableDrop(ctx context.Context, pool *pgxpool.Pool, change nativeAppl
 	// A table that is gone fails the check as not found; the drop below
 	// then reads its absence under its own transaction and skips it.
 	if _, err := preflight.CheckPrivileges(ctx, pool, change.namespace, change.table, preflight.Requirement{Tier: tableDropTier}); err != nil && !errors.Is(err, preflight.ErrTableNotFound) {
-		return fmt.Errorf("check privileges to drop PostgreSQL table %q.%q: %w", change.namespace, change.table, err)
+		refused := fmt.Errorf("check privileges to drop PostgreSQL table %q.%q: %w", change.namespace, change.table, err)
+		// pg-sprite starts and finishes the tracker once the drop runs, so a
+		// refusal before it records the one step it would have run.
+		tracker.Start(1, progress.OperationOptimistic)
+		tracker.Finish(refused)
+		return refused
 	}
 	change.markSingleTransactionStep()
 	err := executor.ExecuteDropTableWithProgress(ctx, pool, change.namespace, change.table, change.droppedTable, executor.Budget{
