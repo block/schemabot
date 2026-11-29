@@ -2824,7 +2824,7 @@ space, like `-e production--allow-unsafe`) or simply absent from
 `allowed_environments`, `environment_order`, and every database's routing
 environments — belongs to no instance, so it is rejected with an
 invalid-environment comment listing the configured environments. The
-rejection follows the `respond_to_unscoped` policy (the aggregate leader always answers on a repository with an aggregate role) so exactly one instance
+rejection follows the `respond_to_unscoped` policy (on a repository with an aggregate role, the leader serving the first environment answers instead) so exactly one instance
 responds, and is acknowledged with an eyes reaction. Because
 `environment_order` doubles as the fleet-wide environment roster for this
 routing decision, keep it complete on every instance.
@@ -2954,10 +2954,12 @@ leaving `respond_to_unscoped` enabled there and setting it to `false` on the
 others. Operators can still direct help to a specific deployment with
 `schemabot help --tenant <name>` or `schemabot help -t <name>`.
 
-On a repository with an aggregate role, the leader is the one deployment that
-answers. Participants defer help, unrecognized commands, and a malformed,
-missing, or unknown `-e` to the leader, so the leader posts those replies even
-when its own `respond_to_unscoped` is `false`.
+On a repository with an aggregate role, the roles pick the one deployment that
+answers help, unrecognized commands, and a malformed, missing, or unknown `-e`,
+and `respond_to_unscoped` does not apply. Participants always leave these
+replies to the leader. Where several leaders split the repository's
+environments, the leader serving the first environment in `environment_order`
+answers, as it does for Database Not Registered.
 
 ### How it works
 

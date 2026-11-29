@@ -222,33 +222,48 @@ func (h *Handler) silentOnUnscopedFanOut(repo, tenant string) bool {
 	return config.AggregateRoleForRepo(repo) != ""
 }
 
-// answersUnscopedGuidanceReplies reports whether this deployment posts the
-// guidance reply to an unscoped (no -t) command that no deployment can act on:
-// help, an unrecognized command, and a malformed, missing, or unknown -e. On
-// an aggregate repo the participants defer these replies to the leader, so the
-// leader answers whatever its respond_to_unscoped setting says; silencing it
-// would leave the command with no reply at all. Every other deployment follows
-// respond_to_unscoped, which picks one responder among deployments that share
-// a repo without an aggregate role.
-func (h *Handler) answersUnscopedGuidanceReplies(repo string) bool {
+// unscopedGuidanceResponder reports whether this deployment posts the guidance
+// reply to an unscoped (no -t) command that no deployment can act on: help, an
+// unrecognized command, and a malformed, missing, or unknown -e. When it does
+// not, it names the deployment that does, for the skip's log line.
+//
+// Every deployment on the repository receives the command, so exactly one must
+// answer. On a repository with an aggregate role the roles pick it, whatever
+// respond_to_unscoped says: participants defer to the leaders, and of the
+// leaders the one serving the first environment in the promotion order
+// answers, as it does for Database Not Registered. A single leader serving
+// every environment always answers. Deployments on a repository without an
+// aggregate role follow respond_to_unscoped.
+func (h *Handler) unscopedGuidanceResponder(repo string) (bool, string) {
 	config, ok := h.serverConfig()
 	if !ok {
-		return true
+		return true, ""
 	}
-	if config.IsAggregateLeaderForRepo(repo) {
-		return true
+	switch config.AggregateRoleForRepo(repo) {
+	case api.AggregateRoleParticipant:
+		return false, "the aggregate leader"
+	case api.AggregateRoleLeader:
+		servesFirst, firstEnvironment := config.ServesFirstPromotionEnvironment()
+		return servesFirst, "the aggregate leader serving " + firstEnvironment
+	default:
+		return config.ShouldRespondToUnscoped(), "the deployment with respond_to_unscoped enabled"
 	}
-	return config.ShouldRespondToUnscoped()
 }
 
-// unscopedReplyResponder names the deployment expected to post an unscoped
-// guidance reply that this one skips, for the skip's log line.
-func (h *Handler) unscopedReplyResponder(repo string) string {
-	config, ok := h.serverConfig()
-	if ok && config.AggregateRoleForRepo(repo) == api.AggregateRoleParticipant {
-		return "aggregate leader"
+// skipsUnscopedGuidance reports whether this deployment leaves the guidance
+// reply to an unscoped command to another deployment, and logs the skip with
+// the deployment that answers when it does. A -t-scoped command named this
+// deployment, so its answer always surfaces.
+func (h *Handler) skipsUnscopedGuidance(repo, tenant, reply string, attrs ...any) bool {
+	if tenant != "" {
+		return false
 	}
-	return "the deployment with respond_to_unscoped enabled"
+	answers, responder := h.unscopedGuidanceResponder(repo)
+	if answers {
+		return false
+	}
+	h.logger.Info("skipping "+reply+" reply; another deployment posts it", append(attrs, "responder", responder)...)
+	return true
 }
 
 // silentUsageErrorOnUnscopedFanOut reports whether a usage-error reply (a bad

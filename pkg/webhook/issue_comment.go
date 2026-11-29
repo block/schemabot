@@ -274,9 +274,7 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 
 	// Handle help command
 	if result.IsHelp {
-		if result.Tenant == "" && !h.answersUnscopedGuidanceReplies(repo) {
-			h.logger.Info("skipping help reply because respond_to_unscoped is false; another deployment posts it",
-				"repo", repo, "pr", pr, "responder", h.unscopedReplyResponder(repo))
+		if h.skipsUnscopedGuidance(repo, result.Tenant, "help", "repo", repo, "pr", pr) {
 			h.writeJSON(w, http.StatusOK, map[string]string{"message": "unscoped command skipped"})
 			return
 		}
@@ -298,9 +296,7 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 			h.writeJSON(w, http.StatusOK, map[string]string{"message": "usage error deferred to leader"})
 			return
 		}
-		if result.Tenant == "" && !h.answersUnscopedGuidanceReplies(repo) {
-			h.logger.Info("skipping malformed environment reply because respond_to_unscoped is false; another deployment posts it",
-				"repo", repo, "pr", pr, "action", result.Action, "responder", h.unscopedReplyResponder(repo))
+		if h.skipsUnscopedGuidance(repo, result.Tenant, "malformed environment", "repo", repo, "pr", pr, "action", result.Action) {
 			h.writeJSON(w, http.StatusOK, map[string]string{"message": "unscoped command skipped"})
 			return
 		}
@@ -348,9 +344,7 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 			h.writeJSON(w, http.StatusOK, map[string]string{"message": "usage error deferred to leader"})
 			return
 		}
-		if result.Tenant == "" && !h.answersUnscopedGuidanceReplies(repo) {
-			h.logger.Info("skipping missing environment reply because respond_to_unscoped is false; another deployment posts it",
-				"repo", repo, "pr", pr, "action", result.Action, "responder", h.unscopedReplyResponder(repo))
+		if h.skipsUnscopedGuidance(repo, result.Tenant, "missing environment", "repo", repo, "pr", pr, "action", result.Action) {
 			h.writeJSON(w, http.StatusOK, map[string]string{"message": "unscoped command skipped"})
 			return
 		}
@@ -398,9 +392,7 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 				h.writeJSON(w, http.StatusOK, map[string]string{"message": "environment deferred to sibling deployments"})
 				return
 			}
-			if result.Tenant == "" && !h.answersUnscopedGuidanceReplies(repo) {
-				h.logger.Info("skipping unknown environment reply because respond_to_unscoped is false; another deployment posts it",
-					"repo", repo, "pr", pr, "environment", result.Environment, "action", result.Action, "responder", h.unscopedReplyResponder(repo))
+			if h.skipsUnscopedGuidance(repo, result.Tenant, "unknown environment", "repo", repo, "pr", pr, "environment", result.Environment, "action", result.Action) {
 				h.writeJSON(w, http.StatusOK, map[string]string{"message": "unscoped command skipped"})
 				return
 			}
@@ -437,9 +429,7 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 	// The reply is this deployment's answer to the comment, so it carries the
 	// acknowledgment like every other answer.
 	if gateReason == issueCommentGateCommandNotFound {
-		if result.Tenant == "" && !h.answersUnscopedGuidanceReplies(repo) {
-			h.logger.Info("skipping invalid command reply because respond_to_unscoped is false; another deployment posts it",
-				"repo", repo, "pr", pr, "responder", h.unscopedReplyResponder(repo))
+		if h.skipsUnscopedGuidance(repo, result.Tenant, "invalid command", "repo", repo, "pr", pr) {
 			h.writeJSON(w, http.StatusOK, map[string]string{"message": "unscoped command skipped"})
 			return
 		}
