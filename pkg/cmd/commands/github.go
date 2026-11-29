@@ -182,7 +182,7 @@ func installSummary(saved githubmanifest.Saved) string {
 		return "Install requested: an owner of the organization has to approve it on GitHub.\n"
 	}
 	if inst.AllRepos {
-		return "Installed on " + inst.Account + ", on every repository.\n"
+		return "Installed on " + installedOn(*inst) + ", on every repository.\n"
 	}
 	repos := inst.Repos
 	more := ""
@@ -190,7 +190,16 @@ func installSummary(saved githubmanifest.Saved) string {
 		more = fmt.Sprintf(" and %d more", len(repos)-maxPrintedRepos)
 		repos = repos[:maxPrintedRepos]
 	}
-	return "Installed on " + inst.Account + ": " + strings.Join(repos, ", ") + more + ".\n"
+	return "Installed on " + installedOn(*inst) + ": " + strings.Join(repos, ", ") + more + ".\n"
+}
+
+// installedOn names where the App is installed: the organization, or "your
+// account <login>" for the personal account of the user who installed it.
+func installedOn(inst githubmanifest.Installation) string {
+	if inst.AccountIsOrg {
+		return inst.Account
+	}
+	return "your account " + inst.Account
 }
 
 // githubConfigBlock renders the server config's github: block for the saved

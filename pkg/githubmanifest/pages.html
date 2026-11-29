@@ -166,12 +166,12 @@ footer code { background: transparent; padding: 0; }
 
 {{define "done"}}{{template "top" .}}
   <h1>SchemaBot is connected</h1>
-  <p class="sub"><b>{{.Slug}}</b> is installed on {{.Account}}.</p>
+  <p class="sub"><b>{{.Slug}}</b> is installed on {{if not .AccountIsOrg}}your account {{end}}{{.Account}}.</p>
   <div class="card">
     <div class="section">
       <div class="status">
         <div class="check">{{check}}</div>
-        {{if .AllRepos}}<div><b>Watching every repository</b><span>Including ones {{.Account}} creates later.</span></div>
+        {{if .AllRepos}}<div><b>Watching every repository</b><span>Including ones {{if .AccountIsOrg}}{{.Account}} creates{{else}}you create{{end}} later.</span></div>
         {{else}}<div><b>Watching {{.Total}} {{if eq .Total 1}}repository{{else}}repositories{{end}}</b><span>{{range $i, $r := .Repos}}{{if $i}}, {{end}}{{$r}}{{end}}{{if .More}} and {{.More}} more{{end}}</span></div>
         {{end}}
       </div>

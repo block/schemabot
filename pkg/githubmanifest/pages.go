@@ -38,11 +38,14 @@ type startData struct {
 // doneData is the page shown once the App is installed.
 type doneData struct {
 	pageData
-	Slug     string
-	Account  string
-	AllRepos bool
-	Total    int
-	Repos    []string
+	Slug    string
+	Account string
+	// AccountIsOrg is false for the installing user's personal account,
+	// which the page calls "your account <login>".
+	AccountIsOrg bool
+	AllRepos     bool
+	Total        int
+	Repos        []string
 	// More counts the repositories left off Repos.
 	More int
 }
@@ -51,7 +54,7 @@ type doneData struct {
 const maxShownRepos = 5
 
 func newDoneData(address, slug string, inst Installation) doneData {
-	d := doneData{pageData: pageData{Step: 3, Address: address}, Slug: slug, Account: inst.Account, AllRepos: inst.AllRepos, Total: len(inst.Repos), Repos: inst.Repos}
+	d := doneData{pageData: pageData{Step: 3, Address: address}, Slug: slug, Account: inst.Account, AccountIsOrg: inst.AccountIsOrg, AllRepos: inst.AllRepos, Total: len(inst.Repos), Repos: inst.Repos}
 	if len(d.Repos) > maxShownRepos {
 		d.More = len(d.Repos) - maxShownRepos
 		d.Repos = d.Repos[:maxShownRepos]

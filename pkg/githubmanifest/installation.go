@@ -17,6 +17,9 @@ type Installation struct {
 	ID int64
 	// Account is the user or organization the App is installed on.
 	Account string
+	// AccountIsOrg is true when Account is an organization, and false when
+	// it is the personal account of the user who installed the App.
+	AccountIsOrg bool
 	// AllRepos is true when the App can see every repository of Account.
 	AllRepos bool
 	// Repos are the full names of the repositories the App can see, when
@@ -51,9 +54,10 @@ func VerifyInstallation(ctx context.Context, apiURL *url.URL, saved Saved, id in
 		return Installation{}, fmt.Errorf("look up installation %d of app %s: %w", id, saved.App.Slug, err)
 	}
 	out := Installation{
-		ID:       id,
-		Account:  inst.GetAccount().GetLogin(),
-		AllRepos: inst.GetRepositorySelection() == "all",
+		ID:           id,
+		Account:      inst.GetAccount().GetLogin(),
+		AccountIsOrg: inst.GetAccount().GetType() == "Organization",
+		AllRepos:     inst.GetRepositorySelection() == "all",
 	}
 	if out.AllRepos {
 		return out, nil

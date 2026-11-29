@@ -126,7 +126,7 @@ func TestRunCreatesAppAndSavesCredentials(t *testing.T) {
 			installing++
 			return nil
 		},
-		VerifyInstallation: verifyOnly(42, Installation{ID: 42, Account: "acme-corp", Repos: []string{"acme-corp/api", "acme-corp/web"}}),
+		VerifyInstallation: verifyOnly(42, Installation{ID: 42, Account: "acme-corp", AccountIsOrg: true, Repos: []string{"acme-corp/api", "acme-corp/web"}}),
 		Open: func(local string) error {
 			action, m := loadStartPage(t, local)
 			assert.Equal(t, "/organizations/acme-corp/settings/apps/new", action.Path)
@@ -185,7 +185,7 @@ func TestRunCreatesAppAndSavesCredentials(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(key), "BEGIN RSA PRIVATE KEY")
 	require.NotNil(t, saved.Installation)
-	assert.Equal(t, Installation{ID: 42, Account: "acme-corp", Repos: []string{"acme-corp/api", "acme-corp/web"}}, *saved.Installation)
+	assert.Equal(t, Installation{ID: 42, Account: "acme-corp", AccountIsOrg: true, Repos: []string{"acme-corp/api", "acme-corp/web"}}, *saved.Installation)
 }
 
 // A user who may not install the App on their organization asks an owner to

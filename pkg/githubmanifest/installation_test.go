@@ -29,7 +29,7 @@ func fakeInstallationAPI(t *testing.T, selection string) *url.URL {
 		var body any
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/app/installations/42" && strings.HasPrefix(auth, "Bearer "):
-			body = map[string]any{"id": 42, "account": map[string]any{"login": "acme-corp"}, "repository_selection": selection}
+			body = map[string]any{"id": 42, "account": map[string]any{"login": "acme-corp", "type": "Organization"}, "repository_selection": selection}
 		case r.Method == http.MethodPost && r.URL.Path == "/app/installations/42/access_tokens" && strings.HasPrefix(auth, "Bearer "):
 			w.WriteHeader(http.StatusCreated)
 			body = map[string]any{"token": "installation-token", "expires_at": "2099-01-01T00:00:00Z"}
@@ -67,7 +67,7 @@ func TestVerifyInstallationListsChosenRepos(t *testing.T) {
 	api := fakeInstallationAPI(t, "selected")
 	got, err := VerifyInstallation(t.Context(), api, savedWithRealKey(t), 42)
 	require.NoError(t, err)
-	assert.Equal(t, Installation{ID: 42, Account: "acme-corp", Repos: []string{"acme-corp/api", "acme-corp/web"}}, got)
+	assert.Equal(t, Installation{ID: 42, Account: "acme-corp", AccountIsOrg: true, Repos: []string{"acme-corp/api", "acme-corp/web"}}, got)
 }
 
 // An installation on every repository needs no list.
@@ -75,7 +75,7 @@ func TestVerifyInstallationOnAllRepos(t *testing.T) {
 	api := fakeInstallationAPI(t, "all")
 	got, err := VerifyInstallation(t.Context(), api, savedWithRealKey(t), 42)
 	require.NoError(t, err)
-	assert.Equal(t, Installation{ID: 42, Account: "acme-corp", AllRepos: true}, got)
+	assert.Equal(t, Installation{ID: 42, Account: "acme-corp", AccountIsOrg: true, AllRepos: true}, got)
 }
 
 // GitHub answers only for the App's own installations, so another ID fails.

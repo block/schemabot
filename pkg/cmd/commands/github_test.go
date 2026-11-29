@@ -92,7 +92,7 @@ func TestGitHubCreateAppReportsEachStep(t *testing.T) {
 			require.NoError(t, cfg.Installing())
 			saved := createdApp()
 			saved.Installation = &githubmanifest.Installation{
-				ID: 42, Account: "acme-corp",
+				ID: 42, Account: "acme-corp", AccountIsOrg: true,
 				Repos: []string{"acme-corp/orders", "acme-corp/payments", "acme-corp/inventory"},
 			}
 			return saved, nil
@@ -127,14 +127,20 @@ func TestInstallSummary(t *testing.T) {
 	saved.Installation = &githubmanifest.Installation{Requested: true}
 	assert.Equal(t, "Install requested: an owner of the organization has to approve it on GitHub.\n", installSummary(saved))
 
-	saved.Installation = &githubmanifest.Installation{Account: "acme-corp", AllRepos: true}
+	saved.Installation = &githubmanifest.Installation{Account: "acme-corp", AccountIsOrg: true, AllRepos: true}
 	assert.Equal(t, "Installed on acme-corp, on every repository.\n", installSummary(saved))
 
-	saved.Installation = &githubmanifest.Installation{Account: "acme-corp", Repos: []string{"acme-corp/api", "acme-corp/web"}}
+	saved.Installation = &githubmanifest.Installation{Account: "acme-corp", AccountIsOrg: true, Repos: []string{"acme-corp/api", "acme-corp/web"}}
 	assert.Equal(t, "Installed on acme-corp: acme-corp/api, acme-corp/web.\n", installSummary(saved))
 
-	saved.Installation = &githubmanifest.Installation{Account: "acme-corp", Repos: []string{"a/1", "a/2", "a/3", "a/4", "a/5", "a/6", "a/7"}}
+	saved.Installation = &githubmanifest.Installation{Account: "acme-corp", AccountIsOrg: true, Repos: []string{"a/1", "a/2", "a/3", "a/4", "a/5", "a/6", "a/7"}}
 	assert.Equal(t, "Installed on acme-corp: a/1, a/2, a/3, a/4, a/5 and 2 more.\n", installSummary(saved))
+
+	saved.Installation = &githubmanifest.Installation{Account: "ada", Repos: []string{"ada/schemabot-test"}}
+	assert.Equal(t, "Installed on your account ada: ada/schemabot-test.\n", installSummary(saved))
+
+	saved.Installation = &githubmanifest.Installation{Account: "ada", AllRepos: true}
+	assert.Equal(t, "Installed on your account ada, on every repository.\n", installSummary(saved))
 }
 
 func TestGitHubCreateAppNamesAndWebhook(t *testing.T) {
