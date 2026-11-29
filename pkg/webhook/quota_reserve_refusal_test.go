@@ -184,6 +184,7 @@ func TestDurableDriverKeepsTheRetryPromiseWhenARunCrossesTheUnchargedWindow(t *t
 	event.ReceivedAt = time.Now().Add(-unchargedRefusalWindow + time.Hour)
 	store := newScriptedWebhookEventStore(event)
 	h := newDurableDriverHandler(t, store, nil, nil)
+	pinQuotaReserveJitter(h)
 	resetAt := time.Now().Add(40 * time.Minute).Truncate(time.Second)
 	var marked atomic.Bool
 	h.durableWebhookProcessOverride = func(ctx context.Context, claimed *storage.WebhookEvent) (bool, error) {
@@ -201,7 +202,7 @@ func TestDurableDriverKeepsTheRetryPromiseWhenARunCrossesTheUnchargedWindow(t *t
 	require.Len(t, store.failedUncharged, 1)
 	failure := <-store.failedUncharged
 	require.NotNil(t, failure.retryAfter)
-	assert.True(t, resetAt.Equal(*failure.retryAfter), "retry at the quota reset %s, got %s", resetAt, failure.retryAfter)
+	assert.True(t, resetAt.Add(reserveJitter).Equal(*failure.retryAfter), "retry at the quota reset %s plus the jitter, got %s", resetAt, failure.retryAfter)
 }
 
 // A stored aggregate blocked by the quota reserve keeps blocking: a fold over
