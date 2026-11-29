@@ -2286,6 +2286,16 @@ type LeftConstraint struct {
 	// StoppedBecause is why SchemaBot stopped retrying. Set only once it
 	// stopped.
 	StoppedBecause string `json:"stopped_because,omitempty"`
+	// LaterApply is the first apply created after this one on the same
+	// deployment, set only once SchemaBot stopped retrying. It was planned
+	// with the constraint in place, so the constraint may be part of what it
+	// expects.
+	LaterApply string `json:"later_apply,omitempty"`
+	// LaterApplyFinished reports that LaterApply reached a terminal state.
+	LaterApplyFinished bool `json:"later_apply_finished,omitempty"`
+	// LaterApplyUnchecked reports that SchemaBot stopped retrying and could
+	// not read whether a later apply exists on the deployment.
+	LaterApplyUnchecked bool `json:"later_apply_unchecked,omitempty"`
 }
 
 // ControlRequestOutcome is where one control request against an apply stands.

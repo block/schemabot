@@ -66,19 +66,18 @@ func ReadLeftConstraints(left []apitypes.LeftConstraint, view LeftConstraintView
 }
 
 // leftConstraintStatus says whether SchemaBot still retries dropping c, and
-// how to introduce the statement that drops it. A snapshot says what was
-// true when it was written and asks the reader to drop the constraint only
-// if it is still there.
+// how to introduce the statement that drops it. Once retrying stopped because
+// a later apply was planned with the constraint in place, the drop waits for
+// that apply and depends on its schema. A snapshot says what was true when it
+// was written and asks the reader to drop the constraint only if it is still
+// there.
 func leftConstraintStatus(c apitypes.LeftConstraint, view LeftConstraintView) (status, action string) {
 	if !c.Retrying {
 		status = "SchemaBot stopped retrying the drop."
 		if reason := oneLine(c.StoppedBecause); reason != "" {
 			status = fmt.Sprintf("SchemaBot stopped retrying the drop because %s.", view.Text(strings.TrimSuffix(reason, ".")))
 		}
-		if view.Snapshot {
-			return status, "If it is still there, drop it with:"
-		}
-		return status, "Drop it with:"
+		return status, stoppedDropLabel(c, view)
 	}
 	next := ""
 	if at, err := time.Parse(time.RFC3339, c.NextAttemptAt); err == nil {
@@ -88,6 +87,33 @@ func leftConstraintStatus(c apitypes.LeftConstraint, view LeftConstraintView) (s
 		return fmt.Sprintf("When this was posted, SchemaBot was retrying the drop%s.", next), "If it is still there and you cannot wait, drop it with:"
 	}
 	return fmt.Sprintf("SchemaBot retries dropping it until the drop succeeds%s.", next), "To drop it now:"
+}
+
+// stoppedDropLabel introduces the drop once SchemaBot stopped retrying it,
+// naming each condition the operator checks first.
+func stoppedDropLabel(c apitypes.LeftConstraint, view LeftConstraintView) string {
+	var wait string
+	var conditions []string
+	if view.Snapshot {
+		conditions = append(conditions, "it is still there")
+	}
+	switch {
+	case c.LaterApply != "" && c.LaterApplyFinished:
+		conditions = append(conditions, fmt.Sprintf("the schema of %s does not keep it", view.Code(c.LaterApply)))
+	case c.LaterApply != "":
+		wait = fmt.Sprintf("Once %s finishes, ", view.Code(c.LaterApply))
+		conditions = append(conditions, "its schema does not keep it")
+	case c.LaterApplyUnchecked:
+		conditions = append(conditions, "no apply created after this one on its deployment keeps it")
+	}
+	if len(conditions) == 0 {
+		return "Drop it with:"
+	}
+	label := "if " + strings.Join(conditions, " and ") + ", drop it with:"
+	if wait == "" {
+		return strings.ToUpper(label[:1]) + label[1:]
+	}
+	return wait + label
 }
 
 // oneLine collapses s to one line of printable text.

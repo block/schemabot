@@ -19,7 +19,7 @@ import (
 func RenderLeftConstraints(left []apitypes.LeftConstraint, nameDeployment bool) string {
 	notices := presentation.ReadLeftConstraints(left, presentation.LeftConstraintView{
 		Code:           inlineCode,
-		Text:           escapeInlineMarkdown,
+		Text:           escapeProse,
 		NameDeployment: nameDeployment,
 		Snapshot:       true,
 	})

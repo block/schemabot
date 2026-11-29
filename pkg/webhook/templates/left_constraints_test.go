@@ -1,6 +1,7 @@
 package templates
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -38,6 +39,20 @@ func TestRenderLeftConstraintsEscapesTheEffect(t *testing.T) {
 		Effect:     "rejects writes that break CHECK (body <> '[click](https://example.com) *now*')",
 		Removal:    `ALTER TABLE "public"."notes" DROP CONSTRAINT "notes_body_check"`,
 	}}, true)
-	assert.Contains(t, got, "was left on `public.notes` on deployment `eu-west` and rejects writes that break CHECK (body \\<> '\\[click\\](https://example.com) \\*now\\*').")
+	assert.Contains(t, got, "was left on `public.notes` on deployment `eu-west` and rejects writes that break CHECK (body <> '\\[click\\](https://example.com) \\*now\\*').")
 	assert.NotContains(t, got, "[click](")
+}
+
+// A constraint's effect quotes the table's own SQL, so a mention in it
+// renders as inline code and never notifies anyone.
+func TestRenderLeftConstraintsNeutralizesMentions(t *testing.T) {
+	got := RenderLeftConstraints([]apitypes.LeftConstraint{{
+		Deployment: "us-west",
+		Table:      "public.notes",
+		Name:       "notes_owner_check",
+		Effect:     "rejects writes that break CHECK (owner <> '@octocat')",
+		Removal:    `ALTER TABLE "public"."notes" DROP CONSTRAINT "notes_owner_check"`,
+	}}, false)
+	assert.Contains(t, got, "`@octocat`")
+	assert.NotContains(t, strings.ReplaceAll(got, "`@octocat`", ""), "@octocat")
 }

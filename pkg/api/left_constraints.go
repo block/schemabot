@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 )
 
@@ -33,9 +34,40 @@ func LeftConstraints(ctx context.Context, stor storage.Storage, logger interface
 	}
 	var left []apitypes.LeftConstraint
 	for _, release := range recorded {
-		left = append(left, releaseLeftConstraints(release, apply, logger)...)
+		constraints := releaseLeftConstraints(release, apply, logger)
+		if len(constraints) > 0 && release.Status == storage.ArtifactReleaseAbandoned {
+			markLaterApply(ctx, stor, logger, apply, release.Deployment, constraints)
+		}
+		left = append(left, constraints...)
 	}
 	return left
+}
+
+// markLaterApply records on constraints the first apply created after apply
+// on deployment. SchemaBot stops retrying a drop once such an apply exists,
+// because it was planned with the constraint in place, so the operator
+// checks that apply before dropping it. A read that fails marks the
+// constraints unchecked, so the surfaces still ask the operator to check.
+func markLaterApply(ctx context.Context, stor storage.Storage, logger interface {
+	Warn(msg string, args ...any)
+}, apply *storage.Apply, deployment string, constraints []apitypes.LeftConstraint) {
+	later, err := stor.Applies().GetNextOnDeployment(ctx, apply, deployment)
+	if err != nil {
+		logger.Warn("could not read whether a later apply exists on the deployment of a constraint a cancelled schema change left; progress and the PR summary ask the operator to check for one before dropping it",
+			append(apply.LogAttrs(), "operation_deployment", deployment, "error", err)...)
+		for i := range constraints {
+			constraints[i].LaterApplyUnchecked = true
+		}
+		return
+	}
+	if later == nil {
+		return
+	}
+	finished := state.IsTerminalApplyState(later.State)
+	for i := range constraints {
+		constraints[i].LaterApply = later.ApplyIdentifier
+		constraints[i].LaterApplyFinished = finished
+	}
 }
 
 // releaseLeftConstraints returns the constraints one release still leaves on

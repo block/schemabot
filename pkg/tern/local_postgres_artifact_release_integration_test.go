@@ -91,9 +91,12 @@ func TestLocalClientPostgresStopsRetryingAHelperDropOnceALaterApplyExists(t *tes
 	assert.Equal(t, 1, countLogMessagesContaining(logs,
 		`SchemaBot stopped retrying the drop of constraint users_name_not_null_check on public.users because `+later.ApplyId+` was created on the same target`),
 		"the apply log says why the retry stopped")
-	assert.Equal(t, 2, countLogMessagesContaining(logs,
+	assert.Equal(t, 1, countLogMessagesContaining(logs,
 		`Drop it with: ALTER TABLE "public"."users" DROP CONSTRAINT "users_name_not_null_check"`),
-		"the cancel's release and the stopped retry each name the statement that drops the helper")
+		"the cancel's release names the statement that drops the helper")
+	assert.Equal(t, 1, countLogMessagesContaining(logs,
+		`Once `+later.ApplyId+` finishes, if its schema does not keep the constraint, drop it with: ALTER TABLE "public"."users" DROP CONSTRAINT "users_name_not_null_check"`),
+		"the stopped retry sends the operator to the later apply before the drop")
 }
 
 // The same cancel leaves the helper behind a reader. Before the retry runs,

@@ -97,3 +97,29 @@ func TestReadLeftConstraintsMakesProseSafe(t *testing.T) {
 	assert.Equal(t, "Constraint `users_name_not_null_check` is still on `public.users` and <rejects writes that break CHECK (note <> '[x](y)')>. The cancelled schema change added it.", notices[0].Headline)
 	assert.Equal(t, "SchemaBot stopped retrying the drop because <the apply no longer exists>.", notices[0].Status)
 }
+
+// Once SchemaBot stopped retrying because a later apply was planned with the
+// constraint in place, the drop waits for that apply and depends on whether
+// its schema keeps the constraint. A later apply that could not be read asks
+// the operator to check for one.
+func TestReadLeftConstraintsAfterALaterApply(t *testing.T) {
+	label := func(c apitypes.LeftConstraint, snapshot bool) string {
+		notices := ReadLeftConstraints([]apitypes.LeftConstraint{c}, LeftConstraintView{Code: backticks, Text: plain, Snapshot: snapshot})
+		assert.Len(t, notices, 1)
+		return notices[0].ActionLabel
+	}
+	running := leftHelper
+	running.StoppedBecause = stoppedBecause
+	running.LaterApply = "apply-2"
+	assert.Equal(t, "Once `apply-2` finishes, if its schema does not keep it, drop it with:", label(running, false))
+	assert.Equal(t, "Once `apply-2` finishes, if it is still there and its schema does not keep it, drop it with:", label(running, true))
+
+	finished := running
+	finished.LaterApplyFinished = true
+	assert.Equal(t, "If the schema of `apply-2` does not keep it, drop it with:", label(finished, false))
+	assert.Equal(t, "If it is still there and the schema of `apply-2` does not keep it, drop it with:", label(finished, true))
+
+	unchecked := leftHelper
+	unchecked.LaterApplyUnchecked = true
+	assert.Equal(t, "If no apply created after this one on its deployment keeps it, drop it with:", label(unchecked, false))
+}
