@@ -106,11 +106,13 @@ func (m *defaultTipMemo) resolve(ctx context.Context, client *ghclient.Installat
 	return tip, nil
 }
 
-// triageMergeGateSiblings narrows the siblings whose stored check state could
-// pass to those whose PR is open and changes the target, before any re-plan
-// slot is assigned. Only those can merge through a stale plan, so only those
-// are re-planned or blocked. A PR that leaves the database alone is never
-// blocked in place of a re-plan. Triage reads the PR, which is a conditional
+// triageMergeGateSiblings narrows the siblings that could pass or that already
+// block to those whose PR is open and changes the target, before any re-plan
+// slot is assigned or any new deferral is written. Only those can merge
+// through a stale plan, so only those are re-planned or blocked, and a PR that
+// leaves the database alone keeps its state and reason. A sibling an earlier
+// request deferred is not triaged: its block stands until the PR is planned
+// again. Triage reads the PR, which is a conditional
 // request and costs no rate limit while the PR is unchanged, and the PR's
 // files only when no earlier fan-out discovered that head. A triage failure is
 // returned, after failing the sibling closed on the final attempt, so the

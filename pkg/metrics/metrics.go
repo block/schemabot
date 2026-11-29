@@ -2741,9 +2741,10 @@ func RecordMergeGateRecordFailure(ctx context.Context, database, environment str
 //     blocking until the PR is re-planned. A steady rate means databases
 //     with many open PRs.
 //   - "skipped_deferred": an earlier fan-out already deferred the PR's
-//     re-plan and this one had no slot for it either, so its stored check
-//     keeps blocking until the PR is re-run, pushed, or given a slot by a
-//     later apply.
+//     re-plan and this one had no slot for it either, so it raised the
+//     block's position to this apply in storage. The stored check keeps
+//     blocking until the PR is re-run, pushed, or given a slot by a later
+//     apply.
 func RecordMergeGatePROutcome(ctx context.Context, database, environment, outcome string) {
 	addCounter(ctx, "schemabot.merge_gate.pr_refreshes_total",
 		"Total per-PR outcomes of merge gate fan-out after a target schema changed", "{refresh}",

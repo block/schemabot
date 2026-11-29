@@ -894,7 +894,8 @@ someone else's apply, because its branch's older copy of the schema reads as rev
 *Enforced:* `siblingStillGated` and `prChangesTarget` in `pkg/webhook/merge_gate_triage.go`, which
 read the same discovery an auto-plan uses to pick its databases (`readPRPlanDiscovery` in
 `pkg/webhook/pr_plan_discovery.go`), checked by `triageMergeGateSiblings` before any re-plan slot
-or deferral is assigned and by `refreshPRPlanForTarget` before any re-plan.
+is assigned or any new deferral is written, and by `refreshPRPlanForTarget` before it re-plans a
+sibling the triage did not read.
 
 ## Apply state machine (ST)
 

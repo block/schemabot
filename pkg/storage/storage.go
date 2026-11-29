@@ -409,12 +409,25 @@ type CheckStore interface {
 	// (ReviewTimeBlockingReasons) blocked by that reason.
 	// Returns true when the row carries a completed blocking conclusion at
 	// this head and no apply in flight owns it, whether this call wrote the
-	// block or one was already stored; false when a newer head, an apply, or a
-	// plan that covers the block owns the row.
+	// block or one was already stored; false when an apply, or a plan that
+	// covers the block, owns the row. A row that moved to a newer head is left
+	// alone, and returns false when the newer head's stored plan covers the
+	// block and ErrCheckHeadMovedPastBlock when it does not, because that plan
+	// predates the schema change and the newer head must be evaluated again.
 	// The row's PlannedThroughRequestID rises to check.PlannedThroughRequestID
 	// when that is higher, so a plan that started before the failed refresh
 	// cannot replace the block.
 	MarkBlockedForFailedRefresh(ctx context.Context, check *Check) (bool, error)
+
+	// RaiseMergeGateBlockPosition raises the plan position of a row that
+	// still holds the merge gate block check.BlockingReason at check.HeadSHA,
+	// with no apply owning it, to check.PlannedThroughRequestID when that is
+	// higher. It writes nothing else, so the block's message and summary stay
+	// as the request that wrote it published them. The raise is what keeps a
+	// plan that read the live schema before a later apply from replacing the
+	// block. Returns false, writing nothing, when the row no longer holds that
+	// block at that head; the caller then blocks the row again in full.
+	RaiseMergeGateBlockPosition(ctx context.Context, check *Check) (bool, error)
 
 	// Delete removes stored check state by ID.
 	Delete(ctx context.Context, id int64) error

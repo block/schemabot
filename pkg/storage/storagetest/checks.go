@@ -1749,15 +1749,58 @@ func TestChecks(t *testing.T, h Harness) {
 		require.NoError(t, err)
 		assert.Equal(t, int64(12), got.PlannedThroughRequestID, "the flip never lowers the marker")
 
-		// Stale head SHA: a racing synchronize stored a newer head; its result wins.
+		// Moved head, covered: a racing synchronize stored a newer head whose
+		// plan read the schema after every apply the block covers. Its result
+		// wins and the block is not needed.
 		racing := seed(102, "head-old", "completed", 0)
-		seed(102, "head-new", "completed", 0)
+		racing.PlannedThroughRequestID = 30
+		newHead := &storage.Check{
+			Repository: "org/repo", PullRequest: 102, HeadSHA: "head-new",
+			Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "db_block",
+			Status: "completed", Conclusion: "success",
+		}
+		stored, err := store.Checks().UpsertPlanResult(ctx, newHead, storage.PlanDriftClean, storage.OrderedPlan(30))
+		require.NoError(t, err)
+		require.True(t, stored)
 		flipped, err = flip(racing)
 		require.NoError(t, err)
 		assert.False(t, flipped)
 		got, err = store.Checks().Get(ctx, "org/repo", 102, "staging", storage.DatabaseTypeMySQL, "db_block")
 		require.NoError(t, err)
-		assert.Equal(t, "success", got.Conclusion, "the newer head's stored result is preserved")
+		assert.Equal(t, "head-new", got.HeadSHA)
+		assert.Equal(t, "success", got.Conclusion, "the newer head's covering plan is preserved")
+
+		// Moved head, uncovered: the newer head's plan read the schema before
+		// the apply the block stands for. The block refuses with a sentinel so
+		// the caller re-evaluates the newer head, and the row is untouched.
+		stale := seed(110, "head-old", "completed", 0)
+		stale.PlannedThroughRequestID = 31
+		seed(110, "head-new", "completed", 0)
+		flipped, err = flip(stale)
+		require.ErrorIs(t, err, storage.ErrCheckHeadMovedPastBlock)
+		assert.False(t, flipped)
+		got, err = store.Checks().Get(ctx, "org/repo", 110, "staging", storage.DatabaseTypeMySQL, "db_block")
+		require.NoError(t, err)
+		assert.Equal(t, "head-new", got.HeadSHA)
+		assert.Equal(t, "success", got.Conclusion, "the uncovered newer head is not blocked blind")
+		assert.Empty(t, got.BlockingReason)
+
+		// Moved head, already blocked: the newer head already holds a block
+		// through the same request, so the gate is closed and nothing retries.
+		reblocked := seed(111, "head-new", "completed", 0)
+		reblocked.PlannedThroughRequestID = 32
+		flipped, err = flip(reblocked)
+		require.NoError(t, err)
+		require.True(t, flipped)
+		older := *reblocked
+		older.HeadSHA = "head-old"
+		flipped, err = flip(&older)
+		require.NoError(t, err)
+		assert.False(t, flipped, "the newer head's block already covers this one")
+		got, err = store.Checks().Get(ctx, "org/repo", 111, "staging", storage.DatabaseTypeMySQL, "db_block")
+		require.NoError(t, err)
+		assert.Equal(t, "head-new", got.HeadSHA)
+		assert.Equal(t, int64(32), got.PlannedThroughRequestID)
 
 		// In-progress apply-owned row: the started apply stays authoritative.
 		// The row blocks merge through its apply (MG-3), not through a block
@@ -1808,7 +1851,7 @@ func TestChecks(t *testing.T, h Harness) {
 			Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "db_block",
 			Status: "completed", Conclusion: "success",
 		}
-		stored, err := store.Checks().UpsertPlanResult(ctx, replanned, storage.PlanDriftClean, storage.OrderedPlan(20))
+		stored, err = store.Checks().UpsertPlanResult(ctx, replanned, storage.PlanDriftClean, storage.OrderedPlan(20))
 		require.NoError(t, err)
 		require.True(t, stored)
 		covered := *replanned
@@ -1896,6 +1939,125 @@ func TestChecks(t *testing.T, h Harness) {
 		flipped, err = flip(repeated)
 		require.NoError(t, err)
 		assert.True(t, flipped, "a redelivered flip still reports the gate closed")
+	})
+
+	// A later apply raises the position of a block an earlier apply deferred,
+	// so a plan that read the schema before the later apply cannot replace
+	// it. The raise lands only while the row still holds that block at that
+	// head with no apply, and it never lowers the position.
+	t.Run("RaiseMergeGateBlockPosition", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		deferred := storage.MergeGateReplanDeferredBlockingReason
+
+		block := func(pr int, headSHA string, through int64) *storage.Check {
+			check := &storage.Check{
+				Repository: "org/repo", PullRequest: pr, HeadSHA: headSHA,
+				Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "db_raise",
+				Status: "completed", Conclusion: "success",
+			}
+			require.NoError(t, store.Checks().Upsert(ctx, check))
+			check.Conclusion = "action_required"
+			check.HasChanges = true
+			check.BlockingReason = deferred
+			check.PlannedThroughRequestID = through
+			flipped, err := store.Checks().MarkBlockedForFailedRefresh(ctx, check)
+			require.NoError(t, err)
+			require.True(t, flipped)
+			return check
+		}
+		raise := func(check *storage.Check, through int64) (bool, error) {
+			raised := *check
+			raised.PlannedThroughRequestID = through
+			return store.Checks().RaiseMergeGateBlockPosition(ctx, &raised)
+		}
+		position := func(pr int) *storage.Check {
+			got, err := store.Checks().Get(ctx, "org/repo", pr, "staging", storage.DatabaseTypeMySQL, "db_raise")
+			require.NoError(t, err)
+			return got
+		}
+
+		// The raise lifts the position and keeps the block as it was.
+		held := block(201, "head-a", 10)
+		ok, err := raise(held, 14)
+		require.NoError(t, err)
+		assert.True(t, ok)
+		got := position(201)
+		assert.Equal(t, int64(14), got.PlannedThroughRequestID)
+		assert.Equal(t, deferred, got.BlockingReason)
+		assert.Equal(t, "action_required", got.Conclusion)
+
+		// A plan positioned before the raise cannot replace the block.
+		stored, err := store.Checks().UpsertPlanResult(ctx, &storage.Check{
+			Repository: "org/repo", PullRequest: 201, HeadSHA: "head-a",
+			Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "db_raise",
+			Status: "completed", Conclusion: "success",
+		}, storage.PlanDriftClean, storage.OrderedPlan(12))
+		require.ErrorIs(t, err, storage.ErrCheckPlannedThroughNewerRequest)
+		assert.False(t, stored)
+
+		// A raise to an older position leaves the newer one.
+		ok, err = raise(held, 11)
+		require.NoError(t, err)
+		assert.True(t, ok)
+		assert.Equal(t, int64(14), position(201).PlannedThroughRequestID, "the raise never lowers the position")
+
+		// A plan replaced the block: the raise is refused and the plan stays.
+		replanned := block(202, "head-b", 10)
+		stored, err = store.Checks().UpsertPlanResult(ctx, &storage.Check{
+			Repository: "org/repo", PullRequest: 202, HeadSHA: "head-b",
+			Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "db_raise",
+			Status: "completed", Conclusion: "success",
+		}, storage.PlanDriftClean, storage.OrderedPlan(11))
+		require.NoError(t, err)
+		require.True(t, stored)
+		ok, err = raise(replanned, 14)
+		require.NoError(t, err)
+		assert.False(t, ok)
+		got = position(202)
+		assert.Equal(t, "success", got.Conclusion)
+		assert.Equal(t, int64(11), got.PlannedThroughRequestID)
+
+		// The PR moved to a new head: the block was for the old head, so the
+		// raise is refused.
+		moved := block(203, "head-c", 10)
+		require.NoError(t, store.Checks().Upsert(ctx, &storage.Check{
+			Repository: "org/repo", PullRequest: 203, HeadSHA: "head-d",
+			Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "db_raise",
+			Status: "completed", Conclusion: "success",
+		}))
+		ok, err = raise(moved, 14)
+		require.NoError(t, err)
+		assert.False(t, ok)
+		assert.Equal(t, "head-d", position(203).HeadSHA)
+
+		// A different merge gate reason now holds the row: the raise is
+		// refused, so the caller writes its own block in full.
+		reworded := block(204, "head-e", 10)
+		reworded.BlockingReason = storage.MergeGateReplanFailedBlockingReason
+		ok, err = raise(reworded, 14)
+		require.NoError(t, err)
+		assert.False(t, ok)
+		assert.Equal(t, int64(10), position(204).PlannedThroughRequestID)
+
+		// An apply claimed the row: the apply owns it, so the raise is refused.
+		claimed := block(205, "head-f", 10)
+		require.NoError(t, store.Checks().Upsert(ctx, &storage.Check{
+			Repository: "org/repo", PullRequest: 205, HeadSHA: "head-f",
+			Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "db_raise",
+			ApplyID: 777, Status: "in_progress", Conclusion: "",
+		}))
+		ok, err = raise(claimed, 14)
+		require.NoError(t, err)
+		assert.False(t, ok)
+		assert.Equal(t, int64(777), position(205).ApplyID)
+
+		// A reason that is not a merge gate block is refused outright.
+		review := *held
+		review.BlockingReason = storage.ReviewTimeDeploymentDriftBlockingReason
+		_, err = store.Checks().RaiseMergeGateBlockPosition(ctx, &review)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "is not a merge gate blocking reason")
 	})
 
 	// A close lists the PR's plan-only rows, and before the delete runs the PR
@@ -2004,6 +2166,14 @@ func TestChecks(t *testing.T, h Harness) {
 		require.Error(t, err)
 	})
 
+	t.Run("RaiseMergeGateBlockPosition_DBError", func(t *testing.T) {
+		_, err := h.NewUnreachableStorage(t).Checks().RaiseMergeGateBlockPosition(t.Context(), &storage.Check{
+			Repository: "org/repo", PullRequest: 123, Environment: "staging",
+			DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "errors_db",
+			BlockingReason: storage.MergeGateReplanDeferredBlockingReason,
+		})
+		require.Error(t, err)
+	})
 	t.Run("MarkBlockedForFailedRefresh_DBError", func(t *testing.T) {
 		_, err := h.NewUnreachableStorage(t).Checks().MarkBlockedForFailedRefresh(t.Context(), &storage.Check{
 			Repository: "org/repo", PullRequest: 123, Environment: "staging",

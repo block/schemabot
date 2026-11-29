@@ -85,12 +85,14 @@ func servePullRequestsAsPR1(mux *http.ServeMux) {
 // merge gate fan-out in GitHub requests on a database with more open PRs than
 // one apply re-plans. Twenty-two sibling PRs hold passing checks and three
 // hold checks that already block (pending schema changes). Triage reads each
-// passing sibling's files once per PR head to confirm it changes the database,
-// then every apply re-plans at most ten siblings. The first apply re-plans the
-// ten most recently updated passing siblings and blocks the other fifteen.
-// The three already blocking ones are never triaged, and their block costs
-// one Check Run update each, since a blocking row in storage does not prove
-// the Check Run blocks. The default branch does not move between applies, so
+// sibling's files once per PR head to confirm it changes the database, so a
+// PR that leaves the database alone keeps its state, then every apply
+// re-plans at most ten siblings. The first apply re-plans the ten most
+// recently updated passing siblings and blocks the other fifteen. Each of the
+// three already blocking ones costs its triage plus one Check Run update,
+// since a blocking row in storage does not prove the Check Run blocks. A
+// later apply raises a deferred sibling's block in storage alone. The default
+// branch does not move between applies, so
 // every later apply answers each unchanged head from the cache after one
 // lookup of the branch tip, gives its slots to the ten most recently updated
 // siblings, and sends nothing for a deferred sibling left without a slot. The
@@ -237,11 +239,11 @@ func TestE2EMergeGateGitHubRequestsDoNotGrowWithAppliesTimesSiblings(t *testing.
 	}
 
 	// The first apply sees every head for the first time, so triage lists
-	// each passing sibling's files once, and each re-plan lists them again.
+	// each sibling's files once, and each re-plan lists them again.
 	first := drain(91000101)
 	firstListed := filesListed(first)
-	for _, pr := range passingPRs {
-		assert.NotZero(t, firstListed[pr], "PR %d holds a passing check, so triage lists its files", pr)
+	for _, pr := range allPRs {
+		assert.NotZero(t, firstListed[pr], "PR %d is seen for the first time, so triage lists its files", pr)
 	}
 	firstReplanned := listedAtLeast(firstListed, 2)
 	assert.Len(t, firstReplanned, mergeGateReplanCap, "one apply re-plans at most the cap")
@@ -250,17 +252,17 @@ func TestE2EMergeGateGitHubRequestsDoNotGrowWithAppliesTimesSiblings(t *testing.
 	}
 	firstTouched := pullRequestsTouched(first)
 	for _, pr := range blockingPRs {
-		assert.Zero(t, firstListed[pr], "PR %d already blocks, so triage never lists its files", pr)
-		assert.Equal(t, 2, firstTouched[pr], "PR %d is deferred with one Check Run update, which reads the PR", pr)
+		assert.Equal(t, 1, firstListed[pr], "PR %d already blocks and gets no slot, so only triage lists its files", pr)
+		assert.Equal(t, 4, firstTouched[pr], "PR %d costs its triage and one Check Run update, each of which reads the PR", pr)
 	}
 	assert.Len(t, deferredNow(), len(allPRs)-mergeGateReplanCap, "every sibling past the cap is blocked")
 	drains := [][]string{first}
 
 	// No head and no default branch tip moves between applies, so every later
 	// triage is answered from the cache: the only file listings left are the
-	// re-plans' own. Each
-	// later apply re-plans the most recently updated siblings and sends
-	// nothing for a deferred sibling it has no slot for.
+	// re-plans' own. Each later apply re-plans the most recently updated
+	// siblings, and for a deferred sibling it has no slot for it raises the
+	// block's position in storage and sends GitHub nothing.
 	for _, applyID := range []int64{91000102, 91000103} {
 		deferredBefore := deferredNow()
 		expected := mostRecent()
@@ -277,6 +279,13 @@ func TestE2EMergeGateGitHubRequestsDoNotGrowWithAppliesTimesSiblings(t *testing.
 				continue
 			}
 			assert.Zero(t, touched[pr], "apply %d: PR %d is already blocked and got no slot, so the apply sends nothing for it", applyID, pr)
+			check, err := svc.Storage().Checks().Get(t.Context(), "octocat/hello-world", pr, "staging", "mysql", dbName)
+			require.NoError(t, err)
+			require.NotNil(t, check)
+			finished, err := svc.Storage().MergeGateRequests().GetByApplyID(t.Context(), applyID)
+			require.NoError(t, err)
+			require.NotNil(t, finished)
+			assert.Equal(t, finished.ID, check.PlannedThroughRequestID, "apply %d: PR %d's block now covers this apply", applyID, pr)
 		}
 		assert.Len(t, deferredNow(), len(allPRs)-mergeGateReplanCap, "apply %d: every sibling past the cap is blocked", applyID)
 	}

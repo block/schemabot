@@ -48,6 +48,13 @@ var (
 	// schema, so the refusal is a correct outcome, not a failure.
 	ErrCheckPlannedThroughNewerRequest = errors.New("check already planned through a newer merge gate request")
 
+	// ErrCheckHeadMovedPastBlock is returned when a merge gate block is
+	// refused because the row moved to a newer head whose stored plan read the
+	// live schema before the block's position. That plan predates the schema
+	// change the block stands for, so the newer head must be evaluated again
+	// before the merge gate request can complete.
+	ErrCheckHeadMovedPastBlock = errors.New("check moved to a newer head whose plan predates the merge gate block")
+
 	// ErrSettingNotFound is returned when a setting does not exist.
 	ErrSettingNotFound = errors.New("setting not found")
 
