@@ -1755,6 +1755,53 @@ func shardDDLByTable(shards []*apitypes.ShardPlanResponse) map[planTableRef][]st
 	return byTable
 }
 
+// catalogOnlyTables lists the namespace's tables whose every change, in the
+// namespace view and on every shard, is labelled catalog-only. The size rule
+// reads DDL alone, and a change such as a type widen can rewrite or scan in
+// general while the engine proved this one touches only the catalog. One
+// unlabelled change, on any shard, keeps the table's size line.
+func catalogOnlyTables(sc *apitypes.SchemaChangeResponse, shards []*apitypes.ShardPlanResponse) map[string]bool {
+	labeled, unlabeled := make(map[string]bool), make(map[string]bool)
+	record := func(t *apitypes.TableChangeResponse) {
+		switch {
+		case t == nil || t.DDL == "":
+		case t.LabeledCatalogOnly():
+			labeled[t.TableName] = true
+		default:
+			unlabeled[t.TableName] = true
+		}
+	}
+	for _, t := range sc.TableChanges {
+		record(t)
+	}
+	for _, sp := range shards {
+		if sp == nil || sp.Namespace != sc.Namespace {
+			continue
+		}
+		for _, t := range sp.Changes {
+			record(t)
+		}
+	}
+	tables := make(map[string]bool)
+	for table := range labeled {
+		if !unlabeled[table] {
+			tables[table] = true
+		}
+	}
+	return tables
+}
+
+// markCatalogOnly records statement as catalog-only on ks when labeled.
+func markCatalogOnly(ks *templates.KeyspaceChangeData, statement string, labeled bool) {
+	if !labeled {
+		return
+	}
+	if ks.CatalogOnly == nil {
+		ks.CatalogOnly = make(map[string]bool)
+	}
+	ks.CatalogOnly[statement] = true
+}
+
 // planCollationChanges lists the collation changes the engine reported for a
 // namespace's table changes, in plan order.
 func planCollationChanges(sc *apitypes.SchemaChangeResponse) []templates.CollationChangeData {
@@ -1779,12 +1826,15 @@ func planCollationChanges(sc *apitypes.SchemaChangeResponse) []templates.Collati
 // planTableSizes lists the size estimate of each existing table a namespace's
 // plan copies, rebuilds, or scans. Metadata-only changes get no size line,
 // since a size beside them would be noise on the plan, and neither do tables
-// the plan creates, which have no data yet. A table is listed once however
+// the plan creates, which have no data yet, or tables whose every change is
+// labelled catalog-only, which would otherwise carry both the label and a
+// size. A table is listed once however
 // many statements change it, since each statement carries the whole table's
 // estimate.
-func planTableSizes(schema *ghclient.SchemaRequestResult, sc *apitypes.SchemaChangeResponse, shardDDL map[planTableRef][]string) []templates.TableSizeData {
+func planTableSizes(schema *ghclient.SchemaRequestResult, sc *apitypes.SchemaChangeResponse, shards []*apitypes.ShardPlanResponse, shardDDL map[planTableRef][]string) []templates.TableSizeData {
 	var sizes []templates.TableSizeData
 	listed := make(map[string]bool)
+	catalogOnly := catalogOnlyTables(sc, shards)
 	for _, t := range sc.TableChanges {
 		logAttrs := []any{"repo", schema.Repository, "database", schema.Database, "namespace", sc.Namespace, "table", t.TableName}
 		if listed[t.TableName] {
@@ -1793,6 +1843,10 @@ func planTableSizes(schema *ghclient.SchemaRequestResult, sc *apitypes.SchemaCha
 		}
 		if ddl.OpToStatementType(t.ChangeType) == ddl.StatementCreateTable {
 			slog.Debug("table is created by this plan; it has no size to show", logAttrs...)
+			continue
+		}
+		if catalogOnly[t.TableName] {
+			slog.Debug("every change to the table is labelled catalog-only; it gets no size line", logAttrs...)
 			continue
 		}
 		ddls := append([]string{t.DDL}, shardDDL[planTableRef{sc.Namespace, t.TableName}]...)
@@ -1919,11 +1973,12 @@ func buildPlanCommentData(schema *ghclient.SchemaRequestResult, planResp *apityp
 		ksData := templates.KeyspaceChangeData{
 			Keyspace:   sc.Namespace,
 			Shards:     shardsByKeyspace[sc.Namespace],
-			TableSizes: planTableSizes(schema, sc, shardDDL),
+			TableSizes: planTableSizes(schema, sc, planResp.Shards, shardDDL),
 		}
 		ksData.CollationChanges = planCollationChanges(sc)
 		for _, t := range sc.TableChanges {
 			ksData.Statements = append(ksData.Statements, t.DDL)
+			markCatalogOnly(&ksData, t.DDL, t.LabeledCatalogOnly())
 		}
 		setNamespaceWork(&ksData, sc)
 		data.Changes = append(data.Changes, ksData)

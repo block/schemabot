@@ -737,6 +737,11 @@ type KeyspaceChangeData struct {
 	// onto another collation, rendered under the table sizes (see
 	// writeCollationChangesSection).
 	CollationChanges []CollationChangeData
+	// CatalogOnly names, by statement, the changes the engine proved touch
+	// only the catalog, so each is labelled above its SQL and a reviewer
+	// reading a change to a large table can tell it costs the same at any
+	// size.
+	CatalogOnly map[string]bool
 
 	// Shards carries this keyspace's per-shard changes for a sharded plan. When
 	// set, the DDL is rendered per shard-group ("what applies where") instead of
@@ -2244,7 +2249,7 @@ func writeKeyspaceChanges(sb *strings.Builder, data PlanCommentData, budget *ddl
 			if len(ks.Shards) > 0 {
 				writeShardedPlanDDL(sb, ks.Shards, dialect, budget)
 			} else {
-				writePlanDDLBlocks(sb, ks.Statements, dialect, budget)
+				writeLabeledPlanDDLBlocks(sb, ks.Statements, ks.CatalogOnly, dialect, budget)
 			}
 		}
 	}
@@ -2540,6 +2545,21 @@ func formatTableSize(ts TableSizeData) string {
 // still rendered as written, and the reason is logged for triage.
 func writePlanDDLBlocks(sb *strings.Builder, statements []string, dialect schema.Dialect, budget *ddlBlockBudget) {
 	writeSQLFencedBlocks(sb, formatDDLBlocks(statements, dialect), budget)
+	sb.WriteString("\n")
+}
+
+// writeLabeledPlanDDLBlocks writes the blocks writePlanDDLBlocks does, with
+// presentation.CatalogOnlyLabel above each statement catalogOnly names. The
+// label sits inside the block, as a SQL comment, so it stays with its
+// statement and reads as part of the SQL rather than as another finding.
+func writeLabeledPlanDDLBlocks(sb *strings.Builder, statements []string, catalogOnly map[string]bool, dialect schema.Dialect, budget *ddlBlockBudget) {
+	blocks := formatDDLBlocks(statements, dialect)
+	for i, stmt := range statements {
+		if catalogOnly[stmt] {
+			blocks[i] = presentation.CatalogOnlyLabel + "\n" + blocks[i]
+		}
+	}
+	writeSQLFencedBlocks(sb, blocks, budget)
 	sb.WriteString("\n")
 }
 

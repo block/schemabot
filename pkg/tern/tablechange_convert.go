@@ -44,6 +44,7 @@ func storageTableChangeFromEngine(tc engine.TableChange, namespace string) stora
 		ShardCount:       tc.ShardCount,
 		LargestShardRows: tc.LargestShardRows,
 		EstimatedBytes:   tc.EstimatedBytes,
+		CatalogOnly:      tc.CatalogOnly,
 		CollationChanges: storageCollationChangesFromEngine(tc.CollationChanges),
 		Metadata:         maps.Clone(tc.Metadata),
 	}
@@ -65,6 +66,7 @@ func protoTableChangeFromEngine(tc engine.TableChange, namespace string) *ternv1
 		ShardCount:       int32(tc.ShardCount),
 		LargestShardRows: tc.LargestShardRows,
 		EstimatedBytes:   tc.EstimatedBytes,
+		CatalogOnly:      tc.CatalogOnly,
 		CollationChanges: protoCollationChangesFromEngine(tc.CollationChanges),
 		Metadata:         maps.Clone(tc.Metadata),
 	}
@@ -89,6 +91,7 @@ func StorageTableChangeFromProto(ch *ternv1.TableChange, namespace, table, ddlTe
 		ShardCount:       int(ch.ShardCount),
 		LargestShardRows: ch.LargestShardRows,
 		EstimatedBytes:   ch.EstimatedBytes,
+		CatalogOnly:      ch.CatalogOnly,
 		CollationChanges: storageCollationChangesFromProto(ch.CollationChanges),
 		Metadata:         maps.Clone(ch.GetMetadata()),
 	}

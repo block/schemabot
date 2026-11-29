@@ -1056,6 +1056,11 @@ type TableChange struct {
 	// Display only, like EstimatedRows. Nil when no estimate was available.
 	EstimatedBytes *int64 `json:"estimated_bytes,omitempty"`
 
+	// CatalogOnly reports that the engine proved this change touches only the
+	// database's catalog, so its cost does not grow with the table. Display
+	// only: it labels the change in the plan and gates nothing.
+	CatalogOnly bool `json:"catalog_only,omitempty"`
+
 	// CollationChanges lists the existing columns whose collation this change
 	// moves, with how each move changes the way values compare. Empty when
 	// the change re-collates no column, or the engine does not report it.

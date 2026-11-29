@@ -222,6 +222,7 @@ func previewCommentPlanAllOutput() {
 		{"MYSQL PLAN (WHO CAN APPLY)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanWhoCanApply()) }},
 		{"POSTGRES PLAN (EXEMPT TABLES)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanExemptTables()) }},
 		{"POSTGRES PLAN (NO ROLLBACK)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRollbackBlockers()) }},
+		{"POSTGRES PLAN (CATALOG-ONLY CHANGE)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanCatalogOnly()) }},
 		{"MYSQL PLAN (IGNORE TABLES)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanIgnoreTables()) }},
 		{"MYSQL PLAN (DROP TABLES)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanDropTables()) }},
 		{"MYSQL PLAN (DROP TABLES ENTRY NAMES NO TABLE)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanDropTablesUnmatched()) }},

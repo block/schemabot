@@ -13,7 +13,7 @@ import (
 	webhooktemplates "github.com/block/schemabot/pkg/webhook/templates"
 )
 
-const eventsTooLarge = "the table is 1.4 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a native-safe apply, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again"
+const eventsTooLarge = "the table is 1.4 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again"
 
 // eventsNotNullPlan makes events.kind NOT NULL on a table past the size limit:
 // four statements, each refused for the same reason.

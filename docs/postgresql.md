@@ -241,18 +241,29 @@ any size, so the size limit does not apply to them.
 
 | Change | Catalog-only when |
 |---|---|
-| `ADD COLUMN` | pg-sprite proves against the live table that it neither rewrites nor scans the rows, its default is absent or a constant, and its type is built in or an enum |
+| `ADD COLUMN` | pg-sprite proves against the live table that it neither rewrites nor scans the rows, its default is absent or runs only built-in code, and its type is built in or an enum |
+| `ALTER COLUMN ... SET DEFAULT` | The new default runs only built-in code |
+| `ALTER COLUMN ... TYPE` | The new type is binary-coercible from the old one, such as a wider `varchar` or a larger `numeric` precision at the same scale, and no index, key, or `CHECK` reads the column |
+| `ALTER COLUMN ... SET NOT NULL` | A validated `CHECK (col IS NOT NULL)` already covers every row, on every partition |
+| `ADD CONSTRAINT ... NOT VALID` | A `CHECK` that runs only built-in code, or any `FOREIGN KEY` |
 | `DROP COLUMN`, `DROP DEFAULT`, `DROP NOT NULL`, `DROP CONSTRAINT` | Always |
 
-A `NOT NULL` column with no default still counts against the size limit,
-because PostgreSQL scans the rows to check it. So does a default such as
-`now()`, any user-defined type other than an enum (a domain, composite, or
-range type), and a statement that mixes a catalog-only change with any other
-change.
+The plan comment and `schemabot plan` mark each of these with
+`-- changes the catalog only; no table rewrite` above the statement.
 
-`SET DEFAULT` counts against the size limit too. PostgreSQL converts the new
-default to the column's type while it holds the table lock, and for a
-user-defined type that runs the type's own code, which can read any table.
+Everything else that runs in place counts against the size limit. That
+includes a default, type, or `CHECK` that runs a user's function or a
+user-defined type other than an enum; a wider type on a column that an index,
+key, or `CHECK` reads; and a statement that mixes a catalog-only change with
+any other change.
+
+A change that rewrites every row, such as a volatile default like
+`clock_timestamp()`, narrowing a `varchar`, or changing a `numeric` scale,
+needs a full copy of the table. SchemaBot refuses it at any size.
+
+A catalog-only change still takes a lock for a moment: `ACCESS EXCLUSIVE` on
+the table, or `SHARE ROW EXCLUSIVE` on both tables for a `NOT VALID` foreign
+key. So it runs under the same `lock_timeout` and retries as any other change.
 
 pg-sprite proves the change against the live table when SchemaBot plans it,
 and again when the apply starts. What happens at the second proof:

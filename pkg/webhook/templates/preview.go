@@ -152,6 +152,26 @@ func PreviewCommentPlanRollbackBlockers() string {
 	})
 }
 
+// PreviewCommentPlanCatalogOnly renders a PostgreSQL plan on a large table
+// where one statement only touches the catalog and the other builds an index.
+// The label above the first tells the reviewer its cost does not grow with
+// the table; the second carries no label, so the reviewer can see which one
+// is the expensive step.
+func PreviewCommentPlanCatalogOnly() string {
+	add := "ALTER TABLE app.orders ADD COLUMN note text;"
+	index := "CREATE INDEX CONCURRENTLY orders_note_idx ON app.orders (note);"
+	return RenderPlanComment(PlanCommentData{
+		Database: "testapp", SchemaName: "app", Environment: "staging",
+		HeadSHA: previewHeadSHA, Repository: previewRepository, RequestedBy: previewRequestedBy,
+		DatabaseType: "postgres",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:    "app",
+			Statements:  []string{add, index},
+			CatalogOnly: map[string]bool{add: true},
+		}},
+	})
+}
+
 // PreviewCommentPlanIgnoreTables renders the plan a repository gets once its
 // config withholds a live table nothing declares. The plan is clean, which is
 // where the disclosures carry the most: they are the only evidence on the
@@ -479,7 +499,7 @@ func PreviewCommentPlanBlockedPostgres() string {
 		},
 		BlockedChanges: previewBlockedChanges(previewBlockedChange("users", engine.JoinBlockedCauses([]string{
 			`statement for table "users": adds a column together with a constraint, which builds or checks the constraint while the table is locked; add the column without the constraint and apply it, then add the constraint with a name as its own change`,
-			`statement for table "users": the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a native-safe apply, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again`,
+			`statement for table "users": the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again`,
 		}))),
 	})
 }
@@ -880,7 +900,7 @@ func PreviewCommentApplyBlockedRejected() string {
 		},
 		BlockedChanges: previewBlockedChanges(previewBlockedChange("users", engine.JoinBlockedCauses([]string{
 			`statement for table "users": adds a column together with a constraint, which builds or checks the constraint while the table is locked; add the column without the constraint and apply it, then add the constraint with a name as its own change`,
-			`statement for table "users": the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a native-safe apply, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again`,
+			`statement for table "users": the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again`,
 		}))),
 	})
 }
