@@ -193,6 +193,53 @@ func TestE2EMergeGateFinalAttemptFailsUnreadableSiblingClosed(t *testing.T) {
 	assert.Contains(t, after.ChangeSummary, "re-plan failed")
 }
 
+// When GitHub stays unavailable through the request's final attempt, the
+// sibling's stored check state still fails closed, but the Check Run that
+// branch protection reads cannot be updated. A durable re-plan of the PR head
+// is queued so the Check Run catches up once GitHub answers, and the request
+// fails instead of recording a completion the Check Run does not reflect.
+func TestE2EMergeGateFinalAttemptQueuesCheckRunCatchUpWhenPublishFails(t *testing.T) {
+	m := newMergeGateSkipHarness(t, "webhook_mergegate_catchup", "webhook_mergegate_catchup")
+	m.github.FailAllPRReads.Store(true)
+	applyID := int64(91000106)
+	req := &storage.MergeGateRequest{
+		ApplyID:         applyID,
+		ApplyIdentifier: fmt.Sprintf("apply_mergegate_catchup_%d", time.Now().UnixNano()),
+		Environment:     "staging",
+		DatabaseType:    "mysql",
+		DatabaseName:    m.dbName,
+		RequestedBy:     "cli:tester@host",
+	}
+	recordRefreshRequest(t, m.svc, req)
+	setMergeGateAttempts(t, applyID, maxMergeGateAttempts-1)
+
+	m.handler.drainMergeGateRequests(t.Context(), mergeGateTestLeaseOwner)
+
+	finished, err := m.svc.Storage().MergeGateRequests().GetByApplyID(t.Context(), applyID)
+	require.NoError(t, err)
+	require.NotNil(t, finished)
+	assert.Equal(t, storage.MergeGateFailed, finished.State)
+	assert.Equal(t, maxMergeGateAttempts, finished.Attempts)
+	assert.Nil(t, finished.RetryAfter, "the final attempt's failure is terminal")
+	assert.Contains(t, finished.LastError, "its Check Run was not updated")
+
+	after, err := m.svc.Storage().Checks().Get(t.Context(), "octocat/hello-world", 1, "staging", "mysql", m.dbName)
+	require.NoError(t, err)
+	require.NotNil(t, after)
+	assert.Equal(t, checkConclusionActionRequired, after.Conclusion)
+	assert.Equal(t, schemaChangedReplanFailedBlock.blockingReason, after.BlockingReason)
+
+	guid := synthesizedDeliveryGUID("octocat/hello-world", 1, m.seeded.HeadSHA, mergeGateCatchUpIdentity(req))
+	assert.Contains(t, finished.LastError, guid)
+	queued, err := m.svc.Storage().WebhookEvents().GetByDeliveryID(t.Context(), storage.ProviderGitHub, guid)
+	require.NoError(t, err)
+	require.NotNil(t, queued, "a durable re-plan of the sibling's head is queued")
+	assert.Equal(t, "pull_request", queued.Event)
+	assert.Equal(t, 1, queued.PullRequest)
+	assert.Equal(t, m.seeded.HeadSHA, queued.HeadSHA)
+	assert.NotEmpty(t, queued.TenantID)
+}
+
 // setMergeGateAttempts sets the attempts already spent on the request for an
 // apply, so a test can drive the request's final attempt.
 func setMergeGateAttempts(t *testing.T, applyID int64, attempts int) {

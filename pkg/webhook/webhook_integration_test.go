@@ -476,6 +476,11 @@ type planFlowResult struct {
 	// retrying does not fix.
 	FailPRReadsAfterFirstFetch atomic.Bool
 
+	// FailAllPRReads makes every /pulls/1 request answer with a 403. It models
+	// GitHub staying unavailable for a whole flow, so both the re-plan's PR
+	// read and the aggregate Check Run update's head verification fail.
+	FailAllPRReads atomic.Bool
+
 	prReadRequests atomic.Int64
 
 	// FailPRFilesAfterFirstFetch makes /pulls/1/files serve only its first
@@ -882,6 +887,12 @@ func setupFakeGitHubForPlanInRepository(t *testing.T, mux *http.ServeMux, schema
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, r *http.Request) {
 		read := result.prReadRequests.Add(1)
 		if result.FailFirstPRRead.Load() && read == 1 {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"message":"Resource not accessible by integration"}`))
+			return
+		}
+		if result.FailAllPRReads.Load() {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = w.Write([]byte(`{"message":"Resource not accessible by integration"}`))

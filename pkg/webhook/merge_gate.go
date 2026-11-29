@@ -715,8 +715,10 @@ func (h *Handler) blockCheckForFailedRefresh(ctx context.Context, client *ghclie
 // failClosedAfterRetriesExhausted fails a sibling PR's stored check state
 // closed when its re-plan errored on the request's final attempt. The flip is
 // a storage write, so it lands even while GitHub is unavailable. The Check Run
-// update after it needs GitHub; when that fails, the stored check state still
-// blocks, and the error keeps the request's outcome honest.
+// update after it needs GitHub. When that update fails, the stored check
+// state still blocks, a durable re-plan of the PR head is queued so the Check
+// Run catches up once GitHub recovers, and the error fails the request rather
+// than recording it as completed.
 func (h *Handler) failClosedAfterRetriesExhausted(ctx context.Context, req *storage.MergeGateRequest, check *storage.Check, cause error) error {
 	flipped, err := h.failStoredCheckClosed(ctx, req, check, fmt.Errorf("retry budget exhausted: %w", cause))
 	if err != nil {
@@ -727,17 +729,67 @@ func (h *Handler) failClosedAfterRetriesExhausted(ctx context.Context, req *stor
 	}
 	installationID, err := h.resolveRepoWebhookInstallation(ctx, check.Repository)
 	if err != nil {
-		return fmt.Errorf("stored check state for %s#%d failed closed, but its Check Run was not updated: %w",
+		return fmt.Errorf("stored check state for %s#%d failed closed, but its Check Run was not updated and no re-plan could be queued without the installation: %w",
 			check.Repository, check.PullRequest, err)
 	}
+	if err := h.publishFailedClosedCheck(ctx, check, installationID); err != nil {
+		return h.queueCheckRunCatchUp(ctx, req, check, installationID, err)
+	}
+	return nil
+}
+
+// publishFailedClosedCheck folds the PR's aggregate Check Run once after a
+// fail-closed flip and returns the fold error, so the caller can react to a
+// Check Run that still shows the old result.
+func (h *Handler) publishFailedClosedCheck(ctx context.Context, check *storage.Check, installationID int64) error {
 	prCtx, cancel, client, err := h.commandBootstrap(ctx, check.Repository, installationID)
 	defer cancel()
 	if err != nil {
-		return fmt.Errorf("stored check state for %s#%d failed closed, but its Check Run was not updated: %w",
-			check.Repository, check.PullRequest, err)
+		return fmt.Errorf("bootstrap GitHub client for %s#%d: %w", check.Repository, check.PullRequest, err)
 	}
-	h.updateAggregateCheck(prCtx, client, check.Repository, check.PullRequest, check.HeadSHA)
+	followUp, err := h.updateAggregateCheckOnce(prCtx, client, check.Repository, check.PullRequest, check.HeadSHA)
+	h.applyAggregateFoldFollowUp(prCtx, client, check.Repository, check.PullRequest, check.HeadSHA, followUp)
+	if err != nil {
+		return fmt.Errorf("update aggregate Check Run for %s#%d@%s: %w", check.Repository, check.PullRequest, check.HeadSHA, err)
+	}
 	return nil
+}
+
+// queueCheckRunCatchUp queues a durable pull_request delivery for a sibling
+// PR head whose stored check state failed closed but whose Check Run update
+// failed. The durable dispatcher re-plans that head through the ordinary
+// auto-plan flow under the inbox's retry budget, so the Check Run that branch
+// protection reads stops passing once GitHub answers. A delivery that runs out
+// of retries is dead-lettered and logged at Error by the dispatcher. It always
+// returns an error naming the failed publish, so the merge gate request is not
+// recorded as completed.
+func (h *Handler) queueCheckRunCatchUp(ctx context.Context, req *storage.MergeGateRequest, check *storage.Check, installationID int64, publishErr error) error {
+	guid := synthesizedDeliveryGUID(check.Repository, check.PullRequest, check.HeadSHA, mergeGateCatchUpIdentity(req))
+	inserted, err := h.enqueueSynthesizedHeadDelivery(ctx, guid, check.Repository, check.PullRequest, check.HeadSHA, installationID)
+	if err != nil {
+		h.logger.Error("merge gate failed a sibling's stored check state closed, but its Check Run still shows the old result and no re-plan could be queued; the Check Run stays wrong until the PR is pushed or its SchemaBot check is re-run",
+			"apply_id", req.ApplyIdentifier, "repo", check.Repository, "pr", check.PullRequest,
+			"check_head_sha", check.HeadSHA, "environment", req.Environment,
+			"database_type", req.DatabaseType, "database", req.DatabaseName,
+			"publish_error", publishErr, "error", err)
+		return errors.Join(
+			fmt.Errorf("stored check state for %s#%d failed closed, but its Check Run was not updated: %w", check.Repository, check.PullRequest, publishErr),
+			fmt.Errorf("queue re-plan delivery %s: %w", guid, err))
+	}
+	h.logger.Error("merge gate failed a sibling's stored check state closed, but its Check Run update failed; a durable re-plan of the PR head is queued to correct the Check Run",
+		"apply_id", req.ApplyIdentifier, "repo", check.Repository, "pr", check.PullRequest,
+		"check_head_sha", check.HeadSHA, "environment", req.Environment,
+		"database_type", req.DatabaseType, "database", req.DatabaseName,
+		"delivery_id", guid, "newly_queued", inserted, "error", publishErr)
+	return fmt.Errorf("stored check state for %s#%d failed closed, but its Check Run was not updated (re-plan delivery %s queued): %w",
+		check.Repository, check.PullRequest, guid, publishErr)
+}
+
+// mergeGateCatchUpIdentity scopes a catch-up delivery's dedup key to the
+// merge gate request, so a later apply on the same target queues its own
+// delivery instead of colliding with a finished one for the same head.
+func mergeGateCatchUpIdentity(req *storage.MergeGateRequest) string {
+	return "merge-gate\x00" + req.ApplyIdentifier
 }
 
 // failStoredCheckClosed flips a sibling PR's stored check state to blocking:
