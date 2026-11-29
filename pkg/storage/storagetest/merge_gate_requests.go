@@ -597,7 +597,7 @@ func TestMergeGateRequests(t *testing.T, h Harness) {
 	// wedged in processing with an expired lease that ClaimNext will never
 	// hand out. The stuck sweep terminalizes exactly those rows; a wedged row
 	// still under the attempt cap stays reclaimable instead.
-	t.Run("TerminateStuckProcessing", func(t *testing.T) {
+	t.Run("StuckProcessing", func(t *testing.T) {
 		ctx := t.Context()
 		store := h.NewStorage(t)
 
@@ -613,14 +613,26 @@ func TestMergeGateRequests(t *testing.T, h Harness) {
 		require.NotNil(t, underCap)
 		require.Equal(t, reclaimable.ID, underCap.ID)
 
-		var terminated int64
+		var listed []*storage.MergeGateRequest
 		require.EventuallyWithT(t, func(collect *assert.CollectT) {
-			terminated, err = store.MergeGateRequests().TerminateStuckProcessing(ctx, "attempt cap with expired lease")
+			listed, err = store.MergeGateRequests().ListStuckProcessing(ctx)
 			if !assert.NoError(collect, err) {
 				return
 			}
-			assert.Equal(collect, int64(1), terminated)
+			assert.Len(collect, listed, 1)
 		}, pollDeadline, pollInterval)
+		require.Equal(t, stuck.ID, listed[0].ID, "only the capped row with an expired lease is stuck")
+		assert.Equal(t, "db_stuck_1", listed[0].DatabaseName)
+
+		terminated, err := store.MergeGateRequests().TerminateStuck(ctx, stuck.ID, "attempt cap with expired lease")
+		require.NoError(t, err)
+		assert.True(t, terminated)
+		terminated, err = store.MergeGateRequests().TerminateStuck(ctx, stuck.ID, "attempt cap with expired lease")
+		require.NoError(t, err)
+		assert.False(t, terminated, "a second sweep finds the request already terminated")
+		terminated, err = store.MergeGateRequests().TerminateStuck(ctx, underCap.ID, "attempt cap with expired lease")
+		require.NoError(t, err)
+		assert.False(t, terminated, "an under-cap row is not stuck")
 
 		got, err := store.MergeGateRequests().GetByApplyID(ctx, stuck.ApplyID)
 		require.NoError(t, err)
@@ -651,6 +663,35 @@ func TestMergeGateRequests(t *testing.T, h Harness) {
 
 	t.Run("ClaimNext_DBError", func(t *testing.T) {
 		_, err := h.NewUnreachableStorage(t).MergeGateRequests().ClaimNext(t.Context(), "driver-a", time.Minute)
+		require.Error(t, err)
+	})
+
+	// A plan reads the newest request for its target before it reads the
+	// schema. The read covers every state and ignores other targets, and a
+	// target with no request reads zero.
+	t.Run("LatestIDForTarget", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+
+		latest, err := store.MergeGateRequests().LatestIDForTarget(ctx, "staging", storage.DatabaseTypeMySQL, "db_latest")
+		require.NoError(t, err)
+		assert.Zero(t, latest, "a target with no request reads zero")
+
+		first := record(t, store, "apply_latest_1", "staging", "db_latest", 81)
+		second := record(t, store, "apply_latest_2", "staging", "db_latest", 82)
+		record(t, store, "apply_latest_other_env", "production", "db_latest", 83)
+		record(t, store, "apply_latest_other_db", "staging", "db_latest_other", 84)
+
+		claimed := claimExpecting(t, store, first.ID)
+		require.NoError(t, store.MergeGateRequests().MarkCompleted(ctx, claimed.ID, claimed.LeaseToken))
+
+		latest, err = store.MergeGateRequests().LatestIDForTarget(ctx, "staging", storage.DatabaseTypeMySQL, "db_latest")
+		require.NoError(t, err)
+		assert.Equal(t, second.ID, latest, "the newest request for the target, whatever its state")
+	})
+
+	t.Run("LatestIDForTarget_DBError", func(t *testing.T) {
+		_, err := h.NewUnreachableStorage(t).MergeGateRequests().LatestIDForTarget(t.Context(), "staging", storage.DatabaseTypeMySQL, "db")
 		require.Error(t, err)
 	})
 
@@ -703,8 +744,10 @@ func TestMergeGateRequests(t *testing.T, h Harness) {
 		require.Error(t, err)
 	})
 
-	t.Run("TerminateStuckProcessing_DBError", func(t *testing.T) {
-		_, err := h.NewUnreachableStorage(t).MergeGateRequests().TerminateStuckProcessing(t.Context(), "sweep")
+	t.Run("StuckProcessing_DBError", func(t *testing.T) {
+		_, err := h.NewUnreachableStorage(t).MergeGateRequests().ListStuckProcessing(t.Context())
+		require.Error(t, err)
+		_, err = h.NewUnreachableStorage(t).MergeGateRequests().TerminateStuck(t.Context(), 1, "sweep")
 		require.Error(t, err)
 	})
 }

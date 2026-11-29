@@ -115,7 +115,7 @@ func (h *Handler) executeApply(
 		Target:           result.Target,
 	}
 
-	planProto, planResp, err := h.executePlanProtoWithTransientRetry(ctx, planReq, repo, pr)
+	planProto, planResp, planOrder, err := h.executePlanProtoWithTransientRetry(ctx, planReq, repo, pr)
 	if handleAdmissionError(err) {
 		return
 	}
@@ -227,6 +227,7 @@ func (h *Handler) executeApply(
 	// posted with every target's plan just before this re-plan. Work that comment
 	// did not show stops for a fresh confirmation or is refused.
 	rollout, rolloutPreview := h.reviewTimeDrift(ctx, planReq, planProto, planResp, repo, pr)
+	rollout.planOrder = planOrder
 	if handleAdmissionError(rollout.admissionErr) {
 		return
 	}

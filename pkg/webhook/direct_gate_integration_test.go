@@ -225,7 +225,7 @@ func setupNewlyDirectFixtureWithStorage(t *testing.T, dbName string, wrapStorage
 	require.NoError(t, err)
 
 	prNumber := int32(1)
-	_, planResp, err := h.executePlanProtoWithTransientRetry(t.Context(), api.PlanRequest{
+	_, planResp, _, err := h.executePlanProtoWithTransientRetry(t.Context(), api.PlanRequest{
 		Database:          schemaResult.Database,
 		Environment:       "staging",
 		Type:              schemaResult.Type,

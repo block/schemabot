@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"os"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"time"
 
@@ -76,6 +77,7 @@ const (
 	mergeGateOutcomeSkippedPRClosed   = "skipped_pr_closed"
 	mergeGateOutcomeSkippedNotManaged = "skipped_not_managed"
 	mergeGateOutcomeSkippedSuperseded = "skipped_superseded"
+	mergeGateOutcomeSkippedCurrent    = "skipped_current"
 )
 
 // StartMergeGateProcessor starts the background driver that consumes
@@ -221,21 +223,86 @@ func (h *Handler) sweepMergeGateRequests(ctx context.Context) {
 	}
 }
 
-// terminateStuckMergeGateRequests terminalizes requests wedged in
-// processing past the attempt cap with an expired lease, so a poison request
-// cannot be reclaimed forever. Each terminated request means sibling PR
-// stored checks for its target may remain stale until their PRs re-plan.
+// stuckMergeGateReason is the terminal error recorded on a request whose
+// driver stopped on its final attempt.
+const stuckMergeGateReason = "merge gate request exceeded its attempt cap with an expired lease"
+
+// terminateStuckMergeGateRequests terminalizes requests wedged in processing
+// past the attempt cap with an expired lease, so a poison request cannot be
+// reclaimed forever. The driver that stopped never finished its fan-out, so
+// before a request is terminated every sibling PR stored check for its target
+// that does not already reflect it is failed closed (MG-1). A request whose
+// siblings could not all be failed closed stays wedged, and the next sweep
+// tries again.
 func (h *Handler) terminateStuckMergeGateRequests(ctx context.Context) {
-	terminated, err := h.mergeGateStore().TerminateStuckProcessing(ctx, "merge gate request exceeded its attempt cap with an expired lease")
+	store := h.mergeGateStore()
+	stuck, err := store.ListStuckProcessing(ctx)
 	if err != nil {
-		h.logger.Error("merge gate stuck-processing sweep failed; wedged requests stay unterminalized until the next pass", "error", err)
+		h.logger.Error("merge gate stuck-processing sweep failed to list wedged requests; they stay wedged until the next pass", "error", err)
 		return
 	}
-	if terminated == 0 {
-		return
+	for _, req := range stuck {
+		if ctx.Err() != nil {
+			return
+		}
+		if err := h.failClosedStuckMergeGateSiblings(ctx, req); err != nil {
+			h.logger.Error("merge gate could not fail every sibling PR stored check closed for a wedged request; the request stays wedged and the next sweep retries",
+				"apply_id", req.ApplyIdentifier, "environment", req.Environment,
+				"database_type", req.DatabaseType, "database", req.DatabaseName,
+				"attempts", req.Attempts, "error", err)
+			continue
+		}
+		terminated, err := store.TerminateStuck(ctx, req.ID, stuckMergeGateReason)
+		if err != nil {
+			h.logger.Error("merge gate failed to terminate a wedged request after failing its siblings closed; the next sweep retries",
+				"apply_id", req.ApplyIdentifier, "environment", req.Environment,
+				"database_type", req.DatabaseType, "database", req.DatabaseName, "error", err)
+			continue
+		}
+		if !terminated {
+			h.logger.Info("merge gate wedged request was already terminated by another sweep",
+				"apply_id", req.ApplyIdentifier, "environment", req.Environment,
+				"database_type", req.DatabaseType, "database", req.DatabaseName)
+			continue
+		}
+		metrics.RecordMergeGateEventOutcome(ctx, req.DatabaseName, req.Environment, "failed_terminal")
+		h.logger.Error("merge gate terminated a request whose driver stopped on its final attempt; sibling PR stored checks for the target that it had not re-planned are failed closed until those PRs re-plan",
+			"apply_id", req.ApplyIdentifier, "environment", req.Environment,
+			"database_type", req.DatabaseType, "database", req.DatabaseName,
+			"attempts", req.Attempts)
 	}
-	h.logger.Error("merge gate requests terminated after exceeding their attempt cap; sibling PR stored checks for their targets may remain stale until those PRs re-plan. The terminated rows in merge_gate_requests name each target",
-		"terminated", terminated)
+}
+
+// failClosedStuckMergeGateSiblings fails closed every sibling PR stored check
+// for a wedged request's target that the request's fan-out would still have
+// re-planned. A failed Check Run update whose catch-up re-plan was queued
+// counts as done: the stored check state blocks and the queued delivery
+// corrects the Check Run. Any other failure is returned so the request is not
+// terminated.
+func (h *Handler) failClosedStuckMergeGateSiblings(ctx context.Context, req *storage.MergeGateRequest) error {
+	// Pending requests for the target were not coalesced into this one, so it
+	// covers only itself.
+	req.CoveredThroughID = req.ID
+	checks, err := h.listTargetChecks(ctx, req)
+	if err != nil {
+		return err
+	}
+	cause := fmt.Errorf("merge gate driver stopped on its final attempt before re-planning this PR")
+	var errs []error
+	for _, check := range checks {
+		if isOriginatingChange(check, req) || plannedThroughCoveredRequests(check, req) {
+			continue
+		}
+		if check.Status == checkStatusInProgress {
+			// A started apply owns this row, and its own lifecycle settles it.
+			continue
+		}
+		err := h.failClosedAfterRetriesExhausted(ctx, req, check, cause)
+		if err != nil && !errors.Is(err, errCheckRunCatchUpQueued) {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // drainMergeGateRequests claims and drives requests until none remain
@@ -301,6 +368,7 @@ func (h *Handler) driveClaimedMergeGate(ctx context.Context, store storage.Merge
 		pending = nil
 	}
 	siblings := h.coveredMergeGateSiblings(req, pending)
+	req.CoveredThroughID = coveredThroughID(req, siblings)
 
 	runCtx, cancelRun := context.WithCancel(ctx)
 	stopHeartbeat := h.startMergeGateHeartbeat(runCtx, req, cancelRun)
@@ -470,6 +538,18 @@ func (h *Handler) fanOutMergeGate(ctx context.Context, req *storage.MergeGateReq
 				"apply_id", req.ApplyIdentifier, "repo", check.Repository, "pr", check.PullRequest,
 				"environment", req.Environment, "database_type", req.DatabaseType,
 				"database", req.DatabaseName)
+			continue
+		}
+		if plannedThroughCoveredRequests(check, req) {
+			// A plan that started after every covered apply completed already
+			// stored this result, so re-planning would compute the same thing.
+			// This also keeps a retry to the siblings that failed.
+			h.logger.Info("merge gate skipping sibling PR whose stored plan already reflects the schema change",
+				"apply_id", req.ApplyIdentifier, "repo", check.Repository, "pr", check.PullRequest,
+				"environment", req.Environment, "database_type", req.DatabaseType,
+				"database", req.DatabaseName, "planned_through_request_id", check.PlannedThroughRequestID,
+				"covered_through_request_id", req.CoveredThroughID)
+			metrics.RecordMergeGatePROutcome(ctx, req.DatabaseName, req.Environment, mergeGateOutcomeSkippedCurrent)
 			continue
 		}
 		targets = append(targets, check)
@@ -653,7 +733,7 @@ func (h *Handler) refreshPRPlanForTarget(ctx context.Context, req *storage.Merge
 		return h.blockCheckForFailedRefresh(prCtx, client, req, check,
 			fmt.Errorf("verify shared schema ignore lists: %w", err))
 	}
-	planProto, planResp, err := h.executePlanProtoWithTransientRetry(prCtx, planReq, repo, pr)
+	planProto, planResp, planOrder, err := h.executePlanProtoWithTransientRetry(prCtx, planReq, repo, pr)
 	if err != nil {
 		return h.blockCheckForFailedRefresh(prCtx, client, req, check,
 			fmt.Errorf("re-plan against changed schema: %w", err))
@@ -662,6 +742,7 @@ func (h *Handler) refreshPRPlanForTarget(ctx context.Context, req *storage.Merge
 	// Roll up every deployment's diff against the refreshed plan so drift on a
 	// non-primary deployment fails the check closed, exactly as at review time.
 	drift, _ := h.reviewTimeDrift(prCtx, planReq, planProto, planResp, repo, pr)
+	drift.planOrder = planOrder
 	if drift.admissionErr != nil {
 		return h.blockCheckForFailedRefresh(prCtx, client, req, check,
 			fmt.Errorf("admit re-planned rollout: %w", drift.admissionErr))
@@ -706,6 +787,13 @@ func (h *Handler) refreshPRPlanForTarget(ctx context.Context, req *storage.Merge
 			"environment", req.Environment, "database_type", req.DatabaseType,
 			"database", req.DatabaseName, "planned_head_sha", schemaResult.HeadSHA)
 		metrics.RecordMergeGatePROutcome(ctx, req.DatabaseName, req.Environment, mergeGateOutcomeSkippedPRClosed)
+		return nil
+	case planCheckSupersededByNewerPlan:
+		h.logger.Info("merge gate re-plan not stored: a plan that started after a newer apply on the target already stored its result",
+			"apply_id", req.ApplyIdentifier, "repo", repo, "pr", pr,
+			"environment", req.Environment, "database_type", req.DatabaseType,
+			"database", req.DatabaseName, "planned_head_sha", schemaResult.HeadSHA)
+		metrics.RecordMergeGatePROutcome(ctx, req.DatabaseName, req.Environment, mergeGateOutcomeSkippedSuperseded)
 		return nil
 	}
 	h.updateAggregateCheck(prCtx, client, repo, pr, sha)
@@ -804,9 +892,13 @@ func (h *Handler) queueCheckRunCatchUp(ctx context.Context, req *storage.MergeGa
 		"check_head_sha", check.HeadSHA, "environment", req.Environment,
 		"database_type", req.DatabaseType, "database", req.DatabaseName,
 		"delivery_id", guid, "newly_queued", inserted, "error", publishErr)
-	return fmt.Errorf("stored check state for %s#%d failed closed, but its Check Run was not updated (re-plan delivery %s queued): %w",
-		check.Repository, check.PullRequest, guid, publishErr)
+	return fmt.Errorf("stored check state for %s#%d failed closed, but its Check Run was not updated (%w %s): %w",
+		check.Repository, check.PullRequest, errCheckRunCatchUpQueued, guid, publishErr)
 }
+
+// errCheckRunCatchUpQueued marks a fail-closed sibling whose Check Run update
+// failed but whose durable catch-up re-plan was queued.
+var errCheckRunCatchUpQueued = errors.New("re-plan delivery queued")
 
 // mergeGateCatchUpIdentity scopes a catch-up delivery's dedup key to the
 // merge gate request, so a later apply on the same target queues its own
@@ -834,6 +926,9 @@ func (h *Handler) failStoredCheckClosed(ctx context.Context, req *storage.MergeG
 	blocked.HasChanges = true
 	blocked.BlockingReason = schemaChangedReplanFailedBlock.blockingReason
 	blocked.ErrorMessage = schemaChangedReplanFailedBlock.message
+	// The block stands for every covered apply, so a plan that started
+	// before them cannot replace it.
+	blocked.PlannedThroughRequestID = max(req.ID, req.CoveredThroughID)
 	blocked.ChangeSummary = sanitizeSummaryCell(fmt.Sprintf(
 		"schema for %s in %s changed (apply %s); re-plan failed — see server logs",
 		req.DatabaseName, req.Environment, req.ApplyIdentifier))
@@ -983,6 +1078,39 @@ func (h *Handler) releaseInterruptedMergeGate(ctx context.Context, store storage
 	h.logger.Info("merge gate driver stopped mid-fan-out and handed the request back with its attempt refunded",
 		"apply_id", req.ApplyIdentifier, "environment", req.Environment,
 		"database_type", req.DatabaseType, "database", req.DatabaseName, "error", fanErr)
+}
+
+// coveredThroughID returns the highest id among the claimed request and the
+// pending siblings its fan-out covers.
+func coveredThroughID(req *storage.MergeGateRequest, siblings []*storage.MergeGateRequest) int64 {
+	through := req.ID
+	for _, sibling := range siblings {
+		through = max(through, sibling.ID)
+	}
+	return through
+}
+
+// plannedThroughCoveredRequests reports whether a sibling's stored plan
+// started after every apply the fan-out covers completed. A row the merge
+// gate failed closed is never current: its marker stands for the block, not
+// for a plan, and a retry must re-plan it to release it.
+//
+// A row blocked for a review-time reason is never current either. When a
+// re-plan of such a row fails, MarkBlockedForFailedRefresh keeps its reason
+// but still raises its marker, so the marker no longer shows how far its plan
+// reached.
+//
+// The comparison uses the claimed request's own id as a floor, so a request
+// whose covered id was never set re-plans its siblings instead of skipping
+// every one of them.
+func plannedThroughCoveredRequests(check *storage.Check, req *storage.MergeGateRequest) bool {
+	if check.BlockingReason == schemaChangedReplanFailedBlock.blockingReason {
+		return false
+	}
+	if slices.Contains(storage.ReviewTimeBlockingReasons(), check.BlockingReason) {
+		return false
+	}
+	return check.PlannedThroughRequestID >= max(req.ID, req.CoveredThroughID)
 }
 
 // isOriginatingChange reports whether a stored check belongs to the change

@@ -173,7 +173,7 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 	}
 
 	// Execute plan via the service
-	planProto, planResp, err := h.executePlanProtoWithTransientRetry(ctx, planReq, repo, pr)
+	planProto, planResp, planOrder, err := h.executePlanProtoWithTransientRetry(ctx, planReq, repo, pr)
 	if _, refused := errors.AsType[*api.PRSchemaAdmissionError](err); refused {
 		h.answerPRSchemaPlanRefusal(w, repo, pr, installationID, environment, requestedBy, err)
 		return
@@ -226,6 +226,7 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 	// Roll up every deployment's diff against the primary plan so drift on a
 	// non-primary deployment fails the check closed at review time.
 	drift, driftPreview := h.reviewTimeDrift(ctx, planReq, planProto, planResp, repo, pr)
+	drift.planOrder = planOrder
 	if drift.admissionErr != nil {
 		h.answerPRSchemaPlanRefusal(w, repo, pr, installationID, environment, requestedBy, drift.admissionErr)
 		return
@@ -902,7 +903,7 @@ func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant s
 			continue
 		}
 
-		planProto, planResp, err := h.executePlanProtoWithTransientRetry(ctx, planReq, repo, pr)
+		planProto, planResp, planOrder, err := h.executePlanProtoWithTransientRetry(ctx, planReq, repo, pr)
 		if _, refused := errors.AsType[*api.PRSchemaAdmissionError](err); refused {
 			if !isAutoPlan || !isPRSchemaRefusal(err) {
 				h.answerPRSchemaPlanRefusal(nil, repo, pr, installationID, env, requestedBy, err)
@@ -939,6 +940,7 @@ func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant s
 		// Roll up every deployment's diff against the primary plan so drift on a
 		// non-primary deployment fails the check closed at review time.
 		drift, driftPreview := h.reviewTimeDrift(ctx, planReq, planProto, planResp, repo, pr)
+		drift.planOrder = planOrder
 		if drift.admissionErr != nil {
 			h.answerPRSchemaPlanRefusal(nil, repo, pr, installationID, env, requestedBy, drift.admissionErr)
 			return

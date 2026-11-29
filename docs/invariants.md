@@ -688,7 +688,10 @@ Work from an older head SHA never satisfies branch protection for a newer head, 
 while an apply is mutating the database never becomes the merge-gating source of truth.
 *Enforced:* the commit stamp each check row carries and the guard refusing a write whose commit is
 no longer the head (`pkg/webhook/check_records.go`); stale-webhook and mid-apply plan guards
-(`pkg/webhook/plan.go`); the promotion gate, which accepts a prior environment's result only when
+(`pkg/webhook/plan.go`); the plan position each plan reads before the schema
+(`executePlanProtoWithTransientRetry` in `pkg/webhook/plan_retry.go`), which storage uses to
+refuse a plan result older than the one it holds (`writePlanResultUnlessApplyOwned` in
+`pkg/storage/internal/sqlstore/checks.go`); the promotion gate, which accepts a prior environment's result only when
 it was recorded on the PR head (`pkg/webhook/check_prior_env.go`). MG-11 is the other direction: making sure a real outcome does reach the
 gating commit.
 

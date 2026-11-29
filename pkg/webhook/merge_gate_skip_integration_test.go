@@ -192,6 +192,7 @@ func TestE2EMergeGateFinalAttemptFailsUnreadableSiblingClosed(t *testing.T) {
 	assert.Equal(t, checkConclusionActionRequired, after.Conclusion)
 	assert.Equal(t, schemaChangedReplanFailedBlock.blockingReason, after.BlockingReason)
 	assert.Contains(t, after.ChangeSummary, "re-plan failed")
+	assert.Equal(t, finished.ID, after.PlannedThroughRequestID, "the block stands for the request, so a plan that started before it cannot replace it")
 }
 
 // When GitHub stays unavailable through the request's final attempt, the

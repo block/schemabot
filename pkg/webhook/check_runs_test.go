@@ -42,6 +42,20 @@ func (s *emptyStorage) PlanComments() storage.PlanCommentStore {
 	return &emptyPlanCommentStore{}
 }
 
+func (s *emptyStorage) MergeGateRequests() storage.MergeGateRequestStore {
+	return &emptyMergeGateRequestStore{}
+}
+
+// emptyMergeGateRequestStore has no merge gate requests, so every plan is
+// planned through request zero.
+type emptyMergeGateRequestStore struct {
+	storage.MergeGateRequestStore
+}
+
+func (s *emptyMergeGateRequestStore) LatestIDForTarget(context.Context, string, string, string) (int64, error) {
+	return 0, nil
+}
+
 type emptyPlanCommentStore struct {
 	storage.PlanCommentStore
 }

@@ -1330,7 +1330,7 @@ type planResultFailingCheckStore struct {
 	storage.CheckStore
 }
 
-func (s *planResultFailingCheckStore) UpsertPlanResult(context.Context, *storage.Check, storage.PlanDriftState) (bool, error) {
+func (s *planResultFailingCheckStore) UpsertPlanResult(context.Context, *storage.Check, storage.PlanDriftState, storage.PlanOrder) (bool, error) {
 	return false, errors.New("store plan result: injected failure")
 }
 

@@ -2729,7 +2729,10 @@ func RecordMergeGateRecordFailure(ctx context.Context, database, environment str
 //     (config removed or database dropped from the PR's schema files).
 //   - "skipped_superseded": a racing write (a synchronize that re-planned a
 //     newer head, or an apply that claimed the row) landed first and is
-//     authoritative; the refresh yielded to it.
+//     authoritative; the refresh yielded to it. A plan that started after a
+//     newer apply on the target storing its result first counts here too.
+//   - "skipped_current": the PR's stored plan started after every apply the
+//     fan-out covers completed, so it already reflects the schema change.
 func RecordMergeGatePROutcome(ctx context.Context, database, environment, outcome string) {
 	addCounter(ctx, "schemabot.merge_gate.pr_refreshes_total",
 		"Total per-PR outcomes of merge gate fan-out after a target schema changed", "{refresh}",

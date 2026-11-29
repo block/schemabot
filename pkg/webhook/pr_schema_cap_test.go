@@ -390,7 +390,7 @@ func TestPRSchemaCapStopsRetryAfterLabelRemoval(t *testing.T) {
 	req := planRetryTestRequest()
 	req.Database, req.Repository = "db0", schemaCapTestRepo
 	req.HeadSHA, req.PullRequest = new("head"), new(int32(1))
-	_, _, err = f.executePlanProtoWithTransientRetry(withPRSchemaAdmission(t.Context(), admission), req, schemaCapTestRepo, 1)
+	_, _, _, err = f.executePlanProtoWithTransientRetry(withPRSchemaAdmission(t.Context(), admission), req, schemaCapTestRepo, 1)
 	require.ErrorIs(t, err, errPRSchemaCapHeld)
 	require.Equal(t, 1, planner.calls)
 }

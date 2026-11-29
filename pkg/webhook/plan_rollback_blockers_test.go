@@ -70,7 +70,7 @@ func TestPlanComment_SaysWhyTheApplyCannotBeRolledBack(t *testing.T) {
 		"users.sql": "CREATE TABLE users (id bigint PRIMARY KEY, email text)",
 	}}}
 
-	_, planResp, err := h.executePlanProtoWithTransientRetry(t.Context(), planReq, "octocat/orders", 7)
+	_, planResp, _, err := h.executePlanProtoWithTransientRetry(t.Context(), planReq, "octocat/orders", 7)
 	require.NoError(t, err)
 
 	schema := &ghclient.SchemaRequestResult{Database: "orders", Type: storage.DatabaseTypePostgres}
