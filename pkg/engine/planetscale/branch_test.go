@@ -494,6 +494,7 @@ func TestVerifyBranchMatchesDesired_ReadsVSchemaOncePerValidation(t *testing.T) 
 
 	err := validate()
 	require.ErrorContains(t, err, "keyspace commerce has unexpected VSchema difference after apply")
+	require.ErrorIs(t, err, errVSchemaDifference)
 	assert.Equal(t, 1, client.reads, "one VSchema read per validation")
 	assert.Equal(t, 0, client.lookups)
 
@@ -863,6 +864,20 @@ func TestVerifyBranchMatchesDesiredWithRetry_TransientVSchemaReadErrors(t *testi
 		client := &transientVSchemaClient{always: &ps.Error{Code: ps.ErrRetry}}
 		err := validate(client)
 		require.ErrorContains(t, err, "branch schema still not validated after 18 attempts")
+		assert.Equal(t, branchValidationAttempts, client.reads)
+	})
+
+	t.Run("stale VSchema read clears on a later read", func(t *testing.T) {
+		client := &laggingVSchemaClient{notFoundReads: 2, vschema: &ps.VSchema{Raw: desiredVSchema}, existing: []string{"commerce"}}
+		require.NoError(t, validate(client))
+		assert.Equal(t, 3, client.reads)
+	})
+
+	t.Run("VSchema difference that never clears fails after the transient bound", func(t *testing.T) {
+		client := &laggingVSchemaClient{notFoundReads: branchValidationAttempts + 1, vschema: &ps.VSchema{Raw: desiredVSchema}, existing: []string{"commerce"}}
+		err := validate(client)
+		require.ErrorContains(t, err, "branch schema still not validated after 18 attempts")
+		require.ErrorIs(t, err, errVSchemaDifference)
 		assert.Equal(t, branchValidationAttempts, client.reads)
 	})
 }
