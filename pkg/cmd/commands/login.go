@@ -179,7 +179,11 @@ func launchBrowser(url string) error {
 	if err := printAuthURL(url); err != nil {
 		return err
 	}
+	return startBrowser(url)
+}
 
+// startBrowser opens url in the system browser without waiting for it.
+func startBrowser(url string) error {
 	var name string
 	var args []string
 	switch runtime.GOOS {
@@ -190,8 +194,8 @@ func launchBrowser(url string) error {
 	default:
 		name, args = "xdg-open", []string{url}
 	}
-	// Background, not the login context: the launcher hands off to the browser
-	// and exits, so the launch must not be killed when the login deadline fires.
+	// Background, not the caller's context: the launcher hands off to the
+	// browser and exits, so the launch must not be killed when a deadline fires.
 	launcher := exec.CommandContext(context.Background(), name, args...)
 	if err := launcher.Start(); err != nil {
 		return fmt.Errorf("launch browser via %s: %w", name, err)
