@@ -145,6 +145,11 @@ type artifactRelease struct {
 	// added that the earlier release removed, and one replaced under its
 	// name since, are not the retry's to touch.
 	left map[string]string
+	// settled is set only on a retry, and the release fills it with each
+	// constraint in left that it removed or found replaced. A retry that
+	// fails part-way keeps tracking every other constraint in left, so the
+	// constraints on a table it never reached are not lost.
+	settled map[string]bool
 	// beforeRelease, when set, runs under the hold on the target before
 	// anything is released, and an error from it releases nothing. A
 	// decision that a later write to the target could make stale belongs
@@ -362,6 +367,7 @@ func (c *LocalClient) releaseNamespaceArtifacts(ctx context.Context, eng engine.
 	if result != nil {
 		remaining = result.RemainingConstraints
 	}
+	kind.markSettled(result)
 	// What the release did is recorded before its error is returned: a release
 	// that fails part-way has still moved the copy, and the entry naming where
 	// it went is what an operator follows to recover it.
@@ -379,11 +385,16 @@ func (c *LocalClient) releaseNamespaceArtifacts(ctx context.Context, eng engine.
 	return reclaimed, remaining, nil
 }
 
-// withoutReported returns result without the remaining constraints an earlier
-// attempt already logged as still on the target, so a retry that leaves them
-// again adds nothing to the apply log.
+// withoutReported returns what a retry's result adds to the apply log beyond
+// what the first release already wrote there. reported is nil on the first
+// release, which logs everything. A retry logs every constraint it removes,
+// but not a constraint it leaves that the first release already said is
+// still on the target. Of the constraints it keeps on purpose, a retry logs
+// only one it had been retrying, which means that constraint was replaced
+// under its name. Every other kept constraint was on the table when the
+// first release logged it.
 func withoutReported(result *engine.ReleaseArtifactsResult, reported map[string]bool) *engine.ReleaseArtifactsResult {
-	if result == nil || len(reported) == 0 {
+	if result == nil || reported == nil {
 		return result
 	}
 	filtered := *result
@@ -393,7 +404,31 @@ func withoutReported(result *engine.ReleaseArtifactsResult, reported map[string]
 			filtered.RemainingConstraints = append(filtered.RemainingConstraints, constraint)
 		}
 	}
+	filtered.PreexistingConstraints = nil
+	for _, constraint := range result.PreexistingConstraints {
+		if reported[constraintKey(constraint.Table, constraint.Name)] {
+			filtered.PreexistingConstraints = append(filtered.PreexistingConstraints, constraint)
+		}
+	}
 	return &filtered
+}
+
+// markSettled records, on a retry, each constraint the earlier release left
+// that result says the retry no longer needs to track: one it removed, and
+// one it kept because what is under the name now is not what the earlier
+// release left.
+func (kind artifactRelease) markSettled(result *engine.ReleaseArtifactsResult) {
+	if kind.settled == nil || result == nil {
+		return
+	}
+	for _, constraints := range [][]engine.EngineConstraint{result.RemovedConstraints, result.PreexistingConstraints} {
+		for _, constraint := range constraints {
+			key := constraintKey(constraint.Table, constraint.Name)
+			if _, ok := kind.left[key]; ok {
+				kind.settled[key] = true
+			}
+		}
+	}
 }
 
 // retriedConstraints narrows added, the constraints the apply's tasks added

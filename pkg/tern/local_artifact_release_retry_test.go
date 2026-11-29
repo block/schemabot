@@ -49,6 +49,81 @@ func TestWithoutReportedDropsOnlyConstraintsAlreadyReported(t *testing.T) {
 	assert.Same(t, result, withoutReported(result, nil), "a first release reports everything")
 }
 
+// A retry does not repeat the apply log lines the first release wrote for
+// constraints it kept on purpose, such as a helper an earlier run left on the
+// table. It logs a kept constraint only when it is one the retry was
+// tracking, since that one was replaced under its name after the first
+// release.
+func TestWithoutReportedLogsOnlyAReplacedConstraintAmongTheKept(t *testing.T) {
+	replaced := engine.EngineConstraint{Table: "public.users", Name: "users_name_not_null_check"}
+	takenOver := engine.EngineConstraint{Table: "public.users", Name: "users_email_not_null_check"}
+	result := &engine.ReleaseArtifactsResult{
+		PreexistingConstraints: []engine.EngineConstraint{replaced, takenOver},
+	}
+
+	filtered := withoutReported(result, map[string]bool{constraintKey(replaced.Table, replaced.Name): true})
+	assert.Equal(t, []engine.EngineConstraint{replaced}, filtered.PreexistingConstraints)
+	assert.Len(t, result.PreexistingConstraints, 2, "the engine's result is left as it was")
+}
+
+// A retry that removes the helper on users but fails to read orders' helpers
+// keeps tracking the helper on orders, with the definition the first release
+// recorded, so the next retry can still drop it. A helper the retry found
+// replaced under its name is no longer tracked.
+func TestCarriedForwardKeepsWhatAFailedRetryNeverReached(t *testing.T) {
+	recorded := []storage.ReleaseConstraint{
+		{Table: "public.users", Name: "users_name_not_null_check", Definition: "CHECK ((name IS NOT NULL)) NOT VALID"},
+		{Table: "public.orders", Name: "orders_total_not_null_check", Definition: "CHECK ((total IS NOT NULL)) NOT VALID"},
+		{Table: "public.accounts", Name: "accounts_owner_not_null_check", Definition: "CHECK ((owner IS NOT NULL)) NOT VALID"},
+		{Table: "public.items", Name: "items_sku_not_null_check", Definition: "CHECK ((sku IS NOT NULL)) NOT VALID"},
+	}
+	stillLocked := engine.EngineConstraint{Table: "public.accounts", Name: "accounts_owner_not_null_check", Definition: "CHECK ((owner IS NOT NULL)) NOT VALID"}
+	settled := map[string]bool{
+		constraintKey("public.users", "users_name_not_null_check"): true,
+		constraintKey("public.items", "items_sku_not_null_check"):  true,
+	}
+
+	carried := carriedForward(recorded, []engine.EngineConstraint{stillLocked}, settled)
+	require.Len(t, carried, 2)
+	assert.Equal(t, stillLocked, carried[0], "a constraint the retry reports leaving is tracked as it reported it")
+	assert.Equal(t, "public.orders", carried[1].Table)
+	assert.Equal(t, "orders_total_not_null_check", carried[1].Name)
+	assert.Equal(t, "CHECK ((total IS NOT NULL)) NOT VALID", carried[1].Definition, "the next retry checks the definition the first release recorded")
+
+	assert.Len(t, carriedForward(recorded, nil, nil), len(recorded), "a retry that reached nothing tracks everything the first release left")
+}
+
+// The release marks a constraint it was retrying as settled when it removes
+// it or finds it replaced, and marks nothing else.
+func TestMarkSettledRecordsOnlyTheRetriedConstraints(t *testing.T) {
+	removed := engine.EngineConstraint{Table: "public.users", Name: "users_name_not_null_check"}
+	replaced := engine.EngineConstraint{Table: "public.orders", Name: "orders_total_not_null_check"}
+	takenOver := engine.EngineConstraint{Table: "public.orders", Name: "orders_note_not_null_check"}
+	left := engine.EngineConstraint{Table: "public.accounts", Name: "accounts_owner_not_null_check"}
+	kind := artifactRelease{
+		left: map[string]string{
+			constraintKey(removed.Table, removed.Name):   "",
+			constraintKey(replaced.Table, replaced.Name): "",
+			constraintKey(left.Table, left.Name):         "",
+		},
+		settled: map[string]bool{},
+	}
+
+	kind.markSettled(&engine.ReleaseArtifactsResult{
+		RemovedConstraints:     []engine.EngineConstraint{removed},
+		PreexistingConstraints: []engine.EngineConstraint{replaced, takenOver},
+		RemainingConstraints:   []engine.EngineConstraint{left},
+	})
+	assert.Equal(t, map[string]bool{
+		constraintKey(removed.Table, removed.Name):   true,
+		constraintKey(replaced.Table, replaced.Name): true,
+	}, kind.settled)
+
+	cancelled := artifactRelease{}
+	cancelled.markSettled(&engine.ReleaseArtifactsResult{RemovedConstraints: []engine.EngineConstraint{removed}})
+	assert.Nil(t, cancelled.settled, "a first release tracks nothing")
+}
+
 // A cancelled apply that ran on two deployments releases each operation's
 // tasks on their own, in operation order, and an apply without operations
 // releases its tasks as one group.

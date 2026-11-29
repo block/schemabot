@@ -137,7 +137,7 @@ func (s *artifactReleaseStore) ClaimNext(ctx context.Context, hold time.Duration
 		res, err := s.db.ExecContext(ctx, `
 			UPDATE artifact_releases
 			SET claim_token = ?, next_attempt_at = `+s.nextAttempt(hold)+`, updated_at = `+now+`
-			WHERE apply_id = ? AND apply_operation_id = ? AND status = ?`,
+			WHERE apply_id = ? AND apply_operation_id = ? AND status = ? AND next_attempt_at <= `+now,
 			token, due.ApplyID, due.ApplyOperationID, storage.ArtifactReleasePending)
 		if err != nil {
 			return nil, fmt.Errorf("claim artifact release for apply %d operation %d for %s: %w", due.ApplyID, due.ApplyOperationID, hold, err)
@@ -147,10 +147,9 @@ func (s *artifactReleaseStore) ClaimNext(ctx context.Context, hold time.Duration
 			return nil, fmt.Errorf("count claimed artifact release rows for apply %d operation %d: %w", due.ApplyID, due.ApplyOperationID, err)
 		}
 		if n == 0 {
-			// Every write to a pending row is a claim under this election or
-			// a claimed retry's outcome, which settles it or moves its next
-			// attempt out, so a due row that changed under the election is
-			// no longer due.
+			// A retry still running from an earlier claim settled the row or
+			// moved its next attempt out after it was read, so it is no
+			// longer due.
 			return nil, nil
 		}
 		due.ClaimToken = token

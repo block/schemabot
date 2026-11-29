@@ -165,6 +165,7 @@ func (c *LocalClient) RetryArtifactRelease(ctx context.Context, release *storage
 	})
 	kind.reported = make(map[string]bool, len(release.Remaining))
 	kind.left = make(map[string]string, len(release.Remaining))
+	kind.settled = make(map[string]bool, len(release.Remaining))
 	for _, constraint := range release.Remaining {
 		key := constraintKey(constraint.Table, constraint.Name)
 		kind.reported[key] = true
@@ -196,13 +197,13 @@ func (c *LocalClient) RetryArtifactRelease(ctx context.Context, release *storage
 	if errors.As(releaseErr, &superseded) {
 		return c.abandonSupersededRelease(ctx, apply, superseded.later, release, attrs)
 	}
+	if releaseErr != nil {
+		// A release that fails stops short of some tables, or of all of them
+		// when another apply holds the target, so what it reports leaving is
+		// not everything still there.
+		remaining = carriedForward(release.Remaining, remaining, kind.settled)
+	}
 	if len(remaining) > 0 || releaseErr != nil {
-		if len(remaining) == 0 {
-			// The release failed before it reached the constraints, such as
-			// when another apply holds the target, so they are where they
-			// were.
-			remaining = engineConstraints(release.Remaining)
-		}
 		return c.recordRetry(ctx, release, remaining, releaseErr, attrs)
 	}
 
@@ -302,6 +303,26 @@ func releaseConstraints(constraints []engine.EngineConstraint) []storage.Release
 		out = append(out, storage.ReleaseConstraint{Table: constraint.Table, Name: constraint.Name, Definition: constraint.Definition, Effect: constraint.Effect, Removal: constraint.Removal})
 	}
 	return out
+}
+
+// carriedForward returns what a retry that failed part-way still has to
+// track: every constraint it reports leaving, and every constraint the
+// earlier release left that the retry did not report and did not settle,
+// because it never reached that constraint's table.
+func carriedForward(recorded []storage.ReleaseConstraint, remaining []engine.EngineConstraint, settled map[string]bool) []engine.EngineConstraint {
+	carried := slices.Clone(remaining)
+	seen := make(map[string]bool, len(remaining))
+	for _, constraint := range remaining {
+		seen[constraintKey(constraint.Table, constraint.Name)] = true
+	}
+	for _, constraint := range engineConstraints(recorded) {
+		key := constraintKey(constraint.Table, constraint.Name)
+		if seen[key] || settled[key] {
+			continue
+		}
+		carried = append(carried, constraint)
+	}
+	return carried
 }
 
 func engineConstraints(constraints []storage.ReleaseConstraint) []engine.EngineConstraint {
