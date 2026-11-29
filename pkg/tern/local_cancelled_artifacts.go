@@ -72,8 +72,16 @@ type namespaceArtifacts struct {
 // destructive direction here is continuing the work, not stopping it, and
 // leftover artifacts are inert disk where an undeliverable cancel is a wedged
 // pull request.
+//
+// A constraint the release added and could not drop, such as a helper a lock
+// holder kept it from dropping, is recorded as a pending release, which the
+// operator retries until the constraint is gone (see RetryArtifactRelease).
 func (c *LocalClient) releaseCancelledArtifacts(ctx context.Context, eng engine.Engine, apply *storage.Apply, tasks []*storage.Task) error {
-	return c.releaseArtifacts(ctx, eng, apply, tasks, cancelledRelease)
+	remaining, err := c.releaseArtifacts(ctx, eng, apply, tasks, cancelledRelease)
+	if apply != nil && len(remaining) > 0 {
+		c.recordPendingRelease(ctx, apply, cancelledRelease, remaining, err)
+	}
+	return err
 }
 
 // artifactRelease is one way a schema change can stop short with its
@@ -82,6 +90,10 @@ func (c *LocalClient) releaseCancelledArtifacts(ctx context.Context, eng engine.
 type artifactRelease struct {
 	outcome string
 	release func(context.Context, engine.Engine, *engine.ReleaseArtifactsRequest) (bool, *engine.ReleaseArtifactsResult, error)
+	// reported names, by schema-qualified table and constraint, the
+	// constraints an earlier attempt already told the apply log are still on
+	// the target, so a retry that leaves them again does not repeat it.
+	reported map[string]bool
 }
 
 var (
@@ -123,7 +135,7 @@ func (c *LocalClient) releaseFailedApplyArtifacts(ctx context.Context, apply *st
 			sameTable = append(sameTable, task)
 		}
 	}
-	if err := c.releaseArtifacts(ctx, eng, apply, sameTable, failedRelease); err != nil {
+	if _, err := c.releaseArtifacts(ctx, eng, apply, sameTable, failedRelease); err != nil {
 		c.logSkippedArtifactRelease(ctx, apply, failedRelease, err)
 	}
 }
@@ -182,29 +194,34 @@ func sameTaskTable(a, b *storage.Task) bool {
 
 // releaseArtifacts reclaims what a stopped apply left on the target through
 // kind's engine capability, under an exclusive hold on that target.
-func (c *LocalClient) releaseArtifacts(ctx context.Context, eng engine.Engine, apply *storage.Apply, tasks []*storage.Task, kind artifactRelease) error {
+//
+// It returns the constraints the apply added that the release found and could
+// not drop, which go on checking the application's writes.
+func (c *LocalClient) releaseArtifacts(ctx context.Context, eng engine.Engine, apply *storage.Apply, tasks []*storage.Task, kind artifactRelease) ([]engine.EngineConstraint, error) {
 	if eng == nil {
-		return fmt.Errorf("no engine configured for type: %s", c.config.Type)
+		return nil, fmt.Errorf("no engine configured for type: %s", c.config.Type)
 	}
 	if apply == nil {
-		return fmt.Errorf("apply is required to reclaim %s schema change artifacts", kind.outcome)
+		return nil, fmt.Errorf("apply is required to reclaim %s schema change artifacts", kind.outcome)
 	}
 
 	byNamespace := c.cancelledArtifactTables(apply, tasks)
 	if len(byNamespace) == 0 {
 		c.logger.Debug("schema change names no tables, so it left no artifacts to reclaim",
 			append(apply.LogAttrs(), "outcome", kind.outcome)...)
-		return nil
+		return nil, nil
 	}
 
 	releaseCtx, cancel := context.WithTimeout(ctx, cancelledArtifactReleaseTimeout)
 	defer cancel()
 
+	var remaining []engine.EngineConstraint
 	err := c.storage.Applies().WithExclusiveTarget(releaseCtx, apply, func(ctx context.Context) error {
 		reclaimedAny := false
 		for _, namespace := range slices.Sorted(maps.Keys(byNamespace)) {
-			reclaimed, err := c.releaseNamespaceArtifacts(ctx, eng, apply, namespace, byNamespace[namespace], kind)
+			reclaimed, left, err := c.releaseNamespaceArtifacts(ctx, eng, apply, namespace, byNamespace[namespace], kind)
 			reclaimedAny = reclaimedAny || reclaimed
+			remaining = append(remaining, left...)
 			if err != nil {
 				return &artifactReleaseError{outcome: kind.outcome, namespace: namespace, reclaimedAny: reclaimedAny, err: err}
 			}
@@ -217,7 +234,7 @@ func (c *LocalClient) releaseArtifacts(ctx context.Context, eng engine.Engine, a
 		// release's own clock is what says it ran out of time.
 		err = fmt.Errorf("release ran past its %s hold on the target: %w", cancelledArtifactReleaseTimeout, errors.Join(context.DeadlineExceeded, err))
 	}
-	return err
+	return remaining, err
 }
 
 // releaseOutranItsHold reports whether a failed release failed because its hold
@@ -246,18 +263,19 @@ func (e *artifactReleaseError) Unwrap() error { return e.err }
 // releaseNamespaceArtifacts reclaims one schema's artifacts and records where
 // its data went, so an operator can answer "where did my copy go" from the pull
 // request timeline rather than a server-log dig. It reports whether anything
-// was reclaimed, including by a release that then failed.
-func (c *LocalClient) releaseNamespaceArtifacts(ctx context.Context, eng engine.Engine, apply *storage.Apply, namespace string, artifacts *namespaceArtifacts, kind artifactRelease) (bool, error) {
+// was reclaimed, including by a release that then failed, and the constraints
+// the apply added that it could not drop.
+func (c *LocalClient) releaseNamespaceArtifacts(ctx context.Context, eng engine.Engine, apply *storage.Apply, namespace string, artifacts *namespaceArtifacts, kind artifactRelease) (bool, []engine.EngineConstraint, error) {
 	creds, err := c.credentialsForTask(artifacts.task)
 	if err != nil {
-		return false, fmt.Errorf("resolve credentials to reclaim artifacts in %s: %w", namespace, err)
+		return false, nil, fmt.Errorf("resolve credentials to reclaim artifacts in %s: %w", namespace, err)
 	}
 
 	// The engine reaches the tables in the target's own schema, which a schema
 	// override can name differently from the namespace the tasks record.
 	physical, err := c.physicalNamespace(namespace)
 	if err != nil {
-		return false, fmt.Errorf("resolve the schema to reclaim artifacts in %s: %w", namespace, err)
+		return false, nil, fmt.Errorf("resolve the schema to reclaim artifacts in %s: %w", namespace, err)
 	}
 	supported, result, err := kind.release(ctx, eng, &engine.ReleaseArtifactsRequest{
 		Database:             physical,
@@ -272,14 +290,18 @@ func (c *LocalClient) releaseNamespaceArtifacts(ctx context.Context, eng engine.
 		// later apply resumes from it.
 		c.logger.Debug("engine leaves no artifacts on the target to reclaim for this outcome",
 			append(apply.LogAttrs(), "engine", eng.Name(), "namespace", namespace, "outcome", kind.outcome)...)
-		return false, nil
+		return false, nil, nil
+	}
+	var remaining []engine.EngineConstraint
+	if result != nil {
+		remaining = result.RemainingConstraints
 	}
 	// What the release did is recorded before its error is returned: a release
 	// that fails part-way has still moved the copy, and the entry naming where
 	// it went is what an operator follows to recover it.
-	reclaimed := c.recordReleaseResult(ctx, apply, namespace, kind.outcome, result, heldByQualifiedTable(physical, artifacts.heldConstraints))
+	reclaimed := c.recordReleaseResult(ctx, apply, namespace, kind.outcome, withoutReported(result, kind.reported), heldByQualifiedTable(physical, artifacts.heldConstraints))
 	if err != nil {
-		return reclaimed, err
+		return reclaimed, remaining, err
 	}
 	if !reclaimed {
 		// The release looks only for what its engine reclaims, so finding
@@ -288,7 +310,30 @@ func (c *LocalClient) releaseNamespaceArtifacts(ctx context.Context, eng engine.
 		c.logger.Info("artifact release found nothing on the target to reclaim",
 			append(apply.LogAttrs(), "namespace", namespace, "outcome", kind.outcome, "tables", artifacts.tables)...)
 	}
-	return reclaimed, nil
+	return reclaimed, remaining, nil
+}
+
+// withoutReported returns result without the remaining constraints an earlier
+// attempt already logged as still on the target, so a retry that leaves them
+// again adds nothing to the apply log.
+func withoutReported(result *engine.ReleaseArtifactsResult, reported map[string]bool) *engine.ReleaseArtifactsResult {
+	if result == nil || len(reported) == 0 {
+		return result
+	}
+	filtered := *result
+	filtered.RemainingConstraints = nil
+	for _, constraint := range result.RemainingConstraints {
+		if !reported[constraintKey(constraint.Table, constraint.Name)] {
+			filtered.RemainingConstraints = append(filtered.RemainingConstraints, constraint)
+		}
+	}
+	return &filtered
+}
+
+// constraintKey identifies a constraint by its schema-qualified table and
+// name.
+func constraintKey(table, name string) string {
+	return table + "\x00" + name
 }
 
 // heldByQualifiedTable keys held by the schema-qualified table name the

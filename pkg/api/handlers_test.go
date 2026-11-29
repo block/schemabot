@@ -57,8 +57,30 @@ func (m *mockStorage) MergeGateRequests() storage.MergeGateRequestStore {
 func (m *mockStorage) DriverPools() storage.DriverPoolStore {
 	return &m.driverPools
 }
+func (m *mockStorage) ArtifactReleases() storage.ArtifactReleaseStore {
+	return noArtifactReleases{}
+}
 func (m *mockStorage) Ping(ctx context.Context) error { return m.pingErr }
 func (m *mockStorage) Close() error                   { return nil }
+
+// noArtifactReleases is an artifact release store with no rows.
+type noArtifactReleases struct{}
+
+func (noArtifactReleases) RecordPending(context.Context, *storage.ArtifactRelease, time.Duration) error {
+	return errors.New("mock storage records no artifact releases")
+}
+
+func (noArtifactReleases) Settle(context.Context, int64, storage.ArtifactReleaseStatus, string) (bool, error) {
+	return false, nil
+}
+
+func (noArtifactReleases) ClaimDue(context.Context, int, time.Duration) ([]*storage.ArtifactRelease, error) {
+	return nil, nil
+}
+
+func (noArtifactReleases) Get(context.Context, int64) (*storage.ArtifactRelease, error) {
+	return nil, nil
+}
 
 // memoryDriverPools is an in-memory driver pool store whose
 // heartbeats are always live. With hang set, a heartbeat answers only when its

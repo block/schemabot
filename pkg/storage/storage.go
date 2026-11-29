@@ -143,6 +143,10 @@ type Storage interface {
 	// DriverPools returns the driver pool of each server running an operator.
 	DriverPools() DriverPoolStore
 
+	// ArtifactReleases returns the artifact releases that left a constraint
+	// on a live table, which a later pass retries.
+	ArtifactReleases() ArtifactReleaseStore
+
 	// Ping verifies the database connection is alive.
 	Ping(ctx context.Context) error
 
@@ -633,6 +637,40 @@ type DriverPoolStore interface {
 	// ListLive returns the servers that heartbeated within
 	// DriverPoolLiveWindow, ordered by server ID.
 	ListLive(ctx context.Context) ([]*DriverPool, error)
+}
+
+// ArtifactReleaseStore records each apply whose artifact release left a
+// constraint it added on a live table, such as a helper that rejects writes,
+// because something held the table when the release tried to drop it. The
+// record is what lets a later pass retry the release once the table is free,
+// and what tells an operator the constraint is still there until then. Each
+// apply has at most one row.
+type ArtifactReleaseStore interface {
+	// RecordPending records that release left release.Remaining on the
+	// target, creating the apply's row or replacing what it held, and marks
+	// it pending. It counts the attempt, stores release.LastError, and sets
+	// the next attempt retryAfter from now at the database's clock.
+	RecordPending(ctx context.Context, release *ArtifactRelease, retryAfter time.Duration) error
+
+	// Settle ends the apply's pending release with status, which is
+	// ArtifactReleaseCompleted or ArtifactReleaseAbandoned, recording reason
+	// as its last error and clearing the remaining constraints only when the
+	// release completed. It reports whether a pending row changed.
+	Settle(ctx context.Context, applyID int64, status ArtifactReleaseStatus, reason string) (bool, error)
+
+	// ClaimDue returns up to limit pending releases whose next attempt is due
+	// at the database's clock, the longest due first, and moves each one's
+	// next attempt hold from now, so no instance claims it again while the
+	// caller retries it. A retry records its own next attempt when it ends;
+	// one that never ends, because its instance died, is due again once hold
+	// passes.
+	//
+	// One instance claims per pass, guarded by an advisory lock;
+	// ErrArtifactReleaseRetryBusy reports that another instance holds it.
+	ClaimDue(ctx context.Context, limit int, hold time.Duration) ([]*ArtifactRelease, error)
+
+	// Get returns the apply's release, or nil when the apply has none.
+	Get(ctx context.Context, applyID int64) (*ArtifactRelease, error)
 }
 
 // WebhookEventStore manages durable webhook inbox rows. It is the storage
@@ -1664,6 +1702,11 @@ var ErrBranchReconcileBusy = errors.New("another instance is reconciling engine 
 // retention lock, so this pass did no work. It is an expected outcome on every
 // instance but one, not a failure.
 var ErrStorageRetentionBusy = errors.New("another instance is purging old storage rows")
+
+// ErrArtifactReleaseRetryBusy reports that another instance holds the lock
+// for claiming artifact releases due a retry this pass. It is an expected
+// outcome on every instance but one, not a failure.
+var ErrArtifactReleaseRetryBusy = errors.New("another instance is claiming artifact releases due a retry")
 
 // ErrEndedOperationStopBusy reports that another instance holds the lock for
 // listing applies held by an ended operation this pass.
