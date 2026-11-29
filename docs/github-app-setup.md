@@ -57,7 +57,7 @@ The credentials are saved in `~/.schemabot/credentials/github-app-<slug>/`, in f
 | `client-secret` | The App's OAuth client secret |
 | `app.json` | The App's ID, slug, owner, and URL. No secrets |
 
-When this is the only App saved there, `schemabot serve` uses it on its own as long as the server config has no `github:` section, so continue at [5. Start SchemaBot](#5-start-schemabot). The command also prints a `github:` block that points at these files, for a config that names the App itself.
+When this is the only App saved there, `schemabot serve` uses it on its own as long as the server config has no `github:` section. Write the rest of the server config as [4. Configure SchemaBot](#4-configure-schemabot) shows, leaving out only its `github:` block, then continue at [5. Start SchemaBot](#5-start-schemabot). The command also prints a `github:` block that points at these files, for a config that names the App itself.
 
 The command never replaces saved credentials: if a directory for the slug already exists, it saves the new App's under `github-app-<slug>-2`. With more than one App saved, `schemabot serve` refuses to choose one, so add the printed `github:` block to the server config. If you lose a file, generate a new private key or webhook secret in the App's settings. The App and its installs stay.
 
