@@ -1,0 +1,58 @@
+//go:build integration
+
+package postgres
+
+import (
+	"errors"
+	"net/url"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/block/schemabot/pkg/engine"
+	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
+	"github.com/block/schemabot/pkg/schema"
+	"github.com/block/schemabot/pkg/testutil"
+)
+
+// A target DSN that reaches PostgreSQL through a transaction-mode PgBouncer
+// cannot keep the session SchemaBot sets its lock and statement timeouts on.
+// Plan and pull both refuse it before reading the schema, with a refusal that
+// names the endpoint to use instead and carries nothing from the connection
+// error, so the pooler's host stays out of what the owner reads. The same
+// database reached directly plans and pulls.
+func TestEngineRefusesATargetBehindATransactionPooler(t *testing.T) {
+	const database = "pooled_target"
+	pooledDSN, directDSN := testutil.StartPostgresBehindPgBouncerIgnoring(t, database, testutil.PgBouncerTransactionPooling,
+		"extra_float_digits,lock_timeout,statement_timeout")
+	pooled, err := url.Parse(pooledDSN)
+	require.NoError(t, err)
+	files := schema.SchemaFiles{"public": {Files: map[string]string{"accounts.sql": "CREATE TABLE accounts (id bigint PRIMARY KEY);"}}}
+
+	assertRefused := func(t *testing.T, err error) {
+		t.Helper()
+		refusal, ok := errors.AsType[*engine.PlanRefusedError](err)
+		require.True(t, ok, "want a refusal, got %v", err)
+		text, quotesRepository := refusal.AuthoredText()
+		assert.Equal(t, pooledTargetRefusal, text)
+		assert.False(t, quotesRepository)
+		assert.NotContains(t, text, pooled.Hostname())
+	}
+
+	t.Run("plan", func(t *testing.T) {
+		_, err := New().Plan(t.Context(), &engine.PlanRequest{Database: database, SchemaFiles: files, Credentials: &engine.Credentials{DSN: pooledDSN}})
+		assertRefused(t, err)
+
+		_, err = New().Plan(t.Context(), &engine.PlanRequest{Database: database, SchemaFiles: files, Credentials: &engine.Credentials{DSN: directDSN}})
+		require.NoError(t, err)
+	})
+	t.Run("pull", func(t *testing.T) {
+		pull := &ternv1.PullSchemaRequest{Database: database, Type: "postgres", Environment: "test", Namespace: "public"}
+		_, err := NewForTarget(0, 0, database, &engine.Credentials{DSN: pooledDSN}).PullSchema(t.Context(), pull)
+		assertRefused(t, err)
+
+		_, err = NewForTarget(0, 0, database, &engine.Credentials{DSN: directDSN}).PullSchema(t.Context(), pull)
+		require.NoError(t, err)
+	})
+}
