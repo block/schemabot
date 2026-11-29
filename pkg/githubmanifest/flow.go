@@ -414,7 +414,7 @@ func (f *flow) createTestRepo(app App) (TestRepo, error) {
 		slog.Warn("could not create the test repository", "app", app.Slug, "owner", app.Owner, "error", err)
 		return TestRepo{}, fmt.Errorf("create a test repository under %s: %w", app.Owner, err)
 	}
-	slog.Info("created the test repository", "app", app.Slug, "repository", repo.FullName)
+	slog.Debug("created the test repository", "app", app.Slug, "repository", repo.FullName)
 	return repo, nil
 }
 
