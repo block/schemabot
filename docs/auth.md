@@ -196,7 +196,9 @@ delivery with `401`, logging `auth_status=missing_webhook_secret`. A program
 that embeds the `pkg/webhook` handler and wants to accept unsigned deliveries
 on purpose, such as a test or a local harness, passes
 `webhook.WithInsecureSkipSignatureVerification()` when it builds the handler.
-A signed delivery proves where the event came from; it does not grant the
+The opt-in applies only to a handler built for a single App. A handler built
+for several Apps, and a delivery from a repository webhook, still need a secret
+for the App or repository that sent it. A signed delivery proves where the event came from; it does not grant the
 comment author permission to apply a change.
 
 Set command permissions and check the connection below. You can configure

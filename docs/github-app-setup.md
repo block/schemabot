@@ -310,13 +310,13 @@ For local development and PR testing, [smee.io](https://smee.io) can proxy GitHu
 
 ### IP Allowlisting
 
-GitHub publishes its webhook source IPs at https://api.github.com/meta (the `hooks` field). Restricting your webhook endpoint to these CIDRs is recommended as defense-in-depth. SchemaBot always validates webhook signatures via HMAC-SHA256 when `webhook-secret` is configured (see below), so IP allowlisting provides an additional layer of protection.
+GitHub publishes its webhook source IPs at https://api.github.com/meta (the `hooks` field). Restricting your webhook endpoint to these CIDRs is recommended as defense-in-depth. SchemaBot validates every webhook signature via HMAC-SHA256 (see below), so IP allowlisting provides an additional layer of protection.
 
 ## Webhook Signature Validation
 
-If `webhook-secret` is set in the config, SchemaBot validates the `X-Hub-Signature-256` header on every webhook request using HMAC-SHA256. Requests with invalid or missing signatures are rejected with HTTP 401.
+SchemaBot validates the `X-Hub-Signature-256` header on every webhook request using HMAC-SHA256 and the configured `webhook-secret`. Requests with invalid or missing signatures are rejected with HTTP 401.
 
-If the secret is not set, signature validation is skipped (useful for local development).
+The secret is required: `schemabot serve` refuses to start without one, and a webhook handler built without one refuses every delivery. See [Authentication](auth.md) for the opt-in a test or local harness can use instead.
 
 ### Rotating the webhook secret
 
