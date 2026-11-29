@@ -1566,17 +1566,20 @@ const msgOtherTargetPlansUnverified = "SchemaBot could not verify the other targ
 const msgDeferredCutoverCapacityUnverified = "SchemaBot could not check whether it has the drivers this deferred cutover needs, so nothing was applied. Retry the command, and see server logs if it persists."
 
 // planDirectChanges lists the changes the direct execution policy routes to
-// native DDL, derived the same way as the blocked view. A sharded plan groups
-// them per shard; otherwise they come from the namespace-level changes. Every
-// comment an operator confirms a plan from discloses these, so apply and
-// rollback plans derive them here.
+// native DDL. The view is chosen per namespace, as for unsafe changes: a
+// namespace with a direct per-shard change lists its changes per shard, and
+// every other namespace uses its namespace-level table view, so a plan mixing
+// a sharded namespace with an unsharded one discloses both. Every comment an
+// operator confirms a plan from discloses these, so apply and rollback plans
+// derive them here.
 func planDirectChanges(planResp *apitypes.PlanResponse) []templates.DirectChangeData {
-	if direct := shardedDirectChanges(planResp.Shards); len(direct) > 0 {
-		return direct
+	if planResp == nil {
+		return nil
 	}
-	var direct []templates.DirectChangeData
+	direct := shardedDirectChanges(planResp.Shards)
+	shardViewNamespaces := namespacesWithDirectShardChanges(planResp.Shards)
 	for _, sc := range planResp.Changes {
-		if sc == nil {
+		if sc == nil || shardViewNamespaces[sc.Namespace] {
 			continue
 		}
 		for _, t := range sc.TableChanges {
@@ -1590,6 +1593,24 @@ func planDirectChanges(planResp *apitypes.PlanResponse) []templates.DirectChange
 		}
 	}
 	return direct
+}
+
+// namespacesWithDirectShardChanges names the namespaces whose direct table
+// changes shardedDirectChanges already lists from the per-shard view.
+func namespacesWithDirectShardChanges(shards []*apitypes.ShardPlanResponse) map[string]bool {
+	namespaces := make(map[string]bool)
+	for _, sp := range shards {
+		if sp == nil {
+			continue
+		}
+		for _, t := range sp.Changes {
+			if t.DirectExecution() {
+				namespaces[sp.Namespace] = true
+				break
+			}
+		}
+	}
+	return namespaces
 }
 
 // shardedDirectChanges collects direct-execution per-shard changes, grouped by

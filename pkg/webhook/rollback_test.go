@@ -534,6 +534,35 @@ func TestPlanUnsafeChangesListsAUniformShardDropOnce(t *testing.T) {
 	assert.Equal(t, []string{"-80", "80-"}, unsafe[0].Shards)
 }
 
+// A rollback plan with a direct change on one shard of a sharded namespace and
+// a direct change in an unsharded namespace discloses both, so the operator
+// sees every table whose writes will block before confirming.
+func TestPlanDirectChangesListsEveryNamespaceOfAMixedPlan(t *testing.T) {
+	events := &apitypes.TableChangeResponse{TableName: "events", Namespace: "commerce", ChangeType: "alter",
+		ExecutionMode: "direct", ModeReason: "the table has ~1,240 rows"}
+	codes := &apitypes.TableChangeResponse{TableName: "codes", Namespace: "lookup", ChangeType: "alter",
+		ExecutionMode: "direct", ModeReason: "the table has ~300 rows"}
+	planResp := &apitypes.PlanResponse{
+		PlanID: "plan_rb_mixed_direct",
+		Changes: []*apitypes.SchemaChangeResponse{
+			{Namespace: "commerce", TableChanges: []*apitypes.TableChangeResponse{events}},
+			{Namespace: "lookup", TableChanges: []*apitypes.TableChangeResponse{codes}},
+		},
+		Shards: []*apitypes.ShardPlanResponse{
+			{Namespace: "commerce", Shard: "-80", Changes: []*apitypes.TableChangeResponse{events}},
+			{Namespace: "commerce", Shard: "80-"},
+		},
+	}
+
+	direct := planDirectChanges(planResp)
+	require.Len(t, direct, 2)
+	assert.Equal(t, "events", direct[0].Table)
+	assert.Equal(t, []string{"-80"}, direct[0].Shards)
+	assert.Equal(t, "codes", direct[1].Table)
+	assert.Equal(t, "the table has ~300 rows", direct[1].Reason)
+	assert.Empty(t, direct[1].Shards)
+}
+
 // A rollback whose stored plan removes a vindex is refused without
 // --allow-unsafe: the refusal names the VSchema change the stored plan's own
 // unsafe gate reports, once, under its namespace.
