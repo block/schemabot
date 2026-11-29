@@ -42,12 +42,26 @@ func defaultInitGitHub(in io.Reader, out io.Writer) initGitHub {
 	}
 }
 
+// createAppSchemaDir is create-app's default --schema-dir.
+const createAppSchemaDir = "schema"
+
+// createAppCommand is the command that connects GitHub with the schema files
+// in schemaDir. It names the directory only when create-app would not find
+// it on its own, quoted so the printed command pastes as is.
+func createAppCommand(invocation, schemaDir string) string {
+	command := invocation + " github create-app"
+	if schemaDir != "" && schemaDir != createAppSchemaDir {
+		command += " --schema-dir " + shellQuoteArg(schemaDir)
+	}
+	return command
+}
+
 // offerGitHub asks, once the schema is ready, whether to connect GitHub now,
 // so a user starting from init reaches pull request plans without a second
 // command. invocation is how the user ran the CLI, for the command printed
 // when they decline.
 func (g initGitHub) offerGitHub(ctx context.Context, schemaDir, invocation string) error {
-	later := fmt.Sprintf("%s github create-app", invocation)
+	later := createAppCommand(invocation, schemaDir)
 	saved, err := g.savedApps()
 	if err != nil {
 		slog.Warn("could not check for a saved GitHub App; offering to create one", "error", err)
@@ -58,7 +72,11 @@ func (g initGitHub) offerGitHub(ctx context.Context, schemaDir, invocation strin
 		return writeErr(err)
 	}
 
-	yes, err := askYesNo(g.in, g.out, "  Connect GitHub so SchemaBot plans every pull request? This creates a GitHub App in your browser. [Y/n] ")
+	yes, err := askYesNo(ctx, g.in, g.out, "  Connect GitHub so SchemaBot plans every pull request? This creates a GitHub App in your browser. [Y/n] ")
+	if ctx.Err() != nil {
+		slog.Debug("init was interrupted at the GitHub question", "error", ctx.Err())
+		return fmt.Errorf("your schema is ready; connect GitHub any time with %s: %w", later, ctx.Err())
+	}
 	if err != nil {
 		return err
 	}
@@ -76,14 +94,18 @@ func (g initGitHub) offerGitHub(ctx context.Context, schemaDir, invocation strin
 }
 
 // askYesNo asks prompt and reads one answer, where an empty answer means yes.
-// It asks again after anything else it does not recognize.
-func askYesNo(in io.Reader, out io.Writer, prompt string) (bool, error) {
+// It asks again after anything else it does not recognize, and stops waiting
+// when ctx ends, so Ctrl-C does not also need Enter.
+func askYesNo(ctx context.Context, in io.Reader, out io.Writer, prompt string) (bool, error) {
 	reader := bufio.NewReader(in)
 	for {
 		if _, err := fmt.Fprint(out, prompt); err != nil {
 			return false, writeErr(err)
 		}
-		line, err := reader.ReadString('\n')
+		line, err := readLine(ctx, reader)
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
 		if err != nil && !errors.Is(err, io.EOF) {
 			return false, fmt.Errorf("read the answer: %w", err)
 		}
@@ -102,6 +124,26 @@ func askYesNo(in io.Reader, out io.Writer, prompt string) (bool, error) {
 		if errors.Is(err, io.EOF) {
 			return false, nil
 		}
+	}
+}
+
+// readLine reads one line, or returns as soon as ctx ends. A read that is
+// still blocked then is left behind; the command is exiting anyway.
+func readLine(ctx context.Context, reader *bufio.Reader) (string, error) {
+	type answer struct {
+		line string
+		err  error
+	}
+	read := make(chan answer, 1)
+	go func() {
+		line, err := reader.ReadString('\n')
+		read <- answer{line, err}
+	}()
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case a := <-read:
+		return a.line, a.err
 	}
 }
 

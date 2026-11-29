@@ -131,7 +131,7 @@ func (cmd *InitCmd) Run(ctx context.Context, g *Globals) error {
 	fmt.Print(initCompletion(&display, cmd.Environment, defaultProfile, invocation))
 	if !cmd.interactive {
 		slog.Debug("init is not interactive; printing the GitHub step instead of offering it")
-		fmt.Printf("  To have SchemaBot plan pull requests, connect GitHub:\n\n    %s github create-app\n\n", invocation)
+		fmt.Printf("  To have SchemaBot plan pull requests, connect GitHub:\n\n    %s\n\n", createAppCommand(invocation, cmd.SchemaDir))
 		return nil
 	}
 	return defaultInitGitHub(os.Stdin, os.Stdout).offerGitHub(ctx, cmd.SchemaDir, invocation)

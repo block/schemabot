@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -69,6 +71,58 @@ func TestInitGitHubAlreadySaved(t *testing.T) {
 	assert.Empty(t, *connected)
 	assert.Equal(t, "  GitHub: the App schemabot-ada is already saved. To create another, run:\n\n    schemabot github create-app\n\n", out.String())
 }
+
+// The command printed for later keeps a schema directory create-app would
+// not find on its own, quoted for the shell.
+func TestCreateAppCommandKeepsTheSchemaDir(t *testing.T) {
+	assert.Equal(t, "schemabot github create-app", createAppCommand("schemabot", "schema"))
+	assert.Equal(t, "schemabot github create-app", createAppCommand("schemabot", ""))
+	assert.Equal(t, "schemabot github create-app --schema-dir db/schema", createAppCommand("schemabot", "db/schema"))
+	assert.Equal(t, "sq schemabot github create-app --schema-dir 'my schema'", createAppCommand("sq schemabot", "my schema"))
+
+	g, out, _ := fakeInitGitHub("n\n", nil, nil)
+	require.NoError(t, g.offerGitHub(t.Context(), "my schema", "schemabot"))
+	assert.Contains(t, out.String(), "Skipped. Connect GitHub any time with:\n\n    schemabot github create-app --schema-dir 'my schema'\n")
+}
+
+// Ctrl-C at the GitHub question ends init at once, without waiting for
+// Enter, and says the schema is ready and how to connect later.
+func TestInitGitHubQuestionStopsOnInterrupt(t *testing.T) {
+	reader, writer := io.Pipe()
+	defer func() { assert.NoError(t, writer.Close()) }()
+	g, out, connected := fakeInitGitHub("", nil, nil)
+	g.in = reader
+	ctx, cancel := context.WithCancel(t.Context())
+	asked := make(chan struct{})
+	g.out = writerFunc(func(p []byte) (int, error) {
+		n, err := out.Write(p)
+		if strings.Contains(out.String(), "[Y/n] ") {
+			select {
+			case <-asked:
+			default:
+				close(asked)
+			}
+		}
+		return n, err
+	})
+	done := make(chan error, 1)
+	go func() { done <- g.offerGitHub(ctx, "schema", "schemabot") }()
+	<-asked
+	cancel()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Equal(t, "your schema is ready; connect GitHub any time with schemabot github create-app: context canceled", err.Error())
+	case <-time.After(5 * time.Second):
+		t.Fatal("the GitHub question kept waiting for input after the interrupt")
+	}
+	assert.Empty(t, *connected)
+}
+
+// writerFunc adapts a function to io.Writer.
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
 
 // A failed connection says the schema is ready and how to retry.
 func TestInitGitHubConnectFails(t *testing.T) {
