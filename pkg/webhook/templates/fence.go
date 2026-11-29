@@ -668,6 +668,13 @@ func startsHTML(r rune) bool {
 // doubles a backslash in prose leaves it off: after the rewrite that backtick
 // is no longer escaped, so the span the scanner finds is the one rendered.
 func mapOutsideCodeSpans(text string, escapedBackticks bool, rewrite func(string) string) string {
+	return mapCodeSpans(text, escapedBackticks, rewrite, func(span string) string { return span })
+}
+
+// mapCodeSpans is mapOutsideCodeSpans with a second rewrite for each code
+// span, delimiters included, which is handed the span exactly as the text
+// holds it.
+func mapCodeSpans(text string, escapedBackticks bool, rewrite, rewriteSpan func(string) string) string {
 	var b strings.Builder
 	proseStart := 0
 	writeProse := func(prose string, spanFollows bool) {
@@ -700,7 +707,7 @@ func mapOutsideCodeSpans(text string, escapedBackticks bool, rewrite func(string
 			continue
 		}
 		writeProse(text[proseStart:spanStart], true)
-		b.WriteString(text[spanStart:spanEnd])
+		b.WriteString(rewriteSpan(text[spanStart:spanEnd]))
 		proseStart = spanEnd
 		i = spanEnd
 	}

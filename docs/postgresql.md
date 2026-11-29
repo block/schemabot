@@ -1677,6 +1677,11 @@ connection. These fail the apply on the first attempt instead:
   failure names the SQLSTATE. The trigger's message is in the server log.
   Change or disable the trigger, then apply again.
 
+When existing rows break a rule, the failure usually ends with a query that
+lists them. Its `LIMIT 20` caps the rows it returns, not the work it does: a
+query for duplicate keys groups the whole table first. On a large table, run
+it on a replica or under a `statement_timeout`.
+
 A failure SchemaBot does not classify names the server's SQLSTATE, when the
 server sent one, so you can find it in the server log. Refusals, duration
 bounds, and invalid indexes are described in their own words instead.
