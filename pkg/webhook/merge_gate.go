@@ -59,6 +59,13 @@ const (
 	// records a retryable failure as terminal on the same attempt at which
 	// ClaimNext would stop handing the request out.
 	maxMergeGateAttempts = storage.MaxMergeGateAttempts
+
+	// mergeGateFinalFlipTimeout bounds the fail-closed flip of one sibling on
+	// the final attempt. The flip runs detached from the drive's context so a
+	// lost lease or a shutdown cannot skip it: no driver claims the request
+	// again after its final attempt, so this flip is the last chance before
+	// the stuck sweep.
+	mergeGateFinalFlipTimeout = 30 * time.Second
 )
 
 // Per-PR fan-out outcomes recorded via metrics.RecordMergeGatePROutcome.
@@ -488,8 +495,8 @@ func (h *Handler) fanOutMergeGate(ctx context.Context, req *storage.MergeGateReq
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			err := h.safeRefreshPRPlanForTarget(ctx, req, check)
-			if err != nil && finalAttempt && ctx.Err() == nil {
-				err = h.failClosedAfterRetriesExhausted(ctx, req, check, err)
+			if err != nil && finalAttempt {
+				err = h.failClosedOnFinalAttempt(ctx, req, check, err)
 			}
 			if err != nil {
 				mu.Lock()
@@ -500,6 +507,22 @@ func (h *Handler) fanOutMergeGate(ctx context.Context, req *storage.MergeGateReq
 	}
 	wg.Wait()
 	return errors.Join(errs...)
+}
+
+// failClosedOnFinalAttempt fails one sibling closed after its re-plan failed
+// on the request's final attempt. It runs on a context detached from the
+// drive's, so a final attempt whose lease was lost or whose process is
+// shutting down still flips the sibling instead of leaving a stale pass.
+func (h *Handler) failClosedOnFinalAttempt(ctx context.Context, req *storage.MergeGateRequest, check *storage.Check, cause error) error {
+	if ctx.Err() != nil {
+		h.logger.Warn("merge gate final attempt's context ended before the sibling re-planned; failing the sibling's stored check state closed on a detached context",
+			"repo", check.Repository, "pr", check.PullRequest, "check_head_sha", check.HeadSHA,
+			"environment", req.Environment, "database_type", req.DatabaseType,
+			"database", req.DatabaseName, "apply_id", req.ApplyIdentifier, "error", ctx.Err())
+	}
+	flipCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), mergeGateFinalFlipTimeout)
+	defer cancel()
+	return h.failClosedAfterRetriesExhausted(flipCtx, req, check, cause)
 }
 
 // safeRefreshPRPlanForTarget runs one sibling PR's re-plan with panic

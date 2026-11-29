@@ -10,6 +10,7 @@
 package webhook
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"log/slog"
@@ -238,6 +239,73 @@ func TestE2EMergeGateFinalAttemptQueuesCheckRunCatchUpWhenPublishFails(t *testin
 	assert.Equal(t, 1, queued.PullRequest)
 	assert.Equal(t, m.seeded.HeadSHA, queued.HeadSHA)
 	assert.NotEmpty(t, queued.TenantID)
+
+	// Once GitHub answers again, the queued delivery re-plans the head against
+	// the changed schema and the Check Run shows that result, not the stale pass.
+	m.github.FailAllPRReads.Store(false)
+	retry, err := m.handler.processDurableWebhookEvent(t.Context(), queued)
+	require.NoError(t, err)
+	assert.False(t, retry)
+
+	caughtUp := awaitCompletedAggregateCheckRun(t, m.github)
+	assert.Equal(t, m.seeded.HeadSHA, caughtUp.HeadSHA)
+	assert.Equal(t, checkConclusionActionRequired, caughtUp.Conclusion)
+	replanned, err := m.svc.Storage().Checks().Get(t.Context(), "octocat/hello-world", 1, "staging", "mysql", m.dbName)
+	require.NoError(t, err)
+	require.NotNil(t, replanned)
+	assert.NotEqual(t, schemaChangedReplanFailedBlock.blockingReason, replanned.BlockingReason, "the re-plan replaced the fail-closed block")
+	assert.NotEqual(t, m.seeded.ChangeSummary, replanned.ChangeSummary, "the re-plan stored a fresh result")
+}
+
+// A final attempt whose context ends while it re-plans a sibling, because the
+// driver lost its lease or the process is shutting down, still fails the
+// sibling's stored check state closed. No driver claims the request again, so
+// skipping the flip would leave the sibling passing on a stale plan.
+func TestE2EMergeGateFinalAttemptFailsSiblingClosedAfterContextEnds(t *testing.T) {
+	m := newMergeGateSkipHarness(t, "webhook_mergegate_final_cancel", "webhook_mergegate_final_cancel")
+	m.github.FailAllPRReads.Store(true)
+	applyID := int64(91000107)
+	req := &storage.MergeGateRequest{
+		ApplyID:         applyID,
+		ApplyIdentifier: fmt.Sprintf("apply_mergegate_final_cancel_%d", time.Now().UnixNano()),
+		Environment:     "staging",
+		DatabaseType:    "mysql",
+		DatabaseName:    m.dbName,
+		RequestedBy:     "cli:tester@host",
+	}
+	recordRefreshRequest(t, m.svc, req)
+	setMergeGateAttempts(t, applyID, maxMergeGateAttempts-1)
+
+	driveCtx, cancelDrive := context.WithCancel(t.Context())
+	t.Cleanup(cancelDrive)
+	cancelOnRead := func() { cancelDrive() }
+	m.github.BeforePRRead.Store(&cancelOnRead)
+	m.handler.drainMergeGateRequests(driveCtx, mergeGateTestLeaseOwner)
+	m.github.BeforePRRead.Store(nil)
+
+	after, err := m.svc.Storage().Checks().Get(t.Context(), "octocat/hello-world", 1, "staging", "mysql", m.dbName)
+	require.NoError(t, err)
+	require.NotNil(t, after)
+	assert.Equal(t, checkConclusionActionRequired, after.Conclusion)
+	assert.Equal(t, schemaChangedReplanFailedBlock.blockingReason, after.BlockingReason)
+	assert.Contains(t, m.logs.String(), "failing the sibling's stored check state closed on a detached context")
+}
+
+// awaitCompletedAggregateCheckRun returns the next completed aggregate Check
+// Run the fake GitHub receives.
+func awaitCompletedAggregateCheckRun(t *testing.T, github *planFlowResult) checkRunCapture {
+	t.Helper()
+	deadline := time.After(webhookIntegrationPollDeadline)
+	for {
+		select {
+		case cr := <-github.checkRuns:
+			if cr.Name == "SchemaBot" && cr.Status == checkStatusCompleted {
+				return cr
+			}
+		case <-deadline:
+			require.FailNow(t, "timed out waiting for a completed aggregate Check Run")
+		}
+	}
 }
 
 // setMergeGateAttempts sets the attempts already spent on the request for an
