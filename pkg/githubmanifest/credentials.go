@@ -59,6 +59,9 @@ type Saved struct {
 	Dir           string
 	PrivateKey    string
 	WebhookSecret string
+	// Installation is where the user installed the App, or nil when the run
+	// ended before they did.
+	Installation *Installation
 }
 
 // appFromConfig checks that GitHub returned everything SchemaBot needs to run

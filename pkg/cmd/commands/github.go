@@ -17,8 +17,9 @@ import (
 	"github.com/block/schemabot/pkg/githubmanifest"
 )
 
-// createAppTimeout bounds how long create-app waits for the user to click
-// Create on GitHub.
+// createAppTimeout bounds how long create-app waits in the browser. Creating
+// the App on GitHub and then installing it share this one budget, so a user
+// who takes most of it to create the App has the rest to install it.
 const createAppTimeout = 15 * time.Minute
 
 // GitHubCmd groups the commands that manage the GitHub App SchemaBot runs as.
@@ -89,6 +90,10 @@ func (cmd *GitHubCreateAppCmd) Run(ctx context.Context) error {
 			_, err := fmt.Fprintln(out, "GitHub created the App. Saving its credentials; don't interrupt.")
 			return err
 		},
+		Installing: func() error {
+			_, err := fmt.Fprint(out, "Saved. Waiting for you to install the App on GitHub; Ctrl-C skips this step.\n\n")
+			return err
+		},
 	})
 	if err != nil {
 		return fmt.Errorf("create GitHub App %s: %w", name, err)
@@ -151,19 +156,47 @@ func writeCreatedApp(w io.Writer, saved githubmanifest.Saved, webhookURL string)
 	_, err = fmt.Fprintf(w, `Created GitHub App %s (ID %d).
 Saved its credentials to %s
 
-Install it on the repositories SchemaBot should watch:
-  %s
-
+%s
 %s
 Add this to your SchemaBot server config:
 
 %s
 Lost a credential? Generate a new private key or webhook secret in the App's settings; the App itself stays.
-`, app.Slug, app.ID, saved.Dir, app.InstallURL(), webhook, config)
+`, app.Slug, app.ID, saved.Dir, installSummary(saved), webhook, config)
 	if err != nil {
 		return fmt.Errorf("print the created App: %w", err)
 	}
 	return nil
+}
+
+// installSummary says where the App was installed, or how to install it when
+// the run ended before the user did.
+func installSummary(saved githubmanifest.Saved) string {
+	inst := saved.Installation
+	if inst == nil {
+		return "Install it on the repositories SchemaBot should watch:\n  " + saved.App.InstallURL() + "\n"
+	}
+	if inst.Requested {
+		return "Install requested: an owner of the organization has to approve it on GitHub.\n"
+	}
+	if inst.AllRepos {
+		return "Installed on " + installedOn(*inst) + ", on every repository.\n"
+	}
+	repos, rest := inst.ShownRepos()
+	more := ""
+	if rest > 0 {
+		more = fmt.Sprintf(" and %d more", rest)
+	}
+	return "Installed on " + installedOn(*inst) + ": " + strings.Join(repos, ", ") + more + ".\n"
+}
+
+// installedOn names where the App is installed: the organization, or "your
+// account <login>" for the personal account of the user who installed it.
+func installedOn(inst githubmanifest.Installation) string {
+	if inst.AccountIsOrg {
+		return inst.Account
+	}
+	return "your account " + inst.Account
 }
 
 // githubConfigBlock renders the server config's github: block for the saved
