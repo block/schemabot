@@ -207,7 +207,7 @@ func TestE2EMergeGateSkipsReplannedPRThatDoesNotManageTheTarget(t *testing.T) {
 // not stored, the check is not failed closed, and the request completes.
 func TestE2EMergeGateSupersededByNewerSiblingHead(t *testing.T) {
 	m := newMergeGateSkipHarness(t, "webhook_mergegate_superseded", "webhook_mergegate_superseded")
-	m.github.HeadSHAs = []string{"abc123", "abc123", "newsha456"}
+	m.github.HeadSHAs = []string{"abc123", "abc123", "abc123", "newsha456"}
 
 	finished := m.drain(t, 91000103)
 
@@ -333,6 +333,69 @@ func TestE2EMergeGateFinalAttemptQueuesCheckRunCatchUpWhenPublishFails(t *testin
 	require.NotNil(t, replanned)
 	assert.NotEqual(t, schemaChangedReplanFailedBlock.blockingReason, replanned.BlockingReason, "the re-plan replaced the fail-closed block")
 	assert.NotEqual(t, m.seeded.ChangeSummary, replanned.ChangeSummary, "the re-plan stored a fresh result")
+}
+
+// A sibling deferred past the re-plan cap is blocked in storage, but its Check
+// Run update fails while GitHub is unavailable. The deferral queues a durable
+// re-plan of the PR head so the Check Run catches up, and fails the attempt.
+// The block it stored stands for the block, not for a plan, so the request's
+// retry does not skip the sibling as current: it re-plans it once GitHub
+// answers, and the Check Run shows that result rather than the stale pass.
+func TestE2EMergeGateDeferralQueuesCheckRunCatchUpWhenPublishFails(t *testing.T) {
+	m := newMergeGateSkipHarness(t, "webhook_mergegate_defer_catchup", "webhook_mergegate_defer_catchup")
+	applyID := int64(91000108)
+	recordRefreshRequest(t, m.svc, &storage.MergeGateRequest{
+		ApplyID:         applyID,
+		ApplyIdentifier: fmt.Sprintf("apply_mergegate_defer_catchup_%d", time.Now().UnixNano()),
+		Environment:     "staging",
+		DatabaseType:    "mysql",
+		DatabaseName:    m.dbName,
+		RequestedBy:     "cli:tester@host",
+	})
+	req, err := m.svc.Storage().MergeGateRequests().GetByApplyID(t.Context(), applyID)
+	require.NoError(t, err)
+	require.NotNil(t, req)
+
+	sibling, err := m.svc.Storage().Checks().Get(t.Context(), "octocat/hello-world", 1, "staging", "mysql", m.dbName)
+	require.NoError(t, err)
+	require.NotNil(t, sibling)
+	require.Equal(t, checkConclusionSuccess, sibling.Conclusion, "the sibling starts on a passing plan")
+
+	prCtx, cancel, client, err := m.handler.bootstrapMergeGateSibling(t.Context(), req, sibling)
+	t.Cleanup(cancel)
+	require.NoError(t, err)
+	m.github.FailAllPRReads.Store(true)
+	err = m.handler.deferSiblingReplan(prCtx, client, req, sibling)
+	require.ErrorIs(t, err, errCheckRunCatchUpQueued, "the attempt fails while the Check Run may still pass")
+
+	deferred, err := m.svc.Storage().Checks().Get(t.Context(), "octocat/hello-world", 1, "staging", "mysql", m.dbName)
+	require.NoError(t, err)
+	require.NotNil(t, deferred)
+	assert.Equal(t, checkConclusionActionRequired, deferred.Conclusion)
+	assert.Equal(t, schemaChangedReplanDeferredBlock.blockingReason, deferred.BlockingReason)
+	assert.Equal(t, req.ID, deferred.PlannedThroughRequestID)
+	assert.False(t, plannedThroughCoveredRequests(deferred, req), "the block's position does not make the row current")
+	assert.False(t, deferredByEarlierRequest(deferred, req), "this request deferred the row, so its retry acts on it")
+
+	guid := synthesizedDeliveryGUID("octocat/hello-world", 1, sibling.HeadSHA, mergeGateCatchUpIdentity(req))
+	queued, err := m.svc.Storage().WebhookEvents().GetByDeliveryID(t.Context(), storage.ProviderGitHub, guid)
+	require.NoError(t, err)
+	require.NotNil(t, queued, "a durable re-plan of the sibling's head is queued")
+	assert.Equal(t, "pull_request", queued.Event)
+	assert.Equal(t, sibling.HeadSHA, queued.HeadSHA)
+
+	// The retry finds the sibling again and, with a re-plan slot free,
+	// re-plans it against the changed schema.
+	m.github.FailAllPRReads.Store(false)
+	require.NoError(t, m.handler.fanOutMergeGate(t.Context(), req, false))
+	caughtUp := awaitCompletedAggregateCheckRun(t, m.github)
+	assert.Equal(t, sibling.HeadSHA, caughtUp.HeadSHA)
+	assert.Equal(t, checkConclusionActionRequired, caughtUp.Conclusion)
+	replanned, err := m.svc.Storage().Checks().Get(t.Context(), "octocat/hello-world", 1, "staging", "mysql", m.dbName)
+	require.NoError(t, err)
+	require.NotNil(t, replanned)
+	assert.NotEqual(t, schemaChangedReplanDeferredBlock.blockingReason, replanned.BlockingReason, "the re-plan replaced the deferred block")
+	assert.Contains(t, m.logs.String(), "merge gate re-planned")
 }
 
 // A final attempt whose context ends while it re-plans a sibling, because the

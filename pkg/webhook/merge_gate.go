@@ -12,13 +12,13 @@
 package webhook
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"os"
 	"runtime/debug"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -68,6 +68,17 @@ const (
 	// again after its final attempt, so this flip is the last chance before
 	// the stuck sweep.
 	mergeGateFinalFlipTimeout = 30 * time.Second
+
+	// mergeGateReplanCap bounds how many sibling PRs one request re-plans in
+	// full. A re-plan costs about as many GitHub requests as an auto-plan,
+	// and every sibling shares the installation's quota with every other PR
+	// it serves, so the fan-out's cost must not grow with the number of open
+	// PRs on a database. Only a sibling whose check could pass and whose PR
+	// changes the database competes for a slot. Finding those costs a PR read,
+	// which is conditional and free while the PR is unchanged, and a read of
+	// the PR's files once per head. The siblings past the cap are blocked with
+	// one storage write and one Check Run update each.
+	mergeGateReplanCap = 10
 )
 
 // Per-PR fan-out outcomes recorded via metrics.RecordMergeGatePROutcome.
@@ -80,6 +91,8 @@ const (
 	mergeGateOutcomeSkippedNoChange   = "skipped_no_schema_change"
 	mergeGateOutcomeSkippedSuperseded = "skipped_superseded"
 	mergeGateOutcomeSkippedCurrent    = "skipped_current"
+	mergeGateOutcomeDeferredReplan    = "deferred_replan"
+	mergeGateOutcomeSkippedDeferred   = "skipped_deferred"
 )
 
 // StartMergeGateProcessor starts the background driver that consumes
@@ -293,6 +306,13 @@ func (h *Handler) failClosedStuckMergeGateSiblings(ctx context.Context, req *sto
 	var errs []error
 	for _, check := range checks {
 		if isOriginatingChange(check, req) || plannedThroughCoveredRequests(check, req) {
+			continue
+		}
+		if deferredByEarlierRequest(check, req) {
+			h.logger.Debug("merge gate leaving sibling PR deferred while terminating a request: an earlier request blocked it and published the block",
+				"apply_id", req.ApplyIdentifier, "repo", check.Repository, "pr", check.PullRequest,
+				"environment", req.Environment, "database_type", req.DatabaseType,
+				"database", req.DatabaseName, "check_head_sha", check.HeadSHA)
 			continue
 		}
 		if check.Status == checkStatusInProgress {
@@ -563,20 +583,62 @@ func (h *Handler) fanOutMergeGate(ctx context.Context, req *storage.MergeGateReq
 		return nil
 	}
 
+	// A sibling whose stored check state could pass is the one a stale plan
+	// can merge through, so it is read from GitHub first and kept only when
+	// its PR still changes the target. Those take re-plan slots first, the
+	// most recently updated first. A sibling that already blocks cannot merge
+	// on a stale plan, so it takes a slot only when one is left, and is
+	// otherwise deferred with one storage write and no GitHub request. A row
+	// an in-flight apply owns never takes a slot: it is left to that apply.
+	var couldPass, blocking, inFlight []*storage.Check
+	for _, check := range targets {
+		switch {
+		case check.Status == checkStatusInProgress:
+			inFlight = append(inFlight, check)
+		case concludedBlocking(check):
+			blocking = append(blocking, check)
+		default:
+			couldPass = append(couldPass, check)
+		}
+	}
+	tips := newDefaultTipMemo()
+	gated, triageErr := h.triageMergeGateSiblings(ctx, req, couldPass, tips, finalAttempt)
+	orderSiblingsByRecentActivity(gated)
+	orderSiblingsByRecentActivity(blocking)
+	ranked := slices.Concat(gated, blocking)
+	siblings := slices.Concat(ranked, inFlight)
+	replanAllowed := slices.Concat(assignReplanSlots(ranked), make([]bool, len(inFlight)))
+
 	h.logger.Info("merge gate fanning out to sibling PRs whose plans predate the schema change",
 		"apply_id", req.ApplyIdentifier, "environment", req.Environment,
 		"database_type", req.DatabaseType, "database", req.DatabaseName,
-		"requested_by", req.RequestedBy, "sibling_prs", len(targets))
+		"requested_by", req.RequestedBy, "sibling_prs", len(targets),
+		"could_pass", len(couldPass), "could_pass_changing_target", len(gated),
+		"blocking", len(blocking), "in_flight", len(inFlight),
+		"replan_slots", min(len(ranked), mergeGateReplanCap), "replan_cap", mergeGateReplanCap)
 
 	sem := make(chan struct{}, mergeGatePRConcurrency)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
-	var errs []error
-	for _, check := range targets {
+	errs := []error{triageErr}
+	for i, check := range siblings {
+		allowed := replanAllowed[i]
+		if !allowed && deferredByEarlierRequest(check, req) {
+			// The row already blocks until its PR is re-planned, and that plan
+			// reads the live schema, so this schema change adds nothing to the
+			// block. A re-run of the check, a push, or a later fan-out with a
+			// re-plan slot left over re-plans it.
+			h.logger.Info("merge gate leaving sibling PR deferred: an earlier fan-out already blocked it and this one has no re-plan slot for it",
+				"apply_id", req.ApplyIdentifier, "repo", check.Repository, "pr", check.PullRequest,
+				"environment", req.Environment, "database_type", req.DatabaseType,
+				"database", req.DatabaseName, "check_head_sha", check.HeadSHA)
+			metrics.RecordMergeGatePROutcome(ctx, req.DatabaseName, req.Environment, mergeGateOutcomeSkippedDeferred)
+			continue
+		}
 		wg.Go(func() {
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			err := h.safeRefreshPRPlanForTarget(ctx, req, check)
+			err := h.safeRefreshPRPlanForTarget(ctx, req, check, allowed, tips)
 			if err != nil && finalAttempt {
 				err = h.failClosedOnFinalAttempt(ctx, req, check, err)
 			}
@@ -612,7 +674,7 @@ func (h *Handler) failClosedOnFinalAttempt(ctx context.Context, req *storage.Mer
 // a panic on the goroutine that deferred it, so the fan-out's own recover
 // cannot contain one. A recovered panic is a retryable failure of the request,
 // and the attempt cap makes a deterministic panic terminal.
-func (h *Handler) safeRefreshPRPlanForTarget(ctx context.Context, req *storage.MergeGateRequest, check *storage.Check) (err error) {
+func (h *Handler) safeRefreshPRPlanForTarget(ctx context.Context, req *storage.MergeGateRequest, check *storage.Check, replanAllowed bool, tips *defaultTipMemo) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			h.logger.Error("merge gate driver recovered from panic while re-planning a sibling PR",
@@ -623,7 +685,7 @@ func (h *Handler) safeRefreshPRPlanForTarget(ctx context.Context, req *storage.M
 				check.Repository, check.PullRequest, req.ApplyIdentifier, r)
 		}
 	}()
-	return h.refreshPRPlanForTarget(ctx, req, check)
+	return h.refreshPRPlanForTarget(ctx, req, check, replanAllowed, tips)
 }
 
 // refreshPRPlanForTarget re-plans one sibling PR's stored check state against
@@ -633,7 +695,10 @@ func (h *Handler) safeRefreshPRPlanForTarget(ctx context.Context, req *storage.M
 // failure was durably failed closed. A
 // returned error means the PR was neither refreshed nor failed closed, so the
 // request must be retried.
-func (h *Handler) refreshPRPlanForTarget(ctx context.Context, req *storage.MergeGateRequest, check *storage.Check) error {
+//
+// When replanAllowed is false the PR is not re-planned: its stored check state
+// is blocked instead (see deferSiblingReplan).
+func (h *Handler) refreshPRPlanForTarget(ctx context.Context, req *storage.MergeGateRequest, check *storage.Check, replanAllowed bool, tips *defaultTipMemo) error {
 	repo, pr := check.Repository, check.PullRequest
 
 	if check.Status == checkStatusInProgress {
@@ -649,52 +714,21 @@ func (h *Handler) refreshPRPlanForTarget(ctx context.Context, req *storage.Merge
 		return nil
 	}
 
-	// Driver work runs outside any HTTP request, so resolve the App
-	// installation from config the same way repo-level webhook dispatch does.
-	installationID, err := h.resolveRepoWebhookInstallation(ctx, repo)
-	if err != nil {
-		return fmt.Errorf("resolve installation for merge gate of %s#%d (target %s/%s in %s, apply %s): %w",
-			repo, pr, req.DatabaseType, req.DatabaseName, req.Environment, req.ApplyIdentifier, err)
-	}
-	prCtx, cancel, client, err := h.commandBootstrap(ctx, repo, installationID)
+	prCtx, cancel, client, err := h.bootstrapMergeGateSibling(ctx, req, check)
 	defer cancel()
 	if err != nil {
-		return fmt.Errorf("bootstrap merge gate of %s#%d (target %s/%s in %s, apply %s): %w",
-			repo, pr, req.DatabaseType, req.DatabaseName, req.Environment, req.ApplyIdentifier, err)
+		return err
 	}
 
-	// A GitHub failure here is uncertainty, not staleness: keep the request
-	// retryable rather than guessing at the PR's state.
-	prInfo, err := client.FetchPullRequestNoCache(prCtx, repo, pr)
-	if err != nil {
-		return fmt.Errorf("verify PR state for merge gate of %s#%d (target %s/%s in %s, apply %s): %w",
-			repo, pr, req.DatabaseType, req.DatabaseName, req.Environment, req.ApplyIdentifier, err)
-	}
-	if prInfo.IsClosed() {
-		h.logger.Info("merge gate skipping closed PR; its stored checks no longer gate a merge",
-			"apply_id", req.ApplyIdentifier, "repo", repo, "pr", pr,
-			"environment", req.Environment, "database_type", req.DatabaseType,
-			"database", req.DatabaseName, "merged", prInfo.Merged)
-		metrics.RecordMergeGatePROutcome(ctx, req.DatabaseName, req.Environment, mergeGateOutcomeSkippedPRClosed)
-		return nil
+	if !replanAllowed {
+		return h.deferSiblingReplan(prCtx, client, req, check)
 	}
 
-	// A re-plan reads the database's schema from the PR's branch whether or
-	// not the PR changes it, so a PR that leaves the database alone would plan
-	// as reverting the apply that triggered this fan-out. Merging such a PR
-	// cannot change the database's schema, so it is left untouched.
-	changes, err := h.prChangesTarget(prCtx, client, req, repo, pr, prInfo)
+	gated, err := h.siblingStillGated(prCtx, client, req, check, tips)
 	if err != nil {
-		return fmt.Errorf("discover which databases %s#%d changes for merge gate (target %s/%s in %s, apply %s): %w",
-			repo, pr, req.DatabaseType, req.DatabaseName, req.Environment, req.ApplyIdentifier, err)
+		return err
 	}
-	if !changes {
-		h.logger.Info("merge gate skipping PR that changes no schema for the target; merging it cannot change the database's schema",
-			"apply_id", req.ApplyIdentifier, "repo", repo, "pr", pr, "head_sha", prInfo.HeadSHA,
-			"environment", req.Environment, "database_type", req.DatabaseType,
-			"database", req.DatabaseName, "check_id", check.ID,
-			"check_conclusion", check.Conclusion)
-		metrics.RecordMergeGatePROutcome(ctx, req.DatabaseName, req.Environment, mergeGateOutcomeSkippedNoChange)
+	if !gated {
 		return nil
 	}
 
@@ -841,8 +875,7 @@ func (h *Handler) blockCheckForFailedRefresh(ctx context.Context, client *ghclie
 	if !flipped {
 		return nil
 	}
-	h.updateAggregateCheck(ctx, client, check.Repository, check.PullRequest, check.HeadSHA)
-	return nil
+	return h.publishMergeGateBlock(ctx, client, req, check)
 }
 
 // failClosedAfterRetriesExhausted fails a sibling PR's stored check state
@@ -942,37 +975,154 @@ func (h *Handler) failStoredCheckClosed(ctx context.Context, req *storage.MergeG
 		"database", req.DatabaseName, "apply_id", req.ApplyIdentifier,
 		"requested_by", req.RequestedBy, "error", cause)
 
+	flipped, err := h.storeMergeGateBlock(ctx, req, check, schemaChangedReplanFailedBlock, fmt.Sprintf(
+		"schema for %s in %s changed (apply %s); re-plan failed — see server logs",
+		req.DatabaseName, req.Environment, req.ApplyIdentifier))
+	if err != nil {
+		return false, fmt.Errorf("fail stored check closed after re-plan failure: %w", err)
+	}
+	if flipped {
+		metrics.RecordMergeGatePROutcome(ctx, req.DatabaseName, req.Environment, mergeGateOutcomeBlockedReplan)
+	}
+	return flipped, nil
+}
+
+// deferSiblingReplan blocks a sibling PR's stored check state without
+// re-planning it. The fan-out does this for the siblings past the re-plan cap,
+// so its GitHub cost does not grow with the number of open PRs on the target.
+// Every block it writes is published, because a blocking row in storage does
+// not prove the Check Run blocks: an earlier update may have failed. Returns
+// nil once the block is durable and published (or a racing write superseded
+// it), and an error when the write failed or the Check Run update failed, so
+// the request is retried.
+func (h *Handler) deferSiblingReplan(ctx context.Context, client *ghclient.InstallationClient, req *storage.MergeGateRequest, check *storage.Check) error {
+	flipped, err := h.storeMergeGateBlock(ctx, req, check, schemaChangedReplanDeferredBlock, fmt.Sprintf(
+		"schema for %s in %s changed (apply %s); re-run this check to re-plan",
+		req.DatabaseName, req.Environment, req.ApplyIdentifier))
+	if err != nil {
+		return fmt.Errorf("defer re-plan past the re-plan cap: %w", err)
+	}
+	if !flipped {
+		return nil
+	}
+	metrics.RecordMergeGatePROutcome(ctx, req.DatabaseName, req.Environment, mergeGateOutcomeDeferredReplan)
+	h.logger.Info("merge gate blocked a sibling PR's check instead of re-planning it; the check blocks until the PR is re-planned",
+		"apply_id", req.ApplyIdentifier, "repo", check.Repository, "pr", check.PullRequest,
+		"check_head_sha", check.HeadSHA, "environment", req.Environment,
+		"database_type", req.DatabaseType, "database", req.DatabaseName,
+		"conclusion", check.Conclusion, "replan_cap", mergeGateReplanCap)
+	return h.publishMergeGateBlock(ctx, client, req, check)
+}
+
+// publishMergeGateBlock updates a sibling PR's aggregate Check Run once after
+// the merge gate blocked its stored check state. When the update fails, it
+// queues a durable re-plan of the PR head so the Check Run catches up once
+// GitHub answers, and returns an error either way, so the request is not
+// recorded as completed while the Check Run may still show a pass.
+func (h *Handler) publishMergeGateBlock(ctx context.Context, client *ghclient.InstallationClient, req *storage.MergeGateRequest, check *storage.Check) error {
+	followUp, err := h.updateAggregateCheckOnce(ctx, client, check.Repository, check.PullRequest, check.HeadSHA)
+	h.applyAggregateFoldFollowUp(ctx, client, check.Repository, check.PullRequest, check.HeadSHA, followUp)
+	if err == nil {
+		return nil
+	}
+	publishErr := fmt.Errorf("update aggregate Check Run for %s#%d@%s: %w", check.Repository, check.PullRequest, check.HeadSHA, err)
+	installationID, err := h.resolveRepoWebhookInstallation(ctx, check.Repository)
+	if err != nil {
+		h.logger.Error("merge gate blocked a sibling's stored check state, but its Check Run still shows the old result and no re-plan could be queued without the installation; the request will be retried",
+			"apply_id", req.ApplyIdentifier, "repo", check.Repository, "pr", check.PullRequest,
+			"check_head_sha", check.HeadSHA, "environment", req.Environment,
+			"database_type", req.DatabaseType, "database", req.DatabaseName,
+			"publish_error", publishErr, "error", err)
+		return errors.Join(publishErr, fmt.Errorf("resolve installation to queue a re-plan of %s#%d: %w", check.Repository, check.PullRequest, err))
+	}
+	return h.queueCheckRunCatchUp(ctx, req, check, installationID, publishErr)
+}
+
+// concludedBlocking reports whether stored check state already concluded with
+// a result that blocks the merge. Such a row cannot merge through a stale
+// plan, so the fan-out ranks it behind the rows that could.
+func concludedBlocking(check *storage.Check) bool {
+	if check.Status != checkStatusCompleted {
+		return false
+	}
+	return check.Conclusion == checkConclusionFailure || check.Conclusion == checkConclusionActionRequired
+}
+
+// storeMergeGateBlock writes a merge gate block to a sibling PR's stored check
+// state, with the block's fixed message and the given change summary. It
+// reports whether the block landed; false means a racing write superseded it,
+// which it logs and counts.
+func (h *Handler) storeMergeGateBlock(ctx context.Context, req *storage.MergeGateRequest, check *storage.Check, block checkBlockReason, summary string) (bool, error) {
 	blocked := *check
 	blocked.Status = checkStatusCompleted
 	blocked.Conclusion = checkConclusionActionRequired
 	blocked.HasChanges = true
-	blocked.BlockingReason = schemaChangedReplanFailedBlock.blockingReason
-	blocked.ErrorMessage = schemaChangedReplanFailedBlock.message
+	blocked.BlockingReason = block.blockingReason
+	blocked.ErrorMessage = block.message
 	// The block stands for every covered apply, so a plan that started
 	// before them cannot replace it.
 	blocked.PlannedThroughRequestID = max(req.ID, req.CoveredThroughID)
-	blocked.ChangeSummary = sanitizeSummaryCell(fmt.Sprintf(
-		"schema for %s in %s changed (apply %s); re-plan failed — see server logs",
-		req.DatabaseName, req.Environment, req.ApplyIdentifier))
+	blocked.ChangeSummary = sanitizeSummaryCell(summary)
 	flipped, err := h.service.Storage().Checks().MarkBlockedForFailedRefresh(ctx, &blocked)
 	if err != nil {
-		return false, fmt.Errorf("fail stored check closed for %s#%d (target %s/%s in %s, apply %s) after re-plan failure: %w",
-			check.Repository, check.PullRequest, req.DatabaseType, req.DatabaseName,
+		return false, fmt.Errorf("store %s block for %s#%d (target %s/%s in %s, apply %s): %w",
+			block.blockingReason, check.Repository, check.PullRequest, req.DatabaseType, req.DatabaseName,
 			req.Environment, req.ApplyIdentifier, err)
 	}
 	if !flipped {
-		// The head-SHA condition or the apply-owned guard refused the write: a
-		// racing synchronize re-planned a newer head, or an apply owns the row,
-		// in flight or settled. Either way the newer write is authoritative.
-		h.logger.Info("merge gate fail-closed flip superseded by a racing write; the newer stored check state is authoritative",
+		// A guard refused the write: a racing synchronize re-planned a newer
+		// head, an apply in flight owns the row, a settled apply's result
+		// already blocks, or a plan that read the schema after the covered
+		// applies is already stored. Either way that write is authoritative.
+		h.logger.Info("merge gate block superseded by a racing write; the newer stored check state is authoritative",
 			"apply_id", req.ApplyIdentifier, "repo", check.Repository, "pr", check.PullRequest,
 			"environment", req.Environment, "database_type", req.DatabaseType,
-			"database", req.DatabaseName, "check_head_sha", check.HeadSHA)
+			"database", req.DatabaseName, "check_head_sha", check.HeadSHA,
+			"blocking_reason", block.blockingReason)
 		metrics.RecordMergeGatePROutcome(ctx, req.DatabaseName, req.Environment, mergeGateOutcomeSkippedSuperseded)
 		return false, nil
 	}
-	metrics.RecordMergeGatePROutcome(ctx, req.DatabaseName, req.Environment, mergeGateOutcomeBlockedReplan)
 	return true, nil
+}
+
+// replanAlreadyDeferred reports whether a fan-out blocked this row instead of
+// re-planning it. A plan of the PR clears that block: a re-run of the check, a
+// push, or a later fan-out with a re-plan slot left over.
+func replanAlreadyDeferred(check *storage.Check) bool {
+	return check.BlockingReason == schemaChangedReplanDeferredBlock.blockingReason
+}
+
+// deferredByEarlierRequest reports whether an earlier merge gate request
+// deferred this row's re-plan. That request published the block or queued a
+// catch-up before it completed, so the row needs nothing more until it is
+// re-planned. A row this request deferred on an earlier attempt does not
+// count: that attempt failed, possibly before its Check Run update landed.
+func deferredByEarlierRequest(check *storage.Check, req *storage.MergeGateRequest) bool {
+	return replanAlreadyDeferred(check) && check.PlannedThroughRequestID < req.ID
+}
+
+// orderSiblingsByRecentActivity sorts siblings most recently updated first,
+// so the re-plan cap goes to the PRs most likely to merge next, where a stale
+// plan is most likely to become a bad merge. A push or a plan updates a row,
+// and so does the merge gate's own write. Ties go to the newer row. Order never
+// skips a sibling: a sibling past the cap is blocked, not left passing.
+func orderSiblingsByRecentActivity(checks []*storage.Check) {
+	slices.SortStableFunc(checks, func(a, b *storage.Check) int {
+		if c := b.UpdatedAt.Compare(a.UpdatedAt); c != 0 {
+			return c
+		}
+		return cmp.Compare(b.ID, a.ID)
+	})
+}
+
+// assignReplanSlots reports, for each ranked sibling in order, whether it may
+// re-plan in full: the first mergeGateReplanCap do, and the rest are blocked.
+func assignReplanSlots(checks []*storage.Check) []bool {
+	allowed := make([]bool, len(checks))
+	for i := range min(len(checks), mergeGateReplanCap) {
+		allowed[i] = true
+	}
+	return allowed
 }
 
 // startMergeGateHeartbeat extends the request lease on a fixed cadence
@@ -1031,44 +1181,6 @@ func (h *Handler) startMergeGateHeartbeat(ctx context.Context, req *storage.Merg
 		<-done
 		return heartbeatErr
 	}
-}
-
-// prChangesTarget reports whether the PR could change the merge gate request's
-// database: whether the files the PR proposes against the default branch touch
-// that database's schema or config. It uses the same discovery an auto-plan
-// uses to pick the databases it plans. A changed schema file or symlink that no
-// discovered config covers proves nothing either way, because a namespace of
-// the target can be a symlink to a directory outside every config, so such a
-// PR still counts as changing the target.
-func (h *Handler) prChangesTarget(ctx context.Context, client *ghclient.InstallationClient, req *storage.MergeGateRequest, repo string, pr int, prInfo *ghclient.PullRequestInfo) (bool, error) {
-	// The fan-out has no webhook delivery, so the discovery logs carry none.
-	discovery, err := h.readPRPlanDiscovery(ctx, client, repo, pr, prInfo, "merge_gate", "")
-	if err != nil {
-		return false, err
-	}
-	if checkDatabaseKeysForConfigs(discovery.managed)[newCheckDatabaseKey(req.DatabaseName, req.DatabaseType)] {
-		return true, nil
-	}
-	if outside := schemaPathsOutsideConfigs(discovery.files, discovery.discovered); len(outside) > 0 {
-		h.logger.Info("merge gate re-planning PR that changes schema files outside every config; a symlinked namespace of the target can read them",
-			"apply_id", req.ApplyIdentifier, "repo", repo, "pr", pr, "head_sha", prInfo.HeadSHA,
-			"environment", req.Environment, "database_type", req.DatabaseType,
-			"database", req.DatabaseName, "files", strings.Join(outside, ","))
-		return true, nil
-	}
-	return false, nil
-}
-
-// schemaPathsOutsideConfigs returns the changed schema paths, including changed
-// symlinks and the paths renames vacated, that no discovered config covers.
-func schemaPathsOutsideConfigs(files []ghclient.PRFile, configs []ghclient.DiscoveredConfig) []string {
-	var outside []string
-	for _, schemaPath := range ghclient.DiscoverySchemaPaths(files) {
-		if !schemaFileCoveredByConfig(schemaPath, configs) {
-			outside = append(outside, schemaPath)
-		}
-	}
-	return outside
 }
 
 // isMergeGateNotManagedError reports whether a schema discovery error is a
@@ -1152,8 +1264,9 @@ func coveredThroughID(req *storage.MergeGateRequest, siblings []*storage.MergeGa
 
 // plannedThroughCoveredRequests reports whether a sibling's stored plan
 // started after every apply the fan-out covers completed. A row the merge
-// gate failed closed is never current: its marker stands for the block, not
-// for a plan, and a retry must re-plan it to release it.
+// gate blocked is never current: its marker stands for the block, not for a
+// plan. A retry re-plans a row whose re-plan failed, and publishes again a row
+// it deferred, since the failed attempt may not have published it.
 //
 // A row blocked for a review-time reason is never current either. When a
 // re-plan of such a row fails, MarkBlockedForFailedRefresh keeps its reason
@@ -1164,7 +1277,7 @@ func coveredThroughID(req *storage.MergeGateRequest, siblings []*storage.MergeGa
 // whose covered id was never set re-plans its siblings instead of skipping
 // every one of them.
 func plannedThroughCoveredRequests(check *storage.Check, req *storage.MergeGateRequest) bool {
-	if check.BlockingReason == schemaChangedReplanFailedBlock.blockingReason {
+	if slices.Contains(storage.MergeGateBlockingReasons(), check.BlockingReason) {
 		return false
 	}
 	if slices.Contains(storage.ReviewTimeBlockingReasons(), check.BlockingReason) {

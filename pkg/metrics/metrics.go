@@ -2736,6 +2736,14 @@ func RecordMergeGateRecordFailure(ctx context.Context, database, environment str
 //     newer apply on the target storing its result first counts here too.
 //   - "skipped_current": the PR's stored plan started after every apply the
 //     fan-out covers completed, so it already reflects the schema change.
+//   - "deferred_replan": the apply had more siblings than the re-plan cap,
+//     so the PR was not re-planned and its stored check was flipped to
+//     blocking until the PR is re-planned. A steady rate means databases
+//     with many open PRs.
+//   - "skipped_deferred": an earlier fan-out already deferred the PR's
+//     re-plan and this one had no slot for it either, so its stored check
+//     keeps blocking until the PR is re-run, pushed, or given a slot by a
+//     later apply.
 func RecordMergeGatePROutcome(ctx context.Context, database, environment, outcome string) {
 	addCounter(ctx, "schemabot.merge_gate.pr_refreshes_total",
 		"Total per-PR outcomes of merge gate fan-out after a target schema changed", "{refresh}",

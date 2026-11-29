@@ -41,7 +41,7 @@ func TestSafeRefreshPRPlanForTargetRecoversPanic(t *testing.T) {
 	check := &storage.Check{Repository: "octocat/hello-world", PullRequest: 7, Status: checkStatusCompleted}
 
 	var err error
-	require.NotPanics(t, func() { err = h.safeRefreshPRPlanForTarget(t.Context(), req, check) })
+	require.NotPanics(t, func() { err = h.safeRefreshPRPlanForTarget(t.Context(), req, check, true, nil) })
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "panic re-planning octocat/hello-world#7 for merge gate of apply apply_panic: client factory defect")
 }

@@ -396,16 +396,21 @@ type CheckStore interface {
 	GetByTarget(ctx context.Context, environment, dbType, database string, afterID int64, limit int) ([]*Check, error)
 
 	// MarkBlockedForFailedRefresh flips stored check state to a blocking
-	// conclusion after a merge gate re-plan failed, so a plan computed
-	// against a schema that has since changed cannot keep passing. The update
+	// conclusion after a merge gate re-plan failed or was deferred, so a plan
+	// computed against a schema that has since changed cannot keep passing. The update
 	// is conditional on the head SHA the refresher read: a racing synchronize
 	// that already re-planned a newer commit wins and is preserved. It never
-	// touches an apply-owned row, in flight or settled, because the apply's
-	// lifecycle stays authoritative, and it leaves a row blocked for a
-	// review-time reason (ReviewTimeBlockingReasons) blocked by that reason.
+	// touches a row an apply in flight owns, or a settled apply's row that
+	// already blocks, because the apply's lifecycle stays authoritative; a
+	// settled apply's row that still passes is blocked and keeps its apply ID.
+	// It leaves a row alone when its stored plan already read the live schema
+	// through check.PlannedThroughRequestID, since that plan is newer than the
+	// block, and it leaves a row blocked for a review-time reason
+	// (ReviewTimeBlockingReasons) blocked by that reason.
 	// Returns true when the row carries a completed blocking conclusion at
-	// this head and no apply owns it, whether this call wrote the block or one
-	// was already stored; false when a newer head or an apply owns the row.
+	// this head and no apply in flight owns it, whether this call wrote the
+	// block or one was already stored; false when a newer head, an apply, or a
+	// plan that covers the block owns the row.
 	// The row's PlannedThroughRequestID rises to check.PlannedThroughRequestID
 	// when that is higher, so a plan that started before the failed refresh
 	// cannot replace the block.

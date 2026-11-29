@@ -1771,17 +1771,71 @@ func TestChecks(t *testing.T, h Harness) {
 		assert.Equal(t, "in_progress", got.Status, "the in-flight apply-owned row is untouched")
 		assert.Equal(t, int64(424242), got.ApplyID)
 
-		// A finished apply's row is still apply-owned: its result is what the
-		// apply wrote about the live database, and a re-plan failure must not
-		// erase the owner and overwrite it.
+		// A settled apply's passing row was planned against a schema that has
+		// since changed, so it is blocked like any other passing row. It keeps
+		// its apply ID, so cleanup still treats it as a started apply.
 		settled := seed(104, "head-settled", "completed", 515151)
 		flipped, err = flip(settled)
 		require.NoError(t, err)
-		assert.False(t, flipped)
+		assert.True(t, flipped)
 		got, err = store.Checks().Get(ctx, "org/repo", 104, "staging", storage.DatabaseTypeMySQL, "db_block")
 		require.NoError(t, err)
-		assert.Equal(t, "success", got.Conclusion, "the apply's own result is preserved")
+		assert.Equal(t, "action_required", got.Conclusion, "the stale pass is blocked")
+		assert.Equal(t, "schema_changed_replan_failed", got.BlockingReason)
 		assert.Equal(t, int64(515151), got.ApplyID, "ownership is not cleared")
+
+		// A settled apply's failure already blocks, and it is the apply's own
+		// account of the live database, so it is left as the apply wrote it.
+		failedApply := seed(108, "head-failed-apply", "completed", 616161)
+		failedApply.Conclusion = "failure"
+		failedApply.ErrorMessage = "apply failed"
+		require.NoError(t, store.Checks().Upsert(ctx, failedApply))
+		flipped, err = flip(failedApply)
+		require.NoError(t, err)
+		assert.False(t, flipped)
+		got, err = store.Checks().Get(ctx, "org/repo", 108, "staging", storage.DatabaseTypeMySQL, "db_block")
+		require.NoError(t, err)
+		assert.Equal(t, "failure", got.Conclusion, "the apply's failure is preserved")
+		assert.Equal(t, "apply failed", got.ErrorMessage)
+		assert.Empty(t, got.BlockingReason)
+		assert.Equal(t, int64(616161), got.ApplyID)
+
+		// A plan that read the live schema after every apply the block covers
+		// is newer than the block, so a block that raced it does not replace
+		// it. A block positioned past the plan still lands.
+		replanned := &storage.Check{
+			Repository: "org/repo", PullRequest: 109, HeadSHA: "head-replanned",
+			Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "db_block",
+			Status: "completed", Conclusion: "success",
+		}
+		stored, err := store.Checks().UpsertPlanResult(ctx, replanned, storage.PlanDriftClean, storage.OrderedPlan(20))
+		require.NoError(t, err)
+		require.True(t, stored)
+		covered := *replanned
+		covered.PlannedThroughRequestID = 20
+		flipped, err = flip(&covered)
+		require.NoError(t, err)
+		assert.False(t, flipped, "the plan covering the block is the newer write")
+		got, err = store.Checks().Get(ctx, "org/repo", 109, "staging", storage.DatabaseTypeMySQL, "db_block")
+		require.NoError(t, err)
+		assert.Equal(t, "success", got.Conclusion, "the covering plan is preserved")
+		assert.Empty(t, got.BlockingReason)
+		assert.Equal(t, int64(20), got.PlannedThroughRequestID)
+		newer := covered
+		newer.PlannedThroughRequestID = 21
+		flipped, err = flip(&newer)
+		require.NoError(t, err)
+		assert.True(t, flipped, "a block for a newer apply replaces the plan")
+		got, err = store.Checks().Get(ctx, "org/repo", 109, "staging", storage.DatabaseTypeMySQL, "db_block")
+		require.NoError(t, err)
+		assert.Equal(t, "action_required", got.Conclusion)
+		assert.Equal(t, int64(21), got.PlannedThroughRequestID)
+
+		// The position a merge gate block stored records the block, not a
+		// plan, so it never counts as covering a later block at that position.
+		flipped, err = flip(&newer)
+		require.NoError(t, err)
+		assert.True(t, flipped, "a stored block at the same position is rewritten, not treated as a plan")
 
 		// A row already blocked for review-time deployment drift keeps that
 		// reason: the reviewed plan's block outranks a re-plan failure, and the
@@ -1814,7 +1868,7 @@ func TestChecks(t *testing.T, h Harness) {
 			Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "db_block",
 			Status: "completed", Conclusion: "success",
 		}
-		stored, err := store.Checks().UpsertPlanResult(ctx, olderClean, storage.PlanDriftClean, storage.OrderedPlan(39))
+		stored, err = store.Checks().UpsertPlanResult(ctx, olderClean, storage.PlanDriftClean, storage.OrderedPlan(39))
 		require.ErrorIs(t, err, storage.ErrCheckPlannedThroughNewerRequest)
 		assert.False(t, stored, "a plan older than the block does not lift the drift block")
 
