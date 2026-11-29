@@ -1031,10 +1031,6 @@ func (h *Handler) startMergeGateHeartbeat(ctx context.Context, req *storage.Merg
 	}
 }
 
-// isMergeGateNotManagedError reports whether a schema discovery error is a
-// determinate "this PR does not manage the target here" answer — safe to skip
-// — as opposed to uncertainty (GitHub unavailability, storage failure), which
-// must fail closed or retry.
 // prChangesTarget reports whether the PR's own plan would cover the merge gate
 // request's database: whether the files the PR proposes against the default
 // branch touch that database's schema or config. It uses the same discovery an
@@ -1048,6 +1044,10 @@ func (h *Handler) prChangesTarget(ctx context.Context, client *ghclient.Installa
 	return checkDatabaseKeysForConfigs(discovery.managed)[newCheckDatabaseKey(req.DatabaseName, req.DatabaseType)], nil
 }
 
+// isMergeGateNotManagedError reports whether a schema discovery error is a
+// determinate "this PR does not manage the target here" answer — safe to skip
+// — as opposed to uncertainty (GitHub unavailability, storage failure), which
+// must fail closed or retry.
 func isMergeGateNotManagedError(err error) bool {
 	var dbNotFound *ghclient.DatabaseNotFoundError
 	var outsideAllowedDirs *schemaConfigOutsideAllowedDirsError
