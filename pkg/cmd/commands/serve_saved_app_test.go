@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -41,7 +42,7 @@ func dirFunc(root string) func() (string, error) {
 }
 
 // A first-time user created the App with create-app and starts the server
-// with a config that has no github: section: the server runs as that App,
+// with a config that names no App: the server runs as that App,
 // reading the key and webhook secret from the saved files, and keeps the
 // config's other GitHub settings.
 func TestServeUsesTheSavedGitHubApp(t *testing.T) {
@@ -120,17 +121,70 @@ func TestServeRefusesToChooseBetweenSavedGitHubApps(t *testing.T) {
 
 	err := useSavedGitHubApp(cfg, dirFunc(root), quietLogger())
 
-	require.EqualError(t, err, "2 GitHub Apps are saved in "+root+" (schemabot-acme-corp, schemabot-ada) and the server config names none; add a github: section that names the one to use")
+	require.EqualError(t, err, "2 GitHub Apps are saved in "+root+" (schemabot-acme-corp, schemabot-ada) and the server config names none; set app-id, private-key and webhook-secret in its github: section to name the one to use, or app-id: \"0\" to run without GitHub")
 	assert.Equal(t, api.GitHubConfig{}, cfg.GitHub)
 }
 
 // create-app tells the user whether they need the config block: not when the
 // new App is the only one saved, since serve then finds it; yes when other
 // Apps are saved beside it, since serve then refuses to choose.
+// A saved App with a missing file stops the server instead of starting it
+// with GitHub quietly off.
+func TestServeReportsAHalfDeletedSavedGitHubApp(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "credentials")
+	saved := saveApp(t, root, 101, "schemabot-acme")
+	require.NoError(t, os.Remove(saved.PrivateKey))
+
+	cfg := &api.ServerConfig{}
+	err := useSavedGitHubApp(cfg, dirFunc(root), quietLogger())
+	require.ErrorContains(t, err, "look for a GitHub App saved by schemabot github create-app")
+	assert.Contains(t, err.Error(), saved.Dir)
+	assert.Empty(t, cfg.GitHub.AppID)
+}
+
+// app-id "0" names no App, so a server on a machine with saved Apps runs
+// without GitHub instead of picking one up.
+func TestServeRunsWithoutGitHubWhenTheConfigSaysSo(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "credentials")
+	saveApp(t, root, 101, "schemabot-acme")
+	saveApp(t, root, 102, "schemabot-acme-2")
+
+	cfg := &api.ServerConfig{GitHub: api.GitHubConfig{AppID: "0"}}
+	require.NoError(t, useSavedGitHubApp(cfg, dirFunc(root), quietLogger()))
+	assert.Equal(t, "0", cfg.GitHub.AppID)
+	assert.Empty(t, cfg.GitHub.PrivateKey)
+	_, err := cfg.GitHub.ResolveCredentials()
+	assert.ErrorIs(t, err, api.ErrGitHubAppNotConfigured)
+}
+
+// schemabot serve looks for a saved App under the home directory before it
+// starts, so a half-deleted one stops it with the reason.
+func TestServeCommandLooksForASavedGitHubApp(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	saved := saveApp(t, filepath.Join(home, ".schemabot", "credentials"), 101, "schemabot-acme")
+	require.NoError(t, os.Remove(saved.WebhookSecret))
+	config := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(config, []byte(`storage:
+  dsn: "root@tcp(127.0.0.1:1)/schemabot"
+databases:
+  testapp:
+    type: mysql
+    environments:
+      staging:
+        dsn: "root@tcp(127.0.0.1:1)/testapp"
+`), 0o600))
+	t.Setenv("SCHEMABOT_CONFIG_FILE", config)
+
+	err := (&ServeCmd{}).Run(t.Context(), &Globals{})
+	require.ErrorContains(t, err, "look for a GitHub App saved by schemabot github create-app")
+	assert.Contains(t, err.Error(), saved.Dir)
+}
+
 func TestConfigIntro(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "credentials")
 	first := saveApp(t, root, 1, "schemabot-acme-corp")
-	assert.Equal(t, "schemabot serve uses this App when its config has no github: section. To name it in the config instead:", configIntro(root, first))
+	assert.Equal(t, "schemabot serve uses this App when its config sets no app-id, private-key or webhook-secret. To name it in the config instead:", configIntro(root, first))
 
 	second := saveApp(t, root, 2, "schemabot-ada")
 	assert.Equal(t, "Other GitHub Apps are saved in "+root+", so schemabot serve needs this in its config to use this one:", configIntro(root, second))

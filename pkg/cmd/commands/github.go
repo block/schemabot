@@ -107,11 +107,11 @@ func configIntro(root string, saved githubmanifest.Saved) string {
 	const required = "Add this to your SchemaBot server config:"
 	found, err := githubmanifest.FindSaved(root)
 	if err != nil {
-		return fmt.Sprintf("Could not check %s for other saved Apps (%v), so schemabot serve may not find this one on its own.\n%s", root, err, required)
+		return fmt.Sprintf("Could not check %s for other saved Apps (%v). schemabot serve will not start until that directory reads cleanly, or until this is in its config.\n%s", root, err, required)
 	}
 	switch {
 	case len(found) == 1 && found[0].Dir == saved.Dir:
-		return "schemabot serve uses this App when its config has no github: section. To name it in the config instead:"
+		return "schemabot serve uses this App when its config sets no app-id, private-key or webhook-secret. To name it in the config instead:"
 	case len(found) > 1:
 		return fmt.Sprintf("Other GitHub Apps are saved in %s, so schemabot serve needs this in its config to use this one:", root)
 	default:

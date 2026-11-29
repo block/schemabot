@@ -13,7 +13,7 @@ import (
 
 // useSavedGitHubApp points a server config that names no GitHub App at the
 // App that `schemabot github create-app` saved under credentialsDir, so a first run
-// needs no github: section. It changes nothing when the config names an App
+// needs no App settings. It changes nothing when the config names an App
 // (in github:, in apps:, or through GITHUB_APP_ID) or when no App was saved.
 // With several saved Apps it refuses to choose, so the server never runs as
 // an App the operator did not pick.
@@ -49,7 +49,7 @@ func useSavedGitHubApp(cfg *api.ServerConfig, credentialsDir func() (string, err
 		return nil
 	case 1:
 	default:
-		return fmt.Errorf("%d GitHub Apps are saved in %s (%s) and the server config names none; add a github: section that names the one to use", len(saved), root, savedSlugs(saved))
+		return fmt.Errorf("%d GitHub Apps are saved in %s (%s) and the server config names none; set app-id, private-key and webhook-secret in its github: section to name the one to use, or app-id: \"0\" to run without GitHub", len(saved), root, savedSlugs(saved))
 	}
 
 	app := saved[0]

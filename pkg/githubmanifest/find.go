@@ -1,10 +1,12 @@
 package githubmanifest
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -26,9 +28,12 @@ func DefaultCredentialsDir() (string, error) {
 }
 
 // FindSaved returns every App that Save left under root, ordered by
-// directory. A root that does not exist holds no Apps. A directory that Save
-// created but that no longer holds all of an App's files is an error, so a
-// half-deleted App is reported rather than skipped.
+// directory. A root that does not exist holds no Apps. An entry named like
+// an App directory that does not hold all of an App's files, holds an empty
+// secret, or leaves a secret readable by other users is an error, so a
+// half-deleted or exposed App is reported rather than skipped. A symbolic
+// link to an App directory is followed, and a file named like one is
+// skipped with a warning.
 func FindSaved(root string) ([]Saved, error) {
 	entries, err := os.ReadDir(root)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -39,10 +44,20 @@ func FindSaved(root string) ([]Saved, error) {
 	}
 	var found []Saved
 	for _, e := range entries {
-		if !e.IsDir() || !strings.HasPrefix(e.Name(), appDirPrefix) {
+		if !strings.HasPrefix(e.Name(), appDirPrefix) {
+			slog.Debug("skipped an entry that create-app did not save", "path", filepath.Join(root, e.Name()))
 			continue
 		}
-		saved, err := readSaved(filepath.Join(root, e.Name()))
+		dir := filepath.Join(root, e.Name())
+		info, err := os.Stat(dir)
+		if err != nil {
+			return nil, fmt.Errorf("read the saved GitHub App in %s: %w", dir, err)
+		}
+		if !info.IsDir() {
+			slog.Warn("skipped a file named like a saved GitHub App; create-app saves each App in a directory", "path", dir)
+			continue
+		}
+		saved, err := readSaved(dir)
 		if err != nil {
 			return nil, err
 		}
@@ -72,13 +87,33 @@ func readSaved(dir string) (Saved, error) {
 		WebhookSecret: filepath.Join(dir, WebhookSecretFile),
 	}
 	for _, path := range []string{saved.PrivateKey, saved.WebhookSecret} {
-		info, err := os.Stat(path)
-		if err != nil {
+		if err := checkSecretFile(path); err != nil {
 			return Saved{}, fmt.Errorf("the saved GitHub App %s in %s: %w", app.Slug, dir, err)
-		}
-		if !info.Mode().IsRegular() {
-			return Saved{}, fmt.Errorf("the saved GitHub App %s in %s: %s is not a regular file", app.Slug, dir, path)
 		}
 	}
 	return saved, nil
+}
+
+// checkSecretFile confirms that a secret Save wrote is still a private,
+// readable, non-empty file, so a server never starts with an App whose
+// credentials cannot work.
+func checkSecretFile(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", path)
+	}
+	if perm := info.Mode().Perm(); perm&0o077 != 0 {
+		return fmt.Errorf("%s is readable by other users (mode %04o); run chmod 600 on it", path, perm)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return fmt.Errorf("%s is empty", path)
+	}
+	return nil
 }

@@ -57,6 +57,56 @@ func TestFindSavedReportsAnIncompleteApp(t *testing.T) {
 	}
 }
 
+// A secret that is empty, unreadable, or readable by other users is
+// reported, so the server never starts with an App whose credentials cannot
+// work or have been exposed.
+func TestFindSavedReportsAnUnusableSecret(t *testing.T) {
+	cases := map[string]struct {
+		breakFile func(t *testing.T, path string)
+		want      string
+	}{
+		"empty": {func(t *testing.T, path string) {
+			require.NoError(t, os.WriteFile(path, []byte("\n"), 0o600))
+		}, "is empty"},
+		"readable by others": {func(t *testing.T, path string) {
+			require.NoError(t, os.Chmod(path, 0o644))
+		}, "readable by other users"},
+		"unreadable": {func(t *testing.T, path string) {
+			require.NoError(t, os.Chmod(path, 0o200))
+		}, "permission denied"},
+	}
+	for name, c := range cases {
+		for _, file := range []string{PrivateKeyFile, WebhookSecretFile} {
+			t.Run(name+"/"+file, func(t *testing.T) {
+				root := filepath.Join(t.TempDir(), "credentials")
+				saved, err := Save(root, testAppConfig())
+				require.NoError(t, err)
+				c.breakFile(t, filepath.Join(saved.Dir, file))
+
+				_, err = FindSaved(root)
+				require.ErrorContains(t, err, c.want)
+				assert.Contains(t, err.Error(), saved.Dir)
+			})
+		}
+	}
+}
+
+// A symbolic link to a saved App is followed.
+func TestFindSavedFollowsALinkToASavedApp(t *testing.T) {
+	elsewhere := filepath.Join(t.TempDir(), "elsewhere")
+	saved, err := Save(elsewhere, testAppConfig())
+	require.NoError(t, err)
+	root := filepath.Join(t.TempDir(), "credentials")
+	require.NoError(t, os.MkdirAll(root, 0o700))
+	require.NoError(t, os.Symlink(saved.Dir, filepath.Join(root, "github-app-schemabot-acme")))
+
+	found, err := FindSaved(root)
+	require.NoError(t, err)
+	require.Len(t, found, 1)
+	assert.Equal(t, int64(123456), found[0].App.ID)
+	assert.Equal(t, filepath.Join(root, "github-app-schemabot-acme"), found[0].Dir)
+}
+
 // An app.json that is not what Save wrote is reported with its directory.
 func TestFindSavedReportsAnUnreadableAppFile(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "credentials")
