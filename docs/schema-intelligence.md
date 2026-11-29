@@ -127,6 +127,18 @@ the message, and correct the request before sending it again. A request with no
 }
 ```
 
+A PostgreSQL target that SchemaBot cannot run against also answers `400` with
+`invalid_request`, because every retry meets the same target. The message says
+what to change on the target. The usual case is a DSN that points at a
+transaction-mode connection pooler:
+
+```json
+{
+  "error": "pull schema failed: the connection to the target does not keep one PostgreSQL session, which is how a transaction-mode or statement-mode connection pooler behaves (PgBouncer in transaction mode, or a hosted platform's pooled endpoint). SchemaBot keeps its lock and statement timeouts on that session, so it does not run through one. Point the target's DSN at the direct endpoint or a session-mode endpoint (on hosted PostgreSQL usually the same host on a different port; a PgBouncer in session mode also needs lock_timeout, statement_timeout and extra_float_digits in its ignore_startup_parameters, and IntervalStyle too before PgBouncer 1.20), then try again",
+  "error_code": "invalid_request"
+}
+```
+
 Two pull answers carry no `error_code`, so match their HTTP status instead. A
 `500` means the pull failed inside SchemaBot; retry it, and if it keeps
 failing, the server logs name the cause. A `501` means the database's engine
