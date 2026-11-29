@@ -857,19 +857,21 @@ func isApprovalRequiredError(err error) bool {
 // The caller reuses the branch on a match, and reads it first, so a wrong match
 // fails on that read rather than reusing a branch that does not exist.
 //
-// The planetscale-go client gives this refusal no error code of its own, and it
-// drops the HTTP status. An answer it maps to an unprocessable request (its
-// retry code) or an invalid request counts, and so does one whose API code it
-// does not map, such as a conflict, which it leaves without a code. The message
-// text is the only signal; this should become a typed check once the client
-// exposes the API's error code.
+// PlanetScale answers a taken name as an unprocessable request, which the
+// planetscale-go client maps to its retry code; an invalid request also counts.
+// An answer whose API code the client does not map, such as a server error or
+// a conflict, never counts: the client leaves it without a code, so nothing
+// but its text would say the name is taken. The client gives this refusal no
+// code of its own and drops the HTTP status and the API's code, so the message
+// is the only signal; this should become a check on the API's code once the
+// client exposes it.
 func isBranchNameTakenError(err error) bool {
 	psErr, ok := errors.AsType[*ps.Error](err)
 	if !ok {
 		return false
 	}
 	switch psErr.Code {
-	case ps.ErrRetry, ps.ErrInvalid, "":
+	case ps.ErrRetry, ps.ErrInvalid:
 		return strings.Contains(psErr.Error(), "Name has already been taken")
 	default:
 		return false

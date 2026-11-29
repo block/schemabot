@@ -93,7 +93,9 @@ func (s *Server) handleCreateBranch(w http.ResponseWriter, r *http.Request) erro
 	)
 	if err != nil {
 		if strings.Contains(err.Error(), "Duplicate entry") {
-			return newHTTPError(http.StatusConflict, "Name has already been taken")
+			// PlanetScale answers a taken branch name as an unprocessable
+			// request with this message, so clients see the same error here.
+			return newHTTPError(http.StatusUnprocessableEntity, "Name has already been taken")
 		}
 		return newHTTPError(http.StatusInternalServerError, "insert branch: %v", err)
 	}
