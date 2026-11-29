@@ -893,7 +893,9 @@ violated:* a pull request with no schema change for the database is blocked from
 someone else's apply, because its branch's older copy of the schema reads as reverting that apply.
 *Enforced:* `siblingStillGated` and `prChangesTarget` in `pkg/webhook/merge_gate_triage.go`, which
 read the same discovery an auto-plan uses to pick its databases (`readPRPlanDiscovery` in
-`pkg/webhook/pr_plan_discovery.go`), checked by `triageMergeGateSiblings` before any re-plan slot
+`pkg/webhook/pr_plan_discovery.go`) and reuse a remembered one across a default branch move only
+when `carryPRSchemaReach` finds the move left every compared path and the PR's merge base as they
+were, checked by `triageMergeGateSiblings` before any re-plan slot
 is assigned or any new deferral is written, and by `refreshPRPlanForTarget` before it re-plans a
 sibling the triage did not read.
 
