@@ -27,11 +27,11 @@ func TestApplyRefusesATableAnotherApplyHolds(t *testing.T) {
 	t.Cleanup(admin.Close)
 
 	other, err := dbconn.AcquireTableLock(t.Context(),
-		dbconn.Config{URL: dsn, ApplicationName: applyApplicationName("apply_other_instance")}, "public", "widgets")
+		dbconn.Config{URL: dsn, ApplicationName: applyApplicationName("apply-other-instance")}, "public", "widgets")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = other.Release(t.Context()) })
 
-	change := nativeApply{applyIdentifier: "apply_this_instance", namespace: "public", table: "widgets",
+	change := nativeApply{applyIdentifier: "apply-this-instance", namespace: "public", table: "widgets",
 		sql: "CREATE TABLE widgets (id serial PRIMARY KEY)"}
 	apply := func() error {
 		return executeOptimistic(t.Context(), targetConn{dsn: dsn}, change,
@@ -44,7 +44,7 @@ func TestApplyRefusesATableAnotherApplyHolds(t *testing.T) {
 	r := classifyRefusal(err, "widgets")
 	require.NotNil(t, r)
 	assert.Equal(t, "table-locked-by-another-apply", r.reason)
-	assert.Contains(t, r.detail, "another SchemaBot apply (apply_other_instance) holds the lock on table public.widgets")
+	assert.Contains(t, r.detail, "another SchemaBot apply (apply-other-instance) holds the lock on table public.widgets")
 	assert.Contains(t, r.detail, "wait for that apply to finish, or stop it where it runs, then apply again")
 	var created bool
 	require.NoError(t, admin.QueryRow(t.Context(), `SELECT to_regclass('public.widgets') IS NOT NULL`).Scan(&created))
@@ -68,11 +68,11 @@ func TestPartitionedIndexBuildRefusesATableAnotherApplyHolds(t *testing.T) {
 	createPartitionedEvents(t, db)
 
 	other, err := dbconn.AcquireTableLock(t.Context(),
-		dbconn.Config{URL: dsn, ApplicationName: applyApplicationName("apply_other_instance")}, "public", "events")
+		dbconn.Config{URL: dsn, ApplicationName: applyApplicationName("apply-other-instance")}, "public", "events")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = other.Release(t.Context()) })
 
-	change := nativeApply{applyIdentifier: "apply_this_instance", namespace: "public", table: "events",
+	change := nativeApply{applyIdentifier: "apply-this-instance", namespace: "public", table: "events",
 		sql: plannedPartitionedIndexDDL, partitionedIndex: true, concurrentIndexMaxDuration: time.Minute}
 	err = executeOptimistic(t.Context(), targetConn{dsn: dsn}, change,
 		DefaultNativeSafeTableSizeLimitBytes, newTestTracker(t), slog.Default(), "")
@@ -82,7 +82,7 @@ func TestPartitionedIndexBuildRefusesATableAnotherApplyHolds(t *testing.T) {
 	r := classifyRefusal(err, "events")
 	require.NotNil(t, r)
 	assert.Equal(t, "table-locked-by-another-apply", r.reason)
-	assert.Contains(t, r.detail, "another SchemaBot apply (apply_other_instance) holds the lock on table public.events")
+	assert.Contains(t, r.detail, "another SchemaBot apply (apply-other-instance) holds the lock on table public.events")
 	var built bool
 	require.NoError(t, db.QueryRowContext(t.Context(), `SELECT to_regclass('public.events_kind_idx') IS NOT NULL`).Scan(&built))
 	assert.False(t, built, "a refused build creates no index")

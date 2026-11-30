@@ -5187,12 +5187,13 @@ func TestBuildIndexConcurrentlyDropsTheIndexADataFaultLeft(t *testing.T) {
 // identifier, and any other session by its backend alone, since a foreign
 // application_name is the holding client's own text.
 func TestDescribeTableLockHolderRendersOnlyASchemaBotApply(t *testing.T) {
-	assert.Equal(t, "another SchemaBot apply (apply_7f3a)",
-		describeTableLockHolder(dbconn.TableLockHolder{PID: 4127, ApplicationName: applyApplicationName("apply_7f3a")}))
+	id := engine.NewApplyID()
+	assert.Equal(t, "another SchemaBot apply ("+id+")",
+		describeTableLockHolder(dbconn.TableLockHolder{PID: 4127, ApplicationName: applyApplicationName(id)}))
 	assert.Equal(t, "another session (backend 4127)",
 		describeTableLockHolder(dbconn.TableLockHolder{PID: 4127, ApplicationName: "pg-sprite"}))
 	assert.Equal(t, "another session (backend 4127)",
-		describeTableLockHolder(dbconn.TableLockHolder{PID: 4127, ApplicationName: "schemabot apply_x | db-7.internal"}))
+		describeTableLockHolder(dbconn.TableLockHolder{PID: 4127, ApplicationName: "schemabot apply-x | db-7.internal"}))
 	assert.Equal(t, "another session", describeTableLockHolder(dbconn.TableLockHolder{}))
 	assert.Equal(t, "schemabot", applyApplicationName(""))
 }

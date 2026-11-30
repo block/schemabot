@@ -33,7 +33,7 @@ func applyApplicationName(applyIdentifier string) string {
 // this exact shape is rendered in a refusal: the holder's application_name
 // is set by whatever client holds the lock, so anything else is described
 // by its backend alone.
-var schemabotHolderPattern = regexp.MustCompile(`^schemabot (apply_[A-Za-z0-9_.-]{1,48})$`)
+var schemabotHolderPattern = regexp.MustCompile(`^schemabot (apply-[A-Za-z0-9_.-]{1,48})$`)
 
 // tableLockedError refuses an apply whose table another session is
 // changing: that session holds pg-sprite's per-table lock on it, as every
