@@ -104,7 +104,7 @@ func TestEnginePlanTableOwner(t *testing.T) {
 		CREATE ROLE unheld_owner;
 		CREATE ROLE plan_engine LOGIN PASSWORD 'plan_engine';
 		GRANT held_owner TO plan_engine;
-		GRANT CONNECT ON DATABASE plan_owner_test TO plan_engine;
+		GRANT CONNECT, CREATE ON DATABASE plan_owner_test TO plan_engine;
 		GRANT USAGE, CREATE ON SCHEMA public TO plan_engine, held_owner, unheld_owner`)
 	require.NoError(t, err)
 

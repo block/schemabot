@@ -146,7 +146,7 @@ func PreviewCommentPlanRollbackBlockers() string {
 			Namespace: "app",
 			Tables: []RollbackBlockerData{{
 				Table:  "orders",
-				Reason: "holds a foreign key added NOT VALID, which a schema file cannot declare",
+				Reason: "foreign keys are not supported in desired row security",
 			}},
 		}},
 	})

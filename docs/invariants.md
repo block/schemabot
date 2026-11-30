@@ -2156,7 +2156,7 @@ privilege, size, and partitioned index shape gates in `pkg/engine/postgres/postg
 table drop gates in `pkg/engine/postgres/table_drop.go`, plus the schema file parse refusals in
 `pkg/engine/postgres/desired_file_refusal.go`, RLS admission refusals
 in `pkg/engine/postgres/row_security.go` and enum type refusals, the type privilege gate, and
-blocked label additions in `pkg/engine/postgres/enum_type.go` that abort plan creation or mark the
+blocked enum type steps in `pkg/engine/postgres/enum_type.go` that abort plan creation or mark the
 plan blocked, and the apply-time gates in `pkg/engine/postgres/row_security_apply.go` and
 `pkg/engine/postgres/enum_type_apply.go`); the whole-plan
 blocked verdict (`storage.Plan.BlockedApplyError`, `pkg/storage`) checked at every apply admission
