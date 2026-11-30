@@ -78,9 +78,10 @@ func ReadNewObjectSet(p StatementParser, script string) (set NewObjectSet, isSet
 // ParseNewObjectSet splits and classifies a DDL script as a set of new
 // objects: one or more CREATE TYPE ... AS ENUM statements, then one or more
 // CREATE TABLE statements, each followed only by CREATE INDEX statements on
-// that table. A set holds at least two objects and at least one table; a
-// single table with its indexes is a create set (ParseCreateSet), and a single
-// type is one statement.
+// that table. A set holds at least one type and at least one table: a set
+// exists to create tables with the enum types they use, so a table with only
+// its indexes is a create set (ParseCreateSet), a type alone is one statement,
+// and tables with no type are separate changes.
 //
 // Every statement must qualify its object with the same schema, written the
 // same way, because the set is created in one schema and its names are never
@@ -147,8 +148,8 @@ func ParseNewObjectSet(p StatementParser, script string) (NewObjectSet, error) {
 	if len(set.Tables) == 0 {
 		return NewObjectSet{}, fmt.Errorf("a set of new objects creates at least one table")
 	}
-	if len(set.Types)+len(set.Tables) < 2 {
-		return NewObjectSet{}, fmt.Errorf("a set of new objects creates at least two objects; one table and its indexes is a create set")
+	if len(set.Types) == 0 {
+		return NewObjectSet{}, fmt.Errorf("a set of new objects creates its enum types first and has none; one table and its indexes is a create set, and tables with no type are separate changes")
 	}
 	return set, nil
 }

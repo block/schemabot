@@ -1579,6 +1579,16 @@ func (p *Plan) typesCreatedWith(tc TableChange) ([]TableChange, error) {
 	return types, nil
 }
 
+// NewObjectSetCandidateLimit bounds how many stored sets of new objects the
+// table owner lookup reads for one table. A candidate is a set whose DDL
+// mentions the table's name, so a set holding a foreign key to the table
+// matches too, and each is parsed to confirm it creates the table. The bound
+// is wider than the number of owners a lookup returns, so sets that only
+// reference the table do not crowd out the one that created it. More
+// candidates than the bound is a lookup error rather than a truncated answer,
+// because the set that created the table may be among the ones left unread.
+const NewObjectSetCandidateLimit = 80
+
 // ReadNewObjectSet reads a stored DDL as a PostgreSQL set of new objects:
 // enum types and the new tables that use them, stored as one change under the
 // set's first table. Only PostgreSQL plans hold sets, so for any other

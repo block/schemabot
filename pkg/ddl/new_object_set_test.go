@@ -65,6 +65,12 @@ func TestParseNewObjectSetRefuses(t *testing.T) {
 			wantErr: "one table and its indexes is a create set",
 		},
 		{
+			name:    "tables with no type",
+			parser:  postgres,
+			script:  "CREATE TABLE app.a (id bigint); CREATE TABLE app.b (id bigint);",
+			wantErr: "creates its enum types first and has none",
+		},
+		{
 			name:    "types with no table",
 			parser:  postgres,
 			script:  "CREATE TYPE app.a AS ENUM ('x'); CREATE TYPE app.b AS ENUM ('y');",

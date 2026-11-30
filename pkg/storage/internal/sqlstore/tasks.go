@@ -873,26 +873,27 @@ func (s *taskStore) directTableOwners(ctx context.Context, ref storage.TableRef)
 	return owners, nil
 }
 
-// newObjectSetCandidateLimit bounds how many stored DDLs the set lookup
-// reads. A candidate only mentions the table's name, so a foreign key to the
-// table matches too, and each is parsed to confirm it creates the table. The
-// bound keeps a table referenced from a long history from turning a plan into
-// a scan, and is wider than the owner bound so references do not crowd out
-// the sets.
-const newObjectSetCandidateLimit = 4 * tableOwnerLookupLimit
-
 // newObjectSetOwners returns the pull requests whose stored set of new
 // objects creates the table in ref under another table's task.
+//
+// The candidates are the tasks of the same database, type and environment —
+// the prefix of the tasks index — whose DDL creates a type, as every set
+// does, and mentions the table's name. Both text matches are on the
+// lowercased DDL, and the name's pattern spans a doubled quote, so a name
+// that has to be quoted in the DDL ("Refund""Items") still matches. A match
+// is only a candidate; parsing decides.
 func (s *taskStore) newObjectSetOwners(ctx context.Context, ref storage.TableRef) ([]storage.TableOwner, error) {
 	rows, err := s.db.QueryContext(ctx, fmt.Sprintf(`
 		SELECT repository, pull_request, created_at, ddl
 		FROM tasks
 		WHERE database_name = ? AND database_type = ? AND environment = ? AND table_name != ?
 		  AND repository != '' AND pull_request > 0
-		  AND ddl LIKE ? ESCAPE '!'
+		  AND LOWER(ddl) LIKE ? ESCAPE '!'
+		  AND LOWER(ddl) LIKE ? ESCAPE '!'
 		ORDER BY created_at DESC
 		LIMIT %d
-	`, newObjectSetCandidateLimit), ref.Database, ref.DatabaseType, ref.Environment, ref.TableName, "%"+escapeLike(ref.TableName)+"%")
+	`, storage.NewObjectSetCandidateLimit+1), ref.Database, ref.DatabaseType, ref.Environment, ref.TableName,
+		"%create type%", newObjectSetNamePattern(ref.TableName))
 	if err != nil {
 		return nil, fmt.Errorf("query new object sets creating %s.%s (%s, %s): %w",
 			ref.Database, ref.TableName, ref.DatabaseType, ref.Environment, err)
@@ -900,7 +901,13 @@ func (s *taskStore) newObjectSetOwners(ctx context.Context, ref storage.TableRef
 	defer utils.CloseAndLog(rows)
 
 	var owners []storage.TableOwner
+	candidates := 0
 	for rows.Next() {
+		candidates++
+		if candidates > storage.NewObjectSetCandidateLimit {
+			return nil, fmt.Errorf("more than %d stored sets of new objects in %s (%s, %s) mention table %s; the set that created it may be among the ones not read",
+				storage.NewObjectSetCandidateLimit, ref.Database, ref.DatabaseType, ref.Environment, ref.TableName)
+		}
 		var owner storage.TableOwner
 		var stored sql.NullString
 		if err := rows.Scan(&owner.Repository, &owner.PullRequest, &owner.LastSeen, &stored); err != nil {
@@ -921,6 +928,17 @@ func (s *taskStore) newObjectSetOwners(ctx context.Context, ref storage.TableRef
 			ref.Database, ref.TableName, ref.DatabaseType, ref.Environment, err)
 	}
 	return owners, nil
+}
+
+// newObjectSetNamePattern returns the LIKE pattern, for lowercased DDL with
+// ESCAPE '!', that matches every rendering of a table name: bare, quoted, and
+// quoted with each double quote in the name doubled.
+func newObjectSetNamePattern(name string) string {
+	parts := strings.Split(strings.ToLower(name), `"`)
+	for i, part := range parts {
+		parts[i] = escapeLike(part)
+	}
+	return "%" + strings.Join(parts, "%") + "%"
 }
 
 // escapeLike escapes the LIKE wildcards in s for a pattern that declares

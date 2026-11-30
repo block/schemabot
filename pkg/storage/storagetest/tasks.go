@@ -1,6 +1,7 @@
 package storagetest
 
 import (
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -115,6 +116,58 @@ CREATE TABLE app.refunds (id bigint PRIMARY KEY, status app.order_status NOT NUL
 		require.NoError(t, err)
 		require.Len(t, owners, 1, "the set's first table is found by its own name, once")
 		assert.Equal(t, 831, owners[0].PullRequest)
+	})
+
+	// A table whose name has to be quoted in the DDL, with a capital letter and
+	// a double quote in it, is found in the set that created it.
+	t.Run("FindTableOwners_FindsAQuotedTableCreatedInASetOfNewObjects", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "task_set_quoted_db", storage.DatabaseTypePostgres)
+		apply := CreateApply(t, store, lock, "apply_task_set_quoted", 850)
+		task := newTask(apply, "task_set_quoted", "orders", time.Now().UTC().Truncate(time.Second))
+		task.Repository = "octocat/hello-world"
+		task.PullRequest = 851
+		task.Environment = "staging"
+		task.DDL = `CREATE TYPE app.order_status AS ENUM ('new');
+CREATE TABLE app.orders (id bigint PRIMARY KEY, status app.order_status);
+CREATE TABLE app."Refund""Items" (id bigint PRIMARY KEY, status app.order_status);`
+		_, err := store.Tasks().Create(ctx, task)
+		require.NoError(t, err)
+
+		owners, err := store.Tasks().FindTableOwners(ctx, storage.TableRef{
+			Database: apply.Database, DatabaseType: storage.DatabaseTypePostgres, Environment: "staging", TableName: `Refund"Items`,
+		})
+		require.NoError(t, err)
+		require.Len(t, owners, 1)
+		assert.Equal(t, 851, owners[0].PullRequest)
+	})
+
+	// More stored sets mentioning a table than the lookup reads is a lookup
+	// error, so the plan path treats ownership as unresolved rather than
+	// missing a set it did not read.
+	t.Run("FindTableOwners_RefusesMoreCandidateSetsThanItReads", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "task_set_bound_db", storage.DatabaseTypePostgres)
+		apply := CreateApply(t, store, lock, "apply_task_set_bound", 860)
+		base := time.Now().UTC().Truncate(time.Second).Add(-time.Hour)
+		for i := range storage.NewObjectSetCandidateLimit + 1 {
+			task := newTask(apply, fmt.Sprintf("task_set_bound_%d", i), fmt.Sprintf("notes_%d", i), base.Add(time.Duration(i)*time.Second))
+			task.Repository = "octocat/hello-world"
+			task.PullRequest = 861
+			task.Environment = "staging"
+			task.DDL = fmt.Sprintf(`CREATE TYPE app.note_kind_%d AS ENUM ('new');
+CREATE TABLE app.notes_%d (id bigint PRIMARY KEY, kind app.note_kind_%d, refund_id bigint REFERENCES app.refunds (id));
+CREATE TABLE app.tags_%d (id bigint PRIMARY KEY, kind app.note_kind_%d);`, i, i, i, i, i)
+			_, err := store.Tasks().Create(ctx, task)
+			require.NoError(t, err)
+		}
+
+		_, err := store.Tasks().FindTableOwners(ctx, storage.TableRef{
+			Database: apply.Database, DatabaseType: storage.DatabaseTypePostgres, Environment: "staging", TableName: "refunds",
+		})
+		require.ErrorContains(t, err, "stored sets of new objects in "+apply.Database)
 	})
 
 	// A stored DDL that starts like a set of new objects and cannot be read as
