@@ -47,7 +47,7 @@ func invalidIndexRebuildNotes(rebuilds map[string]bool, schema, sql string, pars
 	if index == "" || !rebuilds[index] {
 		return nil, nil
 	}
-	notes := []string{fmt.Sprintf("rebuilds invalid index %s: once no build is running on it, drops the invalid copy and builds it again", qualifiedIndexName(schema, index))}
+	notes := []string{fmt.Sprintf("Rebuilds invalid index %s: once no build is running on it, the apply drops the invalid copy and builds it again.", qualifiedIndexName(schema, index))}
 	if !unique {
 		return notes, nil
 	}
@@ -55,7 +55,7 @@ func invalidIndexRebuildNotes(rebuilds map[string]bool, schema, sql string, pars
 	if err != nil {
 		return nil, fmt.Errorf("read the key of rebuilt unique index %s: %w", qualifiedIndexName(schema, index), err)
 	}
-	return append(notes, "the build fails while rows repeat its key"+uniqueKeyColumns(key)), nil
+	return append(notes, "The build fails while rows repeat its key"+uniqueKeyColumns(key)+"."), nil
 }
 
 // qualifiedIndexName quotes index under schema, or alone when the plan has

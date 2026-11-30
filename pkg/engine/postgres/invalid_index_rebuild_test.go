@@ -23,8 +23,8 @@ func TestTableChangesNotesAnInvalidIndexRebuild(t *testing.T) {
 			sql:      "CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON public.events (org_id, name)",
 			advisory: schemadiff.AdvisoryInvalidIndexRebuild,
 			want: []string{
-				`rebuilds invalid index "public"."events_name_key": once no build is running on it, drops the invalid copy and builds it again`,
-				`the build fails while rows repeat its key ("org_id", "name")`,
+				`Rebuilds invalid index "public"."events_name_key": once no build is running on it, the apply drops the invalid copy and builds it again.`,
+				`The build fails while rows repeat its key ("org_id", "name").`,
 			},
 		},
 		{
@@ -32,15 +32,15 @@ func TestTableChangesNotesAnInvalidIndexRebuild(t *testing.T) {
 			sql:      "CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON public.events (lower(name))",
 			advisory: schemadiff.AdvisoryInvalidIndexRebuild,
 			want: []string{
-				`rebuilds invalid index "public"."events_name_key": once no build is running on it, drops the invalid copy and builds it again`,
-				`the build fails while rows repeat its key`,
+				`Rebuilds invalid index "public"."events_name_key": once no build is running on it, the apply drops the invalid copy and builds it again.`,
+				`The build fails while rows repeat its key.`,
 			},
 		},
 		{
 			name:     "plain index",
 			sql:      "CREATE INDEX CONCURRENTLY events_name_key ON public.events (name)",
 			advisory: schemadiff.AdvisoryInvalidIndexRebuild,
-			want:     []string{`rebuilds invalid index "public"."events_name_key": once no build is running on it, drops the invalid copy and builds it again`},
+			want:     []string{`Rebuilds invalid index "public"."events_name_key": once no build is running on it, the apply drops the invalid copy and builds it again.`},
 		},
 		{
 			name:     "invalid index the desired schema does not declare",

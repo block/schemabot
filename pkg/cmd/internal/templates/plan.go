@@ -264,14 +264,12 @@ func WriteSQLChanges(changes []DDLChange, dialect schema.Dialect) {
 	for _, change := range combined {
 		// Table name line: "     ~ tablename:"
 		fmt.Printf(indentTable+"%s%s\n", progressSymbol(change.ChangeType), change.TableName)
-		if change.CatalogOnly {
-			fmt.Println(indentContent + ANSIDim + presentation.CatalogOnlyLabel + ANSIReset)
-		}
-		for _, note := range change.Notes {
-			fmt.Println(indentContent + ANSIDim + presentation.ChangeNoteLine(note) + ANSIReset)
-		}
 		// DDL uses the target dialect; only MySQL statements are combined.
 		fmt.Print(formatProgressDDLForDialect(dialect, change.DDL))
+		// Callouts follow the statement as text, outside its SQL (UX-10).
+		for _, line := range presentation.StatementCallouts(change.CatalogOnly, change.Notes) {
+			fmt.Println(indentContent + line)
+		}
 		fmt.Println()
 	}
 }

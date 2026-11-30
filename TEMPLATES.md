@@ -638,9 +638,10 @@ schemabot apply -e staging
 
 #### Schema Name: `app`
 ```sql
--- changes the catalog only; no table rewrite
 ALTER TABLE app.orders ADD COLUMN note text;
 ```
+
+ℹ️ Changes the catalog only; no table rewrite.
 
 ```sql
 CREATE INDEX CONCURRENTLY orders_note_idx ON app.orders USING btree (note);
@@ -670,10 +671,12 @@ schemabot apply -e staging
 
 #### Schema Name: `app`
 ```sql
--- rebuilds invalid index "app"."events_name_key": once no build is running on it, drops the invalid copy and builds it again
--- the build fails while rows repeat its key ("name")
 CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON app.events USING btree (name);
 ```
+
+ℹ️ Rebuilds invalid index "app"."events_name_key": once no build is running on it, the apply drops the invalid copy and builds it again.
+
+ℹ️ The build fails while rows repeat its key ("name").
 
 📋 **Plan**: **1** index to create
 

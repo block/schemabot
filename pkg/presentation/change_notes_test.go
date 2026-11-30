@@ -4,16 +4,26 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+
+	"github.com/block/schemabot/pkg/glyph"
 )
 
-func TestChangeNoteLineKeepsTheSpacesOfAQuotedIdentifier(t *testing.T) {
-	assert.Equal(t, `-- rebuilds invalid index "app"."events  name_key": once no build is running on it, drops the invalid copy and builds it again`,
-		ChangeNoteLine(`rebuilds invalid index "app"."events  name_key": once no build is running on it, drops the invalid copy and builds it again`))
+func TestStatementCalloutsPutTheCatalogOnlyLabelBeforeTheNotes(t *testing.T) {
+	assert.Equal(t, []string{
+		glyph.Info + " Changes the catalog only; no table rewrite.",
+		glyph.Info + " The build fails while rows repeat its key (\"name\").",
+	}, StatementCallouts(true, []string{`The build fails while rows repeat its key ("name").`}))
+	assert.Empty(t, StatementCallouts(false, nil))
 }
 
-func TestChangeNoteLineKeepsANoteOnOneLine(t *testing.T) {
-	for _, lineBreak := range []string{"\n", "\r\n", "\r", "\v", "\f", "\u0085", "\u2028", "\u2029"} {
-		assert.Equal(t, `-- the build fails while rows repeat its key ("a b")`,
-			ChangeNoteLine(`the build fails while rows repeat its key ("a`+lineBreak+`b")`), "%q", lineBreak)
+func TestStatementCalloutsKeepTheSpacesOfAQuotedIdentifier(t *testing.T) {
+	note := `Rebuilds invalid index "app"."events  name_key": once no build is running on it, the apply drops the invalid copy and builds it again.`
+	assert.Equal(t, []string{glyph.Info + " " + note}, StatementCallouts(false, []string{note}))
+}
+
+func TestStatementCalloutsKeepANoteOnOneLine(t *testing.T) {
+	for _, lineBreak := range []string{"\n", "\r\n", "\r", "\v", "\f", "\u0085", " ", " "} {
+		assert.Equal(t, []string{glyph.Info + ` The build fails while rows repeat its key ("a b").`},
+			StatementCallouts(false, []string{`The build fails while rows repeat its key ("a` + lineBreak + `b").`}), "%q", lineBreak)
 	}
 }
