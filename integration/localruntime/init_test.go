@@ -105,41 +105,27 @@ func TestInitEngines(t *testing.T) {
 			output, err = run("databases")
 			require.NoError(t, err, string(output))
 			require.Contains(t, string(output), "app")
-			// The schema directory names the profile init saved. Reusing it
-			// under another profile replaces that name and says which one it
-			// replaced, once.
-			cliConfig, err := os.ReadFile(filepath.Join(root, "schemabot.yaml"))
-			require.NoError(t, err)
-			require.Contains(t, string(cliConfig), "profile: default\n")
-			for _, replaced := range []string{"default", ""} {
+			for range 2 {
 				output, err := run(args...)
 				require.NoError(t, err, string(output))
 				var result struct {
-					Verified        bool   `json:"verified"`
-					PlanID          string `json:"plan_id"`
-					Tables          int    `json:"tables"`
-					PreviousProfile string `json:"previous_profile"`
+					Verified bool   `json:"verified"`
+					PlanID   string `json:"plan_id"`
+					Tables   int    `json:"tables"`
 				}
 				require.NoError(t, json.Unmarshal(output, &result), string(output))
 				require.True(t, result.Verified)
 				require.NotEmpty(t, result.PlanID)
 				require.Equal(t, 1, result.Tables)
-				require.Equal(t, replaced, result.PreviousProfile)
 			}
-			cliConfig, err = os.ReadFile(filepath.Join(root, "schemabot.yaml"))
-			require.NoError(t, err)
-			require.Contains(t, string(cliConfig), "profile: project\n")
-			// A plan in that directory uses the profile it names, and says so.
-			output, err = run("plan", "-e", "development", "-s", root)
-			require.NoError(t, err, string(output))
-			require.Contains(t, string(output), "Profile: project (from schemabot.yaml)")
-			output, err = run("plan", "-e", "development", "-s", root, "--json")
+			// A normal invocation resolves the saved connection after init exits.
+			output, err = run("plan", "--profile", "project", "-e", "development", "-s", root, "--json")
 			require.NoError(t, err, string(output))
 			var plans map[string]apitypes.PlanResponse
 			require.NoError(t, json.Unmarshal(output, &plans), string(output))
 			require.Empty(t, plans["development"].Changes)
 			require.NoError(t, os.WriteFile(filepath.Join(root, namespace, "notes.sql"), []byte("CREATE TABLE notes (id bigint NOT NULL PRIMARY KEY);"), 0600))
-			output, err = run("plan", "-e", "development", "-s", root, "--json")
+			output, err = run("plan", "--profile", "project", "-e", "development", "-s", root, "--json")
 			require.NoError(t, err, string(output))
 			require.NoError(t, json.Unmarshal(output, &plans), string(output))
 			require.NotEmpty(t, plans["development"].Changes)
@@ -197,7 +183,7 @@ func TestInitEngines(t *testing.T) {
 			// Flat schema roots retain their original namespace through staging.
 			flatRoot := filepath.Join(t.TempDir(), namespace)
 			require.NoError(t, os.Mkdir(flatRoot, 0755))
-			cliConfig, err = os.ReadFile(filepath.Join(root, "schemabot.yaml"))
+			cliConfig, err := os.ReadFile(filepath.Join(root, "schemabot.yaml"))
 			require.NoError(t, err)
 			require.NoError(t, os.WriteFile(filepath.Join(flatRoot, "schemabot.yaml"), cliConfig, 0644))
 			require.NoError(t, os.WriteFile(filepath.Join(flatRoot, "widgets.sql"), edited, 0644))

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"os"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -51,10 +50,6 @@ func (cmd *PlanCmd) Run(g *Globals) error {
 			return client.ExitWithJSON("config_error", err.Error())
 		}
 		return err
-	}
-
-	if g.applyProjectProfile(cfg) && !cmd.JSON {
-		writeProjectProfile(os.Stdout, g.Profile)
 	}
 
 	ep, err := client.ResolveEndpointWithProfile(g.Endpoint, g.Profile)

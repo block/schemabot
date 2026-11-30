@@ -40,10 +40,6 @@ type Globals struct {
 	// kong's own usage text.
 	CLIName string `name:"cli-name" hidden:"" help:"Tool name rendered in command hints (for CLI wrappers)"`
 
-	// ProfileFromProject reports that the schemabot.yaml of the command's
-	// schema directory picked Profile (see SelectProjectProfile).
-	ProfileFromProject bool `kong:"-"`
-
 	// Build info (set by main.go from ldflags)
 	Version string `kong:"-"`
 	Commit  string `kong:"-"`
@@ -144,11 +140,6 @@ func (e *reportedError) InJSONResponse() bool { return true }
 type CLIConfig struct {
 	Database string `yaml:"database"`
 	Type     string `yaml:"type"`
-	// Profile names the CLI profile plan and apply use for this directory
-	// when neither --profile nor SCHEMABOT_PROFILE selects one. init records
-	// the profile it saved, so the next plan reaches the database init set up
-	// rather than whatever profile is the default.
-	Profile string `yaml:"profile,omitempty"`
 	// IgnoreNamespaces lists namespace subdirectories of the schema root that
 	// SchemaBot must not reconcile against the live database.
 	IgnoreNamespaces []string `yaml:"ignore_namespaces"`
@@ -215,64 +206,6 @@ func LoadCLIConfig(dir string) (*CLIConfig, error) {
 	}
 
 	return &cfg, nil
-}
-
-// projectProfile returns the profile a command run against cfg's directory
-// uses: --profile, then SCHEMABOT_PROFILE, then the profile schemabot.yaml
-// names. fromConfig reports the last case, so the command can say which
-// profile it picked up from the directory. An empty name leaves the choice to
-// the CLI's configured default.
-func projectProfile(flag string, cfg *CLIConfig) (name string, fromConfig bool) {
-	if flag != "" {
-		return flag, false
-	}
-	if env := os.Getenv("SCHEMABOT_PROFILE"); env != "" {
-		return env, false
-	}
-	if cfg != nil && cfg.Profile != "" {
-		return cfg.Profile, true
-	}
-	return "", false
-}
-
-// writeProjectProfile names the profile a command picked up from
-// schemabot.yaml when it is not the one the CLI would otherwise select, so an
-// operator sees that the command reached a different server than a bare
-// invocation elsewhere would. When the CLI configuration cannot be read the
-// line is written anyway, since it is true either way.
-func writeProjectProfile(w io.Writer, profile string) {
-	cfg, err := client.LoadConfig()
-	if err != nil {
-		slog.Warn("could not read the CLI configuration to compare the schemabot.yaml profile with the default; naming the profile", "profile", profile, "error", err)
-	} else if client.ResolveProfileName(cfg, "") == profile {
-		slog.Debug("schemabot.yaml names the default profile; not naming it", "profile", profile)
-		return
-	}
-	_, _ = fmt.Fprintf(w, "Profile: %s (from schemabot.yaml)\n\n", profile)
-}
-
-// SelectProjectProfile records on g the profile a command run against
-// schemaDir uses (see projectProfile). main calls it before it resolves the
-// local runtime, the token, and the endpoint, so all three come from that one
-// profile. A schemabot.yaml that cannot be read leaves g as it is: the command
-// reports that error when it loads the file itself.
-func (g *Globals) SelectProjectProfile(schemaDir string) {
-	cfg, err := LoadCLIConfig(schemaDir)
-	if err != nil {
-		slog.Debug("could not read schemabot.yaml to select its profile; the command reports the error when it loads the file", "schema_dir", schemaDir, "error", err)
-		return
-	}
-	g.applyProjectProfile(cfg)
-}
-
-// applyProjectProfile records on g the profile cfg's directory selects and
-// reports whether schemabot.yaml picked it.
-func (g *Globals) applyProjectProfile(cfg *CLIConfig) bool {
-	if g.ProfileFromProject {
-		return true
-	}
-	g.Profile, g.ProfileFromProject = projectProfile(g.Profile, cfg)
-	return g.ProfileFromProject
 }
 
 // resolveEndpoint resolves the API endpoint from explicit flag or profile config.

@@ -198,7 +198,7 @@ func initCompletion(result *initResult, environment, defaultProfile, invocation 
 		heading = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#9A6700", Dark: "#D29922"}).Render(
 			fmt.Sprintf("Schema ready for %d of %d %s", result.Tables, found, ui.PluralizeLabel("table", "tables", found)))
 	}
-	return fmt.Sprintf("\n  %s\n\n  %d %s · Baseline plan: no changes.\n\n%s\n%s%s%s  Make your first edit, then review the plan:\n\n    %s\n\n", heading, result.Tables, noun, initSchemaTree(result.SchemaDir), initSkippedSummary(result.SkippedTables), initLeftOutSummary(result.LeftOutIndexes), initProfileNotice(result), next)
+	return fmt.Sprintf("\n  %s\n\n  %d %s · Baseline plan: no changes.\n\n%s\n%s%s  Make your first edit, then review the plan:\n\n    %s\n\n", heading, result.Tables, noun, initSchemaTree(result.SchemaDir), initSkippedSummary(result.SkippedTables), initLeftOutSummary(result.LeftOutIndexes), next)
 }
 
 // initManagesNoTable reports whether the import left out every table it
@@ -215,24 +215,11 @@ func initManagesNoTable(result *initResult) bool {
 func initNoneManaged(result *initResult, next string) string {
 	heading := lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#9A6700", Dark: "#D29922"}).Render("No tables imported")
 	found := len(result.SkippedTables)
-	return fmt.Sprintf("\n  %s\n\n  0 of %d %s · SchemaBot manages none of them yet.\n\n%s\n%s%s%s  SchemaBot leaves %s alone. To manage a new table, add its schema file to its namespace directory above, then review the plan:\n\n    %s\n\n",
-		heading, found, ui.PluralizeLabel("table", "tables", found), initSchemaTree(result.SchemaDir), initSkippedSummary(result.SkippedTables), initLeftOutSummary(result.LeftOutIndexes), initProfileNotice(result),
+	return fmt.Sprintf("\n  %s\n\n  0 of %d %s · SchemaBot manages none of them yet.\n\n%s\n%s%s  SchemaBot leaves %s alone. To manage a new table, add its schema file to its namespace directory above, then review the plan:\n\n    %s\n\n",
+		heading, found, ui.PluralizeLabel("table", "tables", found), initSchemaTree(result.SchemaDir), initSkippedSummary(result.SkippedTables), initLeftOutSummary(result.LeftOutIndexes),
 		ui.PluralizeLabel("it", "them", found), next)
 }
 
-// initProfileNotice says that setup replaced the profile a reused
-// schemabot.yaml named, so plan and apply in that directory no longer reach
-// the server they reached before without the operator being told.
-func initProfileNotice(result *initResult) string {
-	if result.PreviousProfile == "" {
-		return ""
-	}
-	return fmt.Sprintf("  %s  schemabot.yaml named profile %s. It now names %s, the profile setup saved. Pass --profile %s to reach the old one.\n\n",
-		glyph.Attention, initShellArg(result.PreviousProfile), initShellArg(result.Profile), initShellArg(result.PreviousProfile))
-}
-
-// initSkippedSummary names the tables the import left out, one per line, so
-// the operator learns at setup that SchemaBot will not manage them.
 // initLeftOutSummary lists the indexes the schema files leave out because
 // the table does not deliver them, each with the statements that clear it.
 func initLeftOutSummary(leftOut []initLeftOutIndex) string {
@@ -249,6 +236,8 @@ func initLeftOutSummary(leftOut []initLeftOutIndex) string {
 	return b.String()
 }
 
+// initSkippedSummary names the tables the import left out, one per line, so
+// the operator learns at setup that SchemaBot will not manage them.
 func initSkippedSummary(skipped []initSkippedTable) string {
 	if len(skipped) == 0 {
 		return ""
