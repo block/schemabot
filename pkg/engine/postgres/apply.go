@@ -744,6 +744,12 @@ func (e *Engine) runOptimisticApply(ctx context.Context, conn targetConn, change
 	case failure.lockBudget:
 		logger.Warn("PostgreSQL native-safe schema change lost its lock budget; the drive will retry",
 			"namespace", change.namespace, "table", change.table, "error", err)
+	case failure.standbyMissing:
+		// The step never ran, so this is a wait on the server's replicas,
+		// not a failed statement. The error names the standbys, which stay
+		// in the server log and out of the published detail.
+		logger.Warn("PostgreSQL step was not run because a synchronous standby is missing; the drive will retry",
+			"namespace", change.namespace, "table", change.table, "error", err)
 	default:
 		logger.Error("PostgreSQL native-safe schema change failed",
 			append([]any{"namespace", change.namespace, "table", change.table, "error", err}, catalogErrorLogAttrs(err)...)...)
@@ -765,6 +771,7 @@ type applyFailure struct {
 	retryable       bool
 	committedPrefix bool
 	lockBudget      bool
+	standbyMissing  bool
 }
 
 // classifyApplyFailure decides retryability from the failure's shape, in the
@@ -804,7 +811,7 @@ func classifyApplyFailure(err error, step failedStep) applyFailure {
 		}
 	}
 	if standbyErr, ok := errors.AsType[*executor.SynchronousStandbyMissingError](err); ok {
-		return applyFailure{detail: led(synchronousStandbyDetail(standbyErr, table)), retryable: true}
+		return applyFailure{detail: led(synchronousStandbyDetail(standbyErr, table)), retryable: true, standbyMissing: true}
 	}
 	// Rows that break a constraint keep breaking it until someone changes
 	// them, which takes a person far longer than the drive's retries do, so
@@ -930,11 +937,11 @@ func unclassifiedFailureDetail(err error) string {
 func synchronousStandbyDetail(standbyErr *executor.SynchronousStandbyMissingError, table string) string {
 	if standbyErr.Hidden > 0 {
 		return sanitizeReasonText(fmt.Sprintf(
-			"the step on %s was not run: every commit on this server waits for synchronous standbys, and the engine role cannot see whether they are synchronous; grant it pg_monitor, then retry",
+			"the step on %s was not run: every commit on this server waits for synchronous standbys, and the engine role cannot see whether they are synchronous; grant it pg_monitor, and the next automatic retry runs the step. If the retries have run out by then, apply again",
 			quoteName(table)))
 	}
 	return sanitizeReasonText(fmt.Sprintf(
-		"the step on %s was not run: every commit on this server waits for %d synchronous %s and %d %s connected, so its commit would hold its lock and block the table's reads; it retries once the standbys return",
+		"the step on %s was not run: every commit on this server waits for %d synchronous %s and %d %s connected, so its commit would hold its lock and block the table's reads; SchemaBot retries it a limited number of times. If the standbys are still missing when the retries run out, apply again once they return",
 		quoteName(table), standbyErr.Required, pluralStandby(standbyErr.Required), standbyErr.Connected, isOrAre(standbyErr.Connected)))
 }
 
