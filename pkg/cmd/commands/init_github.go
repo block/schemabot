@@ -68,7 +68,7 @@ func (g initGitHub) offerGitHub(ctx context.Context, schemaDir, invocation strin
 	}
 	if len(saved) > 0 {
 		slog.Debug("a GitHub App is already saved; not offering another", "app", saved[0].App.Slug)
-		_, err := fmt.Fprintf(g.out, "  GitHub: the App %s is already saved. To create another, run:\n\n    %s\n\n", saved[0].App.Slug, later)
+		_, err := fmt.Fprintf(g.out, "  GitHub: the App %s is already saved in ~/.schemabot/credentials. To create another, run:\n\n    %s\n\n", saved[0].App.Slug, later)
 		return writeErr(err)
 	}
 

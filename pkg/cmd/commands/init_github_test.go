@@ -69,7 +69,7 @@ func TestInitGitHubAlreadySaved(t *testing.T) {
 	g, out, connected := fakeInitGitHub("\n", saved, nil)
 	require.NoError(t, g.offerGitHub(t.Context(), "schema", "schemabot"))
 	assert.Empty(t, *connected)
-	assert.Equal(t, "  GitHub: the App schemabot-ada is already saved. To create another, run:\n\n    schemabot github create-app\n\n", out.String())
+	assert.Equal(t, "  GitHub: the App schemabot-ada is already saved in ~/.schemabot/credentials. To create another, run:\n\n    schemabot github create-app\n\n", out.String())
 }
 
 // The command printed for later keeps a schema directory create-app would

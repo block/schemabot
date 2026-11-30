@@ -167,11 +167,11 @@ database stop setup with the plan details; they are not applied automatically.
 
 When the schema is ready, setup asks whether to connect GitHub so SchemaBot plans every pull request. Press Enter to continue in the same terminal with the steps of [`schemabot github create-app`](github-app-setup.md#create-the-app-from-the-cli): create the App in your browser, optionally create a private test repository holding the schema files setup just wrote, and install the App. Answer `n` to skip; setup prints the command to run later.
 
-With `--sample`, everything this creates is throwaway: a local sample database, a GitHub App, and a private test repository to open pull requests against.
+With `--sample`, the database is a local sample, and the GitHub App and private test repository are there to try pull request plans. The App stays saved in `~/.schemabot/credentials` after the sample is gone: a later `init`, sample or not, names it instead of offering a new one, and `schemabot serve` uses it. To start over with a new App, delete the App (and the test repository) on GitHub, then remove the App's `github-app-*` directory from `~/.schemabot/credentials`.
 
 Pull request plans also need a SchemaBot server that runs with the App and a webhook URL GitHub can reach. The local server that setup starts does not take GitHub webhooks, so run one as [Configure SchemaBot](github-app-setup.md#4-configure-schemabot) and [Start SchemaBot](github-app-setup.md#5-start-schemabot) describe, and expose it as [Webhook Ingress](github-app-setup.md#webhook-ingress) describes. Until then, a pull request in the test repository gets no plan.
 
-Setup does not ask when a GitHub App is already saved or when it runs with `--non-interactive`; it prints the command instead. `--json` output is unchanged.
+Setup does not ask when a GitHub App is already saved, when it runs with `--non-interactive`, or when its input or output is not a terminal, as in a script or a pipe; it prints the command instead. `--json` output is unchanged and never includes the question.
 
 ## Use an agent or script
 
