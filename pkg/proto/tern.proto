@@ -518,6 +518,19 @@ message PulledNamespace {
   // files cannot create its tables. An engine whose enums live only in column
   // definitions leaves it empty.
   map<string, string> enum_types = 6;
+  // Indexes the pull left out of their tables' files because the live table
+  // does not deliver them, such as a concurrent build that did not finish,
+  // in table and index order. Each says how the operator clears it.
+  repeated LeftOutIndex left_out_indexes = 7;
+}
+
+// LeftOutIndex is a live index a pull left out of its table's file because
+// the table does not deliver it, and how the operator clears it.
+message LeftOutIndex {
+  string table = 1;
+  string index = 2;
+  // Why the index is left out and the statements that clear it.
+  string reason = 3;
 }
 
 // SkippedTable is a live table a pull, or a plan's rollback capture, left

@@ -1025,8 +1025,8 @@ type MergeGateRequestStore interface {
 	MarkFailed(ctx context.Context, id int64, leaseToken string, errMsg string, retryAfter *time.Time) error
 
 	// FindCompletedAppliesMissingRequest returns applies that reached the
-	// completed state within the lookback window but have no merge gate request
-	// row. The applies table is the outbox: a pod crash between an apply's
+	// completed state within the lookback window, and at or after floor, but
+	// have no merge gate request row. The applies table is the outbox: a pod crash between an apply's
 	// terminal write and its merge gate recording loses the in-line record, and
 	// this sweep is how the processor backfills it.
 	//
@@ -1037,10 +1037,16 @@ type MergeGateRequestStore interface {
 	// re-plan them. Recovering that case needs an operator to reconcile the
 	// environment, which is why it is deliberately not automated here.
 	//
+	// The floor is the time the merge gate first ran on this deployment. An
+	// apply that completed before it was never going to have a request: no
+	// drive tail recorded one, and every sibling PR planned since then already
+	// read the schema it left behind. Backfilling those would re-plan every
+	// sibling of every recent apply on the first boot.
+	//
 	// It returns at most limit applies, oldest completion first. The next
 	// sweep pass picks up the rest, since a backfilled apply no longer
 	// matches.
-	FindCompletedAppliesMissingRequest(ctx context.Context, lookback time.Duration, limit int) ([]*Apply, error)
+	FindCompletedAppliesMissingRequest(ctx context.Context, lookback time.Duration, floor time.Time, limit int) ([]*Apply, error)
 
 	// ListStuckProcessing returns every processing request whose lease has
 	// expired and whose attempts have reached MaxMergeGateAttempts: a driver

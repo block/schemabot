@@ -455,6 +455,61 @@ schemabot pull -d shop -e production
 `schemabot onboard` and `schemabot init` set it too, and write each skipped
 table into `schemabot.yaml`'s `ignore_tables`.
 
+### Indexes a pull leaves out
+
+A PostgreSQL index whose concurrent build did not finish is invalid: the
+catalog lists it, but the table does not deliver it. A pull leaves such an
+index out of its table's file, so the pulled files plan no changes against the
+same database. Each one comes back in `left_out_indexes` with the reason and
+the fix. An invalid index on a table the pull skipped or `ignore_tables` leaves
+out, or on a partition below such a table, is not listed, since that table has
+no file to declare it in.
+
+The reason depends on the index. While a build is still running on it, the
+reason says to wait for that build. A unique index starts with its rows that
+repeat a key, since building it again fails while they exist. If writes still
+maintain that index, the reason says it still rejects writes that repeat its
+key. The drop is offered outright only when SchemaBot's role can see every
+index build in the database.
+
+```http
+POST /api/pull
+Content-Type: application/json
+
+{"database": "shop", "environment": "production"}
+```
+
+```json
+{
+  "database": "shop",
+  "environment": "production",
+  "namespaces": {
+    "public": {
+      "tables": {"events": "CREATE TABLE events (id bigint PRIMARY KEY, name text NOT NULL);"},
+      "left_out_indexes": [
+        {"table": "events", "index": "events_name_key", "reason": "invalid, a unique index whose concurrent build did not finish. To keep it, resolve the rows with duplicate keys, then declare it in the table's schema file and the apply builds it again. Otherwise drop it with DROP INDEX CONCURRENTLY public.events_name_key."}
+      ]
+    }
+  },
+  "table_count": 1
+}
+```
+
+`schemabot pull` lists each namespace's left-out indexes under a warning:
+
+```sh
+schemabot pull -d shop -e production
+```
+
+```sql
+-- Namespace `public` — 1 table
+-- ⚠️ Left out 1 invalid index, not in the output:
+--   events.events_name_key: invalid, a unique index whose concurrent build did not finish. To keep it, resolve the rows with duplicate keys, then declare it in the table's schema file and the apply builds it again. Otherwise drop it with DROP INDEX CONCURRENTLY public.events_name_key.
+```
+
+`schemabot onboard` and `schemabot init` list them too, after the schema files
+they write.
+
 ### Databases that span several targets
 
 A database whose environment lists `targets` addresses several targets at once,

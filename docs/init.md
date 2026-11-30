@@ -134,7 +134,9 @@ The command names the profile with `--profile` only when the connection was save
 profile that is not your default, so the next step works as printed.
 
 A table its schema file cannot describe is left out and listed in `ignore_tables`, so
-SchemaBot leaves it alone. When that is every table setup found, it says so instead of
+SchemaBot leaves it alone. The headline then counts what setup imported, such as
+`Schema ready for 3 of 5 tables`, and the tables left out are listed with their reasons.
+When that is every table setup found, it says so instead of
 reporting success:
 
 ```text
@@ -154,6 +156,11 @@ reporting success:
 
     schemabot plan -s schema -e development
 ```
+
+A PostgreSQL index whose concurrent build did not finish is invalid, and its
+table does not deliver it. Setup leaves it out of the table's schema file and lists it
+under `Left out:` with its fix. To keep it, declare it in the file once any rows with
+duplicate keys are resolved, and the apply builds it again.
 
 An empty namespace gets an explicit marker in `schema.sql` that preserves its scope. Keep that
 marker until you add your
