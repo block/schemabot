@@ -68,11 +68,21 @@ func (b mergeGroupBlock) blocks() bool {
 }
 
 // decide reports whether the aggregate check for environment may pass on the
-// merge queue commit. It passes only when the queued pull request's stored
-// check state for that environment would still fold to a pass: the stored
-// aggregate carries no blocking reason and is concluded successful, and its
-// per-database rows fold to success for the commit the aggregate was published
-// on. A pull request with no stored state at all changes no schema, and its
+// merge queue commit. It reads two records, because each can block where the
+// other still passes:
+//
+//   - The stored aggregate is the PR-head check's own result. Its fold took in
+//     what the stored rows cannot show, such as other deployments' Check Runs
+//     and rows recorded for an older commit, so a blocking reason or any result
+//     other than a completed success blocks.
+//   - The per-database rows can turn blocking after that fold published: the
+//     merge gate fails a row closed when it cannot re-plan the PR, and a plan
+//     or apply moves a row to in progress. Each row is read as stored, whatever
+//     commit it was recorded for. A row from an older commit was already judged
+//     by the PR-head check that let the pull request into the queue, and a push
+//     to the pull request removes it from the queue.
+//
+// A pull request with no stored state at all changes no schema, and its
 // PR-head check passed without any, so it passes here too.
 func (h *Handler) decide(ctx context.Context, a mergeGroupAdmission, environment string) mergeGroupBlock {
 	if a.pr == 0 {
@@ -86,24 +96,14 @@ func (h *Handler) decide(ctx context.Context, a mergeGroupAdmission, environment
 		return mergeGroupBlock{reason: fmt.Sprintf("the stored aggregate is %s with conclusion %q", aggregate.Status, aggregate.Conclusion)}
 	}
 	rows := storedContributionsFor(a.checks, environment)
-	if len(rows) == 0 {
-		return mergeGroupBlock{}
-	}
-	if aggregate == nil {
-		return mergeGroupBlock{
-			reason:    "per-database rows exist without a stored aggregate",
-			databases: databasesOf(rows),
-		}
-	}
-	contributions, _ := normalizeStaleContributions(rows, aggregate.HeadSHA)
-	stopped := h.stoppedAppliesForPR(ctx, a.repo, a.pr, contributions)
-	conclusion, status := computeAggregate(contributions, stopped)
+	stopped := h.stoppedAppliesForPR(ctx, a.repo, a.pr, rows)
+	conclusion, status := computeAggregate(rows, stopped)
 	if status == checkStatusCompleted && conclusion == checkConclusionSuccess {
 		return mergeGroupBlock{}
 	}
 	var holding []*storage.Check
-	for _, c := range contributions {
-		if !storedCheckPasses(c) {
+	for _, c := range rows {
+		if !storedCheckPasses(c) || failsAggregate(c) {
 			holding = append(holding, c)
 		}
 	}

@@ -471,10 +471,17 @@ from that PR's stored check state:
 - No stored state: the check passes. The PR changes no schema, and its PR-head
   check passed without any.
 - A stored aggregate with a blocking reason, or one that is not concluded
-  successful: the check fails.
-- Per-database rows: the check passes only when they fold to success for the
-  commit the stored aggregate was published on. A row from an older commit
-  counts as in progress, so it blocks.
+  successful: the check fails. The stored aggregate is the PR-head check's own
+  result.
+- A per-database row that is in progress or failed: the check fails, whatever
+  commit the row was recorded for. This catches a row that turned blocking
+  after the PR-head check last published, such as a re-plan the merge gate
+  failed closed while GitHub was down. A passing row from an older commit does
+  not block, because the PR-head check already judged it, and a push to the PR
+  removes it from the queue.
+
+Deciding the check reads SchemaBot's storage once and makes no GitHub request
+beyond the ones that post the check.
 
 A failing check removes the PR from the queue. Its summary names the databases
 that block it and asks for the PR's checks to be resolved before it is queued

@@ -101,19 +101,41 @@ func TestMergeGroupAdmissionDecide(t *testing.T) {
 			blocks:    true,
 			databases: []string{"payments"},
 		},
-		"a row from an older commit blocks, since it no longer describes the PR": {
+		"a row from an older commit passes, as the PR-head check judged it": {
 			pr: 1,
 			checks: []*storage.Check{
 				passing("production"),
 				storedDatabaseRow("production", "orders", "older-head", checkStatusCompleted, checkConclusionSuccess),
 			},
+		},
+		"a row failed closed after the aggregate published blocks and names it": {
+			pr: 1,
+			checks: []*storage.Check{
+				passing("production"),
+				storedDatabaseRow("production", "orders", "older-head", checkStatusCompleted, checkConclusionFailure),
+			},
 			blocks:    true,
 			databases: []string{"orders"},
 		},
-		"rows without a stored aggregate block": {
+		"a plan in progress blocks": {
+			pr: 1,
+			checks: []*storage.Check{
+				passing("production"),
+				storedDatabaseRow("production", "orders", queuedPRHead, checkStatusInProgress, ""),
+			},
+			blocks:    true,
+			databases: []string{"orders"},
+		},
+		"passing rows without a stored aggregate pass": {
 			pr: 1,
 			checks: []*storage.Check{
 				storedDatabaseRow("production", "orders", queuedPRHead, checkStatusCompleted, checkConclusionSuccess),
+			},
+		},
+		"a failing row without a stored aggregate blocks": {
+			pr: 1,
+			checks: []*storage.Check{
+				storedDatabaseRow("production", "orders", queuedPRHead, checkStatusCompleted, checkConclusionFailure),
 			},
 			blocks:    true,
 			databases: []string{"orders"},
@@ -136,6 +158,29 @@ func TestMergeGroupAdmissionDecide(t *testing.T) {
 			assert.Equal(t, tc.databases, block.databases)
 		})
 	}
+}
+
+// A deployment that does not gate environments publishes one aggregate that
+// folds every database row. A PR whose rows were recorded for an older commit,
+// and whose passing aggregate was published on its current head, still
+// passes: its PR-head check passed on exactly those rows.
+func TestMergeGroupAdmissionDecideWithoutEnvironmentGating(t *testing.T) {
+	t.Parallel()
+
+	h := &Handler{logger: testLogger()}
+	admission := mergeGroupAdmission{repo: "octocat/hello-world", headSHA: "mergesha123", pr: 1, checks: []*storage.Check{
+		storedAggregate(aggregateSentinel, checkStatusCompleted, checkConclusionSuccess, ""),
+		storedDatabaseRow("staging", "orders", "older-head", checkStatusCompleted, checkConclusionSuccess),
+		storedDatabaseRow("production", "orders", "older-head", checkStatusCompleted, checkConclusionSuccess),
+	}}
+	block := h.decide(t.Context(), admission, aggregateSentinel)
+	assert.False(t, block.blocks(), "block reason: %q", block.reason)
+
+	admission.checks = append(admission.checks,
+		storedDatabaseRow("production", "payments", queuedPRHead, checkStatusCompleted, checkConclusionFailure))
+	block = h.decide(t.Context(), admission, aggregateSentinel)
+	assert.True(t, block.blocks())
+	assert.Equal(t, []string{"payments"}, block.databases)
 }
 
 // A queued pull request whose stored check state stopped passing after it
