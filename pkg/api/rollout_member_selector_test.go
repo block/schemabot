@@ -671,8 +671,8 @@ func TestExecuteRollbackPlan_RefusedForAnyMultiTargetRollout(t *testing.T) {
 			_, err := svc.ExecuteRollbackPlanForApply(t.Context(), &apply)
 			if tc.wantErr == "" {
 				require.NoError(t, err)
-				require.NotNil(t, mockClient.planReq)
-				assert.Equal(t, "payments-001", mockClient.planReq.Target)
+				require.NotNil(t, mockClient.planDiffReq)
+				assert.Equal(t, "payments-001", mockClient.planDiffReq.Target)
 				return
 			}
 			require.Error(t, err)

@@ -8865,6 +8865,40 @@ schemabot unlock
 </details>
 
 <details>
+<summary><a name="rollback-plan-leaves-tables-alone"></a><strong>Rollback Plan (Leaves Tables Alone)</strong></summary>
+
+
+## Schema Rollback Plan — Staging
+
+**Database**: `testapp` | **Type**: `MySQL`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC*
+
+```sql
+ALTER TABLE `users` DROP INDEX `idx_email`;
+```
+
+⚠️ Not part of this rollback: `apply_8c2f4e1a` didn't change these tables, so the rollback leaves them as they are.
+
+- `testapp.orders`
+
+📋 **Plan**: **1** table to alter
+
+---
+
+To confirm this rollback, comment:
+```
+schemabot rollback-confirm -e staging
+```
+
+To cancel, comment:
+```
+schemabot unlock
+```
+
+</details>
+
+<details>
 <summary><a name="rollback-rejected-engineblocked-changes"></a><strong>Rollback Rejected (Engine-blocked Changes)</strong></summary>
 
 
@@ -9003,6 +9037,55 @@ schemabot apply -e staging -d payments
 </details>
 
 <details>
+<summary><a name="rollback-refused-pr-is-merged"></a><strong>Rollback Refused: PR Is Merged</strong></summary>
+
+
+## ⛔ Rollback Blocked: PR Is Merged — Staging
+
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC*
+
+This PR is already merged, so its schema changes are now on the default branch. Rolling back from here would leave the next plan proposing them again.
+
+To undo the change, open a new PR that reverts it in the schema files, then apply from there.
+
+</details>
+
+<details>
+<summary><a name="rollback-refused-pr-is-merged-lock-held"></a><strong>Rollback Refused: PR Is Merged, Lock Held</strong></summary>
+
+
+## ⛔ Rollback Blocked: PR Is Merged — Staging
+
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC*
+
+This PR is already merged, so its schema changes are now on the default branch. Rolling back from here would leave the next plan proposing them again.
+
+To undo the change, open a new PR that reverts it in the schema files, then apply from there.
+
+This PR still holds the lock on `orders`, which blocks applies from the new PR. Release it first by commenting `schemabot unlock` on this PR.
+
+</details>
+
+<details>
+<summary><a name="rollback-refused-pr-is-merged-lock-unknown"></a><strong>Rollback Refused: PR Is Merged, Lock Unknown</strong></summary>
+
+
+## ⛔ Rollback Blocked: PR Is Merged — Staging
+
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC*
+
+This PR is already merged, so its schema changes are now on the default branch. Rolling back from here would leave the next plan proposing them again.
+
+To undo the change, open a new PR that reverts it in the schema files, then apply from there.
+
+The lock on `orders` could not be checked. If this PR still holds it, release it before applying from the new PR by commenting `schemabot unlock` on this PR.
+
+</details>
+
+<details>
 <summary><a name="rollback-nothing-else-to-roll-back"></a><strong>Rollback: Nothing Else To Roll Back</strong></summary>
 
 
@@ -9015,7 +9098,7 @@ schemabot apply -e staging -d payments
 - the label `'meh'` on `app.mood`
 - the label `'happy'` on `app.mood`
 
-Nothing else to roll back: every table already matches its state before the apply.
+Nothing else to roll back: every table the apply changed already matches its state before the apply.
 </details>
 
 <details>

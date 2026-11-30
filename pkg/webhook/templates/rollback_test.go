@@ -648,7 +648,7 @@ func TestRenderRollbackNothingToDoNamesWhatTheRollbackKeeps(t *testing.T) {
 		"⚠️ Rollback keeps these changes from `apply-xyz`: it reverses only table changes, and PostgreSQL can't remove an enum label.\n\n"+
 		"- the label `'meh'` on `app.mood`\n"+
 		"- the type `app.status`\n\n"+
-		"Nothing else to roll back: every table already matches its state before the apply.", rendered)
+		"Nothing else to roll back: every table the apply changed already matches its state before the apply.", rendered)
 	assert.NotContains(t, rendered, "already matches the state before apply")
 }
 
@@ -698,4 +698,55 @@ func TestRenderRollbackKeepsCountsTheRestAndPointsAtTheSourcePlan(t *testing.T) 
 	rendered := RenderRollbackNothingToDo("testapp", "staging", "apply-xyz", "schemabot", RollbackKeptData{Changes: changes, PlanID: "plan_source"})
 	assert.Equal(t, maxRollbackKeptListed, strings.Count(rendered, "- the label "))
 	assert.Contains(t, rendered, "- and 3 more, listed in the plan the apply ran: `schemabot list-plans -e staging plan_source`\n")
+}
+
+func TestRenderRollbackBlockedMergedPR(t *testing.T) {
+	tests := []struct {
+		name       string
+		lock       RollbackLockHint
+		tenant     string
+		wantUnlock string
+		wantIntro  string
+	}{
+		{name: "no lock hint", lock: RollbackLockHintNone},
+		{
+			name:       "lock held by this PR",
+			lock:       RollbackLockHintHeld,
+			wantUnlock: "`schemabot unlock` on this PR",
+			wantIntro:  "This PR still holds the lock on `orders`, which blocks applies from the new PR. Release it first by commenting `schemabot unlock` on this PR.",
+		},
+		{
+			name:       "lock lookup failed",
+			lock:       RollbackLockHintUnknown,
+			wantUnlock: "`schemabot unlock` on this PR",
+			wantIntro:  "The lock on `orders` could not be checked. If this PR still holds it, release it before applying from the new PR by commenting `schemabot unlock` on this PR.",
+		},
+		{
+			name:       "tenant flag",
+			lock:       RollbackLockHintHeld,
+			tenant:     "tenant-a",
+			wantUnlock: "`schemabot unlock --tenant tenant-a` on this PR",
+			wantIntro:  "This PR still holds the lock on `orders`",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rendered := RenderRollbackBlockedMergedPR("staging", "octocat", "orders", tc.tenant, tc.lock)
+
+			assert.Contains(t, rendered, "## "+glyph.Refused+" Rollback Blocked: PR Is Merged — Staging")
+			assert.Contains(t, rendered, "@octocat")
+			assert.Contains(t, rendered, "so its schema changes are now on the default branch")
+			assert.Contains(t, rendered, "open a new PR that reverts it in the schema files, then apply from there")
+			if tc.wantUnlock == "" {
+				assert.NotContains(t, rendered, "unlock")
+				assert.NotContains(t, rendered, "lock on")
+			} else {
+				assert.Contains(t, rendered, tc.wantUnlock)
+				assert.Contains(t, rendered, tc.wantIntro)
+			}
+			for line := range strings.SplitSeq(rendered, "\n") {
+				assert.False(t, strings.HasPrefix(strings.ToLower(line), "schemabot"), "a comment line starting with the bot name is read as a command: %q", line)
+			}
+		})
+	}
 }

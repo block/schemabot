@@ -4100,6 +4100,24 @@ func PreviewCommentRollbackOfRolloutUnsupported() string {
 	})
 }
 
+// PreviewCommentRollbackBlockedMergedPR renders the refusal of a rollback
+// command from a merged PR that holds no lock on the database.
+func PreviewCommentRollbackBlockedMergedPR() string {
+	return RenderRollbackBlockedMergedPR("staging", previewRequestedBy, "orders", "", RollbackLockHintNone)
+}
+
+// PreviewCommentRollbackBlockedMergedPRLockHeld renders the refusal of a
+// rollback command from a merged PR that still holds the database lock.
+func PreviewCommentRollbackBlockedMergedPRLockHeld() string {
+	return RenderRollbackBlockedMergedPR("staging", previewRequestedBy, "orders", "", RollbackLockHintHeld)
+}
+
+// PreviewCommentRollbackBlockedMergedPRLockUnknown renders the refusal of a
+// rollback command from a merged PR when the database lock could not be read.
+func PreviewCommentRollbackBlockedMergedPRLockUnknown() string {
+	return RenderRollbackBlockedMergedPR("staging", previewRequestedBy, "orders", "", RollbackLockHintUnknown)
+}
+
 // PreviewCommentRollbackSummaryCompleted renders the terminal summary for a
 // completed rollback apply — announced as a rollback, never as an applied
 // schema change.
@@ -4169,6 +4187,26 @@ func PreviewCommentRollbackPlanDirect() string {
 		DirectChanges: []DirectChangeData{
 			{Table: "users", Reason: "the table has ~1,240 rows"},
 		},
+	})
+}
+
+// PreviewCommentRollbackPlanLeavesTablesAlone renders a rollback plan comment
+// for an apply that added an index to users, where a column was added to
+// orders outside SchemaBot since: the rollback drops only the index and names
+// orders as a table it leaves as it is.
+func PreviewCommentRollbackPlanLeavesTablesAlone() string {
+	return RenderRollbackPlanComment(PlanCommentData{
+		Database:     "testapp",
+		Environment:  "staging",
+		RequestedBy:  previewRequestedBy,
+		IsMySQL:      true,
+		DatabaseType: "mysql",
+		ApplyID:      "apply_8c2f4e1a",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "testapp",
+			Statements: []string{"ALTER TABLE `users` DROP INDEX `idx_email`"},
+		}},
+		RollbackKeeps: RollbackKeptData{LeftAlone: []*apitypes.RollbackLeftTable{{Namespace: "testapp", Name: "orders"}}},
 	})
 }
 

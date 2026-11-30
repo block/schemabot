@@ -42,6 +42,7 @@ func renderRollbackPlanComment(data PlanCommentData, budget *ddlBlockBudget) str
 	writeKeyspaceChanges(&sb, data, budget)
 	writeRollbackKeeps(&sb, data.ApplyID, storedPlanRef{cliName: data.CLIName, environment: data.Environment, id: data.RollbackKeeps.PlanID},
 		data.RollbackKeeps.Changes)
+	writeRollbackLeavesAlone(&sb, data.ApplyID, data.RollbackKeeps.LeftAlone)
 
 	// The rollback's unsafe changes are named here, because confirming them
 	// takes --allow-unsafe and the operator should see what that destroys.
@@ -274,6 +275,47 @@ type RollbackOfRolloutUnsupportedData struct {
 	Tenant string
 }
 
+// RollbackLockHint says what the refusal of a rollback from a merged PR tells
+// the operator about the database lock the PR may still hold.
+type RollbackLockHint int
+
+const (
+	// RollbackLockHintNone is for a database whose lock this PR does not hold.
+	RollbackLockHintNone RollbackLockHint = iota
+	// RollbackLockHintHeld is for a lock this PR is known to hold.
+	RollbackLockHintHeld
+	// RollbackLockHintUnknown is for a lock lookup that failed, so whether this
+	// PR holds the lock is not known.
+	RollbackLockHintUnknown
+)
+
+// RenderRollbackBlockedMergedPR renders the refusal of a rollback command from
+// a PR that has merged. The merge put the change on the default branch, so
+// rolling the database back from this PR would leave the next plan proposing
+// the change again. What undoes it for good is a new PR that reverts the
+// change in the schema files. The refusal is the command's answer, so it names
+// the remedy and carries no retry hint.
+//
+// A lock this PR still holds on the database blocks applies from the new PR,
+// so lock says whether to tell the operator to release it with `unlock`, which
+// works on a merged PR.
+func RenderRollbackBlockedMergedPR(environment, requestedBy, database, tenant string, lock RollbackLockHint) string {
+	var sb strings.Builder
+	writeEnvironmentTitle(&sb, glyph.Refused+" Rollback Blocked: PR Is Merged", environment)
+	writeRequesterOrTimestamp(&sb, requestedBy)
+	sb.WriteString("\nThis PR is already merged, so its schema changes are now on the default branch. Rolling back from here would leave the next plan proposing them again.\n\n")
+	sb.WriteString("To undo the change, open a new PR that reverts it in the schema files, then apply from there.\n")
+	unlock := AppendTenantFlag("schemabot unlock", tenant)
+	switch lock {
+	case RollbackLockHintHeld:
+		fmt.Fprintf(&sb, "\nThis PR still holds the lock on `%s`, which blocks applies from the new PR. Release it first by commenting `%s` on this PR.\n", database, unlock)
+	case RollbackLockHintUnknown:
+		fmt.Fprintf(&sb, "\nThe lock on `%s` could not be checked. If this PR still holds it, release it before applying from the new PR by commenting `%s` on this PR.\n", database, unlock)
+	case RollbackLockHintNone:
+	}
+	return sb.String()
+}
+
 // RenderRollbackOfRolloutUnsupported renders the message posted when a
 // rollback is refused because the apply's environment has more than one
 // target, and rollback is not currently supported for multiple targets. What undoes
@@ -344,6 +386,9 @@ type RollbackKeptData struct {
 	// PlanID is the stored plan the apply ran, which holds every kept change,
 	// so a list cut short names where the rest is.
 	PlanID string
+	// LeftAlone are the tables the rollback leaves as they are, because the
+	// apply did not change them (apitypes.PlanResponse.RollbackLeavesAlone).
+	LeftAlone []*apitypes.RollbackLeftTable
 }
 
 // maxRollbackKeptListed is how many kept changes a comment names one by one
@@ -357,7 +402,7 @@ const maxRollbackKeptListed = 10
 // message names it instead of saying the schema matches the state before the
 // apply. cliName is the CLI a list cut short names to print the rest.
 func RenderRollbackNothingToDo(database, environment, applyID, cliName string, kept RollbackKeptData) string {
-	if len(kept.Changes) == 0 {
+	if len(kept.Changes) == 0 && len(kept.LeftAlone) == 0 {
 		return fmt.Sprintf("## Nothing to Rollback\n\n"+
 			"**Database**: `%s` | **Environment**: `%s`\n\n"+
 			"The database schema already matches the state before apply `%s`. No rollback needed.",
@@ -366,6 +411,7 @@ func RenderRollbackNothingToDo(database, environment, applyID, cliName string, k
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "## Nothing Else to Roll Back\n\n**Database**: `%s` | **Environment**: `%s`\n\n", database, environment)
 	writeRollbackKeeps(&sb, applyID, storedPlanRef{cliName: cliName, environment: environment, id: kept.PlanID}, kept.Changes)
+	writeRollbackLeavesAlone(&sb, applyID, kept.LeftAlone)
 	sb.WriteString(presentation.RollbackNothingElse)
 	return sb.String()
 }
@@ -391,6 +437,23 @@ func writeRollbackKeeps(sb *strings.Builder, applyID string, plan storedPlanRef,
 			sb.WriteString(", listed in the plan the apply ran: " + plan.listCommand())
 		}
 		sb.WriteString("\n")
+	}
+	sb.WriteString("\n")
+}
+
+// writeRollbackLeavesAlone names the tables the rollback leaves as they are,
+// or writes nothing when there are none. A list longer than
+// maxRollbackKeptListed counts the rest.
+func writeRollbackLeavesAlone(sb *strings.Builder, applyID string, tables []*apitypes.RollbackLeftTable) {
+	if len(tables) == 0 {
+		return
+	}
+	fmt.Fprintf(sb, "%s %s\n\n", glyph.Attention, presentation.RollbackLeavesAlone("`"+applyID+"`"))
+	for _, table := range tables[:min(len(tables), maxRollbackKeptListed)] {
+		sb.WriteString("- " + inlineCode(table.Namespace+"."+table.Name) + "\n")
+	}
+	if rest := len(tables) - maxRollbackKeptListed; rest > 0 {
+		fmt.Fprintf(sb, "- and %d more\n", rest)
 	}
 	sb.WriteString("\n")
 }

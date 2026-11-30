@@ -45,6 +45,10 @@ type ApplyCmd struct {
 
 // Run executes the apply command.
 func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
+	// Read from the format the operator chose, before the watch resolves it
+	// for the terminal, so redirecting output never changes the deploy.
+	deferDeploy := reviewsDeploy(cmd.DeferDeploy, cmd.Watch, cmd.Output)
+	cmd.Output = cmd.Output.forTerminal(watchTerminal())
 	if cmd.NoLock && cmd.Force {
 		return fmt.Errorf("--force requires locking to break an existing lock; remove --no-lock to use it")
 	}
@@ -396,7 +400,7 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 	// what each runs. Members the server listed as refused were turned away
 	// before the prompt; a member whose own plan apply creation refuses
 	// without having listed it is refused by POST /api/apply instead.
-	applyID, err := applyAndWatch(ctx, ep, planResult, true, cfg.Database, cmd.Environment, owner, cmd.Override, "apply", cmd.DeferCutover, cmd.DeferDeploy, cmd.SkipRevert, cmd.AllowUnsafe, cmd.Branch, cmd.Watch, cmd.Output, cmd.LogHeartbeat)
+	applyID, err := applyAndWatch(ctx, ep, planResult, true, cfg.Database, cmd.Environment, owner, cmd.Override, "apply", cmd.DeferCutover, deferDeploy, cmd.SkipRevert, cmd.AllowUnsafe, cmd.Branch, cmd.Watch, cmd.Output, cmd.LogHeartbeat)
 	if err != nil {
 		if lockCreated && neverSubmitted(err) {
 			return releaseUnsubmittedLock(ep, cfg.Database, cfg.Type, owner, lockID, err)
@@ -542,7 +546,8 @@ func lockKeptReason(applyID, environment string, progress *apitypes.ProgressResp
 // Three modes are available:
 //
 //   - interactive (default): Full-screen TUI with progress bars, spinners, and
-//     keyboard controls (stop, cutover). Requires a TTY. Provides a
+//     keyboard controls (stop, cutover). Requires a TTY; without one on
+//     stdin and stdout, the command uses log instead. Provides a
 //     rich, real-time view of progress. Best when a human is watching — local
 //     development, production operations, etc.
 //
@@ -577,6 +582,39 @@ const (
 // with the apply read a format the same way.
 func (f OutputFormat) interactive() bool {
 	return f != OutputFormatLog && f != OutputFormatJSON
+}
+
+// watchTerminal reports whether a person is at a terminal to drive the
+// interactive watcher, which reads keys from stdin and redraws stdout. It is
+// a variable that tests can stand in for.
+var watchTerminal = func() bool { return ui.IsTerminal(os.Stdin) && ui.IsTerminal(os.Stdout) }
+
+// forTerminal is the format a command follows progress in. The interactive
+// watcher needs a terminal on stdin and stdout, so without one, as under an
+// agent, in CI, or with output sent to a file, progress follows as log lines,
+// as -o log does, rather than failing once the change has started.
+func (f OutputFormat) forTerminal(hasTerminal bool) OutputFormat {
+	if f.interactive() && !hasTerminal {
+		return OutputFormatLog
+	}
+	return f
+}
+
+// reviewsDeploy reports whether a PlanetScale apply holds its deploy request
+// for review: when the operator asks with --defer-deploy, or watches in the
+// interactive watcher, which shows the deploy request and deploys on a key.
+// It reads the format the operator chose, not the one the watch falls back to
+// without a terminal, so a redirected stdout still holds the deploy for
+// review. Deploying without review is an explicit choice: -o log, -o json, or
+// --no-watch.
+func reviewsDeploy(deferDeploy, watch bool, chosen OutputFormat) bool {
+	return deferDeploy || (watch && chosen.interactive())
+}
+
+// followControlledApply follows the apply a control command acted on: in the
+// interactive watcher at a terminal, or as log lines without one.
+func followControlledApply(ctx context.Context, endpoint, applyID, environment string) error {
+	return WatchApplyProgressWithFormat(ctx, endpoint, applyID, environment, true, OutputFormatInteractive.forTerminal(watchTerminal()), 0)
 }
 
 // WatchApplyProgressWithFormat polls the progress API by apply ID with the
@@ -1131,8 +1169,9 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 		if globalNorm != lastGlobalState {
 			// Emit global state changes that aren't covered by per-table events
 			switch {
-			case state.IsState(curState, state.Apply.WaitingForDeploy) && lastGlobalState != "":
-				log.emit("msg", "Deploy request ready — waiting for deploy")
+			case state.IsState(curState, state.Apply.WaitingForDeploy):
+				log.emit("msg", fmt.Sprintf("Deploy request ready — review it, then run '%s' to deploy",
+					templates.ControlCommand("start", poller.applyID, poller.environment)))
 			case state.IsState(curState, state.Apply.WaitingForCutover) && lastGlobalState != "":
 				log.emit("msg", "Waiting for cutover")
 			case state.IsState(curState, state.Apply.Recovering) && lastGlobalState != "":
