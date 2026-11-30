@@ -64,12 +64,10 @@ var schemaRemovedAfterApplyBlock = checkBlockReason{
 // stay blocked until the PR is changed to match the target. The message says
 // what happened and what to change; the plan command that clears the block is
 // the remedy checkstate.MatchTargetRemedy gives for this reason, so it is not
-// repeated here. Removing the PR's only change in a database's schema directory
-// leaves the PR with no SchemaBot files to plan, so the message also names the
-// nonce edit that keeps the directory planned.
+// repeated here.
 var rollbackCompletedBlock = checkBlockReason{
 	blockingReason: checkstate.BlockRollbackCompleted,
-	message:        "Schema changes were rolled back in this environment, so the target no longer has what this PR asks for. Change the PR to match the target. If that leaves no change in the database's schema directory, add or toggle a `# nonce` comment line in its `schemabot.yaml` so the PR is still planned.",
+	message:        "Schema changes were rolled back in this environment, so the target no longer has what this PR asks for. Change the PR to match the target before this check can pass.",
 }
 
 // applyCancelledBlock is used after a forward apply is cancelled before it

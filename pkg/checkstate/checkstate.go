@@ -363,6 +363,17 @@ func PlanCommand(environment, database, tenant string) string {
 	return withTenant(fmt.Sprintf("schemabot plan -e %s -d %s", environment, database), tenant)
 }
 
+// PlanEnvironmentCommand is the plan of every database the pull request changes
+// in one environment. It is the step that clears a block whose pull request
+// matches the target by no longer changing the database: a plan that names the
+// database needs that database's schema files in the pull request to find a
+// configuration, and a pull request that stopped changing it has none, while a
+// plan that names none finds no SchemaBot files and refreshes the checks. A
+// pull request that still changes the database is planned by it too.
+func PlanEnvironmentCommand(environment, tenant string) string {
+	return withTenant(fmt.Sprintf("schemabot plan -e %s", environment), tenant)
+}
+
 // ReconciliationRemedy says what clears the block a settled apply left on the
 // databases the given plan commands cover. SchemaBot never runs that plan on
 // its own (MG-10): a plan reads the target's schema, not everything an apply
@@ -393,17 +404,20 @@ func reconciliationRemedy(firstStep string, planCommands []string) string {
 // checkReconciliationRemedy is the remedy for check's own database and
 // environment, or for the placeholder plan when the row does not record them,
 // as a rollup does not. A row whose change was rolled back, or that the pull
-// request no longer changes, gets MatchTargetRemedy; every other row gets
-// ReconciliationRemedy.
+// request no longer changes, gets MatchTargetRemedy with the plan of its
+// environment (PlanEnvironmentCommand); every other row gets
+// ReconciliationRemedy with the plan of its database.
 func checkReconciliationRemedy(check *storage.Check, tenant string) string {
-	remedy := ReconciliationRemedy
 	if ReapplyIsNotTheRemedy(check.BlockingReason) {
-		remedy = MatchTargetRemedy
+		if IsAggregate(check) || check.Environment == "" {
+			return MatchTargetRemedy(PlanEnvironmentCommand("<environment>", tenant))
+		}
+		return MatchTargetRemedy(PlanEnvironmentCommand(check.Environment, tenant))
 	}
 	if IsAggregate(check) || check.Environment == "" || check.DatabaseName == "" {
-		return remedy(withTenant("schemabot plan -e <environment>", tenant))
+		return ReconciliationRemedy(withTenant("schemabot plan -e <environment>", tenant))
 	}
-	return remedy(PlanCommand(check.Environment, check.DatabaseName, tenant))
+	return ReconciliationRemedy(PlanCommand(check.Environment, check.DatabaseName, tenant))
 }
 
 // ReapplyIsNotTheRemedy reports whether a blocking reason rules out applying

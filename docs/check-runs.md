@@ -938,7 +938,9 @@ request and the target agree, by applying the change again or changing the
 pull request to match the target. A change a rollback undid, or one the pull
 request no longer carries, is not applied again: the pull request changes to
 match the target. Then they comment the plan the row's `do:` line names. That plan clears the block once the two match, and otherwise
-lists what still differs.
+lists what still differs. For those two reasons the line names the plan of the row's environment, `schemabot plan -e <environment>`, not of its database. A
+pull request that no longer changes the database has no schema files to find its configuration by, and the environment's plan refreshes the checks of a
+pull request with no SchemaBot files.
 
 ### Backfilling missing Check Runs
 
@@ -1554,7 +1556,7 @@ SchemaBot can safely watch progress or update the required check state.
 If the rollback apply fails, the watcher records `failure`. If the rollback
 apply succeeds, SchemaBot returns the check to `action_required` and recomputes
 the aggregate. That is intentional: the target environment no longer contains
-the PR's desired schema changes, so the PR changes to match the target. If that leaves the database's schema directory with no change, a `# nonce` comment line added or toggled in its `schemabot.yaml` keeps the PR planned.
+the PR's desired schema changes, so the PR changes to match the target.
 
 Rollback completion uses the same ownership guard as apply completion. An old
 rollback watcher cannot overwrite a newer plan or newer apply result.

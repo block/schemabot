@@ -412,7 +412,11 @@ func TestDiagnoseRowInEnvironmentNotConfigured(t *testing.T) {
 }
 
 // A reconciliation names the plan of the row's own database, so the command an
-// operator pastes from `checks show` addresses the database that is blocked.
+// operator pastes from `checks show` addresses the database that is blocked. A
+// row whose change was rolled back names the plan of its environment instead:
+// the pull request then matches the target by no longer changing the database,
+// and only a plan that names no database finds no SchemaBot files and clears
+// the block.
 func TestDiagnoseNamesTheBlockedDatabasesPlan(t *testing.T) {
 	t.Parallel()
 
@@ -422,7 +426,8 @@ func TestDiagnoseNamesTheBlockedDatabasesPlan(t *testing.T) {
 	}, headSHA, nil, "", "")
 
 	assert.Equal(t, ReasonReconciliationOwed, got.Reason)
-	assert.Contains(t, got.Remedy, "comment `schemabot plan -e staging -d inventory` on the pull request")
+	assert.Contains(t, got.Remedy, "comment `schemabot plan -e staging` on the pull request")
+	assert.NotContains(t, got.Remedy, " -d ")
 
 	terminal := Diagnose(&storage.Check{
 		HeadSHA: headSHA, Environment: "production", DatabaseType: "mysql", DatabaseName: "orders",
@@ -449,8 +454,8 @@ func TestDiagnoseSchemaRemovedNamesTheTenantsPlan(t *testing.T) {
 	assert.Equal(t, ReasonReconciliationOwed, got.Reason)
 	assert.True(t, got.Blocking)
 	assert.False(t, got.SelfConverging)
-	assert.Equal(t, MatchTargetRemedy(PlanCommand("staging", "orders", "tenant-a")), got.Remedy)
-	assert.Contains(t, got.Remedy, "`schemabot plan -e staging -d orders --tenant tenant-a`")
+	assert.Equal(t, MatchTargetRemedy(PlanEnvironmentCommand("staging", "tenant-a")), got.Remedy)
+	assert.Contains(t, got.Remedy, "`schemabot plan -e staging --tenant tenant-a`")
 	assert.Contains(t, got.Remedy, "change the pull request to match the target")
 	assert.NotContains(t, got.Remedy, "apply the change again")
 }
@@ -479,13 +484,12 @@ func TestReconciliationRemedyFitsTheBlockingReason(t *testing.T) {
 				ApplyID: 42, Status: StatusCompleted, Conclusion: ConclusionFailure, BlockingReason: tc.reason,
 			}, headSHA, nil, "", "")
 			require.Equal(t, ReasonReconciliationOwed, got.Reason)
-			plan := PlanCommand("staging", "orders", "")
 			if tc.offersRerun {
-				assert.Equal(t, ReconciliationRemedy(plan), got.Remedy)
+				assert.Equal(t, ReconciliationRemedy(PlanCommand("staging", "orders", "")), got.Remedy)
 				assert.Contains(t, got.Remedy, "apply the change again")
 				return
 			}
-			assert.Equal(t, MatchTargetRemedy(plan), got.Remedy)
+			assert.Equal(t, MatchTargetRemedy(PlanEnvironmentCommand("staging", "")), got.Remedy)
 			assert.NotContains(t, got.Remedy, "apply the change again")
 		})
 	}
