@@ -280,7 +280,7 @@ func (cmd *InitCmd) initialize(ctx context.Context, g *Globals) (*initResult, er
 	}
 	_, err = localsetup.Register(manager, registration)
 	if err != nil {
-		return nil, err
+		return nil, withOtherBuildRemedy(err)
 	}
 	result, err := cmd.importBaseline(ctx, manager, stage, root, profile, namespaces, exclusions)
 	if err != nil {
@@ -289,13 +289,25 @@ func (cmd *InitCmd) initialize(ctx context.Context, g *Globals) (*initResult, er
 	return result, nil
 }
 
+// withOtherBuildRemedy adds to a refusal from a runtime on another build the
+// command that stops it. init registers this build's configuration
+// with the runtime and then starts on it, so both steps need the runtime on
+// this build. Any other error is returned as it is.
+func withOtherBuildRemedy(err error) error {
+	other, ok := errors.AsType[*localruntime.OtherBuildError](err)
+	if !ok {
+		return err
+	}
+	return fmt.Errorf("%w; once no apply is running on it, run `%s`, then run init again", err, localruntime.StopCommand(cliname.Name(), other.ID))
+}
+
 func (cmd *InitCmd) importBaseline(ctx context.Context, manager localruntime.Manager, stage, root, profile string, namespaces []string, exclusions client.PlanExclusions) (*initResult, error) {
 	cmd.reportProgress("Starting SchemaBot...")
 	startupCtx, cancelStartup := context.WithTimeout(ctx, 30*time.Second)
 	connection, err := manager.Ensure(startupCtx)
 	cancelStartup()
 	if err != nil {
-		return nil, err
+		return nil, withOtherBuildRemedy(err)
 	}
 	client.SetLocalAuth(connection.Token, connection.Endpoint)
 	var skipped []skippedTableGroup

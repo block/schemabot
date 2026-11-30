@@ -20,6 +20,7 @@ import (
 	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/cmd/commands"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
+	"github.com/block/schemabot/pkg/localruntime"
 	"github.com/block/schemabot/pkg/ui"
 )
 
@@ -147,6 +148,10 @@ func main() {
 			if err != nil {
 				reportFailure(os.Stdout, jsonOutputRequested(ctx), "", err)
 				os.Exit(1)
+			}
+			if connection != nil && connection.OtherBuild {
+				fmt.Fprint(os.Stderr, errorLine(templates.ANSIYellow, "Warning",
+					errors.New(localruntime.OtherBuildWarning(cliname.Name(), *connection, version))))
 			}
 			if connection != nil {
 				localEndpoint = connection.Endpoint
