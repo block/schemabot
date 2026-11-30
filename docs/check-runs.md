@@ -470,6 +470,10 @@ from that PR's stored check state:
 
 - No stored state: the check passes. The PR changes no schema, and its PR-head
   check passed without any.
+- Stored state, but no stored aggregate for the environment: the check fails.
+  Every PR-head check SchemaBot publishes stores its aggregate, so the
+  environment's check was never decided for this PR, for example because
+  coverage gained the environment after the PR entered the queue.
 - A stored aggregate with a blocking reason, or one that is not concluded
   successful: the check fails. The stored aggregate is the PR-head check's own
   result.

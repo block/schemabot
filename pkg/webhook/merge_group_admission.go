@@ -89,7 +89,11 @@ func (b mergeGroupBlock) blocks() bool {
 // blocking also blocks the production check.
 //
 // A pull request with no stored state at all changes no schema, and its
-// PR-head check passed without any, so it passes here too.
+// PR-head check passed without any, so it passes here too. A pull request
+// with stored state but no stored aggregate for the environment blocks: every
+// PR-head check SchemaBot publishes stores its aggregate, so the missing one
+// means the environment's check was never decided for this pull request, for
+// example because coverage gained the environment after it entered the queue.
 //
 // Whether an in-progress row is held by a stopped apply only changes how the
 // PR-head check renders it; either way the row blocks, so decide reads no
@@ -99,6 +103,9 @@ func (h *Handler) decide(a mergeGroupAdmission, environment string) mergeGroupBl
 		return mergeGroupBlock{reason: "the merge group's branch names no pull request"}
 	}
 	aggregate := storedAggregateFor(a.checks, environment)
+	if aggregate == nil && len(a.checks) > 0 {
+		return mergeGroupBlock{reason: "the pull request has stored check state but none for this environment's aggregate", databases: databasesOf(a.checks)}
+	}
 	if aggregate != nil && aggregate.BlockingReason != "" {
 		return mergeGroupBlock{reason: "the stored aggregate carries blocking reason " + aggregate.BlockingReason}
 	}
@@ -181,10 +188,14 @@ func storedCheckPasses(c *storage.Check) bool {
 	return c.Status == checkStatusCompleted && c.Conclusion == checkConclusionSuccess
 }
 
-// databasesOf returns the sorted, distinct database names of rows.
+// databasesOf returns the sorted, distinct database names of the per-database
+// rows in rows.
 func databasesOf(rows []*storage.Check) []string {
 	var names []string
 	for _, c := range rows {
+		if isAggregateCheck(c) {
+			continue
+		}
 		if c.DatabaseName != "" && !slices.Contains(names, c.DatabaseName) {
 			names = append(names, c.DatabaseName)
 		}

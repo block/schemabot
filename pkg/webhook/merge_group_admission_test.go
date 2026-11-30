@@ -126,11 +126,22 @@ func TestMergeGroupAdmissionDecide(t *testing.T) {
 			blocks:    true,
 			databases: []string{"orders"},
 		},
-		"passing rows without a stored aggregate pass": {
+		"passing rows without a stored aggregate block": {
 			pr: 1,
 			checks: []*storage.Check{
 				storedDatabaseRow("production", "orders", queuedPRHead, checkStatusCompleted, checkConclusionSuccess),
 			},
+			blocks:    true,
+			databases: []string{"orders"},
+		},
+		"stored state for another environment only blocks": {
+			pr: 1,
+			checks: []*storage.Check{
+				passing("staging"),
+				storedDatabaseRow("staging", "orders", queuedPRHead, checkStatusCompleted, checkConclusionSuccess),
+			},
+			blocks:    true,
+			databases: []string{"orders"},
 		},
 		"a failing row without a stored aggregate blocks": {
 			pr: 1,
@@ -168,8 +179,9 @@ func decideHandler(cfg *api.ServerConfig) *Handler {
 // The production check on a merge queue commit waits on the earlier
 // environments production waits on, as the PR-head check does: a sandbox plan
 // that stopped passing after the PR entered the queue blocks the production
-// check too, and names the database. A sandbox row that passed on an older
-// commit was already judged by the PR-head check, so it does not block.
+// check too, and names the database, whether or not production has database
+// rows of its own. A sandbox row that passed on an older commit was already
+// judged by the PR-head check, so it does not block.
 func TestMergeGroupAdmissionDecideWaitsOnEarlierEnvironments(t *testing.T) {
 	t.Parallel()
 
@@ -177,9 +189,10 @@ func TestMergeGroupAdmissionDecideWaitsOnEarlierEnvironments(t *testing.T) {
 		return storedDatabaseRow("production", "orders", queuedPRHead, checkStatusCompleted, checkConclusionSuccess)
 	}
 	for name, tc := range map[string]struct {
-		sandbox   *storage.Check
-		blocks    bool
-		databases []string
+		sandbox      *storage.Check
+		noProduction bool
+		blocks       bool
+		databases    []string
 	}{
 		"a passing sandbox row passes": {
 			sandbox: storedDatabaseRow("sandbox", "orders", queuedPRHead, checkStatusCompleted, checkConclusionSuccess),
@@ -201,12 +214,22 @@ func TestMergeGroupAdmissionDecideWaitsOnEarlierEnvironments(t *testing.T) {
 			blocks:    true,
 			databases: []string{"orders"},
 		},
+		"a failed sandbox row blocks when production has no database rows": {
+			sandbox:      storedDatabaseRow("sandbox", "orders", queuedPRHead, checkStatusCompleted, checkConclusionFailure),
+			noProduction: true,
+			blocks:       true,
+			databases:    []string{"orders"},
+		},
+		"a sandbox row that passed on an older commit passes when production has no database rows": {
+			sandbox:      storedDatabaseRow("sandbox", "orders", "older-head", checkStatusCompleted, checkConclusionSuccess),
+			noProduction: true,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			checks := []*storage.Check{
-				storedAggregate("production", checkStatusCompleted, checkConclusionSuccess, ""),
-				production(),
+			checks := []*storage.Check{storedAggregate("production", checkStatusCompleted, checkConclusionSuccess, "")}
+			if !tc.noProduction {
+				checks = append(checks, production())
 			}
 			if tc.sandbox != nil {
 				checks = append(checks, tc.sandbox)

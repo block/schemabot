@@ -671,7 +671,9 @@ failing aggregate carrying a block no fold replaces (`storePlanFailedCheck` in
 `handlePlanCommand` and `handleMultiEnvPlan` in `pkg/webhook/plan.go`); a plan the database's
 source policy refused, which stores no row, posted as a failing aggregate carrying a block no
 fold replaces (`postSourcePolicyRefusal` in `pkg/webhook/plan.go`);
-retry preparation durably invalidating old successes before releasing aggregate blocks (`MarkPlanPending` in `pkg/storage/internal/sqlstore/checks.go`).
+retry preparation durably invalidating old successes before releasing aggregate blocks (`MarkPlanPending` in `pkg/storage/internal/sqlstore/checks.go`);
+the merge queue check, which blocks an environment with no stored aggregate when the queued PR has
+other stored state (`pkg/webhook/merge_group_admission.go`).
 
 ### MG-3: The rollup is conservative
 
@@ -682,7 +684,8 @@ conclusion SchemaBot does not recognize blocks. This rule applies to the contrib
 one fold; publication is not serialized, so concurrent folds can publish out of order and leave
 a stale passing or blocking result. See [publication concurrency](check-runs.md#publication-concurrency).
 *Enforced:* the aggregate rollup (`pkg/webhook/check_aggregate.go`,
-`pkg/webhook/check_prerequisites.go`).
+`pkg/webhook/check_prerequisites.go`), which the merge queue check reuses with each earlier
+environment's rows (`pkg/webhook/merge_group_admission.go`).
 
 ### MG-4: A check belongs to exactly one commit
 
