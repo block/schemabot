@@ -1702,6 +1702,11 @@ func executionContractVerdict(execution planner.Execution, table string) (stepVe
 			mode:   engine.ExecutionModeBlocked,
 			reason: partitionedForeignKeyBuildReason(table),
 		}, false
+	case planner.ExecutionOnlineAttach:
+		return stepVerdict{
+			mode:   engine.ExecutionModeBlocked,
+			reason: onlineAttachReason(table),
+		}, false
 	default:
 		return stepVerdict{
 			mode:         engine.ExecutionModeBlocked,
@@ -1726,6 +1731,15 @@ func blockingIndexDropReason(table string) string {
 // partition's index while reads and writes on the whole tree wait.
 func partitionedKeyBuildReason(table string) string {
 	return fmt.Sprintf("statement for table %s adds a primary key or unique constraint to a partitioned table, which SchemaBot cannot yet add without blocking reads and writes on the table and every partition while each partition's index builds; add the key outside SchemaBot, then re-plan", quoteName(table))
+}
+
+// onlineAttachReason is the sentence for attaching a partition. Only the
+// engine's online attach, which proves the partition's bounds and builds its
+// indexes before the catalog-only ATTACH, runs it while writes go on, and
+// SchemaBot does not run that flow. Run as written, the ATTACH would scan the
+// new table and build its indexes while reads and writes on it wait.
+func onlineAttachReason(table string) string {
+	return fmt.Sprintf("statement for table %s attaches a partition, which SchemaBot cannot yet do without blocking reads and writes on the new partition while PostgreSQL scans it and builds its indexes; attach the partition outside SchemaBot, then re-plan", quoteName(table))
 }
 
 // partitionedForeignKeyBuildReason is the sentence for adding a foreign key

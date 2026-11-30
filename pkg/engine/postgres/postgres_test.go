@@ -295,6 +295,7 @@ func TestExecutionContractVerdictCoversEveryExecution(t *testing.T) {
 		planner.ExecutionBlockingIndexDrop:          blockingIndexDropReason("users"),
 		planner.ExecutionPartitionedKeyBuild:        partitionedKeyBuildReason("users"),
 		planner.ExecutionPartitionedForeignKeyBuild: partitionedForeignKeyBuildReason("users"),
+		planner.ExecutionOnlineAttach:               onlineAttachReason("users"),
 	}
 	for _, execution := range planner.Executions() {
 		t.Run(string(execution), func(t *testing.T) {
