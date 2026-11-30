@@ -388,8 +388,15 @@ func ReconciliationRemedy(planCommands ...string) string {
 // simply be applied again: a rollback undid it on purpose, or the pull request
 // no longer carries it, so no apply from this pull request can reach it. The
 // pull request is what changes to match the target.
+//
+// A pull request that no longer has any SchemaBot files gets only a check
+// refresh from the plan: nothing is compared, and the passing check says only
+// that the pull request no longer changes managed files. The remedy names the
+// nonce edit that makes the plan compare the target.
 func MatchTargetRemedy(planCommands ...string) string {
-	return reconciliationRemedy("change the pull request to match the target", planCommands)
+	return reconciliationRemedy("change the pull request to match the target", planCommands) +
+		" With no SchemaBot files left in the pull request, the plan only refreshes this check and compares nothing. " +
+		"To compare, add or toggle a `# nonce` comment line in that database's `schemabot.yaml` and plan again; an empty plan means the two match."
 }
 
 func reconciliationRemedy(firstStep string, planCommands []string) string {

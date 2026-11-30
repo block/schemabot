@@ -494,3 +494,19 @@ func TestReconciliationRemedyFitsTheBlockingReason(t *testing.T) {
 		})
 	}
 }
+
+// The plan a rolled-back or removed-schema check names only refreshes the
+// check when the pull request has no SchemaBot files left, which compares
+// nothing. The remedy says so and names the nonce edit that makes the plan
+// compare the target, with an empty plan meaning the two match.
+func TestMatchTargetRemedyNamesTheNonceEditForAComparison(t *testing.T) {
+	t.Parallel()
+
+	got := MatchTargetRemedy(PlanEnvironmentCommand("staging", ""))
+
+	assert.Equal(t, "Once the apply has settled, change the pull request to match the target. "+
+		"Then comment `schemabot plan -e staging` on the pull request. "+
+		"The plan clears this block once the two match, and otherwise lists what still differs. "+
+		"With no SchemaBot files left in the pull request, the plan only refreshes this check and compares nothing. "+
+		"To compare, add or toggle a `# nonce` comment line in that database's `schemabot.yaml` and plan again; an empty plan means the two match.", got)
+}

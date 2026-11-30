@@ -937,10 +937,20 @@ on its own (MG-10). Once the apply has settled, a person makes the pull
 request and the target agree, by applying the change again or changing the
 pull request to match the target. A change a rollback undid, or one the pull
 request no longer carries, is not applied again: the pull request changes to
-match the target. Then they comment the plan the row's `do:` line names. That plan clears the block once the two match, and otherwise
-lists what still differs. For those two reasons the line names the plan of the row's environment, `schemabot plan -e <environment>`, not of its database. A
-pull request that no longer changes the database has no schema files to find its configuration by, and the environment's plan refreshes the checks of a
-pull request with no SchemaBot files.
+match the target. Then they comment the plan the row's `do:` line names. That
+plan clears the block once the two match, and otherwise lists what still
+differs. For those two reasons the line names the plan of the row's
+environment, `schemabot plan -e <environment>`, not of its database.
+
+A pull request that no longer changes the database has no schema files to find
+its configuration by, and has no SchemaBot files at all if that was its only
+database. The environment's plan then only refreshes the checks of the pull
+request: nothing is compared, and the passing check certifies only that the
+pull request no longer changes managed files. To compare the pull request with
+the target, add or toggle a `# nonce` comment line in that database's
+`schemabot.yaml` and plan again; an empty plan means the two match (see
+[reconciling drift with a nonce edit](pre-merge-workflow.md#reconciling-drift-with-a-nonce-edit)).
+The `do:` line says so.
 
 ### Backfilling missing Check Runs
 
