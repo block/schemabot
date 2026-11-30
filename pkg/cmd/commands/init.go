@@ -69,6 +69,33 @@ type initResult struct {
 	// LeftOutIndexes are live indexes the schema files leave out because the
 	// table does not deliver them, each with its fix.
 	LeftOutIndexes []initLeftOutIndex `json:"left_out_indexes,omitempty"`
+	// UnmanagedObjects are live schema objects the schema files do not
+	// declare, such as views, functions, triggers and partitions. SchemaBot
+	// leaves them as they are, and a database built from the files lacks them.
+	UnmanagedObjects []initUnmanagedObject `json:"unmanaged_objects,omitempty"`
+}
+
+// initUnmanagedObject is one live object the schema files do not declare.
+type initUnmanagedObject struct {
+	Namespace string `json:"namespace"`
+	Kind      string `json:"kind"`
+	Name      string `json:"name"`
+}
+
+// initUnmanagedObjects collects the objects the schema files do not declare,
+// by namespace in name order.
+func initUnmanagedObjects(pulled *apitypes.PullSchemaResponse) []initUnmanagedObject {
+	var out []initUnmanagedObject
+	for _, namespace := range sortedPulledNamespaces(pulled) {
+		ns := pulled.Namespaces[namespace]
+		if ns == nil {
+			continue
+		}
+		for _, object := range ns.UnmanagedObjects {
+			out = append(out, initUnmanagedObject{Namespace: namespace, Kind: object.Kind, Name: object.Name})
+		}
+	}
+	return out
 }
 
 // initLeftOutIndex is one index the import left out, and how to clear it.
@@ -375,7 +402,7 @@ func (cmd *InitCmd) importBaseline(ctx context.Context, manager localruntime.Man
 	if err != nil {
 		return nil, err
 	}
-	return &initResult{Database: cmd.Database, Environment: cmd.Environment, Profile: profile, SchemaDir: root, PlanID: baseline.PlanID, Tables: pulled.TableCount, Verified: true, SkippedTables: initSkippedTables(skipped), LeftOutIndexes: initLeftOutIndexes(pulled), PreviousProfile: previousProfile}, nil
+	return &initResult{Database: cmd.Database, Environment: cmd.Environment, Profile: profile, SchemaDir: root, PlanID: baseline.PlanID, Tables: pulled.TableCount, Verified: true, SkippedTables: initSkippedTables(skipped), LeftOutIndexes: initLeftOutIndexes(pulled), UnmanagedObjects: initUnmanagedObjects(pulled), PreviousProfile: previousProfile}, nil
 }
 
 // saveProfile registers profile in the CLI configuration, then, for a reused
