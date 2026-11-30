@@ -194,17 +194,32 @@ func TestRenderReleaseCommandAcceptedAlreadyRequested(t *testing.T) {
 	assert.Contains(t, rendered, "Release was already requested")
 }
 
-// A re-send of a release command that already ran says so, and never promises
-// that the rollout will proceed.
-func TestRenderReleaseCommandAcceptedAlreadyHandled(t *testing.T) {
-	rendered := RenderReleaseCommandAccepted(ReleaseCommandAcceptedData{
-		ApplyID:     "apply_abc123",
-		Environment: "staging",
-		RequestedBy: "alice",
-		Status:      apitypes.ControlStatusAlreadyHandled,
+func TestRenderReleaseCommandAlreadyHandled(t *testing.T) {
+	t.Run("released", func(t *testing.T) {
+		rendered := RenderReleaseCommandAlreadyHandled(ReleaseCommandAlreadyHandledData{
+			ApplyID:     "apply_abc123",
+			Environment: "staging",
+			RequestedBy: "alice",
+			Released:    true,
+		})
+		assert.Contains(t, rendered, "## Release Already Handled")
+		assert.Contains(t, rendered, "`apply_abc123`")
+		assert.Contains(t, rendered, "`staging`")
+		assert.Contains(t, rendered, "@alice")
+		assert.Contains(t, rendered, "it released the paused rollout")
+		assert.NotContains(t, rendered, "schemabot release", "a release that took effect needs no retry")
 	})
-	assert.Contains(t, rendered, "This release command already ran, so SchemaBot did not release the rollout again.")
-	assert.NotContains(t, rendered, "will let the held deployments of this paused rollout proceed")
+
+	t.Run("did not take effect", func(t *testing.T) {
+		rendered := RenderReleaseCommandAlreadyHandled(ReleaseCommandAlreadyHandledData{
+			ApplyID:     "apply_abc123",
+			Environment: "staging",
+		})
+		assert.Contains(t, rendered, "## Release Already Handled")
+		assert.Contains(t, rendered, "it did not take effect")
+		assert.Contains(t, rendered, "comment `schemabot release apply_abc123 -e staging`")
+		assert.NotContains(t, rendered, "Requested by")
+	})
 }
 
 func TestRenderCutoverCommandAccepted(t *testing.T) {

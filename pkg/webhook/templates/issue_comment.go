@@ -245,14 +245,42 @@ func RenderStartCommandAccepted(data StartCommandAcceptedData) string {
 // comment release command records a durable release latch for a paused rollout.
 func RenderReleaseCommandAccepted(data ReleaseCommandAcceptedData) string {
 	statusLine := "Release request accepted. SchemaBot will let the held deployments of this paused rollout proceed; status remains available from the PR progress comment or CLI."
-	switch data.Status {
-	case apitypes.ControlStatusAlreadyRequested:
+	if data.Status == apitypes.ControlStatusAlreadyRequested {
 		statusLine = "Release was already requested. SchemaBot keeps the existing release latch in place; the held deployments continue from where they were."
-	case apitypes.ControlStatusAlreadyHandled:
-		statusLine = "This release command already ran, so SchemaBot did not release the rollout again. Status remains available from the PR progress comment or CLI."
 	}
 
 	body := "## Release Request Accepted\n\n" +
+		fmt.Sprintf("**Apply**: `%s`\n", data.ApplyID) +
+		fmt.Sprintf("**Environment**: `%s`\n", data.Environment)
+	if data.RequestedBy != "" {
+		body += fmt.Sprintf("**Requested by**: @%s\n", data.RequestedBy)
+	}
+	body += "\n" + statusLine + "\n"
+	return body
+}
+
+// ReleaseCommandAlreadyHandledData contains data for the answer to a release
+// command SchemaBot already ran.
+type ReleaseCommandAlreadyHandledData struct {
+	ApplyID     string
+	Environment string
+	RequestedBy string
+	// Released is true when the earlier run released the rollout, and false
+	// when it did not take effect.
+	Released bool
+}
+
+// RenderReleaseCommandAlreadyHandled renders the answer to a release command
+// SchemaBot already ran, such as a comment GitHub delivered again. It says how
+// that run ended and, when it did not take effect, the comment that tries
+// again.
+func RenderReleaseCommandAlreadyHandled(data ReleaseCommandAlreadyHandledData) string {
+	statusLine := "SchemaBot already ran this release command, and it released the paused rollout. Its held deployments continue on their own; the PR progress comment shows where they are."
+	if !data.Released {
+		statusLine = fmt.Sprintf("SchemaBot already ran this release command, and it did not take effect. To try again, comment `schemabot release %s -e %s`.", data.ApplyID, data.Environment)
+	}
+
+	body := "## Release Already Handled\n\n" +
 		fmt.Sprintf("**Apply**: `%s`\n", data.ApplyID) +
 		fmt.Sprintf("**Environment**: `%s`\n", data.Environment)
 	if data.RequestedBy != "" {
