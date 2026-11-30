@@ -41,7 +41,7 @@ func (h *Handler) postCommandError(
 // push.
 func (h *Handler) postPlanCommandError(
 	repo string, pr int, installationID int64,
-	environment, requestedBy string, err error,
+	environment, requestedBy, databaseType string, err error,
 ) {
 	problems, omitted := api.PlanRefusalProblems(err)
 	h.postCommentBestEffortID(repo, pr, installationID, templates.RenderGenericError(templates.SchemaErrorData{
@@ -52,6 +52,7 @@ func (h *Handler) postPlanCommandError(
 		CommandName:  action.Plan,
 		ErrorDetail:  userFacingError(err),
 		PlanProblems: templates.RefusedStatements{Problems: problems, Omitted: omitted},
+		DatabaseType: databaseType,
 	}))
 }
 

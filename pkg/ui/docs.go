@@ -44,6 +44,11 @@ const (
 	// the application that reads it. Rendered as related guidance under a plan
 	// whose lint findings include a rename.
 	RenameDocURL = DocsBaseURL + "pre-merge-workflow.md#renaming-a-column-or-table"
+
+	// PostgresSchemaFileDocURL lists what a PostgreSQL schema file may hold
+	// and the fix for each statement it may not. Rendered under a plan that
+	// refuses statements in PostgreSQL schema files.
+	PostgresSchemaFileDocURL = DocsBaseURL + "postgresql.md#what-a-schema-file-holds"
 )
 
 // DocLinks is every documentation link rendered on a user-facing surface. The
@@ -55,6 +60,7 @@ var DocLinks = []string{
 	DirectExecutionDocURL,
 	PrimaryKeyDocURL,
 	RenameDocURL,
+	PostgresSchemaFileDocURL,
 }
 
 // DocRef is the short form a documentation link is displayed as on a terminal:
