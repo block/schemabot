@@ -120,6 +120,10 @@ const (
 )
 
 type nativeApply struct {
+	// applyIdentifier names the apply this change belongs to. The drive's
+	// sessions report it as their application_name, so another apply refused
+	// on the same table is told which apply holds it.
+	applyIdentifier string
 	// extensionSchemas are the extension schemas the plan resolved the
 	// table file's unqualified names against. An apply that rebuilds the
 	// table from its file confirms the target still has exactly these, then
@@ -336,6 +340,7 @@ func (e *Engine) Apply(ctx context.Context, req *engine.ApplyRequest) (*engine.A
 		return nil, err
 	}
 	conn := targetConn{dsn: req.Credentials.DSN, caCertPath: caPath}
+	change.applyIdentifier = req.ApplyIdentifier
 	e.wg.Go(func() {
 		defer close(done)
 		defer cancelApply()
@@ -1659,6 +1664,14 @@ func refusalForCause(err error, table string) *refusal {
 	// time, since the bound is the operator's to set. The wrapper is decided
 	// on its own: the bound also ends the executor's catalog reads ahead of
 	// the build, which carry no typed budget verdict.
+	// A table another apply is changing is refused before anything runs.
+	// The holder finishes or is stopped where it runs, and the same apply
+	// then proceeds.
+	var lockedErr *tableLockedError
+	if errors.As(err, &lockedErr) {
+		return &refusal{reason: "table-locked-by-another-apply", cause: lockedErr.Error(),
+			remedy: "wait for that apply to finish, or stop it where it runs, then apply again"}
+	}
 	var boundErr *concurrentIndexBoundError
 	if errors.As(err, &boundErr) {
 		return &refusal{reason: "concurrent-index-bound-exceeded", cause: boundErr.Error(),
@@ -2566,6 +2579,39 @@ func executeOptimistic(ctx context.Context, conn targetConn, change nativeApply,
 	if err != nil {
 		return fmt.Errorf("prepare pg-sprite apply pool for table %q: %w", change.table, err)
 	}
+	poolCfg.ApplicationName = applyApplicationName(change.applyIdentifier)
+	if change.partitionedIndex {
+		// pg-sprite's partitioned index build takes this same table lock
+		// itself and holds it for its whole run, on a session named by
+		// poolCfg, so the drive does not take it a second time.
+		logger.Info("PostgreSQL apply leaves the table lock to the partitioned index build",
+			"namespace", change.namespace, "table", change.table)
+	} else {
+		// The table lock is taken before the pool opens, so an apply another
+		// session is already running on this table is refused before it
+		// opens any connection that does the work.
+		lock, lockErr := lockApplyTable(ctx, poolCfg, change, logger)
+		if lockErr != nil {
+			return lockErr
+		}
+		defer releaseApplyTable(ctx, lock, change, logger)
+		// A lost lock cancels every statement in flight rather than letting
+		// the change run unprotected, and the error says the lock was what
+		// ended it.
+		var stopLockWatch func()
+		ctx, stopLockWatch = lock.Bind(ctx)
+		defer stopLockWatch()
+		defer func() {
+			if err == nil {
+				return
+			}
+			if lostErr := lock.Err(); lostErr != nil {
+				logger.Error("PostgreSQL apply lost its table lock; the change was cancelled",
+					"namespace", change.namespace, "table", change.table, "error", err, "lock_error", lostErr)
+				err = fmt.Errorf("the apply's lock on table %q.%q was lost: %w", change.namespace, change.table, errors.Join(lostErr, err))
+			}
+		}()
+	}
 	pool, err := dbconn.NewPool(ctx, poolCfg)
 	if err != nil {
 		return fmt.Errorf("open pg-sprite apply pool: %w", err)
@@ -3037,6 +3083,9 @@ func buildPartitionedIndex(ctx context.Context, cfg dbconn.Config, pool *pgxpool
 		}
 		return fmt.Errorf("build PostgreSQL index on partitioned table %q: %w", change.table,
 			&partitionedIndexBoundError{bound: change.concurrentIndexMaxDuration, partitionsBuilt: built})
+	}
+	if heldErr, held := errors.AsType[*dbconn.TableLockHeldError](err); held {
+		return refuseHeldTable(change, heldErr, err, logger)
 	}
 	err = cleanupPartitionDataFaultIndex(ctx, pool, change, err, logger)
 	return fmt.Errorf("build PostgreSQL index on partitioned table %q: %w", change.table,

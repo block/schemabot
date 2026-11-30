@@ -587,8 +587,8 @@ func (c *LocalClient) resumeApplySequential(ctx context.Context, apply *storage.
 			// resume without finalizing leaves the apply claimable, so a later
 			// drive redoes this settlement under a current lease.
 			if err := c.persistTaskStateTransition(ctx, task, apply.ID, state.Task.Completed,
-				fmt.Sprintf("Task %s already completed (cutover raced with re-plan)", task.TaskIdentifier)); err != nil {
-				logger.Error("resume aborting: persisting a raced-cutover task settlement failed; the apply stays active for a later drive to redo the settlement",
+				fmt.Sprintf("Task %s already completed (the re-plan found its change already on the table)", task.TaskIdentifier)); err != nil {
+				logger.Error("resume aborting: persisting the settlement of a task whose change is already on the table failed; the apply stays active for a later drive to redo the settlement",
 					"task_id", task.TaskIdentifier, "table", task.TableName, "state", task.State, "error", err)
 				return nil
 			}
