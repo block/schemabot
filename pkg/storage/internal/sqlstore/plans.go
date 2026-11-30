@@ -17,7 +17,7 @@ import (
 
 // planColumns lists all columns for SELECT queries.
 const planColumns = `id, plan_identifier, database_name, database_type,
-	deployment, target, repository, pull_request, schema_path, environment, schema_files, plan_data, head_sha, primary_plan_identifier, direct_execution, narrowed_to, shown_at, created_at`
+	deployment, target, repository, pull_request, schema_path, environment, schema_files, plan_data, head_sha, primary_plan_identifier, direct_execution, narrowed_to, posting_at, shown_at, created_at`
 
 // planListColumns matches planColumns except schema_files, which is replaced
 // by a NULL placeholder so the scan shape stays identical. schema_files holds
@@ -25,7 +25,7 @@ const planColumns = `id, plan_identifier, database_name, database_type,
 // listings never need it, so List leaves SchemaFiles unhydrated rather than
 // transferring megabytes per page.
 const planListColumns = `id, plan_identifier, database_name, database_type,
-	deployment, target, repository, pull_request, schema_path, environment, NULL AS schema_files, plan_data, head_sha, primary_plan_identifier, direct_execution, narrowed_to, shown_at, created_at`
+	deployment, target, repository, pull_request, schema_path, environment, NULL AS schema_files, plan_data, head_sha, primary_plan_identifier, direct_execution, narrowed_to, posting_at, shown_at, created_at`
 
 // planStore implements storage.PlanStore using MySQL.
 type planStore struct {
@@ -93,9 +93,28 @@ func (s *planStore) UpdateRoute(ctx context.Context, planIdentifier, deployment,
 	return nil
 }
 
+// MarkPosting stamps posting_at on the plans a PR comment is about to render,
+// before the comment is posted. A plan already shown keeps its record, so
+// posting_at orders the plans by when the PR first showed each one.
+func (s *planStore) MarkPosting(ctx context.Context, planIdentifiers []string) error {
+	return s.stampUnshownPlans(ctx, planIdentifiers, "posting_at = "+s.dialect.CurrentTimestamp(TimestampPrecisionMicrosecond), "posting")
+}
+
+// ClearPosting removes posting_at from the plans whose comment failed to post.
+// A plan already shown keeps its record.
+func (s *planStore) ClearPosting(ctx context.Context, planIdentifiers []string) error {
+	return s.stampUnshownPlans(ctx, planIdentifiers, "posting_at = NULL", "not posting")
+}
+
 // MarkShown stamps shown_at on the plans whose PR comment posted. Only an
 // unstamped row is written, so a plan keeps the time it was first shown.
 func (s *planStore) MarkShown(ctx context.Context, planIdentifiers []string) error {
+	return s.stampUnshownPlans(ctx, planIdentifiers, "shown_at = "+s.dialect.CurrentTimestamp(TimestampPrecisionDefault), "shown")
+}
+
+// stampUnshownPlans applies assignment to each of the plans not yet shown.
+// marked names the record in the error.
+func (s *planStore) stampUnshownPlans(ctx context.Context, planIdentifiers []string, assignment, marked string) error {
 	if len(planIdentifiers) == 0 {
 		return nil
 	}
@@ -105,10 +124,10 @@ func (s *planStore) MarkShown(ctx context.Context, planIdentifiers []string) err
 		args[i] = id
 	}
 	if _, err := s.db.ExecContext(ctx, `
-		UPDATE plans SET shown_at = `+s.dialect.CurrentTimestamp(TimestampPrecisionDefault)+`
+		UPDATE plans SET `+assignment+`
 		WHERE shown_at IS NULL AND plan_identifier IN (`+placeholders+`)
 	`, args...); err != nil {
-		return fmt.Errorf("mark plans %v shown: %w", planIdentifiers, err)
+		return fmt.Errorf("mark plans %v %s: %w", planIdentifiers, marked, err)
 	}
 	return nil
 }
@@ -350,7 +369,7 @@ func scanPlanInto(s scanner) (*storage.Plan, error) {
 	var schemaFilesJSON []byte
 	var planDataJSON []byte
 	var directExecutionJSON []byte
-	var shownAt sql.NullTime
+	var postingAt, shownAt sql.NullTime
 
 	err := s.Scan(
 		&plan.ID,
@@ -369,6 +388,7 @@ func scanPlanInto(s scanner) (*storage.Plan, error) {
 		&plan.PrimaryPlanIdentifier,
 		&directExecutionJSON,
 		&plan.NarrowedTo,
+		&postingAt,
 		&shownAt,
 		&plan.CreatedAt,
 	)
@@ -400,6 +420,9 @@ func scanPlanInto(s scanner) (*storage.Plan, error) {
 		}
 	}
 
+	if postingAt.Valid {
+		plan.PostingAt = &postingAt.Time
+	}
 	if shownAt.Valid {
 		plan.ShownAt = &shownAt.Time
 	}

@@ -1133,6 +1133,16 @@ type PlanStore interface {
 	// the row.
 	UpdateRoute(ctx context.Context, planIdentifier, deployment, target, narrowedTo string) error
 
+	// MarkPosting records that a PR comment rendering each of the plans is
+	// about to be posted, stamping PostingAt on those not yet shown. It runs
+	// before the post, so a comment that posts without ShownAt being recorded
+	// still leaves a record that it may have posted.
+	MarkPosting(ctx context.Context, planIdentifiers []string) error
+
+	// ClearPosting removes PostingAt from those of the plans not yet shown,
+	// after the comment rendering them failed to post.
+	ClearPosting(ctx context.Context, planIdentifiers []string) error
+
 	// MarkShown records that a PR comment rendering each of the plans was
 	// posted, stamping ShownAt on those not yet stamped. An identifier no plan
 	// carries is ignored, and a plan already stamped keeps its first time.

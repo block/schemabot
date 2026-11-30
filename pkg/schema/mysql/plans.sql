@@ -15,6 +15,7 @@ CREATE TABLE `plans` (
   `primary_plan_identifier` varchar(255) NOT NULL DEFAULT '',
   `direct_execution` json DEFAULT NULL,
   `narrowed_to` varchar(255) NOT NULL DEFAULT '',
+  `posting_at` datetime(6) DEFAULT NULL,
   `shown_at` datetime DEFAULT NULL,
   `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`),

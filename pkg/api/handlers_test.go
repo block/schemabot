@@ -171,6 +171,8 @@ func (m *mockPlanLookupStore) UpdateRoute(context.Context, string, string, strin
 	return nil
 }
 func (m *mockPlanLookupStore) MarkShown(context.Context, []string) error     { return nil }
+func (m *mockPlanLookupStore) MarkPosting(context.Context, []string) error   { return nil }
+func (m *mockPlanLookupStore) ClearPosting(context.Context, []string) error  { return nil }
 func (m *mockPlanLookupStore) Delete(context.Context, int64) error           { return nil }
 func (m *mockPlanLookupStore) DeleteByPR(context.Context, string, int) error { return nil }
 

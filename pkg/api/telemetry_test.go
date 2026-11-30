@@ -989,6 +989,8 @@ func (m *mockPlanStore) UpdateRoute(context.Context, string, string, string, str
 	return nil
 }
 func (m *mockPlanStore) MarkShown(context.Context, []string) error     { return nil }
+func (m *mockPlanStore) MarkPosting(context.Context, []string) error   { return nil }
+func (m *mockPlanStore) ClearPosting(context.Context, []string) error  { return nil }
 func (m *mockPlanStore) Delete(context.Context, int64) error           { return nil }
 func (m *mockPlanStore) DeleteByPR(context.Context, string, int) error { return nil }
 

@@ -207,6 +207,49 @@ func TestPlans(t *testing.T, h Harness) {
 		assert.Contains(t, err.Error(), "no plan carries the identifier")
 	})
 
+	t.Run("MarkPosting_RecordsAPostUntilItIsShown", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		_, err := store.Plans().Create(ctx, &storage.Plan{
+			PlanIdentifier: "plan_posting", Database: "orders", DatabaseType: "mysql",
+			Repository: "octocat/hello-world", PullRequest: 7, Environment: "staging",
+			CreatedAt: time.Now().UTC().Truncate(time.Second),
+		})
+		require.NoError(t, err)
+		get := func() *storage.Plan {
+			t.Helper()
+			plan, err := store.Plans().Get(ctx, "plan_posting")
+			require.NoError(t, err)
+			require.NotNil(t, plan)
+			return plan
+		}
+		assert.Nil(t, get().PostingAt, "a stored plan is not posting until its comment is about to post")
+
+		require.NoError(t, store.Plans().MarkPosting(ctx, []string{"plan_posting", "plan_no_such_plan"}))
+		posting := get()
+		require.NotNil(t, posting.PostingAt)
+		assert.Nil(t, posting.ShownAt, "a posting plan is not shown until its comment posts")
+
+		require.NoError(t, store.Plans().ClearPosting(ctx, []string{"plan_posting"}))
+		assert.Nil(t, get().PostingAt, "a comment that failed to post leaves no posting record")
+
+		require.NoError(t, store.Plans().MarkPosting(ctx, []string{"plan_posting"}))
+		require.NoError(t, store.Plans().MarkShown(ctx, []string{"plan_posting"}))
+		shown := get()
+		require.NotNil(t, shown.PostingAt)
+		require.NotNil(t, shown.ShownAt)
+		first := *shown.PostingAt
+
+		require.NoError(t, store.Plans().MarkPosting(ctx, []string{"plan_posting"}))
+		require.NoError(t, store.Plans().ClearPosting(ctx, []string{"plan_posting"}))
+		again := get()
+		require.NotNil(t, again.PostingAt, "a later failed post leaves a shown plan's record alone")
+		assert.False(t, again.PostingAt.After(first), "a shown plan keeps when it first began posting")
+
+		require.NoError(t, store.Plans().MarkPosting(ctx, nil))
+		require.NoError(t, store.Plans().ClearPosting(ctx, nil))
+	})
+
 	t.Run("MarkShown_StampsOnlyTheFirstPost", func(t *testing.T) {
 		ctx := t.Context()
 		store := h.NewStorage(t)

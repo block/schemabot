@@ -16,39 +16,63 @@ import (
 	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
-// planThisPRShowedBefore returns the newest plan the PR was shown for the same
+// planThisPRShowedBefore returns the plan the PR showed last for the same
 // change before the automatic apply planned again: the same database,
 // environment, head commit, deployment, target and narrowing, as a primary plan
-// rather than a rollout member's. Only a plan whose comment posted counts: a
-// plan is stored before its comment, so one whose comment failed to post, or
-// was held back because the visible comment still answered, is a plan nobody
-// saw, and the comparison stays with the last one somebody did. It returns nil
-// when the PR showed no such plan, which leaves the apply's own comment as the
-// first disclosure.
+// rather than a rollout member's. Only a plan whose comment was posted counts,
+// and the last one is the last to post, not the last to be made: two plans of
+// one head can post in the other order. A plan is stored before its comment, so
+// one whose comment failed to post, or was held back because the visible
+// comment still answered, is a plan nobody saw, and the comparison stays with
+// the last one somebody did. It returns nil when the PR showed no such plan,
+// which leaves the apply's own comment as the first disclosure. The plan it
+// returns can lack ShownAt (see publicationUnrecorded).
 func (h *Handler) planThisPRShowedBefore(ctx context.Context, current *storage.Plan) (*storage.Plan, error) {
 	plans, err := h.service.Storage().Plans().GetByPR(ctx, current.Repository, current.PullRequest)
 	if err != nil {
 		return nil, fmt.Errorf("list plans of %s#%d: %w", current.Repository, current.PullRequest, err)
 	}
+	return lastPostedPlanOfChange(plans, current), nil
+}
+
+// lastPostedPlanOfChange returns, of the plans, the one whose comment began
+// posting last among those showing the same change as current, or nil.
+func lastPostedPlanOfChange(plans []*storage.Plan, current *storage.Plan) *storage.Plan {
 	var shown *storage.Plan
 	for _, plan := range plans {
 		if !showsTheSameChangeAs(plan, current) {
 			continue
 		}
-		if shown == nil || plan.CreatedAt.After(shown.CreatedAt) || (plan.CreatedAt.Equal(shown.CreatedAt) && plan.ID > shown.ID) {
+		if shown == nil || postedAfter(plan, shown) {
 			shown = plan
 		}
 	}
-	return shown, nil
+	return shown
 }
 
-// showsTheSameChangeAs reports whether plan is an earlier, shown plan of the
-// change current plans: made for the same head of the same PR, against the same
-// database, environment and rollout member, narrowed the same way, and
-// rendered in a comment that posted.
+// postedAfter reports whether plan's comment began posting after other's,
+// taking the later-stored plan when both began at the same instant.
+func postedAfter(plan, other *storage.Plan) bool {
+	if plan.PostingAt.Equal(*other.PostingAt) {
+		return plan.ID > other.ID
+	}
+	return plan.PostingAt.After(*other.PostingAt)
+}
+
+// publicationUnrecorded reports whether the plan's comment began posting but
+// was never recorded as posted: it is still posting, or it posted and the
+// record failed. Whether the PR shows this plan is then unknown.
+func publicationUnrecorded(plan *storage.Plan) bool {
+	return plan.ShownAt == nil
+}
+
+// showsTheSameChangeAs reports whether plan is an earlier plan of the change
+// current plans, whose comment began posting: made for the same head of the
+// same PR, against the same database, environment and rollout member, and
+// narrowed the same way.
 func showsTheSameChangeAs(plan, current *storage.Plan) bool {
 	return plan.PlanIdentifier != current.PlanIdentifier &&
-		plan.ShownAt != nil &&
+		plan.PostingAt != nil &&
 		plan.ID < current.ID &&
 		plan.HeadSHA != "" && plan.HeadSHA == current.HeadSHA &&
 		plan.PrimaryPlanIdentifier == "" &&

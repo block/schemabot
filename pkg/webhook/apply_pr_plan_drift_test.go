@@ -12,7 +12,7 @@ import (
 )
 
 // An earlier plan shows the same change as the one an automatic apply just
-// made only when its comment posted and it was made for the same head of the
+// made only when its comment began posting and it was made for the same head of the
 // PR, against the same database, environment and rollout member, and narrowed
 // the same way. A plan whose comment never posted is one nobody saw, and a
 // rollout member's plan is not one the PR's comment shows on its own, so
@@ -27,7 +27,9 @@ func TestShowsTheSameChangeAs(t *testing.T) {
 		plan := *current
 		plan.ID = 10
 		plan.PlanIdentifier = "plan_pr"
+		postingAt := time.Date(2026, 11, 30, 1, 40, 59, 0, time.UTC)
 		shownAt := time.Date(2026, 11, 30, 1, 41, 0, 0, time.UTC)
+		plan.PostingAt = &postingAt
 		plan.ShownAt = &shownAt
 		if edit != nil {
 			edit(&plan)
@@ -38,7 +40,7 @@ func TestShowsTheSameChangeAs(t *testing.T) {
 	assert.True(t, showsTheSameChangeAs(earlier(nil), current))
 	for name, edit := range map[string]func(*storage.Plan){
 		"the same plan":          func(p *storage.Plan) { p.PlanIdentifier = current.PlanIdentifier },
-		"never shown":            func(p *storage.Plan) { p.ShownAt = nil },
+		"never posted":           func(p *storage.Plan) { p.PostingAt, p.ShownAt = nil, nil },
 		"a later plan":           func(p *storage.Plan) { p.ID = 30 },
 		"another head":           func(p *storage.Plan) { p.HeadSHA = "def456" },
 		"no head":                func(p *storage.Plan) { p.HeadSHA = "" },
@@ -57,6 +59,46 @@ func TestShowsTheSameChangeAs(t *testing.T) {
 	noHead.HeadSHA = ""
 	assert.False(t, showsTheSameChangeAs(earlier(func(p *storage.Plan) { p.HeadSHA = "" }), &noHead),
 		"two plans with no head are not known to show the same change")
+
+	unrecorded := earlier(func(p *storage.Plan) { p.ShownAt = nil })
+	assert.True(t, showsTheSameChangeAs(unrecorded, current),
+		"a plan whose comment began posting counts even when its post was never recorded")
+	assert.True(t, publicationUnrecorded(unrecorded))
+	assert.False(t, publicationUnrecorded(earlier(nil)))
+}
+
+// Two plans of one head can post their comments in the other order from the
+// one they were made in. The PR shows the plan whose comment posted last, so
+// that is the one an automatic apply compares with, whichever was made last.
+// Plans that began posting at the same instant fall back to the later-made one.
+func TestLastPostedPlanOfChangeFollowsPublicationOrder(t *testing.T) {
+	current := &storage.Plan{
+		ID: 30, PlanIdentifier: "plan_apply", HeadSHA: "abc123",
+		Database: "orders", DatabaseType: storage.DatabaseTypeMySQL, Environment: "staging",
+	}
+	posted := func(id int64, identifier string, postingAt time.Time) *storage.Plan {
+		plan := *current
+		plan.ID, plan.PlanIdentifier = id, identifier
+		shownAt := postingAt.Add(time.Second)
+		plan.PostingAt, plan.ShownAt = &postingAt, &shownAt
+		return &plan
+	}
+	at := time.Date(2026, 11, 30, 1, 41, 0, 0, time.UTC)
+	madeFirstPostedLast := posted(10, "plan_made_first", at.Add(2*time.Millisecond))
+	madeLastPostedFirst := posted(20, "plan_made_last", at.Add(time.Millisecond))
+
+	shown := lastPostedPlanOfChange([]*storage.Plan{madeFirstPostedLast, madeLastPostedFirst}, current)
+	require.NotNil(t, shown)
+	assert.Equal(t, "plan_made_first", shown.PlanIdentifier, "the plan whose comment posted last is the one the PR shows")
+
+	sameInstant := posted(20, "plan_made_last", at.Add(2*time.Millisecond))
+	shown = lastPostedPlanOfChange([]*storage.Plan{sameInstant, madeFirstPostedLast}, current)
+	require.NotNil(t, shown)
+	assert.Equal(t, "plan_made_last", shown.PlanIdentifier, "a tie goes to the later-made plan")
+
+	neverPosted := *madeFirstPostedLast
+	neverPosted.PostingAt, neverPosted.ShownAt = nil, nil
+	assert.Nil(t, lastPostedPlanOfChange([]*storage.Plan{&neverPosted}, current), "a plan whose comment never began posting is not one the PR shows")
 }
 
 // The pause names, per table, how the plan the apply would run differs from
