@@ -13,7 +13,7 @@
 // An index tried out in staging and taken back. The apply already ran; the
 // author rolls it back with the --allow-unsafe consent the rollback plan asks
 // for, the check blocks the merge because the pull request still adds the
-// index, and a commit that drops the index from the schema files plus a plan
+// index, and a commit that drops the index and adds a schemabot.yaml nonce, plus a plan,
 // clears it.
 const S=COMMENTS.rollback,clamp=x=>Math.max(0,Math.min(1,x));
 const people={

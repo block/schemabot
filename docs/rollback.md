@@ -20,13 +20,13 @@ and what to do with the pull request afterwards.
 
 | Situation | What to do |
 |---|---|
-| You tried a change in staging and decided against it | Roll it back from the pull request, then drop the change from the schema files. |
-| An apply on an open pull request caused a problem | Roll it back from the pull request, then fix or drop the change. |
+| You tried a change in staging and decided against it | Roll it back from the pull request, then [make the pull request match](#make-the-pull-request-match). |
+| An apply on an open pull request caused a problem | Roll it back from the pull request, then fix the change, or drop it and [make the pull request match](#make-the-pull-request-match). |
 | The pull request has merged | Open a new pull request with the inverse change. |
 | The apply is still running | `stop` or `cancel` it instead; see the [CLI guide](cli.md). |
 | A Vitess apply is still in its revert window | `schemabot revert <apply-id> -e <environment>`; see [Rollback and revert on Vitess](#rollback-and-revert-on-vitess). |
-| A later apply has completed on the same database and environment | Revert the change in the schema files, in the open pull request or a new one. |
-| The apply ran on more than one target | Revert the change in the schema files, then apply. |
+| A later apply has completed on the same database and environment | Revert the change in the schema files and apply that, from a new pull request or from this one with the [nonce edit](#make-the-pull-request-match). |
+| The apply ran on more than one target, or the environment now routes to more than one | Revert the change in the schema files and apply that, as in the row above. |
 
 ### When rollback helps
 
@@ -104,11 +104,8 @@ shows up in the rollback plan too, so read the plan before you confirm it.
    table or an index the apply created. Progress comments follow, as they do
    for an apply.
 4. **Make the pull request match.** The check now blocks the merge, because
-   the pull request still asks for the change. Push a commit that removes the
-   change from the schema files, then comment
-   `schemabot plan -e <environment> -d <database>`. That plan clears the block
-   once the files and the database match, and otherwise lists what still
-   differs.
+   the pull request still asks for the change. See
+   [Make the pull request match](#make-the-pull-request-match).
 
 To back out before you confirm, comment `schemabot unlock`. That drops the
 pinned rollback plan and releases the lock.
@@ -117,6 +114,20 @@ SchemaBot also re-plans other open pull requests for the database once the
 rollback completes, as it does after any apply, so their checks reflect the
 schema the rollback left. [Check runs](check-runs.md#rollback) has the full set
 of check states.
+
+### Make the pull request match
+
+1. Push a commit that removes the change from the schema files.
+2. If the pull request has no other change in the database's schema
+   directory, add or toggle a `# nonce` comment line in its `schemabot.yaml`
+   in the same commit. Without a change in the directory, SchemaBot has
+   nothing to plan for the database, and the plan answers with *Schema Change
+   Reconciliation Required* instead. See
+   [Reconciling drift with a nonce edit](pre-merge-workflow.md#reconciling-drift-with-a-nonce-edit).
+3. Comment `schemabot plan -e <environment> -d <database>`. That plan clears
+   the block once the files and the database match, and otherwise lists what
+   still differs.
+
 
 ## Roll back from the CLI
 
@@ -148,7 +159,11 @@ apply:
 - **ran from this pull request**, when you roll back with a comment.
 - **saved the schema when it was planned.** If it couldn't, the refusal names
   the tables and why.
-- **ran on one target.** A rollback is one plan, made against one target.
+- **ran on one target, in an environment that routes to one target.** A
+  rollback is one plan, made against one target. An apply that reached
+  several targets, an apply narrowed to one of several with `--target`, and
+  any apply in an environment that now routes to several are refused. Revert
+  the change in the schema files and apply that instead.
 
 ## What a rollback doesn't undo
 
@@ -168,8 +183,10 @@ apply:
 
 ## Rollback and revert on Vitess
 
-On Vitess through PlanetScale, an apply keeps a revert window open after
-cutover. While the window is open, `schemabot revert <apply-id> -e <environment>`
-undoes the deploy request inside PlanetScale, without planning a new change.
-Once the window closes, or when you close it with `skip-revert`, a rollback is
-the way to undo it. See [Vitess on PlanetScale](vitess.md).
+On Vitess through PlanetScale, an apply that copies rows keeps a revert window
+open after cutover. While the window is open,
+`schemabot revert <apply-id> -e <environment>` undoes the deploy request inside
+PlanetScale, without planning a new change. Once the window closes, or when you
+close it with `skip-revert`, a rollback is the way to undo it. Instant DDL
+never opens a window, so a rollback is the only way to undo one. See
+[Vitess on PlanetScale](vitess.md).

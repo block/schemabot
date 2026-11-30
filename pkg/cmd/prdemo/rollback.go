@@ -33,7 +33,8 @@ var startedAt = time.Date(2026, 9, 1, 10, 0, 0, 0, time.UTC)
 
 // rollbackScenario is an index tried out in staging and then taken back: the
 // apply already ran, the author rolls it back, and a later commit drops the
-// index from the pull request so the check can pass again.
+// index from the pull request, with a nonce edit so the directory is still
+// planned, so the check can pass again.
 type rollbackScenario struct {
 	Applied       string   `json:"applied"`
 	Rollback      string   `json:"rollback"`
@@ -79,7 +80,7 @@ func rollbackDemo() rollbackScenario {
 		}),
 		Confirm:       "schemabot rollback-confirm -e " + environment + " --allow-unsafe",
 		Summary:       statusComment(rollbackID, dropIndex, state.Apply.Completed, true, true),
-		CommitMessage: "Drop idx_status from orders",
+		CommitMessage: "Drop idx_status and add a nonce to schemabot.yaml",
 		Plan:          "schemabot plan -e " + environment + " -d " + database,
 		PlanNoChanges: templates.RenderPlanComment(templates.PlanCommentData{
 			Database: database, SchemaName: database, Environment: environment, HeadSHA: fixedSHA,
