@@ -1985,7 +1985,9 @@ The server fails startup validation when
 `concurrent_index_max_duration` is a Go duration string and defaults to `24h`.
 It is the build's server-side `statement_timeout`, and the engine's own
 deadline for the recovery of an abandoned leftover that a build runs before
-building. The server refuses zero, negative, and invalid durations at config
+building. A build that runs past it is refused, not retried, since a retry
+would run past the same bound; SchemaBot drops the invalid index the build
+left, and the operator raises the bound and applies again. The server refuses zero, negative, and invalid durations at config
 load, durations below one millisecond (the resolution of `statement_timeout`;
 a shorter value would round to zero on the server and switch the timer off),
 and durations above the largest `statement_timeout` PostgreSQL itself accepts

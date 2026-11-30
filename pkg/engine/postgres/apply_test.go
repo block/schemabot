@@ -1516,6 +1516,10 @@ func sweepRefusalLeads(t *testing.T, fixture identifierFixture) {
 			pastFirstStep: true, namesIndex: true},
 		"invalid index the rows violate, another build now holds the name": {cause: failedDataFaultDrop(widest, executor.ErrInvalidIndexBuildInFlight),
 			pastFirstStep: true, namesIndex: true},
+		"invalid index the bound ended, left quarantined": {cause: quarantinedBoundOverrunLeftover(widest),
+			pastFirstStep: true, namesIndex: true},
+		"invalid index the bound ended, drop failed after quarantining it": {cause: failedBoundOverrunDrop(widest),
+			pastFirstStep: true, namesIndex: true},
 		"invalid index the rows violate, not proven its own": {cause: &executor.InvalidIndexError{Schema: widest, Index: widest, Table: widest,
 			Build: &pgconn.PgError{Code: "23505"}, Cleanup: executor.ErrAbandonmentUnproven},
 			pastFirstStep: true, namesIndex: true},
@@ -4215,7 +4219,7 @@ func TestRecoveryFailureDetailNamesTheAbandonedIndex(t *testing.T) {
 	t.Run("a rebuild that fails on the table's rows keeps its own detail unprefixed", func(t *testing.T) {
 		rows := &executor.InvalidIndexError{Schema: "public", Index: "orders_ref_idx", Table: "orders",
 			Build: &pgconn.PgError{Code: "23505"}, Cleanup: executor.ErrBuildLeftInvalidIndex}
-		err := wrap(&dataFaultIndexCleanupError{err: rows, verdict: rows, cleaned: true,
+		err := wrap(&ownLeftoverCleanupError{err: rows, verdict: rows, cleaned: true,
 			dropped: []executor.DroppedIndex{{Schema: "public", Index: "pgsprite_abandoned_42", IndexOID: 42}}})
 		r := classifyRefusal(err, "orders")
 		require.NotNil(t, r)
@@ -4838,15 +4842,15 @@ func TestTableTooLargeRefusalReadsInBinaryUnits(t *testing.T) {
 func quarantinedDataFaultLeftover(name string) error {
 	verdict := &executor.InvalidIndexError{Schema: name, Index: name, Table: name,
 		Build: &pgconn.PgError{Code: "23505"}, Cleanup: executor.ErrBuildLeftInvalidIndex}
-	return &dataFaultIndexCleanupError{err: verdict, verdict: verdict, cleaned: true,
+	return &ownLeftoverCleanupError{err: verdict, verdict: verdict, cleaned: true,
 		skipped: []executor.QuarantinedIndex{{Schema: name, Index: "pgsprite_abandoned_42", IndexOID: 42}}}
 }
 
 // mixedDataFaultSweep is quarantinedDataFaultLeftover where the sweep also
 // dropped another entry, so the wording cannot say which one was the build's.
 func mixedDataFaultSweep(name string) error {
-	cleanup := func() *dataFaultIndexCleanupError {
-		target := &dataFaultIndexCleanupError{}
+	cleanup := func() *ownLeftoverCleanupError {
+		target := &ownLeftoverCleanupError{}
 		_ = errors.As(quarantinedDataFaultLeftover(name), &target)
 		return target
 	}()
@@ -4854,12 +4858,37 @@ func mixedDataFaultSweep(name string) error {
 	return cleanup
 }
 
+// quarantinedBoundOverrunLeftover is a build the bound's statement timeout
+// ended whose invalid leftover the cleanup quarantined but the server would
+// not drop concurrently, the longest bound-overrun wording, with every
+// identifier set to name.
+func quarantinedBoundOverrunLeftover(name string) error {
+	verdict := boundOverrunVerdict(name)
+	return &ownLeftoverCleanupError{err: verdict, verdict: verdict, cleaned: true,
+		skipped: []executor.QuarantinedIndex{{Schema: name, Index: "pgsprite_abandoned_42", IndexOID: 42}}}
+}
+
+// failedBoundOverrunDrop is a build the bound's statement timeout ended whose
+// cleanup quarantined the leftover under name and then failed to drop it.
+func failedBoundOverrunDrop(name string) error {
+	verdict := boundOverrunVerdict(name)
+	return &ownLeftoverCleanupError{err: verdict, verdict: verdict,
+		existing: &executor.InvalidIndexError{Schema: name, Index: name, Table: name, Cleanup: executor.ErrInvalidIndexBuilderUnobservable}}
+}
+
+// boundOverrunVerdict is the verdict of a build on table name that the
+// bound's statement timeout ended, leaving its own invalid index.
+func boundOverrunVerdict(name string) *executor.InvalidIndexError {
+	return &executor.InvalidIndexError{Schema: name, Index: name, Table: name,
+		Build: &executor.BudgetError{Cause: executor.CauseStatement, Budget: 36 * time.Hour}, Cleanup: executor.ErrBuildLeftInvalidIndex}
+}
+
 // failedDataFaultDrop is a unique build that failed on duplicate rows whose
 // cleanup quarantined the leftover under name and then failed to drop it.
 func failedDataFaultDrop(name string, found error) error {
 	verdict := &executor.InvalidIndexError{Schema: name, Index: name, Table: name,
 		Build: &pgconn.PgError{Code: "23505"}, Cleanup: executor.ErrBuildLeftInvalidIndex}
-	return &dataFaultIndexCleanupError{err: verdict, verdict: verdict,
+	return &ownLeftoverCleanupError{err: verdict, verdict: verdict,
 		existing: &executor.InvalidIndexError{Schema: name, Index: name, Table: name, Cleanup: found}}
 }
 
@@ -5042,7 +5071,98 @@ func TestBuildIndexConcurrentlyDropsTheIndexADataFaultLeft(t *testing.T) {
 			assert.Equal(t, executor.ConcurrentBudget{CallerOwned: true}, calls.drop[0].budget)
 			assert.NoError(t, calls.drop[0].ctxErr)
 			require.True(t, calls.drop[0].hasDeadline)
-			assert.WithinDuration(t, before.Add(dataFaultIndexCleanupBound), calls.drop[0].deadline, time.Second)
+			assert.WithinDuration(t, before.Add(ownLeftoverCleanupBound), calls.drop[0].deadline, time.Second)
 		})
 	}
+}
+
+// A build that runs past the bound is ended by the server's statement
+// timeout and leaves its own invalid index, which PostgreSQL goes on
+// maintaining on every write. A retry would rebuild under the same bound and
+// run past it again, so the engine drops the leftover through pg-sprite's
+// proven drop, detached from the apply under its own bound, and refuses the
+// apply with the option to raise, saying what became of the leftover.
+func TestBuildIndexConcurrentlyRefusesABuildTheBoundEnded(t *testing.T) {
+	const bound = time.Hour
+	ranPast := &executor.BudgetError{Cause: executor.CauseStatement, Budget: bound}
+	own := &executor.InvalidIndexError{Schema: "public", Index: "users_email_idx", Table: "users",
+		Build: ranPast, Cleanup: executor.ErrBuildLeftInvalidIndex}
+	const notBuilt = `index "public"."users_email_idx" was not built within postgres.concurrent_index_max_duration (1h0m0s), `
+	for name, tc := range map[string]struct {
+		drop   dropScript
+		detail string
+	}{
+		"dropped": {
+			drop:   droppedOneIndex,
+			detail: notBuilt + `and its invalid leftover was dropped; raise postgres.concurrent_index_max_duration, then re-run`,
+		},
+		"already gone": {
+			drop:   droppedNothing,
+			detail: notBuilt + `and its invalid leftover was already gone; raise postgres.concurrent_index_max_duration, then re-run`,
+		},
+		"stepped over older debris": {
+			drop: func() (executor.IndexRecoveryReport, error) {
+				return executor.IndexRecoveryReport{Skipped: []executor.QuarantinedIndex{
+					{Schema: "public", Index: "pgsprite_abandoned_42", IndexOID: 42}}}, nil
+			},
+			detail: notBuilt + `and older invalid indexes stay quarantined; an operator must drop them, named "public"."pgsprite_abandoned_42", ` +
+				`since the server refuses to drop them concurrently (see the PostgreSQL invalid-index recovery guidance), then raise postgres.concurrent_index_max_duration and re-run`,
+		},
+		"drop failed after quarantining the leftover": {
+			drop: dropFailed(&executor.InvalidIndexError{Schema: "public", Index: "pgsprite_abandoned_42", Table: "users",
+				Cleanup: executor.ErrInvalidIndexBuilderUnobservable}),
+			detail: notBuilt + `and its invalid leftover is still checked on every write; an operator must drop it, named "public"."pgsprite_abandoned_42" ` +
+				`(see the PostgreSQL invalid-index recovery guidance), then raise postgres.concurrent_index_max_duration and re-run`,
+		},
+		"another build now holds the name": {
+			drop: dropFailed(&executor.InvalidIndexError{Schema: "public", Index: "users_email_idx", Table: "users",
+				BuilderPID: 7, Cleanup: executor.ErrInvalidIndexBuildInFlight}),
+			detail: notBuilt + `and another build now holds the name; raise postgres.concurrent_index_max_duration, then re-run once that build ends; ` +
+				`leave its index, "public"."users_email_idx", alone`,
+		},
+		"drop failed without saying where the leftover is": {
+			drop: dropFailed(errors.New("lock not granted")),
+			detail: notBuilt + `and its invalid leftover is still checked on every write; an operator must drop it, under this name or a pgsprite_abandoned_<oid> name ` +
+				`(see the PostgreSQL invalid-index recovery guidance), then raise postgres.concurrent_index_max_duration and re-run`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			calls := scriptConcurrentIndex(t, func() error { return own }, func() error {
+				return errors.New("no rebuild is expected")
+			}, tc.drop)
+
+			before := time.Now()
+			err := buildIndexConcurrently(t.Context(), nil, concurrentIndexChange(bound), newTestTracker(t), slog.New(slog.DiscardHandler))
+
+			require.Error(t, err)
+			assert.Empty(t, calls.rebuild)
+			r := classifyRefusal(err, "users")
+			require.NotNil(t, r, "a build the bound ended is refused, not retried under the same bound")
+			assert.Equal(t, "concurrent-index-bound-exceeded", r.reason)
+			assert.Equal(t, tc.detail, r.detail)
+			require.Len(t, calls.drop, 1)
+			assert.Equal(t, concurrentIndexDDL, calls.drop[0].sql)
+			assert.Equal(t, executor.ConcurrentBudget{CallerOwned: true}, calls.drop[0].budget)
+			require.True(t, calls.drop[0].hasDeadline)
+			assert.WithinDuration(t, before.Add(ownLeftoverCleanupBound), calls.drop[0].deadline, time.Second)
+		})
+	}
+}
+
+// A leftover the bound ended on a table other than the change's own, such as
+// one leaf of a partitioned build, is not this build's to drop: the engine
+// leaves it, and the failure stays retryable so the retry recovers it.
+func TestBuildIndexConcurrentlyLeavesABoundLeftoverOnAnotherTable(t *testing.T) {
+	leaf := &executor.InvalidIndexError{Schema: "public", Index: "users_2026_email_idx", Table: "users_2026",
+		Build: &executor.BudgetError{Cause: executor.CauseStatement, Budget: time.Hour}, Cleanup: executor.ErrBuildLeftInvalidIndex}
+	calls := scriptConcurrentIndex(t, func() error { return leaf }, func() error {
+		return errors.New("no rebuild is expected")
+	})
+
+	err := buildIndexConcurrently(t.Context(), nil, concurrentIndexChange(time.Hour), newTestTracker(t), slog.New(slog.DiscardHandler))
+
+	require.Error(t, err)
+	assert.Empty(t, calls.drop)
+	assert.Nil(t, classifyRefusal(err, "users"))
+	assert.Contains(t, invalidIndexDetail(leaf), "the retry removes it and rebuilds the index under the same bound")
 }

@@ -2426,13 +2426,13 @@ func TestEngineCancelConcurrentIndexBuildWithoutABackendSignal(t *testing.T) {
 
 // TestEngineApplyConcurrentIndexBoundEndsTheBuild proves the configured
 // bound is what governs a concurrent build on the target: a build that
-// cannot finish inside it is ended by the server, the apply fails, and the
-// operator detail names the option and the bound the build ran past, so the
-// operator's next step is to raise it. Whether the cancelled build left its
-// own invalid index behind (retryable, the retry recovers it) or nothing at
-// all (refused, since retrying unchanged spends the same bound again)
-// depends on how far the build got before the timer fired; both surfaces
-// carry the option, so the assertion holds on either.
+// cannot finish inside it is ended by the server and the apply is refused,
+// since retrying unchanged would spend the same bound again. The operator
+// detail names the option and the bound the build ran past, so the
+// operator's next step is to raise it. Whether the build got far enough to
+// leave its own invalid index depends on when the timer fired; when it did,
+// the engine drops that leftover before it refuses, so the table carries no
+// invalid index either way.
 func TestEngineApplyConcurrentIndexBoundEndsTheBuild(t *testing.T) {
 	dsn, db := testutil.StartSharedPostgres(t, "index_bound_test")
 	_, err := db.ExecContext(t.Context(), "CREATE TABLE public.users (id bigint PRIMARY KEY, email text)")
@@ -2450,14 +2450,16 @@ func TestEngineApplyConcurrentIndexBoundEndsTheBuild(t *testing.T) {
 	require.NoError(t, err)
 	progress := awaitPostgresProgress(t, eng, "users")
 	require.Equal(t, engine.StateFailed, progress.State, "progress: %+v", progress)
+	assert.Equal(t, "refused", progress.Metadata["phase"])
+	assert.False(t, progress.Retryable, "a retry would run past the same bound")
 	assert.Contains(t, progress.ErrorMessage, "postgres.concurrent_index_max_duration (1ms)")
 	assert.Contains(t, progress.ErrorMessage, "raise postgres.concurrent_index_max_duration")
 
-	var valid bool
+	var indexes int
 	err = db.QueryRowContext(t.Context(),
-		`SELECT coalesce(bool_and(i.indisvalid), false) FROM pg_index i WHERE i.indexrelid = to_regclass('public.users_email_idx')`).Scan(&valid)
+		`SELECT count(*) FROM pg_index WHERE indrelid = 'public.users'::regclass AND indexrelid <> 'public.users_pkey'::regclass`).Scan(&indexes)
 	require.NoError(t, err)
-	assert.False(t, valid, "a build the bound ended must not leave a valid index the drive reported as failed")
+	assert.Zero(t, indexes, "a build the bound ended leaves no index, valid or invalid, on the table")
 }
 
 // TestEngineApplyPartitionedParentConcurrentIndexRefusal proves the
