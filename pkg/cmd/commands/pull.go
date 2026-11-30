@@ -94,6 +94,7 @@ func filterPullSchemaTables(resp *apitypes.PullSchemaResponse, filter string) er
 	needle := strings.ToLower(filter)
 	matched := make(map[string]map[string]string, len(resp.Namespaces))
 	matchedSkipped := make(map[string][]apitypes.SkippedTable, len(resp.Namespaces))
+	matchedLeftOut := make(map[string][]apitypes.LeftOutIndex, len(resp.Namespaces))
 	var kept int32
 	var keptSkipped int
 	for name, ns := range resp.Namespaces {
@@ -111,6 +112,11 @@ func filterPullSchemaTables(resp *apitypes.PullSchemaResponse, filter string) er
 			}
 		}
 		keptSkipped += len(matchedSkipped[name])
+		for _, ix := range ns.LeftOutIndexes {
+			if strings.Contains(strings.ToLower(ix.Table), needle) {
+				matchedLeftOut[name] = append(matchedLeftOut[name], ix)
+			}
+		}
 	}
 	if kept == 0 && keptSkipped == 0 {
 		return errNoTableMatches(resp, filter)
@@ -123,6 +129,7 @@ func filterPullSchemaTables(resp *apitypes.PullSchemaResponse, filter string) er
 		}
 		ns.Tables = keptTables
 		ns.SkippedTables = matchedSkipped[name]
+		ns.LeftOutIndexes = matchedLeftOut[name]
 		ns.Artifacts = nil
 		ns.EnumTypes = nil
 		if ns.NamespaceCatalog != nil {

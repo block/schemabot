@@ -150,6 +150,9 @@ type onboardWritePlan struct {
 	// skipped names the live tables the pull skipped because schema files
 	// cannot describe them. Each is also in exclusions' ignore_tables.
 	skipped []skippedTableGroup
+	// leftOut names the live indexes the files leave out because the table
+	// does not deliver them, each with its fix.
+	leftOut []initLeftOutIndex
 }
 
 // preservedExclusions returns the ignore_namespaces, ignore_tables and
@@ -389,6 +392,7 @@ func buildOnboardWritePlan(schemaRoot string, resp *apitypes.PullSchemaResponse,
 		exclusions:      exclusions,
 		withheld:        withheldGroups,
 		skipped:         skipped,
+		leftOut:         initLeftOutIndexes(resp),
 	}, nil
 }
 
@@ -664,6 +668,9 @@ func (p *onboardWritePlan) printExclusionDisclosure() {
 	templates.WriteExemptTables(p.withheld)
 	for _, group := range p.skipped {
 		templates.WriteOnboardSkippedTables(group.Namespace, group.Tables)
+	}
+	if summary := initLeftOutSummary(p.leftOut); summary != "" {
+		fmt.Print("\n" + summary)
 	}
 }
 

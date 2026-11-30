@@ -798,6 +798,14 @@ type Setting struct {
 // shares the settings table, not configuration an operator chooses.
 const WebhookReconcileScanCursorSettingKeyPrefix = "webhook_reconcile_scan_cursor:"
 
+// MergeGateSweepFloorSettingKey names the settings row that holds the merge
+// gate sweep floor: the time the merge gate first ran on this deployment. The
+// sweep backfills merge gate requests only for applies that completed at or
+// after it, so the first boot never re-plans sibling PRs for applies that
+// finished before the merge gate existed. The merge gate writes it once and
+// never moves it; it is component state, not configuration.
+const MergeGateSweepFloorSettingKey = "merge_gate_sweep_floor"
+
 // MaxSettingKeyBytes is the longest settings key storage keeps whole. It is
 // the width of the setting_key column (varchar(255)) in pkg/schema/mysql and
 // pkg/schema/postgres. A key that passes IsPrintableASCIISettingKey takes one
@@ -814,11 +822,11 @@ const MaxSettingValueBytes = 65535
 // IsComponentStateSettingKey reports whether key names a row a component
 // keeps for its own state rather than an operator setting. The settings
 // listing leaves such rows out so it shows only what an operator can act on;
-// fetching one by key still works, for inspection. Component-state keys carry
-// a repository name, so they contain a slash and travel percent-encoded on
-// the settings path.
+// fetching one by key still works, for inspection. Scan cursor keys carry a
+// repository name, so they contain a slash and travel percent-encoded on the
+// settings path.
 //
-// The prefix matches in any letter case. Storage decides which row a key
+// The prefix and the merge gate sweep floor key match in any letter case. Storage decides which row a key
 // names with its own text comparison, and a dialect whose comparison ignores
 // letter case stores "WEBHOOK_RECONCILE_SCAN_CURSOR:octo/payments" in the
 // reconciler's row. A dialect that compares keys exactly would keep that
@@ -829,7 +837,9 @@ const MaxSettingValueBytes = 65535
 // a caller deciding whether to write a key checks IsPrintableASCIISettingKey
 // first, and among such keys letter case is the only difference left.
 func IsComponentStateSettingKey(key string) bool {
-	return strings.HasPrefix(strings.ToLower(key), WebhookReconcileScanCursorSettingKeyPrefix)
+	lower := strings.ToLower(key)
+	return strings.HasPrefix(lower, WebhookReconcileScanCursorSettingKeyPrefix) ||
+		lower == MergeGateSweepFloorSettingKey
 }
 
 // IsPrintableASCIISettingKey reports whether key is made only of printable

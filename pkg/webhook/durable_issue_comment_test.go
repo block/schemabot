@@ -150,6 +150,7 @@ func TestDurableIssueCommentCommandQueuesAndAcks(t *testing.T) {
 		{name: "apply-confirm", comment: "schemabot apply-confirm -e production", message: "apply-confirm queued"},
 		{name: "unlock", comment: "schemabot unlock", message: "unlock queued"},
 		{name: "rollback", comment: "schemabot rollback apply_123 -e production", message: "rollback queued"},
+		{name: "rollback-confirm", comment: "schemabot rollback-confirm -e production", message: "rollback-confirm queued"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

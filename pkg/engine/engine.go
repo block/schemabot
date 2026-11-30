@@ -928,9 +928,10 @@ type TableChange struct {
 	// engine that does not report it.
 	CollationChanges []CollationChange
 	// Notes are facts about running this change that its DDL does not show,
-	// for a reviewer to read beside it, each one a short sentence. Display
-	// only: nothing gates on them. Empty for most changes, and for an engine
-	// that does not report any.
+	// for a reviewer to read beside it. Each note is one callout: its first
+	// line is a short sentence, and each later line, after a line feed, is a
+	// detail of it. Display only: nothing gates on them. Empty for most
+	// changes, and for an engine that does not report any.
 	Notes []string
 	// Metadata carries what the engine recorded about this change at plan
 	// time and needs back at apply time, keyed by names the engine owns. The

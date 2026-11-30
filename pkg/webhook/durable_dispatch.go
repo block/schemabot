@@ -16,6 +16,7 @@ import (
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/metrics"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
 const (
@@ -808,6 +809,14 @@ func (h *Handler) postDurableCommandTerminalComment(event *storage.WebhookEvent,
 		h.postCommandError(repo, pr, installationID, result.Action, result.Environment, requestedBy,
 			"SchemaBot could not complete this command after retrying, because it could not reach the "+service+". "+
 				"Comment the command again once "+healthy+" is healthy; the SchemaBot server logs have the cause.")
+		return
+	}
+	// A rollback-confirm that had nothing to roll back but could not release
+	// the lock leaves applies on the database blocked, so the answer names the
+	// held lock and how to release it, as the synchronous path does.
+	if held, ok := errors.AsType[*rollbackConfirmLockHeldError](processErr); ok {
+		h.postComment(repo, pr, installationID,
+			templates.RenderRollbackAlreadyRolledBackLockHeld(held.database, held.environment, held.lockOwner, h.deploymentTenant()))
 		return
 	}
 	// The answer is the line SchemaBot shows for the error, never the wrapped
