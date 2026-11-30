@@ -78,7 +78,7 @@ func PreviewCommentPlanIgnoredNamespaces() string {
 
 // PreviewCommentPlanWhoCanApply renders a sample auto-plan on a deployment
 // that turns on PR command authorization, for a PR whose author may not run
-// the apply, so it lists who can under the apply command.
+// the apply, so it says so under its heading and lists who can.
 func PreviewCommentPlanWhoCanApply() string {
 	data := previewPlanData()
 	data.RequestedBy = ""
@@ -86,6 +86,7 @@ func PreviewCommentPlanWhoCanApply() string {
 	data.ApplyAuthorization = &ApplyAuthorizationData{
 		OperatorPrincipals: []string{"acme/testapp-operators"},
 		OtherPrincipals:    []string{"acme/db-admins", "jdoe"},
+		DeniedReader:       "octocat",
 	}
 	return RenderPlanComment(data)
 }
@@ -145,8 +146,73 @@ func PreviewCommentPlanRollbackBlockers() string {
 			Namespace: "app",
 			Tables: []RollbackBlockerData{{
 				Table:  "orders",
-				Reason: "holds a foreign key added NOT VALID, which a schema file cannot declare",
+				Reason: "foreign keys are not supported in desired row security",
 			}},
+		}},
+	})
+}
+
+// PreviewCommentPlanCatalogOnly renders a PostgreSQL plan on a large table
+// where one statement only touches the catalog and the other builds an index.
+// The label above the first tells the reviewer its cost does not grow with
+// the table; the second carries no label, so the reviewer can see which one
+// is the expensive step.
+func PreviewCommentPlanCatalogOnly() string {
+	add := "ALTER TABLE app.orders ADD COLUMN note text;"
+	index := "CREATE INDEX CONCURRENTLY orders_note_idx ON app.orders (note);"
+	return RenderPlanComment(PlanCommentData{
+		Database: "testapp", SchemaName: "app", Environment: "staging",
+		HeadSHA: previewHeadSHA, Repository: previewRepository, RequestedBy: previewRequestedBy,
+		DatabaseType: "postgres",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:    "app",
+			Statements:  []string{add, index},
+			CatalogOnly: map[string]bool{add: true},
+		}},
+	})
+}
+
+// PreviewCommentPlanInvalidIndexRebuild renders a PostgreSQL plan that
+// declares a unique index whose live copy a failed concurrent build left
+// invalid. The notes above the create tell the reviewer it replaces the
+// invalid entry rather than adding a new index, and that the build fails
+// while names repeat.
+func PreviewCommentPlanInvalidIndexRebuild() string {
+	create := "CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON app.events (name);"
+	return RenderPlanComment(PlanCommentData{
+		Database: "testapp", SchemaName: "app", Environment: "staging",
+		HeadSHA: previewHeadSHA, Repository: previewRepository, RequestedBy: previewRequestedBy,
+		DatabaseType: "postgres",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "app",
+			Statements: []string{create},
+			Notes: map[string][]string{create: {
+				"Rebuilds invalid index `app.events_name_key`:\n" +
+					"Once no build is running on it, the apply drops the invalid copy and builds it again.\n" +
+					"The build fails while rows repeat its key (`name`).",
+			}},
+		}},
+	})
+}
+
+// PreviewCommentPlanEnumLabels renders a PostgreSQL plan that adds two labels
+// to an enum type. The note beneath each step says a rollback keeps the label,
+// since PostgreSQL cannot remove one, so nobody applies it expecting a
+// rollback to undo it.
+func PreviewCommentPlanEnumLabels() string {
+	meh := "ALTER TYPE app.mood ADD VALUE 'meh' BEFORE 'ok';"
+	happy := "ALTER TYPE app.mood ADD VALUE 'happy';"
+	return RenderPlanComment(PlanCommentData{
+		Database: "testapp", SchemaName: "app", Environment: "staging",
+		HeadSHA: previewHeadSHA, Repository: previewRepository, RequestedBy: previewRequestedBy,
+		DatabaseType: "postgres",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "app",
+			Statements: []string{meh, happy},
+			Notes: map[string][]string{
+				meh:   {presentation.RollbackKeepsLabelNote("`'meh'`", "`mood`")},
+				happy: {presentation.RollbackKeepsLabelNote("`'happy'`", "`mood`")},
+			},
 		}},
 	})
 }
@@ -446,10 +512,10 @@ func PreviewCommentPlanBlocked() string {
 				},
 			},
 		},
-		BlockedChanges: []BlockedChangeData{
-			{Table: "users", Reason: "dropping primary key is not supported"},
-			{Table: "orders", Reason: "adding foreign key constraints is not supported"},
-		},
+		BlockedChanges: previewBlockedChanges(
+			previewBlockedChange("users", "dropping primary key is not supported"),
+			previewBlockedChange("orders", "adding foreign key constraints is not supported"),
+		),
 	})
 }
 
@@ -476,12 +542,10 @@ func PreviewCommentPlanBlockedPostgres() string {
 				},
 			},
 		},
-		BlockedChanges: []BlockedChangeData{
-			{Table: "users", Reason: engine.JoinBlockedCauses([]string{
-				`statement for table "users" adds a column together with a constraint, which builds or checks the constraint while the table is locked; add the column without the constraint and apply it, then add the constraint with a name as its own change`,
-				`statement for table "users": table size 2147483648 bytes exceeds the 1073741824-byte threshold for an optimistic attempt; this threshold is SchemaBot's ceiling for a native-safe apply, not a PostgreSQL limit`,
-			})},
-		},
+		BlockedChanges: previewBlockedChanges(previewBlockedChange("users", engine.JoinBlockedCauses([]string{
+			`statement for table "users": adds a column together with a constraint, which builds or checks the constraint while the table is locked; add the column without the constraint and apply it, then add the constraint with a name as its own change`,
+			`statement for table "users": the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again`,
+		}))),
 	})
 }
 
@@ -879,12 +943,10 @@ func PreviewCommentApplyBlockedRejected() string {
 				},
 			},
 		},
-		BlockedChanges: []BlockedChangeData{
-			{Table: "users", Reason: engine.JoinBlockedCauses([]string{
-				`statement for table "users" adds a column together with a constraint, which builds or checks the constraint while the table is locked; add the column without the constraint and apply it, then add the constraint with a name as its own change`,
-				`statement for table "users": table size 2147483648 bytes exceeds the 1073741824-byte threshold for an optimistic attempt; this threshold is SchemaBot's ceiling for a native-safe apply, not a PostgreSQL limit`,
-			})},
-		},
+		BlockedChanges: previewBlockedChanges(previewBlockedChange("users", engine.JoinBlockedCauses([]string{
+			`statement for table "users": adds a column together with a constraint, which builds or checks the constraint while the table is locked; add the column without the constraint and apply it, then add the constraint with a name as its own change`,
+			`statement for table "users": the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again`,
+		}))),
 	})
 }
 
@@ -2787,19 +2849,19 @@ func PreviewCommentMultiEnvPlanRefusedStatements() string {
 				{
 					File:      "testapp/accounts.sql",
 					Line:      7,
-					Message:   "SchemaBot doesn't manage comments. Remove the COMMENT statement from this file and set the comment on the database directly.",
+					Message:   "SchemaBot doesn't manage this comment. Remove the statement from the file, and manage the comment outside SchemaBot.",
 					Statement: "COMMENT ON TABLE accounts IS 'People who can place orders'",
 				},
 				{
 					File:      "testapp/orders.sql",
 					Line:      12,
-					Message:   "SchemaBot doesn't manage functions. Create set_updated_at() outside SchemaBot and remove it from this file.",
+					Message:   "SchemaBot doesn't manage this function. Remove the statement from the file, and manage the function outside SchemaBot.",
 					Statement: "CREATE FUNCTION set_updated_at() RETURNS trigger AS $$\nBEGIN\n  NEW.updated_at := now();\n  RETURN NEW;\nEND;\n$$ LANGUAGE plpgsql",
 				},
 				{
 					File:      "testapp/orders.sql",
 					Line:      19,
-					Message:   "SchemaBot doesn't manage triggers. Create orders_updated_at outside SchemaBot and remove it from this file.",
+					Message:   "SchemaBot doesn't manage this trigger. Remove the statement from the file, and manage the trigger outside SchemaBot.",
 					Statement: "CREATE TRIGGER orders_updated_at BEFORE UPDATE ON orders\n  FOR EACH ROW EXECUTE FUNCTION set_updated_at()",
 				},
 			}},
@@ -4043,6 +4105,24 @@ func PreviewCommentRollbackOfRolloutUnsupported() string {
 	})
 }
 
+// PreviewCommentRollbackBlockedMergedPR renders the refusal of a rollback
+// command from a merged PR that holds no lock on the database.
+func PreviewCommentRollbackBlockedMergedPR() string {
+	return RenderRollbackBlockedMergedPR("staging", previewRequestedBy, "orders", "", RollbackLockHintNone)
+}
+
+// PreviewCommentRollbackBlockedMergedPRLockHeld renders the refusal of a
+// rollback command from a merged PR that still holds the database lock.
+func PreviewCommentRollbackBlockedMergedPRLockHeld() string {
+	return RenderRollbackBlockedMergedPR("staging", previewRequestedBy, "orders", "", RollbackLockHintHeld)
+}
+
+// PreviewCommentRollbackBlockedMergedPRLockUnknown renders the refusal of a
+// rollback command from a merged PR when the database lock could not be read.
+func PreviewCommentRollbackBlockedMergedPRLockUnknown() string {
+	return RenderRollbackBlockedMergedPR("staging", previewRequestedBy, "orders", "", RollbackLockHintUnknown)
+}
+
 // PreviewCommentRollbackSummaryCompleted renders the terminal summary for a
 // completed rollback apply — announced as a rollback, never as an applied
 // schema change.
@@ -4050,6 +4130,20 @@ func PreviewCommentRollbackSummaryCompleted() string {
 	data := sampleSummaryData(state.Apply.Completed, sampleRollbackTables(state.Task.Completed))
 	data.Rollback = true
 	return RenderApplySummaryComment(data)
+}
+
+// PreviewCommentRollbackNothingElse renders the reply to a rollback of an
+// apply that only added enum labels. The rollback cannot remove them, so the
+// reply names them rather than saying the schema matches its state before
+// the apply.
+func PreviewCommentRollbackNothingElse() string {
+	return RenderRollbackNothingToDo("testapp", "staging", "apply_8c2f4e1a", "schemabot", RollbackKeptData{
+		Changes: []*apitypes.RollbackKeptChange{
+			{Namespace: "app", Name: "mood", DDL: "ALTER TYPE app.mood ADD VALUE 'meh' BEFORE 'ok'", Label: "'meh'"},
+			{Namespace: "app", Name: "mood", DDL: "ALTER TYPE app.mood ADD VALUE 'happy'", Label: "'happy'"},
+		},
+		PlanID: "plan_5d9e3b7c",
+	})
 }
 
 // sampleRollbackPlanUnsafeData is a rollback plan for a PR whose apply added
@@ -4078,6 +4172,68 @@ func sampleRollbackPlanUnsafeData() PlanCommentData {
 // consent its confirmation takes.
 func PreviewCommentRollbackPlanUnsafe() string {
 	return RenderRollbackPlanComment(sampleRollbackPlanUnsafeData())
+}
+
+// PreviewCommentRollbackPlanDirect renders a rollback plan comment whose
+// reverse statement runs as direct execution, disclosing it on the comment
+// rollback-confirm acts on.
+func PreviewCommentRollbackPlanDirect() string {
+	return RenderRollbackPlanComment(PlanCommentData{
+		Database:     "testapp",
+		Environment:  "staging",
+		RequestedBy:  previewRequestedBy,
+		IsMySQL:      true,
+		DatabaseType: "mysql",
+		ApplyID:      "apply_8c2f4e1a",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "testapp",
+			Statements: []string{"ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`)"},
+		}},
+		DirectChanges: []DirectChangeData{
+			{Table: "users", Reason: "the table has ~1,240 rows"},
+		},
+	})
+}
+
+// PreviewCommentRollbackPlanLeavesTablesAlone renders a rollback plan comment
+// for an apply that added an index to users, where a column was added to
+// orders outside SchemaBot since: the rollback drops only the index and names
+// orders as a table it leaves as it is.
+func PreviewCommentRollbackPlanLeavesTablesAlone() string {
+	return RenderRollbackPlanComment(PlanCommentData{
+		Database:     "testapp",
+		Environment:  "staging",
+		RequestedBy:  previewRequestedBy,
+		IsMySQL:      true,
+		DatabaseType: "mysql",
+		ApplyID:      "apply_8c2f4e1a",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "testapp",
+			Statements: []string{"ALTER TABLE `users` DROP INDEX `idx_email`"},
+		}},
+		RollbackKeeps: RollbackKeptData{LeftAlone: []*apitypes.RollbackLeftTable{{Namespace: "testapp", Name: "orders"}}},
+	})
+}
+
+// PreviewCommentRollbackBlockedRejected renders the rejection posted when a
+// rollback's reverse plan contains a statement the engine refuses: the table
+// grew past the direct execution bound since the apply ran, so restoring its
+// composite primary key can run neither directly nor through Spirit.
+func PreviewCommentRollbackBlockedRejected() string {
+	return RenderBlockedChangesRollbackRejected(PlanCommentData{
+		Database:     "testapp",
+		Environment:  "staging",
+		RequestedBy:  previewRequestedBy,
+		IsMySQL:      true,
+		DatabaseType: "mysql",
+		ApplyID:      "apply_8c2f4e1a",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "testapp",
+			Statements: []string{"ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`, `tenant_id`)"},
+		}},
+		BlockedChanges: previewBlockedChanges(previewBlockedChange("users",
+			"Spirit cannot change a primary key, and the table has ~48,200 rows, over the 10,000 row bound for direct execution")),
+	})
 }
 
 // PreviewCommentRollbackUnsafeBlocked renders the refusal posted when
@@ -4342,4 +4498,20 @@ func PreviewCommentFreezeApplyConfirmRefused() string {
 		Freezes:   []RefusingFreeze{{ID: "frz-91c2", Reason: "Holiday change freeze", EndsAt: &previewFreezeEnds}},
 		Approvers: previewFreezeApprovers,
 	})
+}
+
+// previewBlockedChanges lists a sample plan's refused changes through the
+// derivation a real plan's comment uses, so a preview reads the way the
+// comment does.
+func previewBlockedChanges(changes ...*apitypes.TableChangeResponse) []BlockedChangeData {
+	return BlockedChangesData(&apitypes.PlanResponse{
+		Database: "testapp",
+		Changes:  []*apitypes.SchemaChangeResponse{{Namespace: "testapp", TableChanges: changes}},
+	})
+}
+
+// previewBlockedChange is a sample planned statement its engine refuses for
+// the given reason.
+func previewBlockedChange(table, reason string) *apitypes.TableChangeResponse {
+	return &apitypes.TableChangeResponse{TableName: table, ExecutionMode: engine.ExecutionModeBlocked, ModeReason: reason}
 }

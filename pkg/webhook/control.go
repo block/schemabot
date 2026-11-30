@@ -2,12 +2,14 @@ package webhook
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/apitypes"
 	ghclient "github.com/block/schemabot/pkg/github"
+	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/webhook/action"
 	"github.com/block/schemabot/pkg/webhook/templates"
@@ -34,7 +36,28 @@ func (h *Handler) logControlCommandError(command, repo string, pr int, applyID, 
 	}
 }
 
-func (h *Handler) loadApplyForPRControl(ctx context.Context, repo string, pr int, installationID int64, requestedBy string, result CommandResult, command string) (*storage.Apply, bool) {
+// postControlRetryableError posts a control command's error comment for a
+// failure a durable driver would retry. Under the durable driver it posts
+// nothing: the driver re-drives the command and posts one answer if every
+// attempt fails.
+func (h *Handler) postControlRetryableError(repo string, pr int, installationID int64, requestedBy string, result CommandResult, command, message string) {
+	if result.SuppressRetryComments {
+		h.logger.Debug("withholding the control command error comment because the durable driver will retry the command",
+			"command", command, "repo", repo, "pr", pr, "apply_id", result.ApplyID, "environment", result.Environment)
+		return
+	}
+	h.postCommandError(repo, pr, installationID, command, result.Environment, requestedBy, message)
+}
+
+// loadApplyForPRControl loads the apply a PR control command names and checks
+// that it belongs to this PR and environment. A nil apply stops the command
+// with the returned disposition: retry=true with a non-nil error for an apply
+// read that failed and could succeed on a later attempt, and retry=false with
+// a nil error for an answer the same input always reproduces (a missing apply
+// ID, an apply that is not found or belongs elsewhere, or a deployment with no
+// service or storage configured). Every exit that stops the command has logged
+// why, and has posted its comment unless a durable driver will retry it.
+func (h *Handler) loadApplyForPRControl(ctx context.Context, repo string, pr int, installationID int64, requestedBy string, result CommandResult, command string) (*storage.Apply, bool, error) {
 	if result.ApplyID == "" {
 		if h.silentUsageErrorOnUnscopedFanOut(repo, result.Tenant) {
 			h.logger.Info("skipping missing-apply-id reply for unscoped fan-out control command; the leader posts it once",
@@ -43,10 +66,10 @@ func (h *Handler) loadApplyForPRControl(ctx context.Context, repo string, pr int
 				"pr", pr,
 				"environment", result.Environment,
 				"requested_by", requestedBy)
-			return nil, false
+			return nil, false, nil
 		}
 		h.postComment(repo, pr, installationID, templates.RenderControlMissingApplyID(h.cliName(), command, result.Environment))
-		return nil, false
+		return nil, false, nil
 	}
 	if h.service == nil {
 		h.logger.Error("service not configured for PR control command",
@@ -57,7 +80,7 @@ func (h *Handler) loadApplyForPRControl(ctx context.Context, repo string, pr int
 			"environment", result.Environment,
 			"requested_by", requestedBy)
 		h.postCommandError(repo, pr, installationID, command, result.Environment, requestedBy, "SchemaBot service is not configured for "+command+" commands")
-		return nil, false
+		return nil, false, nil
 	}
 	store := h.service.Storage()
 	if store == nil {
@@ -69,7 +92,7 @@ func (h *Handler) loadApplyForPRControl(ctx context.Context, repo string, pr int
 			"environment", result.Environment,
 			"requested_by", requestedBy)
 		h.postCommandError(repo, pr, installationID, command, result.Environment, requestedBy, "SchemaBot storage is not configured for "+command+" commands")
-		return nil, false
+		return nil, false, nil
 	}
 	applyStore := store.Applies()
 	if applyStore == nil {
@@ -81,7 +104,7 @@ func (h *Handler) loadApplyForPRControl(ctx context.Context, repo string, pr int
 			"environment", result.Environment,
 			"requested_by", requestedBy)
 		h.postCommandError(repo, pr, installationID, command, result.Environment, requestedBy, "SchemaBot apply storage is not configured for "+command+" commands")
-		return nil, false
+		return nil, false, nil
 	}
 	apply, err := applyStore.GetByApplyIdentifier(ctx, result.ApplyID)
 	if err != nil {
@@ -93,8 +116,8 @@ func (h *Handler) loadApplyForPRControl(ctx context.Context, repo string, pr int
 			"environment", result.Environment,
 			"requested_by", requestedBy,
 			"error", err)
-		h.postCommandError(repo, pr, installationID, command, result.Environment, requestedBy, controlApplyLookupFailedMessage(command, result.ApplyID))
-		return nil, false
+		h.postControlRetryableError(repo, pr, installationID, requestedBy, result, command, controlApplyLookupFailedMessage(command, result.ApplyID))
+		return nil, true, fmt.Errorf("%s command load apply %s for %s#%d: %w", command, result.ApplyID, repo, pr, err)
 	}
 	if apply == nil {
 		// On an aggregate repo an unscoped control command fans out to every
@@ -109,7 +132,7 @@ func (h *Handler) loadApplyForPRControl(ctx context.Context, repo string, pr int
 				"apply_id", result.ApplyID,
 				"environment", result.Environment,
 				"requested_by", requestedBy)
-			return nil, false
+			return nil, false, nil
 		}
 		h.logger.Warn("PR control command rejected because apply was not found",
 			"command", command,
@@ -119,7 +142,7 @@ func (h *Handler) loadApplyForPRControl(ctx context.Context, repo string, pr int
 			"environment", result.Environment,
 			"requested_by", requestedBy)
 		h.postCommandError(repo, pr, installationID, command, result.Environment, requestedBy, "Apply not found: "+result.ApplyID)
-		return nil, false
+		return nil, false, nil
 	}
 	if apply.Repository != repo || apply.PullRequest != pr {
 		h.logger.Warn("PR control command rejected because apply belongs to another PR",
@@ -132,7 +155,7 @@ func (h *Handler) loadApplyForPRControl(ctx context.Context, repo string, pr int
 			"environment", result.Environment,
 			"requested_by", requestedBy)
 		h.postCommandError(repo, pr, installationID, command, result.Environment, requestedBy, "Apply "+result.ApplyID+" is not associated with this PR")
-		return nil, false
+		return nil, false, nil
 	}
 	if apply.Environment != result.Environment {
 		h.logger.Warn("PR control command rejected because environment does not match apply",
@@ -145,17 +168,32 @@ func (h *Handler) loadApplyForPRControl(ctx context.Context, repo string, pr int
 			"requested_by", requestedBy)
 		h.postCommandError(repo, pr, installationID, command, result.Environment, requestedBy,
 			fmt.Sprintf("Apply %s belongs to environment %q, not %q", result.ApplyID, apply.Environment, result.Environment))
-		return nil, false
+		return nil, false, nil
 	}
 	h.acknowledgeCommandActPoint(repo, pr, installationID, result)
-	return apply, true
+	return apply, false, nil
 }
 
-// runControlCommand runs the shared lifecycle of a PR control command and
-// returns the typed response only when the operation was accepted. It loads and
-// authorizes the apply, executes the operation, and converts any failure
-// (error, missing response, or rejection) into a PR comment. On a non-nil
-// return the caller renders the operation-specific acceptance comment.
+// controlOutcome is how a PR control command ended in runControlCommand. A
+// nil resp means the command stopped before it was accepted, and retry and
+// err carry the disposition the command's core returns; see
+// stopCommandCore for the contract.
+type controlOutcome[R any] struct {
+	resp  *R
+	apply *storage.Apply
+	retry bool
+	err   error
+}
+
+// runControlCommand runs the shared lifecycle of a PR control command. It
+// loads and authorizes the apply, executes the operation, and converts any
+// failure (error, missing response, or rejection) into a PR comment and a
+// disposition. On a non-nil resp the caller renders the operation-specific
+// acceptance comment, with the apply the command acted on.
+//
+// Once execute returns without an error the operation has been decided, so a
+// missing response or a rejection is the command's answer and is never
+// retried: a re-drive would run the operation a second time.
 func runControlCommand[R any](
 	h *Handler,
 	ctx context.Context,
@@ -165,27 +203,33 @@ func runControlCommand[R any](
 	execute func(ctx context.Context, req apitypes.ControlRequest) (*R, error),
 	accepted func(*R) bool,
 	errorMessage func(*R) string,
-) *R {
-	apply, ok := h.loadApplyForPRControl(ctx, repo, pr, installationID, requestedBy, result, actionName)
-	if !ok {
-		return nil
+) controlOutcome[R] {
+	apply, retry, err := h.loadApplyForPRControl(ctx, repo, pr, installationID, requestedBy, result, actionName)
+	if apply == nil {
+		return controlOutcome[R]{retry: retry, err: err}
 	}
-	client, err := h.actorAuthorizationClient(repo, pr, installationID, requestedBy, apply.Database, result.Environment, actionName)
+	client, err := h.actorAuthorizationClient(repo, pr, installationID, requestedBy, apply.Database, result.Environment, actionName, result.SuppressRetryComments)
 	if err != nil {
-		// Control commands are not durable cores, so there is no driver to
-		// classify the cause; the gate has already logged the failure and
-		// posted the authorization-unavailable comment, and the command
-		// stops here (fail closed).
-		return nil
+		// The gate has already logged the client-creation failure and, unless
+		// a durable driver will retry it, posted its authorization-unavailable
+		// comment; it fails closed for this delivery. A GitHub App resolution
+		// failure is deterministic per deployment config, so a re-drive
+		// reproduces it and the error is recorded on the delivery instead; any
+		// other cause (an installation token fetch, for example) may clear on
+		// a later attempt.
+		wrapped := fmt.Errorf("%s command actor authorization client %s#%d: %w", actionName, repo, pr, err)
+		return controlOutcome[R]{retry: !errors.Is(err, errGitHubAppResolution), err: wrapped}
 	}
-	// Control commands are not durable cores, so an authorization evaluation
-	// failure and a merit denial both stop the command here; the gate has
-	// already logged and posted the distinction. Pass a literal false: no
-	// driver retries or posts a terminal answer for a control command, so the
-	// gate's comment is the user's only answer and must never be suppressed.
-	blocked, authErr := h.enforcePRCommandActorAuthorization(ctx, client, repo, pr, installationID, requestedBy, apply.Database, apply.DatabaseType, result.Environment, actionName, false)
-	if authErr != nil || blocked {
-		return nil
+	// The gate logs its outcome and posts the comment that tells the two
+	// apart: an evaluation failure (authErr) may clear on a later attempt and
+	// its comment is withheld under a durable driver, while a block on the
+	// merits is the command's answer.
+	blocked, authErr := h.enforcePRCommandActorAuthorization(ctx, client, repo, pr, installationID, requestedBy, apply.Database, apply.DatabaseType, result.Environment, actionName, result.SuppressRetryComments)
+	if authErr != nil {
+		return controlOutcome[R]{retry: true, err: fmt.Errorf("%s command actor authorization gate %s#%d apply %s: %w", actionName, repo, pr, result.ApplyID, authErr)}
+	}
+	if blocked {
+		return controlOutcome[R]{}
 	}
 
 	caller := formatGitHubCaller(requestedBy, repo, pr)
@@ -193,6 +237,7 @@ func runControlCommand[R any](
 		ApplyID:     result.ApplyID,
 		Environment: result.Environment,
 		Caller:      caller,
+		CommandID:   prControlCommandID(apply, result),
 	}
 	if result.OverrideGiven {
 		request.Override = result.Override
@@ -205,12 +250,8 @@ func runControlCommand[R any](
 	resp, err := execute(ctx, request)
 	if err != nil {
 		h.logControlCommandError(actionName, repo, pr, result.ApplyID, result.Environment, requestedBy, err)
-		if isChangeGateError(err) {
-			h.postChangeGateRefusal(repo, pr, installationID, actionName, result.Environment, requestedBy, err)
-			return nil
-		}
-		h.postCommandError(repo, pr, installationID, actionName, result.Environment, requestedBy, err.Error())
-		return nil
+		retry, wrapped := h.answerControlExecuteError(repo, pr, installationID, requestedBy, result, actionName, err)
+		return controlOutcome[R]{retry: retry, err: wrapped}
 	}
 	if resp == nil {
 		h.logger.Error(actionName+" PR command returned no response",
@@ -221,7 +262,7 @@ func runControlCommand[R any](
 			"requested_by", requestedBy)
 		h.postCommandError(repo, pr, installationID, actionName, result.Environment, requestedBy,
 			fmt.Sprintf("SchemaBot accepted the %s command but returned no response", actionName))
-		return nil
+		return controlOutcome[R]{}
 	}
 	if !accepted(resp) {
 		detail := errorMessage(resp)
@@ -236,9 +277,53 @@ func runControlCommand[R any](
 			"requested_by", requestedBy,
 			"error_message", errorMessage(resp))
 		h.postCommandError(repo, pr, installationID, actionName, result.Environment, requestedBy, detail)
-		return nil
+		return controlOutcome[R]{}
 	}
-	return resp
+	return controlOutcome[R]{resp: resp, apply: apply}
+}
+
+// prControlCommandID names the operator command a PR comment carries. GitHub
+// redelivers a comment with the same comment ID, and only a new comment gets a
+// new one, so an operation that records its command once answers a redelivery
+// with the outcome of the first run instead of running again. A later comment
+// on the same apply has a higher comment ID, so a delayed redelivery of an
+// earlier one never undoes what the later comment settled.
+func prControlCommandID(apply *storage.Apply, result CommandResult) string {
+	if result.CommentID <= 0 {
+		return ""
+	}
+	return storage.NewControlCommandID(apply.ID, result.CommentID)
+}
+
+// answerControlExecuteError posts the answer to a control operation that
+// returned an error and classifies it for a durable driver. A freeze refusal
+// and an operator-actionable rejection are the command's answer. A freeze
+// check that could not decide, and an internal failure such as a storage or
+// data plane error, may clear on a later attempt, so they are retryable and
+// their comment is withheld under a durable driver.
+func (h *Handler) answerControlExecuteError(repo string, pr int, installationID int64, requestedBy string, result CommandResult, actionName string, err error) (bool, error) {
+	wrapped := fmt.Errorf("%s command apply %s for %s#%d: %w", actionName, result.ApplyID, repo, pr, err)
+	if _, refused := errors.AsType[*api.ChangeGateRefusedError](err); refused {
+		h.postChangeGateRefusal(repo, pr, installationID, actionName, result.Environment, requestedBy, err)
+		return false, nil
+	}
+	if isChangeGateError(err) {
+		if result.SuppressRetryComments {
+			h.logger.Debug("withholding the change gate error comment because the durable driver will retry the command",
+				"command", actionName, "repo", repo, "pr", pr, "apply_id", result.ApplyID, "environment", result.Environment)
+		} else {
+			h.postChangeGateRefusal(repo, pr, installationID, actionName, result.Environment, requestedBy, err)
+		}
+		return true, wrapped
+	}
+	if api.IsTerminalControlError(err) {
+		h.postCommandError(repo, pr, installationID, actionName, result.Environment, requestedBy,
+			controlOperationFailureMessage(err, actionName, result.ApplyID, result.Environment))
+		return false, nil
+	}
+	h.postControlRetryableError(repo, pr, installationID, requestedBy, result, actionName,
+		controlOperationFailureMessage(err, actionName, result.ApplyID, result.Environment))
+	return true, wrapped
 }
 
 // withPullRequestOverrideRequester marks ctx with the commenter asking for an
@@ -271,15 +356,49 @@ func (h *Handler) withPullRequestOverrideRequester(ctx context.Context, client *
 // handleStopCommand handles the "schemabot stop <apply-id> -e <env>" PR
 // comment command by recording durable stop intent for the operator owner.
 func (h *Handler) handleStopCommand(repo string, pr int, installationID int64, requestedBy string, result CommandResult) {
-	ctx, cancel := h.commandContext(context.Background(), commandTimeout)
+	_, _ = h.stopCommandCore(context.Background(), repo, pr, installationID, requestedBy, result)
+}
+
+// stopCommandCore runs a stop command. Every PR control command core (stop,
+// cancel, start, release, cutover, skip-revert, revert) returns the same
+// disposition for a durable issue_comment driver:
+//
+//   - retry=true, err!=nil — a failure a later attempt could clear: the
+//     apply read, the authorization gate's evaluation or client, a change
+//     gate that could not decide, or an internal failure of the operation
+//     itself (storage, the control request store, or the data plane).
+//   - retry=false, err=nil — a terminal outcome that is the command's answer:
+//     an accepted operation, an apply that is missing or belongs elsewhere,
+//     an authorization block on the merits, a freeze refusal, or a rejection
+//     the requester can act on, such as a state conflict. Once the operation
+//     returns without an error it has been decided, so a missing response or
+//     a rejection is never retried.
+//   - retry=false, err!=nil — a GitHub App resolution failure for the
+//     authorization client: a re-drive reproduces it and no PR comment could
+//     be posted, so the error is recorded on the delivery as its only triage
+//     trail.
+//
+// Retryable failures post their error comment synchronously. Durable
+// attempts stay silent because the driver will retry and post the single
+// terminal answer if the retry budget is exhausted.
+//
+// The parent context scopes the command beyond its own timeout: the
+// synchronous wrapper passes context.Background(), while a durable driver
+// passes its run context so lease loss or shutdown cancels in-flight work.
+//
+// Every failure is logged where it is classified, so the synchronous wrapper
+// can discard the result without losing observability.
+func (h *Handler) stopCommandCore(parent context.Context, repo string, pr int, installationID int64, requestedBy string, result CommandResult) (bool, error) {
+	ctx, cancel := h.commandContext(parent, commandTimeout)
 	defer cancel()
 
-	resp := runControlCommand(h, ctx, repo, pr, installationID, requestedBy, result, action.Stop,
+	outcome := runControlCommand(h, ctx, repo, pr, installationID, requestedBy, result, action.Stop,
 		h.service.ExecuteStop,
 		func(r *apitypes.StopResponse) bool { return r.Accepted },
 		func(r *apitypes.StopResponse) string { return r.ErrorMessage })
+	resp := outcome.resp
 	if resp == nil {
-		return
+		return outcome.retry, outcome.err
 	}
 
 	h.logger.Info("stop PR command accepted",
@@ -299,20 +418,28 @@ func (h *Handler) handleStopCommand(repo string, pr int, installationID int64, r
 		StoppedCount: resp.StoppedCount,
 		SkippedCount: resp.SkippedCount,
 	}))
+	return false, nil
 }
 
 // handleCancelCommand handles the "schemabot cancel <apply-id> -e <env>" PR
 // comment command by recording durable cancel intent for the operator owner.
 func (h *Handler) handleCancelCommand(repo string, pr int, installationID int64, requestedBy string, result CommandResult) {
-	ctx, cancel := h.commandContext(context.Background(), commandTimeout)
+	_, _ = h.cancelCommandCore(context.Background(), repo, pr, installationID, requestedBy, result)
+}
+
+// cancelCommandCore runs a cancel command and returns its disposition for a
+// durable driver, as stopCommandCore describes.
+func (h *Handler) cancelCommandCore(parent context.Context, repo string, pr int, installationID int64, requestedBy string, result CommandResult) (bool, error) {
+	ctx, cancel := h.commandContext(parent, commandTimeout)
 	defer cancel()
 
-	resp := runControlCommand(h, ctx, repo, pr, installationID, requestedBy, result, action.Cancel,
+	outcome := runControlCommand(h, ctx, repo, pr, installationID, requestedBy, result, action.Cancel,
 		h.service.ExecuteCancel,
 		func(r *apitypes.CancelResponse) bool { return r.Accepted },
 		func(r *apitypes.CancelResponse) string { return r.ErrorMessage })
+	resp, apply := outcome.resp, outcome.apply
 	if resp == nil {
-		return
+		return outcome.retry, outcome.err
 	}
 
 	h.logger.Info("cancel PR command accepted",
@@ -327,25 +454,36 @@ func (h *Handler) handleCancelCommand(repo string, pr int, installationID int64,
 	h.postComment(repo, pr, installationID, templates.RenderCancelCommandAccepted(templates.CancelCommandAcceptedData{
 		ApplyID:        result.ApplyID,
 		Environment:    result.Environment,
+		DatabaseType:   apply.DatabaseType,
 		RequestedBy:    requestedBy,
 		Status:         resp.Status,
 		CancelledCount: resp.CancelledCount,
 		SkippedCount:   resp.SkippedCount,
 	}))
+	return false, nil
 }
 
 // handleStartCommand handles the "schemabot start <apply-id> -e <env>" PR
 // comment command by recording durable start intent for the operator owner.
 func (h *Handler) handleStartCommand(repo string, pr int, installationID int64, requestedBy string, result CommandResult) {
-	ctx, cancel := h.commandContext(context.Background(), commandTimeout)
+	_, _ = h.startCommandCore(context.Background(), repo, pr, installationID, requestedBy, result)
+}
+
+// startCommandCore runs a start command and returns its disposition for a
+// durable driver, as stopCommandCore describes. Recording the start's
+// acknowledgement is best-effort and logs its own failures, so it never
+// changes the disposition of a start that was accepted.
+func (h *Handler) startCommandCore(parent context.Context, repo string, pr int, installationID int64, requestedBy string, result CommandResult) (bool, error) {
+	ctx, cancel := h.commandContext(parent, commandTimeout)
 	defer cancel()
 
-	resp := runControlCommand(h, ctx, repo, pr, installationID, requestedBy, result, action.Start,
+	outcome := runControlCommand(h, ctx, repo, pr, installationID, requestedBy, result, action.Start,
 		h.service.ExecuteStart,
 		func(r *apitypes.StartResponse) bool { return r.Accepted },
 		func(r *apitypes.StartResponse) string { return r.ErrorMessage })
+	resp := outcome.resp
 	if resp == nil {
-		return
+		return outcome.retry, outcome.err
 	}
 
 	h.logger.Info("start PR command accepted",
@@ -366,6 +504,7 @@ func (h *Handler) handleStartCommand(repo string, pr int, installationID int64, 
 		SkippedCount: resp.SkippedCount,
 	}))
 	h.recordStartAcknowledged(ctx, repo, pr, installationID, result.ApplyID, result.Environment, formatGitHubCaller(requestedBy, repo, pr))
+	return false, nil
 }
 
 // recordStartAcknowledged records on the start request that its
@@ -441,15 +580,53 @@ func (h *Handler) postStartWithdrawnAfterAcknowledgement(ctx context.Context, re
 // comment command by recording a durable release latch so the operator lets a
 // rollout paused after an on_failure=pause failure proceed.
 func (h *Handler) handleReleaseCommand(repo string, pr int, installationID int64, requestedBy string, result CommandResult) {
-	ctx, cancel := h.commandContext(context.Background(), commandTimeout)
+	_, _ = h.releaseCommandCore(context.Background(), repo, pr, installationID, requestedBy, result)
+}
+
+// releaseCommandCore runs a release command and returns its disposition for a
+// durable driver, as stopCommandCore describes.
+func (h *Handler) releaseCommandCore(parent context.Context, repo string, pr int, installationID int64, requestedBy string, result CommandResult) (bool, error) {
+	ctx, cancel := h.commandContext(parent, commandTimeout)
 	defer cancel()
 
-	resp := runControlCommand(h, ctx, repo, pr, installationID, requestedBy, result, action.Release,
+	// A command that already ran is answered with how that run ended, which
+	// may be a release that did not take effect. Its own reply says so; the
+	// refusal comment would quote the failure, whose text is internal.
+	outcome := runControlCommand(h, ctx, repo, pr, installationID, requestedBy, result, action.Release,
 		h.service.ExecuteRelease,
-		func(r *apitypes.ReleaseResponse) bool { return r.Accepted },
+		func(r *apitypes.ReleaseResponse) bool {
+			return r.Accepted || r.Status == apitypes.ControlStatusAlreadyHandled
+		},
 		func(r *apitypes.ReleaseResponse) string { return r.ErrorMessage })
+	resp := outcome.resp
 	if resp == nil {
-		return
+		return outcome.retry, outcome.err
+	}
+	if resp.Status == apitypes.ControlStatusAlreadyHandled {
+		h.logger.Info("release PR command already ran; answering with its outcome instead of releasing again",
+			"repo", repo,
+			"pr", pr,
+			"apply_id", result.ApplyID,
+			"environment", result.Environment,
+			"requested_by", requestedBy,
+			"comment_id", result.CommentID,
+			"released", resp.Accepted,
+			"apply_state", outcome.apply.State,
+			"error_message", resp.ErrorMessage)
+		// The apply as loaded for this command says whether release still
+		// applies, so the reply offers a retry only when one would be admitted.
+		applyState := state.NormalizeState(outcome.apply.State)
+		h.postComment(repo, pr, installationID, templates.RenderReleaseCommandAlreadyHandled(templates.ReleaseCommandAlreadyHandledData{
+			ApplyID:     result.ApplyID,
+			Environment: result.Environment,
+			RequestedBy: requestedBy,
+			Tenant:      h.deploymentTenant(),
+			Released:    resp.Accepted,
+			ApplyState:  applyState,
+			Terminal:    state.IsTerminalApplyState(applyState),
+			Paused:      state.IsState(applyState, state.Apply.Paused),
+		}))
+		return false, nil
 	}
 
 	h.logger.Info("release PR command accepted",
@@ -465,20 +642,28 @@ func (h *Handler) handleReleaseCommand(repo string, pr int, installationID int64
 		RequestedBy: requestedBy,
 		Status:      resp.Status,
 	}))
+	return false, nil
 }
 
 // handleCutoverCommand handles the "schemabot cutover <apply-id> -e <env>" PR
 // comment command by recording durable cutover intent for the operator owner.
 func (h *Handler) handleCutoverCommand(repo string, pr int, installationID int64, requestedBy string, result CommandResult) {
-	ctx, cancel := h.commandContext(context.Background(), commandTimeout)
+	_, _ = h.cutoverCommandCore(context.Background(), repo, pr, installationID, requestedBy, result)
+}
+
+// cutoverCommandCore runs a cutover command and returns its disposition for a
+// durable driver, as stopCommandCore describes.
+func (h *Handler) cutoverCommandCore(parent context.Context, repo string, pr int, installationID int64, requestedBy string, result CommandResult) (bool, error) {
+	ctx, cancel := h.commandContext(parent, commandTimeout)
 	defer cancel()
 
-	resp := runControlCommand(h, ctx, repo, pr, installationID, requestedBy, result, action.Cutover,
+	outcome := runControlCommand(h, ctx, repo, pr, installationID, requestedBy, result, action.Cutover,
 		h.service.ExecuteCutover,
 		func(r *apitypes.ControlResponse) bool { return r.Accepted },
 		func(r *apitypes.ControlResponse) string { return r.ErrorMessage })
+	resp := outcome.resp
 	if resp == nil {
-		return
+		return outcome.retry, outcome.err
 	}
 
 	h.logger.Info("cutover PR command accepted",
@@ -494,18 +679,28 @@ func (h *Handler) handleCutoverCommand(repo string, pr int, installationID int64
 		RequestedBy: requestedBy,
 		Status:      resp.Status,
 	}))
+	return false, nil
 }
 
+// handleSkipRevertCommand handles the "schemabot skip-revert <apply-id> -e
+// <env>" PR comment command, which closes an apply's revert window early.
 func (h *Handler) handleSkipRevertCommand(repo string, pr int, installationID int64, requestedBy string, result CommandResult) {
-	ctx, cancel := h.commandContext(context.Background(), commandTimeout)
+	_, _ = h.skipRevertCommandCore(context.Background(), repo, pr, installationID, requestedBy, result)
+}
+
+// skipRevertCommandCore runs a skip-revert command and returns its
+// disposition for a durable driver, as stopCommandCore describes.
+func (h *Handler) skipRevertCommandCore(parent context.Context, repo string, pr int, installationID int64, requestedBy string, result CommandResult) (bool, error) {
+	ctx, cancel := h.commandContext(parent, commandTimeout)
 	defer cancel()
 
-	resp := runControlCommand(h, ctx, repo, pr, installationID, requestedBy, result, action.SkipRevert,
+	outcome := runControlCommand(h, ctx, repo, pr, installationID, requestedBy, result, action.SkipRevert,
 		h.service.ExecuteSkipRevert,
 		func(r *apitypes.ControlResponse) bool { return r.Accepted },
 		func(r *apitypes.ControlResponse) string { return r.ErrorMessage })
+	resp := outcome.resp
 	if resp == nil {
-		return
+		return outcome.retry, outcome.err
 	}
 
 	h.logger.Info("skip-revert PR command accepted",
@@ -519,18 +714,28 @@ func (h *Handler) handleSkipRevertCommand(repo string, pr int, installationID in
 		Environment: result.Environment,
 		RequestedBy: requestedBy,
 	}))
+	return false, nil
 }
 
+// handleRevertCommand handles the "schemabot revert <apply-id> -e <env>" PR
+// comment command, which reverts a completed apply inside its revert window.
 func (h *Handler) handleRevertCommand(repo string, pr int, installationID int64, requestedBy string, result CommandResult) {
-	ctx, cancel := h.commandContext(context.Background(), commandTimeout)
+	_, _ = h.revertCommandCore(context.Background(), repo, pr, installationID, requestedBy, result)
+}
+
+// revertCommandCore runs a revert command and returns its disposition for a
+// durable driver, as stopCommandCore describes.
+func (h *Handler) revertCommandCore(parent context.Context, repo string, pr int, installationID int64, requestedBy string, result CommandResult) (bool, error) {
+	ctx, cancel := h.commandContext(parent, commandTimeout)
 	defer cancel()
 
-	resp := runControlCommand(h, ctx, repo, pr, installationID, requestedBy, result, action.Revert,
+	outcome := runControlCommand(h, ctx, repo, pr, installationID, requestedBy, result, action.Revert,
 		h.service.ExecuteRevert,
 		func(r *apitypes.ControlResponse) bool { return r.Accepted },
 		func(r *apitypes.ControlResponse) string { return r.ErrorMessage })
+	resp := outcome.resp
 	if resp == nil {
-		return
+		return outcome.retry, outcome.err
 	}
 
 	h.logger.Info("revert PR command accepted",
@@ -544,6 +749,7 @@ func (h *Handler) handleRevertCommand(repo string, pr int, installationID int64,
 		Environment: result.Environment,
 		RequestedBy: requestedBy,
 	}))
+	return false, nil
 }
 
 // reportQueuedStartWithdrawn tells an apply's PR that a stop withdrew the start

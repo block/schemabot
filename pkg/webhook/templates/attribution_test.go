@@ -19,10 +19,7 @@ func ownerDid(t *testing.T, parser ddl.StatementParser, stmts ...string) *ddl.Ob
 	for _, stmt := range stmts {
 		c, err := parser.ObjectChanges(stmt)
 		require.NoError(t, err)
-		merged.Added = append(merged.Added, c.Added...)
-		merged.Dropped = append(merged.Dropped, c.Dropped...)
-		merged.Modified = append(merged.Modified, c.Modified...)
-		merged.Referenced = append(merged.Referenced, c.Referenced...)
+		merged.Merge(c)
 	}
 	return &merged
 }
@@ -73,6 +70,20 @@ func TestUndoesAttributedWork(t *testing.T) {
 			want:    true,
 		},
 		{
+			name:    "dropping the index backing a foreign key the owner added without naming it",
+			parser:  mysql,
+			owner:   []string{"ALTER TABLE `events` ADD FOREIGN KEY (`ref`) REFERENCES `refs` (`id`)"},
+			planned: "ALTER TABLE `events` DROP INDEX `ref`",
+			want:    true,
+		},
+		{
+			name:    "dropping the index backing a foreign key the owner named",
+			parser:  mysql,
+			owner:   []string{"ALTER TABLE `events` ADD CONSTRAINT `fk_ref` FOREIGN KEY (`ref`) REFERENCES `refs` (`id`)"},
+			planned: "ALTER TABLE `events` DROP INDEX `fk_ref`",
+			want:    true,
+		},
+		{
 			name:    "postgres: dropping an index the owner created without naming it",
 			parser:  postgres,
 			owner:   []string{"CREATE INDEX ON events (created_at)"},
@@ -115,10 +126,80 @@ func TestUndoesAttributedWork(t *testing.T) {
 			want:    true,
 		},
 		{
-			name:    "dropping any column of a table the owner created",
+			name:    "dropping a column the owner's new table never had",
 			parser:  mysql,
 			owner:   []string{"CREATE TABLE `events` (`id` bigint, PRIMARY KEY (`id`))"},
 			planned: "ALTER TABLE `events` DROP COLUMN `payload`",
+			want:    false,
+		},
+		{
+			name:    "dropping a column the owner's new table declared",
+			parser:  mysql,
+			owner:   []string{"CREATE TABLE `events` (`id` bigint, `payload` json, PRIMARY KEY (`id`))"},
+			planned: "ALTER TABLE `events` DROP COLUMN `payload`",
+			want:    true,
+		},
+		{
+			name:    "postgres: dropping a column added by hand to a table the owner created",
+			parser:  postgres,
+			owner:   []string{"CREATE TABLE events (id bigint PRIMARY KEY, label text UNIQUE)"},
+			planned: "ALTER TABLE events DROP COLUMN hand_added_note",
+			want:    false,
+		},
+		{
+			name:    "postgres: dropping an index added by hand to a table the owner created",
+			parser:  postgres,
+			owner:   []string{"CREATE TABLE events (id bigint PRIMARY KEY, label text)"},
+			planned: "DROP INDEX CONCURRENTLY events_label_hand_idx",
+			want:    false,
+		},
+		{
+			name:    "postgres: dropping a column an unnamed exclusion constraint compares",
+			parser:  postgres,
+			owner:   []string{"ALTER TABLE bookings ADD EXCLUDE USING gist (room WITH =, during WITH &&)"},
+			planned: "ALTER TABLE bookings DROP COLUMN during",
+			want:    true,
+		},
+		{
+			name:    "postgres: dropping a column beside an exclusion constraint that does not compare it",
+			parser:  postgres,
+			owner:   []string{"ALTER TABLE bookings ADD CONSTRAINT no_overlap EXCLUDE USING gist (room WITH =, during WITH &&)"},
+			planned: "ALTER TABLE bookings DROP COLUMN note",
+			want:    false,
+		},
+		{
+			name:    "dropping a partition the owner's new table named",
+			parser:  mysql,
+			owner:   []string{"CREATE TABLE `events` (`id` bigint NOT NULL, `created` date NOT NULL, PRIMARY KEY (`id`, `created`)) PARTITION BY RANGE COLUMNS (`created`) (PARTITION `p2020` VALUES LESS THAN ('2021-01-01'), PARTITION `pmax` VALUES LESS THAN (MAXVALUE))"},
+			planned: "ALTER TABLE `events` DROP PARTITION `p2020`",
+			want:    true,
+		},
+		{
+			name:    "truncating a partition the owner's new table named",
+			parser:  mysql,
+			owner:   []string{"CREATE TABLE `events` (`id` bigint NOT NULL, `created` date NOT NULL, PRIMARY KEY (`id`, `created`)) PARTITION BY RANGE COLUMNS (`created`) (PARTITION `p2020` VALUES LESS THAN ('2021-01-01'), PARTITION `pmax` VALUES LESS THAN (MAXVALUE))"},
+			planned: "ALTER TABLE `events` TRUNCATE PARTITION `p2020`",
+			want:    true,
+		},
+		{
+			name:    "dropping a partition of a table the owner partitioned by count",
+			parser:  mysql,
+			owner:   []string{"CREATE TABLE `events` (`id` bigint NOT NULL PRIMARY KEY) PARTITION BY HASH (`id`) PARTITIONS 4"},
+			planned: "ALTER TABLE `events` TRUNCATE PARTITION `p0`",
+			want:    true,
+		},
+		{
+			name:    "dropping a column added by hand to a partitioned table the owner created",
+			parser:  mysql,
+			owner:   []string{"CREATE TABLE `events` (`id` bigint NOT NULL PRIMARY KEY) PARTITION BY HASH (`id`) PARTITIONS 4"},
+			planned: "ALTER TABLE `events` DROP COLUMN `hand_added_note`",
+			want:    false,
+		},
+		{
+			name:    "postgres: dropping a column a check on the owner's new table reads",
+			parser:  postgres,
+			owner:   []string{"CREATE TABLE events (id bigint PRIMARY KEY, CHECK (id > 0))"},
+			planned: "ALTER TABLE events DROP COLUMN payload",
 			want:    true,
 		},
 		{

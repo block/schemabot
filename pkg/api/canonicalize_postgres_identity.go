@@ -38,11 +38,13 @@ import (
 var postgresIdentityKeyColumns = map[string][]string{
 	"applies":                  {"database_name", "database_type", "deployment", "environment", "repository"},
 	"apply_operations":         {"deployment"},
+	"artifact_releases":        {"deployment"},
 	"checks":                   {"database_name", "database_type", "environment", "repository"},
 	"environment_freezes":      {"environment"},
 	"freeze_epochs":            {"environment"},
 	"freeze_override_requests": {"database_name", "environment", "repository"},
 	"locks":                    {"database_name", "database_type", "owner", "repository"},
+	"merge_gate_requests":      {"database_name", "database_type", "environment", "repository"},
 	"plan_comments":            {"database_name", "database_type", "repository"},
 	"plans":                    {"database_name", "database_type", "deployment", "environment", "repository"},
 	"tasks":                    {"database_name", "database_type", "environment", "repository"},

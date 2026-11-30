@@ -4,6 +4,8 @@
 
 ## Table of Contents
 
+- [Before You Start](#before-you-start)
+- [Create the App from the CLI](#create-the-app-from-the-cli)
 - [1. Create a GitHub App](#1-create-a-github-app)
 - [2. Generate a Private Key](#2-generate-a-private-key)
 - [3. Install the App](#3-install-the-app)
@@ -21,6 +23,49 @@
 
 This guide walks through creating a GitHub App, configuring SchemaBot to receive webhooks, and adding the `schemabot.yaml` config to your repositories.
 
+If you already ran [`schemabot init`](init.md), you can try the PR workflow from your laptop before deploying anything. Start with [Before You Start](#before-you-start), then follow the steps in order; each one says what changes for a laptop.
+
+## Before You Start
+
+1. **Put your schema directory on GitHub.** SchemaBot reads `schemabot.yaml` and the schema files from the PR branch, so the directory `init` wrote (`schema/` by default) must be in a GitHub repository you can install an App on.
+2. **Get a webhook URL.** GitHub delivers PR comments to SchemaBot's `POST /webhook` endpoint.
+   - **On a laptop**, use [smee.io](https://smee.io), which GitHub [recommends](https://docs.github.com/en/webhooks/using-webhooks/handling-webhook-deliveries#setup) for webhook development. Open https://smee.io, click **Start a new channel**, and keep the channel URL for step 1. Then forward the channel to SchemaBot, and leave this running:
+     ```bash
+     npx smee-client --url https://smee.io/your-channel --target http://localhost:8080/webhook
+     ```
+   - **On a deployed server**, use its public URL, `https://your-domain.com/webhook`. See [Webhook Ingress](#webhook-ingress).
+
+## Create the App from the CLI
+
+`schemabot github create-app` creates the App described in steps 1 to 4, with the same permissions and events, and installs it. In your browser you click **Continue with GitHub**, then **Create GitHub App**, then pick the repositories and click **Install**. There are no keys to download or copy. The command confirms the install with GitHub and prints where SchemaBot is installed. Press Ctrl-C to skip the install and do it later; the credentials are already saved by then.
+
+```bash
+schemabot github create-app --org acme-corp --webhook-url https://schemabot.acme.example/webhook
+```
+
+- `--org` creates the App under an organization. Without it, the App belongs to your personal account.
+- `--name` sets the App's name, which must be unique on GitHub. The default is `schemabot-<org>`, or `schemabot-<your username>`.
+- `--webhook-url` is where GitHub sends events. Without it, set the URL later under **Webhook** in the App's settings. Until then, GitHub records each delivery as failed.
+- `--no-browser` prints the setup URL instead of opening a browser. The URL is on `127.0.0.1`, so open it on the same machine.
+- `--schema-dir` is where `schemabot init` wrote your schema files (default `schema`). See the test repository below.
+
+To try SchemaBot on a repository of its own, tick **Also create a private test repository** before you click **Continue with GitHub**. After GitHub creates the App, the command creates a private `schemabot-test` repository under the same owner, with your schema files under `schema/`, and the Install screen opens with that repository selected. The option needs the schema files from `schemabot init` and the [GitHub CLI](https://cli.github.com) signed in with `gh auth login`; without them, the page says which is missing. The App gets no extra permissions for this: the repository is created with your own `gh` sign-in.
+
+The credentials are saved in `~/.schemabot/credentials/github-app-<slug>/`, in files only you can read:
+
+| File | Holds |
+|------|-------|
+| `private-key.pem` | The App's private key |
+| `webhook-secret` | The secret GitHub signs deliveries with |
+| `client-secret` | The App's OAuth client secret |
+| `app.json` | The App's ID, slug, owner, and URL. No secrets |
+
+When this is the only App saved there, `schemabot serve` uses it on its own as long as the server config sets no `app-id`, `private-key` or `webhook-secret`. Write the server config as [4. Configure SchemaBot](#4-configure-schemabot) shows, leaving out only those three settings, then continue at [5. Start SchemaBot](#5-start-schemabot). Settings such as `check-name` still apply. The command also prints a `github:` block that points at these files, for a config that names the App itself.
+
+The command never replaces saved credentials: if a directory for the slug already exists, it saves the new App's under `github-app-<slug>-2`. With more than one App saved, `schemabot serve` refuses to choose one, so add the printed `github:` block to the server config. To run a server without GitHub on a machine with saved Apps, set `app-id: "0"` in its `github:` section. If you lose a file, generate a new private key or webhook secret in the App's settings. The App and its installs stay.
+
+Steps 1 to 4 below create and configure the same App by hand.
+
 ## 1. Create a GitHub App
 
 Go to **Settings > Developer settings > GitHub Apps > New GitHub App** ([direct link](https://github.com/settings/apps/new)).
@@ -30,7 +75,7 @@ Go to **Settings > Developer settings > GitHub Apps > New GitHub App** ([direct 
 | Field | Value |
 |-------|-------|
 | **GitHub App name** | `SchemaBot` (or your preferred name) |
-| **Homepage URL** | Your SchemaBot deployment URL |
+| **Homepage URL** | Your SchemaBot deployment URL, or the repository URL when trying it from a laptop |
 | **Description** | Declarative schema change orchestration via PR comments |
 
 ### Webhook
@@ -38,7 +83,7 @@ Go to **Settings > Developer settings > GitHub Apps > New GitHub App** ([direct 
 | Field | Value |
 |-------|-------|
 | **Active** | Checked |
-| **Webhook URL** | `https://your-domain.com/webhook` |
+| **Webhook URL** | Your smee channel URL on a laptop, or `https://your-domain.com/webhook` |
 | **Webhook secret** | Generate a random secret (save it for later) |
 
 Generate a webhook secret:
@@ -73,7 +118,7 @@ Under **Organization permissions**, grant:
 | Event | Purpose |
 |-------|---------|
 | **Check run** | Receive `check_run.rerequested` so a human clicking **Re-run** on a SchemaBot check re-plans the PR head |
-| **Check suite** | Receive `check_suite.requested` as a redundant auto-plan convergence signal: when the organic `pull_request` delivery for a push is lost upstream, SchemaBot recovers the missing auto-plan from the check suite instead of waiting for the next reconciler scan |
+| **Check suite** | Receive `check_suite.rerequested` when someone clicks **Re-run all checks**, which re-plans every open PR at that commit. Also receive `check_suite.requested` as a redundant auto-plan convergence signal: when the organic `pull_request` delivery for a push is lost upstream, SchemaBot recovers the missing auto-plan from the check suite instead of waiting for the next reconciler scan |
 | **Issue comment** | Receive `schemabot plan`, `schemabot help`, etc. from PR comments |
 | **Merge group** | Publish a passing SchemaBot check on a merge-queue commit so a required SchemaBot check does not block the merge queue (only needed if a repo uses a merge queue) |
 | **Pull request** | Auto-plan each affected database on PR open/synchronize/reopen and clean up locks and stored check state on close |
@@ -83,7 +128,7 @@ Subscribe to **Merge group**, not **Merge queue entry** — the two are distinct
 
 The **Push** event needs no new permission — **Contents: Read** above already unlocks it — so subscribing an existing App takes effect immediately on every installation, with no admin re-approval. Expect webhook delivery volume to rise once subscribed: GitHub sends a `push` event for every branch and tag push on installed repositories, and SchemaBot discards everything but default-branch pushes.
 
-The **Check suite** event likewise needs no new permission — **Checks: Read & Write** above already unlocks it — so subscribing takes effect immediately. It also raises delivery volume (GitHub sends `check_suite.requested` for every push to every branch), and SchemaBot acknowledges and drops every suite that has no open PR at its head. Without this subscription the recovery feature receives no deliveries and is silently inert: lost auto-plans then wait for the reconciler's next scan instead of converging within the recovery grace.
+The **Check suite** event likewise needs no new permission — **Checks: Read & Write** above already unlocks it — so subscribing takes effect immediately. It also raises delivery volume (GitHub sends `check_suite.requested` for every push to every branch), and SchemaBot acknowledges and drops every suite that has no open PR at its head. Without this subscription, **Re-run all checks** does nothing on SchemaBot checks, and the recovery feature receives no deliveries and is silently inert: lost auto-plans then wait for the reconciler's next scan instead of converging within the recovery grace.
 
 ### Where Can This GitHub App Be Installed?
 
@@ -107,7 +152,26 @@ You can restrict it to specific repositories or grant access to all repositories
 
 ## 4. Configure SchemaBot
 
-Add the `github:` section to your SchemaBot server config (`config.yaml`):
+If `schemabot github create-app` created the App and it is the only App saved in `~/.schemabot/credentials`, leave out `app-id`, `private-key` and `webhook-secret` below: `schemabot serve` finds the App there. The server still needs the rest of its config, such as `storage`, the databases, and `check-name` if you set one.
+
+**If you ran `schemabot init`**, it already wrote a full server config, with storage and your database, at `~/.schemabot/runtimes/<name>/runtime.yaml` (`ls ~/.schemabot/runtimes/` shows the name). Copy it, and fill in its empty `github:` block:
+
+```bash
+cp ~/.schemabot/runtimes/<name>/runtime.yaml ~/schemabot-server.yaml
+```
+
+```yaml
+github:
+  app-id: "123456"                                # From step 1
+  private-key: "file:/path/to/private-key.pem"    # From step 2
+  webhook-secret: "env:GITHUB_WEBHOOK_SECRET"      # From step 1
+```
+
+Leave the rest as `init` wrote it. That config names one environment: the one you gave `init`, which is `development` unless you chose another. The PR commands below use it where the examples say `-e staging`.
+
+That config also leaves API authentication off, and `schemabot serve` listens on every network interface, so anyone who can reach port 8080 can read and change your database. The webhook secret protects only `/webhook`. Run it only where other machines cannot reach that port, such as behind a firewall that blocks incoming connections, or set up authentication first (see [Run locally](auth.md#run-locally)).
+
+**Otherwise**, add the `github:` section to your SchemaBot server config (`config.yaml`):
 
 ```yaml
 storage:
@@ -142,8 +206,10 @@ For AWS deployments, see [deploy/aws/](../deploy/aws/) which stores credentials 
 
 ## 5. Start SchemaBot
 
+Point `SCHEMABOT_CONFIG_FILE` at the config from step 4: the copy of init's config, or your own `config.yaml`:
+
 ```bash
-schemabot serve
+SCHEMABOT_CONFIG_FILE=~/schemabot-server.yaml schemabot serve   # or SCHEMABOT_CONFIG_FILE=/path/to/config.yaml
 ```
 
 You should see:
@@ -153,7 +219,11 @@ You should see:
 {"level":"INFO","msg":"starting server","port":"8080"}
 ```
 
+If the log says `GitHub App not configured — webhook endpoint disabled` instead, the `github:` block is still empty. On a laptop, keep this running alongside the smee client from [Before You Start](#before-you-start).
+
 ## 6. Add `schemabot.yaml` Config to Your Repository
+
+If you ran `schemabot init`, it already wrote this directory, and [Before You Start](#before-you-start) put it on GitHub. Skip to step 7.
 
 You don't have to write the schema directory by hand. Once the database is registered in the
 server config (step 4), `schemabot onboard -d mydb -e staging -s ./schema` pulls the live
@@ -246,6 +316,8 @@ Open a PR that modifies a schema file, then comment:
 schemabot plan -e staging
 ```
 
+With the config `schemabot init` wrote, name the environment you gave `init` instead, such as `schemabot plan -e development`.
+
 SchemaBot will:
 1. React with :eyes: to acknowledge the command
 2. Fetch the `schemabot.yaml` config and schema files from the PR branch
@@ -298,25 +370,17 @@ See [deploy/aws/](../deploy/aws/) for a complete example using App Runner.
 
 If SchemaBot runs on Kubernetes, pods aren't publicly accessible by default. You'll need an ingress path — for example, an API Gateway or reverse proxy in front of an internal load balancer, or an ingress controller like nginx or Traefik with a route to `/webhook`.
 
-For local development and PR testing, [smee.io](https://smee.io) can proxy GitHub webhooks to your machine — [recommended by GitHub](https://docs.github.com/en/webhooks/using-webhooks/handling-webhook-deliveries#setup) for webhook development. This lets you test the full PR workflow (comment `schemabot plan`, receive webhook, process command) without deploying anything:
-
-1. Visit https://smee.io and create a new channel
-2. Temporarily set the GitHub App's **Webhook URL** to the smee channel URL
-3. Run the smee client locally:
-   ```bash
-   npx smee-client --url https://smee.io/your-channel --target http://localhost:8080/webhook
-   ```
-4. Switch the webhook URL back to your production endpoint when done
+For local development and PR testing, [smee.io](https://smee.io) proxies GitHub webhooks to your machine, so you can test the full PR workflow without deploying anything. [Before You Start](#before-you-start) sets it up. To test against an App that already serves a deployment, temporarily set its **Webhook URL** to the smee channel URL, and switch it back to your production endpoint when done.
 
 ### IP Allowlisting
 
-GitHub publishes its webhook source IPs at https://api.github.com/meta (the `hooks` field). Restricting your webhook endpoint to these CIDRs is recommended as defense-in-depth. SchemaBot always validates webhook signatures via HMAC-SHA256 when `webhook-secret` is configured (see below), so IP allowlisting provides an additional layer of protection.
+GitHub publishes its webhook source IPs at https://api.github.com/meta (the `hooks` field). Restricting your webhook endpoint to these CIDRs is recommended as defense-in-depth. SchemaBot validates every webhook signature via HMAC-SHA256 (see below), so IP allowlisting provides an additional layer of protection.
 
 ## Webhook Signature Validation
 
-If `webhook-secret` is set in the config, SchemaBot validates the `X-Hub-Signature-256` header on every webhook request using HMAC-SHA256. Requests with invalid or missing signatures are rejected with HTTP 401.
+SchemaBot validates the `X-Hub-Signature-256` header on every webhook request using HMAC-SHA256 and the configured `webhook-secret`. Requests with invalid or missing signatures are rejected with HTTP 401.
 
-If the secret is not set, signature validation is skipped (useful for local development).
+The secret is required: `schemabot serve` refuses to start without one, and a webhook handler built without one refuses every delivery. See [Authentication](auth.md) for the opt-in a test or local harness can use instead.
 
 ### Rotating the webhook secret
 

@@ -37,6 +37,10 @@ type SchemabotConfig struct {
 	Database string       `yaml:"database" json:"database"`
 	Name     string       `yaml:"name" json:"name"`
 	Type     DatabaseType `yaml:"type,omitempty" json:"type,omitempty"`
+	// Profile names a CLI profile on the machine that ran init --sample. It is
+	// a local CLI setting the server does not read; it is declared here so the
+	// strict parse of a repository's schemabot.yaml accepts a file that carries it.
+	Profile string `yaml:"profile,omitempty" json:"-"`
 	// IgnoreNamespaces lists namespace subdirectories of the schema root that
 	// SchemaBot must not reconcile against the live database — for example a
 	// keyspace that only exists in local test infrastructure. Ignored
@@ -834,6 +838,23 @@ func isDiscoveryInputPRFile(file PRFile) bool {
 // them, in a repository of any size — that touch no schema at all.
 func HasDiscoveryInputFiles(files []PRFile) bool {
 	return slices.ContainsFunc(files, isDiscoveryInputPRFile)
+}
+
+// DiscoveryInputPaths returns the current and previous path of every changed
+// file that could resolve a database: the paths whose content at the default
+// branch tip decides whether a pull request proposes them.
+func DiscoveryInputPaths(files []PRFile) []string {
+	var paths []string
+	for _, file := range files {
+		if !isDiscoveryInputPRFile(file) {
+			continue
+		}
+		paths = append(paths, file.Filename)
+		if file.PreviousFilename != "" {
+			paths = append(paths, file.PreviousFilename)
+		}
+	}
+	return paths
 }
 
 func isAddedPRFile(status string) bool {

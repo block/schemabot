@@ -51,11 +51,40 @@ func (m *mockStorage) Settings() storage.SettingsStore              { return nil
 func (m *mockStorage) Freezes() storage.FreezeStore                 { return nil }
 func (m *mockStorage) FreezeOverrides() storage.FreezeOverrideStore { return nil }
 func (m *mockStorage) WebhookEvents() storage.WebhookEventStore     { return m.webhookEvents }
+func (m *mockStorage) MergeGateRequests() storage.MergeGateRequestStore {
+	return nil
+}
 func (m *mockStorage) DriverPools() storage.DriverPoolStore {
 	return &m.driverPools
 }
+func (m *mockStorage) ArtifactReleases() storage.ArtifactReleaseStore {
+	return noArtifactReleases{}
+}
 func (m *mockStorage) Ping(ctx context.Context) error { return m.pingErr }
 func (m *mockStorage) Close() error                   { return nil }
+
+// noArtifactReleases is an artifact release store with no rows.
+type noArtifactReleases struct{}
+
+func (noArtifactReleases) RecordPending(context.Context, *storage.ArtifactRelease, time.Duration) (bool, error) {
+	return false, errors.New("mock storage records no artifact releases")
+}
+
+func (noArtifactReleases) ClaimNext(context.Context, time.Duration) (*storage.ArtifactRelease, error) {
+	return nil, nil
+}
+
+func (noArtifactReleases) RecordRetry(context.Context, *storage.ArtifactRelease, []storage.ReleaseConstraint, string, time.Duration) (bool, error) {
+	return false, nil
+}
+
+func (noArtifactReleases) Settle(context.Context, *storage.ArtifactRelease, storage.ArtifactReleaseStatus, string) (bool, error) {
+	return false, nil
+}
+
+func (noArtifactReleases) ListByApply(context.Context, int64) ([]*storage.ArtifactRelease, error) {
+	return nil, nil
+}
 
 // memoryDriverPools is an in-memory driver pool store whose
 // heartbeats are always live. With hang set, a heartbeat answers only when its
@@ -141,6 +170,9 @@ func (m *mockPlanLookupStore) List(context.Context, storage.ListPlansOptions) ([
 func (m *mockPlanLookupStore) UpdateRoute(context.Context, string, string, string, string) error {
 	return nil
 }
+func (m *mockPlanLookupStore) MarkShown(context.Context, []string) error     { return nil }
+func (m *mockPlanLookupStore) MarkPosting(context.Context, []string) error   { return nil }
+func (m *mockPlanLookupStore) ClearPosting(context.Context, []string) error  { return nil }
 func (m *mockPlanLookupStore) Delete(context.Context, int64) error           { return nil }
 func (m *mockPlanLookupStore) DeleteByPR(context.Context, string, int) error { return nil }
 
@@ -382,8 +414,16 @@ func (s *staticApplyStore) GetByApplyIdentifier(_ context.Context, applyIdentifi
 	}
 	return nil, nil
 }
-func (s *staticApplyStore) Get(context.Context, int64) (*storage.Apply, error) {
-	return s.apply, s.err
+func (s *staticApplyStore) Get(_ context.Context, id int64) (*storage.Apply, error) {
+	if s.err != nil || len(s.applies) == 0 {
+		return s.apply, s.err
+	}
+	for _, apply := range s.applies {
+		if apply.ID == id {
+			return apply, nil
+		}
+	}
+	return nil, nil
 }
 
 // finishedAfterReadApplyStore hands a lookup a copy of the apply in readState
@@ -637,6 +677,41 @@ func (s *memoryControlRequestStore) GetByOperation(_ context.Context, applyID in
 		}
 	}
 	return nil, nil
+}
+
+// ListPending and ListSettled return the latest request of each operation on
+// the apply, filtered by whether it is pending, ordered by operation.
+func (s *memoryControlRequestStore) ListPending(_ context.Context, applyID int64) ([]*storage.ApplyControlRequest, error) {
+	return s.latestByOperation(applyID, true), nil
+}
+
+func (s *memoryControlRequestStore) ListSettled(_ context.Context, applyID int64) ([]*storage.ApplyControlRequest, error) {
+	return s.latestByOperation(applyID, false), nil
+}
+
+func (s *memoryControlRequestStore) ListByApply(_ context.Context, applyID int64) ([]*storage.ApplyControlRequest, error) {
+	return append(s.latestByOperation(applyID, true), s.latestByOperation(applyID, false)...), nil
+}
+
+func (s *memoryControlRequestStore) latestByOperation(applyID int64, pending bool) []*storage.ApplyControlRequest {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	latest := make(map[storage.ControlOperation]*storage.ApplyControlRequest)
+	for _, req := range s.requests {
+		if req.ApplyID == applyID {
+			latest[req.Operation] = req
+		}
+	}
+	var out []*storage.ApplyControlRequest
+	for _, req := range latest {
+		if (req.Status == storage.ControlRequestPending) == pending {
+			out = append(out, cloneControlRequest(req))
+		}
+	}
+	slices.SortFunc(out, func(a, b *storage.ApplyControlRequest) int {
+		return strings.Compare(string(a.Operation), string(b.Operation))
+	})
+	return out
 }
 
 func (s *memoryControlRequestStore) ListStrandedPending(context.Context, int) ([]*storage.StrandedControlRequest, error) {
@@ -1238,7 +1313,23 @@ func (m *mockTernClient) PlanDiff(ctx context.Context, req *ternv1.PlanRequest) 
 	if m.planDiffResp != nil {
 		return m.planDiffResp, m.planDiffErr
 	}
-	return nil, m.planDiffErr
+	if m.planDiffErr != nil {
+		return nil, m.planDiffErr
+	}
+	// A client given only a plan answers a diff with the same changes, as an
+	// engine plans one request the same way through either call.
+	if m.planErr != nil {
+		return nil, m.planErr
+	}
+	if m.planResp != nil {
+		return &ternv1.PlanDiffResponse{
+			Engine: m.planResp.GetEngine(), Changes: m.planResp.GetChanges(), Shards: m.planResp.GetShards(),
+			LintViolations: m.planResp.GetLintViolations(), Errors: m.planResp.GetErrors(),
+			ExistingCopies: m.planResp.GetExistingCopies(), ExemptTables: m.planResp.GetExemptTables(),
+			UnmatchedDropTables: m.planResp.GetUnmatchedDropTables(),
+		}, nil
+	}
+	return nil, nil
 }
 func (m *mockTernClient) Apply(ctx context.Context, req *ternv1.ApplyRequest) (*ternv1.ApplyResponse, error) {
 	m.applyReq = req
@@ -1302,6 +1393,26 @@ func TestHandleLogsReportsTruncatedWindow(t *testing.T) {
 	require.Len(t, response.Logs, 3, "the extra entry is a probe, not part of the window")
 	assert.Equal(t, "entry 10", response.Logs[0].Message)
 	assert.Equal(t, "entry 12", response.Logs[2].Message)
+}
+
+// Logs for an apply ID the server never stored are a typed not_found error
+// that names the ID, so a --json caller can branch on the code and an
+// operator sees which ID to check.
+func TestHandleLogsReportsAnUnknownApplyAsNotFound(t *testing.T) {
+	service := New(&mockStorageWithApplyStores{
+		applies:   &staticApplyStore{},
+		applyLogs: &windowedApplyLogStore{},
+	}, testServerConfig(), nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/logs?apply_id=apply-missing", nil)
+	w := httptest.NewRecorder()
+	service.handleLogsWithoutDatabase(w, req)
+
+	require.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
+	var resp apitypes.ErrorResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, apitypes.ErrCodeNotFound, resp.ErrorCode)
+	assert.Equal(t, `no schema change found for apply "apply-missing" on this server`, resp.Error)
 }
 
 // An apply whose whole history fits the window is reported complete, so the
@@ -2569,6 +2680,10 @@ func TestExecutePullSchemaPullsRequestedNamespaces(t *testing.T) {
 	assert.Equal(t, ternv1.PullCatalogDetail_PULL_CATALOG_DETAIL_DETAILED, mockClient.pullSchemaReqs[0].CatalogDetail)
 	assert.Equal(t, "orders_audit_production", mockClient.pullSchemaReqs[1].Namespace)
 	assert.Equal(t, ternv1.PullCatalogDetail_PULL_CATALOG_DETAIL_DETAILED, mockClient.pullSchemaReqs[1].CatalogDetail)
+	for _, req := range mockClient.pullSchemaReqs {
+		assert.Equal(t, []string{"orders_production", "orders_audit_production"}, req.ImportNamespaces,
+			"every call names the whole import, so a reference between its namespaces meets the plan's rules")
+	}
 }
 
 // A pull with lint requested audits the live schema without planning a
@@ -5886,10 +6001,37 @@ func TestValidateRollbackSourceApplyRejectsPlanWithoutOriginalFiles(t *testing.T
 	assert.Contains(t, err.Error(), "no stored original schema files")
 }
 
+// A plan that could not save a namespace's schema recorded which tables kept
+// it from saving. The refused rollback names them with why, and names the way
+// to undo the change.
+func TestValidateRollbackSourceApplyNamesTheTablesThatKeptThePlanFromSaving(t *testing.T) {
+	now := time.Now().UTC()
+	apply := rollbackGuardrailApply("apply_blocked", 1, 10, now)
+	plan := rollbackGuardrailPlan(10, false)
+	plan.Namespaces["orders"].RollbackBlockers = []storage.RollbackBlocker{
+		{Table: "documents", Reason: "row security is managed on this table"},
+		{Table: "notes", Reason: "row security is managed on this table"},
+	}
+	svc := newRollbackGuardrailService(apply, plan, []*storage.Task{rollbackGuardrailTask(1, 10, now)})
+
+	_, _, err := svc.ValidateRollbackSourceApply(t.Context(), RollbackSourceRequest{
+		ApplyIdentifier: "apply_blocked",
+		Environment:     "staging",
+		Repository:      "org/repo",
+		PullRequest:     1,
+	})
+
+	require.Error(t, err)
+	assert.Equal(t, "apply apply_blocked can't be rolled back: when it was planned, SchemaBot couldn't save the current schema of these tables in namespace orders: "+
+		"documents (row security is managed on this table), notes (row security is managed on this table). "+
+		"To undo the change, revert the schema files in a new pull request.", err.Error())
+}
+
 func TestValidateRollbackSourceApplyRejectsPlannerSourceMismatchForOlderApply(t *testing.T) {
 	now := time.Now().UTC()
 	older := rollbackGuardrailApply("apply_older", 1, 10, now.Add(-time.Minute))
 	newer := rollbackGuardrailApply("apply_newer", 2, 20, now)
+	newer.PullRequest = 2
 	svc := newRollbackGuardrailServiceWithApplies([]*storage.Apply{older, newer}, map[int64]*storage.Plan{
 		10: rollbackGuardrailPlan(10, true),
 		20: rollbackGuardrailPlan(20, true),
@@ -5906,7 +6048,35 @@ func TestValidateRollbackSourceApplyRejectsPlannerSourceMismatchForOlderApply(t 
 	})
 
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "current rollback planner would select")
+	assert.Equal(t, "apply apply_older can't be rolled back: only the latest schema change on orders in staging can be, and that is apply apply_newer (org/repo#2). "+
+		"To undo apply apply_older, revert its schema files in a new pull request.", err.Error())
+}
+
+// When the latest schema change is itself a rollback, the refusal says so: a
+// rollback of it would redo the change it undid, not undo the apply asked for.
+func TestValidateRollbackSourceApplyNamesALatestRollbackAsOne(t *testing.T) {
+	now := time.Now().UTC()
+	older := rollbackGuardrailApply("apply_older", 1, 10, now.Add(-time.Minute))
+	rollback := rollbackGuardrailApply("apply_rollback", 2, 20, now)
+	rollback.Options = []byte(`{"rollback":true}`)
+	svc := newRollbackGuardrailServiceWithApplies([]*storage.Apply{older, rollback}, map[int64]*storage.Plan{
+		10: rollbackGuardrailPlan(10, true),
+		20: rollbackGuardrailPlan(20, true),
+	}, []*storage.Task{
+		rollbackGuardrailTask(1, 10, now.Add(-time.Minute)),
+		rollbackGuardrailTask(2, 20, now),
+	})
+
+	_, _, err := svc.ValidateRollbackSourceApply(t.Context(), RollbackSourceRequest{
+		ApplyIdentifier: "apply_older",
+		Environment:     "staging",
+		Repository:      "org/repo",
+		PullRequest:     1,
+	})
+
+	require.Error(t, err)
+	assert.Equal(t, "apply apply_older can't be rolled back: only the latest schema change on orders in staging can be, and that is apply apply_rollback (org/repo#1), a rollback; "+
+		"rolling it back redoes the change it undid. To undo apply apply_older, revert its schema files in a new pull request.", err.Error())
 }
 
 // A rollout whose targets are each planned against their own schema runs every
@@ -7277,7 +7447,7 @@ func TestRequestHandlersRefuseDataAfterTheJSONValue(t *testing.T) {
 					applies: &staticApplyStore{applies: []*storage.Apply{apply}},
 					tasks:   &capturingTaskStore{tasks: []*storage.Task{rollbackGuardrailTask(1, 10, now)}},
 				}, testServerConfig(), map[string]tern.Client{DefaultDeployment + "/staging": client}, logger)
-				return svc, func() bool { return client.planReq != nil }
+				return svc, func() bool { return client.planDiffReq != nil }
 			},
 		},
 	}
@@ -8332,6 +8502,7 @@ func TestCutoverHandler(t *testing.T) {
 		err := json.NewDecoder(retryW.Body).Decode(&resp)
 		require.NoError(t, err)
 		assert.True(t, resp.Accepted)
+		assert.Equal(t, apitypes.ControlStatusAlreadyRequested, resp.Status, "the retry joined the pending request and recorded nothing new")
 	})
 
 	t.Run("returns accepted without queuing when cutover already in progress", func(t *testing.T) {
@@ -9281,4 +9452,59 @@ func TestProgressByApplyIDReportsOneTaskIdentityAcrossProgressSources(t *testing
 	apply.State = state.Apply.Completed
 	tasks[0].State = state.Task.Completed
 	assertIdentity(t, poll(t))
+}
+
+// A pull the target refuses, such as one whose DSN reaches a transaction-mode
+// pooler, is answered 400 with the refusal's own text, whether a local engine
+// refused or a remote data plane answered FailedPrecondition. Every retry meets
+// the same target, so it is not a 500 to retry, and the refusal's cause, which
+// can name the host, stays in the server log.
+func TestPullSchemaHandlerAnswersARefusalWithItsText(t *testing.T) {
+	const refusal = "the connection to the target does not keep one PostgreSQL session"
+	tests := []struct {
+		name   string
+		client *mockTernClient
+	}{
+		{
+			name: "local engine refusal",
+			client: &mockTernClient{pullSchemaErr: fmt.Errorf("pull PostgreSQL schema: %w", &engine.PlanRefusedError{
+				Err: engine.OperatorErrorf(errors.New("dial db.internal.example:6543: advisory lock seen by a second connection"), "%s", refusal),
+			})},
+		},
+		{
+			name:   "remote data plane refusal",
+			client: &mockTernClient{isRemote: true, pullSchemaErr: status.Error(codes.FailedPrecondition, refusal)},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &ServerConfig{
+				Databases: map[string]DatabaseConfig{
+					"orders": {
+						Type: storage.DatabaseTypePostgres,
+						Environments: map[string]EnvironmentConfig{
+							"production": {Target: "orders-production", Deployment: "primary"},
+						},
+					},
+				},
+				TernDeployments: TernConfig{"primary": {"production": "tern.example.com:80"}},
+			}
+			logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+			svc := New(&mockStorage{}, cfg, map[string]tern.Client{"primary/production": tt.client}, logger)
+			mux := http.NewServeMux()
+			svc.ConfigureRoutes(mux)
+
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/pull", strings.NewReader(`{"database":"orders","environment":"production","type":"postgres"}`))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, req)
+
+			require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+			var body apitypes.ErrorResponse
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+			assert.Equal(t, apitypes.ErrCodeInvalidRequest, body.ErrorCode)
+			assert.Equal(t, "pull schema failed: "+refusal, body.Error)
+			assert.NotContains(t, w.Body.String(), "db.internal.example")
+		})
+	}
 }

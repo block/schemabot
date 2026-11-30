@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/api"
+	"github.com/block/schemabot/pkg/checkstate"
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
@@ -444,4 +445,65 @@ func TestE2EPlanAfterRollbackWithNoManagedFilesConvergesPassing(t *testing.T) {
 	assert.Empty(t, check.BlockingReason)
 	aggregate := waitForStoredAggregate(t, svc, cancelledCheckRepo, cancelledCheckPR, checkStatusCompleted, checkConclusionSuccess)
 	assert.Equal(t, "abc123", aggregate.HeadSHA)
+}
+
+// The remedy a rolled-back check shows names the plan of its environment,
+// `schemabot plan -e <env>`, not of its database: a plan that names the database
+// finds no schemabot.yaml for it once the PR stops changing it. That exact
+// command clears the check on a PR with no SchemaBot files left, once nothing
+// owns the check.
+func TestE2EShownRemedyAfterRollbackWithNoManagedFilesConvergesPassing(t *testing.T) {
+	database := "webhook_rollback_shown_remedy"
+	svc := setupE2EService(t, database)
+	check := &storage.Check{
+		Repository:     cancelledCheckRepo,
+		PullRequest:    cancelledCheckPR,
+		HeadSHA:        "oldsha111",
+		Environment:    cancelledCheckEnv,
+		DatabaseType:   storage.DatabaseTypeMySQL,
+		DatabaseName:   database,
+		CheckRunID:     100,
+		HasChanges:     true,
+		Status:         checkStatusCompleted,
+		Conclusion:     checkConclusionActionRequired,
+		BlockingReason: rollbackCompletedBlock.blockingReason,
+		ErrorMessage:   rollbackCompletedBlock.message,
+	}
+	require.NoError(t, svc.Storage().Checks().Upsert(t.Context(), check))
+
+	shown := checkstate.Diagnose(check, "abc123", nil, "", "")
+	command := checkstate.PlanEnvironmentCommand(cancelledCheckEnv, "")
+	require.Contains(t, shown.Remedy, "`"+command+"`", "the test comments the command the block shows")
+
+	mux := http.NewServeMux()
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	client := gh.NewClient(nil)
+	baseURL, err := url.Parse(server.URL + "/")
+	require.NoError(t, err)
+	client.BaseURL = baseURL
+	result := setupFakeGitHubForPlan(t, mux, map[string]string{}, "", database)
+	installClient := ghclient.NewInstallationClient(client, testLogger())
+	h := NewHandler(svc, &fakeClientFactory{client: installClient}, nil, testLogger(), WithInsecureSkipSignatureVerification())
+
+	req := buildWebhookRequest(t, webhookPayloadOpts{comment: command, isPR: true}, nil)
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	require.Equal(t, http.StatusOK, rr.Code)
+
+	select {
+	case body := <-result.comments:
+		assert.Contains(t, body, "refreshed as passing")
+		assert.NotContains(t, body, "No SchemaBot Configuration Found")
+	case <-time.After(webhookIntegrationPollDeadline):
+		require.FailNow(t, "timed out waiting for passing convergence comment")
+	}
+
+	stored := loadCancelledCheck(t, svc, database)
+	assert.Zero(t, stored.ApplyID)
+	assert.Equal(t, checkStatusCompleted, stored.Status)
+	assert.Equal(t, checkConclusionSuccess, stored.Conclusion)
+	assert.False(t, stored.HasChanges)
+	assert.Empty(t, stored.BlockingReason)
+	waitForStoredAggregate(t, svc, cancelledCheckRepo, cancelledCheckPR, checkStatusCompleted, checkConclusionSuccess)
 }

@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 
 	"github.com/block/pg-sprite/pkg/diffplan"
 	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/plan"
+	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/schemadiff"
 	"github.com/block/pg-sprite/pkg/statement"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/block/schemabot/pkg/engine"
@@ -17,51 +20,91 @@ import (
 
 // Table-only definitions use the ordinary planner. Managed RLS definitions
 // are handled separately as atomic operations before reaching this function.
+// newEnumTypes are the enum types the same plan creates, which the planner
+// creates on its scratch schema first so a column of one binds to it.
 // INV: RV-4 — refuse unsupported changes before apply admission.
-func planPostgresDefinition(ctx context.Context, pool *pgxpool.Pool, namespace string, desired statement.DesiredSchema) (plan.Report, string, error) {
+func planPostgresDefinition(ctx context.Context, pool *pgxpool.Pool, namespace string, desired statement.DesiredSchema, reachReader *foreignKeyReachReader, newEnumTypes []statement.DesiredEnumType) (plan.Report, string, error) {
+	reach, err := reachReader.read(ctx)
+	if err != nil {
+		return plan.Report{}, desired.Table(), fmt.Errorf("plan PostgreSQL table %q: %w", desired.Table(), err)
+	}
+	if err := reach.refuseUnreachable(namespace, desired); err != nil {
+		return plan.Report{}, desired.Table(), fmt.Errorf("plan PostgreSQL table %q: %w%s", desired.Table(), err, referencedTableRemedy(err))
+	}
 	// Table-only declarations manage structure, not row security. This keeps
 	// existing files and pre-RLS rollback baselines compatible; the ordinary
 	// planner leaves live policies and settings unchanged.
-	report, err := diffplan.Plan(ctx, pool, diffplan.Request{Schema: namespace, Desired: desired})
+	report, err := diffplan.Plan(ctx, pool, diffplan.Request{Schema: namespace, Desired: desired, ForeignKeySchemas: reach.schemas(), NewEnumTypes: newEnumTypes})
 	if err != nil {
 		return plan.Report{}, desired.Table(), fmt.Errorf("plan PostgreSQL table %q: %w%s", desired.Table(), err, referencedTableRemedy(err))
 	}
 	return report, desired.Table(), nil
 }
 
-// parseDesiredFiles admits every schema file in a namespace once, through
-// pg-sprite's typed parse, which picks the planner each file belongs to: the
-// row-security planner for a file that declares row security, the ordinary
-// planner otherwise. Every later step reads the admitted value, so the
-// duplicate-table check and the plan agree on each file's table and planner by
-// construction.
-func parseDesiredFiles(namespace string, files map[string]string) (map[string]statement.DesiredFile, error) {
-	parsed := make(map[string]statement.DesiredFile, len(files))
-	for _, filename := range sortedKeys(files) {
-		desired, err := statement.ParseDesiredFile(files[filename])
-		if err != nil {
-			return nil, plannerRefusal(fmt.Errorf("plan PostgreSQL schema in %q/%q: %w", namespace, filename, err))
-		}
-		parsed[filename] = desired
+// planRowSecurityTableDefinition plans a file that declares row security
+// when the live table's row security already matches it: the report changes
+// only the table definition, so its statements run as in-place DDL that
+// leaves the policies and settings as they are. matched is false when the
+// row security differs or the table does not exist yet; either one is
+// planned as a single row security operation instead. A table change the
+// planner refuses keeps its own error.
+func planRowSecurityTableDefinition(ctx context.Context, pool *pgxpool.Pool, namespace string, desired statement.DesiredWithRowSecurity) (report plan.Report, matched bool, err error) {
+	report, err = diffplan.PlanWithRowSecurity(ctx, pool, namespace, desired)
+	var review *diffplan.RowSecurityReviewRequired
+	switch {
+	case err == nil:
+		return report, true, nil
+	case errors.As(err, &review):
+		slog.Debug("PostgreSQL row security differs from the schema file; planning it as one row security operation",
+			"namespace", namespace, "table", desired.Table())
+		return plan.Report{}, false, nil
+	case errors.Is(err, schemadiff.ErrTableNotFound):
+		slog.Debug("PostgreSQL table declared with row security does not exist; planning its creation as one row security operation",
+			"namespace", namespace, "table", desired.Table())
+		return plan.Report{}, false, nil
+	default:
+		return plan.Report{}, false, fmt.Errorf("plan PostgreSQL table %q: %w%s", desired.Table(), err, referencedTableRemedy(err))
 	}
-	return parsed, nil
 }
 
-// plannerRefusal reports a decline of the declared schema as a plan refusal.
-// pg-sprite names each decline with a sentinel: a file its parser does not
-// admit (two tables, a statement a desired file may not hold, partitions, an
-// enum type mixed with other statements or carrying a bad label), a shape the
+// plannerRefusal reports a planner's decline of the declared schema as a plan
+// refusal. A planner reads the target as well as the files, so its errors mix
+// declines with failures of the connection or the role, and only the declines
+// are refusals. pg-sprite names each decline with a sentinel: a shape the
 // planner refuses while it builds the table (a partition or inheritance
 // declaration, a constraint repeated within one file, an expression whose text
 // never settles), a change no ALTER can converge, a foreign key to a table the
-// target lacks, and policies that read each other back. Each is fixed by
-// editing the schema files. Any other failure, such as a syntax error, a lost
-// connection, or a missing privilege, is returned as it came.
+// target lacks or a schema the plan may not reach (see foreignKeyReach), a
+// statement of the file the server rejects while the planner
+// builds the table on its scratch schema (a duplicate name, a type with no
+// operator class for its index, a column that does not exist), policies that
+// read each other back, and the parser's own
+// refusals when a planner reaches them. Each is fixed by editing the schema
+// files. A grant the planner proves missing, such as CREATE on the database
+// for the scratch schema, is refused too, naming the GRANT to run, and so is
+// any other privilege the planning role lacks on the target: see
+// planningPrivilegeRefusal. Any other failure, such as a lost connection, is
+// returned as it came. A file the parser does not admit never reaches a
+// planner: parseSchemaFiles refuses it first.
 //
 // pg-sprite keeps the closed set of these refusals in its migrate package,
 // which also carries its schema change runner, so the sentinels are named here
 // until a lighter pg-sprite package exports a predicate over that set.
-func plannerRefusal(err error) error {
+func plannerRefusal(namespace, filename string, err error) error {
+	if privilegeErr, ok := errors.AsType[*preflight.PrivilegeError](err); ok {
+		slog.Info("PostgreSQL plan refused: the connected role lacks a grant planning needs",
+			"namespace", namespace, "file", filename,
+			"tier", privilegeErr.Tier, "check", privilegeErr.Check, "error", err)
+		// The GRANT is the fix, and no retry can succeed without it. The
+		// planner's own text names a pg-sprite document, so the refusal is
+		// worded here.
+		message := fmt.Sprintf("the database role SchemaBot connects as lacks a grant planning needs; run `%s`, then plan again", privilegeErr.Grant)
+		if privilegeErr.Hint != "" {
+			message += "; " + privilegeErr.Hint
+		}
+		return &engine.PlanRefusedError{Err: &engine.OperatorMessage{Message: message, Err: err}}
+	}
+	wrapped := fmt.Errorf("plan PostgreSQL schema in %q/%q: %w", namespace, filename, err)
 	switch {
 	case errors.Is(err, statement.ErrMultipleCreateTables),
 		errors.Is(err, statement.ErrDisallowedStatement),
@@ -74,26 +117,121 @@ func plannerRefusal(err error) error {
 		errors.Is(err, schemadiff.ErrExpressionUnsettled),
 		errors.Is(err, schemadiff.ErrUnsupportedChange),
 		errors.Is(err, schemadiff.ErrReferencedTableNotFound),
-		errors.Is(err, executor.ErrPolicyRecursion):
-		return &engine.PlanRefusedError{Err: err}
+		errors.Is(err, schemadiff.ErrForeignKeySchemaNotAllowed),
+		errors.Is(err, statement.ErrForeignKeyIntoSystemSchema),
+		errors.Is(err, errForeignKeyIntoManagedNamespace),
+		errors.Is(err, errForeignKeyIntoReservedSchema),
+		errors.Is(err, errForeignKeyIntoMissingSchema),
+		errors.Is(err, schemadiff.ErrDesiredStatementRejected),
+		errors.Is(err, schemadiff.ErrNonExtensionObject),
+		errors.Is(err, executor.ErrPolicyRecursion),
+		errors.As(err, new(*removedRowSecurityError)):
+		return &engine.PlanRefusedError{Err: wrapped}
 	}
-	return err
+	if refusal := planningPrivilegeRefusal(namespace, filename, wrapped); refusal != nil {
+		return &engine.PlanRefusedError{Err: refusal}
+	}
+	return wrapped
 }
 
-// referencedTableRemedy names the fix for a foreign key the planner cannot
-// bind. The planner copies each referenced table's shape from the live
-// database, so the referenced table must already exist on the target: a
-// schema file that creates it in the same plan does not help. The planning
-// role must also hold SELECT and REFERENCES on it. It returns an empty
-// string for every other failure.
-func referencedTableRemedy(err error) string {
+// planningPrivilegeError is a schema file the planning role cannot plan for
+// want of a privilege on the target. Planning again fails the same way until
+// the grant is made, so it is a refusal about the target rather than the
+// files, and its text ends in the grant to make.
+type planningPrivilegeError struct {
+	text string
+	err  error
+}
+
+func (e *planningPrivilegeError) Error() string { return e.text }
+func (e *planningPrivilegeError) Unwrap() error { return e.err }
+
+// planningPrivilegeRefusal returns the refusal for a plan that failed on a
+// privilege the planning role lacks, or nil for any other failure. A privilege
+// pg-sprite checked itself never reaches it: plannerRefusal words that one from
+// the PrivilegeError's GRANT. A foreign key's referenced table names the
+// privilege it needs. Otherwise the server's insufficient_privilege message
+// names the object, and
+// the refusal says to grant the privilege it names or to remove what needs it:
+// the scratch build also runs the file's own statement, so a clause the role
+// may not use, such as a tablespace it cannot create in, raises the same code.
+//
+// The text leads with the remedy and ends with the file, so a renderer that
+// clamps it loses the context before the GRANT. It carries the server's
+// message alone, never the wrapped chain: a connection error's text names the
+// login, host, and address it dialed, which the operator-facing refusal must
+// not show. The full chain goes to the server log.
+func planningPrivilegeRefusal(namespace, filename string, wrapped error) *planningPrivilegeError {
+	var text string
+	if ref, ok := referencedTablePrivilege(wrapped); ok {
+		text = fmt.Sprintf("grant SchemaBot's role %s on the table a foreign key references, then re-plan: %s (", ref.privilege, ref.message)
+		if ref.sqlstate != "" {
+			text += "SQLSTATE " + ref.sqlstate + "; "
+		}
+		text += fmt.Sprintf("file %q/%q)", namespace, filename)
+	} else if denied, ok := errors.AsType[*pgconn.PgError](wrapped); ok && denied.Code == sqlstateInsufficientPrivilege {
+		text = fmt.Sprintf("grant SchemaBot's role the privilege this error names, or remove what needs it from the file, then re-plan: %s (SQLSTATE %s; file %q/%q)", denied.Message, denied.Code, namespace, filename)
+	} else {
+		return nil
+	}
+	slog.Warn("PostgreSQL plan refused: the planning role lacks a privilege on the target",
+		"namespace", namespace,
+		"file", filename,
+		"error", wrapped)
+	return &planningPrivilegeError{text: text, err: wrapped}
+}
+
+// referencedTableGrant is a privilege the planning role lacks on a table a
+// foreign key references, with the message that names the table.
+type referencedTableGrant struct {
+	// privilege is SELECT or REFERENCES.
+	privilege string
+	// message is the server's when the server refused the read, and
+	// pg-sprite's own error otherwise, without the context the engine
+	// wrapped around it.
+	message string
+	// sqlstate is the server's code, empty when pg-sprite checked the
+	// privilege itself.
+	sqlstate string
+}
+
+// referencedTablePrivilege returns the grant a foreign key's referenced table
+// needs, and false for any other failure.
+func referencedTablePrivilege(err error) (referencedTableGrant, bool) {
 	switch {
-	case errors.Is(err, schemadiff.ErrReferencedTableNotFound):
-		return "; a foreign key can reference only a table that already exists on the target, so apply the referenced table first, then add the foreign key to the file in a later change"
 	case errors.Is(err, schemadiff.ErrReferencedTableNotReadable):
-		return "; grant the planning role SELECT on the referenced table, then re-plan"
+		if denied, ok := errors.AsType[*pgconn.PgError](err); ok {
+			return referencedTableGrant{privilege: "SELECT", message: denied.Message, sqlstate: denied.Code}, true
+		}
+		return referencedTableGrant{privilege: "SELECT", message: sentinelCause(err, schemadiff.ErrReferencedTableNotReadable).Error()}, true
 	case errors.Is(err, schemadiff.ErrReferencedTableNotReferenceable):
-		return "; grant the planning role REFERENCES on the referenced table, then re-plan"
+		return referencedTableGrant{privilege: "REFERENCES", message: sentinelCause(err, schemadiff.ErrReferencedTableNotReferenceable).Error()}, true
+	}
+	return referencedTableGrant{}, false
+}
+
+// sentinelCause returns the error in err's chain that wraps sentinel most
+// directly: the error the planner returned, carrying its detail, with none of
+// the context the engine wrapped around it. The walk follows single wraps
+// and stops above the sentinel, which wraps nothing.
+func sentinelCause(err, sentinel error) error {
+	cause := err
+	for next := errors.Unwrap(cause); next != nil && errors.Unwrap(next) != nil && errors.Is(next, sentinel); next = errors.Unwrap(cause) {
+		cause = next
+	}
+	return cause
+}
+
+// referencedTableRemedy names the fix for a foreign key that references a
+// table the target does not have. The planner copies each referenced table's
+// shape from the live database, so the referenced table must already exist on
+// the target: a schema file that creates it in the same plan does not help. It
+// returns an empty string for every other failure; a referenced table the
+// planning role cannot read or reference is a planning privilege refusal,
+// which leads with the grant (see planningPrivilegeRefusal).
+func referencedTableRemedy(err error) string {
+	if errors.Is(err, schemadiff.ErrReferencedTableNotFound) {
+		return "; a foreign key can reference only a table that already exists on the target, so apply the referenced table first, then add the foreign key to the file in a later change"
 	}
 	return ""
 }

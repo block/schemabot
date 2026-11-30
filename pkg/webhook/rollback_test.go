@@ -15,6 +15,7 @@ import (
 
 	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/engine"
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/webhook/action"
@@ -266,9 +267,10 @@ func TestHandleRollbackCommandStorageUnavailablePostsError(t *testing.T) {
 
 	installClient := ghclient.NewInstallationClient(client, testLogger())
 	h := &Handler{
-		service:   api.New(nil, &api.ServerConfig{}, nil, testLogger()),
-		ghClients: ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: installClient}),
-		logger:    testLogger(),
+		insecureSkipSignatureVerification: true,
+		service:                           api.New(nil, &api.ServerConfig{}, nil, testLogger()),
+		ghClients:                         ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: installClient}),
+		logger:                            testLogger(),
 	}
 
 	h.handleRollbackCommand("octocat/hello-world", 1, 12345, "hubot", CommandResult{
@@ -409,6 +411,82 @@ func TestHandleRollbackConfirmBlockKeepsDeferCutoverInTheRetry(t *testing.T) {
 	assertRollbackLockPinKept(t, locks)
 }
 
+// A rollback whose every change runs as direct execution has no cutover to
+// defer, so rollback-confirm with --defer-cutover is refused with the command
+// to re-issue without the flag, and the lock keeps pinning the rollback plan so
+// that command confirms it.
+func TestHandleRollbackConfirmRejectsDeferCutoverOnAllDirectPlan(t *testing.T) {
+	locks := &actorAuthLockStore{locks: []*storage.Lock{prOwnedRollbackLock()}}
+	h, comments := newRollbackConfirmHandler(t, locks, testLogger(), []storage.TableChange{{
+		Table:         "users",
+		DDL:           "ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`)",
+		Operation:     "alter",
+		ExecutionMode: engine.ExecutionModeDirect,
+	}}, nil)
+
+	retry, err := h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "hubot",
+		CommandResult{Action: action.RollbackConfirm, Environment: "staging", DeferCutover: true})
+	require.NoError(t, err)
+	assert.False(t, retry, "the refusal is the command's answer, not a retryable failure")
+
+	body := requireComment(t, comments, "rollback-confirm --defer-cutover refusal")
+	assert.Contains(t, body, "`--defer-cutover` has no effect on this rollback: every change runs directly as native DDL")
+	assert.Contains(t, body, "Re-run `schemabot rollback-confirm -e staging`, without `--defer-cutover`.")
+	assertRollbackLockPinKept(t, locks)
+}
+
+// An all-direct rollback with an unsafe change, confirmed with --defer-cutover
+// and no consent, is refused for the unsafe change first. Its retry command
+// leaves out --defer-cutover, which rollback-confirm would refuse on this
+// plan, so following it confirms the rollback in one more step.
+func TestHandleRollbackConfirmUnsafeRetryDropsDeferCutoverOnAllDirectPlan(t *testing.T) {
+	locks := &actorAuthLockStore{locks: []*storage.Lock{prOwnedRollbackLock()}}
+	h, comments := newRollbackConfirmHandler(t, locks, testLogger(), []storage.TableChange{{
+		Table:         "users",
+		DDL:           "ALTER TABLE `users` DROP COLUMN `legacy`",
+		Operation:     "alter",
+		IsUnsafe:      true,
+		UnsafeReason:  `Column "legacy" is dropped`,
+		ExecutionMode: engine.ExecutionModeDirect,
+	}}, nil)
+
+	retry, err := h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "hubot",
+		CommandResult{Action: action.RollbackConfirm, Environment: "staging", DeferCutover: true})
+	require.NoError(t, err)
+	assert.False(t, retry)
+
+	body := requireComment(t, comments, "rollback unsafe-changes refusal")
+	assert.Contains(t, body, "**⛔ Rollback rejected**: 1 unsafe change detected")
+	assertPasteableCommand(t, body, "schemabot rollback-confirm -e staging")
+	assert.NotContains(t, body, "--defer-cutover")
+	assertRollbackLockPinKept(t, locks)
+}
+
+// The same plan confirmed with --allow-unsafe and --defer-cutover passes the
+// unsafe gate and is refused for the flag that has nothing to defer. The
+// offered command keeps --allow-unsafe, so it confirms the rollback rather
+// than hitting the unsafe refusal.
+func TestHandleRollbackConfirmDeferCutoverRefusalKeepsUnsafeConsent(t *testing.T) {
+	locks := &actorAuthLockStore{locks: []*storage.Lock{prOwnedRollbackLock()}}
+	h, comments := newRollbackConfirmHandler(t, locks, testLogger(), []storage.TableChange{{
+		Table:         "users",
+		DDL:           "ALTER TABLE `users` DROP COLUMN `legacy`",
+		Operation:     "alter",
+		IsUnsafe:      true,
+		UnsafeReason:  `Column "legacy" is dropped`,
+		ExecutionMode: engine.ExecutionModeDirect,
+	}}, nil)
+
+	retry, err := h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "hubot",
+		CommandResult{Action: action.RollbackConfirm, Environment: "staging", AllowUnsafe: true, DeferCutover: true})
+	require.NoError(t, err)
+	assert.False(t, retry)
+
+	body := requireComment(t, comments, "rollback-confirm --defer-cutover refusal")
+	assert.Contains(t, body, "Re-run `schemabot rollback-confirm -e staging --allow-unsafe`, without `--defer-cutover`.")
+	assertRollbackLockPinKept(t, locks)
+}
+
 // A rollback of a sharded keyspace whose shards diverge carries a column drop
 // only one shard needs. The namespace-level view shows only the safe column
 // add, so the refusal must read the per-shard changes: it names the drop with
@@ -486,6 +564,31 @@ func TestRollbackPlanCommentData_ListsUnsafeChanges(t *testing.T) {
 	assert.NotContains(t, templates.RenderRollbackPlanComment(safe), "unsafe")
 }
 
+// A rollback plan whose reverse statement runs as direct execution names the
+// table and the planner's reason on the rollback plan comment, as the apply
+// plan comment does, so rollback-confirm consents to a plan that showed it.
+func TestRollbackPlanCommentData_DisclosesDirectExecution(t *testing.T) {
+	apply := &storage.Apply{ApplyIdentifier: "apply_5d2e8a", Database: "orders", Environment: "staging", DatabaseType: "mysql"}
+	restoreKey := &apitypes.TableChangeResponse{TableName: "users", Namespace: "orders", ChangeType: "alter",
+		DDL:           "ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`)",
+		ExecutionMode: engine.ExecutionModeDirect, ModeReason: "the table has ~1,240 rows"}
+	addNote := &apitypes.TableChangeResponse{TableName: "orders", Namespace: "orders", ChangeType: "alter",
+		DDL: "ALTER TABLE `orders` ADD COLUMN `note` varchar(255)"}
+	planResp := &apitypes.PlanResponse{
+		PlanID:  "plan_rb_direct",
+		Changes: []*apitypes.SchemaChangeResponse{{Namespace: "orders", TableChanges: []*apitypes.TableChangeResponse{restoreKey, addNote}}},
+	}
+
+	data := (&Handler{}).rollbackPlanCommentData(apply, planResp, "testuser")
+	require.Len(t, data.DirectChanges, 1)
+	assert.Equal(t, "users", data.DirectChanges[0].Table)
+	assert.Equal(t, "the table has ~1,240 rows", data.DirectChanges[0].Reason)
+
+	body := templates.RenderRollbackPlanComment(data)
+	assert.Contains(t, body, "⚙️ **Direct execution**: 1 change will run as native MySQL DDL, not through Spirit")
+	assert.Contains(t, body, "- `users`: the table has \\~1,240 rows")
+}
+
 // A rollback that drops a column on every shard carries the drop both on the
 // namespace-level view and on each shard row. The comment lists it once, from
 // the shard rows, rather than counting the collapsed duplicate as a second
@@ -506,6 +609,35 @@ func TestPlanUnsafeChangesListsAUniformShardDropOnce(t *testing.T) {
 	require.Len(t, unsafe, 1)
 	assert.Equal(t, "orders", unsafe[0].Table)
 	assert.Equal(t, []string{"-80", "80-"}, unsafe[0].Shards)
+}
+
+// A rollback plan with a direct change on one shard of a sharded namespace and
+// a direct change in an unsharded namespace discloses both, so the operator
+// sees every table whose writes will block before confirming.
+func TestPlanDirectChangesListsEveryNamespaceOfAMixedPlan(t *testing.T) {
+	events := &apitypes.TableChangeResponse{TableName: "events", Namespace: "commerce", ChangeType: "alter",
+		ExecutionMode: "direct", ModeReason: "the table has ~1,240 rows"}
+	codes := &apitypes.TableChangeResponse{TableName: "codes", Namespace: "lookup", ChangeType: "alter",
+		ExecutionMode: "direct", ModeReason: "the table has ~300 rows"}
+	planResp := &apitypes.PlanResponse{
+		PlanID: "plan_rb_mixed_direct",
+		Changes: []*apitypes.SchemaChangeResponse{
+			{Namespace: "commerce", TableChanges: []*apitypes.TableChangeResponse{events}},
+			{Namespace: "lookup", TableChanges: []*apitypes.TableChangeResponse{codes}},
+		},
+		Shards: []*apitypes.ShardPlanResponse{
+			{Namespace: "commerce", Shard: "-80", Changes: []*apitypes.TableChangeResponse{events}},
+			{Namespace: "commerce", Shard: "80-"},
+		},
+	}
+
+	direct := planDirectChanges(planResp)
+	require.Len(t, direct, 2)
+	assert.Equal(t, "events", direct[0].Table)
+	assert.Equal(t, []string{"-80"}, direct[0].Shards)
+	assert.Equal(t, "codes", direct[1].Table)
+	assert.Equal(t, "the table has ~300 rows", direct[1].Reason)
+	assert.Empty(t, direct[1].Shards)
 }
 
 // A rollback whose stored plan removes a vindex is refused without

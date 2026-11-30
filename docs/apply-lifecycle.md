@@ -8,6 +8,7 @@
 - [The one rule](#the-one-rule)
 - [State reference](#state-reference)
 - [The retry budget](#the-retry-budget)
+- [Refused at plan time](#refused-at-plan-time)
 - [Refused before an apply exists](#refused-before-an-apply-exists)
 - [Recovering from a failed apply](#recovering-from-a-failed-apply)
 - [What cleans up after a failed rollout](#what-cleans-up-after-a-failed-rollout)
@@ -72,7 +73,7 @@ per statement).
         │    └─ task         one per DDL statement (per shard on sharded Vitess)
         ├─ control requests  durable operator commands — stop/start/cancel,
         │                    cutover, release, revert/skip-revert
-        ├─ apply logs        audit trail — powers `schemabot logs`
+        ├─ apply logs        event log — powers `schemabot logs`
         └─ comments          tracked PR comments — progress + summary recovery
 
  checks   per-database rows -> one aggregate GitHub Check Run
@@ -158,6 +159,11 @@ so in its reply, and a `stop` sent from anywhere else gets a "Start Withdrawn"
 comment on the PR.
 A `stop` on a `stopped` apply with no `start` waiting is refused with
 `409 already_stopped`.
+A `stop` on an apply whose engine has no paused phase, such as PostgreSQL, is
+refused with `400` before anything is recorded. The error code names the next
+step: `stop_unsupported_cancel` when `cancel` ends it, `stop_unsupported_finishes`
+when it finishes on its own and `progress` follows it, and `stop_unsupported`
+when SchemaBot can't tell which.
 
 ## The retry budget
 
@@ -175,6 +181,21 @@ already in the table that cannot be stored under the new definition (a NULL in a
 column the change makes `NOT NULL`). Any failure SchemaBot does not recognize as
 one of these keeps its retry budget. That includes a missing grant found by
 Spirit's own privilege check before a copy, which Spirit reports without a code.
+
+A recovery that cannot re-plan the apply against the live target pauses it as
+`failed_retryable` with the cause. If the re-plan fails the same way every time,
+the apply uses up its budget and fails, instead of reading as `running`
+indefinitely. A re-plan the engine refuses permanently, such as live schema that
+drifted from the reviewed plan, fails the apply at once.
+
+Two applies are left in their current state instead, and the next claim runs the
+recovery again:
+
+- An apply in its revert phase. A pause would erase the task states the next
+  recovery uses to reattach to the revert.
+- A deferred cutover apply whose engine cutover signal is gone. A pause would
+  skip the signal check on the next claim, so remaining work would resume
+  instead of stopping for manual reconciliation.
 
 A clean shutdown is not one of these failures. A process that stops on purpose
 hands its claims back and leaves the apply active, so a peer driver resumes it
@@ -238,6 +259,45 @@ Two things end the loop:
 Either way, the apply is then terminalized as permanent `failed`, and the
 normal recovery path applies: fix the cause, fresh plan, fresh apply. A new
 apply starts every operation with a full budget.
+
+## Refused at plan time
+
+`POST /api/plan` answers `422 schema_refused` when the engine cannot plan the
+schema files as written, a schema file does not parse, or the target refuses
+what planning needs, such as a PostgreSQL DSN that points at a
+transaction-mode connection pooler. The `error` names the remedy: usually a
+change to the files, sometimes a condition to wait for, such as a table to
+drop going quiet. For a target refusal it names the change the target needs:
+a grant SchemaBot's role lacks, such as `USAGE` on a schema, or a different
+connection. Follow it, then plan again; repeating the
+request before then gets the same answer. A `5xx` is a server fault, and a
+retry may succeed.
+
+When the refusal is about statements in the schema files, `problems` lists
+each one, and `plan --json` repeats the list in its error:
+
+```json
+{
+  "error": "plan failed: SchemaBot can't plan the schema files. Fix this problem, then plan again:\n- app/orders.sql, line 2: SchemaBot doesn't manage this comment. Remove the statement from the file, and manage the comment outside SchemaBot.",
+  "error_code": "schema_refused",
+  "problems": [
+    {
+      "file": "app/orders.sql",
+      "line": 2,
+      "message": "SchemaBot doesn't manage this comment. Remove the statement from the file, and manage the comment outside SchemaBot.",
+      "statement": "COMMENT ON TABLE orders IS 'customer orders'"
+    }
+  ]
+}
+```
+
+A remote data plane lists at most 25 statements and counts the rest in
+`problems_omitted`.
+
+In a rollout, a member the engine refuses is listed under the rollout's
+members needing attention, with the refusal as its detail, and the response
+is `200` for the members that planned. The pull request's plan comment names
+the member with the same detail.
 
 ## Refused before an apply exists
 
@@ -426,15 +486,6 @@ sent after SchemaBot's is answered by SchemaBot's, so the apply still ends
 
 ## Guidance for agents
 
-- Treat terminal states as facts, not obstacles. If an apply is `failed`,
-  `cancelled`, or `reverted`, the next action is always a fresh plan — never a
-  mutation of the existing apply.
-- `failed_retryable` means wait. Recovery is automatic; re-planning while it is
-  still retrying will be blocked because the apply still counts as active on
-  its target.
-- Use the apply identifier (the user-facing string, not a numeric row ID) when
-  querying status, reading logs, or issuing control commands.
-- Control commands (`stop`, `start`, `cancel`, `cutover`, and the rest) are the
-  only supported way to influence a live apply. They are recorded durably
-  before they are acknowledged, so a command survives pod restarts and lease
-  handovers — issue it once and watch the status or PR comment for the effect.
+An agent with the [SchemaBot agent skill](ai-agents.md#install-the-agent-skill) reads these
+states for itself: a final state means a fresh plan, and `failed_retryable`
+means wait. Its [apply states](../skills/schemabot/references/refusals-and-failures.md#apply-states) reference has the details.

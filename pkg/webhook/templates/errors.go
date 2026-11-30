@@ -2,7 +2,6 @@ package templates
 
 import (
 	"fmt"
-	"html"
 	"strings"
 	"text/template"
 
@@ -59,6 +58,9 @@ type SchemaErrorData struct {
 	// names. When set, the comment lists them with where each one is in
 	// place of the error text.
 	PlanProblems RefusedStatements
+	// DatabaseType is the type of the database a refused plan was for, which
+	// picks the guide section the PlanProblems list links. Empty links none.
+	DatabaseType string
 }
 
 // UnregisteredSchemaConfigData identifies one schema config whose database the
@@ -625,10 +627,10 @@ func RenderGenericError(data SchemaErrorData) string {
 		return offerSupportChannel(refusal)
 	}
 	// The error detail is untrusted engine or infrastructure error text:
-	// sanitize it, escape HTML, and keep a multi-line message inside the
-	// blockquote so it cannot leak endpoints, inject markup, or escape into
-	// the surrounding comment structure.
-	data.ErrorDetail = quoteBlockLines(html.EscapeString(sanitizeCommentError(data.ErrorDetail)))
+	// sanitize it, escape HTML, write mentions as code, and keep a multi-line
+	// message inside the blockquote so it cannot leak endpoints, inject markup,
+	// notify anyone, or escape into the surrounding comment structure.
+	data.ErrorDetail = quoteBlockLines(errorDetailMarkdown(sanitizeCommentError(data.ErrorDetail)))
 	return offerSupportChannel(renderTemplate(tmplGenericError, data))
 }
 
@@ -646,6 +648,7 @@ func renderPlanRefusal(data SchemaErrorData) (string, bool) {
 		return "", false
 	}
 	sb.WriteString(glyph.Attention + " The plan runs once these statements change. Fix them in the schema files and push a commit.\n")
+	writeSchemaFileGuide(&sb, data.DatabaseType)
 	return sb.String(), true
 }
 

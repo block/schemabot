@@ -150,6 +150,12 @@ type onboardWritePlan struct {
 	// skipped names the live tables the pull skipped because schema files
 	// cannot describe them. Each is also in exclusions' ignore_tables.
 	skipped []skippedTableGroup
+	// leftOut names the live indexes the files leave out because the table
+	// does not deliver them, each with its fix.
+	leftOut []initLeftOutIndex
+	// unmanaged names the live objects the files do not declare, such as
+	// views, functions and partitions.
+	unmanaged []initUnmanagedObject
 }
 
 // preservedExclusions returns the ignore_namespaces, ignore_tables and
@@ -312,6 +318,12 @@ func buildOnboardWritePlan(schemaRoot string, resp *apitypes.PullSchemaResponse,
 		if err := rejectCaseCollisions("table in "+namespace, tableNames); err != nil {
 			return nil, err
 		}
+		// An enum type's file sits beside the table files, so its name must
+		// not collide with a table's on a case-insensitive filesystem either.
+		enumTypeNames := slices.Sorted(maps.Keys(pulled.EnumTypes))
+		if err := rejectCaseCollisions("table or enum type in "+namespace, slices.Concat(tableNames, enumTypeNames)); err != nil {
+			return nil, err
+		}
 		// The filter above matches as written, because an entry must never
 		// withhold a table it does not name, while the engines refuse a
 		// declared-and-ignored table with case folded. A live DATABASECHANGELOG under an
@@ -333,7 +345,7 @@ func buildOnboardWritePlan(schemaRoot string, resp *apitypes.PullSchemaResponse,
 				Reason:    group.Reason,
 			})
 		}
-		if len(tableNames) == 0 && len(pulled.Artifacts) == 0 {
+		if len(tableNames) == 0 && len(enumTypeNames) == 0 && len(pulled.Artifacts) == 0 {
 			// Keep empty scope explicit: a comment-only SQL file declares no tables
 			// while preserving the namespace for future plans and version control.
 			// A namespace whose every table is withheld lands here too — the
@@ -351,6 +363,12 @@ func buildOnboardWritePlan(schemaRoot string, resp *apitypes.PullSchemaResponse,
 				files[filepath.Join(namespacePrefix, namespace, tableName+".sql")] = content
 			}
 		}
+		for _, enumTypeName := range enumTypeNames {
+			if err := validateRelativePathPart("enum type", enumTypeName); err != nil {
+				return nil, err
+			}
+			files[filepath.Join(namespacePrefix, namespace, enumTypeName+".sql")] = pulled.EnumTypes[enumTypeName]
+		}
 		if vschema := pulled.Artifacts["vschema.json"]; vschema != "" {
 			files[filepath.Join(namespacePrefix, namespace, "vschema.json")] = vschema
 		}
@@ -358,7 +376,7 @@ func buildOnboardWritePlan(schemaRoot string, resp *apitypes.PullSchemaResponse,
 
 	if len(formatErrors) > 0 {
 		return nil, fmt.Errorf("onboarding refused; no files were written:\n%w\n\n"+
-			"To recover, use pull with -o json and the same database, environment, connection, and namespace flags to retrieve the original SQL. "+
+			"To recover, use pull with --json and the same database, environment, connection, and namespace flags to retrieve the original SQL. "+
 			"Create the schema root manually, preserving every managed table, schema option, comment, and namespace artifact; format the SQL across multiple lines. "+
 			"Then run plan against the source environment and require no schema changes. "+
 			"See docs/cli.md#recovering-from-onboarding-formatting-errors. "+
@@ -377,6 +395,8 @@ func buildOnboardWritePlan(schemaRoot string, resp *apitypes.PullSchemaResponse,
 		exclusions:      exclusions,
 		withheld:        withheldGroups,
 		skipped:         skipped,
+		leftOut:         initLeftOutIndexes(resp),
+		unmanaged:       initUnmanagedObjects(resp),
 	}, nil
 }
 
@@ -652,6 +672,12 @@ func (p *onboardWritePlan) printExclusionDisclosure() {
 	templates.WriteExemptTables(p.withheld)
 	for _, group := range p.skipped {
 		templates.WriteOnboardSkippedTables(group.Namespace, group.Tables)
+	}
+	if summary := initLeftOutSummary(p.leftOut); summary != "" {
+		fmt.Print("\n" + summary)
+	}
+	if summary := initUnmanagedSummary(p.unmanaged); summary != "" {
+		fmt.Print("\n" + summary)
 	}
 }
 

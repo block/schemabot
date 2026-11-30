@@ -600,8 +600,30 @@ func TestRenderGenericErrorListsPlanProblems(t *testing.T) {
 	})
 
 	assert.Contains(t, comment, "## "+glyph.Failed+" Plan Failed")
-	assert.Contains(t, comment, "SchemaBot can't plan 1 statement in the schema files:")
+	assert.Contains(t, comment, "SchemaBot can't plan the schema files. Fix this problem:")
 	assert.Contains(t, comment, "**`testapp/orders.sql`, line 3:** Triggers are not managed.\n```sql\nCREATE TRIGGER t BEFORE UPDATE ON orders\n```")
 	assert.Contains(t, comment, "Fix them in the schema files and push a commit.")
 	assert.NotContains(t, comment, "### Error")
+	assert.NotContains(t, comment, "**Docs:**", "a refusal whose database type is unknown links no guide")
+}
+
+// A refused PostgreSQL plan's error comment links the guide's section on what
+// a schema file holds under its push guidance; a refused MySQL plan links
+// none, since the MySQL guide has no such section.
+func TestRenderGenericErrorLinksTheSchemaFileGuide(t *testing.T) {
+	refused := func(databaseType string) string {
+		return RenderGenericError(SchemaErrorData{
+			RequestedBy:  "octocat",
+			Environment:  "staging",
+			CommandName:  "plan",
+			ErrorDetail:  "1 statement in the schema files cannot be planned",
+			DatabaseType: databaseType,
+			PlanProblems: RefusedStatements{Problems: []engine.PlanProblem{
+				{File: "testapp/orders.sql", Line: 3, Message: "Triggers are not managed.", Statement: "CREATE TRIGGER t BEFORE UPDATE ON orders"},
+			}},
+		})
+	}
+
+	assert.Contains(t, refused("postgres"), "Fix them in the schema files and push a commit.\n📖 **Docs:** [What a schema file holds]("+ui.PostgresSchemaFileDocURL+")\n")
+	assert.NotContains(t, refused("mysql"), "**Docs:**")
 }

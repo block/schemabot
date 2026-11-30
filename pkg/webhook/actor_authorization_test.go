@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -503,9 +504,10 @@ func TestWebhookApplyScopedControlCommandBlocksUnauthorizedActor(t *testing.T) {
 	})
 	service := api.New(&actorAuthStorage{apply: apply, locks: &actorAuthLockStore{}}, cfg, nil, testLogger())
 	h := &Handler{
-		service:   service,
-		ghClients: ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())}),
-		logger:    testLogger(),
+		insecureSkipSignatureVerification: true,
+		service:                           service,
+		ghClients:                         ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())}),
+		logger:                            testLogger(),
 	}
 
 	for _, command := range []string{action.Stop, action.Cancel, action.Start} {
@@ -819,6 +821,15 @@ func (s *actorAuthApplyStore) GetByDatabase(_ context.Context, _, _, _ string) (
 	return nil, nil
 }
 
+// GetByPlan serves the rollback-confirm already-ran check with the one apply
+// this store holds, when that apply was created from the requested plan.
+func (s *actorAuthApplyStore) GetByPlan(_ context.Context, planID int64) (*storage.Apply, error) {
+	if s.apply == nil || s.apply.PlanID != planID {
+		return nil, nil
+	}
+	return s.apply, nil
+}
+
 type actorAuthPlanStore struct {
 	storage.PlanStore
 	apply *storage.Apply
@@ -972,9 +983,10 @@ func actorAuthTestHandler(cfg *api.ServerConfig, installClient *ghclient.Install
 func actorAuthStorageTestHandler(cfg *api.ServerConfig, store storage.Storage, installClient *ghclient.InstallationClient) *Handler {
 	service := api.New(store, cfg, nil, testLogger())
 	return &Handler{
-		service:   service,
-		ghClients: ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: installClient}),
-		logger:    testLogger(),
+		insecureSkipSignatureVerification: true,
+		service:                           service,
+		ghClients:                         ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: installClient}),
+		logger:                            testLogger(),
 	}
 }
 
@@ -1029,27 +1041,35 @@ func TestPlanForResolvedDatabaseAllowsDatabaseOperator(t *testing.T) {
 
 // The plan comment lists who can apply only to a reader the apply gate would
 // deny. A reader the gate admits sees nothing, since applying is their happy
-// path, and so does everyone when PR command authorization is off. When the
-// reader's authorization cannot be checked, the list still renders, since it
-// stays true and names whom to ask.
+// path, and so does everyone when PR command authorization is off. A reader the
+// gate denies for not being listed is named as unable to run the apply. Any
+// other denial, such as a database this deployment does not configure, which
+// the gate refuses to everyone on the list too, and a reader whose
+// authorization cannot be checked, see the list without being named: it stays
+// true and names whom to ask.
 func TestApplyAuthorizationForPlanComment(t *testing.T) {
 	listed := &templates.ApplyAuthorizationData{
 		OperatorPrincipals: []string{"octocat/orders-operators", "mona"},
 		OtherPrincipals:    []string{"octocat/schema-admins"},
 	}
+	denied := *listed
+	denied.DeniedReader = "hubot"
+	unconfigured := &templates.ApplyAuthorizationData{OtherPrincipals: []string{"octocat/schema-admins"}}
 	tests := []struct {
 		name       string
 		enabled    bool
 		reader     string
+		database   string
 		teamStatus int
 		want       *templates.ApplyAuthorizationData
 	}{
 		{name: "operator user sees nothing", enabled: true, reader: "mona", teamStatus: http.StatusOK},
 		{name: "admin team member sees nothing", enabled: true, reader: "octo-admin", teamStatus: http.StatusOK},
-		{name: "unlisted reader sees the list", enabled: true, reader: "hubot", teamStatus: http.StatusOK, want: listed},
+		{name: "unlisted reader is told they cannot apply", enabled: true, reader: "hubot", teamStatus: http.StatusOK, want: &denied},
 		{name: "reader that cannot be checked sees the list", enabled: true, reader: "hubot", teamStatus: http.StatusInternalServerError, want: listed},
 		{name: "missing reader sees the list", enabled: true, reader: "", teamStatus: http.StatusOK, want: listed},
 		{name: "authorization off shows nothing", enabled: false, reader: "hubot", teamStatus: http.StatusOK},
+		{name: "reader denied for a database this deployment does not configure is not named", enabled: true, reader: "hubot", database: "someone-elses-db", teamStatus: http.StatusOK, want: unconfigured},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1066,7 +1086,11 @@ func TestApplyAuthorizationForPlanComment(t *testing.T) {
 			})
 			h := actorAuthTestHandler(cfg, installClient)
 
-			assert.Equal(t, tt.want, h.applyAuthorizationForPlanComment(t.Context(), installClient, "octocat/hello-world", 1, "orders", tt.reader))
+			database := tt.database
+			if database == "" {
+				database = "orders"
+			}
+			assert.Equal(t, tt.want, h.applyAuthorizationForPlanComment(t.Context(), installClient, "octocat/hello-world", 1, database, tt.reader))
 		})
 	}
 }
@@ -1416,4 +1440,89 @@ func registerApplyDiscoveryEndpointsDeclaring(t *testing.T, mux *http.ServeMux, 
 			"encoding": "base64",
 		}))
 	})
+}
+
+// failFirstClientFactory fails its first ForInstallation call and serves its
+// client afterwards, the way an installation token fetch that clears a moment
+// later behaves: the authorization client cannot be created, yet a comment
+// posted right after it lands on the PR.
+type failFirstClientFactory struct {
+	fakeClientFactory
+	calls atomic.Int32
+}
+
+func (f *failFirstClientFactory) ForInstallation(installationID int64) (*ghclient.InstallationClient, error) {
+	if f.calls.Add(1) == 1 {
+		return nil, errors.New("installation token unavailable")
+	}
+	return f.fakeClientFactory.ForInstallation(installationID)
+}
+
+// A transient failure to create the authorization client is retryable. A
+// durable attempt withholds the authorization-unavailable comment, because
+// the driver re-drives the command and posts one terminal answer if every
+// attempt fails; synchronous handling has no driver, so the comment is the
+// command's answer. Either way the command fails closed and is retryable.
+func TestTransientAuthorizationClientFailureCommentsOnlyWithoutDurableRetry(t *testing.T) {
+	cores := []struct {
+		name string
+		run  func(t *testing.T, ghClients ghclient.ClientSet, suppress bool) (bool, error)
+	}{
+		{
+			name: "unlock",
+			run: func(t *testing.T, ghClients ghclient.ClientSet, suppress bool) (bool, error) {
+				lockStore := &unlockTestLockStore{locks: []*storage.Lock{prOwnedOrdersLock()}}
+				st := &unlockTestStorage{locks: lockStore, applies: &noActiveAppliesStore{}}
+				h := actorAuthClientSetTestHandler(t, st, ghClients)
+				retry, err := h.unlockCommandCore(t.Context(), time.Now(), "octocat/hello-world", 1, 12345, "testuser",
+					CommandResult{Action: action.Unlock, SuppressRetryComments: suppress})
+				assert.Zero(t, lockStore.releaseCalls, "no lock may be released when the authorization gate cannot run")
+				return retry, err
+			},
+		},
+		{
+			name: "rollback",
+			run: func(t *testing.T, ghClients ghclient.ClientSet, suppress bool) (bool, error) {
+				st := &rollbackTestStorage{applies: &rollbackTestApplyStore{apply: completedSourceApply()}}
+				h := actorAuthClientSetTestHandler(t, st, ghClients)
+				result := rollbackCommand()
+				result.SuppressRetryComments = suppress
+				return h.rollbackCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "testuser", result)
+			},
+		},
+		{
+			name: "stop",
+			run: func(t *testing.T, ghClients ghclient.ClientSet, suppress bool) (bool, error) {
+				st := &planControlStorage{applies: &planControlApplyStore{apply: controlOperationTestApply("spirit")}}
+				h := actorAuthClientSetTestHandler(t, st, ghClients)
+				result := planControlCommandResult()
+				result.SuppressRetryComments = suppress
+				return h.stopCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "testuser", result)
+			},
+		},
+	}
+	for _, core := range cores {
+		t.Run(core.name, func(t *testing.T) {
+			for _, durable := range []bool{true, false} {
+				t.Run(fmt.Sprintf("durable=%t", durable), func(t *testing.T) {
+					client, mux := setupGitHubServer(t)
+					comments := recordComments(t, mux)
+					factory := &failFirstClientFactory{fakeClientFactory: fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())}}
+
+					retry, err := core.run(t, ghclient.NewSingleClientSet(defaultAppName, factory), durable)
+
+					require.Error(t, err)
+					assert.NotErrorIs(t, err, errGitHubAppResolution)
+					assert.True(t, retry, "a transient authorization client-creation failure must stay retryable")
+					if durable {
+						assert.Len(t, comments, 0, "a durable attempt must leave the answer to the driver's terminal comment")
+						return
+					}
+					body := requireComment(t, comments, "authorization-unavailable comment")
+					assert.Contains(t, body, "SchemaBot Authorization Check Failed")
+					assert.Contains(t, body, "No schema change was started")
+				})
+			}
+		})
+	}
 }

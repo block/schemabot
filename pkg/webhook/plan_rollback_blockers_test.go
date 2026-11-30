@@ -16,7 +16,7 @@ import (
 )
 
 // rollbackBlockersTernClient answers a plan the way the PostgreSQL engine
-// does for a namespace holding a foreign key added NOT VALID: the column is
+// does for a namespace whose table has row security and a foreign key: the column is
 // planned, and the table that kept the plan from saving the namespace's
 // current schema is named with why.
 type rollbackBlockersTernClient struct {
@@ -36,7 +36,7 @@ func (c *rollbackBlockersTernClient) Plan(context.Context, *ternv1.PlanRequest) 
 			}},
 			RollbackBlockers: []*ternv1.SkippedTable{{
 				Table:  "orders",
-				Reason: "holds a foreign key added NOT VALID, which a schema file cannot declare",
+				Reason: "foreign keys are not supported in desired row security",
 			}},
 		}},
 	}, nil
@@ -70,7 +70,7 @@ func TestPlanComment_SaysWhyTheApplyCannotBeRolledBack(t *testing.T) {
 		"users.sql": "CREATE TABLE users (id bigint PRIMARY KEY, email text)",
 	}}}
 
-	_, planResp, err := h.executePlanProtoWithTransientRetry(t.Context(), planReq, "octocat/orders", 7)
+	_, planResp, _, err := h.executePlanProtoWithTransientRetry(t.Context(), planReq, "octocat/orders", 7)
 	require.NoError(t, err)
 
 	schema := &ghclient.SchemaRequestResult{Database: "orders", Type: storage.DatabaseTypePostgres}
@@ -78,6 +78,6 @@ func TestPlanComment_SaysWhyTheApplyCannotBeRolledBack(t *testing.T) {
 
 	assert.Contains(t, comment, "ALTER TABLE users ADD COLUMN email text")
 	assert.Contains(t, comment,
-		"⚠️ No rollback for namespace `public`: SchemaBot couldn't save the current schema of the tables below, so an apply of this plan can't be rolled back. To undo the change, revert the schema files in a new pull request.\n\n"+
-			"- `orders`: holds a foreign key added NOT VALID, which a schema file cannot declare\n")
+		"⚠️ No rollback for namespace `public`: rollback needs a schema file for every table the plan manages, and SchemaBot can't write one yet for the tables below. The apply still runs. To undo it, revert the schema files in a new pull request.\n\n"+
+			"- `orders`: foreign keys are not supported in desired row security\n")
 }

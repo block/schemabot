@@ -7,17 +7,21 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/apitypes"
@@ -98,7 +102,7 @@ func TestWebhookRejectsOversizedBody(t *testing.T) {
 }
 
 func TestWebhookIgnoresUnknownEvents(t *testing.T) {
-	h := &Handler{logger: testLogger()} // No secret — skip validation
+	h := &Handler{logger: testLogger(), insecureSkipSignatureVerification: true} // No secret, so the test opts in to unsigned deliveries
 
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook", strings.NewReader(`{}`))
 	req.Header.Set("X-GitHub-Event", "deployment")
@@ -423,9 +427,10 @@ func TestHandleSchemaRequestErrorRendersConfigNotAuthorized(t *testing.T) {
 
 			installClient := ghclient.NewInstallationClient(client, testLogger())
 			h := &Handler{
-				service:   api.New(nil, tc.config, nil, testLogger()),
-				ghClients: ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: installClient}),
-				logger:    testLogger(),
+				insecureSkipSignatureVerification: true,
+				service:                           api.New(nil, tc.config, nil, testLogger()),
+				ghClients:                         ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: installClient}),
+				logger:                            testLogger(),
 			}
 
 			h.handleSchemaRequestError("octocat/hello-world", 1, 12345, "staging", "", "hubot", "apply", &schemaConfigOutsideAllowedDirsError{
@@ -493,6 +498,130 @@ func TestHandleSchemaRequestErrorRendersMultipleConfigs(t *testing.T) {
 	})
 }
 
+// An unexpected failure is answered with the same written lines as every other
+// PR error comment. A remote data plane that did not answer is named by
+// deployment and target, the transport error behind it stays in the server
+// log, and the failure stays retryable for a durable driver.
+func TestHandleSchemaRequestErrorFallbackUsesTheSharedErrorLines(t *testing.T) {
+	const dialFailure = "dial tcp 10.1.2.3:3306: connect: connection refused"
+
+	newHandler := func(t *testing.T) (*Handler, chan string, *bytes.Buffer) {
+		t.Helper()
+		client, mux := setupGitHubServer(t)
+		comments := make(chan string, 1)
+		mux.HandleFunc("POST /repos/octocat/hello-world/issues/1/comments", commentRecorder(t, comments))
+		var logBuf bytes.Buffer
+		return &Handler{
+			service:   api.New(nil, &api.ServerConfig{}, nil, testLogger()),
+			ghClients: ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())}),
+			logger:    slog.New(slog.NewTextHandler(&logBuf, nil)),
+		}, comments, &logBuf
+	}
+
+	t.Run("an unreachable remote deployment names the deployment and not the transport error", func(t *testing.T) {
+		h, comments, logBuf := newHandler(t)
+		requestErr := fmt.Errorf("plan orders/staging: %w", &api.RemoteDeploymentUnavailableError{
+			Deployment: "pie",
+			Target:     "orders-staging",
+			Err:        status.Error(codes.Unavailable, dialFailure),
+		})
+
+		assert.False(t, h.handleSchemaRequestError("octocat/hello-world", 1, 12345, "staging", "orders", "hubot", "plan", requestErr, false))
+
+		body := requireComment(t, comments, "remote unavailable comment")
+		assert.Contains(t, body, userFacingRemoteUnavailableError("pie", "orders-staging"))
+		assert.NotContains(t, body, "10.1.2.3")
+		assert.NotContains(t, body, "dial tcp")
+		assert.Contains(t, logBuf.String(), "10.1.2.3:3306")
+		assert.Contains(t, logBuf.String(), "repo=octocat/hello-world")
+	})
+
+	t.Run("a gRPC unavailable status gets the generic unreachable line", func(t *testing.T) {
+		h, comments, logBuf := newHandler(t)
+		requestErr := fmt.Errorf("plan orders/staging: %w", status.Error(codes.Unavailable, dialFailure))
+
+		assert.False(t, h.handleSchemaRequestError("octocat/hello-world", 1, 12345, "staging", "orders", "hubot", "plan", requestErr, false))
+
+		body := requireComment(t, comments, "gRPC unavailable comment")
+		assert.Contains(t, body, userFacingRemoteUnavailableError("", ""))
+		assert.NotContains(t, body, "10.1.2.3")
+		assert.Contains(t, logBuf.String(), "10.1.2.3:3306")
+	})
+
+	t.Run("a gRPC unavailable error passed along as text gets the fixed line", func(t *testing.T) {
+		h, comments, logBuf := newHandler(t)
+		requestErr := errors.New("plan orders/staging: " + status.Error(codes.Unavailable, dialFailure).Error())
+
+		assert.False(t, h.handleSchemaRequestError("octocat/hello-world", 1, 12345, "staging", "orders", "hubot", "plan", requestErr, false))
+
+		body := requireComment(t, comments, "flattened gRPC unavailable comment")
+		assert.Contains(t, body, unexpectedFailureMessage)
+		assert.NotContains(t, body, "rpc error")
+		assert.Contains(t, logBuf.String(), "10.1.2.3:3306")
+	})
+
+	t.Run("a drop_tables check that could not read the applies says to run the command again", func(t *testing.T) {
+		h, comments, logBuf := newHandler(t)
+		requestErr := fmt.Errorf("plan orders/staging: %w", &api.DropTablesCheckError{Database: "orders", Environment: "staging", Err: errors.New("storage read: " + dialFailure)})
+
+		assert.False(t, h.handleSchemaRequestError("octocat/hello-world", 1, 12345, "staging", "orders", "hubot", "plan", requestErr, false))
+
+		body := requireComment(t, comments, "drop_tables check comment")
+		assert.Contains(t, body, "SchemaBot could not check whether an apply that may still resume needs a table listed under")
+		assert.NotContains(t, body, "storage read")
+		assert.Contains(t, logBuf.String(), "storage read: dial tcp 10.1.2.3:3306")
+	})
+
+	t.Run("a namespace resolution failure names the target and not the data plane error", func(t *testing.T) {
+		h, comments, logBuf := newHandler(t)
+		requestErr := fmt.Errorf("plan shop/staging: %w", &api.NamespaceResolutionError{Database: "shop", Environment: "staging", Deployment: "east", Target: "shop-001", Namespaces: []string{"shop"}, Cause: errors.New("resolve: " + dialFailure)})
+
+		assert.False(t, h.handleSchemaRequestError("octocat/hello-world", 1, 12345, "staging", "shop", "hubot", "plan", requestErr, false))
+
+		body := requireComment(t, comments, "namespace resolution comment")
+		assert.Contains(t, body, "shares with other databases on target")
+		assert.Contains(t, body, "shop-001")
+		assert.NotContains(t, body, "resolve: ")
+		assert.Contains(t, logBuf.String(), "resolve: dial tcp 10.1.2.3:3306")
+	})
+
+	t.Run("an environment that is not configured keeps its text and is the command's answer", func(t *testing.T) {
+		h, comments, _ := newHandler(t)
+		requestErr := &environmentNotConfiguredError{Database: "orders", Environment: "staging"}
+
+		assert.True(t, h.handleSchemaRequestError("octocat/hello-world", 1, 12345, "staging", "orders", "hubot", "plan", requestErr, false))
+
+		body := requireComment(t, comments, "environment not configured comment")
+		assert.Contains(t, body, "is not configured on this server")
+		assert.Contains(t, body, "orders")
+		assert.Contains(t, body, "staging")
+	})
+
+	t.Run("a durable attempt posts nothing for the unexpected failure", func(t *testing.T) {
+		client, mux := setupGitHubServer(t)
+		var posts atomic.Int32
+		mux.HandleFunc("POST /repos/octocat/hello-world/issues/1/comments", func(w http.ResponseWriter, r *http.Request) {
+			posts.Add(1)
+			w.WriteHeader(http.StatusCreated)
+			require.NoError(t, json.NewEncoder(w).Encode(map[string]any{"id": 99}))
+		})
+		h := &Handler{
+			service:   api.New(nil, &api.ServerConfig{}, nil, testLogger()),
+			ghClients: ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())}),
+			logger:    testLogger(),
+		}
+		requestErr := &api.RemoteDeploymentUnavailableError{
+			Deployment: "pie",
+			Target:     "orders-staging",
+			Err:        status.Error(codes.Unavailable, dialFailure),
+		}
+
+		assert.False(t, h.handleSchemaRequestError("octocat/hello-world", 1, 12345, "staging", "orders", "hubot", "plan", requestErr, true))
+
+		assert.Zero(t, posts.Load())
+	})
+}
+
 func TestCheckRunRerequestIgnoresNonSchemaBotCheck(t *testing.T) {
 	h, _, _ := newTestHandler(t)
 
@@ -513,9 +642,10 @@ func TestCheckRunRerequestIgnoresStaleHeadSHA(t *testing.T) {
 
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{
-			"head": map[string]any{"sha": "newsha222", "ref": "feature-branch"},
-			"base": map[string]any{"sha": "def456", "ref": "main", "repo": map[string]any{"default_branch": "main"}},
-			"user": map[string]any{"login": "testuser"},
+			"state": "open",
+			"head":  map[string]any{"sha": "newsha222", "ref": "feature-branch"},
+			"base":  map[string]any{"sha": "def456", "ref": "main", "repo": map[string]any{"default_branch": "main"}},
+			"user":  map[string]any{"login": "testuser"},
 		}))
 	})
 
@@ -526,9 +656,10 @@ func TestCheckRunRerequestIgnoresStaleHeadSHA(t *testing.T) {
 	}, nil, testLogger())
 
 	h := &Handler{
-		service:   service,
-		ghClients: ghclient.NewSingleClientSet(defaultAppName, factory),
-		logger:    testLogger(),
+		insecureSkipSignatureVerification: true,
+		service:                           service,
+		ghClients:                         ghclient.NewSingleClientSet(defaultAppName, factory),
+		logger:                            testLogger(),
 	}
 
 	req := buildCheckRunWebhookRequest(t, checkRunWebhookPayloadOpts{
@@ -541,6 +672,43 @@ func TestCheckRunRerequestIgnoresStaleHeadSHA(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, rr.Code)
 	assert.Contains(t, rr.Body.String(), "stale head SHA")
+}
+
+// Re-run on a SchemaBot check of a closed PR is acknowledged without a plan:
+// a closed PR is read-only history, and close cleanup already removed its
+// stored check state.
+func TestCheckRunRerequestIgnoresClosedPR(t *testing.T) {
+	client, mux := setupGitHubServer(t)
+	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
+		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+			"state": "closed",
+			"head":  map[string]any{"sha": "abc123", "ref": "feature-branch"},
+			"base":  map[string]any{"sha": "def456", "ref": "main", "repo": map[string]any{"default_branch": "main"}},
+			"user":  map[string]any{"login": "testuser"},
+		}))
+	})
+	var fileListCalls atomic.Int64
+	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1/files", func(w http.ResponseWriter, _ *http.Request) {
+		fileListCalls.Add(1)
+		require.NoError(t, json.NewEncoder(w).Encode([]map[string]any{}))
+	})
+	h := &Handler{
+		insecureSkipSignatureVerification: true,
+		service:                           api.New(&emptyStorage{}, &api.ServerConfig{AllowedEnvironments: []string{"staging"}}, nil, testLogger()),
+		ghClients:                         ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())}),
+		logger:                            testLogger(),
+	}
+
+	req := buildCheckRunWebhookRequest(t, checkRunWebhookPayloadOpts{
+		checkName: "SchemaBot (staging)",
+		headSHA:   "abc123",
+	}, nil)
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+
+	require.Equal(t, http.StatusOK, rr.Code)
+	assert.JSONEq(t, `{"message":"check_run rerequest ignored for closed PR"}`, rr.Body.String())
+	assert.Zero(t, fileListCalls.Load(), "a closed PR is not planned again")
 }
 
 // newTestHandler creates a Handler wired to a fake GitHub API server.
@@ -587,9 +755,10 @@ func newTestHandlerWithStorage(t *testing.T, st storage.Storage) (*Handler, chan
 	}, nil, testLogger())
 
 	h := &Handler{
-		service:   service,
-		ghClients: ghclient.NewSingleClientSet(defaultAppName, factory),
-		logger:    testLogger(),
+		insecureSkipSignatureVerification: true,
+		service:                           service,
+		ghClients:                         ghclient.NewSingleClientSet(defaultAppName, factory),
+		logger:                            testLogger(),
 	}
 	drainWebhookWorkOnCleanup(t, h)
 	return h, comments, reactions
@@ -1498,9 +1667,10 @@ func TestWebhookRepoAllowlistRejectsUnregisteredRepo(t *testing.T) {
 	}, nil, testLogger())
 
 	h := &Handler{
-		service:   service,
-		ghClients: ghclient.NewSingleClientSet(defaultAppName, factory),
-		logger:    testLogger(),
+		insecureSkipSignatureVerification: true,
+		service:                           service,
+		ghClients:                         ghclient.NewSingleClientSet(defaultAppName, factory),
+		logger:                            testLogger(),
 	}
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
@@ -1543,9 +1713,10 @@ func TestWebhookRepoAllowlistAllowsRegisteredRepo(t *testing.T) {
 	}, nil, testLogger())
 
 	h := &Handler{
-		service:   service,
-		ghClients: ghclient.NewSingleClientSet(defaultAppName, factory),
-		logger:    testLogger(),
+		insecureSkipSignatureVerification: true,
+		service:                           service,
+		ghClients:                         ghclient.NewSingleClientSet(defaultAppName, factory),
+		logger:                            testLogger(),
 	}
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
@@ -1579,9 +1750,10 @@ func TestWebhookRepoAllowlistEmptyAllowsAll(t *testing.T) {
 	}, nil, testLogger())
 
 	h := &Handler{
-		service:   service,
-		ghClients: ghclient.NewSingleClientSet(defaultAppName, factory),
-		logger:    testLogger(),
+		insecureSkipSignatureVerification: true,
+		service:                           service,
+		ghClients:                         ghclient.NewSingleClientSet(defaultAppName, factory),
+		logger:                            testLogger(),
 	}
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
@@ -1605,8 +1777,9 @@ func TestWebhookRepoAllowlistPullRequestRejectsUnregistered(t *testing.T) {
 	}, nil, testLogger())
 
 	h := &Handler{
-		service: service,
-		logger:  testLogger(),
+		insecureSkipSignatureVerification: true,
+		service:                           service,
+		logger:                            testLogger(),
 	}
 
 	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{action: "opened"}, nil)
@@ -1691,9 +1864,10 @@ func TestSchemaErrorGuidanceUsesServerStrataSetting(t *testing.T) {
 			mux.HandleFunc("POST /repos/octocat/hello-world/issues/1/comments", commentRecorder(t, comments))
 			installClient := ghclient.NewInstallationClient(client, testLogger())
 			h := &Handler{
-				service:   api.New(nil, &api.ServerConfig{ExperimentalStrataEnabled: enabled}, nil, testLogger()),
-				ghClients: ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: installClient}),
-				logger:    testLogger(),
+				insecureSkipSignatureVerification: true,
+				service:                           api.New(nil, &api.ServerConfig{ExperimentalStrataEnabled: enabled}, nil, testLogger()),
+				ghClients:                         ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: installClient}),
+				logger:                            testLogger(),
 			}
 			for _, requestErr := range []error{ghclient.ErrNoConfig, ghclient.ErrInvalidConfig} {
 				h.handleSchemaRequestError("octocat/hello-world", 1, 12345, "staging", "", "hubot", "plan", requestErr, false)

@@ -679,7 +679,7 @@ func (c *LocalClient) runEngineTaskAttempt(ctx context.Context, apply *storage.A
 	request.Changes[0].TableChanges[0].Metadata = metadata
 	needsFiles, err := c.taskNeedsRowSecurityFiles(task)
 	if err != nil {
-		return c.failureVerdictAction(apply.ApplyIdentifier, task, c.markTaskFailed(ctx, task, fmt.Sprintf("resolve row security parser: %v", err)))
+		return c.failureVerdictAction(apply.ApplyIdentifier, task, c.markTaskFailed(ctx, task, fmt.Sprintf("read whether the task's DDL declares row security: %v", err)))
 	}
 	if needsFiles {
 		planID, err := planIDForTasks(apply, []*storage.Task{task})
@@ -881,6 +881,10 @@ type atomicPollState struct {
 	// progressWriteFailures counts consecutive ticks whose task progress
 	// writes did not all land; see pollTaskToCompletion's counterpart.
 	progressWriteFailures int
+
+	// controlReadOutage tracks a run of failed pending control request reads,
+	// which the drive rides out for the lease staleness window.
+	controlReadOutage controlReadOutage
 
 	// stateEnteredAt tracks when the current waiting state was entered,
 	// used for timeout enforcement on deferred cutover and revert window.
@@ -1222,6 +1226,9 @@ func (c *LocalClient) pollTaskToCompletion(ctx context.Context, apply *storage.A
 	// ends on it as its own failure instead of polling on until the frozen row
 	// reads as a stalled drive.
 	var progressWriteFailures int
+	// controlReadOutage tracks a run of failed pending control request reads,
+	// which the drive rides out for the lease staleness window.
+	var controlReadOutage controlReadOutage
 	var resumeEventLogged bool
 	var lastProgressMetadata map[string]string
 	var progressMetadataLeaseLost bool
@@ -1242,15 +1249,30 @@ func (c *LocalClient) pollTaskToCompletion(ctx context.Context, apply *storage.A
 			return taskHandover
 		case <-time.After(max(0, nextPollWait-time.Since(tickStart))):
 			tickStart = time.Now()
-			if !parked.runFullPoll(ctx, c.storage, apply, time.Now(), logger) {
+			if !parked.runFullPollWithin(ctx, c.storage, apply, time.Now(), logger, &controlReadOutage, c.controlReadOutageWindow()) {
 				continue
 			}
-			pending, err := loadPendingControlOperations(ctx, c.storage, apply)
+			pending, readStart, err := c.loadPendingControlOperationsWithin(ctx, apply, &controlReadOutage)
 			if err != nil {
-				logger.Warn("pending control request read failed; current apply owner will exit for operator retry",
-					"task_id", task.TaskIdentifier, "error", err)
-				return taskAbort
+				if ctx.Err() != nil {
+					logger.Info("drive context cancelled while reading pending control requests; handing the apply back for another driver to claim",
+						"task_id", task.TaskIdentifier, "table", task.TableName)
+					return taskHandover
+				}
+				now := time.Now()
+				if controlReadOutage.recordFailure(readStart, now, c.controlReadOutageWindow()) {
+					logger.Error("pending control requests have been unreadable for the lease staleness window; this driver hands the apply back for another driver to claim and halts the engine work this process runs",
+						"task_id", task.TaskIdentifier, "table", task.TableName,
+						"consecutive_read_failures", controlReadOutage.failures, "failing_for", controlReadOutage.failingFor(now), "error", err)
+					return taskHandover
+				}
+				nextPollWait = controlReadOutage.nextPollWait(c.progressPollWait(controlReadOutage.failures), now, c.controlReadOutageWindow())
+				logger.Warn("pending control request read failed; the engine work keeps running and the drive reads again at the next poll",
+					"task_id", task.TaskIdentifier, "table", task.TableName,
+					"consecutive_read_failures", controlReadOutage.failures, "failing_for", controlReadOutage.failingFor(now), "next_poll_in", nextPollWait, "error", err)
+				continue
 			}
+			controlReadOutage.recordSuccess()
 			parked.observe(pending)
 			if pending.has(storage.ControlOperationCancel, storage.ControlOperationStop) {
 				if standDown, err := c.processPendingCancelOrStopControlRequest(ctx, apply); err != nil {
@@ -2006,6 +2028,7 @@ func (c *LocalClient) finalizeSequentialApply(ctx context.Context, apply *storag
 		if handedBack, err := c.cancelTasksQueuedBehindFailure(ctx, apply, tasks, failedTask); handedBack || err != nil {
 			return err
 		}
+		c.releaseFailedApplyArtifacts(ctx, apply, tasks, failedTask)
 		adoptSequentialOutcome(apply, failedTask, stoppedByUser, now)
 		logger.Info("sequential operation drive settled; operator derives the operation row and projects the parent",
 			"stopped_by_user", stoppedByUser, "failed_task", failedTask != nil, "settled_state", apply.State)
@@ -2046,6 +2069,11 @@ func (c *LocalClient) finalizeSequentialApply(ctx context.Context, apply *storag
 	if handedBack, err := c.cancelTasksQueuedBehindFailure(ctx, apply, tasks, failedTask); handedBack || err != nil {
 		return err
 	}
+	// The release runs before the outcome is stored, while this drive still
+	// holds the apply, so no later apply can reach the target between the
+	// failure and the release. A drive that stores no outcome leaves the apply
+	// to the next drive, which releases again and finds nothing left.
+	c.releaseFailedApplyArtifacts(ctx, apply, tasks, failedTask)
 	adoptSequentialOutcome(apply, failedTask, stoppedByUser, now)
 	if err := c.storage.Applies().Update(ctx, apply); err != nil {
 		if c.driveCancelled(ctx, apply, "while persisting the sequential outcome") {
@@ -2138,10 +2166,18 @@ func (c *LocalClient) taskNeedsRowSecurityFiles(task *storage.Task) (bool, error
 	if err != nil {
 		return false, err
 	}
-	rls, ok := parser.(interface{ CanonicalRowSecurity(string) (string, error) })
+	rls, ok := parser.(interface {
+		DeclaresRowSecurity(string) (bool, error)
+	})
 	if !ok {
 		return false, nil
 	}
-	_, err = rls.CanonicalRowSecurity(task.DDL)
-	return err == nil, nil
+	// Both an atomic row security change and the create of a new table with
+	// its row security are applied against the reviewed files, so either one
+	// carries them.
+	declares, err := rls.DeclaresRowSecurity(task.DDL)
+	if err != nil {
+		return false, fmt.Errorf("read whether task %s declares row security: %w", task.TaskIdentifier, err)
+	}
+	return declares, nil
 }

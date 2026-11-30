@@ -809,9 +809,10 @@ func TestE2ECheckRunRerequestReplansCurrentPR(t *testing.T) {
 
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
-			Head: &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new("abc123")},
-			Base: &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
-			User: &gh.User{Login: new("testuser")},
+			State: new("open"),
+			Head:  &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new("abc123")},
+			Base:  &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
+			User:  &gh.User{Login: new("testuser")},
 		})
 	})
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1/files", func(w http.ResponseWriter, _ *http.Request) {
@@ -875,9 +876,10 @@ func TestE2ECheckRunRerequestIgnoresStaleHeadSHA(t *testing.T) {
 	var fileListCalls atomic.Int64
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
-			Head: &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new("newsha222")},
-			Base: &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
-			User: &gh.User{Login: new("testuser")},
+			State: new("open"),
+			Head:  &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new("newsha222")},
+			Base:  &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
+			User:  &gh.User{Login: new("testuser")},
 		})
 	})
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1/files", func(w http.ResponseWriter, _ *http.Request) {
@@ -1704,7 +1706,7 @@ func TestE2EManualPlanReplacesSettledFailedApplyOnlyWhenTargetMatches(t *testing
 			}},
 		}
 
-		_, check, err := h.upsertPlanCheckRecord(t.Context(), installClient, "octocat/hello-world", 1, schema, planResp, "staging", reviewDriftOutcome{})
+		_, check, _, err := h.upsertPlanCheckRecord(t.Context(), installClient, "octocat/hello-world", 1, schema, planResp, "staging", reviewDriftOutcome{}, "")
 		require.NoError(t, err)
 		require.NotNil(t, check)
 
@@ -1722,7 +1724,7 @@ func TestE2EManualPlanReplacesSettledFailedApplyOnlyWhenTargetMatches(t *testing
 			Changes: []*apitypes.SchemaChangeResponse{{Namespace: dbName}},
 		}
 
-		_, check, err := h.upsertPlanCheckRecord(t.Context(), installClient, "octocat/hello-world", 1, schema, planResp, "staging", reviewDriftOutcome{})
+		_, check, _, err := h.upsertPlanCheckRecord(t.Context(), installClient, "octocat/hello-world", 1, schema, planResp, "staging", reviewDriftOutcome{}, "")
 		require.NoError(t, err)
 		require.NotNil(t, check)
 
@@ -1732,6 +1734,38 @@ func TestE2EManualPlanReplacesSettledFailedApplyOnlyWhenTargetMatches(t *testing
 		assert.Equal(t, "newsha222", stored.HeadSHA)
 		assert.False(t, stored.HasChanges)
 		assert.Equal(t, checkConclusionSuccess, stored.Conclusion, "the target matches the PR, so the reconciled environment passes")
+	})
+
+	// A plan that reported errors beside a change stores the failed-plan
+	// summary rather than the change's, so its row and the aggregate title
+	// say the plan failed instead of reading as a plan that only refused a
+	// change.
+	t.Run("a plan with errors beside a change reads as a failed plan", func(t *testing.T) {
+		seedSettledFailure(t)
+		planResp := &apitypes.PlanResponse{
+			Changes: []*apitypes.SchemaChangeResponse{{
+				Namespace: dbName,
+				TableChanges: []*apitypes.TableChangeResponse{{
+					TableName:  "orders",
+					DDL:        "ALTER TABLE `orders` ADD COLUMN `note` varchar(255)",
+					ChangeType: "alter",
+				}},
+			}},
+			Errors: []string{"lint failed for table payments"},
+		}
+
+		_, check, _, err := h.upsertPlanCheckRecord(t.Context(), installClient, "octocat/hello-world", 1, schema, planResp, "staging", reviewDriftOutcome{}, "")
+		require.NoError(t, err)
+		require.NotNil(t, check)
+
+		stored, err := svc.Storage().Checks().Get(t.Context(), "octocat/hello-world", 1, "staging", "mysql", dbName)
+		require.NoError(t, err)
+		require.NotNil(t, stored)
+		assert.True(t, stored.HasChanges)
+		assert.Equal(t, checkConclusionFailure, stored.Conclusion)
+		assert.Equal(t, planFailedCheckSummary, stored.ChangeSummary)
+		assert.False(t, stored.PlanRefused, "a plan with errors is never stored as refused")
+		assert.Equal(t, planFailedCheckText, failedAggregateTitle([]*storage.Check{stored}))
 	})
 }
 

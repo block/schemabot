@@ -9,6 +9,7 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/ddl"
+	"github.com/block/schemabot/pkg/presentation"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/routing"
 	"github.com/block/schemabot/pkg/storage"
@@ -19,6 +20,36 @@ import (
 // failures and internal hostnames, so it is logged with the member rather
 // than returned.
 const unplannedMemberDetail = "could not be planned; see server logs for the cause, then plan again"
+
+// unplannedDetail is the attention detail for a member that could not be
+// planned. A member the engine refused for the declared schema gets the
+// refusal (MemberRefusalDetail); any other failure gets unplannedMemberDetail.
+func unplannedDetail(err error) string {
+	if detail, ok := MemberRefusalDetail(err); ok {
+		return detail
+	}
+	return unplannedMemberDetail
+}
+
+// MemberRefusalDetail is the detail every surface shows for a rollout member
+// the engine refused for the declared schema, and reports whether err is such
+// a refusal. The refusal's own text says what to change, in the schema files
+// or on the target, so it is shown in place of a fixed "see server logs" line,
+// which would send the reader to plan again unchanged. Only the refusal's text
+// is kept, never the wrap around it, which can name an address the member was
+// dialed at. The text still quotes names from the schema files, so it is
+// redacted and kept to one line here, and a markdown surface escapes it too.
+//
+// The plan response and the pull request's plan comment both read it from
+// here, so the CLI, which prints the response, and the comment show the same
+// words for the same member.
+func MemberRefusalDetail(err error) (string, bool) {
+	text, ok := schemaRefusalText(err)
+	if !ok {
+		return "", false
+	}
+	return "refused: " + presentation.InlineError(text), true
+}
 
 // notPlannedBesideErroredPrimaryDetail is the detail a plan response gives
 // for a member that was not planned because the primary's plan reported
@@ -88,6 +119,7 @@ func (s *Service) planRollout(ctx context.Context, req PlanRequest, primaryPlan 
 	}
 	rollout := planRolloutResponse(rollup, "database", req.Database, "environment", req.Environment, "plan_id", primaryPlan.GetPlanId())
 	rollout.ShapeRefusal = rolloutShapeRefusal(req.Database, req.Environment, targets)
+	rollout.UnmatchedDropTables = rollup.UnmatchedDropTables()
 	if len(rollout.Attention) == 0 {
 		refused, err := s.rolloutApplyRefusals(ctx, req.Environment, primaryPlan.GetPlanId(), targets)
 		if err != nil {
@@ -191,7 +223,7 @@ func planRolloutResponse(rollup PlanRollup, logAttrs ...any) *apitypes.PlanRollo
 		switch e.Class {
 		case DeploymentErrored:
 			resp.Attention = append(resp.Attention, &apitypes.PlanMemberAttentionResponse{
-				Member: names[i], Reason: apitypes.PlanMemberUnplanned, Detail: unplannedMemberDetail,
+				Member: names[i], Reason: apitypes.PlanMemberUnplanned, Detail: unplannedDetail(e.Err),
 			})
 			continue
 		case DeploymentDiverged:
@@ -245,7 +277,8 @@ type SizedTableChange struct {
 // list the same tables. Sizes are read from the member's own plan, since each
 // member applies to its own data. A table is listed once however many
 // statements change it, since each statement carries the whole table's
-// estimate, and tables the member creates are left out, having no data yet.
+// estimate. Tables the member creates are left out, having no data yet, and so
+// are tables whose every change is labelled catalog-only.
 // The namespace view carries the estimate, which for a sharded namespace is
 // summed across its shards, while every shard's DDL decides whether the
 // table's cost grows with its size. The tables come from the namespace view
@@ -254,6 +287,7 @@ type SizedTableChange struct {
 // never a table of their own. logAttrs identify the plan in logs.
 func MemberSizedTables(e DeploymentRollupEntry, logAttrs ...any) []SizedTableChange {
 	shardDDL := distinctShardDDL(e.ChangeSet.Shards)
+	catalogOnly := catalogOnlyMemberTables(e)
 	var sized []SizedTableChange
 	listed := make(map[memberTableRef]bool)
 	for _, sc := range e.ChangeSet.Changes {
@@ -266,6 +300,10 @@ func MemberSizedTables(e DeploymentRollupEntry, logAttrs ...any) []SizedTableCha
 			}
 			if tc.GetChangeType() == ternv1.ChangeType_CHANGE_TYPE_CREATE {
 				slog.Debug("table is created by this rollout member's plan; it has no size to show", attrs...)
+				continue
+			}
+			if catalogOnly[ref] {
+				slog.Debug("every change to the table on this rollout member is labelled catalog-only; it gets no size", attrs...)
 				continue
 			}
 			ddls := shardDDL[ref]
@@ -301,6 +339,42 @@ func distinctShardDDL(shards []*ternv1.ShardPlan) map[memberTableRef][]string {
 		}
 	}
 	return byTable
+}
+
+// catalogOnlyMemberTables lists the member's tables whose every change, in
+// the namespace view and on every shard, is labelled catalog-only. The size
+// rule reads DDL alone, and a change such as a type widen can rewrite or scan
+// in general while the engine proved this one touches only the catalog. One
+// unlabelled change, on any shard, keeps the table's size.
+func catalogOnlyMemberTables(e DeploymentRollupEntry) map[memberTableRef]bool {
+	labeled, unlabeled := make(map[memberTableRef]bool), make(map[memberTableRef]bool)
+	record := func(namespace string, tc *ternv1.TableChange) {
+		ref := memberTableRef{namespace, tc.GetTableName()}
+		switch {
+		case tc.GetDdl() == "":
+		case apitypes.LabelsCatalogOnly(tc.GetCatalogOnly(), tc.GetExecutionMode()):
+			labeled[ref] = true
+		default:
+			unlabeled[ref] = true
+		}
+	}
+	for _, sc := range e.ChangeSet.Changes {
+		for _, tc := range sc.GetTableChanges() {
+			record(sc.GetNamespace(), tc)
+		}
+	}
+	for _, sp := range e.ChangeSet.Shards {
+		for _, tc := range sp.GetChanges() {
+			record(sp.GetNamespace(), tc)
+		}
+	}
+	tables := make(map[memberTableRef]bool)
+	for ref := range labeled {
+		if !unlabeled[ref] {
+			tables[ref] = true
+		}
+	}
+	return tables
 }
 
 // memberTableSizes lists one rollout member's size estimate for each table
@@ -344,7 +418,37 @@ func planGroupKey(e DeploymentRollupEntry) string {
 		record(sp.GetNamespace(), sp.GetShard(), sp.GetChanges())
 	}
 	slices.Sort(verdicts)
-	return e.PlanFingerprint + "\x1e" + strings.Join(verdicts, "\x1e")
+	return ChangeLabelsKey(e) + "\x1e" + strings.Join(verdicts, "\x1e")
+}
+
+// ChangeLabelsKey is the entry's plan fingerprint together with the
+// catalog-only label and the notes of every change. Each target proves a
+// change catalog-only against its own catalog, and notes what it found on
+// its own tables, so members that run the same DDL can differ in which
+// statements carry a label or a note. A group shows its first member's
+// labels and notes, so a display group keyed by this never shows one that
+// is not every member's. The fingerprint itself stays the work alone, which
+// is what drift and dedupe compare.
+func ChangeLabelsKey(e DeploymentRollupEntry) string {
+	var labeled []string
+	record := func(namespace, shard string, changes []*ternv1.TableChange) {
+		for _, tc := range changes {
+			if apitypes.LabelsCatalogOnly(tc.GetCatalogOnly(), tc.GetExecutionMode()) {
+				labeled = append(labeled, strings.Join([]string{namespace, shard, tc.GetTableName(), tc.GetDdl()}, "\x00"))
+			}
+			if len(tc.GetNotes()) > 0 {
+				labeled = append(labeled, strings.Join(append([]string{namespace, shard, tc.GetTableName(), tc.GetDdl(), "notes"}, tc.GetNotes()...), "\x00"))
+			}
+		}
+	}
+	for _, sc := range e.ChangeSet.Changes {
+		record(sc.GetNamespace(), "", sc.GetTableChanges())
+	}
+	for _, sp := range e.ChangeSet.Shards {
+		record(sp.GetNamespace(), sp.GetShard(), sp.GetChanges())
+	}
+	slices.Sort(labeled)
+	return e.PlanFingerprint + "\x1d" + strings.Join(labeled, "\x1d")
 }
 
 // RolloutUnrenderedError refuses a rollout-wide plan or apply of an

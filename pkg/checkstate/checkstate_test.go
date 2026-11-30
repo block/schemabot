@@ -412,7 +412,11 @@ func TestDiagnoseRowInEnvironmentNotConfigured(t *testing.T) {
 }
 
 // A reconciliation names the plan of the row's own database, so the command an
-// operator pastes from `checks show` addresses the database that is blocked.
+// operator pastes from `checks show` addresses the database that is blocked. A
+// row whose change was rolled back names the plan of its environment instead:
+// the pull request then matches the target by no longer changing the database,
+// and only a plan that names no database finds no SchemaBot files and clears
+// the block.
 func TestDiagnoseNamesTheBlockedDatabasesPlan(t *testing.T) {
 	t.Parallel()
 
@@ -422,7 +426,8 @@ func TestDiagnoseNamesTheBlockedDatabasesPlan(t *testing.T) {
 	}, headSHA, nil, "", "")
 
 	assert.Equal(t, ReasonReconciliationOwed, got.Reason)
-	assert.Contains(t, got.Remedy, "comment `schemabot plan -e staging -d inventory` on the pull request")
+	assert.Contains(t, got.Remedy, "comment `schemabot plan -e staging` on the pull request")
+	assert.NotContains(t, got.Remedy, " -d ")
 
 	terminal := Diagnose(&storage.Check{
 		HeadSHA: headSHA, Environment: "production", DatabaseType: "mysql", DatabaseName: "orders",
@@ -449,8 +454,8 @@ func TestDiagnoseSchemaRemovedNamesTheTenantsPlan(t *testing.T) {
 	assert.Equal(t, ReasonReconciliationOwed, got.Reason)
 	assert.True(t, got.Blocking)
 	assert.False(t, got.SelfConverging)
-	assert.Equal(t, MatchTargetRemedy(PlanCommand("staging", "orders", "tenant-a")), got.Remedy)
-	assert.Contains(t, got.Remedy, "`schemabot plan -e staging -d orders --tenant tenant-a`")
+	assert.Equal(t, MatchTargetRemedy(PlanEnvironmentCommand("staging", "tenant-a")), got.Remedy)
+	assert.Contains(t, got.Remedy, "`schemabot plan -e staging --tenant tenant-a`")
 	assert.Contains(t, got.Remedy, "change the pull request to match the target")
 	assert.NotContains(t, got.Remedy, "apply the change again")
 }
@@ -479,14 +484,29 @@ func TestReconciliationRemedyFitsTheBlockingReason(t *testing.T) {
 				ApplyID: 42, Status: StatusCompleted, Conclusion: ConclusionFailure, BlockingReason: tc.reason,
 			}, headSHA, nil, "", "")
 			require.Equal(t, ReasonReconciliationOwed, got.Reason)
-			plan := PlanCommand("staging", "orders", "")
 			if tc.offersRerun {
-				assert.Equal(t, ReconciliationRemedy(plan), got.Remedy)
+				assert.Equal(t, ReconciliationRemedy(PlanCommand("staging", "orders", "")), got.Remedy)
 				assert.Contains(t, got.Remedy, "apply the change again")
 				return
 			}
-			assert.Equal(t, MatchTargetRemedy(plan), got.Remedy)
+			assert.Equal(t, MatchTargetRemedy(PlanEnvironmentCommand("staging", "")), got.Remedy)
 			assert.NotContains(t, got.Remedy, "apply the change again")
 		})
 	}
+}
+
+// The plan a rolled-back or removed-schema check names only refreshes the
+// check when the pull request has no SchemaBot files left, which compares
+// nothing. The remedy says so and names the nonce edit that makes the plan
+// compare the target, with an empty plan meaning the two match.
+func TestMatchTargetRemedyNamesTheNonceEditForAComparison(t *testing.T) {
+	t.Parallel()
+
+	got := MatchTargetRemedy(PlanEnvironmentCommand("staging", ""))
+
+	assert.Equal(t, "Once the apply has settled, change the pull request to match the target. "+
+		"Then comment `schemabot plan -e staging` on the pull request. "+
+		"The plan clears this block once the two match, and otherwise lists what still differs. "+
+		"With no SchemaBot files left in the pull request, the plan only refreshes this check and compares nothing. "+
+		"To compare, add or toggle a `# nonce` comment line in that database's `schemabot.yaml` and plan again; an empty plan means the two match.", got)
 }

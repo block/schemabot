@@ -12,16 +12,19 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/block/spirit/pkg/utils"
+
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // Run owns the inherited lifetime lock until the hosted server fully closes.
 // The control listener starts before storage bootstrap and remains available
 // during dependency outages. The callback uses the normal server lifecycle.
-func Run(ctx context.Context, dir, generation string, run func(context.Context, string, string, func(string, PrepareConfig) error) error) error {
+func Run(ctx context.Context, dir, generation string, run func(context.Context, string, string, func(string, PrepareConfig) error) error) (err error) {
 	if err := privateDirectory(dir); err != nil {
 		return err
 	}
@@ -38,6 +41,16 @@ func Run(ctx context.Context, dir, generation string, run func(context.Context, 
 	if r.Generation != generation || r.State != "starting" {
 		return fmt.Errorf("managed runtime startup identity mismatch")
 	}
+	// This generation owns the manifest now. Record the error that ends it
+	// before the deferred close releases the lease, so a caller waiting on the
+	// lease reads it as soon as the lease is free. "failed" means Run returned
+	// an error, at any point: a startup failure, or a shutdown that errored
+	// after a requested stop. It is not only a failed start.
+	defer func() {
+		if err != nil {
+			m.recordFailure(generation, err)
+		}
+	}()
 	executable, err := os.Executable()
 	if err != nil {
 		return err
@@ -204,4 +217,26 @@ func Run(ctx context.Context, dir, generation string, run func(context.Context, 
 		err = nil
 	}
 	return errors.Join(runErr, shutdownErr, err)
+}
+
+// recordFailure records the error that ended generation in its manifest, made
+// safe to print on one line. A manifest a later start already replaced is left
+// alone. Run still returns the error, so a failed write is only logged.
+func (m Manager) recordFailure(generation string, failure error) {
+	r, err := m.record()
+	if err != nil {
+		slog.Warn("local runtime could not read its manifest to record why it exited", "runtime", filepath.Base(m.Dir), "generation", generation, "error", err)
+		return
+	}
+	if r.Generation != generation {
+		slog.Warn("local runtime manifest belongs to a later start; not recording why this start exited", "runtime", filepath.Base(m.Dir), "generation", generation, "manifest_generation", r.Generation)
+		return
+	}
+	r.State = "failed"
+	// Run joins the errors that end it, one per line; keep the break between
+	// them when the record becomes one line.
+	r.Failure = ui.TerminalSafeLine(strings.ReplaceAll(failure.Error(), "\n", "; "))
+	if err := writeJSON(filepath.Join(m.Dir, "manifest.json"), r); err != nil {
+		slog.Warn("local runtime could not record why it exited", "runtime", filepath.Base(m.Dir), "generation", generation, "error", err)
+	}
 }

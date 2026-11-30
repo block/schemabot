@@ -29,9 +29,14 @@ func TestTiDBObjectChanges(t *testing.T) {
 			name: "create table names its columns and keys",
 			stmt: "CREATE TABLE `Orders` (id bigint, Total int, PRIMARY KEY (id), KEY idx_total (Total), CONSTRAINT fk_c FOREIGN KEY (id) REFERENCES c (id))",
 			want: ObjectChanges{
-				Added:      objs(tbl("orders"), col("id"), col("total"), idx("primary"), idx("idx_total"), cons("fk_c")),
+				Added:      objs(tbl("orders"), col("id"), col("total"), idx("primary"), idx("idx_total"), cons("fk_c"), idx("fk_c")),
 				Referenced: objs(col("id"), col("total")),
 			},
+		},
+		{
+			name: "an unnamed foreign key adds an unnamed index for its backing index",
+			stmt: "ALTER TABLE events ADD FOREIGN KEY (ref) REFERENCES refs (id)",
+			want: ObjectChanges{Referenced: objs(col("ref")), Unnamed: []SchemaObjectKind{ObjectConstraint, ObjectIndex}},
 		},
 		{
 			name: "drop tables",
@@ -54,14 +59,14 @@ func TestTiDBObjectChanges(t *testing.T) {
 			want: ObjectChanges{Added: objs(idx("idx_created_at")), Referenced: objs(col("created_at"))},
 		},
 		{
-			name: "an index added without a name references the table",
+			name: "an index added without a name is recorded as unnamed",
 			stmt: "ALTER TABLE events ADD INDEX (created_at)",
-			want: ObjectChanges{Referenced: objs(tbl("events"), col("created_at"))},
+			want: ObjectChanges{Referenced: objs(col("created_at")), Unnamed: []SchemaObjectKind{ObjectIndex}},
 		},
 		{
 			name: "keys declared on an added column",
 			stmt: "ALTER TABLE events ADD COLUMN code int UNIQUE, ADD COLUMN id2 bigint PRIMARY KEY",
-			want: ObjectChanges{Added: objs(col("code"), col("id2"), idx("primary")), Referenced: objs(tbl("events"))},
+			want: ObjectChanges{Added: objs(col("code"), col("id2"), idx("primary")), Referenced: objs(col("code")), Unnamed: []SchemaObjectKind{ObjectIndex}},
 		},
 		{
 			name: "a column visibility change modifies that column",
@@ -129,6 +134,19 @@ func TestTiDBObjectChanges(t *testing.T) {
 			want: ObjectChanges{Dropped: objs(idx("uq_ref"), cons("uq_ref"))},
 		},
 		{
+			name: "create table records the partitions it names",
+			stmt: "CREATE TABLE events (id bigint NOT NULL, created date NOT NULL, PRIMARY KEY (id, created)) PARTITION BY RANGE COLUMNS (created) (PARTITION p2020 VALUES LESS THAN ('2021-01-01'), PARTITION pmax VALUES LESS THAN (MAXVALUE))",
+			want: ObjectChanges{
+				Added:      objs(tbl("events"), col("id"), col("created"), idx("primary"), part("p2020"), part("pmax")),
+				Referenced: objs(col("id"), col("created")),
+			},
+		},
+		{
+			name: "create table partitioned by count names no partition",
+			stmt: "CREATE TABLE events (id bigint NOT NULL PRIMARY KEY) PARTITION BY HASH (id) PARTITIONS 4",
+			want: ObjectChanges{Added: objs(tbl("events"), col("id"), idx("primary")), Unnamed: []SchemaObjectKind{ObjectPartition}},
+		},
+		{
 			name: "drop partitions",
 			stmt: "ALTER TABLE events DROP PARTITION p2020, p2021",
 			want: ObjectChanges{Dropped: objs(part("p2020"), part("p2021"))},
@@ -178,8 +196,13 @@ func TestPostgresObjectChanges(t *testing.T) {
 			stmt: "CREATE TABLE orders (id bigint CONSTRAINT orders_pkey PRIMARY KEY, total int, CONSTRAINT total_positive CHECK (total > 0))",
 			want: ObjectChanges{
 				Added:      objs(tbl("orders"), col("id"), cons("orders_pkey"), col("total"), cons("total_positive")),
-				Referenced: objs(tbl("orders")),
+				Referenced: objs(col("id"), tbl("orders")),
 			},
+		},
+		{
+			name: "a constraint validated in a step of its own",
+			stmt: "ALTER TABLE orders VALIDATE CONSTRAINT orders_customer_fk",
+			want: ObjectChanges{Modified: objs(tbl("orders")), Validated: objs(cons("orders_customer_fk"))},
 		},
 		{
 			name: "create index",
@@ -187,19 +210,19 @@ func TestPostgresObjectChanges(t *testing.T) {
 			want: ObjectChanges{Added: objs(idx("idx_created_at")), Referenced: objs(col("created_at"), col("kind"))},
 		},
 		{
-			name: "an index created without a name references the table",
+			name: "an index created without a name is recorded as unnamed",
 			stmt: "CREATE INDEX ON events (created_at)",
-			want: ObjectChanges{Referenced: objs(tbl("events"), col("created_at"))},
+			want: ObjectChanges{Referenced: objs(col("created_at")), Unnamed: []SchemaObjectKind{ObjectIndex}},
 		},
 		{
 			name: "constraints declared on an added column",
 			stmt: "ALTER TABLE events ADD COLUMN code int NOT NULL UNIQUE, ADD COLUMN ref int CONSTRAINT fk_ref REFERENCES refs (id)",
-			want: ObjectChanges{Added: objs(col("code"), col("ref"), cons("fk_ref")), Referenced: objs(tbl("events"))},
+			want: ObjectChanges{Added: objs(col("code"), col("ref"), cons("fk_ref")), Referenced: objs(col("code"), col("ref")), Unnamed: []SchemaObjectKind{ObjectConstraint}},
 		},
 		{
-			name: "a table constraint added without a name references the table",
+			name: "a table constraint added without a name is recorded as unnamed",
 			stmt: "ALTER TABLE events ADD UNIQUE (ref)",
-			want: ObjectChanges{Referenced: objs(tbl("events"), col("ref"))},
+			want: ObjectChanges{Referenced: objs(col("ref")), Unnamed: []SchemaObjectKind{ObjectConstraint}},
 		},
 		{
 			name: "a partial index references the table its predicate reads",
@@ -209,6 +232,16 @@ func TestPostgresObjectChanges(t *testing.T) {
 		{
 			name: "an exclusion constraint with a predicate references the table",
 			stmt: "ALTER TABLE bookings ADD CONSTRAINT no_overlap EXCLUDE USING gist (room WITH =) WHERE (active)",
+			want: ObjectChanges{Added: objs(cons("no_overlap")), Referenced: objs(tbl("bookings"), col("room"))},
+		},
+		{
+			name: "an exclusion constraint references the columns it compares",
+			stmt: "ALTER TABLE bookings ADD EXCLUDE USING gist (room WITH =, during WITH &&)",
+			want: ObjectChanges{Unnamed: []SchemaObjectKind{ObjectConstraint}, Referenced: objs(col("room"), col("during"))},
+		},
+		{
+			name: "an exclusion constraint over an expression references the table",
+			stmt: "ALTER TABLE bookings ADD CONSTRAINT no_overlap EXCLUDE USING gist (tstzrange(starts, ends) WITH &&)",
 			want: ObjectChanges{Added: objs(cons("no_overlap")), Referenced: objs(tbl("bookings"))},
 		},
 		{

@@ -24,6 +24,13 @@ type PullCmd struct {
 	CatalogDetail string   `help:"Structured catalog detail to include" default:"basic" enum:"basic,detailed"`
 	Lint          bool     `help:"Run the schema linters over every pulled table and include the violations per namespace"`
 	Output        string   `short:"o" help:"Output format: pretty renders the schema as readable SQL, json emits the API response after any --table filter" default:"pretty" enum:"pretty,json"`
+	JSON          bool     `help:"Print the API response as JSON, after any --table filter. Overrides -o, so --json -o pretty prints JSON"`
+}
+
+// outputJSON reports whether the pull prints JSON. --json matches every other
+// read command, and -o json stays for scripts that already use it.
+func (cmd *PullCmd) outputJSON() bool {
+	return cmd.JSON || cmd.Output == "json"
 }
 
 // Run executes the pull command.
@@ -33,7 +40,7 @@ func (cmd *PullCmd) Run(g *Globals) error {
 		return err
 	}
 	var resp *apitypes.PullSchemaResponse
-	err = withLoading("Pulling live schema...", true, func() error {
+	err = withLoading("Pulling live schema...", !cmd.outputJSON(), func() error {
 		var pullErr error
 		resp, pullErr = client.CallPullSchemaAPIWithOptions(ep, cmd.Database, cmd.Type, cmd.Environment, client.PullSchemaOptions{
 			Namespaces:    cmd.Namespaces,
@@ -56,7 +63,7 @@ func (cmd *PullCmd) Run(g *Globals) error {
 			return err
 		}
 	}
-	if cmd.Output == "json" {
+	if cmd.outputJSON() {
 		if err := writePullSchemaResponse(os.Stdout, resp); err != nil {
 			return fmt.Errorf("write pull schema response: %w", err)
 		}
@@ -79,14 +86,15 @@ const maxTablesInFilterError = 20
 // client-side projection over the API response: each namespace keeps only the
 // matching tables with their catalog entries and lint findings, a namespace
 // left with no match drops out entirely, and the table count reflects what
-// remains. Artifacts are namespace-scoped rather than per-table, so a
-// table-filtered pull omits them. A filter that matches no table in any
+// remains. Artifacts, enum types and unmanaged objects are namespace-scoped
+// rather than per-table, so a table-filtered pull omits them. A filter that matches no table in any
 // pulled namespace is an error, so a typo never reads as an empty but
 // successful pull.
 func filterPullSchemaTables(resp *apitypes.PullSchemaResponse, filter string) error {
 	needle := strings.ToLower(filter)
 	matched := make(map[string]map[string]string, len(resp.Namespaces))
 	matchedSkipped := make(map[string][]apitypes.SkippedTable, len(resp.Namespaces))
+	matchedLeftOut := make(map[string][]apitypes.LeftOutIndex, len(resp.Namespaces))
 	var kept int32
 	var keptSkipped int
 	for name, ns := range resp.Namespaces {
@@ -104,6 +112,11 @@ func filterPullSchemaTables(resp *apitypes.PullSchemaResponse, filter string) er
 			}
 		}
 		keptSkipped += len(matchedSkipped[name])
+		for _, ix := range ns.LeftOutIndexes {
+			if strings.Contains(strings.ToLower(ix.Table), needle) {
+				matchedLeftOut[name] = append(matchedLeftOut[name], ix)
+			}
+		}
 	}
 	if kept == 0 && keptSkipped == 0 {
 		return errNoTableMatches(resp, filter)
@@ -116,7 +129,10 @@ func filterPullSchemaTables(resp *apitypes.PullSchemaResponse, filter string) er
 		}
 		ns.Tables = keptTables
 		ns.SkippedTables = matchedSkipped[name]
+		ns.LeftOutIndexes = matchedLeftOut[name]
 		ns.Artifacts = nil
+		ns.EnumTypes = nil
+		ns.UnmanagedObjects = nil
 		if ns.NamespaceCatalog != nil {
 			ns.NamespaceCatalog.TableCount = int32(len(keptTables))
 		}
@@ -166,6 +182,11 @@ func filterPullTargetDivergence(resp *apitypes.PullSchemaResponse, needle string
 		}
 		kept := make([]apitypes.DivergedTable, 0, len(target.DivergedTables))
 		for _, table := range target.DivergedTables {
+			// The filtered schema carries no enum types, so neither does the
+			// divergence printed beside it.
+			if table.Kind != "" {
+				continue
+			}
 			if !strings.Contains(strings.ToLower(table.Table), needle) {
 				continue
 			}

@@ -1942,7 +1942,8 @@ func RecordWebhookPermanentFailure(ctx context.Context, appName, eventType, acti
 // Repo is not allowlisted since it's bounded by the repos configured in SchemaBot;
 // callers recording a status for a repo outside the configured set (e.g.
 // repo_not_configured) must pass repo as "" so unbounded repo names never
-// become attribute values.
+// become attribute values. With no repos configured every repo counts as
+// configured, so the attribute is bounded only by the repos that deliver.
 // appName is the resolved GitHub App name (bounded by config), or "unknown" if
 // the request could not be attributed to a configured App (e.g. unknown App ID
 // header). Pass "" in legacy single-App mode and the metric will record
@@ -2221,11 +2222,18 @@ func RecordWebhookInboxDispatchLag(ctx context.Context, appName, eventType, repo
 	if lag < 0 {
 		lag = 0
 	}
-	recordHistogram(ctx, "schemabot.webhook.inbox_dispatch_lag_seconds", lag.Seconds(),
-		"Time a webhook delivery spent dispatchable before its first dispatch claim",
+	attrs := []attribute.KeyValue{
 		EnvironmentAttribute(""),
 		attribute.String("event_type", eventType),
-		attribute.String("repository", repo),
+	}
+	// An empty repo is one the caller left off because this deployment does
+	// not manage it, as on webhook.events_total.
+	if repo != "" {
+		attrs = append(attrs, attribute.String("repository", repo))
+	}
+	recordHistogram(ctx, "schemabot.webhook.inbox_dispatch_lag_seconds", lag.Seconds(),
+		"Time a webhook delivery spent dispatchable before its first dispatch claim",
+		attrs...,
 	)
 }
 
@@ -2254,9 +2262,12 @@ func RecordWebhookInboxDispatchLag(ctx context.Context, appName, eventType, repo
 //     (the quota reserve did not keep it back); the row waits for the limit
 //     to reset and the claim's attempt was refunded. Any sustained rate means
 //     the installation is exhausting its quota and check runs are at risk.
-//   - "superseded": the claimed auto-plan delivery was discarded without
-//     processing because a newer covering delivery exists for the same pull
-//     request; the successor performs the work.
+//   - "superseded": the claimed auto-plan delivery planned nothing, for one
+//     of two reasons. Either it was discarded without processing because a
+//     newer covering delivery exists for the same pull request, which
+//     performs the work, or processing found the pull request's head had
+//     already moved past the delivery's head, and the push that moved it
+//     plans the new head. The driver's log line for the delivery says which.
 //   - "released": the pool shut down mid-flight and refunded the claim.
 //   - "lease_lost": the driver lost delivery ownership (heartbeat failure or
 //     a lease-token mismatch recording the finish); another driver owns the
@@ -2326,15 +2337,16 @@ func RecordSummaryCommentRepaired(ctx context.Context, repo string, applyState s
 // reconciler found without a live inbox delivery — no row at all, or only
 // rows that cannot attest coverage (plain-failed synthesized rows, organic
 // rows that failed longer ago than storage.WebhookEventFailedCoverageCoolOff,
-// or superseded rows whose work was discarded by claim-time coalescing). A
+// or superseded rows, which planned nothing for their head). A
 // dead-lettered row covers its head, as does a plain-failed organic row
 // within the cool-off, so neither counts as missing (the dead-letter is
 // deliberately terminal; the organic failure has GitHub Redeliver as its
 // lever until the cool-off passes). A nonzero rate usually means
 // deliveries are being lost upstream of the inbox (edge auth, GitHub send
 // failures), but two causes involve no upstream loss. A head covered only by
-// superseded rows is a coalescing-created miss — check the superseded
-// dispatch outcome for the repo before blaming delivery. A head whose
+// superseded rows is a miss SchemaBot made itself, by coalescing or by a
+// head the PR moved away from and back to — check the superseded dispatch
+// outcome for the repo before blaming delivery. A head whose
 // organic row failed longer ago than the cool-off reached the inbox and
 // failed inside it — read that row's last_error. With synthesis
 // enabled each miss also triggers a recovery delivery, counted by
@@ -2665,5 +2677,99 @@ func RecordPendingDropsCleanupError(ctx context.Context, database, environment, 
 		attribute.String("database", database),
 		EnvironmentAttribute(environment),
 		attribute.String("reason", reason),
+	)
+}
+
+// Merge gate recording sources for RecordMergeGateRecorded.
+const (
+	// MergeGateSourceDriveTail marks a request recorded inline by the
+	// operator drive tail that settled the apply.
+	MergeGateSourceDriveTail = "drive_tail"
+	// MergeGateSourceSweep marks a request recorded by a consumer's sweep
+	// over recently completed applies that have no request.
+	MergeGateSourceSweep = "sweep"
+)
+
+// RecordMergeGateRecorded counts durable merge gate requests recorded
+// when an apply settles to terminal success. A sustained "sweep" rate means
+// drive tails are failing to record — check the operator logs for the
+// recording error.
+func RecordMergeGateRecorded(ctx context.Context, database, environment, source string) {
+	addCounter(ctx, "schemabot.merge_gate.requests_recorded_total",
+		"Total durable merge gate requests recorded for applies that settled to terminal success", "{request}",
+		attribute.String("database", database),
+		EnvironmentAttribute(environment),
+		attribute.String("source", source),
+	)
+}
+
+// RecordMergeGateRecordFailure counts failures to record a durable merge
+// gate request for a completed apply. Any rate means sibling PR checks are
+// going stale — check the operator logs for the storage error.
+func RecordMergeGateRecordFailure(ctx context.Context, database, environment string) {
+	addCounter(ctx, "schemabot.merge_gate.record_failures_total",
+		"Total failures to record a durable merge gate request for a completed apply", "{failure}",
+		attribute.String("database", database),
+		EnvironmentAttribute(environment),
+	)
+}
+
+// RecordMergeGatePROutcome counts per-PR outcomes of merge gate fan-out.
+// Outcomes:
+//   - "refreshed": the PR's stored check state was re-planned against the
+//     mutated target schema.
+//   - "blocked_replan_failed": the re-plan failed, so the stored check was
+//     flipped to blocking (fail closed) — check the server logs for the
+//     re-plan error and re-plan the PR once the cause is fixed.
+//   - "skipped_in_flight": the PR's check row is owned by an in-flight apply,
+//     which stays authoritative; the row was left untouched.
+//   - "skipped_pr_closed": the PR is closed, so its stored checks no longer
+//     gate anything.
+//   - "skipped_not_managed": the PR no longer manages schema for the target
+//     (config removed or database dropped from the PR's schema files).
+//   - "skipped_no_schema_change": the files the PR proposes against the
+//     default branch touch nothing the target's plan reads, so merging the PR
+//     cannot change the target's schema; its row was left untouched.
+//   - "skipped_superseded": a racing write (a synchronize that re-planned a
+//     newer head, or an apply that claimed the row) landed first and is
+//     authoritative; the refresh yielded to it. A plan that started after a
+//     newer apply on the target storing its result first counts here too.
+//   - "skipped_current": the PR's stored plan started after every apply the
+//     fan-out covers completed, so it already reflects the schema change.
+//   - "deferred_replan": the apply had more siblings than the re-plan cap,
+//     so the PR was not re-planned and its stored check was flipped to
+//     blocking until the PR is re-planned. A steady rate means databases
+//     with many open PRs.
+//   - "skipped_deferred": an earlier fan-out already deferred the PR's
+//     re-plan and this one had no slot for it either, so it raised the
+//     block's position to this apply in storage. The stored check keeps
+//     blocking until the PR is re-run, pushed, or given a slot by a later
+//     apply.
+func RecordMergeGatePROutcome(ctx context.Context, database, environment, outcome string) {
+	addCounter(ctx, "schemabot.merge_gate.pr_refreshes_total",
+		"Total per-PR outcomes of merge gate fan-out after a target schema changed", "{refresh}",
+		attribute.String("database", database),
+		EnvironmentAttribute(environment),
+		attribute.String("outcome", outcome),
+	)
+}
+
+// RecordMergeGateEventOutcome counts terminal outcomes of driving one
+// durable merge gate request. Outcomes:
+//   - "completed": the fan-out refreshed (or safely skipped) every sibling PR.
+//   - "failed_retrying": the fan-out failed and the request will be retried.
+//   - "failed_terminal": the fan-out failed on its final attempt — sibling PR
+//     stored checks for the target may remain stale until their PRs re-plan.
+//     Check the server logs for the failing PR and re-plan it.
+//   - "lease_lost": the drive lost its lease mid-fan-out; another driver
+//     re-drives the request (re-planning the same PRs again is safe).
+//   - "released": the driver stopped mid-fan-out (a shutdown) and handed the
+//     request back with its attempt refunded; the next pass re-drives it.
+func RecordMergeGateEventOutcome(ctx context.Context, database, environment, outcome string) {
+	addCounter(ctx, "schemabot.merge_gate.events_total",
+		"Total terminal outcomes of driving durable merge gate requests", "{event}",
+		attribute.String("database", database),
+		EnvironmentAttribute(environment),
+		attribute.String("outcome", outcome),
 	)
 }

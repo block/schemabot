@@ -252,6 +252,7 @@ func setupE2EServiceOpts(t *testing.T, appDBName string, opts e2eServiceOpts) *a
 			{"DELETE FROM checks WHERE database_name = ?", []any{appDBName}},
 			{"DELETE FROM checks WHERE repository = 'octocat/hello-world' AND pull_request = 1", nil},
 			{"DELETE FROM locks WHERE repository = 'octocat/hello-world' AND pull_request = 1", nil},
+			{"DELETE FROM plan_comments WHERE repository = 'octocat/hello-world' AND pull_request = 1", nil},
 			{"DELETE ao FROM apply_operations ao JOIN applies a ON a.id = ao.apply_id WHERE a.repository = 'octocat/hello-world' AND a.pull_request = 1", nil},
 			{"DELETE FROM applies WHERE repository = 'octocat/hello-world' AND pull_request = 1", nil},
 			{"DELETE FROM plans WHERE database_name = ?", []any{appDBName}},
@@ -474,6 +475,15 @@ type planFlowResult struct {
 	// availability failure, so what reaches that re-verification is a failure
 	// retrying does not fix.
 	FailPRReadsAfterFirstFetch atomic.Bool
+
+	// FailAllPRReads makes every /pulls/1 request answer with a 403. It models
+	// GitHub staying unavailable for a whole flow, so both the re-plan's PR
+	// read and the aggregate Check Run update's head verification fail.
+	FailAllPRReads atomic.Bool
+
+	// BeforePRRead, when set, runs at the start of every /pulls/1 request,
+	// so a test can act at the moment a flow reads the PR.
+	BeforePRRead atomic.Pointer[func()]
 
 	prReadRequests atomic.Int64
 
@@ -880,7 +890,16 @@ func setupFakeGitHubForPlanInRepository(t *testing.T, mux *http.ServeMux, schema
 	// preserves the historical "abc123" for every existing test).
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, r *http.Request) {
 		read := result.prReadRequests.Add(1)
+		if hook := result.BeforePRRead.Load(); hook != nil {
+			(*hook)()
+		}
 		if result.FailFirstPRRead.Load() && read == 1 {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"message":"Resource not accessible by integration"}`))
+			return
+		}
+		if result.FailAllPRReads.Load() {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = w.Write([]byte(`{"message":"Resource not accessible by integration"}`))
@@ -1209,6 +1228,7 @@ func setupE2EServiceMultiEnv(t *testing.T, appDBName string) *api.Service {
 	_, _ = schemabotDB.ExecContext(ctx, "DELETE FROM checks WHERE database_name = ?", appDBName)
 	_, _ = schemabotDB.ExecContext(ctx, "DELETE FROM checks WHERE repository = 'octocat/hello-world' AND pull_request = 1")
 	_, _ = schemabotDB.ExecContext(ctx, "DELETE FROM locks WHERE repository = 'octocat/hello-world' AND pull_request = 1")
+	_, _ = schemabotDB.ExecContext(ctx, "DELETE FROM plan_comments WHERE repository = 'octocat/hello-world' AND pull_request = 1")
 	_, _ = schemabotDB.ExecContext(ctx, "DELETE FROM plans WHERE database_name = ?", appDBName)
 
 	stagingClient, err := tern.NewLocalClient(tern.LocalConfig{
@@ -1357,6 +1377,8 @@ func setupE2EServiceWithConfig(t *testing.T, serverConfig *api.ServerConfig) *ap
 		"DELETE FROM checks WHERE repository = 'octocat/hello-world' AND pull_request = 1")
 	_, _ = schemabotDB.ExecContext(t.Context(),
 		"DELETE FROM locks WHERE repository = 'octocat/hello-world' AND pull_request = 1")
+	_, _ = schemabotDB.ExecContext(t.Context(),
+		"DELETE FROM plan_comments WHERE repository = 'octocat/hello-world' AND pull_request = 1")
 
 	svc := api.New(st, serverConfig, nil, slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError})))
 	t.Cleanup(func() { _ = svc.Close() })

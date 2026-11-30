@@ -4,8 +4,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"strings"
@@ -18,6 +20,7 @@ import (
 	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/cmd/commands"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
+	"github.com/block/schemabot/pkg/localruntime"
 	"github.com/block/schemabot/pkg/ui"
 )
 
@@ -64,6 +67,7 @@ type CLI struct {
 	Unlock   commands.UnlockCmd   `cmd:"" help:"Release a database lock" group:"environment"`
 	Settings commands.SettingsCmd `cmd:"" help:"View or update schema change settings" group:"environment"`
 
+	GitHub  commands.GitHubCmd  `cmd:"" name:"github" help:"Create the GitHub App SchemaBot runs as" group:"server"`
 	Serve   commands.ServeCmd   `cmd:"" help:"Start the SchemaBot HTTP API server" group:"server"`
 	Checks  commands.ChecksCmd  `cmd:"" help:"Manage SchemaBot Check Runs on PRs" group:"server"`
 	Storage commands.StorageCmd `cmd:"" help:"Inspect and maintain SchemaBot's own storage database" group:"server"`
@@ -127,17 +131,13 @@ func main() {
 	cli.Commit = commit
 	cli.Date = date
 
-	// Record the routing flags as typed, before a local runtime replaces the
-	// endpoint below, so hints that send the operator back to this server
-	// reach it again when pasted.
-	cliname.SetRoute(cli.RouteFlags()...)
-
-	// Authenticate every API request with the resolved Bearer token, renewing an
-	// expired cached token first. Empty when no token is configured, which is
-	// correct against a server with auth off.
-	// Bound the resolution so a slow or unreachable issuer during a token refresh
-	// can't hang the CLI at startup. Cancel as soon as it returns rather than via
-	// defer, since the os.Exit below would skip a deferred cancel.
+	// A plan or apply takes its profile from its directory's schemabot.yaml
+	// before any of that resolves, so the runtime, the token, and the
+	// endpoint all belong to the same profile.
+	if err := selectProfileAndRoute(ctx.Command(), &cli); err != nil {
+		reportFailure(os.Stdout, jsonOutputRequested(ctx), templates.ANSIRed, err)
+		os.Exit(1)
+	}
 	// Hosting a local runtime does not use a remote profile or its credentials.
 	var localEndpoint string
 	if !strings.HasPrefix(ctx.Command(), "local ") && ctx.Command() != "init" {
@@ -146,8 +146,12 @@ func main() {
 			connection, err := client.ResolveLocalConnection(localCtx, cli.Endpoint, cli.Profile, cli.Token, version)
 			cancelLocal()
 			if err != nil {
-				fmt.Fprint(os.Stderr, errorLine("", "Error", err))
+				reportFailure(os.Stdout, jsonOutputRequested(ctx), "", err)
 				os.Exit(1)
+			}
+			if connection != nil && connection.OtherBuild {
+				fmt.Fprint(os.Stderr, errorLine(templates.ANSIYellow, "Warning",
+					errors.New(localruntime.OtherBuildWarning(cliname.Name(), *connection, version))))
 			}
 			if connection != nil {
 				localEndpoint = connection.Endpoint
@@ -155,6 +159,12 @@ func main() {
 				cli.Token = connection.Token
 			}
 		}
+		// Authenticate every API request with the resolved Bearer token, renewing an
+		// expired cached token first. Empty when no token is configured, which is
+		// correct against a server with auth off.
+		// Bound the resolution so a slow or unreachable issuer during a token refresh
+		// can't hang the CLI at startup. Cancel as soon as it returns rather than via
+		// defer, since the os.Exit below would skip a deferred cancel.
 		authCtx, cancelAuth := context.WithTimeout(context.Background(), 30*time.Second)
 		token, err := client.ResolveBearerToken(authCtx, cli.Token, cli.Endpoint, cli.Profile)
 		cancelAuth()
@@ -163,7 +173,7 @@ func main() {
 			// failure; a non-empty token with an error is a non-fatal warning (the
 			// returned token is still usable and re-login can fix it).
 			if token == "" {
-				fmt.Fprint(os.Stderr, errorLine(templates.ANSIRed, "Error", err))
+				reportFailure(os.Stdout, jsonOutputRequested(ctx), templates.ANSIRed, err)
 				os.Exit(1)
 			}
 			fmt.Fprint(os.Stderr, errorLine(templates.ANSIYellow, "Warning", err))
@@ -211,15 +221,34 @@ func main() {
 	signal.Stop(sigCh)
 	cancelRun()
 	if err != nil {
-		// ErrSilent means the error was already displayed, so only the status
-		// is left to report. A command may ask for its own status when a caller
-		// scripting it needs to tell two successful-but-different outcomes
-		// apart (see commands.ExitCodeFor); anything else exits 1.
-		if !errors.Is(err, commands.ErrSilent) {
-			fmt.Fprint(os.Stderr, errorLine(templates.ANSIRed, "Error", err))
-		}
+		// A command may ask for its own status when a caller scripting it
+		// needs to tell two successful-but-different outcomes apart (see
+		// commands.ExitCodeFor); anything else exits 1.
+		reportFailure(os.Stdout, jsonOutputRequested(ctx), templates.ANSIRed, err)
 		os.Exit(commands.ExitCodeFor(err))
 	}
+}
+
+// reportFailure reports err where whoever ran the command reads it: as a
+// jsonError on stdout for a command run with --json, so a script parses the
+// failure, and as an errorLine on stderr otherwise. ErrSilent means the
+// command already wrote the error in full, so nothing goes to stdout. When it
+// wrote the error inside its own --json response, the sentence still goes to
+// stderr, where the person at the terminal reads it and a program parsing
+// stdout does not.
+func reportFailure(stdout io.Writer, asJSON bool, color string, err error) {
+	if errors.Is(err, commands.ErrSilent) {
+		var inResponse interface{ InJSONResponse() bool }
+		if errors.As(err, &inResponse) && inResponse.InJSONResponse() {
+			fmt.Fprint(os.Stderr, errorLine(color, "Error", err))
+		}
+		return
+	}
+	if asJSON {
+		writeJSONError(stdout, err)
+		return
+	}
+	fmt.Fprint(os.Stderr, errorLine(color, "Error", err))
 }
 
 // errorLine is the line main writes to the operator's terminal to report err:
@@ -235,6 +264,80 @@ func errorLine(color, label string, err error) string {
 		line = color + line + templates.ANSIReset
 	}
 	return line + "\n"
+}
+
+// jsonOutputRequested reports whether the command that ran was asked for JSON
+// output with its --json flag.
+func jsonOutputRequested(ctx *kong.Context) bool {
+	for _, flag := range ctx.Flags() {
+		if flag.Name == "json" {
+			on, ok := ctx.FlagValue(flag).(bool)
+			return ok && on
+		}
+	}
+	return false
+}
+
+// jsonError is what a command asked for JSON output writes to stdout when it
+// fails, so a script parses the failure instead of meeting text where it
+// expects JSON. Code is the API's error code when the server gave one, or the
+// command's own for an absence it decided; it is empty for any other error.
+type jsonError struct {
+	Error jsonErrorBody `json:"error"`
+}
+
+type jsonErrorBody struct {
+	Code    string `json:"code,omitempty"`
+	Message string `json:"message"`
+}
+
+// writeJSONError writes err to w as a jsonError. Like errorLine, it removes
+// control runes from the text, which can quote the server.
+func writeJSONError(w io.Writer, err error) {
+	body := jsonErrorBody{Message: ui.TerminalSafe(err.Error())}
+	var coded interface{ ErrorCode() string }
+	var apiErr *client.APIError
+	switch {
+	case errors.As(err, &coded):
+		body.Code = coded.ErrorCode()
+	case errors.As(err, &apiErr):
+		body.Code = apiErr.ErrorCode
+	}
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	if encodeErr := enc.Encode(jsonError{Error: body}); encodeErr != nil {
+		fmt.Fprint(os.Stderr, errorLine(templates.ANSIRed, "Error", err))
+	}
+}
+
+// selectProfileAndRoute selects the profile a plan or apply takes from its
+// directory's schemabot.yaml, then records the routing flags. Recording them
+// after the selection gives hints such as progress or unlock the project's
+// profile, since those commands do not read schemabot.yaml. It runs before a
+// local runtime replaces the endpoint, so a pasted hint reaches this server.
+func selectProfileAndRoute(command string, cli *CLI) error {
+	if dir, ok := projectSchemaDir(command, cli); ok {
+		// The error is the operator's whole message: it names the file,
+		// the profile, and the fix.
+		if err := cli.SelectProjectProfile(dir); err != nil {
+			return err
+		}
+	}
+	cliname.SetRoute(cli.RouteFlags()...)
+	return nil
+}
+
+// projectSchemaDir returns the schema directory of a command that takes its
+// profile from that directory's schemabot.yaml.
+func projectSchemaDir(command string, cli *CLI) (string, bool) {
+	switch command {
+	case "plan":
+		return cli.Plan.SchemaDir, true
+	case "apply":
+		return cli.Apply.SchemaDir, true
+	default:
+		return "", false
+	}
 }
 
 // Only commands that use the schema API may implicitly start a selected runtime.

@@ -6,6 +6,7 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/caller"
+	"github.com/block/schemabot/pkg/storage"
 )
 
 // RenderRollbackMissingArguments renders the message posted when `schemabot rollback`
@@ -100,8 +101,11 @@ type StartWithdrawnData struct {
 
 // CancelCommandAcceptedData contains data for a PR comment cancel acknowledgement.
 type CancelCommandAcceptedData struct {
-	ApplyID        string
-	Environment    string
+	ApplyID     string
+	Environment string
+	// DatabaseType selects the wording for how the cancel lands: on
+	// PostgreSQL a running step that cannot be interrupted finishes first.
+	DatabaseType   string
 	RequestedBy    string
 	Status         string
 	CancelledCount int64
@@ -194,6 +198,11 @@ func RenderStartWithdrawn(data StartWithdrawnData) string {
 // comment cancel command records durable cancel intent.
 func RenderCancelCommandAccepted(data CancelCommandAcceptedData) string {
 	statusLine := "Cancel request accepted. SchemaBot will permanently cancel this schema change; status remains available from the PR progress comment or CLI."
+	if data.DatabaseType == storage.DatabaseTypePostgres {
+		statusLine = "Cancel request accepted. SchemaBot will permanently cancel this schema change. " +
+			"A step that cannot be interrupted finishes first, and no step after it starts; if it is the last step, the schema change completes instead. " +
+			"Status remains available from the PR progress comment or CLI."
+	}
 	if data.Status == apitypes.ControlStatusAlreadyRequested {
 		statusLine = "Cancel was already requested. SchemaBot will keep the existing cancel request pending until the operator owner finishes it."
 	}
@@ -248,6 +257,57 @@ func RenderReleaseCommandAccepted(data ReleaseCommandAcceptedData) string {
 	}
 	body += "\n" + statusLine + "\n"
 	return body
+}
+
+// ReleaseCommandAlreadyHandledData contains data for the answer to a release
+// command SchemaBot already ran.
+type ReleaseCommandAlreadyHandledData struct {
+	ApplyID     string
+	Environment string
+	RequestedBy string
+	// Tenant is the deployment's tenant, which a retry command must carry.
+	Tenant string
+	// Released is true when the rollout's release is in effect, whichever
+	// command recorded it, and false when the release did not take effect.
+	Released bool
+	// ApplyState is the apply's state when the command was answered, and
+	// Terminal and Paused describe it.
+	ApplyState string
+	Terminal   bool
+	Paused     bool
+}
+
+// RenderReleaseCommandAlreadyHandled renders the answer to a release command
+// SchemaBot already handled, such as a comment GitHub delivered again. It says
+// what is true of the rollout now, not of the command, and offers a retry only
+// while release still applies.
+func RenderReleaseCommandAlreadyHandled(data ReleaseCommandAlreadyHandledData) string {
+	statusLine := releaseAlreadyHandledStatusLine(data)
+
+	body := "## Release Already Handled\n\n" +
+		fmt.Sprintf("**Apply**: `%s`\n", data.ApplyID) +
+		fmt.Sprintf("**Environment**: `%s`\n", data.Environment)
+	if data.RequestedBy != "" {
+		body += fmt.Sprintf("**Requested by**: @%s\n", data.RequestedBy)
+	}
+	body += "\n" + statusLine + "\n"
+	return body
+}
+
+// releaseAlreadyHandledStatusLine is the one case of a handled release
+// command that applies to the rollout as it stands.
+func releaseAlreadyHandledStatusLine(data ReleaseCommandAlreadyHandledData) string {
+	switch {
+	case data.Released && data.Terminal:
+		return fmt.Sprintf("SchemaBot already handled this release command, and the rollout was released. The schema change is now `%s`; the PR progress comment shows how it ended.", data.ApplyState)
+	case data.Released:
+		return "SchemaBot already handled this release command, and the rollout is released. Its held deployments continue on their own; the PR progress comment shows where they are."
+	case data.Paused:
+		retry := TenantCommand("schemabot release "+data.ApplyID, data.Environment, data.Tenant)
+		return fmt.Sprintf("SchemaBot already handled this release command, and it did not take effect. The rollout is still paused. To try again, comment `%s`.", retry)
+	default:
+		return fmt.Sprintf("SchemaBot already handled this release command, and it did not take effect. The schema change is now `%s`, so release no longer applies to it; the PR progress comment shows where it is.", data.ApplyState)
+	}
 }
 
 // SkipRevertCommandAcceptedData contains data for a PR comment skip-revert acknowledgement.
@@ -316,9 +376,9 @@ func PreviewCommentStartCommandAlreadyRequested() string {
 }
 
 // supersededFoldMarker is the successor-link text renderSupersededFold embeds
-// in the headline of every frozen body. IsSupersededProgressComment requires
-// it alongside a flavor prefix, so a live comment that merely opens with the
-// same words as a prefix is never misread as already frozen.
+// in the headline of every frozen body. IsFrozenByEarlierRelease requires it
+// alongside an earlier release's prefix, so a live comment that merely opens
+// with the same words as a prefix is never misread as already frozen.
 const supersededFoldMarker = " [a new progress comment]("
 
 // SupersededProgressData contains the data every superseded-comment fold
@@ -342,7 +402,7 @@ type SupersededProgressData struct {
 // comment: a headline pointing at the successor comment, with the superseded
 // comment's last rendered body preserved inside a collapsed details block.
 // Every rotation flavor shares this shape and differs only in its headline
-// (which must start with that flavor's superseded prefix) and fold label.
+// and fold label.
 func renderSupersededFold(headline, foldLabel, repo string, pr int, newCommentID int64, previousBody string) string {
 	return fmt.Sprintf(
 		"%s"+supersededFoldMarker+"%s#issuecomment-%d).\n\n"+
@@ -350,10 +410,13 @@ func renderSupersededFold(headline, foldLabel, repo string, pr int, newCommentID
 		headline, caller.PullRequestURL(repo, pr), newCommentID, foldLabel, previousBody)
 }
 
-// resumeSupersededPrefix opens every frozen body written when a resume
-// superseded a progress comment; IsSupersededProgressComment keys on it so a
-// freeze retry can tell an already-frozen comment from a live one.
-const resumeSupersededPrefix = "▶️ Schema change resumed"
+// Every rotation's headline describes the period the frozen comment covered
+// and names the event that ended it only after the dash. The frozen comment
+// sits above the operator command that caused the rotation, so a headline that
+// led with the event would announce the effect before its cause. Nothing parses
+// these rotation headlines: the observer stores the frozen body before it edits
+// GitHub, and a retry sends the stored body again rather than reading the
+// comment. The generic headline below is the exception.
 
 // RenderResumeSupersededProgressComment renders the frozen body written over a
 // progress comment once a resumed apply rotates in a fresh one. The old
@@ -361,14 +424,9 @@ const resumeSupersededPrefix = "▶️ Schema change resumed"
 // into a details block, with a pointer to the comment where progress
 // continues.
 func RenderResumeSupersededProgressComment(data SupersededProgressData) string {
-	return renderSupersededFold(resumeSupersededPrefix+" — progress continues in", "Progress before the stop",
+	return renderSupersededFold("Progress before the stop — the schema change resumed in", "Progress before the stop",
 		data.Repo, data.PR, data.NewCommentID, data.PreviousBody)
 }
-
-// revertSupersededPrefix opens every frozen body written when a revert
-// superseded a progress comment; IsSupersededProgressComment keys on it so a
-// freeze retry can tell an already-frozen comment from a live one.
-const revertSupersededPrefix = "Schema change reverting"
 
 // RenderRevertSupersededProgressComment renders the frozen body written over a
 // progress comment once a user revert rotates in a fresh one. The old
@@ -376,14 +434,9 @@ const revertSupersededPrefix = "Schema change reverting"
 // into a details block, with a pointer to the comment where the revert is
 // tracked.
 func RenderRevertSupersededProgressComment(data SupersededProgressData) string {
-	return renderSupersededFold(revertSupersededPrefix+" — the revert is tracked in", "Progress before the revert",
+	return renderSupersededFold("Progress before the revert — the revert is tracked in", "Progress before the revert",
 		data.Repo, data.PR, data.NewCommentID, data.PreviousBody)
 }
-
-// skipRevertSupersededPrefix opens every frozen body written when a
-// skip-revert superseded a progress comment; IsSupersededProgressComment keys
-// on it so a freeze retry can tell an already-frozen comment from a live one.
-const skipRevertSupersededPrefix = "Revert skipped"
 
 // RenderSkipRevertSupersededProgressComment renders the frozen body written
 // over a progress comment once a user skip-revert rotates in a fresh one. The
@@ -391,15 +444,9 @@ const skipRevertSupersededPrefix = "Revert skipped"
 // collapsed into a details block, with a pointer to the comment where the
 // finalization is tracked.
 func RenderSkipRevertSupersededProgressComment(data SupersededProgressData) string {
-	return renderSupersededFold(skipRevertSupersededPrefix+" — the schema change is finalizing in", "Progress before the revert was skipped",
+	return renderSupersededFold("Progress before the revert was skipped — the schema change is finalizing in", "Progress before the revert was skipped",
 		data.Repo, data.PR, data.NewCommentID, data.PreviousBody)
 }
-
-// cutoverSupersededPrefix opens every frozen body written when a completed
-// cutover superseded the cutover prompt comment; IsSupersededProgressComment
-// keys on it so a freeze retry can tell an already-frozen comment from a live
-// one.
-const cutoverSupersededPrefix = "Cutover complete"
 
 // RenderCutoverSupersededComment renders the frozen body written over the
 // cutover prompt comment once the operator's cutover has completed and the
@@ -407,15 +454,9 @@ const cutoverSupersededPrefix = "Cutover complete"
 // a record, collapsed into a details block, with a pointer to the comment
 // where progress is tracked.
 func RenderCutoverSupersededComment(data SupersededProgressData) string {
-	return renderSupersededFold(cutoverSupersededPrefix+" — progress continues in", "Cutover prompt",
+	return renderSupersededFold("Cutover prompt — the cutover completed, and progress continues in", "Cutover prompt",
 		data.Repo, data.PR, data.NewCommentID, data.PreviousBody)
 }
-
-// cutoverCommandSupersededPrefix opens every frozen body written when the
-// operator's cutover superseded a deferred apply's progress comment;
-// IsSupersededProgressComment keys on it so a freeze retry can tell an
-// already-frozen comment from a live one.
-const cutoverCommandSupersededPrefix = "Cutover started"
 
 // RenderCutoverCommandSupersededProgressComment renders the frozen body
 // written over a deferred apply's progress comment once the operator's
@@ -423,54 +464,55 @@ const cutoverCommandSupersededPrefix = "Cutover started"
 // waiting-for-cutover rendering stays on the PR as a record, collapsed into a
 // details block, with a pointer to the comment where the cutover is tracked.
 func RenderCutoverCommandSupersededProgressComment(data SupersededProgressData) string {
-	return renderSupersededFold(cutoverCommandSupersededPrefix+" — progress continues in", "Progress before the cutover",
+	return renderSupersededFold("Progress before the cutover — the cutover is tracked in", "Progress before the cutover",
 		data.Repo, data.PR, data.NewCommentID, data.PreviousBody)
 }
-
-// genericSupersededPrefix opens every frozen body written when the superseding
-// rotation is no longer known; IsSupersededProgressComment keys on it so a
-// freeze retry can tell an already-frozen comment from a live one.
-const genericSupersededPrefix = "⏭️ Progress comment superseded"
 
 // RenderSupersededProgressComment renders the frozen body written over a
 // progress comment when a fresh one has replaced it but the rotation that did
 // so is no longer known. The old comment's final progress stays on the PR as
 // a record, collapsed into a details block, with a pointer to the comment
 // where progress continues.
+//
+// This headline is still recognized by text, so it must not change. The
+// current release writes it when it finishes an earlier release's freeze, and
+// a retry of that finish recognizes it through IsFrozenByEarlierRelease, as do
+// pods on earlier releases.
 func RenderSupersededProgressComment(data SupersededProgressData) string {
-	return renderSupersededFold(genericSupersededPrefix+" — progress continues in", "Earlier progress",
+	return renderSupersededFold("⏭️ Progress comment superseded — progress continues in", "Earlier progress",
 		data.Repo, data.PR, data.NewCommentID, data.PreviousBody)
 }
 
-// volumeSupersededPrefix opens the frozen bodies written when a volume change
-// superseded a progress comment, back when volume was a control operation.
-// Nothing renders it anymore, but such bodies are still on GitHub wherever the
-// binary that wrote one failed to clear its freeze marker; the recognition
-// list keeps the prefix so a freeze retry does not fold one of those bodies a
-// second time.
-const volumeSupersededPrefix = "⏩ Volume changed to"
+// earlierReleaseFrozenPrefixes open every frozen body a release before stored
+// frozen bodies could write. The list is closed. Its last entry is also the
+// generic headline the current release still writes, so it stays recognized;
+// the rotation headlines are never added, because their freezes are tracked
+// in storage rather than recognized by text.
+var earlierReleaseFrozenPrefixes = []string{
+	"⏩ Volume changed to",
+	"▶️ Schema change resumed",
+	"Schema change reverting",
+	"Revert skipped",
+	"Cutover complete",
+	"Cutover started",
+	"⏭️ Progress comment superseded",
+}
 
-// IsSupersededProgressComment reports whether a comment body is already a
-// frozen superseded rendering — any rotation flavor — so a freeze retry does
-// not wrap a frozen body in a second fold. A frozen body opens with a flavor
-// prefix and carries the successor link on that same headline; both are
-// required, so a live body that merely opens with the same words as a prefix
-// (e.g. an edited comment starting "Cutover complete") is never mistaken for
-// a frozen one and skipped by a freeze retry.
-func IsSupersededProgressComment(body string) bool {
+// IsFrozenByEarlierRelease reports whether a comment body is a frozen
+// rendering written by a release that tracked owed freezes with only the
+// superseded comment's ID. Such a release left its marker set when it froze a
+// comment but failed to clear the marker, so the current release finishing
+// that marker must not fold the body a second time. A frozen body opens with
+// one of those releases' prefixes and carries the successor link on that same
+// headline; both are required, so a live body that merely opens with the same
+// words (e.g. an edited comment starting "Cutover complete") is never mistaken
+// for a frozen one.
+func IsFrozenByEarlierRelease(body string) bool {
 	headline, _, _ := strings.Cut(body, "\n")
 	if !strings.Contains(headline, supersededFoldMarker) {
 		return false
 	}
-	for _, prefix := range []string{
-		volumeSupersededPrefix,
-		resumeSupersededPrefix,
-		revertSupersededPrefix,
-		skipRevertSupersededPrefix,
-		cutoverSupersededPrefix,
-		cutoverCommandSupersededPrefix,
-		genericSupersededPrefix,
-	} {
+	for _, prefix := range earlierReleaseFrozenPrefixes {
 		if strings.HasPrefix(headline, prefix) {
 			return true
 		}

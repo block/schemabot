@@ -40,11 +40,37 @@ type SchemaObject struct {
 // dropping one of them destroys that index or constraint too. Where an index
 // part or a check is an expression rather than a column, the table itself is
 // referenced: the statement does not say which columns the expression reads.
+//
+// Validated lists the constraints a statement validates in a step of its own,
+// such as PostgreSQL's VALIDATE CONSTRAINT. The statement also lists its table
+// under Modified, since the step changes the table in place.
+//
+// Unnamed lists the kinds of index or constraint the statement adds without a
+// name. The server picks the name, which the statement does not say, so any
+// later drop of an index or constraint of that kind on the table may be
+// dropping one of them. The columns such a key covers are still Referenced.
 type ObjectChanges struct {
 	Added      []SchemaObject
 	Dropped    []SchemaObject
 	Modified   []SchemaObject
 	Referenced []SchemaObject
+	Validated  []SchemaObject
+	Unnamed    []SchemaObjectKind
+}
+
+// Merge appends what another statement did to the same table, so several
+// statements read as the changes they made together.
+func (c *ObjectChanges) Merge(other ObjectChanges) {
+	c.Added = append(c.Added, other.Added...)
+	c.Dropped = append(c.Dropped, other.Dropped...)
+	c.Modified = append(c.Modified, other.Modified...)
+	c.Referenced = append(c.Referenced, other.Referenced...)
+	c.Validated = append(c.Validated, other.Validated...)
+	for _, kind := range other.Unnamed {
+		if !slices.Contains(c.Unnamed, kind) {
+			c.Unnamed = append(c.Unnamed, kind)
+		}
+	}
 }
 
 func (c *ObjectChanges) add(kind SchemaObjectKind, name string) {
@@ -65,6 +91,12 @@ func (c *ObjectChanges) modify(kind SchemaObjectKind, name string) {
 	}
 }
 
+func (c *ObjectChanges) validate(kind SchemaObjectKind, name string) {
+	if name != "" {
+		c.Validated = append(c.Validated, SchemaObject{Kind: kind, Name: name})
+	}
+}
+
 func (c *ObjectChanges) reference(kind SchemaObjectKind, name string) {
 	if name != "" && !slices.Contains(c.Referenced, SchemaObject{Kind: kind, Name: name}) {
 		c.Referenced = append(c.Referenced, SchemaObject{Kind: kind, Name: name})
@@ -73,14 +105,15 @@ func (c *ObjectChanges) reference(kind SchemaObjectKind, name string) {
 
 // addKey records an index or constraint a statement adds. One added without a
 // name gets a name the server picks, which the statement does not say, so it
-// is recorded as a reference to its whole table: any later change that
-// destroys part of the table may be destroying it.
-func (c *ObjectChanges) addKey(kind SchemaObjectKind, name, table string) {
-	if name == "" {
-		c.reference(ObjectTable, table)
+// is recorded under Unnamed by its kind.
+func (c *ObjectChanges) addKey(kind SchemaObjectKind, name string) {
+	if name != "" {
+		c.add(kind, name)
 		return
 	}
-	c.add(kind, name)
+	if !slices.Contains(c.Unnamed, kind) {
+		c.Unnamed = append(c.Unnamed, kind)
+	}
 }
 
 // mysqlPrimaryKeyName is the name MySQL gives every primary key.
@@ -90,7 +123,7 @@ const mysqlPrimaryKeyName = "primary"
 func (tidbStatementParser) ObjectChanges(stmt string) (ObjectChanges, error) {
 	parsed, err := statement.New(stmt)
 	if err != nil {
-		return ObjectChanges{}, fmt.Errorf("parse object changes from statement %q: %w", statementPreview(stmt), err)
+		return ObjectChanges{}, fmt.Errorf("parse object changes from statement %q: %w", StatementPreview(stmt), err)
 	}
 	if len(parsed) != 1 {
 		return ObjectChanges{}, fmt.Errorf("expected one statement for object changes, got %d", len(parsed))
@@ -106,6 +139,7 @@ func (tidbStatementParser) ObjectChanges(stmt string) (ObjectChanges, error) {
 		for _, c := range node.Constraints {
 			addMySQLConstraint(&changes, node.Table.Name.L, c)
 		}
+		addMySQLPartitions(&changes, node.Partition)
 	case *ast.DropTableStmt:
 		for _, table := range node.Tables {
 			changes.drop(ObjectTable, table.Name.L)
@@ -121,6 +155,22 @@ func (tidbStatementParser) ObjectChanges(stmt string) (ObjectChanges, error) {
 		}
 	}
 	return changes, nil
+}
+
+// addMySQLPartitions records the partitions a CREATE TABLE builds. A table
+// partitioned by count, such as PARTITIONS 4, names none of them, so its
+// partitions are recorded as unnamed and any partition matches.
+func addMySQLPartitions(changes *ObjectChanges, partition *ast.PartitionOptions) {
+	if partition == nil {
+		return
+	}
+	if len(partition.Definitions) == 0 {
+		changes.addKey(ObjectPartition, "")
+		return
+	}
+	for _, def := range partition.Definitions {
+		changes.addKey(ObjectPartition, def.Name.L)
+	}
 }
 
 // alterSpecObjectChanges records what one ALTER TABLE clause does to the
@@ -190,7 +240,10 @@ func alterSpecObjectChanges(changes *ObjectChanges, table string, spec *ast.Alte
 
 // addMySQLConstraint records a constraint a statement adds, and the columns
 // it covers. Keys are indexes in MySQL; foreign keys and checks are
-// constraints.
+// constraints. A foreign key also adds the index MySQL builds to back it
+// when no existing index covers its columns. That index takes the key's
+// name, or its first column's when the key has none, so an unnamed foreign
+// key records an unnamed index too.
 func addMySQLConstraint(changes *ObjectChanges, table string, c *ast.Constraint) {
 	if c == nil {
 		return
@@ -199,12 +252,13 @@ func addMySQLConstraint(changes *ObjectChanges, table string, c *ast.Constraint)
 	case ast.ConstraintPrimaryKey:
 		changes.add(ObjectIndex, mysqlPrimaryKeyName)
 	case ast.ConstraintForeignKey:
-		changes.addKey(ObjectConstraint, lowerName(c.Name), table)
+		changes.addKey(ObjectConstraint, lowerName(c.Name))
+		changes.addKey(ObjectIndex, lowerName(c.Name))
 	case ast.ConstraintCheck:
-		changes.addKey(ObjectConstraint, lowerName(c.Name), table)
+		changes.addKey(ObjectConstraint, lowerName(c.Name))
 		changes.reference(ObjectTable, table)
 	default:
-		changes.addKey(ObjectIndex, lowerName(c.Name), table)
+		changes.addKey(ObjectIndex, lowerName(c.Name))
 	}
 	referenceMySQLIndexParts(changes, table, c.Keys)
 }
@@ -212,14 +266,23 @@ func addMySQLConstraint(changes *ObjectChanges, table string, c *ast.Constraint)
 // addMySQLColumn records a column a statement adds, with the keys and
 // constraints declared on it. An inline primary key is the table's primary
 // key. Any other inline key or constraint has no name of its own, so it is
-// recorded as a reference to the table.
+// recorded under Unnamed, and a check also references the table, since its
+// expression may read other columns.
 func addMySQLColumn(changes *ObjectChanges, table string, col *ast.ColumnDef) {
-	changes.add(ObjectColumn, col.Name.Name.L)
+	column := col.Name.Name.L
+	changes.add(ObjectColumn, column)
 	for _, opt := range col.Options {
 		switch opt.Tp {
 		case ast.ColumnOptionPrimaryKey:
 			changes.add(ObjectIndex, mysqlPrimaryKeyName)
-		case ast.ColumnOptionUniqKey, ast.ColumnOptionCheck, ast.ColumnOptionReference:
+		case ast.ColumnOptionUniqKey:
+			changes.addKey(ObjectIndex, "")
+			changes.reference(ObjectColumn, column)
+		case ast.ColumnOptionReference:
+			changes.addKey(ObjectConstraint, "")
+			changes.reference(ObjectColumn, column)
+		case ast.ColumnOptionCheck:
+			changes.addKey(ObjectConstraint, "")
 			changes.reference(ObjectTable, table)
 		}
 	}
@@ -253,7 +316,7 @@ func renameOrModify(changes *ObjectChanges, kind SchemaObjectKind, from, to stri
 func (postgresStatementParser) ObjectChanges(stmt string) (ObjectChanges, error) {
 	result, err := pgquery.Parse(stmt)
 	if err != nil {
-		return ObjectChanges{}, fmt.Errorf("parse object changes from statement %q: %w", statementPreview(stmt), err)
+		return ObjectChanges{}, fmt.Errorf("parse object changes from statement %q: %w", StatementPreview(stmt), err)
 	}
 	stmts := result.GetStmts()
 	if len(stmts) != 1 {
@@ -274,7 +337,7 @@ func (postgresStatementParser) ObjectChanges(stmt string) (ObjectChanges, error)
 		}
 	case *pgproto.Node_IndexStmt:
 		table := node.IndexStmt.GetRelation().GetRelname()
-		changes.addKey(ObjectIndex, node.IndexStmt.GetIdxname(), table)
+		changes.addKey(ObjectIndex, node.IndexStmt.GetIdxname())
 		for _, param := range node.IndexStmt.GetIndexParams() {
 			referencePostgresIndexElem(&changes, table, param.GetIndexElem())
 		}
@@ -330,16 +393,23 @@ func postgresDropKind(t pgproto.ObjectType) (SchemaObjectKind, bool) {
 
 // addPostgresColumn records a column a statement adds, with the constraints
 // declared on it. A key, check or foreign key declared without a name is
-// recorded as a reference to the table, since the server names it.
+// recorded under Unnamed, since the server names it. Each covers the column,
+// and a check also references the table, since its expression may read other
+// columns.
 func addPostgresColumn(changes *ObjectChanges, table string, col *pgproto.ColumnDef) {
-	changes.add(ObjectColumn, col.GetColname())
+	column := col.GetColname()
+	changes.add(ObjectColumn, column)
 	for _, node := range col.GetConstraints() {
 		c := node.GetConstraint()
-		if postgresConstraintIsObject(c.GetContype()) {
-			changes.addKey(ObjectConstraint, c.GetConname(), table)
+		if !postgresConstraintIsObject(c.GetContype()) {
+			changes.add(ObjectConstraint, c.GetConname())
 			continue
 		}
-		changes.add(ObjectConstraint, c.GetConname())
+		changes.addKey(ObjectConstraint, c.GetConname())
+		changes.reference(ObjectColumn, column)
+		if c.GetContype() == pgproto.ConstrType_CONSTR_CHECK || c.GetWhereClause() != nil {
+			changes.reference(ObjectTable, table)
+		}
 	}
 }
 
@@ -383,6 +453,9 @@ func alterCmdObjectChanges(changes *ObjectChanges, table string, cmd *pgproto.Al
 		}
 	case pgproto.AlterTableType_AT_DropConstraint:
 		changes.drop(ObjectConstraint, cmd.GetName())
+	case pgproto.AlterTableType_AT_ValidateConstraint:
+		changes.validate(ObjectConstraint, cmd.GetName())
+		changes.modify(ObjectTable, table)
 	default:
 		changes.modify(ObjectTable, table)
 	}
@@ -390,15 +463,21 @@ func alterCmdObjectChanges(changes *ObjectChanges, table string, cmd *pgproto.Al
 
 // addPostgresConstraint records a table constraint a statement adds, and the
 // columns it covers. A check, and an exclusion constraint with a predicate,
-// read an expression, so they reference the table.
+// read an expression, so they reference the table. An exclusion constraint's
+// operands are index elements, each a column or an expression.
 func addPostgresConstraint(changes *ObjectChanges, table string, c *pgproto.Constraint) {
-	changes.addKey(ObjectConstraint, c.GetConname(), table)
+	changes.addKey(ObjectConstraint, c.GetConname())
 	if c.GetContype() == pgproto.ConstrType_CONSTR_CHECK || c.GetWhereClause() != nil {
 		changes.reference(ObjectTable, table)
 	}
 	for _, group := range [][]*pgproto.Node{c.GetKeys(), c.GetIncluding(), c.GetFkAttrs()} {
 		for _, key := range group {
 			changes.reference(ObjectColumn, key.GetString_().GetSval())
+		}
+	}
+	for _, exclusion := range c.GetExclusions() {
+		if items := exclusion.GetList().GetItems(); len(items) > 0 {
+			referencePostgresIndexElem(changes, table, items[0].GetIndexElem())
 		}
 	}
 }

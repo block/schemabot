@@ -29,29 +29,21 @@ const postgresSchemaExists = `
 SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace
                WHERE nspname OPERATOR(pg_catalog.=) $1)`
 
-const inspectUnmodeledPostgresTableObjects = `
+const inspectPostgresTableInheritance = `
 SELECT
-  EXISTS (SELECT 1 FROM pg_catalog.pg_trigger
-          WHERE tgrelid OPERATOR(pg_catalog.=) c.oid AND NOT tgisinternal),
-  EXISTS (SELECT 1 FROM pg_catalog.pg_description
-          WHERE objoid OPERATOR(pg_catalog.=) c.oid AND objsubid OPERATOR(pg_catalog.>=) 0),
   EXISTS (SELECT 1 FROM pg_catalog.pg_inherits WHERE inhrelid OPERATOR(pg_catalog.=) c.oid)
     AND NOT c.relispartition
 FROM pg_catalog.pg_class AS c
 JOIN pg_catalog.pg_namespace AS n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
 WHERE n.nspname OPERATOR(pg_catalog.=) $1 AND c.relname OPERATOR(pg_catalog.=) $2`
 
-type unmodeledTableObjects struct {
-	trigger     bool
-	comment     bool
-	inheritance bool
-}
-
 // PullSchema exports tables that the PostgreSQL declarative format can
-// represent. A table's own foreign keys and storage parameters are written
-// into its file. It refuses tables carrying user triggers, table or column
-// comments, or table inheritance, a table referenced by a foreign key that the
-// pull does not write, as well as shapes rejected by the renderer.
+// represent, and every enum type of each namespace as a file of its own. A table's own foreign keys and storage parameters are written
+// into its file. A user trigger or a table or column comment is left out of
+// the file and left in place: no plan or apply reads or changes it, so the
+// table is still managed. It refuses tables with table inheritance, a table
+// referenced by a foreign key that the pull does not write, as well as shapes
+// rejected by the renderer.
 // By default one refused table refuses the whole pull, so a caller never
 // mistakes a partial baseline for the namespace. A request that sets
 // skip_unrepresentable_tables gets the rest of the namespace instead, with
@@ -84,6 +76,15 @@ func (e *Engine) PullSchema(ctx context.Context, req *ternv1.PullSchemaRequest) 
 	if response.Database == "" {
 		response.Database = e.pullDatabase
 	}
+	// The namespaces the import pulls, in this call and in the caller's
+	// others, are the ones their files will manage, so a key into one of them
+	// is refused as a plan of those files would refuse it.
+	reach, err := readForeignKeyReach(ctx, pool, slices.Concat(namespaces, req.GetImportNamespaces()))
+	if err != nil {
+		return nil, fmt.Errorf("pull PostgreSQL database %q: %w", e.pullDatabase, err)
+	}
+	policy := pulledBaseline
+	policy.foreignKeySchemas = reach.schemas()
 	var renderErrors []error
 	skip := req.GetSkipUnrepresentableTables()
 	for _, namespace := range namespaces {
@@ -91,11 +92,36 @@ func (e *Engine) PullSchema(ctx context.Context, req *ternv1.PullSchemaRequest) 
 		// accountable for, so a pulled baseline declares exactly what a later
 		// plan would otherwise report as undeclared. Partitions and
 		// extension-owned tables have no file of their own and are left out.
-		tables, tableErrors, err := renderPostgresTables(ctx, pool, e.pullDatabase, namespace, pulledBaseline)
+		tables, tableErrors, err := renderPostgresTables(ctx, pool, e.pullDatabase, namespace, policy)
 		if err != nil {
 			return nil, fmt.Errorf("pull PostgreSQL database %q: %w", e.pullDatabase, err)
 		}
-		pulled := &ternv1.PulledNamespace{Tables: tables}
+		enumTypes, err := renderPostgresEnumTypes(ctx, pool, namespace)
+		if err != nil {
+			return nil, fmt.Errorf("pull PostgreSQL database %q: %w", e.pullDatabase, err)
+		}
+		invalid, err := readInvalidIndexes(ctx, pool, namespace)
+		if err != nil {
+			return nil, fmt.Errorf("pull PostgreSQL database %q: %w", e.pullDatabase, err)
+		}
+		explainUnattachedIndexRefusals(namespace, tableErrors, invalid)
+		roots, err := readPartitionRoots(ctx, pool, namespace, invalid)
+		if err != nil {
+			return nil, fmt.Errorf("pull PostgreSQL database %q: %w", e.pullDatabase, err)
+		}
+		scope := leftOutScope{policy: policy, refused: refusedTables(tableErrors), roots: roots}
+		unmanaged, err := readUnmanagedObjects(ctx, pool, e.pullDatabase, namespace)
+		if err != nil {
+			return nil, fmt.Errorf("pull PostgreSQL database %q: %w", e.pullDatabase, err)
+		}
+		pulled := &ternv1.PulledNamespace{Tables: tables, EnumTypes: enumTypes, LeftOutIndexes: leftOutIndexes(namespace, invalid, scope), UnmanagedObjects: unmanaged}
+		for _, ix := range pulled.LeftOutIndexes {
+			slog.Info("PostgreSQL pull left an invalid index out of the baseline",
+				"database", e.pullDatabase,
+				"namespace", namespace,
+				"table", ix.GetTable(),
+				"index", ix.GetIndex())
+		}
 		if skip {
 			skipped, err := skippedTables(tableErrors)
 			if err != nil {
@@ -126,23 +152,31 @@ func (e *Engine) PullSchema(ctx context.Context, req *ternv1.PullSchemaRequest) 
 // The two baselines SchemaBot renders answer those questions differently
 // because they are read by different parties.
 type baselinePolicy struct {
-	// includeRowSecurity exports access rules for pull. Rollback cannot yet
-	// execute these definitions and must not advertise a recoverable baseline.
+	// includeRowSecurity writes a table's row security settings and policies
+	// after its CREATE TABLE. The renderer writes all of them or refuses the
+	// table, so a baseline never carries part of a table's access rules.
 	includeRowSecurity bool
+	// declareRowSecurity names the tables whose row security the baseline
+	// writes even when the live table has none, as an explicit DISABLE and
+	// NO FORCE with no policies. A table-only file leaves row security
+	// unmanaged, so an original for a table the forward plan first secured
+	// must say "none" to take the security back off on rollback.
+	declareRowSecurity map[string]bool
 	// includeForeignKeys writes each table's own foreign keys, and refuses a
 	// referenced table whose incoming foreign key lives on a table the
 	// baseline does not write, since that key would be in no file.
 	includeForeignKeys bool
-	// refuseNotValidForeignKeys refuses a table holding a foreign key added
-	// NOT VALID. The renderer writes every key as a validated one, so a
-	// baseline carrying it would plan a VALIDATE CONSTRAINT the forward apply
-	// never ran, and existing rows that break the key would fail it.
-	refuseNotValidForeignKeys bool
-	// refuseUnmodeledObjects refuses a table that carries objects the
-	// declarative format does not represent — a trigger or a table/column comment
-	// — even though the renderer would happily render its columns and
-	// indexes without them.
-	refuseUnmodeledObjects bool
+	// foreignKeySchemas names the schemas, other than the table's own, a
+	// written foreign key may reference; the key is written with its
+	// reference schema-qualified. It is the list the plan of the written
+	// files is given, so a file carrying such a key plans.
+	foreignKeySchemas []string
+	// refuseInheritance refuses a child of classic table inheritance,
+	// which the declarative format cannot express, even though the renderer
+	// would render its columns and indexes. A trigger or a table or column comment
+	// is not refused: neither the differ nor any apply reads or changes it, so
+	// the file is complete for everything a plan can do to the table.
+	refuseInheritance bool
 	// skipUndeclaredArchiveTables leaves archive-named tables out only when
 	// no forward schema file declares them. Declared archives are managed.
 	skipUndeclaredArchiveTables bool
@@ -155,14 +189,14 @@ type baselinePolicy struct {
 }
 
 // pulledBaseline becomes the owner's declared schema, so a table the format
-// would describe incompletely is refused rather than written down without
-// its trigger or comment, and every table the plan would hold a file
-// accountable for is present, archive tables included.
+// would describe incompletely is refused, and every table the plan would hold
+// a file accountable for is present, archive tables included. A table's
+// triggers and comments stay on the live table, outside the file.
 var pulledBaseline = baselinePolicy{
-	refuseUnmodeledObjects: true,
-	includeRowSecurity:     true,
-	includeForeignKeys:     true,
-	unwrittenKeyRemedy:     "on a table the pull cannot write, such as one an extension owns; remove the key",
+	refuseInheritance:  true,
+	includeRowSecurity: true,
+	includeForeignKeys: true,
+	unwrittenKeyRemedy: "on a table the pull cannot write, such as one an extension owns; remove the key",
 }
 
 // rollbackBaseline is read only by a rollback re-plan, which manages the
@@ -173,12 +207,21 @@ var pulledBaseline = baselinePolicy{
 // are carried, so a namespace that has them keeps its rollback: a key the
 // forward plan did not touch diffs to nothing, and a key it added comes
 // back as a drop, which the re-plan shows blocked like any foreign key drop.
-// A key added NOT VALID cannot be carried as it is, so a namespace holding
-// one has no rollback baseline (RV-7).
-func rollbackBaseline(declared map[string]bool, ignored engine.IgnoredTables) baselinePolicy {
+// A key left NOT VALID is written NOT VALID, so a re-plan leaves it as it is
+// rather than validating it. Row security is carried the same way:
+// settings and policies the forward plan did not touch diff to nothing, and
+// one it changed comes back as the reverse change, which the re-plan admits
+// or refuses like any row security change. A table whose forward file
+// declares row security is written with its row security even when it has
+// none, so a rollback of the first ENABLE or the first policy removes it
+// rather than leaving the new access rules in place. Every other table
+// without row security keeps a table-only file.
+func rollbackBaseline(declared, rowSecurityDeclared map[string]bool, ignored engine.IgnoredTables, foreignKeySchemas []string) baselinePolicy {
 	return baselinePolicy{
+		foreignKeySchemas:           foreignKeySchemas,
+		includeRowSecurity:          true,
+		declareRowSecurity:          rowSecurityDeclared,
 		includeForeignKeys:          true,
-		refuseNotValidForeignKeys:   true,
 		skipUndeclaredArchiveTables: true,
 		declaredTables:              declared,
 		ignoredTables:               ignored,
@@ -231,7 +274,7 @@ type tableRefusal struct {
 }
 
 func (r *tableRefusal) Error() string {
-	return fmt.Sprintf("schema %q table %q: %s", r.namespace, r.table, r.detail)
+	return fmt.Sprintf("schema %s table %s: %s", quoteName(r.namespace), quoteName(r.table), r.detail)
 }
 
 func (r *tableRefusal) Unwrap() error { return r.cause }
@@ -426,28 +469,20 @@ func renderPostgresTable(ctx context.Context, pool *pgxpool.Pool, namespace, tab
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if policy.refuseUnmodeledObjects {
-		objects, err := pullUnmodeledTableObjects(ctx, pool, namespace, table)
+	if policy.refuseInheritance {
+		inherits, err := inheritsFromAParent(ctx, pool, namespace, table)
 		if err != nil {
 			return nil, err
 		}
-		if refusal := unmodeledTableObjectsRefusal(namespace, table, objects); refusal != nil {
-			return &renderedTable{renderErr: refusal}, nil
+		if inherits {
+			return &renderedTable{renderErr: inheritanceRefusal(namespace, table)}, nil
 		}
 	}
 	model, err := schemadiff.Introspect(ctx, pool, namespace, table)
 	if err != nil {
 		return nil, fmt.Errorf("introspect schema %q table %q: %w", namespace, table, err)
 	}
-	if policy.refuseNotValidForeignKeys {
-		if key, ok := notValidForeignKey(model); ok {
-			return &renderedTable{renderErr: &tableRefusal{
-				namespace: namespace, table: table,
-				detail: fmt.Sprintf("%s: %s", errNotValidForeignKey, key), reason: errNotValidForeignKey.Error(), cause: errNotValidForeignKey,
-			}}, nil
-		}
-	}
-	opts := schemadiff.RenderOptions{ForeignKeys: policy.includeForeignKeys}
+	opts := schemadiff.RenderOptions{ForeignKeys: policy.includeForeignKeys, ForeignKeySchemas: policy.foreignKeySchemas, RowSecurity: policy.declareRowSecurity[table]}
 	content, err := schemadiff.RenderWith(model, opts)
 	if policy.includeRowSecurity && errors.Is(err, schemadiff.ErrUnrenderableRowSecurity) {
 		opts.RowSecurity = true
@@ -460,21 +495,6 @@ func renderPostgresTable(ctx context.Context, pool *pgxpool.Pool, namespace, tab
 		}}, nil
 	}
 	return &renderedTable{content: content, incoming: model.IncomingForeignKeys}, nil
-}
-
-// errNotValidForeignKey refuses a table holding a foreign key added NOT
-// VALID from a baseline that must reproduce the key exactly.
-var errNotValidForeignKey = errors.New("holds a foreign key added NOT VALID, which a schema file cannot declare")
-
-// notValidForeignKey names the first foreign key on the table that was added
-// NOT VALID and not yet validated.
-func notValidForeignKey(model schemadiff.Model) (string, bool) {
-	for _, c := range model.Constraints {
-		if c.ForeignKey && c.NotValid {
-			return c.Name, true
-		}
-	}
-	return "", false
 }
 
 // pullNamespaces discovers every non-reserved schema by default. Callers use
@@ -514,45 +534,64 @@ func pullNamespaces(ctx context.Context, pool *pgxpool.Pool, requested string) (
 	return namespaces, nil
 }
 
-func pullUnmodeledTableObjects(ctx context.Context, pool *pgxpool.Pool, namespace, table string) (unmodeledTableObjects, error) {
-	var objects unmodeledTableObjects
-	err := pool.QueryRow(ctx, inspectUnmodeledPostgresTableObjects, namespace, table).Scan(
-		&objects.trigger,
-		&objects.comment,
-		&objects.inheritance,
-	)
-	if err != nil {
-		return unmodeledTableObjects{}, fmt.Errorf("inspect PostgreSQL schema %q table %q for unmodeled objects: %w", namespace, table, err)
+// inheritsFromAParent reports whether the table is a child of classic table
+// inheritance. A partition also has a pg_inherits row, and it is not one.
+func inheritsFromAParent(ctx context.Context, pool *pgxpool.Pool, namespace, table string) (bool, error) {
+	var inherits bool
+	if err := pool.QueryRow(ctx, inspectPostgresTableInheritance, namespace, table).Scan(&inherits); err != nil {
+		return false, fmt.Errorf("inspect PostgreSQL schema %q table %q for table inheritance: %w", namespace, table, err)
 	}
-	return objects, nil
+	return inherits, nil
 }
 
-// unmodeledTableObjectsRefusal names every object kind on the table that the
-// declarative format cannot carry, so a refused pull tells the operator what
-// to move or drop instead of hiding the objects behind a rendered table that
-// looks complete. It returns nil when the table carries none.
-func unmodeledTableObjectsRefusal(namespace, table string, objects unmodeledTableObjects) *tableRefusal {
-	present := []struct {
-		kind    string
-		present bool
-	}{
-		{"trigger", objects.trigger},
-		{"comment", objects.comment},
-		{"table inheritance", objects.inheritance},
-	}
-	var kinds []string
-	for _, candidate := range present {
-		if candidate.present {
-			kinds = append(kinds, candidate.kind)
-		}
-	}
-	if len(kinds) == 0 {
-		return nil
-	}
-	list := strings.Join(kinds, ", ")
+// inheritanceRefusal names the table inheritance the declarative format cannot
+// carry, so a refused pull tells the operator what to move or drop instead of
+// hiding it behind a rendered table that looks complete.
+func inheritanceRefusal(namespace, table string) *tableRefusal {
 	return &tableRefusal{
 		namespace: namespace, table: table,
-		detail: "carries objects the declarative format does not represent: " + list,
-		reason: "schema files cannot describe its " + list,
+		detail: "carries objects the declarative format does not represent: table inheritance",
+		reason: "schema files cannot describe its table inheritance",
 	}
+}
+
+// renderPostgresEnumTypes returns the schema file of each enum type in the
+// namespace, keyed by type name. A baseline needs them: a table whose column
+// uses a type cannot be created from its file until the type exists, so a
+// pull that wrote the tables alone would leave a repository no plan can
+// build. An extension's enum types come with the extension and are not
+// written. A type holding the empty label, which a schema file cannot
+// declare, refuses the pull with the label named.
+func renderPostgresEnumTypes(ctx context.Context, pool *pgxpool.Pool, namespace string) (map[string]string, error) {
+	enumTypes, err := schemadiff.ListEnumTypes(ctx, pool, namespace)
+	if err != nil {
+		return nil, fmt.Errorf("list enum types in namespace %q: %w", namespace, err)
+	}
+	files := make(map[string]string, len(enumTypes))
+	for _, enumType := range enumTypes {
+		files[enumType.Name] = schemadiff.RenderEnumType(enumType)
+	}
+	return files, nil
+}
+
+// readUnmanagedObjects lists the namespace's schema objects that schema files
+// do not declare, such as views, functions, triggers and partitions, so a
+// pull reports them instead of leaving them out in silence: a database built
+// from the pulled files lacks every one of them. pg-sprite owns which kinds
+// the declarative model carries; the list comes back in kind and name order.
+func readUnmanagedObjects(ctx context.Context, pool *pgxpool.Pool, database, namespace string) ([]*ternv1.UnmanagedObject, error) {
+	objects, err := schemadiff.ListUnmodeledObjects(ctx, pool, namespace)
+	if err != nil {
+		return nil, fmt.Errorf("list objects schema files do not declare in namespace %q: %w", namespace, err)
+	}
+	if len(objects) == 0 {
+		return nil, nil
+	}
+	unmanaged := make([]*ternv1.UnmanagedObject, 0, len(objects))
+	for _, object := range objects {
+		unmanaged = append(unmanaged, &ternv1.UnmanagedObject{Kind: string(object.Kind), Name: object.Name})
+	}
+	slog.Info("PostgreSQL pull found objects its schema files do not declare",
+		"database", database, "namespace", namespace, "count", len(unmanaged))
+	return unmanaged, nil
 }

@@ -6,6 +6,7 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/client"
+	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
 	"github.com/block/schemabot/pkg/state"
 )
@@ -13,6 +14,7 @@ import (
 // StopCmd stops an in-progress schema change.
 type StopCmd struct {
 	ControlFlags
+	JSON bool `help:"Print one JSON acknowledgement of the request instead of text"`
 }
 
 // Run executes the stop command.
@@ -27,7 +29,7 @@ func (cmd *StopCmd) Run(g *Globals) error {
 
 	// Check current state first
 	var result *apitypes.ProgressResponse
-	err = withLoading("Loading schema change progress...", true, func() error {
+	err = withLoading("Loading schema change progress...", !cmd.JSON, func() error {
 		var loadErr error
 		result, loadErr = client.GetProgress(ep, cmd.ApplyID)
 		return loadErr
@@ -39,10 +41,16 @@ func (cmd *StopCmd) Run(g *Globals) error {
 
 	curState := result.State
 	if state.IsState(curState, state.NoActiveChange) || curState == "" {
+		if cmd.JSON {
+			return writeControlAck("stop", cmd.ControlFlags, controlOutcomeNoChange, curState)
+		}
 		fmt.Printf("No active schema change for %s\n", formatControlTarget(cmd.ApplyID, cmd.Database, cmd.Environment))
 		return nil
 	}
 	if state.IsState(curState, state.Apply.Completed) {
+		if cmd.JSON {
+			return writeControlAck("stop", cmd.ControlFlags, controlOutcomeNoChange, curState)
+		}
 		fmt.Println("Schema change already complete - nothing to stop")
 		return nil
 	}
@@ -54,14 +62,20 @@ func (cmd *StopCmd) Run(g *Globals) error {
 
 	// Call stop API
 	var stopResult *apitypes.StopResponse
-	err = withLoading("Stopping schema change...", true, func() error {
+	err = withLoading("Stopping schema change...", !cmd.JSON, func() error {
 		var stopErr error
 		stopResult, stopErr = client.CallStopAPI(ep, cmd.Environment, cmd.ApplyID)
 		return stopErr
 	})
 	if stopRefusedAsAlreadyStopped(err) {
+		if cmd.JSON {
+			return writeControlAck("stop", cmd.ControlFlags, controlOutcomeNoChange, curState)
+		}
 		fmt.Println("Schema change already stopped")
 		return nil
+	}
+	if refusal, ok := stopUnsupportedRefusal(err, cmd.ApplyID, cmd.Environment); ok {
+		return &refusalError{text: refusal, cause: err}
 	}
 	if err != nil {
 		return err
@@ -71,6 +85,9 @@ func (cmd *StopCmd) Run(g *Globals) error {
 		return err
 	}
 
+	if cmd.JSON {
+		return writeControlAck("stop", cmd.ControlFlags, controlOutcomeFor(stopResult.Status), curState)
+	}
 	templates.WriteStopSuccess(templates.StopData{
 		Database:       cmd.Database,
 		Environment:    cmd.Environment,
@@ -93,4 +110,37 @@ func stopRefusedAsAlreadyStopped(err error) bool {
 		return false
 	}
 	return apiErr.ErrorCode == apitypes.ErrCodeAlreadyStopped
+}
+
+// stopUnsupportedRefusal renders a stop the server refused because the engine
+// can't pause the schema change, naming the command to run instead with the
+// route this CLI was invoked with, so a copied hint reaches the same server.
+// The server's own message names the commands without that route; it stays
+// the answer for any other refusal.
+func stopUnsupportedRefusal(err error, applyID, environment string) (string, bool) {
+	var apiErr *client.APIError
+	if !errors.As(err, &apiErr) {
+		return "", false
+	}
+	command := func(name string, flags ...string) string {
+		args := []string{name, applyID}
+		if environment != "" {
+			args = append(args, "-e", environment)
+		}
+		return "`" + cliname.Command(append(args, flags...)...) + "`"
+	}
+	// A watching progress can stop or cancel the apply from its keys, so the
+	// hint names the one that prints once.
+	progress := command("progress", "--no-watch")
+	switch apiErr.ErrorCode {
+	case apitypes.ErrCodeStopUnsupportedCancel:
+		return "This schema change can't be paused. To end it: " + command("cancel"), true
+	case apitypes.ErrCodeStopUnsupportedFinishes:
+		return "This schema change can't be paused, and it finishes on its own. To follow it: " + progress, true
+	case apitypes.ErrCodeStopUnsupported:
+		return "This schema change can't be paused. If it is a single index build, end it with " + command("cancel") +
+			"; anything else finishes on its own. To follow it: " + progress, true
+	default:
+		return "", false
+	}
 }

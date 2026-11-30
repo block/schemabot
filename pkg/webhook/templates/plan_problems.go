@@ -6,6 +6,9 @@ import (
 
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/glyph"
+	"github.com/block/schemabot/pkg/presentation"
+	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // maxRenderedPlanProblems bounds how many refused statements one environment's
@@ -71,12 +74,35 @@ func writePlanProblems(sb *strings.Builder, refused RefusedStatements, budget *p
 	if listed == 0 {
 		return false
 	}
-	fmt.Fprintf(sb, "%s **SchemaBot can't plan %s in the schema files:**\n\n", glyph.Failed, statementCount(refused.total()))
+	fmt.Fprintf(sb, "%s **SchemaBot can't plan the schema files. %s:**\n\n", glyph.Failed, engine.FixProblemsHeading(refused.total()))
 	sb.WriteString(entries.String())
 	if hidden := refused.total() - listed; hidden > 0 {
-		fmt.Fprintf(sb, "…and %s more.\n\n", statementCount(hidden))
+		fmt.Fprintf(sb, "…and %s.\n\n", engine.MoreProblems(hidden))
 	}
 	return true
+}
+
+// writeSchemaFileGuide links the guide section that says what a schema file of
+// the database type may hold and how to fix each statement it may not, under
+// the footer of a plan that refused statements in the files. An engine whose
+// guide has no such section gets no link.
+func writeSchemaFileGuide(sb *strings.Builder, databaseType string) {
+	url := schemaFileGuideURL(databaseType)
+	if url == "" {
+		return
+	}
+	sb.WriteString(glyph.Docs + " **Docs:** [What a schema file holds](" + url + ")\n")
+}
+
+// schemaFileGuideURL is the guide section on what a schema file of the
+// database type may hold, or "" when that engine's guide has none.
+func schemaFileGuideURL(databaseType string) string {
+	switch databaseType {
+	case storage.DatabaseTypePostgres:
+		return ui.PostgresSchemaFileDocURL
+	default:
+		return ""
+	}
 }
 
 func writePlanProblem(sb *strings.Builder, problem engine.PlanProblem) {
@@ -111,7 +137,7 @@ func planProblemLocation(problem engine.PlanProblem) string {
 // statementExcerpt is a refused statement's first non-blank line, cut to a
 // recognizable length, with "…" marking that more of the statement follows.
 func statementExcerpt(statement string) string {
-	lines := strings.Split(strings.TrimSpace(stripControlText(statement)), "\n")
+	lines := strings.Split(strings.TrimSpace(presentation.StripControlText(statement)), "\n")
 	first := strings.TrimRight(lines[0], " \t\r")
 	more := len(lines) > 1
 	if runes := []rune(first); len(runes) > maxPlanProblemExcerptRunes {
@@ -125,11 +151,4 @@ func statementExcerpt(statement string) string {
 		first += " …"
 	}
 	return first
-}
-
-func statementCount(n int) string {
-	if n == 1 {
-		return "1 statement"
-	}
-	return fmt.Sprintf("%d statements", n)
 }

@@ -125,7 +125,7 @@ func TestIssueCommentGateBlockParity(t *testing.T) {
 // to the delivery's receipt time see a realistic value.
 func durableIssueCommentEvent(comment string) *storage.WebhookEvent {
 	return &storage.WebhookEvent{
-		Provider:    storage.WebhookProviderGitHub,
+		Provider:    storage.ProviderGitHub,
 		DeliveryID:  "delivery-issue-comment-1",
 		Event:       "issue_comment",
 		Action:      "created",
@@ -149,6 +149,8 @@ func TestDurableIssueCommentCommandQueuesAndAcks(t *testing.T) {
 		{name: "apply", comment: "schemabot apply -e production", message: "apply queued"},
 		{name: "apply-confirm", comment: "schemabot apply-confirm -e production", message: "apply-confirm queued"},
 		{name: "unlock", comment: "schemabot unlock", message: "unlock queued"},
+		{name: "rollback", comment: "schemabot rollback apply_123 -e production", message: "rollback queued"},
+		{name: "rollback-confirm", comment: "schemabot rollback-confirm -e production", message: "rollback-confirm queued"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -164,7 +166,7 @@ func TestDurableIssueCommentCommandQueuesAndAcks(t *testing.T) {
 
 			require.Equal(t, http.StatusOK, rr.Code)
 			require.JSONEq(t, fmt.Sprintf(`{"message":%q}`, tt.message), rr.Body.String())
-			event, err := events.GetByDeliveryID(t.Context(), storage.WebhookProviderGitHub, "delivery-issue-comment-1")
+			event, err := events.GetByDeliveryID(t.Context(), storage.ProviderGitHub, "delivery-issue-comment-1")
 			require.NoError(t, err)
 			require.NotNil(t, event)
 			require.Equal(t, "issue_comment", event.Event)
@@ -191,7 +193,7 @@ func TestIssueCommentWebhookCanonicalizesRepository(t *testing.T) {
 	h.DrainInProcessWebhookWork(t.Context())
 
 	require.Equal(t, http.StatusOK, rr.Code)
-	event, err := events.GetByDeliveryID(t.Context(), storage.WebhookProviderGitHub, "mixed-case-issue-comment")
+	event, err := events.GetByDeliveryID(t.Context(), storage.ProviderGitHub, "mixed-case-issue-comment")
 	require.NoError(t, err)
 	require.NotNil(t, event)
 	assert.Equal(t, "mixedcase/sample-repo", event.Repository)
@@ -593,6 +595,55 @@ func TestDurableIssueCommentDriverAnswersUnlockThroughCore(t *testing.T) {
 	require.Contains(t, body, "Nothing to unlock")
 }
 
+// A routed rollback command must reach the command core through the driver
+// with the payload's apply ID threaded intact: an apply ID this deployment
+// does not store draws the apply-not-found answer naming that ID — the
+// command's terminal answer — and the delivery completes.
+func TestDurableIssueCommentDriverAnswersRollbackThroughCore(t *testing.T) {
+	store := newScriptedWebhookEventStore(durableIssueCommentEvent("schemabot rollback apply_a1b2c3 -e staging"))
+	st := &durableWebhookTestStorage{webhookEvents: store, applies: &rollbackTestApplyStore{}}
+	h, comments := newDurableDriverHarness(t, st, nil, nil)
+
+	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+	select {
+	case <-store.completed:
+	default:
+		require.FailNow(t, "expected the driven rollback command to complete its delivery")
+	}
+	require.Empty(t, store.failed)
+	body := requireComment(t, comments, "apply-not-found rollback answer")
+	require.Contains(t, body, "Apply Not Found")
+	require.Contains(t, body, "No apply found with ID `apply_a1b2c3`")
+}
+
+// A storage failure while looking up the apply to roll back is retryable: the
+// rollback was acknowledged, so the driver re-drives it rather than dropping
+// it on a transient storage blip, and the intermediate attempt stays silent.
+func TestDurableIssueCommentDriverRetriesRollbackApplyLookupFailure(t *testing.T) {
+	store := newScriptedWebhookEventStore(durableIssueCommentEvent("schemabot rollback apply_a1b2c3 -e staging"))
+	st := &durableWebhookTestStorage{
+		webhookEvents: store,
+		applies:       &rollbackTestApplyStore{err: errors.New("apply lookup failed")},
+	}
+	h, comments := newDurableDriverHarness(t, st, nil, nil)
+
+	before := time.Now()
+	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+	select {
+	case failure := <-store.failed:
+		require.NotNil(t, failure.retryAfter, "apply lookup failure must stay retryable")
+		require.True(t, failure.retryAfter.After(before), "retry must be scheduled in the future")
+		require.Contains(t, failure.errMsg, "apply lookup failed")
+		require.Contains(t, failure.errMsg, "apply_a1b2c3")
+	default:
+		require.FailNow(t, "expected rollback apply-lookup failure to be marked failed")
+	}
+	require.Empty(t, store.completed)
+	require.Empty(t, comments, "an intermediate durable attempt must not post a retry comment")
+}
+
 // A storage failure while looking up the PR's locks is retryable: the unlock
 // was acknowledged, so the driver re-drives it rather than dropping it on a
 // transient storage blip.
@@ -639,7 +690,8 @@ func TestDurableIssueCommentDriverFinalAttemptPostsOneRetryFailure(t *testing.T)
 	require.Nil(t, failure.retryAfter)
 	body := requireComment(t, comments, "terminal unlock failure")
 	require.Contains(t, body, "Unlock Failed")
-	require.Contains(t, body, "could not complete this command after retrying")
+	require.Contains(t, body, "> SchemaBot could not complete the command. Run the command again; if it fails again, the SchemaBot server logs have the cause.")
+	require.NotContains(t, body, "lock lookup failed")
 	require.Empty(t, comments, "the final attempt must post only one answer")
 }
 

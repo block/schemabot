@@ -205,7 +205,8 @@ records the desired state the databases already run.
   that are already correct,
   [reconcile drift with a nonce edit](#reconciling-drift-with-a-nonce-edit)
 - **Another PR holds the database lock?** The apply is refused and names the
-  holder. Wait for that PR to merge or release the lock
+  holder. Wait for that PR to merge, then rebase and plan again. Release a lock
+  by hand only to abandon or take over the work; see [database locks](locks.md)
 - **Schema files changed on the base branch?** Rebase before applying so your
   desired state includes those changes. The freshness gate prevents a stale
   branch from silently undoing them
@@ -442,7 +443,7 @@ These gates apply according to your installation’s configuration:
 |---|---|---|
 | Lint and unsafe changes | Plan-time linting with a real parser. Error-severity findings (`DROP TABLE`, `DROP COLUMN`, dropping a visible index) block apply until `--allow-unsafe`; changes the engine cannot run at all block with no override | [lint-and-safety-levels.md](lint-and-safety-levels.md) |
 | Schema freshness | `apply` is refused when the PR head moved since the plan, when the confirmed plan no longer matches the head, or when the base branch's schema directory changed after the PR diverged | [configuration.md](configuration.md#base-branch-schema-freshness) |
-| Database lock | One PR (or CLI operator) holds a database at a time, from `apply` until merge, close, or `unlock`; a competing apply is refused with the holder named | [check-runs.md](check-runs.md#unlock) |
+| Database lock | One PR (or CLI operator) holds a database at a time, from `apply` until merge, close, or `unlock`; a competing apply is refused with the holder named | [locks.md](locks.md) |
 | Promotion order | Production applies only after the prior environment's check is success | [check-runs.md](check-runs.md#environment-ordering) |
 | Environment freeze | While a freeze is in effect, `apply`, `start` and `cutover` in its scope are refused unless a second person approves an override | [freeze.md](freeze.md) |
 | PR checks gate | When enabled, requires the configured CI checks to pass before applying | [configuration.md](configuration.md#pr-checks-gate) |
@@ -468,7 +469,7 @@ One frame from the live output (illustrative values):
 ```text
 ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 60.00% (throttled)
   ALTER TABLE `orders` ADD INDEX `idx_status`(`status`);
-  • Rows: 6,000,000 / 10,000,000 · ETA: 42m 0s
+  • Rows: 6,000,000 / 10,000,000 · ETA: 42m
   • ℹ️ Throttled: threads-running 21 > 18 · backing off while the database's active threads exceed its budget
 
   📖 Docs: https://github.com/block/schemabot/blob/main/docs/mysql.md#throttling

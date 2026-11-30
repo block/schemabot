@@ -19,7 +19,7 @@ import (
 // withholds nothing: the plan proceeds and the table it does not name is still
 // reported as a blocked drop, which is what makes the disclosure worth reading.
 func TestEnginePlanIgnoreTablesWithholdsUndeclaredTable(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "plan_ignore_tables_test")
+	dsn, db := testutil.StartSharedPostgres(t, "plan_ignore_tables_test")
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY, email text NOT NULL);
 		CREATE TABLE public.flyway_schema_history (installed_rank integer PRIMARY KEY, version text);
@@ -58,7 +58,7 @@ func TestEnginePlanIgnoreTablesWithholdsUndeclaredTable(t *testing.T) {
 // own reason back, so a table that both matches ignore_tables and the engine's
 // archive naming convention is disclosed as the config's exclusion.
 func TestEnginePlanIgnoreTablesOutranksArchiveNaming(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "plan_ignore_archive_test")
+	dsn, db := testutil.StartSharedPostgres(t, "plan_ignore_archive_test")
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY);
 		CREATE TABLE public.audit_log_archive_2019 (id bigint PRIMARY KEY)`)
@@ -87,7 +87,7 @@ func TestEnginePlanIgnoreTablesOutranksArchiveNaming(t *testing.T) {
 // leave alone, and withholding it would leave the declaring file unreconciled.
 // The plan fails rather than choosing.
 func TestEnginePlanIgnoreTablesRefusesDeclaredTable(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "plan_ignore_declared_test")
+	dsn, db := testutil.StartSharedPostgres(t, "plan_ignore_declared_test")
 	_, err := db.ExecContext(t.Context(), `CREATE TABLE public.flyway_schema_history (installed_rank integer PRIMARY KEY)`)
 	require.NoError(t, err)
 
@@ -117,7 +117,7 @@ func TestEnginePlanIgnoreTablesRefusesDeclaredTable(t *testing.T) {
 // disclosed, an undeclared table the pattern does not match in full is still
 // reported as a drop, and a pattern that reaches a declared table is refused.
 func TestEnginePlanIgnoreTablesPatternWithholdsRuntimeTableFamily(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "plan_ignore_pattern_test")
+	dsn, db := testutil.StartSharedPostgres(t, "plan_ignore_pattern_test")
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY);
 		CREATE TABLE public.relay_1_feed (id bigint PRIMARY KEY, payload jsonb);

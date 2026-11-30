@@ -658,3 +658,19 @@ func TestServerApplyReportsAFailedConflictReadAsRetryable(t *testing.T) {
 	assert.Contains(t, err.Error(), "tasks storage unavailable")
 	assert.True(t, isRetryableRemoteApplyError(err), "the control plane retries a failed conflict read")
 }
+
+// A pull the target refuses is the owner's to fix, so the server answers
+// FailedPrecondition with the refusal's own text. The wraps added on the way
+// out and the refusal's cause can name the host, so they stay in this log.
+func TestServerPullSchemaAnswersARefusalWithItsText(t *testing.T) {
+	const refusal = "the connection to the target does not keep one PostgreSQL session"
+	err := fmt.Errorf("pull PostgreSQL schema: %w", &engine.PlanRefusedError{
+		Err: engine.OperatorErrorf(errors.New("dial db.internal.example:6543"), "%s", refusal),
+	})
+	server := NewServer(pullSchemaErrorClient{err: err}, slog.Default())
+
+	_, got := server.PullSchema(t.Context(), &ternv1.PullSchemaRequest{Database: "orders"})
+	require.Error(t, got)
+	assert.Equal(t, codes.FailedPrecondition, status.Code(got))
+	assert.Equal(t, refusal, status.Convert(got).Message())
+}

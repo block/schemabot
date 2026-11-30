@@ -43,6 +43,8 @@ type planCommentFakeGitHub struct {
 	failNodes     map[string]bool
 	failDeleteIDs map[int64]bool
 	headSHA       string
+	baseRef       string
+	prFetches     int
 }
 
 func (f *planCommentFakeGitHub) createComment() (int64, string) {
@@ -119,7 +121,30 @@ func (f *planCommentFakeGitHub) setCurrentHead(sha string) {
 func (f *planCommentFakeGitHub) currentHead() string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.prFetches++
 	return f.headSHA
+}
+
+// setCurrentBase sets the base branch the PR fetch serves; empty serves main.
+func (f *planCommentFakeGitHub) setCurrentBase(ref string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.baseRef = ref
+}
+
+func (f *planCommentFakeGitHub) currentBase() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.baseRef == "" {
+		return "main"
+	}
+	return f.baseRef
+}
+
+func (f *planCommentFakeGitHub) prFetchCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.prFetches
 }
 
 // setupFakeGitHubForPlanComments serves the comment create and delete REST
@@ -159,7 +184,7 @@ func setupFakeGitHubForPlanComments(t *testing.T) (*ghclient.InstallationClient,
 				SHA: new(fake.currentHead()),
 			},
 			Base: &gh.PullRequestBranch{
-				Ref:  new("main"),
+				Ref:  new(fake.currentBase()),
 				SHA:  new("basesha"),
 				Repo: &gh.Repository{DefaultBranch: new("main")},
 			},
@@ -513,6 +538,180 @@ func TestPRWideStalePlanCommentSweepSkipsWhenHeadMoved(t *testing.T) {
 		"a sweep for a superseded head must not touch the PR")
 	assert.Empty(t, fake.minimizedNodes())
 	assert.ElementsMatch(t, []string{"shaA", "shaC"}, unretiredHeads(t, st, repo, 42, "orders", "mysql"))
+}
+
+// discoverySnapshot is the PR as discovery read it at headSHA, targeting main.
+func discoverySnapshot(headSHA string) *ghclient.PullRequestInfo {
+	return &ghclient.PullRequestInfo{HeadRef: "feature-branch", HeadSHA: headSHA, BaseRef: "main", DefaultBranch: "main", State: "open"}
+}
+
+// plannedDatabaseKeys returns the keys of the MySQL databases a head plans.
+func plannedDatabaseKeys(databases ...string) map[checkDatabaseKey]bool {
+	keys := make(map[checkDatabaseKey]bool, len(databases))
+	for _, database := range databases {
+		keys[newCheckDatabaseKey(database, "mysql")] = true
+	}
+	return keys
+}
+
+// TestRemovedDatabasePlanCommentSweep covers a PR that planned orders and
+// billing at head A, then dropped billing at head B. Head B posts a fresh plan
+// comment for orders, which retires orders' own earlier comment, but nothing is
+// posted for billing. Billing's head-A comment is deleted, so the PR no longer
+// shows DDL and an apply prompt for a database it does not change. Orders'
+// comments are left to its own plan, and no comment is posted.
+func TestRemovedDatabasePlanCommentSweep(t *testing.T) {
+	const repo = "org/plan-retire-removed-database"
+	h, st, fake := setupPlanCommentHandler(t, repo, true)
+
+	insertPlanCommentRow(t, st, repo, 42, "orders", "staging", "shaA", 9001, "IC_orders_shaA")
+	insertPlanCommentRow(t, st, repo, 42, "billing", "staging", "shaA", 9002, "IC_billing_shaA")
+	insertPlanCommentRow(t, st, repo, 42, "orders", "staging", "shaB", 9003, "IC_orders_shaB")
+	// A different PR in the same repo proves the sweep is scoped to one PR.
+	insertPlanCommentRow(t, st, repo, 77, "billing", "staging", "shaA", 9004, "IC_other_pr_shaA")
+	fake.setCurrentHead("shaB")
+
+	client, err := h.clientForRepo(repo, 12345)
+	require.NoError(t, err)
+	h.retirePlanCommentsForRemovedDatabases(t.Context(), client, repo, 42, "shaB", discoverySnapshot("shaB"), plannedDatabaseKeys("orders"))
+
+	assert.Equal(t, []int64{9002}, fake.deletedCommentIDs(),
+		"only the removed database's earlier-head comment is deleted")
+	assert.Empty(t, fake.minimizedNodes())
+	assert.Empty(t, unretiredHeads(t, st, repo, 42, "billing", "mysql"))
+	assert.ElementsMatch(t, []string{"shaA", "shaB"}, unretiredHeads(t, st, repo, 42, "orders", "mysql"),
+		"a database the head still plans is left to its own plan's sweep")
+	assert.Equal(t, []string{"shaA"}, unretiredHeads(t, st, repo, 77, "billing", "mysql"),
+		"another PR's comments are untouched")
+	assert.Equal(t, 0, fake.createCount(), "the sweep posts no comment")
+}
+
+// TestRemovedDatabasePlanCommentSweepSkipsGitHubWhenNothingToRetire covers the
+// common push, where every database with a plan comment is still planned: the
+// sweep reads storage only and sends GitHub no request at all.
+func TestRemovedDatabasePlanCommentSweepSkipsGitHubWhenNothingToRetire(t *testing.T) {
+	const repo = "org/plan-retire-removed-database-noop"
+	h, st, fake := setupPlanCommentHandler(t, repo, true)
+
+	insertPlanCommentRow(t, st, repo, 42, "orders", "staging", "shaA", 9001, "IC_orders_shaA")
+	// A removed database whose only comment already renders the current head.
+	insertPlanCommentRow(t, st, repo, 42, "billing", "staging", "shaB", 9002, "IC_billing_shaB")
+	fake.setCurrentHead("shaB")
+
+	client, err := h.clientForRepo(repo, 12345)
+	require.NoError(t, err)
+	h.retirePlanCommentsForRemovedDatabases(t.Context(), client, repo, 42, "shaB", discoverySnapshot("shaB"), plannedDatabaseKeys("orders"))
+
+	assert.Equal(t, 0, fake.prFetchCount(), "nothing to retire means no PR fetch")
+	assert.Empty(t, fake.deletedCommentIDs())
+	assert.Empty(t, fake.minimizedNodes())
+	assert.Equal(t, []string{"shaB"}, unretiredHeads(t, st, repo, 42, "billing", "mysql"),
+		"a comment that renders the current head stays expanded")
+}
+
+// TestRemovedDatabasePlanCommentSweepSkipsWhenHeadMoved covers a delivery for a
+// head the branch has already moved past: nothing is retired, because the newer
+// head may plan the database again and its comment is the live one.
+func TestRemovedDatabasePlanCommentSweepSkipsWhenHeadMoved(t *testing.T) {
+	const repo = "org/plan-retire-removed-database-head-moved"
+	h, st, fake := setupPlanCommentHandler(t, repo, true)
+
+	insertPlanCommentRow(t, st, repo, 42, "billing", "staging", "shaA", 9001, "IC_billing_shaA")
+	fake.setCurrentHead("shaC")
+
+	client, err := h.clientForRepo(repo, 12345)
+	require.NoError(t, err)
+	h.retirePlanCommentsForRemovedDatabases(t.Context(), client, repo, 42, "shaB", discoverySnapshot("shaB"), plannedDatabaseKeys("orders"))
+
+	assert.Empty(t, fake.deletedCommentIDs(), "a sweep for a superseded head must not touch the PR")
+	assert.Empty(t, fake.minimizedNodes())
+	assert.Equal(t, []string{"shaA"}, unretiredHeads(t, st, repo, 42, "billing", "mysql"))
+}
+
+// TestRemovedDatabasePlanCommentSweepSkipsWhenRetargeted covers a PR retargeted
+// while it was being planned, with its head unchanged. Discovery read the old
+// base, so the set of databases it planned may no longer be what the PR
+// changes, and billing may be back in it. Nothing is retired; the retarget
+// plans the PR again and sweeps with what it finds.
+func TestRemovedDatabasePlanCommentSweepSkipsWhenRetargeted(t *testing.T) {
+	const repo = "org/plan-retire-removed-database-retargeted"
+	h, st, fake := setupPlanCommentHandler(t, repo, true)
+
+	insertPlanCommentRow(t, st, repo, 42, "billing", "staging", "shaA", 9001, "IC_billing_shaA")
+	fake.setCurrentHead("shaB")
+	fake.setCurrentBase("release")
+
+	client, err := h.clientForRepo(repo, 12345)
+	require.NoError(t, err)
+	h.retirePlanCommentsForRemovedDatabases(t.Context(), client, repo, 42, "shaB", discoverySnapshot("shaB"), plannedDatabaseKeys("orders"))
+
+	assert.Equal(t, 1, fake.prFetchCount(), "the sweep re-reads the PR before retiring")
+	assert.Empty(t, fake.deletedCommentIDs(), "a sweep built from the old target must not touch the PR")
+	assert.Empty(t, fake.minimizedNodes())
+	assert.Equal(t, []string{"shaA"}, unretiredHeads(t, st, repo, 42, "billing", "mysql"))
+}
+
+// TestRemovedDatabasePlanCommentSweepKeepsApplyOwnedUnderMinimizePolicy covers
+// a removed database whose earlier head an apply ran, on a server that opts out
+// of deletion. The apply makes that comment the record of what ran, so it stays
+// fully expanded, while an unactioned comment for another removed database is
+// minimized.
+func TestRemovedDatabasePlanCommentSweepKeepsApplyOwnedUnderMinimizePolicy(t *testing.T) {
+	const repo = "org/plan-retire-removed-database-apply-owned"
+	h, st, fake := setupPlanCommentHandler(t, repo, false)
+
+	insertPlanCommentRow(t, st, repo, 42, "billing", "staging", "shaA", 9001, "IC_billing_shaA")
+	insertPlanCommentRow(t, st, repo, 42, "ledger", "staging", "shaA", 9002, "IC_ledger_shaA")
+	createRunningApplyForHead(t, st, repo, 42, "billing", "staging", "shaA")
+	fake.setCurrentHead("shaB")
+
+	client, err := h.clientForRepo(repo, 12345)
+	require.NoError(t, err)
+	h.retirePlanCommentsForRemovedDatabases(t.Context(), client, repo, 42, "shaB", discoverySnapshot("shaB"), plannedDatabaseKeys("orders"))
+
+	assert.Equal(t, []string{"IC_ledger_shaA"}, fake.minimizedNodes(),
+		"the unactioned comment is minimized")
+	assert.Empty(t, fake.deletedCommentIDs(), "the minimize policy never deletes")
+	assert.Equal(t, []string{"shaA"}, unretiredHeads(t, st, repo, 42, "billing", "mysql"),
+		"the apply-owned comment stays expanded")
+	assert.Empty(t, unretiredHeads(t, st, repo, 42, "ledger", "mysql"))
+}
+
+// TestRemovedDatabasePlanCommentSweepRetiresDatabaseUnderOldType covers a
+// database whose type changes while the PR is open: orders is planned as mysql
+// at head A and as strata at head B. Head B's strata plan retires only strata
+// comments, so the sweep deletes the head-A mysql comment, which would
+// otherwise keep showing mysql DDL and its apply prompt. The strata comment is
+// left to the strata plan's own sweep.
+func TestRemovedDatabasePlanCommentSweepRetiresDatabaseUnderOldType(t *testing.T) {
+	const repo = "org/plan-retire-removed-database-new-type"
+	h, st, fake := setupPlanCommentHandler(t, repo, true)
+
+	insertPlanCommentRow(t, st, repo, 42, "orders", "staging", "shaA", 9001, "IC_orders_mysql_shaA")
+	require.NoError(t, st.PlanComments().Insert(t.Context(), &storage.PlanComment{
+		Repository:       repo,
+		PullRequest:      42,
+		DatabaseName:     "orders",
+		DatabaseType:     "strata",
+		EnvironmentScope: "staging",
+		HeadSHA:          "shaA",
+		GitHubCommentID:  9002,
+		GitHubNodeID:     "IC_orders_strata_shaA",
+	}))
+	fake.setCurrentHead("shaB")
+
+	client, err := h.clientForRepo(repo, 12345)
+	require.NoError(t, err)
+	planned := map[checkDatabaseKey]bool{newCheckDatabaseKey("Orders", "Strata"): true}
+	h.retirePlanCommentsForRemovedDatabases(t.Context(), client, repo, 42, "shaB", discoverySnapshot("shaB"), planned)
+
+	assert.Equal(t, []int64{9001}, fake.deletedCommentIDs(),
+		"only the comment under the database's old type is deleted")
+	assert.Empty(t, fake.minimizedNodes())
+	assert.Empty(t, unretiredHeads(t, st, repo, 42, "orders", "mysql"))
+	assert.Equal(t, []string{"shaA"}, unretiredHeads(t, st, repo, 42, "orders", "strata"),
+		"the comment under the planned type is left to its own plan's sweep")
+	assert.Equal(t, 0, fake.createCount(), "the sweep posts no comment")
 }
 
 // TestPlanCommentSupersedeMinimizePolicyMinimizes covers the minimize-based

@@ -12,7 +12,7 @@ import (
 	webhooktemplates "github.com/block/schemabot/pkg/webhook/templates"
 )
 
-const notValidReason = "holds a foreign key added NOT VALID, which a schema file cannot declare"
+const rowSecurityForeignKeyReason = "foreign keys are not supported in desired row security"
 
 // rollbackBlockersSurfaces renders the same plan, with one changed namespace
 // whose current schema could not be saved, through the CLI and the PR plan
@@ -38,11 +38,11 @@ func rollbackBlockersSurfaces(t *testing.T, blockers []apitypes.SkippedTable) (c
 // apply cannot be rolled back, with the same glyph, and name the same table
 // with the same reason (UX-5). Only the quoting differs.
 func TestRollbackBlockersSurfacesSaySameSentence(t *testing.T) {
-	cli, comment := rollbackBlockersSurfaces(t, []apitypes.SkippedTable{{Table: "orders", Reason: notValidReason}})
+	cli, comment := rollbackBlockersSurfaces(t, []apitypes.SkippedTable{{Table: "orders", Reason: rowSecurityForeignKeyReason}})
 
-	sentence := "No rollback for namespace public: SchemaBot couldn't save the current schema of the tables below, so an apply of this plan can't be rolled back. To undo the change, revert the schema files in a new pull request."
-	assert.Contains(t, cli, "⚠️  "+sentence+"\n     - orders: "+notValidReason+"\n")
-	assert.Contains(t, strings.ReplaceAll(comment, "`", ""), "⚠️ "+sentence+"\n\n- orders: "+notValidReason+"\n")
+	sentence := "No rollback for namespace public: rollback needs a schema file for every table the plan manages, and SchemaBot can't write one yet for the tables below. The apply still runs. To undo it, revert the schema files in a new pull request."
+	assert.Contains(t, cli, "⚠️  "+sentence+"\n     - orders: "+rowSecurityForeignKeyReason+"\n")
+	assert.Contains(t, strings.ReplaceAll(comment, "`", ""), "⚠️ "+sentence+"\n\n- orders: "+rowSecurityForeignKeyReason+"\n")
 }
 
 // A namespace with more blockers than the limit names the same first tables
@@ -50,7 +50,7 @@ func TestRollbackBlockersSurfacesSaySameSentence(t *testing.T) {
 func TestManyRollbackBlockersSurfacesCountTheSameRest(t *testing.T) {
 	var blockers []apitypes.SkippedTable
 	for i := range presentation.RollbackBlockersListLimit + 2 {
-		blockers = append(blockers, apitypes.SkippedTable{Table: fmt.Sprintf("events_%02d", i), Reason: notValidReason})
+		blockers = append(blockers, apitypes.SkippedTable{Table: fmt.Sprintf("events_%02d", i), Reason: rowSecurityForeignKeyReason})
 	}
 
 	cli, comment := rollbackBlockersSurfaces(t, blockers)

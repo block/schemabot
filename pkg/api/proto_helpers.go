@@ -42,6 +42,9 @@ func protoPulledNamespacesToAPI(namespaces map[string]*ternv1.PulledNamespace) m
 			NamespaceCatalog: protoNamespaceCatalogToAPI(pulled.NamespaceCatalog),
 			TableCatalog:     protoTableCatalogToAPI(pulled.TableCatalog),
 			SkippedTables:    protoSkippedTablesToAPI(pulled.SkippedTables),
+			EnumTypes:        maps.Clone(pulled.EnumTypes),
+			LeftOutIndexes:   protoLeftOutIndexesToAPI(pulled.LeftOutIndexes),
+			UnmanagedObjects: protoUnmanagedObjectsToAPI(pulled.UnmanagedObjects),
 		}
 	}
 	return result
@@ -54,6 +57,28 @@ func protoSkippedTablesToAPI(skipped []*ternv1.SkippedTable) []apitypes.SkippedT
 	result := make([]apitypes.SkippedTable, 0, len(skipped))
 	for _, table := range skipped {
 		result = append(result, apitypes.SkippedTable{Table: table.GetTable(), Reason: table.GetReason()})
+	}
+	return result
+}
+
+func protoLeftOutIndexesToAPI(leftOut []*ternv1.LeftOutIndex) []apitypes.LeftOutIndex {
+	if len(leftOut) == 0 {
+		return nil
+	}
+	result := make([]apitypes.LeftOutIndex, 0, len(leftOut))
+	for _, ix := range leftOut {
+		result = append(result, apitypes.LeftOutIndex{Table: ix.GetTable(), Index: ix.GetIndex(), Reason: ix.GetReason()})
+	}
+	return result
+}
+
+func protoUnmanagedObjectsToAPI(objects []*ternv1.UnmanagedObject) []apitypes.UnmanagedObject {
+	if len(objects) == 0 {
+		return nil
+	}
+	result := make([]apitypes.UnmanagedObject, 0, len(objects))
+	for _, object := range objects {
+		result = append(result, apitypes.UnmanagedObject{Kind: object.GetKind(), Name: object.GetName()})
 	}
 	return result
 }
@@ -193,7 +218,9 @@ func tableChangeResponseFromProto(t *ternv1.TableChange) *apitypes.TableChangeRe
 		ShardCount:       int(t.ShardCount),
 		LargestShardRows: t.LargestShardRows,
 		EstimatedBytes:   t.EstimatedBytes,
+		CatalogOnly:      t.CatalogOnly,
 		CollationChanges: collationChangesFromProto(t.CollationChanges),
+		Notes:            slices.Clone(t.GetNotes()),
 	}
 }
 

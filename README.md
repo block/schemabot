@@ -7,6 +7,7 @@
 <p align="center"><b>Ship schema changes as fast as your code, with the safety net your database deserves</b></p>
 
 <p align="center">
+  <a href="https://github.com/block/schemabot/actions/workflows/vulncheck.yaml?query=branch%3Amain"><img alt="Vulnerability Scan" src="https://github.com/block/schemabot/actions/workflows/vulncheck.yaml/badge.svg?branch=main" /></a>
   <img alt="MySQL: GA" src="https://img.shields.io/badge/MySQL-GA-brightgreen" />
   <img alt="Vitess: GA" src="https://img.shields.io/badge/Vitess-GA-brightgreen" />
   <img alt="PostgreSQL: beta" src="https://img.shields.io/badge/PostgreSQL-beta-yellow" />
@@ -40,11 +41,7 @@ SchemaBot is declarative and GitOps-driven: SQL files in your repository provide
 
 <img src="./assets/cli-ops.gif" width="800" alt="Inspect fleet status, follow one change, and read its logs">
 
-**Freeze an environment.** For a code freeze or an incident, hold new schema changes until you lift the freeze.
-
-<img src="./assets/cli-freeze.gif" width="800" alt="Freeze production, see an apply refused, and lift the freeze">
-
-[Get started with the CLI](./docs/cli.md) · [Explore your database fleet](./docs/schema-intelligence.md) · [Freeze an environment](./docs/freeze.md)
+[Get started with the CLI](./docs/cli.md) · [Explore your database fleet](./docs/schema-intelligence.md)
 
 Block runs SchemaBot for the majority of its production schema changes, including MySQL tables spanning terabytes and Vitess databases with hundreds of shards.
 
@@ -61,7 +58,7 @@ Review the proposed SQL before it runs. Configure who can apply it and which env
 
 These are PR workflow gates. Direct CLI and API calls use [server permissions](./docs/auth.md); they do not require PR review or enforce promotion order.
 
-These boundaries matter just as much for a coding agent as for a person. Give agents [schema context and scoped access](./docs/ai-agents.md) while keeping policy on the server.
+These boundaries matter just as much for a coding agent as for a person. Give agents [schema context and scoped access](./docs/ai-agents.md) while keeping policy on the server. The [SchemaBot agent skill](./skills/schemabot/SKILL.md) teaches an agent the whole workflow and ships the boundaries with it.
 
 ## Quick Start
 
@@ -79,7 +76,7 @@ schemabot init
 
 ![Choose a PostgreSQL sample, edit its schema, review and apply the change, then verify the result](./assets/init-sample-demo.gif)
 
-The wizard connects to your MySQL or PostgreSQL database, imports its schema into declarative `.sql` files, and verifies a no-change plan before it finishes. It reads your application's schema and never changes it. SchemaBot keeps its own plans and progress in a separate database, which can live on the same server. Make your first edit and run `schemabot plan` to preview changes. Run `schemabot apply` when you’re ready to apply them. [docs/init.md](./docs/init.md) walks through each step, including the flag form for agents and scripts.
+The wizard offers a disposable sample database — MySQL, PostgreSQL, or a sharded Vitess cluster — or connects to your own MySQL or PostgreSQL database. It imports the schema into declarative `.sql` files, and verifies a no-change plan before it finishes. It reads your application's schema and never changes it. SchemaBot keeps its own plans and progress in a separate database, which can live on the same server. Make your first edit and run `schemabot plan` to preview changes. Run `schemabot apply` when you’re ready to apply them. [docs/init.md](./docs/init.md) walks through each step, including the flag form for agents and scripts.
 
 For more local examples, see the [examples guide](./examples/README.md).
 
@@ -87,11 +84,13 @@ To run the PR workflow for your team, deploy the server from [Releases](#release
 
 ## Supported databases
 
-| Database | Status | How changes run |
-|---|---|---|
-| MySQL | Generally available | [Spirit](https://github.com/block/spirit), with instant DDL where supported and online copying when needed |
-| Vitess on PlanetScale | Generally available | [Deploy requests](https://planetscale.com/docs/vitess/schema-changes/deploy-requests), with per-shard progress |
-| PostgreSQL | Beta | [pg-sprite](https://github.com/block/pg-sprite); see [what is not GA yet](./docs/postgresql.md#beta-status) |
+| Database | Status | How changes run | Try it locally |
+|---|---|---|---|
+| MySQL | Generally available | [Spirit](https://github.com/block/spirit), with instant DDL where supported and online copying when needed | `schemabot init --sample --type mysql` |
+| Vitess on PlanetScale | Generally available | [Deploy requests](https://planetscale.com/docs/vitess/schema-changes/deploy-requests), with per-shard progress | `schemabot init --sample --type vitess` |
+| PostgreSQL | Beta | [pg-sprite](https://github.com/block/pg-sprite); see [what is not GA yet](./docs/postgresql.md#beta-status) | `schemabot init --sample --type postgres` |
+
+Each sample is a disposable local database that needs nothing but Docker. The Vitess one brings up a sharded cluster, so you can watch a change land shard by shard without a PlanetScale account.
 
 Follow progress, choose cutover timing, and pause, resume, cancel, or roll back where the engine supports it. Execution methods, throttling, and recovery differ by engine; the [capability matrix](./docs/engines.md) explains the choices.
 
@@ -105,16 +104,19 @@ Guides and reference:
 - [Local examples](./examples/README.md): Run the demo and [connect to its MySQL databases](./examples/README.md#connect-to-mysql)
 - [Pre-merge workflow](./docs/pre-merge-workflow.md): Take a schema change from your first edit to a merged PR
 - [CLI guide](./docs/cli.md): Set up the CLI, inspect your databases, and run changes
-- [Freeze an environment](./docs/freeze.md): Hold schema changes for a code freeze or an incident, and let one through when it can't wait
 - [Schema intelligence](./docs/schema-intelligence.md): Get to know your fleet and what’s changing
 - [Engines](./docs/engines.md): See how changes run on your database engine
 - [MySQL](./docs/mysql.md): Understand online copies, direct execution, and primary key choices
 - [PostgreSQL](./docs/postgresql.md): Find out what’s supported today
-- [Vitess on PlanetScale](./docs/vitess.md): Grant the service token the permissions SchemaBot needs
+- [Vitess on PlanetScale](./docs/vitess.md): Run sharded changes through branches and deploy requests
 - [Configuration](./docs/configuration.md): Set things up for your environment
 - [Storage schema](./docs/storage-schema.md): Keep SchemaBot’s own bookkeeping database converged across deploys
 - [Authentication](./docs/auth.md): Choose who can read and change your databases
-- [AI agents](./docs/ai-agents.md): Set clear boundaries for your assistants
+- [Freeze an environment](./docs/freeze.md): Hold schema changes during a code freeze or an incident
+- [Database locks](./docs/locks.md): Know when a lock ends, and when to release one yourself
+- [Roll back a schema change](./docs/rollback.md): Undo an apply on an open PR, or reverse a merged one
+- [AI agents](./docs/ai-agents.md): Give your agent the schema, the plan, and clear boundaries
+- [Agent skill](./skills/schemabot/SKILL.md): Drop a ready-made SchemaBot skill into Claude Code, Codex, or goose
 - [Safety invariants](./docs/invariants.md): Understand the guardrails behind each change
 - [Architecture](./docs/architecture.md): Follow a change from start to finish
 - [Target credential self-heal](./docs/target-credential-self-heal.md): Understand target probes and credential rotation recovery

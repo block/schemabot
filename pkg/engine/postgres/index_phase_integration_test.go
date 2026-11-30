@@ -22,7 +22,7 @@ import (
 // instead of rendering as nothing, and a phase the table invents fails here
 // instead of being trusted.
 func TestConcurrentIndexPhasesMatchServer(t *testing.T) {
-	_, db := testutil.StartPostgres(t, "index_phase_test")
+	_, db := testutil.StartSharedPostgres(t, "index_phase_test")
 
 	server := make(map[string]bool)
 	for _, phase := range viewPhases(t, db) {

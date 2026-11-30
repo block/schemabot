@@ -519,6 +519,10 @@ schemabot apply -e staging
 
 *Started at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
 
+🔐 **`octocat` cannot run `schemabot apply` for `testapp`.** Only these teams and this user can. Ask one of them to run it:
+- Operators: `acme/testapp-operators`
+- Admins: `acme/db-admins`, `jdoe`
+
 ```sql
 CREATE TABLE `users` (
     `id` bigint unsigned NOT NULL AUTO_INCREMENT,
@@ -560,10 +564,6 @@ ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
 ```
 schemabot apply -e staging
 ```
-
-🔐 Only these teams and this user can run `schemabot apply` for `testapp`. Ask one of them to run it:
-- Operators: `acme/testapp-operators`
-- Admins: `acme/db-admins`, `jdoe`
 
 </details>
 
@@ -613,9 +613,108 @@ ALTER TABLE app.users ADD COLUMN email text;
 
 📋 **Plan**: **1** table to alter
 
-⚠️ No rollback for namespace `app`: SchemaBot couldn't save the current schema of the tables below, so an apply of this plan can't be rolled back. To undo the change, revert the schema files in a new pull request.
+⚠️ No rollback for namespace `app`: rollback needs a schema file for every table the plan manages, and SchemaBot can't write one yet for the tables below. The apply still runs. To undo it, revert the schema files in a new pull request.
 
-- `orders`: holds a foreign key added NOT VALID, which a schema file cannot declare
+- `orders`: foreign keys are not supported in desired row security
+
+
+---
+
+▶️ **To apply**, comment:
+```
+schemabot apply -e staging
+```
+
+</details>
+
+<details>
+<summary><a name="postgres-plan-catalogonly-change"></a><strong>Postgres Plan (Catalog-only Change)</strong></summary>
+
+
+## Schema Change Plan — Staging
+
+**Database**: `testapp` | **Type**: `PostgreSQL`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+#### Schema Name: `app`
+```sql
+ALTER TABLE app.orders ADD COLUMN note text;
+```
+
+ℹ️ Changes the catalog only; no table rewrite.
+
+```sql
+CREATE INDEX CONCURRENTLY orders_note_idx ON app.orders USING btree (note);
+```
+
+📋 **Plan**: **1** table to alter, **1** index to create
+
+
+---
+
+▶️ **To apply**, comment:
+```
+schemabot apply -e staging
+```
+
+</details>
+
+<details>
+<summary><a name="postgres-plan-invalid-index-rebuild"></a><strong>Postgres Plan (Invalid Index Rebuild)</strong></summary>
+
+
+## Schema Change Plan — Staging
+
+**Database**: `testapp` | **Type**: `PostgreSQL`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+#### Schema Name: `app`
+```sql
+CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON app.events USING btree (name);
+```
+
+ℹ️ Rebuilds invalid index `app.events_name_key`:
+- Once no build is running on it, the apply drops the invalid copy and builds it again.
+- The build fails while rows repeat its key (`name`).
+
+📋 **Plan**: **1** index to create
+
+
+---
+
+▶️ **To apply**, comment:
+```
+schemabot apply -e staging
+```
+
+</details>
+
+<details>
+<summary><a name="postgres-plan-enum-labels"></a><strong>Postgres Plan (Enum Labels)</strong></summary>
+
+
+## Schema Change Plan — Staging
+
+**Database**: `testapp` | **Type**: `PostgreSQL`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+#### Schema Name: `app`
+```sql
+ALTER TYPE app.mood ADD VALUE 'meh' BEFORE 'ok';
+```
+
+ℹ️ Rollback keeps the label `'meh'` on `mood`: PostgreSQL can't remove an enum label.
+
+```sql
+ALTER TYPE app.mood ADD VALUE 'happy';
+```
+
+ℹ️ Rollback keeps the label `'happy'` on `mood`: PostgreSQL can't remove an enum label.
+
+📋 **Plan**: **1** type to alter
 
 
 ---
@@ -936,7 +1035,7 @@ ALTER TABLE `orders` ADD COLUMN `notes` text;
 - `users`: dropping primary key is not supported
 - `orders`: adding foreign key constraints is not supported
 
-An apply will fail on these statements. Fix what each reason names — rewrite an unsupported change, or provision the stated access — or contact your SchemaBot operators for help.
+An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
 
 📋 **Plan**: **2** tables to alter
 
@@ -969,10 +1068,10 @@ ALTER TABLE orders ADD COLUMN notes text;
 ```
 
 ⛔ **Cannot apply**: 1 change the engine refuses to execute
-- `users`: statement for table "users" adds a column together with a constraint, which builds or checks the constraint while the table is locked; add the column without the constraint and apply it, then add the constraint with a name as its own change
-  - statement for table "users": table size 2147483648 bytes exceeds the 1073741824-byte threshold for an optimistic attempt; this threshold is SchemaBot's ceiling for a native-safe apply, not a PostgreSQL limit
+- `users`: adds a column together with a constraint, which builds or checks the constraint while the table is locked; add the column without the constraint and apply it, then add the constraint with a name as its own change
+  - the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again
 
-An apply will fail on these statements. Fix what each reason names — rewrite an unsupported change, or provision the stated access — or contact your SchemaBot operators for help.
+An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
 
 📋 **Plan**: **2** tables to alter
 
@@ -1410,10 +1509,10 @@ ALTER TABLE orders ADD COLUMN notes text;
 ---
 
 **⛔ Apply rejected**: 1 planned change the engine refuses to execute
-- `users`: statement for table "users" adds a column together with a constraint, which builds or checks the constraint while the table is locked; add the column without the constraint and apply it, then add the constraint with a name as its own change
-  - statement for table "users": table size 2147483648 bytes exceeds the 1073741824-byte threshold for an optimistic attempt; this threshold is SchemaBot's ceiling for a native-safe apply, not a PostgreSQL limit
+- `users`: adds a column together with a constraint, which builds or checks the constraint while the table is locked; add the column without the constraint and apply it, then add the constraint with a name as its own change
+  - the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again
 
-Fix what each reason names — rewrite an unsupported change, or provision the stated access — or contact your SchemaBot operators for help.
+Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
 
 </details>
 
@@ -2157,19 +2256,19 @@ schemabot plan -e production
 
 ### Staging
 
-❌ **SchemaBot can't plan 3 statements in the schema files:**
+❌ **SchemaBot can't plan the schema files. Fix these 3 problems:**
 
-**`testapp/accounts.sql`, line 7:** SchemaBot doesn't manage comments. Remove the COMMENT statement from this file and set the comment on the database directly.
+**`testapp/accounts.sql`, line 7:** SchemaBot doesn't manage this comment. Remove the statement from the file, and manage the comment outside SchemaBot.
 ```sql
 COMMENT ON TABLE accounts IS 'People who can place orders'
 ```
 
-**`testapp/orders.sql`, line 12:** SchemaBot doesn't manage functions. Create set_updated_at() outside SchemaBot and remove it from this file.
+**`testapp/orders.sql`, line 12:** SchemaBot doesn't manage this function. Remove the statement from the file, and manage the function outside SchemaBot.
 ```sql
 CREATE FUNCTION set_updated_at() RETURNS trigger AS $$ …
 ```
 
-**`testapp/orders.sql`, line 19:** SchemaBot doesn't manage triggers. Create orders_updated_at outside SchemaBot and remove it from this file.
+**`testapp/orders.sql`, line 19:** SchemaBot doesn't manage this trigger. Remove the statement from the file, and manage the trigger outside SchemaBot.
 ```sql
 CREATE TRIGGER orders_updated_at BEFORE UPDATE ON orders …
 ```
@@ -2178,6 +2277,7 @@ CREATE TRIGGER orders_updated_at BEFORE UPDATE ON orders …
 
 
 ⚠️ **Staging** plans once these statements change. Fix them in the schema files and push a commit.
+📖 **Docs:** [What a schema file holds](https://github.com/block/schemabot/blob/main/docs/postgresql.md#what-a-schema-file-holds)
 
 </details>
 
@@ -3594,7 +3694,7 @@ ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
 
 ---
 
-To retry:
+To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
 ```
 schemabot apply -e staging
 ```
@@ -4250,6 +4350,41 @@ Options: ⏸️ Defer Cutover
 </details>
 
 <details>
+<summary><a name="plan-postgres-blocked"></a><strong>Plan (Postgres, Blocked)</strong></summary>
+
+```
+
+╭─────────────────────────────────────────────╮
+│  PostgreSQL Schema Change Plan              │
+│                                             │
+│  Database: testapp                          │
+│  Environment: staging                       │
+╰─────────────────────────────────────────────╯
+
+     ~ events
+       ALTER TABLE public.events ADD CONSTRAINT events_kind_not_null_check CHECK (kind IS NOT NULL) NOT VALID;
+
+     ~ events
+       ALTER TABLE public.events VALIDATE CONSTRAINT events_kind_not_null_check;
+
+     ~ events
+       ALTER TABLE public.events ALTER COLUMN kind SET NOT NULL;
+
+     ~ events
+       ALTER TABLE public.events DROP CONSTRAINT events_kind_not_null_check;
+
+📋 Plan: 1 table to alter
+
+⛔ Cannot apply: 4 changes the engine refuses to execute
+  - events (4 steps): the table is 1.4 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again
+
+An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
+
+
+```
+</details>
+
+<details>
 <summary><a name="plan-no-changes"></a><strong>Plan (No Changes)</strong></summary>
 
 ```
@@ -4492,7 +4627,7 @@ SchemaBot cannot determine whether this PR contains managed schema changes: the 
 
 Plan failed
 
-SchemaBot is holding back its remaining GitHub API quota for check runs, so it did not read this PR's schema files. It will retry when the quota resets at 15:05 UTC.
+SchemaBot is holding back its remaining GitHub API quota for check runs, so it did not read this PR's schema files. It will retry after the quota resets at 15:05 UTC.
 
 **When the check has to be re-run**
 
@@ -4513,6 +4648,22 @@ SchemaBot is holding back its remaining GitHub API quota for check runs, so it d
 |----------|------|--------|--------|
 | `orders` | mysql | 1 alter | Stopped |
 
+</details>
+
+
+## Aggregate Check — Plan Blocked
+
+<details>
+<summary><strong>Aggregate Check — Plan Blocked</strong></summary>
+
+Plan blocked
+
+| Database | Type | Change | Status |
+|----------|------|--------|--------|
+| `orders` | postgres | 1 index drop | Blocked |
+
+
+The plan comment names each blocked change and why. Rewrite the change into a form SchemaBot runs, or take it out of the schema files, and push.
 </details>
 
 
@@ -4678,6 +4829,35 @@ Options:
 </details>
 
 <details>
+<summary><a name="before-an-unlock-force-takes-another-owners-lock"></a><strong>Before An Unlock --force Takes Another Owner's Lock</strong></summary>
+
+```
+
+⚠️  The lock on testapp (mysql) belongs to another owner
+   Held by: block/schemabot#123
+   Since:   2 hours ago
+   Releasing it removes their claim on this database.
+Release this lock? Only 'yes' will be accepted: 
+
+```
+</details>
+
+<details>
+<summary><a name="before-an-apply-force-takes-another-owners-lock"></a><strong>Before An Apply --force Takes Another Owner's Lock</strong></summary>
+
+```
+
+⚠️  The lock on testapp (mysql) belongs to another owner
+   Held by: block/schemabot#123
+   Since:   2 hours ago
+   Applying with --force releases it and takes the lock for you.
+
+Do you want to apply these changes and take over that lock? Only 'yes' will be accepted: 
+
+```
+</details>
+
+<details>
 <summary><a name="lock-kept-yield"></a><strong>Lock Kept (Yield)</strong></summary>
 
 ```
@@ -4727,6 +4907,87 @@ Options:
 
 🔒 Lock for testapp (mysql) is now held by another owner, so it was left in place.
    Nothing was submitted and this command holds no lock. See who holds it: schemabot locks
+
+```
+</details>
+
+<details>
+<summary><a name="lock-acquire-got-no-answer"></a><strong>Lock Acquire Got No Answer</strong></summary>
+
+```
+
+🔒 Lock for testapp (mysql) is held under your owner, though the acquire request failed.
+   Nothing was submitted, so it is released unless an apply runs under it.
+🔓 Lock released for testapp (mysql)
+
+```
+</details>
+
+<details>
+<summary><a name="lock-under-your-owner-an-apply-runs-under-it"></a><strong>Lock Under Your Owner, An Apply Runs Under It</strong></summary>
+
+```
+
+🔒 Lock for testapp (mysql) is held under your owner, though the acquire request failed.
+   Nothing was submitted, so it is released unless an apply runs under it.
+🔒 Lock kept for testapp (mysql): apply apply-b2c3d4e5 (running) runs under it.
+   Watch that apply: schemabot progress apply-b2c3d4e5 -e staging
+
+```
+</details>
+
+<details>
+<summary><a name="lock-under-your-owner-server-reported-no-lock-id"></a><strong>Lock Under Your Owner, Server Reported No Lock ID</strong></summary>
+
+```
+
+🔒 Lock for testapp (mysql) is held under your owner, but the server did not say which lock it is, so it was left in place.
+   Nothing was submitted. See who holds it: schemabot locks
+
+```
+</details>
+
+<details>
+<summary><a name="lock-is-the-one-you-already-held"></a><strong>Lock Is The One You Already Held</strong></summary>
+
+```
+
+🔒 Lock for testapp (mysql) is the one you already held, so the failed acquire took nothing.
+   Nothing was submitted. Run the command again to retry.
+
+```
+</details>
+
+<details>
+<summary><a name="lock-held-by-another-owner"></a><strong>Lock Held By Another Owner</strong></summary>
+
+```
+
+🔒 Lock for testapp (mysql) is held by block/schemabot#123, so the failed acquire took nothing.
+   Nothing was submitted. Run the command again once that lock is released.
+
+```
+</details>
+
+<details>
+<summary><a name="lock-not-held"></a><strong>Lock Not Held</strong></summary>
+
+```
+
+🔓 Lock for testapp (mysql) is not held now, though the acquire request failed.
+   Nothing was submitted. It is safe to run the command again.
+
+```
+</details>
+
+<details>
+<summary><a name="lock-could-not-be-checked"></a><strong>Lock Could Not Be Checked</strong></summary>
+
+```
+
+🔒 Lock for testapp (mysql) may have been taken: the acquire request failed, and the lock could not be checked.
+   Nothing was submitted. See who holds it: schemabot locks
+   If you hold it and no apply of yours runs under it, release it: schemabot unlock -d testapp -t mysql
 
 ```
 </details>
@@ -6033,7 +6294,7 @@ ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
 
 ---
 
-To retry:
+To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
 ```
 schemabot apply -e staging
 ```
@@ -6576,7 +6837,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 ```sql
 ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
 ```
-- Rows: 87,231 / 523,140 · ~157 MB · ETA: 7m 0s
+- Rows: 87,231 / 523,140 · ~157 MB · ETA: 7m
 
 **`orders`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
@@ -6655,18 +6916,18 @@ step 2 of 3 · `CREATE INDEX CONCURRENTLY idx_users_last_seen_at ON public.users
 
 **Schema `public`**
 
+**`users`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
+
+```sql
+ALTER TABLE users ADD COLUMN last_seen_at timestamptz;
+```
+
 **`users`**: 🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 10.42%
 
 ```sql
 CREATE INDEX CONCURRENTLY idx_users_last_seen_at ON users USING btree (last_seen_at);
 ```
 - Building index: 2,500 of 10,000 blocks
-
-**`users`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
-
-```sql
-ALTER TABLE users ADD COLUMN last_seen_at timestamptz;
-```
 
 **`sessions`**: ⏳ Queued
 
@@ -7040,7 +7301,7 @@ ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
 
 ---
 
-To retry:
+To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
 ```
 schemabot apply -e staging
 ```
@@ -7087,7 +7348,7 @@ ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
 
 ---
 
-To retry:
+To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
 ```
 schemabot apply -e staging
 ```
@@ -7135,7 +7396,7 @@ ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
 
 ---
 
-To retry:
+To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
 ```
 schemabot apply -e staging
 ```
@@ -7717,7 +7978,7 @@ Cutover is already in progress. SchemaBot will keep reporting progress from the 
 <summary><a name="resumed-superseded-progress-comment"></a><strong>Resumed: Superseded Progress Comment</strong></summary>
 
 
-▶️ Schema change resumed — progress continues in [a new progress comment](https://github.com/acme/testapp/pull/42#issuecomment-2222222222).
+Progress before the stop — the schema change resumed in [a new progress comment](https://github.com/acme/testapp/pull/42#issuecomment-2222222222).
 
 <details>
 <summary>Progress before the stop</summary>
@@ -7754,7 +8015,7 @@ schemabot start apply-a1b2c3d4e5f6 -e staging
 <summary><a name="revert-superseded-progress-comment"></a><strong>Revert: Superseded Progress Comment</strong></summary>
 
 
-Schema change reverting — the revert is tracked in [a new progress comment](https://github.com/acme/testapp/pull/42#issuecomment-2222222222).
+Progress before the revert — the revert is tracked in [a new progress comment](https://github.com/acme/testapp/pull/42#issuecomment-2222222222).
 
 <details>
 <summary>Progress before the revert</summary>
@@ -7797,7 +8058,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 <summary><a name="skip-revert-superseded-progress-comment"></a><strong>Skip Revert: Superseded Progress Comment</strong></summary>
 
 
-Revert skipped — the schema change is finalizing in [a new progress comment](https://github.com/acme/testapp/pull/42#issuecomment-2222222222).
+Progress before the revert was skipped — the schema change is finalizing in [a new progress comment](https://github.com/acme/testapp/pull/42#issuecomment-2222222222).
 
 <details>
 <summary>Progress before the revert was skipped</summary>
@@ -7840,7 +8101,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 <summary><a name="cutover-started-superseded-progress-comment"></a><strong>Cutover Started: Superseded Progress Comment</strong></summary>
 
 
-Cutover started — progress continues in [a new progress comment](https://github.com/acme/testapp/pull/42#issuecomment-2222222222).
+Progress before the cutover — the cutover is tracked in [a new progress comment](https://github.com/acme/testapp/pull/42#issuecomment-2222222222).
 
 <details>
 <summary>Progress before the cutover</summary>
@@ -7880,7 +8141,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 <summary><a name="cutover-complete-superseded-cutover-prompt"></a><strong>Cutover Complete: Superseded Cutover Prompt</strong></summary>
 
 
-Cutover complete — progress continues in [a new progress comment](https://github.com/acme/testapp/pull/42#issuecomment-2222222222).
+Cutover prompt — the cutover completed, and progress continues in [a new progress comment](https://github.com/acme/testapp/pull/42#issuecomment-2222222222).
 
 <details>
 <summary>Cutover prompt</summary>
@@ -8021,7 +8282,7 @@ ALTER TABLE `users`
 ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
 ```
 
-**`products`** — Cancelled
+**`products`** — Not run
 ```sql
 ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
 ```
@@ -8029,7 +8290,7 @@ ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
 
 ---
 
-To retry:
+To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
 ```
 schemabot apply -e staging
 ```
@@ -8077,7 +8338,7 @@ ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
 
 ---
 
-To retry:
+To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
 ```
 schemabot apply -e staging
 ```
@@ -8181,17 +8442,17 @@ This schema change was cancelled and cannot be resumed. Open a new schema change
 
 ### ❌ public
 
-**`users`** — Failed
-```sql
-CREATE INDEX CONCURRENTLY idx_users_last_seen_at ON users USING btree (last_seen_at);
-```
-
 **`users`** — Completed
 ```sql
 ALTER TABLE users ADD COLUMN last_seen_at timestamptz;
 ```
 
-**`sessions`** — Cancelled
+**`users`** — Failed
+```sql
+CREATE INDEX CONCURRENTLY idx_users_last_seen_at ON users USING btree (last_seen_at);
+```
+
+**`sessions`** — Not run
 ```sql
 ALTER TABLE sessions ADD COLUMN payload jsonb;
 ```
@@ -8199,7 +8460,7 @@ ALTER TABLE sessions ADD COLUMN payload jsonb;
 
 ---
 
-To retry:
+To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
 ```
 schemabot apply -e staging
 ```
@@ -8373,17 +8634,17 @@ ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
 ALTER TABLE `payments` ADD INDEX `idx_order_id`(`order_id`);
 ```
 
-**`sessions`** — Cancelled
+**`sessions`** — Not run
 ```sql
 ALTER TABLE `sessions` ADD INDEX `idx_expires_at`(`expires_at`);
 ```
 
-**`audit_logs`** — Cancelled
+**`audit_logs`** — Not run
 ```sql
 ALTER TABLE `audit_logs` ADD INDEX `idx_created_at`(`created_at`);
 ```
 
-**`notifications`** — Cancelled
+**`notifications`** — Not run
 ```sql
 ALTER TABLE `notifications` ADD INDEX `idx_user_status`(`user_id`, `status`);
 ```
@@ -8391,7 +8652,7 @@ ALTER TABLE `notifications` ADD INDEX `idx_user_status`(`user_id`, `status`);
 
 ---
 
-To retry:
+To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
 ```
 schemabot apply -e staging
 ```
@@ -8454,7 +8715,7 @@ ALTER TABLE `payments` ADD INDEX `idx_order_id`(`order_id`);
 
 ### 🚫 analytics
 
-**`events`** — Cancelled
+**`events`** — Not run
 ```sql
 ALTER TABLE `events` ADD INDEX `idx_created_at`(`created_at`);
 ```
@@ -8462,7 +8723,7 @@ ALTER TABLE `events` ADD INDEX `idx_created_at`(`created_at`);
 
 ---
 
-To retry:
+To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
 ```
 schemabot apply -e staging
 ```
@@ -8573,6 +8834,104 @@ To cancel, comment:
 ```
 schemabot unlock
 ```
+
+</details>
+
+<details>
+<summary><a name="rollback-plan-direct-execution"></a><strong>Rollback Plan (Direct Execution)</strong></summary>
+
+
+## Schema Rollback Plan — Staging
+
+**Database**: `testapp` | **Type**: `MySQL`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC*
+
+```sql
+ALTER TABLE `users`
+    DROP PRIMARY KEY,
+    ADD PRIMARY KEY(`id`);
+```
+
+⚙️ **Direct execution**: 1 change will run as native MySQL DDL, not through Spirit
+- `users`: the table has \~1,240 rows
+
+If a transaction holds a table's metadata lock past a short wait, SchemaBot kills it and tries again, for a limited number of attempts ([how it works](https://github.com/block/schemabot/blob/main/docs/direct-execution.md)). It never kills a `LOCK TABLES` session, a transaction too large to roll back, or a session it is not permitted to end. When the attempts run out or it meets one of those blockers, the apply fails as busy. Writes to each table are blocked until its statement finishes.
+
+📋 **Plan**: **1** table to alter
+
+---
+
+To confirm this rollback, comment:
+```
+schemabot rollback-confirm -e staging
+```
+
+To cancel, comment:
+```
+schemabot unlock
+```
+
+</details>
+
+<details>
+<summary><a name="rollback-plan-leaves-tables-alone"></a><strong>Rollback Plan (Leaves Tables Alone)</strong></summary>
+
+
+## Schema Rollback Plan — Staging
+
+**Database**: `testapp` | **Type**: `MySQL`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC*
+
+```sql
+ALTER TABLE `users` DROP INDEX `idx_email`;
+```
+
+⚠️ Not part of this rollback: `apply_8c2f4e1a` didn't change these tables, so the rollback leaves them as they are.
+
+- `testapp.orders`
+
+📋 **Plan**: **1** table to alter
+
+---
+
+To confirm this rollback, comment:
+```
+schemabot rollback-confirm -e staging
+```
+
+To cancel, comment:
+```
+schemabot unlock
+```
+
+</details>
+
+<details>
+<summary><a name="rollback-rejected-engineblocked-changes"></a><strong>Rollback Rejected (Engine-blocked Changes)</strong></summary>
+
+
+## Schema Rollback Plan — Staging
+
+**Database**: `testapp` | **Type**: `MySQL`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC*
+
+```sql
+ALTER TABLE `users`
+    DROP PRIMARY KEY,
+    ADD PRIMARY KEY(`id`, `tenant_id`);
+```
+
+📋 **Plan**: **1** table to alter
+
+---
+
+**⛔ Rollback rejected**: 1 planned change the engine refuses to execute
+- `users`: Spirit cannot change a primary key, and the table has \~48,200 rows, over the 10,000 row bound for direct execution
+
+SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply, open a PR that changes the schema back with that fix made, or contact your SchemaBot operators for help.
 
 </details>
 
@@ -8688,6 +9047,71 @@ schemabot apply -e staging -d payments
 </details>
 
 <details>
+<summary><a name="rollback-refused-pr-is-merged"></a><strong>Rollback Refused: PR Is Merged</strong></summary>
+
+
+## ⛔ Rollback Blocked: PR Is Merged — Staging
+
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC*
+
+This PR is already merged, so its schema changes are now on the default branch. Rolling back from here would leave the next plan proposing them again.
+
+To undo the change, open a new PR that reverts it in the schema files, then apply from there.
+
+</details>
+
+<details>
+<summary><a name="rollback-refused-pr-is-merged-lock-held"></a><strong>Rollback Refused: PR Is Merged, Lock Held</strong></summary>
+
+
+## ⛔ Rollback Blocked: PR Is Merged — Staging
+
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC*
+
+This PR is already merged, so its schema changes are now on the default branch. Rolling back from here would leave the next plan proposing them again.
+
+To undo the change, open a new PR that reverts it in the schema files, then apply from there.
+
+This PR still holds the lock on `orders`, which blocks applies from the new PR. Release it first by commenting `schemabot unlock` on this PR.
+
+</details>
+
+<details>
+<summary><a name="rollback-refused-pr-is-merged-lock-unknown"></a><strong>Rollback Refused: PR Is Merged, Lock Unknown</strong></summary>
+
+
+## ⛔ Rollback Blocked: PR Is Merged — Staging
+
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC*
+
+This PR is already merged, so its schema changes are now on the default branch. Rolling back from here would leave the next plan proposing them again.
+
+To undo the change, open a new PR that reverts it in the schema files, then apply from there.
+
+The lock on `orders` could not be checked. If this PR still holds it, release it before applying from the new PR by commenting `schemabot unlock` on this PR.
+
+</details>
+
+<details>
+<summary><a name="rollback-nothing-else-to-roll-back"></a><strong>Rollback: Nothing Else To Roll Back</strong></summary>
+
+
+## Nothing Else to Roll Back
+
+**Database**: `testapp` | **Environment**: `staging`
+
+⚠️ Rollback keeps these changes from `apply_8c2f4e1a`: it reverses only table changes, and PostgreSQL can't remove an enum label.
+
+- the label `'meh'` on `app.mood`
+- the label `'happy'` on `app.mood`
+
+Nothing else to roll back: every table the apply changed already matches its state before the apply.
+</details>
+
+<details>
 <summary><a name="rollbackconfirm-refused-rollback-plan-stored-without-routing"></a><strong>Rollback-confirm Refused: Rollback Plan Stored Without Routing</strong></summary>
 
 
@@ -8778,7 +9202,7 @@ Single table progress (default):
 
 
 To recover: Fix the issue above, then run a new apply.
-The new apply will only process tables that haven't completed.
+The new apply plans again from the live schema and runs only what is not applied yet.
 
 ```
 </details>
@@ -9186,7 +9610,7 @@ Sequential mode: First table failed (others cancelled)
 
 
 To recover: Fix the issue above, then run a new apply.
-The new apply will only process tables that haven't completed.
+The new apply plans again from the live schema and runs only what is not applied yet.
 
 ```
 </details>
@@ -9219,7 +9643,7 @@ Sequential mode: Middle table failed
 
 
 To recover: Fix the issue above, then run a new apply.
-The new apply will only process tables that haven't completed.
+The new apply plans again from the live schema and runs only what is not applied yet.
 
 ```
 </details>
@@ -9487,7 +9911,7 @@ To resume from where it stopped:
 
 
 To recover: Fix the issue above, then run a new apply.
-The new apply will only process tables that haven't completed.
+The new apply plans again from the live schema and runs only what is not applied yet.
 
 ```
 </details>
@@ -9837,10 +10261,10 @@ Press Enter to deploy or proceed via the PlanetScale console (ESC to detach)
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜ 70.00%
        ALTER TABLE `orders` ADD INDEX `idx_total`(`total_cents`);
-       • Rows: 2,800,000 / 4,000,000 · ETA: 2m 0s
+       • Rows: 2,800,000 / 4,000,000 · ETA: 2m
        • Shards: 2 (2 copying)
            ◉ -80: 95.24% · 2,000,000 / 2,100,000 rows · ETA: 10s
-           ◉ 80-: 42.11% · 800,000 / 1,900,000 rows · ETA: 2m 0s
+           ◉ 80-: 42.11% · 800,000 / 1,900,000 rows · ETA: 2m
 
 ```
 </details>
@@ -10061,7 +10485,7 @@ Vitess plan: Multi-keyspace with DDL + VSchema across keyspaces
 │  Deploy Request:     https://app.planetscale.com/my-org/myapp/deploy-requests/48  │
 │  Started:            Jan 15 14:28:00 UTC                                          │
 │  Duration:           30s                                                          │
-│  Revert expires in:  28m 29s                                                      │
+│  Revert expires in:  28m 30s                                                      │
 └───────────────────────────────────────────────────────────────────────────────────┘
 
 
@@ -10222,7 +10646,7 @@ Resuming from checkpoint...
 
      ~ users: 🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 39.75%
        ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
-       • Rows: 158,000 / 397,453 · ETA: 8m 0s
+       • Rows: 158,000 / 397,453 · ETA: 8m
 
      ~ products: ⏳ Queued
        ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
@@ -10646,7 +11070,7 @@ ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
 ```sql
 ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
 ```
-- Rows: 732,116 / 5,864,928 across 4 of 64 targets · ETA: ≥ 23m 0s
+- Rows: 732,116 / 5,864,928 across 4 of 64 targets · ETA: ≥ 23m
 - Targets: 64 (4 copying, 60 queued)
   - ◉ `orders_000`: 12.48% · 183,029 / 1,466,232 rows
   - ◉ `orders_001`: 12.48% · 183,029 / 1,466,232 rows
@@ -10958,7 +11382,7 @@ _No details available yet._
 
 ---
 
-To retry once the failure above is resolved — a new apply reprocesses only the tables that haven't completed:
+To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
 ```
 schemabot apply -e production
 ```
@@ -11282,7 +11706,7 @@ ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
 ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
 ```
 
-**`products`** — Cancelled
+**`products`** — Not run
 ```sql
 ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
 ```
@@ -11311,7 +11735,7 @@ _No details available yet._
 
 ---
 
-To retry once the failure above is resolved — a new apply reprocesses only the tables that haven't completed:
+To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
 ```
 schemabot apply -e production
 ```
@@ -11725,7 +12149,7 @@ ALTER TABLE `mutes` ADD INDEX `created_at`(`created_at`);
 
 ---
 
-To retry:
+To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
 ```
 schemabot apply -e production
 ```
@@ -11784,7 +12208,7 @@ ALTER TABLE `mutes` ADD UNIQUE `uk_target`(`target_id`);
 
 ---
 
-To retry:
+To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
 ```
 schemabot apply -e production
 ```
@@ -11852,7 +12276,7 @@ To stop this schema change:
 schemabot stop apply-a1b2c3d4e5f6 -e production
 ```
 
-A new apply can retry the failure once this one finishes or is stopped; it reprocesses only the tables that haven't completed.
+A new apply can retry the failure once this one finishes or is stopped; it plans again from the live schema and runs only what is not applied yet.
 
 _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:00 UTC</relative-time> (2026-03-15 14:30:00 UTC)_
 
@@ -11947,7 +12371,7 @@ ALTER TABLE `outcomes` ADD COLUMN `verdict` varchar(32);
 ```sql
 ALTER TABLE `outcomes_lookup` ADD COLUMN `verdict` varchar(32);
 ```
-- Rows: 540,211 / 2,000,780 · ~612 MB · ETA: 8m 0s
+- Rows: 540,211 / 2,000,780 · ~612 MB · ETA: 8m
 
 #### Keyspace `cdb_resolute_sharded`
 
@@ -12051,7 +12475,7 @@ ALTER TABLE `mutes` ADD INDEX `created_at`(`created_at`);
 
 ---
 
-To retry:
+To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
 ```
 schemabot apply -e production
 ```
@@ -12083,7 +12507,7 @@ ALTER TABLE `mutes` ADD INDEX `created_at`(`created_at`);
 
 ---
 
-To retry:
+To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
 ```
 schemabot apply -e production
 ```
@@ -12124,7 +12548,7 @@ ALTER TABLE `mutes` ADD INDEX `created_at`(`created_at`);
 
 ---
 
-To retry:
+To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
 ```
 schemabot apply -e production
 ```
@@ -12164,7 +12588,7 @@ ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
 
 ---
 
-To retry:
+To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
 ```
 schemabot apply -e staging
 ```
@@ -12231,7 +12655,7 @@ This schema change was cancelled and cannot be resumed. Open a new schema change
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 35.00%
        ALTER TABLE `orders` ADD COLUMN `source` varchar(32) DEFAULT NULL;
-       • Rows: 42,000 / 120,000 · ETA: 4m 0s
+       • Rows: 42,000 / 120,000 · ETA: 4m
 
 
 ⏳ ap-south — waiting for eu-west (orders-ap-south)
@@ -12284,7 +12708,7 @@ To stop this schema change:
        ALTER TABLE `orders` ADD COLUMN `source` varchar(32) DEFAULT NULL;
 
 
-To retry once the failure above is resolved — a new apply reprocesses only the tables that haven't completed:
+To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
   schemabot apply -s <schema_dir> -e production
 
 ```
@@ -12319,7 +12743,7 @@ To retry once the failure above is resolved — a new apply reprocesses only the
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 35.00%
        ALTER TABLE `orders` ADD COLUMN `source` varchar(32) DEFAULT NULL;
-       • Rows: 42,000 / 120,000 · ETA: 4m 0s
+       • Rows: 42,000 / 120,000 · ETA: 4m
 
 
 ⏸️ ap-south — halted — us-east failed (orders-ap-south)
@@ -12330,7 +12754,7 @@ To retry once the failure above is resolved — a new apply reprocesses only the
 
 To stop this schema change:
   schemabot stop apply-multi-a1b2c3d4 -e production
-A new apply can retry the failure once this one finishes or is stopped; it reprocesses only the tables that haven't completed.
+A new apply can retry the failure once this one finishes or is stopped; it plans again from the live schema and runs only what is not applied yet.
 
 ```
 </details>
@@ -12394,10 +12818,10 @@ A new apply can retry the failure once this one finishes or is stopped; it repro
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜ 79%
        ALTER TABLE `orders` ADD COLUMN `source` varchar(32) DEFAULT NULL;
-       • Rows: 4,093,000 / 4,720,000 across 59 of 64 targets · ETA: ≥ 10m 0s
+       • Rows: 4,093,000 / 4,720,000 across 59 of 64 targets · ETA: ≥ 10m
        • Targets: 64 (1 failed, 19 copying, 4 queued, 40 complete)
            ✗ payments-041: failed
-           ◉ payments-042: 25.00% · 20,000 / 80,000 rows · ETA: 10m 0s
+           ◉ payments-042: 25.00% · 20,000 / 80,000 rows · ETA: 10m
            ◉ payments-043: 28.75% · 23,000 / 80,000 rows · ETA: 9m 35s
            ◉ payments-044: 32.50% · 26,000 / 80,000 rows · ETA: 9m 10s
            ◉ payments-045: 36.25% · 29,000 / 80,000 rows · ETA: 8m 45s
@@ -12486,9 +12910,9 @@ To run the cutover for prod/payments-001:
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 52%
        ALTER TABLE `orders` ADD COLUMN `source` varchar(32) DEFAULT NULL;
-       • Rows: 168,000 / 240,000 across 3 of 4 targets · ETA: ≥ 4m 0s
+       • Rows: 168,000 / 240,000 across 3 of 4 targets · ETA: ≥ 4m
        • Targets: 4 (2 copying, 1 queued, 1 complete)
-           ◉ payments-001: 45.00% · 36,000 / 80,000 rows · ETA: 4m 0s
+           ◉ payments-001: 45.00% · 36,000 / 80,000 rows · ETA: 4m
            ◉ payments-002: 65.00% · 52,000 / 80,000 rows · ETA: 2m 30s
            ✓ payments-003: 80,000 rows
            ○ payments-004: queued
@@ -12617,7 +13041,7 @@ To resume from where it stopped:
 
   ── shop_001 ──
 
-     ~ orders: ⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ❌ Failed
+     ~ orders: ❌ Failed on 1 of 4 shards
        ALTER TABLE `orders` ADD INDEX `idx_created_at`(`created_at`);
 
        • Shards: 4 (1 failed, 3 cancelled)
@@ -12634,7 +13058,7 @@ To resume from where it stopped:
 
 
 To recover: Fix the issue above, then run a new apply.
-The new apply will only process tables that haven't completed.
+The new apply plans again from the live schema and runs only what is not applied yet.
 
 ```
 </details>
@@ -12664,7 +13088,7 @@ The new apply will only process tables that haven't completed.
 
   ── shop_001 ──
 
-     ~ orders: ⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ❌ Failed
+     ~ orders: ❌ Failed on 1 of 4 shards
        ALTER TABLE `orders` ADD INDEX `idx_created_at`(`created_at`);
 
        • Shards: 4 (1 failed, 3 stopped)
@@ -12681,7 +13105,7 @@ The new apply will only process tables that haven't completed.
 
 
 To recover: Fix the issue above, then run a new apply.
-The new apply will only process tables that haven't completed.
+The new apply plans again from the live schema and runs only what is not applied yet.
 ```
 </details>
 
@@ -12850,7 +13274,7 @@ Sequential mode: First table failed (others cancelled)
 
 
 To recover: Fix the issue above, then run a new apply.
-The new apply will only process tables that haven't completed.
+The new apply plans again from the live schema and runs only what is not applied yet.
 
 ```
 </details>
@@ -12883,7 +13307,7 @@ Sequential mode: Middle table failed
 
 
 To recover: Fix the issue above, then run a new apply.
-The new apply will only process tables that haven't completed.
+The new apply plans again from the live schema and runs only what is not applied yet.
 
 ```
 </details>
@@ -13292,7 +13716,7 @@ ESC detach • s stop
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 35.42%
        ALTER TABLE `orders` ADD COLUMN `source` varchar(32) DEFAULT NULL;
-       • Rows: 42,500 / 120,000 · ETA: 4m 0s
+       • Rows: 42,500 / 120,000 · ETA: 4m
 
 
 ⏳ ap-south — waiting for eu-west (orders-ap-south)

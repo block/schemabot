@@ -27,8 +27,8 @@ func TestUpsertPlanCheckRecordRefusesANarrowedPlan(t *testing.T) {
 	schema := &ghclient.SchemaRequestResult{Database: "payments", Type: "mysql", HeadSHA: "abc123"}
 	planResp := &apitypes.PlanResponse{PlanID: "plan-narrowed", NarrowedTo: "prod/payments-002"}
 
-	headSHA, check, err := h.upsertPlanCheckRecord(t.Context(), nil, "octocat/hello-world", 1, schema, planResp, "production",
-		reviewDriftOutcome{state: driftClean})
+	headSHA, check, _, err := h.upsertPlanCheckRecord(t.Context(), nil, "octocat/hello-world", 1, schema, planResp, "production",
+		reviewDriftOutcome{state: driftClean}, "")
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "narrowed to rollout member prod/payments-002")

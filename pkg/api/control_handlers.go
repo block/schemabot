@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -13,7 +14,6 @@ import (
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/auth"
 	"github.com/block/schemabot/pkg/caller"
-	postgresengine "github.com/block/schemabot/pkg/engine/postgres"
 	"github.com/block/schemabot/pkg/metrics"
 	"github.com/block/schemabot/pkg/presentation"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
@@ -111,9 +111,10 @@ func authoredTerminalControlf(format string, args ...any) error {
 	return &terminalControlError{err: err, shown: err.Error()}
 }
 
-// controlOperationErrorCode is the error code a rejection carries, empty for
-// one that carries none.
-func controlOperationErrorCode(err error) string {
+// ControlOperationErrorCode is the error code a rejection carries, empty for
+// one that carries none. The PR comment reads it to name a remedy in its own
+// command form, where the server's message names the CLI's.
+func ControlOperationErrorCode(err error) string {
 	if _, code, ok := changeGateErrorStatus(err); ok {
 		return code
 	}
@@ -122,6 +123,30 @@ func controlOperationErrorCode(err error) string {
 		return httpErr.code
 	}
 	return ""
+}
+
+// rollbackNotCapturedConflict refuses a rollback of an apply whose plan could
+// not save the current schema of a namespace. When the plan recorded which
+// tables kept it from saving, the refusal names them with why, as the plan
+// did before anyone applied it, and names the way to undo the change instead.
+func rollbackNotCapturedConflict(apply *storage.Apply, plan *storage.Plan) error {
+	for _, namespace := range slices.Sorted(maps.Keys(plan.Namespaces)) {
+		data := plan.Namespaces[namespace]
+		if data == nil || data.OriginalFilesCaptured || len(data.RollbackBlockers) == 0 {
+			continue
+		}
+		shown, more := presentation.RollbackBlockersShown(len(data.RollbackBlockers))
+		tables := make([]string, 0, shown+1)
+		for _, blocker := range data.RollbackBlockers[:shown] {
+			tables = append(tables, fmt.Sprintf("%s (%s)", blocker.Table, blocker.Reason))
+		}
+		if more > 0 {
+			tables = append(tables, presentation.RollbackBlockersMore(more))
+		}
+		return controlConflictf("apply %s can't be rolled back: when it was planned, SchemaBot couldn't save the current schema of these tables in namespace %s: %s. To undo the change, revert the schema files in a new pull request.",
+			apply.ApplyIdentifier, namespace, strings.Join(tables, ", "))
+	}
+	return controlConflictf("apply %s cannot be rolled back safely because its source plan has no stored original schema files", apply.ApplyIdentifier)
 }
 
 func controlOperationHTTPStatus(err error) int {
@@ -237,7 +262,7 @@ func (s *Service) ValidateRollbackSourceApply(ctx context.Context, req RollbackS
 		return apply, nil, terminalControlf("source plan %d not found for rollback apply %s", apply.PlanID, apply.ApplyIdentifier)
 	}
 	if !plan.HasOriginalFilesCapture() {
-		return apply, plan, controlConflictf("apply %s cannot be rolled back safely because its source plan has no stored original schema files", apply.ApplyIdentifier)
+		return apply, plan, rollbackNotCapturedConflict(apply, plan)
 	}
 
 	latestTask, err := latestCompletedTaskForRollback(ctx, taskStore, apply.Database, apply.DatabaseType, apply.Environment)
@@ -248,7 +273,7 @@ func (s *Service) ValidateRollbackSourceApply(ctx context.Context, req RollbackS
 		return apply, plan, controlConflictf("no completed schema change task found for database %s environment %s", apply.Database, apply.Environment)
 	}
 	if latestTask.ApplyID != apply.ID {
-		return apply, plan, controlConflictf("apply %s is not the schema change that the current rollback planner would select for database %s environment %s", apply.ApplyIdentifier, apply.Database, apply.Environment)
+		return apply, plan, s.notLatestApplyConflict(ctx, applyStore, apply, latestTask)
 	}
 	if latestTask.PlanID != apply.PlanID {
 		memberOfRound, err := taskPlanIsMemberOfRound(ctx, planStore, latestTask, plan)
@@ -263,6 +288,44 @@ func (s *Service) ValidateRollbackSourceApply(ctx context.Context, req RollbackS
 	}
 
 	return apply, plan, nil
+}
+
+// notLatestApplyConflict refuses a rollback of an apply a later schema change
+// on the same database and environment has superseded. Only the latest
+// completed schema change can be rolled back, so the refusal names that one,
+// and says so when it is itself a rollback, since rolling it back redoes the
+// change it undid. A failure to load the latest apply is logged and the
+// refusal leaves it unnamed rather than failing the request.
+func (s *Service) notLatestApplyConflict(ctx context.Context, applyStore storage.ApplyStore, apply *storage.Apply, latestTask *storage.Task) error {
+	undo := fmt.Sprintf("To undo apply %s, revert its schema files in a new pull request.", apply.ApplyIdentifier)
+	latest, err := applyStore.Get(ctx, latestTask.ApplyID)
+	if err != nil {
+		s.logger.Warn("failed to load the latest apply to name it in a rollback refusal",
+			append(apply.LogAttrs(), "latest_task_id", latestTask.TaskIdentifier, "error", err)...)
+	}
+	if err == nil && latest == nil {
+		s.logger.Warn("latest completed task names an apply that is not stored; the rollback refusal leaves it unnamed",
+			append(apply.LogAttrs(), "latest_task_id", latestTask.TaskIdentifier)...)
+	}
+	if latest == nil {
+		return controlConflictf("apply %s can't be rolled back: a later schema change completed on %s in %s, and only the latest one can be rolled back. %s",
+			apply.ApplyIdentifier, apply.Database, apply.Environment, undo)
+	}
+	if latest.IsRollback() {
+		return controlConflictf("apply %s can't be rolled back: only the latest schema change on %s in %s can be, and that is apply %s%s, a rollback; rolling it back redoes the change it undid. %s",
+			apply.ApplyIdentifier, apply.Database, apply.Environment, latest.ApplyIdentifier, applyPullRequestRef(latest), undo)
+	}
+	return controlConflictf("apply %s can't be rolled back: only the latest schema change on %s in %s can be, and that is apply %s%s. %s",
+		apply.ApplyIdentifier, apply.Database, apply.Environment, latest.ApplyIdentifier, applyPullRequestRef(latest), undo)
+}
+
+// applyPullRequestRef names the pull request an apply came from, as
+// " (owner/repo#123)", or nothing for an apply that came from none.
+func applyPullRequestRef(apply *storage.Apply) string {
+	if apply.Repository == "" || apply.PullRequest <= 0 {
+		return ""
+	}
+	return fmt.Sprintf(" (%s#%d)", apply.Repository, apply.PullRequest)
 }
 
 // taskPlanIsMemberOfRound reports whether task ran a member plan stored for
@@ -490,7 +553,7 @@ func (s *Service) writeControlError(w http.ResponseWriter, opName string, apply 
 		s.logger.Error(opName+" failed", attrs...)
 		// The code is what tells a client that an engine-unavailable 503 is
 		// worth retrying.
-		code := controlOperationErrorCode(err)
+		code := ControlOperationErrorCode(err)
 		if authored, ok := AuthoredControlFailureMessage(err); ok {
 			s.writeErrorCode(w, status, code, opName+" failed: "+authored)
 			return
@@ -498,7 +561,7 @@ func (s *Service) writeControlError(w http.ResponseWriter, opName string, apply 
 		s.writeErrorCode(w, status, code, controlInternalFailureMessage(opName, apply))
 	} else {
 		s.logger.Warn(opName+" rejected", attrs...)
-		s.writeErrorCode(w, status, controlOperationErrorCode(err), opName+" rejected: "+err.Error())
+		s.writeErrorCode(w, status, ControlOperationErrorCode(err), opName+" rejected: "+err.Error())
 	}
 }
 
@@ -597,7 +660,7 @@ func (s *Service) decodeControlRequest(w http.ResponseWriter, r *http.Request, o
 			append(apply.LogAttrs(),
 				"operation", operation, "error", err)...)
 		failure := controlTernClientFailure(apply, deployment, err)
-		s.writeErrorCode(w, controlOperationHTTPStatus(failure), controlOperationErrorCode(failure), failure.Error())
+		s.writeErrorCode(w, controlOperationHTTPStatus(failure), ControlOperationErrorCode(failure), failure.Error())
 		return nil, nil, "", false
 	}
 
@@ -642,7 +705,7 @@ func (s *Service) controlTarget(ctx context.Context, operation, applyIdentifier,
 		s.logger.Error("control request apply is missing stored deployment metadata",
 			append(apply.LogAttrs(),
 				"operation", operation, "error", err)...)
-		return nil, apply, "", err
+		return nil, apply, "", &terminalControlError{err: err, shown: controlMissingDeploymentMessage(operation, applyIdentifier)}
 	}
 	client, err := s.TernClient(deployment, apply.Environment)
 	if err != nil {
@@ -848,7 +911,7 @@ func (s *Service) executeCutoverForApply(ctx context.Context, client tern.Client
 			append(apply.LogAttrs(),
 				"requested_by", caller, "original_requested_by", controlReq.RequestedBy)...)
 		s.wakeOperator(apply.ApplyIdentifier, apply.Database, apply.Environment)
-		return &apitypes.ControlResponse{Accepted: true}, http.StatusAccepted, nil
+		return &apitypes.ControlResponse{Accepted: true, Status: apitypes.ControlStatusAlreadyRequested}, http.StatusAccepted, nil
 	}
 	multiOp, err := s.applyHasMultipleOperations(ctx, apply)
 	if err != nil {
@@ -978,7 +1041,7 @@ func (s *Service) executeCutoverForApply(ctx context.Context, client tern.Client
 			"requested_by", caller)...)
 	s.wakeOperator(apply.ApplyIdentifier, apply.Database, apply.Environment)
 	if alreadyPending {
-		return &apitypes.ControlResponse{Accepted: true}, http.StatusAccepted, nil
+		return &apitypes.ControlResponse{Accepted: true, Status: apitypes.ControlStatusAlreadyRequested}, http.StatusAccepted, nil
 	}
 	return &apitypes.ControlResponse{Accepted: true}, http.StatusOK, nil
 }
@@ -1387,8 +1450,10 @@ func (s *Service) executeStopForApply(ctx context.Context, client tern.Client, a
 	return s.stopApply(ctx, client, apply, ternApplyID, caller)
 }
 
-// stopRefusal returns the operator-facing reason a stop of apply is refused.
-type stopRefusal func(s *Service, ctx context.Context, apply *storage.Apply) string
+// stopRefusal returns the operator-facing reason a stop of apply is refused,
+// and the error code that names its remedy for a client that renders the
+// command itself, or "" when the reason alone says what to do.
+type stopRefusal func(s *Service, ctx context.Context, apply *storage.Apply) (code, reason string)
 
 // stopRefusals maps every engine to how a stop of its schema change is
 // refused, or to nil when the engine can stop. An engine with no stopped
@@ -1399,38 +1464,47 @@ type stopRefusal func(s *Service, ctx context.Context, apply *storage.Apply) str
 var stopRefusals = map[string]stopRefusal{
 	storage.EngineSpirit: nil,
 	storage.EngineStrata: nil,
-	storage.EnginePlanetScale: func(*Service, context.Context, *storage.Apply) string {
-		return "stop is not supported for this schema change; use cancel to permanently cancel it"
+	storage.EnginePlanetScale: func(*Service, context.Context, *storage.Apply) (string, string) {
+		return "", "stop is not supported for this schema change; use cancel to permanently cancel it"
 	},
 	storage.EnginePostgres: (*Service).postgresStopRefusal,
 }
 
-// stopRefusalForEngine reports whether a stop of apply is refused, and the
-// operator-facing reason. An engine outside stopRefusals is left to decline
-// the stop itself.
-func (s *Service) stopRefusalForEngine(ctx context.Context, apply *storage.Apply) (string, bool) {
+// stopRefusalForEngine reports whether a stop of apply is refused, with the
+// operator-facing reason and the error code that names its remedy. An engine
+// outside stopRefusals is left to decline the stop itself.
+func (s *Service) stopRefusalForEngine(ctx context.Context, apply *storage.Apply) (code, reason string, refused bool) {
 	refusal := stopRefusals[apply.Engine]
 	if refusal == nil {
-		return "", false
+		return "", "", false
 	}
-	return refusal(s, ctx, apply), true
+	code, reason = refusal(s, ctx, apply)
+	return code, reason, true
 }
 
-// postgresStopRefusal gives the engine's own reason a stop is declined, so the
-// refusal and a stored stop's ErrorMessage say the same thing, followed by the
-// remedy the PR comment offers for this apply: cancel for a concurrent index
-// build that is its only statement, and waiting for anything else.
-func (s *Service) postgresStopRefusal(ctx context.Context, apply *storage.Apply) string {
+// postgresStopRefusal says why PostgreSQL refuses a stop and names what the
+// operator can do instead, with this apply's ID and environment filled in:
+// cancel for a concurrent index build that is its only statement, which is
+// what the PR comment offers, and following its progress for anything else,
+// which finishes on its own. The error code names the same remedy, so the CLI
+// can render the command with the route the operator invoked it with and the
+// PR comment can render it as a comment command or point at its progress
+// comment. progress is named with --no-watch because a watching progress can
+// stop or cancel the apply from its keys.
+func (s *Service) postgresStopRefusal(ctx context.Context, apply *storage.Apply) (string, string) {
+	cancel := fmt.Sprintf("`schemabot cancel %s -e %s`", apply.ApplyIdentifier, apply.Environment)
+	progress := fmt.Sprintf("`schemabot progress %s -e %s --no-watch`", apply.ApplyIdentifier, apply.Environment)
 	command, err := s.storedStopCommand(ctx, apply)
 	if err != nil {
 		s.logger.Warn("operator: could not read the apply's stored progress for a refused PostgreSQL stop; the refusal names the remedy for each kind of statement",
 			append(apply.LogAttrs(), "error", err)...)
-		return postgresengine.StopUnsupportedReason + ". Use cancel if this schema change is a single concurrent index build; otherwise wait for it to finish"
+		return apitypes.ErrCodeStopUnsupported, "PostgreSQL can't pause a schema change. If it is a single index build, end it with " + cancel +
+			"; anything else finishes on its own. To follow it: " + progress
 	}
 	if command == presentation.StopCommandCancel {
-		return postgresengine.StopUnsupportedReason + ". Use cancel to end this concurrent index build"
+		return apitypes.ErrCodeStopUnsupportedCancel, "PostgreSQL can't pause an index build. To end it: " + cancel
 	}
-	return postgresengine.StopUnsupportedReason + ". This schema change commits or fails on its own; wait for it to finish"
+	return apitypes.ErrCodeStopUnsupportedFinishes, "PostgreSQL can't pause this schema change, and it finishes on its own. To follow it: " + progress
 }
 
 // storedStopCommand names the command presentation.StopCommand offers for
@@ -1449,7 +1523,10 @@ func (s *Service) storedStopCommand(ctx context.Context, apply *storage.Apply) (
 		}
 		work, err := apitypes.ParseBuildWork(metadata)
 		if err != nil {
-			return "", fmt.Errorf("read stored build work of apply %s operation %d: %w", apply.ApplyIdentifier, op.ID, err)
+			// The operation's name survives a malformed counter or lock wait,
+			// and it is all the command depends on.
+			s.logger.Warn("operator: part of the apply's stored build work is malformed; the stop command is read from the rest",
+				append(op.LogAttrs(), "error", err)...)
 		}
 		step, err := apitypes.ParseProgressStep(metadata)
 		if err != nil {
@@ -1466,11 +1543,11 @@ func (s *Service) storedStopCommand(ctx context.Context, apply *storage.Apply) (
 // resolved and checked, and attempts an immediate local stop. Its returns are
 // those of executeStopForApply.
 func (s *Service) stopApply(ctx context.Context, client tern.Client, apply *storage.Apply, ternApplyID, caller string) (*apitypes.StopResponse, int, error) {
-	if refusal, refused := s.stopRefusalForEngine(ctx, apply); refused {
+	if code, refusal, refused := s.stopRefusalForEngine(ctx, apply); refused {
 		s.logger.Info("operator: refused a stop because the apply's engine has no stopped phase",
 			append(apply.LogAttrs(), "requested_by", caller)...)
 		metrics.RecordControlOperation(ctx, "stop", apply.Database, apply.Deployment, apply.Environment, "rejected")
-		return nil, 0, controlHTTPErrorf(http.StatusBadRequest, "%s", refusal)
+		return nil, 0, controlHTTPCodeErrorf(http.StatusBadRequest, code, "%s", refusal)
 	}
 	resp, responseStatus, err := s.queueStopForApplyOwner(ctx, apply, caller)
 	if err != nil {
@@ -1523,6 +1600,11 @@ func (s *Service) stopApply(ctx context.Context, client tern.Client, apply *stor
 		Status:       responseStatus,
 	}, httpStatus, nil
 }
+
+// immediateStopCompletionFailedLogMessage is the apply log entry for an
+// immediate stop the engine accepted but SchemaBot could not mark complete in
+// its own storage.
+const immediateStopCompletionFailedLogMessage = "Immediate stop accepted, but SchemaBot could not record it as complete; the durable stop request remains pending and the apply owner will retry it. If the apply does not reach stopped, check the server logs for this apply"
 
 func (s *Service) tryImmediateStopAfterQueue(ctx context.Context, client tern.Client, apply *storage.Apply, ternApplyID, caller string) {
 	// A multi-operation apply has no single data-plane apply id: each operation
@@ -1605,11 +1687,14 @@ func (s *Service) tryImmediateStopAfterQueue(ctx context.Context, client tern.Cl
 	}
 	stopCompleted, err := s.completeImmediateStopRequestIfStopped(ctx, apply, caller)
 	if err != nil {
-		s.logger.Warn("immediate stop accepted but durable stop request completion failed; durable stop request remains pending for apply owner retry",
+		s.logger.Error("immediate stop accepted but durable stop request completion failed; durable stop request remains pending for apply owner retry",
 			append(apply.LogAttrs(),
-				"tern_apply_id", ternApplyID, "requested_by", caller, "stopped_count", resp.StoppedCount, "skipped_count", resp.SkippedCount, "error", err)...)
+				"operation", "complete_immediate_stop", "tern_apply_id", ternApplyID, "requested_by", caller, "stopped_count", resp.StoppedCount, "skipped_count", resp.SkippedCount, "error", err)...)
+		// The storage error is logged above with the identifiers that make it
+		// triageable. The apply log is operator-facing, so it carries the outcome
+		// and the next step rather than raw driver text naming hosts or addresses.
 		s.logControlOperationForApply(ctx, apply, caller, storage.LogEventStopRequested,
-			fmt.Sprintf("Immediate stop accepted but durable stop request completion failed; durable stop request remains pending: %v", err))
+			immediateStopCompletionFailedLogMessage)
 		return
 	}
 	if !stopCompleted {
@@ -1708,7 +1793,7 @@ func (s *Service) executeCancelForApply(ctx context.Context, client tern.Client,
 		metrics.RecordControlOperation(ctx, "cancel", apply.Database, apply.Deployment, apply.Environment, "rejected")
 		return nil, 0, controlConflictf("schema change is already terminal (current state: %s)", apply.State)
 	}
-	resp, responseStatus, err := s.queueCancelForApplyOwner(ctx, apply, caller)
+	resp, responseStatus, revision, err := s.queueCancelForApplyOwner(ctx, apply, caller)
 	if err != nil {
 		metrics.RecordControlOperation(ctx, "cancel", apply.Database, apply.Deployment, apply.Environment, controlMetricStatus(err))
 		return nil, 0, err
@@ -1727,6 +1812,9 @@ func (s *Service) executeCancelForApply(ctx context.Context, client tern.Client,
 		SkippedCount:   resp.SkippedCount,
 		Status:         responseStatus,
 	}
+	if resp.Accepted {
+		httpResp.ControlRequestRevision = &revision
+	}
 	httpStatus := http.StatusOK
 	if responseStatus == cancelResponseStatusAlreadyRequested {
 		httpStatus = http.StatusAccepted
@@ -1734,13 +1822,26 @@ func (s *Service) executeCancelForApply(ctx context.Context, client tern.Client,
 	return httpResp, httpStatus, nil
 }
 
-func (s *Service) queueCancelForApplyOwner(ctx context.Context, apply *storage.Apply, caller string) (*ternv1.CancelResponse, string, error) {
-	if resp, responseStatus, found, err := s.pendingCancelResponseIfPresent(ctx, apply); err != nil || found {
-		return resp, responseStatus, err
+// queueCancelForApplyOwner records the cancel, or joins the one already
+// pending, and returns the revision of that request alongside the response, so
+// a caller waiting on the outcome reads this request's settlement and not a
+// later one recorded on the same row.
+func (s *Service) queueCancelForApplyOwner(ctx context.Context, apply *storage.Apply, caller string) (*ternv1.CancelResponse, string, int64, error) {
+	var pendingRevision int64
+	resp, responseStatus, found, err := pendingControlResponseIfPresent(ctx, s, apply, storage.ControlOperationCancel, cancelResponseStatusAlreadyRequested,
+		func(controlReq *storage.ApplyControlRequest) (*ternv1.CancelResponse, error) {
+			pendingRevision = controlReq.Revision
+			return cancelResponseFromControlRequest(controlReq)
+		})
+	if err != nil {
+		return nil, "", 0, err
+	}
+	if found {
+		return resp, responseStatus, pendingRevision, nil
 	}
 	tasks, err := s.storage.Tasks().GetByApplyID(ctx, apply.ID)
 	if err != nil {
-		return nil, "", fmt.Errorf("get tasks for apply %s: %w", apply.ApplyIdentifier, err)
+		return nil, "", 0, fmt.Errorf("get tasks for apply %s: %w", apply.ApplyIdentifier, err)
 	}
 	cancelledCount, skippedCount := stopRequestCounts(tasks)
 	if cancelledCount == 0 && skippedCount == 0 {
@@ -1753,29 +1854,25 @@ func (s *Service) queueCancelForApplyOwner(ctx context.Context, apply *storage.A
 		s.logger.Info("cancel requested for a task-less apply; recording the durable request for the task-less settle path",
 			append(apply.LogAttrs(), "requested_by", caller)...)
 	}
-	controlReq, alreadyPending, err := s.createCancelControlRequest(ctx, apply, caller, cancelledCount, skippedCount)
+	controlReq, outcome, err := s.createCancelControlRequest(ctx, apply, caller, cancelledCount, skippedCount)
 	if err != nil {
-		return nil, "", err
+		return nil, "", 0, err
 	}
-	if alreadyPending {
+	if outcome == controlRequestAlreadyPending {
 		resp, err := cancelResponseFromControlRequest(controlReq)
 		if err != nil {
-			return nil, "", err
+			return nil, "", 0, err
 		}
-		return resp, cancelResponseStatusAlreadyRequested, nil
+		return resp, cancelResponseStatusAlreadyRequested, controlReq.Revision, nil
 	}
-	return &ternv1.CancelResponse{Accepted: true, CancelledCount: cancelledCount, SkippedCount: skippedCount}, "", nil
+	return &ternv1.CancelResponse{Accepted: true, CancelledCount: cancelledCount, SkippedCount: skippedCount}, "", controlReq.Revision, nil
 }
 
-func (s *Service) createCancelControlRequest(ctx context.Context, apply *storage.Apply, caller string, cancelledCount, skippedCount int64) (*storage.ApplyControlRequest, bool, error) {
-	return s.createControlRequest(ctx, apply, storage.ControlOperationCancel, caller, cancelControlRequestMetadata{
+func (s *Service) createCancelControlRequest(ctx context.Context, apply *storage.Apply, caller string, cancelledCount, skippedCount int64) (*storage.ApplyControlRequest, controlRequestOutcome, error) {
+	return s.createControlRequest(ctx, apply, storage.ControlOperationCancel, caller, "", cancelControlRequestMetadata{
 		CancelledCount: cancelledCount,
 		SkippedCount:   skippedCount,
 	})
-}
-
-func (s *Service) pendingCancelResponseIfPresent(ctx context.Context, apply *storage.Apply) (*ternv1.CancelResponse, string, bool, error) {
-	return pendingControlResponseIfPresent(ctx, s, apply, storage.ControlOperationCancel, cancelResponseStatusAlreadyRequested, cancelResponseFromControlRequest)
 }
 
 func cancelResponseFromControlRequest(controlReq *storage.ApplyControlRequest) (*ternv1.CancelResponse, error) {
@@ -1918,11 +2015,11 @@ func (s *Service) queueStopForApplyOwner(ctx context.Context, apply *storage.App
 	if err != nil {
 		return nil, "", err
 	}
-	controlReq, alreadyPending, err := s.createStopControlRequest(ctx, apply, caller, stoppedCount, skippedCount, supersedesStart)
+	controlReq, outcome, err := s.createStopControlRequest(ctx, apply, caller, stoppedCount, skippedCount, supersedesStart)
 	if err != nil {
 		return nil, "", err
 	}
-	if alreadyPending {
+	if outcome == controlRequestAlreadyPending {
 		resp, err := stopResponseFromControlRequest(controlReq)
 		if err != nil {
 			return nil, "", err
@@ -2005,62 +2102,153 @@ func (s *Service) stopQueuedStart(ctx context.Context, apply *storage.Apply, cal
 	}
 }
 
+// stopRequestCounts counts the tables a stop or cancel acts on and the tables
+// it leaves alone because they already finished. It counts tables, not tasks:
+// one table can carry several tasks, such as the steps of a staged change or
+// one task per shard, and the operator reads the count as tables. A table is
+// acted on while any of its tasks is still active. A task that names no table
+// covers several tables at once and counts as one.
 func stopRequestCounts(tasks []*storage.Task) (int64, int64) {
+	type tableKey struct {
+		namespace string
+		table     string
+		taskID    int64
+	}
+	active := make(map[tableKey]bool)
+	for _, task := range tasks {
+		key := tableKey{namespace: task.Namespace, table: task.TableName}
+		if task.TableName == "" {
+			key.taskID = task.ID
+		}
+		active[key] = active[key] || !state.IsTerminalTaskState(task.State)
+	}
 	var stoppedCount int64
 	var skippedCount int64
-	for _, task := range tasks {
-		if state.IsTerminalTaskState(task.State) {
-			skippedCount++
+	for _, isActive := range active {
+		if isActive {
+			stoppedCount++
 			continue
 		}
-		stoppedCount++
+		skippedCount++
 	}
 	return stoppedCount, skippedCount
 }
 
+// controlRequestOutcome is what recording a control request did.
+type controlRequestOutcome int
+
+const (
+	// controlRequestRecorded means this call recorded the request, pending
+	// for a driver to act on.
+	controlRequestRecorded controlRequestOutcome = iota
+	// controlRequestAlreadyPending means an earlier request for the operation
+	// is still pending, so nothing new was recorded.
+	controlRequestAlreadyPending
+	// controlRequestSettledByCommand means the operator command the request
+	// names already settled the operation's row, which is returned as it is.
+	// Recording it again would run, or retry, the command a second time
+	// without the operator asking. Only a call that names a command gets it.
+	controlRequestSettledByCommand
+)
+
 // createControlRequest marshals metadata and records a pending control request
 // for the given operation, keeping the per-operation create helpers to a single
 // descriptor call instead of duplicating the store/marshal/record boilerplate.
-func (s *Service) createControlRequest(ctx context.Context, apply *storage.Apply, op storage.ControlOperation, caller string, metadata any) (*storage.ApplyControlRequest, bool, error) {
+// A non-empty commandID names the operator command the request carries, and is
+// recorded once per command (storage.ControlRequestStore.RequestPendingCommand).
+func (s *Service) createControlRequest(ctx context.Context, apply *storage.Apply, op storage.ControlOperation, caller, commandID string, metadata any) (*storage.ApplyControlRequest, controlRequestOutcome, error) {
 	controlStore := s.storage.ControlRequests()
 	if controlStore == nil {
-		return nil, false, fmt.Errorf("control request store is not available")
+		return nil, controlRequestRecorded, fmt.Errorf("control request store is not available")
 	}
 	metadataJSON, err := json.Marshal(metadata)
 	if err != nil {
-		return nil, false, fmt.Errorf("marshal %s control request metadata for apply %s: %w", op, apply.ApplyIdentifier, err)
+		return nil, controlRequestRecorded, fmt.Errorf("marshal %s control request metadata for apply %s: %w", op, apply.ApplyIdentifier, err)
 	}
-	controlReq, alreadyPending, err := controlStore.RequestPending(ctx, &storage.ApplyControlRequest{
+	req := &storage.ApplyControlRequest{
 		ApplyID:     apply.ID,
 		Operation:   op,
 		Status:      storage.ControlRequestPending,
 		RequestedBy: caller,
 		Metadata:    metadataJSON,
-	})
-	if err != nil {
-		return nil, false, fmt.Errorf("record %s control request for apply %s: %w", op, apply.ApplyIdentifier, err)
 	}
-	return controlReq, alreadyPending, nil
+	if commandID == "" {
+		controlReq, alreadyPending, err := controlStore.RequestPending(ctx, req)
+		if err != nil {
+			return nil, controlRequestRecorded, fmt.Errorf("record %s control request for apply %s: %w", op, apply.ApplyIdentifier, err)
+		}
+		return controlReq, pendingControlRequestOutcome(alreadyPending), nil
+	}
+	req.Metadata, err = storage.WithControlCommandID(metadataJSON, commandID)
+	if err != nil {
+		return nil, controlRequestRecorded, fmt.Errorf("record command %s on %s control request for apply %s: %w", commandID, op, apply.ApplyIdentifier, err)
+	}
+	controlReq, alreadyPending, err := controlStore.RequestPendingCommand(ctx, req)
+	if err != nil {
+		return nil, controlRequestRecorded, fmt.Errorf("record %s control request for command %s on apply %s: %w", op, commandID, apply.ApplyIdentifier, err)
+	}
+	// RequestPendingCommand returns a settled row only when this command
+	// settled it, and tells that answer apart by the row's status alone.
+	if !alreadyPending && controlReq.Status != storage.ControlRequestPending {
+		return controlReq, controlRequestSettledByCommand, nil
+	}
+	return controlReq, pendingControlRequestOutcome(alreadyPending), nil
+}
+
+// pendingControlRequestOutcome reads the alreadyPending answer of a store write
+// that leaves the request pending.
+func pendingControlRequestOutcome(alreadyPending bool) controlRequestOutcome {
+	if alreadyPending {
+		return controlRequestAlreadyPending
+	}
+	return controlRequestRecorded
+}
+
+// settledControlRequestForCommand returns the apply's request for op when the
+// operator command commandID already settled it
+// (storage.ApplyControlRequest.SettledByControlCommand), or nil when the command
+// has not run. A re-send of a command that ran answers with its outcome before
+// any check of the apply's current state, since that state is the command's
+// own effect.
+func (s *Service) settledControlRequestForCommand(ctx context.Context, apply *storage.Apply, op storage.ControlOperation, commandID string) (*storage.ApplyControlRequest, error) {
+	controlStore := s.storage.ControlRequests()
+	if controlStore == nil {
+		return nil, fmt.Errorf("control request store is not available")
+	}
+	existing, err := controlStore.GetByOperation(ctx, apply.ID, op)
+	if err != nil {
+		return nil, fmt.Errorf("load %s control request for apply %s to check command %s: %w", op, apply.ApplyIdentifier, commandID, err)
+	}
+	settled, err := existing.SettledByControlCommand(commandID)
+	if err != nil {
+		return nil, fmt.Errorf("check whether command %s settled the %s control request for apply %s: %w", commandID, op, apply.ApplyIdentifier, err)
+	}
+	if !settled {
+		s.logger.Debug("control command has not settled its request; handling it as a new command",
+			append(apply.LogAttrs(), "operation", op, "command_id", commandID)...)
+		return nil, nil
+	}
+	return existing, nil
 }
 
 // createStopControlRequest records the stop. When supersedesStart is set, the
 // apply's pending start is completed in the same transaction, so a failed stop
 // write leaves that start deliverable.
-func (s *Service) createStopControlRequest(ctx context.Context, apply *storage.Apply, caller string, stoppedCount, skippedCount int64, supersedesStart bool) (*storage.ApplyControlRequest, bool, error) {
+func (s *Service) createStopControlRequest(ctx context.Context, apply *storage.Apply, caller string, stoppedCount, skippedCount int64, supersedesStart bool) (*storage.ApplyControlRequest, controlRequestOutcome, error) {
 	metadata := stopControlRequestMetadata{
 		StoppedCount: stoppedCount,
 		SkippedCount: skippedCount,
 	}
 	if !supersedesStart {
-		return s.createControlRequest(ctx, apply, storage.ControlOperationStop, caller, metadata)
+		return s.createControlRequest(ctx, apply, storage.ControlOperationStop, caller, "", metadata)
 	}
 	controlStore := s.storage.ControlRequests()
 	if controlStore == nil {
-		return nil, false, fmt.Errorf("control request store is not available")
+		return nil, controlRequestRecorded, fmt.Errorf("control request store is not available")
 	}
 	metadataJSON, err := json.Marshal(metadata)
 	if err != nil {
-		return nil, false, fmt.Errorf("marshal stop control request metadata for apply %s: %w", apply.ApplyIdentifier, err)
+		return nil, controlRequestRecorded, fmt.Errorf("marshal stop control request metadata for apply %s: %w", apply.ApplyIdentifier, err)
 	}
 	controlReq, alreadyPending, err := controlStore.RequestPendingSuperseding(ctx, &storage.ApplyControlRequest{
 		ApplyID:     apply.ID,
@@ -2070,9 +2258,9 @@ func (s *Service) createStopControlRequest(ctx context.Context, apply *storage.A
 		Metadata:    metadataJSON,
 	}, storage.ControlOperationStart)
 	if err != nil {
-		return nil, false, fmt.Errorf("record stop control request superseding the pending start for apply %s: %w", apply.ApplyIdentifier, err)
+		return nil, controlRequestRecorded, fmt.Errorf("record stop control request superseding the pending start for apply %s: %w", apply.ApplyIdentifier, err)
 	}
-	return controlReq, alreadyPending, nil
+	return controlReq, pendingControlRequestOutcome(alreadyPending), nil
 }
 
 // pendingControlResponseIfPresent loads any pending control request for the
@@ -2580,11 +2768,11 @@ func remoteStoppedApplyStartCounts(tables []*ternv1.TableProgress) (int64, int64
 }
 
 func (s *Service) persistStartRequestForOperator(ctx context.Context, apply *storage.Apply, caller string, startedCount, skippedCount int64) (*ternv1.StartResponse, string, error) {
-	controlReq, alreadyPending, err := s.createStartControlRequest(ctx, apply, caller, startedCount, skippedCount)
+	controlReq, outcome, err := s.createStartControlRequest(ctx, apply, caller, startedCount, skippedCount)
 	if err != nil {
 		return nil, "", err
 	}
-	if alreadyPending {
+	if outcome == controlRequestAlreadyPending {
 		resp, err := startResponseFromControlRequest(controlReq)
 		if err != nil {
 			return nil, "", err
@@ -2599,8 +2787,8 @@ func (s *Service) persistStartRequestForOperator(ctx context.Context, apply *sto
 	}, startResponseStatusQueued, nil
 }
 
-func (s *Service) createStartControlRequest(ctx context.Context, apply *storage.Apply, caller string, startedCount, skippedCount int64) (*storage.ApplyControlRequest, bool, error) {
-	return s.createControlRequest(ctx, apply, storage.ControlOperationStart, caller, startControlRequestMetadata{
+func (s *Service) createStartControlRequest(ctx context.Context, apply *storage.Apply, caller string, startedCount, skippedCount int64) (*storage.ApplyControlRequest, controlRequestOutcome, error) {
+	return s.createControlRequest(ctx, apply, storage.ControlOperationStart, caller, "", startControlRequestMetadata{
 		StartedCount:   startedCount,
 		SkippedCount:   skippedCount,
 		FreezeOverride: admittingFreezeOverride(ctx),
@@ -2740,7 +2928,7 @@ func (s *Service) handleRelease(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	resp, httpStatus, err := s.executeReleaseForApply(r.Context(), apply, req.Caller)
+	resp, httpStatus, err := s.executeReleaseForApply(r.Context(), apply, req.Caller, "")
 	if err != nil {
 		s.writeControlError(w, "release", apply, err)
 		return
@@ -2755,7 +2943,7 @@ func (s *Service) ExecuteRelease(ctx context.Context, req apitypes.ControlReques
 	if err != nil {
 		return nil, err
 	}
-	resp, _, err := s.executeReleaseForApply(ctx, apply, req.Caller)
+	resp, _, err := s.executeReleaseForApply(ctx, apply, req.Caller, req.CommandID)
 	return resp, err
 }
 
@@ -2763,8 +2951,46 @@ func (s *Service) ExecuteRelease(ctx context.Context, req apitypes.ControlReques
 // wakes the operator so the held later deployments can proceed. The returned
 // HTTP status is meaningful only when err == nil; every error path returns a
 // zero status, and callers derive the response status from the error.
-func (s *Service) executeReleaseForApply(ctx context.Context, apply *storage.Apply, caller string) (*apitypes.ReleaseResponse, int, error) {
+//
+// A non-empty commandID names the operator command the release carries. A
+// re-send of a command that already settled the release answers with that
+// outcome and records nothing, even when the rollout has since moved on from
+// the pause, so a failed release is never retried without the operator asking
+// again.
+func (s *Service) executeReleaseForApply(ctx context.Context, apply *storage.Apply, caller, commandID string) (*apitypes.ReleaseResponse, int, error) {
 	caller = resolveCaller(ctx, caller)
+	if commandID != "" {
+		settled, err := s.settledControlRequestForCommand(ctx, apply, storage.ControlOperationRelease, commandID)
+		if err != nil {
+			s.recordReleaseRejectionMetric(ctx, apply, err)
+			return nil, 0, err
+		}
+		if settled != nil {
+			resp, httpStatus := s.settledReleaseResponse(apply, settled, commandID)
+			return resp, httpStatus, nil
+		}
+		// A release the command recorded stays pending, as the rollout's
+		// latch, until the apply settles, and the rollout runs on in the
+		// meantime. A re-send in that window finds its release in effect, so
+		// it is answered as already requested before the pause check, which
+		// would refuse it for a rollout it already released.
+		latch, err := s.releaseLatch(ctx, apply)
+		if err != nil {
+			s.recordReleaseRejectionMetric(ctx, apply, err)
+			return nil, 0, err
+		}
+		pending, err := latch.PendingForControlCommand(commandID)
+		if err != nil {
+			err = fmt.Errorf("check whether command %s holds the pending release latch for apply %s: %w", commandID, apply.ApplyIdentifier, err)
+			s.recordReleaseRejectionMetric(ctx, apply, err)
+			return nil, 0, err
+		}
+		if pending {
+			resp, httpStatus := s.acceptedReleaseResponse(ctx, apply, caller,
+				"Release requested by user while release was already latched", "", http.StatusAccepted, releaseResponseStatusAlreadyRequested)
+			return resp, httpStatus, nil
+		}
+	}
 	if err := s.validateReleaseRequestState(ctx, apply); err != nil {
 		s.recordReleaseRejectionMetric(ctx, apply, err)
 		return nil, 0, err
@@ -2783,29 +3009,47 @@ func (s *Service) executeReleaseForApply(ctx context.Context, apply *storage.App
 	// already-latched. Only when no latch exists, or the last attempt failed
 	// (which does not latch, fail-closed), do we fall through to record/reset a
 	// pending request.
-	latched, err := s.releaseAlreadyLatched(ctx, apply)
+	latch, err := s.releaseLatch(ctx, apply)
 	if err != nil {
 		s.recordReleaseRejectionMetric(ctx, apply, err)
 		return nil, 0, err
 	}
-	if latched {
+	// The command can settle the release between the first read and this one,
+	// so a latch it completed is answered with its outcome, not as a repeat.
+	settled, err := latch.SettledByControlCommand(commandID)
+	if err != nil {
+		err = fmt.Errorf("check whether command %s settled the release latch for apply %s: %w", commandID, apply.ApplyIdentifier, err)
+		s.recordReleaseRejectionMetric(ctx, apply, err)
+		return nil, 0, err
+	}
+	if settled {
+		resp, httpStatus := s.settledReleaseResponse(apply, latch, commandID)
+		return resp, httpStatus, nil
+	}
+	if latch.ReleasesPausedRollout() {
 		resp, httpStatus := s.acceptedReleaseResponse(ctx, apply, caller,
 			"Release requested by user while release was already latched", "", http.StatusAccepted, releaseResponseStatusAlreadyRequested)
 		return resp, httpStatus, nil
 	}
 
-	controlReq, alreadyLatched, err := s.createControlRequest(ctx, apply, storage.ControlOperationRelease, caller, releaseControlRequestMetadata{})
+	controlReq, outcome, err := s.createControlRequest(ctx, apply, storage.ControlOperationRelease, caller, commandID, releaseControlRequestMetadata{})
 	if err != nil {
 		s.recordReleaseRejectionMetric(ctx, apply, err)
 		return nil, 0, err
 	}
+	// The command settled the release between the read above and the write.
+	if outcome == controlRequestSettledByCommand {
+		resp, httpStatus := s.settledReleaseResponse(apply, controlReq, commandID)
+		return resp, httpStatus, nil
+	}
 
-	// alreadyLatched here is the concurrent-first-request race: another caller
-	// created the pending release between our latch read and RequestPending.
+	// An already-pending outcome here is the concurrent-first-request race:
+	// another caller created the pending release between our latch read and
+	// the write.
 	logMessage := "Release requested by user"
 	httpStatus := http.StatusOK
 	status := ""
-	if alreadyLatched {
+	if outcome == controlRequestAlreadyPending {
 		logMessage = "Release requested by user while release was already latched"
 		httpStatus = http.StatusAccepted
 		status = releaseResponseStatusAlreadyRequested
@@ -2814,19 +3058,20 @@ func (s *Service) executeReleaseForApply(ctx context.Context, apply *storage.App
 	return resp, httpStatus, nil
 }
 
-// releaseAlreadyLatched reports whether a release request already holds the
-// paused rollout open (pending or completed). A failed or absent release does
-// not latch, so the caller records a fresh pending request.
-func (s *Service) releaseAlreadyLatched(ctx context.Context, apply *storage.Apply) (bool, error) {
+// releaseLatch returns the apply's release request, or nil when it has none.
+// The request holds the paused rollout open when it is pending or completed
+// (storage.ApplyControlRequest.ReleasesPausedRollout). A failed or absent
+// release does not latch, so the caller records a fresh pending request.
+func (s *Service) releaseLatch(ctx context.Context, apply *storage.Apply) (*storage.ApplyControlRequest, error) {
 	controlStore := s.storage.ControlRequests()
 	if controlStore == nil {
-		return false, fmt.Errorf("control request store is not available")
+		return nil, fmt.Errorf("control request store is not available")
 	}
 	existing, err := controlStore.GetByOperation(ctx, apply.ID, storage.ControlOperationRelease)
 	if err != nil {
-		return false, fmt.Errorf("load release latch for apply %s: %w", apply.ApplyIdentifier, err)
+		return nil, fmt.Errorf("load release latch for apply %s: %w", apply.ApplyIdentifier, err)
 	}
-	return existing.ReleasesPausedRollout(), nil
+	return existing, nil
 }
 
 // acceptedReleaseResponse records the accept metric, logs the control event,
@@ -2841,6 +3086,21 @@ func (s *Service) acceptedReleaseResponse(ctx context.Context, apply *storage.Ap
 		ErrorMessage: errorMessage,
 		Status:       status,
 	}, httpStatus
+}
+
+// settledReleaseResponse answers a re-send of a release command that already
+// settled the release with that outcome. It records no control event and wakes
+// no driver, since the operator asked once and that request already ran. A
+// release that failed is answered as not accepted, so the re-send reads as the
+// failure it was rather than as a release that will proceed.
+func (s *Service) settledReleaseResponse(apply *storage.Apply, settled *storage.ApplyControlRequest, commandID string) (*apitypes.ReleaseResponse, int) {
+	s.logger.Info("release command already settled; answering with its outcome instead of releasing again",
+		append(apply.LogAttrs(), "command_id", commandID, "request_status", settled.Status)...)
+	return &apitypes.ReleaseResponse{
+		Accepted:     settled.Status != storage.ControlRequestFailed,
+		ErrorMessage: releaseControlRequestErrorMessage(settled),
+		Status:       apitypes.ControlStatusAlreadyHandled,
+	}, http.StatusAccepted
 }
 
 func (s *Service) recordReleaseRejectionMetric(ctx context.Context, apply *storage.Apply, err error) {

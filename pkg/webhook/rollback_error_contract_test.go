@@ -189,7 +189,7 @@ type rollbackTestLockStore struct {
 
 	acquireCalls int
 	releaseCalls int
-	// released is set by Release and read from the fake GitHub server's
+	// released is set by ReleaseIfPendingPlanID and read from the fake GitHub server's
 	// goroutine, which checks whether the lock was released before a GitHub
 	// read.
 	released atomic.Bool
@@ -208,11 +208,11 @@ func (s *rollbackTestLockStore) Acquire(_ context.Context, _ *storage.Lock) erro
 	return s.acquireErr
 }
 
-func (s *rollbackTestLockStore) Release(ctx context.Context, _, _, _ string) error {
+func (s *rollbackTestLockStore) ReleaseIfPendingPlanID(ctx context.Context, _, _, _, _ string) (bool, error) {
 	s.releaseCalls++
 	s.released.Store(true)
 	s.releaseCtxErr = ctx.Err()
-	return s.releaseErr
+	return s.releaseErr == nil, s.releaseErr
 }
 
 // completedSourceApply is a rollback source apply that passes every guardrail:
@@ -238,7 +238,13 @@ func capturedSourcePlan() *storage.Plan {
 		ID:             10,
 		PlanIdentifier: "plan-source",
 		Namespaces: map[string]*storage.NamespacePlanData{
-			"default": {OriginalFilesCaptured: true},
+			"default": {
+				OriginalFilesCaptured: true,
+				Tables: []storage.TableChange{{
+					Namespace: "default", Table: "users", Operation: "alter",
+					DDL: "ALTER TABLE `users` ADD INDEX `idx_email` (`email`)",
+				}},
+			},
 		},
 	}
 }
@@ -280,6 +286,15 @@ type rollbackPlanTernClient struct {
 
 func (c *rollbackPlanTernClient) Plan(context.Context, *ternv1.PlanRequest) (*ternv1.PlanResponse, error) {
 	return c.planResp, c.planErr
+}
+
+// PlanDiff answers the rollback's diff with the same changes as its plan, as
+// an engine plans one request the same way through either call.
+func (c *rollbackPlanTernClient) PlanDiff(context.Context, *ternv1.PlanRequest) (*ternv1.PlanDiffResponse, error) {
+	if c.planErr != nil {
+		return nil, c.planErr
+	}
+	return &ternv1.PlanDiffResponse{Changes: c.planResp.GetChanges(), Shards: c.planResp.GetShards()}, nil
 }
 
 func (c *rollbackPlanTernClient) IsRemote() bool { return true }
@@ -560,6 +575,108 @@ func TestRollbackCommandCoreTransientFailuresAreRetryable(t *testing.T) {
 		assert.NotContains(t, body, "connection refused")
 		assert.NotContains(t, body, "Raw error")
 	})
+}
+
+// Under the durable driver a retryable exit posts nothing: the driver re-drives
+// the command and posts the one terminal answer itself if every attempt fails,
+// so a comment from each attempt would repeat on the PR. Every retryable site
+// that posts a comment under synchronous handling is covered here.
+func TestRollbackCommandCoreWithholdsRetryableCommentsUnderDurableDriver(t *testing.T) {
+	sourceApply := func() *rollbackTestApplyStore { return &rollbackTestApplyStore{apply: completedSourceApply()} }
+	sourceTasks := func() *rollbackTestTaskStore {
+		return &rollbackTestTaskStore{tasks: []*storage.Task{latestCompletedSourceTask()}}
+	}
+	unavailable := func() tern.Client {
+		return &rollbackPlanTernClient{planErr: grpcstatus.Error(grpccodes.Unavailable, "connection refused")}
+	}
+	tests := []struct {
+		name    string
+		storage func() storage.Storage
+		// tern serves the source apply's remote deployment; nil keeps the
+		// plan local.
+		tern func() tern.Client
+	}{
+		{name: "storage not configured", storage: func() storage.Storage { return nil }},
+		{name: "apply store not configured", storage: func() storage.Storage { return &rollbackTestStorage{} }},
+		{name: "apply lookup failure", storage: func() storage.Storage {
+			return &rollbackTestStorage{applies: &rollbackTestApplyStore{err: errors.New("storage read failed")}}
+		}},
+		{name: "source plan read failure", storage: func() storage.Storage {
+			return &rollbackTestStorage{applies: sourceApply(), plans: &rollbackTestPlanStore{err: errors.New("storage read failed")}, tasks: &rollbackTestTaskStore{}}
+		}},
+		{name: "lock store not configured", storage: func() storage.Storage { return validRollbackStorage(nil) }},
+		{name: "revalidation failure after lock acquisition", storage: func() storage.Storage {
+			return &rollbackTestStorage{applies: sourceApply(), plans: &rollbackFlakyPlanStore{plan: capturedSourcePlan(), failAfter: 1}, tasks: sourceTasks(), locks: &rollbackTestLockStore{}}
+		}},
+		{name: "rollback plan source read failure", storage: func() storage.Storage {
+			return &rollbackTestStorage{applies: sourceApply(), plans: &rollbackFlakyPlanStore{plan: capturedSourcePlan(), failAfter: 2}, tasks: sourceTasks(), locks: &rollbackTestLockStore{}}
+		}},
+		{name: "lock status read failure", storage: func() storage.Storage {
+			return validRollbackStorage(&rollbackTestLockStore{getErr: errors.New("storage read failed")})
+		}},
+		{name: "lock acquire failure", storage: func() storage.Storage {
+			return validRollbackStorage(&rollbackTestLockStore{acquireErr: errors.New("storage write failed")})
+		}},
+		{name: "remote plan unavailability", tern: unavailable, storage: func() storage.Storage {
+			return remotePlanRollbackStorage(&rollbackTestLockStore{})
+		}},
+		{name: "plan pin failure", tern: rollbackPlanWithOneChange, storage: func() storage.Storage {
+			st := remotePlanRollbackStorage(&pinFailsLockStore{rollbackTestLockStore: &rollbackTestLockStore{}})
+			st.plans = &planStoringPlanStore{rollbackTestPlanStore: st.plans.(*rollbackTestPlanStore)}
+			return st
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client, mux := setupGitHubServer(t)
+			comments := recordComments(t, mux)
+			h := unlockTestHandler(t, tt.storage(), ghclient.NewInstallationClient(client, testLogger()))
+			if tt.tern != nil {
+				h.service.RegisterTernClient("tenant-a", "staging", tt.tern())
+			}
+			command := rollbackCommand()
+			command.SuppressRetryComments = true
+
+			retry, err := h.rollbackCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "testuser", command)
+
+			require.Error(t, err)
+			assert.True(t, retry, "the exit must stay retryable for the durable driver")
+			assert.Empty(t, comments, "a retryable exit under the durable driver must not post a comment")
+		})
+	}
+}
+
+// pinFailsLockStore takes the command's lock on the first Acquire and fails
+// the second, which pins the rollback plan, with a transient storage error.
+type pinFailsLockStore struct {
+	*rollbackTestLockStore
+}
+
+func (s *pinFailsLockStore) Acquire(ctx context.Context, lock *storage.Lock) error {
+	if err := s.rollbackTestLockStore.Acquire(ctx, lock); err != nil {
+		return err
+	}
+	if s.acquireCalls > 1 {
+		return errors.New("storage write failed")
+	}
+	return nil
+}
+
+// rollbackPlanWithOneChange is a remote deployment that returns a rollback
+// plan dropping one index, so the command reaches the pin.
+func rollbackPlanWithOneChange() tern.Client {
+	return &rollbackPlanTernClient{planResp: &ternv1.PlanResponse{
+		PlanId: "plan-rollback",
+		Changes: []*ternv1.SchemaChange{{
+			Namespace: "default",
+			TableChanges: []*ternv1.TableChange{{
+				Namespace:  "default",
+				TableName:  "users",
+				Ddl:        "ALTER TABLE `users` DROP INDEX `idx_email`",
+				ChangeType: ternv1.ChangeType_CHANGE_TYPE_ALTER,
+			}},
+		}},
+	}}
 }
 
 // Terminal outcomes are the command's answer — a missing apply ID, an apply
@@ -889,8 +1006,10 @@ func TestRollbackCommandCoreTerminalDispositions(t *testing.T) {
 			wantText: "To undo `apply-123`, open a PR that only adds or toggles a `# nonce` comment line",
 		},
 		{
-			name:     "PR state unreadable",
-			serve:    func(*http.ServeMux, func() bool, *testing.T) {},
+			name: "PR state unreadable",
+			serve: func(mux *http.ServeMux, released func() bool, t *testing.T) {
+				servePullRequestUnreadableAfterGate(t, mux, released)
+			},
 			wantText: "- If it closed without merging, open a PR that only adds or toggles a `# nonce` comment line",
 		},
 	} {
@@ -968,12 +1087,35 @@ func TestRollbackCommandCoreTerminalDispositions(t *testing.T) {
 	})
 }
 
-// servePullRequestState serves PR #1 in the given GitHub state; a merged PR is
-// reported as closed with merged set.
+// servePullRequestState serves PR #1 to the rollback command's two reads. The
+// first is the merged-PR gate, which runs before any lock is taken and sees an
+// open PR. The second is the remedy read, which runs after the lock release and
+// sees the given state; a merged PR is reported as closed with merged set.
 func servePullRequestState(t *testing.T, mux *http.ServeMux, prState string, merged bool, lockReleased func() bool) {
-	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
-		assert.True(t, lockReleased(), "the lock must be released before the PR state is read")
+	servePullRequestAfterGate(t, mux, lockReleased, func(w http.ResponseWriter) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{State: &prState, Merged: &merged})
+	})
+}
+
+// servePullRequestUnreadableAfterGate serves an open PR to the merged-PR gate
+// and fails the remedy read that follows the lock release.
+func servePullRequestUnreadableAfterGate(t *testing.T, mux *http.ServeMux, lockReleased func() bool) {
+	servePullRequestAfterGate(t, mux, lockReleased, func(w http.ResponseWriter) {
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+}
+
+func servePullRequestAfterGate(t *testing.T, mux *http.ServeMux, lockReleased func() bool, remedyRead func(w http.ResponseWriter)) {
+	var reads atomic.Int32
+	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
+		if reads.Add(1) == 1 {
+			assert.False(t, lockReleased(), "the merged-PR gate must read the PR before the command takes any lock")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"number":1,"state":"open","merged":false}`))
+			return
+		}
+		assert.True(t, lockReleased(), "the lock must be released before the PR state is read for the remedy")
+		remedyRead(w)
 	})
 }

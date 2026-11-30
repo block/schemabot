@@ -241,7 +241,7 @@ func (h *Handler) checkReviewGate(ctx context.Context, client *ghclient.Installa
 		headSHA:           headSHA,
 		inputPaths:        reviewGateInputPaths(schema),
 		dialect:           schemadialect.DialectForDatabaseType(schema.Type),
-		compareStatements: h.statementComparerFor(repo, pr, database, environment, schema.Type),
+		compareStatements: h.statementComparerFor(repo, pr, database, environment, schema.Type, schemaPath),
 		verdicts:          make(map[string]approvalVerdict),
 	}
 	var changedApprovers, changedPaths, changedBasePaths, uncomparedApprovers, unauthorizedApprovers, unauthorizedEarlierApprovers, commandAppApprovers []string
@@ -401,7 +401,7 @@ type approvalCoverage struct {
 // primary target runs each version on a scratch schema and compares what it
 // built (see targetStatementComparer); a target that cannot answer within the
 // evaluation's budget leaves the file changed.
-func (h *Handler) statementComparerFor(repo string, pr int, database, environment, databaseType string) ghclient.SchemaFileChangeComparer {
+func (h *Handler) statementComparerFor(repo string, pr int, database, environment, databaseType, schemaPath string) ghclient.SchemaFileChangeComparer {
 	switch schemadialect.DialectForDatabaseType(databaseType) {
 	case schemadialect.DialectMySQL:
 		hasVSchema := strings.EqualFold(databaseType, storage.DatabaseTypeVitess)
@@ -420,7 +420,7 @@ func (h *Handler) statementComparerFor(repo string, pr int, database, environmen
 				"repo", repo, "pr", pr, "database", database, "environment", environment)
 			return nil
 		}
-		return h.newTargetStatementComparer(repo, pr, database, environment).compare
+		return h.newTargetStatementComparer(repo, pr, database, environment, schemaPath).compare
 	default:
 		return nil
 	}

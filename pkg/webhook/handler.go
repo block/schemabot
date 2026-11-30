@@ -30,6 +30,7 @@ import (
 	"github.com/block/schemabot/pkg/metrics"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
 // defaultAppName is the synthetic App name used when SchemaBot runs against
@@ -148,10 +149,6 @@ type Handler struct {
 	// configured. Set by WithInsecureSkipSignatureVerification.
 	insecureSkipSignatureVerification bool
 
-	// unsignedDeliveryWarnOnce limits the "signature verification skipped"
-	// warning to one log line per Handler rather than one per delivery.
-	unsignedDeliveryWarnOnce sync.Once
-
 	durableWebhookDispatch      bool
 	durableWebhookDriverCount   int
 	durableWebhookPollInterval  time.Duration
@@ -222,6 +219,28 @@ type Handler struct {
 	// before it plans. Zero dispatches synchronize deliveries immediately.
 	synchronizeQuietPeriod time.Duration
 
+	// Merge gate processor lifecycle (see merge_gate.go). The intervals
+	// have package defaults set at construction; tests override them directly.
+	mergeGatePollInterval  time.Duration
+	mergeGateLeaseDuration time.Duration
+	mergeGateSweepLookback time.Duration
+	// mergeGateSweepFloorCandidate is the sweep floor this server stores when
+	// it finds none: the time the handler was built. The server builds the
+	// handler before its operator starts, so every apply this server completes
+	// completes at or after it, however many passes it takes to store it.
+	mergeGateSweepFloorCandidate time.Time
+	mergeGateMu                  sync.Mutex
+	mergeGateStop                chan struct{}
+	mergeGateCancel              context.CancelFunc
+	mergeGateWg                  sync.WaitGroup
+	// mergeGateKick wakes the driver to run a pass now instead of waiting
+	// for the next poll tick; buffered so one pending kick coalesces any
+	// number of concurrent recordings.
+	mergeGateKick chan struct{}
+	// mergeGatePRChanges remembers which databases each PR head changes, so
+	// merge gate fan-outs discover a sibling's files once per head.
+	mergeGatePRChanges *prChangesCache
+
 	logger                     *slog.Logger
 	priorEnvCheckMaxAttempts   int
 	priorEnvCheckRetryInterval time.Duration
@@ -281,8 +300,7 @@ func WithPreviousRepoWebhookSecret(secret []byte) HandlerOption {
 // accept unsigned deliveries when no webhook secret is configured. It is for
 // tests and local harnesses only; a deployment that receives deliveries from
 // GitHub must configure a webhook secret instead. Without a secret and without
-// this option, the handler still accepts unsigned deliveries today and logs a
-// warning, and a future release will refuse them.
+// this option, the handler refuses every delivery.
 func WithInsecureSkipSignatureVerification() HandlerOption {
 	return func(h *Handler) {
 		h.insecureSkipSignatureVerification = true
@@ -409,22 +427,28 @@ func NewHandlerWithClientSet(service *api.Service, ghClients github.ClientSet, w
 // for legacy single-secret behavior (used internally by NewHandler).
 func NewHandlerWithDispatch(service *api.Service, ghClients github.ClientSet, webhookSecretsByApp map[string][]byte, webhookAppByID map[int64]string, logger *slog.Logger, opts ...HandlerOption) *Handler {
 	h := &Handler{
-		service:                     service,
-		ghClients:                   ghClients,
-		webhookSecretsByApp:         maps.Clone(webhookSecretsByApp),
-		webhookAppByID:              maps.Clone(webhookAppByID),
-		logger:                      logger,
-		durableWebhookPollInterval:  defaultDurableWebhookPollInterval,
-		durableWebhookLeaseDuration: defaultDurableWebhookLeaseDuration,
-		webhookReconcileInterval:    defaultWebhookReconcileInterval,
-		webhookReconcileLookback:    defaultWebhookReconcileLookback,
-		webhookReconcileGrace:       defaultWebhookReconcileGrace,
-		webhookReconcileMaxPages:    defaultWebhookReconcileMaxPages,
-		webhookReconcileScanClaim:   defaultWebhookReconcileScanClaim,
-		checkSuiteRecoveryGrace:     defaultCheckSuiteRecoveryGrace,
-		priorEnvCheckMaxAttempts:    defaultPriorEnvCheckMaxAttempts,
-		priorEnvCheckRetryInterval:  defaultPriorEnvCheckRetryInterval,
-		shardedPlans:                newShardedPlanCache(),
+		service:                      service,
+		ghClients:                    ghClients,
+		webhookSecretsByApp:          maps.Clone(webhookSecretsByApp),
+		webhookAppByID:               maps.Clone(webhookAppByID),
+		logger:                       logger,
+		durableWebhookPollInterval:   defaultDurableWebhookPollInterval,
+		durableWebhookLeaseDuration:  defaultDurableWebhookLeaseDuration,
+		webhookReconcileInterval:     defaultWebhookReconcileInterval,
+		webhookReconcileLookback:     defaultWebhookReconcileLookback,
+		webhookReconcileGrace:        defaultWebhookReconcileGrace,
+		webhookReconcileMaxPages:     defaultWebhookReconcileMaxPages,
+		mergeGatePollInterval:        defaultMergeGatePollInterval,
+		mergeGateLeaseDuration:       defaultMergeGateLeaseDuration,
+		mergeGateSweepLookback:       defaultMergeGateSweepLookback,
+		mergeGateSweepFloorCandidate: time.Now().UTC().Truncate(time.Second),
+		mergeGateKick:                make(chan struct{}, 1),
+		mergeGatePRChanges:           newPRChangesCache(),
+		webhookReconcileScanClaim:    defaultWebhookReconcileScanClaim,
+		checkSuiteRecoveryGrace:      defaultCheckSuiteRecoveryGrace,
+		priorEnvCheckMaxAttempts:     defaultPriorEnvCheckMaxAttempts,
+		priorEnvCheckRetryInterval:   defaultPriorEnvCheckRetryInterval,
+		shardedPlans:                 newShardedPlanCache(),
 	}
 	for _, opt := range opts {
 		opt(h)
@@ -518,6 +542,12 @@ func NewHandlerWithDispatch(service *api.Service, ghClients github.ClientSet, we
 			obs.OnTerminal(apply, tasks)
 			return nil
 		}
+
+		// Wake the merge gate processor as soon as a drive tail records a
+		// request, so sibling PR checks re-plan without waiting for the next
+		// poll tick. The durable request row stays the source of truth: a
+		// kick lost to a pod boundary only costs poll latency.
+		service.OnMergeGateRecorded = h.KickMergeGate
 	}
 
 	return h
@@ -655,8 +685,10 @@ func applyCheckLogFields(a *storage.Apply, logCtx string) func() []any {
 // re-plan is owed; prInfo is nil when the head could not be read and the
 // publish fell back to the apply's own commit. ownedOnly skips the publish when
 // the stored check state belongs to another apply. published is false when
-// nothing was published.
+// nothing was published. The outcome publishes even when the PR closes while
+// it is being published, since it reports what the apply did (MG-11).
 func (h *Handler) publishApplyAggregate(ctx context.Context, a *storage.Apply, fields func() []any, ownedOnly bool) (checkRecord *storage.Check, prInfo *github.PullRequestInfo, published bool) {
+	ctx = withApplyOutcomePublication(ctx)
 	ghInstClient, err := h.clientForRepo(a.Repository, a.InstallationID)
 	if err != nil {
 		h.logger.Warn("observer: aggregate check not refreshed for apply; cannot resolve GitHub App client",
@@ -675,8 +707,11 @@ func (h *Handler) publishApplyAggregate(ctx context.Context, a *storage.Apply, f
 		return nil, nil, false
 	}
 	if ownedOnly && checkRecord.ApplyID != a.ID {
-		h.logger.Debug("observer: skipping aggregate check update, another apply owns the stored check state",
-			append(fields(), "check_apply_id", checkRecord.ApplyID)...)
+		// Naming the owner costs a lookup, so it is paid only when the line is kept.
+		if h.logger.Enabled(ctx, slog.LevelDebug) {
+			h.logger.Debug("observer: skipping aggregate check update, another apply owns the stored check state",
+				append(fields(), "check_apply_id", h.checkOwnerApplyID(ctx, checkRecord, nil))...)
+		}
 		return nil, nil, false
 	}
 	// The stored row names the commit the apply started on. Which commit
@@ -758,7 +793,7 @@ func (h *Handler) replanAfterTerminalApply(a *storage.Apply, check *storage.Chec
 		"environment", a.Environment,
 		"check_head_sha", check.HeadSHA,
 		"head_sha", prInfo.HeadSHA,
-		"check_apply_id", check.ApplyID,
+		"check_apply_id", h.checkOwnerApplyID(context.Background(), check, []*storage.Apply{a}),
 		"check_conclusion", check.Conclusion,
 		"pr_state", prInfo.State,
 	}
@@ -787,13 +822,73 @@ func (h *Handler) replanAfterTerminalApply(a *storage.Apply, check *storage.Chec
 	h.logger.Info("re-planning after a terminal apply: the PR head moved while the apply held its check, so no plan result covers the current commit",
 		logFields...)
 	h.goSafe(a.Repository, a.PullRequest, a.InstallationID, "", func() {
-		// System-triggered: no actor to authorize, and no new comment while the
-		// visible plan comment still matches the outcome — the operator asked
-		// for an apply, not for a plan. The stored check state it writes is the
-		// whole point. It re-plans the one database the settled apply held the
-		// check for.
-		h.handleMultiEnvPlan(a.Repository, a.PullRequest, a.Database, tenant, a.InstallationID, "", true, 1, false, 0, nil, admission)
+		// System-triggered: no actor to authorize. The stored check state it
+		// writes is the whole point, and the plan comment posts only when the
+		// push changed what the PR plans. It re-plans the one database the
+		// settled apply held the check for.
+		postPlanComment := h.replanPostsPlanComment(context.Background(), a, prInfo.HeadSHA)
+		h.handleMultiEnvPlan(a.Repository, a.PullRequest, a.Database, tenant, a.InstallationID, "", true, 1, postPlanComment, 0, nil, admission)
 	})
+}
+
+// replanPostsPlanComment reports whether the re-plan after a terminal apply
+// posts its plan comment.
+//
+// It compares the new head with the commit the PR's visible plan comment
+// rendered. That is usually the commit the apply started on, but a push during
+// the apply that changed schema inputs has already posted a comment for its own
+// head, even though the ownership guard kept its result out of the stored
+// check state. A visible comment that already rendered the head, or one whose
+// commit differs from the head only in files that are not schema inputs, stays:
+// the operator asked for an apply, not for a plan. A push that changed schema
+// inputs since that comment leaves the head planning something no comment has
+// shown, such as dropping an index the apply just built, so the re-plan posts.
+// When the visible comment or the range cannot be resolved it posts, so the PR
+// never keeps a comment that may no longer describe what it plans.
+func (h *Handler) replanPostsPlanComment(ctx context.Context, a *storage.Apply, headSHA string) bool {
+	logFields := append(a.LogAttrs(), "head_sha", headSHA)
+	visible, err := h.visiblePlanComment(ctx, a.Repository, a.PullRequest, a.Database, a.DatabaseType)
+	if err != nil {
+		h.logger.Warn("re-plan after terminal apply will post its plan comment because the visible plan comment could not be resolved",
+			append(logFields, "error", err)...)
+		return true
+	}
+	if visible == nil {
+		h.logger.Info("re-plan after terminal apply will post its plan comment because no visible plan comment is tracked",
+			logFields...)
+		return true
+	}
+	if visible.HeadSHA == "" {
+		h.logger.Info("re-plan after terminal apply will post its plan comment because the visible plan comment has no recorded head SHA",
+			logFields...)
+		return true
+	}
+	logFields = append(logFields, "plan_head_sha", visible.HeadSHA)
+	if visible.HeadSHA == headSHA {
+		h.logger.Info("re-plan after terminal apply keeps the visible plan comment while its outcome matches, because that comment already rendered the head",
+			logFields...)
+		return false
+	}
+	client, err := h.clientForRepo(a.Repository, a.InstallationID)
+	if err != nil {
+		h.logger.Warn("re-plan after terminal apply will post its plan comment because no GitHub client could compare the push",
+			append(logFields, "error", err)...)
+		return true
+	}
+	files, err := client.FetchChangedFilesBetween(ctx, a.Repository, visible.HeadSHA, headSHA)
+	if err != nil {
+		h.logger.Warn("re-plan after terminal apply will post its plan comment because the files changed since the visible plan comment could not be compared",
+			append(logFields, "error", err)...)
+		return true
+	}
+	if github.HasSchemaInputFiles(files) {
+		h.logger.Info("re-plan after terminal apply will post its plan comment because schema inputs changed since the visible plan comment",
+			logFields...)
+		return true
+	}
+	h.logger.Info("re-plan after terminal apply keeps the visible plan comment while its outcome matches, because no schema input changed since that comment",
+		logFields...)
+	return false
 }
 
 // replanOwedAfterTerminalApply reports whether a settled apply leaves the PR
@@ -1047,8 +1142,10 @@ func (h *Handler) ReconcileMissingSummaryComments(ctx context.Context) {
 		view := h.shardedPlans.resolve(ctx, h.service.Storage(), apply, ops)
 		stoppedByFreeze := h.service.StoppedByFreeze(ctx, apply)
 		rejections := loadControlRejections(ctx, h.service.Storage(), h.logger, apply)
+		leftConstraints := templates.RenderLeftConstraints(api.LeftConstraints(ctx, h.service.Storage(), h.logger, apply), namesDeployments(ops, err))
 		renderBody := func(apply *storage.Apply) string {
 			body := formatApplySummaryComment(apply, ops, released, tasks, display, nil, view, h.deploymentTenant(), h.cliName(), stoppedByFreeze)
+			body += leftConstraintsSection(leftConstraints, h.logger, apply, body)
 			return body + renderControlRejections(rejections, h.logger, apply, body)
 		}
 		summaryBody := summaryWithFailureLogs(ctx, h.service.Storage(), h.engineLogReader(), h.logger, apply, renderBody)
@@ -1233,6 +1330,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		"repo", repo)
 
 	metricApp := metricAppName(appName)
+	// The ownership check above does not run for repository-level webhooks and
+	// passes every repository when no apps are configured, so a delivery from
+	// an unmanaged repository can still reach the statuses recorded below.
+	metricRepo := h.metricRepo(repo)
 
 	// Repo-level webhook deliveries carry no installation id in the payload, so
 	// resolve the shared App's installation for the repo and stash it on the
@@ -1261,7 +1362,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if sw.statusCode() >= http.StatusInternalServerError {
 			return
 		}
-		metrics.RecordWebhookEvent(ctx, metricApp, eventType, action, repo, "processed")
+		metrics.RecordWebhookEvent(ctx, metricApp, eventType, action, metricRepo, "processed")
 	}
 	switch eventType {
 	case "issue_comment":
@@ -1293,7 +1394,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.writeJSON(w, http.StatusOK, map[string]string{
 			"message": fmt.Sprintf("event type '%s' ignored", eventType),
 		})
-		metrics.RecordWebhookEvent(ctx, metricApp, eventType, action, repo, "ignored")
+		metrics.RecordWebhookEvent(ctx, metricApp, eventType, action, metricRepo, "ignored")
 	}
 }
 
@@ -1356,18 +1457,12 @@ func (h *Handler) authenticateWebhook(r *http.Request, body []byte) (appName str
 	// Legacy single-App mode.
 	secret := h.webhookSecretsByApp[defaultAppName]
 	if len(secret) == 0 {
-		// No secret configured — preserve historical behaviour and skip
-		// signature verification entirely. The explicit opt-in skips silently;
-		// without it the handler warns once, since an embedder that built the
-		// handler with an unset secret is accepting forged deliveries.
+		// Without a secret nothing can prove a delivery came from GitHub, so
+		// the delivery is refused (AZ-13), the same answer multi-App mode gives
+		// an App with no secret. Only an explicit opt-in, for tests and local
+		// harnesses, accepts deliveries unsigned.
 		if !h.insecureSkipSignatureVerification {
-			h.unsignedDeliveryWarnOnce.Do(func() {
-				h.logger.Warn("webhook signature verification is skipped because no webhook secret is configured; "+
-					"set the webhook secret or pass WithInsecureSkipSignatureVerification to the webhook handler, "+
-					"as a future release will refuse unsigned deliveries",
-					"delivery_id", r.Header.Get(headerDeliveryID),
-					"event", r.Header.Get("X-GitHub-Event"))
-			})
+			return defaultAppName, 0, "missing_webhook_secret", false
 		}
 		return defaultAppName, 0, "", true
 	}
@@ -1496,6 +1591,19 @@ func (h *Handler) shouldRunPassingAggregateChecks(ctx context.Context, repo, ope
 // resolution for repos this deployment does not manage.
 func (h *Handler) isRepoAllowed(repo string) bool {
 	return h.service == nil || h.service.Config().IsRepoAllowed(repo)
+}
+
+// metricRepo returns the repository to record on
+// schemabot.webhook.events_total: the repository itself when this deployment
+// manages it, and "" when it does not. Any repository that installs the App
+// can deliver, so recording an unmanaged repository's name would add a series
+// for every repository that sends one; the delivery's log line names it
+// instead.
+func (h *Handler) metricRepo(repo string) string {
+	if repo == "" || !h.isRepoAllowed(repo) {
+		return ""
+	}
+	return repo
 }
 
 // resolveRepoWebhookInstallation resolves the shared App's installation id for

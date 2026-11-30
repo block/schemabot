@@ -62,6 +62,11 @@ func (m WatchModel) progressSections() (string, string) {
 	copy(tables, m.tables)
 	sortTablesByProgress(tables)
 
+	var shardFailureCallout string
+	if m.sharded {
+		shardFailureCallout = templates.ShardFailureCallout(m.state, m.operations, m.tables, m.released)
+	}
+
 	// Check if effectively stopped (any table is stopped means the whole apply is stopped)
 	effectivelyStopped := m.isEffectivelyStopped()
 	if effectivelyStopped {
@@ -136,6 +141,10 @@ func (m WatchModel) progressSections() (string, string) {
 		if note := templates.ShardedStoppedAtCutoverNote(m.state, m.operations, m.tables, m.released); note != "" {
 			fmt.Fprintf(&b, "  ⏹️ %s\n", note)
 		}
+		// The grouped failure callout, as `progress --no-watch` and the PR
+		// comment show it. It stands in for the apply's error, which names
+		// only the first failed shard.
+		b.WriteString(shardFailureCallout)
 	}
 
 	// Keep the PlanetScale deploy request link visible throughout the apply,
@@ -165,16 +174,18 @@ func (m WatchModel) progressSections() (string, string) {
 		f.WriteString("\n")
 	case state.IsState(m.state, state.Apply.Failed):
 		f.WriteString("\n\n")
-		if m.errorMsg != "" {
+		if m.errorMsg != "" && shardFailureCallout == "" {
 			errStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("9"))
 			f.WriteString(errStyle.Render("Error: "+m.errorMsg) + "\n\n")
 		}
 		f.WriteString(templates.FormatApplyFailed())
 		f.WriteString("\n")
+		m.writeLeftConstraints(&f, false)
 	case state.IsState(m.state, state.Apply.Cancelled):
 		f.WriteString("\n\n")
 		f.WriteString("🚫 Schema change cancelled.\n")
 		f.WriteString("The deploy request has been cancelled. Start a new apply to retry.\n")
+		m.writeLeftConstraints(&f, false)
 	case state.IsState(m.state, state.Apply.Reverted):
 		f.WriteString("\n\n")
 		f.WriteString("↩️ Schema change reverted.\n")
@@ -187,7 +198,7 @@ func (m WatchModel) progressSections() (string, string) {
 		if state.IsState(m.state, state.Apply.SkippingRevert) || m.skipRevertTriggered || (m.metadata != nil && m.metadata["revert_skipped"] == "true") {
 			elapsed := ""
 			if !m.skipRevertAt.IsZero() {
-				elapsed = fmt.Sprintf(" (%ds)", int(time.Since(m.skipRevertAt).Seconds()))
+				elapsed = " (" + ui.FormatHumanDuration(time.Since(m.skipRevertAt)) + ")"
 			}
 			f.WriteString(m.spinner.View() + "Finalizing — closing revert window..." + elapsed + "\n")
 		} else {
@@ -196,7 +207,7 @@ func (m WatchModel) progressSections() (string, string) {
 		}
 	case effectivelyStopped:
 		f.WriteString("\n\n")
-		if m.errorMsg != "" {
+		if m.errorMsg != "" && shardFailureCallout == "" {
 			errStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("9"))
 			f.WriteString(errStyle.Render("Error: "+m.errorMsg) + "\n\n")
 		}
@@ -266,6 +277,9 @@ func (m WatchModel) progressSections() (string, string) {
 		f.WriteString("\n\n")
 		f.WriteString(m.formatFooter())
 		f.WriteString("\n")
+		if m.sharded && templates.ShardFailedWhileRunning(m.state, m.operations, m.tables, m.released) {
+			f.WriteString(m.wrapToWindow(presentation.RetryOnceSettledNote) + "\n")
+		}
 	case state.IsSetupPhase(m.state):
 		f.WriteString("\n\n")
 		dimStyle := lipgloss.NewStyle().Faint(true)
@@ -408,7 +422,7 @@ func (m WatchModel) elapsed() string {
 	if d < 3*time.Second {
 		return ""
 	}
-	return fmt.Sprintf(" (%s)", d)
+	return " (" + ui.FormatHumanDuration(d) + ")"
 }
 
 // detachedView returns the message shown when user detaches.
@@ -437,4 +451,17 @@ func (m WatchModel) detachedView() string {
 		fmt.Fprintf(&b, "Find apply:  %s\n", cliname.Command("status", "-d", m.database, "-e", m.environment))
 	}
 	return b.String()
+}
+
+// writeLeftConstraints writes each constraint a cancelled schema change
+// added and could not remove, wrapped to the window. A failed apply can leave
+// one too, when a halt cancels a sibling's schema change on the same target. nameDeployment names
+// each constraint's deployment, for an apply that ran on more than one.
+func (m WatchModel) writeLeftConstraints(b *strings.Builder, nameDeployment bool) {
+	for _, notice := range templates.LeftConstraintsText(m.leftConstraints, nameDeployment) {
+		b.WriteString("\n")
+		for line := range strings.SplitSeq(notice, "\n") {
+			b.WriteString(m.wrapToWindow(line) + "\n")
+		}
+	}
 }

@@ -48,7 +48,7 @@ func TestE2EMultiEnvPlanListsRemotelyRefusedStatements(t *testing.T) {
 
 	comment := p.comment(t, "schemabot plan")
 
-	assert.Contains(t, comment, "SchemaBot can't plan 2 statements in the schema files:")
+	assert.Contains(t, comment, "SchemaBot can't plan the schema files. Fix these 2 problems:")
 	assert.Contains(t, comment, "**`ns_0/orders.sql`, line 6:** Comments are not managed. Set the comment on the database directly.\n```sql\nCOMMENT ON TABLE orders IS 'Orders placed'\n```")
 	assert.Contains(t, comment, "**`ns_1/orders.sql`, line 9:** Triggers are not managed.\n```sql\nCREATE TRIGGER orders_touch BEFORE UPDATE ON orders …\n```")
 	assert.Contains(t, comment, "**Production** plans once these statements change. Fix them in the schema files and push a commit.")
@@ -75,7 +75,7 @@ func TestE2ESingleEnvPlanListsRemotelyRefusedStatements(t *testing.T) {
 
 	comment := p.comment(t, "schemabot plan -e production")
 
-	assert.Contains(t, comment, "SchemaBot can't plan 2 statements in the schema files:")
+	assert.Contains(t, comment, "SchemaBot can't plan the schema files. Fix these 2 problems:")
 	assert.Contains(t, comment, "**`ns_0/orders.sql`, line 6:** Comments are not managed. Set the comment on the database directly.\n```sql\nCOMMENT ON TABLE orders IS 'Orders placed'\n```")
 	assert.Contains(t, comment, "**`ns_1/orders.sql`, line 9:** Triggers are not managed.")
 	assert.Contains(t, comment, "The plan runs once these statements change. Fix them in the schema files and push a commit.")

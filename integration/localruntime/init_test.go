@@ -118,6 +118,11 @@ func TestInitEngines(t *testing.T) {
 				require.NotEmpty(t, result.PlanID)
 				require.Equal(t, 1, result.Tables)
 			}
+			// A real project's schemabot.yaml is shared with a team, so init
+			// names no profile in it: the profile belongs to this machine.
+			writtenConfig, err := os.ReadFile(filepath.Join(root, "schemabot.yaml"))
+			require.NoError(t, err)
+			require.NotContains(t, string(writtenConfig), "profile:")
 			// A normal invocation resolves the saved connection after init exits.
 			output, err = run("plan", "--profile", "project", "-e", "development", "-s", root, "--json")
 			require.NoError(t, err, string(output))

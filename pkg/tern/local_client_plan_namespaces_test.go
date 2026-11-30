@@ -428,7 +428,7 @@ func TestPlanResultToProtoChangesKeepsNonShardedStatementOrder(t *testing.T) {
 // TestNamespacesFromEngineChangesKeepsRollbackBlockers verifies a plan the
 // local client stores keeps the tables that kept its rollback baseline from
 // being captured, so a stored PostgreSQL plan read back later still names the
-// table with a NOT VALID foreign key and why the apply cannot be rolled back.
+// table that holds both row security and a foreign key and why the apply cannot be rolled back.
 func TestNamespacesFromEngineChangesKeepsRollbackBlockers(t *testing.T) {
 	client := planNamespacesTestClient()
 	namespaces, _ := client.namespacesFromEngineChanges([]engine.SchemaChange{{
@@ -439,15 +439,15 @@ func TestNamespacesFromEngineChangesKeepsRollbackBlockers(t *testing.T) {
 			Operation: ddl.StatementAlterTable,
 		}},
 		RollbackBlockers: []engine.RollbackBlocker{{
-			Table:  "orders",
-			Reason: "holds a foreign key added NOT VALID, which a schema file cannot declare",
+			Table:  "documents",
+			Reason: "foreign keys are not supported in desired row security",
 		}},
 	}}, nil)
 
 	require.Contains(t, namespaces, "app")
 	assert.False(t, namespaces["app"].OriginalFilesCaptured)
 	assert.Equal(t, []storage.RollbackBlocker{{
-		Table:  "orders",
-		Reason: "holds a foreign key added NOT VALID, which a schema file cannot declare",
+		Table:  "documents",
+		Reason: "foreign keys are not supported in desired row security",
 	}}, namespaces["app"].RollbackBlockers)
 }
