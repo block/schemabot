@@ -9,13 +9,15 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/api"
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/storage"
 )
 
 // freezeApproveOverrideStore serves the one override request a freeze approve
 // command names, failing the read with getErr or the approval with
-// approveErr when one is set.
+// approveErr when one is set. Like a real storage call, it fails once its
+// context is done.
 type freezeApproveOverrideStore struct {
 	storage.FreezeOverrideStore
 	request    *storage.FreezeOverrideRequest
@@ -23,14 +25,20 @@ type freezeApproveOverrideStore struct {
 	approveErr error
 }
 
-func (s *freezeApproveOverrideStore) Get(context.Context, string) (*storage.FreezeOverrideRequest, error) {
+func (s *freezeApproveOverrideStore) Get(ctx context.Context, _ string) (*storage.FreezeOverrideRequest, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if s.getErr != nil {
 		return nil, s.getErr
 	}
 	return s.request, nil
 }
 
-func (s *freezeApproveOverrideStore) Approve(context.Context, string, string) (*storage.FreezeOverrideRequest, error) {
+func (s *freezeApproveOverrideStore) Approve(ctx context.Context, _ string, _ string) (*storage.FreezeOverrideRequest, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if s.approveErr != nil {
 		return nil, s.approveErr
 	}
@@ -188,4 +196,67 @@ func TestFreezeApproveCommandCoreAppResolutionFailureIsRecordedWithoutRedrive(t 
 	require.Error(t, err)
 	assert.ErrorIs(t, err, errGitHubAppResolution)
 	assert.False(t, retry, "a deterministic GitHub App resolution failure must not be re-driven")
+}
+
+// On an aggregate participant, an unscoped command that names a request
+// stored elsewhere, or a malformed ID, is answered by another deployment: the
+// core stays silent and asks for no re-drive.
+func TestFreezeApproveCommandCoreFanOutSilenceIsTerminal(t *testing.T) {
+	cases := map[string]struct {
+		overrides *freezeApproveOverrideStore
+		id        string
+	}{
+		"a request stored on another deployment": {
+			overrides: &freezeApproveOverrideStore{getErr: storage.ErrFreezeOverrideNotFound},
+			id:        "ovr-1a2b3c",
+		},
+		"a malformed ID": {
+			overrides: &freezeApproveOverrideStore{request: freezeApproveTestRequest()},
+			id:        "not-an-id",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			h, comments := freezeApproveTestHandler(t, tc.overrides, http.StatusOK)
+			h.service.Config().Repos = map[string]api.RepoConfig{
+				"octocat/hello-world": {Aggregate: &api.AggregateConfig{Role: api.AggregateRoleParticipant}},
+			}
+			result := freezeApproveCommandResult(true)
+			result.OverrideID = tc.id
+
+			retry, err := h.freezeApproveCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "dave", result)
+
+			require.NoError(t, err)
+			assert.False(t, retry, "silence on a fan-out is the command's answer and must not be re-driven")
+			assert.Empty(t, comments)
+		})
+	}
+}
+
+// A deployment with no service answers once and asks for no re-drive.
+func TestFreezeApproveCommandCoreWithoutServiceIsTerminal(t *testing.T) {
+	h, comments := freezeApproveTestHandler(t, &freezeApproveOverrideStore{request: freezeApproveTestRequest()}, http.StatusOK)
+	h.service = nil
+
+	retry, err := h.freezeApproveCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "dave", freezeApproveCommandResult(true))
+
+	require.NoError(t, err)
+	assert.False(t, retry)
+	body := requireComment(t, comments, "freeze approve without a service")
+	assert.Contains(t, body, "SchemaBot is not configured to approve overrides.")
+}
+
+// The parent context scopes the command: a run cancelled by lease loss or
+// shutdown approves nothing and leaves the command retryable.
+func TestFreezeApproveCommandCoreHonorsParentCancellation(t *testing.T) {
+	h, comments := freezeApproveTestHandler(t, &freezeApproveOverrideStore{request: freezeApproveTestRequest()}, http.StatusOK)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	retry, err := h.freezeApproveCommandCore(ctx, "octocat/hello-world", 1, 12345, "dave", freezeApproveCommandResult(true))
+
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.True(t, retry, "a cancelled run approved nothing, so the command must stay retryable")
+	assert.Empty(t, comments, "the approval must not be announced")
 }
