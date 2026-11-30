@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
@@ -1515,6 +1516,21 @@ func (p *Plan) FlatDDLChanges() []TableChange {
 		}
 	}
 	return result
+}
+
+// RollbackKeptChanges returns the plan's type changes, in the order an apply
+// of the plan runs them. A rollback of that apply leaves every one in place:
+// the originals a plan captures describe only the namespace's tables, so the
+// rollback restores tables, and PostgreSQL cannot drop an enum label at all.
+func (p *Plan) RollbackKeptChanges() []TableChange {
+	var kept []TableChange
+	for _, tc := range p.FlatDDLChanges() {
+		switch ddl.OpToStatementType(tc.Operation) {
+		case ddl.StatementCreateType, ddl.StatementAlterType:
+			kept = append(kept, tc)
+		}
+	}
+	return kept
 }
 
 // RecordIgnoreTables stores the ignore_tables config the plan was reviewed

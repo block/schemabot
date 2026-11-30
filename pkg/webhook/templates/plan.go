@@ -343,6 +343,9 @@ type PlanCommentData struct {
 	// plan from saving the namespace's current schema, so an apply of the
 	// plan cannot be rolled back. The comment says so before anyone applies.
 	RollbackBlockers []RollbackBlockersData
+	// RollbackKeeps holds, on a rollback plan comment only, what the apply
+	// being rolled back changed that the rollback leaves in place.
+	RollbackKeeps RollbackKeptData
 
 	// ApplyAuthorization lists who may run the apply the comment offers. Nil
 	// when PR command authorization is off or the reader may run the apply.

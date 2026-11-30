@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/caller"
+	"github.com/block/schemabot/pkg/glyph"
 	"github.com/block/schemabot/pkg/presentation"
 )
 
@@ -38,6 +40,8 @@ func renderRollbackPlanComment(data PlanCommentData, budget *ddlBlockBudget) str
 
 	// Detailed changes
 	writeKeyspaceChanges(&sb, data, budget)
+	writeRollbackKeeps(&sb, data.ApplyID, storedPlanRef{cliName: data.CLIName, environment: data.Environment, id: data.RollbackKeeps.PlanID},
+		data.RollbackKeeps.Changes)
 
 	// The rollback's unsafe changes are named here, because confirming them
 	// takes --allow-unsafe and the operator should see what that destroys.
@@ -332,13 +336,72 @@ func pronoun(n int, one, many string) string {
 	return many
 }
 
+// RollbackKeptData is what an apply being rolled back changed that the
+// rollback leaves in place (apitypes.PlanResponse.RollbackKeeps).
+type RollbackKeptData struct {
+	// Changes are the kept changes, in the order the apply ran them.
+	Changes []*apitypes.RollbackKeptChange
+	// PlanID is the stored plan the apply ran, which holds every kept change,
+	// so a list cut short names where the rest is.
+	PlanID string
+}
+
+// maxRollbackKeptListed is how many kept changes a comment names one by one
+// before it counts the rest, so the list stays a few lines whatever the apply
+// changed.
+const maxRollbackKeptListed = 10
+
 // RenderRollbackNothingToDo renders the message posted when a rollback plan
-// produces no schema changes for the supplied apply ID.
-func RenderRollbackNothingToDo(database, environment, applyID string) string {
-	return fmt.Sprintf("## Nothing to Rollback\n\n"+
-		"**Database**: `%s` | **Environment**: `%s`\n\n"+
-		"The database schema already matches the state before apply `%s`. No rollback needed.",
-		database, environment, applyID)
+// produces no schema changes for the supplied apply ID. kept is what the
+// apply changed that the rollback leaves in place: when there is any, the
+// message names it instead of saying the schema matches the state before the
+// apply. cliName is the CLI a list cut short names to print the rest.
+func RenderRollbackNothingToDo(database, environment, applyID, cliName string, kept RollbackKeptData) string {
+	if len(kept.Changes) == 0 {
+		return fmt.Sprintf("## Nothing to Rollback\n\n"+
+			"**Database**: `%s` | **Environment**: `%s`\n\n"+
+			"The database schema already matches the state before apply `%s`. No rollback needed.",
+			database, environment, applyID)
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "## Nothing Else to Roll Back\n\n**Database**: `%s` | **Environment**: `%s`\n\n", database, environment)
+	writeRollbackKeeps(&sb, applyID, storedPlanRef{cliName: cliName, environment: environment, id: kept.PlanID}, kept.Changes)
+	sb.WriteString(presentation.RollbackNothingElse)
+	return sb.String()
+}
+
+// writeRollbackKeeps names the changes of the apply being rolled back that
+// the rollback leaves in place, or writes nothing when there are none. Each
+// is named as text, a type or a label on a type, never as SQL, so the only
+// SQL the comment shows is what the rollback runs. The names come from the
+// PR's schema files, so each renders in a code span nothing inside can
+// close, and a list longer than maxRollbackKeptListed counts the rest and
+// names the stored plan the apply ran, which holds them all.
+func writeRollbackKeeps(sb *strings.Builder, applyID string, plan storedPlanRef, kept []*apitypes.RollbackKeptChange) {
+	if len(kept) == 0 {
+		return
+	}
+	fmt.Fprintf(sb, "%s %s\n\n", glyph.Attention, presentation.RollbackKeeps("`"+applyID+"`"))
+	for _, change := range kept[:min(len(kept), maxRollbackKeptListed)] {
+		sb.WriteString("- " + rollbackKeptChange(change) + "\n")
+	}
+	if rest := len(kept) - maxRollbackKeptListed; rest > 0 {
+		fmt.Fprintf(sb, "- and %d more", rest)
+		if plan.id != "" {
+			sb.WriteString(", listed in the plan the apply ran: " + plan.listCommand())
+		}
+		sb.WriteString("\n")
+	}
+	sb.WriteString("\n")
+}
+
+// rollbackKeptChange names one kept change in the PR comment.
+func rollbackKeptChange(change *apitypes.RollbackKeptChange) string {
+	typeName := inlineCode(change.Namespace + "." + change.Name)
+	if change.Label == "" {
+		return presentation.RollbackKeptType(typeName)
+	}
+	return presentation.RollbackKeptLabel(inlineCode(change.Label), typeName)
 }
 
 // RenderRollbackLockNotOwned renders the message posted when rollback-confirm is

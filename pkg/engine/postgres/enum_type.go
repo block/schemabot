@@ -17,6 +17,8 @@ import (
 
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/presentation"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // planEnumType plans one enum types file against the type of the same name
@@ -127,9 +129,41 @@ func enumTypeChanges(database, namespace string, report pgplan.Report, parser dd
 			DDL:           statement.SQL,
 			ExecutionMode: mode,
 			ModeReason:    engine.SanitizeBlockedCause(reason),
+			Notes:         []string{enumStepRollbackNote(report.Type, want, parsed)},
 		})
 	}
 	return changes, nil
+}
+
+// enumStepRollbackNote is the note beneath an enum type step saying that a
+// rollback of the apply keeps it. PostgreSQL cannot drop an enum label, and a
+// rollback restores only the namespace's tables, so neither a created type
+// nor an added label is undone. The plan says so before anyone applies.
+// The type and the label come from the schema files, so each renders in a
+// code span sized past any backtick run in it, the label as the string
+// constant SQL would quote it: the PR comment then shows both as written,
+// and a label that reads as a mention or a link stays literal.
+func enumStepRollbackNote(typeName string, operation ddl.StatementType, parsed pgstatement.Statement) string {
+	if operation == ddl.StatementCreateType {
+		return presentation.RollbackKeepsTypeNote(codeName(typeName))
+	}
+	return presentation.RollbackKeepsLabelNote(ui.CodeSpan(enumLabelLiteral(parsed.AddedEnumValue())), codeName(typeName))
+}
+
+// AddedEnumLabelLiteral returns the label an ALTER TYPE ... ADD VALUE
+// statement adds, as the string constant SQL writes it, so a surface can name
+// the label a rollback keeps without showing the statement. It fails for a
+// statement the parser rejects or one that adds no label.
+func AddedEnumLabelLiteral(statement string) (string, error) {
+	parsed, err := pgstatement.ParseOne(statement)
+	if err != nil {
+		return "", fmt.Errorf("parse enum label addition %q: %w", statement, err)
+	}
+	label := parsed.AddedEnumValue()
+	if label == "" {
+		return "", fmt.Errorf("statement %q adds no enum label", statement)
+	}
+	return enumLabelLiteral(label), nil
 }
 
 // enumStepBlockedReason is the reason an enum type step is blocked with when

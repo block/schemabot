@@ -13,6 +13,7 @@ import (
 	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/router"
 	"github.com/block/pg-sprite/pkg/schemadiff"
+	pgstatement "github.com/block/pg-sprite/pkg/statement"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -117,6 +118,8 @@ func TestEnumTypeChangesTakeThePlannerVerdict(t *testing.T) {
 			assert.Empty(t, changes[i].ExecutionMode, "a native label addition runs on the engine's default path")
 			assert.Empty(t, changes[i].ModeReason)
 		}
+		assert.Equal(t, []string{"Rollback keeps the label `'paid'` on `order_status`: PostgreSQL can't remove an enum label."}, changes[0].Notes)
+		assert.Equal(t, []string{"Rollback keeps the label `'delivered'` on `order_status`: PostgreSQL can't remove an enum label."}, changes[1].Notes)
 	})
 
 	t.Run("a native create is executable", func(t *testing.T) {
@@ -129,6 +132,7 @@ func TestEnumTypeChangesTakeThePlannerVerdict(t *testing.T) {
 			Table:     "order_status",
 			Operation: ddl.StatementCreateType,
 			DDL:       "CREATE TYPE public.order_status AS ENUM ('new', 'shipped')",
+			Notes:     []string{"Rollback keeps the type `order_status`: a rollback reverses only table changes."},
 		}}, changes)
 		assert.True(t, createsEnumType(changes))
 	})
@@ -464,4 +468,61 @@ func TestEnumLabelLiteral(t *testing.T) {
 			assert.Equal(t, tc.want, enumLabelLiteral(tc.label))
 		})
 	}
+}
+
+// The label and the type come from the PR's schema files, so the note puts
+// each in a code span sized past any backtick run inside it, the label as the
+// SQL literal the statement uses. A label that reads as a mention, a link, or
+// a fence, and a type name holding a backtick, then render as written.
+func TestEnumStepRollbackNoteQuotesTheLabel(t *testing.T) {
+	for name, tc := range map[string]struct {
+		statement, typeName, want string
+	}{
+		"quote": {
+			statement: "ALTER TYPE public.mood ADD VALUE 'it''s fine'",
+			typeName:  "mood",
+			want:      "Rollback keeps the label `'it''s fine'` on `mood`: PostgreSQL can't remove an enum label.",
+		},
+		"mention and link": {
+			statement: "ALTER TYPE public.mood ADD VALUE '@octocat [x](https://example.com)'",
+			typeName:  "mood",
+			want:      "Rollback keeps the label `'@octocat [x](https://example.com)'` on `mood`: PostgreSQL can't remove an enum label.",
+		},
+		"fence on a new line": {
+			statement: "ALTER TYPE public.mood ADD VALUE E'ok\\n```\\n**bold**'",
+			typeName:  "mood",
+			want:      "Rollback keeps the label ```` E'ok\\n```\\n**bold**' ```` on `mood`: PostgreSQL can't remove an enum label.",
+		},
+		"backtick in the type name": {
+			statement: "ALTER TYPE public.\"mo`od\" ADD VALUE 'ok'",
+			typeName:  "mo`od",
+			want:      "Rollback keeps the label `'ok'` on `` \"mo`od\" ``: PostgreSQL can't remove an enum label.",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			parsed, err := pgstatement.ParseOne(tc.statement)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, enumStepRollbackNote(tc.typeName, ddl.StatementAlterType, parsed))
+		})
+	}
+}
+
+// The label a kept enum label addition names is quoted as the SQL string
+// constant the statement wrote, so a rollback reply names it the way the
+// schema file does, and a statement that adds no label is an error rather
+// than an empty name.
+func TestAddedEnumLabelLiteral(t *testing.T) {
+	label, err := AddedEnumLabelLiteral("ALTER TYPE app.mood ADD VALUE 'meh' BEFORE 'ok'")
+	require.NoError(t, err)
+	assert.Equal(t, "'meh'", label)
+
+	label, err = AddedEnumLabelLiteral("ALTER TYPE app.mood ADD VALUE IF NOT EXISTS 'it''s'")
+	require.NoError(t, err)
+	assert.Equal(t, "'it''s'", label)
+
+	_, err = AddedEnumLabelLiteral("ALTER TYPE app.mood RENAME TO feeling")
+	require.ErrorContains(t, err, "adds no enum label")
+
+	_, err = AddedEnumLabelLiteral("ALTER TYPE app.mood ADD VALUE")
+	require.ErrorContains(t, err, "parse enum label addition")
 }

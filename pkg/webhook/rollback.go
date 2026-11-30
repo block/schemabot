@@ -323,7 +323,7 @@ func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr in
 		releaseErr := h.releaseRollbackLockAfterRejectedPlan(ctx, database, dbType, lockOwner, lockAcquiredByCommand)
 		h.logRollbackLockReleaseFailure(repo, pr, database, dbType, lockOwner, releaseErr)
 		h.postComment(repo, pr, installationID,
-			templates.RenderRollbackNothingToDo(database, environment, applyID))
+			templates.RenderRollbackNothingToDo(database, environment, applyID, h.cliName(), rollbackKept(planResp)))
 		return false, nil
 	}
 
@@ -426,6 +426,15 @@ func (h *Handler) rollbackPlanCommentData(apply *storage.Apply, planResp *apityp
 	return h.rollbackCommentData(apply.Database, apply.DatabaseType, apply.Environment, apply.ApplyIdentifier, planResp, requestedBy)
 }
 
+// rollbackKept returns what the apply being rolled back changed that the
+// rollback leaves in place, as the rollback plan reports it.
+func rollbackKept(planResp *apitypes.PlanResponse) templates.RollbackKeptData {
+	if planResp == nil {
+		return templates.RollbackKeptData{}
+	}
+	return templates.RollbackKeptData{Changes: planResp.RollbackKeeps, PlanID: planResp.RollbackKeepsPlanID}
+}
+
 // rollbackCommentData builds the comment data for a rollback plan, naming every
 // unsafe change it carries, a divergent shard's included, so the change an
 // operator consents to with --allow-unsafe is one the comment showed. It names
@@ -447,6 +456,7 @@ func (h *Handler) rollbackCommentData(database, dbType, environment, sourceApply
 	}
 
 	commentData.Changes = rollbackKeyspaceChanges(planResp.Changes)
+	commentData.RollbackKeeps = rollbackKept(planResp)
 	commentData.DirectChanges = planDirectChanges(planResp)
 	if unsafe := planUnsafeChanges(planResp); len(unsafe) > 0 {
 		commentData.HasUnsafeChanges = true
