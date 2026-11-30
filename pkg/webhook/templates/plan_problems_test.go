@@ -103,6 +103,10 @@ func TestRenderMultiEnvPlanKeepsReRunForOtherFailures(t *testing.T) {
 	assert.Contains(t, comment, "**Error:** SchemaBot could not reach the production data plane.")
 	assert.Contains(t, comment, "⚠️ **Production** failed to plan. Resolve the error above and re-run:\n```\nschemabot plan -e production\n```")
 	assert.Contains(t, comment, "⚠️ **Staging** plans once these statements change.")
+
+	link := "📖 **Docs:** [What a schema file holds](" + ui.PostgresSchemaFileDocURL + ")\n"
+	assert.Contains(t, comment, "⚠️ **Staging** plans once these statements change. Fix them in the schema files and push a commit.\n"+link+"⚠️ **Production** failed to plan.",
+		"the guide follows the refused environment's guidance, before the other environment's re-run")
 }
 
 // A file set with more refused statements than one section lists shows the
