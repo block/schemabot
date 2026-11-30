@@ -498,6 +498,11 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 			if err != nil {
 				return nil, fmt.Errorf("verify size for table %q in namespace %q: %w", table, namespace, err)
 			}
+			ownerWarnings, err := tableOwnerWarnings(ctx, pool, req.Database, report, changes, tableOwner)
+			if err != nil {
+				return nil, fmt.Errorf("check the owner of new table %q in namespace %q: %w", table, namespace, err)
+			}
+			result.LintViolations = append(result.LintViolations, ownerWarnings...)
 			if err := recordExtensionSchemas(changes, extensions); err != nil {
 				return nil, fmt.Errorf("plan PostgreSQL table %q in namespace %q: %w", table, namespace, err)
 			}

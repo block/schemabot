@@ -181,7 +181,9 @@ supply a DSN.
 SchemaBot checks the privileges each statement needs on its own table before
 running it, and a missing grant fails with the `GRANT` that fixes it. A plan
 that adds a foreign key also checks `REFERENCES` on the referenced table, and
-fails with the grant to add when it is missing.
+fails with the grant to add when it is missing. A plan that needs a schema's `USAGE`
+or the database's `CREATE` is refused with the grant to run when the role lacks
+it, and nothing has run.
 
 If a grant is revoked after the plan, the apply fails at the statement that
 needs it, and statements before it may already have run:
@@ -1619,6 +1621,10 @@ fails with `permission denied for table orders`. Anything that runs as
 alter or drop the table, and the schema is left with tables of two different
 owners.
 
+A plan warns when this is about to happen: without `table_owner`, a new table
+whose owner would be none of the roles that own the schema's other tables gets
+a `table_owner` warning naming those roles.
+
 With `table_owner: app_owner`, each create step runs `SET LOCAL ROLE
 app_owner` inside its transaction. The table and its serial sequences are
 owned by `app_owner`, the default privileges grant the service roles access,
@@ -1661,7 +1667,9 @@ Keep the membership inheriting. Granted `WITH INHERIT FALSE`, or held by a
 later `ALTER TABLE` on one of those tables is refused at plan time.
 
 Then set `table_owner: app_owner` on the target (see
-[configuration](configuration.md#postgresql-dsn_from-targets)). A missing
+[configuration](configuration.md#postgresql-dsn_from-targets)), or on the
+environment under `databases:` when it connects with a local `dsn` (see
+[Local Mode](configuration.md#local-mode)). A missing
 membership or an owner role the target does not have blocks the create step
 at plan time, as described in [Greenfield tables](#greenfield-tables), so a
 misconfigured owner never reaches apply.

@@ -9,6 +9,7 @@ import (
 	"github.com/block/pg-sprite/pkg/diffplan"
 	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/plan"
+	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/schemadiff"
 	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -76,14 +77,26 @@ func planRowSecurityTableDefinition(ctx context.Context, pool *pgxpool.Pool, nam
 // operator class for its index, a column that does not exist), policies that
 // read each other back, and the parser's own
 // refusals when a planner reaches them. Each is fixed by editing the schema
-// files. Any other failure, such as a lost connection or a missing privilege,
-// is returned as it came. A file the parser does not admit never reaches a
+// files. A grant the planner proves missing, such as CREATE on the database
+// for the scratch schema, is refused too, naming the GRANT to run. Any other
+// failure, such as a lost connection, is returned as it came. A file the parser does not admit never reaches a
 // planner: parseSchemaFiles refuses it first.
 //
 // pg-sprite keeps the closed set of these refusals in its migrate package,
 // which also carries its schema change runner, so the sentinels are named here
 // until a lighter pg-sprite package exports a predicate over that set.
 func plannerRefusal(err error) error {
+	if privilegeErr, ok := errors.AsType[*preflight.PrivilegeError](err); ok {
+		slog.Info("PostgreSQL plan refused: the connected role lacks a grant planning needs",
+			"tier", privilegeErr.Tier, "check", privilegeErr.Check, "error", err)
+		// The GRANT is the fix, and no retry can succeed without it. The
+		// planner's own text names a pg-sprite document, so the refusal is
+		// worded here.
+		return &engine.PlanRefusedError{Err: &engine.OperatorMessage{
+			Message: fmt.Sprintf("the database role SchemaBot connects as lacks a grant planning needs; run `%s`, then plan again", privilegeErr.Grant),
+			Err:     err,
+		}}
+	}
 	switch {
 	case errors.Is(err, statement.ErrMultipleCreateTables),
 		errors.Is(err, statement.ErrDisallowedStatement),

@@ -1703,6 +1703,12 @@ type EnvironmentConfig struct {
 	// type connects with. It is mutually exclusive with DSN.
 	DSNFrom *DSNFromConfig `yaml:"dsn_from,omitempty"`
 
+	// TableOwner is the role new tables are created as on a local DSN
+	// environment. PostgreSQL only. Optional: empty creates them as the
+	// connected role. An environment routed to a target sets it on the target
+	// instead.
+	TableOwner string `yaml:"table_owner,omitempty"`
+
 	// Target is the opaque Tern-facing target identifier for gRPC mode.
 	// Mutually exclusive with Targets and with Deployments.
 	Target string `yaml:"target,omitempty"`
@@ -2910,6 +2916,9 @@ func (c *ServerConfig) Validate() error {
 				default:
 					return fmt.Errorf("database %q environment %q has invalid on_failure %q (want %q, %q, or %q)", name, env, envConfig.OnFailure, storage.OnFailureHalt, storage.OnFailureContinue, storage.OnFailurePause)
 				}
+			}
+			if envConfig.TableOwner != "" && !hasDSN {
+				return fmt.Errorf("database %q environment %q sets table_owner without a local dsn; set table_owner on the target instead", name, env)
 			}
 			switch {
 			case hasDSN && (hasScalarRouting || hasMapRouting):
@@ -4603,6 +4612,9 @@ func (c EnvironmentConfig) HasLocalDSN() bool {
 func (c EnvironmentConfig) validateLocalDSNConfig(context, databaseType string) error {
 	if c.DSN != "" && c.DSNFrom != nil {
 		return fmt.Errorf("%s cannot configure both dsn and dsn_from", context)
+	}
+	if err := inventory.ValidateTableOwner(strings.ToLower(strings.TrimSpace(databaseType)), c.TableOwner); err != nil {
+		return fmt.Errorf("%s: %w", context, err)
 	}
 	if c.DSNFrom != nil {
 		return c.DSNFrom.Validate(context, databaseType)
