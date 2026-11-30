@@ -1957,6 +1957,7 @@ func (c *LocalClient) PlanDiff(ctx context.Context, req *ternv1.PlanRequest) (*t
 		// The caller reports a rollout's entry as naming no table only when
 		// every member's diff says so, so each member reports its own.
 		UnmatchedDropTables: result.UnmatchedDropTables,
+		ExemptTables:        protoExemptTables(result.ExemptTables),
 	}, nil
 }
 
@@ -4157,6 +4158,13 @@ func (c *LocalClient) Engine() engine.Engine {
 // only that the composition helper returns the right map.
 func (c *LocalClient) Metadata() map[string]string {
 	return maps.Clone(c.config.Metadata)
+}
+
+// TableOwner returns the role this client creates new PostgreSQL tables as,
+// exposed for the same reason as Metadata: a caller that assembles a
+// LocalClient can verify the environment's table_owner reached it.
+func (c *LocalClient) TableOwner() string {
+	return c.config.TableOwner
 }
 
 // recordedStateOverride returns the recorded state a progress answer reports

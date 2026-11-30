@@ -19,6 +19,7 @@ package tern
 
 import (
 	"maps"
+	"slices"
 
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/engine"
@@ -46,6 +47,7 @@ func storageTableChangeFromEngine(tc engine.TableChange, namespace string) stora
 		EstimatedBytes:   tc.EstimatedBytes,
 		CatalogOnly:      tc.CatalogOnly,
 		CollationChanges: storageCollationChangesFromEngine(tc.CollationChanges),
+		Notes:            slices.Clone(tc.Notes),
 		Metadata:         maps.Clone(tc.Metadata),
 	}
 }
@@ -68,6 +70,7 @@ func protoTableChangeFromEngine(tc engine.TableChange, namespace string) *ternv1
 		EstimatedBytes:   tc.EstimatedBytes,
 		CatalogOnly:      tc.CatalogOnly,
 		CollationChanges: protoCollationChangesFromEngine(tc.CollationChanges),
+		Notes:            slices.Clone(tc.Notes),
 		Metadata:         maps.Clone(tc.Metadata),
 	}
 }
@@ -93,6 +96,7 @@ func StorageTableChangeFromProto(ch *ternv1.TableChange, namespace, table, ddlTe
 		EstimatedBytes:   ch.EstimatedBytes,
 		CatalogOnly:      ch.CatalogOnly,
 		CollationChanges: storageCollationChangesFromProto(ch.CollationChanges),
+		Notes:            slices.Clone(ch.GetNotes()),
 		Metadata:         maps.Clone(ch.GetMetadata()),
 	}
 }

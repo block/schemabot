@@ -36,8 +36,10 @@ $ schemabot init --sample --type mysql --non-interactive --json
 {"database":"shop","environment":"development","profile":"schemabot-sample-example","schema_dir":"/project/schema","plan_id":"plan-example","tables":2,"verified":true}
 ```
 
-Use `--type postgres` for PostgreSQL, or `--type vitess` for a sharded Vitess cluster; `init --sample --type vitess` is how you set up a Vitess target. Names and paths vary by project. The completion screen
-prints your next command, including a profile flag when needed. Each project gets its own sample and runtime;
+Use `--type postgres` for PostgreSQL, or `--type vitess` for a sharded Vitess cluster; `init --sample --type vitess` is how you set up a Vitess target. Names and paths vary by project. A sample's setup records its
+profile in `schemabot.yaml`, so `plan` and `apply` in that directory reach that sample without
+`--profile`, whatever your default profile is. The key belongs to the machine that runs the
+sample; a real project's `init` writes none, so its `schemabot.yaml` stays shareable. Each project gets its own sample and runtime;
 retrying setup keeps your data and never overwrites schema edits. Initialization only succeeds
 when the files match the live database; use `plan` to review edits you have not applied yet. Samples listen only on `127.0.0.1`.
 
@@ -131,10 +133,15 @@ the files. A successful setup ends with:
 ```
 
 The command names the profile with `--profile` only when the connection was saved under a
-profile that is not your default, so the next step works as printed.
+profile that is not your default, so the next step works as printed. A sample project needs
+no flag: setup records its profile in `schemabot.yaml`, and `--profile` or `SCHEMABOT_PROFILE`
+still selects another one. When a reused sample `schemabot.yaml` named a different profile,
+setup says which one it replaced.
 
 A table its schema file cannot describe is left out and listed in `ignore_tables`, so
-SchemaBot leaves it alone. When that is every table setup found, it says so instead of
+SchemaBot leaves it alone. The headline then counts what setup imported, such as
+`Schema ready for 3 of 5 tables`, and the tables left out are listed with their reasons.
+When that is every table setup found, it says so instead of
 reporting success:
 
 ```text
@@ -155,6 +162,11 @@ reporting success:
     schemabot plan -s schema -e development
 ```
 
+A PostgreSQL index whose concurrent build did not finish is invalid, and its
+table does not deliver it. Setup leaves it out of the table's schema file and lists it
+under `Left out:` with its fix. To keep it, declare it in the file once any rows with
+duplicate keys are resolved, and the apply builds it again.
+
 An empty namespace gets an explicit marker in `schema.sql` that preserves its scope. Keep that
 marker until you add your
 first table declaration there when you are ready; setup does not invent a sample table.
@@ -162,6 +174,16 @@ first table declaration there when you are ready; setup does not invent a sample
 If schema files already exist, the review screen explains that they will be verified and reused. It checks their
 database, engine, and namespace scope, and preserves their contents. Differences from the live
 database stop setup with the plan details; they are not applied automatically.
+
+## Connect GitHub
+
+When the schema is ready, setup asks whether to connect GitHub so SchemaBot plans every pull request. Press Enter to continue in the same terminal with the steps of [`schemabot github create-app`](github-app-setup.md#create-the-app-from-the-cli): create the App in your browser, optionally create a private test repository holding the schema files setup just wrote, and install the App. Answer `n` to skip; setup prints the command to run later.
+
+With `--sample`, the database is a local sample, and the GitHub App and private test repository are there to try pull request plans. The App stays saved in `~/.schemabot/credentials` after the sample is gone: a later `init`, sample or not, names it instead of offering a new one, and `schemabot serve` uses it. To start over with a new App, delete the App (and the test repository) on GitHub, then remove the App's `github-app-*` directory from `~/.schemabot/credentials`.
+
+Pull request plans also need a SchemaBot server that runs with the App and a webhook URL GitHub can reach. The local server that setup starts does not take GitHub webhooks, so run one as [Configure SchemaBot](github-app-setup.md#4-configure-schemabot) and [Start SchemaBot](github-app-setup.md#5-start-schemabot) describe, and expose it as [Webhook Ingress](github-app-setup.md#webhook-ingress) describes. Until then, a pull request in the test repository gets no plan.
+
+Setup does not ask when a GitHub App is already saved, when it runs with `--non-interactive`, or when its input or output is not a terminal, as in a script or a pipe; it prints the command instead. `--json` output is unchanged and never includes the question.
 
 ## Use an agent or script
 

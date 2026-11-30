@@ -37,6 +37,21 @@ environments:
 	assert.Contains(t, err.Error(), "field environments not found")
 }
 
+// A schemabot.yaml that init --sample wrote carries the CLI profile of the
+// machine that ran it. The server's strict parse accepts the key and ignores it.
+func TestSchemabotConfigAcceptsTheCLIProfile(t *testing.T) {
+	yamlData := `
+database: testdb
+type: postgres
+profile: schemabot-sample-example
+`
+	var config SchemabotConfig
+	decoder := yaml.NewDecoder(strings.NewReader(yamlData))
+	decoder.KnownFields(true)
+	require.NoError(t, decoder.Decode(&config))
+	assert.Equal(t, "testdb", config.Database)
+}
+
 func TestSchemabotConfigParsesIgnoreNamespaces(t *testing.T) {
 	yamlData := `
 database: testdb

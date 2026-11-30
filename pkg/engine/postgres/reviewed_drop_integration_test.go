@@ -60,7 +60,7 @@ func legacyColumnExists(t *testing.T, db *sql.DB) bool {
 // column is still the one the plan read: the column is dropped and the apply
 // completes.
 func TestEngineApplyDropsTheReviewedColumn(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "reviewed_drop")
+	dsn, db := testutil.StartSharedPostgres(t, "reviewed_drop")
 	_, err := db.ExecContext(t.Context(), "CREATE TABLE public.users (id bigint PRIMARY KEY, legacy text)")
 	require.NoError(t, err)
 
@@ -74,7 +74,7 @@ func TestEngineApplyDropsTheReviewedColumn(t *testing.T) {
 // drops nothing, because the column is no longer the one the operator
 // reviewed.
 func TestEngineApplyRefusesADropWhoseObjectChangedAfterReview(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "reviewed_drop_drift")
+	dsn, db := testutil.StartSharedPostgres(t, "reviewed_drop_drift")
 	_, err := db.ExecContext(t.Context(), "CREATE TABLE public.users (id bigint PRIMARY KEY, legacy text)")
 	require.NoError(t, err)
 
@@ -96,7 +96,7 @@ func TestEngineApplyRefusesADropWhoseObjectChangedAfterReview(t *testing.T) {
 // the re-plan records a different object, so the confirmation sees the
 // replacement even though the statement reads the same.
 func TestPlanRecordsTheSameDropOnlyForTheSameObject(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "reviewed_drop_replan")
+	dsn, db := testutil.StartSharedPostgres(t, "reviewed_drop_replan")
 	_, err := db.ExecContext(t.Context(), "CREATE TABLE public.users (id bigint PRIMARY KEY, legacy text)")
 	require.NoError(t, err)
 
@@ -115,7 +115,7 @@ func TestPlanRecordsTheSameDropOnlyForTheSameObject(t *testing.T) {
 // executable and the apply runs it through the reviewed-drop path despite
 // the limit: the column is gone afterward.
 func TestEngineApplyOversizedTableRunsReviewedColumnDrop(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "oversized_reviewed_drop_test")
+	dsn, db := testutil.StartSharedPostgres(t, "oversized_reviewed_drop_test")
 	_, err := db.ExecContext(t.Context(), "CREATE TABLE public.users (id bigint PRIMARY KEY, legacy text)")
 	require.NoError(t, err)
 

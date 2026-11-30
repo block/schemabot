@@ -43,6 +43,7 @@ func protoPulledNamespacesToAPI(namespaces map[string]*ternv1.PulledNamespace) m
 			TableCatalog:     protoTableCatalogToAPI(pulled.TableCatalog),
 			SkippedTables:    protoSkippedTablesToAPI(pulled.SkippedTables),
 			EnumTypes:        maps.Clone(pulled.EnumTypes),
+			LeftOutIndexes:   protoLeftOutIndexesToAPI(pulled.LeftOutIndexes),
 		}
 	}
 	return result
@@ -55,6 +56,17 @@ func protoSkippedTablesToAPI(skipped []*ternv1.SkippedTable) []apitypes.SkippedT
 	result := make([]apitypes.SkippedTable, 0, len(skipped))
 	for _, table := range skipped {
 		result = append(result, apitypes.SkippedTable{Table: table.GetTable(), Reason: table.GetReason()})
+	}
+	return result
+}
+
+func protoLeftOutIndexesToAPI(leftOut []*ternv1.LeftOutIndex) []apitypes.LeftOutIndex {
+	if len(leftOut) == 0 {
+		return nil
+	}
+	result := make([]apitypes.LeftOutIndex, 0, len(leftOut))
+	for _, ix := range leftOut {
+		result = append(result, apitypes.LeftOutIndex{Table: ix.GetTable(), Index: ix.GetIndex(), Reason: ix.GetReason()})
 	}
 	return result
 }
@@ -196,6 +208,7 @@ func tableChangeResponseFromProto(t *ternv1.TableChange) *apitypes.TableChangeRe
 		EstimatedBytes:   t.EstimatedBytes,
 		CatalogOnly:      t.CatalogOnly,
 		CollationChanges: collationChangesFromProto(t.CollationChanges),
+		Notes:            slices.Clone(t.GetNotes()),
 	}
 }
 

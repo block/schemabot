@@ -20,7 +20,7 @@ import (
 // made NOT NULL in a later change.
 func TestEnginePlanRefusesNotNullColumnWithoutDefault(t *testing.T) {
 	const database = "plan_not_null_without_default_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.accounts (id bigint PRIMARY KEY);
 		INSERT INTO public.accounts VALUES (1), (2)`)

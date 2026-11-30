@@ -631,6 +631,8 @@ func classifyPostgresNode(node *pgproto.Node) (StatementType, string) {
 		// ALTER TYPE ... ADD VALUE and RENAME VALUE name the type as a
 		// qualified-name component list; the last component is its own name.
 		return StatementAlterType, lastNameComponent(x.AlterEnumStmt.GetTypeName())
+	case *pgproto.Node_CreateEnumStmt:
+		return StatementCreateType, lastNameComponent(x.CreateEnumStmt.GetTypeName())
 	case *pgproto.Node_InsertStmt:
 		return StatementInsert, x.InsertStmt.GetRelation().GetRelname()
 	case *pgproto.Node_UpdateStmt:

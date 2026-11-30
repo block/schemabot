@@ -17,8 +17,9 @@ import (
 
 // launchBarSchema is a typical application's schema: tables that reference
 // each other, a table tuned with storage parameters, a table with an
-// updated_at trigger, a table with comments, and one table for each shape a
-// schema file cannot describe yet. orders is the biggest table.
+// updated_at trigger, a table with comments, a table whose default draws
+// from a sequence it does not own, and one table for each shape a schema
+// file cannot describe yet. orders is the biggest table.
 const launchBarSchema = `
 	CREATE TABLE public.users (id bigint PRIMARY KEY, email text NOT NULL UNIQUE);
 	CREATE TABLE public.orders (
@@ -33,14 +34,14 @@ const launchBarSchema = `
 	CREATE TRIGGER accounts_set_updated_at BEFORE UPDATE ON public.accounts
 		FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 	CREATE TABLE public.notes (id bigint PRIMARY KEY, body text);
+	CREATE SEQUENCE public.invoice_numbers;
+	CREATE TABLE public.invoices (id bigint PRIMARY KEY, number bigint NOT NULL DEFAULT nextval('public.invoice_numbers'));
 	COMMENT ON TABLE public.notes IS 'free-form notes';
 	COMMENT ON COLUMN public.notes.body IS 'markdown';
 	CREATE TABLE public.tags (id bigint PRIMARY KEY, name text COLLATE "C" NOT NULL);
 	CREATE UNLOGGED TABLE public.sessions (id bigint PRIMARY KEY);
 	CREATE TABLE public.records (id bigint PRIMARY KEY);
 	CREATE TABLE public.archived_records (archived_at timestamptz) INHERITS (public.records);
-	CREATE SEQUENCE public.invoice_numbers;
-	CREATE TABLE public.invoices (id bigint PRIMARY KEY, number bigint NOT NULL DEFAULT nextval('public.invoice_numbers'));
 
 	INSERT INTO public.users SELECT g, 'user' || g || '@example.com' FROM generate_series(1, 100) AS g;
 	INSERT INTO public.orders SELECT g, 1 + g % 100, g FROM generate_series(1, 20000) AS g;`
@@ -56,7 +57,7 @@ const launchBarSchema = `
 // exists.
 func TestEnginePostgresLaunchBar(t *testing.T) {
 	const database = "launch_bar_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), launchBarSchema)
 	require.NoError(t, err)
 	credentials := &engine.Credentials{DSN: dsn}
@@ -67,7 +68,7 @@ func TestEnginePostgresLaunchBar(t *testing.T) {
 	pulled := response.Namespaces["public"]
 	require.NotNil(t, pulled)
 
-	assert.Equal(t, []string{"accounts", "events", "notes", "orders", "tags", "users"}, sortedKeys(pulled.Tables))
+	assert.Equal(t, []string{"accounts", "events", "invoices", "notes", "orders", "tags", "users"}, sortedKeys(pulled.Tables))
 	assert.Contains(t, pulled.Tables["orders"], `CONSTRAINT "orders_user_id_fkey" FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE`)
 	assert.Contains(t, pulled.Tables["events"], "WITH (fillfactor='70')")
 	// A column's explicit collation is part of the file, so the baseline
@@ -82,7 +83,6 @@ func TestEnginePostgresLaunchBar(t *testing.T) {
 		"sessions":         schemadiff.ErrUnrenderableUnlogged.Error(),
 		"archived_records": "schema files cannot describe its table inheritance",
 		"records":          schemadiff.ErrUnrenderableInheritance.Error(),
-		"invoices":         schemadiff.ErrUnrenderableDefault.Error(),
 	}, skipped)
 
 	ignored := sortedKeys(skipped)

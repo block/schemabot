@@ -11,7 +11,8 @@ import (
 
 // dependentObjectCauses names the objects that keep PostgreSQL from
 // running a refused column change: the views, row security policies,
-// triggers, and generated columns that read a column the statement retypes
+// triggers, rewrite rules, and generated columns that read a column the
+// statement retypes
 // or drops, the publications whose column list or row filter names it, and
 // the partitioned tables whose key includes it. PostgreSQL
 // refuses the change while any of them stands, even a type change that
@@ -119,7 +120,7 @@ func blockingObjectCauses(d planner.Decision) ([]string, *unrecognizedPlannerVoc
 // retypeBlockedByViewsAndOthers reports a type change that views and also
 // policies, triggers, or generated columns block.
 func retypeBlockedByViewsAndOthers(d planner.Decision) bool {
-	others := len(d.DependentPolicies)+len(d.DependentTriggers)+len(d.DependentGeneratedColumns) > 0
+	others := len(d.DependentPolicies)+len(d.DependentTriggers)+len(d.DependentRules)+len(d.DependentGeneratedColumns) > 0
 	return d.Kind == pgstatement.OpAlterColumnType && len(d.DependentViews) > 0 && others
 }
 
@@ -165,10 +166,13 @@ func retypeMovesDependentsToNewColumn(d planner.Decision) bool {
 // finds them missing.
 func expandContractWithViewsCause(d planner.Decision) string {
 	readers := append(viewReaderParts(d), recreatableDependentParts(d)...)
-	n := len(d.DependentViews) + len(d.DependentPolicies) + len(d.DependentTriggers)
+	n := len(d.DependentViews) + len(d.DependentPolicies) + len(d.DependentTriggers) + len(d.DependentRules)
 	var outside []string
 	if k := len(d.DependentTriggers); k > 0 {
 		outside = append(outside, plural(k, "the trigger", "the triggers"))
+	}
+	if k := len(d.DependentRules); k > 0 {
+		outside = append(outside, plural(k, "the rule", "the rules"))
 	}
 	change := listing(append(outside, viewsNounParts(d)...)) + " outside SchemaBot"
 	if k := len(d.DependentPolicies); k > 0 {
@@ -344,7 +348,7 @@ func viewsDropOrder(d planner.Decision) string {
 // one recipe that moves every one of them out of the way at once, rather
 // than a recipe per kind that each fails while the others stand.
 func recreatableAndGeneratedCause(d planner.Decision) (string, *unrecognizedPlannerVocabulary) {
-	recreatable := len(d.DependentPolicies)+len(d.DependentTriggers) > 0
+	recreatable := len(d.DependentPolicies)+len(d.DependentTriggers)+len(d.DependentRules) > 0
 	generated := len(d.DependentGeneratedColumns) > 0
 	switch {
 	case recreatable && generated && d.Kind == pgstatement.OpAlterColumnType:
@@ -363,16 +367,17 @@ func recreatableAndGeneratedCause(d planner.Decision) (string, *unrecognizedPlan
 	return "", nil
 }
 
-// recreatableDependents names the row security policies and triggers that
-// read the column, the dependents that can be dropped and recreated around
-// the change and that the planner gives one manual path for, and counts
-// them.
+// recreatableDependents names the row security policies, triggers, and
+// rewrite rules that read the column, the dependents that can be dropped and
+// recreated around the change and that the planner gives one manual path
+// for, and counts them.
 func recreatableDependents(d planner.Decision) (named string, n int) {
-	return strings.Join(recreatableDependentParts(d), " and "), len(d.DependentPolicies) + len(d.DependentTriggers)
+	return listing(recreatableDependentParts(d)), len(d.DependentPolicies) + len(d.DependentTriggers) + len(d.DependentRules)
 }
 
-// recreatableDependentParts names the row security policies and the
-// triggers that read the column, each kind as one part of a list.
+// recreatableDependentParts names the row security policies, the triggers,
+// and the rewrite rules that read the column, each kind as one part of a
+// list.
 func recreatableDependentParts(d planner.Decision) []string {
 	var parts []string
 	if k := len(d.DependentPolicies); k > 0 {
@@ -380,6 +385,9 @@ func recreatableDependentParts(d planner.Decision) []string {
 	}
 	if k := len(d.DependentTriggers); k > 0 {
 		parts = append(parts, plural(k, "trigger ", "triggers ")+strings.Join(d.DependentTriggers, ", "))
+	}
+	if k := len(d.DependentRules); k > 0 {
+		parts = append(parts, plural(k, "rule ", "rules ")+strings.Join(d.DependentRules, ", "))
 	}
 	return parts
 }
@@ -389,7 +397,7 @@ func recreatableDependentParts(d planner.Decision) []string {
 // for the steps that act on them, where a bare pronoun could be read as
 // the column.
 func recreatableDependentsNoun(d planner.Decision) string {
-	return strings.Join(recreatableDependentNounParts(d), " and ")
+	return listing(recreatableDependentNounParts(d))
 }
 
 // recreatableDependentNounParts names the kinds of recreatable dependents
@@ -402,14 +410,17 @@ func recreatableDependentNounParts(d planner.Decision) []string {
 	if k := len(d.DependentTriggers); k > 0 {
 		parts = append(parts, "the "+plural(k, "trigger", "triggers"))
 	}
+	if k := len(d.DependentRules); k > 0 {
+		parts = append(parts, "the "+plural(k, "rule", "rules"))
+	}
 	return parts
 }
 
 // recreatableDependentsWhere names the recreatable dependents with where
 // each is changed. SchemaBot manages a policy through the schema file that
 // declares its table, which for a policy that reads the column through a
-// subquery is another table's file, and never manages a trigger, so a
-// trigger is changed outside SchemaBot.
+// subquery is another table's file, and never manages a trigger or a rewrite
+// rule, so those are changed outside SchemaBot.
 func recreatableDependentsWhere(d planner.Decision) string {
 	var parts []string
 	if k := len(d.DependentPolicies); k > 0 {
@@ -418,7 +429,10 @@ func recreatableDependentsWhere(d planner.Decision) string {
 	if k := len(d.DependentTriggers); k > 0 {
 		parts = append(parts, plural(k, "the trigger outside SchemaBot", "the triggers outside SchemaBot"))
 	}
-	return strings.Join(parts, " and ")
+	if k := len(d.DependentRules); k > 0 {
+		parts = append(parts, plural(k, "the rule outside SchemaBot", "the rules outside SchemaBot"))
+	}
+	return listing(parts)
 }
 
 // recreatableDependentsCause gives the path past the policies and triggers
@@ -436,8 +450,8 @@ func recreatableDependentsCause(d planner.Decision) (string, *unrecognizedPlanne
 		return fmt.Sprintf("it drops a column that %s %s; first change %s so %s no longer %s the column",
 			named, reads, where, plural(n, "it", "they"), reads), nil
 	case planner.DependentFixRecreateAroundChange:
-		return fmt.Sprintf("it changes the type of a column that %s %s, which SchemaBot cannot run yet; the change does not rewrite the table, so outside SchemaBot, through a separately reviewed process, drop %s, change the column, and recreate %s in one transaction, which never leaves the table without %s",
-			named, reads, noun, them, them), nil
+		return fmt.Sprintf("it changes the type of a column that %s %s, which SchemaBot cannot run yet; the change does not rewrite the table, so outside SchemaBot, through a separately reviewed process, drop %s, change the column, and recreate %s in one transaction, which never leaves the table without %s%s",
+			named, reads, noun, them, them, firingModeNote(d)), nil
 	case planner.DependentFixExpandContract:
 		return fmt.Sprintf("it changes the type of a column that %s %s and rewrites the table, which SchemaBot cannot run yet; add a column of the new type, have the application write to both while you backfill it, change %s to read the new column and move the application's reads to it, and drop the old column once unused, each as its own change",
 			named, reads, where), nil
@@ -454,10 +468,9 @@ func recreatableDependentsCause(d planner.Decision) (string, *unrecognizedPlanne
 // and writes until it commits, through the rewrite when the change rewrites
 // the table or a generated column added back is stored.
 func retypeBlockedByRecreatableAndGeneratedCause(d planner.Decision) (string, *unrecognizedPlannerVocabulary) {
-	recreatable, _ := recreatableDependents(d)
 	g := len(d.DependentGeneratedColumns)
-	named := recreatable + " and " + plural(g, "generated column ", "generated columns ") + strings.Join(d.DependentGeneratedColumns, ", ")
-	noun := recreatableDependentsNoun(d) + " and " + plural(g, "the generated column", "the generated columns")
+	named := listing(append(recreatableDependentParts(d), plural(g, "generated column ", "generated columns ")+strings.Join(d.DependentGeneratedColumns, ", ")))
+	noun := listing(append(recreatableDependentNounParts(d), plural(g, "the generated column", "the generated columns")))
 	var lock string
 	switch d.DependentFix {
 	case planner.DependentFixExpandContract:
@@ -467,8 +480,28 @@ func retypeBlockedByRecreatableAndGeneratedCause(d planner.Decision) (string, *u
 	default:
 		return "", &unrecognizedPlannerVocabulary{kind: "dependent_fix", value: string(d.DependentFix)}
 	}
-	return fmt.Sprintf("it changes the type of a column that %s read, which SchemaBot cannot run yet: PostgreSQL refuses the change while any of them stands; to keep them, outside SchemaBot, through a separately reviewed process, drop %s, change the column, and recreate them in one transaction, %s",
-		named, noun, lock), nil
+	return fmt.Sprintf("it changes the type of a column that %s read, which SchemaBot cannot run yet: PostgreSQL refuses the change while any of them stands; to keep them, outside SchemaBot, through a separately reviewed process, drop %s, change the column, and recreate them in one transaction, %s%s",
+		named, noun, lock, firingModeNote(d)), nil
+}
+
+// firingModeNote tells an operator recreating triggers or rules to restore
+// how each one fires. A trigger or rule can be disabled, or set to fire only
+// on a replica or always, and CREATE TRIGGER and CREATE RULE make the new one
+// fire in the default mode, so a recipe that recreates them without this step
+// turns a disabled one back on. Policies have no firing mode.
+func firingModeNote(d planner.Decision) string {
+	var kinds []string
+	if len(d.DependentTriggers) > 0 {
+		kinds = append(kinds, "trigger")
+	}
+	if len(d.DependentRules) > 0 {
+		kinds = append(kinds, "rule")
+	}
+	if len(kinds) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("; in the same transaction, use ALTER TABLE to set each recreated %s back to the firing mode it had (disabled, replica or always), since a recreated one fires in the default mode",
+		strings.Join(kinds, " and "))
 }
 
 // generatedColumnsCause gives the path past the generated columns that read

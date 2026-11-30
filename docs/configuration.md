@@ -71,6 +71,11 @@ characters. Consumer `schemabot.yaml` files are not held to this rule: the
 `database:` and `type:` values are folded to lowercase when the file is read,
 so `database: Payments` resolves to the `payments` server key.
 
+A PostgreSQL environment can set `table_owner` beside its `dsn` or `dsn_from`
+to choose the role that owns the tables SchemaBot creates. It means the same as
+on a [`dsn_from` target](#postgresql-dsn_from-targets). An environment routed
+to a `target` sets `table_owner` on the target instead.
+
 For integrated local setup, `storage.database: schemabot` selects a separate database after
 resolving the storage DSN reference. The host, credentials, and connection options are
 preserved, including later credential updates. Both MySQL and PostgreSQL support this field.
@@ -1273,12 +1278,15 @@ environments a pull request's configs cover. A plan that needs a refused read
 fails closed: the pull request's SchemaBot check does not pass until a plan
 succeeds after the reset. When a refused read stops SchemaBot from finding a
 pull request's configs, or from running an `apply` command, SchemaBot retries
-it when the quota resets, and for three hours after the event arrived that wait
-does not use up its retry attempts. After those three hours each refusal uses
-one of the event's five attempts, so an event the quota keeps refusing at every
-hourly reset stops being retried about eight hours after it arrived, and its
-check stays failing until the next push or check re-run. A read refused while one database is being
-planned still fails that plan until the next push or check re-run.
+it when the quota resets, plus up to one minute picked at random, so the events
+the reserve refused until the same reset do not all run again in the same
+second and spend the new quota down to the reserve. For three hours after the
+event arrived that wait does not use up its retry attempts. After those three
+hours each refusal uses one of the event's five attempts, so an event the quota
+keeps refusing at every hourly reset stops being retried about eight hours
+after it arrived, and its check stays failing until the next push or check
+re-run. A read refused while one database is being planned still fails that
+plan until the next push or check re-run.
 
 GitHub's own primary rate limit is handled the same way, whether or not
 `quota-reserve` is set. When GitHub refuses a request because the
@@ -1977,7 +1985,12 @@ The server fails startup validation when
 `concurrent_index_max_duration` is a Go duration string and defaults to `24h`.
 It is the build's server-side `statement_timeout`, and the engine's own
 deadline for the recovery of an abandoned leftover that a build runs before
-building. The server refuses zero, negative, and invalid durations at config
+building. A concurrent build on a table that runs past it is refused, not
+retried, since a retry would run past the same bound. SchemaBot tries to drop
+the invalid index the build left, and the refusal says whether it did; the
+operator raises the bound and applies again. A partitioned table's build that
+finished some partitions is the exception: it is retried, and the retry
+resumes from the partitions already built. The server refuses zero, negative, and invalid durations at config
 load, durations below one millisecond (the resolution of `statement_timeout`;
 a shorter value would round to zero on the server and switch the timer off),
 and durations above the largest `statement_timeout` PostgreSQL itself accepts

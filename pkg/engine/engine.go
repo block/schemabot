@@ -794,8 +794,8 @@ type SchemaChange struct {
 type RollbackBlocker struct {
 	Table string
 	// Reason says what the table carries that a schema file cannot
-	// describe, such as "holds a foreign key added NOT VALID, which a schema
-	// file cannot declare".
+	// describe, such as "foreign keys are not supported in desired row
+	// security".
 	Reason string
 }
 
@@ -927,6 +927,12 @@ type TableChange struct {
 	// compare equal. Empty when the change re-collates no column, and for an
 	// engine that does not report it.
 	CollationChanges []CollationChange
+	// Notes are facts about running this change that its DDL does not show,
+	// for a reviewer to read beside it. Each note is one callout: its first
+	// line is a short sentence, and each later line, after a line feed, is a
+	// detail of it. Display only: nothing gates on them. Empty for most
+	// changes, and for an engine that does not report any.
+	Notes []string
 	// Metadata carries what the engine recorded about this change at plan
 	// time and needs back at apply time, keyed by names the engine owns. The
 	// plan stores it with the change, and every path that hands the change to

@@ -18,7 +18,7 @@ import (
 )
 
 func TestEngineAtomicRowSecurityPlanAndApply(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "rls_apply")
+	dsn, db := testutil.StartSharedPostgres(t, "rls_apply")
 	_, err := db.ExecContext(t.Context(), `
   CREATE TABLE public.documents (
    id bigint PRIMARY KEY,
@@ -79,7 +79,7 @@ func TestEngineAtomicRowSecurityPlanAndApply(t *testing.T) {
 // restores the original policy in one transaction (RV-7).
 func TestEngineRowSecurityChangeRollsBack(t *testing.T) {
 	const database = "rls_rollback"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	ctx, cancel := context.WithTimeout(t.Context(), postgresApplyDeadline)
 	defer cancel()
 	_, err := db.ExecContext(ctx, `
@@ -132,7 +132,7 @@ func TestEngineRowSecurityChangeRollsBack(t *testing.T) {
 }
 
 func TestEngineAtomicRowSecurityRefusesLatePolicyAddition(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "rls_late")
+	dsn, db := testutil.StartSharedPostgres(t, "rls_late")
 	_, err := db.ExecContext(t.Context(), `
   CREATE TABLE public.documents (id bigint PRIMARY KEY);
   ALTER TABLE public.documents ENABLE ROW LEVEL SECURITY;
@@ -164,7 +164,7 @@ func TestEngineAtomicRowSecurityRefusesLatePolicyAddition(t *testing.T) {
 }
 
 func TestEnginePlanRefusesDuplicateRowSecurityDeclarations(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "rls_duplicates")
+	dsn, db := testutil.StartSharedPostgres(t, "rls_duplicates")
 	_, err := db.ExecContext(t.Context(), `
   CREATE TABLE public.documents (id bigint PRIMARY KEY);
   ALTER TABLE public.documents ENABLE ROW LEVEL SECURITY;
@@ -213,7 +213,7 @@ func TestEnginePlanRefusesDuplicateRowSecurityDeclarations(t *testing.T) {
 // The table is new and holds no rows, so the change is not unsafe. Rolling
 // the plan back drops the table, which is unsafe.
 func TestEngineCreateWithRowSecurityPlanAndApply(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "rls_create")
+	dsn, db := testutil.StartSharedPostgres(t, "rls_create")
 	files := schema.SchemaFiles{"public": {Files: map[string]string{"documents.sql": `
   CREATE TABLE documents (
    id bigint PRIMARY KEY
@@ -275,7 +275,7 @@ func TestEngineCreateWithRowSecurityPlanAndApply(t *testing.T) {
 // without row security gets, naming the schema to create, instead of failing
 // the plan.
 func TestEngineCreateWithRowSecurityInAMissingSchemaIsBlocked(t *testing.T) {
-	dsn, _ := testutil.StartPostgres(t, "rls_create_missing_schema")
+	dsn, _ := testutil.StartSharedPostgres(t, "rls_create_missing_schema")
 	eng := New()
 	plan := func(t *testing.T, file string) engine.TableChange {
 		t.Helper()
@@ -310,7 +310,7 @@ func TestEngineCreateWithRowSecurityInAMissingSchemaIsBlocked(t *testing.T) {
 // rather than failing as an internal error. With documents applied, the same
 // file plans as one create with its row security.
 func TestEngineCreateWithRowSecurityRefusesAPolicyReadingATableTheTargetLacks(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "rls_create_reads_new")
+	dsn, db := testutil.StartSharedPostgres(t, "rls_create_reads_new")
 	const documents = `CREATE TABLE documents (id bigint PRIMARY KEY, owner text NOT NULL);`
 	const shares = `
   CREATE TABLE shares (id bigint PRIMARY KEY, document_id bigint NOT NULL);
@@ -340,7 +340,7 @@ func TestEngineCreateWithRowSecurityRefusesAPolicyReadingATableTheTargetLacks(t 
 // derives the same statements. A schema file edited after the review derives
 // a different sequence, so the apply refuses and creates nothing.
 func TestEngineCreateWithRowSecurityRefusesAnUnreviewedSequence(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "rls_create_changed")
+	dsn, db := testutil.StartSharedPostgres(t, "rls_create_changed")
 	reviewed := schema.SchemaFiles{"public": {Files: map[string]string{"documents.sql": `
   CREATE TABLE documents (id bigint PRIMARY KEY);
   ALTER TABLE documents ENABLE ROW LEVEL SECURITY;
@@ -373,7 +373,7 @@ func TestEngineCreateWithRowSecurityRefusesAnUnreviewedSequence(t *testing.T) {
 // it as what blocks the rollback rather than capturing a rollback that would
 // leave its policies out (RV-7).
 func TestCaptureOriginalFilesBlocksRowSecurityItCannotRender(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "capture_rls_fk")
+	dsn, db := testutil.StartSharedPostgres(t, "capture_rls_fk")
 	_, err := db.ExecContext(t.Context(), `
   CREATE TABLE public.accounts (id bigint PRIMARY KEY);
   CREATE TABLE public.documents (id bigint PRIMARY KEY, account_id bigint REFERENCES public.accounts (id));
@@ -427,7 +427,7 @@ func TestEngineFirstRowSecurityRollsBack(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			dsn, db := testutil.StartPostgres(t, tt.database)
+			dsn, db := testutil.StartSharedPostgres(t, tt.database)
 			ctx, cancel := context.WithTimeout(t.Context(), postgresApplyDeadline)
 			defer cancel()
 			_, err := db.ExecContext(ctx, tt.setup)
@@ -481,4 +481,54 @@ func TestEngineFirstRowSecurityRollsBack(t *testing.T) {
 			assert.True(t, converged.NoChanges)
 		})
 	}
+}
+
+// A table whose id default draws from a sequence it does not own turns on
+// row security. The apply enables it and adds the policy, and a row inserted
+// afterwards still takes its id from that sequence.
+func TestEngineRowSecurityApplyKeepsAnUnownedSequenceDefault(t *testing.T) {
+	const database = "rls_unowned_sequence"
+	dsn, db := testutil.StartSharedPostgres(t, database)
+	ctx, cancel := context.WithTimeout(t.Context(), postgresApplyDeadline)
+	defer cancel()
+	_, err := db.ExecContext(ctx, `
+  CREATE SEQUENCE public.shared_ids START WITH 100;
+  CREATE TABLE public.words (id bigint PRIMARY KEY DEFAULT nextval('public.shared_ids'), body text);
+ `)
+	require.NoError(t, err)
+	files := schema.SchemaFiles{"public": {Files: map[string]string{"words.sql": "CREATE TABLE words (id bigint PRIMARY KEY DEFAULT nextval('shared_ids'), body text);\n" +
+		"ALTER TABLE words ENABLE ROW LEVEL SECURITY;\n" +
+		"CREATE POLICY readers ON words FOR SELECT USING (true);\n"}}}
+	eng := New()
+	plan, err := eng.Plan(ctx, &engine.PlanRequest{Database: database, Credentials: &engine.Credentials{DSN: dsn}, SchemaFiles: files})
+	require.NoError(t, err)
+	require.Len(t, plan.Changes, 1)
+	require.Len(t, plan.Changes[0].TableChanges, 1)
+	change := plan.Changes[0].TableChanges[0]
+	assert.Equal(t, "words", change.Table)
+	assert.Contains(t, change.DDL, "ENABLE ROW LEVEL SECURITY")
+	assert.Contains(t, change.DDL, `CREATE POLICY "readers"`)
+	req := applyRequest(dsn, "words", change.DDL)
+	req.SchemaFiles = files
+	applied, err := eng.Apply(ctx, req)
+	require.NoError(t, err)
+	require.True(t, applied.Accepted)
+	progress := awaitPostgresProgress(t, eng, "words")
+	require.Equal(t, engine.StateCompleted, progress.State, progress.ErrorMessage)
+
+	var enabled bool
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT relrowsecurity FROM pg_class WHERE oid = 'public.words'::regclass`).Scan(&enabled))
+	assert.True(t, enabled)
+	var id int64
+	require.NoError(t, db.QueryRowContext(ctx, `INSERT INTO public.words (body) VALUES ('hello') RETURNING id`).Scan(&id))
+	assert.Equal(t, int64(100), id, "the insert takes its id from the shared sequence")
+	var sequenceDefault string
+	require.NoError(t, db.QueryRowContext(ctx, `
+  SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef
+  WHERE adrelid = 'public.words'::regclass AND adnum = 1`).Scan(&sequenceDefault))
+	assert.Equal(t, "nextval('shared_ids'::regclass)", sequenceDefault)
+
+	again, err := eng.Plan(ctx, &engine.PlanRequest{Database: database, Credentials: &engine.Credentials{DSN: dsn}, SchemaFiles: files})
+	require.NoError(t, err)
+	assert.True(t, again.NoChanges)
 }

@@ -190,16 +190,16 @@ without an interactive login. If your proxy protects `/api/*`, give `/webhook`
 a separate route that accepts GitHub deliveries and lets SchemaBot verify
 their signatures. This does not require making the API public.
 
-Always configure the webhook secret for a shared installation. Without it,
-the single-App configuration currently skips signature verification and
-accepts unsigned deliveries, and the webhook handler logs a warning that names
-the missing secret. A future release will refuse unsigned deliveries when no
-secret is set. A program that embeds the `pkg/webhook` handler and wants to
-accept unsigned deliveries on purpose, such as a test or a local harness, passes
-`webhook.WithInsecureSkipSignatureVerification()` when it builds the handler,
-which silences the warning. The `schemabot serve` command already refuses to
-start without a webhook secret. A signed delivery proves where the event came
-from; it does not grant the comment author permission to apply a change.
+Always configure the webhook secret. The `schemabot serve` command refuses to
+start without one, and a webhook handler built without one refuses every
+delivery with `401`, logging `auth_status=missing_webhook_secret`. A program
+that embeds the `pkg/webhook` handler and wants to accept unsigned deliveries
+on purpose, such as a test or a local harness, passes
+`webhook.WithInsecureSkipSignatureVerification()` when it builds the handler.
+The opt-in applies only to a handler built for a single App. A handler built
+for several Apps, and a delivery from a repository webhook, still need a secret
+for the App or repository that sent it. A signed delivery proves where the event came from; it does not grant the
+comment author permission to apply a change.
 
 Set command permissions and check the connection below. You can configure
 CLI and API access separately if you need those interfaces too.
@@ -672,6 +672,10 @@ permission levels, called **tiers** in configuration and logs:
 
 Creating a plan requires write access because it stages a change. Reading a
 plan that already exists requires only read access.
+
+Forcing the release of a lock someone else holds (`schemabot unlock --force`)
+is an admin operation. When you [grant a team access to a
+database](#per-database-operator-scoping), that grant does not include it.
 
 Read permission covers all databases managed by the server; it cannot be
 restricted to one database. Per-database and per-environment permissions apply

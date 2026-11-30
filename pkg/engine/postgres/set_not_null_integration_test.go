@@ -46,7 +46,7 @@ func constraintCount(t *testing.T, db *sql.DB, table, name string) int {
 // NULL with no helper left behind, and a fresh plan is empty.
 func TestEngineApplySetNotNull(t *testing.T) {
 	const database = "apply_set_not_null_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.accounts (id bigint PRIMARY KEY, display_name text, "order" integer);
 		INSERT INTO public.accounts VALUES (1, 'Ada', 1), (2, 'Grace', 2)`)
@@ -203,7 +203,7 @@ const nullDisplayNameDetail = `existing rows in "accounts" hold NULL in column "
 // validation with the broken-rows detail. It returns the plan it applied.
 func failSetNotNullOverANullRow(t *testing.T, database string) (*sql.DB, string, *Engine, *engine.PlanResult) {
 	t.Helper()
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.accounts (id bigint PRIMARY KEY, display_name text);
 		INSERT INTO public.accounts VALUES (1, 'Ada'), (2, NULL)`)
@@ -254,7 +254,7 @@ func applyStep(t *testing.T, eng *Engine, dsn, namespace, key string, tc engine.
 // nothing; the operator is told to re-plan.
 func TestEngineApplySetNotNullRefusesToDropAReplacedHelper(t *testing.T) {
 	const database = "apply_set_not_null_replaced_helper_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.accounts (id bigint PRIMARY KEY, display_name text);
 		INSERT INTO public.accounts VALUES (1, 'Ada')`)

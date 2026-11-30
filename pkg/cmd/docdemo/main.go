@@ -963,7 +963,7 @@ func main() {
 			panic("start fixture requires a loopback HTTP endpoint")
 		}
 		cmd := commands.StartCmd{ControlFlags: commands.ControlFlags{ApplyID: rolloutApplyID, Environment: "production"}, Watch: true}
-		if err := cmd.Run(&commands.Globals{Endpoint: endpoint.String()}); err != nil {
+		if err := cmd.Run(context.Background(), &commands.Globals{Endpoint: endpoint.String()}); err != nil {
 			panic(err)
 		}
 		return

@@ -9,6 +9,7 @@ import (
 	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/apitypes"
 	ghclient "github.com/block/schemabot/pkg/github"
+	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/webhook/action"
 	"github.com/block/schemabot/pkg/webhook/templates"
@@ -236,6 +237,7 @@ func runControlCommand[R any](
 		ApplyID:     result.ApplyID,
 		Environment: result.Environment,
 		Caller:      caller,
+		CommandID:   prControlCommandID(apply, result),
 	}
 	if result.OverrideGiven {
 		request.Override = result.Override
@@ -278,6 +280,19 @@ func runControlCommand[R any](
 		return controlOutcome[R]{}
 	}
 	return controlOutcome[R]{resp: resp, apply: apply}
+}
+
+// prControlCommandID names the operator command a PR comment carries. GitHub
+// redelivers a comment with the same comment ID, and only a new comment gets a
+// new one, so an operation that records its command once answers a redelivery
+// with the outcome of the first run instead of running again. A later comment
+// on the same apply has a higher comment ID, so a delayed redelivery of an
+// earlier one never undoes what the later comment settled.
+func prControlCommandID(apply *storage.Apply, result CommandResult) string {
+	if result.CommentID <= 0 {
+		return ""
+	}
+	return storage.NewControlCommandID(apply.ID, result.CommentID)
 }
 
 // answerControlExecuteError posts the answer to a control operation that
@@ -574,13 +589,44 @@ func (h *Handler) releaseCommandCore(parent context.Context, repo string, pr int
 	ctx, cancel := h.commandContext(parent, commandTimeout)
 	defer cancel()
 
+	// A command that already ran is answered with how that run ended, which
+	// may be a release that did not take effect. Its own reply says so; the
+	// refusal comment would quote the failure, whose text is internal.
 	outcome := runControlCommand(h, ctx, repo, pr, installationID, requestedBy, result, action.Release,
 		h.service.ExecuteRelease,
-		func(r *apitypes.ReleaseResponse) bool { return r.Accepted },
+		func(r *apitypes.ReleaseResponse) bool {
+			return r.Accepted || r.Status == apitypes.ControlStatusAlreadyHandled
+		},
 		func(r *apitypes.ReleaseResponse) string { return r.ErrorMessage })
 	resp := outcome.resp
 	if resp == nil {
 		return outcome.retry, outcome.err
+	}
+	if resp.Status == apitypes.ControlStatusAlreadyHandled {
+		h.logger.Info("release PR command already ran; answering with its outcome instead of releasing again",
+			"repo", repo,
+			"pr", pr,
+			"apply_id", result.ApplyID,
+			"environment", result.Environment,
+			"requested_by", requestedBy,
+			"comment_id", result.CommentID,
+			"released", resp.Accepted,
+			"apply_state", outcome.apply.State,
+			"error_message", resp.ErrorMessage)
+		// The apply as loaded for this command says whether release still
+		// applies, so the reply offers a retry only when one would be admitted.
+		applyState := state.NormalizeState(outcome.apply.State)
+		h.postComment(repo, pr, installationID, templates.RenderReleaseCommandAlreadyHandled(templates.ReleaseCommandAlreadyHandledData{
+			ApplyID:     result.ApplyID,
+			Environment: result.Environment,
+			RequestedBy: requestedBy,
+			Tenant:      h.deploymentTenant(),
+			Released:    resp.Accepted,
+			ApplyState:  applyState,
+			Terminal:    state.IsTerminalApplyState(applyState),
+			Paused:      state.IsState(applyState, state.Apply.Paused),
+		}))
+		return false, nil
 	}
 
 	h.logger.Info("release PR command accepted",

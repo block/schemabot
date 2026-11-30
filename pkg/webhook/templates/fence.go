@@ -386,10 +386,22 @@ const sqlBlockSeparator = "\n"
 // with no room for one byte of the first block writes the marker alone, so
 // the section never renders a fence its share cannot hold.
 func writeSQLFencedBlocks(sb *strings.Builder, contents []string, budget *ddlBlockBudget) {
+	writeSQLFencedBlocksWithCallouts(sb, contents, nil, budget)
+}
+
+// writeSQLFencedBlocksWithCallouts writes the blocks writeSQLFencedBlocks
+// does, each followed by its entry in callouts, text that renders outside the
+// block. A block's callout is charged to the share with it, so a block is
+// shown only with room left for its callout.
+func writeSQLFencedBlocksWithCallouts(sb *strings.Builder, contents, callouts []string, budget *ddlBlockBudget) {
 	share := budget.take()
 	spent := 0
 	for i, content := range contents {
-		room := share - spent
+		var callout string
+		if i < len(callouts) {
+			callout = callouts[i]
+		}
+		room := share - spent - len(callout)
 		if i > 0 {
 			room -= len(sqlBlockSeparator)
 		}
@@ -402,8 +414,9 @@ func writeSQLFencedBlocks(sb *strings.Builder, contents []string, budget *ddlBlo
 			sb.WriteString(sqlBlockSeparator)
 			spent += len(sqlBlockSeparator)
 		}
-		spent += sqlBlockSize(content)
+		spent += sqlBlockSize(content) + len(callout)
 		writeFencedBlock(sb, "sql", content)
+		sb.WriteString(callout)
 		if truncated {
 			budget.writeTruncationMarker(sb)
 			break

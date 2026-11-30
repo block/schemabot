@@ -1526,7 +1526,9 @@ which answers them through the drive tail's own terminal sweep
 the once-per-command recording of a command its caller can send more than once, which answers a
 re-send of a command that already settled instead of re-arming it (`RequestPendingCommand`,
 `pkg/storage/internal/sqlstore/control_requests.go`, reached from the cutover intake in
-`pkg/tern/local_control.go`),
+`pkg/tern/local_control.go` and from the release intake in `pkg/api/control_handlers.go`, where a
+release PR comment arrives named by its apply and comment (`prControlCommandID`,
+`pkg/webhook/control.go`)),
 and the cutover admission gate, which refuses a request against an apply already in a terminal
 state instead of recording it (`cutoverRequestReadiness`, `pkg/api/control_handlers.go`).
 
@@ -1908,6 +1910,19 @@ differently (`TestShardFailureReasonsReadTheSameOnEverySurface`,
 `TestWatchModel_ShardedApplyGroupsFailedShards` in `pkg/cmd/commands` pinning the watch view to the same
 callout.
 
+### UX-10: A plan's SQL is only what the apply runs
+
+The SQL a plan shows, in the CLI and the PR comment, holds only the statements the apply will run.
+What SchemaBot tells a reviewer about a statement, such as that it touches only the catalog or a
+fact an engine reports about running it, renders as text beneath the statement, never as a comment
+inside its SQL. Every engine's plan reads the same way, and the SQL can be copied as it stands.
+*Enforced:* the one derivation of a statement's callouts (`StatementCallouts` in
+`pkg/presentation/change_notes.go`), each surface printing them after the statement
+(`writeLabeledPlanDDLBlocks` in `pkg/webhook/templates/plan.go` and `WriteSQLChanges` in
+`pkg/cmd/internal/templates/plan.go`), and a test that renders a statement carrying every kind of
+callout through both surfaces and fails when one lands inside the SQL
+(`TestPlanSQLHoldsOnlyStatements` in `pkg/cmd/internal/templates`).
+
 ## Recovery (RC)
 
 ### RC-1: Nothing is orphaned
@@ -2066,6 +2081,13 @@ each statement the confirmed plan ran to the engine's record of the objects it a
 that differs refuses the confirmation, or stops the automatic apply for manual confirmation
 (`memberWorkDifference` and `objectsChangedSinceReview` in `pkg/webhook/apply_member_work.go`,
 called from `executeApply` in `pkg/webhook/apply_execute.go`).
+An automatic apply whose plan differs from the plan the PR last showed for the same head, or
+whose earlier plans cannot be read, waits for manual confirmation against a comment that names
+what changed. A plan comment's post is recorded before it is made, so a post whose outcome was
+not recorded also waits for confirmation (`planThisPRShowedBefore` and
+`planChangedSincePRPlanCause` in `pkg/webhook/apply_pr_plan_drift.go`, called from
+`applyCommandCore` in `pkg/webhook/apply_handlers.go`; `publishPlans` in
+`pkg/webhook/plan_comment_retire.go`).
 The cross-deployment comparison a plan is reviewed against
 is a separate, earlier mechanism (`pkg/tern/change_set_compare.go`, applied on the review-drift
 and rollup paths). Rollback confirmation also re-checks the lock owner and pinned plan in the
@@ -2107,7 +2129,9 @@ shard's included (`pkg/cmd/commands/apply.go`, `pkg/cmd/commands/rollback.go`, o
 `rollback-confirm`, which blocks without `--allow-unsafe` on every unsafe change the lock-pinned
 rollback plan carries, a divergent shard's included, and sends `allow_unsafe` only when the flag
 is passed (`blockRollbackUnsafeWithoutOptIn` and `rollbackPlanUnsafeChanges` in
-`pkg/webhook/rollback.go`). The rollback pin lasts only as long as the plan comment that names
+`pkg/webhook/rollback.go`), and never confirms a rollback plan created after its comment was
+written, so a delivery that runs late carries neither its confirmation nor its opt-in to a plan
+pinned since (`rollbackPlanPostdatesConfirmation` in `pkg/webhook/rollback.go`). The rollback pin lasts only as long as the plan comment that names
 those changes: when that comment cannot be posted, `rollback` withdraws its pin before returning
 (`withdrawUndisclosedRollbackPin` in `pkg/webhook/rollback.go`, over the conditional
 `LockStore.ClearPendingPlanID`). On the data plane, apply admission requires the opt-in for the
@@ -2139,7 +2163,7 @@ privilege, size, and partitioned index shape gates in `pkg/engine/postgres/postg
 table drop gates in `pkg/engine/postgres/table_drop.go`, plus the schema file parse refusals in
 `pkg/engine/postgres/desired_file_refusal.go`, RLS admission refusals
 in `pkg/engine/postgres/row_security.go` and enum type refusals, the type privilege gate, and
-blocked label additions in `pkg/engine/postgres/enum_type.go` that abort plan creation or mark the
+blocked enum type steps in `pkg/engine/postgres/enum_type.go` that abort plan creation or mark the
 plan blocked, and the apply-time gates in `pkg/engine/postgres/row_security_apply.go` and
 `pkg/engine/postgres/enum_type_apply.go`); the whole-plan
 blocked verdict (`storage.Plan.BlockedApplyError`, `pkg/storage`) checked at every apply admission
@@ -2513,6 +2537,16 @@ before the drive, which hands the claim back with `ReturnUnstartedClaim`
 The start request records the override that admitted it in `startControlRequestMetadata`
 (`pkg/api/control_handlers.go`). `StoppedByFreeze` (`pkg/api/freeze_stopped_by.go`) names the freeze
 for the progress response and the pull request comments.
+
+### AZ-13: A webhook delivery is acted on only when its signature verifies
+
+Every webhook delivery is verified against a secret configured for the App or repository webhook
+that sent it, before any handler runs. A delivery with no secret to verify against is refused,
+never accepted unsigned: nothing else can prove it came from the code host. Skipping verification
+takes an explicit opt-in on the handler, for tests and local harnesses, and the server never sets
+it. *Enforced:* `authenticateWebhook` (`pkg/webhook/handler.go`), with the opt-in
+`WithInsecureSkipSignatureVerification` and the server's startup refusal of an empty secret in
+`pkg/serve/serve.go`; `TestUnsignedDeliveryWithoutSecret` (`pkg/webhook/unsigned_delivery_test.go`).
 
 ## Structural enforcement
 

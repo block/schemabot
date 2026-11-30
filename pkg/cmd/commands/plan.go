@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -50,6 +51,17 @@ func (cmd *PlanCmd) Run(g *Globals) error {
 			return client.ExitWithJSON("config_error", err.Error())
 		}
 		return err
+	}
+
+	fromProject, err := g.applyProjectProfile(cfg)
+	if err != nil {
+		if cmd.JSON {
+			return client.ExitWithJSON("config_error", err.Error())
+		}
+		return err
+	}
+	if fromProject && !cmd.JSON {
+		writeProjectProfile(os.Stdout, g.Profile)
 	}
 
 	ep, err := client.ResolveEndpointWithProfile(g.Endpoint, g.Profile)
@@ -564,6 +576,7 @@ func collectPlanWork(result *apitypes.PlanResponse) planWork {
 			TableName:   tbl.TableName,
 			DDL:         tbl.DDL,
 			CatalogOnly: tbl.LabeledCatalogOnly(),
+			Notes:       tbl.Notes,
 		})
 	}
 	for _, c := range w.namespaceMap {
@@ -844,9 +857,10 @@ func planFingerprint(result *apitypes.PlanResponse) string {
 
 	var ddls []string
 	for _, tbl := range result.RenderedTables() {
-		// The catalog-only label renders above the DDL, so two environments
-		// that run the same DDL with different proofs render apart.
-		ddls = append(ddls, fmt.Sprintf("%s:%s:%s:%t:%s", renderedNamespace(tbl.Namespace, result.Database), tbl.ChangeType, tbl.TableName, tbl.LabeledCatalogOnly(), tbl.DDL))
+		// The catalog-only label and the notes render above the DDL, so two
+		// environments that run the same DDL with different proofs or notes
+		// render apart.
+		ddls = append(ddls, fmt.Sprintf("%s:%s:%s:%t:%q:%s", renderedNamespace(tbl.Namespace, result.Database), tbl.ChangeType, tbl.TableName, tbl.LabeledCatalogOnly(), tbl.Notes, tbl.DDL))
 	}
 	namespacesWithDDL := map[string]bool{}
 	for _, tbl := range result.RenderedTables() {

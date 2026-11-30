@@ -149,10 +149,6 @@ type Handler struct {
 	// configured. Set by WithInsecureSkipSignatureVerification.
 	insecureSkipSignatureVerification bool
 
-	// unsignedDeliveryWarnOnce limits the "signature verification skipped"
-	// warning to one log line per Handler rather than one per delivery.
-	unsignedDeliveryWarnOnce sync.Once
-
 	durableWebhookDispatch      bool
 	durableWebhookDriverCount   int
 	durableWebhookPollInterval  time.Duration
@@ -228,10 +224,15 @@ type Handler struct {
 	mergeGatePollInterval  time.Duration
 	mergeGateLeaseDuration time.Duration
 	mergeGateSweepLookback time.Duration
-	mergeGateMu            sync.Mutex
-	mergeGateStop          chan struct{}
-	mergeGateCancel        context.CancelFunc
-	mergeGateWg            sync.WaitGroup
+	// mergeGateSweepFloorCandidate is the sweep floor this server stores when
+	// it finds none: the time the handler was built. The server builds the
+	// handler before its operator starts, so every apply this server completes
+	// completes at or after it, however many passes it takes to store it.
+	mergeGateSweepFloorCandidate time.Time
+	mergeGateMu                  sync.Mutex
+	mergeGateStop                chan struct{}
+	mergeGateCancel              context.CancelFunc
+	mergeGateWg                  sync.WaitGroup
 	// mergeGateKick wakes the driver to run a pass now instead of waiting
 	// for the next poll tick; buffered so one pending kick coalesces any
 	// number of concurrent recordings.
@@ -299,8 +300,7 @@ func WithPreviousRepoWebhookSecret(secret []byte) HandlerOption {
 // accept unsigned deliveries when no webhook secret is configured. It is for
 // tests and local harnesses only; a deployment that receives deliveries from
 // GitHub must configure a webhook secret instead. Without a secret and without
-// this option, the handler still accepts unsigned deliveries today and logs a
-// warning, and a future release will refuse them.
+// this option, the handler refuses every delivery.
 func WithInsecureSkipSignatureVerification() HandlerOption {
 	return func(h *Handler) {
 		h.insecureSkipSignatureVerification = true
@@ -427,27 +427,28 @@ func NewHandlerWithClientSet(service *api.Service, ghClients github.ClientSet, w
 // for legacy single-secret behavior (used internally by NewHandler).
 func NewHandlerWithDispatch(service *api.Service, ghClients github.ClientSet, webhookSecretsByApp map[string][]byte, webhookAppByID map[int64]string, logger *slog.Logger, opts ...HandlerOption) *Handler {
 	h := &Handler{
-		service:                     service,
-		ghClients:                   ghClients,
-		webhookSecretsByApp:         maps.Clone(webhookSecretsByApp),
-		webhookAppByID:              maps.Clone(webhookAppByID),
-		logger:                      logger,
-		durableWebhookPollInterval:  defaultDurableWebhookPollInterval,
-		durableWebhookLeaseDuration: defaultDurableWebhookLeaseDuration,
-		webhookReconcileInterval:    defaultWebhookReconcileInterval,
-		webhookReconcileLookback:    defaultWebhookReconcileLookback,
-		webhookReconcileGrace:       defaultWebhookReconcileGrace,
-		webhookReconcileMaxPages:    defaultWebhookReconcileMaxPages,
-		mergeGatePollInterval:       defaultMergeGatePollInterval,
-		mergeGateLeaseDuration:      defaultMergeGateLeaseDuration,
-		mergeGateSweepLookback:      defaultMergeGateSweepLookback,
-		mergeGateKick:               make(chan struct{}, 1),
-		mergeGatePRChanges:          newPRChangesCache(),
-		webhookReconcileScanClaim:   defaultWebhookReconcileScanClaim,
-		checkSuiteRecoveryGrace:     defaultCheckSuiteRecoveryGrace,
-		priorEnvCheckMaxAttempts:    defaultPriorEnvCheckMaxAttempts,
-		priorEnvCheckRetryInterval:  defaultPriorEnvCheckRetryInterval,
-		shardedPlans:                newShardedPlanCache(),
+		service:                      service,
+		ghClients:                    ghClients,
+		webhookSecretsByApp:          maps.Clone(webhookSecretsByApp),
+		webhookAppByID:               maps.Clone(webhookAppByID),
+		logger:                       logger,
+		durableWebhookPollInterval:   defaultDurableWebhookPollInterval,
+		durableWebhookLeaseDuration:  defaultDurableWebhookLeaseDuration,
+		webhookReconcileInterval:     defaultWebhookReconcileInterval,
+		webhookReconcileLookback:     defaultWebhookReconcileLookback,
+		webhookReconcileGrace:        defaultWebhookReconcileGrace,
+		webhookReconcileMaxPages:     defaultWebhookReconcileMaxPages,
+		mergeGatePollInterval:        defaultMergeGatePollInterval,
+		mergeGateLeaseDuration:       defaultMergeGateLeaseDuration,
+		mergeGateSweepLookback:       defaultMergeGateSweepLookback,
+		mergeGateSweepFloorCandidate: time.Now().UTC().Truncate(time.Second),
+		mergeGateKick:                make(chan struct{}, 1),
+		mergeGatePRChanges:           newPRChangesCache(),
+		webhookReconcileScanClaim:    defaultWebhookReconcileScanClaim,
+		checkSuiteRecoveryGrace:      defaultCheckSuiteRecoveryGrace,
+		priorEnvCheckMaxAttempts:     defaultPriorEnvCheckMaxAttempts,
+		priorEnvCheckRetryInterval:   defaultPriorEnvCheckRetryInterval,
+		shardedPlans:                 newShardedPlanCache(),
 	}
 	for _, opt := range opts {
 		opt(h)
@@ -1456,18 +1457,12 @@ func (h *Handler) authenticateWebhook(r *http.Request, body []byte) (appName str
 	// Legacy single-App mode.
 	secret := h.webhookSecretsByApp[defaultAppName]
 	if len(secret) == 0 {
-		// No secret configured — preserve historical behaviour and skip
-		// signature verification entirely. The explicit opt-in skips silently;
-		// without it the handler warns once, since an embedder that built the
-		// handler with an unset secret is accepting forged deliveries.
+		// Without a secret nothing can prove a delivery came from GitHub, so
+		// the delivery is refused (AZ-13), the same answer multi-App mode gives
+		// an App with no secret. Only an explicit opt-in, for tests and local
+		// harnesses, accepts deliveries unsigned.
 		if !h.insecureSkipSignatureVerification {
-			h.unsignedDeliveryWarnOnce.Do(func() {
-				h.logger.Warn("webhook signature verification is skipped because no webhook secret is configured; "+
-					"set the webhook secret or pass WithInsecureSkipSignatureVerification to the webhook handler, "+
-					"as a future release will refuse unsigned deliveries",
-					"delivery_id", r.Header.Get(headerDeliveryID),
-					"event", r.Header.Get("X-GitHub-Event"))
-			})
+			return defaultAppName, 0, "missing_webhook_secret", false
 		}
 		return defaultAppName, 0, "", true
 	}

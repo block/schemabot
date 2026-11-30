@@ -295,6 +295,7 @@ func TestExecutionContractVerdictCoversEveryExecution(t *testing.T) {
 		planner.ExecutionBlockingIndexDrop:          blockingIndexDropReason("users"),
 		planner.ExecutionPartitionedKeyBuild:        partitionedKeyBuildReason("users"),
 		planner.ExecutionPartitionedForeignKeyBuild: partitionedForeignKeyBuildReason("users"),
+		planner.ExecutionOnlineAttach:               onlineAttachReason("users"),
 	}
 	for _, execution := range planner.Executions() {
 		t.Run(string(execution), func(t *testing.T) {
@@ -447,10 +448,11 @@ func TestExecutionVerdictGeneratedExpressionChange(t *testing.T) {
 	}
 }
 
-// A foreign key the planner cannot bind fails the plan with the fix appended:
-// the referenced table must already exist on the target, and the planning
-// role must be able to read and reference it. The remedy matches through wrapping, and any
-// other failure gets none.
+// A foreign key that references a table the target does not have fails the
+// plan with the fix appended: the referenced table must already exist on the
+// target. The remedy matches through wrapping, and any other failure gets
+// none, a referenced table the planning role cannot read or reference
+// included, since that refusal leads with its grant.
 func TestReferencedTableRemedy(t *testing.T) {
 	for _, tt := range []struct {
 		name string
@@ -459,10 +461,8 @@ func TestReferencedTableRemedy(t *testing.T) {
 	}{
 		{"not found", fmt.Errorf("plan: %w: public.customers", schemadiff.ErrReferencedTableNotFound),
 			"; a foreign key can reference only a table that already exists on the target, so apply the referenced table first, then add the foreign key to the file in a later change"},
-		{"not readable", fmt.Errorf("plan: %w: public.customers", schemadiff.ErrReferencedTableNotReadable),
-			"; grant the planning role SELECT on the referenced table, then re-plan"},
-		{"not referenceable", fmt.Errorf("plan: %w: public.customers", schemadiff.ErrReferencedTableNotReferenceable),
-			"; grant the planning role REFERENCES on the referenced table, then re-plan"},
+		{"not readable", fmt.Errorf("plan: %w: public.customers", schemadiff.ErrReferencedTableNotReadable), ""},
+		{"not referenceable", fmt.Errorf("plan: %w: public.customers", schemadiff.ErrReferencedTableNotReferenceable), ""},
 		{"other failure", errors.New("connection reset"), ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1059,7 +1059,7 @@ func TestBlockMissingPrivilegesRejectsExecutableStepWithoutTier(t *testing.T) {
 	report.Table = "users"
 	changes := []engine.TableChange{{Table: "users", DDL: "ALTER TABLE public.users ADD COLUMN email text"}}
 
-	_, err := blockMissingPrivileges(t.Context(), nil, "orders_db", report, changes, []preflight.Tier{tierUnderived}, "")
+	_, _, err := blockMissingPrivileges(t.Context(), nil, "orders_db", report, changes, []preflight.Tier{tierUnderived}, "")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "carries no privilege tier")
 }
@@ -1136,7 +1136,7 @@ func TestBlockMissingPrivilegesRequiresTargetTable(t *testing.T) {
 		DDL:   "ALTER TABLE public.users ADD COLUMN email text",
 	}}
 
-	_, err := blockMissingPrivileges(t.Context(), nil, "orders_db", report, changes, []preflight.Tier{preflight.TierAlterInPlace}, "")
+	_, _, err := blockMissingPrivileges(t.Context(), nil, "orders_db", report, changes, []preflight.Tier{preflight.TierAlterInPlace}, "")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "names no target table")
 }
@@ -1163,7 +1163,7 @@ func TestBlockMissingPrivilegesRequiresTargetTableWhenAbsent(t *testing.T) {
 		},
 	}
 
-	_, err := blockMissingPrivileges(t.Context(), nil, "orders_db", report, changes, []preflight.Tier{preflight.TierCreateTable, preflight.TierIndexBuild}, "")
+	_, _, err := blockMissingPrivileges(t.Context(), nil, "orders_db", report, changes, []preflight.Tier{preflight.TierCreateTable, preflight.TierIndexBuild}, "")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "names no target table")
 }
@@ -1456,7 +1456,7 @@ func TestBlockMissingPrivilegesRequiresMatchingTiers(t *testing.T) {
 		DDL:   "ALTER TABLE public.users ADD COLUMN email text",
 	}}
 
-	_, err := blockMissingPrivileges(t.Context(), nil, "orders_db", report, changes, nil, "")
+	_, _, err := blockMissingPrivileges(t.Context(), nil, "orders_db", report, changes, nil, "")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "privilege tiers")
 }
@@ -2272,6 +2272,30 @@ func TestExecutionVerdictNamesTheObjectsThatBlockAColumnChange(t *testing.T) {
 			want: `statement for table "orders" is refused: it drops a column that triggers "audit" ON "public"."orders", "stamp" ON "public"."orders" read; first change the triggers outside SchemaBot so they no longer read the column, then plan again`,
 		},
 		{
+			name: "a rule on a dropped column",
+			decision: planner.Decision{Reason: planner.ReasonDependentRule, Kind: pgstatement.OpDropColumn, DependentFix: planner.DependentFixRewriteDependents,
+				DependentRules: []string{`"soft_delete" ON "public"."orders"`}},
+			want: `statement for table "orders" is refused: it drops a column that rule "soft_delete" ON "public"."orders" reads; first change the rule outside SchemaBot so it no longer reads the column, then plan again`,
+		},
+		{
+			name: "a rule on a type change that runs in place",
+			decision: planner.Decision{Reason: planner.ReasonDependentRule, Kind: pgstatement.OpAlterColumnType, DependentFix: planner.DependentFixRecreateAroundChange,
+				DependentRules: []string{`"soft_delete" ON "public"."orders"`}},
+			want: `statement for table "orders" is refused: it changes the type of a column that rule "soft_delete" ON "public"."orders" reads, which SchemaBot cannot run yet; the change does not rewrite the table, so outside SchemaBot, through a separately reviewed process, drop the rule, change the column, and recreate it in one transaction, which never leaves the table without it; in the same transaction, use ALTER TABLE to set each recreated rule back to the firing mode it had (disabled, replica or always), since a recreated one fires in the default mode, then plan again`,
+		},
+		{
+			name: "a policy, a trigger, and a rule on a dropped column",
+			decision: planner.Decision{Reason: planner.ReasonDependentPolicy, Kind: pgstatement.OpDropColumn, DependentFix: planner.DependentFixRewriteDependents,
+				DependentPolicies: []string{`"owner_only" ON "public"."orders"`}, DependentTriggers: []string{`"audit" ON "public"."orders"`}, DependentRules: []string{`"soft_delete" ON "public"."orders"`}},
+			want: `statement for table "orders" is refused: it drops a column that row security policy "owner_only" ON "public"."orders", trigger "audit" ON "public"."orders", and rule "soft_delete" ON "public"."orders" read; first change the policy in the schema file that declares it, the trigger outside SchemaBot, and the rule outside SchemaBot so they no longer read the column, then plan again`,
+		},
+		{
+			name: "a view and a rule over a retype that rewrites the table",
+			decision: planner.Decision{Reason: planner.ReasonDependentView, Kind: pgstatement.OpAlterColumnType, DependentFix: planner.DependentFixExpandContract,
+				DependentViews: []string{`"public"."order_remarks"`}, DependentRules: []string{`"soft_delete" ON "public"."orders"`}},
+			want: `statement for table "orders" is refused: it changes the type of a column that view "public"."order_remarks" and rule "soft_delete" ON "public"."orders" read and rewrites the table, which SchemaBot cannot run yet; add a column of the new type, have the application write to both while you backfill it, change the rule and the view outside SchemaBot to read the new column, move the application's reads to it, and drop the old column once unused, each as its own change; change the view in one transaction, dropping and recreating it and restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults, then plan again`,
+		},
+		{
 			name: "a policy and a trigger on a dropped column",
 			decision: planner.Decision{Reason: planner.ReasonDependentPolicy, Kind: pgstatement.OpDropColumn, DependentFix: planner.DependentFixRewriteDependents,
 				DependentPolicies: []string{`"owner_only" ON "public"."orders"`}, DependentTriggers: []string{`"audit" ON "public"."orders"`}},
@@ -2299,7 +2323,7 @@ func TestExecutionVerdictNamesTheObjectsThatBlockAColumnChange(t *testing.T) {
 			name: "a trigger and two generated columns on a type change that runs in place",
 			decision: planner.Decision{Reason: planner.ReasonDependentTrigger, Kind: pgstatement.OpAlterColumnType, DependentFix: planner.DependentFixRecreateAroundChange,
 				DependentTriggers: []string{`"audit" ON "public"."orders"`}, DependentGeneratedColumns: []string{`"public"."orders"."net"`, `"public"."orders"."total"`}},
-			want: `statement for table "orders" is refused: it changes the type of a column that trigger "audit" ON "public"."orders" and generated columns "public"."orders"."net", "public"."orders"."total" read, which SchemaBot cannot run yet: PostgreSQL refuses the change while any of them stands; to keep them, outside SchemaBot, through a separately reviewed process, drop the trigger and the generated columns, change the column, and recreate them in one transaction, which blocks reads and writes until it commits, through a rewrite of the table when a generated column added back is stored, then plan again`,
+			want: `statement for table "orders" is refused: it changes the type of a column that trigger "audit" ON "public"."orders" and generated columns "public"."orders"."net", "public"."orders"."total" read, which SchemaBot cannot run yet: PostgreSQL refuses the change while any of them stands; to keep them, outside SchemaBot, through a separately reviewed process, drop the trigger and the generated columns, change the column, and recreate them in one transaction, which blocks reads and writes until it commits, through a rewrite of the table when a generated column added back is stored; in the same transaction, use ALTER TABLE to set each recreated trigger back to the firing mode it had (disabled, replica or always), since a recreated one fires in the default mode, then plan again`,
 		},
 		{
 			name: "a generated column on a change of no named kind",

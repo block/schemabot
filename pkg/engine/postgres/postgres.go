@@ -386,12 +386,13 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		// when the live table has none.
 		rowSecurityTables := make(map[string]bool)
 		removedRowSecurity := newRemovedRowSecurityGate(req.Database, namespace, pool, req.AppliedSchemaFiles)
-		// Enum label additions lead the namespace's changes, whichever file
+		// Enum type changes lead the namespace's changes, whichever file
 		// sorts first. The apply runs the changes one at a time in this
-		// order, each committed before the next starts, so every label the
-		// plan adds exists before any table change in the apply runs. A
-		// table change that names a new label still fails its own plan,
-		// since the table is planned against the live type.
+		// order, each committed before the next starts, so every type the
+		// plan creates and every label it adds exists before any table
+		// change in the apply runs. A table is planned against the live
+		// types, so a table that uses a type or label this plan creates
+		// does not plan in the same change.
 		var enumChanges []engine.TableChange
 		// shapeRefusals are the tables whose row security the path cannot
 		// manage. Each is fixed in its own file, so the plan lists them all.
@@ -404,17 +405,46 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		if err != nil {
 			return nil, fmt.Errorf("plan PostgreSQL schema in namespace %q: %w", namespace, err)
 		}
+		// Enum types are planned before any table. newEnumTypes lists the
+		// types this plan creates, so a table whose plan fails because it
+		// uses one is refused with the step that fixes it.
+		var newEnumTypes []pgstatement.DesiredEnumType
+		// typeRefusals are the tables that use an enum type this plan
+		// creates. Each is fixed by applying the type first, so the plan
+		// lists them all.
+		var typeRefusals []error
+		// declaredTableFiles names the file that declares each table, so an
+		// enum type created under a table's name is refused naming both files.
+		declaredTableFiles := map[string]string{}
+		for _, filename := range files {
+			if _, ok := parsed[filename].EnumType(); !ok {
+				declaredTableFiles[parsed[filename].Table()] = filename
+			}
+		}
+		for _, filename := range files {
+			enumType, ok := parsed[filename].EnumType()
+			if !ok {
+				continue
+			}
+			changes, err := planEnumType(ctx, pool, req.Database, namespace, enumType, parser, tableOwner)
+			if err != nil {
+				return nil, plannerRefusal(namespace, filename, err)
+			}
+			if createsEnumType(changes) {
+				if err := refuseNewEnumTypeName(ctx, pool, req.Database, namespace, filename, enumType.Name(), declaredTableFiles, unqualifiedNameSchemas(namespace, extensions)); err != nil {
+					return nil, err
+				}
+				newEnumTypes = append(newEnumTypes, enumType)
+			}
+			enumChanges = append(enumChanges, changes...)
+		}
 		for _, filename := range files {
 			file := parsed[filename]
-			// An enum type is not a table: it stays out of desiredTables,
-			// so it never counts against the undeclared-table drops, the
-			// ignore list, or the rollback baseline.
-			if enumType, ok := file.EnumType(); ok {
-				changes, err := planEnumType(ctx, pool, req.Database, namespace, enumType, parser)
-				if err != nil {
-					return nil, plannerRefusal(fmt.Errorf("plan PostgreSQL schema in %q/%q: %w", namespace, filename, err))
-				}
-				enumChanges = append(enumChanges, changes...)
+			// An enum type is not a table, and the pass above planned it: it
+			// stays out of desiredTables, so it never counts against the
+			// undeclared-table drops, the ignore list, or the rollback
+			// baseline.
+			if _, ok := file.EnumType(); ok {
 				continue
 			}
 			var report pgplan.Report
@@ -431,7 +461,11 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 				// operation of its own.
 				tableReport, matched, err := planRowSecurityTableDefinition(ctx, pool, namespace, rowSecurity)
 				if err != nil {
-					return nil, plannerRefusal(fmt.Errorf("plan PostgreSQL schema in %q/%q: %w", namespace, filename, err))
+					if refusal := refuseNewEnumTypeUse(ctx, pool, req.Database, namespace, filename, rowSecurity.TableDefinition(), reach, newEnumTypes); refusal != nil {
+						typeRefusals = append(typeRefusals, refusal)
+						continue
+					}
+					return nil, plannerRefusal(namespace, filename, err)
 				}
 				if !matched {
 					rlsChanges, err := planRowSecurityOperation(ctx, pool, namespace, rowSecurity, tableOwner)
@@ -442,11 +476,20 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 						continue
 					}
 					if err != nil {
-						return nil, plannerRefusal(fmt.Errorf("plan PostgreSQL schema in %q/%q: %w", namespace, filename, err))
+						if refusal := refuseNewEnumTypeUse(ctx, pool, req.Database, namespace, filename, rowSecurity.TableDefinition(), reach, newEnumTypes); refusal != nil {
+							typeRefusals = append(typeRefusals, refusal)
+							continue
+						}
+						return nil, plannerRefusal(namespace, filename, err)
 					}
 					if err := recordExtensionSchemas(rlsChanges, extensions); err != nil {
 						return nil, fmt.Errorf("plan PostgreSQL schema in %q/%q: %w", namespace, filename, err)
 					}
+					ownerWarnings, err := rowSecurityCreateOwnerWarnings(ctx, pool, req.Database, namespace, rowSecurity.Table(), rlsChanges, tableOwner)
+					if err != nil {
+						return nil, fmt.Errorf("check the owner of new table %q in namespace %q: %w", rowSecurity.Table(), namespace, err)
+					}
+					result.LintViolations = append(result.LintViolations, ownerWarnings...)
 					desiredTables[file.Table()] = true
 					schemaChange.TableChanges = append(schemaChange.TableChanges, rlsChanges...)
 					continue
@@ -461,15 +504,19 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 					declaredReferrers[referenced] = append(declaredReferrers[referenced], desired.Table())
 				}
 				if err := removedRowSecurity.check(ctx, desired.Table()); err != nil {
-					return nil, plannerRefusal(fmt.Errorf("plan PostgreSQL schema in %q/%q: %w", namespace, filename, err))
+					return nil, plannerRefusal(namespace, filename, err)
 				}
 				desired, err = desired.WithExtensionSchemas(extensions...)
 				if err != nil {
 					return nil, fmt.Errorf("plan PostgreSQL schema in %q/%q: resolve table %q against extension schemas %v: %w", namespace, filename, file.Table(), extensions, err)
 				}
-				report, table, err = planPostgresDefinition(ctx, pool, namespace, desired, reach)
+				report, table, err = planPostgresDefinition(ctx, pool, namespace, desired, reach, nil)
 				if err != nil {
-					return nil, plannerRefusal(fmt.Errorf("plan PostgreSQL schema in %q/%q: %w", namespace, filename, err))
+					if refusal := refuseNewEnumTypeUse(ctx, pool, req.Database, namespace, filename, desired, reach, newEnumTypes); refusal != nil {
+						typeRefusals = append(typeRefusals, refusal)
+						continue
+					}
+					return nil, plannerRefusal(namespace, filename, err)
 				}
 			}
 			desiredTables[table] = true
@@ -490,7 +537,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 					"value", vocabulary.value)
 			}
 			result.LintViolations = append(result.LintViolations, plannerWarnings(report, table)...)
-			changes, err = blockMissingPrivileges(ctx, pool, req.Database, report, changes, tiers, tableOwner)
+			changes, createRole, err := blockMissingPrivileges(ctx, pool, req.Database, report, changes, tiers, tableOwner)
 			if err != nil {
 				return nil, fmt.Errorf("verify privileges for table %q in namespace %q: %w", table, namespace, err)
 			}
@@ -498,13 +545,18 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 			if err != nil {
 				return nil, fmt.Errorf("verify size for table %q in namespace %q: %w", table, namespace, err)
 			}
+			ownerWarnings, err := tableOwnerWarnings(ctx, pool, req.Database, report, changes, tableOwner, createRole)
+			if err != nil {
+				return nil, fmt.Errorf("check the owner of new table %q in namespace %q: %w", table, namespace, err)
+			}
+			result.LintViolations = append(result.LintViolations, ownerWarnings...)
 			if err := recordExtensionSchemas(changes, extensions); err != nil {
 				return nil, fmt.Errorf("plan PostgreSQL table %q in namespace %q: %w", table, namespace, err)
 			}
 			schemaChange.TableChanges = append(schemaChange.TableChanges, changes...)
 		}
-		if len(shapeRefusals) > 0 {
-			return nil, &engine.PlanRefusedError{Err: errors.Join(shapeRefusals...)}
+		if refusals := slices.Concat(shapeRefusals, typeRefusals); len(refusals) > 0 {
+			return nil, &engine.PlanRefusedError{Err: errors.Join(refusals...)}
 		}
 		schemaChange.TableChanges = append(enumChanges, schemaChange.TableChanges...)
 		// A table the config withholds that a schema file also declares is a
@@ -677,6 +729,7 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser) ([]engine.Ta
 	changes := make([]engine.TableChange, 0, len(report.Statements))
 	tiers := make([]preflight.Tier, 0, len(report.Statements))
 	catalogOnly := catalogOnlySteps(report)
+	rebuilds := invalidIndexRebuilds(report)
 	for i, statement := range report.Statements {
 		mode, reason := verdicts[i].mode, verdicts[i].reason
 		rendered := statement.ExecSQL
@@ -721,6 +774,10 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser) ([]engine.Ta
 			if err != nil {
 				return nil, nil, nil, fmt.Errorf("record the reviewed index adoption for table %q: %w", report.Table, err)
 			}
+			notes, err := invalidIndexRebuildNotes(rebuilds, report.Schema, sql, parser)
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("note the invalid index rebuilt for table %q: %w", report.Table, err)
+			}
 			replacementMetadata, err := stepReplacementMetadata(statement, sql)
 			if err != nil {
 				return nil, nil, nil, fmt.Errorf("record the replacement index for table %q: %w", report.Table, err)
@@ -761,6 +818,7 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser) ([]engine.Ta
 				// Only a step that runs is labelled: a blocked one runs
 				// nowhere, so its cost is not the reviewer's question.
 				CatalogOnly: stepMode == "" && catalogOnly[sql],
+				Notes:       notes,
 				Metadata:    metadata,
 			})
 			tiers = append(tiers, stepTier)
@@ -878,19 +936,31 @@ func ensureGreenfieldCreateTier(table string, tier preflight.Tier) error {
 // from classifyRefusal, so the same failure carries the same detail at plan
 // and apply time; here it is prefixed with the statement it blocks. The
 // returned slice is the input with verdicts marked.
-func blockMissingPrivileges(ctx context.Context, pool *pgxpool.Pool, database string, report pgplan.Report, changes []engine.TableChange, tiers []preflight.Tier, tableOwner string) ([]engine.TableChange, error) {
+//
+// When the create tier was checked and passed, the role it read is returned
+// too, so the table owner warning compares owners without reading the
+// catalog again; it is nil otherwise.
+func blockMissingPrivileges(ctx context.Context, pool *pgxpool.Pool, database string, report pgplan.Report, changes []engine.TableChange, tiers []preflight.Tier, tableOwner string) ([]engine.TableChange, *preflight.CreationRole, error) {
+	var createRole *preflight.CreationRole
 	checkTier := func(ctx context.Context, pool *pgxpool.Pool, report pgplan.Report, tier preflight.Tier, tableOwner string) error {
 		if tier == preflight.TierCreateTable {
 			// The off-ladder create tier is checked against the schema, not
 			// the table: CheckPrivileges' ladder walks facts about an
 			// existing table, and a greenfield target has none.
-			_, err := preflight.CheckCreatePrivilegesAs(ctx, pool, report.Schema, tableOwner)
+			role, err := preflight.CheckCreatePrivilegesAs(ctx, pool, report.Schema, tableOwner)
+			if err == nil {
+				createRole = &role
+			}
 			return err
 		}
 		_, err := preflight.CheckPrivileges(ctx, pool, report.Schema, report.Table, preflight.Requirement{Tier: tier})
 		return err
 	}
-	return blockMissingPrivilegesWithCheck(ctx, pool, database, report, changes, tiers, tableOwner, checkTier)
+	changes, err := blockMissingPrivilegesWithCheck(ctx, pool, database, report, changes, tiers, tableOwner, checkTier)
+	if err != nil {
+		return nil, nil, err
+	}
+	return changes, createRole, nil
 }
 
 // privilegeTierCheck answers whether the connected role holds one tier's
@@ -1680,6 +1750,11 @@ func executionContractVerdict(execution planner.Execution, table string) (stepVe
 			mode:   engine.ExecutionModeBlocked,
 			reason: partitionedForeignKeyBuildReason(table),
 		}, false
+	case planner.ExecutionOnlineAttach:
+		return stepVerdict{
+			mode:   engine.ExecutionModeBlocked,
+			reason: onlineAttachReason(table),
+		}, false
 	default:
 		return stepVerdict{
 			mode:         engine.ExecutionModeBlocked,
@@ -1704,6 +1779,15 @@ func blockingIndexDropReason(table string) string {
 // partition's index while reads and writes on the whole tree wait.
 func partitionedKeyBuildReason(table string) string {
 	return fmt.Sprintf("statement for table %s adds a primary key or unique constraint to a partitioned table, which SchemaBot cannot yet add without blocking reads and writes on the table and every partition while each partition's index builds; add the key outside SchemaBot, then re-plan", quoteName(table))
+}
+
+// onlineAttachReason is the sentence for attaching a partition. Only the
+// engine's online attach, which proves the partition's bounds and builds its
+// indexes before the catalog-only ATTACH, runs it while writes go on, and
+// SchemaBot does not run that flow. Run as written, the ATTACH would scan the
+// new table and build its indexes while reads and writes on it wait.
+func onlineAttachReason(table string) string {
+	return fmt.Sprintf("statement for table %s attaches a partition, which SchemaBot cannot yet do without blocking reads and writes on the new partition while PostgreSQL scans it and builds its indexes; attach the partition outside SchemaBot, then re-plan", quoteName(table))
 }
 
 // partitionedForeignKeyBuildReason is the sentence for adding a foreign key

@@ -502,9 +502,10 @@ func TestBuildWebhookRuntimeRefusesEmptyWebhookSecret(t *testing.T) {
 
 // A server configured mid-rotation accepts a delivery signed with the secret
 // being rotated out, in single-App mode for App and repository webhooks and in
-// multi-App mode, and still refuses one signed with any other secret. The
-// delivery goes through the handler the runtime builds, so the test covers the
-// startup wiring from config to handler and not only the handler options.
+// multi-App mode, and still refuses one signed with any other secret or not
+// signed at all. The delivery goes through the handler the runtime builds, so
+// the test covers the startup wiring from config to handler and not only the
+// handler options: the server never builds a handler that skips verification.
 func TestBuildWebhookRuntimeAcceptsTheSecretBeingRotatedOut(t *testing.T) {
 	logger := slog.New(slog.DiscardHandler)
 	// A ping is authenticated and then ignored, so it needs no storage.
@@ -553,10 +554,13 @@ func TestBuildWebhookRuntimeAcceptsTheSecretBeingRotatedOut(t *testing.T) {
 				"new-secret":   http.StatusOK,
 				"old-secret":   http.StatusOK,
 				"other-secret": http.StatusUnauthorized,
+				"":             http.StatusUnauthorized,
 			} {
 				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook", strings.NewReader(string(body)))
 				req.Header.Set("X-GitHub-Event", "ping")
-				req.Header.Set("X-Hub-Signature-256", sign(signWith))
+				if signWith != "" {
+					req.Header.Set("X-Hub-Signature-256", sign(signWith))
+				}
 				for k, v := range tc.headers {
 					req.Header.Set(k, v)
 				}

@@ -60,13 +60,13 @@ func runControlJSON(t *testing.T, operation, endpoint string) (string, error) {
 			runErr = cmd.Run(t.Context(), g)
 		case "start":
 			cmd := StartCmd{ControlFlags: flags, Watch: true, JSON: true}
-			runErr = cmd.Run(g)
+			runErr = cmd.Run(t.Context(), g)
 		case "stop":
 			cmd := StopCmd{ControlFlags: flags, JSON: true}
 			runErr = cmd.Run(g)
 		case "release":
 			cmd := ReleaseCmd{ControlFlags: flags, Watch: true, JSON: true}
-			runErr = cmd.Run(g)
+			runErr = cmd.Run(t.Context(), g)
 		case "revert":
 			cmd := RevertCmd{ControlFlags: flags, JSON: true}
 			runErr = cmd.Run(g)

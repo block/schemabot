@@ -23,7 +23,7 @@ import (
 // total, a table that has never been analyzed reports its size but no row
 // count, and a table the plan creates reports neither.
 func TestEnginePlanReportsTableSizes(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "plan_table_sizes_test")
+	dsn, db := testutil.StartSharedPostgres(t, "plan_table_sizes_test")
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY, email text NOT NULL);
 		INSERT INTO public.users SELECT g, 'user' || g || '@example.com' FROM pg_catalog.generate_series(1, 1000) g;

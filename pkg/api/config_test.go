@@ -348,6 +348,71 @@ target_resolver:
 	}
 }
 
+// A local DSN environment names the role new tables are created as, the same
+// way a static target does. The setting is PostgreSQL only, and an
+// environment routed to a target leaves it to the target.
+func TestLoadServerConfigFromFile_DatabaseEnvironmentTableOwner(t *testing.T) {
+	load := func(t *testing.T, content string) (*ServerConfig, error) {
+		t.Helper()
+		configPath := filepath.Join(t.TempDir(), "config.yaml")
+		require.NoError(t, os.WriteFile(configPath, []byte(content), 0o600), "write config file")
+		return LoadServerConfigFromFile(configPath)
+	}
+
+	t.Run("postgres local dsn", func(t *testing.T) {
+		cfg, err := load(t, `
+databases:
+  orders:
+    type: postgres
+    environments:
+      staging:
+        dsn: postgres://schemabot@localhost:5432/orders
+        table_owner: app_owner
+`)
+		require.NoError(t, err)
+		assert.Equal(t, "app_owner", cfg.Databases["orders"].Environments["staging"].TableOwner)
+	})
+
+	t.Run("mysql local dsn", func(t *testing.T) {
+		_, err := load(t, `
+databases:
+  orders:
+    type: mysql
+    environments:
+      staging:
+        dsn: root@tcp(localhost:3306)/orders
+        table_owner: app_owner
+`)
+		require.ErrorContains(t, err, `database "orders" environment "staging": table_owner is only supported for postgres, not "mysql"`)
+	})
+
+	t.Run("malformed role", func(t *testing.T) {
+		_, err := load(t, `
+databases:
+  orders:
+    type: postgres
+    environments:
+      staging:
+        dsn: postgres://schemabot@localhost:5432/orders
+        table_owner: 'app"owner'
+`)
+		require.ErrorContains(t, err, "role name must not contain a double quote")
+	})
+
+	t.Run("target routing", func(t *testing.T) {
+		_, err := load(t, `
+databases:
+  orders:
+    type: postgres
+    environments:
+      staging:
+        target: orders-staging
+        table_owner: app_owner
+`)
+		require.ErrorContains(t, err, `database "orders" environment "staging" sets table_owner without a local dsn; set table_owner on the target instead`)
+	})
+}
+
 func TestLoadServerConfigFromFile_NotFound(t *testing.T) {
 	_, err := LoadServerConfigFromFile("/nonexistent/config.yaml")
 	assert.Error(t, err, "expected error for nonexistent file")

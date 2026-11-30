@@ -941,3 +941,27 @@ func TestMemberUnsafeChanges_ListsVSchemaChanges(t *testing.T) {
 		{Table: "customers/vschema.json", Reason: "VSchema deletions were recorded on this plan but could not be decoded, so the VSchema change is treated as unsafe", ChangeType: apitypes.VSchemaChangeType},
 	}, memberUnsafeChanges(cs))
 }
+
+// Each target notes what it found on its own tables. Targets that run the
+// same DDL but carry different notes are separate groups, so no target's
+// change is shown under a note that is not true of it.
+func TestDeploymentPlanGroups_DifferentNotesSplit(t *testing.T) {
+	email := "ALTER TABLE users ADD COLUMN email VARCHAR(255)"
+	noted := plannedMember("primary", "testapp_2", email)
+	noted.ChangeSet.Changes[0].TableChanges[0].Notes = []string{"rebuilds invalid index"}
+	rollup := api.PlanRollup{
+		Clean:    true,
+		Planning: api.PlanIndependent,
+		Entries: []api.DeploymentRollupEntry{
+			plannedMember("primary", "testapp_1", email),
+			noted,
+			plannedMember("primary", "testapp_3", email),
+		},
+	}
+
+	groups := deploymentPlanGroups(rollup)
+	assert.Equal(t, [][]string{
+		{"primary/testapp_1", "primary/testapp_3"},
+		{"primary/testapp_2"},
+	}, groupMembers(groups))
+}

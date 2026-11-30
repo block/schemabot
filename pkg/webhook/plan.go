@@ -266,6 +266,7 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 			Plans:        map[string]*templates.PlanCommentData{environment: &commentData},
 		}, drift.work.pending > 0),
 		BaseSchemaNotice: commentData.BaseSchema.HasNotice(),
+		PlanIDs:          []string{commentData.PlanID},
 	}, templates.RenderPlanComment(commentData))
 
 	// When drift blocked the check, or any rollout member has work (the primary
@@ -321,6 +322,7 @@ func (h *Handler) postNarrowedPlan(ctx context.Context, client *ghclient.Install
 		Environments:     []string{environment},
 		HeadSHA:          schemaResult.HeadSHA,
 		BaseSchemaNotice: commentData.BaseSchema.HasNotice(),
+		PlanIDs:          []string{commentData.PlanID},
 	}, templates.RenderPlanComment(commentData))
 	h.writeJSON(w, http.StatusOK, map[string]string{
 		"message": "plan generated successfully",
@@ -1111,6 +1113,7 @@ func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant s
 		HeadSHA:          multiEnvData.HeadSHA,
 		UpToDate:         planCommentUpToDate(multiEnvData, rolloutHasWork),
 		BaseSchemaNotice: templates.AnyEnvHasBaseSchemaNotice(multiEnvData),
+		PlanIDs:          multiEnvPlanIDs(multiEnvData),
 	}
 
 	// The caller asked not to re-post: no schema input changed since the
@@ -1802,6 +1805,18 @@ func markCatalogOnly(ks *templates.KeyspaceChangeData, statement string, labeled
 	ks.CatalogOnly[statement] = true
 }
 
+// addChangeNotes records the engine's notes about statement on ks, for the
+// plan to show above the statement's SQL.
+func addChangeNotes(ks *templates.KeyspaceChangeData, statement string, notes []string) {
+	if len(notes) == 0 {
+		return
+	}
+	if ks.Notes == nil {
+		ks.Notes = make(map[string][]string)
+	}
+	ks.Notes[statement] = append(ks.Notes[statement], notes...)
+}
+
 // planCollationChanges lists the collation changes the engine reported for a
 // namespace's table changes, in plan order.
 func planCollationChanges(sc *apitypes.SchemaChangeResponse) []templates.CollationChangeData {
@@ -1979,6 +1994,7 @@ func buildPlanCommentData(schema *ghclient.SchemaRequestResult, planResp *apityp
 		for _, t := range sc.TableChanges {
 			ksData.Statements = append(ksData.Statements, t.DDL)
 			markCatalogOnly(&ksData, t.DDL, t.LabeledCatalogOnly())
+			addChangeNotes(&ksData, t.DDL, t.Notes)
 		}
 		setNamespaceWork(&ksData, sc)
 		data.Changes = append(data.Changes, ksData)
@@ -2033,4 +2049,16 @@ func (h *Handler) settleLeftBehindChecksBeforeFold(ctx context.Context, client *
 			"repo", repo, "pr", pr, "head_sha", headSHA,
 			"database", databaseName, "database_type", databaseType, "error", err)
 	}
+}
+
+// multiEnvPlanIDs names the stored plan each environment of a combined plan
+// comment renders, in environment order.
+func multiEnvPlanIDs(data templates.MultiEnvPlanCommentData) []string {
+	ids := make([]string, 0, len(data.Environments))
+	for _, env := range data.Environments {
+		if plan := data.Plans[env]; plan != nil {
+			ids = append(ids, plan.PlanID)
+		}
+	}
+	return ids
 }

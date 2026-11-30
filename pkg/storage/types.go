@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
@@ -798,6 +799,14 @@ type Setting struct {
 // shares the settings table, not configuration an operator chooses.
 const WebhookReconcileScanCursorSettingKeyPrefix = "webhook_reconcile_scan_cursor:"
 
+// MergeGateSweepFloorSettingKey names the settings row that holds the merge
+// gate sweep floor: the time the merge gate first ran on this deployment. The
+// sweep backfills merge gate requests only for applies that completed at or
+// after it, so the first boot never re-plans sibling PRs for applies that
+// finished before the merge gate existed. The merge gate writes it once and
+// never moves it; it is component state, not configuration.
+const MergeGateSweepFloorSettingKey = "merge_gate_sweep_floor"
+
 // MaxSettingKeyBytes is the longest settings key storage keeps whole. It is
 // the width of the setting_key column (varchar(255)) in pkg/schema/mysql and
 // pkg/schema/postgres. A key that passes IsPrintableASCIISettingKey takes one
@@ -814,11 +823,11 @@ const MaxSettingValueBytes = 65535
 // IsComponentStateSettingKey reports whether key names a row a component
 // keeps for its own state rather than an operator setting. The settings
 // listing leaves such rows out so it shows only what an operator can act on;
-// fetching one by key still works, for inspection. Component-state keys carry
-// a repository name, so they contain a slash and travel percent-encoded on
-// the settings path.
+// fetching one by key still works, for inspection. Scan cursor keys carry a
+// repository name, so they contain a slash and travel percent-encoded on the
+// settings path.
 //
-// The prefix matches in any letter case. Storage decides which row a key
+// The prefix and the merge gate sweep floor key match in any letter case. Storage decides which row a key
 // names with its own text comparison, and a dialect whose comparison ignores
 // letter case stores "WEBHOOK_RECONCILE_SCAN_CURSOR:octo/payments" in the
 // reconciler's row. A dialect that compares keys exactly would keep that
@@ -829,7 +838,9 @@ const MaxSettingValueBytes = 65535
 // a caller deciding whether to write a key checks IsPrintableASCIISettingKey
 // first, and among such keys letter case is the only difference left.
 func IsComponentStateSettingKey(key string) bool {
-	return strings.HasPrefix(strings.ToLower(key), WebhookReconcileScanCursorSettingKeyPrefix)
+	lower := strings.ToLower(key)
+	return strings.HasPrefix(lower, WebhookReconcileScanCursorSettingKeyPrefix) ||
+		lower == MergeGateSweepFloorSettingKey
 }
 
 // IsPrintableASCIISettingKey reports whether key is made only of printable
@@ -1065,6 +1076,10 @@ type TableChange struct {
 	// moves, with how each move changes the way values compare. Empty when
 	// the change re-collates no column, or the engine does not report it.
 	CollationChanges []CollationChange `json:"collation_changes,omitempty"`
+
+	// Notes are facts about running this change that its DDL does not show
+	// (engine.TableChange.Notes). Display only.
+	Notes []string `json:"notes,omitempty"`
 
 	// Metadata is what the engine recorded about this change at plan time
 	// and needs back at apply time (engine.TableChange.Metadata). It is
@@ -1393,6 +1408,19 @@ type Plan struct {
 	// about the other members, so an apply of it runs on that member alone.
 	NarrowedTo string
 
+	// PostingAt is when a PR comment rendering this plan was first about to be
+	// posted, recorded before the post and cleared when the post fails. With
+	// ShownAt nil it means the comment is still posting, or posted without
+	// ShownAt being recorded, so nobody can tell from storage whether the PR
+	// shows this plan. It orders the plans by when the PR showed each one.
+	PostingAt *time.Time
+
+	// ShownAt is when a PR comment rendering this plan was first posted, and
+	// nil while no comment that renders it has posted. A plan is stored before
+	// its comment, so a plan whose comment failed to post, or was not posted
+	// because the PR's visible comment still answered for it, has none.
+	ShownAt *time.Time
+
 	// CreatedAt is when the plan was generated.
 	CreatedAt time.Time
 }
@@ -1501,6 +1529,21 @@ func (p *Plan) FlatDDLChanges() []TableChange {
 		}
 	}
 	return result
+}
+
+// RollbackKeptChanges returns the plan's type changes, in the order an apply
+// of the plan runs them. A rollback of that apply leaves every one in place:
+// the originals a plan captures describe only the namespace's tables, so the
+// rollback restores tables, and PostgreSQL cannot drop an enum label at all.
+func (p *Plan) RollbackKeptChanges() []TableChange {
+	var kept []TableChange
+	for _, tc := range p.FlatDDLChanges() {
+		switch ddl.OpToStatementType(tc.Operation) {
+		case ddl.StatementCreateType, ddl.StatementAlterType:
+			kept = append(kept, tc)
+		}
+	}
+	return kept
 }
 
 // RecordIgnoreTables stores the ignore_tables config the plan was reviewed
@@ -2614,6 +2657,24 @@ func parseControlCommandID(commandID string) (origin, sequence int64, ok bool) {
 // retries work the newer command already settled.
 func (r *ApplyControlRequest) SettledByControlCommand(commandID string) (bool, error) {
 	if r == nil || commandID == "" || r.Status == ControlRequestPending {
+		return false, nil
+	}
+	recorded, err := r.ControlCommandID()
+	if err != nil {
+		return false, err
+	}
+	if recorded == commandID {
+		return true, nil
+	}
+	return supersedesControlCommand(recorded, commandID), nil
+}
+
+// PendingForControlCommand reports whether r is still pending for the
+// operator command commandID: r is pending and carries that command, or a
+// later command from the same origin. A send of commandID then finds its
+// request already in effect, whatever the apply's state has become since.
+func (r *ApplyControlRequest) PendingForControlCommand(commandID string) (bool, error) {
+	if r == nil || commandID == "" || r.Status != ControlRequestPending {
 		return false, nil
 	}
 	recorded, err := r.ControlCommandID()

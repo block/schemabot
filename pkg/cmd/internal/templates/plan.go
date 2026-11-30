@@ -111,6 +111,9 @@ type DDLChange struct {
 	// labelled above its DDL so a reader can tell it costs the same at any
 	// table size.
 	CatalogOnly bool
+	// Notes are facts the engine reported about running the change that its
+	// DDL does not show, each printed above the DDL as a comment.
+	Notes []string
 }
 
 // NamespaceChange groups DDL and VSchema changes for a single namespace (keyspace/schema).
@@ -261,13 +264,23 @@ func WriteSQLChanges(changes []DDLChange, dialect schema.Dialect) {
 	for _, change := range combined {
 		// Table name line: "     ~ tablename:"
 		fmt.Printf(indentTable+"%s%s\n", progressSymbol(change.ChangeType), change.TableName)
-		if change.CatalogOnly {
-			fmt.Println(indentContent + ANSIDim + presentation.CatalogOnlyLabel + ANSIReset)
-		}
 		// DDL uses the target dialect; only MySQL statements are combined.
 		fmt.Print(formatProgressDDLForDialect(dialect, change.DDL))
+		// Callouts follow the statement as text, outside its SQL (UX-10).
+		for _, line := range presentation.StatementCallouts(change.CatalogOnly, change.Notes) {
+			fmt.Println(indentContent + calloutIndent(line) + line)
+		}
 		fmt.Println()
 	}
+}
+
+// calloutIndent returns the extra indent that sets a callout's detail line
+// beneath the text of the ℹ️ line it details, rather than beneath the glyph.
+func calloutIndent(line string) string {
+	if strings.HasPrefix(line, presentation.CalloutDetailPrefix) {
+		return "   "
+	}
+	return ""
 }
 
 // combineAlterStatements combines multiple ALTER statements for the same table

@@ -733,6 +733,20 @@ type PulledNamespace struct {
 	// cannot be created without it. An engine whose enums live only in column
 	// definitions leaves it empty.
 	EnumTypes map[string]string `json:"enum_types,omitempty"`
+	// LeftOutIndexes are the live indexes the pull left out of their tables'
+	// files because the table does not deliver them, such as a concurrent
+	// build that did not finish, in table and index order.
+	LeftOutIndexes []LeftOutIndex `json:"left_out_indexes,omitempty"`
+}
+
+// LeftOutIndex is a live index a pull left out of its table's file because
+// the table does not deliver it, and how the operator clears it.
+type LeftOutIndex struct {
+	Table string `json:"table"`
+	Index string `json:"index"`
+	// Reason says why the index is left out and gives the statements that
+	// clear it.
+	Reason string `json:"reason"`
 }
 
 // SkippedTable is a live table a pull, or a plan's rollback capture, left
@@ -1104,6 +1118,28 @@ type PlanResponse struct {
 	// request only. Empty when no freeze covers the change, or when SchemaBot
 	// could not read the freezes.
 	Freezes []Freeze `json:"freezes,omitempty"`
+	// RollbackKeeps lists, on a rollback plan only, the changes the apply
+	// being rolled back made that the rollback leaves in place, in the order
+	// the apply ran them. A rollback restores the namespace's tables, so a
+	// type the apply created and a label it added stay. Empty on every other
+	// plan, and on a rollback whose source apply changed no type.
+	RollbackKeeps []*RollbackKeptChange `json:"rollback_keeps,omitempty"`
+	// RollbackKeepsPlanID is the stored plan the rolled-back apply ran, which
+	// holds every statement RollbackKeeps lists. Empty when RollbackKeeps is.
+	RollbackKeepsPlanID string `json:"rollback_keeps_plan_id,omitempty"`
+	// RollbackLeavesAlone lists, on a rollback plan only, the tables that
+	// differ from the schema the rolled-back apply started from although the
+	// apply did not change them, such as a table altered outside SchemaBot
+	// since. A rollback runs only the inverse of its apply, so it leaves these
+	// tables as they are and plans nothing for them. Empty on every other plan.
+	RollbackLeavesAlone []*RollbackLeftTable `json:"rollback_leaves_alone,omitempty"`
+}
+
+// RollbackLeftTable is a table a rollback leaves as it is
+// (PlanResponse.RollbackLeavesAlone).
+type RollbackLeftTable struct {
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
 }
 
 // PlanRolloutResponse is the plan of every member of a rollout.
@@ -1313,6 +1349,20 @@ func (r *PlanResponse) RolloutUnsafeChanges() []UnsafeChange {
 		})
 	}
 	return result
+}
+
+// RollbackKeptChange is one change of a rolled-back apply that the rollback
+// leaves in place.
+type RollbackKeptChange struct {
+	Namespace string `json:"namespace"`
+	// Name is the object the change made or altered, such as an enum type.
+	Name string `json:"name"`
+	// DDL is the statement the apply ran.
+	DDL string `json:"ddl"`
+	// Label is the enum label the change added, as the string constant SQL
+	// writes it ('paid', or E'...' for a label holding a character that does
+	// not print). Empty for a change that created a type.
+	Label string `json:"label,omitempty"`
 }
 
 // ExemptTablesResponse describes live tables in one namespace that no schema
@@ -2062,6 +2112,11 @@ type TableChangeResponse struct {
 	// moves, with how each move changes the way values compare. Empty when
 	// the change re-collates no column, or the engine does not report it.
 	CollationChanges []CollationChange `json:"collation_changes,omitempty"`
+	// Notes are facts about running this change that its DDL does not show,
+	// for a reviewer to read beside it. Each note's first line is its
+	// heading, and each later line, after a line feed, is a detail of it.
+	// Display only.
+	Notes []string `json:"notes,omitempty"`
 }
 
 // CollationChange is one existing column a planned change moves onto another
@@ -2208,8 +2263,9 @@ const (
 	ControlStatusStartWithdrawn = "start_withdrawn"
 	// ControlStatusAlreadyHandled answers a re-send of an operator command
 	// (ControlRequest.CommandID) the schema change already settled: nothing
-	// new was recorded, and ErrorMessage carries the failure when the command
-	// failed. Only in-process callers that name a command receive it.
+	// new was recorded. Accepted is false exactly when the command failed, and
+	// ErrorMessage then carries the failure. Only in-process callers that name
+	// a command receive it.
 	ControlStatusAlreadyHandled = "already_handled"
 )
 
