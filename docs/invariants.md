@@ -738,7 +738,9 @@ operator reconciles the target. Closing and reopening the PR does not wash this 
 *Enforced:* stale-check cleanup and the plan that settles the rows a database left under an old
 type or in an environment it no longer has, both of which block a row a started apply owns instead
 of clearing it (`cleanupStaleChecks` and `settleLeftBehindChecks` in `pkg/webhook/pull_request.go`,
-the latter called from `handlePlanCommand` and `handleMultiEnvPlan` in `pkg/webhook/plan.go`, and
+the latter called from `handlePlanCommand` and `handleMultiEnvPlan` in `pkg/webhook/plan.go`, which
+also runs the former for the commented environment on an environment-wide plan comment
+(`settleStaleChecksForEnvironmentPlan`), and
 `checkHasStartedApply` in `pkg/webhook/check_aggregate.go`), and the storage writes that mark a stale plan successful,
 or remove one in an environment the database no longer has, only while no apply owns the row
 (`MarkStalePlanSuccessful` and `DeleteStalePlanOnly` in `pkg/storage/internal/sqlstore/checks.go`);

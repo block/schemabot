@@ -946,7 +946,12 @@ A pull request that no longer changes the database has no schema files to find
 its configuration by, and has no SchemaBot files at all if that was its only
 database. The environment's plan then only refreshes the checks of the pull
 request: nothing is compared, and the passing check certifies only that the
-pull request no longer changes managed files. To compare the pull request with
+pull request no longer changes managed files. When the pull request still
+plans another database in that environment, the environment's plan comment
+also settles the rows of the databases it no longer plans, the way a push
+does: a plan-only or rolled-back row turns successful, and a row an apply
+owns stays blocked until the target is reconciled. A plan comment naming one
+database (`-d`) leaves the other databases' rows as they are. To compare the pull request with
 the target, add or toggle a `# nonce` comment line in that database's
 `schemabot.yaml` and plan again; an empty plan means the two match (see
 [reconciling drift with a nonce edit](pre-merge-workflow.md#reconciling-drift-with-a-nonce-edit)).

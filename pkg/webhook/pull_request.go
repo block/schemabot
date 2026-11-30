@@ -1493,6 +1493,14 @@ func checkDatabaseKeysForConfigs(configs []ghclient.DiscoveredConfig) map[checkD
 // as new check runs on this SHA (not updated on the old SHA) so GitHub shows them
 // on the current commit.
 func (h *Handler) cleanupStaleChecks(repo string, pr int, headSHA string, installationID int64, affectedDatabases map[checkDatabaseKey]bool) {
+	h.cleanupStaleChecksInEnvironment(repo, pr, headSHA, installationID, affectedDatabases, "")
+}
+
+// cleanupStaleChecksInEnvironment is cleanupStaleChecks narrowed to the rows of
+// one environment, for a command that speaks for that environment only. An
+// empty environment covers every environment, as a push does. The settle rules
+// are the same either way; the environment only decides which rows they see.
+func (h *Handler) cleanupStaleChecksInEnvironment(repo string, pr int, headSHA string, installationID int64, affectedDatabases map[checkDatabaseKey]bool, environment string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -1551,6 +1559,14 @@ func (h *Handler) cleanupStaleChecks(repo string, pr int, headSHA string, instal
 			h.logger.Debug("skipping aggregate check during stale cleanup",
 				"repo", repo, "pr", pr, "head_sha", headSHA,
 				"environment", check.Environment, "check_id", check.ID)
+			continue
+		}
+
+		if environment != "" && storage.CanonicalKey(check.Environment) != storage.CanonicalKey(environment) {
+			h.logger.Debug("skipping check during stale cleanup because it is outside the command's environment",
+				"repo", repo, "pr", pr, "head_sha", headSHA,
+				"database", check.DatabaseName, "database_type", check.DatabaseType,
+				"environment", check.Environment, "command_environment", environment, "check_id", check.ID)
 			continue
 		}
 
