@@ -44,9 +44,9 @@ type Record struct {
 type Connection struct {
 	Record
 	Token string `json:"-"`
-	// EarlierBuild reports that the runtime is still running a binary other
-	// than the caller's, which a Manager accepts only with AcceptEarlierBuild.
-	EarlierBuild bool `json:"-"`
+	// OtherBuild reports that the runtime is running a binary other than the
+	// caller's, which a Manager accepts only with AcceptOtherBuild.
+	OtherBuild bool `json:"-"`
 }
 
 // Manager uses a private runtime directory provisioned by shared setup. It never
@@ -55,18 +55,25 @@ type Manager struct {
 	Dir     string
 	Binary  string
 	Version string
-	// AcceptEarlierBuild connects to a ready runtime that a different binary
+	// AcceptOtherBuild connects to a ready runtime that a different binary
 	// started, as a client reaches a server of another version, instead of
-	// refusing with an EarlierBuildError. The runtime is never restarted
+	// refusing with an OtherBuildError. The runtime is never restarted
 	// either way: stopping it could end an apply it is driving, so only the
 	// operator stops it.
-	AcceptEarlierBuild bool
+	AcceptOtherBuild bool
 }
 
-// EarlierBuildError refuses a caller whose binary differs from the one the
-// running runtime started with, when the caller needs its own build.
-type EarlierBuildError struct {
+// OtherBuildError refuses a caller whose binary differs from the one the
+// running runtime started with, when the caller needs its own build. The
+// binaries are compared by digest, which says only that they differ, not
+// which is newer, so the versions are named only when both are known and
+// differ.
+type OtherBuildError struct {
 	ID string
+	// RuntimeVersion is the version the runtime recorded when it started.
+	RuntimeVersion string
+	// Version is the caller's version.
+	Version string
 }
 
 // StopCommand is the command an operator runs to stop the runtime id, which
@@ -76,8 +83,26 @@ func StopCommand(cli, id string) string {
 	return cli + " local stop " + id
 }
 
-func (e *EarlierBuildError) Error() string {
-	return fmt.Sprintf("local runtime %s is still running an earlier SchemaBot build", e.ID)
+func (e *OtherBuildError) Error() string {
+	return fmt.Sprintf("local runtime %s is running %s", e.ID, otherBuild(e.RuntimeVersion, e.Version))
+}
+
+// OtherBuildWarning is the warning for a command that connected to runtime c,
+// which runs a build other than the caller's version. It names the command
+// that moves the runtime to the caller's build.
+func OtherBuildWarning(cli string, c Connection, version string) string {
+	return fmt.Sprintf("local runtime %s is running %s. Once no apply is running on it, run `%s`; the next command starts this build",
+		c.ID, otherBuild(c.Version, version), StopCommand(cli, c.ID))
+}
+
+// otherBuild names the runtime's build against the caller's. Two binaries of
+// the same version can differ, as two local builds of one commit do, so the
+// versions are named only when they tell the builds apart.
+func otherBuild(runtimeVersion, version string) string {
+	if runtimeVersion != "" && version != "" && runtimeVersion != version {
+		return fmt.Sprintf("SchemaBot %s, and this is %s", runtimeVersion, version)
+	}
+	return "another SchemaBot build"
 }
 
 func (m Manager) record() (Record, error) {
@@ -145,9 +170,9 @@ func (m Manager) Ensure(ctx context.Context) (Connection, error) {
 			if watched == "" {
 				watched = r.Generation
 			}
-			earlierBuild := r.Binary != binary
-			if earlierBuild && !m.AcceptEarlierBuild {
-				return Connection{}, &EarlierBuildError{ID: r.ID}
+			otherBuild := r.Binary != binary
+			if otherBuild && !m.AcceptOtherBuild {
+				return Connection{}, &OtherBuildError{ID: r.ID, RuntimeVersion: r.Version, Version: m.Version}
 			}
 			if r.Control != "" {
 				token, readErr := ReadPrivate(filepath.Join(m.Dir, "token"))
@@ -175,8 +200,8 @@ func (m Manager) Ensure(ctx context.Context) (Connection, error) {
 					}
 					lastState = live.State
 					if live.State == "ready" {
-						// The caller reports an earlier build to the operator.
-						return Connection{Record: live, Token: string(token), EarlierBuild: earlierBuild}, nil
+						// The caller reports another build to the operator.
+						return Connection{Record: live, Token: string(token), OtherBuild: otherBuild}, nil
 					}
 					if live.State == "stopping" {
 						return Connection{}, fmt.Errorf("local runtime %s is %s; inspect its status and dependencies before retrying", r.ID, live.State)

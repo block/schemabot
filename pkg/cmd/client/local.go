@@ -32,10 +32,10 @@ func ResolveLocalConnection(ctx context.Context, endpoint, profileFlag, token, v
 	if err != nil {
 		return nil, err
 	}
-	// An API command works against the runtime an earlier build started, as
+	// An API command works against the runtime another build started, as
 	// it would against a remote server of another version; the caller tells
 	// the operator how to move the runtime to this build.
-	connection, err := (localruntime.Manager{Dir: dir, Binary: binary, Version: version, AcceptEarlierBuild: true}).Ensure(ctx)
+	connection, err := (localruntime.Manager{Dir: dir, Binary: binary, Version: version, AcceptOtherBuild: true}).Ensure(ctx)
 	if err != nil {
 		return nil, err
 	}

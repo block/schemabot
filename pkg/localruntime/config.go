@@ -84,7 +84,7 @@ func (m Manager) updateConfig(ctx context.Context, transform func([]byte) ([]byt
 				// runtime of another build, so it is refused as Ensure refuses
 				// a caller that needs its own build. Existing work is left
 				// running.
-				return false, &EarlierBuildError{ID: r.ID}
+				return false, &OtherBuildError{ID: r.ID, RuntimeVersion: r.Version, Version: m.Version}
 			}
 		}
 		token, err := ReadPrivate(filepath.Join(m.Dir, "token"))

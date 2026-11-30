@@ -80,13 +80,13 @@ A selected remote, missing, or mixed local/remote profile requires an explicit r
 or an unambiguous local profile.
 Neither command starts a runtime. Stopping retains its configuration and durable state.
 
-After you upgrade the CLI, a runtime the earlier build started keeps running, so an apply it
-is driving is never cut off. Commands still work against it, and each one says how to move to
-the new build:
+After you upgrade the CLI, a runtime another build started keeps running, so an apply it
+is driving is never cut off. Commands still work against it, and each one names both versions
+when they differ and says how to move to the new build:
 
 ```console
 $ schemabot locks
-Warning: local runtime local is still running an earlier SchemaBot build. Once no apply is running on it, run `schemabot local stop local`; the next command starts this build
+Warning: local runtime local is running SchemaBot v0.1.88, and this is v0.1.90. Once no apply is running on it, run `schemabot local stop local`; the next command starts this build
 No active locks.
 ```
 

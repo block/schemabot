@@ -149,10 +149,9 @@ func main() {
 				reportFailure(os.Stdout, jsonOutputRequested(ctx), "", err)
 				os.Exit(1)
 			}
-			if connection != nil && connection.EarlierBuild {
-				fmt.Fprint(os.Stderr, errorLine(templates.ANSIYellow, "Warning", fmt.Errorf(
-					"local runtime %s is still running an earlier SchemaBot build. Once no apply is running on it, run `%s`; the next command starts this build",
-					connection.ID, localruntime.StopCommand(cliname.Name(), connection.ID))))
+			if connection != nil && connection.OtherBuild {
+				fmt.Fprint(os.Stderr, errorLine(templates.ANSIYellow, "Warning",
+					errors.New(localruntime.OtherBuildWarning(cliname.Name(), *connection, version))))
 			}
 			if connection != nil {
 				localEndpoint = connection.Endpoint
