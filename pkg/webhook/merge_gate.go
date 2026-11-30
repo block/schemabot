@@ -257,49 +257,62 @@ func (h *Handler) sweepMergeGateRequests(ctx context.Context) {
 	}
 }
 
-// mergeGateSweepFloor returns the time the merge gate first ran on this
-// deployment, setting it to this server's start time on the first call that
-// finds none. Using the start time rather than the time of the first
-// successful write means a write that fails at first cannot raise the floor
-// past an apply this server completed while it kept failing. The floor
-// is durable and shared by every pod, so it does not move when a pod restarts
-// and a pod that boots later cannot raise it past an apply an earlier pod
-// missed. When two pods set it at once, the first write wins and both use it.
+// mergeGateSweepFloorWriteAttempts bounds how often mergeGateSweepFloor
+// re-reads the floor after another server changed it between a read and a
+// write. Each such change only sets or lowers the floor, so it settles fast.
+const mergeGateSweepFloorWriteAttempts = 3
+
+// mergeGateSweepFloor returns the sweep floor: the earliest start time of any
+// server that has run the merge gate on this deployment. It stores this
+// server's start time when no floor is stored, and lowers a stored floor that
+// is later than it. A server whose writes failed at first therefore still gets
+// its start time stored once one succeeds, even after a server that started
+// later stored its own, so no apply an earlier server completed falls below
+// the floor. Using the start time rather than the time of the first successful
+// write keeps a failing write from raising the floor past an apply this server
+// completed meanwhile.
 //
 // It is stored to the second, rounded down, so an apply that completed in the
-// same second as the first boot is still backfilled: being re-planned
+// same second as a server started is still backfilled: being re-planned
 // needlessly is the safe side of that boundary.
 func (h *Handler) mergeGateSweepFloor(ctx context.Context) (time.Time, error) {
 	settings := h.service.Storage().Settings()
-	existing, err := settings.Get(ctx, storage.MergeGateSweepFloorSettingKey)
-	if err != nil {
-		return time.Time{}, fmt.Errorf("read merge gate sweep floor setting %q: %w", storage.MergeGateSweepFloorSettingKey, err)
-	}
-	if existing != nil {
-		return parseMergeGateSweepFloor(existing.Value)
-	}
+	key := storage.MergeGateSweepFloorSettingKey
+	candidate := h.mergeGateSweepFloorCandidate
+	for attempt := 1; attempt <= mergeGateSweepFloorWriteAttempts; attempt++ {
+		existing, err := settings.Get(ctx, key)
+		if err != nil {
+			return time.Time{}, fmt.Errorf("read merge gate sweep floor setting %q: %w", key, err)
+		}
+		if existing != nil {
+			stored, err := parseMergeGateSweepFloor(existing.Value)
+			if err != nil {
+				return time.Time{}, err
+			}
+			if !candidate.Before(stored) {
+				return stored, nil
+			}
+		}
 
-	floor := h.mergeGateSweepFloorCandidate
-	written, err := settings.CompareAndSet(ctx, storage.MergeGateSweepFloorSettingKey, nil, floor.Format(time.RFC3339))
-	if err != nil {
-		return time.Time{}, fmt.Errorf("set merge gate sweep floor setting %q: %w", storage.MergeGateSweepFloorSettingKey, err)
+		written, err := settings.CompareAndSet(ctx, key, existing, candidate.Format(time.RFC3339))
+		if err != nil {
+			return time.Time{}, fmt.Errorf("set merge gate sweep floor setting %q: %w", key, err)
+		}
+		if !written {
+			h.logger.Debug("merge gate sweep floor changed by another server between the read and the write; reading it again",
+				"attempt", attempt)
+			continue
+		}
+		if existing == nil {
+			h.logger.Info("merge gate sweep floor set; applies that completed before it are never backfilled, so sibling PRs are not re-planned for them",
+				"floor", candidate.Format(time.RFC3339))
+		} else {
+			h.logger.Warn("merge gate sweep floor lowered to this server's earlier start time; the sweep now also backfills applies this server completed before the previous floor",
+				"floor", candidate.Format(time.RFC3339), "previous_floor", existing.Value)
+		}
+		return candidate, nil
 	}
-	if written {
-		h.logger.Info("merge gate sweep floor set; applies that completed before it are never backfilled, so sibling PRs are not re-planned for them",
-			"floor", floor.Format(time.RFC3339))
-		return floor, nil
-	}
-
-	// Another pod set the floor between the read and the write.
-	existing, err = settings.Get(ctx, storage.MergeGateSweepFloorSettingKey)
-	if err != nil {
-		return time.Time{}, fmt.Errorf("read merge gate sweep floor setting %q another pod set: %w", storage.MergeGateSweepFloorSettingKey, err)
-	}
-	if existing == nil {
-		return time.Time{}, fmt.Errorf("merge gate sweep floor setting %q was neither written nor found", storage.MergeGateSweepFloorSettingKey)
-	}
-	h.logger.Debug("merge gate sweep floor was set by another pod first", "floor", existing.Value)
-	return parseMergeGateSweepFloor(existing.Value)
+	return time.Time{}, fmt.Errorf("merge gate sweep floor setting %q changed under each of %d write attempts", key, mergeGateSweepFloorWriteAttempts)
 }
 
 // parseMergeGateSweepFloor reads a stored sweep floor. A value that does not

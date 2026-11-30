@@ -334,6 +334,47 @@ func TestE2EMergeGateSweepFloorIsTheServerStartTime(t *testing.T) {
 	assert.Equal(t, missed.ApplyIdentifier, gateReq.ApplyIdentifier)
 }
 
+// TestE2EMergeGateSweepFloorLowersToAnEarlierServerStart verifies servers
+// whose startup writes failed. Server B started first, but its write failed,
+// so server A, which started later, stored its own start time. An apply B
+// completed before A started, whose drive tail lost its request, must still be
+// backfilled: B's next sweep lowers the floor to its own start time. A server
+// that started later than the stored floor never raises it.
+func TestE2EMergeGateSweepFloorLowersToAnEarlierServerStart(t *testing.T) {
+	clearMergeGateRequests(t)
+	dbName := "webhook_mergegate_floor_lower"
+	svc := setupE2EServiceWithConfig(t, &api.ServerConfig{})
+	ctx := t.Context()
+	clearMergeGateSweepFloor(t, svc)
+	now := time.Now().UTC().Truncate(time.Second)
+
+	serverA := newE2EHandler(t, svc, gh.NewClient(nil))
+	serverA.mergeGateSweepFloorCandidate = now.Add(-5 * time.Minute)
+	serverA.sweepMergeGateRequests(ctx)
+
+	missed := completedApplyAt(t, svc, dbName, fmt.Sprintf("apply_mergegate_floor_lower_%d", time.Now().UnixNano()), now.Add(-7*time.Minute))
+	serverB := newE2EHandler(t, svc, gh.NewClient(nil))
+	serverB.mergeGateSweepFloorCandidate = now.Add(-10 * time.Minute)
+	serverB.sweepMergeGateRequests(ctx)
+
+	floor, err := svc.Storage().Settings().Get(ctx, storage.MergeGateSweepFloorSettingKey)
+	require.NoError(t, err)
+	require.NotNil(t, floor)
+	assert.Equal(t, serverB.mergeGateSweepFloorCandidate.Format(time.RFC3339), floor.Value, "the floor is the earliest server start")
+	gateReq, err := svc.Storage().MergeGateRequests().GetByApplyID(ctx, missed.ID)
+	require.NoError(t, err)
+	require.NotNil(t, gateReq, "an apply the earlier server completed before the later server started is backfilled")
+	assert.Equal(t, missed.ApplyIdentifier, gateReq.ApplyIdentifier)
+
+	serverC := newE2EHandler(t, svc, gh.NewClient(nil))
+	serverC.mergeGateSweepFloorCandidate = now.Add(-time.Minute)
+	serverC.sweepMergeGateRequests(ctx)
+	still, err := svc.Storage().Settings().Get(ctx, storage.MergeGateSweepFloorSettingKey)
+	require.NoError(t, err)
+	require.NotNil(t, still)
+	assert.Equal(t, floor.Value, still.Value, "a server that started later never raises the floor")
+}
+
 // TestE2EMergeGateReplansSiblingPRAndSkipsOriginator verifies the fan-out:
 // after an apply on another PR changes a target's live schema, a sibling PR
 // with stored plan check state on that target is re-planned against the live
