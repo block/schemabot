@@ -4398,7 +4398,11 @@ func rollbackPlanFailure(client tern.Client, apply *storage.Apply, deployment, t
 // needs undoing.
 func rollbackKeptChanges(plan *storage.Plan) ([]*apitypes.RollbackKeptChange, error) {
 	var kept []*apitypes.RollbackKeptChange
-	for _, tc := range plan.RollbackKeptChanges() {
+	keptChanges, err := plan.RollbackKeptChanges()
+	if err != nil {
+		return nil, err
+	}
+	for _, tc := range keptChanges {
 		change := &apitypes.RollbackKeptChange{Namespace: tc.Namespace, Name: tc.Table, DDL: tc.DDL}
 		if ddl.OpToStatementType(tc.Operation) == ddl.StatementAlterType {
 			label, err := postgresengine.AddedEnumLabelLiteral(tc.DDL)

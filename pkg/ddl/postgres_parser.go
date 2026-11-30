@@ -140,10 +140,26 @@ func (postgresStatementParser) createSetRelation(stmt string) (relationIdentity,
 		relation = node.CreateStmt.GetRelation()
 	case *pgproto.Node_IndexStmt:
 		relation = node.IndexStmt.GetRelation()
+	case *pgproto.Node_CreateEnumStmt:
+		return enumTypeIdentity(node.CreateEnumStmt.GetTypeName())
 	default:
-		return relationIdentity{}, fmt.Errorf("expected CREATE TABLE or CREATE INDEX statement")
+		return relationIdentity{}, fmt.Errorf("expected CREATE TABLE, CREATE INDEX or CREATE TYPE statement")
 	}
 	return relationIdentity{Schema: relation.GetSchemaname(), Name: relation.GetRelname()}, nil
+}
+
+// enumTypeIdentity reads the (schema, name) pair a CREATE TYPE ... AS ENUM
+// names, as written. A name with a database component is refused, since a
+// create set only ever names its own database's objects.
+func enumTypeIdentity(items []*pgproto.Node) (relationIdentity, error) {
+	switch len(items) {
+	case 1:
+		return relationIdentity{Name: items[0].GetString_().GetSval()}, nil
+	case 2:
+		return relationIdentity{Schema: items[0].GetString_().GetSval(), Name: items[1].GetString_().GetSval()}, nil
+	default:
+		return relationIdentity{}, fmt.Errorf("enum type name has %d components; expected a name or schema.name", len(items))
+	}
 }
 
 // CreateTableColumns implements StatementParser using the parsed CREATE TABLE

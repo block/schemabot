@@ -199,3 +199,15 @@ func TestWriteNamespaceChangesCollapsesFinalizedKeyspacesWithTheSameDDL(t *testi
 	listed := ansi.Strip(captureStdout(t, func() { WriteNamespaceChanges(finalizeOnly, false, "payments", schema.DialectMySQL) }))
 	assert.Equal(t, 6, strings.Count(listed, "~ Finalized by the engine once every shard's DDL has landed"), "%s", listed)
 }
+
+// A PostgreSQL set of new objects is one change stored under its first table,
+// and the summary names each type and each table it creates.
+func TestDDLSummaryParts_CountsEachObjectOfANewObjectSet(t *testing.T) {
+	changes := []DDLChange{
+		{ChangeType: "CREATE", Namespace: "public", TableName: "orders", DDL: "CREATE TYPE order_status AS ENUM ('new'); " +
+			"CREATE TABLE orders (id bigint, status order_status); CREATE INDEX orders_status_idx ON orders (status); " +
+			"CREATE TABLE refunds (id bigint, status order_status)"},
+		{ChangeType: "CREATE", Namespace: "public", TableName: "notes", DDL: "CREATE TABLE notes (id bigint)"},
+	}
+	require.Equal(t, []string{"3 tables to create", "1 type to create"}, ddlSummaryParts(changes))
+}

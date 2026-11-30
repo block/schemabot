@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // A plan's type changes are the ones a rollback leaves in place, in the order
@@ -21,9 +22,34 @@ func TestPlanRollbackKeptChanges(t *testing.T) {
 		}},
 	}}
 
+	kept, err := plan.RollbackKeptChanges()
+	require.NoError(t, err)
 	assert.Equal(t, []TableChange{
 		{Namespace: "app", Table: "mood", Operation: "create_type", DDL: "CREATE TYPE app.mood AS ENUM ('sad', 'ok')"},
 		{Namespace: "billing", Table: "state", Operation: "alter_type", DDL: "ALTER TYPE billing.state ADD VALUE 'void'"},
-	}, plan.RollbackKeptChanges())
-	assert.Empty(t, (&Plan{}).RollbackKeptChanges())
+	}, kept)
+	kept, err = (&Plan{}).RollbackKeptChanges()
+	require.NoError(t, err)
+	assert.Empty(t, kept)
+}
+
+// A PostgreSQL plan creates an enum type together with the new tables that
+// use it, as one change stored under its first table. A rollback drops the
+// tables and keeps the type, so the type is returned as a kept change of its
+// own. A table created on its own keeps nothing.
+func TestPlanRollbackKeptChangesFindsTypesCreatedWithTables(t *testing.T) {
+	plan := &Plan{DatabaseType: DatabaseTypePostgres, Namespaces: map[string]*NamespacePlanData{
+		"public": {Tables: []TableChange{
+			{Table: "orders", Operation: "create", DDL: "CREATE TYPE public.order_status AS ENUM ('new');\n" +
+				"CREATE TABLE public.orders (id bigint PRIMARY KEY, status public.order_status);\n" +
+				"CREATE TABLE public.refunds (id bigint PRIMARY KEY, status public.order_status)"},
+			{Table: "notes", Operation: "create", DDL: "CREATE TABLE public.notes (id bigint PRIMARY KEY);\nCREATE INDEX notes_id_idx ON public.notes (id)"},
+		}},
+	}}
+
+	kept, err := plan.RollbackKeptChanges()
+	require.NoError(t, err)
+	assert.Equal(t, []TableChange{
+		{Namespace: "public", Table: "order_status", Operation: "create_type", DDL: "CREATE TYPE public.order_status AS ENUM ('new')"},
+	}, kept)
 }

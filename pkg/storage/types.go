@@ -1535,15 +1535,67 @@ func (p *Plan) FlatDDLChanges() []TableChange {
 // of the plan runs them. A rollback of that apply leaves every one in place:
 // the originals a plan captures describe only the namespace's tables, so the
 // rollback restores tables, and PostgreSQL cannot drop an enum label at all.
-func (p *Plan) RollbackKeptChanges() []TableChange {
+// A type created together with the new tables that use it travels inside that
+// change's DDL, so each such type is returned as a change of its own.
+func (p *Plan) RollbackKeptChanges() ([]TableChange, error) {
 	var kept []TableChange
 	for _, tc := range p.FlatDDLChanges() {
 		switch ddl.OpToStatementType(tc.Operation) {
 		case ddl.StatementCreateType, ddl.StatementAlterType:
 			kept = append(kept, tc)
+		case ddl.StatementCreateTable:
+			types, err := p.typesCreatedWith(tc)
+			if err != nil {
+				return nil, err
+			}
+			kept = append(kept, types...)
 		}
 	}
-	return kept
+	return kept, nil
+}
+
+// typesCreatedWith returns a create type change for each enum type a set of
+// new objects creates along with tc's table. A change that is not such a set
+// creates no type.
+func (p *Plan) typesCreatedWith(tc TableChange) ([]TableChange, error) {
+	dialect := schema.DialectForDatabaseType(p.DatabaseType)
+	if dialect != schema.DialectPostgres {
+		return nil, nil
+	}
+	parser, err := ddl.ParserForDialect(dialect)
+	if err != nil {
+		return nil, fmt.Errorf("plan %s: read the create of table %s.%s: %w", p.PlanIdentifier, tc.Namespace, tc.Table, err)
+	}
+	statements, err := parser.Split(tc.DDL)
+	if err != nil {
+		return nil, fmt.Errorf("plan %s: split the create of table %s.%s: %w", p.PlanIdentifier, tc.Namespace, tc.Table, err)
+	}
+	if len(statements) == 0 {
+		return nil, fmt.Errorf("plan %s: the create of table %s.%s has no statements", p.PlanIdentifier, tc.Namespace, tc.Table)
+	}
+	first, _, err := parser.Classify(statements[0])
+	if err != nil {
+		return nil, fmt.Errorf("plan %s: classify the create of table %s.%s: %w", p.PlanIdentifier, tc.Namespace, tc.Table, err)
+	}
+	if first != ddl.StatementCreateType {
+		// A create that starts with its table, alone or with its indexes,
+		// creates no type.
+		return nil, nil
+	}
+	set, err := ddl.ParseNewObjectSet(parser, tc.DDL)
+	if err != nil {
+		return nil, fmt.Errorf("plan %s: read the types created with table %s.%s: %w", p.PlanIdentifier, tc.Namespace, tc.Table, err)
+	}
+	types := make([]TableChange, 0, len(set.Types))
+	for i, name := range set.Types {
+		types = append(types, TableChange{
+			Namespace: tc.Namespace,
+			Table:     name,
+			Operation: ddl.StatementTypeToOp(ddl.StatementCreateType),
+			DDL:       set.Statements[i],
+		})
+	}
+	return types, nil
 }
 
 // RecordIgnoreTables stores the ignore_tables config the plan was reviewed
