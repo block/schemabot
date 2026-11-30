@@ -1276,11 +1276,12 @@ pull request's configs, or from running an `apply` command, SchemaBot retries
 it when the quota resets, plus up to one minute picked at random, so the events
 the reserve refused until the same reset do not all run again in the same
 second and spend the new quota down to the reserve. For three hours after the
-event arrived that wait does not use up its retry attempts. After those three hours each refusal uses
-one of the event's five attempts, so an event the quota keeps refusing at every
-hourly reset stops being retried about eight hours after it arrived, and its
-check stays failing until the next push or check re-run. A read refused while one database is being
-planned still fails that plan until the next push or check re-run.
+event arrived that wait does not use up its retry attempts. After those three
+hours each refusal uses one of the event's five attempts, so an event the quota
+keeps refusing at every hourly reset stops being retried about eight hours
+after it arrived, and its check stays failing until the next push or check
+re-run. A read refused while one database is being planned still fails that
+plan until the next push or check re-run.
 
 GitHub's own primary rate limit is handled the same way, whether or not
 `quota-reserve` is set. When GitHub refuses a request because the

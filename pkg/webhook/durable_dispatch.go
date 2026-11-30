@@ -1167,10 +1167,10 @@ func (h *Handler) logQuotaReserveRetry(driverID int, event *storage.WebhookEvent
 	}
 	switch outcome {
 	case "quota_reserve_deferred":
-		h.logger.Info("durable webhook delivery was refused by the GitHub quota reserve; it will be retried when the quota resets without spending an attempt",
+		h.logger.Info("durable webhook delivery was refused by the GitHub quota reserve; it will be retried after the quota resets without spending an attempt",
 			append(attrs, "attempts", event.Attempts-1)...)
 	case "retrying":
-		h.logger.Warn("durable webhook delivery was refused by the GitHub quota reserve more than the uncharged window after it was received; it will be retried when the quota resets and this refusal spent an attempt",
+		h.logger.Warn("durable webhook delivery was refused by the GitHub quota reserve more than the uncharged window after it was received; it will be retried after the quota resets and this refusal spent an attempt",
 			append(attrs, "attempts", event.Attempts, "uncharged_window", unchargedRefusalWindow)...)
 	default:
 		h.logger.Debug("durable webhook delivery refused by the GitHub quota reserve was not rescheduled",

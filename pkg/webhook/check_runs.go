@@ -117,13 +117,13 @@ var githubQuotaReservedBlock = checkBlockReason{
 // githubQuotaReservedBlockFor returns githubQuotaReservedBlock with a message
 // naming when the quota resets and what happens then. retriedAtReset is true
 // only when the durable delivery that posts the block re-runs the discovery
-// itself at the reset; otherwise the author has to re-run the check, since
+// itself after the reset; otherwise the author has to re-run the check, since
 // every fold skips a stored aggregate block.
 func githubQuotaReservedBlockFor(resetAt time.Time, retriedAtReset bool) checkBlockReason {
 	block := githubQuotaReservedBlock
 	block.message = "SchemaBot is holding back its remaining GitHub API quota for check runs, so it did not read this PR's schema files. "
 	if retriedAtReset {
-		block.message += "It will retry when the quota resets at " + quotaResetTime(resetAt) + "."
+		block.message += "It will retry after the quota resets at " + quotaResetTime(resetAt) + "."
 	} else {
 		block.message += "Re-run this check after the quota resets at " + quotaResetTime(resetAt) + "."
 	}

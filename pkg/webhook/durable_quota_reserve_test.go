@@ -203,14 +203,14 @@ func TestDurableWebhookDriverRecordsQuotaReserveRetry(t *testing.T) {
 			name:        "inside the uncharged window",
 			wantOutcome: "quota_reserve_deferred",
 			wantLevel:   "INFO",
-			wantMessage: "durable webhook delivery was refused by the GitHub quota reserve; it will be retried when the quota resets without spending an attempt",
+			wantMessage: "durable webhook delivery was refused by the GitHub quota reserve; it will be retried after the quota resets without spending an attempt",
 		},
 		{
 			name:        "past the uncharged window",
 			receivedAgo: unchargedRefusalWindow + time.Minute,
 			wantOutcome: "retrying",
 			wantLevel:   "WARN",
-			wantMessage: "durable webhook delivery was refused by the GitHub quota reserve more than the uncharged window after it was received; it will be retried when the quota resets and this refusal spent an attempt",
+			wantMessage: "durable webhook delivery was refused by the GitHub quota reserve more than the uncharged window after it was received; it will be retried after the quota resets and this refusal spent an attempt",
 		},
 	}
 	for _, tc := range tests {
@@ -322,10 +322,11 @@ func TestQuotaReserveRetryAt(t *testing.T) {
 }
 
 // Forty auto-plans for one installation that the quota reserve refused until
-// the same reset are retried across the minute after the reset, so they do not
-// all replay their reads in the same second. Retry times are counted by whole
-// second, the grain at which a burst spends the quota: the jitter is random,
-// so two deliveries may share a second, but most land in seconds of their own.
+// the same reset are retried across the minute after the reset, and no later,
+// so they do not all replay their reads in the same second. Retry times are
+// counted by whole second, the grain at which a burst spends the quota: the
+// jitter is random, so two deliveries may share a second, but most land in
+// seconds of their own.
 func TestDurableWebhookDriverSpreadsQuotaReserveRetriesAfterTheReset(t *testing.T) {
 	const deliveries = 40
 	resetAt := time.Now().Add(40 * time.Minute).Truncate(time.Second)
@@ -346,7 +347,7 @@ func TestDurableWebhookDriverSpreadsQuotaReserveRetriesAfterTheReset(t *testing.
 		failure := <-store.failedUncharged
 		require.NotNil(t, failure.retryAfter)
 		assert.False(t, failure.retryAfter.Before(resetAt), "delivery %d retries at %s, before the reset %s", i, failure.retryAfter, resetAt)
-		assert.False(t, failure.retryAfter.After(resetAt.Add(quotaReserveRetryJitter)), "delivery %d retries at %s, more than the jitter after the reset %s", i, failure.retryAfter, resetAt)
+		assert.False(t, failure.retryAfter.After(resetAt.Add(time.Minute)), "delivery %d retries at %s, more than the minute the configuration docs promise after the reset %s", i, failure.retryAfter, resetAt)
 		retrySeconds[failure.retryAfter.Truncate(time.Second)]++
 	}
 	// A burst that all retries within a few seconds of the reset fills a few

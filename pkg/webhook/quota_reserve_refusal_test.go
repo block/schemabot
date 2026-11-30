@@ -37,7 +37,7 @@ func TestConfigDiscoveryRefusedByQuotaReserveNamesTheReset(t *testing.T) {
 		{
 			name:           "retried at the reset",
 			retriedAtReset: true,
-			summary:        "SchemaBot is holding back its remaining GitHub API quota for check runs, so it did not read this PR's schema files. It will retry when the quota resets at 04:05 UTC.",
+			summary:        "SchemaBot is holding back its remaining GitHub API quota for check runs, so it did not read this PR's schema files. It will retry after the quota resets at 04:05 UTC.",
 		},
 		{
 			name:           "not retried",
@@ -100,7 +100,7 @@ func TestAutoPlanDiscoveryRefusedByQuotaReserveSaysWhoRetries(t *testing.T) {
 		exception bool
 		want      string
 	}{
-		{name: "durable delivery retried at the reset", durable: true, want: "It will retry when the quota resets at "},
+		{name: "durable delivery retried at the reset", durable: true, want: "It will retry after the quota resets at "},
 		{name: "request path", durable: false, want: "Re-run this check after the quota resets at "},
 		{name: "durable schema exception delivery", durable: true, exception: true, want: "Re-run this check after the quota resets at "},
 	} {
