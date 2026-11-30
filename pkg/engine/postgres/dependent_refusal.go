@@ -450,8 +450,8 @@ func recreatableDependentsCause(d planner.Decision) (string, *unrecognizedPlanne
 		return fmt.Sprintf("it drops a column that %s %s; first change %s so %s no longer %s the column",
 			named, reads, where, plural(n, "it", "they"), reads), nil
 	case planner.DependentFixRecreateAroundChange:
-		return fmt.Sprintf("it changes the type of a column that %s %s, which SchemaBot cannot run yet; the change does not rewrite the table, so outside SchemaBot, through a separately reviewed process, drop %s, change the column, and recreate %s in one transaction, which never leaves the table without %s",
-			named, reads, noun, them, them), nil
+		return fmt.Sprintf("it changes the type of a column that %s %s, which SchemaBot cannot run yet; the change does not rewrite the table, so outside SchemaBot, through a separately reviewed process, drop %s, change the column, and recreate %s in one transaction, which never leaves the table without %s%s",
+			named, reads, noun, them, them, firingModeNote(d)), nil
 	case planner.DependentFixExpandContract:
 		return fmt.Sprintf("it changes the type of a column that %s %s and rewrites the table, which SchemaBot cannot run yet; add a column of the new type, have the application write to both while you backfill it, change %s to read the new column and move the application's reads to it, and drop the old column once unused, each as its own change",
 			named, reads, where), nil
@@ -480,8 +480,28 @@ func retypeBlockedByRecreatableAndGeneratedCause(d planner.Decision) (string, *u
 	default:
 		return "", &unrecognizedPlannerVocabulary{kind: "dependent_fix", value: string(d.DependentFix)}
 	}
-	return fmt.Sprintf("it changes the type of a column that %s read, which SchemaBot cannot run yet: PostgreSQL refuses the change while any of them stands; to keep them, outside SchemaBot, through a separately reviewed process, drop %s, change the column, and recreate them in one transaction, %s",
-		named, noun, lock), nil
+	return fmt.Sprintf("it changes the type of a column that %s read, which SchemaBot cannot run yet: PostgreSQL refuses the change while any of them stands; to keep them, outside SchemaBot, through a separately reviewed process, drop %s, change the column, and recreate them in one transaction, %s%s",
+		named, noun, lock, firingModeNote(d)), nil
+}
+
+// firingModeNote tells an operator recreating triggers or rules to restore
+// how each one fires. A trigger or rule can be disabled, or set to fire only
+// on a replica or always, and CREATE TRIGGER and CREATE RULE make the new one
+// fire in the default mode, so a recipe that recreates them without this step
+// turns a disabled one back on. Policies have no firing mode.
+func firingModeNote(d planner.Decision) string {
+	var kinds []string
+	if len(d.DependentTriggers) > 0 {
+		kinds = append(kinds, "trigger")
+	}
+	if len(d.DependentRules) > 0 {
+		kinds = append(kinds, "rule")
+	}
+	if len(kinds) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("; in the same transaction, use ALTER TABLE to set each recreated %s back to the firing mode it had (disabled, replica or always), since a recreated one fires in the default mode",
+		strings.Join(kinds, " and "))
 }
 
 // generatedColumnsCause gives the path past the generated columns that read

@@ -71,7 +71,7 @@ func TestEnginePlanRefusesARetypeGeneratedColumnsRead(t *testing.T) {
 
 	ledger := byTable["ledger"]
 	assert.Equal(t, engine.ExecutionModeBlocked, ledger.ExecutionMode)
-	assert.Equal(t, `statement for table "ledger" is refused: it changes the type of a column that trigger "ledger_audit" ON "public"."ledger" and generated column "public"."ledger"."doubled" read, which SchemaBot cannot run yet: PostgreSQL refuses the change while any of them stands; to keep them, outside SchemaBot, through a separately reviewed process, drop the trigger and the generated column, change the column, and recreate them in one transaction, which blocks reads and writes while the table is rewritten, then plan again`, ledger.ModeReason)
+	assert.Equal(t, `statement for table "ledger" is refused: it changes the type of a column that trigger "ledger_audit" ON "public"."ledger" and generated column "public"."ledger"."doubled" read, which SchemaBot cannot run yet: PostgreSQL refuses the change while any of them stands; to keep them, outside SchemaBot, through a separately reviewed process, drop the trigger and the generated column, change the column, and recreate them in one transaction, which blocks reads and writes while the table is rewritten; in the same transaction, use ALTER TABLE to set each recreated trigger back to the firing mode it had (disabled, replica or always), since a recreated one fires in the default mode, then plan again`, ledger.ModeReason)
 }
 
 // A rewrite rule on the table that reads a column blocks dropping it and
@@ -116,6 +116,6 @@ func TestEnginePlanRefusesAColumnChangeARuleReads(t *testing.T) {
 	}
 	assert.ElementsMatch(t, []string{
 		`statement for table "orders" is refused: it drops a column that rule "orders_soft_delete" ON "public"."orders" reads; first change the rule outside SchemaBot so it no longer reads the column, then plan again`,
-		`statement for table "orders" is refused: it changes the type of a column that rule "orders_soft_delete" ON "public"."orders" reads, which SchemaBot cannot run yet; the change does not rewrite the table, so outside SchemaBot, through a separately reviewed process, drop the rule, change the column, and recreate it in one transaction, which never leaves the table without it, then plan again`,
+		`statement for table "orders" is refused: it changes the type of a column that rule "orders_soft_delete" ON "public"."orders" reads, which SchemaBot cannot run yet; the change does not rewrite the table, so outside SchemaBot, through a separately reviewed process, drop the rule, change the column, and recreate it in one transaction, which never leaves the table without it; in the same transaction, use ALTER TABLE to set each recreated rule back to the firing mode it had (disabled, replica or always), since a recreated one fires in the default mode, then plan again`,
 	}, reasons)
 }
