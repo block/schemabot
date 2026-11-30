@@ -687,6 +687,7 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser) ([]engine.Ta
 	changes := make([]engine.TableChange, 0, len(report.Statements))
 	tiers := make([]preflight.Tier, 0, len(report.Statements))
 	catalogOnly := catalogOnlySteps(report)
+	rebuilds := invalidIndexRebuilds(report)
 	for i, statement := range report.Statements {
 		mode, reason := verdicts[i].mode, verdicts[i].reason
 		rendered := statement.ExecSQL
@@ -731,6 +732,10 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser) ([]engine.Ta
 			if err != nil {
 				return nil, nil, nil, fmt.Errorf("record the reviewed index adoption for table %q: %w", report.Table, err)
 			}
+			notes, err := invalidIndexRebuildNotes(rebuilds, report.Schema, sql, parser)
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("note the invalid index rebuilt for table %q: %w", report.Table, err)
+			}
 			replacementMetadata, err := stepReplacementMetadata(statement, sql)
 			if err != nil {
 				return nil, nil, nil, fmt.Errorf("record the replacement index for table %q: %w", report.Table, err)
@@ -771,6 +776,7 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser) ([]engine.Ta
 				// Only a step that runs is labelled: a blocked one runs
 				// nowhere, so its cost is not the reviewer's question.
 				CatalogOnly: stepMode == "" && catalogOnly[sql],
+				Notes:       notes,
 				Metadata:    metadata,
 			})
 			tiers = append(tiers, stepTier)

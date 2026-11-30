@@ -418,22 +418,26 @@ func planGroupKey(e DeploymentRollupEntry) string {
 		record(sp.GetNamespace(), sp.GetShard(), sp.GetChanges())
 	}
 	slices.Sort(verdicts)
-	return CatalogOnlyKey(e) + "\x1e" + strings.Join(verdicts, "\x1e")
+	return ChangeLabelsKey(e) + "\x1e" + strings.Join(verdicts, "\x1e")
 }
 
-// CatalogOnlyKey is the entry's plan fingerprint together with the
-// catalog-only label of every change. Each target proves a change
-// catalog-only against its own catalog, so members that run the same DDL
-// can differ in which statements carry the label. A group shows its first
-// member's labels, so a display group keyed by this never shows a label
-// that is not every member's. The fingerprint itself stays the work alone,
-// which is what drift and dedupe compare.
-func CatalogOnlyKey(e DeploymentRollupEntry) string {
+// ChangeLabelsKey is the entry's plan fingerprint together with the
+// catalog-only label and the notes of every change. Each target proves a
+// change catalog-only against its own catalog, and notes what it found on
+// its own tables, so members that run the same DDL can differ in which
+// statements carry a label or a note. A group shows its first member's
+// labels and notes, so a display group keyed by this never shows one that
+// is not every member's. The fingerprint itself stays the work alone, which
+// is what drift and dedupe compare.
+func ChangeLabelsKey(e DeploymentRollupEntry) string {
 	var labeled []string
 	record := func(namespace, shard string, changes []*ternv1.TableChange) {
 		for _, tc := range changes {
 			if apitypes.LabelsCatalogOnly(tc.GetCatalogOnly(), tc.GetExecutionMode()) {
 				labeled = append(labeled, strings.Join([]string{namespace, shard, tc.GetTableName(), tc.GetDdl()}, "\x00"))
+			}
+			if len(tc.GetNotes()) > 0 {
+				labeled = append(labeled, strings.Join(append([]string{namespace, shard, tc.GetTableName(), tc.GetDdl(), "notes"}, tc.GetNotes()...), "\x00"))
 			}
 		}
 	}

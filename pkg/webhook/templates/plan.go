@@ -742,6 +742,9 @@ type KeyspaceChangeData struct {
 	// reading a change to a large table can tell it costs the same at any
 	// size.
 	CatalogOnly map[string]bool
+	// Notes names, by statement, the facts the engine reported about running
+	// it that the SQL does not show, each written as a comment above its SQL.
+	Notes map[string][]string
 
 	// Shards carries this keyspace's per-shard changes for a sharded plan. When
 	// set, the DDL is rendered per shard-group ("what applies where") instead of
@@ -2249,7 +2252,7 @@ func writeKeyspaceChanges(sb *strings.Builder, data PlanCommentData, budget *ddl
 			if len(ks.Shards) > 0 {
 				writeShardedPlanDDL(sb, ks.Shards, dialect, budget)
 			} else {
-				writeLabeledPlanDDLBlocks(sb, ks.Statements, ks.CatalogOnly, dialect, budget)
+				writeLabeledPlanDDLBlocks(sb, ks.Statements, ks.CatalogOnly, ks.Notes, dialect, budget)
 			}
 		}
 	}
@@ -2549,17 +2552,17 @@ func writePlanDDLBlocks(sb *strings.Builder, statements []string, dialect schema
 }
 
 // writeLabeledPlanDDLBlocks writes the blocks writePlanDDLBlocks does, with
-// presentation.CatalogOnlyLabel above each statement catalogOnly names. The
-// label sits inside the block, as a SQL comment, so it stays with its
-// statement and reads as part of the SQL rather than as another finding.
-func writeLabeledPlanDDLBlocks(sb *strings.Builder, statements []string, catalogOnly map[string]bool, dialect schema.Dialect, budget *ddlBlockBudget) {
-	blocks := formatDDLBlocks(statements, dialect)
+// each statement's callouts (presentation.StatementCallouts) as text beneath
+// its block. They stay outside the SQL, so the block holds only what the
+// apply runs (UX-10).
+func writeLabeledPlanDDLBlocks(sb *strings.Builder, statements []string, catalogOnly map[string]bool, notes map[string][]string, dialect schema.Dialect, budget *ddlBlockBudget) {
+	callouts := make([]string, len(statements))
 	for i, stmt := range statements {
-		if catalogOnly[stmt] {
-			blocks[i] = presentation.CatalogOnlyLabel + "\n" + blocks[i]
+		if lines := presentation.StatementCallouts(catalogOnly[stmt], notes[stmt]); len(lines) > 0 {
+			callouts[i] = "\n" + strings.Join(lines, "\n\n") + "\n"
 		}
 	}
-	writeSQLFencedBlocks(sb, blocks, budget)
+	writeSQLFencedBlocksWithCallouts(sb, formatDDLBlocks(statements, dialect), callouts, budget)
 	sb.WriteString("\n")
 }
 

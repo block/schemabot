@@ -1910,6 +1910,19 @@ differently (`TestShardFailureReasonsReadTheSameOnEverySurface`,
 `TestWatchModel_ShardedApplyGroupsFailedShards` in `pkg/cmd/commands` pinning the watch view to the same
 callout.
 
+### UX-10: A plan's SQL is only what the apply runs
+
+The SQL a plan shows, in the CLI and the PR comment, holds only the statements the apply will run.
+What SchemaBot tells a reviewer about a statement, such as that it touches only the catalog or a
+fact an engine reports about running it, renders as text beneath the statement, never as a comment
+inside its SQL. Every engine's plan reads the same way, and the SQL can be copied as it stands.
+*Enforced:* the one derivation of a statement's callouts (`StatementCallouts` in
+`pkg/presentation/change_notes.go`), each surface printing them after the statement
+(`writeLabeledPlanDDLBlocks` in `pkg/webhook/templates/plan.go` and `WriteSQLChanges` in
+`pkg/cmd/internal/templates/plan.go`), and a test that renders a statement carrying every kind of
+callout through both surfaces and fails when one lands inside the SQL
+(`TestPlanSQLHoldsOnlyStatements` in `pkg/cmd/internal/templates`).
+
 ## Recovery (RC)
 
 ### RC-1: Nothing is orphaned

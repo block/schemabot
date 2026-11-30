@@ -5,10 +5,12 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+
+	"github.com/block/schemabot/pkg/glyph"
 )
 
-// A change the engine proved touches only the catalog carries a label inside
-// its SQL block, so a reviewer reading an ALTER on a large table can tell it
+// A change the engine proved touches only the catalog carries an ℹ️ label
+// beneath its SQL block, outside the SQL (UX-10), so a reviewer reading an ALTER on a large table can tell it
 // costs the same at any size; an unlabelled change on the same table does
 // not.
 func TestRenderPlanComment_LabelsCatalogOnlyChanges(t *testing.T) {
@@ -25,6 +27,6 @@ func TestRenderPlanComment_LabelsCatalogOnlyChanges(t *testing.T) {
 		}},
 	})
 
-	assert.Contains(t, out, "```sql\n-- changes the catalog only; no table rewrite\nALTER TABLE public.orders ALTER COLUMN note SET DEFAULT '';\n```\n")
-	assert.Equal(t, 1, strings.Count(out, "-- changes the catalog only; no table rewrite"), out)
+	assert.Contains(t, out, "```sql\nALTER TABLE public.orders ALTER COLUMN note SET DEFAULT '';\n```\n\n"+glyph.Info+" Changes the catalog only; no table rewrite.\n")
+	assert.Equal(t, 1, strings.Count(out, "Changes the catalog only"), out)
 }

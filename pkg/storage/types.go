@@ -1066,6 +1066,10 @@ type TableChange struct {
 	// the change re-collates no column, or the engine does not report it.
 	CollationChanges []CollationChange `json:"collation_changes,omitempty"`
 
+	// Notes are facts about running this change that its DDL does not show
+	// (engine.TableChange.Notes). Display only.
+	Notes []string `json:"notes,omitempty"`
+
 	// Metadata is what the engine recorded about this change at plan time
 	// and needs back at apply time (engine.TableChange.Metadata). It is
 	// stored with the reviewed plan so the apply runs against what was

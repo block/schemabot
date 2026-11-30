@@ -2062,6 +2062,9 @@ type TableChangeResponse struct {
 	// moves, with how each move changes the way values compare. Empty when
 	// the change re-collates no column, or the engine does not report it.
 	CollationChanges []CollationChange `json:"collation_changes,omitempty"`
+	// Notes are facts about running this change that its DDL does not show,
+	// for a reviewer to read beside it. Display only.
+	Notes []string `json:"notes,omitempty"`
 }
 
 // CollationChange is one existing column a planned change moves onto another

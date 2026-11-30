@@ -251,7 +251,7 @@ any size, so the size limit does not apply to them.
 | `DROP COLUMN`, `DROP DEFAULT`, `DROP NOT NULL`, `DROP CONSTRAINT` | Always |
 
 The plan comment and `schemabot plan` mark each of these with
-`-- changes the catalog only; no table rewrite` above the statement.
+`ℹ️ Changes the catalog only; no table rewrite.` beneath the statement.
 
 Everything else that runs in place counts against the size limit. That
 includes a default, type, or `CHECK` that runs a user's function or a
@@ -569,7 +569,10 @@ All three steps run under one deadline of the same duration bound. The
 recovery needs one more connection than the build alone.
 
 Leave an invalid index in place for SchemaBot to recover. Dropping it by hand
-can race a build the server is still running.
+can race a build the server is still running. When a schema file declares an
+index whose live copy is invalid, the plan says so beneath the index's create,
+so a reviewer knows the apply replaces the invalid copy once no build is
+running on it.
 
 A build that fails on the table's rows is the exception: SchemaBot drops its
 invalid index right away, through the same lock and drop. PostgreSQL keeps

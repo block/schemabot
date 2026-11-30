@@ -1873,7 +1873,10 @@ type TableChange struct {
 	// catalog_only reports that the engine proved this change touches only the
 	// database's catalog, so its cost does not grow with the table. Display
 	// only.
-	CatalogOnly   bool `protobuf:"varint,15,opt,name=catalog_only,json=catalogOnly,proto3" json:"catalog_only,omitempty"`
+	CatalogOnly bool `protobuf:"varint,15,opt,name=catalog_only,json=catalogOnly,proto3" json:"catalog_only,omitempty"`
+	// Facts about running this change that its DDL does not show, for a
+	// reviewer to read beside it. Display only.
+	Notes         []string `protobuf:"bytes,16,rep,name=notes,proto3" json:"notes,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2011,6 +2014,13 @@ func (x *TableChange) GetCatalogOnly() bool {
 		return x.CatalogOnly
 	}
 	return false
+}
+
+func (x *TableChange) GetNotes() []string {
+	if x != nil {
+		return x.Notes
+	}
+	return nil
 }
 
 // CollationChange is one existing column a planned change moves onto another
@@ -6163,7 +6173,7 @@ const file_tern_proto_rawDesc = "" +
 	"\aenabled\x18\x01 \x01(\bR\aenabled\x12$\n" +
 	"\x0emax_table_rows\x18\x02 \x01(\x03R\fmaxTableRows\x12G\n" +
 	" lock_acquisition_timeout_seconds\x18\x03 \x01(\x03R\x1dlockAcquisitionTimeoutSeconds\x12&\n" +
-	"\x0fmax_table_bytes\x18\x04 \x01(\x03R\rmaxTableBytes\"\xef\x05\n" +
+	"\x0fmax_table_bytes\x18\x04 \x01(\x03R\rmaxTableBytes\"\x85\x06\n" +
 	"\vTableChange\x12\x1d\n" +
 	"\n" +
 	"table_name\x18\x01 \x01(\tR\ttableName\x12\x10\n" +
@@ -6184,7 +6194,8 @@ const file_tern_proto_rawDesc = "" +
 	"\x12largest_shard_rows\x18\f \x01(\x03H\x01R\x10largestShardRows\x88\x01\x01\x12,\n" +
 	"\x0festimated_bytes\x18\r \x01(\x03H\x02R\x0eestimatedBytes\x88\x01\x01\x12E\n" +
 	"\x11collation_changes\x18\x0e \x03(\v2\x18.tern.v1.CollationChangeR\x10collationChanges\x12!\n" +
-	"\fcatalog_only\x18\x0f \x01(\bR\vcatalogOnly\x1a;\n" +
+	"\fcatalog_only\x18\x0f \x01(\bR\vcatalogOnly\x12\x14\n" +
+	"\x05notes\x18\x10 \x03(\tR\x05notes\x1a;\n" +
 	"\rMetadataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x11\n" +
