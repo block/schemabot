@@ -142,6 +142,15 @@ func main() {
 	// can't hang the CLI at startup. Cancel as soon as it returns rather than via
 	// defer, since the os.Exit below would skip a deferred cancel.
 	// Hosting a local runtime does not use a remote profile or its credentials.
+	// A plan or apply takes its profile from its directory's schemabot.yaml
+	// before any of that resolves, so the runtime, the token, and the
+	// endpoint all belong to the same profile.
+	if dir, ok := projectSchemaDir(ctx.Command(), &cli); ok {
+		if err := cli.SelectProjectProfile(dir); err != nil {
+			reportFailure(os.Stdout, jsonOutputRequested(ctx), templates.ANSIRed, err)
+			os.Exit(1)
+		}
+	}
 	var localEndpoint string
 	if !strings.HasPrefix(ctx.Command(), "local ") && ctx.Command() != "init" {
 		if usesLocalRuntime(ctx.Command(), &cli) {
@@ -304,6 +313,19 @@ func writeJSONError(w io.Writer, err error) {
 }
 
 // Only commands that use the schema API may implicitly start a selected runtime.
+// projectSchemaDir returns the schema directory of a command that takes its
+// profile from that directory's schemabot.yaml.
+func projectSchemaDir(command string, cli *CLI) (string, bool) {
+	switch command {
+	case "plan":
+		return cli.Plan.SchemaDir, true
+	case "apply":
+		return cli.Apply.SchemaDir, true
+	default:
+		return "", false
+	}
+}
+
 func usesLocalRuntime(command string, cli *CLI) bool {
 	parts := strings.Fields(command)
 	if len(parts) == 0 {

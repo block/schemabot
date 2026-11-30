@@ -91,6 +91,15 @@ A **profile** saves a server URL and its login settings. A profile is not a
 database environment: one server can manage staging and production, and
 `-e staging` selects the environment for a command.
 
+`plan` and `apply` select a profile with `--profile`, then `SCHEMABOT_PROFILE`, then
+the `profile` key in the schema directory's `schemabot.yaml`, then the configured
+default. Only `init --sample` writes that key, because a sample project belongs to the
+machine that runs its sample. When the key selects a profile other than your default,
+`plan` and `apply` name it above their output. If your CLI configuration has no profile
+by that name, as on another machine, they stop and ask you to pass `--profile` or to
+rerun `init --sample` in that directory. They never fall back to the default profile,
+which may reach another database.
+
 ### Save your endpoint
 
 Create `~/.schemabot/config.yaml` and its parent directory if needed:

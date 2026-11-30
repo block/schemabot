@@ -9,6 +9,7 @@ import (
 	"go/token"
 	"io"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/alecthomas/kong"
@@ -301,4 +302,43 @@ func captureMainStderr(t *testing.T, fn func()) string {
 	require.NoError(t, err)
 	require.NoError(t, read.Close())
 	return string(captured)
+}
+
+// A plan or apply in a directory whose schemabot.yaml names a profile takes
+// that profile before main resolves the local runtime and the token, so both
+// come from the profile the command then reaches. --profile still wins.
+func TestPlanAndApplySelectTheDirectoryProfileBeforeAuth(t *testing.T) {
+	t.Setenv("SCHEMABOT_PROFILE", "")
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	require.NoError(t, os.MkdirAll(filepath.Join(home, ".schemabot"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(home, ".schemabot", "config.yaml"), []byte("profiles:\n  petstore:\n    endpoint: http://localhost:13370\n  staging:\n    endpoint: http://localhost:13371\n"), 0o600))
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "schemabot.yaml"), []byte("database: petstore\ntype: postgres\nprofile: petstore\n"), 0o600))
+
+	tests := []struct {
+		name        string
+		args        []string
+		wantProfile string
+		wantProject bool
+	}{
+		{name: "plan", args: []string{"plan", "-s", dir}, wantProfile: "petstore", wantProject: true},
+		{name: "apply", args: []string{"apply", "-s", dir, "-e", "staging"}, wantProfile: "petstore", wantProject: true},
+		{name: "plan with --profile", args: []string{"--profile", "staging", "plan", "-s", dir}, wantProfile: "staging", wantProject: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var cli CLI
+			parser, err := kong.New(&cli, kong.Writers(io.Discard, io.Discard), kong.Vars{"cli_name": "schemabot"})
+			require.NoError(t, err)
+			ctx, err := parser.Parse(tc.args)
+			require.NoError(t, err)
+
+			schemaDir, ok := projectSchemaDir(ctx.Command(), &cli)
+			require.True(t, ok)
+			require.NoError(t, cli.SelectProjectProfile(schemaDir))
+			assert.Equal(t, tc.wantProfile, cli.Profile)
+			assert.Equal(t, tc.wantProject, cli.ProfileFromProject)
+		})
+	}
 }
