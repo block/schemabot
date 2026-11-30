@@ -1,10 +1,13 @@
 package postgres
 
 import (
+	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/block/pg-sprite/pkg/schemadiff"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // The reason a pull gives for leaving out an invalid index tells the
@@ -82,4 +85,75 @@ func TestUnattachedIndexReasonNamesACandidateOnlyIfItMatches(t *testing.T) {
 		" Otherwise create a matching index with CREATE INDEX CONCURRENTLY and attach that one."+
 		" On metrics_2028, create the index with CREATE INDEX CONCURRENTLY, then run ALTER INDEX app.metrics_host_at_idx ATTACH PARTITION with its name.",
 		unattachedIndexReason("app", parent, invalid))
+}
+
+// An invalid index is listed as left out only when its table is one the pull
+// delivers a file for. A table the pull skips is reported as not managed
+// instead, and so is a table or partition tree the ignore_tables config
+// leaves out, whether the config names the partition or its parent. An index
+// on a partition of a managed table is listed, as is an index whose partition
+// tree sits in another namespace the skip does not reach, and a partitioned
+// parent's own index never is.
+func TestLeftOutIndexesLeavesOutWhatThePullDoesNotDeliver(t *testing.T) {
+	ignored := mustIgnoredTables(t, []string{"audit_log", "/^legacy_.*/"})
+	scope := leftOutScope{
+		policy:  baselinePolicy{ignoredTables: ignored},
+		refused: map[string]bool{"unlogged_events": true, "metrics": true},
+		roots: map[string]partitionRoot{
+			"metrics_2027":   {namespace: "app", table: "metrics"},
+			"audit_log_2027": {namespace: "app", table: "audit_log"},
+			"legacy_2027":    {namespace: "app", table: "legacy_series"},
+			"orders_2027":    {namespace: "app", table: "orders"},
+			"remote_2027":    {namespace: "other", table: "metrics"},
+			"deep_2027_01":   {namespace: "app", table: "metrics"},
+		},
+	}
+	invalid := []schemadiff.InvalidIndex{
+		{Table: "events", Name: "events_name_idx"},
+		{Table: "unlogged_events", Name: "unlogged_events_name_idx"},
+		{Table: "audit_log", Name: "audit_log_at_idx"},
+		{Table: "legacy_orders", Name: "legacy_orders_at_idx"},
+		{Table: "metrics", Name: "metrics_host_idx", Partitioned: true},
+		{Table: "metrics_2027", Name: "metrics_2027_host_idx", Partition: true},
+		{Table: "deep_2027_01", Name: "deep_2027_01_host_idx", Partition: true},
+		{Table: "audit_log_2027", Name: "audit_log_2027_at_idx", Partition: true},
+		{Table: "legacy_2027", Name: "legacy_2027_at_idx", Partition: true},
+		{Table: "orders_2027", Name: "orders_2027_at_idx", Partition: true},
+		{Table: "remote_2027", Name: "remote_2027_at_idx", Partition: true},
+		{Table: "legacy_child_of_orders", Name: "legacy_child_of_orders_idx", Partition: true},
+	}
+
+	var listed []string
+	for _, ix := range leftOutIndexes("app", invalid, scope) {
+		listed = append(listed, ix.GetTable()+"."+ix.GetIndex())
+	}
+	assert.Equal(t, []string{
+		"events.events_name_idx",
+		"orders_2027.orders_2027_at_idx",
+		"remote_2027.remote_2027_at_idx",
+	}, listed)
+}
+
+// A partition below a table another namespace skipped is not reached by this
+// namespace's skip: its parent's refusal belongs to that namespace.
+func TestLeftOutScopeMatchesARefusedRootOnlyInItsOwnNamespace(t *testing.T) {
+	scope := leftOutScope{
+		refused: map[string]bool{"metrics": true},
+		roots:   map[string]partitionRoot{"metrics_2027": {namespace: "series", table: "metrics"}},
+	}
+	assert.False(t, scope.withholds("app", "metrics_2027"))
+	assert.True(t, scope.withholds("series", "metrics_2027"))
+}
+
+// A skipping pull names the tables the render refused. An error that names no
+// table adds none, since the caller reports or returns it itself.
+func TestRefusedTablesNamesOnlyTableRefusals(t *testing.T) {
+	refused := refusedTables([]error{
+		&tableRefusal{namespace: "app", table: "events", detail: "d", reason: "r"},
+		fmt.Errorf("wrapped: %w", &tableRefusal{namespace: "app", table: "audit", detail: "d", reason: "r"}),
+		errors.New("render failed"),
+	})
+	require.Len(t, refused, 2)
+	assert.True(t, refused["events"])
+	assert.True(t, refused["audit"])
 }

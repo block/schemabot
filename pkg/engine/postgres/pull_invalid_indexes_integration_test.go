@@ -71,9 +71,9 @@ func TestEnginePullSchemaLeavesOutAnUnfinishedBuild(t *testing.T) {
 // missing it. One partition holds an invalid leftover, so it is told to
 // resolve the duplicate keys, rebuild that index and attach it if its
 // definition matches the parent's, and to create a matching one otherwise. The
-// other partition has no index, so it is told to create one and attach it. The
-// partition's invalid index is also listed on its own, with a rebuild rather
-// than a schema file declaration as the way to keep it.
+// other partition has no index, so it is told to create one and attach it. A
+// skipping pull reports the parent as not managed and lists no left-out index
+// for its partition, since the refusal already carries the fix.
 func TestEnginePullSchemaExplainsAnUnattachedPartitionedIndex(t *testing.T) {
 	eng, _, _ := pullInvalidIndexTarget(t, "pull_unattached_index_test", `
 		CREATE SCHEMA series;
@@ -99,15 +99,44 @@ func TestEnginePullSchemaExplainsAnUnattachedPartitionedIndex(t *testing.T) {
 	require.Len(t, pulled.GetSkippedTables(), 1)
 	assert.Equal(t, "metrics", pulled.GetSkippedTables()[0].GetTable())
 	assert.Equal(t, reason, pulled.GetSkippedTables()[0].GetReason())
-	require.Len(t, pulled.GetLeftOutIndexes(), 1, "the parent's index is in its refusal; the partition's leftover is listed on its own")
-	assert.Equal(t, "metrics_2027", pulled.GetLeftOutIndexes()[0].GetTable())
-	assert.Equal(t, "metrics_2027_host_at_key", pulled.GetLeftOutIndexes()[0].GetIndex())
-	assert.Contains(t, pulled.GetLeftOutIndexes()[0].GetReason(), "rebuild it with REINDEX INDEX CONCURRENTLY series.metrics_2027_host_at_key")
-	assert.NotContains(t, pulled.GetLeftOutIndexes()[0].GetReason(), "schema file and the apply builds it again", "a partition has no schema file to declare it in")
+	assert.Empty(t, pulled.GetLeftOutIndexes(), "the parent is not managed, so its partition's leftover is in the parent's refusal and not listed on its own")
 
 	_, err = eng.PullSchema(t.Context(), &ternv1.PullSchemaRequest{Namespace: "series"})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), reason, "a pull that refuses the whole baseline gives the same fix")
+}
+
+// A skipping pull lists an invalid index as left out only where it delivers a
+// table to the baseline. A plain table's and a managed partition's are listed,
+// each with its own fix. A table the pull skips is reported as not managed,
+// and its invalid index is not listed as left out of a schema file the table
+// can never have.
+func TestEnginePullSchemaListsNoLeftOutIndexForASkippedTable(t *testing.T) {
+	eng, _, _ := pullInvalidIndexTarget(t, "pull_skipped_invalid_index_test", `
+		CREATE SCHEMA app;
+		CREATE TABLE app.events (id bigint PRIMARY KEY, name text NOT NULL);
+		INSERT INTO app.events VALUES (1, 'dup'), (2, 'dup');
+		CREATE TABLE app.metrics (host text NOT NULL, at date NOT NULL) PARTITION BY RANGE (at);
+		CREATE TABLE app.metrics_2027 PARTITION OF app.metrics FOR VALUES FROM ('2027-01-01') TO ('2028-01-01');
+		INSERT INTO app.metrics VALUES ('a', '2027-03-01'), ('a', '2027-03-01');
+		CREATE TABLE app.base (id bigint PRIMARY KEY, name text NOT NULL);
+		CREATE TABLE app.child () INHERITS (app.base);
+		INSERT INTO app.child VALUES (1, 'dup'), (2, 'dup')`,
+		`CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON app.events (name)`,
+		`CREATE UNIQUE INDEX CONCURRENTLY metrics_2027_host_at_key ON app.metrics_2027 (host, at)`,
+		`CREATE UNIQUE INDEX CONCURRENTLY child_name_key ON app.child (name)`)
+
+	response, err := eng.PullSchema(t.Context(), &ternv1.PullSchemaRequest{Namespace: "app", SkipUnrepresentableTables: true})
+	require.NoError(t, err)
+	pulled := response.Namespaces["app"]
+	require.Len(t, pulled.GetSkippedTables(), 2, "table inheritance skips the parent and the child")
+	assert.Equal(t, "base", pulled.GetSkippedTables()[0].GetTable())
+	assert.Equal(t, "child", pulled.GetSkippedTables()[1].GetTable())
+	var leftOut []string
+	for _, ix := range pulled.GetLeftOutIndexes() {
+		leftOut = append(leftOut, ix.GetTable()+"."+ix.GetIndex())
+	}
+	assert.Equal(t, []string{"events.events_name_key", "metrics_2027.metrics_2027_host_at_key"}, leftOut)
 }
 
 // A schema file that declares a unique index whose live copy is invalid,

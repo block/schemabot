@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/block/pg-sprite/pkg/executor"
@@ -32,16 +33,117 @@ func readInvalidIndexes(ctx context.Context, pool *pgxpool.Pool, namespace strin
 	return invalid, nil
 }
 
+// partitionRoot is the table at the top of a partition's tree: the table a
+// schema file declares for every partition below it.
+type partitionRoot struct {
+	namespace string
+	table     string
+}
+
+// partitionRootsSQL maps each partition in a namespace to the table at the
+// top of its tree, following nested partitioning. Only partition edges are
+// followed, so a root that also inherits through classic table inheritance
+// still answers with itself.
+const partitionRootsSQL = `
+WITH RECURSIVE tree AS (
+  SELECT c.oid AS partition_oid, c.oid AS current_oid
+  FROM pg_catalog.pg_class AS c
+  JOIN pg_catalog.pg_namespace AS n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
+  WHERE n.nspname OPERATOR(pg_catalog.=) $1 AND c.relispartition
+  UNION ALL
+  SELECT tree.partition_oid, i.inhparent
+  FROM tree
+  JOIN pg_catalog.pg_class AS current_class ON current_class.oid OPERATOR(pg_catalog.=) tree.current_oid AND current_class.relispartition
+  JOIN pg_catalog.pg_inherits AS i ON i.inhrelid OPERATOR(pg_catalog.=) tree.current_oid
+)
+SELECT partition_class.relname, root_class.relname, root_namespace.nspname
+FROM tree
+JOIN pg_catalog.pg_class AS partition_class ON partition_class.oid OPERATOR(pg_catalog.=) tree.partition_oid
+JOIN pg_catalog.pg_class AS root_class ON root_class.oid OPERATOR(pg_catalog.=) tree.current_oid AND NOT root_class.relispartition
+JOIN pg_catalog.pg_namespace AS root_namespace ON root_namespace.oid OPERATOR(pg_catalog.=) root_class.relnamespace`
+
+// readPartitionRoots maps the namespace's partitions to the table at the top
+// of each tree. It reads the catalog only when an invalid index sits on a
+// partition, since no other index needs a partition's parent.
+func readPartitionRoots(ctx context.Context, pool *pgxpool.Pool, namespace string, invalid []schemadiff.InvalidIndex) (map[string]partitionRoot, error) {
+	if !slices.ContainsFunc(invalid, func(ix schemadiff.InvalidIndex) bool { return ix.Partition }) {
+		return nil, nil
+	}
+	rows, err := pool.Query(ctx, partitionRootsSQL, namespace)
+	if err != nil {
+		return nil, fmt.Errorf("read PostgreSQL partition parents in schema %q: %w", namespace, err)
+	}
+	defer rows.Close()
+	roots := make(map[string]partitionRoot)
+	for rows.Next() {
+		var partition string
+		var root partitionRoot
+		if err := rows.Scan(&partition, &root.table, &root.namespace); err != nil {
+			return nil, fmt.Errorf("scan PostgreSQL partition parent in schema %q: %w", namespace, err)
+		}
+		roots[partition] = root
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate PostgreSQL partition parents in schema %q: %w", namespace, err)
+	}
+	return roots, nil
+}
+
+// refusedTables names the tables a render refused, which a skipping pull
+// reports as skipped. An error that is not a table refusal names no table and
+// is left to the caller that reports or returns it.
+func refusedTables(refusals []error) map[string]bool {
+	refused := make(map[string]bool, len(refusals))
+	for _, err := range refusals {
+		var refusal *tableRefusal
+		if errors.As(err, &refusal) {
+			refused[refusal.table] = true
+		}
+	}
+	return refused
+}
+
+// leftOutScope says which tables of a namespace the pull does not deliver
+// files for: the ones the baseline policy leaves out, the ones the render
+// refused and a skipping pull reports as skipped, and every partition below
+// either. An invalid index on any of them is not the baseline's to list.
+type leftOutScope struct {
+	policy baselinePolicy
+	// refused holds the namespace's skipped tables by name.
+	refused map[string]bool
+	// roots maps a partition to the table at the top of its tree.
+	roots map[string]partitionRoot
+}
+
+// withholds reports whether the pull delivers no file for the table, because
+// it is left out or skipped itself or sits below a partitioned table that is.
+func (s leftOutScope) withholds(namespace, table string) bool {
+	if s.policy.exclusionReason(table) != "" || s.refused[table] {
+		return true
+	}
+	root, ok := s.roots[table]
+	if !ok {
+		return false
+	}
+	if s.policy.exclusionReason(root.table) != "" {
+		return true
+	}
+	return root.namespace == namespace && s.refused[root.table]
+}
+
 // leftOutIndexes lists the invalid indexes on the namespace's plain tables
 // and partitions that the baseline manages, each with its fix. A table's file
 // leaves such an index out because the table does not deliver it, and a
 // partition has no file at all, so this list is where the operator learns of
 // them. A partitioned parent's invalid index is not listed: its table is
-// refused instead, with the fix in the refusal.
-func leftOutIndexes(namespace string, invalid []schemadiff.InvalidIndex, policy baselinePolicy) []*ternv1.LeftOutIndex {
+// refused instead, with the fix in the refusal. Neither is an index on a
+// table the pull skips or leaves out, or on a partition below one: the table
+// has no schema file, so the operator is told it is not managed and nothing
+// more.
+func leftOutIndexes(namespace string, invalid []schemadiff.InvalidIndex, scope leftOutScope) []*ternv1.LeftOutIndex {
 	var leftOut []*ternv1.LeftOutIndex
 	for _, ix := range invalid {
-		if ix.Partitioned || policy.exclusionReason(ix.Table) != "" {
+		if ix.Partitioned || scope.withholds(namespace, ix.Table) {
 			continue
 		}
 		leftOut = append(leftOut, &ternv1.LeftOutIndex{Table: ix.Table, Index: ix.Name, Reason: leftOutIndexReason(namespace, ix)})
