@@ -1408,6 +1408,19 @@ type Plan struct {
 	// about the other members, so an apply of it runs on that member alone.
 	NarrowedTo string
 
+	// PostingAt is when a PR comment rendering this plan was first about to be
+	// posted, recorded before the post and cleared when the post fails. With
+	// ShownAt nil it means the comment is still posting, or posted without
+	// ShownAt being recorded, so nobody can tell from storage whether the PR
+	// shows this plan. It orders the plans by when the PR showed each one.
+	PostingAt *time.Time
+
+	// ShownAt is when a PR comment rendering this plan was first posted, and
+	// nil while no comment that renders it has posted. A plan is stored before
+	// its comment, so a plan whose comment failed to post, or was not posted
+	// because the PR's visible comment still answered for it, has none.
+	ShownAt *time.Time
+
 	// CreatedAt is when the plan was generated.
 	CreatedAt time.Time
 }

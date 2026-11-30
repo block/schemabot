@@ -93,7 +93,7 @@ func NewWithDependencies(deps Dependencies) *Storage {
 	store := &Storage{
 		db:                rdb,
 		locks:             &lockStore{db: rdb, dialect: deps.Dialect, identity: deps.Identity, classifier: deps.Classifier},
-		plans:             &planStore{db: rdb, identity: deps.Identity, classifier: deps.Classifier},
+		plans:             &planStore{db: rdb, identity: deps.Identity, classifier: deps.Classifier, dialect: deps.Dialect},
 		applies:           &applyStore{db: rdb, dialect: deps.Dialect, identity: deps.Identity, locker: deps.Locker, classifier: deps.Classifier},
 		tasks:             &taskStore{db: rdb, dialect: deps.Dialect, identity: deps.Identity, locker: deps.Locker, classifier: deps.Classifier},
 		applyLogs:         &applyLogStore{db: rdb, dialect: deps.Dialect, identity: deps.Identity},

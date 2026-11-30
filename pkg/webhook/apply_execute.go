@@ -1377,16 +1377,9 @@ func planDriftCause(planResp *apitypes.PlanResponse, storedPlan *storage.Plan, c
 	started := planDriftStatements(storedPlanIdentities(storedPlan))
 
 	entries := append(planDriftEntries(now, started, ""), changedObjectEntries(changedTables, "")...)
-
-	if len(entries) > planDriftEntryCap {
-		remaining := len(entries) - planDriftEntryCap
-		entries = append(entries[:planDriftEntryCap:planDriftEntryCap],
-			fmt.Sprintf("and %d more %s", remaining, ui.PluralizeLabel("change", "changes", remaining)))
-	}
-
 	return &templates.PausedApplyCauseData{
 		Heading: "Schema changes differ from the plan this apply was started from",
-		Entries: entries,
+		Entries: capPlanDriftEntries(entries),
 	}
 }
 

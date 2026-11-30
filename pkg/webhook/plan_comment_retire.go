@@ -2,6 +2,9 @@ package webhook
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -27,6 +30,9 @@ type planCommentSlot struct {
 	// newer changes to the schema, or that it could not check, so a later plan
 	// can tell whether the comment still says the same about the base.
 	BaseSchemaNotice bool
+	// PlanIDs names the stored plans the comment renders, which are recorded
+	// as shown once the comment posts.
+	PlanIDs []string
 }
 
 // environmentScope canonicalizes the slot's environments (sorted,
@@ -99,7 +105,12 @@ func (h *Handler) postTrackedPlanComment(repo string, pr int, installationID int
 		return
 	}
 
-	commentID, nodeID, err := client.CreateIssueComment(ctx, repo, pr, h.renderPRComment(repo, pr, slot.soleEnvironment(), body))
+	var nodeID string
+	commentID, err := h.publishPlans(ctx, slot.PlanIDs, func() (int64, error) {
+		id, node, postErr := client.CreateIssueComment(ctx, repo, pr, h.renderPRComment(repo, pr, slot.soleEnvironment(), body))
+		nodeID = node
+		return id, postErr
+	}, "repo", repo, "pr", pr, "database", slot.Database, "database_type", slot.DatabaseType, "head_sha", slot.HeadSHA)
 	if err != nil {
 		h.logger.Error("failed to post plan comment",
 			"repo", repo, "pr", pr, "installation_id", installationID, "error", err)
@@ -555,4 +566,43 @@ func planCommentSupersedes(posted, prior *storage.PlanComment) bool {
 		return true
 	}
 	return prior.EnvironmentScope == posted.EnvironmentScope
+}
+
+// errCommentNotPosted reports a best-effort comment that did not post; the
+// post already logged why.
+var errCommentNotPosted = errors.New("comment not posted")
+
+// publishPlans posts a comment rendering the plans and records the
+// publication, so an automatic apply of the same head later compares its plan
+// with the one the PR shows last. It stamps posting_at before the post, so a
+// comment that posts without its shown record still leaves a trace, and an
+// apply that finds one waits for confirmation instead of comparing with an
+// older plan. If posting_at cannot be recorded, the comment is not posted.
+// After the post it stamps shown_at; when the post fails it clears posting_at.
+// post returns the posted comment's ID.
+func (h *Handler) publishPlans(ctx context.Context, planIDs []string, post func() (int64, error), attrs ...any) (int64, error) {
+	ids := slices.DeleteFunc(slices.Clone(planIDs), func(id string) bool { return id == "" })
+	if len(ids) == 0 {
+		h.logger.Debug("comment renders no stored plan to record as shown", attrs...)
+		return post()
+	}
+	plans := h.service.Storage().Plans()
+	if err := plans.MarkPosting(ctx, ids); err != nil {
+		h.logger.Error("comment not posted: could not record that it is about to show these plans, and an automatic apply of this head compares against the plans the PR is recorded showing",
+			append(attrs, "plan_ids", ids, "error", err)...)
+		return 0, fmt.Errorf("record plans %v as posting: %w", ids, err)
+	}
+	commentID, err := post()
+	if err != nil {
+		if clearErr := plans.ClearPosting(ctx, ids); clearErr != nil {
+			h.logger.Error("failed to clear the posting record of plans whose comment did not post; an automatic apply of this head will wait for confirmation until a later plan comment posts",
+				append(attrs, "plan_ids", ids, "post_error", err, "error", clearErr)...)
+		}
+		return 0, err
+	}
+	if err := plans.MarkShown(ctx, ids); err != nil {
+		h.logger.Error("failed to record that a posted comment showed these plans; an automatic apply of this head will wait for confirmation until a later plan comment posts",
+			append(attrs, "plan_ids", ids, "comment_id", commentID, "error", err)...)
+	}
+	return commentID, nil
 }
