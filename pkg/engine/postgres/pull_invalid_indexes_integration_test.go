@@ -164,7 +164,7 @@ func TestEnginePullSchemaWaitsForABuildStillRunning(t *testing.T) {
 		select {
 		case err := <-done:
 			t.Logf("the cancelled build returned: %v", err)
-		case <-time.After(30 * time.Second):
+		case <-time.After(postgresPollDeadline):
 			t.Error("the cancelled build did not return")
 		}
 		require.NoError(t, blocker.Rollback())
@@ -184,7 +184,7 @@ func TestEnginePullSchemaWaitsForABuildStillRunning(t *testing.T) {
 		}
 		reason = leftOut[0].GetReason()
 		return true
-	}, 30*time.Second, 100*time.Millisecond, "the pull must see the build still running on events_at_idx")
+	}, postgresPollDeadline, 100*time.Millisecond, "the pull must see the build still running on events_at_idx")
 	assert.Regexp(t, `^invalid while a concurrent build is still running on it \(backend \d+\)\. Wait for the build to finish, then pull again\.$`, reason)
 
 	limitedDSN, err := url.Parse(credentials.DSN)

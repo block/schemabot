@@ -36,6 +36,9 @@ import (
 const (
 	postgresApplyDeadline               = 10 * time.Second
 	introspectionCapObservationDeadline = 250 * time.Millisecond
+	// postgresPollDeadline bounds a wait for the server to reach a state
+	// another session is driving, such as a build still running.
+	postgresPollDeadline = 30 * time.Second
 )
 
 // TestEnginePullSchema exports every ordinary table in a requested schema as
