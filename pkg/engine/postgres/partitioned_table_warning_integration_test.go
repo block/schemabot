@@ -18,9 +18,10 @@ import (
 // A schema file declares a partitioned table but cannot declare its
 // partitions, so a plan that creates the table warns that every insert into it
 // fails until a partition exists, and still plans the create. A partitioned
-// table that already exists has its partitions, and a plain table takes rows
-// as soon as it exists, so neither is warned about.
-func TestEnginePlanWarnsThatANewPartitionedTableHasNoPartitions(t *testing.T) {
+// table that already exists keeps the warning on every plan until it has a
+// partition. One with partitions, and a plain table, which takes rows as soon
+// as it exists, are not warned about.
+func TestEnginePlanWarnsThatAPartitionedTableHasNoPartitions(t *testing.T) {
 	const database = "partitioned_warning"
 	dsn, db := testutil.StartPostgres(t, database)
 	ctx, cancel := context.WithTimeout(t.Context(), postgresApplyDeadline)
@@ -67,6 +68,28 @@ func TestEnginePlanWarnsThatANewPartitionedTableHasNoPartitions(t *testing.T) {
 
 		assert.Empty(t, result.Changes)
 		assert.Empty(t, result.LintViolations)
+	})
+
+	t.Run("a partitioned table that exists with no partitions", func(t *testing.T) {
+		_, err := db.ExecContext(ctx, `CREATE TABLE public.clicks (id bigint, at timestamptz NOT NULL) PARTITION BY RANGE (at)`)
+		require.NoError(t, err)
+		defer func() {
+			_, err := db.ExecContext(t.Context(), `DROP TABLE public.clicks`)
+			require.NoError(t, err)
+		}()
+
+		result := plan(map[string]string{
+			"visits.sql": visits,
+			"clicks.sql": "CREATE TABLE clicks (id bigint, at timestamptz NOT NULL) PARTITION BY RANGE (at);\n",
+		})
+
+		assert.Empty(t, result.Changes)
+		assert.Equal(t, []engine.LintViolation{{
+			Table:    "clicks",
+			Linter:   linterPartitionedTableWithoutPartitions,
+			Message:  `Table "clicks" has no partitions, so every insert into it fails until one exists. Create its partitions outside SchemaBot, with CREATE TABLE ... PARTITION OF, to accept writes`,
+			Severity: "warning",
+		}}, result.LintViolations)
 	})
 
 	t.Run("a new plain table", func(t *testing.T) {

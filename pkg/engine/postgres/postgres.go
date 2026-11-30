@@ -552,7 +552,11 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 				return nil, fmt.Errorf("check the owner of new table %q in namespace %q: %w", table, namespace, err)
 			}
 			result.LintViolations = append(result.LintViolations, ownerWarnings...)
-			result.LintViolations = append(result.LintViolations, partitionedTableWarnings(req.Database, namespace, definition, changes)...)
+			partitionWarnings, err := partitionedTableWarnings(ctx, pool, req.Database, namespace, definition, changes)
+			if err != nil {
+				return nil, fmt.Errorf("check the partitions of table %q in namespace %q: %w", table, namespace, err)
+			}
+			result.LintViolations = append(result.LintViolations, partitionWarnings...)
 			if err := recordExtensionSchemas(changes, extensions); err != nil {
 				return nil, fmt.Errorf("plan PostgreSQL table %q in namespace %q: %w", table, namespace, err)
 			}
