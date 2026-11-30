@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
@@ -19,7 +20,7 @@ type StartCmd struct {
 }
 
 // Run executes the start command.
-func (cmd *StartCmd) Run(g *Globals) error {
+func (cmd *StartCmd) Run(ctx context.Context, g *Globals) error {
 	if err := cmd.RequireApplyID(); err != nil {
 		return err
 	}
@@ -54,7 +55,7 @@ func (cmd *StartCmd) Run(g *Globals) error {
 		}
 		fmt.Println("Schema change already running")
 		if cmd.Watch {
-			return watchControlledApply(ep, cmd.ApplyID, cmd.Environment, true)
+			return followControlledApply(ctx, ep, cmd.ApplyID, cmd.Environment)
 		}
 		return nil
 	}
@@ -95,5 +96,5 @@ func (cmd *StartCmd) Run(g *Globals) error {
 	})
 	fmt.Println()
 
-	return watchControlledApply(ep, cmd.ApplyID, cmd.Environment, true)
+	return followControlledApply(ctx, ep, cmd.ApplyID, cmd.Environment)
 }

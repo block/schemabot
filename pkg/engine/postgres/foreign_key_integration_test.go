@@ -5,7 +5,6 @@ package postgres
 import (
 	"database/sql"
 	"maps"
-	"strings"
 	"testing"
 	"time"
 
@@ -793,12 +792,10 @@ func TestEnginePlanForeignKeyAcrossNamespacesIsRollbackIncapable(t *testing.T) {
 }
 
 // A namespace already holds a foreign key added NOT VALID, and a pull request
-// adds a column to another table. A schema file cannot declare the key as NOT
-// VALID, so originals captured from the live namespace would write it as a
-// validated key, and a rollback would run a VALIDATE CONSTRAINT the forward
-// apply never ran. The plan proceeds with the column and is
-// rollback-incapable.
-func TestEnginePlanBesideNotValidForeignKeyIsRollbackIncapable(t *testing.T) {
+// adds a column to another table. The originals captured from the live
+// namespace write the key NOT VALID, so the plan can be rolled back, and a
+// rollback re-plan leaves the key as it is rather than validating it.
+func TestEnginePlanBesideNotValidForeignKeyCapturesItNotValid(t *testing.T) {
 	const database = "rollback_fk_not_valid_test"
 	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
@@ -812,23 +809,26 @@ func TestEnginePlanBesideNotValidForeignKeyIsRollbackIncapable(t *testing.T) {
 		Database: database,
 		SchemaFiles: schema.SchemaFiles{"public": {Files: map[string]string{
 			"users.sql":  "CREATE TABLE users (id bigint PRIMARY KEY, email text)",
-			"orders.sql": "CREATE TABLE orders (id bigint PRIMARY KEY, user_id bigint, CONSTRAINT orders_user_id_fkey FOREIGN KEY (user_id) REFERENCES users (id))",
+			"orders.sql": "CREATE TABLE orders (id bigint PRIMARY KEY, user_id bigint, CONSTRAINT orders_user_id_fkey FOREIGN KEY (user_id) REFERENCES users (id) NOT VALID)",
 		}}},
 		Credentials: &engine.Credentials{DSN: dsn},
 	})
 	require.NoError(t, err)
 	require.Len(t, result.Changes, 1)
-	var addsEmail bool
-	for _, change := range result.Changes[0].TableChanges {
-		if change.Table == "users" && strings.Contains(change.DDL, "ADD COLUMN") && strings.Contains(change.DDL, "email") {
-			addsEmail = true
-		}
-	}
-	assert.True(t, addsEmail, "the plan still adds the column: %+v", result.Changes[0].TableChanges)
-	assert.False(t, result.Changes[0].OriginalFilesCaptured)
-	assert.Nil(t, result.Changes[0].OriginalFiles)
-	assert.Equal(t, []engine.RollbackBlocker{{
-		Table:  "orders",
-		Reason: "holds a foreign key added NOT VALID, which a schema file cannot declare",
-	}}, result.Changes[0].RollbackBlockers, "the plan names the table that keeps it from being rolled back, and why")
+	change := result.Changes[0]
+	require.Len(t, change.TableChanges, 1, "only the column is added: %+v", change.TableChanges)
+	assert.Equal(t, "users", change.TableChanges[0].Table)
+	assert.Contains(t, change.TableChanges[0].DDL, "ADD COLUMN")
+	assert.Contains(t, change.TableChanges[0].DDL, "email")
+	require.True(t, change.OriginalFilesCaptured, "rollback blockers: %+v", change.RollbackBlockers)
+	assert.Empty(t, change.RollbackBlockers)
+	assert.Contains(t, change.OriginalFiles["orders.sql"], `CONSTRAINT "orders_user_id_fkey" FOREIGN KEY (user_id) REFERENCES users(id) NOT VALID`)
+
+	rollback, err := New().Plan(t.Context(), &engine.PlanRequest{
+		Database:    database,
+		SchemaFiles: schema.SchemaFiles{"public": {Files: change.OriginalFiles}},
+		Credentials: &engine.Credentials{DSN: dsn},
+	})
+	require.NoError(t, err)
+	assert.Empty(t, rollback.Changes, "the live namespace still matches its originals")
 }

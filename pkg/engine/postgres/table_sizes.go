@@ -54,16 +54,21 @@ func sizeEstimate(database, namespace, table string, totalBytes int64, relTuples
 // attachTableSize gives every change to the table its estimate, as Spirit does
 // for MySQL, so a PostgreSQL schema change shows the same size clause. Each
 // change gets its own copy, so editing one change's estimate does not edit the
-// others. An ALTER TYPE change names a type, not a table, even when a table
-// shares its name, so it gets none.
+// others. A type change names a type, not a table, even when a table shares
+// its name, so it gets none.
 func attachTableSize(changes []engine.TableChange, table string, est tableSizeEstimate) {
 	for i := range changes {
-		if changes[i].Table != table || changes[i].Operation == ddl.StatementAlterType {
+		if changes[i].Table != table || isTypeChange(changes[i].Operation) {
 			continue
 		}
 		changes[i].EstimatedRows = copyEstimate(est.rows)
 		changes[i].EstimatedBytes = copyEstimate(est.bytes)
 	}
+}
+
+// isTypeChange reports whether a change names a type rather than a table.
+func isTypeChange(op ddl.StatementType) bool {
+	return op == ddl.StatementAlterType || op == ddl.StatementCreateType
 }
 
 // sizeDroppedTables gives each table the plan drops its size. A PostgreSQL

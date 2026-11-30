@@ -14,7 +14,7 @@ import (
 // plannerRefusalClauses holds, for each planner reason that refuses an
 // operation outright, the clause that says why in SchemaBot's words and what
 // the operator does instead. The reasons that name the objects in the way —
-// the dependent views, policies, triggers, and generated columns, and the
+// the dependent views, policies, triggers, rules, and generated columns, and the
 // partition key — render through dependentObjectCauses, which lists
 // those objects, so they are not here.
 var plannerRefusalClauses = map[planner.Reason]string{
@@ -63,6 +63,7 @@ var dependentRefusalReasons = []planner.Reason{
 	planner.ReasonDependentView,
 	planner.ReasonDependentPolicy,
 	planner.ReasonDependentTrigger,
+	planner.ReasonDependentRule,
 	planner.ReasonDependentGeneratedColumn,
 	planner.ReasonDependentPublication,
 	planner.ReasonPartitionKey,

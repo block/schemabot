@@ -714,6 +714,10 @@ Each pass of the loop also does two kinds of cleanup:
 
 - **Backfill.** It records a request for any apply that completed in the last
   6 hours without one, such as when a server stopped between steps 1 and 2.
+  It never reaches back before the time the first server running the merge
+  gate started on this deployment, which SchemaBot stores when it starts. So
+  the first start after an upgrade does not re-plan PRs for applies that
+  finished before it.
 - **Stuck requests.** It finishes a request whose server stopped on the last
   attempt, first setting its PRs' stored checks to failing.
 
@@ -812,7 +816,7 @@ Run output remains human-readable and may change.
 | `rollback_completed` | Per-database row | A rollback succeeded, so the target environment no longer contains the PR's desired schema. |
 | `github_schema_config_discovery_unavailable` | Aggregate row | SchemaBot knew the PR head SHA, but GitHub was unavailable while SchemaBot inspected changed files or repository contents. |
 | `schema_config_discovery_failed` | Aggregate row | SchemaBot could reach GitHub, but could not determine the managed schema configuration or schema files. |
-| `github_quota_reserved` | Aggregate row | The installation's GitHub API quota is down to the reserve SchemaBot holds back for check runs (`github.quota-reserve`), so SchemaBot did not send the reads that discover the PR's schema changes. Nothing is wrong with the PR. The check names the time the quota resets. When the delivery that found the changes is retried at the reset, the check says so; otherwise it asks the author to re-run the check after that time. |
+| `github_quota_reserved` | Aggregate row | The installation's GitHub API quota is down to the reserve SchemaBot holds back for check runs (`github.quota-reserve`), so SchemaBot did not send the reads that discover the PR's schema changes. Nothing is wrong with the PR. The check names the time the quota resets. When the delivery that found the changes is retried after the reset, the check says so; otherwise it asks the author to re-run the check after that time. |
 | `pr_file_cap_exceeded` | Aggregate row | The PR changes more files than GitHub will report for a single pull request, so SchemaBot's changed-file list is incomplete. Unlike the reasons above this is a property of the PR itself, so it clears only when the PR is split — not by retrying. |
 | `no_allowed_configured_environments` | Aggregate row | The database has no configured environments from which scope can be established. |
 | `plan_failed_unrecorded` | Aggregate row | An environment could not plan, and its failing per-database row could not be stored, so stored check state holds nothing of the failure. No plan command releases it; a re-run of the check or a new commit re-plans every environment and does. |
@@ -1532,6 +1536,19 @@ only after `rollback-confirm` starts the rollback apply.
 
 Rollbacks are not gated by prior environment ordering because they are
 operator-facing controls for emergencies and direct maintenance.
+
+A rollback comment on a pull request that has merged is refused, and so is the
+`rollback-confirm` that follows it. The merge put the change on the base
+branch, so the next plan would propose it again. The refusal says to open a new
+pull request that reverts the change in the schema files and apply from there.
+If the merged pull request still holds the database lock, for example a rollback
+pinned a plan before the merge, the refusal also says to comment
+`schemabot unlock` on it, because that lock blocks applies from the new pull
+request. The refusal does not release the lock itself. If SchemaBot cannot read
+the lock, it gives the same advice conditionally. A pull request closed without merging keeps rollback, as the recovery path for
+an apply the abandoned pull request ran. SchemaBot reads the pull request's
+state from GitHub for this, and if it cannot, it stops the command and asks for
+a retry. The CLI and API rollback are not gated by pull request state.
 
 ### Rollback confirmed
 

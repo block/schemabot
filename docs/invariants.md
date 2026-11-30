@@ -2081,6 +2081,13 @@ each statement the confirmed plan ran to the engine's record of the objects it a
 that differs refuses the confirmation, or stops the automatic apply for manual confirmation
 (`memberWorkDifference` and `objectsChangedSinceReview` in `pkg/webhook/apply_member_work.go`,
 called from `executeApply` in `pkg/webhook/apply_execute.go`).
+An automatic apply whose plan differs from the plan the PR last showed for the same head, or
+whose earlier plans cannot be read, waits for manual confirmation against a comment that names
+what changed. A plan comment's post is recorded before it is made, so a post whose outcome was
+not recorded also waits for confirmation (`planThisPRShowedBefore` and
+`planChangedSincePRPlanCause` in `pkg/webhook/apply_pr_plan_drift.go`, called from
+`applyCommandCore` in `pkg/webhook/apply_handlers.go`; `publishPlans` in
+`pkg/webhook/plan_comment_retire.go`).
 The cross-deployment comparison a plan is reviewed against
 is a separate, earlier mechanism (`pkg/tern/change_set_compare.go`, applied on the review-drift
 and rollup paths). Rollback confirmation also re-checks the lock owner and pinned plan in the
@@ -2122,7 +2129,9 @@ shard's included (`pkg/cmd/commands/apply.go`, `pkg/cmd/commands/rollback.go`, o
 `rollback-confirm`, which blocks without `--allow-unsafe` on every unsafe change the lock-pinned
 rollback plan carries, a divergent shard's included, and sends `allow_unsafe` only when the flag
 is passed (`blockRollbackUnsafeWithoutOptIn` and `rollbackPlanUnsafeChanges` in
-`pkg/webhook/rollback.go`). The rollback pin lasts only as long as the plan comment that names
+`pkg/webhook/rollback.go`), and never confirms a rollback plan created after its comment was
+written, so a delivery that runs late carries neither its confirmation nor its opt-in to a plan
+pinned since (`rollbackPlanPostdatesConfirmation` in `pkg/webhook/rollback.go`). The rollback pin lasts only as long as the plan comment that names
 those changes: when that comment cannot be posted, `rollback` withdraws its pin before returning
 (`withdrawUndisclosedRollbackPin` in `pkg/webhook/rollback.go`, over the conditional
 `LockStore.ClearPendingPlanID`). On the data plane, apply admission requires the opt-in for the
@@ -2154,7 +2163,7 @@ privilege, size, and partitioned index shape gates in `pkg/engine/postgres/postg
 table drop gates in `pkg/engine/postgres/table_drop.go`, plus the schema file parse refusals in
 `pkg/engine/postgres/desired_file_refusal.go`, RLS admission refusals
 in `pkg/engine/postgres/row_security.go` and enum type refusals, the type privilege gate, and
-blocked label additions in `pkg/engine/postgres/enum_type.go` that abort plan creation or mark the
+blocked enum type steps in `pkg/engine/postgres/enum_type.go` that abort plan creation or mark the
 plan blocked, and the apply-time gates in `pkg/engine/postgres/row_security_apply.go` and
 `pkg/engine/postgres/enum_type_apply.go`); the whole-plan
 blocked verdict (`storage.Plan.BlockedApplyError`, `pkg/storage`) checked at every apply admission

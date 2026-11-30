@@ -252,6 +252,8 @@ func TestPostgresParserClassify(t *testing.T) {
 		{"alter type add value names the type", "ALTER TYPE order_status ADD VALUE 'paid' BEFORE 'shipped'", StatementAlterType, "order_status"},
 		{"alter type schema-qualified returns bare name", "ALTER TYPE app.order_status ADD VALUE 'paid'", StatementAlterType, "order_status"},
 		{"alter type rename value names the type", "ALTER TYPE app.order_status RENAME VALUE 'paid' TO 'settled'", StatementAlterType, "order_status"},
+		{"create enum type names the type", "CREATE TYPE order_status AS ENUM ('new', 'shipped')", StatementCreateType, "order_status"},
+		{"create enum type schema-qualified returns bare name", "CREATE TYPE app.order_status AS ENUM ('new')", StatementCreateType, "order_status"},
 		{"insert", "INSERT INTO users (id) VALUES (1)", StatementInsert, "users"},
 		{"update", "UPDATE users SET email = 'x'", StatementUpdate, "users"},
 		{"delete", "DELETE FROM users WHERE id = 1", StatementDelete, "users"},

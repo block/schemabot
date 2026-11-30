@@ -59,10 +59,40 @@ type initResult struct {
 	PlanID      string `json:"plan_id"`
 	Tables      int32  `json:"tables"`
 	Verified    bool   `json:"verified"`
+	// PreviousProfile is the profile a reused schemabot.yaml named before
+	// init recorded Profile in it, when the two differ.
+	PreviousProfile string `json:"previous_profile,omitempty"`
 	// SkippedTables are live tables schema files cannot describe. The
 	// written schemabot.yaml lists each in ignore_tables, so SchemaBot leaves
 	// them alone.
 	SkippedTables []initSkippedTable `json:"skipped_tables,omitempty"`
+	// LeftOutIndexes are live indexes the schema files leave out because the
+	// table does not deliver them, each with its fix.
+	LeftOutIndexes []initLeftOutIndex `json:"left_out_indexes,omitempty"`
+}
+
+// initLeftOutIndex is one index the import left out, and how to clear it.
+type initLeftOutIndex struct {
+	Namespace string `json:"namespace"`
+	Table     string `json:"table"`
+	Index     string `json:"index"`
+	Reason    string `json:"reason"`
+}
+
+// initLeftOutIndexes collects the indexes the pull left out, by namespace in
+// name order.
+func initLeftOutIndexes(pulled *apitypes.PullSchemaResponse) []initLeftOutIndex {
+	var out []initLeftOutIndex
+	for _, namespace := range sortedPulledNamespaces(pulled) {
+		ns := pulled.Namespaces[namespace]
+		if ns == nil {
+			continue
+		}
+		for _, ix := range ns.LeftOutIndexes {
+			out = append(out, initLeftOutIndex{Namespace: namespace, Table: ix.Table, Index: ix.Index, Reason: ix.Reason})
+		}
+	}
+	return out
 }
 
 // initSkippedTable is one table the import skipped, and why.
@@ -116,19 +146,15 @@ func (cmd *InitCmd) Run(ctx context.Context, g *Globals) error {
 	}
 	display := *result
 	display.SchemaDir = cmd.SchemaDir
-	cfg, err := client.LoadConfig()
+	selected, err := cmd.nextPlanProfile(result.SchemaDir, result.Profile)
 	if err != nil {
-		return fmt.Errorf("load CLI configuration after initialization: %w", err)
-	}
-	defaultProfile := cfg.DefaultProfile
-	if defaultProfile == "" {
-		defaultProfile = "default"
+		return err
 	}
 	invocation := cliname.Name()
 	if cliname.FromArgs(os.Args[1:]) == "" {
 		invocation = initCommandName(invocation, os.Args[0])
 	}
-	fmt.Print(initCompletion(&display, cmd.Environment, defaultProfile, invocation))
+	fmt.Print(initCompletion(&display, cmd.Environment, selected, invocation))
 	if !cmd.interactive {
 		slog.Debug("init is not interactive; printing the GitHub step instead of offering it")
 		fmt.Printf("  To have SchemaBot plan pull requests, connect GitHub:\n\n    %s\n\n", createAppCommand(invocation, cmd.SchemaDir))
@@ -286,6 +312,9 @@ func (cmd *InitCmd) importBaseline(ctx context.Context, manager localruntime.Man
 		if err := plan.write(); err != nil {
 			return nil, err
 		}
+		if _, err := cmd.recordProfile(stage, profile); err != nil {
+			return nil, err
+		}
 		// The written config lists the tables the pull skipped in
 		// ignore_tables, so the baseline is verified with them withheld.
 		exclusions = plan.exclusions
@@ -328,10 +357,70 @@ func (cmd *InitCmd) importBaseline(ctx context.Context, manager localruntime.Man
 	if err := publishVerifiedInitSchema(stage, root, baseline, cmd.Database, cmd.Environment); err != nil {
 		return nil, err
 	}
-	if _, err := client.RegisterLocalProfile(profile, cmd.Runtime); err != nil {
-		return nil, fmt.Errorf("verified schema is available at %s, but the profile could not be saved; rerun with the same inputs: %w", root, err)
+	// A reused directory is published only when it matches the verified
+	// import exactly, so its config gains the profile after publication.
+	previousProfile, err := cmd.saveProfile(root, profile)
+	if err != nil {
+		return nil, err
 	}
-	return &initResult{Database: cmd.Database, Environment: cmd.Environment, Profile: profile, SchemaDir: root, PlanID: baseline.PlanID, Tables: pulled.TableCount, Verified: true, SkippedTables: initSkippedTables(skipped)}, nil
+	return &initResult{Database: cmd.Database, Environment: cmd.Environment, Profile: profile, SchemaDir: root, PlanID: baseline.PlanID, Tables: pulled.TableCount, Verified: true, SkippedTables: initSkippedTables(skipped), LeftOutIndexes: initLeftOutIndexes(pulled), PreviousProfile: previousProfile}, nil
+}
+
+// saveProfile registers profile in the CLI configuration, then, for a reused
+// directory, names it in root's schemabot.yaml. The profile is saved first,
+// so the --profile a failed write names already exists. previous is the
+// profile a reused file named before.
+func (cmd *InitCmd) saveProfile(root, profile string) (previous string, err error) {
+	if _, err := client.RegisterLocalProfile(profile, cmd.Runtime); err != nil {
+		return "", fmt.Errorf("verified schema is available at %s, but the profile could not be saved; rerun with the same inputs: %w", root, err)
+	}
+	if !cmd.ReuseSchema {
+		return "", nil
+	}
+	previous, err = cmd.recordProfile(root, profile)
+	if err != nil {
+		return "", fmt.Errorf("verified schema is available at %s, but schemabot.yaml could not name profile %s; pass --profile %s to plan and apply: %w", root, profile, profile, err)
+	}
+	return previous, nil
+}
+
+// recordProfile names profile in dir's schemabot.yaml for a sample project and
+// leaves any other project's file alone. A sample belongs to the machine that
+// runs it, so its directory names the profile that reaches it. A real
+// project's schemabot.yaml is committed and shared, and another machine has no
+// profile by that name. previous is the profile a reused file named before.
+func (cmd *InitCmd) recordProfile(dir, profile string) (previous string, err error) {
+	if !cmd.Sample {
+		return "", nil
+	}
+	return recordInitProfile(dir, profile)
+}
+
+// nextPlanProfile is the profile the plan init prints would select without
+// --profile, in plan's order: SCHEMABOT_PROFILE, then the profile dir's
+// schemabot.yaml names, then the default profile. A sample's schemabot.yaml
+// names saved, the profile init just registered. Any other project's file is
+// read as init left it, since a reused file can still name a profile.
+func (cmd *InitCmd) nextPlanProfile(dir, saved string) (string, error) {
+	project := &CLIConfig{Profile: saved}
+	if !cmd.Sample {
+		loaded, err := LoadCLIConfig(dir)
+		if err != nil {
+			return "", fmt.Errorf("load schemabot.yaml after initialization: %w", err)
+		}
+		project = loaded
+	}
+	if selected, _ := projectProfile("", project); selected != "" {
+		return selected, nil
+	}
+	cfg, err := client.LoadConfig()
+	if err != nil {
+		return "", fmt.Errorf("load CLI configuration after initialization: %w", err)
+	}
+	if cfg.DefaultProfile == "" {
+		return "default", nil
+	}
+	return cfg.DefaultProfile, nil
 }
 
 // Only a stored, unchanged baseline authorizes publication of imported files.

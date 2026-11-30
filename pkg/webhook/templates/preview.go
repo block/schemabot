@@ -146,7 +146,7 @@ func PreviewCommentPlanRollbackBlockers() string {
 			Namespace: "app",
 			Tables: []RollbackBlockerData{{
 				Table:  "orders",
-				Reason: "holds a foreign key added NOT VALID, which a schema file cannot declare",
+				Reason: "foreign keys are not supported in desired row security",
 			}},
 		}},
 	})
@@ -187,9 +187,32 @@ func PreviewCommentPlanInvalidIndexRebuild() string {
 			Keyspace:   "app",
 			Statements: []string{create},
 			Notes: map[string][]string{create: {
-				`Rebuilds invalid index "app"."events_name_key": once no build is running on it, the apply drops the invalid copy and builds it again.`,
-				`The build fails while rows repeat its key ("name").`,
+				"Rebuilds invalid index `app.events_name_key`:\n" +
+					"Once no build is running on it, the apply drops the invalid copy and builds it again.\n" +
+					"The build fails while rows repeat its key (`name`).",
 			}},
+		}},
+	})
+}
+
+// PreviewCommentPlanEnumLabels renders a PostgreSQL plan that adds two labels
+// to an enum type. The note beneath each step says a rollback keeps the label,
+// since PostgreSQL cannot remove one, so nobody applies it expecting a
+// rollback to undo it.
+func PreviewCommentPlanEnumLabels() string {
+	meh := "ALTER TYPE app.mood ADD VALUE 'meh' BEFORE 'ok';"
+	happy := "ALTER TYPE app.mood ADD VALUE 'happy';"
+	return RenderPlanComment(PlanCommentData{
+		Database: "testapp", SchemaName: "app", Environment: "staging",
+		HeadSHA: previewHeadSHA, Repository: previewRepository, RequestedBy: previewRequestedBy,
+		DatabaseType: "postgres",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "app",
+			Statements: []string{meh, happy},
+			Notes: map[string][]string{
+				meh:   {presentation.RollbackKeepsLabelNote("`'meh'`", "`mood`")},
+				happy: {presentation.RollbackKeepsLabelNote("`'happy'`", "`mood`")},
+			},
 		}},
 	})
 }
@@ -4077,6 +4100,24 @@ func PreviewCommentRollbackOfRolloutUnsupported() string {
 	})
 }
 
+// PreviewCommentRollbackBlockedMergedPR renders the refusal of a rollback
+// command from a merged PR that holds no lock on the database.
+func PreviewCommentRollbackBlockedMergedPR() string {
+	return RenderRollbackBlockedMergedPR("staging", previewRequestedBy, "orders", "", RollbackLockHintNone)
+}
+
+// PreviewCommentRollbackBlockedMergedPRLockHeld renders the refusal of a
+// rollback command from a merged PR that still holds the database lock.
+func PreviewCommentRollbackBlockedMergedPRLockHeld() string {
+	return RenderRollbackBlockedMergedPR("staging", previewRequestedBy, "orders", "", RollbackLockHintHeld)
+}
+
+// PreviewCommentRollbackBlockedMergedPRLockUnknown renders the refusal of a
+// rollback command from a merged PR when the database lock could not be read.
+func PreviewCommentRollbackBlockedMergedPRLockUnknown() string {
+	return RenderRollbackBlockedMergedPR("staging", previewRequestedBy, "orders", "", RollbackLockHintUnknown)
+}
+
 // PreviewCommentRollbackSummaryCompleted renders the terminal summary for a
 // completed rollback apply — announced as a rollback, never as an applied
 // schema change.
@@ -4084,6 +4125,20 @@ func PreviewCommentRollbackSummaryCompleted() string {
 	data := sampleSummaryData(state.Apply.Completed, sampleRollbackTables(state.Task.Completed))
 	data.Rollback = true
 	return RenderApplySummaryComment(data)
+}
+
+// PreviewCommentRollbackNothingElse renders the reply to a rollback of an
+// apply that only added enum labels. The rollback cannot remove them, so the
+// reply names them rather than saying the schema matches its state before
+// the apply.
+func PreviewCommentRollbackNothingElse() string {
+	return RenderRollbackNothingToDo("testapp", "staging", "apply_8c2f4e1a", "schemabot", RollbackKeptData{
+		Changes: []*apitypes.RollbackKeptChange{
+			{Namespace: "app", Name: "mood", DDL: "ALTER TYPE app.mood ADD VALUE 'meh' BEFORE 'ok'", Label: "'meh'"},
+			{Namespace: "app", Name: "mood", DDL: "ALTER TYPE app.mood ADD VALUE 'happy'", Label: "'happy'"},
+		},
+		PlanID: "plan_5d9e3b7c",
+	})
 }
 
 // sampleRollbackPlanUnsafeData is a rollback plan for a PR whose apply added
@@ -4132,6 +4187,26 @@ func PreviewCommentRollbackPlanDirect() string {
 		DirectChanges: []DirectChangeData{
 			{Table: "users", Reason: "the table has ~1,240 rows"},
 		},
+	})
+}
+
+// PreviewCommentRollbackPlanLeavesTablesAlone renders a rollback plan comment
+// for an apply that added an index to users, where a column was added to
+// orders outside SchemaBot since: the rollback drops only the index and names
+// orders as a table it leaves as it is.
+func PreviewCommentRollbackPlanLeavesTablesAlone() string {
+	return RenderRollbackPlanComment(PlanCommentData{
+		Database:     "testapp",
+		Environment:  "staging",
+		RequestedBy:  previewRequestedBy,
+		IsMySQL:      true,
+		DatabaseType: "mysql",
+		ApplyID:      "apply_8c2f4e1a",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "testapp",
+			Statements: []string{"ALTER TABLE `users` DROP INDEX `idx_email`"},
+		}},
+		RollbackKeeps: RollbackKeptData{LeftAlone: []*apitypes.RollbackLeftTable{{Namespace: "testapp", Name: "orders"}}},
 	})
 }
 

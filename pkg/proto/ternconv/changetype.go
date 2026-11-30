@@ -66,6 +66,8 @@ func ChangeTypeToStatementType(ct ternv1.ChangeType) (ddl.StatementType, bool) {
 		return ddl.StatementCreateView, true
 	case ternv1.ChangeType_CHANGE_TYPE_ALTER_TYPE:
 		return ddl.StatementAlterType, true
+	case ternv1.ChangeType_CHANGE_TYPE_CREATE_TYPE:
+		return ddl.StatementCreateType, true
 	default:
 		return ddl.StatementUnknown, false
 	}
@@ -93,6 +95,8 @@ func StatementTypeToChangeType(st ddl.StatementType) ternv1.ChangeType {
 		return ternv1.ChangeType_CHANGE_TYPE_CREATE_VIEW
 	case ddl.StatementAlterType:
 		return ternv1.ChangeType_CHANGE_TYPE_ALTER_TYPE
+	case ddl.StatementCreateType:
+		return ternv1.ChangeType_CHANGE_TYPE_CREATE_TYPE
 	default:
 		return ternv1.ChangeType_CHANGE_TYPE_OTHER
 	}
