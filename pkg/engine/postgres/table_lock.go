@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/block/pg-sprite/pkg/dbconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // tableLockReleaseBound caps how long an ending drive waits to release its
@@ -94,6 +95,51 @@ func refuseHeldTable(change nativeApply, heldErr *dbconn.TableLockHeldError, err
 		"holder_pid", heldErr.Holder.PID, "holder_application_name", heldErr.Holder.ApplicationName,
 		"holder_backend_start", heldErr.Holder.BackendStart, "error", err)
 	return &tableLockedError{namespace: change.namespace, table: change.table, holder: heldErr.Holder, err: err}
+}
+
+// confirmApplyTableLock asks the server the work pool reaches whether the
+// drive's lock session holds the table there. The lock session and the pool
+// are dialled separately from one DSN, which must name a single writer. A
+// pool that reached a different server than the lock session would run its
+// DDL outside the lock, so the apply stops before any DDL when the work's
+// server does not show the lock granted to the drive's own session. A later
+// dial cannot move the work to another writer while the lock session holds
+// on: losing the original writer ends the lock session too, and the lost
+// lock cancels the work.
+func confirmApplyTableLock(ctx context.Context, lock *dbconn.TableLockSession, pool *pgxpool.Pool, change nativeApply, logger *slog.Logger) error {
+	err := lock.Confirm(ctx, pool)
+	if err == nil {
+		return nil
+	}
+	if heldErr, held := errors.AsType[*dbconn.TableLockHeldError](err); held {
+		return refuseHeldTable(change, heldErr, err, logger)
+	}
+	logger.Error("PostgreSQL apply stopped before any DDL: the server its work connects to does not show the drive's table lock",
+		"namespace", change.namespace, "table", change.table, "lock_backend_pid", lock.BackendPID(), "error", err)
+	return fmt.Errorf("confirm the apply's lock on table %q.%q from its work connection: %w", change.namespace, change.table, err)
+}
+
+// lockLossOutcome decides what the drive reports once its table lock is
+// lost. A loss while the work runs cancels the statements in flight, so the
+// work's error is reported as caused by the loss. When the work returned
+// success, every statement had committed before the cancellation reached
+// it: the change is on the target, and reporting a failure would send the
+// retry to replay committed DDL. That success stands, and a warning records
+// that the drive no longer held the table when it finished. PostgreSQL's own
+// table locks still kept another apply's statements from running alongside
+// the committed ones.
+func lockLossOutcome(workErr, lostErr error, change nativeApply, logger *slog.Logger) error {
+	if lostErr == nil {
+		return workErr
+	}
+	if workErr == nil {
+		logger.Warn("PostgreSQL apply committed its change, but its table lock was lost before the drive finished; the change stands",
+			"namespace", change.namespace, "table", change.table, "lock_error", lostErr)
+		return nil
+	}
+	logger.Error("PostgreSQL apply lost its table lock; the change was cancelled",
+		"namespace", change.namespace, "table", change.table, "error", workErr, "lock_error", lostErr)
+	return fmt.Errorf("the apply's lock on table %q.%q was lost: %w", change.namespace, change.table, errors.Join(lostErr, workErr))
 }
 
 // releaseApplyTable releases the table lock when the drive ends, on a

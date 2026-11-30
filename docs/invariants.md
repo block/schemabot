@@ -1425,7 +1425,8 @@ warnings on every advisory lock caller (`releaseEnsureSchemaLock`, `pkg/api/ensu
 `releaseLockConn`, `pkg/storage/internal/sqlstore/lock_release.go`, shared by the apply target
 lock's `releaseApplyTargetLockConn` and the reaper's `reapUnderElection`; `releaseCleanupLock`,
 `pkg/pendingdrops/cleaner.go`); for the target table lock, pg-sprite's own proof on the lock's
-dedicated session (`lockApplyTable`, `pkg/engine/postgres/table_lock.go`).
+dedicated session, confirmed from the work pool before any DDL (`lockApplyTable` and
+`confirmApplyTableLock`, `pkg/engine/postgres/table_lock.go`).
 
 ### OW-10: Only drivers and elected reapers write to the target database
 

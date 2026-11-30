@@ -87,3 +87,41 @@ func TestPartitionedIndexBuildRefusesATableAnotherApplyHolds(t *testing.T) {
 	require.NoError(t, db.QueryRowContext(t.Context(), `SELECT to_regclass('public.events_kind_idx') IS NOT NULL`).Scan(&built))
 	assert.False(t, built, "a refused build creates no index")
 }
+
+// The drive's lock session and its work pool are dialled separately. Before
+// any DDL, the drive asks the server its work reaches whether the lock is
+// granted to the drive's own session there. A pool that reached somewhere the
+// lock session is not, modelled here by a pool on another database of the
+// same server, stops the apply before it runs anything; a pool on the lock
+// session's own database confirms it.
+func TestApplyConfirmsItsTableLockFromTheWorkPool(t *testing.T) {
+	dsn, _ := testutil.StartSharedPostgres(t, "table_lock_confirm_test")
+	admin, err := pgxpool.New(t.Context(), dsn)
+	require.NoError(t, err)
+	t.Cleanup(admin.Close)
+	_, err = admin.Exec(t.Context(), `CREATE DATABASE table_lock_confirm_elsewhere`)
+	require.NoError(t, err)
+
+	lock, err := dbconn.AcquireTableLock(t.Context(),
+		dbconn.Config{URL: dsn, ApplicationName: applyApplicationName("apply-confirm")}, "public", "widgets")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = lock.Release(t.Context()) })
+	change := nativeApply{applyIdentifier: "apply-confirm", namespace: "public", table: "widgets"}
+
+	sameCfg, err := pgxpool.ParseConfig(dsn)
+	require.NoError(t, err)
+	same, err := pgxpool.NewWithConfig(t.Context(), sameCfg)
+	require.NoError(t, err)
+	t.Cleanup(same.Close)
+	require.NoError(t, confirmApplyTableLock(t.Context(), lock, same, change, slog.Default()))
+
+	elsewhereCfg, err := pgxpool.ParseConfig(dsn)
+	require.NoError(t, err)
+	elsewhereCfg.ConnConfig.Database = "table_lock_confirm_elsewhere"
+	elsewhere, err := pgxpool.NewWithConfig(t.Context(), elsewhereCfg)
+	require.NoError(t, err)
+	t.Cleanup(elsewhere.Close)
+	err = confirmApplyTableLock(t.Context(), lock, elsewhere, change, slog.Default())
+	require.ErrorIs(t, err, dbconn.ErrTableLockNotHeld)
+	assert.Contains(t, err.Error(), `confirm the apply's lock on table "public"."widgets" from its work connection`)
+}

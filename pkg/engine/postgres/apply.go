@@ -2629,6 +2629,7 @@ func executeOptimistic(ctx context.Context, conn targetConn, change nativeApply,
 		return fmt.Errorf("prepare pg-sprite apply pool for table %q: %w", change.table, err)
 	}
 	poolCfg.ApplicationName = applyApplicationName(change.applyIdentifier)
+	var lock *dbconn.TableLockSession
 	if change.partitionedIndex {
 		// pg-sprite's partitioned index build takes this same table lock
 		// itself and holds it for its whole run, on a session named by
@@ -2639,26 +2640,19 @@ func executeOptimistic(ctx context.Context, conn targetConn, change nativeApply,
 		// The table lock is taken before the pool opens, so an apply another
 		// session is already running on this table is refused before it
 		// opens any connection that does the work.
-		lock, lockErr := lockApplyTable(ctx, poolCfg, change, logger)
+		held, lockErr := lockApplyTable(ctx, poolCfg, change, logger)
 		if lockErr != nil {
 			return lockErr
 		}
+		lock = held
 		defer releaseApplyTable(ctx, lock, change, logger)
 		// A lost lock cancels every statement in flight rather than letting
-		// the change run unprotected, and the error says the lock was what
-		// ended it.
+		// the change run unprotected.
 		var stopLockWatch func()
 		ctx, stopLockWatch = lock.Bind(ctx)
 		defer stopLockWatch()
 		defer func() {
-			if err == nil {
-				return
-			}
-			if lostErr := lock.Err(); lostErr != nil {
-				logger.Error("PostgreSQL apply lost its table lock; the change was cancelled",
-					"namespace", change.namespace, "table", change.table, "error", err, "lock_error", lostErr)
-				err = fmt.Errorf("the apply's lock on table %q.%q was lost: %w", change.namespace, change.table, errors.Join(lostErr, err))
-			}
+			err = lockLossOutcome(err, lock.Err(), change, logger)
 		}()
 	}
 	pool, err := dbconn.NewPool(ctx, poolCfg)
@@ -2666,6 +2660,11 @@ func executeOptimistic(ctx context.Context, conn targetConn, change nativeApply,
 		return fmt.Errorf("open pg-sprite apply pool: %w", err)
 	}
 	defer pool.Close()
+	if lock != nil {
+		if err := confirmApplyTableLock(ctx, lock, pool, change, logger); err != nil {
+			return err
+		}
+	}
 
 	if change.rowSecurity != nil {
 		// The plan resolved the file's names against the target's extension
