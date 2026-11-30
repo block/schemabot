@@ -713,25 +713,85 @@ func TestDurableIssueCommentDriverRetriesFreezeApproveStorageFailure(t *testing.
 
 // The driver re-drives a freeze approve whose earlier attempt approved the
 // request but did not complete the delivery. The approval is not recorded
-// twice: the re-drive is answered that the request is already approved, and
-// the delivery completes.
+// twice. When the approval on record is the commenter's own, the re-drive
+// announces it, so the requester is told to re-run; when another approver's
+// approval is on record, it is refused as already approved. Either way the
+// delivery completes.
 func TestDurableIssueCommentDriverAnswersAReDrivenFreezeApprove(t *testing.T) {
-	store := newScriptedWebhookEventStore(durableIssueCommentEvent("schemabot freeze approve ovr-1a2b3c"))
-	h, comments := newDurableFreezeApproveHarness(t, store, &freezeApproveOverrideStore{
-		request:    durableFreezeApproveTestRequest(),
-		approveErr: storage.ErrFreezeOverrideAlreadyApproved,
+	tests := []struct {
+		name       string
+		approvedBy string
+		want       string
+		notWant    string
+	}{
+		{
+			name:       "the commenter's own approval landed on an earlier attempt",
+			approvedBy: "testuser",
+			want:       "@testuser approved `ovr-1a2b3c`",
+			notWant:    "Nothing was approved",
+		},
+		{
+			name:       "another approver approved it first",
+			approvedBy: "erin",
+			want:       "⛔ Nothing was approved. Override request `ovr-1a2b3c` is already approved.",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			request := durableFreezeApproveTestRequest()
+			approvedAt := time.Now().Add(-time.Minute)
+			request.ApprovedBy = storage.GitHubIdentity(tc.approvedBy)
+			request.ApprovedAt = &approvedAt
+			request.ExpiresAt = time.Now().Add(time.Hour)
+			store := newScriptedWebhookEventStore(durableIssueCommentEvent("schemabot freeze approve ovr-1a2b3c"))
+			h, comments := newDurableFreezeApproveHarness(t, store, &freezeApproveOverrideStore{
+				request:    request,
+				approveErr: storage.ErrFreezeOverrideAlreadyApproved,
+			})
+
+			h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+			select {
+			case <-store.completed:
+			default:
+				require.FailNow(t, "expected the re-driven freeze approve command to complete its delivery")
+			}
+			require.Empty(t, store.failed)
+			body := requireComment(t, comments, "freeze approve answer")
+			assert.Contains(t, body, tc.want)
+			if tc.notWant != "" {
+				assert.NotContains(t, body, tc.notWant)
+			}
+			assert.Empty(t, comments, "the answer must be the only comment")
+		})
+	}
+}
+
+// When the approver teams cannot be read on any attempt, the final durable
+// answer names the check that failed, as the synchronous answer does, instead
+// of the generic retry line, and carries no environment header.
+func TestDurableFreezeApproveFinalAttemptNamesTheUnreadableApproverCheck(t *testing.T) {
+	event := durableIssueCommentEvent("schemabot freeze approve ovr-1a2b3c")
+	event.Attempts = maxDurableWebhookAttempts - 1
+	store := newScriptedWebhookEventStore(event)
+	st := &durableWebhookTestStorage{
+		webhookEvents: store,
+		overrides:     &freezeApproveOverrideStore{request: durableFreezeApproveTestRequest()},
+	}
+	h, comments := newDurableDriverHarness(t, st, &api.ServerConfig{AllowedEnvironments: []string{"staging", "production"}}, func(mux *http.ServeMux, comments chan string) {
+		mux.HandleFunc("POST /repos/octocat/hello-world/issues/7/comments", commentRecorder(t, comments))
+		handleTeamMembers(t, mux, "acme", "freeze-approvers", http.StatusForbidden)
 	})
+	h.service.Config().Freeze.GitHubTeams = []string{"acme/freeze-approvers"}
 
 	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
 
-	select {
-	case <-store.completed:
-	default:
-		require.FailNow(t, "expected the re-driven freeze approve command to complete its delivery")
-	}
-	require.Empty(t, store.failed)
-	body := requireComment(t, comments, "freeze approve already-approved answer")
-	require.Contains(t, body, "Override request `ovr-1a2b3c` is already approved.")
+	failure := <-store.failed
+	require.Nil(t, failure.retryAfter, "the final attempt is terminal")
+	body := requireComment(t, comments, "terminal freeze approve answer")
+	assert.Contains(t, body, "Nothing was approved. SchemaBot could not check whether @testuser is a freeze approver.")
+	assert.NotContains(t, body, "Environments")
+	assert.Empty(t, comments, "the final attempt must post only one answer")
 }
 
 // A storage failure while looking up the PR's locks is retryable: the unlock

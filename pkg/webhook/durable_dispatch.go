@@ -821,6 +821,13 @@ func (h *Handler) postDurableCommandTerminalComment(event *storage.WebhookEvent,
 			templates.RenderRollbackAlreadyRolledBackLockHeld(held.database, held.environment, held.lockOwner, h.deploymentTenant()))
 		return
 	}
+	// A freeze approve whose approver teams could not be read on any attempt
+	// gets the answer the synchronous path gives, which names the check that
+	// failed, so an operator knows to look at the App's access to the teams.
+	if errors.Is(processErr, api.ErrPullRequestApproverUnchecked) {
+		h.postComment(repo, pr, installationID, freezeApproverUncheckedComment(requestedBy))
+		return
+	}
 	// The answer is the line SchemaBot shows for the error, never the wrapped
 	// chain, whose text can carry transport or storage detail. The retry budget
 	// exhaustion is logged with the chain and the delivery's identifiers.
