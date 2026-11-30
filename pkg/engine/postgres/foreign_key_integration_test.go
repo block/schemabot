@@ -27,7 +27,7 @@ import (
 // into another namespace that has schema files cannot be declared, so its
 // drop is shown for review and blocked, and the reason says why.
 func TestEnginePlanForeignKeys(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "plan_foreign_keys_test")
+	dsn, db := testutil.StartSharedPostgres(t, "plan_foreign_keys_test")
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY);
 		CREATE TABLE public.orders (id bigint PRIMARY KEY, user_id bigint NOT NULL);
@@ -118,7 +118,7 @@ func TestEnginePlanForeignKeys(t *testing.T) {
 // out of the file, apply the referenced table first, then add the foreign key
 // outside SchemaBot.
 func TestEnginePlanForeignKeyToMissingTable(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "plan_foreign_key_missing_test")
+	dsn, db := testutil.StartSharedPostgres(t, "plan_foreign_key_missing_test")
 	_, err := db.ExecContext(t.Context(), `CREATE TABLE public.orders (id bigint PRIMARY KEY, customer_id bigint NOT NULL)`)
 	require.NoError(t, err)
 	req := &engine.PlanRequest{
@@ -187,7 +187,7 @@ func foreignKeyValidated(t *testing.T, db *sql.DB, name string) bool {
 // validated and enforced afterward, and a fresh plan is empty.
 func TestEngineApplyForeignKeys(t *testing.T) {
 	const database = "apply_foreign_keys_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY);
 		CREATE TABLE public.orders (id bigint PRIMARY KEY, user_id bigint NOT NULL);
@@ -227,7 +227,7 @@ func TestEngineApplyForeignKeys(t *testing.T) {
 // validation, and applying it completes.
 func TestEngineApplyForeignKeyOverABrokenRow(t *testing.T) {
 	const database = "apply_foreign_key_orphan_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY);
 		CREATE TABLE public.orders (id bigint PRIMARY KEY, user_id bigint NOT NULL);
@@ -273,7 +273,7 @@ func TestEngineApplyForeignKeyOverABrokenRow(t *testing.T) {
 func TestEngineApplyForeignKeyValidationPastItsBound(t *testing.T) {
 	const bound = 100 * time.Millisecond
 	const database = "apply_foreign_key_bound_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY);
 		CREATE TABLE public.orders (id bigint PRIMARY KEY, user_id bigint NOT NULL);
@@ -314,7 +314,7 @@ func TestEngineApplyForeignKeyValidationPastItsBound(t *testing.T) {
 // runs under the validation bound instead. Applying it validates the key.
 func TestEnginePlanValidationOnATablePastTheSizeCeiling(t *testing.T) {
 	const database = "plan_validation_size_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY);
 		CREATE TABLE public.orders (id bigint PRIMARY KEY, user_id bigint NOT NULL);
@@ -348,7 +348,7 @@ func TestEnginePlanValidationOnATablePastTheSizeCeiling(t *testing.T) {
 // bound. Once the lock is released, applying the validation again completes.
 func TestEngineApplyValidationBehindALockIsRetriedNotRefused(t *testing.T) {
 	const database = "apply_foreign_key_lock_wait_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY);
 		CREATE TABLE public.orders (id bigint PRIMARY KEY, user_id bigint NOT NULL);
@@ -400,7 +400,7 @@ func TestEngineApplyValidationBehindALockIsRetriedNotRefused(t *testing.T) {
 // re-plan.
 func TestEngineApplyRefusesToValidateAReplacedForeignKey(t *testing.T) {
 	const database = "apply_foreign_key_replaced_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY);
 		CREATE TABLE public.accounts (id bigint PRIMARY KEY);
@@ -443,7 +443,7 @@ func TestEngineApplyRefusesToValidateAReplacedForeignKey(t *testing.T) {
 // plan added, and validates nothing; the operator is told to re-plan.
 func TestEngineApplyResumedValidationRefusesAReplacedForeignKey(t *testing.T) {
 	const database = "apply_foreign_key_resume_replaced_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY);
 		CREATE TABLE public.accounts (id bigint PRIMARY KEY);
@@ -492,7 +492,7 @@ func TestEngineApplyResumedValidationRefusesAReplacedForeignKey(t *testing.T) {
 // still in place and validated afterward.
 func TestEngineRollbackKeepsForeignKeys(t *testing.T) {
 	const database = "rollback_foreign_keys_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY);
 		CREATE TABLE public.orders (id bigint PRIMARY KEY, user_id bigint NOT NULL REFERENCES public.users (id));
@@ -532,7 +532,7 @@ func TestEngineRollbackKeepsForeignKeys(t *testing.T) {
 // rejected now lands, and a fresh plan of the originals is empty.
 func TestEngineRollbackOfAnAddedForeignKeyDropsIt(t *testing.T) {
 	const database = "rollback_added_foreign_key_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY);
 		CREATE TABLE public.orders (id bigint PRIMARY KEY, user_id bigint NOT NULL);
@@ -583,7 +583,7 @@ func TestEngineRollbackOfAnAddedForeignKeyDropsIt(t *testing.T) {
 // validates it; the apply runs both, and the key cascades afterward.
 func TestEngineApplyChangedForeignKey(t *testing.T) {
 	const database = "apply_changed_foreign_key_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY);
 		CREATE TABLE public.orders (id bigint PRIMARY KEY, user_id bigint NOT NULL REFERENCES public.users (id));
@@ -625,7 +625,7 @@ func TestEngineApplyChangedForeignKey(t *testing.T) {
 // replacement.
 func TestEngineApplyRefusesToDropAReplacedForeignKey(t *testing.T) {
 	const database = "apply_foreign_key_drop_replaced_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY);
 		CREATE TABLE public.accounts (id bigint PRIMARY KEY);
@@ -668,7 +668,7 @@ func TestEngineApplyRefusesToDropAReplacedForeignKey(t *testing.T) {
 // empty.
 func TestEngineApplyForeignKeyMovedToANewName(t *testing.T) {
 	const database = "apply_foreign_key_moved_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY);
 		CREATE TABLE public.orders (id bigint PRIMARY KEY, user_id bigint NOT NULL CONSTRAINT orders_user_id_fkey REFERENCES public.users (id));
@@ -714,7 +714,7 @@ func TestEngineApplyForeignKeyMovedToANewName(t *testing.T) {
 // blocks it, and the reason says to declare the changed key under a new name.
 func TestEnginePlanForeignKeyChangedUnderTheSameNameOnAPartitionedTable(t *testing.T) {
 	const database = "plan_partitioned_foreign_key_changed_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY);
 		CREATE TABLE public.orders (id bigint NOT NULL, user_id bigint NOT NULL CONSTRAINT orders_user_id_fkey REFERENCES public.users (id)) PARTITION BY RANGE (id);
@@ -770,7 +770,7 @@ func TestEnginePlanForeignKeyAcrossNamespacesIsRollbackIncapable(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			dsn, db := testutil.StartPostgres(t, tt.database)
+			dsn, db := testutil.StartSharedPostgres(t, tt.database)
 			_, err := db.ExecContext(t.Context(), tt.setup)
 			require.NoError(t, err)
 
@@ -800,7 +800,7 @@ func TestEnginePlanForeignKeyAcrossNamespacesIsRollbackIncapable(t *testing.T) {
 // rollback-incapable.
 func TestEnginePlanBesideNotValidForeignKeyIsRollbackIncapable(t *testing.T) {
 	const database = "rollback_fk_not_valid_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY);
 		CREATE TABLE public.orders (id bigint PRIMARY KEY, user_id bigint);

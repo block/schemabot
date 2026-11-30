@@ -20,7 +20,7 @@ import (
 // moves both out of the way, since PostgreSQL refuses the change while
 // either stands.
 func TestEnginePlanRefusesARetypeGeneratedColumnsRead(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "plan_dependent_generated_test")
+	dsn, db := testutil.StartSharedPostgres(t, "plan_dependent_generated_test")
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.prices (
 		    id bigint PRIMARY KEY,

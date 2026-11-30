@@ -20,7 +20,7 @@ import (
 // the change is planned in place rather than as a drop and re-add. A blocked
 // step blocks the whole plan's apply.
 func TestEnginePlanGeneratedExpressionChange(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "plan_generated_expression_test")
+	dsn, db := testutil.StartSharedPostgres(t, "plan_generated_expression_test")
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.notes (
 		    id bigint PRIMARY KEY,

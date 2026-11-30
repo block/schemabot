@@ -20,7 +20,7 @@ import (
 // from its own, in the same order. Running the files leaves nothing behind on
 // the target.
 func TestEngineCompareSchemaFileChange(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "compare_test")
+	dsn, db := testutil.StartSharedPostgres(t, "compare_test")
 	eng := NewForTarget(0, 0, "compare_test", &engine.Credentials{DSN: dsn})
 	orders := func(body string) string { return "CREATE TABLE orders (" + body + ");" }
 
@@ -177,7 +177,7 @@ func TestEngineCompareSchemaFileChange(t *testing.T) {
 // A file the comparison cannot run proves nothing, so it is an error rather
 // than a verdict, and the review gate treats the file as changed.
 func TestEngineCompareSchemaFileChangeRejectsFilesItCannotRun(t *testing.T) {
-	dsn, _ := testutil.StartPostgres(t, "compare_reject_test")
+	dsn, _ := testutil.StartSharedPostgres(t, "compare_reject_test")
 	eng := NewForTarget(0, 0, "compare_reject_test", &engine.Credentials{DSN: dsn})
 	base := "CREATE TABLE orders (id bigint PRIMARY KEY);"
 	approved := "CREATE TABLE orders (id bigint PRIMARY KEY, note text);"

@@ -23,7 +23,7 @@ import (
 // applying it builds every change.
 func TestEnginePlanAndApplyCatalogOnlyChangesPastTheSizeCeiling(t *testing.T) {
 	const database = "size_ceiling_catalog_only_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.accounts (id bigint PRIMARY KEY);
 		CREATE TABLE public.orders (id bigint PRIMARY KEY, account_id bigint NOT NULL, total numeric NOT NULL, note text);

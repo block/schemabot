@@ -35,7 +35,7 @@ const brokenForeignKeyDetail = `existing rows in "orders" reference rows missing
 // the key's validation with the key in place, unvalidated.
 func failForeignKeyOverAnOrphanRow(t *testing.T, database string) (*sql.DB, string, *Engine) {
 	t.Helper()
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY);
 		CREATE TABLE public.orders (id bigint PRIMARY KEY, user_id bigint NOT NULL);
@@ -123,7 +123,7 @@ func TestEngineReleaseDropsTheUnvalidatedForeignKeyTheApplyAdded(t *testing.T) {
 // constraint that changed after it was read.
 func TestEngineReleaseDropsAnUnvalidatedForeignKeyInANonPublicSchema(t *testing.T) {
 	const key = "orders_user_id_fkey"
-	dsn, db := testutil.StartPostgres(t, "release_foreign_key_schema_test")
+	dsn, db := testutil.StartSharedPostgres(t, "release_foreign_key_schema_test")
 	_, err := db.ExecContext(t.Context(), `
 		CREATE SCHEMA app;
 		CREATE TABLE app.users (id bigint PRIMARY KEY);

@@ -41,7 +41,7 @@ func planEnumFiles(t *testing.T, database, liveLabels string, files map[string]s
 // against a fresh database seeded by setup, which may be empty.
 func planEnumFilesAgainst(t *testing.T, database, setup string, files map[string]string) (*engine.PlanResult, error) {
 	t.Helper()
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	if setup != "" {
 		_, err := db.ExecContext(t.Context(), setup)
 		require.NoError(t, err)
@@ -102,7 +102,7 @@ func TestEnginePlanEnumTypeFileAddsLabels(t *testing.T) {
 // fixes it, rather than offer steps the apply would refuse.
 func TestEnginePlanEnumTypeFileBlockedWithoutOwnership(t *testing.T) {
 	const database = "plan_enum_owner_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TYPE public.order_status AS ENUM ('new', 'shipped');
 		CREATE ROLE app_owner;
@@ -206,7 +206,7 @@ func awaitPostgresProgressFor(t *testing.T, eng *Engine, key string) *engine.Pro
 // type matches the file and a fresh plan is empty.
 func TestEngineApplyEnumTypeFileAddsLabelsInOrder(t *testing.T) {
 	const database = "apply_enum_order_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TYPE public.order_status AS ENUM ('new', 'shipped');
 		CREATE TABLE public.orders (id bigint PRIMARY KEY, status public.order_status NOT NULL)`)
@@ -247,7 +247,7 @@ func TestEngineApplyEnumTypeFileAddsLabelsInOrder(t *testing.T) {
 // label first and then changes the table, and both converge.
 func TestEngineApplyEnumLabelsBeforeTableChanges(t *testing.T) {
 	const database = "apply_enum_mixed_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TYPE public.order_status AS ENUM ('new', 'shipped');
 		CREATE TABLE public.orders (id bigint PRIMARY KEY, status public.order_status NOT NULL)`)
@@ -309,7 +309,7 @@ func TestEnginePlanTableChangeNamingANewLabelFails(t *testing.T) {
 // shows only what is still missing, and applying it converges the type.
 func TestEngineApplyEnumLabelAddedAfterPlanning(t *testing.T) {
 	const database = "apply_enum_stale_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `CREATE TYPE public.order_status AS ENUM ('new', 'shipped')`)
 	require.NoError(t, err)
 	files := schema.SchemaFiles{"public": {Files: map[string]string{
@@ -351,7 +351,7 @@ func TestEngineApplyEnumLabelAddedAfterPlanning(t *testing.T) {
 // nothing is changed.
 func TestEngineApplyEnumPlacementLabelRenamedAfterPlanning(t *testing.T) {
 	const database = "apply_enum_neighbor_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `CREATE TYPE public.order_status AS ENUM ('new', 'shipped')`)
 	require.NoError(t, err)
 	files := schema.SchemaFiles{"public": {Files: map[string]string{
@@ -383,7 +383,7 @@ func TestEngineApplyEnumPlacementLabelRenamedAfterPlanning(t *testing.T) {
 // the grant that fixes it.
 func TestEngineApplyEnumLabelRefusedWithoutOwnership(t *testing.T) {
 	const database = "apply_enum_owner_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TYPE public.order_status AS ENUM ('new', 'shipped');
 		CREATE ROLE app_owner;
@@ -485,7 +485,7 @@ func TestEnginePlanEnumTypeFileRefusals(t *testing.T) {
 // files that declare the same type fail the plan, naming both files.
 func TestEnginePlanEnumTypeFileDeclarations(t *testing.T) {
 	t.Run("distinct types plan side by side", func(t *testing.T) {
-		dsn, db := testutil.StartPostgres(t, "plan_enum_distinct_test")
+		dsn, db := testutil.StartSharedPostgres(t, "plan_enum_distinct_test")
 		_, err := db.ExecContext(t.Context(), `
 			CREATE TYPE public.order_status AS ENUM ('new', 'shipped');
 			CREATE TYPE public.payment_state AS ENUM ('pending', 'settled')`)

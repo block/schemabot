@@ -20,7 +20,7 @@ import (
 // pointed at it, with the credentials a plan against it needs.
 func pullForeignKeyTarget(t *testing.T, database, ddl string) (*Engine, *engine.Credentials) {
 	t.Helper()
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), ddl)
 	require.NoError(t, err)
 	credentials := &engine.Credentials{DSN: dsn}
@@ -242,7 +242,7 @@ func TestCaptureOriginalFilesCarriesForeignKeys(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			dsn, db := testutil.StartPostgres(t, tt.database)
+			dsn, db := testutil.StartSharedPostgres(t, tt.database)
 			_, err := db.ExecContext(t.Context(), tt.setup)
 			require.NoError(t, err)
 			pool, err := pgxpool.New(t.Context(), dsn)

@@ -70,7 +70,7 @@ func assertPartitionedIndexComplete(t *testing.T, db *sql.DB, index string, part
 // the parent's index ends valid with every partition's index attached, and a
 // second plan finds nothing left to do.
 func TestEnginePlanAndApplyPartitionedIndexBuild(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "partitioned_index_test")
+	dsn, db := testutil.StartSharedPostgres(t, "partitioned_index_test")
 	createPartitionedEvents(t, db)
 	req := &engine.PlanRequest{
 		Database: "partitioned_index_test",
@@ -109,7 +109,7 @@ CREATE INDEX events_kind_idx ON events (kind);`,
 // statement again resumes from there: the finished partition is kept, the
 // remaining one is built, and the parent's index turns valid.
 func TestEngineApplyPartitionedIndexBuildResumes(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "partitioned_index_resume_test")
+	dsn, db := testutil.StartSharedPostgres(t, "partitioned_index_resume_test")
 	createPartitionedEvents(t, db)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE INDEX events_kind_idx ON ONLY public.events (kind);
@@ -134,7 +134,7 @@ func TestEngineApplyPartitionedIndexBuildResumes(t *testing.T) {
 // it touches the target, so the statement never runs as a CREATE INDEX that
 // blocks writes, and the operator is told to plan again.
 func TestEngineApplyPartitionedIndexBuildRefusesAPlainTable(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "partitioned_index_plain_test")
+	dsn, db := testutil.StartSharedPostgres(t, "partitioned_index_plain_test")
 	_, err := db.ExecContext(t.Context(), "CREATE TABLE public.events (id bigint PRIMARY KEY, kind text)")
 	require.NoError(t, err)
 
@@ -160,7 +160,7 @@ func TestEngineApplyPartitionedIndexBuildRefusesAPlainTable(t *testing.T) {
 // table's, and the application can write the duplicate the live schema
 // allows into that partition.
 func TestEngineApplyPartitionedUniqueIndexOnDuplicateRowsDropsThePartitionsLeftover(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "partitioned_data_fault_test")
+	dsn, db := testutil.StartSharedPostgres(t, "partitioned_data_fault_test")
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.ledger (ref text NOT NULL, day date NOT NULL) PARTITION BY RANGE (day);
 		CREATE TABLE public.ledger_2025 PARTITION OF public.ledger FOR VALUES FROM ('2025-01-01') TO ('2026-01-01');
