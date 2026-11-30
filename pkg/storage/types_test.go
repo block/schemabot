@@ -764,6 +764,11 @@ func TestIsComponentStateSettingKey(t *testing.T) {
 	assert.False(t, IsComponentStateSettingKey("webhook_reconcile_scan_cursor"),
 		"without the separator the key is an operator's, whatever it is named")
 	assert.False(t, IsComponentStateSettingKey("spirit_debug_logs"))
+	assert.True(t, IsComponentStateSettingKey(MergeGateSweepFloorSettingKey))
+	assert.True(t, IsComponentStateSettingKey("MERGE_GATE_SWEEP_FLOOR"),
+		"the floor key is refused in any letter case, like the scan cursor prefix")
+	assert.False(t, IsComponentStateSettingKey(MergeGateSweepFloorSettingKey+"_note"),
+		"the floor key matches exactly, not as a prefix")
 	assert.False(t, IsComponentStateSettingKey("octo/"+WebhookReconcileScanCursorSettingKeyPrefix+"repo"),
 		"the namespace is a prefix, not a substring")
 	assert.True(t, IsComponentStateSettingKey("WEBHOOK_RECONCILE_SCAN_CURSOR:octo/payments"),
