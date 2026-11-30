@@ -9,15 +9,18 @@ the work is being abandoned or someone else is taking it over.**
 
 ## What a lock covers
 
-- An apply takes the lock for its database. The lock covers every environment
-  of that database, so a PR that applied to staging also holds production.
+- An apply takes the lock for its database on the SchemaBot server that ran
+  it. That lock covers every environment the server handles, so when one
+  server handles both staging and production, a PR that applied to staging
+  also holds production. When staging and production run on separate
+  servers, each with its own GitHub App, each server keeps its own lock.
 - A PR keeps its lock after its apply finishes, until the PR merges or closes.
   Until then the change is live but not yet on the base branch, so another PR
   planned from the base branch would undo it.
 - A CLI apply keeps its lock after it finishes, unless it ran with `--yield`.
   The holder runs `schemabot unlock -d <database>` once the change is done.
 - `schemabot locks` lists every lock that is held, who holds it, and since when.
-  See [Check locks](schema-intelligence.md#check-locks) for the API.
+  It lists the locks held on the server you point it at. See [Check locks](schema-intelligence.md#check-locks) for the API.
 
 ## Finish by merging
 
