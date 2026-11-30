@@ -1899,7 +1899,8 @@ does not show. They are display-only, and `schemabot plan` and the PR comment
 print each one as a SQL comment above the statement. PostgreSQL adds them when
 a schema file declares an index whose live copy a failed concurrent build
 left invalid. The plan creates the index again, and the notes say the create
-replaces the invalid copy and, for a unique index, that the build fails while
+replaces the invalid copy once no build is running on it and, for a unique
+index, that the build fails while
 rows repeat its key:
 
 ```json
@@ -1908,7 +1909,7 @@ rows repeat its key:
   "ddl": "CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON public.events USING btree (name)",
   "change_type": "create_index",
   "notes": [
-    "rebuilds invalid index \"public\".\"events_name_key\": drops the invalid copy, then builds it",
+    "rebuilds invalid index \"public\".\"events_name_key\": once no build is running on it, drops the invalid copy and builds it again",
     "the build fails while rows repeat its key (\"name\")"
   ]
 }
@@ -1916,7 +1917,7 @@ rows repeat its key:
 
 ```text
      ~ events
-       -- rebuilds invalid index "public"."events_name_key": drops the invalid copy, then builds it
+       -- rebuilds invalid index "public"."events_name_key": once no build is running on it, drops the invalid copy and builds it again
        -- the build fails while rows repeat its key ("name")
        CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON public.events USING btree (name);
 ```

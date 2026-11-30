@@ -19,14 +19,14 @@ func TestRenderPlanComment_NotesAboveTheirStatement(t *testing.T) {
 			Keyspace:   "public",
 			Statements: []string{create},
 			Notes: map[string][]string{create: {
-				`rebuilds invalid index "public"."events_name_key": drops the invalid copy, then builds it`,
+				`rebuilds invalid index "public"."events_name_key": once no build is running on it, drops the invalid copy and builds it again`,
 				"the build fails while rows\nrepeat its key (\"name\")",
 			}},
 		}},
 	})
 
 	assert.Contains(t, out, "```sql\n"+
-		`-- rebuilds invalid index "public"."events_name_key": drops the invalid copy, then builds it`+"\n"+
+		`-- rebuilds invalid index "public"."events_name_key": once no build is running on it, drops the invalid copy and builds it again`+"\n"+
 		`-- the build fails while rows repeat its key ("name")`+"\n"+
 		"CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON public.events USING btree (name);\n```\n")
 }

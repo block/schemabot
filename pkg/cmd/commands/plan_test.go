@@ -1180,13 +1180,13 @@ func TestWriteSQLChangesPrintsNotes(t *testing.T) {
 	changes := []templates.DDLChange{{
 		ChangeType: "ALTER", TableName: "events",
 		DDL:   "CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON public.events (name)",
-		Notes: []string{`rebuilds invalid index "public"."events_name_key": drops the invalid copy, then builds it`},
+		Notes: []string{`rebuilds invalid index "public"."events_name_key": once no build is running on it, drops the invalid copy and builds it again`},
 	}}
 	output := stripAnsi(captureStdout(func() {
 		templates.WriteSQLChanges(changes, schema.DialectPostgres)
 	}))
 
-	assert.Contains(t, output, "     ~ events\n       -- rebuilds invalid index \"public\".\"events_name_key\": drops the invalid copy, then builds it\n       CREATE UNIQUE INDEX")
+	assert.Contains(t, output, "     ~ events\n       -- rebuilds invalid index \"public\".\"events_name_key\": once no build is running on it, drops the invalid copy and builds it again\n       CREATE UNIQUE INDEX")
 }
 
 // Two environments that run the same DDL but note different things about it

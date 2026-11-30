@@ -670,7 +670,7 @@ schemabot apply -e staging
 
 #### Schema Name: `app`
 ```sql
--- rebuilds invalid index "app"."events_name_key": drops the invalid copy, then builds it
+-- rebuilds invalid index "app"."events_name_key": once no build is running on it, drops the invalid copy and builds it again
 -- the build fails while rows repeat its key ("name")
 CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON app.events USING btree (name);
 ```

@@ -47,7 +47,7 @@ func invalidIndexRebuildNotes(rebuilds map[string]bool, schema, sql string, pars
 	if index == "" || !rebuilds[index] {
 		return nil, nil
 	}
-	notes := []string{fmt.Sprintf("rebuilds invalid index %s: drops the invalid copy, then builds it", qualifiedIndexName(schema, index))}
+	notes := []string{fmt.Sprintf("rebuilds invalid index %s: once no build is running on it, drops the invalid copy and builds it again", qualifiedIndexName(schema, index))}
 	if !unique {
 		return notes, nil
 	}

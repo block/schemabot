@@ -7,8 +7,8 @@ import (
 )
 
 func TestChangeNoteLineKeepsTheSpacesOfAQuotedIdentifier(t *testing.T) {
-	assert.Equal(t, `-- rebuilds invalid index "app"."events  name_key": drops the invalid copy, then builds it`,
-		ChangeNoteLine(`rebuilds invalid index "app"."events  name_key": drops the invalid copy, then builds it`))
+	assert.Equal(t, `-- rebuilds invalid index "app"."events  name_key": once no build is running on it, drops the invalid copy and builds it again`,
+		ChangeNoteLine(`rebuilds invalid index "app"."events  name_key": once no build is running on it, drops the invalid copy and builds it again`))
 }
 
 func TestChangeNoteLineKeepsANoteOnOneLine(t *testing.T) {
