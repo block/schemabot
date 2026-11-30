@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/block/pg-sprite/pkg/schemadiff"
@@ -24,41 +25,51 @@ func TestTableChangesNotesAnInvalidIndexRebuild(t *testing.T) {
 			name:     "unique index",
 			sql:      "CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON public.events (org_id, name)",
 			advisory: schemadiff.AdvisoryInvalidIndexRebuild,
-			want: []string{
+			want: note(
 				"Rebuilds invalid index `public.events_name_key`:",
 				"Once no build is running on it, the apply drops the invalid copy and builds it again.",
 				"The build fails while rows repeat its key (`org_id`, `name`).",
-			},
+			),
 		},
 		{
 			name:     "unique expression index",
 			sql:      "CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON public.events (lower(name))",
 			advisory: schemadiff.AdvisoryInvalidIndexRebuild,
-			want: []string{
+			want: note(
 				"Rebuilds invalid index `public.events_name_key`:",
 				"Once no build is running on it, the apply drops the invalid copy and builds it again.",
 				"The build fails while rows repeat its key.",
-			},
+			),
 		},
 		{
 			name:     "plain index",
 			sql:      "CREATE INDEX CONCURRENTLY events_name_key ON public.events (name)",
 			advisory: schemadiff.AdvisoryInvalidIndexRebuild,
-			want: []string{
+			want: note(
 				"Rebuilds invalid index `public.events_name_key`:",
 				"Once no build is running on it, the apply drops the invalid copy and builds it again.",
-			},
+			),
 		},
 		{
 			name:     "names PostgreSQL quotes",
 			sql:      `CREATE UNIQUE INDEX CONCURRENTLY "Events_Key" ON public.events ("Name", "select")`,
 			index:    "Events_Key",
 			advisory: schemadiff.AdvisoryInvalidIndexRebuild,
-			want: []string{
+			want: note(
 				"Rebuilds invalid index `public.\"Events_Key\"`:",
 				"Once no build is running on it, the apply drops the invalid copy and builds it again.",
 				"The build fails while rows repeat its key (`\"Name\"`, `\"select\"`).",
-			},
+			),
+		},
+		{
+			name:     "name with a character that does not print",
+			sql:      "CREATE INDEX CONCURRENTLY \"events\nkey\" ON public.events (name)",
+			index:    "events\nkey",
+			advisory: schemadiff.AdvisoryInvalidIndexRebuild,
+			want: note(
+				"Rebuilds invalid index `public.U&\"events\\000akey\"`:",
+				"Once no build is running on it, the apply drops the invalid copy and builds it again.",
+			),
 		},
 		{
 			name:     "invalid index the desired schema does not declare",
@@ -80,6 +91,12 @@ func TestTableChangesNotesAnInvalidIndexRebuild(t *testing.T) {
 			assert.Equal(t, tc.want, planOrders(t, report).Notes)
 		})
 	}
+}
+
+// note is the one note a rebuild carries: its heading, then each detail on a
+// line of its own.
+func note(lines ...string) []string {
+	return []string{strings.Join(lines, "\n")}
 }
 
 // A create of an index other than the invalid one carries no note.

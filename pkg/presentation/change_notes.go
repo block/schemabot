@@ -6,11 +6,10 @@ import (
 	"github.com/block/schemabot/pkg/glyph"
 )
 
-// noteLineBreaks maps every character that ends a line to one space.
+// noteLineBreaks maps every character other than a line feed that ends a
+// line to one space.
 var noteLineBreaks = strings.NewReplacer(
-	"\r\n", " ",
 	"\r", " ",
-	"\n", " ",
 	"\v", " ",
 	"\f", " ",
 	"\u0085", " ",
@@ -21,29 +20,47 @@ var noteLineBreaks = strings.NewReplacer(
 // StatementCallouts returns the lines the CLI and the PR comment show beneath
 // a planned statement: the catalog-only label when the engine proved the
 // statement touches only the catalog (apitypes.LabelsCatalogOnly), then the
-// engine's notes about it (apitypes.TableChangeResponse.Notes). The first
-// note leads its own ℹ️ line and each later note is a detail of it, rendered
-// as a bullet beneath, so one statement's notes read as one callout. They
-// render as text outside the statement's SQL, never as comments inside it,
-// so the SQL a plan shows is only what the apply runs, whichever engine
-// planned it (UX-10). Each line break in a note becomes one space, so a note
-// stays on its one line. Other spaces are kept as they are, since an
+// engine's notes about it (apitypes.TableChangeResponse.Notes). Each note is
+// one callout: its first line leads its own ℹ️ line, and each later line is
+// a detail of it, rendered as a bullet beneath. The structure lives in the
+// note itself, so a note never becomes a detail of another one, whatever
+// else the engine notes about the statement. The callouts render as text
+// outside the statement's SQL, never as comments inside it, so the SQL a
+// plan shows is only what the apply runs, whichever engine planned it
+// (UX-10). Any other character that ends a line becomes one space, so each
+// line stays on its one line. Other spaces are kept as they are, since an
 // identifier in the note can contain several in a row.
 func StatementCallouts(catalogOnly bool, notes []string) []string {
 	var lines []string
 	if catalogOnly {
 		lines = append(lines, glyph.Info+" "+CatalogOnlyLabel)
 	}
-	for i, note := range notes {
-		prefix := CalloutDetailPrefix
-		if i == 0 {
-			prefix = glyph.Info + " "
+	for _, note := range notes {
+		for i, line := range noteLines(note) {
+			prefix := CalloutDetailPrefix
+			if i == 0 {
+				prefix = glyph.Info + " "
+			}
+			lines = append(lines, prefix+line)
 		}
-		lines = append(lines, prefix+noteLineBreaks.Replace(note))
 	}
 	return lines
 }
 
-// CalloutDetailPrefix starts a StatementCallouts line that details the note
-// above it: a markdown bullet.
+// noteLines splits a note at each line feed into its heading and detail
+// lines, leaving out blank ones.
+func noteLines(note string) []string {
+	var lines []string
+	for line := range strings.SplitSeq(strings.ReplaceAll(note, "\r\n", "\n"), "\n") {
+		line = noteLineBreaks.Replace(line)
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		lines = append(lines, line)
+	}
+	return lines
+}
+
+// CalloutDetailPrefix starts a StatementCallouts line that details the
+// heading above it: a markdown bullet.
 const CalloutDetailPrefix = "- "

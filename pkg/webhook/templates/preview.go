@@ -187,9 +187,9 @@ func PreviewCommentPlanInvalidIndexRebuild() string {
 			Keyspace:   "app",
 			Statements: []string{create},
 			Notes: map[string][]string{create: {
-				"Rebuilds invalid index `app.events_name_key`:",
-				"Once no build is running on it, the apply drops the invalid copy and builds it again.",
-				"The build fails while rows repeat its key (`name`).",
+				"Rebuilds invalid index `app.events_name_key`:\n" +
+					"Once no build is running on it, the apply drops the invalid copy and builds it again.\n" +
+					"The build fails while rows repeat its key (`name`).",
 			}},
 		}},
 	})

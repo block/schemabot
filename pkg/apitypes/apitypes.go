@@ -2063,7 +2063,9 @@ type TableChangeResponse struct {
 	// the change re-collates no column, or the engine does not report it.
 	CollationChanges []CollationChange `json:"collation_changes,omitempty"`
 	// Notes are facts about running this change that its DDL does not show,
-	// for a reviewer to read beside it. Display only.
+	// for a reviewer to read beside it. Each note's first line is its
+	// heading, and each later line, after a line feed, is a detail of it.
+	// Display only.
 	Notes []string `json:"notes,omitempty"`
 }
 

@@ -1183,8 +1183,8 @@ func TestWriteSQLChangesPrintsNotes(t *testing.T) {
 		ChangeType: "ALTER", TableName: "events",
 		DDL: "CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON public.events (name)",
 		Notes: []string{
-			"Rebuilds invalid index `public.events_name_key`:",
-			"Once no build is running on it, the apply drops the invalid copy and builds it again.",
+			"Rebuilds invalid index `public.events_name_key`:\n" +
+				"Once no build is running on it, the apply drops the invalid copy and builds it again.",
 		},
 	}}
 	output := stripAnsi(captureStdout(func() {

@@ -1895,13 +1895,14 @@ carries it gets no size line. A change the engine refuses carries
 ```
 
 A table change can also carry `notes`: facts about running it that its DDL
-does not show. They are display-only. `schemabot plan` and the PR comment print
-them as one callout beneath the statement: the first note on an ℹ️ line, and
-each later note as a bullet beneath it. PostgreSQL adds them when a schema file
-declares an index whose live copy a failed concurrent build left invalid. The
-plan creates the index again, and the notes name the index, say the create
-replaces the invalid copy once no build is running on it and, for a unique
-index, say that the build fails while rows repeat its key:
+does not show. They are display-only. Each note is one callout beneath the
+statement: `schemabot plan` and the PR comment print its first line on an ℹ️
+line, and each later line, after a line feed, as a bullet beneath it.
+PostgreSQL adds one when a schema file declares an index whose live copy a
+failed concurrent build left invalid. The plan creates the index again, and
+the note names the index, says the create replaces the invalid copy once no
+build is running on it and, for a unique index, says that the build fails
+while rows repeat its key:
 
 ```json
 {
@@ -1909,9 +1910,7 @@ index, say that the build fails while rows repeat its key:
   "ddl": "CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON public.events USING btree (name)",
   "change_type": "create_index",
   "notes": [
-    "Rebuilds invalid index `public.events_name_key`:",
-    "Once no build is running on it, the apply drops the invalid copy and builds it again.",
-    "The build fails while rows repeat its key (`name`)."
+    "Rebuilds invalid index `public.events_name_key`:\nOnce no build is running on it, the apply drops the invalid copy and builds it again.\nThe build fails while rows repeat its key (`name`)."
   ]
 }
 ```

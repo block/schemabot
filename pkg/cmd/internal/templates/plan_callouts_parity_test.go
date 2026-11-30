@@ -25,8 +25,8 @@ var sqlFence = regexp.MustCompile("(?s)```sql\n(.*?)```")
 func TestPlanSQLHoldsOnlyStatements(t *testing.T) {
 	stmt := "ALTER TABLE public.orders ADD COLUMN note text"
 	notes := []string{
-		"Rebuilds invalid index `public.orders_note_key`:",
-		"Once no build is running on it, the apply drops the invalid copy and builds it again.",
+		"Rebuilds invalid index `public.orders_note_key`:\n" +
+			"Once no build is running on it, the apply drops the invalid copy and builds it again.",
 	}
 	callouts := presentation.StatementCallouts(true, notes)
 	require.Len(t, callouts, 3)

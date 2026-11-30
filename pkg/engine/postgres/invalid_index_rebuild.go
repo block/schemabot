@@ -32,13 +32,13 @@ func invalidIndexRebuilds(report pgplan.Report) map[string]bool {
 	return rebuilds
 }
 
-// invalidIndexRebuildNotes returns the notes for a planned statement that
-// rebuilds one of rebuilds, and nil for every other statement. The first
-// note names the index and the rest say what the apply does with it, so they
-// render as one callout with a bullet per detail (presentation
-// StatementCallouts). A unique index also says that its build fails while
-// rows repeat its key, since the duplicate rows that left the old build
-// invalid fail the rebuild the same way.
+// invalidIndexRebuildNotes returns the note for a planned statement that
+// rebuilds one of rebuilds, and nil for every other statement. The note's
+// first line names the index and each later line says what the apply does
+// with it, so it renders as one callout with a bullet per detail
+// (presentation StatementCallouts). A unique index also says that its build
+// fails while rows repeat its key, since the duplicate rows that left the old
+// build invalid fail the rebuild the same way.
 func invalidIndexRebuildNotes(rebuilds map[string]bool, schema, sql string, parser ddl.StatementParser) ([]string, error) {
 	if len(rebuilds) == 0 {
 		return nil, nil
@@ -50,18 +50,18 @@ func invalidIndexRebuildNotes(rebuilds map[string]bool, schema, sql string, pars
 	if index == "" || !rebuilds[index] {
 		return nil, nil
 	}
-	notes := []string{
+	lines := []string{
 		"Rebuilds invalid index " + qualifiedIndexName(schema, index) + ":",
 		"Once no build is running on it, the apply drops the invalid copy and builds it again.",
 	}
-	if !unique {
-		return notes, nil
+	if unique {
+		key, err := pgstatement.ParseUniqueIndex(sql)
+		if err != nil {
+			return nil, fmt.Errorf("read the key of rebuilt unique index %s: %w", quoteName(schema, index), err)
+		}
+		lines = append(lines, "The build fails while rows repeat its key"+uniqueKeyColumns(key)+".")
 	}
-	key, err := pgstatement.ParseUniqueIndex(sql)
-	if err != nil {
-		return nil, fmt.Errorf("read the key of rebuilt unique index %s: %w", quoteName(schema, index), err)
-	}
-	return append(notes, "The build fails while rows repeat its key"+uniqueKeyColumns(key)+"."), nil
+	return []string{strings.Join(lines, "\n")}, nil
 }
 
 // qualifiedIndexName renders index under schema as code, or alone when the
