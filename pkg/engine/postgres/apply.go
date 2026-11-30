@@ -90,9 +90,9 @@ const (
 	// charges the gap: pg-sprite runs its post-failure catalog verdict on
 	// a detached context of its own, the cleanup of an operator-cancelled
 	// build runs detached under cancelledIndexCleanupBound, the drop of the
-	// leftover a build refused on the table's rows runs detached under
-	// dataFaultIndexCleanupBound, and the terminal
-	// publish reads the tracker the same way. The bound is sized to cover
+	// leftover a build left when it failed on the table's rows or ran past
+	// its bound runs detached under ownLeftoverCleanupBound, and the
+	// terminal publish reads the tracker the same way. The bound is sized to cover
 	// setup even when every one of its steps runs to the server-side limit
 	// the pool sets for it — the connect timeout for the dial, the
 	// statement_timeout for each preflight read.
@@ -111,12 +111,12 @@ const (
 	// still settles cancelled.
 	cancelledIndexCleanupBound = 30 * time.Second
 
-	// dataFaultIndexCleanupBound is the whole budget for removing the
-	// invalid index a build left behind when it failed on the table's rows.
-	// The cleanup runs detached from the apply, whose bound the failed build
-	// may have spent, and covers the same session dial, catalog reads, and
+	// ownLeftoverCleanupBound is the whole budget for removing the
+	// invalid index a build left behind when it failed on the table's rows
+	// or ran past its bound. The cleanup runs detached from the apply, whose
+	// bound the failed build may have spent, and covers the same session dial, catalog reads, and
 	// proven drop as an operator cancel's cleanup.
-	dataFaultIndexCleanupBound = 30 * time.Second
+	ownLeftoverCleanupBound = 30 * time.Second
 )
 
 type nativeApply struct {
@@ -688,7 +688,7 @@ func (e *Engine) runOptimisticApply(ctx context.Context, conn targetConn, change
 		publish(progressResult(engine.StateCancelled, "cancelled", started, change, detail))
 		return
 	}
-	if errors.As(err, &invalidErr) && !invalidErr.Code().Permanent() {
+	if errors.As(err, &invalidErr) && invalidIndexOperational(err, invalidErr) {
 		// An invalid index a retry recovers or an operator clears — a build's
 		// own leftover, abandoned debris, another backend's build to wait
 		// out, or a builder this role cannot observe — is operational: once
@@ -700,7 +700,9 @@ func (e *Engine) runOptimisticApply(ctx context.Context, conn targetConn, change
 		// index the retry acts on is. The permanent verdicts (the name is occupied
 		// on another table, or by an index the server will not drop
 		// concurrently) fall through to classifyRefusal: retrying unchanged
-		// reproduces them. The detail is built from the typed identifiers
+		// reproduces them. So does a build the bound ended whose leftover the
+		// engine dropped or tried to drop, since the retry would run past the
+		// same bound. The detail is built from the typed identifiers
 		// and verdict code, never the wrapped build or cleanup errors, which
 		// may carry raw server text; the full cause lands in the server log
 		// below it.
@@ -887,6 +889,17 @@ func raisedByDatabaseCode(err error) (string, bool) {
 // does not yet classify a P0001/P0004 raise. A pg-sprite outcome code for a
 // build that database code refused, ranked above the cleanup state as
 // CodeDataFault is, retires this predicate and the raised-build wording below.
+// invalidIndexOperational reports whether an invalid-index verdict is one a
+// retry recovers or an operator clears, rather than one classifyRefusal
+// refuses: a permanent verdict, or a build the bound ended whose leftover
+// the engine dropped or tried to drop.
+func invalidIndexOperational(err error, invalidErr *executor.InvalidIndexError) bool {
+	if invalidErr.Code().Permanent() {
+		return false
+	}
+	return !boundOverrunCleanedUp(invalidErr, ownLeftoverCleanupOf(err, invalidErr))
+}
+
 func invalidIndexRetryable(invalidErr *executor.InvalidIndexError) bool {
 	_, raised := raisedByDatabaseCode(invalidErr.Build)
 	return invalidErr.Code() != executor.CodeInvalidIndexOwnLeftover || !raised
@@ -1085,7 +1098,7 @@ func tooManyColumnsDetail(err error, table string) (string, bool) {
 // The two halves leave unsanitized so classifyRefusal can compose a
 // sequence-step clause between them and sanitize the whole; the operational
 // path composes them through invalidIndexDetail.
-func invalidIndexAdvice(invalidErr *executor.InvalidIndexError, cleanup *dataFaultIndexCleanupError, stepClause string) (cause, remedy string) {
+func invalidIndexAdvice(invalidErr *executor.InvalidIndexError, cleanup *ownLeftoverCleanupError, stepClause string) (cause, remedy string) {
 	w := invalidIndexWordingFor(invalidErr, cleanup)
 	names := invalidIndexNames(invalidErr, w.namesTable, w.namesRoom(stepClause))
 	return w.causeBefore + names + w.causeAfter, w.lead + w.remedyRest
@@ -1127,7 +1140,7 @@ const (
 	invalidIndexRetryRemovesRemedy = " and rebuilds the index; drop it yourself only if the retries are exhausted"
 )
 
-func invalidIndexWordingFor(invalidErr *executor.InvalidIndexError, cleanup *dataFaultIndexCleanupError) invalidIndexWording {
+func invalidIndexWordingFor(invalidErr *executor.InvalidIndexError, cleanup *ownLeftoverCleanupError) invalidIndexWording {
 	switch invalidErr.Code() {
 	case executor.CodeInvalidIndexOwnLeftover:
 		// A build code in the database refused fails the same way on every
@@ -1141,14 +1154,19 @@ func invalidIndexWordingFor(invalidErr *executor.InvalidIndexError, cleanup *dat
 				remedyRest:  ", or disable it, then apply again; its message is in the server log, and the next apply removes the leftover and rebuilds the index",
 			}
 		}
-		// A leftover the bound's statement timeout produced says so: the
-		// retry rebuilds under the same bound, so the operator's step is to
-		// raise it, and the budget the verdict carries is that bound.
-		var budgetErr *executor.BudgetError
-		if errors.As(invalidErr.Build, &budgetErr) && budgetErr.Cause == executor.CauseStatement {
+		// A leftover the bound's statement timeout produced says so, and the
+		// budget the verdict carries is that bound. Once the engine has
+		// dropped the leftover, or tried to, the build is refused and the
+		// operator raises the bound before re-running. A leftover the
+		// engine did not touch, on a partition the bound ended, is the
+		// retry's to recover, so the retry wording stays.
+		if budget, ranPast := ownLeftoverBound(invalidErr, cleanup); ranPast {
+			if cleanup != nil {
+				return boundOverrunIndexWording(invalidErr, budget, cleanup)
+			}
 			return invalidIndexWording{
 				causeBefore: "this build left its own invalid index ",
-				causeAfter:  fmt.Sprintf(" on the target after running past %s (%s)", concurrentIndexBoundOption, budgetErr.Budget),
+				causeAfter:  fmt.Sprintf(" on the target after running past %s (%s)", concurrentIndexBoundOption, budget),
 				lead:        invalidIndexRetryRemovesLead,
 				remedyRest: fmt.Sprintf(" and rebuilds the index under the same bound, so raise %s first; drop it yourself only if the retries are exhausted",
 					concurrentIndexBoundOption),
@@ -1219,18 +1237,44 @@ func invalidIndexWordingFor(invalidErr *executor.InvalidIndexError, cleanup *dat
 // rows: duplicate values under a unique index, or a value an index
 // expression cannot take. A rerun meets the same rows, so the rows come
 // first. The server's error is not rendered, since it quotes the offending
-// values; its SQLSTATE is. What the cause says of the build's invalid
-// leftover follows what the engine did with it, because the leftover still
-// checks every write: a unique one rejects writes the live schema allows
-// until it is gone.
-func dataFaultIndexWording(invalidErr *executor.InvalidIndexError, cleanup *dataFaultIndexCleanupError) invalidIndexWording {
+// values; its SQLSTATE is. A unique leftover rejects writes the live schema
+// allows until it is gone.
+func dataFaultIndexWording(invalidErr *executor.InvalidIndexError, cleanup *ownLeftoverCleanupError) invalidIndexWording {
+	return ownLeftoverWording(invalidErr, cleanup, ownLeftoverFix{failure: " was not built: " + dataFaultRows(invalidErr.Build), lead: "correct the rows"})
+}
+
+// boundOverrunIndexWording words a build the bound's statement timeout
+// ended. A rerun under the same bound runs past it again, so raising the
+// bound comes first, and the cause says what the engine did with the
+// invalid index the build left.
+func boundOverrunIndexWording(invalidErr *executor.InvalidIndexError, budget time.Duration, cleanup *ownLeftoverCleanupError) invalidIndexWording {
+	return ownLeftoverWording(invalidErr, cleanup, ownLeftoverFix{
+		failure: fmt.Sprintf(" was not built within %s (%s)", concurrentIndexBoundOption, budget),
+		lead:    "raise " + concurrentIndexBoundOption,
+	})
+}
+
+// ownLeftoverFix is what a refused build ran into and the operator's step
+// before a rerun: the rows to correct, or the bound to raise. failure is the
+// cause's text after the index name.
+type ownLeftoverFix struct {
+	failure string
+	lead    string
+}
+
+// ownLeftoverWording words a build the engine refused after it dropped, or
+// tried to drop, the invalid index the build left. What the cause says of
+// that leftover follows what the engine did with it, because the leftover
+// still checks every write until it is gone.
+func ownLeftoverWording(invalidErr *executor.InvalidIndexError, cleanup *ownLeftoverCleanupError, fix ownLeftoverFix) invalidIndexWording {
 	w := invalidIndexWording{
 		causeBefore: "index ",
-		causeAfter:  " was not built: " + dataFaultRows(invalidErr.Build),
-		lead:        "correct the rows",
+		causeAfter:  fix.failure,
+		lead:        fix.lead,
 		remedyRest:  ", then re-run",
 		namesTable:  cleanup != nil && cleanup.onPartition,
 	}
+	thenFix := ", then " + fix.lead + " and re-run"
 	const rerunRemoves = ", then re-run; the rerun removes the invalid index once it proves no build holds it"
 	const operatorDrops = "an operator must drop it"
 	switch {
@@ -1240,8 +1284,7 @@ func dataFaultIndexWording(invalidErr *executor.InvalidIndexError, cleanup *data
 		// claims neither and names what is left.
 		w.causeAfter += ", and invalid indexes the server refuses to drop concurrently stay quarantined"
 		w.lead = "an operator must drop them"
-		w.remedyRest = fmt.Sprintf(", named %s (see the PostgreSQL invalid-index recovery guidance), then correct the rows and re-run",
-			quarantinedNames(cleanup.skipped))
+		w.remedyRest = fmt.Sprintf(", named %s (see the PostgreSQL invalid-index recovery guidance)", quarantinedNames(cleanup.skipped)) + thenFix
 	case cleanup != nil && cleanup.cleaned && len(cleanup.skipped) > 0:
 		// pg-sprite quarantines this build's leftover only once it proves it
 		// droppable, and then drops it, so a sweep that dropped nothing found
@@ -1249,8 +1292,8 @@ func dataFaultIndexWording(invalidErr *executor.InvalidIndexError, cleanup *data
 		// the cause names only that.
 		w.causeAfter += ", and older invalid indexes stay quarantined"
 		w.lead = "an operator must drop them"
-		w.remedyRest = fmt.Sprintf(", named %s, since the server refuses to drop them concurrently (see the PostgreSQL invalid-index recovery guidance), then correct the rows and re-run",
-			quarantinedNames(cleanup.skipped))
+		w.remedyRest = fmt.Sprintf(", named %s, since the server refuses to drop them concurrently (see the PostgreSQL invalid-index recovery guidance)",
+			quarantinedNames(cleanup.skipped)) + thenFix
 	case cleanup != nil && cleanup.cleaned && len(cleanup.dropped) > 0:
 		w.causeAfter += ", and its invalid leftover was dropped"
 	case cleanup != nil && cleanup.cleaned:
@@ -1269,14 +1312,14 @@ func dataFaultIndexWording(invalidErr *executor.InvalidIndexError, cleanup *data
 		// it holds now.
 		w.causeAfter += ", and its invalid leftover " + leftoverStillChecks(invalidErr.Build)
 		w.lead = operatorDrops
-		w.remedyRest = fmt.Sprintf(", named %s.%s (see the PostgreSQL invalid-index recovery guidance), then correct the rows and re-run",
-			quoteName(cleanup.existing.Schema), quoteName(cleanup.existing.Index))
+		w.remedyRest = fmt.Sprintf(", named %s.%s (see the PostgreSQL invalid-index recovery guidance)",
+			quoteName(cleanup.existing.Schema), quoteName(cleanup.existing.Index)) + thenFix
 	case cleanup != nil:
 		// The drop failed without saying where the leftover is: it may
 		// still hold the name, or the drop may have quarantined it first.
 		w.causeAfter += ", and its invalid leftover " + leftoverStillChecks(invalidErr.Build)
 		w.lead = operatorDrops
-		w.remedyRest = ", under this name or a pgsprite_abandoned_<oid> name (see the PostgreSQL invalid-index recovery guidance), then correct the rows and re-run"
+		w.remedyRest = ", under this name or a pgsprite_abandoned_<oid> name (see the PostgreSQL invalid-index recovery guidance)" + thenFix
 	case errors.Is(invalidErr.Cleanup, executor.ErrBuildLeftInvalidIndex):
 		w.causeAfter += ", and its invalid leftover " + leftoverStillChecks(invalidErr.Build)
 		w.remedyRest = rerunRemoves
@@ -1649,12 +1692,18 @@ func refusalForCause(err error, table string) *refusal {
 	// nested cause can never shadow the verdict. Only the permanent members
 	// of the family refuse: the name is occupied on another table, or by an
 	// index the server will not drop concurrently, so retrying unchanged
-	// reproduces the verdict. Every other member is operational.
+	// reproduces the verdict. A build the bound ended refuses too once the
+	// engine has dealt with its leftover: the retry would rebuild under the
+	// same bound and run past it again. Every other member is operational.
 	var invalidErr *executor.InvalidIndexError
 	if errors.As(err, &invalidErr) {
+		cleanup := ownLeftoverCleanupOf(err, invalidErr)
 		r, _ := refusalForOutcome(invalidErr.Code(), table)
+		if r == nil && boundOverrunCleanedUp(invalidErr, cleanup) {
+			r = &refusal{reason: "concurrent-index-bound-exceeded"}
+		}
 		if r != nil {
-			r.cause, r.remedy = invalidIndexAdvice(invalidErr, dataFaultIndexCleanupOf(err, invalidErr), sequenceStepClause(err))
+			r.cause, r.remedy = invalidIndexAdvice(invalidErr, cleanup, sequenceStepClause(err))
 		}
 		return r
 	}
@@ -3170,7 +3219,7 @@ func buildIndexConcurrently(ctx context.Context, pool *pgxpool.Pool, change nati
 	if cleanupErr := cleanupCancelledConcurrentIndex(ctx, pool, change, err, logger); cleanupErr != nil {
 		return cleanupErr
 	}
-	err = cleanupDataFaultIndex(ctx, pool, change, err, logger)
+	err = cleanupRefusedBuildIndex(ctx, pool, change, err, logger)
 	var invalidErr *executor.InvalidIndexError
 	if !errors.As(err, &invalidErr) || !abandonedBeforeBuild(invalidErr) {
 		return fmt.Errorf("build PostgreSQL index concurrently on table %q: %w", change.table,
@@ -3204,7 +3253,11 @@ func buildIndexConcurrently(ctx context.Context, pool *pgxpool.Pool, change nati
 		if cleanupErr := cleanupCancelledConcurrentIndex(ctx, pool, change, err, logger); cleanupErr != nil {
 			return cleanupErr
 		}
-		err = cleanupDataFaultIndex(ctx, pool, change, err, logger)
+		if recoveryRanPastBound(ctx, recoveryCtx) {
+			err = refuseRecoveryPastBound(ctx, pool, change, err, logger)
+		} else {
+			err = cleanupRefusedBuildIndex(ctx, pool, change, err, logger)
+		}
 		return fmt.Errorf("rebuild PostgreSQL index concurrently on table %q: %w", change.table,
 			&indexRecoveryError{verdict: invalidErr, err: err})
 	}
@@ -3213,6 +3266,50 @@ func buildIndexConcurrently(ctx context.Context, pool *pgxpool.Pool, change nati
 		"index_schema", invalidErr.Schema, "index", invalidErr.Index,
 		"dropped", len(report.Dropped), "skipped", len(report.Skipped), "duration", report.Duration)
 	return nil
+}
+
+// recoveryRanPastBound reports whether the recovery's own deadline, the
+// configured bound, ended it while the apply that started it was still live.
+// The recovery runs caller-owned, with no server statement timer, so the
+// deadline is the only sign the bound was spent: the executor reports the
+// end as the caller's cancellation, not as a statement budget verdict.
+func recoveryRanPastBound(ctx, recoveryCtx context.Context) bool {
+	return errors.Is(recoveryCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+}
+
+// refuseRecoveryPastBound turns a recovery the bound ended into a refusal
+// that names the option, since a retry would rebuild under the same bound
+// and run past it again. The invalid index the rebuild left is dropped first,
+// the proven way, but only when pg-sprite proved it the rebuild's own; any
+// other invalid-index verdict is left to be decided by its own code. A
+// recovery the bound ended with no verdict, such as during its drops, is
+// refused as a bound overrun that left nothing.
+func refuseRecoveryPastBound(ctx context.Context, pool *pgxpool.Pool, change nativeApply, err error, logger *slog.Logger) error {
+	var invalidErr *executor.InvalidIndexError
+	if !errors.As(err, &invalidErr) {
+		logger.Warn("PostgreSQL concurrent index recovery ran past its bound before the rebuild left an index; refusing so the operator raises the bound",
+			"namespace", change.namespace, "table", change.table, "bound", change.concurrentIndexMaxDuration, "error", err)
+		return &concurrentIndexBoundError{bound: change.concurrentIndexMaxDuration, err: err}
+	}
+	if !recoveryLeftOwnIndex(change, invalidErr) {
+		logger.Warn("PostgreSQL concurrent index recovery ran past its bound, and the invalid index under the name is not proven the rebuild's own; leaving it for its verdict to decide",
+			"namespace", change.namespace, "table", change.table,
+			"index_schema", invalidErr.Schema, "index", invalidErr.Index, "verdict", invalidErr.Code(), "error", err)
+		return err
+	}
+	outcome := dropOwnLeftoverIndex(ctx, pool, change, change.sql, invalidErr, err, "", ranPastBound, logger)
+	if cleanup := ownLeftoverCleanupOf(outcome, invalidErr); cleanup != nil {
+		cleanup.recoveryBound = change.concurrentIndexMaxDuration
+	}
+	return outcome
+}
+
+// recoveryLeftOwnIndex reports whether pg-sprite proved the invalid index
+// under the name is the one the recovery's rebuild left on the target table.
+func recoveryLeftOwnIndex(change nativeApply, invalidErr *executor.InvalidIndexError) bool {
+	return invalidErr.Code() == executor.CodeInvalidIndexOwnLeftover &&
+		errors.Is(invalidErr.Cleanup, executor.ErrBuildLeftInvalidIndex) &&
+		invalidErr.Table == change.table
 }
 
 func cleanupCancelledConcurrentIndex(ctx context.Context, pool *pgxpool.Pool, change nativeApply, buildErr error, logger *slog.Logger) error {
@@ -3264,24 +3361,39 @@ func cleanupCancelledConcurrentIndex(ctx context.Context, pool *pgxpool.Pool, ch
 	return outcome
 }
 
-// cleanupDataFaultIndex removes the invalid index a build left when it failed
-// on the table's rows. PostgreSQL keeps maintaining that index on every
-// write, so a unique one goes on rejecting writes that duplicate its key, a
-// rule the live schema does not declare, and a rerun cannot succeed until
-// the rows are corrected anyway. The drop is pg-sprite's proven one: under
-// the table's lock it re-verifies the entry by identity as an abandoned
-// invalid index before it drops it concurrently, so it never removes another
-// actor's index. It runs detached from the apply, whose bound the failed
-// build may have spent, under its own bound. The returned error is buildErr
-// with what the cleanup did recorded beside its verdict; buildErr comes back
-// unchanged when it is not a data fault that left this build's own index.
-func cleanupDataFaultIndex(ctx context.Context, pool *pgxpool.Pool, change nativeApply, buildErr error, logger *slog.Logger) error {
+// cleanupRefusedBuildIndex removes the invalid index a build left when the
+// build is refused: it failed on the table's rows, or the bound's statement
+// timeout ended it. PostgreSQL keeps maintaining that index on every write,
+// so a unique one goes on rejecting writes that duplicate its key, a rule
+// the live schema does not declare, and a rerun cannot succeed until the
+// rows are corrected or the bound raised anyway. The drop is pg-sprite's
+// proven one: under the table's lock it re-verifies the entry by identity as
+// an abandoned invalid index before it drops it concurrently, so it never
+// removes another actor's index. It runs detached from the apply, whose
+// bound the failed build may have spent, under its own bound. The returned
+// error is buildErr with what the cleanup did recorded beside its verdict;
+// buildErr comes back unchanged when it is neither failure or the leftover
+// is not proven this build's own.
+func cleanupRefusedBuildIndex(ctx context.Context, pool *pgxpool.Pool, change nativeApply, buildErr error, logger *slog.Logger) error {
 	var invalidErr *executor.InvalidIndexError
-	if !errors.As(buildErr, &invalidErr) || !dataFaultLeftOwnIndex(change, invalidErr) {
+	if !errors.As(buildErr, &invalidErr) {
 		return buildErr
 	}
-	return dropDataFaultIndex(ctx, pool, change, change.sql, invalidErr, buildErr, "", logger)
+	if dataFaultLeftOwnIndex(change, invalidErr) {
+		return dropOwnLeftoverIndex(ctx, pool, change, change.sql, invalidErr, buildErr, "", failedOnRows, logger)
+	}
+	if boundOverrunLeftOwnIndex(change, invalidErr) {
+		return dropOwnLeftoverIndex(ctx, pool, change, change.sql, invalidErr, buildErr, "", ranPastBound, logger)
+	}
+	return buildErr
 }
+
+// The failures a refused build's leftover is dropped after, as the drop's
+// logs name them.
+const (
+	failedOnRows = "failing on the table's rows"
+	ranPastBound = "running past its bound"
+)
 
 // cleanupPartitionDataFaultIndex removes the invalid index a partitioned
 // index build left on one leaf partition when that leaf's build failed on its
@@ -3303,9 +3415,9 @@ func cleanupPartitionDataFaultIndex(ctx context.Context, pool *pgxpool.Pool, cha
 		logger.Error("PostgreSQL could not make the drop statement for the invalid index a partition's build left after failing on its rows; it stays on the partition under its own name for an operator to drop",
 			"namespace", change.namespace, "table", change.table,
 			"partition", invalidErr.Table, "index_schema", invalidErr.Schema, "index", invalidErr.Index, "error", err)
-		return &dataFaultIndexCleanupError{err: buildErr, verdict: invalidErr, existing: invalidErr, onPartition: true}
+		return &ownLeftoverCleanupError{err: buildErr, verdict: invalidErr, existing: invalidErr, onPartition: true}
 	}
-	return dropDataFaultIndex(ctx, pool, change, leafSQL, invalidErr, buildErr, invalidErr.Table, logger)
+	return dropOwnLeftoverIndex(ctx, pool, change, leafSQL, invalidErr, buildErr, invalidErr.Table, failedOnRows, logger)
 }
 
 // dataFaultLeftPartitionIndex reports whether a leaf partition's build failed
@@ -3317,15 +3429,16 @@ func dataFaultLeftPartitionIndex(invalidErr *executor.InvalidIndexError) bool {
 		invalidErr.Table != ""
 }
 
-// dropDataFaultIndex runs pg-sprite's proven drop of the invalid index
+// dropOwnLeftoverIndex runs pg-sprite's proven drop of the invalid index
 // invalidErr names with dropSQL, the build statement that created it, and
 // records what the drop did beside buildErr. partition names the leaf
-// partition the leftover sits on, and is empty for a plain table's.
-func dropDataFaultIndex(ctx context.Context, pool *pgxpool.Pool, change nativeApply, dropSQL string, invalidErr *executor.InvalidIndexError, buildErr error, partition string, logger *slog.Logger) error {
+// partition the leftover sits on, and is empty for a plain table's; failure
+// is what the build ran into, as the logs name it.
+func dropOwnLeftoverIndex(ctx context.Context, pool *pgxpool.Pool, change nativeApply, dropSQL string, invalidErr *executor.InvalidIndexError, buildErr error, partition, failure string, logger *slog.Logger) error {
 	if partition != "" {
 		logger = logger.With("partition", partition)
 	}
-	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dataFaultIndexCleanupBound)
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ownLeftoverCleanupBound)
 	defer cancel()
 	report, cleanupErr := concurrentIndex.drop(cleanupCtx, pool, dropSQL,
 		executor.ConcurrentBudget{CallerOwned: true})
@@ -3334,39 +3447,39 @@ func dropDataFaultIndex(ctx context.Context, pool *pgxpool.Pool, change nativeAp
 		// entry under its quarantine name; that is where it still checks
 		// writes. A failure typed without an index leaves where it is
 		// uncertain.
-		outcome := &dataFaultIndexCleanupError{err: buildErr, verdict: invalidErr, onPartition: partition != ""}
+		outcome := &ownLeftoverCleanupError{err: buildErr, verdict: invalidErr, onPartition: partition != ""}
 		var cleanupVerdict *executor.InvalidIndexError
 		if errors.As(cleanupErr, &cleanupVerdict) {
 			outcome.existing = cleanupVerdict
-			logger.Error("PostgreSQL could not remove the invalid index a concurrent build left after failing on the table's rows; it still checks every write",
+			logger.Error("PostgreSQL could not remove the invalid index a concurrent build left after "+failure+"; it still checks every write",
 				"namespace", change.namespace, "table", change.table,
 				"index_schema", cleanupVerdict.Schema, "index", cleanupVerdict.Index,
 				"build_index", invalidErr.Index, "error", cleanupErr)
 			return outcome
 		}
-		logger.Error("PostgreSQL could not remove the invalid index a concurrent build left after failing on the table's rows; it still checks every write under its name or a pgsprite_abandoned_<oid> name",
+		logger.Error("PostgreSQL could not remove the invalid index a concurrent build left after "+failure+"; it still checks every write under its name or a pgsprite_abandoned_<oid> name",
 			"namespace", change.namespace, "table", change.table,
 			"index_schema", invalidErr.Schema, "index", invalidErr.Index, "error", cleanupErr)
 		return outcome
 	}
 	switch {
 	case len(report.Skipped) > 0:
-		logger.Warn("PostgreSQL left quarantined invalid indexes on the table after a concurrent build failed on the table's rows; the server refuses to drop them concurrently and they still check every write",
+		logger.Warn("PostgreSQL left quarantined invalid indexes on the table after a concurrent build stopped "+failure+"; the server refuses to drop them concurrently and they still check every write",
 			"namespace", change.namespace, "table", change.table,
 			"index_schema", invalidErr.Schema, "index", invalidErr.Index,
 			"quarantined", quarantinedNames(report.Skipped),
 			"dropped", len(report.Dropped), "skipped", len(report.Skipped), "duration", report.Duration)
 	case len(report.Dropped) > 0:
-		logger.Info("PostgreSQL removed the invalid index a concurrent build left after failing on the table's rows",
+		logger.Info("PostgreSQL removed the invalid index a concurrent build left after "+failure,
 			"namespace", change.namespace, "table", change.table,
 			"index_schema", invalidErr.Schema, "index", invalidErr.Index,
 			"dropped", len(report.Dropped), "duration", report.Duration)
 	default:
-		logger.Info("PostgreSQL found the invalid index a concurrent build left after failing on the table's rows already gone",
+		logger.Info("PostgreSQL found the invalid index a concurrent build left after "+failure+" already gone",
 			"namespace", change.namespace, "table", change.table,
 			"index_schema", invalidErr.Schema, "index", invalidErr.Index, "duration", report.Duration)
 	}
-	return &dataFaultIndexCleanupError{err: buildErr, verdict: invalidErr, cleaned: true, dropped: report.Dropped, skipped: report.Skipped, onPartition: partition != ""}
+	return &ownLeftoverCleanupError{err: buildErr, verdict: invalidErr, cleaned: true, dropped: report.Dropped, skipped: report.Skipped, onPartition: partition != ""}
 }
 
 // dataFaultLeftOwnIndex reports whether a build failed on the table's rows
@@ -3378,37 +3491,84 @@ func dataFaultLeftOwnIndex(change nativeApply, invalidErr *executor.InvalidIndex
 		invalidErr.Table == change.table
 }
 
-// dataFaultIndexCleanupError records what the engine did with the invalid
-// index a build left when it failed on the table's rows, beside the build's
+// ownLeftoverCleanupError records what the engine did with the invalid
+// index a refused build left, beside the build's
 // own error, which stays the outcome and stays reachable to errors.As. When
 // the cleanup ran to completion, dropped and skipped are the executor's own
 // account of it, and the detail claims no more than they prove; a cleanup
 // that failed leaves cleaned false and the leftover named as still in place,
 // under existing when the failure said where it is.
-type dataFaultIndexCleanupError struct {
+type ownLeftoverCleanupError struct {
 	// onPartition marks a leftover on one leaf partition of a partitioned
 	// table, which the detail names because that partition holds the rows
 	// to correct.
 	onPartition bool
-	err         error
-	verdict     *executor.InvalidIndexError
-	existing    *executor.InvalidIndexError
-	cleaned     bool
-	dropped     []executor.DroppedIndex
-	skipped     []executor.QuarantinedIndex
+	// recoveryBound is the bound a caller-owned recovery's own deadline
+	// enforced when that deadline ended the rebuild, and zero otherwise; the
+	// verdict carries no statement budget to say so.
+	recoveryBound time.Duration
+	err           error
+	verdict       *executor.InvalidIndexError
+	existing      *executor.InvalidIndexError
+	cleaned       bool
+	dropped       []executor.DroppedIndex
+	skipped       []executor.QuarantinedIndex
 }
 
-func (e *dataFaultIndexCleanupError) Error() string { return e.err.Error() }
-func (e *dataFaultIndexCleanupError) Unwrap() error { return e.err }
+func (e *ownLeftoverCleanupError) Error() string { return e.err.Error() }
+func (e *ownLeftoverCleanupError) Unwrap() error { return e.err }
 
-// dataFaultIndexCleanupOf returns the cleanup recorded for verdict in err's
+// ownLeftoverCleanupOf returns the cleanup recorded for verdict in err's
 // chain, or nil when the engine ran none for it.
-func dataFaultIndexCleanupOf(err error, verdict *executor.InvalidIndexError) *dataFaultIndexCleanupError {
-	var cleanup *dataFaultIndexCleanupError
+func ownLeftoverCleanupOf(err error, verdict *executor.InvalidIndexError) *ownLeftoverCleanupError {
+	var cleanup *ownLeftoverCleanupError
 	if !errors.As(err, &cleanup) || cleanup.verdict != verdict {
 		return nil
 	}
 	return cleanup
+}
+
+// boundOverrunLeftOwnIndex reports whether the bound's statement timeout
+// ended the build and pg-sprite proved the invalid index under the name is
+// the one this build left on the target table.
+func boundOverrunLeftOwnIndex(change nativeApply, invalidErr *executor.InvalidIndexError) bool {
+	_, ranPast := boundEndedBuild(invalidErr.Build)
+	return ranPast && invalidErr.Code() == executor.CodeInvalidIndexOwnLeftover &&
+		errors.Is(invalidErr.Cleanup, executor.ErrBuildLeftInvalidIndex) &&
+		invalidErr.Table == change.table
+}
+
+// boundOverrunCleanedUp reports whether the verdict is a build the bound
+// ended whose leftover the engine dropped or tried to drop, which the apply
+// refuses rather than retries under the same bound.
+func boundOverrunCleanedUp(invalidErr *executor.InvalidIndexError, cleanup *ownLeftoverCleanupError) bool {
+	_, ranPast := ownLeftoverBound(invalidErr, cleanup)
+	return ranPast && cleanup != nil && invalidErr.Code() == executor.CodeInvalidIndexOwnLeftover
+}
+
+// ownLeftoverBound reports whether the bound ended the build whose leftover
+// the verdict names, with that bound: the served build's statement budget
+// verdict, or the recovery's own deadline, which ends a caller-owned rebuild
+// with no server timer to type the exhaustion.
+func ownLeftoverBound(invalidErr *executor.InvalidIndexError, cleanup *ownLeftoverCleanupError) (time.Duration, bool) {
+	if budget, ranPast := boundEndedBuild(invalidErr.Build); ranPast {
+		return budget, true
+	}
+	if cleanup != nil && cleanup.recoveryBound > 0 {
+		return cleanup.recoveryBound, true
+	}
+	return 0, false
+}
+
+// boundEndedBuild reports whether build is the bound's statement timeout
+// ending the build, with the bound the verdict carries. A lock budget
+// cannot be the bound's, since the build runs with lock_timeout disabled.
+func boundEndedBuild(build error) (time.Duration, bool) {
+	var budgetErr *executor.BudgetError
+	if errors.As(build, &budgetErr) && budgetErr.Cause == executor.CauseStatement {
+		return budgetErr.Budget, true
+	}
+	return 0, false
 }
 
 func cancelledBuildLeftOwnIndex(change nativeApply, err error, invalidErr *executor.InvalidIndexError) bool {
