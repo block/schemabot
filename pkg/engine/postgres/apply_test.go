@@ -3929,6 +3929,112 @@ func TestBuildIndexConcurrentlyNamesTheBoundThatEndedTheBuild(t *testing.T) {
 	}
 }
 
+// TestBuildIndexConcurrentlyRefusesARecoveryTheBoundEnded proves a recovery
+// rebuild that runs past the configured bound is refused with the option
+// named, rather than retried under the same bound. The recovery runs
+// caller-owned, so its own deadline ends it and the executor reports a
+// cancellation, not a statement budget verdict. The invalid index the
+// rebuild left is dropped only when pg-sprite proved it the rebuild's own.
+func TestBuildIndexConcurrentlyRefusesARecoveryTheBoundEnded(t *testing.T) {
+	const bound = 5 * time.Millisecond
+	abandoned := &executor.InvalidIndexError{Schema: "public", Index: "users_email_idx", Table: "users",
+		Cleanup: executor.ErrAbandonedInvalidIndex}
+	ownLeftover := &executor.InvalidIndexError{Schema: "public", Index: "users_email_idx", Table: "users",
+		Build: context.DeadlineExceeded, Cleanup: executor.ErrBuildLeftInvalidIndex}
+	require.Equal(t, executor.CodeInvalidIndexOwnLeftover, ownLeftover.Code(), "the scripted verdict must be a proven own leftover")
+	cases := []struct {
+		name         string
+		rebuild      error
+		drops        []dropScript
+		wantDrops    int
+		wantInDetail string
+	}{
+		{
+			name:         "the rebuild leaves its own invalid index",
+			rebuild:      ownLeftover,
+			drops:        []dropScript{droppedOneIndex},
+			wantDrops:    1,
+			wantInDetail: "postgres.concurrent_index_max_duration (5ms)",
+		},
+		{
+			name:         "the bound ends the recovery before it leaves an index",
+			rebuild:      fmt.Errorf("drop abandoned index: %w", context.DeadlineExceeded),
+			wantDrops:    0,
+			wantInDetail: "raise postgres.concurrent_index_max_duration and re-run",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := scriptConcurrentIndex(t, func() error { return abandoned }, func() error {
+				// The recovery's own deadline must have ended it, so real
+				// time must pass; overshooting is the safe direction.
+				time.Sleep(4 * bound)
+				return tc.rebuild
+			}, tc.drops...)
+
+			err := buildIndexConcurrently(t.Context(), nil, concurrentIndexChange(bound), newTestTracker(t), slog.New(slog.DiscardHandler))
+
+			require.Error(t, err)
+			require.Len(t, calls.rebuild, 1)
+			assert.Len(t, calls.drop, tc.wantDrops, "only a proven own leftover is dropped")
+			r := classifyRefusal(err, "users")
+			require.NotNil(t, r, "a recovery the bound ended is a refusal, not a retry")
+			assert.Equal(t, "concurrent-index-bound-exceeded", r.reason)
+			assert.Contains(t, r.detail, "postgres.concurrent_index_max_duration")
+			assert.Contains(t, r.detail, tc.wantInDetail)
+		})
+	}
+}
+
+// TestBuildIndexConcurrentlyLeavesAForeignVerdictTheBoundEndedToItsCode
+// proves a recovery the bound ended over an invalid index pg-sprite did not
+// prove the rebuild's own drops nothing, so a foreign index is never
+// removed on the strength of a timer.
+func TestBuildIndexConcurrentlyLeavesAForeignVerdictTheBoundEndedToItsCode(t *testing.T) {
+	const bound = 5 * time.Millisecond
+	abandoned := &executor.InvalidIndexError{Schema: "public", Index: "users_email_idx", Table: "users",
+		Cleanup: executor.ErrAbandonedInvalidIndex}
+	foreign := &executor.InvalidIndexError{Schema: "public", Index: "users_email_idx", Table: "users",
+		Build: context.DeadlineExceeded}
+	require.NotEqual(t, executor.CodeInvalidIndexOwnLeftover, foreign.Code())
+	calls := scriptConcurrentIndex(t, func() error { return abandoned }, func() error {
+		time.Sleep(4 * bound)
+		return foreign
+	})
+
+	err := buildIndexConcurrently(t.Context(), nil, concurrentIndexChange(bound), newTestTracker(t), slog.New(slog.DiscardHandler))
+
+	require.Error(t, err)
+	assert.Empty(t, calls.drop, "an index not proven the rebuild's own is never dropped")
+	var invalidErr *executor.InvalidIndexError
+	require.ErrorAs(t, err, &invalidErr)
+	assert.Same(t, foreign, invalidErr)
+}
+
+// TestBuildIndexConcurrentlyDoesNotBlameTheBoundForACancelledRecovery proves
+// a recovery that ends because the apply itself was cancelled is not refused
+// as a bound overrun: the bound was not what ended it.
+func TestBuildIndexConcurrentlyDoesNotBlameTheBoundForACancelledRecovery(t *testing.T) {
+	const bound = 3 * time.Hour
+	abandoned := &executor.InvalidIndexError{Schema: "public", Index: "users_email_idx", Table: "users",
+		Cleanup: executor.ErrAbandonedInvalidIndex}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	scriptConcurrentIndex(t, func() error { return abandoned }, func() error {
+		cancel()
+		return fmt.Errorf("rebuild: %w", context.Canceled)
+	})
+
+	err := buildIndexConcurrently(ctx, nil, concurrentIndexChange(bound), newTestTracker(t), slog.New(slog.DiscardHandler))
+
+	require.Error(t, err)
+	var boundErr *concurrentIndexBoundError
+	assert.False(t, errors.As(err, &boundErr), "a cancelled recovery must not name the bound")
+	if r := classifyRefusal(err, "users"); r != nil {
+		assert.NotEqual(t, "concurrent-index-bound-exceeded", r.reason)
+	}
+}
+
 // TestNameConcurrentIndexBoundWrapsOnlyTheBoundsOwnVerdict pins which build
 // failures get the option named: the statement budget verdict is the bound's
 // statement_timeout firing and is wrapped with the verdict still reachable,

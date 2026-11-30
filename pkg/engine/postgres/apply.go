@@ -1155,7 +1155,7 @@ func invalidIndexWordingFor(invalidErr *executor.InvalidIndexError, cleanup *own
 		// operator raises the bound before re-running. A leftover the
 		// engine did not touch, on a partition the bound ended, is the
 		// retry's to recover, so the retry wording stays.
-		if budget, ranPast := boundEndedBuild(invalidErr.Build); ranPast {
+		if budget, ranPast := ownLeftoverBound(invalidErr, cleanup); ranPast {
 			if cleanup != nil {
 				return boundOverrunIndexWording(invalidErr, budget, cleanup)
 			}
@@ -3204,7 +3204,11 @@ func buildIndexConcurrently(ctx context.Context, pool *pgxpool.Pool, change nati
 		if cleanupErr := cleanupCancelledConcurrentIndex(ctx, pool, change, err, logger); cleanupErr != nil {
 			return cleanupErr
 		}
-		err = cleanupRefusedBuildIndex(ctx, pool, change, err, logger)
+		if recoveryRanPastBound(ctx, recoveryCtx) {
+			err = refuseRecoveryPastBound(ctx, pool, change, err, logger)
+		} else {
+			err = cleanupRefusedBuildIndex(ctx, pool, change, err, logger)
+		}
 		return fmt.Errorf("rebuild PostgreSQL index concurrently on table %q: %w", change.table,
 			&indexRecoveryError{verdict: invalidErr, err: err})
 	}
@@ -3213,6 +3217,50 @@ func buildIndexConcurrently(ctx context.Context, pool *pgxpool.Pool, change nati
 		"index_schema", invalidErr.Schema, "index", invalidErr.Index,
 		"dropped", len(report.Dropped), "skipped", len(report.Skipped), "duration", report.Duration)
 	return nil
+}
+
+// recoveryRanPastBound reports whether the recovery's own deadline, the
+// configured bound, ended it while the apply that started it was still live.
+// The recovery runs caller-owned, with no server statement timer, so the
+// deadline is the only sign the bound was spent: the executor reports the
+// end as the caller's cancellation, not as a statement budget verdict.
+func recoveryRanPastBound(ctx, recoveryCtx context.Context) bool {
+	return errors.Is(recoveryCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+}
+
+// refuseRecoveryPastBound turns a recovery the bound ended into a refusal
+// that names the option, since a retry would rebuild under the same bound
+// and run past it again. The invalid index the rebuild left is dropped first,
+// the proven way, but only when pg-sprite proved it the rebuild's own; any
+// other invalid-index verdict is left to be decided by its own code. A
+// recovery the bound ended with no verdict, such as during its drops, is
+// refused as a bound overrun that left nothing.
+func refuseRecoveryPastBound(ctx context.Context, pool *pgxpool.Pool, change nativeApply, err error, logger *slog.Logger) error {
+	var invalidErr *executor.InvalidIndexError
+	if !errors.As(err, &invalidErr) {
+		logger.Warn("PostgreSQL concurrent index recovery ran past its bound before the rebuild left an index; refusing so the operator raises the bound",
+			"namespace", change.namespace, "table", change.table, "bound", change.concurrentIndexMaxDuration, "error", err)
+		return &concurrentIndexBoundError{bound: change.concurrentIndexMaxDuration, err: err}
+	}
+	if !recoveryLeftOwnIndex(change, invalidErr) {
+		logger.Warn("PostgreSQL concurrent index recovery ran past its bound, and the invalid index under the name is not proven the rebuild's own; leaving it for its verdict to decide",
+			"namespace", change.namespace, "table", change.table,
+			"index_schema", invalidErr.Schema, "index", invalidErr.Index, "verdict", invalidErr.Code(), "error", err)
+		return err
+	}
+	outcome := dropOwnLeftoverIndex(ctx, pool, change, change.sql, invalidErr, err, "", ranPastBound, logger)
+	if cleanup := ownLeftoverCleanupOf(outcome, invalidErr); cleanup != nil {
+		cleanup.recoveryBound = change.concurrentIndexMaxDuration
+	}
+	return outcome
+}
+
+// recoveryLeftOwnIndex reports whether pg-sprite proved the invalid index
+// under the name is the one the recovery's rebuild left on the target table.
+func recoveryLeftOwnIndex(change nativeApply, invalidErr *executor.InvalidIndexError) bool {
+	return invalidErr.Code() == executor.CodeInvalidIndexOwnLeftover &&
+		errors.Is(invalidErr.Cleanup, executor.ErrBuildLeftInvalidIndex) &&
+		invalidErr.Table == change.table
 }
 
 func cleanupCancelledConcurrentIndex(ctx context.Context, pool *pgxpool.Pool, change nativeApply, buildErr error, logger *slog.Logger) error {
@@ -3406,12 +3454,16 @@ type ownLeftoverCleanupError struct {
 	// table, which the detail names because that partition holds the rows
 	// to correct.
 	onPartition bool
-	err         error
-	verdict     *executor.InvalidIndexError
-	existing    *executor.InvalidIndexError
-	cleaned     bool
-	dropped     []executor.DroppedIndex
-	skipped     []executor.QuarantinedIndex
+	// recoveryBound is the bound a caller-owned recovery's own deadline
+	// enforced when that deadline ended the rebuild, and zero otherwise; the
+	// verdict carries no statement budget to say so.
+	recoveryBound time.Duration
+	err           error
+	verdict       *executor.InvalidIndexError
+	existing      *executor.InvalidIndexError
+	cleaned       bool
+	dropped       []executor.DroppedIndex
+	skipped       []executor.QuarantinedIndex
 }
 
 func (e *ownLeftoverCleanupError) Error() string { return e.err.Error() }
@@ -3441,8 +3493,22 @@ func boundOverrunLeftOwnIndex(change nativeApply, invalidErr *executor.InvalidIn
 // ended whose leftover the engine dropped or tried to drop, which the apply
 // refuses rather than retries under the same bound.
 func boundOverrunCleanedUp(invalidErr *executor.InvalidIndexError, cleanup *ownLeftoverCleanupError) bool {
-	_, ranPast := boundEndedBuild(invalidErr.Build)
+	_, ranPast := ownLeftoverBound(invalidErr, cleanup)
 	return ranPast && cleanup != nil && invalidErr.Code() == executor.CodeInvalidIndexOwnLeftover
+}
+
+// ownLeftoverBound reports whether the bound ended the build whose leftover
+// the verdict names, with that bound: the served build's statement budget
+// verdict, or the recovery's own deadline, which ends a caller-owned rebuild
+// with no server timer to type the exhaustion.
+func ownLeftoverBound(invalidErr *executor.InvalidIndexError, cleanup *ownLeftoverCleanupError) (time.Duration, bool) {
+	if budget, ranPast := boundEndedBuild(invalidErr.Build); ranPast {
+		return budget, true
+	}
+	if cleanup != nil && cleanup.recoveryBound > 0 {
+		return cleanup.recoveryBound, true
+	}
+	return 0, false
 }
 
 // boundEndedBuild reports whether build is the bound's statement timeout
