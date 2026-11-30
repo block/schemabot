@@ -337,7 +337,7 @@ func yamlKeys(typ reflect.Type) map[string]bool {
 func TestApplyProjectProfileFailsClosedForAProfileThisMachineLacks(t *testing.T) {
 	useCLIProfiles(t, "default_profile: petstore\nprofiles:\n  petstore:\n    endpoint: http://localhost:13370\n")
 	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "schemabot.yaml"), []byte("database: shop\ntype: mysql\nprofile: schemabot-sample-other\n"), 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "schemabot.yaml"), []byte("database: shop\ntype: postgres\nprofile: schemabot-sample-other\n"), 0600))
 	cfg, err := LoadCLIConfig(dir)
 	require.NoError(t, err)
 
@@ -350,7 +350,7 @@ func TestApplyProjectProfileFailsClosedForAProfileThisMachineLacks(t *testing.T)
 	configPath := filepath.Join(dir, "schemabot.yaml")
 	assert.Contains(t, err.Error(), `profile "schemabot-sample-other"`)
 	assert.Contains(t, err.Error(), configPath)
-	assert.Contains(t, err.Error(), "Pass --profile to use one you have, or rerun `schemabot init --sample -s "+dir+"` to set up the sample here")
+	assert.Contains(t, err.Error(), "Pass --profile to use one you have, or rerun `schemabot init --sample --type postgres -s "+dir+"` to set up the sample here")
 
 	err = (&Globals{}).SelectProjectProfile(dir)
 	require.ErrorContains(t, err, `profile "schemabot-sample-other"`)

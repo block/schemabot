@@ -119,7 +119,7 @@ func (cmd *InitCmd) Run(ctx context.Context, g *Globals) error {
 	}
 	display := *result
 	display.SchemaDir = cmd.SchemaDir
-	selected, err := cmd.nextPlanProfile(result.Profile)
+	selected, err := cmd.nextPlanProfile(result.SchemaDir, result.Profile)
 	if err != nil {
 		return err
 	}
@@ -357,13 +357,20 @@ func (cmd *InitCmd) recordProfile(dir, profile string) (previous string, err err
 }
 
 // nextPlanProfile is the profile the plan init prints would select without
-// --profile. A sample project's schemabot.yaml names its profile, since the
-// sample belongs to this machine, so only SCHEMABOT_PROFILE can select
-// another. Any other project's schemabot.yaml is shared with a team and names
-// no profile, so the default profile selects.
-func (cmd *InitCmd) nextPlanProfile(saved string) (string, error) {
-	if cmd.Sample {
-		selected, _ := projectProfile("", &CLIConfig{Profile: saved})
+// --profile, in plan's order: SCHEMABOT_PROFILE, then the profile dir's
+// schemabot.yaml names, then the default profile. A sample's schemabot.yaml
+// names saved, the profile init just registered. Any other project's file is
+// read as init left it, since a reused file can still name a profile.
+func (cmd *InitCmd) nextPlanProfile(dir, saved string) (string, error) {
+	project := &CLIConfig{Profile: saved}
+	if !cmd.Sample {
+		loaded, err := LoadCLIConfig(dir)
+		if err != nil {
+			return "", fmt.Errorf("load schemabot.yaml after initialization: %w", err)
+		}
+		project = loaded
+	}
+	if selected, _ := projectProfile("", project); selected != "" {
 		return selected, nil
 	}
 	cfg, err := client.LoadConfig()

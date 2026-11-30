@@ -130,11 +130,6 @@ func main() {
 	cli.Commit = commit
 	cli.Date = date
 
-	// Record the routing flags as typed, before a local runtime replaces the
-	// endpoint below, so hints that send the operator back to this server
-	// reach it again when pasted.
-	cliname.SetRoute(cli.RouteFlags()...)
-
 	// Authenticate every API request with the resolved Bearer token, renewing an
 	// expired cached token first. Empty when no token is configured, which is
 	// correct against a server with auth off.
@@ -145,11 +140,9 @@ func main() {
 	// A plan or apply takes its profile from its directory's schemabot.yaml
 	// before any of that resolves, so the runtime, the token, and the
 	// endpoint all belong to the same profile.
-	if dir, ok := projectSchemaDir(ctx.Command(), &cli); ok {
-		if err := cli.SelectProjectProfile(dir); err != nil {
-			reportFailure(os.Stdout, jsonOutputRequested(ctx), templates.ANSIRed, err)
-			os.Exit(1)
-		}
+	if err := selectProfileAndRoute(ctx.Command(), &cli); err != nil {
+		reportFailure(os.Stdout, jsonOutputRequested(ctx), templates.ANSIRed, err)
+		os.Exit(1)
 	}
 	var localEndpoint string
 	if !strings.HasPrefix(ctx.Command(), "local ") && ctx.Command() != "init" {
@@ -313,6 +306,23 @@ func writeJSONError(w io.Writer, err error) {
 }
 
 // Only commands that use the schema API may implicitly start a selected runtime.
+// selectProfileAndRoute selects the profile a plan or apply takes from its
+// directory's schemabot.yaml, then records the routing flags. Recording them
+// after the selection gives hints such as progress or unlock the project's
+// profile, since those commands do not read schemabot.yaml. It runs before a
+// local runtime replaces the endpoint, so a pasted hint reaches this server.
+func selectProfileAndRoute(command string, cli *CLI) error {
+	if dir, ok := projectSchemaDir(command, cli); ok {
+		// The error is the operator's whole message: it names the file,
+		// the profile, and the fix.
+		if err := cli.SelectProjectProfile(dir); err != nil {
+			return err
+		}
+	}
+	cliname.SetRoute(cli.RouteFlags()...)
+	return nil
+}
+
 // projectSchemaDir returns the schema directory of a command that takes its
 // profile from that directory's schemabot.yaml.
 func projectSchemaDir(command string, cli *CLI) (string, bool) {

@@ -3,9 +3,11 @@ package commands
 import (
 	"bytes"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 
+	"github.com/block/spirit/pkg/utils"
 	"gopkg.in/yaml.v3"
 )
 
@@ -57,10 +59,48 @@ func recordInitProfile(dir, profile string) (previous string, err error) {
 	if err := enc.Close(); err != nil {
 		return "", fmt.Errorf("encode %s with profile %s: %w", path, profile, err)
 	}
-	if err := os.WriteFile(path, b.Bytes(), 0644); err != nil {
+	if err := replaceProjectConfig(path, b.Bytes()); err != nil {
 		return "", fmt.Errorf("write %s with profile %s: %w", path, profile, err)
 	}
 	return previous, nil
+}
+
+// replaceProjectConfig writes data to a temporary file beside path and renames
+// it over path only once the write is complete, so a failed write leaves the
+// existing schemabot.yaml as it was. The file keeps its permissions.
+func replaceProjectConfig(path string, data []byte) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("stat: %w", err)
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".schemabot.yaml-*")
+	if err != nil {
+		return fmt.Errorf("create temporary file: %w", err)
+	}
+	defer func() {
+		if err := os.Remove(tmp.Name()); err != nil && !os.IsNotExist(err) {
+			slog.Warn("remove temporary schemabot.yaml", "path", tmp.Name(), "error", err)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		utils.CloseAndLog(tmp)
+		return fmt.Errorf("write temporary file: %w", err)
+	}
+	if err := tmp.Chmod(info.Mode().Perm()); err != nil {
+		utils.CloseAndLog(tmp)
+		return fmt.Errorf("set permissions: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		utils.CloseAndLog(tmp)
+		return fmt.Errorf("sync temporary file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temporary file: %w", err)
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return fmt.Errorf("replace: %w", err)
+	}
+	return nil
 }
 
 // mappingKeyIndex returns the index of key's key node in a YAML mapping's

@@ -279,7 +279,7 @@ func (g *Globals) applyProjectProfile(cfg *CLIConfig) (bool, error) {
 	}
 	name, fromConfig := projectProfile(g.Profile, cfg)
 	if fromConfig {
-		if err := requireProjectProfile(name, cfg.SchemaDir); err != nil {
+		if err := requireProjectProfile(name, cfg); err != nil {
 			return false, err
 		}
 	}
@@ -290,16 +290,28 @@ func (g *Globals) applyProjectProfile(cfg *CLIConfig) (bool, error) {
 // requireProjectProfile fails when the CLI configuration has no profile with
 // the name schemabot.yaml gives. The key is written for a sample project, which
 // belongs to the machine that ran its sample, so a copy of the directory on
-// another machine names a profile that machine does not have.
-func requireProjectProfile(name, schemaDir string) error {
+// another machine names a profile that machine does not have. The fix names
+// the project's engine, since init --sample sets up MySQL unless told
+// otherwise and refuses a directory set up for another engine.
+func requireProjectProfile(name string, project *CLIConfig) error {
 	cfg, err := client.LoadConfig()
 	if err != nil {
-		return fmt.Errorf("load the CLI configuration to find profile %q named by %s: %w", name, projectConfigPath(schemaDir), err)
+		return fmt.Errorf("load the CLI configuration to find profile %q named by %s: %w", name, projectConfigPath(project.SchemaDir), err)
 	}
 	if _, ok := cfg.Profiles[name]; ok {
 		return nil
 	}
-	return fmt.Errorf("%s names profile %q, which is not in your CLI configuration. Pass --profile to use one you have, or rerun `%s init --sample -s %s` to set up the sample here", projectConfigPath(schemaDir), name, cliname.Name(), schemaDirArg(schemaDir))
+	return fmt.Errorf("%s names profile %q, which is not in your CLI configuration. Pass --profile to use one you have, or rerun `%s` to set up the sample here", projectConfigPath(project.SchemaDir), name, sampleInitCommand(project))
+}
+
+// sampleInitCommand is the init that sets up project's sample again on this
+// machine.
+func sampleInitCommand(project *CLIConfig) string {
+	command := cliname.Name() + " init --sample"
+	if project.Type != "" {
+		command += " --type " + project.Type
+	}
+	return command + " -s " + schemaDirArg(project.SchemaDir)
 }
 
 // projectConfigPath is the schemabot.yaml of a schema directory, as an

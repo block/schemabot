@@ -84,21 +84,64 @@ func TestInitNamesAProfileOnlyForASample(t *testing.T) {
 	}
 }
 
+// The plan init prints selects the profile plan will: SCHEMABOT_PROFILE, then
+// the profile schemabot.yaml names, then the default profile. A real project
+// can reuse a schemabot.yaml that already names a profile, and the plan then
+// reaches that profile, not the default.
 func TestInitNextPlanProfile(t *testing.T) {
 	useCLIProfiles(t, "default_profile: petstore\nprofiles:\n  petstore:\n    endpoint: http://localhost:13370\n")
+	plain := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(plain, "schemabot.yaml"), []byte("database: shop\ntype: postgres\n"), 0600))
+	named := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(named, "schemabot.yaml"), []byte("database: shop\ntype: postgres\nprofile: staging\n"), 0600))
 
-	selected, err := (&InitCmd{Sample: true}).nextPlanProfile("schemabot-sample-example")
+	selected, err := (&InitCmd{Sample: true}).nextPlanProfile(plain, "schemabot-sample-example")
 	require.NoError(t, err)
 	assert.Equal(t, "schemabot-sample-example", selected, "a sample's schemabot.yaml names its profile")
 
-	selected, err = (&InitCmd{}).nextPlanProfile("schemabot-sample-example")
+	selected, err = (&InitCmd{}).nextPlanProfile(plain, "petstore")
 	require.NoError(t, err)
 	assert.Equal(t, "petstore", selected, "a real project's plan resolves to the default profile")
 
+	selected, err = (&InitCmd{}).nextPlanProfile(named, "petstore")
+	require.NoError(t, err)
+	assert.Equal(t, "staging", selected, "a reused schemabot.yaml that names a profile selects it over the default")
+
 	t.Setenv("SCHEMABOT_PROFILE", "elsewhere")
-	selected, err = (&InitCmd{Sample: true}).nextPlanProfile("schemabot-sample-example")
+	selected, err = (&InitCmd{Sample: true}).nextPlanProfile(plain, "schemabot-sample-example")
 	require.NoError(t, err)
 	assert.Equal(t, "elsewhere", selected, "SCHEMABOT_PROFILE still selects another profile")
+	selected, err = (&InitCmd{}).nextPlanProfile(named, "petstore")
+	require.NoError(t, err)
+	assert.Equal(t, "elsewhere", selected, "SCHEMABOT_PROFILE outranks the profile schemabot.yaml names")
+}
+
+// Recording the profile replaces schemabot.yaml only once the new contents are
+// fully written, and keeps the file's permissions. A write that cannot finish
+// leaves the existing file as it was.
+func TestRecordInitProfileReplacesTheFileWhole(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "schemabot.yaml")
+	const original = "database: shop\ntype: postgres\n"
+	require.NoError(t, os.WriteFile(path, []byte(original), 0640))
+
+	_, err := recordInitProfile(dir, "petstore")
+	require.NoError(t, err)
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0640), info.Mode().Perm())
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1, "no temporary file is left beside schemabot.yaml")
+
+	require.NoError(t, os.WriteFile(path, []byte(original), 0640))
+	require.NoError(t, os.Chmod(dir, 0500))
+	t.Cleanup(func() { _ = os.Chmod(dir, 0700) })
+	_, err = recordInitProfile(dir, "petstore")
+	require.ErrorContains(t, err, "create temporary file")
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, original, string(data), "a write that cannot finish leaves schemabot.yaml as it was")
 }
 
 // useCLIProfiles gives the test a home whose CLI configuration is config.
