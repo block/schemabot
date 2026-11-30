@@ -150,6 +150,7 @@ func TestDurableIssueCommentCommandQueuesAndAcks(t *testing.T) {
 		{name: "apply-confirm", comment: "schemabot apply-confirm -e production", message: "apply-confirm queued"},
 		{name: "unlock", comment: "schemabot unlock", message: "unlock queued"},
 		{name: "rollback", comment: "schemabot rollback apply_123 -e production", message: "rollback queued"},
+		{name: "freeze approve", comment: "schemabot freeze approve ovr-1a2b3c", message: "freeze queued"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -641,6 +642,95 @@ func TestDurableIssueCommentDriverRetriesRollbackApplyLookupFailure(t *testing.T
 	}
 	require.Empty(t, store.completed)
 	require.Empty(t, comments, "an intermediate durable attempt must not post a retry comment")
+}
+
+// newDurableFreezeApproveHarness is a durable driver whose freeze approvers
+// are the acme/freeze-approvers team, with testuser, who comments every
+// durable test delivery, as its one member.
+func newDurableFreezeApproveHarness(t *testing.T, events storage.WebhookEventStore, overrides storage.FreezeOverrideStore) (*Handler, chan string) {
+	t.Helper()
+	st := &durableWebhookTestStorage{webhookEvents: events, overrides: overrides}
+	h, comments := newDurableDriverHarness(t, st, nil, func(mux *http.ServeMux, comments chan string) {
+		mux.HandleFunc("POST /repos/octocat/hello-world/issues/7/comments", commentRecorder(t, comments))
+		handleTeamMembers(t, mux, "acme", "freeze-approvers", http.StatusOK, "testuser")
+	})
+	h.service.Config().Freeze.GitHubTeams = []string{"acme/freeze-approvers"}
+	return h, comments
+}
+
+// durableFreezeApproveTestRequest is an override request carol asked for on
+// octocat/hello-world#7, the PR every durable test delivery comments on.
+func durableFreezeApproveTestRequest() *storage.FreezeOverrideRequest {
+	request := freezeApproveTestRequest()
+	request.PullRequest = 7
+	return request
+}
+
+// A freeze approve from an approver reaches the command core through the
+// driver with the payload's override ID intact: the request is approved, the
+// approval is announced on the PR, and the delivery completes.
+func TestDurableIssueCommentDriverAnswersFreezeApproveThroughCore(t *testing.T) {
+	store := newScriptedWebhookEventStore(durableIssueCommentEvent("schemabot freeze approve ovr-1a2b3c"))
+	h, comments := newDurableFreezeApproveHarness(t, store, &freezeApproveOverrideStore{request: durableFreezeApproveTestRequest()})
+
+	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+	select {
+	case <-store.completed:
+	default:
+		require.FailNow(t, "expected the driven freeze approve command to complete its delivery")
+	}
+	require.Empty(t, store.failed)
+	body := requireComment(t, comments, "freeze approve answer")
+	require.Contains(t, body, "@testuser approved `ovr-1a2b3c`")
+}
+
+// A storage failure while approving the override request is retryable: the
+// approval was acknowledged, so the driver re-drives it rather than dropping
+// it on a transient storage blip, and the intermediate attempt stays silent.
+func TestDurableIssueCommentDriverRetriesFreezeApproveStorageFailure(t *testing.T) {
+	store := newScriptedWebhookEventStore(durableIssueCommentEvent("schemabot freeze approve ovr-1a2b3c"))
+	h, comments := newDurableFreezeApproveHarness(t, store, &freezeApproveOverrideStore{
+		request:    durableFreezeApproveTestRequest(),
+		approveErr: errors.New(rawInfrastructureError),
+	})
+
+	before := time.Now()
+	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+	select {
+	case failure := <-store.failed:
+		require.NotNil(t, failure.retryAfter, "an approval storage failure must stay retryable")
+		require.True(t, failure.retryAfter.After(before), "retry must be scheduled in the future")
+		require.Contains(t, failure.errMsg, "ovr-1a2b3c")
+	default:
+		require.FailNow(t, "expected the freeze approve storage failure to be marked failed")
+	}
+	require.Empty(t, store.completed)
+	require.Empty(t, comments, "an intermediate durable attempt must not post a retry comment")
+}
+
+// The driver re-drives a freeze approve whose earlier attempt approved the
+// request but did not complete the delivery. The approval is not recorded
+// twice: the re-drive is answered that the request is already approved, and
+// the delivery completes.
+func TestDurableIssueCommentDriverAnswersAReDrivenFreezeApprove(t *testing.T) {
+	store := newScriptedWebhookEventStore(durableIssueCommentEvent("schemabot freeze approve ovr-1a2b3c"))
+	h, comments := newDurableFreezeApproveHarness(t, store, &freezeApproveOverrideStore{
+		request:    durableFreezeApproveTestRequest(),
+		approveErr: storage.ErrFreezeOverrideAlreadyApproved,
+	})
+
+	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+	select {
+	case <-store.completed:
+	default:
+		require.FailNow(t, "expected the re-driven freeze approve command to complete its delivery")
+	}
+	require.Empty(t, store.failed)
+	body := requireComment(t, comments, "freeze approve already-approved answer")
+	require.Contains(t, body, "Override request `ovr-1a2b3c` is already approved.")
 }
 
 // A storage failure while looking up the PR's locks is retryable: the unlock

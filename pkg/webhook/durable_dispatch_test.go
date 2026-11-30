@@ -35,10 +35,15 @@ type durableWebhookTestStorage struct {
 	locks         storage.LockStore
 	applies       storage.ApplyStore
 	settings      storage.SettingsStore
+	overrides     storage.FreezeOverrideStore
 }
 
 func (s *durableWebhookTestStorage) WebhookEvents() storage.WebhookEventStore {
 	return s.webhookEvents
+}
+
+func (s *durableWebhookTestStorage) FreezeOverrides() storage.FreezeOverrideStore {
+	return s.overrides
 }
 
 // Locks and Applies fall back to the embedded emptyStorage stores when a test
@@ -1411,6 +1416,29 @@ func TestDurableWebhookDriverPostsTerminalCommandCommentAtAttemptCap(t *testing.
 	require.NotContains(t, body, "connection refused")
 	require.Contains(t, logs.String(), "durable webhook delivery exhausted its retry budget and is now terminal")
 	require.Contains(t, logs.String(), "10.1.2.3:3306: connect: connection refused")
+}
+
+// A freeze approve whose retries run out is answered under the command the
+// approver typed, so the heading does not read as a freeze that failed.
+func TestDurableWebhookDriverNamesFreezeApproveInItsTerminalComment(t *testing.T) {
+	event := durableIssueCommentEvent("schemabot freeze approve ovr-1a2b3c")
+	event.Attempts = maxDurableWebhookAttempts - 1
+	store := newScriptedWebhookEventStore(event)
+	client, mux := setupGitHubServer(t)
+	comments := make(chan string, 1)
+	mux.HandleFunc("POST /repos/octocat/hello-world/issues/7/comments", commentRecorder(t, comments))
+	installClient := ghclient.NewInstallationClient(client, testLogger())
+	h := newDurableDriverHandler(t, store, nil, &fakeClientFactory{client: installClient})
+	h.durableWebhookProcessOverride = func(context.Context, *storage.WebhookEvent) (bool, error) {
+		return true, fmt.Errorf("freeze approve ovr-1a2b3c on octocat/hello-world#7: %w", errors.New(rawInfrastructureError))
+	}
+
+	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+	<-store.failed
+	body := requireComment(t, comments, "terminal freeze approve answer")
+	assert.Contains(t, body, "Freeze approve Failed")
+	requireNoInfrastructureDetail(t, body)
 }
 
 // An apply that kept failing because its remote deployment never answered is
