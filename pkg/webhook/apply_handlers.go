@@ -693,38 +693,11 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		h.logger.Info("automatic apply downgraded: applying discards an existing copy",
 			"repo", repo, "pr", pr, "database", database, "environment", environment,
 			"discarded_copies", discarded)
-		// Store the check record before posting the paused comment: the pause
-		// is acknowledged only once the stored check state blocks the merge
-		// gate on the pending changes. A storage failure releases the lock
-		// (keyed on this plan's intent) and stays retryable — the re-drive
-		// re-plans from the top, reacquires the lock, and reaches this gate
-		// again — so the pause is never acknowledged over unknown check state.
-		headSHA, checkRunErr := h.storeApplyCheckRecord(ctx, client, repo, pr, schemaResult, planResp, environment, rollout, runsMemberWork)
-		if errors.Is(checkRunErr, errPRClosed) {
-			return h.stopApplyOnClosedPR(ctx, client, repo, pr, installationID, database, dbType, environment, planResp.PlanID, requestedBy, result.SuppressRetryComments)
-		}
-		if checkRunErr != nil {
-			h.logger.Error("failed to store check state for copy-discard downgrade; the merge gate does not reflect the pending changes, so the command stays retryable",
-				"repo", repo, "pr", pr, "database", database, "database_type", dbType,
-				"environment", environment, "error", checkRunErr)
-			h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, planResp.PlanID, "copy-discard downgrade check state store failure")
-			if !result.SuppressRetryComments {
-				h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy,
-					"SchemaBot could not record the check state for this apply. Retry the command, and see server logs if it persists.")
-			}
-			return true, fmt.Errorf("apply command copy-discard downgrade check record %s#%d: %w", repo, pr, checkRunErr)
-		}
-		if headSHA != "" {
-			h.updateAggregateCheck(ctx, client, repo, pr, headSHA)
-		}
 		// The discard section above names the copies and the remedy, so the
 		// footer carries the instruction alone.
 		commentData.PendingManualConfirmation = true
-		if postErr := h.postPendingConfirmation(ctx, repo, pr, installationID, database, dbType, environment, planResp.PlanID,
-			templates.RenderPlanComment(commentData), "copy-discard downgrade disclosure post failure"); postErr != nil {
-			return true, fmt.Errorf("apply command copy-discard downgrade disclosure %s#%d: %w", repo, pr, postErr)
-		}
-		return false, nil
+		return h.pauseAutomaticApply(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, result, rollout, runsMemberWork,
+			commentData, "copy-discard downgrade")
 	}
 
 	// Look up the plan we just created for DDL comparison in executeApply.
@@ -750,6 +723,37 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 			h.updateAggregateCheck(ctx, client, repo, pr, headSHA)
 		}
 		return false, nil
+	}
+
+	// The plan the operator agreed to is the one the PR showed, not the one
+	// this command just made. When the database changed in between, the apply
+	// would run statements nobody was shown, so it waits for apply-confirm
+	// against a comment that names what changed. A PR plan that can't be read
+	// waits the same way rather than skipping the comparison.
+	shown, shownErr := h.planThisPRShowedBefore(ctx, storedPlan)
+	switch {
+	case shownErr != nil:
+		h.logger.Warn("automatic apply downgraded: could not read the plans this PR was shown",
+			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
+			"plan_id", planResp.PlanID, "head_sha", storedPlan.HeadSHA, "error", shownErr)
+		commentData.PendingManualConfirmation = true
+		commentData.PausedApplyCause = &templates.PausedApplyCauseData{
+			Heading: "The plan this PR showed before this apply could not be read",
+		}
+		return h.pauseAutomaticApply(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, result, rollout, runsMemberWork,
+			commentData, "PR plan read failure")
+	case shown != nil && !ddlMatchesStoredPlan(planResp, shown):
+		h.logger.Info("automatic apply downgraded: the database changed since the plan this PR showed",
+			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
+			"plan_id", planResp.PlanID, "shown_plan_id", shown.PlanIdentifier, "head_sha", storedPlan.HeadSHA)
+		commentData.PendingManualConfirmation = true
+		commentData.PausedApplyCause = planChangedSincePRPlanCause(planResp, shown)
+		return h.pauseAutomaticApply(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, result, rollout, runsMemberWork,
+			commentData, "PR plan drift")
+	case shown == nil:
+		h.logger.Info("automatic apply has no earlier plan of this head to compare against; its own comment discloses the plan",
+			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
+			"plan_id", planResp.PlanID, "head_sha", storedPlan.HeadSHA)
 	}
 
 	// Store the check record before anything runs: the merge gate must block on
