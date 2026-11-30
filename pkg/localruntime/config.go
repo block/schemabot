@@ -80,7 +80,11 @@ func (m Manager) updateConfig(ctx context.Context, transform func([]byte) ([]byt
 				return false, err
 			}
 			if r.Binary != binary {
-				return false, fmt.Errorf("running runtime uses a different binary; existing work was left running")
+				// A configuration this build validated can't be handed to a
+				// runtime of another build, so it is refused as Ensure refuses
+				// a caller that needs its own build. Existing work is left
+				// running.
+				return false, &EarlierBuildError{ID: r.ID}
 			}
 		}
 		token, err := ReadPrivate(filepath.Join(m.Dir, "token"))

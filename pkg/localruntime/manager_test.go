@@ -231,6 +231,10 @@ func TestIdentityAndCrashRecovery(t *testing.T) {
 	require.True(t, ok, "a caller that needs its own build is refused: %v", err)
 	assert.Equal(t, filepath.Base(manager.Dir), earlier.ID)
 	assert.Equal(t, "schemabot local stop "+earlier.ID, StopCommand("schemabot", earlier.ID))
+	_, err = changed.UpdateConfig(func(data []byte) ([]byte, error) { return append(data, []byte("-added")...), nil }, map[string]map[string]string{})
+	refused, ok := errors.AsType[*EarlierBuildError](err)
+	require.True(t, ok, "a configuration change from another build is refused with the runtime's name: %v", err)
+	assert.Equal(t, earlier.ID, refused.ID)
 	changed.AcceptEarlierBuild = true
 	reused, err := changed.Ensure(ctx)
 	require.NoError(t, err)
