@@ -461,7 +461,9 @@ A PostgreSQL index whose concurrent build did not finish is invalid: the
 catalog lists it, but the table does not deliver it. A pull leaves such an
 index out of its table's file, so the pulled files plan no changes against the
 same database. Each one comes back in `left_out_indexes` with the reason and
-the fix.
+the fix. An invalid index on a table the pull skipped or `ignore_tables` leaves
+out, or on a partition below such a table, is not listed, since that table has
+no file to declare it in.
 
 The reason depends on the index. While a build is still running on it, the
 reason says to wait for that build. A unique index starts with its rows that
