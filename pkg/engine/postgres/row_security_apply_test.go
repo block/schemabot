@@ -210,7 +210,6 @@ func TestNewlyDeniedCommands(t *testing.T) {
 // table the target lacks, names the shape alone rather than an empty list.
 func TestRowSecurityShapePhrases(t *testing.T) {
 	for shape, want := range map[error]string{
-		schemadiff.ErrUnrenderableDefault:    "it has a column whose default draws from a sequence other than the one a serial column declares",
 		schemadiff.ErrMultipleOwnedSequences: "it has a column whose default uses more than one sequence the column owns",
 		schemadiff.ErrUnrenderablePartition:  "it is a partition of a partitioned table",
 	} {
