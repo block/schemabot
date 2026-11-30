@@ -34,11 +34,13 @@ type mergeGroupAdmission struct {
 // error: the admission it returns blocks every check, and retrying the
 // delivery would read the same branch. A storage failure is an error, so the
 // caller retries rather than post a check it could not decide.
-func (h *Handler) loadMergeGroupAdmission(ctx context.Context, repo, headSHA string, pr int) (mergeGroupAdmission, error) {
+// headRef is the merge group's branch, for the logs; the backfill, which reads
+// the pull request from the queue listing instead, passes "".
+func (h *Handler) loadMergeGroupAdmission(ctx context.Context, repo, headSHA, headRef string, pr int) (mergeGroupAdmission, error) {
 	admission := mergeGroupAdmission{repo: repo, headSHA: headSHA, pr: pr}
 	if pr <= 0 {
 		h.logger.Error("merge queue checks will block this merge group: its branch names no pull request, so SchemaBot cannot read the stored check state it would pass on",
-			"repo", repo, "head_sha", headSHA)
+			"repo", repo, "head_sha", headSHA, "head_ref", headRef)
 		admission.pr = 0
 		return admission, nil
 	}
@@ -82,9 +84,17 @@ func (b mergeGroupBlock) blocks() bool {
 //     by the PR-head check that let the pull request into the queue, and a push
 //     to the pull request removes it from the queue.
 //
+// The rows include each earlier environment's rows that the environment
+// waits on, as the PR-head check folds them, so a staging plan that turned
+// blocking also blocks the production check.
+//
 // A pull request with no stored state at all changes no schema, and its
 // PR-head check passed without any, so it passes here too.
-func (h *Handler) decide(ctx context.Context, a mergeGroupAdmission, environment string) mergeGroupBlock {
+//
+// Whether an in-progress row is held by a stopped apply only changes how the
+// PR-head check renders it; either way the row blocks, so decide reads no
+// applies.
+func (h *Handler) decide(a mergeGroupAdmission, environment string) mergeGroupBlock {
 	if a.pr == 0 {
 		return mergeGroupBlock{reason: "the merge group's branch names no pull request"}
 	}
@@ -95,9 +105,8 @@ func (h *Handler) decide(ctx context.Context, a mergeGroupAdmission, environment
 	if aggregate != nil && !storedCheckPasses(aggregate) {
 		return mergeGroupBlock{reason: fmt.Sprintf("the stored aggregate is %s with conclusion %q", aggregate.Status, aggregate.Conclusion)}
 	}
-	rows := storedContributionsFor(a.checks, environment)
-	stopped := h.stoppedAppliesForPR(ctx, a.repo, a.pr, rows)
-	conclusion, status := computeAggregate(rows, stopped)
+	rows := h.storedContributionsFor(a, environment)
+	conclusion, status := computeAggregate(rows, nil)
 	if status == checkStatusCompleted && conclusion == checkConclusionSuccess {
 		return mergeGroupBlock{}
 	}
@@ -127,16 +136,42 @@ func storedAggregateFor(checks []*storage.Check, environment string) *storage.Ch
 
 // storedContributionsFor returns the per-database rows the aggregate for
 // environment folds: every non-aggregate row for a deployment that does not
-// gate environments, otherwise the rows for that environment.
-func storedContributionsFor(checks []*storage.Check, environment string) []*storage.Check {
-	if environment != aggregateSentinel {
-		return filterChecksByEnvironment(checks, environment)
-	}
-	var rows []*storage.Check
-	for _, c := range checks {
+// gate environments, otherwise the rows for that environment plus the earlier
+// environments' rows it waits on.
+func (h *Handler) storedContributionsFor(a mergeGroupAdmission, environment string) []*storage.Check {
+	var stored []*storage.Check
+	for _, c := range a.checks {
 		if !isAggregateCheck(c) {
-			rows = append(rows, c)
+			stored = append(stored, c)
 		}
+	}
+	if environment == aggregateSentinel {
+		return stored
+	}
+	return append(filterChecksByEnvironment(stored, environment), h.earlierEnvironmentRows(a, stored, environment)...)
+}
+
+// earlierEnvironmentRows returns the rows from earlier environments that the
+// aggregate for environment waits on and that do not pass: a stored row that
+// is in progress or failed, or a placeholder for an earlier environment where
+// no row is stored yet.
+//
+// CheckRowsForEnvironment drops an earlier row that passed on the commit it is
+// given. The PR-head publisher gives it the PR head, so a passing row from an
+// older commit still waits there. Here it is given no commit, and a passing
+// row is dropped by its own result instead, whatever commit it was recorded
+// for, for the same reason decide does not re-judge an older passing row in
+// the environment itself.
+func (h *Handler) earlierEnvironmentRows(a mergeGroupAdmission, stored []*storage.Check, environment string) []*storage.Check {
+	var rows []*storage.Check
+	for _, c := range h.service.Config().CheckRowsForEnvironment(stored, environment, a.repo, a.pr, "") {
+		if c.Environment == environment {
+			continue
+		}
+		if storedCheckPasses(c) && c.BlockingReason == "" {
+			continue
+		}
+		rows = append(rows, c)
 	}
 	return rows
 }
@@ -160,8 +195,8 @@ func databasesOf(rows []*storage.Check) []string {
 
 // mergeGroupCheckRunOptions decides the aggregate Check Run for target on the
 // merge queue commit and logs the decision.
-func (h *Handler) mergeGroupCheckRunOptions(ctx context.Context, a mergeGroupAdmission, target aggregateCheckTarget) ghclient.CheckRunOptions {
-	block := h.decide(ctx, a, target.environment)
+func (h *Handler) mergeGroupCheckRunOptions(a mergeGroupAdmission, target aggregateCheckTarget) ghclient.CheckRunOptions {
+	block := h.decide(a, target.environment)
 	if !block.blocks() {
 		h.logger.Info("merge queue check will pass: the queued pull request's stored check state still passes",
 			"repo", a.repo, "pr", a.pr, "head_sha", a.headSHA,
@@ -193,8 +228,8 @@ func mergeGroupBlockedContent(pr int, databases []string) passingAggregateCheckC
 		return passingAggregateCheckContent{
 			operation: mergeGroupCheckOperation,
 			title:     "Schema checks could not be read",
-			summary: "SchemaBot could not tell which pull request this merge group was built for, " +
-				"so it cannot confirm that pull request's schema checks still pass. The server logs name the merge group.",
+			summary: "SchemaBot could not find the pull request this merge group was built for, so the group cannot merge. " +
+				"Ask a SchemaBot operator to check the server logs for this merge group.",
 		}
 	}
 	summary := fmt.Sprintf("SchemaBot's checks on #%d stopped passing after it entered the merge queue, so this merge group cannot merge.", pr)

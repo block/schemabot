@@ -457,7 +457,7 @@ queue entry would block indefinitely.
 
 | Action | Meaning | SchemaBot behavior |
 | --- | --- | --- |
-| `checks_requested` | A PR entered the merge queue; GitHub asks for checks on the merge-group head SHA. | Read the queued PR's stored check state and publish an aggregate check on the merge-group head SHA — one per gated environment, using the same check names as the PR-head aggregates. Each check passes only while that environment's stored state still passes. |
+| `checks_requested` | A PR entered the merge queue; GitHub asks for checks on the merge-group head SHA. | Read the queued PR's stored check state and publish an aggregate check on the merge-group head SHA — one per gated environment, using the same check names as the PR-head aggregates. Each check passes when that environment's stored state still passes at the time GitHub asks. |
 | `destroyed` | A PR left the merge queue. | Ignored; no check is needed on any commit. |
 
 Branch protection lets a PR into the queue only while its PR-head check
@@ -479,9 +479,18 @@ from that PR's stored check state:
   failed closed while GitHub was down. A passing row from an older commit does
   not block, because the PR-head check already judged it, and a push to the PR
   removes it from the queue.
+- An earlier environment the check waits on, such as staging for production,
+  is read the same way. A staging row that is in progress, failed, or missing
+  fails the production check, as it does on the PR head.
+
+A schema change that lands the PR's desired schema some other way, such as a
+CLI apply, does not block the PR. The merge gate re-plans the PR after that
+apply completes, finds nothing left to change, and stores a passing row.
 
 Deciding the check reads SchemaBot's storage once and makes no GitHub request
-beyond the ones that post the check.
+beyond the ones that post the check. The check is decided when GitHub asks for
+it: if the PR's stored state turns blocking after that, the check already on
+the merge group stays as it is.
 
 A failing check removes the PR from the queue. Its summary names the databases
 that block it and asks for the PR's checks to be resolved before it is queued

@@ -463,7 +463,7 @@ type ChecksSynthesizeRequest struct {
 	// come back with RateLimited set. Zero turns the check off.
 	RateLimitFloorPercent int `json:"rate_limit_floor_percent,omitempty"`
 	// MergeQueueHeads are merge group head commits to post SchemaBot's
-	// passing merge-queue check on. The server lists the merge queue again
+	// merge queue check on. The server lists the merge queue again
 	// and posts only on heads it is still testing, so a commit that is not a
 	// live merge group never gets a passing check. They are handled before
 	// PRs, since each one blocks the PRs queued behind it.

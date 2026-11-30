@@ -214,7 +214,7 @@ type IncompleteCheckRun = apitypes.IncompleteCheckRun
 // operator endpoints can reach the webhook pipeline.
 type CheckRunBackfiller interface {
 	BackfillPRCheckRuns(ctx context.Context, repo string, pr int, installationID int64, opts CheckRunBackfillOptions) (CheckRunBackfillResult, error)
-	// BackfillMergeQueueCheck posts the passing merge-queue checks in scope
+	// BackfillMergeQueueCheck posts the merge queue checks in scope
 	// that a merge group head is still missing, on a head the caller has
 	// verified the queue is still testing.
 	BackfillMergeQueueCheck(ctx context.Context, repo string, installationID int64, headSHA string, scope MergeQueueCheckScope) (string, error)

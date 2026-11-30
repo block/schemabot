@@ -189,14 +189,14 @@ func (h *Handler) postMergeGroupChecks(ctx context.Context, client *ghclient.Ins
 		h.logger.Debug("not reading the queued pull request's stored check state: the repository is listen-only, so no merge queue check will be posted",
 			"repo", repo, "pr", pr, "head_sha", headSHA)
 	} else {
-		loaded, err := h.loadMergeGroupAdmission(ctx, repo, headSHA, pr)
+		loaded, err := h.loadMergeGroupAdmission(ctx, repo, headSHA, headRef, pr)
 		if err != nil {
 			return err
 		}
 		admission = loaded
 	}
 	return h.postAggregateChecks(ctx, client, repo, headSHA, mergeGroupCheckOperation, func(target aggregateCheckTarget) ghclient.CheckRunOptions {
-		return h.mergeGroupCheckRunOptions(ctx, admission, target)
+		return h.mergeGroupCheckRunOptions(admission, target)
 	})
 }
 
@@ -216,7 +216,7 @@ func (h *Handler) enqueueDurableMergeGroup(ctx context.Context, payload mergeGro
 	})
 }
 
-// processDurableMergeGroup posts the passing merge-queue check for a claimed
+// processDurableMergeGroup posts the merge queue checks for a claimed
 // merge_group delivery. It re-validates every enqueue-time guard fail-closed —
 // config can change between enqueue and drive, and rows can arrive via replay —
 // so a now-ignored delivery completes as a no-op rather than posting a check
@@ -334,17 +334,24 @@ func (h *Handler) BackfillMergeQueueCheck(ctx context.Context, repo string, inst
 	if err != nil {
 		return "", fmt.Errorf("create GitHub client for merge queue check %s@%s: %w", repo, headSHA, err)
 	}
-	admission, err := h.loadMergeGroupAdmission(ctx, repo, headSHA, scope.PR)
-	if err != nil {
-		return "", err
+	admission := mergeGroupAdmission{repo: repo, headSHA: headSHA, pr: scope.PR}
+	if h.isRepoListenOnly(repo) {
+		// postMissingMergeQueueChecks posts nothing on a listen-only
+		// repository, so the stored check state that would decide each check
+		// goes unread.
+		h.logger.Debug("not reading the queued pull request's stored check state: the repository is listen-only, so no merge queue check will be posted",
+			"repo", repo, "pr", scope.PR, "head_sha", headSHA)
+	} else {
+		loaded, err := h.loadMergeGroupAdmission(ctx, repo, headSHA, "", scope.PR)
+		if err != nil {
+			recordMergeGroupCheckError(ctx, repo)
+			return "", err
+		}
+		admission = loaded
 	}
 	posted, blocked, err := h.postMissingMergeQueueChecks(ctx, client, admission, scope)
 	if err != nil {
-		metrics.RecordStatusCheckOperation(ctx, metrics.StatusCheckOperation{
-			Operation:  "merge_group_check",
-			Repository: repo,
-			Status:     "error",
-		})
+		recordMergeGroupCheckError(ctx, repo)
 		return "", fmt.Errorf("post merge queue checks for %s@%s: %w", repo, headSHA, err)
 	}
 	if h.isRepoListenOnly(repo) {
@@ -362,6 +369,16 @@ func (h *Handler) BackfillMergeQueueCheck(ctx context.Context, repo string, inst
 		return "posted blocking merge queue check", nil
 	}
 	return "posted passing merge queue check", nil
+}
+
+// recordMergeGroupCheckError counts a merge queue check that could not be
+// decided or posted.
+func recordMergeGroupCheckError(ctx context.Context, repo string) {
+	metrics.RecordStatusCheckOperation(ctx, metrics.StatusCheckOperation{
+		Operation:  mergeGroupCheckOperation,
+		Repository: repo,
+		Status:     "error",
+	})
 }
 
 // mergeQueueChecksAlreadyPresent is the outcome for a merge group whose checks
@@ -412,7 +429,7 @@ func (h *Handler) postMissingMergeQueueChecks(ctx context.Context, client *ghcli
 				"environment", target.environment, "operation", mergeGroupCheckOperation)
 			continue
 		}
-		opts := h.mergeGroupCheckRunOptions(ctx, admission, target)
+		opts := h.mergeGroupCheckRunOptions(admission, target)
 		if _, err := client.CreateCheckRun(ctx, repo, headSHA, opts); err != nil {
 			return posted, blocked, fmt.Errorf("create %s check %q on %s@%s: %w", mergeGroupCheckOperation, target.name, repo, headSHA, err)
 		}
@@ -424,7 +441,7 @@ func (h *Handler) postMissingMergeQueueChecks(ctx context.Context, client *ghcli
 			Operation:   mergeGroupCheckOperation,
 			Repository:  repo,
 			Environment: target.environment,
-			Status:      "success",
+			Status:      postedCheckStatus(opts),
 		})
 		h.logger.Info("posted merge queue check",
 			"repo", repo, "head_sha", headSHA, "check_name", target.name,
@@ -432,6 +449,15 @@ func (h *Handler) postMissingMergeQueueChecks(ctx context.Context, client *ghcli
 			"conclusion", opts.Conclusion, "operation", mergeGroupCheckOperation)
 	}
 	return posted, blocked, nil
+}
+
+// postedCheckStatus is the status-check metric status for a Check Run this
+// path posted: "success" when it passes, "blocked" when it blocks the merge.
+func postedCheckStatus(opts ghclient.CheckRunOptions) string {
+	if opts.Conclusion == checkConclusionSuccess {
+		return "success"
+	}
+	return "blocked"
 }
 
 // passingAggregateCheckContent carries the operation name and Check Run output
@@ -463,7 +489,6 @@ func (h *Handler) postAggregateChecks(ctx context.Context, client *ghclient.Inst
 	}
 	listenOnly := h.isRepoListenOnly(repo)
 	for _, target := range targets {
-		opts := optionsFor(target)
 		// Reuse an existing run for this name on the SHA so a webhook
 		// redelivery updates it rather than creating a duplicate Check Run.
 		// The lookup errors when the App slug is unknown; on any lookup error
@@ -484,6 +509,7 @@ func (h *Handler) postAggregateChecks(ctx context.Context, client *ghclient.Inst
 				"environment", target.environment, "operation", operation)
 			continue
 		}
+		opts := optionsFor(target)
 		action := "created"
 		switch {
 		case findErr == nil && existing != nil:
@@ -500,7 +526,7 @@ func (h *Handler) postAggregateChecks(ctx context.Context, client *ghclient.Inst
 			Operation:   operation,
 			Repository:  repo,
 			Environment: target.environment,
-			Status:      "success",
+			Status:      postedCheckStatus(opts),
 		})
 		h.logger.Info("posted aggregate",
 			"repo", repo, "head_sha", headSHA, "check_name", target.name,

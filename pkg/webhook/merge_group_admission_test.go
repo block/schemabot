@@ -151,9 +151,69 @@ func TestMergeGroupAdmissionDecide(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			h := &Handler{logger: testLogger()}
+			h := decideHandler(&api.ServerConfig{AllowedEnvironments: []string{"staging", "production"}})
 			admission := mergeGroupAdmission{repo: "octocat/hello-world", headSHA: "mergesha123", pr: tc.pr, checks: tc.checks}
-			block := h.decide(t.Context(), admission, "production")
+			block := h.decide(admission, "production")
+			assert.Equal(t, tc.blocks, block.blocks(), "block reason: %q", block.reason)
+			assert.Equal(t, tc.databases, block.databases)
+		})
+	}
+}
+
+// decideHandler is a handler that can decide merge queue checks under cfg.
+func decideHandler(cfg *api.ServerConfig) *Handler {
+	return &Handler{service: api.New(&foldStorage{}, cfg, nil, testLogger()), logger: testLogger()}
+}
+
+// The production check on a merge queue commit waits on the earlier
+// environments production waits on, as the PR-head check does: a sandbox plan
+// that stopped passing after the PR entered the queue blocks the production
+// check too, and names the database. A sandbox row that passed on an older
+// commit was already judged by the PR-head check, so it does not block.
+func TestMergeGroupAdmissionDecideWaitsOnEarlierEnvironments(t *testing.T) {
+	t.Parallel()
+
+	production := func() *storage.Check {
+		return storedDatabaseRow("production", "orders", queuedPRHead, checkStatusCompleted, checkConclusionSuccess)
+	}
+	for name, tc := range map[string]struct {
+		sandbox   *storage.Check
+		blocks    bool
+		databases []string
+	}{
+		"a passing sandbox row passes": {
+			sandbox: storedDatabaseRow("sandbox", "orders", queuedPRHead, checkStatusCompleted, checkConclusionSuccess),
+		},
+		"a sandbox row that passed on an older commit passes": {
+			sandbox: storedDatabaseRow("sandbox", "orders", "older-head", checkStatusCompleted, checkConclusionSuccess),
+		},
+		"a failed sandbox row blocks and names its database": {
+			sandbox:   storedDatabaseRow("sandbox", "orders", queuedPRHead, checkStatusCompleted, checkConclusionFailure),
+			blocks:    true,
+			databases: []string{"orders"},
+		},
+		"a sandbox apply in progress blocks": {
+			sandbox:   storedDatabaseRow("sandbox", "orders", queuedPRHead, checkStatusInProgress, ""),
+			blocks:    true,
+			databases: []string{"orders"},
+		},
+		"a sandbox row that is missing blocks": {
+			blocks:    true,
+			databases: []string{"orders"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			checks := []*storage.Check{
+				storedAggregate("production", checkStatusCompleted, checkConclusionSuccess, ""),
+				production(),
+			}
+			if tc.sandbox != nil {
+				checks = append(checks, tc.sandbox)
+			}
+			h := decideHandler(prerequisiteConfig())
+			admission := mergeGroupAdmission{repo: "octocat/hello-world", headSHA: "mergesha123", pr: 1, checks: checks}
+			block := h.decide(admission, "production")
 			assert.Equal(t, tc.blocks, block.blocks(), "block reason: %q", block.reason)
 			assert.Equal(t, tc.databases, block.databases)
 		})
@@ -167,18 +227,18 @@ func TestMergeGroupAdmissionDecide(t *testing.T) {
 func TestMergeGroupAdmissionDecideWithoutEnvironmentGating(t *testing.T) {
 	t.Parallel()
 
-	h := &Handler{logger: testLogger()}
+	h := decideHandler(&api.ServerConfig{})
 	admission := mergeGroupAdmission{repo: "octocat/hello-world", headSHA: "mergesha123", pr: 1, checks: []*storage.Check{
 		storedAggregate(aggregateSentinel, checkStatusCompleted, checkConclusionSuccess, ""),
 		storedDatabaseRow("staging", "orders", "older-head", checkStatusCompleted, checkConclusionSuccess),
 		storedDatabaseRow("production", "orders", "older-head", checkStatusCompleted, checkConclusionSuccess),
 	}}
-	block := h.decide(t.Context(), admission, aggregateSentinel)
+	block := h.decide(admission, aggregateSentinel)
 	assert.False(t, block.blocks(), "block reason: %q", block.reason)
 
 	admission.checks = append(admission.checks,
 		storedDatabaseRow("production", "payments", queuedPRHead, checkStatusCompleted, checkConclusionFailure))
-	block = h.decide(t.Context(), admission, aggregateSentinel)
+	block = h.decide(admission, aggregateSentinel)
 	assert.True(t, block.blocks())
 	assert.Equal(t, []string{"payments"}, block.databases)
 }
@@ -275,6 +335,25 @@ func TestBackfillMergeQueueCheckPostsNothingWhenStoredStateCannotBeRead(t *testi
 	_, err := h.BackfillMergeQueueCheck(t.Context(), "octocat/hello-world", 12345, "group-412", api.MergeQueueCheckScope{PR: 1})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "read stored check state for merge group octocat/hello-world@group-412 (PR 1)")
+	assertCreatedCheckRuns(t, created)
+}
+
+// SchemaBot posts no Check Run on a listen-only repository, so neither the
+// merge_group delivery nor the backfill reads the queued pull request's
+// stored check state there. A storage outage therefore cannot fail them.
+func TestMergeQueueCheckSkipsStoredStateOnListenOnlyRepository(t *testing.T) {
+	store := &foldCheckStore{byPRErr: errors.New("connection refused")}
+	h, created, mux := mergeGroupTestHandlerWithChecks(t, []string{"production"},
+		map[string]api.RepoConfig{"octocat/hello-world": {ListenOnly: true}}, store)
+	serveTrustedCheckRuns(t, mux, "octocat/hello-world", "group-412")
+
+	outcome, err := h.BackfillMergeQueueCheck(t.Context(), "octocat/hello-world", 12345, "group-412", api.MergeQueueCheckScope{PR: 1})
+	require.NoError(t, err)
+	assert.Equal(t, "skipped: listen-only repository", outcome)
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, buildMergeGroupWebhookRequest(t, "checks_requested", "group-412", nil))
+	assert.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	assertCreatedCheckRuns(t, created)
 }
 
