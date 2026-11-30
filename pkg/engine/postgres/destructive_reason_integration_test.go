@@ -21,7 +21,7 @@ import (
 // its own reason as its own drop.
 func TestEnginePlanColumnRenameNamesTheDroppedColumn(t *testing.T) {
 	const database = "plan_column_rename_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.notes (id bigint PRIMARY KEY, note text);
 		CREATE INDEX notes_note_idx ON public.notes (note);
@@ -66,7 +66,7 @@ func TestEnginePlanColumnRenameNamesTheDroppedColumn(t *testing.T) {
 // the three drops names the rule that stops being checked.
 func TestEnginePlanDropReasonsNameWhatStopsBeingChecked(t *testing.T) {
 	const database = "plan_drop_reasons_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.accounts (id bigint PRIMARY KEY);
 		CREATE TABLE public.orders (

@@ -81,7 +81,7 @@ func TestEnginePlanRefusesWhenAnEventTriggerRaisesOnTheScratchSchema(t *testing.
 	}
 	for event, trigger := range triggers {
 		t.Run(event, func(t *testing.T) {
-			dsn, db := testutil.StartPostgres(t, database)
+			dsn, db := testutil.StartSharedPostgres(t, database)
 			_, err := db.ExecContext(t.Context(), `CREATE TABLE public.accounts (id bigint PRIMARY KEY, email text);`+trigger)
 			require.NoError(t, err)
 			req := &engine.PlanRequest{

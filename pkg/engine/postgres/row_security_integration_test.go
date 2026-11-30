@@ -24,7 +24,7 @@ import (
 // Pull keeps settings, policies, and policy comments. The exported definition
 // converges without executable changes; altered policies form one atomic operation.
 func TestEngineRowSecurityRoundTrip(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "rls_roundtrip")
+	dsn, db := testutil.StartSharedPostgres(t, "rls_roundtrip")
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	_, err := db.ExecContext(ctx, `
@@ -107,7 +107,7 @@ func TestEngineRowSecurityRoundTrip(t *testing.T) {
 // Policies still matter while RLS is disabled: pull must retain them rather
 // than silently exporting a table with no access definitions.
 func TestEnginePullDisabledRowSecurityPolicies(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "rls_disabled")
+	dsn, db := testutil.StartSharedPostgres(t, "rls_disabled")
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	_, err := db.ExecContext(ctx, `
@@ -133,7 +133,7 @@ func TestEnginePullDisabledRowSecurityPolicies(t *testing.T) {
 // converges with no changes, and a changed policy on it still plans as one
 // atomic operation.
 func TestEngineRowSecurityInOwnSchemaResolvesItsTypes(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "rls_own_schema")
+	dsn, db := testutil.StartSharedPostgres(t, "rls_own_schema")
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	_, err := db.ExecContext(ctx, `
@@ -181,7 +181,7 @@ func TestEngineRowSecurityInOwnSchemaResolvesItsTypes(t *testing.T) {
 // Legacy files and rollback originals manage table shape without claiming
 // ownership of access rules. Exercise every live security state.
 func TestEngineTableOnlyDefinitionPreservesRowSecurity(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "rls_legacy")
+	dsn, db := testutil.StartSharedPostgres(t, "rls_legacy")
 	for _, tc := range []struct{ name, security string }{
 		{"enabled", `ALTER TABLE public.documents ENABLE ROW LEVEL SECURITY;`},
 		{"forced", `ALTER TABLE public.documents FORCE ROW LEVEL SECURITY;`},
@@ -250,7 +250,7 @@ func TestEngineTableOnlyDefinitionPreservesRowSecurity(t *testing.T) {
 }
 
 func TestRowSecurityComparisonOperationalError(t *testing.T) {
-	dsn, _ := testutil.StartPostgres(t, "rls_operational")
+	dsn, _ := testutil.StartSharedPostgres(t, "rls_operational")
 	pool, err := pgxpool.New(t.Context(), dsn)
 	require.NoError(t, err)
 	defer pool.Close()
@@ -271,7 +271,7 @@ func TestRowSecurityComparisonOperationalError(t *testing.T) {
 // baseline cannot render schema-qualified, so the whole pull is refused
 // rather than written without the policy.
 func TestEnginePullRefusesPolicyRelationDependency(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "rls_dependency")
+	dsn, db := testutil.StartSharedPostgres(t, "rls_dependency")
 	ctx, cancel := context.WithTimeout(t.Context(), postgresApplyDeadline)
 	defer cancel()
 	_, err := db.ExecContext(ctx, `
@@ -293,7 +293,7 @@ func TestEnginePullRefusesPolicyRelationDependency(t *testing.T) {
 // name is part of the baseline: the pull writes the policy with the table
 // still named schema-qualified, so a later plan compares against it.
 func TestEnginePullKeepsAPolicyThatReadsAQualifiedTable(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "rls_qualified_read")
+	dsn, db := testutil.StartSharedPostgres(t, "rls_qualified_read")
 	ctx, cancel := context.WithTimeout(t.Context(), postgresApplyDeadline)
 	defer cancel()
 	_, err := db.ExecContext(ctx, `

@@ -18,7 +18,7 @@ import (
 // than offer a step the apply would fail on.
 func TestEnginePlanBlocksADropOfAColumnAPublicationNames(t *testing.T) {
 	const database = "plan_dependent_publication_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.orders (id bigint PRIMARY KEY, amt numeric NOT NULL, note text);
 		CREATE PUBLICATION orders_pub FOR TABLE public.orders (id, note)`)
@@ -42,7 +42,7 @@ func TestEnginePlanBlocksADropOfAColumnAPublicationNames(t *testing.T) {
 // names the publication and blocks the drop. The column stays.
 func TestEngineApplyDropOfAColumnAPublicationNames(t *testing.T) {
 	const database = "apply_dependent_objects_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.orders (id bigint PRIMARY KEY, amt numeric NOT NULL, note text);
 		INSERT INTO public.orders VALUES (1, 10, 'first')`)
