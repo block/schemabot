@@ -63,6 +63,33 @@ type initResult struct {
 	// written schemabot.yaml lists each in ignore_tables, so SchemaBot leaves
 	// them alone.
 	SkippedTables []initSkippedTable `json:"skipped_tables,omitempty"`
+	// LeftOutIndexes are live indexes the schema files leave out because the
+	// table does not deliver them, each with its fix.
+	LeftOutIndexes []initLeftOutIndex `json:"left_out_indexes,omitempty"`
+}
+
+// initLeftOutIndex is one index the import left out, and how to clear it.
+type initLeftOutIndex struct {
+	Namespace string `json:"namespace"`
+	Table     string `json:"table"`
+	Index     string `json:"index"`
+	Reason    string `json:"reason"`
+}
+
+// initLeftOutIndexes collects the indexes the pull left out, by namespace in
+// name order.
+func initLeftOutIndexes(pulled *apitypes.PullSchemaResponse) []initLeftOutIndex {
+	var out []initLeftOutIndex
+	for _, namespace := range sortedPulledNamespaces(pulled) {
+		ns := pulled.Namespaces[namespace]
+		if ns == nil {
+			continue
+		}
+		for _, ix := range ns.LeftOutIndexes {
+			out = append(out, initLeftOutIndex{Namespace: namespace, Table: ix.Table, Index: ix.Index, Reason: ix.Reason})
+		}
+	}
+	return out
 }
 
 // initSkippedTable is one table the import skipped, and why.
@@ -331,7 +358,7 @@ func (cmd *InitCmd) importBaseline(ctx context.Context, manager localruntime.Man
 	if _, err := client.RegisterLocalProfile(profile, cmd.Runtime); err != nil {
 		return nil, fmt.Errorf("verified schema is available at %s, but the profile could not be saved; rerun with the same inputs: %w", root, err)
 	}
-	return &initResult{Database: cmd.Database, Environment: cmd.Environment, Profile: profile, SchemaDir: root, PlanID: baseline.PlanID, Tables: pulled.TableCount, Verified: true, SkippedTables: initSkippedTables(skipped)}, nil
+	return &initResult{Database: cmd.Database, Environment: cmd.Environment, Profile: profile, SchemaDir: root, PlanID: baseline.PlanID, Tables: pulled.TableCount, Verified: true, SkippedTables: initSkippedTables(skipped), LeftOutIndexes: initLeftOutIndexes(pulled)}, nil
 }
 
 // Only a stored, unchanged baseline authorizes publication of imported files.

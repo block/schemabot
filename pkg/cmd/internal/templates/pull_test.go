@@ -704,3 +704,28 @@ func TestWritePullSchema_KeepsPublicOnTheSearchPath(t *testing.T) {
 		"CREATE TABLE accounts (id bigint NOT NULL);",
 	}, sqlStatements(out))
 }
+
+// An index the pull left out of its table's file is named in the namespace's
+// section with its fix, as a SQL comment, so the output stays executable and
+// the operator still learns of an index the table does not deliver.
+func TestWritePullSchema_NamesLeftOutIndexes(t *testing.T) {
+	setColors(t, false)
+	out := captureStdout(t, func() {
+		WritePullSchema(&apitypes.PullSchemaResponse{
+			Database:    "orders-db",
+			Type:        "postgres",
+			Environment: "staging",
+			TableCount:  1,
+			Namespaces: map[string]*apitypes.PulledNamespace{
+				"app": {
+					Tables:         map[string]string{"events": "CREATE TABLE events (id bigint PRIMARY KEY);\n"},
+					LeftOutIndexes: []apitypes.LeftOutIndex{{Table: "events", Index: "events_name_idx", Reason: "invalid. Drop it."}},
+				},
+			},
+		})
+	})
+
+	assert.Contains(t, out, "-- ⚠️ Left out 1 invalid index, not in the output:\n--   events.events_name_idx: invalid. Drop it.\n")
+	assert.Less(t, strings.Index(out, "Left out 1 invalid index"), strings.Index(out, "CREATE TABLE events"),
+		"the notice heads the namespace's section")
+}
