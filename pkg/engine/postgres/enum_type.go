@@ -17,6 +17,7 @@ import (
 
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/ui"
 )
 
@@ -144,10 +145,25 @@ func enumTypeChanges(database, namespace string, report pgplan.Report, parser dd
 // and a label that reads as a mention or a link stays literal.
 func enumStepRollbackNote(typeName string, operation ddl.StatementType, parsed pgstatement.Statement) string {
 	if operation == ddl.StatementCreateType {
-		return fmt.Sprintf("Rollback keeps the type %s: a rollback reverses only table changes.", codeName(typeName))
+		return presentation.RollbackKeepsTypeNote(codeName(typeName))
 	}
-	return fmt.Sprintf("Rollback keeps the label %s on %s: PostgreSQL can't remove an enum label.",
-		ui.CodeSpan(enumLabelLiteral(parsed.AddedEnumValue())), codeName(typeName))
+	return presentation.RollbackKeepsLabelNote(ui.CodeSpan(enumLabelLiteral(parsed.AddedEnumValue())), codeName(typeName))
+}
+
+// AddedEnumLabelLiteral returns the label an ALTER TYPE ... ADD VALUE
+// statement adds, as the string constant SQL writes it, so a surface can name
+// the label a rollback keeps without showing the statement. It fails for a
+// statement the parser rejects or one that adds no label.
+func AddedEnumLabelLiteral(statement string) (string, error) {
+	parsed, err := pgstatement.ParseOne(statement)
+	if err != nil {
+		return "", fmt.Errorf("parse enum label addition %q: %w", statement, err)
+	}
+	label := parsed.AddedEnumValue()
+	if label == "" {
+		return "", fmt.Errorf("statement %q adds no enum label", statement)
+	}
+	return enumLabelLiteral(label), nil
 }
 
 // enumStepBlockedReason is the reason an enum type step is blocked with when

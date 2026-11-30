@@ -22,6 +22,7 @@ import (
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/engine"
+	postgresengine "github.com/block/schemabot/pkg/engine/postgres"
 	"github.com/block/schemabot/pkg/lint"
 	"github.com/block/schemabot/pkg/metrics"
 	"github.com/block/schemabot/pkg/proto/ternconv"
@@ -4020,7 +4021,11 @@ func (s *Service) ExecuteRollbackPlanForApply(ctx context.Context, apply *storag
 	}
 
 	out := planResponseFromProto(resp)
-	out.RollbackKeeps = rollbackKeptChanges(plan)
+	kept, err := rollbackKeptChanges(plan)
+	if err != nil {
+		return nil, fmt.Errorf("list the changes a rollback of apply %s keeps: %w", apply.ApplyIdentifier, err)
+	}
+	out.RollbackKeeps = kept
 	if len(out.RollbackKeeps) > 0 {
 		out.RollbackKeepsPlanID = plan.PlanIdentifier
 	}
@@ -4031,12 +4036,20 @@ func (s *Service) ExecuteRollbackPlanForApply(ctx context.Context, apply *storag
 // apply leaves in place, so the rollback says what it does not undo rather
 // than reading as a full restore, or as no change at all when nothing else
 // needs undoing.
-func rollbackKeptChanges(plan *storage.Plan) []*apitypes.RollbackKeptChange {
+func rollbackKeptChanges(plan *storage.Plan) ([]*apitypes.RollbackKeptChange, error) {
 	var kept []*apitypes.RollbackKeptChange
 	for _, tc := range plan.RollbackKeptChanges() {
-		kept = append(kept, &apitypes.RollbackKeptChange{Namespace: tc.Namespace, Name: tc.Table, DDL: tc.DDL})
+		change := &apitypes.RollbackKeptChange{Namespace: tc.Namespace, Name: tc.Table, DDL: tc.DDL}
+		if ddl.OpToStatementType(tc.Operation) == ddl.StatementAlterType {
+			label, err := postgresengine.AddedEnumLabelLiteral(tc.DDL)
+			if err != nil {
+				return nil, fmt.Errorf("type %s.%s in plan %s: %w", tc.Namespace, tc.Table, plan.PlanIdentifier, err)
+			}
+			change.Label = label
+		}
+		kept = append(kept, change)
 	}
-	return kept
+	return kept, nil
 }
 
 // refuseMultiTargetRollback refuses a rollback of an apply in an environment

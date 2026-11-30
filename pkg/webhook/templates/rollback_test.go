@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/glyph"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -636,66 +637,65 @@ func TestRenderRollbackOfRolloutUnsupported(t *testing.T) {
 // its state before the apply.
 func TestRenderRollbackNothingToDoNamesWhatTheRollbackKeeps(t *testing.T) {
 	rendered := RenderRollbackNothingToDo("testapp", "staging", "apply-xyz", "schemabot", RollbackKeptData{
-		Statements: []string{
-			"ALTER TYPE app.mood ADD VALUE 'meh' BEFORE 'ok'",
-			"ALTER TYPE app.mood ADD VALUE 'happy'",
+		Changes: []*apitypes.RollbackKeptChange{
+			{Namespace: "app", Name: "mood", DDL: "ALTER TYPE app.mood ADD VALUE 'meh' BEFORE 'ok'", Label: "'meh'"},
+			{Namespace: "app", Name: "status", DDL: "CREATE TYPE app.status AS ENUM ('new')"},
 		},
 		PlanID: "plan_source",
 	})
 	assert.Equal(t, "## Nothing Else to Roll Back\n\n"+
 		"**Database**: `testapp` | **Environment**: `staging`\n\n"+
 		"⚠️ Rollback keeps these changes from `apply-xyz`: it reverses only table changes, and PostgreSQL can't remove an enum label.\n\n"+
-		"```sql\nALTER TYPE app.mood ADD VALUE 'meh' BEFORE 'ok'\nALTER TYPE app.mood ADD VALUE 'happy'\n```\n\n"+
+		"- the label `'meh'` on `app.mood`\n"+
+		"- the type `app.status`\n\n"+
 		"Nothing else to roll back: every table already matches its state before the apply.", rendered)
 	assert.NotContains(t, rendered, "already matches the state before apply")
 }
 
 // A rollback plan that reverses a table change also names the type changes
-// of the same apply that it leaves in place, beneath the statements it runs.
+// of the same apply that it leaves in place, beneath the statements it runs,
+// as text rather than SQL, so the only SQL the comment shows is what the
+// rollback runs.
 func TestRenderRollbackPlanCommentNamesWhatTheRollbackKeeps(t *testing.T) {
 	data := sampleRollbackPlanUnsafeData()
-	data.RollbackKeeps = RollbackKeptData{Statements: []string{"CREATE TYPE app.mood AS ENUM ('sad', 'ok')"}, PlanID: "plan_source"}
+	data.RollbackKeeps = RollbackKeptData{
+		Changes: []*apitypes.RollbackKeptChange{{Namespace: "app", Name: "mood", DDL: "CREATE TYPE app.mood AS ENUM ('sad', 'ok')"}},
+		PlanID:  "plan_source",
+	}
 	rendered := RenderRollbackPlanComment(data)
 	keeps := "⚠️ Rollback keeps these changes from `apply_8c2f4e1a`: it reverses only table changes, and PostgreSQL can't remove an enum label.\n\n" +
-		"```sql\nCREATE TYPE app.mood AS ENUM ('sad', 'ok')\n```\n"
+		"- the type `app.mood`\n"
 	require.Contains(t, rendered, keeps)
+	assert.NotContains(t, rendered, "CREATE TYPE", "a kept change is named, not shown as SQL")
 	assert.Less(t, strings.Index(rendered, "DROP TABLE `audit_log`"), strings.Index(rendered, keeps),
 		"the kept changes follow the statements the rollback runs")
 	assert.NotContains(t, RenderRollbackPlanComment(sampleRollbackPlanUnsafeData()), "Rollback keeps",
 		"a rollback that keeps nothing says nothing about it")
 }
 
-// A kept statement comes from the PR's schema files, so a backtick run inside
-// it must not close the block it renders in: the fence outgrows it.
-func TestRenderRollbackKeepsFencesPastBacktickRuns(t *testing.T) {
-	statement := "ALTER TYPE app.mood ADD VALUE E'ok\\n```\\n**bold**'"
-	statement = strings.ReplaceAll(statement, "\\n", "\n")
+// A kept type name and label come from the PR's schema files, so a backtick
+// run or a line break in either cannot close its code span or start a block
+// of its own.
+func TestRenderRollbackKeepsQuotesSchemaAuthoredNames(t *testing.T) {
 	rendered := RenderRollbackNothingToDo("testapp", "staging", "apply-xyz", "schemabot", RollbackKeptData{
-		Statements: []string{statement},
-		PlanID:     "plan_source",
+		Changes: []*apitypes.RollbackKeptChange{
+			{Namespace: "app", Name: "mo`od\n```\n**bold**", Label: "E'ok\\n```'"},
+		},
+		PlanID: "plan_source",
 	})
-	assert.Contains(t, rendered, "````sql\n"+statement+"\n````\n")
+	assert.Contains(t, rendered, "- the label ```` E'ok\\n```' ```` on ```` app.mo`od ``` **bold** ````\n")
+	assert.NotContains(t, rendered, "\n```\n")
 }
 
-// A list of kept statements too long for one comment is cut to fit, and the
-// marker names the stored plan the rolled-back apply ran, which holds every
-// statement, in both rendering paths.
-func TestRenderRollbackKeepsCutToFitPointsAtTheSourcePlan(t *testing.T) {
-	statements := make([]string, 0, 2000)
-	for i := range 2000 {
-		statements = append(statements, fmt.Sprintf("ALTER TYPE app.mood ADD VALUE 'label_%04d_%s'", i, strings.Repeat("x", 40)))
+// A list of kept changes longer than the comment names one by one counts the
+// rest and names the stored plan the rolled-back apply ran, which holds every
+// change.
+func TestRenderRollbackKeepsCountsTheRestAndPointsAtTheSourcePlan(t *testing.T) {
+	var changes []*apitypes.RollbackKeptChange
+	for i := range maxRollbackKeptListed + 3 {
+		changes = append(changes, &apitypes.RollbackKeptChange{Namespace: "app", Name: "mood", Label: fmt.Sprintf("'label_%02d'", i)})
 	}
-	kept := RollbackKeptData{Statements: statements, PlanID: "plan_source"}
-	pointer := "the full plan is available from the CLI with `schemabot list-plans -e staging plan_source`"
-
-	nothingElse := RenderRollbackNothingToDo("testapp", "staging", "apply-xyz", "schemabot", kept)
-	assert.LessOrEqual(t, len(nothingElse), GitHubIssueCommentMaxChars)
-	assert.Contains(t, nothingElse, pointer)
-	assert.Contains(t, nothingElse, "Nothing else to roll back", "the closing line survives the cut")
-
-	data := sampleRollbackPlanUnsafeData()
-	data.RollbackKeeps = kept
-	plan := RenderRollbackPlanComment(data)
-	assert.LessOrEqual(t, len(plan), GitHubIssueCommentMaxChars)
-	assert.Contains(t, plan, pointer)
+	rendered := RenderRollbackNothingToDo("testapp", "staging", "apply-xyz", "schemabot", RollbackKeptData{Changes: changes, PlanID: "plan_source"})
+	assert.Equal(t, maxRollbackKeptListed, strings.Count(rendered, "- the label "))
+	assert.Contains(t, rendered, "- and 3 more, listed in the plan the apply ran: `schemabot list-plans -e staging plan_source`\n")
 }

@@ -1346,6 +1346,10 @@ type RollbackKeptChange struct {
 	Name string `json:"name"`
 	// DDL is the statement the apply ran.
 	DDL string `json:"ddl"`
+	// Label is the enum label the change added, as the string constant SQL
+	// writes it ('paid', or E'...' for a label holding a character that does
+	// not print). Empty for a change that created a type.
+	Label string `json:"label,omitempty"`
 }
 
 // ExemptTablesResponse describes live tables in one namespace that no schema

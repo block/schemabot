@@ -37,7 +37,7 @@ func TestExecuteRollbackPlanListsTheTypeChangesItKeeps(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []*apitypes.RollbackKeptChange{
 		{Namespace: "payments", Name: "mood", DDL: "CREATE TYPE payments.mood AS ENUM ('sad', 'ok')"},
-		{Namespace: "payments", Name: "status", DDL: "ALTER TYPE payments.status ADD VALUE 'held'"},
+		{Namespace: "payments", Name: "status", DDL: "ALTER TYPE payments.status ADD VALUE 'held'", Label: "'held'"},
 	}, resp.RollbackKeeps)
 	assert.Equal(t, "plan_source", resp.RollbackKeepsPlanID, "the kept changes name the stored plan that holds them")
 }

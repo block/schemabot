@@ -40,16 +40,22 @@ func WriteRollbackPlan(plan *apitypes.PlanResponse, sourceApplyID string) {
 	}
 }
 
-// WriteRollbackKeeps prints the statements of the apply being rolled back that
-// the rollback leaves in place (apitypes.PlanResponse.RollbackKeeps), or
-// nothing when there are none.
+// WriteRollbackKeeps names the changes of the apply being rolled back that the
+// rollback leaves in place (apitypes.PlanResponse.RollbackKeeps), or prints
+// nothing when there are none. Each is named as text, a type or a label on a
+// type, never as SQL, so the only SQL the plan shows is what the rollback
+// runs.
 func WriteRollbackKeeps(plan *apitypes.PlanResponse, sourceApplyID string) {
 	if len(plan.RollbackKeeps) == 0 {
 		return
 	}
 	fmt.Printf("\n%s  %s\n\n", glyph.Attention, presentation.RollbackKeeps(sourceApplyID))
-	dialect := schema.DialectForDatabaseType(plan.DatabaseType)
 	for _, change := range plan.RollbackKeeps {
-		fmt.Println(IndentSQL(ddl.FormatDDLForDialect(dialect, change.DDL), "    "))
+		typeName := presentation.StripControlText(change.Namespace + "." + change.Name)
+		if change.Label == "" {
+			fmt.Printf("  - %s\n", presentation.RollbackKeptType(typeName))
+			continue
+		}
+		fmt.Printf("  - %s\n", presentation.RollbackKeptLabel(change.Label, typeName))
 	}
 }

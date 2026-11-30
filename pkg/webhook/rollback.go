@@ -422,21 +422,17 @@ func (h *Handler) withdrawUndisclosedRollbackPin(ctx context.Context, pinned *st
 // plan's identifier, so reversal DDL cut to fit names the command that prints
 // the plan in full: the schema files hold the desired schema, not the
 // statements that reverse it.
+func (h *Handler) rollbackPlanCommentData(apply *storage.Apply, planResp *apitypes.PlanResponse, requestedBy string) templates.PlanCommentData {
+	return h.rollbackCommentData(apply.Database, apply.DatabaseType, apply.Environment, apply.ApplyIdentifier, planResp, requestedBy)
+}
+
 // rollbackKept returns what the apply being rolled back changed that the
 // rollback leaves in place, as the rollback plan reports it.
 func rollbackKept(planResp *apitypes.PlanResponse) templates.RollbackKeptData {
 	if planResp == nil {
 		return templates.RollbackKeptData{}
 	}
-	kept := templates.RollbackKeptData{PlanID: planResp.RollbackKeepsPlanID}
-	for _, change := range planResp.RollbackKeeps {
-		kept.Statements = append(kept.Statements, change.DDL)
-	}
-	return kept
-}
-
-func (h *Handler) rollbackPlanCommentData(apply *storage.Apply, planResp *apitypes.PlanResponse, requestedBy string) templates.PlanCommentData {
-	return h.rollbackCommentData(apply.Database, apply.DatabaseType, apply.Environment, apply.ApplyIdentifier, planResp, requestedBy)
+	return templates.RollbackKeptData{Changes: planResp.RollbackKeeps, PlanID: planResp.RollbackKeepsPlanID}
 }
 
 // rollbackCommentData builds the comment data for a rollback plan, naming every

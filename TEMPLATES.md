@@ -9012,10 +9012,8 @@ schemabot apply -e staging -d payments
 
 ⚠️ Rollback keeps these changes from `apply_8c2f4e1a`: it reverses only table changes, and PostgreSQL can't remove an enum label.
 
-```sql
-ALTER TYPE app.mood ADD VALUE 'meh' BEFORE 'ok'
-ALTER TYPE app.mood ADD VALUE 'happy'
-```
+- the label `'meh'` on `app.mood`
+- the label `'happy'` on `app.mood`
 
 Nothing else to roll back: every table already matches its state before the apply.
 </details>

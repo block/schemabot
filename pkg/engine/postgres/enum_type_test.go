@@ -506,3 +506,23 @@ func TestEnumStepRollbackNoteQuotesTheLabel(t *testing.T) {
 		})
 	}
 }
+
+// The label a kept enum label addition names is quoted as the SQL string
+// constant the statement wrote, so a rollback reply names it the way the
+// schema file does, and a statement that adds no label is an error rather
+// than an empty name.
+func TestAddedEnumLabelLiteral(t *testing.T) {
+	label, err := AddedEnumLabelLiteral("ALTER TYPE app.mood ADD VALUE 'meh' BEFORE 'ok'")
+	require.NoError(t, err)
+	assert.Equal(t, "'meh'", label)
+
+	label, err = AddedEnumLabelLiteral("ALTER TYPE app.mood ADD VALUE IF NOT EXISTS 'it''s'")
+	require.NoError(t, err)
+	assert.Equal(t, "'it''s'", label)
+
+	_, err = AddedEnumLabelLiteral("ALTER TYPE app.mood RENAME TO feeling")
+	require.ErrorContains(t, err, "adds no enum label")
+
+	_, err = AddedEnumLabelLiteral("ALTER TYPE app.mood ADD VALUE")
+	require.ErrorContains(t, err, "parse enum label addition")
+}
