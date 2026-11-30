@@ -1,0 +1,175 @@
+# Roll back a schema change
+
+A rollback undoes an apply by running a new schema change. SchemaBot plans the
+database back toward the schema it saved when it planned that apply. You review
+that plan, then confirm it. This page covers when to roll back, how it works,
+and what to do with the pull request afterwards.
+
+**In short:**
+
+- **Roll back from a pull request that hasn't merged.** Comment
+  `schemabot rollback <apply-id> -e <environment>`, review the plan, then
+  comment `schemabot rollback-confirm -e <environment>`. Afterwards, change the
+  pull request's schema files to match the database.
+- **Once the pull request has merged, open a new pull request with the inverse
+  change.** It plans, applies and merges like any other change.
+- **A rollback restores the schema, not the data.** Rows deleted along with a
+  dropped column or table don't come back.
+
+## Pick the right path
+
+| Situation | What to do |
+|---|---|
+| You tried a change in staging and decided against it | Roll it back from the pull request, then drop the change from the schema files. |
+| An apply on an open pull request caused a problem | Roll it back from the pull request, then fix or drop the change. |
+| The pull request has merged | Open a new pull request with the inverse change. |
+| The apply is still running | `stop` or `cancel` it instead; see the [CLI guide](cli.md). |
+| A Vitess apply is still in its revert window | `schemabot revert <apply-id> -e <environment>`; see [Rollback and revert on Vitess](#rollback-and-revert-on-vitess). |
+| A later apply has completed on the same database and environment | Revert the change in the schema files, in the open pull request or a new one. |
+| The apply ran on more than one target | Revert the change in the schema files, then apply. |
+
+### When rollback helps
+
+Rollback is most useful before a change merges, while you are still finding out
+whether you want it:
+
+- **Experiments in staging.** Try an index against a slow query, or a column
+  for a feature you're prototyping. If it doesn't pan out, roll it back and
+  drop it from the pull request, and staging looks as it did before.
+- **A staging apply that went wrong.** The application broke against the new
+  schema, or the change was heavier than expected. Roll it back, then fix the
+  change on the same pull request.
+
+### Once the pull request has merged
+
+Open a new pull request that changes the schema files back. Don't roll back
+the merged pull request's apply: the base branch still declares the change, so
+the next pull request that plans this database would propose it again. A new
+pull request keeps the schema files and the database in agreement, and it goes
+through the usual review, environment order and checks.
+
+## How a rollback works
+
+When SchemaBot plans a change, it saves the schema of the database's tables as
+they are before the change. A rollback plans from those saved files against the
+database as it is now. That makes a rollback an ordinary plan: you see its DDL,
+its lint findings and its unsafe changes before anything runs, and it runs as a
+new apply with its own apply ID.
+
+Suppose `apply-example-73` added the index `idx_status` to `orders` in staging,
+and you want it gone:
+
+```
+┌────────────────────────────────────────────────┐
+│ schemabot rollback apply-example-73 -e staging │
+│ plans orders back toward the saved schema:     │
+│   ALTER TABLE `orders` DROP INDEX `idx_status` │
+│ takes the database lock, pins this plan        │
+└───────────────────────┬────────────────────────┘
+                        │ you review the plan
+                        ▼
+┌────────────────────────────────────────────────┐
+│ schemabot rollback-confirm -e staging          │
+│   --allow-unsafe                               │
+│ runs the pinned plan as apply-example-74       │
+└───────────────────────┬────────────────────────┘
+                        │ apply-example-74 completes
+                        ▼
+┌────────────────────────────────────────────────┐
+│ staging check: action_required                 │
+│ the PR still adds idx_status; the database     │
+│ no longer has it                               │
+└────────────────────────────────────────────────┘
+```
+
+Dropping an index is an unsafe change, so this rollback needs `--allow-unsafe`,
+exactly as an apply would.
+
+The rollback plan covers every table that differs from the saved schema. If
+someone changed the database outside SchemaBot after the apply, that change
+shows up in the rollback plan too, so read the plan before you confirm it.
+
+## Roll back from the pull request
+
+![A rollback on a pull request: the rollback plan, its confirmation, the blocked check, and the commit and plan that clear it](../assets/pr-rollback-demo.gif)
+
+1. **Find the apply ID.** The apply's progress and summary comments on the pull
+   request show it, for example `apply-example-73`.
+2. **Plan the rollback.** Comment
+   `schemabot rollback <apply-id> -e <environment>`. SchemaBot posts a
+   *Schema Rollback Plan* comment with the DDL, takes the database lock, and
+   pins that plan. Nothing runs yet, and the check doesn't change.
+3. **Confirm it.** Comment `schemabot rollback-confirm -e <environment>`. Add
+   `--allow-unsafe` when the plan lists unsafe changes, such as dropping a
+   table or an index the apply created. Progress comments follow, as they do
+   for an apply.
+4. **Make the pull request match.** The check now blocks the merge, because
+   the pull request still asks for the change. Push a commit that removes the
+   change from the schema files, then comment
+   `schemabot plan -e <environment> -d <database>`. That plan clears the block
+   once the files and the database match, and otherwise lists what still
+   differs.
+
+To back out before you confirm, comment `schemabot unlock`. That drops the
+pinned rollback plan and releases the lock.
+
+SchemaBot also re-plans other open pull requests for the database once the
+rollback completes, as it does after any apply, so their checks reflect the
+schema the rollback left. [Check runs](check-runs.md#rollback) has the full set
+of check states.
+
+## Roll back from the CLI
+
+`schemabot rollback <apply-id> -e <environment>` shows the same plan in the
+terminal and asks for confirmation, then follows the new apply to completion.
+See [Review a rollback before running it](cli.md#review-a-rollback-before-running-it)
+for the full output.
+
+![CLI rollback previews the index change, accepts confirmation, and completes a new apply](../assets/cli-rollback.gif)
+
+## Who can roll back
+
+- **The people who can apply to the database.** A rollback runs DDL, so it
+  checks the same authorization as an apply.
+- **No approving review, passing checks, or earlier environment first.**
+  A rollback is the recovery path, so it skips the gates an apply waits on.
+- **During a freeze, from the pull request.** A freeze never holds a pull
+  request rollback. It does hold a CLI or API rollback; see
+  [Freeze an environment](freeze.md).
+
+## Which applies can be rolled back
+
+A rollback is refused, with the reason and what to do instead, unless the
+apply:
+
+- **has completed.** A running or stopped apply is stopped or cancelled
+  instead.
+- **is the latest completed apply** on its database and environment.
+- **ran from this pull request**, when you roll back with a comment.
+- **saved the schema when it was planned.** If it couldn't, the refusal names
+  the tables and why.
+- **ran on one target.** A rollback is one plan, made against one target.
+
+## What a rollback doesn't undo
+
+- **Data.** A rollback restores the schema, not the rows. Rolling back an
+  added column or table drops it, along with everything written to it since,
+  which is why that rollback needs `--allow-unsafe`. Rolling back a dropped
+  column or table adds it back empty. Restore lost rows from a backup.
+- **PostgreSQL types.** A rollback reverses table changes only. Types the
+  apply created or changed stay in place, and PostgreSQL can't remove an enum
+  label at all. The rollback plan lists what it keeps. When the types are all
+  that changed, it says there is nothing else to roll back.
+- **Tables in `ignore_tables`.** They stay out of the rollback, as they stayed
+  out of the apply.
+- **Changes the engine refuses.** When the rollback plan contains a change the
+  engine can't run, the plan says why and nothing runs. Revert the change in
+  the schema files instead, with the fix the refusal names.
+
+## Rollback and revert on Vitess
+
+On Vitess through PlanetScale, an apply keeps a revert window open after
+cutover. While the window is open, `schemabot revert <apply-id> -e <environment>`
+undoes the deploy request inside PlanetScale, without planning a new change.
+Once the window closes, or when you close it with `skip-revert`, a rollback is
+the way to undo it. See [Vitess on PlanetScale](vitess.md).

@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Render the multi-target PR timelines (every target, --target, a stopped
 // and resumed rollout, an apply a second person lets through a freeze, and
-// one its author lets through on a reason) with one reusable browser session. Requires Playwright and ImageMagick.
+// one its author lets through on a reason, and a rollback of a change tried
+// out in staging) with one reusable browser session. Requires Playwright and ImageMagick.
 const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
 const {execFileSync}=require('node:child_process');
 const {pathToFileURL}=require('node:url');
@@ -33,6 +34,12 @@ const scenarios=[
   checks:[[8,'#refusal-body',['Apply Blocked by a Freeze','freeze-abc','Go ahead with a reason','No approval is needed']],[8,'#apply-body',['Not applied']],
    [8,'#checks',['1 apply pending','Merging is blocked']],[17,'#command2-body',['--override','Hotfix: checkout needs the gift_note column']],
    [19,'#progress-body',['Complete']],[24,'#checks',['All checks have passed','Pull request successfully merged']]]},
+ // A change tried out in staging and rolled back: the check blocks the merge
+ // until a commit drops the change from the pull request and a plan agrees.
+ {name:'rollback',page:'pr-rollback-demo.html',gif:'assets/pr-rollback-demo.gif',timing:freezeTiming,intro:0,length:30,
+  checks:[[0,'#checks',['All applies complete']],[9,'#plan-body',['Schema Rollback Plan','DROP INDEX','--allow-unsafe']],
+   [17,'#summary-body',['Rollback Complete','Rolled back successfully']],[17,'#checks',['1 apply pending','Merging is blocked']],
+   [27,'#noChanges-body',['No schema changes detected']],[28,'#checks',['Schema up to date','All checks have passed']]]},
  {name:'stop',page:'pr-multi-target-stop-demo.html',gif:'assets/pr-multi-target-stop-demo.gif',timing:stopTiming,intro:0,length:32,
   checks:[[0,'#checks',['Apply in progress','Merging is blocked']],
    [10,'#stopped-body',['Schema Change Stopped','3 stopped','schemabot start apply-example-91 -e production']],
