@@ -19,13 +19,17 @@ var sqlFence = regexp.MustCompile("(?s)```sql\n(.*?)```")
 
 // A plan's SQL holds only the statements the apply runs, on every surface
 // (UX-10). A statement that carries every kind of callout, the catalog-only
-// label and an engine note, renders each one as text beneath the statement
-// in both the PR comment and the CLI, and neither puts it inside the SQL.
+// label, an engine note and a detail of that note, renders each one as text
+// beneath the statement in both the PR comment and the CLI, and neither puts
+// it inside the SQL.
 func TestPlanSQLHoldsOnlyStatements(t *testing.T) {
 	stmt := "ALTER TABLE public.orders ADD COLUMN note text"
-	note := `Rebuilds invalid index "public"."orders_note_key": once no build is running on it, the apply drops the invalid copy and builds it again.`
-	callouts := presentation.StatementCallouts(true, []string{note})
-	require.Len(t, callouts, 2)
+	notes := []string{
+		"Rebuilds invalid index `public.orders_note_key`:",
+		"Once no build is running on it, the apply drops the invalid copy and builds it again.",
+	}
+	callouts := presentation.StatementCallouts(true, notes)
+	require.Len(t, callouts, 3)
 
 	comment := webhooktemplates.RenderPlanComment(webhooktemplates.PlanCommentData{
 		Database:     "shop",
@@ -35,7 +39,7 @@ func TestPlanSQLHoldsOnlyStatements(t *testing.T) {
 			Keyspace:    "public",
 			Statements:  []string{stmt},
 			CatalogOnly: map[string]bool{stmt: true},
-			Notes:       map[string][]string{stmt: {note}},
+			Notes:       map[string][]string{stmt: notes},
 		}},
 	})
 	blocks := sqlFence.FindAllStringSubmatch(comment, -1)
@@ -51,7 +55,7 @@ func TestPlanSQLHoldsOnlyStatements(t *testing.T) {
 	cli := captureStdout(t, func() {
 		WriteSQLChanges([]DDLChange{{
 			ChangeType: "ALTER", TableName: "orders", DDL: stmt,
-			CatalogOnly: true, Notes: []string{note},
+			CatalogOnly: true, Notes: notes,
 		}}, schema.DialectPostgres)
 	})
 	lines := strings.Split(ansiEscape.ReplaceAllString(cli, ""), "\n")

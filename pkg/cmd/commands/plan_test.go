@@ -1176,18 +1176,23 @@ func refusedAndUnsafePlan() *apitypes.PlanResponse {
 }
 
 // The CLI plan prints the engine's notes about a change beneath its DDL, in
-// the words the plan comment uses, outside the SQL (UX-10).
+// the words the plan comment uses, outside the SQL (UX-10): an ℹ️ line, with
+// each detail as a bullet beneath its text.
 func TestWriteSQLChangesPrintsNotes(t *testing.T) {
 	changes := []templates.DDLChange{{
 		ChangeType: "ALTER", TableName: "events",
-		DDL:   "CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON public.events (name)",
-		Notes: []string{`Rebuilds invalid index "public"."events_name_key": once no build is running on it, the apply drops the invalid copy and builds it again.`},
+		DDL: "CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON public.events (name)",
+		Notes: []string{
+			"Rebuilds invalid index `public.events_name_key`:",
+			"Once no build is running on it, the apply drops the invalid copy and builds it again.",
+		},
 	}}
 	output := stripAnsi(captureStdout(func() {
 		templates.WriteSQLChanges(changes, schema.DialectPostgres)
 	}))
 
-	assert.Contains(t, output, "     ~ events\n       CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON public.events USING btree (name);\n       "+glyph.Info+" Rebuilds invalid index \"public\".\"events_name_key\": once no build is running on it, the apply drops the invalid copy and builds it again.\n")
+	assert.Contains(t, output, "     ~ events\n       CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON public.events USING btree (name);\n       "+glyph.Info+" Rebuilds invalid index `public.events_name_key`:\n"+
+		"          - Once no build is running on it, the apply drops the invalid copy and builds it again.\n")
 }
 
 // Two environments that run the same DDL but note different things about it

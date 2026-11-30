@@ -9,6 +9,7 @@ import (
 	pgstatement "github.com/block/pg-sprite/pkg/statement"
 
 	"github.com/block/schemabot/pkg/ddl"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // invalidIndexRebuilds names the live indexes the plan's creates rebuild: an
@@ -32,10 +33,12 @@ func invalidIndexRebuilds(report pgplan.Report) map[string]bool {
 }
 
 // invalidIndexRebuildNotes returns the notes for a planned statement that
-// rebuilds one of rebuilds, and nil for every other statement. A unique
-// index also says that its build fails while rows repeat its key, since
-// the duplicate rows that left the old build invalid fail the rebuild the
-// same way.
+// rebuilds one of rebuilds, and nil for every other statement. The first
+// note names the index and the rest say what the apply does with it, so they
+// render as one callout with a bullet per detail (presentation
+// StatementCallouts). A unique index also says that its build fails while
+// rows repeat its key, since the duplicate rows that left the old build
+// invalid fail the rebuild the same way.
 func invalidIndexRebuildNotes(rebuilds map[string]bool, schema, sql string, parser ddl.StatementParser) ([]string, error) {
 	if len(rebuilds) == 0 {
 		return nil, nil
@@ -47,36 +50,56 @@ func invalidIndexRebuildNotes(rebuilds map[string]bool, schema, sql string, pars
 	if index == "" || !rebuilds[index] {
 		return nil, nil
 	}
-	notes := []string{fmt.Sprintf("Rebuilds invalid index %s: once no build is running on it, the apply drops the invalid copy and builds it again.", qualifiedIndexName(schema, index))}
+	notes := []string{
+		"Rebuilds invalid index " + qualifiedIndexName(schema, index) + ":",
+		"Once no build is running on it, the apply drops the invalid copy and builds it again.",
+	}
 	if !unique {
 		return notes, nil
 	}
 	key, err := pgstatement.ParseUniqueIndex(sql)
 	if err != nil {
-		return nil, fmt.Errorf("read the key of rebuilt unique index %s: %w", qualifiedIndexName(schema, index), err)
+		return nil, fmt.Errorf("read the key of rebuilt unique index %s: %w", quoteName(schema, index), err)
 	}
 	return append(notes, "The build fails while rows repeat its key"+uniqueKeyColumns(key)+"."), nil
 }
 
-// qualifiedIndexName quotes index under schema, or alone when the plan has
-// no schema to qualify it with.
+// qualifiedIndexName renders index under schema as code, or alone when the
+// plan has no schema to qualify it with.
 func qualifiedIndexName(schema, index string) string {
 	if schema == "" {
-		return quoteName(index)
+		return codeName(index)
 	}
-	return quoteName(schema, index)
+	return codeName(schema, index)
 }
 
-// uniqueKeyColumns renders a unique key's columns as " (a, b)" for the
-// rebuild note, or nothing when an element is an expression, which has no
-// column name to show.
+// uniqueKeyColumns renders a unique key's columns as code, " (`a`, `b`)", for
+// the rebuild note, or nothing when an element is an expression, which has
+// no column name to show.
 func uniqueKeyColumns(key pgstatement.UniqueKey) string {
 	columns := make([]string, 0, len(key.Columns))
 	for _, c := range key.Columns {
 		if c.Column == "" {
 			return ""
 		}
-		columns = append(columns, quoteName(c.Column))
+		columns = append(columns, codeName(c.Column))
 	}
 	return " (" + strings.Join(columns, ", ") + ")"
+}
+
+// codeName renders a name as a markdown code span, written as it would be
+// pasted into SQL: each part bare unless PostgreSQL needs it quoted
+// (pgstatement.QuoteIdent), joined by a dot. A part holding a character that
+// does not print takes quoteName's Unicode escape form instead, so the name
+// stays on one visible line and still names that exact object.
+func codeName(parts ...string) string {
+	rendered := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if hasUnprintable(part) {
+			rendered = append(rendered, quoteName(part))
+			continue
+		}
+		rendered = append(rendered, pgstatement.QuoteIdent(part))
+	}
+	return ui.CodeSpan(strings.Join(rendered, "."))
 }

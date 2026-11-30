@@ -268,10 +268,19 @@ func WriteSQLChanges(changes []DDLChange, dialect schema.Dialect) {
 		fmt.Print(formatProgressDDLForDialect(dialect, change.DDL))
 		// Callouts follow the statement as text, outside its SQL (UX-10).
 		for _, line := range presentation.StatementCallouts(change.CatalogOnly, change.Notes) {
-			fmt.Println(indentContent + line)
+			fmt.Println(indentContent + calloutIndent(line) + line)
 		}
 		fmt.Println()
 	}
+}
+
+// calloutIndent returns the extra indent that sets a callout's detail line
+// beneath the text of the ℹ️ line it details, rather than beneath the glyph.
+func calloutIndent(line string) string {
+	if strings.HasPrefix(line, presentation.CalloutDetailPrefix) {
+		return "   "
+	}
+	return ""
 }
 
 // combineAlterStatements combines multiple ALTER statements for the same table
