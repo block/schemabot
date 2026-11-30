@@ -2,6 +2,7 @@ package webhook
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"testing"
 
@@ -180,4 +181,91 @@ func TestRollbackConfirmCommandCoreFailsClosedWhenThePRStateIsUnreadable(t *test
 	assert.Zero(t, lockStore.releaseCalls, "an unverified PR state must not release the pinned lock")
 	body := requireComment(t, comments, "unverified PR state comment")
 	assert.Contains(t, body, "Could not verify the pull request state, so the command was blocked. Retry, and see server logs if it persists.")
+}
+
+// A rollback can pin a plan and take the database lock while its PR is open,
+// and the PR can merge before the rollback is confirmed. The refusal then names
+// unlock, which works on a merged PR, so the lock this PR still holds does not
+// block applies from the PR that reverts the change. A database with no lock,
+// or one locked by another owner, gets no unlock line; a lock that cannot be
+// read gets the conditional line. The refusal is terminal in every case.
+func TestRollbackCommandCoreMergedPRRefusalNamesUnlockOnlyForALockThePRHolds(t *testing.T) {
+	prLock := &storage.Lock{DatabaseName: "orders", DatabaseType: storage.DatabaseTypeMySQL, Owner: "octocat/hello-world#1", Repository: "octocat/hello-world", PullRequest: 1}
+	otherLock := &storage.Lock{DatabaseName: "orders", DatabaseType: storage.DatabaseTypeMySQL, Owner: "octocat/hello-world#2", Repository: "octocat/hello-world", PullRequest: 2}
+	tests := []struct {
+		name       string
+		lock       *storage.Lock
+		getErr     error
+		wantUnlock string
+	}{
+		{name: "lock held by this PR", lock: prLock, wantUnlock: "This PR still holds the lock on `orders`"},
+		{name: "no lock", lock: nil},
+		{name: "lock held by another PR", lock: otherLock},
+		{name: "lock lookup fails", getErr: errors.New("storage unavailable"), wantUnlock: "If this PR still holds it, release it"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client, mux := setupGitHubServer(t)
+			comments := recordComments(t, mux)
+			serveRollbackGatePullRequest(mux, "closed", true)
+			lockStore := &rollbackTestLockStore{lock: tc.lock, getErr: tc.getErr}
+			h := unlockTestHandler(t, validRollbackStorage(lockStore), ghclient.NewInstallationClient(client, testLogger()))
+
+			retry, err := h.rollbackCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "testuser", rollbackCommand())
+
+			require.NoError(t, err)
+			assert.False(t, retry, "the merged-PR refusal is terminal even when the lock cannot be read")
+			assert.Zero(t, lockStore.acquireCalls)
+			assert.Zero(t, lockStore.releaseCalls, "the refusal points at unlock and never releases the lock itself")
+			body := requireComment(t, comments, "merged PR rollback refusal")
+			assert.Contains(t, body, "Rollback Blocked: PR Is Merged")
+			if tc.wantUnlock == "" {
+				assert.NotContains(t, body, "unlock")
+				return
+			}
+			assert.Contains(t, body, tc.wantUnlock)
+			assert.Contains(t, body, "`schemabot unlock` on this PR")
+			assert.NotContains(t, body, "storage unavailable", "the raw lookup failure stays in the server logs")
+		})
+	}
+}
+
+// The rollback-confirm refusal carries the same unlock line, which matters most
+// here: the confirmation is the command whose pinned plan the lock holds. A PR
+// with no lock of its own never reaches the merged-PR gate, because
+// rollback-confirm answers "No Lock Found" first.
+func TestRollbackConfirmCommandCoreMergedPRRefusalNamesUnlockOnlyForALockThePRHolds(t *testing.T) {
+	tests := []struct {
+		name       string
+		locks      []*storage.Lock
+		getErr     error
+		wantUnlock string
+	}{
+		{name: "lock held by this PR", locks: []*storage.Lock{pinnedRollbackLock()}, wantUnlock: "This PR still holds the lock on `orders`"},
+		{name: "lock lookup fails", locks: []*storage.Lock{pinnedRollbackLock()}, getErr: errors.New("storage unavailable"), wantUnlock: "If this PR still holds it, release it"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client, mux := setupGitHubServer(t)
+			comments := recordComments(t, mux)
+			serveRollbackGatePullRequest(mux, "closed", true)
+			lockStore := &rollbackConfirmTestLockStore{locks: tc.locks, getErr: tc.getErr}
+			h := unlockTestHandler(t, pinnedRollbackStorage(lockStore, emptyPinnedRollbackPlan()), ghclient.NewInstallationClient(client, testLogger()))
+
+			retry, err := h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", rollbackConfirmCommand())
+
+			require.NoError(t, err)
+			assert.False(t, retry)
+			assert.Zero(t, lockStore.releaseCalls, "the refusal points at unlock and never releases the pinned lock itself")
+			body := requireComment(t, comments, "merged PR rollback-confirm refusal")
+			assert.Contains(t, body, "Rollback Blocked: PR Is Merged")
+			if tc.wantUnlock == "" {
+				assert.NotContains(t, body, "unlock")
+				return
+			}
+			assert.Contains(t, body, tc.wantUnlock)
+			assert.Contains(t, body, "`schemabot unlock` on this PR")
+			assert.NotContains(t, body, "storage unavailable")
+		})
+	}
 }

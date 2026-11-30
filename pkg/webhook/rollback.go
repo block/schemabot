@@ -183,7 +183,7 @@ func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr in
 
 	// A merged PR's change is on the base branch, so a rollback from it is
 	// refused before the source apply is validated or any lock is taken.
-	if merged, gateErr := h.enforceRollbackPRNotMerged(ctx, client, repo, pr, installationID, action.Rollback, environment, requestedBy, result.SuppressRetryComments); gateErr != nil {
+	if merged, gateErr := h.enforceRollbackPRNotMerged(ctx, client, repo, pr, installationID, action.Rollback, environment, database, dbType, requestedBy, result.SuppressRetryComments); gateErr != nil {
 		return !errors.Is(gateErr, errGitHubAppResolution), fmt.Errorf("rollback command merged-PR gate %s#%d: %w", repo, pr, gateErr)
 	} else if merged {
 		return false, nil
@@ -847,7 +847,7 @@ func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string
 	// A merged PR's change is on the base branch, so a confirmation from it is
 	// refused before anything is released or run. Any pinned rollback is left
 	// untouched.
-	if merged, gateErr := h.enforceRollbackPRNotMerged(ctx, client, repo, pr, installationID, action.RollbackConfirm, environment, requestedBy, result.SuppressRetryComments); gateErr != nil {
+	if merged, gateErr := h.enforceRollbackPRNotMerged(ctx, client, repo, pr, installationID, action.RollbackConfirm, environment, database, dbType, requestedBy, result.SuppressRetryComments); gateErr != nil {
 		return true, fmt.Errorf("rollback-confirm command merged-PR gate %s#%d database %s: %w", repo, pr, database, gateErr)
 	} else if merged {
 		return false, nil

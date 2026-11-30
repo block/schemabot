@@ -274,18 +274,44 @@ type RollbackOfRolloutUnsupportedData struct {
 	Tenant string
 }
 
+// RollbackLockHint says what the refusal of a rollback from a merged PR tells
+// the operator about the database lock the PR may still hold.
+type RollbackLockHint int
+
+const (
+	// RollbackLockHintNone is for a database whose lock this PR does not hold.
+	RollbackLockHintNone RollbackLockHint = iota
+	// RollbackLockHintHeld is for a lock this PR is known to hold.
+	RollbackLockHintHeld
+	// RollbackLockHintUnknown is for a lock lookup that failed, so whether this
+	// PR holds the lock is not known.
+	RollbackLockHintUnknown
+)
+
 // RenderRollbackBlockedMergedPR renders the refusal of a rollback command from
 // a PR that has merged. The merge put the change on the default branch, so
 // rolling the database back from this PR would leave the next plan proposing
 // the change again. What undoes it for good is a new PR that reverts the
 // change in the schema files. The refusal is the command's answer, so it names
 // the remedy and carries no retry hint.
-func RenderRollbackBlockedMergedPR(environment, requestedBy string) string {
+//
+// A lock this PR still holds on the database blocks applies from the new PR,
+// so lock says whether to tell the operator to release it with `unlock`, which
+// works on a merged PR.
+func RenderRollbackBlockedMergedPR(environment, requestedBy, database, tenant string, lock RollbackLockHint) string {
 	var sb strings.Builder
 	writeEnvironmentTitle(&sb, glyph.Refused+" Rollback Blocked: PR Is Merged", environment)
 	writeRequesterOrTimestamp(&sb, requestedBy)
 	sb.WriteString("\nThis PR is already merged, so its schema changes are now on the default branch. Rolling back from here would leave the next plan proposing them again.\n\n")
 	sb.WriteString("To undo the change, open a new PR that reverts it in the schema files, then apply from there.\n")
+	unlock := AppendTenantFlag("schemabot unlock", tenant)
+	switch lock {
+	case RollbackLockHintHeld:
+		fmt.Fprintf(&sb, "\nThis PR still holds the lock on `%s`, which blocks applies from the new PR. Release it first by commenting `%s` on this PR.\n", database, unlock)
+	case RollbackLockHintUnknown:
+		fmt.Fprintf(&sb, "\nThe lock on `%s` could not be checked. If this PR still holds it, release it before applying from the new PR by commenting `%s` on this PR.\n", database, unlock)
+	case RollbackLockHintNone:
+	}
 	return sb.String()
 }
 

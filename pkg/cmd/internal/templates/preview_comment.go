@@ -191,6 +191,8 @@ func previewCommentAllOutput() {
 		{"SUMMARY: ROLLBACK COMPLETE", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackSummaryCompleted()) }},
 		{"ROLLBACK REFUSED: MULTIPLE TARGETS", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackOfRolloutUnsupported()) }},
 		{"ROLLBACK REFUSED: PR IS MERGED", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackBlockedMergedPR()) }},
+		{"ROLLBACK REFUSED: PR IS MERGED, LOCK HELD", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackBlockedMergedPRLockHeld()) }},
+		{"ROLLBACK REFUSED: PR IS MERGED, LOCK UNKNOWN", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackBlockedMergedPRLockUnknown()) }},
 		{"ROLLBACK: NOTHING ELSE TO ROLL BACK", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackNothingElse()) }},
 	}
 
@@ -482,6 +484,8 @@ func previewCommentApplyFlowAllOutput() {
 		{"SUMMARY: ROLLBACK COMPLETE", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackSummaryCompleted()) }},
 		{"ROLLBACK REFUSED: MULTIPLE TARGETS", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackOfRolloutUnsupported()) }},
 		{"ROLLBACK REFUSED: PR IS MERGED", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackBlockedMergedPR()) }},
+		{"ROLLBACK REFUSED: PR IS MERGED, LOCK HELD", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackBlockedMergedPRLockHeld()) }},
+		{"ROLLBACK REFUSED: PR IS MERGED, LOCK UNKNOWN", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackBlockedMergedPRLockUnknown()) }},
 		{"ROLLBACK: NOTHING ELSE TO ROLL BACK", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackNothingElse()) }},
 		{"ROLLBACK-CONFIRM REFUSED: ROLLBACK PLAN STORED WITHOUT ROUTING", func() { fmt.Print(webhook.PreviewRollbackConfirmPlanWithoutRouting()) }},
 	}
