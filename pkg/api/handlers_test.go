@@ -1319,7 +1319,12 @@ func (m *mockTernClient) PlanDiff(ctx context.Context, req *ternv1.PlanRequest) 
 		return nil, m.planErr
 	}
 	if m.planResp != nil {
-		return &ternv1.PlanDiffResponse{Changes: m.planResp.GetChanges(), Shards: m.planResp.GetShards()}, nil
+		return &ternv1.PlanDiffResponse{
+			Engine: m.planResp.GetEngine(), Changes: m.planResp.GetChanges(), Shards: m.planResp.GetShards(),
+			LintViolations: m.planResp.GetLintViolations(), Errors: m.planResp.GetErrors(),
+			ExistingCopies: m.planResp.GetExistingCopies(), ExemptTables: m.planResp.GetExemptTables(),
+			UnmatchedDropTables: m.planResp.GetUnmatchedDropTables(),
+		}, nil
 	}
 	return nil, nil
 }

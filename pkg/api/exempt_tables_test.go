@@ -528,10 +528,10 @@ func TestExecuteRollbackPlanCarriesIgnoreTablesButNeverDropTables(t *testing.T) 
 	require.NotNil(t, resp)
 
 	client := svc.ternClients[DefaultDeployment+"/staging"].(*mockTernClient)
-	require.NotNil(t, client.planReq)
-	assert.Equal(t, []string{"flyway_schema_history"}, client.planReq.GetIgnoreTables(),
+	require.NotNil(t, client.planDiffReq)
+	assert.Equal(t, []string{"flyway_schema_history"}, client.planDiffReq.GetIgnoreTables(),
 		"the rollback re-plan withholds what the source plan was reviewed under")
-	assert.Empty(t, client.planReq.GetDropTables(),
+	assert.Empty(t, client.planDiffReq.GetDropTables(),
 		"the rollback re-plan is never asked to drop what the source plan listed")
 
 	require.NotNil(t, plans.created)

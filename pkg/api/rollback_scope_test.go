@@ -18,6 +18,7 @@ import (
 // the full plan until the request withholds the drifted table, then the plan
 // without it, through either the storing Plan call or the PlanDiff call that
 // stores nothing. It records every request and which call it came through.
+// A rollback never asks for the storing call: it stores the diff it checked.
 type scopedRollbackClient struct {
 	mockTernClient
 	withheld string
@@ -43,7 +44,7 @@ func (c *scopedRollbackClient) Plan(_ context.Context, req *ternv1.PlanRequest) 
 func (c *scopedRollbackClient) PlanDiff(_ context.Context, req *ternv1.PlanRequest) (*ternv1.PlanDiffResponse, error) {
 	c.calls = append(c.calls, "diff")
 	resp := c.answer(req)
-	return &ternv1.PlanDiffResponse{Changes: resp.GetChanges(), Shards: resp.GetShards()}, nil
+	return &ternv1.PlanDiffResponse{Changes: resp.GetChanges(), Shards: resp.GetShards(), ExemptTables: resp.GetExemptTables()}, nil
 }
 
 func rollbackUsersChange() *ternv1.TableChange {
@@ -90,16 +91,17 @@ func TestExecuteRollbackPlanLeavesAloneTheTablesTheApplyDidNotChange(t *testing.
 	resp, err := svc.ExecuteRollbackPlanForApply(t.Context(), apply)
 	require.NoError(t, err)
 
-	assert.Equal(t, []string{"diff", "diff", "plan"}, client.calls,
-		"only the plan the rollback settles on is planned through the call that stores it")
-	require.Len(t, client.requests, 3)
+	assert.Equal(t, []string{"diff", "diff"}, client.calls,
+		"the rollback stores the diff it checked and never asks the data plane to store a plan")
+	require.Len(t, client.requests, 2)
 	assert.Equal(t, []string{"flyway_schema_history"}, client.requests[0].GetIgnoreTables())
 	for _, req := range client.requests[1:] {
 		assert.Equal(t, []string{"flyway_schema_history", "orders"}, req.GetIgnoreTables(),
 			"the re-plan withholds the drifted table on top of the recorded entries")
 	}
 
-	assert.Equal(t, "plan_rollback", resp.PlanID)
+	require.NotEmpty(t, resp.PlanID)
+	assert.NotEqual(t, "plan_rollback", resp.PlanID, "the plan identifier is minted for the checked diff")
 	require.Len(t, resp.Changes, 1)
 	require.Len(t, resp.Changes[0].TableChanges, 1)
 	assert.Equal(t, "ALTER TABLE `users` DROP COLUMN `note`", resp.Changes[0].TableChanges[0].DDL)
@@ -109,7 +111,7 @@ func TestExecuteRollbackPlanLeavesAloneTheTablesTheApplyDidNotChange(t *testing.
 		"a table withheld only to scope the rollback is not reported as withheld by ignore_tables")
 
 	require.NotNil(t, plans.created)
-	assert.Equal(t, "plan_rollback", plans.created.PlanIdentifier)
+	assert.Equal(t, resp.PlanID, plans.created.PlanIdentifier)
 	changes := plans.created.FlatDDLChanges()
 	require.Len(t, changes, 1)
 	assert.Equal(t, "users", changes[0].Table)
@@ -170,6 +172,26 @@ func TestExecuteRollbackPlanRefusesWhenScopingChangesTheReversal(t *testing.T) {
 // index, row security, policy and policy comment included. A MySQL file keeps
 // the statements on its other tables. Every other file is passed through as
 // it was captured.
+// On a sharded keyspace the full rollback runs the users change on shard -80.
+// Withholding the drifted table moves the same statement to shard 80-. The
+// SQL is the same, but it runs on a different shard than the plan the
+// rollback was scoped from, so the scoped plan is refused.
+func TestRollbackScopeRefusesTheSameStatementOnAnotherShard(t *testing.T) {
+	source := rollbackSourcePlan()
+	onShard := func(shard string) *ternv1.PlanDiffResponse {
+		return &ternv1.PlanDiffResponse{Shards: []*ternv1.ShardPlan{{
+			Shard: shard, Namespace: "payments", Changes: []*ternv1.TableChange{rollbackUsersChange()},
+		}}}
+	}
+
+	err := rollbackScopeKeptSourceChanges(onShard("-80"), onShard("80-"), source)
+	require.Error(t, err)
+	assert.Equal(t, "the scoped plan changes table payments.users differently", err.Error())
+
+	require.NoError(t, rollbackScopeKeptSourceChanges(onShard("-80"), onShard("-80"), source),
+		"the same statement on the same shard is the same plan")
+}
+
 func TestWithoutRollbackLeftTablesStripsOnlyTheLeftTables(t *testing.T) {
 	tests := []struct {
 		name         string

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"log/slog"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -35,8 +36,7 @@ func TestExecuteRollbackPlanForApplyUsesRequestedApplyOriginalFiles(t *testing.T
 
 	st := mysqlstore.New(db)
 	mock := &mockTernClient{
-		planResp: &ternv1.PlanResponse{
-			PlanId: "plan-rollback-requested-apply",
+		planDiffResp: &ternv1.PlanDiffResponse{
 			Engine: ternv1.Engine_ENGINE_SPIRIT,
 			Changes: []*ternv1.SchemaChange{
 				{
@@ -145,17 +145,17 @@ func TestExecuteRollbackPlanForApplyUsesRequestedApplyOriginalFiles(t *testing.T
 
 	resp, err := svc.ExecuteRollbackPlanForApply(ctx, requestedApply)
 	require.NoError(t, err)
-	require.Equal(t, "plan-rollback-requested-apply", resp.PlanID)
+	require.True(t, strings.HasPrefix(resp.PlanID, "plan-"), "the rollback plan gets its own identifier: %s", resp.PlanID)
 
-	require.NotNil(t, mock.planReq)
-	assert.Equal(t, "shop", mock.planReq.Database)
-	assert.Equal(t, storage.DatabaseTypeMySQL, mock.planReq.Type)
-	assert.Equal(t, "staging", mock.planReq.Environment)
-	assert.Equal(t, "shop-target", mock.planReq.Target)
+	require.NotNil(t, mock.planDiffReq)
+	assert.Equal(t, "shop", mock.planDiffReq.Database)
+	assert.Equal(t, storage.DatabaseTypeMySQL, mock.planDiffReq.Type)
+	assert.Equal(t, "staging", mock.planDiffReq.Environment)
+	assert.Equal(t, "shop-target", mock.planDiffReq.Target)
 	assert.Equal(t, "CREATE TABLE `users` (`id` int NOT NULL, PRIMARY KEY (`id`)) ENGINE=InnoDB",
-		mock.planReq.SchemaFiles["shop"].Files["users.sql"])
+		mock.planDiffReq.SchemaFiles["shop"].Files["users.sql"])
 
-	storedRollbackPlan, err := st.Plans().Get(ctx, "plan-rollback-requested-apply")
+	storedRollbackPlan, err := st.Plans().Get(ctx, resp.PlanID)
 	require.NoError(t, err)
 	require.NotNil(t, storedRollbackPlan)
 	assert.Equal(t, "staging", storedRollbackPlan.Environment)

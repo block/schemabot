@@ -3965,7 +3965,7 @@ func (s *Service) ExecuteRollbackPlanForApply(ctx context.Context, apply *storag
 	}
 	// The rollback is worked out on diffs, which the data plane does not
 	// store, so a candidate SchemaBot discards is never a plan anyone can
-	// list or apply. Only the plan it settles on is planned and stored.
+	// list or apply. The diff it settles on is the plan it stores.
 	full, err := s.requestRollbackDiff(ctx, client, apply, deployment, plan.Target, req, recordedIgnoreTables)
 	if err != nil {
 		return nil, err
@@ -4013,17 +4013,11 @@ func (s *Service) ExecuteRollbackPlanForApply(ctx context.Context, apply *storag
 			append(apply.LogAttrs(), "operation", "rollback_plan", "left_alone", rollbackLeftTableNames(leftAlone))...)
 		req, checked = scopedReq, scoped
 	}
-	resp, err := s.requestRollbackPlan(ctx, client, apply, deployment, plan.Target, req, recordedIgnoreTables)
-	if err != nil {
-		return nil, err
-	}
-	if err := rollbackPlanMatchesDiff(checked, resp); err != nil {
-		s.logger.Warn("rollback plan differs from the diff it was checked against",
-			append(apply.LogAttrs(), "operation", "rollback_plan", "plan_id", resp.GetPlanId(), "error", err)...)
-		return nil, authoredTerminalControlf("rollback plan for database %q (%s): the database changed while SchemaBot planned the rollback of apply %s, "+
-			"so the plan is not the one it checked. Roll back again",
-			apply.Database, apply.Environment, apply.ApplyIdentifier)
-	}
+	// The plan stored is the diff checked above, under an identifier minted
+	// here, as a rollout member's plan is. Asking the data plane to plan it
+	// again would store whatever the target looked like by then, before
+	// SchemaBot could check it, so a plan it refused would still be stored.
+	resp := rollbackPlanFromDiff(checked)
 	if len(leftAlone) > 0 {
 		resp.ExemptTables = withoutRollbackScopeExemptions(resp.ExemptTables, leftAlone)
 	}
@@ -4132,43 +4126,47 @@ type rollbackPlannedChanges interface {
 	GetShards() []*ternv1.ShardPlan
 }
 
-// rollbackPlanMatchesDiff reports how the stored rollback plan differs from
-// the diff SchemaBot checked it against, table by table.
-func rollbackPlanMatchesDiff(checked rollbackPlannedChanges, plan *ternv1.PlanResponse) error {
-	want := rollbackPlanTableDDL(checked)
-	got := rollbackPlanTableDDL(plan)
-	for key, ddls := range got {
-		if !slices.Equal(ddls, want[key]) {
-			return fmt.Errorf("the plan changes table %s.%s differently from the checked diff", key.namespace, key.table)
-		}
+// rollbackPlanFromDiff is the plan a rollback stores: the diff SchemaBot
+// checked, under a newly minted identifier, with everything the diff
+// discloses.
+func rollbackPlanFromDiff(diff *ternv1.PlanDiffResponse) *ternv1.PlanResponse {
+	return &ternv1.PlanResponse{
+		PlanId:              engine.NewPlanID(),
+		Engine:              diff.GetEngine(),
+		Changes:             diff.GetChanges(),
+		LintViolations:      diff.GetLintViolations(),
+		Errors:              diff.GetErrors(),
+		Shards:              diff.GetShards(),
+		ExistingCopies:      diff.GetExistingCopies(),
+		ExemptTables:        diff.GetExemptTables(),
+		UnmatchedDropTables: diff.GetUnmatchedDropTables(),
 	}
-	for key := range want {
-		if _, ok := got[key]; !ok {
-			return fmt.Errorf("the plan leaves out table %s.%s, which the checked diff changes", key.namespace, key.table)
-		}
-	}
-	return nil
 }
+
+// rollbackStatement is one statement a plan runs on a table, with the shard
+// it runs on, empty for a namespace-wide change. Two plans that run the same
+// SQL on different shards are different plans.
+type rollbackStatement struct{ shard, ddl string }
 
 // rollbackPlanTableDDL is every statement a plan response runs, keyed by the
 // table it changes, across the namespace changes and the per-shard plans.
-func rollbackPlanTableDDL(resp rollbackPlannedChanges) map[rollbackTableKey][]string {
-	ddls := make(map[rollbackTableKey][]string)
-	add := func(namespace string, tc *ternv1.TableChange) {
+func rollbackPlanTableDDL(resp rollbackPlannedChanges) map[rollbackTableKey][]rollbackStatement {
+	ddls := make(map[rollbackTableKey][]rollbackStatement)
+	add := func(namespace, shard string, tc *ternv1.TableChange) {
 		if tc.GetNamespace() != "" {
 			namespace = tc.GetNamespace()
 		}
 		key := rollbackTableKey{namespace: namespace, table: tc.GetTableName()}
-		ddls[key] = append(ddls[key], tc.GetDdl())
+		ddls[key] = append(ddls[key], rollbackStatement{shard: shard, ddl: tc.GetDdl()})
 	}
 	for _, change := range resp.GetChanges() {
 		for _, tc := range change.GetTableChanges() {
-			add(change.GetNamespace(), tc)
+			add(change.GetNamespace(), "", tc)
 		}
 	}
 	for _, shard := range resp.GetShards() {
 		for _, tc := range shard.GetChanges() {
-			add(shard.GetNamespace(), tc)
+			add(shard.GetNamespace(), shard.GetShard(), tc)
 		}
 	}
 	return ddls
@@ -4328,21 +4326,8 @@ func withoutRollbackScopeExemptions(groups []*ternv1.ExemptTables, leftAlone []*
 	return kept
 }
 
-// requestRollbackPlan asks the engine for a rollback plan of apply and
-// classifies a failure as ExecuteRollbackPlanForApply returns it. recorded is
-// the ignore_tables list the source plan was reviewed under, which a refusal
-// names as the plan's own rather than as schemabot.yaml.
-func (s *Service) requestRollbackPlan(ctx context.Context, client tern.Client, apply *storage.Apply, deployment, target string, req PlanRequest, recorded []string) (*ternv1.PlanResponse, error) {
-	resp, err := client.Plan(ctx, rollbackTernPlanRequest(apply, target, req))
-	if err != nil {
-		return nil, rollbackPlanFailure(client, apply, deployment, target, err, recorded)
-	}
-	return resp, nil
-}
-
 // requestRollbackDiff asks the engine for the diff a rollback plan of apply
-// would run, without storing a plan, and classifies a failure as
-// requestRollbackPlan does.
+// would run, without storing a plan, and classifies a failure.
 func (s *Service) requestRollbackDiff(ctx context.Context, client tern.Client, apply *storage.Apply, deployment, target string, req PlanRequest, recorded []string) (*ternv1.PlanDiffResponse, error) {
 	resp, err := client.PlanDiff(ctx, rollbackTernPlanRequest(apply, target, req))
 	if err != nil {
