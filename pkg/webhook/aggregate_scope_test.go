@@ -250,7 +250,7 @@ func TestAggregateFoldPublishesAtTheQuotaReserve(t *testing.T) {
 func TestMergeGroupPublishesAtTheQuotaReserve(t *testing.T) {
 	for name, post := range map[string]func(h *Handler, ctx context.Context, client *ghclient.InstallationClient) error{
 		"merge_group webhook": func(h *Handler, ctx context.Context, client *ghclient.InstallationClient) error {
-			return h.postMergeGroupChecks(ctx, client, "octocat/hello-world", "abc123", "refs/heads/gh-readonly-queue/main/pr-1-abc123")
+			return h.postMergeGroupChecks(ctx, client, "octocat/hello-world", "abc123", "refs/heads/gh-readonly-queue/main/pr-1-abc123", "refs/heads/main")
 		},
 		"checks backfill": func(h *Handler, ctx context.Context, client *ghclient.InstallationClient) error {
 			admission, err := h.loadMergeGroupAdmission(ctx, "octocat/hello-world", "abc123", "", 1)

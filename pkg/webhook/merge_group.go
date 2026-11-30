@@ -24,6 +24,9 @@ type mergeGroupPayload struct {
 		// HeadRef is the merge group's branch, which names the pull request
 		// the group was built for.
 		HeadRef string `json:"head_ref"`
+		// BaseRef is the branch the group lands on, whose merge queue lists
+		// the entry the group was built for.
+		BaseRef string `json:"base_ref"`
 	} `json:"merge_group"`
 	Repository struct {
 		FullName string `json:"full_name"`
@@ -149,7 +152,7 @@ func (h *Handler) handleMergeGroup(ctx context.Context, metricApp string, w http
 		return
 	}
 
-	if err := h.postMergeGroupChecks(postCtx, client, repo, headSHA, payload.MergeGroup.HeadRef); err != nil {
+	if err := h.postMergeGroupChecks(postCtx, client, repo, headSHA, payload.MergeGroup.HeadRef, payload.MergeGroup.BaseRef); err != nil {
 		// Return 500 so the delivery is recorded as failed and shows up in the
 		// App's delivery log for redelivery. The merge queue blocks until the
 		// check is posted, so the failure must be visible for retry, not
@@ -180,7 +183,7 @@ const mergeGroupCheckOperation = "merge_group_check"
 // request path and the durable driver use it, so a redelivery updates the same
 // checks, and a storage failure returns an error the caller retries rather
 // than posting a check it could not decide.
-func (h *Handler) postMergeGroupChecks(ctx context.Context, client *ghclient.InstallationClient, repo, headSHA, headRef string) error {
+func (h *Handler) postMergeGroupChecks(ctx context.Context, client *ghclient.InstallationClient, repo, headSHA, headRef, baseRef string) error {
 	pr, _ := ghclient.MergeQueuePR(headRef)
 	admission := mergeGroupAdmission{repo: repo, headSHA: headSHA, pr: pr}
 	if h.isRepoListenOnly(repo) {
@@ -189,6 +192,13 @@ func (h *Handler) postMergeGroupChecks(ctx context.Context, client *ghclient.Ins
 		h.logger.Debug("not reading the queued pull request's stored check state: the repository is listen-only, so no merge queue check will be posted",
 			"repo", repo, "pr", pr, "head_sha", headSHA)
 	} else {
+		if pr == 0 {
+			found, err := h.mergeQueueEntryPR(ctx, client, repo, headSHA, headRef, baseRef)
+			if err != nil {
+				return err
+			}
+			pr = found
+		}
 		loaded, err := h.loadMergeGroupAdmission(ctx, repo, headSHA, headRef, pr)
 		if err != nil {
 			return err
@@ -198,6 +208,31 @@ func (h *Handler) postMergeGroupChecks(ctx context.Context, client *ghclient.Ins
 	return h.postAggregateChecks(ctx, client, repo, headSHA, mergeGroupCheckOperation, func(target aggregateCheckTarget) ghclient.CheckRunOptions {
 		return h.mergeGroupCheckRunOptions(admission, target)
 	})
+}
+
+// mergeQueueEntryPR finds the pull request a merge group was built for when
+// its branch name does not carry one, by reading the base branch's merge
+// queue. Only that rare case pays the GraphQL request. It returns 0 when the
+// delivery names no base branch or no queue entry has the group's commit; an
+// error means the queue could not be read, and the delivery is retried.
+func (h *Handler) mergeQueueEntryPR(ctx context.Context, client *ghclient.InstallationClient, repo, headSHA, headRef, baseRef string) (int, error) {
+	if baseRef == "" {
+		h.logger.Warn("not reading the merge queue for this merge group's pull request: the delivery names no base branch",
+			"repo", repo, "head_sha", headSHA, "head_ref", headRef)
+		return 0, nil
+	}
+	pr, err := client.MergeQueueEntryPR(ctx, repo, baseRef, headSHA)
+	if err != nil {
+		return 0, fmt.Errorf("find the pull request for merge group %s@%s (branch %s): %w", repo, headSHA, headRef, err)
+	}
+	if pr == 0 {
+		h.logger.Warn("the merge queue has no entry naming a pull request for this merge group",
+			"repo", repo, "head_sha", headSHA, "head_ref", headRef, "base_ref", baseRef)
+		return 0, nil
+	}
+	h.logger.Info("found the merge group's pull request in the merge queue: its branch name did not carry one",
+		"repo", repo, "pr", pr, "head_sha", headSHA, "head_ref", headRef, "base_ref", baseRef)
+	return pr, nil
 }
 
 // enqueueDurableMergeGroup persists a merge_group delivery in the inbox. The
@@ -265,7 +300,7 @@ func (h *Handler) processDurableMergeGroup(ctx context.Context, event *storage.W
 		return true, fmt.Errorf("create GitHub client for durable merge_group %s@%s: %w", repo, headSHA, err)
 	}
 
-	if err := h.postMergeGroupChecks(ctx, client, repo, headSHA, payload.MergeGroup.HeadRef); err != nil {
+	if err := h.postMergeGroupChecks(ctx, client, repo, headSHA, payload.MergeGroup.HeadRef, payload.MergeGroup.BaseRef); err != nil {
 		metrics.RecordStatusCheckOperation(ctx, metrics.StatusCheckOperation{
 			Operation:  "merge_group_check",
 			Repository: repo,

@@ -642,6 +642,9 @@ It is treated as a regular file, so a PR whose only schema change is a symlink a
 gets a passing "no schema files changed". The case is logged as a warning and counted
 (`symlinksAtRef` in `pkg/github/symlink_modes.go`); a request GitHub fails is still an error.
 
+MG-16 bounds this rule: a merge queue check for a pull request SchemaBot cannot identify passes,
+because SchemaBot has no claim on it. The case is logged as an error and counted.
+
 ### MG-2: Absence never passes
 
 The aggregate check is created on every PR head commit. A PR that touches no managed schema files
@@ -673,7 +676,7 @@ source policy refused, which stores no row, posted as a failing aggregate carryi
 fold replaces (`postSourcePolicyRefusal` in `pkg/webhook/plan.go`);
 retry preparation durably invalidating old successes before releasing aggregate blocks (`MarkPlanPending` in `pkg/storage/internal/sqlstore/checks.go`);
 the merge queue check, which blocks an environment with no stored aggregate when the queued PR has
-other stored state (`pkg/webhook/merge_group_admission.go`).
+per-database stored state (`pkg/webhook/merge_group_admission.go`).
 
 ### MG-3: The rollup is conservative
 
@@ -903,6 +906,20 @@ when `carryPRSchemaReach` finds the move left every compared path and the PR's m
 were, checked by `triageMergeGateSiblings` before any re-plan slot
 is assigned or any new deferral is written, and by `refreshPRPlanForTarget` before it re-plans a
 sibling the triage did not read.
+
+### MG-16: A pull request with no schema change is never blocked
+
+A pull request SchemaBot has stored no per-database check state for passes every SchemaBot
+check, on its head commit and in the merge queue, and no other pull request or apply changes
+that. When SchemaBot cannot tell which pull request a check is for, the check passes: SchemaBot
+has no claim on a pull request it cannot name, and that pull request's own check had to pass
+before it could merge. While SchemaBot cannot read the pull request or its own storage, the
+check stays missing or blocking until it can (MG-1). *Breaks if violated:* a pull request that
+changes no schema cannot merge because of SchemaBot. *Enforced:* the passing aggregate on head
+commits (`postPassingAggregates` in `pkg/webhook/check_publisher.go`), the merge gate's triage
+(MG-15), and the merge queue check, which passes a pull request with no per-database rows and
+one that neither its branch nor its merge queue entry names (`decide` and
+`loadMergeGroupAdmission` in `pkg/webhook/merge_group_admission.go`).
 
 ## Apply state machine (ST)
 

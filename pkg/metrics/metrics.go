@@ -2532,6 +2532,9 @@ var knownStatusCheckStatuses = map[string]bool{
 	"scheduled": true,
 	"exhausted": true,
 	"recreated": true,
+	// unidentified: a merge queue check delivery whose pull request SchemaBot
+	// could not identify, so its checks pass without reading stored state.
+	"unidentified": true,
 }
 
 // StatusCheckOperation describes one status-check storage or GitHub operation.

@@ -1183,7 +1183,7 @@ func (ic *InstallationClient) ListMergeQueueHeads(ctx context.Context, repo stri
 	if err != nil {
 		return nil, fmt.Errorf("list merge queue refs for %s: %w", repo, err)
 	}
-	entryHeadsByBase := make(map[string]map[string]bool)
+	entryHeadsByBase := make(map[string]map[string]int)
 	heads := make([]MergeQueueHead, 0, len(refs))
 	for _, ref := range refs {
 		head := mergeQueueHeadFrom(strings.TrimPrefix(ref.GetRef(), "refs/"), ref.GetObject().GetSHA())
@@ -1193,15 +1193,19 @@ func (ic *InstallationClient) ListMergeQueueHeads(ctx context.Context, repo stri
 		}
 		entryHeads, read := entryHeadsByBase[head.BaseRef]
 		if !read {
-			entryHeads, err = ic.mergeQueueEntryHeads(ctx, repo, head.BaseRef)
+			entryHeads, err = ic.mergeQueueEntries(ctx, repo, head.BaseRef)
 			if err != nil {
 				return nil, fmt.Errorf("confirm merge queue groups for %s: %w", repo, err)
 			}
 			entryHeadsByBase[head.BaseRef] = entryHeads
 		}
-		if !entryHeads[head.HeadSHA] {
+		entryPR, queued := entryHeads[head.HeadSHA]
+		if !queued {
 			ic.warnMergeQueueHeadLeftOut(repo, head, "no entry in the base branch's merge queue has this commit as its head")
 			continue
+		}
+		if head.PR == 0 {
+			head.PR = entryPR
 		}
 		heads = append(heads, head)
 	}
@@ -1216,14 +1220,27 @@ func (ic *InstallationClient) warnMergeQueueHeadLeftOut(repo string, head MergeQ
 		"repo", repo, "ref", head.Ref, "head_sha", head.HeadSHA, "reason", reason)
 }
 
-// mergeQueueEntryHeads returns the head commit of every entry in the merge
-// queue for base. It is an error, never an empty set, when GitHub returns no
-// merge queue for a base branch that has queue branches, so a caller cannot
-// mistake a queue it could not read for an empty one.
-func (ic *InstallationClient) mergeQueueEntryHeads(ctx context.Context, repo, base string) (map[string]bool, error) {
+// MergeQueueEntryPR returns the pull request whose entry in base's merge queue
+// has headSHA as its head commit, or 0 when no entry has it. base may carry the
+// refs/heads/ prefix a merge_group delivery gives it. It costs one GraphQL
+// request per page of the queue.
+func (ic *InstallationClient) MergeQueueEntryPR(ctx context.Context, repo, base, headSHA string) (int, error) {
+	base = strings.TrimPrefix(base, "refs/heads/")
+	entries, err := ic.mergeQueueEntries(ctx, repo, base)
+	if err != nil {
+		return 0, fmt.Errorf("find the merge queue entry for %s@%s: %w", repo, headSHA, err)
+	}
+	return entries[headSHA], nil
+}
+
+// mergeQueueEntries maps the head commit of every entry in the merge queue for
+// base to the pull request the entry is for (0 when GitHub names none). It is
+// an error, never an empty map, when GitHub returns no merge queue for base, so
+// a caller cannot mistake a queue it could not read for an empty one.
+func (ic *InstallationClient) mergeQueueEntries(ctx context.Context, repo, base string) (map[string]int, error) {
 	ctx = withGitHubRateLimitContext(ctx, metrics.GitHubOperationGraphQLMergeQueueEntries, repo)
 	owner, name := splitRepo(repo)
-	heads := make(map[string]bool)
+	heads := make(map[string]int)
 	cursor := ""
 	for {
 		variables := map[string]any{"owner": owner, "name": name, "branch": base}
@@ -1231,7 +1248,7 @@ func (ic *InstallationClient) mergeQueueEntryHeads(ctx context.Context, repo, ba
 			variables["after"] = cursor
 		}
 		payload, err := json.Marshal(map[string]any{
-			"query":     `query($owner: String!, $name: String!, $branch: String!, $after: String) { repository(owner: $owner, name: $name) { mergeQueue(branch: $branch) { entries(first: 100, after: $after) { nodes { headCommit { oid } } pageInfo { hasNextPage endCursor } } } } }`,
+			"query":     `query($owner: String!, $name: String!, $branch: String!, $after: String) { repository(owner: $owner, name: $name) { mergeQueue(branch: $branch) { entries(first: 100, after: $after) { nodes { headCommit { oid } pullRequest { number } } pageInfo { hasNextPage endCursor } } } } }`,
 			"variables": variables,
 		})
 		if err != nil {
@@ -1255,6 +1272,9 @@ func (ic *InstallationClient) mergeQueueEntryHeads(ctx context.Context, repo, ba
 								HeadCommit *struct {
 									OID string `json:"oid"`
 								} `json:"headCommit"`
+								PullRequest *struct {
+									Number int `json:"number"`
+								} `json:"pullRequest"`
 							} `json:"nodes"`
 							PageInfo struct {
 								HasNextPage bool   `json:"hasNextPage"`
@@ -1289,9 +1309,14 @@ func (ic *InstallationClient) mergeQueueEntryHeads(ctx context.Context, repo, ba
 			return nil, fmt.Errorf("GitHub returned no merge queue for branch %s, which has merge queue branches", base)
 		}
 		for _, entry := range queue.Entries.Nodes {
-			if entry.HeadCommit != nil && entry.HeadCommit.OID != "" {
-				heads[entry.HeadCommit.OID] = true
+			if entry.HeadCommit == nil || entry.HeadCommit.OID == "" {
+				continue
 			}
+			pr := 0
+			if entry.PullRequest != nil {
+				pr = entry.PullRequest.Number
+			}
+			heads[entry.HeadCommit.OID] = pr
 		}
 		if !queue.Entries.PageInfo.HasNextPage {
 			return heads, nil

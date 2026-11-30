@@ -1,6 +1,7 @@
 package webhook
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -72,9 +73,8 @@ func TestMergeGroupAdmissionDecide(t *testing.T) {
 				storedDatabaseRow("production", "orders", queuedPRHead, checkStatusCompleted, checkConclusionSuccess),
 			},
 		},
-		"a branch that names no pull request blocks": {
-			pr:     0,
-			blocks: true,
+		"a pull request that could not be identified passes": {
+			pr: 0,
 		},
 		"a blocking reason on the aggregate blocks": {
 			pr: 1,
@@ -133,6 +133,10 @@ func TestMergeGroupAdmissionDecide(t *testing.T) {
 			},
 			blocks:    true,
 			databases: []string{"orders"},
+		},
+		"passing aggregates alone, with no database rows, pass": {
+			pr:     1,
+			checks: []*storage.Check{passing("staging")},
 		},
 		"stored state for another environment only blocks": {
 			pr: 1,
@@ -311,40 +315,86 @@ func TestWebhookMergeGroupRetriesWhenStoredStateCannotBeRead(t *testing.T) {
 	}
 }
 
-// A merge group whose branch names no pull request blocks: SchemaBot cannot
-// find the stored check state it would pass on, and redelivery would read the
-// same branch, so the delivery succeeds with a failing check.
-func TestWebhookMergeGroupBlocksWhenTheBranchNamesNoPullRequest(t *testing.T) {
+// A merge group whose pull request neither its branch nor the delivery can
+// identify passes: SchemaBot has no claim on a pull request it cannot name, so
+// it never blocks one that changes no schema (MG-16). The pull request's own
+// check had to pass before it entered the queue.
+func TestWebhookMergeGroupPassesWhenNoPullRequestCanBeIdentified(t *testing.T) {
 	h, created, _ := mergeGroupTestHandlerWithChecks(t, []string{"production"},
 		map[string]api.RepoConfig{"octocat/hello-world": {}}, &foldCheckStore{})
 
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, buildMergeGroupWebhookRequestForRef(t, "checks_requested", "mergesha123",
-		"refs/heads/gh-readonly-queue/main/group-7", nil))
+		"refs/heads/gh-readonly-queue/main/group-7", "", nil))
+	require.Equal(t, http.StatusOK, rr.Code)
+
+	c := receiveCheckRun(t, created)
+	assert.Equal(t, "success", c.Conclusion)
+	require.NotNil(t, c.Output)
+	assert.Equal(t, "No schema checks to read", c.Output.Title)
+}
+
+// serveMergeQueueEntry answers GitHub's merge queue query for branch with one
+// entry: headSHA, built for pr.
+func serveMergeQueueEntry(t *testing.T, mux *http.ServeMux, branch, headSHA string, pr int) {
+	t.Helper()
+	mux.HandleFunc("POST /graphql", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Query     string         `json:"query"`
+			Variables map[string]any `json:"variables"`
+		}
+		assert.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		assert.Contains(t, body.Query, "mergeQueue(branch: $branch)")
+		assert.Equal(t, branch, body.Variables["branch"])
+		assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"repository": map[string]any{"mergeQueue": map[string]any{
+			"entries": map[string]any{
+				"nodes":    []map[string]any{{"headCommit": map[string]string{"oid": headSHA}, "pullRequest": map[string]int{"number": pr}}},
+				"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+			},
+		}}}}))
+	})
+}
+
+// A merge group whose branch name carries no pull request is matched to its
+// merge queue entry, and the check is decided from that pull request's stored
+// state like any other: here its production row failed, so the group blocks.
+func TestWebhookMergeGroupFindsThePullRequestInTheMergeQueue(t *testing.T) {
+	store := &foldCheckStore{byPR: []*storage.Check{
+		storedAggregate("production", checkStatusCompleted, checkConclusionSuccess, ""),
+		storedDatabaseRow("production", "orders", queuedPRHead, checkStatusCompleted, checkConclusionFailure),
+	}}
+	h, created, mux := mergeGroupTestHandlerWithChecks(t, []string{"production"},
+		map[string]api.RepoConfig{"octocat/hello-world": {}}, store)
+	serveMergeQueueEntry(t, mux, "main", "mergesha123", 1)
+
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, buildMergeGroupWebhookRequestForRef(t, "checks_requested", "mergesha123",
+		"refs/heads/gh-readonly-queue/main/group-7", "refs/heads/main", nil))
 	require.Equal(t, http.StatusOK, rr.Code)
 
 	c := receiveCheckRun(t, created)
 	assert.Equal(t, "failure", c.Conclusion)
 	require.NotNil(t, c.Output)
-	assert.Equal(t, "Schema checks could not be read", c.Output.Title)
+	assert.Equal(t, "Schema checks no longer pass", c.Output.Title)
+	assert.Contains(t, c.Output.Summary, "`orders`")
 }
 
 // A backfill decides the check the same way the webhook does. A head whose
-// pull request the queue listing could not name gets a blocking check, and the
-// outcome says so.
-func TestBackfillMergeQueueCheckBlocksWithoutAPullRequest(t *testing.T) {
+// pull request the queue listing could not name gets a passing check (MG-16),
+// and the outcome says so.
+func TestBackfillMergeQueueCheckPassesWithoutAPullRequest(t *testing.T) {
 	h, created, mux := mergeGroupTestHandlerWithChecks(t, []string{"production"},
 		map[string]api.RepoConfig{"octocat/hello-world": {}}, &foldCheckStore{})
 	serveTrustedCheckRuns(t, mux, "octocat/hello-world", "group-412")
 
 	outcome, err := h.BackfillMergeQueueCheck(t.Context(), "octocat/hello-world", 12345, "group-412", api.MergeQueueCheckScope{})
 	require.NoError(t, err)
-	assert.Equal(t, "posted blocking merge queue check", outcome)
+	assert.Equal(t, "posted passing merge queue check", outcome)
 
 	c := receiveCheckRun(t, created)
 	assert.Equal(t, "SchemaBot (production)", c.Name)
 	assert.Equal(t, "group-412", c.HeadSHA)
-	assert.Equal(t, "failure", c.Conclusion)
+	assert.Equal(t, "success", c.Conclusion)
 }
 
 // A backfill that cannot read the stored check state returns the error and

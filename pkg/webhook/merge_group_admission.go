@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	ghclient "github.com/block/schemabot/pkg/github"
+	"github.com/block/schemabot/pkg/metrics"
 	"github.com/block/schemabot/pkg/storage"
 )
 
@@ -23,24 +24,32 @@ import (
 type mergeGroupAdmission struct {
 	repo    string
 	headSHA string
-	// pr is 0 when the merge group's branch names no pull request, which
-	// blocks every check on the commit: the state to read cannot be found.
+	// pr is 0 when neither the merge group's branch nor the merge queue
+	// names the pull request. Every check on the commit then passes without
+	// reading stored state (MG-16): SchemaBot has no claim on a pull request
+	// it cannot identify, and that pull request's own check had to pass
+	// before it entered the queue.
 	pr     int
 	checks []*storage.Check
 }
 
 // loadMergeGroupAdmission reads the stored check state of the pull request a
-// merge group was built for. A branch that names no pull request is not an
-// error: the admission it returns blocks every check, and retrying the
-// delivery would read the same branch. A storage failure is an error, so the
+// merge group was built for. A pull request that could not be identified is
+// not an error: the admission it returns passes every check, and retrying the
+// delivery would find the same nothing. A storage failure is an error, so the
 // caller retries rather than post a check it could not decide.
 // headRef is the merge group's branch, for the logs; the backfill, which reads
 // the pull request from the queue listing instead, passes "".
 func (h *Handler) loadMergeGroupAdmission(ctx context.Context, repo, headSHA, headRef string, pr int) (mergeGroupAdmission, error) {
 	admission := mergeGroupAdmission{repo: repo, headSHA: headSHA, pr: pr}
 	if pr <= 0 {
-		h.logger.Error("merge queue checks will block this merge group: its branch names no pull request, so SchemaBot cannot read the stored check state it would pass on",
+		h.logger.Error("merge queue checks will pass this merge group without reading stored check state: neither its branch nor the merge queue names its pull request",
 			"repo", repo, "head_sha", headSHA, "head_ref", headRef)
+		metrics.RecordStatusCheckOperation(ctx, metrics.StatusCheckOperation{
+			Operation:  mergeGroupCheckOperation,
+			Repository: repo,
+			Status:     "unidentified",
+		})
 		admission.pr = 0
 		return admission, nil
 	}
@@ -88,9 +97,10 @@ func (b mergeGroupBlock) blocks() bool {
 // waits on, as the PR-head check folds them, so a staging plan that turned
 // blocking also blocks the production check.
 //
-// A pull request with no stored state at all changes no schema, and its
-// PR-head check passed without any, so it passes here too. A pull request
-// with stored state but no stored aggregate for the environment blocks: every
+// A pull request with no per-database stored state changes no schema, and its
+// PR-head check passed without any, so it passes here too, as does a merge
+// group whose pull request could not be identified (MG-16). A pull request
+// with per-database rows but no stored aggregate for the environment blocks: every
 // PR-head check SchemaBot publishes stores its aggregate, so the missing one
 // means the environment's check was never decided for this pull request, for
 // example because coverage gained the environment after it entered the queue.
@@ -100,11 +110,11 @@ func (b mergeGroupBlock) blocks() bool {
 // applies.
 func (h *Handler) decide(a mergeGroupAdmission, environment string) mergeGroupBlock {
 	if a.pr == 0 {
-		return mergeGroupBlock{reason: "the merge group's branch names no pull request"}
+		return mergeGroupBlock{}
 	}
 	aggregate := storedAggregateFor(a.checks, environment)
-	if aggregate == nil && len(a.checks) > 0 {
-		return mergeGroupBlock{reason: "the pull request has stored check state but none for this environment's aggregate", databases: databasesOf(a.checks)}
+	if aggregate == nil && hasDatabaseRows(a.checks) {
+		return mergeGroupBlock{reason: "the pull request has per-database stored state but no stored aggregate for this environment", databases: databasesOf(a.checks)}
 	}
 	if aggregate != nil && aggregate.BlockingReason != "" {
 		return mergeGroupBlock{reason: "the stored aggregate carries blocking reason " + aggregate.BlockingReason}
@@ -204,10 +214,24 @@ func databasesOf(rows []*storage.Check) []string {
 	return names
 }
 
+// hasDatabaseRows reports whether checks hold any per-database row, the state
+// SchemaBot records only for a pull request that changes schema. Stored
+// aggregates alone, such as the passing ones a pull request with no schema
+// change gets on its head commit, do not count (MG-16).
+func hasDatabaseRows(checks []*storage.Check) bool {
+	return slices.ContainsFunc(checks, func(c *storage.Check) bool { return !isAggregateCheck(c) })
+}
+
 // mergeGroupCheckRunOptions decides the aggregate Check Run for target on the
 // merge queue commit and logs the decision.
 func (h *Handler) mergeGroupCheckRunOptions(a mergeGroupAdmission, target aggregateCheckTarget) ghclient.CheckRunOptions {
 	block := h.decide(a, target.environment)
+	if a.pr == 0 {
+		h.logger.Warn("merge queue check will pass: SchemaBot could not identify the queued pull request, so it has no stored check state to block on",
+			"repo", a.repo, "head_sha", a.headSHA,
+			"check_name", target.name, "environment", target.environment)
+		return aggregateCheckRunOptions(target, mergeGroupPassContent(0), checkConclusionSuccess)
+	}
 	if !block.blocks() {
 		h.logger.Info("merge queue check will pass: the queued pull request's stored check state still passes",
 			"repo", a.repo, "pr", a.pr, "head_sha", a.headSHA,
@@ -224,6 +248,13 @@ func (h *Handler) mergeGroupCheckRunOptions(a mergeGroupAdmission, target aggreg
 // mergeGroupPassContent is the Check Run content for a merge queue commit whose
 // queued pull request's stored check state still passes.
 func mergeGroupPassContent(pr int) passingAggregateCheckContent {
+	if pr == 0 {
+		return passingAggregateCheckContent{
+			operation: mergeGroupCheckOperation,
+			title:     "No schema checks to read",
+			summary:   "SchemaBot could not tell which pull request this merge group was built for, so it has no stored check state to read. That pull request's own SchemaBot check had to pass before it entered the queue.",
+		}
+	}
 	return passingAggregateCheckContent{
 		operation: mergeGroupCheckOperation,
 		title:     "Schema checks still pass",
@@ -232,16 +263,8 @@ func mergeGroupPassContent(pr int) passingAggregateCheckContent {
 }
 
 // mergeGroupBlockedContent is the Check Run content for a merge queue commit
-// whose queued pull request's checks no longer pass, or whose pull request
-// could not be identified (pr is 0).
+// whose queued pull request's checks no longer pass.
 func mergeGroupBlockedContent(pr int, databases []string) passingAggregateCheckContent {
-	if pr == 0 {
-		return passingAggregateCheckContent{
-			operation: mergeGroupCheckOperation,
-			title:     "Schema checks could not be read",
-			summary:   "SchemaBot could not find the pull request this merge group was built for, so the group cannot merge.",
-		}
-	}
 	summary := fmt.Sprintf("SchemaBot's checks on #%d stopped passing after it entered the merge queue, so this merge group cannot merge.", pr)
 	if len(databases) > 0 {
 		quoted := make([]string, len(databases))

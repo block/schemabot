@@ -26,12 +26,13 @@ func buildMergeGroupWebhookRequest(t *testing.T, action, headSHA string, secret 
 	if headSHA == "" {
 		headSHA = "mergesha123"
 	}
-	return buildMergeGroupWebhookRequestForRef(t, action, headSHA, "refs/heads/gh-readonly-queue/main/pr-1-"+headSHA, secret)
+	return buildMergeGroupWebhookRequestForRef(t, action, headSHA, "refs/heads/gh-readonly-queue/main/pr-1-"+headSHA, "", secret)
 }
 
 // buildMergeGroupWebhookRequestForRef is buildMergeGroupWebhookRequest with the
 // merge group's branch given, so a test can choose which pull request it names.
-func buildMergeGroupWebhookRequestForRef(t *testing.T, action, headSHA, headRef string, secret []byte) *http.Request {
+// baseRef is left out of the payload when empty.
+func buildMergeGroupWebhookRequestForRef(t *testing.T, action, headSHA, headRef, baseRef string, secret []byte) *http.Request {
 	t.Helper()
 	if action == "" {
 		action = "checks_requested"
@@ -40,12 +41,16 @@ func buildMergeGroupWebhookRequestForRef(t *testing.T, action, headSHA, headRef 
 		headSHA = "mergesha123"
 	}
 
+	mergeGroup := map[string]any{
+		"head_sha": headSHA,
+		"head_ref": headRef,
+	}
+	if baseRef != "" {
+		mergeGroup["base_ref"] = baseRef
+	}
 	payload := map[string]any{
-		"action": action,
-		"merge_group": map[string]any{
-			"head_sha": headSHA,
-			"head_ref": headRef,
-		},
+		"action":      action,
+		"merge_group": mergeGroup,
 		"repository": map[string]any{
 			"full_name": "octocat/hello-world",
 		},

@@ -468,9 +468,10 @@ of the entry. It reads the queued PR's number from the merge group's branch,
 `gh-readonly-queue/<base>/pr-<n>-<sha>`, and decides each environment's check
 from that PR's stored check state:
 
-- No stored state: the check passes. The PR changes no schema, and its PR-head
-  check passed without any.
-- Stored state, but no stored aggregate for the environment: the check fails.
+- No per-database stored state: the check passes. The PR changes no schema,
+  and its PR-head check passed without any (MG-16).
+- Per-database stored state, but no stored aggregate for the environment: the
+  check fails.
   Every PR-head check SchemaBot publishes stores its aggregate, so the
   environment's check was never decided for this PR, for example because
   coverage gained the environment after the PR entered the queue.
@@ -498,8 +499,15 @@ the merge group stays as it is.
 
 A failing check removes the PR from the queue. Its summary names the databases
 that block it and asks for the PR's checks to be resolved before it is queued
-again. A merge group whose branch names no PR gets a failing check too, since
-the state it would pass on cannot be found. If the stored state cannot be read,
+again.
+
+A merge group whose branch name carries no PR number is matched to its merge
+queue entry, which costs one GraphQL request in that case only. If neither the
+branch nor the queue names a PR, the check passes without reading any stored
+state: SchemaBot never blocks a PR it cannot identify, and that PR's own check
+had to pass before it entered the queue (MG-16). The case is logged as an
+error and counted as `status="unidentified"`, since a rise in it means GitHub
+may have changed its branch format. If the stored state cannot be read,
 SchemaBot posts nothing and returns a 500, so GitHub records the delivery for
 redelivery and the queue waits rather than passes (MG-1).
 

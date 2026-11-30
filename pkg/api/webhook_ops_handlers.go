@@ -228,8 +228,9 @@ type MergeQueueCheckScope struct {
 	Environment string
 	CheckName   string
 	// PR is the pull request the queue built the merge group for, read from
-	// the merge group's branch. The checks are decided from its stored check
-	// state, and 0 blocks them because that state cannot be found.
+	// the merge group's branch or its merge queue entry. The checks are
+	// decided from its stored check state, and 0 passes them because SchemaBot
+	// has no claim on a pull request it cannot identify (MG-16).
 	PR int
 }
 
