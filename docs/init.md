@@ -36,8 +36,10 @@ $ schemabot init --sample --type mysql --non-interactive --json
 {"database":"shop","environment":"development","profile":"schemabot-sample-example","schema_dir":"/project/schema","plan_id":"plan-example","tables":2,"verified":true}
 ```
 
-Use `--type postgres` for PostgreSQL, or `--type vitess` for a sharded Vitess cluster; `init --sample --type vitess` is how you set up a Vitess target. Names and paths vary by project. The completion screen
-prints your next command, including a profile flag when needed. Each project gets its own sample and runtime;
+Use `--type postgres` for PostgreSQL, or `--type vitess` for a sharded Vitess cluster; `init --sample --type vitess` is how you set up a Vitess target. Names and paths vary by project. A sample's setup records its
+profile in `schemabot.yaml`, so `plan` and `apply` in that directory reach that sample without
+`--profile`, whatever your default profile is. The key belongs to the machine that runs the
+sample; a real project's `init` writes none, so its `schemabot.yaml` stays shareable. Each project gets its own sample and runtime;
 retrying setup keeps your data and never overwrites schema edits. Initialization only succeeds
 when the files match the live database; use `plan` to review edits you have not applied yet. Samples listen only on `127.0.0.1`.
 
@@ -131,7 +133,10 @@ the files. A successful setup ends with:
 ```
 
 The command names the profile with `--profile` only when the connection was saved under a
-profile that is not your default, so the next step works as printed.
+profile that is not your default, so the next step works as printed. A sample project needs
+no flag: setup records its profile in `schemabot.yaml`, and `--profile` or `SCHEMABOT_PROFILE`
+still selects another one. When a reused sample `schemabot.yaml` named a different profile,
+setup says which one it replaced.
 
 A table its schema file cannot describe is left out and listed in `ignore_tables`, so
 SchemaBot leaves it alone. The headline then counts what setup imported, such as

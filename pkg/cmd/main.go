@@ -130,17 +130,13 @@ func main() {
 	cli.Commit = commit
 	cli.Date = date
 
-	// Record the routing flags as typed, before a local runtime replaces the
-	// endpoint below, so hints that send the operator back to this server
-	// reach it again when pasted.
-	cliname.SetRoute(cli.RouteFlags()...)
-
-	// Authenticate every API request with the resolved Bearer token, renewing an
-	// expired cached token first. Empty when no token is configured, which is
-	// correct against a server with auth off.
-	// Bound the resolution so a slow or unreachable issuer during a token refresh
-	// can't hang the CLI at startup. Cancel as soon as it returns rather than via
-	// defer, since the os.Exit below would skip a deferred cancel.
+	// A plan or apply takes its profile from its directory's schemabot.yaml
+	// before any of that resolves, so the runtime, the token, and the
+	// endpoint all belong to the same profile.
+	if err := selectProfileAndRoute(ctx.Command(), &cli); err != nil {
+		reportFailure(os.Stdout, jsonOutputRequested(ctx), templates.ANSIRed, err)
+		os.Exit(1)
+	}
 	// Hosting a local runtime does not use a remote profile or its credentials.
 	var localEndpoint string
 	if !strings.HasPrefix(ctx.Command(), "local ") && ctx.Command() != "init" {
@@ -158,6 +154,12 @@ func main() {
 				cli.Token = connection.Token
 			}
 		}
+		// Authenticate every API request with the resolved Bearer token, renewing an
+		// expired cached token first. Empty when no token is configured, which is
+		// correct against a server with auth off.
+		// Bound the resolution so a slow or unreachable issuer during a token refresh
+		// can't hang the CLI at startup. Cancel as soon as it returns rather than via
+		// defer, since the os.Exit below would skip a deferred cancel.
 		authCtx, cancelAuth := context.WithTimeout(context.Background(), 30*time.Second)
 		token, err := client.ResolveBearerToken(authCtx, cli.Token, cli.Endpoint, cli.Profile)
 		cancelAuth()
@@ -300,6 +302,36 @@ func writeJSONError(w io.Writer, err error) {
 	enc.SetIndent("", "  ")
 	if encodeErr := enc.Encode(jsonError{Error: body}); encodeErr != nil {
 		fmt.Fprint(os.Stderr, errorLine(templates.ANSIRed, "Error", err))
+	}
+}
+
+// selectProfileAndRoute selects the profile a plan or apply takes from its
+// directory's schemabot.yaml, then records the routing flags. Recording them
+// after the selection gives hints such as progress or unlock the project's
+// profile, since those commands do not read schemabot.yaml. It runs before a
+// local runtime replaces the endpoint, so a pasted hint reaches this server.
+func selectProfileAndRoute(command string, cli *CLI) error {
+	if dir, ok := projectSchemaDir(command, cli); ok {
+		// The error is the operator's whole message: it names the file,
+		// the profile, and the fix.
+		if err := cli.SelectProjectProfile(dir); err != nil {
+			return err
+		}
+	}
+	cliname.SetRoute(cli.RouteFlags()...)
+	return nil
+}
+
+// projectSchemaDir returns the schema directory of a command that takes its
+// profile from that directory's schemabot.yaml.
+func projectSchemaDir(command string, cli *CLI) (string, bool) {
+	switch command {
+	case "plan":
+		return cli.Plan.SchemaDir, true
+	case "apply":
+		return cli.Apply.SchemaDir, true
+	default:
+		return "", false
 	}
 }
 
