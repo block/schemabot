@@ -274,6 +274,7 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 			Plans:        map[string]*templates.PlanCommentData{environment: &commentData},
 		}, drift.work.pending > 0),
 		BaseSchemaNotice: commentData.BaseSchema.HasNotice(),
+		PlanIDs:          []string{commentData.PlanID},
 	}, templates.RenderPlanComment(commentData))
 
 	// When drift blocked the check, or any rollout member has work (the primary
@@ -329,6 +330,7 @@ func (h *Handler) postNarrowedPlan(ctx context.Context, client *ghclient.Install
 		Environments:     []string{environment},
 		HeadSHA:          schemaResult.HeadSHA,
 		BaseSchemaNotice: commentData.BaseSchema.HasNotice(),
+		PlanIDs:          []string{commentData.PlanID},
 	}, templates.RenderPlanComment(commentData))
 	h.writeJSON(w, http.StatusOK, map[string]string{
 		"message": "plan generated successfully",
@@ -1119,6 +1121,7 @@ func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant s
 		HeadSHA:          multiEnvData.HeadSHA,
 		UpToDate:         planCommentUpToDate(multiEnvData, rolloutHasWork),
 		BaseSchemaNotice: templates.AnyEnvHasBaseSchemaNotice(multiEnvData),
+		PlanIDs:          multiEnvPlanIDs(multiEnvData),
 	}
 
 	// The caller asked not to re-post: no schema input changed since the
@@ -2093,4 +2096,16 @@ func (h *Handler) settleStaleChecksForEnvironmentPlan(ctx context.Context, repo 
 		"repo", repo, "pr", pr, "head_sha", headSHA, "environment", environment,
 		"planned_databases", checkDatabaseKeyStrings(planned), "candidate_rows", candidates)
 	h.cleanupStaleChecksInEnvironment(repo, pr, headSHA, installationID, planned, environment)
+}
+
+// multiEnvPlanIDs names the stored plan each environment of a combined plan
+// comment renders, in environment order.
+func multiEnvPlanIDs(data templates.MultiEnvPlanCommentData) []string {
+	ids := make([]string, 0, len(data.Environments))
+	for _, env := range data.Environments {
+		if plan := data.Plans[env]; plan != nil {
+			ids = append(ids, plan.PlanID)
+		}
+	}
+	return ids
 }
