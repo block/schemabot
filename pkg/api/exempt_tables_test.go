@@ -485,6 +485,9 @@ func rollbackSourcePlan() *storage.Plan {
 		Deployment: DefaultDeployment, Target: "payments-staging-target",
 		Namespaces: map[string]*storage.NamespacePlanData{
 			"payments": {
+				Tables: []storage.TableChange{
+					{Namespace: "payments", Table: "users", Operation: "alter", DDL: "ALTER TABLE `users` ADD COLUMN `note` text"},
+				},
 				OriginalFiles:         map[string]string{"users.sql": "CREATE TABLE users (id bigint primary key)"},
 				OriginalFilesCaptured: true,
 			},

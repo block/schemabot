@@ -42,6 +42,7 @@ func renderRollbackPlanComment(data PlanCommentData, budget *ddlBlockBudget) str
 	writeKeyspaceChanges(&sb, data, budget)
 	writeRollbackKeeps(&sb, data.ApplyID, storedPlanRef{cliName: data.CLIName, environment: data.Environment, id: data.RollbackKeeps.PlanID},
 		data.RollbackKeeps.Changes)
+	writeRollbackLeavesAlone(&sb, data.ApplyID, data.RollbackKeeps.LeftAlone)
 
 	// The rollback's unsafe changes are named here, because confirming them
 	// takes --allow-unsafe and the operator should see what that destroys.
@@ -344,6 +345,9 @@ type RollbackKeptData struct {
 	// PlanID is the stored plan the apply ran, which holds every kept change,
 	// so a list cut short names where the rest is.
 	PlanID string
+	// LeftAlone are the tables the rollback leaves as they are, because the
+	// apply did not change them (apitypes.PlanResponse.RollbackLeavesAlone).
+	LeftAlone []*apitypes.RollbackLeftTable
 }
 
 // maxRollbackKeptListed is how many kept changes a comment names one by one
@@ -357,7 +361,7 @@ const maxRollbackKeptListed = 10
 // message names it instead of saying the schema matches the state before the
 // apply. cliName is the CLI a list cut short names to print the rest.
 func RenderRollbackNothingToDo(database, environment, applyID, cliName string, kept RollbackKeptData) string {
-	if len(kept.Changes) == 0 {
+	if len(kept.Changes) == 0 && len(kept.LeftAlone) == 0 {
 		return fmt.Sprintf("## Nothing to Rollback\n\n"+
 			"**Database**: `%s` | **Environment**: `%s`\n\n"+
 			"The database schema already matches the state before apply `%s`. No rollback needed.",
@@ -366,6 +370,7 @@ func RenderRollbackNothingToDo(database, environment, applyID, cliName string, k
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "## Nothing Else to Roll Back\n\n**Database**: `%s` | **Environment**: `%s`\n\n", database, environment)
 	writeRollbackKeeps(&sb, applyID, storedPlanRef{cliName: cliName, environment: environment, id: kept.PlanID}, kept.Changes)
+	writeRollbackLeavesAlone(&sb, applyID, kept.LeftAlone)
 	sb.WriteString(presentation.RollbackNothingElse)
 	return sb.String()
 }
@@ -391,6 +396,23 @@ func writeRollbackKeeps(sb *strings.Builder, applyID string, plan storedPlanRef,
 			sb.WriteString(", listed in the plan the apply ran: " + plan.listCommand())
 		}
 		sb.WriteString("\n")
+	}
+	sb.WriteString("\n")
+}
+
+// writeRollbackLeavesAlone names the tables the rollback leaves as they are,
+// or writes nothing when there are none. A list longer than
+// maxRollbackKeptListed counts the rest.
+func writeRollbackLeavesAlone(sb *strings.Builder, applyID string, tables []*apitypes.RollbackLeftTable) {
+	if len(tables) == 0 {
+		return
+	}
+	fmt.Fprintf(sb, "%s %s\n\n", glyph.Attention, presentation.RollbackLeavesAlone("`"+applyID+"`"))
+	for _, table := range tables[:min(len(tables), maxRollbackKeptListed)] {
+		sb.WriteString("- " + inlineCode(table.Namespace+"."+table.Name) + "\n")
+	}
+	if rest := len(tables) - maxRollbackKeptListed; rest > 0 {
+		fmt.Fprintf(sb, "- and %d more\n", rest)
 	}
 	sb.WriteString("\n")
 }

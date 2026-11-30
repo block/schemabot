@@ -4172,6 +4172,26 @@ func PreviewCommentRollbackPlanDirect() string {
 	})
 }
 
+// PreviewCommentRollbackPlanLeavesTablesAlone renders a rollback plan comment
+// for an apply that added an index to users, where a column was added to
+// orders outside SchemaBot since: the rollback drops only the index and names
+// orders as a table it leaves as it is.
+func PreviewCommentRollbackPlanLeavesTablesAlone() string {
+	return RenderRollbackPlanComment(PlanCommentData{
+		Database:     "testapp",
+		Environment:  "staging",
+		RequestedBy:  previewRequestedBy,
+		IsMySQL:      true,
+		DatabaseType: "mysql",
+		ApplyID:      "apply_8c2f4e1a",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "testapp",
+			Statements: []string{"ALTER TABLE `users` DROP INDEX `idx_email`"},
+		}},
+		RollbackKeeps: RollbackKeptData{LeftAlone: []*apitypes.RollbackLeftTable{{Namespace: "testapp", Name: "orders"}}},
+	})
+}
+
 // PreviewCommentRollbackBlockedRejected renders the rejection posted when a
 // rollback's reverse plan contains a statement the engine refuses: the table
 // grew past the direct execution bound since the apply ran, so restoring its

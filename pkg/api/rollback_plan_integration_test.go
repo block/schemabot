@@ -76,6 +76,10 @@ func TestExecuteRollbackPlanForApplyUsesRequestedApplyOriginalFiles(t *testing.T
 					"users.sql": "CREATE TABLE `users` (`id` int NOT NULL, PRIMARY KEY (`id`)) ENGINE=InnoDB",
 				},
 				OriginalFilesCaptured: true,
+				Tables: []storage.TableChange{{
+					Namespace: "shop", Table: "users", Operation: "alter",
+					DDL: "ALTER TABLE `users` ADD COLUMN `email` varchar(255)",
+				}},
 			},
 		},
 		CreatedAt: time.Now().Add(-2 * time.Hour),

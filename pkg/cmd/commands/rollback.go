@@ -61,16 +61,18 @@ func (cmd *RollbackCmd) Run(ctx context.Context, g *Globals) error {
 
 	// Check if there are any changes (DDL or VSchema)
 	if !planResult.HasChanges() {
-		if len(planResult.RollbackKeeps) == 0 {
+		if len(planResult.RollbackKeeps) == 0 && len(planResult.RollbackLeavesAlone) == 0 {
 			fmt.Println("No changes. Schema is already at the original state.")
 			return nil
 		}
 		templates.WriteRollbackKeeps(planResult, cmd.ApplyID)
+		templates.WriteRollbackLeavesAlone(planResult, cmd.ApplyID)
 		fmt.Printf("\n%s\n", presentation.RollbackNothingElse)
 		return nil
 	}
 	templates.WriteRollbackPlan(planResult, cmd.ApplyID)
 	templates.WriteRollbackKeeps(planResult, cmd.ApplyID)
+	templates.WriteRollbackLeavesAlone(planResult, cmd.ApplyID)
 
 	// A rollback plan gets the same execution verdicts as an apply plan, and
 	// the server refuses to submit a blocked one, so it is refused here,

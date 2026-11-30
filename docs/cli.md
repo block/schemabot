@@ -1058,7 +1058,11 @@ confirm that the apply has finished. In this example, completion means the
 index has been restored.
 
 Rollback uses the stored schema and current database to produce a new plan.
-It is not a data restore, and feasibility depends on the engine, intervening
+It changes only the tables the rolled-back apply changed. A table that has
+changed since for another reason is left as it is, and the plan lists it under
+`Not part of this rollback`. Only the latest schema change on a database can be
+rolled back; to undo an older one, revert its schema files in a new pull
+request. A rollback is not a data restore, and feasibility depends on the engine, intervening
 changes, and retained history. Review the generated DDL and confirmation
 before running it. Recreating a dropped column cannot recover its old data.
 

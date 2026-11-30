@@ -8865,6 +8865,40 @@ schemabot unlock
 </details>
 
 <details>
+<summary><a name="rollback-plan-leaves-tables-alone"></a><strong>Rollback Plan (Leaves Tables Alone)</strong></summary>
+
+
+## Schema Rollback Plan — Staging
+
+**Database**: `testapp` | **Type**: `MySQL`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC*
+
+```sql
+ALTER TABLE `users` DROP INDEX `idx_email`;
+```
+
+⚠️ Not part of this rollback: `apply_8c2f4e1a` didn't change these tables, so the rollback leaves them as they are.
+
+- `testapp.orders`
+
+📋 **Plan**: **1** table to alter
+
+---
+
+To confirm this rollback, comment:
+```
+schemabot rollback-confirm -e staging
+```
+
+To cancel, comment:
+```
+schemabot unlock
+```
+
+</details>
+
+<details>
 <summary><a name="rollback-rejected-engineblocked-changes"></a><strong>Rollback Rejected (Engine-blocked Changes)</strong></summary>
 
 
@@ -9015,7 +9049,7 @@ schemabot apply -e staging -d payments
 - the label `'meh'` on `app.mood`
 - the label `'happy'` on `app.mood`
 
-Nothing else to roll back: every table already matches its state before the apply.
+Nothing else to roll back: every table the apply changed already matches its state before the apply.
 </details>
 
 <details>

@@ -238,7 +238,13 @@ func capturedSourcePlan() *storage.Plan {
 		ID:             10,
 		PlanIdentifier: "plan-source",
 		Namespaces: map[string]*storage.NamespacePlanData{
-			"default": {OriginalFilesCaptured: true},
+			"default": {
+				OriginalFilesCaptured: true,
+				Tables: []storage.TableChange{{
+					Namespace: "default", Table: "users", Operation: "alter",
+					DDL: "ALTER TABLE `users` ADD INDEX `idx_email` (`email`)",
+				}},
+			},
 		},
 	}
 }

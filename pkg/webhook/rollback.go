@@ -427,12 +427,13 @@ func (h *Handler) rollbackPlanCommentData(apply *storage.Apply, planResp *apityp
 }
 
 // rollbackKept returns what the apply being rolled back changed that the
-// rollback leaves in place, as the rollback plan reports it.
+// rollback leaves in place, and the tables it leaves alone because the apply
+// did not change them, as the rollback plan reports them.
 func rollbackKept(planResp *apitypes.PlanResponse) templates.RollbackKeptData {
 	if planResp == nil {
 		return templates.RollbackKeptData{}
 	}
-	return templates.RollbackKeptData{Changes: planResp.RollbackKeeps, PlanID: planResp.RollbackKeepsPlanID}
+	return templates.RollbackKeptData{Changes: planResp.RollbackKeeps, PlanID: planResp.RollbackKeepsPlanID, LeftAlone: planResp.RollbackLeavesAlone}
 }
 
 // rollbackCommentData builds the comment data for a rollback plan, naming every
