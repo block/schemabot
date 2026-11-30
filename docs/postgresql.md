@@ -477,6 +477,34 @@ ALTER TABLE public.users ADD COLUMN email text;
 
 Check the plan for the verdict on your exact schema.
 
+### What a schema file holds
+
+A schema file holds one table with its indexes and row security, or one enum
+type alone. It declares each object as it should end up, so the plan refuses
+any other statement in the file. The plan lists the statements it refuses
+across every file, each with its file, line and fix, so one push can fix them
+all.
+
+| The file holds | Fix |
+|---|---|
+| A second table | Move the table to a file of its own |
+| `CREATE TYPE ... AS ENUM` in a table's file | Move it to a schema file of its own |
+| A second statement in an enum type's file | Move it to the file it belongs in. An enum type's file holds its `CREATE TYPE` alone |
+| `ALTER TYPE ... ADD VALUE` | Add the label to the type's `CREATE TYPE`, and remove the `ALTER TYPE` |
+| A partition | Declare only the partitioned table, and manage its partitions outside SchemaBot |
+| An index, policy, or row security setting for another table | Move it to the file of the table it belongs to |
+| A schema-qualified name on the table, an index or a policy | Remove the schema name. The schema comes from the file's directory. A foreign key keeps the schema of the table it references, as in [Foreign keys](#foreign-keys) |
+| `CREATE INDEX CONCURRENTLY` | Remove `CONCURRENTLY`. SchemaBot chooses how to build each index |
+| Row security on a table that declares a foreign key | Remove either the foreign key or the row security statements. SchemaBot doesn't manage row security on such a table yet |
+| `ALTER TABLE`, other than a row security setting | Declare the column or constraint in the table's `CREATE TABLE`, and remove the `ALTER TABLE`. `ENABLE`, `DISABLE`, `FORCE` and `NO FORCE ROW LEVEL SECURITY` stay, as in [Row-level security](#row-level-security) |
+| `DROP INDEX` | Remove the index's `CREATE INDEX` from the file, and remove the `DROP INDEX` |
+| A data change, such as `INSERT` | Remove it, and load the data outside SchemaBot |
+| `GRANT` | Remove it, and grant privileges outside SchemaBot |
+| A function, trigger, view, materialized view, domain, sequence, statistics object, rule, extension, schema, a type other than an enum, or a comment on anything but a policy | Remove it, and manage the object outside SchemaBot. A policy comment stays, as in [Row-level security](#row-level-security) |
+
+To drop a table, delete its file. See
+[Tables with no schema file](#tables-with-no-schema-file).
+
 ### Index builds
 
 A `CREATE INDEX` on an existing table is built concurrently, so writes
