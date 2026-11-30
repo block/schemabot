@@ -26,8 +26,8 @@ and what to do with the pull request afterwards.
 | The pull request has merged | Open a new pull request with the inverse change. |
 | The apply is still running | `stop` or `cancel` it instead; see the [CLI guide](cli.md). |
 | A Vitess apply is still in its revert window | `schemabot revert <apply-id> -e <environment>`; see [Rollback and revert on Vitess](#rollback-and-revert-on-vitess). |
-| A later apply has completed on the same database and environment | Revert the change in the schema files and apply that, from a new pull request, or from this one with a [nonce edit](pre-merge-workflow.md#reconciling-drift-with-a-nonce-edit) so the database is still planned. |
-| The apply ran on more than one target, or the environment now routes to more than one | Revert the change in the schema files and apply that, as in the row above. |
+| Another apply has run on the database since yours | A rollback undoes only the latest apply. [Undo the change with an apply](#undo-the-change-with-an-apply) instead. |
+| The apply ran on more than one target, such as several shards | A rollback plans against a single target. [Undo the change with an apply](#undo-the-change-with-an-apply) instead. |
 
 ### When rollback helps
 
@@ -48,6 +48,20 @@ the merged pull request's apply: the base branch still declares the change, so
 the next pull request that plans this database would propose it again. A new
 pull request keeps the schema files and the database in agreement, and it goes
 through the usual review, environment order and checks.
+
+### Undo the change with an apply
+
+When a rollback is refused, undo the change the ordinary way: make the schema
+files describe the schema you want, and apply that.
+
+- **The pull request has merged.** Open a new pull request that changes the
+  schema files back, as above.
+- **The pull request hasn't merged.** Remove the change from the pull
+  request's schema files. The pull request then no longer changes that
+  database's files, so SchemaBot wouldn't plan the database. Add a
+  [nonce edit](pre-merge-workflow.md#reconciling-drift-with-a-nonce-edit) to
+  its `schemabot.yaml` as well. The plan then compares the files with the
+  database and lists what it takes to match them. Apply that plan.
 
 ## How a rollback works
 
@@ -174,8 +188,8 @@ apply:
 - **ran on one target, in an environment that routes to one target.** A
   rollback is one plan, made against one target. An apply that reached
   several targets, an apply narrowed to one of several with `--target`, and
-  any apply in an environment that now routes to several are refused. Revert
-  the change in the schema files and apply that instead.
+  any apply in an environment that now routes to several are refused.
+  [Undo the change with an apply](#undo-the-change-with-an-apply) instead.
 
 ## What a rollback doesn't undo
 
@@ -190,8 +204,9 @@ apply:
 - **Tables in `ignore_tables`.** They stay out of the rollback, as they stayed
   out of the apply.
 - **Changes the engine refuses.** When the rollback plan contains a change the
-  engine can't run, the plan says why and nothing runs. Revert the change in
-  the schema files instead, with the fix the refusal names.
+  engine can't run, the plan says why and nothing runs.
+  [Undo the change with an apply](#undo-the-change-with-an-apply) instead,
+  with the fix the refusal names.
 
 ## Rollback and revert on Vitess
 
