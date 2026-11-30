@@ -45,7 +45,7 @@ func (h *recordedHistory) LastApplied(_ context.Context, namespace string) (*sch
 // keep it. A file that never declared row security, or whose table has none
 // left, still plans as the table definition alone.
 func TestEnginePlanRefusesRowSecurityTheFileNoLongerDeclares(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "rls_removed")
+	dsn, db := testutil.StartSharedPostgres(t, "rls_removed")
 	eng := NewForTarget(0, 0, "rls_removed", &engine.Credentials{DSN: dsn})
 	reset := func(t *testing.T, ctx context.Context) {
 		t.Helper()

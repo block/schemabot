@@ -402,3 +402,28 @@ func TestBuildGRPCTernClientCarriesTheEnvironmentsOwnBound(t *testing.T) {
 	assert.Equal(t, "500", local.Metadata()[engine.MetadataDirectExecutionMaxTableRows],
 		"the override replaces the server-wide bound rather than being overlaid by it")
 }
+
+// A single-database gRPC server creates new tables as the environment's
+// table_owner, as the local path does. Without it, new tables would be owned
+// by the connected role, and the plan's table owner warning would ask the
+// operator to set the table_owner they already set.
+func TestBuildGRPCTernClientCarriesTheEnvironmentsTableOwner(t *testing.T) {
+	config := &api.ServerConfig{
+		Databases: map[string]api.DatabaseConfig{
+			"payments": {
+				Type: storage.DatabaseTypePostgres,
+				Environments: map[string]api.EnvironmentConfig{"staging": {
+					DSN:        "postgres://app@localhost:5432/payments",
+					TableOwner: "app_owner",
+				}},
+			},
+		},
+	}
+
+	client, err := buildGRPCTernClient(t.Context(), config, mysqlstore.New(nil), slog.New(slog.DiscardHandler), "staging", nil)
+	require.NoError(t, err)
+
+	local, ok := client.(*tern.LocalClient)
+	require.True(t, ok)
+	assert.Equal(t, "app_owner", local.TableOwner())
+}

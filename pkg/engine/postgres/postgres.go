@@ -447,6 +447,11 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 					if err := recordExtensionSchemas(rlsChanges, extensions); err != nil {
 						return nil, fmt.Errorf("plan PostgreSQL schema in %q/%q: %w", namespace, filename, err)
 					}
+					ownerWarnings, err := rowSecurityCreateOwnerWarnings(ctx, pool, req.Database, namespace, rowSecurity.Table(), rlsChanges, tableOwner)
+					if err != nil {
+						return nil, fmt.Errorf("check the owner of new table %q in namespace %q: %w", rowSecurity.Table(), namespace, err)
+					}
+					result.LintViolations = append(result.LintViolations, ownerWarnings...)
 					desiredTables[file.Table()] = true
 					schemaChange.TableChanges = append(schemaChange.TableChanges, rlsChanges...)
 					continue
@@ -490,7 +495,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 					"value", vocabulary.value)
 			}
 			result.LintViolations = append(result.LintViolations, plannerWarnings(report, table)...)
-			changes, err = blockMissingPrivileges(ctx, pool, req.Database, report, changes, tiers, tableOwner)
+			changes, createRole, err := blockMissingPrivileges(ctx, pool, req.Database, report, changes, tiers, tableOwner)
 			if err != nil {
 				return nil, fmt.Errorf("verify privileges for table %q in namespace %q: %w", table, namespace, err)
 			}
@@ -498,6 +503,11 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 			if err != nil {
 				return nil, fmt.Errorf("verify size for table %q in namespace %q: %w", table, namespace, err)
 			}
+			ownerWarnings, err := tableOwnerWarnings(ctx, pool, req.Database, report, changes, tableOwner, createRole)
+			if err != nil {
+				return nil, fmt.Errorf("check the owner of new table %q in namespace %q: %w", table, namespace, err)
+			}
+			result.LintViolations = append(result.LintViolations, ownerWarnings...)
 			if err := recordExtensionSchemas(changes, extensions); err != nil {
 				return nil, fmt.Errorf("plan PostgreSQL table %q in namespace %q: %w", table, namespace, err)
 			}
@@ -884,19 +894,31 @@ func ensureGreenfieldCreateTier(table string, tier preflight.Tier) error {
 // from classifyRefusal, so the same failure carries the same detail at plan
 // and apply time; here it is prefixed with the statement it blocks. The
 // returned slice is the input with verdicts marked.
-func blockMissingPrivileges(ctx context.Context, pool *pgxpool.Pool, database string, report pgplan.Report, changes []engine.TableChange, tiers []preflight.Tier, tableOwner string) ([]engine.TableChange, error) {
+//
+// When the create tier was checked and passed, the role it read is returned
+// too, so the table owner warning compares owners without reading the
+// catalog again; it is nil otherwise.
+func blockMissingPrivileges(ctx context.Context, pool *pgxpool.Pool, database string, report pgplan.Report, changes []engine.TableChange, tiers []preflight.Tier, tableOwner string) ([]engine.TableChange, *preflight.CreationRole, error) {
+	var createRole *preflight.CreationRole
 	checkTier := func(ctx context.Context, pool *pgxpool.Pool, report pgplan.Report, tier preflight.Tier, tableOwner string) error {
 		if tier == preflight.TierCreateTable {
 			// The off-ladder create tier is checked against the schema, not
 			// the table: CheckPrivileges' ladder walks facts about an
 			// existing table, and a greenfield target has none.
-			_, err := preflight.CheckCreatePrivilegesAs(ctx, pool, report.Schema, tableOwner)
+			role, err := preflight.CheckCreatePrivilegesAs(ctx, pool, report.Schema, tableOwner)
+			if err == nil {
+				createRole = &role
+			}
 			return err
 		}
 		_, err := preflight.CheckPrivileges(ctx, pool, report.Schema, report.Table, preflight.Requirement{Tier: tier})
 		return err
 	}
-	return blockMissingPrivilegesWithCheck(ctx, pool, database, report, changes, tiers, tableOwner, checkTier)
+	changes, err := blockMissingPrivilegesWithCheck(ctx, pool, database, report, changes, tiers, tableOwner, checkTier)
+	if err != nil {
+		return nil, nil, err
+	}
+	return changes, createRole, nil
 }
 
 // privilegeTierCheck answers whether the connected role holds one tier's

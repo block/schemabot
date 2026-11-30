@@ -17,7 +17,7 @@ import (
 // column it was rendered from, and a column holding a newline stays apart
 // from one holding a backslash and an n.
 func TestQuoteNameReadsBackAsTheSameName(t *testing.T) {
-	_, db := testutil.StartPostgres(t, "quote_name_read_back_test")
+	_, db := testutil.StartSharedPostgres(t, "quote_name_read_back_test")
 	names := []string{"plain", `a"b`, `a\nb`, "a\nb", "a\\b\n", "zw\u200bcol", "rtl\u202ename", "a\u2028b", "tag\U000e0001"}
 	columns := make([]string, 0, len(names))
 	for _, name := range names {

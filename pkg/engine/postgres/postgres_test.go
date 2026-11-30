@@ -1059,7 +1059,7 @@ func TestBlockMissingPrivilegesRejectsExecutableStepWithoutTier(t *testing.T) {
 	report.Table = "users"
 	changes := []engine.TableChange{{Table: "users", DDL: "ALTER TABLE public.users ADD COLUMN email text"}}
 
-	_, err := blockMissingPrivileges(t.Context(), nil, "orders_db", report, changes, []preflight.Tier{tierUnderived}, "")
+	_, _, err := blockMissingPrivileges(t.Context(), nil, "orders_db", report, changes, []preflight.Tier{tierUnderived}, "")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "carries no privilege tier")
 }
@@ -1136,7 +1136,7 @@ func TestBlockMissingPrivilegesRequiresTargetTable(t *testing.T) {
 		DDL:   "ALTER TABLE public.users ADD COLUMN email text",
 	}}
 
-	_, err := blockMissingPrivileges(t.Context(), nil, "orders_db", report, changes, []preflight.Tier{preflight.TierAlterInPlace}, "")
+	_, _, err := blockMissingPrivileges(t.Context(), nil, "orders_db", report, changes, []preflight.Tier{preflight.TierAlterInPlace}, "")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "names no target table")
 }
@@ -1163,7 +1163,7 @@ func TestBlockMissingPrivilegesRequiresTargetTableWhenAbsent(t *testing.T) {
 		},
 	}
 
-	_, err := blockMissingPrivileges(t.Context(), nil, "orders_db", report, changes, []preflight.Tier{preflight.TierCreateTable, preflight.TierIndexBuild}, "")
+	_, _, err := blockMissingPrivileges(t.Context(), nil, "orders_db", report, changes, []preflight.Tier{preflight.TierCreateTable, preflight.TierIndexBuild}, "")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "names no target table")
 }
@@ -1456,7 +1456,7 @@ func TestBlockMissingPrivilegesRequiresMatchingTiers(t *testing.T) {
 		DDL:   "ALTER TABLE public.users ADD COLUMN email text",
 	}}
 
-	_, err := blockMissingPrivileges(t.Context(), nil, "orders_db", report, changes, nil, "")
+	_, _, err := blockMissingPrivileges(t.Context(), nil, "orders_db", report, changes, nil, "")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "privilege tiers")
 }

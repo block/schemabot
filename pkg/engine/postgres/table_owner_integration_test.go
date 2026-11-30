@@ -22,7 +22,7 @@ import (
 // creation as the connected engine role, whose relations the owner's
 // defaults do not reach.
 func TestGreenfieldCreateTableOwner(t *testing.T) {
-	dsn, _ := testutil.StartPostgres(t, "table_owner_test")
+	dsn, _ := testutil.StartSharedPostgres(t, "table_owner_test")
 	admin, err := pgxpool.New(t.Context(), dsn)
 	require.NoError(t, err)
 	t.Cleanup(admin.Close)
@@ -98,7 +98,7 @@ func TestGreenfieldCreateTableOwner(t *testing.T) {
 // a member of leaves the step executable. Every case is decided by the
 // owner alone — the schema grants are identical across them.
 func TestEnginePlanTableOwner(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "plan_owner_test")
+	dsn, db := testutil.StartSharedPostgres(t, "plan_owner_test")
 	_, err := db.ExecContext(t.Context(), `
 		CREATE ROLE held_owner;
 		CREATE ROLE unheld_owner;

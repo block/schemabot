@@ -67,6 +67,37 @@ func TestExecuteReleaseForApply_RecordsEachCommandOnce(t *testing.T) {
 		assert.Equal(t, first.Revision, storedReleaseCommand(t, control, 3).Revision)
 	})
 
+	t.Run("a re-send while the release is pending and the rollout has resumed joins it", func(t *testing.T) {
+		control := &memoryControlRequestStore{}
+		svc := newReleaseTestService(pauseRolloutOps(), control)
+		_, _, err := svc.executeReleaseForApply(t.Context(), pausedReleaseCommandApply(), "alice", command)
+		require.NoError(t, err)
+		pending := storedReleaseCommand(t, control, 3)
+		require.Equal(t, storage.ControlRequestPending, pending.Status)
+		resumed := pausedReleaseCommandApply()
+		resumed.State = state.Apply.Running
+
+		resp, httpStatus, err := svc.executeReleaseForApply(t.Context(), resumed, "alice", command)
+		require.NoError(t, err, "the release this command recorded is in effect, so the re-send is not refused for the rollout's current state")
+		assert.True(t, resp.Accepted)
+		assert.Equal(t, apitypes.ControlStatusAlreadyRequested, resp.Status)
+		assert.Equal(t, http.StatusAccepted, httpStatus)
+		assert.Equal(t, pending.Revision, storedReleaseCommand(t, control, 3).Revision, "the re-send records nothing")
+	})
+
+	t.Run("a new command while another command's release is pending and the rollout has resumed is refused", func(t *testing.T) {
+		control := &memoryControlRequestStore{}
+		svc := newReleaseTestService(pauseRolloutOps(), control)
+		_, _, err := svc.executeReleaseForApply(t.Context(), pausedReleaseCommandApply(), "alice", storage.NewControlCommandID(3, 1001))
+		require.NoError(t, err)
+		resumed := pausedReleaseCommandApply()
+		resumed.State = state.Apply.Running
+
+		_, _, err = svc.executeReleaseForApply(t.Context(), resumed, "alice", storage.NewControlCommandID(9, 2002))
+		require.Error(t, err, "a command from another origin did not record the pending release, so the pause check still applies to it")
+		assert.Contains(t, err.Error(), "not paused")
+	})
+
 	t.Run("a re-send after the release completed answers already handled once the rollout moved on", func(t *testing.T) {
 		control := &memoryControlRequestStore{}
 		svc := newReleaseTestService(pauseRolloutOps(), control)

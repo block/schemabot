@@ -35,7 +35,7 @@ func indexDefinition(t *testing.T, db *sql.DB, index string) string {
 // is empty.
 func TestEngineApplyDropsAnIndexOnATableOverTheSizeLimit(t *testing.T) {
 	const database = "apply_drop_index_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.orders (id bigint PRIMARY KEY, status text);
 		CREATE INDEX orders_status_idx ON public.orders (status);
@@ -69,7 +69,7 @@ func TestEngineApplyDropsAnIndexOnATableOverTheSizeLimit(t *testing.T) {
 // index the plan never reviewed is still there.
 func TestEngineApplyRefusesToDropAReplacedIndex(t *testing.T) {
 	const database = "apply_drop_replaced_index_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.orders (id bigint PRIMARY KEY, status text, placed_at timestamptz);
 		CREATE INDEX orders_status_idx ON public.orders (status)`)
@@ -106,7 +106,7 @@ func TestEngineApplyRefusesToDropAReplacedIndex(t *testing.T) {
 // bounded by its duration envelope, and the drop and rename read no rows.
 func TestEngineApplyReplacesAChangedUniqueIndex(t *testing.T) {
 	const database = "apply_replace_index_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.orders (id bigint PRIMARY KEY, email text, qty int NOT NULL, deleted_at timestamptz);
 		CREATE UNIQUE INDEX orders_email_key ON public.orders (lower(email)) WHERE deleted_at IS NULL;
@@ -148,7 +148,7 @@ func TestEngineApplyReplacesAChangedUniqueIndex(t *testing.T) {
 // uniqueness on live rows, and the failure names the build it left behind.
 func TestEngineApplyKeepsTheOldUniqueIndexWhenItsReplacementFails(t *testing.T) {
 	const database = "apply_replace_index_fails_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.orders (id bigint PRIMARY KEY, email text, deleted_at timestamptz);
 		CREATE UNIQUE INDEX orders_email_key ON public.orders (lower(email)) WHERE deleted_at IS NULL;

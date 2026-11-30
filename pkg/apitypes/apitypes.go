@@ -2211,8 +2211,9 @@ const (
 	ControlStatusStartWithdrawn = "start_withdrawn"
 	// ControlStatusAlreadyHandled answers a re-send of an operator command
 	// (ControlRequest.CommandID) the schema change already settled: nothing
-	// new was recorded, and ErrorMessage carries the failure when the command
-	// failed. Only in-process callers that name a command receive it.
+	// new was recorded. Accepted is false exactly when the command failed, and
+	// ErrorMessage then carries the failure. Only in-process callers that name
+	// a command receive it.
 	ControlStatusAlreadyHandled = "already_handled"
 )
 
