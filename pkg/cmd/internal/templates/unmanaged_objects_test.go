@@ -11,6 +11,17 @@ import (
 // The objects a pull leaves out are summarized one line per kind, in the
 // order the pull listed the kinds, with the kind pluralized for its count and
 // only the first names of a long list spelled out.
+// Kinds and names come from the database catalog, so a name holding a
+// terminal escape or a bidi override is printed without it: it can neither
+// redraw the terminal nor make another name read as the listed one.
+func TestUnmanagedObjectLines_StripsControlText(t *testing.T) {
+	lines := UnmanagedObjectLines([]apitypes.UnmanagedObject{
+		{Kind: "view", Name: "a\x1b[2Jb"},
+		{Kind: "view", Name: "c\u202ed"},
+	})
+	assert.Equal(t, []string{"2 views: ab, cd"}, lines)
+}
+
 func TestUnmanagedObjectLines_GroupsByKind(t *testing.T) {
 	objects := []apitypes.UnmanagedObject{
 		{Kind: "function", Name: "touch_updated_at"},
@@ -74,9 +85,10 @@ func TestWritePullSchema_NamesUnmanagedObjects(t *testing.T) {
 	assert.NotContains(t, out, "Not in the output")
 }
 
-// An object name can hold a carriage return, which ends a SQL comment just as
-// a newline does. The name's every line stays commented, so replaying the
-// pull output never runs text from a catalog name.
+// An object name can hold a newline, which ends a SQL comment. The name's
+// every line stays commented, so replaying the pull output never runs text
+// from a catalog name. A carriage return, which also ends a comment, is
+// stripped with the other control characters.
 func TestWritePullSchema_KeepsAnObjectNameInsideTheComment(t *testing.T) {
 	setColors(t, false)
 	out := captureStdout(t, func() {
@@ -87,12 +99,12 @@ func TestWritePullSchema_KeepsAnObjectNameInsideTheComment(t *testing.T) {
 			Namespaces: map[string]*apitypes.PulledNamespace{
 				"app": {
 					Tables:           map[string]string{"orders": "CREATE TABLE orders (id bigint NOT NULL);\n"},
-					UnmanagedObjects: []apitypes.UnmanagedObject{{Kind: "view", Name: "report\rSELECT 123; --"}},
+					UnmanagedObjects: []apitypes.UnmanagedObject{{Kind: "view", Name: "report\nSELECT 123; --"}, {Kind: "view", Name: "audit\rSELECT 456; --"}},
 				},
 			},
 		})
 	})
 
-	assert.Contains(t, out, "--   1 view: report\n--   SELECT 123; --\n")
+	assert.Contains(t, out, "--   2 views: report\n--   SELECT 123; --, auditSELECT 456; --\n")
 	assert.NotContains(t, out, "\r")
 }

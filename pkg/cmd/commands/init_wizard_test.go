@@ -839,9 +839,6 @@ func TestInitAcceptsVitessOnlyAsASample(t *testing.T) {
 	require.ErrorContains(t, err, "init --sample --type vitess")
 }
 
-// An import whose schema files left out an invalid index names it under the
-// completion with the statements that clear it, so the operator learns of an
-// index the table does not deliver even though no file declares it.
 // init names the objects it left out of the schema files, by namespace and
 // kind, so the developer knows a database built from the files won't have
 // them. An import with none says nothing about them.
@@ -857,6 +854,9 @@ func TestInitCompletionNamesUnmanagedObjects(t *testing.T) {
 	require.NotContains(t, output, "Not in the schema files")
 }
 
+// An import whose schema files left out an invalid index names it under the
+// completion with the statements that clear it, so the operator learns of an
+// index the table does not deliver even though no file declares it.
 func TestInitCompletionNamesLeftOutIndexes(t *testing.T) {
 	output := stripAnsi(initCompletion(&initResult{SchemaDir: "schema", Profile: "default", Tables: 1, LeftOutIndexes: []initLeftOutIndex{
 		{Namespace: "app", Table: "events", Index: "events_name_idx", Reason: "invalid, a concurrent build that did not finish. To keep it, declare it in the table's schema file and the apply builds it again. Otherwise drop it with DROP INDEX CONCURRENTLY app.events_name_idx."},
@@ -866,4 +866,18 @@ func TestInitCompletionNamesLeftOutIndexes(t *testing.T) {
 
 	output = initCompletion(&initResult{SchemaDir: "schema", Profile: "default", Tables: 1}, "development", "default", "schemabot")
 	require.NotContains(t, output, "Left out")
+}
+
+// Namespaces, tables and object names come from the database catalog, so the
+// setup summaries print them without terminal escapes or bidi overrides.
+func TestInitSummariesStripControlText(t *testing.T) {
+	unmanaged := initUnmanagedSummary([]initUnmanagedObject{{Namespace: "app\x1b[2J", Kind: "view", Name: "report\u202e"}})
+	assert.Contains(t, unmanaged, "    app: 1 view: report\n")
+	assert.NotContains(t, unmanaged, "\x1b")
+	assert.NotContains(t, unmanaged, "\u202e")
+
+	skipped := initSkippedSummary([]initSkippedTable{{Namespace: "app\u202e", Table: "events\x1b[0m", Reason: "no primary key"}})
+	assert.Contains(t, skipped, "    app.events: no primary key\n")
+	assert.NotContains(t, skipped, "\x1b")
+	assert.NotContains(t, skipped, "\u202e")
 }
