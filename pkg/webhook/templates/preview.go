@@ -172,6 +172,28 @@ func PreviewCommentPlanCatalogOnly() string {
 	})
 }
 
+// PreviewCommentPlanInvalidIndexRebuild renders a PostgreSQL plan that
+// declares a unique index whose live copy a failed concurrent build left
+// invalid. The notes above the create tell the reviewer it replaces the
+// invalid entry rather than adding a new index, and that the build fails
+// while names repeat.
+func PreviewCommentPlanInvalidIndexRebuild() string {
+	create := "CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON app.events (name);"
+	return RenderPlanComment(PlanCommentData{
+		Database: "testapp", SchemaName: "app", Environment: "staging",
+		HeadSHA: previewHeadSHA, Repository: previewRepository, RequestedBy: previewRequestedBy,
+		DatabaseType: "postgres",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "app",
+			Statements: []string{create},
+			Notes: map[string][]string{create: {
+				`rebuilds invalid index "app"."events_name_key": drops the invalid copy, then builds it`,
+				`the build fails while rows repeat its key ("name")`,
+			}},
+		}},
+	})
+}
+
 // PreviewCommentPlanIgnoreTables renders the plan a repository gets once its
 // config withholds a live table nothing declares. The plan is clean, which is
 // where the disclosures carry the most: they are the only evidence on the

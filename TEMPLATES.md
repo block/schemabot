@@ -659,6 +659,35 @@ schemabot apply -e staging
 </details>
 
 <details>
+<summary><a name="postgres-plan-invalid-index-rebuild"></a><strong>Postgres Plan (Invalid Index Rebuild)</strong></summary>
+
+
+## Schema Change Plan — Staging
+
+**Database**: `testapp` | **Type**: `PostgreSQL`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+#### Schema Name: `app`
+```sql
+-- rebuilds invalid index "app"."events_name_key": drops the invalid copy, then builds it
+-- the build fails while rows repeat its key ("name")
+CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON app.events USING btree (name);
+```
+
+📋 **Plan**: **1** index to create
+
+
+---
+
+▶️ **To apply**, comment:
+```
+schemabot apply -e staging
+```
+
+</details>
+
+<details>
 <summary><a name="mysql-plan-ignore-tables"></a><strong>MySQL Plan (Ignore Tables)</strong></summary>
 
 

@@ -1894,6 +1894,33 @@ carries it gets no size line. A change the engine refuses carries
        ALTER TABLE public.orders ADD COLUMN note text;
 ```
 
+A table change can also carry `notes`: facts about running it that its DDL
+does not show. They are display-only, and `schemabot plan` and the PR comment
+print each one as a SQL comment above the statement. PostgreSQL adds them when
+a schema file declares an index whose live copy a failed concurrent build
+left invalid. The plan creates the index again, and the notes say the create
+replaces the invalid copy and, for a unique index, that the build fails while
+rows repeat its key:
+
+```json
+{
+  "table_name": "events",
+  "ddl": "CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON public.events USING btree (name)",
+  "change_type": "create_index",
+  "notes": [
+    "rebuilds invalid index \"public\".\"events_name_key\": drops the invalid copy, then builds it",
+    "the build fails while rows repeat its key (\"name\")"
+  ]
+}
+```
+
+```text
+     ~ events
+       -- rebuilds invalid index "public"."events_name_key": drops the invalid copy, then builds it
+       -- the build fails while rows repeat its key ("name")
+       CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON public.events USING btree (name);
+```
+
 History records executions. Plans describe what was proposed.
 `GET /api/plans` lists stored plans, filterable by `database`, `environment`,
 `repository`, and `pull_request` (with `repository`), plus a `last` window.

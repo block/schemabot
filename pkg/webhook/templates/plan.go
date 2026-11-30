@@ -742,6 +742,9 @@ type KeyspaceChangeData struct {
 	// reading a change to a large table can tell it costs the same at any
 	// size.
 	CatalogOnly map[string]bool
+	// Notes names, by statement, the facts the engine reported about running
+	// it that the SQL does not show, each written as a comment above its SQL.
+	Notes map[string][]string
 
 	// Shards carries this keyspace's per-shard changes for a sharded plan. When
 	// set, the DDL is rendered per shard-group ("what applies where") instead of
@@ -2249,7 +2252,7 @@ func writeKeyspaceChanges(sb *strings.Builder, data PlanCommentData, budget *ddl
 			if len(ks.Shards) > 0 {
 				writeShardedPlanDDL(sb, ks.Shards, dialect, budget)
 			} else {
-				writeLabeledPlanDDLBlocks(sb, ks.Statements, ks.CatalogOnly, dialect, budget)
+				writeLabeledPlanDDLBlocks(sb, ks.Statements, ks.CatalogOnly, ks.Notes, dialect, budget)
 			}
 		}
 	}
@@ -2549,14 +2552,22 @@ func writePlanDDLBlocks(sb *strings.Builder, statements []string, dialect schema
 }
 
 // writeLabeledPlanDDLBlocks writes the blocks writePlanDDLBlocks does, with
-// presentation.CatalogOnlyLabel above each statement catalogOnly names. The
-// label sits inside the block, as a SQL comment, so it stays with its
-// statement and reads as part of the SQL rather than as another finding.
-func writeLabeledPlanDDLBlocks(sb *strings.Builder, statements []string, catalogOnly map[string]bool, dialect schema.Dialect, budget *ddlBlockBudget) {
+// presentation.CatalogOnlyLabel above each statement catalogOnly names and
+// each of a statement's notes below that label. Labels and notes sit inside
+// the block, as SQL comments, so they stay with their statement and read as
+// part of the SQL rather than as another finding.
+func writeLabeledPlanDDLBlocks(sb *strings.Builder, statements []string, catalogOnly map[string]bool, notes map[string][]string, dialect schema.Dialect, budget *ddlBlockBudget) {
 	blocks := formatDDLBlocks(statements, dialect)
 	for i, stmt := range statements {
+		var labels []string
 		if catalogOnly[stmt] {
-			blocks[i] = presentation.CatalogOnlyLabel + "\n" + blocks[i]
+			labels = append(labels, presentation.CatalogOnlyLabel)
+		}
+		for _, note := range notes[stmt] {
+			labels = append(labels, presentation.ChangeNoteLine(note))
+		}
+		if len(labels) > 0 {
+			blocks[i] = strings.Join(labels, "\n") + "\n" + blocks[i]
 		}
 	}
 	writeSQLFencedBlocks(sb, blocks, budget)

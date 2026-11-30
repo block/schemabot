@@ -196,6 +196,7 @@ func tableChangeResponseFromProto(t *ternv1.TableChange) *apitypes.TableChangeRe
 		EstimatedBytes:   t.EstimatedBytes,
 		CatalogOnly:      t.CatalogOnly,
 		CollationChanges: collationChangesFromProto(t.CollationChanges),
+		Notes:            slices.Clone(t.GetNotes()),
 	}
 }
 

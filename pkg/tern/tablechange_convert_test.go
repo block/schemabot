@@ -154,3 +154,23 @@ func TestTableChangeConversionsPreserveCatalogOnly(t *testing.T) {
 		assert.True(t, stored.CatalogOnly, name)
 	}
 }
+
+// The engine's notes reach storage directly and over the proto, so a stored
+// plan shows the same notes a fresh one does.
+func TestTableChangeConversionsPreserveNotes(t *testing.T) {
+	notes := []string{"rebuilds invalid index"}
+	engineChange := engine.TableChange{
+		Table:     "events",
+		DDL:       "CREATE INDEX CONCURRENTLY events_name_idx ON public.events (name)",
+		Operation: ddl.StatementCreateIndex,
+		Notes:     notes,
+	}
+	protoChange := protoTableChangeFromEngine(engineChange, "public")
+	assert.Equal(t, notes, protoChange.Notes, "to proto")
+	for name, stored := range map[string]storage.TableChange{
+		"from engine": storageTableChangeFromEngine(engineChange, "public"),
+		"from proto":  StorageTableChangeFromProto(protoChange, "public", protoChange.TableName, protoChange.Ddl, "create_index"),
+	} {
+		assert.Equal(t, notes, stored.Notes, name)
+	}
+}

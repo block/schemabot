@@ -111,6 +111,9 @@ type DDLChange struct {
 	// labelled above its DDL so a reader can tell it costs the same at any
 	// table size.
 	CatalogOnly bool
+	// Notes are facts the engine reported about running the change that its
+	// DDL does not show, each printed above the DDL as a comment.
+	Notes []string
 }
 
 // NamespaceChange groups DDL and VSchema changes for a single namespace (keyspace/schema).
@@ -263,6 +266,9 @@ func WriteSQLChanges(changes []DDLChange, dialect schema.Dialect) {
 		fmt.Printf(indentTable+"%s%s\n", progressSymbol(change.ChangeType), change.TableName)
 		if change.CatalogOnly {
 			fmt.Println(indentContent + ANSIDim + presentation.CatalogOnlyLabel + ANSIReset)
+		}
+		for _, note := range change.Notes {
+			fmt.Println(indentContent + ANSIDim + presentation.ChangeNoteLine(note) + ANSIReset)
 		}
 		// DDL uses the target dialect; only MySQL statements are combined.
 		fmt.Print(formatProgressDDLForDialect(dialect, change.DDL))

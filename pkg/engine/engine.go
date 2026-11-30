@@ -927,6 +927,11 @@ type TableChange struct {
 	// compare equal. Empty when the change re-collates no column, and for an
 	// engine that does not report it.
 	CollationChanges []CollationChange
+	// Notes are facts about running this change that its DDL does not show,
+	// for a reviewer to read beside it, each one a short sentence. Display
+	// only: nothing gates on them. Empty for most changes, and for an engine
+	// that does not report any.
+	Notes []string
 	// Metadata carries what the engine recorded about this change at plan
 	// time and needs back at apply time, keyed by names the engine owns. The
 	// plan stores it with the change, and every path that hands the change to

@@ -1173,3 +1173,31 @@ func refusedAndUnsafePlan() *apitypes.PlanResponse {
 		}}},
 	}
 }
+
+// The CLI plan prints the engine's notes about a change above its DDL, in the
+// words the plan comment uses.
+func TestWriteSQLChangesPrintsNotes(t *testing.T) {
+	changes := []templates.DDLChange{{
+		ChangeType: "ALTER", TableName: "events",
+		DDL:   "CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON public.events (name)",
+		Notes: []string{`rebuilds invalid index "public"."events_name_key": drops the invalid copy, then builds it`},
+	}}
+	output := stripAnsi(captureStdout(func() {
+		templates.WriteSQLChanges(changes, schema.DialectPostgres)
+	}))
+
+	assert.Contains(t, output, "     ~ events\n       -- rebuilds invalid index \"public\".\"events_name_key\": drops the invalid copy, then builds it\n       CREATE UNIQUE INDEX")
+}
+
+// Two environments that run the same DDL but note different things about it
+// render apart, so neither is shown under the other's note.
+func TestPlanFingerprint_NotesSetPlansApart(t *testing.T) {
+	change := func(notes ...string) *apitypes.TableChangeResponse {
+		return &apitypes.TableChangeResponse{
+			DDL: "CREATE INDEX CONCURRENTLY events_name_idx ON public.events (name)", ChangeType: "ALTER", TableName: "events",
+			Notes: notes,
+		}
+	}
+	assert.NotEqual(t, planFingerprint(planWithTables(change())), planFingerprint(planWithTables(change("rebuilds invalid index"))))
+	assert.Equal(t, planFingerprint(planWithTables(change("rebuilds invalid index"))), planFingerprint(planWithTables(change("rebuilds invalid index"))))
+}

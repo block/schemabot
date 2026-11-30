@@ -1802,6 +1802,18 @@ func markCatalogOnly(ks *templates.KeyspaceChangeData, statement string, labeled
 	ks.CatalogOnly[statement] = true
 }
 
+// addChangeNotes records the engine's notes about statement on ks, for the
+// plan to show above the statement's SQL.
+func addChangeNotes(ks *templates.KeyspaceChangeData, statement string, notes []string) {
+	if len(notes) == 0 {
+		return
+	}
+	if ks.Notes == nil {
+		ks.Notes = make(map[string][]string)
+	}
+	ks.Notes[statement] = append(ks.Notes[statement], notes...)
+}
+
 // planCollationChanges lists the collation changes the engine reported for a
 // namespace's table changes, in plan order.
 func planCollationChanges(sc *apitypes.SchemaChangeResponse) []templates.CollationChangeData {
@@ -1979,6 +1991,7 @@ func buildPlanCommentData(schema *ghclient.SchemaRequestResult, planResp *apityp
 		for _, t := range sc.TableChanges {
 			ksData.Statements = append(ksData.Statements, t.DDL)
 			markCatalogOnly(&ksData, t.DDL, t.LabeledCatalogOnly())
+			addChangeNotes(&ksData, t.DDL, t.Notes)
 		}
 		setNamespaceWork(&ksData, sc)
 		data.Changes = append(data.Changes, ksData)

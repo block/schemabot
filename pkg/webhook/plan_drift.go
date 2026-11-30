@@ -240,10 +240,10 @@ func addMemberLint(group []templates.LintViolationData, member []*ternv1.LintVio
 // deploymentPlanGroups groups the rollout's members by the plan each would run,
 // one entry per distinct plan.
 //
-// Members are grouped on api.CatalogOnlyKey: the plan fingerprint, which two
+// Members are grouped on api.ChangeLabelsKey: the plan fingerprint, which two
 // members share exactly when their plans are the same work, together with the
-// catalog-only label of each change, which each member proves against its own
-// catalog — so a group can be described once and attributed to all of its
+// catalog-only label and the notes of each change, which each member derives
+// from its own catalog — so a group can be described once and attributed to all of its
 // members without comparing every pair. Groups come out
 // in the rollout order of their first member, with the primary's group first:
 // the primary plan is the one an operator has already seen, and a fixed order
@@ -260,9 +260,9 @@ func deploymentPlanGroups(rollup api.PlanRollup) []templates.DeploymentPlanGroup
 	// rollup that did not pass has to key the members itself.
 	byPlan := make(map[string]int, len(rollup.Entries))
 	for i, e := range rollup.Entries {
-		// A group renders its first member's catalog-only labels, so members
-		// whose labels differ are kept apart.
-		key := api.CatalogOnlyKey(e)
+		// A group renders its first member's catalog-only labels and notes, so
+		// members whose labels or notes differ are kept apart.
+		key := api.ChangeLabelsKey(e)
 		at, ok := byPlan[key]
 		if !ok {
 			groups = append(groups, templates.DeploymentPlanGroup{
@@ -695,6 +695,7 @@ func memberPlanChanges(cs tern.ChangeSet) []templates.KeyspaceChangeData {
 			}
 			ks.Statements = append(ks.Statements, tc.GetDdl())
 			markCatalogOnly(&ks, tc.GetDdl(), apitypes.LabelsCatalogOnly(tc.GetCatalogOnly(), tc.GetExecutionMode()))
+			addChangeNotes(&ks, tc.GetDdl(), tc.GetNotes())
 		}
 		setNamespaceWork(&ks, &apitypes.SchemaChangeResponse{Namespace: sc.GetNamespace(), Metadata: sc.GetMetadata()})
 		changes = append(changes, ks)

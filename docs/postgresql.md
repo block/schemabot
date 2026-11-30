@@ -567,7 +567,9 @@ All three steps run under one deadline of the same duration bound. The
 recovery needs one more connection than the build alone.
 
 Leave an invalid index in place for SchemaBot to recover. Dropping it by hand
-can race a build the server is still running.
+can race a build the server is still running. When a schema file declares an
+index whose live copy is invalid, the plan says so above the index's create,
+so a reviewer knows the apply replaces the invalid copy.
 
 A build that fails on the table's rows is the exception: SchemaBot drops its
 invalid index right away, through the same lock and drop. PostgreSQL keeps
