@@ -1056,6 +1056,11 @@ type TableChange struct {
 	// Display only, like EstimatedRows. Nil when no estimate was available.
 	EstimatedBytes *int64 `json:"estimated_bytes,omitempty"`
 
+	// CatalogOnly reports that the engine proved this change touches only the
+	// database's catalog, so its cost does not grow with the table. Display
+	// only: it labels the change in the plan and gates nothing.
+	CatalogOnly bool `json:"catalog_only,omitempty"`
+
 	// CollationChanges lists the existing columns whose collation this change
 	// moves, with how each move changes the way values compare. Empty when
 	// the change re-collates no column, or the engine does not report it.
@@ -2609,6 +2614,24 @@ func parseControlCommandID(commandID string) (origin, sequence int64, ok bool) {
 // retries work the newer command already settled.
 func (r *ApplyControlRequest) SettledByControlCommand(commandID string) (bool, error) {
 	if r == nil || commandID == "" || r.Status == ControlRequestPending {
+		return false, nil
+	}
+	recorded, err := r.ControlCommandID()
+	if err != nil {
+		return false, err
+	}
+	if recorded == commandID {
+		return true, nil
+	}
+	return supersedesControlCommand(recorded, commandID), nil
+}
+
+// PendingForControlCommand reports whether r is still pending for the
+// operator command commandID: r is pending and carries that command, or a
+// later command from the same origin. A send of commandID then finds its
+// request already in effect, whatever the apply's state has become since.
+func (r *ApplyControlRequest) PendingForControlCommand(commandID string) (bool, error) {
+	if r == nil || commandID == "" || r.Status != ControlRequestPending {
 		return false, nil
 	}
 	recorded, err := r.ControlCommandID()

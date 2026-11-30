@@ -559,10 +559,11 @@ func collectPlanWork(result *apitypes.PlanResponse) planWork {
 	for _, tbl := range tables {
 		ns := renderedNamespace(tbl.Namespace, result.Database)
 		w.namespaceMap[ns] = append(w.namespaceMap[ns], templates.DDLChange{
-			ChangeType: tbl.ChangeType,
-			Namespace:  ns,
-			TableName:  tbl.TableName,
-			DDL:        tbl.DDL,
+			ChangeType:  tbl.ChangeType,
+			Namespace:   ns,
+			TableName:   tbl.TableName,
+			DDL:         tbl.DDL,
+			CatalogOnly: tbl.LabeledCatalogOnly(),
 		})
 	}
 	for _, c := range w.namespaceMap {
@@ -843,7 +844,9 @@ func planFingerprint(result *apitypes.PlanResponse) string {
 
 	var ddls []string
 	for _, tbl := range result.RenderedTables() {
-		ddls = append(ddls, renderedNamespace(tbl.Namespace, result.Database)+":"+tbl.ChangeType+":"+tbl.TableName+":"+tbl.DDL)
+		// The catalog-only label renders above the DDL, so two environments
+		// that run the same DDL with different proofs render apart.
+		ddls = append(ddls, fmt.Sprintf("%s:%s:%s:%t:%s", renderedNamespace(tbl.Namespace, result.Database), tbl.ChangeType, tbl.TableName, tbl.LabeledCatalogOnly(), tbl.DDL))
 	}
 	namespacesWithDDL := map[string]bool{}
 	for _, tbl := range result.RenderedTables() {

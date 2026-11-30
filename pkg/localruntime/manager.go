@@ -35,6 +35,9 @@ type Record struct {
 	State      string `json:"state"`
 	Control    string `json:"control,omitempty"`
 	Endpoint   string `json:"endpoint,omitempty"`
+	// Failure is the error that ended this generation, recorded by the child
+	// before it releases its lease so a waiting caller can report it.
+	Failure string `json:"failure,omitempty"`
 }
 
 // Connection is returned only after the runtime proves its identity and readiness.
@@ -87,6 +90,9 @@ func (m Manager) Ensure(ctx context.Context) (Connection, error) {
 	if err != nil {
 		return Connection{}, err
 	}
+	// watched is the generation this call reports on if the child exits: the
+	// one it started, or else the first one it observes.
+	watched := ""
 	if available {
 		// Setup may have published a registration after the initial read. The
 		// startup lease prevents registration from superseding this snapshot
@@ -96,7 +102,7 @@ func (m Manager) Ensure(ctx context.Context) (Connection, error) {
 			utils.CloseAndLog(lease)
 			return Connection{}, fmt.Errorf("read runtime configuration: %w", err)
 		}
-		err = m.start(ctx, lease, config, binary)
+		watched, err = m.start(ctx, lease, config, binary)
 		utils.CloseAndLog(lease)
 		if err != nil {
 			return Connection{}, err
@@ -110,6 +116,9 @@ func (m Manager) Ensure(ctx context.Context) (Connection, error) {
 		observedMismatch := false
 		r, err := m.record()
 		if err == nil {
+			if watched == "" {
+				watched = r.Generation
+			}
 			if r.Binary != binary {
 				return Connection{}, fmt.Errorf("local runtime %s uses a different binary; finish active work and stop it before restarting", r.ID)
 			}
@@ -158,7 +167,7 @@ func (m Manager) Ensure(ctx context.Context) (Connection, error) {
 		}
 		if free {
 			utils.CloseAndLog(probe)
-			return Connection{}, fmt.Errorf("local runtime exited during startup; inspect %s", filepath.Join(m.Dir, "runtime.log"))
+			return Connection{}, m.exitedDuringStartup(watched)
 		}
 		select {
 		case <-ctx.Done():
@@ -168,36 +177,36 @@ func (m Manager) Ensure(ctx context.Context) (Connection, error) {
 	}
 }
 
-func (m Manager) start(ctx context.Context, lease *os.File, config []byte, binary string) error {
+func (m Manager) start(ctx context.Context, lease *os.File, config []byte, binary string) (string, error) {
 	generation, err := randomID()
 	if err != nil {
-		return err
+		return "", err
 	}
 	token, err := randomID()
 	if err != nil {
-		return err
+		return "", err
 	}
 	r := Record{ID: filepath.Base(m.Dir), Generation: generation, Binary: binary, Config: digest(config), Version: m.Version, State: "starting"}
 	if err := writeAtomic(filepath.Join(m.Dir, "token"), []byte(token)); err != nil {
-		return err
+		return "", err
 	}
 	if err := writeAtomic(filepath.Join(m.Dir, "active.yaml"), config); err != nil {
-		return err
+		return "", err
 	}
 	if err := writeJSON(filepath.Join(m.Dir, "manifest.json"), r); err != nil {
-		return err
+		return "", err
 	}
 	log, err := os.OpenFile(filepath.Join(m.Dir, "runtime.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer utils.CloseAndLog(log)
 	info, err := log.Stat()
 	if err != nil {
-		return err
+		return "", fmt.Errorf("stat runtime log: %w", err)
 	}
 	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
-		return fmt.Errorf("runtime log must be a private regular file")
+		return "", fmt.Errorf("runtime log must be a private regular file")
 	}
 	cmd := exec.CommandContext(context.WithoutCancel(ctx), m.Binary, "local", "managed", "--directory", m.Dir, "--generation", generation)
 	cmd.Dir = m.Dir
@@ -206,7 +215,7 @@ func (m Manager) start(ctx context.Context, lease *os.File, config []byte, binar
 	cmd.Stderr = log
 	detach(cmd, lease)
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("start local runtime: %w", err)
+		return "", fmt.Errorf("start local runtime: %w", err)
 	}
 	// The supervisor CLI is not the lifetime owner of the child. Wait reaps it if
 	// this caller happens to remain alive, without tying execution to its context.
@@ -215,7 +224,47 @@ func (m Manager) start(ctx context.Context, lease *os.File, config []byte, binar
 			slog.Debug("local runtime exited", "runtime", r.ID, "error", err)
 		}
 	}()
-	return nil
+	return generation, nil
+}
+
+// exitedDuringStartup is the error for a child that exited before it was
+// ready. When the child recorded the error that ended the watched generation,
+// such as a configuration file it could not parse, the error carries it so the
+// reader does not have to open the log to learn it. The child records it
+// before releasing its lease, so it is in place once the lease is free.
+func (m Manager) exitedDuringStartup(watched string) error {
+	path := filepath.Join(m.Dir, "runtime.log")
+	r, err := m.record()
+	switch {
+	case err != nil:
+		slog.Warn("local runtime exited during startup and its manifest could not be read", "runtime", filepath.Base(m.Dir), "log", path, "error", err)
+	case r.Generation != watched:
+		slog.Warn("local runtime exited during startup and a later start replaced its manifest", "runtime", filepath.Base(m.Dir), "generation", watched, "manifest_generation", r.Generation)
+	case r.Failure == "":
+		slog.Warn("local runtime exited during startup without recording an error", "runtime", filepath.Base(m.Dir), "generation", watched, "log", path)
+	default:
+		return fmt.Errorf("local runtime exited during startup: %s (full log: %s)", r.Failure, path)
+	}
+	return fmt.Errorf("local runtime exited during startup; inspect %s", path)
+}
+
+// stoppedRecord is the status of a runtime whose lease is free. When its last
+// generation recorded the error that ended it, the record carries that error
+// and generation, so an operator who missed the start's output still learns
+// why the runtime exited. A manifest that cannot be read leaves the state
+// alone: a stopped runtime's leftovers never make status fail.
+func (m Manager) stoppedRecord() Record {
+	stopped := Record{ID: filepath.Base(m.Dir), State: "stopped"}
+	r, err := m.record()
+	if err != nil {
+		slog.Debug("local runtime is stopped and its manifest could not be read; reporting the state alone", "runtime", stopped.ID, "error", err)
+		return stopped
+	}
+	if r.Failure != "" {
+		stopped.Generation = r.Generation
+		stopped.Failure = r.Failure
+	}
+	return stopped
 }
 
 // Status never starts a process, including when configuration or storage is gone.
@@ -232,7 +281,7 @@ func (m Manager) Status(ctx context.Context) (Record, error) {
 	}
 	if free {
 		utils.CloseAndLog(lease)
-		return Record{ID: filepath.Base(m.Dir), State: "stopped"}, nil
+		return m.stoppedRecord(), nil
 	}
 	r, err := m.record()
 	if err != nil {

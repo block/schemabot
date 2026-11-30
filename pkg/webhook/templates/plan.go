@@ -737,6 +737,11 @@ type KeyspaceChangeData struct {
 	// onto another collation, rendered under the table sizes (see
 	// writeCollationChangesSection).
 	CollationChanges []CollationChangeData
+	// CatalogOnly names, by statement, the changes the engine proved touch
+	// only the catalog, so each is labelled above its SQL and a reviewer
+	// reading a change to a large table can tell it costs the same at any
+	// size.
+	CatalogOnly map[string]bool
 
 	// Shards carries this keyspace's per-shard changes for a sharded plan. When
 	// set, the DDL is rendered per shard-group ("what applies where") instead of
@@ -2244,7 +2249,7 @@ func writeKeyspaceChanges(sb *strings.Builder, data PlanCommentData, budget *ddl
 			if len(ks.Shards) > 0 {
 				writeShardedPlanDDL(sb, ks.Shards, dialect, budget)
 			} else {
-				writePlanDDLBlocks(sb, ks.Statements, dialect, budget)
+				writeLabeledPlanDDLBlocks(sb, ks.Statements, ks.CatalogOnly, dialect, budget)
 			}
 		}
 	}
@@ -2540,6 +2545,21 @@ func formatTableSize(ts TableSizeData) string {
 // still rendered as written, and the reason is logged for triage.
 func writePlanDDLBlocks(sb *strings.Builder, statements []string, dialect schema.Dialect, budget *ddlBlockBudget) {
 	writeSQLFencedBlocks(sb, formatDDLBlocks(statements, dialect), budget)
+	sb.WriteString("\n")
+}
+
+// writeLabeledPlanDDLBlocks writes the blocks writePlanDDLBlocks does, with
+// presentation.CatalogOnlyLabel above each statement catalogOnly names. The
+// label sits inside the block, as a SQL comment, so it stays with its
+// statement and reads as part of the SQL rather than as another finding.
+func writeLabeledPlanDDLBlocks(sb *strings.Builder, statements []string, catalogOnly map[string]bool, dialect schema.Dialect, budget *ddlBlockBudget) {
+	blocks := formatDDLBlocks(statements, dialect)
+	for i, stmt := range statements {
+		if catalogOnly[stmt] {
+			blocks[i] = presentation.CatalogOnlyLabel + "\n" + blocks[i]
+		}
+	}
+	writeSQLFencedBlocks(sb, blocks, budget)
 	sb.WriteString("\n")
 }
 
@@ -4870,17 +4890,36 @@ func writeMultiEnvFooter(sb *strings.Builder, data MultiEnvPlanCommentData) {
 	// Error guidance for failed environments
 	if len(envsWithErrors) > 0 {
 		sb.WriteString("\n")
-		for _, env := range envsWithErrors {
-			// A plan refused over statements in the files is refused again
-			// until the files change, so it is offered a push, not a re-run.
-			if len(data.PlanProblems[env].Problems) > 0 {
-				fmt.Fprintf(sb, glyph.Attention+" **%s** plans once these statements change. Fix them in the schema files and push a commit.\n", capitalizeFirst(env))
-				continue
-			}
+		// A plan refused over statements in the files is refused again until
+		// the files change, so it is offered a push, not a re-run. Those
+		// environments come first and the guide follows them, so the link
+		// reads as part of their guidance rather than another environment's.
+		refused, failed := splitEnvsByRefusedStatements(data, envsWithErrors)
+		for _, env := range refused {
+			fmt.Fprintf(sb, glyph.Attention+" **%s** plans once these statements change. Fix them in the schema files and push a commit.\n", capitalizeFirst(env))
+		}
+		if len(refused) > 0 {
+			writeSchemaFileGuide(sb, data.DatabaseType)
+		}
+		for _, env := range failed {
 			fmt.Fprintf(sb, glyph.Attention+" **%s** failed to plan. Resolve the error above and re-run:\n", capitalizeFirst(env))
 			fmt.Fprintf(sb, "```\n%s\n```\n", command("schemabot plan", env))
 		}
 	}
+}
+
+// splitEnvsByRefusedStatements splits envs, in order, into those whose plan
+// was refused over statements in the schema files and those that failed for
+// any other reason.
+func splitEnvsByRefusedStatements(data MultiEnvPlanCommentData, envs []string) (refused, failed []string) {
+	for _, env := range envs {
+		if len(data.PlanProblems[env].Problems) > 0 {
+			refused = append(refused, env)
+			continue
+		}
+		failed = append(failed, env)
+	}
+	return refused, failed
 }
 
 // writeEnvApplyCommand writes one environment's apply command under the

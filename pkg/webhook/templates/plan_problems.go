@@ -7,6 +7,8 @@ import (
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/glyph"
 	"github.com/block/schemabot/pkg/presentation"
+	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // maxRenderedPlanProblems bounds how many refused statements one environment's
@@ -78,6 +80,29 @@ func writePlanProblems(sb *strings.Builder, refused RefusedStatements, budget *p
 		fmt.Fprintf(sb, "…and %s.\n\n", engine.MoreProblems(hidden))
 	}
 	return true
+}
+
+// writeSchemaFileGuide links the guide section that says what a schema file of
+// the database type may hold and how to fix each statement it may not, under
+// the footer of a plan that refused statements in the files. An engine whose
+// guide has no such section gets no link.
+func writeSchemaFileGuide(sb *strings.Builder, databaseType string) {
+	url := schemaFileGuideURL(databaseType)
+	if url == "" {
+		return
+	}
+	sb.WriteString(glyph.Docs + " **Docs:** [What a schema file holds](" + url + ")\n")
+}
+
+// schemaFileGuideURL is the guide section on what a schema file of the
+// database type may hold, or "" when that engine's guide has none.
+func schemaFileGuideURL(databaseType string) string {
+	switch databaseType {
+	case storage.DatabaseTypePostgres:
+		return ui.PostgresSchemaFileDocURL
+	default:
+		return ""
+	}
 }
 
 func writePlanProblem(sb *strings.Builder, problem engine.PlanProblem) {

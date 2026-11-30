@@ -181,7 +181,9 @@ supply a DSN.
 SchemaBot checks the privileges each statement needs on its own table before
 running it, and a missing grant fails with the `GRANT` that fixes it. A plan
 that adds a foreign key also checks `REFERENCES` on the referenced table, and
-fails with the grant to add when it is missing.
+fails with the grant to add when it is missing. A plan that needs a schema's `USAGE`
+or the database's `CREATE` is refused with the grant to run when the role lacks
+it, and nothing has run.
 
 If a grant is revoked after the plan, the apply fails at the statement that
 needs it, and statements before it may already have run:
@@ -241,18 +243,29 @@ any size, so the size limit does not apply to them.
 
 | Change | Catalog-only when |
 |---|---|
-| `ADD COLUMN` | pg-sprite proves against the live table that it neither rewrites nor scans the rows, its default is absent or a constant, and its type is built in or an enum |
+| `ADD COLUMN` | pg-sprite proves against the live table that it neither rewrites nor scans the rows, its default is absent or runs only built-in code, and its type is built in or an enum |
+| `ALTER COLUMN ... SET DEFAULT` | The new default runs only built-in code |
+| `ALTER COLUMN ... TYPE` | The new type is binary-coercible from the old one, such as a wider `varchar` or a larger `numeric` precision at the same scale, and no index, key, or `CHECK` reads the column |
+| `ALTER COLUMN ... SET NOT NULL` | A validated `CHECK (col IS NOT NULL)` already covers every row, on every partition |
+| `ADD CONSTRAINT ... NOT VALID` | A `CHECK` that runs only built-in code, or any `FOREIGN KEY` |
 | `DROP COLUMN`, `DROP DEFAULT`, `DROP NOT NULL`, `DROP CONSTRAINT` | Always |
 
-A `NOT NULL` column with no default still counts against the size limit,
-because PostgreSQL scans the rows to check it. So does a default such as
-`now()`, any user-defined type other than an enum (a domain, composite, or
-range type), and a statement that mixes a catalog-only change with any other
-change.
+The plan comment and `schemabot plan` mark each of these with
+`-- changes the catalog only; no table rewrite` above the statement.
 
-`SET DEFAULT` counts against the size limit too. PostgreSQL converts the new
-default to the column's type while it holds the table lock, and for a
-user-defined type that runs the type's own code, which can read any table.
+Everything else that runs in place counts against the size limit. That
+includes a default, type, or `CHECK` that runs a user's function or a
+user-defined type other than an enum; a wider type on a column that an index,
+key, or `CHECK` reads; and a statement that mixes a catalog-only change with
+any other change.
+
+A change that rewrites every row, such as a volatile default like
+`clock_timestamp()`, narrowing a `varchar`, or changing a `numeric` scale,
+needs a full copy of the table. SchemaBot refuses it at any size.
+
+A catalog-only change still takes a lock for a moment: `ACCESS EXCLUSIVE` on
+the table, or `SHARE ROW EXCLUSIVE` on both tables for a `NOT VALID` foreign
+key. So it runs under the same `lock_timeout` and retries as any other change.
 
 pg-sprite proves the change against the live table when SchemaBot plans it,
 and again when the apply starts. What happens at the second proof:
@@ -465,6 +478,34 @@ ALTER TABLE public.users ADD COLUMN email text;
 ```
 
 Check the plan for the verdict on your exact schema.
+
+### What a schema file holds
+
+A schema file holds one table with its indexes and row security, or one enum
+type alone. It declares each object as it should end up, so the plan refuses
+any other statement in the file. The plan lists the statements it refuses
+across every file, each with its file, line and fix, so one push can fix them
+all.
+
+| The file holds | Fix |
+|---|---|
+| A second table | Move the table to a file of its own |
+| `CREATE TYPE ... AS ENUM` in a table's file | Move it to a schema file of its own |
+| A second statement in an enum type's file | Move it to the file it belongs in. An enum type's file holds its `CREATE TYPE` alone |
+| `ALTER TYPE ... ADD VALUE` | Add the label to the type's `CREATE TYPE`, and remove the `ALTER TYPE` |
+| A partition | Declare only the partitioned table, and manage its partitions outside SchemaBot |
+| An index, policy, or row security setting for another table | Move it to the file of the table it belongs to |
+| A schema-qualified name on the table, an index or a policy | Remove the schema name. The schema comes from the file's directory. A foreign key keeps the schema of the table it references, as in [Foreign keys](#foreign-keys) |
+| `CREATE INDEX CONCURRENTLY` | Remove `CONCURRENTLY`. SchemaBot chooses how to build each index |
+| Row security on a table that declares a foreign key | Remove either the foreign key or the row security statements. SchemaBot doesn't manage row security on such a table yet |
+| `ALTER TABLE`, other than a row security setting | Declare the column or constraint in the table's `CREATE TABLE`, and remove the `ALTER TABLE`. `ENABLE`, `DISABLE`, `FORCE` and `NO FORCE ROW LEVEL SECURITY` stay, as in [Row-level security](#row-level-security) |
+| `DROP INDEX` | Remove the index's `CREATE INDEX` from the file, and remove the `DROP INDEX` |
+| A data change, such as `INSERT` | Remove it, and load the data outside SchemaBot |
+| `GRANT` | Remove it, and grant privileges outside SchemaBot |
+| A function, trigger, view, materialized view, domain, sequence, statistics object, rule, extension, schema, a type other than an enum, or a comment on anything but a policy | Remove it, and manage the object outside SchemaBot. A policy comment stays, as in [Row-level security](#row-level-security) |
+
+To drop a table, delete its file. See
+[Tables with no schema file](#tables-with-no-schema-file).
 
 ### Index builds
 
@@ -752,6 +793,32 @@ it next to, or the type's name now pointing to a different type.
 
 An enum type is not a table, so it never counts as an undeclared table to
 drop.
+
+### Extension schemas
+
+Many databases install their extensions in a schema of their own and put it on
+the search path, as in `search_path = "$user", public, extensions`. A table
+file can then say `hstore` or `DEFAULT gen_random_uuid()` without naming the
+schema, just as it would in psql.
+
+The plan resolves a file's unqualified names in this order:
+
+1. The schema the file is planned in.
+2. `public`.
+3. Each schema on the target's own `search_path` that holds an installed
+   extension, in search-path order. System schemas are left out.
+
+A schema with no extension in it is never searched, so a name cannot reach a
+table or function in another application schema. The file may use only
+objects an extension installs from those schemas. A table that uses an
+application's own function or type there, such as `DEFAULT make_id()` with
+`make_id()` defined in `extensions`, is blocked at plan time. Move the object
+out of that schema, then plan again.
+
+The plan records the list of extension schemas it resolved against. The apply
+reads the list again and is refused if a schema was added, removed, or
+reordered since, because a name could now bind to a different object. Plan
+again so the review covers how the names resolve.
 
 ## Blocked plans
 
@@ -1149,6 +1216,8 @@ applying the same plan again meets the same refusal.
 | A `VALIDATE CONSTRAINT` ran past `postgres.validate_max_duration` | Refused. The constraint stays `NOT VALID` and checks new writes. Raise the setting, then apply again |
 | An apply ran past the 5-minute ceiling | Retryable |
 | A new table's name is taken, its schema is missing, or its shape is refused | Refused. See [Greenfield tables](#greenfield-tables) |
+| The extension schemas on the target's `search_path` changed since the plan, for a new table or a table with row security | Refused. Plan again. See [Extension schemas](#extension-schemas) |
+| A new table uses an object in an extension schema that no extension installs | Refused. Move the object out of that schema, then plan again |
 | A later step of a new table's set failed | Refused. The earlier steps stay committed. Follow the failure's fix, or plan again |
 | An index build failed | See [When a build fails](#when-a-build-fails) |
 | A column add on a table that has used up PostgreSQL's 1,600 column numbers, or on a partitioned or inherited table one of whose partitions or children has. Dropped columns keep theirs until the table is rebuilt | Refused (SQLSTATE `54011`). Copy whichever table is full into a new one to reclaim them, since `VACUUM FULL` does not, then apply again |
@@ -1580,6 +1649,10 @@ fails with `permission denied for table orders`. Anything that runs as
 alter or drop the table, and the schema is left with tables of two different
 owners.
 
+A plan warns when this is about to happen: without `table_owner`, a new table
+whose owner would be none of the roles that own the schema's other tables gets
+a `table_owner` warning naming those roles.
+
 With `table_owner: app_owner`, each create step runs `SET LOCAL ROLE
 app_owner` inside its transaction. The table and its serial sequences are
 owned by `app_owner`, the default privileges grant the service roles access,
@@ -1622,7 +1695,9 @@ Keep the membership inheriting. Granted `WITH INHERIT FALSE`, or held by a
 later `ALTER TABLE` on one of those tables is refused at plan time.
 
 Then set `table_owner: app_owner` on the target (see
-[configuration](configuration.md#postgresql-dsn_from-targets)). A missing
+[configuration](configuration.md#postgresql-dsn_from-targets)), or on the
+environment under `databases:` when it connects with a local `dsn` (see
+[Local Mode](configuration.md#local-mode)). A missing
 membership or an owner role the target does not have blocks the create step
 at plan time, as described in [Greenfield tables](#greenfield-tables), so a
 misconfigured owner never reaches apply.
@@ -1665,6 +1740,11 @@ connection. These fail the apply on the first attempt instead:
   as an event trigger that guards DDL (SQLSTATE `P0001` or `P0004`). The
   failure names the SQLSTATE. The trigger's message is in the server log.
   Change or disable the trigger, then apply again.
+
+When existing rows break a rule, the failure usually ends with a query that
+lists them. Its `LIMIT 20` caps the rows it returns, not the work it does: a
+query for duplicate keys groups the whole table first. On a large table, run
+it on a replica or under a `statement_timeout`.
 
 A failure SchemaBot does not classify names the server's SQLSTATE, when the
 server sent one, so you can find it in the server log. Refusals, duration

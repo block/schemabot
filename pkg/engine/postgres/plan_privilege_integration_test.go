@@ -27,21 +27,17 @@ func planningRoleDSN(t *testing.T, db *sql.DB, dsn, role, grants string) string 
 	return planner.String()
 }
 
-// SchemaBot's role is missing one of the grants planning needs: USAGE on a
-// schema created after it was provisioned, SELECT on a table a foreign key
-// references, or CREATE on the database for the plan's scratch schema. Each
-// plan is refused with a reason that names the privilege and ends in the
-// grant to make, rather than failing as an internal error that a retry would
-// only repeat.
+// SchemaBot's role cannot read a table a foreign key references. The plan is
+// refused with a reason that names the privilege and ends in the grant to
+// make, rather than failing as an internal error that a retry would only
+// repeat. The grants pg-sprite checks itself, such as USAGE on a schema or
+// CREATE on the database, are covered by TestEnginePlanRefusesARoleWithoutCreateOnTheDatabase.
 func TestEnginePlanRefusesWhatThePlanningRoleCannotRead(t *testing.T) {
 	const database = "plan_privilege"
 	dsn, db := testutil.StartPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
-		CREATE TABLE public.users (id bigint PRIMARY KEY);
 		CREATE TABLE public.customers (id bigint PRIMARY KEY);
-		CREATE TABLE public.orders (id bigint PRIMARY KEY, customer_id bigint);
-		CREATE SCHEMA billing;
-		CREATE TABLE billing.invoices (id bigint PRIMARY KEY)`)
+		CREATE TABLE public.orders (id bigint PRIMARY KEY, customer_id bigint)`)
 	require.NoError(t, err)
 
 	plan := func(t *testing.T, plannerDSN string, files schema.SchemaFiles) error {
@@ -55,17 +51,6 @@ func TestEnginePlanRefusesWhatThePlanningRoleCannotRead(t *testing.T) {
 		return err
 	}
 
-	t.Run("a schema the role has no USAGE on", func(t *testing.T) {
-		planner := planningRoleDSN(t, db, dsn, "plan_no_usage",
-			`GRANT CONNECT, CREATE ON DATABASE `+database+` TO plan_no_usage; GRANT USAGE ON SCHEMA public TO plan_no_usage`)
-		err := plan(t, planner, schema.SchemaFiles{
-			"billing": {Files: map[string]string{"invoices.sql": "CREATE TABLE invoices (id bigint PRIMARY KEY, total bigint)"}},
-			"public":  {Files: map[string]string{"users.sql": "CREATE TABLE users (id bigint PRIMARY KEY, email text)"}},
-		})
-		assert.True(t, engine.IsPlanRefused(err), "%v", err)
-		assert.EqualError(t, err, `grant SchemaBot's role the privilege this error names, or remove what needs it from the file, then re-plan: permission denied for schema billing (SQLSTATE 42501; file "billing"/"invoices.sql")`)
-	})
-
 	t.Run("a table a foreign key references that the role cannot read", func(t *testing.T) {
 		planner := planningRoleDSN(t, db, dsn, "plan_no_select",
 			`GRANT CONNECT, CREATE ON DATABASE `+database+` TO plan_no_select; GRANT USAGE ON SCHEMA public TO plan_no_select`)
@@ -74,15 +59,5 @@ func TestEnginePlanRefusesWhatThePlanningRoleCannotRead(t *testing.T) {
 		}}})
 		assert.True(t, engine.IsPlanRefused(err), "%v", err)
 		assert.EqualError(t, err, `grant SchemaBot's role SELECT on the table a foreign key references, then re-plan: permission denied for table customers (SQLSTATE 42501; file "public"/"orders.sql")`)
-	})
-
-	t.Run("a database the role cannot create the scratch schema in", func(t *testing.T) {
-		planner := planningRoleDSN(t, db, dsn, "plan_no_create",
-			`GRANT CONNECT ON DATABASE `+database+` TO plan_no_create; GRANT USAGE ON SCHEMA public TO plan_no_create`)
-		err := plan(t, planner, schema.SchemaFiles{"public": {Files: map[string]string{
-			"users.sql": "CREATE TABLE users (id bigint PRIMARY KEY, email text)",
-		}}})
-		assert.True(t, engine.IsPlanRefused(err), "%v", err)
-		assert.EqualError(t, err, `grant SchemaBot's role the privilege this error names, or remove what needs it from the file, then re-plan: permission denied for database `+database+` (SQLSTATE 42501; file "public"/"users.sql")`)
 	})
 }

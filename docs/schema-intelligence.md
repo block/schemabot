@@ -1881,6 +1881,19 @@ the rollout refuses, to an apply narrowed with `--target`, and to `rollback`,
 whose refusal starts `rollback refused:`. No apply is submitted and no lock is
 acquired or released.
 
+A table change carries `"catalog_only": true` when the engine proved it
+touches only the catalog, so its cost does not grow with the table, such as a
+PostgreSQL `ADD COLUMN` with no default. `schemabot plan` and the PR comment
+both label it with the same SQL comment, and a table whose every change
+carries it gets no size line. A change the engine refuses carries
+`"catalog_only": false` and no label, since it never runs:
+
+```text
+     ~ orders
+       -- changes the catalog only; no table rewrite
+       ALTER TABLE public.orders ADD COLUMN note text;
+```
+
 History records executions. Plans describe what was proposed.
 `GET /api/plans` lists stored plans, filterable by `database`, `environment`,
 `repository`, and `pull_request` (with `repository`), plus a `last` window.

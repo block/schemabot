@@ -244,7 +244,7 @@ func TestEngineApplyForeignKeyOverABrokenRow(t *testing.T) {
 	require.Len(t, outcomes, 2, "the add completes and the validation fails")
 	assert.Equal(t, engine.StateCompleted, outcomes[0].State, outcomes[0].ErrorMessage)
 	assert.Equal(t, engine.StateFailed, outcomes[1].State)
-	assert.Equal(t, `existing rows in "orders" break foreign key "orders_user_id_fkey"; fix those rows, then apply again`, outcomes[1].ErrorMessage)
+	assert.Equal(t, brokenForeignKeyDetail, outcomes[1].ErrorMessage)
 	assert.False(t, outcomes[1].Retryable, "a retry cannot pass until someone fixes the row, so the apply ends at once")
 	assert.False(t, foreignKeyValidated(t, db, "orders_user_id_fkey"), "the key stays in place, unvalidated")
 	_, err = db.ExecContext(t.Context(), `INSERT INTO public.orders VALUES (12, 98)`)

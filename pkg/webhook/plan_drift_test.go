@@ -344,6 +344,30 @@ func TestDeploymentPlanGroups_DifferentWorkSplits(t *testing.T) {
 		"a group carries the plan its own members would run, not the primary plan")
 }
 
+// Each target proves a change catalog-only against its own catalog. Targets
+// that run the same DDL but differ in which statements carry the label are
+// separate groups, so no target's change is shown under a label it lacks.
+func TestDeploymentPlanGroups_DifferentCatalogOnlyLabelsSplit(t *testing.T) {
+	email := "ALTER TABLE users ADD COLUMN email VARCHAR(255)"
+	proven := plannedMember("primary", "testapp_2", email)
+	proven.ChangeSet.Changes[0].TableChanges[0].CatalogOnly = true
+	rollup := api.PlanRollup{
+		Clean:    true,
+		Planning: api.PlanIndependent,
+		Entries: []api.DeploymentRollupEntry{
+			plannedMember("primary", "testapp_1", email),
+			proven,
+			plannedMember("primary", "testapp_3", email),
+		},
+	}
+
+	groups := deploymentPlanGroups(rollup)
+	assert.Equal(t, [][]string{
+		{"primary/testapp_1", "primary/testapp_3"},
+		{"primary/testapp_2"},
+	}, groupMembers(groups))
+}
+
 // Targets already at the desired schema form a group of their own, which the
 // comment can name. Folding them into the changing targets would tell an
 // operator the apply runs DDL on targets it will not touch.

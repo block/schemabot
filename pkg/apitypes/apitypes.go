@@ -1022,6 +1022,13 @@ type ControlRequest struct {
 	// and validates it: the routes read the same field from their own
 	// request types and validate it themselves.
 	Override string `json:"override,omitempty"`
+	// CommandID names the operator command this request carries
+	// (storage.NewControlCommandID), for a caller that can send the same
+	// command more than once, such as a redelivered PR comment. A send of a
+	// command the schema change already settled answers with that outcome
+	// (ControlStatusAlreadyHandled) and is not run again. Only in-process
+	// callers set it: the HTTP routes never read it.
+	CommandID string `json:"-"`
 }
 
 // =============================================================================
@@ -2047,6 +2054,10 @@ type TableChangeResponse struct {
 	// Display only, like EstimatedRows. Nil when no estimate was available.
 	EstimatedBytes *int64 `json:"estimated_bytes,omitempty"`
 
+	// CatalogOnly reports that the engine proved this change touches only the
+	// database's catalog, so its cost does not grow with the table.
+	CatalogOnly bool `json:"catalog_only,omitempty"`
+
 	// CollationChanges lists the existing columns whose collation this change
 	// moves, with how each move changes the way values compare. Empty when
 	// the change re-collates no column, or the engine does not report it.
@@ -2091,6 +2102,21 @@ const (
 // engine deterministically refuses this change: an apply will fail on it.
 func (t *TableChangeResponse) EngineBlocked() bool {
 	return t != nil && strings.EqualFold(t.ExecutionMode, executionModeBlocked)
+}
+
+// LabeledCatalogOnly reports whether the change is labelled catalog-only
+// (LabelsCatalogOnly).
+func (t *TableChangeResponse) LabeledCatalogOnly() bool {
+	return t != nil && LabelsCatalogOnly(t.CatalogOnly, t.ExecutionMode)
+}
+
+// LabelsCatalogOnly reports whether a change is labelled catalog-only: the
+// engine proved it touches only the catalog and it runs. A blocked change
+// runs nowhere, so its cost is not the reviewer's question. The CLI and the
+// PR comment both decide the label here, from the API response or from the
+// data plane's plan.
+func LabelsCatalogOnly(catalogOnly bool, executionMode string) bool {
+	return catalogOnly && !strings.EqualFold(executionMode, executionModeBlocked)
 }
 
 // DirectExecution reports whether the planner's execution-mode verdict routes
@@ -2180,6 +2206,12 @@ const (
 	// schema change was stopped with a start queued that had not taken effect:
 	// the stop withdrew the start, and the schema change stays stopped.
 	ControlStatusStartWithdrawn = "start_withdrawn"
+	// ControlStatusAlreadyHandled answers a re-send of an operator command
+	// (ControlRequest.CommandID) the schema change already settled: nothing
+	// new was recorded. Accepted is false exactly when the command failed, and
+	// ErrorMessage then carries the failure. Only in-process callers that name
+	// a command receive it.
+	ControlStatusAlreadyHandled = "already_handled"
 )
 
 // StopResponse is the HTTP response for POST /api/stop.

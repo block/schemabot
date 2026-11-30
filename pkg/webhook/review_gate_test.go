@@ -2946,7 +2946,7 @@ func TestTargetStatementComparer(t *testing.T) {
 		})
 		h, _ := setupReviewGateHandler(t, cfg)
 		h.service = api.New(&emptyStorage{}, cfg, map[string]tern.Client{"orders/staging": target}, h.logger)
-		c := h.newTargetStatementComparer("octocat/hello-world", 1, "orders", "staging")
+		c := h.newTargetStatementComparer("octocat/hello-world", 1, "orders", "staging", "schema")
 		c.budget = budget
 		return c
 	}
@@ -2975,6 +2975,21 @@ func TestTargetStatementComparer(t *testing.T) {
 			assert.Equal(t, "the head declares column note differently from the approved commit", reason)
 		}
 		assert.Len(t, target.requests(), 1)
+	})
+
+	t.Run("the target is told the namespace the plan runs each file in", func(t *testing.T) {
+		target := &schemaFileCompareTernClient{resp: &ternv1.CompareSchemaFileChangeResponse{Same: true}}
+		c := newComparer(t, target, time.Minute)
+		for _, filePath := range []string{"schema/app/orders.sql", "schema/orders.sql", "shared/app/orders.sql"} {
+			_, _, err := c.compare(t.Context(), filePath, "orders base", "orders", "orders head base", "orders head")
+			require.NoError(t, err)
+		}
+		var namespaces []string
+		for _, req := range target.requests() {
+			namespaces = append(namespaces, req.GetNamespace())
+		}
+		assert.Equal(t, []string{"app", "schema", ""}, namespaces,
+			"a file in a namespace directory, a file at the top of the schema path, and a file reached through a symlink")
 	})
 
 	t.Run("a file other than .sql is changed without asking the target", func(t *testing.T) {

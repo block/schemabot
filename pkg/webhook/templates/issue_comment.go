@@ -259,6 +259,57 @@ func RenderReleaseCommandAccepted(data ReleaseCommandAcceptedData) string {
 	return body
 }
 
+// ReleaseCommandAlreadyHandledData contains data for the answer to a release
+// command SchemaBot already ran.
+type ReleaseCommandAlreadyHandledData struct {
+	ApplyID     string
+	Environment string
+	RequestedBy string
+	// Tenant is the deployment's tenant, which a retry command must carry.
+	Tenant string
+	// Released is true when the rollout's release is in effect, whichever
+	// command recorded it, and false when the release did not take effect.
+	Released bool
+	// ApplyState is the apply's state when the command was answered, and
+	// Terminal and Paused describe it.
+	ApplyState string
+	Terminal   bool
+	Paused     bool
+}
+
+// RenderReleaseCommandAlreadyHandled renders the answer to a release command
+// SchemaBot already handled, such as a comment GitHub delivered again. It says
+// what is true of the rollout now, not of the command, and offers a retry only
+// while release still applies.
+func RenderReleaseCommandAlreadyHandled(data ReleaseCommandAlreadyHandledData) string {
+	statusLine := releaseAlreadyHandledStatusLine(data)
+
+	body := "## Release Already Handled\n\n" +
+		fmt.Sprintf("**Apply**: `%s`\n", data.ApplyID) +
+		fmt.Sprintf("**Environment**: `%s`\n", data.Environment)
+	if data.RequestedBy != "" {
+		body += fmt.Sprintf("**Requested by**: @%s\n", data.RequestedBy)
+	}
+	body += "\n" + statusLine + "\n"
+	return body
+}
+
+// releaseAlreadyHandledStatusLine is the one case of a handled release
+// command that applies to the rollout as it stands.
+func releaseAlreadyHandledStatusLine(data ReleaseCommandAlreadyHandledData) string {
+	switch {
+	case data.Released && data.Terminal:
+		return fmt.Sprintf("SchemaBot already handled this release command, and the rollout was released. The schema change is now `%s`; the PR progress comment shows how it ended.", data.ApplyState)
+	case data.Released:
+		return "SchemaBot already handled this release command, and the rollout is released. Its held deployments continue on their own; the PR progress comment shows where they are."
+	case data.Paused:
+		retry := TenantCommand("schemabot release "+data.ApplyID, data.Environment, data.Tenant)
+		return fmt.Sprintf("SchemaBot already handled this release command, and it did not take effect. The rollout is still paused. To try again, comment `%s`.", retry)
+	default:
+		return fmt.Sprintf("SchemaBot already handled this release command, and it did not take effect. The schema change is now `%s`, so release no longer applies to it; the PR progress comment shows where it is.", data.ApplyState)
+	}
+}
+
 // SkipRevertCommandAcceptedData contains data for a PR comment skip-revert acknowledgement.
 type SkipRevertCommandAcceptedData struct {
 	ApplyID     string

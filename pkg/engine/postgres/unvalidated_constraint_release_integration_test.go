@@ -5,7 +5,10 @@ package postgres
 import (
 	"context"
 	"database/sql"
+	"strings"
 	"testing"
+
+	"github.com/block/spirit/pkg/utils"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -19,6 +22,13 @@ var brokenForeignKeyFiles = map[string]string{
 	"users.sql":  "CREATE TABLE users (id bigint PRIMARY KEY)",
 	"orders.sql": "CREATE TABLE orders (id bigint PRIMARY KEY, user_id bigint NOT NULL REFERENCES users (id))",
 }
+
+// brokenForeignKeyDetail is the failure of orders_user_id_fkey's validation
+// over the orphan row: it names the key and the missing parent, and hands
+// the owner a query that lists the rows.
+const brokenForeignKeyDetail = `existing rows in "orders" reference rows missing from public.users, so they break foreign key "orders_user_id_fkey"; ` +
+	"list them with `SELECT c.user_id FROM ONLY public.orders c WHERE c.user_id IS NOT NULL AND NOT EXISTS (SELECT FROM public.users p WHERE p.id = c.user_id) LIMIT 20`; " +
+	"add the missing rows or change the references, then apply again"
 
 // failForeignKeyOverAnOrphanRow plans orders_user_id_fkey over a table where
 // one row references a missing user, applies the plan, and checks it stops at
@@ -38,8 +48,9 @@ func failForeignKeyOverAnOrphanRow(t *testing.T, database string) (*sql.DB, stri
 	require.Len(t, outcomes, 2, "the add completes and the validation fails")
 	require.Equal(t, engine.StateCompleted, outcomes[0].State, outcomes[0].ErrorMessage)
 	require.Equal(t, engine.StateFailed, outcomes[1].State)
-	assert.Equal(t, `existing rows in "orders" break foreign key "orders_user_id_fkey"; fix those rows, then apply again`, outcomes[1].ErrorMessage)
+	assert.Equal(t, brokenForeignKeyDetail, outcomes[1].ErrorMessage)
 	require.False(t, foreignKeyValidated(t, db, "orders_user_id_fkey"), "the key is in place, unvalidated")
+	assert.Equal(t, []string{"99"}, finderQueryRows(t, db, outcomes[1].ErrorMessage), "the query lists the orphan row")
 	return db, dsn, eng
 }
 
@@ -139,4 +150,31 @@ func TestEngineReleaseDropsAnUnvalidatedForeignKeyInANonPublicSchema(t *testing.
 	require.NoError(t, db.QueryRowContext(t.Context(),
 		`SELECT pg_catalog.count(*) FROM pg_catalog.pg_constraint WHERE conrelid = 'app.orders'::regclass AND conname = $1`, key).Scan(&remaining))
 	assert.Zero(t, remaining, "the release drops the key the apply added")
+}
+
+// finderQueryRows runs the query a row-fault failure hands the owner and
+// returns the first column of each row it lists.
+func finderQueryRows(t *testing.T, db *sql.DB, detail string) []string {
+	t.Helper()
+	_, rest, ok := strings.Cut(detail, "list them with `")
+	require.True(t, ok, "the failure carries a finder query: %s", detail)
+	query, _, ok := strings.Cut(rest, "`")
+	require.True(t, ok, "the finder query is closed: %s", detail)
+	rows, err := db.QueryContext(t.Context(), query)
+	require.NoError(t, err, "the finder query runs: %s", query)
+	defer utils.CloseAndLog(rows)
+	columns, err := rows.Columns()
+	require.NoError(t, err)
+	var listed []string
+	for rows.Next() {
+		values := make([]any, len(columns))
+		scanned := make([]sql.NullString, len(columns))
+		for i := range values {
+			values[i] = &scanned[i]
+		}
+		require.NoError(t, rows.Scan(values...))
+		listed = append(listed, scanned[0].String)
+	}
+	require.NoError(t, rows.Err())
+	return listed
 }

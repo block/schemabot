@@ -78,15 +78,30 @@ func planRowSecurityTableDefinition(ctx context.Context, pool *pgxpool.Pool, nam
 // operator class for its index, a column that does not exist), policies that
 // read each other back, and the parser's own
 // refusals when a planner reaches them. Each is fixed by editing the schema
-// files. A privilege the planning role lacks is a refusal too, fixed by a
-// grant on the target: see planningPrivilegeRefusal. Any other failure, such
-// as a lost connection, is returned as it came. A file the parser does not
-// admit never reaches a planner: parseSchemaFiles refuses it first.
+// files. A grant the planner proves missing, such as CREATE on the database
+// for the scratch schema, is refused too, naming the GRANT to run, and so is
+// any other privilege the planning role lacks on the target: see
+// planningPrivilegeRefusal. Any other failure, such as a lost connection, is
+// returned as it came. A file the parser does not admit never reaches a
+// planner: parseSchemaFiles refuses it first.
 //
 // pg-sprite keeps the closed set of these refusals in its migrate package,
 // which also carries its schema change runner, so the sentinels are named here
 // until a lighter pg-sprite package exports a predicate over that set.
 func plannerRefusal(namespace, filename string, err error) error {
+	if privilegeErr, ok := errors.AsType[*preflight.PrivilegeError](err); ok {
+		slog.Info("PostgreSQL plan refused: the connected role lacks a grant planning needs",
+			"namespace", namespace, "file", filename,
+			"tier", privilegeErr.Tier, "check", privilegeErr.Check, "error", err)
+		// The GRANT is the fix, and no retry can succeed without it. The
+		// planner's own text names a pg-sprite document, so the refusal is
+		// worded here.
+		message := fmt.Sprintf("the database role SchemaBot connects as lacks a grant planning needs; run `%s`, then plan again", privilegeErr.Grant)
+		if privilegeErr.Hint != "" {
+			message += "; " + privilegeErr.Hint
+		}
+		return &engine.PlanRefusedError{Err: &engine.OperatorMessage{Message: message, Err: err}}
+	}
 	wrapped := fmt.Errorf("plan PostgreSQL schema in %q/%q: %w", namespace, filename, err)
 	switch {
 	case errors.Is(err, statement.ErrMultipleCreateTables),
@@ -106,6 +121,7 @@ func plannerRefusal(namespace, filename string, err error) error {
 		errors.Is(err, errForeignKeyIntoReservedSchema),
 		errors.Is(err, errForeignKeyIntoMissingSchema),
 		errors.Is(err, schemadiff.ErrDesiredStatementRejected),
+		errors.Is(err, schemadiff.ErrNonExtensionObject),
 		errors.Is(err, executor.ErrPolicyRecursion),
 		errors.As(err, new(*removedRowSecurityError)):
 		return &engine.PlanRefusedError{Err: wrapped}
@@ -129,10 +145,11 @@ func (e *planningPrivilegeError) Error() string { return e.text }
 func (e *planningPrivilegeError) Unwrap() error { return e.err }
 
 // planningPrivilegeRefusal returns the refusal for a plan that failed on a
-// privilege the planning role lacks, or nil for any other failure. When
-// pg-sprite checked the privilege itself, its PrivilegeError carries the exact
-// GRANT, and the refusal names it with the catalog check that verifies it.
-// Otherwise the server's insufficient_privilege message names the object, and
+// privilege the planning role lacks, or nil for any other failure. A privilege
+// pg-sprite checked itself never reaches it: plannerRefusal words that one from
+// the PrivilegeError's GRANT. A foreign key's referenced table names the
+// privilege it needs. Otherwise the server's insufficient_privilege message
+// names the object, and
 // the refusal says to grant the privilege it names or to remove what needs it:
 // the scratch build also runs the file's own statement, so a clause the role
 // may not use, such as a tablespace it cannot create in, raises the same code.
@@ -150,12 +167,6 @@ func planningPrivilegeRefusal(namespace, filename string, wrapped error) *planni
 			text += "SQLSTATE " + ref.sqlstate + "; "
 		}
 		text += fmt.Sprintf("file %q/%q)", namespace, filename)
-	} else if privilege, ok := errors.AsType[*preflight.PrivilegeError](wrapped); ok {
-		text = "grant SchemaBot's role the privilege planning needs, then re-plan: " + privilege.Grant
-		if privilege.Hint != "" {
-			text += "; " + privilege.Hint
-		}
-		text += fmt.Sprintf(" (file %q/%q; verified by: %s)", namespace, filename, privilege.Check)
 	} else if denied, ok := errors.AsType[*pgconn.PgError](wrapped); ok && denied.Code == sqlstateInsufficientPrivilege {
 		text = fmt.Sprintf("grant SchemaBot's role the privilege this error names, or remove what needs it from the file, then re-plan: %s (SQLSTATE %s; file %q/%q)", denied.Message, denied.Code, namespace, filename)
 	} else {

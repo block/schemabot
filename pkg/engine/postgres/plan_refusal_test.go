@@ -129,11 +129,22 @@ func TestPlannerRefusalTypesOnlyPlannerDeclines(t *testing.T) {
 // A privilege the planning role lacks fails every plan of the file the same
 // way until someone grants it, so it is a refusal that ends in the grant, not
 // an internal error to retry. When pg-sprite checked the privilege, the
-// refusal names its exact GRANT and the catalog check that verifies it; when
-// only the server refused, it carries the server's message, which names the
-// object, and says to grant that privilege. The remedy leads, so a renderer
-// that clamps the text cuts the file context, not the GRANT.
+// refusal is SchemaBot's own wording naming the exact GRANT to run; when only
+// the server refused, it carries the server's message, which names the object,
+// and says to grant that privilege. The remedy leads, so a renderer that
+// clamps the text cuts the file context, not the GRANT.
 func TestPlannerRefusalNamesTheGrantAPlanNeeds(t *testing.T) {
+	// authoredRefusal is the text an operator sees for a refusal SchemaBot
+	// words itself, without the planner's own chain.
+	authoredRefusal := func(t *testing.T, err error) string {
+		t.Helper()
+		var refused *engine.PlanRefusedError
+		require.ErrorAs(t, err, &refused)
+		text, quotesRepository := refused.AuthoredText()
+		assert.False(t, quotesRepository, "the refusal is SchemaBot's own wording")
+		return text
+	}
+
 	t.Run("a privilege pg-sprite checked", func(t *testing.T) {
 		privilege := &preflight.PrivilegeError{
 			Tier:  preflight.TierConnect,
@@ -143,8 +154,7 @@ func TestPlannerRefusalNamesTheGrantAPlanNeeds(t *testing.T) {
 		err := plannerRefusal("billing", "invoices.sql", fmt.Errorf(`plan PostgreSQL table "invoices": %w`, privilege))
 		assert.True(t, engine.IsPlanRefused(err))
 		assert.ErrorIs(t, err, privilege)
-		assert.EqualError(t, err, `grant SchemaBot's role the privilege planning needs, then re-plan: GRANT USAGE ON SCHEMA "billing" TO "sb_planner" `+
-			`(file "billing"/"invoices.sql"; verified by: has_schema_privilege(sb_planner, billing, 'USAGE'))`)
+		assert.Equal(t, "the database role SchemaBot connects as lacks a grant planning needs; run `GRANT USAGE ON SCHEMA \"billing\" TO \"sb_planner\"`, then plan again", authoredRefusal(t, err))
 	})
 
 	t.Run("a hint follows the grant", func(t *testing.T) {
@@ -156,8 +166,7 @@ func TestPlannerRefusalNamesTheGrantAPlanNeeds(t *testing.T) {
 		}
 		err := plannerRefusal("billing", "invoices.sql", privilege)
 		assert.True(t, engine.IsPlanRefused(err))
-		assert.EqualError(t, err, `grant SchemaBot's role the privilege planning needs, then re-plan: GRANT USAGE ON SCHEMA "billing" TO "sb_planner"; the schema's owner can grant it `+
-			`(file "billing"/"invoices.sql"; verified by: has_schema_privilege(sb_planner, billing, 'USAGE'))`)
+		assert.Equal(t, "the database role SchemaBot connects as lacks a grant planning needs; run `GRANT USAGE ON SCHEMA \"billing\" TO \"sb_planner\"`, then plan again; the schema's owner can grant it", authoredRefusal(t, err))
 	})
 
 	t.Run("a privilege only the server checked", func(t *testing.T) {
@@ -202,8 +211,8 @@ func TestPlannerRefusalNamesTheGrantAPlanNeeds(t *testing.T) {
 			Check: fmt.Sprintf("has_schema_privilege(sb_planner, %s, 'USAGE')", schemaName),
 			Grant: fmt.Sprintf(`GRANT USAGE ON SCHEMA "%s" TO "sb_planner"`, schemaName),
 		}
-		rendered := presentation.InlineError(plannerRefusal(schemaName, filename, privilege).Error())
-		assert.Contains(t, rendered, "then re-plan: "+privilege.Grant, "the remedy leads, so the clamp cuts only the file context")
+		rendered := presentation.InlineError(authoredRefusal(t, plannerRefusal(schemaName, filename, privilege)))
+		assert.Contains(t, rendered, "run `"+privilege.Grant+"`", "the remedy leads, so the clamp cannot cut the GRANT")
 	})
 
 	t.Run("another server error is not a refusal", func(t *testing.T) {

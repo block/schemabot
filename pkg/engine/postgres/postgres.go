@@ -396,6 +396,14 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		// shapeRefusals are the tables whose row security the path cannot
 		// manage. Each is fixed in its own file, so the plan lists them all.
 		var shapeRefusals []error
+		// extensions are the schemas the namespace's files' unqualified
+		// names also resolve against, the way the target's own sessions
+		// resolve them. Each change a table file plans records them, so an
+		// apply that rebuilds the table from its file resolves the same way.
+		extensions, err := targetExtensionSchemas(ctx, pool, namespace)
+		if err != nil {
+			return nil, fmt.Errorf("plan PostgreSQL schema in namespace %q: %w", namespace, err)
+		}
 		for _, filename := range files {
 			file := parsed[filename]
 			// An enum type is not a table: it stays out of desiredTables,
@@ -413,6 +421,10 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 			var table string
 			if rowSecurity, ok := file.RowSecurity(); ok {
 				rowSecurityTables[rowSecurity.Table()] = true
+				rowSecurity, err = rowSecurity.WithExtensionSchemas(extensions...)
+				if err != nil {
+					return nil, fmt.Errorf("plan PostgreSQL schema in %q/%q: resolve table %q against extension schemas %v: %w", namespace, filename, file.Table(), extensions, err)
+				}
 				// A file whose row security matches the live table plans its
 				// table definition like any other file, below. A row security
 				// delta, or a table that does not exist yet, is one reviewed
@@ -432,6 +444,14 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 					if err != nil {
 						return nil, plannerRefusal(namespace, filename, err)
 					}
+					if err := recordExtensionSchemas(rlsChanges, extensions); err != nil {
+						return nil, fmt.Errorf("plan PostgreSQL schema in %q/%q: %w", namespace, filename, err)
+					}
+					ownerWarnings, err := rowSecurityCreateOwnerWarnings(ctx, pool, req.Database, namespace, rowSecurity.Table(), rlsChanges, tableOwner)
+					if err != nil {
+						return nil, fmt.Errorf("check the owner of new table %q in namespace %q: %w", rowSecurity.Table(), namespace, err)
+					}
+					result.LintViolations = append(result.LintViolations, ownerWarnings...)
 					desiredTables[file.Table()] = true
 					schemaChange.TableChanges = append(schemaChange.TableChanges, rlsChanges...)
 					continue
@@ -447,6 +467,10 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 				}
 				if err := removedRowSecurity.check(ctx, desired.Table()); err != nil {
 					return nil, plannerRefusal(namespace, filename, err)
+				}
+				desired, err = desired.WithExtensionSchemas(extensions...)
+				if err != nil {
+					return nil, fmt.Errorf("plan PostgreSQL schema in %q/%q: resolve table %q against extension schemas %v: %w", namespace, filename, file.Table(), extensions, err)
 				}
 				report, table, err = planPostgresDefinition(ctx, pool, namespace, desired, reach)
 				if err != nil {
@@ -471,13 +495,21 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 					"value", vocabulary.value)
 			}
 			result.LintViolations = append(result.LintViolations, plannerWarnings(report, table)...)
-			changes, err = blockMissingPrivileges(ctx, pool, req.Database, report, changes, tiers, tableOwner)
+			changes, createRole, err := blockMissingPrivileges(ctx, pool, req.Database, report, changes, tiers, tableOwner)
 			if err != nil {
 				return nil, fmt.Errorf("verify privileges for table %q in namespace %q: %w", table, namespace, err)
 			}
 			changes, err = blockOversizedTable(ctx, pool, req.Database, report, changes, tableSizeLimit)
 			if err != nil {
 				return nil, fmt.Errorf("verify size for table %q in namespace %q: %w", table, namespace, err)
+			}
+			ownerWarnings, err := tableOwnerWarnings(ctx, pool, req.Database, report, changes, tableOwner, createRole)
+			if err != nil {
+				return nil, fmt.Errorf("check the owner of new table %q in namespace %q: %w", table, namespace, err)
+			}
+			result.LintViolations = append(result.LintViolations, ownerWarnings...)
+			if err := recordExtensionSchemas(changes, extensions); err != nil {
+				return nil, fmt.Errorf("plan PostgreSQL table %q in namespace %q: %w", table, namespace, err)
 			}
 			schemaChange.TableChanges = append(schemaChange.TableChanges, changes...)
 		}
@@ -524,6 +556,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		}
 	}
 	sizeDroppedTables(ctx, pool, req.Database, result.Changes)
+	unlabelBlockedChanges(result.Changes)
 	result.NoChanges = len(result.Changes) == 0
 	result.PlanID = engine.NewPlanID()
 	return result, nil
@@ -635,7 +668,7 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser) ([]engine.Ta
 	verdicts := make([]stepVerdict, len(report.Statements))
 	var unrecognized []unrecognizedPlannerVocabulary
 	for i, statement := range report.Statements {
-		verdicts[i] = executionVerdict(report.FormatVersion, statement, report.Table)
+		verdicts[i] = executionVerdict(report.FormatVersion, report.ServerVersion, statement, report.Table)
 		if verdicts[i].unrecognized != nil {
 			unrecognized = append(unrecognized, *verdicts[i].unrecognized)
 		}
@@ -653,6 +686,7 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser) ([]engine.Ta
 	})
 	changes := make([]engine.TableChange, 0, len(report.Statements))
 	tiers := make([]preflight.Tier, 0, len(report.Statements))
+	catalogOnly := catalogOnlySteps(report)
 	for i, statement := range report.Statements {
 		mode, reason := verdicts[i].mode, verdicts[i].reason
 		rendered := statement.ExecSQL
@@ -734,7 +768,10 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser) ([]engine.Ta
 				UnsafeReason:  unsafeReason,
 				ExecutionMode: stepMode,
 				ModeReason:    engine.SanitizeBlockedCause(stepReason),
-				Metadata:      metadata,
+				// Only a step that runs is labelled: a blocked one runs
+				// nowhere, so its cost is not the reviewer's question.
+				CatalogOnly: stepMode == "" && catalogOnly[sql],
+				Metadata:    metadata,
 			})
 			tiers = append(tiers, stepTier)
 		}
@@ -851,19 +888,31 @@ func ensureGreenfieldCreateTier(table string, tier preflight.Tier) error {
 // from classifyRefusal, so the same failure carries the same detail at plan
 // and apply time; here it is prefixed with the statement it blocks. The
 // returned slice is the input with verdicts marked.
-func blockMissingPrivileges(ctx context.Context, pool *pgxpool.Pool, database string, report pgplan.Report, changes []engine.TableChange, tiers []preflight.Tier, tableOwner string) ([]engine.TableChange, error) {
+//
+// When the create tier was checked and passed, the role it read is returned
+// too, so the table owner warning compares owners without reading the
+// catalog again; it is nil otherwise.
+func blockMissingPrivileges(ctx context.Context, pool *pgxpool.Pool, database string, report pgplan.Report, changes []engine.TableChange, tiers []preflight.Tier, tableOwner string) ([]engine.TableChange, *preflight.CreationRole, error) {
+	var createRole *preflight.CreationRole
 	checkTier := func(ctx context.Context, pool *pgxpool.Pool, report pgplan.Report, tier preflight.Tier, tableOwner string) error {
 		if tier == preflight.TierCreateTable {
 			// The off-ladder create tier is checked against the schema, not
 			// the table: CheckPrivileges' ladder walks facts about an
 			// existing table, and a greenfield target has none.
-			_, err := preflight.CheckCreatePrivilegesAs(ctx, pool, report.Schema, tableOwner)
+			role, err := preflight.CheckCreatePrivilegesAs(ctx, pool, report.Schema, tableOwner)
+			if err == nil {
+				createRole = &role
+			}
 			return err
 		}
 		_, err := preflight.CheckPrivileges(ctx, pool, report.Schema, report.Table, preflight.Requirement{Tier: tier})
 		return err
 	}
-	return blockMissingPrivilegesWithCheck(ctx, pool, database, report, changes, tiers, tableOwner, checkTier)
+	changes, err := blockMissingPrivilegesWithCheck(ctx, pool, database, report, changes, tiers, tableOwner, checkTier)
+	if err != nil {
+		return nil, nil, err
+	}
+	return changes, createRole, nil
 }
 
 // privilegeTierCheck answers whether the connected role holds one tier's
@@ -1205,15 +1254,23 @@ func partitionedIndexBuildSteps(report pgplan.Report) map[string]bool {
 // proved changes only the catalog, keyed by the DDL tableChanges renders for
 // them. A statement is proven only when every operation in it is
 // (planner.ProvenCatalogOnly); one unproven operation leaves all of its steps
-// under the size ceiling.
+// under the size ceiling. A statement pg-sprite runs as a safer sequence adds
+// the steps its decisions list as catalog-only, such as the NOT VALID step of
+// an added constraint, while the step that validates every row stays under
+// the ceiling.
 func catalogOnlySteps(report pgplan.Report) map[string]bool {
 	steps := make(map[string]bool)
 	for _, statement := range report.Statements {
-		if !planner.ProvenCatalogOnly(statement.Decisions) {
+		if planner.ProvenCatalogOnly(statement.Decisions) {
+			for _, sql := range statement.ExecSQL {
+				steps[sql] = true
+			}
 			continue
 		}
-		for _, sql := range statement.ExecSQL {
-			steps[sql] = true
+		for _, decision := range statement.Decisions {
+			for _, sql := range decision.CatalogOnlySteps {
+				steps[sql] = true
+			}
 		}
 	}
 	return steps
@@ -1396,6 +1453,21 @@ func blockAbsentTableDependents(changes []engine.TableChange, tiers []preflight.
 	}
 }
 
+// unlabelBlockedChanges clears CatalogOnly on every change a gate blocked.
+// The privilege, size and missing-table gates run after tableChanges set the
+// field, so a step proven catalog-only can still end up blocked. A blocked
+// change runs nowhere, so the plan never reports it catalog-only.
+func unlabelBlockedChanges(schemaChanges []engine.SchemaChange) {
+	for i := range schemaChanges {
+		changes := schemaChanges[i].TableChanges
+		for j := range changes {
+			if changes[j].ExecutionMode == engine.ExecutionModeBlocked {
+				changes[j].CatalogOnly = false
+			}
+		}
+	}
+}
+
 // blockExecutableChanges marks every still-executable change blocked with the
 // given reason, leaving changes that already carry a verdict untouched.
 func blockExecutableChanges(changes []engine.TableChange, reason string) {
@@ -1500,7 +1572,7 @@ func singleLine(s string) string {
 // guidance code the planner added after the mapping was written — still renders a blocked placeholder,
 // and is reported on the verdict so the caller can log it with the
 // identifiers this function does not have.
-func executionVerdict(formatVersion int, statement pgplan.Statement, table string) stepVerdict {
+func executionVerdict(formatVersion int, serverVersion string, statement pgplan.Statement, table string) stepVerdict {
 	if formatVersion != pgplan.FormatVersion {
 		return stepVerdict{
 			mode:         engine.ExecutionModeBlocked,
@@ -1557,7 +1629,7 @@ func executionVerdict(formatVersion int, statement pgplan.Statement, table strin
 			return refusal
 		}
 		if statement.Kind == schemadiff.ChangeSetGeneratedExpression {
-			return blocked(generatedExpressionRefusalReason(table))
+			return blocked(generatedExpressionRefusalReason(table, serverVersion))
 		}
 		reason, unknown, ok := operationRefusalReason(statement.Decisions, table)
 		if ok {
@@ -1876,9 +1948,35 @@ func copyAndSwapRefusalReason(table string, decisions []planner.Decision) string
 // often a live expression the file never caught up with, so the remedy offers
 // declaring the live expression first, which plans no change. A blocked step
 // blocks the whole plan, and a new expression may use a column the same plan
-// adds, so changing it has the rest of the plan applied first.
-func generatedExpressionRefusalReason(table string) string {
-	return fmt.Sprintf("statement for table %s changes a stored generated column's expression, which rewrites every row under a lock that blocks reads and writes, so SchemaBot does not apply it; to keep the live expression, declare it in the schema file and re-plan; to change it, declare the live expression to apply the rest of the plan first, then run this statement (PostgreSQL 17 or later) outside SchemaBot through a separately reviewed process and put the new expression back in the file", quoteName(table))
+// adds, so changing it has the rest of the plan applied first. SET EXPRESSION
+// exists from PostgreSQL 17, so a server known to be older is told the way
+// it can run instead; an unknown version keeps both.
+func generatedExpressionRefusalReason(table, serverVersion string) string {
+	change := "run this statement (PostgreSQL 17 or later) outside SchemaBot through a separately reviewed process"
+	major, ok := serverMajorVersion(serverVersion)
+	if !ok {
+		slog.Warn("server version unreadable; generated column refusal names the PostgreSQL 17 remedy only", "table", table, "server_version", serverVersion)
+	}
+	if ok && major < 17 {
+		change = fmt.Sprintf("drop the column and add it back with the new expression (PostgreSQL %d has no SET EXPRESSION) outside SchemaBot through a separately reviewed process", major)
+	}
+	return fmt.Sprintf("statement for table %s changes a stored generated column's expression, which rewrites every row under a lock that blocks reads and writes, so SchemaBot does not apply it; to keep the live expression, declare it in the schema file and re-plan; to change it, declare the live expression to apply the rest of the plan first, then %s and put the new expression back in the file", quoteName(table), change)
+}
+
+// serverMajorVersion reads the major version from a server_version string
+// such as "16.14 (Debian 16.14-1.pgdg13+1)". It reports false for a string
+// it cannot read, so a caller falls back to wording true on every version.
+func serverMajorVersion(serverVersion string) (int, bool) {
+	fields := strings.Fields(serverVersion)
+	if len(fields) == 0 {
+		return 0, false
+	}
+	major, _, _ := strings.Cut(fields[0], ".")
+	n, err := strconv.Atoi(major)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 // destructiveReason is the reviewer-facing reason a destructive step needs

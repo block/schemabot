@@ -192,6 +192,12 @@ var setNotNullOverANullRowFiles = map[string]string{
 	"accounts.sql": "CREATE TABLE accounts (id bigint PRIMARY KEY, display_name text NOT NULL)",
 }
 
+// nullDisplayNameDetail is the failure of the NOT NULL helper's validation
+// over the row with no display name: it names the column and hands the owner
+// a query that lists the rows.
+const nullDisplayNameDetail = `existing rows in "accounts" hold NULL in column "display_name", which NOT NULL does not allow; ` +
+	"list them with `SELECT * FROM public.accounts WHERE display_name IS NULL LIMIT 20`; give each of them a value, then apply again"
+
 // failSetNotNullOverANullRow plans display_name NOT NULL over a table where
 // one row holds a null, applies the plan, and checks it stops at the helper's
 // validation with the broken-rows detail. It returns the plan it applied.
@@ -211,8 +217,9 @@ func failSetNotNullOverANullRow(t *testing.T, database string) (*sql.DB, string,
 	require.Len(t, outcomes, 2, "the helper is added and its validation fails")
 	assert.Equal(t, engine.StateCompleted, outcomes[0].State, outcomes[0].ErrorMessage)
 	assert.Equal(t, engine.StateFailed, outcomes[1].State)
-	assert.Equal(t, `existing rows in "accounts" break check constraint "accounts_display_name_not_null_check"; fix those rows, then apply again`, outcomes[1].ErrorMessage)
+	assert.Equal(t, nullDisplayNameDetail, outcomes[1].ErrorMessage)
 	assert.False(t, outcomes[1].Retryable, "a retry cannot pass until someone fixes the row, so the apply ends at once")
+	assert.Equal(t, []string{"2"}, finderQueryRows(t, db, outcomes[1].ErrorMessage), "the query lists the row with no display name")
 	assert.False(t, columnNotNull(t, db, "accounts", "display_name"), "the column stays nullable")
 	return db, dsn, eng, plan
 }

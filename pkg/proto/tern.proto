@@ -412,6 +412,11 @@ message CompareSchemaFileChangeRequest {
   string head_base = 7;
   // The file at the head.
   string head = 8;
+  // Namespace the plan runs the file in, so the comparison resolves its
+  // unqualified names as the plan does. Empty when the caller cannot tell,
+  // as for a file reached through a symlink, and the engine then uses its
+  // own comparison schema.
+  string namespace = 9;
 }
 
 // CompareSchemaFileChangeResponse is the comparison's verdict.
@@ -740,6 +745,10 @@ message TableChange {
   // what it does to how values sort and compare equal. Empty when the change
   // re-collates no column, and for an engine that does not report it.
   repeated CollationChange collation_changes = 14;
+  // catalog_only reports that the engine proved this change touches only the
+  // database's catalog, so its cost does not grow with the table. Display
+  // only.
+  bool catalog_only = 15;
 }
 
 // CollationChange is one existing column a planned change moves onto another

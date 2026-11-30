@@ -33,6 +33,14 @@ type startData struct {
 	State     string
 	Manifest  string
 	Grants    []grant
+	// TestRepo is the test repository option, or nil when the run offers none.
+	TestRepo *testRepoView
+}
+
+// testRepoView is the start page's test repository option.
+type testRepoView struct {
+	// Unavailable says why the option is off; empty when it can be chosen.
+	Unavailable string
 }
 
 // doneData is the page shown once the App is installed.
@@ -48,10 +56,16 @@ type doneData struct {
 	Repos        []string
 	// More counts the repositories left off Repos.
 	More int
+	// TestRepo is the test repository created for the App, if any.
+	TestRepo *TestRepo
 }
 
-func newDoneData(address, slug string, inst Installation) doneData {
-	d := doneData{pageData: pageData{Step: 3, Address: address}, Slug: slug, Account: inst.Account, AccountIsOrg: inst.AccountIsOrg, AllRepos: inst.AllRepos, Total: inst.RepoTotal()}
+func newDoneData(address string, saved Saved, inst Installation) doneData {
+	d := doneData{
+		pageData: pageData{Step: 3, Address: address},
+		Slug:     saved.App.Slug, Account: inst.Account, AccountIsOrg: inst.AccountIsOrg, AllRepos: inst.AllRepos,
+		Total: inst.RepoTotal(), TestRepo: saved.TestRepo,
+	}
 	d.Repos, d.More = inst.ShownRepos()
 	return d
 }

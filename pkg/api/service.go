@@ -1061,6 +1061,7 @@ func (s *Service) newLocalTernClient(key, database, dbType string, envConfig Env
 		Database:                              database,
 		Type:                                  dbType,
 		TargetDSN:                             targetDSN,
+		TableOwner:                            envConfig.TableOwner,
 		Metadata:                              metadata,
 		PostgresNativeSafeTableSizeLimitBytes: s.config.Postgres.NativeSafeTableSizeLimit(),
 		PostgresConcurrentIndexMaxDuration:    s.config.Postgres.ConcurrentIndexMaxDurationOrDefault(),

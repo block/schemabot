@@ -21,13 +21,43 @@ import (
 // approvers are their own list, not the PR command admins and operators, and
 // the command touches no schema, plan or check.
 func (h *Handler) handleFreezeApproveCommand(repo string, pr int, installationID int64, requestedBy string, result CommandResult) {
-	ctx, cancel := h.commandContext(context.Background(), commandTimeout)
+	_, _ = h.freezeApproveCommandCore(context.Background(), repo, pr, installationID, requestedBy, result)
+}
+
+// freezeApproveCommandCore runs a freeze approve command. It returns a
+// disposition for a durable issue_comment driver:
+//
+//   - retry=true, err!=nil — a failure a later attempt could clear: the
+//     approver teams could not be read, or storage failed to read or approve
+//     the override request.
+//   - retry=false, err=nil — a terminal outcome that is the command's answer:
+//     an approval, a refusal SchemaBot words for the commenter (not an
+//     approver, an unknown or malformed ID, a request already approved or
+//     expired, one asked for elsewhere), a deployment with no service, or the
+//     silence of a fan-out deployment that does not store the request.
+//   - retry=false, err!=nil — a GitHub App resolution failure while reading
+//     the approver teams: a re-drive reproduces it and no PR comment could be
+//     posted, so the error is recorded on the delivery as its only triage
+//     trail.
+//
+// Retryable failures post their error comment synchronously. Durable
+// attempts stay silent because the driver will retry and post the single
+// terminal answer if the retry budget is exhausted.
+//
+// The parent context scopes the command beyond its own timeout: the
+// synchronous wrapper passes context.Background(), while a durable driver
+// passes its run context so lease loss or shutdown cancels in-flight work.
+//
+// Every failure is logged where it is classified, so the synchronous wrapper
+// can discard the result without losing observability.
+func (h *Handler) freezeApproveCommandCore(parent context.Context, repo string, pr int, installationID int64, requestedBy string, result CommandResult) (bool, error) {
+	ctx, cancel := h.commandContext(parent, commandTimeout)
 	defer cancel()
 
 	if h.service == nil {
 		h.logger.Error("service not configured for the freeze approve PR command", "repo", repo, "pr", pr, "requested_by", requestedBy)
 		h.postComment(repo, pr, installationID, templates.RenderFreezeOverrideApprovalFailed("SchemaBot is not configured to approve overrides."))
-		return
+		return false, nil
 	}
 	teams := h.service.Config().Freeze.GitHubTeams
 	approved, err := h.service.ApprovePullRequestOverride(ctx, api.PullRequestApproval{
@@ -46,8 +76,7 @@ func (h *Handler) handleFreezeApproveCommand(repo string, pr int, installationID
 		},
 	})
 	if err != nil {
-		h.answerFreezeApproveFailure(repo, pr, installationID, requestedBy, result, teams, err)
-		return
+		return h.answerFreezeApproveFailure(repo, pr, installationID, requestedBy, result, teams, err)
 	}
 	h.acknowledgeCommandActPoint(repo, pr, installationID, result)
 	h.postComment(repo, pr, installationID, templates.RenderFreezeOverrideApproved(templates.FreezeOverrideApprovedData{
@@ -60,42 +89,69 @@ func (h *Handler) handleFreezeApproveCommand(repo string, pr int, installationID
 		Reason:      approved.Reason,
 		ExpiresAt:   approved.ExpiresAt,
 	}))
+	return false, nil
 }
 
-// answerFreezeApproveFailure replies to an approval that approved nothing. On
-// an aggregate repo an unscoped command reaches every deployment, and the
+// answerFreezeApproveFailure replies to an approval that approved nothing and
+// returns its disposition, as freezeApproveCommandCore describes. On an
+// aggregate repo an unscoped command reaches every deployment, and the
 // request is in one deployment's storage, so the others stay silent.
-func (h *Handler) answerFreezeApproveFailure(repo string, pr int, installationID int64, requestedBy string, result CommandResult, teams []string, err error) {
+func (h *Handler) answerFreezeApproveFailure(repo string, pr int, installationID int64, requestedBy string, result CommandResult, teams []string, err error) (bool, error) {
 	switch {
 	case errors.Is(err, storage.ErrFreezeOverrideNotFound) && h.silentOnUnscopedFanOut(repo, result.Tenant):
 		h.logger.Info("unscoped fan-out freeze approve names a request not stored on this deployment; staying silent so the owning deployment responds",
 			"repo", repo, "pr", pr, "override_request", result.OverrideID, "requested_by", requestedBy)
-		return
+		return false, nil
 	case errors.Is(err, api.ErrInvalidOverrideRequestID) && h.silentUsageErrorOnUnscopedFanOut(repo, result.Tenant):
 		h.logger.Info("skipping malformed override request ID reply for unscoped fan-out; the leader posts it once",
 			"repo", repo, "pr", pr, "requested_by", requestedBy)
-		return
+		return false, nil
 	}
 	h.acknowledgeCommandActPoint(repo, pr, installationID, result)
 
-	var body string
+	wrapped := fmt.Errorf("freeze approve %s on %s#%d: %w", result.OverrideID, repo, pr, err)
 	switch refused, isRefusal := errors.AsType[*api.PullRequestApprovalRefusedError](err); {
 	case errors.Is(err, api.ErrNotPullRequestApprover):
 		h.logger.Warn("freeze approve PR command refused: not an approver",
 			"repo", repo, "pr", pr, "override_request", result.OverrideID, "requested_by", requestedBy)
-		body = templates.RenderFreezeOverrideApprovalRefused(notApproverReason(requestedBy, teams))
+		h.postComment(repo, pr, installationID, templates.RenderFreezeOverrideApprovalRefused(notApproverReason(requestedBy, teams)))
+		return false, nil
 	case isRefusal:
 		h.logger.Warn("freeze approve PR command refused",
 			"repo", repo, "pr", pr, "override_request", result.OverrideID, "requested_by", requestedBy, "reason", refused.Message)
-		body = templates.RenderFreezeOverrideApprovalRefused(refused.Message)
+		h.postComment(repo, pr, installationID, templates.RenderFreezeOverrideApprovalRefused(refused.Message))
+		return false, nil
 	case errors.Is(err, api.ErrPullRequestApproverUnchecked):
 		h.logger.Warn("freeze approve PR command stopped: approver teams could not be read",
 			"repo", repo, "pr", pr, "override_request", result.OverrideID, "requested_by", requestedBy, "error", err)
-		body = templates.RenderFreezeOverrideApprovalFailed(fmt.Sprintf("SchemaBot could not check whether @%s is a freeze approver.", requestedBy))
+		body := templates.RenderFreezeOverrideApprovalFailed(fmt.Sprintf("SchemaBot could not check whether @%s is a freeze approver.", requestedBy))
+		// A GitHub App resolution failure is deterministic per deployment
+		// config, so a re-drive reproduces it; any other cause of the team
+		// read failing may clear on a later attempt.
+		if errors.Is(err, errGitHubAppResolution) {
+			h.postComment(repo, pr, installationID, body)
+			return false, wrapped
+		}
+		h.postFreezeApproveRetryableFailure(repo, pr, installationID, result, body)
+		return true, wrapped
 	default:
 		h.logger.Error("freeze approve PR command failed",
 			"repo", repo, "pr", pr, "override_request", result.OverrideID, "requested_by", requestedBy, "error", err)
-		body = templates.RenderFreezeOverrideApprovalFailed("SchemaBot could not approve the override request.")
+		h.postFreezeApproveRetryableFailure(repo, pr, installationID, result,
+			templates.RenderFreezeOverrideApprovalFailed("SchemaBot could not approve the override request."))
+		return true, wrapped
+	}
+}
+
+// postFreezeApproveRetryableFailure posts the reply to a freeze approve that
+// a later attempt could complete. Under the durable driver it posts nothing:
+// the driver re-drives the command and posts one answer if every attempt
+// fails.
+func (h *Handler) postFreezeApproveRetryableFailure(repo string, pr int, installationID int64, result CommandResult, body string) {
+	if result.SuppressRetryComments {
+		h.logger.Debug("withholding the freeze approve failure comment because the durable driver will retry the command",
+			"repo", repo, "pr", pr, "override_request", result.OverrideID)
+		return
 	}
 	h.postComment(repo, pr, installationID, body)
 }

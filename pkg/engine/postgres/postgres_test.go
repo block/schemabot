@@ -157,7 +157,7 @@ func TestExecutionVerdict(t *testing.T) {
 				mode:         tt.wantMode,
 				reason:       tt.wantReason,
 				unrecognized: tt.wantUnrecognized,
-			}, executionVerdict(version, tt.statement, "users"))
+			}, executionVerdict(version, "", tt.statement, "users"))
 		})
 	}
 }
@@ -193,7 +193,7 @@ func TestPublishedWithoutKeyNamesThePublications(t *testing.T) {
 	} {
 		want := `statement for table "users" declares no primary key, and ` + tc.subject + ` its updates or deletes, so each published UPDATE or DELETE on it would fail; add a primary key to its CREATE TABLE`
 		assert.Equal(t, stepVerdict{mode: engine.ExecutionModeBlocked, reason: want},
-			executionVerdict(pgplan.FormatVersion, pgplan.Statement{
+			executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{
 				Disposition:  router.DispositionRefuse,
 				Cause:        executor.CreateShapePublishedWithoutKey,
 				Publications: tc.publications,
@@ -217,7 +217,7 @@ func TestCreateShapeRefusalReasonCoversEveryCause(t *testing.T) {
 			assert.Equal(t, want, got)
 
 			assert.Equal(t, stepVerdict{mode: engine.ExecutionModeBlocked, reason: want},
-				executionVerdict(pgplan.FormatVersion, pgplan.Statement{
+				executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{
 					Disposition: router.DispositionRefuse,
 					Cause:       cause,
 				}, "users"))
@@ -232,7 +232,7 @@ func TestExecutionVerdictUnknownCreateShapeCause(t *testing.T) {
 		mode:         engine.ExecutionModeBlocked,
 		reason:       `statement for table "users" is refused: it cannot be executed safely as written`,
 		unrecognized: &unrecognizedPlannerVocabulary{kind: "create_shape_cause", value: "unknown"},
-	}, executionVerdict(pgplan.FormatVersion, pgplan.Statement{
+	}, executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{
 		Disposition: router.DispositionRefuse,
 		Cause:       executor.CreateShapeCause("unknown"),
 	}, "users"))
@@ -244,7 +244,7 @@ func TestExecutionVerdictEmptyCreateShapeCause(t *testing.T) {
 	assert.Equal(t, stepVerdict{
 		mode:   engine.ExecutionModeBlocked,
 		reason: `statement for table "users" is refused: it cannot be executed safely as written`,
-	}, executionVerdict(pgplan.FormatVersion, pgplan.Statement{
+	}, executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{
 		Disposition: router.DispositionRefuse,
 	}, "users"))
 }
@@ -253,7 +253,7 @@ func TestExecutionVerdictEmptyCreateShapeCause(t *testing.T) {
 // partitioned index build is an executable step: SchemaBot runs it through
 // pg-sprite's partition-by-partition build rather than as the statement.
 func TestExecutionVerdictRunsPartitionedIndexBuild(t *testing.T) {
-	assert.Equal(t, stepVerdict{}, executionVerdict(pgplan.FormatVersion, pgplan.Statement{
+	assert.Equal(t, stepVerdict{}, executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{
 		Disposition: router.DispositionExecute,
 		Route:       planner.RouteNative,
 		Backend:     router.BackendNative,
@@ -277,14 +277,14 @@ func TestExecutionVerdictBlocksPartitionedIndexShapeTheBuildRefuses(t *testing.T
 	assert.Equal(t, stepVerdict{
 		mode:   engine.ExecutionModeBlocked,
 		reason: `statement for table "events": the index on "events" names a TABLESPACE, which the partitions' indexes would not use; remove the TABLESPACE clause from the schema file, then re-plan against the current schema`,
-	}, executionVerdict(pgplan.FormatVersion, statement, "events"))
+	}, executionVerdict(pgplan.FormatVersion, "", statement, "events"))
 
 	statement.ExecSQL = []string{"CREATE INDEX a_idx ON public.events (a)", "CREATE INDEX b_idx ON public.events (b)"}
 	assert.Equal(t, stepVerdict{
 		mode:         engine.ExecutionModeBlocked,
 		reason:       `statement for table "events" has an unrecognized planner verdict`,
 		unrecognized: &unrecognizedPlannerVocabulary{kind: "partitioned_index_build_steps", value: "2"},
-	}, executionVerdict(pgplan.FormatVersion, statement, "events"))
+	}, executionVerdict(pgplan.FormatVersion, "", statement, "events"))
 }
 
 // Every execution contract the planner can attach either runs or is blocked
@@ -356,7 +356,7 @@ func TestRewriteRequiredReasonCoversEveryGuidance(t *testing.T) {
 			assert.Equal(t, want, got)
 
 			assert.Equal(t, stepVerdict{mode: engine.ExecutionModeBlocked, reason: want},
-				executionVerdict(pgplan.FormatVersion, pgplan.Statement{
+				executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{
 					Disposition: router.DispositionRewriteRequired,
 					Guidance:    guidance,
 				}, "users"))
@@ -372,7 +372,7 @@ func TestExecutionVerdictUnknownGuidance(t *testing.T) {
 		mode:         engine.ExecutionModeBlocked,
 		reason:       `statement for table "users" must be rewritten into a form the engine can execute natively, then re-planned`,
 		unrecognized: &unrecognizedPlannerVocabulary{kind: "guidance", value: "unknown"},
-	}, executionVerdict(pgplan.FormatVersion, pgplan.Statement{
+	}, executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{
 		Disposition: router.DispositionRewriteRequired,
 		Guidance:    suggest.Guidance("unknown"),
 	}, "users"))
@@ -405,7 +405,7 @@ func TestExecutionVerdictForeignKeyDropRefusal(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, stepVerdict{mode: engine.ExecutionModeBlocked, reason: tt.want, unrecognized: tt.unknown},
-				executionVerdict(pgplan.FormatVersion, pgplan.Statement{
+				executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{
 					Kind:         schemadiff.ChangeDropForeignKey,
 					Disposition:  router.DispositionRefuse,
 					Reason:       verdict.ReasonDeclarativeForeignKey,
@@ -418,16 +418,33 @@ func TestExecutionVerdictForeignKeyDropRefusal(t *testing.T) {
 
 // A changed stored generated expression is refused with its own remedy:
 // declaring the live expression plans no change, and changing it is a
-// rewrite the operator runs outside SchemaBot.
+// rewrite the operator runs outside SchemaBot. The way to run it depends on
+// the server: SET EXPRESSION exists from PostgreSQL 17, so an older server is
+// told to drop the column and add it back, and an unread version keeps the
+// wording true on both.
 func TestExecutionVerdictGeneratedExpressionChange(t *testing.T) {
-	assert.Equal(t, stepVerdict{
-		mode:   engine.ExecutionModeBlocked,
-		reason: `statement for table "events" changes a stored generated column's expression, which rewrites every row under a lock that blocks reads and writes, so SchemaBot does not apply it; to keep the live expression, declare it in the schema file and re-plan; to change it, declare the live expression to apply the rest of the plan first, then run this statement (PostgreSQL 17 or later) outside SchemaBot through a separately reviewed process and put the new expression back in the file`,
-	}, executionVerdict(pgplan.FormatVersion, pgplan.Statement{
-		Kind:        schemadiff.ChangeSetGeneratedExpression,
-		Disposition: router.DispositionRefuse,
-		Reason:      verdict.ReasonUnsupportedStatement,
-	}, "events"))
+	const prefix = `statement for table "events" changes a stored generated column's expression, which rewrites every row under a lock that blocks reads and writes, so SchemaBot does not apply it; to keep the live expression, declare it in the schema file and re-plan; to change it, declare the live expression to apply the rest of the plan first, then `
+	const suffix = ` and put the new expression back in the file`
+	for _, tt := range []struct {
+		serverVersion string
+		change        string
+	}{
+		{serverVersion: "", change: "run this statement (PostgreSQL 17 or later) outside SchemaBot through a separately reviewed process"},
+		{serverVersion: "17.6 (Debian 17.6-1.pgdg13+1)", change: "run this statement (PostgreSQL 17 or later) outside SchemaBot through a separately reviewed process"},
+		{serverVersion: "16.14 (Debian 16.14-1.pgdg13+1)", change: "drop the column and add it back with the new expression (PostgreSQL 16 has no SET EXPRESSION) outside SchemaBot through a separately reviewed process"},
+		{serverVersion: "not a version", change: "run this statement (PostgreSQL 17 or later) outside SchemaBot through a separately reviewed process"},
+	} {
+		t.Run(tt.serverVersion, func(t *testing.T) {
+			assert.Equal(t, stepVerdict{
+				mode:   engine.ExecutionModeBlocked,
+				reason: prefix + tt.change + suffix,
+			}, executionVerdict(pgplan.FormatVersion, tt.serverVersion, pgplan.Statement{
+				Kind:        schemadiff.ChangeSetGeneratedExpression,
+				Disposition: router.DispositionRefuse,
+				Reason:      verdict.ReasonUnsupportedStatement,
+			}, "events"))
+		})
+	}
 }
 
 // A foreign key that references a table the target does not have fails the
@@ -1041,7 +1058,7 @@ func TestBlockMissingPrivilegesRejectsExecutableStepWithoutTier(t *testing.T) {
 	report.Table = "users"
 	changes := []engine.TableChange{{Table: "users", DDL: "ALTER TABLE public.users ADD COLUMN email text"}}
 
-	_, err := blockMissingPrivileges(t.Context(), nil, "orders_db", report, changes, []preflight.Tier{tierUnderived}, "")
+	_, _, err := blockMissingPrivileges(t.Context(), nil, "orders_db", report, changes, []preflight.Tier{tierUnderived}, "")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "carries no privilege tier")
 }
@@ -1118,7 +1135,7 @@ func TestBlockMissingPrivilegesRequiresTargetTable(t *testing.T) {
 		DDL:   "ALTER TABLE public.users ADD COLUMN email text",
 	}}
 
-	_, err := blockMissingPrivileges(t.Context(), nil, "orders_db", report, changes, []preflight.Tier{preflight.TierAlterInPlace}, "")
+	_, _, err := blockMissingPrivileges(t.Context(), nil, "orders_db", report, changes, []preflight.Tier{preflight.TierAlterInPlace}, "")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "names no target table")
 }
@@ -1145,7 +1162,7 @@ func TestBlockMissingPrivilegesRequiresTargetTableWhenAbsent(t *testing.T) {
 		},
 	}
 
-	_, err := blockMissingPrivileges(t.Context(), nil, "orders_db", report, changes, []preflight.Tier{preflight.TierCreateTable, preflight.TierIndexBuild}, "")
+	_, _, err := blockMissingPrivileges(t.Context(), nil, "orders_db", report, changes, []preflight.Tier{preflight.TierCreateTable, preflight.TierIndexBuild}, "")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "names no target table")
 }
@@ -1438,7 +1455,7 @@ func TestBlockMissingPrivilegesRequiresMatchingTiers(t *testing.T) {
 		DDL:   "ALTER TABLE public.users ADD COLUMN email text",
 	}}
 
-	_, err := blockMissingPrivileges(t.Context(), nil, "orders_db", report, changes, nil, "")
+	_, _, err := blockMissingPrivileges(t.Context(), nil, "orders_db", report, changes, nil, "")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "privilege tiers")
 }
@@ -1669,7 +1686,7 @@ func TestBlockOversizedTableBlocksExecutableRewrite(t *testing.T) {
 	changes, err := blockOversizedTableWithCheck(t.Context(), nil, "orders_db", report, changes, 1024, checkTable)
 	require.NoError(t, err)
 	assert.Equal(t, engine.ExecutionModeBlocked, changes[0].ExecutionMode)
-	assert.Equal(t, `statement for table "users": the table is 2.0 KiB with its indexes, over the 1.0 KiB limit SchemaBot sets for a native-safe apply, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again`, changes[0].ModeReason)
+	assert.Equal(t, `statement for table "users": the table is 2.0 KiB with its indexes, over the 1.0 KiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again`, changes[0].ModeReason)
 }
 
 // A step whose every planner decision is proven catalog-only stays executable
@@ -2126,7 +2143,7 @@ func TestExecutionVerdictForManyViewsKeepsTheRecipeWithinTheClamp(t *testing.T) 
 		DependentViewDropOrder:     order,
 		DependentMaterializedViews: order[38:],
 	}
-	got := executionVerdict(pgplan.FormatVersion, pgplan.Statement{Disposition: router.DispositionRefuse, Decisions: []planner.Decision{d}}, "orders")
+	got := executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{Disposition: router.DispositionRefuse, Decisions: []planner.Decision{d}}, "orders")
 	require.Nil(t, got.unrecognized)
 	verdict := got.reason
 	require.Greater(t, len(verdict), presentation.MaxBlockedCauseLen, "the drop order alone outgrows the clamp")
@@ -2315,7 +2332,7 @@ func TestExecutionVerdictNamesTheObjectsThatBlockAColumnChange(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := executionVerdict(pgplan.FormatVersion, refused(tc.decision), "orders")
+			got := executionVerdict(pgplan.FormatVersion, "", refused(tc.decision), "orders")
 			assert.Equal(t, engine.ExecutionModeBlocked, got.mode)
 			assert.Equal(t, tc.want, got.reason)
 			assert.Nil(t, got.unrecognized)
@@ -2340,7 +2357,77 @@ func TestExecutionVerdictReportsADependentFixWithNoSentence(t *testing.T) {
 				mode:         engine.ExecutionModeBlocked,
 				reason:       `statement for table "orders" is refused: it cannot be executed safely as written`,
 				unrecognized: &unrecognizedPlannerVocabulary{kind: "dependent_fix", value: "a-later-path"},
-			}, executionVerdict(pgplan.FormatVersion, st, "orders"))
+			}, executionVerdict(pgplan.FormatVersion, "", st, "orders"))
 		})
 	}
+}
+
+// A step the planner proved touches only the catalog is labelled so on the
+// plan, whatever the table's size; an unproven step and a blocked one are
+// not, since only a step that runs has a cost for the reviewer to weigh.
+func TestTableChangesLabelsProvenCatalogOnlySteps(t *testing.T) {
+	parser, err := ddl.ParserForDialect(schema.DialectPostgres)
+	require.NoError(t, err)
+	exists := true
+	report := pgplan.NewReport(pgplan.SourceDiff)
+	report.Table = "users"
+	report.TableExists = &exists
+	native := func(sql string, proven bool) pgplan.Statement {
+		return pgplan.Statement{
+			SQL:         sql,
+			Route:       planner.RouteNative,
+			Backend:     router.BackendNative,
+			Disposition: router.DispositionExecute,
+			ExecSQL:     []string{sql},
+			Decisions:   []planner.Decision{{ProvenCatalogOnly: proven}},
+		}
+	}
+	report.Statements = []pgplan.Statement{
+		native("ALTER TABLE public.users ALTER COLUMN note SET DEFAULT ''", true),
+		native("ALTER TABLE public.users ALTER COLUMN note TYPE varchar(20)", false),
+		{
+			SQL:         "ALTER TABLE public.users ALTER COLUMN age SET DEFAULT 0",
+			Disposition: router.DispositionRefuse,
+			Decisions:   []planner.Decision{{ProvenCatalogOnly: true}},
+		},
+		{
+			SQL:         "ALTER TABLE public.users ADD CONSTRAINT age_set CHECK (age > 0)",
+			Route:       planner.RouteNative,
+			Backend:     router.BackendNative,
+			Disposition: router.DispositionExecute,
+			ExecSQL: []string{
+				"ALTER TABLE public.users ADD CONSTRAINT age_set CHECK (age > 0) NOT VALID",
+				"ALTER TABLE public.users VALIDATE CONSTRAINT age_set",
+			},
+			Decisions: []planner.Decision{{CatalogOnlySteps: []string{
+				"ALTER TABLE public.users ADD CONSTRAINT age_set CHECK (age > 0) NOT VALID",
+			}}},
+		},
+	}
+
+	changes, _, _, err := tableChanges(report, parser)
+	require.NoError(t, err)
+	require.Len(t, changes, 5)
+	assert.True(t, changes[3].CatalogOnly, "the NOT VALID step of a safer sequence is catalog-only")
+	assert.False(t, changes[4].CatalogOnly, "the step that validates every row is not")
+	assert.True(t, changes[0].CatalogOnly, "proven and executable")
+	assert.False(t, changes[1].CatalogOnly, "unproven")
+	assert.Equal(t, engine.ExecutionModeBlocked, changes[2].ExecutionMode)
+	assert.False(t, changes[2].CatalogOnly, "blocked steps carry no cost label")
+}
+
+// A step proven catalog-only that a later gate blocks, such as a missing
+// grant, is not reported catalog-only: a blocked change runs nowhere. A
+// step that still runs keeps the field.
+func TestUnlabelBlockedChangesClearsOnlyBlockedSteps(t *testing.T) {
+	changes := []engine.SchemaChange{{Namespace: "public", TableChanges: []engine.TableChange{
+		{Table: "users", DDL: "ALTER TABLE public.users ADD COLUMN note text", CatalogOnly: true},
+		{Table: "orders", DDL: "ALTER TABLE public.orders ADD COLUMN note text", CatalogOnly: true, ExecutionMode: engine.ExecutionModeBlocked},
+	}}}
+
+	unlabelBlockedChanges(changes)
+
+	assert.True(t, changes[0].TableChanges[0].CatalogOnly)
+	assert.False(t, changes[0].TableChanges[1].CatalogOnly)
+	assert.Equal(t, engine.ExecutionModeBlocked, changes[0].TableChanges[1].ExecutionMode)
 }
