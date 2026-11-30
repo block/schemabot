@@ -1,0 +1,226 @@
+package api
+
+import (
+	"context"
+	"net/http"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/state"
+	"github.com/block/schemabot/pkg/storage"
+)
+
+// cutoverCommandApplyID names the apply the cutover command tests act on.
+const cutoverCommandApplyID = "apply-cutover-command"
+
+// newCutoverCommandTestService returns a service whose one apply waits for its
+// cutover, and the apply and control request store a test changes and reads.
+func newCutoverCommandTestService(t *testing.T, control storage.ControlRequestStore) (*Service, *storage.Apply) {
+	t.Helper()
+	apply := activeTestApply(cutoverCommandApplyID)
+	apply.State = state.Apply.WaitingForCutover
+	svc := newControlTestService(&mockTernClient{}, apply)
+	require.IsType(t, &mockStorageWithApplyStores{}, svc.storage)
+	svc.storage.(*mockStorageWithApplyStores).controls = control
+	return svc, apply
+}
+
+// sendCutoverCommand sends the cutover command commandID the way a PR comment
+// does.
+func sendCutoverCommand(t *testing.T, svc *Service, commandID string) (*apitypes.ControlResponse, error) {
+	t.Helper()
+	return svc.ExecuteCutover(t.Context(), apitypes.ControlRequest{
+		ApplyID:     cutoverCommandApplyID,
+		Environment: "staging",
+		Caller:      "github:alice@octocat/hello-world#7",
+		CommandID:   commandID,
+	})
+}
+
+// storedCutoverCommand returns the apply's stored cutover request.
+func storedCutoverCommand(t *testing.T, control storage.ControlRequestStore, applyID int64) *storage.ApplyControlRequest {
+	t.Helper()
+	stored, err := control.GetByOperation(t.Context(), applyID, storage.ControlOperationCutover)
+	require.NoError(t, err)
+	require.NotNil(t, stored)
+	return stored
+}
+
+// A cutover command that names its operator command, as a redelivered PR
+// comment does, runs once per command. A re-send of a command that already
+// settled the cutover answers with that outcome, even after the schema change
+// moved on from waiting for it, and never re-arms a failed cutover the
+// operator did not ask to retry.
+func TestExecuteCutover_RecordsEachCommandOnce(t *testing.T) {
+	command := storage.NewControlCommandID(1, 1001)
+
+	t.Run("records the cutover with the command it carries", func(t *testing.T) {
+		control := &memoryControlRequestStore{}
+		svc, apply := newCutoverCommandTestService(t, control)
+
+		resp, err := sendCutoverCommand(t, svc, command)
+		require.NoError(t, err)
+		assert.True(t, resp.Accepted)
+		assert.Empty(t, resp.Status)
+		stored := storedCutoverCommand(t, control, apply.ID)
+		assert.Equal(t, storage.ControlRequestPending, stored.Status)
+		commandID, err := stored.ControlCommandID()
+		require.NoError(t, err)
+		assert.Equal(t, command, commandID)
+	})
+
+	t.Run("a re-send while the cutover is pending and running joins it", func(t *testing.T) {
+		control := &memoryControlRequestStore{}
+		svc, apply := newCutoverCommandTestService(t, control)
+		_, err := sendCutoverCommand(t, svc, command)
+		require.NoError(t, err)
+		pending := storedCutoverCommand(t, control, apply.ID)
+		apply.State = state.Apply.CuttingOver
+
+		resp, err := sendCutoverCommand(t, svc, command)
+		require.NoError(t, err)
+		assert.True(t, resp.Accepted)
+		assert.Equal(t, apitypes.ControlStatusAlreadyRequested, resp.Status, "the command's own cutover is pending, so it is answered as requested rather than as one in progress")
+		assert.Equal(t, pending.Revision, storedCutoverCommand(t, control, apply.ID).Revision, "the re-send records nothing")
+	})
+
+	t.Run("a re-send while the cutover is pending is answered before a pending stop", func(t *testing.T) {
+		control := &memoryControlRequestStore{}
+		svc, apply := newCutoverCommandTestService(t, control)
+		_, err := sendCutoverCommand(t, svc, command)
+		require.NoError(t, err)
+		_, _, err = control.RequestPending(t.Context(), &storage.ApplyControlRequest{
+			ApplyID:     apply.ID,
+			Operation:   storage.ControlOperationStop,
+			Status:      storage.ControlRequestPending,
+			RequestedBy: "cli:stopper",
+		})
+		require.NoError(t, err)
+
+		resp, err := sendCutoverCommand(t, svc, command)
+		require.NoError(t, err, "the stop arrived after this command recorded its cutover, so the re-send is not refused for it")
+		assert.Equal(t, apitypes.ControlStatusAlreadyRequested, resp.Status)
+	})
+
+	t.Run("a re-send after the cutover completed answers already handled once the schema change ended", func(t *testing.T) {
+		control := &memoryControlRequestStore{}
+		svc, apply := newCutoverCommandTestService(t, control)
+		_, err := sendCutoverCommand(t, svc, command)
+		require.NoError(t, err)
+		require.NoError(t, control.CompletePending(t.Context(), apply.ID, storage.ControlOperationCutover))
+		completed := storedCutoverCommand(t, control, apply.ID)
+		apply.State = state.Apply.Completed
+
+		resp, err := sendCutoverCommand(t, svc, command)
+		require.NoError(t, err, "a re-send of a settled command is answered, not rejected for the schema change's current state")
+		assert.True(t, resp.Accepted)
+		assert.Equal(t, apitypes.ControlStatusAlreadyHandled, resp.Status)
+		assert.Empty(t, resp.ErrorMessage)
+		stored := storedCutoverCommand(t, control, apply.ID)
+		assert.Equal(t, storage.ControlRequestCompleted, stored.Status)
+		assert.Equal(t, completed.Revision, stored.Revision)
+	})
+
+	t.Run("a re-send after the cutover failed names the failure and does not retry it", func(t *testing.T) {
+		control := &memoryControlRequestStore{}
+		svc, apply := newCutoverCommandTestService(t, control)
+		_, err := sendCutoverCommand(t, svc, command)
+		require.NoError(t, err)
+		require.NoError(t, control.FailPending(t.Context(), apply.ID, storage.ControlOperationCutover, "cutover lock wait timed out"))
+		failed := storedCutoverCommand(t, control, apply.ID)
+
+		resp, err := sendCutoverCommand(t, svc, command)
+		require.NoError(t, err)
+		assert.False(t, resp.Accepted, "a re-send of a failed cutover reads as the failure, not as a cutover that will run")
+		assert.Equal(t, apitypes.ControlStatusAlreadyHandled, resp.Status)
+		assert.Equal(t, "cutover lock wait timed out", resp.ErrorMessage)
+		stored := storedCutoverCommand(t, control, apply.ID)
+		assert.Equal(t, storage.ControlRequestFailed, stored.Status, "the failed cutover stays failed")
+		assert.Equal(t, failed.Revision, stored.Revision)
+
+		retried, err := sendCutoverCommand(t, svc, storage.NewControlCommandID(1, 1002))
+		require.NoError(t, err)
+		assert.True(t, retried.Accepted)
+		assert.Empty(t, retried.Status, "a new command retries the failed cutover")
+		stored = storedCutoverCommand(t, control, apply.ID)
+		assert.Equal(t, storage.ControlRequestPending, stored.Status)
+		assert.Equal(t, failed.Revision+1, stored.Revision)
+	})
+
+	t.Run("a delayed re-send of an earlier command answers with the newer command's outcome", func(t *testing.T) {
+		control := &memoryControlRequestStore{}
+		svc, apply := newCutoverCommandTestService(t, control)
+		_, err := sendCutoverCommand(t, svc, command)
+		require.NoError(t, err)
+		require.NoError(t, control.FailPending(t.Context(), apply.ID, storage.ControlOperationCutover, "cutover lock wait timed out"))
+
+		resp, err := sendCutoverCommand(t, svc, storage.NewControlCommandID(1, 1000))
+		require.NoError(t, err)
+		assert.Equal(t, apitypes.ControlStatusAlreadyHandled, resp.Status)
+		assert.Equal(t, storage.ControlRequestFailed, storedCutoverCommand(t, control, apply.ID).Status)
+	})
+}
+
+// staleCutoverReadControlStore answers the first staleReads reads of an
+// apply's cutover request as if none existed, the way a read taken before
+// another pod's write does. Writes, and reads of other operations, see the
+// real row.
+type staleCutoverReadControlStore struct {
+	*memoryControlRequestStore
+	staleReads int
+}
+
+func (s *staleCutoverReadControlStore) GetByOperation(ctx context.Context, applyID int64, op storage.ControlOperation) (*storage.ApplyControlRequest, error) {
+	if op == storage.ControlOperationCutover && s.staleReads > 0 {
+		s.staleReads--
+		return nil, nil
+	}
+	return s.memoryControlRequestStore.GetByOperation(ctx, applyID, op)
+}
+
+// A cutover command can settle on another pod while a re-send of it is being
+// handled. The write then finds the row the command settled and answers with
+// its outcome: the failed cutover is not re-armed.
+func TestExecuteCutover_CommandSettlingDuringAReSendIsAnswered(t *testing.T) {
+	command := storage.NewControlCommandID(1, 1001)
+	memory := &memoryControlRequestStore{}
+	control := &staleCutoverReadControlStore{memoryControlRequestStore: memory}
+	svc, apply := newCutoverCommandTestService(t, control)
+	_, err := sendCutoverCommand(t, svc, command)
+	require.NoError(t, err)
+	require.NoError(t, memory.FailPending(t.Context(), apply.ID, storage.ControlOperationCutover, "cutover lock wait timed out"))
+	failed := storedCutoverCommand(t, memory, apply.ID)
+
+	control.staleReads = 1 // the settled-command read
+	resp, err := sendCutoverCommand(t, svc, command)
+	require.NoError(t, err)
+	assert.False(t, resp.Accepted)
+	assert.Equal(t, apitypes.ControlStatusAlreadyHandled, resp.Status)
+	assert.Equal(t, "cutover lock wait timed out", resp.ErrorMessage)
+	stored := storedCutoverCommand(t, memory, apply.ID)
+	assert.Equal(t, storage.ControlRequestFailed, stored.Status, "the failed cutover is not re-armed")
+	assert.Equal(t, failed.Revision, stored.Revision)
+}
+
+// A cutover that names no command, as the HTTP route sends, is recorded as a
+// new command on every send: a failed cutover is re-armed by the next one.
+func TestExecuteCutoverForApply_RequestWithoutCommandReArmsAFailedCutover(t *testing.T) {
+	control := &memoryControlRequestStore{}
+	svc, apply := newCutoverCommandTestService(t, control)
+	_, httpStatus, err := svc.executeCutoverForApply(t.Context(), nil, apply, apply.ApplyIdentifier, "cli:alice", "", "")
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, httpStatus)
+	require.NoError(t, control.FailPending(t.Context(), apply.ID, storage.ControlOperationCutover, "cutover lock wait timed out"))
+	failed := storedCutoverCommand(t, control, apply.ID)
+
+	resp, _, err := svc.executeCutoverForApply(t.Context(), nil, apply, apply.ApplyIdentifier, "cli:alice", "", "")
+	require.NoError(t, err)
+	assert.True(t, resp.Accepted)
+	assert.Empty(t, resp.Status)
+	stored := storedCutoverCommand(t, control, apply.ID)
+	assert.Equal(t, storage.ControlRequestPending, stored.Status)
+	assert.Equal(t, failed.Revision+1, stored.Revision)
+}

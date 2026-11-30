@@ -815,13 +815,7 @@ func (s *Service) handleCutover(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.rejectControlIfStopPending(r.Context(), "cutover", apply); err != nil {
-		metrics.RecordControlOperation(r.Context(), "cutover", apply.Database, apply.Deployment, apply.Environment, controlMetricStatus(err))
-		s.writeControlError(w, "cutover", apply, err)
-		return
-	}
-
-	resp, httpStatus, err := s.executeCutoverForApply(r.Context(), client, apply, ternApplyID, req.Caller, override)
+	resp, httpStatus, err := s.executeCutoverForApply(r.Context(), client, apply, ternApplyID, req.Caller, override, "")
 	if err != nil {
 		s.writeControlError(w, "cutover", apply, err)
 		return
@@ -836,11 +830,7 @@ func (s *Service) ExecuteCutover(ctx context.Context, req apitypes.ControlReques
 	if err != nil {
 		return nil, err
 	}
-	if err := s.rejectControlIfStopPending(ctx, "cutover", apply); err != nil {
-		metrics.RecordControlOperation(ctx, "cutover", apply.Database, apply.Deployment, apply.Environment, "rejected")
-		return nil, err
-	}
-	resp, _, err := s.executeCutoverForApply(ctx, client, apply, ternApplyID, req.Caller, strings.TrimSpace(req.Override))
+	resp, _, err := s.executeCutoverForApply(ctx, client, apply, ternApplyID, req.Caller, strings.TrimSpace(req.Override), req.CommandID)
 	return resp, err
 }
 
@@ -848,12 +838,33 @@ func (s *Service) ExecuteCutover(ctx context.Context, req apitypes.ControlReques
 // returned HTTP status is meaningful only when err == nil; every error path
 // returns a zero status, and callers must derive the response status from the
 // error (e.g. via writeControlError).
-func (s *Service) executeCutoverForApply(ctx context.Context, client tern.Client, apply *storage.Apply, ternApplyID, caller, override string) (*apitypes.ControlResponse, int, error) {
+//
+// A non-empty commandID names the operator command the cutover carries. A
+// re-send of a command that already settled the cutover answers with that
+// outcome and records nothing, and a re-send while its cutover is still
+// pending answers as already requested. Both are answered before any check of
+// the apply's current state, since that state can be the command's own effect,
+// so a failed cutover is never retried without the operator asking again.
+func (s *Service) executeCutoverForApply(ctx context.Context, client tern.Client, apply *storage.Apply, ternApplyID, caller, override, commandID string) (*apitypes.ControlResponse, int, error) {
 	caller = resolveCaller(ctx, caller)
 	controlStore := s.storage.ControlRequests()
 	if controlStore == nil {
 		err := fmt.Errorf("control request store is not available")
 		metrics.RecordControlOperation(ctx, "cutover", apply.Database, apply.Deployment, apply.Environment, "error")
+		return nil, 0, err
+	}
+	if commandID != "" {
+		resp, httpStatus, err := s.repeatedCutoverCommandResponse(ctx, controlStore, apply, caller, commandID)
+		if err != nil {
+			metrics.RecordControlOperation(ctx, "cutover", apply.Database, apply.Deployment, apply.Environment, "error")
+			return nil, 0, err
+		}
+		if resp != nil {
+			return resp, httpStatus, nil
+		}
+	}
+	if err := s.rejectControlIfStopPending(ctx, "cutover", apply); err != nil {
+		metrics.RecordControlOperation(ctx, "cutover", apply.Database, apply.Deployment, apply.Environment, controlMetricStatus(err))
 		return nil, 0, err
 	}
 	controlReq, err := controlStore.GetPending(ctx, apply.ID, storage.ControlOperationCutover)
@@ -972,18 +983,28 @@ func (s *Service) executeCutoverForApply(ctx context.Context, client tern.Client
 		}
 		cutoverReq.Metadata = metadata
 	}
-	recorded, alreadyPending, err := controlStore.RequestPending(admitCtx, cutoverReq)
+	recorded, alreadyPending, err := s.recordCutoverRequest(admitCtx, controlStore, apply, cutoverReq, commandID)
 	if isFreezeAdmissionRefusal(err) {
 		err := s.changeGateAdmissionError(ctx, changeGateCheckpointCutover, apply.Environment, err)
 		metrics.RecordControlOperation(ctx, "cutover", apply.Database, apply.Deployment, apply.Environment, "error")
 		return nil, 0, err
 	}
 	if err != nil {
-		err := fmt.Errorf("record cutover control request for apply %s: %w", apply.ApplyIdentifier, err)
 		metrics.RecordControlOperation(ctx, "cutover", apply.Database, apply.Deployment, apply.Environment, "error")
 		return nil, 0, err
 	}
-	if alreadyPending {
+	// The command settled its cutover between the reads above and the write.
+	if !alreadyPending && recorded.Status != storage.ControlRequestPending {
+		resp, httpStatus := s.settledCutoverResponse(apply, recorded, commandID)
+		return resp, httpStatus, nil
+	}
+	ownPending, err := recorded.PendingForControlCommand(commandID)
+	if err != nil {
+		err := fmt.Errorf("check whether command %s holds the pending cutover for apply %s: %w", commandID, apply.ApplyIdentifier, err)
+		metrics.RecordControlOperation(ctx, "cutover", apply.Database, apply.Deployment, apply.Environment, "error")
+		return nil, 0, err
+	}
+	if alreadyPending && !ownPending {
 		// Another command was recorded first, bound to the members free when
 		// it was issued. This one is acknowledged by it only if it covers
 		// every member free now.
@@ -1006,6 +1027,83 @@ func (s *Service) executeCutoverForApply(ctx context.Context, client tern.Client
 		return &apitypes.ControlResponse{Accepted: true, Status: apitypes.ControlStatusAlreadyRequested}, http.StatusAccepted, nil
 	}
 	return &apitypes.ControlResponse{Accepted: true}, http.StatusOK, nil
+}
+
+// repeatedCutoverCommandResponse answers a re-send of the cutover command
+// commandID, or returns a nil response when the command has not been recorded.
+// A command that settled the cutover is answered with that outcome. One whose
+// cutover is still pending is answered as already requested, without the
+// member check a different command's pending cutover gets: the members it is
+// bound to are the ones this command chose.
+func (s *Service) repeatedCutoverCommandResponse(ctx context.Context, controlStore storage.ControlRequestStore, apply *storage.Apply, caller, commandID string) (*apitypes.ControlResponse, int, error) {
+	existing, err := controlStore.GetByOperation(ctx, apply.ID, storage.ControlOperationCutover)
+	if err != nil {
+		return nil, 0, fmt.Errorf("load cutover control request for apply %s to check command %s: %w", apply.ApplyIdentifier, commandID, err)
+	}
+	settled, err := existing.SettledByControlCommand(commandID)
+	if err != nil {
+		return nil, 0, fmt.Errorf("check whether command %s settled the cutover control request for apply %s: %w", commandID, apply.ApplyIdentifier, err)
+	}
+	if settled {
+		resp, httpStatus := s.settledCutoverResponse(apply, existing, commandID)
+		return resp, httpStatus, nil
+	}
+	pending, err := existing.PendingForControlCommand(commandID)
+	if err != nil {
+		return nil, 0, fmt.Errorf("check whether command %s holds the pending cutover for apply %s: %w", commandID, apply.ApplyIdentifier, err)
+	}
+	if !pending {
+		s.logger.Debug("cutover command has not been recorded; handling it as a new command",
+			append(apply.LogAttrs(), "command_id", commandID)...)
+		return nil, 0, nil
+	}
+	metrics.RecordControlOperation(ctx, "cutover", apply.Database, apply.Deployment, apply.Environment, "success")
+	s.logger.Info("cutover command re-sent while its cutover request is pending; answering as already requested",
+		append(apply.LogAttrs(), "command_id", commandID, "requested_by", caller, "original_requested_by", existing.RequestedBy)...)
+	s.wakeOperator(apply.ApplyIdentifier, apply.Database, apply.Environment)
+	return &apitypes.ControlResponse{Accepted: true, Status: apitypes.ControlStatusAlreadyRequested}, http.StatusAccepted, nil
+}
+
+// recordCutoverRequest records a pending cutover request. A non-empty
+// commandID is recorded on the request, which is then recorded once per
+// command (storage.ControlRequestStore.RequestPendingCommand): when the
+// command already settled the row, the settled row is returned as it is.
+func (s *Service) recordCutoverRequest(ctx context.Context, controlStore storage.ControlRequestStore, apply *storage.Apply, cutoverReq *storage.ApplyControlRequest, commandID string) (*storage.ApplyControlRequest, bool, error) {
+	if commandID == "" {
+		recorded, alreadyPending, err := controlStore.RequestPending(ctx, cutoverReq)
+		if err != nil {
+			return nil, false, fmt.Errorf("record cutover control request for apply %s: %w", apply.ApplyIdentifier, err)
+		}
+		return recorded, alreadyPending, nil
+	}
+	metadata, err := storage.WithControlCommandID(cutoverReq.Metadata, commandID)
+	if err != nil {
+		return nil, false, fmt.Errorf("record command %s on cutover control request for apply %s: %w", commandID, apply.ApplyIdentifier, err)
+	}
+	cutoverReq.Metadata = metadata
+	recorded, alreadyPending, err := controlStore.RequestPendingCommand(ctx, cutoverReq)
+	if err != nil {
+		return nil, false, fmt.Errorf("record cutover control request for command %s on apply %s: %w", commandID, apply.ApplyIdentifier, err)
+	}
+	return recorded, alreadyPending, nil
+}
+
+// settledCutoverResponse answers a re-send of a cutover command that already
+// settled the cutover with that outcome. It records no control event and wakes
+// no driver, since the operator asked once and that request already ran. A
+// cutover that failed is answered as not accepted, so the re-send reads as the
+// failure it was rather than as a cutover that will run.
+func (s *Service) settledCutoverResponse(apply *storage.Apply, settled *storage.ApplyControlRequest, commandID string) (*apitypes.ControlResponse, int) {
+	s.logger.Info("cutover command already settled; answering with its outcome instead of running the cutover again",
+		append(apply.LogAttrs(), "command_id", commandID, "request_status", settled.Status)...)
+	resp := &apitypes.ControlResponse{
+		Accepted: settled.Status != storage.ControlRequestFailed,
+		Status:   apitypes.ControlStatusAlreadyHandled,
+	}
+	if settled.Status == storage.ControlRequestFailed {
+		resp.ErrorMessage = settled.ErrorMessage
+	}
+	return resp, http.StatusAccepted
 }
 
 // rejectPendingCutoverMissingMembers refuses a cutover that a pending cutover

@@ -1526,8 +1526,8 @@ which answers them through the drive tail's own terminal sweep
 the once-per-command recording of a command its caller can send more than once, which answers a
 re-send of a command that already settled instead of re-arming it (`RequestPendingCommand`,
 `pkg/storage/internal/sqlstore/control_requests.go`, reached from the cutover intake in
-`pkg/tern/local_control.go` and from the release intake in `pkg/api/control_handlers.go`, where a
-release PR comment arrives named by its apply and comment (`prControlCommandID`,
+`pkg/tern/local_control.go` and from the release and cutover intakes in `pkg/api/control_handlers.go`,
+where a release or cutover PR comment arrives named by its apply and comment (`prControlCommandID`,
 `pkg/webhook/control.go`)),
 and the cutover admission gate, which refuses a request against an apply already in a terminal
 state instead of recording it (`cutoverRequestReadiness`, `pkg/api/control_handlers.go`).

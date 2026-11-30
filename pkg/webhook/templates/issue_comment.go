@@ -537,6 +537,54 @@ func RenderCutoverCommandAccepted(data CutoverCommandAcceptedData) string {
 	return body + "\n" + statusLine + "\n"
 }
 
+// CutoverCommandAlreadyHandledData contains data for the answer to a cutover
+// command SchemaBot already ran.
+type CutoverCommandAlreadyHandledData struct {
+	ApplyID     string
+	Environment string
+	RequestedBy string
+	// Tenant is the deployment's tenant, which a retry command must carry.
+	Tenant string
+	// CutoverRan is true when the command's cutover request was carried out,
+	// and false when it failed.
+	CutoverRan bool
+	// ApplyState is the apply's state when the command was answered, and
+	// Terminal and WaitingForCutover describe it.
+	ApplyState        string
+	Terminal          bool
+	WaitingForCutover bool
+}
+
+// RenderCutoverCommandAlreadyHandled renders the answer to a cutover command
+// SchemaBot already handled, such as a comment GitHub delivered again. It says
+// what is true of the schema change now, and offers a retry only while the
+// schema change still waits for its cutover.
+func RenderCutoverCommandAlreadyHandled(data CutoverCommandAlreadyHandledData) string {
+	body := "## Cutover Already Handled\n\n" +
+		fmt.Sprintf("**Apply**: `%s`\n", data.ApplyID) +
+		fmt.Sprintf("**Environment**: `%s`\n", data.Environment)
+	if data.RequestedBy != "" {
+		body += fmt.Sprintf("**Requested by**: @%s\n", data.RequestedBy)
+	}
+	return body + "\n" + cutoverAlreadyHandledStatusLine(data) + "\n"
+}
+
+// cutoverAlreadyHandledStatusLine is the one case of a handled cutover command
+// that applies to the schema change as it stands.
+func cutoverAlreadyHandledStatusLine(data CutoverCommandAlreadyHandledData) string {
+	switch {
+	case data.CutoverRan && data.Terminal:
+		return fmt.Sprintf("SchemaBot already handled this cutover command, and the cutover ran. The schema change is now `%s`; the PR progress comment shows how it ended.", data.ApplyState)
+	case data.CutoverRan:
+		return "SchemaBot already handled this cutover command, and the cutover ran. The PR progress comment shows where the schema change is now."
+	case data.WaitingForCutover:
+		retry := TenantCommand("schemabot cutover "+data.ApplyID, data.Environment, data.Tenant)
+		return fmt.Sprintf("SchemaBot already handled this cutover command, and the cutover did not take effect. The schema change is still waiting for cutover. To try again, comment `%s`.", retry)
+	default:
+		return fmt.Sprintf("SchemaBot already handled this cutover command, and the cutover did not take effect. The schema change is now `%s`; the PR progress comment shows where it is.", data.ApplyState)
+	}
+}
+
 // PreviewCommentCutoverCommandAccepted renders a sample cutover command
 // acknowledgement comment.
 func PreviewCommentCutoverCommandAccepted() string {
