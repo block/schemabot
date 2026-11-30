@@ -614,7 +614,7 @@ ALTER TABLE app.users ADD COLUMN email text;
 
 ⚠️ No rollback for namespace `app`: rollback needs a schema file for every table the plan manages, and SchemaBot can't write one yet for the tables below. The apply still runs. To undo it, revert the schema files in a new pull request.
 
-- `orders`: holds a foreign key added NOT VALID, which a schema file cannot declare
+- `orders`: foreign keys are not supported in desired row security
 
 
 ---
@@ -674,11 +674,46 @@ schemabot apply -e staging
 CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON app.events USING btree (name);
 ```
 
-ℹ️ Rebuilds invalid index "app"."events_name_key": once no build is running on it, the apply drops the invalid copy and builds it again.
-
-ℹ️ The build fails while rows repeat its key ("name").
+ℹ️ Rebuilds invalid index `app.events_name_key`:
+- Once no build is running on it, the apply drops the invalid copy and builds it again.
+- The build fails while rows repeat its key (`name`).
 
 📋 **Plan**: **1** index to create
+
+
+---
+
+▶️ **To apply**, comment:
+```
+schemabot apply -e staging
+```
+
+</details>
+
+<details>
+<summary><a name="postgres-plan-enum-labels"></a><strong>Postgres Plan (Enum Labels)</strong></summary>
+
+
+## Schema Change Plan — Staging
+
+**Database**: `testapp` | **Type**: `PostgreSQL`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+#### Schema Name: `app`
+```sql
+ALTER TYPE app.mood ADD VALUE 'meh' BEFORE 'ok';
+```
+
+ℹ️ Rollback keeps the label `'meh'` on `mood`: PostgreSQL can't remove an enum label.
+
+```sql
+ALTER TYPE app.mood ADD VALUE 'happy';
+```
+
+ℹ️ Rollback keeps the label `'happy'` on `mood`: PostgreSQL can't remove an enum label.
+
+📋 **Plan**: **1** type to alter
 
 
 ---
@@ -4582,7 +4617,7 @@ SchemaBot cannot determine whether this PR contains managed schema changes: the 
 
 Plan failed
 
-SchemaBot is holding back its remaining GitHub API quota for check runs, so it did not read this PR's schema files. It will retry when the quota resets at 15:05 UTC.
+SchemaBot is holding back its remaining GitHub API quota for check runs, so it did not read this PR's schema files. It will retry after the quota resets at 15:05 UTC.
 
 **When the check has to be re-run**
 
@@ -8830,6 +8865,40 @@ schemabot unlock
 </details>
 
 <details>
+<summary><a name="rollback-plan-leaves-tables-alone"></a><strong>Rollback Plan (Leaves Tables Alone)</strong></summary>
+
+
+## Schema Rollback Plan — Staging
+
+**Database**: `testapp` | **Type**: `MySQL`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC*
+
+```sql
+ALTER TABLE `users` DROP INDEX `idx_email`;
+```
+
+⚠️ Not part of this rollback: `apply_8c2f4e1a` didn't change these tables, so the rollback leaves them as they are.
+
+- `testapp.orders`
+
+📋 **Plan**: **1** table to alter
+
+---
+
+To confirm this rollback, comment:
+```
+schemabot rollback-confirm -e staging
+```
+
+To cancel, comment:
+```
+schemabot unlock
+```
+
+</details>
+
+<details>
 <summary><a name="rollback-rejected-engineblocked-changes"></a><strong>Rollback Rejected (Engine-blocked Changes)</strong></summary>
 
 
@@ -8965,6 +9034,71 @@ To undo `apply-a1b2c3d4e5f6`, revert the change in this PR's schema files and ad
 schemabot apply -e staging -d payments
 ```
 
+</details>
+
+<details>
+<summary><a name="rollback-refused-pr-is-merged"></a><strong>Rollback Refused: PR Is Merged</strong></summary>
+
+
+## ⛔ Rollback Blocked: PR Is Merged — Staging
+
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC*
+
+This PR is already merged, so its schema changes are now on the default branch. Rolling back from here would leave the next plan proposing them again.
+
+To undo the change, open a new PR that reverts it in the schema files, then apply from there.
+
+</details>
+
+<details>
+<summary><a name="rollback-refused-pr-is-merged-lock-held"></a><strong>Rollback Refused: PR Is Merged, Lock Held</strong></summary>
+
+
+## ⛔ Rollback Blocked: PR Is Merged — Staging
+
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC*
+
+This PR is already merged, so its schema changes are now on the default branch. Rolling back from here would leave the next plan proposing them again.
+
+To undo the change, open a new PR that reverts it in the schema files, then apply from there.
+
+This PR still holds the lock on `orders`, which blocks applies from the new PR. Release it first by commenting `schemabot unlock` on this PR.
+
+</details>
+
+<details>
+<summary><a name="rollback-refused-pr-is-merged-lock-unknown"></a><strong>Rollback Refused: PR Is Merged, Lock Unknown</strong></summary>
+
+
+## ⛔ Rollback Blocked: PR Is Merged — Staging
+
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC*
+
+This PR is already merged, so its schema changes are now on the default branch. Rolling back from here would leave the next plan proposing them again.
+
+To undo the change, open a new PR that reverts it in the schema files, then apply from there.
+
+The lock on `orders` could not be checked. If this PR still holds it, release it before applying from the new PR by commenting `schemabot unlock` on this PR.
+
+</details>
+
+<details>
+<summary><a name="rollback-nothing-else-to-roll-back"></a><strong>Rollback: Nothing Else To Roll Back</strong></summary>
+
+
+## Nothing Else to Roll Back
+
+**Database**: `testapp` | **Environment**: `staging`
+
+⚠️ Rollback keeps these changes from `apply_8c2f4e1a`: it reverses only table changes, and PostgreSQL can't remove an enum label.
+
+- the label `'meh'` on `app.mood`
+- the label `'happy'` on `app.mood`
+
+Nothing else to roll back: every table the apply changed already matches its state before the apply.
 </details>
 
 <details>

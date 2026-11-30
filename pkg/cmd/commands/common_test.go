@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -15,6 +17,7 @@ import (
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/e2eutil"
+	"github.com/block/schemabot/pkg/github"
 )
 
 func TestLoadCLIConfig_RejectsEnvironments(t *testing.T) {
@@ -249,4 +252,158 @@ func TestReportedInJSONResponse(t *testing.T) {
 	require.ErrorAs(t, err, &inResponse)
 	assert.True(t, inResponse.InJSONResponse())
 	assert.Equal(t, 3, ExitCodeFor(err))
+}
+
+// A directory's schemabot.yaml picks the profile only when neither --profile
+// nor SCHEMABOT_PROFILE does, and the command says when it came from there.
+func TestProjectProfilePrecedence(t *testing.T) {
+	cfg := &CLIConfig{Profile: "petstore"}
+	t.Setenv("SCHEMABOT_PROFILE", "")
+	name, fromConfig := projectProfile("", cfg)
+	assert.Equal(t, "petstore", name)
+	assert.True(t, fromConfig)
+	name, fromConfig = projectProfile("staging", cfg)
+	assert.Equal(t, "staging", name)
+	assert.False(t, fromConfig)
+	t.Setenv("SCHEMABOT_PROFILE", "shared")
+	name, fromConfig = projectProfile("", cfg)
+	assert.Equal(t, "shared", name)
+	assert.False(t, fromConfig)
+	t.Setenv("SCHEMABOT_PROFILE", "")
+	name, fromConfig = projectProfile("", &CLIConfig{})
+	assert.Empty(t, name)
+	assert.False(t, fromConfig)
+}
+
+func TestLoadCLIConfigReadsProfile(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "schemabot.yaml"), []byte("database: app\ntype: postgres\nprofile: petstore\n"), 0600))
+	cfg, err := LoadCLIConfig(dir)
+	require.NoError(t, err)
+	assert.Equal(t, "petstore", cfg.Profile)
+}
+
+// The plan names a schemabot.yaml profile only when it is not the one a bare
+// invocation would select anyway.
+func TestWriteProjectProfileNamesOnlyANonDefaultProfile(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("SCHEMABOT_PROFILE", "")
+	require.NoError(t, os.MkdirAll(filepath.Join(home, ".schemabot"), 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(home, ".schemabot", "config.yaml"), []byte("default_profile: petstore\nprofiles:\n  petstore:\n    endpoint: http://localhost:13370\n  local:\n    endpoint: http://localhost:13371\n"), 0600))
+
+	var out strings.Builder
+	writeProjectProfile(&out, "petstore")
+	assert.Empty(t, out.String())
+	writeProjectProfile(&out, "local")
+	assert.Equal(t, "Profile: local (from schemabot.yaml)\n\n", out.String())
+}
+
+// The CLI and the server read the same schemabot.yaml, and the server rejects
+// a key it does not declare. A key the CLI declares without a server field
+// would fail every pull request plan of a repository whose file carries it.
+func TestEveryCLIConfigKeyIsAcceptedByTheServerConfig(t *testing.T) {
+	serverKeys := yamlKeys(reflect.TypeFor[github.SchemabotConfig]())
+	cliKeys := yamlKeys(reflect.TypeFor[CLIConfig]())
+	require.NotEmpty(t, cliKeys)
+	for key := range cliKeys {
+		assert.Contains(t, serverKeys, key, "schemabot.yaml key %q is declared by the CLI but not by the server's github.SchemabotConfig, so the server rejects a file that carries it", key)
+	}
+}
+
+// yamlKeys returns the yaml keys a struct type declares, leaving out the
+// fields yaml does not read.
+func yamlKeys(typ reflect.Type) map[string]bool {
+	keys := make(map[string]bool)
+	for field := range typ.Fields() {
+		name, _, _ := strings.Cut(field.Tag.Get("yaml"), ",")
+		if name == "-" || !field.IsExported() {
+			continue
+		}
+		if name == "" {
+			name = strings.ToLower(field.Name)
+		}
+		keys[name] = true
+	}
+	return keys
+}
+
+// A schemabot.yaml that names a profile this machine's CLI configuration does
+// not have stops the command. Falling back to the default profile would send
+// the plan to whatever database that profile reaches, which is not the one the
+// directory was set up for. The error names the profile and the file, and says
+// how to continue. A profile chosen by --profile or SCHEMABOT_PROFILE is
+// looked up later, by the code that resolves it, so it is not this check's.
+func TestApplyProjectProfileFailsClosedForAProfileThisMachineLacks(t *testing.T) {
+	useCLIProfiles(t, "default_profile: petstore\nprofiles:\n  petstore:\n    endpoint: http://localhost:13370\n")
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "schemabot.yaml"), []byte("database: shop\ntype: postgres\nprofile: schemabot-sample-other\n"), 0600))
+	cfg, err := LoadCLIConfig(dir)
+	require.NoError(t, err)
+
+	g := &Globals{}
+	fromProject, err := g.applyProjectProfile(cfg)
+	require.Error(t, err)
+	assert.False(t, fromProject)
+	assert.Empty(t, g.Profile, "the default profile must not stand in for the one the directory names")
+	assert.False(t, g.ProfileFromProject)
+	configPath := filepath.Join(dir, "schemabot.yaml")
+	assert.Contains(t, err.Error(), `profile "schemabot-sample-other"`)
+	assert.Contains(t, err.Error(), configPath)
+	assert.Contains(t, err.Error(), "Pass --profile to use one you have, or rerun `schemabot init --sample --type postgres -s "+dir+"` to set up the sample here")
+
+	err = (&Globals{}).SelectProjectProfile(dir)
+	require.ErrorContains(t, err, `profile "schemabot-sample-other"`)
+
+	flagged := &Globals{Profile: "petstore"}
+	fromProject, err = flagged.applyProjectProfile(cfg)
+	require.NoError(t, err)
+	assert.False(t, fromProject)
+	assert.Equal(t, "petstore", flagged.Profile)
+
+	t.Setenv("SCHEMABOT_PROFILE", "petstore")
+	fromEnv := &Globals{}
+	fromProject, err = fromEnv.applyProjectProfile(cfg)
+	require.NoError(t, err)
+	assert.False(t, fromProject)
+	assert.Equal(t, "petstore", fromEnv.Profile)
+}
+
+// An explicit --endpoint or SCHEMABOT_ENDPOINT names the server, so a
+// schemabot.yaml profile this machine lacks does not stop the command, and the
+// missing profile is not selected. A profile the machine has is still
+// selected.
+func TestApplyProjectProfileLetsAnExplicitEndpointPastAMissingProfile(t *testing.T) {
+	useCLIProfiles(t, "default_profile: petstore\nprofiles:\n  petstore:\n    endpoint: http://localhost:13370\n")
+	t.Setenv("SCHEMABOT_ENDPOINT", "")
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "schemabot.yaml"), []byte("database: shop\ntype: postgres\nprofile: schemabot-sample-other\n"), 0600))
+	cfg, err := LoadCLIConfig(dir)
+	require.NoError(t, err)
+
+	flagged := &Globals{Endpoint: "http://localhost:14000"}
+	fromProject, err := flagged.applyProjectProfile(cfg)
+	require.NoError(t, err)
+	assert.False(t, fromProject)
+	assert.Empty(t, flagged.Profile, "the missing profile is not selected")
+	assert.False(t, flagged.ProfileFromProject)
+
+	t.Setenv("SCHEMABOT_ENDPOINT", "http://localhost:14000")
+	fromEnv := &Globals{}
+	fromProject, err = fromEnv.applyProjectProfile(cfg)
+	require.NoError(t, err)
+	assert.False(t, fromProject)
+	assert.Empty(t, fromEnv.Profile)
+}
+
+// A profile the directory names and the CLI configuration has is selected,
+// ahead of the configured default.
+func TestApplyProjectProfileSelectsANamedProfileThisMachineHas(t *testing.T) {
+	useCLIProfiles(t, "default_profile: petstore\nprofiles:\n  petstore:\n    endpoint: http://localhost:13370\n  schemabot-sample-other:\n    endpoint: http://localhost:13371\n")
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "schemabot.yaml"), []byte("database: shop\ntype: mysql\nprofile: schemabot-sample-other\n"), 0600))
+	g := &Globals{}
+	require.NoError(t, g.SelectProjectProfile(dir))
+	assert.Equal(t, "schemabot-sample-other", g.Profile)
+	assert.True(t, g.ProfileFromProject)
 }

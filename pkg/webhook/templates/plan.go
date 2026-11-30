@@ -343,6 +343,9 @@ type PlanCommentData struct {
 	// plan from saving the namespace's current schema, so an apply of the
 	// plan cannot be rolled back. The comment says so before anyone applies.
 	RollbackBlockers []RollbackBlockersData
+	// RollbackKeeps holds, on a rollback plan comment only, what the apply
+	// being rolled back changed that the rollback leaves in place.
+	RollbackKeeps RollbackKeptData
 
 	// ApplyAuthorization lists who may run the apply the comment offers. Nil
 	// when PR command authorization is off or the reader may run the apply.
@@ -2559,7 +2562,7 @@ func writeLabeledPlanDDLBlocks(sb *strings.Builder, statements []string, catalog
 	callouts := make([]string, len(statements))
 	for i, stmt := range statements {
 		if lines := presentation.StatementCallouts(catalogOnly[stmt], notes[stmt]); len(lines) > 0 {
-			callouts[i] = "\n" + strings.Join(lines, "\n\n") + "\n"
+			callouts[i] = "\n" + strings.Join(lines, "\n") + "\n"
 		}
 	}
 	writeSQLFencedBlocksWithCallouts(sb, formatDDLBlocks(statements, dialect), callouts, budget)

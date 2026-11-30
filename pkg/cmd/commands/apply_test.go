@@ -44,59 +44,86 @@ func TestBranchFlagValidation(t *testing.T) {
 	}
 }
 
+// The interactive watcher needs a terminal on stdin and stdout, so without
+// one a command follows progress as log lines. A format the operator chose,
+// log or json, is kept either way.
+func TestOutputFormatForTerminal(t *testing.T) {
+	tests := []struct {
+		format      OutputFormat
+		hasTerminal bool
+		want        OutputFormat
+	}{
+		{OutputFormatInteractive, true, OutputFormatInteractive},
+		{OutputFormatInteractive, false, OutputFormatLog},
+		{"", false, OutputFormatLog},
+		{OutputFormatLog, true, OutputFormatLog},
+		{OutputFormatJSON, false, OutputFormatJSON},
+		{OutputFormatJSON, true, OutputFormatJSON},
+	}
+	for _, tt := range tests {
+		assert.Equal(t, tt.want, tt.format.forTerminal(tt.hasTerminal), "format %q, terminal %v", tt.format, tt.hasTerminal)
+	}
+}
+
+// Whether a PlanetScale deploy is held for review follows the format the
+// operator chose, never whether stdout is a terminal. A redirected default
+// output still holds the deploy request, as the watcher would, and the
+// operator deploys without review only by choosing -o log, -o json, or
+// --no-watch.
+func TestReviewsDeploy(t *testing.T) {
+	tests := []struct {
+		name        string
+		deferDeploy bool
+		watch       bool
+		chosen      OutputFormat
+		want        bool
+	}{
+		{name: "the interactive watcher reviews the deploy", watch: true, chosen: OutputFormatInteractive, want: true},
+		{name: "an empty format is interactive, as the watcher reads it", watch: true, chosen: "", want: true},
+		{name: "explicit log output deploys without review", watch: true, chosen: OutputFormatLog},
+		{name: "explicit json output deploys without review", watch: true, chosen: OutputFormatJSON},
+		{name: "no watch deploys without review", chosen: OutputFormatInteractive},
+		{name: "--defer-deploy holds the deploy with any output", deferDeploy: true, watch: true, chosen: OutputFormatLog, want: true},
+		{name: "--defer-deploy holds the deploy without a watch", deferDeploy: true, chosen: OutputFormatJSON, want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, reviewsDeploy(tt.deferDeploy, tt.watch, tt.chosen))
+		})
+	}
+}
+
+// A default-output apply with stdout redirected follows progress as log lines,
+// and still holds its PlanetScale deploy request for review. An explicit
+// -o log is the unattended request, and deploys at once.
+func TestRedirectedDefaultOutputStillHoldsTheDeploy(t *testing.T) {
+	plan := &apitypes.PlanResponse{Engine: storage.EnginePlanetScale}
+
+	chosen := OutputFormatInteractive
+	redirected := buildApplyOptions(plan, false, reviewsDeploy(false, true, chosen), false, false, "")
+	assert.Equal(t, OutputFormatLog, chosen.forTerminal(false), "the watch follows as log lines without a terminal")
+	assert.Equal(t, "true", redirected["defer_deploy"], "a redirected default output still reviews the deploy")
+
+	unattended := buildApplyOptions(plan, false, reviewsDeploy(false, true, OutputFormatLog), false, false, "")
+	assert.NotContains(t, unattended, "defer_deploy", "an explicit -o log deploys without review")
+}
+
 func TestBuildApplyOptionsDefersDeployOnlyForPlanetScale(t *testing.T) {
 	tests := []struct {
 		name         string
 		engine       string
 		deferDeploy  bool
-		watch        bool
-		format       OutputFormat
 		wantDeferred bool
 	}{
-		{
-			name:         "interactive PlanetScale apply defers deploy for review",
-			engine:       storage.EnginePlanetScale,
-			watch:        true,
-			format:       OutputFormatInteractive,
-			wantDeferred: true,
-		},
-		{
-			name:         "an empty format is interactive, as the watcher reads it",
-			engine:       storage.EnginePlanetScale,
-			watch:        true,
-			format:       "",
-			wantDeferred: true,
-		},
-		{
-			name:         "explicit PlanetScale defer deploy is preserved",
-			engine:       storage.EnginePlanetScale,
-			deferDeploy:  true,
-			format:       OutputFormatLog,
-			wantDeferred: true,
-		},
-		{
-			name:   "interactive MySQL apply does not show PlanetScale deploy controls",
-			engine: storage.EngineSpirit,
-			watch:  true,
-			format: OutputFormatInteractive,
-		},
-		{
-			name:        "explicit MySQL defer deploy is not sent",
-			engine:      storage.EngineSpirit,
-			deferDeploy: true,
-			format:      OutputFormatLog,
-		},
-		{
-			name:   "unknown engine does not auto defer deploy",
-			engine: "",
-			watch:  true,
-			format: OutputFormatInteractive,
-		},
+		{name: "a PlanetScale apply holds the deploy", engine: storage.EnginePlanetScale, deferDeploy: true, wantDeferred: true},
+		{name: "a PlanetScale apply not held deploys", engine: storage.EnginePlanetScale},
+		{name: "a MySQL apply has no deploy request to hold", engine: storage.EngineSpirit, deferDeploy: true},
+		{name: "an unknown engine has no deploy request to hold", engine: "", deferDeploy: true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			options := buildApplyOptions(&apitypes.PlanResponse{Engine: tt.engine}, false, tt.deferDeploy, false, false, "", tt.watch, tt.format)
+			options := buildApplyOptions(&apitypes.PlanResponse{Engine: tt.engine}, false, tt.deferDeploy, false, false, "")
 			_, gotDeferred := options["defer_deploy"]
 			assert.Equal(t, tt.wantDeferred, gotDeferred)
 		})
@@ -104,7 +131,7 @@ func TestBuildApplyOptionsDefersDeployOnlyForPlanetScale(t *testing.T) {
 }
 
 func TestBuildApplyOptionsPreservesOtherOptions(t *testing.T) {
-	options := buildApplyOptions(&apitypes.PlanResponse{Engine: storage.EnginePlanetScale}, true, true, true, true, "feature-branch", false, OutputFormatLog)
+	options := buildApplyOptions(&apitypes.PlanResponse{Engine: storage.EnginePlanetScale}, true, true, true, true, "feature-branch")
 
 	require.Equal(t, "true", options["defer_cutover"])
 	require.Equal(t, "true", options["defer_deploy"])

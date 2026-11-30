@@ -29,6 +29,9 @@ const (
 	// a PostgreSQL enum type. It is a schema change on a type, not on a
 	// table, so its name is the type's.
 	StatementAlterType
+	// StatementCreateType creates a type, such as a PostgreSQL enum type. Like
+	// StatementAlterType, its name is the type's, not a table's.
+	StatementCreateType
 )
 
 // String returns the human-readable name for a StatementType.
@@ -60,6 +63,8 @@ func (t StatementType) String() string {
 		return "DELETE"
 	case StatementAlterType:
 		return "ALTER TYPE"
+	case StatementCreateType:
+		return "CREATE TYPE"
 	default:
 		// A value with no name of its own is printed by number so it stays
 		// distinguishable from StatementUnknown in diagnostics.
@@ -76,7 +81,7 @@ func (t StatementType) IsDDL() bool {
 	switch t {
 	case StatementAlterTable, StatementCreateTable, StatementDropTable,
 		StatementRenameTable, StatementTruncateTable, StatementCreateIndex,
-		StatementDropIndex, StatementCreateView, StatementAlterType:
+		StatementDropIndex, StatementCreateView, StatementAlterType, StatementCreateType:
 		return true
 	default:
 		return false
@@ -105,6 +110,8 @@ func StatementTypeToOp(t StatementType) string {
 		return "create_view"
 	case StatementAlterType:
 		return "alter_type"
+	case StatementCreateType:
+		return "create_type"
 	default:
 		return "unknown"
 	}
@@ -132,6 +139,8 @@ func OpToStatementType(op string) StatementType {
 		return StatementCreateView
 	case "alter_type":
 		return StatementAlterType
+	case "create_type":
+		return StatementCreateType
 	default:
 		return StatementUnknown
 	}

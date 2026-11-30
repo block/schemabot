@@ -37,7 +37,7 @@ func TestConfigDiscoveryRefusedByQuotaReserveNamesTheReset(t *testing.T) {
 		{
 			name:           "retried at the reset",
 			retriedAtReset: true,
-			summary:        "SchemaBot is holding back its remaining GitHub API quota for check runs, so it did not read this PR's schema files. It will retry when the quota resets at 04:05 UTC.",
+			summary:        "SchemaBot is holding back its remaining GitHub API quota for check runs, so it did not read this PR's schema files. It will retry after the quota resets at 04:05 UTC.",
 		},
 		{
 			name:           "not retried",
@@ -100,7 +100,7 @@ func TestAutoPlanDiscoveryRefusedByQuotaReserveSaysWhoRetries(t *testing.T) {
 		exception bool
 		want      string
 	}{
-		{name: "durable delivery retried at the reset", durable: true, want: "It will retry when the quota resets at "},
+		{name: "durable delivery retried at the reset", durable: true, want: "It will retry after the quota resets at "},
 		{name: "request path", durable: false, want: "Re-run this check after the quota resets at "},
 		{name: "durable schema exception delivery", durable: true, exception: true, want: "Re-run this check after the quota resets at "},
 	} {
@@ -184,6 +184,7 @@ func TestDurableDriverKeepsTheRetryPromiseWhenARunCrossesTheUnchargedWindow(t *t
 	event.ReceivedAt = time.Now().Add(-unchargedRefusalWindow + time.Hour)
 	store := newScriptedWebhookEventStore(event)
 	h := newDurableDriverHandler(t, store, nil, nil)
+	pinQuotaReserveJitter(h)
 	resetAt := time.Now().Add(40 * time.Minute).Truncate(time.Second)
 	var marked atomic.Bool
 	h.durableWebhookProcessOverride = func(ctx context.Context, claimed *storage.WebhookEvent) (bool, error) {
@@ -201,7 +202,7 @@ func TestDurableDriverKeepsTheRetryPromiseWhenARunCrossesTheUnchargedWindow(t *t
 	require.Len(t, store.failedUncharged, 1)
 	failure := <-store.failedUncharged
 	require.NotNil(t, failure.retryAfter)
-	assert.True(t, resetAt.Equal(*failure.retryAfter), "retry at the quota reset %s, got %s", resetAt, failure.retryAfter)
+	assert.True(t, resetAt.Add(reserveJitter).Equal(*failure.retryAfter), "retry at the quota reset %s plus the jitter, got %s", resetAt, failure.retryAfter)
 }
 
 // A stored aggregate blocked by the quota reserve keeps blocking: a fold over

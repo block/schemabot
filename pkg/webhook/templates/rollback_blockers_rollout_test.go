@@ -15,7 +15,7 @@ func TestPlanComment_RolloutNamesNoRollbackBlockers(t *testing.T) {
 		Database: "orders", Environment: "staging", DatabaseType: "postgres",
 		Changes: changes,
 		RollbackBlockers: []RollbackBlockersData{{Namespace: "public", Tables: []RollbackBlockerData{{
-			Table: "orders", Reason: "holds a foreign key added NOT VALID, which a schema file cannot declare",
+			Table: "orders", Reason: "foreign keys are not supported in desired row security",
 		}}}},
 		DeploymentDrift: &DeploymentDriftData{
 			Computed: true, Clean: true, Independent: true,

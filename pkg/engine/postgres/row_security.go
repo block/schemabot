@@ -20,8 +20,10 @@ import (
 
 // Table-only definitions use the ordinary planner. Managed RLS definitions
 // are handled separately as atomic operations before reaching this function.
+// newEnumTypes are the enum types the same plan creates, which the planner
+// creates on its scratch schema first so a column of one binds to it.
 // INV: RV-4 — refuse unsupported changes before apply admission.
-func planPostgresDefinition(ctx context.Context, pool *pgxpool.Pool, namespace string, desired statement.DesiredSchema, reachReader *foreignKeyReachReader) (plan.Report, string, error) {
+func planPostgresDefinition(ctx context.Context, pool *pgxpool.Pool, namespace string, desired statement.DesiredSchema, reachReader *foreignKeyReachReader, newEnumTypes []statement.DesiredEnumType) (plan.Report, string, error) {
 	reach, err := reachReader.read(ctx)
 	if err != nil {
 		return plan.Report{}, desired.Table(), fmt.Errorf("plan PostgreSQL table %q: %w", desired.Table(), err)
@@ -32,7 +34,7 @@ func planPostgresDefinition(ctx context.Context, pool *pgxpool.Pool, namespace s
 	// Table-only declarations manage structure, not row security. This keeps
 	// existing files and pre-RLS rollback baselines compatible; the ordinary
 	// planner leaves live policies and settings unchanged.
-	report, err := diffplan.Plan(ctx, pool, diffplan.Request{Schema: namespace, Desired: desired, ForeignKeySchemas: reach.schemas()})
+	report, err := diffplan.Plan(ctx, pool, diffplan.Request{Schema: namespace, Desired: desired, ForeignKeySchemas: reach.schemas(), NewEnumTypes: newEnumTypes})
 	if err != nil {
 		return plan.Report{}, desired.Table(), fmt.Errorf("plan PostgreSQL table %q: %w%s", desired.Table(), err, referencedTableRemedy(err))
 	}

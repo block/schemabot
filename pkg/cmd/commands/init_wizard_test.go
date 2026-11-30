@@ -765,14 +765,16 @@ func TestInitProgressHeading(t *testing.T) {
 	}
 }
 
-// The import says which tables it left to the database and why, before the
-// next step, so the operator learns at setup that SchemaBot will not manage
-// them.
+// The import leads with the tables it left to the database and says why,
+// before the next step, so the operator learns at setup that SchemaBot will
+// not manage them rather than reading that the schema is ready.
 func TestInitCompletionNamesSkippedTables(t *testing.T) {
 	output := stripAnsi(initCompletion(&initResult{SchemaDir: "schema", Profile: "default", Tables: 1, SkippedTables: []initSkippedTable{
 		{Namespace: "public", Table: "audit_log", Reason: "unlogged tables cannot be rendered as a desired schema"},
 	}}, "development", "default", "schemabot"))
 	require.Contains(t, output, "Not managed: 1 table has no schema file, so schemabot.yaml lists it in ignore_tables:\n    public.audit_log: unlogged tables cannot be rendered as a desired schema\n\n  Make your first edit")
+	require.Contains(t, output, "  Schema ready for 1 of 2 tables\n")
+	require.NotContains(t, output, "Your schema is ready")
 
 	output = initCompletion(&initResult{SchemaDir: "schema", Profile: "default", Tables: 1}, "development", "default", "schemabot")
 	require.NotContains(t, output, "Not managed")
@@ -835,4 +837,18 @@ func TestInitAcceptsVitessOnlyAsASample(t *testing.T) {
 	}
 	err := byHand.collectInputsWithTerminalState(t.Context(), &Globals{}, false, false)
 	require.ErrorContains(t, err, "init --sample --type vitess")
+}
+
+// An import whose schema files left out an invalid index names it under the
+// completion with the statements that clear it, so the operator learns of an
+// index the table does not deliver even though no file declares it.
+func TestInitCompletionNamesLeftOutIndexes(t *testing.T) {
+	output := stripAnsi(initCompletion(&initResult{SchemaDir: "schema", Profile: "default", Tables: 1, LeftOutIndexes: []initLeftOutIndex{
+		{Namespace: "app", Table: "events", Index: "events_name_idx", Reason: "invalid, a concurrent build that did not finish. To keep it, declare it in the table's schema file and the apply builds it again. Otherwise drop it with DROP INDEX CONCURRENTLY app.events_name_idx."},
+	}}, "development", "default", "schemabot"))
+	require.Contains(t, output, "Left out: 1 invalid index, not in the schema files:\n    app.events.events_name_idx: invalid, a concurrent build that did not finish. To keep it, declare it in the table's schema file and the apply builds it again. Otherwise drop it with DROP INDEX CONCURRENTLY app.events_name_idx.\n\n  Make your first edit")
+	require.Contains(t, output, "✓ Your schema is ready", "every table is managed, so the schema is ready")
+
+	output = initCompletion(&initResult{SchemaDir: "schema", Profile: "default", Tables: 1}, "development", "default", "schemabot")
+	require.NotContains(t, output, "Left out")
 }
