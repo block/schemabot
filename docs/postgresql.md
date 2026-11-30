@@ -1198,8 +1198,9 @@ only the validation.
 - A table that owns foreign keys is declared with them.
 - A table that other tables reference is declared without them, since the
   constraints belong to the referencing tables.
-- A foreign key added `NOT VALID` is written as an enforced one. The next plan
-  shows its `VALIDATE CONSTRAINT`, which runs like an added key's second step.
+- A foreign key added `NOT VALID` is written `NOT VALID`, so the next plan
+  leaves it as it is. Remove `NOT VALID` from the file to plan its
+  `VALIDATE CONSTRAINT`, which runs like an added key's second step.
 
 `pull` skips the tables a foreign key it cannot write would leave incomplete.
 Which tables depends on the case:
