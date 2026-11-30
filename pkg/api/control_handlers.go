@@ -2931,6 +2931,27 @@ func (s *Service) executeReleaseForApply(ctx context.Context, apply *storage.App
 			resp, httpStatus := s.settledReleaseResponse(apply, settled, commandID)
 			return resp, httpStatus, nil
 		}
+		// A release the command recorded stays pending, as the rollout's
+		// latch, until the apply settles, and the rollout runs on in the
+		// meantime. A re-send in that window finds its release in effect, so
+		// it is answered as already requested before the pause check, which
+		// would refuse it for a rollout it already released.
+		latch, err := s.releaseLatch(ctx, apply)
+		if err != nil {
+			s.recordReleaseRejectionMetric(ctx, apply, err)
+			return nil, 0, err
+		}
+		pending, err := latch.PendingForControlCommand(commandID)
+		if err != nil {
+			err = fmt.Errorf("check whether command %s holds the pending release latch for apply %s: %w", commandID, apply.ApplyIdentifier, err)
+			s.recordReleaseRejectionMetric(ctx, apply, err)
+			return nil, 0, err
+		}
+		if pending {
+			resp, httpStatus := s.acceptedReleaseResponse(ctx, apply, caller,
+				"Release requested by user while release was already latched", "", http.StatusAccepted, releaseResponseStatusAlreadyRequested)
+			return resp, httpStatus, nil
+		}
 	}
 	if err := s.validateReleaseRequestState(ctx, apply); err != nil {
 		s.recordReleaseRejectionMetric(ctx, apply, err)

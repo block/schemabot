@@ -2626,6 +2626,24 @@ func (r *ApplyControlRequest) SettledByControlCommand(commandID string) (bool, e
 	return supersedesControlCommand(recorded, commandID), nil
 }
 
+// PendingForControlCommand reports whether r is still pending for the
+// operator command commandID: r is pending and carries that command, or a
+// later command from the same origin. A send of commandID then finds its
+// request already in effect, whatever the apply's state has become since.
+func (r *ApplyControlRequest) PendingForControlCommand(commandID string) (bool, error) {
+	if r == nil || commandID == "" || r.Status != ControlRequestPending {
+		return false, nil
+	}
+	recorded, err := r.ControlCommandID()
+	if err != nil {
+		return false, err
+	}
+	if recorded == commandID {
+		return true, nil
+	}
+	return supersedesControlCommand(recorded, commandID), nil
+}
+
 // supersedesControlCommand reports whether the recorded command was issued
 // after commandID by the same origin. Ids that do not both parse as
 // NewControlCommandID ids, or come from different origins, have no order.

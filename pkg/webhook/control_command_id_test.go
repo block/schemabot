@@ -10,6 +10,7 @@ import (
 	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/apitypes"
 	ghclient "github.com/block/schemabot/pkg/github"
+	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/webhook/action"
 )
@@ -88,33 +89,45 @@ func TestReleaseCommandRedeliveryAnswersWithTheFirstRun(t *testing.T) {
 		name       string
 		status     storage.ControlRequestStatus
 		errMessage string
+		applyState string
 		want       string
 	}{
 		{
-			name:   "the release took effect",
-			status: storage.ControlRequestCompleted,
-			want:   "SchemaBot already ran this release command, and it released the paused rollout.",
+			name:       "the release took effect and the rollout runs on",
+			status:     storage.ControlRequestCompleted,
+			applyState: state.Apply.Running,
+			want:       "SchemaBot already handled this release command, and the rollout is released.",
 		},
 		{
-			name:       "the release did not take effect",
+			name:       "the release took effect and the schema change has since completed",
+			status:     storage.ControlRequestCompleted,
+			applyState: state.Apply.Completed,
+			want:       "the rollout was released. The schema change is now `completed`",
+		},
+		{
+			name:       "the release did not take effect and the rollout is still paused",
 			status:     storage.ControlRequestFailed,
 			errMessage: "deployment eu-west is still failing",
-			want:       "SchemaBot already ran this release command, and it did not take effect. To try again, comment `schemabot release apply-123 -e staging`.",
+			applyState: state.Apply.Paused,
+			want:       "it did not take effect. The rollout is still paused. To try again, comment `schemabot release apply-123 -e staging`.",
 		},
 		{
-			name:   "the release did not take effect and recorded no reason",
-			status: storage.ControlRequestFailed,
-			want:   "SchemaBot already ran this release command, and it did not take effect.",
+			name:       "the release did not take effect and the rollout was since stopped",
+			status:     storage.ControlRequestFailed,
+			applyState: state.Apply.Stopped,
+			want:       "it did not take effect. The schema change is now `stopped`, so release no longer applies to it",
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			client, mux := setupGitHubServer(t)
 			comments := recordComments(t, mux)
+			apply := commandIDTestApply()
+			apply.State = tt.applyState
 			metadata, err := storage.WithControlCommandID(nil, storage.NewControlCommandID(7, 4242))
 			require.NoError(t, err)
 			st := &settledReleaseStorage{
-				planControlStorage: planControlStorage{applies: &planControlApplyStore{apply: commandIDTestApply()}},
+				planControlStorage: planControlStorage{applies: &planControlApplyStore{apply: apply}},
 				controls: &settledReleaseControlStore{release: &storage.ApplyControlRequest{
 					ApplyID:      7,
 					Operation:    storage.ControlOperationRelease,

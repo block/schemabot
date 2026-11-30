@@ -9,6 +9,7 @@ import (
 	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/apitypes"
 	ghclient "github.com/block/schemabot/pkg/github"
+	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/webhook/action"
 	"github.com/block/schemabot/pkg/webhook/templates"
@@ -610,12 +611,20 @@ func (h *Handler) releaseCommandCore(parent context.Context, repo string, pr int
 			"requested_by", requestedBy,
 			"comment_id", result.CommentID,
 			"released", resp.Accepted,
+			"apply_state", outcome.apply.State,
 			"error_message", resp.ErrorMessage)
+		// The apply as loaded for this command says whether release still
+		// applies, so the reply offers a retry only when one would be admitted.
+		applyState := state.NormalizeState(outcome.apply.State)
 		h.postComment(repo, pr, installationID, templates.RenderReleaseCommandAlreadyHandled(templates.ReleaseCommandAlreadyHandledData{
 			ApplyID:     result.ApplyID,
 			Environment: result.Environment,
 			RequestedBy: requestedBy,
+			Tenant:      h.deploymentTenant(),
 			Released:    resp.Accepted,
+			ApplyState:  applyState,
+			Terminal:    state.IsTerminalApplyState(applyState),
+			Paused:      state.IsState(applyState, state.Apply.Paused),
 		}))
 		return false, nil
 	}

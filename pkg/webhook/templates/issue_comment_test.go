@@ -194,31 +194,72 @@ func TestRenderReleaseCommandAcceptedAlreadyRequested(t *testing.T) {
 	assert.Contains(t, rendered, "Release was already requested")
 }
 
+// The answer to a release command SchemaBot already handled says what is true
+// of the rollout now and renders only the case that applies: a released
+// rollout that is still running, one that has since ended, a release that did
+// not take effect while the rollout is still paused (with the retry, carrying
+// the tenant), and one whose rollout is no longer paused (with no retry).
 func TestRenderReleaseCommandAlreadyHandled(t *testing.T) {
-	t.Run("released", func(t *testing.T) {
+	t.Run("released, rollout still running", func(t *testing.T) {
 		rendered := RenderReleaseCommandAlreadyHandled(ReleaseCommandAlreadyHandledData{
 			ApplyID:     "apply_abc123",
 			Environment: "staging",
 			RequestedBy: "alice",
 			Released:    true,
+			ApplyState:  "running",
 		})
 		assert.Contains(t, rendered, "## Release Already Handled")
 		assert.Contains(t, rendered, "`apply_abc123`")
 		assert.Contains(t, rendered, "`staging`")
 		assert.Contains(t, rendered, "@alice")
-		assert.Contains(t, rendered, "it released the paused rollout")
-		assert.NotContains(t, rendered, "schemabot release", "a release that took effect needs no retry")
+		assert.Contains(t, rendered, "SchemaBot already handled this release command, and the rollout is released. Its held deployments continue on their own")
+		assert.NotContains(t, rendered, "schemabot release", "a release in effect needs no retry")
 	})
 
-	t.Run("did not take effect", func(t *testing.T) {
+	t.Run("released, schema change since ended", func(t *testing.T) {
 		rendered := RenderReleaseCommandAlreadyHandled(ReleaseCommandAlreadyHandledData{
 			ApplyID:     "apply_abc123",
 			Environment: "staging",
+			Released:    true,
+			ApplyState:  "cancelled",
+			Terminal:    true,
 		})
-		assert.Contains(t, rendered, "## Release Already Handled")
-		assert.Contains(t, rendered, "it did not take effect")
-		assert.Contains(t, rendered, "comment `schemabot release apply_abc123 -e staging`")
+		assert.Contains(t, rendered, "the rollout was released. The schema change is now `cancelled`; the PR progress comment shows how it ended.")
+		assert.NotContains(t, rendered, "continue on their own", "nothing runs on after the schema change ended")
+		assert.NotContains(t, rendered, "schemabot release")
+	})
+
+	t.Run("did not take effect, rollout still paused", func(t *testing.T) {
+		rendered := RenderReleaseCommandAlreadyHandled(ReleaseCommandAlreadyHandledData{
+			ApplyID:     "apply_abc123",
+			Environment: "staging",
+			ApplyState:  "paused",
+			Paused:      true,
+		})
+		assert.Contains(t, rendered, "it did not take effect. The rollout is still paused. To try again, comment `schemabot release apply_abc123 -e staging`.")
 		assert.NotContains(t, rendered, "Requested by")
+	})
+
+	t.Run("did not take effect, rollout still paused, tenanted deployment", func(t *testing.T) {
+		rendered := RenderReleaseCommandAlreadyHandled(ReleaseCommandAlreadyHandledData{
+			ApplyID:     "apply_abc123",
+			Environment: "staging",
+			Tenant:      "alpha",
+			ApplyState:  "paused",
+			Paused:      true,
+		})
+		assert.Contains(t, rendered, "comment `schemabot release apply_abc123 -e staging --tenant alpha`", "the retry carries the tenant flag the deployment requires")
+	})
+
+	t.Run("did not take effect, rollout no longer paused", func(t *testing.T) {
+		rendered := RenderReleaseCommandAlreadyHandled(ReleaseCommandAlreadyHandledData{
+			ApplyID:     "apply_abc123",
+			Environment: "staging",
+			ApplyState:  "stopped",
+			Terminal:    true,
+		})
+		assert.Contains(t, rendered, "it did not take effect. The schema change is now `stopped`, so release no longer applies to it")
+		assert.NotContains(t, rendered, "schemabot release", "a retry would be refused for a rollout that is not paused")
 	})
 }
 
