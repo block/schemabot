@@ -144,6 +144,9 @@ type nativeApply struct {
 	// enumTypeCreate marks the CREATE TYPE ... AS ENUM of a type the schema
 	// lacked when the plan was made.
 	enumTypeCreate bool
+	// newObjectSet marks a set of new enum types and tables created in one
+	// transaction.
+	newObjectSet bool
 	// dropped is the plan's record of the live object the statement drops,
 	// which the apply checks before dropping it: under the table's lock, or
 	// for an index drop, right before the concurrent drop.
@@ -409,6 +412,15 @@ func validateOptimisticShape(req *engine.ApplyRequest, tc engine.TableChange) (n
 	}
 	if req.Options["defer_cutover"] == "true" {
 		return nativeApply{}, fmt.Errorf("apply PostgreSQL table %q: deferred cutover is unsupported", tc.Table)
+	}
+	// A set of new objects names its types and tables together, so it is
+	// admitted before the single-table shapes, which refuse it.
+	set, isSet, err := newObjectSetForApply(req, tc)
+	if err != nil {
+		return nativeApply{}, err
+	}
+	if isSet {
+		return set, nil
 	}
 	// The same tier derivation runs again inside the background apply; this
 	// synchronous check exists so a statement shape the native-safe path
@@ -2748,6 +2760,9 @@ func executeOptimistic(ctx context.Context, conn targetConn, change nativeApply,
 	if change.enumTypeCreate {
 		return executeEnumTypeCreate(ctx, pool, change, tableOwner)
 	}
+	if change.newObjectSet {
+		return executeNewObjectSet(ctx, pool, change, tracker, tableOwner)
+	}
 	if change.droppedTable != "" {
 		return executeTableDrop(ctx, pool, change, tracker, logger)
 	}
@@ -3053,29 +3068,14 @@ func applyTablePreflightLimit(change nativeApply, tableSizeLimit int64) int64 {
 // it bounds rewrites of existing data, and a table that does not exist yet
 // has none.
 func executeCreate(ctx context.Context, pool *pgxpool.Pool, change nativeApply, statements []string, tracker *progress.Tracker, tableOwner string) error {
-	// The planned statements arrive schema-qualified; the desired-schema
-	// contract wants the unqualified form and the executor pins the schema
-	// from the absence proof instead.
-	unqualified := make([]string, len(statements))
-	for i, statement := range statements {
-		var err error
-		unqualified[i], err = pgstatement.Qualify(statement, "")
-		if err != nil {
-			return fmt.Errorf("render planned create statement %d for table %q in unqualified form: %w", i+1, change.table, err)
-		}
-	}
-	desired, err := pgstatement.ParseDesired(strings.Join(unqualified, ";\n"))
+	desired, err := plannedDesiredTable(change.table, statements, change.extensionSchemas)
 	if err != nil {
-		return fmt.Errorf("parse planned CREATE TABLE for table %q: %w", change.table, err)
+		return err
 	}
 	// The plan resolved the file's unqualified names against the target's
 	// extension schemas, so the create resolves them against the same ones.
 	if err := confirmExtensionSchemasUnchanged(ctx, pool, change.namespace, change.table, change.extensionSchemas); err != nil {
 		return fmt.Errorf("create table %q: %w", change.table, err)
-	}
-	desired, err = desired.WithExtensionSchemas(change.extensionSchemas...)
-	if err != nil {
-		return fmt.Errorf("create table %q: resolve against extension schemas %v: %w", change.table, change.extensionSchemas, err)
 	}
 	role, err := preflight.CheckCreatePrivilegesAs(ctx, pool, change.namespace, tableOwner)
 	if err != nil {
