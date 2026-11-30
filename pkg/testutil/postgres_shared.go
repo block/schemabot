@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/block/spirit/pkg/utils"
 	"github.com/jackc/pgx/v5"
@@ -23,6 +24,9 @@ var sharedPostgres struct {
 	// inUse is held by the test using the server, from StartSharedPostgres
 	// until that test's cleanup has dropped what it created.
 	inUse sync.Mutex
+	// holderMu guards holder, which a caller that fails to take inUse reads
+	// while the test holding it may be setting it.
+	holderMu sync.Mutex
 	// holder names the test holding inUse, for the error a second caller gets.
 	holder string
 
@@ -48,9 +52,9 @@ func StartSharedPostgres(t *testing.T, database string) (string, *sql.DB) {
 	t.Helper()
 	if !sharedPostgres.inUse.TryLock() {
 		require.FailNowf(t, "shared PostgreSQL server in use",
-			"%s holds the shared PostgreSQL server; tests that use it must not run in parallel or nest", sharedPostgres.holder)
+			"%s holds the shared PostgreSQL server; tests that use it must not run in parallel or nest", sharedPostgresHolder())
 	}
-	sharedPostgres.holder = t.Name()
+	setSharedPostgresHolder(t.Name())
 	locked := true
 	defer func() {
 		// A setup failure ends the test before its cleanup owns the lock.
@@ -90,6 +94,20 @@ func StartSharedPostgres(t *testing.T, database string) (string, *sql.DB) {
 	t.Cleanup(func() { utils.CloseAndLog(db) })
 	require.NoError(t, db.PingContext(t.Context()))
 	return dsn, db
+}
+
+// sharedPostgresHolder names the test holding the shared server.
+func sharedPostgresHolder() string {
+	sharedPostgres.holderMu.Lock()
+	defer sharedPostgres.holderMu.Unlock()
+	return sharedPostgres.holder
+}
+
+// setSharedPostgresHolder records the test that took the shared server.
+func setSharedPostgresHolder(name string) {
+	sharedPostgres.holderMu.Lock()
+	defer sharedPostgres.holderMu.Unlock()
+	sharedPostgres.holder = name
 }
 
 // StopSharedPostgres stops the shared server, if a test started it.
@@ -138,12 +156,19 @@ func sharedPostgresServer(t *testing.T) string {
 	return dsn
 }
 
+// sharedPostgresResetTimeout bounds the cleanup that resets the shared server
+// after a test.
+const sharedPostgresResetTimeout = 30 * time.Second
+
 // resetSharedPostgres drops the test's database, which ends its sessions and
 // takes every object and database privilege in it along, then drops the
 // roles the test created.
 func resetSharedPostgres(admin *sql.DB, quotedDatabase string, rolesBefore []string) error {
-	// The test's context is already cancelled when cleanup runs.
-	ctx := context.Background()
+	// The test's context is already cancelled when cleanup runs. The bound
+	// keeps an unresponsive server from holding the shared server, and with
+	// it the rest of the package, until the test binary's timeout.
+	ctx, cancel := context.WithTimeout(context.Background(), sharedPostgresResetTimeout)
+	defer cancel()
 	if _, err := admin.ExecContext(ctx, "DROP DATABASE IF EXISTS "+quotedDatabase+" WITH (FORCE)"); err != nil {
 		return fmt.Errorf("drop database %s: %w", quotedDatabase, err)
 	}
