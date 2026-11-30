@@ -218,7 +218,7 @@ func writeTargetDivergence(resp *apitypes.PullSchemaResponse) {
 		}
 		if len(parts) == 0 {
 			if holdsAny(target, resp.Namespaces) {
-				parts = append(parts, "same schema as "+baseline)
+				parts = append(parts, "same managed schema as "+baseline)
 			} else {
 				parts = append(parts, "holds none of the namespaces below")
 			}

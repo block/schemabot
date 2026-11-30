@@ -522,6 +522,17 @@ and a trigger's or rule's names its table. A namespace with none omits the
 field. A pull for one table leaves it out, since the objects belong to the
 namespace.
 
+Some of these objects are prerequisites of the pulled tables. A table whose
+column uses a domain, or whose default calls a function, fails to create in an
+empty database until that object exists, so create the listed objects before
+replaying the table's DDL.
+
+In an environment with several targets, each namespace's list comes from its
+baseline target, the one whose schema the pull prints. A view that exists only
+on another target is not listed. The comparison between targets covers the
+managed schema, tables and enum types, so a target reported as having the same
+managed schema can still hold different unmanaged objects.
+
 ```http
 POST /api/pull
 Content-Type: application/json
@@ -583,7 +594,7 @@ schemabot pull -d shop -e production
 
 ```sql
 -- Target `shop-001` — primary target, whose schema is below
--- Target `shop-002` — same schema as the primary target
+-- Target `shop-002` — same managed schema as the primary target
 -- Target `shop-003` — 2 tables differ from the primary target
 --   shop.audit_log: differs
 --   shop.order_events: missing
