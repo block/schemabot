@@ -20,6 +20,7 @@ import (
 	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/cmd/commands"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
+	"github.com/block/schemabot/pkg/localruntime"
 	"github.com/block/schemabot/pkg/ui"
 )
 
@@ -147,6 +148,11 @@ func main() {
 			if err != nil {
 				reportFailure(os.Stdout, jsonOutputRequested(ctx), "", err)
 				os.Exit(1)
+			}
+			if connection != nil && connection.EarlierBuild {
+				fmt.Fprint(os.Stderr, errorLine(templates.ANSIYellow, "Warning", fmt.Errorf(
+					"local runtime %s is still running an earlier SchemaBot build. Once no apply is running on it, run `%s`; the next command starts this build",
+					connection.ID, localruntime.StopCommand(cliname.Name(), connection.ID))))
 			}
 			if connection != nil {
 				localEndpoint = connection.Endpoint

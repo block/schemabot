@@ -294,6 +294,11 @@ func (cmd *InitCmd) importBaseline(ctx context.Context, manager localruntime.Man
 	startupCtx, cancelStartup := context.WithTimeout(ctx, 30*time.Second)
 	connection, err := manager.Ensure(startupCtx)
 	cancelStartup()
+	if earlier, ok := errors.AsType[*localruntime.EarlierBuildError](err); ok {
+		// init registers this build's configuration with the runtime, so it
+		// needs the runtime on this build rather than the earlier one.
+		return nil, fmt.Errorf("%w; once no apply is running on it, run `%s`, then run init again", err, localruntime.StopCommand(cliname.Name(), earlier.ID))
+	}
 	if err != nil {
 		return nil, err
 	}

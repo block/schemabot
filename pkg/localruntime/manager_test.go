@@ -201,7 +201,9 @@ func TestStartupDeadlinePreservesChild(t *testing.T) {
 
 // The child rejects unauthenticated control and stale process generations.
 // A crash releases the lifetime lock and permits a fresh, separately identified
-// process; changing the selected binary never restarts a live one.
+// process. Changing the selected binary never restarts a live one: a caller
+// that needs its own build is refused with the runtime's name, and an API
+// caller connects to the earlier build's runtime and is told so.
 func TestIdentityAndCrashRecovery(t *testing.T) {
 	manager := testManager(t, "ready")
 	ctx, cancel := context.WithTimeout(t.Context(), testDeadline)
@@ -225,7 +227,19 @@ func TestIdentityAndCrashRecovery(t *testing.T) {
 	changed := manager
 	changed.Binary = changedBinary
 	_, err = changed.Ensure(ctx)
-	require.ErrorContains(t, err, "different binary")
+	earlier, ok := errors.AsType[*EarlierBuildError](err)
+	require.True(t, ok, "a caller that needs its own build is refused: %v", err)
+	assert.Equal(t, filepath.Base(manager.Dir), earlier.ID)
+	assert.Equal(t, "schemabot local stop "+earlier.ID, StopCommand("schemabot", earlier.ID))
+	changed.AcceptEarlierBuild = true
+	reused, err := changed.Ensure(ctx)
+	require.NoError(t, err)
+	assert.True(t, reused.EarlierBuild, "the connection says the runtime runs an earlier build")
+	assert.Equal(t, connection.Generation, reused.Generation, "the earlier build's runtime is reused, not restarted")
+	assert.Equal(t, connection.Endpoint, reused.Endpoint)
+	current, err := manager.Ensure(ctx)
+	require.NoError(t, err)
+	assert.False(t, current.EarlierBuild)
 	same, err := manager.Status(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, connection.Generation, same.Generation)
