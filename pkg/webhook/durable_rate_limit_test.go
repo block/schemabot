@@ -83,6 +83,27 @@ func TestDurableWebhookDriverRetriesPrimaryRateLimitAtResetWithoutChargingAttemp
 	}
 }
 
+// A delivery the primary rate limit refused draws only its own 30 second
+// spread, whether it waits for the reset or backs off a reset it already
+// waited out, and never adds the quota reserve's minute on top of it.
+func TestPrimaryRateLimitRetryAtDrawsOnlyItsOwnSpread(t *testing.T) {
+	now := time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)
+	resetAt := now.Add(25 * time.Minute)
+	for _, resetWaitedOut := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reset waited out %t", resetWaitedOut), func(t *testing.T) {
+			var limits []time.Duration
+			h := &Handler{durableWebhookRetryJitterOverride: func(limit time.Duration) time.Duration {
+				limits = append(limits, limit)
+				return 0
+			}}
+
+			h.primaryRateLimitRetryAt(resetAt, now, resetWaitedOut)
+
+			assert.Equal(t, []time.Duration{30 * time.Second}, limits, "the jitter limits a primary rate limit retry draws")
+		})
+	}
+}
+
 // The wait is bounded by the same horizon as the quota reserve's: a reset
 // further out than GitHub's hourly window allows is a garbled reading, and one
 // that passed after the delivery became due is retried after the short floor

@@ -4582,7 +4582,7 @@ SchemaBot cannot determine whether this PR contains managed schema changes: the 
 
 Plan failed
 
-SchemaBot is holding back its remaining GitHub API quota for check runs, so it did not read this PR's schema files. It will retry when the quota resets at 15:05 UTC.
+SchemaBot is holding back its remaining GitHub API quota for check runs, so it did not read this PR's schema files. It will retry after the quota resets at 15:05 UTC.
 
 **When the check has to be re-run**
 
