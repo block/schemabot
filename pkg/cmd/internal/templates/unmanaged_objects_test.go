@@ -73,3 +73,26 @@ func TestWritePullSchema_NamesUnmanagedObjects(t *testing.T) {
 	})
 	assert.NotContains(t, out, "Not in the output")
 }
+
+// An object name can hold a carriage return, which ends a SQL comment just as
+// a newline does. The name's every line stays commented, so replaying the
+// pull output never runs text from a catalog name.
+func TestWritePullSchema_KeepsAnObjectNameInsideTheComment(t *testing.T) {
+	setColors(t, false)
+	out := captureStdout(t, func() {
+		WritePullSchema(&apitypes.PullSchemaResponse{
+			Database:   "orders-db",
+			Type:       "postgres",
+			TableCount: 1,
+			Namespaces: map[string]*apitypes.PulledNamespace{
+				"app": {
+					Tables:           map[string]string{"orders": "CREATE TABLE orders (id bigint NOT NULL);\n"},
+					UnmanagedObjects: []apitypes.UnmanagedObject{{Kind: "view", Name: "report\rSELECT 123; --"}},
+				},
+			},
+		})
+	})
+
+	assert.Contains(t, out, "--   1 view: report\n--   SELECT 123; --\n")
+	assert.NotContains(t, out, "\r")
+}

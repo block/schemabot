@@ -520,9 +520,11 @@ func jsonKeyFollows(doc string, end int) bool {
 
 // writeCommented prints content with every line prefixed as a SQL comment, so
 // multi-line values (e.g. lint messages) never break the executable-SQL
-// contract of the DDL rendering.
+// contract of the DDL rendering. A bare carriage return ends a SQL comment
+// too, so it starts a new commented line rather than passing through.
 func writeCommented(content string) {
 	content = strings.ReplaceAll(content, "\r\n", "\n")
+	content = strings.ReplaceAll(content, "\r", "\n")
 	content = strings.TrimRight(content, "\n")
 	for line := range strings.SplitSeq(content, "\n") {
 		fmt.Println("--   " + line)
