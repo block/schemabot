@@ -322,13 +322,15 @@ func TestQuotaReserveRetryAt(t *testing.T) {
 }
 
 // Forty auto-plans for one installation that the quota reserve refused until
-// the same reset are each retried at a different time within the minute after
-// the reset, so they do not all replay their reads in the same second.
+// the same reset are retried across the minute after the reset, so they do not
+// all replay their reads in the same second. Retry times are counted by whole
+// second, the grain at which a burst spends the quota: the jitter is random,
+// so two deliveries may share a second, but most land in seconds of their own.
 func TestDurableWebhookDriverSpreadsQuotaReserveRetriesAfterTheReset(t *testing.T) {
 	const deliveries = 40
 	resetAt := time.Now().Add(40 * time.Minute).Truncate(time.Second)
 	jitter := seededJitter()
-	retryTimes := make(map[time.Time]bool, deliveries)
+	retrySeconds := make(map[time.Time]int, deliveries)
 	for i := range deliveries {
 		event := durablePullRequestEvent(t)
 		event.DeliveryID = fmt.Sprintf("delivery-burst-%d", i)
@@ -345,9 +347,12 @@ func TestDurableWebhookDriverSpreadsQuotaReserveRetriesAfterTheReset(t *testing.
 		require.NotNil(t, failure.retryAfter)
 		assert.False(t, failure.retryAfter.Before(resetAt), "delivery %d retries at %s, before the reset %s", i, failure.retryAfter, resetAt)
 		assert.False(t, failure.retryAfter.After(resetAt.Add(quotaReserveRetryJitter)), "delivery %d retries at %s, more than the jitter after the reset %s", i, failure.retryAfter, resetAt)
-		retryTimes[*failure.retryAfter] = true
+		retrySeconds[failure.retryAfter.Truncate(time.Second)]++
 	}
-	assert.Len(t, retryTimes, deliveries, "every refused delivery retries at its own time")
+	// A burst that all retries within a few seconds of the reset fills a few
+	// buckets; forty draws over sixty seconds fill about thirty.
+	assert.GreaterOrEqual(t, len(retrySeconds), deliveries/2,
+		"the refused deliveries retry in %d distinct seconds, so they still replay in a burst: %v", len(retrySeconds), retrySeconds)
 }
 
 // A refused delivery whose reset has passed is retried after the floor plus
