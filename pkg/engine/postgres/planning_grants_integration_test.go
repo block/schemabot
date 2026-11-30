@@ -82,7 +82,9 @@ func TestEnginePlanRefusesARoleWithoutCreateOnTheDatabase(t *testing.T) {
 // The app's tables in schema app belong to app_owner, and SchemaBot connects
 // as sb_dep with no table_owner set. A plan that creates a table warns that
 // sb_dep will own it and names table_owner: app_owner, since the app's grants
-// follow app_owner and would not reach the new table. With table_owner set,
+// follow app_owner and would not reach the new table. A new table declared
+// with row security, which plans as one row security operation, warns the
+// same way. With table_owner set,
 // or for the first table in a schema, the plan carries no such warning.
 func TestEnginePlanWarnsWhenANewTablesOwnerDiffersFromItsNeighbors(t *testing.T) {
 	dsn, db := testutil.StartPostgres(t, "owner_warning_test")
@@ -102,15 +104,17 @@ func TestEnginePlanWarnsWhenANewTablesOwnerDiffersFromItsNeighbors(t *testing.T)
 	require.NoError(t, err)
 	engineDSN.User = url.UserPassword("sb_dep", "sb_dep")
 	const items = "CREATE TABLE items (id bigint PRIMARY KEY)"
-	files := map[string]map[string]string{
-		"app":   {"orders.sql": "CREATE TABLE orders (id bigint PRIMARY KEY)", "items.sql": items},
-		"fresh": {"items.sql": items},
-	}
-	ownerWarnings := func(t *testing.T, e *Engine, namespace string) []engine.LintViolation {
+	const itemsWithRowSecurity = items + ";\nALTER TABLE items ENABLE ROW LEVEL SECURITY"
+	orders := "CREATE TABLE orders (id bigint PRIMARY KEY)"
+	ownerWarnings := func(t *testing.T, e *Engine, namespace, itemsFile string) []engine.LintViolation {
 		t.Helper()
+		files := map[string]string{"items.sql": itemsFile}
+		if namespace == "app" {
+			files["orders.sql"] = orders
+		}
 		result, err := e.Plan(t.Context(), &engine.PlanRequest{
 			Database:    "owner_warning_test",
-			SchemaFiles: schema.SchemaFiles{namespace: {Files: files[namespace]}},
+			SchemaFiles: schema.SchemaFiles{namespace: {Files: files}},
 			Credentials: &engine.Credentials{DSN: engineDSN.String()},
 		})
 		require.NoError(t, err)
@@ -127,12 +131,17 @@ func TestEnginePlanWarnsWhenANewTablesOwnerDiffersFromItsNeighbors(t *testing.T)
 		return warnings
 	}
 
-	warnings := ownerWarnings(t, New(), "app")
-	require.Len(t, warnings, 1)
-	assert.Equal(t, "items", warnings[0].Table)
-	assert.Equal(t, "warning", warnings[0].Severity)
-	assert.Equal(t, `Table "items" will be owned by "sb_dep", the role SchemaBot connects as, but the other tables in schema "app" are owned by "app_owner". Set table_owner to "app_owner" so the app can use the new table`, warnings[0].Message)
+	const want = `Table "items" will be owned by "sb_dep", the role SchemaBot connects as, but the other tables in schema "app" are owned by "app_owner". Set table_owner to "app_owner" so the app can use the new table`
+	for name, itemsFile := range map[string]string{"plain table": items, "table with row security": itemsWithRowSecurity} {
+		t.Run(name, func(t *testing.T) {
+			warnings := ownerWarnings(t, New(), "app", itemsFile)
+			require.Len(t, warnings, 1)
+			assert.Equal(t, "items", warnings[0].Table)
+			assert.Equal(t, "warning", warnings[0].Severity)
+			assert.Equal(t, want, warnings[0].Message)
 
-	assert.Empty(t, ownerWarnings(t, New().WithTableOwner("app_owner"), "app"), "a configured owner is deliberate")
-	assert.Empty(t, ownerWarnings(t, New(), "fresh"), "the first table in a schema has no neighbors")
+			assert.Empty(t, ownerWarnings(t, New().WithTableOwner("app_owner"), "app", itemsFile), "a configured owner is deliberate")
+			assert.Empty(t, ownerWarnings(t, New(), "fresh", itemsFile), "the first table in a schema has no neighbors")
+		})
+	}
 }

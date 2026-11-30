@@ -11,6 +11,7 @@ import (
 	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/engine"
 )
 
@@ -29,17 +30,39 @@ const linterTableOwner = "table_owner"
 // The create check already ran for the plan, so a missing grant is reported
 // there; here it only means there is no owner to compare.
 func tableOwnerWarnings(ctx context.Context, pool *pgxpool.Pool, database string, report pgplan.Report, changes []engine.TableChange, tableOwner string) ([]engine.LintViolation, error) {
-	if tableOwner != "" || !isGreenfieldTable(report) || !hasExecutableChanges(changes) {
+	if !isGreenfieldTable(report) {
 		return nil, nil
 	}
-	role, err := preflight.CheckCreatePrivileges(ctx, pool, report.Schema)
+	return newTableOwnerWarnings(ctx, pool, database, report.Schema, report.Table, changes, tableOwner)
+}
+
+// rowSecurityCreateOwnerWarnings is tableOwnerWarnings for a file that
+// declares row security and is planned as one row security operation: the
+// operation creates the table when its change is a CREATE TABLE.
+func rowSecurityCreateOwnerWarnings(ctx context.Context, pool *pgxpool.Pool, database, schema, table string, changes []engine.TableChange, tableOwner string) ([]engine.LintViolation, error) {
+	creates := slices.ContainsFunc(changes, func(change engine.TableChange) bool {
+		return change.Operation == ddl.StatementCreateTable
+	})
+	if !creates {
+		return nil, nil
+	}
+	return newTableOwnerWarnings(ctx, pool, database, schema, table, changes, tableOwner)
+}
+
+// newTableOwnerWarnings compares the owner a new table will get with the
+// owners of the schema's other tables.
+func newTableOwnerWarnings(ctx context.Context, pool *pgxpool.Pool, database, schema, table string, changes []engine.TableChange, tableOwner string) ([]engine.LintViolation, error) {
+	if tableOwner != "" || !hasExecutableChanges(changes) {
+		return nil, nil
+	}
+	role, err := preflight.CheckCreatePrivileges(ctx, pool, schema)
 	if _, ok := errors.AsType[*preflight.PrivilegeError](err); ok {
 		slog.Debug("PostgreSQL table owner warning skipped: the create check refused the role, and the plan names the grant",
-			"database", database, "namespace", report.Schema, "table", report.Table)
+			"database", database, "namespace", schema, "table", table)
 		return nil, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("read owners of the tables in schema %q: %w", report.Schema, err)
+		return nil, fmt.Errorf("read owners of the tables in schema %q: %w", schema, err)
 	}
 	owners := role.SchemaTableOwners()
 	if len(owners) == 0 || slices.Contains(owners, role.Owner()) {
@@ -50,11 +73,11 @@ func tableOwnerWarnings(ctx context.Context, pool *pgxpool.Pool, database string
 		suggestion = findingName(owners[0])
 	}
 	return []engine.LintViolation{{
-		Table:    report.Table,
+		Table:    table,
 		Linter:   linterTableOwner,
 		Severity: "warning",
 		Message: fmt.Sprintf("Table %s will be owned by %s, the role SchemaBot connects as, but the other tables in schema %s are owned by %s. Set table_owner to %s so the app can use the new table",
-			findingName(report.Table), findingName(role.Owner()), findingName(report.Schema), quotedOwners(owners), suggestion),
+			findingName(table), findingName(role.Owner()), findingName(schema), quotedOwners(owners), suggestion),
 	}}, nil
 }
 
