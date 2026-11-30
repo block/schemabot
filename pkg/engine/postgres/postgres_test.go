@@ -2272,6 +2272,30 @@ func TestExecutionVerdictNamesTheObjectsThatBlockAColumnChange(t *testing.T) {
 			want: `statement for table "orders" is refused: it drops a column that triggers "audit" ON "public"."orders", "stamp" ON "public"."orders" read; first change the triggers outside SchemaBot so they no longer read the column, then plan again`,
 		},
 		{
+			name: "a rule on a dropped column",
+			decision: planner.Decision{Reason: planner.ReasonDependentRule, Kind: pgstatement.OpDropColumn, DependentFix: planner.DependentFixRewriteDependents,
+				DependentRules: []string{`"soft_delete" ON "public"."orders"`}},
+			want: `statement for table "orders" is refused: it drops a column that rule "soft_delete" ON "public"."orders" reads; first change the rule outside SchemaBot so it no longer reads the column, then plan again`,
+		},
+		{
+			name: "a rule on a type change that runs in place",
+			decision: planner.Decision{Reason: planner.ReasonDependentRule, Kind: pgstatement.OpAlterColumnType, DependentFix: planner.DependentFixRecreateAroundChange,
+				DependentRules: []string{`"soft_delete" ON "public"."orders"`}},
+			want: `statement for table "orders" is refused: it changes the type of a column that rule "soft_delete" ON "public"."orders" reads, which SchemaBot cannot run yet; the change does not rewrite the table, so outside SchemaBot, through a separately reviewed process, drop the rule, change the column, and recreate it in one transaction, which never leaves the table without it, then plan again`,
+		},
+		{
+			name: "a policy, a trigger, and a rule on a dropped column",
+			decision: planner.Decision{Reason: planner.ReasonDependentPolicy, Kind: pgstatement.OpDropColumn, DependentFix: planner.DependentFixRewriteDependents,
+				DependentPolicies: []string{`"owner_only" ON "public"."orders"`}, DependentTriggers: []string{`"audit" ON "public"."orders"`}, DependentRules: []string{`"soft_delete" ON "public"."orders"`}},
+			want: `statement for table "orders" is refused: it drops a column that row security policy "owner_only" ON "public"."orders", trigger "audit" ON "public"."orders", and rule "soft_delete" ON "public"."orders" read; first change the policy in the schema file that declares it, the trigger outside SchemaBot, and the rule outside SchemaBot so they no longer read the column, then plan again`,
+		},
+		{
+			name: "a view and a rule over a retype that rewrites the table",
+			decision: planner.Decision{Reason: planner.ReasonDependentView, Kind: pgstatement.OpAlterColumnType, DependentFix: planner.DependentFixExpandContract,
+				DependentViews: []string{`"public"."order_remarks"`}, DependentRules: []string{`"soft_delete" ON "public"."orders"`}},
+			want: `statement for table "orders" is refused: it changes the type of a column that view "public"."order_remarks" and rule "soft_delete" ON "public"."orders" read and rewrites the table, which SchemaBot cannot run yet; add a column of the new type, have the application write to both while you backfill it, change the rule and the view outside SchemaBot to read the new column, move the application's reads to it, and drop the old column once unused, each as its own change; change the view in one transaction, dropping and recreating it and restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults, then plan again`,
+		},
+		{
 			name: "a policy and a trigger on a dropped column",
 			decision: planner.Decision{Reason: planner.ReasonDependentPolicy, Kind: pgstatement.OpDropColumn, DependentFix: planner.DependentFixRewriteDependents,
 				DependentPolicies: []string{`"owner_only" ON "public"."orders"`}, DependentTriggers: []string{`"audit" ON "public"."orders"`}},

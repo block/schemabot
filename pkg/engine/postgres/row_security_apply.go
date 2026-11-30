@@ -215,7 +215,6 @@ var rowSecurityShapePhrases = []struct {
 	shape  error
 	phrase string
 }{
-	{schemadiff.ErrUnrenderableDefault, "it has a column whose default draws from a sequence other than the one a serial column declares"},
 	{schemadiff.ErrMultipleOwnedSequences, "it has a column whose default uses more than one sequence the column owns"},
 	{schemadiff.ErrUnrenderablePartition, "it is a partition of a partitioned table"},
 	{schemadiff.ErrUnrenderableInheritance, "it uses table inheritance"},
