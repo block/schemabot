@@ -7,6 +7,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/block/schemabot/pkg/cmd/client"
 )
 
 // init names its profile in schemabot.yaml without disturbing the rest of a
@@ -145,6 +147,23 @@ func TestRecordInitProfileReplacesTheFileWhole(t *testing.T) {
 }
 
 // useCLIProfiles gives the test a home whose CLI configuration is config.
+// A reused sample whose schemabot.yaml cannot be rewritten still has its
+// profile saved, so the --profile the error tells the operator to pass works.
+func TestInitSaveProfileRegistersBeforeAFailedWrite(t *testing.T) {
+	useCLIProfiles(t, "profiles: {}\n")
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "schemabot.yaml"), []byte("database: shop\ntype: postgres\n"), 0600))
+	require.NoError(t, os.Chmod(root, 0500))
+	t.Cleanup(func() { _ = os.Chmod(root, 0700) })
+
+	cmd := &InitCmd{Sample: true, ReuseSchema: true, Runtime: "local"}
+	_, err := cmd.saveProfile(root, "schemabot-sample-example")
+	require.ErrorContains(t, err, "pass --profile schemabot-sample-example to plan and apply")
+	cfg, err := client.LoadConfig()
+	require.NoError(t, err)
+	assert.Contains(t, cfg.Profiles, "schemabot-sample-example", "the profile the error names is saved")
+}
+
 func useCLIProfiles(t *testing.T, config string) {
 	t.Helper()
 	home := t.TempDir()

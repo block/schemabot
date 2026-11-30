@@ -130,13 +130,6 @@ func main() {
 	cli.Commit = commit
 	cli.Date = date
 
-	// Authenticate every API request with the resolved Bearer token, renewing an
-	// expired cached token first. Empty when no token is configured, which is
-	// correct against a server with auth off.
-	// Bound the resolution so a slow or unreachable issuer during a token refresh
-	// can't hang the CLI at startup. Cancel as soon as it returns rather than via
-	// defer, since the os.Exit below would skip a deferred cancel.
-	// Hosting a local runtime does not use a remote profile or its credentials.
 	// A plan or apply takes its profile from its directory's schemabot.yaml
 	// before any of that resolves, so the runtime, the token, and the
 	// endpoint all belong to the same profile.
@@ -144,6 +137,7 @@ func main() {
 		reportFailure(os.Stdout, jsonOutputRequested(ctx), templates.ANSIRed, err)
 		os.Exit(1)
 	}
+	// Hosting a local runtime does not use a remote profile or its credentials.
 	var localEndpoint string
 	if !strings.HasPrefix(ctx.Command(), "local ") && ctx.Command() != "init" {
 		if usesLocalRuntime(ctx.Command(), &cli) {
@@ -160,6 +154,12 @@ func main() {
 				cli.Token = connection.Token
 			}
 		}
+		// Authenticate every API request with the resolved Bearer token, renewing an
+		// expired cached token first. Empty when no token is configured, which is
+		// correct against a server with auth off.
+		// Bound the resolution so a slow or unreachable issuer during a token refresh
+		// can't hang the CLI at startup. Cancel as soon as it returns rather than via
+		// defer, since the os.Exit below would skip a deferred cancel.
 		authCtx, cancelAuth := context.WithTimeout(context.Background(), 30*time.Second)
 		token, err := client.ResolveBearerToken(authCtx, cli.Token, cli.Endpoint, cli.Profile)
 		cancelAuth()
@@ -305,7 +305,6 @@ func writeJSONError(w io.Writer, err error) {
 	}
 }
 
-// Only commands that use the schema API may implicitly start a selected runtime.
 // selectProfileAndRoute selects the profile a plan or apply takes from its
 // directory's schemabot.yaml, then records the routing flags. Recording them
 // after the selection gives hints such as progress or unlock the project's
@@ -336,6 +335,7 @@ func projectSchemaDir(command string, cli *CLI) (string, bool) {
 	}
 }
 
+// Only commands that use the schema API may implicitly start a selected runtime.
 func usesLocalRuntime(command string, cli *CLI) bool {
 	parts := strings.Fields(command)
 	if len(parts) == 0 {

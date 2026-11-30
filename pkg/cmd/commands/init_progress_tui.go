@@ -177,9 +177,9 @@ func runInitProgressProgram(ctx context.Context, initialize initProgressSetup, n
 
 // initCompletion prints the next command with only the flags it needs: the
 // profile is named when the CLI would not resolve to it on its own.
-func initCompletion(result *initResult, environment, defaultProfile, invocation string) string {
+func initCompletion(result *initResult, environment, nextPlanProfile, invocation string) string {
 	next := fmt.Sprintf("%s plan -s %s -e %s", invocation, initShellArg(result.SchemaDir), initShellArg(environment))
-	if result.Profile != defaultProfile {
+	if result.Profile != nextPlanProfile {
 		next += " --profile " + initShellArg(result.Profile)
 	}
 	if initManagesNoTable(result) {

@@ -359,16 +359,29 @@ func (cmd *InitCmd) importBaseline(ctx context.Context, manager localruntime.Man
 	}
 	// A reused directory is published only when it matches the verified
 	// import exactly, so its config gains the profile after publication.
-	var previousProfile string
-	if cmd.ReuseSchema {
-		if previousProfile, err = cmd.recordProfile(root, profile); err != nil {
-			return nil, fmt.Errorf("verified schema is available at %s, but schemabot.yaml could not name profile %s; pass --profile %s to plan and apply: %w", root, profile, profile, err)
-		}
-	}
-	if _, err := client.RegisterLocalProfile(profile, cmd.Runtime); err != nil {
-		return nil, fmt.Errorf("verified schema is available at %s, but the profile could not be saved; rerun with the same inputs: %w", root, err)
+	previousProfile, err := cmd.saveProfile(root, profile)
+	if err != nil {
+		return nil, err
 	}
 	return &initResult{Database: cmd.Database, Environment: cmd.Environment, Profile: profile, SchemaDir: root, PlanID: baseline.PlanID, Tables: pulled.TableCount, Verified: true, SkippedTables: initSkippedTables(skipped), LeftOutIndexes: initLeftOutIndexes(pulled), PreviousProfile: previousProfile}, nil
+}
+
+// saveProfile registers profile in the CLI configuration, then, for a reused
+// directory, names it in root's schemabot.yaml. The profile is saved first,
+// so the --profile a failed write names already exists. previous is the
+// profile a reused file named before.
+func (cmd *InitCmd) saveProfile(root, profile string) (previous string, err error) {
+	if _, err := client.RegisterLocalProfile(profile, cmd.Runtime); err != nil {
+		return "", fmt.Errorf("verified schema is available at %s, but the profile could not be saved; rerun with the same inputs: %w", root, err)
+	}
+	if !cmd.ReuseSchema {
+		return "", nil
+	}
+	previous, err = cmd.recordProfile(root, profile)
+	if err != nil {
+		return "", fmt.Errorf("verified schema is available at %s, but schemabot.yaml could not name profile %s; pass --profile %s to plan and apply: %w", root, profile, profile, err)
+	}
+	return previous, nil
 }
 
 // recordProfile names profile in dir's schemabot.yaml for a sample project and

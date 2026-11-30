@@ -272,35 +272,55 @@ func (g *Globals) SelectProjectProfile(schemaDir string) error {
 // reports whether schemabot.yaml picked it. A profile schemabot.yaml names
 // that the CLI configuration does not have is an error, never a fall back to
 // another profile: the default profile may reach a different database than
-// the one the directory was set up for.
+// the one the directory was set up for. An explicit --endpoint or
+// SCHEMABOT_ENDPOINT already names the server, so the missing profile is not
+// needed and the command runs against that endpoint; a profile's token is
+// never sent to an endpoint override.
 func (g *Globals) applyProjectProfile(cfg *CLIConfig) (bool, error) {
 	if g.ProfileFromProject {
 		return true, nil
 	}
 	name, fromConfig := projectProfile(g.Profile, cfg)
 	if fromConfig {
-		if err := requireProjectProfile(name, cfg); err != nil {
+		found, err := hasProjectProfile(name, cfg)
+		if err != nil {
 			return false, err
+		}
+		if !found {
+			if explicitEndpoint(g.Endpoint) {
+				return false, nil
+			}
+			return false, missingProjectProfileError(name, cfg)
 		}
 	}
 	g.Profile, g.ProfileFromProject = name, fromConfig
 	return fromConfig, nil
 }
 
-// requireProjectProfile fails when the CLI configuration has no profile with
-// the name schemabot.yaml gives. The key is written for a sample project, which
-// belongs to the machine that ran its sample, so a copy of the directory on
-// another machine names a profile that machine does not have. The fix names
-// the project's engine, since init --sample sets up MySQL unless told
-// otherwise and refuses a directory set up for another engine.
-func requireProjectProfile(name string, project *CLIConfig) error {
+// explicitEndpoint reports whether the operator named the server with
+// --endpoint or SCHEMABOT_ENDPOINT, either of which wins over every profile.
+func explicitEndpoint(flag string) bool {
+	return flag != "" || os.Getenv("SCHEMABOT_ENDPOINT") != ""
+}
+
+// hasProjectProfile reports whether the CLI configuration has a profile with
+// the name schemabot.yaml gives.
+func hasProjectProfile(name string, project *CLIConfig) (bool, error) {
 	cfg, err := client.LoadConfig()
 	if err != nil {
-		return fmt.Errorf("load the CLI configuration to find profile %q named by %s: %w", name, projectConfigPath(project.SchemaDir), err)
+		return false, fmt.Errorf("load the CLI configuration to find profile %q named by %s: %w", name, projectConfigPath(project.SchemaDir), err)
 	}
-	if _, ok := cfg.Profiles[name]; ok {
-		return nil
-	}
+	_, ok := cfg.Profiles[name]
+	return ok, nil
+}
+
+// missingProjectProfileError is the error for a profile schemabot.yaml names
+// that the CLI configuration does not have. The key is written for a sample
+// project, which belongs to the machine that ran its sample, so a copy of the
+// directory on another machine names a profile that machine does not have.
+// The fix names the project's engine, since init --sample sets up MySQL
+// unless told otherwise and refuses a directory set up for another engine.
+func missingProjectProfileError(name string, project *CLIConfig) error {
 	return fmt.Errorf("%s names profile %q, which is not in your CLI configuration. Pass --profile to use one you have, or rerun `%s` to set up the sample here", projectConfigPath(project.SchemaDir), name, sampleInitCommand(project))
 }
 

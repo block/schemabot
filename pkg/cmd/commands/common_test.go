@@ -369,6 +369,33 @@ func TestApplyProjectProfileFailsClosedForAProfileThisMachineLacks(t *testing.T)
 	assert.Equal(t, "petstore", fromEnv.Profile)
 }
 
+// An explicit --endpoint or SCHEMABOT_ENDPOINT names the server, so a
+// schemabot.yaml profile this machine lacks does not stop the command, and the
+// missing profile is not selected. A profile the machine has is still
+// selected.
+func TestApplyProjectProfileLetsAnExplicitEndpointPastAMissingProfile(t *testing.T) {
+	useCLIProfiles(t, "default_profile: petstore\nprofiles:\n  petstore:\n    endpoint: http://localhost:13370\n")
+	t.Setenv("SCHEMABOT_ENDPOINT", "")
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "schemabot.yaml"), []byte("database: shop\ntype: postgres\nprofile: schemabot-sample-other\n"), 0600))
+	cfg, err := LoadCLIConfig(dir)
+	require.NoError(t, err)
+
+	flagged := &Globals{Endpoint: "http://localhost:14000"}
+	fromProject, err := flagged.applyProjectProfile(cfg)
+	require.NoError(t, err)
+	assert.False(t, fromProject)
+	assert.Empty(t, flagged.Profile, "the missing profile is not selected")
+	assert.False(t, flagged.ProfileFromProject)
+
+	t.Setenv("SCHEMABOT_ENDPOINT", "http://localhost:14000")
+	fromEnv := &Globals{}
+	fromProject, err = fromEnv.applyProjectProfile(cfg)
+	require.NoError(t, err)
+	assert.False(t, fromProject)
+	assert.Empty(t, fromEnv.Profile)
+}
+
 // A profile the directory names and the CLI configuration has is selected,
 // ahead of the configured default.
 func TestApplyProjectProfileSelectsANamedProfileThisMachineHas(t *testing.T) {

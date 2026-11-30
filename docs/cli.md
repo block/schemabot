@@ -98,7 +98,8 @@ machine that runs its sample. When the key selects a profile other than your def
 `plan` and `apply` name it above their output. If your CLI configuration has no profile
 by that name, as on another machine, they stop and ask you to pass `--profile` or to
 rerun `init --sample` in that directory. They never fall back to the default profile,
-which may reach another database.
+which may reach another database. An explicit `--endpoint` or `SCHEMABOT_ENDPOINT`
+already names the server, so they run against it without the missing profile.
 
 ### Save your endpoint
 

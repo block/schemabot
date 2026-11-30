@@ -14,7 +14,8 @@ import (
 // recordInitProfile names profile in dir's schemabot.yaml, so plan and apply
 // in that directory reach the database init set up without --profile. The
 // file is edited as a YAML document rather than re-encoded from CLIConfig, so
-// a reused config keeps its comments, key order and every other setting.
+// a reused config keeps its comments, key order and every other setting;
+// re-encoding normalises indentation and quoting and drops blank lines.
 // previous is the profile the file named before, when it named a different
 // one, so init can say it replaced it.
 func recordInitProfile(dir, profile string) (previous string, err error) {
