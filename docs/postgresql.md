@@ -73,7 +73,7 @@ early release.
   `--allow-unsafe`. See [Foreign keys](#foreign-keys).
 - Dropping a table whose schema file was deleted, after you approve the drop
   with `--allow-unsafe`. See [Tables with no schema file](#tables-with-no-schema-file).
-- Adding labels to an existing enum type. See [Enum types](#enum-types).
+- Creating an enum type, and adding labels to an existing one. See [Enum types](#enum-types).
 - Row-level security policies on an existing table, or on a new table.
 - `schemabot init` and `schemabot pull` for an existing database.
 - PostgreSQL as the database that stores SchemaBot's own state.
@@ -85,7 +85,7 @@ early release.
 | Rewriting a table, such as changing a column's type | Blocked. It needs pg-sprite's copy-and-swap, which is still in preview |
 | `ALTER TABLE` on a table larger than the size limit, unless it only changes the catalog | Blocked, for the same reason |
 | Dropping a foreign key a schema file cannot declare, or one the plan would drop before its replacement is in place | Blocked. See [Foreign keys](#foreign-keys) |
-| Creating an enum type, or removing or reordering its labels | Blocked |
+| Removing or reordering an enum type's labels | Blocked |
 | `stop`, `start`, `cutover`, deferred cutover, `revert`, `skip-revert` | Not available. `cancel` is, within the limits in [Control operations](#control-operations). See [Unsupported workflow features](#unsupported-workflow-features) |
 | Some changes to a partitioned table's parent | Refused when the apply runs. See [Partitioned tables](#partitioned-tables) |
 | Row-level security changes and structural changes to one existing table in the same plan | Blocked. See [Row-level security](#row-level-security) |
@@ -214,7 +214,7 @@ If your tables belong to a dedicated owner role, read
 | Changing an index's definition | Replaced in three steps: the new definition is built concurrently as `<name>_new`, the old index is dropped, and the new one takes its name. The old index keeps serving until the new one is valid. The drop needs `--allow-unsafe`. See [Changing an index](#changing-an-index) |
 | Changing a constraint's definition | Replaced so the old rule keeps enforcing until the new one is in place. A primary key or unique constraint builds its new index concurrently, then swaps it in. A `CHECK` or foreign key is swapped to the new rule `NOT VALID`, then validated. The swap needs `--allow-unsafe`. See [Changing a constraint](#changing-a-constraint) |
 | A new table, with its indexes | Runs together: the table, then its indexes, built without `CONCURRENTLY` because nothing reads the table yet. See [Greenfield tables](#greenfield-tables) |
-| A new label on an existing enum type | Runs as `ALTER TYPE ... ADD VALUE`, one label per step, before the table changes. Creating a type or removing a label fails the plan. See [Enum types](#enum-types) |
+| A new enum type, or a new label on an existing one | A new type runs as one `CREATE TYPE ... AS ENUM`. Each new label runs as `ALTER TYPE ... ADD VALUE`, one per step. Both run before the table changes. A table that uses a new type is refused until the type is applied. Removing a label fails the plan. See [Enum types](#enum-types) |
 | Row-level security policies on an existing table | Run in one transaction, after you explicitly approve them, because they change who can read rows. See [Row-level security](#row-level-security) |
 | A new table with row-level security | Runs in one transaction: the table, its RLS setting, and its policies, so the table never exists without them. It holds no rows, so it needs no approval. See [Row-level security](#row-level-security) |
 | Adding a foreign key | Runs in two steps: `ADD CONSTRAINT ... NOT VALID`, then `VALIDATE CONSTRAINT`, which checks existing rows while writes continue. See [Foreign keys](#foreign-keys) |
@@ -773,11 +773,24 @@ The plan compares the file with the live type of that name:
 
 | The file | Plan |
 |---|---|
+| Declares a type the schema does not have | One `CREATE TYPE ... AS ENUM` with the file's labels in order |
 | Lists every label the type has | No change |
 | Lists a label the type does not have | One `ALTER TYPE ... ADD VALUE` per label, placed `BEFORE` the next live label when the file lists it ahead of one |
 | Leaves out a live label, or reorders labels | Fails. PostgreSQL cannot drop or move a label. Keep the label in the file, or rename it with `ALTER TYPE ... RENAME VALUE` |
-| Declares a type that does not exist, or a name that holds another kind of type | Fails. Create the type outside SchemaBot |
+| Declares a name that holds another kind of type | Fails. A plan never replaces a type |
 | Declares a type that another file in the namespace also declares | Fails |
+
+**How a type is created.** The create runs before the namespace's table
+changes and locks no table. It runs as `table_owner` when one is set, as a
+new table does, and as the connected role otherwise. That role owns the type
+and needs `CREATE` on the schema. Without it the plan blocks the step and
+names the grant, and the apply checks again before it creates the type.
+
+**Apply a new type before the tables that use it.** A plan that creates a
+type refuses each table that uses it, and names the type to apply first. The
+apply commits each change on its own, so a table that failed after the type's
+create would leave the type behind. Once the type is applied, the table plans
+in the next change.
 
 **How labels are added.** Each label is its own step, committed before the
 next one starts. Label steps run before the namespace's table changes and lock
@@ -792,12 +805,20 @@ plan adds the label. Apply the label first, then the table change.
 **If the type changed after the plan,** the step is refused, names the labels
 involved, and asks you to plan again. Nothing is added. This covers another
 change adding the same label, renaming or removing the label the step places
-it next to, or the type's name now pointing to a different type.
+it next to, or the type's name now pointing to a different type. A create is
+refused the same way when another change took the type's name first, and
+nothing is created.
 
 An enum type is not a table, so it never counts as an undeclared table to
 drop.
 
 ### Extension schemas
+
+SchemaBot does not install extensions or create schemas, and a file that
+declares either is refused. Install the extension on the database outside
+SchemaBot and leave its `CREATE EXTENSION` out of the file. Once it is
+installed, a table can use its types, functions and operator classes, such as
+`citext` or `gin_trgm_ops`.
 
 Many databases install their extensions in a schema of their own and put it on
 the search path, as in `search_path = "$user", public, extensions`. A table
@@ -829,7 +850,7 @@ A plan is blocked when any of its statements cannot run as native DDL. That
 covers changes that need a copy of the table, changes pg-sprite refuses, and
 verdicts SchemaBot does not recognize. A native statement is also blocked when
 it is not an `ALTER TABLE`, `CREATE TABLE`, `CREATE INDEX`, or the `DROP TABLE`
-of a table with no schema file. Enum labels are checked separately; see
+of a table with no schema file. Enum types are checked separately; see
 [Enum types](#enum-types), and for table drops see
 [Tables with no schema file](#tables-with-no-schema-file).
 

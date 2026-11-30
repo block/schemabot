@@ -137,6 +137,9 @@ type nativeApply struct {
 	concurrentIndex  bool
 	partitionedIndex bool
 	enumValueAdd     bool
+	// enumTypeCreate marks the CREATE TYPE ... AS ENUM of a type the schema
+	// lacked when the plan was made.
+	enumTypeCreate bool
 	// dropped is the plan's record of the live object the statement drops,
 	// which the apply checks before dropping it: under the table's lock, or
 	// for an index drop, right before the concurrent drop.
@@ -419,16 +422,16 @@ func validateOptimisticShape(req *engine.ApplyRequest, tc engine.TableChange) (n
 	if isTableDrop {
 		return drop, nil
 	}
-	// A label addition to an enum type is the one shape that names a type
-	// rather than a table, so it is admitted on its own terms before the
-	// table privilege tiers, which have no rung for it.
-	enumStatement, enumValueAdd, err := isEnumValueAdd(statements)
+	// An enum type step, a label addition or the type's create, is the one
+	// shape that names a type rather than a table, so it is admitted on its
+	// own terms before the table privilege tiers, which have no rung for it.
+	enumStatement, enumStep, err := enumTypeStep(statements)
 	if err != nil {
 		slog.Warn("PostgreSQL apply admission rejected planned DDL", "database", req.Database, "table", tc.Table, "error", err)
 		return nativeApply{}, fmt.Errorf("apply PostgreSQL table %q: planned statement could not be classified", tc.Table)
 	}
-	if enumValueAdd {
-		return validateEnumValueAdd(req, tc, enumStatement)
+	if enumStep {
+		return validateEnumTypeStep(req, tc, enumStatement)
 	}
 	if _, err := preflight.RequiredTier(statements); err != nil {
 		return nativeApply{}, fmt.Errorf("apply PostgreSQL table %q: SchemaBot's PostgreSQL support does not execute this statement shape yet", tc.Table)
@@ -2127,6 +2130,12 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		return &refusal{reason: "planned-object-drift",
 			cause:  fmt.Sprintf("the enum type the planned statement for %s names is a different type than the one checked", quotedTable(table)),
 			remedy: replanRemedy}, true
+	case executor.CodeEnumTypeCreateMismatch:
+		// The CREATE TYPE did not create the type, labels and owner the
+		// engine checked, and rolled back with nothing created.
+		// enumTypeRefusal decides on the typed error first and names the
+		// type; this arm keeps the switch total.
+		return enumTypeCreateMismatchRefusal(table), true
 	case executor.CodeEnumLabelExists, executor.CodeEnumNeighborMissing:
 		// The enum type gained the label the ADD VALUE adds, or lost the
 		// label it is placed next to, after planning, and nothing was added.
@@ -2192,7 +2201,8 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		executor.CodePartitionedForeignKeyUnsettled, executor.CodePartitionedForeignKeyLeafChanged,
 		executor.CodeDetachInterrupted, executor.CodeAttachPartitionParentChanged, executor.CodeAttachPartitionNotReady,
 		executor.CodeSlotLagExceeded, executor.CodeTableLockHeld, executor.CodeExecutionFailed:
-		// Operational outcomes: a bounded lock race, the caller's own
+		// Operational outcomes: a bounded lock race, another session holding
+		// the table's lock until its own work on the table ends, the caller's own
 		// context ending or an external stop, an invalid-index state a retry
 		// recovers or an operator clears or waits out, a partitioned index,
 		// key, or foreign key build that a rerun resumes, a concurrent detach that running the
@@ -2595,6 +2605,9 @@ func executeOptimistic(ctx context.Context, conn targetConn, change nativeApply,
 	}
 	if change.enumValueAdd {
 		return executeEnumValueAdd(ctx, pool, change)
+	}
+	if change.enumTypeCreate {
+		return executeEnumTypeCreate(ctx, pool, change, tableOwner)
 	}
 	if change.droppedTable != "" {
 		return executeTableDrop(ctx, pool, change, tracker, logger)

@@ -414,8 +414,8 @@ func TestEngineApplyEnumLabelRefusedWithoutOwnership(t *testing.T) {
 }
 
 // A types file the live type cannot converge onto has no plan that reaches
-// it: PostgreSQL cannot drop or move an enum label, and a plan never creates
-// or replaces a type. Each case fails the plan with an error naming the
+// it: PostgreSQL cannot drop or move an enum label, and a plan never
+// replaces a type. Each case fails the plan with an error naming the
 // schema file, the type, and what blocks it, and returns no partial plan,
 // not even the labels it could add.
 func TestEnginePlanEnumTypeFileRefusals(t *testing.T) {
@@ -449,14 +449,6 @@ func TestEnginePlanEnumTypeFileRefusals(t *testing.T) {
 				"orders.sql":       ordersTableFile,
 			},
 			reason: "enum type public.order_status sorts its labels as ('new', 'shipped'), and the file lists them as ('shipped', 'new')",
-		},
-		{
-			name:     "missing type",
-			database: "plan_enum_missing_test",
-			files: map[string]string{
-				"order_status.sql": `CREATE TYPE order_status AS ENUM ('new', 'shipped');`,
-			},
-			reason: "enum type public.order_status does not exist, and a plan never creates a type",
 		},
 		{
 			name:     "name held by a composite type",
@@ -514,4 +506,142 @@ func TestEnginePlanEnumTypeFileDeclarations(t *testing.T) {
 		})
 		require.EqualError(t, err, `plan PostgreSQL namespace "public": enum type "order_status" is declared by both schema files "order_status.sql" and "order_status_v2.sql". Declare each type in exactly one schema file`)
 	})
+}
+
+// A types file for a type the schema lacks plans one CREATE TYPE that lists
+// the file's labels in declared order. The apply creates the type, owned by
+// the role that ran it, and a fresh plan is empty.
+func TestEngineApplyEnumTypeFileCreatesAMissingType(t *testing.T) {
+	const database = "apply_enum_create_test"
+	dsn, db := testutil.StartPostgres(t, database)
+	files := schema.SchemaFiles{"public": {Files: map[string]string{
+		"order_status.sql": `CREATE TYPE order_status AS ENUM ('new', 'paid', 'shipped');`,
+	}}}
+	eng := New()
+	plan, err := eng.Plan(t.Context(), &engine.PlanRequest{Database: database, SchemaFiles: files, Credentials: &engine.Credentials{DSN: dsn}})
+	require.NoError(t, err)
+	require.Len(t, plan.Changes, 1)
+	assert.Equal(t, []engine.TableChange{{
+		Table:     "order_status",
+		Operation: ddl.StatementCreateType,
+		DDL:       "CREATE TYPE public.order_status AS ENUM ('new', 'paid', 'shipped')",
+	}}, plan.Changes[0].TableChanges)
+
+	outcomes := applyPlannedSteps(t, eng, dsn, plan)
+	require.Len(t, outcomes, 1)
+	assert.Equal(t, engine.StateCompleted, outcomes[0].State, outcomes[0].ErrorMessage)
+	assert.Equal(t, []string{"new", "paid", "shipped"}, liveLabels(t, db))
+
+	replan, err := eng.Plan(t.Context(), &engine.PlanRequest{Database: database, SchemaFiles: files, Credentials: &engine.Credentials{DSN: dsn}})
+	require.NoError(t, err)
+	assert.True(t, replan.NoChanges, "the created type matches the file, got %+v", replan.Changes)
+}
+
+// An engine role that may not create in the schema cannot create the type,
+// so the plan blocks the create and names the grant that fixes it, rather
+// than offer a step the apply would refuse.
+func TestEnginePlanEnumTypeCreateBlockedWithoutCreateAccess(t *testing.T) {
+	const database = "plan_enum_create_access_test"
+	dsn, db := testutil.StartPostgres(t, database)
+	_, err := db.ExecContext(t.Context(), `
+		REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+		CREATE ROLE planner LOGIN PASSWORD 'planner';
+		GRANT CONNECT ON DATABASE `+database+` TO planner;
+		GRANT USAGE ON SCHEMA public TO planner`)
+	require.NoError(t, err)
+
+	result, err := New().Plan(t.Context(), &engine.PlanRequest{
+		Database: database,
+		SchemaFiles: schema.SchemaFiles{"public": {Files: map[string]string{
+			"order_status.sql": `CREATE TYPE order_status AS ENUM ('new', 'shipped');`,
+		}}},
+		Credentials: &engine.Credentials{DSN: dsnAs(t, dsn, "planner", "planner")},
+	})
+	require.NoError(t, err)
+	require.Len(t, result.Changes, 1)
+	require.Len(t, result.Changes[0].TableChanges, 1)
+	change := result.Changes[0].TableChanges[0]
+	assert.Equal(t, ddl.StatementCreateType, change.Operation)
+	assert.Equal(t, engine.ExecutionModeBlocked, change.ExecutionMode)
+	assert.Contains(t, change.ModeReason, `the engine role lacks access to create enum type "order_status"`)
+	assert.Contains(t, change.ModeReason, `GRANT CREATE ON SCHEMA "public" TO "planner"`)
+}
+
+// Another change can create the type between the plan and the apply. The
+// apply proves the name is free in the session that executes, so it refuses
+// the create without touching the type the other change made, and tells the
+// operator to re-plan.
+func TestEngineApplyEnumTypeCreateRefusedWhenTheNameIsTaken(t *testing.T) {
+	const database = "apply_enum_create_taken_test"
+	dsn, db := testutil.StartPostgres(t, database)
+	files := schema.SchemaFiles{"public": {Files: map[string]string{
+		"order_status.sql": `CREATE TYPE order_status AS ENUM ('new', 'shipped');`,
+	}}}
+	eng := New()
+	plan, err := eng.Plan(t.Context(), &engine.PlanRequest{Database: database, SchemaFiles: files, Credentials: &engine.Credentials{DSN: dsn}})
+	require.NoError(t, err)
+	require.Len(t, plan.Changes, 1)
+	_, err = db.ExecContext(t.Context(), `CREATE TYPE public.order_status AS ENUM ('draft')`)
+	require.NoError(t, err)
+
+	outcomes := applyPlannedSteps(t, eng, dsn, plan)
+	require.Len(t, outcomes, 1)
+	refused := outcomes[0]
+	assert.Equal(t, engine.StateFailed, refused.State)
+	assert.Equal(t, "refused", refused.Metadata["phase"])
+	assert.False(t, refused.Retryable, "running the same create again meets the same occupied name")
+	assert.Contains(t, refused.ErrorMessage, `another type or a table took the name of enum type "order_status" after planning; re-plan`)
+	assert.Equal(t, []string{"draft"}, liveLabels(t, db))
+}
+
+// A change that creates an enum type and tables that use it is refused, one
+// line per table, naming the type and saying to apply it first: the apply
+// commits each change on its own, so a table that failed after the type's
+// create would leave the type behind. A table that does not use the type
+// plans as usual and does not appear. A file that also declares row security
+// is refused the same way.
+func TestEnginePlanRefusesTablesThatUseATypeTheSameChangeCreates(t *testing.T) {
+	_, err := planEnumFilesAgainst(t, "plan_enum_new_type_tables_test", `CREATE TABLE public.customers (id bigint PRIMARY KEY)`, map[string]string{
+		"customers.sql": `CREATE TABLE customers (
+    id bigint PRIMARY KEY,
+    last_status order_status
+);`,
+		"notes.sql":        `CREATE TABLE notes (id bigint PRIMARY KEY, body text);`,
+		"order_status.sql": `CREATE TYPE order_status AS ENUM ('new', 'shipped');`,
+		"orders.sql": ordersTableFile + `
+ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+CREATE POLICY orders_read ON orders FOR SELECT USING (true);`,
+	})
+	require.Error(t, err)
+	var refused *engine.PlanRefusedError
+	require.ErrorAs(t, err, &refused)
+	assert.Equal(t, "`customers` uses the enum `order_status`, which this change also creates. Apply `order_status` first, then this table.\n"+
+		"`orders` uses the enum `order_status`, which this change also creates. Apply `order_status` first, then this table.", err.Error())
+}
+
+// The type on its own plans and applies, and the table that uses it then
+// plans in the next change.
+func TestEngineApplyCreatesATypeThenATableThatUsesIt(t *testing.T) {
+	const database = "apply_enum_type_then_table_test"
+	dsn, db := testutil.StartPostgres(t, database)
+	eng := New()
+	typeFile := map[string]string{"order_status.sql": `CREATE TYPE order_status AS ENUM ('new', 'shipped');`}
+	plan, err := eng.Plan(t.Context(), &engine.PlanRequest{Database: database, SchemaFiles: schema.SchemaFiles{"public": {Files: typeFile}}, Credentials: &engine.Credentials{DSN: dsn}})
+	require.NoError(t, err)
+	outcomes := applyPlannedSteps(t, eng, dsn, plan)
+	require.Len(t, outcomes, 1)
+	assert.Equal(t, engine.StateCompleted, outcomes[0].State, outcomes[0].ErrorMessage)
+
+	typeFile["orders.sql"] = ordersTableFile
+	plan, err = eng.Plan(t.Context(), &engine.PlanRequest{Database: database, SchemaFiles: schema.SchemaFiles{"public": {Files: typeFile}}, Credentials: &engine.Credentials{DSN: dsn}})
+	require.NoError(t, err)
+	require.Len(t, plan.Changes, 1)
+	require.Len(t, plan.Changes[0].TableChanges, 1)
+	assert.Equal(t, "orders", plan.Changes[0].TableChanges[0].Table)
+	assert.Equal(t, ddl.StatementCreateTable, plan.Changes[0].TableChanges[0].Operation)
+	outcomes = applyPlannedSteps(t, eng, dsn, plan)
+	require.Len(t, outcomes, 1)
+	assert.Equal(t, engine.StateCompleted, outcomes[0].State, outcomes[0].ErrorMessage)
+	_, err = db.ExecContext(t.Context(), `INSERT INTO public.orders (id, status) VALUES (1, 'shipped')`)
+	require.NoError(t, err, "the table takes the type's labels")
 }
