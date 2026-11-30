@@ -124,6 +124,9 @@ if args.sample:
     steps = [('What would you like to try?', [(0.8, '\x1b[B'), (0.8, '\r')]), ('Choose your sample database', arrows + [(0.8, '\r')])]
 else:
     steps.insert(0, ('What would you like to try?', [(1.0, '\r')]))
+# init ends by offering to connect GitHub. The walkthrough declines, since
+# connecting opens a browser the recording cannot drive.
+steps.append(('Connect GitHub so SchemaBot plans every pull request?', [(1.5, 'n'), (0.8, '\r')]))
 pending = []
 frames = []
 text = ''
