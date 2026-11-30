@@ -1246,6 +1246,7 @@ applying the same plan again meets the same refusal.
 | The table is gone, or is no longer an ordinary or partitioned table | Refused |
 | The role lacks a privilege the statement needs | Refused before any DDL runs. The failure includes the `GRANT` that fixes it |
 | A statement waited past its 3-second lock budget | Retryable once the lock contention clears |
+| The server waits for synchronous standbys on every commit and fewer are connected than it needs, for a step whose lock blocks the table's reads | Retryable once the standbys return. The step does not run, because its commit would hold that lock until a standby confirms it. A role that cannot see whether its standbys are synchronous gets the same result until it is granted `pg_monitor` |
 | A statement ran past its 30-second budget | Refused. The statement is rolled back |
 | A `VALIDATE CONSTRAINT` ran past `postgres.validate_max_duration` | Refused. The constraint stays `NOT VALID` and checks new writes. Raise the setting, then apply again |
 | An apply ran past the 5-minute ceiling | Retryable |

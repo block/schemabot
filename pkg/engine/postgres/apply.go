@@ -2262,7 +2262,8 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		executor.CodePartitionedIndexUnsettled, executor.CodePartitionedKeyUnsettled,
 		executor.CodePartitionedForeignKeyUnsettled, executor.CodePartitionedForeignKeyLeafChanged,
 		executor.CodeDetachInterrupted, executor.CodeAttachPartitionParentChanged, executor.CodeAttachPartitionNotReady,
-		executor.CodeSlotLagExceeded, executor.CodeTableLockHeld, executor.CodeExecutionFailed:
+		executor.CodeSlotLagExceeded, executor.CodeTableLockHeld, executor.CodeSynchronousStandbyMissing,
+		executor.CodeExecutionFailed:
 		// Operational outcomes: a bounded lock race, another session holding
 		// the table's lock until its own work on the table ends, the caller's own
 		// context ending or an external stop, an invalid-index state a retry
@@ -2272,8 +2273,10 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		// under it or whose table is not yet ready, which a rerun brings up to
 		// the parent, a copy-and-swap run stopped at the
 		// slot lag ceiling that resumes once the lag drops, another session's
-		// work holding the table's lock until it ends, or a failure
-		// outside the typed set. A retry can succeed once conditions change, so
+		// work holding the table's lock until it ends, a step refused before
+		// its lock because the synchronous standbys its commit would wait for
+		// are missing, which clears when they return, or a failure outside
+		// the typed set. A retry can succeed once conditions change, so
 		// none is a permanent refusal.
 		return nil, true
 	}
