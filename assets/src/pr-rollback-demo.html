@@ -13,8 +13,8 @@
 // An index tried out in staging and taken back. The apply already ran; the
 // author rolls it back with the --allow-unsafe consent the rollback plan asks
 // for, the check blocks the merge because the pull request still adds the
-// index, and a commit that drops the index and adds a schemabot.yaml nonce, plus a plan,
-// clears it.
+// index, and a commit that drops the index from the schema files plus an
+// environment plan clears it.
 const S=COMMENTS.rollback,clamp=x=>Math.max(0,Math.min(1,x));
 const people={
  bot:{name:'schemabot',label:'bot',avatar:'<img class="av" src="../schemabot-avatar-200.png">'},
@@ -45,7 +45,7 @@ window.renderFrame=function(t,frameSeconds=1/12){
  document.getElementById('commit-count').textContent=commits;
  setHTML(document.getElementById('prmeta'),`<b>octocat</b> wants to merge ${commits} commit${commits>1?'s':''} into <code>main</code> from <code>try-order-status-index</code>`);
  setHTML(document.getElementById('footer'),'Illustrative workflow using rendered comment templates · '+(blocked?'staging no longer has the index, but the pull request still adds it':cleared?'the pull request matches staging again':'the index is live in staging'));
- const title=cleared?'Schema up to date':blocked?'1 apply pending':'All applies complete';
+ const title=cleared?'No schema files changed':blocked?'1 apply pending':'All applies complete';
  const engineRow=`<div class="check-entry"><span class="${blocked?'pending-icon':'ok'}">${blocked?pendingIcon:'✓'}</span><img src="../schemabot-avatar-200.png" width="20" height="20"><span>SchemaBot (staging)</span><span class="check-description">— ${title}</span><span class="required-badge">Required</span><span class="check-menu">···</span></div>`;
  const checkHeading=blocked?'Some checks haven’t completed yet':'All checks have passed';
  const checksBody=blocked?'<div class="check-group">1 pending check ⌄<span class="check-settings">⚙</span></div>':'<div class="check-group">2 successful checks ⌄</div>';

@@ -39,7 +39,7 @@ const scenarios=[
  {name:'rollback',page:'pr-rollback-demo.html',gif:'assets/pr-rollback-demo.gif',timing:freezeTiming,intro:0,length:30,
   checks:[[0,'#checks',['All applies complete']],[9,'#plan-body',['Schema Rollback Plan','DROP INDEX','--allow-unsafe']],
    [17,'#summary-body',['Rollback Complete','Rolled back successfully']],[17,'#checks',['1 apply pending','Merging is blocked']],
-   [27,'#noChanges-body',['No schema changes detected']],[28,'#checks',['Schema up to date','All checks have passed']]]},
+   [27,'#noChanges-body',['No Schema Files Changed','refreshed as passing']],[28,'#checks',['No schema files changed','All checks have passed']]]},
  {name:'stop',page:'pr-multi-target-stop-demo.html',gif:'assets/pr-multi-target-stop-demo.gif',timing:stopTiming,intro:0,length:32,
   checks:[[0,'#checks',['Apply in progress','Merging is blocked']],
    [10,'#stopped-body',['Schema Change Stopped','3 stopped','schemabot start apply-example-91 -e production']],

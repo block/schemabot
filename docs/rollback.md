@@ -25,7 +25,7 @@ and what to do with the pull request afterwards.
 | The pull request has merged | Open a new pull request with the inverse change. |
 | The apply is still running | `stop` or `cancel` it instead; see the [CLI guide](cli.md). |
 | A Vitess apply is still in its revert window | `schemabot revert <apply-id> -e <environment>`; see [Rollback and revert on Vitess](#rollback-and-revert-on-vitess). |
-| A later apply has completed on the same database and environment | Revert the change in the schema files and apply that, from a new pull request or from this one with the [nonce edit](#make-the-pull-request-match). |
+| A later apply has completed on the same database and environment | Revert the change in the schema files and apply that, from a new pull request, or from this one with a [nonce edit](pre-merge-workflow.md#reconciling-drift-with-a-nonce-edit) so the database is still planned. |
 | The apply ran on more than one target, or the environment now routes to more than one | Revert the change in the schema files and apply that, as in the row above. |
 
 ### When rollback helps
@@ -118,15 +118,14 @@ of check states.
 ### Make the pull request match
 
 1. Push a commit that removes the change from the schema files.
-2. If the pull request has no other change in the database's schema
-   directory, add or toggle a `# nonce` comment line in its `schemabot.yaml`
-   in the same commit. Without a change in the directory, SchemaBot has
-   nothing to plan for the database, and the plan answers with *Schema Change
-   Reconciliation Required* instead. See
-   [Reconciling drift with a nonce edit](pre-merge-workflow.md#reconciling-drift-with-a-nonce-edit).
-3. Comment `schemabot plan -e <environment> -d <database>`. That plan clears
-   the block once the files and the database match, and otherwise lists what
-   still differs.
+2. Comment `schemabot plan -e <environment>`. That plan clears the block once
+   the files and the database match, and otherwise lists what still differs.
+   When the pull request has no schema changes left, it says so and refreshes
+   the check as passing.
+
+Name the environment but not the database: a plan for one named database looks
+for that database's files in the pull request, and finds none once the change
+is gone.
 
 
 ## Roll back from the CLI
