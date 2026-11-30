@@ -267,7 +267,8 @@ schema files as written, a schema file does not parse, or the target refuses
 what planning needs, such as a PostgreSQL DSN that points at a
 transaction-mode connection pooler. The `error` names the remedy: usually a
 change to the files, sometimes a condition to wait for, such as a table to
-drop going quiet, and for a target refusal a change to the target's
+drop going quiet. For a target refusal it names the change the target needs:
+a grant SchemaBot's role lacks, such as `USAGE` on a schema, or a different
 connection. Follow it, then plan again; repeating the
 request before then gets the same answer. A `5xx` is a server fault, and a
 retry may succeed.

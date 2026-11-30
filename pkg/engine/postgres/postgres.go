@@ -412,7 +412,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 			if enumType, ok := file.EnumType(); ok {
 				changes, err := planEnumType(ctx, pool, req.Database, namespace, enumType, parser)
 				if err != nil {
-					return nil, plannerRefusal(fmt.Errorf("plan PostgreSQL schema in %q/%q: %w", namespace, filename, err))
+					return nil, plannerRefusal(namespace, filename, err)
 				}
 				enumChanges = append(enumChanges, changes...)
 				continue
@@ -431,7 +431,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 				// operation of its own.
 				tableReport, matched, err := planRowSecurityTableDefinition(ctx, pool, namespace, rowSecurity)
 				if err != nil {
-					return nil, plannerRefusal(fmt.Errorf("plan PostgreSQL schema in %q/%q: %w", namespace, filename, err))
+					return nil, plannerRefusal(namespace, filename, err)
 				}
 				if !matched {
 					rlsChanges, err := planRowSecurityOperation(ctx, pool, namespace, rowSecurity, tableOwner)
@@ -442,7 +442,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 						continue
 					}
 					if err != nil {
-						return nil, plannerRefusal(fmt.Errorf("plan PostgreSQL schema in %q/%q: %w", namespace, filename, err))
+						return nil, plannerRefusal(namespace, filename, err)
 					}
 					if err := recordExtensionSchemas(rlsChanges, extensions); err != nil {
 						return nil, fmt.Errorf("plan PostgreSQL schema in %q/%q: %w", namespace, filename, err)
@@ -466,7 +466,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 					declaredReferrers[referenced] = append(declaredReferrers[referenced], desired.Table())
 				}
 				if err := removedRowSecurity.check(ctx, desired.Table()); err != nil {
-					return nil, plannerRefusal(fmt.Errorf("plan PostgreSQL schema in %q/%q: %w", namespace, filename, err))
+					return nil, plannerRefusal(namespace, filename, err)
 				}
 				desired, err = desired.WithExtensionSchemas(extensions...)
 				if err != nil {
@@ -474,7 +474,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 				}
 				report, table, err = planPostgresDefinition(ctx, pool, namespace, desired, reach)
 				if err != nil {
-					return nil, plannerRefusal(fmt.Errorf("plan PostgreSQL schema in %q/%q: %w", namespace, filename, err))
+					return nil, plannerRefusal(namespace, filename, err)
 				}
 			}
 			desiredTables[table] = true
