@@ -194,6 +194,19 @@ func TestRenderReleaseCommandAcceptedAlreadyRequested(t *testing.T) {
 	assert.Contains(t, rendered, "Release was already requested")
 }
 
+// A re-send of a release command that already ran says so, and never promises
+// that the rollout will proceed.
+func TestRenderReleaseCommandAcceptedAlreadyHandled(t *testing.T) {
+	rendered := RenderReleaseCommandAccepted(ReleaseCommandAcceptedData{
+		ApplyID:     "apply_abc123",
+		Environment: "staging",
+		RequestedBy: "alice",
+		Status:      apitypes.ControlStatusAlreadyHandled,
+	})
+	assert.Contains(t, rendered, "This release command already ran, so SchemaBot did not release the rollout again.")
+	assert.NotContains(t, rendered, "will let the held deployments of this paused rollout proceed")
+}
+
 func TestRenderCutoverCommandAccepted(t *testing.T) {
 	rendered := RenderCutoverCommandAccepted(CutoverCommandAcceptedData{
 		ApplyID:     "apply_abc123",

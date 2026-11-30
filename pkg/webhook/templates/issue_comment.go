@@ -245,8 +245,11 @@ func RenderStartCommandAccepted(data StartCommandAcceptedData) string {
 // comment release command records a durable release latch for a paused rollout.
 func RenderReleaseCommandAccepted(data ReleaseCommandAcceptedData) string {
 	statusLine := "Release request accepted. SchemaBot will let the held deployments of this paused rollout proceed; status remains available from the PR progress comment or CLI."
-	if data.Status == apitypes.ControlStatusAlreadyRequested {
+	switch data.Status {
+	case apitypes.ControlStatusAlreadyRequested:
 		statusLine = "Release was already requested. SchemaBot keeps the existing release latch in place; the held deployments continue from where they were."
+	case apitypes.ControlStatusAlreadyHandled:
+		statusLine = "This release command already ran, so SchemaBot did not release the rollout again. Status remains available from the PR progress comment or CLI."
 	}
 
 	body := "## Release Request Accepted\n\n" +

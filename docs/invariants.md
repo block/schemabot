@@ -1525,8 +1525,8 @@ which answers them through the drive tail's own terminal sweep
 (`SettlePendingRequestsForTerminalApply`, `pkg/tern/control_requests.go`),
 the once-per-command recording of a command its caller can send more than once, which answers a
 re-send of a command that already settled instead of re-arming it (`RequestPendingCommand`,
-`pkg/storage/internal/sqlstore/control_requests.go`, reached from the release intake in
-`pkg/api/control_handlers.go` and the cutover intake in `pkg/tern/local_control.go`),
+`pkg/storage/internal/sqlstore/control_requests.go`, reached from the cutover intake in
+`pkg/tern/local_control.go`),
 and the cutover admission gate, which refuses a request against an apply already in a terminal
 state instead of recording it (`cutoverRequestReadiness`, `pkg/api/control_handlers.go`).
 

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"net/http"
 	"testing"
 
@@ -97,6 +98,7 @@ func TestExecuteReleaseForApply_RecordsEachCommandOnce(t *testing.T) {
 
 		resp, _, err := svc.executeReleaseForApply(t.Context(), pausedReleaseCommandApply(), "alice", command)
 		require.NoError(t, err)
+		assert.False(t, resp.Accepted, "a re-send of a failed release reads as the failure, not as a release that will proceed")
 		assert.Equal(t, apitypes.ControlStatusAlreadyHandled, resp.Status)
 		assert.Equal(t, "deployment eu-west is still failing", resp.ErrorMessage)
 		stored := storedReleaseCommand(t, control, 3)
@@ -123,6 +125,85 @@ func TestExecuteReleaseForApply_RecordsEachCommandOnce(t *testing.T) {
 		assert.Equal(t, apitypes.ControlStatusAlreadyHandled, resp.Status)
 		assert.Equal(t, storage.ControlRequestFailed, storedReleaseCommand(t, control, 3).Status)
 	})
+}
+
+// staleReleaseReadControlStore answers the first staleReads reads of an
+// apply's release request as if none existed, the way a read taken before
+// another pod's write does. Writes, and reads of other operations, see the
+// real row.
+type staleReleaseReadControlStore struct {
+	*memoryControlRequestStore
+	staleReads int
+}
+
+func (s *staleReleaseReadControlStore) GetByOperation(ctx context.Context, applyID int64, op storage.ControlOperation) (*storage.ApplyControlRequest, error) {
+	if op == storage.ControlOperationRelease && s.staleReads > 0 {
+		s.staleReads--
+		return nil, nil
+	}
+	return s.memoryControlRequestStore.GetByOperation(ctx, applyID, op)
+}
+
+// A release command can settle on another pod while a re-send of it is being
+// handled. Whichever read first sees the settled row answers the re-send with
+// its outcome: it is never reported as a fresh or repeated release, and the
+// stored row is left as the command settled it.
+func TestExecuteReleaseForApply_CommandSettlingDuringAReSendIsAnswered(t *testing.T) {
+	command := storage.NewControlCommandID(3, 1001)
+
+	t.Run("a release that completes before the latch read", func(t *testing.T) {
+		memory := &memoryControlRequestStore{}
+		control := &staleReleaseReadControlStore{memoryControlRequestStore: memory}
+		svc := newReleaseTestService(pauseRolloutOps(), control)
+		_, _, err := svc.executeReleaseForApply(t.Context(), pausedReleaseCommandApply(), "alice", command)
+		require.NoError(t, err)
+		require.NoError(t, memory.CompletePending(t.Context(), 3, storage.ControlOperationRelease))
+		completed := storedReleaseCommand(t, memory, 3)
+
+		control.staleReads = 1 // only the settled-command read is stale
+		resp, httpStatus, err := svc.executeReleaseForApply(t.Context(), pausedReleaseCommandApply(), "alice", command)
+		require.NoError(t, err)
+		assert.True(t, resp.Accepted)
+		assert.Equal(t, apitypes.ControlStatusAlreadyHandled, resp.Status, "not already_requested: the command already ran")
+		assert.Equal(t, http.StatusAccepted, httpStatus)
+		assert.Equal(t, completed.Revision, storedReleaseCommand(t, memory, 3).Revision)
+	})
+
+	t.Run("a release that fails before the write", func(t *testing.T) {
+		memory := &memoryControlRequestStore{}
+		control := &staleReleaseReadControlStore{memoryControlRequestStore: memory}
+		svc := newReleaseTestService(pauseRolloutOps(), control)
+		_, _, err := svc.executeReleaseForApply(t.Context(), pausedReleaseCommandApply(), "alice", command)
+		require.NoError(t, err)
+		require.NoError(t, memory.FailPending(t.Context(), 3, storage.ControlOperationRelease, "deployment eu-west is still failing"))
+		failed := storedReleaseCommand(t, memory, 3)
+
+		control.staleReads = 2 // the settled-command read and the latch read
+		resp, _, err := svc.executeReleaseForApply(t.Context(), pausedReleaseCommandApply(), "alice", command)
+		require.NoError(t, err)
+		assert.False(t, resp.Accepted)
+		assert.Equal(t, apitypes.ControlStatusAlreadyHandled, resp.Status)
+		assert.Equal(t, "deployment eu-west is still failing", resp.ErrorMessage)
+		stored := storedReleaseCommand(t, memory, 3)
+		assert.Equal(t, storage.ControlRequestFailed, stored.Status, "the failed release is not re-armed")
+		assert.Equal(t, failed.Revision, stored.Revision)
+	})
+}
+
+// A new release command is checked against the rollout's state like any
+// release: it records nothing for a rollout that is not paused.
+func TestExecuteReleaseForApply_NewCommandForARolloutNotPausedIsRefused(t *testing.T) {
+	control := &memoryControlRequestStore{}
+	svc := newReleaseTestService(pauseRolloutOps(), control)
+	running := pausedReleaseCommandApply()
+	running.State = state.Apply.Running
+
+	_, _, err := svc.executeReleaseForApply(t.Context(), running, "alice", storage.NewControlCommandID(3, 1001))
+	require.Error(t, err)
+	assert.Equal(t, http.StatusConflict, ControlOperationHTTPStatus(err))
+	stored, err := control.GetByOperation(t.Context(), 3, storage.ControlOperationRelease)
+	require.NoError(t, err)
+	assert.Nil(t, stored)
 }
 
 // createControlRequest tells a request it recorded, one already pending, and
