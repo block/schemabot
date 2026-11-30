@@ -37,7 +37,7 @@ const scenarios=[
  // A change tried out in staging and rolled back: the check blocks the merge
  // until a commit drops the change from the pull request and a plan agrees.
  {name:'rollback',page:'pr-rollback-demo.html',gif:'assets/pr-rollback-demo.gif',timing:freezeTiming,intro:0,length:30,
-  checks:[[0,'#checks',['All applies complete']],[9,'#plan-body',['Schema Rollback Plan','DROP INDEX','--allow-unsafe']],
+  checks:[[0,'#checks',['All applies complete']],[9,'#plan-body',['Schema Rollback Plan','DROP INDEX','--allow-unsafe']],[9,'#footer',['make idx_status invisible']],
    [17,'#summary-body',['Rollback Complete','Rolled back successfully']],[17,'#checks',['1 apply pending','Merging is blocked']],
    [27,'#noChanges-body',['No Schema Files Changed','refreshed as passing']],[28,'#checks',['No schema files changed','All checks have passed']]]},
  {name:'stop',page:'pr-multi-target-stop-demo.html',gif:'assets/pr-multi-target-stop-demo.gif',timing:stopTiming,intro:0,length:32,

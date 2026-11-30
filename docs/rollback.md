@@ -66,7 +66,9 @@ and you want it gone:
 │   ALTER TABLE `orders` DROP INDEX `idx_status` │
 │ takes the database lock, pins this plan        │
 └───────────────────────┬────────────────────────┘
-                        │ you review the plan
+                        │ you review the plan, make idx_status
+                        │ invisible, and check that queries still
+                        │ perform without it
                         ▼
 ┌────────────────────────────────────────────────┐
 │ schemabot rollback-confirm -e staging          │
@@ -83,7 +85,9 @@ and you want it gone:
 ```
 
 Dropping an index is an unsafe change, so this rollback needs `--allow-unsafe`,
-exactly as an apply would.
+exactly as an apply would. The plan also says what to check before you pass it:
+make the index invisible, and confirm that the application's queries still
+perform without it.
 
 The rollback plan covers every table that differs from the saved schema. If
 someone changed the database outside SchemaBot after the apply, that change
@@ -99,10 +103,12 @@ shows up in the rollback plan too, so read the plan before you confirm it.
    `schemabot rollback <apply-id> -e <environment>`. SchemaBot posts a
    *Schema Rollback Plan* comment with the DDL, takes the database lock, and
    pins that plan. Nothing runs yet, and the check doesn't change.
-3. **Confirm it.** Comment `schemabot rollback-confirm -e <environment>`. Add
-   `--allow-unsafe` when the plan lists unsafe changes, such as dropping a
-   table or an index the apply created. Progress comments follow, as they do
-   for an apply.
+3. **Confirm it.** First do what the plan's confirmation steps ask. For a
+   dropped index, make the index invisible and check that the application's
+   queries still perform without it. Then comment
+   `schemabot rollback-confirm -e <environment>`, adding `--allow-unsafe` when
+   the plan lists unsafe changes, such as dropping a table or an index the
+   apply created. Progress comments follow, as they do for an apply.
 4. **Make the pull request match.** The check now blocks the merge, because
    the pull request still asks for the change. See
    [Make the pull request match](#make-the-pull-request-match).
@@ -118,10 +124,16 @@ of check states.
 ### Make the pull request match
 
 1. Push a commit that removes the change from the schema files.
-2. Comment `schemabot plan -e <environment>`. That plan clears the block once
-   the files and the database match, and otherwise lists what still differs.
-   When the pull request has no schema changes left, it says so and refreshes
-   the check as passing.
+2. Comment `schemabot plan -e <environment>`. What it does depends on what the
+   pull request still changes:
+   - **Other schema files.** The plan compares them with the database. It
+     clears the block once they match, and otherwise lists what still differs.
+   - **No schema files.** The plan says so and refreshes the check as passing.
+     That check confirms only that the pull request no longer changes the
+     schema files. It compares nothing with the database. To confirm the
+     database matches the files, add a
+     [nonce edit](pre-merge-workflow.md#reconciling-drift-with-a-nonce-edit)
+     and plan again: an empty plan means they match.
 
 Name the environment but not the database: a plan for one named database looks
 for that database's files in the pull request, and finds none once the change

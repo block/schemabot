@@ -44,7 +44,7 @@ window.renderFrame=function(t,frameSeconds=1/12){
  const commits=t>=shownAt.commit?2:1;
  document.getElementById('commit-count').textContent=commits;
  setHTML(document.getElementById('prmeta'),`<b>octocat</b> wants to merge ${commits} commit${commits>1?'s':''} into <code>main</code> from <code>try-order-status-index</code>`);
- setHTML(document.getElementById('footer'),'Illustrative workflow using rendered comment templates · '+(blocked?'staging no longer has the index, but the pull request still adds it':cleared?'the pull request matches staging again':'the index is live in staging'));
+ setHTML(document.getElementById('footer'),'Illustrative workflow using rendered comment templates · '+(blocked?'staging no longer has the index, but the pull request still adds it':cleared?'the pull request no longer changes the schema files':t>=5&&t<13.5?'before confirming, make idx_status invisible and check that queries still perform':'the index is live in staging'));
  const title=cleared?'No schema files changed':blocked?'1 apply pending':'All applies complete';
  const engineRow=`<div class="check-entry"><span class="${blocked?'pending-icon':'ok'}">${blocked?pendingIcon:'✓'}</span><img src="../schemabot-avatar-200.png" width="20" height="20"><span>SchemaBot (staging)</span><span class="check-description">— ${title}</span><span class="required-badge">Required</span><span class="check-menu">···</span></div>`;
  const checkHeading=blocked?'Some checks haven’t completed yet':'All checks have passed';
