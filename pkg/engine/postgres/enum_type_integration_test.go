@@ -645,3 +645,45 @@ func TestEngineApplyCreatesATypeThenATableThatUsesIt(t *testing.T) {
 	_, err = db.ExecContext(t.Context(), `INSERT INTO public.orders (id, status) VALUES (1, 'shipped')`)
 	require.NoError(t, err, "the table takes the type's labels")
 }
+
+// A change declares a new enum type and a new table under the same name. The
+// table's row type would take that name, so the type's create would commit
+// and the table's create would then fail. The plan refuses the pair, naming
+// both files, and nothing reaches the database.
+func TestEnginePlanRefusesAnEnumTypeNamedLikeANewTable(t *testing.T) {
+	_, err := planEnumFilesAgainst(t, "plan_enum_type_table_name_test", "", map[string]string{
+		"status.sql":      `CREATE TABLE status (id bigint PRIMARY KEY);`,
+		"status_type.sql": `CREATE TYPE status AS ENUM ('new', 'shipped');`,
+	})
+	require.Error(t, err)
+	var refused *engine.PlanRefusedError
+	require.ErrorAs(t, err, &refused)
+	assert.Equal(t, "`status` is declared as an enum type in `status_type.sql` and as a table in `status.sql`. A table's row type takes its name, so the two cannot share it. Rename one of them.", err.Error())
+}
+
+// Schema public holds an enum type `order_status`, and a change to namespace
+// app declares a new `order_status` there. A table file in app that names
+// `order_status` unqualified was reviewed against the public type, but the
+// create runs first, so the table would bind to the new type instead. The plan
+// refuses the create.
+func TestEnginePlanRefusesAnEnumTypeThatShadowsAPublicType(t *testing.T) {
+	const database = "plan_enum_type_shadows_public_test"
+	dsn, db := testutil.StartSharedPostgres(t, database)
+	_, err := db.ExecContext(t.Context(), `
+		CREATE TYPE public.order_status AS ENUM ('new', 'shipped');
+		CREATE SCHEMA app`)
+	require.NoError(t, err)
+
+	_, err = New().Plan(t.Context(), &engine.PlanRequest{
+		Database: database,
+		SchemaFiles: schema.SchemaFiles{"app": {Files: map[string]string{
+			"order_status.sql": `CREATE TYPE order_status AS ENUM ('new', 'shipped', 'returned');`,
+			"orders.sql":       `CREATE TABLE orders (id bigint PRIMARY KEY, status order_status NOT NULL);`,
+		}}},
+		Credentials: &engine.Credentials{DSN: dsn},
+	})
+	require.Error(t, err)
+	var refused *engine.PlanRefusedError
+	require.ErrorAs(t, err, &refused)
+	assert.Equal(t, "`order_status` already names a type in schema `public`, which this namespace's files also resolve names against. Creating `app.order_status` would change which type `order_status` means in a table file. Rename the new type.", err.Error())
+}

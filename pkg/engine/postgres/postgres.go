@@ -413,6 +413,14 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		// creates. Each is fixed by applying the type first, so the plan
 		// lists them all.
 		var typeRefusals []error
+		// declaredTableFiles names the file that declares each table, so an
+		// enum type created under a table's name is refused naming both files.
+		declaredTableFiles := map[string]string{}
+		for _, filename := range files {
+			if _, ok := parsed[filename].EnumType(); !ok {
+				declaredTableFiles[parsed[filename].Table()] = filename
+			}
+		}
 		for _, filename := range files {
 			enumType, ok := parsed[filename].EnumType()
 			if !ok {
@@ -422,10 +430,13 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 			if err != nil {
 				return nil, plannerRefusal(namespace, filename, err)
 			}
-			enumChanges = append(enumChanges, changes...)
 			if createsEnumType(changes) {
+				if err := refuseNewEnumTypeName(ctx, pool, req.Database, namespace, filename, enumType.Name(), declaredTableFiles, unqualifiedNameSchemas(namespace, extensions)); err != nil {
+					return nil, err
+				}
 				newEnumTypes = append(newEnumTypes, enumType)
 			}
+			enumChanges = append(enumChanges, changes...)
 		}
 		for _, filename := range files {
 			file := parsed[filename]

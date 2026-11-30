@@ -779,6 +779,8 @@ The plan compares the file with the live type of that name:
 | Leaves out a live label, or reorders labels | Fails. PostgreSQL cannot drop or move a label. Keep the label in the file, or rename it with `ALTER TYPE ... RENAME VALUE` |
 | Declares a name that holds another kind of type | Fails. A plan never replaces a type |
 | Declares a type that another file in the namespace also declares | Fails |
+| Declares a new type under the name of a table another file declares | Fails, naming both files. A table's row type takes the table's name |
+| Declares a new type whose name a type in `public` or an extension schema already holds | Fails. The new type would change which type that name means in the namespace's table files. Rename the new type |
 
 **How a type is created.** The create runs before the namespace's table
 changes and locks no table. It runs as `table_owner` when one is set, as a
