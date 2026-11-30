@@ -40,11 +40,13 @@ makes it wrong. Don't release a lock to get a change in sooner.
 
 You have decided not to ship the change, or not as written.
 
-1. If an apply is still running, end it first with `cancel`, or with `stop`
-   where the engine supports it. A lock is never released while its apply is
-   running or stopped.
+1. If an apply is still running or stopped, comment
+   `schemabot cancel <apply-id> -e <environment>` on the PR and wait for the
+   apply to finish cancelling. Don't use `stop`: it pauses the apply, and a
+   paused apply keeps its lock, so the next steps can't release it.
 2. If the change already applied in an environment, roll it back while the PR
-   is still open: `schemabot rollback <apply-id> -e <environment>`, then
+   is still open, with these comments on the PR:
+   `schemabot rollback <apply-id> -e <environment>`, then
    `schemabot rollback-confirm -e <environment>`. Otherwise the database keeps
    a change the base branch doesn't have, and the next plan for that database
    includes undoing it. A rollback is a new schema change, so review its plan.
@@ -56,22 +58,29 @@ You have decided not to ship the change, or not as written.
 The holder can no longer finish the change: they are away, their CLI session is
 gone, or the work has moved to someone else.
 
-1. Ask the holder to release it. On their PR they comment `schemabot unlock`;
-   from their CLI they run `schemabot unlock -d <database>`.
-2. If they can't, someone with write access runs
-   `schemabot unlock -d <database> --force`. It shows who holds the lock and
-   since when, and asks you to answer `yes` first. This is an administrative
-   action, not a routine retry. A PR comment can never release another PR's
-   lock.
-3. Before applying anything, look at what the previous holder left behind:
-   `schemabot status` and the old PR's comments. Then plan again.
+1. Run `schemabot status` and settle any apply still running or stopped on the
+   database, with the holder if you can reach them. A CLI release does not
+   check for one, so releasing first can leave an apply running with no lock.
+2. Ask the holder to release the lock. On their PR they comment
+   `schemabot unlock`; from their CLI they run `schemabot unlock -d <database>`.
+3. If they can't, a SchemaBot administrator runs
+   `schemabot unlock -d <database> --force`. Access to a database is not
+   enough: forcing a release needs the server's admin access (see
+   [access rules](auth.md#what-read-and-write-access-include)). The command
+   shows who holds the lock and since when, and asks you to answer `yes` first.
+   This is an administrative action, not a routine retry. A PR comment can
+   never release another PR's lock.
+4. Before applying anything, read the old PR's comments to see what the
+   previous holder left behind. Then plan again.
 
 ## What unlock does not do
 
-- **It does not release a lock an apply still needs.** While an apply for the
-  database is running or stopped, `unlock` keeps the lock and names the apply.
-  Wait for it or cancel it if it is running; resume or cancel it if it is
-  stopped.
+- **On a PR, it does not release a lock an apply still needs.** While an apply
+  for the database is running or stopped, the `unlock` comment and closing the
+  PR both keep the lock, and the comment names the apply. Wait for it or cancel
+  it if it is running; resume or cancel it if it is stopped. The CLI's
+  `unlock` makes no such check, so run `schemabot status` and settle any apply
+  before you release a lock from the terminal.
 - **It does not pass the check.** If the PR still has unapplied schema changes,
   its SchemaBot check keeps blocking until the changes are applied or a new
   plan shows none.
