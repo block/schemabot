@@ -4900,7 +4900,19 @@ func writeMultiEnvFooter(sb *strings.Builder, data MultiEnvPlanCommentData) {
 			fmt.Fprintf(sb, glyph.Attention+" **%s** failed to plan. Resolve the error above and re-run:\n", capitalizeFirst(env))
 			fmt.Fprintf(sb, "```\n%s\n```\n", command("schemabot plan", env))
 		}
+		if anyEnvRefusedStatements(data, envsWithErrors) {
+			writeSchemaFileGuide(sb, data.DatabaseType)
+		}
 	}
+}
+
+// anyEnvRefusedStatements reports whether any of envs had its plan refused
+// over statements in the schema files, so the footer links the guide on what
+// a schema file holds once, however many environments it refused.
+func anyEnvRefusedStatements(data MultiEnvPlanCommentData, envs []string) bool {
+	return slices.ContainsFunc(envs, func(env string) bool {
+		return len(data.PlanProblems[env].Problems) > 0
+	})
 }
 
 // writeEnvApplyCommand writes one environment's apply command under the

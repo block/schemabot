@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 func refusedStatementsComment(problems map[string]RefusedStatements, errs map[string]string) string {
@@ -46,6 +47,41 @@ func TestRenderMultiEnvPlanListsRefusedStatements(t *testing.T) {
 	assert.Contains(t, comment, "⚠️ **Staging** plans once these statements change. Fix them in the schema files and push a commit.")
 	assert.NotContains(t, comment, "schemabot plan -e staging", "a re-run is refused the same way")
 	assert.NotContains(t, comment, "**Staging** failed to plan")
+}
+
+// A PostgreSQL plan refused over statements in its schema files links the
+// guide's section on what a schema file holds, once under the footer however
+// many environments refused statements, so the author reads every rule and its
+// fix in one place.
+func TestRenderMultiEnvPlanLinksTheSchemaFileGuideOnce(t *testing.T) {
+	trigger := RefusedStatements{Problems: []engine.PlanProblem{{File: "testapp/orders.sql", Line: 3, Message: "Triggers are not managed.", Statement: "CREATE TRIGGER t BEFORE UPDATE ON orders"}}}
+	comment := RenderMultiEnvPlanComment(MultiEnvPlanCommentData{
+		Database:     "testapp",
+		DatabaseType: "postgres",
+		Environments: []string{"staging", "production"},
+		Plans:        map[string]*PlanCommentData{},
+		Errors:       map[string]string{"staging": "refused", "production": "refused"},
+		PlanProblems: map[string]RefusedStatements{"staging": trigger, "production": trigger},
+	})
+
+	link := "📖 **Docs:** [What a schema file holds](" + ui.PostgresSchemaFileDocURL + ")\n"
+	assert.Equal(t, 1, strings.Count(comment, link))
+	assert.Greater(t, strings.Index(comment, link), strings.Index(comment, "⚠️ **Production** plans once these statements change."),
+		"the link follows the footer's push guidance")
+}
+
+// A plan that failed for a reason other than refused statements links no
+// schema file guide, since the files are not what needs to change.
+func TestRenderMultiEnvPlanLinksNoSchemaFileGuideForOtherFailures(t *testing.T) {
+	comment := RenderMultiEnvPlanComment(MultiEnvPlanCommentData{
+		Database:     "testapp",
+		DatabaseType: "postgres",
+		Environments: []string{"staging"},
+		Plans:        map[string]*PlanCommentData{},
+		Errors:       map[string]string{"staging": "SchemaBot could not reach the staging data plane."},
+	})
+
+	assert.NotContains(t, comment, ui.PostgresSchemaFileDocURL)
 }
 
 // An environment that failed for any other reason keeps its error text and its

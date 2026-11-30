@@ -477,6 +477,30 @@ ALTER TABLE public.users ADD COLUMN email text;
 
 Check the plan for the verdict on your exact schema.
 
+### What a schema file holds
+
+A schema file holds one table with its indexes and row security, or one enum
+type alone. It declares each object as it should end up, so the plan refuses
+any other statement in the file. The plan lists the statements it refuses
+across every file, each with its file, line and fix, so one push can fix them
+all.
+
+| The file holds | Fix |
+|---|---|
+| A second table | Move the table to a file of its own |
+| A partition | Declare only the partitioned table, and manage its partitions outside SchemaBot |
+| An index, policy, or row security setting for another table | Move it to the file of the table it belongs to |
+| A schema-qualified name | Remove the schema name. The schema comes from the file's directory |
+| `CREATE INDEX CONCURRENTLY` | Remove `CONCURRENTLY`. SchemaBot chooses how to build each index |
+| `ALTER TABLE` | Declare the column or constraint in the table's `CREATE TABLE`, and remove the `ALTER TABLE` |
+| `DROP INDEX` | Remove the index's `CREATE INDEX` from the file, and remove the `DROP INDEX` |
+| A data change, such as `INSERT` | Remove it, and load the data outside SchemaBot |
+| `GRANT` | Remove it, and grant privileges outside SchemaBot |
+| A function, trigger, view, materialized view, domain, sequence, comment, statistics object, rule, extension, schema, or a type other than an enum | Remove it, and manage the object outside SchemaBot |
+
+To drop a table, delete its file. See
+[Tables with no schema file](#tables-with-no-schema-file).
+
 ### Index builds
 
 A `CREATE INDEX` on an existing table is built concurrently, so writes

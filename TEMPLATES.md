@@ -2209,6 +2209,7 @@ CREATE TRIGGER orders_updated_at BEFORE UPDATE ON orders …
 
 
 ⚠️ **Staging** plans once these statements change. Fix them in the schema files and push a commit.
+📖 **Docs:** [What a schema file holds](https://github.com/block/schemabot/blob/main/docs/postgresql.md#what-a-schema-file-holds)
 
 </details>
 

@@ -202,7 +202,7 @@ func TestPostPlanCommandErrorShowsTheFixedLineForAnUnwrittenError(t *testing.T) 
 	}
 	err := fmt.Errorf("load schema files: %w", errors.New("dial tcp 10.1.2.3:3306: connect: connection refused"))
 
-	h.postPlanCommandError("octocat/hello-world", 1, 12345, "staging", "alice", err)
+	h.postPlanCommandError("octocat/hello-world", 1, 12345, "staging", "alice", "postgres", err)
 
 	body := requireComment(t, bodies, "plan failure comment")
 	assert.Contains(t, body, "> SchemaBot could not complete the command. Run the command again; if it fails again, the SchemaBot server logs have the cause.")
