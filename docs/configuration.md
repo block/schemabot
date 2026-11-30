@@ -71,6 +71,11 @@ characters. Consumer `schemabot.yaml` files are not held to this rule: the
 `database:` and `type:` values are folded to lowercase when the file is read,
 so `database: Payments` resolves to the `payments` server key.
 
+A PostgreSQL environment can set `table_owner` beside its `dsn` or `dsn_from`
+to choose the role that owns the tables SchemaBot creates. It means the same as
+on a [`dsn_from` target](#postgresql-dsn_from-targets). An environment routed
+to a `target` sets `table_owner` on the target instead.
+
 For integrated local setup, `storage.database: schemabot` selects a separate database after
 resolving the storage DSN reference. The host, credentials, and connection options are
 preserved, including later credential updates. Both MySQL and PostgreSQL support this field.
