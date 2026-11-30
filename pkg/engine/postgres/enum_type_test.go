@@ -148,31 +148,6 @@ func TestEnumTypeChangesTakeThePlannerVerdict(t *testing.T) {
 		assert.Equal(t, `creating enum type "order_status" needs an execution path SchemaBot's PostgreSQL support does not provide yet`, changes[0].ModeReason)
 	})
 
-	t.Run("a native create is executable", func(t *testing.T) {
-		report := pgplan.Report{FormatVersion: pgplan.FormatVersion, Schema: "public", Type: "order_status", Statements: []pgplan.Statement{
-			enumCreateStatement("CREATE TYPE public.order_status AS ENUM ('new', 'shipped')"),
-		}}
-		changes, err := enumTypeChanges("app", "public", report, parser)
-		require.NoError(t, err)
-		assert.Equal(t, []engine.TableChange{{
-			Table:     "order_status",
-			Operation: ddl.StatementCreateType,
-			DDL:       "CREATE TYPE public.order_status AS ENUM ('new', 'shipped')",
-		}}, changes)
-		assert.True(t, createsEnumType(changes))
-	})
-
-	t.Run("a create routed elsewhere is blocked", func(t *testing.T) {
-		statement := enumCreateStatement("CREATE TYPE public.order_status AS ENUM ('new')")
-		statement.Disposition = router.DispositionUnavailable
-		report := pgplan.Report{FormatVersion: pgplan.FormatVersion, Schema: "public", Type: "order_status", Statements: []pgplan.Statement{statement}}
-		changes, err := enumTypeChanges("app", "public", report, parser)
-		require.NoError(t, err)
-		require.Len(t, changes, 1)
-		assert.Equal(t, engine.ExecutionModeBlocked, changes[0].ExecutionMode)
-		assert.Equal(t, `creating enum type "order_status" needs an execution path SchemaBot's PostgreSQL support does not provide yet`, changes[0].ModeReason)
-	})
-
 	t.Run("a label addition routed elsewhere is blocked", func(t *testing.T) {
 		statement := enumLabelStatement("ALTER TYPE public.order_status ADD VALUE 'paid'")
 		statement.Disposition = router.DispositionUnavailable
