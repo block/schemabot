@@ -7,14 +7,15 @@ and what to do with the pull request afterwards.
 
 **In short:**
 
-- **Roll back from a pull request that hasn't merged.** Comment
-  `schemabot rollback <apply-id> -e <environment>`, review the plan, then
-  comment `schemabot rollback-confirm -e <environment>`. Afterwards, change the
-  pull request's schema files to match the database.
-- **Once the pull request has merged, open a new pull request with the inverse
-  change.** It plans, applies and merges like any other change.
-- **A rollback restores the schema, not the data.** Rows deleted along with a
-  dropped column or table don't come back.
+- **The pull request hasn't merged.** Roll back from the pull request with
+  `schemabot rollback <apply-id> -e <environment>`, then make the pull
+  request's schema files match the database.
+- **The pull request has merged.** A rollback is the wrong tool. Open a new
+  pull request with the inverse change; it plans, applies and merges like any
+  other change.
+- **The change deleted data.** Neither path brings it back. Rolling back a
+  dropped column or table adds it back empty, so restore the rows from a
+  backup.
 
 ## Pick the right path
 
