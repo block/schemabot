@@ -1587,9 +1587,13 @@ func TestE2ERollbackPlanLeavesAloneATableTheApplyDidNotChange(t *testing.T) {
 
 	plans, err := svc.Storage().Plans().GetByPR(ctx, "octocat/hello-world", int(prNumber))
 	require.NoError(t, err)
+	// Other tests store plans for the same repo and PR, so only this
+	// test's database counts.
 	var storedIDs []string
 	for _, plan := range plans {
-		storedIDs = append(storedIDs, plan.PlanIdentifier)
+		if plan.Database == dbName {
+			storedIDs = append(storedIDs, plan.PlanIdentifier)
+		}
 	}
 	assert.ElementsMatch(t, []string{planResp.PlanID, rollback.PlanID}, storedIDs,
 		"the rollback stores only the plan it settles on, never the full plan that would change orders")
