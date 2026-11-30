@@ -4890,17 +4890,36 @@ func writeMultiEnvFooter(sb *strings.Builder, data MultiEnvPlanCommentData) {
 	// Error guidance for failed environments
 	if len(envsWithErrors) > 0 {
 		sb.WriteString("\n")
-		for _, env := range envsWithErrors {
-			// A plan refused over statements in the files is refused again
-			// until the files change, so it is offered a push, not a re-run.
-			if len(data.PlanProblems[env].Problems) > 0 {
-				fmt.Fprintf(sb, glyph.Attention+" **%s** plans once these statements change. Fix them in the schema files and push a commit.\n", capitalizeFirst(env))
-				continue
-			}
+		// A plan refused over statements in the files is refused again until
+		// the files change, so it is offered a push, not a re-run. Those
+		// environments come first and the guide follows them, so the link
+		// reads as part of their guidance rather than another environment's.
+		refused, failed := splitEnvsByRefusedStatements(data, envsWithErrors)
+		for _, env := range refused {
+			fmt.Fprintf(sb, glyph.Attention+" **%s** plans once these statements change. Fix them in the schema files and push a commit.\n", capitalizeFirst(env))
+		}
+		if len(refused) > 0 {
+			writeSchemaFileGuide(sb, data.DatabaseType)
+		}
+		for _, env := range failed {
 			fmt.Fprintf(sb, glyph.Attention+" **%s** failed to plan. Resolve the error above and re-run:\n", capitalizeFirst(env))
 			fmt.Fprintf(sb, "```\n%s\n```\n", command("schemabot plan", env))
 		}
 	}
+}
+
+// splitEnvsByRefusedStatements splits envs, in order, into those whose plan
+// was refused over statements in the schema files and those that failed for
+// any other reason.
+func splitEnvsByRefusedStatements(data MultiEnvPlanCommentData, envs []string) (refused, failed []string) {
+	for _, env := range envs {
+		if len(data.PlanProblems[env].Problems) > 0 {
+			refused = append(refused, env)
+			continue
+		}
+		failed = append(failed, env)
+	}
+	return refused, failed
 }
 
 // writeEnvApplyCommand writes one environment's apply command under the
