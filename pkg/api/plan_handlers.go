@@ -4019,7 +4019,21 @@ func (s *Service) ExecuteRollbackPlanForApply(ctx context.Context, apply *storag
 		return nil, err
 	}
 
-	return planResponseFromProto(resp), nil
+	out := planResponseFromProto(resp)
+	out.RollbackKeeps = rollbackKeptChanges(plan)
+	return out, nil
+}
+
+// rollbackKeptChanges lists the source plan's changes that a rollback of its
+// apply leaves in place, so the rollback says what it does not undo rather
+// than reading as a full restore, or as no change at all when nothing else
+// needs undoing.
+func rollbackKeptChanges(plan *storage.Plan) []*apitypes.RollbackKeptChange {
+	var kept []*apitypes.RollbackKeptChange
+	for _, tc := range plan.RollbackKeptChanges() {
+		kept = append(kept, &apitypes.RollbackKeptChange{Namespace: tc.Namespace, Name: tc.Table, DDL: tc.DDL})
+	}
+	return kept
 }
 
 // refuseMultiTargetRollback refuses a rollback of an apply in an environment

@@ -5,6 +5,8 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/ddl"
+	"github.com/block/schemabot/pkg/glyph"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/schema"
 )
 
@@ -35,5 +37,19 @@ func WriteRollbackPlan(plan *apitypes.PlanResponse, sourceApplyID string) {
 		case plan.FinalizesOnly(change):
 			fmt.Printf("  %s: finalized by the engine once every shard's DDL has landed\n", change.Namespace)
 		}
+	}
+}
+
+// WriteRollbackKeeps prints the statements of the apply being rolled back that
+// the rollback leaves in place (apitypes.PlanResponse.RollbackKeeps), or
+// nothing when there are none.
+func WriteRollbackKeeps(plan *apitypes.PlanResponse, sourceApplyID string) {
+	if len(plan.RollbackKeeps) == 0 {
+		return
+	}
+	fmt.Printf("\n%s  %s\n\n", glyph.Attention, presentation.RollbackKeeps(sourceApplyID))
+	dialect := schema.DialectForDatabaseType(plan.DatabaseType)
+	for _, change := range plan.RollbackKeeps {
+		fmt.Println(IndentSQL(ddl.FormatDDLForDialect(dialect, change.DDL), "    "))
 	}
 }

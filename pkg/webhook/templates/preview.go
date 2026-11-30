@@ -195,6 +195,28 @@ func PreviewCommentPlanInvalidIndexRebuild() string {
 	})
 }
 
+// PreviewCommentPlanEnumLabels renders a PostgreSQL plan that adds two labels
+// to an enum type. The note beneath each step says a rollback keeps the label,
+// since PostgreSQL cannot remove one, so nobody applies it expecting a
+// rollback to undo it.
+func PreviewCommentPlanEnumLabels() string {
+	meh := "ALTER TYPE app.mood ADD VALUE 'meh' BEFORE 'ok';"
+	happy := "ALTER TYPE app.mood ADD VALUE 'happy';"
+	return RenderPlanComment(PlanCommentData{
+		Database: "testapp", SchemaName: "app", Environment: "staging",
+		HeadSHA: previewHeadSHA, Repository: previewRepository, RequestedBy: previewRequestedBy,
+		DatabaseType: "postgres",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "app",
+			Statements: []string{meh, happy},
+			Notes: map[string][]string{
+				meh:   {"Rollback keeps the label 'meh' on `mood`: PostgreSQL can't remove an enum label."},
+				happy: {"Rollback keeps the label 'happy' on `mood`: PostgreSQL can't remove an enum label."},
+			},
+		}},
+	})
+}
+
 // PreviewCommentPlanIgnoreTables renders the plan a repository gets once its
 // config withholds a live table nothing declares. The plan is clean, which is
 // where the disclosures carry the most: they are the only evidence on the
@@ -4085,6 +4107,17 @@ func PreviewCommentRollbackSummaryCompleted() string {
 	data := sampleSummaryData(state.Apply.Completed, sampleRollbackTables(state.Task.Completed))
 	data.Rollback = true
 	return RenderApplySummaryComment(data)
+}
+
+// PreviewCommentRollbackNothingElse renders the reply to a rollback of an
+// apply that only added enum labels. The rollback cannot remove them, so the
+// reply names them rather than saying the schema matches its state before
+// the apply.
+func PreviewCommentRollbackNothingElse() string {
+	return RenderRollbackNothingToDo("testapp", "staging", "apply_8c2f4e1a", []string{
+		"ALTER TYPE app.mood ADD VALUE 'meh' BEFORE 'ok'",
+		"ALTER TYPE app.mood ADD VALUE 'happy'",
+	})
 }
 
 // sampleRollbackPlanUnsafeData is a rollback plan for a PR whose apply added

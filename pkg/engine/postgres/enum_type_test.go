@@ -13,6 +13,7 @@ import (
 	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/router"
 	"github.com/block/pg-sprite/pkg/schemadiff"
+	pgstatement "github.com/block/pg-sprite/pkg/statement"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -117,6 +118,8 @@ func TestEnumTypeChangesTakeThePlannerVerdict(t *testing.T) {
 			assert.Empty(t, changes[i].ExecutionMode, "a native label addition runs on the engine's default path")
 			assert.Empty(t, changes[i].ModeReason)
 		}
+		assert.Equal(t, []string{"Rollback keeps the label 'paid' on `order_status`: PostgreSQL can't remove an enum label."}, changes[0].Notes)
+		assert.Equal(t, []string{"Rollback keeps the label 'delivered' on `order_status`: PostgreSQL can't remove an enum label."}, changes[1].Notes)
 	})
 
 	t.Run("a native create is executable", func(t *testing.T) {
@@ -129,6 +132,7 @@ func TestEnumTypeChangesTakeThePlannerVerdict(t *testing.T) {
 			Table:     "order_status",
 			Operation: ddl.StatementCreateType,
 			DDL:       "CREATE TYPE public.order_status AS ENUM ('new', 'shipped')",
+			Notes:     []string{"Rollback keeps the type `order_status`: a rollback reverses only table changes."},
 		}}, changes)
 		assert.True(t, createsEnumType(changes))
 	})
@@ -464,4 +468,12 @@ func TestEnumLabelLiteral(t *testing.T) {
 			assert.Equal(t, tc.want, enumLabelLiteral(tc.label))
 		})
 	}
+}
+
+// A label holding a quote is written as the SQL literal the statement uses.
+func TestEnumStepRollbackNoteQuotesTheLabel(t *testing.T) {
+	parsed, err := pgstatement.ParseOne("ALTER TYPE public.mood ADD VALUE 'it''s fine'")
+	require.NoError(t, err)
+	assert.Equal(t, "Rollback keeps the label 'it''s fine' on `mood`: PostgreSQL can't remove an enum label.",
+		enumStepRollbackNote("mood", ddl.StatementAlterType, parsed))
 }

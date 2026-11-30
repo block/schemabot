@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/block/schemabot/pkg/caller"
+	"github.com/block/schemabot/pkg/glyph"
 	"github.com/block/schemabot/pkg/presentation"
 )
 
@@ -38,6 +39,7 @@ func renderRollbackPlanComment(data PlanCommentData, budget *ddlBlockBudget) str
 
 	// Detailed changes
 	writeKeyspaceChanges(&sb, data, budget)
+	writeRollbackKeeps(&sb, data.ApplyID, data.RollbackKeeps)
 
 	// The rollback's unsafe changes are named here, because confirming them
 	// takes --allow-unsafe and the operator should see what that destroys.
@@ -333,12 +335,34 @@ func pronoun(n int, one, many string) string {
 }
 
 // RenderRollbackNothingToDo renders the message posted when a rollback plan
-// produces no schema changes for the supplied apply ID.
-func RenderRollbackNothingToDo(database, environment, applyID string) string {
-	return fmt.Sprintf("## Nothing to Rollback\n\n"+
-		"**Database**: `%s` | **Environment**: `%s`\n\n"+
-		"The database schema already matches the state before apply `%s`. No rollback needed.",
-		database, environment, applyID)
+// produces no schema changes for the supplied apply ID. kept is the apply's
+// statements the rollback leaves in place: when there are any, the message
+// names them instead of saying the schema matches the state before the apply.
+func RenderRollbackNothingToDo(database, environment, applyID string, kept []string) string {
+	if len(kept) == 0 {
+		return fmt.Sprintf("## Nothing to Rollback\n\n"+
+			"**Database**: `%s` | **Environment**: `%s`\n\n"+
+			"The database schema already matches the state before apply `%s`. No rollback needed.",
+			database, environment, applyID)
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "## Nothing Else to Roll Back\n\n**Database**: `%s` | **Environment**: `%s`\n\n", database, environment)
+	writeRollbackKeeps(&sb, applyID, kept)
+	sb.WriteString(presentation.RollbackNothingElse)
+	return sb.String()
+}
+
+// writeRollbackKeeps names the statements of the apply being rolled back that
+// the rollback leaves in place, or writes nothing when there are none.
+func writeRollbackKeeps(sb *strings.Builder, applyID string, kept []string) {
+	if len(kept) == 0 {
+		return
+	}
+	fmt.Fprintf(sb, "%s %s\n\n```sql\n", glyph.Attention, presentation.RollbackKeeps("`"+applyID+"`"))
+	for _, statement := range kept {
+		sb.WriteString(statement + "\n")
+	}
+	sb.WriteString("```\n\n")
 }
 
 // RenderRollbackLockNotOwned renders the message posted when rollback-confirm is

@@ -691,6 +691,41 @@ schemabot apply -e staging
 </details>
 
 <details>
+<summary><a name="postgres-plan-enum-labels"></a><strong>Postgres Plan (Enum Labels)</strong></summary>
+
+
+## Schema Change Plan — Staging
+
+**Database**: `testapp` | **Type**: `PostgreSQL`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+#### Schema Name: `app`
+```sql
+ALTER TYPE app.mood ADD VALUE 'meh' BEFORE 'ok';
+```
+
+ℹ️ Rollback keeps the label 'meh' on `mood`: PostgreSQL can't remove an enum label.
+
+```sql
+ALTER TYPE app.mood ADD VALUE 'happy';
+```
+
+ℹ️ Rollback keeps the label 'happy' on `mood`: PostgreSQL can't remove an enum label.
+
+📋 **Plan**: **1** type to alter
+
+
+---
+
+▶️ **To apply**, comment:
+```
+schemabot apply -e staging
+```
+
+</details>
+
+<details>
 <summary><a name="mysql-plan-ignore-tables"></a><strong>MySQL Plan (Ignore Tables)</strong></summary>
 
 
@@ -8965,6 +9000,24 @@ To undo `apply-a1b2c3d4e5f6`, revert the change in this PR's schema files and ad
 schemabot apply -e staging -d payments
 ```
 
+</details>
+
+<details>
+<summary><a name="rollback-nothing-else-to-roll-back"></a><strong>Rollback: Nothing Else To Roll Back</strong></summary>
+
+
+## Nothing Else to Roll Back
+
+**Database**: `testapp` | **Environment**: `staging`
+
+⚠️ Rollback keeps these changes from `apply_8c2f4e1a`: it reverses only table changes, and PostgreSQL can't remove an enum label.
+
+```sql
+ALTER TYPE app.mood ADD VALUE 'meh' BEFORE 'ok'
+ALTER TYPE app.mood ADD VALUE 'happy'
+```
+
+Nothing else to roll back: every table already matches its state before the apply.
 </details>
 
 <details>

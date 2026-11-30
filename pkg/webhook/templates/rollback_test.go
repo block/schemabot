@@ -384,7 +384,7 @@ func TestRenderRollbackBlockedByLock(t *testing.T) {
 }
 
 func TestRenderRollbackNothingToDo(t *testing.T) {
-	rendered := RenderRollbackNothingToDo("testapp", "staging", "apply-xyz")
+	rendered := RenderRollbackNothingToDo("testapp", "staging", "apply-xyz", nil)
 	assert.Contains(t, rendered, "## Nothing to Rollback")
 	assert.Contains(t, rendered, "`testapp`")
 	assert.Contains(t, rendered, "`staging`")
@@ -507,7 +507,7 @@ func TestRollbackTemplates_NoStrayWhitespace(t *testing.T) {
 		"Rejected":                  RenderRollbackRejected(RollbackRejectedData{ApplyID: "a", Database: "d", Environment: "e", Reason: "r"}),
 		"BlockedByLockPR":           RenderRollbackBlockedByLock("d", "e", "o", "r", 1, "", LockedDatabaseApply{}),
 		"BlockedByLockOwner":        RenderRollbackBlockedByLock("d", "e", "o", "", 0, "", LockedDatabaseApply{}),
-		"NothingToDo":               RenderRollbackNothingToDo("d", "e", "a"),
+		"NothingToDo":               RenderRollbackNothingToDo("d", "e", "a", nil),
 		"LockNotOwned":              RenderRollbackLockNotOwned("d", "e", "o"),
 		"AlreadyRolledBack":         RenderRollbackAlreadyRolledBack("d", "e"),
 		"AlreadyRolledBackLockHeld": RenderRollbackAlreadyRolledBackLockHeld("d", "e", "o", ""),
@@ -628,4 +628,35 @@ func TestRenderRollbackOfRolloutUnsupported(t *testing.T) {
 		withTenant.Tenant = "payments"
 		assert.Contains(t, RenderRollbackOfRolloutUnsupported(withTenant), "```\nschemabot apply -e production -d payments --tenant payments\n```\n")
 	})
+}
+
+// A rollback of an apply that only added enum labels has nothing to undo, but
+// the labels stay. The reply names them instead of saying the schema matches
+// its state before the apply.
+func TestRenderRollbackNothingToDoNamesWhatTheRollbackKeeps(t *testing.T) {
+	rendered := RenderRollbackNothingToDo("testapp", "staging", "apply-xyz", []string{
+		"ALTER TYPE app.mood ADD VALUE 'meh' BEFORE 'ok'",
+		"ALTER TYPE app.mood ADD VALUE 'happy'",
+	})
+	assert.Equal(t, "## Nothing Else to Roll Back\n\n"+
+		"**Database**: `testapp` | **Environment**: `staging`\n\n"+
+		"⚠️ Rollback keeps these changes from `apply-xyz`: it reverses only table changes, and PostgreSQL can't remove an enum label.\n\n"+
+		"```sql\nALTER TYPE app.mood ADD VALUE 'meh' BEFORE 'ok'\nALTER TYPE app.mood ADD VALUE 'happy'\n```\n\n"+
+		"Nothing else to roll back: every table already matches its state before the apply.", rendered)
+	assert.NotContains(t, rendered, "already matches the state before apply")
+}
+
+// A rollback plan that reverses a table change also names the type changes
+// of the same apply that it leaves in place, beneath the statements it runs.
+func TestRenderRollbackPlanCommentNamesWhatTheRollbackKeeps(t *testing.T) {
+	data := sampleRollbackPlanUnsafeData()
+	data.RollbackKeeps = []string{"CREATE TYPE app.mood AS ENUM ('sad', 'ok')"}
+	rendered := RenderRollbackPlanComment(data)
+	keeps := "⚠️ Rollback keeps these changes from `apply_8c2f4e1a`: it reverses only table changes, and PostgreSQL can't remove an enum label.\n\n" +
+		"```sql\nCREATE TYPE app.mood AS ENUM ('sad', 'ok')\n```\n"
+	require.Contains(t, rendered, keeps)
+	assert.Less(t, strings.Index(rendered, "DROP TABLE `audit_log`"), strings.Index(rendered, keeps),
+		"the kept changes follow the statements the rollback runs")
+	assert.NotContains(t, RenderRollbackPlanComment(sampleRollbackPlanUnsafeData()), "Rollback keeps",
+		"a rollback that keeps nothing says nothing about it")
 }

@@ -323,7 +323,7 @@ func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr in
 		releaseErr := h.releaseRollbackLockAfterRejectedPlan(ctx, database, dbType, lockOwner, lockAcquiredByCommand)
 		h.logRollbackLockReleaseFailure(repo, pr, database, dbType, lockOwner, releaseErr)
 		h.postComment(repo, pr, installationID,
-			templates.RenderRollbackNothingToDo(database, environment, applyID))
+			templates.RenderRollbackNothingToDo(database, environment, applyID, rollbackKeptStatements(planResp)))
 		return false, nil
 	}
 
@@ -422,6 +422,19 @@ func (h *Handler) withdrawUndisclosedRollbackPin(ctx context.Context, pinned *st
 // plan's identifier, so reversal DDL cut to fit names the command that prints
 // the plan in full: the schema files hold the desired schema, not the
 // statements that reverse it.
+// rollbackKeptStatements returns the statements of the apply being rolled
+// back that the rollback leaves in place, as the rollback plan reports them.
+func rollbackKeptStatements(planResp *apitypes.PlanResponse) []string {
+	if planResp == nil {
+		return nil
+	}
+	kept := make([]string, 0, len(planResp.RollbackKeeps))
+	for _, change := range planResp.RollbackKeeps {
+		kept = append(kept, change.DDL)
+	}
+	return kept
+}
+
 func (h *Handler) rollbackPlanCommentData(apply *storage.Apply, planResp *apitypes.PlanResponse, requestedBy string) templates.PlanCommentData {
 	return h.rollbackCommentData(apply.Database, apply.DatabaseType, apply.Environment, apply.ApplyIdentifier, planResp, requestedBy)
 }
@@ -447,6 +460,7 @@ func (h *Handler) rollbackCommentData(database, dbType, environment, sourceApply
 	}
 
 	commentData.Changes = rollbackKeyspaceChanges(planResp.Changes)
+	commentData.RollbackKeeps = rollbackKeptStatements(planResp)
 	commentData.DirectChanges = planDirectChanges(planResp)
 	if unsafe := planUnsafeChanges(planResp); len(unsafe) > 0 {
 		commentData.HasUnsafeChanges = true

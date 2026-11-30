@@ -127,9 +127,21 @@ func enumTypeChanges(database, namespace string, report pgplan.Report, parser dd
 			DDL:           statement.SQL,
 			ExecutionMode: mode,
 			ModeReason:    engine.SanitizeBlockedCause(reason),
+			Notes:         []string{enumStepRollbackNote(report.Type, want, parsed)},
 		})
 	}
 	return changes, nil
+}
+
+// enumStepRollbackNote is the note beneath an enum type step saying that a
+// rollback of the apply keeps it. PostgreSQL cannot drop an enum label, and a
+// rollback restores only the namespace's tables, so neither a created type
+// nor an added label is undone. The plan says so before anyone applies.
+func enumStepRollbackNote(typeName string, operation ddl.StatementType, parsed pgstatement.Statement) string {
+	if operation == ddl.StatementCreateType {
+		return fmt.Sprintf("Rollback keeps the type `%s`: a rollback reverses only table changes.", typeName)
+	}
+	return fmt.Sprintf("Rollback keeps the label '%s' on `%s`: PostgreSQL can't remove an enum label.", strings.ReplaceAll(parsed.AddedEnumValue(), "'", "''"), typeName)
 }
 
 // enumStepBlockedReason is the reason an enum type step is blocked with when

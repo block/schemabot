@@ -1810,7 +1810,9 @@ bounds, and invalid indexes are described in their own words instead.
   A key into a schema without schema files is carried like any other.
 - Rollback never removes an enum type the plan created, or a label it added,
   since PostgreSQL cannot drop a label. The plan's table changes are reversed,
-  and the type and its labels stay.
+  and the type and its labels stay. The plan says so beneath each type step,
+  and the rollback lists the type changes it keeps. When those are all the
+  apply changed, the rollback says nothing else needs rolling back.
 - [RV-7](invariants.md#rv-7-rollback-needs-the-originals) requires complete
   originals. SchemaBot never rebuilds a missing original from the current
   database.

@@ -104,3 +104,19 @@ func TestRollbackPlanListsADivergentShardsStatement(t *testing.T) {
 	assert.Equal(t, 1, strings.Count(preview, "ADD INDEX `idx_status`"))
 	assert.Equal(t, 2, strings.Count(preview, "  orders (alter):\n"))
 }
+
+// The CLI names the type changes of the apply being rolled back that the
+// rollback leaves in place, and prints nothing when there are none.
+func TestWriteRollbackKeeps(t *testing.T) {
+	plan := &apitypes.PlanResponse{
+		DatabaseType: "postgres",
+		RollbackKeeps: []*apitypes.RollbackKeptChange{
+			{Namespace: "app", Name: "mood", DDL: "ALTER TYPE app.mood ADD VALUE 'happy'"},
+		},
+	}
+	output := ansi.Strip(captureStdout(t, func() { WriteRollbackKeeps(plan, "apply-xyz") }))
+	assert.Equal(t, "\n⚠️  Rollback keeps these changes from apply-xyz: it reverses only table changes, and PostgreSQL can't remove an enum label.\n\n"+
+		"    ALTER TYPE app.mood ADD VALUE 'happy';\n", output)
+
+	assert.Empty(t, captureStdout(t, func() { WriteRollbackKeeps(&apitypes.PlanResponse{}, "apply-xyz") }))
+}
