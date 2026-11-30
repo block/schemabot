@@ -1875,7 +1875,8 @@ type TableChange struct {
 	// only.
 	CatalogOnly bool `protobuf:"varint,15,opt,name=catalog_only,json=catalogOnly,proto3" json:"catalog_only,omitempty"`
 	// Facts about running this change that its DDL does not show, for a
-	// reviewer to read beside it. Display only.
+	// reviewer to read beside it. Each note's first line is its heading, and
+	// each later line, after a line feed, is a detail of it. Display only.
 	Notes         []string `protobuf:"bytes,16,rep,name=notes,proto3" json:"notes,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

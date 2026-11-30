@@ -2559,7 +2559,7 @@ func writeLabeledPlanDDLBlocks(sb *strings.Builder, statements []string, catalog
 	callouts := make([]string, len(statements))
 	for i, stmt := range statements {
 		if lines := presentation.StatementCallouts(catalogOnly[stmt], notes[stmt]); len(lines) > 0 {
-			callouts[i] = "\n" + strings.Join(lines, "\n\n") + "\n"
+			callouts[i] = "\n" + strings.Join(lines, "\n") + "\n"
 		}
 	}
 	writeSQLFencedBlocksWithCallouts(sb, formatDDLBlocks(statements, dialect), callouts, budget)

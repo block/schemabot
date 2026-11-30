@@ -674,9 +674,9 @@ schemabot apply -e staging
 CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON app.events USING btree (name);
 ```
 
-ℹ️ Rebuilds invalid index "app"."events_name_key": once no build is running on it, the apply drops the invalid copy and builds it again.
-
-ℹ️ The build fails while rows repeat its key ("name").
+ℹ️ Rebuilds invalid index `app.events_name_key`:
+- Once no build is running on it, the apply drops the invalid copy and builds it again.
+- The build fails while rows repeat its key (`name`).
 
 📋 **Plan**: **1** index to create
 
