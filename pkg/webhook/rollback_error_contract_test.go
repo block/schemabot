@@ -991,8 +991,10 @@ func TestRollbackCommandCoreTerminalDispositions(t *testing.T) {
 			wantText: "To undo `apply-123`, open a PR that only adds or toggles a `# nonce` comment line",
 		},
 		{
-			name:     "PR state unreadable",
-			serve:    func(*http.ServeMux, func() bool, *testing.T) {},
+			name: "PR state unreadable",
+			serve: func(mux *http.ServeMux, released func() bool, t *testing.T) {
+				servePullRequestUnreadableAfterGate(t, mux, released)
+			},
 			wantText: "- If it closed without merging, open a PR that only adds or toggles a `# nonce` comment line",
 		},
 	} {
@@ -1070,12 +1072,35 @@ func TestRollbackCommandCoreTerminalDispositions(t *testing.T) {
 	})
 }
 
-// servePullRequestState serves PR #1 in the given GitHub state; a merged PR is
-// reported as closed with merged set.
+// servePullRequestState serves PR #1 to the rollback command's two reads. The
+// first is the merged-PR gate, which runs before any lock is taken and sees an
+// open PR. The second is the remedy read, which runs after the lock release and
+// sees the given state; a merged PR is reported as closed with merged set.
 func servePullRequestState(t *testing.T, mux *http.ServeMux, prState string, merged bool, lockReleased func() bool) {
-	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
-		assert.True(t, lockReleased(), "the lock must be released before the PR state is read")
+	servePullRequestAfterGate(t, mux, lockReleased, func(w http.ResponseWriter) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{State: &prState, Merged: &merged})
+	})
+}
+
+// servePullRequestUnreadableAfterGate serves an open PR to the merged-PR gate
+// and fails the remedy read that follows the lock release.
+func servePullRequestUnreadableAfterGate(t *testing.T, mux *http.ServeMux, lockReleased func() bool) {
+	servePullRequestAfterGate(t, mux, lockReleased, func(w http.ResponseWriter) {
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+}
+
+func servePullRequestAfterGate(t *testing.T, mux *http.ServeMux, lockReleased func() bool, remedyRead func(w http.ResponseWriter)) {
+	var reads atomic.Int32
+	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
+		if reads.Add(1) == 1 {
+			assert.False(t, lockReleased(), "the merged-PR gate must read the PR before the command takes any lock")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"number":1,"state":"open","merged":false}`))
+			return
+		}
+		assert.True(t, lockReleased(), "the lock must be released before the PR state is read for the remedy")
+		remedyRead(w)
 	})
 }

@@ -106,17 +106,38 @@ type rollbackConfirmTestLockStore struct {
 	storage.LockStore
 	locks       []*storage.Lock
 	listErr     error
+	getErr      error
 	releaseErr  error
 	releaseNoOp bool
 
 	releaseCalls int
 }
 
-func (s *rollbackConfirmTestLockStore) GetByPR(_ context.Context, _ string, _ int) ([]*storage.Lock, error) {
+// Get returns the database's lock among the stored locks, or nil when none
+// is held.
+func (s *rollbackConfirmTestLockStore) Get(_ context.Context, database, dbType string) (*storage.Lock, error) {
+	if s.getErr != nil {
+		return nil, s.getErr
+	}
+	for _, lock := range s.locks {
+		if lock.DatabaseName == database && lock.DatabaseType == dbType {
+			return lock, nil
+		}
+	}
+	return nil, nil
+}
+
+func (s *rollbackConfirmTestLockStore) GetByPR(_ context.Context, repo string, pr int) ([]*storage.Lock, error) {
 	if s.listErr != nil {
 		return nil, s.listErr
 	}
-	return s.locks, nil
+	var held []*storage.Lock
+	for _, lock := range s.locks {
+		if lock.Repository == repo && lock.PullRequest == pr {
+			held = append(held, lock)
+		}
+	}
+	return held, nil
 }
 
 func (s *rollbackConfirmTestLockStore) ReleaseIfPendingPlanID(_ context.Context, _, _, _, _ string) (bool, error) {

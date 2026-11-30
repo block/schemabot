@@ -4100,6 +4100,24 @@ func PreviewCommentRollbackOfRolloutUnsupported() string {
 	})
 }
 
+// PreviewCommentRollbackBlockedMergedPR renders the refusal of a rollback
+// command from a merged PR that holds no lock on the database.
+func PreviewCommentRollbackBlockedMergedPR() string {
+	return RenderRollbackBlockedMergedPR("staging", previewRequestedBy, "orders", "", RollbackLockHintNone)
+}
+
+// PreviewCommentRollbackBlockedMergedPRLockHeld renders the refusal of a
+// rollback command from a merged PR that still holds the database lock.
+func PreviewCommentRollbackBlockedMergedPRLockHeld() string {
+	return RenderRollbackBlockedMergedPR("staging", previewRequestedBy, "orders", "", RollbackLockHintHeld)
+}
+
+// PreviewCommentRollbackBlockedMergedPRLockUnknown renders the refusal of a
+// rollback command from a merged PR when the database lock could not be read.
+func PreviewCommentRollbackBlockedMergedPRLockUnknown() string {
+	return RenderRollbackBlockedMergedPR("staging", previewRequestedBy, "orders", "", RollbackLockHintUnknown)
+}
+
 // PreviewCommentRollbackSummaryCompleted renders the terminal summary for a
 // completed rollback apply — announced as a rollback, never as an applied
 // schema change.

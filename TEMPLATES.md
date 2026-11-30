@@ -9003,6 +9003,55 @@ schemabot apply -e staging -d payments
 </details>
 
 <details>
+<summary><a name="rollback-refused-pr-is-merged"></a><strong>Rollback Refused: PR Is Merged</strong></summary>
+
+
+## ⛔ Rollback Blocked: PR Is Merged — Staging
+
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC*
+
+This PR is already merged, so its schema changes are now on the default branch. Rolling back from here would leave the next plan proposing them again.
+
+To undo the change, open a new PR that reverts it in the schema files, then apply from there.
+
+</details>
+
+<details>
+<summary><a name="rollback-refused-pr-is-merged-lock-held"></a><strong>Rollback Refused: PR Is Merged, Lock Held</strong></summary>
+
+
+## ⛔ Rollback Blocked: PR Is Merged — Staging
+
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC*
+
+This PR is already merged, so its schema changes are now on the default branch. Rolling back from here would leave the next plan proposing them again.
+
+To undo the change, open a new PR that reverts it in the schema files, then apply from there.
+
+This PR still holds the lock on `orders`, which blocks applies from the new PR. Release it first by commenting `schemabot unlock` on this PR.
+
+</details>
+
+<details>
+<summary><a name="rollback-refused-pr-is-merged-lock-unknown"></a><strong>Rollback Refused: PR Is Merged, Lock Unknown</strong></summary>
+
+
+## ⛔ Rollback Blocked: PR Is Merged — Staging
+
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC*
+
+This PR is already merged, so its schema changes are now on the default branch. Rolling back from here would leave the next plan proposing them again.
+
+To undo the change, open a new PR that reverts it in the schema files, then apply from there.
+
+The lock on `orders` could not be checked. If this PR still holds it, release it before applying from the new PR by commenting `schemabot unlock` on this PR.
+
+</details>
+
+<details>
 <summary><a name="rollback-nothing-else-to-roll-back"></a><strong>Rollback: Nothing Else To Roll Back</strong></summary>
 
 
