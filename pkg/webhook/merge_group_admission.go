@@ -239,8 +239,7 @@ func mergeGroupBlockedContent(pr int, databases []string) passingAggregateCheckC
 		return passingAggregateCheckContent{
 			operation: mergeGroupCheckOperation,
 			title:     "Schema checks could not be read",
-			summary: "SchemaBot could not find the pull request this merge group was built for, so the group cannot merge. " +
-				"Ask a SchemaBot operator to check the server logs for this merge group.",
+			summary:   "SchemaBot could not find the pull request this merge group was built for, so the group cannot merge.",
 		}
 	}
 	summary := fmt.Sprintf("SchemaBot's checks on #%d stopped passing after it entered the merge queue, so this merge group cannot merge.", pr)
