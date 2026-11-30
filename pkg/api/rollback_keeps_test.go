@@ -39,6 +39,7 @@ func TestExecuteRollbackPlanListsTheTypeChangesItKeeps(t *testing.T) {
 		{Namespace: "payments", Name: "mood", DDL: "CREATE TYPE payments.mood AS ENUM ('sad', 'ok')"},
 		{Namespace: "payments", Name: "status", DDL: "ALTER TYPE payments.status ADD VALUE 'held'"},
 	}, resp.RollbackKeeps)
+	assert.Equal(t, "plan_source", resp.RollbackKeepsPlanID, "the kept changes name the stored plan that holds them")
 }
 
 // A rollback of an apply that changed only tables keeps nothing.
@@ -52,4 +53,5 @@ func TestExecuteRollbackPlanKeepsNothingAfterTableChangesOnly(t *testing.T) {
 	resp, err := svc.ExecuteRollbackPlanForApply(t.Context(), apply)
 	require.NoError(t, err)
 	assert.Empty(t, resp.RollbackKeeps)
+	assert.Empty(t, resp.RollbackKeepsPlanID)
 }

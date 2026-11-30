@@ -705,13 +705,13 @@ schemabot apply -e staging
 ALTER TYPE app.mood ADD VALUE 'meh' BEFORE 'ok';
 ```
 
-ℹ️ Rollback keeps the label 'meh' on `mood`: PostgreSQL can't remove an enum label.
+ℹ️ Rollback keeps the label `'meh'` on `mood`: PostgreSQL can't remove an enum label.
 
 ```sql
 ALTER TYPE app.mood ADD VALUE 'happy';
 ```
 
-ℹ️ Rollback keeps the label 'happy' on `mood`: PostgreSQL can't remove an enum label.
+ℹ️ Rollback keeps the label `'happy'` on `mood`: PostgreSQL can't remove an enum label.
 
 📋 **Plan**: **1** type to alter
 

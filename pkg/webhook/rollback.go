@@ -323,7 +323,7 @@ func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr in
 		releaseErr := h.releaseRollbackLockAfterRejectedPlan(ctx, database, dbType, lockOwner, lockAcquiredByCommand)
 		h.logRollbackLockReleaseFailure(repo, pr, database, dbType, lockOwner, releaseErr)
 		h.postComment(repo, pr, installationID,
-			templates.RenderRollbackNothingToDo(database, environment, applyID, rollbackKeptStatements(planResp)))
+			templates.RenderRollbackNothingToDo(database, environment, applyID, h.cliName(), rollbackKept(planResp)))
 		return false, nil
 	}
 
@@ -422,15 +422,15 @@ func (h *Handler) withdrawUndisclosedRollbackPin(ctx context.Context, pinned *st
 // plan's identifier, so reversal DDL cut to fit names the command that prints
 // the plan in full: the schema files hold the desired schema, not the
 // statements that reverse it.
-// rollbackKeptStatements returns the statements of the apply being rolled
-// back that the rollback leaves in place, as the rollback plan reports them.
-func rollbackKeptStatements(planResp *apitypes.PlanResponse) []string {
+// rollbackKept returns what the apply being rolled back changed that the
+// rollback leaves in place, as the rollback plan reports it.
+func rollbackKept(planResp *apitypes.PlanResponse) templates.RollbackKeptData {
 	if planResp == nil {
-		return nil
+		return templates.RollbackKeptData{}
 	}
-	kept := make([]string, 0, len(planResp.RollbackKeeps))
+	kept := templates.RollbackKeptData{PlanID: planResp.RollbackKeepsPlanID}
 	for _, change := range planResp.RollbackKeeps {
-		kept = append(kept, change.DDL)
+		kept.Statements = append(kept.Statements, change.DDL)
 	}
 	return kept
 }
@@ -460,7 +460,7 @@ func (h *Handler) rollbackCommentData(database, dbType, environment, sourceApply
 	}
 
 	commentData.Changes = rollbackKeyspaceChanges(planResp.Changes)
-	commentData.RollbackKeeps = rollbackKeptStatements(planResp)
+	commentData.RollbackKeeps = rollbackKept(planResp)
 	commentData.DirectChanges = planDirectChanges(planResp)
 	if unsafe := planUnsafeChanges(planResp); len(unsafe) > 0 {
 		commentData.HasUnsafeChanges = true

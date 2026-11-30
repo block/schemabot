@@ -4021,6 +4021,9 @@ func (s *Service) ExecuteRollbackPlanForApply(ctx context.Context, apply *storag
 
 	out := planResponseFromProto(resp)
 	out.RollbackKeeps = rollbackKeptChanges(plan)
+	if len(out.RollbackKeeps) > 0 {
+		out.RollbackKeepsPlanID = plan.PlanIdentifier
+	}
 	return out, nil
 }
 

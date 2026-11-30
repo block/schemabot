@@ -12,7 +12,8 @@ import (
 // RenderRollbackPlanComment renders the rollback plan comment markdown.
 // Reuses PlanCommentData since rollback plans have the same structure as regular plans.
 func RenderRollbackPlanComment(data PlanCommentData) string {
-	return renderWithinCommentLimit(countPlanDDLBlocks(data.Changes), 0, func(budget *ddlBlockBudget) string {
+	blocks := countPlanDDLBlocks(data.Changes) + data.RollbackKeeps.blocks()
+	return renderWithinCommentLimit(blocks, 0, func(budget *ddlBlockBudget) string {
 		return renderRollbackPlanComment(data, budget)
 	})
 }
@@ -39,7 +40,8 @@ func renderRollbackPlanComment(data PlanCommentData, budget *ddlBlockBudget) str
 
 	// Detailed changes
 	writeKeyspaceChanges(&sb, data, budget)
-	writeRollbackKeeps(&sb, data.ApplyID, data.RollbackKeeps)
+	writeRollbackKeeps(&sb, data.ApplyID, storedPlanRef{cliName: data.CLIName, environment: data.Environment, id: data.RollbackKeeps.PlanID},
+		data.RollbackKeeps.Statements, budget)
 
 	// The rollback's unsafe changes are named here, because confirming them
 	// takes --allow-unsafe and the operator should see what that destroys.
@@ -334,35 +336,59 @@ func pronoun(n int, one, many string) string {
 	return many
 }
 
+// RollbackKeptData is what an apply being rolled back changed that the
+// rollback leaves in place (apitypes.PlanResponse.RollbackKeeps).
+type RollbackKeptData struct {
+	// Statements are the kept statements, in the order the apply ran them.
+	Statements []string
+	// PlanID is the stored plan the apply ran, which holds every statement in
+	// full, so a list cut to fit the comment names where the rest is.
+	PlanID string
+}
+
+// blocks is the number of DDL blocks the kept statements render as.
+func (k RollbackKeptData) blocks() int {
+	if len(k.Statements) == 0 {
+		return 0
+	}
+	return 1
+}
+
 // RenderRollbackNothingToDo renders the message posted when a rollback plan
-// produces no schema changes for the supplied apply ID. kept is the apply's
-// statements the rollback leaves in place: when there are any, the message
-// names them instead of saying the schema matches the state before the apply.
-func RenderRollbackNothingToDo(database, environment, applyID string, kept []string) string {
-	if len(kept) == 0 {
+// produces no schema changes for the supplied apply ID. kept is what the
+// apply changed that the rollback leaves in place: when there is any, the
+// message names it instead of saying the schema matches the state before the
+// apply. cliName is the CLI a list cut to fit names to print the rest.
+func RenderRollbackNothingToDo(database, environment, applyID, cliName string, kept RollbackKeptData) string {
+	if len(kept.Statements) == 0 {
 		return fmt.Sprintf("## Nothing to Rollback\n\n"+
 			"**Database**: `%s` | **Environment**: `%s`\n\n"+
 			"The database schema already matches the state before apply `%s`. No rollback needed.",
 			database, environment, applyID)
 	}
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "## Nothing Else to Roll Back\n\n**Database**: `%s` | **Environment**: `%s`\n\n", database, environment)
-	writeRollbackKeeps(&sb, applyID, kept)
-	sb.WriteString(presentation.RollbackNothingElse)
-	return sb.String()
+	return renderWithinCommentLimit(kept.blocks(), 0, func(budget *ddlBlockBudget) string {
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "## Nothing Else to Roll Back\n\n**Database**: `%s` | **Environment**: `%s`\n\n", database, environment)
+		writeRollbackKeeps(&sb, applyID, storedPlanRef{cliName: cliName, environment: environment, id: kept.PlanID}, kept.Statements, budget)
+		sb.WriteString(presentation.RollbackNothingElse)
+		return sb.String()
+	})
 }
 
 // writeRollbackKeeps names the statements of the apply being rolled back that
-// the rollback leaves in place, or writes nothing when there are none.
-func writeRollbackKeeps(sb *strings.Builder, applyID string, kept []string) {
+// the rollback leaves in place, or writes nothing when there are none. They
+// come from the PR's schema files, so they render in one SQL block whose
+// fence no backtick run inside can close, drawing on the comment's DDL
+// budget: a list cut to fit names the stored plan the apply ran, which holds
+// every kept statement.
+func writeRollbackKeeps(sb *strings.Builder, applyID string, plan storedPlanRef, kept []string, budget *ddlBlockBudget) {
 	if len(kept) == 0 {
 		return
 	}
-	fmt.Fprintf(sb, "%s %s\n\n```sql\n", glyph.Attention, presentation.RollbackKeeps("`"+applyID+"`"))
-	for _, statement := range kept {
-		sb.WriteString(statement + "\n")
-	}
-	sb.WriteString("```\n\n")
+	fmt.Fprintf(sb, "%s %s\n\n", glyph.Attention, presentation.RollbackKeeps("`"+applyID+"`"))
+	defer budget.pointAt(plan)()
+	writeSQLFencedBlock(sb, strings.Join(kept, "\n"), budget)
+	sb.WriteString("\n")
 }
 
 // RenderRollbackLockNotOwned renders the message posted when rollback-confirm is

@@ -97,9 +97,9 @@ func TestLocalClientEnumTypeFilePlanAndApply(t *testing.T) {
 		assert.Equal(t, wantDDL[i], change.Ddl)
 		assert.Equal(t, wantType[i], change.ChangeType)
 	}
-	assert.Equal(t, []string{"Rollback keeps the label 'packed' on `order_status`: PostgreSQL can't remove an enum label."}, changes[0].Notes,
+	assert.Equal(t, []string{"Rollback keeps the label `'packed'` on `order_status`: PostgreSQL can't remove an enum label."}, changes[0].Notes,
 		"the plan says a rollback keeps each label before anyone applies it")
-	assert.Equal(t, []string{"Rollback keeps the label 'delivered' on `order_status`: PostgreSQL can't remove an enum label."}, changes[1].Notes)
+	assert.Equal(t, []string{"Rollback keeps the label `'delivered'` on `order_status`: PostgreSQL can't remove an enum label."}, changes[1].Notes)
 	assert.Empty(t, changes[2].Notes)
 
 	result, err := client.Apply(t.Context(), &ternv1.ApplyRequest{PlanId: plan.PlanId, Environment: localClientTestEnvironment, DdlChanges: changes})

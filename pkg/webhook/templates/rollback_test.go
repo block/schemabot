@@ -1,6 +1,7 @@
 package templates
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -384,7 +385,7 @@ func TestRenderRollbackBlockedByLock(t *testing.T) {
 }
 
 func TestRenderRollbackNothingToDo(t *testing.T) {
-	rendered := RenderRollbackNothingToDo("testapp", "staging", "apply-xyz", nil)
+	rendered := RenderRollbackNothingToDo("testapp", "staging", "apply-xyz", "schemabot", RollbackKeptData{})
 	assert.Contains(t, rendered, "## Nothing to Rollback")
 	assert.Contains(t, rendered, "`testapp`")
 	assert.Contains(t, rendered, "`staging`")
@@ -507,7 +508,7 @@ func TestRollbackTemplates_NoStrayWhitespace(t *testing.T) {
 		"Rejected":                  RenderRollbackRejected(RollbackRejectedData{ApplyID: "a", Database: "d", Environment: "e", Reason: "r"}),
 		"BlockedByLockPR":           RenderRollbackBlockedByLock("d", "e", "o", "r", 1, "", LockedDatabaseApply{}),
 		"BlockedByLockOwner":        RenderRollbackBlockedByLock("d", "e", "o", "", 0, "", LockedDatabaseApply{}),
-		"NothingToDo":               RenderRollbackNothingToDo("d", "e", "a", nil),
+		"NothingToDo":               RenderRollbackNothingToDo("d", "e", "a", "schemabot", RollbackKeptData{}),
 		"LockNotOwned":              RenderRollbackLockNotOwned("d", "e", "o"),
 		"AlreadyRolledBack":         RenderRollbackAlreadyRolledBack("d", "e"),
 		"AlreadyRolledBackLockHeld": RenderRollbackAlreadyRolledBackLockHeld("d", "e", "o", ""),
@@ -634,9 +635,12 @@ func TestRenderRollbackOfRolloutUnsupported(t *testing.T) {
 // the labels stay. The reply names them instead of saying the schema matches
 // its state before the apply.
 func TestRenderRollbackNothingToDoNamesWhatTheRollbackKeeps(t *testing.T) {
-	rendered := RenderRollbackNothingToDo("testapp", "staging", "apply-xyz", []string{
-		"ALTER TYPE app.mood ADD VALUE 'meh' BEFORE 'ok'",
-		"ALTER TYPE app.mood ADD VALUE 'happy'",
+	rendered := RenderRollbackNothingToDo("testapp", "staging", "apply-xyz", "schemabot", RollbackKeptData{
+		Statements: []string{
+			"ALTER TYPE app.mood ADD VALUE 'meh' BEFORE 'ok'",
+			"ALTER TYPE app.mood ADD VALUE 'happy'",
+		},
+		PlanID: "plan_source",
 	})
 	assert.Equal(t, "## Nothing Else to Roll Back\n\n"+
 		"**Database**: `testapp` | **Environment**: `staging`\n\n"+
@@ -650,7 +654,7 @@ func TestRenderRollbackNothingToDoNamesWhatTheRollbackKeeps(t *testing.T) {
 // of the same apply that it leaves in place, beneath the statements it runs.
 func TestRenderRollbackPlanCommentNamesWhatTheRollbackKeeps(t *testing.T) {
 	data := sampleRollbackPlanUnsafeData()
-	data.RollbackKeeps = []string{"CREATE TYPE app.mood AS ENUM ('sad', 'ok')"}
+	data.RollbackKeeps = RollbackKeptData{Statements: []string{"CREATE TYPE app.mood AS ENUM ('sad', 'ok')"}, PlanID: "plan_source"}
 	rendered := RenderRollbackPlanComment(data)
 	keeps := "⚠️ Rollback keeps these changes from `apply_8c2f4e1a`: it reverses only table changes, and PostgreSQL can't remove an enum label.\n\n" +
 		"```sql\nCREATE TYPE app.mood AS ENUM ('sad', 'ok')\n```\n"
@@ -659,4 +663,39 @@ func TestRenderRollbackPlanCommentNamesWhatTheRollbackKeeps(t *testing.T) {
 		"the kept changes follow the statements the rollback runs")
 	assert.NotContains(t, RenderRollbackPlanComment(sampleRollbackPlanUnsafeData()), "Rollback keeps",
 		"a rollback that keeps nothing says nothing about it")
+}
+
+// A kept statement comes from the PR's schema files, so a backtick run inside
+// it must not close the block it renders in: the fence outgrows it.
+func TestRenderRollbackKeepsFencesPastBacktickRuns(t *testing.T) {
+	statement := "ALTER TYPE app.mood ADD VALUE E'ok\\n```\\n**bold**'"
+	statement = strings.ReplaceAll(statement, "\\n", "\n")
+	rendered := RenderRollbackNothingToDo("testapp", "staging", "apply-xyz", "schemabot", RollbackKeptData{
+		Statements: []string{statement},
+		PlanID:     "plan_source",
+	})
+	assert.Contains(t, rendered, "````sql\n"+statement+"\n````\n")
+}
+
+// A list of kept statements too long for one comment is cut to fit, and the
+// marker names the stored plan the rolled-back apply ran, which holds every
+// statement, in both rendering paths.
+func TestRenderRollbackKeepsCutToFitPointsAtTheSourcePlan(t *testing.T) {
+	statements := make([]string, 0, 2000)
+	for i := range 2000 {
+		statements = append(statements, fmt.Sprintf("ALTER TYPE app.mood ADD VALUE 'label_%04d_%s'", i, strings.Repeat("x", 40)))
+	}
+	kept := RollbackKeptData{Statements: statements, PlanID: "plan_source"}
+	pointer := "the full plan is available from the CLI with `schemabot list-plans -e staging plan_source`"
+
+	nothingElse := RenderRollbackNothingToDo("testapp", "staging", "apply-xyz", "schemabot", kept)
+	assert.LessOrEqual(t, len(nothingElse), GitHubIssueCommentMaxChars)
+	assert.Contains(t, nothingElse, pointer)
+	assert.Contains(t, nothingElse, "Nothing else to roll back", "the closing line survives the cut")
+
+	data := sampleRollbackPlanUnsafeData()
+	data.RollbackKeeps = kept
+	plan := RenderRollbackPlanComment(data)
+	assert.LessOrEqual(t, len(plan), GitHubIssueCommentMaxChars)
+	assert.Contains(t, plan, pointer)
 }

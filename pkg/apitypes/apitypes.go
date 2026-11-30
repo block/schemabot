@@ -1124,6 +1124,9 @@ type PlanResponse struct {
 	// type the apply created and a label it added stay. Empty on every other
 	// plan, and on a rollback whose source apply changed no type.
 	RollbackKeeps []*RollbackKeptChange `json:"rollback_keeps,omitempty"`
+	// RollbackKeepsPlanID is the stored plan the rolled-back apply ran, which
+	// holds every statement RollbackKeeps lists. Empty when RollbackKeeps is.
+	RollbackKeepsPlanID string `json:"rollback_keeps_plan_id,omitempty"`
 }
 
 // PlanRolloutResponse is the plan of every member of a rollout.

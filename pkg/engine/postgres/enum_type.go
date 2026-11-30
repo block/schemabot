@@ -17,6 +17,7 @@ import (
 
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // planEnumType plans one enum types file against the type of the same name
@@ -137,11 +138,16 @@ func enumTypeChanges(database, namespace string, report pgplan.Report, parser dd
 // rollback of the apply keeps it. PostgreSQL cannot drop an enum label, and a
 // rollback restores only the namespace's tables, so neither a created type
 // nor an added label is undone. The plan says so before anyone applies.
+// The type and the label come from the schema files, so each renders in a
+// code span sized past any backtick run in it, the label as the string
+// constant SQL would quote it: the PR comment then shows both as written,
+// and a label that reads as a mention or a link stays literal.
 func enumStepRollbackNote(typeName string, operation ddl.StatementType, parsed pgstatement.Statement) string {
 	if operation == ddl.StatementCreateType {
-		return fmt.Sprintf("Rollback keeps the type `%s`: a rollback reverses only table changes.", typeName)
+		return fmt.Sprintf("Rollback keeps the type %s: a rollback reverses only table changes.", codeName(typeName))
 	}
-	return fmt.Sprintf("Rollback keeps the label '%s' on `%s`: PostgreSQL can't remove an enum label.", strings.ReplaceAll(parsed.AddedEnumValue(), "'", "''"), typeName)
+	return fmt.Sprintf("Rollback keeps the label %s on %s: PostgreSQL can't remove an enum label.",
+		ui.CodeSpan(enumLabelLiteral(parsed.AddedEnumValue())), codeName(typeName))
 }
 
 // enumStepBlockedReason is the reason an enum type step is blocked with when

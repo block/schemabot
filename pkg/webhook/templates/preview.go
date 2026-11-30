@@ -210,8 +210,8 @@ func PreviewCommentPlanEnumLabels() string {
 			Keyspace:   "app",
 			Statements: []string{meh, happy},
 			Notes: map[string][]string{
-				meh:   {"Rollback keeps the label 'meh' on `mood`: PostgreSQL can't remove an enum label."},
-				happy: {"Rollback keeps the label 'happy' on `mood`: PostgreSQL can't remove an enum label."},
+				meh:   {"Rollback keeps the label `'meh'` on `mood`: PostgreSQL can't remove an enum label."},
+				happy: {"Rollback keeps the label `'happy'` on `mood`: PostgreSQL can't remove an enum label."},
 			},
 		}},
 	})
@@ -4114,9 +4114,12 @@ func PreviewCommentRollbackSummaryCompleted() string {
 // reply names them rather than saying the schema matches its state before
 // the apply.
 func PreviewCommentRollbackNothingElse() string {
-	return RenderRollbackNothingToDo("testapp", "staging", "apply_8c2f4e1a", []string{
-		"ALTER TYPE app.mood ADD VALUE 'meh' BEFORE 'ok'",
-		"ALTER TYPE app.mood ADD VALUE 'happy'",
+	return RenderRollbackNothingToDo("testapp", "staging", "apply_8c2f4e1a", "schemabot", RollbackKeptData{
+		Statements: []string{
+			"ALTER TYPE app.mood ADD VALUE 'meh' BEFORE 'ok'",
+			"ALTER TYPE app.mood ADD VALUE 'happy'",
+		},
+		PlanID: "plan_5d9e3b7c",
 	})
 }
 
