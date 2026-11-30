@@ -1155,9 +1155,10 @@ plan: a namespace that `ignore_namespaces` leaves out of a plan counts as
 unmanaged in it, so the same key can plan in one environment and be refused in
 another, and onboarding a namespace later turns keys into it into refusals.
 
-A key into `public` is refused too, whether the file is in `public` or another
-namespace, because every plan reads `public` on its search path. Keep the
-referenced table in the file's own namespace.
+A key into `public` from another namespace is refused too, and so is one
+written as `public.<table>` from a file in `public`, because every plan reads
+`public` on its search path. Keep the referenced table in the file's own
+namespace, and in a file in `public` reference it unqualified.
 
 The referenced table must already exist on the target. A table the same plan
 creates does not count: create the referenced table first, then add the key.
