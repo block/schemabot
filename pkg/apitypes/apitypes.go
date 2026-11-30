@@ -1022,6 +1022,13 @@ type ControlRequest struct {
 	// and validates it: the routes read the same field from their own
 	// request types and validate it themselves.
 	Override string `json:"override,omitempty"`
+	// CommandID names the operator command this request carries
+	// (storage.NewControlCommandID), for a caller that can send the same
+	// command more than once, such as a redelivered PR comment. A send of a
+	// command the schema change already settled answers with that outcome
+	// (ControlStatusAlreadyHandled) and is not run again. Only in-process
+	// callers set it: the HTTP routes never read it.
+	CommandID string `json:"-"`
 }
 
 // =============================================================================
@@ -2199,6 +2206,11 @@ const (
 	// schema change was stopped with a start queued that had not taken effect:
 	// the stop withdrew the start, and the schema change stays stopped.
 	ControlStatusStartWithdrawn = "start_withdrawn"
+	// ControlStatusAlreadyHandled answers a re-send of an operator command
+	// (ControlRequest.CommandID) the schema change already settled: nothing
+	// new was recorded, and ErrorMessage carries the failure when the command
+	// failed. Only in-process callers that name a command receive it.
+	ControlStatusAlreadyHandled = "already_handled"
 )
 
 // StopResponse is the HTTP response for POST /api/stop.
