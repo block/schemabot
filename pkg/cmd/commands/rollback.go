@@ -26,6 +26,8 @@ type RollbackCmd struct {
 
 // Run executes the rollback command.
 func (cmd *RollbackCmd) Run(ctx context.Context, g *Globals) error {
+	// Resolved once, so the watch and the options sent with the rollback agree.
+	cmd.Output = cmd.Output.forTerminal(watchTerminal())
 	ep, err := resolveControlFlags(g.Endpoint, g.Profile, cmd.ApplyID, cmd.Environment)
 	if err != nil {
 		return err

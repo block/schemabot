@@ -44,6 +44,35 @@ func TestBranchFlagValidation(t *testing.T) {
 	}
 }
 
+// The interactive watcher needs a terminal on stdin and stdout, so without
+// one a command follows progress as log lines. A format the operator chose,
+// log or json, is kept either way.
+func TestOutputFormatForTerminal(t *testing.T) {
+	tests := []struct {
+		format      OutputFormat
+		hasTerminal bool
+		want        OutputFormat
+	}{
+		{OutputFormatInteractive, true, OutputFormatInteractive},
+		{OutputFormatInteractive, false, OutputFormatLog},
+		{"", false, OutputFormatLog},
+		{OutputFormatLog, true, OutputFormatLog},
+		{OutputFormatJSON, false, OutputFormatJSON},
+		{OutputFormatJSON, true, OutputFormatJSON},
+	}
+	for _, tt := range tests {
+		assert.Equal(t, tt.want, tt.format.forTerminal(tt.hasTerminal), "format %q, terminal %v", tt.format, tt.hasTerminal)
+	}
+}
+
+// Without a terminal nobody can review a PlanetScale deploy request from the
+// watcher, so the apply resolves to log lines and does not defer the deploy.
+func TestBuildApplyOptionsDoesNotDeferDeployWithoutATerminal(t *testing.T) {
+	format := OutputFormatInteractive.forTerminal(false)
+	options := buildApplyOptions(&apitypes.PlanResponse{Engine: storage.EnginePlanetScale}, false, false, false, false, "", true, format)
+	assert.NotContains(t, options, "defer_deploy")
+}
+
 func TestBuildApplyOptionsDefersDeployOnlyForPlanetScale(t *testing.T) {
 	tests := []struct {
 		name         string

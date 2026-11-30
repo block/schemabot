@@ -481,7 +481,9 @@ Do you want to apply these changes? Only 'yes' will be accepted: yes
 ```
 
 The animation shows the progress after confirmation. `-y` skips the prompt;
-it does not grant permissions or bypass safety checks.
+it does not grant permissions or bypass safety checks. Without a terminal, as
+under an agent, in CI, or with output sent to a file, `apply`, `rollback`,
+`start`, and `release` follow progress as log lines, the same as `-o log`.
 
 After the apply completes, plan again against the same environment:
 

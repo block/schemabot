@@ -45,6 +45,8 @@ type ApplyCmd struct {
 
 // Run executes the apply command.
 func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
+	// Resolved once, so the watch and the options sent with the apply agree.
+	cmd.Output = cmd.Output.forTerminal(watchTerminal())
 	if cmd.NoLock && cmd.Force {
 		return fmt.Errorf("--force requires locking to break an existing lock; remove --no-lock to use it")
 	}
@@ -542,7 +544,8 @@ func lockKeptReason(applyID, environment string, progress *apitypes.ProgressResp
 // Three modes are available:
 //
 //   - interactive (default): Full-screen TUI with progress bars, spinners, and
-//     keyboard controls (stop, cutover). Requires a TTY. Provides a
+//     keyboard controls (stop, cutover). Requires a TTY; without one on
+//     stdin and stdout, the command uses log instead. Provides a
 //     rich, real-time view of progress. Best when a human is watching — local
 //     development, production operations, etc.
 //
@@ -577,6 +580,28 @@ const (
 // with the apply read a format the same way.
 func (f OutputFormat) interactive() bool {
 	return f != OutputFormatLog && f != OutputFormatJSON
+}
+
+// watchTerminal reports whether a person is at a terminal to drive the
+// interactive watcher, which reads keys from stdin and redraws stdout. It is
+// a variable that tests can stand in for.
+var watchTerminal = func() bool { return ui.IsTerminal(os.Stdin) && ui.IsTerminal(os.Stdout) }
+
+// forTerminal is the format a command follows progress in. The interactive
+// watcher needs a terminal on stdin and stdout, so without one, as under an
+// agent, in CI, or with output sent to a file, progress follows as log lines,
+// as -o log does, rather than failing once the change has started.
+func (f OutputFormat) forTerminal(hasTerminal bool) OutputFormat {
+	if f.interactive() && !hasTerminal {
+		return OutputFormatLog
+	}
+	return f
+}
+
+// followControlledApply follows the apply a control command acted on: in the
+// interactive watcher at a terminal, or as log lines without one.
+func followControlledApply(ctx context.Context, endpoint, applyID, environment string) error {
+	return WatchApplyProgressWithFormat(ctx, endpoint, applyID, environment, true, OutputFormatInteractive.forTerminal(watchTerminal()), 0)
 }
 
 // WatchApplyProgressWithFormat polls the progress API by apply ID with the
