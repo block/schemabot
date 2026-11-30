@@ -368,18 +368,19 @@ const failedApplyRemedyBudget = maxCheckRunTextLength / 8
 // deployment, and `checks show` names the same command for the same row
 // (checkstate.PlanCommand). When any failed row's change was rolled back or
 // is no longer in the pull request, the remedy does not offer to apply it
-// again. The commands stop at failedApplyRemedyBudget; the rest are counted,
-// and the table above still lists every failed database.
+// again and names the plan of each environment, not of each database. Otherwise
+// the commands stop at failedApplyRemedyBudget; the rest are counted, and the
+// table above still lists every failed database.
 func failedApplyRemedy(checks []*storage.Check, tenant string) string {
 	type target struct{ environment, database string }
 	var failed []target
-	remedy := checkstate.ReconciliationRemedy
+	matchTarget := false
 	for _, c := range checks {
 		if !settledApplyFailure(c) {
 			continue
 		}
 		if checkstate.ReapplyIsNotTheRemedy(c.BlockingReason) {
-			remedy = checkstate.MatchTargetRemedy
+			matchTarget = true
 		}
 		t := target{c.Environment, c.DatabaseName}
 		if !slices.Contains(failed, t) {
@@ -392,6 +393,21 @@ func failedApplyRemedy(checks []*storage.Check, tenant string) string {
 	slices.SortFunc(failed, func(a, b target) int {
 		return cmp.Or(cmp.Compare(a.environment, b.environment), cmp.Compare(a.database, b.database))
 	})
+	if matchTarget {
+		// A pull request that stopped changing a database has no schema files
+		// for a plan to find that database by, so the plan names each
+		// environment instead. It plans every database the pull request still
+		// changes there, so it covers the other failed rows too. Environments
+		// are few, so the list needs no budget.
+		var commands []string
+		for _, t := range failed {
+			command := checkstate.PlanEnvironmentCommand(t.environment, tenant)
+			if !slices.Contains(commands, command) {
+				commands = append(commands, command)
+			}
+		}
+		return "\n**To clear this:** " + checkstate.MatchTargetRemedy(commands...) + "\n"
+	}
 	var commands []string
 	size := 0
 	for _, t := range failed {
@@ -402,7 +418,7 @@ func failedApplyRemedy(checks []*storage.Check, tenant string) string {
 		commands = append(commands, command)
 		size += len(command)
 	}
-	return "\n**To clear this:** " + remedy(commands...) + otherFailedDatabases(len(failed)-len(commands)) + "\n"
+	return "\n**To clear this:** " + checkstate.ReconciliationRemedy(commands...) + otherFailedDatabases(len(failed)-len(commands)) + "\n"
 }
 
 // otherFailedDatabases points at the failed databases the remedy had no room

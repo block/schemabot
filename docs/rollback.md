@@ -43,11 +43,16 @@ whether you want it:
 
 ### Once the pull request has merged
 
-Open a new pull request that changes the schema files back. Don't roll back
-the merged pull request's apply: the base branch still declares the change, so
-the next pull request that plans this database would propose it again. A new
-pull request keeps the schema files and the database in agreement, and it goes
-through the usual review, environment order and checks.
+Open a new pull request that changes the schema files back. SchemaBot refuses
+a rollback comment on a merged pull request: the base branch still declares
+the change, so the next pull request that plans this database would propose it
+again. A new pull request keeps the schema files and the database in
+agreement, and it goes through the usual review, environment order and checks.
+
+If the merged pull request still holds the database lock, for example from a
+rollback planned before the merge, the refusal says so. Comment
+`schemabot unlock` on the merged pull request to release it, so the new pull
+request can apply.
 
 ### Undo the change with an apply
 
@@ -182,7 +187,9 @@ apply:
 - **has completed.** A running or stopped apply is stopped or cancelled
   instead.
 - **is the latest completed apply** on its database and environment.
-- **ran from this pull request**, when you roll back with a comment.
+- **ran from this pull request**, when you roll back with a comment, and the
+  pull request hasn't merged. A closed pull request that never merged can
+  still roll back.
 - **saved the schema when it was planned.** If it couldn't, the refusal names
   the tables and why.
 - **ran on one target, in an environment that routes to one target.** A

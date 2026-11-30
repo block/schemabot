@@ -937,8 +937,25 @@ on its own (MG-10). Once the apply has settled, a person makes the pull
 request and the target agree, by applying the change again or changing the
 pull request to match the target. A change a rollback undid, or one the pull
 request no longer carries, is not applied again: the pull request changes to
-match the target. Then they comment the plan the row's `do:` line names. That plan clears the block once the two match, and otherwise
-lists what still differs.
+match the target. Then they comment the plan the row's `do:` line names. That
+plan clears the block once the two match, and otherwise lists what still
+differs. For those two reasons the line names the plan of the row's
+environment, `schemabot plan -e <environment>`, not of its database.
+
+A pull request that no longer changes the database has no schema files to find
+its configuration by, and has no SchemaBot files at all if that was its only
+database. The environment's plan then only refreshes the checks of the pull
+request: nothing is compared, and the passing check certifies only that the
+pull request no longer changes managed files. When the pull request still
+plans another database in that environment, the environment's plan comment
+also settles the rows of the databases it no longer plans, the way a push
+does: a plan-only or rolled-back row turns successful, and a row an apply
+owns stays blocked until the target is reconciled. A plan comment naming one
+database (`-d`) leaves the other databases' rows as they are. To compare the pull request with
+the target, add or toggle a `# nonce` comment line in that database's
+`schemabot.yaml` and plan again; an empty plan means the two match (see
+[reconciling drift with a nonce edit](pre-merge-workflow.md#reconciling-drift-with-a-nonce-edit)).
+The `do:` line says so.
 
 ### Backfilling missing Check Runs
 
@@ -1567,7 +1584,7 @@ SchemaBot can safely watch progress or update the required check state.
 If the rollback apply fails, the watcher records `failure`. If the rollback
 apply succeeds, SchemaBot returns the check to `action_required` and recomputes
 the aggregate. That is intentional: the target environment no longer contains
-the PR's desired schema changes, so the PR must apply them again or remove them.
+the PR's desired schema changes, so the PR changes to match the target.
 
 Rollback completion uses the same ownership guard as apply completion. An old
 rollback watcher cannot overwrite a newer plan or newer apply result.
