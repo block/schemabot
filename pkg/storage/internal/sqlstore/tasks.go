@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"slices"
 	"strconv"
@@ -817,11 +818,30 @@ const tableOwnerLookupLimit = 20
 // to. The aggregate runs in SQL rather than over a loaded task list because it
 // is on the plan path: one query per table the plan would drop, served by the
 // tasks index on (database_name, database_type, environment, table_name).
+//
+// A PostgreSQL set of new objects is stored as one task under its first
+// table, so a second query finds the sets that create the table under
+// another name, and each candidate is read to confirm it.
 func (s *taskStore) FindTableOwners(ctx context.Context, ref storage.TableRef) ([]storage.TableOwner, error) {
 	ref.Database = storage.CanonicalKey(ref.Database)
 	ref.DatabaseType = storage.CanonicalKey(ref.DatabaseType)
 	ref.Environment = storage.CanonicalKey(ref.Environment)
 
+	owners, err := s.directTableOwners(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	if ref.DatabaseType != storage.DatabaseTypePostgres {
+		return owners, nil
+	}
+	setOwners, err := s.newObjectSetOwners(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	return mergeTableOwners(owners, setOwners), nil
+}
+
+func (s *taskStore) directTableOwners(ctx context.Context, ref storage.TableRef) ([]storage.TableOwner, error) {
 	rows, err := s.db.QueryContext(ctx, fmt.Sprintf(`
 		SELECT repository, pull_request, MAX(created_at)
 		FROM tasks
@@ -851,6 +871,94 @@ func (s *taskStore) FindTableOwners(ctx context.Context, ref storage.TableRef) (
 			ref.Database, ref.TableName, ref.DatabaseType, ref.Environment, err)
 	}
 	return owners, nil
+}
+
+// newObjectSetCandidateLimit bounds how many stored DDLs the set lookup
+// reads. A candidate only mentions the table's name, so a foreign key to the
+// table matches too, and each is parsed to confirm it creates the table. The
+// bound keeps a table referenced from a long history from turning a plan into
+// a scan, and is wider than the owner bound so references do not crowd out
+// the sets.
+const newObjectSetCandidateLimit = 4 * tableOwnerLookupLimit
+
+// newObjectSetOwners returns the pull requests whose stored set of new
+// objects creates the table in ref under another table's task.
+func (s *taskStore) newObjectSetOwners(ctx context.Context, ref storage.TableRef) ([]storage.TableOwner, error) {
+	rows, err := s.db.QueryContext(ctx, fmt.Sprintf(`
+		SELECT repository, pull_request, created_at, ddl
+		FROM tasks
+		WHERE database_name = ? AND database_type = ? AND environment = ? AND table_name != ?
+		  AND repository != '' AND pull_request > 0
+		  AND ddl LIKE ? ESCAPE '!'
+		ORDER BY created_at DESC
+		LIMIT %d
+	`, newObjectSetCandidateLimit), ref.Database, ref.DatabaseType, ref.Environment, ref.TableName, "%"+escapeLike(ref.TableName)+"%")
+	if err != nil {
+		return nil, fmt.Errorf("query new object sets creating %s.%s (%s, %s): %w",
+			ref.Database, ref.TableName, ref.DatabaseType, ref.Environment, err)
+	}
+	defer utils.CloseAndLog(rows)
+
+	var owners []storage.TableOwner
+	for rows.Next() {
+		var owner storage.TableOwner
+		var stored sql.NullString
+		if err := rows.Scan(&owner.Repository, &owner.PullRequest, &owner.LastSeen, &stored); err != nil {
+			return nil, fmt.Errorf("scan new object set creating %s.%s (%s, %s): %w",
+				ref.Database, ref.TableName, ref.DatabaseType, ref.Environment, err)
+		}
+		set, _, err := storage.ReadNewObjectSet(ref.DatabaseType, stored.String)
+		if err != nil {
+			return nil, fmt.Errorf("read the stored DDL of %s#%d as a new object set for %s.%s (%s, %s): %w",
+				owner.Repository, owner.PullRequest, ref.Database, ref.TableName, ref.DatabaseType, ref.Environment, err)
+		}
+		if slices.Contains(set.Tables, ref.TableName) {
+			owners = append(owners, owner)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read new object sets creating %s.%s (%s, %s): %w",
+			ref.Database, ref.TableName, ref.DatabaseType, ref.Environment, err)
+	}
+	return owners, nil
+}
+
+// escapeLike escapes the LIKE wildcards in s for a pattern that declares
+// ESCAPE '!', so a table name such as order_items matches only itself.
+func escapeLike(s string) string {
+	return strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(s)
+}
+
+// mergeTableOwners combines owner lists into one entry per pull request with
+// its latest sighting, most recent first, within tableOwnerLookupLimit.
+func mergeTableOwners(lists ...[]storage.TableOwner) []storage.TableOwner {
+	type key struct {
+		repository  string
+		pullRequest int
+	}
+	latest := map[key]storage.TableOwner{}
+	for _, list := range lists {
+		for _, owner := range list {
+			k := key{owner.Repository, owner.PullRequest}
+			if seen, ok := latest[k]; !ok || owner.LastSeen.After(seen.LastSeen) {
+				latest[k] = owner
+			}
+		}
+	}
+	merged := slices.Collect(maps.Values(latest))
+	slices.SortFunc(merged, func(a, b storage.TableOwner) int {
+		if c := b.LastSeen.Compare(a.LastSeen); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.Repository, b.Repository); c != 0 {
+			return c
+		}
+		return a.PullRequest - b.PullRequest
+	})
+	if len(merged) > tableOwnerLookupLimit {
+		merged = merged[:tableOwnerLookupLimit]
+	}
+	return merged
 }
 
 // List returns tasks matching the filter criteria.

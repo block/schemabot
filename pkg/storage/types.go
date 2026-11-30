@@ -1558,33 +1558,14 @@ func (p *Plan) RollbackKeptChanges() ([]TableChange, error) {
 // new objects creates along with tc's table. A change that is not such a set
 // creates no type.
 func (p *Plan) typesCreatedWith(tc TableChange) ([]TableChange, error) {
-	dialect := schema.DialectForDatabaseType(p.DatabaseType)
-	if dialect != schema.DialectPostgres {
-		return nil, nil
-	}
-	parser, err := ddl.ParserForDialect(dialect)
+	set, isSet, err := ReadNewObjectSet(p.DatabaseType, tc.DDL)
 	if err != nil {
-		return nil, fmt.Errorf("plan %s: read the create of table %s.%s: %w", p.PlanIdentifier, tc.Namespace, tc.Table, err)
+		return nil, fmt.Errorf("plan %s: read the types created with table %s.%s: %w", p.PlanIdentifier, tc.Namespace, tc.Table, err)
 	}
-	statements, err := parser.Split(tc.DDL)
-	if err != nil {
-		return nil, fmt.Errorf("plan %s: split the create of table %s.%s: %w", p.PlanIdentifier, tc.Namespace, tc.Table, err)
-	}
-	if len(statements) == 0 {
-		return nil, fmt.Errorf("plan %s: the create of table %s.%s has no statements", p.PlanIdentifier, tc.Namespace, tc.Table)
-	}
-	first, _, err := parser.Classify(statements[0])
-	if err != nil {
-		return nil, fmt.Errorf("plan %s: classify the create of table %s.%s: %w", p.PlanIdentifier, tc.Namespace, tc.Table, err)
-	}
-	if first != ddl.StatementCreateType {
+	if !isSet {
 		// A create that starts with its table, alone or with its indexes,
 		// creates no type.
 		return nil, nil
-	}
-	set, err := ddl.ParseNewObjectSet(parser, tc.DDL)
-	if err != nil {
-		return nil, fmt.Errorf("plan %s: read the types created with table %s.%s: %w", p.PlanIdentifier, tc.Namespace, tc.Table, err)
 	}
 	types := make([]TableChange, 0, len(set.Types))
 	for i, name := range set.Types {
@@ -1596,6 +1577,23 @@ func (p *Plan) typesCreatedWith(tc TableChange) ([]TableChange, error) {
 		})
 	}
 	return types, nil
+}
+
+// ReadNewObjectSet reads a stored DDL as a PostgreSQL set of new objects:
+// enum types and the new tables that use them, stored as one change under the
+// set's first table. Only PostgreSQL plans hold sets, so for any other
+// database type, and for any other DDL, it returns isSet false. A DDL that
+// starts like a set and cannot be read as one is an error.
+func ReadNewObjectSet(databaseType, ddlText string) (set ddl.NewObjectSet, isSet bool, err error) {
+	dialect := schema.DialectForDatabaseType(databaseType)
+	if dialect != schema.DialectPostgres {
+		return ddl.NewObjectSet{}, false, nil
+	}
+	parser, err := ddl.ParserForDialect(dialect)
+	if err != nil {
+		return ddl.NewObjectSet{}, false, fmt.Errorf("resolve the %s statement parser: %w", dialect, err)
+	}
+	return ddl.ReadNewObjectSet(parser, ddlText)
 }
 
 // RecordIgnoreTables stores the ignore_tables config the plan was reviewed

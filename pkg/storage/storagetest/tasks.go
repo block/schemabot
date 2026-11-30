@@ -65,6 +65,80 @@ func TestTasks(t *testing.T, h Harness) {
 		assert.Equal(t, 813, owners[0].PullRequest)
 	})
 
+	// A PostgreSQL set of new objects is stored as one task under its first
+	// table, so the lookup for a later table of the set finds the pull request
+	// that created it as well as the ones that changed it directly. A task that
+	// only mentions the table, such as a foreign key to it, is not an owner,
+	// and neither is a set stored in another environment.
+	t.Run("FindTableOwners_FindsATableCreatedInASetOfNewObjects", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "task_set_owner_db", storage.DatabaseTypePostgres)
+		apply := CreateApply(t, store, lock, "apply_task_set_owner", 830)
+		base := time.Now().UTC().Truncate(time.Second).Add(-time.Hour)
+
+		createOwned := func(identifier, table, environment string, pr int, ddl string, createdAt time.Time) {
+			task := newTask(apply, identifier, table, createdAt)
+			task.Repository = "octocat/hello-world"
+			task.PullRequest = pr
+			task.Environment = environment
+			task.State = state.Task.Completed
+			task.DDL = ddl
+			task.DDLAction = "create"
+			_, err := store.Tasks().Create(ctx, task)
+			require.NoError(t, err)
+		}
+		const set = `CREATE TYPE app.order_status AS ENUM ('new', 'paid');
+CREATE TABLE app.orders (id bigint PRIMARY KEY, status app.order_status NOT NULL);
+CREATE INDEX orders_status_idx ON app.orders (status);
+CREATE TABLE app.refunds (id bigint PRIMARY KEY, status app.order_status NOT NULL);`
+		createOwned("task_set_owner_set", "orders", "staging", 831, set, base)
+		createOwned("task_set_owner_other_env", "orders", "production", 832, set, base.Add(time.Minute))
+		createOwned("task_set_owner_reference", "refund_notes", "staging", 833,
+			"CREATE TABLE app.refund_notes (id bigint PRIMARY KEY, refund_id bigint REFERENCES app.refunds (id))", base.Add(2*time.Minute))
+		createOwned("task_set_owner_direct", "refunds", "staging", 834,
+			"ALTER TABLE app.refunds ADD COLUMN note text", base.Add(3*time.Minute))
+
+		owners, err := store.Tasks().FindTableOwners(ctx, storage.TableRef{
+			Database: apply.Database, DatabaseType: storage.DatabaseTypePostgres, Environment: "staging", TableName: "refunds",
+		})
+		require.NoError(t, err)
+		require.Len(t, owners, 2)
+		assert.Equal(t, 834, owners[0].PullRequest, "the pull request seen most recently comes first")
+		assert.WithinDuration(t, base.Add(3*time.Minute), owners[0].LastSeen, time.Second)
+		assert.Equal(t, 831, owners[1].PullRequest, "the set that created the table owns it")
+		assert.WithinDuration(t, base, owners[1].LastSeen, time.Second)
+
+		owners, err = store.Tasks().FindTableOwners(ctx, storage.TableRef{
+			Database: apply.Database, DatabaseType: storage.DatabaseTypePostgres, Environment: "staging", TableName: "orders",
+		})
+		require.NoError(t, err)
+		require.Len(t, owners, 1, "the set's first table is found by its own name, once")
+		assert.Equal(t, 831, owners[0].PullRequest)
+	})
+
+	// A stored DDL that starts like a set of new objects and cannot be read as
+	// one is a lookup error, so the plan path treats ownership as unresolved
+	// rather than missing the pull request that created the table.
+	t.Run("FindTableOwners_RefusesAnUnreadableSet", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "task_set_owner_bad_db", storage.DatabaseTypePostgres)
+		apply := CreateApply(t, store, lock, "apply_task_set_owner_bad", 840)
+		task := newTask(apply, "task_set_owner_bad", "orders", time.Now().UTC().Truncate(time.Second))
+		task.Repository = "octocat/hello-world"
+		task.PullRequest = 841
+		task.Environment = "staging"
+		task.DDL = "CREATE TYPE app.order_status AS ENUM ('new'); CREATE TABLE billing.refunds (id bigint PRIMARY KEY);"
+		_, err := store.Tasks().Create(ctx, task)
+		require.NoError(t, err)
+
+		_, err = store.Tasks().FindTableOwners(ctx, storage.TableRef{
+			Database: apply.Database, DatabaseType: storage.DatabaseTypePostgres, Environment: "staging", TableName: "refunds",
+		})
+		require.ErrorContains(t, err, "octocat/hello-world#841")
+	})
+
 	// GetNonTerminalByDatabase returns every task of the database whose stored
 	// state is not one of the four finished states, and no other database's
 	// tasks. Work that is running, waiting, stopped or waiting for a retry comes

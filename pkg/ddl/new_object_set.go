@@ -23,6 +23,58 @@ func (s NewObjectSet) StatementType(i int) StatementType {
 	return s.statementTypes[i]
 }
 
+// TableStatements returns the CREATE TABLE of table and the CREATE INDEX
+// statements that follow it, in order, or nil when the set does not create
+// table.
+func (s NewObjectSet) TableStatements(table string) []string {
+	var statements []string
+	tableIndex := -1
+	for i, stmt := range s.Statements {
+		switch s.statementTypes[i] {
+		case StatementCreateTable:
+			tableIndex++
+			if len(statements) > 0 {
+				return statements
+			}
+			if tableIndex < len(s.Tables) && s.Tables[tableIndex] == table {
+				statements = append(statements, stmt)
+			}
+		case StatementCreateIndex:
+			if len(statements) > 0 {
+				statements = append(statements, stmt)
+			}
+		}
+	}
+	return statements
+}
+
+// ReadNewObjectSet reads script as a set of new objects when its first
+// statement is CREATE TYPE, the only statement a set starts with. For any
+// other script it returns isSet false and no error, so a caller never
+// mistakes a single create for a set. A script that starts with CREATE TYPE
+// and is not an admitted set is an error.
+func ReadNewObjectSet(p StatementParser, script string) (set NewObjectSet, isSet bool, err error) {
+	statements, err := p.Split(script)
+	if err != nil {
+		return NewObjectSet{}, false, fmt.Errorf("split DDL script: %w", err)
+	}
+	if len(statements) < 2 {
+		return NewObjectSet{}, false, nil
+	}
+	first, _, err := p.Classify(statements[0])
+	if err != nil {
+		return NewObjectSet{}, false, fmt.Errorf("classify the first statement of a DDL script: %w", err)
+	}
+	if first != StatementCreateType {
+		return NewObjectSet{}, false, nil
+	}
+	set, err = ParseNewObjectSet(p, script)
+	if err != nil {
+		return NewObjectSet{}, false, err
+	}
+	return set, true, nil
+}
+
 // ParseNewObjectSet splits and classifies a DDL script as a set of new
 // objects: one or more CREATE TYPE ... AS ENUM statements, then one or more
 // CREATE TABLE statements, each followed only by CREATE INDEX statements on
