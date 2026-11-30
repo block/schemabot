@@ -9,14 +9,14 @@ import (
 )
 
 // changeWithRollbackBlocker is a namespace that adds a column while a table
-// in it holds a foreign key added NOT VALID, so the plan cannot save the
+// in it foreign keys are not supported in desired row security, so the plan cannot save the
 // namespace's current schema.
 func changeWithRollbackBlocker() []*apitypes.SchemaChangeResponse {
 	return []*apitypes.SchemaChangeResponse{{
 		Namespace:    "public",
 		TableChanges: []*apitypes.TableChangeResponse{alterUsersIn("public", "email")},
 		RollbackBlockers: []apitypes.SkippedTable{{
-			Table: "orders", Reason: "holds a foreign key added NOT VALID, which a schema file cannot declare",
+			Table: "orders", Reason: "foreign keys are not supported in desired row security",
 		}},
 	}}
 }
@@ -29,7 +29,7 @@ func TestWritePlanBody_SaysWhyASingleTargetApplyCannotBeRolledBack(t *testing.T)
 	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
 
 	assert.Contains(t, out, "No rollback for namespace public", "%s", out)
-	assert.Contains(t, out, "- orders: holds a foreign key added NOT VALID", "%s", out)
+	assert.Contains(t, out, "- orders: foreign keys are not supported in desired row security", "%s", out)
 }
 
 // A rollout of two targets is refused rollback whatever either target saved,

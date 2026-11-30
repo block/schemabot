@@ -794,8 +794,8 @@ type SchemaChange struct {
 type RollbackBlocker struct {
 	Table string
 	// Reason says what the table carries that a schema file cannot
-	// describe, such as "holds a foreign key added NOT VALID, which a schema
-	// file cannot declare".
+	// describe, such as "foreign keys are not supported in desired row
+	// security".
 	Reason string
 }
 

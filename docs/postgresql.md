@@ -794,10 +794,12 @@ and needs `CREATE` on the schema. Without it the plan blocks the step and
 names the grant, and the apply checks again before it creates the type.
 
 **Apply a new type before the tables that use it.** A plan that creates a
-type refuses each table that uses it, and names the type to apply first. The
-apply commits each change on its own, so a table that failed after the type's
-create would leave the type behind. Once the type is applied, the table plans
-in the next change.
+type refuses each table in the same schema that uses it, and names the type to
+apply first. The apply commits each change on its own, so a table that failed
+after the type's create would leave the type behind. Once the type is applied,
+the table plans in the next change. A table in another schema that uses the
+new type is not refused this way: its plan fails because the type does not
+exist yet. Apply the type first there too.
 
 **How labels are added.** Each label is its own step, committed before the
 next one starts. Label steps run before the namespace's table changes and lock
@@ -1806,12 +1808,9 @@ bounds, and invalid indexes are described in their own words instead.
   foreign key into another namespace that has schema files, is referenced
   from another schema, or is referenced by a table the plan does not manage.
   A key into a schema without schema files is carried like any other.
-- A namespace cannot be rolled back when one of its managed tables holds a
-  foreign key added `NOT VALID`. A schema file declares every key as
-  validated, so rolling back would run a `VALIDATE` the forward apply never
-  ran.
-- Rollback never removes an enum label, since PostgreSQL cannot drop one. The
-  plan's table changes are reversed, and the label stays.
+- Rollback never removes an enum type the plan created, or a label it added,
+  since PostgreSQL cannot drop a label. The plan's table changes are reversed,
+  and the type and its labels stay.
 - [RV-7](invariants.md#rv-7-rollback-needs-the-originals) requires complete
   originals. SchemaBot never rebuilds a missing original from the current
   database.
