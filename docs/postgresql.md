@@ -764,6 +764,14 @@ reason, even when the plan shows them as native:
 Before PostgreSQL 18, the plan itself blocks a `NOT VALID` foreign key on a
 parent.
 
+A schema file declares the parent only, so a new partitioned table has no
+partitions. It holds no rows itself, so every insert into it fails until a
+partition exists. The plan creates it and warns
+(`partitioned_table_without_partitions`). Create its partitions outside
+SchemaBot, with `CREATE TABLE ... PARTITION OF`, before the application writes
+to it. The partitions stay out of the schema files, and SchemaBot never plans
+to drop them.
+
 ### Enum types
 
 A schema file can declare one enum type and nothing else: an unqualified
