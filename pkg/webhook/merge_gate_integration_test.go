@@ -306,6 +306,34 @@ func TestE2EMergeGateFirstSweepSkipsAppliesBeforeTheFloor(t *testing.T) {
 	require.NotNil(t, floor, "the first sweep sets the floor")
 }
 
+// TestE2EMergeGateSweepFloorIsTheServerStartTime verifies that the floor is
+// the time this server started, not the time its first sweep stored it. A
+// server whose settings write keeps failing for its first passes still
+// completes applies meanwhile, and one whose drive tail missed its request must
+// still be backfilled once the floor is stored.
+func TestE2EMergeGateSweepFloorIsTheServerStartTime(t *testing.T) {
+	clearMergeGateRequests(t)
+	dbName := "webhook_mergegate_floor_start"
+	svc := setupE2EServiceWithConfig(t, &api.ServerConfig{})
+	ctx := t.Context()
+	clearMergeGateSweepFloor(t, svc)
+
+	h := newE2EHandler(t, svc, gh.NewClient(nil))
+	h.mergeGateSweepFloorCandidate = time.Now().UTC().Add(-10 * time.Minute).Truncate(time.Second)
+	missed := completedApplyAt(t, svc, dbName, fmt.Sprintf("apply_mergegate_floor_start_%d", time.Now().UnixNano()), time.Now().Add(-5*time.Minute))
+
+	h.sweepMergeGateRequests(ctx)
+
+	floor, err := svc.Storage().Settings().Get(ctx, storage.MergeGateSweepFloorSettingKey)
+	require.NoError(t, err)
+	require.NotNil(t, floor, "the sweep stores the floor")
+	assert.Equal(t, h.mergeGateSweepFloorCandidate.Format(time.RFC3339), floor.Value)
+	gateReq, err := svc.Storage().MergeGateRequests().GetByApplyID(ctx, missed.ID)
+	require.NoError(t, err)
+	require.NotNil(t, gateReq, "an apply that completed after the server started is backfilled even though the floor was stored later")
+	assert.Equal(t, missed.ApplyIdentifier, gateReq.ApplyIdentifier)
+}
+
 // TestE2EMergeGateReplansSiblingPRAndSkipsOriginator verifies the fan-out:
 // after an apply on another PR changes a target's live schema, a sibling PR
 // with stored plan check state on that target is re-planned against the live

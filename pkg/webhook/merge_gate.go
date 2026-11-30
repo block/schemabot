@@ -107,6 +107,13 @@ func (h *Handler) StartMergeGateProcessor(ctx context.Context) {
 		h.logger.Warn("merge gate processor not started: storage is unavailable; sibling PR checks will go stale after applies until it recovers")
 		return
 	}
+	// Store the sweep floor before the operator starts completing applies.
+	// A failure here does not stop the processor: each sweep pass retries with
+	// the same candidate, so the floor still lands before every apply this
+	// server completes.
+	if _, err := h.mergeGateSweepFloor(ctx); err != nil {
+		h.logger.Error("merge gate sweep floor not stored at startup; each sweep pass retries it with this server's start time", "error", err)
+	}
 
 	h.mergeGateMu.Lock()
 	if h.mergeGateStop != nil {
@@ -251,7 +258,10 @@ func (h *Handler) sweepMergeGateRequests(ctx context.Context) {
 }
 
 // mergeGateSweepFloor returns the time the merge gate first ran on this
-// deployment, setting it to now on the first call that finds none. The floor
+// deployment, setting it to this server's start time on the first call that
+// finds none. Using the start time rather than the time of the first
+// successful write means a write that fails at first cannot raise the floor
+// past an apply this server completed while it kept failing. The floor
 // is durable and shared by every pod, so it does not move when a pod restarts
 // and a pod that boots later cannot raise it past an apply an earlier pod
 // missed. When two pods set it at once, the first write wins and both use it.
@@ -269,7 +279,7 @@ func (h *Handler) mergeGateSweepFloor(ctx context.Context) (time.Time, error) {
 		return parseMergeGateSweepFloor(existing.Value)
 	}
 
-	floor := time.Now().UTC().Truncate(time.Second)
+	floor := h.mergeGateSweepFloorCandidate
 	written, err := settings.CompareAndSet(ctx, storage.MergeGateSweepFloorSettingKey, nil, floor.Format(time.RFC3339))
 	if err != nil {
 		return time.Time{}, fmt.Errorf("set merge gate sweep floor setting %q: %w", storage.MergeGateSweepFloorSettingKey, err)
