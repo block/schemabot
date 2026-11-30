@@ -35,10 +35,15 @@ type durableWebhookTestStorage struct {
 	locks         storage.LockStore
 	applies       storage.ApplyStore
 	settings      storage.SettingsStore
+	controls      storage.ControlRequestStore
 }
 
 func (s *durableWebhookTestStorage) WebhookEvents() storage.WebhookEventStore {
 	return s.webhookEvents
+}
+
+func (s *durableWebhookTestStorage) ControlRequests() storage.ControlRequestStore {
+	return s.controls
 }
 
 // Locks and Applies fall back to the embedded emptyStorage stores when a test
