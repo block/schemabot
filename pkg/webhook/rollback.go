@@ -512,6 +512,46 @@ func (h *Handler) postRollbackRetryableError(repo string, pr int, installationID
 	h.postCommandError(repo, pr, installationID, action.Rollback, environment, requestedBy, message)
 }
 
+// postRollbackConfirmRetryableError is postRollbackRetryableError for a
+// rollback-confirm exit that returns a retryable disposition.
+func (h *Handler) postRollbackConfirmRetryableError(repo string, pr int, installationID int64, environment, requestedBy string, suppress bool, message string) {
+	if suppress {
+		h.logger.Debug("withholding the rollback-confirm error comment because the durable driver will retry the command",
+			"repo", repo, "pr", pr, "environment", environment, "command", action.RollbackConfirm)
+		return
+	}
+	h.postCommandError(repo, pr, installationID, action.RollbackConfirm, environment, requestedBy, message)
+}
+
+// rollbackConfirmLockHeldError is the retryable error of a rollback-confirm
+// that found nothing left to roll back but could not release the database
+// lock. It carries what the lock-held answer names, so when every durable
+// attempt fails the terminal answer still tells the operator the lock is held
+// and how to release it, rather than only to run the command again.
+type rollbackConfirmLockHeldError struct {
+	database, environment, lockOwner string
+	err                              error
+}
+
+func (e *rollbackConfirmLockHeldError) Error() string { return e.err.Error() }
+func (e *rollbackConfirmLockHeldError) Unwrap() error { return e.err }
+
+// rollbackPlanPostdatesConfirmation reports whether the rollback plan was
+// created at or after the comment confirming it was written, so the comment's
+// author cannot have seen it. Both times are whole seconds once stored, so a
+// plan created in the comment's own second counts as newer: that costs a
+// prompt to confirm again, the direction that fails safe. The comparison spans
+// two clocks, GitHub's for the comment and SchemaBot's for the plan. A
+// SchemaBot clock running ahead also only costs that prompt; one running
+// behind narrows the bound by the skew. A zero comment time (a caller with no
+// comment behind it) bounds nothing.
+func rollbackPlanPostdatesConfirmation(plan *storage.Plan, confirmedAt time.Time) bool {
+	if confirmedAt.IsZero() {
+		return false
+	}
+	return !plan.CreatedAt.Before(confirmedAt.Truncate(time.Second))
+}
+
 // postRollbackTerminalInvariant logs an internal terminal invariant violation
 // and posts the command error as the delivery's answer. It runs only after
 // IsTerminalControlError has already classified the failure as terminal;
@@ -698,9 +738,14 @@ func isRollbackConfirmRejection(err error) bool {
 // classifies retryable: the gate still fails closed for this delivery, but
 // the outcome is not the command's answer.
 //
-// A posted PR comment does not imply a terminal disposition: retryable sites
-// post best-effort error comments too, so a durable driver re-driving one may
-// post the same comment again.
+// A posted PR comment does not imply a terminal disposition: under
+// synchronous handling retryable sites post best-effort error comments too.
+// Under the durable driver they post nothing, and the driver posts the one
+// terminal answer if every attempt fails.
+//
+// A re-drive after the rollback apply was stored resolves the same pinned
+// plan, finds the apply that plan already produced, and answers with it
+// instead of storing a second one.
 //
 // The parent context scopes the command beyond its own timeout: the
 // synchronous wrapper passes context.Background(), while the durable driver
@@ -735,11 +780,13 @@ func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string
 	if err != nil {
 		h.logger.Error("failed to resolve rollback-confirm plan; nothing was confirmed and nothing ran",
 			"repo", repo, "pr", pr, "environment", environment, "command", action.RollbackConfirm, "error", err)
-		h.postCommandError(repo, pr, installationID, action.RollbackConfirm, environment, requestedBy,
-			rollbackConfirmPlanFailureMessage(err, environment))
 		if isRollbackConfirmRejection(err) {
+			h.postCommandError(repo, pr, installationID, action.RollbackConfirm, environment, requestedBy,
+				rollbackConfirmPlanFailureMessage(err, environment))
 			return false, nil
 		}
+		h.postRollbackConfirmRetryableError(repo, pr, installationID, environment, requestedBy, result.SuppressRetryComments,
+			rollbackConfirmPlanFailureMessage(err, environment))
 		return true, fmt.Errorf("rollback-confirm command resolve pinned plan %s#%d environment %s: %w", repo, pr, environment, err)
 	}
 	if existingLock == nil || rollbackPlan == nil {
@@ -778,6 +825,26 @@ func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string
 		return false, nil
 	}
 
+	// A confirmation consents to the rollback plan its author was shown, so
+	// it never confirms a plan pinned after the comment was written. A durable
+	// delivery can run long after its comment: a backlog, or a replay after a
+	// lost completion write, by which time the first rollback apply may have
+	// failed and a newer rollback command pinned a different plan. Neither
+	// duplicate guard below catches that plan, since nothing has run from it
+	// yet, so without this check the old comment, and any --allow-unsafe it
+	// carried, would start it. The pin is left in place for a fresh confirm.
+	if rollbackPlanPostdatesConfirmation(rollbackPlan, result.RequestedAt) {
+		h.logger.Warn("rollback-confirm refused: the pinned rollback plan was created after the confirmation was written; nothing ran and the pending rollback is kept",
+			"repo", repo, "pr", pr, "database", database, "database_type", dbType,
+			"environment", environment, "plan_id", rollbackPlan.PlanIdentifier,
+			"plan_created_at", rollbackPlan.CreatedAt, "command_requested_at", result.RequestedAt,
+			"delivery_id", result.DeliveryID)
+		h.postCommandError(repo, pr, installationID, action.RollbackConfirm, environment, requestedBy,
+			fmt.Sprintf(msgRollbackConfirmPredatesPlan, environment,
+				templates.TenantCommand("schemabot "+action.RollbackConfirm, environment, h.deploymentTenant())))
+		return false, nil
+	}
+
 	// A rollback plan runs once. The lock keeps pinning the plan after its
 	// rollback apply is stored, so a second rollback-confirm — a repeated
 	// comment, or a re-drive of this one — resolves the same plan and would
@@ -801,10 +868,18 @@ func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string
 				"repo", repo, "pr", pr, "database", database,
 				"database_type", dbType, "environment", environment,
 				"lock_owner", lockOwner, "error", relErr)
-			h.postComment(repo, pr, installationID,
-				templates.RenderRollbackAlreadyRolledBackLockHeld(database, environment, lockOwner, h.deploymentTenant()))
-			return true, fmt.Errorf("rollback-confirm command release lock with nothing to roll back %s#%d database %s type %s owner %s: %w",
-				repo, pr, database, dbType, lockOwner, relErr)
+			if result.SuppressRetryComments {
+				h.logger.Debug("withholding the rollback-confirm lock release error comment because the durable driver will retry the command",
+					"repo", repo, "pr", pr, "database", database, "environment", environment, "command", action.RollbackConfirm)
+			} else {
+				h.postComment(repo, pr, installationID,
+					templates.RenderRollbackAlreadyRolledBackLockHeld(database, environment, lockOwner, h.deploymentTenant()))
+			}
+			return true, &rollbackConfirmLockHeldError{
+				database: database, environment: environment, lockOwner: lockOwner,
+				err: fmt.Errorf("rollback-confirm command release lock with nothing to roll back %s#%d database %s type %s owner %s: %w",
+					repo, pr, database, dbType, lockOwner, relErr),
+			}
 		}
 		if !released {
 			h.logger.Info("rollback-confirm found nothing to roll back and the pinned rollback lock was already released or superseded; leaving the current lock state untouched",
@@ -1011,10 +1086,8 @@ func (h *Handler) answerRollbackAlreadyConfirmed(ctx context.Context, repo strin
 		h.logger.Error("rollback-confirm could not check whether the pinned rollback plan already ran; nothing ran",
 			"repo", repo, "pr", pr, "database", plan.Database, "database_type", plan.DatabaseType,
 			"environment", environment, "plan_id", plan.PlanIdentifier, "command", action.RollbackConfirm, "error", err)
-		if !result.SuppressRetryComments {
-			h.postCommandError(repo, pr, installationID, action.RollbackConfirm, environment, requestedBy,
-				fmt.Sprintf("SchemaBot could not check whether this rollback plan already ran in `%s`, so nothing ran. %s", environment, rollbackRetryAdvice))
-		}
+		h.postRollbackConfirmRetryableError(repo, pr, installationID, environment, requestedBy, result.SuppressRetryComments,
+			fmt.Sprintf("SchemaBot could not check whether this rollback plan already ran in `%s`, so nothing ran. %s", environment, rollbackRetryAdvice))
 		return true, true, fmt.Errorf("rollback-confirm command look up apply for rollback plan %s %s#%d: %w", plan.PlanIdentifier, repo, pr, err)
 	}
 	if existing == nil {
