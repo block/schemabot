@@ -909,16 +909,16 @@ sibling the triage did not read.
 
 ### MG-16: A pull request with no schema change is never blocked
 
-A pull request SchemaBot has stored no per-database check state for passes every SchemaBot
-check, on its head commit and in the merge queue, and no other pull request or apply changes
-that. When SchemaBot cannot tell which pull request a check is for, the check passes: SchemaBot
+A pull request SchemaBot has stored neither per-database check state nor a blocking aggregate
+for passes every SchemaBot check, on its head commit and in the merge queue, and no other pull
+request or apply changes that. When SchemaBot cannot tell which pull request a check is for, the check passes: SchemaBot
 has no claim on a pull request it cannot name, and that pull request's own check had to pass
 before it could merge. While SchemaBot cannot read the pull request or its own storage, the
 check stays missing or blocking until it can (MG-1). *Breaks if violated:* a pull request that
 changes no schema cannot merge because of SchemaBot. *Enforced:* the passing aggregate on head
 commits (`postPassingAggregates` in `pkg/webhook/check_publisher.go`), the merge gate's triage
 (MG-15), and the merge queue check, which passes a pull request with no per-database rows and
-one that neither its branch nor its merge queue entry names (`decide` and
+no stored aggregate that blocks, and one that neither its branch nor its merge queue entry names (`decide` and
 `loadMergeGroupAdmission` in `pkg/webhook/merge_group_admission.go`).
 
 ## Apply state machine (ST)

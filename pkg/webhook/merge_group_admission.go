@@ -97,9 +97,12 @@ func (b mergeGroupBlock) blocks() bool {
 // waits on, as the PR-head check folds them, so a staging plan that turned
 // blocking also blocks the production check.
 //
-// A pull request with no per-database stored state changes no schema, and its
-// PR-head check passed without any, so it passes here too, as does a merge
-// group whose pull request could not be identified (MG-16). A pull request
+// A pull request with no per-database stored state and no stored aggregate
+// that blocks changes no schema, and its PR-head check passed without any, so
+// it passes here too, as does a merge group whose pull request could not be
+// identified (MG-16). A blocking stored aggregate fails the check even with no
+// per-database rows: a source policy refusal, a failed plan, and an unverified
+// scope each store one without writing any row. A pull request
 // with per-database rows but no stored aggregate for the environment blocks: every
 // PR-head check SchemaBot publishes stores its aggregate, so the missing one
 // means the environment's check was never decided for this pull request, for

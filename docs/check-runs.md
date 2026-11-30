@@ -468,16 +468,23 @@ of the entry. It reads the queued PR's number from the merge group's branch,
 `gh-readonly-queue/<base>/pr-<n>-<sha>`, and decides each environment's check
 from that PR's stored check state:
 
-- No per-database stored state: the check passes. The PR changes no schema,
-  and its PR-head check passed without any (MG-16).
+- No per-database stored state and no stored aggregate that blocks: the check
+  passes. The PR changes no schema, and its PR-head check passed without any
+  (MG-16). A stored aggregate can block with no per-database rows: a source
+  policy refusal, a failed plan, and an unverified scope each store one, and
+  the bullet below fails the check for it.
 - Per-database stored state, but no stored aggregate for the environment: the
   check fails.
   Every PR-head check SchemaBot publishes stores its aggregate, so the
   environment's check was never decided for this PR, for example because
   coverage gained the environment after the PR entered the queue.
 - A stored aggregate with a blocking reason, or one that is not concluded
-  successful: the check fails. The stored aggregate is the PR-head check's own
-  result.
+  successful: the check fails, whether or not the PR has per-database rows.
+  The stored aggregate records the PR-head check's result. SchemaBot posts a
+  failing PR-head check before it stores the failing aggregate, so if that
+  write fails, the stored aggregate keeps the earlier result until a later
+  fold stores a new one, and a merge group decided in between reads the earlier one.
+  The failed write is logged as `failed to store failing aggregate check`.
 - A per-database row that is in progress or failed: the check fails, whatever
   commit the row was recorded for. This catches a row that turned blocking
   after the PR-head check last published, such as a re-plan the merge gate
@@ -500,6 +507,12 @@ the merge group stays as it is.
 A failing check removes the PR from the queue. Its summary names the databases
 that block it and asks for the PR's checks to be resolved before it is queued
 again.
+
+This needs the merge queue's "Only merge non-failing pull requests" setting
+turned on. Each merge group is decided from the PR its
+branch names, and a queue that builds several groups at once contains each
+earlier PR's commits in every later group. With the setting off, GitHub merges
+an earlier PR whose group failed once a later group passes.
 
 A merge group whose branch name carries no PR number is matched to its merge
 queue entry, which costs one GraphQL request in that case only. If neither the
