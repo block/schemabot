@@ -40,6 +40,10 @@ type Globals struct {
 	// kong's own usage text.
 	CLIName string `name:"cli-name" hidden:"" help:"Tool name rendered in command hints (for CLI wrappers)"`
 
+	// ProfileFromProject reports that the schemabot.yaml of the command's
+	// schema directory picked Profile (see SelectProjectProfile).
+	ProfileFromProject bool `kong:"-"`
+
 	// Build info (set by main.go from ldflags)
 	Version string `kong:"-"`
 	Commit  string `kong:"-"`
@@ -213,7 +217,6 @@ func LoadCLIConfig(dir string) (*CLIConfig, error) {
 	return &cfg, nil
 }
 
-// resolveEndpoint resolves the API endpoint from explicit flag or profile config.
 // projectProfile returns the profile a command run against cfg's directory
 // uses: --profile, then SCHEMABOT_PROFILE, then the profile schemabot.yaml
 // names. fromConfig reports the last case, so the command can say which
@@ -248,6 +251,31 @@ func writeProjectProfile(w io.Writer, profile string) {
 	_, _ = fmt.Fprintf(w, "Profile: %s (from schemabot.yaml)\n\n", profile)
 }
 
+// SelectProjectProfile records on g the profile a command run against
+// schemaDir uses (see projectProfile). main calls it before it resolves the
+// local runtime, the token, and the endpoint, so all three come from that one
+// profile. A schemabot.yaml that cannot be read leaves g as it is: the command
+// reports that error when it loads the file itself.
+func (g *Globals) SelectProjectProfile(schemaDir string) {
+	cfg, err := LoadCLIConfig(schemaDir)
+	if err != nil {
+		slog.Debug("could not read schemabot.yaml to select its profile; the command reports the error when it loads the file", "schema_dir", schemaDir, "error", err)
+		return
+	}
+	g.applyProjectProfile(cfg)
+}
+
+// applyProjectProfile records on g the profile cfg's directory selects and
+// reports whether schemabot.yaml picked it.
+func (g *Globals) applyProjectProfile(cfg *CLIConfig) bool {
+	if g.ProfileFromProject {
+		return true
+	}
+	g.Profile, g.ProfileFromProject = projectProfile(g.Profile, cfg)
+	return g.ProfileFromProject
+}
+
+// resolveEndpoint resolves the API endpoint from explicit flag or profile config.
 func resolveEndpoint(endpoint, profile string) (string, error) {
 	ep, err := client.ResolveEndpointWithProfile(endpoint, profile)
 	if err != nil {

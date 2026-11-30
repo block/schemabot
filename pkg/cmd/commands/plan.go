@@ -53,10 +53,8 @@ func (cmd *PlanCmd) Run(g *Globals) error {
 		return err
 	}
 
-	profile, profileFromConfig := projectProfile(g.Profile, cfg)
-	g.Profile = profile
-	if profileFromConfig && !cmd.JSON {
-		writeProjectProfile(os.Stdout, profile)
+	if g.applyProjectProfile(cfg) && !cmd.JSON {
+		writeProjectProfile(os.Stdout, g.Profile)
 	}
 
 	ep, err := client.ResolveEndpointWithProfile(g.Endpoint, g.Profile)

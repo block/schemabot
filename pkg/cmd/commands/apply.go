@@ -58,10 +58,8 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 		return err
 	}
 
-	profile, profileFromConfig := projectProfile(g.Profile, cfg)
-	g.Profile = profile
-	if profileFromConfig && cmd.Output != OutputFormatJSON {
-		writeProjectProfile(os.Stdout, profile)
+	if g.applyProjectProfile(cfg) && cmd.Output != OutputFormatJSON {
+		writeProjectProfile(os.Stdout, g.Profile)
 	}
 
 	ep, err := resolveEndpoint(g.Endpoint, g.Profile)
