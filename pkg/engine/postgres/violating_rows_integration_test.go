@@ -19,7 +19,7 @@ import (
 // and hands the owner a query that lists the row.
 func TestEngineApplyMatchFullForeignKeyOverAPartlyNullRow(t *testing.T) {
 	const database = "apply_match_full_mixed_nulls_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.orders (shop_id bigint NOT NULL, id bigint NOT NULL, PRIMARY KEY (shop_id, id));
 		CREATE TABLE public.lines (id bigint PRIMARY KEY, shop_id bigint, order_id bigint);
@@ -50,7 +50,7 @@ func TestEngineApplyMatchFullForeignKeyOverAPartlyNullRow(t *testing.T) {
 // email the server quotes in its own message never reaches the failure.
 func TestEngineApplyUniqueIndexOverDuplicateRows(t *testing.T) {
 	const database = "apply_unique_index_duplicates_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY, email text);
 		INSERT INTO public.users VALUES (1, 'ada@example.com'), (2, 'ada@example.com'), (3, NULL), (4, NULL)`)

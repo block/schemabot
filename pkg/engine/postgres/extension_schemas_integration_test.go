@@ -24,7 +24,7 @@ import (
 // table, a column default, an index's operator class, and a new table.
 func TestEngineResolvesExtensionNamesTheWayTheTargetDoes(t *testing.T) {
 	const database = "extension_names"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE SCHEMA extensions;
 		CREATE EXTENSION hstore SCHEMA extensions;
@@ -82,7 +82,7 @@ func TestEngineResolvesExtensionNamesTheWayTheTargetDoes(t *testing.T) {
 // psql either, so the plan refuses the file as written, naming the type.
 func TestEngineLeavesAnExtensionOffTheSearchPathUnresolved(t *testing.T) {
 	const database = "extension_off_path"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE SCHEMA extensions;
 		CREATE EXTENSION hstore SCHEMA extensions;
@@ -103,7 +103,7 @@ func TestEngineLeavesAnExtensionOffTheSearchPathUnresolved(t *testing.T) {
 // apply refuses and creates nothing, asking for a re-plan.
 func TestEngineApplyRefusesWhenTheExtensionSchemasChangedSinceThePlan(t *testing.T) {
 	const database = "extension_path_changed"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE SCHEMA extensions;
 		CREATE SCHEMA more;
@@ -137,7 +137,7 @@ func TestEngineApplyRefusesWhenTheExtensionSchemasChangedSinceThePlan(t *testing
 // statements rather than failing to run and counting as changed.
 func TestEngineCompareSchemaFileChangeResolvesExtensionNames(t *testing.T) {
 	const database = "extension_compare"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE SCHEMA extensions;
 		CREATE EXTENSION hstore SCHEMA extensions;
@@ -164,7 +164,7 @@ func TestEngineCompareSchemaFileChangeResolvesExtensionNames(t *testing.T) {
 // hstore compares on its statements rather than being refused.
 func TestEngineCompareSchemaFileChangeRunsTheFileInItsNamespace(t *testing.T) {
 	const database = "extension_namespace_compare"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE SCHEMA app;
 		CREATE EXTENSION hstore SCHEMA app;
@@ -194,7 +194,7 @@ func TestEngineCompareSchemaFileChangeRunsTheFileInItsNamespace(t *testing.T) {
 // new table that uses only the extension's type plans.
 func TestEnginePlanRefusesAnApplicationObjectInAnExtensionSchema(t *testing.T) {
 	const database = "extension_mixed"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE SCHEMA extensions;
 		CREATE EXTENSION hstore SCHEMA extensions;
@@ -234,7 +234,7 @@ func TestEnginePlanRefusesAnApplicationObjectInAnExtensionSchema(t *testing.T) {
 // extension schema instead. The create refuses with a detail that names the
 // function and what to change, creates nothing, and is not retried.
 func TestEngineApplyRefusesAnApplicationObjectMovedIntoAnExtensionSchema(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "app")
+	dsn, db := testutil.StartSharedPostgres(t, "app")
 	_, err := db.ExecContext(t.Context(), `
 		CREATE SCHEMA extensions;
 		CREATE EXTENSION hstore SCHEMA extensions;

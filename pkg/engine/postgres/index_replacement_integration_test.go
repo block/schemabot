@@ -41,7 +41,7 @@ func stepDDLs(plan *engine.PlanResult) []string {
 // matches the file.
 func TestEngineResumesAChangedIndexReplacement(t *testing.T) {
 	const database = "resume_replace_index_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), replaceEmailTable)
 	require.NoError(t, err)
 	files := map[string]string{"orders.sql": replaceEmailFile}
@@ -84,7 +84,7 @@ func TestEngineApplyKeepsTheOldIndexWhenItsReplacementChanged(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			database := "replacement_changed_" + name
-			dsn, db := testutil.StartPostgres(t, database)
+			dsn, db := testutil.StartSharedPostgres(t, database)
 			_, err := db.ExecContext(t.Context(), replaceEmailTable)
 			require.NoError(t, err)
 			eng := New()
@@ -135,7 +135,7 @@ func TestEngineApplyReplacesAChangedUniqueConstraint(t *testing.T) {
 
 	t.Run("the reviewed index becomes the constraint", func(t *testing.T) {
 		const database = "replace_constraint_test"
-		dsn, db := testutil.StartPostgres(t, database)
+		dsn, db := testutil.StartSharedPostgres(t, database)
 		_, err := db.ExecContext(t.Context(), setup)
 		require.NoError(t, err)
 		eng := New()
@@ -158,7 +158,7 @@ func TestEngineApplyReplacesAChangedUniqueConstraint(t *testing.T) {
 
 	t.Run("an index rebuilt after the plan is not attached", func(t *testing.T) {
 		const database = "replace_constraint_drift_test"
-		dsn, db := testutil.StartPostgres(t, database)
+		dsn, db := testutil.StartSharedPostgres(t, database)
 		_, err := db.ExecContext(t.Context(), setup)
 		require.NoError(t, err)
 		eng := New()
@@ -187,7 +187,7 @@ func TestEngineApplyReplacesAChangedUniqueConstraint(t *testing.T) {
 // rule, validated, and a fresh plan is empty.
 func TestEngineApplyReplacesAChangedCheckConstraint(t *testing.T) {
 	const database = "replace_check_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `CREATE TABLE public.orders (id bigint PRIMARY KEY, qty int NOT NULL,
 			CONSTRAINT orders_qty_check CHECK (qty > 0));
 		INSERT INTO public.orders VALUES (1, 3), (2, 7)`)

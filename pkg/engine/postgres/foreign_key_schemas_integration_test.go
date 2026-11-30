@@ -63,7 +63,7 @@ func TestPullAndPlanAForeignKeyIntoAnUnmanagedSchema(t *testing.T) {
 // applies bound to the live referenced table, not to a copy.
 func TestApplyAForeignKeyIntoAnUnmanagedSchema(t *testing.T) {
 	const database = "fk_unmanaged_apply_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), platformAuthSchema+`
 		CREATE TABLE app.profiles (id bigint PRIMARY KEY, user_id uuid NOT NULL)`)
 	require.NoError(t, err)
@@ -102,7 +102,7 @@ func TestApplyAForeignKeyIntoAnUnmanagedSchema(t *testing.T) {
 // or from another namespace, since public is on every plan's search path.
 func TestPlanRefusesAForeignKeyIntoASchemaItMayNotReach(t *testing.T) {
 	const database = "fk_unreachable_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), platformAuthSchema+`
 		CREATE SCHEMA billing;
 		CREATE TABLE billing.accounts (id bigint PRIMARY KEY);
