@@ -61,10 +61,13 @@ var schemaRemovedAfterApplyBlock = checkBlockReason{
 
 // rollbackCompletedBlock is used after a rollback succeeds. The target
 // environment no longer has the schema requested by the PR, so the check must
-// stay blocked until the PR and live schema are reconciled.
+// stay blocked until the PR is changed to match the target. The message says
+// what happened and what to change; the plan command that clears the block is
+// the remedy checkstate.MatchTargetRemedy gives for this reason, so it is not
+// repeated here.
 var rollbackCompletedBlock = checkBlockReason{
 	blockingReason: checkstate.BlockRollbackCompleted,
-	message:        "Schema changes were rolled back in this environment; apply the PR schema changes again, or reconcile the PR and live schema before this check can pass.",
+	message:        "Schema changes were rolled back in this environment, so the target no longer has what this PR asks for. Change the PR to match the target before this check can pass.",
 }
 
 // applyCancelledBlock is used after a forward apply is cancelled before it

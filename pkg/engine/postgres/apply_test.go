@@ -4663,7 +4663,7 @@ func TestExecuteOptimisticRefusesUnreadableCABundle(t *testing.T) {
 	err := executeOptimistic(t.Context(), conn, nativeApply{namespace: "public", table: "widgets", sql: "CREATE TABLE widgets (id bigint PRIMARY KEY)"}, DefaultNativeSafeTableSizeLimitBytes, newTestTracker(t), slog.Default(), "")
 
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "open pg-sprite apply pool")
+	assert.Contains(t, err.Error(), `take the table lock on "public"."widgets"`)
 	assert.Contains(t, err.Error(), "read CA bundle")
 }
 
@@ -5180,6 +5180,22 @@ func TestBuildIndexConcurrentlyDropsTheIndexADataFaultLeft(t *testing.T) {
 			assert.WithinDuration(t, before.Add(ownLeftoverCleanupBound), calls.drop[0].deadline, time.Second)
 		})
 	}
+}
+
+// TestDescribeTableLockHolderRendersOnlyASchemaBotApply pins what a table
+// lock refusal says about its holder: another SchemaBot apply by its
+// identifier, and any other session by its backend alone, since a foreign
+// application_name is the holding client's own text.
+func TestDescribeTableLockHolderRendersOnlyASchemaBotApply(t *testing.T) {
+	id := engine.NewApplyID()
+	assert.Equal(t, "another SchemaBot apply ("+id+")",
+		describeTableLockHolder(dbconn.TableLockHolder{PID: 4127, ApplicationName: applyApplicationName(id)}))
+	assert.Equal(t, "another session (backend 4127)",
+		describeTableLockHolder(dbconn.TableLockHolder{PID: 4127, ApplicationName: "pg-sprite"}))
+	assert.Equal(t, "another session (backend 4127)",
+		describeTableLockHolder(dbconn.TableLockHolder{PID: 4127, ApplicationName: "schemabot apply-x | db-7.internal"}))
+	assert.Equal(t, "another session", describeTableLockHolder(dbconn.TableLockHolder{}))
+	assert.Equal(t, "schemabot", applyApplicationName(""))
 }
 
 // A build that runs past the bound is ended by the server's statement

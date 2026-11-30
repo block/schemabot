@@ -738,7 +738,9 @@ operator reconciles the target. Closing and reopening the PR does not wash this 
 *Enforced:* stale-check cleanup and the plan that settles the rows a database left under an old
 type or in an environment it no longer has, both of which block a row a started apply owns instead
 of clearing it (`cleanupStaleChecks` and `settleLeftBehindChecks` in `pkg/webhook/pull_request.go`,
-the latter called from `handlePlanCommand` and `handleMultiEnvPlan` in `pkg/webhook/plan.go`, and
+the latter called from `handlePlanCommand` and `handleMultiEnvPlan` in `pkg/webhook/plan.go`, which
+also runs the former for the commented environment on an environment-wide plan comment
+(`settleStaleChecksForEnvironmentPlan`), and
 `checkHasStartedApply` in `pkg/webhook/check_aggregate.go`), and the storage writes that mark a stale plan successful,
 or remove one in an environment the database no longer has, only while no apply owns the row
 (`MarkStalePlanSuccessful` and `DeleteStalePlanOnly` in `pkg/storage/internal/sqlstore/checks.go`);
@@ -1394,9 +1396,11 @@ and a read path that builds progress from stored rows without writing them
 ### OW-9: An advisory lock is only exclusion where the session holds still
 
 Every guarantee SchemaBot has across instances that is not a lease predicate is one advisory
-lock: the storage bootstrap, the apply target lock behind OW-5, reaper election, and the pending
-drops cleanup lock behind RV-5. All four are session-scoped, so all four are exclusion only while
-a connection keeps reaching the same server session.
+lock: the storage bootstrap, the apply target lock behind OW-5, reaper election, the pending
+drops cleanup lock behind RV-5, and, on a PostgreSQL target, the table lock a drive holds on the
+table it changes, which is the only one two instances with separate storage share. All five are
+session-scoped, so all five are exclusion only while a connection keeps reaching the same server
+session.
 
 That is a property of the connection and not of the lock. It holds against a database, and
 against a pooler that gives a client its own session for the connection's lifetime. It does not
@@ -1422,7 +1426,9 @@ each believing it holds the lock. *Enforced:* the session affinity probe
 warnings on every advisory lock caller (`releaseEnsureSchemaLock`, `pkg/api/ensure_schema.go`;
 `releaseLockConn`, `pkg/storage/internal/sqlstore/lock_release.go`, shared by the apply target
 lock's `releaseApplyTargetLockConn` and the reaper's `reapUnderElection`; `releaseCleanupLock`,
-`pkg/pendingdrops/cleaner.go`).
+`pkg/pendingdrops/cleaner.go`); for the target table lock, pg-sprite's own proof on the lock's
+dedicated session, confirmed from the work pool before any DDL (`lockApplyTable` and
+`confirmApplyTableLock`, `pkg/engine/postgres/table_lock.go`).
 
 ### OW-10: Only drivers and elected reapers write to the target database
 

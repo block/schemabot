@@ -678,7 +678,7 @@ func TestAggregateSummary_FailedApplyNamesThePlanThatClearsIt(t *testing.T) {
 				BlockingReason: storage.SchemaRemovedAfterApplyStartedBlockingReason},
 		}
 		_, summary := aggregateSummary(removed, checkConclusionFailure, nil, nil, "")
-		assert.Contains(t, summary, "**To clear this:** "+checkstate.MatchTargetRemedy("schemabot plan -e staging -d orders")+"\n")
+		assert.Contains(t, summary, "**To clear this:** "+checkstate.MatchTargetRemedy("schemabot plan -e staging")+"\n")
 		assert.NotContains(t, summary, "apply the change again")
 		assert.NotContains(t, summary, "rollback")
 	})
@@ -690,7 +690,7 @@ func TestAggregateSummary_FailedApplyNamesThePlanThatClearsIt(t *testing.T) {
 				BlockingReason: checkstate.BlockRollbackCompleted},
 		}
 		_, summary := aggregateSummary(mixed, checkConclusionFailure, nil, nil, "")
-		assert.Contains(t, summary, "**To clear this:** "+checkstate.MatchTargetRemedy("schemabot plan -e staging -d orders", "schemabot plan -e staging -d users")+"\n")
+		assert.Contains(t, summary, "**To clear this:** "+checkstate.MatchTargetRemedy("schemabot plan -e staging")+"\n")
 		assert.NotContains(t, summary, "apply the change again")
 	})
 

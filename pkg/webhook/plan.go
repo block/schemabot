@@ -129,6 +129,14 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 		return
 	}
 
+	// An environment-wide plan speaks for every database the PR changes in that
+	// environment, so it settles the rows of databases the PR no longer plans
+	// the way a push does. It runs before the plan stores its result, so the
+	// plan's own fold sees the settled rows.
+	if databaseName == "" && environment != "" {
+		h.settleStaleChecksForEnvironmentPlan(ctx, repo, pr, installationID, schemaResult.HeadSHA, environment, schemaResult)
+	}
+
 	// Build PlanRequest in the format expected by the API service
 	prNumber := int32(pr)
 	deployment := ""
@@ -2049,6 +2057,45 @@ func (h *Handler) settleLeftBehindChecksBeforeFold(ctx context.Context, client *
 			"repo", repo, "pr", pr, "head_sha", headSHA,
 			"database", databaseName, "database_type", databaseType, "error", err)
 	}
+}
+
+// settleStaleChecksForEnvironmentPlan runs the stale-check cleanup a push runs
+// for the commented environment, for a `plan -e <environment>` with no -d. The
+// planned set is the database the plan resolved and is about to store a result
+// for, so the cleanup leaves the aggregate to that plan's fold. The cleanup is
+// the one a push runs, so rows a started apply owns keep blocking and only
+// plan-only rows of databases the PR no longer plans settle. Its head-SHA
+// guard keeps a plan comment for a superseded head from settling rows for a
+// newer one. It reads GitHub only when a row of the environment belongs to a
+// database the plan does not cover.
+func (h *Handler) settleStaleChecksForEnvironmentPlan(ctx context.Context, repo string, pr int, installationID int64, headSHA, environment string, schemaResult *ghclient.SchemaRequestResult) {
+	planned := map[checkDatabaseKey]bool{newCheckDatabaseKey(schemaResult.Database, schemaResult.Type): true}
+	checks, err := h.service.Storage().Checks().GetByPR(ctx, repo, pr)
+	if err != nil {
+		h.logger.Error("failed to read stored checks before the environment plan's stale-check cleanup; rows of databases the PR no longer plans keep their state",
+			"repo", repo, "pr", pr, "head_sha", headSHA, "environment", environment, "database", schemaResult.Database, "error", err)
+		return
+	}
+	var candidates []string
+	for _, check := range checks {
+		if isAggregateCheck(check) || storage.CanonicalKey(check.Environment) != storage.CanonicalKey(environment) {
+			continue
+		}
+		if planned[checkDatabaseKeyForCheck(check)] || storage.CanonicalKey(check.DatabaseName) == storage.CanonicalKey(schemaResult.Database) {
+			continue
+		}
+		candidates = append(candidates, check.DatabaseName+"/"+check.DatabaseType)
+	}
+	if len(candidates) == 0 {
+		h.logger.Debug("environment plan found no rows of databases outside the plan; no stale-check cleanup",
+			"repo", repo, "pr", pr, "head_sha", headSHA, "environment", environment)
+		return
+	}
+	slices.Sort(candidates)
+	h.logger.Info("environment plan runs the stale-check cleanup a push runs, for databases the PR no longer plans",
+		"repo", repo, "pr", pr, "head_sha", headSHA, "environment", environment,
+		"planned_databases", checkDatabaseKeyStrings(planned), "candidate_rows", candidates)
+	h.cleanupStaleChecksInEnvironment(repo, pr, headSHA, installationID, planned, environment)
 }
 
 // multiEnvPlanIDs names the stored plan each environment of a combined plan

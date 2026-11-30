@@ -1556,6 +1556,12 @@ refused, because the bundle would never be used.
 [Configuration](configuration.md#postgresql-dsn_from-targets) covers
 `dsn_from`.
 
+**One writer per DSN.** An apply holds a lock on the table it changes, on its
+own session, and runs its statements on separate connections from the same
+DSN. Every host in a multi-host `dsn` must reach the same writer. Before any
+DDL, SchemaBot asks the server its work pool reaches whether it shows that
+lock, and stops the apply if it does not.
+
 **Physical schema names.** Per-target `schema_overrides` map a namespace
 directory to a PostgreSQL schema with a different name, so plans, tasks, and
 pulls use the same names on every target. See
