@@ -16,21 +16,34 @@ import (
 
 // scopedRollbackClient answers a rollback re-plan the way an engine does:
 // the full plan until the request withholds the drifted table, then the plan
-// without it. It records every request.
+// without it, through either the storing Plan call or the PlanDiff call that
+// stores nothing. It records every request and which call it came through.
 type scopedRollbackClient struct {
 	mockTernClient
 	withheld string
 	full     *ternv1.PlanResponse
 	scoped   *ternv1.PlanResponse
 	requests []*ternv1.PlanRequest
+	calls    []string
+}
+
+func (c *scopedRollbackClient) answer(req *ternv1.PlanRequest) *ternv1.PlanResponse {
+	c.requests = append(c.requests, req)
+	if slices.Contains(req.GetIgnoreTables(), c.withheld) {
+		return c.scoped
+	}
+	return c.full
 }
 
 func (c *scopedRollbackClient) Plan(_ context.Context, req *ternv1.PlanRequest) (*ternv1.PlanResponse, error) {
-	c.requests = append(c.requests, req)
-	if slices.Contains(req.GetIgnoreTables(), c.withheld) {
-		return c.scoped, nil
-	}
-	return c.full, nil
+	c.calls = append(c.calls, "plan")
+	return c.answer(req), nil
+}
+
+func (c *scopedRollbackClient) PlanDiff(_ context.Context, req *ternv1.PlanRequest) (*ternv1.PlanDiffResponse, error) {
+	c.calls = append(c.calls, "diff")
+	resp := c.answer(req)
+	return &ternv1.PlanDiffResponse{Changes: resp.GetChanges(), Shards: resp.GetShards()}, nil
 }
 
 func rollbackUsersChange() *ternv1.TableChange {
@@ -77,10 +90,14 @@ func TestExecuteRollbackPlanLeavesAloneTheTablesTheApplyDidNotChange(t *testing.
 	resp, err := svc.ExecuteRollbackPlanForApply(t.Context(), apply)
 	require.NoError(t, err)
 
-	require.Len(t, client.requests, 2)
+	assert.Equal(t, []string{"diff", "diff", "plan"}, client.calls,
+		"only the plan the rollback settles on is planned through the call that stores it")
+	require.Len(t, client.requests, 3)
 	assert.Equal(t, []string{"flyway_schema_history"}, client.requests[0].GetIgnoreTables())
-	assert.Equal(t, []string{"flyway_schema_history", "orders"}, client.requests[1].GetIgnoreTables(),
-		"the re-plan withholds the drifted table on top of the recorded entries")
+	for _, req := range client.requests[1:] {
+		assert.Equal(t, []string{"flyway_schema_history", "orders"}, req.GetIgnoreTables(),
+			"the re-plan withholds the drifted table on top of the recorded entries")
+	}
 
 	assert.Equal(t, "plan_rollback", resp.PlanID)
 	require.Len(t, resp.Changes, 1)
@@ -137,6 +154,7 @@ func TestExecuteRollbackPlanRefusesWhenScopingChangesTheReversal(t *testing.T) {
 
 			_, err := svc.ExecuteRollbackPlanForApply(t.Context(), apply)
 
+			assert.NotContains(t, client.calls, "plan", "a rollback that could not be scoped plans nothing that is stored")
 			require.Error(t, err)
 			assert.Equal(t, `rollback plan for database "payments" (staging): leaving out the tables apply apply_rollback did not change (payments.orders) also changed the plan for the tables it did, `+
 				"so SchemaBot can't roll back only this apply. To undo it, revert its schema files in a new pull request", err.Error())
@@ -147,64 +165,102 @@ func TestExecuteRollbackPlanRefusesWhenScopingChangesTheReversal(t *testing.T) {
 }
 
 // A scoped rollback's schema files no longer declare the tables it leaves
-// alone: a file on only such a table is left out, a file that also declares
-// another table keeps that table's statements, and every other file is passed
-// through as it was captured.
+// alone, in any namespace, since an ignore_tables entry withholds its name in
+// every namespace. A PostgreSQL file on such a table is left out whole, its
+// index, row security, policy and policy comment included. A MySQL file keeps
+// the statements on its other tables. Every other file is passed through as
+// it was captured.
 func TestWithoutRollbackLeftTablesStripsOnlyTheLeftTables(t *testing.T) {
-	left := []*apitypes.RollbackLeftTable{{Namespace: "payments", Name: "orders"}}
 	tests := []struct {
 		name         string
 		databaseType string
-		files        map[string]string
-		want         map[string]string
+		files        map[string]map[string]string
+		want         map[string]map[string]string
 	}{
 		{
 			name:         "mysql",
 			databaseType: "mysql",
-			files: map[string]string{
-				"orders.sql":   "CREATE TABLE `orders` (`id` bigint NOT NULL, PRIMARY KEY (`id`));\n",
-				"users.sql":    "CREATE TABLE `users` (`id` bigint NOT NULL, PRIMARY KEY (`id`));\n",
-				"vschema.json": `{"sharded": false}`,
+			files: map[string]map[string]string{
+				"payments": {
+					"orders.sql": "CREATE TABLE `orders` (`id` bigint NOT NULL, PRIMARY KEY (`id`));\n",
+					"shop.sql": "CREATE TABLE `orders` (`id` bigint NOT NULL, PRIMARY KEY (`id`));\n" +
+						"CREATE TABLE `users` (`id` bigint NOT NULL, PRIMARY KEY (`id`));\n",
+					"vschema.json": `{"sharded": false}`,
+				},
+				"ledger": {
+					"orders.sql":  "CREATE TABLE `orders` (`id` bigint NOT NULL, PRIMARY KEY (`id`));\n",
+					"entries.sql": "CREATE TABLE `entries` (`id` bigint NOT NULL, PRIMARY KEY (`id`));\n",
+				},
+				"audit": {
+					"events.sql": "CREATE TABLE `events` (`id` bigint NOT NULL, PRIMARY KEY (`id`));\n",
+				},
 			},
-			want: map[string]string{
-				"users.sql":    "CREATE TABLE `users` (`id` bigint NOT NULL, PRIMARY KEY (`id`));\n",
-				"vschema.json": `{"sharded": false}`,
+			want: map[string]map[string]string{
+				"payments": {
+					"shop.sql":     "CREATE TABLE `users` (`id` bigint NOT NULL, PRIMARY KEY (`id`));\n",
+					"vschema.json": `{"sharded": false}`,
+				},
+				"ledger": {
+					"entries.sql": "CREATE TABLE `entries` (`id` bigint NOT NULL, PRIMARY KEY (`id`));\n",
+				},
+				"audit": {
+					"events.sql": "CREATE TABLE `events` (`id` bigint NOT NULL, PRIMARY KEY (`id`));\n",
+				},
 			},
 		},
 		{
 			name:         "postgres",
 			databaseType: "postgres",
-			files: map[string]string{
-				"schema.sql": "CREATE TYPE mood AS ENUM ('ok');\n" +
-					"CREATE TABLE orders (id bigint PRIMARY KEY);\n" +
-					"CREATE INDEX orders_id_idx ON orders (id);\n" +
-					"ALTER TABLE orders ADD CONSTRAINT orders_id_positive CHECK (id > 0);\n" +
-					"CREATE TABLE users (id bigint PRIMARY KEY, feeling mood);\n",
-				"users_idx.sql": "CREATE INDEX users_id_idx ON users (id);\n",
+			files: map[string]map[string]string{
+				"payments": {
+					"mood.sql": "CREATE TYPE mood AS ENUM ('ok');\n",
+					"orders.sql": "CREATE TABLE orders (id bigint PRIMARY KEY);\n" +
+						"CREATE INDEX orders_id_idx ON orders (id);\n" +
+						"ALTER TABLE orders ENABLE ROW LEVEL SECURITY;\n" +
+						"CREATE POLICY readers ON orders FOR SELECT USING (true);\n" +
+						"COMMENT ON POLICY readers ON orders IS 'Everyone reads';\n",
+					"users.sql": "CREATE TABLE users (id bigint PRIMARY KEY, feeling mood);\n",
+				},
+				"ledger": {
+					"orders.sql": "CREATE TABLE orders (id bigint PRIMARY KEY);\n",
+				},
 			},
-			want: map[string]string{
-				"schema.sql":    "CREATE TYPE mood AS ENUM ('ok');\n\nCREATE TABLE users (id bigint PRIMARY KEY, feeling mood);\n",
-				"users_idx.sql": "CREATE INDEX users_id_idx ON users (id);\n",
+			want: map[string]map[string]string{
+				"payments": {
+					"mood.sql":  "CREATE TYPE mood AS ENUM ('ok');\n",
+					"users.sql": "CREATE TABLE users (id bigint PRIMARY KEY, feeling mood);\n",
+				},
+				"ledger": {},
 			},
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			captured := maps.Clone(tc.files)
-			files := map[string]*ternv1.SchemaFiles{
-				"payments": {Files: tc.files},
-				"ledger":   {Files: map[string]string{"orders.sql": "CREATE TABLE orders (id bigint PRIMARY KEY);\n"}},
+			files := make(map[string]*ternv1.SchemaFiles, len(tc.files))
+			captured := make(map[string]map[string]string, len(tc.files))
+			for ns, nsFiles := range tc.files {
+				files[ns] = &ternv1.SchemaFiles{Files: nsFiles}
+				captured[ns] = maps.Clone(nsFiles)
 			}
-			scoped, err := withoutRollbackLeftTables(tc.databaseType, files, left)
+			scoped, err := withoutRollbackLeftTables(tc.databaseType, files, []string{"orders"})
 			require.NoError(t, err)
-			assert.Equal(t, tc.want, scoped["payments"].GetFiles())
-			assert.Equal(t, files["ledger"].GetFiles(), scoped["ledger"].GetFiles(),
-				"a table of the same name in another namespace stays declared")
-			assert.Equal(t, captured, files["payments"].GetFiles(), "the captured files are not modified")
+			got := make(map[string]map[string]string, len(scoped))
+			for ns, nsFiles := range scoped {
+				got[ns] = nsFiles.GetFiles()
+				if got[ns] == nil {
+					got[ns] = map[string]string{}
+				}
+			}
+			assert.Equal(t, tc.want, got)
+			for ns, nsFiles := range files {
+				assert.Equal(t, captured[ns], nsFiles.GetFiles(), "the captured files of %s are not modified", ns)
+			}
 		})
 	}
 
-	_, err := withoutRollbackLeftTables("mysql", map[string]*ternv1.SchemaFiles{"ledger": {}}, left)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "[payments]")
+	_, err := withoutRollbackLeftTables("postgres", map[string]*ternv1.SchemaFiles{
+		"payments": {Files: map[string]string{"orders.sql": "CREATE VIEW recent AS SELECT 1;\n"}},
+	}, []string{"orders"})
+	require.Error(t, err, "a file the engine would refuse is not passed through unattributed")
+	assert.Contains(t, err.Error(), `namespace "payments" file "orders.sql"`)
 }

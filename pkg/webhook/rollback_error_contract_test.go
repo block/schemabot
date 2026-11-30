@@ -288,6 +288,15 @@ func (c *rollbackPlanTernClient) Plan(context.Context, *ternv1.PlanRequest) (*te
 	return c.planResp, c.planErr
 }
 
+// PlanDiff answers the rollback's diff with the same changes as its plan, as
+// an engine plans one request the same way through either call.
+func (c *rollbackPlanTernClient) PlanDiff(context.Context, *ternv1.PlanRequest) (*ternv1.PlanDiffResponse, error) {
+	if c.planErr != nil {
+		return nil, c.planErr
+	}
+	return &ternv1.PlanDiffResponse{Changes: c.planResp.GetChanges(), Shards: c.planResp.GetShards()}, nil
+}
+
 func (c *rollbackPlanTernClient) IsRemote() bool { return true }
 
 func (c *rollbackPlanTernClient) Endpoint() string { return "test-endpoint" }

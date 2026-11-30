@@ -1310,7 +1310,18 @@ func (m *mockTernClient) PlanDiff(ctx context.Context, req *ternv1.PlanRequest) 
 	if m.planDiffResp != nil {
 		return m.planDiffResp, m.planDiffErr
 	}
-	return nil, m.planDiffErr
+	if m.planDiffErr != nil {
+		return nil, m.planDiffErr
+	}
+	// A client given only a plan answers a diff with the same changes, as an
+	// engine plans one request the same way through either call.
+	if m.planErr != nil {
+		return nil, m.planErr
+	}
+	if m.planResp != nil {
+		return &ternv1.PlanDiffResponse{Changes: m.planResp.GetChanges(), Shards: m.planResp.GetShards()}, nil
+	}
+	return nil, nil
 }
 func (m *mockTernClient) Apply(ctx context.Context, req *ternv1.ApplyRequest) (*ternv1.ApplyResponse, error) {
 	m.applyReq = req
@@ -7428,7 +7439,7 @@ func TestRequestHandlersRefuseDataAfterTheJSONValue(t *testing.T) {
 					applies: &staticApplyStore{applies: []*storage.Apply{apply}},
 					tasks:   &capturingTaskStore{tasks: []*storage.Task{rollbackGuardrailTask(1, 10, now)}},
 				}, testServerConfig(), map[string]tern.Client{DefaultDeployment + "/staging": client}, logger)
-				return svc, func() bool { return client.planReq != nil }
+				return svc, func() bool { return client.planDiffReq != nil }
 			},
 		},
 	}

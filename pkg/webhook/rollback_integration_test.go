@@ -1584,6 +1584,15 @@ func TestE2ERollbackPlanLeavesAloneATableTheApplyDidNotChange(t *testing.T) {
 	changes := stored.FlatDDLChanges()
 	require.Len(t, changes, 1, "the stored rollback plan runs only the users change")
 	assert.Equal(t, "users", changes[0].Table)
+
+	plans, err := svc.Storage().Plans().GetByPR(ctx, "octocat/hello-world", int(prNumber))
+	require.NoError(t, err)
+	var storedIDs []string
+	for _, plan := range plans {
+		storedIDs = append(storedIDs, plan.PlanIdentifier)
+	}
+	assert.ElementsMatch(t, []string{planResp.PlanID, rollback.PlanID}, storedIDs,
+		"the rollback stores only the plan it settles on, never the full plan that would change orders")
 }
 
 // execOnRollbackTarget runs one statement on the target database dbName.

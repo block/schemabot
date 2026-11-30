@@ -3959,7 +3959,14 @@ func (s *Service) ExecuteRollbackPlanForApply(ctx context.Context, apply *storag
 		// left in place, skipped by its name as before the list existed.
 	}
 	recordedIgnoreTables := req.IgnoreTables
-	resp, err := s.requestRollbackPlan(ctx, client, apply, deployment, plan.Target, req, recordedIgnoreTables)
+	ignored, err := engine.NewIgnoredTables(req.IgnoreTables)
+	if err != nil {
+		return nil, authoredTerminalControlf("rollback plan for database %q (%s): check the plan against ignore_tables: %w", apply.Database, apply.Environment, err)
+	}
+	// The rollback is worked out on diffs, which the data plane does not
+	// store, so a candidate SchemaBot discards is never a plan anyone can
+	// list or apply. Only the plan it settles on is planned and stored.
+	full, err := s.requestRollbackDiff(ctx, client, apply, deployment, plan.Target, req, recordedIgnoreTables)
 	if err != nil {
 		return nil, err
 	}
@@ -3974,14 +3981,15 @@ func (s *Service) ExecuteRollbackPlanForApply(ctx context.Context, apply *storag
 	// withheld table; that is refused for what it is before the plan is
 	// scoped, since scoping would withhold the table again and fail on the
 	// same answer with a less precise reason.
-	if err := s.refuseDropsOfWithheldTables(req, resp, deployment); err != nil {
+	if err := s.refuseWithheldDrops(req, ignored, deployment, full.GetChanges(), full.GetShards()); err != nil {
 		return nil, authoredTerminalControlf("rollback plan for database %q (%s): %w", apply.Database, apply.Environment, err)
 	}
-	leftAlone := rollbackTablesOutsideSource(resp, plan)
+	checked := full
+	leftAlone := rollbackTablesOutsideSource(full, plan)
 	if len(leftAlone) > 0 {
 		scopedReq := req
 		scopedReq.IgnoreTables = append(slices.Clone(req.IgnoreTables), rollbackLeftTableNames(leftAlone)...)
-		scopedFiles, err := withoutRollbackLeftTables(apply.DatabaseType, req.SchemaFiles, leftAlone)
+		scopedFiles, err := withoutRollbackLeftTables(apply.DatabaseType, req.SchemaFiles, rollbackLeftTableNames(leftAlone))
 		if err != nil {
 			s.logger.Warn("rollback plan could not leave the tables the source apply did not change out of its schema files",
 				append(apply.LogAttrs(), "operation", "rollback_plan", "left_alone", rollbackLeftTableNames(leftAlone), "error", err)...)
@@ -3990,11 +3998,11 @@ func (s *Service) ExecuteRollbackPlanForApply(ctx context.Context, apply *storag
 				apply.Database, apply.Environment, apply.ApplyIdentifier, strings.Join(rollbackLeftTableLabels(leftAlone), ", "))
 		}
 		scopedReq.SchemaFiles = scopedFiles
-		scoped, err := s.requestRollbackPlan(ctx, client, apply, deployment, plan.Target, scopedReq, recordedIgnoreTables)
+		scoped, err := s.requestRollbackDiff(ctx, client, apply, deployment, plan.Target, scopedReq, recordedIgnoreTables)
 		if err != nil {
 			return nil, err
 		}
-		if err := rollbackScopeKeptSourceChanges(resp, scoped, plan); err != nil {
+		if err := rollbackScopeKeptSourceChanges(full, scoped, plan); err != nil {
 			s.logger.Warn("rollback plan could not be scoped to the tables the source apply changed",
 				append(apply.LogAttrs(), "operation", "rollback_plan", "left_alone", rollbackLeftTableNames(leftAlone), "error", err)...)
 			return nil, authoredTerminalControlf("rollback plan for database %q (%s): leaving out the tables apply %s did not change (%s) also changed the plan for the tables it did, "+
@@ -4003,7 +4011,20 @@ func (s *Service) ExecuteRollbackPlanForApply(ctx context.Context, apply *storag
 		}
 		s.logger.Info("rollback plan leaves alone the tables the source apply did not change",
 			append(apply.LogAttrs(), "operation", "rollback_plan", "left_alone", rollbackLeftTableNames(leftAlone))...)
-		req, resp = scopedReq, scoped
+		req, checked = scopedReq, scoped
+	}
+	resp, err := s.requestRollbackPlan(ctx, client, apply, deployment, plan.Target, req, recordedIgnoreTables)
+	if err != nil {
+		return nil, err
+	}
+	if err := rollbackPlanMatchesDiff(checked, resp); err != nil {
+		s.logger.Warn("rollback plan differs from the diff it was checked against",
+			append(apply.LogAttrs(), "operation", "rollback_plan", "plan_id", resp.GetPlanId(), "error", err)...)
+		return nil, authoredTerminalControlf("rollback plan for database %q (%s): the database changed while SchemaBot planned the rollback of apply %s, "+
+			"so the plan is not the one it checked. Roll back again",
+			apply.Database, apply.Environment, apply.ApplyIdentifier)
+	}
+	if len(leftAlone) > 0 {
 		resp.ExemptTables = withoutRollbackScopeExemptions(resp.ExemptTables, leftAlone)
 	}
 	if err := s.refuseDropsOfWithheldTables(req, resp, deployment); err != nil {
@@ -4043,7 +4064,7 @@ func (s *Service) ExecuteRollbackPlanForApply(ctx context.Context, apply *storag
 // source plan did not, in the order the plan names them. The source plan's
 // changes are what its apply ran, so any other table's difference from the
 // captured originals is drift the apply did not cause.
-func rollbackTablesOutsideSource(resp *ternv1.PlanResponse, source *storage.Plan) []*apitypes.RollbackLeftTable {
+func rollbackTablesOutsideSource(resp rollbackPlannedChanges, source *storage.Plan) []*apitypes.RollbackLeftTable {
 	sourceTables := rollbackSourceTables(source)
 	var outside []*apitypes.RollbackLeftTable
 	seen := make(map[rollbackTableKey]bool)
@@ -4067,7 +4088,7 @@ func rollbackTablesOutsideSource(resp *ternv1.PlanResponse, source *storage.Plan
 // shared with a table the apply changed, or a change the engine plans
 // differently once a table is withheld, fails the check rather than
 // silently narrowing the reversal.
-func rollbackScopeKeptSourceChanges(full, scoped *ternv1.PlanResponse, source *storage.Plan) error {
+func rollbackScopeKeptSourceChanges(full, scoped rollbackPlannedChanges, source *storage.Plan) error {
 	sourceTables := rollbackSourceTables(source)
 	want := rollbackPlanTableDDL(full)
 	got := rollbackPlanTableDDL(scoped)
@@ -4104,9 +4125,34 @@ func rollbackSourceTables(source *storage.Plan) map[rollbackTableKey]bool {
 	return tables
 }
 
+// rollbackPlannedChanges is what a rollback plan or diff plans: its namespace
+// changes and its per-shard plans.
+type rollbackPlannedChanges interface {
+	GetChanges() []*ternv1.SchemaChange
+	GetShards() []*ternv1.ShardPlan
+}
+
+// rollbackPlanMatchesDiff reports how the stored rollback plan differs from
+// the diff SchemaBot checked it against, table by table.
+func rollbackPlanMatchesDiff(checked rollbackPlannedChanges, plan *ternv1.PlanResponse) error {
+	want := rollbackPlanTableDDL(checked)
+	got := rollbackPlanTableDDL(plan)
+	for key, ddls := range got {
+		if !slices.Equal(ddls, want[key]) {
+			return fmt.Errorf("the plan changes table %s.%s differently from the checked diff", key.namespace, key.table)
+		}
+	}
+	for key := range want {
+		if _, ok := got[key]; !ok {
+			return fmt.Errorf("the plan leaves out table %s.%s, which the checked diff changes", key.namespace, key.table)
+		}
+	}
+	return nil
+}
+
 // rollbackPlanTableDDL is every statement a plan response runs, keyed by the
 // table it changes, across the namespace changes and the per-shard plans.
-func rollbackPlanTableDDL(resp *ternv1.PlanResponse) map[rollbackTableKey][]string {
+func rollbackPlanTableDDL(resp rollbackPlannedChanges) map[rollbackTableKey][]string {
 	ddls := make(map[rollbackTableKey][]string)
 	add := func(namespace string, tc *ternv1.TableChange) {
 		if tc.GetNamespace() != "" {
@@ -4128,58 +4174,72 @@ func rollbackPlanTableDDL(resp *ternv1.PlanResponse) map[rollbackTableKey][]stri
 	return ddls
 }
 
-// withoutRollbackLeftTables returns the rollback's schema files with every
-// statement on a table it leaves alone removed, so the re-plan withholds the
-// table through ignore_tables instead of declaring it: the engine refuses an
-// ignore_tables entry a schema file also declares. A file whose statements are
-// all on those tables is left out, and a file with none is kept byte for byte.
-// The statements of a file that keeps some are the parser's rendering of them,
-// which the re-plan reads the same way. A file the dialect's parser cannot read
-// is an error, so a table is never left declared by a statement nobody
-// attributed.
-func withoutRollbackLeftTables(databaseType string, files map[string]*ternv1.SchemaFiles, left []*apitypes.RollbackLeftTable) (map[string]*ternv1.SchemaFiles, error) {
-	parser, err := ddl.ParserForDialect(schema.DialectForDatabaseType(databaseType))
+// withoutRollbackLeftTables returns the captured schema files without the
+// declarations of the named tables, so they can be withheld by ignore_tables,
+// which the engine refuses for a table a schema file declares. An
+// ignore_tables entry withholds its table in every namespace, so a
+// declaration of that name is left out of every namespace too; the scoped
+// plan's comparison with the full one refuses a rollback that loses a change
+// the source apply made by it. A PostgreSQL file declares one table, together
+// with its indexes, row security and comments, so a file on a withheld table
+// is left out whole. A MySQL file can declare several, so it keeps every
+// statement that is not on a withheld table. Every other file is passed
+// through as it was captured.
+func withoutRollbackLeftTables(databaseType string, files map[string]*ternv1.SchemaFiles, names []string) (map[string]*ternv1.SchemaFiles, error) {
+	withheld := make(map[string]bool, len(names))
+	for _, name := range names {
+		withheld[name] = true
+	}
+	dialect := schema.DialectForDatabaseType(databaseType)
+	parser, err := ddl.ParserForDialect(dialect)
 	if err != nil {
 		return nil, fmt.Errorf("parser for database type %q: %w", databaseType, err)
 	}
-	byNamespace := make(map[string]map[string]bool)
-	for _, table := range left {
-		if byNamespace[table.Namespace] == nil {
-			byNamespace[table.Namespace] = make(map[string]bool)
-		}
-		byNamespace[table.Namespace][table.Name] = true
-	}
 	out := make(map[string]*ternv1.SchemaFiles, len(files))
 	for ns, nsFiles := range files {
-		withheld := byNamespace[ns]
-		if len(withheld) == 0 {
-			out[ns] = nsFiles
-			continue
-		}
-		delete(byNamespace, ns)
 		kept := make(map[string]string, len(nsFiles.GetFiles()))
+		changed := false
 		for name, content := range nsFiles.GetFiles() {
 			if !strings.HasSuffix(name, ".sql") {
 				kept[name] = content
 				continue
 			}
-			rewritten, changed, err := withoutStatementsOnTables(parser, content, withheld)
+			rewritten, fileChanged, err := withoutDeclarationsOfTables(dialect, parser, content, withheld)
 			if err != nil {
 				return nil, fmt.Errorf("namespace %q file %q: %w", ns, name, err)
 			}
 			switch {
-			case !changed:
+			case !fileChanged:
 				kept[name] = content
 			case rewritten != "":
 				kept[name] = rewritten
 			}
+			changed = changed || fileChanged
+		}
+		if !changed {
+			out[ns] = nsFiles
+			continue
 		}
 		out[ns] = &ternv1.SchemaFiles{Files: kept}
 	}
-	if len(byNamespace) > 0 {
-		return nil, fmt.Errorf("tables to leave alone in namespaces the rollback has no schema files for: %v", slices.Sorted(maps.Keys(byNamespace)))
-	}
 	return out, nil
+}
+
+// withoutDeclarationsOfTables removes one schema file's declarations of the
+// given tables. It reports whether it removed any, and returns an empty
+// string when nothing is left.
+func withoutDeclarationsOfTables(dialect schema.Dialect, parser ddl.StatementParser, content string, tables map[string]bool) (string, bool, error) {
+	if dialect == schema.DialectPostgres {
+		table, err := ddl.PostgresDesiredFileTable(content)
+		if err != nil {
+			return "", false, err
+		}
+		if tables[table] {
+			return "", true, nil
+		}
+		return content, false, nil
+	}
+	return withoutStatementsOnTables(parser, content, tables)
 }
 
 // withoutStatementsOnTables removes from one schema file every statement that
@@ -4240,11 +4300,14 @@ func rollbackLeftTableLabels(tables []*apitypes.RollbackLeftTable) []string {
 
 // withoutRollbackScopeExemptions drops, from a scoped rollback plan's withheld
 // tables, the ones withheld only to scope the rollback, so the response does
-// not report them as withheld by the repository's ignore_tables.
+// not report them as withheld by the repository's ignore_tables. A scoping
+// entry withholds its name in every namespace, so the name is dropped from
+// every namespace's list; none of the recorded entries can match it, or the
+// table would have been withheld before the rollback was scoped.
 func withoutRollbackScopeExemptions(groups []*ternv1.ExemptTables, leftAlone []*apitypes.RollbackLeftTable) []*ternv1.ExemptTables {
-	scoped := make(map[rollbackTableKey]bool, len(leftAlone))
+	scoped := make(map[string]bool, len(leftAlone))
 	for _, table := range leftAlone {
-		scoped[rollbackTableKey{namespace: table.Namespace, table: table.Name}] = true
+		scoped[table.Name] = true
 	}
 	var kept []*ternv1.ExemptTables
 	for _, group := range groups {
@@ -4254,7 +4317,7 @@ func withoutRollbackScopeExemptions(groups []*ternv1.ExemptTables, leftAlone []*
 		}
 		var tables []string
 		for _, table := range group.GetTables() {
-			if !scoped[rollbackTableKey{namespace: group.GetNamespace(), table: table}] {
+			if !scoped[table] {
 				tables = append(tables, table)
 			}
 		}
@@ -4270,11 +4333,35 @@ func withoutRollbackScopeExemptions(groups []*ternv1.ExemptTables, leftAlone []*
 // the ignore_tables list the source plan was reviewed under, which a refusal
 // names as the plan's own rather than as schemabot.yaml.
 func (s *Service) requestRollbackPlan(ctx context.Context, client tern.Client, apply *storage.Apply, deployment, target string, req PlanRequest, recorded []string) (*ternv1.PlanResponse, error) {
+	resp, err := client.Plan(ctx, rollbackTernPlanRequest(apply, target, req))
+	if err != nil {
+		return nil, rollbackPlanFailure(client, apply, deployment, target, err, recorded)
+	}
+	return resp, nil
+}
+
+// requestRollbackDiff asks the engine for the diff a rollback plan of apply
+// would run, without storing a plan, and classifies a failure as
+// requestRollbackPlan does.
+func (s *Service) requestRollbackDiff(ctx context.Context, client tern.Client, apply *storage.Apply, deployment, target string, req PlanRequest, recorded []string) (*ternv1.PlanDiffResponse, error) {
+	resp, err := client.PlanDiff(ctx, rollbackTernPlanRequest(apply, target, req))
+	if err != nil {
+		return nil, rollbackPlanFailure(client, apply, deployment, target, err, recorded)
+	}
+	if resp == nil {
+		return nil, &terminalControlError{err: fmt.Errorf("rollback plan for database %q (%s): deployment %q target %q returned no diff",
+			apply.Database, apply.Environment, deployment, target)}
+	}
+	return resp, nil
+}
+
+// rollbackTernPlanRequest is the engine request for a rollback plan of apply.
+func rollbackTernPlanRequest(apply *storage.Apply, target string, req PlanRequest) *ternv1.PlanRequest {
 	prNumber := int32(0)
 	if req.PullRequest != nil {
 		prNumber = *req.PullRequest
 	}
-	resp, err := client.Plan(ctx, &ternv1.PlanRequest{
+	return &ternv1.PlanRequest{
 		Database:     req.Database,
 		Type:         req.Type,
 		SchemaFiles:  req.SchemaFiles,
@@ -4291,32 +4378,33 @@ func (s *Service) requestRollbackPlan(ctx context.Context, client tern.Client, a
 		// statement that undoes a change it allowed, leaving the schema on
 		// the target the operator is trying to walk back.
 		DirectExecution: tern.DirectExecutionPolicyProto(apply.GetOptions().DirectExecution),
-	})
-	if err != nil {
-		// Mirror ExecutePlanProto's transport classification: only remote
-		// unavailability is worth retrying, because the same rollback plan
-		// request is safe to re-send. Every other failure is the engine's
-		// deterministic answer for this stored plan, so it is terminal for
-		// durable command processing.
-		if client.IsRemote() && grpcstatus.Code(err) == grpccodes.Unavailable {
-			return nil, &RemoteDeploymentUnavailableError{
-				Deployment: deployment,
-				Target:     target,
-				Err:        err,
-			}
-		}
-		failure := &terminalControlError{err: fmt.Errorf("rollback plan for database %q (%s): %w%s",
-			apply.Database, apply.Environment, err, recordedIgnoreTablesNote(recorded))}
-		// A refusal is the engine's answer for whoever edits the schema
-		// files, so the requester sees it. Any other Plan failure can carry
-		// driver or transport text and stays in the server log.
-		if isPlanRefusal(err) {
-			failure.shown = fmt.Sprintf("rollback plan for database %q (%s): %s%s",
-				apply.Database, apply.Environment, planRefusalReason(err), recordedIgnoreTablesNote(recorded))
-		}
-		return nil, failure
 	}
-	return resp, nil
+}
+
+// rollbackPlanFailure classifies a failed rollback plan or diff request.
+func rollbackPlanFailure(client tern.Client, apply *storage.Apply, deployment, target string, err error, recorded []string) error {
+	// Mirror ExecutePlanProto's transport classification: only remote
+	// unavailability is worth retrying, because the same rollback plan
+	// request is safe to re-send. Every other failure is the engine's
+	// deterministic answer for this stored plan, so it is terminal for
+	// durable command processing.
+	if client.IsRemote() && grpcstatus.Code(err) == grpccodes.Unavailable {
+		return &RemoteDeploymentUnavailableError{
+			Deployment: deployment,
+			Target:     target,
+			Err:        err,
+		}
+	}
+	failure := &terminalControlError{err: fmt.Errorf("rollback plan for database %q (%s): %w%s",
+		apply.Database, apply.Environment, err, recordedIgnoreTablesNote(recorded))}
+	// A refusal is the engine's answer for whoever edits the schema
+	// files, so the requester sees it. Any other Plan failure can carry
+	// driver or transport text and stays in the server log.
+	if isPlanRefusal(err) {
+		failure.shown = fmt.Sprintf("rollback plan for database %q (%s): %s%s",
+			apply.Database, apply.Environment, planRefusalReason(err), recordedIgnoreTablesNote(recorded))
+	}
+	return failure
 }
 
 // rollbackKeptChanges lists the source plan's changes that a rollback of its
