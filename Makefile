@@ -193,6 +193,7 @@ docs-assets: templates ## Re-render the PR mock-ups and animations the docs embe
 	@python3 scripts/prepare-pr-postgres-demo.py
 	@python3 scripts/prepare-pr-vitess-demo.py
 	@python3 scripts/prepare-pr-multi-target-demo.py
+	@python3 scripts/prepare-pr-rollback-demo.py
 	@python3 scripts/render-pr-mockups.py --prepared
 	@bash scripts/render-pr-demo.sh
 	@python3 scripts/render-animation.py assets/src/pipeline-never-waits.html assets/pipeline-never-waits.gif
