@@ -4159,6 +4159,13 @@ func (c *LocalClient) Metadata() map[string]string {
 	return maps.Clone(c.config.Metadata)
 }
 
+// TableOwner returns the role this client creates new PostgreSQL tables as,
+// exposed for the same reason as Metadata: a caller that assembles a
+// LocalClient can verify the environment's table_owner reached it.
+func (c *LocalClient) TableOwner() string {
+	return c.config.TableOwner
+}
+
 // recordedStateOverride returns the recorded state a progress answer reports
 // in place of the state its tasks derive: a setup phase, which task states
 // cannot express, and a retryable pause or terminal verdict, which the drive

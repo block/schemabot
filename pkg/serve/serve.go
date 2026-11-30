@@ -1456,10 +1456,11 @@ func buildGRPCTernClient(ctx context.Context, config *api.ServerConfig, st stora
 		return nil, fmt.Errorf("resolve direct_execution metadata for %s/%s: %w", dbName, env, err)
 	}
 	client, err := grpcLocalClientFactory(config, wake, engineFactories)(tern.LocalConfig{
-		Database:  dbName,
-		Type:      dbConfig.Type,
-		TargetDSN: targetDSN,
-		Metadata:  metadata,
+		Database:   dbName,
+		Type:       dbConfig.Type,
+		TargetDSN:  targetDSN,
+		Metadata:   metadata,
+		TableOwner: envConfig.TableOwner,
 	}, st, logger)
 	if err != nil {
 		return nil, fmt.Errorf("create local client for %s: %w", dbName, err)
