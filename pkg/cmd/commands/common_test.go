@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -249,4 +250,49 @@ func TestReportedInJSONResponse(t *testing.T) {
 	require.ErrorAs(t, err, &inResponse)
 	assert.True(t, inResponse.InJSONResponse())
 	assert.Equal(t, 3, ExitCodeFor(err))
+}
+
+// A directory's schemabot.yaml picks the profile only when neither --profile
+// nor SCHEMABOT_PROFILE does, and the command says when it came from there.
+func TestProjectProfilePrecedence(t *testing.T) {
+	cfg := &CLIConfig{Profile: "petstore"}
+	t.Setenv("SCHEMABOT_PROFILE", "")
+	name, fromConfig := projectProfile("", cfg)
+	assert.Equal(t, "petstore", name)
+	assert.True(t, fromConfig)
+	name, fromConfig = projectProfile("staging", cfg)
+	assert.Equal(t, "staging", name)
+	assert.False(t, fromConfig)
+	t.Setenv("SCHEMABOT_PROFILE", "shared")
+	name, fromConfig = projectProfile("", cfg)
+	assert.Equal(t, "shared", name)
+	assert.False(t, fromConfig)
+	t.Setenv("SCHEMABOT_PROFILE", "")
+	name, fromConfig = projectProfile("", &CLIConfig{})
+	assert.Empty(t, name)
+	assert.False(t, fromConfig)
+}
+
+func TestLoadCLIConfigReadsProfile(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "schemabot.yaml"), []byte("database: app\ntype: postgres\nprofile: petstore\n"), 0600))
+	cfg, err := LoadCLIConfig(dir)
+	require.NoError(t, err)
+	assert.Equal(t, "petstore", cfg.Profile)
+}
+
+// The plan names a schemabot.yaml profile only when it is not the one a bare
+// invocation would select anyway.
+func TestWriteProjectProfileNamesOnlyANonDefaultProfile(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("SCHEMABOT_PROFILE", "")
+	require.NoError(t, os.MkdirAll(filepath.Join(home, ".schemabot"), 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(home, ".schemabot", "config.yaml"), []byte("default_profile: petstore\nprofiles:\n  petstore:\n    endpoint: http://localhost:13370\n  local:\n    endpoint: http://localhost:13371\n"), 0600))
+
+	var out strings.Builder
+	writeProjectProfile(&out, "petstore")
+	assert.Empty(t, out.String())
+	writeProjectProfile(&out, "local")
+	assert.Equal(t, "Profile: local (from schemabot.yaml)\n\n", out.String())
 }

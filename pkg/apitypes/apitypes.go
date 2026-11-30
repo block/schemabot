@@ -733,6 +733,20 @@ type PulledNamespace struct {
 	// cannot be created without it. An engine whose enums live only in column
 	// definitions leaves it empty.
 	EnumTypes map[string]string `json:"enum_types,omitempty"`
+	// LeftOutIndexes are the live indexes the pull left out of their tables'
+	// files because the table does not deliver them, such as a concurrent
+	// build that did not finish, in table and index order.
+	LeftOutIndexes []LeftOutIndex `json:"left_out_indexes,omitempty"`
+}
+
+// LeftOutIndex is a live index a pull left out of its table's file because
+// the table does not deliver it, and how the operator clears it.
+type LeftOutIndex struct {
+	Table string `json:"table"`
+	Index string `json:"index"`
+	// Reason says why the index is left out and gives the statements that
+	// clear it.
+	Reason string `json:"reason"`
 }
 
 // SkippedTable is a live table a pull, or a plan's rollback capture, left

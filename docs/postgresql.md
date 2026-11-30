@@ -579,6 +579,11 @@ succeed before the rows are fixed, so waiting for it would only block those
 writes. If the drop fails, the failure says the index still rejects such
 writes.
 
+An invalid index already on a table when it is pulled, onboarded, or set up
+with `schemabot init` is left out of the table's schema file, and listed with
+its fix (see [indexes a pull leaves out](schema-intelligence.md#indexes-a-pull-leaves-out)).
+Declaring it in the file builds it again through the recovery above.
+
 ### Partitioned index builds
 
 PostgreSQL cannot build an index on a partitioned table's parent
