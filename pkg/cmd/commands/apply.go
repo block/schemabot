@@ -58,6 +58,14 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 		return err
 	}
 
+	fromProject, err := g.applyProjectProfile(cfg)
+	if err != nil {
+		return err
+	}
+	if fromProject && cmd.Output != OutputFormatJSON {
+		writeProjectProfile(os.Stdout, g.Profile)
+	}
+
 	ep, err := resolveEndpoint(g.Endpoint, g.Profile)
 	if err != nil {
 		return err
