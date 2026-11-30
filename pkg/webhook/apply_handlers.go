@@ -742,12 +742,12 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		}
 		return h.pauseAutomaticApply(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, result, rollout, runsMemberWork,
 			commentData, "PR plan read failure")
-	case shown != nil && !ddlMatchesStoredPlan(planResp, shown):
+	case shown != nil && prPlanChanged(shown, storedPlan):
 		h.logger.Info("automatic apply downgraded: the database changed since the plan this PR showed",
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 			"plan_id", planResp.PlanID, "shown_plan_id", shown.PlanIdentifier, "head_sha", storedPlan.HeadSHA)
 		commentData.PendingManualConfirmation = true
-		commentData.PausedApplyCause = planChangedSincePRPlanCause(planResp, shown)
+		commentData.PausedApplyCause = planChangedSincePRPlanCause(shown, storedPlan)
 		return h.pauseAutomaticApply(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, result, rollout, runsMemberWork,
 			commentData, "PR plan drift")
 	case shown == nil:
@@ -800,6 +800,10 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		autoComment = &autoApplyComment{ID: commentID, Data: commentData}
 	} else if commentID := h.postCommentBestEffortID(repo, pr, installationID, templates.RenderPlanComment(commentData)); commentID != 0 {
 		autoComment = &autoApplyComment{ID: commentID, Data: commentData}
+	}
+	if autoComment != nil {
+		h.markPlansShown(ctx, []string{planResp.PlanID},
+			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment, "comment_id", autoComment.ID)
 	}
 
 	// Check 2 (DDL drift) happens inside executeApply after re-plan
@@ -857,6 +861,8 @@ func (h *Handler) postPendingConfirmation(
 		h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, planID, reason)
 		return err
 	}
+	h.markPlansShown(ctx, []string{planID},
+		"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment, "reason", reason)
 	return nil
 }
 

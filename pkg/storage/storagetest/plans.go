@@ -207,6 +207,49 @@ func TestPlans(t *testing.T, h Harness) {
 		assert.Contains(t, err.Error(), "no plan carries the identifier")
 	})
 
+	t.Run("MarkShown_StampsOnlyTheFirstPost", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		for _, id := range []string{"plan_shown", "plan_never_shown"} {
+			_, err := store.Plans().Create(ctx, &storage.Plan{
+				PlanIdentifier: id, Database: "orders", DatabaseType: "mysql",
+				Repository: "octocat/hello-world", PullRequest: 7, Environment: "staging",
+				CreatedAt: time.Now().UTC().Truncate(time.Second),
+			})
+			require.NoError(t, err)
+		}
+
+		unshown, err := store.Plans().Get(ctx, "plan_shown")
+		require.NoError(t, err)
+		require.NotNil(t, unshown)
+		assert.Nil(t, unshown.ShownAt, "a stored plan has not been shown until its comment posts")
+
+		require.NoError(t, store.Plans().MarkShown(ctx, []string{"plan_shown", "plan_no_such_plan"}))
+		shown, err := store.Plans().Get(ctx, "plan_shown")
+		require.NoError(t, err)
+		require.NotNil(t, shown.ShownAt)
+		first := *shown.ShownAt
+
+		require.NoError(t, store.Plans().MarkShown(ctx, []string{"plan_shown"}))
+		again, err := store.Plans().Get(ctx, "plan_shown")
+		require.NoError(t, err)
+		require.NotNil(t, again.ShownAt)
+		assert.False(t, again.ShownAt.After(first), "a plan keeps the time it was first shown")
+
+		never, err := store.Plans().Get(ctx, "plan_never_shown")
+		require.NoError(t, err)
+		assert.Nil(t, never.ShownAt, "marking one plan leaves the others unshown")
+
+		byPR, err := store.Plans().GetByPR(ctx, "octocat/hello-world", 7)
+		require.NoError(t, err)
+		require.Len(t, byPR, 2)
+		for _, plan := range byPR {
+			assert.Equal(t, plan.PlanIdentifier == "plan_shown", plan.ShownAt != nil, plan.PlanIdentifier)
+		}
+
+		require.NoError(t, store.Plans().MarkShown(ctx, nil))
+	})
+
 	t.Run("RoundTripsShardPlans", func(t *testing.T) {
 		ctx := t.Context()
 		store := h.NewStorage(t)

@@ -1,9 +1,12 @@
 package webhook
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/block/schemabot/pkg/apitypes"
 	ghclient "github.com/block/schemabot/pkg/github"
@@ -16,10 +19,12 @@ import (
 // planThisPRShowedBefore returns the newest plan the PR was shown for the same
 // change before the automatic apply planned again: the same database,
 // environment, head commit, deployment, target and narrowing, as a primary plan
-// rather than a rollout member's. Every plan the PR's comments render is stored
-// with the head it was made against, and a rollback plan is not, so a plan of
-// this head is one an operator saw on the PR. It returns nil when the PR showed
-// no such plan, which leaves the apply's own comment as the first disclosure.
+// rather than a rollout member's. Only a plan whose comment posted counts: a
+// plan is stored before its comment, so one whose comment failed to post, or
+// was held back because the visible comment still answered, is a plan nobody
+// saw, and the comparison stays with the last one somebody did. It returns nil
+// when the PR showed no such plan, which leaves the apply's own comment as the
+// first disclosure.
 func (h *Handler) planThisPRShowedBefore(ctx context.Context, current *storage.Plan) (*storage.Plan, error) {
 	plans, err := h.service.Storage().Plans().GetByPR(ctx, current.Repository, current.PullRequest)
 	if err != nil {
@@ -37,11 +42,13 @@ func (h *Handler) planThisPRShowedBefore(ctx context.Context, current *storage.P
 	return shown, nil
 }
 
-// showsTheSameChangeAs reports whether plan is an earlier plan of the change
-// current plans: made for the same head of the same PR, against the same
-// database, environment and rollout member, and narrowed the same way.
+// showsTheSameChangeAs reports whether plan is an earlier, shown plan of the
+// change current plans: made for the same head of the same PR, against the same
+// database, environment and rollout member, narrowed the same way, and
+// rendered in a comment that posted.
 func showsTheSameChangeAs(plan, current *storage.Plan) bool {
 	return plan.PlanIdentifier != current.PlanIdentifier &&
+		plan.ShownAt != nil &&
 		plan.ID < current.ID &&
 		plan.HeadSHA != "" && plan.HeadSHA == current.HeadSHA &&
 		plan.PrimaryPlanIdentifier == "" &&
@@ -53,15 +60,64 @@ func showsTheSameChangeAs(plan, current *storage.Plan) bool {
 		plan.NarrowedTo == current.NarrowedTo
 }
 
-// planChangedSincePRPlanCause names, per table, how the plan the apply would
-// run differs from the one the PR showed, so the reader sees what the database
-// changed without comparing two comments.
-func planChangedSincePRPlanCause(planResp *apitypes.PlanResponse, shown *storage.Plan) *templates.PausedApplyCauseData {
-	entries := planDriftEntries(planDriftStatements(responsePlanIdentities(planResp)), planDriftStatements(storedPlanIdentities(shown)), "")
+// prPlanChanged reports whether the plan the apply would run differs from the
+// one the PR showed in anything the apply executes or the comment showed: the
+// table changes and each shard's own changes, the objects each statement acts
+// on, how each runs, its unsafe verdict, and the finalizers and VSchema.
+func prPlanChanged(shown, current *storage.Plan) bool {
+	return memberWorkDifference(shown, current) != workUnchanged
+}
+
+// planChangedSincePRPlanCause names how the plan the apply would run differs
+// from the one the PR showed, so the reader sees what the database changed
+// without comparing two comments: per table for the statements, per shard for
+// a shard's own statements, and per table for a statement that now acts on
+// another object. A difference outside those, such as how a statement runs,
+// is named once for the whole plan.
+func planChangedSincePRPlanCause(shown, current *storage.Plan) *templates.PausedApplyCauseData {
+	entries := planDriftEntries(planDriftStatements(storedPlanIdentities(current)), planDriftStatements(storedPlanIdentities(shown)), "")
+	entries = append(entries, shardStatementEntries(shown, current)...)
+	entries = append(entries, changedObjectEntries(objectsChangedSinceReview(shown, current), "")...)
+	if len(entries) == 0 {
+		entries = targetPlanDriftEntries(shown, current, "")
+	}
 	return &templates.PausedApplyCauseData{
 		Heading: fmt.Sprintf("The database changed since this PR's plan at %s, so the apply plans different changes", shown.CreatedAt.UTC().Format("2006-01-02 15:04 UTC")),
 		Entries: capPlanDriftEntries(entries),
 	}
+}
+
+// shardStatementEntries names each shard whose own statements differ between
+// the two plans, including a shard only one of them has.
+func shardStatementEntries(was, is *storage.Plan) []string {
+	type shardKey struct{ namespace, shard string }
+	changesByShard := func(plan *storage.Plan) map[shardKey][]storage.TableChange {
+		byShard := make(map[shardKey][]storage.TableChange, len(plan.Shards))
+		for _, shard := range plan.Shards {
+			key := shardKey{shard.Namespace, shard.Shard}
+			byShard[key] = append(byShard[key], shard.Changes...)
+		}
+		return byShard
+	}
+	before, after := changesByShard(was), changesByShard(is)
+	keys := make(map[shardKey]struct{}, len(before)+len(after))
+	for key := range before {
+		keys[key] = struct{}{}
+	}
+	for key := range after {
+		keys[key] = struct{}{}
+	}
+	sorted := slices.SortedFunc(maps.Keys(keys), func(a, b shardKey) int {
+		return cmp.Or(cmp.Compare(a.namespace, b.namespace), cmp.Compare(a.shard, b.shard))
+	})
+	var entries []string
+	for _, key := range sorted {
+		if slices.EqualFunc(before[key], after[key], sameStatement) {
+			continue
+		}
+		entries = append(entries, fmt.Sprintf("Shard `%s/%s`: its statements changed", key.namespace, key.shard))
+	}
+	return entries
 }
 
 // capPlanDriftEntries keeps a drift disclosure to planDriftEntryCap entries

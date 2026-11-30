@@ -170,6 +170,7 @@ func (m *mockPlanLookupStore) List(context.Context, storage.ListPlansOptions) ([
 func (m *mockPlanLookupStore) UpdateRoute(context.Context, string, string, string, string) error {
 	return nil
 }
+func (m *mockPlanLookupStore) MarkShown(context.Context, []string) error     { return nil }
 func (m *mockPlanLookupStore) Delete(context.Context, int64) error           { return nil }
 func (m *mockPlanLookupStore) DeleteByPR(context.Context, string, int) error { return nil }
 

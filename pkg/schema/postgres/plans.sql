@@ -15,6 +15,7 @@ CREATE TABLE plans (
   primary_plan_identifier varchar(255) NOT NULL DEFAULT '',
   direct_execution jsonb DEFAULT NULL,
   narrowed_to varchar(255) NOT NULL DEFAULT '',
+  shown_at timestamp DEFAULT NULL,
   created_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (id)
 );

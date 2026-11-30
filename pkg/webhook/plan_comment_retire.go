@@ -2,6 +2,7 @@ package webhook
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -27,6 +28,9 @@ type planCommentSlot struct {
 	// newer changes to the schema, or that it could not check, so a later plan
 	// can tell whether the comment still says the same about the base.
 	BaseSchemaNotice bool
+	// PlanIDs names the stored plans the comment renders, which are recorded
+	// as shown once the comment posts.
+	PlanIDs []string
 }
 
 // environmentScope canonicalizes the slot's environments (sorted,
@@ -105,6 +109,10 @@ func (h *Handler) postTrackedPlanComment(repo string, pr int, installationID int
 			"repo", repo, "pr", pr, "installation_id", installationID, "error", err)
 		return
 	}
+
+	h.markPlansShown(ctx, slot.PlanIDs,
+		"repo", repo, "pr", pr, "database", slot.Database, "database_type", slot.DatabaseType,
+		"head_sha", slot.HeadSHA, "comment_id", commentID)
 
 	posted := &storage.PlanComment{
 		Repository:       repo,
@@ -555,4 +563,22 @@ func planCommentSupersedes(posted, prior *storage.PlanComment) bool {
 		return true
 	}
 	return prior.EnvironmentScope == posted.EnvironmentScope
+}
+
+// markPlansShown records that a posted comment rendered the plans, so an
+// automatic apply of the same head later compares its plan with the one the
+// PR actually showed rather than with one whose comment never appeared. It
+// runs only after the post succeeded. A failed write is logged and leaves the
+// plans unshown, which moves that comparison back to an earlier plan the PR
+// showed, or to none, where the apply's own comment is the disclosure.
+func (h *Handler) markPlansShown(ctx context.Context, planIDs []string, attrs ...any) {
+	ids := slices.DeleteFunc(slices.Clone(planIDs), func(id string) bool { return id == "" })
+	if len(ids) == 0 {
+		h.logger.Debug("posted comment renders no stored plan to record as shown", attrs...)
+		return
+	}
+	if err := h.service.Storage().Plans().MarkShown(ctx, ids); err != nil {
+		h.logger.Error("failed to record that a posted comment showed these plans; an automatic apply of this head will compare against an earlier plan the PR showed, or disclose its own plan in its comment",
+			append(attrs, "plan_ids", ids, "error", err)...)
+	}
 }
