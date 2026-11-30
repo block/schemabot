@@ -801,3 +801,18 @@ func TestRespondToUnscoped(t *testing.T) {
 func httpResponseRecorder() *httptest.ResponseRecorder {
 	return httptest.NewRecorder()
 }
+
+// The message stored on a check a rollback left blocking says what happened
+// and points at changing the PR to match the target, the same direction the
+// block's remedy gives. It never suggests applying the PR's change again, which
+// would undo the rollback, and it names the nonce edit that keeps the
+// database's schema directory planned when the PR's only change is removed.
+func TestRollbackCompletedBlockMessagePointsAtChangingThePR(t *testing.T) {
+	message := rollbackCompletedBlock.message
+
+	assert.Contains(t, message, "Schema changes were rolled back in this environment, so the target no longer has what this PR asks for.")
+	assert.Contains(t, message, "Change the PR to match the target.")
+	assert.Contains(t, message, "add or toggle a `# nonce` comment line in its `schemabot.yaml`")
+	assert.NotContains(t, message, "apply the PR schema changes again")
+	assert.NotContains(t, message, "schemabot plan", "the plan command is the remedy's to give")
+}

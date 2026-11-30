@@ -1554,7 +1554,7 @@ SchemaBot can safely watch progress or update the required check state.
 If the rollback apply fails, the watcher records `failure`. If the rollback
 apply succeeds, SchemaBot returns the check to `action_required` and recomputes
 the aggregate. That is intentional: the target environment no longer contains
-the PR's desired schema changes, so the PR must apply them again or remove them.
+the PR's desired schema changes, so the PR changes to match the target. If that leaves the database's schema directory with no change, a `# nonce` comment line added or toggled in its `schemabot.yaml` keeps the PR planned.
 
 Rollback completion uses the same ownership guard as apply completion. An old
 rollback watcher cannot overwrite a newer plan or newer apply result.
