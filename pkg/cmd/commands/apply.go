@@ -45,7 +45,9 @@ type ApplyCmd struct {
 
 // Run executes the apply command.
 func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
-	// Resolved once, so the watch and the options sent with the apply agree.
+	// Read from the format the operator chose, before the watch resolves it
+	// for the terminal, so redirecting output never changes the deploy.
+	deferDeploy := reviewsDeploy(cmd.DeferDeploy, cmd.Watch, cmd.Output)
 	cmd.Output = cmd.Output.forTerminal(watchTerminal())
 	if cmd.NoLock && cmd.Force {
 		return fmt.Errorf("--force requires locking to break an existing lock; remove --no-lock to use it")
@@ -398,7 +400,7 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 	// what each runs. Members the server listed as refused were turned away
 	// before the prompt; a member whose own plan apply creation refuses
 	// without having listed it is refused by POST /api/apply instead.
-	applyID, err := applyAndWatch(ctx, ep, planResult, true, cfg.Database, cmd.Environment, owner, cmd.Override, "apply", cmd.DeferCutover, cmd.DeferDeploy, cmd.SkipRevert, cmd.AllowUnsafe, cmd.Branch, cmd.Watch, cmd.Output, cmd.LogHeartbeat)
+	applyID, err := applyAndWatch(ctx, ep, planResult, true, cfg.Database, cmd.Environment, owner, cmd.Override, "apply", cmd.DeferCutover, deferDeploy, cmd.SkipRevert, cmd.AllowUnsafe, cmd.Branch, cmd.Watch, cmd.Output, cmd.LogHeartbeat)
 	if err != nil {
 		if lockCreated && neverSubmitted(err) {
 			return releaseUnsubmittedLock(ep, cfg.Database, cfg.Type, owner, lockID, err)
@@ -596,6 +598,17 @@ func (f OutputFormat) forTerminal(hasTerminal bool) OutputFormat {
 		return OutputFormatLog
 	}
 	return f
+}
+
+// reviewsDeploy reports whether a PlanetScale apply holds its deploy request
+// for review: when the operator asks with --defer-deploy, or watches in the
+// interactive watcher, which shows the deploy request and deploys on a key.
+// It reads the format the operator chose, not the one the watch falls back to
+// without a terminal, so a redirected stdout still holds the deploy for
+// review. Deploying without review is an explicit choice: -o log, -o json, or
+// --no-watch.
+func reviewsDeploy(deferDeploy, watch bool, chosen OutputFormat) bool {
+	return deferDeploy || (watch && chosen.interactive())
 }
 
 // followControlledApply follows the apply a control command acted on: in the
@@ -1156,8 +1169,9 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 		if globalNorm != lastGlobalState {
 			// Emit global state changes that aren't covered by per-table events
 			switch {
-			case state.IsState(curState, state.Apply.WaitingForDeploy) && lastGlobalState != "":
-				log.emit("msg", "Deploy request ready — waiting for deploy")
+			case state.IsState(curState, state.Apply.WaitingForDeploy):
+				log.emit("msg", fmt.Sprintf("Deploy request ready — review it, then run '%s' to deploy",
+					templates.ControlCommand("start", poller.applyID, poller.environment)))
 			case state.IsState(curState, state.Apply.WaitingForCutover) && lastGlobalState != "":
 				log.emit("msg", "Waiting for cutover")
 			case state.IsState(curState, state.Apply.Recovering) && lastGlobalState != "":

@@ -699,7 +699,7 @@ func applyAndWatch(ctx context.Context, ep string, planResult *apitypes.PlanResp
 		return "", &notSubmittedError{err: stoppedBeforeSubmit(ctx, operation)}
 	}
 
-	options := buildApplyOptions(planResult, deferCutover, deferDeploy, skipRevert, allowUnsafe, branch, watch, format)
+	options := buildApplyOptions(planResult, deferCutover, deferDeploy, skipRevert, allowUnsafe, branch)
 
 	var applyResult *apitypes.ApplyResponse
 	err := withLoading("Submitting schema change...", format != OutputFormatJSON, func() error {
@@ -925,15 +925,16 @@ func planErrorsRefusal(what string, planErrors []string, format OutputFormat) er
 	return fmt.Errorf("%s has errors", what)
 }
 
-func buildApplyOptions(planResult *apitypes.PlanResponse, deferCutover, deferDeploy, skipRevert, allowUnsafe bool, branch string, watch bool, format OutputFormat) map[string]string {
+// buildApplyOptions is the options map sent with an apply. deferDeploy is
+// whether the deploy is held for review (see reviewsDeploy); only a
+// PlanetScale apply has a deploy request to hold.
+func buildApplyOptions(planResult *apitypes.PlanResponse, deferCutover, deferDeploy, skipRevert, allowUnsafe bool, branch string) map[string]string {
 	options := make(map[string]string)
 	isPlanetScale := planResult != nil && state.IsPlanetScaleEngine(planResult.Engine)
 	if deferCutover {
 		options["defer_cutover"] = "true"
 	}
-	// TUI mode: defer deploy so the user can review the deploy request diff
-	// on PlanetScale before triggering. Non-interactive modes auto-deploy.
-	if isPlanetScale && (deferDeploy || (watch && format.interactive())) {
+	if isPlanetScale && deferDeploy {
 		options["defer_deploy"] = "true"
 	}
 	if skipRevert {
