@@ -992,6 +992,32 @@ func TestMergeQueueHeadFromUnexpectedBranchName(t *testing.T) {
 		mergeQueueHeadFrom("heads/gh-readonly-queue/main/pr-x-1a2b", "sha8"))
 }
 
+// The merge_group webhook names its branch as a full ref. The pull request is
+// read from the branch's last segment, so a base branch with slashes in it
+// still yields the right number, and a ref outside the merge queue's namespace
+// or without a PR segment yields none.
+func TestMergeQueuePR(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		ref    string
+		pr     int
+		hasPR  bool
+		reason string
+	}{
+		{ref: "refs/heads/gh-readonly-queue/main/pr-42-0a1b2c3d", pr: 42, hasPR: true, reason: "webhook ref"},
+		{ref: "heads/gh-readonly-queue/release/2.0/pr-7-0a1b2c3d", pr: 7, hasPR: true, reason: "base branch with slashes"},
+		{ref: "refs/heads/gh-readonly-queue/main/group-7", reason: "no PR segment"},
+		{ref: "refs/heads/gh-readonly-queue/main/pr-x-0a1b", reason: "PR segment without a number"},
+		{ref: "refs/heads/feature/pr-42-0a1b2c3d", reason: "outside the merge queue namespace"},
+		{ref: "", reason: "empty ref"},
+	} {
+		pr, ok := MergeQueuePR(tc.ref)
+		assert.Equal(t, tc.hasPR, ok, tc.reason)
+		assert.Equal(t, tc.pr, pr, tc.reason)
+	}
+}
+
 // A failed listing is an error, never an empty queue, so a caller cannot
 // mistake a GitHub failure for a queue with nothing blocked in it.
 func TestListMergeQueueHeadsReturnsListingFailure(t *testing.T) {

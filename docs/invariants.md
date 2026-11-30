@@ -629,7 +629,9 @@ agreement.
 Config-discovery failure, stored-check-state read failure, head-SHA ambiguity, or an in-flight
 apply must surface as a blocking or absent check, never a passing one. *Breaks if violated:* a PR
 merges while its schema state is unknown. *Enforced:* every check-state write and aggregate
-publish path (`pkg/webhook/check_publisher.go`, `pkg/webhook/check_aggregate.go`), and the
+publish path (`pkg/webhook/check_publisher.go`, `pkg/webhook/check_aggregate.go`), the merge
+queue check, which is decided from the queued PR's stored check state
+(`pkg/webhook/merge_group_admission.go`), and the
 automatic apply, which dispatches only after its pending changes are stored
 (`applyCommandCore` in `pkg/webhook/apply_handlers.go`). These guards apply to the state a
 fold observes; concurrent publication can leave stale success over a later blocker

@@ -1335,6 +1335,19 @@ func (ic *InstallationClient) OpenPullRequestHeadedAt(ctx context.Context, repo,
 	}
 }
 
+// MergeQueuePR returns the pull request a merge group was built for, read from
+// the merge group's branch, refs/heads/gh-readonly-queue/<base>/pr-<n>-<sha>.
+// It reports false for a ref outside the merge queue's namespace or one that
+// names no pull request.
+func MergeQueuePR(ref string) (int, bool) {
+	ref = strings.TrimPrefix(ref, "refs/")
+	if !strings.HasPrefix(ref, mergeQueueRefPrefix) {
+		return 0, false
+	}
+	head := mergeQueueHeadFrom(ref, "")
+	return head.PR, head.PR > 0
+}
+
 // mergeQueueHeadFrom reads the base branch and PR number out of a merge group
 // branch name, heads/gh-readonly-queue/<base>/pr-<n>-<sha>. The base can itself
 // contain slashes, so the PR segment is found from the end.
