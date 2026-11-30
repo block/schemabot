@@ -59,6 +59,9 @@ func TestServeExitsWhenSignalledDuringFailingStartup(t *testing.T) {
 	cmd := exec.CommandContext(t.Context(), binary, "serve")
 	cmd.Env = append(os.Environ(),
 		"SCHEMABOT_CONFIG_FILE="+configPath,
+		// A home of its own keeps GitHub Apps saved on the machine running the
+		// test out of the server's startup.
+		"HOME="+t.TempDir(),
 		// A port of 0 keeps a failed test from colliding with anything else on
 		// the machine; startup never reaches the listener either way.
 		"PORT=0",

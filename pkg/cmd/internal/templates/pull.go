@@ -55,6 +55,7 @@ func WritePullSchema(resp *apitypes.PullSchemaResponse) {
 			emphasis("`"+name+"`"), len(ns.Tables), ui.Pluralize("table", len(ns.Tables)))))
 		writePulledLint(ns.Lint)
 		writePulledSkippedTables(ns.SkippedTables)
+		writePulledLeftOutIndexes(ns.LeftOutIndexes)
 		writeNamespaceContext(resp.Type, name)
 
 		for _, table := range sortedKeys(ns.Tables) {
@@ -393,6 +394,19 @@ func writePulledSkippedTables(skipped []apitypes.SkippedTable) {
 	fmt.Println(styled(ANSIYellow, fmt.Sprintf("-- %s Skipped %d %s, not in the output:", glyph.Attention, len(skipped), ui.Pluralize("table", len(skipped)))))
 	for _, table := range skipped {
 		writeCommented("--   ", table.Table+": "+table.Reason)
+	}
+}
+
+// writePulledLeftOutIndexes lists the indexes the pull left out of their
+// tables' files because the table does not deliver them, each with its fix,
+// as "--" comments so the output stays valid SQL.
+func writePulledLeftOutIndexes(leftOut []apitypes.LeftOutIndex) {
+	if len(leftOut) == 0 {
+		return
+	}
+	fmt.Println(styled(ANSIYellow, fmt.Sprintf("-- %s Left out %d invalid %s, not in the output:", glyph.Attention, len(leftOut), ui.PluralizeLabel("index", "indexes", len(leftOut)))))
+	for _, ix := range leftOut {
+		writeCommented("--   ", ix.Table+"."+ix.Index+": "+ix.Reason)
 	}
 }
 

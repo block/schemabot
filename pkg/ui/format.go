@@ -503,12 +503,12 @@ var (
 	quotedTokenWithSuffix  = regexp.MustCompile(`"((?:[A-Za-z0-9_$.(),']|"")+(?: (?:unsigned|signed|zerofill|precision|varying|DESC))+)"`)
 )
 
-// codeSpan wraps content in a markdown inline code span. Content that itself
+// CodeSpan wraps content in a markdown inline code span. Content that itself
 // contains backticks (SQL fragments quote identifiers with them, doubling any
 // backtick embedded in a name) needs a delimiter run longer than the longest
 // backtick run in the content, plus padding spaces, or the span would close
 // mid-content.
-func codeSpan(content string) string {
+func CodeSpan(content string) string {
 	if !strings.Contains(content, "`") {
 		return "`" + content + "`"
 	}
@@ -538,7 +538,7 @@ func longestBacktickRun(s string) int {
 // quotes.
 func CodeQuoteIdentifiers(message string) string {
 	message = quotedSQLFragment.ReplaceAllStringFunc(message, func(quoted string) string {
-		return codeSpan(quoted[1 : len(quoted)-1])
+		return CodeSpan(quoted[1 : len(quoted)-1])
 	})
 	message = doubleQuotedIdentifier.ReplaceAllString(message, "`$1`")
 	return quotedTokenWithSuffix.ReplaceAllString(message, "`$1`")

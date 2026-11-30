@@ -34,9 +34,14 @@ type durableWebhookTestStorage struct {
 	webhookEvents storage.WebhookEventStore
 	locks         storage.LockStore
 	applies       storage.ApplyStore
+	plans         storage.PlanStore
 	settings      storage.SettingsStore
 	controls      storage.ControlRequestStore
 }
+
+// Plans serves the plan store a test sets, for commands that load a stored
+// plan, such as rollback-confirm loading the plan its lock pins.
+func (s *durableWebhookTestStorage) Plans() storage.PlanStore { return s.plans }
 
 func (s *durableWebhookTestStorage) WebhookEvents() storage.WebhookEventStore {
 	return s.webhookEvents

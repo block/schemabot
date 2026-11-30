@@ -40,6 +40,10 @@ type Globals struct {
 	// kong's own usage text.
 	CLIName string `name:"cli-name" hidden:"" help:"Tool name rendered in command hints (for CLI wrappers)"`
 
+	// ProfileFromProject reports that the schemabot.yaml of the command's
+	// schema directory picked Profile (see SelectProjectProfile).
+	ProfileFromProject bool `kong:"-"`
+
 	// Build info (set by main.go from ldflags)
 	Version string `kong:"-"`
 	Commit  string `kong:"-"`
@@ -140,6 +144,12 @@ func (e *reportedError) InJSONResponse() bool { return true }
 type CLIConfig struct {
 	Database string `yaml:"database"`
 	Type     string `yaml:"type"`
+	// Profile names the CLI profile plan and apply use for this directory
+	// when neither --profile nor SCHEMABOT_PROFILE selects one. Only
+	// init --sample writes it: a sample project is tied to the machine that
+	// runs its sample, so the next plan reaches that sample rather than
+	// whatever profile is the default. The server does not read it.
+	Profile string `yaml:"profile,omitempty"`
 	// IgnoreNamespaces lists namespace subdirectories of the schema root that
 	// SchemaBot must not reconcile against the live database.
 	IgnoreNamespaces []string `yaml:"ignore_namespaces"`
@@ -206,6 +216,142 @@ func LoadCLIConfig(dir string) (*CLIConfig, error) {
 	}
 
 	return &cfg, nil
+}
+
+// projectProfile returns the profile a command run against cfg's directory
+// uses: --profile, then SCHEMABOT_PROFILE, then the profile schemabot.yaml
+// names. fromConfig reports the last case, so the command can say which
+// profile it picked up from the directory. An empty name leaves the choice to
+// the CLI's configured default (see client.ResolveProfile).
+func projectProfile(flag string, cfg *CLIConfig) (name string, fromConfig bool) {
+	if flag != "" {
+		return flag, false
+	}
+	if env := os.Getenv("SCHEMABOT_PROFILE"); env != "" {
+		return env, false
+	}
+	if cfg != nil && cfg.Profile != "" {
+		return cfg.Profile, true
+	}
+	return "", false
+}
+
+// writeProjectProfile names the profile a command picked up from
+// schemabot.yaml when it is not the one the CLI would otherwise select, so an
+// operator sees that the command reached a different server than a bare
+// invocation elsewhere would. When the CLI configuration cannot be read the
+// line is written anyway, since it is true either way.
+func writeProjectProfile(w io.Writer, profile string) {
+	cfg, err := client.LoadConfig()
+	if err != nil {
+		slog.Warn("could not read the CLI configuration to compare the schemabot.yaml profile with the default; naming the profile", "profile", profile, "error", err)
+	} else if client.ResolveProfileName(cfg, "") == profile {
+		slog.Debug("schemabot.yaml names the default profile; not naming it", "profile", profile)
+		return
+	}
+	_, _ = fmt.Fprintf(w, "Profile: %s (from schemabot.yaml)\n\n", profile)
+}
+
+// SelectProjectProfile records on g the profile a command run against
+// schemaDir uses (see projectProfile). main calls it before it resolves the
+// local runtime, the token, and the endpoint, so all three come from that one
+// profile. A schemabot.yaml that cannot be read leaves g as it is: the command
+// reports that error when it loads the file itself. A schemabot.yaml that
+// names a profile this machine does not have is an error.
+func (g *Globals) SelectProjectProfile(schemaDir string) error {
+	cfg, err := LoadCLIConfig(schemaDir)
+	if err != nil {
+		slog.Debug("could not read schemabot.yaml to select its profile; the command reports the error when it loads the file", "schema_dir", schemaDir, "error", err)
+		return nil
+	}
+	_, err = g.applyProjectProfile(cfg)
+	return err
+}
+
+// applyProjectProfile records on g the profile cfg's directory selects and
+// reports whether schemabot.yaml picked it. A profile schemabot.yaml names
+// that the CLI configuration does not have is an error, never a fall back to
+// another profile: the default profile may reach a different database than
+// the one the directory was set up for. An explicit --endpoint or
+// SCHEMABOT_ENDPOINT already names the server, so the missing profile is not
+// needed and the command runs against that endpoint; a profile's token is
+// never sent to an endpoint override.
+func (g *Globals) applyProjectProfile(cfg *CLIConfig) (bool, error) {
+	if g.ProfileFromProject {
+		return true, nil
+	}
+	name, fromConfig := projectProfile(g.Profile, cfg)
+	if fromConfig {
+		found, err := hasProjectProfile(name, cfg)
+		if err != nil {
+			return false, err
+		}
+		if !found {
+			if explicitEndpoint(g.Endpoint) {
+				return false, nil
+			}
+			return false, missingProjectProfileError(name, cfg)
+		}
+	}
+	g.Profile, g.ProfileFromProject = name, fromConfig
+	return fromConfig, nil
+}
+
+// explicitEndpoint reports whether the operator named the server with
+// --endpoint or SCHEMABOT_ENDPOINT, either of which wins over every profile.
+func explicitEndpoint(flag string) bool {
+	return flag != "" || os.Getenv("SCHEMABOT_ENDPOINT") != ""
+}
+
+// hasProjectProfile reports whether the CLI configuration has a profile with
+// the name schemabot.yaml gives.
+func hasProjectProfile(name string, project *CLIConfig) (bool, error) {
+	cfg, err := client.LoadConfig()
+	if err != nil {
+		return false, fmt.Errorf("load the CLI configuration to find profile %q named by %s: %w", name, projectConfigPath(project.SchemaDir), err)
+	}
+	_, ok := cfg.Profiles[name]
+	return ok, nil
+}
+
+// missingProjectProfileError is the error for a profile schemabot.yaml names
+// that the CLI configuration does not have. The key is written for a sample
+// project, which belongs to the machine that ran its sample, so a copy of the
+// directory on another machine names a profile that machine does not have.
+// The fix names the project's engine, since init --sample sets up MySQL
+// unless told otherwise and refuses a directory set up for another engine.
+func missingProjectProfileError(name string, project *CLIConfig) error {
+	return fmt.Errorf("%s names profile %q, which is not in your CLI configuration. Pass --profile to use one you have, or rerun `%s` to set up the sample here", projectConfigPath(project.SchemaDir), name, sampleInitCommand(project))
+}
+
+// sampleInitCommand is the init that sets up project's sample again on this
+// machine.
+func sampleInitCommand(project *CLIConfig) string {
+	command := cliname.Name() + " init --sample"
+	if project.Type != "" {
+		command += " --type " + project.Type
+	}
+	return command + " -s " + schemaDirArg(project.SchemaDir)
+}
+
+// projectConfigPath is the schemabot.yaml of a schema directory, as an
+// absolute path when the working directory can be resolved.
+func projectConfigPath(schemaDir string) string {
+	path := filepath.Join(schemaDir, "schemabot.yaml")
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		slog.Debug("could not resolve the absolute path of schemabot.yaml; naming it as given", "path", path, "error", err)
+		return path
+	}
+	return abs
+}
+
+// schemaDirArg is the schema directory as a shell argument.
+func schemaDirArg(schemaDir string) string {
+	if schemaDir == "" {
+		return "."
+	}
+	return initShellArg(schemaDir)
 }
 
 // resolveEndpoint resolves the API endpoint from explicit flag or profile config.
@@ -553,7 +699,7 @@ func applyAndWatch(ctx context.Context, ep string, planResult *apitypes.PlanResp
 		return "", &notSubmittedError{err: stoppedBeforeSubmit(ctx, operation)}
 	}
 
-	options := buildApplyOptions(planResult, deferCutover, deferDeploy, skipRevert, allowUnsafe, branch, watch, format)
+	options := buildApplyOptions(planResult, deferCutover, deferDeploy, skipRevert, allowUnsafe, branch)
 
 	var applyResult *apitypes.ApplyResponse
 	err := withLoading("Submitting schema change...", format != OutputFormatJSON, func() error {
@@ -779,15 +925,16 @@ func planErrorsRefusal(what string, planErrors []string, format OutputFormat) er
 	return fmt.Errorf("%s has errors", what)
 }
 
-func buildApplyOptions(planResult *apitypes.PlanResponse, deferCutover, deferDeploy, skipRevert, allowUnsafe bool, branch string, watch bool, format OutputFormat) map[string]string {
+// buildApplyOptions is the options map sent with an apply. deferDeploy is
+// whether the deploy is held for review (see reviewsDeploy); only a
+// PlanetScale apply has a deploy request to hold.
+func buildApplyOptions(planResult *apitypes.PlanResponse, deferCutover, deferDeploy, skipRevert, allowUnsafe bool, branch string) map[string]string {
 	options := make(map[string]string)
 	isPlanetScale := planResult != nil && state.IsPlanetScaleEngine(planResult.Engine)
 	if deferCutover {
 		options["defer_cutover"] = "true"
 	}
-	// TUI mode: defer deploy so the user can review the deploy request diff
-	// on PlanetScale before triggering. Non-interactive modes auto-deploy.
-	if isPlanetScale && (deferDeploy || (watch && format.interactive())) {
+	if isPlanetScale && deferDeploy {
 		options["defer_deploy"] = "true"
 	}
 	if skipRevert {

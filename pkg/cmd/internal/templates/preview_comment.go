@@ -185,11 +185,16 @@ func previewCommentAllOutput() {
 		{"SUMMARY: MULTI-NAMESPACE COMPLETED", func() { fmt.Print(webhooktemplates.PreviewCommentSummaryMultiNamespaceCompleted()) }},
 		{"ROLLBACK PLAN (UNSAFE CHANGE)", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackPlanUnsafe()) }},
 		{"ROLLBACK PLAN (DIRECT EXECUTION)", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackPlanDirect()) }},
+		{"ROLLBACK PLAN (LEAVES TABLES ALONE)", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackPlanLeavesTablesAlone()) }},
 		{"ROLLBACK REJECTED (ENGINE-BLOCKED CHANGES)", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackBlockedRejected()) }},
 		{"ROLLBACK CONFIRM BLOCKED (UNSAFE CHANGE)", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackUnsafeBlocked()) }},
 		{"ROLLBACK STATUS: RUNNING", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackStatus()) }},
 		{"SUMMARY: ROLLBACK COMPLETE", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackSummaryCompleted()) }},
 		{"ROLLBACK REFUSED: MULTIPLE TARGETS", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackOfRolloutUnsupported()) }},
+		{"ROLLBACK REFUSED: PR IS MERGED", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackBlockedMergedPR()) }},
+		{"ROLLBACK REFUSED: PR IS MERGED, LOCK HELD", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackBlockedMergedPRLockHeld()) }},
+		{"ROLLBACK REFUSED: PR IS MERGED, LOCK UNKNOWN", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackBlockedMergedPRLockUnknown()) }},
+		{"ROLLBACK: NOTHING ELSE TO ROLL BACK", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackNothingElse()) }},
 	}
 
 	for i, s := range sections {
@@ -224,6 +229,7 @@ func previewCommentPlanAllOutput() {
 		{"POSTGRES PLAN (NO ROLLBACK)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRollbackBlockers()) }},
 		{"POSTGRES PLAN (CATALOG-ONLY CHANGE)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanCatalogOnly()) }},
 		{"POSTGRES PLAN (INVALID INDEX REBUILD)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanInvalidIndexRebuild()) }},
+		{"POSTGRES PLAN (ENUM LABELS)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanEnumLabels()) }},
 		{"MYSQL PLAN (IGNORE TABLES)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanIgnoreTables()) }},
 		{"MYSQL PLAN (DROP TABLES)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanDropTables()) }},
 		{"MYSQL PLAN (DROP TABLES ENTRY NAMES NO TABLE)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanDropTablesUnmatched()) }},
@@ -473,11 +479,16 @@ func previewCommentApplyFlowAllOutput() {
 		{"SUMMARY: MULTI-NAMESPACE COMPLETED", func() { fmt.Print(webhooktemplates.PreviewCommentSummaryMultiNamespaceCompleted()) }},
 		{"ROLLBACK PLAN (UNSAFE CHANGE)", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackPlanUnsafe()) }},
 		{"ROLLBACK PLAN (DIRECT EXECUTION)", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackPlanDirect()) }},
+		{"ROLLBACK PLAN (LEAVES TABLES ALONE)", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackPlanLeavesTablesAlone()) }},
 		{"ROLLBACK REJECTED (ENGINE-BLOCKED CHANGES)", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackBlockedRejected()) }},
 		{"ROLLBACK CONFIRM BLOCKED (UNSAFE CHANGE)", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackUnsafeBlocked()) }},
 		{"ROLLBACK STATUS: RUNNING", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackStatus()) }},
 		{"SUMMARY: ROLLBACK COMPLETE", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackSummaryCompleted()) }},
 		{"ROLLBACK REFUSED: MULTIPLE TARGETS", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackOfRolloutUnsupported()) }},
+		{"ROLLBACK REFUSED: PR IS MERGED", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackBlockedMergedPR()) }},
+		{"ROLLBACK REFUSED: PR IS MERGED, LOCK HELD", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackBlockedMergedPRLockHeld()) }},
+		{"ROLLBACK REFUSED: PR IS MERGED, LOCK UNKNOWN", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackBlockedMergedPRLockUnknown()) }},
+		{"ROLLBACK: NOTHING ELSE TO ROLL BACK", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackNothingElse()) }},
 		{"ROLLBACK-CONFIRM REFUSED: ROLLBACK PLAN STORED WITHOUT ROUTING", func() { fmt.Print(webhook.PreviewRollbackConfirmPlanWithoutRouting()) }},
 	}
 	printSections(sections)

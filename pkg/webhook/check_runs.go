@@ -61,10 +61,13 @@ var schemaRemovedAfterApplyBlock = checkBlockReason{
 
 // rollbackCompletedBlock is used after a rollback succeeds. The target
 // environment no longer has the schema requested by the PR, so the check must
-// stay blocked until the PR and live schema are reconciled.
+// stay blocked until the PR is changed to match the target. The message says
+// what happened and what to change; the plan command that clears the block is
+// the remedy checkstate.MatchTargetRemedy gives for this reason, so it is not
+// repeated here.
 var rollbackCompletedBlock = checkBlockReason{
 	blockingReason: checkstate.BlockRollbackCompleted,
-	message:        "Schema changes were rolled back in this environment; apply the PR schema changes again, or reconcile the PR and live schema before this check can pass.",
+	message:        "Schema changes were rolled back in this environment, so the target no longer has what this PR asks for. Change the PR to match the target before this check can pass.",
 }
 
 // applyCancelledBlock is used after a forward apply is cancelled before it
@@ -117,13 +120,13 @@ var githubQuotaReservedBlock = checkBlockReason{
 // githubQuotaReservedBlockFor returns githubQuotaReservedBlock with a message
 // naming when the quota resets and what happens then. retriedAtReset is true
 // only when the durable delivery that posts the block re-runs the discovery
-// itself at the reset; otherwise the author has to re-run the check, since
+// itself after the reset; otherwise the author has to re-run the check, since
 // every fold skips a stored aggregate block.
 func githubQuotaReservedBlockFor(resetAt time.Time, retriedAtReset bool) checkBlockReason {
 	block := githubQuotaReservedBlock
 	block.message = "SchemaBot is holding back its remaining GitHub API quota for check runs, so it did not read this PR's schema files. "
 	if retriedAtReset {
-		block.message += "It will retry when the quota resets at " + quotaResetTime(resetAt) + "."
+		block.message += "It will retry after the quota resets at " + quotaResetTime(resetAt) + "."
 	} else {
 		block.message += "Re-run this check after the quota resets at " + quotaResetTime(resetAt) + "."
 	}

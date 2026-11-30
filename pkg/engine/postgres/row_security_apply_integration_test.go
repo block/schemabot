@@ -482,3 +482,53 @@ func TestEngineFirstRowSecurityRollsBack(t *testing.T) {
 		})
 	}
 }
+
+// A table whose id default draws from a sequence it does not own turns on
+// row security. The apply enables it and adds the policy, and a row inserted
+// afterwards still takes its id from that sequence.
+func TestEngineRowSecurityApplyKeepsAnUnownedSequenceDefault(t *testing.T) {
+	const database = "rls_unowned_sequence"
+	dsn, db := testutil.StartSharedPostgres(t, database)
+	ctx, cancel := context.WithTimeout(t.Context(), postgresApplyDeadline)
+	defer cancel()
+	_, err := db.ExecContext(ctx, `
+  CREATE SEQUENCE public.shared_ids START WITH 100;
+  CREATE TABLE public.words (id bigint PRIMARY KEY DEFAULT nextval('public.shared_ids'), body text);
+ `)
+	require.NoError(t, err)
+	files := schema.SchemaFiles{"public": {Files: map[string]string{"words.sql": "CREATE TABLE words (id bigint PRIMARY KEY DEFAULT nextval('shared_ids'), body text);\n" +
+		"ALTER TABLE words ENABLE ROW LEVEL SECURITY;\n" +
+		"CREATE POLICY readers ON words FOR SELECT USING (true);\n"}}}
+	eng := New()
+	plan, err := eng.Plan(ctx, &engine.PlanRequest{Database: database, Credentials: &engine.Credentials{DSN: dsn}, SchemaFiles: files})
+	require.NoError(t, err)
+	require.Len(t, plan.Changes, 1)
+	require.Len(t, plan.Changes[0].TableChanges, 1)
+	change := plan.Changes[0].TableChanges[0]
+	assert.Equal(t, "words", change.Table)
+	assert.Contains(t, change.DDL, "ENABLE ROW LEVEL SECURITY")
+	assert.Contains(t, change.DDL, `CREATE POLICY "readers"`)
+	req := applyRequest(dsn, "words", change.DDL)
+	req.SchemaFiles = files
+	applied, err := eng.Apply(ctx, req)
+	require.NoError(t, err)
+	require.True(t, applied.Accepted)
+	progress := awaitPostgresProgress(t, eng, "words")
+	require.Equal(t, engine.StateCompleted, progress.State, progress.ErrorMessage)
+
+	var enabled bool
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT relrowsecurity FROM pg_class WHERE oid = 'public.words'::regclass`).Scan(&enabled))
+	assert.True(t, enabled)
+	var id int64
+	require.NoError(t, db.QueryRowContext(ctx, `INSERT INTO public.words (body) VALUES ('hello') RETURNING id`).Scan(&id))
+	assert.Equal(t, int64(100), id, "the insert takes its id from the shared sequence")
+	var sequenceDefault string
+	require.NoError(t, db.QueryRowContext(ctx, `
+  SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef
+  WHERE adrelid = 'public.words'::regclass AND adnum = 1`).Scan(&sequenceDefault))
+	assert.Equal(t, "nextval('shared_ids'::regclass)", sequenceDefault)
+
+	again, err := eng.Plan(ctx, &engine.PlanRequest{Database: database, Credentials: &engine.Credentials{DSN: dsn}, SchemaFiles: files})
+	require.NoError(t, err)
+	assert.True(t, again.NoChanges)
+}

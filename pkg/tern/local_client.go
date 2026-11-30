@@ -1957,6 +1957,7 @@ func (c *LocalClient) PlanDiff(ctx context.Context, req *ternv1.PlanRequest) (*t
 		// The caller reports a rollout's entry as naming no table only when
 		// every member's diff says so, so each member reports its own.
 		UnmatchedDropTables: result.UnmatchedDropTables,
+		ExemptTables:        protoExemptTables(result.ExemptTables),
 	}, nil
 }
 

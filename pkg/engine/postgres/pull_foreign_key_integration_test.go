@@ -156,12 +156,11 @@ func TestEnginePullSchemaRefusesCrossSchemaForeignKeys(t *testing.T) {
 	assert.Contains(t, err.Error(), `schema "billing" table "accounts": `+errUnwrittenReferencingTable.Error())
 }
 
-// A foreign key added NOT VALID is pulled as an enforced one, because a
-// schema file declares what the table should be and cannot declare that
-// existing rows are unchecked. Planning the pulled files therefore plans the
-// key's validation, which runs while writes keep flowing, rather than leaving
-// the key unchecked silently.
-func TestEnginePullSchemaPlansValidationOfANotValidForeignKey(t *testing.T) {
+// A foreign key added NOT VALID is pulled NOT VALID, so the pulled file
+// declares the table as it is. Planning the pulled files changes nothing:
+// existing rows stay unchecked until the owner removes NOT VALID from the
+// file, and only then does a plan validate the key.
+func TestEnginePullSchemaKeepsANotValidForeignKeyNotValid(t *testing.T) {
 	eng, credentials := pullForeignKeyTarget(t, "pull_not_valid_fk_test", `
 		CREATE SCHEMA app;
 		CREATE TABLE app.users (id bigint PRIMARY KEY);
@@ -170,8 +169,7 @@ func TestEnginePullSchemaPlansValidationOfANotValidForeignKey(t *testing.T) {
 
 	response, err := eng.PullSchema(t.Context(), &ternv1.PullSchemaRequest{Namespace: "app"})
 	require.NoError(t, err)
-	assert.Contains(t, response.Namespaces["app"].GetTables()["orders"], `CONSTRAINT "orders_user_id_fkey" FOREIGN KEY (user_id) REFERENCES users(id)`)
-	assert.NotContains(t, response.Namespaces["app"].GetTables()["orders"], "NOT VALID")
+	assert.Contains(t, response.Namespaces["app"].GetTables()["orders"], `CONSTRAINT "orders_user_id_fkey" FOREIGN KEY (user_id) REFERENCES users(id) NOT VALID`)
 
 	result, err := New().Plan(t.Context(), &engine.PlanRequest{
 		Database:    "pull_not_valid_fk_test",
@@ -179,11 +177,7 @@ func TestEnginePullSchemaPlansValidationOfANotValidForeignKey(t *testing.T) {
 		Credentials: credentials,
 	})
 	require.NoError(t, err)
-	require.Len(t, result.Changes, 1)
-	require.Len(t, result.Changes[0].TableChanges, 1)
-	validate := result.Changes[0].TableChanges[0]
-	assert.Equal(t, "ALTER TABLE app.orders VALIDATE CONSTRAINT orders_user_id_fkey", validate.DDL)
-	assert.Empty(t, validate.ExecutionMode, "the validation runs as planned: %s", validate.ModeReason)
+	assert.Empty(t, result.Changes, "the pulled files match the live tables")
 }
 
 // A schema file cannot declare row-level security and a foreign key together
