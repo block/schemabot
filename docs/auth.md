@@ -673,6 +673,10 @@ permission levels, called **tiers** in configuration and logs:
 Creating a plan requires write access because it stages a change. Reading a
 plan that already exists requires only read access.
 
+Forcing the release of a lock someone else holds (`schemabot unlock --force`)
+is an admin operation. When you [grant a team access to a
+database](#per-database-operator-scoping), that grant does not include it.
+
 Read permission covers all databases managed by the server; it cannot be
 restricted to one database. Per-database and per-environment permissions apply
 to writes under `forward_auth`.

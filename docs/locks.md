@@ -18,9 +18,11 @@ the work is being abandoned or someone else is taking it over.**
   Until then the change is live but not yet on the base branch, so another PR
   planned from the base branch would undo it.
 - A CLI apply keeps its lock after it finishes, unless it ran with `--yield`.
-  The holder runs `schemabot unlock -d <database>` once the change is done.
+  The holder runs `schemabot unlock -d <database> -t <type>` once the change
+  is done.
 - `schemabot locks` lists every lock that is held, who holds it, and since when.
-  It lists the locks held on the server you point it at. See [Check locks](schema-intelligence.md#check-locks) for the API.
+  It lists the locks held on the server you point it at. See
+  [Check locks](schema-intelligence.md#check-locks) for the API.
 
 ## Finish by merging
 
@@ -65,10 +67,11 @@ gone, or the work has moved to someone else.
    database, with the holder if you can reach them. A CLI release does not
    check for one, so releasing first can leave an apply running with no lock.
 2. Ask the holder to release the lock. On their PR they comment
-   `schemabot unlock`; from their CLI they run `schemabot unlock -d <database>`.
+   `schemabot unlock`; from their CLI they run
+   `schemabot unlock -d <database> -t <type>`.
 3. If they can't, a SchemaBot administrator runs
-   `schemabot unlock -d <database> --force`. Access to a database is not
-   enough: forcing a release needs the server's admin access (see
+   `schemabot unlock -d <database> -t <type> --force`. Access to a database
+   is not enough: forcing a release needs the server's admin access (see
    [access rules](auth.md#what-read-and-write-access-include)). The command
    shows who holds the lock and since when, and asks you to answer `yes` first.
    This is an administrative action, not a routine retry. A PR comment can
