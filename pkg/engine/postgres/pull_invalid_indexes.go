@@ -50,29 +50,40 @@ func leftOutIndexes(namespace string, invalid []schemadiff.InvalidIndex, policy 
 }
 
 // leftOutIndexReason says why an invalid index is left out and how to clear
-// it. A build still running on the index is waited for: dropping or
-// declaring the index then races that build. Otherwise declaring the index
-// keeps it, since the apply drops the invalid copy and builds it again, and
-// that build fails while a unique index's duplicate keys exist, so a unique
-// index's fix starts with them. A ready unique index still rejects writes
-// that repeat its key, which the operator hears before anything else. The
-// drop is offered outright only when SchemaBot's role can see every index
-// build in the database.
+// it. A build still running on the index is waited for: dropping, declaring,
+// or rebuilding the index then races that build. Otherwise a plain table's
+// index is kept by declaring it, since the apply drops the invalid copy and
+// builds it again. A partition has no schema file, and its parent's file
+// cannot declare an index on another table, so a partition's index is kept by
+// rebuilding it in place. Either build fails while a unique index's duplicate
+// keys exist, so a unique index's fix starts with them. A ready unique index
+// still rejects writes that repeat its key, which the operator hears before
+// anything else. The rebuild and the drop are offered outright only when
+// SchemaBot's role can see every index build in the database.
 func leftOutIndexReason(namespace string, ix schemadiff.InvalidIndex) string {
 	if ix.BuilderPID != 0 {
 		return fmt.Sprintf("invalid while a concurrent build is still running on it (backend %d). Wait for the build to finish, then pull again.", ix.BuilderPID)
 	}
+	name := qualifiedName(namespace, ix.Name)
 	var b strings.Builder
 	if ix.Unique {
 		b.WriteString("invalid, a unique index whose concurrent build did not finish.")
 		if ix.Ready {
 			b.WriteString(" It still rejects writes that repeat its key.")
 		}
-		b.WriteString(" To keep it, resolve the rows with duplicate keys, then declare it in the table's schema file and the apply builds it again.")
+		b.WriteString(" To keep it, resolve the rows with duplicate keys, then ")
 	} else {
-		b.WriteString("invalid, a concurrent build that did not finish. To keep it, declare it in the table's schema file and the apply builds it again.")
+		b.WriteString("invalid, a concurrent build that did not finish. To keep it, ")
 	}
-	name := qualifiedName(namespace, ix.Name)
+	if ix.Partition {
+		fmt.Fprintf(&b, "rebuild it with REINDEX INDEX CONCURRENTLY %s", name)
+		if !ix.BuilderObservable {
+			b.WriteString(" once no build is running on it")
+		}
+		b.WriteString(", since a schema file cannot declare an index on a partition.")
+	} else {
+		b.WriteString("declare it in the table's schema file and the apply builds it again.")
+	}
 	if ix.BuilderObservable {
 		fmt.Fprintf(&b, " Otherwise drop it with DROP INDEX CONCURRENTLY %s.", name)
 	} else {
@@ -107,10 +118,12 @@ func explainUnattachedIndexRefusals(namespace string, refusals []error, invalid 
 
 // unattachedIndexReason names a partitioned parent's index that is not
 // attached on every partition, and for each partition missing it, the
-// statements that attach one. A partition holding exactly one invalid index
-// is told to rebuild and attach that one, since creating another under the
-// same name collides and an invalid index cannot be attached; any other
-// partition is told to create the index first.
+// statements that attach one. An index attaches only when its definition
+// matches the parent's, which the invalid index list does not carry, so a
+// partition holding exactly one invalid index is told to rebuild and attach
+// that one if its definition matches, and to create a matching index
+// otherwise. An invalid index cannot be attached until it is rebuilt. Any
+// other partition is told to create the index first.
 func unattachedIndexReason(namespace string, parent schemadiff.InvalidIndex, invalid []schemadiff.InvalidIndex) string {
 	parentName := qualifiedName(namespace, parent.Name)
 	var b strings.Builder
@@ -126,11 +139,11 @@ func unattachedIndexReason(namespace string, parent schemadiff.InvalidIndex, inv
 			continue
 		}
 		child := qualifiedName(namespace, candidates[0].Name)
+		fmt.Fprintf(&b, " On %s, if its invalid index %s has the same definition, ", partition, child)
 		if candidates[0].Unique {
-			fmt.Fprintf(&b, " On %s, resolve the rows with duplicate keys first, since a rebuild fails while they exist, then run REINDEX INDEX CONCURRENTLY %s and ALTER INDEX %s ATTACH PARTITION %s.", partition, child, parentName, child)
-			continue
+			b.WriteString("resolve the rows with duplicate keys first, since a rebuild fails while they exist, then ")
 		}
-		fmt.Fprintf(&b, " On %s, run REINDEX INDEX CONCURRENTLY %s, then ALTER INDEX %s ATTACH PARTITION %s.", partition, child, parentName, child)
+		fmt.Fprintf(&b, "run REINDEX INDEX CONCURRENTLY %s and ALTER INDEX %s ATTACH PARTITION %s. Otherwise create a matching index with CREATE INDEX CONCURRENTLY and attach that one.", child, parentName, child)
 	}
 	return b.String()
 }

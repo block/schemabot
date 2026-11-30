@@ -68,11 +68,12 @@ func TestEnginePullSchemaLeavesOutAnUnfinishedBuild(t *testing.T) {
 
 // A partitioned parent whose unique index is not attached on every partition
 // is refused, and the refusal tells the operator what to do on each partition
-// missing it. One partition holds the index's invalid leftover, so it is told
-// to resolve the duplicate keys, rebuild that index and attach it; creating
-// another under the same name would collide, and an invalid index cannot be
-// attached. The other partition has no index, so it is told to create one and
-// attach it. The partition's invalid index is also listed on its own.
+// missing it. One partition holds an invalid leftover, so it is told to
+// resolve the duplicate keys, rebuild that index and attach it if its
+// definition matches the parent's, and to create a matching one otherwise. The
+// other partition has no index, so it is told to create one and attach it. The
+// partition's invalid index is also listed on its own, with a rebuild rather
+// than a schema file declaration as the way to keep it.
 func TestEnginePullSchemaExplainsAnUnattachedPartitionedIndex(t *testing.T) {
 	eng, _, _ := pullInvalidIndexTarget(t, "pull_unattached_index_test", `
 		CREATE SCHEMA series;
@@ -87,7 +88,9 @@ func TestEnginePullSchemaExplainsAnUnattachedPartitionedIndex(t *testing.T) {
 		`CREATE UNIQUE INDEX CONCURRENTLY metrics_2027_host_at_key ON series.metrics_2027 (host, at)`)
 
 	const reason = "index metrics_host_at_key is not attached on every partition, so a schema file cannot declare it." +
-		" On metrics_2027, resolve the rows with duplicate keys first, since a rebuild fails while they exist, then run REINDEX INDEX CONCURRENTLY series.metrics_2027_host_at_key and ALTER INDEX series.metrics_host_at_key ATTACH PARTITION series.metrics_2027_host_at_key." +
+		" On metrics_2027, if its invalid index series.metrics_2027_host_at_key has the same definition, resolve the rows with duplicate keys first, since a rebuild fails while they exist," +
+		" then run REINDEX INDEX CONCURRENTLY series.metrics_2027_host_at_key and ALTER INDEX series.metrics_host_at_key ATTACH PARTITION series.metrics_2027_host_at_key." +
+		" Otherwise create a matching index with CREATE INDEX CONCURRENTLY and attach that one." +
 		" On metrics_2028, create the index with CREATE INDEX CONCURRENTLY, then run ALTER INDEX series.metrics_host_at_key ATTACH PARTITION with its name."
 
 	response, err := eng.PullSchema(t.Context(), &ternv1.PullSchemaRequest{Namespace: "series", SkipUnrepresentableTables: true})
@@ -99,6 +102,8 @@ func TestEnginePullSchemaExplainsAnUnattachedPartitionedIndex(t *testing.T) {
 	require.Len(t, pulled.GetLeftOutIndexes(), 1, "the parent's index is in its refusal; the partition's leftover is listed on its own")
 	assert.Equal(t, "metrics_2027", pulled.GetLeftOutIndexes()[0].GetTable())
 	assert.Equal(t, "metrics_2027_host_at_key", pulled.GetLeftOutIndexes()[0].GetIndex())
+	assert.Contains(t, pulled.GetLeftOutIndexes()[0].GetReason(), "rebuild it with REINDEX INDEX CONCURRENTLY series.metrics_2027_host_at_key")
+	assert.NotContains(t, pulled.GetLeftOutIndexes()[0].GetReason(), "schema file and the apply builds it again", "a partition has no schema file to declare it in")
 
 	_, err = eng.PullSchema(t.Context(), &ternv1.PullSchemaRequest{Namespace: "series"})
 	require.Error(t, err)
