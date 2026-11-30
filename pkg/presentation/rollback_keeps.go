@@ -39,4 +39,11 @@ func RollbackKeepsLabelNote(label, typeName string) string {
 
 // RollbackNothingElse is the line beneath the kept changes when the rollback
 // has nothing else to undo.
-const RollbackNothingElse = "Nothing else to roll back: every table already matches its state before the apply."
+const RollbackNothingElse = "Nothing else to roll back: every table the apply changed already matches its state before the apply."
+
+// RollbackLeavesAlone heads the tables a rollback leaves as they are: they
+// differ from the schema the apply started from, but the apply did not
+// change them. applyID arrives marked up for the surface.
+func RollbackLeavesAlone(applyID string) string {
+	return fmt.Sprintf("Not part of this rollback: %s didn't change these tables, so the rollback leaves them as they are.", applyID)
+}

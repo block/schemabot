@@ -2784,8 +2784,12 @@ type PlanDiffResponse struct {
 	// list PlanResponse carries. A data plane that predates the field leaves it
 	// empty, which reads as every entry having matched.
 	UnmatchedDropTables []string `protobuf:"bytes,8,rep,name=unmatched_drop_tables,json=unmatchedDropTables,proto3" json:"unmatched_drop_tables,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// The tables the diff withheld, grouped by why, the same disclosure
+	// PlanResponse carries, so a caller that stores the diff as its plan shows
+	// them as Plan would. A data plane that predates the field leaves it empty.
+	ExemptTables  []*ExemptTables `protobuf:"bytes,9,rep,name=exempt_tables,json=exemptTables,proto3" json:"exempt_tables,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *PlanDiffResponse) Reset() {
@@ -2870,6 +2874,13 @@ func (x *PlanDiffResponse) GetExistingCopiesReported() bool {
 func (x *PlanDiffResponse) GetUnmatchedDropTables() []string {
 	if x != nil {
 		return x.UnmatchedDropTables
+	}
+	return nil
+}
+
+func (x *PlanDiffResponse) GetExemptTables() []*ExemptTables {
+	if x != nil {
+		return x.ExemptTables
 	}
 	return nil
 }
@@ -6339,7 +6350,7 @@ const file_tern_proto_rawDesc = "" +
 	"\x06shards\x18\x06 \x03(\v2\x12.tern.v1.ShardPlanR\x06shards\x12>\n" +
 	"\x0fexisting_copies\x18\a \x03(\v2\x15.tern.v1.ExistingCopyR\x0eexistingCopies\x12:\n" +
 	"\rexempt_tables\x18\b \x03(\v2\x15.tern.v1.ExemptTablesR\fexemptTables\x122\n" +
-	"\x15unmatched_drop_tables\x18\t \x03(\tR\x13unmatchedDropTables\"\x9f\x03\n" +
+	"\x15unmatched_drop_tables\x18\t \x03(\tR\x13unmatchedDropTables\"\xdb\x03\n" +
 	"\x10PlanDiffResponse\x12'\n" +
 	"\x06engine\x18\x01 \x01(\x0e2\x0f.tern.v1.EngineR\x06engine\x12/\n" +
 	"\achanges\x18\x02 \x03(\v2\x15.tern.v1.SchemaChangeR\achanges\x12?\n" +
@@ -6348,7 +6359,8 @@ const file_tern_proto_rawDesc = "" +
 	"\x06shards\x18\x05 \x03(\v2\x12.tern.v1.ShardPlanR\x06shards\x12>\n" +
 	"\x0fexisting_copies\x18\x06 \x03(\v2\x15.tern.v1.ExistingCopyR\x0eexistingCopies\x128\n" +
 	"\x18existing_copies_reported\x18\a \x01(\bR\x16existingCopiesReported\x122\n" +
-	"\x15unmatched_drop_tables\x18\b \x03(\tR\x13unmatchedDropTables\"\xd6\x06\n" +
+	"\x15unmatched_drop_tables\x18\b \x03(\tR\x13unmatchedDropTables\x12:\n" +
+	"\rexempt_tables\x18\t \x03(\v2\x15.tern.v1.ExemptTablesR\fexemptTables\"\xd6\x06\n" +
 	"\fApplyRequest\x12\x17\n" +
 	"\aplan_id\x18\x01 \x01(\tR\x06planId\x12<\n" +
 	"\aoptions\x18\x02 \x03(\v2\".tern.v1.ApplyRequest.OptionsEntryR\aoptions\x12I\n" +
@@ -6834,80 +6846,81 @@ var file_tern_proto_depIdxs = []int32{
 	25, // 32: tern.v1.PlanDiffResponse.lint_violations:type_name -> tern.v1.LintViolation
 	28, // 33: tern.v1.PlanDiffResponse.shards:type_name -> tern.v1.ShardPlan
 	26, // 34: tern.v1.PlanDiffResponse.existing_copies:type_name -> tern.v1.ExistingCopy
-	80, // 35: tern.v1.ApplyRequest.options:type_name -> tern.v1.ApplyRequest.OptionsEntry
-	81, // 36: tern.v1.ApplyRequest.schema_files:type_name -> tern.v1.ApplyRequest.SchemaFilesEntry
-	22, // 37: tern.v1.ApplyRequest.ddl_changes:type_name -> tern.v1.TableChange
-	21, // 38: tern.v1.ApplyRequest.direct_execution:type_name -> tern.v1.DirectExecutionPolicy
-	22, // 39: tern.v1.ApplyRequest.plan_ddl_changes:type_name -> tern.v1.TableChange
-	32, // 40: tern.v1.ApplyResponse.conflict:type_name -> tern.v1.ApplyConflict
-	37, // 41: tern.v1.BatchProgressResponse.operations:type_name -> tern.v1.OperationProgress
-	44, // 42: tern.v1.OperationProgress.progress:type_name -> tern.v1.ProgressResponse
-	39, // 43: tern.v1.LogsResponse.logs:type_name -> tern.v1.ApplyLog
-	41, // 44: tern.v1.TableProgress.shards:type_name -> tern.v1.ShardProgress
-	2,  // 45: tern.v1.TableProgress.change_type:type_name -> tern.v1.ChangeType
-	1,  // 46: tern.v1.ProgressResponse.state:type_name -> tern.v1.State
-	0,  // 47: tern.v1.ProgressResponse.engine:type_name -> tern.v1.Engine
-	42, // 48: tern.v1.ProgressResponse.tables:type_name -> tern.v1.TableProgress
-	82, // 49: tern.v1.ProgressResponse.metadata:type_name -> tern.v1.ProgressResponse.MetadataEntry
-	43, // 50: tern.v1.ProgressResponse.settled_control_requests:type_name -> tern.v1.SettledControlRequest
-	1,  // 51: tern.v1.ProgressResponse.apply_state:type_name -> tern.v1.State
-	83, // 52: tern.v1.StorageSchemaPlanRequest.schema_files:type_name -> tern.v1.StorageSchemaPlanRequest.SchemaFilesEntry
-	62, // 53: tern.v1.StorageSchemaReport.outstanding:type_name -> tern.v1.StorageSchemaStatement
-	62, // 54: tern.v1.StorageSchemaReport.destructive:type_name -> tern.v1.StorageSchemaStatement
-	62, // 55: tern.v1.StorageSchemaReport.manual:type_name -> tern.v1.StorageSchemaStatement
-	4,  // 56: tern.v1.StorageSchemaReport.boot_removal_policy:type_name -> tern.v1.BootRemovalPolicy
-	63, // 57: tern.v1.StorageSchemaPlanResponse.report:type_name -> tern.v1.StorageSchemaReport
-	84, // 58: tern.v1.StorageSchemaApplyRequest.schema_files:type_name -> tern.v1.StorageSchemaApplyRequest.SchemaFilesEntry
-	63, // 59: tern.v1.StorageSchemaApplyResponse.planned:type_name -> tern.v1.StorageSchemaReport
-	63, // 60: tern.v1.StorageSchemaApplyResponse.remaining:type_name -> tern.v1.StorageSchemaReport
-	68, // 61: tern.v1.PlanRefusal.problems:type_name -> tern.v1.PlanProblem
-	15, // 62: tern.v1.PulledNamespace.TableCatalogEntry.value:type_name -> tern.v1.TableCatalog
-	11, // 63: tern.v1.PullSchemaResponse.NamespacesEntry.value:type_name -> tern.v1.PulledNamespace
-	5,  // 64: tern.v1.PlanRequest.SchemaFilesEntry.value:type_name -> tern.v1.SchemaFiles
-	5,  // 65: tern.v1.ApplyRequest.SchemaFilesEntry.value:type_name -> tern.v1.SchemaFiles
-	10, // 66: tern.v1.Tern.PullSchema:input_type -> tern.v1.PullSchemaRequest
-	20, // 67: tern.v1.Tern.Plan:input_type -> tern.v1.PlanRequest
-	20, // 68: tern.v1.Tern.PlanDiff:input_type -> tern.v1.PlanRequest
-	6,  // 69: tern.v1.Tern.CompareSchemaFileChange:input_type -> tern.v1.CompareSchemaFileChangeRequest
-	8,  // 70: tern.v1.Tern.ResolveNamespaces:input_type -> tern.v1.ResolveNamespacesRequest
-	31, // 71: tern.v1.Tern.Apply:input_type -> tern.v1.ApplyRequest
-	34, // 72: tern.v1.Tern.Progress:input_type -> tern.v1.ProgressRequest
-	35, // 73: tern.v1.Tern.BatchProgress:input_type -> tern.v1.BatchProgressRequest
-	38, // 74: tern.v1.Tern.Logs:input_type -> tern.v1.LogsRequest
-	45, // 75: tern.v1.Tern.Cutover:input_type -> tern.v1.CutoverRequest
-	47, // 76: tern.v1.Tern.Revert:input_type -> tern.v1.RevertRequest
-	49, // 77: tern.v1.Tern.SkipRevert:input_type -> tern.v1.SkipRevertRequest
-	51, // 78: tern.v1.Tern.Health:input_type -> tern.v1.HealthRequest
-	53, // 79: tern.v1.Tern.DriverCapacity:input_type -> tern.v1.DriverCapacityRequest
-	55, // 80: tern.v1.Tern.Stop:input_type -> tern.v1.StopRequest
-	57, // 81: tern.v1.Tern.Cancel:input_type -> tern.v1.CancelRequest
-	59, // 82: tern.v1.Tern.Start:input_type -> tern.v1.StartRequest
-	61, // 83: tern.v1.Tern.StorageSchemaPlan:input_type -> tern.v1.StorageSchemaPlanRequest
-	65, // 84: tern.v1.Tern.StorageSchemaApply:input_type -> tern.v1.StorageSchemaApplyRequest
-	19, // 85: tern.v1.Tern.PullSchema:output_type -> tern.v1.PullSchemaResponse
-	29, // 86: tern.v1.Tern.Plan:output_type -> tern.v1.PlanResponse
-	30, // 87: tern.v1.Tern.PlanDiff:output_type -> tern.v1.PlanDiffResponse
-	7,  // 88: tern.v1.Tern.CompareSchemaFileChange:output_type -> tern.v1.CompareSchemaFileChangeResponse
-	9,  // 89: tern.v1.Tern.ResolveNamespaces:output_type -> tern.v1.ResolveNamespacesResponse
-	33, // 90: tern.v1.Tern.Apply:output_type -> tern.v1.ApplyResponse
-	44, // 91: tern.v1.Tern.Progress:output_type -> tern.v1.ProgressResponse
-	36, // 92: tern.v1.Tern.BatchProgress:output_type -> tern.v1.BatchProgressResponse
-	40, // 93: tern.v1.Tern.Logs:output_type -> tern.v1.LogsResponse
-	46, // 94: tern.v1.Tern.Cutover:output_type -> tern.v1.CutoverResponse
-	48, // 95: tern.v1.Tern.Revert:output_type -> tern.v1.RevertResponse
-	50, // 96: tern.v1.Tern.SkipRevert:output_type -> tern.v1.SkipRevertResponse
-	52, // 97: tern.v1.Tern.Health:output_type -> tern.v1.HealthResponse
-	54, // 98: tern.v1.Tern.DriverCapacity:output_type -> tern.v1.DriverCapacityResponse
-	56, // 99: tern.v1.Tern.Stop:output_type -> tern.v1.StopResponse
-	58, // 100: tern.v1.Tern.Cancel:output_type -> tern.v1.CancelResponse
-	60, // 101: tern.v1.Tern.Start:output_type -> tern.v1.StartResponse
-	64, // 102: tern.v1.Tern.StorageSchemaPlan:output_type -> tern.v1.StorageSchemaPlanResponse
-	66, // 103: tern.v1.Tern.StorageSchemaApply:output_type -> tern.v1.StorageSchemaApplyResponse
-	85, // [85:104] is the sub-list for method output_type
-	66, // [66:85] is the sub-list for method input_type
-	66, // [66:66] is the sub-list for extension type_name
-	66, // [66:66] is the sub-list for extension extendee
-	0,  // [0:66] is the sub-list for field type_name
+	27, // 35: tern.v1.PlanDiffResponse.exempt_tables:type_name -> tern.v1.ExemptTables
+	80, // 36: tern.v1.ApplyRequest.options:type_name -> tern.v1.ApplyRequest.OptionsEntry
+	81, // 37: tern.v1.ApplyRequest.schema_files:type_name -> tern.v1.ApplyRequest.SchemaFilesEntry
+	22, // 38: tern.v1.ApplyRequest.ddl_changes:type_name -> tern.v1.TableChange
+	21, // 39: tern.v1.ApplyRequest.direct_execution:type_name -> tern.v1.DirectExecutionPolicy
+	22, // 40: tern.v1.ApplyRequest.plan_ddl_changes:type_name -> tern.v1.TableChange
+	32, // 41: tern.v1.ApplyResponse.conflict:type_name -> tern.v1.ApplyConflict
+	37, // 42: tern.v1.BatchProgressResponse.operations:type_name -> tern.v1.OperationProgress
+	44, // 43: tern.v1.OperationProgress.progress:type_name -> tern.v1.ProgressResponse
+	39, // 44: tern.v1.LogsResponse.logs:type_name -> tern.v1.ApplyLog
+	41, // 45: tern.v1.TableProgress.shards:type_name -> tern.v1.ShardProgress
+	2,  // 46: tern.v1.TableProgress.change_type:type_name -> tern.v1.ChangeType
+	1,  // 47: tern.v1.ProgressResponse.state:type_name -> tern.v1.State
+	0,  // 48: tern.v1.ProgressResponse.engine:type_name -> tern.v1.Engine
+	42, // 49: tern.v1.ProgressResponse.tables:type_name -> tern.v1.TableProgress
+	82, // 50: tern.v1.ProgressResponse.metadata:type_name -> tern.v1.ProgressResponse.MetadataEntry
+	43, // 51: tern.v1.ProgressResponse.settled_control_requests:type_name -> tern.v1.SettledControlRequest
+	1,  // 52: tern.v1.ProgressResponse.apply_state:type_name -> tern.v1.State
+	83, // 53: tern.v1.StorageSchemaPlanRequest.schema_files:type_name -> tern.v1.StorageSchemaPlanRequest.SchemaFilesEntry
+	62, // 54: tern.v1.StorageSchemaReport.outstanding:type_name -> tern.v1.StorageSchemaStatement
+	62, // 55: tern.v1.StorageSchemaReport.destructive:type_name -> tern.v1.StorageSchemaStatement
+	62, // 56: tern.v1.StorageSchemaReport.manual:type_name -> tern.v1.StorageSchemaStatement
+	4,  // 57: tern.v1.StorageSchemaReport.boot_removal_policy:type_name -> tern.v1.BootRemovalPolicy
+	63, // 58: tern.v1.StorageSchemaPlanResponse.report:type_name -> tern.v1.StorageSchemaReport
+	84, // 59: tern.v1.StorageSchemaApplyRequest.schema_files:type_name -> tern.v1.StorageSchemaApplyRequest.SchemaFilesEntry
+	63, // 60: tern.v1.StorageSchemaApplyResponse.planned:type_name -> tern.v1.StorageSchemaReport
+	63, // 61: tern.v1.StorageSchemaApplyResponse.remaining:type_name -> tern.v1.StorageSchemaReport
+	68, // 62: tern.v1.PlanRefusal.problems:type_name -> tern.v1.PlanProblem
+	15, // 63: tern.v1.PulledNamespace.TableCatalogEntry.value:type_name -> tern.v1.TableCatalog
+	11, // 64: tern.v1.PullSchemaResponse.NamespacesEntry.value:type_name -> tern.v1.PulledNamespace
+	5,  // 65: tern.v1.PlanRequest.SchemaFilesEntry.value:type_name -> tern.v1.SchemaFiles
+	5,  // 66: tern.v1.ApplyRequest.SchemaFilesEntry.value:type_name -> tern.v1.SchemaFiles
+	10, // 67: tern.v1.Tern.PullSchema:input_type -> tern.v1.PullSchemaRequest
+	20, // 68: tern.v1.Tern.Plan:input_type -> tern.v1.PlanRequest
+	20, // 69: tern.v1.Tern.PlanDiff:input_type -> tern.v1.PlanRequest
+	6,  // 70: tern.v1.Tern.CompareSchemaFileChange:input_type -> tern.v1.CompareSchemaFileChangeRequest
+	8,  // 71: tern.v1.Tern.ResolveNamespaces:input_type -> tern.v1.ResolveNamespacesRequest
+	31, // 72: tern.v1.Tern.Apply:input_type -> tern.v1.ApplyRequest
+	34, // 73: tern.v1.Tern.Progress:input_type -> tern.v1.ProgressRequest
+	35, // 74: tern.v1.Tern.BatchProgress:input_type -> tern.v1.BatchProgressRequest
+	38, // 75: tern.v1.Tern.Logs:input_type -> tern.v1.LogsRequest
+	45, // 76: tern.v1.Tern.Cutover:input_type -> tern.v1.CutoverRequest
+	47, // 77: tern.v1.Tern.Revert:input_type -> tern.v1.RevertRequest
+	49, // 78: tern.v1.Tern.SkipRevert:input_type -> tern.v1.SkipRevertRequest
+	51, // 79: tern.v1.Tern.Health:input_type -> tern.v1.HealthRequest
+	53, // 80: tern.v1.Tern.DriverCapacity:input_type -> tern.v1.DriverCapacityRequest
+	55, // 81: tern.v1.Tern.Stop:input_type -> tern.v1.StopRequest
+	57, // 82: tern.v1.Tern.Cancel:input_type -> tern.v1.CancelRequest
+	59, // 83: tern.v1.Tern.Start:input_type -> tern.v1.StartRequest
+	61, // 84: tern.v1.Tern.StorageSchemaPlan:input_type -> tern.v1.StorageSchemaPlanRequest
+	65, // 85: tern.v1.Tern.StorageSchemaApply:input_type -> tern.v1.StorageSchemaApplyRequest
+	19, // 86: tern.v1.Tern.PullSchema:output_type -> tern.v1.PullSchemaResponse
+	29, // 87: tern.v1.Tern.Plan:output_type -> tern.v1.PlanResponse
+	30, // 88: tern.v1.Tern.PlanDiff:output_type -> tern.v1.PlanDiffResponse
+	7,  // 89: tern.v1.Tern.CompareSchemaFileChange:output_type -> tern.v1.CompareSchemaFileChangeResponse
+	9,  // 90: tern.v1.Tern.ResolveNamespaces:output_type -> tern.v1.ResolveNamespacesResponse
+	33, // 91: tern.v1.Tern.Apply:output_type -> tern.v1.ApplyResponse
+	44, // 92: tern.v1.Tern.Progress:output_type -> tern.v1.ProgressResponse
+	36, // 93: tern.v1.Tern.BatchProgress:output_type -> tern.v1.BatchProgressResponse
+	40, // 94: tern.v1.Tern.Logs:output_type -> tern.v1.LogsResponse
+	46, // 95: tern.v1.Tern.Cutover:output_type -> tern.v1.CutoverResponse
+	48, // 96: tern.v1.Tern.Revert:output_type -> tern.v1.RevertResponse
+	50, // 97: tern.v1.Tern.SkipRevert:output_type -> tern.v1.SkipRevertResponse
+	52, // 98: tern.v1.Tern.Health:output_type -> tern.v1.HealthResponse
+	54, // 99: tern.v1.Tern.DriverCapacity:output_type -> tern.v1.DriverCapacityResponse
+	56, // 100: tern.v1.Tern.Stop:output_type -> tern.v1.StopResponse
+	58, // 101: tern.v1.Tern.Cancel:output_type -> tern.v1.CancelResponse
+	60, // 102: tern.v1.Tern.Start:output_type -> tern.v1.StartResponse
+	64, // 103: tern.v1.Tern.StorageSchemaPlan:output_type -> tern.v1.StorageSchemaPlanResponse
+	66, // 104: tern.v1.Tern.StorageSchemaApply:output_type -> tern.v1.StorageSchemaApplyResponse
+	86, // [86:105] is the sub-list for method output_type
+	67, // [67:86] is the sub-list for method input_type
+	67, // [67:67] is the sub-list for extension type_name
+	67, // [67:67] is the sub-list for extension extendee
+	0,  // [0:67] is the sub-list for field type_name
 }
 
 func init() { file_tern_proto_init() }

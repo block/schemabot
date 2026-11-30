@@ -238,7 +238,13 @@ func capturedSourcePlan() *storage.Plan {
 		ID:             10,
 		PlanIdentifier: "plan-source",
 		Namespaces: map[string]*storage.NamespacePlanData{
-			"default": {OriginalFilesCaptured: true},
+			"default": {
+				OriginalFilesCaptured: true,
+				Tables: []storage.TableChange{{
+					Namespace: "default", Table: "users", Operation: "alter",
+					DDL: "ALTER TABLE `users` ADD INDEX `idx_email` (`email`)",
+				}},
+			},
 		},
 	}
 }
@@ -280,6 +286,15 @@ type rollbackPlanTernClient struct {
 
 func (c *rollbackPlanTernClient) Plan(context.Context, *ternv1.PlanRequest) (*ternv1.PlanResponse, error) {
 	return c.planResp, c.planErr
+}
+
+// PlanDiff answers the rollback's diff with the same changes as its plan, as
+// an engine plans one request the same way through either call.
+func (c *rollbackPlanTernClient) PlanDiff(context.Context, *ternv1.PlanRequest) (*ternv1.PlanDiffResponse, error) {
+	if c.planErr != nil {
+		return nil, c.planErr
+	}
+	return &ternv1.PlanDiffResponse{Changes: c.planResp.GetChanges(), Shards: c.planResp.GetShards()}, nil
 }
 
 func (c *rollbackPlanTernClient) IsRemote() bool { return true }

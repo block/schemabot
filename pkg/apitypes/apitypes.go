@@ -1127,6 +1127,19 @@ type PlanResponse struct {
 	// RollbackKeepsPlanID is the stored plan the rolled-back apply ran, which
 	// holds every statement RollbackKeeps lists. Empty when RollbackKeeps is.
 	RollbackKeepsPlanID string `json:"rollback_keeps_plan_id,omitempty"`
+	// RollbackLeavesAlone lists, on a rollback plan only, the tables that
+	// differ from the schema the rolled-back apply started from although the
+	// apply did not change them, such as a table altered outside SchemaBot
+	// since. A rollback runs only the inverse of its apply, so it leaves these
+	// tables as they are and plans nothing for them. Empty on every other plan.
+	RollbackLeavesAlone []*RollbackLeftTable `json:"rollback_leaves_alone,omitempty"`
+}
+
+// RollbackLeftTable is a table a rollback leaves as it is
+// (PlanResponse.RollbackLeavesAlone).
+type RollbackLeftTable struct {
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
 }
 
 // PlanRolloutResponse is the plan of every member of a rollout.

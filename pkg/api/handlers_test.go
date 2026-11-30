@@ -411,8 +411,16 @@ func (s *staticApplyStore) GetByApplyIdentifier(_ context.Context, applyIdentifi
 	}
 	return nil, nil
 }
-func (s *staticApplyStore) Get(context.Context, int64) (*storage.Apply, error) {
-	return s.apply, s.err
+func (s *staticApplyStore) Get(_ context.Context, id int64) (*storage.Apply, error) {
+	if s.err != nil || len(s.applies) == 0 {
+		return s.apply, s.err
+	}
+	for _, apply := range s.applies {
+		if apply.ID == id {
+			return apply, nil
+		}
+	}
+	return nil, nil
 }
 
 // finishedAfterReadApplyStore hands a lookup a copy of the apply in readState
@@ -1302,7 +1310,23 @@ func (m *mockTernClient) PlanDiff(ctx context.Context, req *ternv1.PlanRequest) 
 	if m.planDiffResp != nil {
 		return m.planDiffResp, m.planDiffErr
 	}
-	return nil, m.planDiffErr
+	if m.planDiffErr != nil {
+		return nil, m.planDiffErr
+	}
+	// A client given only a plan answers a diff with the same changes, as an
+	// engine plans one request the same way through either call.
+	if m.planErr != nil {
+		return nil, m.planErr
+	}
+	if m.planResp != nil {
+		return &ternv1.PlanDiffResponse{
+			Engine: m.planResp.GetEngine(), Changes: m.planResp.GetChanges(), Shards: m.planResp.GetShards(),
+			LintViolations: m.planResp.GetLintViolations(), Errors: m.planResp.GetErrors(),
+			ExistingCopies: m.planResp.GetExistingCopies(), ExemptTables: m.planResp.GetExemptTables(),
+			UnmatchedDropTables: m.planResp.GetUnmatchedDropTables(),
+		}, nil
+	}
+	return nil, nil
 }
 func (m *mockTernClient) Apply(ctx context.Context, req *ternv1.ApplyRequest) (*ternv1.ApplyResponse, error) {
 	m.applyReq = req
@@ -6004,6 +6028,7 @@ func TestValidateRollbackSourceApplyRejectsPlannerSourceMismatchForOlderApply(t 
 	now := time.Now().UTC()
 	older := rollbackGuardrailApply("apply_older", 1, 10, now.Add(-time.Minute))
 	newer := rollbackGuardrailApply("apply_newer", 2, 20, now)
+	newer.PullRequest = 2
 	svc := newRollbackGuardrailServiceWithApplies([]*storage.Apply{older, newer}, map[int64]*storage.Plan{
 		10: rollbackGuardrailPlan(10, true),
 		20: rollbackGuardrailPlan(20, true),
@@ -6020,7 +6045,35 @@ func TestValidateRollbackSourceApplyRejectsPlannerSourceMismatchForOlderApply(t 
 	})
 
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "current rollback planner would select")
+	assert.Equal(t, "apply apply_older can't be rolled back: only the latest schema change on orders in staging can be, and that is apply apply_newer (org/repo#2). "+
+		"To undo apply apply_older, revert its schema files in a new pull request.", err.Error())
+}
+
+// When the latest schema change is itself a rollback, the refusal says so: a
+// rollback of it would redo the change it undid, not undo the apply asked for.
+func TestValidateRollbackSourceApplyNamesALatestRollbackAsOne(t *testing.T) {
+	now := time.Now().UTC()
+	older := rollbackGuardrailApply("apply_older", 1, 10, now.Add(-time.Minute))
+	rollback := rollbackGuardrailApply("apply_rollback", 2, 20, now)
+	rollback.Options = []byte(`{"rollback":true}`)
+	svc := newRollbackGuardrailServiceWithApplies([]*storage.Apply{older, rollback}, map[int64]*storage.Plan{
+		10: rollbackGuardrailPlan(10, true),
+		20: rollbackGuardrailPlan(20, true),
+	}, []*storage.Task{
+		rollbackGuardrailTask(1, 10, now.Add(-time.Minute)),
+		rollbackGuardrailTask(2, 20, now),
+	})
+
+	_, _, err := svc.ValidateRollbackSourceApply(t.Context(), RollbackSourceRequest{
+		ApplyIdentifier: "apply_older",
+		Environment:     "staging",
+		Repository:      "org/repo",
+		PullRequest:     1,
+	})
+
+	require.Error(t, err)
+	assert.Equal(t, "apply apply_older can't be rolled back: only the latest schema change on orders in staging can be, and that is apply apply_rollback (org/repo#1), a rollback; "+
+		"rolling it back redoes the change it undid. To undo apply apply_older, revert its schema files in a new pull request.", err.Error())
 }
 
 // A rollout whose targets are each planned against their own schema runs every
@@ -7391,7 +7444,7 @@ func TestRequestHandlersRefuseDataAfterTheJSONValue(t *testing.T) {
 					applies: &staticApplyStore{applies: []*storage.Apply{apply}},
 					tasks:   &capturingTaskStore{tasks: []*storage.Task{rollbackGuardrailTask(1, 10, now)}},
 				}, testServerConfig(), map[string]tern.Client{DefaultDeployment + "/staging": client}, logger)
-				return svc, func() bool { return client.planReq != nil }
+				return svc, func() bool { return client.planDiffReq != nil }
 			},
 		},
 	}

@@ -933,6 +933,10 @@ message PlanDiffResponse {
   // list PlanResponse carries. A data plane that predates the field leaves it
   // empty, which reads as every entry having matched.
   repeated string unmatched_drop_tables = 8;
+  // The tables the diff withheld, grouped by why, the same disclosure
+  // PlanResponse carries, so a caller that stores the diff as its plan shows
+  // them as Plan would. A data plane that predates the field leaves it empty.
+  repeated ExemptTables exempt_tables = 9;
 }
 
 // ApplyRequest requests execution of a previously generated plan.

@@ -648,7 +648,7 @@ func TestRenderRollbackNothingToDoNamesWhatTheRollbackKeeps(t *testing.T) {
 		"⚠️ Rollback keeps these changes from `apply-xyz`: it reverses only table changes, and PostgreSQL can't remove an enum label.\n\n"+
 		"- the label `'meh'` on `app.mood`\n"+
 		"- the type `app.status`\n\n"+
-		"Nothing else to roll back: every table already matches its state before the apply.", rendered)
+		"Nothing else to roll back: every table the apply changed already matches its state before the apply.", rendered)
 	assert.NotContains(t, rendered, "already matches the state before apply")
 }
 
