@@ -842,6 +842,21 @@ func TestInitAcceptsVitessOnlyAsASample(t *testing.T) {
 // An import whose schema files left out an invalid index names it under the
 // completion with the statements that clear it, so the operator learns of an
 // index the table does not deliver even though no file declares it.
+// init names the objects it left out of the schema files, by namespace and
+// kind, so the developer knows a database built from the files won't have
+// them. An import with none says nothing about them.
+func TestInitCompletionNamesUnmanagedObjects(t *testing.T) {
+	output := stripAnsi(initCompletion(&initResult{SchemaDir: "schema", Profile: "default", Tables: 1, UnmanagedObjects: []initUnmanagedObject{
+		{Namespace: "app", Kind: "view", Name: "open_orders"},
+		{Namespace: "app", Kind: "function", Name: "touch_updated_at"},
+		{Namespace: "billing", Kind: "partition", Name: "invoices_2026"},
+	}}, "development", "default", "schemabot"))
+	require.Contains(t, output, "Not in the schema files: 3 objects SchemaBot doesn't manage. It leaves them as they are, but a database built from these files won't have them:\n    app: 1 view: open_orders\n    app: 1 function: touch_updated_at\n    billing: 1 partition: invoices_2026\n")
+
+	output = initCompletion(&initResult{SchemaDir: "schema", Profile: "default", Tables: 1}, "development", "default", "schemabot")
+	require.NotContains(t, output, "Not in the schema files")
+}
+
 func TestInitCompletionNamesLeftOutIndexes(t *testing.T) {
 	output := stripAnsi(initCompletion(&initResult{SchemaDir: "schema", Profile: "default", Tables: 1, LeftOutIndexes: []initLeftOutIndex{
 		{Namespace: "app", Table: "events", Index: "events_name_idx", Reason: "invalid, a concurrent build that did not finish. To keep it, declare it in the table's schema file and the apply builds it again. Otherwise drop it with DROP INDEX CONCURRENTLY app.events_name_idx."},

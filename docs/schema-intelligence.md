@@ -510,6 +510,63 @@ schemabot pull -d shop -e production
 `schemabot onboard` and `schemabot init` list them too, after the schema files
 they write.
 
+### Objects a pull leaves out
+
+Schema files declare tables and enum types. A PostgreSQL namespace can also
+hold views, functions, triggers, partitions, sequences, domains and other
+objects that no schema file can declare. SchemaBot leaves them as they are, so
+a pull lists them in `unmanaged_objects`, one entry per object with its `kind`
+and `name`, sorted by kind and then name. A database built only from the
+pulled files won't have them. A function's name carries its argument types,
+and a trigger's or rule's names its table. A namespace with none omits the
+field. A pull for one table leaves it out, since the objects belong to the
+namespace.
+
+```http
+POST /api/pull
+Content-Type: application/json
+
+{"database": "shop", "environment": "production"}
+```
+
+```json
+{
+  "database": "shop",
+  "environment": "production",
+  "namespaces": {
+    "public": {
+      "tables": {"orders": "CREATE TABLE orders (id bigint PRIMARY KEY, status text NOT NULL);"},
+      "unmanaged_objects": [
+        {"kind": "function", "name": "touch_updated_at()"},
+        {"kind": "partition", "name": "events_2026"},
+        {"kind": "trigger", "name": "orders_touch on orders"},
+        {"kind": "view", "name": "open_orders"}
+      ]
+    }
+  },
+  "table_count": 1
+}
+```
+
+`schemabot pull` lists them under each namespace, one line per kind:
+
+```sh
+schemabot pull -d shop -e production
+```
+
+```sql
+-- Namespace `public` — 1 table
+-- ⚠️ Not in the output: 4 objects schema files don't declare. A database built from these files won't have them:
+--   1 function: touch_updated_at()
+--   1 partition: events_2026
+--   1 trigger: orders_touch on orders
+--   1 view: open_orders
+```
+
+A kind with more than five objects names the first five and counts the rest.
+The JSON names every one. `schemabot onboard` and `schemabot init` list them
+too, after the schema files they write.
+
 ### Databases that span several targets
 
 A database whose environment lists `targets` addresses several targets at once,

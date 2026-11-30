@@ -14,6 +14,8 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/cmd/internal/templates"
 	"github.com/block/schemabot/pkg/glyph"
 	"github.com/block/schemabot/pkg/ui"
 )
@@ -198,7 +200,7 @@ func initCompletion(result *initResult, environment, nextPlanProfile, invocation
 		heading = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#9A6700", Dark: "#D29922"}).Render(
 			fmt.Sprintf("Schema ready for %d of %d %s", result.Tables, found, ui.PluralizeLabel("table", "tables", found)))
 	}
-	return fmt.Sprintf("\n  %s\n\n  %d %s · Baseline plan: no changes.\n\n%s\n%s%s%s  Make your first edit, then review the plan:\n\n    %s\n\n", heading, result.Tables, noun, initSchemaTree(result.SchemaDir), initSkippedSummary(result.SkippedTables), initLeftOutSummary(result.LeftOutIndexes), initProfileNotice(result), next)
+	return fmt.Sprintf("\n  %s\n\n  %d %s · Baseline plan: no changes.\n\n%s\n%s%s%s  Make your first edit, then review the plan:\n\n    %s\n\n", heading, result.Tables, noun, initSchemaTree(result.SchemaDir), initSkippedSummary(result.SkippedTables), initLeftOutSummary(result.LeftOutIndexes)+initUnmanagedSummary(result.UnmanagedObjects), initProfileNotice(result), next)
 }
 
 // initManagesNoTable reports whether the import left out every table it
@@ -216,7 +218,7 @@ func initNoneManaged(result *initResult, next string) string {
 	heading := lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#9A6700", Dark: "#D29922"}).Render("No tables imported")
 	found := len(result.SkippedTables)
 	return fmt.Sprintf("\n  %s\n\n  0 of %d %s · SchemaBot manages none of them yet.\n\n%s\n%s%s%s  SchemaBot leaves %s alone. To manage a new table, add its schema file to its namespace directory above, then review the plan:\n\n    %s\n\n",
-		heading, found, ui.PluralizeLabel("table", "tables", found), initSchemaTree(result.SchemaDir), initSkippedSummary(result.SkippedTables), initLeftOutSummary(result.LeftOutIndexes), initProfileNotice(result),
+		heading, found, ui.PluralizeLabel("table", "tables", found), initSchemaTree(result.SchemaDir), initSkippedSummary(result.SkippedTables), initLeftOutSummary(result.LeftOutIndexes)+initUnmanagedSummary(result.UnmanagedObjects), initProfileNotice(result),
 		ui.PluralizeLabel("it", "them", found), next)
 }
 
@@ -242,6 +244,35 @@ func initLeftOutSummary(leftOut []initLeftOutIndex) string {
 		glyph.Attention, len(leftOut), ui.PluralizeLabel("index", "indexes", len(leftOut)))
 	for _, ix := range leftOut {
 		fmt.Fprintf(&b, "    %s.%s.%s: %s\n", ix.Namespace, ix.Table, ix.Index, ix.Reason)
+	}
+	b.WriteString("\n")
+	return b.String()
+}
+
+// initUnmanagedSummary names the live objects the schema files do not
+// declare, grouped by namespace and kind. SchemaBot neither changes nor drops
+// them, but a database built from the files lacks them, so the operator
+// learns at setup that a new environment needs them created another way.
+func initUnmanagedSummary(objects []initUnmanagedObject) string {
+	if len(objects) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "  %s  Not in the schema files: %d %s SchemaBot doesn't manage. It leaves %s as %s, but a database built from these files won't have %s:\n",
+		glyph.Attention, len(objects), ui.PluralizeLabel("object", "objects", len(objects)),
+		ui.PluralizeLabel("it", "them", len(objects)), ui.PluralizeLabel("it is", "they are", len(objects)), ui.PluralizeLabel("it", "them", len(objects)))
+	var namespaces []string
+	byNamespace := make(map[string][]apitypes.UnmanagedObject)
+	for _, object := range objects {
+		if _, seen := byNamespace[object.Namespace]; !seen {
+			namespaces = append(namespaces, object.Namespace)
+		}
+		byNamespace[object.Namespace] = append(byNamespace[object.Namespace], apitypes.UnmanagedObject{Kind: object.Kind, Name: object.Name})
+	}
+	for _, namespace := range namespaces {
+		for _, line := range templates.UnmanagedObjectLines(byNamespace[namespace]) {
+			fmt.Fprintf(&b, "    %s: %s\n", namespace, line)
+		}
 	}
 	b.WriteString("\n")
 	return b.String()
