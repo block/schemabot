@@ -21,7 +21,7 @@ import (
 // drop never requests the table's lock: the apply settles cancelled and the
 // table, with its rows, is still there once the writer ends.
 func TestEngineCancelTableDropWaitingForItsLock(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "cancel_table_drop_wait")
+	dsn, db := testutil.StartSharedPostgres(t, "cancel_table_drop_wait")
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.orders (id bigint PRIMARY KEY, ref text);
 		CREATE TABLE public.users (id bigint PRIMARY KEY);
@@ -59,7 +59,7 @@ func TestEngineCancelTableDropWaitingForItsLock(t *testing.T) {
 // drop never runs: the apply settles cancelled and the column is still there
 // once the writer ends.
 func TestEngineCancelReviewedDropWaitingForItsLock(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "cancel_reviewed_drop_wait")
+	dsn, db := testutil.StartSharedPostgres(t, "cancel_reviewed_drop_wait")
 	_, err := db.ExecContext(t.Context(), "CREATE TABLE public.users (id bigint PRIMARY KEY, legacy text)")
 	require.NoError(t, err)
 	drop := planReviewedDrop(t, dsn)

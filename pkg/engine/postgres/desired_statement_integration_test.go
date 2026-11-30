@@ -24,7 +24,7 @@ import (
 // index declared under a name the file already uses, and a btree index left
 // on a column retyped to point, which has no btree operator class.
 func TestEnginePlanRefusesAStatementTheServerRejects(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "plan_desired_statement_rejected_test")
+	dsn, db := testutil.StartSharedPostgres(t, "plan_desired_statement_rejected_test")
 	_, err := db.ExecContext(t.Context(), `CREATE TABLE public.groups (id bigint PRIMARY KEY, area text NOT NULL);
 		CREATE INDEX groups_area_idx ON public.groups (area)`)
 	require.NoError(t, err)
@@ -81,7 +81,7 @@ func TestEnginePlanRefusalKeepsAMessageCodeRaisedOutOfTheRefusalText(t *testing.
 	for _, code := range []string{"22023", "42501", "XX000", "23514", "57014"} {
 		t.Run(code, func(t *testing.T) {
 			database := "plan_raised_" + strings.ToLower(code)
-			dsn, db := testutil.StartPostgres(t, database)
+			dsn, db := testutil.StartSharedPostgres(t, database)
 			_, err := db.ExecContext(t.Context(), `CREATE TABLE public.groups (id bigint PRIMARY KEY, area text NOT NULL);
 		CREATE FUNCTION public.refuse_index() RETURNS event_trigger LANGUAGE plpgsql AS $$
 		BEGIN

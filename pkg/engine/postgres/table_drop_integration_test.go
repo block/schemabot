@@ -70,7 +70,7 @@ func limitedRoleDSN(t *testing.T, dsn, database string) string {
 // referencing table goes before the table it references, and every
 // undeclared table is gone while the declared one stays.
 func TestEngineApplyDropsUndeclaredTablesInForeignKeyOrder(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "table_drop_order")
+	dsn, db := testutil.StartSharedPostgres(t, "table_drop_order")
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY);
 		CREATE TABLE public.regions (id bigint PRIMARY KEY);
@@ -103,7 +103,7 @@ func TestEngineApplyDropsUndeclaredTablesInForeignKeyOrder(t *testing.T) {
 // so the apply refuses with a curated message, drops nothing, and asks for a
 // re-plan.
 func TestEngineApplyRefusesATableDropWhoseTableChangedAfterReview(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "table_drop_drift")
+	dsn, db := testutil.StartSharedPostgres(t, "table_drop_drift")
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY);
 		CREATE TABLE public.legacy_users (id bigint PRIMARY KEY)`)
@@ -126,7 +126,7 @@ func TestEngineApplyRefusesATableDropWhoseTableChangedAfterReview(t *testing.T) 
 // objects the plan did not show, so the plan blocks the drop and names the
 // view, rather than leave the apply to fail on it.
 func TestEnginePlanBlocksATableDropAViewDependsOn(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "table_drop_view_plan")
+	dsn, db := testutil.StartSharedPostgres(t, "table_drop_view_plan")
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY);
 		CREATE TABLE public.legacy_users (id bigint PRIMARY KEY, email text);
@@ -143,7 +143,7 @@ func TestEnginePlanBlocksATableDropAViewDependsOn(t *testing.T) {
 // undeclared table. Dropping the table would drop its sequence, so
 // PostgreSQL refuses the drop, and the plan blocks it and names the default.
 func TestEnginePlanBlocksATableDropWhoseSequenceAnotherTableUses(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "table_drop_sequence_plan")
+	dsn, db := testutil.StartSharedPostgres(t, "table_drop_sequence_plan")
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY);
 		CREATE TABLE public.legacy_users (id bigserial PRIMARY KEY);
@@ -164,7 +164,7 @@ func TestEnginePlanBlocksATableDropWhoseSequenceAnotherTableUses(t *testing.T) {
 // cascades. The apply fails, names the cause, and both the table and the
 // view remain.
 func TestEngineApplyRefusesATableDropAViewDependsOn(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "table_drop_view")
+	dsn, db := testutil.StartSharedPostgres(t, "table_drop_view")
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY);
 		CREATE TABLE public.legacy_users (id bigint PRIMARY KEY, email text)`)
@@ -185,7 +185,7 @@ func TestEngineApplyRefusesATableDropAViewDependsOn(t *testing.T) {
 // schema file was deleted, and only a table's owner can drop it. The plan
 // blocks the drop with the grant that would let the role drop it.
 func TestEnginePlanBlocksATableDropTheRoleCannotRun(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "table_drop_privilege_plan")
+	dsn, db := testutil.StartSharedPostgres(t, "table_drop_privilege_plan")
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY);
 		CREATE TABLE public.legacy_users (id bigint PRIMARY KEY);
@@ -204,7 +204,7 @@ func TestEnginePlanBlocksATableDropTheRoleCannotRun(t *testing.T) {
 // not. The apply checks the role's access before it drops the table, fails
 // with the grant that would let the role drop it, and the table remains.
 func TestEngineApplyRefusesATableDropTheRoleCannotRun(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "table_drop_privilege")
+	dsn, db := testutil.StartSharedPostgres(t, "table_drop_privilege")
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY);
 		CREATE TABLE public.legacy_users (id bigint PRIMARY KEY);
@@ -226,7 +226,7 @@ func TestEngineApplyRefusesATableDropTheRoleCannotRun(t *testing.T) {
 // attempt dropped. The apply completes, as the MySQL engine's does, and logs
 // a warning rather than failing.
 func TestEngineApplySkipsATableDropWhoseTableIsAlreadyGone(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "table_drop_absent")
+	dsn, db := testutil.StartSharedPostgres(t, "table_drop_absent")
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY);
 		CREATE TABLE public.legacy_users (id bigint PRIMARY KEY)`)
@@ -271,7 +271,7 @@ func TestEngineApplyDropsATableWhoseLastReferenceThePlanDrops(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			dsn, db := testutil.StartPostgres(t, "table_drop_planned_reference_drop")
+			dsn, db := testutil.StartSharedPostgres(t, "table_drop_planned_reference_drop")
 			_, err := db.ExecContext(t.Context(), `
 				CREATE TABLE public.regions (id bigint PRIMARY KEY);
 				CREATE TABLE public.users (id bigint PRIMARY KEY, region_id bigint REFERENCES public.regions (id));
@@ -328,7 +328,7 @@ func TestEnginePlanBlocksATableDropADeclaredForeignKeyReferences(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			dsn, db := testutil.StartPostgres(t, "table_drop_declared_reference")
+			dsn, db := testutil.StartSharedPostgres(t, "table_drop_declared_reference")
 			_, err := db.ExecContext(t.Context(), "CREATE TABLE public.users (id bigint PRIMARY KEY); "+tt.live)
 			require.NoError(t, err)
 

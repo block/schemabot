@@ -63,7 +63,7 @@ func assertTargetAuthClassification(t *testing.T, err error, want targetauth.Cla
 // wraps it, so a caller can tell a credential problem apart from a transient
 // connection failure without parsing the driver's message.
 func TestEnginePlanClassifiesTargetAuthFailure(t *testing.T) {
-	dsn, _ := testutil.StartPostgres(t, "plan_target_auth_test")
+	dsn, _ := testutil.StartSharedPostgres(t, "plan_target_auth_test")
 	for _, tc := range targetAuthCases() {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := New().Plan(t.Context(), &engine.PlanRequest{
@@ -85,7 +85,7 @@ func TestEnginePlanClassifiesTargetAuthFailure(t *testing.T) {
 // that still carries its authentication classification after the engine
 // wraps it.
 func TestEnginePullSchemaClassifiesTargetAuthFailure(t *testing.T) {
-	dsn, _ := testutil.StartPostgres(t, "pull_target_auth_test")
+	dsn, _ := testutil.StartSharedPostgres(t, "pull_target_auth_test")
 	for _, tc := range targetAuthCases() {
 		t.Run(tc.name, func(t *testing.T) {
 			eng := NewForTarget(0, 0, "pull_target_auth_test", &engine.Credentials{DSN: dsnWith(t, dsn, tc.mutate)})

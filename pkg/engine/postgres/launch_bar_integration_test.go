@@ -56,7 +56,7 @@ const launchBarSchema = `
 // exists.
 func TestEnginePostgresLaunchBar(t *testing.T) {
 	const database = "launch_bar_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), launchBarSchema)
 	require.NoError(t, err)
 	credentials := &engine.Credentials{DSN: dsn}
