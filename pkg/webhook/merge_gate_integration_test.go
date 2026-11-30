@@ -15,6 +15,7 @@ package webhook
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -45,6 +46,57 @@ func clearMergeGateRequests(t *testing.T) {
 	require.NoError(t, db.PingContext(t.Context()))
 	_, err = db.ExecContext(t.Context(), "DELETE FROM merge_gate_requests")
 	require.NoError(t, err)
+}
+
+// clearMergeGateSweepFloor removes the stored sweep floor, so the next sweep
+// behaves as the first one after the merge gate is deployed.
+func clearMergeGateSweepFloor(t *testing.T, svc *api.Service) {
+	t.Helper()
+	err := svc.Storage().Settings().Delete(t.Context(), storage.MergeGateSweepFloorSettingKey)
+	if !errors.Is(err, storage.ErrSettingNotFound) {
+		require.NoError(t, err)
+	}
+}
+
+// completedApplyAt stores a completed apply on dbName that finished at
+// completedAt and has no merge gate request, as if no drive tail recorded one.
+func completedApplyAt(t *testing.T, svc *api.Service, dbName, identifier string, completedAt time.Time) *storage.Apply {
+	t.Helper()
+	ctx := t.Context()
+	lock := &storage.Lock{
+		DatabaseName: dbName,
+		DatabaseType: "mysql",
+		Repository:   "octocat/hello-world",
+		PullRequest:  1,
+		Owner:        "octocat/hello-world#1",
+	}
+	require.NoError(t, svc.Storage().Locks().Acquire(ctx, lock))
+	lock, err := svc.Storage().Locks().Get(ctx, dbName, "mysql")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = svc.Storage().Locks().ForceRelease(context.WithoutCancel(t.Context()), dbName, "mysql")
+	})
+
+	apply := &storage.Apply{
+		ApplyIdentifier: identifier,
+		LockID:          lock.ID,
+		PlanID:          1,
+		Database:        dbName,
+		DatabaseType:    "mysql",
+		Repository:      "octocat/hello-world",
+		PullRequest:     1,
+		Environment:     "staging",
+		Caller:          "cli:sweeper@host",
+		InstallationID:  12345,
+		Engine:          "spirit",
+		State:           state.Apply.Completed,
+	}
+	applyID, err := svc.Storage().Applies().Create(ctx, apply)
+	require.NoError(t, err)
+	apply.ID = applyID
+	apply.CompletedAt = &completedAt
+	require.NoError(t, svc.Storage().Applies().Update(ctx, apply))
+	return apply
 }
 
 // recordRefreshRequest records a pending refresh request directly, standing in
@@ -183,6 +235,8 @@ func TestE2EMergeGateRecordedOnApplyTerminalSuccess(t *testing.T) {
 // completed apply with no refresh request (a pod crash between the terminal
 // write and the drive-tail recording) is found by the processor's sweep and
 // its request backfilled with full attribution, so the fan-out is never lost.
+// The merge gate is already running when the apply completes, so the apply is
+// past the sweep floor.
 func TestE2EMergeGateSweepBackfillsMissedApply(t *testing.T) {
 	clearMergeGateRequests(t)
 	dbName := "webhook_mergegate_sweep"
@@ -190,46 +244,18 @@ func TestE2EMergeGateSweepBackfillsMissedApply(t *testing.T) {
 	// service is enough — no target database, tern client, or operator.
 	svc := setupE2EServiceWithConfig(t, &api.ServerConfig{})
 	ctx := t.Context()
-
-	lock := &storage.Lock{
-		DatabaseName: dbName,
-		DatabaseType: "mysql",
-		Repository:   "octocat/hello-world",
-		PullRequest:  1,
-		Owner:        "octocat/hello-world#1",
-	}
-	require.NoError(t, svc.Storage().Locks().Acquire(ctx, lock))
-	lock, err := svc.Storage().Locks().Get(ctx, dbName, "mysql")
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		_ = svc.Storage().Locks().ForceRelease(context.WithoutCancel(t.Context()), dbName, "mysql")
-	})
-
-	apply := &storage.Apply{
-		ApplyIdentifier: fmt.Sprintf("apply_mergegate_sweep_%d", time.Now().UnixNano()),
-		LockID:          lock.ID,
-		PlanID:          1,
-		Database:        dbName,
-		DatabaseType:    "mysql",
-		Repository:      "octocat/hello-world",
-		PullRequest:     1,
-		Environment:     "staging",
-		Caller:          "cli:sweeper@host",
-		InstallationID:  12345,
-		Engine:          "spirit",
-		State:           state.Apply.Completed,
-	}
-	applyID, err := svc.Storage().Applies().Create(ctx, apply)
-	require.NoError(t, err)
-	apply.ID = applyID
-	completedAt := time.Now()
-	apply.CompletedAt = &completedAt
-	require.NoError(t, svc.Storage().Applies().Update(ctx, apply))
+	clearMergeGateSweepFloor(t, svc)
 
 	h := newE2EHandler(t, svc, gh.NewClient(nil))
 	h.sweepMergeGateRequests(ctx)
+	floor, err := svc.Storage().Settings().Get(ctx, storage.MergeGateSweepFloorSettingKey)
+	require.NoError(t, err)
+	require.NotNil(t, floor, "the first sweep sets the floor")
 
-	gateReq, err := svc.Storage().MergeGateRequests().GetByApplyID(ctx, applyID)
+	apply := completedApplyAt(t, svc, dbName, fmt.Sprintf("apply_mergegate_sweep_%d", time.Now().UnixNano()), time.Now())
+	h.sweepMergeGateRequests(ctx)
+
+	gateReq, err := svc.Storage().MergeGateRequests().GetByApplyID(ctx, apply.ID)
 	require.NoError(t, err)
 	require.NotNil(t, gateReq, "the sweep must backfill a refresh request for a completed apply that has none")
 	assert.Equal(t, apply.ApplyIdentifier, gateReq.ApplyIdentifier)
@@ -241,10 +267,43 @@ func TestE2EMergeGateSweepBackfillsMissedApply(t *testing.T) {
 	// Recording is idempotent per apply: a second sweep pass over the same
 	// window must not duplicate or reset the request.
 	h.sweepMergeGateRequests(ctx)
-	again, err := svc.Storage().MergeGateRequests().GetByApplyID(ctx, applyID)
+	again, err := svc.Storage().MergeGateRequests().GetByApplyID(ctx, apply.ID)
 	require.NoError(t, err)
 	require.NotNil(t, again)
 	assert.Equal(t, gateReq.ID, again.ID)
+
+	// The floor never moves once set, so a later pod cannot skip an apply an
+	// earlier pod missed.
+	still, err := svc.Storage().Settings().Get(ctx, storage.MergeGateSweepFloorSettingKey)
+	require.NoError(t, err)
+	require.NotNil(t, still)
+	assert.Equal(t, floor.Value, still.Value)
+}
+
+// TestE2EMergeGateFirstSweepSkipsAppliesBeforeTheFloor verifies the first
+// boot after the merge gate is deployed. Applies that completed earlier, inside
+// the sweep's lookback window, never had a drive tail to record a request, and
+// every sibling PR planned since then already read the schema they left. The
+// first sweep sets the floor and backfills none of them, so no request exists
+// and no sibling PR is re-planned.
+func TestE2EMergeGateFirstSweepSkipsAppliesBeforeTheFloor(t *testing.T) {
+	clearMergeGateRequests(t)
+	dbName := "webhook_mergegate_first_sweep"
+	svc := setupE2EServiceWithConfig(t, &api.ServerConfig{})
+	ctx := t.Context()
+	clearMergeGateSweepFloor(t, svc)
+
+	before := completedApplyAt(t, svc, dbName, fmt.Sprintf("apply_mergegate_before_floor_%d", time.Now().UnixNano()), time.Now().Add(-time.Hour))
+
+	h := newE2EHandler(t, svc, gh.NewClient(nil))
+	h.sweepMergeGateRequests(ctx)
+
+	gateReq, err := svc.Storage().MergeGateRequests().GetByApplyID(ctx, before.ID)
+	require.NoError(t, err)
+	assert.Nil(t, gateReq, "an apply that completed before the merge gate first ran is never backfilled")
+	floor, err := svc.Storage().Settings().Get(ctx, storage.MergeGateSweepFloorSettingKey)
+	require.NoError(t, err)
+	require.NotNil(t, floor, "the first sweep sets the floor")
 }
 
 // TestE2EMergeGateReplansSiblingPRAndSkipsOriginator verifies the fan-out:

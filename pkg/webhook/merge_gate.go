@@ -204,9 +204,17 @@ func (h *Handler) runMergeGatePass(ctx context.Context, owner string) {
 // sweepMergeGateRequests backfills merge gate requests for completed applies
 // that have none — the applies table is the outbox, so a pod crash between an
 // apply's terminal write and its drive-tail recording cannot lose the fan-out.
+// It looks back no further than the sweep floor, the time the merge gate first
+// ran on this deployment, so the first boot does not re-plan the siblings of
+// applies that finished before any drive tail could record them.
 func (h *Handler) sweepMergeGateRequests(ctx context.Context) {
+	floor, err := h.mergeGateSweepFloor(ctx)
+	if err != nil {
+		h.logger.Error("merge gate sweep skipped this pass: cannot read or set the sweep floor; drive-tail gaps stay unbackfilled until the next pass", "error", err)
+		return
+	}
 	store := h.mergeGateStore()
-	applies, err := store.FindCompletedAppliesMissingRequest(ctx, h.mergeGateSweepLookback, mergeGateSweepBatchSize)
+	applies, err := store.FindCompletedAppliesMissingRequest(ctx, h.mergeGateSweepLookback, floor, mergeGateSweepBatchSize)
 	if err != nil {
 		h.logger.Error("merge gate sweep failed to find completed applies missing a merge gate request; drive-tail gaps stay unbackfilled until the next pass", "error", err)
 		return
@@ -240,6 +248,59 @@ func (h *Handler) sweepMergeGateRequests(ctx context.Context) {
 			apply.LogAttrs()...)
 		metrics.RecordMergeGateRecorded(ctx, apply.Database, apply.Environment, metrics.MergeGateSourceSweep)
 	}
+}
+
+// mergeGateSweepFloor returns the time the merge gate first ran on this
+// deployment, setting it to now on the first call that finds none. The floor
+// is durable and shared by every pod, so it does not move when a pod restarts
+// and a pod that boots later cannot raise it past an apply an earlier pod
+// missed. When two pods set it at once, the first write wins and both use it.
+//
+// It is stored to the second, rounded down, so an apply that completed in the
+// same second as the first boot is still backfilled: being re-planned
+// needlessly is the safe side of that boundary.
+func (h *Handler) mergeGateSweepFloor(ctx context.Context) (time.Time, error) {
+	settings := h.service.Storage().Settings()
+	existing, err := settings.Get(ctx, storage.MergeGateSweepFloorSettingKey)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("read merge gate sweep floor setting %q: %w", storage.MergeGateSweepFloorSettingKey, err)
+	}
+	if existing != nil {
+		return parseMergeGateSweepFloor(existing.Value)
+	}
+
+	floor := time.Now().UTC().Truncate(time.Second)
+	written, err := settings.CompareAndSet(ctx, storage.MergeGateSweepFloorSettingKey, nil, floor.Format(time.RFC3339))
+	if err != nil {
+		return time.Time{}, fmt.Errorf("set merge gate sweep floor setting %q: %w", storage.MergeGateSweepFloorSettingKey, err)
+	}
+	if written {
+		h.logger.Info("merge gate sweep floor set; applies that completed before it are never backfilled, so sibling PRs are not re-planned for them",
+			"floor", floor.Format(time.RFC3339))
+		return floor, nil
+	}
+
+	// Another pod set the floor between the read and the write.
+	existing, err = settings.Get(ctx, storage.MergeGateSweepFloorSettingKey)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("read merge gate sweep floor setting %q another pod set: %w", storage.MergeGateSweepFloorSettingKey, err)
+	}
+	if existing == nil {
+		return time.Time{}, fmt.Errorf("merge gate sweep floor setting %q was neither written nor found", storage.MergeGateSweepFloorSettingKey)
+	}
+	h.logger.Debug("merge gate sweep floor was set by another pod first", "floor", existing.Value)
+	return parseMergeGateSweepFloor(existing.Value)
+}
+
+// parseMergeGateSweepFloor reads a stored sweep floor. A value that does not
+// parse is an error rather than a missing floor: treating it as missing would
+// set a new, later floor and skip applies the old one still covered.
+func parseMergeGateSweepFloor(value string) (time.Time, error) {
+	floor, err := time.Parse(time.RFC3339, value)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("parse merge gate sweep floor setting %q value %q: %w", storage.MergeGateSweepFloorSettingKey, value, err)
+	}
+	return floor, nil
 }
 
 // stuckMergeGateReason is the terminal error recorded on a request whose

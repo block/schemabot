@@ -714,6 +714,9 @@ Each pass of the loop also does two kinds of cleanup:
 
 - **Backfill.** It records a request for any apply that completed in the last
   6 hours without one, such as when a server stopped between steps 1 and 2.
+  It never reaches back before the first time the loop ran on this deployment,
+  which SchemaBot stores the first time it runs. So the first start after an
+  upgrade does not re-plan PRs for applies that finished before it.
 - **Stuck requests.** It finishes a request whose server stopped on the last
   attempt, first setting its PRs' stored checks to failing.
 
