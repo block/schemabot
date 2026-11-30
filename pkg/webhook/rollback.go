@@ -41,7 +41,8 @@ func (h *Handler) handleRollbackCommand(repo string, pr int, installationID int6
 // issue_comment driver:
 //
 //   - retry=true, err!=nil — a transient infrastructure failure (command
-//     bootstrap, a storage read, lock acquisition, remote-deployment
+//     bootstrap, a storage read, the PR state read that gates a merged PR,
+//     lock acquisition, remote-deployment
 //     unavailability during plan generation, or plan pinning) that a durable
 //     driver should re-drive; the same window may succeed on a later attempt.
 //     When the exit also released a command-acquired lock, a failed release
@@ -49,7 +50,7 @@ func (h *Handler) handleRollbackCommand(repo string, pr int, installationID int6
 //     that did not happen.
 //   - retry=false, err=nil — a terminal outcome that is the command's answer
 //     (a missing apply ID, an apply not found, a non-owned environment, a gate
-//     block on the merits, a source-apply guardrail rejection, a lock held by
+//     block on the merits, a rollback from a merged PR, a source-apply guardrail rejection, a lock held by
 //     another PR, a typed deterministic plan-generation rejection, nothing to
 //     do, or a posted rollback plan). Untyped plan-generation failures, such
 //     as storage and remote-service failures, remain retryable. A
@@ -177,6 +178,14 @@ func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr in
 		return true, fmt.Errorf("rollback command actor authorization gate %s#%d database %s: %w", repo, pr, database, authErr)
 	}
 	if blocked {
+		return false, nil
+	}
+
+	// A merged PR's change is on the base branch, so a rollback from it is
+	// refused before the source apply is validated or any lock is taken.
+	if merged, gateErr := h.enforceRollbackPRNotMerged(ctx, client, repo, pr, installationID, action.Rollback, environment, requestedBy, result.SuppressRetryComments); gateErr != nil {
+		return !errors.Is(gateErr, errGitHubAppResolution), fmt.Errorf("rollback command merged-PR gate %s#%d: %w", repo, pr, gateErr)
+	} else if merged {
 		return false, nil
 	}
 
@@ -832,6 +841,15 @@ func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string
 		return true, fmt.Errorf("rollback-confirm command actor authorization gate %s#%d database %s: %w", repo, pr, database, authErr)
 	}
 	if blocked {
+		return false, nil
+	}
+
+	// A merged PR's change is on the base branch, so a confirmation from it is
+	// refused before anything is released or run. Any pinned rollback is left
+	// untouched.
+	if merged, gateErr := h.enforceRollbackPRNotMerged(ctx, client, repo, pr, installationID, action.RollbackConfirm, environment, requestedBy, result.SuppressRetryComments); gateErr != nil {
+		return true, fmt.Errorf("rollback-confirm command merged-PR gate %s#%d database %s: %w", repo, pr, database, gateErr)
+	} else if merged {
 		return false, nil
 	}
 

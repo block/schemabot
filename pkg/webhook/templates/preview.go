@@ -4100,6 +4100,12 @@ func PreviewCommentRollbackOfRolloutUnsupported() string {
 	})
 }
 
+// PreviewCommentRollbackBlockedMergedPR renders the refusal of a rollback
+// command from a merged PR.
+func PreviewCommentRollbackBlockedMergedPR() string {
+	return RenderRollbackBlockedMergedPR("staging", previewRequestedBy)
+}
+
 // PreviewCommentRollbackSummaryCompleted renders the terminal summary for a
 // completed rollback apply — announced as a rollback, never as an applied
 // schema change.

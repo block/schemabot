@@ -20,8 +20,10 @@ import (
 // a lock acquired by the apply would be orphaned until a manual unlock. The
 // rejection copy distinguishes the two so the operator gets recovery guidance
 // that is actually possible (a merged PR cannot be reopened). Rollback and
-// unlock stay available on closed PRs: they are the recovery paths for an
-// apply that ran while the PR was open.
+// unlock stay available on PRs closed without merging: they are the recovery
+// paths for an apply that ran while the PR was open. Rollback is refused on a
+// merged PR (see enforceRollbackPRNotMerged), and unlock stays available there
+// so a lock the merge left behind can still be released.
 //
 // A PR fetch failure stops the command (fail closed) and is returned as an
 // error, not a block: the PR state could not be verified, so the outcome is
@@ -54,6 +56,65 @@ func (h *Handler) enforceOpenPR(ctx context.Context, client *ghclient.Installati
 		"repo", repo, "pr", pr, "environment", environment, "command", commandName, "requested_by", requestedBy, "merged", prInfo.Merged)
 	h.postComment(repo, pr, installationID, templates.RenderApplyBlockedClosedPR(environment, requestedBy, prInfo.Merged))
 	return true, nil
+}
+
+// enforceRollbackPRNotMerged refuses a rollback or rollback-confirm command
+// from a merged PR. The merge put the change on the base branch, so a rollback
+// from the PR would leave the next plan proposing the change again; the
+// remedy is a new PR that reverts the change. A PR closed without merging
+// keeps rollback, which is the recovery path for the apply an abandoned PR ran.
+//
+// client may be nil when the caller has not resolved one; the gate then
+// resolves it for the repo. A client or PR fetch failure stops the command
+// (fail closed) and is returned as an error, not a block: the PR state could
+// not be verified, so the outcome is not the command's answer and a durable
+// driver may re-drive it. blocked is true only for a verified merged PR.
+// suppressRetryComments silences the verification-failure comment on durable
+// attempts, where the driver retries and posts the single terminal answer
+// instead; the merged refusal always comments because it is the command's
+// answer.
+//
+// Like enforceOpenPR, this is a safety re-check that bypasses the
+// request-scoped PR-info cache, so a merge landing between discovery and this
+// gate still blocks the rollback.
+func (h *Handler) enforceRollbackPRNotMerged(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, commandName, environment, requestedBy string, suppressRetryComments bool) (blocked bool, err error) {
+	if client == nil {
+		resolved, clientErr := h.clientForRepo(repo, installationID)
+		if clientErr != nil {
+			h.logger.Error("failed to create a GitHub client for the merged-PR rollback gate; stopping the command",
+				"repo", repo, "pr", pr, "environment", environment, "command", commandName, "error", clientErr)
+			h.postRollbackPRStateUnverified(repo, pr, installationID, commandName, environment, requestedBy, suppressRetryComments)
+			return false, fmt.Errorf("merged-PR rollback gate GitHub client %s#%d: %w", repo, pr, clientErr)
+		}
+		client = resolved
+	}
+	prInfo, err := client.FetchPullRequestNoCache(ctx, repo, pr)
+	if err != nil {
+		h.logger.Error("failed to fetch PR state for the merged-PR rollback gate; stopping the command",
+			"repo", repo, "pr", pr, "environment", environment, "command", commandName, "error", err)
+		h.postRollbackPRStateUnverified(repo, pr, installationID, commandName, environment, requestedBy, suppressRetryComments)
+		return false, fmt.Errorf("merged-PR rollback gate fetch PR %s#%d: %w", repo, pr, err)
+	}
+	if !prInfo.Merged {
+		return false, nil
+	}
+	h.logger.Info("rollback command rejected: PR is merged",
+		"repo", repo, "pr", pr, "environment", environment, "command", commandName, "requested_by", requestedBy)
+	h.postComment(repo, pr, installationID, templates.RenderRollbackBlockedMergedPR(environment, requestedBy))
+	return true, nil
+}
+
+// postRollbackPRStateUnverified posts the retryable error for a rollback
+// command whose PR state could not be verified. The raw error can carry
+// internal detail (hosts, headers, newlines) that must not render in PR
+// markdown; operators triage from the log line at the failure site.
+func (h *Handler) postRollbackPRStateUnverified(repo string, pr int, installationID int64, commandName, environment, requestedBy string, suppressRetryComments bool) {
+	if suppressRetryComments {
+		h.logger.Debug("withholding the PR state verification error comment because the durable driver will retry the command",
+			"repo", repo, "pr", pr, "environment", environment, "command", commandName)
+		return
+	}
+	h.postCommandError(repo, pr, installationID, commandName, environment, requestedBy, "Could not verify the pull request state, so the command was blocked. Retry, and see server logs if it persists.")
 }
 
 // isAggregateCheckName reports whether a check name matches this deployment's

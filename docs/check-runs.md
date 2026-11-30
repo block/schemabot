@@ -1537,6 +1537,15 @@ only after `rollback-confirm` starts the rollback apply.
 Rollbacks are not gated by prior environment ordering because they are
 operator-facing controls for emergencies and direct maintenance.
 
+A rollback comment on a pull request that has merged is refused, and so is the
+`rollback-confirm` that follows it. The merge put the change on the base
+branch, so the next plan would propose it again. The refusal says to open a new
+pull request that reverts the change in the schema files and apply from there.
+A pull request closed without merging keeps rollback, as the recovery path for
+an apply the abandoned pull request ran. SchemaBot reads the pull request's
+state from GitHub for this, and if it cannot, it stops the command and asks for
+a retry. The CLI and API rollback are not gated by pull request state.
+
 ### Rollback confirmed
 
 `schemabot rollback-confirm -e <environment>` submits the rollback apply and

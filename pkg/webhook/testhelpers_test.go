@@ -64,10 +64,14 @@ func (f *fakeClientFactory) InstallationIDForRepo(_ context.Context, _ string) (
 
 // setupGitHubServer creates an httptest server and a go-github client pointed at it.
 // Uses go-github's own testing pattern: real client, fake server.
+//
+// A rollback command reads the PR state before it acts, so a test that does
+// not register its own route for PR #1 gets an open PR. A test that registers
+// the route, or needs the read to fail, keeps full control of the response.
 func setupGitHubServer(t *testing.T) (*gh.Client, *http.ServeMux) {
 	t.Helper()
 	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
+	server := httptest.NewServer(defaultOpenPullRequest(mux))
 	t.Cleanup(server.Close)
 
 	client := gh.NewClient(nil)
@@ -75,6 +79,23 @@ func setupGitHubServer(t *testing.T) (*gh.Client, *http.ServeMux) {
 	client.BaseURL, err = url.Parse(server.URL + "/")
 	require.NoError(t, err)
 	return client, mux
+}
+
+// defaultOpenPullRequest serves PR #1 of octocat/hello-world as open when the
+// mux has no route for the request, and leaves every other request to the mux.
+// It consults the mux instead of registering a route, so a test that registers
+// its own pulls/1 handler never collides with the default.
+func defaultOpenPullRequest(mux *http.ServeMux) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/repos/octocat/hello-world/pulls/1" {
+			if _, pattern := mux.Handler(r); pattern == "" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"number":1,"state":"open","merged":false}`))
+				return
+			}
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
 // drainWebhookWorkOnCleanup waits for the handler's detached goSafe goroutines

@@ -699,3 +699,15 @@ func TestRenderRollbackKeepsCountsTheRestAndPointsAtTheSourcePlan(t *testing.T) 
 	assert.Equal(t, maxRollbackKeptListed, strings.Count(rendered, "- the label "))
 	assert.Contains(t, rendered, "- and 3 more, listed in the plan the apply ran: `schemabot list-plans -e staging plan_source`\n")
 }
+
+func TestRenderRollbackBlockedMergedPR(t *testing.T) {
+	rendered := RenderRollbackBlockedMergedPR("staging", "octocat")
+
+	assert.Contains(t, rendered, "## "+glyph.Refused+" Rollback Blocked: PR Is Merged — Staging")
+	assert.Contains(t, rendered, "@octocat")
+	assert.Contains(t, rendered, "so its schema changes are now on the default branch")
+	assert.Contains(t, rendered, "open a new PR that reverts it in the schema files, then apply from there")
+	for line := range strings.SplitSeq(rendered, "\n") {
+		assert.False(t, strings.HasPrefix(strings.ToLower(line), "schemabot"), "a comment line starting with the bot name is read as a command: %q", line)
+	}
+}

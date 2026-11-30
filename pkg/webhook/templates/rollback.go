@@ -274,6 +274,21 @@ type RollbackOfRolloutUnsupportedData struct {
 	Tenant string
 }
 
+// RenderRollbackBlockedMergedPR renders the refusal of a rollback command from
+// a PR that has merged. The merge put the change on the default branch, so
+// rolling the database back from this PR would leave the next plan proposing
+// the change again. What undoes it for good is a new PR that reverts the
+// change in the schema files. The refusal is the command's answer, so it names
+// the remedy and carries no retry hint.
+func RenderRollbackBlockedMergedPR(environment, requestedBy string) string {
+	var sb strings.Builder
+	writeEnvironmentTitle(&sb, glyph.Refused+" Rollback Blocked: PR Is Merged", environment)
+	writeRequesterOrTimestamp(&sb, requestedBy)
+	sb.WriteString("\nThis PR is already merged, so its schema changes are now on the default branch. Rolling back from here would leave the next plan proposing them again.\n\n")
+	sb.WriteString("To undo the change, open a new PR that reverts it in the schema files, then apply from there.\n")
+	return sb.String()
+}
+
 // RenderRollbackOfRolloutUnsupported renders the message posted when a
 // rollback is refused because the apply's environment has more than one
 // target, and rollback is not currently supported for multiple targets. What undoes
