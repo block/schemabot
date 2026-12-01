@@ -844,3 +844,25 @@ func TestApplyCommentShardListingsFitWithinTheLimit(t *testing.T) {
 		assert.Contains(t, body, "CREATE TABLE `events_000`", "the DDL keeps the room the shard lines gave up")
 	})
 }
+
+// A block's fair share of the DDL room is its whole demand when the room
+// holds every block, and otherwise one level shared by every block cut, with
+// the blocks that need less than that level given only what they need.
+func TestFairShareGivesNoBlockLessWhileAnotherLeavesRoomUnused(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		remaining int
+		demands   []int
+		want      int
+	}{
+		{"every demand fits, so the first block keeps the room the others leave", 64_000, []int{40_000, 1_000}, 63_000},
+		{"a short later block leaves the rest to the long first one", 30_000, []int{40_000, 1_000}, 29_000},
+		{"two long blocks split the room equally", 30_000, []int{40_000, 40_000}, 15_000},
+		{"a short first block takes only what it needs", 30_000, []int{1_000, 40_000, 40_000}, 1_000},
+		{"one block takes all the room", 30_000, []int{40_000}, 30_000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, fairShare(tc.remaining, tc.demands))
+		})
+	}
+}

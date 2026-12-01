@@ -3,6 +3,7 @@ package templates
 import (
 	"math"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -32,13 +33,25 @@ const commentBodyLimit = GitHubIssueCommentMaxChars - CommentChromeHeadroom
 // yields this much to them rather than filling the comment on its own.
 const applyCommentAppendReserve = 16384
 
+// lintFitPasses bounds the passes in which the lint sections yield room. The
+// first gives them their size less the overshoot. A section cut to fit keeps
+// its header and its note on what it left out, which a later section cut to
+// nothing still writes, so the second takes that remainder too. The last gives
+// them no room at all, so no finding is ever shown in a comment whose DDL is
+// cut.
+const lintFitPasses = 3
+
 // commentFitPasses bounds the render passes a comment may take to fit under
-// its limit. The first pass offers the DDL every byte the limit allows; when
-// the rest of the comment turns out to need some of that room, the second
-// pass cuts the DDL budget by the overshoot and by the marker of every block
-// the first pass left uncut, so the second pass fits and the third is only a
-// bound.
-const commentFitPasses = 3
+// its limit. The first pass offers the DDL every byte the limit allows and
+// renders every lint finding, splitting the DDL room equally between its
+// blocks. A first pass that fits but cut a block is rendered once more with
+// the room split by what each block needs, so a block is never cut while
+// another holds room it does not use. When the comment is over, the lint sections
+// yield first, for up to lintFitPasses passes. When that still leaves the
+// comment over, the DDL budget is cut by the overshoot and by the marker of
+// every block the earlier pass left uncut, or, when even no DDL would fit, the
+// members listings shrink to counts first, and the last pass is only a bound.
+const commentFitPasses = 4 + lintFitPasses
 
 // ddlTruncatedMarker follows a DDL block that was cut to fit the budget, so an
 // operator knows the statement shown is incomplete and where to look instead.
@@ -136,6 +149,16 @@ type ddlBlockBudget struct {
 	// marker, and no more than that.
 	uncutMarkerBytes int
 
+	// demands is the room each block taken on this pass needs to render
+	// whole, in the order the blocks were taken. knownDemands is what the
+	// previous pass recorded: with it, take splits the room so a block that
+	// needs less than an equal share leaves the rest to the blocks before it
+	// as well as after it. Empty on a comment's first pass.
+	demands      []int
+	knownDemands []int
+	// cut reports whether a block was cut on this pass.
+	cut bool
+
 	// sharedBy lists the environments a section rendered once on behalf of
 	// several is shared by, the first being the one whose plan it renders, so
 	// a pointer marker in it says whose stored plan it names. Empty outside
@@ -156,6 +179,68 @@ type ddlBlockBudget struct {
 	// set on a pass after the rest of the comment alone ran past the limit:
 	// the per-member lines are the part of it that grows with the apply.
 	countsMembersOnly bool
+
+	// lintCapped limits the comment's lint sections to lintRoom bytes between
+	// them. It is set on a pass after a comment rendered with every finding
+	// ran past the limit: findings are advice, and they yield their room to
+	// the DDL the apply runs. Each section may use an equal share of what
+	// remains, as each DDL block may, so a section that needs less leaves the
+	// rest to the sections after it, and every environment keeps findings.
+	lintCapped       bool
+	lintRoom         int
+	lintSectionsLeft int
+	// lintRoomGiven is the lint room the pass started with.
+	lintRoomGiven int
+	// lintSpent is what the lint sections rendered on this pass, and
+	// lintSections how many sections rendered it.
+	lintSpent    int
+	lintSections int
+}
+
+// lintShare returns the room the next lint section may render into.
+func (b *ddlBlockBudget) lintShare() int {
+	if b.lintSectionsLeft <= 1 {
+		return b.lintRoom
+	}
+	return b.lintRoom / b.lintSectionsLeft
+}
+
+// lintCanYield reports whether the comment's lint sections can give up room
+// on another pass: they rendered something, they still have room to give, and
+// they have not used up their passes.
+func lintCanYield(budget *ddlBlockBudget, passes int) bool {
+	if budget.lintSpent == 0 || passes >= lintFitPasses {
+		return false
+	}
+	return !budget.lintCapped || budget.lintRoomGiven > 0
+}
+
+// lintRoomAfter is the room the lint sections get on the next pass of a
+// comment that ran over by over bytes. After a pass that rendered every
+// finding it is what they rendered, less the overshoot. After a pass that
+// already limited them, it is the room that pass gave, less the overshoot: a
+// section cut to nothing still writes its header and its note, so what they
+// rendered can exceed the room they were given. On the last pass the lint
+// sections may yield, they get no room: the DDL is cut next, and the
+// statements an apply runs come before advice about them.
+func lintRoomAfter(budget *ddlBlockBudget, over int, lastPass bool) int {
+	if lastPass {
+		return 0
+	}
+	if !budget.lintCapped {
+		return max(budget.lintSpent-over, 0)
+	}
+	return max(budget.lintRoomGiven-over, 0)
+}
+
+// spendLint charges a rendered lint section against the comment's lint room.
+func (b *ddlBlockBudget) spendLint(size int) {
+	b.lintSpent += size
+	b.lintSections++
+	if b.lintCapped {
+		b.lintRoom = max(b.lintRoom-size, 0)
+		b.lintSectionsLeft = max(b.lintSectionsLeft-1, 0)
+	}
 }
 
 // listsMembers reports whether a table's member listing names its members
@@ -293,6 +378,14 @@ func (b *ddlBlockBudget) writeTruncationMarker(sb *strings.Builder) {
 	marker := b.truncationMarker()
 	sb.WriteString(marker)
 	b.uncutMarkerBytes -= len(marker)
+	b.cut = true
+}
+
+// cutWithRoomUnknown reports whether a block was cut on a pass that split the
+// room equally, not knowing what the blocks after it would need: the room a
+// later block left unused could have held the cut block.
+func (b *ddlBlockBudget) cutWithRoomUnknown() bool {
+	return b.cut && b.knownDemands == nil
 }
 
 // newUnboundedDDLBudget opens a budget no DDL can exhaust, for a render that is
@@ -306,27 +399,48 @@ func newUnboundedDDLBudget(blocks int) *ddlBlockBudget {
 // renderWithinCommentLimit renders a comment so its DDL takes every byte the
 // rest of the comment leaves under GitHub's size cap, less reserve bytes kept
 // for sections the poster appends afterwards. The first pass offers the DDL
-// the whole limit; a comment whose other sections fit alongside is done. When
-// the body overshoots, the DDL budget is cut by the overshoot plus, for every
+// the whole limit, split equally between its blocks; a comment whose other
+// sections fit alongside is done, unless that split cut a block, when the
+// next pass splits the room by what each block needs instead. When
+// the body overshoots and has lint findings, the next pass first gives the
+// lint sections their size less the overshoot, leaving out findings from the
+// end, so a comment whose findings can yield the room keeps all its DDL. When
+// the body still overshoots, the DDL budget is cut by the overshoot plus, for every
 // block not yet carrying a truncation marker, the marker its own section
 // writes, so the next pass fits. When even an empty DDL budget would leave the
 // body over the limit, the next pass instead lists each table's members by
 // their counts alone and offers the DDL the whole limit again, and the pass
 // after it cuts the DDL to whatever room that leaves. The render callback must
-// produce the same non-DDL text and take the same blocks in the same sections
-// on every pass: only the budget it is handed changes.
+// produce the same text outside the DDL and lint sections and take the same
+// blocks in the same sections on every pass: only the budget it is handed
+// changes.
 func renderWithinCommentLimit(blocks, reserve int, render func(*ddlBlockBudget) string) string {
 	limit := commentBodyLimit - reserve
 	ddlLimit := limit
 	countsMembersOnly := false
+	lintCapped, lintRoom, lintSections, lintPasses := false, 0, 0, 0
+	var demands []int
 	var body string
 	for range commentFitPasses {
 		budget := newDDLBlockBudget(blocks, ddlLimit)
+		budget.knownDemands = demands
 		budget.countsMembersOnly = countsMembersOnly
+		budget.lintCapped, budget.lintRoom, budget.lintRoomGiven = lintCapped, lintRoom, lintRoom
+		budget.lintSectionsLeft = lintSections
 		body = render(budget)
+		demands = budget.demands
 		over := len(body) - limit
+		if over <= 0 && budget.cutWithRoomUnknown() {
+			continue
+		}
 		if over <= 0 {
 			return body
+		}
+		if lintCanYield(budget, lintPasses) {
+			lintRoom = lintRoomAfter(budget, over, lintPasses == lintFitPasses-1)
+			lintCapped, lintSections = true, budget.lintSections
+			lintPasses++
+			continue
 		}
 		spent := ddlLimit - budget.remaining
 		next := spent - over - budget.uncutMarkerBytes
@@ -339,12 +453,21 @@ func renderWithinCommentLimit(blocks, reserve int, render func(*ddlBlockBudget) 
 	return body
 }
 
-// take returns the share the next block may render into; the caller reports
-// what the block actually used through spend. The block's own section's
-// marker is reserved until the block writes it, so a later pass that cuts
-// the block has room for exactly that marker.
-func (b *ddlBlockBudget) take() int {
+// take returns the share the next block may render into, given the room it
+// needs to render whole; the caller reports what the block actually used
+// through spend. The block's own section's marker is reserved until the block
+// writes it, so a later pass that cuts the block has room for exactly that
+// marker. When the previous pass recorded what every block needs, the share
+// is the block's fair part of what remains; otherwise it is an equal part.
+func (b *ddlBlockBudget) take(demand int) int {
 	b.uncutMarkerBytes += len(b.truncationMarker())
+	at := len(b.demands)
+	b.demands = append(b.demands, demand)
+	if at < len(b.knownDemands) {
+		b.blocksLeft = max(b.blocksLeft-1, 0)
+		later := b.knownDemands[at+1:]
+		return fairShare(b.remaining, append([]int{demand}, later...))
+	}
 	if b.blocksLeft <= 1 {
 		b.blocksLeft = 0
 		return b.remaining
@@ -352,6 +475,32 @@ func (b *ddlBlockBudget) take() int {
 	share := b.remaining / b.blocksLeft
 	b.blocksLeft--
 	return share
+}
+
+// fairShare returns the room the first of the blocks whose demands are given
+// may take from remaining. The room is split so no block is cut while another
+// holds room it does not use: every block gets its whole demand when the room
+// holds them all, and otherwise each block gets its demand or one level that
+// is the same for every block cut, whichever is less. The first block takes
+// everything the blocks after it are not given, so room a later block will
+// not use is not lost to it.
+func fairShare(remaining int, demands []int) int {
+	level := math.MaxInt
+	room := remaining
+	sorted := slices.Sorted(slices.Values(demands))
+	for i, demand := range sorted {
+		left := len(sorted) - i
+		if demand > room/left {
+			level = room / left
+			break
+		}
+		room -= demand
+	}
+	later := 0
+	for _, demand := range demands[1:] {
+		later += min(demand, level)
+	}
+	return remaining - later
 }
 
 // spend charges a rendered block's size against what remains.
@@ -394,7 +543,7 @@ func writeSQLFencedBlocks(sb *strings.Builder, contents []string, budget *ddlBlo
 // block. A block's callout is charged to the share with it, so a block is
 // shown only with room left for its callout.
 func writeSQLFencedBlocksWithCallouts(sb *strings.Builder, contents, callouts []string, budget *ddlBlockBudget) {
-	share := budget.take()
+	share := budget.take(sectionSize(contents, callouts))
 	spent := 0
 	for i, content := range contents {
 		var callout string
@@ -423,6 +572,23 @@ func writeSQLFencedBlocksWithCallouts(sb *strings.Builder, contents, callouts []
 		}
 	}
 	budget.spend(spent)
+}
+
+// sectionSize is the room the blocks writeSQLFencedBlocksWithCallouts writes
+// for contents and callouts need to render whole: every block, its callout,
+// and the separators between them.
+func sectionSize(contents, callouts []string) int {
+	size := 0
+	for i, content := range contents {
+		if i > 0 {
+			size += len(sqlBlockSeparator)
+		}
+		size += sqlBlockSize(content)
+		if i < len(callouts) {
+			size += len(callouts[i])
+		}
+	}
+	return size
 }
 
 // writeFencedBlock writes content inside a code fence carrying info as its
