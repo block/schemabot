@@ -234,6 +234,7 @@ func addMemberLint(group []templates.LintViolationData, member []*ternv1.LintVio
 				LinterName: v.GetLinter(),
 				Suggestion: v.GetSuggestion(),
 				Context:    v.GetContext(),
+				Namespace:  v.GetNamespace(),
 			})
 			i = len(group) - 1
 		}

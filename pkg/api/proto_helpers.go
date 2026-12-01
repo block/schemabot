@@ -281,6 +281,7 @@ func planResponseFromProto(resp *ternv1.PlanResponse) *apitypes.PlanResponse {
 			FixType:    w.FixType,
 			Suggestion: w.Suggestion,
 			Context:    w.Context,
+			Namespace:  w.Namespace,
 		})
 	}
 

@@ -2390,7 +2390,10 @@ type LintViolation struct {
 	// The linter's structured facts about the finding, such as the values a
 	// column takes across tables. Keys and values are the linter's own; a list
 	// value is joined with commas. Empty when the linter reports none.
-	Context       map[string]string `protobuf:"bytes,8,rep,name=context,proto3" json:"context,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	Context map[string]string `protobuf:"bytes,8,rep,name=context,proto3" json:"context,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// The MySQL schema, Vitess keyspace, or Postgres schema the finding was
+	// raised in, set when the plan covers more than one.
+	Namespace     string `protobuf:"bytes,9,opt,name=namespace,proto3" json:"namespace,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2479,6 +2482,13 @@ func (x *LintViolation) GetContext() map[string]string {
 		return x.Context
 	}
 	return nil
+}
+
+func (x *LintViolation) GetNamespace() string {
+	if x != nil {
+		return x.Namespace
+	}
+	return ""
 }
 
 // ExistingCopy is unfinished work an earlier schema change left on the target
@@ -6410,7 +6420,7 @@ const file_tern_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a@\n" +
 	"\x12OriginalFilesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xc1\x02\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xdf\x02\n" +
 	"\rLintViolation\x12\x18\n" +
 	"\amessage\x18\x01 \x01(\tR\amessage\x12\x14\n" +
 	"\x05table\x18\x02 \x01(\tR\x05table\x12\x16\n" +
@@ -6421,7 +6431,8 @@ const file_tern_proto_rawDesc = "" +
 	"\n" +
 	"suggestion\x18\a \x01(\tR\n" +
 	"suggestion\x12=\n" +
-	"\acontext\x18\b \x03(\v2#.tern.v1.LintViolation.ContextEntryR\acontext\x1a:\n" +
+	"\acontext\x18\b \x03(\v2#.tern.v1.LintViolation.ContextEntryR\acontext\x12\x1c\n" +
+	"\tnamespace\x18\t \x01(\tR\tnamespace\x1a:\n" +
 	"\fContextEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xd7\x01\n" +

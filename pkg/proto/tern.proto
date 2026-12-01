@@ -847,6 +847,9 @@ message LintViolation {
   // column takes across tables. Keys and values are the linter's own; a list
   // value is joined with commas. Empty when the linter reports none.
   map<string, string> context = 8;
+  // The MySQL schema, Vitess keyspace, or Postgres schema the finding was
+  // raised in, set when the plan covers more than one.
+  string namespace = 9;
 }
 
 // ExistingCopy is unfinished work an earlier schema change left on the target

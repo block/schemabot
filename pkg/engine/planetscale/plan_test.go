@@ -91,6 +91,8 @@ func TestPlan_ReportsKeyspaceLintViolations(t *testing.T) {
 		Suggestion: `Change column "id" to a supported column type ("BIGINT", "BINARY", "VARBINARY")`,
 		// The linter's structured facts about the finding, carried as strings.
 		Context: map[string]string{"current_type": "int"},
+		// The keyspace the finding was raised in.
+		Namespace: "commerce",
 	}}, result.LintViolations)
 }
 

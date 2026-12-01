@@ -2038,6 +2038,7 @@ func buildPlanCommentData(schema *ghclient.SchemaRequestResult, planResp *apityp
 			LinterName: w.Linter,
 			Suggestion: w.Suggestion,
 			Context:    w.Context,
+			Namespace:  w.Namespace,
 		})
 	}
 

@@ -547,11 +547,12 @@ func foldLintTies(warnings []apitypes.LintViolationResponse) []lintFinding {
 	return presentation.FoldLintTies(findings,
 		func(f lintFinding) presentation.LintTieFacts {
 			return presentation.LintTieFacts{
-				Linter:  f.Linter,
-				Table:   f.Table,
-				Column:  f.Column,
-				Context: f.Context,
-				Scope:   strings.Join(f.Targets, ","),
+				Linter:    f.Linter,
+				Table:     f.Table,
+				Column:    f.Column,
+				Context:   f.Context,
+				Namespace: f.Namespace,
+				Scope:     strings.Join(f.Targets, ","),
 			}
 		},
 		func(f lintFinding, values []presentation.LintTieValue) lintFinding {

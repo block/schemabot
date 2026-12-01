@@ -168,6 +168,7 @@ func (e *Engine) Plan(ctx context.Context, req *engine.PlanRequest) (*engine.Pla
 			continue
 		}
 		for _, v := range r.violations {
+			v.Namespace = ks
 			key := v.Table + "\x00" + v.Message
 			if !seenLint[key] {
 				seenLint[key] = true

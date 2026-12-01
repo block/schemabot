@@ -47,6 +47,9 @@ type LintViolationData struct {
 	// Context holds the linter's structured facts about the finding, which
 	// is how the section recognizes the findings of a cross-table tie.
 	Context map[string]string
+	// Namespace is the MySQL schema, Vitess keyspace, or Postgres schema the
+	// finding was raised in, set when the plan covers more than one.
+	Namespace string
 	// TieValues lists, for a finding that stands for a whole cross-table tie,
 	// each value the column takes with the tables that take it. The section
 	// sets it when it folds a tie; it is empty otherwise.
@@ -60,11 +63,12 @@ func foldLintTies(warnings []LintViolationData) []LintViolationData {
 	return presentation.FoldLintTies(warnings,
 		func(w LintViolationData) presentation.LintTieFacts {
 			return presentation.LintTieFacts{
-				Linter:  w.LinterName,
-				Table:   w.Table,
-				Column:  w.Column,
-				Context: w.Context,
-				Scope:   fmt.Sprintf("%d:%s", w.TotalTargets, strings.Join(w.Targets, ",")),
+				Linter:    w.LinterName,
+				Table:     w.Table,
+				Column:    w.Column,
+				Context:   w.Context,
+				Namespace: w.Namespace,
+				Scope:     fmt.Sprintf("%d:%s", w.TotalTargets, strings.Join(w.Targets, ",")),
 			}
 		},
 		func(w LintViolationData, values []presentation.LintTieValue) LintViolationData {
@@ -4457,6 +4461,7 @@ func targetLint(drift *DeploymentDriftData) []LintViolationData {
 					CanAutoFix: f.CanAutoFix,
 					Suggestion: f.Suggestion,
 					Context:    f.Context,
+					Namespace:  f.Namespace,
 				})
 				raisers = append(raisers, nil)
 				i = len(merged) - 1
@@ -4504,7 +4509,7 @@ func raisedByEveryTargetWithWork(groups []DeploymentPlanGroup, raisers []string)
 }
 
 func sameLintFinding(a, b LintViolationData) bool {
-	return a.Table == b.Table && a.Message == b.Message
+	return a.Namespace == b.Namespace && a.Table == b.Table && a.Message == b.Message
 }
 
 // groupLintWarningsByTable groups warnings by table in first-appearance order,

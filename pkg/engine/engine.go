@@ -867,6 +867,11 @@ type LintViolation struct {
 	// the values a column takes across tables, keyed by the linter's own
 	// names. A list value is joined with commas. Nil when it reports none.
 	Context map[string]string
+	// Namespace is the MySQL schema, Vitess keyspace, or Postgres schema the
+	// finding was raised in, set when a plan covers more than one. A linter
+	// compares tables only within one namespace, so findings from different
+	// namespaces never describe the same tables.
+	Namespace string
 }
 
 // TableSizeProbeTimeout bounds the plan-time table-size statistics probe.

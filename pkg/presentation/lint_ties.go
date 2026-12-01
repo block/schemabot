@@ -12,6 +12,10 @@ type LintTieFacts struct {
 	Table   string
 	Column  string
 	Context map[string]string
+	// Namespace is the schema or keyspace the finding was raised in. A
+	// linter compares tables only within one, so findings fold only with
+	// findings from the same namespace.
+	Namespace string
 	// Scope names the targets that raised the finding. Findings fold only
 	// with findings raised by the same targets, so a folded finding never
 	// claims a table for a target that did not report it.
@@ -105,7 +109,9 @@ func lintTieKey(f LintTieFacts) (key, value string, ok bool) {
 	if value == "" || conflicting == "" {
 		return "", "", false
 	}
-	return strings.Join([]string{f.Linter, f.Context["rule"], f.Column, conflicting, f.Scope}, "\x00"), value, true
+	// The linter groups columns by name without regard to case, so the key
+	// does too.
+	return strings.Join([]string{f.Linter, f.Context["rule"], strings.ToLower(f.Column), conflicting, f.Namespace, f.Scope}, "\x00"), value, true
 }
 
 // LintTieSentence says which tables take each value of a folded tie, in plain

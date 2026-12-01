@@ -2256,6 +2256,9 @@ type LintViolationResponse struct {
 	// the linter's own names, such as the values a column takes across
 	// tables. A list value is joined with commas.
 	Context map[string]string `json:"context,omitempty"`
+	// Namespace is the MySQL schema, Vitess keyspace, or Postgres schema the
+	// finding was raised in, set when the plan covers more than one.
+	Namespace string `json:"namespace,omitempty"`
 	// Targets names the rollout members that raised the finding, set only in
 	// a rollout's lint results when some members with changes did not.
 	Targets []string `json:"targets,omitempty"`

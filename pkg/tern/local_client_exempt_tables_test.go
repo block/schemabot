@@ -24,6 +24,8 @@ type exemptTablesEngine struct {
 	// unmatched is the drop_tables entries each namespace reports naming no
 	// live table.
 	unmatched map[string][]string
+	// lint is the lint findings each namespace's plan raises.
+	lint map[string][]engine.LintViolation
 }
 
 func (e exemptTablesEngine) Name() string { return "postgres" }
@@ -35,6 +37,7 @@ func (e exemptTablesEngine) Plan(_ context.Context, req *engine.PlanRequest) (*e
 		Changes:             e.changes,
 		ExemptTables:        e.exempt[req.Database],
 		UnmatchedDropTables: e.unmatched[req.Database],
+		LintViolations:      e.lint[req.Database],
 	}, nil
 }
 
@@ -159,6 +162,35 @@ func TestPlanMySQLNamespacesKeepsEveryNamespacesExemptTables(t *testing.T) {
 	require.Len(t, result.ExemptTables, 2, "every namespace that exempted a table is disclosed")
 	assert.Equal(t, archiveExempt("orders", "line_items_archive_2024"), result.ExemptTables[0])
 	assert.Equal(t, archiveExempt("payments", "charges_archive_2023", "charges_archive_2024"), result.ExemptTables[1])
+}
+
+// A multi-namespace plan tags each lint finding with the namespace that
+// raised it. A linter compares tables only within one namespace, so the plan
+// comment and the CLI need the tag to keep two namespaces' findings about
+// same-named tables apart.
+func TestPlanMySQLNamespacesTagsEachLintFindingWithItsNamespace(t *testing.T) {
+	client := &LocalClient{config: LocalConfig{
+		Database:  "commerce",
+		Type:      storage.DatabaseTypeMySQL,
+		TargetDSN: "root:pass@tcp(127.0.0.1:3306)/commerce",
+	}}
+	finding := engine.LintViolation{Table: "users", Column: "email", Linter: "type_pedantic", Message: `Column "email" in table "users" uses collation "utf8mb4_bin"`, Severity: "warning"}
+	eng := exemptTablesEngine{lint: map[string][]engine.LintViolation{
+		"orders":   {finding},
+		"payments": {finding},
+	}}
+
+	result, err := client.planMySQLNamespacesWithEngine(t.Context(), eng, &ternv1.PlanRequest{}, schema.SchemaFiles{
+		"payments": {Files: map[string]string{"users.sql": "CREATE TABLE `users` (`id` int)"}},
+		"orders":   {Files: map[string]string{"users.sql": "CREATE TABLE `users` (`id` int)"}},
+	})
+	require.NoError(t, err)
+
+	require.Len(t, result.LintViolations, 2, "each namespace's finding is kept")
+	assert.Equal(t, "orders", result.LintViolations[0].Namespace)
+	assert.Equal(t, "users", result.LintViolations[0].Table)
+	assert.Equal(t, "payments", result.LintViolations[1].Namespace)
+	assert.Equal(t, "users", result.LintViolations[1].Table)
 }
 
 // A drop_tables entry that names no live table plans nothing, so a clean plan

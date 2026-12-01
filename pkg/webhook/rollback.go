@@ -481,6 +481,7 @@ func (h *Handler) rollbackCommentData(database, dbType, environment, sourceApply
 			LinterName: w.Linter,
 			Suggestion: w.Suggestion,
 			Context:    w.Context,
+			Namespace:  w.Namespace,
 		})
 	}
 	commentData.Errors = planResp.Errors

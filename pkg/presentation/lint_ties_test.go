@@ -10,6 +10,7 @@ type tieFinding struct {
 	table, column, message string
 	context                map[string]string
 	targets                string
+	namespace              string
 	values                 []LintTieValue
 }
 
@@ -29,7 +30,7 @@ func collationTie(table, collation string) tieFinding {
 func foldTies(findings []tieFinding) []tieFinding {
 	return FoldLintTies(findings,
 		func(f tieFinding) LintTieFacts {
-			return LintTieFacts{Linter: "type_pedantic", Table: f.table, Column: f.column, Context: f.context, Scope: f.targets}
+			return LintTieFacts{Linter: "type_pedantic", Table: f.table, Column: f.column, Context: f.context, Namespace: f.namespace, Scope: f.targets}
 		},
 		func(f tieFinding, values []LintTieValue) tieFinding {
 			f.values = values
@@ -62,6 +63,54 @@ func TestFoldLintTiesFoldsATieIntoItsFirstFinding(t *testing.T) {
 	}, folded[0].values)
 	assert.Empty(t, folded[1].values, "a finding of another rule passes through")
 	assert.Empty(t, folded[2].values, "a majority finding says what to change for its own table, so it never folds")
+}
+
+// A linter compares tables only within one schema or keyspace, so a plan
+// that covers two reports each one's tie on its own. The fold keeps them
+// apart, and each folded finding names only its own namespace's tables with
+// the collation they use there.
+func TestFoldLintTiesKeepsNamespacesApart(t *testing.T) {
+	in := func(namespace, table, collation string) tieFinding {
+		f := collationTie(table, collation)
+		f.namespace = namespace
+		return f
+	}
+
+	folded := foldTies([]tieFinding{
+		in("north", "users", "utf8mb4_bin"),
+		in("north", "orders", "utf8mb4_general_ci"),
+		in("south", "users", "utf8mb4_general_ci"),
+		in("south", "orders", "utf8mb4_bin"),
+	})
+
+	assert.Len(t, folded, 2)
+	assert.Equal(t, "north", folded[0].namespace)
+	assert.Equal(t, []LintTieValue{
+		{Value: "utf8mb4_bin", Tables: []string{"users"}},
+		{Value: "utf8mb4_general_ci", Tables: []string{"orders"}},
+	}, folded[0].values)
+	assert.Equal(t, "south", folded[1].namespace)
+	assert.Equal(t, []LintTieValue{
+		{Value: "utf8mb4_bin", Tables: []string{"orders"}},
+		{Value: "utf8mb4_general_ci", Tables: []string{"users"}},
+	}, folded[1].values)
+}
+
+// The linter treats column names that differ only in case as one column, so
+// a tie between `Email` in one table and `email` in another folds into one
+// finding, which keeps the first finding's spelling.
+func TestFoldLintTiesIgnoresTheCaseOfTheColumnName(t *testing.T) {
+	upper := collationTie("users", "utf8mb4_bin")
+	upper.column = "Email"
+
+	folded := foldTies([]tieFinding{upper, collationTie("orders", "utf8mb4_general_ci")})
+
+	assert.Len(t, folded, 1)
+	assert.Equal(t, "Email", folded[0].column)
+	assert.Equal(t, []LintTieValue{
+		{Value: "utf8mb4_bin", Tables: []string{"users"}},
+		{Value: "utf8mb4_general_ci", Tables: []string{"orders"}},
+	}, folded[0].values)
 }
 
 // Findings fold only with findings raised by the same targets, so a folded
