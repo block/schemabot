@@ -21,7 +21,7 @@ func TestPreviewPlanDisclosuresSelectIndividually(t *testing.T) {
 		{templates.PreviewCommentPlanExemptTables, "kept because their names mark them as archives"},
 		{templates.PreviewCommentPlanRollbackBlockers, "- `orders`: foreign keys are not supported in desired row security"},
 		{templates.PreviewCommentPlanUnmanagedSchema, "- `services/inventory/schema` declares database `inventory`"},
-		{templates.PreviewCommentPlanIgnoreTables, "excluded from this plan by `ignore_tables`: `flyway_schema_history`"},
+		{templates.PreviewCommentPlanIgnoreTables, "excluded by `ignore_tables`: `flyway_schema_history`"},
 		{templates.PreviewCommentPlanDropTables, "DROP TABLE `_events_old`;"},
 		{templates.PreviewCommentPlanDropTablesUnmatched, "`drop_tables` entry `_events_olds` names no table on the target"},
 		{templates.PreviewCommentPlanWhoCanApply, "- Operators: `acme/testapp-operators`"},

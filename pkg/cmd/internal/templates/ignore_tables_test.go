@@ -20,7 +20,7 @@ func TestWriteExemptTablesNamesTheConfigKey(t *testing.T) {
 			Reason:    apitypes.ExemptReasonIgnoreTables,
 		}})
 	})
-	assert.Contains(t, output, "Tables in app excluded from this plan by ignore_tables: flyway_schema_history, legacy_audit_log")
+	assert.Contains(t, output, "Tables in app excluded by ignore_tables: flyway_schema_history, legacy_audit_log")
 }
 
 // The CLI names the same first tables the PR comment does and counts the
@@ -41,7 +41,7 @@ func TestWriteExemptTablesCountsTablesPastTheListLimit(t *testing.T) {
 // whatever the reason, so a reader who sees both is never told two stories.
 func TestExemptTablesReasonReadsTheSameOnBothSurfaces(t *testing.T) {
 	for _, tc := range []struct{ reason, cli, pr string }{
-		{reason: engine.ExemptReasonIgnoreTables, cli: "excluded from this plan by ignore_tables", pr: "excluded from this plan by `ignore_tables`"},
+		{reason: engine.ExemptReasonIgnoreTables, cli: "excluded by ignore_tables", pr: "excluded by `ignore_tables`"},
 		{reason: engine.ExemptReasonLeadingUnderscore, cli: "skipped for their leading underscore", pr: "skipped for their leading underscore"},
 		{reason: engine.ExemptReasonArchiveNaming, cli: "kept because their names mark them as archives", pr: "kept because their names mark them as archives"},
 	} {

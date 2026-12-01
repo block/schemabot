@@ -213,7 +213,7 @@ func TestRenderPlanComment_ManyExemptTablesCollapse(t *testing.T) {
 	out := RenderPlanComment(data)
 
 	assert.Contains(t, out, fmt.Sprintf(
-		"<summary>ℹ️ %d tables in <code>app</code> excluded from this plan by <code>ignore_tables</code></summary>", len(tables)))
+		"<summary>ℹ️ %d tables in <code>app</code> excluded by <code>ignore_tables</code></summary>", len(tables)))
 	for _, name := range tables {
 		assert.Contains(t, out, "`"+name+"`")
 	}
@@ -238,7 +238,7 @@ func TestRenderPlanComment_ExemptTablesAtLimitStayInline(t *testing.T) {
 	data.ExemptTables = []ExemptTablesData{{Namespace: "app", Tables: exemptTableNames(exemptTablesInlineLimit), Reason: "ignore_tables"}}
 	out := RenderPlanComment(data)
 
-	assert.Contains(t, out, "ℹ️ Tables in `app` excluded from this plan by `ignore_tables`: `events_2026_01`")
+	assert.Contains(t, out, "ℹ️ Tables in `app` excluded by `ignore_tables`: `events_2026_01`")
 	assert.NotContains(t, out, "tables in (ignore_tables)</summary>")
 }
 
@@ -271,7 +271,7 @@ func TestRenderMultiEnvPlanComment_ManyExemptTablesCollapsePerEnv(t *testing.T) 
 		Plans: map[string]*PlanCommentData{"staging": &staging, "production": &production},
 	})
 
-	assert.Contains(t, out, "<summary>ℹ️ <b>Staging</b>: 7 tables in <code>app</code> excluded from this plan by <code>ignore_tables</code></summary>")
+	assert.Contains(t, out, "<summary>ℹ️ <b>Staging</b>: 7 tables in <code>app</code> excluded by <code>ignore_tables</code></summary>")
 	assert.Contains(t, out, "ℹ️ **Production**: tables in `app`")
 }
 

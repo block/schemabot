@@ -738,7 +738,7 @@ schemabot apply -e staging
 
 ✅ **No schema changes detected**
 
-ℹ️ Tables in `testapp` excluded from this plan by `ignore_tables`: `flyway_schema_history`
+ℹ️ Tables in `testapp` excluded by `ignore_tables`: `flyway_schema_history`
 
 ℹ️ Tables in `testapp` skipped for their leading underscore: `_orders_old`, `_users_old`
 

@@ -12,7 +12,7 @@ import (
 // so a disclosure never repeats the reason it already gave. A reason that
 // names a setting leaves the setting for the surface to format as code.
 func TestExemptTablesCause(t *testing.T) {
-	assert.Equal(t, ExemptCause{Text: "excluded from this plan by", Setting: "ignore_tables"},
+	assert.Equal(t, ExemptCause{Text: "excluded by", Setting: "ignore_tables"},
 		ExemptTablesCause(engine.ExemptReasonIgnoreTables))
 	assert.Equal(t, ExemptCause{Text: "skipped for their leading underscore"},
 		ExemptTablesCause(engine.ExemptReasonLeadingUnderscore))

@@ -39,7 +39,7 @@ type ExemptCause struct {
 func ExemptTablesCause(reason string) ExemptCause {
 	switch reason {
 	case engine.ExemptReasonIgnoreTables:
-		return ExemptCause{Text: "excluded from this plan by", Setting: "ignore_tables"}
+		return ExemptCause{Text: "excluded by", Setting: "ignore_tables"}
 	case engine.ExemptReasonLeadingUnderscore:
 		return ExemptCause{Text: "skipped for their leading underscore"}
 	case engine.ExemptReasonArchiveNaming:
