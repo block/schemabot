@@ -152,3 +152,95 @@ func TestEngineApplyNewObjectSetRefusedWhenATableAppears(t *testing.T) {
 	assert.False(t, typeExists(t, db, "order_status"), "the type was never created")
 	assert.False(t, relationExists(t, db, "orders"), "orders was never created")
 }
+
+// planSetAgainst plans files for namespace public against a fresh database
+// seeded with the given SQL.
+func planSetAgainst(t *testing.T, database, seed string, files map[string]string) (string, *sql.DB, *Engine, *engine.PlanResult, error) {
+	t.Helper()
+	dsn, db := testutil.StartPostgres(t, database)
+	if seed != "" {
+		_, err := db.ExecContext(t.Context(), seed)
+		require.NoError(t, err)
+	}
+	eng := New()
+	plan, err := eng.Plan(t.Context(), &engine.PlanRequest{
+		Database:    database,
+		SchemaFiles: schema.SchemaFiles{"public": {Files: files}},
+		Credentials: &engine.Credentials{DSN: dsn},
+	})
+	return dsn, db, eng, plan, err
+}
+
+// Two new tables share a new type, and only orders references a live table.
+// pg-sprite runs the tables that reference a live table last, so the plan
+// lists refunds before orders and the apply runs exactly that sequence.
+func TestEnginePlanListsASetInTheOrderTheApplyRunsIt(t *testing.T) {
+	files := map[string]string{
+		"order_status.sql": `CREATE TYPE order_status AS ENUM ('new', 'shipped');`,
+		"customers.sql":    `CREATE TABLE customers (id bigint PRIMARY KEY);`,
+		"orders.sql": `CREATE TABLE orders (
+    id bigint PRIMARY KEY,
+    customer_id bigint NOT NULL REFERENCES customers (id),
+    status order_status NOT NULL
+);`,
+		"refunds.sql": `CREATE TABLE refunds (
+    id bigint PRIMARY KEY,
+    order_status order_status NOT NULL
+);`,
+	}
+	dsn, db, eng, plan, err := planSetAgainst(t, "plan_new_object_set_order_test",
+		`CREATE TABLE public.customers (id bigint PRIMARY KEY)`, files)
+	require.NoError(t, err)
+
+	set := combinedChange(t, plan)
+	assert.Equal(t, "refunds", set.Table, "the set is named after the table that runs first")
+	parser, err := ddl.ParserForDialect(schema.DialectPostgres)
+	require.NoError(t, err)
+	parsed, err := ddl.ParseNewObjectSet(parser, set.DDL)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"refunds", "orders"}, parsed.Tables)
+
+	outcomes := applyPlannedSteps(t, eng, dsn, plan)
+	require.Len(t, outcomes, 1)
+	assert.Equal(t, engine.StateCompleted, outcomes[0].State, outcomes[0].ErrorMessage)
+	assert.True(t, typeExists(t, db, "order_status"))
+	assert.True(t, relationExists(t, db, "orders"))
+	assert.True(t, relationExists(t, db, "refunds"))
+}
+
+// Two new tables that share a new type each declare an index named
+// shared_idx. pg-sprite would refuse the set at apply, so the plan refuses it
+// and names the rename that fixes it.
+func TestEnginePlanRefusesASetWhoseTablesClaimOneName(t *testing.T) {
+	files := map[string]string{
+		"order_status.sql": `CREATE TYPE order_status AS ENUM ('new', 'shipped');`,
+		"orders.sql": ordersTableFile + `
+CREATE INDEX shared_idx ON orders (status);`,
+		"refunds.sql": `CREATE TABLE refunds (
+    id bigint PRIMARY KEY,
+    order_status order_status NOT NULL
+);
+CREATE INDEX shared_idx ON refunds (order_status);`,
+	}
+	_, _, _, _, err := planSetAgainst(t, "plan_new_object_set_dup_test", "", files)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "shared_idx")
+	assert.Contains(t, err.Error(), "Rename the object in one of the files")
+}
+
+// order_status appears on the target after a set named after orders was
+// planned. The apply refuses before running anything and names the type that
+// was taken, not the table the set is stored under.
+func TestEngineApplyNewObjectSetNamesTheTypeThatAppeared(t *testing.T) {
+	dsn, db, eng, plan := planNewObjectSet(t, "apply_new_object_set_type_taken_test")
+	_, err := db.ExecContext(t.Context(), `CREATE TYPE public.order_status AS ENUM ('new')`)
+	require.NoError(t, err)
+
+	set := combinedChange(t, plan)
+	outcomes := applyPlannedSteps(t, eng, dsn, &engine.PlanResult{Changes: []engine.SchemaChange{{Namespace: "public", TableChanges: []engine.TableChange{set}}}})
+	require.Len(t, outcomes, 1)
+	assert.Equal(t, engine.StateFailed, outcomes[0].State)
+	assert.Contains(t, outcomes[0].ErrorMessage, "order_status")
+	assert.NotContains(t, outcomes[0].ErrorMessage, "enum type `orders`")
+	assert.False(t, relationExists(t, db, "orders"), "orders was never created")
+}

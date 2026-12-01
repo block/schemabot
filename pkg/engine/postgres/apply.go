@@ -1836,6 +1836,14 @@ func refusalForCause(err error, table string) *refusal {
 	if errors.Is(err, executor.ErrCreateOwnerUnverified) {
 		return createOwnerUnverifiedRefusal(table)
 	}
+	// A set of new objects pg-sprite would now run in another order than
+	// the plan shows is refused before any DDL, so nothing was created and
+	// only a re-plan shows the order it runs in.
+	if errors.Is(err, executor.ErrCreateSetPlanChanged) {
+		return &refusal{reason: "planned-object-drift",
+			cause:  fmt.Sprintf("the set of new objects named after %s would run in another order than the plan shows", quotedTable(table)),
+			remedy: replanRemedy}
+	}
 	if errors.Is(err, preflight.ErrTableNotFound) {
 		return tableNotFoundRefusal(table)
 	}

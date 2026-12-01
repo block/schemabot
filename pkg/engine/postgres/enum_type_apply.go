@@ -133,6 +133,9 @@ type enumTypeError struct {
 	create   bool
 	label    string
 	neighbor string
+	// typeName names the type when the change is named after something
+	// else, such as a set of new objects named after its first table.
+	typeName string
 	err      error
 }
 
@@ -148,6 +151,9 @@ func enumTypeRefusal(err error, typeName string) *refusal {
 	var enumErr *enumTypeError
 	if !errors.As(err, &enumErr) {
 		return nil
+	}
+	if enumErr.typeName != "" {
+		typeName = enumErr.typeName
 	}
 	var privilegeErr *preflight.PrivilegeError
 	if errors.As(err, &privilegeErr) {

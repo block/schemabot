@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 
 	"github.com/block/pg-sprite/pkg/executor"
@@ -107,7 +108,8 @@ func executeNewObjectSet(ctx context.Context, pool *pgxpool.Pool, change nativeA
 		}
 		absent, err := preflight.CheckTypeAbsent(ctx, pool, role.Schema(), st.EnumType().Name)
 		if err != nil {
-			return &enumTypeError{create: true, err: fmt.Errorf("verify enum type %q.%q is absent: %w", change.namespace, st.EnumType().Name, err)}
+			return &enumTypeError{create: true, typeName: st.EnumType().Name,
+				err: fmt.Errorf("verify enum type %q.%q is absent: %w", change.namespace, st.EnumType().Name, err)}
 		}
 		set.Types = append(set.Types, executor.CreateSetType{Absent: absent, Statement: st})
 	}
@@ -123,16 +125,46 @@ func executeNewObjectSet(ctx context.Context, pool *pgxpool.Pool, change nativeA
 		}
 		set.Tables = append(set.Tables, executor.CreateSetTable{Absent: absent, Desired: desired})
 	}
+	reviewed, err := reviewedNewObjectSetStatements(change.namespace, set, parsed.Tables)
+	if err != nil {
+		return fmt.Errorf("create the new objects with table %q: %w", change.table, err)
+	}
 	// The set waits outside the lock queue on the live tables its foreign
 	// keys reference, then runs one transaction, so a cancel during that
-	// wait ends the apply with nothing created.
+	// wait ends the apply with nothing created. pg-sprite compares the
+	// sequence it would run with the reviewed one before any DDL.
 	change.markSingleTransactionStep()
-	if _, err := executor.ExecuteCreateSetWithProgress(ctx, pool, set, executor.Budget{
+	if _, err := executor.ExecuteReviewedCreateSetWithProgress(ctx, pool, set, reviewed, executor.Budget{
 		LockTimeout: optimisticLockTimeout, StatementTimeout: optimisticStatementLimit,
 	}, executor.DefaultRetryPolicy(), tracker); err != nil {
 		return fmt.Errorf("create enum types %v and tables %v in PostgreSQL schema %q in one transaction: %w", parsed.Types, parsed.Tables, change.namespace, err)
 	}
 	return nil
+}
+
+// reviewedNewObjectSetStatements returns the statements set runs, in the
+// order the plan showed them. The plan lists the tables in the order
+// pg-sprite runs them, so a set whose tables pg-sprite would now run in
+// another order is refused before any DDL rather than run in an order no one
+// reviewed.
+func reviewedNewObjectSetStatements(namespace string, set executor.CreateSet, reviewedTables []string) ([]string, error) {
+	types := make([]pgstatement.Statement, 0, len(set.Types))
+	for _, typ := range set.Types {
+		types = append(types, typ.Statement)
+	}
+	tables := make([]pgstatement.DesiredSchema, 0, len(set.Tables))
+	for _, table := range set.Tables {
+		tables = append(tables, table.Desired)
+	}
+	planned, err := executor.PlanCreateSet(namespace, types, tables)
+	if err != nil {
+		return nil, fmt.Errorf("order the set of new objects in schema %q: %w", namespace, err)
+	}
+	if !slices.Equal(planned.Tables, reviewedTables) {
+		return nil, fmt.Errorf("%w: the set creates its tables in the order %v, not the reviewed %v",
+			executor.ErrCreateSetPlanChanged, planned.Tables, reviewedTables)
+	}
+	return planned.Statements, nil
 }
 
 // plannedDesiredTable reads one planned table's statements back into the
