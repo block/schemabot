@@ -526,3 +526,23 @@ func TestAddedEnumLabelLiteral(t *testing.T) {
 	_, err = AddedEnumLabelLiteral("ALTER TYPE app.mood ADD VALUE")
 	require.ErrorContains(t, err, "parse enum label addition")
 }
+
+// A retained label's warning spells the label and the type exactly as SQL
+// would, a semicolon included, so the operator stops writing the value the
+// rows actually hold. A label that does not print renders as an escape
+// string, so the warning stays on one line.
+func TestEnumLabelKeptWarningsSpellTheLabelAndTypeAsWritten(t *testing.T) {
+	report := pgplan.Report{Type: "review; state", Advisories: []schemadiff.Advisory{
+		{Kind: schemadiff.AdvisoryEnumLabelKept, Label: "in; review"},
+		{Kind: schemadiff.AdvisoryEnumLabelKept, Label: "line\nbreak"},
+	}}
+	warnings := enumLabelKeptWarnings("app", "public", report)
+	require.Len(t, warnings, 2)
+	assert.Equal(t, `PostgreSQL cannot drop an enum label, so label 'in; review' stays on enum type "review; state", and rows can still hold it. Remove it from any code that still writes it`, warnings[0].Message)
+	assert.Equal(t, `PostgreSQL cannot drop an enum label, so label E'line\nbreak' stays on enum type "review; state", and rows can still hold it. Remove it from any code that still writes it`, warnings[1].Message)
+	for _, w := range warnings {
+		assert.Equal(t, "review; state", w.Table)
+		assert.Equal(t, linterEnumLabelKept, w.Linter)
+		assert.Equal(t, "warning", w.Severity)
+	}
+}

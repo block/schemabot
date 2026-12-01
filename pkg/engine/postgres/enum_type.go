@@ -85,7 +85,7 @@ func enumLabelKeptWarnings(database, namespace string, report pgplan.Report) []e
 			Linter:   linterEnumLabelKept,
 			Severity: "warning",
 			Message: fmt.Sprintf("PostgreSQL cannot drop an enum label, so label %s stays on enum type %s, and rows can still hold it. Remove it from any code that still writes it",
-				oneFinding(enumLabelLiteral(advisory.Label)), findingName(report.Type)),
+				enumLabelLiteral(advisory.Label), quoteName(report.Type)),
 		})
 	}
 	return warnings
