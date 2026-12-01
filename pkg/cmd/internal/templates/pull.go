@@ -369,6 +369,12 @@ func writePulledLint(violations []*apitypes.LintViolationResponse) {
 			line += v.Table + ": "
 		}
 		writeCommented(line + v.Message)
+		// The linter's advice, indented under the finding it belongs to.
+		// Every line is prefixed, so advice that wraps stays commented and
+		// the output remains valid SQL.
+		if v.Suggestion != "" {
+			writeCommentedAt("--     ", v.Suggestion)
+		}
 	}
 }
 
@@ -523,11 +529,18 @@ func jsonKeyFollows(doc string, end int) bool {
 // contract of the DDL rendering. A bare carriage return ends a SQL comment
 // too, so it starts a new commented line rather than passing through.
 func writeCommented(content string) {
+	writeCommentedAt("--   ", content)
+}
+
+// writeCommentedAt is writeCommented with the comment prefix chosen by the
+// caller, for text that nests under a line already written, such as a lint
+// finding's advice under the finding itself.
+func writeCommentedAt(prefix, content string) {
 	content = strings.ReplaceAll(content, "\r\n", "\n")
 	content = strings.ReplaceAll(content, "\r", "\n")
 	content = strings.TrimRight(content, "\n")
 	for line := range strings.SplitSeq(content, "\n") {
-		fmt.Println("--   " + line)
+		fmt.Println(prefix + line)
 	}
 }
 
