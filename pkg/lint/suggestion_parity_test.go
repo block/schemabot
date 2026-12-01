@@ -4,7 +4,11 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"go/types"
+	"os"
+	"sort"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -84,57 +88,96 @@ func TestSuggestionParityAcrossEngines(t *testing.T) {
 }
 
 // postgresReportedRules returns every rule name the PostgreSQL audit can put
-// on a finding: the value of each Linter field set in a composite literal in
-// postgres.go. A value it cannot resolve to a string fails the test, since a
-// rule computed at run time is one this check can no longer see.
+// on a finding, read from every non-test file of this package so a rule built
+// in a new file is still seen: each postgresLinter string constant, and the
+// value of each Linter field set in a composite literal. A Linter value that is
+// not a string constant or literal is a rule name only known at run time. In a
+// postgres file that fails the test, since this check can no longer see the
+// rule; elsewhere it is a finding passed through from another linter, such as
+// Spirit's, and carries no rule of the PostgreSQL audit's own.
 func postgresReportedRules(t *testing.T) []string {
 	t.Helper()
-	file, err := parser.ParseFile(token.NewFileSet(), "postgres.go", nil, 0)
+	entries, err := os.ReadDir(".")
 	require.NoError(t, err)
+	fset := token.NewFileSet()
+	files := map[string]*ast.File{}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, name, nil, 0)
+		require.NoError(t, err)
+		files[name] = file
+	}
+	require.Contains(t, files, "postgres.go", "the source scan did not find the PostgreSQL audit")
 
 	constants := map[string]string{}
-	var linterValues []ast.Expr
-	ast.Inspect(file, func(n ast.Node) bool {
-		switch n := n.(type) {
-		case *ast.ValueSpec:
-			for i, name := range n.Names {
-				if i < len(n.Values) {
-					if lit, ok := n.Values[i].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+	for _, file := range files {
+		for _, decl := range file.Decls {
+			gen, ok := decl.(*ast.GenDecl)
+			if !ok || gen.Tok != token.CONST {
+				continue
+			}
+			for _, spec := range gen.Specs {
+				vs := spec.(*ast.ValueSpec)
+				for i, name := range vs.Names {
+					if i >= len(vs.Values) {
+						continue
+					}
+					if lit, ok := vs.Values[i].(*ast.BasicLit); ok && lit.Kind == token.STRING {
 						value, err := strconv.Unquote(lit.Value)
 						require.NoError(t, err)
 						constants[name.Name] = value
 					}
 				}
 			}
-		case *ast.KeyValueExpr:
-			if key, ok := n.Key.(*ast.Ident); ok && key.Name == "Linter" {
-				linterValues = append(linterValues, n.Value)
-			}
 		}
-		return true
-	})
+	}
 
 	seen := map[string]bool{}
 	var rules []string
-	for _, expr := range linterValues {
-		var rule string
-		switch v := expr.(type) {
-		case *ast.Ident:
-			value, ok := constants[v.Name]
-			require.True(t, ok, "Linter is set from %s, which is not a string constant in postgres.go", v.Name)
-			rule = value
-		case *ast.BasicLit:
-			value, err := strconv.Unquote(v.Value)
-			require.NoError(t, err)
-			rule = value
-		default:
-			require.Failf(t, "unresolvable rule", "Linter is set from a %T in postgres.go, which this check cannot resolve to a rule name", expr)
-		}
+	add := func(rule string) {
 		if !seen[rule] {
 			seen[rule] = true
 			rules = append(rules, rule)
 		}
 	}
+	for name, value := range constants {
+		if strings.HasPrefix(name, "postgresLinter") {
+			add(value)
+		}
+	}
+	for name, file := range files {
+		ast.Inspect(file, func(n ast.Node) bool {
+			kv, ok := n.(*ast.KeyValueExpr)
+			if !ok {
+				return true
+			}
+			if key, ok := kv.Key.(*ast.Ident); !ok || key.Name != "Linter" {
+				return true
+			}
+			switch v := kv.Value.(type) {
+			case *ast.Ident:
+				if value, ok := constants[v.Name]; ok {
+					add(value)
+					return true
+				}
+			case *ast.BasicLit:
+				if v.Kind == token.STRING {
+					value, err := strconv.Unquote(v.Value)
+					require.NoError(t, err)
+					add(value)
+					return true
+				}
+			}
+			require.Falsef(t, strings.HasPrefix(name, "postgres"),
+				"Linter is set from %s in %s, which this check cannot resolve to a rule name",
+				types.ExprString(kv.Value), name)
+			return true
+		})
+	}
+	sort.Strings(rules)
 	return rules
 }
 
