@@ -859,6 +859,11 @@ func isApprovalRequiredError(err error) bool {
 //
 // PlanetScale answers a taken name as an unprocessable request, which the
 // planetscale-go client maps to its retry code; an invalid request also counts.
+// The unprocessable answer comes from PlanetScale's create branch API
+// reference, which lists 422 as the only client error that can refuse a valid
+// request (the others are 401, 403, 404 and 429); a live taken-name answer has
+// not been recorded yet. If PlanetScale ever answers it another way, a retried
+// create fails with the API's message instead of reusing the branch.
 // An answer whose API code the client does not map, such as a server error or
 // a conflict, never counts: the client leaves it without a code, so nothing
 // but its text would say the name is taken. The client gives this refusal no
