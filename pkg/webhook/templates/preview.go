@@ -4132,6 +4132,17 @@ func PreviewCommentRollbackSummaryCompleted() string {
 	return RenderApplySummaryComment(data)
 }
 
+// PreviewCommentRollbackSummaryFailed renders the terminal summary for a
+// rollback apply that failed. Its footer finishes the undo through the PR's
+// schema files rather than offering a new apply of them as they stand, which
+// would plan the change again.
+func PreviewCommentRollbackSummaryFailed() string {
+	data := sampleSummaryData(state.Apply.Failed, sampleRollbackTables(state.Task.Failed))
+	data.Rollback = true
+	data.ErrorMessage = "Lock wait timeout exceeded; try restarting transaction"
+	return RenderApplySummaryComment(data)
+}
+
 // PreviewCommentRollbackNothingElse renders the reply to a rollback of an
 // apply that only added enum labels. The rollback cannot remove them, so the
 // reply names them rather than saying the schema matches its state before

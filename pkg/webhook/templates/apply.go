@@ -1561,7 +1561,7 @@ func writeApplyFooter(sb *strings.Builder, data ApplyStatusCommentData) {
 		sb.WriteString("\n---\n\n")
 		sb.WriteString("This schema change was cancelled and cannot be resumed. Open a new schema change to apply it again.\n")
 	case state.Apply.Failed:
-		writeMemberFooterAction(sb, data, presentation.RetryLabel+":", AppendTenantFlag(fmt.Sprintf("schemabot apply -e %s", data.Environment), data.Tenant))
+		writeFailedFooterAction(sb, data)
 	case state.Apply.RevertWindow:
 		// Skip-revert (finalize) is the common path, so it leads; revert (undo) follows.
 		writeMemberFooterAction(sb, data, "To skip revert and keep changes:", AppendTenantFlag(fmt.Sprintf("schemabot skip-revert %s -e %s", data.ApplyID, data.Environment), data.Tenant))
@@ -1677,7 +1677,25 @@ func writeSummaryFailed(sb *strings.Builder, data ApplyStatusCommentData, comple
 	}
 
 	writeSummaryTableList(sb, data, budget)
-	writeMemberFooterAction(sb, data, presentation.RetryLabel+":", AppendTenantFlag(fmt.Sprintf("schemabot apply -e %s", data.Environment), data.Tenant))
+	writeFailedFooterAction(sb, data)
+}
+
+// writeFailedFooterAction writes the command that recovers a failed apply. A
+// new apply retries a failed apply. A failed rollback is different: this PR's
+// schema files still declare the change it was undoing, so a new apply of
+// them would plan that change again. The undo finishes with an apply of the
+// files once they no longer declare it, and the nonce line keeps the
+// directory planned when the revert leaves it equal to the default branch.
+func writeFailedFooterAction(sb *strings.Builder, data ApplyStatusCommentData) {
+	command := AppendTenantFlag(fmt.Sprintf("schemabot apply -e %s", data.Environment), data.Tenant)
+	if !data.Rollback {
+		writeMemberFooterAction(sb, data, presentation.RetryLabel+":", command)
+		return
+	}
+	writeMemberFooterAction(sb, data, presentation.RollbackFailedLeftInPlace+
+		" To finish undoing it once the failure above is resolved, revert the change in this PR's schema files"+
+		" and add or toggle a `# nonce` comment line in the database's `schemabot.yaml` so the directory is still planned."+
+		" Push, then run:", command)
 }
 
 // writeTablesStoppedAtCutover explains, under a failed apply's error, the

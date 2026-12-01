@@ -9032,6 +9032,34 @@ ALTER TABLE `users` DROP INDEX `idx_email`;
 </details>
 
 <details>
+<summary><a name="summary-rollback-failed"></a><strong>Summary: Rollback Failed</strong></summary>
+
+
+## ❌ Rollback Failed — Staging
+
+<!-- schemabot:offer-support-channel -->
+**Database**: `testapp` | **Apply ID**: `apply-a1b2c3d4e5f6` | **Duration**: 8m
+
+*Applied by @jackjackbits at 2026-03-15 14:22:00 UTC*
+
+> ❌ **Error:** Lock wait timeout exceeded; try restarting transaction
+
+**`users`** — Failed
+```sql
+ALTER TABLE `users` DROP INDEX `idx_email`;
+```
+
+
+---
+
+The rollback did not finish, so part of the change it was undoing is still in place. To finish undoing it once the failure above is resolved, revert the change in this PR's schema files and add or toggle a `# nonce` comment line in the database's `schemabot.yaml` so the directory is still planned. Push, then run:
+```
+schemabot apply -e staging
+```
+
+</details>
+
+<details>
 <summary><a name="rollback-refused-multiple-targets"></a><strong>Rollback Refused: Multiple Targets</strong></summary>
 
 
