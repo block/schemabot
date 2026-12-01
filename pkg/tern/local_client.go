@@ -2076,6 +2076,8 @@ func protoLintViolations(findings []engine.LintViolation) []*ternv1.LintViolatio
 			Message:    w.Message,
 			Severity:   w.Severity,
 			Suggestion: w.Suggestion,
+			Context:    w.Context,
+			Namespace:  w.Namespace,
 		}
 	}
 	return violations
@@ -2388,7 +2390,10 @@ func (c *LocalClient) planMySQLNamespacesWithEngine(ctx context.Context, eng eng
 			return nil, fmt.Errorf("plan MySQL namespace %q: %w", namespace, err)
 		}
 		result.Changes = append(result.Changes, nsResult.Changes...)
-		result.LintViolations = append(result.LintViolations, nsResult.LintViolations...)
+		for _, v := range nsResult.LintViolations {
+			v.Namespace = namespace
+			result.LintViolations = append(result.LintViolations, v)
+		}
 		result.ExistingCopies = append(result.ExistingCopies, nsResult.ExistingCopies...)
 		result.ExistingCopiesChecked = result.ExistingCopiesChecked && nsResult.ExistingCopiesChecked
 		result.ExemptTables = append(result.ExemptTables, nsResult.ExemptTables...)

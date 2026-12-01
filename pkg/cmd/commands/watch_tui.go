@@ -48,6 +48,9 @@ type WatchModel struct {
 	maxOperationsAtOnce int
 	// deferCutover is whether the apply waits for an operator at each cutover.
 	deferCutover bool
+	// rollback is whether the apply is a rollback of an earlier one, so a
+	// failure names the rollback and how to finish the undo.
+	rollback bool
 	// stoppedByFreeze names the freeze that stopped the apply, nil when an
 	// operator stopped it or it is not stopped.
 	stoppedByFreeze *apitypes.FreezeStopRef
@@ -105,6 +108,7 @@ type progressMsg struct {
 	sharded      bool                      // one change fanned out across its keyspaces' shards
 	atOnce       int                       // how many of the apply's operations the server runs at once
 	deferCutover bool                      // the apply waits for an operator at each cutover
+	rollback     bool                      // the apply is a rollback of an earlier one
 	stoppedBy    *apitypes.FreezeStopRef   // the freeze that stopped the apply, nil when none did
 	left         []apitypes.LeftConstraint // constraints a cancelled schema change could not remove
 	errorMsg     string                    // Human-readable error message
@@ -239,6 +243,7 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.sharded = msg.sharded
 		m.maxOperationsAtOnce = msg.atOnce
 		m.deferCutover = msg.deferCutover
+		m.rollback = msg.rollback
 		m.stoppedByFreeze = msg.stoppedBy
 		m.leftConstraints = msg.left
 		m.errorMsg = msg.errorMsg

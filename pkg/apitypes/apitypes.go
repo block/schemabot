@@ -2252,6 +2252,13 @@ type LintViolationResponse struct {
 	// Suggestion is what the linter advises changing, empty when it offers
 	// none. The message says what is wrong; this says what to do about it.
 	Suggestion string `json:"suggestion,omitempty"`
+	// Context holds the linter's structured facts about the finding, keyed by
+	// the linter's own names, such as the values a column takes across
+	// tables. A list value is joined with commas.
+	Context map[string]string `json:"context,omitempty"`
+	// Namespace is the MySQL schema, Vitess keyspace, or Postgres schema the
+	// finding was raised in, set when the plan covers more than one.
+	Namespace string `json:"namespace,omitempty"`
 	// Targets names the rollout members that raised the finding, set only in
 	// a rollout's lint results when some members with changes did not.
 	Targets []string `json:"targets,omitempty"`

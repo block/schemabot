@@ -291,7 +291,7 @@ func (m *rolloutLintMerge) add(member string, e DeploymentRollupEntry) {
 			continue
 		}
 		i := slices.IndexFunc(m.findings, func(f *apitypes.LintViolationResponse) bool {
-			return f.Table == v.GetTable() && f.Message == v.GetMessage()
+			return f.Namespace == v.GetNamespace() && f.Table == v.GetTable() && f.Message == v.GetMessage()
 		})
 		if i < 0 {
 			m.findings = append(m.findings, &apitypes.LintViolationResponse{
@@ -302,6 +302,8 @@ func (m *rolloutLintMerge) add(member string, e DeploymentRollupEntry) {
 				Severity:   v.GetSeverity(),
 				FixType:    v.GetFixType(),
 				Suggestion: v.GetSuggestion(),
+				Context:    v.GetContext(),
+				Namespace:  v.GetNamespace(),
 			})
 			m.raisers = append(m.raisers, nil)
 			i = len(m.findings) - 1

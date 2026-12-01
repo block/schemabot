@@ -2199,6 +2199,40 @@ func PreviewCommentPlanPrimaryKeyWarning() string {
 	})
 }
 
+// PreviewCommentPlanCollationTie renders a column added to a schema whose
+// `email` columns split evenly between two collations across four tables.
+// The linter reports the column once per table, and the comment lists the
+// tie as one finding naming every table.
+func PreviewCommentPlanCollationTie() string {
+	tie := func(table, collation string) LintViolationData {
+		return LintViolationData{
+			Table: table, Column: "email", LinterName: "type_pedantic",
+			Message: fmt.Sprintf(`Column "email" in table %q uses collation %q; inconsistent across schema (collations in use: "utf8mb4_bin", "utf8mb4_general_ci") `+
+				`— comparing columns with different collations of the same charset fails with ERROR 1267 (Illegal mix of collations)`, table, collation),
+			Suggestion: `Pick one canonical collation for column "email" across all tables`,
+			Context: map[string]string{
+				"rule": "same_name_collation", "current_collation": collation, "current_charset": "utf8mb4",
+				"conflicting_collations": "utf8mb4_bin,utf8mb4_general_ci",
+			},
+		}
+	}
+	return RenderPlanComment(PlanCommentData{
+		Database: "testapp", SchemaName: "testapp", Environment: "staging",
+		HeadSHA: previewHeadSHA, Repository: previewRepository, RequestedBy: previewRequestedBy,
+		IsMySQL: true, DatabaseType: "mysql",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "testapp",
+			Statements: []string{"ALTER TABLE `orders` ADD COLUMN `gift_note` varchar(255) NULL;"},
+		}},
+		LintViolations: []LintViolationData{
+			tie("customers", "utf8mb4_bin"),
+			tie("orders", "utf8mb4_general_ci"),
+			tie("invoices", "utf8mb4_bin"),
+			tie("shipments", "utf8mb4_general_ci"),
+		},
+	})
+}
+
 // PreviewCommentPlanPrimaryKeyIssue renders a new table whose varchar primary
 // key requires explicit acknowledgement, with the same guide beside the issue.
 func PreviewCommentPlanPrimaryKeyIssue() string {
@@ -4145,6 +4179,17 @@ func PreviewCommentRollbackBlockedMergedPRLockUnknown() string {
 func PreviewCommentRollbackSummaryCompleted() string {
 	data := sampleSummaryData(state.Apply.Completed, sampleRollbackTables(state.Task.Completed))
 	data.Rollback = true
+	return RenderApplySummaryComment(data)
+}
+
+// PreviewCommentRollbackSummaryFailed renders the terminal summary for a
+// rollback apply that failed. Its footer finishes the undo through the PR's
+// schema files rather than offering a new apply of them as they stand, which
+// would plan the change again.
+func PreviewCommentRollbackSummaryFailed() string {
+	data := sampleSummaryData(state.Apply.Failed, sampleRollbackTables(state.Task.Failed))
+	data.Rollback = true
+	data.ErrorMessage = "Lock wait timeout exceeded; try restarting transaction"
 	return RenderApplySummaryComment(data)
 }
 

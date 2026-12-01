@@ -316,6 +316,13 @@ Presentation notes:
 - When each target of an environment is planned against its own live schema,
   the CLI `plan` lists every target's findings, each once, as the plan comment
   does. A finding only some targets raised names them.
+- When the tables that share a column name split evenly between collations or
+  types, `type_pedantic` has no majority to point at and reports the column
+  once per table, each with the same consequence and advice. The CLI and the
+  plan comment list such a tie as one finding: the linter's message for the
+  first table, a line naming every table with the collation or type its column
+  uses, and the advice once. A finding where most tables agree still names its
+  own table and what to change it to, so it is listed as before.
 - Quoted identifiers and types inside finding messages (index names, column
   types) render as inline code.
 - The CLI and the plan comment share the same severity reading: ⚠️ marks

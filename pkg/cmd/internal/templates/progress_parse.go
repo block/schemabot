@@ -51,6 +51,12 @@ type ProgressData struct {
 	LeftConstraints []apitypes.LeftConstraint
 }
 
+// IsRollback reports whether the apply is a rollback of an earlier one, as
+// its options record.
+func (d ProgressData) IsRollback() bool {
+	return d.Options["rollback"] == "true"
+}
+
 // RendersOperationSections reports whether progress renders a section per
 // operation: an apply with more than one operation does, unless it is a
 // sharded apply, which reads as one change.
