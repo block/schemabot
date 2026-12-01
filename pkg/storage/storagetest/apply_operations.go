@@ -3184,6 +3184,35 @@ func TestApplyOperations(t *testing.T, h Harness) {
 		require.NoError(t, err)
 		assert.Nil(t, second, "a running row under a fresh lease is not re-claimed")
 	})
+
+	// CountInProgress counts an operation still copying under an apply that
+	// already failed, since its parent's state does not say the work ended.
+	// Operations no driver holds, waiting or paused with no lease, and
+	// finished ones are not in progress.
+	t.Run("CountInProgress_CountsWorkUnderAFailedParent", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		count, err := store.ApplyOperations().CountInProgress(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, 0, count, "an empty store has no operation in progress")
+
+		lock := CreateLock(t, store, "operation_count_in_progress_db", storage.DatabaseTypeMySQL)
+		apply := CreateApplyWithStateAndEnv(t, store, lock, "apply_operation_count_in_progress", 915, state.Apply.Failed, "staging")
+		for deployment, opState := range map[string]string{
+			"region-a": state.ApplyOperation.Running,
+			"region-b": state.ApplyOperation.Pending,
+			"region-c": state.ApplyOperation.FailedRetryable,
+			"region-d": state.ApplyOperation.Completed,
+			"region-e": state.ApplyOperation.Failed,
+		} {
+			_, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{ApplyID: apply.ID, Deployment: deployment, State: opState})
+			require.NoError(t, err, "insert %s operation", opState)
+		}
+
+		count, err = store.ApplyOperations().CountInProgress(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, 1, count, "only the running operation is in progress")
+	})
 }
 
 // testOneTargetsShardsCutOverWhenReady seeds one target with two shards of
