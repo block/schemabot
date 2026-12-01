@@ -169,6 +169,16 @@ for the full output.
 
 ![CLI rollback previews the index change, accepts confirmation, and completes a new apply](../assets/cli-rollback.gif)
 
+## If a rollback fails
+
+A failed rollback leaves part of the change it was undoing in place. Don't
+start a new apply of the schema files as they stand: they still declare the
+change, so the apply would plan it again. Fix the failure, then
+[undo the change with an apply](#undo-the-change-with-an-apply): make the
+schema files describe the schema you want, and apply them. That apply plans
+from the live schema, so it runs only what the rollback didn't finish. The
+failure output on the pull request and in the CLI gives the same steps.
+
 ## Who can roll back
 
 - **The people who can apply to the database.** A rollback runs DDL, so it
