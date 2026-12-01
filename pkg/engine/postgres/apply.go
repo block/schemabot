@@ -28,6 +28,7 @@ import (
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/ui"
 )
@@ -722,7 +723,7 @@ func (e *Engine) runOptimisticApply(ctx context.Context, conn targetConn, change
 			"namespace", change.namespace, "table", change.table,
 			"index_schema", invalidErr.Schema, "index", invalidErr.Index, "error", err)
 		cause, remedy := invalidIndexAdvice(invalidErr, nil, "")
-		detail := detailWithFinder(cause, duplicateRowsFinder(invalidErr, change.failedStep(err)), clauseSeparator+remedy)
+		detail := detailWithFinder(cause, duplicateRowsFinder(invalidErr, change.failedStep(err)), "", clauseSeparator+remedy, presentation.MaxErrorLen)
 		result := progressResult(engine.StateFailed, "failed", started, change, detail)
 		result.Retryable = invalidIndexRetryable(invalidErr)
 		publish(result)
@@ -741,7 +742,7 @@ func (e *Engine) runOptimisticApply(ctx context.Context, conn targetConn, change
 		if errors.As(err, &invalidErr) {
 			if finder := duplicateRowsFinder(invalidErr, change.failedStep(err)); finder != "" {
 				cause, remedy := r.clauses(err)
-				detail = detailWithFinder(recoveryLead(err)+cause, finder, remedy)
+				detail = detailWithFinder(recoveryLead(err)+cause, finder, "", remedy, presentation.MaxErrorLen)
 			}
 		}
 		publish(progressResult(engine.StateFailed, "refused", started, change, detail))
@@ -1106,7 +1107,7 @@ func rowFaultDetail(rows violatingRows, table, lead string) string {
 		cause = fmt.Sprintf("existing rows in %s hold NULL in column %s, which NOT NULL does not allow", quoteName(table), quoteName(rows.column))
 		fix = "give each of them a value, then apply again"
 	}
-	return detailWithFinder(lead+cause, rows.query, "; "+fix)
+	return detailWithFinder(lead+cause, rows.query, "", "; "+fix, presentation.MaxErrorLen)
 }
 
 // sqlstateTooManyColumns is the SQLSTATE of a statement that would give a

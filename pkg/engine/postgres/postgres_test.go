@@ -105,6 +105,38 @@ func TestExecutionVerdict(t *testing.T) {
 			wantReason: `statement for table "users": the change needs a full copy of the table, which SchemaBot's PostgreSQL support does not run yet; reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot`,
 		},
 		{
+			name: "copy and swap for a type change that narrows a column",
+			statement: pgplan.Statement{SQL: "ALTER TABLE public.users ALTER COLUMN status TYPE varchar(4)",
+				Route: planner.RouteCopyAndSwap, Backend: router.BackendCopyAndSwap, Disposition: router.DispositionUnavailable,
+				Decisions: []planner.Decision{{Route: planner.RouteCopyAndSwap, Reason: planner.ReasonTypeRewrite, LiveType: "text"}}},
+			wantMode:   engine.ExecutionModeBlocked,
+			wantReason: "statement for table \"users\" changes column \"status\" to varchar(4), which fails on any existing value varchar(4) cannot hold; list them with `SELECT * FROM public.users WHERE length(rtrim(status::text, ' ')) > 4 LIMIT 20`; change those values so they fit, then reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot, since SchemaBot's PostgreSQL support does not run a full copy of the table yet",
+		},
+		{
+			name: "copy and swap for a type change whose refusal outgrows an apply error",
+			statement: pgplan.Statement{SQL: "ALTER TABLE public.users ALTER COLUMN customer_delivery_status TYPE varchar(4)",
+				Route: planner.RouteCopyAndSwap, Backend: router.BackendCopyAndSwap, Disposition: router.DispositionUnavailable,
+				Decisions: []planner.Decision{{Route: planner.RouteCopyAndSwap, Reason: planner.ReasonTypeRewrite, LiveType: "text"}}},
+			wantMode:   engine.ExecutionModeBlocked,
+			wantReason: "statement for table \"users\" changes column \"customer_delivery_status\" to varchar(4), which fails on any existing value varchar(4) cannot hold; list them with `SELECT * FROM public.users WHERE length(rtrim(customer_delivery_status::text, ' ')) > 4 LIMIT 20`; change those values so they fit, then reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot, since SchemaBot's PostgreSQL support does not run a full copy of the table yet",
+		},
+		{
+			name: "copy and swap for a type change whose finder cannot reach the PR comment intact",
+			statement: pgplan.Statement{SQL: "ALTER TABLE public.users ALTER COLUMN \"st`atus\" TYPE varchar(4)",
+				Route: planner.RouteCopyAndSwap, Backend: router.BackendCopyAndSwap, Disposition: router.DispositionUnavailable,
+				Decisions: []planner.Decision{{Route: planner.RouteCopyAndSwap, Reason: planner.ReasonTypeRewrite, LiveType: "text"}}},
+			wantMode:   engine.ExecutionModeBlocked,
+			wantReason: "statement for table \"users\" changes column \"st`atus\" to varchar(4), which fails on any existing value varchar(4) cannot hold; find them by checking \"st`atus\" for values outside the limits of varchar(4); change those values so they fit, then reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot, since SchemaBot's PostgreSQL support does not run a full copy of the table yet",
+		},
+		{
+			name: "copy and swap for a type change every live value fits",
+			statement: pgplan.Statement{SQL: "ALTER TABLE public.users ALTER COLUMN id TYPE text",
+				Route: planner.RouteCopyAndSwap, Backend: router.BackendCopyAndSwap, Disposition: router.DispositionUnavailable,
+				Decisions: []planner.Decision{{Route: planner.RouteCopyAndSwap, Reason: planner.ReasonTypeRewrite, LiveType: "bigint"}}},
+			wantMode:   engine.ExecutionModeBlocked,
+			wantReason: `statement for table "users": the change needs a full copy of the table, which SchemaBot's PostgreSQL support does not run yet; reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot`,
+		},
+		{
 			name: "copy and swap for a stored generated column",
 			statement: pgplan.Statement{Route: planner.RouteCopyAndSwap, Backend: router.BackendCopyAndSwap,
 				Disposition: router.DispositionUnavailable, Decisions: []planner.Decision{{Route: planner.RouteCopyAndSwap, Reason: planner.ReasonGeneratedStored}}},
@@ -157,7 +189,7 @@ func TestExecutionVerdict(t *testing.T) {
 				mode:         tt.wantMode,
 				reason:       tt.wantReason,
 				unrecognized: tt.wantUnrecognized,
-			}, executionVerdict(version, "", tt.statement, "users"))
+			}, executionVerdict(version, "", tt.statement, "public", "users"))
 		})
 	}
 }
@@ -197,7 +229,7 @@ func TestPublishedWithoutKeyNamesThePublications(t *testing.T) {
 				Disposition:  router.DispositionRefuse,
 				Cause:        executor.CreateShapePublishedWithoutKey,
 				Publications: tc.publications,
-			}, "users"))
+			}, "public", "users"))
 	}
 }
 
@@ -220,7 +252,7 @@ func TestCreateShapeRefusalReasonCoversEveryCause(t *testing.T) {
 				executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{
 					Disposition: router.DispositionRefuse,
 					Cause:       cause,
-				}, "users"))
+				}, "public", "users"))
 		})
 	}
 }
@@ -235,7 +267,7 @@ func TestExecutionVerdictUnknownCreateShapeCause(t *testing.T) {
 	}, executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{
 		Disposition: router.DispositionRefuse,
 		Cause:       executor.CreateShapeCause("unknown"),
-	}, "users"))
+	}, "public", "users"))
 }
 
 // A refusal with no cause comes from outside the create path; the generic
@@ -246,7 +278,7 @@ func TestExecutionVerdictEmptyCreateShapeCause(t *testing.T) {
 		reason: `statement for table "users" is refused: it cannot be executed safely as written`,
 	}, executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{
 		Disposition: router.DispositionRefuse,
-	}, "users"))
+	}, "public", "users"))
 }
 
 // TestExecutionVerdictRunsPartitionedIndexBuild pins that the planner's
@@ -259,7 +291,7 @@ func TestExecutionVerdictRunsPartitionedIndexBuild(t *testing.T) {
 		Backend:     router.BackendNative,
 		Execution:   planner.ExecutionPartitionedIndexBuild,
 		ExecSQL:     []string{"CREATE INDEX events_created_at_idx ON public.events (created_at)"},
-	}, "events"))
+	}, "public", "events"))
 }
 
 // TestExecutionVerdictBlocksPartitionedIndexShapeTheBuildRefuses pins that a
@@ -277,14 +309,14 @@ func TestExecutionVerdictBlocksPartitionedIndexShapeTheBuildRefuses(t *testing.T
 	assert.Equal(t, stepVerdict{
 		mode:   engine.ExecutionModeBlocked,
 		reason: `statement for table "events": the index on "events" names a TABLESPACE, which the partitions' indexes would not use; remove the TABLESPACE clause from the schema file, then re-plan against the current schema`,
-	}, executionVerdict(pgplan.FormatVersion, "", statement, "events"))
+	}, executionVerdict(pgplan.FormatVersion, "", statement, "public", "events"))
 
 	statement.ExecSQL = []string{"CREATE INDEX a_idx ON public.events (a)", "CREATE INDEX b_idx ON public.events (b)"}
 	assert.Equal(t, stepVerdict{
 		mode:         engine.ExecutionModeBlocked,
 		reason:       `statement for table "events" has an unrecognized planner verdict`,
 		unrecognized: &unrecognizedPlannerVocabulary{kind: "partitioned_index_build_steps", value: "2"},
-	}, executionVerdict(pgplan.FormatVersion, "", statement, "events"))
+	}, executionVerdict(pgplan.FormatVersion, "", statement, "public", "events"))
 }
 
 // Every execution contract the planner can attach either runs or is blocked
@@ -360,7 +392,7 @@ func TestRewriteRequiredReasonCoversEveryGuidance(t *testing.T) {
 				executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{
 					Disposition: router.DispositionRewriteRequired,
 					Guidance:    guidance,
-				}, "users"))
+				}, "public", "users"))
 		})
 	}
 }
@@ -376,7 +408,7 @@ func TestExecutionVerdictUnknownGuidance(t *testing.T) {
 	}, executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{
 		Disposition: router.DispositionRewriteRequired,
 		Guidance:    suggest.Guidance("unknown"),
-	}, "users"))
+	}, "public", "users"))
 }
 
 // A refused foreign-key drop carries the planner's cause, and each cause gets
@@ -412,7 +444,7 @@ func TestExecutionVerdictForeignKeyDropRefusal(t *testing.T) {
 					Reason:       verdict.ReasonDeclarativeForeignKey,
 					RefusalCause: tt.cause,
 					Drops:        tt.drops,
-				}, "users"))
+				}, "public", "users"))
 		})
 	}
 }
@@ -443,7 +475,7 @@ func TestExecutionVerdictGeneratedExpressionChange(t *testing.T) {
 				Kind:        schemadiff.ChangeSetGeneratedExpression,
 				Disposition: router.DispositionRefuse,
 				Reason:      verdict.ReasonUnsupportedStatement,
-			}, "events"))
+			}, "public", "events"))
 		})
 	}
 }
@@ -2144,7 +2176,7 @@ func TestExecutionVerdictForManyViewsKeepsTheRecipeWithinTheClamp(t *testing.T) 
 		DependentViewDropOrder:     order,
 		DependentMaterializedViews: order[38:],
 	}
-	got := executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{Disposition: router.DispositionRefuse, Decisions: []planner.Decision{d}}, "orders")
+	got := executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{Disposition: router.DispositionRefuse, Decisions: []planner.Decision{d}}, "public", "orders")
 	require.Nil(t, got.unrecognized)
 	verdict := got.reason
 	require.Greater(t, len(verdict), presentation.MaxBlockedCauseLen, "the drop order alone outgrows the clamp")
@@ -2357,7 +2389,7 @@ func TestExecutionVerdictNamesTheObjectsThatBlockAColumnChange(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := executionVerdict(pgplan.FormatVersion, "", refused(tc.decision), "orders")
+			got := executionVerdict(pgplan.FormatVersion, "", refused(tc.decision), "public", "orders")
 			assert.Equal(t, engine.ExecutionModeBlocked, got.mode)
 			assert.Equal(t, tc.want, got.reason)
 			assert.Nil(t, got.unrecognized)
@@ -2382,7 +2414,7 @@ func TestExecutionVerdictReportsADependentFixWithNoSentence(t *testing.T) {
 				mode:         engine.ExecutionModeBlocked,
 				reason:       `statement for table "orders" is refused: it cannot be executed safely as written`,
 				unrecognized: &unrecognizedPlannerVocabulary{kind: "dependent_fix", value: "a-later-path"},
-			}, executionVerdict(pgplan.FormatVersion, "", st, "orders"))
+			}, executionVerdict(pgplan.FormatVersion, "", st, "public", "orders"))
 		})
 	}
 }

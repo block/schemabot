@@ -142,7 +142,7 @@ func enumTypeChanges(database, namespace string, report pgplan.Report, parser dd
 			return nil, err
 		}
 		mode, reason := "", ""
-		verdict := executionVerdict(report.FormatVersion, "", statement, report.Type)
+		verdict := executionVerdict(report.FormatVersion, "", statement, report.Schema, report.Type)
 		if verdict.mode != "" {
 			// The table mapping words its reasons for a table, so the
 			// blocked step gets a sentence of its own that names the type,
