@@ -1535,15 +1535,76 @@ func (p *Plan) FlatDDLChanges() []TableChange {
 // of the plan runs them. A rollback of that apply leaves every one in place:
 // the originals a plan captures describe only the namespace's tables, so the
 // rollback restores tables, and PostgreSQL cannot drop an enum label at all.
-func (p *Plan) RollbackKeptChanges() []TableChange {
+// A type created together with the new tables that use it travels inside that
+// change's DDL, so each such type is returned as a change of its own.
+func (p *Plan) RollbackKeptChanges() ([]TableChange, error) {
 	var kept []TableChange
 	for _, tc := range p.FlatDDLChanges() {
 		switch ddl.OpToStatementType(tc.Operation) {
 		case ddl.StatementCreateType, ddl.StatementAlterType:
 			kept = append(kept, tc)
+		case ddl.StatementCreateTable:
+			types, err := p.typesCreatedWith(tc)
+			if err != nil {
+				return nil, err
+			}
+			kept = append(kept, types...)
 		}
 	}
-	return kept
+	return kept, nil
+}
+
+// typesCreatedWith returns a create type change for each enum type a set of
+// new objects creates along with tc's table. A change that is not such a set
+// creates no type.
+func (p *Plan) typesCreatedWith(tc TableChange) ([]TableChange, error) {
+	set, isSet, err := ReadNewObjectSet(p.DatabaseType, tc.DDL)
+	if err != nil {
+		return nil, fmt.Errorf("plan %s: read the types created with table %s.%s: %w", p.PlanIdentifier, tc.Namespace, tc.Table, err)
+	}
+	if !isSet {
+		// A create that starts with its table, alone or with its indexes,
+		// creates no type.
+		return nil, nil
+	}
+	types := make([]TableChange, 0, len(set.Types))
+	for i, name := range set.Types {
+		types = append(types, TableChange{
+			Namespace: tc.Namespace,
+			Table:     name,
+			Operation: ddl.StatementTypeToOp(ddl.StatementCreateType),
+			DDL:       set.Statements[i],
+		})
+	}
+	return types, nil
+}
+
+// NewObjectSetCandidateLimit bounds how many pull requests' stored sets of new
+// objects the table owner lookup reads for one table, most recent first. A
+// candidate is a set whose DDL mentions the table's name, so a set holding a
+// foreign key to the table matches too, and each is parsed to confirm it
+// creates the table. The bound is wider than the number of owners a lookup
+// returns, so sets that only reference the table do not crowd out the one
+// that created it. A pull request older than this many later ones that
+// stored a set naming the table has long since merged or closed, the same
+// reasoning that bounds the lookup's owners.
+const NewObjectSetCandidateLimit = 80
+
+// ReadNewObjectSet reads a stored DDL as a PostgreSQL set of new objects:
+// enum types and the new tables that use them, stored as one change under the
+// set's first table. Only PostgreSQL plans hold sets, so for any other
+// database type, and for any other DDL, it returns isSet false. A DDL that
+// starts like a set and cannot be read as one is an error.
+func ReadNewObjectSet(databaseType, ddlText string) (set ddl.NewObjectSet, isSet bool, err error) {
+	dialect := schema.DialectForDatabaseType(databaseType)
+	if dialect != schema.DialectPostgres {
+		return ddl.NewObjectSet{}, false, nil
+	}
+	parser, err := ddl.ParserForDialect(dialect)
+	if err != nil {
+		return ddl.NewObjectSet{}, false, fmt.Errorf("resolve the %s statement parser: %w", dialect, err)
+	}
+	return ddl.ReadNewObjectSet(parser, ddlText)
 }
 
 // RecordIgnoreTables stores the ignore_tables config the plan was reviewed

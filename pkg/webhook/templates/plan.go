@@ -2180,10 +2180,15 @@ func countStatementTypes(changes []KeyspaceChangeData, databaseType string) ui.P
 			if classifyErr != nil {
 				createSet, createSetErr := ddl.ParseCreateSet(parser, stmt)
 				if createSetErr != nil {
-					slog.Warn("plan summary could not classify a statement or parse it as a supported create set; it is left out of the create/alter/drop counts",
-						"database_type", databaseType, "keyspace", ks.Keyspace,
-						"classify_error", classifyErr, "create_set_error", createSetErr)
-					counts.AddOther()
+					newObjects, newObjectsErr := ddl.ParseNewObjectSet(parser, stmt)
+					if newObjectsErr != nil {
+						slog.Warn("plan summary could not classify a statement or parse it as a supported create set; it is left out of the create/alter/drop counts",
+							"database_type", databaseType, "keyspace", ks.Keyspace,
+							"classify_error", classifyErr, "create_set_error", createSetErr, "new_object_set_error", newObjectsErr)
+						counts.AddOther()
+						continue
+					}
+					counts.AddNewObjects(ks.Keyspace, newObjects.Types, newObjects.Tables)
 					continue
 				}
 				stmtType, table = createSet.Type, createSet.Table
@@ -2582,13 +2587,7 @@ func formatDDLBlocks(statements []string, dialect schema.Dialect) []string {
 		statementsToFormat := []string{stmt}
 		if parserErr == nil {
 			if _, _, classifyErr := parser.Classify(stmt); classifyErr != nil {
-				createSet, createSetErr := ddl.ParseCreateSet(parser, stmt)
-				if createSetErr != nil {
-					slog.Warn("DDL block could not classify a statement or parse it as a supported create set; it will be rendered as written",
-						"dialect", dialect, "classify_error", classifyErr, "create_set_error", createSetErr)
-				} else {
-					statementsToFormat = createSet.Statements
-				}
+				statementsToFormat = createSetStatementsToFormat(parser, dialect, stmt, classifyErr)
 			}
 		}
 		formattedCreateSet := make([]string, 0, len(statementsToFormat))
@@ -2598,6 +2597,23 @@ func formatDDLBlocks(statements []string, dialect schema.Dialect) []string {
 		blocks = append(blocks, strings.Join(formattedCreateSet, "\n"))
 	}
 	return blocks
+}
+
+// createSetStatementsToFormat splits a statement the parser could not classify
+// on its own into the statements of its create set or set of new objects. A
+// script that is neither is rendered as written.
+func createSetStatementsToFormat(parser ddl.StatementParser, dialect schema.Dialect, stmt string, classifyErr error) []string {
+	createSet, createSetErr := ddl.ParseCreateSet(parser, stmt)
+	if createSetErr == nil {
+		return createSet.Statements
+	}
+	newObjects, newObjectsErr := ddl.ParseNewObjectSet(parser, stmt)
+	if newObjectsErr == nil {
+		return newObjects.Statements
+	}
+	slog.Warn("DDL block could not classify a statement or parse it as a supported create set; it will be rendered as written",
+		"dialect", dialect, "classify_error", classifyErr, "create_set_error", createSetErr, "new_object_set_error", newObjectsErr)
+	return []string{stmt}
 }
 
 // writeShardedPlanDDL renders a sharded keyspace's DDL grouped by change: shards

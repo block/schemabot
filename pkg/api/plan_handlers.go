@@ -4037,15 +4037,18 @@ func (s *Service) ExecuteRollbackPlanForApply(ctx context.Context, apply *storag
 		// deferred to the configuration, and the reversal does the same.
 		DirectExecution: apply.GetOptions().DirectExecution,
 	}
+	// The kept changes come from the source plan alone, so they are listed
+	// before the rollback plan is stored: a source plan that cannot be read
+	// refuses the rollback without leaving a stored plan behind.
+	kept, err := rollbackKeptChanges(plan)
+	if err != nil {
+		return nil, fmt.Errorf("list the changes a rollback of apply %s keeps: %w", apply.ApplyIdentifier, err)
+	}
 	if err := s.storePlanResponse(ctx, req, resp, route); err != nil {
 		return nil, err
 	}
 
 	out := planResponseFromProto(resp)
-	kept, err := rollbackKeptChanges(plan)
-	if err != nil {
-		return nil, fmt.Errorf("list the changes a rollback of apply %s keeps: %w", apply.ApplyIdentifier, err)
-	}
 	out.RollbackKeeps = kept
 	if len(out.RollbackKeeps) > 0 {
 		out.RollbackKeepsPlanID = plan.PlanIdentifier
@@ -4398,7 +4401,11 @@ func rollbackPlanFailure(client tern.Client, apply *storage.Apply, deployment, t
 // needs undoing.
 func rollbackKeptChanges(plan *storage.Plan) ([]*apitypes.RollbackKeptChange, error) {
 	var kept []*apitypes.RollbackKeptChange
-	for _, tc := range plan.RollbackKeptChanges() {
+	keptChanges, err := plan.RollbackKeptChanges()
+	if err != nil {
+		return nil, err
+	}
+	for _, tc := range keptChanges {
 		change := &apitypes.RollbackKeptChange{Namespace: tc.Namespace, Name: tc.Table, DDL: tc.DDL}
 		if ddl.OpToStatementType(tc.Operation) == ddl.StatementAlterType {
 			label, err := postgresengine.AddedEnumLabelLiteral(tc.DDL)
