@@ -17,6 +17,13 @@ const rollbackRetryAdvice = "Run the command again; if it fails again, the Schem
 // configuration gets wrong, so running the command again cannot help.
 const rollbackTerminalAdvice = "Running the command again fails the same way until the cause is fixed; the SchemaBot server logs have the cause."
 
+// msgRollbackConfirmPredatesPlan answers a rollback-confirm written before the
+// rollback plan now pending was created. The first verb is the environment,
+// the second the command that confirms the current plan; it carries no
+// --allow-unsafe, because consent given for an earlier plan does not carry
+// over to this one.
+const msgRollbackConfirmPredatesPlan = "This rollback-confirm was written before the rollback plan now pending in `%s` was created, so it did not confirm that plan and nothing ran. The pending rollback is kept. Review its rollback plan comment, then comment `%s` to run it."
+
 // rollbackNotStartedMessage is the PR comment line for an internal failure that
 // stopped a rollback before it started. failedStep finishes the sentence
 // "SchemaBot could not ...". The failure's own text goes to the server log, so

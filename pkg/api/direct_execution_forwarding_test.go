@@ -136,8 +136,8 @@ func TestExecuteRollbackPlanStatesTheSourceApplysDirectExecutionPolicy(t *testin
 	_, err := svc.ExecuteRollbackPlanForApply(t.Context(), apply)
 	require.NoError(t, err)
 
-	require.NotNil(t, client.planReq)
-	policy := client.planReq.GetDirectExecution()
+	require.NotNil(t, client.planDiffReq)
+	policy := client.planDiffReq.GetDirectExecution()
 	require.NotNil(t, policy, "the rollback re-plan must state the policy its source apply was admitted under")
 	assert.True(t, policy.GetEnabled())
 	assert.Equal(t, int64(10000), policy.GetMaxTableRows())
@@ -166,8 +166,8 @@ func TestExecuteRollbackPlanStatesNoPolicyWhenTheSourceApplyRecordedNone(t *test
 	_, err := svc.ExecuteRollbackPlanForApply(t.Context(), apply)
 	require.NoError(t, err)
 
-	require.NotNil(t, client.planReq)
-	assert.Nil(t, client.planReq.GetDirectExecution(),
+	require.NotNil(t, client.planDiffReq)
+	assert.Nil(t, client.planDiffReq.GetDirectExecution(),
 		"a grant acquired after the apply must not reach the rollback of a change it never covered")
 }
 

@@ -1251,7 +1251,8 @@ func shardStatusCell(s ShardStatus) string {
 // writeShardedFooter renders the single next operator action, matching the
 // single-deployment footer vocabulary: a running apply is stopped, and while
 // a failed shard waits on the rest to settle the footer says when a retry
-// opens up, as a rollout's does; a failed apply is retried, an
+// opens up, as a rollout's does; a failed apply is retried and a failed
+// rollback finishes its undo through the schema files, an
 // auto-retrying (failed_retryable) apply offers the stop-retrying command, a
 // stopped apply is resumed, and a cancelled apply — permanent, unlike stopped —
 // directs the operator to open a new schema change.
@@ -1265,7 +1266,7 @@ func writeShardedFooter(sb *strings.Builder, data ShardedApplyData) {
 			fmt.Fprintf(sb, "\n%s\n", presentation.RetryOnceSettledNote)
 		}
 	case state.IsState(data.State, state.Apply.Failed):
-		writeFooterAction(sb, presentation.RetryLabel+":", AppendTenantFlag(fmt.Sprintf("schemabot apply -e %s", data.Environment), data.Tenant))
+		writeFooterAction(sb, failedFooterLabel(data.Rollback), AppendTenantFlag(fmt.Sprintf("schemabot apply -e %s", data.Environment), data.Tenant))
 	case state.IsState(data.State, state.Apply.FailedRetryable):
 		writeFooterAction(sb, "An error interrupted this schema change. SchemaBot retries automatically and marks it failed if retries are exhausted. To stop retrying:", AppendTenantFlag(fmt.Sprintf("schemabot stop %s -e %s", data.ApplyID, data.Environment), data.Tenant))
 	case state.IsState(data.State, state.Apply.Stopped):

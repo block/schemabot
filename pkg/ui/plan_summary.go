@@ -23,6 +23,7 @@ type PlanCounts struct {
 	IndexesCreated int
 	IndexesDropped int
 	TypesAltered   int
+	TypesCreated   int
 	Other          int
 
 	countedTables map[planTableKey]struct{}
@@ -37,10 +38,22 @@ type planTableKey struct {
 	table     string
 }
 
+// AddNewObjects counts each enum type and each table a set of new objects
+// creates in one transaction. A new table's indexes are part of its create, so
+// they are not counted on their own.
+func (c *PlanCounts) AddNewObjects(namespace string, types, tables []string) {
+	for _, name := range types {
+		c.AddTable(namespace, "create_type", name)
+	}
+	for _, name := range tables {
+		c.AddTable(namespace, "create", name)
+	}
+}
+
 // AddTable counts a classified statement. op is the lowercase operation
-// ("create", "alter", "drop", "create_index", "drop_index", "alter_type"). A
-// table-level op is counted once per (namespace, op, table), and "alter_type"
-// once per (namespace, type), with the type's name passed as table; an index
+// ("create", "alter", "drop", "create_index", "drop_index", "alter_type",
+// "create_type"). A table-level op is counted once per (namespace, op, table),
+// and a type op once per (namespace, op, type), with the type's name passed as table; an index
 // op is counted once per statement, since each names a distinct index and the
 // table it belongs to is not what the count reports. Any other op is counted
 // as an other statement.
@@ -50,7 +63,7 @@ type planTableKey struct {
 // into one would under-report on the surface that received it.
 func (c *PlanCounts) AddTable(namespace, op, table string) {
 	switch op {
-	case "create", "alter", "drop", "alter_type":
+	case "create", "alter", "drop", "alter_type", "create_type":
 	case "create_index":
 		c.IndexesCreated++
 		return
@@ -80,6 +93,8 @@ func (c *PlanCounts) AddTable(namespace, op, table string) {
 		c.Dropped++
 	case "alter_type":
 		c.TypesAltered++
+	case "create_type":
+		c.TypesCreated++
 	}
 }
 
@@ -142,6 +157,7 @@ func AssemblePlanSummary(counts PlanCounts, rawTotal int, countedClause func(cou
 		{counts.Dropped, "table", "drop"},
 		{counts.IndexesCreated, "index", "create"},
 		{counts.IndexesDropped, "index", "drop"},
+		{counts.TypesCreated, "type", "create"},
 		{counts.TypesAltered, "type", "alter"},
 	} {
 		if item.count > 0 {

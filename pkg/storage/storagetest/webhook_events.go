@@ -1280,10 +1280,17 @@ func TestWebhookEvents(t *testing.T, h Harness) {
 						require.NoError(t, store.WebhookEvents().MarkFailedPermanent(ctx, claimed.ID, claimed.LeaseToken, "permanent"))
 					}
 					if tc.expired {
+						// The lease expires on the database's clock, which is
+						// the one InboxStats and FindNext compare against; the
+						// test process's clock can run ahead of it.
 						require.EventuallyWithT(t, func(collect *assert.CollectT) {
 							row, err := store.WebhookEvents().GetByDeliveryID(ctx, storage.ProviderGitHub, tc.name)
-							if assert.NoError(collect, err) && assert.NotNil(collect, row) && assert.NotNil(collect, row.LeaseExpiresAt) {
-								assert.True(collect, time.Now().UTC().After(*row.LeaseExpiresAt))
+							if !assert.NoError(collect, err) || !assert.NotNil(collect, row) || !assert.NotNil(collect, row.LeaseExpiresAt) {
+								return
+							}
+							databaseNow, err := store.Freezes().Now(ctx)
+							if assert.NoError(collect, err) {
+								assert.True(collect, databaseNow.After(*row.LeaseExpiresAt))
 							}
 						}, pollDeadline, pollInterval)
 					}

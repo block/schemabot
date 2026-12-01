@@ -1025,8 +1025,8 @@ type MergeGateRequestStore interface {
 	MarkFailed(ctx context.Context, id int64, leaseToken string, errMsg string, retryAfter *time.Time) error
 
 	// FindCompletedAppliesMissingRequest returns applies that reached the
-	// completed state within the lookback window but have no merge gate request
-	// row. The applies table is the outbox: a pod crash between an apply's
+	// completed state within the lookback window, and at or after floor, but
+	// have no merge gate request row. The applies table is the outbox: a pod crash between an apply's
 	// terminal write and its merge gate recording loses the in-line record, and
 	// this sweep is how the processor backfills it.
 	//
@@ -1037,10 +1037,16 @@ type MergeGateRequestStore interface {
 	// re-plan them. Recovering that case needs an operator to reconcile the
 	// environment, which is why it is deliberately not automated here.
 	//
+	// The floor is the time the merge gate first ran on this deployment. An
+	// apply that completed before it was never going to have a request: no
+	// drive tail recorded one, and every sibling PR planned since then already
+	// read the schema it left behind. Backfilling those would re-plan every
+	// sibling of every recent apply on the first boot.
+	//
 	// It returns at most limit applies, oldest completion first. The next
 	// sweep pass picks up the rest, since a backfilled apply no longer
 	// matches.
-	FindCompletedAppliesMissingRequest(ctx context.Context, lookback time.Duration, limit int) ([]*Apply, error)
+	FindCompletedAppliesMissingRequest(ctx context.Context, lookback time.Duration, floor time.Time, limit int) ([]*Apply, error)
 
 	// ListStuckProcessing returns every processing request whose lease has
 	// expired and whose attempts have reached MaxMergeGateAttempts: a driver
@@ -1126,6 +1132,21 @@ type PlanStore interface {
 	// is left unchanged and an error is returned. It changes nothing else on
 	// the row.
 	UpdateRoute(ctx context.Context, planIdentifier, deployment, target, narrowedTo string) error
+
+	// MarkPosting records that a PR comment rendering each of the plans is
+	// about to be posted, stamping PostingAt on those not yet shown. It runs
+	// before the post, so a comment that posts without ShownAt being recorded
+	// still leaves a record that it may have posted.
+	MarkPosting(ctx context.Context, planIdentifiers []string) error
+
+	// ClearPosting removes PostingAt from those of the plans not yet shown,
+	// after the comment rendering them failed to post.
+	ClearPosting(ctx context.Context, planIdentifiers []string) error
+
+	// MarkShown records that a PR comment rendering each of the plans was
+	// posted, stamping ShownAt on those not yet stamped. An identifier no plan
+	// carries is ignored, and a plan already stamped keeps its first time.
+	MarkShown(ctx context.Context, planIdentifiers []string) error
 
 	// List returns plans matching opts, newest first. Ordering is
 	// deterministic on created_at ties (see the sqlstore GetByPR ordering
@@ -2174,6 +2195,13 @@ type PlanCommentStore interface {
 // ApplyOperationStore manages per-(apply, deployment, operation_key) child rows
 // for multi-operation applies. One apply owns 1..N apply_operations rows.
 type ApplyOperationStore interface {
+	// CountInProgress returns how many apply operations are in progress,
+	// whatever their parent's state: started by a driver and not yet terminal,
+	// by the rule that keeps a rollout's targets reserved. A terminal parent
+	// can still have an operation copying, so a reader deciding whether any
+	// work is live reads this beside ApplyStore.GetUnsettled.
+	CountInProgress(ctx context.Context) (int, error)
+
 	// Insert stores a new apply_operations row and returns its ID.
 	// Fails with a uniqueness error if (apply_id, deployment, operation_key)
 	// already exists.

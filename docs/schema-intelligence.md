@@ -327,6 +327,7 @@ Lint output excerpt:
 ```sql
 -- Lint: 1 violation
 --   [warning] order_events: No primary key defined
+--     Every table should have an explicit primary key
 ```
 
 <details>
@@ -349,7 +350,8 @@ Content-Type: application/json
         "table": "order_events",
         "linter": "primary_key",
         "severity": "warning",
-        "message": "No primary key defined"
+        "message": "No primary key defined",
+        "suggestion": "Every table should have an explicit primary key"
       }]
     }
   }
@@ -455,6 +457,129 @@ schemabot pull -d shop -e production
 `schemabot onboard` and `schemabot init` set it too, and write each skipped
 table into `schemabot.yaml`'s `ignore_tables`.
 
+### Indexes a pull leaves out
+
+A PostgreSQL index whose concurrent build did not finish is invalid: the
+catalog lists it, but the table does not deliver it. A pull leaves such an
+index out of its table's file, so the pulled files plan no changes against the
+same database. Each one comes back in `left_out_indexes` with the reason and
+the fix. An invalid index on a table the pull skipped or `ignore_tables` leaves
+out, or on a partition below such a table, is not listed, since that table has
+no file to declare it in.
+
+The reason depends on the index. While a build is still running on it, the
+reason says to wait for that build. A unique index starts with its rows that
+repeat a key, since building it again fails while they exist. If writes still
+maintain that index, the reason says it still rejects writes that repeat its
+key. The drop is offered outright only when SchemaBot's role can see every
+index build in the database.
+
+```http
+POST /api/pull
+Content-Type: application/json
+
+{"database": "shop", "environment": "production"}
+```
+
+```json
+{
+  "database": "shop",
+  "environment": "production",
+  "namespaces": {
+    "public": {
+      "tables": {"events": "CREATE TABLE events (id bigint PRIMARY KEY, name text NOT NULL);"},
+      "left_out_indexes": [
+        {"table": "events", "index": "events_name_key", "reason": "invalid, a unique index whose concurrent build did not finish. To keep it, resolve the rows with duplicate keys, then declare it in the table's schema file and the apply builds it again. Otherwise drop it with DROP INDEX CONCURRENTLY public.events_name_key."}
+      ]
+    }
+  },
+  "table_count": 1
+}
+```
+
+`schemabot pull` lists each namespace's left-out indexes under a warning:
+
+```sh
+schemabot pull -d shop -e production
+```
+
+```sql
+-- Namespace `public` — 1 table
+-- ⚠️ Left out 1 invalid index, not in the output:
+--   events.events_name_key: invalid, a unique index whose concurrent build did not finish. To keep it, resolve the rows with duplicate keys, then declare it in the table's schema file and the apply builds it again. Otherwise drop it with DROP INDEX CONCURRENTLY public.events_name_key.
+```
+
+`schemabot onboard` and `schemabot init` list them too, after the schema files
+they write.
+
+### Objects a pull leaves out
+
+Schema files declare tables and enum types. A PostgreSQL namespace can also
+hold views, functions, triggers, partitions, sequences, domains and other
+objects that no schema file can declare. SchemaBot leaves them as they are, so
+a pull lists them in `unmanaged_objects`, one entry per object with its `kind`
+and `name`, sorted by kind and then name. A database built only from the
+pulled files won't have them. A function's name carries its argument types,
+and a trigger's or rule's names its table. A namespace with none omits the
+field. A pull for one table leaves it out, since the objects belong to the
+namespace.
+
+Some of these objects are prerequisites of the pulled tables. A table whose
+column uses a domain, or whose default calls a function, fails to create in an
+empty database until that object exists, so create the listed objects before
+replaying the table's DDL.
+
+In an environment with several targets, each namespace's list comes from its
+baseline target, the one whose schema the pull prints. A view that exists only
+on another target is not listed. The comparison between targets covers the
+managed schema, tables and enum types, so a target reported as having the same
+managed schema can still hold different unmanaged objects.
+
+```http
+POST /api/pull
+Content-Type: application/json
+
+{"database": "shop", "environment": "production"}
+```
+
+```json
+{
+  "database": "shop",
+  "environment": "production",
+  "namespaces": {
+    "public": {
+      "tables": {"orders": "CREATE TABLE orders (id bigint PRIMARY KEY, status text NOT NULL);"},
+      "unmanaged_objects": [
+        {"kind": "function", "name": "touch_updated_at()"},
+        {"kind": "partition", "name": "events_2026"},
+        {"kind": "trigger", "name": "orders_touch on orders"},
+        {"kind": "view", "name": "open_orders"}
+      ]
+    }
+  },
+  "table_count": 1
+}
+```
+
+`schemabot pull` lists them under each namespace, one line per kind:
+
+```sh
+schemabot pull -d shop -e production
+```
+
+```sql
+-- Namespace `public` — 1 table
+-- ⚠️ Not in the output: 4 objects schema files don't declare. A database built from these files won't have them:
+--   1 function: touch_updated_at()
+--   1 partition: events_2026
+--   1 trigger: orders_touch on orders
+--   1 view: open_orders
+```
+
+A kind with more than five objects names the first five and counts the rest.
+The JSON names every one. `schemabot onboard` and `schemabot init` list them
+too, after the schema files they write.
+
 ### Databases that span several targets
 
 A database whose environment lists `targets` addresses several targets at once,
@@ -471,7 +596,7 @@ schemabot pull -d shop -e production
 
 ```sql
 -- Target `shop-001` — primary target, whose schema is below
--- Target `shop-002` — same schema as the primary target
+-- Target `shop-002` — same managed schema as the primary target
 -- Target `shop-003` — 2 tables differ from the primary target
 --   shop.audit_log: differs
 --   shop.order_events: missing
@@ -626,7 +751,9 @@ The envelope differs by dialect:
 
 - **Lint.** The MySQL family runs Spirit's schema-shape linters. PostgreSQL
   runs the rules with a PostgreSQL analog — `primary_key`, `has_float`,
-  `name_case`, `redundant_indexes` — as warnings; see
+  `name_case`, `redundant_indexes` — as warnings. A finding's `message` says
+  what is wrong and its `suggestion` says what to change; `suggestion` is
+  omitted for the rules that offer no advice. See
   [lint and safety levels](lint-and-safety-levels.md#auditing-a-live-schema-pull---lint).
   A lint request against a database of any other type is rejected rather than
   answered clean.
@@ -799,6 +926,59 @@ GET /api/progress/apply/apply-example-42
 
 The completed task supplies the DDL evidence; the PR URL supplies the review
 context.
+
+`options` lists the options the apply was submitted with, each set to
+`"true"`: `defer_cutover`, `defer_deploy`, `skip_revert`, `allow_unsafe`, and
+`rollback`, which marks an apply that rolls back an earlier one. It is
+omitted when none was set. A failed apply with `rollback` set left part of the
+change it was undoing in place, so the CLI names it as a failed rollback and
+gives the steps that finish the undo instead of a new apply:
+
+```sh
+schemabot status apply-example-91
+```
+
+Output excerpt:
+
+```text
+┌──────────────────────────────────┐
+│  Apply ID:     apply-example-91  │
+│  Database:     orders            │
+│  Environment:  staging           │
+│  State:        Rollback failed   │
+└──────────────────────────────────┘
+
+  lock wait timeout exceeded
+
+To recover: The rollback did not finish, so part of the change it was undoing is still in place.
+Fix the issue above, then make the schema files describe the schema you want and apply them.
+That apply plans again from the live schema and runs only what is not applied yet.
+```
+
+<details>
+<summary>API equivalent</summary>
+
+```http
+GET /api/progress/apply/apply-example-91
+```
+
+```json
+{
+  "apply_id": "apply-example-91",
+  "state": "failed",
+  "database": "orders",
+  "environment": "staging",
+  "error_message": "lock wait timeout exceeded",
+  "options": {"rollback": "true"},
+  "tables": [{
+    "table_name": "orders",
+    "ddl": "ALTER TABLE `orders` DROP INDEX `idx_created_at`",
+    "status": "failed"
+  }]
+}
+```
+
+</details>
 
 ### Watch a change live
 
@@ -1895,12 +2075,14 @@ carries it gets no size line. A change the engine refuses carries
 ```
 
 A table change can also carry `notes`: facts about running it that its DDL
-does not show. They are display-only, and `schemabot plan` and the PR comment
-print each one on its own line beneath the statement. PostgreSQL adds them when
-a schema file declares an index whose live copy a failed concurrent build
-left invalid. The plan creates the index again, and the notes say the create
-replaces the invalid copy once no build is running on it and, for a unique
-index, that the build fails while rows repeat its key:
+does not show. They are display-only. Each note is one callout beneath the
+statement: `schemabot plan` and the PR comment print its first line on an ℹ️
+line, and each later line, after a line feed, as a bullet beneath it.
+PostgreSQL adds one when a schema file declares an index whose live copy a
+failed concurrent build left invalid. The plan creates the index again, and
+the note names the index, says the create replaces the invalid copy once no
+build is running on it and, for a unique index, says that the build fails
+while rows repeat its key:
 
 ```json
 {
@@ -1908,8 +2090,7 @@ index, that the build fails while rows repeat its key:
   "ddl": "CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON public.events USING btree (name)",
   "change_type": "create_index",
   "notes": [
-    "Rebuilds invalid index \"public\".\"events_name_key\": once no build is running on it, the apply drops the invalid copy and builds it again.",
-    "The build fails while rows repeat its key (\"name\")."
+    "Rebuilds invalid index `public.events_name_key`:\nOnce no build is running on it, the apply drops the invalid copy and builds it again.\nThe build fails while rows repeat its key (`name`)."
   ]
 }
 ```
@@ -1917,8 +2098,9 @@ index, that the build fails while rows repeat its key:
 ```text
      ~ events
        CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON public.events USING btree (name);
-       ℹ️ Rebuilds invalid index "public"."events_name_key": once no build is running on it, the apply drops the invalid copy and builds it again.
-       ℹ️ The build fails while rows repeat its key ("name").
+       ℹ️ Rebuilds invalid index `public.events_name_key`:
+          - Once no build is running on it, the apply drops the invalid copy and builds it again.
+          - The build fails while rows repeat its key (`name`).
 ```
 
 History records executions. Plans describe what was proposed.
@@ -2197,16 +2379,16 @@ and is omitted when every entry matched.
 
 An apply can be rolled back only if the plan saved the namespace's current
 schema as schema files. When a live table carries something a schema file
-cannot declare, such as a PostgreSQL foreign key added `NOT VALID`, the plan
-still applies but cannot save that schema. The change lists each such table in
-`rollback_blockers` with the reason:
+cannot declare, such as a PostgreSQL table with both row-level security and a
+foreign key, the plan still applies but cannot save that schema. The change
+lists each such table in `rollback_blockers` with the reason:
 
 ```json
 {
   "namespace": "public",
   "table_changes": [{"table_name": "users", "ddl": "ALTER TABLE users ADD COLUMN email text", "change_type": "alter"}],
   "rollback_blockers": [
-    {"table": "orders", "reason": "holds a foreign key added NOT VALID, which a schema file cannot declare"}
+    {"table": "documents", "reason": "foreign keys are not supported in desired row security"}
   ]
 }
 ```
@@ -2242,8 +2424,8 @@ Response excerpt from the plan request (illustrative values):
 `schemabot plan` prints the same plan's disclosure lines as:
 
 ```text
-ℹ️  Ignored tables in namespace app (leading underscore): _orders_old
-ℹ️  Ignored tables in namespace app (archive naming): events_archive_2025_01, orders_archive_2024
+ℹ️  Tables in app skipped for their leading underscore: _orders_old
+ℹ️  Tables in app kept because their names mark them as archives: events_archive_2025_01, orders_archive_2024
 
 ⚠️  drop_tables entry "_orders_olds" names no table on the target, so this plan drops nothing for it. Fix the name, or remove the entry if the table is already gone.
 ```

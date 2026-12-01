@@ -105,6 +105,38 @@ func TestExecutionVerdict(t *testing.T) {
 			wantReason: `statement for table "users": the change needs a full copy of the table, which SchemaBot's PostgreSQL support does not run yet; reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot`,
 		},
 		{
+			name: "copy and swap for a type change that narrows a column",
+			statement: pgplan.Statement{SQL: "ALTER TABLE public.users ALTER COLUMN status TYPE varchar(4)",
+				Route: planner.RouteCopyAndSwap, Backend: router.BackendCopyAndSwap, Disposition: router.DispositionUnavailable,
+				Decisions: []planner.Decision{{Route: planner.RouteCopyAndSwap, Reason: planner.ReasonTypeRewrite, LiveType: "text"}}},
+			wantMode:   engine.ExecutionModeBlocked,
+			wantReason: "statement for table \"users\" changes column \"status\" to varchar(4), which fails on any existing value varchar(4) cannot hold; list them with `SELECT * FROM public.users WHERE length(rtrim(status::text, ' ')) > 4 LIMIT 20`; change those values so they fit, then reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot, since SchemaBot's PostgreSQL support does not run a full copy of the table yet",
+		},
+		{
+			name: "copy and swap for a type change whose refusal outgrows an apply error",
+			statement: pgplan.Statement{SQL: "ALTER TABLE public.users ALTER COLUMN customer_delivery_status TYPE varchar(4)",
+				Route: planner.RouteCopyAndSwap, Backend: router.BackendCopyAndSwap, Disposition: router.DispositionUnavailable,
+				Decisions: []planner.Decision{{Route: planner.RouteCopyAndSwap, Reason: planner.ReasonTypeRewrite, LiveType: "text"}}},
+			wantMode:   engine.ExecutionModeBlocked,
+			wantReason: "statement for table \"users\" changes column \"customer_delivery_status\" to varchar(4), which fails on any existing value varchar(4) cannot hold; list them with `SELECT * FROM public.users WHERE length(rtrim(customer_delivery_status::text, ' ')) > 4 LIMIT 20`; change those values so they fit, then reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot, since SchemaBot's PostgreSQL support does not run a full copy of the table yet",
+		},
+		{
+			name: "copy and swap for a type change whose finder cannot reach the PR comment intact",
+			statement: pgplan.Statement{SQL: "ALTER TABLE public.users ALTER COLUMN \"st`atus\" TYPE varchar(4)",
+				Route: planner.RouteCopyAndSwap, Backend: router.BackendCopyAndSwap, Disposition: router.DispositionUnavailable,
+				Decisions: []planner.Decision{{Route: planner.RouteCopyAndSwap, Reason: planner.ReasonTypeRewrite, LiveType: "text"}}},
+			wantMode:   engine.ExecutionModeBlocked,
+			wantReason: "statement for table \"users\" changes column \"st`atus\" to varchar(4), which fails on any existing value varchar(4) cannot hold; find them by checking \"st`atus\" for values outside the limits of varchar(4); change those values so they fit, then reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot, since SchemaBot's PostgreSQL support does not run a full copy of the table yet",
+		},
+		{
+			name: "copy and swap for a type change every live value fits",
+			statement: pgplan.Statement{SQL: "ALTER TABLE public.users ALTER COLUMN id TYPE text",
+				Route: planner.RouteCopyAndSwap, Backend: router.BackendCopyAndSwap, Disposition: router.DispositionUnavailable,
+				Decisions: []planner.Decision{{Route: planner.RouteCopyAndSwap, Reason: planner.ReasonTypeRewrite, LiveType: "bigint"}}},
+			wantMode:   engine.ExecutionModeBlocked,
+			wantReason: `statement for table "users": the change needs a full copy of the table, which SchemaBot's PostgreSQL support does not run yet; reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot`,
+		},
+		{
 			name: "copy and swap for a stored generated column",
 			statement: pgplan.Statement{Route: planner.RouteCopyAndSwap, Backend: router.BackendCopyAndSwap,
 				Disposition: router.DispositionUnavailable, Decisions: []planner.Decision{{Route: planner.RouteCopyAndSwap, Reason: planner.ReasonGeneratedStored}}},
@@ -157,7 +189,7 @@ func TestExecutionVerdict(t *testing.T) {
 				mode:         tt.wantMode,
 				reason:       tt.wantReason,
 				unrecognized: tt.wantUnrecognized,
-			}, executionVerdict(version, "", tt.statement, "users"))
+			}, executionVerdict(version, "", tt.statement, "public", "users"))
 		})
 	}
 }
@@ -197,7 +229,7 @@ func TestPublishedWithoutKeyNamesThePublications(t *testing.T) {
 				Disposition:  router.DispositionRefuse,
 				Cause:        executor.CreateShapePublishedWithoutKey,
 				Publications: tc.publications,
-			}, "users"))
+			}, "public", "users"))
 	}
 }
 
@@ -220,7 +252,7 @@ func TestCreateShapeRefusalReasonCoversEveryCause(t *testing.T) {
 				executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{
 					Disposition: router.DispositionRefuse,
 					Cause:       cause,
-				}, "users"))
+				}, "public", "users"))
 		})
 	}
 }
@@ -235,7 +267,7 @@ func TestExecutionVerdictUnknownCreateShapeCause(t *testing.T) {
 	}, executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{
 		Disposition: router.DispositionRefuse,
 		Cause:       executor.CreateShapeCause("unknown"),
-	}, "users"))
+	}, "public", "users"))
 }
 
 // A refusal with no cause comes from outside the create path; the generic
@@ -246,7 +278,7 @@ func TestExecutionVerdictEmptyCreateShapeCause(t *testing.T) {
 		reason: `statement for table "users" is refused: it cannot be executed safely as written`,
 	}, executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{
 		Disposition: router.DispositionRefuse,
-	}, "users"))
+	}, "public", "users"))
 }
 
 // TestExecutionVerdictRunsPartitionedIndexBuild pins that the planner's
@@ -259,7 +291,7 @@ func TestExecutionVerdictRunsPartitionedIndexBuild(t *testing.T) {
 		Backend:     router.BackendNative,
 		Execution:   planner.ExecutionPartitionedIndexBuild,
 		ExecSQL:     []string{"CREATE INDEX events_created_at_idx ON public.events (created_at)"},
-	}, "events"))
+	}, "public", "events"))
 }
 
 // TestExecutionVerdictBlocksPartitionedIndexShapeTheBuildRefuses pins that a
@@ -277,14 +309,14 @@ func TestExecutionVerdictBlocksPartitionedIndexShapeTheBuildRefuses(t *testing.T
 	assert.Equal(t, stepVerdict{
 		mode:   engine.ExecutionModeBlocked,
 		reason: `statement for table "events": the index on "events" names a TABLESPACE, which the partitions' indexes would not use; remove the TABLESPACE clause from the schema file, then re-plan against the current schema`,
-	}, executionVerdict(pgplan.FormatVersion, "", statement, "events"))
+	}, executionVerdict(pgplan.FormatVersion, "", statement, "public", "events"))
 
 	statement.ExecSQL = []string{"CREATE INDEX a_idx ON public.events (a)", "CREATE INDEX b_idx ON public.events (b)"}
 	assert.Equal(t, stepVerdict{
 		mode:         engine.ExecutionModeBlocked,
 		reason:       `statement for table "events" has an unrecognized planner verdict`,
 		unrecognized: &unrecognizedPlannerVocabulary{kind: "partitioned_index_build_steps", value: "2"},
-	}, executionVerdict(pgplan.FormatVersion, "", statement, "events"))
+	}, executionVerdict(pgplan.FormatVersion, "", statement, "public", "events"))
 }
 
 // Every execution contract the planner can attach either runs or is blocked
@@ -295,6 +327,7 @@ func TestExecutionContractVerdictCoversEveryExecution(t *testing.T) {
 		planner.ExecutionBlockingIndexDrop:          blockingIndexDropReason("users"),
 		planner.ExecutionPartitionedKeyBuild:        partitionedKeyBuildReason("users"),
 		planner.ExecutionPartitionedForeignKeyBuild: partitionedForeignKeyBuildReason("users"),
+		planner.ExecutionOnlineAttach:               onlineAttachReason("users"),
 	}
 	for _, execution := range planner.Executions() {
 		t.Run(string(execution), func(t *testing.T) {
@@ -359,7 +392,7 @@ func TestRewriteRequiredReasonCoversEveryGuidance(t *testing.T) {
 				executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{
 					Disposition: router.DispositionRewriteRequired,
 					Guidance:    guidance,
-				}, "users"))
+				}, "public", "users"))
 		})
 	}
 }
@@ -375,7 +408,7 @@ func TestExecutionVerdictUnknownGuidance(t *testing.T) {
 	}, executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{
 		Disposition: router.DispositionRewriteRequired,
 		Guidance:    suggest.Guidance("unknown"),
-	}, "users"))
+	}, "public", "users"))
 }
 
 // A refused foreign-key drop carries the planner's cause, and each cause gets
@@ -411,7 +444,7 @@ func TestExecutionVerdictForeignKeyDropRefusal(t *testing.T) {
 					Reason:       verdict.ReasonDeclarativeForeignKey,
 					RefusalCause: tt.cause,
 					Drops:        tt.drops,
-				}, "users"))
+				}, "public", "users"))
 		})
 	}
 }
@@ -442,7 +475,7 @@ func TestExecutionVerdictGeneratedExpressionChange(t *testing.T) {
 				Kind:        schemadiff.ChangeSetGeneratedExpression,
 				Disposition: router.DispositionRefuse,
 				Reason:      verdict.ReasonUnsupportedStatement,
-			}, "events"))
+			}, "public", "events"))
 		})
 	}
 }
@@ -2143,7 +2176,7 @@ func TestExecutionVerdictForManyViewsKeepsTheRecipeWithinTheClamp(t *testing.T) 
 		DependentViewDropOrder:     order,
 		DependentMaterializedViews: order[38:],
 	}
-	got := executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{Disposition: router.DispositionRefuse, Decisions: []planner.Decision{d}}, "orders")
+	got := executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{Disposition: router.DispositionRefuse, Decisions: []planner.Decision{d}}, "public", "orders")
 	require.Nil(t, got.unrecognized)
 	verdict := got.reason
 	require.Greater(t, len(verdict), presentation.MaxBlockedCauseLen, "the drop order alone outgrows the clamp")
@@ -2271,6 +2304,30 @@ func TestExecutionVerdictNamesTheObjectsThatBlockAColumnChange(t *testing.T) {
 			want: `statement for table "orders" is refused: it drops a column that triggers "audit" ON "public"."orders", "stamp" ON "public"."orders" read; first change the triggers outside SchemaBot so they no longer read the column, then plan again`,
 		},
 		{
+			name: "a rule on a dropped column",
+			decision: planner.Decision{Reason: planner.ReasonDependentRule, Kind: pgstatement.OpDropColumn, DependentFix: planner.DependentFixRewriteDependents,
+				DependentRules: []string{`"soft_delete" ON "public"."orders"`}},
+			want: `statement for table "orders" is refused: it drops a column that rule "soft_delete" ON "public"."orders" reads; first change the rule outside SchemaBot so it no longer reads the column, then plan again`,
+		},
+		{
+			name: "a rule on a type change that runs in place",
+			decision: planner.Decision{Reason: planner.ReasonDependentRule, Kind: pgstatement.OpAlterColumnType, DependentFix: planner.DependentFixRecreateAroundChange,
+				DependentRules: []string{`"soft_delete" ON "public"."orders"`}},
+			want: `statement for table "orders" is refused: it changes the type of a column that rule "soft_delete" ON "public"."orders" reads, which SchemaBot cannot run yet; the change does not rewrite the table, so outside SchemaBot, through a separately reviewed process, drop the rule, change the column, and recreate it in one transaction, which never leaves the table without it; in the same transaction, use ALTER TABLE to set each recreated rule back to the firing mode it had (disabled, replica or always), since a recreated one fires in the default mode, then plan again`,
+		},
+		{
+			name: "a policy, a trigger, and a rule on a dropped column",
+			decision: planner.Decision{Reason: planner.ReasonDependentPolicy, Kind: pgstatement.OpDropColumn, DependentFix: planner.DependentFixRewriteDependents,
+				DependentPolicies: []string{`"owner_only" ON "public"."orders"`}, DependentTriggers: []string{`"audit" ON "public"."orders"`}, DependentRules: []string{`"soft_delete" ON "public"."orders"`}},
+			want: `statement for table "orders" is refused: it drops a column that row security policy "owner_only" ON "public"."orders", trigger "audit" ON "public"."orders", and rule "soft_delete" ON "public"."orders" read; first change the policy in the schema file that declares it, the trigger outside SchemaBot, and the rule outside SchemaBot so they no longer read the column, then plan again`,
+		},
+		{
+			name: "a view and a rule over a retype that rewrites the table",
+			decision: planner.Decision{Reason: planner.ReasonDependentView, Kind: pgstatement.OpAlterColumnType, DependentFix: planner.DependentFixExpandContract,
+				DependentViews: []string{`"public"."order_remarks"`}, DependentRules: []string{`"soft_delete" ON "public"."orders"`}},
+			want: `statement for table "orders" is refused: it changes the type of a column that view "public"."order_remarks" and rule "soft_delete" ON "public"."orders" read and rewrites the table, which SchemaBot cannot run yet; add a column of the new type, have the application write to both while you backfill it, change the rule and the view outside SchemaBot to read the new column, move the application's reads to it, and drop the old column once unused, each as its own change; change the view in one transaction, dropping and recreating it and restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults, then plan again`,
+		},
+		{
 			name: "a policy and a trigger on a dropped column",
 			decision: planner.Decision{Reason: planner.ReasonDependentPolicy, Kind: pgstatement.OpDropColumn, DependentFix: planner.DependentFixRewriteDependents,
 				DependentPolicies: []string{`"owner_only" ON "public"."orders"`}, DependentTriggers: []string{`"audit" ON "public"."orders"`}},
@@ -2298,7 +2355,7 @@ func TestExecutionVerdictNamesTheObjectsThatBlockAColumnChange(t *testing.T) {
 			name: "a trigger and two generated columns on a type change that runs in place",
 			decision: planner.Decision{Reason: planner.ReasonDependentTrigger, Kind: pgstatement.OpAlterColumnType, DependentFix: planner.DependentFixRecreateAroundChange,
 				DependentTriggers: []string{`"audit" ON "public"."orders"`}, DependentGeneratedColumns: []string{`"public"."orders"."net"`, `"public"."orders"."total"`}},
-			want: `statement for table "orders" is refused: it changes the type of a column that trigger "audit" ON "public"."orders" and generated columns "public"."orders"."net", "public"."orders"."total" read, which SchemaBot cannot run yet: PostgreSQL refuses the change while any of them stands; to keep them, outside SchemaBot, through a separately reviewed process, drop the trigger and the generated columns, change the column, and recreate them in one transaction, which blocks reads and writes until it commits, through a rewrite of the table when a generated column added back is stored, then plan again`,
+			want: `statement for table "orders" is refused: it changes the type of a column that trigger "audit" ON "public"."orders" and generated columns "public"."orders"."net", "public"."orders"."total" read, which SchemaBot cannot run yet: PostgreSQL refuses the change while any of them stands; to keep them, outside SchemaBot, through a separately reviewed process, drop the trigger and the generated columns, change the column, and recreate them in one transaction, which blocks reads and writes until it commits, through a rewrite of the table when a generated column added back is stored; in the same transaction, use ALTER TABLE to set each recreated trigger back to the firing mode it had (disabled, replica or always), since a recreated one fires in the default mode, then plan again`,
 		},
 		{
 			name: "a generated column on a change of no named kind",
@@ -2332,7 +2389,7 @@ func TestExecutionVerdictNamesTheObjectsThatBlockAColumnChange(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := executionVerdict(pgplan.FormatVersion, "", refused(tc.decision), "orders")
+			got := executionVerdict(pgplan.FormatVersion, "", refused(tc.decision), "public", "orders")
 			assert.Equal(t, engine.ExecutionModeBlocked, got.mode)
 			assert.Equal(t, tc.want, got.reason)
 			assert.Nil(t, got.unrecognized)
@@ -2357,7 +2414,7 @@ func TestExecutionVerdictReportsADependentFixWithNoSentence(t *testing.T) {
 				mode:         engine.ExecutionModeBlocked,
 				reason:       `statement for table "orders" is refused: it cannot be executed safely as written`,
 				unrecognized: &unrecognizedPlannerVocabulary{kind: "dependent_fix", value: "a-later-path"},
-			}, executionVerdict(pgplan.FormatVersion, "", st, "orders"))
+			}, executionVerdict(pgplan.FormatVersion, "", st, "public", "orders"))
 		})
 	}
 }

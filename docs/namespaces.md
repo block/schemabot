@@ -492,7 +492,7 @@ Two databases share a schema when, in the same environment, both have a target o
 ### Exclusions are disclosed
 
 Every plan that withheld tables says so: the PR plan comment renders an
-`ℹ️ Ignored tables in namespace … (ignore_tables): …`
+`` ℹ️ Tables in … excluded by `ignore_tables`: … ``
 line under the plan summary (also on "no changes" results, so a withheld table
 is distinguishable from a declared one), and the CLI prints the same disclosure
 for `plan` and `apply`. Past five tables the line leads with its count and

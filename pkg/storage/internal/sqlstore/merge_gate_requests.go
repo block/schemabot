@@ -380,12 +380,15 @@ func (s *mergeGateRequestStore) MarkFailed(ctx context.Context, id int64, leaseT
 	return s.mergeGateLeaseResult(ctx, result, id, leaseToken)
 }
 
-func (s *mergeGateRequestStore) FindCompletedAppliesMissingRequest(ctx context.Context, lookback time.Duration, limit int) ([]*storage.Apply, error) {
+func (s *mergeGateRequestStore) FindCompletedAppliesMissingRequest(ctx context.Context, lookback time.Duration, floor time.Time, limit int) ([]*storage.Apply, error) {
 	if lookback <= 0 {
 		return nil, fmt.Errorf("merge gate sweep lookback must be positive")
 	}
 	if limit <= 0 {
 		return nil, fmt.Errorf("merge gate sweep batch size must be positive, got %d", limit)
+	}
+	if floor.IsZero() {
+		return nil, fmt.Errorf("merge gate sweep floor must be set")
 	}
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT `+applyColumnsForApplyAlias+`
@@ -393,10 +396,11 @@ func (s *mergeGateRequestStore) FindCompletedAppliesMissingRequest(ctx context.C
 		LEFT JOIN merge_gate_requests r ON r.apply_id = a.id
 		WHERE a.state = ?
 		  AND a.completed_at > `+s.dialect.RelativeTime(TimestampPrecisionDefault, BeforeCurrentTime, ParameterIntervalAmount(), IntervalSecond)+`
+		  AND a.completed_at >= ?
 		  AND r.id IS NULL
 		ORDER BY a.completed_at, a.id
 		LIMIT ?
-	`, state.Apply.Completed, int64(lookback.Seconds()), limit)
+	`, state.Apply.Completed, int64(lookback.Seconds()), floor, limit)
 	if err != nil {
 		return nil, fmt.Errorf("query completed applies missing merge gate requests: %w", err)
 	}

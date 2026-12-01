@@ -81,6 +81,11 @@ func WriteProgress(data ProgressData) {
 
 	// Build key/value pairs for the detail box
 	displayState := state.Label(data.State)
+	// A failed rollback is named as one, as the watch view and the PR
+	// comment name it, since its recovery differs from a failed apply's.
+	if data.State == state.Apply.Failed && data.IsRollback() {
+		displayState = "Rollback failed"
+	}
 	if state.IsState(data.State, state.Apply.PreparingBranch) && data.Metadata != nil && data.Metadata["existing_branch"] != "" {
 		displayState = "Refreshing branch schema"
 	}
@@ -232,7 +237,7 @@ func WriteProgress(data ProgressData) {
 
 	// Show remediation guidance for failed applies
 	if data.State == state.Apply.Failed {
-		writeFailureGuidance()
+		writeFailureGuidance(data.IsRollback())
 	}
 	// A shard that failed while others still run can be retried once they
 	// settle. Watch offers the stop key, so no stop command is printed here.
@@ -391,9 +396,15 @@ func FormatVSchemaDiff(diff, indent string) string {
 	return b.String()
 }
 
-// writeFailureGuidance prints remediation instructions for failed applies.
-func writeFailureGuidance() {
+// writeFailureGuidance prints remediation instructions for failed applies. A
+// failed rollback gets the steps that finish the undo, since a new apply of
+// the schema files as they stand would plan the change again.
+func writeFailureGuidance(rollback bool) {
 	fmt.Println()
+	if rollback {
+		fmt.Printf("%sTo recover:%s %s\n", ANSIBold, ANSIReset, presentation.RollbackFailedRecovery)
+		return
+	}
 	fmt.Printf("%sTo recover:%s Fix the issue above, then run a new apply.\n", ANSIBold, ANSIReset)
 	fmt.Printf("The new apply %s.\n", presentation.NewApplyRunsWhatRemains)
 }

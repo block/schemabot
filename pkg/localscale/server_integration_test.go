@@ -278,14 +278,19 @@ func TestBranchLifecycle(t *testing.T) {
 		assert.Fail(t, "expected branch to be ready after waiting")
 	}
 
-	// Creating a duplicate branch should fail
+	// Creating a branch whose name is taken fails the way PlanetScale fails
+	// it: an unprocessable request, which the SDK maps to its retry code,
+	// with the message the PlanetScale engine reads to reuse the branch.
 	_, err = testClient.CreateBranch(ctx, &ps.CreateDatabaseBranchRequest{
 		Organization: testOrg,
 		Database:     testDB,
 		Name:         branchName,
 		ParentBranch: "main",
 	})
-	assert.Error(t, err, "expected error creating duplicate branch")
+	psErr, ok := errors.AsType[*ps.Error](err)
+	require.True(t, ok, "expected a PlanetScale API error creating a duplicate branch, got %v", err)
+	assert.Equal(t, ps.ErrRetry, psErr.Code)
+	assert.Equal(t, "Name has already been taken", psErr.Error())
 }
 
 func TestGetKeyspaceVSchema(t *testing.T) {

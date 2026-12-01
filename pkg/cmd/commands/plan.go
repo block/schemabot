@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -50,6 +51,17 @@ func (cmd *PlanCmd) Run(g *Globals) error {
 			return client.ExitWithJSON("config_error", err.Error())
 		}
 		return err
+	}
+
+	fromProject, err := g.applyProjectProfile(cfg)
+	if err != nil {
+		if cmd.JSON {
+			return client.ExitWithJSON("config_error", err.Error())
+		}
+		return err
+	}
+	if fromProject && !cmd.JSON {
+		writeProjectProfile(os.Stdout, g.Profile)
 	}
 
 	ep, err := client.ResolveEndpointWithProfile(g.Endpoint, g.Profile)
@@ -433,8 +445,8 @@ func writeRolloutPlanBody(result *apitypes.PlanResponse, isApply bool) {
 		templates.WriteBlockedChanges(templates.BlockedChangeNotices(plans[i]), presentation.BlockedChangesHeading, presentation.BlockedChangesRemedy)
 		rolloutWork = append(rolloutWork, work[i])
 	}
-	if lint := result.LintNonErrors(); len(lint) > 0 {
-		templates.WriteLintViolations(lint)
+	if lint := rolloutLint(result); len(lint) > 0 {
+		templates.WriteRolloutLintViolations(lint, noun, rollout.Members)
 	}
 	writePlanGuidance(result, isApply)
 	// The summary counts what the rollout runs the way the PR comment does,
@@ -453,6 +465,23 @@ func writeRolloutPlanBody(result *apitypes.PlanResponse, isApply bool) {
 	// A rollout reports no rollback blockers: rollback is refused for an
 	// environment with more than one target whatever each member saved, so
 	// naming tables as the reason would point the reader at the wrong cause.
+}
+
+// rolloutLint is the advisory lint a rollout's plan lists. Members planned
+// against their own live schemas each raise their own findings, so the
+// rollout's merged findings are listed, naming the members that raised a
+// finding only some did, as the PR comment lists them. A mirrored rollout runs
+// the primary's plan everywhere, so its findings are the primary's.
+func rolloutLint(result *apitypes.PlanResponse) []apitypes.LintViolationResponse {
+	rollout := result.WholeRollout()
+	if !rollout.Independent || len(rollout.LintResults) == 0 {
+		return result.LintNonErrors()
+	}
+	lint := make([]apitypes.LintViolationResponse, 0, len(rollout.LintResults))
+	for _, v := range rollout.LintResults {
+		lint = append(lint, *v)
+	}
+	return lint
 }
 
 // shownUnmatchedDropTables is the unmatched drop_tables entries the plan
@@ -639,12 +668,17 @@ func combinePlanWork(groups []planWork) planSummary {
 // writeChangesBody writes one plan's changes, unsafe warnings, lint, and
 // summary.
 func writeChangesBody(result *apitypes.PlanResponse, isApply bool) {
-	// The exempt-table disclosure renders on both branches: a clean result is
-	// exactly where a reader needs to tell an exempted live table from one the
-	// plan simply found declared.
+	// The lint findings and the exempt-table disclosure render on both
+	// branches: a clean result is exactly where a reader needs to tell an
+	// exempted live table from one the plan simply found declared.
 	w := collectPlanWork(result)
 	if w.empty() {
 		templates.WriteNoChanges()
+		// A plan with nothing to run can still carry a finding, such as an
+		// enum label the file dropped that stays on the type.
+		if lint := result.LintNonErrors(); len(lint) > 0 {
+			templates.WriteLintViolations(lint)
+		}
 		templates.WriteExemptTables(result.ExemptTables)
 		templates.WriteUnmatchedDropTables(shownUnmatchedDropTables(result))
 		return

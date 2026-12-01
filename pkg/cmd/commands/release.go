@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/block/schemabot/pkg/apitypes"
@@ -18,7 +19,7 @@ type ReleaseCmd struct {
 }
 
 // Run executes the release command.
-func (cmd *ReleaseCmd) Run(g *Globals) error {
+func (cmd *ReleaseCmd) Run(ctx context.Context, g *Globals) error {
 	if err := cmd.RequireApplyID(); err != nil {
 		return err
 	}
@@ -72,5 +73,5 @@ func (cmd *ReleaseCmd) Run(g *Globals) error {
 		return nil
 	}
 	fmt.Println()
-	return watchControlledApply(ep, cmd.ApplyID, cmd.Environment, true)
+	return followControlledApply(ctx, ep, cmd.ApplyID, cmd.Environment)
 }

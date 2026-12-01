@@ -130,6 +130,23 @@ func TestE2EMergeGateSkipsClosedSiblingPR(t *testing.T) {
 	assert.Equal(t, storage.MergeGateCompleted, finished.State)
 }
 
+// A merged sibling PR's change is already on the default branch, so its stored
+// plan no longer gates anything. The request completes without re-planning it,
+// even though its stored plan predates the schema change.
+func TestE2EMergeGateSkipsMergedSiblingPR(t *testing.T) {
+	m := newMergeGateSkipHarness(t, "webhook_mergegate_merged", "webhook_mergegate_merged")
+	closed := "closed"
+	m.github.PRState.Store(&closed)
+	m.github.PRMerged.Store(true)
+
+	finished := m.drain(t, 91000102)
+
+	assert.Contains(t, m.logs.String(), "merge gate skipping closed PR")
+	assert.Contains(t, m.logs.String(), "merged=true")
+	m.assertCheckUntouched(t)
+	assert.Equal(t, storage.MergeGateCompleted, finished.State)
+}
+
 // A sibling PR whose changes are all to another database has nothing to
 // re-plan for the target. That is a determinate answer, not uncertainty, so its
 // stored check state is left alone and the request completes.

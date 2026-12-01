@@ -765,14 +765,16 @@ func TestInitProgressHeading(t *testing.T) {
 	}
 }
 
-// The import says which tables it left to the database and why, before the
-// next step, so the operator learns at setup that SchemaBot will not manage
-// them.
+// The import leads with the tables it left to the database and says why,
+// before the next step, so the operator learns at setup that SchemaBot will
+// not manage them rather than reading that the schema is ready.
 func TestInitCompletionNamesSkippedTables(t *testing.T) {
 	output := stripAnsi(initCompletion(&initResult{SchemaDir: "schema", Profile: "default", Tables: 1, SkippedTables: []initSkippedTable{
 		{Namespace: "public", Table: "audit_log", Reason: "unlogged tables cannot be rendered as a desired schema"},
 	}}, "development", "default", "schemabot"))
 	require.Contains(t, output, "Not managed: 1 table has no schema file, so schemabot.yaml lists it in ignore_tables:\n    public.audit_log: unlogged tables cannot be rendered as a desired schema\n\n  Make your first edit")
+	require.Contains(t, output, "  Schema ready for 1 of 2 tables\n")
+	require.NotContains(t, output, "Your schema is ready")
 
 	output = initCompletion(&initResult{SchemaDir: "schema", Profile: "default", Tables: 1}, "development", "default", "schemabot")
 	require.NotContains(t, output, "Not managed")
@@ -835,4 +837,47 @@ func TestInitAcceptsVitessOnlyAsASample(t *testing.T) {
 	}
 	err := byHand.collectInputsWithTerminalState(t.Context(), &Globals{}, false, false)
 	require.ErrorContains(t, err, "init --sample --type vitess")
+}
+
+// init names the objects it left out of the schema files, by namespace and
+// kind, so the developer knows a database built from the files won't have
+// them. An import with none says nothing about them.
+func TestInitCompletionNamesUnmanagedObjects(t *testing.T) {
+	output := stripAnsi(initCompletion(&initResult{SchemaDir: "schema", Profile: "default", Tables: 1, UnmanagedObjects: []initUnmanagedObject{
+		{Namespace: "app", Kind: "view", Name: "open_orders"},
+		{Namespace: "app", Kind: "function", Name: "touch_updated_at"},
+		{Namespace: "billing", Kind: "partition", Name: "invoices_2026"},
+	}}, "development", "default", "schemabot"))
+	require.Contains(t, output, "Not in the schema files: 3 objects SchemaBot doesn't manage. It leaves them as they are, but a database built from these files won't have them:\n    app: 1 view: open_orders\n    app: 1 function: touch_updated_at\n    billing: 1 partition: invoices_2026\n")
+
+	output = initCompletion(&initResult{SchemaDir: "schema", Profile: "default", Tables: 1}, "development", "default", "schemabot")
+	require.NotContains(t, output, "Not in the schema files")
+}
+
+// An import whose schema files left out an invalid index names it under the
+// completion with the statements that clear it, so the operator learns of an
+// index the table does not deliver even though no file declares it.
+func TestInitCompletionNamesLeftOutIndexes(t *testing.T) {
+	output := stripAnsi(initCompletion(&initResult{SchemaDir: "schema", Profile: "default", Tables: 1, LeftOutIndexes: []initLeftOutIndex{
+		{Namespace: "app", Table: "events", Index: "events_name_idx", Reason: "invalid, a concurrent build that did not finish. To keep it, declare it in the table's schema file and the apply builds it again. Otherwise drop it with DROP INDEX CONCURRENTLY app.events_name_idx."},
+	}}, "development", "default", "schemabot"))
+	require.Contains(t, output, "Left out: 1 invalid index, not in the schema files:\n    app.events.events_name_idx: invalid, a concurrent build that did not finish. To keep it, declare it in the table's schema file and the apply builds it again. Otherwise drop it with DROP INDEX CONCURRENTLY app.events_name_idx.\n\n  Make your first edit")
+	require.Contains(t, output, "✓ Your schema is ready", "every table is managed, so the schema is ready")
+
+	output = initCompletion(&initResult{SchemaDir: "schema", Profile: "default", Tables: 1}, "development", "default", "schemabot")
+	require.NotContains(t, output, "Left out")
+}
+
+// Namespaces, tables and object names come from the database catalog, so the
+// setup summaries print them without terminal escapes or bidi overrides.
+func TestInitSummariesStripControlText(t *testing.T) {
+	unmanaged := initUnmanagedSummary([]initUnmanagedObject{{Namespace: "app\x1b[2J", Kind: "view", Name: "report\u202e"}})
+	assert.Contains(t, unmanaged, "    app: 1 view: report\n")
+	assert.NotContains(t, unmanaged, "\x1b")
+	assert.NotContains(t, unmanaged, "\u202e")
+
+	skipped := initSkippedSummary([]initSkippedTable{{Namespace: "app\u202e", Table: "events\x1b[0m", Reason: "no primary key"}})
+	assert.Contains(t, skipped, "    app.events: no primary key\n")
+	assert.NotContains(t, skipped, "\x1b")
+	assert.NotContains(t, skipped, "\u202e")
 }

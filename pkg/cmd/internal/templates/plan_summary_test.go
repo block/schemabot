@@ -199,3 +199,34 @@ func TestWriteNamespaceChangesCollapsesFinalizedKeyspacesWithTheSameDDL(t *testi
 	listed := ansi.Strip(captureStdout(t, func() { WriteNamespaceChanges(finalizeOnly, false, "payments", schema.DialectMySQL) }))
 	assert.Equal(t, 6, strings.Count(listed, "~ Finalized by the engine once every shard's DDL has landed"), "%s", listed)
 }
+
+// A PostgreSQL set of new objects is one change stored under its first table,
+// and the summary names each type and each table it creates.
+func TestDDLSummaryParts_CountsEachObjectOfANewObjectSet(t *testing.T) {
+	changes := []DDLChange{
+		{ChangeType: "CREATE", Namespace: "public", TableName: "orders", DDL: "CREATE TYPE order_status AS ENUM ('new'); " +
+			"CREATE TABLE orders (id bigint, status order_status); CREATE INDEX orders_status_idx ON orders (status); " +
+			"CREATE TABLE refunds (id bigint, status order_status)"},
+		{ChangeType: "CREATE", Namespace: "public", TableName: "notes", DDL: "CREATE TABLE notes (id bigint)"},
+	}
+	require.Equal(t, []string{"3 tables to create", "1 type to create"}, ddlSummaryParts(changes))
+}
+
+// A PostgreSQL set of new objects, stored as one create under its first
+// table, counts each type and each table it creates on both surfaces (UX-6):
+// the CLI reads the set from the change record, and the PR comment from the
+// statement it shows.
+func TestPlanSummarySurfacesCountASetOfNewObjects(t *testing.T) {
+	const set = `CREATE TYPE app.order_status AS ENUM ('pending', 'paid');
+CREATE TABLE app.orders (id bigint PRIMARY KEY, status app.order_status NOT NULL);
+CREATE INDEX orders_status_idx ON app.orders (status);
+CREATE TABLE app.refunds (id bigint PRIMARY KEY, status app.order_status NOT NULL);`
+	cliChanges := []DDLChange{{ChangeType: "CHANGE_TYPE_CREATE", Namespace: "app", TableName: "orders", DDL: set}}
+	commentData := webhooktemplates.PlanCommentData{
+		DatabaseType: "postgres",
+		Changes:      []webhooktemplates.KeyspaceChangeData{{Keyspace: "app", Statements: []string{set}}},
+	}
+
+	assert.Equal(t, []string{"2 tables to create", "1 type to create"}, ddlSummaryParts(cliChanges))
+	assert.Contains(t, webhooktemplates.RenderPlanComment(commentData), "**2** tables to create, **1** type to create")
+}

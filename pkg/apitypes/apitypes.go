@@ -733,6 +733,35 @@ type PulledNamespace struct {
 	// cannot be created without it. An engine whose enums live only in column
 	// definitions leaves it empty.
 	EnumTypes map[string]string `json:"enum_types,omitempty"`
+	// LeftOutIndexes are the live indexes the pull left out of their tables'
+	// files because the table does not deliver them, such as a concurrent
+	// build that did not finish, in table and index order.
+	LeftOutIndexes []LeftOutIndex `json:"left_out_indexes,omitempty"`
+	// UnmanagedObjects are the namespace's schema objects that schema files do
+	// not declare and SchemaBot does not change, such as views, functions,
+	// triggers and partitions, in kind and name order. A database built from
+	// the pulled files lacks them.
+	UnmanagedObjects []UnmanagedObject `json:"unmanaged_objects,omitempty"`
+}
+
+// UnmanagedObject is a live schema object a pull reports but does not write,
+// because schema files do not declare objects of its kind.
+type UnmanagedObject struct {
+	// Kind is the object's kind, such as "view", "function" or "partition".
+	Kind string `json:"kind"`
+	// Name is the object's name within its namespace. A name an engine can
+	// overload, such as a function's, carries its argument types.
+	Name string `json:"name"`
+}
+
+// LeftOutIndex is a live index a pull left out of its table's file because
+// the table does not deliver it, and how the operator clears it.
+type LeftOutIndex struct {
+	Table string `json:"table"`
+	Index string `json:"index"`
+	// Reason says why the index is left out and gives the statements that
+	// clear it.
+	Reason string `json:"reason"`
 }
 
 // SkippedTable is a live table a pull, or a plan's rollback capture, left
@@ -1104,6 +1133,28 @@ type PlanResponse struct {
 	// request only. Empty when no freeze covers the change, or when SchemaBot
 	// could not read the freezes.
 	Freezes []Freeze `json:"freezes,omitempty"`
+	// RollbackKeeps lists, on a rollback plan only, the changes the apply
+	// being rolled back made that the rollback leaves in place, in the order
+	// the apply ran them. A rollback restores the namespace's tables, so a
+	// type the apply created and a label it added stay. Empty on every other
+	// plan, and on a rollback whose source apply changed no type.
+	RollbackKeeps []*RollbackKeptChange `json:"rollback_keeps,omitempty"`
+	// RollbackKeepsPlanID is the stored plan the rolled-back apply ran, which
+	// holds every statement RollbackKeeps lists. Empty when RollbackKeeps is.
+	RollbackKeepsPlanID string `json:"rollback_keeps_plan_id,omitempty"`
+	// RollbackLeavesAlone lists, on a rollback plan only, the tables that
+	// differ from the schema the rolled-back apply started from although the
+	// apply did not change them, such as a table altered outside SchemaBot
+	// since. A rollback runs only the inverse of its apply, so it leaves these
+	// tables as they are and plans nothing for them. Empty on every other plan.
+	RollbackLeavesAlone []*RollbackLeftTable `json:"rollback_leaves_alone,omitempty"`
+}
+
+// RollbackLeftTable is a table a rollback leaves as it is
+// (PlanResponse.RollbackLeavesAlone).
+type RollbackLeftTable struct {
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
 }
 
 // PlanRolloutResponse is the plan of every member of a rollout.
@@ -1145,6 +1196,12 @@ type PlanRolloutResponse struct {
 	// lists can still drop a table on another member. Empty when a member
 	// could not be planned, since what its target holds is unknown.
 	UnmatchedDropTables []string `json:"unmatched_drop_tables,omitempty"`
+	// LintResults are the advisory lint findings of every planned member, each
+	// once, sorted by table, when each member was planned against its own live
+	// schema. A finding names the members that raised it in Targets when only
+	// some of the members with changes did. Empty for a mirrored rollout,
+	// whose lint is the response's own.
+	LintResults []*LintViolationResponse `json:"lint_results,omitempty"`
 }
 
 // PlanMemberTableSizeResponse is one rollout member's plan-time size estimate
@@ -1313,6 +1370,20 @@ func (r *PlanResponse) RolloutUnsafeChanges() []UnsafeChange {
 		})
 	}
 	return result
+}
+
+// RollbackKeptChange is one change of a rolled-back apply that the rollback
+// leaves in place.
+type RollbackKeptChange struct {
+	Namespace string `json:"namespace"`
+	// Name is the object the change made or altered, such as an enum type.
+	Name string `json:"name"`
+	// DDL is the statement the apply ran.
+	DDL string `json:"ddl"`
+	// Label is the enum label the change added, as the string constant SQL
+	// writes it ('paid', or E'...' for a label holding a character that does
+	// not print). Empty for a change that created a type.
+	Label string `json:"label,omitempty"`
 }
 
 // ExemptTablesResponse describes live tables in one namespace that no schema
@@ -2063,7 +2134,9 @@ type TableChangeResponse struct {
 	// the change re-collates no column, or the engine does not report it.
 	CollationChanges []CollationChange `json:"collation_changes,omitempty"`
 	// Notes are facts about running this change that its DDL does not show,
-	// for a reviewer to read beside it. Display only.
+	// for a reviewer to read beside it. Each note's first line is its
+	// heading, and each later line, after a line feed, is a detail of it.
+	// Display only.
 	Notes []string `json:"notes,omitempty"`
 }
 
@@ -2176,6 +2249,19 @@ type LintViolationResponse struct {
 	Linter   string `json:"linter,omitempty"`
 	Severity string `json:"severity,omitempty"` // "error", "warning", or "info"
 	FixType  string `json:"fix_type,omitempty"`
+	// Suggestion is what the linter advises changing, empty when it offers
+	// none. The message says what is wrong; this says what to do about it.
+	Suggestion string `json:"suggestion,omitempty"`
+	// Context holds the linter's structured facts about the finding, keyed by
+	// the linter's own names, such as the values a column takes across
+	// tables. A list value is joined with commas.
+	Context map[string]string `json:"context,omitempty"`
+	// Namespace is the MySQL schema, Vitess keyspace, or Postgres schema the
+	// finding was raised in, set when the plan covers more than one.
+	Namespace string `json:"namespace,omitempty"`
+	// Targets names the rollout members that raised the finding, set only in
+	// a rollout's lint results when some members with changes did not.
+	Targets []string `json:"targets,omitempty"`
 }
 
 // ApplyResponse is the HTTP response for POST /api/apply.

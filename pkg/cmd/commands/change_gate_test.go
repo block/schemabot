@@ -176,7 +176,7 @@ func TestStartAndCutoverFreezeRefusal(t *testing.T) {
 		"start": {
 			state.Apply.Stopped, "/api/start",
 			func(o string) func(*Globals) error {
-				return (&StartCmd{ControlFlags: controlTestFlags(), Override: o}).Run
+				return withCommandContext(t, (&StartCmd{ControlFlags: controlTestFlags(), Override: o}).Run)
 			},
 			"❄️ staging is frozen. This change did not start.",
 		},

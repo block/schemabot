@@ -273,7 +273,7 @@ func (s *Service) ValidateRollbackSourceApply(ctx context.Context, req RollbackS
 		return apply, plan, controlConflictf("no completed schema change task found for database %s environment %s", apply.Database, apply.Environment)
 	}
 	if latestTask.ApplyID != apply.ID {
-		return apply, plan, controlConflictf("apply %s is not the schema change that the current rollback planner would select for database %s environment %s", apply.ApplyIdentifier, apply.Database, apply.Environment)
+		return apply, plan, s.notLatestApplyConflict(ctx, applyStore, apply, latestTask)
 	}
 	if latestTask.PlanID != apply.PlanID {
 		memberOfRound, err := taskPlanIsMemberOfRound(ctx, planStore, latestTask, plan)
@@ -288,6 +288,44 @@ func (s *Service) ValidateRollbackSourceApply(ctx context.Context, req RollbackS
 	}
 
 	return apply, plan, nil
+}
+
+// notLatestApplyConflict refuses a rollback of an apply a later schema change
+// on the same database and environment has superseded. Only the latest
+// completed schema change can be rolled back, so the refusal names that one,
+// and says so when it is itself a rollback, since rolling it back redoes the
+// change it undid. A failure to load the latest apply is logged and the
+// refusal leaves it unnamed rather than failing the request.
+func (s *Service) notLatestApplyConflict(ctx context.Context, applyStore storage.ApplyStore, apply *storage.Apply, latestTask *storage.Task) error {
+	undo := fmt.Sprintf("To undo apply %s, revert its schema files in a new pull request.", apply.ApplyIdentifier)
+	latest, err := applyStore.Get(ctx, latestTask.ApplyID)
+	if err != nil {
+		s.logger.Warn("failed to load the latest apply to name it in a rollback refusal",
+			append(apply.LogAttrs(), "latest_task_id", latestTask.TaskIdentifier, "error", err)...)
+	}
+	if err == nil && latest == nil {
+		s.logger.Warn("latest completed task names an apply that is not stored; the rollback refusal leaves it unnamed",
+			append(apply.LogAttrs(), "latest_task_id", latestTask.TaskIdentifier)...)
+	}
+	if latest == nil {
+		return controlConflictf("apply %s can't be rolled back: a later schema change completed on %s in %s, and only the latest one can be rolled back. %s",
+			apply.ApplyIdentifier, apply.Database, apply.Environment, undo)
+	}
+	if latest.IsRollback() {
+		return controlConflictf("apply %s can't be rolled back: only the latest schema change on %s in %s can be, and that is apply %s%s, a rollback; rolling it back redoes the change it undid. %s",
+			apply.ApplyIdentifier, apply.Database, apply.Environment, latest.ApplyIdentifier, applyPullRequestRef(latest), undo)
+	}
+	return controlConflictf("apply %s can't be rolled back: only the latest schema change on %s in %s can be, and that is apply %s%s. %s",
+		apply.ApplyIdentifier, apply.Database, apply.Environment, latest.ApplyIdentifier, applyPullRequestRef(latest), undo)
+}
+
+// applyPullRequestRef names the pull request an apply came from, as
+// " (owner/repo#123)", or nothing for an apply that came from none.
+func applyPullRequestRef(apply *storage.Apply) string {
+	if apply.Repository == "" || apply.PullRequest <= 0 {
+		return ""
+	}
+	return fmt.Sprintf(" (%s#%d)", apply.Repository, apply.PullRequest)
 }
 
 // taskPlanIsMemberOfRound reports whether task ran a member plan stored for
@@ -844,7 +882,10 @@ func (s *Service) ExecuteCutover(ctx context.Context, req apitypes.ControlReques
 // outcome and records nothing, and a re-send while its cutover is still
 // pending answers as already requested. Both are answered before any check of
 // the apply's current state, since that state can be the command's own effect,
-// so a failed cutover is never retried without the operator asking again.
+// so a failed cutover is never retried without the operator asking again. That
+// holds while the request still names the command: a cutover recorded without
+// a command, such as one sent over the HTTP route, replaces the name, and a
+// later re-send of the command then reads as a new one.
 func (s *Service) executeCutoverForApply(ctx context.Context, client tern.Client, apply *storage.Apply, ternApplyID, caller, override, commandID string) (*apitypes.ControlResponse, int, error) {
 	caller = resolveCaller(ctx, caller)
 	controlStore := s.storage.ControlRequests()

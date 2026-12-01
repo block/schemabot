@@ -80,6 +80,23 @@ A selected remote, missing, or mixed local/remote profile requires an explicit r
 or an unambiguous local profile.
 Neither command starts a runtime. Stopping retains its configuration and durable state.
 
+The runtime runs in the background. It stops itself once it has gone 30 minutes with no
+command and no apply running, waiting, or stopped on it, and the next command starts it again.
+An apply in any of those states keeps it running, and the 30 minutes start over when the apply
+finishes or is cancelled.
+
+After you upgrade the CLI, a runtime another build started keeps running, so an apply it
+is driving is never cut off. Commands still work against it, and each one names both versions
+when they differ and says how to move to the new build:
+
+```console
+$ schemabot locks
+Warning: local runtime local is running SchemaBot v0.1.88, and this is v0.1.90. Once no apply is running on it, run `schemabot local stop local`; the next command starts this build
+No active locks.
+```
+
+`init` needs the runtime on its own build, so it stops there with the same command to run.
+
 ## Connect to a server
 
 Install a [released CLI binary](../README.md#releases). If you have not set
@@ -90,6 +107,16 @@ with demo databases. For your own installation, follow the
 A **profile** saves a server URL and its login settings. A profile is not a
 database environment: one server can manage staging and production, and
 `-e staging` selects the environment for a command.
+
+`plan` and `apply` select a profile with `--profile`, then `SCHEMABOT_PROFILE`, then
+the `profile` key in the schema directory's `schemabot.yaml`, then the configured
+default. Only `init --sample` writes that key, because a sample project belongs to the
+machine that runs its sample. When the key selects a profile other than your default,
+`plan` and `apply` name it above their output. If your CLI configuration has no profile
+by that name, as on another machine, they stop and ask you to pass `--profile` or to
+rerun `init --sample` in that directory. They never fall back to the default profile,
+which may reach another database. An explicit `--endpoint` or `SCHEMABOT_ENDPOINT`
+already names the server, so they run against it without the missing profile.
 
 ### Save your endpoint
 
@@ -471,7 +498,13 @@ Do you want to apply these changes? Only 'yes' will be accepted: yes
 ```
 
 The animation shows the progress after confirmation. `-y` skips the prompt;
-it does not grant permissions or bypass safety checks.
+it does not grant permissions or bypass safety checks. Without a terminal, as
+under an agent, in CI, or with output sent to a file, `apply`, `rollback`,
+`start`, and `release` follow progress as log lines, the same as `-o log`.
+That changes only how progress is shown. A PlanetScale apply or rollback
+still holds its deploy request for review, and the log names the `start`
+command that deploys it. To deploy without review, choose `-o log` or
+`-o json` explicitly.
 
 After the apply completes, plan again against the same environment:
 
@@ -952,6 +985,9 @@ $ schemabot status apply-example-73
 
 ### Review a rollback before running it
 
+[Roll back a schema change](rollback.md) covers when to roll back and what to
+do with the pull request afterwards. This section shows the CLI output.
+
 The preview and live progress format SQL using the target database dialect,
 preserving quoted names and values. If the server omits the database type or
 returns an unrecognized type, both views preserve the original SQL.
@@ -1048,7 +1084,11 @@ confirm that the apply has finished. In this example, completion means the
 index has been restored.
 
 Rollback uses the stored schema and current database to produce a new plan.
-It is not a data restore, and feasibility depends on the engine, intervening
+It changes only the tables the rolled-back apply changed. A table that has
+changed since for another reason is left as it is, and the plan lists it under
+`Not part of this rollback`. Only the latest schema change on a database can be
+rolled back; to undo an older one, revert its schema files in a new pull
+request. A rollback is not a data restore, and feasibility depends on the engine, intervening
 changes, and retained history. Review the generated DDL and confirmation
 before running it. Recreating a dropped column cannot recover its old data.
 
@@ -1162,7 +1202,7 @@ Waiting on an operator:
   staging/inventory: A terminal outcome left this check blocking, and the target may not match the pull request.
     apply: apply-example-68 (rolled_back)
     blocking reason: rollback_completed
-    do: Once the apply has settled, change the pull request to match the target. Then comment `schemabot plan -e staging -d inventory` on the pull request. The plan clears this block once the two match, and otherwise lists what still differs.
+    do: Once the apply has settled, change the pull request to match the target. Then comment `schemabot plan -e staging` on the pull request. The plan clears this block once the two match, and otherwise lists what still differs. With no SchemaBot files left in the pull request, the plan only refreshes this check and compares nothing. To compare, add or toggle a `# nonce` comment line in that database's `schemabot.yaml` and plan again; an empty plan means the two match.
   staging/shipments: The apply holding this check is stopped, so the gate stays closed.
     apply: apply-example-81 (stopped)
     do: Start the apply or cancel it. It does not settle on its own, and no plan replaces a stopped apply's result.

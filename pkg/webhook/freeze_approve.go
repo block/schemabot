@@ -124,7 +124,7 @@ func (h *Handler) answerFreezeApproveFailure(repo string, pr int, installationID
 	case errors.Is(err, api.ErrPullRequestApproverUnchecked):
 		h.logger.Warn("freeze approve PR command stopped: approver teams could not be read",
 			"repo", repo, "pr", pr, "override_request", result.OverrideID, "requested_by", requestedBy, "error", err)
-		body := templates.RenderFreezeOverrideApprovalFailed(fmt.Sprintf("SchemaBot could not check whether @%s is a freeze approver.", requestedBy))
+		body := freezeApproverUncheckedComment(requestedBy)
 		// A GitHub App resolution failure is deterministic per deployment
 		// config, so a re-drive reproduces it; any other cause of the team
 		// read failing may clear on a later attempt.
@@ -154,6 +154,13 @@ func (h *Handler) postFreezeApproveRetryableFailure(repo string, pr int, install
 		return
 	}
 	h.postComment(repo, pr, installationID, body)
+}
+
+// freezeApproverUncheckedComment is the answer to a freeze approve whose
+// approver teams could not be read, on the synchronous path and as the
+// durable driver's answer once every attempt has failed.
+func freezeApproverUncheckedComment(login string) string {
+	return templates.RenderFreezeOverrideApprovalFailed(fmt.Sprintf("SchemaBot could not check whether @%s is a freeze approver.", login))
 }
 
 // notApproverReason says why the commenter cannot approve, and whom to ask.

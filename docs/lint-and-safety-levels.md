@@ -298,6 +298,31 @@ Presentation notes:
   section, so a reviewer or an agent can cite a finding by its number. The
   numbering continues across table and target headings and into the
   collapsed block, so no two findings in the section share a number.
+- A finding whose linter offers advice carries it in italics, indented under
+  the finding rather than numbered as one of its own: the message says what is
+  wrong, the advice says what to change. Most findings are not auto-fixable, so
+  the advice is what makes one actionable. Rules that offer none render the
+  message alone. Advice renders on advisory findings only: an error-severity
+  finding is disclosed among the Issues as an unsafe change, and its advice is
+  carried on the plan's API response.
+- When a plan comment would run past GitHub's comment size limit, lint findings
+  give up their room before any DDL is cut: the statements are what the apply
+  runs, and the findings are advice. Findings are left out from the end of the
+  list, so every finding shown keeps its number. The header still counts every
+  finding, and a note says how many were left out and names the CLI `plan`
+  command that lists them all. In a multi-environment comment, each
+  environment's lint section gets an equal share of the room. The DDL is cut
+  only when the comment is still over the limit with every finding left out.
+- When each target of an environment is planned against its own live schema,
+  the CLI `plan` lists every target's findings, each once, as the plan comment
+  does. A finding only some targets raised names them.
+- When the tables that share a column name split evenly between collations or
+  types, `type_pedantic` has no majority to point at and reports the column
+  once per table, each with the same consequence and advice. The CLI and the
+  plan comment list such a tie as one finding: the linter's message for the
+  first table, a line naming every table with the collation or type its column
+  uses, and the advice once. A finding where most tables agree still names its
+  own table and what to change it to, so it is listed as before.
 - Quoted identifiers and types inside finding messages (index names, column
   types) render as inline code.
 - The CLI and the plan comment share the same severity reading: ⚠️ marks

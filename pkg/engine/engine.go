@@ -794,8 +794,8 @@ type SchemaChange struct {
 type RollbackBlocker struct {
 	Table string
 	// Reason says what the table carries that a schema file cannot
-	// describe, such as "holds a foreign key added NOT VALID, which a schema
-	// file cannot declare".
+	// describe, such as "foreign keys are not supported in desired row
+	// security".
 	Reason string
 }
 
@@ -860,6 +860,18 @@ type LintViolation struct {
 	Linter   string // Name of the linter (e.g., "unsafe", "primary_key")
 	Message  string // Human-readable description
 	Severity string // "warning" or "error"
+	// Suggestion is the linter's own advice on what to change, empty when the
+	// linter offers none.
+	Suggestion string
+	// Context holds the linter's structured facts about the finding, such as
+	// the values a column takes across tables, keyed by the linter's own
+	// names. A list value is joined with commas. Nil when it reports none.
+	Context map[string]string
+	// Namespace is the MySQL schema, Vitess keyspace, or Postgres schema the
+	// finding was raised in, set when a plan covers more than one. A linter
+	// compares tables only within one namespace, so findings from different
+	// namespaces never describe the same tables.
+	Namespace string
 }
 
 // TableSizeProbeTimeout bounds the plan-time table-size statistics probe.
@@ -928,9 +940,10 @@ type TableChange struct {
 	// engine that does not report it.
 	CollationChanges []CollationChange
 	// Notes are facts about running this change that its DDL does not show,
-	// for a reviewer to read beside it, each one a short sentence. Display
-	// only: nothing gates on them. Empty for most changes, and for an engine
-	// that does not report any.
+	// for a reviewer to read beside it. Each note is one callout: its first
+	// line is a short sentence, and each later line, after a line feed, is a
+	// detail of it. Display only: nothing gates on them. Empty for most
+	// changes, and for an engine that does not report any.
 	Notes []string
 	// Metadata carries what the engine recorded about this change at plan
 	// time and needs back at apply time, keyed by names the engine owns. The

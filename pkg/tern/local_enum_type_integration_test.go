@@ -97,6 +97,10 @@ func TestLocalClientEnumTypeFilePlanAndApply(t *testing.T) {
 		assert.Equal(t, wantDDL[i], change.Ddl)
 		assert.Equal(t, wantType[i], change.ChangeType)
 	}
+	assert.Equal(t, []string{"Rollback keeps the label `'packed'` on `order_status`: PostgreSQL can't remove an enum label."}, changes[0].Notes,
+		"the plan says a rollback keeps each label before anyone applies it")
+	assert.Equal(t, []string{"Rollback keeps the label `'delivered'` on `order_status`: PostgreSQL can't remove an enum label."}, changes[1].Notes)
+	assert.Empty(t, changes[2].Notes)
 
 	result, err := client.Apply(t.Context(), &ternv1.ApplyRequest{PlanId: plan.PlanId, Environment: localClientTestEnvironment, DdlChanges: changes})
 	require.NoError(t, err)
@@ -106,6 +110,16 @@ func TestLocalClientEnumTypeFilePlanAndApply(t *testing.T) {
 	apply, err := stor.Applies().GetByApplyIdentifier(t.Context(), result.ApplyId)
 	require.NoError(t, err)
 	assert.Equal(t, state.Apply.Completed, apply.State, apply.ErrorMessage)
+	stored, err := stor.Plans().GetByID(t.Context(), apply.PlanID)
+	require.NoError(t, err)
+	require.NotNil(t, stored)
+	var kept []string
+	keptChanges, err := stored.RollbackKeptChanges()
+	require.NoError(t, err)
+	for _, change := range keptChanges {
+		kept = append(kept, change.DDL)
+	}
+	assert.Equal(t, wantDDL[:2], kept, "a rollback of this apply names both labels as the changes it keeps")
 	tasks, err := stor.Tasks().GetByApplyID(t.Context(), apply.ID)
 	require.NoError(t, err)
 	require.Len(t, tasks, 3)

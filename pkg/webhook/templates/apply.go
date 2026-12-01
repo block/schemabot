@@ -1561,7 +1561,7 @@ func writeApplyFooter(sb *strings.Builder, data ApplyStatusCommentData) {
 		sb.WriteString("\n---\n\n")
 		sb.WriteString("This schema change was cancelled and cannot be resumed. Open a new schema change to apply it again.\n")
 	case state.Apply.Failed:
-		writeMemberFooterAction(sb, data, presentation.RetryLabel+":", AppendTenantFlag(fmt.Sprintf("schemabot apply -e %s", data.Environment), data.Tenant))
+		writeFailedFooterAction(sb, data)
 	case state.Apply.RevertWindow:
 		// Skip-revert (finalize) is the common path, so it leads; revert (undo) follows.
 		writeMemberFooterAction(sb, data, "To skip revert and keep changes:", AppendTenantFlag(fmt.Sprintf("schemabot skip-revert %s -e %s", data.ApplyID, data.Environment), data.Tenant))
@@ -1677,7 +1677,32 @@ func writeSummaryFailed(sb *strings.Builder, data ApplyStatusCommentData, comple
 	}
 
 	writeSummaryTableList(sb, data, budget)
-	writeMemberFooterAction(sb, data, presentation.RetryLabel+":", AppendTenantFlag(fmt.Sprintf("schemabot apply -e %s", data.Environment), data.Tenant))
+	writeFailedFooterAction(sb, data)
+}
+
+// failedRollbackFooterLabel finishes the undo a failed rollback left part
+// way. A new apply of the PR's schema files as they stand would plan the
+// change the rollback was undoing again, so the operator first makes the files
+// describe the schema they want. The nonce line keeps the directory planned
+// when that leaves it equal to the default branch.
+const failedRollbackFooterLabel = presentation.RollbackFailedLeftInPlace +
+	" Once the failure above is resolved, make this PR's schema files describe the schema you want" +
+	" and add or toggle a `# nonce` comment line in the database's `schemabot.yaml` so the directory is still planned." +
+	" Push, then run:"
+
+// failedFooterLabel is the label over the command that recovers a failed
+// apply: a retry, or for a rollback the steps that finish the undo.
+func failedFooterLabel(rollback bool) string {
+	if rollback {
+		return failedRollbackFooterLabel
+	}
+	return presentation.RetryLabel + ":"
+}
+
+// writeFailedFooterAction writes the command that recovers a failed apply.
+func writeFailedFooterAction(sb *strings.Builder, data ApplyStatusCommentData) {
+	command := AppendTenantFlag(fmt.Sprintf("schemabot apply -e %s", data.Environment), data.Tenant)
+	writeMemberFooterAction(sb, data, failedFooterLabel(data.Rollback), command)
 }
 
 // writeTablesStoppedAtCutover explains, under a failed apply's error, the

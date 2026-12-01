@@ -385,6 +385,7 @@ enum ChangeType {
   CHANGE_TYPE_TRUNCATE = 8;
   CHANGE_TYPE_CREATE_VIEW = 9;
   CHANGE_TYPE_ALTER_TYPE = 10;
+  CHANGE_TYPE_CREATE_TYPE = 11;
 }
 
 // SchemaFiles contains the schema files for a namespace (e.g. schema name for MySQL, keyspace for Vitess).
@@ -517,6 +518,35 @@ message PulledNamespace {
   // files cannot create its tables. An engine whose enums live only in column
   // definitions leaves it empty.
   map<string, string> enum_types = 6;
+  // Indexes the pull left out of their tables' files because the live table
+  // does not deliver them, such as a concurrent build that did not finish,
+  // in table and index order. Each says how the operator clears it.
+  repeated LeftOutIndex left_out_indexes = 7;
+  // Schema objects in the namespace that schema files do not declare and
+  // SchemaBot does not change, such as views, functions, triggers and
+  // partitions, in kind and name order. A database built from the pulled
+  // files lacks them. An engine that models every object it pulls leaves it
+  // empty.
+  repeated UnmanagedObject unmanaged_objects = 8;
+}
+
+// UnmanagedObject is a live schema object a pull reports but does not write,
+// because schema files do not declare objects of its kind.
+message UnmanagedObject {
+  // The object's kind, such as "view", "function" or "partition".
+  string kind = 1;
+  // The object's name within its namespace. A name an engine can overload,
+  // such as a function's, carries its argument types.
+  string name = 2;
+}
+
+// LeftOutIndex is a live index a pull left out of its table's file because
+// the table does not deliver it, and how the operator clears it.
+message LeftOutIndex {
+  string table = 1;
+  string index = 2;
+  // Why the index is left out and the statements that clear it.
+  string reason = 3;
 }
 
 // SkippedTable is a live table a pull, or a plan's rollback capture, left
@@ -750,7 +780,8 @@ message TableChange {
   // only.
   bool catalog_only = 15;
   // Facts about running this change that its DDL does not show, for a
-  // reviewer to read beside it. Display only.
+  // reviewer to read beside it. Each note's first line is its heading, and
+  // each later line, after a line feed, is a detail of it. Display only.
   repeated string notes = 16;
 }
 
@@ -810,6 +841,15 @@ message LintViolation {
   string linter = 4;
   string fix_type = 5;
   string severity = 6; // "error", "warning", or "info"
+  // What the linter advises changing. Empty when the linter offers none.
+  string suggestion = 7;
+  // The linter's structured facts about the finding, such as the values a
+  // column takes across tables. Keys and values are the linter's own; a list
+  // value is joined with commas. Empty when the linter reports none.
+  map<string, string> context = 8;
+  // The MySQL schema, Vitess keyspace, or Postgres schema the finding was
+  // raised in, set when the plan covers more than one.
+  string namespace = 9;
 }
 
 // ExistingCopy is unfinished work an earlier schema change left on the target
@@ -918,6 +958,10 @@ message PlanDiffResponse {
   // list PlanResponse carries. A data plane that predates the field leaves it
   // empty, which reads as every entry having matched.
   repeated string unmatched_drop_tables = 8;
+  // The tables the diff withheld, grouped by why, the same disclosure
+  // PlanResponse carries, so a caller that stores the diff as its plan shows
+  // them as Plan would. A data plane that predates the field leaves it empty.
+  repeated ExemptTables exempt_tables = 9;
 }
 
 // ApplyRequest requests execution of a previously generated plan.

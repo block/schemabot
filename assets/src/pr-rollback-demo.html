@@ -1,0 +1,68 @@
+<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="pr-workflow-comments.css"><link rel="stylesheet" href="pr-workflow-demo.css"><style>
+.commit-ev{display:flex;align-items:center;gap:10px;margin:0 0 16px 18px;padding:6px 0;color:#59636e;font-size:14px}
+.commit-ev .dot{width:28px;height:28px;border-radius:50%;background:#f6f8fa;border:1px solid #d1d9e0;display:flex;align-items:center;justify-content:center;flex:none}
+.commit-ev code{font-size:12px;color:#59636e}
+.commit-ev b{color:#1f2328}
+</style></head><body>
+<div class="repo"><svg width="17" height="18" viewBox="0 0 16 16" fill="#59636e"><path d="M2 1h11v14H2V1zm1 1v9h9V2H3zm0 10v2h9v-2H3z"/></svg><span>example / <b>shop</b></span><span class="pill">Public</span><span class="right">Code　 Issues　 <b>Pull requests</b>　 Actions</span></div>
+<div class="page" id="page"><div id="scroll-content"><div class="prhead"><h1>Try a status index on orders <span>#42</span></h1><div class="meta"><span class="state" id="state">Open</span><span id="prmeta"></span></div><div class="tabs"><span class="selected"><svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"><path d="M2 2h10v8H7l-3 3v-3H2z"/><path d="M13 5h2v8h-2v2l-2-2H8"/></svg>Conversation <i class="counter">9</i></span><span><svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"><circle cx="8" cy="8" r="3"/><path d="M1 8h4m6 0h4"/></svg>Commits <i class="counter" id="commit-count">1</i></span><span><svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"><path d="M7 13H2V1h9v5M5 4h3M5 7h2m2 4 2 2 4-4"/></svg>Checks <i class="counter">2</i></span><span><svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"><path d="M3 1h7l3 3v11H3zM10 1v4h3M5 9h6M8 6v6"/></svg>Files changed <i class="counter">1</i></span></div></div>
+<div class="content" id="conversation"><div class="tl" id="timeline"></div><div id="checks" class="checks"></div></div></div>
+</div>
+<div class="footer" id="footer"></div>
+<script src="pr-rollback-comments.js"></script><script>
+// An index tried out in staging and taken back. The apply already ran; the
+// author rolls it back with the --allow-unsafe consent the rollback plan asks
+// for, the check blocks the merge because the pull request still adds the
+// index, and a commit that drops the index from the schema files plus an
+// environment plan clears it.
+const S=COMMENTS.rollback,clamp=x=>Math.max(0,Math.min(1,x));
+const people={
+ bot:{name:'schemabot',label:'bot',avatar:'<img class="av" src="../schemabot-avatar-200.png">'},
+ author:{name:'octocat',label:'Author',avatar:'<img class="av h" src="../octocat-avatar-200.png">'},
+};
+function card(id,body,who='bot'){const p=people[who];return `<div class="c" id="${id}">${p.avatar}<div class="hd"><b>${p.name}</b> commented <span>now</span><span class="lbl ${who==='bot'?'bot':''}">${p.label}</span><span class="more">···</span></div><div class="bd" id="${id}-body">${body}</div></div>`}
+const commitEvent=`<div class="commit-ev" id="commit"><span class="dot"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><circle cx="8" cy="8" r="3"/><path d="M1 8h4m6 0h4"/></svg></span><span><b>octocat</b> added 1 commit</span><span>${S.commitMessage}</span><code>1234567</code></div>`;
+document.getElementById('timeline').innerHTML=card('applied',S.applied)+card('command','','author')+card('plan',S.rollbackPlan)+
+ card('confirm','','author')+card('progress',S.progress[0])+card('summary',S.summary)+commitEvent+card('replan','','author')+card('noChanges',S.planNoChanges);
+// [card, shown at, typed command, posted at]
+const typedCommands=[['command',1,S.rollback,4.5],['confirm',10,S.confirm,13.5],['replan',21.5,S.plan,25]];
+const shownAt={command:1,plan:5,confirm:10,progress:14,summary:15.5,commit:19.5,replan:21.5,noChanges:25.5};
+const rolledBackAt=15.5,clearedAt=26;
+let previousScroll=0,appliedScroll=0;
+function setHTML(el,html){if(el.dataset.renderedHtml!==html){el.innerHTML=html;el.dataset.renderedHtml=html;}}
+function typeCommand(id,start,text,postedAt,t){
+ const body=document.getElementById(id+'-body');
+ if(t<postedAt){const typed=text.slice(0,Math.floor(clamp((t-start-0.5)/2.2)*text.length));setHTML(body,`<div class="editor-tabs"><b>Write</b><span class="tiny">Preview</span></div><div class="editor">${typed}<span class="caret" style="opacity:${Math.floor(t*2)%2}"> </span></div><div class="editor-foot"><span>Markdown is supported</span><button class="btn ${t>postedAt-0.2?'pressed':''}">Comment</button></div>`);body.style.padding='0'}
+ else {body.style.padding='16px';setHTML(body,`<p>${text}</p>${t>=postedAt+0.5?'<span class="rx"><span>👀 1</span></span>':''}`)}
+}
+const pendingIcon='<svg class="ui-icon" viewBox="0 0 16 16" fill="currentColor"><path d="M7.2 1.5a.9.9 0 0 1 1.6 0l6.9 12a1 1 0 0 1-.8 1.5H1.1a1 1 0 0 1-.8-1.5z"/><path d="M8 5v4" stroke="white" stroke-width="1.5" stroke-linecap="round"/><circle cx="8" cy="11.5" r=".8" fill="white"/></svg>';
+window.renderFrame=function(t,frameSeconds=1/12){
+ const page=document.getElementById('page'),content=document.getElementById('scroll-content');
+ for(const [id,start] of Object.entries(shownAt))document.getElementById(id).classList.toggle('hidden',t<start);
+ for(const [id,start,text,postedAt] of typedCommands)typeCommand(id,start,text,postedAt,t);
+ const blocked=t>=rolledBackAt&&t<clearedAt,cleared=t>=clearedAt;
+ const commits=t>=shownAt.commit?2:1;
+ document.getElementById('commit-count').textContent=commits;
+ setHTML(document.getElementById('prmeta'),`<b>octocat</b> wants to merge ${commits} commit${commits>1?'s':''} into <code>main</code> from <code>try-order-status-index</code>`);
+ setHTML(document.getElementById('footer'),'Illustrative workflow using rendered comment templates · '+(blocked?'staging no longer has the index, but the pull request still adds it':cleared?'the pull request no longer changes the schema files':t>=5&&t<13.5?'before confirming, make idx_status invisible and check that queries still perform':'the index is live in staging'));
+ const title=cleared?'No schema files changed':blocked?'1 apply pending':'All applies complete';
+ const engineRow=`<div class="check-entry"><span class="${blocked?'pending-icon':'ok'}">${blocked?pendingIcon:'✓'}</span><img src="../schemabot-avatar-200.png" width="20" height="20"><span>SchemaBot (staging)</span><span class="check-description">— ${title}</span><span class="required-badge">Required</span><span class="check-menu">···</span></div>`;
+ const checkHeading=blocked?'Some checks haven’t completed yet':'All checks have passed';
+ const checksBody=blocked?'<div class="check-group">1 pending check ⌄<span class="check-settings">⚙</span></div>':'<div class="check-group">2 successful checks ⌄</div>';
+ const ciRow=blocked?'<div class="check-group successful-group">1 successful check ⌄</div>':'<div class="check-entry"><span class="ok">✓</span><span>ci / test</span><span class="check-description">— Successful</span></div>';
+ const mergeRow=blocked?'<div class="merge-controls"><button class="btn" disabled style="background:#f6f8fa;color:#8c959f">Merge pull request</button><span class="tiny">Merging is blocked</span></div>':'<div class="merge-controls"><span class="ok">✓</span><span>This branch has no conflicts with the base branch</span><button class="btn">Merge pull request</button></div>';
+ setHTML(document.getElementById('checks'),`<div class="check-summary"><span class="check-ring ${blocked?'':'passed'}"></span><div><b>${checkHeading}</b><div class="check-description">${blocked?'1 pending, 1 successful check':'2 successful checks'}</div></div><span class="check-chevron">⌄</span></div><div class="check-details">${checksBody}${engineRow}${ciRow}</div>${mergeRow}`);
+ const target=t<1?'applied':t<5?'command':t<10?'plan':t<14?'confirm':t<15.5?'progress':t<17?'summary':t<19.5?'checks':t<21.5?'commit':t<25.5?'replan':t<27?'noChanges':'checks';
+ const el=document.getElementById(target),r=el.getBoundingClientRect(),vr=page.getBoundingClientRect();
+ let desired=Math.min(Math.max(0,content.offsetHeight+64-page.clientHeight),Math.max(0,appliedScroll+r.top-vr.top-20));
+ desired=Math.max(previousScroll,desired);
+ // Smooth camera motion, like scrolling a real conversation; retain the thread.
+ const scrollStep=(desired-previousScroll)*(1-Math.pow(0.72,frameSeconds*12));
+ previousScroll+=Math.max(-500*frameSeconds,Math.min(500*frameSeconds,scrollStep));
+ if(Math.abs(desired-previousScroll)<1)previousScroll=desired;
+ page.scrollTop=0;
+ appliedScroll=Math.round(previousScroll);
+ content.style.transform=`translateY(${-appliedScroll}px)`;
+};
+window.renderFrame(0);
+</script></body></html>

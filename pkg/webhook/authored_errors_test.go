@@ -86,6 +86,7 @@ func TestSharedSchemaPeerUnreadableErrorIsNotMarked(t *testing.T) {
 var unmarkedErrorTypes = map[string]string{
 	"sharedSchemaPeerUnreadableError": "Error embeds the cause of the failed read, and its own words, \"read the schema files of <peer> ... to compare their ignore_tables\", state no failure without it",
 	"rollbackConfirmRejectionError":   "a transparent wrapper that renders the wrapped error verbatim, so the wrapped error is the one to mark",
+	"rollbackConfirmLockHeldError":    "a transparent wrapper that renders the wrapped storage error verbatim; the terminal answer renders its fields through the lock-held template and never its text",
 	"unlockRejectionError":            "a transparent wrapper that renders the wrapped error verbatim, so the wrapped error is the one to mark",
 }
 
