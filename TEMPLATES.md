@@ -5795,13 +5795,14 @@ _Requested by @jackjackbits_
 
 ## ⛔ Apply Blocked — Production
 
-**Database**: `testapp`
+**Production database requested**: `testapp`
 
-Staging has pending changes. Apply staging first before applying to production.
+**2 staging databases have pending schema changes.** Apply each in staging before retrying the production apply.
 
-```
-schemabot apply -e staging
-```
+| Staging database | Apply command |
+|---|---|
+| `accounts` | `schemabot apply -e staging -d accounts` |
+| `ledger` | `schemabot apply -e staging -d ledger` |
 <!-- schemabot:offer-support-channel -->
 
 </details>

@@ -2058,7 +2058,7 @@ func PreviewCommentPRCommandDatabaseNotConfigured() string {
 
 // PreviewCommentApplyBlockedByPriorEnv renders a sample "production blocked by staging" comment.
 func PreviewCommentApplyBlockedByPriorEnv() string {
-	return RenderApplyBlockedByPriorEnv("testapp", "production", "staging", "has pending changes", "Apply staging first")
+	return RenderPendingPriorDatabases("testapp", "production", "staging", "", []string{"accounts", "ledger"})
 }
 
 // PreviewCommentApplyBlockedByPriorEnvFailed renders a sample "production blocked by failed staging" comment.

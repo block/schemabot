@@ -399,7 +399,7 @@ func TestApplyConfirmCommandCorePriorEnvironmentBlockIsTerminalAndKeepsPendingLo
 	assert.Empty(t, locks.released, "an ordering block must not release the pending lock")
 	assert.Empty(t, locks.releasedIfPending, "an ordering block must not conditionally release the pending lock")
 	assert.Equal(t, "plan_confirm123", locks.locks[0].PendingPlanID)
-	assert.Contains(t, requireComment(t, comments, "prior environment block comment"), "Apply staging first")
+	assert.Contains(t, requireComment(t, comments, "prior environment block comment"), "schemabot apply -e staging -d orders")
 }
 
 // Failure to read a prior environment leaves promotion ordering unevaluated,

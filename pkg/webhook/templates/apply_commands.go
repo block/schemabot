@@ -825,7 +825,7 @@ func RenderApplyConfirmNoLock(database, environment string) string {
 
 // RenderApplyBlockedByPriorEnv renders a comment when an apply is blocked because
 // a prior environment has pending or failed changes.
-func RenderApplyBlockedByPriorEnv(database, environment, priorEnv, status, action string) string {
+func RenderApplyBlockedByPriorEnv(database, environment, priorEnv, status, action string, checkURL ...string) string {
 	var sb strings.Builder
 
 	writeEnvironmentTitle(&sb, glyph.Refused+" Apply Blocked", environment)
@@ -834,6 +834,30 @@ func RenderApplyBlockedByPriorEnv(database, environment, priorEnv, status, actio
 	fmt.Fprintf(&sb, "%s %s. %s before applying to %s.\n\n", capitalizeFirst(priorEnv), status, action, environment)
 	fmt.Fprintf(&sb, "```\nschemabot apply -e %s\n```\n", priorEnv)
 
+	if len(checkURL) > 0 {
+		fmt.Fprintf(&sb, "\n[View the %s check](%s).\n", priorEnv, checkURL[0])
+	}
+	return offerSupportChannel(sb.String())
+}
+
+// RenderPendingPriorDatabases names the requested database and the earlier environment's blockers.
+func RenderPendingPriorDatabases(database, environment, priorEnv, tenant string, pending []string) string {
+	var sb strings.Builder
+	writeEnvironmentTitle(&sb, glyph.Refused+" Apply Blocked", environment)
+	fmt.Fprintf(&sb, "**%s database requested**: `%s`\n\n", capitalizeFirst(environment), database)
+	command := func(name string) string {
+		return AppendTenantFlag(fmt.Sprintf("schemabot apply -e %s -d %s", priorEnv, name), tenant)
+	}
+	if len(pending) == 1 {
+		fmt.Fprintf(&sb, "**%s database with pending schema changes**: `%s`\n\n", capitalizeFirst(priorEnv), pending[0])
+		fmt.Fprintf(&sb, "Apply `%s` in %s before retrying the %s apply.\n\n```\n%s\n```\n", pending[0], priorEnv, environment, command(pending[0]))
+	} else {
+		fmt.Fprintf(&sb, "**%d %s databases have pending schema changes.** Apply each in %s before retrying the %s apply.\n\n", len(pending), priorEnv, priorEnv, environment)
+		fmt.Fprintf(&sb, "| %s database | Apply command |\n|---|---|\n", capitalizeFirst(priorEnv))
+		for _, name := range pending {
+			fmt.Fprintf(&sb, "| `%s` | `%s` |\n", name, command(name))
+		}
+	}
 	return offerSupportChannel(sb.String())
 }
 

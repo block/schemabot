@@ -1205,14 +1205,49 @@ func TestCheckPriorEnvViaGitHub(t *testing.T) {
 		assert.True(t, blocked, "the gate must query only the overridden check name")
 	})
 
+	for _, tc := range []struct {
+		name          string
+		secondPending bool
+		want          []string
+	}{
+		{"one other database", false, []string{"**Staging database with pending schema changes**: `accounts`", "schemabot apply -e staging -d accounts"}},
+		{"several databases", true, []string{"**2 staging databases have pending schema changes.**", "| `accounts` | `schemabot apply -e staging -d accounts` |", "| `ledger` | `schemabot apply -e staging -d ledger` |"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pending := &storage.Check{DatabaseName: "accounts", DatabaseType: "mysql", Environment: "staging", HasChanges: true, Status: checkStatusCompleted, Conclusion: checkConclusionActionRequired}
+			checks := []*storage.Check{{DatabaseName: "orders", Environment: "staging", Status: checkStatusCompleted, Conclusion: checkConclusionSuccess}, pending}
+			if tc.secondPending {
+				second := *pending
+				second.DatabaseName = "ledger"
+				checks = append([]*storage.Check{&second, pending}, checks...)
+			}
+			title, summary := (aggregateRender{Contributions: checks, Conclusion: checkConclusionActionRequired}).text()
+			h, comments := setupCheckRunServer(t, []map[string]any{{
+				"id": 1, "name": "SchemaBot (staging)", "status": "completed", "conclusion": "action_required",
+				"output": map[string]any{"title": title, "summary": summary}, "app": map[string]any{"slug": "schemabot"},
+			}})
+			blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, false)
+			require.NoError(t, err)
+			require.True(t, blocked)
+			require.Len(t, comments, 1)
+			body := <-comments
+			assert.Contains(t, body, "**Production database requested**: `orders`")
+			assert.NotContains(t, body, "-d orders")
+			for _, fragment := range tc.want {
+				assert.Contains(t, body, fragment)
+			}
+		})
+	}
+
 	t.Run("staging check pending blocks apply", func(t *testing.T) {
-		h, _ := setupCheckRunServer(t, []map[string]any{
+		h, comments := setupCheckRunServer(t, []map[string]any{
 			{"id": 1, "name": "SchemaBot (staging)", "status": "completed", "conclusion": "action_required", "app": map[string]any{"slug": "schemabot"}},
 		})
 
 		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, false)
 		require.NoError(t, err)
 		assert.True(t, blocked)
+		assert.Contains(t, requireComment(t, comments, "legacy aggregate"), "[View the staging check](https://github.com/octocat/hello-world/runs/1)")
 	})
 
 	// A staging aggregate that concluded action_required because an apply is
