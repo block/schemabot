@@ -144,6 +144,10 @@ func (m Manager) Ensure(ctx context.Context) (Connection, error) {
 	// watched is the generation this call reports on if the child exits: the
 	// one it started, or else the first one it observes.
 	watched := ""
+	// started is whether this call started the runtime it watches. One it only
+	// found can exit while this call checks on it, as one stopping for being
+	// idle does, and is then replaced rather than reported.
+	started := available
 	if available {
 		// Setup may have published a registration after the initial read. The
 		// startup lease prevents registration from superseding this snapshot
@@ -219,8 +223,24 @@ func (m Manager) Ensure(ctx context.Context) (Connection, error) {
 			return Connection{}, lockErr
 		}
 		if free {
+			if started {
+				utils.CloseAndLog(probe)
+				return Connection{}, m.exitedDuringStartup(watched)
+			}
+			m.logFoundRuntimeExited(watched)
+			config, err := ReadPrivate(filepath.Join(m.Dir, "runtime.yaml"))
+			if err != nil {
+				utils.CloseAndLog(probe)
+				return Connection{}, fmt.Errorf("read runtime configuration: %w", err)
+			}
+			watched, err = m.start(ctx, probe, config, binary)
 			utils.CloseAndLog(probe)
-			return Connection{}, m.exitedDuringStartup(watched)
+			if err != nil {
+				return Connection{}, err
+			}
+			started = true
+			lastState = "starting"
+			continue
 		}
 		select {
 		case <-ctx.Done():
@@ -278,6 +298,24 @@ func (m Manager) start(ctx context.Context, lease *os.File, config []byte, binar
 		}
 	}()
 	return generation, nil
+}
+
+// logFoundRuntimeExited records why a runtime this call found, rather than
+// started, exited before it answered as ready. A clean exit is the runtime
+// stopping for being idle; one that recorded an error is logged with it, since
+// the start that replaces it reports only its own.
+func (m Manager) logFoundRuntimeExited(watched string) {
+	r, err := m.record()
+	switch {
+	case err != nil:
+		slog.Warn("local runtime exited and its manifest could not be read; starting a new one", "runtime", filepath.Base(m.Dir), "generation", watched, "error", err)
+	case r.Generation != watched:
+		slog.Warn("local runtime exited and a later start replaced its manifest; starting a new one", "runtime", filepath.Base(m.Dir), "generation", watched, "manifest_generation", r.Generation)
+	case r.Failure != "":
+		slog.Warn("local runtime exited with an error; starting a new one", "runtime", filepath.Base(m.Dir), "generation", watched, "failure", r.Failure, "log", filepath.Join(m.Dir, "runtime.log"))
+	default:
+		slog.Info("local runtime stopped while this command checked on it; starting a new one", "runtime", filepath.Base(m.Dir), "generation", watched)
+	}
 }
 
 // exitedDuringStartup is the error for a child that exited before it was
