@@ -68,10 +68,12 @@ func TestRevertWindowCommandRedeliveryAnswersWithTheFirstRun(t *testing.T) {
 	}
 	tests := []struct {
 		name       string
+		tenant     string
 		status     storage.ControlRequestStatus
 		errMessage string
 		applyState string
 		want       func(command string) string
+		notWant    string
 	}{
 		{
 			name:       "it ran and the schema change is still finishing",
@@ -97,6 +99,26 @@ func TestRevertWindowCommandRedeliveryAnswersWithTheFirstRun(t *testing.T) {
 			want: func(command string) string {
 				return "the " + command + " did not take effect. The schema change is still in its revert window. To try again, comment `schemabot " + command + " apply-123 -e staging`."
 			},
+		},
+		{
+			name:       "it was refused on a tenanted deployment and the revert window is still open",
+			tenant:     "alpha",
+			status:     storage.ControlRequestFailed,
+			errMessage: "deploy request closed on db-eu-west-1.internal",
+			applyState: state.Apply.RevertWindow,
+			want: func(command string) string {
+				return "To try again, comment `schemabot " + command + " apply-123 -e staging --tenant alpha`."
+			},
+		},
+		{
+			name:       "it was refused and the schema change has since left its revert window",
+			status:     storage.ControlRequestFailed,
+			errMessage: "deploy request closed on db-eu-west-1.internal",
+			applyState: state.Apply.Reverting,
+			want: func(command string) string {
+				return "the " + command + " did not take effect. The schema change is now `reverting`"
+			},
+			notWant: "To try again",
 		},
 		{
 			name:       "it was refused and the revert window has since closed",
@@ -130,6 +152,7 @@ func TestRevertWindowCommandRedeliveryAnswersWithTheFirstRun(t *testing.T) {
 					}},
 				}
 				h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
+				h.service.Config().Tenant = tt.tenant
 				h.service.RegisterTernClient(api.DefaultDeployment, "staging", &controlStubTernClient{})
 				result := durableControlCommandResult()
 				result.CommentID = 4242
@@ -141,6 +164,9 @@ func TestRevertWindowCommandRedeliveryAnswersWithTheFirstRun(t *testing.T) {
 				body := requireComment(t, comments, cmd.name+" already handled comment")
 				assert.Contains(t, body, cmd.heading)
 				assert.Contains(t, body, tt.want(cmd.name))
+				if tt.notWant != "" {
+					assert.NotContains(t, body, tt.notWant)
+				}
 				assert.NotContains(t, body, "eu-west")
 				assert.NotContains(t, body, "Request Accepted")
 			})

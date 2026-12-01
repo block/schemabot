@@ -199,6 +199,7 @@ func TestRevertWindowControls_RecordEachCommandOnce(t *testing.T) {
 				require.Equal(t, storage.ControlRequestPending, pending.Status, "a failed immediate attempt leaves the request for the apply owner")
 				f.apply.State = state.Apply.Reverting
 				tc.forget(f.tern)
+				wake := listenForOperatorWake(f.svc)
 
 				resp, err := f.send(t, command)
 				require.NoError(t, err, "the command's own request is pending, so the re-send is not refused for the state it moved the schema change to")
@@ -206,6 +207,11 @@ func TestRevertWindowControls_RecordEachCommandOnce(t *testing.T) {
 				assert.Equal(t, apitypes.ControlStatusAlreadyRequested, resp.Status)
 				assert.False(t, tc.called(f.tern))
 				assert.Equal(t, pending.Revision, f.stored(t).Revision, "the re-send records nothing")
+				select {
+				case <-wake:
+				default:
+					assert.Fail(t, "the re-send wakes the operator, so a request left by a pod that died is driven now rather than on the next poll")
+				}
 			})
 
 			t.Run("a re-send while its request is pending is answered before a contradicting control", func(t *testing.T) {
