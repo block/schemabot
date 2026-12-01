@@ -384,6 +384,20 @@ func TestPostgresParserCanonicalizeUnqualified(t *testing.T) {
 		assert.Equal(t, "ALTER TYPE order_status ADD VALUE 'paid' BEFORE 'shipped'", regionA)
 	})
 
+	t.Run("create type and the column types in its schema reduce to the bare name", func(t *testing.T) {
+		typeA := p.CanonicalizeUnqualified(`CREATE TYPE "app-region-a".order_status AS ENUM ('pending', 'paid')`)
+		typeB := p.CanonicalizeUnqualified(`CREATE TYPE "app-region-b".order_status AS ENUM ('pending', 'paid')`)
+		assert.Equal(t, typeA, typeB)
+		assert.Equal(t, "CREATE TYPE order_status AS ENUM ('pending', 'paid')", typeA)
+
+		tableA := p.CanonicalizeUnqualified(`CREATE TABLE "app-region-a".orders (id bigint, status "app-region-a".order_status DEFAULT 'pending'::"app-region-a".order_status, region shared.region_code)`)
+		tableB := p.CanonicalizeUnqualified(`CREATE TABLE "app-region-b".orders (id bigint, status "app-region-b".order_status DEFAULT 'pending'::"app-region-b".order_status, region shared.region_code)`)
+		assert.Equal(t, tableA, tableB)
+		assert.NotContains(t, tableA, "app-region")
+		assert.Contains(t, tableA, "status order_status DEFAULT ('pending'::order_status)")
+		assert.Contains(t, tableA, "region shared.region_code", "a type in another schema keeps its qualifier")
+	})
+
 	t.Run("drop table and drop index reduce to the bare object name", func(t *testing.T) {
 		assert.Equal(t, "DROP TABLE orders", p.CanonicalizeUnqualified(`DROP TABLE "app-region-a".orders`))
 		assert.Equal(t, "DROP INDEX uk_orders_customer", p.CanonicalizeUnqualified(`DROP INDEX "app-region-a".uk_orders_customer`))

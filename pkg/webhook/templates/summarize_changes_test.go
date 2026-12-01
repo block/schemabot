@@ -138,6 +138,20 @@ func TestSummarizeChanges(t *testing.T) {
 		assert.Zero(t, counts.Other)
 	})
 
+	t.Run("counts each type and table a PostgreSQL set of new objects creates", func(t *testing.T) {
+		// The set is one change, but a reviewer reads it as one type and two
+		// tables to create; the index ships with its new table.
+		changes := []KeyspaceChangeData{{
+			Keyspace:   "public",
+			Statements: []string{"CREATE TYPE order_status AS ENUM ('new', 'paid'); CREATE TABLE orders (id bigint, status order_status); CREATE INDEX orders_status_idx ON orders (status); CREATE TABLE refunds (id bigint, status order_status)"},
+		}}
+		counts := countStatementTypes(changes, "postgres")
+		assert.Equal(t, 2, counts.Created)
+		assert.Equal(t, 1, counts.TypesCreated)
+		assert.Zero(t, counts.IndexesCreated)
+		assert.Zero(t, counts.Other)
+	})
+
 	t.Run("counts a PostgreSQL index on an existing table beside a create set", func(t *testing.T) {
 		// A greenfield create set is one table to create however many indexes
 		// it carries; each concurrent index build on an existing table is one

@@ -744,6 +744,12 @@ func (e *Engine) runOptimisticApply(ctx context.Context, conn targetConn, change
 	case failure.lockBudget:
 		logger.Warn("PostgreSQL native-safe schema change lost its lock budget; the drive will retry",
 			"namespace", change.namespace, "table", change.table, "error", err)
+	case failure.standbyMissing:
+		// The step never ran, so this is a wait on the server's replicas,
+		// not a failed statement. The error names the standbys, which stay
+		// in the server log and out of the published detail.
+		logger.Warn("PostgreSQL step was not run because a synchronous standby is missing; the drive will retry",
+			"namespace", change.namespace, "table", change.table, "error", err)
 	default:
 		logger.Error("PostgreSQL native-safe schema change failed",
 			append([]any{"namespace", change.namespace, "table", change.table, "error", err}, catalogErrorLogAttrs(err)...)...)
@@ -765,6 +771,7 @@ type applyFailure struct {
 	retryable       bool
 	committedPrefix bool
 	lockBudget      bool
+	standbyMissing  bool
 }
 
 // classifyApplyFailure decides retryability from the failure's shape, in the
@@ -802,6 +809,9 @@ func classifyApplyFailure(err error, step failedStep) applyFailure {
 			retryable:  true,
 			lockBudget: true,
 		}
+	}
+	if standbyErr, ok := errors.AsType[*executor.SynchronousStandbyMissingError](err); ok {
+		return applyFailure{detail: led(synchronousStandbyDetail(standbyErr, table)), retryable: true, standbyMissing: true}
 	}
 	// Rows that break a constraint keep breaking it until someone changes
 	// them, which takes a person far longer than the drive's retries do, so
@@ -915,6 +925,38 @@ func unclassifiedFailureDetail(err error) string {
 		return sanitizeReasonText(fmt.Sprintf("PostgreSQL schema change failed (SQLSTATE %s); see server logs", pgErr.Code))
 	}
 	return "PostgreSQL schema change failed; see server logs"
+}
+
+// synchronousStandbyDetail names why a step that would block the table's
+// reads did not run on a server that waits for synchronous standbys, and
+// what clears it. A role that cannot see whether its standbys are
+// synchronous needs pg_monitor, which no retry grants; otherwise the step
+// waits for the standbys to return. The detail uses fixed text and the
+// counts only: synchronous_standby_names names the target's standbys, so it
+// stays in the server log.
+func synchronousStandbyDetail(standbyErr *executor.SynchronousStandbyMissingError, table string) string {
+	if standbyErr.Hidden > 0 {
+		return sanitizeReasonText(fmt.Sprintf(
+			"the step on %s was not run: every commit on this server waits for synchronous standbys, and the engine role cannot see whether they are synchronous; grant it pg_monitor, and the next automatic retry runs the step. If the retries have run out by then, apply again",
+			quoteName(table)))
+	}
+	return sanitizeReasonText(fmt.Sprintf(
+		"the step on %s was not run: every commit on this server waits for %d synchronous %s and %d %s connected, so its commit would hold its lock and block the table's reads; SchemaBot retries it a limited number of times. If the standbys are still missing when the retries run out, apply again once they return",
+		quoteName(table), standbyErr.Required, pluralStandby(standbyErr.Required), standbyErr.Connected, isOrAre(standbyErr.Connected)))
+}
+
+func pluralStandby(n int) string {
+	if n == 1 {
+		return "standby"
+	}
+	return "standbys"
+}
+
+func isOrAre(n int) string {
+	if n == 1 {
+		return "is"
+	}
+	return "are"
 }
 
 // missingGrantDetail names a statement the server refused because the engine
@@ -2262,7 +2304,8 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		executor.CodePartitionedIndexUnsettled, executor.CodePartitionedKeyUnsettled,
 		executor.CodePartitionedForeignKeyUnsettled, executor.CodePartitionedForeignKeyLeafChanged,
 		executor.CodeDetachInterrupted, executor.CodeAttachPartitionParentChanged, executor.CodeAttachPartitionNotReady,
-		executor.CodeSlotLagExceeded, executor.CodeTableLockHeld, executor.CodeExecutionFailed:
+		executor.CodeSlotLagExceeded, executor.CodeTableLockHeld, executor.CodeSynchronousStandbyMissing,
+		executor.CodeExecutionFailed:
 		// Operational outcomes: a bounded lock race, another session holding
 		// the table's lock until its own work on the table ends, the caller's own
 		// context ending or an external stop, an invalid-index state a retry
@@ -2272,8 +2315,10 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		// under it or whose table is not yet ready, which a rerun brings up to
 		// the parent, a copy-and-swap run stopped at the
 		// slot lag ceiling that resumes once the lag drops, another session's
-		// work holding the table's lock until it ends, or a failure
-		// outside the typed set. A retry can succeed once conditions change, so
+		// work holding the table's lock until it ends, a step refused before
+		// its lock because the synchronous standbys its commit would wait for
+		// are missing, which clears when they return, or a failure outside
+		// the typed set. A retry can succeed once conditions change, so
 		// none is a permanent refusal.
 		return nil, true
 	}

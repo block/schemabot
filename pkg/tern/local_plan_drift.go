@@ -847,6 +847,9 @@ func canonicalDDLForDrift(p ddl.StatementParser, raw string) (string, error) {
 	// a trailing statement cannot hide behind the classification of the first.
 	createSet, err := ddl.ParseCreateSet(p, raw)
 	if err != nil {
+		if newObjects, setErr := ddl.ParseNewObjectSet(p, raw); setErr == nil {
+			return canonicalNewObjectSet(p, newObjects)
+		}
 		if canonical, ok, rlsErr := canonicalCreateWithRowSecurity(p, raw); rlsErr != nil {
 			return "", fmt.Errorf("DDL rejected by the statement parser: %w", rlsErr)
 		} else if ok {
@@ -859,6 +862,22 @@ func canonicalDDLForDrift(p ddl.StatementParser, raw string) (string, error) {
 		c, err := canonicalDriftStatement(p, statement, createSet.StatementType(i))
 		if err != nil {
 			return "", fmt.Errorf("statement %d of create set: %w", i+1, err)
+		}
+		canonical = append(canonical, c)
+	}
+	return strings.Join(canonical, ";\n"), nil
+}
+
+// canonicalNewObjectSet canonicalizes a set of new objects created in one
+// transaction (enum types, then tables with their indexes) statement by
+// statement, in the order the set runs, with each statement's type read back
+// from the set's admission.
+func canonicalNewObjectSet(p ddl.StatementParser, set ddl.NewObjectSet) (string, error) {
+	canonical := make([]string, 0, len(set.Statements))
+	for i, statement := range set.Statements {
+		c, err := canonicalDriftStatement(p, statement, set.StatementType(i))
+		if err != nil {
+			return "", fmt.Errorf("statement %d of set of new objects: %w", i+1, err)
 		}
 		canonical = append(canonical, c)
 	}

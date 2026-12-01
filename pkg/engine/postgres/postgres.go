@@ -449,6 +449,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 			}
 			var report pgplan.Report
 			var table string
+			var definition pgstatement.DesiredSchema
 			if rowSecurity, ok := file.RowSecurity(); ok {
 				rowSecurityTables[rowSecurity.Table()] = true
 				rowSecurity, err = rowSecurity.WithExtensionSchemas(extensions...)
@@ -494,7 +495,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 					schemaChange.TableChanges = append(schemaChange.TableChanges, rlsChanges...)
 					continue
 				}
-				report, table = tableReport, rowSecurity.Table()
+				report, table, definition = tableReport, rowSecurity.Table(), rowSecurity.TableDefinition()
 			} else {
 				desired, ok := file.Schema()
 				if !ok {
@@ -510,6 +511,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 				if err != nil {
 					return nil, fmt.Errorf("plan PostgreSQL schema in %q/%q: resolve table %q against extension schemas %v: %w", namespace, filename, file.Table(), extensions, err)
 				}
+				definition = desired
 				report, table, err = planPostgresDefinition(ctx, pool, namespace, desired, reach, nil)
 				if err != nil {
 					if refusal := refuseNewEnumTypeUse(ctx, pool, req.Database, namespace, filename, desired, reach, newEnumTypes); refusal != nil {
@@ -550,6 +552,11 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 				return nil, fmt.Errorf("check the owner of new table %q in namespace %q: %w", table, namespace, err)
 			}
 			result.LintViolations = append(result.LintViolations, ownerWarnings...)
+			partitionWarnings, err := partitionedTableWarnings(ctx, pool, req.Database, namespace, definition, changes)
+			if err != nil {
+				return nil, fmt.Errorf("check the partitions of table %q in namespace %q: %w", table, namespace, err)
+			}
+			result.LintViolations = append(result.LintViolations, partitionWarnings...)
 			if err := recordExtensionSchemas(changes, extensions); err != nil {
 				return nil, fmt.Errorf("plan PostgreSQL table %q in namespace %q: %w", table, namespace, err)
 			}

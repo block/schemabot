@@ -411,7 +411,7 @@ func TestWritePullSchema_RendersPerTargetDivergence(t *testing.T) {
 	assert.Contains(t, out, "-- Target `orders-002` — 2 tables differ from the primary target")
 	assert.Contains(t, out, "--   orders.audits: extra")
 	assert.Contains(t, out, "--   orders.users: differs")
-	assert.Contains(t, out, "-- Target `orders-003` — same schema as the primary target")
+	assert.Contains(t, out, "-- Target `orders-003` — same managed schema as the primary target")
 	for line := range strings.SplitSeq(out, "\n") {
 		if strings.Contains(line, "orders-001") || strings.Contains(line, "orders-002") || strings.Contains(line, "orders-003") || strings.Contains(line, "orders.audits") {
 			assert.True(t, strings.HasPrefix(strings.TrimSpace(line), "--"),
@@ -509,7 +509,7 @@ func TestWritePullSchema_NamesTargetsThatShareANameByMember(t *testing.T) {
 
 	assert.Contains(t, out, "-- Target `eu/orders` — primary target, whose schema is below")
 	assert.Contains(t, out, "-- Target `us/orders` — 1 table differs from the primary target")
-	assert.Contains(t, out, "-- Target `orders-ap` — same schema as the primary target",
+	assert.Contains(t, out, "-- Target `orders-ap` — same managed schema as the primary target",
 		"a target whose name is already unique keeps the bare name")
 }
 

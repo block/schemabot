@@ -56,6 +56,7 @@ func WritePullSchema(resp *apitypes.PullSchemaResponse) {
 		writePulledLint(ns.Lint)
 		writePulledSkippedTables(ns.SkippedTables)
 		writePulledLeftOutIndexes(ns.LeftOutIndexes)
+		writePulledUnmanagedObjects(ns.UnmanagedObjects)
 		writeNamespaceContext(resp.Type, name)
 
 		for _, table := range sortedKeys(ns.Tables) {
@@ -217,7 +218,7 @@ func writeTargetDivergence(resp *apitypes.PullSchemaResponse) {
 		}
 		if len(parts) == 0 {
 			if holdsAny(target, resp.Namespaces) {
-				parts = append(parts, "same schema as "+baseline)
+				parts = append(parts, "same managed schema as "+baseline)
 			} else {
 				parts = append(parts, "holds none of the namespaces below")
 			}
@@ -367,7 +368,7 @@ func writePulledLint(violations []*apitypes.LintViolationResponse) {
 		if v.Table != "" {
 			line += v.Table + ": "
 		}
-		writeCommented("--   ", line+v.Message)
+		writeCommented(line + v.Message)
 	}
 }
 
@@ -393,7 +394,7 @@ func writePulledSkippedTables(skipped []apitypes.SkippedTable) {
 	}
 	fmt.Println(styled(ANSIYellow, fmt.Sprintf("-- %s Skipped %d %s, not in the output:", glyph.Attention, len(skipped), ui.Pluralize("table", len(skipped)))))
 	for _, table := range skipped {
-		writeCommented("--   ", table.Table+": "+table.Reason)
+		writeCommented(table.Table + ": " + table.Reason)
 	}
 }
 
@@ -406,7 +407,7 @@ func writePulledLeftOutIndexes(leftOut []apitypes.LeftOutIndex) {
 	}
 	fmt.Println(styled(ANSIYellow, fmt.Sprintf("-- %s Left out %d invalid %s, not in the output:", glyph.Attention, len(leftOut), ui.PluralizeLabel("index", "indexes", len(leftOut)))))
 	for _, ix := range leftOut {
-		writeCommented("--   ", ix.Table+"."+ix.Index+": "+ix.Reason)
+		writeCommented(ix.Table + "." + ix.Index + ": " + ix.Reason)
 	}
 }
 
@@ -519,12 +520,14 @@ func jsonKeyFollows(doc string, end int) bool {
 
 // writeCommented prints content with every line prefixed as a SQL comment, so
 // multi-line values (e.g. lint messages) never break the executable-SQL
-// contract of the DDL rendering.
-func writeCommented(prefix, content string) {
+// contract of the DDL rendering. A bare carriage return ends a SQL comment
+// too, so it starts a new commented line rather than passing through.
+func writeCommented(content string) {
 	content = strings.ReplaceAll(content, "\r\n", "\n")
+	content = strings.ReplaceAll(content, "\r", "\n")
 	content = strings.TrimRight(content, "\n")
 	for line := range strings.SplitSeq(content, "\n") {
-		fmt.Println(prefix + line)
+		fmt.Println("--   " + line)
 	}
 }
 

@@ -167,6 +167,16 @@ table does not deliver it. Setup leaves it out of the table's schema file and li
 under `Left out:` with its fix. To keep it, declare it in the file once any rows with
 duplicate keys are resolved, and the apply builds it again.
 
+Views, functions, triggers, partitions and the other objects a schema file
+cannot declare stay in the database as they are. Setup lists them so you know
+a database built from the files won't have them:
+
+```
+  ⚠️  Not in the schema files: 2 objects SchemaBot doesn't manage. It leaves them as they are, but a database built from these files won't have them:
+    public: 1 trigger: orders_touch on orders
+    public: 1 view: open_orders
+```
+
 An empty namespace gets an explicit marker in `schema.sql` that preserves its scope. Keep that
 marker until you add your
 first table declaration there when you are ready; setup does not invent a sample table.

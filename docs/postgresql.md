@@ -764,6 +764,15 @@ reason, even when the plan shows them as native:
 Before PostgreSQL 18, the plan itself blocks a `NOT VALID` foreign key on a
 parent.
 
+A schema file declares the parent only, so a new partitioned table has no
+partitions. It holds no rows itself, so every insert into it fails until a
+partition exists. The plan creates it and warns
+(`partitioned_table_without_partitions`), and every later plan repeats the
+warning while the table still has no partitions. Create its partitions outside
+SchemaBot, with `CREATE TABLE ... PARTITION OF`, before the application writes
+to it. The partitions stay out of the schema files, and SchemaBot never plans
+to drop them.
+
 ### Enum types
 
 A schema file can declare one enum type and nothing else: an unqualified
@@ -1155,9 +1164,10 @@ plan: a namespace that `ignore_namespaces` leaves out of a plan counts as
 unmanaged in it, so the same key can plan in one environment and be refused in
 another, and onboarding a namespace later turns keys into it into refusals.
 
-A key into `public` is refused too, whether the file is in `public` or another
-namespace, because every plan reads `public` on its search path. Keep the
-referenced table in the file's own namespace.
+A key into `public` from another namespace is refused too, and so is one
+written as `public.<table>` from a file in `public`, because every plan reads
+`public` on its search path. Keep the referenced table in the file's own
+namespace, and in a file in `public` reference it unqualified.
 
 The referenced table must already exist on the target. A table the same plan
 creates does not count: create the referenced table first, then add the key.
@@ -1246,6 +1256,7 @@ applying the same plan again meets the same refusal.
 | The table is gone, or is no longer an ordinary or partitioned table | Refused |
 | The role lacks a privilege the statement needs | Refused before any DDL runs. The failure includes the `GRANT` that fixes it |
 | A statement waited past its 3-second lock budget | Retryable once the lock contention clears |
+| The server waits for synchronous standbys on every commit and fewer are connected than it needs, for a step whose lock blocks the table's reads | The step does not run, because its commit would hold that lock until a standby confirms it. The standbys are checked just before the step takes its lock, so one that disconnects after the check still leaves the commit waiting. SchemaBot retries the step a limited number of times; if the standbys are still missing when the retries run out, apply again once they return. A role that cannot see whether its standbys are synchronous gets the same result until it is granted `pg_monitor` |
 | A statement ran past its 30-second budget | Refused. The statement is rolled back |
 | A `VALIDATE CONSTRAINT` ran past `postgres.validate_max_duration` | Refused. The constraint stays `NOT VALID` and checks new writes. Raise the setting, then apply again |
 | An apply ran past the 5-minute ceiling | Retryable |

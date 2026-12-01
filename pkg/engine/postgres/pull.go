@@ -110,7 +110,11 @@ func (e *Engine) PullSchema(ctx context.Context, req *ternv1.PullSchemaRequest) 
 			return nil, fmt.Errorf("pull PostgreSQL database %q: %w", e.pullDatabase, err)
 		}
 		scope := leftOutScope{policy: policy, refused: refusedTables(tableErrors), roots: roots}
-		pulled := &ternv1.PulledNamespace{Tables: tables, EnumTypes: enumTypes, LeftOutIndexes: leftOutIndexes(namespace, invalid, scope)}
+		unmanaged, err := readUnmanagedObjects(ctx, pool, e.pullDatabase, namespace)
+		if err != nil {
+			return nil, fmt.Errorf("pull PostgreSQL database %q: %w", e.pullDatabase, err)
+		}
+		pulled := &ternv1.PulledNamespace{Tables: tables, EnumTypes: enumTypes, LeftOutIndexes: leftOutIndexes(namespace, invalid, scope), UnmanagedObjects: unmanaged}
 		for _, ix := range pulled.LeftOutIndexes {
 			slog.Info("PostgreSQL pull left an invalid index out of the baseline",
 				"database", e.pullDatabase,
@@ -568,4 +572,26 @@ func renderPostgresEnumTypes(ctx context.Context, pool *pgxpool.Pool, namespace 
 		files[enumType.Name] = schemadiff.RenderEnumType(enumType)
 	}
 	return files, nil
+}
+
+// readUnmanagedObjects lists the namespace's schema objects that schema files
+// do not declare, such as views, functions, triggers and partitions, so a
+// pull reports them instead of leaving them out in silence: a database built
+// from the pulled files lacks every one of them. pg-sprite owns which kinds
+// the declarative model carries; the list comes back in kind and name order.
+func readUnmanagedObjects(ctx context.Context, pool *pgxpool.Pool, database, namespace string) ([]*ternv1.UnmanagedObject, error) {
+	objects, err := schemadiff.ListUnmodeledObjects(ctx, pool, namespace)
+	if err != nil {
+		return nil, fmt.Errorf("list objects schema files do not declare in namespace %q: %w", namespace, err)
+	}
+	if len(objects) == 0 {
+		return nil, nil
+	}
+	unmanaged := make([]*ternv1.UnmanagedObject, 0, len(objects))
+	for _, object := range objects {
+		unmanaged = append(unmanaged, &ternv1.UnmanagedObject{Kind: string(object.Kind), Name: object.Name})
+	}
+	slog.Info("PostgreSQL pull found objects its schema files do not declare",
+		"database", database, "namespace", namespace, "count", len(unmanaged))
+	return unmanaged, nil
 }

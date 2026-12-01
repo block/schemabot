@@ -737,6 +737,21 @@ type PulledNamespace struct {
 	// files because the table does not deliver them, such as a concurrent
 	// build that did not finish, in table and index order.
 	LeftOutIndexes []LeftOutIndex `json:"left_out_indexes,omitempty"`
+	// UnmanagedObjects are the namespace's schema objects that schema files do
+	// not declare and SchemaBot does not change, such as views, functions,
+	// triggers and partitions, in kind and name order. A database built from
+	// the pulled files lacks them.
+	UnmanagedObjects []UnmanagedObject `json:"unmanaged_objects,omitempty"`
+}
+
+// UnmanagedObject is a live schema object a pull reports but does not write,
+// because schema files do not declare objects of its kind.
+type UnmanagedObject struct {
+	// Kind is the object's kind, such as "view", "function" or "partition".
+	Kind string `json:"kind"`
+	// Name is the object's name within its namespace. A name an engine can
+	// overload, such as a function's, carries its argument types.
+	Name string `json:"name"`
 }
 
 // LeftOutIndex is a live index a pull left out of its table's file because
