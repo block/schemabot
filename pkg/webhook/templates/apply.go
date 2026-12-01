@@ -1680,22 +1680,29 @@ func writeSummaryFailed(sb *strings.Builder, data ApplyStatusCommentData, comple
 	writeFailedFooterAction(sb, data)
 }
 
-// writeFailedFooterAction writes the command that recovers a failed apply. A
-// new apply retries a failed apply. A failed rollback is different: this PR's
-// schema files still declare the change it was undoing, so a new apply of
-// them would plan that change again. The undo finishes with an apply of the
-// files once they no longer declare it, and the nonce line keeps the
-// directory planned when the revert leaves it equal to the default branch.
+// failedRollbackFooterLabel finishes the undo a failed rollback left part
+// way. A new apply of the PR's schema files as they stand would plan the
+// change the rollback was undoing again, so the operator first makes the files
+// describe the schema they want. The nonce line keeps the directory planned
+// when that leaves it equal to the default branch.
+const failedRollbackFooterLabel = presentation.RollbackFailedLeftInPlace +
+	" Once the failure above is resolved, make this PR's schema files describe the schema you want" +
+	" and add or toggle a `# nonce` comment line in the database's `schemabot.yaml` so the directory is still planned." +
+	" Push, then run:"
+
+// failedFooterLabel is the label over the command that recovers a failed
+// apply: a retry, or for a rollback the steps that finish the undo.
+func failedFooterLabel(rollback bool) string {
+	if rollback {
+		return failedRollbackFooterLabel
+	}
+	return presentation.RetryLabel + ":"
+}
+
+// writeFailedFooterAction writes the command that recovers a failed apply.
 func writeFailedFooterAction(sb *strings.Builder, data ApplyStatusCommentData) {
 	command := AppendTenantFlag(fmt.Sprintf("schemabot apply -e %s", data.Environment), data.Tenant)
-	if !data.Rollback {
-		writeMemberFooterAction(sb, data, presentation.RetryLabel+":", command)
-		return
-	}
-	writeMemberFooterAction(sb, data, presentation.RollbackFailedLeftInPlace+
-		" To finish undoing it once the failure above is resolved, revert the change in this PR's schema files"+
-		" and add or toggle a `# nonce` comment line in the database's `schemabot.yaml` so the directory is still planned."+
-		" Push, then run:", command)
+	writeMemberFooterAction(sb, data, failedFooterLabel(data.Rollback), command)
 }
 
 // writeTablesStoppedAtCutover explains, under a failed apply's error, the

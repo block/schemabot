@@ -9052,7 +9052,7 @@ ALTER TABLE `users` DROP INDEX `idx_email`;
 
 ---
 
-The rollback did not finish, so part of the change it was undoing is still in place. To finish undoing it once the failure above is resolved, revert the change in this PR's schema files and add or toggle a `# nonce` comment line in the database's `schemabot.yaml` so the directory is still planned. Push, then run:
+The rollback did not finish, so part of the change it was undoing is still in place. Once the failure above is resolved, make this PR's schema files describe the schema you want and add or toggle a `# nonce` comment line in the database's `schemabot.yaml` so the directory is still planned. Push, then run:
 ```
 schemabot apply -e staging
 ```
