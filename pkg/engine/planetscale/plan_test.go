@@ -89,6 +89,8 @@ func TestPlan_ReportsKeyspaceLintViolations(t *testing.T) {
 		// is error severity, so they disclose it as an unsafe change instead
 		// and the advice reaches the reader through the API response.
 		Suggestion: `Change column "id" to a supported column type ("BIGINT", "BINARY", "VARBINARY")`,
+		// The linter's structured facts about the finding, carried as strings.
+		Context: map[string]string{"current_type": "int"},
 	}}, result.LintViolations)
 }
 
