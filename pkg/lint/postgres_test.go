@@ -202,8 +202,8 @@ CREATE INDEX k_a2 ON t (a);`,
 				`Index "k_a2" on column "a" is a duplicate of index "k_a1"`,
 			},
 			wantSuggestions: []string{
-				`Drop index "k_a1" as it is an exact duplicate of "k_a2". Duplicate indexes waste space and slow down writes with no benefit.`,
-				`Drop index "k_a2" as it is an exact duplicate of "k_a1". Duplicate indexes waste space and slow down writes with no benefit.`,
+				`Drop either "k_a1" or "k_a2", not both, as the one that remains still serves queries on column "a".`,
+				`Drop either "k_a2" or "k_a1", not both, as the one that remains still serves queries on column "a".`,
 			},
 		},
 		{
@@ -229,9 +229,28 @@ CREATE UNIQUE INDEX t_email_uidx ON t (email);`,
 				`Index "t_email_uidx" on column "email" is a duplicate of index "t_email_key"`,
 			},
 			wantSuggestions: []string{
-				`Drop the constraint that owns "t_email_key" rather than the index, as PostgreSQL refuses DROP INDEX on a constraint-owned index. "t_email_uidx" continues to enforce uniqueness.`,
-				`Drop either "t_email_uidx" or "t_email_key", not both, as the one that remains is what enforces uniqueness on column "email".`,
+				`Drop either "t_email_key" or "t_email_uidx", not both, as the one that remains is what enforces uniqueness on column "email". PostgreSQL refuses DROP INDEX on "t_email_key", so to remove it, drop the constraint that owns it.`,
+				`Drop either "t_email_uidx" or "t_email_key", not both, as the one that remains is what enforces uniqueness on column "email". PostgreSQL refuses DROP INDEX on "t_email_key", so to remove it, drop the constraint that owns it.`,
 			},
+		},
+		{
+			name: "two unique constraints on the same column",
+			ddl: `CREATE TABLE t (id bigint PRIMARY KEY, email text,
+  CONSTRAINT t_email_a UNIQUE (email), CONSTRAINT t_email_b UNIQUE (email));`,
+			want: []string{
+				`Index "t_email_a" on column "email" is a duplicate of index "t_email_b"`,
+				`Index "t_email_b" on column "email" is a duplicate of index "t_email_a"`,
+			},
+			wantSuggestions: []string{
+				`Drop either "t_email_a" or "t_email_b", not both, as the one that remains is what enforces uniqueness on column "email". Both belong to constraints and PostgreSQL refuses DROP INDEX on either, so drop the constraint of the one you remove.`,
+				`Drop either "t_email_b" or "t_email_a", not both, as the one that remains is what enforces uniqueness on column "email". Both belong to constraints and PostgreSQL refuses DROP INDEX on either, so drop the constraint of the one you remove.`,
+			},
+		},
+		{
+			name:            "unique constraint duplicating the primary key",
+			ddl:             `CREATE TABLE t (id bigint PRIMARY KEY, CONSTRAINT t_id_key UNIQUE (id));`,
+			want:            []string{`Index "t_id_key" on column "id" is a duplicate of the PRIMARY KEY`},
+			wantSuggestions: []string{`Drop the constraint that owns "t_id_key" rather than the index, as PostgreSQL refuses DROP INDEX on a constraint-owned index. The PRIMARY KEY continues to enforce uniqueness.`},
 		},
 		{
 			name: "unique key is not redundant to a wider plain index",

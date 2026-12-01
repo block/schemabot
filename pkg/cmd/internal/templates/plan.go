@@ -476,8 +476,11 @@ func WriteLintViolations(warnings []apitypes.LintViolationResponse) {
 			fmt.Printf("  • %s\n", w.Message)
 		}
 		// The linter's own advice, indented under the finding it belongs to.
+		// Every line is indented, so advice that wraps stays under its finding.
 		if w.Suggestion != "" {
-			fmt.Printf("    %s\n", w.Suggestion)
+			for line := range strings.SplitSeq(strings.TrimRight(w.Suggestion, "\n"), "\n") {
+				fmt.Printf("    %s\n", line)
+			}
 		}
 	}
 	fmt.Println()

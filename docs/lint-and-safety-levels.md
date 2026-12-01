@@ -302,7 +302,9 @@ Presentation notes:
   the finding rather than numbered as one of its own: the message says what is
   wrong, the advice says what to change. Most findings are not auto-fixable, so
   the advice is what makes one actionable. Rules that offer none render the
-  message alone.
+  message alone. Advice renders on advisory findings only: an error-severity
+  finding is disclosed among the Issues as an unsafe change, and its advice is
+  carried on the plan's API response.
 - Quoted identifiers and types inside finding messages (index names, column
   types) render as inline code.
 - The CLI and the plan comment share the same severity reading: ⚠️ marks

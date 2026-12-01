@@ -327,6 +327,7 @@ Lint output excerpt:
 ```sql
 -- Lint: 1 violation
 --   [warning] order_events: No primary key defined
+--     Every table should have an explicit primary key
 ```
 
 <details>

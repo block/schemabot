@@ -37,17 +37,6 @@ const (
 	postgresLinterRedundantIndexes = "redundant_indexes"
 )
 
-// postgresLinterNames is every rule the PostgreSQL audit can report. A rule
-// added here without a cross-engine case in the suggestion parity test fails
-// that test, so the two engines cannot quietly disagree about whether a
-// finding carries advice.
-var postgresLinterNames = []string{
-	postgresLinterPrimaryKey,
-	postgresLinterHasFloat,
-	postgresLinterNameCase,
-	postgresLinterRedundantIndexes,
-}
-
 // UnlintableTableError reports a pulled table entry the PostgreSQL audit
 // cannot cover: it must be a create set — one CREATE TABLE, optionally
 // followed by CREATE INDEX statements on that same table. Anything else would
@@ -624,40 +613,67 @@ func postgresRedundancySuggestion(redundant, covering postgresIndex) string {
 		redundant.Name, covering.Name)
 }
 
-// postgresDuplicateSuggestion is the advice for one half of a duplicate pair.
+// postgresDuplicateSuggestion is the advice for a finding whose index has the
+// same key parts as the index covering it.
 //
-// A duplicate pair reports both members, so each finding carries advice of its
-// own and an operator reading the pair sees two statements about the same two
-// indexes. Telling both of them to drop the named index is only safe when
-// something else still enforces what that index enforced — otherwise an
-// operator working down the list drops a uniqueness guarantee the audit never
-// said was in question. These cases say which index survives, so following
-// every finding in the report leaves the table enforcing what it enforced
-// before.
+// Following every finding in the report must leave the table enforcing and
+// serving what it did before, so the advice depends on whether the audit also
+// reports the other index of the pair. When it does, the two findings describe
+// one pair from both sides, and advice to drop the index each one names would
+// have an operator working down the list drop both: the uniqueness guarantee
+// goes with them when they enforce one, and the lookups they served when they
+// do not. So a mutual pair is told to keep one of the two. When it does not,
+// only the redundant index is reported and the advice can name it outright.
 func postgresDuplicateSuggestion(redundant, covering postgresIndex) string {
-	// A constraint owns the index, so DROP INDEX is refused outright and the
-	// advice has to name the constraint. Only a UNIQUE constraint reaches
-	// here: the primary key is never reported as the redundant index, and a
-	// unique key is only ever redundant to another unique key or the primary
-	// key, so the covering index always still enforces uniqueness.
-	if redundant.ConstraintOwned {
-		return fmt.Sprintf("Drop the constraint that owns %q rather than the index, as PostgreSQL refuses "+
-			"DROP INDEX on a constraint-owned index. %q continues to enforce uniqueness.",
-			redundant.Name, covering.Name)
+	if postgresIndexRedundantTo(covering, redundant) {
+		return postgresMutualDuplicateSuggestion(redundant, covering)
 	}
 	if covering.Type == "PRIMARY KEY" {
+		// A constraint owns the index, so DROP INDEX is refused outright and
+		// the advice has to name the constraint.
+		if redundant.ConstraintOwned {
+			return fmt.Sprintf("Drop the constraint that owns %q rather than the index, as PostgreSQL refuses "+
+				"DROP INDEX on a constraint-owned index. The PRIMARY KEY continues to enforce uniqueness.",
+				redundant.Name)
+		}
 		return fmt.Sprintf("Drop index %q as it duplicates the PRIMARY KEY. "+
 			"The PRIMARY KEY already provides all the functionality of this index.",
 			redundant.Name)
 	}
-	if redundant.enforcesUniqueness() && covering.enforcesUniqueness() {
-		return fmt.Sprintf("Drop either %q or %q, not both, as the one that remains is what enforces "+
-			"uniqueness on %s.",
-			redundant.Name, covering.Name, postgresIndexColumnsPhrase(redundant))
-	}
 	return fmt.Sprintf("Drop index %q as it is an exact duplicate of %q. "+
 		"Duplicate indexes waste space and slow down writes with no benefit.",
 		redundant.Name, covering.Name)
+}
+
+// postgresMutualDuplicateSuggestion is the advice for one side of a pair the
+// audit reports in both directions: drop either index, not both, saying what
+// the survivor keeps. Where a constraint owns an index of the pair, the advice
+// says so, because removing that one means dropping its constraint.
+func postgresMutualDuplicateSuggestion(redundant, covering postgresIndex) string {
+	columns := postgresIndexColumnsPhrase(redundant)
+	keeps := "still serves queries on " + columns
+	if redundant.enforcesUniqueness() {
+		keeps = "is what enforces uniqueness on " + columns
+	}
+	advice := fmt.Sprintf("Drop either %q or %q, not both, as the one that remains %s.",
+		redundant.Name, covering.Name, keeps)
+	switch {
+	case redundant.ConstraintOwned && covering.ConstraintOwned:
+		return advice + " Both belong to constraints and PostgreSQL refuses DROP INDEX on either, " +
+			"so drop the constraint of the one you remove."
+	case redundant.ConstraintOwned:
+		return advice + postgresConstraintOwnedNote(redundant)
+	case covering.ConstraintOwned:
+		return advice + postgresConstraintOwnedNote(covering)
+	}
+	return advice
+}
+
+// postgresConstraintOwnedNote tells the operator how to remove an index a
+// constraint owns, since the DROP INDEX the rest of the advice implies is
+// refused for it.
+func postgresConstraintOwnedNote(owned postgresIndex) string {
+	return fmt.Sprintf(" PostgreSQL refuses DROP INDEX on %q, so to remove it, drop the constraint that owns it.", owned.Name)
 }
 
 // postgresRedundancyMessage words a finding the way Spirit does so the two

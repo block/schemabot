@@ -84,8 +84,10 @@ func TestPlan_ReportsKeyspaceLintViolations(t *testing.T) {
 		Linter:   "primary_key",
 		Message:  `Primary key column "id" has type "int"`,
 		Severity: "error",
-		// Spirit's own advice on the finding, carried through to the plan so a
-		// reviewer sees what to change and not only what is wrong.
+		// Spirit's own advice on the finding, carried onto the plan result. The
+		// plan comment and the CLI render advice on advisory findings; this one
+		// is error severity, so they disclose it as an unsafe change instead
+		// and the advice reaches the reader through the API response.
 		Suggestion: `Change column "id" to a supported column type ("BIGINT", "BINARY", "VARBINARY")`,
 	}}, result.LintViolations)
 }
