@@ -42,7 +42,7 @@ func TestRenderPlanComment_UnmatchedDropTablesEntryReportedOnNoChanges(t *testin
 	data.ExemptTables = []ExemptTablesData{{Namespace: "app", Tables: []string{"_jobs_old"}, Reason: "leading underscore"}}
 	out := RenderPlanComment(data)
 	assert.Contains(t, out, "✅ **No schema changes detected**")
-	assert.Contains(t, out, "ℹ️ Ignored tables in namespace `app` (leading underscore): `_jobs_old`\n\n"+unmatchedDropLine+"\n")
+	assert.Contains(t, out, "ℹ️ Tables in `app` skipped for their leading underscore: `_jobs_old`\n\n"+unmatchedDropLine+"\n")
 }
 
 // An entry wrapped in backticks renders as one balanced code span, so the

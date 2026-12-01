@@ -305,6 +305,17 @@ Presentation notes:
   message alone. Advice renders on advisory findings only: an error-severity
   finding is disclosed among the Issues as an unsafe change, and its advice is
   carried on the plan's API response.
+- When a plan comment would run past GitHub's comment size limit, lint findings
+  give up their room before any DDL is cut: the statements are what the apply
+  runs, and the findings are advice. Findings are left out from the end of the
+  list, so every finding shown keeps its number. The header still counts every
+  finding, and a note says how many were left out and names the CLI `plan`
+  command that lists them all. In a multi-environment comment, each
+  environment's lint section gets an equal share of the room. The DDL is cut
+  only when the comment is still over the limit with every finding left out.
+- When each target of an environment is planned against its own live schema,
+  the CLI `plan` lists every target's findings, each once, as the plan comment
+  does. A finding only some targets raised names them.
 - Quoted identifiers and types inside finding messages (index names, column
   types) render as inline code.
 - The CLI and the plan comment share the same severity reading: ⚠️ marks

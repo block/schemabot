@@ -584,7 +584,7 @@ CREATE TABLE app.users (id bigint PRIMARY KEY);
 
 📋 **Plan**: **1** table to create
 
-ℹ️ Ignored tables in namespace `app` (archive naming): `events_archive_2025_01`, `orders_archive_2024`
+ℹ️ Tables in `app` kept because their names mark them as archives: `events_archive_2025_01`, `orders_archive_2024`
 
 
 ---
@@ -756,9 +756,9 @@ schemabot apply -e staging
 
 ✅ **No schema changes detected**
 
-ℹ️ Ignored tables in namespace `testapp` (ignore_tables): `flyway_schema_history`
+ℹ️ Tables in `testapp` excluded by `ignore_tables`: `flyway_schema_history`
 
-ℹ️ Ignored tables in namespace `testapp` (leading underscore): `_orders_old`, `_users_old`
+ℹ️ Tables in `testapp` skipped for their leading underscore: `_orders_old`, `_users_old`
 
 
 </details>
@@ -782,7 +782,7 @@ DROP TABLE `_events_old`;
 
 📋 **Plan**: **1** table to drop
 
-ℹ️ Ignored tables in namespace `testapp` (leading underscore): `_orders_old`
+ℹ️ Tables in `testapp` skipped for their leading underscore: `_orders_old`
 
 
 ---
@@ -808,7 +808,7 @@ DROP TABLE `_events_old`;
 
 ✅ **No schema changes detected**
 
-ℹ️ Ignored tables in namespace `testapp` (leading underscore): `_events_old`
+ℹ️ Tables in `testapp` skipped for their leading underscore: `_events_old`
 
 ⚠️ `drop_tables` entry `_events_olds` names no table on the target, so this plan drops nothing for it. Fix the name, or remove the entry if the table is already gone.
 

@@ -18,12 +18,10 @@ func TestPreviewPlanDisclosuresSelectIndividually(t *testing.T) {
 		want        string
 	}{
 		{templates.PreviewCommentPlanIgnoredNamespaces, "excluded from this plan by `ignore_namespaces`"},
-		{templates.PreviewCommentPlanExemptTables, "Ignored tables in namespace"},
+		{templates.PreviewCommentPlanExemptTables, "kept because their names mark them as archives"},
 		{templates.PreviewCommentPlanRollbackBlockers, "- `orders`: foreign keys are not supported in desired row security"},
 		{templates.PreviewCommentPlanUnmanagedSchema, "- `services/inventory/schema` declares database `inventory`"},
-		// The reason is engine prose, so it is escaped like any other. An
-		// underscore inside a word cannot start emphasis, so it is left as written.
-		{templates.PreviewCommentPlanIgnoreTables, "(ignore_tables): `flyway_schema_history`"},
+		{templates.PreviewCommentPlanIgnoreTables, "excluded by `ignore_tables`: `flyway_schema_history`"},
 		{templates.PreviewCommentPlanDropTables, "DROP TABLE `_events_old`;"},
 		{templates.PreviewCommentPlanDropTablesUnmatched, "`drop_tables` entry `_events_olds` names no table on the target"},
 		{templates.PreviewCommentPlanWhoCanApply, "- Operators: `acme/testapp-operators`"},

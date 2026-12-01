@@ -886,6 +886,12 @@ func TestBuildOnboardWritePlanRecordsWhatItWithheld(t *testing.T) {
 	assert.Equal(t, "orders", plan.withheld[0].Namespace)
 	assert.Equal(t, []string{"flyway_schema_history"}, plan.withheld[0].Tables)
 	assert.Equal(t, apitypes.ExemptReasonIgnoreTables, plan.withheld[0].Reason)
+
+	// Onboard discloses this before any plan runs, so the line names the
+	// setting without claiming a plan left the table out.
+	out := stripAnsi(captureStdout(plan.printExclusionDisclosure))
+	assert.Contains(t, out, "ℹ️  Tables in orders excluded by ignore_tables: flyway_schema_history\n")
+	assert.NotContains(t, out, "plan")
 }
 
 // Re-onboarding a repository that withholds a runtime table family with a

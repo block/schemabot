@@ -1196,6 +1196,12 @@ type PlanRolloutResponse struct {
 	// lists can still drop a table on another member. Empty when a member
 	// could not be planned, since what its target holds is unknown.
 	UnmatchedDropTables []string `json:"unmatched_drop_tables,omitempty"`
+	// LintResults are the advisory lint findings of every planned member, each
+	// once, sorted by table, when each member was planned against its own live
+	// schema. A finding names the members that raised it in Targets when only
+	// some of the members with changes did. Empty for a mirrored rollout,
+	// whose lint is the response's own.
+	LintResults []*LintViolationResponse `json:"lint_results,omitempty"`
 }
 
 // PlanMemberTableSizeResponse is one rollout member's plan-time size estimate
@@ -2246,6 +2252,9 @@ type LintViolationResponse struct {
 	// Suggestion is what the linter advises changing, empty when it offers
 	// none. The message says what is wrong; this says what to do about it.
 	Suggestion string `json:"suggestion,omitempty"`
+	// Targets names the rollout members that raised the finding, set only in
+	// a rollout's lint results when some members with changes did not.
+	Targets []string `json:"targets,omitempty"`
 }
 
 // ApplyResponse is the HTTP response for POST /api/apply.
