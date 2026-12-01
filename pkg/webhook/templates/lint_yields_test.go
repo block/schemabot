@@ -126,3 +126,43 @@ func TestMultiEnvPlanCommentLintYieldsToTheDDL(t *testing.T) {
 	assert.Contains(t, body, "CREATE TABLE `events_021`")
 	assert.Contains(t, body, "did not fit GitHub's comment size limit; `schemabot plan -e production` lists every finding._")
 }
+
+// The fit loop never cuts DDL while any lint section still shows a finding,
+// however the sections differ in size. A section with one short finding fits
+// a share a section of long findings cannot, and every section cut to nothing
+// still writes its header and its note on what it left out, which can hold
+// the comment over the limit through the passes that only shrink the lint
+// room. The last of them leaves the sections no room at all.
+func TestCommentFitLeavesOutEveryFindingBeforeItCutsDDL(t *testing.T) {
+	statement := "CREATE TABLE `events` (`id` bigint unsigned NOT NULL AUTO_INCREMENT, `note` varchar(255) NOT NULL, PRIMARY KEY (`id`)) ENGINE=InnoDB"
+	short := []LintViolationData{{Table: "events", LinterName: "has_comment", Message: "Column `id` has no comment"}}
+	for _, sections := range []int{3, 4, 6} {
+		for _, longFindings := range []int{8, 20} {
+			for statements := 430; statements <= 450; statements++ {
+				ddl := make([]string, statements)
+				for i := range ddl {
+					ddl[i] = statement
+				}
+				long := pedanticFindings(longFindings)
+				body := renderWithinCommentLimit(1, 0, func(budget *ddlBlockBudget) string {
+					var sb strings.Builder
+					writeSQLFencedBlocks(&sb, ddl, budget)
+					for i := range sections {
+						findings := short
+						if i%2 == 1 {
+							findings = long
+						}
+						writeLintViolationsWithin(&sb, findings, budget, "`schemabot plan -e staging`")
+					}
+					return sb.String()
+				})
+				name := fmt.Sprintf("%d sections, %d long findings, %d statements", sections, longFindings, statements)
+				require.LessOrEqual(t, len(body), commentBodyLimit, name)
+				if strings.Contains(body, ddlTruncatedMarker) {
+					require.NotContains(t, body, "has no comment", "%s: no short finding is shown while the DDL is cut", name)
+					require.NotContains(t, body, "uses collation `utf8mb4_general_ci` but", "%s: no long finding is shown while the DDL is cut", name)
+				}
+			}
+		}
+	}
+}

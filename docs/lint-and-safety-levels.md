@@ -313,6 +313,9 @@ Presentation notes:
   command that lists them all. In a multi-environment comment, each
   environment's lint section gets an equal share of the room. The DDL is cut
   only when the comment is still over the limit with every finding left out.
+- When each target of an environment is planned against its own live schema,
+  the CLI `plan` lists every target's findings, each once, as the plan comment
+  does. A finding only some targets raised names them.
 - Quoted identifiers and types inside finding messages (index names, column
   types) render as inline code.
 - The CLI and the plan comment share the same severity reading: ⚠️ marks

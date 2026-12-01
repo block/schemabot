@@ -35,8 +35,10 @@ const applyCommentAppendReserve = 16384
 // lintFitPasses bounds the passes in which the lint sections yield room. The
 // first gives them their size less the overshoot. A section cut to fit keeps
 // its header and its note on what it left out, which a later section cut to
-// nothing still writes, so the second takes that remainder too.
-const lintFitPasses = 2
+// nothing still writes, so the second takes that remainder too. The last gives
+// them no room at all, so no finding is ever shown in a comment whose DDL is
+// cut.
+const lintFitPasses = 3
 
 // commentFitPasses bounds the render passes a comment may take to fit under
 // its limit. The first pass offers the DDL every byte the limit allows and
@@ -204,8 +206,13 @@ func lintCanYield(budget *ddlBlockBudget, passes int) bool {
 // finding it is what they rendered, less the overshoot. After a pass that
 // already limited them, it is the room that pass gave, less the overshoot: a
 // section cut to nothing still writes its header and its note, so what they
-// rendered can exceed the room they were given.
-func lintRoomAfter(budget *ddlBlockBudget, over int) int {
+// rendered can exceed the room they were given. On the last pass the lint
+// sections may yield, they get no room: the DDL is cut next, and the
+// statements an apply runs come before advice about them.
+func lintRoomAfter(budget *ddlBlockBudget, over int, lastPass bool) int {
+	if lastPass {
+		return 0
+	}
 	if !budget.lintCapped {
 		return max(budget.lintSpent-over, 0)
 	}
@@ -400,7 +407,7 @@ func renderWithinCommentLimit(blocks, reserve int, render func(*ddlBlockBudget) 
 			return body
 		}
 		if lintCanYield(budget, lintPasses) {
-			lintRoom = lintRoomAfter(budget, over)
+			lintRoom = lintRoomAfter(budget, over, lintPasses == lintFitPasses-1)
 			lintCapped, lintSections = true, budget.lintSections
 			lintPasses++
 			continue
