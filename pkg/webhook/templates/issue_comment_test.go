@@ -266,7 +266,7 @@ func TestRenderReleaseCommandAlreadyHandled(t *testing.T) {
 // A handled cutover command offers a retry only while the schema change still
 // waits for its cutover, and the retry carries the deployment's tenant.
 func TestRenderCutoverCommandAlreadyHandled(t *testing.T) {
-	t.Run("did not take effect, still waiting for cutover, tenanted deployment", func(t *testing.T) {
+	t.Run("request failed, still waiting for cutover, tenanted deployment", func(t *testing.T) {
 		rendered := RenderCutoverCommandAlreadyHandled(CutoverCommandAlreadyHandledData{
 			ApplyID:           "apply_abc123",
 			Environment:       "staging",

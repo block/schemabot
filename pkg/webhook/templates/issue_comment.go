@@ -546,7 +546,10 @@ type CutoverCommandAlreadyHandledData struct {
 	// Tenant is the deployment's tenant, which a retry command must carry.
 	Tenant string
 	// CutoverRan is true when the command's cutover request was carried out,
-	// and false when it failed.
+	// and false when it failed. A failed request is not proof that nothing
+	// changed: its outcome may be unconfirmed, or part of a rollout may have
+	// cut over, so the reply points at the progress comment instead of saying
+	// the cutover did not take effect.
 	CutoverRan bool
 	// ApplyState is the apply's state when the command was answered, and
 	// Terminal and WaitingForCutover describe it.
@@ -579,9 +582,9 @@ func cutoverAlreadyHandledStatusLine(data CutoverCommandAlreadyHandledData) stri
 		return "SchemaBot already handled this cutover command, and the cutover ran. The PR progress comment shows where the schema change is now."
 	case data.WaitingForCutover:
 		retry := TenantCommand("schemabot cutover "+data.ApplyID, data.Environment, data.Tenant)
-		return fmt.Sprintf("SchemaBot already handled this cutover command, and the cutover did not take effect. The schema change is still waiting for cutover. To try again, comment `%s`.", retry)
+		return fmt.Sprintf("SchemaBot already handled this cutover command, and the cutover request failed. The schema change is still waiting for cutover; the PR progress comment shows what is still waiting. To try again, comment `%s`.", retry)
 	default:
-		return fmt.Sprintf("SchemaBot already handled this cutover command, and the cutover did not take effect. The schema change is now `%s`; the PR progress comment shows where it is.", data.ApplyState)
+		return fmt.Sprintf("SchemaBot already handled this cutover command, and the cutover request failed. The schema change is now `%s`; the PR progress comment shows whether the cutover ran.", data.ApplyState)
 	}
 }
 
