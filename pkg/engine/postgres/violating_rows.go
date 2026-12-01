@@ -148,16 +148,19 @@ func stepRowCheck(step failedStep) (statement.RowCheck, bool) {
 // comes through as the query it is, with the fix after it: one that the
 // sanitizer would change (a run of spaces inside a literal, a | the surfaces
 // neutralize, a backtick that ends the inline code) or that pushes the
-// detail past presentation.MaxErrorLen is left out rather than shown wrong
-// or cut. The server log carries the failure whole either way.
-func detailWithFinder(cause, finder, fix string) string {
+// detail past budget, the length the detail's surfaces clamp it to, is left
+// out rather than shown wrong or cut. An apply failure's surfaces clamp it to
+// presentation.MaxErrorLen and a plan refusal's to
+// presentation.MaxBlockedCauseLen. The server log carries the failure whole
+// either way.
+func detailWithFinder(cause, finder, fix string, budget int) string {
 	plain := sanitizeReasonText(cause + fix)
 	if finder == "" || strings.Contains(finder, "`") {
 		return plain
 	}
 	clause := "; list them with `" + finder + "`"
 	full := sanitizeReasonText(cause + clause + fix)
-	if len([]rune(full)) > presentation.MaxErrorLen || !strings.Contains(presentation.RedactError(full, presentation.MaxErrorLen), clause) {
+	if len([]rune(full)) > budget || !strings.Contains(presentation.RedactError(full, budget), clause) {
 		slog.Debug("finder query left out of the row fault detail: it does not reach the surfaces intact", "finder", finder)
 		return plain
 	}

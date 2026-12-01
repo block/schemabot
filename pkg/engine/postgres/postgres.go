@@ -34,6 +34,7 @@ import (
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/postgresconn"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/targetauth"
 )
@@ -2044,7 +2045,8 @@ func copyAndSwapRefusalReason(schema, table string, statement pgplan.Statement) 
 		return detailWithFinder(
 			fmt.Sprintf("statement for table %s changes column %s to %s, which fails on any existing value %s cannot hold", quoteName(table), quoteName(fit.Column), fit.Type, fit.Type),
 			fit.Finder,
-			"; change those values so they fit, then reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot, since SchemaBot's PostgreSQL support does not run a full copy of the table yet")
+			"; change those values so they fit, then reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot, since SchemaBot's PostgreSQL support does not run a full copy of the table yet",
+			presentation.MaxBlockedCauseLen)
 	}
 	return fmt.Sprintf("statement for table %s: the change needs a full copy of the table, which SchemaBot's PostgreSQL support does not run yet; "+
 		"reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot", quoteName(table))

@@ -113,6 +113,14 @@ func TestExecutionVerdict(t *testing.T) {
 			wantReason: "statement for table \"users\" changes column \"status\" to varchar(4), which fails on any existing value varchar(4) cannot hold; list them with `SELECT * FROM public.users WHERE length(rtrim(status::text, ' ')) > 4 LIMIT 20`; change those values so they fit, then reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot, since SchemaBot's PostgreSQL support does not run a full copy of the table yet",
 		},
 		{
+			name: "copy and swap for a type change whose refusal outgrows an apply error",
+			statement: pgplan.Statement{SQL: "ALTER TABLE public.users ALTER COLUMN customer_delivery_status TYPE varchar(4)",
+				Route: planner.RouteCopyAndSwap, Backend: router.BackendCopyAndSwap, Disposition: router.DispositionUnavailable,
+				Decisions: []planner.Decision{{Route: planner.RouteCopyAndSwap, Reason: planner.ReasonTypeRewrite, LiveType: "text"}}},
+			wantMode:   engine.ExecutionModeBlocked,
+			wantReason: "statement for table \"users\" changes column \"customer_delivery_status\" to varchar(4), which fails on any existing value varchar(4) cannot hold; list them with `SELECT * FROM public.users WHERE length(rtrim(customer_delivery_status::text, ' ')) > 4 LIMIT 20`; change those values so they fit, then reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot, since SchemaBot's PostgreSQL support does not run a full copy of the table yet",
+		},
+		{
 			name: "copy and swap for a type change every live value fits",
 			statement: pgplan.Statement{SQL: "ALTER TABLE public.users ALTER COLUMN id TYPE text",
 				Route: planner.RouteCopyAndSwap, Backend: router.BackendCopyAndSwap, Disposition: router.DispositionUnavailable,
