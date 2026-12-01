@@ -609,7 +609,7 @@ schemabot apply -e staging
 ✅ **No schema changes detected**
 
 💡 **Lint Warnings**: 1 advisory finding
-1. `order_status`: PostgreSQL cannot drop an enum label, so label 'paid' stays on enum type `order_status`, and rows can still hold it. Remove it from any code that still writes it
+1. `order_status`: PostgreSQL cannot drop an enum label, so label 'paid' stays on enum type `public`.`order_status`, and rows can still hold it. Remove it from any code that still writes it
 
 
 </details>

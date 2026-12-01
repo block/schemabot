@@ -992,7 +992,7 @@ func PreviewCommentPlanNoChangesEnumLabelKept() string {
 		LintViolations: []LintViolationData{{
 			Table:      "order_status",
 			LinterName: "enum_label_kept",
-			Message:    `PostgreSQL cannot drop an enum label, so label 'paid' stays on enum type "order_status", and rows can still hold it. Remove it from any code that still writes it`,
+			Message:    `PostgreSQL cannot drop an enum label, so label 'paid' stays on enum type "public"."order_status", and rows can still hold it. Remove it from any code that still writes it`,
 		}},
 	})
 }
