@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/block/spirit/pkg/utils"
 
@@ -48,7 +49,7 @@ func (cmd *LocalServeCmd) Run(ctx context.Context, g *Globals) error {
 	if err != nil {
 		return fmt.Errorf("read local token: %w", err)
 	}
-	return runLocalServer(ctx, cfg, strings.TrimSpace(string(token)), cmd.Listen, g, func(endpoint string) error {
+	return runLocalServer(ctx, cfg, strings.TrimSpace(string(token)), cmd.Listen, 0, g, func(endpoint string) error {
 		return json.NewEncoder(os.Stdout).Encode(struct {
 			State    string `json:"state"`
 			Endpoint string `json:"endpoint"`
@@ -92,10 +93,16 @@ func parseLocalConfig(data []byte) (api.ServerConfig, error) {
 	return *cfg, nil
 }
 
-func runLocalServer(ctx context.Context, cfg api.ServerConfig, token, address string, g *Globals, ready func(string) error, register ...func(localruntime.PrepareConfig)) error {
+// managedRuntimeIdleTimeout is how long a runtime the CLI started waits,
+// serving no request and holding no unsettled apply, before it stops itself.
+// The next command starts it again, on that command's build, so an idle
+// runtime neither holds its memory and connections nor outlives an upgrade.
+const managedRuntimeIdleTimeout = 30 * time.Minute
+
+func runLocalServer(ctx context.Context, cfg api.ServerConfig, token, address string, idleTimeout time.Duration, g *Globals, ready func(string) error, register ...func(localruntime.PrepareConfig)) error {
 	logger := newServerLogger(os.Stderr, g.Version)
 	slog.SetDefault(logger)
-	options := serve.LocalOptions{Address: address, Token: token, Ready: ready}
+	options := serve.LocalOptions{Address: address, Token: token, Ready: ready, IdleTimeout: idleTimeout}
 	if len(register) > 0 {
 		options.RegisterConfig = register[0]
 	}
@@ -121,7 +128,7 @@ func (cmd *LocalManagedCmd) Run(ctx context.Context, g *Globals) error {
 		// callbacks remain safe if server startup later moves between goroutines.
 		var mu sync.Mutex
 		var prepare localruntime.PrepareConfig
-		return runLocalServer(ctx, cfg, token, "127.0.0.1:0", g, func(endpoint string) error {
+		return runLocalServer(ctx, cfg, token, "127.0.0.1:0", managedRuntimeIdleTimeout, g, func(endpoint string) error {
 			mu.Lock()
 			p := prepare
 			mu.Unlock()

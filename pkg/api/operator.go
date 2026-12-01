@@ -1010,6 +1010,12 @@ func (s *Service) appendApplyLog(ctx context.Context, logger *slog.Logger, entry
 	}
 }
 
+// DrivesInFlight reports how many of this process's operator drivers hold
+// claimed work right now.
+func (s *Service) DrivesInFlight() int64 {
+	return s.driversBusy.Load()
+}
+
 // markDriverBusy records that a driver's claim succeeded and it now holds
 // work, and returns the function that marks the driver idle again when the
 // drive returns. Callers defer the returned function immediately after a
