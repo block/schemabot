@@ -71,3 +71,37 @@ func TestCollationTieReadsTheSameOnEverySurface(t *testing.T) {
 		assert.Equal(t, 1, strings.Count(out, "2038-01-19"), "%s: a finding of another rule is listed as before", name)
 	}
 }
+
+// Two schemas whose tables split a column the same way, with the same table
+// names and the same messages, each keep their own folded finding on both
+// surfaces: a tie folds only within the schema it was raised in.
+func TestCollationTiesOfTwoNamespacesReadTheSameOnEverySurface(t *testing.T) {
+	var findings []apitypes.LintViolationResponse
+	for _, namespace := range []string{"shop", "shop_archive"} {
+		for _, f := range []apitypes.LintViolationResponse{
+			collationTieFinding("users", "utf8mb4_bin"),
+			collationTieFinding("orders", "utf8mb4_general_ci"),
+		} {
+			f.Namespace = namespace
+			findings = append(findings, f)
+		}
+	}
+
+	cli := captureStdout(t, func() { WriteLintViolations(findings) })
+
+	data := webhooktemplates.PlanCommentData{
+		Database: "shop", SchemaName: "shop", Environment: "staging", IsMySQL: true, DatabaseType: "mysql",
+		Changes: []webhooktemplates.KeyspaceChangeData{{Keyspace: "shop", Statements: []string{"ALTER TABLE `orders` ADD COLUMN `note` varchar(255)"}}},
+	}
+	for _, f := range findings {
+		data.LintViolations = append(data.LintViolations, webhooktemplates.LintViolationData{
+			Message: f.Message, Table: f.Table, Column: f.Column, LinterName: f.Linter, Suggestion: f.Suggestion, Context: f.Context, Namespace: f.Namespace,
+		})
+	}
+	comment := webhooktemplates.RenderPlanComment(data)
+
+	assert.Contains(t, cli, "Lint Warnings (2):", "%s", cli)
+	assert.Contains(t, comment, "**Lint Warnings**: 2 advisory findings", "%s", comment)
+	assert.Equal(t, 2, strings.Count(cli, "users uses utf8mb4_bin; orders uses utf8mb4_general_ci"), "%s", cli)
+	assert.Equal(t, 2, strings.Count(comment, "`users` uses `utf8mb4_bin`; `orders` uses `utf8mb4_general_ci`"), "%s", comment)
+}

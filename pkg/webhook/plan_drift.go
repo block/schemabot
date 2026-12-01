@@ -224,7 +224,7 @@ func addMemberLint(group []templates.LintViolationData, member []*ternv1.LintVio
 			continue
 		}
 		i := slices.IndexFunc(group, func(f templates.LintViolationData) bool {
-			return f.Table == v.GetTable() && f.Message == v.GetMessage()
+			return f.Namespace == v.GetNamespace() && f.Table == v.GetTable() && f.Message == v.GetMessage()
 		})
 		if i < 0 {
 			group = append(group, templates.LintViolationData{
