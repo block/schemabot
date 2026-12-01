@@ -606,6 +606,10 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 		})
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "start started"})
 	case action.Release:
+		if h.durableWebhookDispatch {
+			h.enqueueDurableIssueCommentCommand(ctx, w, metricApp, body, deliveryID, repo, pr, installationID, result.Action)
+			return
+		}
 		h.goSafe(repo, pr, installationID, deliveryID, func() {
 			h.handleReleaseCommand(repo, pr, installationID, requestedBy, result)
 		})
@@ -1194,6 +1198,8 @@ func (h *Handler) processDurableIssueComment(ctx context.Context, event *storage
 		coreRetry, coreErr = h.rollbackCommandCore(ctx, repo, pr, installationID, requestedBy, result)
 	case action.RollbackConfirm:
 		coreRetry, coreErr = h.rollbackConfirmCommandCore(ctx, repo, pr, result.Environment, installationID, requestedBy, result)
+	case action.Release:
+		coreRetry, coreErr = h.releaseCommandCore(ctx, repo, pr, installationID, requestedBy, result)
 	case action.Freeze:
 		coreRetry, coreErr = h.freezeApproveCommandCore(ctx, repo, pr, installationID, requestedBy, result)
 	default:
@@ -1263,7 +1269,7 @@ func durableIssueCommentCommand(event *storage.WebhookEvent) (CommandResult, str
 // durable set classifies as not-ready even when it also trips a gate.
 func durableIssueCommentCommandReady(result CommandResult) bool {
 	switch result.Action {
-	case action.Apply, action.ApplyConfirm, action.Unlock, action.Rollback, action.RollbackConfirm, action.Freeze:
+	case action.Apply, action.ApplyConfirm, action.Unlock, action.Rollback, action.RollbackConfirm, action.Release, action.Freeze:
 		return true
 	default:
 		return false

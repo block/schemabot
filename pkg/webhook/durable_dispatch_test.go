@@ -36,8 +36,14 @@ type durableWebhookTestStorage struct {
 	applies       storage.ApplyStore
 	plans         storage.PlanStore
 	settings      storage.SettingsStore
+	controls      storage.ControlRequestStore
 	overrides     storage.FreezeOverrideStore
+	applyLogs     storage.ApplyLogStore
 }
+
+// ApplyLogs serves the apply log store a test sets, for commands that record
+// an apply log, such as a release answered while its latch is pending.
+func (s *durableWebhookTestStorage) ApplyLogs() storage.ApplyLogStore { return s.applyLogs }
 
 // Plans serves the plan store a test sets, for commands that load a stored
 // plan, such as rollback-confirm loading the plan its lock pins.
@@ -45,6 +51,10 @@ func (s *durableWebhookTestStorage) Plans() storage.PlanStore { return s.plans }
 
 func (s *durableWebhookTestStorage) WebhookEvents() storage.WebhookEventStore {
 	return s.webhookEvents
+}
+
+func (s *durableWebhookTestStorage) ControlRequests() storage.ControlRequestStore {
+	return s.controls
 }
 
 func (s *durableWebhookTestStorage) FreezeOverrides() storage.FreezeOverrideStore {
