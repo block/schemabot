@@ -2971,7 +2971,12 @@ func materializedTableChangeOperation(parser ddl.StatementParser, ch *ternv1.Tab
 	if classifyErr != nil {
 		createSet, err := ddl.ParseCreateSet(parser, ch.Ddl)
 		if err != nil {
-			return "", fmt.Errorf("parse DDL for table %q as a create set: %w", ch.TableName, err)
+			// A set of new objects is stored under its first table, so its
+			// operation is that table's create.
+			if _, setErr := ddl.ParseNewObjectSet(parser, ch.Ddl); setErr != nil {
+				return "", fmt.Errorf("parse DDL for table %q as a create set: %w; as a set of new objects: %w", ch.TableName, err, setErr)
+			}
+			return ddl.StatementTypeToOp(ddl.StatementCreateTable), nil
 		}
 		statementType = createSet.Type
 	}

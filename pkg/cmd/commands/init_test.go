@@ -12,7 +12,9 @@ import (
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/cmd/cliname"
+	"github.com/block/schemabot/pkg/localruntime"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -319,4 +321,20 @@ func TestSchemaDriftDoesNotSuggestRetry(t *testing.T) {
 	drift := &initSchemaDriftError{message: "review your edits with plan"}
 	require.Same(t, drift, retainedInitError(t.Context(), drift))
 	require.ErrorContains(t, retainedInitError(t.Context(), errors.New("connection failed")), "retained for retry")
+}
+
+// A runtime on another build refuses init both when init registers
+// its configuration and when it starts on the runtime. Either refusal names
+// the runtime and the command that stops it, however deep it is wrapped, and
+// any other error passes through as it is.
+func TestWithOtherBuildRemedyNamesTheStopCommand(t *testing.T) {
+	refusal := fmt.Errorf("update runtime config: %w", &localruntime.OtherBuildError{ID: "orders-dev"})
+	err := withOtherBuildRemedy(refusal)
+	assert.EqualError(t, err, "update runtime config: local runtime orders-dev is running another SchemaBot build; once no apply is running on it, run `"+
+		localruntime.StopCommand(cliname.Name(), "orders-dev")+"`, then run init again")
+	_, ok := errors.AsType[*localruntime.OtherBuildError](err)
+	assert.True(t, ok, "the remedy keeps the typed refusal")
+
+	other := errors.New("runtime is stopping; existing work was left running")
+	assert.Same(t, other, withOtherBuildRemedy(other))
 }

@@ -140,10 +140,26 @@ func (postgresStatementParser) createSetRelation(stmt string) (relationIdentity,
 		relation = node.CreateStmt.GetRelation()
 	case *pgproto.Node_IndexStmt:
 		relation = node.IndexStmt.GetRelation()
+	case *pgproto.Node_CreateEnumStmt:
+		return enumTypeIdentity(node.CreateEnumStmt.GetTypeName())
 	default:
-		return relationIdentity{}, fmt.Errorf("expected CREATE TABLE or CREATE INDEX statement")
+		return relationIdentity{}, fmt.Errorf("expected CREATE TABLE, CREATE INDEX or CREATE TYPE statement")
 	}
 	return relationIdentity{Schema: relation.GetSchemaname(), Name: relation.GetRelname()}, nil
+}
+
+// enumTypeIdentity reads the (schema, name) pair a CREATE TYPE ... AS ENUM
+// names, as written. A name with a database component is refused, since a
+// create set only ever names its own database's objects.
+func enumTypeIdentity(items []*pgproto.Node) (relationIdentity, error) {
+	switch len(items) {
+	case 1:
+		return relationIdentity{Name: items[0].GetString_().GetSval()}, nil
+	case 2:
+		return relationIdentity{Schema: items[0].GetString_().GetSval(), Name: items[1].GetString_().GetSval()}, nil
+	default:
+		return relationIdentity{}, fmt.Errorf("enum type name has %d components; expected a name or schema.name", len(items))
+	}
 }
 
 // CreateTableColumns implements StatementParser using the parsed CREATE TABLE
@@ -687,9 +703,13 @@ func (postgresStatementParser) Canonicalize(ddl string) string {
 // rendering of the statement's own schema and keeps its qualifier, so two
 // statements that point at genuinely different schemas stay distinct. A
 // statement whose own relation is unqualified, or whose shape names no
-// relation, is left as Canonicalize renders it. Type names and sequence names
-// embedded in expressions are not relation references and keep whatever
-// qualification they carry.
+// relation, is left as Canonicalize renders it. A type name in the
+// statement's own schema — the type a CREATE TYPE or ALTER TYPE names, a
+// column's type, a cast's target — is a rendering of that schema by the same
+// mapping and is cleared the same way; a type in another schema, such as a
+// built-in in pg_catalog, keeps its qualifier. Sequence names inside string
+// literals are not names to the parser and keep whatever qualification they
+// carry.
 func (postgresStatementParser) CanonicalizeUnqualified(ddl string) string {
 	return canonicalizePostgres(ddl, func(stmt *pgproto.Node) {
 		own := ownSchema(stmt)
@@ -697,8 +717,10 @@ func (postgresStatementParser) CanonicalizeUnqualified(ddl string) string {
 			return
 		}
 		unqualifyRelations(stmt.ProtoReflect(), own)
+		unqualifyTypeNames(stmt.ProtoReflect(), own)
 		unqualifyDropObjects(stmt.GetDropStmt(), own)
-		unqualifyEnumType(stmt.GetAlterEnumStmt(), own)
+		unqualifyEnumType(stmt.GetAlterEnumStmt().GetTypeName(), func(names []*pgproto.Node) { stmt.GetAlterEnumStmt().TypeName = names }, own)
+		unqualifyEnumType(stmt.GetCreateEnumStmt().GetTypeName(), func(names []*pgproto.Node) { stmt.GetCreateEnumStmt().TypeName = names }, own)
 	})
 }
 
@@ -747,6 +769,8 @@ func ownSchema(stmt *pgproto.Node) string {
 		}
 	case *pgproto.Node_AlterEnumStmt:
 		return qualifiedNameSchema(n.AlterEnumStmt.GetTypeName())
+	case *pgproto.Node_CreateEnumStmt:
+		return qualifiedNameSchema(n.CreateEnumStmt.GetTypeName())
 	}
 	return ""
 }
@@ -820,17 +844,48 @@ func unqualifyDropObjects(drop *pgproto.DropStmt, own string) {
 	}
 }
 
-// unqualifyEnumType reduces the type an ALTER TYPE changes to its bare name
-// when it lives in schema own. The type name is a qualified-name component
-// list rather than a relation reference, so the relation walk does not reach
-// it.
-func unqualifyEnumType(alter *pgproto.AlterEnumStmt, own string) {
-	if alter == nil {
-		return
+// unqualifyEnumType reduces the type a CREATE TYPE or ALTER TYPE names to its
+// bare name when it lives in schema own, storing the result through set. The
+// type name is a qualified-name component list rather than a relation
+// reference or a TypeName node, so neither walk reaches it.
+func unqualifyEnumType(names []*pgproto.Node, set func([]*pgproto.Node), own string) {
+	if qualifiedNameSchema(names) == own {
+		set(names[len(names)-1:])
 	}
-	if items := alter.GetTypeName(); qualifiedNameSchema(items) == own {
-		alter.TypeName = items[len(items)-1:]
+}
+
+// typeNameDescriptor identifies type-name nodes in a parse tree by message
+// type, so a walk finds a column's type and a cast's target wherever the
+// grammar nests one.
+var typeNameDescriptor = (&pgproto.TypeName{}).ProtoReflect().Descriptor()
+
+// unqualifyTypeNames reduces every type name reachable from m whose schema is
+// own to its bare name, walking nested messages and repeated fields. Type
+// names in other schemas are left as written.
+func unqualifyTypeNames(m protoreflect.Message, own string) {
+	if m.Descriptor().FullName() == typeNameDescriptor.FullName() {
+		typeName, ok := m.Interface().(*pgproto.TypeName)
+		if ok && qualifiedNameSchema(typeName.GetNames()) == own {
+			typeName.Names = typeName.GetNames()[len(typeName.GetNames())-1:]
+		}
 	}
+	m.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+		switch {
+		case fd.IsList():
+			if fd.Kind() == protoreflect.MessageKind {
+				list := v.List()
+				for i := 0; i < list.Len(); i++ {
+					unqualifyTypeNames(list.Get(i).Message(), own)
+				}
+			}
+		case fd.IsMap():
+			// A map's values are not type names; without this arm a map
+			// field would be read as a message and panic mid-compare.
+		case fd.Kind() == protoreflect.MessageKind:
+			unqualifyTypeNames(v.Message(), own)
+		}
+		return true
+	})
 }
 
 // restoreDropColumnKeyword reinstates the optional COLUMN keyword the

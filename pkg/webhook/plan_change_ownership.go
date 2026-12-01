@@ -2,6 +2,7 @@ package webhook
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"slices"
 
@@ -275,17 +276,25 @@ func (l *ownerWorkLookup) ownerChanges(ctx context.Context, ref storage.TableRef
 	var merged ddl.ObjectChanges
 	var matched int
 	for _, task := range tasks {
-		if !taskChangedTable(task, ref) {
-			continue
-		}
-		matched++
-		changes, err := l.parser.ObjectChanges(task.DDL)
+		statements, err := taskStatementsOnTable(task, ref)
 		if err != nil {
-			l.h.logger.Warn("planned destructive changes are attributed to the owning pull request without matching objects: one of its stored statements does not parse",
+			l.h.logger.Warn("planned destructive changes are attributed to the owning pull request without matching objects: one of its stored tasks cannot be read as a set of new objects",
 				append(logAttrs, "task_id", task.TaskIdentifier, "error", err)...)
 			return nil
 		}
-		merged.Merge(changes)
+		if len(statements) == 0 {
+			continue
+		}
+		matched++
+		for _, statement := range statements {
+			changes, err := l.parser.ObjectChanges(statement)
+			if err != nil {
+				l.h.logger.Warn("planned destructive changes are attributed to the owning pull request without matching objects: one of its stored statements does not parse",
+					append(logAttrs, "task_id", task.TaskIdentifier, "error", err)...)
+				return nil
+			}
+			merged.Merge(changes)
+		}
 	}
 	if matched == 0 {
 		l.h.logger.Warn("planned destructive changes are attributed to the owning pull request without matching objects: none of its stored tasks changed the table",
@@ -295,11 +304,24 @@ func (l *ownerWorkLookup) ownerChanges(ctx context.Context, ref storage.TableRef
 	return &merged
 }
 
-// taskChangedTable reports whether a stored task changed the table in ref, in
-// the same database and environment.
-func taskChangedTable(task *storage.Task, ref storage.TableRef) bool {
-	return task.Database == ref.Database &&
-		task.DatabaseType == ref.DatabaseType &&
-		task.Environment == ref.Environment &&
-		task.TableName == ref.TableName
+// taskStatementsOnTable returns the stored statements of task that changed
+// the table in ref, in the same database and environment. A PostgreSQL set of
+// new objects is stored as one task under its first table, so a set
+// contributes the statements that create ref's table whichever table it is
+// stored under, and none of the statements that create its other members.
+func taskStatementsOnTable(task *storage.Task, ref storage.TableRef) ([]string, error) {
+	if task.Database != ref.Database || task.DatabaseType != ref.DatabaseType || task.Environment != ref.Environment {
+		return nil, nil
+	}
+	set, isSet, err := storage.ReadNewObjectSet(task.DatabaseType, task.DDL)
+	if err != nil {
+		return nil, fmt.Errorf("read the DDL of task %s as a set of new objects: %w", task.TaskIdentifier, err)
+	}
+	if isSet {
+		return set.TableStatements(ref.TableName), nil
+	}
+	if task.TableName != ref.TableName {
+		return nil, nil
+	}
+	return []string{task.DDL}, nil
 }

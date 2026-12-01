@@ -11,6 +11,7 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/lint"
+	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/ui"
 	"github.com/block/schemabot/pkg/webhook/templates"
 )
@@ -428,4 +429,71 @@ func lintReasonOf(messages ...string) string {
 		findings[i] = lint.UnsafeFindingText(m)
 	}
 	return strings.Join(findings, "; ")
+}
+
+// A PostgreSQL set of new objects is stored as one task under its first table.
+// Each table of the set is attributed only the statements that create it,
+// whichever table the task is stored under, so a later drop of one member is
+// matched against that member's create and not against the others'.
+func TestTaskStatementsOnTable_ReadsASetOfNewObjectsPerTable(t *testing.T) {
+	const set = `CREATE TYPE app.order_status AS ENUM ('new', 'paid');
+CREATE TABLE app.orders (id bigint PRIMARY KEY, status app.order_status NOT NULL);
+CREATE INDEX orders_status_idx ON app.orders (status);
+CREATE TABLE app.refunds (id bigint PRIMARY KEY, status app.order_status NOT NULL);`
+	task := &storage.Task{
+		TaskIdentifier: "task_set", Database: "shop", DatabaseType: storage.DatabaseTypePostgres,
+		Environment: "staging", TableName: "orders", DDL: set,
+	}
+	ref := storage.TableRef{Database: "shop", DatabaseType: storage.DatabaseTypePostgres, Environment: "staging"}
+
+	ref.TableName = "orders"
+	statements, err := taskStatementsOnTable(task, ref)
+	require.NoError(t, err)
+	assert.Equal(t, []string{
+		"CREATE TABLE app.orders (id bigint PRIMARY KEY, status app.order_status NOT NULL)",
+		"CREATE INDEX orders_status_idx ON app.orders (status)",
+	}, statements)
+
+	ref.TableName = "refunds"
+	statements, err = taskStatementsOnTable(task, ref)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"CREATE TABLE app.refunds (id bigint PRIMARY KEY, status app.order_status NOT NULL)"}, statements)
+
+	ref.TableName = "payments"
+	statements, err = taskStatementsOnTable(task, ref)
+	require.NoError(t, err)
+	assert.Empty(t, statements, "a table the set does not create")
+
+	ref.TableName = "refunds"
+	ref.Environment = "production"
+	statements, err = taskStatementsOnTable(task, ref)
+	require.NoError(t, err)
+	assert.Empty(t, statements, "a set stored in another environment")
+}
+
+// Outside a set, a task is attributed to its own table only, with its whole
+// stored DDL, and a set that cannot be read is an error rather than a miss.
+func TestTaskStatementsOnTable_SingleChangesAndUnreadableSets(t *testing.T) {
+	ref := storage.TableRef{Database: "shop", DatabaseType: storage.DatabaseTypeMySQL, Environment: "staging", TableName: "orders"}
+	task := &storage.Task{
+		TaskIdentifier: "task_alter", Database: "shop", DatabaseType: storage.DatabaseTypeMySQL,
+		Environment: "staging", TableName: "orders", DDL: "ALTER TABLE `orders` ADD COLUMN `note` text",
+	}
+	statements, err := taskStatementsOnTable(task, ref)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"ALTER TABLE `orders` ADD COLUMN `note` text"}, statements)
+
+	ref.TableName = "refunds"
+	statements, err = taskStatementsOnTable(task, ref)
+	require.NoError(t, err)
+	assert.Empty(t, statements)
+
+	unreadable := &storage.Task{
+		TaskIdentifier: "task_bad_set", Database: "shop", DatabaseType: storage.DatabaseTypePostgres,
+		Environment: "staging", TableName: "orders",
+		DDL: "CREATE TYPE app.order_status AS ENUM ('new'); CREATE TABLE billing.refunds (id bigint PRIMARY KEY);",
+	}
+	ref = storage.TableRef{Database: "shop", DatabaseType: storage.DatabaseTypePostgres, Environment: "staging", TableName: "refunds"}
+	_, err = taskStatementsOnTable(unreadable, ref)
+	require.ErrorContains(t, err, "task_bad_set")
 }

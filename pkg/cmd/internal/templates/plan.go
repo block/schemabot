@@ -3,6 +3,7 @@ package templates
 
 import (
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 
@@ -11,6 +12,7 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/cliname"
+	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/glyph"
 	"github.com/block/schemabot/pkg/lintguidance"
@@ -443,9 +445,36 @@ func ddlSummaryParts(changes []DDLChange) []string {
 		// ChangeType arrives either bare ("ALTER") or with the proto enum
 		// prefix ("CHANGE_TYPE_ALTER"); both name the same operation.
 		op := strings.ToLower(strings.TrimPrefix(strings.ToUpper(c.ChangeType), "CHANGE_TYPE_"))
+		if op == ddl.StatementTypeToOp(ddl.StatementCreateTable) {
+			if set, ok := newObjectSetIn(c); ok {
+				counts.AddNewObjects(c.Namespace, set.Types, set.Tables)
+				continue
+			}
+		}
 		counts.AddTable(c.Namespace, op, c.TableName)
 	}
 	return ui.PlanSummaryParts(counts, len(changes), false)
+}
+
+// newObjectSetIn reports whether a create change is a PostgreSQL set of new
+// objects: enum types created together with the new tables that use them,
+// stored under the first table. Only the PostgreSQL planner emits one, and no
+// MySQL or Vitess create parses as one, so every other create is counted as
+// the single table it names.
+func newObjectSetIn(c DDLChange) (ddl.NewObjectSet, bool) {
+	parser, err := ddl.ParserForDialect(schema.DialectPostgres)
+	if err != nil {
+		slog.Warn("plan summary cannot read a set of new objects; it is counted as one table to create",
+			"namespace", c.Namespace, "table", c.TableName, "error", err)
+		return ddl.NewObjectSet{}, false
+	}
+	set, err := ddl.ParseNewObjectSet(parser, c.DDL)
+	if err != nil {
+		slog.Debug("plan summary counts a create as one table: it is not a set of new objects",
+			"namespace", c.Namespace, "table", c.TableName, "reason", err)
+		return ddl.NewObjectSet{}, false
+	}
+	return set, true
 }
 
 // WriteOptions writes the options section if any flags are set.

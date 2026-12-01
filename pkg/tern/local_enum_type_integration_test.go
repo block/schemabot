@@ -114,7 +114,9 @@ func TestLocalClientEnumTypeFilePlanAndApply(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, stored)
 	var kept []string
-	for _, change := range stored.RollbackKeptChanges() {
+	keptChanges, err := stored.RollbackKeptChanges()
+	require.NoError(t, err)
+	for _, change := range keptChanges {
 		kept = append(kept, change.DDL)
 	}
 	assert.Equal(t, wantDDL[:2], kept, "a rollback of this apply names both labels as the changes it keeps")

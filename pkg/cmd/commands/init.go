@@ -69,6 +69,33 @@ type initResult struct {
 	// LeftOutIndexes are live indexes the schema files leave out because the
 	// table does not deliver them, each with its fix.
 	LeftOutIndexes []initLeftOutIndex `json:"left_out_indexes,omitempty"`
+	// UnmanagedObjects are live schema objects the schema files do not
+	// declare, such as views, functions, triggers and partitions. SchemaBot
+	// leaves them as they are, and a database built from the files lacks them.
+	UnmanagedObjects []initUnmanagedObject `json:"unmanaged_objects,omitempty"`
+}
+
+// initUnmanagedObject is one live object the schema files do not declare.
+type initUnmanagedObject struct {
+	Namespace string `json:"namespace"`
+	Kind      string `json:"kind"`
+	Name      string `json:"name"`
+}
+
+// initUnmanagedObjects collects the objects the schema files do not declare,
+// by namespace in name order.
+func initUnmanagedObjects(pulled *apitypes.PullSchemaResponse) []initUnmanagedObject {
+	var out []initUnmanagedObject
+	for _, namespace := range sortedPulledNamespaces(pulled) {
+		ns := pulled.Namespaces[namespace]
+		if ns == nil {
+			continue
+		}
+		for _, object := range ns.UnmanagedObjects {
+			out = append(out, initUnmanagedObject{Namespace: namespace, Kind: object.Kind, Name: object.Name})
+		}
+	}
+	return out
 }
 
 // initLeftOutIndex is one index the import left out, and how to clear it.
@@ -280,7 +307,7 @@ func (cmd *InitCmd) initialize(ctx context.Context, g *Globals) (*initResult, er
 	}
 	_, err = localsetup.Register(manager, registration)
 	if err != nil {
-		return nil, err
+		return nil, withOtherBuildRemedy(err)
 	}
 	result, err := cmd.importBaseline(ctx, manager, stage, root, profile, namespaces, exclusions)
 	if err != nil {
@@ -289,13 +316,25 @@ func (cmd *InitCmd) initialize(ctx context.Context, g *Globals) (*initResult, er
 	return result, nil
 }
 
+// withOtherBuildRemedy adds to a refusal from a runtime on another build the
+// command that stops it. init registers this build's configuration
+// with the runtime and then starts on it, so both steps need the runtime on
+// this build. Any other error is returned as it is.
+func withOtherBuildRemedy(err error) error {
+	other, ok := errors.AsType[*localruntime.OtherBuildError](err)
+	if !ok {
+		return err
+	}
+	return fmt.Errorf("%w; once no apply is running on it, run `%s`, then run init again", err, localruntime.StopCommand(cliname.Name(), other.ID))
+}
+
 func (cmd *InitCmd) importBaseline(ctx context.Context, manager localruntime.Manager, stage, root, profile string, namespaces []string, exclusions client.PlanExclusions) (*initResult, error) {
 	cmd.reportProgress("Starting SchemaBot...")
 	startupCtx, cancelStartup := context.WithTimeout(ctx, 30*time.Second)
 	connection, err := manager.Ensure(startupCtx)
 	cancelStartup()
 	if err != nil {
-		return nil, err
+		return nil, withOtherBuildRemedy(err)
 	}
 	client.SetLocalAuth(connection.Token, connection.Endpoint)
 	var skipped []skippedTableGroup
@@ -363,7 +402,7 @@ func (cmd *InitCmd) importBaseline(ctx context.Context, manager localruntime.Man
 	if err != nil {
 		return nil, err
 	}
-	return &initResult{Database: cmd.Database, Environment: cmd.Environment, Profile: profile, SchemaDir: root, PlanID: baseline.PlanID, Tables: pulled.TableCount, Verified: true, SkippedTables: initSkippedTables(skipped), LeftOutIndexes: initLeftOutIndexes(pulled), PreviousProfile: previousProfile}, nil
+	return &initResult{Database: cmd.Database, Environment: cmd.Environment, Profile: profile, SchemaDir: root, PlanID: baseline.PlanID, Tables: pulled.TableCount, Verified: true, SkippedTables: initSkippedTables(skipped), LeftOutIndexes: initLeftOutIndexes(pulled), UnmanagedObjects: initUnmanagedObjects(pulled), PreviousProfile: previousProfile}, nil
 }
 
 // saveProfile registers profile in the CLI configuration, then, for a reused
