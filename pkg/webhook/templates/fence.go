@@ -32,13 +32,20 @@ const commentBodyLimit = GitHubIssueCommentMaxChars - CommentChromeHeadroom
 // yields this much to them rather than filling the comment on its own.
 const applyCommentAppendReserve = 16384
 
+// lintFitPasses bounds the passes in which the lint sections yield room. The
+// first gives them their size less the overshoot. A section cut to fit keeps
+// its header and its note on what it left out, which a later section cut to
+// nothing still writes, so the second takes that remainder too.
+const lintFitPasses = 2
+
 // commentFitPasses bounds the render passes a comment may take to fit under
-// its limit. The first pass offers the DDL every byte the limit allows; when
-// the rest of the comment turns out to need some of that room, the second
-// pass cuts the DDL budget by the overshoot and by the marker of every block
-// the first pass left uncut, so the second pass fits and the third is only a
-// bound.
-const commentFitPasses = 3
+// its limit. The first pass offers the DDL every byte the limit allows and
+// renders every lint finding. When the comment is over, the lint sections
+// yield first, for up to lintFitPasses passes. When that still leaves the
+// comment over, the DDL budget is cut by the overshoot and by the marker of
+// every block the earlier pass left uncut, or, when even no DDL would fit, the
+// members listings shrink to counts first, and the last pass is only a bound.
+const commentFitPasses = 3 + lintFitPasses
 
 // ddlTruncatedMarker follows a DDL block that was cut to fit the budget, so an
 // operator knows the statement shown is incomplete and where to look instead.
@@ -156,6 +163,63 @@ type ddlBlockBudget struct {
 	// set on a pass after the rest of the comment alone ran past the limit:
 	// the per-member lines are the part of it that grows with the apply.
 	countsMembersOnly bool
+
+	// lintCapped limits the comment's lint sections to lintRoom bytes between
+	// them. It is set on a pass after a comment rendered with every finding
+	// ran past the limit: findings are advice, and they yield their room to
+	// the DDL the apply runs. Each section may use an equal share of what
+	// remains, as each DDL block may, so a section that needs less leaves the
+	// rest to the sections after it, and every environment keeps findings.
+	lintCapped       bool
+	lintRoom         int
+	lintSectionsLeft int
+	// lintRoomGiven is the lint room the pass started with.
+	lintRoomGiven int
+	// lintSpent is what the lint sections rendered on this pass, and
+	// lintSections how many sections rendered it.
+	lintSpent    int
+	lintSections int
+}
+
+// lintShare returns the room the next lint section may render into.
+func (b *ddlBlockBudget) lintShare() int {
+	if b.lintSectionsLeft <= 1 {
+		return b.lintRoom
+	}
+	return b.lintRoom / b.lintSectionsLeft
+}
+
+// lintCanYield reports whether the comment's lint sections can give up room
+// on another pass: they rendered something, they still have room to give, and
+// they have not used up their passes.
+func lintCanYield(budget *ddlBlockBudget, passes int) bool {
+	if budget.lintSpent == 0 || passes >= lintFitPasses {
+		return false
+	}
+	return !budget.lintCapped || budget.lintRoomGiven > 0
+}
+
+// lintRoomAfter is the room the lint sections get on the next pass of a
+// comment that ran over by over bytes. After a pass that rendered every
+// finding it is what they rendered, less the overshoot. After a pass that
+// already limited them, it is the room that pass gave, less the overshoot: a
+// section cut to nothing still writes its header and its note, so what they
+// rendered can exceed the room they were given.
+func lintRoomAfter(budget *ddlBlockBudget, over int) int {
+	if !budget.lintCapped {
+		return max(budget.lintSpent-over, 0)
+	}
+	return max(budget.lintRoomGiven-over, 0)
+}
+
+// spendLint charges a rendered lint section against the comment's lint room.
+func (b *ddlBlockBudget) spendLint(size int) {
+	b.lintSpent += size
+	b.lintSections++
+	if b.lintCapped {
+		b.lintRoom = max(b.lintRoom-size, 0)
+		b.lintSectionsLeft = max(b.lintSectionsLeft-1, 0)
+	}
 }
 
 // listsMembers reports whether a table's member listing names its members
@@ -307,26 +371,39 @@ func newUnboundedDDLBudget(blocks int) *ddlBlockBudget {
 // rest of the comment leaves under GitHub's size cap, less reserve bytes kept
 // for sections the poster appends afterwards. The first pass offers the DDL
 // the whole limit; a comment whose other sections fit alongside is done. When
-// the body overshoots, the DDL budget is cut by the overshoot plus, for every
+// the body overshoots and has lint findings, the next pass first gives the
+// lint sections their size less the overshoot, leaving out findings from the
+// end, so a comment whose findings can yield the room keeps all its DDL. When
+// the body still overshoots, the DDL budget is cut by the overshoot plus, for every
 // block not yet carrying a truncation marker, the marker its own section
 // writes, so the next pass fits. When even an empty DDL budget would leave the
 // body over the limit, the next pass instead lists each table's members by
 // their counts alone and offers the DDL the whole limit again, and the pass
 // after it cuts the DDL to whatever room that leaves. The render callback must
-// produce the same non-DDL text and take the same blocks in the same sections
-// on every pass: only the budget it is handed changes.
+// produce the same text outside the DDL and lint sections and take the same
+// blocks in the same sections on every pass: only the budget it is handed
+// changes.
 func renderWithinCommentLimit(blocks, reserve int, render func(*ddlBlockBudget) string) string {
 	limit := commentBodyLimit - reserve
 	ddlLimit := limit
 	countsMembersOnly := false
+	lintCapped, lintRoom, lintSections, lintPasses := false, 0, 0, 0
 	var body string
 	for range commentFitPasses {
 		budget := newDDLBlockBudget(blocks, ddlLimit)
 		budget.countsMembersOnly = countsMembersOnly
+		budget.lintCapped, budget.lintRoom, budget.lintRoomGiven = lintCapped, lintRoom, lintRoom
+		budget.lintSectionsLeft = lintSections
 		body = render(budget)
 		over := len(body) - limit
 		if over <= 0 {
 			return body
+		}
+		if lintCanYield(budget, lintPasses) {
+			lintRoom = lintRoomAfter(budget, over)
+			lintCapped, lintSections = true, budget.lintSections
+			lintPasses++
+			continue
 		}
 		spent := ddlLimit - budget.remaining
 		next := spent - over - budget.uncutMarkerBytes
