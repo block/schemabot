@@ -154,6 +154,21 @@ func TestPlanCommentUpToDate(t *testing.T) {
 			}},
 		},
 		{
+			name: "a plan whose only finding is advisory lint",
+			data: templates.MultiEnvPlanCommentData{Plans: map[string]*templates.PlanCommentData{
+				"staging": {LintViolations: []templates.LintViolationData{{Table: "order_status", LinterName: "enum_label_kept", Message: "label 'paid' stays on enum type \"order_status\""}}},
+			}},
+		},
+		{
+			name: "a rollout whose other target raised advisory lint",
+			data: templates.MultiEnvPlanCommentData{Plans: map[string]*templates.PlanCommentData{
+				"staging": {DeploymentDrift: &templates.DeploymentDriftData{Computed: true, Clean: true, Independent: true, Plans: []templates.DeploymentPlanGroup{
+					{Primary: true, Members: []string{"us-west"}},
+					{Members: []string{"us-east"}, LintViolations: []templates.LintViolationData{{Table: "order_status", LinterName: "enum_label_kept", Message: "label 'paid' stays on enum type \"order_status\""}}},
+				}}},
+			}},
+		},
+		{
 			name: "a branch with every base-branch schema change",
 			data: templates.MultiEnvPlanCommentData{Plans: map[string]*templates.PlanCommentData{
 				"staging": {BaseSchema: &templates.BaseSchemaData{BaseBranch: "main"}},

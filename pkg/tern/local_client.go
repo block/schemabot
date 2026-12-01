@@ -1698,6 +1698,9 @@ func (c *LocalClient) Plan(ctx context.Context, req *ternv1.PlanRequest) (*ternv
 			// An entry that names no table drops nothing, so a clean plan
 			// is also where it has to be reported.
 			UnmatchedDropTables: result.UnmatchedDropTables,
+			// A plan with nothing to run can still carry a finding, such as
+			// an enum label the file dropped that stays on the type.
+			LintViolations: protoLintViolations(result.LintViolations),
 		}, nil
 	}
 
@@ -2059,8 +2062,13 @@ func (c *LocalClient) planResultToProtoChanges(result *engine.PlanResult) (chang
 		delete(protoByNS[ns].Metadata, engine.MetadataVSchemaGeneratedOnly)
 	}
 
-	violations = make([]*ternv1.LintViolation, len(result.LintViolations))
-	for i, w := range result.LintViolations {
+	return changes, protoLintViolations(result.LintViolations), shards
+}
+
+// protoLintViolations converts the engine's lint findings to the response's.
+func protoLintViolations(findings []engine.LintViolation) []*ternv1.LintViolation {
+	violations := make([]*ternv1.LintViolation, len(findings))
+	for i, w := range findings {
 		violations[i] = &ternv1.LintViolation{
 			Table:      w.Table,
 			Column:     w.Column,
@@ -2070,8 +2078,7 @@ func (c *LocalClient) planResultToProtoChanges(result *engine.PlanResult) (chang
 			Suggestion: w.Suggestion,
 		}
 	}
-
-	return changes, violations, shards
+	return violations
 }
 
 // reportsVSchemaWorkWithoutGeneratedOnly reports whether an engine change
