@@ -849,8 +849,8 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 	totalChanges := totalStatements + keyspaceUpdates
 	summaryStatements, summaryKeyspaceUpdates := countChanges(summary.Changes)
 
-	// No changes — short-circuit with a single clean message. The
-	// ignore_namespaces disclosure still renders: a no-changes result is
+	// No changes — short-circuit with a single clean message. Lint findings
+	// and the ignore_namespaces disclosure still render: a no-changes result is
 	// exactly where a reviewer needs to tell a withheld namespace apart from a
 	// genuinely unchanged one.
 	//
@@ -859,6 +859,13 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 	// apply, which runs each of those targets' own plans.
 	if totalChanges == 0 && !targetPlans {
 		writeNoChangesDetected(&sb, data)
+		// A plan with nothing to run can still carry a finding, such as an
+		// enum label the file dropped that stays on the type, and the reader
+		// needs it most when the plan otherwise reads as matching the file.
+		if !data.IsLocked && len(data.LintViolations) > 0 {
+			sb.WriteString("\n")
+			writeLintViolations(&sb, data.LintViolations)
+		}
 		if len(data.IgnoredNamespaces) > 0 || hasExemptTables(data.ExemptTables) || len(data.shownUnmatchedDropTables()) > 0 {
 			sb.WriteString("\n")
 			writeIgnoredNamespaces(&sb, data.IgnoredNamespaces)

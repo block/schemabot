@@ -597,6 +597,24 @@ schemabot apply -e staging
 </details>
 
 <details>
+<summary><a name="postgres-plan-no-changes-enum-label-kept"></a><strong>Postgres Plan (No Changes, Enum Label Kept)</strong></summary>
+
+
+## Schema Change Plan — Staging
+
+**Database**: `testapp` | **Type**: `PostgreSQL`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+✅ **No schema changes detected**
+
+💡 **Lint Warnings**: 1 advisory finding
+1. `order_status`: PostgreSQL cannot drop an enum label, so label 'paid' stays on enum type `order_status`, and rows can still hold it. Remove it from any code that still writes it
+
+
+</details>
+
+<details>
 <summary><a name="postgres-plan-no-rollback"></a><strong>Postgres Plan (No Rollback)</strong></summary>
 
 
