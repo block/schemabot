@@ -166,3 +166,37 @@ func TestCommentFitLeavesOutEveryFindingBeforeItCutsDDL(t *testing.T) {
 		}
 	}
 }
+
+// A multi-environment plan whose first environment creates many tables and
+// whose second creates one keeps every statement of both when the comment
+// holds them alongside the findings: the room the short environment does not
+// use goes to the long one, rather than the long one being cut to an equal
+// share while the comment stays under the limit.
+func TestMultiEnvPlanCommentGivesTheRoomAShortSectionLeavesToALongOne(t *testing.T) {
+	staging := greenfieldPlan("staging", "staging_events", 50)
+	staging.LintViolations = pedanticFindings(10)
+	production := greenfieldPlan("production", "events", 1)
+	production.LintViolations = pedanticFindings(10)
+	data := MultiEnvPlanCommentData{
+		Database:     "ledger",
+		DatabaseType: "mysql",
+		IsMySQL:      true,
+		Environments: []string{"staging", "production"},
+		Plans:        map[string]*PlanCommentData{"staging": &staging, "production": &production},
+	}
+
+	stagingDDL := 0
+	for _, statement := range staging.Changes[0].Statements {
+		stagingDDL += len(statement)
+	}
+	require.Greater(t, stagingDDL, commentBodyLimit/2, "the long environment's DDL is more than an equal share")
+
+	body := RenderMultiEnvPlanComment(data)
+
+	assert.LessOrEqual(t, len(body), commentBodyLimit)
+	assert.NotContains(t, body, ddlTruncatedMarker, "no statement is cut while the comment has room for it")
+	assert.Contains(t, body, "CREATE TABLE `staging_events_049`")
+	assert.Contains(t, body, "CREATE TABLE `events_000`")
+	assert.Contains(t, body, "Column `note_009` in table `events_009`", "every finding is shown")
+	assert.NotContains(t, body, "did not fit GitHub's comment size limit")
+}
