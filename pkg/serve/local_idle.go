@@ -116,15 +116,23 @@ func readLiveWork(ctx context.Context, svc *api.Service) (liveWork, error) {
 }
 
 // watchIdle closes gate and signals the returned channel once the runtime has
-// served no request for timeout and has no live work. A drive in flight, an
-// apply that is running, waiting, or stopped, and an operation still in
-// progress each keep the runtime up, and so does a failure to read them, so
-// an idle stop never leaves work without the runtime that drives it.
+// gone timeout with no request and no live work. A drive in flight, an apply
+// that is running, waiting, or stopped, and an operation still in progress
+// each keep the runtime up, and so does a failure to read them, so an idle
+// stop never leaves work without the runtime that drives it. The timeout
+// counts from whichever came last, the last request or the last check that
+// found live work, so a long apply gets the full timeout once it ends.
+//
+// Once the runtime has served no request for timeout it reads its work on
+// every check, so it knows within one interval when the work ended.
 func watchIdle(ctx context.Context, gate *idleGate, live func(context.Context) (liveWork, error), timeout, interval time.Duration, logger *slog.Logger) <-chan struct{} {
 	idle := make(chan struct{})
 	go func() {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
+		// lastWork is when a check last found live work, the zero time until
+		// one does.
+		var lastWork time.Time
 		for {
 			select {
 			case <-ctx.Done():
@@ -146,15 +154,20 @@ func watchIdle(ctx context.Context, gate *idleGate, live func(context.Context) (
 				continue
 			}
 			if work.any() {
+				lastWork = gate.now()
 				logger.Debug("local runtime has live work; it stays up",
 					"drives_in_flight", work.drives, "unsettled_applies", work.unsettledApplies, "operations_in_progress", work.operations)
+				continue
+			}
+			if gate.now().Sub(lastWork) < timeout {
+				logger.Debug("local runtime's live work ended recently; it stays up", "last_live_work", lastWork)
 				continue
 			}
 			if !gate.closeIfQuietSince(since) {
 				logger.Debug("local runtime took a request while checking its work; it stays up")
 				continue
 			}
-			logger.Info("local runtime stopping: it served no request for the idle timeout and has no live work; the next command starts it again", "idle_timeout", timeout, "last_request", since)
+			logger.Info("local runtime stopping: it went the idle timeout with no request and no live work; the next command starts it again", "idle_timeout", timeout, "last_request", since, "last_live_work", lastWork)
 			close(idle)
 			return
 		}

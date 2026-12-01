@@ -79,10 +79,12 @@ func TestWatchIdleStopsAnUnusedRuntime(t *testing.T) {
 	assert.Contains(t, rec.Body.String(), "the local runtime stopped after being idle; run the command again to start it")
 }
 
-// Each kind of live work keeps the runtime up however long it goes unused,
-// and the runtime stops once that work ends: an apply that is running,
-// waiting, or stopped; an operation still copying under an apply that already
-// failed; and a drive this process has in flight.
+// Each kind of live work keeps the runtime up however long it goes unused:
+// an apply that is running, waiting, or stopped; an operation still copying
+// under an apply that already failed; and a drive this process has in flight.
+// Work that outlasts the idle timeout, such as an apply that runs for hours
+// after the command that started it, gets the full timeout again once it
+// ends, so the runtime stops only after it has gone that long with no work.
 func TestWatchIdleKeepsARuntimeWithLiveWork(t *testing.T) {
 	for name, work := range map[string]liveWork{
 		"unsettled apply":       {unsettledApplies: 1},
@@ -107,7 +109,14 @@ func TestWatchIdleKeepsARuntimeWithLiveWork(t *testing.T) {
 			require.Eventually(t, func() bool { return checks.Load() >= 3 }, idleTestDeadline, idleTestInterval)
 			assert.False(t, isClosed(idle), "live work keeps the runtime up")
 
+			clock.Advance(2 * idleTestTimeout)
+			require.Eventually(t, func() bool { return checks.Load() >= 6 }, idleTestDeadline, idleTestInterval)
+			assert.False(t, isClosed(idle), "work that outlasts the idle timeout keeps the runtime up")
+
 			working.Store(false)
+			assert.Never(t, func() bool { return isClosed(idle) }, idleTestQuiet, idleTestInterval,
+				"the idle timeout counts from when the work ended")
+			clock.Advance(idleTestTimeout)
 			require.Eventually(t, func() bool { return isClosed(idle) }, idleTestDeadline, idleTestInterval)
 		})
 	}
