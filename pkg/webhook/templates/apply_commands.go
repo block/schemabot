@@ -825,7 +825,7 @@ func RenderApplyConfirmNoLock(database, environment string) string {
 
 // RenderApplyBlockedByPriorEnv renders a comment when an apply is blocked because
 // a prior environment has pending or failed changes.
-func RenderApplyBlockedByPriorEnv(database, environment, priorEnv, status, action string, checkURL ...string) string {
+func RenderApplyBlockedByPriorEnv(database, environment, priorEnv, status, action string) string {
 	var sb strings.Builder
 
 	writeEnvironmentTitle(&sb, glyph.Refused+" Apply Blocked", environment)
@@ -834,9 +834,15 @@ func RenderApplyBlockedByPriorEnv(database, environment, priorEnv, status, actio
 	fmt.Fprintf(&sb, "%s %s. %s before applying to %s.\n\n", capitalizeFirst(priorEnv), status, action, environment)
 	fmt.Fprintf(&sb, "```\nschemabot apply -e %s\n```\n", priorEnv)
 
-	if len(checkURL) > 0 {
-		fmt.Fprintf(&sb, "\n[View the %s check](%s).\n", priorEnv, checkURL[0])
-	}
+	return offerSupportChannel(sb.String())
+}
+
+// RenderApplyBlockedByPriorCheck links to the authoritative check when its remedy is unknown.
+func RenderApplyBlockedByPriorCheck(database, environment, priorEnv, checkURL string) string {
+	var sb strings.Builder
+	writeEnvironmentTitle(&sb, glyph.Refused+" Apply Blocked", environment)
+	fmt.Fprintf(&sb, "**%s database requested**: `%s`\n\n", capitalizeFirst(environment), database)
+	fmt.Fprintf(&sb, "The %s check is blocking this apply. [Open the %s check](%s) for details.\n", priorEnv, priorEnv, checkURL)
 	return offerSupportChannel(sb.String())
 }
 

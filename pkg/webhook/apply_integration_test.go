@@ -1558,8 +1558,8 @@ func TestE2EApplyUsesCustomServerEnvironmentOrder(t *testing.T) {
 	select {
 	case body := <-result.comments:
 		assert.Contains(t, body, "Apply Blocked")
-		assert.Contains(t, body, "Production")
-		assert.Contains(t, body, "Apply production first")
+		assert.Contains(t, body, "**Production database with pending schema changes**: `"+dbName+"`")
+		assert.Contains(t, body, "schemabot apply -e production -d "+dbName+"\n")
 	case <-time.After(30 * time.Second):
 		require.FailNow(t, "timed out waiting for custom-order blocked comment")
 	}

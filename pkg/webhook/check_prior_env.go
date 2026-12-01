@@ -459,7 +459,7 @@ func (h *Handler) checkPriorEnvViaGitHub(
 			comment = templates.RenderPendingPriorDatabases(database, environment, priorEnv, details.Tenant, details.Databases)
 		} else {
 			checkURL := fmt.Sprintf("https://github.com/%s/runs/%d", repo, checkResult.ID)
-			comment = templates.RenderApplyBlockedByPriorEnv(database, environment, priorEnv, "has pending changes", "Apply "+priorEnv+" first", checkURL)
+			comment = templates.RenderApplyBlockedByPriorCheck(database, environment, priorEnv, checkURL)
 		}
 		h.postComment(repo, pr, installationID, comment)
 		return true, nil

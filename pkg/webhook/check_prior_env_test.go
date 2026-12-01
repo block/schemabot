@@ -725,8 +725,8 @@ func TestCheckPriorEnvironmentsWithDatabaseOverrideGatesOnOverrideOrder(t *testi
 	}
 	select {
 	case body := <-comments:
-		assert.Contains(t, body, "sandbox")
-		assert.Contains(t, body, "Apply sandbox first")
+		assert.Contains(t, body, "[Open the sandbox check](https://github.com/octocat/hello-world/runs/3)")
+		assert.NotContains(t, body, "schemabot apply -e sandbox")
 		assert.NotContains(t, body, "staging")
 	case <-time.After(2 * time.Second):
 		require.FailNow(t, "timed out waiting for sandbox block comment")
@@ -1247,14 +1247,13 @@ func TestCheckPriorEnvViaGitHub(t *testing.T) {
 		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, false)
 		require.NoError(t, err)
 		assert.True(t, blocked)
-		assert.Contains(t, requireComment(t, comments, "legacy aggregate"), "[View the staging check](https://github.com/octocat/hello-world/runs/1)")
+		assert.Contains(t, requireComment(t, comments, "legacy aggregate"), "[Open the staging check](https://github.com/octocat/hello-world/runs/1)")
 	})
 
 	// A staging aggregate that concluded action_required because an apply is
 	// stopped blocks production the same way, but the remedy is to start that
 	// apply again: a fresh staging apply would be refused while the stopped one
-	// holds the database. A run held by changes no apply has run yet, or by a
-	// stopped apply alongside them, still asks for the staging apply.
+	// holds the database. Other markerless results link to the check for guidance.
 	for _, tc := range []struct {
 		name    string
 		title   string
@@ -1265,10 +1264,12 @@ func TestCheckPriorEnvViaGitHub(t *testing.T) {
 			want: "Staging has a stopped apply. Start it again with the command on its progress comment.", notWant: "Apply staging first"},
 		{name: "several stopped applies ask for them to be started", title: "3 applies stopped",
 			want: "Staging has a stopped apply.", notWant: "Apply staging first"},
-		{name: "pending changes ask for the staging apply", title: "1 apply pending",
-			want: "Staging has pending changes. Apply staging first before applying to production.", notWant: "stopped apply"},
-		{name: "pending changes beside a stopped apply ask for the staging apply", title: "1 apply pending (1 stopped)",
-			want: "Apply staging first", notWant: "Staging has a stopped apply."},
+		{name: "legacy pending check", title: "1 apply pending",
+			want: "The staging check is blocking this apply.", notWant: "has pending changes"},
+		{name: "mixed pending and stopped", title: "1 apply pending (1 stopped)",
+			want: "[Open the staging check](https://github.com/octocat/hello-world/runs/1)", notWant: "has pending changes"},
+		{name: "missing participant report", title: "1 participant deployment has not reported",
+			want: "**Production database requested**: `orders`", notWant: "has pending changes"},
 	} {
 		t.Run("staging check action_required: "+tc.name, func(t *testing.T) {
 			h, comments := setupCheckRunServer(t, []map[string]any{
@@ -1285,6 +1286,7 @@ func TestCheckPriorEnvViaGitHub(t *testing.T) {
 				assert.Contains(t, body, "Apply Blocked")
 				assert.Contains(t, body, tc.want)
 				assert.NotContains(t, body, tc.notWant)
+				assert.NotContains(t, body, "schemabot apply -e staging")
 			default:
 				require.FailNow(t, "expected a comment explaining the blocked apply")
 			}
