@@ -211,3 +211,22 @@ func TestDDLSummaryParts_CountsEachObjectOfANewObjectSet(t *testing.T) {
 	}
 	require.Equal(t, []string{"3 tables to create", "1 type to create"}, ddlSummaryParts(changes))
 }
+
+// A PostgreSQL set of new objects, stored as one create under its first
+// table, counts each type and each table it creates on both surfaces (UX-6):
+// the CLI reads the set from the change record, and the PR comment from the
+// statement it shows.
+func TestPlanSummarySurfacesCountASetOfNewObjects(t *testing.T) {
+	const set = `CREATE TYPE app.order_status AS ENUM ('pending', 'paid');
+CREATE TABLE app.orders (id bigint PRIMARY KEY, status app.order_status NOT NULL);
+CREATE INDEX orders_status_idx ON app.orders (status);
+CREATE TABLE app.refunds (id bigint PRIMARY KEY, status app.order_status NOT NULL);`
+	cliChanges := []DDLChange{{ChangeType: "CHANGE_TYPE_CREATE", Namespace: "app", TableName: "orders", DDL: set}}
+	commentData := webhooktemplates.PlanCommentData{
+		DatabaseType: "postgres",
+		Changes:      []webhooktemplates.KeyspaceChangeData{{Keyspace: "app", Statements: []string{set}}},
+	}
+
+	assert.Equal(t, []string{"2 tables to create", "1 type to create"}, ddlSummaryParts(cliChanges))
+	assert.Contains(t, webhooktemplates.RenderPlanComment(commentData), "**2** tables to create, **1** type to create")
+}

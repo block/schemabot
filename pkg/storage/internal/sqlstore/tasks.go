@@ -873,27 +873,56 @@ func (s *taskStore) directTableOwners(ctx context.Context, ref storage.TableRef)
 	return owners, nil
 }
 
-// newObjectSetOwners returns the pull requests whose stored set of new
-// objects creates the table in ref under another table's task.
-//
-// The candidates are the tasks of the same database, type and environment —
-// the prefix of the tasks index — whose DDL creates a type, as every set
-// does, and mentions the table's name. Both text matches are on the
-// lowercased DDL, and the name's pattern spans a doubled quote, so a name
-// that has to be quoted in the DDL ("Refund""Items") still matches. A match
-// is only a candidate; parsing decides.
-func (s *taskStore) newObjectSetOwners(ctx context.Context, ref storage.TableRef) ([]storage.TableOwner, error) {
-	rows, err := s.db.QueryContext(ctx, fmt.Sprintf(`
-		SELECT repository, pull_request, created_at, ddl
-		FROM tasks
-		WHERE database_name = ? AND database_type = ? AND environment = ? AND table_name != ?
+// newObjectSetCandidateFilter selects the tasks that may hold a set of new
+// objects creating the table in a ref. The leading columns are the prefix of
+// the tasks index. A set is stored under a table, creates a type and a table,
+// and mentions the table's name, so a task that lacks any of these, such as a
+// standalone CREATE TYPE, is left out before its DDL is read. The text matches
+// are on the lowercased DDL, and the name's pattern spans a doubled quote, so
+// a name that has to be quoted in the DDL ("Refund""Items") still matches. A
+// match is only a candidate; parsing decides.
+const newObjectSetCandidateFilter = `
+		database_name = ? AND database_type = ? AND environment = ?
+		  AND table_name != '' AND table_name != ?
 		  AND repository != '' AND pull_request > 0
 		  AND LOWER(ddl) LIKE ? ESCAPE '!'
 		  AND LOWER(ddl) LIKE ? ESCAPE '!'
-		ORDER BY created_at DESC
-		LIMIT %d
-	`, storage.NewObjectSetCandidateLimit+1), ref.Database, ref.DatabaseType, ref.Environment, ref.TableName,
-		"%create type%", newObjectSetNamePattern(ref.TableName))
+		  AND LOWER(ddl) LIKE ? ESCAPE '!'`
+
+func newObjectSetCandidateArgs(ref storage.TableRef) []any {
+	return []any{ref.Database, ref.DatabaseType, ref.Environment, ref.TableName,
+		"%create type%", "%create table%", newObjectSetNamePattern(ref.TableName)}
+}
+
+// newObjectSetOwners returns the pull requests whose stored set of new
+// objects creates the table in ref under another table's task.
+//
+// It reads the candidate tasks of the pull requests that stored one most
+// recently, within storage.NewObjectSetCandidateLimit, and parses each to
+// confirm it creates the table. A candidate that cannot be read as a set
+// counts as an owner, the direction that names a pull request rather than
+// missing the one that created the table.
+func (s *taskStore) newObjectSetOwners(ctx context.Context, ref storage.TableRef) ([]storage.TableOwner, error) {
+	prs, err := s.newObjectSetCandidatePRs(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	if len(prs) == 0 {
+		return nil, nil
+	}
+
+	pairs := make([]string, 0, len(prs))
+	args := newObjectSetCandidateArgs(ref)
+	for _, pr := range prs {
+		pairs = append(pairs, "(repository = ? AND pull_request = ?)")
+		args = append(args, pr.Repository, pr.PullRequest)
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT repository, pull_request, created_at, ddl
+		FROM tasks
+		WHERE `+newObjectSetCandidateFilter+`
+		  AND (`+strings.Join(pairs, " OR ")+`)
+	`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query new object sets creating %s.%s (%s, %s): %w",
 			ref.Database, ref.TableName, ref.DatabaseType, ref.Environment, err)
@@ -901,13 +930,7 @@ func (s *taskStore) newObjectSetOwners(ctx context.Context, ref storage.TableRef
 	defer utils.CloseAndLog(rows)
 
 	var owners []storage.TableOwner
-	candidates := 0
 	for rows.Next() {
-		candidates++
-		if candidates > storage.NewObjectSetCandidateLimit {
-			return nil, fmt.Errorf("more than %d stored sets of new objects in %s (%s, %s) mention table %s; the set that created it may be among the ones not read",
-				storage.NewObjectSetCandidateLimit, ref.Database, ref.DatabaseType, ref.Environment, ref.TableName)
-		}
 		var owner storage.TableOwner
 		var stored sql.NullString
 		if err := rows.Scan(&owner.Repository, &owner.PullRequest, &owner.LastSeen, &stored); err != nil {
@@ -916,8 +939,12 @@ func (s *taskStore) newObjectSetOwners(ctx context.Context, ref storage.TableRef
 		}
 		set, _, err := storage.ReadNewObjectSet(ref.DatabaseType, stored.String)
 		if err != nil {
-			return nil, fmt.Errorf("read the stored DDL of %s#%d as a new object set for %s.%s (%s, %s): %w",
-				owner.Repository, owner.PullRequest, ref.Database, ref.TableName, ref.DatabaseType, ref.Environment, err)
+			slog.WarnContext(ctx, "stored DDL that creates a type and a table does not read as a set of new objects; counting its pull request as an owner of the table",
+				"repo", owner.Repository, "pr", owner.PullRequest,
+				"database", ref.Database, "database_type", ref.DatabaseType, "environment", ref.Environment,
+				"table", ref.TableName, "error", err)
+			owners = append(owners, owner)
+			continue
 		}
 		if slices.Contains(set.Tables, ref.TableName) {
 			owners = append(owners, owner)
@@ -928,6 +955,47 @@ func (s *taskStore) newObjectSetOwners(ctx context.Context, ref storage.TableRef
 			ref.Database, ref.TableName, ref.DatabaseType, ref.Environment, err)
 	}
 	return owners, nil
+}
+
+// newObjectSetCandidatePRs returns the pull requests that stored a candidate
+// set for the table in ref, most recent first, within
+// storage.NewObjectSetCandidateLimit. Counting pull requests rather than
+// tasks keeps re-applies of one pull request from filling the window.
+func (s *taskStore) newObjectSetCandidatePRs(ctx context.Context, ref storage.TableRef) ([]storage.TableOwner, error) {
+	rows, err := s.db.QueryContext(ctx, fmt.Sprintf(`
+		SELECT repository, pull_request
+		FROM tasks
+		WHERE `+newObjectSetCandidateFilter+`
+		GROUP BY repository, pull_request
+		ORDER BY MAX(created_at) DESC
+		LIMIT %d
+	`, storage.NewObjectSetCandidateLimit+1), newObjectSetCandidateArgs(ref)...)
+	if err != nil {
+		return nil, fmt.Errorf("query pull requests with new object sets mentioning %s.%s (%s, %s): %w",
+			ref.Database, ref.TableName, ref.DatabaseType, ref.Environment, err)
+	}
+	defer utils.CloseAndLog(rows)
+
+	var prs []storage.TableOwner
+	for rows.Next() {
+		var pr storage.TableOwner
+		if err := rows.Scan(&pr.Repository, &pr.PullRequest); err != nil {
+			return nil, fmt.Errorf("scan pull request with a new object set mentioning %s.%s (%s, %s): %w",
+				ref.Database, ref.TableName, ref.DatabaseType, ref.Environment, err)
+		}
+		prs = append(prs, pr)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read pull requests with new object sets mentioning %s.%s (%s, %s): %w",
+			ref.Database, ref.TableName, ref.DatabaseType, ref.Environment, err)
+	}
+	if len(prs) > storage.NewObjectSetCandidateLimit {
+		slog.WarnContext(ctx, "more pull requests stored sets of new objects mentioning the table than the owner lookup reads; reading the most recent ones",
+			"database", ref.Database, "database_type", ref.DatabaseType, "environment", ref.Environment,
+			"table", ref.TableName, "limit", storage.NewObjectSetCandidateLimit)
+		prs = prs[:storage.NewObjectSetCandidateLimit]
+	}
+	return prs, nil
 }
 
 // newObjectSetNamePattern returns the LIKE pattern, for lowercased DDL with
