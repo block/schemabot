@@ -4528,9 +4528,9 @@ func planLint(own []LintViolationData, drift *DeploymentDriftData) []LintViolati
 // some targets raised, as drift in a table's other columns or a table's own
 // AUTO_INCREMENT counter can cause, names them in rollout order. A target
 // already at the desired schema has no changes to lint, so it does not keep a
-// finding from naming no targets, unless no target has work: every finding
-// then comes from a target's live schema, and one only some targets raised
-// names them.
+// finding from naming no targets, unless the finding describes each target's
+// live schema (see describesLiveSchema) or no target has work: every target
+// then checked for it, and one only some targets raised names them.
 func targetLint(drift *DeploymentDriftData) []LintViolationData {
 	var merged []LintViolationData
 	var raisers [][]string
@@ -4556,7 +4556,7 @@ func targetLint(drift *DeploymentDriftData) []LintViolationData {
 	}
 	order := driftMemberNames(drift.Deployments)
 	for i := range merged {
-		if raisedByEveryLintedTarget(drift.Plans, raisers[i]) {
+		if raisedByEveryLintedTarget(drift.Plans, raisers[i], describesLiveSchema(merged[i])) {
 			continue
 		}
 		targets := raisers[i]
@@ -4578,11 +4578,12 @@ func groupLintRaisers(g DeploymentPlanGroup, f LintViolationData) []string {
 }
 
 // raisedByEveryLintedTarget reports whether every target a finding speaks
-// for raised it: every target with work, or every target when none has work.
-func raisedByEveryLintedTarget(groups []DeploymentPlanGroup, raisers []string) bool {
-	anyWork := slices.ContainsFunc(groups, func(g DeploymentPlanGroup) bool { return !g.Empty() })
+// for raised it: every target with work, or every target when none has work
+// or when the finding is about each target's live schema.
+func raisedByEveryLintedTarget(groups []DeploymentPlanGroup, raisers []string, liveSchema bool) bool {
+	skipNoWork := !liveSchema && slices.ContainsFunc(groups, func(g DeploymentPlanGroup) bool { return !g.Empty() })
 	for _, g := range groups {
-		if anyWork && g.Empty() {
+		if skipNoWork && g.Empty() {
 			continue
 		}
 		for _, m := range g.Members {
@@ -4592,6 +4593,18 @@ func raisedByEveryLintedTarget(groups []DeploymentPlanGroup, raisers []string) b
 		}
 	}
 	return true
+}
+
+// enumLabelKeptLinter names the finding for an enum label the file dropped
+// that stays on the live type.
+const enumLabelKeptLinter = "enum_label_kept"
+
+// describesLiveSchema reports whether a finding is about what a target's live
+// schema holds rather than about a planned change. Every target's plan checks
+// for it, with work or without, so a target that did not raise it does not
+// hold what it names.
+func describesLiveSchema(f LintViolationData) bool {
+	return f.LinterName == enumLabelKeptLinter
 }
 
 func sameLintFinding(a, b LintViolationData) bool {

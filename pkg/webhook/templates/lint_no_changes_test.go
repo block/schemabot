@@ -18,7 +18,7 @@ func TestRenderPlanComment_LintWarningsShownOnNoChanges(t *testing.T) {
 		LintViolations: []LintViolationData{{
 			Table:      "order_status",
 			LinterName: "enum_label_kept",
-			Message:    "PostgreSQL cannot drop an enum label, so label 'paid' stays on enum type \"order_status\"",
+			Message:    "PostgreSQL cannot drop an enum label, so label 'paid' stays on enum type \"public\".\"order_status\"",
 		}},
 	}
 	out := RenderPlanComment(data)
@@ -34,7 +34,7 @@ func enumLabelKeptFinding(targets ...string) LintViolationData {
 	return LintViolationData{
 		Table:      "order_status",
 		LinterName: "enum_label_kept",
-		Message:    "PostgreSQL cannot drop an enum label, so label 'paid' stays on enum type \"order_status\"",
+		Message:    "PostgreSQL cannot drop an enum label, so label 'paid' stays on enum type \"public\".\"order_status\"",
 		Targets:    targets,
 	}
 }
@@ -64,6 +64,34 @@ func TestRenderPlanComment_OtherTargetsLintShownWhenNoTargetHasWork(t *testing.T
 	assert.Contains(t, lint, "label 'paid' stays on enum type")
 	assert.Contains(t, lint, "`primary/orders_2`")
 	assert.NotContains(t, lint, "`primary/orders_1`")
+}
+
+// A kept enum label describes the target's live schema, not its plan, so a
+// target with no work still counts when deciding whether every target carries
+// it: when only the target with work keeps the label, the finding names it.
+func TestRenderPlanComment_KeptEnumLabelNamesItsTargetWhenOnlySomeTargetsHaveWork(t *testing.T) {
+	work := []KeyspaceChangeData{{Keyspace: "public", Statements: []string{`ALTER TABLE "orders" ADD COLUMN "note" text;`}}}
+	data := PlanCommentData{
+		Database: "testapp", Environment: "staging", DatabaseType: "postgres",
+		Changes: work,
+		DeploymentDrift: &DeploymentDriftData{
+			Computed: true, Clean: true, Independent: true,
+			Deployments: []DeploymentDriftEntry{
+				{Deployment: "primary", Target: "orders_1", Primary: true, Class: "planned"},
+				{Deployment: "primary", Target: "orders_2", Class: "planned"},
+			},
+			Plans: []DeploymentPlanGroup{
+				{Members: []string{"primary/orders_1"}, Primary: true, Changes: work,
+					LintViolations: []LintViolationData{enumLabelKeptFinding()}},
+				{Members: []string{"primary/orders_2"}},
+			},
+		},
+	}
+	out := RenderPlanComment(data)
+	_, lint, found := strings.Cut(out, "**Lint Warnings**: 1 advisory finding")
+	require.True(t, found, out)
+	assert.Contains(t, lint, "on target `primary/orders_1`", out)
+	assert.NotContains(t, lint, "`primary/orders_2`", out)
 }
 
 // A multi-environment comment with no work anywhere still shows each

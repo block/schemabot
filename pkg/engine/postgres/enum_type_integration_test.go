@@ -116,7 +116,7 @@ func TestEnginePlanEnumTypeFileKeepsADroppedLabel(t *testing.T) {
 		Table:    "order_status",
 		Linter:   "enum_label_kept",
 		Severity: "warning",
-		Message:  `PostgreSQL cannot drop an enum label, so label 'paid' stays on enum type "order_status", and rows can still hold it. Remove it from any code that still writes it`,
+		Message:  `PostgreSQL cannot drop an enum label, so label 'paid' stays on enum type "public"."order_status", and rows can still hold it. Remove it from any code that still writes it`,
 	}}, result.LintViolations)
 }
 

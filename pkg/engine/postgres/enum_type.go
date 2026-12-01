@@ -71,7 +71,8 @@ const linterEnumLabelKept = "enum_label_kept"
 // leaves it on the type, and rows can still hold it. That is not unsafe, so
 // it is a warning, not a block, and the plan still adds the labels the file
 // lists. Without the warning a file that only drops a label would plan no
-// change at all.
+// change at all. The type is named with its schema, so the same type name in
+// two schemas gets two warnings rather than one.
 func enumLabelKeptWarnings(database, namespace string, report pgplan.Report) []engine.LintViolation {
 	var warnings []engine.LintViolation
 	for _, advisory := range report.Advisories {
@@ -85,7 +86,7 @@ func enumLabelKeptWarnings(database, namespace string, report pgplan.Report) []e
 			Linter:   linterEnumLabelKept,
 			Severity: "warning",
 			Message: fmt.Sprintf("PostgreSQL cannot drop an enum label, so label %s stays on enum type %s, and rows can still hold it. Remove it from any code that still writes it",
-				enumLabelLiteral(advisory.Label), quoteName(report.Type)),
+				enumLabelLiteral(advisory.Label), quoteName(report.Schema, report.Type)),
 		})
 	}
 	return warnings
