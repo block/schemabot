@@ -494,13 +494,21 @@ func WriteOptions(deferCutover bool, skipRevert bool) {
 // WriteLintViolations writes advisory lint findings, mirroring the unsafe
 // changes list shape: a count in the header and "table: message" items.
 func WriteLintViolations(warnings []apitypes.LintViolationResponse) {
+	WriteRolloutLintViolations(warnings, presentation.TargetNoun, 0)
+}
+
+// WriteRolloutLintViolations writes a rollout's advisory lint findings the
+// way WriteLintViolations does, naming the members that raised a finding only
+// some of the rollout's members did. total is how many members the rollout
+// has, so a long list of them reads as coverage.
+func WriteRolloutLintViolations(warnings []apitypes.LintViolationResponse, noun presentation.Noun, total int) {
 	if len(warnings) == 0 {
 		return
 	}
 	fmt.Printf("%s Lint Warnings (%d):\n", glyph.Tip, len(warnings))
 	for _, w := range warnings {
-		if w.Table != "" {
-			fmt.Printf("  • %s: %s\n", w.Table, w.Message)
+		if label := lintLabel(w, noun, total); label != "" {
+			fmt.Printf("  • %s: %s\n", label, w.Message)
 		} else {
 			fmt.Printf("  • %s\n", w.Message)
 		}
@@ -513,6 +521,32 @@ func WriteLintViolations(warnings []apitypes.LintViolationResponse) {
 		}
 	}
 	fmt.Println()
+}
+
+// lintLabel is the label a lint finding's line leads with: its table, if
+// given, and the rollout members that raised it when not every member did.
+func lintLabel(w apitypes.LintViolationResponse, noun presentation.Noun, total int) string {
+	if len(w.Targets) == 0 {
+		return w.Table
+	}
+	targets := lintMembers(w.Targets, noun, total)
+	if w.Table == "" {
+		return "on " + targets
+	}
+	return w.Table + " on " + targets
+}
+
+// lintMembers names the members that raised a finding: by name when few did,
+// else by how many of the rollout's members did.
+func lintMembers(members []string, noun presentation.Noun, total int) string {
+	switch {
+	case len(members) > memberNamesInlineLimit:
+		return presentation.CoveragePhrase(noun, len(members), total)
+	case len(members) == 1:
+		return noun.Singular + " " + members[0]
+	default:
+		return noun.Plural + " " + strings.Join(members, ", ")
+	}
 }
 
 // WriteEnvironmentHeader writes an environment section header.

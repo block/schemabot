@@ -423,3 +423,32 @@ func TestPlanRollout_RefusalCheckFailureFailsThePlanAndSaysWhatFailed(t *testing
 	assert.Contains(t, err.Error(), "every rollout member of plan plan_eu was planned, but the members a rollout-wide apply of it refuses could not be listed")
 	assert.Contains(t, err.Error(), "plan plan_eu was stored, but no row carries its identifier")
 }
+
+// Each target planned against its own live schema raises its own advisory
+// findings. The rollout lists every finding once: one both targets raised
+// names no targets, one only the second raised names it, and error-severity
+// findings, which are reported among the plan's errors, are left out.
+func TestPlanRollout_IndependentTargetsMergeTheirLint(t *testing.T) {
+	ddl := "ALTER TABLE `users` ADD COLUMN `email` varchar(255)"
+	shared := &ternv1.LintViolation{Table: "users", Message: "Column `email` has no index", Linter: "missing_index", Severity: "warning", Suggestion: "Add an index on users.email"}
+	reviewed := reviewedUsersPlan(ddl)
+	reviewed.LintViolations = []*ternv1.LintViolation{shared}
+	member := alterUsersDiff(ddl)
+	member.LintViolations = []*ternv1.LintViolation{
+		{Table: "accounts", Message: "Column `note` uses collation `utf8mb4_general_ci`", Linter: "type_pedantic", Severity: "warning"},
+		shared,
+		{Table: "users", Message: "Dropping a column loses data", Linter: "unsafe", Severity: "error"},
+	}
+	svc := multiTargetService(t, &mockTernClient{planDiffResp: member}, reviewedPlanStore(t, reviewed, "testapp-001"))
+
+	rollout, err := svc.planRollout(t.Context(), planDiffReq(t), reviewed,
+		&apitypes.PlanResponse{Deployment: "eu", Target: "testapp-001"})
+	require.NoError(t, err)
+	require.NotNil(t, rollout)
+	require.True(t, rollout.Independent)
+
+	assert.Equal(t, []*apitypes.LintViolationResponse{
+		{Table: "accounts", Message: "Column `note` uses collation `utf8mb4_general_ci`", Linter: "type_pedantic", Severity: "warning", Targets: []string{"eu/testapp-002"}},
+		{Table: "users", Message: "Column `email` has no index", Linter: "missing_index", Severity: "warning", Suggestion: "Add an index on users.email"},
+	}, rollout.LintResults)
+}

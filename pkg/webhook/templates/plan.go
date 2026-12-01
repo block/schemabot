@@ -5,6 +5,7 @@ import (
 	"html"
 	"log/slog"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -939,7 +940,7 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 	// locked apply comment where they are noise (the operator already reviewed
 	// them at plan time).
 	if !data.IsLocked {
-		writePlanWideLint(&sb, data.LintViolations, data.DeploymentDrift, targetPlans)
+		writePlanWideLint(&sb, data.LintViolations, data.DeploymentDrift, targetPlans, budget, data.CLIName, data.Environment)
 	}
 	writeRelatedGuidance(&sb, data.disclosesEverySeverity())
 
@@ -4131,6 +4132,47 @@ const unsafeFindingsFoldThreshold = lintWarningsFoldThreshold
 // so a reader or an agent can cite a finding by a number nothing else in the
 // section shares.
 func writeLintViolations(sb *strings.Builder, warnings []LintViolationData) {
+	writeLintSection(sb, warnings, len(warnings), "")
+}
+
+// writeLintViolationsWithin writes the lint section into its share of the
+// room the comment's budget leaves for lint. Lint yields to the DDL: when the comment is over
+// GitHub's limit, findings are left out from the end of the list before any
+// statement is cut, because the statements are what the apply runs and the
+// findings are advice. The section keeps the count of every finding and says
+// how many it left out and which command lists them all. Without a limit, or
+// when every finding fits, it writes what writeLintViolations writes.
+func writeLintViolationsWithin(sb *strings.Builder, warnings []LintViolationData, budget *ddlBlockBudget, listAll string) {
+	if len(warnings) == 0 {
+		return
+	}
+	render := func(shown int) string {
+		var section strings.Builder
+		writeLintSection(&section, warnings, shown, listAll)
+		return section.String()
+	}
+	section := render(len(warnings))
+	if budget != nil && budget.lintCapped && len(section) > budget.lintShare() {
+		room := budget.lintShare()
+		// The largest number of findings whose section fits. A section that
+		// fits nothing still keeps its header and the note on what it left
+		// out, and the fit loop cuts the DDL for what that costs.
+		shown := sort.Search(len(warnings), func(n int) bool {
+			return len(render(n+1)) > room
+		})
+		section = render(shown)
+	}
+	sb.WriteString(section)
+	if budget != nil {
+		budget.spendLint(len(section))
+	}
+}
+
+// writeLintSection writes the lint section with the first shown findings in
+// display order, the header counting all of them. When it shows fewer than
+// all, a note after the list says how many it left out and names listAll,
+// the command that lists every one.
+func writeLintSection(sb *strings.Builder, warnings []LintViolationData, shown int, listAll string) {
 	n := len(warnings)
 	if n == 0 {
 		return
@@ -4138,18 +4180,22 @@ func writeLintViolations(sb *strings.Builder, warnings []LintViolationData) {
 	count := fmt.Sprintf("%d advisory %s", n, pluralize("finding", n))
 
 	labeled, shared := groupLintWarningsByTargets(warnings)
-	var number int
+	list := &lintList{limit: shown}
 	if n <= lintWarningsFoldThreshold {
 		fmt.Fprintf(sb, "%s **Lint Warnings**: %s\n", glyph.Tip, count)
 		for _, w := range labeled {
-			writeLintLine(sb, &number, w.Table, w)
+			writeLintLine(sb, list, w.Table, w)
 		}
 		for i, set := range shared {
+			if list.full() {
+				break
+			}
 			writeLintTargetsHeading(sb, set, i > 0 || len(labeled) > 0)
 			for _, w := range set.warnings {
-				writeLintLine(sb, &number, w.Table, w)
+				writeLintLine(sb, list, w.Table, w)
 			}
 		}
+		writeLintLeftOut(sb, n-list.written, listAll)
 		sb.WriteString("\n")
 		return
 	}
@@ -4157,25 +4203,57 @@ func writeLintViolations(sb *strings.Builder, warnings []LintViolationData) {
 	// GitHub renders <summary> content as HTML, not markdown, so the folded
 	// header bolds with <b> tags instead of asterisks.
 	fmt.Fprintf(sb, "<details>\n<summary>%s <b>Lint Warnings</b>: %s</summary>\n\n", glyph.Tip, count)
-	writeLintTableGroups(sb, &number, labeled)
+	writeLintTableGroups(sb, list, labeled)
 	for _, set := range shared {
+		if list.full() {
+			break
+		}
 		writeLintTargetsHeading(sb, set, false)
-		writeLintTableGroups(sb, &number, set.warnings)
+		writeLintTableGroups(sb, list, set.warnings)
 	}
+	writeLintLeftOut(sb, n-list.written, listAll)
 	sb.WriteString("</details>\n\n")
+}
+
+// lintList numbers a lint section's findings as they are written, and stops
+// writing them once limit are in.
+type lintList struct {
+	written int
+	limit   int
+}
+
+// full reports whether the list holds every finding it has room for.
+func (l *lintList) full() bool {
+	return l.written >= l.limit
+}
+
+// writeLintLeftOut says how many findings the section left out to fit the
+// comment, and which command lists them all. It writes nothing when the
+// section left none out.
+func writeLintLeftOut(sb *strings.Builder, leftOut int, listAll string) {
+	if leftOut <= 0 {
+		return
+	}
+	if !strings.HasSuffix(sb.String(), "\n\n") {
+		sb.WriteString("\n")
+	}
+	fmt.Fprintf(sb, "_%d more %s did not fit GitHub's comment size limit; %s lists every finding._\n", leftOut, pluralize("finding", leftOut), listAll)
 }
 
 // writeLintTableGroups writes folded findings under a bold heading per table.
 // A blank line follows each heading: Markdown lets only a list that starts at
 // 1 interrupt a paragraph, so a later group's list would otherwise run into
 // its heading as text.
-func writeLintTableGroups(sb *strings.Builder, number *int, warnings []LintViolationData) {
+func writeLintTableGroups(sb *strings.Builder, list *lintList, warnings []LintViolationData) {
 	for _, group := range groupLintWarningsByTable(warnings) {
+		if list.full() {
+			return
+		}
 		if group.table != "" {
 			fmt.Fprintf(sb, "**%s**\n\n", inlineCode(group.table))
 		}
 		for _, w := range group.warnings {
-			writeLintLine(sb, number, "", w)
+			writeLintLine(sb, list, "", w)
 		}
 		sb.WriteString("\n")
 	}
@@ -4266,9 +4344,12 @@ func writeLintTargetsHeading(sb *strings.Builder, set lintTargetSet, afterFindin
 // every target did. Targets too many to name inline read as coverage on the
 // line, with their names in a collapsed grid beneath it, indented to sit
 // inside the item.
-func writeLintLine(sb *strings.Builder, number *int, table string, w LintViolationData) {
-	*number++
-	marker := fmt.Sprintf("%d. ", *number)
+func writeLintLine(sb *strings.Builder, list *lintList, table string, w LintViolationData) {
+	if list.full() {
+		return
+	}
+	list.written++
+	marker := fmt.Sprintf("%d. ", list.written)
 	message := markdownReason(w.Message)
 	if label := lintLabel(table, w); label != "" {
 		fmt.Fprintf(sb, "%s%s: %s\n", marker, label, message)
@@ -4308,12 +4389,17 @@ func lintLabel(table string, w LintViolationData) string {
 // renders target plans discloses every target's findings here, in one
 // section, rather than under each target group: almost every finding is about
 // the schema all targets are brought to, so the groups would repeat it.
-func writePlanWideLint(sb *strings.Builder, own []LintViolationData, drift *DeploymentDriftData, targetPlans bool) {
+//
+// The section draws on what the comment's budget leaves for lint, and names
+// the CLI plan for the environment as the place every finding is listed: a
+// stored plan does not keep its lint findings.
+func writePlanWideLint(sb *strings.Builder, own []LintViolationData, drift *DeploymentDriftData, targetPlans bool, budget *ddlBlockBudget, cliName, environment string) {
+	listAll := inlineCode(cliCommand(cliName, "plan "+environmentFlag(environment)))
 	if !targetPlans {
-		writeLintViolations(sb, own)
+		writeLintViolationsWithin(sb, own, budget, listAll)
 		return
 	}
-	writeLintViolations(sb, targetLint(drift))
+	writeLintViolationsWithin(sb, targetLint(drift), budget, listAll)
 }
 
 // targetLint merges the target groups' lint findings into one list, sorted by
@@ -4832,7 +4918,7 @@ func writeEnvironmentPlanSection(sb *strings.Builder, plan *PlanCommentData, bud
 	}
 
 	// Lint violations.
-	writePlanWideLint(sb, plan.LintViolations, plan.DeploymentDrift, targetPlans)
+	writePlanWideLint(sb, plan.LintViolations, plan.DeploymentDrift, targetPlans, budget, plan.CLIName, plan.Environment)
 
 	// Errors
 	if len(plan.Errors) > 0 {
