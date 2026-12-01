@@ -568,13 +568,25 @@ func WriteExemptTables(groups []*apitypes.ExemptTablesResponse) {
 		if more > 0 {
 			names += fmt.Sprintf(", and %d more", more)
 		}
-		fmt.Printf(glyph.Info+"  Ignored tables in namespace %s (%s): %s\n",
-			group.Namespace, group.Reason, names)
+		fmt.Printf(glyph.Info+"  Tables in %s %s: %s\n",
+			group.Namespace, exemptCauseText(presentation.ExemptTablesCause(group.Reason)), names)
 		wrote = true
 	}
 	if wrote {
 		fmt.Println()
 	}
+}
+
+// exemptCauseText renders why tables were exempted as terminal text.
+func exemptCauseText(cause presentation.ExemptCause) string {
+	text := cause.Text
+	if cause.Setting != "" {
+		text += " " + cause.Setting
+	}
+	if cause.Unrecognized != "" {
+		text += " (" + cause.Unrecognized + ")"
+	}
+	return text
 }
 
 // WriteUnmatchedDropTables writes one line per drop_tables entry that names
