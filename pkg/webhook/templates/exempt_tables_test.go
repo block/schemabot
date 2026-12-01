@@ -50,7 +50,7 @@ func TestRenderPlanComment_ExemptTablesReasonStaysInline(t *testing.T) {
 
 func TestRenderPlanComment_NoExemptTablesNoDisclosure(t *testing.T) {
 	out := RenderPlanComment(PlanCommentData{Database: "testapp", Environment: "staging"})
-	assert.NotContains(t, out, "Tables in namespace")
+	assert.NotContains(t, out, "Tables in `")
 }
 
 // A namespace entry that carries no tables is not a disclosure: the no-changes
@@ -104,7 +104,7 @@ func TestRenderMultiEnvPlanComment_ExemptTablesIdenticalRenderedOnce(t *testing.
 		Plans: map[string]*PlanCommentData{"staging": &staging, "production": &production},
 	})
 	assert.Equal(t, 1, strings.Count(out, exemptLine))
-	assert.NotContains(t, out, "**Staging**: tables in namespace")
+	assert.NotContains(t, out, "**Staging**: tables in `")
 }
 
 // When environments exempted different live tables, the all-clean multi-env
@@ -179,7 +179,7 @@ func TestRenderMultiEnvPlanComment_ExemptTablesUnderEnvironmentSections(t *testi
 	assert.Contains(t, stagingSection, exemptLine)
 	assert.Contains(t, productionSection, "✅ **No schema changes detected**")
 	assert.Contains(t, productionSection, "ℹ️ Tables in `app` kept because their names mark them as archives: `orders_archive_2024`")
-	assert.NotContains(t, out, "**Staging**: tables in namespace")
+	assert.NotContains(t, out, "**Staging**: tables in `")
 }
 
 // An environment with nothing exempted alongside one that exempted tables is a
@@ -239,7 +239,7 @@ func TestRenderPlanComment_ExemptTablesAtLimitStayInline(t *testing.T) {
 	out := RenderPlanComment(data)
 
 	assert.Contains(t, out, "ℹ️ Tables in `app` excluded by `ignore_tables`: `events_2026_01`")
-	assert.NotContains(t, out, "tables in (ignore_tables)</summary>")
+	assert.NotContains(t, out, "<summary>ℹ️ ", "a list at the limit is not folded")
 }
 
 // The folded header is HTML rather than markdown, so a namespace or reason

@@ -56,7 +56,7 @@ func TestWritePlanBody_EmptyExemptGroupsRenderNothing(t *testing.T) {
 	want := captureStdout(func() { writePlanBody(plain, false) })
 	got := captureStdout(func() { writePlanBody(withEmpty, false) })
 	assert.Equal(t, want, got)
-	assert.NotContains(t, want, "Tables in namespace")
+	assert.NotContains(t, want, "Tables in ")
 }
 
 // Two environments with the same DDL but different exempt tables are not the
