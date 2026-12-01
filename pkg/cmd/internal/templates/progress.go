@@ -81,6 +81,11 @@ func WriteProgress(data ProgressData) {
 
 	// Build key/value pairs for the detail box
 	displayState := state.Label(data.State)
+	// A failed rollback is named as one, as the watch view and the PR
+	// comment name it, since its recovery differs from a failed apply's.
+	if data.State == state.Apply.Failed && data.IsRollback() {
+		displayState = "Rollback failed"
+	}
 	if state.IsState(data.State, state.Apply.PreparingBranch) && data.Metadata != nil && data.Metadata["existing_branch"] != "" {
 		displayState = "Refreshing branch schema"
 	}

@@ -35,6 +35,7 @@ func TestWriteProgressFailedRollbackFinishesTheUndo(t *testing.T) {
 		WriteProgress(ParseProgressResponse(failedProgress(map[string]string{"rollback": "true"})))
 	}), "")
 
+	assert.Regexp(t, `State:\s+Rollback failed\s+│`, output, "the state names a failed rollback")
 	assert.Contains(t, output, "To recover: "+presentation.RollbackFailedRecovery+"\n")
 	assert.Contains(t, output, "The rollback did not finish, so part of the change it was undoing is still in place.")
 	assert.Contains(t, output, "make the schema files describe the schema you want and apply them")
@@ -49,6 +50,7 @@ func TestWriteProgressFailedApplyOffersANewApply(t *testing.T) {
 
 	assert.Contains(t, output, "To recover: Fix the issue above, then run a new apply.\n")
 	assert.Contains(t, output, "The new apply "+presentation.NewApplyRunsWhatRemains+".\n")
+	assert.Regexp(t, `State:\s+Failed\s+│`, output, "a failed apply that is not a rollback reads as failed")
 	assert.NotContains(t, output, "The rollback did not finish")
 }
 
