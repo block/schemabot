@@ -765,3 +765,22 @@ func TestStorageSpiritWorkingTablesReadsTheEmbeddedSchema(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, got["_tasks_new"], "tasks is a storage table, so its copy is a working table")
 }
+
+// A convergence looks again at a run it just started within milliseconds, so a
+// metadata-only statement is seen finishing almost as soon as it does, and the
+// wait doubles until it settles at the steady interval a long copy is polled at.
+func TestStorageConvergencePollDelayStartsShortAndSettlesAtTheInterval(t *testing.T) {
+	delays := []time.Duration{storageConvergenceFirstPollDelay}
+	for range 6 {
+		delays = append(delays, nextStorageConvergencePollDelay(delays[len(delays)-1]))
+	}
+	assert.Equal(t, []time.Duration{
+		5 * time.Millisecond,
+		10 * time.Millisecond,
+		20 * time.Millisecond,
+		40 * time.Millisecond,
+		80 * time.Millisecond,
+		storageConvergencePollInterval,
+		storageConvergencePollInterval,
+	}, delays)
+}

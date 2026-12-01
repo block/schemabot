@@ -632,11 +632,24 @@ func ensureMySQLSchema(parent context.Context, dsn string, logger *slog.Logger, 
 }
 
 // storageConvergencePollInterval is how often a convergence asks the engine
-// where its current run has got to. It is short because the poll is an
-// in-process call and most storage-schema statements are metadata-only: a
-// longer interval would mostly add latency between one table finishing and the
-// next one starting.
+// where its current run has got to once the run has been going a while. It is
+// short because the poll is an in-process call and most storage-schema
+// statements are metadata-only: a longer interval would mostly add latency
+// between one table finishing and the next one starting.
 const storageConvergencePollInterval = 100 * time.Millisecond
+
+// storageConvergenceFirstPollDelay is how long a convergence waits before its
+// second look at a run it just started. A CREATE TABLE or a metadata-only
+// ALTER finishes in a few milliseconds, so the wait starts here and doubles up
+// to storageConvergencePollInterval: a quick run is seen finishing almost as
+// soon as it does, and a long copy is still polled at the steady interval.
+const storageConvergenceFirstPollDelay = 5 * time.Millisecond
+
+// nextStorageConvergencePollDelay doubles the wait between polls of one run,
+// up to storageConvergencePollInterval.
+func nextStorageConvergencePollDelay(delay time.Duration) time.Duration {
+	return min(2*delay, storageConvergencePollInterval)
+}
 
 // storageConvergenceRun is one table's share of a convergence: the statements
 // the engine runs against that table, and where they sit in the whole pass.
@@ -897,8 +910,9 @@ func applyStorageConvergenceRun(ctx context.Context, eng engine.Engine, dsn stri
 
 	// Wait for this run to complete by polling Progress. The engine runs the
 	// statements asynchronously, so the run is only over once it says so.
-	ticker := time.NewTicker(storageConvergencePollInterval)
-	defer ticker.Stop()
+	delay := storageConvergenceFirstPollDelay
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
 
 	for {
 		progress, err := eng.Progress(ctx, &engine.ProgressRequest{
@@ -949,8 +963,10 @@ func applyStorageConvergenceRun(ctx context.Context, eng engine.Engine, dsn stri
 			// side of it are in-process and return in microseconds, so the
 			// loop spends essentially all of its time blocked right here.
 			return stopConvergence(ctx, eng, dsn, o.convergenceTimeout, run.totalDDL, logger)
-		case <-ticker.C:
+		case <-timer.C:
 		}
+		delay = nextStorageConvergencePollDelay(delay)
+		timer.Reset(delay)
 	}
 }
 
