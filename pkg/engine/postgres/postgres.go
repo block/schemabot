@@ -2035,7 +2035,9 @@ func droppedForeignKey(statement pgplan.Statement) string {
 // stored generated column has no batched alternative, since only PostgreSQL
 // writes its values, so it gets its own sentence. A type change to a type
 // that bounds its values fails on any live value the type cannot hold, by
-// whatever path it runs, so those values come first.
+// whatever path it runs, so those values come first, with a query that lists
+// them when the query fits the PR comment intact and a pointer to the column
+// otherwise.
 func copyAndSwapRefusalReason(schema, table string, statement pgplan.Statement) string {
 	if slices.ContainsFunc(statement.Decisions, func(d planner.Decision) bool { return d.Reason == planner.ReasonGeneratedStored }) {
 		return fmt.Sprintf("statement for table %s adds a stored generated column, which computes every row while a lock blocks reads and writes, and SchemaBot's PostgreSQL support does not run that yet; "+
@@ -2045,6 +2047,7 @@ func copyAndSwapRefusalReason(schema, table string, statement pgplan.Statement) 
 		return detailWithFinder(
 			fmt.Sprintf("statement for table %s changes column %s to %s, which fails on any existing value %s cannot hold", quoteName(table), quoteName(fit.Column), fit.Type, fit.Type),
 			fit.Finder,
+			fmt.Sprintf("; find them by checking %s for values outside the limits of %s", quoteName(fit.Column), fit.Type),
 			"; change those values so they fit, then reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot, since SchemaBot's PostgreSQL support does not run a full copy of the table yet",
 			presentation.MaxBlockedCauseLen)
 	}

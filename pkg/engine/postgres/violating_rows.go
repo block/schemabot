@@ -152,9 +152,11 @@ func stepRowCheck(step failedStep) (statement.RowCheck, bool) {
 // out rather than shown wrong or cut. An apply failure's surfaces clamp it to
 // presentation.MaxErrorLen and a plan refusal's to
 // presentation.MaxBlockedCauseLen. The server log carries the failure whole
-// either way.
-func detailWithFinder(cause, finder, fix string, budget int) string {
-	plain := sanitizeReasonText(cause + fix)
+// either way. When the query is left out, fallback takes its place, so the
+// owner still learns how to find the rows; an empty fallback leaves the cause
+// and fix to name them.
+func detailWithFinder(cause, finder, fallback, fix string, budget int) string {
+	plain := sanitizeReasonText(cause + fallback + fix)
 	if finder == "" || strings.Contains(finder, "`") {
 		return plain
 	}
