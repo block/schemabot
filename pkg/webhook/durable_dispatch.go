@@ -16,6 +16,7 @@ import (
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/metrics"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/webhook/action"
 	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
@@ -791,12 +792,13 @@ func (h *Handler) postDurableCommandTerminalComment(event *storage.WebhookEvent,
 			"pr", event.PullRequest, "error", err)
 		return
 	}
+	commandName := durableTerminalCommandName(result)
 	// A quota reserve refusal's text carries the installation's remaining
 	// quota and reserve, which belong in the server log (the retry budget
 	// exhaustion is logged with it) and not on the PR. What the author needs
 	// is when the reads go out again.
 	if refusal, ok := errors.AsType[*ghclient.QuotaReservedError](processErr); ok {
-		h.postCommandError(repo, pr, installationID, result.Action, result.Environment, requestedBy,
+		h.postCommandError(repo, pr, installationID, commandName, result.Environment, requestedBy,
 			"SchemaBot could not complete this command because it is holding back its remaining GitHub API quota for check runs. "+
 				"Comment the command again after the quota resets at "+quotaResetTime(refusal.ResetAt)+".")
 		return
@@ -806,7 +808,7 @@ func (h *Handler) postDurableCommandTerminalComment(event *storage.WebhookEvent,
 	// transport error is in the server log with the retry budget exhaustion.
 	if remoteErr, ok := errors.AsType[*api.RemoteDeploymentUnavailableError](processErr); ok {
 		service, healthy := remoteServiceName(remoteErr.Deployment, remoteErr.Target)
-		h.postCommandError(repo, pr, installationID, result.Action, result.Environment, requestedBy,
+		h.postCommandError(repo, pr, installationID, commandName, result.Environment, requestedBy,
 			"SchemaBot could not complete this command after retrying, because it could not reach the "+service+". "+
 				"Comment the command again once "+healthy+" is healthy; the SchemaBot server logs have the cause.")
 		return
@@ -819,11 +821,29 @@ func (h *Handler) postDurableCommandTerminalComment(event *storage.WebhookEvent,
 			templates.RenderRollbackAlreadyRolledBackLockHeld(held.database, held.environment, held.lockOwner, h.deploymentTenant()))
 		return
 	}
+	// A freeze approve whose approver teams could not be read on any attempt
+	// gets the answer the synchronous path gives, which names the check that
+	// failed, so an operator knows to look at the App's access to the teams.
+	if errors.Is(processErr, api.ErrPullRequestApproverUnchecked) {
+		h.postComment(repo, pr, installationID, freezeApproverUncheckedComment(requestedBy))
+		return
+	}
 	// The answer is the line SchemaBot shows for the error, never the wrapped
 	// chain, whose text can carry transport or storage detail. The retry budget
 	// exhaustion is logged with the chain and the delivery's identifiers.
-	h.postCommandError(repo, pr, installationID, result.Action, result.Environment, requestedBy,
+	h.postCommandError(repo, pr, installationID, commandName, result.Environment, requestedBy,
 		userFacingError(processErr))
+}
+
+// durableTerminalCommandName names an exhausted command in its terminal
+// comment the way the commenter typed it. "freeze" alone is no command: the
+// one the driver runs is its approve subcommand, and a heading of "Freeze
+// Failed" would read as a freeze that did not take effect.
+func durableTerminalCommandName(result CommandResult) string {
+	if result.Action == action.Freeze {
+		return "freeze approve"
+	}
+	return result.Action
 }
 
 // safeProcessDurableWebhookEvent runs process with panic recovery. The legacy
