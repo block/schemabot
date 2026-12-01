@@ -391,8 +391,10 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		// order, each committed before the next starts, so every type the
 		// plan creates and every label it adds exists before any table
 		// change in the apply runs. A table is planned against the live
-		// types, so a table that uses a type or label this plan creates
-		// does not plan in the same change.
+		// types first. A new table that uses only types this plan creates
+		// joins those types in a set of new objects that one transaction
+		// creates; any other table that uses a type or label this plan
+		// creates is refused, naming the type to apply first.
 		var enumChanges []engine.TableChange
 		// shapeRefusals are the tables whose row security the path cannot
 		// manage. Each is fixed in its own file, so the plan lists them all.
@@ -410,9 +412,13 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		// uses one is refused with the step that fixes it.
 		var newEnumTypes []pgstatement.DesiredEnumType
 		// typeRefusals are the tables that use an enum type this plan
-		// creates. Each is fixed by applying the type first, so the plan
-		// lists them all.
+		// creates and cannot be created with it in one transaction. Each is
+		// fixed by applying the type first, so the plan lists them all.
 		var typeRefusals []error
+		// setMembers are the new tables that use an enum type this plan
+		// creates. Each is created with the types it uses in one
+		// transaction.
+		var setMembers []newObjectSetMember
 		// declaredTableFiles names the file that declares each table, so an
 		// enum type created under a table's name is refused naming both files.
 		declaredTableFiles := map[string]string{}
@@ -450,6 +456,9 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 			var report pgplan.Report
 			var table string
 			var definition pgstatement.DesiredSchema
+			// usedTypes are the enum types this plan creates that a new
+			// table uses, which makes it a member of a set of new objects.
+			var usedTypes []string
 			if rowSecurity, ok := file.RowSecurity(); ok {
 				rowSecurityTables[rowSecurity.Table()] = true
 				rowSecurity, err = rowSecurity.WithExtensionSchemas(extensions...)
@@ -514,11 +523,18 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 				definition = desired
 				report, table, err = planPostgresDefinition(ctx, pool, namespace, desired, reach, nil)
 				if err != nil {
-					if refusal := refuseNewEnumTypeUse(ctx, pool, req.Database, namespace, filename, desired, reach, newEnumTypes); refusal != nil {
+					planned, refusal, usedErr := planWithNewEnumTypes(ctx, pool, req.Database, namespace, filename, desired, reach, newEnumTypes)
+					if usedErr != nil {
+						return nil, usedErr
+					}
+					if refusal != nil {
 						typeRefusals = append(typeRefusals, refusal)
 						continue
 					}
-					return nil, plannerRefusal(namespace, filename, err)
+					if planned == nil {
+						return nil, plannerRefusal(namespace, filename, err)
+					}
+					report, table, usedTypes = planned.report, planned.table, planned.types
 				}
 			}
 			desiredTables[table] = true
@@ -560,12 +576,27 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 			if err := recordExtensionSchemas(changes, extensions); err != nil {
 				return nil, fmt.Errorf("plan PostgreSQL table %q in namespace %q: %w", table, namespace, err)
 			}
+			if len(usedTypes) > 0 {
+				member, err := newObjectSetMemberFor(table, changes, usedTypes)
+				if err != nil {
+					slog.Info("PostgreSQL plan refuses a table that uses an enum type the same plan creates, because the table does not plan as one create; planning the other files to list every such table",
+						"database", req.Database, "namespace", namespace, "file", filename, "table", table, "enum_types", usedTypes, "reason", err)
+					typeRefusals = append(typeRefusals, &newEnumTypeUseError{table: table, types: usedTypes})
+					continue
+				}
+				setMembers = append(setMembers, member)
+				continue
+			}
 			schemaChange.TableChanges = append(schemaChange.TableChanges, changes...)
 		}
-		if refusals := slices.Concat(shapeRefusals, typeRefusals); len(refusals) > 0 {
+		enumChanges, sets, setRefusals, err := newObjectSets(namespace, parser, enumChanges, setMembers)
+		if err != nil {
+			return nil, err
+		}
+		if refusals := slices.Concat(shapeRefusals, typeRefusals, setRefusals); len(refusals) > 0 {
 			return nil, &engine.PlanRefusedError{Err: errors.Join(refusals...)}
 		}
-		schemaChange.TableChanges = append(enumChanges, schemaChange.TableChanges...)
+		schemaChange.TableChanges = slices.Concat(enumChanges, sets, schemaChange.TableChanges)
 		// A table the config withholds that a schema file also declares is a
 		// contradiction: the declaring file would keep managing the table while
 		// the config says to leave it alone.

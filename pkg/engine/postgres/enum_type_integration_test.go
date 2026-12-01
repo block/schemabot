@@ -595,12 +595,11 @@ func TestEngineApplyEnumTypeCreateRefusedWhenTheNameIsTaken(t *testing.T) {
 	assert.Equal(t, []string{"draft"}, liveLabels(t, db))
 }
 
-// A change that creates an enum type and tables that use it is refused, one
-// line per table, naming the type and saying to apply it first: the apply
-// commits each change on its own, so a table that failed after the type's
-// create would leave the type behind. A table that does not use the type
-// plans as usual and does not appear. A file that also declares row security
-// is refused the same way.
+// A change creates an enum type, an existing table starts using it, and a new
+// table that uses it also declares row security. Neither can join the type's
+// create in one transaction, so each is refused, one line per table, naming
+// the type and saying to apply it first. A table that does not use the type
+// plans as usual and does not appear.
 func TestEnginePlanRefusesTablesThatUseATypeTheSameChangeCreates(t *testing.T) {
 	_, err := planEnumFilesAgainst(t, "plan_enum_new_type_tables_test", `CREATE TABLE public.customers (id bigint PRIMARY KEY)`, map[string]string{
 		"customers.sql": `CREATE TABLE customers (
