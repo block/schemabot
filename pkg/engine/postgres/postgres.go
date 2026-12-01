@@ -391,8 +391,10 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		// order, each committed before the next starts, so every type the
 		// plan creates and every label it adds exists before any table
 		// change in the apply runs. A table is planned against the live
-		// types, so a table that uses a type or label this plan creates
-		// does not plan in the same change.
+		// types first. A new table that uses only types this plan creates
+		// joins those types in a set of new objects that one transaction
+		// creates; any other table that uses a type or label this plan
+		// creates is refused, naming the type to apply first.
 		var enumChanges []engine.TableChange
 		// shapeRefusals are the tables whose row security the path cannot
 		// manage. Each is fixed in its own file, so the plan lists them all.

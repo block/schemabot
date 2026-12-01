@@ -20,16 +20,21 @@ import (
 
 // newObjectSetForApply admits a planned set of new objects: the enum types
 // and new tables a plan creates in one transaction. ok is false when the DDL
-// is not such a set, so the caller admits it by its other shapes.
+// does not start with CREATE TYPE, so the caller admits it by its other
+// shapes. DDL that starts with CREATE TYPE and is not an admitted set is an
+// error naming why, since no other planned shape starts that way.
 func newObjectSetForApply(req *engine.ApplyRequest, tc engine.TableChange) (change nativeApply, ok bool, err error) {
 	parser, err := ddl.ParserForDialect(schema.DialectPostgres)
 	if err != nil {
 		return nativeApply{}, false, fmt.Errorf("select PostgreSQL statement parser: %w", err)
 	}
-	set, err := ddl.ParseNewObjectSet(parser, tc.DDL)
+	set, isSet, err := ddl.ReadNewObjectSet(parser, tc.DDL)
 	if err != nil {
+		return nativeApply{}, false, fmt.Errorf("apply PostgreSQL table %q: read the planned set of new objects: %w", tc.Table, err)
+	}
+	if !isSet {
 		slog.Debug("PostgreSQL apply admission reads the planned DDL as another shape than a set of new objects",
-			"database", req.Database, "table", tc.Table, "reason", err)
+			"database", req.Database, "table", tc.Table)
 		return nativeApply{}, false, nil
 	}
 	namespace := req.Changes[0].Namespace
@@ -131,8 +136,11 @@ func executeNewObjectSet(ctx context.Context, pool *pgxpool.Pool, change nativeA
 	}
 	// The set waits outside the lock queue on the live tables its foreign
 	// keys reference, then runs one transaction, so a cancel during that
-	// wait ends the apply with nothing created. pg-sprite compares the
-	// sequence it would run with the reviewed one before any DDL.
+	// wait ends the apply with nothing created. The gate against the stored
+	// plan is the table-order comparison in reviewedNewObjectSetStatements:
+	// pg-sprite orders a set from its desired files alone, so the reviewed
+	// statements follow from the reviewed tables. Passing them binds the
+	// run to that sequence; it is not a second comparison with the plan.
 	change.markSingleTransactionStep()
 	if _, err := executor.ExecuteReviewedCreateSetWithProgress(ctx, pool, set, reviewed, executor.Budget{
 		LockTimeout: optimisticLockTimeout, StatementTimeout: optimisticStatementLimit,
