@@ -2371,8 +2371,8 @@ Response excerpt from the plan request (illustrative values):
 `schemabot plan` prints the same plan's disclosure lines as:
 
 ```text
-ℹ️  Ignored tables in namespace app (leading underscore): _orders_old
-ℹ️  Ignored tables in namespace app (archive naming): events_archive_2025_01, orders_archive_2024
+ℹ️  Tables in app skipped for their leading underscore: _orders_old
+ℹ️  Tables in app kept because their names mark them as archives: events_archive_2025_01, orders_archive_2024
 
 ⚠️  drop_tables entry "_orders_olds" names no table on the target, so this plan drops nothing for it. Fix the name, or remove the entry if the table is already gone.
 ```

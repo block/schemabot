@@ -1774,13 +1774,14 @@ func writeExemptTablesGroup(sb *strings.Builder, group ExemptTablesData, env str
 		names += fmt.Sprintf(", and %d more", more)
 	}
 
+	cause := presentation.ExemptTablesCause(group.Reason)
 	if len(group.Tables) <= exemptTablesInlineLimit {
-		prefix, noun := "", "Ignored tables"
+		prefix, noun := "", "Tables"
 		if env != "" {
-			prefix, noun = fmt.Sprintf("**%s**: ", capitalizeFirst(env)), "ignored tables"
+			prefix, noun = fmt.Sprintf("**%s**: ", capitalizeFirst(env)), "tables"
 		}
-		fmt.Fprintf(sb, glyph.Info+" %s%s in namespace %s (%s): %s\n\n",
-			prefix, noun, inlineCode(group.Namespace), exemptReason(group.Reason), names)
+		fmt.Fprintf(sb, glyph.Info+" %s%s in %s %s: %s\n\n",
+			prefix, noun, inlineCode(group.Namespace), exemptCauseMarkdown(cause), names)
 		return
 	}
 
@@ -1790,9 +1791,36 @@ func writeExemptTablesGroup(sb *strings.Builder, group ExemptTablesData, env str
 	if env != "" {
 		prefix = fmt.Sprintf("<b>%s</b>: ", html.EscapeString(capitalizeFirst(env)))
 	}
-	fmt.Fprintf(sb, "<details>\n<summary>"+glyph.Info+" %s%d ignored tables in namespace <code>%s</code> (%s)</summary>\n\n%s\n\n</details>\n\n",
+	fmt.Fprintf(sb, "<details>\n<summary>"+glyph.Info+" %s%d tables in <code>%s</code> %s</summary>\n\n%s\n\n</details>\n\n",
 		prefix, len(group.Tables), html.EscapeString(flattenIdentifier(group.Namespace)),
-		html.EscapeString(presentation.InlineError(group.Reason)), names)
+		exemptCauseHTML(cause), names)
+}
+
+// exemptCauseMarkdown renders why tables were exempted as markdown, with the
+// setting that caused it in code and an engine reason SchemaBot has no
+// wording for escaped as prose.
+func exemptCauseMarkdown(cause presentation.ExemptCause) string {
+	text := cause.Text
+	if cause.Setting != "" {
+		text += " " + inlineCode(cause.Setting)
+	}
+	if cause.Unrecognized != "" {
+		text += " (" + escapeProse(presentation.InlineError(cause.Unrecognized)) + ")"
+	}
+	return text
+}
+
+// exemptCauseHTML renders why tables were exempted for a <summary>, which
+// GitHub renders as HTML rather than markdown.
+func exemptCauseHTML(cause presentation.ExemptCause) string {
+	text := html.EscapeString(cause.Text)
+	if cause.Setting != "" {
+		text += " <code>" + html.EscapeString(cause.Setting) + "</code>"
+	}
+	if cause.Unrecognized != "" {
+		text += " (" + html.EscapeString(presentation.InlineError(cause.Unrecognized)) + ")"
+	}
+	return text
 }
 
 // hasExemptTables reports whether writeExemptTables would render anything for
