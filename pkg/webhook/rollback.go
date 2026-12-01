@@ -477,8 +477,10 @@ func (h *Handler) rollbackCommentData(database, dbType, environment, sourceApply
 		commentData.LintViolations = append(commentData.LintViolations, templates.LintViolationData{
 			Message:    w.Message,
 			Table:      w.Table,
+			Column:     w.Column,
 			LinterName: w.Linter,
 			Suggestion: w.Suggestion,
+			Context:    w.Context,
 		})
 	}
 	commentData.Errors = planResp.Errors

@@ -280,6 +280,7 @@ func planResponseFromProto(resp *ternv1.PlanResponse) *apitypes.PlanResponse {
 			Severity:   w.Severity,
 			FixType:    w.FixType,
 			Suggestion: w.Suggestion,
+			Context:    w.Context,
 		})
 	}
 

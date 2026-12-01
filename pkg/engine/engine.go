@@ -863,6 +863,10 @@ type LintViolation struct {
 	// Suggestion is the linter's own advice on what to change, empty when the
 	// linter offers none.
 	Suggestion string
+	// Context holds the linter's structured facts about the finding, such as
+	// the values a column takes across tables, keyed by the linter's own
+	// names. A list value is joined with commas. Nil when it reports none.
+	Context map[string]string
 }
 
 // TableSizeProbeTimeout bounds the plan-time table-size statistics probe.

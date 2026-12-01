@@ -882,6 +882,37 @@ schemabot apply -e staging
 </details>
 
 <details>
+<summary><a name="mysql-plan-collation-tie"></a><strong>MySQL Plan (Collation Tie)</strong></summary>
+
+
+## Schema Change Plan — Staging
+
+**Database**: `testapp` | **Type**: `MySQL` | **Schema Name**: `testapp`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+```sql
+ALTER TABLE `orders` ADD COLUMN `gift_note` varchar(255) NULL;
+```
+
+💡 **Lint Warnings**: 1 advisory finding
+1. `customers`: Column `email` in table `customers` uses collation `utf8mb4_bin`; inconsistent across schema (collations in use: `utf8mb4_bin`, `utf8mb4_general_ci`) — comparing columns with different collations of the same charset fails with ERROR 1267 (Illegal mix of collations)
+   `customers` and `invoices` use `utf8mb4_bin`; `orders` and `shipments` use `utf8mb4_general_ci`
+   *Pick one canonical collation for column `email` across all tables*
+
+📋 **Plan**: **1** table to alter
+
+
+---
+
+▶️ **To apply**, comment:
+```
+schemabot apply -e staging
+```
+
+</details>
+
+<details>
 <summary><a name="mysql-plan-new-primary-key-issue"></a><strong>MySQL Plan (New Primary Key Issue)</strong></summary>
 
 

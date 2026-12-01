@@ -230,8 +230,10 @@ func addMemberLint(group []templates.LintViolationData, member []*ternv1.LintVio
 			group = append(group, templates.LintViolationData{
 				Message:    v.GetMessage(),
 				Table:      v.GetTable(),
+				Column:     v.GetColumn(),
 				LinterName: v.GetLinter(),
 				Suggestion: v.GetSuggestion(),
+				Context:    v.GetContext(),
 			})
 			i = len(group) - 1
 		}

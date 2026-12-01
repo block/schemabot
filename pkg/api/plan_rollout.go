@@ -302,6 +302,7 @@ func (m *rolloutLintMerge) add(member string, e DeploymentRollupEntry) {
 				Severity:   v.GetSeverity(),
 				FixType:    v.GetFixType(),
 				Suggestion: v.GetSuggestion(),
+				Context:    v.GetContext(),
 			})
 			m.raisers = append(m.raisers, nil)
 			i = len(m.findings) - 1

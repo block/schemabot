@@ -2034,8 +2034,10 @@ func buildPlanCommentData(schema *ghclient.SchemaRequestResult, planResp *apityp
 		data.LintViolations = append(data.LintViolations, templates.LintViolationData{
 			Message:    w.Message,
 			Table:      w.Table,
+			Column:     w.Column,
 			LinterName: w.Linter,
 			Suggestion: w.Suggestion,
+			Context:    w.Context,
 		})
 	}
 

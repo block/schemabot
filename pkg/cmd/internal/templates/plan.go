@@ -505,12 +505,17 @@ func WriteRolloutLintViolations(warnings []apitypes.LintViolationResponse, noun 
 	if len(warnings) == 0 {
 		return
 	}
-	fmt.Printf("%s Lint Warnings (%d):\n", glyph.Tip, len(warnings))
-	for _, w := range warnings {
+	findings := foldLintTies(warnings)
+	fmt.Printf("%s Lint Warnings (%d):\n", glyph.Tip, len(findings))
+	for _, f := range findings {
+		w := f.LintViolationResponse
 		if label := lintLabel(w, noun, total); label != "" {
 			fmt.Printf("  • %s: %s\n", label, w.Message)
 		} else {
 			fmt.Printf("  • %s\n", w.Message)
+		}
+		if len(f.tieValues) > 0 {
+			fmt.Printf("    %s\n", presentation.LintTieSentence(f.tieValues, func(name string) string { return name }))
 		}
 		// The linter's own advice, indented under the finding it belongs to.
 		// Every line is indented, so advice that wraps stays under its finding.
@@ -521,6 +526,38 @@ func WriteRolloutLintViolations(warnings []apitypes.LintViolationResponse, noun 
 		}
 	}
 	fmt.Println()
+}
+
+// lintFinding is a lint finding as the CLI lists it: the finding, and, when
+// it stands for a whole cross-table tie, the values the column takes with
+// the tables that take each.
+type lintFinding struct {
+	apitypes.LintViolationResponse
+	tieValues []presentation.LintTieValue
+}
+
+// foldLintTies folds each cross-table tie into its first finding, the way the
+// PR comment does, so both list a column split evenly between collations or
+// types as one finding that names every table.
+func foldLintTies(warnings []apitypes.LintViolationResponse) []lintFinding {
+	findings := make([]lintFinding, len(warnings))
+	for i, w := range warnings {
+		findings[i] = lintFinding{LintViolationResponse: w}
+	}
+	return presentation.FoldLintTies(findings,
+		func(f lintFinding) presentation.LintTieFacts {
+			return presentation.LintTieFacts{
+				Linter:  f.Linter,
+				Table:   f.Table,
+				Column:  f.Column,
+				Context: f.Context,
+				Scope:   strings.Join(f.Targets, ","),
+			}
+		},
+		func(f lintFinding, values []presentation.LintTieValue) lintFinding {
+			f.tieValues = values
+			return f
+		})
 }
 
 // lintLabel is the label a lint finding's line leads with: its table, if

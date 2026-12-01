@@ -2068,6 +2068,7 @@ func (c *LocalClient) planResultToProtoChanges(result *engine.PlanResult) (chang
 			Message:    w.Message,
 			Severity:   w.Severity,
 			Suggestion: w.Suggestion,
+			Context:    w.Context,
 		}
 	}
 
