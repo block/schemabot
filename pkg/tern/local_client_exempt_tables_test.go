@@ -84,6 +84,31 @@ func TestPlanWithNoChangesDisclosesExemptTables(t *testing.T) {
 	assertExemptGroup(t, resp.ExemptTables[0], "app", "orders_archive_2024")
 }
 
+// A plan with nothing to run still returns its lint findings, so a file that
+// only drops an enum label, which stays on the type, warns the reviewer
+// instead of reading as a plan that matches the file.
+func TestPlanWithNoChangesCarriesLintFindings(t *testing.T) {
+	store := &fakePlanStore{createErr: assert.AnError}
+	client := exemptTablesClient(store, exemptTablesEngine{
+		lint: map[string][]engine.LintViolation{"app": {{
+			Table:    "order_status",
+			Linter:   "enum_label_kept",
+			Severity: "warning",
+			Message:  `PostgreSQL cannot drop an enum label, so label 'paid' stays on enum type "order_status"`,
+		}}},
+	})
+
+	resp, err := client.Plan(t.Context(), &ternv1.PlanRequest{SchemaFiles: appSchemaFiles()})
+	require.NoError(t, err)
+
+	assert.Nil(t, store.created, "a plan with no changes is not stored")
+	require.Len(t, resp.LintViolations, 1)
+	assert.Equal(t, "order_status", resp.LintViolations[0].Table)
+	assert.Equal(t, "enum_label_kept", resp.LintViolations[0].Linter)
+	assert.Equal(t, "warning", resp.LintViolations[0].Severity)
+	assert.Equal(t, `PostgreSQL cannot drop an enum label, so label 'paid' stays on enum type "order_status"`, resp.LintViolations[0].Message)
+}
+
 // TestPlanWithChangesDisclosesExemptTables verifies the disclosure also rides
 // the stored-plan response, next to the DDL it qualifies: a plan that both
 // proposes a change and exempted a live table tells the reviewer about both.

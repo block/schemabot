@@ -432,10 +432,11 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 			if !ok {
 				continue
 			}
-			changes, err := planEnumType(ctx, pool, req.Database, namespace, enumType, parser, tableOwner)
+			changes, warnings, err := planEnumType(ctx, pool, req.Database, namespace, enumType, parser, tableOwner)
 			if err != nil {
 				return nil, plannerRefusal(namespace, filename, err)
 			}
+			result.LintViolations = append(result.LintViolations, warnings...)
 			if createsEnumType(changes) {
 				if err := refuseNewEnumTypeName(ctx, pool, req.Database, namespace, filename, enumType.Name(), declaredTableFiles, unqualifiedNameSchemas(namespace, extensions)); err != nil {
 					return nil, err

@@ -1181,9 +1181,11 @@ func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant s
 // even when every primary plan is a clean no-op, so neither is up to date. A
 // branch missing newer base-branch schema changes, or one that could not be
 // checked, has a merge to make or an apply refusal ahead, so it is not up to
-// date either.
+// date either. Nor is a plan with a lint finding: the finding never blocks the
+// apply, but it asks the reader to act, such as on an enum label the file
+// dropped that stays on the type.
 func planCommentUpToDate(data templates.MultiEnvPlanCommentData, rolloutHasWork bool) bool {
-	if rolloutHasWork || len(data.Errors) > 0 || templates.AnyEnvHasDriftToShow(data) || templates.AnyEnvHasBaseSchemaNotice(data) {
+	if rolloutHasWork || len(data.Errors) > 0 || templates.AnyEnvHasDriftToShow(data) || templates.AnyEnvHasBaseSchemaNotice(data) || templates.AnyEnvHasLintFindings(data) {
 		return false
 	}
 	for _, plan := range data.Plans {

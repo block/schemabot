@@ -981,6 +981,22 @@ func PreviewCommentPlanNoChanges() string {
 	})
 }
 
+// PreviewCommentPlanNoChangesEnumLabelKept renders a PostgreSQL plan with
+// nothing to run whose enum types file dropped a live label, which stays on
+// the type.
+func PreviewCommentPlanNoChangesEnumLabelKept() string {
+	return RenderPlanComment(PlanCommentData{
+		Database: "testapp", SchemaName: "app", Environment: "staging",
+		HeadSHA: previewHeadSHA, Repository: previewRepository, RequestedBy: previewRequestedBy,
+		DatabaseType: "postgres",
+		LintViolations: []LintViolationData{{
+			Table:      "order_status",
+			LinterName: "enum_label_kept",
+			Message:    `PostgreSQL cannot drop an enum label, so label 'paid' stays on enum type "public"."order_status", and rows can still hold it. Remove it from any code that still writes it`,
+		}},
+	})
+}
+
 // PreviewCommentPlanBaseSchemaChanged renders a plan of a branch that is
 // missing a newer change its base branch made to the environment's schema.
 func PreviewCommentPlanBaseSchemaChanged() string {

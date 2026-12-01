@@ -882,8 +882,8 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 	totalChanges := totalStatements + keyspaceUpdates
 	summaryStatements, summaryKeyspaceUpdates := countChanges(summary.Changes)
 
-	// No changes — short-circuit with a single clean message. The
-	// ignore_namespaces disclosure still renders: a no-changes result is
+	// No changes — short-circuit with a single clean message. Lint findings
+	// and the ignore_namespaces disclosure still render: a no-changes result is
 	// exactly where a reviewer needs to tell a withheld namespace apart from a
 	// genuinely unchanged one.
 	//
@@ -892,6 +892,13 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 	// apply, which runs each of those targets' own plans.
 	if totalChanges == 0 && !targetPlans {
 		writeNoChangesDetected(&sb, data)
+		// A plan with nothing to run can still carry a finding, such as an
+		// enum label the file dropped that stays on the type, and the reader
+		// needs it most when the plan otherwise reads as matching the file.
+		if lint := planLint(data.LintViolations, data.DeploymentDrift); !data.IsLocked && len(lint) > 0 {
+			sb.WriteString("\n")
+			writeLintViolationsWithin(&sb, lint, budget, planCommandFor(data.CLIName, data.Environment))
+		}
 		if len(data.IgnoredNamespaces) > 0 || hasExemptTables(data.ExemptTables) || len(data.shownUnmatchedDropTables()) > 0 {
 			sb.WriteString("\n")
 			writeIgnoredNamespaces(&sb, data.IgnoredNamespaces)
@@ -972,7 +979,7 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 	// locked apply comment where they are noise (the operator already reviewed
 	// them at plan time).
 	if !data.IsLocked {
-		writePlanWideLint(&sb, data.LintViolations, data.DeploymentDrift, targetPlans, budget, data.CLIName, data.Environment)
+		writePlanWideLint(&sb, data.LintViolations, data.DeploymentDrift, budget, data.CLIName, data.Environment)
 	}
 	writeRelatedGuidance(&sb, data.disclosesEverySeverity())
 
@@ -1898,6 +1905,69 @@ func writeMultiEnvExemptTables(sb *strings.Builder, data MultiEnvPlanCommentData
 			writeExemptTablesGroup(sb, group, env)
 		}
 	}
+}
+
+// writeMultiEnvLint writes the environments' lint findings on a comment where
+// no environment has work. Environments that raised the same findings share
+// one section; otherwise each environment's findings sit under its name.
+func writeMultiEnvLint(sb *strings.Builder, data MultiEnvPlanCommentData, budget *ddlBlockBudget) {
+	first := multiEnvPlanLint(data, data.Environments[0])
+	identical := true
+	for _, env := range data.Environments[1:] {
+		if !slices.EqualFunc(multiEnvPlanLint(data, env), first, sameAttributedLintFinding) {
+			identical = false
+			break
+		}
+	}
+	if identical {
+		writeLintViolationsWithin(sb, first, budget, multiEnvPlanCommand(data, data.Environments[0]))
+		return
+	}
+	for _, env := range data.Environments {
+		if lint := multiEnvPlanLint(data, env); len(lint) > 0 {
+			fmt.Fprintf(sb, "**%s**\n\n", capitalizeFirst(env))
+			writeLintViolationsWithin(sb, lint, budget, multiEnvPlanCommand(data, env))
+		}
+	}
+}
+
+// AnyEnvHasLintFindings reports whether any environment's plan raised a lint
+// finding, on its primary target or on another target of its rollout. A
+// finding is advisory and never blocks an apply, but a comment that carries
+// one has something for the reader to act on.
+func AnyEnvHasLintFindings(data MultiEnvPlanCommentData) bool {
+	for _, plan := range data.Plans {
+		if plan != nil && len(planLint(plan.LintViolations, plan.DeploymentDrift)) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// multiEnvPlanCommand is the CLI plan that lists every one of an
+// environment's lint findings.
+func multiEnvPlanCommand(data MultiEnvPlanCommentData, env string) string {
+	cliName := ""
+	if plan := data.Plans[env]; plan != nil {
+		cliName = plan.CLIName
+	}
+	return planCommandFor(cliName, env)
+}
+
+// multiEnvPlanLint returns one environment's lint findings, or nil when that
+// environment has no plan.
+func multiEnvPlanLint(data MultiEnvPlanCommentData, env string) []LintViolationData {
+	plan, ok := data.Plans[env]
+	if !ok || plan == nil {
+		return nil
+	}
+	return planLint(plan.LintViolations, plan.DeploymentDrift)
+}
+
+// sameAttributedLintFinding reports whether two findings say the same thing
+// about the same targets.
+func sameAttributedLintFinding(a, b LintViolationData) bool {
+	return sameLintFinding(a, b) && slices.Equal(a.Targets, b.Targets) && a.TotalTargets == b.TotalTargets
 }
 
 // multiEnvHasExemptTables reports whether any environment's plan exempted
@@ -4423,20 +4493,33 @@ func lintLabel(table string, w LintViolationData) string {
 }
 
 // writePlanWideLint writes the plan's lint section, after its DDL. A plan that
-// renders target plans discloses every target's findings here, in one
-// section, rather than under each target group: almost every finding is about
-// the schema all targets are brought to, so the groups would repeat it.
+// planned each target on its own discloses every target's findings here, in
+// one section, rather than under each target group: almost every finding is
+// about the schema all targets are brought to, so the groups would repeat it.
 //
 // The section draws on what the comment's budget leaves for lint, and names
 // the CLI plan for the environment as the place every finding is listed: a
 // stored plan does not keep its lint findings.
-func writePlanWideLint(sb *strings.Builder, own []LintViolationData, drift *DeploymentDriftData, targetPlans bool, budget *ddlBlockBudget, cliName, environment string) {
-	listAll := inlineCode(cliCommand(cliName, "plan "+environmentFlag(environment)))
-	if !targetPlans {
-		writeLintViolationsWithin(sb, own, budget, listAll)
-		return
+func writePlanWideLint(sb *strings.Builder, own []LintViolationData, drift *DeploymentDriftData, budget *ddlBlockBudget, cliName, environment string) {
+	writeLintViolationsWithin(sb, planLint(own, drift), budget, planCommandFor(cliName, environment))
+}
+
+// planCommandFor is the CLI plan for an environment, the place a lint section
+// cut to fit the comment sends the reader for every finding.
+func planCommandFor(cliName, environment string) string {
+	return inlineCode(cliCommand(cliName, "plan "+environmentFlag(environment)))
+}
+
+// planLint is the plan's lint findings. A rollout that planned each target on
+// its own carries every target's findings, the primary's among them, whether
+// or not any target has work: a target already at the desired schema can
+// still raise one, such as an enum label the file dropped that stays on its
+// type. Any other plan carries its own.
+func planLint(own []LintViolationData, drift *DeploymentDriftData) []LintViolationData {
+	if drift == nil || len(drift.Plans) == 0 {
+		return own
 	}
-	writeLintViolationsWithin(sb, targetLint(drift), budget, listAll)
+	return targetLint(drift)
 }
 
 // targetLint merges the target groups' lint findings into one list, sorted by
@@ -4445,7 +4528,9 @@ func writePlanWideLint(sb *strings.Builder, own []LintViolationData, drift *Depl
 // some targets raised, as drift in a table's other columns or a table's own
 // AUTO_INCREMENT counter can cause, names them in rollout order. A target
 // already at the desired schema has no changes to lint, so it does not keep a
-// finding from naming no targets.
+// finding from naming no targets, unless the finding describes each target's
+// live schema (see describesLiveSchema) or no target has work: every target
+// then checked for it, and one only some targets raised names them.
 func targetLint(drift *DeploymentDriftData) []LintViolationData {
 	var merged []LintViolationData
 	var raisers [][]string
@@ -4471,7 +4556,7 @@ func targetLint(drift *DeploymentDriftData) []LintViolationData {
 	}
 	order := driftMemberNames(drift.Deployments)
 	for i := range merged {
-		if raisedByEveryTargetWithWork(drift.Plans, raisers[i]) {
+		if raisedByEveryLintedTarget(drift.Plans, raisers[i], describesLiveSchema(merged[i])) {
 			continue
 		}
 		targets := raisers[i]
@@ -4492,11 +4577,13 @@ func groupLintRaisers(g DeploymentPlanGroup, f LintViolationData) []string {
 	return g.Members
 }
 
-// raisedByEveryTargetWithWork reports whether every target in a group with
-// work is among those that raised a finding.
-func raisedByEveryTargetWithWork(groups []DeploymentPlanGroup, raisers []string) bool {
+// raisedByEveryLintedTarget reports whether every target a finding speaks
+// for raised it: every target with work, or every target when none has work
+// or when the finding is about each target's live schema.
+func raisedByEveryLintedTarget(groups []DeploymentPlanGroup, raisers []string, liveSchema bool) bool {
+	skipNoWork := !liveSchema && slices.ContainsFunc(groups, func(g DeploymentPlanGroup) bool { return !g.Empty() })
 	for _, g := range groups {
-		if g.Empty() {
+		if skipNoWork && g.Empty() {
 			continue
 		}
 		for _, m := range g.Members {
@@ -4506,6 +4593,18 @@ func raisedByEveryTargetWithWork(groups []DeploymentPlanGroup, raisers []string)
 		}
 	}
 	return true
+}
+
+// enumLabelKeptLinter names the finding for an enum label the file dropped
+// that stays on the live type.
+const enumLabelKeptLinter = "enum_label_kept"
+
+// describesLiveSchema reports whether a finding is about what a target's live
+// schema holds rather than about a planned change. Every target's plan checks
+// for it, with work or without, so a target that did not raise it does not
+// hold what it names.
+func describesLiveSchema(f LintViolationData) bool {
+	return f.LinterName == enumLabelKeptLinter
 }
 
 func sameLintFinding(a, b LintViolationData) bool {
@@ -4721,6 +4820,10 @@ func renderMultiEnvPlanComment(data MultiEnvPlanCommentData, budget *ddlBlockBud
 	// unchanged.
 	if envsWithChanges == 0 && !hasErrors && !AnyEnvHasDriftToShow(data) && !AnyEnvHasBaseSchemaNotice(data) {
 		sb.WriteString("✅ **No schema changes detected** for any environment.\n")
+		if AnyEnvHasLintFindings(data) {
+			sb.WriteString("\n")
+			writeMultiEnvLint(&sb, data, budget)
+		}
 		if multiEnvHasIgnoredNamespaces(data) || multiEnvHasExemptTables(data) || multiEnvHasUnmatchedDropTables(data) {
 			sb.WriteString("\n")
 			writeMultiEnvIgnoredNamespaces(&sb, data)
@@ -4897,6 +5000,7 @@ func writeEnvironmentPlanSection(sb *strings.Builder, plan *PlanCommentData, bud
 	if totalChanges == 0 {
 		if targetPlans {
 			writeTableSizesSection(sb, summary)
+			writePlanWideLint(sb, plan.LintViolations, plan.DeploymentDrift, budget, plan.CLIName, plan.Environment)
 			writePlanSummary(sb, summary, summaryStatements, summaryKeyspaceUpdates)
 			if plan.MemberApplyRefusal != "" {
 				writeMemberApplyRefusal(sb, plan.MemberApplyRefusalTarget, plan.MemberApplyRefusal)
@@ -4905,6 +5009,9 @@ func writeEnvironmentPlanSection(sb *strings.Builder, plan *PlanCommentData, bud
 			return
 		}
 		sb.WriteString(noChangesDetected + "\n\n")
+		// A plan with nothing to run can still carry a finding, such as an
+		// enum label the file dropped that stays on the type.
+		writePlanWideLint(sb, plan.LintViolations, plan.DeploymentDrift, budget, plan.CLIName, plan.Environment)
 		writeIgnoredNamespaces(sb, plan.IgnoredNamespaces)
 		writeExemptTables(sb, plan.ExemptTables)
 		writeUnmatchedDropTables(sb, plan.shownUnmatchedDropTables())
@@ -4958,7 +5065,7 @@ func writeEnvironmentPlanSection(sb *strings.Builder, plan *PlanCommentData, bud
 	}
 
 	// Lint violations.
-	writePlanWideLint(sb, plan.LintViolations, plan.DeploymentDrift, targetPlans, budget, plan.CLIName, plan.Environment)
+	writePlanWideLint(sb, plan.LintViolations, plan.DeploymentDrift, budget, plan.CLIName, plan.Environment)
 
 	// Errors
 	if len(plan.Errors) > 0 {

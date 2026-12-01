@@ -97,6 +97,44 @@ func TestEnginePlanEnumTypeFileAddsLabels(t *testing.T) {
 	}
 }
 
+// A types file that no longer lists a live label, often a reverted label
+// addition, still plans: PostgreSQL cannot drop the label, so it stays on
+// the type, and the plan adds the labels the file lists and warns that the
+// dropped one stays.
+func TestEnginePlanEnumTypeFileKeepsADroppedLabel(t *testing.T) {
+	result, err := planEnumFiles(t, "plan_enum_keep_test", `('new', 'paid', 'shipped')`, map[string]string{
+		"order_status.sql": `CREATE TYPE order_status AS ENUM ('new', 'shipped', 'delivered');`,
+		"orders.sql":       ordersTableFile,
+	})
+	require.NoError(t, err)
+	require.False(t, result.NoChanges)
+	require.Len(t, result.Changes, 1)
+	changes := result.Changes[0].TableChanges
+	require.Len(t, changes, 1, "the added label is the only change")
+	assert.Equal(t, "ALTER TYPE public.order_status ADD VALUE 'delivered'", changes[0].DDL)
+	assert.Equal(t, []engine.LintViolation{{
+		Table:    "order_status",
+		Linter:   "enum_label_kept",
+		Severity: "warning",
+		Message:  `PostgreSQL cannot drop an enum label, so label 'paid' stays on enum type "public"."order_status", and rows can still hold it. Remove it from any code that still writes it`,
+	}}, result.LintViolations)
+}
+
+// A types file whose only difference from the live type is a dropped label
+// plans no change, and the warning still says the label stays, so the plan
+// does not read as if the file matched the type.
+func TestEnginePlanEnumTypeFileOnlyDroppingALabelWarns(t *testing.T) {
+	result, err := planEnumFiles(t, "plan_enum_keep_only_test", `('new', 'paid', 'shipped')`, map[string]string{
+		"order_status.sql": `CREATE TYPE order_status AS ENUM ('new', 'shipped');`,
+		"orders.sql":       ordersTableFile,
+	})
+	require.NoError(t, err)
+	assert.True(t, result.NoChanges, "a dropped label plans no change, got %+v", result.Changes)
+	require.Len(t, result.LintViolations, 1)
+	assert.Equal(t, "enum_label_kept", result.LintViolations[0].Linter)
+	assert.Contains(t, result.LintViolations[0].Message, "label 'paid' stays on enum type")
+}
+
 // An engine role that is not a member of the type's owner cannot add a
 // label, so the plan blocks every label addition and names the grant that
 // fixes it, rather than offer steps the apply would refuse.
@@ -431,14 +469,14 @@ func TestEnginePlanEnumTypeFileRefusals(t *testing.T) {
 		reason   string
 	}{
 		{
-			name:     "dropped label",
-			database: "plan_enum_drop_test",
+			name:     "replaced label",
+			database: "plan_enum_replace_test",
 			setup:    ordersTable(`('new', 'paid', 'shipped')`),
 			files: map[string]string{
-				"order_status.sql": `CREATE TYPE order_status AS ENUM ('new', 'shipped', 'delivered');`,
+				"order_status.sql": `CREATE TYPE order_status AS ENUM ('new', 'settled', 'shipped');`,
 				"orders.sql":       ordersTableFile,
 			},
-			reason: "enum type public.order_status carries ('paid'), which the file no longer lists",
+			reason: "enum type public.order_status carries 'paid', which the file no longer lists, and the file lists 'settled' in its place",
 		},
 		{
 			name:     "reordered labels",

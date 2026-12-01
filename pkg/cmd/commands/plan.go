@@ -668,12 +668,17 @@ func combinePlanWork(groups []planWork) planSummary {
 // writeChangesBody writes one plan's changes, unsafe warnings, lint, and
 // summary.
 func writeChangesBody(result *apitypes.PlanResponse, isApply bool) {
-	// The exempt-table disclosure renders on both branches: a clean result is
-	// exactly where a reader needs to tell an exempted live table from one the
-	// plan simply found declared.
+	// The lint findings and the exempt-table disclosure render on both
+	// branches: a clean result is exactly where a reader needs to tell an
+	// exempted live table from one the plan simply found declared.
 	w := collectPlanWork(result)
 	if w.empty() {
 		templates.WriteNoChanges()
+		// A plan with nothing to run can still carry a finding, such as an
+		// enum label the file dropped that stays on the type.
+		if lint := result.LintNonErrors(); len(lint) > 0 {
+			templates.WriteLintViolations(lint)
+		}
 		templates.WriteExemptTables(result.ExemptTables)
 		templates.WriteUnmatchedDropTables(shownUnmatchedDropTables(result))
 		return
