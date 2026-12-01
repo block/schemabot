@@ -57,14 +57,14 @@ func isClosed(ch <-chan struct{}) bool {
 	}
 }
 
-func noUnsettledApplies(context.Context) (int, error) { return 0, nil }
+func noLiveWork(context.Context) (liveWork, error) { return liveWork{}, nil }
 
-// A runtime that served no request for the idle timeout and holds no
-// unsettled apply stops, and a request that reaches it afterwards is refused
+// A runtime that served no request for the idle timeout and has no live
+// work stops, and a request that reaches it afterwards is refused
 // with the way to start it again rather than served by a stopping runtime.
 func TestWatchIdleStopsAnUnusedRuntime(t *testing.T) {
 	clock, gate := newIdleTest(t)
-	idle := watchIdle(t.Context(), gate, noUnsettledApplies, idleTestTimeout, idleTestInterval, discardLogger())
+	idle := watchIdle(t.Context(), gate, noLiveWork, idleTestTimeout, idleTestInterval, discardLogger())
 
 	assert.Never(t, func() bool { return isClosed(idle) }, idleTestQuiet, idleTestInterval, "a runtime used within the idle timeout stays up")
 	clock.Advance(idleTestTimeout)
@@ -79,38 +79,51 @@ func TestWatchIdleStopsAnUnusedRuntime(t *testing.T) {
 	assert.Contains(t, rec.Body.String(), "the local runtime stopped after being idle; run the command again to start it")
 }
 
-// An apply that is running, waiting, or stopped keeps the runtime up however
-// long it goes unused, and the runtime stops once the apply settles.
-func TestWatchIdleKeepsARuntimeWithAnUnsettledApply(t *testing.T) {
-	clock, gate := newIdleTest(t)
-	var unsettledCount atomic.Int64
-	unsettledCount.Store(1)
-	var checks atomic.Int64
-	unsettled := func(context.Context) (int, error) {
-		checks.Add(1)
-		return int(unsettledCount.Load()), nil
+// Each kind of live work keeps the runtime up however long it goes unused,
+// and the runtime stops once that work ends: an apply that is running,
+// waiting, or stopped; an operation still copying under an apply that already
+// failed; and a drive this process has in flight.
+func TestWatchIdleKeepsARuntimeWithLiveWork(t *testing.T) {
+	for name, work := range map[string]liveWork{
+		"unsettled apply":       {unsettledApplies: 1},
+		"operation in progress": {operations: 1},
+		"drive in flight":       {drives: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			clock, gate := newIdleTest(t)
+			var working atomic.Bool
+			working.Store(true)
+			var checks atomic.Int64
+			live := func(context.Context) (liveWork, error) {
+				checks.Add(1)
+				if working.Load() {
+					return work, nil
+				}
+				return liveWork{}, nil
+			}
+			clock.Advance(idleTestTimeout)
+			idle := watchIdle(t.Context(), gate, live, idleTestTimeout, idleTestInterval, discardLogger())
+
+			require.Eventually(t, func() bool { return checks.Load() >= 3 }, idleTestDeadline, idleTestInterval)
+			assert.False(t, isClosed(idle), "live work keeps the runtime up")
+
+			working.Store(false)
+			require.Eventually(t, func() bool { return isClosed(idle) }, idleTestDeadline, idleTestInterval)
+		})
 	}
-	clock.Advance(idleTestTimeout)
-	idle := watchIdle(t.Context(), gate, unsettled, idleTestTimeout, idleTestInterval, discardLogger())
-
-	require.Eventually(t, func() bool { return checks.Load() >= 3 }, idleTestDeadline, idleTestInterval)
-	assert.False(t, isClosed(idle), "an unsettled apply keeps the runtime up")
-
-	unsettledCount.Store(0)
-	require.Eventually(t, func() bool { return isClosed(idle) }, idleTestDeadline, idleTestInterval)
 }
 
-// A runtime that cannot read its applies stays up, since it cannot tell
-// whether stopping would leave one without its driver.
-func TestWatchIdleKeepsARuntimeThatCannotReadItsApplies(t *testing.T) {
+// A runtime that cannot read its work stays up, since it cannot tell whether
+// stopping would leave an apply without its driver.
+func TestWatchIdleKeepsARuntimeThatCannotReadItsWork(t *testing.T) {
 	clock, gate := newIdleTest(t)
 	var checks atomic.Int64
-	unsettled := func(context.Context) (int, error) {
+	live := func(context.Context) (liveWork, error) {
 		checks.Add(1)
-		return 0, errors.New("storage unavailable")
+		return liveWork{}, errors.New("storage unavailable")
 	}
 	clock.Advance(idleTestTimeout)
-	idle := watchIdle(t.Context(), gate, unsettled, idleTestTimeout, idleTestInterval, discardLogger())
+	idle := watchIdle(t.Context(), gate, live, idleTestTimeout, idleTestInterval, discardLogger())
 
 	require.Eventually(t, func() bool { return checks.Load() >= 3 }, idleTestDeadline, idleTestInterval)
 	assert.False(t, isClosed(idle), "a failed read keeps the runtime up")
@@ -122,7 +135,7 @@ func TestWatchIdleCountsFromTheLastRequestToFinish(t *testing.T) {
 	clock, gate := newIdleTest(t)
 	require.True(t, gate.begin())
 	clock.Advance(idleTestTimeout)
-	idle := watchIdle(t.Context(), gate, noUnsettledApplies, idleTestTimeout, idleTestInterval, discardLogger())
+	idle := watchIdle(t.Context(), gate, noLiveWork, idleTestTimeout, idleTestInterval, discardLogger())
 
 	assert.Never(t, func() bool { return isClosed(idle) }, idleTestQuiet, idleTestInterval, "a request in flight keeps the runtime up")
 	gate.end()
@@ -131,22 +144,22 @@ func TestWatchIdleCountsFromTheLastRequestToFinish(t *testing.T) {
 	require.Eventually(t, func() bool { return isClosed(idle) }, idleTestDeadline, idleTestInterval)
 }
 
-// A request that arrives while the runtime reads its applies keeps it up,
+// A request that arrives while the runtime reads its work keeps it up,
 // since that request may have started an apply the read did not see.
 func TestWatchIdleKeepsARuntimeThatTookARequestDuringTheCheck(t *testing.T) {
 	clock, gate := newIdleTest(t)
 	var checks atomic.Int64
-	unsettled := func(context.Context) (int, error) {
+	live := func(context.Context) (liveWork, error) {
 		if checks.Add(1) == 1 && assert.True(t, gate.begin(), "the gate is open while the runtime checks") {
 			gate.end()
 		}
-		return 0, nil
+		return liveWork{}, nil
 	}
 	clock.Advance(idleTestTimeout)
-	idle := watchIdle(t.Context(), gate, unsettled, idleTestTimeout, idleTestInterval, discardLogger())
+	idle := watchIdle(t.Context(), gate, live, idleTestTimeout, idleTestInterval, discardLogger())
 
 	assert.Never(t, func() bool { return isClosed(idle) }, idleTestQuiet, idleTestInterval, "the request during the check restarts the idle timeout")
-	assert.Equal(t, int64(1), checks.Load(), "the runtime reads its applies only once the idle timeout passes again")
+	assert.Equal(t, int64(1), checks.Load(), "the runtime reads its work only once the idle timeout passes again")
 	clock.Advance(idleTestTimeout)
 	require.Eventually(t, func() bool { return isClosed(idle) }, idleTestDeadline, idleTestInterval)
 }

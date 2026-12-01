@@ -150,14 +150,7 @@ func RunLocal(ctx context.Context, config api.ServerConfig, local LocalOptions, 
 	}
 	var idle <-chan struct{}
 	if gate != nil {
-		unsettled := func(ctx context.Context) (int, error) {
-			applies, err := srv.svc.Storage().Applies().GetUnsettled(ctx)
-			if err != nil {
-				return 0, fmt.Errorf("read unsettled applies: %w", err)
-			}
-			return len(applies), nil
-		}
-		idle = watchIdle(runtimeCtx, gate, unsettled, local.IdleTimeout, localIdleCheckInterval, o.logger)
+		idle = watchIdle(runtimeCtx, gate, func(ctx context.Context) (liveWork, error) { return readLiveWork(ctx, srv.svc) }, local.IdleTimeout, localIdleCheckInterval, o.logger)
 	}
 	select {
 	case <-ctx.Done():

@@ -4049,3 +4049,14 @@ func scanApplyOperationInto(s scanner) (*storage.ApplyOperation, error) {
 	}
 	return &ad, nil
 }
+
+// CountInProgress counts the operations operationInProgressPredicate
+// matches, across every apply.
+func (s *applyOperationStore) CountInProgress(ctx context.Context) (int, error) {
+	inProgress, args := operationInProgressPredicate(s.dialect, "op")
+	var count int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM apply_operations op WHERE `+inProgress, args...).Scan(&count); err != nil {
+		return 0, fmt.Errorf("count in-progress apply operations: %w", err)
+	}
+	return count, nil
+}

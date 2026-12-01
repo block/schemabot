@@ -2,10 +2,13 @@ package serve
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/block/schemabot/pkg/api"
 )
 
 // localIdleCheckInterval is how often an idle-stopping local runtime checks
@@ -83,12 +86,41 @@ func (g *idleGate) closeIfQuietSince(since time.Time) bool {
 	return true
 }
 
+// liveWork is what keeps an idle local runtime up: drives this process is
+// running, applies that are not settled, and operations still in progress
+// under any apply, including one whose parent already failed.
+type liveWork struct {
+	drives           int64
+	unsettledApplies int
+	operations       int
+}
+
+func (w liveWork) any() bool {
+	return w.drives > 0 || w.unsettledApplies > 0 || w.operations > 0
+}
+
+// readLiveWork reads the work that keeps svc's runtime up.
+func readLiveWork(ctx context.Context, svc *api.Service) (liveWork, error) {
+	work := liveWork{drives: svc.DrivesInFlight()}
+	applies, err := svc.Storage().Applies().GetUnsettled(ctx)
+	if err != nil {
+		return liveWork{}, fmt.Errorf("read unsettled applies: %w", err)
+	}
+	work.unsettledApplies = len(applies)
+	operations, err := svc.Storage().ApplyOperations().CountInProgress(ctx)
+	if err != nil {
+		return liveWork{}, fmt.Errorf("count in-progress operations: %w", err)
+	}
+	work.operations = operations
+	return work, nil
+}
+
 // watchIdle closes gate and signals the returned channel once the runtime has
-// served no request for timeout and holds no unsettled apply. An apply that
-// is running, waiting, or stopped keeps the runtime up, and so does a failure
-// to read the applies, so an idle stop never leaves an apply without the
-// runtime that drives it. unsettled reports how many applies are unsettled.
-func watchIdle(ctx context.Context, gate *idleGate, unsettled func(context.Context) (int, error), timeout, interval time.Duration, logger *slog.Logger) <-chan struct{} {
+// served no request for timeout and has no live work. A drive in flight, an
+// apply that is running, waiting, or stopped, and an operation still in
+// progress each keep the runtime up, and so does a failure to read them, so
+// an idle stop never leaves work without the runtime that drives it.
+func watchIdle(ctx context.Context, gate *idleGate, live func(context.Context) (liveWork, error), timeout, interval time.Duration, logger *slog.Logger) <-chan struct{} {
 	idle := make(chan struct{})
 	go func() {
 		ticker := time.NewTicker(interval)
@@ -108,20 +140,21 @@ func watchIdle(ctx context.Context, gate *idleGate, unsettled func(context.Conte
 				logger.Debug("local runtime served a request recently; it stays up", "last_request", since)
 				continue
 			}
-			count, err := unsettled(ctx)
+			work, err := live(ctx)
 			if err != nil {
-				logger.Warn("local runtime could not read its applies, so it stays up rather than stop for being idle", "error", err)
+				logger.Warn("local runtime could not read its work, so it stays up rather than stop for being idle", "error", err)
 				continue
 			}
-			if count > 0 {
-				logger.Debug("local runtime holds an unsettled apply; it stays up", "unsettled_applies", count)
+			if work.any() {
+				logger.Debug("local runtime has live work; it stays up",
+					"drives_in_flight", work.drives, "unsettled_applies", work.unsettledApplies, "operations_in_progress", work.operations)
 				continue
 			}
 			if !gate.closeIfQuietSince(since) {
-				logger.Debug("local runtime took a request while checking its applies; it stays up")
+				logger.Debug("local runtime took a request while checking its work; it stays up")
 				continue
 			}
-			logger.Info("local runtime stopping: it served no request for the idle timeout and holds no unsettled apply; the next command starts it again", "idle_timeout", timeout, "last_request", since)
+			logger.Info("local runtime stopping: it served no request for the idle timeout and has no live work; the next command starts it again", "idle_timeout", timeout, "last_request", since)
 			close(idle)
 			return
 		}
