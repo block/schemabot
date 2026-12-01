@@ -11,6 +11,21 @@ import "github.com/block/schemabot/pkg/state"
 // always follows a sentence that says to fix the failure first.
 const NewApplyRunsWhatRemains = "plans again from the live schema and runs only what is not applied yet"
 
+// RollbackFailedLeftInPlace says what a failed rollback left behind. Every
+// surface that reports a failed rollback opens its recovery with it.
+const RollbackFailedLeftInPlace = "The rollback did not finish, so part of the change it was undoing is still in place."
+
+// RollbackFailedRecovery says how to finish undoing a change after its
+// rollback failed. The rollback left part of the change in place, and once
+// any of its tables completed it is the latest completed schema change, so a
+// second rollback of the same apply is refused. An apply from schema files
+// that describe the wanted schema always finishes the undo, so that is the
+// one step it names. Each sentence is its own line, so a terminal shows it
+// without wrapping.
+const RollbackFailedRecovery = RollbackFailedLeftInPlace + "\n" +
+	"Fix the issue above, then make the schema files describe the schema you want and apply them.\n" +
+	"That apply " + NewApplyRunsWhatRemains + "."
+
 // RetryLabel introduces the command that retries a failed apply. It says that
 // the new apply plans again and contains only the remaining work, which is
 // what decides whether the operator retries or investigates first.

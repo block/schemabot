@@ -927,6 +927,59 @@ GET /api/progress/apply/apply-example-42
 The completed task supplies the DDL evidence; the PR URL supplies the review
 context.
 
+`options` lists the options the apply was submitted with, each set to
+`"true"`: `defer_cutover`, `defer_deploy`, `skip_revert`, `allow_unsafe`, and
+`rollback`, which marks an apply that rolls back an earlier one. It is
+omitted when none was set. A failed apply with `rollback` set left part of the
+change it was undoing in place, so the CLI names it as a failed rollback and
+gives the steps that finish the undo instead of a new apply:
+
+```sh
+schemabot status apply-example-91
+```
+
+Output excerpt:
+
+```text
+┌──────────────────────────────────┐
+│  Apply ID:     apply-example-91  │
+│  Database:     orders            │
+│  Environment:  staging           │
+│  State:        Rollback failed   │
+└──────────────────────────────────┘
+
+  lock wait timeout exceeded
+
+To recover: The rollback did not finish, so part of the change it was undoing is still in place.
+Fix the issue above, then make the schema files describe the schema you want and apply them.
+That apply plans again from the live schema and runs only what is not applied yet.
+```
+
+<details>
+<summary>API equivalent</summary>
+
+```http
+GET /api/progress/apply/apply-example-91
+```
+
+```json
+{
+  "apply_id": "apply-example-91",
+  "state": "failed",
+  "database": "orders",
+  "environment": "staging",
+  "error_message": "lock wait timeout exceeded",
+  "options": {"rollback": "true"},
+  "tables": [{
+    "table_name": "orders",
+    "ddl": "ALTER TABLE `orders` DROP INDEX `idx_created_at`",
+    "status": "failed"
+  }]
+}
+```
+
+</details>
+
 ### Watch a change live
 
 ```sh

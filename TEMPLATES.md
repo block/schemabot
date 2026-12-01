@@ -900,6 +900,37 @@ schemabot apply -e staging
 </details>
 
 <details>
+<summary><a name="mysql-plan-collation-tie"></a><strong>MySQL Plan (Collation Tie)</strong></summary>
+
+
+## Schema Change Plan — Staging
+
+**Database**: `testapp` | **Type**: `MySQL` | **Schema Name**: `testapp`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+```sql
+ALTER TABLE `orders` ADD COLUMN `gift_note` varchar(255) NULL;
+```
+
+💡 **Lint Warnings**: 1 advisory finding
+1. `customers`: Column `email` in table `customers` uses collation `utf8mb4_bin`; inconsistent across schema (collations in use: `utf8mb4_bin`, `utf8mb4_general_ci`) — comparing columns with different collations of the same charset fails with ERROR 1267 (Illegal mix of collations)
+   `customers` and `invoices` use `utf8mb4_bin`; `orders` and `shipments` use `utf8mb4_general_ci`
+   *Pick one canonical collation for column `email` across all tables*
+
+📋 **Plan**: **1** table to alter
+
+
+---
+
+▶️ **To apply**, comment:
+```
+schemabot apply -e staging
+```
+
+</details>
+
+<details>
 <summary><a name="mysql-plan-new-primary-key-issue"></a><strong>MySQL Plan (New Primary Key Issue)</strong></summary>
 
 
@@ -9046,6 +9077,34 @@ ALTER TABLE `users` DROP INDEX `idx_email`;
 ```
 
 </details>
+
+</details>
+
+<details>
+<summary><a name="summary-rollback-failed"></a><strong>Summary: Rollback Failed</strong></summary>
+
+
+## ❌ Rollback Failed — Staging
+
+<!-- schemabot:offer-support-channel -->
+**Database**: `testapp` | **Apply ID**: `apply-a1b2c3d4e5f6` | **Duration**: 8m
+
+*Applied by @jackjackbits at 2026-03-15 14:22:00 UTC*
+
+> ❌ **Error:** Lock wait timeout exceeded; try restarting transaction
+
+**`users`** — Failed
+```sql
+ALTER TABLE `users` DROP INDEX `idx_email`;
+```
+
+
+---
+
+The rollback did not finish, so part of the change it was undoing is still in place. Once the failure above is resolved, make this PR's schema files describe the schema you want and add or toggle a `# nonce` comment line in the database's `schemabot.yaml` so the directory is still planned. Push, then run:
+```
+schemabot apply -e staging
+```
 
 </details>
 

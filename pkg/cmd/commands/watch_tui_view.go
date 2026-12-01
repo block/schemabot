@@ -178,7 +178,7 @@ func (m WatchModel) progressSections() (string, string) {
 			errStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("9"))
 			f.WriteString(errStyle.Render("Error: "+m.errorMsg) + "\n\n")
 		}
-		f.WriteString(templates.FormatApplyFailed())
+		f.WriteString(templates.FormatApplyFailed(m.rollback))
 		f.WriteString("\n")
 		m.writeLeftConstraints(&f, false)
 	case state.IsState(m.state, state.Apply.Cancelled):
