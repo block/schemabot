@@ -263,6 +263,12 @@ A change that rewrites every row, such as a volatile default like
 `clock_timestamp()`, narrowing a `varchar`, or changing a `numeric` scale,
 needs a full copy of the table. SchemaBot refuses it at any size.
 
+A type change to a type that bounds its values, such as `varchar(4)`,
+`numeric(6,2)`, or `integer` from `bigint`, also fails on any existing value
+the new type cannot hold. The refusal names the column and the new type, and
+gives a query that lists those rows. Change them so they fit before you make
+the change another way.
+
 A catalog-only change still takes a lock for a moment: `ACCESS EXCLUSIVE` on
 the table, or `SHARE ROW EXCLUSIVE` on both tables for a `NOT VALID` foreign
 key. So it runs under the same `lock_timeout` and retries as any other change.

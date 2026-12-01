@@ -18,8 +18,6 @@ import (
 // partition key — render through dependentObjectCauses, which lists
 // those objects, so they are not here.
 var plannerRefusalClauses = map[planner.Reason]string{
-	planner.ReasonNotNullWithoutDefault: "it adds a NOT NULL column with no default to a table that holds rows, which PostgreSQL refuses because every existing row would hold NULL; " +
-		"give the column a default, or add it without NOT NULL, fill every row, then declare NOT NULL in a later change, which SchemaBot runs online",
 	planner.ReasonReplicaIdentity: "it drops the index, key, or column the table's replica identity uses, which makes every UPDATE and DELETE on the table fail while a publication publishes them; " +
 		"point the table's replica identity at another index outside SchemaBot with ALTER TABLE ... REPLICA IDENTITY",
 	planner.ReasonCascadingDrop: "it drops with CASCADE, which also drops the views, policies, and foreign keys that depend on what it drops, none of which the plan shows; " +
@@ -32,12 +30,31 @@ var plannerRefusalClauses = map[planner.Reason]string{
 // reason whose decision carries what the clause names. A column-limit
 // decision names the tables at the limit, the altered table or its
 // partitions and inheritance children, and how many column numbers are left,
-// so the clause points the operator at the tables to rebuild.
+// so the clause points the operator at the tables to rebuild. A
+// not-null-without-default decision names the column it adds, and the
+// domain when the column's type is what makes it NOT NULL.
 var plannerRefusalClauseFuncs = map[planner.Reason]func(planner.Decision) string{
+	planner.ReasonNotNullWithoutDefault: notNullWithoutDefaultClause,
 	planner.ReasonColumnLimit: func(d planner.Decision) string {
 		return "it adds a column to " + planner.ColumnLimitSubject(d.ColumnLimit) +
 			", and a dropped column keeps its number until its table is rebuilt; " + columnLimitFix(d.ColumnLimit)
 	},
+}
+
+// notNullWithoutDefaultClause says which column the statement adds NOT NULL
+// with nothing to fill it, and the way to add it instead. A column whose
+// domain makes it NOT NULL cannot be added nullable, so its way is the
+// domain's base type, in pg-sprite's words.
+func notNullWithoutDefaultClause(d planner.Decision) string {
+	column := "a NOT NULL column"
+	if d.Column != "" {
+		column = "NOT NULL column " + quoteName(d.Column)
+	}
+	cause := "it adds " + column + " with no default to a table that holds rows, which PostgreSQL refuses because every existing row would hold NULL; "
+	if d.NotNullFromType != "" {
+		return cause + planner.NotNullFromTypeHelp(d.NotNullFromType)
+	}
+	return cause + "give the column a default, or add it without NOT NULL, fill every row, then declare NOT NULL in a later change, which SchemaBot runs online"
 }
 
 // columnLimitNoneFree is the state pg-sprite's column-limit help ends with

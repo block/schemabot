@@ -749,7 +749,7 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser) ([]engine.Ta
 	verdicts := make([]stepVerdict, len(report.Statements))
 	var unrecognized []unrecognizedPlannerVocabulary
 	for i, statement := range report.Statements {
-		verdicts[i] = executionVerdict(report.FormatVersion, report.ServerVersion, statement, report.Table)
+		verdicts[i] = executionVerdict(report.FormatVersion, report.ServerVersion, statement, report.Schema, report.Table)
 		if verdicts[i].unrecognized != nil {
 			unrecognized = append(unrecognized, *verdicts[i].unrecognized)
 		}
@@ -1659,7 +1659,7 @@ func singleLine(s string) string {
 // guidance code the planner added after the mapping was written — still renders a blocked placeholder,
 // and is reported on the verdict so the caller can log it with the
 // identifiers this function does not have.
-func executionVerdict(formatVersion int, serverVersion string, statement pgplan.Statement, table string) stepVerdict {
+func executionVerdict(formatVersion int, serverVersion string, statement pgplan.Statement, schema, table string) stepVerdict {
 	if formatVersion != pgplan.FormatVersion {
 		return stepVerdict{
 			mode:         engine.ExecutionModeBlocked,
@@ -1690,7 +1690,7 @@ func executionVerdict(formatVersion int, serverVersion string, statement pgplan.
 	switch statement.Disposition {
 	case router.DispositionUnavailable:
 		if statement.Backend == router.BackendCopyAndSwap {
-			return blocked(copyAndSwapRefusalReason(table, statement.Decisions))
+			return blocked(copyAndSwapRefusalReason(schema, table, statement))
 		}
 		return blocked(fmt.Sprintf("statement for table %s requires an execution path SchemaBot's PostgreSQL support does not provide yet", quoteName(table)))
 	case router.DispositionRewriteRequired:
@@ -1741,7 +1741,7 @@ func executionVerdict(formatVersion int, serverVersion string, statement pgplan.
 		// statement is blocked in SchemaBot's words rather than reported as
 		// vocabulary that moved.
 		if statement.Backend == router.BackendCopyAndSwap {
-			return blocked(copyAndSwapRefusalReason(table, statement.Decisions))
+			return blocked(copyAndSwapRefusalReason(schema, table, statement))
 		}
 		// Execute on anything but the native route with native steps is a
 		// route or backend this build does not run, or a plan with nothing
@@ -2032,14 +2032,46 @@ func droppedForeignKey(statement pgplan.Statement) string {
 // can run. Whether the planning library has that route open or not, SchemaBot
 // does not drive it, so both read the same and name the two ways forward. A
 // stored generated column has no batched alternative, since only PostgreSQL
-// writes its values, so it gets its own sentence.
-func copyAndSwapRefusalReason(table string, decisions []planner.Decision) string {
-	if slices.ContainsFunc(decisions, func(d planner.Decision) bool { return d.Reason == planner.ReasonGeneratedStored }) {
+// writes its values, so it gets its own sentence. A type change to a type
+// that bounds its values fails on any live value the type cannot hold, by
+// whatever path it runs, so those values come first.
+func copyAndSwapRefusalReason(schema, table string, statement pgplan.Statement) string {
+	if slices.ContainsFunc(statement.Decisions, func(d planner.Decision) bool { return d.Reason == planner.ReasonGeneratedStored }) {
 		return fmt.Sprintf("statement for table %s adds a stored generated column, which computes every row while a lock blocks reads and writes, and SchemaBot's PostgreSQL support does not run that yet; "+
 			"add the column outside SchemaBot through a separately reviewed process, then plan again", quoteName(table))
 	}
+	if fit, ok := statementTypeFit(schema, table, statement); ok {
+		return detailWithFinder(
+			fmt.Sprintf("statement for table %s changes column %s to %s, which fails on any existing value %s cannot hold", quoteName(table), quoteName(fit.Column), fit.Type, fit.Type),
+			fit.Finder,
+			"; change those values so they fit, then reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot, since SchemaBot's PostgreSQL support does not run a full copy of the table yet")
+	}
 	return fmt.Sprintf("statement for table %s: the change needs a full copy of the table, which SchemaBot's PostgreSQL support does not run yet; "+
 		"reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot", quoteName(table))
+}
+
+// statementTypeFit reads the bound a type change puts on the column's live
+// values, from the type the plan recorded for the column before the change.
+// A statement whose type change holds every live value, or that changes no
+// type, has none.
+func statementTypeFit(schema, table string, st pgplan.Statement) (pgstatement.RowCheck, bool) {
+	for _, d := range st.Decisions {
+		if d.LiveType == "" {
+			continue
+		}
+		fit, ok, err := pgstatement.StepTypeFit(pgstatement.RowTable{Schema: schema, Table: table}, st.SQL, d.LiveType, violatingRowsLimit)
+		if err != nil {
+			slog.Warn("type change is not one statement; its refusal names no values that do not fit",
+				"schema", schema, "table", table, "error", err)
+			return pgstatement.RowCheck{}, false
+		}
+		if !ok {
+			slog.Debug("type change bounds no live value; its refusal names the full copy only",
+				"schema", schema, "table", table, "live_type", d.LiveType)
+		}
+		return fit, ok
+	}
+	return pgstatement.RowCheck{}, false
 }
 
 // generatedExpressionRefusalReason renders the planner's refusal of a changed
