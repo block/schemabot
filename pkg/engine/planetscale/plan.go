@@ -158,7 +158,9 @@ func (e *Engine) Plan(ctx context.Context, req *engine.PlanRequest) (*engine.Pla
 		return nil, err
 	}
 
-	// Collect results in deterministic keyspace order, deduplicating lint violations.
+	// Collect results in deterministic keyspace order, deduplicating lint
+	// violations within each keyspace. A finding in one keyspace never stands
+	// for the same finding in another: each names the keyspace it was raised in.
 	var changes []engine.SchemaChange
 	var lintViolations []engine.LintViolation
 	seenLint := make(map[string]bool)
@@ -168,7 +170,8 @@ func (e *Engine) Plan(ctx context.Context, req *engine.PlanRequest) (*engine.Pla
 			continue
 		}
 		for _, v := range r.violations {
-			key := v.Table + "\x00" + v.Message
+			v.Namespace = ks
+			key := v.Namespace + "\x00" + v.Table + "\x00" + v.Message
 			if !seenLint[key] {
 				seenLint[key] = true
 				lintViolations = append(lintViolations, v)

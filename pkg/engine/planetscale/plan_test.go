@@ -89,6 +89,10 @@ func TestPlan_ReportsKeyspaceLintViolations(t *testing.T) {
 		// is error severity, so they disclose it as an unsafe change instead
 		// and the advice reaches the reader through the API response.
 		Suggestion: `Change column "id" to a supported column type ("BIGINT", "BINARY", "VARBINARY")`,
+		// The linter's structured facts about the finding, carried as strings.
+		Context: map[string]string{"current_type": "int"},
+		// The keyspace the finding was raised in.
+		Namespace: "commerce",
 	}}, result.LintViolations)
 }
 
@@ -119,6 +123,32 @@ func TestPlan_ReportsLintViolationsOfEveryStatement(t *testing.T) {
 	}
 	// Spirit does not fix the order of findings within a statement.
 	assert.ElementsMatch(t, []string{"orders", "refunds", "invoices"}, tables)
+}
+
+// Two keyspaces that each define a table of the same name with the same
+// defect each keep their own finding, named by its keyspace, rather than the
+// second being taken for a repeat of the first.
+func TestPlan_KeepsIdenticalFindingsOfDifferentKeyspacesApart(t *testing.T) {
+	e := NewWithClient(slog.New(slog.NewTextHandler(os.Stdout, nil)),
+		func(_, _ string) (psclient.PSClient, error) { return &emptyMainBranchClient{}, nil })
+	orders := "CREATE TABLE `orders` (\n  `id` int NOT NULL AUTO_INCREMENT,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;"
+	result, err := e.Plan(t.Context(), &engine.PlanRequest{
+		Database: "commerce",
+		SchemaFiles: schema.SchemaFiles{
+			"commerce": &schema.Namespace{Files: map[string]string{"orders.sql": orders}},
+			"billing":  &schema.Namespace{Files: map[string]string{"orders.sql": orders}},
+		},
+		Credentials: &engine.Credentials{Metadata: map[string]string{"organization": "org", "token_name": "tn", "token_value": "tv"}},
+	})
+	require.NoError(t, err)
+
+	var namespaces []string
+	for _, v := range result.LintViolations {
+		assert.Equal(t, "orders", v.Table)
+		assert.Equal(t, `Primary key column "id" has type "int"`, v.Message)
+		namespaces = append(namespaces, v.Namespace)
+	}
+	assert.ElementsMatch(t, []string{"commerce", "billing"}, namespaces)
 }
 
 // gatedVSchemaClient serves an empty main branch whose VSchema reads are

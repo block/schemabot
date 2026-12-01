@@ -28,6 +28,7 @@ import (
 type LintViolationData struct {
 	Message    string
 	Table      string
+	Column     string
 	LinterName string
 	CanAutoFix bool
 	// Suggestion is what the linter advises changing, empty when it offers
@@ -43,6 +44,37 @@ type LintViolationData struct {
 	// too wide to name reads as coverage ("3 of 12 targets"). Zero when
 	// Targets is empty.
 	TotalTargets int
+	// Context holds the linter's structured facts about the finding, which
+	// is how the section recognizes the findings of a cross-table tie.
+	Context map[string]string
+	// Namespace is the MySQL schema, Vitess keyspace, or Postgres schema the
+	// finding was raised in, set when the plan covers more than one.
+	Namespace string
+	// TieValues lists, for a finding that stands for a whole cross-table tie,
+	// each value the column takes with the tables that take it. The section
+	// sets it when it folds a tie; it is empty otherwise.
+	TieValues []presentation.LintTieValue
+}
+
+// foldLintTies folds each cross-table tie into its first finding, so a column
+// split evenly between collations or types is one finding that names every
+// table, not one finding per table.
+func foldLintTies(warnings []LintViolationData) []LintViolationData {
+	return presentation.FoldLintTies(warnings,
+		func(w LintViolationData) presentation.LintTieFacts {
+			return presentation.LintTieFacts{
+				Linter:    w.LinterName,
+				Table:     w.Table,
+				Column:    w.Column,
+				Context:   w.Context,
+				Namespace: w.Namespace,
+				Scope:     fmt.Sprintf("%d:%s", w.TotalTargets, strings.Join(w.Targets, ",")),
+			}
+		},
+		func(w LintViolationData, values []presentation.LintTieValue) LintViolationData {
+			w.TieValues = values
+			return w
+		})
 }
 
 // UnsafeChangeData represents a destructive schema change for template rendering.
@@ -4132,6 +4164,7 @@ const unsafeFindingsFoldThreshold = lintWarningsFoldThreshold
 // so a reader or an agent can cite a finding by a number nothing else in the
 // section shares.
 func writeLintViolations(sb *strings.Builder, warnings []LintViolationData) {
+	warnings = foldLintTies(warnings)
 	writeLintSection(sb, warnings, len(warnings), "")
 }
 
@@ -4146,6 +4179,7 @@ func writeLintViolationsWithin(sb *strings.Builder, warnings []LintViolationData
 	if len(warnings) == 0 {
 		return
 	}
+	warnings = foldLintTies(warnings)
 	render := func(shown int) string {
 		var section strings.Builder
 		writeLintSection(&section, warnings, shown, listAll)
@@ -4357,6 +4391,9 @@ func writeLintLine(sb *strings.Builder, list *lintList, table string, w LintViol
 		fmt.Fprintf(sb, "%s%s\n", marker, message)
 	}
 	indent := strings.Repeat(" ", len(marker))
+	if len(w.TieValues) > 0 {
+		fmt.Fprintf(sb, "%s%s\n", indent, presentation.LintTieSentence(w.TieValues, inlineCode))
+	}
 	// The linter's own advice, indented into the list item so it reads as part
 	// of the finding rather than as another one. A finding SchemaBot will not
 	// fix for you is only actionable with it.
@@ -4419,9 +4456,12 @@ func targetLint(drift *DeploymentDriftData) []LintViolationData {
 				merged = append(merged, LintViolationData{
 					Message:    f.Message,
 					Table:      f.Table,
+					Column:     f.Column,
 					LinterName: f.LinterName,
 					CanAutoFix: f.CanAutoFix,
 					Suggestion: f.Suggestion,
+					Context:    f.Context,
+					Namespace:  f.Namespace,
 				})
 				raisers = append(raisers, nil)
 				i = len(merged) - 1
@@ -4469,7 +4509,7 @@ func raisedByEveryTargetWithWork(groups []DeploymentPlanGroup, raisers []string)
 }
 
 func sameLintFinding(a, b LintViolationData) bool {
-	return a.Table == b.Table && a.Message == b.Message
+	return a.Namespace == b.Namespace && a.Table == b.Table && a.Message == b.Message
 }
 
 // groupLintWarningsByTable groups warnings by table in first-appearance order,

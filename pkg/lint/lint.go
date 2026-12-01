@@ -80,6 +80,11 @@ type Result struct {
 	// says what to change, which is what an operator reading a finding they
 	// cannot auto-fix actually needs.
 	Suggestion string
+	// Context holds the linter's structured facts about the finding, keyed by
+	// the linter's own names, so a surface can read them instead of parsing
+	// the message. A list value is joined with commas. Nil when it reports
+	// none.
+	Context map[string]string
 }
 
 // LintStatements analyzes DDL statements for lint issues and unsafe changes.
@@ -279,7 +284,30 @@ func (l *Linter) convertViolation(v spiritlint.Violation) Result {
 		Severity:   severity,
 		IsUnsafe:   isUnsafe,
 		Suggestion: suggestion,
+		Context:    FindingContext(v.Context),
 	}
+}
+
+// FindingContext converts a Spirit violation's context to strings, so it can
+// cross the API and gRPC boundaries as a plain map. A list of strings is
+// joined with commas, which no value Spirit lists (a type or a collation
+// name) contains. Nil when the violation carries no context.
+func FindingContext(context map[string]any) map[string]string {
+	if len(context) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(context))
+	for key, value := range context {
+		switch v := value.(type) {
+		case string:
+			out[key] = v
+		case []string:
+			out[key] = strings.Join(v, ",")
+		default:
+			out[key] = fmt.Sprint(v)
+		}
+	}
+	return out
 }
 
 // ToEngineWarnings converts lint Results to engine.LintViolation format.
@@ -293,6 +321,7 @@ func ToEngineWarnings(results []Result) []engine.LintViolation {
 			Message:    r.Message,
 			Severity:   r.Severity,
 			Suggestion: r.Suggestion,
+			Context:    r.Context,
 		}
 	}
 	return warnings
