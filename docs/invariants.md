@@ -798,8 +798,10 @@ retry would spend the GitHub requests the bound exists to cap.
 apply owes a PR whose head moved past the commit its check names (`pkg/webhook/handler.go`),
 the plan that settles the rows a database left on earlier commits under an old type, and removes
 those it left in an environment it no longer has, which no later plan would store again (`settleLeftBehindChecks` in
-`pkg/webhook/pull_request.go`), and the durable delivery retry that re-runs a plan refused by the
-GitHub quota reserve once the quota resets (`pkg/webhook/durable_dispatch.go`).
+`pkg/webhook/pull_request.go`), the durable delivery retry that re-runs a plan refused by the
+GitHub quota reserve once the quota resets (`pkg/webhook/durable_dispatch.go`), and the merge gate
+request that publishes a completed apply's outcome on every environment's aggregate of the PR that
+ran it, retried until it lands (`pkg/webhook/merge_gate_originating.go`).
 A concurrent stale publication can leave an obsolete blocker without arming these retries;
 that case requires another fold ([publication concurrency](check-runs.md#publication-concurrency)).
 

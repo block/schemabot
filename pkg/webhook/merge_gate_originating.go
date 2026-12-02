@@ -1,0 +1,131 @@
+package webhook
+
+import (
+	"context"
+	"fmt"
+	"strconv"
+
+	"github.com/block/schemabot/pkg/state"
+	"github.com/block/schemabot/pkg/storage"
+)
+
+// publishOriginatingApplyOutcome publishes the apply's outcome on the PR that
+// ran it, from the merge gate request, so the outcome reaches every
+// environment's aggregate Check Run under the request's retry budget.
+//
+// The apply's terminal check refresh does the same work, but on the pod that
+// finished the apply, with a fold that reports no error and a re-fold timer
+// that lives in that pod's memory. A pod that stops between storing the
+// apply's result and folding a later environment's aggregate leaves that
+// aggregate waiting on a prerequisite that has already passed, and nothing
+// else re-folds it until someone comments or pushes. This path closes that
+// gap: a fold that fails here fails the request, and the request retries.
+//
+// Every write is safe to repeat. The stored check write lands only while the
+// apply still owns the row and it is still in progress, so whichever of this
+// path and the terminal refresh runs second changes nothing. The fold rewrites
+// each aggregate from stored check state. When this path is the one that
+// stored the outcome, it also runs the re-plan the terminal refresh would have
+// owed the PR, since the terminal refresh then finds nothing left to do.
+//
+// A request from an apply that ran outside a PR has no originating PR, and
+// returns nil.
+func (h *Handler) publishOriginatingApplyOutcome(ctx context.Context, req *storage.MergeGateRequest) error {
+	if req.ChangeKey == "" {
+		h.logger.Debug("merge gate request has no originating PR; no apply outcome to publish on a PR",
+			"apply_id", req.ApplyIdentifier, "environment", req.Environment,
+			"database_type", req.DatabaseType, "database", req.DatabaseName)
+		return nil
+	}
+	pr, err := strconv.Atoi(req.ChangeKey)
+	if err != nil || pr <= 0 {
+		// No retry can parse the key, so retrying would only re-run the
+		// sibling fan-out until the request ran out of attempts.
+		h.logger.Error("merge gate request names an originating change that is not a PR number; the originating PR's aggregate Check Runs are not refreshed from this request",
+			"apply_id", req.ApplyIdentifier, "repo", req.Repository, "origin_change", req.ChangeKey,
+			"environment", req.Environment, "database_type", req.DatabaseType,
+			"database", req.DatabaseName, "error", err)
+		return nil
+	}
+
+	apply, err := h.service.Storage().Applies().Get(ctx, req.ApplyID)
+	if err != nil {
+		return fmt.Errorf("load apply %s to publish its outcome on %s#%d: %w", req.ApplyIdentifier, req.Repository, pr, err)
+	}
+	if apply == nil {
+		h.logger.Warn("merge gate request's apply no longer exists; the originating PR's aggregate Check Runs are not refreshed from this request",
+			"apply_id", req.ApplyIdentifier, "repo", req.Repository, "pr", pr,
+			"environment", req.Environment, "database_type", req.DatabaseType,
+			"database", req.DatabaseName)
+		return nil
+	}
+	if !state.IsTerminalApplyState(apply.State) {
+		h.logger.Warn("merge gate request's apply is not terminal; its own lifecycle publishes its outcome",
+			apply.LogAttrs()...)
+		return nil
+	}
+
+	check, err := h.service.Storage().Checks().Get(ctx, apply.Repository, apply.PullRequest, apply.Environment, apply.DatabaseType, apply.Database)
+	if err != nil {
+		return fmt.Errorf("load stored check state for apply %s on %s#%d: %w", apply.ApplyIdentifier, apply.Repository, apply.PullRequest, err)
+	}
+	if check == nil {
+		// The PR closed and its stored check state was removed, so no
+		// aggregate is left to gate on this result.
+		h.logger.Info("merge gate found no stored check state for the originating PR; nothing to publish",
+			apply.LogAttrs()...)
+		return nil
+	}
+
+	stored, err := h.updateCheckRecordForApplyResult(ctx, apply.Repository, apply.PullRequest, apply)
+	if err != nil {
+		return fmt.Errorf("store outcome of apply %s on %s#%d: %w", apply.ApplyIdentifier, apply.Repository, apply.PullRequest, err)
+	}
+
+	installationID := apply.InstallationID
+	if installationID == 0 {
+		installationID, err = h.resolveRepoWebhookInstallation(ctx, apply.Repository)
+		if err != nil {
+			return fmt.Errorf("resolve installation to publish outcome of apply %s on %s#%d: %w", apply.ApplyIdentifier, apply.Repository, apply.PullRequest, err)
+		}
+	}
+	prCtx, cancel, client, err := h.commandBootstrap(ctx, apply.Repository, installationID)
+	defer cancel()
+	if err != nil {
+		return fmt.Errorf("bootstrap GitHub client to publish outcome of apply %s on %s#%d: %w", apply.ApplyIdentifier, apply.Repository, apply.PullRequest, err)
+	}
+
+	// Read the head once, uncached, and use it both as the commit the
+	// aggregates publish on and as the currency check the fold starts from
+	// (MG-11). A failed read is retried with the request rather than falling
+	// back to the apply's commit.
+	prInfo, err := client.FetchPullRequestNoCache(prCtx, apply.Repository, apply.PullRequest)
+	if err != nil {
+		return fmt.Errorf("read head of %s#%d to publish outcome of apply %s: %w", apply.Repository, apply.PullRequest, apply.ApplyIdentifier, err)
+	}
+	if stored {
+		check, err = h.service.Storage().Checks().Get(prCtx, apply.Repository, apply.PullRequest, apply.Environment, apply.DatabaseType, apply.Database)
+		if err != nil {
+			return fmt.Errorf("reload stored check state for apply %s on %s#%d: %w", apply.ApplyIdentifier, apply.Repository, apply.PullRequest, err)
+		}
+		if check == nil {
+			h.logger.Info("merge gate found the originating PR's stored check state removed after storing the apply's outcome; nothing to publish",
+				apply.LogAttrs()...)
+			return nil
+		}
+	}
+	sha := aggregatePublishSHA(check, prInfo)
+	foldCtx := publishHeadCtx(withApplyOutcomePublication(prCtx), apply, prInfo)
+	followUp, err := h.updateAggregateCheckOnce(foldCtx, client, apply.Repository, apply.PullRequest, sha)
+	h.applyAggregateFoldFollowUp(foldCtx, client, apply.Repository, apply.PullRequest, sha, followUp)
+	if err != nil {
+		return fmt.Errorf("update aggregate Check Runs on %s#%d@%s for apply %s: %w", apply.Repository, apply.PullRequest, sha, apply.ApplyIdentifier, err)
+	}
+	h.logger.Info("merge gate published the apply's outcome on every environment's aggregate Check Run of the originating PR",
+		append(apply.LogAttrs(), "head_sha", sha, "stored_outcome", stored)...)
+
+	if stored {
+		h.replanAfterTerminalApply(apply, check, prInfo)
+	}
+	return nil
+}

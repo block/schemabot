@@ -1042,7 +1042,8 @@ const summaryReconcileBatch = 25
 // still records as undelivered: a summary with no recorded comment, and stored
 // check state still in progress. A GitHub Check Run write that fails after
 // stored check state completed is not visible to this scan; its retry is the
-// aggregate fold's bounded re-fold.
+// aggregate fold's bounded re-fold and, for a completed apply, the merge gate
+// request, which publishes the outcome on the PR that ran it.
 func (h *Handler) ReconcileTerminalApplyOutcomes(ctx context.Context) {
 	h.ReconcileMissingSummaryComments(ctx)
 	h.ReconcileTerminalApplyChecks(ctx)
