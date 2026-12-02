@@ -1080,8 +1080,13 @@ func TestDurableIssueCommentDriverFinalAttemptPostsOneCutoverFailure(t *testing.
 
 	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
 
-	failure := <-store.failed
-	require.Nil(t, failure.retryAfter)
+	select {
+	case failure := <-store.failed:
+		require.Nil(t, failure.retryAfter, "the final attempt is terminal")
+	default:
+		require.FailNow(t, "expected the final cutover attempt to be marked failed")
+	}
+	require.Empty(t, store.completed)
 	body := requireComment(t, comments, "terminal cutover failure")
 	require.Contains(t, body, "Cutover Failed")
 	require.NotContains(t, body, "apply lookup failed")
