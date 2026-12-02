@@ -1480,7 +1480,7 @@ lock (`ClaimNext`, `RecordRetry` and `Settle`,
 
 ## Control operations (CO)
 
-Full doctrine: [grpc-control-edge-cases.md](grpc-control-edge-cases.md) and the Control
+Full doctrine: [grpc-control-edge-cases.md](design/grpc-control-edge-cases.md) and the Control
 Operations section of [AGENTS.md](../AGENTS.md).
 
 ### CO-1: Durable before acknowledged
@@ -1623,7 +1623,7 @@ Data-plane RPCs identify work by the operation's `external_id`, while every user
 (logs, comments, checks, CLI, HTTP) uses the string `apply_identifier`. Sending the user-facing ID
 to a data plane is a routing bug, and the internal numeric row ID appears on no surface at all.
 *Enforced:* the remote apply ID invariant
-([grpc-control-edge-cases.md](grpc-control-edge-cases.md)); ID resolution at the API boundary
+([grpc-control-edge-cases.md](design/grpc-control-edge-cases.md)); ID resolution at the API boundary
 (`pkg/api/control_handlers.go`); and the local client's resolution of a control request's apply
 identifier within its own database and environment scope (`resolveControlApply` and
 `activeTaskForControlApply`, `pkg/tern/local_control.go`).

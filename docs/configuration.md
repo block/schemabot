@@ -171,6 +171,28 @@ host: orders.cluster-abc.us-west-2.rds.amazonaws.com
 dbname: orders
 ```
 
+### Rotating target credentials
+
+When the server starts, it checks every MySQL and PostgreSQL target it can
+list from its configuration. It connects with the target's credentials, runs
+`SELECT 1`, and logs and counts each failure
+(`schemabot.target.probe.total`), so a rotated password or a revoked login
+shows up at deploy time rather than at the next schema change. A passing check
+proves only that the credentials log in, not that they hold the grants a plan
+or apply needs.
+
+After that:
+
+- **A `dsn_from` target picks up rotated credentials on its own.** SchemaBot
+  assembles its DSN on every request and replaces the cached connection when
+  the DSN changes. When the database rejects the credentials, it retries the
+  request once on a fresh connection.
+- **A `dsn` target keeps the credentials it started with.** Restart the server
+  after rotating them.
+
+[Target credential self-heal](design/target-credential-self-heal.md) records
+the design.
+
 ### Per-target schema overrides
 
 Static `target_resolver.targets` entries require exact lowercase engine types
