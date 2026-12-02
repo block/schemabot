@@ -24,6 +24,10 @@ var plannerRefusalClauses = map[planner.Reason]string{
 		"drop each dependent object as its own change, and remove CASCADE",
 	planner.ReasonUnsupportedOperation: "it uses an operation SchemaBot's PostgreSQL support has no safe way to run; " +
 		"make the change outside SchemaBot through a separately reviewed process",
+	planner.ReasonTablespaceNotFound: "it sets a partitioned table's tablespace to one the server does not have, which PostgreSQL refuses; " +
+		"create the tablespace, or name one that exists",
+	planner.ReasonTablespaceCreateDenied: "it sets a partitioned table's tablespace to one the connected role holds no CREATE privilege on, which PostgreSQL refuses; " +
+		"grant CREATE on the tablespace to the role, or name the database's default tablespace, which needs no grant",
 }
 
 // plannerRefusalClauseFuncs holds the clause for each refusing planner
