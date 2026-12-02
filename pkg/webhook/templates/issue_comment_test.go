@@ -417,3 +417,36 @@ func TestRenderRevertCommandAccepted(t *testing.T) {
 	assert.Contains(t, rendered, "@alice")
 	assert.Contains(t, rendered, "SchemaBot will undo this schema change")
 }
+
+// A handled revert or skip-revert command offers a retry only while the
+// schema change is still in its revert window, and the retry carries the
+// deployment's tenant.
+func TestRenderRevertWindowCommandAlreadyHandled(t *testing.T) {
+	t.Run("revert did not take effect, still in the revert window, tenanted deployment", func(t *testing.T) {
+		rendered := RenderRevertCommandAlreadyHandled(RevertWindowCommandAlreadyHandledData{
+			ApplyID:        "apply_abc123",
+			Environment:    "staging",
+			RequestedBy:    "alice",
+			Tenant:         "alpha",
+			ApplyState:     "revert_window",
+			InRevertWindow: true,
+		})
+		assert.Contains(t, rendered, "## Revert Already Handled")
+		assert.Contains(t, rendered, "@alice")
+		assert.Contains(t, rendered, "comment `schemabot revert apply_abc123 -e staging --tenant alpha`", "the retry carries the tenant flag the deployment requires")
+	})
+
+	t.Run("skip-revert ran, schema change ended", func(t *testing.T) {
+		rendered := RenderSkipRevertCommandAlreadyHandled(RevertWindowCommandAlreadyHandledData{
+			ApplyID:     "apply_abc123",
+			Environment: "staging",
+			Ran:         true,
+			ApplyState:  "completed",
+			Terminal:    true,
+		})
+		assert.Contains(t, rendered, "## Skip-Revert Already Handled")
+		assert.Contains(t, rendered, "SchemaBot already handled this skip-revert command, and the skip-revert ran. The schema change is now `completed`; the PR progress comment shows how it ended.")
+		assert.NotContains(t, rendered, "schemabot skip-revert", "a skip-revert that ran needs no retry")
+		assert.NotContains(t, rendered, "Requested by")
+	})
+}

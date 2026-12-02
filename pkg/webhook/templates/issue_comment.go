@@ -350,6 +350,66 @@ func RenderRevertCommandAccepted(data RevertCommandAcceptedData) string {
 	return body
 }
 
+// RevertWindowCommandAlreadyHandledData contains data for the answer to a
+// revert or skip-revert command SchemaBot already ran.
+type RevertWindowCommandAlreadyHandledData struct {
+	ApplyID     string
+	Environment string
+	RequestedBy string
+	// Tenant is the deployment's tenant, which a retry command must carry.
+	Tenant string
+	// Ran is true when the command's request was carried out, and false when
+	// it did not take effect.
+	Ran bool
+	// ApplyState is the apply's state when the command was answered, and
+	// Terminal and InRevertWindow describe it.
+	ApplyState     string
+	Terminal       bool
+	InRevertWindow bool
+}
+
+// RenderRevertCommandAlreadyHandled renders the answer to a revert command
+// SchemaBot already handled, such as a comment GitHub delivered again.
+func RenderRevertCommandAlreadyHandled(data RevertWindowCommandAlreadyHandledData) string {
+	return renderRevertWindowCommandAlreadyHandled("Revert", "revert", data)
+}
+
+// RenderSkipRevertCommandAlreadyHandled renders the answer to a skip-revert
+// command SchemaBot already handled, such as a comment GitHub delivered again.
+func RenderSkipRevertCommandAlreadyHandled(data RevertWindowCommandAlreadyHandledData) string {
+	return renderRevertWindowCommandAlreadyHandled("Skip-Revert", "skip-revert", data)
+}
+
+// renderRevertWindowCommandAlreadyHandled renders the answer to a handled
+// revert-window command. It says what is true of the schema change now, and
+// offers a retry only while its revert window is still open.
+func renderRevertWindowCommandAlreadyHandled(title, command string, data RevertWindowCommandAlreadyHandledData) string {
+	body := fmt.Sprintf("## %s Already Handled\n\n", title) +
+		fmt.Sprintf("**Apply**: `%s`\n", data.ApplyID) +
+		fmt.Sprintf("**Environment**: `%s`\n", data.Environment)
+	if data.RequestedBy != "" {
+		body += fmt.Sprintf("**Requested by**: @%s\n", data.RequestedBy)
+	}
+	return body + "\n" + revertWindowAlreadyHandledStatusLine(command, data) + "\n"
+}
+
+// revertWindowAlreadyHandledStatusLine is the one case of a handled
+// revert-window command that applies to the schema change as it stands.
+func revertWindowAlreadyHandledStatusLine(command string, data RevertWindowCommandAlreadyHandledData) string {
+	handled := fmt.Sprintf("SchemaBot already handled this %s command, and the %s", command, command)
+	switch {
+	case data.Ran && data.Terminal:
+		return fmt.Sprintf("%s ran. The schema change is now `%s`; the PR progress comment shows how it ended.", handled, data.ApplyState)
+	case data.Ran:
+		return handled + " ran. The PR progress comment shows where the schema change is now."
+	case data.InRevertWindow:
+		retry := TenantCommand("schemabot "+command+" "+data.ApplyID, data.Environment, data.Tenant)
+		return fmt.Sprintf("%s did not take effect. The schema change is still in its revert window. To try again, comment `%s`.", handled, retry)
+	default:
+		return fmt.Sprintf("%s did not take effect. The schema change is now `%s`; the PR progress comment shows where it is.", handled, data.ApplyState)
+	}
+}
+
 // PreviewCommentStartCommandAccepted renders a sample start command
 // acknowledgement comment.
 func PreviewCommentStartCommandAccepted() string {
