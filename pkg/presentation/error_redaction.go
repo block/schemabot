@@ -200,17 +200,19 @@ var quotedValues = []quotedValue{
 		closers: []*regexp.Regexp{regexp.MustCompile(`' for key\b`)},
 	},
 	{
+		// The PostgreSQL detail of an exclusion constraint violation names a
+		// second row after the first: the existing row the new one conflicts
+		// with, and its key values. It runs before the Key shape so that
+		// whichever row's value imitates the text between them, both values
+		// are redacted.
+		open:    regexp.MustCompile(`(?s)\bconflicts with existing key \(.*?\)=\(`),
+		closers: []*regexp.Regexp{regexp.MustCompile(`\)`)},
+	},
+	{
 		// The PostgreSQL detail of a unique or foreign key violation quotes
 		// the row's key columns, which can be expressions, and their values.
 		open:    regexp.MustCompile(`(?s)\bKey \(.*?\)=\(`),
 		closers: []*regexp.Regexp{regexp.MustCompile(`\) (?:already exists|is duplicated|is not present in table|is still referenced from table|conflicts with existing key)`)},
-	},
-	{
-		// The PostgreSQL detail of an exclusion constraint violation names a
-		// second row after the first: the existing row the new one conflicts
-		// with, and its key values.
-		open:    regexp.MustCompile(`(?s)\bconflicts with existing key \(.*?\)=\(`),
-		closers: []*regexp.Regexp{regexp.MustCompile(`\)`)},
 	},
 	{
 		// The PostgreSQL detail of a NOT NULL or CHECK violation quotes

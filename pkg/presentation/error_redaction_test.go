@@ -108,6 +108,16 @@ func TestRedactRowValues(t *testing.T) {
 			want: "conflicting key value violates exclusion constraint \"no_overlap\" DETAIL: Key (room, during)=([value redacted]) conflicts with existing key (room, during)=([value redacted]).",
 		},
 		{
+			name: "PostgreSQL exclusion conflict whose existing row imitates the separator",
+			in:   "Key (c)=(new) conflicts with existing key (c)=(zz) conflicts with existing key leak).",
+			want: "Key (c)=([value redacted]) conflicts with existing key (c)=([value redacted]).",
+		},
+		{
+			name: "PostgreSQL exclusion conflict whose new row imitates the separator",
+			in:   "Key (c)=(a) conflicts with existing key (c)=(x) conflicts with existing key (c)=(old).",
+			want: "Key (c)=([value redacted]) conflicts with existing key (c)=([value redacted]).",
+		},
+		{
 			name: "PostgreSQL row no partition accepts",
 			in:   "no partition of relation \"events\" found for row DETAIL: Partition key of the failing row contains (id) = (5).",
 			want: "no partition of relation \"events\" found for row DETAIL: Partition key of the failing row contains (id) = ([value redacted]).",
