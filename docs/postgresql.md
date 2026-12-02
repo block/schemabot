@@ -511,7 +511,9 @@ all.
 | `DROP INDEX` | Remove the index's `CREATE INDEX` from the file, and remove the `DROP INDEX` |
 | A data change, such as `INSERT` | Remove it, and load the data outside SchemaBot |
 | `GRANT` | Remove it, and grant privileges outside SchemaBot |
-| A function, trigger, view, materialized view, domain, sequence, statistics object, rule, extension, schema, a type other than an enum, or a comment on anything but a policy | Remove it, and manage the object outside SchemaBot. A policy comment stays, as in [Row-level security](#row-level-security) |
+| `CREATE EXTENSION` | Install the extension on the database outside SchemaBot, in `public` or a schema on the database's `search_path`, and remove the statement. Tables can then use its types. See [Extension schemas](#extension-schemas) |
+| `CREATE SCHEMA` | Create the schema on the database outside SchemaBot, and remove the statement |
+| A function, trigger, view, materialized view, domain, sequence, statistics object, rule, a type other than an enum, or a comment on anything but a policy | Remove it, and manage the object outside SchemaBot. A policy comment stays, as in [Row-level security](#row-level-security) |
 
 To drop a table, delete its file. See
 [Tables with no schema file](#tables-with-no-schema-file).
@@ -909,6 +911,8 @@ they would break the table. The plan comment names the fix:
 | Retypes or drops a column that a publication names in a column list or row filter | Take the column out of the publication with `ALTER PUBLICATION ... SET TABLE` outside SchemaBot, then plan again. For a retype, put it back once the change has run. Until then, a publication whose column list named the column does not send it, and one whose row filter named it sends the rows the filter held back. |
 | Adds a column to a table that has used all 1,600 of PostgreSQL's column numbers | A dropped column keeps its number until its table is rebuilt. Copy the table, or the partition or inheritance child the plan names, into a new one, and put the copy in its place. If the table has numbers left, add no more columns than that. |
 | Retypes or drops a column in a partition key | PostgreSQL never allows it. Create a new partitioned table with the new key and move the rows into it. |
+| Sets a partitioned table's tablespace to one the server does not have | Create the tablespace, or name one that exists. |
+| Sets a partitioned table's tablespace to one the connected role cannot create in | Grant `CREATE` on the tablespace to the role, or name the database's default tablespace, which needs no grant. |
 | Uses an operation with no safe path, such as an `EXCLUDE` constraint | Make the change outside SchemaBot. |
 
 When a plan is blocked:

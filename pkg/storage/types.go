@@ -2754,7 +2754,11 @@ func (r *ApplyControlRequest) PendingForControlCommand(commandID string) (bool, 
 // the latest command to reach a pending request is what lets every command it
 // answered find the request settled once it settles (SettledByControlCommand),
 // since a recorded command also answers each earlier one from its origin. A
-// command with no order against the recorded one leaves it in place.
+// command with no order against the recorded one, such as one from another
+// origin or one that does not parse as a NewControlCommandID id, leaves it in
+// place and is not recorded: once the request settles, a re-send of that
+// command re-arms it. A request answers only one such command, so a producer
+// of unordered ids cannot rely on its joiners being recorded.
 func (r *ApplyControlRequest) JoinedByControlCommand(commandID string) (bool, error) {
 	if r == nil || commandID == "" || r.Status != ControlRequestPending {
 		return false, nil

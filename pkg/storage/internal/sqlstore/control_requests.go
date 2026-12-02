@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 
 	"github.com/block/schemabot/pkg/namedlock"
 	"github.com/block/schemabot/pkg/state"
@@ -210,12 +211,29 @@ func markResumed(ctx context.Context, tx *rebindTx, req *storage.ApplyControlReq
 // the row lock requestPending holds, when it is the latest command to reach the
 // request (ApplyControlRequest.JoinedByControlCommand). Once the request
 // settles, a re-send of the joining command then finds it settled instead of
-// re-arming it, as a re-send of the command that created it does. It returns
-// the request as it now stands.
-func (s *controlRequestStore) recordJoiningCommand(ctx context.Context, tx *rebindTx, pending *storage.ApplyControlRequest, commandID string) (*storage.ApplyControlRequest, error) {
+// re-arming it, as a re-send of the command that created it does. A command
+// that asks for other operations than the pending request is bound to is not
+// joining it: the caller refuses that command (a cutover for another operation
+// of the apply), so recording it would later answer its re-send with an
+// outcome it never had. It returns the request as it now stands.
+func (s *controlRequestStore) recordJoiningCommand(ctx context.Context, tx *rebindTx, pending, req *storage.ApplyControlRequest, commandID string) (*storage.ApplyControlRequest, error) {
 	if commandID == "" {
 		// A request that names no command, such as one from the CLI, has
 		// nothing to record; the pending request answers it as it stands.
+		return pending, nil
+	}
+	pendingFor, err := pending.CutoverOperationIDs()
+	if err != nil {
+		return nil, fmt.Errorf("read the operations of pending control request for apply %d operation %s: %w", pending.ApplyID, pending.Operation, err)
+	}
+	requestedFor, err := req.CutoverOperationIDs()
+	if err != nil {
+		return nil, fmt.Errorf("read the operations command %s asks for on apply %d operation %s: %w", commandID, req.ApplyID, req.Operation, err)
+	}
+	if !slices.Equal(pendingFor, requestedFor) {
+		slog.DebugContext(ctx, "command asks for other operations than the pending control request; not recording it, since the caller refuses it",
+			"apply_id", pending.ApplyID, "operation", pending.Operation, "command_id", commandID,
+			"pending_for_operations", pendingFor, "requested_for_operations", requestedFor)
 		return pending, nil
 	}
 	record, err := pending.JoinedByControlCommand(commandID)
@@ -223,8 +241,15 @@ func (s *controlRequestStore) recordJoiningCommand(ctx context.Context, tx *rebi
 		return nil, fmt.Errorf("read the command of pending control request for apply %d operation %s: %w", pending.ApplyID, pending.Operation, err)
 	}
 	if !record {
-		slog.DebugContext(ctx, "pending control request already carries this command or a later one; leaving its command as it is",
-			"apply_id", pending.ApplyID, "operation", pending.Operation, "command_id", commandID)
+		recorded, err := pending.ControlCommandID()
+		if err != nil {
+			return nil, fmt.Errorf("read the command of pending control request for apply %d operation %s: %w", pending.ApplyID, pending.Operation, err)
+		}
+		// The recorded command is this one, a later one from the same
+		// origin, or one with no order against it (JoinedByControlCommand).
+		// Only the first two answer this command once the request settles.
+		slog.DebugContext(ctx, "pending control request keeps its recorded command; the joining command is the same, earlier, or has no order against it",
+			"apply_id", pending.ApplyID, "operation", pending.Operation, "command_id", commandID, "recorded_command_id", recorded)
 		return pending, nil
 	}
 	metadata, err := storage.WithControlCommandID(pending.Metadata, commandID)
@@ -315,7 +340,7 @@ func (s *controlRequestStore) requestPending(ctx context.Context, req *storage.A
 		return nil, false, err
 	}
 	if existing != nil && existing.Status == storage.ControlRequestPending {
-		joined, err := s.recordJoiningCommand(ctx, tx, existing, commandID)
+		joined, err := s.recordJoiningCommand(ctx, tx, existing, req, commandID)
 		if err != nil {
 			return nil, false, err
 		}

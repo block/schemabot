@@ -592,7 +592,11 @@ func TestControlRequests(t *testing.T, h Harness) {
 		assert.True(t, alreadyPending)
 		assert.Equal(t, "7.1002", recordedCommand(delayed), "a delayed earlier command does not replace the later one")
 
-		require.NoError(t, store.ControlRequests().FailPending(ctx, applyID, storage.ControlOperationRevert, "engine refused the revert"))
+		// The driver settles the request it read before the join, at that
+		// revision: recording a joiner does not move the fence it settles by.
+		settled, err := store.ControlRequests().SettlePendingRevision(ctx, first, storage.ControlRequestFailed, "engine refused the revert")
+		require.NoError(t, err)
+		require.True(t, settled, "joining a pending request keeps the revision the driver settles against")
 
 		for _, commandID := range []string{"7.1002", "7.1001"} {
 			resent, alreadyPending := send(commandID)
@@ -606,6 +610,54 @@ func TestControlRequests(t *testing.T, h Harness) {
 		assert.Equal(t, storage.ControlRequestPending, next.Status, "a new command re-arms the request")
 		assert.Equal(t, first.Revision+1, next.Revision)
 		assert.Equal(t, "7.1003", recordedCommand(next))
+	})
+
+	// RequestPendingCommand_DoesNotRecordACommandForOtherOperations verifies a
+	// command for other operations than the pending cutover is bound to is not
+	// recorded on it. The caller refuses that command, so once the pending
+	// cutover settles, a re-send of it re-arms the request for its own
+	// operations rather than reading the other cutover's outcome as its own.
+	t.Run("RequestPendingCommand_DoesNotRecordACommandForOtherOperations", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+
+		applyID := createControlRequestApply(t, store, "control_other_ops_command_db", "apply_control_other_ops_command")
+		send := func(commandID string, operationID int64) (*storage.ApplyControlRequest, bool) {
+			t.Helper()
+			binding, err := storage.CutoverRequestSetMetadata([]int64{operationID})
+			require.NoError(t, err)
+			metadata, err := storage.WithControlCommandID(binding, commandID)
+			require.NoError(t, err)
+			req, alreadyPending, err := store.ControlRequests().RequestPendingCommand(ctx, &storage.ApplyControlRequest{
+				ApplyID:     applyID,
+				Operation:   storage.ControlOperationCutover,
+				Status:      storage.ControlRequestPending,
+				RequestedBy: "octocat",
+				Metadata:    metadata,
+			})
+			require.NoError(t, err)
+			require.NotNil(t, req)
+			return req, alreadyPending
+		}
+
+		first, alreadyPending := send("7.1001", 11)
+		require.False(t, alreadyPending)
+
+		other, alreadyPending := send("7.1002", 12)
+		assert.True(t, alreadyPending, "the store returns the pending request for the caller to refuse")
+		commandID, err := other.ControlCommandID()
+		require.NoError(t, err)
+		assert.Equal(t, "7.1001", commandID, "a command for other operations is not recorded on the pending request")
+
+		require.NoError(t, store.ControlRequests().CompletePending(ctx, applyID, storage.ControlOperationCutover))
+
+		resent, alreadyPending := send("7.1002", 12)
+		assert.False(t, alreadyPending)
+		assert.Equal(t, storage.ControlRequestPending, resent.Status, "the refused command's re-send re-arms the request for its own operations")
+		assert.Equal(t, first.Revision+1, resent.Revision)
+		boundTo, err := resent.CutoverOperationIDs()
+		require.NoError(t, err)
+		assert.Equal(t, []int64{12}, boundTo)
 	})
 
 	// RequestPending_KeepsTheRecordedCommandWhenReArmed verifies a re-arm that
