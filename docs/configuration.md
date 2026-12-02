@@ -198,9 +198,11 @@ On a `target_resolver` server, two more checks help with a rotation:
   schema, planning, or diffing), SchemaBot resolves the target again and
   retries the read once on a fresh connection. If the target cannot be resolved
   again, or the retry is rejected too, it stops retrying reads on that target
-  for 30 seconds. Applies, resumes, and control commands are never retried: a
-  credential failure there is returned as is, so rerun the command once the
-  credentials are fixed.
+  for 30 seconds. The pause only skips the retry: every request still
+  assembles the `dsn_from` DSN first, so a corrected secret takes effect on the
+  next request, even before the 30 seconds are up. Applies, resumes, and
+  control commands are never retried: a credential failure there is returned
+  as is, so rerun the command once the credentials are fixed.
 
 [Target credential self-heal](design/target-credential-self-heal.md) records
 the design.
