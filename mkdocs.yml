@@ -83,6 +83,8 @@ nav:
       - apply-lifecycle.md
       - direct-execution.md
       - freeze.md
+      - locks.md
+      - rollback.md
       - pending-drops.md
       - throttle.md
       - storage-schema.md
@@ -170,6 +172,13 @@ extra:
       Hold new schema changes in an environment during a code freeze or an
       incident, and let an urgent change through with a second person's
       approval.
+    locks.md: >-
+      When SchemaBot holds a database lock for a pull request, when the lock
+      ends on its own, and when to release one yourself.
+    rollback.md: >-
+      Undo an apply from a pull request that hasn't merged, or reverse a
+      merged change with a new pull request, and what a rollback can't
+      restore.
     pending-drops.md: >-
       An opt-in quarantine for MySQL that renames a dropped table instead of
       destroying it, so it can be restored until a retention period ends.
