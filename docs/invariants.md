@@ -318,8 +318,9 @@ webhook inbox: dispatch and reconciliation in `pkg/webhook/durable_dispatch.go` 
 
 Error text SchemaBot did not author (dial failures, DSN fragments, hostnames, engine output) is
 never rendered into PR or check markdown as it arrived. Before reaching either surface it has
-control and bidi-format characters stripped, connection details redacted, and its length clamped,
-and it is escaped so it cannot inject markup or break out of the structure holding it. A message
+control and bidi-format characters stripped, connection details and the row values it quotes
+redacted, and its length clamped, and it is escaped so it cannot inject markup or break out of
+the structure holding it. A message
 that sanitizes away to nothing is never published as an empty one: a Check Run summary falls back
 to a fixed line, since a Check Run has to carry some summary, while a comment simply omits the
 error block rather than rendering an empty quote.
@@ -331,7 +332,8 @@ makes it hold: the callers that pass an error through to a comment do not indivi
 be careful. The unredacted error goes to the server log next to the repo, PR, environment,
 database, and command, so nothing is lost for triage. Inbound webhook payloads are size-bounded
 before decode. *Enforced:* the comment and table-cell sanitizers and the error-detail
-escaper (`errorDetailMarkdown`) in `pkg/webhook/templates/common.go`, applied by the error renderers themselves
+escaper (`errorDetailMarkdown`) in `pkg/webhook/templates/common.go`, over the redaction they
+share (`RedactError` and `RedactRowValues` in `pkg/presentation/error_redaction.go`), applied by the error renderers themselves
 (`pkg/webhook/templates/errors.go`); the code fences sized past any backtick run in their
 content, DDL fences drawing on a budget shared across the comment, and the code span that holds
 an identifier read from the PR's schema files, its `schemabot.yaml`, or a command's `-d` flag —

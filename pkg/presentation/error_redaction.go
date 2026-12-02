@@ -103,15 +103,16 @@ var grpcStatusPrefixRe = regexp.MustCompile(`rpc error: code = [A-Za-z]+ desc = 
 // RedactError makes an untrusted engine or task error safe to show on any
 // operator surface: it normalizes line endings, strips control and format
 // characters (including bidi overrides usable for visual spoofing), drops gRPC
-// status prefixes, redacts connection details that leak credentials,
-// identifiers, or internal infrastructure, trims surrounding whitespace, and
-// clamps the length to limit runes. The raw error remains available
+// status prefixes, redacts row values the error quotes and connection details
+// that leak credentials, identifiers, or internal infrastructure, trims
+// surrounding whitespace, and clamps the length to limit runes. The raw error remains available
 // server-side in the apply logs, so nothing is lost for triage.
 func RedactError(msg string, limit int) string {
 	msg = strings.ReplaceAll(msg, "\r\n", "\n")
 	msg = strings.ReplaceAll(msg, "\r", "\n")
 	msg = StripControlText(msg)
 	msg = grpcStatusPrefixRe.ReplaceAllString(msg, "")
+	msg = RedactRowValues(msg)
 	msg = RedactConnectionDetails(msg)
 	msg = strings.TrimSpace(msg)
 	if runes := []rune(msg); len(runes) > limit {
@@ -124,6 +125,10 @@ func RedactError(msg string, limit int) string {
 // sensitive text.
 const RedactionMarker = "[endpoint redacted]"
 
+// RowValueMarker is the placeholder RedactRowValues substitutes for a row
+// value an error or log line quotes.
+const RowValueMarker = "[value redacted]"
+
 // TrimPartialRedactionMarker removes an incomplete redaction marker left
 // dangling at the end of a clamped message, so truncation can never turn a
 // redaction back into text that looks like a partially leaked value.
@@ -133,9 +138,71 @@ func TrimPartialRedactionMarker(msg string) string {
 		return msg
 	}
 	tail := msg[i:]
-	if len(tail) < len(RedactionMarker) && strings.HasPrefix(RedactionMarker, tail) {
-		return msg[:i]
+	for _, marker := range []string{RedactionMarker, RowValueMarker} {
+		if len(tail) < len(marker) && strings.HasPrefix(marker, tail) {
+			return msg[:i]
+		}
 	}
+	return msg
+}
+
+// sqlLiteral matches one SQL literal as an engine writes a row value into a
+// condition: a quoted string, a string or hex literal behind a character set
+// introducer such as _binary, a bare hex literal, or a number.
+const sqlLiteral = `"(?:[^"\\]|\\.)*"` +
+	`|'(?:[^'\\]|\\.)*'` +
+	`|_[A-Za-z0-9]+[[:space:]]*(?:0x[0-9A-Fa-f]*|[xX]'[0-9A-Fa-f]*'|'(?:[^'\\]|\\.)*')` +
+	`|0x[0-9A-Fa-f]+` +
+	`|[-+]?[0-9]+(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?`
+
+var (
+	// keyComparisonRe matches a backtick-quoted column compared with a
+	// literal, the form an engine uses to name a key range it was working on
+	// (`id` >= 1000, `email` < "a@example.com"). The literal is a row's key.
+	keyComparisonRe = regexp.MustCompile("(`(?:[^`]|``)+`[[:space:]]*(?:<=>|>=|<=|<>|!=|=|>|<)[[:space:]]*)(?:" + sqlLiteral + ")")
+	// duplicateEntryRe matches the MySQL duplicate-key error, which quotes
+	// the colliding row's key.
+	duplicateEntryRe = regexp.MustCompile(`(Duplicate entry ')[^\n]*?(' for key\b)`)
+	// keyDetailRe matches the PostgreSQL key detail of a unique or foreign
+	// key violation, which quotes the row's key columns and their values.
+	keyDetailRe = regexp.MustCompile(`(\bKey \((?:[^()\n]|\([^()\n]*\))*\)=\()[^\n]*?(\) (?:already exists|is duplicated|is not present in table|is still referenced from table|conflicts with existing key))`)
+	// failingRowRe matches the PostgreSQL detail of a NOT NULL or CHECK
+	// violation, which quotes every column of the offending row.
+	failingRowRe = regexp.MustCompile(`(Failing row contains \()[^\n]*\)`)
+	// integerChunkRe matches an integer key range written as an interval,
+	// chunk [lower, upper], the form a PostgreSQL engine names a chunk by.
+	// The bounds are row keys, so the whole interval is replaced.
+	integerChunkRe = regexp.MustCompile(`(\bchunks? )\[[-+]?[0-9]+, [-+]?[0-9]+\]`)
+	// integerKeyMentionRe matches the single row key a PostgreSQL engine
+	// names beside a chunk: the boundary it cut a chunk from, or the lowest
+	// key still pending after its retries.
+	integerKeyMentionRe = regexp.MustCompile(`(\bcut chunk boundary on [^\s:]+ from |\bpending keys after [0-9]+ attempts, the lowest )[-+]?[0-9]+`)
+	// mysqlIncorrectValueRe matches the MySQL conversion errors that quote
+	// the column value that failed to convert (Incorrect integer value: 'x'
+	// for column ..., Truncated incorrect DOUBLE value: 'x').
+	mysqlIncorrectValueRe = regexp.MustCompile(`(\b(?:Incorrect|Truncated incorrect) [A-Za-z0-9 ]+ value: ')(?:[^'\\\n]|\\.)*(')`)
+	// postgresInvalidInputRe matches the PostgreSQL conversion errors that
+	// quote the value that failed to parse (invalid input syntax for type
+	// integer: "x", invalid input value for enum mood: "x").
+	postgresInvalidInputRe = regexp.MustCompile(`(\binvalid input (?:syntax|value) for [^:\n]+: )"(?:[^"\\\n]|\\.)*"`)
+)
+
+// RedactRowValues replaces the row values an engine quotes in an error or log
+// line with RowValueMarker: the bounds of a key range, the key of a duplicate
+// or missing row, the columns of a row that broke a constraint, and a value
+// that failed to convert. Error
+// text reaches PR comments, Check Run summaries, and alerting outside the
+// database's access controls, so it carries the shape of what failed and
+// never the data. The raw text stays in the server log for triage.
+func RedactRowValues(msg string) string {
+	msg = keyComparisonRe.ReplaceAllString(msg, "${1}"+RowValueMarker)
+	msg = duplicateEntryRe.ReplaceAllString(msg, "${1}"+RowValueMarker+"${2}")
+	msg = keyDetailRe.ReplaceAllString(msg, "${1}"+RowValueMarker+"${2}")
+	msg = failingRowRe.ReplaceAllString(msg, "${1}"+RowValueMarker+")")
+	msg = integerChunkRe.ReplaceAllString(msg, "${1}"+RowValueMarker)
+	msg = integerKeyMentionRe.ReplaceAllString(msg, "${1}"+RowValueMarker)
+	msg = mysqlIncorrectValueRe.ReplaceAllString(msg, "${1}"+RowValueMarker+"${2}")
+	msg = postgresInvalidInputRe.ReplaceAllString(msg, "${1}"+RowValueMarker)
 	return msg
 }
 
