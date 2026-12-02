@@ -4,7 +4,7 @@
 <svg id="art" width="1100" height="690" viewBox="0 0 1100 690" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="The application writes to orders while Spirit, inside SchemaBot, copies orders into _orders_new and replays the application's writes from the binlog; a checksum compares the two tables before one RENAME swaps them"></svg>
 <script>
 const C={ink:'#1f2328',muted:'#59636e',line:'#d1d9e0',soft:'#f6f8fa',blue:'#0969da',blueBg:'#ddf4ff',green:'#1a7f37',greenBg:'#dafbe1',amber:'#9a6700',amberBg:'#fff8c5',purple:'#8250df',purpleBg:'#fbefff',red:'#cf222e'};
-const DUR=28;
+const DUR=32;
 const clamp=x=>Math.max(0,Math.min(1,x));
 const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
 const rect=(x,y,w,h,fill=C.soft,stroke='none',r=8,sw=1)=>`<rect x="${x}" y="${y}" width="${Math.max(0,w)}" height="${h}" rx="${r}" fill="${fill}" stroke="${stroke}" stroke-width="${sw}"/>`;
@@ -172,17 +172,31 @@ function renderFrame(t){
   if(locked)s+=dot(200,232,C.amber,4);
  }
 
- // Caption: the latest write while it is news, otherwise what the phase is doing.
- let cap=['The copier reads orders one chunk at a time. The applier writes each chunk to _orders_new.',
-  'Meanwhile the binlog reader sees every write the application makes to orders.',
-  'Every 30 seconds the applier writes the delta map’s changes to _orders_new.',
-  'The copy is done, so every change is kept. The checksum compares the tables chunk by chunk.',
-  swapped?'The application now writes to the new orders table.':'Spirit locks both tables, applies the last changes, and swaps the names in one RENAME.'][phase];
- if(recent)cap=recent.msg;
- if(diffing)cap='Chunk 6 differs between the two tables.';
- if(repairing)cap='The checksum deletes chunk 6 from _orders_new, and the applier copies it again.';
- s+=rect(36,576,1028,57,C.soft)+txt(55,612,cap,17,C.ink,500);
- s+=txt(36,664,'Illustrative keys and timing. Throttling and checkpoints have their own sections below.',12,C.muted);
+ // Two logs under the diagram. Each row appears when its step happens and stays on screen.
+ const log=(x,w,cols,heads,rows,empty)=>{
+  let a=rect(x,564,w,118,C.soft,'none',10);
+  heads.forEach((h,i)=>a+=txt(x+cols[i],586,h,12,C.muted,650));
+  const shown=rows.filter(r=>t>=r.t);
+  if(!shown.length)a+=txt(x+cols[0],610,empty,13,C.muted,500);
+  shown.forEach((r,i)=>{
+   const y=610+i*21,fresh=t-r.t<2.5;
+   if(fresh)a+=rect(x+8,y-15,w-16,20,r.bg,'none',5);
+   a+=dot(x+cols[0]-9,y-4,r.c,4);
+   r.cells.forEach((c,j)=>a+=txt(x+cols[j],y,c,13,j===0?r.c:C.ink,j===0||fresh?650:500,j===0?'mono':''));
+  });
+  return a;
+ };
+ const outcome={keep:[C.green,C.greenBg,'keeps the change'],drop:[C.amber,C.amberBg,'drops it: the copier copies it later'],replace:[C.purple,C.purpleBg,'replaces the earlier change']};
+ const writes=events.map(e=>({t:e.t,c:outcome[e.kind][0],bg:outcome[e.kind][1],cells:[e.op+' '+e.id,e.t>=15.5?'copy finished':e.kind==='drop'?'past the watermark':'already copied',outcome[e.kind][2]]}));
+ const steps=[
+  {t:flushes[120],c:C.purple,bg:C.purpleBg,cells:['flush','REPLACE INTO writes id 120 to _orders_new']},
+  {t:19.0,c:C.amber,bg:C.amberBg,cells:['checksum','chunk 6 differs, so it is deleted and copied again']},
+  {t:22.5,c:C.blue,bg:C.blueBg,cells:['lock','locks both tables and writes id 860']},
+  {t:24.8,c:C.blue,bg:C.blueBg,cells:['rename','one RENAME TABLE swaps the names']}
+ ];
+ s+=log(36,506,[24,128,270],['Write','Row in orders','Delta map'],writes,'no writes yet');
+ s+=log(558,506,[24,112],['Spirit step','What happens'],steps,'copying rows');
+ s+=txt(1064,37,'Illustrative keys and timing',12,C.muted,500,'','end');
  document.getElementById('art').innerHTML=s;
  return {phase,copied,present:present.length,swapped};
 }

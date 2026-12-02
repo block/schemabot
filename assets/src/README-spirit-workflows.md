@@ -33,7 +33,8 @@ illustrative, not performance measurements.
   (small-instance mode below 4 vCPUs; from 4 vCPUs up, write threads start at the vCPU count minus two).
 - `spirit-components.html` reads left to right: the application writes to `orders`, MySQL logs
   each write to the binlog, Spirit inside SchemaBot reads both, and `_orders_new` on the right
-  fills up. Where the data plane runs is left out. The copier reads one chunk at a time and the
+  fills up. Where the data plane runs is left out. Two logs under the diagram list each application
+  write and each Spirit step as it happens, and every row stays on screen until the loop restarts. The copier reads one chunk at a time and the
   applier writes it with `INSERT IGNORE`. The binlog reader follows MySQL as a replica and feeds
   the delta map, which keeps the latest change per key. During the copy it drops a change to a
   row past the watermark, because the copier will still read that row. Each flush writes the

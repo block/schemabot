@@ -2,7 +2,7 @@
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os');
 const {execFileSync}=require('node:child_process');
 const {chromium}=require('playwright');
-const illustrations={'spirit-ddl-selection':30,'spirit-change-lifecycle':22,'spirit-checkpoint-resume':22,'spirit-throttling':24,'spirit-aurora-upsize':18,'spirit-components':28};
+const illustrations={'spirit-ddl-selection':30,'spirit-change-lifecycle':22,'spirit-checkpoint-resume':22,'spirit-throttling':24,'spirit-aurora-upsize':18,'spirit-components':32};
 // Play an illustration faster than its own timeline; its duration is in timeline seconds.
 const speeds={'spirit-throttling':1.3};
 // Keep the lifecycle motion, but allow four to five seconds to read each short phase.
