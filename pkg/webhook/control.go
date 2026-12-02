@@ -657,13 +657,44 @@ func (h *Handler) cutoverCommandCore(parent context.Context, repo string, pr int
 	ctx, cancel := h.commandContext(parent, commandTimeout)
 	defer cancel()
 
+	// A command that already ran is answered with how that run ended, which
+	// may be a cutover that failed. Its own reply says so; the refusal comment
+	// would quote the failure, whose text is internal.
 	outcome := runControlCommand(h, ctx, repo, pr, installationID, requestedBy, result, action.Cutover,
 		h.service.ExecuteCutover,
-		func(r *apitypes.ControlResponse) bool { return r.Accepted },
+		func(r *apitypes.ControlResponse) bool {
+			return r.Accepted || r.Status == apitypes.ControlStatusAlreadyHandled
+		},
 		func(r *apitypes.ControlResponse) string { return r.ErrorMessage })
 	resp := outcome.resp
 	if resp == nil {
 		return outcome.retry, outcome.err
+	}
+	if resp.Status == apitypes.ControlStatusAlreadyHandled {
+		h.logger.Info("cutover PR command already ran; answering with its outcome instead of running the cutover again",
+			"repo", repo,
+			"pr", pr,
+			"apply_id", result.ApplyID,
+			"environment", result.Environment,
+			"requested_by", requestedBy,
+			"comment_id", result.CommentID,
+			"cutover_ran", resp.Accepted,
+			"apply_state", outcome.apply.State,
+			"error_message", resp.ErrorMessage)
+		// The apply as loaded for this command says whether cutover still
+		// applies, so the reply offers a retry only when one would be admitted.
+		applyState := state.NormalizeState(outcome.apply.State)
+		h.postComment(repo, pr, installationID, templates.RenderCutoverCommandAlreadyHandled(templates.CutoverCommandAlreadyHandledData{
+			ApplyID:           result.ApplyID,
+			Environment:       result.Environment,
+			RequestedBy:       requestedBy,
+			Tenant:            h.deploymentTenant(),
+			CutoverRan:        resp.Accepted,
+			ApplyState:        applyState,
+			Terminal:          state.IsTerminalApplyState(applyState),
+			WaitingForCutover: state.IsState(applyState, state.Apply.WaitingForCutover),
+		}))
+		return false, nil
 	}
 
 	h.logger.Info("cutover PR command accepted",
