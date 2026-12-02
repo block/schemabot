@@ -2748,6 +2748,27 @@ func (r *ApplyControlRequest) PendingForControlCommand(commandID string) (bool, 
 	return supersedesControlCommand(recorded, commandID), nil
 }
 
+// JoinedByControlCommand reports whether a send of the operator command
+// commandID that finds r pending must record commandID on r: r carries no
+// command yet, or carries an earlier command from the same origin. Recording
+// the latest command to reach a pending request is what lets every command it
+// answered find the request settled once it settles (SettledByControlCommand),
+// since a recorded command also answers each earlier one from its origin. A
+// command with no order against the recorded one leaves it in place.
+func (r *ApplyControlRequest) JoinedByControlCommand(commandID string) (bool, error) {
+	if r == nil || commandID == "" || r.Status != ControlRequestPending {
+		return false, nil
+	}
+	recorded, err := r.ControlCommandID()
+	if err != nil {
+		return false, err
+	}
+	if recorded == "" {
+		return true, nil
+	}
+	return supersedesControlCommand(commandID, recorded), nil
+}
+
 // supersedesControlCommand reports whether the recorded command was issued
 // after commandID by the same origin. Ids that do not both parse as
 // NewControlCommandID ids, or come from different origins, have no order.
