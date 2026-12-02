@@ -780,6 +780,29 @@ func TestDurableIssueCommentDriverFinalAttemptPostsOneRetryFailure(t *testing.T)
 	require.Empty(t, comments, "the final attempt must post only one answer")
 }
 
+// A cutover that exhausts its attempts gets the driver's one terminal answer
+// too. The driver finds the command through durableIssueCommentCommandReady, so
+// this fails if cutover drops out of that list.
+func TestDurableIssueCommentDriverFinalAttemptPostsOneCutoverFailure(t *testing.T) {
+	event := durableIssueCommentEvent("schemabot cutover apply_a1b2c3 -e staging")
+	event.Attempts = maxDurableWebhookAttempts - 1
+	store := newScriptedWebhookEventStore(event)
+	st := &durableWebhookTestStorage{
+		webhookEvents: store,
+		applies:       &planControlApplyStore{err: errors.New("apply lookup failed")},
+	}
+	h, comments := newDurableDriverHarness(t, st, nil, nil)
+
+	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+	failure := <-store.failed
+	require.Nil(t, failure.retryAfter)
+	body := requireComment(t, comments, "terminal cutover failure")
+	require.Contains(t, body, "Cutover Failed")
+	require.NotContains(t, body, "apply lookup failed")
+	require.Empty(t, comments, "the final attempt must post only one answer")
+}
+
 // cancelOnLookupLockStore cancels the drive context during the lock lookup and,
 // like a real store, refuses to mutate lock state once its context is
 // cancelled. It pins that the driver's context reaches the unlock core's
