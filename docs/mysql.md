@@ -39,7 +39,8 @@ When the change needs a table copy, Spirit carries it through the full workflow:
 ![Spirit copies rows, catches up on writes, verifies the data, waits for a scheduled cutover, and swaps the tables](../assets/spirit-change-lifecycle.gif)
 
 Inside SchemaBot, a few parts of Spirit share that work. The copier and the binlog reader run at
-the same time, and the applier is the only one that writes to the new table:
+the same time, and the applier writes both the copied rows and the application's changes to the
+new table:
 
 ![Spirit's chunker and copier fill _orders_new through the applier while the binlog reader feeds the delta map; the checksum repairs a chunk that differs, and the cutover swaps the tables](../assets/spirit-components.gif)
 
