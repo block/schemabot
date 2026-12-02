@@ -40,6 +40,8 @@ type gatedPullClient struct {
 	onFull func()
 
 	mu       sync.Mutex
+	calls    int
+	stopped  int
 	inFlight int
 	peak     int
 	full     chan struct{}
@@ -52,6 +54,7 @@ func newGatedPullClient(gate int) *gatedPullClient {
 
 func (c *gatedPullClient) PullSchema(ctx context.Context, req *ternv1.PullSchemaRequest) (*ternv1.PullSchemaResponse, error) {
 	c.mu.Lock()
+	c.calls++
 	c.inFlight++
 	c.peak = max(c.peak, c.inFlight)
 	if c.inFlight >= c.gate {
@@ -69,15 +72,23 @@ func (c *gatedPullClient) PullSchema(ctx context.Context, req *ternv1.PullSchema
 		c.mu.Unlock()
 	}()
 
+	// A read whose context ends as the gate opens can leave through either
+	// case, so both count it as stopped.
 	select {
 	case <-c.full:
 	case <-ctx.Done():
+		c.mu.Lock()
+		c.stopped++
+		c.mu.Unlock()
 		return nil, grpcstatus.FromContextError(ctx.Err()).Err()
 	case <-time.After(gatedReadWait):
 		return nil, fmt.Errorf("read of %s/%s waited for %d concurrent reads that never arrived", req.Target, req.Namespace, c.gate)
 	}
 	if c.hold {
 		<-ctx.Done()
+		c.mu.Lock()
+		c.stopped++
+		c.mu.Unlock()
 		return nil, grpcstatus.FromContextError(ctx.Err()).Err()
 	}
 	return &ternv1.PullSchemaResponse{
@@ -89,6 +100,14 @@ func (c *gatedPullClient) PullSchema(ctx context.Context, req *ternv1.PullSchema
 		}}},
 		TableCount: 1,
 	}, nil
+}
+
+// counts returns how many reads the client was asked for and how many of them
+// ended because their context did.
+func (c *gatedPullClient) counts() (calls, stopped int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.calls, c.stopped
 }
 
 func (c *gatedPullClient) peakInFlight() int {
@@ -209,14 +228,17 @@ func TestExecutePullSchema_OneFailedMemberIsTheOnlyErrorLogged(t *testing.T) {
 
 // A pull whose budget runs out stops reading and answers 504, so the caller
 // learns the pull did not finish instead of waiting on a connection the server
-// has stopped writing to.
+// has stopped writing to. The caller's own context is still live: the pull's
+// budget, not the caller, ended the reads.
 func TestPullSchemaHandler_PullOutOfTimeAnswers504(t *testing.T) {
-	client := newGatedPullClient(1)
+	const members = 2
+	client := newGatedPullClient(members)
 	client.hold = true
-	svc := pullTargetService(t, wideShardedPullEnv(2, "testapp_a"), map[string]tern.Client{"eu/production": client})
+	svc := pullTargetService(t, wideShardedPullEnv(members, "testapp_a"), map[string]tern.Client{"eu/production": client})
+	svc.pullBudget = 50 * time.Millisecond
 	logs := capturePullLogs(svc)
 
-	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), gatedReadWait)
 	defer cancel()
 	mux := http.NewServeMux()
 	svc.ConfigureRoutes(mux)
@@ -226,10 +248,59 @@ func TestPullSchemaHandler_PullOutOfTimeAnswers504(t *testing.T) {
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, req)
 
+	require.NoError(t, ctx.Err(), "the caller's context outlives the pull's budget")
 	require.Equal(t, http.StatusGatewayTimeout, w.Code, w.Body.String())
 	var resp apitypes.ErrorResponse
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
-	assert.Equal(t, `pull schema for database "testapp" in environment "production" did not finish within 28 seconds. `+
+	assert.Equal(t, `pull schema for database "testapp" in environment "production" did not finish within 50ms. `+
 		"Pull fewer namespaces with --namespace, or retry in a moment.", resp.Error)
+	calls, stopped := client.counts()
+	assert.Equal(t, members, calls)
+	assert.Equal(t, members, stopped, "the budget ends every read in flight")
 	assert.Equal(t, 1, strings.Count(logs.String(), "level=ERROR"), logs.String())
+}
+
+// A pull cancelled while members wait behind the member cap ends with the
+// reads already in flight: the queued members never start, so cancelling a
+// wide pull does not keep reading the environment after the caller has gone.
+func TestExecutePullSchema_CancelledPullStartsNoQueuedMember(t *testing.T) {
+	members := pullMemberConcurrency + 4
+	client := newGatedPullClient(pullMemberConcurrency)
+	client.hold = true
+	svc := pullTargetService(t, wideShardedPullEnv(members, "testapp_a"), map[string]tern.Client{"eu/production": client})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	client.onFull = cancel
+
+	_, err := svc.ExecutePullSchema(ctx, pullRequest())
+	require.ErrorIs(t, err, context.Canceled)
+
+	calls, stopped := client.counts()
+	assert.Equal(t, pullMemberConcurrency, calls, "only the members in flight when the pull stopped were read")
+	assert.Equal(t, pullMemberConcurrency, stopped)
+}
+
+// A first client resolution that is slow, such as a secrets lookup that hangs,
+// does not hold a caller past its own context. The resolution keeps running
+// for whoever asks next.
+func TestTernClientContextStopsWaitingWithItsContext(t *testing.T) {
+	svc := pullTargetService(t, multiTargetPullEnv(), map[string]tern.Client{})
+	release := make(chan struct{})
+	defer close(release)
+	started := make(chan struct{})
+	go func() {
+		_, _, _ = svc.ternFlight.Do("eu/production", func() (any, error) {
+			close(started)
+			<-release
+			return nil, context.Canceled
+		})
+	}()
+	<-started
+
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	_, err := svc.ternClientContext(ctx, "eu", "production")
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Contains(t, err.Error(), "wait for tern client eu/production")
 }

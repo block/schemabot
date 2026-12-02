@@ -787,7 +787,7 @@ Content-Type: application/json
 
 ```json
 {
-  "error": "pull schema for database \"orders\" in environment \"production\" did not finish within 28 seconds. Pull fewer namespaces with --namespace, or retry in a moment."
+  "error": "pull schema for database \"orders\" in environment \"production\" did not finish within 28s. Pull fewer namespaces with --namespace, or retry in a moment."
 }
 ```
 

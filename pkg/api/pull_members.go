@@ -66,7 +66,7 @@ func (s *Service) pullTargetSchema(
 		))
 	defer span.End()
 
-	client, err := s.TernClient(target.Deployment, req.Environment)
+	client, err := s.ternClientContext(ctx, target.Deployment, req.Environment)
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(otelcodes.Error, "resolve tern client failed")
@@ -108,6 +108,11 @@ func (s *Service) pullTargetSchema(
 	g.SetLimit(pullNamespaceConcurrency)
 	for i, namespace := range namespaces {
 		g.Go(func() error {
+			// A read queued behind the cap does not start once the pull has
+			// stopped, so a cancelled pull ends with the reads already in flight.
+			if err := gctx.Err(); err != nil {
+				return err
+			}
 			resp, err := s.pullTargetNamespace(gctx, req, target, client, namespace, importNamespaces, catalogDetail)
 			if err != nil {
 				span.RecordError(err, trace.WithAttributes(attribute.String("namespace", namespace)))
@@ -336,6 +341,11 @@ func (s *Service) pullRolloutMembers(
 	g.SetLimit(pullMemberConcurrency)
 	for i, target := range targets {
 		g.Go(func() error {
+			// A member queued behind the cap does not start, or wait on a client
+			// resolution, once the pull has stopped.
+			if err := gctx.Err(); err != nil {
+				return err
+			}
 			memberSchema, err := s.pullTargetSchema(gctx, req, target, namespaces, catalogDetail)
 			if err != nil {
 				return fmt.Errorf("pull rollout member %s: %w", target.MemberID(), err)

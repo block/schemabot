@@ -260,7 +260,7 @@ func (s *Service) handlePullSchema(w http.ResponseWriter, r *http.Request) {
 	// The budget ends the reads before the server-wide write timeout does, so
 	// a pull that cannot finish answers 504 instead of running on after its
 	// answer can no longer be delivered.
-	ctx, cancel := context.WithTimeout(r.Context(), apitypes.PullBudget)
+	ctx, cancel := context.WithTimeout(r.Context(), s.pullBudget)
 	defer cancel()
 	resp, err := s.ExecutePullSchema(ctx, req)
 	if err != nil {
@@ -271,8 +271,8 @@ func (s *Service) handlePullSchema(w http.ResponseWriter, r *http.Request) {
 		}
 		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() != nil {
 			s.logger.Error("pull schema did not finish within its budget",
-				"database", req.Database, "environment", req.Environment, "budget", apitypes.PullBudget, "error", err)
-			s.writeError(w, http.StatusGatewayTimeout, pullBudgetExceededMessage(req.Database, req.Environment))
+				"database", req.Database, "environment", req.Environment, "budget", s.pullBudget, "error", err)
+			s.writeError(w, http.StatusGatewayTimeout, pullBudgetExceededMessage(req.Database, req.Environment, s.pullBudget))
 			return
 		}
 		if typeMismatchErr, ok := errors.AsType[*databaseTypeMismatchError](err); ok {
@@ -2005,10 +2005,10 @@ func callerAbandonedPull(requestCtx context.Context, err error) bool {
 }
 
 // pullBudgetExceededMessage is the 504 body of a pull that did not finish
-// within apitypes.PullBudget.
-func pullBudgetExceededMessage(database, environment string) string {
-	return fmt.Sprintf("pull schema for database %q in environment %q did not finish within %d seconds. "+
-		"Pull fewer namespaces with --namespace, or retry in a moment.", database, environment, int(apitypes.PullBudget.Seconds()))
+// within its budget.
+func pullBudgetExceededMessage(database, environment string, budget time.Duration) string {
+	return fmt.Sprintf("pull schema for database %q in environment %q did not finish within %s. "+
+		"Pull fewer namespaces with --namespace, or retry in a moment.", database, environment, budget)
 }
 
 // pullUnavailableMessage is the 503 body of a pull whose remote deployment
