@@ -31,6 +31,15 @@ illustrative, not performance measurements.
   The ETAs and instance classes are the observed values; the time before the upsize is
   illustrative, and the write threads follow Spirit's sizing for each instance class
   (small-instance mode below 4 vCPUs; from 4 vCPUs up, write threads start at the vCPU count minus two).
+- `spirit-components.html` names the parts of a table copy inside one SchemaBot box, leaving out
+  where the data plane runs. The chunker hands the copier key ranges, and the applier writes them
+  to `_orders_new` with `INSERT IGNORE`. At the same time the binlog reader follows MySQL as a
+  replica and feeds the delta map, which keeps the latest row image per key. During the copy it
+  drops a change only when the row is above the watermark, so the copier will still read it. Each
+  periodic flush applies the map with `REPLACE INTO` and `DELETE`. After the copy every change is
+  kept, the checksum compares each chunk and repairs one that differs, and the cutover flushes the
+  last changes under a table lock before one `RENAME TABLE`. Keys and timing are illustrative;
+  the flush interval matches Spirit's default.
 
 From the repository root, with Node.js, Playwright, Chrome, and ImageMagick installed:
 

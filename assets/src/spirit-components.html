@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>The parts of a Spirit table copy</title>
+<style>html,body{margin:0;background:#fff}svg{display:block;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif}text{font-variant-numeric:tabular-nums}.mono{font-family:SFMono-Regular,Menlo,Consolas,monospace}</style>
+<svg id="art" width="1100" height="690" viewBox="0 0 1100 690" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Inside SchemaBot, Spirit's chunker and copier copy orders into _orders_new through the applier while the binlog reader feeds the delta map; the checksum compares both tables, then the cutover swaps them"></svg>
+<script>
+const C={ink:'#1f2328',muted:'#59636e',line:'#d1d9e0',soft:'#f6f8fa',blue:'#0969da',blueBg:'#ddf4ff',green:'#1a7f37',greenBg:'#dafbe1',amber:'#9a6700',amberBg:'#fff8c5',purple:'#8250df',purpleBg:'#fbefff',red:'#cf222e',redBg:'#ffebe9'};
+const clamp=x=>Math.max(0,Math.min(1,x));
+const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+const rect=(x,y,w,h,fill=C.soft,stroke='none',r=8,sw=1)=>`<rect x="${x}" y="${y}" width="${Math.max(0,w)}" height="${h}" rx="${r}" fill="${fill}" stroke="${stroke}" stroke-width="${sw}"/>`;
+const txt=(x,y,s,size=16,color=C.ink,weight=400,cls='',anchor='start')=>`<text x="${x}" y="${y}" font-size="${size}" fill="${color}" font-weight="${weight}" class="${cls}" text-anchor="${anchor}">${esc(s)}</text>`;
+const path=(d,color=C.line,w=2,dash='')=>`<path d="${d}" fill="none" stroke="${color}" stroke-width="${w}" stroke-linecap="round" stroke-linejoin="round"${dash?` stroke-dasharray="${dash}"`:''}/>`;
+const dot=(x,y,c=C.blue,r=4)=>`<circle cx="${x}" cy="${y}" r="${r}" fill="${c}"/>`;
+const sq=(x,y,c)=>rect(x-4,y-4,8,8,c,'none',2);
+// Arrowhead at (x,y) pointing in direction d: r, l, u, or d.
+function head(x,y,d,c){
+ const p={r:`M${x-7} ${y-5} L${x} ${y} L${x-7} ${y+5}`,l:`M${x+7} ${y-5} L${x} ${y} L${x+7} ${y+5}`,u:`M${x-5} ${y+7} L${x} ${y} L${x+5} ${y+7}`,d:`M${x-5} ${y-7} L${x} ${y} L${x+5} ${y-7}`}[d];
+ return path(p,c,2);
+}
+// Point at fraction u along a polyline.
+function along(pts,u){
+ let len=0;const seg=[];
+ for(let i=1;i<pts.length;i++){const l=Math.hypot(pts[i][0]-pts[i-1][0],pts[i][1]-pts[i-1][1]);seg.push(l);len+=l;}
+ let d=clamp(u)*len;
+ for(let i=0;i<seg.length;i++){if(d<=seg[i]||i===seg.length-1){const f=seg[i]?Math.min(1,d/seg[i]):0;return [pts[i][0]+(pts[i+1][0]-pts[i][0])*f,pts[i][1]+(pts[i+1][1]-pts[i][1])*f];}d-=seg[i];}
+}
+const kx=k=>190+k/1000*364;
+// Writes the application makes during the schema change, and what the delta map does with each.
+const events=[
+ {t:5.6,id:120,op:'UPDATE',img:'status = paid',kind:'keep',msg:'Kept: id 120 is behind the watermark.'},
+ {t:7.0,id:860,op:'INSERT',kind:'drop',msg:'Dropped: the copier will read id 860 later.'},
+ {t:8.4,id:120,op:'UPDATE',img:'status = shipped',kind:'replace',msg:'Replaced: only the latest image of id 120 stays.'},
+ {t:9.6,id:260,op:'DELETE',img:'delete',kind:'keep',msg:'Kept: the delete of id 260.'},
+ {t:15.2,id:860,op:'UPDATE',img:'status = paid',kind:'keep',msg:'Kept: after the copy, every change stays.'}
+];
+// Each flush sends its entries to the applier one after another.
+const flushes=[{t:11.2,ids:[120,260]},{t:21.5,ids:[860]}];
+const flushStep=.7;
+const starts=[0,5,10.5,14,20.5];
+const labels=['Copy rows','Track writes','Flush changes','Verify','Cutover'];
+function flushTime(id,after){for(const f of flushes){const j=f.ids.indexOf(id);if(j>=0&&f.t>=after)return f.t+j*flushStep;}return Infinity;}
+// Chunk i of the checksum: when it is compared, and whether it needs a repair first.
+function chunkCheck(i){
+ if(i<5)return {done:14.45+i*.45};
+ if(i===5)return {diff:16.7,repair:17.2,done:18.0};
+ return {done:18.0+(i-5)*.5};
+}
+function renderFrame(t){
+ t=Math.max(0,Math.min(t,25.9));
+ const phase=Math.max(0,starts.findLastIndex(v=>t>=v));
+ const copied=clamp((t-.6)/13),copying=copied<1;
+ const chunk=Math.min(9,Math.floor(copied*10)),low=chunk*100,high=low+100;
+ const locked=t>=20.5&&t<22.6,swapped=t>=22.6;
+ const verifying=phase===3;
+ const repairing=t>=17.2&&t<18.0;
+ const captions=[
+  'The chunker hands the copier key ranges. The applier writes them to _orders_new with INSERT IGNORE.',
+  'The binlog reader streams each write to the delta map, which drops it only if the copier will still read that row.',
+  'Every 30 seconds the delta map flushes its latest row images through the applier.',
+  'After the copy, every change is kept. The checksum compares each chunk and repairs any that differ.',
+  swapped?'The application now writes to the new orders table.':'Spirit locks both tables, flushes the last changes, and swaps their names in one RENAME.'
+ ];
+ let s=rect(0,0,1100,690,'#fff','none',0)+txt(36,37,'SCHEMABOT / SPIRIT',13,C.muted,650)+txt(36,105,'Who does what during a table copy.',32,C.ink,650);
+ for(let i=0;i<5;i++){
+  const x=36+i*206;
+  s+=rect(x,130,190,3,i<phase?C.green:i===phase?C.blue:C.line,'none',2)+txt(x,158,labels[i],16,i===phase?C.blue:C.muted,i===phase?650:500);
+ }
+ // Containers. Spirit's parts are shown inside SchemaBot; data and control planes are abstracted away.
+ s+=rect(36,180,744,372,'#fff',C.line,12)+txt(56,210,'SchemaBot',20,C.ink,650)+txt(56,234,'Spirit runs inside SchemaBot',13,C.muted);
+ s+=rect(806,226,258,326,'#fff',C.line,12)+txt(826,252,'MySQL',17,C.ink,650);
+ s+=rect(806,180,258,34,C.soft,locked?C.amber:C.line,8)+txt(822,202,'Application',15,C.ink,600)+txt(1050,202,locked?'writes wait':'writes orders',12,locked?C.amber:C.muted,500,'','end');
+
+ // Event state for this frame.
+ const seen=events.filter(e=>t>=e.t);
+ const last=seen.length?seen[seen.length-1]:null,recent=last&&t-last.t<2.6&&!(last.t<10.5&&t>=10.5)?last:null;
+ const entries=[];
+ for(const e of seen){
+  if(e.kind==='drop')continue;
+  const ex=entries.find(x=>x.id===e.id);
+  if(ex){ex.img=e.img;ex.since=e.t;}else entries.push({id:e.id,img:e.img,since:e.t,leave:flushTime(e.id,e.t)});
+ }
+ const present=entries.filter(e=>t<e.leave);
+ const inflightFlush=entries.find(e=>t>=e.leave&&t<e.leave+.6);
+
+ // Chunker and its key ruler.
+ s+=rect(56,262,514,54,C.soft,copying&&phase<3?C.blue:C.line,8)+txt(72,286,'Chunker',15,C.ink,650)+txt(72,304,copying?'splits orders by id':'copy finished',11,C.muted);
+ s+=rect(190,284,364,10,'#fff',C.line,3);
+ if(copying){
+  s+=rect(190,284,kx(low)-190,10,C.blue,'none',3)+rect(kx(low),284,kx(high)-kx(low),10,C.amberBg,C.amber,2);
+  s+=path(`M${kx(high)} 279 V299`,C.ink,2)+txt(kx(high),276,'watermark',11,C.ink,600,'','middle');
+ }else s+=rect(190,284,364,10,C.green,'none',3);
+ s+=txt(190,309,'id 1',11,C.muted)+txt(554,309,'1,000',11,C.muted,400,'','end');
+ if(recent&&t-recent.t<1.6){
+  const c=recent.kind==='drop'?C.amber:C.green;
+  s+=`<circle cx="${kx(recent.id)}" cy="289" r="6" fill="#fff" stroke="${c}" stroke-width="2.5"/>`+txt(kx(recent.id),309,'id '+recent.id,11,c,650,'','middle');
+ }
+
+ // Copier, applier, checksum, binlog reader: the parts that touch MySQL.
+ const box=(y,title,status,active,color)=>rect(600,y,160,54,active?'#fff':C.soft,active?color:C.line,8,active?1.5:1)+txt(614,y+22,title,15,C.ink,650)+txt(614,y+42,status,12,active?color:C.muted,500);
+ const flushing=inflightFlush||null;
+ let applierStatus,applierColor=C.blue,applierActive=true;
+ if(flushing){applierStatus=(flushing.img==='delete'?'DELETE':'REPLACE INTO')+' id '+flushing.id;applierColor=C.purple;}
+ else if(repairing){applierStatus='repair ids 501–600';applierColor=C.amber;}
+ else if(copying){applierStatus='INSERT IGNORE rows';}
+ else {applierStatus=swapped?'finished':'writes _orders_new';applierActive=false;}
+ s+=box(262,'Copier',copying?'reads ids '+(low+1)+'–'+high:'copy finished',copying,C.blue);
+ s+=box(334,'Applier',applierStatus,applierActive,applierColor);
+ let ckStatus='waits for the copy',ckColor=C.green,ckActive=false;
+ if(t>=14){
+  const done=[...Array(10).keys()].filter(i=>t>=chunkCheck(i).done).length;
+  ckActive=verifying;ckStatus=done===10?'all 10 chunks match':'chunk '+(done+1)+' of 10';
+  if(t>=16.7&&t<17.2){ckStatus='chunk 6 differs';ckColor=C.red;}
+  if(repairing){ckStatus='repairing chunk 6';ckColor=C.amber;}
+ }
+ s+=box(406,'Checksum',ckStatus,ckActive,ckColor);
+ s+=box(478,'Binlog reader',swapped?'stopped':recent&&t-recent.t<1.2?'reads '+recent.op+' id '+recent.id:'follows as a replica',!swapped,C.purple);
+
+ // Delta map.
+ s+=rect(56,334,514,198,'#fff',present.length||flushing?C.purple:C.line,8,present.length||flushing?1.5:1);
+ s+=txt(72,358,'Delta map',15,C.ink,650)+txt(160,358,'latest row image per key',12,C.muted);
+ present.forEach((e,i)=>{
+  const x=72+i*160,fresh=t-e.since<.8;
+  s+=rect(x,374,148,48,fresh?C.purpleBg:C.soft,fresh?C.purple:C.line,6)+txt(x+12,394,'id '+e.id,13,C.ink,650,'mono')+txt(x+12,412,e.img,12,e.img==='delete'?C.red:C.muted,500,'mono');
+ });
+ if(!present.length)s+=txt(72,402,swapped?'Empty':locked?'Final flush under the lock':t>=10.5&&t<14?'Flushed to _orders_new':'No buffered changes',12,C.muted);
+ if(recent){
+  const c=recent.kind==='drop'?C.amber:C.green;
+  s+=rect(72,440,482,32,recent.kind==='drop'?C.amberBg:C.greenBg,'none',6)+txt(86,461,recent.msg,13,c,600);
+ }
+ const rule=swapped?'Spirit is finished and no longer tracks changes.':t<10.5?'Drops a change only while the copier has yet to read its row.':t<14?'Flushes with REPLACE INTO for rows and DELETE for deletes.':'Watermark check is off: every change is kept.';
+ s+=txt(72,512,rule,12,C.muted);
+
+ // MySQL tables.
+ const cells=(y,state)=>{let a='';for(let i=0;i<10;i++){const st=state(i);a+=rect(838+i*18,y,14,8,st==='green'?C.green:st==='red'?C.red:st==='amber'?C.amber:st==='blue'?C.blue:C.line,'none',2);}return a;};
+ const verified=i=>t>=chunkCheck(i).done;
+ const topName=swapped?'_orders_old':'orders',midName=swapped?'orders':'_orders_new';
+ s+=rect(822,262,208,54,swapped?C.soft:C.blueBg,locked?C.amber:swapped?C.line:C.blue,8,locked?2:1)+txt(838,283,topName,14,swapped?C.muted:C.ink,650,'mono')+txt(1016,283,swapped?'previous':locked?'locked':'live',11,locked?C.amber:swapped?C.muted:C.blue,650,'','end');
+ s+=cells(298,i=>verified(i)?'green':'blue');
+ s+=rect(822,334,208,54,swapped?C.blueBg:'#fff',locked?C.amber:swapped?C.blue:C.line,8,locked?2:1)+txt(838,355,midName,14,C.ink,650,'mono')+txt(1016,355,swapped?'live':locked?'locked':Math.round(copied*100)+'% copied',11,locked?C.amber:swapped?C.blue:C.muted,650,'','end');
+ s+=cells(370,i=>{const k=chunkCheck(i);if(t>=k.done)return 'green';if(k.repair&&t>=k.repair)return 'amber';if(k.diff&&t>=k.diff)return 'red';return copied*10>i+.999||!copying?'blue':'soft';});
+ s+=rect(822,478,208,54,C.soft,C.line,8)+txt(838,499,'binlog',14,C.ink,650,'mono');
+ const logged=events.filter(e=>t>=e.t-.4&&t<e.t+1.4).pop();
+ s+=txt(838,519,logged?logged.op+' id='+logged.id:'row events, in commit order',12,logged?C.purple:C.muted,500,logged?'mono':'');
+
+ // Copy path: orders -> copier -> applier -> _orders_new.
+ const cp=copying?C.blue:C.line;
+ s+=path('M570 289 H600',cp)+head(600,289,'r',cp);
+ s+=path('M822 289 H760',cp)+head(760,289,'l',cp)+txt(791,281,'rows',11,cp===C.line?C.muted:C.blue,600,'','middle');
+ s+=path('M680 316 V334',cp)+head(680,334,'d',cp);
+ const writes=copying||flushing||repairing;
+ const wc=flushing?C.purple:repairing?C.amber:copying?C.blue:C.line;
+ s+=path('M760 361 H822',wc)+head(822,361,'r',wc)+txt(791,353,'writes',11,wc===C.line?C.muted:wc,600,'','middle');
+ if(copying){
+  for(let j=0;j<3;j++){const [x,y]=along([[822,289],[680,289],[680,361],[822,361]],(t*.45+j/3)%1);if(x>760||y>316&&y<334||x>=760&&y>334)s+=sq(x,y,C.blue);}
+ }
+ // Change path: binlog -> binlog reader -> delta map -> applier.
+ const ec=swapped?C.line:C.purple;
+ s+=path('M822 505 H760',ec)+head(760,505,'l',ec)+txt(791,497,'events',11,swapped?C.muted:C.purple,600,'','middle');
+ s+=path('M600 505 H570',ec)+head(570,505,'l',ec);
+ const fc=flushing?C.purple:C.line;
+ s+=path('M570 361 H600',fc)+head(600,361,'r',fc);
+ const wm=recent&&t-recent.t<1.6&&recent.t<14?(recent.kind==='drop'?C.amber:C.green):C.line;
+ s+=path('M313 316 V334',wm,2,'4 4')+txt(322,329,'watermark check',11,wm===C.line?C.muted:wm,600);
+ for(const e of events){
+  const a=t-(e.t-.9);
+  if(a>=0&&a<.4)s+=dot(1030,214+a/.4*48,C.purple,5);
+  if(a>=.5&&a<.9){const [x,y]=along([[822,505],[570,505]],(a-.5)/.4);s+=dot(x,y,C.purple,5);}
+ }
+ if(flushing){const u=(t-flushing.leave)/.6;const [x,y]=u<.4?along([[570,361],[600,361]],u/.4):along([[760,361],[822,361]],(u-.4)/.6);s+=dot(x,y,C.purple,5);}
+
+ // Checksum reads both tables and repairs a chunk through the applier.
+ if(verifying){
+  s+=path('M1046 433 H760',C.green)+head(760,433,'l',C.green)+path('M1046 289 V433',C.green)+path('M1030 289 H1046',C.green)+path('M1030 361 H1046',C.green);
+  s+=txt(838,428,'reads both tables, chunk by chunk',11,C.green,600);
+  const rc=repairing?C.amber:C.line;
+  s+=path('M700 406 V388',rc)+head(700,388,'u',rc)+txt(708,401,'repair',11,repairing?C.amber:C.muted,600);
+  if(!repairing&&t<20){const u=(t*1.2)%1;const [x,y]=along([[1030,289],[1046,289],[1046,433],[760,433]],u);s+=dot(x,y,C.green,4);}
+ }
+ // Application writes: into orders until the swap, then into the new orders table.
+ const ac=locked?C.amber:C.blue;
+ if(swapped){s+=path('M1050 214 V361 H1030',C.blue)+head(1030,361,'l',C.blue);const u=(t*.8)%1;const [x,y]=along([[1050,214],[1050,361],[1030,361]],u);s+=dot(x,y,C.blue,4);}
+ else {
+  s+=path('M1030 214 V262',ac)+head(1030,262,'d',ac);
+  if(locked)s+=dot(1030,232,C.amber,4);
+  else if(!events.some(e=>t-(e.t-.9)>=0&&t-(e.t-.9)<.4)){const u=(t*.9)%1;s+=dot(1030,214+u*48,C.blue,4);}
+ }
+
+ s+=rect(36,576,1028,57,C.soft)+txt(55,612,captions[phase],17,C.ink,500);
+ s+=txt(36,659,'Illustrative timing and keys · Throttling and checkpoints are covered in their own sections below.',12,C.muted);
+ s+=txt(36,678,'The copier and the binlog reader work at the same time; the applier is the only writer of the new table.',12,C.muted);
+ document.getElementById('art').innerHTML=s;
+ return {phase,copied,present:present.length,swapped};
+}
+window.renderFrame=renderFrame;renderFrame(0);
+</script></html>
