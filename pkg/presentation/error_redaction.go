@@ -168,22 +168,28 @@ var (
 	// one that truncation cut short.
 	integerChunkRe = regexp.MustCompile(`(\bchunks? )\[[-+]?[0-9]+(?:, ?[-+]?[0-9]*)?\]?`)
 	// integerKeyMentionRe matches the single row key a PostgreSQL engine
-	// names beside a chunk: the boundary it cut a chunk from, or the lowest
-	// key still pending after its retries.
-	integerKeyMentionRe = regexp.MustCompile(`(\bcut chunk boundary on [^\s:]+ from |\bpending keys after [0-9]+ attempts, the lowest )[-+]?[0-9]+`)
+	// names beside a chunk: the boundary it cut a chunk from or found NULL,
+	// or the lowest key still pending after its retries.
+	integerKeyMentionRe = regexp.MustCompile(`(\bchunk boundary on [^\s:]+ from |\bpending keys after [0-9]+ attempts, the lowest )[-+]?[0-9]+`)
 )
 
 // quotedValue describes an error shape that quotes a row value between fixed
 // text: open ends where the value starts, and the value ends where one of
 // closers begins. The value is untrusted, so it can contain the closing text
 // itself, a newline, or nothing that closes it at all when truncation cut the
-// message short. redactQuotedValue therefore ends the value at the last
-// closer in the rest of the text, and when none is left it redacts to the end.
-// Both choices can hide more of the sentence than the value, never less.
+// message short. redactQuotedValue therefore ends the value at the closer
+// that ends last in the rest of the text, and when none is left it redacts to
+// the end. Both choices can hide more of the sentence than the value, never
+// less: a later sentence on the same line, a SQLSTATE after the value, or the
+// key name of an earlier error when two errors share a line. That loss is the
+// price of never showing a value whose text imitates a closer, so do not
+// narrow the search to the first closer.
 type quotedValue struct {
 	open *regexp.Regexp
-	// closers are tried in order, and the first one found anywhere in the
-	// rest of the text ends the value.
+	// closers are the texts that can end the value. The match that ends
+	// last in the rest of the text wins; between two that end at the same
+	// place, the one that starts first wins, so a closer that carries more
+	// of the sentence (a column name) is kept.
 	closers []*regexp.Regexp
 }
 
@@ -200,9 +206,22 @@ var quotedValues = []quotedValue{
 		closers: []*regexp.Regexp{regexp.MustCompile(`\) (?:already exists|is duplicated|is not present in table|is still referenced from table|conflicts with existing key)`)},
 	},
 	{
+		// The PostgreSQL detail of an exclusion constraint violation names a
+		// second row after the first: the existing row the new one conflicts
+		// with, and its key values.
+		open:    regexp.MustCompile(`(?s)\bconflicts with existing key \(.*?\)=\(`),
+		closers: []*regexp.Regexp{regexp.MustCompile(`\)`)},
+	},
+	{
 		// The PostgreSQL detail of a NOT NULL or CHECK violation quotes
 		// every column of the offending row.
 		open:    regexp.MustCompile(`Failing row contains \(`),
+		closers: []*regexp.Regexp{regexp.MustCompile(`\)`)},
+	},
+	{
+		// The PostgreSQL detail of a row no partition accepts quotes the
+		// row's partition key values.
+		open:    regexp.MustCompile(`(?s)\bPartition key of the failing row contains \(.*?\) = \(`),
 		closers: []*regexp.Regexp{regexp.MustCompile(`\)`)},
 	},
 	{
@@ -211,7 +230,7 @@ var quotedValues = []quotedValue{
 		// DOUBLE value: 'x').
 		open: regexp.MustCompile(`\b(?:Incorrect|Truncated incorrect) [A-Za-z0-9 ]+ value: '`),
 		closers: []*regexp.Regexp{
-			regexp.MustCompile(`' for column\b`),
+			regexp.MustCompile(`' for column '[^']*'(?: at row [0-9]+)?`),
 			regexp.MustCompile(`'`),
 		},
 	},
@@ -246,15 +265,22 @@ func redactQuotedValue(msg string, q quotedValue) string {
 	}
 }
 
-// lastCloser returns the span of the last match of the first closer found in
-// text, or nil when no closer is found.
+// lastCloser returns the span of the closer match that ends last in text,
+// preferring the one that starts first when two end at the same place, or nil
+// when no closer is found.
 func lastCloser(text string, closers []*regexp.Regexp) []int {
+	var best []int
 	for _, closer := range closers {
-		if all := closer.FindAllStringIndex(text, -1); len(all) > 0 {
-			return all[len(all)-1]
+		all := closer.FindAllStringIndex(text, -1)
+		if len(all) == 0 {
+			continue
+		}
+		last := all[len(all)-1]
+		if best == nil || last[1] > best[1] || (last[1] == best[1] && last[0] < best[0]) {
+			best = last
 		}
 	}
-	return nil
+	return best
 }
 
 // RedactRowValues replaces the row values an engine quotes in an error or log

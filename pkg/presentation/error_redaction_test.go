@@ -83,9 +83,44 @@ func TestRedactRowValues(t *testing.T) {
 			want: "commit repair of 3 chunks of public.users: timeout",
 		},
 		{
-			name: "MySQL value that failed to convert",
-			in:   "Error 1366 (HY000): Incorrect integer value: 'ada\\'s' for column 'age' at row 7; Truncated incorrect DOUBLE value: 'abc'",
-			want: "Error 1366 (HY000): Incorrect integer value: '[value redacted]' for column 'age' at row 7; Truncated incorrect DOUBLE value: '[value redacted]'",
+			name: "MySQL value that failed to convert for a column",
+			in:   "Error 1366 (HY000): Incorrect integer value: 'ada\\'s' for column 'age' at row 7",
+			want: "Error 1366 (HY000): Incorrect integer value: '[value redacted]' for column 'age' at row 7",
+		},
+		{
+			name: "MySQL value that failed to convert without a column",
+			in:   "Error 1292 (22007): Truncated incorrect DOUBLE value: 'abc'",
+			want: "Error 1292 (22007): Truncated incorrect DOUBLE value: '[value redacted]'",
+		},
+		{
+			name: "MySQL converted value that imitates the column closer",
+			in:   "Truncated incorrect DOUBLE value: 'x' for column 'y' at row 1 secret'",
+			want: "Truncated incorrect DOUBLE value: '[value redacted]'",
+		},
+		{
+			name: "two conversion errors on one line hide the text between them",
+			in:   "Incorrect integer value: 'ada' for column 'age' at row 7; Truncated incorrect DOUBLE value: 'abc'",
+			want: "Incorrect integer value: '[value redacted]'",
+		},
+		{
+			name: "PostgreSQL exclusion conflict names both rows",
+			in:   "conflicting key value violates exclusion constraint \"no_overlap\" DETAIL: Key (room, during)=(101, [a,b)) conflicts with existing key (room, during)=(101, [a,c)).",
+			want: "conflicting key value violates exclusion constraint \"no_overlap\" DETAIL: Key (room, during)=([value redacted]) conflicts with existing key (room, during)=([value redacted]).",
+		},
+		{
+			name: "PostgreSQL row no partition accepts",
+			in:   "no partition of relation \"events\" found for row DETAIL: Partition key of the failing row contains (id) = (5).",
+			want: "no partition of relation \"events\" found for row DETAIL: Partition key of the failing row contains (id) = ([value redacted]).",
+		},
+		{
+			name: "PostgreSQL chunk boundary found NULL",
+			in:   "chunk boundary on public.users from 4200 is NULL",
+			want: "chunk boundary on public.users from [value redacted] is NULL",
+		},
+		{
+			name: "PostgreSQL failing row hides a later SQLSTATE",
+			in:   "DETAIL: Failing row contains (7, -1). (SQLSTATE 23514)",
+			want: "DETAIL: Failing row contains ([value redacted])",
 		},
 		{
 			name: "PostgreSQL value that failed to parse",
