@@ -967,6 +967,38 @@ func completedForwardTaskBeforeCancellation(applies []*storage.Apply, tasks []*s
 // reconciliation) must honor the durable apply outcome. The aggregate check is
 // updated separately to reflect the new status on the PR.
 func (h *Handler) updateCheckRecordForApplyResult(ctx context.Context, repo string, pr int, apply *storage.Apply) (bool, error) {
+	return h.storeApplyResult(ctx, repo, pr, apply, applyResultForTerminalApply)
+}
+
+// updateHeldCheckRecordForApplyResult stores a completed apply's result only
+// while the apply still holds its row in progress. It is for a writer that
+// publishes the outcome after the apply's own terminal refresh may already
+// have run: once that refresh or a later plan settled the row, the write
+// changes nothing, so a delayed retry never brings back a block an operator
+// already reconciled.
+func (h *Handler) updateHeldCheckRecordForApplyResult(ctx context.Context, repo string, pr int, apply *storage.Apply) (bool, error) {
+	return h.storeApplyResult(ctx, repo, pr, apply, applyResultWhileHeld)
+}
+
+// applyResultWrite selects which rows a stored apply result may replace.
+type applyResultWrite uint8
+
+const (
+	// applyResultForTerminalApply is the apply's own terminal write and stale
+	// reconciliation. A completed rollback, a cancelled apply, or a narrowed
+	// apply may replace a row it does not own, so a claim that never landed
+	// still blocks stale success.
+	applyResultForTerminalApply applyResultWrite = iota
+	// applyResultWhileHeld replaces only a row the apply still holds in
+	// progress.
+	applyResultWhileHeld
+)
+
+func (h *Handler) storeApplyResult(ctx context.Context, repo string, pr int, apply *storage.Apply, write applyResultWrite) (bool, error) {
+	markActionRequired := h.service.Storage().Checks().MarkActionRequiredForApply
+	if write == applyResultWhileHeld {
+		markActionRequired = h.service.Storage().Checks().MarkActionRequiredForHeldApply
+	}
 	// Metrics keep cancellation and rollback finalization distinct from ordinary
 	// apply completion so operators can alert on each outcome separately.
 	operation := "apply_finished"
@@ -1047,7 +1079,7 @@ func (h *Handler) updateCheckRecordForApplyResult(ctx context.Context, repo stri
 		// MarkActionRequiredForApply releases check ownership (unlike
 		// CompleteForApply, which retains it) so a re-apply of the reverted
 		// change can claim the row.
-		updated, err = h.service.Storage().Checks().MarkActionRequiredForApply(ctx, check, apply)
+		updated, err = markActionRequired(ctx, check, apply)
 		if err != nil {
 			recordOutcome("error")
 			return false, fmt.Errorf("mark stored check state action_required after rollback repo %s pr %d environment %s database_type %s database %s: %w",
@@ -1067,7 +1099,7 @@ func (h *Handler) updateCheckRecordForApplyResult(ctx context.Context, repo stri
 		check.HasChanges = true
 		check.BlockingReason = applyCancelledBlock.blockingReason
 		check.ErrorMessage = applyCancelledBlock.message
-		updated, err = h.service.Storage().Checks().MarkActionRequiredForApply(ctx, check, apply)
+		updated, err = markActionRequired(ctx, check, apply)
 		if err != nil {
 			recordOutcome("error")
 			return false, fmt.Errorf("mark stored check state action_required after cancelled apply repo %s pr %d environment %s database_type %s database %s: %w",
@@ -1104,7 +1136,7 @@ func (h *Handler) updateCheckRecordForApplyResult(ctx context.Context, repo stri
 		}
 		// MarkActionRequiredForApply releases check ownership, so the plan of
 		// the whole environment that lifts this block can write its result.
-		updated, err = h.service.Storage().Checks().MarkActionRequiredForApply(ctx, check, apply)
+		updated, err = markActionRequired(ctx, check, apply)
 		if err != nil {
 			recordOutcome("error")
 			return false, fmt.Errorf("mark stored check state action_required after apply narrowed to one target repo %s pr %d environment %s database_type %s database %s: %w",

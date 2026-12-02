@@ -19,14 +19,16 @@ import (
 // apply's result and folding a later environment's aggregate leaves that
 // aggregate waiting on a prerequisite that has already passed, and nothing
 // else re-folds it until someone comments or pushes. This path closes that
-// gap: a fold that fails here fails the request, and the request retries.
+// gap: a fold that fails, or that needs another pass, fails the request, and
+// the request retries.
 //
 // Every write is safe to repeat. The stored check write lands only while the
-// apply still owns the row and it is still in progress, so whichever of this
-// path and the terminal refresh runs second changes nothing. The fold rewrites
-// each aggregate from stored check state. When this path is the one that
-// stored the outcome, it also runs the re-plan the terminal refresh would have
-// owed the PR, since the terminal refresh then finds nothing left to do.
+// apply still holds its row in progress, so once the terminal refresh or a
+// later plan has settled the row, this path changes nothing and only folds
+// what is stored. The fold rewrites each aggregate from stored check state.
+// After a fold lands, the re-plan the terminal refresh owes a PR whose head
+// moved runs under its own eligibility guard, so a retry after an attempt that
+// stored the result and then failed still re-plans.
 //
 // A request from an apply that ran outside a PR has no originating PR, and
 // returns nil.
@@ -77,9 +79,18 @@ func (h *Handler) publishOriginatingApplyOutcome(ctx context.Context, req *stora
 		return nil
 	}
 
-	stored, err := h.updateCheckRecordForApplyResult(ctx, apply.Repository, apply.PullRequest, apply)
-	if err != nil {
-		return fmt.Errorf("store outcome of apply %s on %s#%d: %w", apply.ApplyIdentifier, apply.Repository, apply.PullRequest, err)
+	stored := false
+	if state.IsState(apply.State, state.Apply.Completed) {
+		stored, err = h.updateHeldCheckRecordForApplyResult(ctx, apply.Repository, apply.PullRequest, apply)
+		if err != nil {
+			return fmt.Errorf("store outcome of apply %s on %s#%d: %w", apply.ApplyIdentifier, apply.Repository, apply.PullRequest, err)
+		}
+	} else {
+		// Merge gate requests come only from completed applies. Any other
+		// terminal outcome is left to the apply's own terminal refresh and
+		// stale reconciliation; this path only folds what they stored.
+		h.logger.Warn("merge gate request's apply did not complete; folding the stored check state without storing the apply's outcome",
+			apply.LogAttrs()...)
 	}
 
 	installationID := apply.InstallationID
@@ -103,16 +114,17 @@ func (h *Handler) publishOriginatingApplyOutcome(ctx context.Context, req *stora
 	if err != nil {
 		return fmt.Errorf("read head of %s#%d to publish outcome of apply %s: %w", apply.Repository, apply.PullRequest, apply.ApplyIdentifier, err)
 	}
-	if stored {
-		check, err = h.service.Storage().Checks().Get(prCtx, apply.Repository, apply.PullRequest, apply.Environment, apply.DatabaseType, apply.Database)
-		if err != nil {
-			return fmt.Errorf("reload stored check state for apply %s on %s#%d: %w", apply.ApplyIdentifier, apply.Repository, apply.PullRequest, err)
-		}
-		if check == nil {
-			h.logger.Info("merge gate found the originating PR's stored check state removed after storing the apply's outcome; nothing to publish",
-				apply.LogAttrs()...)
-			return nil
-		}
+	// Reload on every attempt, not only when this one stored the outcome: an
+	// earlier attempt may have stored it and then failed to fold, and the
+	// re-plan below decides from the row as it stands now.
+	check, err = h.service.Storage().Checks().Get(prCtx, apply.Repository, apply.PullRequest, apply.Environment, apply.DatabaseType, apply.Database)
+	if err != nil {
+		return fmt.Errorf("reload stored check state for apply %s on %s#%d: %w", apply.ApplyIdentifier, apply.Repository, apply.PullRequest, err)
+	}
+	if check == nil {
+		h.logger.Info("merge gate found the originating PR's stored check state removed before publishing the apply's outcome; nothing to publish",
+			apply.LogAttrs()...)
+		return nil
 	}
 	sha := aggregatePublishSHA(check, prInfo)
 	foldCtx := publishHeadCtx(withApplyOutcomePublication(prCtx), apply, prInfo)
@@ -121,11 +133,26 @@ func (h *Handler) publishOriginatingApplyOutcome(ctx context.Context, req *stora
 	if err != nil {
 		return fmt.Errorf("update aggregate Check Runs on %s#%d@%s for apply %s: %w", apply.Repository, apply.PullRequest, sha, apply.ApplyIdentifier, err)
 	}
+	if aggregateFoldNeedsAnotherPass(followUp) {
+		// The fold stopped without publishing, for example because the head
+		// moved or could not be re-verified. The re-fold it scheduled lives in
+		// this pod's memory, so the durable request keeps the retry.
+		return fmt.Errorf("aggregate fold on %s#%d@%s for apply %s needs another pass", apply.Repository, apply.PullRequest, sha, apply.ApplyIdentifier)
+	}
 	h.logger.Info("merge gate published the apply's outcome on every environment's aggregate Check Run of the originating PR",
 		append(apply.LogAttrs(), "head_sha", sha, "stored_outcome", stored)...)
 
-	if stored {
-		h.replanAfterTerminalApply(apply, check, prInfo)
-	}
+	h.replanAfterTerminalApply(apply, check, prInfo)
 	return nil
+}
+
+// aggregateFoldNeedsAnotherPass reports whether a fold that returned no error
+// still left a re-fold to do, so a caller that owns a durable retry keeps it.
+func aggregateFoldNeedsAnotherPass(followUp aggregateFoldFollowUp) bool {
+	switch followUp {
+	case aggregateFoldScheduleRefold, aggregateFoldScheduleParticipantRefold:
+		return true
+	default:
+		return false
+	}
 }

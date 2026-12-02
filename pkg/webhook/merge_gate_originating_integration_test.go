@@ -198,3 +198,129 @@ func TestE2EMergeGateRetriesWhenOriginatingOutcomeCannotPublish(t *testing.T) {
 	require.NotNil(t, retrying.RetryAfter)
 	assert.Contains(t, retrying.LastError, "read head of octocat/hello-world#1 to publish outcome of apply "+apply.ApplyIdentifier)
 }
+
+// recordOriginatingStagingRequest records the merge gate request a completed
+// staging apply on PR 1 leaves behind.
+func recordOriginatingStagingRequest(t *testing.T, svc *api.Service, dbName string, apply *storage.Apply) {
+	t.Helper()
+	recordRefreshRequest(t, svc, &storage.MergeGateRequest{
+		ApplyID:         apply.ID,
+		ApplyIdentifier: apply.ApplyIdentifier,
+		Environment:     "staging",
+		DatabaseType:    "mysql",
+		DatabaseName:    dbName,
+		Repository:      "octocat/hello-world",
+		ChangeKey:       "1",
+		RequestedBy:     apply.Caller,
+	})
+}
+
+// A rollback completes in staging and its pod records the rollback block.
+// The operator then makes the PR match the target and plans staging, which
+// clears the block. The merge gate request the rollback recorded runs after
+// that, for example on a retry. It must not bring the rollback block back:
+// the stored row keeps the plan's passing result and the request completes.
+func TestE2EMergeGateKeepsAPlanThatSettledTheOriginatingCheck(t *testing.T) {
+	clearMergeGateRequests(t)
+	dbName := "webhook_mergegate_origin_settled"
+	svc := setupE2EService(t, dbName)
+	setupOriginatingPRTwoEnvironments(t, svc, dbName)
+
+	client, mux := setupGitHubServer(t)
+	setupFakeGitHubForPlan(t, mux, map[string]string{
+		"users.sql": "CREATE TABLE `users` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;",
+	}, fmt.Sprintf("database: %s\ntype: mysql\n", dbName), dbName)
+	h := newE2EHandler(t, svc, client)
+	drainWebhookWorkOnCleanup(t, h)
+
+	rollback := completedApplyAt(t, svc, dbName, fmt.Sprintf("apply_origin_settled_%d", time.Now().UnixNano()), time.Now())
+	rollback.Options = storage.MarshalApplyOptions(storage.ApplyOptions{Rollback: true})
+	require.NoError(t, svc.Storage().Applies().Update(t.Context(), rollback))
+	// The plan that reconciled staging released the row and passed it.
+	seedRefreshTargetCheck(t, svc, 1, "staging", dbName, checkStatusCompleted, checkConclusionSuccess, "")
+	recordOriginatingStagingRequest(t, svc, dbName, rollback)
+
+	h.drainMergeGateRequests(t.Context(), mergeGateTestLeaseOwner)
+
+	staging, err := svc.Storage().Checks().Get(t.Context(), "octocat/hello-world", 1, "staging", "mysql", dbName)
+	require.NoError(t, err)
+	require.NotNil(t, staging)
+	assert.Equal(t, checkStatusCompleted, staging.Status)
+	assert.Equal(t, checkConclusionSuccess, staging.Conclusion)
+	assert.Empty(t, staging.BlockingReason, "the rollback block the plan cleared must stay cleared")
+
+	finished, err := svc.Storage().MergeGateRequests().GetByApplyID(t.Context(), rollback.ID)
+	require.NoError(t, err)
+	require.NotNil(t, finished)
+	assert.Equal(t, storage.MergeGateCompleted, finished.State)
+}
+
+// The PR head moves while the merge gate publishes the originating PR's
+// apply outcome, so the fold stops without publishing. The request is kept
+// for a retry instead of completing, because the re-fold the fold scheduled
+// lives only in this pod's memory.
+func TestE2EMergeGateRetriesWhenTheOriginatingFoldNeedsAnotherPass(t *testing.T) {
+	clearMergeGateRequests(t)
+	dbName := "webhook_mergegate_origin_moved"
+	svc := setupE2EService(t, dbName)
+	setupOriginatingPRTwoEnvironments(t, svc, dbName)
+
+	client, mux := setupGitHubServer(t)
+	result := setupFakeGitHubForPlan(t, mux, map[string]string{
+		"users.sql": "CREATE TABLE `users` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;",
+	}, fmt.Sprintf("database: %s\ntype: mysql\n", dbName), dbName)
+	// The publish reads abc123; the fold's own reads see the pushed head.
+	result.HeadSHAs = []string{"abc123", "newsha456"}
+	h := newE2EHandler(t, svc, client)
+	drainWebhookWorkOnCleanup(t, h)
+
+	apply := completedApplyAt(t, svc, dbName, fmt.Sprintf("apply_origin_moved_%d", time.Now().UnixNano()), time.Now())
+	seedOriginatingStagingCheck(t, svc, dbName, apply, checkStatusInProgress, "")
+	recordOriginatingStagingRequest(t, svc, dbName, apply)
+
+	h.drainMergeGateRequests(t.Context(), mergeGateTestLeaseOwner)
+
+	retrying, err := svc.Storage().MergeGateRequests().GetByApplyID(t.Context(), apply.ID)
+	require.NoError(t, err)
+	require.NotNil(t, retrying)
+	assert.NotEqual(t, storage.MergeGateCompleted, retrying.State)
+	assert.Equal(t, 1, retrying.Attempts)
+	require.NotNil(t, retrying.RetryAfter)
+	assert.Contains(t, retrying.LastError, "aggregate fold on octocat/hello-world#1@abc123 for apply "+apply.ApplyIdentifier+" needs another pass")
+}
+
+// An earlier attempt stored staging's result and then failed before it could
+// fold, and the PR head has since moved. The retry finds the result already
+// stored, so it writes nothing, but it still runs the re-plan the PR is owed:
+// no plan result covers the new head, and nothing else would re-plan it.
+func TestE2EMergeGateReplansTheOriginatingPRWhenAnEarlierAttemptStoredTheResult(t *testing.T) {
+	clearMergeGateRequests(t)
+	dbName := "webhook_mergegate_origin_replan"
+	svc := setupE2EService(t, dbName)
+	setupOriginatingPRTwoEnvironments(t, svc, dbName)
+
+	client, mux := setupGitHubServer(t)
+	result := setupFakeGitHubForPlan(t, mux, map[string]string{
+		"users.sql": "CREATE TABLE `users` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;",
+	}, fmt.Sprintf("database: %s\ntype: mysql\n", dbName), dbName)
+	result.HeadSHAs = []string{"newsha456"}
+	registerFreshBaseComparison(t, mux, "newsha456")
+	h := newE2EHandler(t, svc, client)
+	drainWebhookWorkOnCleanup(t, h)
+
+	apply := completedApplyAt(t, svc, dbName, fmt.Sprintf("apply_origin_replan_%d", time.Now().UnixNano()), time.Now())
+	seedOriginatingStagingCheck(t, svc, dbName, apply, checkStatusCompleted, checkConclusionSuccess)
+	recordOriginatingStagingRequest(t, svc, dbName, apply)
+
+	h.drainMergeGateRequests(t.Context(), mergeGateTestLeaseOwner)
+
+	finished, err := svc.Storage().MergeGateRequests().GetByApplyID(t.Context(), apply.ID)
+	require.NoError(t, err)
+	require.NotNil(t, finished)
+	assert.Equal(t, storage.MergeGateCompleted, finished.State)
+
+	require.Eventually(t, func() bool {
+		staging, err := svc.Storage().Checks().Get(t.Context(), "octocat/hello-world", 1, "staging", "mysql", dbName)
+		return err == nil && staging != nil && staging.HeadSHA == "newsha456"
+	}, webhookIntegrationPollDeadline, 100*time.Millisecond, "the re-plan must store a result for the new head")
+}
