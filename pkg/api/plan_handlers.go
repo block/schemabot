@@ -257,8 +257,24 @@ func (s *Service) handlePullSchema(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp, err := s.ExecutePullSchema(r.Context(), req)
+	// The budget ends the reads before the server-wide write timeout does, so
+	// a pull that cannot finish answers 504 instead of running on after its
+	// answer can no longer be delivered.
+	ctx, cancel := context.WithTimeout(r.Context(), apitypes.PullBudget)
+	defer cancel()
+	resp, err := s.ExecutePullSchema(ctx, req)
 	if err != nil {
+		if callerAbandonedPull(r.Context(), err) {
+			s.logger.Warn("pull schema abandoned: the caller closed the request before the pull finished",
+				"database", req.Database, "environment", req.Environment, "error", err)
+			return
+		}
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() != nil {
+			s.logger.Error("pull schema did not finish within its budget",
+				"database", req.Database, "environment", req.Environment, "budget", apitypes.PullBudget, "error", err)
+			s.writeError(w, http.StatusGatewayTimeout, pullBudgetExceededMessage(req.Database, req.Environment))
+			return
+		}
 		if typeMismatchErr, ok := errors.AsType[*databaseTypeMismatchError](err); ok {
 			s.logger.Warn("pull schema rejected for mismatched database type", "database", req.Database, "environment", req.Environment, "request_type", typeMismatchErr.RequestType, "config_type", typeMismatchErr.ConfigType)
 			s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeInvalidRequest, err.Error())
@@ -1978,6 +1994,21 @@ const (
 func pullFailureMessage(database, environment string) string {
 	return fmt.Sprintf("pull schema failed for database %q in environment %q: SchemaBot hit an internal error while reading the live schema. "+
 		"Retry in a moment. %s", database, environment, retryFailureTail)
+}
+
+// callerAbandonedPull reports whether a failed pull ended because the caller
+// closed the request. The request context is the signal: an error that merely
+// wraps context.Canceled can come from a sibling read the pull cancelled itself
+// after a genuine failure, which must still be logged as that failure.
+func callerAbandonedPull(requestCtx context.Context, err error) bool {
+	return errors.Is(err, context.Canceled) && errors.Is(requestCtx.Err(), context.Canceled)
+}
+
+// pullBudgetExceededMessage is the 504 body of a pull that did not finish
+// within apitypes.PullBudget.
+func pullBudgetExceededMessage(database, environment string) string {
+	return fmt.Sprintf("pull schema for database %q in environment %q did not finish within %d seconds. "+
+		"Pull fewer namespaces with --namespace, or retry in a moment.", database, environment, int(apitypes.PullBudget.Seconds()))
 }
 
 // pullUnavailableMessage is the 503 body of a pull whose remote deployment

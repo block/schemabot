@@ -772,6 +772,27 @@ failure. The default budgets, and how to tune them, are in
 consumer is a periodic sync that pulls each database on a schedule and keeps
 its own copy, not a per-request passthrough.
 
+An environment whose targets each hold their own schema is read member by
+member, up to 16 members at once and up to 4 namespaces at once on each. A pull
+has 28 seconds to finish, inside the 30-second request timeout. One that does
+not answers `504` and stops reading; narrow it with `--namespace` or retry.
+
+<details>
+<summary>Pull that ran out of time (HTTP 504)</summary>
+
+```http
+HTTP/1.1 504 Gateway Timeout
+Content-Type: application/json
+```
+
+```json
+{
+  "error": "pull schema for database \"orders\" in environment \"production\" did not finish within 28 seconds. Pull fewer namespaces with --namespace, or retry in a moment."
+}
+```
+
+</details>
+
 <details>
 <summary>Rate-limited pull example (HTTP 429)</summary>
 

@@ -28,8 +28,17 @@ import (
 // pullMemberConcurrency bounds how many rollout members are pulled at once. Each
 // member costs one live-schema read per namespace against an often remote
 // target, so a cap keeps a wide environment's pull from opening an unbounded
-// number of concurrent connections across regions.
-const pullMemberConcurrency = 4
+// number of concurrent connections across regions. Members are separate
+// databases, so the cap protects the data planes serving the reads rather than
+// any one target; a sharded environment of dozens of members has to finish
+// inside the caller's pull budget.
+const pullMemberConcurrency = 16
+
+// pullNamespaceConcurrency bounds how many of one target's namespaces are read
+// at once. Every namespace of a target lives on the same database server, so
+// this cap, not the member cap, is what bounds the connections one pull opens
+// against a single target.
+const pullNamespaceConcurrency = 4
 
 // pullTargetSchema fetches one execution target's live schema, one call per
 // namespace, and merges the results into a single response.
@@ -88,54 +97,32 @@ func (s *Service) pullTargetSchema(
 	// set: a reference from one pulled namespace into another is held to the
 	// rules a plan of the files from all of them applies.
 	importNamespaces := slices.DeleteFunc(slices.Clone(namespaces), func(namespace string) bool { return namespace == "" })
-	for _, namespace := range namespaces {
-		resp, pullErr := client.PullSchema(ctx, &ternv1.PullSchemaRequest{
-			Database:      req.Database,
-			Type:          target.DatabaseType,
-			Target:        target.Target,
-			Environment:   req.Environment,
-			Namespace:     namespace,
-			CatalogDetail: catalogDetail,
-			// Passed through rather than decided here: only the caller knows
-			// whether it reports every skipped table.
-			SkipUnrepresentableTables: req.SkipUnrepresentableTables,
-			ImportNamespaces:          importNamespaces,
+
+	// The namespaces are read concurrently under a small cap, so a target pinning
+	// several schemas costs about its slowest read rather than the sum of them.
+	// Responses land in fixed positions and are merged in request order after
+	// every read finishes, so the result does not depend on which read finished
+	// first.
+	responses := make([]*ternv1.PullSchemaResponse, len(namespaces))
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(pullNamespaceConcurrency)
+	for i, namespace := range namespaces {
+		g.Go(func() error {
+			resp, err := s.pullTargetNamespace(gctx, req, target, client, namespace, importNamespaces, catalogDetail)
+			if err != nil {
+				span.RecordError(err, trace.WithAttributes(attribute.String("namespace", namespace)))
+				span.SetStatus(otelcodes.Error, "pull schema failed")
+				return err
+			}
+			responses[i] = resp
+			return nil
 		})
-		if pullErr != nil {
-			span.RecordError(pullErr, trace.WithAttributes(attribute.String("namespace", namespace)))
-			span.SetStatus(otelcodes.Error, "pull schema failed")
-			s.logger.Error("ExecutePullSchema: routing client PullSchema failed",
-				"database", req.Database,
-				"type", target.DatabaseType,
-				"deployment", target.Deployment,
-				"target", target.Target,
-				"environment", req.Environment,
-				"namespace", namespace,
-				"endpoint", client.Endpoint(),
-				"is_remote", isRemoteTarget,
-				"error", pullErr,
-			)
-			if isRemoteTarget && grpcstatus.Code(pullErr) == grpccodes.Unavailable {
-				return nil, &RemoteDeploymentUnavailableError{
-					Deployment: target.Deployment,
-					Target:     target.Target,
-					Err:        pullErr,
-				}
-			}
-			// Whether pull is supported is the data plane's answer — it depends
-			// on which engine backs the deployment — so the 501 is derived from
-			// the pull attempt instead of gating on database type. One sentinel
-			// check covers both routes: the local client returns
-			// ErrPullSchemaUnsupportedType directly, and the gRPC client
-			// re-derives the same sentinel from the remote data plane's own
-			// unsupported verdict (infrastructure Unimplemented errors
-			// deliberately fall through as ordinary failures).
-			if errors.Is(pullErr, tern.ErrPullSchemaUnsupportedType) {
-				return nil, &unsupportedPullSchemaError{DatabaseType: target.DatabaseType}
-			}
-			return nil, pullErr
-		}
-		if err := mergePullSchemaResponse(merged, resp, namespace); err != nil {
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	for i, namespace := range namespaces {
+		if err := mergePullSchemaResponse(merged, responses[i], namespace); err != nil {
 			span.RecordError(err, trace.WithAttributes(attribute.String("namespace", namespace)))
 			span.SetStatus(otelcodes.Error, "merge pull schema response")
 			return nil, err
@@ -144,6 +131,77 @@ func (s *Service) pullTargetSchema(
 
 	span.SetAttributes(attribute.Int("table_count", int(merged.TableCount)))
 	return merged, nil
+}
+
+// pullTargetNamespace reads one namespace of one target and classifies a
+// failure into the error the pull answers with.
+//
+// A read that ended because its context did, whether the caller hung up, the
+// pull's budget ran out, or a sibling read failed first, is logged at debug: the
+// read did not fail, it was stopped, and the pull logs the outcome that stopped
+// it once. Logging each abandoned read at error would turn one cancelled pull
+// of a wide environment into an error per member and namespace.
+func (s *Service) pullTargetNamespace(
+	ctx context.Context,
+	req apitypes.PullSchemaRequest,
+	target routing.ExecutionTarget,
+	client tern.Client,
+	namespace string,
+	importNamespaces []string,
+	catalogDetail ternv1.PullCatalogDetail,
+) (*ternv1.PullSchemaResponse, error) {
+	resp, pullErr := client.PullSchema(ctx, &ternv1.PullSchemaRequest{
+		Database:      req.Database,
+		Type:          target.DatabaseType,
+		Target:        target.Target,
+		Environment:   req.Environment,
+		Namespace:     namespace,
+		CatalogDetail: catalogDetail,
+		// Passed through rather than decided here: only the caller knows
+		// whether it reports every skipped table.
+		SkipUnrepresentableTables: req.SkipUnrepresentableTables,
+		ImportNamespaces:          importNamespaces,
+	})
+	if pullErr == nil {
+		return resp, nil
+	}
+	isRemoteTarget := client.IsRemote()
+	logAttrs := []any{
+		"database", req.Database,
+		"type", target.DatabaseType,
+		"deployment", target.Deployment,
+		"target", target.Target,
+		"environment", req.Environment,
+		"namespace", namespace,
+		"endpoint", client.Endpoint(),
+		"is_remote", isRemoteTarget,
+		"error", pullErr,
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		s.logger.Debug("ExecutePullSchema: namespace read stopped with its context",
+			append(logAttrs, "context_error", ctxErr)...)
+		return nil, fmt.Errorf("pull namespace %q of target %s: %w", namespace, target.MemberID(), ctxErr)
+	}
+	s.logger.Error("ExecutePullSchema: routing client PullSchema failed", logAttrs...)
+	if isRemoteTarget && grpcstatus.Code(pullErr) == grpccodes.Unavailable {
+		return nil, &RemoteDeploymentUnavailableError{
+			Deployment: target.Deployment,
+			Target:     target.Target,
+			Err:        pullErr,
+		}
+	}
+	// Whether pull is supported is the data plane's answer — it depends
+	// on which engine backs the deployment — so the 501 is derived from
+	// the pull attempt instead of gating on database type. One sentinel
+	// check covers both routes: the local client returns
+	// ErrPullSchemaUnsupportedType directly, and the gRPC client
+	// re-derives the same sentinel from the remote data plane's own
+	// unsupported verdict (infrastructure Unimplemented errors
+	// deliberately fall through as ordinary failures).
+	if errors.Is(pullErr, tern.ErrPullSchemaUnsupportedType) {
+		return nil, &unsupportedPullSchemaError{DatabaseType: target.DatabaseType}
+	}
+	return nil, pullErr
 }
 
 // memberPullNamespaces narrows the namespaces a pull asks one target for to the
