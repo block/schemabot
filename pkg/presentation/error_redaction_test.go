@@ -19,8 +19,8 @@ func TestRedactRowValues(t *testing.T) {
 	}{
 		{
 			name: "string bounds of a single-column key range",
-			in:   "recopy chunk `account_token` >= \"tok_a3rb\" AND `account_token` < \"tok_a4bj\": failed to delete existing rows on target 0: context deadline exceeded",
-			want: "recopy chunk `account_token` >= [value redacted] AND `account_token` < [value redacted]: failed to delete existing rows on target 0: context deadline exceeded",
+			in:   "recopy chunk `sku` >= \"sku-0100\" AND `sku` < \"sku-0200\": failed to delete existing rows on target 0: context deadline exceeded",
+			want: "recopy chunk `sku` >= [value redacted] AND `sku` < [value redacted]: failed to delete existing rows on target 0: context deadline exceeded",
 		},
 		{
 			name: "numeric and string bounds of a composite key range",

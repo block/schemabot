@@ -12,11 +12,11 @@ import (
 
 // keyRangeError is an engine error that names the key range it was repairing,
 // with the range's bounds quoted from the table's rows.
-const keyRangeError = "lockless checksum failed: recopy chunk `account_token` >= \"tok_a3rb\" AND `account_token` < \"tok_a4bj\": failed to delete existing rows on target 0: context deadline exceeded"
+const keyRangeError = "lockless checksum failed: recopy chunk `sku` >= \"sku-0100\" AND `sku` < \"sku-0200\": failed to delete existing rows on target 0: context deadline exceeded"
 
 // redactedKeyRangeError is keyRangeError as a PR comment shows it: the same
 // sentence with the bounds replaced.
-const redactedKeyRangeError = "lockless checksum failed: recopy chunk `account_token` &gt;= [value redacted] AND `account_token` &lt; [value redacted]: failed to delete existing rows on target 0: context deadline exceeded"
+const redactedKeyRangeError = "lockless checksum failed: recopy chunk `sku` &gt;= [value redacted] AND `sku` &lt; [value redacted]: failed to delete existing rows on target 0: context deadline exceeded"
 
 // An apply whose engine fails while repairing a key range reports that range
 // with its bounds, which are values from the table's rows. The PR comment is
@@ -45,8 +45,8 @@ func TestApplyCommentNeverQuotesRowValues(t *testing.T) {
 	}
 	assertRedacted := func(t *testing.T, rendered string) {
 		t.Helper()
-		assert.NotContains(t, rendered, "tok_a3rb")
-		assert.NotContains(t, rendered, "tok_a4bj")
+		assert.NotContains(t, rendered, "sku-0100")
+		assert.NotContains(t, rendered, "sku-0200")
 		assert.Contains(t, rendered, redactedKeyRangeError)
 	}
 
@@ -79,9 +79,9 @@ func TestApplyCommentNeverQuotesRowValues(t *testing.T) {
 		rendered := RenderFailureLogs([]LogGroupData{{Entries: []LogEntryData{
 			{CreatedAt: at, Level: "error", Message: "[accounts] " + keyRangeError},
 		}}}, GitHubIssueCommentMaxChars)
-		assert.NotContains(t, rendered, "tok_a3rb")
-		assert.NotContains(t, rendered, "tok_a4bj")
-		assert.Contains(t, rendered, "recopy chunk `account_token` >= [value redacted] AND `account_token` < [value redacted]: failed to delete")
+		assert.NotContains(t, rendered, "sku-0100")
+		assert.NotContains(t, rendered, "sku-0200")
+		assert.Contains(t, rendered, "recopy chunk `sku` >= [value redacted] AND `sku` < [value redacted]: failed to delete")
 	})
 }
 
@@ -91,7 +91,7 @@ func TestApplyCommentNeverQuotesRowValues(t *testing.T) {
 // one behind.
 func TestCellErrorNeverQuotesRowValues(t *testing.T) {
 	assert.Equal(t,
-		"lockless checksum failed: recopy chunk `account_token` >= [value redacted] AND `account_token` < [value redacted]: failed to delete existing rows on target 0: context deadline exceeded",
+		"lockless checksum failed: recopy chunk `sku` >= [value redacted] AND `sku` < [value redacted]: failed to delete existing rows on target 0: context deadline exceeded",
 		sanitizeCellError(keyRangeError))
 
 	long := strings.Repeat("x", maxCellErrorLen-10) + " `id` = \"secret-value\""

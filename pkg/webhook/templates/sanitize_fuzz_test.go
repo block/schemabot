@@ -23,7 +23,7 @@ var sanitizerSeeds = []string{
 	"fence breakout ```\n# not a heading",
 	"``\x01`",
 	"red\x1b[31malert re\u202enamed.txt\u202c",
-	"recopy chunk `account_token` >= \"tok_a3rb\" AND `account_token` < \"tok_a4bj\": context deadline exceeded",
+	"recopy chunk `sku` >= \"sku-0100\" AND `sku` < \"sku-0200\": context deadline exceeded",
 	"Duplicate entry 'ada@example.com' for key 'users.email'",
 	strings.Repeat("x", maxCommentErrorLen-20) + " `id` = \"secret-value\"",
 	strings.Repeat("é", maxCommentErrorLen+100),

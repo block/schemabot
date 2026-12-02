@@ -25,9 +25,9 @@ func TestSanitizeCheckRunErrorSummary(t *testing.T) {
 	})
 
 	t.Run("row values an engine error quotes are redacted", func(t *testing.T) {
-		got := sanitizeCheckRunErrorSummary("recopy chunk `account_token` >= \"tok_a3rb\" AND `account_token` < \"tok_a4bj\": context deadline exceeded")
+		got := sanitizeCheckRunErrorSummary("recopy chunk `sku` >= \"sku-0100\" AND `sku` < \"sku-0200\": context deadline exceeded")
 
-		assert.Equal(t, "recopy chunk &#96;account_token&#96; &gt;= &#91;value redacted&#93; AND &#96;account_token&#96; &lt; &#91;value redacted&#93;: context deadline exceeded", got)
+		assert.Equal(t, "recopy chunk &#96;sku&#96; &gt;= &#91;value redacted&#93; AND &#96;sku&#96; &lt; &#91;value redacted&#93;: context deadline exceeded", got)
 	})
 
 	t.Run("ampersands escape exactly once, including around escaped angle brackets", func(t *testing.T) {
