@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 
 	"github.com/block/schemabot/pkg/namedlock"
 	"github.com/block/schemabot/pkg/state"
@@ -206,6 +207,93 @@ func markResumed(ctx context.Context, tx *rebindTx, req *storage.ApplyControlReq
 	return nil
 }
 
+// recordJoiningCommand records commandID on the pending request it joins, under
+// the row lock requestPending holds, when it is the latest command to reach the
+// request (ApplyControlRequest.JoinedByControlCommand). Once the request
+// settles, a re-send of the joining command then finds it settled instead of
+// re-arming it, as a re-send of the command that created it does. A command
+// that asks for other operations than the pending request is bound to is not
+// joining it: the caller refuses that command (a cutover for another operation
+// of the apply), so recording it would later answer its re-send with an
+// outcome it never had. It returns the request as it now stands.
+func (s *controlRequestStore) recordJoiningCommand(ctx context.Context, tx *rebindTx, pending, req *storage.ApplyControlRequest, commandID string) (*storage.ApplyControlRequest, error) {
+	if commandID == "" {
+		// A request that names no command, such as one from the CLI, has
+		// nothing to record; the pending request answers it as it stands.
+		return pending, nil
+	}
+	pendingFor, err := pending.CutoverOperationIDs()
+	if err != nil {
+		return nil, fmt.Errorf("read the operations of pending control request for apply %d operation %s: %w", pending.ApplyID, pending.Operation, err)
+	}
+	requestedFor, err := req.CutoverOperationIDs()
+	if err != nil {
+		return nil, fmt.Errorf("read the operations command %s asks for on apply %d operation %s: %w", commandID, req.ApplyID, req.Operation, err)
+	}
+	if !slices.Equal(pendingFor, requestedFor) {
+		slog.DebugContext(ctx, "command asks for other operations than the pending control request; not recording it, since the caller refuses it",
+			"apply_id", pending.ApplyID, "operation", pending.Operation, "command_id", commandID,
+			"pending_for_operations", pendingFor, "requested_for_operations", requestedFor)
+		return pending, nil
+	}
+	record, err := pending.JoinedByControlCommand(commandID)
+	if err != nil {
+		return nil, fmt.Errorf("read the command of pending control request for apply %d operation %s: %w", pending.ApplyID, pending.Operation, err)
+	}
+	if !record {
+		recorded, err := pending.ControlCommandID()
+		if err != nil {
+			return nil, fmt.Errorf("read the command of pending control request for apply %d operation %s: %w", pending.ApplyID, pending.Operation, err)
+		}
+		// The recorded command is this one, a later one from the same
+		// origin, or one with no order against it (JoinedByControlCommand).
+		// Only the first two answer this command once the request settles.
+		slog.DebugContext(ctx, "pending control request keeps its recorded command; the joining command is the same, earlier, or has no order against it",
+			"apply_id", pending.ApplyID, "operation", pending.Operation, "command_id", commandID, "recorded_command_id", recorded)
+		return pending, nil
+	}
+	metadata, err := storage.WithControlCommandID(pending.Metadata, commandID)
+	if err != nil {
+		return nil, fmt.Errorf("record command %s on pending control request for apply %d operation %s: %w", commandID, pending.ApplyID, pending.Operation, err)
+	}
+	// The request keeps its revision: the driver that settles it settles the
+	// same request, which now answers one more command. updated_at = updated_at
+	// keeps the column's ON UPDATE default from stamping this as a new request.
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE apply_control_requests
+		SET metadata = ?, updated_at = updated_at
+		WHERE id = ?
+	`, nullJSON(metadata), pending.ID); err != nil {
+		return nil, fmt.Errorf("record command %s on pending control request for apply %d operation %s: %w", commandID, pending.ApplyID, pending.Operation, err)
+	}
+	slog.DebugContext(ctx, "recorded the latest command to join a pending control request",
+		"apply_id", pending.ApplyID, "operation", pending.Operation, "command_id", commandID)
+	return s.getByIDForUpdate(ctx, tx, pending.ID)
+}
+
+// rearmMetadata is the metadata a settled request is re-armed with. A re-arm
+// that names its command records it. One that names none, such as a retry from
+// the CLI, keeps the command the request already carries, so a later re-send
+// of that command still finds the request settled by it rather than re-arming
+// it a second time.
+func rearmMetadata(settled *storage.ApplyControlRequest, metadata []byte, commandID string) ([]byte, error) {
+	if commandID != "" {
+		return metadata, nil
+	}
+	recorded, err := settled.ControlCommandID()
+	if err != nil {
+		return nil, fmt.Errorf("read the command of control request for apply %d operation %s: %w", settled.ApplyID, settled.Operation, err)
+	}
+	if recorded == "" {
+		return metadata, nil
+	}
+	carried, err := storage.WithControlCommandID(metadata, recorded)
+	if err != nil {
+		return nil, fmt.Errorf("keep command %s when re-arming control request for apply %d operation %s: %w", recorded, settled.ApplyID, settled.Operation, err)
+	}
+	return carried, nil
+}
+
 func (s *controlRequestStore) requestPending(ctx context.Context, req *storage.ApplyControlRequest, superseded storage.ControlOperation, commandID string) (*storage.ApplyControlRequest, bool, error) {
 	metadata := nullJSON(req.Metadata)
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
@@ -252,10 +340,14 @@ func (s *controlRequestStore) requestPending(ctx context.Context, req *storage.A
 		return nil, false, err
 	}
 	if existing != nil && existing.Status == storage.ControlRequestPending {
+		joined, err := s.recordJoiningCommand(ctx, tx, existing, req, commandID)
+		if err != nil {
+			return nil, false, err
+		}
 		if err := tx.Commit(); err != nil {
 			return nil, false, fmt.Errorf("commit pending control request read for apply %d operation %s: %w", req.ApplyID, req.Operation, err)
 		}
-		return existing, true, nil
+		return joined, true, nil
 	}
 	if settledByCommand, err := existing.SettledByControlCommand(commandID); err != nil {
 		return nil, false, fmt.Errorf("read the command of control request for apply %d operation %s: %w", req.ApplyID, req.Operation, err)
@@ -279,12 +371,16 @@ func (s *controlRequestStore) requestPending(ctx context.Context, req *storage.A
 		return nil, false, err
 	}
 	if existing != nil {
-		_, err := tx.ExecContext(ctx, `
+		rearmed, err := rearmMetadata(existing, req.Metadata, commandID)
+		if err != nil {
+			return nil, false, err
+		}
+		_, err = tx.ExecContext(ctx, `
 			UPDATE apply_control_requests
 			SET status = ?, requested_by = ?, error_message = NULL, metadata = ?,
 				completed_at = NULL, updated_at = NOW(), revision = revision + 1
 			WHERE id = ?
-		`, storage.ControlRequestPending, req.RequestedBy, metadata, existing.ID)
+		`, storage.ControlRequestPending, req.RequestedBy, nullJSON(rearmed), existing.ID)
 		if err != nil {
 			return nil, false, fmt.Errorf("reset control request for apply %d operation %s to pending: %w", req.ApplyID, req.Operation, err)
 		}
