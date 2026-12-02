@@ -511,7 +511,9 @@ all.
 | `DROP INDEX` | Remove the index's `CREATE INDEX` from the file, and remove the `DROP INDEX` |
 | A data change, such as `INSERT` | Remove it, and load the data outside SchemaBot |
 | `GRANT` | Remove it, and grant privileges outside SchemaBot |
-| A function, trigger, view, materialized view, domain, sequence, statistics object, rule, extension, schema, a type other than an enum, or a comment on anything but a policy | Remove it, and manage the object outside SchemaBot. A policy comment stays, as in [Row-level security](#row-level-security) |
+| `CREATE EXTENSION` | Install the extension on the database outside SchemaBot, and remove the statement. Tables can use its types once it is installed. See [Extension schemas](#extension-schemas) |
+| `CREATE SCHEMA` | Create the schema on the database outside SchemaBot, and remove the statement |
+| A function, trigger, view, materialized view, domain, sequence, statistics object, rule, a type other than an enum, or a comment on anything but a policy | Remove it, and manage the object outside SchemaBot. A policy comment stays, as in [Row-level security](#row-level-security) |
 
 To drop a table, delete its file. See
 [Tables with no schema file](#tables-with-no-schema-file).

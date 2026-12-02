@@ -180,10 +180,14 @@ func disallowedStatementMessage(object statement.DeclaredObject) string {
 		return fmt.Sprintf("%s Move this %s to the file of the table it belongs to.", desiredFileHolds, object)
 	case statement.DeclaredGrant:
 		return "SchemaBot doesn't manage privileges. Remove this statement from the file, and grant privileges outside SchemaBot."
+	case statement.DeclaredExtension:
+		return "SchemaBot doesn't install extensions. Install this extension on the database outside SchemaBot, and remove the statement from the file. Tables can use its types once it is installed."
+	case statement.DeclaredSchema:
+		return "SchemaBot doesn't create schemas. Create this schema on the database outside SchemaBot, and remove the statement from the file."
 	case statement.DeclaredComment, statement.DeclaredTrigger, statement.DeclaredFunction,
 		statement.DeclaredView, statement.DeclaredMaterializedView, statement.DeclaredDomain,
 		statement.DeclaredStatistics, statement.DeclaredSequence, statement.DeclaredType,
-		statement.DeclaredExtension, statement.DeclaredSchema, statement.DeclaredRule:
+		statement.DeclaredRule:
 		return fmt.Sprintf("SchemaBot doesn't manage this %s. Remove the statement from the file, and manage the %s outside SchemaBot.", object, object)
 	default:
 		return undeclaredStatementMessage(statement.KindOther)
