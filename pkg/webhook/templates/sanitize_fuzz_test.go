@@ -23,6 +23,9 @@ var sanitizerSeeds = []string{
 	"fence breakout ```\n# not a heading",
 	"``\x01`",
 	"red\x1b[31malert re\u202enamed.txt\u202c",
+	"recopy chunk `sku` >= \"sku-0100\" AND `sku` < \"sku-0200\": context deadline exceeded",
+	"Duplicate entry 'ada@example.com' for key 'users.email'",
+	strings.Repeat("x", maxCommentErrorLen-20) + " `id` = \"secret-value\"",
 	strings.Repeat("é", maxCommentErrorLen+100),
 	strings.Repeat("x", maxCommentErrorLen-10) + " /etc/schemabot/ca/bundle.pem",
 }
@@ -34,6 +37,8 @@ func requireNoPartialMarker(t *testing.T, got string) {
 	t.Helper()
 	require.Equal(t, strings.Count(got, presentation.RedactionMarker), strings.Count(got, "[endpoint"),
 		"partial redaction marker in %q", got)
+	require.Equal(t, strings.Count(got, presentation.RowValueMarker), strings.Count(got, "[value"),
+		"partial row value marker in %q", got)
 }
 
 // FuzzSanitizeCommentError checks the structural guarantees the comment
@@ -45,7 +50,7 @@ func FuzzSanitizeCommentError(f *testing.F) {
 		f.Add(seed)
 	}
 	f.Fuzz(func(t *testing.T, in string) {
-		if strings.Contains(in, "[endpoint") {
+		if strings.Contains(in, "[endpoint") || strings.Contains(in, "[value") {
 			return // marker integrity is only guaranteed when the input carries no marker fragments of its own
 		}
 		got := sanitizeCommentError(in)
@@ -72,7 +77,7 @@ func FuzzSanitizeLogText(f *testing.F) {
 		f.Add(seed)
 	}
 	f.Fuzz(func(t *testing.T, in string) {
-		if strings.Contains(in, "[endpoint") {
+		if strings.Contains(in, "[endpoint") || strings.Contains(in, "[value") {
 			return // marker integrity is only guaranteed when the input carries no marker fragments of its own
 		}
 		got := sanitizeLogText(in)
