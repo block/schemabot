@@ -171,6 +171,42 @@ host: orders.cluster-abc.us-west-2.rds.amazonaws.com
 dbname: orders
 ```
 
+### Rotating target credentials
+
+How SchemaBot picks up a rotated password depends on where the target is
+configured:
+
+- **A `databases` environment** (the `dsn` and `dsn_from` examples above)
+  resolves its DSN once, when SchemaBot first connects to it, and keeps that
+  connection. Restart the server after rotating its credentials.
+- **A [`target_resolver` target](#postgresql-dsn_from-targets) with
+  `dsn_from`** picks up rotated credentials on its own. SchemaBot assembles
+  the DSN on every request and replaces the cached connection when the DSN
+  changes.
+- **A `target_resolver` target with `dsn`** keeps the credentials it started
+  with. Restart the server after rotating them.
+
+On a `target_resolver` server, two more checks help with a rotation:
+
+- **At startup**, SchemaBot checks every MySQL and PostgreSQL target it can
+  list. It connects with the target's credentials, runs `SELECT 1`, and logs
+  and counts each failure (`schemabot.target.probe.total`), so a rotated
+  password or a revoked login shows up at deploy time rather than at the next
+  schema change. A passing check proves only that the credentials log in, not
+  that they hold the grants a plan or apply needs.
+- **When the database rejects the credentials** during a read (pulling a
+  schema, planning, or diffing), SchemaBot resolves the target again and
+  retries the read once on a fresh connection. If the target cannot be resolved
+  again, or the retry is rejected too, it stops retrying reads on that target
+  for 30 seconds. The pause only skips the retry: every request still
+  assembles the `dsn_from` DSN first, so a corrected secret takes effect on the
+  next request, even before the 30 seconds are up. Applies, resumes, and
+  control commands are never retried: a credential failure there is returned
+  as is, so rerun the command once the credentials are fixed.
+
+[Target credential self-heal](design/target-credential-self-heal.md) records
+the design.
+
 ### Per-target schema overrides
 
 Static `target_resolver.targets` entries require exact lowercase engine types

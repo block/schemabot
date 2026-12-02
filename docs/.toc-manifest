@@ -9,16 +9,17 @@ docs/architecture.md
 docs/auth.md
 docs/check-runs.md
 docs/configuration.md
+docs/design/grpc-control-edge-cases.md
+docs/design/partitioned-parent-index-flow.md
+docs/design/target-credential-self-heal.md
 docs/direct-execution.md
 docs/engines.md
 docs/freeze.md
 docs/github-app-setup.md
-docs/grpc-control-edge-cases.md
 docs/invariants.md
 docs/lint-and-safety-levels.md
 docs/mysql.md
 docs/namespaces.md
-docs/partitioned-parent-index-flow.md
 docs/pending-drops.md
 docs/postgresql.md
 docs/pre-merge-workflow.md
@@ -26,5 +27,4 @@ docs/schema-intelligence.md
 docs/storage-outage-behavior.md
 docs/storage-schema.md
 docs/strata-engine.md
-docs/target-credential-self-heal.md
 docs/vitess.md

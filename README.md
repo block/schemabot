@@ -119,8 +119,6 @@ Guides and reference:
 - [Agent skill](./skills/schemabot/SKILL.md): Drop a ready-made SchemaBot skill into Claude Code, Codex, or goose
 - [Safety invariants](./docs/invariants.md): Understand the guardrails behind each change
 - [Architecture](./docs/architecture.md): Follow a change from start to finish
-- [Target credential self-heal](./docs/target-credential-self-heal.md): Understand target probes and credential rotation recovery
-- [Partition-aware index builds](./docs/partitioned-parent-index-flow.md): See the decision for online indexes on partitioned PostgreSQL tables
 - [Ideas behind SchemaBot](./docs/inspiration.md): The projects that helped shape it
 - [Contributing](./CONTRIBUTING.md): Come build with us
 
