@@ -55,3 +55,25 @@ func TestExecuteRollbackPlanKeepsNothingAfterTableChangesOnly(t *testing.T) {
 	assert.Empty(t, resp.RollbackKeeps)
 	assert.Empty(t, resp.RollbackKeepsPlanID)
 }
+
+// A source plan holding a set of new objects that cannot be read refuses the
+// rollback before its plan is stored, so no stored rollback plan is left
+// behind without a plan ID returned to the caller.
+func TestExecuteRollbackPlanRefusesAnUnreadableSetBeforeStoringThePlan(t *testing.T) {
+	source := rollbackSourcePlan()
+	source.DatabaseType = storage.DatabaseTypePostgres
+	source.Namespaces["payments"].Tables = []storage.TableChange{{
+		Table: "orders", Operation: "create",
+		DDL: "CREATE TYPE payments.order_status AS ENUM ('new'); CREATE TABLE billing.orders (id bigint PRIMARY KEY);",
+	}}
+	plans := &rollbackSourcePlanStore{source: source}
+	svc, apply := newRollbackExemptService(plans, &ternv1.PlanResponse{PlanId: "plan_rollback"})
+	apply.DatabaseType = storage.DatabaseTypePostgres
+	database := svc.config.Databases["payments"]
+	database.Type = storage.DatabaseTypePostgres
+	svc.config.Databases["payments"] = database
+
+	_, err := svc.ExecuteRollbackPlanForApply(t.Context(), apply)
+	require.ErrorContains(t, err, "list the changes a rollback of apply apply_rollback keeps")
+	assert.Nil(t, plans.created, "a refused rollback stores no plan")
+}

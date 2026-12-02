@@ -2791,9 +2791,9 @@ func TestExecutePullSchemaLintsPostgresNamespaces(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, resp)
 	assert.Equal(t, []*apitypes.LintViolationResponse{
-		{Table: "events", Linter: "primary_key", Severity: "warning", Message: "No primary key defined"},
+		{Table: "events", Linter: "primary_key", Severity: "warning", Message: "No primary key defined", Suggestion: "Every table should have an explicit primary key"},
 		{Table: "events", Column: "weight", Linter: "has_float", Severity: "warning", Message: `Column "weight" in table "events" uses "real" data type`},
-		{Table: "orders", Column: "id", Linter: "primary_key", Severity: "warning", Message: `Primary key column "id" in table "orders" uses "integer"; allowed types: bigint, uuid`},
+		{Table: "orders", Column: "id", Linter: "primary_key", Severity: "warning", Message: `Primary key column "id" in table "orders" uses "integer"`, Suggestion: `Change column "id" to a supported column type ("bigint", "uuid")`},
 	}, resp.Namespaces["public"].Lint)
 	require.NotNil(t, resp.Namespaces["billing"].Lint)
 	assert.Empty(t, resp.Namespaces["billing"].Lint)
@@ -3967,11 +3967,16 @@ func TestEnqueueAuthorizedApplyWakesOperatorForQueuedApply(t *testing.T) {
 // by padding the schema file content, so tests can probe either side of the
 // API request body limit.
 func planBodyOfSize(t *testing.T, totalSize int) string {
-	const envelope = `{"database":"testdb","environment":"staging","type":"mysql","schema_files":{"testdb":{"files":{"big.sql":"%s"}}}}`
-	overhead := len(envelope) - len("%s")
-	require.Greater(t, totalSize, overhead)
-	return fmt.Sprintf(envelope, strings.Repeat("a", totalSize-overhead))
+	require.Greater(t, totalSize, planBodyOverhead)
+	return fmt.Sprintf(planBodyEnvelope, strings.Repeat("a", totalSize-planBodyOverhead))
 }
+
+// planBodyEnvelope is the /api/plan payload planBodyOfSize pads, and
+// planBodyOverhead is its length without the schema file content.
+const (
+	planBodyEnvelope = `{"database":"testdb","environment":"staging","type":"mysql","schema_files":{"testdb":{"files":{"big.sql":"%s"}}}}`
+	planBodyOverhead = len(planBodyEnvelope) - len("%s")
+)
 
 // A request body over the API limit is rejected with 413 and an error that
 // tells the caller the limit, instead of being buffered into server memory.
@@ -3995,10 +4000,15 @@ func TestAPIRoutesRejectOversizedRequestBody(t *testing.T) {
 }
 
 // A request body just under the API limit passes the size check and reaches
-// normal request handling. The request can still fail validation downstream,
-// but never with the body-size error.
+// normal request handling: the plan reaches the data plane with the whole
+// schema file intact. The data plane here refuses the plan at once, so the
+// request fails downstream, but never with the body-size error.
 func TestAPIRoutesAcceptBodyUnderSizeLimit(t *testing.T) {
-	svc := newTestService()
+	dataPlane := &mockTernClient{planErr: errors.New("plan refused by the test data plane")}
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	svc := New(&mockStorage{}, testServerConfig(), map[string]tern.Client{
+		DefaultDeployment + "/staging": dataPlane,
+	}, logger)
 	mux := http.NewServeMux()
 	svc.ConfigureRoutes(mux)
 
@@ -4011,6 +4021,10 @@ func TestAPIRoutesAcceptBodyUnderSizeLimit(t *testing.T) {
 
 	assert.NotEqual(t, http.StatusRequestEntityTooLarge, w.Code)
 	assert.NotContains(t, w.Body.String(), "request body exceeds")
+	require.NotNil(t, dataPlane.planReq, "the plan should reach the data plane")
+	schemaFile := dataPlane.planReq.GetSchemaFiles()["testdb"].GetFiles()["big.sql"]
+	assert.Equal(t, maxAPIRequestBodyBytes-1-planBodyOverhead, len(schemaFile),
+		"the data plane should receive the whole schema file")
 }
 
 func TestPlanHandlerRejectsClientSuppliedSchemaPath(t *testing.T) {

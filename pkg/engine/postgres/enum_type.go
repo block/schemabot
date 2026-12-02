@@ -26,23 +26,26 @@ import (
 // change listing the file's labels, executable when the connected role may
 // create in the schema, as the configured table owner when there is one. A
 // type that already carries every label the file lists plans no change. A
-// file the live type cannot converge onto (a name that holds another kind of
-// type, a dropped, renamed or reordered label) fails the plan with the
+// live label the file no longer lists stays on the type, since PostgreSQL
+// cannot drop one, and the plan warns for it. A file the live type cannot
+// converge onto (a name that holds another kind of type, a replaced or
+// reordered label) fails the plan with the
 // planner's refusal, since PostgreSQL cannot drop or move an enum label and
 // no plan could reach the file. Every label the type lacks is one ALTER TYPE
 // ... ADD VALUE change, executable when the connected role may alter the
 // type. A step the role cannot run is blocked with the grant it needs.
 //
 // INV: RV-4 — an enum change SchemaBot cannot apply is blocked at plan time.
-func planEnumType(ctx context.Context, pool *pgxpool.Pool, database, namespace string, desired pgstatement.DesiredEnumType, parser ddl.StatementParser, tableOwner string) ([]engine.TableChange, error) {
+func planEnumType(ctx context.Context, pool *pgxpool.Pool, database, namespace string, desired pgstatement.DesiredEnumType, parser ddl.StatementParser, tableOwner string) ([]engine.TableChange, []engine.LintViolation, error) {
 	report, err := diffplan.PlanEnumType(ctx, pool, namespace, desired)
 	if err != nil {
-		return nil, fmt.Errorf("plan PostgreSQL enum type %q: %w", desired.Name(), err)
+		return nil, nil, fmt.Errorf("plan PostgreSQL enum type %q: %w", desired.Name(), err)
 	}
 	changes, err := enumTypeChanges(database, namespace, report, parser)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	warnings := enumLabelKeptWarnings(database, namespace, report)
 	create := createsEnumType(changes)
 	check := func(ctx context.Context) error {
 		if create {
@@ -52,7 +55,41 @@ func planEnumType(ctx context.Context, pool *pgxpool.Pool, database, namespace s
 		_, err := preflight.CheckEnumTarget(ctx, pool, pgstatement.TypeName{Schema: report.Schema, Name: report.Type})
 		return err
 	}
-	return blockEnumTypeWithoutAccess(ctx, database, report, changes, create, check)
+	changes, err = blockEnumTypeWithoutAccess(ctx, database, report, changes, create, check)
+	if err != nil {
+		return nil, nil, err
+	}
+	return changes, warnings, nil
+}
+
+// linterEnumLabelKept names the warning for a live enum label the file no
+// longer lists.
+const linterEnumLabelKept = "enum_label_kept"
+
+// enumLabelKeptWarnings warns for each label the live type carries that the
+// file no longer lists. PostgreSQL cannot drop an enum label, so the plan
+// leaves it on the type, and rows can still hold it. That is not unsafe, so
+// it is a warning, not a block, and the plan still adds the labels the file
+// lists. Without the warning a file that only drops a label would plan no
+// change at all. The type is named with its schema, so the same type name in
+// two schemas gets two warnings rather than one.
+func enumLabelKeptWarnings(database, namespace string, report pgplan.Report) []engine.LintViolation {
+	var warnings []engine.LintViolation
+	for _, advisory := range report.Advisories {
+		if advisory.Kind != schemadiff.AdvisoryEnumLabelKept {
+			continue
+		}
+		slog.Info("PostgreSQL plan keeps an enum label the file no longer lists",
+			"database", database, "namespace", namespace, "enum_type", report.Type, "label", advisory.Label)
+		warnings = append(warnings, engine.LintViolation{
+			Table:    report.Type,
+			Linter:   linterEnumLabelKept,
+			Severity: "warning",
+			Message: fmt.Sprintf("PostgreSQL cannot drop an enum label, so label %s stays on enum type %s, and rows can still hold it. Remove it from any code that still writes it",
+				enumLabelLiteral(advisory.Label), quoteName(report.Schema, report.Type)),
+		})
+	}
+	return warnings
 }
 
 // createsEnumType reports whether an enum type's planned changes create the
@@ -105,7 +142,7 @@ func enumTypeChanges(database, namespace string, report pgplan.Report, parser dd
 			return nil, err
 		}
 		mode, reason := "", ""
-		verdict := executionVerdict(report.FormatVersion, "", statement, report.Type)
+		verdict := executionVerdict(report.FormatVersion, "", statement, report.Schema, report.Type)
 		if verdict.mode != "" {
 			// The table mapping words its reasons for a table, so the
 			// blocked step gets a sentence of its own that names the type,

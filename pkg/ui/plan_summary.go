@@ -38,6 +38,18 @@ type planTableKey struct {
 	table     string
 }
 
+// AddNewObjects counts each enum type and each table a set of new objects
+// creates in one transaction. A new table's indexes are part of its create, so
+// they are not counted on their own.
+func (c *PlanCounts) AddNewObjects(namespace string, types, tables []string) {
+	for _, name := range types {
+		c.AddTable(namespace, "create_type", name)
+	}
+	for _, name := range tables {
+		c.AddTable(namespace, "create", name)
+	}
+}
+
 // AddTable counts a classified statement. op is the lowercase operation
 // ("create", "alter", "drop", "create_index", "drop_index", "alter_type",
 // "create_type"). A table-level op is counted once per (namespace, op, table),

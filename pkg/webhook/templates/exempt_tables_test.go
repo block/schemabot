@@ -9,7 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const exemptLine = "ℹ️ Ignored tables in namespace `app` (archive naming): `events_archive_2025_01`, `orders_archive_2024`"
+const exemptLine = "ℹ️ Tables in `app` kept because their names mark them as archives: `events_archive_2025_01`, `orders_archive_2024`"
 
 func exemptPlanData() PlanCommentData {
 	return PlanCommentData{
@@ -29,7 +29,7 @@ func TestRenderPlanComment_ExemptTablesDisclosedPerNamespace(t *testing.T) {
 	data.ExemptTables = append(data.ExemptTables, ExemptTablesData{Namespace: "audit", Tables: []string{"logs_archive_2023"}, Reason: "archive naming"})
 	out := RenderPlanComment(data)
 	assert.Contains(t, out, exemptLine)
-	assert.Contains(t, out, "ℹ️ Ignored tables in namespace `audit` (archive naming): `logs_archive_2023`")
+	assert.Contains(t, out, "ℹ️ Tables in `audit` kept because their names mark them as archives: `logs_archive_2023`")
 }
 
 func TestRenderPlanComment_ExemptTablesDisclosedOnNoChanges(t *testing.T) {
@@ -50,7 +50,7 @@ func TestRenderPlanComment_ExemptTablesReasonStaysInline(t *testing.T) {
 
 func TestRenderPlanComment_NoExemptTablesNoDisclosure(t *testing.T) {
 	out := RenderPlanComment(PlanCommentData{Database: "testapp", Environment: "staging"})
-	assert.NotContains(t, out, "Ignored tables in namespace")
+	assert.NotContains(t, out, "Tables in `")
 }
 
 // A namespace entry that carries no tables is not a disclosure: the no-changes
@@ -104,7 +104,7 @@ func TestRenderMultiEnvPlanComment_ExemptTablesIdenticalRenderedOnce(t *testing.
 		Plans: map[string]*PlanCommentData{"staging": &staging, "production": &production},
 	})
 	assert.Equal(t, 1, strings.Count(out, exemptLine))
-	assert.NotContains(t, out, "**Staging**: tables in namespace")
+	assert.NotContains(t, out, "**Staging**: tables in `")
 }
 
 // When environments exempted different live tables, the all-clean multi-env
@@ -119,8 +119,8 @@ func TestRenderMultiEnvPlanComment_ExemptTablesDivergentPerEnv(t *testing.T) {
 		Database: "testapp", Environments: []string{"staging", "production"},
 		Plans: map[string]*PlanCommentData{"staging": &staging, "production": &production},
 	})
-	assert.Contains(t, out, "ℹ️ **Staging**: ignored tables in namespace `app` (archive naming): `events_archive_2025_01`, `orders_archive_2024`")
-	assert.Contains(t, out, "ℹ️ **Production**: ignored tables in namespace `app` (archive naming): `orders_archive_2024`")
+	assert.Contains(t, out, "ℹ️ **Staging**: tables in `app` kept because their names mark them as archives: `events_archive_2025_01`, `orders_archive_2024`")
+	assert.Contains(t, out, "ℹ️ **Production**: tables in `app` kept because their names mark them as archives: `orders_archive_2024`")
 	assert.NotContains(t, out, exemptLine)
 }
 
@@ -136,8 +136,8 @@ func TestRenderMultiEnvPlanComment_ExemptTablesSameShapeDifferentNames(t *testin
 		Database: "testapp", Environments: []string{"staging", "production"},
 		Plans: map[string]*PlanCommentData{"staging": &staging, "production": &production},
 	})
-	assert.Contains(t, out, "ℹ️ **Staging**: ignored tables in namespace `app` (archive naming): `events_archive_2025_01`, `orders_archive_2024`")
-	assert.Contains(t, out, "ℹ️ **Production**: ignored tables in namespace `app` (archive naming): `events_archive_2025_02`, `orders_archive_2023`")
+	assert.Contains(t, out, "ℹ️ **Staging**: tables in `app` kept because their names mark them as archives: `events_archive_2025_01`, `orders_archive_2024`")
+	assert.Contains(t, out, "ℹ️ **Production**: tables in `app` kept because their names mark them as archives: `events_archive_2025_02`, `orders_archive_2023`")
 	assert.NotContains(t, out, exemptLine)
 }
 
@@ -178,8 +178,8 @@ func TestRenderMultiEnvPlanComment_ExemptTablesUnderEnvironmentSections(t *testi
 	assert.Contains(t, stagingSection, "1 DDL statement")
 	assert.Contains(t, stagingSection, exemptLine)
 	assert.Contains(t, productionSection, "✅ **No schema changes detected**")
-	assert.Contains(t, productionSection, "ℹ️ Ignored tables in namespace `app` (archive naming): `orders_archive_2024`")
-	assert.NotContains(t, out, "**Staging**: tables in namespace")
+	assert.Contains(t, productionSection, "ℹ️ Tables in `app` kept because their names mark them as archives: `orders_archive_2024`")
+	assert.NotContains(t, out, "**Staging**: tables in `")
 }
 
 // An environment with nothing exempted alongside one that exempted tables is a
@@ -191,8 +191,8 @@ func TestRenderMultiEnvPlanComment_ExemptTablesOnlyInOneEnv(t *testing.T) {
 		Database: "testapp", Environments: []string{"staging", "production"},
 		Plans: map[string]*PlanCommentData{"staging": &staging, "production": &production},
 	})
-	assert.Equal(t, 1, strings.Count(strings.ToLower(out), "ignored tables in namespace"))
-	assert.Contains(t, out, "ℹ️ **Staging**: ignored tables in namespace `app`")
+	assert.Equal(t, 1, strings.Count(strings.ToLower(out), "tables in `app`"))
+	assert.Contains(t, out, "ℹ️ **Staging**: tables in `app`")
 }
 
 func exemptTableNames(n int) []string {
@@ -213,11 +213,11 @@ func TestRenderPlanComment_ManyExemptTablesCollapse(t *testing.T) {
 	out := RenderPlanComment(data)
 
 	assert.Contains(t, out, fmt.Sprintf(
-		"<summary>ℹ️ %d ignored tables in namespace <code>app</code> (ignore_tables)</summary>", len(tables)))
+		"<summary>ℹ️ %d tables in <code>app</code> excluded by <code>ignore_tables</code></summary>", len(tables)))
 	for _, name := range tables {
 		assert.Contains(t, out, "`"+name+"`")
 	}
-	assert.NotContains(t, out, "ℹ️ Ignored tables in namespace `app`")
+	assert.NotContains(t, out, "ℹ️ Tables in `app`")
 }
 
 // The count rides on the <summary>, which GitHub renders without expanding
@@ -228,7 +228,7 @@ func TestRenderPlanComment_CollapsedExemptCountVisibleUnexpanded(t *testing.T) {
 	data.ExemptTables = []ExemptTablesData{{Namespace: "app", Tables: exemptTableNames(9), Reason: "ignore_tables"}}
 	summary, _, found := strings.Cut(RenderPlanComment(data), "</summary>")
 	require.True(t, found)
-	assert.Contains(t, summary, "9 ignored tables in namespace <code>app</code>")
+	assert.Contains(t, summary, "9 tables in <code>app</code>")
 }
 
 // The fold is for lists long enough to wall the comment. A list at the limit
@@ -238,8 +238,8 @@ func TestRenderPlanComment_ExemptTablesAtLimitStayInline(t *testing.T) {
 	data.ExemptTables = []ExemptTablesData{{Namespace: "app", Tables: exemptTableNames(exemptTablesInlineLimit), Reason: "ignore_tables"}}
 	out := RenderPlanComment(data)
 
-	assert.Contains(t, out, "ℹ️ Ignored tables in namespace `app` (ignore_tables): `events_2026_01`")
-	assert.NotContains(t, out, "ignored tables in namespace (ignore_tables)</summary>")
+	assert.Contains(t, out, "ℹ️ Tables in `app` excluded by `ignore_tables`: `events_2026_01`")
+	assert.NotContains(t, out, "<summary>ℹ️ ", "a list at the limit is not folded")
 }
 
 // The folded header is HTML rather than markdown, so a namespace or reason
@@ -271,8 +271,8 @@ func TestRenderMultiEnvPlanComment_ManyExemptTablesCollapsePerEnv(t *testing.T) 
 		Plans: map[string]*PlanCommentData{"staging": &staging, "production": &production},
 	})
 
-	assert.Contains(t, out, "<summary>ℹ️ <b>Staging</b>: 7 ignored tables in namespace <code>app</code> (ignore_tables)</summary>")
-	assert.Contains(t, out, "ℹ️ **Production**: ignored tables in namespace `app`")
+	assert.Contains(t, out, "<summary>ℹ️ <b>Staging</b>: 7 tables in <code>app</code> excluded by <code>ignore_tables</code></summary>")
+	assert.Contains(t, out, "ℹ️ **Production**: tables in `app`")
 }
 
 // A target can hold thousands of archive tables partition rotation created.
@@ -290,7 +290,7 @@ func TestRenderPlanComment_ThousandsOfExemptTablesKeepThePlan(t *testing.T) {
 	out, replaced := FitGitHubComment(RenderPlanComment(data), "", "staging")
 	assert.False(t, replaced, "the disclosure must not push the plan past the comment limit")
 	assert.Contains(t, out, "ADD COLUMN `note`")
-	assert.Contains(t, out, "3000 ignored tables in namespace <code>app</code> (archive naming)")
+	assert.Contains(t, out, "3000 tables in <code>app</code> kept because their names mark them as archives")
 	assert.Contains(t, out, "`orders_archive_2025_0049`, and 2950 more")
 	assert.NotContains(t, out, "orders_archive_2025_0050")
 }

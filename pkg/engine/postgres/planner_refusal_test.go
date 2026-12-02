@@ -18,11 +18,13 @@ import (
 // renders for a statement on "users", written out in full so a wording change
 // is a reviewed change.
 var plannerRefusalSentences = map[planner.Reason]string{
-	planner.ReasonNotNullWithoutDefault: `statement for table "users" is refused: it adds a NOT NULL column with no default to a table that holds rows, which PostgreSQL refuses because every existing row would hold NULL; give the column a default, or add it without NOT NULL, fill every row, then declare NOT NULL in a later change, which SchemaBot runs online, then plan again`,
-	planner.ReasonReplicaIdentity:       `statement for table "users" is refused: it drops the index, key, or column the table's replica identity uses, which makes every UPDATE and DELETE on the table fail while a publication publishes them; point the table's replica identity at another index outside SchemaBot with ALTER TABLE ... REPLICA IDENTITY, then plan again`,
-	planner.ReasonCascadingDrop:         `statement for table "users" is refused: it drops with CASCADE, which also drops the views, policies, and foreign keys that depend on what it drops, none of which the plan shows; drop each dependent object as its own change, and remove CASCADE, then plan again`,
-	planner.ReasonColumnLimit:           `statement for table "users" is refused: it adds a column to a table that has used all 1600 of PostgreSQL's column numbers, and a dropped column keeps its number until its table is rebuilt; copy the table into a new one, which gives back the numbers its dropped columns hold (VACUUM FULL does not), then plan again`,
-	planner.ReasonUnsupportedOperation:  `statement for table "users" is refused: it uses an operation SchemaBot's PostgreSQL support has no safe way to run; make the change outside SchemaBot through a separately reviewed process, then plan again`,
+	planner.ReasonNotNullWithoutDefault:  `statement for table "users" is refused: it adds a NOT NULL column with no default to a table that holds rows, which PostgreSQL refuses because every existing row would hold NULL; give the column a default, or add it without NOT NULL, fill every row, then declare NOT NULL in a later change, which SchemaBot runs online, then plan again`,
+	planner.ReasonReplicaIdentity:        `statement for table "users" is refused: it drops the index, key, or column the table's replica identity uses, which makes every UPDATE and DELETE on the table fail while a publication publishes them; point the table's replica identity at another index outside SchemaBot with ALTER TABLE ... REPLICA IDENTITY, then plan again`,
+	planner.ReasonCascadingDrop:          `statement for table "users" is refused: it drops with CASCADE, which also drops the views, policies, and foreign keys that depend on what it drops, none of which the plan shows; drop each dependent object as its own change, and remove CASCADE, then plan again`,
+	planner.ReasonColumnLimit:            `statement for table "users" is refused: it adds a column to a table that has used all 1600 of PostgreSQL's column numbers, and a dropped column keeps its number until its table is rebuilt; copy the table into a new one, which gives back the numbers its dropped columns hold (VACUUM FULL does not), then plan again`,
+	planner.ReasonUnsupportedOperation:   `statement for table "users" is refused: it uses an operation SchemaBot's PostgreSQL support has no safe way to run; make the change outside SchemaBot through a separately reviewed process, then plan again`,
+	planner.ReasonTablespaceNotFound:     `statement for table "users" is refused: it sets a partitioned table's tablespace to one the server does not have, which PostgreSQL refuses; create the tablespace, or name one that exists, then plan again`,
+	planner.ReasonTablespaceCreateDenied: `statement for table "users" is refused: it sets a partitioned table's tablespace to one the connected role holds no CREATE privilege on, which PostgreSQL refuses; grant CREATE on the tablespace to the role, or name the database's default tablespace, which needs no grant, then plan again`,
 }
 
 // plannerNonRefusingReasons are the planner reasons that route an operation
@@ -64,7 +66,7 @@ func TestPlannerRefusalReasonCoversEveryReason(t *testing.T) {
 			want, ok := plannerRefusalSentences[reason]
 			require.True(t, ok, "planner reason %q has no refusal sentence", reason)
 			assert.Equal(t, stepVerdict{mode: engine.ExecutionModeBlocked, reason: want},
-				executionVerdict(pgplan.FormatVersion, "", refusedStatement(reason), "users"))
+				executionVerdict(pgplan.FormatVersion, "", refusedStatement(reason), "public", "users"))
 		})
 	}
 	assert.Len(t, plannerRefusalSentences, len(plannerRefusalClauses)+len(plannerRefusalClauseFuncs), "a clause has no golden sentence")
@@ -74,7 +76,7 @@ func TestPlannerRefusalReasonCoversEveryReason(t *testing.T) {
 // two operations refused for the same reason name it once.
 func TestPlannerRefusalReasonJoinsDistinctReasons(t *testing.T) {
 	got := executionVerdict(pgplan.FormatVersion, "",
-		refusedStatement(planner.ReasonNotNullWithoutDefault, planner.ReasonNotNullWithoutDefault, planner.ReasonUnsupportedOperation), "users")
+		refusedStatement(planner.ReasonNotNullWithoutDefault, planner.ReasonNotNullWithoutDefault, planner.ReasonUnsupportedOperation), "public", "users")
 	assert.Equal(t, stepVerdict{
 		mode: engine.ExecutionModeBlocked,
 		reason: `statement for table "users" is refused: it adds a NOT NULL column with no default to a table that holds rows, which PostgreSQL refuses because every existing row would hold NULL; give the column a default, or add it without NOT NULL, fill every row, then declare NOT NULL in a later change, which SchemaBot runs online; and ` +
@@ -91,7 +93,7 @@ func TestPlannerRefusalReasonUnknownReason(t *testing.T) {
 		reason:       `statement for table "users" is refused: it cannot be executed safely as written`,
 		unrecognized: &unrecognizedPlannerVocabulary{kind: "refusal_reason", value: "future-reason"},
 	}, executionVerdict(pgplan.FormatVersion, "",
-		refusedStatement(planner.ReasonNotNullWithoutDefault, planner.Reason("future-reason")), "users"))
+		refusedStatement(planner.ReasonNotNullWithoutDefault, planner.Reason("future-reason")), "public", "users"))
 }
 
 // Operations the planner routed to a backend do not count as refused, so a
@@ -104,7 +106,7 @@ func TestPlannerRefusalReasonSkipsOperationsNotRefused(t *testing.T) {
 	assert.Equal(t, stepVerdict{
 		mode:   engine.ExecutionModeBlocked,
 		reason: `statement for table "users" is refused: it cannot be executed safely as written`,
-	}, executionVerdict(pgplan.FormatVersion, "", st, "users"))
+	}, executionVerdict(pgplan.FormatVersion, "", st, "public", "users"))
 }
 
 // A statement that retypes a column a view reads and adds a NOT NULL column
@@ -120,7 +122,7 @@ func TestPlannerRefusalReasonJoinsDependentObjectsAndOtherReasons(t *testing.T) 
 		mode: engine.ExecutionModeBlocked,
 		reason: `statement for table "users" is refused: it changes or drops a column that view "public"."user_emails" reads; drop or redefine the view outside SchemaBot; and ` +
 			`it adds a NOT NULL column with no default to a table that holds rows, which PostgreSQL refuses because every existing row would hold NULL; give the column a default, or add it without NOT NULL, fill every row, then declare NOT NULL in a later change, which SchemaBot runs online, then plan again`,
-	}, executionVerdict(pgplan.FormatVersion, "", st, "users"))
+	}, executionVerdict(pgplan.FormatVersion, "", st, "public", "users"))
 }
 
 // A refusal reason this build has no sentence for is reported even beside a
@@ -135,7 +137,7 @@ func TestPlannerRefusalReasonUnknownReasonBesideADependentObject(t *testing.T) {
 		mode:         engine.ExecutionModeBlocked,
 		reason:       `statement for table "users" is refused: it cannot be executed safely as written`,
 		unrecognized: &unrecognizedPlannerVocabulary{kind: "refusal_reason", value: "future-reason"},
-	}, executionVerdict(pgplan.FormatVersion, "", st, "users"))
+	}, executionVerdict(pgplan.FormatVersion, "", st, "public", "users"))
 }
 
 // A column-limit refusal names the tables at the limit from the planner's
@@ -162,7 +164,37 @@ func TestPlannerRefusalNamesTheTablesAtTheColumnLimit(t *testing.T) {
 				{Route: planner.RouteRefuse, Reason: planner.ReasonColumnLimit, ColumnLimit: tc.numbers},
 			}}
 			assert.Equal(t, stepVerdict{mode: engine.ExecutionModeBlocked, reason: tc.want},
-				executionVerdict(pgplan.FormatVersion, "", st, "users"))
+				executionVerdict(pgplan.FormatVersion, "", st, "public", "users"))
+		})
+	}
+}
+
+// A NOT NULL column with nothing to fill it names the column it adds, so the
+// owner knows which column to give a default without reading the statement
+// again. A column whose domain makes it NOT NULL cannot be added nullable
+// first, so it gets the way through the domain's base type instead.
+func TestPlannerRefusalReasonNamesTheNotNullColumn(t *testing.T) {
+	cause := `statement for table "users" is refused: it adds NOT NULL column "tier" with no default to a table that holds rows, which PostgreSQL refuses because every existing row would hold NULL; `
+	for _, tc := range []struct {
+		name     string
+		decision planner.Decision
+		want     string
+	}{
+		{
+			name:     "plain type",
+			decision: planner.Decision{Route: planner.RouteRefuse, Reason: planner.ReasonNotNullWithoutDefault, Column: "tier"},
+			want:     cause + "give the column a default, or add it without NOT NULL, fill every row, then declare NOT NULL in a later change, which SchemaBot runs online, then plan again",
+		},
+		{
+			name:     "domain that makes it NOT NULL",
+			decision: planner.Decision{Route: planner.RouteRefuse, Reason: planner.ReasonNotNullWithoutDefault, Column: "tier", NotNullFromType: `"public"."tier_code"`},
+			want:     cause + planner.NotNullFromTypeHelp(`"public"."tier_code"`) + ", then plan again",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := pgplan.Statement{Disposition: router.DispositionRefuse, Decisions: []planner.Decision{tc.decision}}
+			assert.Equal(t, stepVerdict{mode: engine.ExecutionModeBlocked, reason: tc.want},
+				executionVerdict(pgplan.FormatVersion, "", st, "public", "users"))
 		})
 	}
 }

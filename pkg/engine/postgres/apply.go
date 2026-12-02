@@ -28,6 +28,7 @@ import (
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/ui"
 )
@@ -144,6 +145,9 @@ type nativeApply struct {
 	// enumTypeCreate marks the CREATE TYPE ... AS ENUM of a type the schema
 	// lacked when the plan was made.
 	enumTypeCreate bool
+	// newObjectSet marks a set of new enum types and tables created in one
+	// transaction.
+	newObjectSet bool
 	// dropped is the plan's record of the live object the statement drops,
 	// which the apply checks before dropping it: under the table's lock, or
 	// for an index drop, right before the concurrent drop.
@@ -409,6 +413,15 @@ func validateOptimisticShape(req *engine.ApplyRequest, tc engine.TableChange) (n
 	}
 	if req.Options["defer_cutover"] == "true" {
 		return nativeApply{}, fmt.Errorf("apply PostgreSQL table %q: deferred cutover is unsupported", tc.Table)
+	}
+	// A set of new objects names its types and tables together, so it is
+	// admitted before the single-table shapes, which refuse it.
+	set, isSet, err := newObjectSetForApply(req, tc)
+	if err != nil {
+		return nativeApply{}, err
+	}
+	if isSet {
+		return set, nil
 	}
 	// The same tier derivation runs again inside the background apply; this
 	// synchronous check exists so a statement shape the native-safe path
@@ -710,7 +723,7 @@ func (e *Engine) runOptimisticApply(ctx context.Context, conn targetConn, change
 			"namespace", change.namespace, "table", change.table,
 			"index_schema", invalidErr.Schema, "index", invalidErr.Index, "error", err)
 		cause, remedy := invalidIndexAdvice(invalidErr, nil, "")
-		detail := detailWithFinder(cause, duplicateRowsFinder(invalidErr, change.failedStep(err)), clauseSeparator+remedy)
+		detail := detailWithFinder(cause, duplicateRowsFinder(invalidErr, change.failedStep(err)), "", clauseSeparator+remedy, presentation.MaxErrorLen)
 		result := progressResult(engine.StateFailed, "failed", started, change, detail)
 		result.Retryable = invalidIndexRetryable(invalidErr)
 		publish(result)
@@ -729,7 +742,7 @@ func (e *Engine) runOptimisticApply(ctx context.Context, conn targetConn, change
 		if errors.As(err, &invalidErr) {
 			if finder := duplicateRowsFinder(invalidErr, change.failedStep(err)); finder != "" {
 				cause, remedy := r.clauses(err)
-				detail = detailWithFinder(recoveryLead(err)+cause, finder, remedy)
+				detail = detailWithFinder(recoveryLead(err)+cause, finder, "", remedy, presentation.MaxErrorLen)
 			}
 		}
 		publish(progressResult(engine.StateFailed, "refused", started, change, detail))
@@ -743,6 +756,12 @@ func (e *Engine) runOptimisticApply(ctx context.Context, conn targetConn, change
 			"namespace", change.namespace, "table", change.table, "error", err)
 	case failure.lockBudget:
 		logger.Warn("PostgreSQL native-safe schema change lost its lock budget; the drive will retry",
+			"namespace", change.namespace, "table", change.table, "error", err)
+	case failure.standbyMissing:
+		// The step never ran, so this is a wait on the server's replicas,
+		// not a failed statement. The error names the standbys, which stay
+		// in the server log and out of the published detail.
+		logger.Warn("PostgreSQL step was not run because a synchronous standby is missing; the drive will retry",
 			"namespace", change.namespace, "table", change.table, "error", err)
 	default:
 		logger.Error("PostgreSQL native-safe schema change failed",
@@ -765,6 +784,7 @@ type applyFailure struct {
 	retryable       bool
 	committedPrefix bool
 	lockBudget      bool
+	standbyMissing  bool
 }
 
 // classifyApplyFailure decides retryability from the failure's shape, in the
@@ -802,6 +822,9 @@ func classifyApplyFailure(err error, step failedStep) applyFailure {
 			retryable:  true,
 			lockBudget: true,
 		}
+	}
+	if standbyErr, ok := errors.AsType[*executor.SynchronousStandbyMissingError](err); ok {
+		return applyFailure{detail: led(synchronousStandbyDetail(standbyErr, table)), retryable: true, standbyMissing: true}
 	}
 	// Rows that break a constraint keep breaking it until someone changes
 	// them, which takes a person far longer than the drive's retries do, so
@@ -915,6 +938,38 @@ func unclassifiedFailureDetail(err error) string {
 		return sanitizeReasonText(fmt.Sprintf("PostgreSQL schema change failed (SQLSTATE %s); see server logs", pgErr.Code))
 	}
 	return "PostgreSQL schema change failed; see server logs"
+}
+
+// synchronousStandbyDetail names why a step that would block the table's
+// reads did not run on a server that waits for synchronous standbys, and
+// what clears it. A role that cannot see whether its standbys are
+// synchronous needs pg_monitor, which no retry grants; otherwise the step
+// waits for the standbys to return. The detail uses fixed text and the
+// counts only: synchronous_standby_names names the target's standbys, so it
+// stays in the server log.
+func synchronousStandbyDetail(standbyErr *executor.SynchronousStandbyMissingError, table string) string {
+	if standbyErr.Hidden > 0 {
+		return sanitizeReasonText(fmt.Sprintf(
+			"the step on %s was not run: every commit on this server waits for synchronous standbys, and the engine role cannot see whether they are synchronous; grant it pg_monitor, and the next automatic retry runs the step. If the retries have run out by then, apply again",
+			quoteName(table)))
+	}
+	return sanitizeReasonText(fmt.Sprintf(
+		"the step on %s was not run: every commit on this server waits for %d synchronous %s and %d %s connected, so its commit would hold its lock and block the table's reads; SchemaBot retries it a limited number of times. If the standbys are still missing when the retries run out, apply again once they return",
+		quoteName(table), standbyErr.Required, pluralStandby(standbyErr.Required), standbyErr.Connected, isOrAre(standbyErr.Connected)))
+}
+
+func pluralStandby(n int) string {
+	if n == 1 {
+		return "standby"
+	}
+	return "standbys"
+}
+
+func isOrAre(n int) string {
+	if n == 1 {
+		return "is"
+	}
+	return "are"
 }
 
 // missingGrantDetail names a statement the server refused because the engine
@@ -1052,7 +1107,7 @@ func rowFaultDetail(rows violatingRows, table, lead string) string {
 		cause = fmt.Sprintf("existing rows in %s hold NULL in column %s, which NOT NULL does not allow", quoteName(table), quoteName(rows.column))
 		fix = "give each of them a value, then apply again"
 	}
-	return detailWithFinder(lead+cause, rows.query, "; "+fix)
+	return detailWithFinder(lead+cause, rows.query, "", "; "+fix, presentation.MaxErrorLen)
 }
 
 // sqlstateTooManyColumns is the SQLSTATE of a statement that would give a
@@ -1782,6 +1837,14 @@ func refusalForCause(err error, table string) *refusal {
 	if errors.Is(err, executor.ErrCreateOwnerUnverified) {
 		return createOwnerUnverifiedRefusal(table)
 	}
+	// A set of new objects pg-sprite would now run in another order than
+	// the plan shows is refused before any DDL, so nothing was created and
+	// only a re-plan shows the order it runs in.
+	if errors.Is(err, executor.ErrCreateSetPlanChanged) {
+		return &refusal{reason: "planned-object-drift",
+			cause:  fmt.Sprintf("the set of new objects named after %s would run in another order than the plan shows", quotedTable(table)),
+			remedy: replanRemedy}
+	}
 	if errors.Is(err, preflight.ErrTableNotFound) {
 		return tableNotFoundRefusal(table)
 	}
@@ -2262,7 +2325,8 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		executor.CodePartitionedIndexUnsettled, executor.CodePartitionedKeyUnsettled,
 		executor.CodePartitionedForeignKeyUnsettled, executor.CodePartitionedForeignKeyLeafChanged,
 		executor.CodeDetachInterrupted, executor.CodeAttachPartitionParentChanged, executor.CodeAttachPartitionNotReady,
-		executor.CodeSlotLagExceeded, executor.CodeTableLockHeld, executor.CodeExecutionFailed:
+		executor.CodeSlotLagExceeded, executor.CodeTableLockHeld, executor.CodeSynchronousStandbyMissing,
+		executor.CodeExecutionFailed:
 		// Operational outcomes: a bounded lock race, another session holding
 		// the table's lock until its own work on the table ends, the caller's own
 		// context ending or an external stop, an invalid-index state a retry
@@ -2272,8 +2336,10 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		// under it or whose table is not yet ready, which a rerun brings up to
 		// the parent, a copy-and-swap run stopped at the
 		// slot lag ceiling that resumes once the lag drops, another session's
-		// work holding the table's lock until it ends, or a failure
-		// outside the typed set. A retry can succeed once conditions change, so
+		// work holding the table's lock until it ends, a step refused before
+		// its lock because the synchronous standbys its commit would wait for
+		// are missing, which clears when they return, or a failure outside
+		// the typed set. A retry can succeed once conditions change, so
 		// none is a permanent refusal.
 		return nil, true
 	}
@@ -2703,6 +2769,9 @@ func executeOptimistic(ctx context.Context, conn targetConn, change nativeApply,
 	if change.enumTypeCreate {
 		return executeEnumTypeCreate(ctx, pool, change, tableOwner)
 	}
+	if change.newObjectSet {
+		return executeNewObjectSet(ctx, pool, change, tracker, tableOwner)
+	}
 	if change.droppedTable != "" {
 		return executeTableDrop(ctx, pool, change, tracker, logger)
 	}
@@ -3008,29 +3077,14 @@ func applyTablePreflightLimit(change nativeApply, tableSizeLimit int64) int64 {
 // it bounds rewrites of existing data, and a table that does not exist yet
 // has none.
 func executeCreate(ctx context.Context, pool *pgxpool.Pool, change nativeApply, statements []string, tracker *progress.Tracker, tableOwner string) error {
-	// The planned statements arrive schema-qualified; the desired-schema
-	// contract wants the unqualified form and the executor pins the schema
-	// from the absence proof instead.
-	unqualified := make([]string, len(statements))
-	for i, statement := range statements {
-		var err error
-		unqualified[i], err = pgstatement.Qualify(statement, "")
-		if err != nil {
-			return fmt.Errorf("render planned create statement %d for table %q in unqualified form: %w", i+1, change.table, err)
-		}
-	}
-	desired, err := pgstatement.ParseDesired(strings.Join(unqualified, ";\n"))
+	desired, err := plannedDesiredTable(change.table, statements, change.extensionSchemas)
 	if err != nil {
-		return fmt.Errorf("parse planned CREATE TABLE for table %q: %w", change.table, err)
+		return err
 	}
 	// The plan resolved the file's unqualified names against the target's
 	// extension schemas, so the create resolves them against the same ones.
 	if err := confirmExtensionSchemasUnchanged(ctx, pool, change.namespace, change.table, change.extensionSchemas); err != nil {
 		return fmt.Errorf("create table %q: %w", change.table, err)
-	}
-	desired, err = desired.WithExtensionSchemas(change.extensionSchemas...)
-	if err != nil {
-		return fmt.Errorf("create table %q: resolve against extension schemas %v: %w", change.table, change.extensionSchemas, err)
 	}
 	role, err := preflight.CheckCreatePrivilegesAs(ctx, pool, change.namespace, tableOwner)
 	if err != nil {

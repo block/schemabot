@@ -2195,6 +2195,13 @@ type PlanCommentStore interface {
 // ApplyOperationStore manages per-(apply, deployment, operation_key) child rows
 // for multi-operation applies. One apply owns 1..N apply_operations rows.
 type ApplyOperationStore interface {
+	// CountInProgress returns how many apply operations are in progress,
+	// whatever their parent's state: started by a driver and not yet terminal,
+	// by the rule that keeps a rollout's targets reserved. A terminal parent
+	// can still have an operation copying, so a reader deciding whether any
+	// work is live reads this beside ApplyStore.GetUnsettled.
+	CountInProgress(ctx context.Context) (int, error)
+
 	// Insert stores a new apply_operations row and returns its ID.
 	// Fails with a uniqueness error if (apply_id, deployment, operation_key)
 	// already exists.

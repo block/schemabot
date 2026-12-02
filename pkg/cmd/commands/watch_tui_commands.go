@@ -181,6 +181,7 @@ func parseProgressResult(result *apitypes.ProgressResponse) progressMsg {
 		sharded:      data.Sharded,
 		atOnce:       data.MaxOperationsAtOnce,
 		deferCutover: data.Options["defer_cutover"] == "true",
+		rollback:     data.IsRollback(),
 		stoppedBy:    data.StoppedByFreeze,
 		left:         data.LeftConstraints,
 		errorMsg:     data.ErrorMessage,

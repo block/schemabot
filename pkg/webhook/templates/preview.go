@@ -981,6 +981,22 @@ func PreviewCommentPlanNoChanges() string {
 	})
 }
 
+// PreviewCommentPlanNoChangesEnumLabelKept renders a PostgreSQL plan with
+// nothing to run whose enum types file dropped a live label, which stays on
+// the type.
+func PreviewCommentPlanNoChangesEnumLabelKept() string {
+	return RenderPlanComment(PlanCommentData{
+		Database: "testapp", SchemaName: "app", Environment: "staging",
+		HeadSHA: previewHeadSHA, Repository: previewRepository, RequestedBy: previewRequestedBy,
+		DatabaseType: "postgres",
+		LintViolations: []LintViolationData{{
+			Table:      "order_status",
+			LinterName: "enum_label_kept",
+			Message:    `PostgreSQL cannot drop an enum label, so label 'paid' stays on enum type "public"."order_status", and rows can still hold it. Remove it from any code that still writes it`,
+		}},
+	})
+}
+
 // PreviewCommentPlanBaseSchemaChanged renders a plan of a branch that is
 // missing a newer change its base branch made to the environment's schema.
 func PreviewCommentPlanBaseSchemaChanged() string {
@@ -2156,7 +2172,12 @@ func samplePlanChanges() []KeyspaceChangeData {
 func sampleLintWarnings() []LintViolationData {
 	return []LintViolationData{
 		{Message: `Column "created_at" uses "TIMESTAMP" which overflows on 2038-01-19. Consider using "DATETIME" instead.`, Table: "users", LinterName: "has_timestamp"},
-		{Message: `Index "idx_category" on column "category" is redundant - covered by index "idx_category_price" on columns ("category", "price")`, Table: "products", LinterName: "redundant_indexes"},
+		{
+			Message:    `Index "idx_category" on column "category" is redundant - covered by index "idx_category_price" on columns ("category", "price")`,
+			Table:      "products",
+			LinterName: "redundant_indexes",
+			Suggestion: `Consider dropping index "idx_category" as it is fully covered by "idx_category_price". The longer index can satisfy all queries that would use the shorter index.`,
+		},
 	}
 }
 
@@ -2175,6 +2196,40 @@ func PreviewCommentPlanPrimaryKeyWarning() string {
 			Table: "customers", LinterName: "primary_key",
 			Message: `Primary key column "id" has type "varchar"`,
 		}},
+	})
+}
+
+// PreviewCommentPlanCollationTie renders a column added to a schema whose
+// `email` columns split evenly between two collations across four tables.
+// The linter reports the column once per table, and the comment lists the
+// tie as one finding naming every table.
+func PreviewCommentPlanCollationTie() string {
+	tie := func(table, collation string) LintViolationData {
+		return LintViolationData{
+			Table: table, Column: "email", LinterName: "type_pedantic",
+			Message: fmt.Sprintf(`Column "email" in table %q uses collation %q; inconsistent across schema (collations in use: "utf8mb4_bin", "utf8mb4_general_ci") `+
+				`— comparing columns with different collations of the same charset fails with ERROR 1267 (Illegal mix of collations)`, table, collation),
+			Suggestion: `Pick one canonical collation for column "email" across all tables`,
+			Context: map[string]string{
+				"rule": "same_name_collation", "current_collation": collation, "current_charset": "utf8mb4",
+				"conflicting_collations": "utf8mb4_bin,utf8mb4_general_ci",
+			},
+		}
+	}
+	return RenderPlanComment(PlanCommentData{
+		Database: "testapp", SchemaName: "testapp", Environment: "staging",
+		HeadSHA: previewHeadSHA, Repository: previewRepository, RequestedBy: previewRequestedBy,
+		IsMySQL: true, DatabaseType: "mysql",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "testapp",
+			Statements: []string{"ALTER TABLE `orders` ADD COLUMN `gift_note` varchar(255) NULL;"},
+		}},
+		LintViolations: []LintViolationData{
+			tie("customers", "utf8mb4_bin"),
+			tie("orders", "utf8mb4_general_ci"),
+			tie("invoices", "utf8mb4_bin"),
+			tie("shipments", "utf8mb4_general_ci"),
+		},
 	})
 }
 
@@ -4124,6 +4179,17 @@ func PreviewCommentRollbackBlockedMergedPRLockUnknown() string {
 func PreviewCommentRollbackSummaryCompleted() string {
 	data := sampleSummaryData(state.Apply.Completed, sampleRollbackTables(state.Task.Completed))
 	data.Rollback = true
+	return RenderApplySummaryComment(data)
+}
+
+// PreviewCommentRollbackSummaryFailed renders the terminal summary for a
+// rollback apply that failed. Its footer finishes the undo through the PR's
+// schema files rather than offering a new apply of them as they stand, which
+// would plan the change again.
+func PreviewCommentRollbackSummaryFailed() string {
+	data := sampleSummaryData(state.Apply.Failed, sampleRollbackTables(state.Task.Failed))
+	data.Rollback = true
+	data.ErrorMessage = "Lock wait timeout exceeded; try restarting transaction"
 	return RenderApplySummaryComment(data)
 }
 

@@ -526,3 +526,37 @@ func TestAddedEnumLabelLiteral(t *testing.T) {
 	_, err = AddedEnumLabelLiteral("ALTER TYPE app.mood ADD VALUE")
 	require.ErrorContains(t, err, "parse enum label addition")
 }
+
+// A retained label's warning spells the label and the type exactly as SQL
+// would, a semicolon included, so the operator stops writing the value the
+// rows actually hold. A label that does not print renders as an escape
+// string, so the warning stays on one line.
+// The same type name in two schemas keeps the same label in each. Each
+// warning names its type's schema, so a reviewer can tell which types still
+// accept the label and a rollout comment does not merge the two into one.
+func TestEnumLabelKeptWarningsNameTheTypesSchema(t *testing.T) {
+	kept := []schemadiff.Advisory{{Kind: schemadiff.AdvisoryEnumLabelKept, Label: "paid"}}
+	app := enumLabelKeptWarnings("shop", "app", pgplan.Report{Schema: "app", Type: "order_status", Advisories: kept})
+	audit := enumLabelKeptWarnings("shop", "audit", pgplan.Report{Schema: "audit", Type: "order_status", Advisories: kept})
+	require.Len(t, app, 1)
+	require.Len(t, audit, 1)
+	assert.Contains(t, app[0].Message, `stays on enum type "app"."order_status"`)
+	assert.Contains(t, audit[0].Message, `stays on enum type "audit"."order_status"`)
+	assert.NotEqual(t, app[0].Message, audit[0].Message)
+}
+
+func TestEnumLabelKeptWarningsSpellTheLabelAndTypeAsWritten(t *testing.T) {
+	report := pgplan.Report{Schema: "public", Type: "review; state", Advisories: []schemadiff.Advisory{
+		{Kind: schemadiff.AdvisoryEnumLabelKept, Label: "in; review"},
+		{Kind: schemadiff.AdvisoryEnumLabelKept, Label: "line\nbreak"},
+	}}
+	warnings := enumLabelKeptWarnings("app", "public", report)
+	require.Len(t, warnings, 2)
+	assert.Equal(t, `PostgreSQL cannot drop an enum label, so label 'in; review' stays on enum type "public"."review; state", and rows can still hold it. Remove it from any code that still writes it`, warnings[0].Message)
+	assert.Equal(t, `PostgreSQL cannot drop an enum label, so label E'line\nbreak' stays on enum type "public"."review; state", and rows can still hold it. Remove it from any code that still writes it`, warnings[1].Message)
+	for _, w := range warnings {
+		assert.Equal(t, "review; state", w.Table)
+		assert.Equal(t, linterEnumLabelKept, w.Linter)
+		assert.Equal(t, "warning", w.Severity)
+	}
+}

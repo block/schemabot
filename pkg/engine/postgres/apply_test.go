@@ -1787,6 +1787,25 @@ func TestCommittedCreatePrefixDetail(t *testing.T) {
 	assert.Equal(t, `step 2 of 3 failed after the CREATE TABLE for "users" committed; re-plan against the current schema`, detail)
 }
 
+// A step refused because the server's synchronous standbys are missing
+// retries, and the detail says what clears it without naming the standbys:
+// their return, or pg_monitor for a role that cannot see them.
+func TestClassifyApplyFailureSynchronousStandbyMissing(t *testing.T) {
+	missing := fmt.Errorf("run step: %w", &executor.SynchronousStandbyMissingError{
+		StandbyNames: "ANY 2 (replica_a, replica_b)", Required: 2, Connected: 1})
+	failure := classifyApplyFailure(missing, failedStep{table: "users"})
+	assert.True(t, failure.retryable)
+	assert.True(t, failure.standbyMissing, "the drive logs a missing standby as a wait, not a failed statement")
+	assert.Equal(t, `the step on "users" was not run: every commit on this server waits for 2 synchronous standbys and 1 is connected, so its commit would hold its lock and block the table's reads; SchemaBot retries it a limited number of times. If the standbys are still missing when the retries run out, apply again once they return`, failure.detail)
+	assert.NotContains(t, failure.detail, "replica_a")
+
+	hidden := &executor.SynchronousStandbyMissingError{StandbyNames: "replica_a", Required: 1, Hidden: 1}
+	failure = classifyApplyFailure(hidden, failedStep{table: "users"})
+	assert.True(t, failure.retryable)
+	assert.Equal(t, `the step on "users" was not run: every commit on this server waits for synchronous standbys, and the engine role cannot see whether they are synchronous; grant it pg_monitor, and the next automatic retry runs the step. If the retries have run out by then, apply again`, failure.detail)
+	assert.NotContains(t, failure.detail, "replica_a")
+}
+
 func TestClassifyApplyFailureCommittedCreatePrefix(t *testing.T) {
 	err := &executor.SequenceStepError{Step: 2, Total: 3, Err: errors.New("server failure")}
 

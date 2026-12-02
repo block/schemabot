@@ -66,9 +66,8 @@ func (c *createBranchClient) CreateBranch(context.Context, *ps.CreateDatabaseBra
 
 // A branch create that PlanetScale refuses because the name is taken means an
 // earlier attempt already made the branch, so the existing branch is read and
-// reused instead of failing the apply. The SDK does not keep the HTTP status,
-// so the refusal counts whether the API answers it as an unprocessable request,
-// a bad request, or a conflict, which the SDK leaves without a code.
+// reused instead of failing the apply. PlanetScale answers a taken name as an
+// unprocessable request; a bad request with the same message also counts.
 func TestCreateBranch_NameTakenReusesTheExistingBranch(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -77,7 +76,6 @@ func TestCreateBranch_NameTakenReusesTheExistingBranch(t *testing.T) {
 	}{
 		{name: "an unprocessable request", status: http.StatusUnprocessableEntity, body: `{"code":"unprocessable","message":"Name has already been taken"}`},
 		{name: "a bad request", status: http.StatusBadRequest, body: `{"code":"bad_request","message":"Name has already been taken"}`},
-		{name: "a conflict", status: http.StatusConflict, body: `{"code":"conflict","message":"Name has already been taken"}`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -129,6 +127,45 @@ func TestCreateBranch_OtherFailuresAreReturnedAndNeverReuseABranch(t *testing.T)
 			assert.Nil(t, branch)
 			assert.ErrorIs(t, err, tt.createErr)
 			assert.Contains(t, err.Error(), "create branch schemabot-commerce-1a2b: ")
+			assert.Equal(t, 1, client.createCalls)
+			assert.Zero(t, client.getCalls)
+		})
+	}
+}
+
+// An API answer whose code the SDK does not map, such as a server error or a
+// conflict, says nothing reliable about the name even when its message carries
+// the phrase. PlanetScale answers a taken name as an unprocessable request, so
+// these fail the create with the original error and never read or reuse a
+// branch.
+func TestCreateBranch_UnmappedAPIErrorWithThePhraseFailsTheCreate(t *testing.T) {
+	tests := []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{name: "an internal server error", status: http.StatusInternalServerError, body: `{"code":"internal_server_error","message":"Name has already been taken"}`},
+		{name: "an unavailable service", status: http.StatusServiceUnavailable, body: `{"code":"service_unavailable","message":"Name has already been taken"}`},
+		{name: "a conflict", status: http.StatusConflict, body: `{"code":"conflict","message":"Name has already been taken"}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := New(slog.New(slog.NewTextHandler(os.Stdout, nil)))
+			createErr := createBranchErrorFromAPI(t, tt.status, tt.body)
+			psErr, ok := errors.AsType[*ps.Error](createErr)
+			require.True(t, ok, "the SDK returns an API error")
+			require.Empty(t, psErr.Code, "the SDK leaves this API code unmapped")
+			client := &createBranchClient{
+				createErr: createErr,
+				existing:  &ps.DatabaseBranch{Name: "schemabot-commerce-1a2b", Ready: true},
+			}
+
+			branch, err := e.createBranch(t.Context(), client, "org", "commerce", "schemabot-commerce-1a2b", "main")
+
+			require.Error(t, err)
+			assert.Nil(t, branch)
+			assert.ErrorIs(t, err, createErr)
+			assert.Equal(t, "create branch schemabot-commerce-1a2b: Name has already been taken", err.Error())
 			assert.Equal(t, 1, client.createCalls)
 			assert.Zero(t, client.getCalls)
 		})

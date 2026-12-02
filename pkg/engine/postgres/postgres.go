@@ -34,6 +34,7 @@ import (
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/postgresconn"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/targetauth"
 )
@@ -391,8 +392,10 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		// order, each committed before the next starts, so every type the
 		// plan creates and every label it adds exists before any table
 		// change in the apply runs. A table is planned against the live
-		// types, so a table that uses a type or label this plan creates
-		// does not plan in the same change.
+		// types first. A new table that uses only types this plan creates
+		// joins those types in a set of new objects that one transaction
+		// creates; any other table that uses a type or label this plan
+		// creates is refused, naming the type to apply first.
 		var enumChanges []engine.TableChange
 		// shapeRefusals are the tables whose row security the path cannot
 		// manage. Each is fixed in its own file, so the plan lists them all.
@@ -410,9 +413,13 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		// uses one is refused with the step that fixes it.
 		var newEnumTypes []pgstatement.DesiredEnumType
 		// typeRefusals are the tables that use an enum type this plan
-		// creates. Each is fixed by applying the type first, so the plan
-		// lists them all.
+		// creates and cannot be created with it in one transaction. Each is
+		// fixed by applying the type first, so the plan lists them all.
 		var typeRefusals []error
+		// setMembers are the new tables that use an enum type this plan
+		// creates. Each is created with the types it uses in one
+		// transaction.
+		var setMembers []newObjectSetMember
 		// declaredTableFiles names the file that declares each table, so an
 		// enum type created under a table's name is refused naming both files.
 		declaredTableFiles := map[string]string{}
@@ -426,10 +433,11 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 			if !ok {
 				continue
 			}
-			changes, err := planEnumType(ctx, pool, req.Database, namespace, enumType, parser, tableOwner)
+			changes, warnings, err := planEnumType(ctx, pool, req.Database, namespace, enumType, parser, tableOwner)
 			if err != nil {
 				return nil, plannerRefusal(namespace, filename, err)
 			}
+			result.LintViolations = append(result.LintViolations, warnings...)
 			if createsEnumType(changes) {
 				if err := refuseNewEnumTypeName(ctx, pool, req.Database, namespace, filename, enumType.Name(), declaredTableFiles, unqualifiedNameSchemas(namespace, extensions)); err != nil {
 					return nil, err
@@ -449,6 +457,10 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 			}
 			var report pgplan.Report
 			var table string
+			var definition pgstatement.DesiredSchema
+			// usedTypes are the enum types this plan creates that a new
+			// table uses, which makes it a member of a set of new objects.
+			var usedTypes []string
 			if rowSecurity, ok := file.RowSecurity(); ok {
 				rowSecurityTables[rowSecurity.Table()] = true
 				rowSecurity, err = rowSecurity.WithExtensionSchemas(extensions...)
@@ -494,7 +506,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 					schemaChange.TableChanges = append(schemaChange.TableChanges, rlsChanges...)
 					continue
 				}
-				report, table = tableReport, rowSecurity.Table()
+				report, table, definition = tableReport, rowSecurity.Table(), rowSecurity.TableDefinition()
 			} else {
 				desired, ok := file.Schema()
 				if !ok {
@@ -510,13 +522,21 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 				if err != nil {
 					return nil, fmt.Errorf("plan PostgreSQL schema in %q/%q: resolve table %q against extension schemas %v: %w", namespace, filename, file.Table(), extensions, err)
 				}
+				definition = desired
 				report, table, err = planPostgresDefinition(ctx, pool, namespace, desired, reach, nil)
 				if err != nil {
-					if refusal := refuseNewEnumTypeUse(ctx, pool, req.Database, namespace, filename, desired, reach, newEnumTypes); refusal != nil {
+					planned, refusal, usedErr := planWithNewEnumTypes(ctx, pool, req.Database, namespace, filename, desired, reach, newEnumTypes)
+					if usedErr != nil {
+						return nil, usedErr
+					}
+					if refusal != nil {
 						typeRefusals = append(typeRefusals, refusal)
 						continue
 					}
-					return nil, plannerRefusal(namespace, filename, err)
+					if planned == nil {
+						return nil, plannerRefusal(namespace, filename, err)
+					}
+					report, table, usedTypes = planned.report, planned.table, planned.types
 				}
 			}
 			desiredTables[table] = true
@@ -550,15 +570,35 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 				return nil, fmt.Errorf("check the owner of new table %q in namespace %q: %w", table, namespace, err)
 			}
 			result.LintViolations = append(result.LintViolations, ownerWarnings...)
+			partitionWarnings, err := partitionedTableWarnings(ctx, pool, req.Database, namespace, definition, changes)
+			if err != nil {
+				return nil, fmt.Errorf("check the partitions of table %q in namespace %q: %w", table, namespace, err)
+			}
+			result.LintViolations = append(result.LintViolations, partitionWarnings...)
 			if err := recordExtensionSchemas(changes, extensions); err != nil {
 				return nil, fmt.Errorf("plan PostgreSQL table %q in namespace %q: %w", table, namespace, err)
 			}
+			if len(usedTypes) > 0 {
+				member, err := newObjectSetMemberFor(table, changes, usedTypes)
+				if err != nil {
+					slog.Info("PostgreSQL plan refuses a table that uses an enum type the same plan creates, because the table does not plan as one create; planning the other files to list every such table",
+						"database", req.Database, "namespace", namespace, "file", filename, "table", table, "enum_types", usedTypes, "reason", err)
+					typeRefusals = append(typeRefusals, &newEnumTypeUseError{table: table, types: usedTypes})
+					continue
+				}
+				setMembers = append(setMembers, member)
+				continue
+			}
 			schemaChange.TableChanges = append(schemaChange.TableChanges, changes...)
 		}
-		if refusals := slices.Concat(shapeRefusals, typeRefusals); len(refusals) > 0 {
+		enumChanges, sets, setRefusals, err := newObjectSets(namespace, parser, enumChanges, setMembers)
+		if err != nil {
+			return nil, err
+		}
+		if refusals := slices.Concat(shapeRefusals, typeRefusals, setRefusals); len(refusals) > 0 {
 			return nil, &engine.PlanRefusedError{Err: errors.Join(refusals...)}
 		}
-		schemaChange.TableChanges = append(enumChanges, schemaChange.TableChanges...)
+		schemaChange.TableChanges = slices.Concat(enumChanges, sets, schemaChange.TableChanges)
 		// A table the config withholds that a schema file also declares is a
 		// contradiction: the declaring file would keep managing the table while
 		// the config says to leave it alone.
@@ -710,7 +750,7 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser) ([]engine.Ta
 	verdicts := make([]stepVerdict, len(report.Statements))
 	var unrecognized []unrecognizedPlannerVocabulary
 	for i, statement := range report.Statements {
-		verdicts[i] = executionVerdict(report.FormatVersion, report.ServerVersion, statement, report.Table)
+		verdicts[i] = executionVerdict(report.FormatVersion, report.ServerVersion, statement, report.Schema, report.Table)
 		if verdicts[i].unrecognized != nil {
 			unrecognized = append(unrecognized, *verdicts[i].unrecognized)
 		}
@@ -1620,7 +1660,7 @@ func singleLine(s string) string {
 // guidance code the planner added after the mapping was written — still renders a blocked placeholder,
 // and is reported on the verdict so the caller can log it with the
 // identifiers this function does not have.
-func executionVerdict(formatVersion int, serverVersion string, statement pgplan.Statement, table string) stepVerdict {
+func executionVerdict(formatVersion int, serverVersion string, statement pgplan.Statement, schema, table string) stepVerdict {
 	if formatVersion != pgplan.FormatVersion {
 		return stepVerdict{
 			mode:         engine.ExecutionModeBlocked,
@@ -1651,7 +1691,7 @@ func executionVerdict(formatVersion int, serverVersion string, statement pgplan.
 	switch statement.Disposition {
 	case router.DispositionUnavailable:
 		if statement.Backend == router.BackendCopyAndSwap {
-			return blocked(copyAndSwapRefusalReason(table, statement.Decisions))
+			return blocked(copyAndSwapRefusalReason(schema, table, statement))
 		}
 		return blocked(fmt.Sprintf("statement for table %s requires an execution path SchemaBot's PostgreSQL support does not provide yet", quoteName(table)))
 	case router.DispositionRewriteRequired:
@@ -1702,7 +1742,7 @@ func executionVerdict(formatVersion int, serverVersion string, statement pgplan.
 		// statement is blocked in SchemaBot's words rather than reported as
 		// vocabulary that moved.
 		if statement.Backend == router.BackendCopyAndSwap {
-			return blocked(copyAndSwapRefusalReason(table, statement.Decisions))
+			return blocked(copyAndSwapRefusalReason(schema, table, statement))
 		}
 		// Execute on anything but the native route with native steps is a
 		// route or backend this build does not run, or a plan with nothing
@@ -1993,14 +2033,50 @@ func droppedForeignKey(statement pgplan.Statement) string {
 // can run. Whether the planning library has that route open or not, SchemaBot
 // does not drive it, so both read the same and name the two ways forward. A
 // stored generated column has no batched alternative, since only PostgreSQL
-// writes its values, so it gets its own sentence.
-func copyAndSwapRefusalReason(table string, decisions []planner.Decision) string {
-	if slices.ContainsFunc(decisions, func(d planner.Decision) bool { return d.Reason == planner.ReasonGeneratedStored }) {
+// writes its values, so it gets its own sentence. A type change to a type
+// that bounds its values fails on any live value the type cannot hold, by
+// whatever path it runs, so those values come first, with a query that lists
+// them when the query fits the PR comment intact and a pointer to the column
+// otherwise.
+func copyAndSwapRefusalReason(schema, table string, statement pgplan.Statement) string {
+	if slices.ContainsFunc(statement.Decisions, func(d planner.Decision) bool { return d.Reason == planner.ReasonGeneratedStored }) {
 		return fmt.Sprintf("statement for table %s adds a stored generated column, which computes every row while a lock blocks reads and writes, and SchemaBot's PostgreSQL support does not run that yet; "+
 			"add the column outside SchemaBot through a separately reviewed process, then plan again", quoteName(table))
 	}
+	if fit, ok := statementTypeFit(schema, table, statement); ok {
+		return detailWithFinder(
+			fmt.Sprintf("statement for table %s changes column %s to %s, which fails on any existing value %s cannot hold", quoteName(table), quoteName(fit.Column), fit.Type, fit.Type),
+			fit.Finder,
+			fmt.Sprintf("; find them by checking %s for values outside the limits of %s", quoteName(fit.Column), fit.Type),
+			"; change those values so they fit, then reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot, since SchemaBot's PostgreSQL support does not run a full copy of the table yet",
+			presentation.MaxBlockedCauseLen)
+	}
 	return fmt.Sprintf("statement for table %s: the change needs a full copy of the table, which SchemaBot's PostgreSQL support does not run yet; "+
 		"reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot", quoteName(table))
+}
+
+// statementTypeFit reads the bound a type change puts on the column's live
+// values, from the type the plan recorded for the column before the change.
+// A statement whose type change holds every live value, or that changes no
+// type, has none.
+func statementTypeFit(schema, table string, st pgplan.Statement) (pgstatement.RowCheck, bool) {
+	for _, d := range st.Decisions {
+		if d.LiveType == "" {
+			continue
+		}
+		fit, ok, err := pgstatement.StepTypeFit(pgstatement.RowTable{Schema: schema, Table: table}, st.SQL, d.LiveType, violatingRowsLimit)
+		if err != nil {
+			slog.Warn("type change is not one statement; its refusal names no values that do not fit",
+				"schema", schema, "table", table, "error", err)
+			return pgstatement.RowCheck{}, false
+		}
+		if !ok {
+			slog.Debug("type change bounds no live value; its refusal names the full copy only",
+				"schema", schema, "table", table, "live_type", d.LiveType)
+		}
+		return fit, ok
+	}
+	return pgstatement.RowCheck{}, false
 }
 
 // generatedExpressionRefusalReason renders the planner's refusal of a changed

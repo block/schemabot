@@ -56,10 +56,23 @@ func TestMain(m *testing.M) {
 				return err
 			}
 			var healthCalls atomic.Int32
+			// An "idle" file in the runtime directory makes an "idle-exit"
+			// runtime stop the way one does for being idle: it refuses the
+			// next request, then exits cleanly. The file is consumed, so the
+			// runtime that replaces it stays up.
+			idleExit := make(chan struct{})
+			var idleOnce sync.Once
 			server := &http.Server{ReadHeaderTimeout: time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Header.Get("Authorization") != "Bearer "+token {
 					w.WriteHeader(http.StatusUnauthorized)
 					return
+				}
+				if string(data) == "idle-exit" {
+					if err := os.Remove("idle"); err == nil {
+						idleOnce.Do(func() { close(idleExit) })
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
 				}
 				if string(data) == "degraded" || (string(data) == "warming" && healthCalls.Add(1) < 3) {
 					w.WriteHeader(http.StatusServiceUnavailable)
@@ -80,7 +93,10 @@ func TestMain(m *testing.M) {
 			}); err != nil {
 				return err
 			}
-			<-ctx.Done()
+			select {
+			case <-ctx.Done():
+			case <-idleExit:
+			}
 			return server.Close()
 		})
 		if err != nil {
@@ -201,7 +217,9 @@ func TestStartupDeadlinePreservesChild(t *testing.T) {
 
 // The child rejects unauthenticated control and stale process generations.
 // A crash releases the lifetime lock and permits a fresh, separately identified
-// process; changing the selected binary never restarts a live one.
+// process. Changing the selected binary never restarts a live one: a caller
+// that needs its own build is refused with the runtime's name, and an API
+// caller connects to the other build's runtime and is told so.
 func TestIdentityAndCrashRecovery(t *testing.T) {
 	manager := testManager(t, "ready")
 	ctx, cancel := context.WithTimeout(t.Context(), testDeadline)
@@ -225,7 +243,25 @@ func TestIdentityAndCrashRecovery(t *testing.T) {
 	changed := manager
 	changed.Binary = changedBinary
 	_, err = changed.Ensure(ctx)
-	require.ErrorContains(t, err, "different binary")
+	other, ok := errors.AsType[*OtherBuildError](err)
+	require.True(t, ok, "a caller that needs its own build is refused: %v", err)
+	assert.Equal(t, filepath.Base(manager.Dir), other.ID)
+	assert.Equal(t, "test", other.RuntimeVersion)
+	assert.Equal(t, "test", other.Version)
+	assert.Equal(t, "schemabot local stop "+other.ID, StopCommand("schemabot", other.ID))
+	_, err = changed.UpdateConfig(func(data []byte) ([]byte, error) { return append(data, []byte("-added")...), nil }, map[string]map[string]string{})
+	refused, ok := errors.AsType[*OtherBuildError](err)
+	require.True(t, ok, "a configuration change from another build is refused with the runtime's name: %v", err)
+	assert.Equal(t, other.ID, refused.ID)
+	changed.AcceptOtherBuild = true
+	reused, err := changed.Ensure(ctx)
+	require.NoError(t, err)
+	assert.True(t, reused.OtherBuild, "the connection says the runtime runs another build")
+	assert.Equal(t, connection.Generation, reused.Generation, "the other build's runtime is reused, not restarted")
+	assert.Equal(t, connection.Endpoint, reused.Endpoint)
+	current, err := manager.Ensure(ctx)
+	require.NoError(t, err)
+	assert.False(t, current.OtherBuild)
 	same, err := manager.Status(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, connection.Generation, same.Generation)
@@ -282,6 +318,25 @@ func TestEnsureWaitsForTransientDegradation(t *testing.T) {
 	status, err := manager.Status(ctx)
 	require.NoError(t, err)
 	require.Equal(t, connection.Generation, status.Generation)
+}
+
+// A command that finds a running runtime as it stops for being idle starts a
+// new one rather than report the clean exit as a failed start, so the command
+// runs as if the runtime had stopped a moment sooner.
+func TestEnsureReplacesARuntimeThatStopsWhileItChecks(t *testing.T) {
+	manager := testManager(t, "idle-exit")
+	ctx, cancel := context.WithTimeout(t.Context(), testDeadline)
+	defer cancel()
+	first, err := manager.Ensure(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "ready", first.State)
+
+	require.NoError(t, os.WriteFile(filepath.Join(manager.Dir, "idle"), nil, 0600))
+	second, err := manager.Ensure(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "ready", second.State)
+	assert.NotEqual(t, first.Generation, second.Generation, "the stopped runtime is replaced by a new start")
+	assert.NoFileExists(t, filepath.Join(manager.Dir, "idle"), "the first runtime saw the request it refused")
 }
 
 // A child that exits before it is ready, such as on a configuration file it
@@ -364,4 +419,30 @@ func TestRecordFailureKeepsEachJoinedErrorApart(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "failed", r.State)
 	assert.Equal(t, "ensure storage schema: refused; close control listener: closed", r.Failure)
+}
+
+// The runtime's binary is compared by digest, which says the builds differ but
+// not which is newer. The refusal and the warning name both versions when they
+// tell the builds apart, and otherwise say only that the runtime runs another
+// build, and the warning names the command that moves it to the caller's.
+func TestOtherBuildNamesVersionsOnlyWhenTheyDiffer(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		runtimeVersion string
+		version        string
+		build          string
+	}{
+		{name: "versions differ", runtimeVersion: "v0.1.90", version: "v0.1.88", build: "SchemaBot v0.1.90, and this is v0.1.88"},
+		{name: "same version", runtimeVersion: "v0.1.90", version: "v0.1.90", build: "another SchemaBot build"},
+		{name: "runtime version unknown", version: "v0.1.90", build: "another SchemaBot build"},
+		{name: "caller version unknown", runtimeVersion: "v0.1.90", build: "another SchemaBot build"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			refusal := &OtherBuildError{ID: "orders-dev", RuntimeVersion: tc.runtimeVersion, Version: tc.version}
+			assert.EqualError(t, refusal, "local runtime orders-dev is running "+tc.build)
+			connection := Connection{Record: Record{ID: "orders-dev", Version: tc.runtimeVersion}, OtherBuild: true}
+			assert.Equal(t, "local runtime orders-dev is running "+tc.build+". Once no apply is running on it, run `schemabot local stop orders-dev`; the next command starts this build",
+				OtherBuildWarning("schemabot", connection, tc.version))
+		})
+	}
 }

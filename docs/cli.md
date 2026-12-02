@@ -80,6 +80,23 @@ A selected remote, missing, or mixed local/remote profile requires an explicit r
 or an unambiguous local profile.
 Neither command starts a runtime. Stopping retains its configuration and durable state.
 
+The runtime runs in the background. It stops itself once it has gone 30 minutes with no
+command and no apply running, waiting, or stopped on it, and the next command starts it again.
+An apply in any of those states keeps it running, and the 30 minutes start over when the apply
+finishes or is cancelled.
+
+After you upgrade the CLI, a runtime another build started keeps running, so an apply it
+is driving is never cut off. Commands still work against it, and each one names both versions
+when they differ and says how to move to the new build:
+
+```console
+$ schemabot locks
+Warning: local runtime local is running SchemaBot v0.1.88, and this is v0.1.90. Once no apply is running on it, run `schemabot local stop local`; the next command starts this build
+No active locks.
+```
+
+`init` needs the runtime on its own build, so it stops there with the same command to run.
+
 ## Connect to a server
 
 Install a [released CLI binary](../README.md#releases). If you have not set

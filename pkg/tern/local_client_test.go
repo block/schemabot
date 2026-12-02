@@ -69,6 +69,19 @@ func TestMaterializedTableChangeOperation(t *testing.T) {
 		assert.Equal(t, ddl.StatementTypeToOp(ddl.StatementCreateTable), op)
 	})
 
+	t.Run("Postgres set of new objects fallback", func(t *testing.T) {
+		parser, err := ddl.ParserForDialect(schema.DialectPostgres)
+		require.NoError(t, err)
+
+		op, err := materializedTableChangeOperation(parser, &ternv1.TableChange{
+			TableName: "orders",
+			Ddl:       "CREATE TYPE order_status AS ENUM ('new', 'paid'); CREATE TABLE orders (id bigint, status order_status); CREATE INDEX orders_status_idx ON orders (status); CREATE TABLE refunds (id bigint, status order_status)",
+		})
+
+		require.NoError(t, err)
+		assert.Equal(t, ddl.StatementTypeToOp(ddl.StatementCreateTable), op)
+	})
+
 	t.Run("MySQL fallback", func(t *testing.T) {
 		parser, err := ddl.ParserForDialect(schema.DialectMySQL)
 		require.NoError(t, err)

@@ -46,6 +46,7 @@ func TestCutoverCommandRedeliveryAnswersWithTheFirstRun(t *testing.T) {
 		errMessage string
 		applyState string
 		want       string
+		notWant    string
 	}{
 		{
 			name:       "the cutover ran and the schema change is still running",
@@ -64,14 +65,22 @@ func TestCutoverCommandRedeliveryAnswersWithTheFirstRun(t *testing.T) {
 			status:     storage.ControlRequestFailed,
 			errMessage: "lock wait timed out on db-eu-west-1.internal",
 			applyState: state.Apply.WaitingForCutover,
-			want:       "the cutover did not take effect. The schema change is still waiting for cutover. To try again, comment `schemabot cutover apply-123 -e staging`.",
+			want:       "the cutover request failed. The schema change is still waiting for cutover; the PR progress comment shows what is still waiting. To try again, comment `schemabot cutover apply-123 -e staging`.",
 		},
 		{
 			name:       "the cutover failed and the schema change was since stopped",
 			status:     storage.ControlRequestFailed,
 			errMessage: "lock wait timed out on db-eu-west-1.internal",
 			applyState: state.Apply.Stopped,
-			want:       "the cutover did not take effect. The schema change is now `stopped`; the PR progress comment shows where it is.",
+			want:       "the cutover request failed. The schema change is now `stopped`; the PR progress comment shows whether the cutover ran.",
+		},
+		{
+			name:       "the cutover's outcome was unconfirmed and the schema change has since completed",
+			status:     storage.ControlRequestFailed,
+			errMessage: "SchemaBot could not confirm the cutover: the database did not answer for 5 minutes after it was sent.",
+			applyState: state.Apply.Completed,
+			want:       "the cutover request failed. The schema change is now `completed`; the PR progress comment shows whether the cutover ran.",
+			notWant:    "did not take effect",
 		},
 	}
 	for _, tt := range tests {
@@ -104,6 +113,9 @@ func TestCutoverCommandRedeliveryAnswersWithTheFirstRun(t *testing.T) {
 			body := requireComment(t, comments, "cutover already handled comment")
 			assert.Contains(t, body, "## Cutover Already Handled")
 			assert.Contains(t, body, tt.want)
+			if tt.notWant != "" {
+				assert.NotContains(t, body, tt.notWant)
+			}
 			assert.NotContains(t, body, "eu-west")
 			assert.NotContains(t, body, "Cutover Request Accepted")
 		})

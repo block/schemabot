@@ -5,6 +5,7 @@ import (
 	"html"
 	"log/slog"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -27,8 +28,13 @@ import (
 type LintViolationData struct {
 	Message    string
 	Table      string
+	Column     string
 	LinterName string
 	CanAutoFix bool
+	// Suggestion is what the linter advises changing, empty when it offers
+	// none. A finding SchemaBot will not fix for you is only actionable with
+	// it, so the comment shows it beside the message.
+	Suggestion string
 	// Targets names the rollout targets that raised this finding when only
 	// some of those it covers did: some of a target plan group's targets, or
 	// some of the targets with work in the comment's merged lint section.
@@ -38,6 +44,37 @@ type LintViolationData struct {
 	// too wide to name reads as coverage ("3 of 12 targets"). Zero when
 	// Targets is empty.
 	TotalTargets int
+	// Context holds the linter's structured facts about the finding, which
+	// is how the section recognizes the findings of a cross-table tie.
+	Context map[string]string
+	// Namespace is the MySQL schema, Vitess keyspace, or Postgres schema the
+	// finding was raised in, set when the plan covers more than one.
+	Namespace string
+	// TieValues lists, for a finding that stands for a whole cross-table tie,
+	// each value the column takes with the tables that take it. The section
+	// sets it when it folds a tie; it is empty otherwise.
+	TieValues []presentation.LintTieValue
+}
+
+// foldLintTies folds each cross-table tie into its first finding, so a column
+// split evenly between collations or types is one finding that names every
+// table, not one finding per table.
+func foldLintTies(warnings []LintViolationData) []LintViolationData {
+	return presentation.FoldLintTies(warnings,
+		func(w LintViolationData) presentation.LintTieFacts {
+			return presentation.LintTieFacts{
+				Linter:    w.LinterName,
+				Table:     w.Table,
+				Column:    w.Column,
+				Context:   w.Context,
+				Namespace: w.Namespace,
+				Scope:     fmt.Sprintf("%d:%s", w.TotalTargets, strings.Join(w.Targets, ",")),
+			}
+		},
+		func(w LintViolationData, values []presentation.LintTieValue) LintViolationData {
+			w.TieValues = values
+			return w
+		})
 }
 
 // UnsafeChangeData represents a destructive schema change for template rendering.
@@ -845,8 +882,8 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 	totalChanges := totalStatements + keyspaceUpdates
 	summaryStatements, summaryKeyspaceUpdates := countChanges(summary.Changes)
 
-	// No changes — short-circuit with a single clean message. The
-	// ignore_namespaces disclosure still renders: a no-changes result is
+	// No changes — short-circuit with a single clean message. Lint findings
+	// and the ignore_namespaces disclosure still render: a no-changes result is
 	// exactly where a reviewer needs to tell a withheld namespace apart from a
 	// genuinely unchanged one.
 	//
@@ -855,6 +892,13 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 	// apply, which runs each of those targets' own plans.
 	if totalChanges == 0 && !targetPlans {
 		writeNoChangesDetected(&sb, data)
+		// A plan with nothing to run can still carry a finding, such as an
+		// enum label the file dropped that stays on the type, and the reader
+		// needs it most when the plan otherwise reads as matching the file.
+		if lint := planLint(data.LintViolations, data.DeploymentDrift); !data.IsLocked && len(lint) > 0 {
+			sb.WriteString("\n")
+			writeLintViolationsWithin(&sb, lint, budget, planCommandFor(data.CLIName, data.Environment))
+		}
 		if len(data.IgnoredNamespaces) > 0 || hasExemptTables(data.ExemptTables) || len(data.shownUnmatchedDropTables()) > 0 {
 			sb.WriteString("\n")
 			writeIgnoredNamespaces(&sb, data.IgnoredNamespaces)
@@ -935,7 +979,7 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 	// locked apply comment where they are noise (the operator already reviewed
 	// them at plan time).
 	if !data.IsLocked {
-		writePlanWideLint(&sb, data.LintViolations, data.DeploymentDrift, targetPlans)
+		writePlanWideLint(&sb, data.LintViolations, data.DeploymentDrift, budget, data.CLIName, data.Environment)
 	}
 	writeRelatedGuidance(&sb, data.disclosesEverySeverity())
 
@@ -1770,13 +1814,14 @@ func writeExemptTablesGroup(sb *strings.Builder, group ExemptTablesData, env str
 		names += fmt.Sprintf(", and %d more", more)
 	}
 
+	cause := presentation.ExemptTablesCause(group.Reason)
 	if len(group.Tables) <= exemptTablesInlineLimit {
-		prefix, noun := "", "Ignored tables"
+		prefix, noun := "", "Tables"
 		if env != "" {
-			prefix, noun = fmt.Sprintf("**%s**: ", capitalizeFirst(env)), "ignored tables"
+			prefix, noun = fmt.Sprintf("**%s**: ", capitalizeFirst(env)), "tables"
 		}
-		fmt.Fprintf(sb, glyph.Info+" %s%s in namespace %s (%s): %s\n\n",
-			prefix, noun, inlineCode(group.Namespace), exemptReason(group.Reason), names)
+		fmt.Fprintf(sb, glyph.Info+" %s%s in %s %s: %s\n\n",
+			prefix, noun, inlineCode(group.Namespace), exemptCauseMarkdown(cause), names)
 		return
 	}
 
@@ -1786,9 +1831,36 @@ func writeExemptTablesGroup(sb *strings.Builder, group ExemptTablesData, env str
 	if env != "" {
 		prefix = fmt.Sprintf("<b>%s</b>: ", html.EscapeString(capitalizeFirst(env)))
 	}
-	fmt.Fprintf(sb, "<details>\n<summary>"+glyph.Info+" %s%d ignored tables in namespace <code>%s</code> (%s)</summary>\n\n%s\n\n</details>\n\n",
+	fmt.Fprintf(sb, "<details>\n<summary>"+glyph.Info+" %s%d tables in <code>%s</code> %s</summary>\n\n%s\n\n</details>\n\n",
 		prefix, len(group.Tables), html.EscapeString(flattenIdentifier(group.Namespace)),
-		html.EscapeString(presentation.InlineError(group.Reason)), names)
+		exemptCauseHTML(cause), names)
+}
+
+// exemptCauseMarkdown renders why tables were exempted as markdown, with the
+// setting that caused it in code and an engine reason SchemaBot has no
+// wording for escaped as prose.
+func exemptCauseMarkdown(cause presentation.ExemptCause) string {
+	text := cause.Text
+	if cause.Setting != "" {
+		text += " " + inlineCode(cause.Setting)
+	}
+	if cause.Unrecognized != "" {
+		text += " (" + escapeProse(presentation.InlineError(cause.Unrecognized)) + ")"
+	}
+	return text
+}
+
+// exemptCauseHTML renders why tables were exempted for a <summary>, which
+// GitHub renders as HTML rather than markdown.
+func exemptCauseHTML(cause presentation.ExemptCause) string {
+	text := html.EscapeString(cause.Text)
+	if cause.Setting != "" {
+		text += " <code>" + html.EscapeString(cause.Setting) + "</code>"
+	}
+	if cause.Unrecognized != "" {
+		text += " (" + html.EscapeString(presentation.InlineError(cause.Unrecognized)) + ")"
+	}
+	return text
 }
 
 // hasExemptTables reports whether writeExemptTables would render anything for
@@ -1833,6 +1905,69 @@ func writeMultiEnvExemptTables(sb *strings.Builder, data MultiEnvPlanCommentData
 			writeExemptTablesGroup(sb, group, env)
 		}
 	}
+}
+
+// writeMultiEnvLint writes the environments' lint findings on a comment where
+// no environment has work. Environments that raised the same findings share
+// one section; otherwise each environment's findings sit under its name.
+func writeMultiEnvLint(sb *strings.Builder, data MultiEnvPlanCommentData, budget *ddlBlockBudget) {
+	first := multiEnvPlanLint(data, data.Environments[0])
+	identical := true
+	for _, env := range data.Environments[1:] {
+		if !slices.EqualFunc(multiEnvPlanLint(data, env), first, sameAttributedLintFinding) {
+			identical = false
+			break
+		}
+	}
+	if identical {
+		writeLintViolationsWithin(sb, first, budget, multiEnvPlanCommand(data, data.Environments[0]))
+		return
+	}
+	for _, env := range data.Environments {
+		if lint := multiEnvPlanLint(data, env); len(lint) > 0 {
+			fmt.Fprintf(sb, "**%s**\n\n", capitalizeFirst(env))
+			writeLintViolationsWithin(sb, lint, budget, multiEnvPlanCommand(data, env))
+		}
+	}
+}
+
+// AnyEnvHasLintFindings reports whether any environment's plan raised a lint
+// finding, on its primary target or on another target of its rollout. A
+// finding is advisory and never blocks an apply, but a comment that carries
+// one has something for the reader to act on.
+func AnyEnvHasLintFindings(data MultiEnvPlanCommentData) bool {
+	for _, plan := range data.Plans {
+		if plan != nil && len(planLint(plan.LintViolations, plan.DeploymentDrift)) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// multiEnvPlanCommand is the CLI plan that lists every one of an
+// environment's lint findings.
+func multiEnvPlanCommand(data MultiEnvPlanCommentData, env string) string {
+	cliName := ""
+	if plan := data.Plans[env]; plan != nil {
+		cliName = plan.CLIName
+	}
+	return planCommandFor(cliName, env)
+}
+
+// multiEnvPlanLint returns one environment's lint findings, or nil when that
+// environment has no plan.
+func multiEnvPlanLint(data MultiEnvPlanCommentData, env string) []LintViolationData {
+	plan, ok := data.Plans[env]
+	if !ok || plan == nil {
+		return nil
+	}
+	return planLint(plan.LintViolations, plan.DeploymentDrift)
+}
+
+// sameAttributedLintFinding reports whether two findings say the same thing
+// about the same targets.
+func sameAttributedLintFinding(a, b LintViolationData) bool {
+	return sameLintFinding(a, b) && slices.Equal(a.Targets, b.Targets) && a.TotalTargets == b.TotalTargets
 }
 
 // multiEnvHasExemptTables reports whether any environment's plan exempted
@@ -2180,10 +2315,15 @@ func countStatementTypes(changes []KeyspaceChangeData, databaseType string) ui.P
 			if classifyErr != nil {
 				createSet, createSetErr := ddl.ParseCreateSet(parser, stmt)
 				if createSetErr != nil {
-					slog.Warn("plan summary could not classify a statement or parse it as a supported create set; it is left out of the create/alter/drop counts",
-						"database_type", databaseType, "keyspace", ks.Keyspace,
-						"classify_error", classifyErr, "create_set_error", createSetErr)
-					counts.AddOther()
+					newObjects, newObjectsErr := ddl.ParseNewObjectSet(parser, stmt)
+					if newObjectsErr != nil {
+						slog.Warn("plan summary could not classify a statement or parse it as a supported create set; it is left out of the create/alter/drop counts",
+							"database_type", databaseType, "keyspace", ks.Keyspace,
+							"classify_error", classifyErr, "create_set_error", createSetErr, "new_object_set_error", newObjectsErr)
+						counts.AddOther()
+						continue
+					}
+					counts.AddNewObjects(ks.Keyspace, newObjects.Types, newObjects.Tables)
 					continue
 				}
 				stmtType, table = createSet.Type, createSet.Table
@@ -2582,13 +2722,7 @@ func formatDDLBlocks(statements []string, dialect schema.Dialect) []string {
 		statementsToFormat := []string{stmt}
 		if parserErr == nil {
 			if _, _, classifyErr := parser.Classify(stmt); classifyErr != nil {
-				createSet, createSetErr := ddl.ParseCreateSet(parser, stmt)
-				if createSetErr != nil {
-					slog.Warn("DDL block could not classify a statement or parse it as a supported create set; it will be rendered as written",
-						"dialect", dialect, "classify_error", classifyErr, "create_set_error", createSetErr)
-				} else {
-					statementsToFormat = createSet.Statements
-				}
+				statementsToFormat = createSetStatementsToFormat(parser, dialect, stmt, classifyErr)
 			}
 		}
 		formattedCreateSet := make([]string, 0, len(statementsToFormat))
@@ -2598,6 +2732,23 @@ func formatDDLBlocks(statements []string, dialect schema.Dialect) []string {
 		blocks = append(blocks, strings.Join(formattedCreateSet, "\n"))
 	}
 	return blocks
+}
+
+// createSetStatementsToFormat splits a statement the parser could not classify
+// on its own into the statements of its create set or set of new objects. A
+// script that is neither is rendered as written.
+func createSetStatementsToFormat(parser ddl.StatementParser, dialect schema.Dialect, stmt string, classifyErr error) []string {
+	createSet, createSetErr := ddl.ParseCreateSet(parser, stmt)
+	if createSetErr == nil {
+		return createSet.Statements
+	}
+	newObjects, newObjectsErr := ddl.ParseNewObjectSet(parser, stmt)
+	if newObjectsErr == nil {
+		return newObjects.Statements
+	}
+	slog.Warn("DDL block could not classify a statement or parse it as a supported create set; it will be rendered as written",
+		"dialect", dialect, "classify_error", classifyErr, "create_set_error", createSetErr, "new_object_set_error", newObjectsErr)
+	return []string{stmt}
 }
 
 // writeShardedPlanDDL renders a sharded keyspace's DDL grouped by change: shards
@@ -4083,6 +4234,49 @@ const unsafeFindingsFoldThreshold = lintWarningsFoldThreshold
 // so a reader or an agent can cite a finding by a number nothing else in the
 // section shares.
 func writeLintViolations(sb *strings.Builder, warnings []LintViolationData) {
+	warnings = foldLintTies(warnings)
+	writeLintSection(sb, warnings, len(warnings), "")
+}
+
+// writeLintViolationsWithin writes the lint section into its share of the
+// room the comment's budget leaves for lint. Lint yields to the DDL: when the comment is over
+// GitHub's limit, findings are left out from the end of the list before any
+// statement is cut, because the statements are what the apply runs and the
+// findings are advice. The section keeps the count of every finding and says
+// how many it left out and which command lists them all. Without a limit, or
+// when every finding fits, it writes what writeLintViolations writes.
+func writeLintViolationsWithin(sb *strings.Builder, warnings []LintViolationData, budget *ddlBlockBudget, listAll string) {
+	if len(warnings) == 0 {
+		return
+	}
+	warnings = foldLintTies(warnings)
+	render := func(shown int) string {
+		var section strings.Builder
+		writeLintSection(&section, warnings, shown, listAll)
+		return section.String()
+	}
+	section := render(len(warnings))
+	if budget != nil && budget.lintCapped && len(section) > budget.lintShare() {
+		room := budget.lintShare()
+		// The largest number of findings whose section fits. A section that
+		// fits nothing still keeps its header and the note on what it left
+		// out, and the fit loop cuts the DDL for what that costs.
+		shown := sort.Search(len(warnings), func(n int) bool {
+			return len(render(n+1)) > room
+		})
+		section = render(shown)
+	}
+	sb.WriteString(section)
+	if budget != nil {
+		budget.spendLint(len(section))
+	}
+}
+
+// writeLintSection writes the lint section with the first shown findings in
+// display order, the header counting all of them. When it shows fewer than
+// all, a note after the list says how many it left out and names listAll,
+// the command that lists every one.
+func writeLintSection(sb *strings.Builder, warnings []LintViolationData, shown int, listAll string) {
 	n := len(warnings)
 	if n == 0 {
 		return
@@ -4090,18 +4284,22 @@ func writeLintViolations(sb *strings.Builder, warnings []LintViolationData) {
 	count := fmt.Sprintf("%d advisory %s", n, pluralize("finding", n))
 
 	labeled, shared := groupLintWarningsByTargets(warnings)
-	var number int
+	list := &lintList{limit: shown}
 	if n <= lintWarningsFoldThreshold {
 		fmt.Fprintf(sb, "%s **Lint Warnings**: %s\n", glyph.Tip, count)
 		for _, w := range labeled {
-			writeLintLine(sb, &number, w.Table, w)
+			writeLintLine(sb, list, w.Table, w)
 		}
 		for i, set := range shared {
+			if list.full() {
+				break
+			}
 			writeLintTargetsHeading(sb, set, i > 0 || len(labeled) > 0)
 			for _, w := range set.warnings {
-				writeLintLine(sb, &number, w.Table, w)
+				writeLintLine(sb, list, w.Table, w)
 			}
 		}
+		writeLintLeftOut(sb, n-list.written, listAll)
 		sb.WriteString("\n")
 		return
 	}
@@ -4109,25 +4307,57 @@ func writeLintViolations(sb *strings.Builder, warnings []LintViolationData) {
 	// GitHub renders <summary> content as HTML, not markdown, so the folded
 	// header bolds with <b> tags instead of asterisks.
 	fmt.Fprintf(sb, "<details>\n<summary>%s <b>Lint Warnings</b>: %s</summary>\n\n", glyph.Tip, count)
-	writeLintTableGroups(sb, &number, labeled)
+	writeLintTableGroups(sb, list, labeled)
 	for _, set := range shared {
+		if list.full() {
+			break
+		}
 		writeLintTargetsHeading(sb, set, false)
-		writeLintTableGroups(sb, &number, set.warnings)
+		writeLintTableGroups(sb, list, set.warnings)
 	}
+	writeLintLeftOut(sb, n-list.written, listAll)
 	sb.WriteString("</details>\n\n")
+}
+
+// lintList numbers a lint section's findings as they are written, and stops
+// writing them once limit are in.
+type lintList struct {
+	written int
+	limit   int
+}
+
+// full reports whether the list holds every finding it has room for.
+func (l *lintList) full() bool {
+	return l.written >= l.limit
+}
+
+// writeLintLeftOut says how many findings the section left out to fit the
+// comment, and which command lists them all. It writes nothing when the
+// section left none out.
+func writeLintLeftOut(sb *strings.Builder, leftOut int, listAll string) {
+	if leftOut <= 0 {
+		return
+	}
+	if !strings.HasSuffix(sb.String(), "\n\n") {
+		sb.WriteString("\n")
+	}
+	fmt.Fprintf(sb, "_%d more %s did not fit GitHub's comment size limit; %s lists every finding._\n", leftOut, pluralize("finding", leftOut), listAll)
 }
 
 // writeLintTableGroups writes folded findings under a bold heading per table.
 // A blank line follows each heading: Markdown lets only a list that starts at
 // 1 interrupt a paragraph, so a later group's list would otherwise run into
 // its heading as text.
-func writeLintTableGroups(sb *strings.Builder, number *int, warnings []LintViolationData) {
+func writeLintTableGroups(sb *strings.Builder, list *lintList, warnings []LintViolationData) {
 	for _, group := range groupLintWarningsByTable(warnings) {
+		if list.full() {
+			return
+		}
 		if group.table != "" {
 			fmt.Fprintf(sb, "**%s**\n\n", inlineCode(group.table))
 		}
 		for _, w := range group.warnings {
-			writeLintLine(sb, number, "", w)
+			writeLintLine(sb, list, "", w)
 		}
 		sb.WriteString("\n")
 	}
@@ -4218,17 +4448,30 @@ func writeLintTargetsHeading(sb *strings.Builder, set lintTargetSet, afterFindin
 // every target did. Targets too many to name inline read as coverage on the
 // line, with their names in a collapsed grid beneath it, indented to sit
 // inside the item.
-func writeLintLine(sb *strings.Builder, number *int, table string, w LintViolationData) {
-	*number++
-	marker := fmt.Sprintf("%d. ", *number)
+func writeLintLine(sb *strings.Builder, list *lintList, table string, w LintViolationData) {
+	if list.full() {
+		return
+	}
+	list.written++
+	marker := fmt.Sprintf("%d. ", list.written)
 	message := markdownReason(w.Message)
 	if label := lintLabel(table, w); label != "" {
 		fmt.Fprintf(sb, "%s%s: %s\n", marker, label, message)
 	} else {
 		fmt.Fprintf(sb, "%s%s\n", marker, message)
 	}
+	indent := strings.Repeat(" ", len(marker))
+	if len(w.TieValues) > 0 {
+		fmt.Fprintf(sb, "%s%s\n", indent, presentation.LintTieSentence(w.TieValues, inlineCode))
+	}
+	// The linter's own advice, indented into the list item so it reads as part
+	// of the finding rather than as another one. A finding SchemaBot will not
+	// fix for you is only actionable with it.
+	if w.Suggestion != "" {
+		fmt.Fprintf(sb, "%s*%s*\n", indent, markdownReason(w.Suggestion))
+	}
 	if len(w.Targets) > shardNamesInlineLimit {
-		writeCollapsedNameGrid(sb, strings.Repeat(" ", len(marker)), "Target names", w.Targets)
+		writeCollapsedNameGrid(sb, indent, "Target names", w.Targets)
 	}
 }
 
@@ -4250,15 +4493,33 @@ func lintLabel(table string, w LintViolationData) string {
 }
 
 // writePlanWideLint writes the plan's lint section, after its DDL. A plan that
-// renders target plans discloses every target's findings here, in one
-// section, rather than under each target group: almost every finding is about
-// the schema all targets are brought to, so the groups would repeat it.
-func writePlanWideLint(sb *strings.Builder, own []LintViolationData, drift *DeploymentDriftData, targetPlans bool) {
-	if !targetPlans {
-		writeLintViolations(sb, own)
-		return
+// planned each target on its own discloses every target's findings here, in
+// one section, rather than under each target group: almost every finding is
+// about the schema all targets are brought to, so the groups would repeat it.
+//
+// The section draws on what the comment's budget leaves for lint, and names
+// the CLI plan for the environment as the place every finding is listed: a
+// stored plan does not keep its lint findings.
+func writePlanWideLint(sb *strings.Builder, own []LintViolationData, drift *DeploymentDriftData, budget *ddlBlockBudget, cliName, environment string) {
+	writeLintViolationsWithin(sb, planLint(own, drift), budget, planCommandFor(cliName, environment))
+}
+
+// planCommandFor is the CLI plan for an environment, the place a lint section
+// cut to fit the comment sends the reader for every finding.
+func planCommandFor(cliName, environment string) string {
+	return inlineCode(cliCommand(cliName, "plan "+environmentFlag(environment)))
+}
+
+// planLint is the plan's lint findings. A rollout that planned each target on
+// its own carries every target's findings, the primary's among them, whether
+// or not any target has work: a target already at the desired schema can
+// still raise one, such as an enum label the file dropped that stays on its
+// type. Any other plan carries its own.
+func planLint(own []LintViolationData, drift *DeploymentDriftData) []LintViolationData {
+	if drift == nil || len(drift.Plans) == 0 {
+		return own
 	}
-	writeLintViolations(sb, targetLint(drift))
+	return targetLint(drift)
 }
 
 // targetLint merges the target groups' lint findings into one list, sorted by
@@ -4267,7 +4528,9 @@ func writePlanWideLint(sb *strings.Builder, own []LintViolationData, drift *Depl
 // some targets raised, as drift in a table's other columns or a table's own
 // AUTO_INCREMENT counter can cause, names them in rollout order. A target
 // already at the desired schema has no changes to lint, so it does not keep a
-// finding from naming no targets.
+// finding from naming no targets, unless the finding describes each target's
+// live schema (see describesLiveSchema) or no target has work: every target
+// then checked for it, and one only some targets raised names them.
 func targetLint(drift *DeploymentDriftData) []LintViolationData {
 	var merged []LintViolationData
 	var raisers [][]string
@@ -4275,7 +4538,16 @@ func targetLint(drift *DeploymentDriftData) []LintViolationData {
 		for _, f := range g.LintViolations {
 			i := slices.IndexFunc(merged, func(m LintViolationData) bool { return sameLintFinding(m, f) })
 			if i < 0 {
-				merged = append(merged, LintViolationData{Message: f.Message, Table: f.Table, LinterName: f.LinterName, CanAutoFix: f.CanAutoFix})
+				merged = append(merged, LintViolationData{
+					Message:    f.Message,
+					Table:      f.Table,
+					Column:     f.Column,
+					LinterName: f.LinterName,
+					CanAutoFix: f.CanAutoFix,
+					Suggestion: f.Suggestion,
+					Context:    f.Context,
+					Namespace:  f.Namespace,
+				})
 				raisers = append(raisers, nil)
 				i = len(merged) - 1
 			}
@@ -4284,7 +4556,7 @@ func targetLint(drift *DeploymentDriftData) []LintViolationData {
 	}
 	order := driftMemberNames(drift.Deployments)
 	for i := range merged {
-		if raisedByEveryTargetWithWork(drift.Plans, raisers[i]) {
+		if raisedByEveryLintedTarget(drift.Plans, raisers[i], describesLiveSchema(merged[i])) {
 			continue
 		}
 		targets := raisers[i]
@@ -4305,11 +4577,13 @@ func groupLintRaisers(g DeploymentPlanGroup, f LintViolationData) []string {
 	return g.Members
 }
 
-// raisedByEveryTargetWithWork reports whether every target in a group with
-// work is among those that raised a finding.
-func raisedByEveryTargetWithWork(groups []DeploymentPlanGroup, raisers []string) bool {
+// raisedByEveryLintedTarget reports whether every target a finding speaks
+// for raised it: every target with work, or every target when none has work
+// or when the finding is about each target's live schema.
+func raisedByEveryLintedTarget(groups []DeploymentPlanGroup, raisers []string, liveSchema bool) bool {
+	skipNoWork := !liveSchema && slices.ContainsFunc(groups, func(g DeploymentPlanGroup) bool { return !g.Empty() })
 	for _, g := range groups {
-		if g.Empty() {
+		if skipNoWork && g.Empty() {
 			continue
 		}
 		for _, m := range g.Members {
@@ -4321,8 +4595,20 @@ func raisedByEveryTargetWithWork(groups []DeploymentPlanGroup, raisers []string)
 	return true
 }
 
+// enumLabelKeptLinter names the finding for an enum label the file dropped
+// that stays on the live type.
+const enumLabelKeptLinter = "enum_label_kept"
+
+// describesLiveSchema reports whether a finding is about what a target's live
+// schema holds rather than about a planned change. Every target's plan checks
+// for it, with work or without, so a target that did not raise it does not
+// hold what it names.
+func describesLiveSchema(f LintViolationData) bool {
+	return f.LinterName == enumLabelKeptLinter
+}
+
 func sameLintFinding(a, b LintViolationData) bool {
-	return a.Table == b.Table && a.Message == b.Message
+	return a.Namespace == b.Namespace && a.Table == b.Table && a.Message == b.Message
 }
 
 // groupLintWarningsByTable groups warnings by table in first-appearance order,
@@ -4534,6 +4820,10 @@ func renderMultiEnvPlanComment(data MultiEnvPlanCommentData, budget *ddlBlockBud
 	// unchanged.
 	if envsWithChanges == 0 && !hasErrors && !AnyEnvHasDriftToShow(data) && !AnyEnvHasBaseSchemaNotice(data) {
 		sb.WriteString("✅ **No schema changes detected** for any environment.\n")
+		if AnyEnvHasLintFindings(data) {
+			sb.WriteString("\n")
+			writeMultiEnvLint(&sb, data, budget)
+		}
 		if multiEnvHasIgnoredNamespaces(data) || multiEnvHasExemptTables(data) || multiEnvHasUnmatchedDropTables(data) {
 			sb.WriteString("\n")
 			writeMultiEnvIgnoredNamespaces(&sb, data)
@@ -4710,6 +5000,7 @@ func writeEnvironmentPlanSection(sb *strings.Builder, plan *PlanCommentData, bud
 	if totalChanges == 0 {
 		if targetPlans {
 			writeTableSizesSection(sb, summary)
+			writePlanWideLint(sb, plan.LintViolations, plan.DeploymentDrift, budget, plan.CLIName, plan.Environment)
 			writePlanSummary(sb, summary, summaryStatements, summaryKeyspaceUpdates)
 			if plan.MemberApplyRefusal != "" {
 				writeMemberApplyRefusal(sb, plan.MemberApplyRefusalTarget, plan.MemberApplyRefusal)
@@ -4718,6 +5009,9 @@ func writeEnvironmentPlanSection(sb *strings.Builder, plan *PlanCommentData, bud
 			return
 		}
 		sb.WriteString(noChangesDetected + "\n\n")
+		// A plan with nothing to run can still carry a finding, such as an
+		// enum label the file dropped that stays on the type.
+		writePlanWideLint(sb, plan.LintViolations, plan.DeploymentDrift, budget, plan.CLIName, plan.Environment)
 		writeIgnoredNamespaces(sb, plan.IgnoredNamespaces)
 		writeExemptTables(sb, plan.ExemptTables)
 		writeUnmatchedDropTables(sb, plan.shownUnmatchedDropTables())
@@ -4771,7 +5065,7 @@ func writeEnvironmentPlanSection(sb *strings.Builder, plan *PlanCommentData, bud
 	}
 
 	// Lint violations.
-	writePlanWideLint(sb, plan.LintViolations, plan.DeploymentDrift, targetPlans)
+	writePlanWideLint(sb, plan.LintViolations, plan.DeploymentDrift, budget, plan.CLIName, plan.Environment)
 
 	// Errors
 	if len(plan.Errors) > 0 {

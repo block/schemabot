@@ -13,6 +13,7 @@ import (
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/routing"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/tern"
 )
 
 // unplannedMemberDetail is the detail a plan response gives for a member that
@@ -219,6 +220,7 @@ func planRolloutResponse(rollup PlanRollup, logAttrs ...any) *apitypes.PlanRollo
 		MultiTarget: IsMultiTargetRollout(members),
 	}
 	byPlan := make(map[string]*apitypes.PlanMemberGroupResponse, len(rollup.Entries))
+	var lint rolloutLintMerge
 	for i, e := range rollup.Entries {
 		switch e.Class {
 		case DeploymentErrored:
@@ -243,6 +245,13 @@ func planRolloutResponse(rollup PlanRollup, logAttrs ...any) *apitypes.PlanRollo
 		}
 		group.Members = append(group.Members, names[i])
 		resp.TableSizes = append(resp.TableSizes, memberTableSizes(names[i], e, logAttrs...)...)
+		lint.add(names[i], e)
+	}
+	// Each member was planned against its own live schema, so each raised its
+	// own findings. A mirrored rollout runs the primary's plan everywhere, and
+	// the response's own lint is the primary's.
+	if resp.Independent {
+		resp.LintResults = lint.results()
 	}
 	// The primary is the first member, so its group is already first unless
 	// the primary itself needs attention. Ordering is stated as a property of
@@ -258,6 +267,79 @@ func planRolloutResponse(rollup PlanRollup, logAttrs ...any) *apitypes.PlanRollo
 		}
 	})
 	return resp
+}
+
+// rolloutLintMerge collects the advisory lint findings of every planned member
+// of a rollout, each finding once, with the members that raised it.
+type rolloutLintMerge struct {
+	findings []*apitypes.LintViolationResponse
+	raisers  [][]string
+	// withWork are the members whose plans have changes. A member already at
+	// the desired schema has nothing to lint, so it does not keep a finding
+	// from reading as raised by the whole rollout.
+	withWork []string
+}
+
+func (m *rolloutLintMerge) add(member string, e DeploymentRollupEntry) {
+	if changeSetHasTableChanges(e.ChangeSet) {
+		m.withWork = append(m.withWork, member)
+	}
+	for _, v := range e.LintViolations {
+		if v.GetSeverity() == "error" {
+			slog.Debug("lint error is reported among the plan's errors, not its advisory findings",
+				"member", member, "table", v.GetTable(), "linter", v.GetLinter())
+			continue
+		}
+		i := slices.IndexFunc(m.findings, func(f *apitypes.LintViolationResponse) bool {
+			return f.Namespace == v.GetNamespace() && f.Table == v.GetTable() && f.Message == v.GetMessage()
+		})
+		if i < 0 {
+			m.findings = append(m.findings, &apitypes.LintViolationResponse{
+				Message:    v.GetMessage(),
+				Table:      v.GetTable(),
+				Column:     v.GetColumn(),
+				Linter:     v.GetLinter(),
+				Severity:   v.GetSeverity(),
+				FixType:    v.GetFixType(),
+				Suggestion: v.GetSuggestion(),
+				Context:    v.GetContext(),
+				Namespace:  v.GetNamespace(),
+			})
+			m.raisers = append(m.raisers, nil)
+			i = len(m.findings) - 1
+		}
+		if !slices.Contains(m.raisers[i], member) {
+			m.raisers[i] = append(m.raisers[i], member)
+		}
+	}
+}
+
+// results is the merged findings sorted by table, so a table's findings sit
+// together, the way the PR comment lists them. A finding every member with
+// work raised names no members; one only some raised names them in rollout
+// order.
+func (m *rolloutLintMerge) results() []*apitypes.LintViolationResponse {
+	for i, f := range m.findings {
+		if raisedByEveryMember(m.withWork, m.raisers[i]) {
+			continue
+		}
+		f.Targets = m.raisers[i]
+	}
+	slices.SortStableFunc(m.findings, func(a, b *apitypes.LintViolationResponse) int { return strings.Compare(a.Table, b.Table) })
+	return m.findings
+}
+
+func raisedByEveryMember(members, raisers []string) bool {
+	for _, member := range members {
+		if !slices.Contains(raisers, member) {
+			return false
+		}
+	}
+	return true
+}
+
+func changeSetHasTableChanges(cs tern.ChangeSet) bool {
+	return slices.ContainsFunc(cs.Changes, func(sc *ternv1.SchemaChange) bool { return len(sc.GetTableChanges()) > 0 })
 }
 
 // memberTableRef names a table within one member's plan namespace.

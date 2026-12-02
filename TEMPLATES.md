@@ -54,6 +54,7 @@ ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
 💡 **Lint Warnings**: 2 advisory findings
 1. `users`: Column `created_at` uses `TIMESTAMP` which overflows on 2038-01-19. Consider using `DATETIME` instead.
 2. `products`: Index `idx_category` on column `category` is redundant - covered by index `idx_category_price` on columns (`category`, `price`)
+   *Consider dropping index `idx_category` as it is fully covered by `idx_category_price`. The longer index can satisfy all queries that would use the shorter index.*
 
 📋 **Plan**: **2** tables to create, **1** table to alter
 
@@ -583,7 +584,7 @@ CREATE TABLE app.users (id bigint PRIMARY KEY);
 
 📋 **Plan**: **1** table to create
 
-ℹ️ Ignored tables in namespace `app` (archive naming): `events_archive_2025_01`, `orders_archive_2024`
+ℹ️ Tables in `app` kept because their names mark them as archives: `events_archive_2025_01`, `orders_archive_2024`
 
 
 ---
@@ -592,6 +593,24 @@ CREATE TABLE app.users (id bigint PRIMARY KEY);
 ```
 schemabot apply -e staging
 ```
+
+</details>
+
+<details>
+<summary><a name="postgres-plan-no-changes-enum-label-kept"></a><strong>Postgres Plan (No Changes, Enum Label Kept)</strong></summary>
+
+
+## Schema Change Plan — Staging
+
+**Database**: `testapp` | **Type**: `PostgreSQL`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+✅ **No schema changes detected**
+
+💡 **Lint Warnings**: 1 advisory finding
+1. `order_status`: PostgreSQL cannot drop an enum label, so label 'paid' stays on enum type `public`.`order_status`, and rows can still hold it. Remove it from any code that still writes it
+
 
 </details>
 
@@ -737,9 +756,9 @@ schemabot apply -e staging
 
 ✅ **No schema changes detected**
 
-ℹ️ Ignored tables in namespace `testapp` (ignore_tables): `flyway_schema_history`
+ℹ️ Tables in `testapp` excluded by `ignore_tables`: `flyway_schema_history`
 
-ℹ️ Ignored tables in namespace `testapp` (leading underscore): `_orders_old`, `_users_old`
+ℹ️ Tables in `testapp` skipped for their leading underscore: `_orders_old`, `_users_old`
 
 
 </details>
@@ -763,7 +782,7 @@ DROP TABLE `_events_old`;
 
 📋 **Plan**: **1** table to drop
 
-ℹ️ Ignored tables in namespace `testapp` (leading underscore): `_orders_old`
+ℹ️ Tables in `testapp` skipped for their leading underscore: `_orders_old`
 
 
 ---
@@ -789,7 +808,7 @@ DROP TABLE `_events_old`;
 
 ✅ **No schema changes detected**
 
-ℹ️ Ignored tables in namespace `testapp` (leading underscore): `_events_old`
+ℹ️ Tables in `testapp` skipped for their leading underscore: `_events_old`
 
 ⚠️ `drop_tables` entry `_events_olds` names no table on the target, so this plan drops nothing for it. Fix the name, or remove the entry if the table is already gone.
 
@@ -867,6 +886,37 @@ ALTER TABLE `customers` ADD INDEX `idx_created_at`(`created_at`);
 📖 **Related guidance:**
 
 - [Choosing a primary key](https://github.com/block/schemabot/blob/main/docs/mysql.md#choosing-a-primary-key)
+
+📋 **Plan**: **1** table to alter
+
+
+---
+
+▶️ **To apply**, comment:
+```
+schemabot apply -e staging
+```
+
+</details>
+
+<details>
+<summary><a name="mysql-plan-collation-tie"></a><strong>MySQL Plan (Collation Tie)</strong></summary>
+
+
+## Schema Change Plan — Staging
+
+**Database**: `testapp` | **Type**: `MySQL` | **Schema Name**: `testapp`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+```sql
+ALTER TABLE `orders` ADD COLUMN `gift_note` varchar(255) NULL;
+```
+
+💡 **Lint Warnings**: 1 advisory finding
+1. `customers`: Column `email` in table `customers` uses collation `utf8mb4_bin`; inconsistent across schema (collations in use: `utf8mb4_bin`, `utf8mb4_general_ci`) — comparing columns with different collations of the same charset fails with ERROR 1267 (Illegal mix of collations)
+   `customers` and `invoices` use `utf8mb4_bin`; `orders` and `shipments` use `utf8mb4_general_ci`
+   *Pick one canonical collation for column `email` across all tables*
 
 📋 **Plan**: **1** table to alter
 
@@ -2332,6 +2382,7 @@ ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
 💡 **Lint Warnings**: 2 advisory findings
 1. `users`: Column `created_at` uses `TIMESTAMP` which overflows on 2038-01-19. Consider using `DATETIME` instead.
 2. `products`: Index `idx_category` on column `category` is redundant - covered by index `idx_category_price` on columns (`category`, `price`)
+   *Consider dropping index `idx_category` as it is fully covered by `idx_category_price`. The longer index can satisfy all queries that would use the shorter index.*
 
 📋 **Plan**: **2** tables to create, **1** table to alter
 
@@ -2628,6 +2679,7 @@ ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
 💡 **Lint Warnings**: 2 advisory findings
 1. `users`: Column `created_at` uses `TIMESTAMP` which overflows on 2038-01-19. Consider using `DATETIME` instead.
 2. `products`: Index `idx_category` on column `category` is redundant - covered by index `idx_category_price` on columns (`category`, `price`)
+   *Consider dropping index `idx_category` as it is fully covered by `idx_category_price`. The longer index can satisfy all queries that would use the shorter index.*
 
 📋 **Plan**: **2** tables to create, **1** table to alter
 
@@ -2688,6 +2740,7 @@ ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
 💡 **Lint Warnings**: 2 advisory findings
 1. `users`: Column `created_at` uses `TIMESTAMP` which overflows on 2038-01-19. Consider using `DATETIME` instead.
 2. `products`: Index `idx_category` on column `category` is redundant - covered by index `idx_category_price` on columns (`category`, `price`)
+   *Consider dropping index `idx_category` as it is fully covered by `idx_category_price`. The longer index can satisfy all queries that would use the shorter index.*
 
 📋 **Plan**: **2** tables to create, **1** table to alter
 
@@ -2754,6 +2807,7 @@ ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
 💡 **Lint Warnings**: 2 advisory findings
 1. `users`: Column `created_at` uses `TIMESTAMP` which overflows on 2038-01-19. Consider using `DATETIME` instead.
 2. `products`: Index `idx_category` on column `category` is redundant - covered by index `idx_category_price` on columns (`category`, `price`)
+   *Consider dropping index `idx_category` as it is fully covered by `idx_category_price`. The longer index can satisfy all queries that would use the shorter index.*
 
 📋 **Plan**: **2** tables to create, **1** table to alter
 
@@ -2818,6 +2872,7 @@ ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
 💡 **Lint Warnings**: 2 advisory findings
 1. `users`: Column `created_at` uses `TIMESTAMP` which overflows on 2038-01-19. Consider using `DATETIME` instead.
 2. `products`: Index `idx_category` on column `category` is redundant - covered by index `idx_category_price` on columns (`category`, `price`)
+   *Consider dropping index `idx_category` as it is fully covered by `idx_category_price`. The longer index can satisfy all queries that would use the shorter index.*
 
 📋 **Plan**: **2** tables to create, **1** table to alter
 
@@ -2884,6 +2939,7 @@ ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
 💡 **Lint Warnings**: 2 advisory findings
 1. `users`: Column `created_at` uses `TIMESTAMP` which overflows on 2038-01-19. Consider using `DATETIME` instead.
 2. `products`: Index `idx_category` on column `category` is redundant - covered by index `idx_category_price` on columns (`category`, `price`)
+   *Consider dropping index `idx_category` as it is fully covered by `idx_category_price`. The longer index can satisfy all queries that would use the shorter index.*
 
 📋 **Plan**: **2** tables to create, **1** table to alter
 
@@ -3754,6 +3810,7 @@ ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
 💡 **Lint Warnings**: 2 advisory findings
 1. `users`: Column `created_at` uses `TIMESTAMP` which overflows on 2038-01-19. Consider using `DATETIME` instead.
 2. `products`: Index `idx_category` on column `category` is redundant - covered by index `idx_category_price` on columns (`category`, `price`)
+   *Consider dropping index `idx_category` as it is fully covered by `idx_category_price`. The longer index can satisfy all queries that would use the shorter index.*
 
 📋 **Plan**: **2** tables to create, **1** table to alter
 
@@ -4245,7 +4302,8 @@ That command wasn't recognized. Available commands:
 
 💡 Lint Warnings (2):
   • orders: has_float: New column uses floating-point data type
-  • users: no_default: Column added without DEFAULT value
+  • users: Primary key column "id" has type "int"
+    Change column "id" to a supported column type ("BIGINT", "BINARY", "VARBINARY")
 
 📋 Plan: 2 tables to create, 1 table to alter
 
@@ -4567,7 +4625,8 @@ Production
 
 💡 Lint Warnings (2):
   • orders: has_float: New column uses floating-point data type
-  • users: no_default: Column added without DEFAULT value
+  • users: Primary key column "id" has type "int"
+    Change column "id" to a supported column type ("BIGINT", "BINARY", "VARBINARY")
 
 📋 Plan: 2 tables to create, 1 table to alter
 
@@ -9018,6 +9077,34 @@ ALTER TABLE `users` DROP INDEX `idx_email`;
 ```
 
 </details>
+
+</details>
+
+<details>
+<summary><a name="summary-rollback-failed"></a><strong>Summary: Rollback Failed</strong></summary>
+
+
+## ❌ Rollback Failed — Staging
+
+<!-- schemabot:offer-support-channel -->
+**Database**: `testapp` | **Apply ID**: `apply-a1b2c3d4e5f6` | **Duration**: 8m
+
+*Applied by @jackjackbits at 2026-03-15 14:22:00 UTC*
+
+> ❌ **Error:** Lock wait timeout exceeded; try restarting transaction
+
+**`users`** — Failed
+```sql
+ALTER TABLE `users` DROP INDEX `idx_email`;
+```
+
+
+---
+
+The rollback did not finish, so part of the change it was undoing is still in place. Once the failure above is resolved, make this PR's schema files describe the schema you want and add or toggle a `# nonce` comment line in the database's `schemabot.yaml` so the directory is still planned. Push, then run:
+```
+schemabot apply -e staging
+```
 
 </details>
 

@@ -522,6 +522,22 @@ message PulledNamespace {
   // does not deliver them, such as a concurrent build that did not finish,
   // in table and index order. Each says how the operator clears it.
   repeated LeftOutIndex left_out_indexes = 7;
+  // Schema objects in the namespace that schema files do not declare and
+  // SchemaBot does not change, such as views, functions, triggers and
+  // partitions, in kind and name order. A database built from the pulled
+  // files lacks them. An engine that models every object it pulls leaves it
+  // empty.
+  repeated UnmanagedObject unmanaged_objects = 8;
+}
+
+// UnmanagedObject is a live schema object a pull reports but does not write,
+// because schema files do not declare objects of its kind.
+message UnmanagedObject {
+  // The object's kind, such as "view", "function" or "partition".
+  string kind = 1;
+  // The object's name within its namespace. A name an engine can overload,
+  // such as a function's, carries its argument types.
+  string name = 2;
 }
 
 // LeftOutIndex is a live index a pull left out of its table's file because
@@ -825,6 +841,15 @@ message LintViolation {
   string linter = 4;
   string fix_type = 5;
   string severity = 6; // "error", "warning", or "info"
+  // What the linter advises changing. Empty when the linter offers none.
+  string suggestion = 7;
+  // The linter's structured facts about the finding, such as the values a
+  // column takes across tables. Keys and values are the linter's own; a list
+  // value is joined with commas. Empty when the linter reports none.
+  map<string, string> context = 8;
+  // The MySQL schema, Vitess keyspace, or Postgres schema the finding was
+  // raised in, set when the plan covers more than one.
+  string namespace = 9;
 }
 
 // ExistingCopy is unfinished work an earlier schema change left on the target
