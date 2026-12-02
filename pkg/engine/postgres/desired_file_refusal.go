@@ -181,7 +181,7 @@ func disallowedStatementMessage(object statement.DeclaredObject) string {
 	case statement.DeclaredGrant:
 		return "SchemaBot doesn't manage privileges. Remove this statement from the file, and grant privileges outside SchemaBot."
 	case statement.DeclaredExtension:
-		return "SchemaBot doesn't install extensions. Install this extension on the database outside SchemaBot, and remove the statement from the file. Tables can use its types once it is installed."
+		return "SchemaBot doesn't install extensions. Install this extension on the database outside SchemaBot, in public or a schema on the database's search_path, and remove the statement from the file. Tables can then use its types."
 	case statement.DeclaredSchema:
 		return "SchemaBot doesn't create schemas. Create this schema on the database outside SchemaBot, and remove the statement from the file."
 	case statement.DeclaredComment, statement.DeclaredTrigger, statement.DeclaredFunction,

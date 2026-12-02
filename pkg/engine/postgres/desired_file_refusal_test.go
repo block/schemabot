@@ -166,7 +166,7 @@ func TestPlanSaysToInstallExtensionsAndCreateSchemasOutsideSchemaBot(t *testing.
 	})
 	require.Len(t, refused.Problems, 2)
 	assert.Equal(t, 1, refused.Problems[0].Line)
-	assert.Equal(t, "SchemaBot doesn't install extensions. Install this extension on the database outside SchemaBot, and remove the statement from the file. Tables can use its types once it is installed.", refused.Problems[0].Message)
+	assert.Equal(t, "SchemaBot doesn't install extensions. Install this extension on the database outside SchemaBot, in public or a schema on the database's search_path, and remove the statement from the file. Tables can then use its types.", refused.Problems[0].Message)
 	assert.Equal(t, 2, refused.Problems[1].Line)
 	assert.Equal(t, "SchemaBot doesn't create schemas. Create this schema on the database outside SchemaBot, and remove the statement from the file.", refused.Problems[1].Message)
 }
