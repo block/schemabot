@@ -84,6 +84,10 @@ func (s *Service) pullTargetSchema(
 		Environment: req.Environment,
 		Namespaces:  make(map[string]*ternv1.PulledNamespace),
 	}
+	// Each namespace is pulled in its own call, so every call names the whole
+	// set: a reference from one pulled namespace into another is held to the
+	// rules a plan of the files from all of them applies.
+	importNamespaces := slices.DeleteFunc(slices.Clone(namespaces), func(namespace string) bool { return namespace == "" })
 	for _, namespace := range namespaces {
 		resp, pullErr := client.PullSchema(ctx, &ternv1.PullSchemaRequest{
 			Database:      req.Database,
@@ -92,6 +96,10 @@ func (s *Service) pullTargetSchema(
 			Environment:   req.Environment,
 			Namespace:     namespace,
 			CatalogDetail: catalogDetail,
+			// Passed through rather than decided here: only the caller knows
+			// whether it reports every skipped table.
+			SkipUnrepresentableTables: req.SkipUnrepresentableTables,
+			ImportNamespaces:          importNamespaces,
 		})
 		if pullErr != nil {
 			span.RecordError(pullErr, trace.WithAttributes(attribute.String("namespace", namespace)))
@@ -290,15 +298,31 @@ func (s *Service) pullRolloutMembers(
 		return nil, nil, err
 	}
 
+	// Every member is planned from the same schema files, so a table one member
+	// skipped has no file on any of them. It is skipped for the environment:
+	// listed once, left out of the schema, left out of each member's table
+	// count, and left out of the comparison, where it would otherwise read as
+	// missing from the members that skipped it.
+	skipped := skippedTablesAcrossMembers(pulled)
+
 	members := make([]*apitypes.TargetDivergence, len(targets))
 	for i, target := range targets {
 		members[i] = &apitypes.TargetDivergence{
 			Deployment: target.Deployment,
 			Target:     target.Target,
-			TableCount: pulled[i].TableCount,
+			TableCount: tablesOutsideSkipped(pulled[i], skipped),
 			Primary:    i == 0,
 			Namespaces: slices.Clone(target.Namespaces),
 		}
+	}
+	for i := range canonical {
+		maps.DeleteFunc(canonical[i], func(key namespaceTable, _ string) bool {
+			if key.kind != "" {
+				return false
+			}
+			_, ok := skipped[key.namespace][key.table]
+			return ok
+		})
 	}
 
 	merged := &ternv1.PullSchemaResponse{
@@ -312,9 +336,27 @@ func (s *Service) pullRolloutMembers(
 			if apitypes.BaselineTarget(members, namespace) != i {
 				continue
 			}
+			withholdSkippedTables(content, skipped[namespace])
 			merged.Namespaces[namespace] = content
 			merged.TableCount += int32(len(content.GetTables()))
 		}
+	}
+	// A namespace's baseline member may not hold the namespace at all while
+	// another member skipped a table in it. The namespace still reports that
+	// table, so the caller adds it to ignore_tables instead of never hearing
+	// of it.
+	for namespace, tables := range skipped {
+		if _, ok := merged.Namespaces[namespace]; ok {
+			continue
+		}
+		s.logger.Info("pull reports skipped tables in a namespace its baseline member does not hold",
+			"database", req.Database,
+			"environment", req.Environment,
+			"namespace", namespace,
+			"skipped_tables", len(tables))
+		content := &ternv1.PulledNamespace{Tables: map[string]string{}}
+		withholdSkippedTables(content, tables)
+		merged.Namespaces[namespace] = content
 	}
 
 	// Each namespace's baseline is resolved once, so comparing every member
@@ -357,16 +399,75 @@ func (s *Service) pullRolloutMembers(
 	return merged, members, nil
 }
 
-// namespaceTable identifies one pulled table within its namespace.
+// skippedTablesAcrossMembers collects, per namespace, every table any member
+// skipped, with the reason the first member in rollout order gave.
+func skippedTablesAcrossMembers(pulled []*ternv1.PullSchemaResponse) map[string]map[string]string {
+	skipped := make(map[string]map[string]string)
+	for _, memberSchema := range pulled {
+		for namespace, content := range memberSchema.GetNamespaces() {
+			for _, table := range content.GetSkippedTables() {
+				if skipped[namespace] == nil {
+					skipped[namespace] = make(map[string]string)
+				}
+				if _, ok := skipped[namespace][table.GetTable()]; !ok {
+					skipped[namespace][table.GetTable()] = table.GetReason()
+				}
+			}
+		}
+	}
+	return skipped
+}
+
+// tablesOutsideSkipped counts the tables a member wrote that the environment
+// did not skip, so a member's table count matches the schema the pull returns.
+func tablesOutsideSkipped(memberSchema *ternv1.PullSchemaResponse, skipped map[string]map[string]string) int32 {
+	var count int32
+	for namespace, content := range memberSchema.GetNamespaces() {
+		for table := range content.GetTables() {
+			if _, ok := skipped[namespace][table]; !ok {
+				count++
+			}
+		}
+	}
+	return count
+}
+
+// withholdSkippedTables makes a namespace's baseline report every table the
+// environment skipped, and removes those tables from its schema, so the
+// caller adds them to ignore_tables rather than writing a file one member
+// cannot plan from.
+func withholdSkippedTables(content *ternv1.PulledNamespace, skipped map[string]string) {
+	if len(skipped) == 0 {
+		return
+	}
+	for table := range skipped {
+		delete(content.Tables, table)
+		delete(content.TableCatalog, table)
+	}
+	if content.NamespaceCatalog != nil {
+		content.NamespaceCatalog.TableCount = int32(len(content.Tables))
+	}
+	content.SkippedTables = make([]*ternv1.SkippedTable, 0, len(skipped))
+	for _, table := range slices.Sorted(maps.Keys(skipped)) {
+		content.SkippedTables = append(content.SkippedTables, &ternv1.SkippedTable{Table: table, Reason: skipped[table]})
+	}
+}
+
+// namespaceTable identifies one pulled schema object within its namespace.
+// kind is empty for a table and apitypes.DivergedEnumType for an enum type, so
+// a table and an enum type that share a name are compared separately.
 type namespaceTable struct {
 	namespace string
+	kind      string
 	table     string
 }
 
 // canonicalTablesByNamespace reduces a pulled schema to the canonical form of
-// each table's DDL, which is what two targets are compared by: a difference in
-// whitespace or keyword case is the same schema, and must not be reported as
-// divergence.
+// each table's and each enum type's DDL, which is what two targets are compared
+// by: a difference in whitespace or keyword case is the same schema, and must
+// not be reported as divergence. Enum types are compared because the schema a
+// pull returns carries the baseline's enum types, and a target whose labels
+// differ would otherwise read as agreeing with it.
 //
 // Canonicalization re-renders the parsed tree in the order it was written, so it
 // does not reorder clauses. Two targets holding the same columns and indexes in
@@ -377,7 +478,8 @@ type namespaceTable struct {
 // comparison order-insensitive belongs in the dialect's canonical form, where
 // every consumer of it would benefit, not in a set comparison built here.
 //
-// A table whose DDL the dialect's parser cannot canonicalize fails the request.
+// A table or enum type whose DDL the dialect's parser cannot canonicalize fails
+// the request.
 // Comparing raw text for it would report every formatting difference as a
 // schema difference, and skipping it would drop a table out of the comparison
 // without saying so.
@@ -397,14 +499,21 @@ func canonicalTablesByNamespace(parser ddl.StatementParser, pulled *ternv1.PullS
 			}
 			canonical[namespaceTable{namespace: namespace, table: table}] = parser.Canonicalize(tableDDL)
 		}
+		for enumType, enumDDL := range ns.EnumTypes {
+			if _, _, err := parser.Classify(enumDDL); err != nil {
+				return nil, fmt.Errorf("namespace %q enum type %q: DDL rejected by the statement parser: %w", namespace, enumType, err)
+			}
+			canonical[namespaceTable{namespace: namespace, kind: apitypes.DivergedEnumType, table: enumType}] = parser.Canonicalize(enumDDL)
+		}
 	}
 	return canonical, nil
 }
 
-// divergedTables reports every table the two targets do not agree on, sorted for
-// a stable response body. A table only one target holds is as much a divergence
-// as a table both hold with different DDL, so all three cases are reported
-// together and distinguished by Difference.
+// divergedTables reports every table and enum type the two targets do not agree
+// on, sorted for a stable response body: tables before enum types within a
+// namespace. An object only one target holds is as much a divergence as one
+// both hold with different DDL, so all three cases are reported together and
+// distinguished by Difference.
 func divergedTables(primary, member map[namespaceTable]string) []apitypes.DivergedTable {
 	diverged := make([]apitypes.DivergedTable, 0)
 	for key, primaryDDL := range primary {
@@ -426,6 +535,9 @@ func divergedTables(primary, member map[namespaceTable]string) []apitypes.Diverg
 		if diverged[i].Namespace != diverged[j].Namespace {
 			return diverged[i].Namespace < diverged[j].Namespace
 		}
+		if diverged[i].Kind != diverged[j].Kind {
+			return diverged[i].Kind < diverged[j].Kind
+		}
 		return diverged[i].Table < diverged[j].Table
 	})
 	if len(diverged) == 0 {
@@ -435,5 +547,5 @@ func divergedTables(primary, member map[namespaceTable]string) []apitypes.Diverg
 }
 
 func divergedTable(key namespaceTable, difference string) apitypes.DivergedTable {
-	return apitypes.DivergedTable{Namespace: key.namespace, Table: key.table, Difference: difference}
+	return apitypes.DivergedTable{Namespace: key.namespace, Table: key.table, Kind: key.kind, Difference: difference}
 }

@@ -3,6 +3,8 @@ package templates
 import (
 	"fmt"
 	"strings"
+
+	"github.com/block/schemabot/pkg/presentation"
 )
 
 // ANSI styling codes
@@ -176,9 +178,14 @@ func FormatApplyCompleteWithSummary(summary, applyID string) string {
 	return fmt.Sprintf("%s Apply ID: %s", msg, applyID)
 }
 
-// FormatApplyFailed returns the styled "Apply failed" message with recovery guidance.
-func FormatApplyFailed() string {
-	return FormatApplyFailedHeadline() + "\n\nFix the issue above, then run a new apply.\nThe new apply will only process tables that haven't completed."
+// FormatApplyFailed returns the styled failure message with recovery
+// guidance. A failed rollback is named as one, and its guidance finishes the
+// undo rather than offering a new apply, which would plan the change again.
+func FormatApplyFailed(rollback bool) string {
+	if rollback {
+		return fmt.Sprintf("%s%s✗ Rollback failed%s", ANSIBold, ANSIRed, ANSIReset) + "\n\n" + presentation.RollbackFailedRecovery
+	}
+	return FormatApplyFailedHeadline() + "\n\nFix the issue above, then run a new apply.\nThe new apply " + presentation.NewApplyRunsWhatRemains + "."
 }
 
 // FormatApplyFailedHeadline returns the styled "Apply failed" line alone, for

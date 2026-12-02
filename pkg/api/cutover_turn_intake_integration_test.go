@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/storage/mysqlstore"
@@ -41,7 +42,7 @@ func TestCutoverIntakeFollowsDeploymentOrder(t *testing.T) {
 	requestCutover := func(t *testing.T, applyID int64) error {
 		t.Helper()
 		apply := getApply(t, ctx, stor, applyID)
-		_, _, err := svc.executeCutoverForApply(ctx, nil, apply, apply.ApplyIdentifier, "cli:alice", "")
+		_, _, err := svc.executeCutoverForApply(ctx, nil, apply, apply.ApplyIdentifier, "cli:alice", "", "")
 		return err
 	}
 	requirePending := func(t *testing.T, applyID int64, pending bool) {
@@ -194,7 +195,7 @@ func TestCutoverIntakeFollowsDeploymentOrder(t *testing.T) {
 		command := func(t *testing.T) int {
 			t.Helper()
 			apply := getApply(t, ctx, stor, seed.applyID)
-			resp, status, err := svc.executeCutoverForApply(ctx, nil, apply, apply.ApplyIdentifier, "cli:alice", "")
+			resp, status, err := svc.executeCutoverForApply(ctx, nil, apply, apply.ApplyIdentifier, "cli:alice", "", "")
 			require.NoError(t, err)
 			require.NotNil(t, resp)
 			assert.True(t, resp.Accepted)
@@ -409,6 +410,47 @@ func TestCutoverIntakeFollowsDeploymentOrder(t *testing.T) {
 		assert.Equal(t, http.StatusConflict, controlOperationHTTPStatus(err))
 		assert.Equal(t, "a cutover sent earlier is still pending and does not include commerce/c0-/widgets; run cutover again once it settles", err.Error())
 		assert.ElementsMatch(t, opIDs, pendingBinding(t, applyID), "the pending command keeps its binding")
+	})
+
+	// The same comment is delivered again after a third shard reached its
+	// cutover. The pending cutover is the comment's own, bound to the shards
+	// it chose, so the re-send is answered as already requested instead of
+	// refused for the shard that arrived later, and the binding is unchanged.
+	t.Run("DeferredApplyAnswersARedeliveredCommandWithoutTheMemberCheck", func(t *testing.T) {
+		resetMatrixTables(t, ctx, db)
+		applyID := seedShardedCutoverApply(t, stor, storage.CutoverPolicyBarrier, true)
+		opIDs := parkEveryShard(t, applyID)
+		command := storage.NewControlCommandID(applyID, 1001)
+		sendCommand := func(t *testing.T) (*apitypes.ControlResponse, error) {
+			t.Helper()
+			apply := getApply(t, ctx, stor, applyID)
+			resp, _, err := svc.executeCutoverForApply(ctx, nil, apply, apply.ApplyIdentifier, "github:alice@octocat/hello-world#7", "", command)
+			return resp, err
+		}
+		_, err := sendCommand(t)
+		require.NoError(t, err)
+
+		ops, err := stor.ApplyOperations().ListByApply(ctx, applyID)
+		require.NoError(t, err)
+		third := *ops[1]
+		third.ID = 0
+		third.OperationKey = "commerce/c0-/widgets"
+		third.State = state.ApplyOperation.WaitingForCutover
+		thirdID, err := stor.ApplyOperations().Insert(ctx, &third)
+		require.NoError(t, err)
+		_, err = stor.Tasks().Create(ctx, &storage.Task{
+			TaskIdentifier: "cutover-intake-shards-third-redelivered", ApplyID: applyID, ApplyOperationID: &thirdID,
+			Database: "payments", DatabaseType: storage.DatabaseTypeMySQL, Engine: storage.EngineForType(storage.DatabaseTypeMySQL),
+			Environment: "staging", State: state.Task.WaitingForCutover, Namespace: "commerce", TableName: "widgets",
+			DDL: "ALTER TABLE widgets ADD COLUMN c int", DDLAction: "alter", CreatedAt: time.Now(), UpdatedAt: time.Now(),
+		})
+		require.NoError(t, err)
+
+		resp, err := sendCommand(t)
+		require.NoError(t, err, "the pending cutover is this command's own, so it is not refused for the shard that arrived later")
+		assert.True(t, resp.Accepted)
+		assert.Equal(t, apitypes.ControlStatusAlreadyRequested, resp.Status)
+		assert.ElementsMatch(t, opIDs, pendingBinding(t, applyID), "the re-send leaves the binding as the command chose it")
 	})
 }
 

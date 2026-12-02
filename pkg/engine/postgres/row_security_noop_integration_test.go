@@ -17,7 +17,7 @@ import (
 // A held reader must not block a no-op plan, even for a planner that cannot
 // alter the table. A changed definition still needs locked executor admission.
 func TestEngineUnchangedRowSecurityNeedsNeitherExclusiveLockNorOwner(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "rls_noop")
+	dsn, db := testutil.StartSharedPostgres(t, "rls_noop")
 	_, err := db.ExecContext(t.Context(), `
  CREATE TABLE public.documents (id bigint PRIMARY KEY);
  ALTER TABLE public.documents ENABLE ROW LEVEL SECURITY;
@@ -59,7 +59,7 @@ func TestEngineUnchangedRowSecurityNeedsNeitherExclusiveLockNorOwner(t *testing.
 			Database: "rls_noop", Credentials: &engine.Credentials{DSN: dsn},
 			SchemaFiles: schema.SchemaFiles{"public": {Files: map[string]string{"users.sql": "CREATE TABLE users ("}}},
 		})
-		require.ErrorContains(t, err, `plan PostgreSQL schema in "public"/"users.sql"`)
+		require.ErrorContains(t, err, "public/users.sql, line 1: The statement has a syntax error")
 		assert.NotContains(t, err.Error(), "plan PostgreSQL row security")
 	})
 }

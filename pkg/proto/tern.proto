@@ -385,6 +385,7 @@ enum ChangeType {
   CHANGE_TYPE_TRUNCATE = 8;
   CHANGE_TYPE_CREATE_VIEW = 9;
   CHANGE_TYPE_ALTER_TYPE = 10;
+  CHANGE_TYPE_CREATE_TYPE = 11;
 }
 
 // SchemaFiles contains the schema files for a namespace (e.g. schema name for MySQL, keyspace for Vitess).
@@ -412,6 +413,11 @@ message CompareSchemaFileChangeRequest {
   string head_base = 7;
   // The file at the head.
   string head = 8;
+  // Namespace the plan runs the file in, so the comparison resolves its
+  // unqualified names as the plan does. Empty when the caller cannot tell,
+  // as for a file reached through a symlink, and the engine then uses its
+  // own comparison schema.
+  string namespace = 9;
 }
 
 // CompareSchemaFileChangeResponse is the comparison's verdict.
@@ -463,6 +469,21 @@ message PullSchemaRequest {
   string namespace = 5;
   // Controls how much structured catalog data is returned alongside canonical DDL.
   PullCatalogDetail catalog_detail = 6;
+  // skip_unrepresentable_tables asks the engine to leave out a table that its
+  // schema file format cannot describe in full, and name it in the namespace's
+  // skipped_tables, instead of refusing the whole pull. A caller sets it only
+  // when it reports every skipped table, and a caller that writes schema files
+  // must keep each skipped table out of the plan, because a table with no
+  // schema file is planned as a drop. An engine that can describe every table
+  // never skips one.
+  bool skip_unrepresentable_tables = 7;
+  // import_namespaces lists every namespace the same import pulls, for a
+  // caller that pulls them one call at a time. The engine treats each as
+  // managed by the files the import writes, as it treats the namespace this
+  // call pulls, so a reference into one of them meets the rules a plan of
+  // those files applies. Empty means this call's namespaces are the whole
+  // import.
+  repeated string import_namespaces = 8;
 }
 
 enum PullCatalogDetail {
@@ -487,6 +508,54 @@ message PulledNamespace {
   // detail; at BASIC detail they are absent.
   NamespaceCatalog namespace_catalog = 3;
   map<string, TableCatalog> table_catalog = 4;
+  // Tables the pull left out because the schema file format cannot describe
+  // them in full, in name order. Set only when the request asked for
+  // skip_unrepresentable_tables.
+  repeated SkippedTable skipped_tables = 5;
+  // Enum type name → the schema file that declares it, for each enum type the
+  // namespace declares as a standalone schema object, listing its labels in
+  // order. A table's column can use the type, so a baseline without these
+  // files cannot create its tables. An engine whose enums live only in column
+  // definitions leaves it empty.
+  map<string, string> enum_types = 6;
+  // Indexes the pull left out of their tables' files because the live table
+  // does not deliver them, such as a concurrent build that did not finish,
+  // in table and index order. Each says how the operator clears it.
+  repeated LeftOutIndex left_out_indexes = 7;
+  // Schema objects in the namespace that schema files do not declare and
+  // SchemaBot does not change, such as views, functions, triggers and
+  // partitions, in kind and name order. A database built from the pulled
+  // files lacks them. An engine that models every object it pulls leaves it
+  // empty.
+  repeated UnmanagedObject unmanaged_objects = 8;
+}
+
+// UnmanagedObject is a live schema object a pull reports but does not write,
+// because schema files do not declare objects of its kind.
+message UnmanagedObject {
+  // The object's kind, such as "view", "function" or "partition".
+  string kind = 1;
+  // The object's name within its namespace. A name an engine can overload,
+  // such as a function's, carries its argument types.
+  string name = 2;
+}
+
+// LeftOutIndex is a live index a pull left out of its table's file because
+// the table does not deliver it, and how the operator clears it.
+message LeftOutIndex {
+  string table = 1;
+  string index = 2;
+  // Why the index is left out and the statements that clear it.
+  string reason = 3;
+}
+
+// SkippedTable is a live table a pull, or a plan's rollback capture, left
+// out, and why.
+message SkippedTable {
+  string table = 1;
+  // What the table carries that the schema file format cannot describe, such
+  // as "trigger, comment".
+  string reason = 2;
 }
 
 message NamespaceCatalog {
@@ -706,6 +775,14 @@ message TableChange {
   // what it does to how values sort and compare equal. Empty when the change
   // re-collates no column, and for an engine that does not report it.
   repeated CollationChange collation_changes = 14;
+  // catalog_only reports that the engine proved this change touches only the
+  // database's catalog, so its cost does not grow with the table. Display
+  // only.
+  bool catalog_only = 15;
+  // Facts about running this change that its DDL does not show, for a
+  // reviewer to read beside it. Each note's first line is its heading, and
+  // each later line, after a line feed, is a detail of it. Display only.
+  repeated string notes = 16;
 }
 
 // CollationChange is one existing column a planned change moves onto another
@@ -749,6 +826,10 @@ message SchemaChange {
   map<string, string> original_files = 4;
   // True when original_files was captured, including an intentionally empty namespace.
   bool original_files_captured = 5;
+  // The tables that kept original_files from being captured, each with what
+  // it carries that a schema file cannot describe. The plan proceeds, but an
+  // apply of it cannot be rolled back. Empty when original_files_captured.
+  repeated SkippedTable rollback_blockers = 6;
 }
 
 // LintViolation represents a schema linting violation.
@@ -760,6 +841,15 @@ message LintViolation {
   string linter = 4;
   string fix_type = 5;
   string severity = 6; // "error", "warning", or "info"
+  // What the linter advises changing. Empty when the linter offers none.
+  string suggestion = 7;
+  // The linter's structured facts about the finding, such as the values a
+  // column takes across tables. Keys and values are the linter's own; a list
+  // value is joined with commas. Empty when the linter reports none.
+  map<string, string> context = 8;
+  // The MySQL schema, Vitess keyspace, or Postgres schema the finding was
+  // raised in, set when the plan covers more than one.
+  string namespace = 9;
 }
 
 // ExistingCopy is unfinished work an earlier schema change left on the target
@@ -864,6 +954,14 @@ message PlanDiffResponse {
   // diff could meet, so a caller can tell a clean target from a data plane
   // that never looked or whose lookup failed.
   bool existing_copies_reported = 7;
+  // The drop_tables entries that name no live table on this target, the same
+  // list PlanResponse carries. A data plane that predates the field leaves it
+  // empty, which reads as every entry having matched.
+  repeated string unmatched_drop_tables = 8;
+  // The tables the diff withheld, grouped by why, the same disclosure
+  // PlanResponse carries, so a caller that stores the diff as its plan shows
+  // them as Plan would. A data plane that predates the field leaves it empty.
+  repeated ExemptTables exempt_tables = 9;
 }
 
 // ApplyRequest requests execution of a previously generated plan.
@@ -992,6 +1090,12 @@ message ApplyResponse {
   // database, so the caller can render the refusal instead of the engine's
   // unsafe error text. Absent for every other rejection.
   ApplyConflict conflict = 6;
+  // Set when the dispatch was refused because the apply it would have joined
+  // had already ended, to that apply's state as the data plane's store read
+  // it. The refused work never started, so the caller can settle it to match
+  // the apply, cancelled with a cancelled apply and stopped with a stopped one,
+  // instead of recording it as failed. Absent for every other rejection.
+  string closed_apply_state = 7;
 }
 
 // ProgressRequest requests detailed progress for an active schema change.
@@ -1543,4 +1647,33 @@ message StorageSchemaApplyResponse {
   // state the serving binary's schema does not declare, which is the expected
   // steady state during a rollback rather than a failure.
   StorageSchemaReport remaining = 2;
+}
+
+// PlanRefusal is the detail a Plan or PlanDiff refusal carries on its
+// FAILED_PRECONDITION status when the refusal is about statements in the schema
+// files: it lists every statement the engine cannot plan as written, so the
+// caller can point the files' author at each one. A refusal about the target
+// rather than the files carries no detail, and its status message is the
+// whole answer.
+//
+// The detail travels in a response trailer, which proxies bound, so a sender
+// lists a bounded number of problems, each cut to what a caller renders, and
+// counts the rest in omitted.
+message PlanRefusal {
+  repeated PlanProblem problems = 1;
+  // How many more statements the engine refused than problems lists.
+  int32 omitted = 2;
+}
+
+// PlanProblem is one statement in the schema files that the engine cannot plan
+// as written.
+message PlanProblem {
+  // The schema file's path under the schema root, such as "app/orders.sql".
+  string file = 1;
+  // The 1-based line the statement starts on, or 0 when it is not known.
+  int32 line = 2;
+  // What is wrong with the statement and what to change, for the file's author.
+  string message = 3;
+  // The statement's SQL as the file declares it.
+  string statement = 4;
 }

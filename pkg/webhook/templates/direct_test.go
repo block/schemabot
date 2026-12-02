@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -230,7 +231,7 @@ func TestRenderBlockedChangesApplyRejected(t *testing.T) {
 	assert.Contains(t, out, "**⛔ Apply rejected**: 1 planned change the engine refuses to execute")
 	assert.Contains(t, out, "`users`: dropping primary key is not supported")
 	assert.Contains(t, out, "above the configured limit of 1,000,000")
-	assert.Contains(t, out, "Fix what each reason names")
+	assert.Contains(t, out, presentation.BlockedChangesFix)
 	assert.NotContains(t, out, "--allow-unsafe", "a guaranteed failure must not coach an unsafe override")
 	assert.NotContains(t, out, "retry", "no retry of this command can succeed")
 }
@@ -318,4 +319,30 @@ func TestRenderPlanComment_DirectDisclosedPerTargetGroup(t *testing.T) {
 	fallback := RenderPlanComment(data)
 	assert.Equal(t, 1, strings.Count(fallback, "**Direct execution**"), "a group that carries none leaves the plan-wide disclosure in place")
 	assert.Contains(t, fallback, "- `users`: the table has \\~1,240 rows\n")
+}
+
+// A rollback plan whose reverse statements run as direct execution discloses
+// them on the rollback plan comment, the comment rollback-confirm acts on, in
+// the same words as the apply plan comment.
+func TestRenderRollbackPlanComment_DisclosesDirectExecution(t *testing.T) {
+	data := PlanCommentData{
+		Database: "testapp", Environment: "staging", IsMySQL: true, DatabaseType: "mysql",
+		ApplyID: "apply_8c2f4e1a",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "testapp",
+			Statements: []string{"ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`)"},
+		}},
+		DirectChanges: []DirectChangeData{
+			{Table: "users", Reason: "the table has ~1,240 rows"},
+		},
+	}
+
+	rollback := RenderRollbackPlanComment(data)
+	assert.Contains(t, rollback, "⚙️ **Direct execution**: 1 change will run as native MySQL DDL, not through Spirit")
+	assert.Contains(t, rollback, "`users`: the table has \\~1,240 rows")
+	assert.Contains(t, rollback, directMySQLConsequence+"\n")
+	assert.NotContains(t, rollback, "--defer-cutover", "a rollback plan with no --defer-cutover confirm behind it does not mention the flag")
+
+	data.DirectChanges = nil
+	assert.NotContains(t, RenderRollbackPlanComment(data), "Direct execution", "a rollback plan with no direct change shows no disclosure")
 }

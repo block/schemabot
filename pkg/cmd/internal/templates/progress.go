@@ -14,6 +14,7 @@ import (
 	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
+	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/ui"
 )
 
@@ -80,6 +81,11 @@ func WriteProgress(data ProgressData) {
 
 	// Build key/value pairs for the detail box
 	displayState := state.Label(data.State)
+	// A failed rollback is named as one, as the watch view and the PR
+	// comment name it, since its recovery differs from a failed apply's.
+	if data.State == state.Apply.Failed && data.IsRollback() {
+		displayState = "Rollback failed"
+	}
 	if state.IsState(data.State, state.Apply.PreparingBranch) && data.Metadata != nil && data.Metadata["existing_branch"] != "" {
 		displayState = "Refreshing branch schema"
 	}
@@ -104,7 +110,7 @@ func WriteProgress(data ProgressData) {
 	}
 	rows = append(rows, BoxRow{"State", displayState})
 	if data.Sharded {
-		if counts := ShardCounts(data.State, data.Operations, data.Tables, data.Released); counts != "" {
+		if counts := ShardCounts(data.State, data.Operations, data.Tables, data.Released, data.MaxOperationsAtOnce); counts != "" {
 			rows = append(rows, BoxRow{"Shards", counts})
 		}
 	}
@@ -143,9 +149,9 @@ func WriteProgress(data ProgressData) {
 	if state.IsState(data.State, state.Apply.RevertWindow) {
 		if expiresStr := data.Metadata["revert_expires_at"]; expiresStr != "" {
 			if expires, err := time.Parse(time.RFC3339, expiresStr); err == nil {
-				remaining := time.Until(expires)
+				remaining := expires.Sub(nowFunc())
 				if remaining > 0 {
-					rows = append(rows, BoxRow{"Revert expires in", FormatDurationSeconds(int64(remaining.Seconds()))})
+					rows = append(rows, BoxRow{"Revert expires in", ui.FormatHumanDuration(remaining)})
 				}
 			}
 		}
@@ -154,11 +160,18 @@ func WriteProgress(data ProgressData) {
 	WriteBox(rows, "State", colorFn)
 	writeProgressStep(data)
 
-	// Error below the box
-	if data.State == state.Apply.Failed && data.ErrorMessage != "" {
+	// Error below the box. A sharded apply shows it in every state, as the PR
+	// comment's failure callout does: a shard or a keyspace finalize can fail
+	// while other shards keep running, and nothing else on screen names it.
+	// When several shards failed, their reasons grouped stand in for the one
+	// error, which names only the first.
+	if callout := shardFailureCallout(data); callout != "" {
+		fmt.Printf("\n%s", callout)
+	} else if (data.State == state.Apply.Failed || data.Sharded) && data.ErrorMessage != "" {
 		fmt.Printf("\n  %s%s%s\n", ANSIRed, data.ErrorMessage, ANSIReset)
 	}
 	writeStoppedByFreeze(data)
+	writeLeftConstraints(data, false)
 	if data.Sharded {
 		if note := ShardedStoppedAtCutoverNote(data.State, data.Operations, data.Tables, data.Released); note != "" {
 			fmt.Printf("\n  ⏹️ %s\n", note)
@@ -175,23 +188,10 @@ func WriteProgress(data ProgressData) {
 		}
 	}
 
-	// Table progress (sorted: active first, sharded before unsharded, terminal last)
+	// Table progress (sorted: failed and halted first, then active, sharded before unsharded, finished last)
 	// Hide tables during branch setup phases (all tables are Queued, not meaningful)
 	if len(activeTables) > 0 && !state.IsSetupPhase(data.State) {
-		sort.SliceStable(activeTables, func(i, j int) bool {
-			pi := ui.TableStatePriority(state.NormalizeTaskStatus(activeTables[i].Status))
-			pj := ui.TableStatePriority(state.NormalizeTaskStatus(activeTables[j].Status))
-			if pi != pj {
-				return pi < pj
-			}
-			// Within the same priority, sharded tables (have shards) sort first
-			si := len(activeTables[i].Shards) > 0
-			sj := len(activeTables[j].Shards) > 0
-			if si != sj {
-				return si
-			}
-			return false
-		})
+		sortActiveTables(activeTables)
 
 		// Show keyspace headers for Vitess tables (any table with a namespace)
 		hasNamespaces := false
@@ -237,8 +237,22 @@ func WriteProgress(data ProgressData) {
 
 	// Show remediation guidance for failed applies
 	if data.State == state.Apply.Failed {
-		writeFailureGuidance()
+		writeFailureGuidance(data.IsRollback())
 	}
+	// A shard that failed while others still run can be retried once they
+	// settle. Watch offers the stop key, so no stop command is printed here.
+	if data.Sharded && ShardFailedWhileRunning(data.State, data.Operations, data.Tables, data.Released) {
+		fmt.Printf("\n%s\n", presentation.RetryOnceSettledNote)
+	}
+}
+
+// shardFailureCallout is the grouped failure callout for a sharded apply, or
+// "" when the apply is not sharded (ShardFailureCallout).
+func shardFailureCallout(data ProgressData) string {
+	if !data.Sharded {
+		return ""
+	}
+	return ShardFailureCallout(data.State, data.Operations, data.Tables, data.Released)
 }
 
 func writeProgressStep(data ProgressData) {
@@ -382,11 +396,17 @@ func FormatVSchemaDiff(diff, indent string) string {
 	return b.String()
 }
 
-// writeFailureGuidance prints remediation instructions for failed applies.
-func writeFailureGuidance() {
+// writeFailureGuidance prints remediation instructions for failed applies. A
+// failed rollback gets the steps that finish the undo, since a new apply of
+// the schema files as they stand would plan the change again.
+func writeFailureGuidance(rollback bool) {
 	fmt.Println()
+	if rollback {
+		fmt.Printf("%sTo recover:%s %s\n", ANSIBold, ANSIReset, presentation.RollbackFailedRecovery)
+		return
+	}
 	fmt.Printf("%sTo recover:%s Fix the issue above, then run a new apply.\n", ANSIBold, ANSIReset)
-	fmt.Printf("The new apply will only process tables that haven't completed.\n")
+	fmt.Printf("The new apply %s.\n", presentation.NewApplyRunsWhatRemains)
 }
 
 // FormatProgressState formats the state for display with color.
@@ -640,8 +660,15 @@ func FormatTableProgressWithActivity(t TableProgress, activityBar, activityLabel
 		b.WriteString(formatTableParts(t))
 		return b.String()
 	case state.Apply.Failed:
-		bar := ui.ProgressBarFailed(ui.RowCopyDisplayPercent(t.PercentComplete, t.RowsCopied))
-		writeTableLine(&b, t, "%s "+glyph.Failed+" Failed", bar)
+		if isShardedRollup(t) {
+			// The shards under the line show how far each got, so the
+			// table's line says how far the failure reaches instead of a
+			// bar, as the PR comment's does.
+			writeTableLine(&b, t, glyph.Failed+" Failed%s", presentation.FailedReach(shardTaskStatuses(t), shardTotal(t)))
+		} else {
+			bar := ui.ProgressBarFailed(ui.RowCopyDisplayPercent(t.PercentComplete, t.RowsCopied))
+			writeTableLine(&b, t, "%s "+glyph.Failed+" Failed", bar)
+		}
 		if t.DDL != "" {
 			b.WriteString(formatTableDDL(t))
 		}
@@ -702,13 +729,16 @@ func FormatTableProgressWithActivity(t TableProgress, activityBar, activityLabel
 		b.WriteString(formatTableParts(t))
 		return b.String()
 	case state.Apply.Cancelled:
-		if t.PercentComplete > 0 || t.RowsCopied > 0 {
+		cancelled := presentation.ReadCancelledTask(tableFacts(t), t.Started, t.ApplyFailed)
+		switch {
+		case t.PercentComplete > 0 || t.RowsCopied > 0:
 			cancelledPercent := ui.RowCopyDisplayPercent(t.PercentComplete, t.RowsCopied)
 			bar := ui.ProgressBar(cancelledPercent, ui.ColorOrange)
-			writeTableLine(&b, t, "%s 🚫 Cancelled at %s%s", bar,
-				ui.FormatRowCopyPercent(t.PercentComplete, t.RowsCopied, t.RowsTotal), presentation.ShardCoverageSuffix(tableFacts(t)))
-		} else {
-			writeTableLine(&b, t, "🚫 Cancelled (not started)")
+			writeTableLine(&b, t, "%s 🚫 %s", bar, cancelled.Label)
+		case cancelled.NotRun:
+			writeTableLine(&b, t, "⏭️ %s", cancelled.Label)
+		default:
+			writeTableLine(&b, t, "🚫 %s", cancelled.Label)
 		}
 		if t.DDL != "" {
 			b.WriteString(formatTableDDL(t))
@@ -733,7 +763,13 @@ func FormatTableProgressWithActivity(t TableProgress, activityBar, activityLabel
 		if t.DDL != "" {
 			b.WriteString(formatTableDDL(t))
 		}
-		if t.RowsTotal > 0 && (t.PercentComplete > 0 || t.RowsCopied > 0) {
+		if ui.CopyFinishedShortOfEstimate(t.PercentComplete, t.RowsCopied, t.RowsTotal) {
+			// A copy finished short of its estimate shows the rows it copied,
+			// as a running one does.
+			if line := presentation.FinishedCopyRowsText(t.RowsCopied); line != "" {
+				b.WriteString(indentDetail + line + "\n")
+			}
+		} else if t.RowsTotal > 0 && (t.PercentComplete > 0 || t.RowsCopied > 0) {
 			// A stopped copy is not advancing, so its rows line carries no ETA.
 			f := tableFacts(t)
 			f.ETASeconds = 0
@@ -811,6 +847,7 @@ func tableFacts(t TableProgress) presentation.TableFacts {
 		RowsTotal:           t.RowsTotal,
 		RowsTotalPlanned:    t.RowsTotalPlanned,
 		ETASeconds:          t.ETASeconds,
+		EstimatedRows:       t.EstimatedRows,
 		EstimatedBytes:      t.EstimatedBytes,
 		ChecksumRowsChecked: t.ChecksumRowsChecked,
 		ChecksumRowsTotal:   t.ChecksumRowsTotal,
@@ -851,8 +888,9 @@ func writeStructuredRowsAndETA(b *strings.Builder, t TableProgress) {
 
 // writePlannedRows writes the rows line of a queued table
 // (presentation.PlannedRowsText). A table rolled up across targets names them,
-// since its estimate is their sum. It writes nothing when the plan had no row
-// estimate, which a table rolled up across targets lacks while some of its
+// since its estimate is their sum. It writes the size alone when the plan
+// sized the table but could not count its rows, and nothing when the plan had
+// neither. A table rolled up across targets has neither while some of its
 // targets have reported nothing at all: their estimates are not known, so a
 // sum of the rest would understate the table (tableAcrossTargets).
 func writePlannedRows(b *strings.Builder, t TableProgress) {
@@ -946,6 +984,115 @@ func WriteCancelSuccess(data CancelData) {
 	}
 	fmt.Println()
 	fmt.Printf("%sThis schema change cannot be resumed.%s\n", ANSIDim, ANSIReset)
+}
+
+// CancelPendingData contains data for rendering a cancel the server recorded
+// but the apply has not acted on yet.
+type CancelPendingData struct {
+	Database       string
+	Environment    string
+	ApplyID        string
+	CancelledCount int
+	// DatabaseType selects the wording for how the cancel lands: on
+	// PostgreSQL a running step that cannot be interrupted finishes first.
+	DatabaseType string
+	// EndState is the state the apply ended in while the cancel was still
+	// pending, such as failed after one shard failed, or empty when the apply
+	// had not ended.
+	EndState string
+	// LookupErr is why the CLI could not read the apply's state while waiting,
+	// or nil when the apply was still active at the deadline.
+	LookupErr error
+}
+
+// WriteCancelPending writes the output of a cancel that is recorded but has
+// not ended the schema change yet. The apply keeps running until a driver
+// consumes the request, and a new apply is refused until it does, so the
+// output must not read as done.
+func WriteCancelPending(data CancelPendingData) {
+	fmt.Printf("%s%s⏳ Cancel requested%s\n", ANSIBold, ANSIYellow, ANSIReset)
+	fmt.Println()
+	fmt.Printf("Database:    %s\n", data.Database)
+	fmt.Printf("Environment: %s\n", data.Environment)
+	if data.CancelledCount > 0 {
+		fmt.Printf("Cancelling:  %d table(s)\n", data.CancelledCount)
+	}
+	fmt.Println()
+	switch {
+	case data.LookupErr != nil:
+		fmt.Printf("The cancel is recorded, but its state could not be read: %v\n", data.LookupErr)
+	case data.EndState != "":
+		fmt.Printf("The cancel is recorded. The schema change ended %s, and the cancel ends any part still running when SchemaBot next picks it up.\n", data.EndState)
+	case data.DatabaseType == storage.DatabaseTypePostgres:
+		fmt.Println("The cancel is recorded. The schema change is still running and ends when SchemaBot next picks it up, or after its running step if that step cannot be interrupted.")
+	default:
+		fmt.Println("The cancel is recorded. The schema change is still running and ends when SchemaBot next picks it up.")
+	}
+	fmt.Println("A new apply is refused until it ends.")
+	fmt.Println()
+	fmt.Print(FormatNextCommand("To watch it end", ControlCommand("progress", data.ApplyID, data.Environment)))
+}
+
+// CancelDeclinedData contains data for rendering a cancel the schema change
+// declined.
+type CancelDeclinedData struct {
+	Database    string
+	Environment string
+	ApplyID     string
+	// Reason is the engine's reason the cancel did not take effect.
+	Reason string
+}
+
+// WriteCancelDeclined writes the output of a cancel the schema change
+// declined, such as a step that cannot be interrupted. The change keeps
+// running to its own end, so the output says the cancel did nothing.
+func WriteCancelDeclined(data CancelDeclinedData) {
+	fmt.Printf("%s%s%s Cancel did not take effect%s\n", ANSIBold, ANSIYellow, glyph.Refused, ANSIReset)
+	fmt.Println()
+	fmt.Printf("Database:    %s\n", data.Database)
+	fmt.Printf("Environment: %s\n", data.Environment)
+	fmt.Println()
+	if data.Reason != "" {
+		fmt.Println(data.Reason)
+	}
+	fmt.Println("The schema change keeps running and finishes on its own.")
+	fmt.Println()
+	fmt.Print(FormatNextCommand("To watch it finish", ControlCommand("progress", data.ApplyID, data.Environment)))
+}
+
+// CancelOvertakenData contains data for rendering a cancel the schema change
+// finished before acting on.
+type CancelOvertakenData struct {
+	Database    string
+	Environment string
+	ApplyID     string
+	State       string
+}
+
+// WriteCancelOvertaken writes the output of a cancel that arrived after the
+// schema change had already reached another terminal state.
+func WriteCancelOvertaken(data CancelOvertakenData) {
+	fmt.Printf("%sSchema change ended as %s before the cancel took effect%s\n", ANSIBold, data.State, ANSIReset)
+	fmt.Println()
+	fmt.Printf("Database:    %s\n", data.Database)
+	fmt.Printf("Environment: %s\n", data.Environment)
+	fmt.Println()
+	fmt.Print(FormatNextCommand("To see how it ended", ControlCommand("progress", data.ApplyID, data.Environment)))
+}
+
+// WriteCancelTookEffect writes the output of a cancel that ended every part of
+// the schema change still running, on an apply that ended in another state
+// because a part of it had already failed.
+func WriteCancelTookEffect(data CancelOvertakenData) {
+	fmt.Printf("%s%s✖ Cancel took effect%s\n", ANSIBold, ANSIOrange, ANSIReset)
+	fmt.Println()
+	fmt.Printf("Database:    %s\n", data.Database)
+	fmt.Printf("Environment: %s\n", data.Environment)
+	fmt.Println()
+	fmt.Printf("The parts still running were cancelled. The schema change ended %s because another part had already failed.\n", data.State)
+	fmt.Printf("%sThis schema change cannot be resumed.%s\n", ANSIDim, ANSIReset)
+	fmt.Println()
+	fmt.Print(FormatNextCommand("To see what failed", ControlCommand("progress", data.ApplyID, data.Environment)))
 }
 
 // StartData contains data for rendering start command output.

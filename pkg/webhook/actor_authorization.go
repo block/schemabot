@@ -21,7 +21,10 @@ import (
 // posted so the actor knows no schema change action was taken, and the cause
 // is returned so durable callers can classify it — a deterministic GitHub App
 // resolution failure (errGitHubAppResolution) is terminal, while a transient
-// client-creation failure stays retryable.
+// client-creation failure stays retryable. suppressRetryComments silences the
+// comment for the retryable cause on durable attempts, where the driver
+// retries and posts the single terminal answer instead; the terminal cause
+// always comments, because no re-drive follows it.
 func (h *Handler) actorAuthorizationClient(
 	repo string,
 	pr int,
@@ -30,6 +33,7 @@ func (h *Handler) actorAuthorizationClient(
 	database string,
 	environment string,
 	commandName string,
+	suppressRetryComments bool,
 ) (*ghclient.InstallationClient, error) {
 	if !h.service.Config().PRCommandAuthorizationEnabled() || h.ghClients.Len() == 0 {
 		return nil, nil
@@ -41,7 +45,8 @@ func (h *Handler) actorAuthorizationClient(
 		// it logs at Error naming the cause, while a transient client-creation
 		// failure (an installation token fetch, for example) may clear on a
 		// later attempt and stays a Warn.
-		if errors.Is(err, errGitHubAppResolution) {
+		appResolution := errors.Is(err, errGitHubAppResolution)
+		if appResolution {
 			h.logger.Error("PR command blocked: cannot resolve GitHub App client for actor authorization",
 				"repo", repo, "pr", pr, "database", database,
 				"environment", environment, "command", commandName,
@@ -50,14 +55,16 @@ func (h *Handler) actorAuthorizationClient(
 			h.logger.Warn("PR command blocked because the actor authorization GitHub client could not be created",
 				"repo", repo, "pr", pr, "database", database,
 				"environment", environment, "command", commandName,
-				"requested_by", requestedBy, "error", err)
+				"requested_by", requestedBy, "comment_suppressed", suppressRetryComments, "error", err)
 		}
-		h.postComment(repo, pr, installationID, templates.RenderPRCommandAuthorizationUnavailable(templates.ActorAuthorizationCommentData{
-			RequestedBy: requestedBy,
-			CommandName: commandName,
-			Database:    database,
-			Environment: environment,
-		}))
+		if appResolution || !suppressRetryComments {
+			h.postComment(repo, pr, installationID, templates.RenderPRCommandAuthorizationUnavailable(templates.ActorAuthorizationCommentData{
+				RequestedBy: requestedBy,
+				CommandName: commandName,
+				Database:    database,
+				Environment: environment,
+			}))
+		}
 		return nil, fmt.Errorf("actor authorization GitHub client for %s command %s#%d: %w", commandName, repo, pr, err)
 	}
 	return client, nil
@@ -167,8 +174,9 @@ func (h *Handler) enforcePRCommandActorAuthorization(
 // It runs the same check the apply gate does, so on top of the config read it
 // asks GitHub for reader's membership in each configured team until one
 // includes reader, reusing any membership this delivery has already read. When
-// that check cannot be evaluated, the list renders: it is still true, and it
-// names whom to ask.
+// that check cannot be evaluated, the list renders without naming reader: it is
+// still true, and it names whom to ask. Only a completed check that denies
+// reader for not being on the list names them as unable to run the apply.
 func (h *Handler) applyAuthorizationForPlanComment(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, database, reader string) *templates.ApplyAuthorizationData {
 	if h.service == nil || !h.service.Config().PRCommandAuthorizationEnabled() {
 		return nil
@@ -193,6 +201,16 @@ func (h *Handler) applyAuthorizationForPlanComment(ctx context.Context, client *
 			"matched_principal", result.MatchedPrincipal)
 		return nil
 	}
+	if result.Reason != api.ActorAuthReasonNotAuthorized {
+		h.logger.Warn("plan comment lists who can apply without naming the reader because the apply gate denied them for a reason other than not being listed",
+			"repo", repo, "pr", pr, "database", database, "reader", reader,
+			"reason", result.Reason)
+		return auth
+	}
+	h.logger.Debug("plan comment tells the reader they cannot run the apply and lists who can",
+		"repo", repo, "pr", pr, "database", database, "reader", reader,
+		"reason", result.Reason)
+	auth.DeniedReader = reader
 	return auth
 }
 

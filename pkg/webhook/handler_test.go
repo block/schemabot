@@ -2,26 +2,33 @@ package webhook
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/apitypes"
 	ghclient "github.com/block/schemabot/pkg/github"
+	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/webhook/action"
 	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
@@ -95,7 +102,7 @@ func TestWebhookRejectsOversizedBody(t *testing.T) {
 }
 
 func TestWebhookIgnoresUnknownEvents(t *testing.T) {
-	h := &Handler{logger: testLogger()} // No secret — skip validation
+	h := &Handler{logger: testLogger(), insecureSkipSignatureVerification: true} // No secret, so the test opts in to unsigned deliveries
 
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook", strings.NewReader(`{}`))
 	req.Header.Set("X-GitHub-Event", "deployment")
@@ -420,9 +427,10 @@ func TestHandleSchemaRequestErrorRendersConfigNotAuthorized(t *testing.T) {
 
 			installClient := ghclient.NewInstallationClient(client, testLogger())
 			h := &Handler{
-				service:   api.New(nil, tc.config, nil, testLogger()),
-				ghClients: ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: installClient}),
-				logger:    testLogger(),
+				insecureSkipSignatureVerification: true,
+				service:                           api.New(nil, tc.config, nil, testLogger()),
+				ghClients:                         ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: installClient}),
+				logger:                            testLogger(),
 			}
 
 			h.handleSchemaRequestError("octocat/hello-world", 1, 12345, "staging", "", "hubot", "apply", &schemaConfigOutsideAllowedDirsError{
@@ -439,6 +447,179 @@ func TestHandleSchemaRequestErrorRendersConfigNotAuthorized(t *testing.T) {
 			assert.NotContains(t, body, "No `schemabot.yaml` configuration file was found")
 		})
 	}
+}
+
+// A command without -d that matches several configs is answered with the
+// choices the user can name. The choices come from the typed error's fields,
+// so a wrapping prefix, or a database name or path holding ": " or ", ", still
+// renders one safe line per config. The same comment carries no raw error text
+// when the typed error is missing; the raw error stays in the server log.
+func TestHandleSchemaRequestErrorRendersMultipleConfigs(t *testing.T) {
+	newHandler := func(t *testing.T) (*Handler, chan string, *bytes.Buffer) {
+		t.Helper()
+		client, mux := setupGitHubServer(t)
+		comments := make(chan string, 1)
+		mux.HandleFunc("POST /repos/octocat/hello-world/issues/1/comments", commentRecorder(t, comments))
+		var logBuf bytes.Buffer
+		return &Handler{
+			service:   api.New(nil, &api.ServerConfig{}, nil, testLogger()),
+			ghClients: ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())}),
+			logger:    slog.New(slog.NewTextHandler(&logBuf, nil)),
+		}, comments, &logBuf
+	}
+
+	t.Run("lists every candidate from the typed error", func(t *testing.T) {
+		h, comments, logBuf := newHandler(t)
+		requestErr := fmt.Errorf("resolve config: %w", &ghclient.MultipleConfigsError{Candidates: []ghclient.ConfigCandidate{
+			{Database: "orders", SchemaDir: "services/orders/schema"},
+			{Database: "payments: v2, legacy", SchemaDir: "services/a: b/@acme/team"},
+		}})
+
+		assert.True(t, h.handleSchemaRequestError("octocat/hello-world", 1, 12345, "staging", "", "hubot", "plan", requestErr, false))
+
+		body := requireComment(t, comments, "multiple configs comment")
+		assert.Contains(t, body, "Multiple Databases Detected")
+		assert.Contains(t, body, "### Available Databases\n\n- `orders` (`services/orders/schema`)\n- `payments: v2, legacy` (`services/a: b/@acme/team`)\n\n")
+		assert.Contains(t, logBuf.String(), "databases=\"[orders payments: v2, legacy]\"")
+	})
+
+	t.Run("renders a fixed line and never the raw error without the typed error", func(t *testing.T) {
+		h, comments, logBuf := newHandler(t)
+		requestErr := fmt.Errorf("%w: dial tcp 10.1.2.3:3306: refused", ghclient.ErrMultipleConfigs)
+
+		assert.True(t, h.handleSchemaRequestError("octocat/hello-world", 1, 12345, "staging", "", "hubot", "plan", requestErr, false))
+
+		body := requireComment(t, comments, "multiple configs comment")
+		assert.Contains(t, body, "### Available Databases\n\n- SchemaBot could not list them here. Each `schemabot.yaml` in this PR names its database under `database`.\n\n")
+		assert.NotContains(t, body, "10.1.2.3")
+		assert.NotContains(t, body, "dial tcp")
+		assert.Contains(t, logBuf.String(), "dial tcp 10.1.2.3:3306: refused")
+		assert.Contains(t, logBuf.String(), "repo=octocat/hello-world")
+	})
+}
+
+// An unexpected failure is answered with the same written lines as every other
+// PR error comment. A remote data plane that did not answer is named by
+// deployment and target, the transport error behind it stays in the server
+// log, and the failure stays retryable for a durable driver.
+func TestHandleSchemaRequestErrorFallbackUsesTheSharedErrorLines(t *testing.T) {
+	const dialFailure = "dial tcp 10.1.2.3:3306: connect: connection refused"
+
+	newHandler := func(t *testing.T) (*Handler, chan string, *bytes.Buffer) {
+		t.Helper()
+		client, mux := setupGitHubServer(t)
+		comments := make(chan string, 1)
+		mux.HandleFunc("POST /repos/octocat/hello-world/issues/1/comments", commentRecorder(t, comments))
+		var logBuf bytes.Buffer
+		return &Handler{
+			service:   api.New(nil, &api.ServerConfig{}, nil, testLogger()),
+			ghClients: ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())}),
+			logger:    slog.New(slog.NewTextHandler(&logBuf, nil)),
+		}, comments, &logBuf
+	}
+
+	t.Run("an unreachable remote deployment names the deployment and not the transport error", func(t *testing.T) {
+		h, comments, logBuf := newHandler(t)
+		requestErr := fmt.Errorf("plan orders/staging: %w", &api.RemoteDeploymentUnavailableError{
+			Deployment: "pie",
+			Target:     "orders-staging",
+			Err:        status.Error(codes.Unavailable, dialFailure),
+		})
+
+		assert.False(t, h.handleSchemaRequestError("octocat/hello-world", 1, 12345, "staging", "orders", "hubot", "plan", requestErr, false))
+
+		body := requireComment(t, comments, "remote unavailable comment")
+		assert.Contains(t, body, userFacingRemoteUnavailableError("pie", "orders-staging"))
+		assert.NotContains(t, body, "10.1.2.3")
+		assert.NotContains(t, body, "dial tcp")
+		assert.Contains(t, logBuf.String(), "10.1.2.3:3306")
+		assert.Contains(t, logBuf.String(), "repo=octocat/hello-world")
+	})
+
+	t.Run("a gRPC unavailable status gets the generic unreachable line", func(t *testing.T) {
+		h, comments, logBuf := newHandler(t)
+		requestErr := fmt.Errorf("plan orders/staging: %w", status.Error(codes.Unavailable, dialFailure))
+
+		assert.False(t, h.handleSchemaRequestError("octocat/hello-world", 1, 12345, "staging", "orders", "hubot", "plan", requestErr, false))
+
+		body := requireComment(t, comments, "gRPC unavailable comment")
+		assert.Contains(t, body, userFacingRemoteUnavailableError("", ""))
+		assert.NotContains(t, body, "10.1.2.3")
+		assert.Contains(t, logBuf.String(), "10.1.2.3:3306")
+	})
+
+	t.Run("a gRPC unavailable error passed along as text gets the fixed line", func(t *testing.T) {
+		h, comments, logBuf := newHandler(t)
+		requestErr := errors.New("plan orders/staging: " + status.Error(codes.Unavailable, dialFailure).Error())
+
+		assert.False(t, h.handleSchemaRequestError("octocat/hello-world", 1, 12345, "staging", "orders", "hubot", "plan", requestErr, false))
+
+		body := requireComment(t, comments, "flattened gRPC unavailable comment")
+		assert.Contains(t, body, unexpectedFailureMessage)
+		assert.NotContains(t, body, "rpc error")
+		assert.Contains(t, logBuf.String(), "10.1.2.3:3306")
+	})
+
+	t.Run("a drop_tables check that could not read the applies says to run the command again", func(t *testing.T) {
+		h, comments, logBuf := newHandler(t)
+		requestErr := fmt.Errorf("plan orders/staging: %w", &api.DropTablesCheckError{Database: "orders", Environment: "staging", Err: errors.New("storage read: " + dialFailure)})
+
+		assert.False(t, h.handleSchemaRequestError("octocat/hello-world", 1, 12345, "staging", "orders", "hubot", "plan", requestErr, false))
+
+		body := requireComment(t, comments, "drop_tables check comment")
+		assert.Contains(t, body, "SchemaBot could not check whether an apply that may still resume needs a table listed under")
+		assert.NotContains(t, body, "storage read")
+		assert.Contains(t, logBuf.String(), "storage read: dial tcp 10.1.2.3:3306")
+	})
+
+	t.Run("a namespace resolution failure names the target and not the data plane error", func(t *testing.T) {
+		h, comments, logBuf := newHandler(t)
+		requestErr := fmt.Errorf("plan shop/staging: %w", &api.NamespaceResolutionError{Database: "shop", Environment: "staging", Deployment: "east", Target: "shop-001", Namespaces: []string{"shop"}, Cause: errors.New("resolve: " + dialFailure)})
+
+		assert.False(t, h.handleSchemaRequestError("octocat/hello-world", 1, 12345, "staging", "shop", "hubot", "plan", requestErr, false))
+
+		body := requireComment(t, comments, "namespace resolution comment")
+		assert.Contains(t, body, "shares with other databases on target")
+		assert.Contains(t, body, "shop-001")
+		assert.NotContains(t, body, "resolve: ")
+		assert.Contains(t, logBuf.String(), "resolve: dial tcp 10.1.2.3:3306")
+	})
+
+	t.Run("an environment that is not configured keeps its text and is the command's answer", func(t *testing.T) {
+		h, comments, _ := newHandler(t)
+		requestErr := &environmentNotConfiguredError{Database: "orders", Environment: "staging"}
+
+		assert.True(t, h.handleSchemaRequestError("octocat/hello-world", 1, 12345, "staging", "orders", "hubot", "plan", requestErr, false))
+
+		body := requireComment(t, comments, "environment not configured comment")
+		assert.Contains(t, body, "is not configured on this server")
+		assert.Contains(t, body, "orders")
+		assert.Contains(t, body, "staging")
+	})
+
+	t.Run("a durable attempt posts nothing for the unexpected failure", func(t *testing.T) {
+		client, mux := setupGitHubServer(t)
+		var posts atomic.Int32
+		mux.HandleFunc("POST /repos/octocat/hello-world/issues/1/comments", func(w http.ResponseWriter, r *http.Request) {
+			posts.Add(1)
+			w.WriteHeader(http.StatusCreated)
+			require.NoError(t, json.NewEncoder(w).Encode(map[string]any{"id": 99}))
+		})
+		h := &Handler{
+			service:   api.New(nil, &api.ServerConfig{}, nil, testLogger()),
+			ghClients: ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())}),
+			logger:    testLogger(),
+		}
+		requestErr := &api.RemoteDeploymentUnavailableError{
+			Deployment: "pie",
+			Target:     "orders-staging",
+			Err:        status.Error(codes.Unavailable, dialFailure),
+		}
+
+		assert.False(t, h.handleSchemaRequestError("octocat/hello-world", 1, 12345, "staging", "orders", "hubot", "plan", requestErr, true))
+
+		assert.Zero(t, posts.Load())
+	})
 }
 
 func TestCheckRunRerequestIgnoresNonSchemaBotCheck(t *testing.T) {
@@ -461,9 +642,10 @@ func TestCheckRunRerequestIgnoresStaleHeadSHA(t *testing.T) {
 
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{
-			"head": map[string]any{"sha": "newsha222", "ref": "feature-branch"},
-			"base": map[string]any{"sha": "def456", "ref": "main", "repo": map[string]any{"default_branch": "main"}},
-			"user": map[string]any{"login": "testuser"},
+			"state": "open",
+			"head":  map[string]any{"sha": "newsha222", "ref": "feature-branch"},
+			"base":  map[string]any{"sha": "def456", "ref": "main", "repo": map[string]any{"default_branch": "main"}},
+			"user":  map[string]any{"login": "testuser"},
 		}))
 	})
 
@@ -474,9 +656,10 @@ func TestCheckRunRerequestIgnoresStaleHeadSHA(t *testing.T) {
 	}, nil, testLogger())
 
 	h := &Handler{
-		service:   service,
-		ghClients: ghclient.NewSingleClientSet(defaultAppName, factory),
-		logger:    testLogger(),
+		insecureSkipSignatureVerification: true,
+		service:                           service,
+		ghClients:                         ghclient.NewSingleClientSet(defaultAppName, factory),
+		logger:                            testLogger(),
 	}
 
 	req := buildCheckRunWebhookRequest(t, checkRunWebhookPayloadOpts{
@@ -491,9 +674,52 @@ func TestCheckRunRerequestIgnoresStaleHeadSHA(t *testing.T) {
 	assert.Contains(t, rr.Body.String(), "stale head SHA")
 }
 
+// Re-run on a SchemaBot check of a closed PR is acknowledged without a plan:
+// a closed PR is read-only history, and close cleanup already removed its
+// stored check state.
+func TestCheckRunRerequestIgnoresClosedPR(t *testing.T) {
+	client, mux := setupGitHubServer(t)
+	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
+		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+			"state": "closed",
+			"head":  map[string]any{"sha": "abc123", "ref": "feature-branch"},
+			"base":  map[string]any{"sha": "def456", "ref": "main", "repo": map[string]any{"default_branch": "main"}},
+			"user":  map[string]any{"login": "testuser"},
+		}))
+	})
+	var fileListCalls atomic.Int64
+	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1/files", func(w http.ResponseWriter, _ *http.Request) {
+		fileListCalls.Add(1)
+		require.NoError(t, json.NewEncoder(w).Encode([]map[string]any{}))
+	})
+	h := &Handler{
+		insecureSkipSignatureVerification: true,
+		service:                           api.New(&emptyStorage{}, &api.ServerConfig{AllowedEnvironments: []string{"staging"}}, nil, testLogger()),
+		ghClients:                         ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())}),
+		logger:                            testLogger(),
+	}
+
+	req := buildCheckRunWebhookRequest(t, checkRunWebhookPayloadOpts{
+		checkName: "SchemaBot (staging)",
+		headSHA:   "abc123",
+	}, nil)
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+
+	require.Equal(t, http.StatusOK, rr.Code)
+	assert.JSONEq(t, `{"message":"check_run rerequest ignored for closed PR"}`, rr.Body.String())
+	assert.Zero(t, fileListCalls.Load(), "a closed PR is not planned again")
+}
+
 // newTestHandler creates a Handler wired to a fake GitHub API server.
 // Returns the handler and a channel that receives posted comment bodies.
 func newTestHandler(t *testing.T) (*Handler, chan string, chan string) {
+	t.Helper()
+	return newTestHandlerWithStorage(t, &emptyStorage{})
+}
+
+// newTestHandlerWithStorage is newTestHandler backed by the given storage.
+func newTestHandlerWithStorage(t *testing.T, st storage.Storage) (*Handler, chan string, chan string) {
 	t.Helper()
 	client, mux := setupGitHubServer(t)
 
@@ -524,14 +750,15 @@ func newTestHandler(t *testing.T) (*Handler, chan string, chan string) {
 
 	installClient := ghclient.NewInstallationClient(client, testLogger())
 	factory := &fakeClientFactory{client: installClient}
-	service := api.New(&emptyStorage{}, &api.ServerConfig{
+	service := api.New(st, &api.ServerConfig{
 		Repos: map[string]api.RepoConfig{},
 	}, nil, testLogger())
 
 	h := &Handler{
-		service:   service,
-		ghClients: ghclient.NewSingleClientSet(defaultAppName, factory),
-		logger:    testLogger(),
+		insecureSkipSignatureVerification: true,
+		service:                           service,
+		ghClients:                         ghclient.NewSingleClientSet(defaultAppName, factory),
+		logger:                            testLogger(),
 	}
 	drainWebhookWorkOnCleanup(t, h)
 	return h, comments, reactions
@@ -798,24 +1025,45 @@ func TestWebhookYesFlagRejectedOnNonApply(t *testing.T) {
 	}
 }
 
+// A control command that names no apply gets the usage reply before SchemaBot
+// looks for any apply, so it never acts on one it inferred (CO-11). The PR has
+// exactly one active apply, the one a guess would pick, and the command still
+// neither reads it nor records a control request against it.
+// The command list comes from the storage registry, so a new control operation
+// is held to the rule without anyone extending this test. Rollback is checked
+// beside them: it acts on the apply it reverses, and has its own usage reply.
 func TestWebhookControlCommandMissingApplyID(t *testing.T) {
-	tests := []struct {
-		name    string
-		comment string
-		action  string
-	}{
-		{name: "stop", comment: "schemabot stop -e staging", action: "stop"},
-		{name: "cancel", comment: "schemabot cancel -e staging", action: "cancel"},
-		{name: "start", comment: "schemabot start -e staging", action: "start"},
-		{name: "cutover", comment: "schemabot cutover -e staging", action: "cutover"},
+	type missingIDCase struct {
+		action string
+		usage  string
 	}
+	var tests []missingIDCase
+	for _, op := range storage.ControlOperations() {
+		tests = append(tests, missingIDCase{
+			action: op.Command(),
+			usage:  "schemabot " + op.Command() + " <apply-id> -e <environment>",
+		})
+	}
+	tests = append(tests, missingIDCase{action: action.Rollback, usage: "schemabot rollback <apply-id>"})
 
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			h, comments, _ := newTestHandler(t)
+		t.Run(tt.action, func(t *testing.T) {
+			spec, ok := specByName[tt.action]
+			require.True(t, ok, "control operation %q has no PR comment command", tt.action)
+			require.True(t, spec.HasApplyID, "PR comment command %q must take the apply ID it acts on", tt.action)
+
+			st := newActiveApplyStorage(&storage.Apply{
+				ID:              7,
+				ApplyIdentifier: "apply-the-only-active-one",
+				Repository:      "octocat/hello-world",
+				PullRequest:     1,
+				Environment:     "staging",
+				State:           state.Apply.Running,
+			})
+			h, comments, _ := newTestHandlerWithStorage(t, st)
 
 			req := buildWebhookRequest(t, webhookPayloadOpts{
-				comment: tt.comment,
+				comment: "schemabot " + tt.action + " -e staging",
 				isPR:    true,
 			}, nil)
 
@@ -823,15 +1071,20 @@ func TestWebhookControlCommandMissingApplyID(t *testing.T) {
 			h.ServeHTTP(rr, req)
 
 			require.Equal(t, http.StatusOK, rr.Code)
-			assert.Contains(t, rr.Body.String(), tt.action+" started")
 
 			select {
 			case body := <-comments:
 				assert.Contains(t, body, "Missing Apply ID")
-				assert.Contains(t, body, "schemabot "+tt.action+" <apply-id> -e <environment>")
+				assert.Contains(t, body, tt.usage)
 			case <-time.After(2 * time.Second):
 				require.FailNow(t, "timed out waiting for missing apply ID comment")
 			}
+			drainCtx, cancel := context.WithTimeout(t.Context(), durableWebhookTestDeadline)
+			defer cancel()
+			h.DrainInProcessWebhookWork(drainCtx)
+			require.NoError(t, drainCtx.Err(), "the command's webhook work was still running")
+			assert.Zero(t, st.applyReads(), "the command looked up an apply it was not given")
+			assert.Empty(t, st.recordedControlRequests(), "the command recorded a control request against an apply it inferred")
 		})
 	}
 }
@@ -1414,9 +1667,10 @@ func TestWebhookRepoAllowlistRejectsUnregisteredRepo(t *testing.T) {
 	}, nil, testLogger())
 
 	h := &Handler{
-		service:   service,
-		ghClients: ghclient.NewSingleClientSet(defaultAppName, factory),
-		logger:    testLogger(),
+		insecureSkipSignatureVerification: true,
+		service:                           service,
+		ghClients:                         ghclient.NewSingleClientSet(defaultAppName, factory),
+		logger:                            testLogger(),
 	}
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
@@ -1459,9 +1713,10 @@ func TestWebhookRepoAllowlistAllowsRegisteredRepo(t *testing.T) {
 	}, nil, testLogger())
 
 	h := &Handler{
-		service:   service,
-		ghClients: ghclient.NewSingleClientSet(defaultAppName, factory),
-		logger:    testLogger(),
+		insecureSkipSignatureVerification: true,
+		service:                           service,
+		ghClients:                         ghclient.NewSingleClientSet(defaultAppName, factory),
+		logger:                            testLogger(),
 	}
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
@@ -1495,9 +1750,10 @@ func TestWebhookRepoAllowlistEmptyAllowsAll(t *testing.T) {
 	}, nil, testLogger())
 
 	h := &Handler{
-		service:   service,
-		ghClients: ghclient.NewSingleClientSet(defaultAppName, factory),
-		logger:    testLogger(),
+		insecureSkipSignatureVerification: true,
+		service:                           service,
+		ghClients:                         ghclient.NewSingleClientSet(defaultAppName, factory),
+		logger:                            testLogger(),
 	}
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
@@ -1521,8 +1777,9 @@ func TestWebhookRepoAllowlistPullRequestRejectsUnregistered(t *testing.T) {
 	}, nil, testLogger())
 
 	h := &Handler{
-		service: service,
-		logger:  testLogger(),
+		insecureSkipSignatureVerification: true,
+		service:                           service,
+		logger:                            testLogger(),
 	}
 
 	req := buildPRWebhookRequest(t, prWebhookPayloadOpts{action: "opened"}, nil)
@@ -1607,9 +1864,10 @@ func TestSchemaErrorGuidanceUsesServerStrataSetting(t *testing.T) {
 			mux.HandleFunc("POST /repos/octocat/hello-world/issues/1/comments", commentRecorder(t, comments))
 			installClient := ghclient.NewInstallationClient(client, testLogger())
 			h := &Handler{
-				service:   api.New(nil, &api.ServerConfig{ExperimentalStrataEnabled: enabled}, nil, testLogger()),
-				ghClients: ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: installClient}),
-				logger:    testLogger(),
+				insecureSkipSignatureVerification: true,
+				service:                           api.New(nil, &api.ServerConfig{ExperimentalStrataEnabled: enabled}, nil, testLogger()),
+				ghClients:                         ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: installClient}),
+				logger:                            testLogger(),
 			}
 			for _, requestErr := range []error{ghclient.ErrNoConfig, ghclient.ErrInvalidConfig} {
 				h.handleSchemaRequestError("octocat/hello-world", 1, 12345, "staging", "", "hubot", "plan", requestErr, false)
@@ -1672,4 +1930,91 @@ func TestWebhookNarrowedPlanWithoutEnvironmentAsksForIt(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		require.FailNow(t, "timed out waiting for error comment")
 	}
+}
+
+// activeApplyStorage holds one active apply for the PR and counts every read
+// of it and every control request written against it.
+type activeApplyStorage struct {
+	emptyStorage
+	apply *storage.Apply
+
+	mu       sync.Mutex
+	reads    int
+	requests []*storage.ApplyControlRequest
+}
+
+func newActiveApplyStorage(apply *storage.Apply) *activeApplyStorage {
+	return &activeApplyStorage{apply: apply}
+}
+
+func (s *activeApplyStorage) Applies() storage.ApplyStore {
+	return &seededApplyStore{owner: s}
+}
+
+func (s *activeApplyStorage) ControlRequests() storage.ControlRequestStore {
+	return &recordingControlRequestStore{owner: s}
+}
+
+func (s *activeApplyStorage) applyReads() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.reads
+}
+
+func (s *activeApplyStorage) recordedControlRequests() []*storage.ApplyControlRequest {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]*storage.ApplyControlRequest(nil), s.requests...)
+}
+
+func (s *activeApplyStorage) read() *storage.Apply {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reads++
+	return s.apply
+}
+
+func (s *activeApplyStorage) record(req *storage.ApplyControlRequest) *storage.ApplyControlRequest {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.requests = append(s.requests, req)
+	return req
+}
+
+type seededApplyStore struct {
+	emptyApplyStore
+	owner *activeApplyStorage
+}
+
+func (s *seededApplyStore) Get(context.Context, int64) (*storage.Apply, error) {
+	return s.owner.read(), nil
+}
+
+func (s *seededApplyStore) GetByPR(context.Context, string, int) ([]*storage.Apply, error) {
+	return []*storage.Apply{s.owner.read()}, nil
+}
+
+func (s *seededApplyStore) GetByApplyIdentifier(context.Context, string) (*storage.Apply, error) {
+	return s.owner.read(), nil
+}
+
+type recordingControlRequestStore struct {
+	storage.ControlRequestStore
+	owner *activeApplyStorage
+}
+
+func (s *recordingControlRequestStore) RequestPending(_ context.Context, req *storage.ApplyControlRequest) (*storage.ApplyControlRequest, bool, error) {
+	return s.owner.record(req), false, nil
+}
+
+func (s *recordingControlRequestStore) RequestPendingCommand(_ context.Context, req *storage.ApplyControlRequest) (*storage.ApplyControlRequest, bool, error) {
+	return s.owner.record(req), false, nil
+}
+
+func (s *recordingControlRequestStore) RequestPendingSuperseding(_ context.Context, req *storage.ApplyControlRequest, _ storage.ControlOperation) (*storage.ApplyControlRequest, bool, error) {
+	return s.owner.record(req), false, nil
+}
+
+func (s *recordingControlRequestStore) StopQueuedStart(_ context.Context, stop *storage.ApplyControlRequest, _ bool) (*storage.ApplyControlRequest, storage.QueuedStartStop, error) {
+	return s.owner.record(stop), "", nil
 }

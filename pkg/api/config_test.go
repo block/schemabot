@@ -348,6 +348,71 @@ target_resolver:
 	}
 }
 
+// A local DSN environment names the role new tables are created as, the same
+// way a static target does. The setting is PostgreSQL only, and an
+// environment routed to a target leaves it to the target.
+func TestLoadServerConfigFromFile_DatabaseEnvironmentTableOwner(t *testing.T) {
+	load := func(t *testing.T, content string) (*ServerConfig, error) {
+		t.Helper()
+		configPath := filepath.Join(t.TempDir(), "config.yaml")
+		require.NoError(t, os.WriteFile(configPath, []byte(content), 0o600), "write config file")
+		return LoadServerConfigFromFile(configPath)
+	}
+
+	t.Run("postgres local dsn", func(t *testing.T) {
+		cfg, err := load(t, `
+databases:
+  orders:
+    type: postgres
+    environments:
+      staging:
+        dsn: postgres://schemabot@localhost:5432/orders
+        table_owner: app_owner
+`)
+		require.NoError(t, err)
+		assert.Equal(t, "app_owner", cfg.Databases["orders"].Environments["staging"].TableOwner)
+	})
+
+	t.Run("mysql local dsn", func(t *testing.T) {
+		_, err := load(t, `
+databases:
+  orders:
+    type: mysql
+    environments:
+      staging:
+        dsn: root@tcp(localhost:3306)/orders
+        table_owner: app_owner
+`)
+		require.ErrorContains(t, err, `database "orders" environment "staging": table_owner is only supported for postgres, not "mysql"`)
+	})
+
+	t.Run("malformed role", func(t *testing.T) {
+		_, err := load(t, `
+databases:
+  orders:
+    type: postgres
+    environments:
+      staging:
+        dsn: postgres://schemabot@localhost:5432/orders
+        table_owner: 'app"owner'
+`)
+		require.ErrorContains(t, err, "role name must not contain a double quote")
+	})
+
+	t.Run("target routing", func(t *testing.T) {
+		_, err := load(t, `
+databases:
+  orders:
+    type: postgres
+    environments:
+      staging:
+        target: orders-staging
+        table_owner: app_owner
+`)
+		require.ErrorContains(t, err, `database "orders" environment "staging" sets table_owner without a local dsn; set table_owner on the target instead`)
+	})
+}
+
 func TestLoadServerConfigFromFile_NotFound(t *testing.T) {
 	_, err := LoadServerConfigFromFile("/nonexistent/config.yaml")
 	assert.Error(t, err, "expected error for nonexistent file")
@@ -4944,6 +5009,44 @@ func TestServerConfig_AppsValidation(t *testing.T) {
 			wantErrSub: "github quota-reserve must not be negative, got -1",
 		},
 		{
+			name: "single-app github: rotating both webhook secrets is accepted",
+			github: GitHubConfig{
+				AppID: "42", PrivateKey: "env:PK", WebhookSecret: "env:WS", PreviousWebhookSecret: "env:OLD_WS",
+				RepoWebhookSecret: "env:RWS", PreviousRepoWebhookSecret: "env:OLD_RWS",
+			},
+			repos: map[string]RepoConfig{"org/repo": {}},
+		},
+		{
+			name: "single-app github: previous webhook secret without the new one is rejected",
+			github: GitHubConfig{
+				AppID: "42", PrivateKey: "env:PK", PreviousWebhookSecret: "env:OLD_WS",
+			},
+			repos:      map[string]RepoConfig{"org/repo": {}},
+			wantErrSub: "github: previous-webhook-secret is set but webhook-secret is not",
+		},
+		{
+			name:       "previous repo-webhook secret without the new one is rejected even with nothing else under github:",
+			github:     GitHubConfig{PreviousRepoWebhookSecret: "env:OLD_RWS"},
+			repos:      map[string]RepoConfig{"org/repo": {}},
+			wantErrSub: "github: previous-repo-webhook-secret is set but repo-webhook-secret is not",
+		},
+		{
+			name: "a previous repo-webhook secret on an apps: entry is rejected, since apps: serves no repository webhooks",
+			apps: map[string]GitHubAppConfig{"a": {
+				AppID: "1", PrivateKey: "env:PK", WebhookSecret: "env:WS",
+				RepoWebhookSecret: "env:RWS", PreviousRepoWebhookSecret: "env:OLD_RWS",
+			}},
+			repos:      map[string]RepoConfig{"org/repo": {GitHubApp: "a"}},
+			wantErrSub: "app \"a\" sets previous-repo-webhook-secret, but repository webhooks are not served when apps: is configured",
+		},
+		{
+			name:       "rotating repo-webhook secrets under github: alongside apps: is rejected",
+			github:     GitHubConfig{RepoWebhookSecret: "env:RWS", PreviousRepoWebhookSecret: "env:OLD_RWS"},
+			apps:       map[string]GitHubAppConfig{"a": validApp},
+			repos:      map[string]RepoConfig{"org/repo": {GitHubApp: "a"}},
+			wantErrSub: "github: and apps: are mutually exclusive",
+		},
+		{
 			name: "app with a negative quota reserve is rejected",
 			apps: map[string]GitHubAppConfig{
 				"app-a": {
@@ -5579,6 +5682,177 @@ func TestBranchReconcileConfig(t *testing.T) {
 	t.Run("validate ignores invalid grace when disabled", func(t *testing.T) {
 		cfg := ServerConfig{Databases: databases, BranchReconcile: BranchReconcileConfig{Grace: "soon"}}
 		assert.NoError(t, cfg.Validate())
+	})
+}
+
+// A batch size the config accepts must be one the store accepts too, or every
+// pass with the largest allowed batch_size would fail before deleting a row.
+func TestStorageRetentionBatchSizeFitsTheStoreLimit(t *testing.T) {
+	assert.LessOrEqual(t, MaxStorageRetentionBatchSize, storage.MaxWebhookEventPurgeBatch)
+	assert.LessOrEqual(t, MaxStorageRetentionBatchSize, storage.MaxApplyLogPurgeBatch)
+}
+
+func TestStorageRetentionConfig(t *testing.T) {
+	boolPtr := func(b bool) *bool { return &b }
+	databases := map[string]DatabaseConfig{
+		"mydb": {
+			Type: "mysql",
+			Environments: map[string]EnvironmentConfig{
+				"staging": {DSN: "root:pass@tcp(localhost:3306)/mydb"},
+			},
+		},
+	}
+	validate := func(retention StorageRetentionConfig) error {
+		cfg := ServerConfig{Databases: databases, StorageRetention: retention}
+		return cfg.Validate()
+	}
+
+	t.Run("parsed from YAML", func(t *testing.T) {
+		var cfg ServerConfig
+		require.NoError(t, yaml.Unmarshal([]byte(
+			"storage_retention:\n  enabled: true\n  dry_run: false\n  interval: 2h\n  batch_size: 1000\n  webhook_events: 240h\n  apply_logs: 2160h\n"), &cfg))
+		assert.Equal(t, StorageRetentionConfig{
+			Enabled: true, DryRun: boolPtr(false), Interval: "2h", BatchSize: 1000, WebhookEvents: "240h", ApplyLogs: "2160h",
+		}, cfg.StorageRetention)
+	})
+
+	t.Run("apply logs are never purged unless a window is set", func(t *testing.T) {
+		cfg := ServerConfig{StorageRetention: StorageRetentionConfig{Enabled: true}}
+		window, set, err := cfg.StorageRetentionApplyLogs()
+		require.NoError(t, err)
+		assert.False(t, set)
+		assert.Zero(t, window)
+		assert.NoError(t, validate(StorageRetentionConfig{Enabled: true}))
+	})
+
+	t.Run("a configured apply logs window is used", func(t *testing.T) {
+		cfg := ServerConfig{StorageRetention: StorageRetentionConfig{ApplyLogs: "2160h"}}
+		window, set, err := cfg.StorageRetentionApplyLogs()
+		require.NoError(t, err)
+		assert.True(t, set)
+		assert.Equal(t, 2160*time.Hour, window)
+		assert.NoError(t, validate(StorageRetentionConfig{Enabled: true, ApplyLogs: "2160h"}))
+		assert.NoError(t, validate(StorageRetentionConfig{Enabled: true, ApplyLogs: "24h"}), "the floor itself is accepted")
+	})
+
+	t.Run("an apply logs window must parse and be positive", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			value   string
+			wantErr string
+		}{
+			{"zero", "0s", "storage_retention.apply_logs must be positive"},
+			{"negative", "-1h", "storage_retention.apply_logs must be positive"},
+			{"below a microsecond", "999ns", "set storage_retention.apply_logs to at least 24h0m0s"},
+			{"just below the missing-summary lookback", "23h59m59s", "set storage_retention.apply_logs to at least 24h0m0s"},
+			{"unparseable", "ninety days", "storage_retention.apply_logs"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := ServerConfig{StorageRetention: StorageRetentionConfig{ApplyLogs: tc.value}}
+				_, set, err := cfg.StorageRetentionApplyLogs()
+				assert.False(t, set)
+				assert.ErrorContains(t, err, tc.wantErr)
+				assert.ErrorContains(t, validate(StorageRetentionConfig{Enabled: true, ApplyLogs: tc.value}), tc.wantErr)
+			})
+		}
+	})
+
+	t.Run("off with the documented defaults when not configured", func(t *testing.T) {
+		cfg := ServerConfig{}
+		assert.False(t, cfg.StorageRetentionEnabled())
+		assert.True(t, cfg.StorageRetentionDryRun())
+		interval, err := cfg.StorageRetentionInterval()
+		require.NoError(t, err)
+		assert.Equal(t, time.Hour, interval)
+		batchSize, err := cfg.StorageRetentionBatchSize()
+		require.NoError(t, err)
+		assert.Equal(t, 500, batchSize)
+		window, err := cfg.StorageRetentionWebhookEvents()
+		require.NoError(t, err)
+		assert.Equal(t, 168*time.Hour, window)
+	})
+
+	t.Run("enabling it alone keeps it a dry run", func(t *testing.T) {
+		cfg := ServerConfig{StorageRetention: StorageRetentionConfig{Enabled: true}}
+		assert.True(t, cfg.StorageRetentionEnabled())
+		assert.True(t, cfg.StorageRetentionDryRun(), "nothing is deleted until dry_run is set false")
+	})
+
+	t.Run("dry run can be turned off only explicitly", func(t *testing.T) {
+		cfg := ServerConfig{StorageRetention: StorageRetentionConfig{Enabled: true, DryRun: boolPtr(false)}}
+		assert.False(t, cfg.StorageRetentionDryRun())
+	})
+
+	t.Run("configured values are used", func(t *testing.T) {
+		cfg := ServerConfig{StorageRetention: StorageRetentionConfig{
+			Interval: "30m", BatchSize: 2000, WebhookEvents: "72h",
+		}}
+		interval, err := cfg.StorageRetentionInterval()
+		require.NoError(t, err)
+		assert.Equal(t, 30*time.Minute, interval)
+		batchSize, err := cfg.StorageRetentionBatchSize()
+		require.NoError(t, err)
+		assert.Equal(t, 2000, batchSize)
+		window, err := cfg.StorageRetentionWebhookEvents()
+		require.NoError(t, err)
+		assert.Equal(t, 72*time.Hour, window)
+	})
+
+	t.Run("batch size bounds", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			size    int
+			wantErr string
+		}{
+			{name: "smallest", size: 1},
+			{name: "largest", size: MaxStorageRetentionBatchSize},
+			{name: "negative", size: -1, wantErr: "storage_retention.batch_size must be positive"},
+			{name: "past the largest", size: MaxStorageRetentionBatchSize + 1, wantErr: "storage_retention.batch_size must be at most 5000"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := ServerConfig{StorageRetention: StorageRetentionConfig{BatchSize: tc.size}}
+				got, err := cfg.StorageRetentionBatchSize()
+				if tc.wantErr != "" {
+					assert.ErrorContains(t, err, tc.wantErr)
+					return
+				}
+				require.NoError(t, err)
+				assert.Equal(t, tc.size, got)
+			})
+		}
+	})
+
+	t.Run("durations must parse and be positive", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			retention StorageRetentionConfig
+			wantErr   string
+		}{
+			{"unparseable interval", StorageRetentionConfig{Interval: "hourly"}, "storage_retention.interval"},
+			{"zero interval", StorageRetentionConfig{Interval: "0s"}, "storage_retention.interval must be positive"},
+			{"interval below the floor", StorageRetentionConfig{Interval: "59s"}, "storage_retention.interval must be at least 1m0s"},
+			{"unparseable window", StorageRetentionConfig{WebhookEvents: "a week"}, "storage_retention.webhook_events"},
+			{"negative window", StorageRetentionConfig{WebhookEvents: "-1h"}, "storage_retention.webhook_events must be positive"},
+			{"window one minute under GitHub's redelivery limit", StorageRetentionConfig{WebhookEvents: "71h59m"}, "at least 72h0m0s"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tc.retention.Enabled = true
+				assert.ErrorContains(t, validate(tc.retention), tc.wantErr)
+			})
+		}
+	})
+
+	t.Run("validate rejects a bad batch size when enabled", func(t *testing.T) {
+		assert.ErrorContains(t, validate(StorageRetentionConfig{Enabled: true, BatchSize: MaxStorageRetentionBatchSize + 1}), "storage_retention.batch_size")
+	})
+
+	t.Run("validate ignores bad values when disabled", func(t *testing.T) {
+		assert.NoError(t, validate(StorageRetentionConfig{BatchSize: -5, Interval: "hourly", WebhookEvents: "a week", ApplyLogs: "ninety days"}))
+	})
+
+	t.Run("unknown keys are rejected", func(t *testing.T) {
+		_, err := ParseServerConfig([]byte("storage_retention:\n  pull_requests: 2160h\n"))
+		require.ErrorContains(t, err, "pull_requests")
 	})
 }
 
@@ -6266,6 +6540,51 @@ postgres:
 	})
 }
 
+// postgres.validate_max_duration bounds one VALIDATE CONSTRAINT scan. It
+// defaults to a day, as the index build bound does, and is held to the range
+// the server's statement_timeout can carry with a whole-millisecond lock wait
+// inside it.
+func TestPostgresValidateMaxDuration(t *testing.T) {
+	t.Run("unset uses default", func(t *testing.T) {
+		assert.Equal(t, 24*time.Hour, (PostgresConfig{}).ValidateMaxDurationOrDefault())
+	})
+
+	t.Run("configured duration", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		require.NoError(t, os.WriteFile(path, []byte(`
+databases:
+  mydb:
+    type: postgres
+    environments:
+      staging:
+        dsn: postgres://localhost/mydb
+postgres:
+  validate_max_duration: 36h
+`), 0o600))
+
+		cfg, err := LoadServerConfigFromFile(path)
+		require.NoError(t, err)
+		assert.Equal(t, 36*time.Hour, cfg.Postgres.ValidateMaxDurationOrDefault())
+	})
+
+	tests := []struct {
+		value string
+		want  string
+	}{
+		{"0", "must be positive"},
+		{"tomorrow", "is not a valid duration"},
+		{"1ms", "below the smallest bound the engine can honor (2ms"},
+		{(postgresengine.MaxConcurrentIndexMaxDuration + time.Millisecond).String(), "exceeds the largest bound the engine can honor"},
+	}
+	for _, tt := range tests {
+		t.Run("refuses "+tt.value, func(t *testing.T) {
+			err := PostgresConfig{ValidateMaxDuration: tt.value}.validate()
+			require.ErrorContains(t, err, "postgres.validate_max_duration")
+			require.ErrorContains(t, err, tt.want)
+		})
+	}
+}
+
 // postgres.statement_timeout bounds ordinary storage queries. Unlike the pool
 // durations, zero is a meaningful setting rather than "use the default": it
 // disables the budget explicitly so the connection states that it has no
@@ -6869,4 +7188,34 @@ func TestReposServedByGitHubApp(t *testing.T) {
 	repos, restricted = (&ServerConfig{}).ReposServedByGitHubApp("default")
 	assert.False(t, restricted)
 	assert.Nil(t, repos)
+}
+
+// A previous webhook secret is optional, but once it is configured it must
+// resolve to a value. A reference to an unset environment variable is refused,
+// so a rotation deploy never starts without the old secret it promised to
+// accept, while an omitted setting still means no rotation.
+func TestResolvePreviousWebhookSecretsRefuseAnEmptyConfiguredValue(t *testing.T) {
+	t.Setenv("SCHEMABOT_TEST_OLD_WEBHOOK_SECRET", "")
+	t.Setenv("SCHEMABOT_TEST_OLD_REPO_WEBHOOK_SECRET", "old-repo")
+
+	empty := GitHubConfig{
+		PreviousWebhookSecret:     "env:SCHEMABOT_TEST_OLD_WEBHOOK_SECRET",
+		PreviousRepoWebhookSecret: "env:SCHEMABOT_TEST_OLD_WEBHOOK_SECRET",
+	}
+	_, err := empty.ResolvePreviousWebhookSecret()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "previous-webhook-secret is set but resolved to an empty value")
+	_, err = empty.ResolvePreviousRepoWebhookSecret()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "previous-repo-webhook-secret is set but resolved to an empty value")
+
+	omitted := GitHubConfig{}
+	secret, err := omitted.ResolvePreviousWebhookSecret()
+	require.NoError(t, err)
+	assert.Empty(t, secret)
+
+	set := GitHubConfig{PreviousRepoWebhookSecret: "env:SCHEMABOT_TEST_OLD_REPO_WEBHOOK_SECRET"}
+	secret, err = set.ResolvePreviousRepoWebhookSecret()
+	require.NoError(t, err)
+	assert.Equal(t, "old-repo", secret)
 }

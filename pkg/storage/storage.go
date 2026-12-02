@@ -21,6 +21,14 @@ import (
 // long two drivers can run the same engine work concurrently.
 const ApplyLeaseStaleAfter = time.Minute
 
+// MaxApplyLogPurgeBatch is the most entries one
+// ApplyLogStore.DeleteForSettledAppliesOlderThan call may delete. The delete
+// binds one placeholder per entry, so a ceiling well under the MySQL and
+// PostgreSQL placeholder limits keeps one configured value from building a
+// statement the server refuses, and it bounds how long one delete holds row
+// locks.
+const MaxApplyLogPurgeBatch = 10000
+
 // ApplyDriveStallAfter bounds how long a drive may go without mirroring any
 // task progress to storage before its driver presumes the drive goroutine is
 // wedged and cancels the run. A healthy drive's poll loop writes every task row
@@ -130,8 +138,14 @@ type Storage interface {
 	// WebhookEvents returns the durable webhook event inbox store.
 	WebhookEvents() WebhookEventStore
 
+	// MergeGateRequests returns the durable merge gate request store.
+	MergeGateRequests() MergeGateRequestStore
 	// DriverPools returns the driver pool of each server running an operator.
 	DriverPools() DriverPoolStore
+
+	// ArtifactReleases returns the artifact releases that left a constraint
+	// on a live table, which a later pass retries.
+	ArtifactReleases() ArtifactReleaseStore
 
 	// Ping verifies the database connection is alive.
 	Ping(ctx context.Context) error
@@ -212,6 +226,16 @@ type LockStore interface {
 	// Used by `schemabot unlock` command and --force flag.
 	ForceRelease(ctx context.Context, database, dbType string) error
 
+	// ForceReleaseByID releases a lock regardless of owner, but only while the
+	// row with the given ID still holds it, so an administrator who was shown
+	// one lock never deletes a different one taken since. It returns
+	// ErrLockNotFound when no lock is held, and a *LockReplacedError, which
+	// matches ErrLockReplaced and names the row held now, when a different row
+	// holds the lock. Either way nothing is deleted. The pin is the row, not its
+	// contents: a same-owner re-acquire that pins a new plan keeps the row and its
+	// ID, so the release still removes it.
+	ForceReleaseByID(ctx context.Context, id int64, database, dbType string) error
+
 	// Get returns a lock by database name and type, or nil if not found.
 	Get(ctx context.Context, database, dbType string) (*Lock, error)
 
@@ -259,7 +283,12 @@ type CheckStore interface {
 	// state was cleaned up while the plan ran — returns ErrCheckNotFound rather
 	// than a refusal, so callers never report a vanished gate as one an apply
 	// is holding.
-	UpsertPlanResult(ctx context.Context, check *Check, drift PlanDriftState) (stored bool, err error)
+	//
+	// order places the write among the target's merge gate requests. An
+	// ordered write older than the stored result returns
+	// ErrCheckPlannedThroughNewerRequest and leaves the row as it is; the row's
+	// PlannedThroughRequestID only ever grows.
+	UpsertPlanResult(ctx context.Context, check *Check, drift PlanDriftState, order PlanOrder) (stored bool, err error)
 
 	// UpsertGuardBlock records a guard block over plan-derived check state. Like
 	// UpsertPlanResult it refuses (stored=false) while an in-progress apply owns
@@ -271,7 +300,7 @@ type CheckStore interface {
 
 	// RecoverApplyOwnedCheckWithNoOpPlan updates same-head apply-owned stored check state
 	// from in_progress to a successful no-op plan result. Returns true when recovery occurred.
-	RecoverApplyOwnedCheckWithNoOpPlan(ctx context.Context, check *Check) (bool, error)
+	RecoverApplyOwnedCheckWithNoOpPlan(ctx context.Context, check *Check, order PlanOrder) (bool, error)
 
 	// MarkStalePlanSuccessful marks plan-only stored check state successful on
 	// check.HeadSHA when nothing will replace the row. It fails closed: the
@@ -279,8 +308,10 @@ type CheckStore interface {
 	// started apply that began after stale cleanup read the row keeps blocking
 	// the PR. readHeadSHA is the head the caller read the row at; a row a newer
 	// write moved to any head other than readHeadSHA or check.HeadSHA belongs to
-	// that write and is left alone. Returns true when the row is plan-only
-	// successful on check.HeadSHA after the call.
+	// that write and is left alone. The change summary, rollout target counts,
+	// and plan refusal are written as given, an empty summary included, so
+	// nothing of the earlier head's plan stays on the row. Returns true when
+	// the row is plan-only successful on check.HeadSHA after the call.
 	MarkStalePlanSuccessful(ctx context.Context, check *Check, readHeadSHA string) (bool, error)
 
 	// BlockStaleStartedApply records that the schema change a started apply
@@ -358,6 +389,49 @@ type CheckStore interface {
 	// GetByDatabase returns all stored check state for a database across all PRs.
 	// Used for cross-PR coordination (blocking other PRs when one is applying).
 	GetByDatabase(ctx context.Context, repo, environment, dbType, database string) ([]*Check, error)
+
+	// GetByTarget returns one page of stored check state for a target across
+	// all repositories and PRs: at most limit rows with an id greater than
+	// afterID, in id order. A caller reads every page by passing the last
+	// row's id as the next afterID until a page comes back short. The merge
+	// gate fan-out uses it: a CLI/gRPC apply carries no repository, so the
+	// fan-out must find every PR whose plan was computed against the target's
+	// previous live schema regardless of repo.
+	GetByTarget(ctx context.Context, environment, dbType, database string, afterID int64, limit int) ([]*Check, error)
+
+	// MarkBlockedForFailedRefresh flips stored check state to a blocking
+	// conclusion after a merge gate re-plan failed or was deferred, so a plan
+	// computed against a schema that has since changed cannot keep passing. The update
+	// is conditional on the head SHA the refresher read: a racing synchronize
+	// that already re-planned a newer commit wins and is preserved. It never
+	// touches a row an apply in flight owns, or a settled apply's row that
+	// already blocks, because the apply's lifecycle stays authoritative; a
+	// settled apply's row that still passes is blocked and keeps its apply ID.
+	// It leaves a row alone when its stored plan already read the live schema
+	// through check.PlannedThroughRequestID, since that plan is newer than the
+	// block, and it leaves a row blocked for a review-time reason
+	// (ReviewTimeBlockingReasons) blocked by that reason.
+	// Returns true when the row carries a completed blocking conclusion at
+	// this head and no apply in flight owns it, whether this call wrote the
+	// block or one was already stored; false when an apply, or a plan that
+	// covers the block, owns the row. A row that moved to a newer head is left
+	// alone, and returns false when the newer head's stored plan covers the
+	// block and ErrCheckHeadMovedPastBlock when it does not, because that plan
+	// predates the schema change and the newer head must be evaluated again.
+	// The row's PlannedThroughRequestID rises to check.PlannedThroughRequestID
+	// when that is higher, so a plan that started before the failed refresh
+	// cannot replace the block.
+	MarkBlockedForFailedRefresh(ctx context.Context, check *Check) (bool, error)
+
+	// RaiseMergeGateBlockPosition raises the plan position of a row that
+	// still holds the merge gate block check.BlockingReason at check.HeadSHA,
+	// with no apply owning it, to check.PlannedThroughRequestID when that is
+	// higher. It writes nothing else, so the block's message and summary stay
+	// as the request that wrote it published them. The raise is what keeps a
+	// plan that read the live schema before a later apply from replacing the
+	// block. Returns false, writing nothing, when the row no longer holds that
+	// block at that head; the caller then blocks the row again in full.
+	RaiseMergeGateBlockPosition(ctx context.Context, check *Check) (bool, error)
 
 	// Delete removes stored check state by ID.
 	Delete(ctx context.Context, id int64) error
@@ -453,6 +527,13 @@ type FreezeOverrideStore interface {
 	// Create records a request and returns it as stored.
 	Create(ctx context.Context, request *FreezeOverrideRequest) (*FreezeOverrideRequest, error)
 
+	// CreateOnReason records a request that its requester's reason admits,
+	// for a server whose override policy needs no second approver. It is
+	// stored approved by its requester at creation, by the database clock,
+	// so every later check finds it as an approved override. Its other
+	// rules are Create's.
+	CreateOnReason(ctx context.Context, request *FreezeOverrideRequest) (*FreezeOverrideRequest, error)
+
 	// Get returns the request with this identifier, or
 	// ErrFreezeOverrideNotFound.
 	Get(ctx context.Context, identifier string) (*FreezeOverrideRequest, error)
@@ -491,7 +572,9 @@ type FreezeListing struct {
 	// Current holds the freezes in effect or scheduled at Now, oldest start
 	// first.
 	Current []*EnvironmentFreeze
-	// Recent holds the most recent freezes of any state, newest start first.
+	// Recent holds the most recent freezes that have ended, lifted or past
+	// their end at Now, newest start first. It never repeats one in Current,
+	// so a limit on it is spent only on ended freezes.
 	Recent []*EnvironmentFreeze
 }
 
@@ -554,6 +637,53 @@ type DriverPoolStore interface {
 	// ListLive returns the servers that heartbeated within
 	// DriverPoolLiveWindow, ordered by server ID.
 	ListLive(ctx context.Context) ([]*DriverPool, error)
+}
+
+// ArtifactReleaseStore records each artifact release that left a constraint
+// it added on a live table, such as a helper that rejects writes, because
+// something held the table when the release tried to drop it. The record is
+// what lets a later pass retry the release once the table is free, and what
+// tells an operator the constraint is still there until then. Each apply
+// operation has at most one row, and so does an apply without operations.
+//
+// A retry owns a release only through the claim ClaimNext hands it: every
+// write of a retry's outcome carries the claim's token and changes nothing
+// once another claim has replaced it, so a retry that outlived its claim
+// cannot reopen or settle a release another retry now owns.
+type ArtifactReleaseStore interface {
+	// RecordPending records the first release of an apply operation that
+	// left release.Remaining on its target, as a pending release whose next
+	// attempt is retryAfter from now at the database's clock. It reports
+	// false, and changes nothing, when the operation already has a release:
+	// that one's retries cover the same constraints.
+	RecordPending(ctx context.Context, release *ArtifactRelease, retryAfter time.Duration) (bool, error)
+
+	// ClaimNext claims the pending release whose next attempt has been due
+	// the longest at the database's clock, moving its next attempt hold from
+	// now and giving it a new claim token, or returns nil when none is due.
+	// A retry records its outcome before hold passes; one whose instance
+	// died is claimed again once it has.
+	//
+	// One instance claims at a time, guarded by an advisory lock;
+	// ErrArtifactReleaseRetryBusy reports that another instance holds it.
+	ClaimNext(ctx context.Context, hold time.Duration) (*ArtifactRelease, error)
+
+	// RecordRetry records that the claimed release's retry left remaining on
+	// the target, counting the attempt, storing lastError, ending the claim
+	// and setting the next attempt retryAfter from now. It reports whether
+	// the claim was still the release's, and changes nothing when it was
+	// not.
+	RecordRetry(ctx context.Context, claimed *ArtifactRelease, remaining []ReleaseConstraint, lastError string, retryAfter time.Duration) (bool, error)
+
+	// Settle ends the claimed release with status, which is
+	// ArtifactReleaseCompleted or ArtifactReleaseAbandoned, recording reason
+	// as its last error and clearing the remaining constraints only when the
+	// release completed. It reports whether the claim was still the
+	// release's, and changes nothing when it was not.
+	Settle(ctx context.Context, claimed *ArtifactRelease, status ArtifactReleaseStatus, reason string) (bool, error)
+
+	// ListByApply returns the apply's releases, by operation.
+	ListByApply(ctx context.Context, applyID int64) ([]*ArtifactRelease, error)
 }
 
 // WebhookEventStore manages durable webhook inbox rows. It is the storage
@@ -698,6 +828,16 @@ type WebhookEventStore interface {
 	// MarkCompleted marks a claimed event terminal-successful.
 	MarkCompleted(ctx context.Context, id int64, leaseToken string) error
 
+	// MarkSuperseded marks a claimed auto-plannable pull_request event
+	// superseded because the driver found, while processing it, that the
+	// pull request's head had already moved past the event's head, so nothing
+	// was planned. Unlike a completed row, a superseded row never counts as
+	// coverage for its head, so a completed covering row always means its
+	// head was evaluated while it was the pull request's head. Returns
+	// ErrWebhookEventLeaseLost when the lease token is stale, and
+	// ErrWebhookEventNotFound when the row is gone.
+	MarkSuperseded(ctx context.Context, id int64, leaseToken string) error
+
 	// MarkFailed marks a claimed event failed. A non-nil retryAfter keeps it
 	// retryable after that time; nil makes the failure terminal but still
 	// recoverable: the reconciler may synthesize a recovery delivery for its
@@ -750,6 +890,44 @@ type WebhookEventStore interface {
 	// (for metrics/alerting) and draining the stuck-processing gauge without
 	// operator action. Returns the number of rows terminated.
 	TerminateStuckProcessing(ctx context.Context, reason string) (int64, error)
+
+	// DeleteTerminalOlderThan deletes at most limit rows that are in a terminal
+	// state (WebhookEventStatesTerminal) and were received more than age ago,
+	// oldest first, and returns how many it deleted. It never deletes a pending,
+	// processing, or retryable row, however old. The cutoff is measured on the
+	// database clock, so clock skew between server pods cannot move it. A caller
+	// that wants to drain a backlog calls it repeatedly until it returns fewer
+	// rows than limit. A short count can also mean another caller deleted part
+	// of the same page or a redelivery reopened a row in it, so a sweep runs
+	// under WithStorageRetentionElection to run alone and leaves anything still old for its next
+	// pass. An age or limit that is not positive, or a limit above
+	// MaxWebhookEventPurgeBatch, is an error and deletes nothing.
+	//
+	// It keeps the newest covering row of each pull request. A row that
+	// HasEventForHead would count as coverage (a completed row, a dead-lettered
+	// row, or a failed organic row inside its cool-off) is deleted only when a
+	// newer row that covers permanently, a completed or permanently failed
+	// auto-plan row in either GUID form, exists for the same provider,
+	// repository, and pull request, where newer means a higher row id. A newer
+	// row that is still in flight, or failed inside its cool-off, covers now but
+	// can lose that coverage, so it never justifies a delete. The id, not
+	// received_at, orders them because a Redeliver reopen keeps a row's id and
+	// resets its received_at. The table keeps about one row per pull request however
+	// old it is. The keep is per pull request, not per head, and the delivery that
+	// recorded the pull request's current target can be deleted on age alone, so a
+	// purge can make the reconciler evaluate a pull request once more. It never
+	// makes an unplanned head read as planned. Rows
+	// that cover nothing (failed outside its cool-off, failed synthesized,
+	// superseded, other event types or actions, rows with no pull request) are
+	// deleted on age alone.
+	DeleteTerminalOlderThan(ctx context.Context, age time.Duration, limit int) (int64, error)
+
+	// CountTerminalOlderThan returns how many rows DeleteTerminalOlderThan
+	// would be free to delete for the same age: terminal rows received more than
+	// age ago, measured on the database clock, other than the newest covering
+	// row of each pull request. It changes nothing, so a dry run can report what
+	// a purge would remove. An age that is not positive is an error.
+	CountTerminalOlderThan(ctx context.Context, age time.Duration) (int64, error)
 }
 
 // PlanListPosition is a plan's place in the newest-first plan listing: its
@@ -768,6 +946,119 @@ type PlanListAnchor struct {
 	Environment string
 	Repository  string
 	PullRequest int
+}
+
+// MergeGateRequestStore manages durable merge gate requests. A request
+// records that an apply successfully changed a target's live schema, so stored
+// check state on every other open change against that target must be re-planned.
+// The row is behavioral state, not just audit: the merge gate processor
+// consumes pending rows to recover the fan-out after process restarts.
+type MergeGateRequestStore interface {
+	// Record records a pending merge gate request for a completed apply. Returns
+	// recorded=false when a request for the apply already exists (any state),
+	// so recording is idempotent across drive tails and the backfill sweep.
+	Record(ctx context.Context, req *MergeGateRequest) (recorded bool, err error)
+
+	// GetByApplyID returns the request for an originating apply, or nil if not
+	// found.
+	GetByApplyID(ctx context.Context, applyID int64) (*MergeGateRequest, error)
+
+	// ClaimNext atomically claims one pending, retryable, or lease-expired
+	// request. The claim rotates lease_owner/lease_token, increments attempts,
+	// and sets a lease expiry in the same transaction. Retryable and
+	// lease-expired rows are only reclaimed while attempts <
+	// MaxMergeGateAttempts, so a poison request cannot be reclaimed forever.
+	// Returns nil when no request is claimable.
+	ClaimNext(ctx context.Context, owner string, leaseDuration time.Duration) (*MergeGateRequest, error)
+
+	// PendingForTarget returns the pending requests for the claimed request's
+	// (environment, database_type, database_name) target, excluding the
+	// claimed request itself. The processor coalesces them: one fan-out covers
+	// every schema change recorded before it started, so the siblings complete
+	// together with the claimed request. Only requests at or below the claim's
+	// CoalesceThroughID are returned, so a request recorded after the claim
+	// keeps its own fan-out however late the caller reads its siblings.
+	// Returns an error when claimed did not come from ClaimNext.
+	PendingForTarget(ctx context.Context, claimed *MergeGateRequest) ([]*MergeGateRequest, error)
+
+	// LatestIDForTarget returns the highest request id recorded for the
+	// target in any state, or zero when none was. A plan reads it before it
+	// reads the live schema, and the result is the plan's PlanOrder.
+	//
+	// Stored check state keeps the highest position it has seen and refuses a
+	// plan with a lower one, so this value must never go down for a target.
+	// Rows in merge_gate_requests are therefore never deleted: removing the
+	// newest request for a target would make every later plan on its rows
+	// read as older than the stored result and be refused until the PR closes.
+	LatestIDForTarget(ctx context.Context, environment, dbType, database string) (int64, error)
+
+	// Heartbeat extends the lease on a claimed request so a fan-out that spans
+	// many PRs can outlive the initial lease without being reclaimed
+	// mid-flight. Returns ErrMergeGateLeaseLost when the lease token is stale
+	// or the request is no longer processing, so a successful heartbeat is
+	// evidence the drive it belongs to is still live.
+	Heartbeat(ctx context.Context, id int64, leaseToken string, leaseDuration time.Duration) error
+
+	// Release returns a claimed request to the pending queue and refunds the
+	// attempt it was claimed under, for a driver that is standing down without
+	// having decided the request's outcome — a shutdown, or a precondition
+	// that disappeared before any fan-out work began. Returns
+	// ErrMergeGateLeaseLost when the lease token is stale or the request is no
+	// longer processing.
+	Release(ctx context.Context, id int64, leaseToken string) error
+
+	// MarkCompleted marks a claimed request terminal-successful. Returns
+	// ErrMergeGateLeaseLost when the lease token is stale.
+	MarkCompleted(ctx context.Context, id int64, leaseToken string) error
+
+	// CompletePendingCoalesced marks a still-pending sibling request completed
+	// because a fan-out for the same target covered it. Returns true when the
+	// row was completed; false when it was no longer pending (for example a
+	// concurrent claim), in which case its own lifecycle finishes it.
+	CompletePendingCoalesced(ctx context.Context, id int64) (bool, error)
+
+	// MarkFailed marks a claimed request failed. A non-nil retryAfter keeps it
+	// retryable after that time; nil makes the failure terminal. A retryable
+	// failure recorded at MaxMergeGateAttempts is stored terminally instead,
+	// since the claim predicate would never take that row again. Returns
+	// ErrMergeGateLeaseLost when the lease token is stale.
+	MarkFailed(ctx context.Context, id int64, leaseToken string, errMsg string, retryAfter *time.Time) error
+
+	// FindCompletedAppliesMissingRequest returns applies that reached the
+	// completed state within the lookback window, and at or after floor, but
+	// have no merge gate request row. The applies table is the outbox: a pod crash between an apply's
+	// terminal write and its merge gate recording loses the in-line record, and
+	// this sweep is how the processor backfills it.
+	//
+	// Scope: completed applies only. An apply that failed part-way through a
+	// multi-operation change has mutated the target schema without reaching
+	// the completed state, so this sweep does not backfill it — the schema
+	// that other PRs are gated against has moved, and no request exists to
+	// re-plan them. Recovering that case needs an operator to reconcile the
+	// environment, which is why it is deliberately not automated here.
+	//
+	// The floor is the time the merge gate first ran on this deployment. An
+	// apply that completed before it was never going to have a request: no
+	// drive tail recorded one, and every sibling PR planned since then already
+	// read the schema it left behind. Backfilling those would re-plan every
+	// sibling of every recent apply on the first boot.
+	//
+	// It returns at most limit applies, oldest completion first. The next
+	// sweep pass picks up the rest, since a backfilled apply no longer
+	// matches.
+	FindCompletedAppliesMissingRequest(ctx context.Context, lookback time.Duration, floor time.Time, limit int) ([]*Apply, error)
+
+	// ListStuckProcessing returns every processing request whose lease has
+	// expired and whose attempts have reached MaxMergeGateAttempts: a driver
+	// that stopped on its final attempt. ClaimNext never reclaims one, so the
+	// caller fails its target's sibling checks closed and then terminates it
+	// with TerminateStuck.
+	ListStuckProcessing(ctx context.Context) ([]*MergeGateRequest, error)
+
+	// TerminateStuck marks one request returned by ListStuckProcessing as
+	// terminally failed. It reports false when the request no longer matches,
+	// because another sweep already terminated it.
+	TerminateStuck(ctx context.Context, id int64, reason string) (bool, error)
 }
 
 // ListPlansOptions filters and bounds a plan listing. Zero-value fields are
@@ -842,6 +1133,21 @@ type PlanStore interface {
 	// the row.
 	UpdateRoute(ctx context.Context, planIdentifier, deployment, target, narrowedTo string) error
 
+	// MarkPosting records that a PR comment rendering each of the plans is
+	// about to be posted, stamping PostingAt on those not yet shown. It runs
+	// before the post, so a comment that posts without ShownAt being recorded
+	// still leaves a record that it may have posted.
+	MarkPosting(ctx context.Context, planIdentifiers []string) error
+
+	// ClearPosting removes PostingAt from those of the plans not yet shown,
+	// after the comment rendering them failed to post.
+	ClearPosting(ctx context.Context, planIdentifiers []string) error
+
+	// MarkShown records that a PR comment rendering each of the plans was
+	// posted, stamping ShownAt on those not yet stamped. An identifier no plan
+	// carries is ignored, and a plan already stamped keeps its first time.
+	MarkShown(ctx context.Context, planIdentifiers []string) error
+
 	// List returns plans matching opts, newest first. Ordering is
 	// deterministic on created_at ties (see the sqlstore GetByPR ordering
 	// rationale). Returned plans omit SchemaFiles — the full desired-schema
@@ -896,8 +1202,11 @@ type ApplyStore interface {
 	// AttachOperationWithTasks stores one additional apply_operations row and
 	// its tasks under an existing apply in a single transaction. The apply's
 	// state is re-read under a row lock inside the transaction and the attach
-	// fails with ErrApplyNotActive when it is terminal — new work must never
-	// land on an apply no drive will pick up again. The (apply_id, deployment,
+	// fails with an *ApplyNotActiveError, which matches ErrApplyNotActive and
+	// carries the state it read, when the apply is terminal. New
+	// work must never land on an apply no drive will pick up again, and the
+	// caller settles the refused work against that stored state rather than
+	// against its own copy of the apply. The (apply_id, deployment,
 	// operation_key) unique index is the idempotency guard: a concurrent attach
 	// of the same operation loses with ErrApplyOperationExists, which the
 	// caller resolves by re-reading the winner's row. Under the same lock, an
@@ -941,6 +1250,11 @@ type ApplyStore interface {
 	// database, or nil when it has none. An empty dbType or environment is not
 	// used as a filter, as for GetByDatabase.
 	GetLatestByDatabase(ctx context.Context, database, dbType, environment string) (*Apply, error)
+
+	// GetNextOnDeployment returns the first apply created after apply on its
+	// database, type and environment that targets deployment, as its own
+	// deployment or as one of its operations', or nil when there is none.
+	GetNextOnDeployment(ctx context.Context, apply *Apply, deployment string) (*Apply, error)
 
 	// Update updates apply state and fields.
 	// Returns ErrActiveApplyExists when moving an apply into an active state
@@ -1319,6 +1633,15 @@ type ApplyStore interface {
 	// reconcile takes around it.
 	WithBranchReconcileElection(ctx context.Context, fn func(context.Context) error) error
 
+	// WithStorageRetentionElection runs fn on the one instance elected to
+	// purge old rows from SchemaBot's own tables this pass, under an advisory
+	// lock held for as long as fn runs. ErrStorageRetentionBusy reports that
+	// another instance holds the lock, and fn does not run. The lock is an
+	// efficiency gate, not a safety one: every purge delete is idempotent and
+	// repeats its own state and age predicate, so two instances running at once
+	// would be correct, just wasteful.
+	WithStorageRetentionElection(ctx context.Context, fn func(context.Context) error) error
+
 	// FindMissingSummaryComment returns GitHub-backed applies that recently
 	// reached a terminal state (including stopped, judged by updated_at since a
 	// resumable stop keeps completed_at NULL) but whose progress comment was
@@ -1355,12 +1678,6 @@ type ApplyStore interface {
 	// came from, so callers deciding whether a record is safe to retire must
 	// treat it as owning.
 	ExistsForDatabaseHead(ctx context.Context, repo string, pr int, database, databaseType, headSHA string) (bool, error)
-
-	// Delete removes an apply by ID.
-	Delete(ctx context.Context, id int64) error
-
-	// DeleteByPR removes all applies for a PR (cleanup on PR close/merge).
-	DeleteByPR(ctx context.Context, repo string, pr int) error
 }
 
 // ApplyOperationWithTasks groups one apply_operations row with the task rows it owns.
@@ -1419,6 +1736,16 @@ var ErrRetryableExpiryBusy = errors.New("another instance is expiring retryable 
 // reconcile lock, so this pass did no work. It is an expected outcome on every
 // instance but one, not a failure.
 var ErrBranchReconcileBusy = errors.New("another instance is reconciling engine branches")
+
+// ErrStorageRetentionBusy reports that another instance holds the storage
+// retention lock, so this pass did no work. It is an expected outcome on every
+// instance but one, not a failure.
+var ErrStorageRetentionBusy = errors.New("another instance is purging old storage rows")
+
+// ErrArtifactReleaseRetryBusy reports that another instance holds the lock
+// for claiming artifact releases due a retry this pass. It is an expected
+// outcome on every instance but one, not a failure.
+var ErrArtifactReleaseRetryBusy = errors.New("another instance is claiming artifact releases due a retry")
 
 // ErrEndedOperationStopBusy reports that another instance holds the lock for
 // listing applies held by an ended operation this pass.
@@ -1719,11 +2046,25 @@ type ApplyCommentStore interface {
 	// superseded row is not an error.
 	Supersede(ctx context.Context, applyID int64, commentState string) error
 
-	// ClearPendingFreeze removes the pending-freeze marker for a single
-	// (apply_id, comment_state) once the superseded comment's frozen rendering
-	// has landed on GitHub. A missing row or an already-clear marker is not an
-	// error.
+	// ClearPendingFreeze removes the owed-freeze marker an earlier release
+	// wrote (PendingFreezeCommentID) for a single (apply_id, comment_state)
+	// once the superseded comment's frozen rendering has landed on GitHub. A
+	// missing row or an already-clear marker is not an error.
 	ClearPendingFreeze(ctx context.Context, applyID int64, commentState string) error
+
+	// RecordFrozenBody stores the frozen rendering owed to freezeCommentID,
+	// before the GitHub edit is attempted. It writes only while the row still
+	// owes that comment's freeze and has no body stored, and reports whether
+	// it wrote; false means a body is already stored or the freeze is no
+	// longer owed, and the caller reloads the row to see which.
+	RecordFrozenBody(ctx context.Context, applyID int64, commentState string, freezeCommentID int64, body string) (bool, error)
+
+	// ClearFreeze removes the owed freeze (FreezeCommentID and FrozenBody)
+	// for a single (apply_id, comment_state) once freezeCommentID's frozen
+	// rendering has landed on GitHub. It clears only a freeze owed to that
+	// comment, so a newer rotation's marker is never dropped. A missing row
+	// or an already-clear marker is not an error.
+	ClearFreeze(ctx context.Context, applyID int64, commentState string, freezeCommentID int64) error
 
 	// ClaimSummaryComment atomically claims the right to publish the terminal
 	// summary comment for an apply in terminalState by inserting the summary
@@ -1854,6 +2195,13 @@ type PlanCommentStore interface {
 // ApplyOperationStore manages per-(apply, deployment, operation_key) child rows
 // for multi-operation applies. One apply owns 1..N apply_operations rows.
 type ApplyOperationStore interface {
+	// CountInProgress returns how many apply operations are in progress,
+	// whatever their parent's state: started by a driver and not yet terminal,
+	// by the rule that keeps a rollout's targets reserved. A terminal parent
+	// can still have an operation copying, so a reader deciding whether any
+	// work is live reads this beside ApplyStore.GetUnsettled.
+	CountInProgress(ctx context.Context) (int, error)
+
 	// Insert stores a new apply_operations row and returns its ID.
 	// Fails with a uniqueness error if (apply_id, deployment, operation_key)
 	// already exists.
@@ -1876,6 +2224,18 @@ type ApplyOperationStore interface {
 	// GetByApplyDeploymentAndOperationKey returns the child row for
 	// (apply_id, deployment, operation_key), or nil if not found.
 	GetByApplyDeploymentAndOperationKey(ctx context.Context, applyID int64, deployment, operationKey string) (*ApplyOperation, error)
+
+	// FailedSiblingHaltingOperation returns the failed work row that halts
+	// the work row operationID of apply applyID, or nil when nothing halts
+	// it. A row is halted when another work row of its own rollout member
+	// (the same deployment and target, such as another shard of the same
+	// target) has failed and its own on_failure is halt. An on_failure value
+	// other than continue or pause behaves like halt. Pause holds the
+	// rollout for an operator to release rather than ending it, so it halts
+	// nothing that is already running. An apply a remote dispatch created
+	// leaves its order to the dispatcher, so its rows are never halted here.
+	// When several siblings have failed, the earliest one is returned.
+	FailedSiblingHaltingOperation(ctx context.Context, applyID, operationID int64) (*ApplyOperation, error)
 
 	// ListByApply returns all child rows for an apply in (created_at, id) order.
 	ListByApply(ctx context.Context, applyID int64) ([]*ApplyOperation, error)
@@ -2024,7 +2384,10 @@ type ApplyOperationStore interface {
 	// state it was claimed from, which is how the caller tells a claim that
 	// starts an operation from a retry or a recovery.
 	//
-	// opts narrow what the claim may match; see OperationClaimFilter.
+	// opts narrow what the claim may match; see OperationClaimFilter. With
+	// ReportClaimContention, a claim that took nothing while a lock-free
+	// reread found an operation it could take returns
+	// ErrOperationClaimContended instead of nil.
 	FindNextApplyOperation(ctx context.Context, owner string, opts ...OperationClaimOption) (*ApplyOperation, error)
 
 	// FindNextApplyOperationCutover atomically claims the next operation parked
@@ -2196,7 +2559,9 @@ type ReapedOperation struct {
 
 // ApplyLogStore manages apply log entries for debugging and audit.
 // Logs capture state transitions, errors, and events during schema changes.
-// Logs are kept forever for audit purposes.
+// Logs of a stopped or in-flight apply are kept for as long as the apply can
+// still change. Logs of a settled apply are kept for audit purposes until a
+// retention sweep removes them with DeleteForSettledAppliesOlderThan.
 //
 // Ordering contract: every read returns entries ordered by created_at
 // ascending, with ties on created_at broken by ascending id so entries keep
@@ -2222,6 +2587,36 @@ type ApplyLogStore interface {
 	// ordered by created_at ascending (ties broken by ascending id) so the
 	// result reads chronologically.
 	List(ctx context.Context, filter ApplyLogFilter) ([]*ApplyLog, error)
+
+	// DeleteForSettledAppliesOlderThan deletes at most limit log entries that
+	// belong to an apply settled more than age ago, and returns how many it
+	// deleted. It takes the applies that settled longest ago first, and makes no
+	// promise about the order of one apply's entries. Settled means one of
+	// state.SettledApplyStates
+	// (completed, failed, cancelled, reverted), and the age is measured from the
+	// apply's completed_at. It never deletes an entry of a stopped apply, which
+	// can be resumed, or of any in-flight apply, however old their entries are,
+	// and it never deletes an entry of an apply with no completed_at. An apply a
+	// driver still holds a fresh lease on, on the apply or on any operation, also
+	// keeps its entries: under a rollout one deployment's failure settles the
+	// apply while a sibling is still driven.
+	//
+	// The cutoff is evaluated on the database clock rather than the caller's, so
+	// the same age cuts at the same instant on every pod. A non-positive age or
+	// limit, or a limit above MaxApplyLogPurgeBatch, is an error and deletes
+	// nothing.
+	DeleteForSettledAppliesOlderThan(ctx context.Context, age time.Duration, limit int) (int64, error)
+
+	// CountForSettledAppliesOlderThan returns how many log entries
+	// DeleteForSettledAppliesOlderThan would be free to delete for the same age,
+	// with no limit: entries of applies settled more than age ago, measured on the
+	// database clock, that no driver holds a fresh lease on. It changes nothing,
+	// so a dry run can report what a purge would remove. The figure holds as of
+	// the call: a later purge can remove more or fewer entries. The count reads
+	// every eligible entry, so callers bound it with a deadline and treat a
+	// deadline error as no count, never as zero. An age that is not positive is
+	// an error.
+	CountForSettledAppliesOlderThan(ctx context.Context, age time.Duration) (int64, error)
 }
 
 // ControlRequestStore manages durable user control requests.
@@ -2230,7 +2625,9 @@ type ApplyLogStore interface {
 type ControlRequestStore interface {
 	// RequestPending records a pending request for an apply operation. If the
 	// same operation is already pending for the apply, the existing request is
-	// returned with alreadyPending=true.
+	// returned with alreadyPending=true. Re-arming a settled request keeps the
+	// operator command it carries (ApplyControlRequest.ControlCommandID), so a
+	// later re-send of that command still finds the request settled by it.
 	RequestPending(ctx context.Context, req *ApplyControlRequest) (*ApplyControlRequest, bool, error)
 
 	// RequestPendingCommand records req as RequestPending does, for the
@@ -2238,8 +2635,11 @@ type ControlRequestStore interface {
 	// settled row that already carries that command is returned unchanged,
 	// with alreadyPending false: the command has run, and re-arming the row
 	// would retry it without the operator asking again. The caller tells that
-	// answer apart by the returned row's status. A req that carries no command
-	// is recorded as RequestPending records it.
+	// answer apart by the returned row's status. A command that joins a
+	// pending row is recorded on it when it is the latest to reach it
+	// (ApplyControlRequest.JoinedByControlCommand), so its own re-send finds the
+	// row settled once it settles. A req that carries no command is recorded as
+	// RequestPending records it.
 	RequestPendingCommand(ctx context.Context, req *ApplyControlRequest) (*ApplyControlRequest, bool, error)
 
 	// RequestPendingSuperseding records req as RequestPending does and, in the
@@ -2308,6 +2708,13 @@ type ControlRequestStore interface {
 	// therefore collation-dependent in principle; every ControlOperation value
 	// is lowercase ASCII, which all supported dialects order identically.
 	ListSettled(ctx context.Context, applyID int64) ([]*ApplyControlRequest, error)
+
+	// ListByApply returns every control request for an apply, whatever its
+	// status, ordered by operation ascending, read in one statement so each
+	// operation appears once and from one snapshot. A reader reporting whether
+	// a command took effect uses it: two status-filtered reads can each miss a
+	// row that settles or re-arms between them.
+	ListByApply(ctx context.Context, applyID int64) ([]*ApplyControlRequest, error)
 
 	// RecordRemoteFailure records the terminal failure another plane reported
 	// for a control request, and creates the row when the local plane never held

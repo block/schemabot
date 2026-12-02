@@ -18,6 +18,7 @@ import (
 
 	"github.com/block/schemabot/pkg/api"
 	ghclient "github.com/block/schemabot/pkg/github"
+	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 )
 
@@ -125,7 +126,7 @@ func TestIssueCommentGateBlockParity(t *testing.T) {
 // to the delivery's receipt time see a realistic value.
 func durableIssueCommentEvent(comment string) *storage.WebhookEvent {
 	return &storage.WebhookEvent{
-		Provider:    storage.WebhookProviderGitHub,
+		Provider:    storage.ProviderGitHub,
 		DeliveryID:  "delivery-issue-comment-1",
 		Event:       "issue_comment",
 		Action:      "created",
@@ -149,6 +150,11 @@ func TestDurableIssueCommentCommandQueuesAndAcks(t *testing.T) {
 		{name: "apply", comment: "schemabot apply -e production", message: "apply queued"},
 		{name: "apply-confirm", comment: "schemabot apply-confirm -e production", message: "apply-confirm queued"},
 		{name: "unlock", comment: "schemabot unlock", message: "unlock queued"},
+		{name: "rollback", comment: "schemabot rollback apply_123 -e production", message: "rollback queued"},
+		{name: "rollback-confirm", comment: "schemabot rollback-confirm -e production", message: "rollback-confirm queued"},
+		{name: "cutover", comment: "schemabot cutover apply_123 -e production", message: "cutover queued"},
+		{name: "release", comment: "schemabot release apply_123 -e production", message: "release queued"},
+		{name: "freeze approve", comment: "schemabot freeze approve ovr-1a2b3c", message: "freeze queued"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -164,7 +170,7 @@ func TestDurableIssueCommentCommandQueuesAndAcks(t *testing.T) {
 
 			require.Equal(t, http.StatusOK, rr.Code)
 			require.JSONEq(t, fmt.Sprintf(`{"message":%q}`, tt.message), rr.Body.String())
-			event, err := events.GetByDeliveryID(t.Context(), storage.WebhookProviderGitHub, "delivery-issue-comment-1")
+			event, err := events.GetByDeliveryID(t.Context(), storage.ProviderGitHub, "delivery-issue-comment-1")
 			require.NoError(t, err)
 			require.NotNil(t, event)
 			require.Equal(t, "issue_comment", event.Event)
@@ -191,7 +197,7 @@ func TestIssueCommentWebhookCanonicalizesRepository(t *testing.T) {
 	h.DrainInProcessWebhookWork(t.Context())
 
 	require.Equal(t, http.StatusOK, rr.Code)
-	event, err := events.GetByDeliveryID(t.Context(), storage.WebhookProviderGitHub, "mixed-case-issue-comment")
+	event, err := events.GetByDeliveryID(t.Context(), storage.ProviderGitHub, "mixed-case-issue-comment")
 	require.NoError(t, err)
 	require.NotNil(t, event)
 	assert.Equal(t, "mixedcase/sample-repo", event.Repository)
@@ -593,6 +599,421 @@ func TestDurableIssueCommentDriverAnswersUnlockThroughCore(t *testing.T) {
 	require.Contains(t, body, "Nothing to unlock")
 }
 
+// A routed rollback command must reach the command core through the driver
+// with the payload's apply ID threaded intact: an apply ID this deployment
+// does not store draws the apply-not-found answer naming that ID — the
+// command's terminal answer — and the delivery completes.
+func TestDurableIssueCommentDriverAnswersRollbackThroughCore(t *testing.T) {
+	store := newScriptedWebhookEventStore(durableIssueCommentEvent("schemabot rollback apply_a1b2c3 -e staging"))
+	st := &durableWebhookTestStorage{webhookEvents: store, applies: &rollbackTestApplyStore{}}
+	h, comments := newDurableDriverHarness(t, st, nil, nil)
+
+	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+	select {
+	case <-store.completed:
+	default:
+		require.FailNow(t, "expected the driven rollback command to complete its delivery")
+	}
+	require.Empty(t, store.failed)
+	body := requireComment(t, comments, "apply-not-found rollback answer")
+	require.Contains(t, body, "Apply Not Found")
+	require.Contains(t, body, "No apply found with ID `apply_a1b2c3`")
+}
+
+// A storage failure while looking up the apply to roll back is retryable: the
+// rollback was acknowledged, so the driver re-drives it rather than dropping
+// it on a transient storage blip, and the intermediate attempt stays silent.
+func TestDurableIssueCommentDriverRetriesRollbackApplyLookupFailure(t *testing.T) {
+	store := newScriptedWebhookEventStore(durableIssueCommentEvent("schemabot rollback apply_a1b2c3 -e staging"))
+	st := &durableWebhookTestStorage{
+		webhookEvents: store,
+		applies:       &rollbackTestApplyStore{err: errors.New("apply lookup failed")},
+	}
+	h, comments := newDurableDriverHarness(t, st, nil, nil)
+
+	before := time.Now()
+	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+	select {
+	case failure := <-store.failed:
+		require.NotNil(t, failure.retryAfter, "apply lookup failure must stay retryable")
+		require.True(t, failure.retryAfter.After(before), "retry must be scheduled in the future")
+		require.Contains(t, failure.errMsg, "apply lookup failed")
+		require.Contains(t, failure.errMsg, "apply_a1b2c3")
+	default:
+		require.FailNow(t, "expected rollback apply-lookup failure to be marked failed")
+	}
+	require.Empty(t, store.completed)
+	require.Empty(t, comments, "an intermediate durable attempt must not post a retry comment")
+}
+
+// A routed cutover command reaches the command core through the driver with
+// the payload's apply ID intact: an apply ID this deployment does not store
+// draws the apply-not-found answer naming that ID, and the delivery completes.
+func TestDurableIssueCommentDriverAnswersCutoverThroughCore(t *testing.T) {
+	store := newScriptedWebhookEventStore(durableIssueCommentEvent("schemabot cutover apply_a1b2c3 -e staging"))
+	st := &durableWebhookTestStorage{webhookEvents: store, applies: &planControlApplyStore{}}
+	h, comments := newDurableDriverHarness(t, st, nil, nil)
+
+	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+	select {
+	case <-store.completed:
+	default:
+		require.FailNow(t, "expected the driven cutover command to complete its delivery")
+	}
+	require.Empty(t, store.failed)
+	body := requireComment(t, comments, "apply-not-found cutover answer")
+	require.Contains(t, body, "Apply not found: apply_a1b2c3")
+}
+
+// A storage failure while looking up the apply to cut over is retryable: the
+// cutover was acknowledged, so the driver re-drives it rather than dropping it
+// on a transient storage blip, and the intermediate attempt stays silent.
+func TestDurableIssueCommentDriverRetriesCutoverApplyLookupFailure(t *testing.T) {
+	store := newScriptedWebhookEventStore(durableIssueCommentEvent("schemabot cutover apply_a1b2c3 -e staging"))
+	st := &durableWebhookTestStorage{
+		webhookEvents: store,
+		applies:       &planControlApplyStore{err: errors.New("apply lookup failed")},
+	}
+	h, comments := newDurableDriverHarness(t, st, nil, nil)
+
+	before := time.Now()
+	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+	select {
+	case failure := <-store.failed:
+		require.NotNil(t, failure.retryAfter, "apply lookup failure must stay retryable")
+		require.True(t, failure.retryAfter.After(before), "retry must be scheduled in the future")
+		require.Contains(t, failure.errMsg, "apply lookup failed")
+	default:
+		require.FailNow(t, "expected cutover apply-lookup failure to be marked failed")
+	}
+	require.Empty(t, store.completed)
+	require.Empty(t, comments, "an intermediate durable attempt must not post a retry comment")
+}
+
+// The driver re-drives a cutover delivery whose earlier attempt already ran
+// the cutover but did not complete the delivery. The re-drive carries the same
+// comment, so it is the same command: it answers with how the first run ended
+// instead of running the cutover again, and the delivery completes.
+func TestDurableIssueCommentDriverAnswersAReDrivenCutoverWithTheFirstRun(t *testing.T) {
+	store := newScriptedWebhookEventStore(durableIssueCommentEvent("schemabot cutover apply-123 -e staging"))
+	apply := commandIDTestApply()
+	apply.PullRequest = 7
+	apply.State = state.Apply.Completed
+	metadata, err := storage.WithControlCommandID(nil, storage.NewControlCommandID(apply.ID, 42))
+	require.NoError(t, err)
+	st := &durableWebhookTestStorage{
+		webhookEvents: store,
+		applies:       &planControlApplyStore{apply: apply},
+		controls: &settledCutoverControlStore{cutover: &storage.ApplyControlRequest{
+			ApplyID:   apply.ID,
+			Operation: storage.ControlOperationCutover,
+			Status:    storage.ControlRequestCompleted,
+			Metadata:  metadata,
+		}},
+	}
+	h, comments := newDurableDriverHarness(t, st, nil, nil)
+	h.service.RegisterTernClient(api.DefaultDeployment, "staging", &controlStubTernClient{})
+
+	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+	select {
+	case <-store.completed:
+	default:
+		require.FailNow(t, "expected the re-driven cutover command to complete its delivery")
+	}
+	require.Empty(t, store.failed)
+	body := requireComment(t, comments, "cutover already handled answer")
+	require.Contains(t, body, "## Cutover Already Handled")
+	require.Contains(t, body, "SchemaBot already handled this cutover command, and the cutover ran. The schema change is now `completed`")
+}
+
+// A routed release command reaches the command core through the driver with
+// the payload's apply ID intact: an apply ID this deployment does not store
+// draws the apply-not-found answer naming that ID, and the delivery completes.
+func TestDurableIssueCommentDriverAnswersReleaseThroughCore(t *testing.T) {
+	store := newScriptedWebhookEventStore(durableIssueCommentEvent("schemabot release apply_a1b2c3 -e staging"))
+	st := &durableWebhookTestStorage{webhookEvents: store, applies: &planControlApplyStore{}}
+	h, comments := newDurableDriverHarness(t, st, nil, nil)
+
+	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+	select {
+	case <-store.completed:
+	default:
+		require.FailNow(t, "expected the driven release command to complete its delivery")
+	}
+	require.Empty(t, store.failed)
+	body := requireComment(t, comments, "apply-not-found release answer")
+	require.Contains(t, body, "Apply not found: apply_a1b2c3")
+}
+
+// A storage failure while looking up the apply to release is retryable: the
+// release was acknowledged, so the driver re-drives it rather than dropping it
+// on a transient storage blip, and the intermediate attempt stays silent.
+func TestDurableIssueCommentDriverRetriesReleaseApplyLookupFailure(t *testing.T) {
+	store := newScriptedWebhookEventStore(durableIssueCommentEvent("schemabot release apply_a1b2c3 -e staging"))
+	st := &durableWebhookTestStorage{
+		webhookEvents: store,
+		applies:       &planControlApplyStore{err: errors.New("apply lookup failed")},
+	}
+	h, comments := newDurableDriverHarness(t, st, nil, nil)
+
+	before := time.Now()
+	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+	select {
+	case failure := <-store.failed:
+		require.NotNil(t, failure.retryAfter, "apply lookup failure must stay retryable")
+		require.True(t, failure.retryAfter.After(before), "retry must be scheduled in the future")
+		require.Contains(t, failure.errMsg, "apply lookup failed")
+	default:
+		require.FailNow(t, "expected release apply-lookup failure to be marked failed")
+	}
+	require.Empty(t, store.completed)
+	require.Empty(t, comments, "an intermediate durable attempt must not post a retry comment")
+}
+
+// The driver re-drives a release delivery whose earlier attempt already
+// released the rollout but did not complete the delivery. The re-drive carries
+// the same comment, so it is the same command: it answers with how the first
+// run ended instead of releasing again, and the delivery completes.
+func TestDurableIssueCommentDriverAnswersAReDrivenReleaseWithTheFirstRun(t *testing.T) {
+	store := newScriptedWebhookEventStore(durableIssueCommentEvent("schemabot release apply-123 -e staging"))
+	apply := commandIDTestApply()
+	apply.PullRequest = 7
+	metadata, err := storage.WithControlCommandID(nil, storage.NewControlCommandID(apply.ID, 42))
+	require.NoError(t, err)
+	st := &durableWebhookTestStorage{
+		webhookEvents: store,
+		applies:       &planControlApplyStore{apply: apply},
+		controls: &settledReleaseControlStore{release: &storage.ApplyControlRequest{
+			ApplyID:   apply.ID,
+			Operation: storage.ControlOperationRelease,
+			Status:    storage.ControlRequestCompleted,
+			Metadata:  metadata,
+		}},
+	}
+	h, comments := newDurableDriverHarness(t, st, nil, nil)
+	h.service.RegisterTernClient(api.DefaultDeployment, "staging", &controlStubTernClient{})
+
+	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+	select {
+	case <-store.completed:
+	default:
+		require.FailNow(t, "expected the re-driven release command to complete its delivery")
+	}
+	require.Empty(t, store.failed)
+	body := requireComment(t, comments, "release already handled answer")
+	require.Contains(t, body, "## Release Already Handled")
+	require.Contains(t, body, "SchemaBot already handled this release command, and the rollout is released.")
+}
+
+// recordingApplyLogStore keeps the apply logs a test's command appends.
+type recordingApplyLogStore struct {
+	storage.ApplyLogStore
+	appended []*storage.ApplyLog
+}
+
+func (s *recordingApplyLogStore) Append(_ context.Context, log *storage.ApplyLog) error {
+	s.appended = append(s.appended, log)
+	return nil
+}
+
+// The driver re-drives a release delivery whose earlier attempt recorded the
+// release, which stays pending as the rollout's latch until the apply
+// settles. The re-drive is the same command, so it is answered as already
+// requested without recording a second release, and the delivery completes.
+// The control store serves only the pending release, so a second request
+// would fail the attempt.
+func TestDurableIssueCommentDriverAnswersAReDrivenReleaseWhileItIsPending(t *testing.T) {
+	store := newScriptedWebhookEventStore(durableIssueCommentEvent("schemabot release apply-123 -e staging"))
+	apply := commandIDTestApply()
+	apply.PullRequest = 7
+	metadata, err := storage.WithControlCommandID(nil, storage.NewControlCommandID(apply.ID, 42))
+	require.NoError(t, err)
+	logs := &recordingApplyLogStore{}
+	st := &durableWebhookTestStorage{
+		webhookEvents: store,
+		applies:       &planControlApplyStore{apply: apply},
+		controls: &settledReleaseControlStore{release: &storage.ApplyControlRequest{
+			ApplyID:   apply.ID,
+			Operation: storage.ControlOperationRelease,
+			Status:    storage.ControlRequestPending,
+			Metadata:  metadata,
+		}},
+		applyLogs: logs,
+	}
+	h, comments := newDurableDriverHarness(t, st, nil, nil)
+	h.service.RegisterTernClient(api.DefaultDeployment, "staging", &controlStubTernClient{})
+
+	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+	select {
+	case <-store.completed:
+	default:
+		require.FailNow(t, "expected the re-driven release command to complete its delivery")
+	}
+	require.Empty(t, store.failed)
+	body := requireComment(t, comments, "release already requested answer")
+	require.Contains(t, body, "Release was already requested")
+	require.Len(t, logs.appended, 1)
+	assert.Equal(t, "Release requested by user while release was already latched (caller: github:testuser@octocat/hello-world#7)", logs.appended[0].Message)
+}
+
+// newDurableFreezeApproveHarness is a durable driver whose freeze approvers
+// are the acme/freeze-approvers team, with testuser, who comments every
+// durable test delivery, as its one member.
+func newDurableFreezeApproveHarness(t *testing.T, events storage.WebhookEventStore, overrides storage.FreezeOverrideStore) (*Handler, chan string) {
+	t.Helper()
+	st := &durableWebhookTestStorage{webhookEvents: events, overrides: overrides}
+	h, comments := newDurableDriverHarness(t, st, nil, func(mux *http.ServeMux, comments chan string) {
+		mux.HandleFunc("POST /repos/octocat/hello-world/issues/7/comments", commentRecorder(t, comments))
+		handleTeamMembers(t, mux, "acme", "freeze-approvers", http.StatusOK, "testuser")
+	})
+	h.service.Config().Freeze.GitHubTeams = []string{"acme/freeze-approvers"}
+	return h, comments
+}
+
+// durableFreezeApproveTestRequest is an override request carol asked for on
+// octocat/hello-world#7, the PR every durable test delivery comments on.
+func durableFreezeApproveTestRequest() *storage.FreezeOverrideRequest {
+	request := freezeApproveTestRequest()
+	request.PullRequest = 7
+	return request
+}
+
+// A freeze approve from an approver reaches the command core through the
+// driver with the payload's override ID intact: the request is approved, the
+// approval is announced on the PR, and the delivery completes.
+func TestDurableIssueCommentDriverAnswersFreezeApproveThroughCore(t *testing.T) {
+	store := newScriptedWebhookEventStore(durableIssueCommentEvent("schemabot freeze approve ovr-1a2b3c"))
+	h, comments := newDurableFreezeApproveHarness(t, store, &freezeApproveOverrideStore{request: durableFreezeApproveTestRequest()})
+
+	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+	select {
+	case <-store.completed:
+	default:
+		require.FailNow(t, "expected the driven freeze approve command to complete its delivery")
+	}
+	require.Empty(t, store.failed)
+	body := requireComment(t, comments, "freeze approve answer")
+	require.Contains(t, body, "@testuser approved `ovr-1a2b3c`")
+}
+
+// A storage failure while approving the override request is retryable: the
+// approval was acknowledged, so the driver re-drives it rather than dropping
+// it on a transient storage blip, and the intermediate attempt stays silent.
+func TestDurableIssueCommentDriverRetriesFreezeApproveStorageFailure(t *testing.T) {
+	store := newScriptedWebhookEventStore(durableIssueCommentEvent("schemabot freeze approve ovr-1a2b3c"))
+	h, comments := newDurableFreezeApproveHarness(t, store, &freezeApproveOverrideStore{
+		request:    durableFreezeApproveTestRequest(),
+		approveErr: errors.New(rawInfrastructureError),
+	})
+
+	before := time.Now()
+	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+	select {
+	case failure := <-store.failed:
+		require.NotNil(t, failure.retryAfter, "an approval storage failure must stay retryable")
+		require.True(t, failure.retryAfter.After(before), "retry must be scheduled in the future")
+		require.Contains(t, failure.errMsg, "ovr-1a2b3c")
+	default:
+		require.FailNow(t, "expected the freeze approve storage failure to be marked failed")
+	}
+	require.Empty(t, store.completed)
+	require.Empty(t, comments, "an intermediate durable attempt must not post a retry comment")
+}
+
+// The driver re-drives a freeze approve whose earlier attempt approved the
+// request but did not complete the delivery. The approval is not recorded
+// twice. When the approval on record is the commenter's own, the re-drive
+// announces it, so the requester is told to re-run; when another approver's
+// approval is on record, it is refused as already approved. Either way the
+// delivery completes.
+func TestDurableIssueCommentDriverAnswersAReDrivenFreezeApprove(t *testing.T) {
+	tests := []struct {
+		name       string
+		approvedBy string
+		want       string
+		notWant    string
+	}{
+		{
+			name:       "the commenter's own approval landed on an earlier attempt",
+			approvedBy: "testuser",
+			want:       "@testuser approved `ovr-1a2b3c`",
+			notWant:    "Nothing was approved",
+		},
+		{
+			name:       "another approver approved it first",
+			approvedBy: "erin",
+			want:       "⛔ Nothing was approved. Override request `ovr-1a2b3c` is already approved.",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			request := durableFreezeApproveTestRequest()
+			approvedAt := time.Now().Add(-time.Minute)
+			request.ApprovedBy = storage.GitHubIdentity(tc.approvedBy)
+			request.ApprovedAt = &approvedAt
+			request.ExpiresAt = time.Now().Add(time.Hour)
+			store := newScriptedWebhookEventStore(durableIssueCommentEvent("schemabot freeze approve ovr-1a2b3c"))
+			h, comments := newDurableFreezeApproveHarness(t, store, &freezeApproveOverrideStore{
+				request:    request,
+				approveErr: storage.ErrFreezeOverrideAlreadyApproved,
+			})
+
+			h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+			select {
+			case <-store.completed:
+			default:
+				require.FailNow(t, "expected the re-driven freeze approve command to complete its delivery")
+			}
+			require.Empty(t, store.failed)
+			body := requireComment(t, comments, "freeze approve answer")
+			assert.Contains(t, body, tc.want)
+			if tc.notWant != "" {
+				assert.NotContains(t, body, tc.notWant)
+			}
+			assert.Empty(t, comments, "the answer must be the only comment")
+		})
+	}
+}
+
+// When the approver teams cannot be read on any attempt, the final durable
+// answer names the check that failed, as the synchronous answer does, instead
+// of the generic retry line, and carries no environment header.
+func TestDurableFreezeApproveFinalAttemptNamesTheUnreadableApproverCheck(t *testing.T) {
+	event := durableIssueCommentEvent("schemabot freeze approve ovr-1a2b3c")
+	event.Attempts = maxDurableWebhookAttempts - 1
+	store := newScriptedWebhookEventStore(event)
+	st := &durableWebhookTestStorage{
+		webhookEvents: store,
+		overrides:     &freezeApproveOverrideStore{request: durableFreezeApproveTestRequest()},
+	}
+	h, comments := newDurableDriverHarness(t, st, &api.ServerConfig{AllowedEnvironments: []string{"staging", "production"}}, func(mux *http.ServeMux, comments chan string) {
+		mux.HandleFunc("POST /repos/octocat/hello-world/issues/7/comments", commentRecorder(t, comments))
+		handleTeamMembers(t, mux, "acme", "freeze-approvers", http.StatusForbidden)
+	})
+	h.service.Config().Freeze.GitHubTeams = []string{"acme/freeze-approvers"}
+
+	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+	failure := <-store.failed
+	require.Nil(t, failure.retryAfter, "the final attempt is terminal")
+	body := requireComment(t, comments, "terminal freeze approve answer")
+	assert.Contains(t, body, "Nothing was approved. SchemaBot could not check whether @testuser is a freeze approver.")
+	assert.NotContains(t, body, "Environments")
+	assert.Empty(t, comments, "the final attempt must post only one answer")
+}
+
 // A storage failure while looking up the PR's locks is retryable: the unlock
 // was acknowledged, so the driver re-drives it rather than dropping it on a
 // transient storage blip.
@@ -639,7 +1060,36 @@ func TestDurableIssueCommentDriverFinalAttemptPostsOneRetryFailure(t *testing.T)
 	require.Nil(t, failure.retryAfter)
 	body := requireComment(t, comments, "terminal unlock failure")
 	require.Contains(t, body, "Unlock Failed")
-	require.Contains(t, body, "could not complete this command after retrying")
+	require.Contains(t, body, "> SchemaBot could not complete the command. Run the command again; if it fails again, the SchemaBot server logs have the cause.")
+	require.NotContains(t, body, "lock lookup failed")
+	require.Empty(t, comments, "the final attempt must post only one answer")
+}
+
+// A cutover that exhausts its attempts gets the driver's one terminal answer
+// too. The driver finds the command through durableIssueCommentCommandReady, so
+// this fails if cutover drops out of that list.
+func TestDurableIssueCommentDriverFinalAttemptPostsOneCutoverFailure(t *testing.T) {
+	event := durableIssueCommentEvent("schemabot cutover apply_a1b2c3 -e staging")
+	event.Attempts = maxDurableWebhookAttempts - 1
+	store := newScriptedWebhookEventStore(event)
+	st := &durableWebhookTestStorage{
+		webhookEvents: store,
+		applies:       &planControlApplyStore{err: errors.New("apply lookup failed")},
+	}
+	h, comments := newDurableDriverHarness(t, st, nil, nil)
+
+	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+	select {
+	case failure := <-store.failed:
+		require.Nil(t, failure.retryAfter, "the final attempt is terminal")
+	default:
+		require.FailNow(t, "expected the final cutover attempt to be marked failed")
+	}
+	require.Empty(t, store.completed)
+	body := requireComment(t, comments, "terminal cutover failure")
+	require.Contains(t, body, "Cutover Failed")
+	require.NotContains(t, body, "apply lookup failed")
 	require.Empty(t, comments, "the final attempt must post only one answer")
 }
 

@@ -8,9 +8,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"go/ast"
-	"go/parser"
-	"go/token"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,7 +15,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 
@@ -204,7 +200,7 @@ func vitess(phase string, percentages []int, enter bool) string {
 	response.Tables = []*apitypes.TableProgressResponse{table}
 	expected := "/api/start"
 	if phase == state.Apply.Running {
-		expected = "/api/stop"
+		expected = "/api/cancel"
 	}
 	if phase == state.Apply.RevertWindow {
 		expected = "/api/skip-revert"
@@ -292,7 +288,7 @@ func vitessDemo() Demo {
 		})
 	}
 	plan := renderPlan(false)
-	confirm := renderPlan(true) + applyPrompt()
+	confirm := renderPlan(true) + t.ApplyPrompt
 	frames := []Frame{
 		{3, "schemabot plan -s ./schema -e staging", "Review the change for the commerce keyspace", plan},
 		{2, "schemabot apply -s ./schema -e staging --defer-deploy", "Review the plan before creating the deploy request", confirm + "▌"},
@@ -320,7 +316,7 @@ func freezeDemo() Demo {
 		t.WriteEnvironmentHeader("production")
 		t.WriteNamespaceChanges([]t.NamespaceChange{{Namespace: "shop", Changes: changes}}, true, "shop", schema.DialectMySQL)
 		t.WritePlanSummary(changes)
-	}) + applyPrompt()
+	}) + t.ApplyPrompt
 	freeze := apitypes.Freeze{
 		ID: "freeze-abc", Environment: "production", Kind: "on_demand", Running: "continue",
 		StartsAt: time.Date(2026, 1, 15, 14, 30, 0, 0, time.UTC), Reason: "Holiday code freeze",
@@ -334,7 +330,10 @@ func freezeDemo() Demo {
 	if !strings.Contains(refused, "production is frozen. This change did not start.") {
 		panic("freeze refusal changed: " + refused)
 	}
-	lifted := capture(func() { t.WriteFreezeLifted(freeze) })
+	liftedFreeze := freeze
+	liftedAt := time.Date(2026, 1, 20, 16, 0, 0, 0, time.UTC)
+	liftedFreeze.InEffect, liftedFreeze.LiftedAt, liftedFreeze.LiftedBy, liftedFreeze.LiftReason = false, &liftedAt, "alice", "Holidays are over"
+	lifted := capture(func() { t.WriteFreezeLifted(liftedFreeze) })
 	frames := []Frame{
 		{3, `schemabot freeze -e production --reason "Holiday code freeze"`, "Start a holiday code freeze", created},
 		{2, "schemabot apply -s ./schema -e production", "A schema change is ready to ship", confirm + "▌"},
@@ -345,42 +344,9 @@ func freezeDemo() Demo {
 	return Demo{Name: "cli-freeze", Title: "Freeze production for a code freeze or an incident", Height: 740, Bar: "shop · production", Frames: frames}
 }
 
-// Read the confirmation text from the actual apply command so this fixture
-// fails when the command stops using that prompt rather than silently drifting.
-func applyPrompt() string {
-	_, file, _, _ := runtime.Caller(0)
-	source, err := parser.ParseFile(token.NewFileSet(), filepath.Join(filepath.Dir(file), "../commands/apply.go"), nil, 0)
-	if err != nil {
-		panic(err)
-	}
-	var prompt string
-	ast.Inspect(source, func(node ast.Node) bool {
-		call, ok := node.(*ast.CallExpr)
-		if !ok {
-			return true
-		}
-		name, ok := call.Fun.(*ast.Ident)
-		if !ok || name.Name != "confirmAction" {
-			return true
-		}
-		literal, ok := call.Args[0].(*ast.BasicLit)
-		if !ok {
-			panic("apply prompt is no longer a literal")
-		}
-		prompt, err = strconv.Unquote(literal.Value)
-		if err != nil {
-			panic(err)
-		}
-		return false
-	})
-	if prompt == "" {
-		panic("apply confirmation not found")
-	}
-	return prompt
-}
-
 // followLogView uses the actual logs command, API client, and colored formatter.
-// Cancel after the initial fetch so each selected tail view is deterministic.
+// The tail ends on its first poll, after the initial window has printed, so
+// each selected tail view is deterministic.
 func followLogView(count int) string {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -414,15 +380,39 @@ func followLogView(count int) string {
 	for i, entry := range messages[:count] {
 		entries = append(entries, &apitypes.LogEntry{ID: int64(i + 1), ApplyID: "apply-example-73", Level: entry.level, Message: entry.message, CreatedAt: time.Date(2026, 1, 15, 14, 20+i/2, i%2*15, 0, time.UTC)})
 	}
+	// The tail reads the initial window, then polls. End it on the first poll
+	// rather than inside the initial read: the client abandons a read whose
+	// context is cancelled, so cancelling there would print no entries.
+	// A request the fixture does not expect ends the tail too, and the
+	// generator fails once the command returns: a panic inside the handler
+	// would only drop the connection, which the tail retries.
+	var mu sync.Mutex
+	requests := 0
+	unexpected := ""
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.URL.Path != "/api/logs" || r.URL.Query().Get("apply_id") != "apply-example-73" || r.URL.Query().Get("limit") != "50" {
-			panic("unexpected logs request")
+		mu.Lock()
+		requests++
+		poll := requests > 1
+		mu.Unlock()
+		wantLimit := "50"
+		if poll {
+			wantLimit = "500"
+		}
+		if r.Method != http.MethodGet || r.URL.Path != "/api/logs" || r.URL.Query().Get("apply_id") != "apply-example-73" || r.URL.Query().Get("limit") != wantLimit {
+			mu.Lock()
+			unexpected = fmt.Sprintf("unexpected logs request: %s %s (want limit %s)", r.Method, r.URL.RequestURI(), wantLimit)
+			mu.Unlock()
+			cancel()
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+			return
+		}
+		if poll {
+			cancel()
 		}
 		w.Header().Set("Content-Type", "application/json")
 		if err := json.NewEncoder(w).Encode(apitypes.LogsResponse{ApplyID: "apply-example-73", Logs: entries}); err != nil {
 			panic(err)
 		}
-		cancel()
 	}))
 	defer server.Close()
 	output := capture(func() {
@@ -431,6 +421,12 @@ func followLogView(count int) string {
 			panic(err)
 		}
 	})
+	mu.Lock()
+	failure := unexpected
+	mu.Unlock()
+	if failure != "" {
+		panic(failure)
+	}
 	// Keep the most recent terminal lines in view as the tail scrolls.
 	lines := strings.Split(strings.TrimRight(output, "\n"), "\n")
 	if len(lines) > 14 {
@@ -928,7 +924,7 @@ func rolloutStopDemo() Demo {
 // splitAtConfirmation separates the plan and prompt the apply command printed
 // from what it printed once confirmed, so the renderer can type the answer.
 func splitAtConfirmation(output string) (string, string) {
-	prompt := applyPrompt()
+	prompt := t.ApplyPrompt
 	before, after, found := strings.Cut(output, prompt)
 	if !found {
 		panic("apply prompt missing: " + output)
@@ -967,7 +963,7 @@ func main() {
 			panic("start fixture requires a loopback HTTP endpoint")
 		}
 		cmd := commands.StartCmd{ControlFlags: commands.ControlFlags{ApplyID: rolloutApplyID, Environment: "production"}, Watch: true}
-		if err := cmd.Run(&commands.Globals{Endpoint: endpoint.String()}); err != nil {
+		if err := cmd.Run(context.Background(), &commands.Globals{Endpoint: endpoint.String()}); err != nil {
 			panic(err)
 		}
 		return
@@ -999,7 +995,7 @@ func main() {
 		})
 	}
 	plan := renderPlan(false)
-	confirm := renderPlan(true) + applyPrompt()
+	confirm := renderPlan(true) + t.ApplyPrompt
 	demos := []Demo{{Name: "cli-plan-apply", Title: "Review the plan. Follow the change.", Frames: []Frame{
 		{4, "schemabot plan -s ./schema -e staging", "See the DDL before running it", plan},
 		{2, "schemabot apply -s ./schema -e staging", "Review the plan and type yes to confirm", confirm + "▌"},

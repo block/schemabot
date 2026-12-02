@@ -2,6 +2,7 @@ package webhook
 
 import (
 	"strings"
+	"time"
 
 	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/storage"
@@ -47,7 +48,7 @@ func PreviewAggregateSummary() string {
 	}
 
 	conclusion, _ := computeAggregate(checks, nil)
-	title, summary := aggregateSummary(checks, conclusion, nil, nil)
+	title, summary := aggregateSummary(checks, conclusion, nil, nil, "")
 	return title + "\n\n" + summary
 }
 
@@ -70,7 +71,29 @@ func PreviewAggregateCheckStopped() string {
 
 	stopped := stoppedApplyIDs{stoppedApplyID: true}
 	conclusion, _ := computeAggregate(checks, stopped)
-	title, summary := aggregateSummary(checks, conclusion, stopped, nil)
+	title, summary := aggregateSummary(checks, conclusion, stopped, nil, "")
+	return title + "\n\n" + summary
+}
+
+// PreviewAggregateCheckPlanBlocked renders the aggregate check of a PR whose
+// plan names a change the engine refuses to run: here, dropping an index the
+// PostgreSQL engine does not execute. Nothing failed and nothing ran, so the
+// title and the row say the plan is blocked and the summary says how to clear
+// it.
+func PreviewAggregateCheckPlanBlocked() string {
+	checks := []*storage.Check{
+		{
+			DatabaseType:  storage.DatabaseTypePostgres,
+			DatabaseName:  "orders",
+			HasChanges:    true,
+			Status:        checkStatusCompleted,
+			Conclusion:    checkConclusionFailure,
+			ChangeSummary: "1 index drop",
+			PlanRefused:   true,
+		},
+	}
+	conclusion, _ := computeAggregate(checks, nil)
+	title, summary := aggregateSummary(checks, conclusion, nil, nil, "")
 	return title + "\n\n" + summary
 }
 
@@ -115,7 +138,7 @@ func PreviewAggregateCheckRollout() string {
 	for _, sc := range scenarios {
 		checks := []*storage.Check{sc.check}
 		conclusion, _ := computeAggregate(checks, nil)
-		title, summary := aggregateSummary(checks, conclusion, nil, sc.progress)
+		title, summary := aggregateSummary(checks, conclusion, nil, sc.progress, "")
 		sections = append(sections, "**"+sc.heading+"**\n\n"+title+"\n\n"+summary)
 	}
 	return strings.Join(sections, "\n\n")
@@ -127,6 +150,20 @@ func PreviewAggregateCheckRollout() string {
 // the author to split the PR so SchemaBot can see the full changed-file list.
 func PreviewAggregateCheckFileCapBlocked() string {
 	return "Plan failed\n\n" + prFileCapExceededBlock.message
+}
+
+// PreviewAggregateCheckQuotaReserved renders the failing aggregate-check
+// output published when the GitHub quota reserve refused the reads that
+// discover a PR's schema changes: once for a delivery SchemaBot retries at the
+// reset, and once for a path that is not retried, where the author re-runs
+// the check.
+func PreviewAggregateCheckQuotaReserved() string {
+	resetAt := time.Date(2026, 1, 15, 15, 4, 30, 0, time.UTC)
+	render := func(retriedAtReset bool) string {
+		return planFailedCheckText + "\n\n" + sanitizeCheckRunErrorSummary(githubQuotaReservedBlockFor(resetAt, retriedAtReset).message)
+	}
+	return "**When SchemaBot retries at the reset**\n\n" + render(true) +
+		"\n\n**When the check has to be re-run**\n\n" + render(false)
 }
 
 // PreviewRollbackConfirmPlanWithoutRouting renders the refusal of a

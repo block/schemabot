@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"slices"
 	"strconv"
@@ -28,7 +29,7 @@ const taskColumns = `id, task_identifier, apply_id, apply_operation_id, plan_id,
 	namespace, table_name, shard, ddl, ddl_action,
 	engine, repository, pull_request, environment, state, error_message, options, attempt,
 	rows_copied, rows_total, estimated_bytes, estimated_rows, progress_percent, eta_seconds, checksum_rows_checked, checksum_rows_total, throttled, throttle_reason, execution_mode, mode_reason, cutover_attempts,
-	is_instant, engine_migration_id,
+	is_instant, engine_migration_id, plan_change_ordinal,
 	started_at, completed_at, created_at, updated_at`
 
 func prefixedTaskColumns(alias string) string {
@@ -85,16 +86,16 @@ func insertTask(ctx context.Context, exec queryExecer, identity identityInserter
 			namespace, table_name, shard, ddl, ddl_action,
 			engine, repository, pull_request, environment, state, error_message, options, attempt,
 			rows_copied, rows_total, estimated_bytes, estimated_rows, progress_percent, eta_seconds, checksum_rows_checked, checksum_rows_total, throttled, throttle_reason, execution_mode, mode_reason, cutover_attempts,
-			is_instant, engine_migration_id,
+			is_instant, engine_migration_id, plan_change_ordinal,
 			started_at, completed_at, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		task.TaskIdentifier, task.ApplyID, nullInt64Ptr(task.ApplyOperationID), task.PlanID, task.Database, task.DatabaseType,
 		task.Namespace, nullString(task.TableName), task.Shard, nullString(task.DDL), nullString(task.DDLAction),
 		task.Engine, task.Repository, task.PullRequest, task.Environment,
 		task.State, nullString(storedMessage(ctx, "tasks.error_message", task.ErrorMessage, task.LogAttrs)), string(options), task.Attempt,
 		task.RowsCopied, task.RowsTotal, nullInt64Ptr(task.EstimatedBytes), nullInt64Ptr(task.EstimatedRows), task.ProgressPercent, task.ETASeconds, task.ChecksumRowsChecked, task.ChecksumRowsTotal, task.Throttled, task.ThrottleReason, task.ExecutionMode, nullString(task.ModeReason), task.CutoverAttempts,
-		task.IsInstant, nullString(task.EngineMigrationID),
+		task.IsInstant, nullString(task.EngineMigrationID), task.PlanChangeOrdinal,
 		task.StartedAt, task.CompletedAt, task.CreatedAt, task.UpdatedAt,
 	)
 	if err != nil {
@@ -502,7 +503,7 @@ const shardTaskInsertColumns = `
 	namespace, table_name, shard, ddl, ddl_action,
 	engine, repository, pull_request, environment, state, error_message, options, attempt,
 	rows_copied, rows_total, estimated_bytes, estimated_rows, progress_percent, eta_seconds, checksum_rows_checked, checksum_rows_total, throttled, throttle_reason, execution_mode, mode_reason, cutover_attempts,
-	is_instant, engine_migration_id,
+	is_instant, engine_migration_id, plan_change_ordinal,
 	started_at, completed_at, created_at, updated_at`
 
 // shardTaskInsertValues returns the placeholder list and value args for a
@@ -515,14 +516,14 @@ func shardTaskInsertValues(ctx context.Context, task *storage.Task) (string, []a
 	if len(options) == 0 {
 		options = []byte("{}")
 	}
-	return `?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?`,
+	return `?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?`,
 		[]any{
 			task.TaskIdentifier, task.ApplyID, nullInt64Ptr(task.ApplyOperationID), task.PlanID, task.Database, task.DatabaseType,
 			task.Namespace, nullString(task.TableName), task.Shard, nullString(task.DDL), nullString(task.DDLAction),
 			task.Engine, task.Repository, task.PullRequest, task.Environment,
 			task.State, nullString(storedMessage(ctx, "tasks.error_message", task.ErrorMessage, task.LogAttrs)), string(options), task.Attempt,
 			task.RowsCopied, task.RowsTotal, nullInt64Ptr(task.EstimatedBytes), nullInt64Ptr(task.EstimatedRows), task.ProgressPercent, task.ETASeconds, task.ChecksumRowsChecked, task.ChecksumRowsTotal, task.Throttled, task.ThrottleReason, task.ExecutionMode, nullString(task.ModeReason), task.CutoverAttempts,
-			task.IsInstant, nullString(task.EngineMigrationID),
+			task.IsInstant, nullString(task.EngineMigrationID), task.PlanChangeOrdinal,
 			task.StartedAt, task.CompletedAt, task.CreatedAt, task.UpdatedAt,
 		}
 }
@@ -804,22 +805,43 @@ func (s *taskStore) GetByPR(ctx context.Context, repo string, pr int) ([]*storag
 
 // tableOwnerLookupLimit bounds how many pull requests one ownership lookup
 // returns. A long-lived table accumulates an owner for every pull request that
-// ever changed it, and the caller resolves each one's state against GitHub
-// until it finds an open one — so an unbounded result turns a routine plan into
-// a serial walk of the table's entire history. Owners come back most recent
-// first, and a pull request old enough to fall outside this window has long
-// since been merged or closed, so the bound costs no attribution in practice.
+// ever changed it, and the caller resolves every returned owner's state
+// against GitHub, because a planned change can undo the work of several open
+// ones. So this bound is also the most pull request reads one table costs a
+// plan, and an unbounded result would turn a routine plan into a serial walk
+// of the table's entire history. Owners come back most recent first, and a
+// pull request old enough to fall outside this window has long since been
+// merged or closed, so the bound costs no attribution in practice.
 const tableOwnerLookupLimit = 20
 
 // FindTableOwners returns the pull requests stored tasks attribute a table
 // to. The aggregate runs in SQL rather than over a loaded task list because it
 // is on the plan path: one query per table the plan would drop, served by the
 // tasks index on (database_name, database_type, environment, table_name).
+//
+// A PostgreSQL set of new objects is stored as one task under its first
+// table, so a second query finds the sets that create the table under
+// another name, and each candidate is read to confirm it.
 func (s *taskStore) FindTableOwners(ctx context.Context, ref storage.TableRef) ([]storage.TableOwner, error) {
 	ref.Database = storage.CanonicalKey(ref.Database)
 	ref.DatabaseType = storage.CanonicalKey(ref.DatabaseType)
 	ref.Environment = storage.CanonicalKey(ref.Environment)
 
+	owners, err := s.directTableOwners(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	if ref.DatabaseType != storage.DatabaseTypePostgres {
+		return owners, nil
+	}
+	setOwners, err := s.newObjectSetOwners(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	return mergeTableOwners(owners, setOwners), nil
+}
+
+func (s *taskStore) directTableOwners(ctx context.Context, ref storage.TableRef) ([]storage.TableOwner, error) {
 	rows, err := s.db.QueryContext(ctx, fmt.Sprintf(`
 		SELECT repository, pull_request, MAX(created_at)
 		FROM tasks
@@ -849,6 +871,180 @@ func (s *taskStore) FindTableOwners(ctx context.Context, ref storage.TableRef) (
 			ref.Database, ref.TableName, ref.DatabaseType, ref.Environment, err)
 	}
 	return owners, nil
+}
+
+// newObjectSetCandidateFilter selects the tasks that may hold a set of new
+// objects creating the table in a ref. The leading columns are the prefix of
+// the tasks index. A set is stored under a table, creates a type and a table,
+// and mentions the table's name, so a task that lacks any of these, such as a
+// standalone CREATE TYPE, is left out before its DDL is read. The text matches
+// are on the lowercased DDL, and the name's pattern spans a doubled quote, so
+// a name that has to be quoted in the DDL ("Refund""Items") still matches. A
+// match is only a candidate; parsing decides.
+const newObjectSetCandidateFilter = `
+		database_name = ? AND database_type = ? AND environment = ?
+		  AND table_name != '' AND table_name != ?
+		  AND repository != '' AND pull_request > 0
+		  AND LOWER(ddl) LIKE ? ESCAPE '!'
+		  AND LOWER(ddl) LIKE ? ESCAPE '!'
+		  AND LOWER(ddl) LIKE ? ESCAPE '!'`
+
+func newObjectSetCandidateArgs(ref storage.TableRef) []any {
+	return []any{ref.Database, ref.DatabaseType, ref.Environment, ref.TableName,
+		"%create type%", "%create table%", newObjectSetNamePattern(ref.TableName)}
+}
+
+// newObjectSetOwners returns the pull requests whose stored set of new
+// objects creates the table in ref under another table's task.
+//
+// It reads the candidate tasks of the pull requests that stored one most
+// recently, within storage.NewObjectSetCandidateLimit, and parses each to
+// confirm it creates the table. A candidate that cannot be read as a set
+// counts as an owner, the direction that names a pull request rather than
+// missing the one that created the table.
+func (s *taskStore) newObjectSetOwners(ctx context.Context, ref storage.TableRef) ([]storage.TableOwner, error) {
+	prs, err := s.newObjectSetCandidatePRs(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	if len(prs) == 0 {
+		return nil, nil
+	}
+
+	pairs := make([]string, 0, len(prs))
+	args := newObjectSetCandidateArgs(ref)
+	for _, pr := range prs {
+		pairs = append(pairs, "(repository = ? AND pull_request = ?)")
+		args = append(args, pr.Repository, pr.PullRequest)
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT repository, pull_request, created_at, ddl
+		FROM tasks
+		WHERE `+newObjectSetCandidateFilter+`
+		  AND (`+strings.Join(pairs, " OR ")+`)
+	`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("query new object sets creating %s.%s (%s, %s): %w",
+			ref.Database, ref.TableName, ref.DatabaseType, ref.Environment, err)
+	}
+	defer utils.CloseAndLog(rows)
+
+	var owners []storage.TableOwner
+	for rows.Next() {
+		var owner storage.TableOwner
+		var stored sql.NullString
+		if err := rows.Scan(&owner.Repository, &owner.PullRequest, &owner.LastSeen, &stored); err != nil {
+			return nil, fmt.Errorf("scan new object set creating %s.%s (%s, %s): %w",
+				ref.Database, ref.TableName, ref.DatabaseType, ref.Environment, err)
+		}
+		set, _, err := storage.ReadNewObjectSet(ref.DatabaseType, stored.String)
+		if err != nil {
+			slog.WarnContext(ctx, "stored DDL that creates a type and a table does not read as a set of new objects; counting its pull request as an owner of the table",
+				"repo", owner.Repository, "pr", owner.PullRequest,
+				"database", ref.Database, "database_type", ref.DatabaseType, "environment", ref.Environment,
+				"table", ref.TableName, "error", err)
+			owners = append(owners, owner)
+			continue
+		}
+		if slices.Contains(set.Tables, ref.TableName) {
+			owners = append(owners, owner)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read new object sets creating %s.%s (%s, %s): %w",
+			ref.Database, ref.TableName, ref.DatabaseType, ref.Environment, err)
+	}
+	return owners, nil
+}
+
+// newObjectSetCandidatePRs returns the pull requests that stored a candidate
+// set for the table in ref, most recent first, within
+// storage.NewObjectSetCandidateLimit. Counting pull requests rather than
+// tasks keeps re-applies of one pull request from filling the window.
+func (s *taskStore) newObjectSetCandidatePRs(ctx context.Context, ref storage.TableRef) ([]storage.TableOwner, error) {
+	rows, err := s.db.QueryContext(ctx, fmt.Sprintf(`
+		SELECT repository, pull_request
+		FROM tasks
+		WHERE `+newObjectSetCandidateFilter+`
+		GROUP BY repository, pull_request
+		ORDER BY MAX(created_at) DESC
+		LIMIT %d
+	`, storage.NewObjectSetCandidateLimit+1), newObjectSetCandidateArgs(ref)...)
+	if err != nil {
+		return nil, fmt.Errorf("query pull requests with new object sets mentioning %s.%s (%s, %s): %w",
+			ref.Database, ref.TableName, ref.DatabaseType, ref.Environment, err)
+	}
+	defer utils.CloseAndLog(rows)
+
+	var prs []storage.TableOwner
+	for rows.Next() {
+		var pr storage.TableOwner
+		if err := rows.Scan(&pr.Repository, &pr.PullRequest); err != nil {
+			return nil, fmt.Errorf("scan pull request with a new object set mentioning %s.%s (%s, %s): %w",
+				ref.Database, ref.TableName, ref.DatabaseType, ref.Environment, err)
+		}
+		prs = append(prs, pr)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read pull requests with new object sets mentioning %s.%s (%s, %s): %w",
+			ref.Database, ref.TableName, ref.DatabaseType, ref.Environment, err)
+	}
+	if len(prs) > storage.NewObjectSetCandidateLimit {
+		slog.WarnContext(ctx, "more pull requests stored sets of new objects mentioning the table than the owner lookup reads; reading the most recent ones",
+			"database", ref.Database, "database_type", ref.DatabaseType, "environment", ref.Environment,
+			"table", ref.TableName, "limit", storage.NewObjectSetCandidateLimit)
+		prs = prs[:storage.NewObjectSetCandidateLimit]
+	}
+	return prs, nil
+}
+
+// newObjectSetNamePattern returns the LIKE pattern, for lowercased DDL with
+// ESCAPE '!', that matches every rendering of a table name: bare, quoted, and
+// quoted with each double quote in the name doubled.
+func newObjectSetNamePattern(name string) string {
+	parts := strings.Split(strings.ToLower(name), `"`)
+	for i, part := range parts {
+		parts[i] = escapeLike(part)
+	}
+	return "%" + strings.Join(parts, "%") + "%"
+}
+
+// escapeLike escapes the LIKE wildcards in s for a pattern that declares
+// ESCAPE '!', so a table name such as order_items matches only itself.
+func escapeLike(s string) string {
+	return strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(s)
+}
+
+// mergeTableOwners combines owner lists into one entry per pull request with
+// its latest sighting, most recent first, within tableOwnerLookupLimit.
+func mergeTableOwners(lists ...[]storage.TableOwner) []storage.TableOwner {
+	type key struct {
+		repository  string
+		pullRequest int
+	}
+	latest := map[key]storage.TableOwner{}
+	for _, list := range lists {
+		for _, owner := range list {
+			k := key{owner.Repository, owner.PullRequest}
+			if seen, ok := latest[k]; !ok || owner.LastSeen.After(seen.LastSeen) {
+				latest[k] = owner
+			}
+		}
+	}
+	merged := slices.Collect(maps.Values(latest))
+	slices.SortFunc(merged, func(a, b storage.TableOwner) int {
+		if c := b.LastSeen.Compare(a.LastSeen); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.Repository, b.Repository); c != 0 {
+			return c
+		}
+		return a.PullRequest - b.PullRequest
+	})
+	if len(merged) > tableOwnerLookupLimit {
+		merged = merged[:tableOwnerLookupLimit]
+	}
+	return merged
 }
 
 // List returns tasks matching the filter criteria.
@@ -981,9 +1177,11 @@ func (s *taskStore) reapStrandedRetryable(ctx context.Context, limit int) ([]*st
 	for _, task := range stranded {
 		parent, ok := parents[task.ApplyID]
 		if !ok {
-			// The parent was deleted between the two reads (PR cleanup races the
-			// reaper). Its rows go with it, so there is nothing left to settle.
-			slog.WarnContext(ctx, "parent apply disappeared while reaping a stranded retryable task; the row is being deleted with it",
+			// The scan selects only rows whose settled parent exists, so the
+			// parent was removed between the scan and the parent read. SchemaBot
+			// never deletes an apply, so this was a delete from outside SchemaBot.
+			// There is no apply to settle against, so the row stays as it is.
+			slog.WarnContext(ctx, "parent apply disappeared between the stranded retryable task scan and the parent read; the task is left unchanged",
 				task.LogAttrs()...)
 			continue
 		}
@@ -1212,9 +1410,11 @@ func (s *taskStore) reapStrandedActive(ctx context.Context, limit int) ([]*stora
 	for _, task := range stranded {
 		parent, ok := parents[task.ApplyID]
 		if !ok {
-			// The parent was deleted between the two reads (PR cleanup races the
-			// reaper). Its rows go with it, so there is nothing left to settle.
-			slog.WarnContext(ctx, "parent apply disappeared while reaping a stranded active task; the row is being deleted with it",
+			// The scan selects only rows whose settled parent exists, so the
+			// parent was removed between the scan and the parent read. SchemaBot
+			// never deletes an apply, so this was a delete from outside SchemaBot.
+			// There is no apply to settle against, so the row stays as it is.
+			slog.WarnContext(ctx, "parent apply disappeared between the stranded active task scan and the parent read; the task is left unchanged",
 				task.LogAttrs()...)
 			continue
 		}
@@ -1364,6 +1564,7 @@ func scanTaskInto(s scanner) (*storage.Task, error) {
 		&task.CutoverAttempts,
 		&task.IsInstant,
 		&engineMigrationID,
+		&task.PlanChangeOrdinal,
 		&startedAt,
 		&completedAt,
 		&task.CreatedAt,

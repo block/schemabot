@@ -5,6 +5,8 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/ddl"
+	"github.com/block/schemabot/pkg/glyph"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/schema"
 )
 
@@ -35,5 +37,39 @@ func WriteRollbackPlan(plan *apitypes.PlanResponse, sourceApplyID string) {
 		case plan.FinalizesOnly(change):
 			fmt.Printf("  %s: finalized by the engine once every shard's DDL has landed\n", change.Namespace)
 		}
+	}
+}
+
+// WriteRollbackLeavesAlone names the tables the rollback leaves as they are
+// because the apply did not change them
+// (apitypes.PlanResponse.RollbackLeavesAlone), or prints nothing when there
+// are none.
+func WriteRollbackLeavesAlone(plan *apitypes.PlanResponse, sourceApplyID string) {
+	if len(plan.RollbackLeavesAlone) == 0 {
+		return
+	}
+	fmt.Printf("\n%s  %s\n\n", glyph.Attention, presentation.RollbackLeavesAlone(sourceApplyID))
+	for _, table := range plan.RollbackLeavesAlone {
+		fmt.Printf("  - %s\n", presentation.StripControlText(table.Namespace+"."+table.Name))
+	}
+}
+
+// WriteRollbackKeeps names the changes of the apply being rolled back that the
+// rollback leaves in place (apitypes.PlanResponse.RollbackKeeps), or prints
+// nothing when there are none. Each is named as text, a type or a label on a
+// type, never as SQL, so the only SQL the plan shows is what the rollback
+// runs.
+func WriteRollbackKeeps(plan *apitypes.PlanResponse, sourceApplyID string) {
+	if len(plan.RollbackKeeps) == 0 {
+		return
+	}
+	fmt.Printf("\n%s  %s\n\n", glyph.Attention, presentation.RollbackKeeps(sourceApplyID))
+	for _, change := range plan.RollbackKeeps {
+		typeName := presentation.StripControlText(change.Namespace + "." + change.Name)
+		if change.Label == "" {
+			fmt.Printf("  - %s\n", presentation.RollbackKeptType(typeName))
+			continue
+		}
+		fmt.Printf("  - %s\n", presentation.RollbackKeptLabel(change.Label, typeName))
 	}
 }

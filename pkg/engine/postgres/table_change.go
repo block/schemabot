@@ -98,14 +98,32 @@ func (e *Engine) CompareSchemaFileChange(ctx context.Context, req *ternv1.Compar
 	}
 	defer closePool()
 
+	// The plan runs each file in its namespace and resolves the file's
+	// unqualified names there, then in public, then in the target's
+	// extension schemas other than those two. Every version of the file is
+	// replayed the same way, so a name the plan finds is found here too, as
+	// the same object. A caller that cannot name the namespace gets the
+	// comparison schema in its place.
+	namespace := req.GetNamespace()
+	if namespace == "" {
+		namespace = comparisonSchema
+	}
+	extensions, err := targetExtensionSchemas(ctx, pool, namespace)
+	if err != nil {
+		return nil, fmt.Errorf("compare PostgreSQL schema file for database %q: %w", e.pullDatabase, err)
+	}
+	for i := range desired {
+		if desired[i], err = desired[i].WithExtensionSchemas(extensions...); err != nil {
+			return nil, fmt.Errorf("compare PostgreSQL schema file for database %q: resolve table %s at the %s against extension schemas %v: %w", e.pullDatabase, table, files[i].name, extensions, err)
+		}
+	}
 	var models [len(files)]schemadiff.Model
 	for i, d := range desired {
 		// The schema sets the scratch search path the file's statements
 		// resolve types against, and names where a foreign key's referenced
-		// tables are read from. comparableSchema admits no foreign key, and
-		// both versions of the file resolve against the same path, so the
-		// comparison schema serves.
-		m, err := schemadiff.IntrospectDesired(ctx, pool, comparisonSchema, d)
+		// tables are read from. comparableSchema admits no foreign key, so
+		// the namespace matters only for the names the file resolves.
+		m, err := schemadiff.IntrospectDesired(ctx, pool, namespace, d)
 		if err != nil {
 			return nil, fmt.Errorf("compare PostgreSQL schema file for database %q: run table %s at the %s: %w", e.pullDatabase, table, files[i].name, err)
 		}

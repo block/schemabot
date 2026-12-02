@@ -545,6 +545,173 @@ func TestControlRequests(t *testing.T, h Harness) {
 		assert.Equal(t, next.Revision, stored.Revision)
 	})
 
+	// RequestPendingCommand_RecordsTheLatestCommandToJoinAPendingRow verifies
+	// a command that joins a pending request is recorded on it when it is the
+	// latest to reach it, without re-arming the request. Once the request
+	// fails, a re-send of either command returns the failure instead of
+	// re-arming the request, and only a new command re-arms it.
+	t.Run("RequestPendingCommand_RecordsTheLatestCommandToJoinAPendingRow", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+
+		applyID := createControlRequestApply(t, store, "control_joined_command_db", "apply_control_joined_command")
+		send := func(commandID string) (*storage.ApplyControlRequest, bool) {
+			t.Helper()
+			metadata, err := storage.WithControlCommandID([]byte(`{"apply_operation_id":11}`), commandID)
+			require.NoError(t, err)
+			req, alreadyPending, err := store.ControlRequests().RequestPendingCommand(ctx, &storage.ApplyControlRequest{
+				ApplyID:     applyID,
+				Operation:   storage.ControlOperationRevert,
+				Status:      storage.ControlRequestPending,
+				RequestedBy: "octocat",
+				Metadata:    metadata,
+			})
+			require.NoError(t, err)
+			require.NotNil(t, req)
+			return req, alreadyPending
+		}
+		recordedCommand := func(req *storage.ApplyControlRequest) string {
+			t.Helper()
+			commandID, err := req.ControlCommandID()
+			require.NoError(t, err)
+			return commandID
+		}
+
+		first, alreadyPending := send("7.1001")
+		require.False(t, alreadyPending)
+
+		joined, alreadyPending := send("7.1002")
+		assert.True(t, alreadyPending, "a later command while the request is pending joins it")
+		assert.Equal(t, first.ID, joined.ID)
+		assert.Equal(t, storage.ControlRequestPending, joined.Status)
+		assert.Equal(t, first.Revision, joined.Revision, "joining does not re-arm the request")
+		assert.Equal(t, "7.1002", recordedCommand(joined), "the request records the latest command to join it")
+		assert.JSONEq(t, `{"apply_operation_id":11,"command_id":"7.1002"}`, string(joined.Metadata), "recording the command keeps the rest of the metadata")
+
+		delayed, alreadyPending := send("7.1001")
+		assert.True(t, alreadyPending)
+		assert.Equal(t, "7.1002", recordedCommand(delayed), "a delayed earlier command does not replace the later one")
+
+		// The driver settles the request it read before the join, at that
+		// revision: recording a joiner does not move the fence it settles by.
+		settled, err := store.ControlRequests().SettlePendingRevision(ctx, first, storage.ControlRequestFailed, "engine refused the revert")
+		require.NoError(t, err)
+		require.True(t, settled, "joining a pending request keeps the revision the driver settles against")
+
+		for _, commandID := range []string{"7.1002", "7.1001"} {
+			resent, alreadyPending := send(commandID)
+			assert.False(t, alreadyPending)
+			assert.Equal(t, storage.ControlRequestFailed, resent.Status, "a re-send of %s returns the failure", commandID)
+			assert.Equal(t, first.Revision, resent.Revision, "a re-send of %s does not re-arm the request", commandID)
+		}
+
+		next, alreadyPending := send("7.1003")
+		assert.False(t, alreadyPending)
+		assert.Equal(t, storage.ControlRequestPending, next.Status, "a new command re-arms the request")
+		assert.Equal(t, first.Revision+1, next.Revision)
+		assert.Equal(t, "7.1003", recordedCommand(next))
+	})
+
+	// RequestPendingCommand_DoesNotRecordACommandForOtherOperations verifies a
+	// command for other operations than the pending cutover is bound to is not
+	// recorded on it. The caller refuses that command, so once the pending
+	// cutover settles, a re-send of it re-arms the request for its own
+	// operations rather than reading the other cutover's outcome as its own.
+	t.Run("RequestPendingCommand_DoesNotRecordACommandForOtherOperations", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+
+		applyID := createControlRequestApply(t, store, "control_other_ops_command_db", "apply_control_other_ops_command")
+		send := func(commandID string, operationID int64) (*storage.ApplyControlRequest, bool) {
+			t.Helper()
+			binding, err := storage.CutoverRequestSetMetadata([]int64{operationID})
+			require.NoError(t, err)
+			metadata, err := storage.WithControlCommandID(binding, commandID)
+			require.NoError(t, err)
+			req, alreadyPending, err := store.ControlRequests().RequestPendingCommand(ctx, &storage.ApplyControlRequest{
+				ApplyID:     applyID,
+				Operation:   storage.ControlOperationCutover,
+				Status:      storage.ControlRequestPending,
+				RequestedBy: "octocat",
+				Metadata:    metadata,
+			})
+			require.NoError(t, err)
+			require.NotNil(t, req)
+			return req, alreadyPending
+		}
+
+		first, alreadyPending := send("7.1001", 11)
+		require.False(t, alreadyPending)
+
+		other, alreadyPending := send("7.1002", 12)
+		assert.True(t, alreadyPending, "the store returns the pending request for the caller to refuse")
+		commandID, err := other.ControlCommandID()
+		require.NoError(t, err)
+		assert.Equal(t, "7.1001", commandID, "a command for other operations is not recorded on the pending request")
+
+		require.NoError(t, store.ControlRequests().CompletePending(ctx, applyID, storage.ControlOperationCutover))
+
+		resent, alreadyPending := send("7.1002", 12)
+		assert.False(t, alreadyPending)
+		assert.Equal(t, storage.ControlRequestPending, resent.Status, "the refused command's re-send re-arms the request for its own operations")
+		assert.Equal(t, first.Revision+1, resent.Revision)
+		boundTo, err := resent.CutoverOperationIDs()
+		require.NoError(t, err)
+		assert.Equal(t, []int64{12}, boundTo)
+	})
+
+	// RequestPending_KeepsTheRecordedCommandWhenReArmed verifies a re-arm that
+	// names no command, such as a retry from the CLI, keeps the command the
+	// request carries, so a later re-send of that command returns the retry's
+	// outcome instead of re-arming the request again.
+	t.Run("RequestPending_KeepsTheRecordedCommandWhenReArmed", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+
+		applyID := createControlRequestApply(t, store, "control_rearm_command_db", "apply_control_rearm_command")
+		commandMetadata, err := storage.WithControlCommandID(nil, "7.1001")
+		require.NoError(t, err)
+		sendCommand := func() (*storage.ApplyControlRequest, bool) {
+			t.Helper()
+			req, alreadyPending, err := store.ControlRequests().RequestPendingCommand(ctx, &storage.ApplyControlRequest{
+				ApplyID:     applyID,
+				Operation:   storage.ControlOperationRevert,
+				Status:      storage.ControlRequestPending,
+				RequestedBy: "octocat",
+				Metadata:    commandMetadata,
+			})
+			require.NoError(t, err)
+			require.NotNil(t, req)
+			return req, alreadyPending
+		}
+
+		first, alreadyPending := sendCommand()
+		require.False(t, alreadyPending)
+		require.NoError(t, store.ControlRequests().FailPending(ctx, applyID, storage.ControlOperationRevert, "engine refused the revert"))
+
+		retried, alreadyPending, err := store.ControlRequests().RequestPending(ctx, &storage.ApplyControlRequest{
+			ApplyID:     applyID,
+			Operation:   storage.ControlOperationRevert,
+			Status:      storage.ControlRequestPending,
+			RequestedBy: "cli-operator",
+		})
+		require.NoError(t, err)
+		require.False(t, alreadyPending)
+		assert.Equal(t, storage.ControlRequestPending, retried.Status, "a retry from the CLI re-arms the request")
+		assert.Equal(t, first.Revision+1, retried.Revision)
+		commandID, err := retried.ControlCommandID()
+		require.NoError(t, err)
+		assert.Equal(t, "7.1001", commandID, "the re-armed request keeps the command it carried")
+
+		require.NoError(t, store.ControlRequests().FailPending(ctx, applyID, storage.ControlOperationRevert, "engine refused the retried revert"))
+
+		resent, alreadyPending := sendCommand()
+		assert.False(t, alreadyPending)
+		assert.Equal(t, storage.ControlRequestFailed, resent.Status, "a re-send of the command returns the retry's failure")
+		assert.Equal(t, "engine refused the retried revert", resent.ErrorMessage)
+		assert.Equal(t, retried.Revision, resent.Revision, "a re-send of the command does not re-arm the request")
+	})
+
 	// CompletePending verifies the happy-path resolution: a pending request
 	// is visible through GetPending until completed, after which GetPending
 	// hides it and GetByOperation shows the settled row with its completion
@@ -920,6 +1087,42 @@ func TestControlRequests(t *testing.T, h Harness) {
 		assert.Equal(t, storage.ControlRequestCompleted, settled[1].Status)
 	})
 
+	// ListByApply verifies the read progress reports command outcomes from:
+	// every request of the apply, whatever its status, once each, ordered by
+	// operation, and none of another apply's.
+	t.Run("ListByApply", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+
+		applyID := createControlRequestApply(t, store, "control_by_apply_db", "apply_control_by_apply")
+		otherID := createControlRequestApply(t, store, "control_by_apply_other_db", "apply_control_by_apply_other")
+
+		requests, err := store.ControlRequests().ListByApply(ctx, applyID)
+		require.NoError(t, err)
+		assert.Empty(t, requests)
+
+		for _, op := range []storage.ControlOperation{storage.ControlOperationStop, storage.ControlOperationCancel} {
+			_, _, err = store.ControlRequests().RequestPending(ctx, &storage.ApplyControlRequest{
+				ApplyID: applyID, Operation: op, Status: storage.ControlRequestPending, Metadata: []byte(`{}`),
+			})
+			require.NoError(t, err)
+		}
+		require.NoError(t, store.ControlRequests().FailPending(ctx, applyID, storage.ControlOperationCancel, "cancel declined"))
+		_, _, err = store.ControlRequests().RequestPending(ctx, &storage.ApplyControlRequest{
+			ApplyID: otherID, Operation: storage.ControlOperationStart, Status: storage.ControlRequestPending, Metadata: []byte(`{}`),
+		})
+		require.NoError(t, err)
+
+		requests, err = store.ControlRequests().ListByApply(ctx, applyID)
+		require.NoError(t, err)
+		require.Len(t, requests, 2, "a pending and a settled request, and none of another apply's")
+		assert.Equal(t, storage.ControlOperationCancel, requests[0].Operation)
+		assert.Equal(t, storage.ControlRequestFailed, requests[0].Status)
+		assert.Equal(t, "cancel declined", requests[0].ErrorMessage)
+		assert.Equal(t, storage.ControlOperationStop, requests[1].Operation)
+		assert.Equal(t, storage.ControlRequestPending, requests[1].Status)
+	})
+
 	// ListPending verifies the read a drive makes on every poll: an apply with
 	// nothing pending returns an empty result, only pending rows are included,
 	// another apply's pending request is not, and rows come back ordered by
@@ -1274,6 +1477,12 @@ func TestControlRequests(t *testing.T, h Harness) {
 	t.Run("ListSettled_DBError", func(t *testing.T) {
 		store := h.NewUnreachableStorage(t)
 		_, err := store.ControlRequests().ListSettled(t.Context(), 1)
+		require.Error(t, err)
+	})
+
+	t.Run("ListByApply_DBError", func(t *testing.T) {
+		store := h.NewUnreachableStorage(t)
+		_, err := store.ControlRequests().ListByApply(t.Context(), 1)
 		require.Error(t, err)
 	})
 

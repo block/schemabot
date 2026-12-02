@@ -41,7 +41,44 @@ func protoPulledNamespacesToAPI(namespaces map[string]*ternv1.PulledNamespace) m
 			Artifacts:        artifacts,
 			NamespaceCatalog: protoNamespaceCatalogToAPI(pulled.NamespaceCatalog),
 			TableCatalog:     protoTableCatalogToAPI(pulled.TableCatalog),
+			SkippedTables:    protoSkippedTablesToAPI(pulled.SkippedTables),
+			EnumTypes:        maps.Clone(pulled.EnumTypes),
+			LeftOutIndexes:   protoLeftOutIndexesToAPI(pulled.LeftOutIndexes),
+			UnmanagedObjects: protoUnmanagedObjectsToAPI(pulled.UnmanagedObjects),
 		}
+	}
+	return result
+}
+
+func protoSkippedTablesToAPI(skipped []*ternv1.SkippedTable) []apitypes.SkippedTable {
+	if len(skipped) == 0 {
+		return nil
+	}
+	result := make([]apitypes.SkippedTable, 0, len(skipped))
+	for _, table := range skipped {
+		result = append(result, apitypes.SkippedTable{Table: table.GetTable(), Reason: table.GetReason()})
+	}
+	return result
+}
+
+func protoLeftOutIndexesToAPI(leftOut []*ternv1.LeftOutIndex) []apitypes.LeftOutIndex {
+	if len(leftOut) == 0 {
+		return nil
+	}
+	result := make([]apitypes.LeftOutIndex, 0, len(leftOut))
+	for _, ix := range leftOut {
+		result = append(result, apitypes.LeftOutIndex{Table: ix.GetTable(), Index: ix.GetIndex(), Reason: ix.GetReason()})
+	}
+	return result
+}
+
+func protoUnmanagedObjectsToAPI(objects []*ternv1.UnmanagedObject) []apitypes.UnmanagedObject {
+	if len(objects) == 0 {
+		return nil
+	}
+	result := make([]apitypes.UnmanagedObject, 0, len(objects))
+	for _, object := range objects {
+		result = append(result, apitypes.UnmanagedObject{Kind: object.GetKind(), Name: object.GetName()})
 	}
 	return result
 }
@@ -181,7 +218,9 @@ func tableChangeResponseFromProto(t *ternv1.TableChange) *apitypes.TableChangeRe
 		ShardCount:       int(t.ShardCount),
 		LargestShardRows: t.LargestShardRows,
 		EstimatedBytes:   t.EstimatedBytes,
+		CatalogOnly:      t.CatalogOnly,
 		CollationChanges: collationChangesFromProto(t.CollationChanges),
+		Notes:            slices.Clone(t.GetNotes()),
 	}
 }
 
@@ -223,6 +262,9 @@ func planResponseFromProto(resp *ternv1.PlanResponse) *apitypes.PlanResponse {
 			Namespace: sc.Namespace,
 			Metadata:  sc.Metadata,
 		}
+		for _, b := range sc.GetRollbackBlockers() {
+			apiSC.RollbackBlockers = append(apiSC.RollbackBlockers, apitypes.SkippedTable{Table: b.GetTable(), Reason: b.GetReason()})
+		}
 		for _, t := range sc.TableChanges {
 			apiSC.TableChanges = append(apiSC.TableChanges, tableChangeResponseFromProto(t))
 		}
@@ -231,12 +273,15 @@ func planResponseFromProto(resp *ternv1.PlanResponse) *apitypes.PlanResponse {
 
 	for _, w := range resp.LintViolations {
 		httpResp.LintResults = append(httpResp.LintResults, &apitypes.LintViolationResponse{
-			Message:  w.Message,
-			Table:    w.Table,
-			Column:   w.Column,
-			Linter:   w.Linter,
-			Severity: w.Severity,
-			FixType:  w.FixType,
+			Message:    w.Message,
+			Table:      w.Table,
+			Column:     w.Column,
+			Linter:     w.Linter,
+			Severity:   w.Severity,
+			FixType:    w.FixType,
+			Suggestion: w.Suggestion,
+			Context:    w.Context,
+			Namespace:  w.Namespace,
 		})
 	}
 
@@ -449,6 +494,9 @@ func protoChangesToNamespaces(changes []*ternv1.SchemaChange, schemaFiles map[st
 			if nsData.OriginalFiles == nil {
 				nsData.OriginalFiles = map[string]string{}
 			}
+		}
+		for _, b := range sc.GetRollbackBlockers() {
+			nsData.RollbackBlockers = append(nsData.RollbackBlockers, storage.RollbackBlocker{Table: b.GetTable(), Reason: b.GetReason()})
 		}
 		nsData.Metadata = storage.VSchemaPlanMetadata(sc.Metadata)
 		nsData.Finalize = sc.Metadata[engine.MetadataNeedsFinalizer] == "true"

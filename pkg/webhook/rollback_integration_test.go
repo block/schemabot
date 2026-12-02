@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/api"
+	"github.com/block/schemabot/pkg/apitypes"
 	ghclient "github.com/block/schemabot/pkg/github"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/state"
@@ -1150,16 +1151,16 @@ func (s *recordingCheckStore) Upsert(ctx context.Context, check *storage.Check) 
 	return err
 }
 
-func (s *recordingCheckStore) UpsertPlanResult(ctx context.Context, check *storage.Check, drift storage.PlanDriftState) (bool, error) {
-	stored, err := s.CheckStore.UpsertPlanResult(ctx, check, drift)
+func (s *recordingCheckStore) UpsertPlanResult(ctx context.Context, check *storage.Check, drift storage.PlanDriftState, order storage.PlanOrder) (bool, error) {
+	stored, err := s.CheckStore.UpsertPlanResult(ctx, check, drift, order)
 	if err == nil && stored {
 		s.record("upsert_plan_result", check.DatabaseName, check.Status, check.Conclusion)
 	}
 	return stored, err
 }
 
-func (s *recordingCheckStore) RecoverApplyOwnedCheckWithNoOpPlan(ctx context.Context, check *storage.Check) (bool, error) {
-	updated, err := s.CheckStore.RecoverApplyOwnedCheckWithNoOpPlan(ctx, check)
+func (s *recordingCheckStore) RecoverApplyOwnedCheckWithNoOpPlan(ctx context.Context, check *storage.Check, order storage.PlanOrder) (bool, error) {
+	updated, err := s.CheckStore.RecoverApplyOwnedCheckWithNoOpPlan(ctx, check, order)
 	if err == nil && updated {
 		s.record("recover_apply_owned_check", check.DatabaseName, check.Status, check.Conclusion)
 	}
@@ -1529,4 +1530,84 @@ func setupSafeRollback(t *testing.T, svc *api.Service, dbName string) (*storage.
 	}
 
 	return dropApply, result, sendComment
+}
+
+// An apply adds an index to users on a database that also holds orders.
+// After the apply, someone adds a column to orders outside SchemaBot, so the
+// schema the apply started from differs from orders too. Rolling the apply
+// back drops only the index it added: orders keeps the column, and the
+// rollback plan names orders as a table it leaves as it is.
+func TestE2ERollbackPlanLeavesAloneATableTheApplyDidNotChange(t *testing.T) {
+	dbName := "webhook_rollback_scope"
+	svc := setupE2EService(t, dbName)
+	ctx := t.Context()
+	createRollbackTestUsersTable(t, dbName)
+	const ordersTable = "CREATE TABLE `orders` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci"
+	execOnRollbackTarget(t, dbName, ordersTable)
+
+	prNumber := int32(1)
+	planResp, err := svc.ExecutePlan(ctx, api.PlanRequest{
+		Database:    dbName,
+		Environment: "staging",
+		Type:        "mysql",
+		Repository:  "octocat/hello-world",
+		PullRequest: &prNumber,
+		SchemaFiles: map[string]*ternv1.SchemaFiles{
+			dbName: {Files: map[string]string{"users.sql": rollbackTestSchemaWithIndex, "orders.sql": ordersTable + ";"}},
+		},
+	})
+	require.NoError(t, err)
+	require.Len(t, planResp.FlatTables(), 1, "the apply changes only users")
+	_, applyID, err := svc.ExecuteApply(ctx, api.ApplyRequest{PlanID: planResp.PlanID, Environment: "staging"})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		a, err := svc.Storage().Applies().Get(ctx, applyID)
+		return err == nil && a != nil && state.IsState(a.State, state.Apply.Completed)
+	}, 30*time.Second, 500*time.Millisecond, "apply should complete")
+
+	execOnRollbackTarget(t, dbName, "ALTER TABLE `orders` ADD COLUMN `rush` tinyint NOT NULL DEFAULT 0")
+
+	apply, err := svc.Storage().Applies().Get(ctx, applyID)
+	require.NoError(t, err)
+	rollback, err := svc.ExecuteRollbackPlanForApply(ctx, apply)
+	require.NoError(t, err)
+
+	tables := rollback.FlatTables()
+	require.Len(t, tables, 1, "the rollback changes only the table the apply changed")
+	assert.Equal(t, "users", tables[0].TableName)
+	assert.Contains(t, tables[0].DDL, "DROP INDEX `idx_name`")
+	assert.Equal(t, []*apitypes.RollbackLeftTable{{Namespace: dbName, Name: "orders"}}, rollback.RollbackLeavesAlone)
+
+	stored, err := svc.Storage().Plans().Get(ctx, rollback.PlanID)
+	require.NoError(t, err)
+	require.NotNil(t, stored)
+	changes := stored.FlatDDLChanges()
+	require.Len(t, changes, 1, "the stored rollback plan runs only the users change")
+	assert.Equal(t, "users", changes[0].Table)
+
+	plans, err := svc.Storage().Plans().GetByPR(ctx, "octocat/hello-world", int(prNumber))
+	require.NoError(t, err)
+	// Other tests store plans for the same repo and PR, so only this
+	// test's database counts.
+	var storedIDs []string
+	for _, plan := range plans {
+		if plan.Database == dbName {
+			storedIDs = append(storedIDs, plan.PlanIdentifier)
+		}
+	}
+	assert.ElementsMatch(t, []string{planResp.PlanID, rollback.PlanID}, storedIDs,
+		"the rollback stores only the plan it settles on, never the full plan that would change orders")
+}
+
+// execOnRollbackTarget runs one statement on the target database dbName.
+func execOnRollbackTarget(t *testing.T, dbName, statement string) {
+	t.Helper()
+	cfg, err := mysql.ParseDSN(e2eTargetDSN)
+	require.NoError(t, err)
+	cfg.DBName = dbName
+	db, err := sql.Open("block-mysql", cfg.FormatDSN())
+	require.NoError(t, err)
+	_, err = db.ExecContext(t.Context(), statement)
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
 }

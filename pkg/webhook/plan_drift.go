@@ -176,7 +176,13 @@ func deploymentDriftPreview(rollup api.PlanRollup) *templates.DeploymentDriftDat
 		case api.DeploymentDiverged:
 			entry.Detail = describeDriftDiff(e.Diff)
 		case api.DeploymentErrored:
-			// The raw diff error can wrap dial failures carrying internal
+			// A member the engine refused for the declared schema shows the
+			// refusal, the same detail the plan response gives the CLI for it.
+			if detail, ok := api.MemberRefusalDetail(e.Err); ok {
+				entry.Detail = detail
+				break
+			}
+			// Any other diff error can wrap dial failures carrying internal
 			// hostnames, IPs, or DSN fragments, so it stays out of the PR
 			// markdown. The root cause is logged with the deployment in
 			// RollupReviewTimeDrift; the preview shows only a sanitized line.
@@ -186,10 +192,11 @@ func deploymentDriftPreview(rollup api.PlanRollup) *templates.DeploymentDriftDat
 	}
 	independent := rollup.Planning == api.PlanIndependent
 	data := &templates.DeploymentDriftData{
-		Deployments: entries,
-		Clean:       rollup.Clean,
-		Computed:    true,
-		Independent: independent,
+		Deployments:         entries,
+		Clean:               rollup.Clean,
+		Computed:            true,
+		Independent:         independent,
+		UnmatchedDropTables: rollup.UnmatchedDropTables(),
 	}
 	// Grouping describes the targets that were planned, so it is only meaningful
 	// once every one of them was. A blocked rollup lists each member on its own
@@ -217,10 +224,18 @@ func addMemberLint(group []templates.LintViolationData, member []*ternv1.LintVio
 			continue
 		}
 		i := slices.IndexFunc(group, func(f templates.LintViolationData) bool {
-			return f.Table == v.GetTable() && f.Message == v.GetMessage()
+			return f.Namespace == v.GetNamespace() && f.Table == v.GetTable() && f.Message == v.GetMessage()
 		})
 		if i < 0 {
-			group = append(group, templates.LintViolationData{Message: v.GetMessage(), Table: v.GetTable()})
+			group = append(group, templates.LintViolationData{
+				Message:    v.GetMessage(),
+				Table:      v.GetTable(),
+				Column:     v.GetColumn(),
+				LinterName: v.GetLinter(),
+				Suggestion: v.GetSuggestion(),
+				Context:    v.GetContext(),
+				Namespace:  v.GetNamespace(),
+			})
 			i = len(group) - 1
 		}
 		if !slices.Contains(group[i].Targets, target) {
@@ -233,9 +248,11 @@ func addMemberLint(group []templates.LintViolationData, member []*ternv1.LintVio
 // deploymentPlanGroups groups the rollout's members by the plan each would run,
 // one entry per distinct plan.
 //
-// Members are grouped on the plan fingerprint, which two members share exactly
-// when their plans are the same work — so a group can be described once and
-// attributed to all of its members without comparing every pair. Groups come out
+// Members are grouped on api.ChangeLabelsKey: the plan fingerprint, which two
+// members share exactly when their plans are the same work, together with the
+// catalog-only label and the notes of each change, which each member derives
+// from its own catalog — so a group can be described once and attributed to all of its
+// members without comparing every pair. Groups come out
 // in the rollout order of their first member, with the primary's group first:
 // the primary plan is the one an operator has already seen, and a fixed order
 // keeps a comment that is re-rendered on a later push from reshuffling under a
@@ -251,7 +268,10 @@ func deploymentPlanGroups(rollup api.PlanRollup) []templates.DeploymentPlanGroup
 	// rollup that did not pass has to key the members itself.
 	byPlan := make(map[string]int, len(rollup.Entries))
 	for i, e := range rollup.Entries {
-		at, ok := byPlan[e.PlanFingerprint]
+		// A group renders its first member's catalog-only labels and notes, so
+		// members whose labels or notes differ are kept apart.
+		key := api.ChangeLabelsKey(e)
+		at, ok := byPlan[key]
 		if !ok {
 			groups = append(groups, templates.DeploymentPlanGroup{
 				Primary: i == 0,
@@ -259,10 +279,10 @@ func deploymentPlanGroups(rollup api.PlanRollup) []templates.DeploymentPlanGroup
 				PlanID:  e.PlanIdentifier,
 			})
 			at = len(groups) - 1
-			byPlan[e.PlanFingerprint] = at
+			byPlan[key] = at
 		}
 		groups[at].Members = append(groups[at].Members, names[i])
-		for _, bc := range memberModeChanges(e.ChangeSet, engine.ExecutionModeBlocked) {
+		for _, bc := range memberBlockedChanges(e.ChangeSet) {
 			addModeTarget(&groups[at].BlockedChanges, bc, names[i])
 		}
 		// A direct verdict is read per member for the same reason a refusal is:
@@ -286,6 +306,8 @@ func deploymentPlanGroups(rollup api.PlanRollup) []templates.DeploymentPlanGroup
 	// A change every target in the group carries needs no names beside it: the
 	// group heading already lists them.
 	for gi := range groups {
+		qualifyModeTables(groups[gi].BlockedChanges)
+		qualifyModeTables(groups[gi].DirectChanges)
 		members := len(groups[gi].Members)
 		for bi := range groups[gi].BlockedChanges {
 			trimModeTargets(&groups[gi].BlockedChanges[bi].Targets, &groups[gi].BlockedChanges[bi].TotalTargets, members)
@@ -369,7 +391,7 @@ func memberModeChanges(cs tern.ChangeSet, mode string) []templates.BlockedChange
 				if !strings.EqualFold(tc.GetExecutionMode(), mode) {
 					continue
 				}
-				out = mergeModeShard(out, tc.GetTableName(), tc.GetModeReason(), sp.GetShard())
+				out = mergeModeShard(out, sp.GetNamespace(), tc.GetTableName(), tc.GetModeReason(), sp.GetShard())
 			}
 		}
 		for i := range out {
@@ -381,23 +403,56 @@ func memberModeChanges(cs tern.ChangeSet, mode string) []templates.BlockedChange
 	for _, sc := range cs.Changes {
 		for _, tc := range sc.GetTableChanges() {
 			if strings.EqualFold(tc.GetExecutionMode(), mode) {
-				out = append(out, templates.BlockedChangeData{Table: tc.GetTableName(), Reason: tc.GetModeReason()})
+				out = append(out, templates.BlockedChangeData{Namespace: sc.GetNamespace(), Table: tc.GetTableName(), Reason: tc.GetModeReason()})
 			}
 		}
 	}
 	return out
 }
 
+// memberBlockedChanges lists the changes in one member's plan that its engine
+// refuses, read by apitypes.PlanResponse.BlockedChanges as the primary plan's
+// are, so a member's disclosure groups statements and shards, and counts
+// steps, the way the CLI and the primary plan's comment do.
+func memberBlockedChanges(cs tern.ChangeSet) []templates.BlockedChangeData {
+	verdicts := func(changes []*ternv1.TableChange) []*apitypes.TableChangeResponse {
+		out := make([]*apitypes.TableChangeResponse, 0, len(changes))
+		for _, tc := range changes {
+			out = append(out, &apitypes.TableChangeResponse{
+				TableName:     tc.GetTableName(),
+				Namespace:     tc.GetNamespace(),
+				ExecutionMode: tc.GetExecutionMode(),
+				ModeReason:    tc.GetModeReason(),
+			})
+		}
+		return out
+	}
+	plan := &apitypes.PlanResponse{}
+	for _, sc := range cs.Changes {
+		if sc == nil {
+			continue
+		}
+		plan.Changes = append(plan.Changes, &apitypes.SchemaChangeResponse{Namespace: sc.GetNamespace(), TableChanges: verdicts(sc.GetTableChanges())})
+	}
+	for _, sp := range cs.Shards {
+		if sp == nil {
+			continue
+		}
+		plan.Shards = append(plan.Shards, &apitypes.ShardPlanResponse{Namespace: sp.GetNamespace(), Shard: sp.GetShard(), Changes: verdicts(sp.GetChanges())})
+	}
+	return templates.BlockedChangesData(plan)
+}
+
 // mergeModeShard records a shard's verdict on a table change, folding it into
-// the entry for the same table and reason when one exists.
-func mergeModeShard(out []templates.BlockedChangeData, table, reason, shard string) []templates.BlockedChangeData {
+// the entry for the same namespace, table and reason when one exists.
+func mergeModeShard(out []templates.BlockedChangeData, namespace, table, reason, shard string) []templates.BlockedChangeData {
 	for i := range out {
-		if out[i].Table == table && out[i].Reason == reason {
+		if out[i].Namespace == namespace && out[i].Table == table && out[i].Reason == reason {
 			out[i].Shards = append(out[i].Shards, shard)
 			return out
 		}
 	}
-	return append(out, templates.BlockedChangeData{Table: table, Reason: reason, Shards: []string{shard}})
+	return append(out, templates.BlockedChangeData{Namespace: namespace, Table: table, Reason: reason, Shards: []string{shard}})
 }
 
 // modeChange is a disclosure of how a target's engine runs one of its changes,
@@ -412,11 +467,18 @@ type modeChange interface {
 // fold into the entry, such as the same table in two namespaces: the list is
 // compared against the group's size to decide whether every target carries
 // the verdict, so a repeated name would credit it to targets that do not.
+//
+// Two targets carry the same verdict when it names the same table in the same
+// namespace, for the same reason, over the same number of statements and the
+// same shards. The table is compared without the namespace qualifier, which
+// each target's list adds only when its own refusals span namespaces;
+// qualifyModeTables qualifies the group's list once every target is in.
 func addModeTarget[T modeChange](list *[]T, change T, target string) {
 	bc := templates.BlockedChangeData(change)
+	bc.Table = bareModeTable(bc)
 	for i := range *list {
 		existing := templates.BlockedChangeData((*list)[i])
-		if existing.Table == bc.Table && existing.Reason == bc.Reason && slices.Equal(existing.Shards, bc.Shards) {
+		if sameModeVerdict(existing, bc) {
 			if slices.Contains(existing.Targets, target) {
 				slog.Debug("target already carries this verdict in its group; not listing it twice",
 					"target", target, "table", bc.Table)
@@ -429,6 +491,46 @@ func addModeTarget[T modeChange](list *[]T, change T, target string) {
 	}
 	bc.Targets = []string{target}
 	*list = append(*list, T(bc))
+}
+
+// sameModeVerdict reports whether two targets' disclosures are the same
+// verdict on the same work, both tables already bare.
+func sameModeVerdict(a, b templates.BlockedChangeData) bool {
+	return a.Namespace == b.Namespace &&
+		a.Table == b.Table &&
+		a.Reason == b.Reason &&
+		max(a.Steps, 1) == max(b.Steps, 1) &&
+		slices.Equal(a.Shards, b.Shards)
+}
+
+// bareModeTable is the disclosure's table without the namespace qualifier its
+// target's list may have added.
+func bareModeTable(bc templates.BlockedChangeData) string {
+	if bc.Namespace == "" {
+		return bc.Table
+	}
+	return strings.TrimPrefix(bc.Table, bc.Namespace+".")
+}
+
+// qualifyModeTables qualifies each table in a group's disclosures with its
+// namespace when they span more than one namespace, as
+// apitypes.PlanResponse.BlockedChanges does for one plan, so two tables that
+// share a name read apart and every target's copy reads the same.
+func qualifyModeTables[T modeChange](list []T) {
+	namespaces := make(map[string]bool)
+	for _, c := range list {
+		namespaces[templates.BlockedChangeData(c).Namespace] = true
+	}
+	if len(namespaces) < 2 {
+		return
+	}
+	for i := range list {
+		bc := templates.BlockedChangeData(list[i])
+		if bc.Namespace != "" {
+			bc.Table = bc.Namespace + "." + bc.Table
+		}
+		list[i] = T(bc)
+	}
 }
 
 // memberUnsafeChanges lists the table changes in one member's plan that need
@@ -600,6 +702,8 @@ func memberPlanChanges(cs tern.ChangeSet) []templates.KeyspaceChangeData {
 				continue
 			}
 			ks.Statements = append(ks.Statements, tc.GetDdl())
+			markCatalogOnly(&ks, tc.GetDdl(), apitypes.LabelsCatalogOnly(tc.GetCatalogOnly(), tc.GetExecutionMode()))
+			addChangeNotes(&ks, tc.GetDdl(), tc.GetNotes())
 		}
 		setNamespaceWork(&ks, &apitypes.SchemaChangeResponse{Namespace: sc.GetNamespace(), Metadata: sc.GetMetadata()})
 		changes = append(changes, ks)
@@ -708,16 +812,18 @@ func summarizeReviewDrift(rollup api.PlanRollup) string {
 	// Targets that hold their own schemas are never expected to agree, so their
 	// failure is an unplanned target, not drift between them.
 	if independent {
-		return clampDriftSummary("blocks apply — " + strings.Join(parts, "; "))
+		return sanitizeSummaryCell("blocks apply — " + strings.Join(parts, "; "))
 	}
-	return clampDriftSummary("drift blocks apply — " + strings.Join(parts, "; "))
+	return sanitizeSummaryCell("drift blocks apply — " + strings.Join(parts, "; "))
 }
 
-// clampDriftSummary makes a drift summary safe to store in the checks table's
-// change_summary column and to render in the aggregate check's markdown: it
-// collapses newlines, neutralizes the table cell separator, and truncates on a
-// rune boundary to the column width.
-func clampDriftSummary(s string) string {
+// sanitizeSummaryCell makes a change summary safe to store in the checks
+// table's change_summary column and to render in a cell of the aggregate
+// check's markdown table: it collapses newlines, neutralizes the table cell
+// separator, and truncates on a rune boundary to the column width. Every
+// summary that carries caller-influenced text depends on the sanitizing, not
+// only the truncation, so a plain clamp is not a substitute.
+func sanitizeSummaryCell(s string) string {
 	s = strings.ReplaceAll(s, "\n", " ")
 	s = strings.ReplaceAll(s, "\r", " ")
 	s = strings.ReplaceAll(s, "|", "/")

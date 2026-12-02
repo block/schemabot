@@ -65,7 +65,7 @@ func runningDrive(t *testing.T, tracker buildTracker, concurrentIndex bool) (*En
 	eng := &Engine{progress: map[string]*trackedApply{
 		cancelTestKey: {
 			result: &engine.ProgressResult{State: engine.StateRunning}, tracker: tracker,
-			logger: slog.New(slog.DiscardHandler), concurrentIndex: concurrentIndex,
+			logger: slog.New(slog.DiscardHandler), cancellableBuild: concurrentIndex,
 			cancelApply: func() {
 				cancel()
 				select {
@@ -189,6 +189,43 @@ func TestCancelFallsBackToTheApplyContextWhenTheBuildCannotBeSignalled(t *testin
 	}
 }
 
+// A partitioned build's signal reaches only the partition build in flight,
+// which may finish before the signal lands and leave the next partition to
+// start. The cancel also ends the drive's context, so the build stops at the
+// partition it is on and settles cancelled. A build that had finished every
+// partition by then is reported as completed.
+func TestCancelOfAPartitionedBuildEndsTheDrive(t *testing.T) {
+	partitionedDrive := func(t *testing.T, tracker buildTracker) (*Engine, *fakeDrive) {
+		eng, drive := runningDrive(t, tracker, true)
+		eng.progress[cancelTestKey].partitionedBuild = true
+		return eng, drive
+	}
+
+	t.Run("the next partition does not start", func(t *testing.T) {
+		tracker := &fakeBuildTracker{}
+		eng, drive := partitionedDrive(t, tracker)
+		drive.settleWhenCancelled(engine.StateCancelled)
+
+		result, err := eng.Cancel(t.Context(), cancelRequest())
+		require.NoError(t, err)
+		assert.True(t, result.Accepted)
+		assert.True(t, tracker.cancelled.Load(), "the partition in flight is signalled first")
+		assert.True(t, drive.wasCancelled(), "the drive is ended so no later partition starts")
+		assert.True(t, requestedCancel(t, eng))
+	})
+
+	t.Run("a build that finished every partition stays completed", func(t *testing.T) {
+		tracker := &fakeBuildTracker{}
+		eng, drive := partitionedDrive(t, tracker)
+		drive.settleWhenCancelled(engine.StateCompleted)
+
+		_, err := eng.Cancel(t.Context(), cancelRequest())
+		require.Error(t, err)
+		assert.True(t, engine.IsAlreadyCompleted(err), "the build had already finished: %v", err)
+		assert.True(t, drive.wasCancelled())
+	})
+}
+
 // A cancel whose signal arrives after the build has finished is answered by
 // what landed: a completed change is reported as completed, never recorded
 // cancelled on the strength of a signal that reached nothing.
@@ -207,15 +244,16 @@ func TestCancelReportsACompletionThatBeatTheSignal(t *testing.T) {
 
 // A cancel over a change that has already failed has nothing left to stop: it
 // is accepted, and the failure the change settled on travels with the answer.
-func TestCancelIsAcceptedOverAFailedChange(t *testing.T) {
+func TestCancelIsRefusedOverAFailedChange(t *testing.T) {
 	tracker := &fakeBuildTracker{}
 	eng, drive := runningDrive(t, tracker, true)
 	drive.settleOnSignal(t, tracker, engine.StateFailed)
 
 	result, err := eng.Cancel(t.Context(), cancelRequest())
-	require.NoError(t, err)
-	assert.True(t, result.Accepted)
-	assert.Contains(t, result.Message, "already failed")
+	require.Error(t, err)
+	assert.Nil(t, result)
+	assert.True(t, engine.IsSettledOutcome(err), "a failed change is a settled outcome: %v", err)
+	assert.Contains(t, err.Error(), "failed before the cancel took effect")
 }
 
 // A cancel that arrives after the drive published answers from that result
@@ -226,9 +264,10 @@ func TestCancelAnswersFromATerminalResult(t *testing.T) {
 		state         engine.State
 		wantAccepted  bool
 		wantCompleted bool
+		wantSettled   bool
 	}{
 		{name: "cancelled", state: engine.StateCancelled, wantAccepted: true},
-		{name: "failed", state: engine.StateFailed, wantAccepted: true},
+		{name: "failed", state: engine.StateFailed, wantSettled: true},
 		{name: "completed", state: engine.StateCompleted, wantCompleted: true},
 	}
 	for _, tc := range tests {
@@ -244,6 +283,11 @@ func TestCancelAnswersFromATerminalResult(t *testing.T) {
 			if tc.wantCompleted {
 				require.Error(t, err)
 				assert.True(t, engine.IsAlreadyCompleted(err))
+				return
+			}
+			if tc.wantSettled {
+				require.Error(t, err)
+				assert.True(t, engine.IsSettledOutcome(err))
 				return
 			}
 			require.NoError(t, err)
@@ -528,7 +572,7 @@ func TestOutsideCancelWhileOperatorCancelWaits(t *testing.T) {
 				}
 				require.NoError(t, got.err)
 				assert.True(t, got.result.Accepted)
-				assert.Equal(t, "Concurrent index build cancelled", got.result.Message)
+				assert.Equal(t, "Index build cancelled", got.result.Message)
 				assert.True(t, requestedCancel(t, eng))
 			})
 		})
@@ -670,9 +714,116 @@ func TestCancelThatSendsNothingDoesNotWithdrawAnOverlappingCancel(t *testing.T) 
 			}
 			require.NoError(t, got.err)
 			assert.True(t, got.result.Accepted)
-			assert.Equal(t, "Concurrent index build cancelled", got.result.Message)
+			assert.Equal(t, "Index build cancelled", got.result.Message)
 			assert.Equal(t, engine.StateCancelled, drive.publishedState())
 			assert.True(t, requestedCancel(t, eng))
+		})
+	}
+}
+
+// A cancel that names no apply fails, even while a build runs: the engine
+// cannot tell which build the caller means, and a "nothing to cancel" answer
+// would let the caller record the build cancelled while it keeps running.
+func TestCancelThatNamesNoApplyFailsWhileABuildRuns(t *testing.T) {
+	eng := New()
+	claimTracked(t, eng, "task-a", progressResult(engine.StateRunning, "running", time.Now(), nativeApply{namespace: "public", table: "t_a", sql: "CREATE INDEX CONCURRENTLY t_a_idx ON public.t_a (a)"}, ""), newTestTracker(t), slog.Default(), buildShape{}, nil, "")
+
+	for name, req := range map[string]*engine.ControlRequest{
+		"no resume state":   {},
+		"no apply identity": {ResumeState: &engine.ResumeState{}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			result, err := eng.Cancel(t.Context(), req)
+			assert.Nil(t, result)
+			require.ErrorContains(t, err, "PostgreSQL cancel request names no apply")
+			var permanent *engine.PermanentError
+			assert.False(t, errors.As(err, &permanent), "a request that names no apply says nothing about whether work runs")
+		})
+	}
+}
+
+// A cancel that reaches a single-transaction step while it waits for a
+// conflicting session to release its lock ends the step before its statement
+// runs: the drive settles cancelled and the table is untouched.
+func TestCancelEndsAStepWaitingForItsLock(t *testing.T) {
+	scripted := newScriptedExecutor(func(*progress.Tracker) error { return nil })
+	eng := New()
+	const key = "task-a"
+	applyChange(t, eng, scripted, key, "ALTER TABLE public.users ADD CONSTRAINT users_org_fk FOREIGN KEY (org_id) REFERENCES public.orgs (id) NOT VALID", slog.New(slog.DiscardHandler))
+	tracker := scripted.tracker(t)
+	eng.markSingleTransactionStep(key)
+	tracker.SetLockHolderWait(&progress.LockHolderWait{PID: 4242, Table: "public.users", Waited: 3 * time.Second, Limit: 30 * time.Second})
+
+	result, err := eng.Cancel(t.Context(), &engine.ControlRequest{ResumeState: &engine.ResumeState{MigrationContext: key}})
+	require.NoError(t, err)
+	assert.True(t, result.Accepted)
+	assert.Equal(t, "Schema change cancelled before its statement committed", result.Message)
+
+	terminal := pollProgress(t, eng, key)
+	assert.Equal(t, engine.StateCancelled, terminal.State)
+	assert.Equal(t, stepCancelledDetail, terminal.ErrorMessage)
+}
+
+// A cancel that lands while a step's transaction commits ends the commit with
+// the drive's cancelled context, and the commit may have landed on the server.
+// The step is never reported as cancelled: the apply fails closed and names the
+// unknown outcome, so the operator inspects the target before running it again.
+func TestCancelDuringCommitFailsClosedOnTheUnknownOutcome(t *testing.T) {
+	for name, wrap := range map[string]func(error) error{
+		"commit outcome unknown":   func(err error) error { return &executor.CommitOutcomeUnknownError{Err: err} },
+		"blocking outcome unknown": func(err error) error { return &executor.BlockingOutcomeUnknownError{Err: err} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			scripted := newScriptedExecutor(func(*progress.Tracker) error { return nil })
+			scripted.ended = wrap
+			eng := New()
+			const key = "task-a"
+			applyChange(t, eng, scripted, key, "ALTER TABLE public.users ADD CONSTRAINT users_org_fk FOREIGN KEY (org_id) REFERENCES public.orgs (id) NOT VALID", slog.New(slog.DiscardHandler))
+			tracker := scripted.tracker(t)
+			eng.markSingleTransactionStep(key)
+			tracker.SetLockHolderWait(&progress.LockHolderWait{PID: 4242, Table: "public.users", Waited: 3 * time.Second, Limit: 30 * time.Second})
+
+			_, err := eng.Cancel(t.Context(), &engine.ControlRequest{ResumeState: &engine.ResumeState{MigrationContext: key}})
+			require.Error(t, err)
+			assert.True(t, engine.IsSettledOutcome(err), "the unknown outcome is refused as settled, so the failure stands: %v", err)
+			assert.Contains(t, err.Error(), "committed is unknown")
+
+			terminal := pollProgress(t, eng, key)
+			assert.Equal(t, engine.StateFailed, terminal.State)
+			assert.NotEqual(t, stepCancelledDetail, terminal.ErrorMessage)
+			assert.Contains(t, terminal.ErrorMessage, "committed is unknown")
+			assert.Contains(t, terminal.ErrorMessage, "inspect the target catalog before re-running")
+		})
+	}
+}
+
+// A single-transaction step that holds its lock and is running its statement
+// commits or fails on its own. The cancel is declined for that step only, so
+// the caller can still stop the steps queued behind it, and the step keeps
+// running.
+func TestCancelDeclinesARunningStatementForThatStepOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		single bool
+	}{
+		{name: "single-transaction step past its lock wait", single: true},
+		{name: "step with more than one transaction", single: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scripted := newScriptedExecutor(func(*progress.Tracker) error { return nil })
+			eng := New()
+			const key = "task-a"
+			applyAlterUsers(t, eng, scripted, key, slog.New(slog.DiscardHandler))
+			scripted.tracker(t)
+			if tc.single {
+				eng.markSingleTransactionStep(key)
+			}
+
+			_, err := eng.Cancel(t.Context(), &engine.ControlRequest{ResumeState: &engine.ResumeState{MigrationContext: key}})
+			require.Error(t, err)
+			assert.True(t, engine.DeclinesRunningStepOnly(err))
+			assert.Equal(t, "a running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own", err.Error())
+			assert.Equal(t, engine.StateRunning, pollProgress(t, eng, key).State, "a declined cancel leaves the step running")
 		})
 	}
 }

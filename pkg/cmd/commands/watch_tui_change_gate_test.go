@@ -224,3 +224,77 @@ func TestWatchModel_FreezeRefusalSurvivesAnotherSpellingOfTheState(t *testing.T)
 	m = updated.(WatchModel)
 	assert.NotEmpty(t, m.changeGateAnswer)
 }
+
+// Under the reason override policy the refusal says the command it names runs
+// at once, and does not send the watcher to wait for an approver.
+func TestWatchModel_FreezeRefusedStartUnderTheReasonPolicy(t *testing.T) {
+	original := callStartAPI
+	t.Cleanup(func() { callStartAPI = original })
+	callStartAPI = func(_, _, _ string) (*apitypes.StartResponse, error) {
+		apiErr := freezeRefusedAPIError()
+		apiErr.OverrideOnReason = true
+		return nil, apiErr
+	}
+
+	view := pressEnter(t, waitingWatchModel(state.Apply.WaitingForDeploy)).View()
+
+	assert.Contains(t, view, `start apply-abc123 -e staging --override "<reason>"`)
+	assert.Contains(t, view, changeGateOnReasonHint)
+	assert.NotContains(t, view, "approver")
+}
+
+// The watch view of a cancelled apply names each constraint the cancel left,
+// from the same progress response the non-watching output reads: the
+// single-deployment view without a deployment, the multi-deployment view
+// naming the one that holds it.
+func TestWatchModel_CancelledApplyNamesLeftConstraints(t *testing.T) {
+	left := []apitypes.LeftConstraint{{
+		Deployment: "eu-west", Table: "public.users", Name: "users_name_not_null_check",
+		Effect:         "rejects writes that break CHECK (name IS NOT NULL)",
+		Removal:        `ALTER TABLE "public"."users" DROP CONSTRAINT "users_name_not_null_check"`,
+		StoppedBecause: "apply-2 was created on the same target",
+	}}
+	single := apitypes.ProgressResponse{State: state.Apply.Cancelled, ApplyID: "apply-abc123", Database: "users", Environment: "staging", LeftConstraints: left}
+	updated, _ := NewWatchModel("http://localhost:8080", "", "", true).Update(parseProgressResult(&single))
+	view := updated.(WatchModel).View()
+	assert.Contains(t, view, "Constraint users_name_not_null_check is still on public.users and rejects writes")
+	assert.Contains(t, view, "SchemaBot stopped retrying the drop because apply-2 was created on the same target. Drop it with:")
+	assert.Contains(t, view, `ALTER TABLE "public"."users" DROP CONSTRAINT "users_name_not_null_check"`)
+
+	multi := single
+	multi.Operations = []*apitypes.ProgressOperationResponse{
+		{Deployment: "us-west", Target: "users-us", State: state.ApplyOperation.Cancelled, CutoverPolicy: storage.CutoverPolicyRolling, OnFailure: storage.OnFailureHalt},
+		{Deployment: "eu-west", Target: "users-eu", State: state.ApplyOperation.Cancelled, CutoverPolicy: storage.CutoverPolicyRolling, OnFailure: storage.OnFailureHalt},
+	}
+	updated, _ = NewWatchModel("http://localhost:8080", "", "", true).Update(parseProgressResult(&multi))
+	view = updated.(WatchModel).View()
+	assert.Contains(t, view, "Constraint users_name_not_null_check is still on public.users on deployment eu-west and rejects writes")
+	assert.Contains(t, view, `ALTER TABLE "public"."users" DROP CONSTRAINT "users_name_not_null_check"`)
+}
+
+// A halt that cancels a sibling's schema change on the same target ends the
+// apply failed, and the watcher still names what the cancelled change left,
+// on single- and multi-deployment applies.
+func TestWatchModel_FailedApplyNamesLeftConstraints(t *testing.T) {
+	left := []apitypes.LeftConstraint{{
+		Deployment: "eu-west", Table: "public.users", Name: "users_name_not_null_check",
+		Effect:   "rejects writes that break CHECK (name IS NOT NULL)",
+		Removal:  `ALTER TABLE "public"."users" DROP CONSTRAINT "users_name_not_null_check"`,
+		Retrying: true,
+	}}
+	single := apitypes.ProgressResponse{State: state.Apply.Failed, ApplyID: "apply-abc123", Database: "users", Environment: "staging", LeftConstraints: left}
+	updated, _ := NewWatchModel("http://localhost:8080", "", "", true).Update(parseProgressResult(&single))
+	view := updated.(WatchModel).View()
+	assert.Contains(t, view, "Constraint users_name_not_null_check is still on public.users and rejects writes")
+	assert.Contains(t, view, `ALTER TABLE "public"."users" DROP CONSTRAINT "users_name_not_null_check"`)
+
+	multi := single
+	multi.Operations = []*apitypes.ProgressOperationResponse{
+		{Deployment: "us-west", Target: "users-us", State: state.ApplyOperation.Failed, CutoverPolicy: storage.CutoverPolicyRolling, OnFailure: storage.OnFailureHalt},
+		{Deployment: "eu-west", Target: "users-eu", State: state.ApplyOperation.Cancelled, CutoverPolicy: storage.CutoverPolicyRolling, OnFailure: storage.OnFailureHalt},
+	}
+	updated, _ = NewWatchModel("http://localhost:8080", "", "", true).Update(parseProgressResult(&multi))
+	view = updated.(WatchModel).View()
+	assert.Contains(t, view, "Constraint users_name_not_null_check is still on public.users on deployment eu-west and rejects writes")
+	assert.Contains(t, view, `ALTER TABLE "public"."users" DROP CONSTRAINT "users_name_not_null_check"`)
+}

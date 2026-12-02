@@ -628,8 +628,10 @@ type InstallationClient struct {
 
 	// blobs holds schema file content by blob SHA, so a file whose content did
 	// not change is read from GitHub once per installation, however many
-	// environments, plans, and pushes read it.
-	blobs *blobContentCache
+	// environments, plans, and pushes read it. blobReads shares one read
+	// between the callers that miss on the same blob at the same time.
+	blobs     *blobContentCache
+	blobReads singleflight.Group
 }
 
 // InstallationID returns the GitHub App installation this client is scoped
@@ -758,6 +760,23 @@ func IsNotFoundError(err error) bool {
 		return ghErr.Response != nil && ghErr.Response.StatusCode == http.StatusNotFound
 	}
 	return false
+}
+
+// IsRejectedRequestError reports whether GitHub answered the request with a
+// client error that repeating the same request will not change: a 4xx other
+// than 404, which callers handle as "gone", and other than the statuses
+// isTransientGitHubStatus counts as availability failures. Rate limits are
+// distinct error types and never match.
+func IsRejectedRequestError(err error) bool {
+	var ghErr *gh.ErrorResponse
+	if !errors.As(err, &ghErr) || ghErr.Response == nil {
+		return false
+	}
+	status := ghErr.Response.StatusCode
+	if status < http.StatusBadRequest || status >= http.StatusInternalServerError {
+		return false
+	}
+	return status != http.StatusNotFound && !isTransientGitHubStatus(ghErr)
 }
 
 // ErrGitHubUnavailable identifies GitHub API availability failures that should
@@ -889,16 +908,18 @@ func (ic *InstallationClient) GetIssueComment(ctx context.Context, repo string, 
 	return comment.GetBody(), nil
 }
 
-// EditIssueComment edits an existing PR/issue comment.
-func (ic *InstallationClient) EditIssueComment(ctx context.Context, repo string, commentID int64, body string) error {
+// EditIssueComment edits an existing PR/issue comment and returns when GitHub
+// created the comment, read from the edit response at no extra request cost.
+// The time is zero when the response omits it.
+func (ic *InstallationClient) EditIssueComment(ctx context.Context, repo string, commentID int64, body string) (time.Time, error) {
 	owner, repoName := splitRepo(repo)
-	_, _, err := ic.client.Issues.EditComment(ctx, owner, repoName, commentID, &gh.IssueComment{
+	edited, _, err := ic.client.Issues.EditComment(ctx, owner, repoName, commentID, &gh.IssueComment{
 		Body: new(body),
 	})
 	if err != nil {
-		return fmt.Errorf("edit issue comment: %w", err)
+		return time.Time{}, fmt.Errorf("edit issue comment: %w", err)
 	}
-	return nil
+	return edited.GetCreatedAt().Time, nil
 }
 
 // DeleteIssueComment removes an existing PR/issue comment from the timeline.
@@ -1622,7 +1643,7 @@ func (ic *InstallationClient) fetchPRFiles(ctx context.Context, repo string, pr 
 	if err != nil {
 		return nil, err
 	}
-	mergeBase, err := ic.mergeBaseSHA(ctx, repo, tip, prInfo.HeadSHA)
+	mergeBase, err := ic.MergeBaseSHA(ctx, repo, tip, prInfo.HeadSHA)
 	if err != nil {
 		return nil, fmt.Errorf("find the merge base of PR %s#%d to read which changed files are symlinks: %w", repo, pr, err)
 	}
@@ -2048,7 +2069,7 @@ func (ic *InstallationClient) SchemaPathsChangedSinceMergeBase(ctx context.Conte
 	if err != nil {
 		return nil, "", err
 	}
-	mergeBaseSHA, err := ic.mergeBaseSHA(ctx, repo, baseTipSHA, headSHA)
+	mergeBaseSHA, err := ic.MergeBaseSHA(ctx, repo, baseTipSHA, headSHA)
 	if err != nil {
 		return nil, baseTipSHA, err
 	}
@@ -2204,10 +2225,10 @@ func (ic *InstallationClient) PRSchemaChangeUnchangedSince(ctx context.Context, 
 		return result, err
 	}
 	result.BaseTipSHA = baseTipSHA
-	if result.ApprovedMergeBaseSHA, err = ic.mergeBaseSHA(ctx, repo, baseTipSHA, approvedSHA); err != nil {
+	if result.ApprovedMergeBaseSHA, err = ic.MergeBaseSHA(ctx, repo, baseTipSHA, approvedSHA); err != nil {
 		return result, err
 	}
-	if result.HeadMergeBaseSHA, err = ic.mergeBaseSHA(ctx, repo, baseTipSHA, headSHA); err != nil {
+	if result.HeadMergeBaseSHA, err = ic.MergeBaseSHA(ctx, repo, baseTipSHA, headSHA); err != nil {
 		return result, err
 	}
 	if result.BaseMovedForward, err = ic.isAncestorOrSame(ctx, repo, result.ApprovedMergeBaseSHA, result.HeadMergeBaseSHA); err != nil {
@@ -2748,15 +2769,15 @@ func (ic *InstallationClient) isAncestorOrSame(ctx context.Context, repo, ancest
 	if ancestorSHA == descendantSHA {
 		return true, nil
 	}
-	mergeBase, err := ic.mergeBaseSHA(ctx, repo, ancestorSHA, descendantSHA)
+	mergeBase, err := ic.MergeBaseSHA(ctx, repo, ancestorSHA, descendantSHA)
 	if err != nil {
 		return false, err
 	}
 	return mergeBase == ancestorSHA, nil
 }
 
-// mergeBaseSHA returns the merge base of baseSHA and headSHA.
-func (ic *InstallationClient) mergeBaseSHA(ctx context.Context, repo, baseSHA, headSHA string) (string, error) {
+// MergeBaseSHA returns the merge base of baseSHA and headSHA.
+func (ic *InstallationClient) MergeBaseSHA(ctx context.Context, repo, baseSHA, headSHA string) (string, error) {
 	owner, repoName := splitRepo(repo)
 	comparison, err := retryGitHubUnavailableRead(ctx, ic, metrics.GitHubOperationCompareCommits, "find merge base", []any{"repo", repo, "base_sha", baseSHA, "head_sha", headSHA}, func(ctx context.Context) (*gh.CommitsComparison, error) {
 		comparison, _, err := ic.client.Repositories.CompareCommits(ctx, owner, repoName, baseSHA, headSHA, &gh.ListOptions{PerPage: 1})
@@ -3862,7 +3883,7 @@ func (ic *InstallationClient) FetchSchemaFilesOptimized(ctx context.Context, rep
 			if fullObjectSHA.MatchString(headSHA) {
 				blobSHA = loc.blobSHA
 			}
-			content, err := ic.cachedBlobContent(repo, blobSHA, func() (string, error) {
+			content, err := ic.cachedBlobContent(ctx, repo, blobSHA, func(ctx context.Context) (string, error) {
 				return ic.FetchFileContent(ctx, repo, loc.fetchPath, headSHA)
 			})
 			if err != nil {
@@ -3972,7 +3993,7 @@ func (ic *InstallationClient) fetchSchemaFilesFromTree(ctx context.Context, repo
 			semaphore <- struct{}{}
 			defer func() { <-semaphore }()
 
-			content, err := ic.cachedBlobContent(repo, entry.SHA, func() (string, error) {
+			content, err := ic.cachedBlobContent(ctx, repo, entry.SHA, func(ctx context.Context) (string, error) {
 				return ic.FetchBlobContent(ctx, repo, entry.SHA)
 			})
 			if err != nil {

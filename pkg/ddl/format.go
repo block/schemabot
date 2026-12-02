@@ -166,6 +166,19 @@ func postgresSchemaFileStatements(content string) ([]string, error) {
 	return result, nil
 }
 
+// PostgresDesiredFileTable returns the unqualified table a PostgreSQL desired
+// schema file declares, as the engine admits the file: the table together
+// with its indexes, row security and comments. A file that declares an enum
+// type declares no table and returns "". A file the engine would refuse is an
+// error.
+func PostgresDesiredFileTable(content string) (string, error) {
+	file, err := pgstatement.ParseDesiredFile(content)
+	if err != nil {
+		return "", fmt.Errorf("parse desired schema file: %w", err)
+	}
+	return file.Table(), nil
+}
+
 // layoutDDLWithOptions applies the ordinary display layout and can force even
 // a one-column CREATE TABLE onto multiple lines for checked-in schema files.
 // The layout is plain string splitting on the statement's canonical text, so

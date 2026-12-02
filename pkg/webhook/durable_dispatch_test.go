@@ -34,11 +34,31 @@ type durableWebhookTestStorage struct {
 	webhookEvents storage.WebhookEventStore
 	locks         storage.LockStore
 	applies       storage.ApplyStore
+	plans         storage.PlanStore
 	settings      storage.SettingsStore
+	controls      storage.ControlRequestStore
+	overrides     storage.FreezeOverrideStore
+	applyLogs     storage.ApplyLogStore
 }
+
+// ApplyLogs serves the apply log store a test sets, for commands that record
+// an apply log, such as a release answered while its latch is pending.
+func (s *durableWebhookTestStorage) ApplyLogs() storage.ApplyLogStore { return s.applyLogs }
+
+// Plans serves the plan store a test sets, for commands that load a stored
+// plan, such as rollback-confirm loading the plan its lock pins.
+func (s *durableWebhookTestStorage) Plans() storage.PlanStore { return s.plans }
 
 func (s *durableWebhookTestStorage) WebhookEvents() storage.WebhookEventStore {
 	return s.webhookEvents
+}
+
+func (s *durableWebhookTestStorage) ControlRequests() storage.ControlRequestStore {
+	return s.controls
+}
+
+func (s *durableWebhookTestStorage) FreezeOverrides() storage.FreezeOverrideStore {
+	return s.overrides
 }
 
 // Locks and Applies fall back to the embedded emptyStorage stores when a test
@@ -182,6 +202,10 @@ func (s *recordingWebhookEventStore) MarkCompleted(context.Context, int64, strin
 	return errors.New("MarkCompleted not implemented by recordingWebhookEventStore")
 }
 
+func (s *recordingWebhookEventStore) MarkSuperseded(context.Context, int64, string) error {
+	return errors.New("MarkSuperseded not implemented by recordingWebhookEventStore")
+}
+
 func (s *recordingWebhookEventStore) MarkFailed(context.Context, int64, string, string, *time.Time) error {
 	return errors.New("MarkFailed not implemented by recordingWebhookEventStore")
 }
@@ -208,6 +232,14 @@ func (s *recordingWebhookEventStore) SupersedeIfCovered(context.Context, *storag
 
 func (s *recordingWebhookEventStore) InboxStats(context.Context) (*storage.WebhookInboxStats, error) {
 	return nil, errors.New("InboxStats not implemented by recordingWebhookEventStore")
+}
+
+func (s *recordingWebhookEventStore) DeleteTerminalOlderThan(context.Context, time.Duration, int) (int64, error) {
+	return 0, errors.New("DeleteTerminalOlderThan not implemented by recordingWebhookEventStore")
+}
+
+func (s *recordingWebhookEventStore) CountTerminalOlderThan(context.Context, time.Duration) (int64, error) {
+	return 0, errors.New("CountTerminalOlderThan not implemented by recordingWebhookEventStore")
 }
 
 func (s *recordingWebhookEventStore) TerminateStuckProcessing(_ context.Context, reason string) (int64, error) {
@@ -252,7 +284,7 @@ func TestDurablePullRequestWebhookQueuesAndAcks(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, rr.Code)
 	require.JSONEq(t, `{"message":"auto-plan queued"}`, rr.Body.String())
-	event, err := events.GetByDeliveryID(t.Context(), storage.WebhookProviderGitHub, "delivery-1")
+	event, err := events.GetByDeliveryID(t.Context(), storage.ProviderGitHub, "delivery-1")
 	require.NoError(t, err)
 	require.NotNil(t, event)
 	require.Equal(t, "pull_request", event.Event)
@@ -288,7 +320,7 @@ func TestDurablePullRequestWebhookCanonicalizesRepository(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, rr.Code)
 	require.JSONEq(t, `{"message":"auto-plan queued"}`, rr.Body.String())
-	event, err := events.GetByDeliveryID(t.Context(), storage.WebhookProviderGitHub, "mixed-case-pull-request")
+	event, err := events.GetByDeliveryID(t.Context(), storage.ProviderGitHub, "mixed-case-pull-request")
 	require.NoError(t, err)
 	require.NotNil(t, event)
 	assert.Equal(t, "mixedcase/sample-repo", event.Repository)
@@ -357,10 +389,12 @@ type scriptedWebhookEventStore struct {
 	// outcome channel send so tests can exercise the storage-failure paths.
 	markCompletedErr       error
 	markFailedErr          error
+	markSupersededErr      error
 	markFailedPermanentErr error
 	releaseErr             error
 
 	completed       chan scriptedWebhookOutcome
+	superseded      chan scriptedWebhookOutcome
 	failed          chan scriptedWebhookFailure
 	failedUncharged chan scriptedWebhookFailure
 	failedPermanent chan scriptedWebhookPermanentFailure
@@ -390,6 +424,7 @@ func newScriptedWebhookEventStore(queue ...*storage.WebhookEvent) *scriptedWebho
 		recordingWebhookEventStore: *newRecordingWebhookEventStore(),
 		queue:                      queue,
 		completed:                  make(chan scriptedWebhookOutcome, 8),
+		superseded:                 make(chan scriptedWebhookOutcome, 8),
 		failed:                     make(chan scriptedWebhookFailure, 8),
 		failedUncharged:            make(chan scriptedWebhookFailure, 8),
 		failedPermanent:            make(chan scriptedWebhookPermanentFailure, 8),
@@ -458,6 +493,14 @@ func (s *scriptedWebhookEventStore) MarkCompleted(_ context.Context, id int64, l
 		return s.markCompletedErr
 	}
 	s.completed <- scriptedWebhookOutcome{id: id, leaseToken: leaseToken}
+	return nil
+}
+
+func (s *scriptedWebhookEventStore) MarkSuperseded(_ context.Context, id int64, leaseToken string) error {
+	if s.markSupersededErr != nil {
+		return s.markSupersededErr
+	}
+	s.superseded <- scriptedWebhookOutcome{id: id, leaseToken: leaseToken}
 	return nil
 }
 
@@ -547,7 +590,7 @@ func durablePullRequestEvent(t *testing.T) *storage.WebhookEvent {
 		"installation": {"id": 12345}
 	}`)
 	return &storage.WebhookEvent{
-		Provider:    storage.WebhookProviderGitHub,
+		Provider:    storage.ProviderGitHub,
 		DeliveryID:  "delivery-driver-1",
 		Event:       "pull_request",
 		Action:      "opened",
@@ -583,7 +626,7 @@ func newLiveHeadGitHubFactory(t *testing.T, liveHeadSHA, state string) (*fakeCli
 
 func TestDurableWebhookDriverCompletesUnsupportedEvent(t *testing.T) {
 	store := newScriptedWebhookEventStore(&storage.WebhookEvent{
-		Provider:   storage.WebhookProviderGitHub,
+		Provider:   storage.ProviderGitHub,
 		DeliveryID: "delivery-unsupported",
 		Event:      "issue_comment",
 		Payload:    []byte(`{}`),
@@ -604,7 +647,7 @@ func TestDurableWebhookDriverCompletesUnsupportedEvent(t *testing.T) {
 
 func TestDurableWebhookDriverFailsMalformedPullRequestTerminally(t *testing.T) {
 	store := newScriptedWebhookEventStore(&storage.WebhookEvent{
-		Provider:   storage.WebhookProviderGitHub,
+		Provider:   storage.ProviderGitHub,
 		DeliveryID: "delivery-malformed",
 		Event:      "pull_request",
 		Payload:    []byte(`{not json`),
@@ -982,7 +1025,7 @@ func TestDurablePullRequestWebhookDefersOnlySynchronize(t *testing.T) {
 			h.ServeHTTP(rr, req)
 			require.Equal(t, http.StatusOK, rr.Code)
 
-			event, err := events.GetByDeliveryID(t.Context(), storage.WebhookProviderGitHub, "delivery-1")
+			event, err := events.GetByDeliveryID(t.Context(), storage.ProviderGitHub, "delivery-1")
 			require.NoError(t, err)
 			require.NotNil(t, event)
 			assert.Equal(t, tc.action, event.Action)
@@ -1085,7 +1128,7 @@ func TestDurableWebhookDriverSkipsSupersedeForNonAutoPlanClaims(t *testing.T) {
 	closed := durablePullRequestEvent(t)
 	closed.Action = "closed"
 	store := newScriptedWebhookEventStore(closed, &storage.WebhookEvent{
-		Provider:   storage.WebhookProviderGitHub,
+		Provider:   storage.ProviderGitHub,
 		DeliveryID: "delivery-non-pr",
 		Event:      "issue_comment",
 		Payload:    []byte(`{}`),
@@ -1356,8 +1399,10 @@ func TestDurableWebhookDriverStopsRetryingAtAttemptCap(t *testing.T) {
 	require.Empty(t, store.completed)
 }
 
-// An acknowledged command receives one sanitized terminal answer when its
-// final drive fails, using the repository and PR carried by the stored payload.
+// An acknowledged command receives one terminal answer when its final drive
+// fails, using the repository and PR carried by the stored payload. An error
+// SchemaBot did not write is answered with a fixed line that names no
+// hostname, and the server log carries the error itself.
 func TestDurableWebhookDriverPostsTerminalCommandCommentAtAttemptCap(t *testing.T) {
 	event := durableIssueCommentEvent("schemabot apply -e production")
 	event.Repository = "wrong/denormalized-repo"
@@ -1369,8 +1414,10 @@ func TestDurableWebhookDriverPostsTerminalCommandCommentAtAttemptCap(t *testing.
 	mux.HandleFunc("POST /repos/octocat/hello-world/issues/7/comments", commentRecorder(t, comments))
 	installClient := ghclient.NewInstallationClient(client, testLogger())
 	h := newDurableDriverHandler(t, store, nil, &fakeClientFactory{client: installClient})
+	var logs bytes.Buffer
+	h.logger = slog.New(slog.NewJSONHandler(&logs, nil))
 	h.durableWebhookProcessOverride = func(context.Context, *storage.WebhookEvent) (bool, error) {
-		return true, errors.New("dial tcp db.internal.example.com:3306: unavailable")
+		return true, fmt.Errorf("apply command plan: %w", errors.New("dial tcp 10.1.2.3:3306: connect: connection refused"))
 	}
 
 	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
@@ -1379,9 +1426,63 @@ func TestDurableWebhookDriverPostsTerminalCommandCommentAtAttemptCap(t *testing.
 	require.Nil(t, failure.retryAfter)
 	body := requireComment(t, comments, "terminal command answer")
 	require.Contains(t, body, "Apply Failed")
-	require.Contains(t, body, "could not complete this command after retrying")
-	require.Contains(t, body, "[endpoint redacted]")
-	require.NotContains(t, body, "db.internal.example.com")
+	require.Contains(t, body, "> SchemaBot could not complete the command. Run the command again; if it fails again, the SchemaBot server logs have the cause.")
+	require.NotContains(t, body, "10.1.2.3")
+	require.NotContains(t, body, "connection refused")
+	require.Contains(t, logs.String(), "durable webhook delivery exhausted its retry budget and is now terminal")
+	require.Contains(t, logs.String(), "10.1.2.3:3306: connect: connection refused")
+}
+
+// A freeze approve whose retries run out is answered under the command the
+// approver typed, so the heading does not read as a freeze that failed.
+func TestDurableWebhookDriverNamesFreezeApproveInItsTerminalComment(t *testing.T) {
+	event := durableIssueCommentEvent("schemabot freeze approve ovr-1a2b3c")
+	event.Attempts = maxDurableWebhookAttempts - 1
+	store := newScriptedWebhookEventStore(event)
+	client, mux := setupGitHubServer(t)
+	comments := make(chan string, 1)
+	mux.HandleFunc("POST /repos/octocat/hello-world/issues/7/comments", commentRecorder(t, comments))
+	installClient := ghclient.NewInstallationClient(client, testLogger())
+	h := newDurableDriverHandler(t, store, nil, &fakeClientFactory{client: installClient})
+	h.durableWebhookProcessOverride = func(context.Context, *storage.WebhookEvent) (bool, error) {
+		return true, fmt.Errorf("freeze approve ovr-1a2b3c on octocat/hello-world#7: %w", errors.New(rawInfrastructureError))
+	}
+
+	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+	<-store.failed
+	body := requireComment(t, comments, "terminal freeze approve answer")
+	assert.Contains(t, body, "Freeze approve Failed")
+	requireNoInfrastructureDetail(t, body)
+}
+
+// An apply that kept failing because its remote deployment never answered is
+// answered, once its retries run out, with the deployment and target to look
+// at and without the transport error.
+func TestDurableWebhookDriverNamesTheUnreachableDeploymentAtAttemptCap(t *testing.T) {
+	event := durableIssueCommentEvent("schemabot apply -e staging")
+	event.Attempts = maxDurableWebhookAttempts - 1
+	store := newScriptedWebhookEventStore(event)
+	client, mux := setupGitHubServer(t)
+	comments := make(chan string, 1)
+	mux.HandleFunc("POST /repos/octocat/hello-world/issues/7/comments", commentRecorder(t, comments))
+	installClient := ghclient.NewInstallationClient(client, testLogger())
+	h := newDurableDriverHandler(t, store, nil, &fakeClientFactory{client: installClient})
+	h.durableWebhookProcessOverride = func(context.Context, *storage.WebhookEvent) (bool, error) {
+		return true, fmt.Errorf("apply command plan octocat/hello-world#7: %w", &api.RemoteDeploymentUnavailableError{
+			Deployment: "tenant-a", Target: "orders-staging",
+			Err: errors.New("rpc error: code = Unavailable desc = dial tcp 10.0.4.17:9090: connect: connection refused"),
+		})
+	}
+
+	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+	<-store.failed
+	body := requireComment(t, comments, "terminal command answer")
+	assert.Contains(t, body, "SchemaBot could not complete this command after retrying, because it could not reach the remote deployment `tenant-a` for target `orders-staging`. "+
+		"Comment the command again once that deployment is healthy; the SchemaBot server logs have the cause.")
+	assert.NotContains(t, body, "10.0.4.17")
+	assert.NotContains(t, body, "connection refused")
 }
 
 // Retry exhaustion for non-command deliveries remains operator-facing only
@@ -1436,9 +1537,9 @@ func TestDurableWebhookDriverTerminalCommentFailureKeepsTerminalDisposition(t *t
 // a burst of queued deliveries is worked down without waiting for the next tick.
 func TestDurableWebhookDrainProcessesBacklogInOnePass(t *testing.T) {
 	store := newScriptedWebhookEventStore(
-		&storage.WebhookEvent{Provider: storage.WebhookProviderGitHub, DeliveryID: "d1", Event: "issue_comment", Payload: []byte(`{}`)},
-		&storage.WebhookEvent{Provider: storage.WebhookProviderGitHub, DeliveryID: "d2", Event: "issue_comment", Payload: []byte(`{}`)},
-		&storage.WebhookEvent{Provider: storage.WebhookProviderGitHub, DeliveryID: "d3", Event: "issue_comment", Payload: []byte(`{}`)},
+		&storage.WebhookEvent{Provider: storage.ProviderGitHub, DeliveryID: "d1", Event: "issue_comment", Payload: []byte(`{}`)},
+		&storage.WebhookEvent{Provider: storage.ProviderGitHub, DeliveryID: "d2", Event: "issue_comment", Payload: []byte(`{}`)},
+		&storage.WebhookEvent{Provider: storage.ProviderGitHub, DeliveryID: "d3", Event: "issue_comment", Payload: []byte(`{}`)},
 	)
 	h := newDurableDriverHandler(t, store, nil, nil)
 
@@ -1532,7 +1633,7 @@ func TestDurableWebhookShutdownReleasesClaimWhenCancelErrorIsStringified(t *test
 
 func TestDurableWebhookHeartbeatTransientErrorKeepsRunAlive(t *testing.T) {
 	store := newScriptedWebhookEventStore(&storage.WebhookEvent{
-		Provider:   storage.WebhookProviderGitHub,
+		Provider:   storage.ProviderGitHub,
 		DeliveryID: "delivery-transient-heartbeat",
 		Event:      "push",
 		Payload:    []byte(`{}`),
@@ -1563,7 +1664,7 @@ func TestDurableWebhookHeartbeatTransientErrorKeepsRunAlive(t *testing.T) {
 
 func TestDurableWebhookDispatchLifecycleDrainsQueuedEvent(t *testing.T) {
 	store := newScriptedWebhookEventStore(&storage.WebhookEvent{
-		Provider:   storage.WebhookProviderGitHub,
+		Provider:   storage.ProviderGitHub,
 		DeliveryID: "delivery-lifecycle",
 		Event:      "push",
 		Payload:    []byte(`{"ref": "refs/heads/feature", "after": "abc123def456", "repository": {"full_name": "octocat/hello-world", "default_branch": "main"}}`),

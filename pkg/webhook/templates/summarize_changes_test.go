@@ -138,6 +138,20 @@ func TestSummarizeChanges(t *testing.T) {
 		assert.Zero(t, counts.Other)
 	})
 
+	t.Run("counts each type and table a PostgreSQL set of new objects creates", func(t *testing.T) {
+		// The set is one change, but a reviewer reads it as one type and two
+		// tables to create; the index ships with its new table.
+		changes := []KeyspaceChangeData{{
+			Keyspace:   "public",
+			Statements: []string{"CREATE TYPE order_status AS ENUM ('new', 'paid'); CREATE TABLE orders (id bigint, status order_status); CREATE INDEX orders_status_idx ON orders (status); CREATE TABLE refunds (id bigint, status order_status)"},
+		}}
+		counts := countStatementTypes(changes, "postgres")
+		assert.Equal(t, 2, counts.Created)
+		assert.Equal(t, 1, counts.TypesCreated)
+		assert.Zero(t, counts.IndexesCreated)
+		assert.Zero(t, counts.Other)
+	})
+
 	t.Run("counts a PostgreSQL index on an existing table beside a create set", func(t *testing.T) {
 		// A greenfield create set is one table to create however many indexes
 		// it carries; each concurrent index build on an existing table is one
@@ -189,7 +203,7 @@ func TestSummarizeChanges(t *testing.T) {
 			name: "mixed table and other statements",
 			statements: []string{
 				"ALTER TABLE orders ADD COLUMN state text",
-				"CREATE TYPE order_state AS ENUM ('new', 'paid')",
+				"CREATE EXTENSION IF NOT EXISTS citext",
 				"COMMENT ON TABLE orders IS 'customer orders'",
 			},
 			wantSummary:     "1 alter, 2 other DDL statements",
@@ -197,15 +211,21 @@ func TestSummarizeChanges(t *testing.T) {
 		},
 		{
 			name:            "one table change and one other statement",
-			statements:      []string{"ALTER TABLE orders ADD COLUMN state text", "CREATE TYPE order_state AS ENUM ('new', 'paid')"},
+			statements:      []string{"ALTER TABLE orders ADD COLUMN state text", "CREATE EXTENSION IF NOT EXISTS citext"},
 			wantSummary:     "1 alter, 1 other DDL statement",
 			wantPlanSummary: "📋 **Plan**: **1** table to alter, 1 other DDL statement\n\n",
 		},
 		{
 			name:            "only unbucketed statements keep the raw total",
-			statements:      []string{"CREATE TYPE order_state AS ENUM ('new', 'paid')", "COMMENT ON TABLE orders IS 'customer orders'"},
+			statements:      []string{"CREATE EXTENSION IF NOT EXISTS citext", "COMMENT ON TABLE orders IS 'customer orders'"},
 			wantSummary:     "2 DDL statements",
 			wantPlanSummary: "📋 **Plan**: 2 DDL statements\n\n",
+		},
+		{
+			name:            "a created type is counted as a type",
+			statements:      []string{"ALTER TABLE orders ADD COLUMN state order_state", "CREATE TYPE order_state AS ENUM ('new', 'paid')"},
+			wantSummary:     "1 alter, 1 type create",
+			wantPlanSummary: "📋 **Plan**: **1** table to alter, **1** type to create\n\n",
 		},
 		{
 			name:            "bucketed statements stay unchanged",

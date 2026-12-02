@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -14,7 +15,6 @@ import (
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
-	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
@@ -35,8 +35,8 @@ type ApplyCmd struct {
 	SkipRevert   bool          `help:"Skip revert window after completion (Vitess only)" name:"skip-revert"`
 	Branch       string        `help:"Reuse existing PlanetScale branch (syncs with main, skips branch creation)" name:"branch"`
 	AllowUnsafe  bool          `help:"Allow destructive changes (DROP TABLE, DROP COLUMN, etc.)" name:"allow-unsafe"`
-	Override     string        `help:"Reason to ask a freeze approver to let this change through a freeze" name:"override"`
-	Force        bool          `help:"Force acquire lock (breaks existing lock from another owner)"`
+	Override     string        `help:"Why this change can't wait. It lets the change through a freeze, or asks a freeze approver to, as the server's override policy says" name:"override"`
+	Force        bool          `help:"Force acquire lock (breaks existing lock from another owner, after asking you to confirm unless -y is given)"`
 	Yield        bool          `help:"Release the lock once the apply has finished (kept while it is still running or stopped)"`
 	NoLock       bool          `help:"Don't hold a database lock during the operation" name:"no-lock"`
 	Output       OutputFormat  `short:"o" help:"Output format" default:"interactive" enum:"interactive,log,json"`
@@ -45,6 +45,10 @@ type ApplyCmd struct {
 
 // Run executes the apply command.
 func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
+	// Read from the format the operator chose, before the watch resolves it
+	// for the terminal, so redirecting output never changes the deploy.
+	deferDeploy := reviewsDeploy(cmd.DeferDeploy, cmd.Watch, cmd.Output)
+	cmd.Output = cmd.Output.forTerminal(watchTerminal())
 	if cmd.NoLock && cmd.Force {
 		return fmt.Errorf("--force requires locking to break an existing lock; remove --no-lock to use it")
 	}
@@ -56,6 +60,14 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 	cfg, err := LoadCLIConfig(cmd.SchemaDir)
 	if err != nil {
 		return err
+	}
+
+	fromProject, err := g.applyProjectProfile(cfg)
+	if err != nil {
+		return err
+	}
+	if fromProject && cmd.Output != OutputFormatJSON {
+		writeProjectProfile(os.Stdout, g.Profile)
 	}
 
 	ep, err := resolveEndpoint(g.Endpoint, g.Profile)
@@ -73,7 +85,7 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 	// deployment alone: members of a targets list share one deployment, and one
 	// running on another deployment does not conflict with it.
 	if cmd.Target == "" {
-		if err := cmd.refuseActiveSchemaChange(cfg.Database, func() (*client.ActiveSchemaChange, error) {
+		if err := refuseActiveSchemaChange(cfg.Database, cmd.Environment, cmd.Output != OutputFormatJSON, func() (*client.ActiveSchemaChange, error) {
 			return client.CheckActiveSchemaChange(ep, cfg.Database, cmd.Environment)
 		}); err != nil {
 			return err
@@ -116,11 +128,7 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 
 	// Check for errors
 	if len(planResult.Errors) > 0 {
-		fmt.Println("Errors:")
-		for _, e := range planResult.Errors {
-			fmt.Printf("  - %s\n", e)
-		}
-		return fmt.Errorf("plan has errors")
+		return planErrorsRefusal("plan", planResult.Errors, cmd.Output)
 	}
 
 	// An apply runs on every member of a rollout, and one the server could
@@ -169,7 +177,7 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 	// A targeted apply's preflight: the plan has resolved its member, and has
 	// work that would conflict with a schema change on that deployment.
 	if cmd.Target != "" {
-		if err := cmd.refuseActiveSchemaChange(cfg.Database, func() (*client.ActiveSchemaChange, error) {
+		if err := refuseActiveSchemaChange(cfg.Database, cmd.Environment, cmd.Output != OutputFormatJSON, func() (*client.ActiveSchemaChange, error) {
 			return client.CheckActiveSchemaChangeOnDeployment(ep, cfg.Database, cmd.Environment, planResult.Deployment)
 		}); err != nil {
 			return err
@@ -181,7 +189,7 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 	// unsafe opt-in makes it executable. It is checked before the member
 	// refusals, whose remedy is a rerun of the rollout that this verdict would
 	// refuse after those members had already changed.
-	if err := blockedPlanError("apply", planResult); err != nil {
+	if err := blockedPlanError("apply", planResult, cmd.Output != OutputFormatJSON); err != nil {
 		if cmd.Output != OutputFormatJSON {
 			// The refused statement is shown before the refusal, since the
 			// remedy, whichever the reason names, starts with reading it.
@@ -209,8 +217,13 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 
 	// Check for unsafe changes
 	if len(planResult.RolloutUnsafeChanges()) > 0 && !cmd.AllowUnsafe {
-		return blockUnsafeApply(planResult, cfg.Database, cmd.Environment, cfg.SchemaDir, cmd.Target, cmd.Output)
+		return blockUnsafeApply(planResult, cfg.Database, cmd.Environment, cfg.SchemaDir, cmd.Target, cmd.Override, cmd.Output)
 	}
+
+	// lockBefore is the lock this command saw held before it sent the
+	// acquire, which tells a lock it took apart from one its owner already
+	// held when the acquire gets no answer.
+	var lockBefore *client.LockInfo
 
 	// Check lock availability before showing plan (unless --force will break it anyway or --no-lock skips locking)
 	if !cmd.NoLock && !cmd.Force {
@@ -234,6 +247,33 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 			})
 			return fmt.Errorf("database is locked")
 		}
+		lockBefore = existingLock
+	}
+
+	// takeover is the lock another owner held when --force looked, before the
+	// plan and the prompt. The prompt names it and its answer covers only it.
+	// It stays nil under -y, which asks nothing, and when no other owner holds
+	// the lock.
+	var takeover *client.LockInfo
+	if cmd.Force && !cmd.AutoApprove {
+		var held *client.LockInfo
+		err := withLoading("Checking database lock...", cmd.Output != OutputFormatJSON, func() error {
+			var lockErr error
+			held, lockErr = client.GetLock(ep, cfg.Database, cfg.Type)
+			return lockErr
+		})
+		if err != nil {
+			return fmt.Errorf("check lock: %w", err)
+		}
+		if heldByAnotherOwner(held, owner) {
+			if !stdinIsTerminal() {
+				return errLockTakeoverNeedsApproval(cfg.Database, cfg.Type, held, "nothing was applied", "take it over")
+			}
+			if held.ID < 1 {
+				return errLockTakeoverUnidentified(cfg.Database, cfg.Type, held, "nothing was applied", "take it over")
+			}
+			takeover = held
+		}
 	}
 
 	// Step 2: Show the plan
@@ -250,10 +290,12 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 
 	// Step 3: Prompt for confirmation (unless auto-approve)
 	if !cmd.AutoApprove {
-		confirmed, err := confirmAction(
-			"\nDo you want to apply these changes? Only 'yes' will be accepted: ",
-			"\nApply cancelled.",
-		)
+		prompt, cancelMsg := templates.ApplyPrompt, "\nApply cancelled."
+		if takeover != nil {
+			templates.WriteLockTakeoverWarning(lockHolderData(cfg.Database, cfg.Type, takeover), templates.ApplyTakeoverConsequence)
+			prompt, cancelMsg = templates.ApplyTakeoverPrompt, "\nApply cancelled. The lock was not changed."
+		}
+		confirmed, err := confirmAction(prompt, cancelMsg)
 		if err != nil {
 			return err
 		}
@@ -274,6 +316,11 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 	// finding it already held under this owner, so only a lock this command
 	// took is released when its apply is never submitted.
 	var lockCreated bool
+	// lockID is the lock row the acquire reported, which every release this
+	// command sends names, so it never removes a lock it did not take or one
+	// an apply still runs under. It is zero from a server that does not
+	// report it.
+	var lockID int64
 	if !cmd.NoLock {
 		// If --force, break any existing lock first
 		if cmd.Force {
@@ -286,20 +333,31 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 			if err != nil {
 				return fmt.Errorf("check existing lock: %w", err)
 			}
-			if existingLock != nil && existingLock.Owner != owner {
-				if err := withLoading("Releasing database lock...", cmd.Output != OutputFormatJSON, func() error {
-					return client.ForceReleaseLock(ep, cfg.Database, cfg.Type)
-				}); err != nil {
+			if heldByAnotherOwner(existingLock, owner) {
+				// The operator confirmed the lock shown at the prompt. A
+				// different lock now is one they were never shown.
+				if !cmd.AutoApprove && !sameLockHeld(takeover, existingLock) {
+					return errLockChangedSincePrompt(cfg.Database, cfg.Type, existingLock)
+				}
+				err := withLoading("Releasing database lock...", cmd.Output != OutputFormatJSON, func() error {
+					return client.ForceReleaseLock(ep, cfg.Database, cfg.Type, existingLock.ID)
+				})
+				if errors.Is(err, client.ErrLockReplaced) {
+					return errLockReplacedSinceChecked(ep, cfg.Database, cfg.Type, "nothing was applied", cmd.Output != OutputFormatJSON, err)
+				}
+				if err != nil {
 					return fmt.Errorf("force release lock: %w", err)
 				}
 				templates.WriteLockForceReleased(cfg.Database, cfg.Type, existingLock.Owner)
+				existingLock = nil
 			}
+			lockBefore = existingLock
 		}
 
 		// Acquire the lock
 		err = withLoading("Acquiring database lock...", cmd.Output != OutputFormatJSON, func() error {
-			var lockErr error
-			_, lockCreated, lockErr = client.AcquireLock(ep, cfg.Database, cfg.Type, owner, cmd.Repository, cmd.PullRequest)
+			acquired, created, lockErr := client.AcquireLock(ep, cfg.Database, cfg.Type, owner, cmd.Repository, cmd.PullRequest)
+			lockCreated, lockID = created, acquiredLockID(acquired)
 			return lockErr
 		})
 		if errors.Is(err, client.ErrLockHeld) {
@@ -323,6 +381,9 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 			})
 			return fmt.Errorf("database is locked")
 		}
+		if client.ServerMayHaveActed(err) {
+			return reportUnansweredLockAcquire(ep, cfg.Database, cfg.Type, owner, lockBefore, cmd.Output != OutputFormatJSON, err)
+		}
 		if err != nil {
 			return fmt.Errorf("acquire lock: %w", err)
 		}
@@ -339,19 +400,19 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 	// what each runs. Members the server listed as refused were turned away
 	// before the prompt; a member whose own plan apply creation refuses
 	// without having listed it is refused by POST /api/apply instead.
-	applyID, err := applyAndWatch(ctx, ep, planResult, true, cfg.Database, cmd.Environment, owner, cmd.Override, "apply", cmd.DeferCutover, cmd.DeferDeploy, cmd.SkipRevert, cmd.AllowUnsafe, cmd.Branch, cmd.Watch, cmd.Output, cmd.LogHeartbeat)
+	applyID, err := applyAndWatch(ctx, ep, planResult, true, cfg.Database, cmd.Environment, owner, cmd.Override, "apply", cmd.DeferCutover, deferDeploy, cmd.SkipRevert, cmd.AllowUnsafe, cmd.Branch, cmd.Watch, cmd.Output, cmd.LogHeartbeat)
 	if err != nil {
 		if lockCreated && neverSubmitted(err) {
-			return releaseUnsubmittedLock(ep, cfg.Database, cfg.Type, owner, err)
+			return releaseUnsubmittedLock(ep, cfg.Database, cfg.Type, owner, lockID, err)
 		}
 		if cmd.Yield && !cmd.NoLock && applyID != "" {
-			return errors.Join(err, yieldLock(ep, cfg.Database, cfg.Type, owner, cmd.Environment, applyID))
+			return errors.Join(err, yieldLock(ep, cfg.Database, cfg.Type, owner, cmd.Environment, applyID, lockID))
 		}
 		return err
 	}
 
 	if cmd.Yield && !cmd.NoLock {
-		return yieldLock(ep, cfg.Database, cfg.Type, owner, cmd.Environment, applyID)
+		return yieldLock(ep, cfg.Database, cfg.Type, owner, cmd.Environment, applyID, lockID)
 	}
 
 	return nil
@@ -395,7 +456,14 @@ func childWorkSettled(progress *apitypes.ProgressResponse) bool {
 // command got here: an unwatched apply, a stopped one, and a watch the operator
 // left all return without the apply having finished. Anything that is not a
 // settled state keeps the lock and says how to release it later.
-func yieldLock(ep, database, dbType, owner, environment, applyID string) error {
+//
+// The release names the lock row the acquire reported (lockID), and the
+// server releases it only while no apply that can still change runs under it.
+// This command's own apply has settled by then, so the condition keeps the
+// lock only for an apply another command of the same owner started under the
+// same row, and a row taken again since is left alone. A server that reported
+// no row ID leaves no safe release, so the lock is kept.
+func yieldLock(ep, database, dbType, owner, environment, applyID string, lockID int64) error {
 	if applyID == "" {
 		templates.WriteLockKept(database, dbType, "the server returned no apply ID to check")
 		return fmt.Errorf("release lock for %s: the server returned no apply ID", database)
@@ -409,12 +477,45 @@ func yieldLock(ep, database, dbType, owner, environment, applyID string) error {
 		templates.WriteLockKept(database, dbType, lockKeptReason(applyID, environment, progress))
 		return nil
 	}
-	if err := client.ReleaseLock(ep, database, dbType, owner); err != nil {
+	if lockID == 0 {
+		templates.WriteLockKeptWithoutID(database, dbType)
+		return nil
+	}
+	err = client.ReleaseLockIfUnused(ep, database, dbType, owner, lockID)
+	if inUse, ok := errors.AsType[*client.LockInUseError](err); ok {
+		templates.WriteLockInUse(database, dbType, inUse.Holder.ApplyID, inUse.Holder.State, inUse.Holder.Environment)
+		return nil
+	}
+	if errors.Is(err, client.ErrLockReplaced) {
+		templates.WriteLockReplaced(database, dbType)
+		return nil
+	}
+	// Someone else released the lock, or it is held under another owner now:
+	// either way this command has nothing to release, and the apply it ran
+	// settled, so this is not a failure.
+	if errors.Is(err, client.ErrLockNotFound) {
+		templates.WriteUnsubmittedLockAlreadyReleased(database, dbType)
+		return nil
+	}
+	if errors.Is(err, client.ErrLockNotOwned) {
+		templates.WriteLockHeldByAnotherOwner(database, dbType)
+		return nil
+	}
+	if err != nil {
 		templates.WriteLockKept(database, dbType, fmt.Sprintf("the server did not release it (%v)", err))
 		return fmt.Errorf("release lock for %s: %w", database, err)
 	}
 	templates.WriteLockReleased(database, dbType)
 	return nil
+}
+
+// acquiredLockID returns the lock row ID a lock acquire reported, or zero
+// when it reported no lock or a server too old to report the ID answered.
+func acquiredLockID(lock *client.LockInfo) int64 {
+	if lock == nil {
+		return 0
+	}
+	return lock.ID
 }
 
 // lockKeptReason says why --yield kept the lock for an apply that
@@ -445,7 +546,8 @@ func lockKeptReason(applyID, environment string, progress *apitypes.ProgressResp
 // Three modes are available:
 //
 //   - interactive (default): Full-screen TUI with progress bars, spinners, and
-//     keyboard controls (stop, cutover). Requires a TTY. Provides a
+//     keyboard controls (stop, cutover). Requires a TTY; without one on
+//     stdin and stdout, the command uses log instead. Provides a
 //     rich, real-time view of progress. Best when a human is watching — local
 //     development, production operations, etc.
 //
@@ -474,6 +576,47 @@ const (
 	OutputFormatJSON        OutputFormat = "json"
 )
 
+// interactive reports whether the format opens the interactive watcher. Every
+// format other than log and json does, including the empty format of a
+// command built without its flag default, so the watcher and the options sent
+// with the apply read a format the same way.
+func (f OutputFormat) interactive() bool {
+	return f != OutputFormatLog && f != OutputFormatJSON
+}
+
+// watchTerminal reports whether a person is at a terminal to drive the
+// interactive watcher, which reads keys from stdin and redraws stdout. It is
+// a variable that tests can stand in for.
+var watchTerminal = func() bool { return ui.IsTerminal(os.Stdin) && ui.IsTerminal(os.Stdout) }
+
+// forTerminal is the format a command follows progress in. The interactive
+// watcher needs a terminal on stdin and stdout, so without one, as under an
+// agent, in CI, or with output sent to a file, progress follows as log lines,
+// as -o log does, rather than failing once the change has started.
+func (f OutputFormat) forTerminal(hasTerminal bool) OutputFormat {
+	if f.interactive() && !hasTerminal {
+		return OutputFormatLog
+	}
+	return f
+}
+
+// reviewsDeploy reports whether a PlanetScale apply holds its deploy request
+// for review: when the operator asks with --defer-deploy, or watches in the
+// interactive watcher, which shows the deploy request and deploys on a key.
+// It reads the format the operator chose, not the one the watch falls back to
+// without a terminal, so a redirected stdout still holds the deploy for
+// review. Deploying without review is an explicit choice: -o log, -o json, or
+// --no-watch.
+func reviewsDeploy(deferDeploy, watch bool, chosen OutputFormat) bool {
+	return deferDeploy || (watch && chosen.interactive())
+}
+
+// followControlledApply follows the apply a control command acted on: in the
+// interactive watcher at a terminal, or as log lines without one.
+func followControlledApply(ctx context.Context, endpoint, applyID, environment string) error {
+	return WatchApplyProgressWithFormat(ctx, endpoint, applyID, environment, true, OutputFormatInteractive.forTerminal(watchTerminal()), 0)
+}
+
 // WatchApplyProgressWithFormat polls the progress API by apply ID with the
 // specified output format. logHeartbeat controls the interval between progress
 // heartbeats in log mode (0 = default 10s).
@@ -490,7 +633,7 @@ func WatchApplyProgressWithFormat(ctx context.Context, endpoint, applyID, enviro
 	}
 
 	// Interactive format: use Bubbletea TUI
-	return watchApplyProgressByApplyIDWithEnvironment(endpoint, applyID, environment, allowControlActions)
+	return watchControlledApply(endpoint, applyID, environment, allowControlActions)
 }
 
 // WatchApplyProgressAfterCutover polls the progress API after cutover has been triggered.
@@ -569,97 +712,77 @@ func finishAfterCutover(result *apitypes.ProgressResponse, tables []*apitypes.Ta
 	}
 }
 
-// refuseActiveSchemaChange runs the active schema change preflight and
-// refuses the apply, with guidance for the schema change already in progress,
-// when check reports one. A preflight that fails is not a refusal: the apply is
-// still guarded server-side.
-func (cmd *ApplyCmd) refuseActiveSchemaChange(database string, check func() (*client.ActiveSchemaChange, error)) error {
-	var active *client.ActiveSchemaChange
-	err := withLoading("Checking active schema changes...", cmd.Output != OutputFormatJSON, func() error {
-		var checkErr error
-		active, checkErr = check()
-		return checkErr
-	})
-	if err != nil || active == nil || active.State == "" {
-		return nil
-	}
-	var stateMsg string
-	switch {
-	case state.IsState(active.State, state.Apply.Pending):
-		stateMsg = "A schema change is queued and has not started yet."
-	case state.IsState(active.State, state.Apply.WaitingForDeploy):
-		stateMsg = "A schema change is waiting for deploy."
-	case state.IsState(active.State, state.Apply.WaitingForCutover):
-		stateMsg = "A schema change is waiting for cutover."
-	case state.IsRunningApplyState(active.State):
-		stateMsg = "A schema change is already running."
-	case state.IsState(active.State, state.Apply.CuttingOver):
-		stateMsg = "A schema change is currently cutting over."
-	}
-	if stateMsg == "" {
-		return nil
-	}
-	fmt.Println()
-	fmt.Println("⏳ Schema Change In Progress")
-	fmt.Println()
-	fmt.Printf("Database: %s\n", database)
-	fmt.Printf("Environment: %s\n", cmd.Environment)
-	fmt.Println()
-	fmt.Println(stateMsg)
-	fmt.Println()
-	if state.IsState(active.State, state.Apply.WaitingForDeploy, state.Apply.WaitingForCutover) {
-		fmt.Printf("To trigger cutover:  %s\n", templates.ControlCommand("cutover", active.ApplyID, cmd.Environment))
-	}
-	fmt.Printf("To watch and manage: %s\n", cliname.Command("status", active.ApplyID))
-	return fmt.Errorf("schema change already in progress")
-}
-
 // blockUnsafeApply displays the plan and an error when unsafe changes are detected without --allow-unsafe.
 // A plan narrowed to one rollout member keeps its target in the retry command,
 // so following the advice re-runs the change on that member and not across the
 // whole rollout.
 //
+// A freeze in effect would refuse that retry next, so the retry also carries
+// --override: the operator's own reason when this command gave one, or a
+// placeholder the server refuses until it is replaced with a real reason.
+//
 // JSON output prints neither the plan nor the warning, so the error itself
-// names each unsafe change and the command that permits them.
-func blockUnsafeApply(planResult *apitypes.PlanResponse, database, environment, schemaDir, target string, output OutputFormat) error {
+// names each unsafe change and the command that permits them, and, when the
+// retry carries the --override placeholder, the freezes it is for.
+func blockUnsafeApply(planResult *apitypes.PlanResponse, database, environment, schemaDir, target, override string, output OutputFormat) error {
 	unsafeChanges := planResult.RolloutUnsafeChanges()
 	retry := []string{"apply", "-s", initShellArg(schemaDir), "-e", initShellArg(environment)}
 	if target != "" {
 		retry = append(retry, "--target", initShellArg(target))
 	}
 	retry = append(retry, "--allow-unsafe")
+	switch {
+	case override != "":
+		retry = append(retry, "--override", initShellArg(override))
+	case anyFreezeInEffect(planResult.Freezes):
+		retry = append(retry, "--override", overrideReasonPlaceholder)
+	}
 	if output == OutputFormatJSON {
-		return errors.New(templates.UnsafeChangesBlockedSummary(unsafeChanges, retry))
+		summary := templates.UnsafeChangesBlockedSummary(unsafeChanges, retry)
+		if override == "" && anyFreezeInEffect(planResult.Freezes) {
+			summary += "; " + templates.FrozenRetrySummary(environment, planResult.Freezes)
+		}
+		return errors.New(summary)
 	}
 
-	// First show the plan so user can see what changes are proposed
+	// First show the plan so user can see what changes are proposed, and
+	// the freezes that would refuse the apply too, so allowing the unsafe
+	// changes is not followed by a second refusal the operator never saw.
 	OutputPlanResult(planResult, database, environment, schemaDir, true)
 	writeNarrowedTo(planResult)
+	writePlanFreezes(environment, planResult)
 
 	// Then show the unsafe changes warning
 	templates.WriteUnsafeChangesBlocked(unsafeChanges, retry)
 	return ErrSilent
 }
 
+// overrideReasonPlaceholder is the reason a suggested command carries in its
+// --override, already quoted for the shell. The server refuses a reason
+// still in angle brackets, so a command pasted unedited never overrides a
+// freeze.
+const overrideReasonPlaceholder = `"<why it can't wait>"`
+
+// anyFreezeInEffect reports whether one of freezes blocks changes now.
+func anyFreezeInEffect(freezes []apitypes.Freeze) bool {
+	return slices.ContainsFunc(freezes, func(f apitypes.Freeze) bool { return f.InEffect })
+}
+
 // blockedPlanError returns the refusal for a plan carrying a blocked
-// execution verdict, or nil when it carries none. It names the plan, the
-// first blocked table, and the engine's reason, which says what has to change:
-// the statement, the target's provisioning, or the server's policy. A reason
-// with several independent causes lists each on its own line, so an operator
-// fixing the first is not surprised by the second on the next attempt.
-func blockedPlanError(command string, plan *apitypes.PlanResponse) error {
-	change := plan.FirstBlockedChange()
-	if change == nil {
+// execution verdict, or nil when it carries none. When the output has just
+// listed the refused changes with their reasons, it counts them and points
+// there rather than repeat the first. Otherwise (JSON output) it lists every
+// refused table with its engine's reason, since it is all the reader sees.
+func blockedPlanError(command string, plan *apitypes.PlanResponse, listed bool) error {
+	changes := templates.BlockedChangeNotices(plan)
+	if len(changes) == 0 {
 		return nil
 	}
-	reason := change.ModeReason
-	if strings.TrimSpace(reason) == "" {
-		reason = "the engine refuses this statement"
+	refused := fmt.Sprintf("%s refused: %s the engine refuses to execute", command, templates.BlockedChangeCount(changes))
+	if listed {
+		return fmt.Errorf("%s (listed above)", refused)
 	}
-	if causes := engine.BlockedCauses(reason); len(causes) > 1 {
-		return fmt.Errorf("%s blocked: plan %s contains a blocked change for table %q:\n- %s", command, plan.PlanID, change.TableName, strings.Join(causes, "\n- "))
-	}
-	return fmt.Errorf("%s blocked: plan %s contains a blocked change for table %q: %s", command, plan.PlanID, change.TableName, reason)
+	return fmt.Errorf("%s:\n%s", refused, strings.Join(templates.BlockedChangeLines(changes), "\n"))
 }
 
 // rolloutAttentionSummary names each rollout member that needs attention with
@@ -1046,8 +1169,9 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 		if globalNorm != lastGlobalState {
 			// Emit global state changes that aren't covered by per-table events
 			switch {
-			case state.IsState(curState, state.Apply.WaitingForDeploy) && lastGlobalState != "":
-				log.emit("msg", "Deploy request ready — waiting for deploy")
+			case state.IsState(curState, state.Apply.WaitingForDeploy):
+				log.emit("msg", fmt.Sprintf("Deploy request ready — review it, then run '%s' to deploy",
+					templates.ControlCommand("start", poller.applyID, poller.environment)))
 			case state.IsState(curState, state.Apply.WaitingForCutover) && lastGlobalState != "":
 				log.emit("msg", "Waiting for cutover")
 			case state.IsState(curState, state.Apply.Recovering) && lastGlobalState != "":

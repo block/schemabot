@@ -15,13 +15,13 @@ import (
 
 // A schema file comparison runs on the environment's primary deployment
 // only, the one its plans run on, and hands that deployment all four
-// versions of the file. Its verdict passes through; a comparison that fails
+// versions of the file and the namespace the plan runs it in. Its verdict passes through; a comparison that fails
 // proves nothing, so it returns same=false with an error that names the
 // deployment. Each comparison is bounded by the Service's deadline, and a
 // caller's shorter deadline is kept.
 func TestServiceCompareSchemaFileChange(t *testing.T) {
 	compare := func(ctx context.Context, svc *Service) (bool, string, error) {
-		return svc.CompareSchemaFileChange(ctx, "testapp", "production",
+		return svc.CompareSchemaFileChange(ctx, "testapp", "production", "app",
 			"approved base", "approved", "head base", "head")
 	}
 
@@ -39,6 +39,7 @@ func TestServiceCompareSchemaFileChange(t *testing.T) {
 		assert.Equal(t, storage.DatabaseTypeMySQL, req.GetType())
 		assert.Equal(t, "production", req.GetEnvironment())
 		assert.Equal(t, "testapp", req.GetTarget())
+		assert.Equal(t, "app", req.GetNamespace())
 		assert.Equal(t, [4]string{"approved base", "approved", "head base", "head"},
 			[4]string{req.GetApprovedBase(), req.GetApproved(), req.GetHeadBase(), req.GetHead()})
 		assert.Empty(t, us.compareReqs, "a deployment other than the primary is never asked")
@@ -64,7 +65,7 @@ func TestServiceCompareSchemaFileChange(t *testing.T) {
 	t.Run("a database with no target is never compared", func(t *testing.T) {
 		eu := &mockTernClient{compareResp: &ternv1.CompareSchemaFileChangeResponse{Same: true}}
 		same, _, err := twoDeploymentService(t, eu, &mockTernClient{}).CompareSchemaFileChange(t.Context(),
-			"unknown", "production", "approved base", "approved", "head base", "head")
+			"unknown", "production", "app", "approved base", "approved", "head base", "head")
 		require.ErrorContains(t, err, `resolve target for database "unknown"`)
 		assert.False(t, same)
 		assert.Empty(t, eu.compareReqs)

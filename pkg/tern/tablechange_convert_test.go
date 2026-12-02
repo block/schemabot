@@ -135,3 +135,42 @@ func TestTableChangeConversionsPreserveMetadata(t *testing.T) {
 	stored.Metadata["postgres_reviewed_drop"] = "changed"
 	assert.Equal(t, want, engineChange.Metadata, "conversion must copy the map, not share it")
 }
+
+// The engine's catalog-only proof reaches storage directly and over the
+// proto, so a stored plan labels the same changes a fresh one does.
+func TestTableChangeConversionsPreserveCatalogOnly(t *testing.T) {
+	engineChange := engine.TableChange{
+		Table:       "orders",
+		DDL:         "ALTER TABLE public.orders ALTER COLUMN note SET DEFAULT ''",
+		Operation:   ddl.StatementAlterTable,
+		CatalogOnly: true,
+	}
+	protoChange := protoTableChangeFromEngine(engineChange, "public")
+	assert.True(t, protoChange.CatalogOnly, "to proto")
+	for name, stored := range map[string]storage.TableChange{
+		"from engine": storageTableChangeFromEngine(engineChange, "public"),
+		"from proto":  StorageTableChangeFromProto(protoChange, "public", protoChange.TableName, protoChange.Ddl, "alter"),
+	} {
+		assert.True(t, stored.CatalogOnly, name)
+	}
+}
+
+// The engine's notes reach storage directly and over the proto, so a stored
+// plan shows the same notes a fresh one does.
+func TestTableChangeConversionsPreserveNotes(t *testing.T) {
+	notes := []string{"rebuilds invalid index"}
+	engineChange := engine.TableChange{
+		Table:     "events",
+		DDL:       "CREATE INDEX CONCURRENTLY events_name_idx ON public.events (name)",
+		Operation: ddl.StatementCreateIndex,
+		Notes:     notes,
+	}
+	protoChange := protoTableChangeFromEngine(engineChange, "public")
+	assert.Equal(t, notes, protoChange.Notes, "to proto")
+	for name, stored := range map[string]storage.TableChange{
+		"from engine": storageTableChangeFromEngine(engineChange, "public"),
+		"from proto":  StorageTableChangeFromProto(protoChange, "public", protoChange.TableName, protoChange.Ddl, "create_index"),
+	} {
+		assert.Equal(t, notes, stored.Notes, name)
+	}
+}

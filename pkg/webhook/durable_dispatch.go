@@ -16,6 +16,8 @@ import (
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/metrics"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/webhook/action"
+	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
 const (
@@ -47,14 +49,28 @@ const (
 	// already passed, so the retry waits a moment instead of firing at once.
 	quotaReserveRetryFloor = 10 * time.Second
 
-	// quotaReserveUnchargedWindow is how long after a delivery is received
-	// the quota reserve's refusals cost it no attempt. Within the window a
-	// refused delivery waits for the quota to reset and keeps its retry
-	// budget. After it, the delivery still waits for the reset but each
-	// refusal spends an attempt, so a delivery the reserve refuses at every
-	// reset goes terminal once its attempts run out instead of being
-	// rescheduled forever.
-	quotaReserveUnchargedWindow = 3 * time.Hour
+	// unchargedRefusalWindow is how long after a delivery is received
+	// the quota reserve's refusals, and GitHub's primary rate limit, cost it
+	// no attempt. Within the window a refused delivery waits for the quota to
+	// reset and keeps its retry budget. After it, the delivery still waits for
+	// the reset but each refusal spends an attempt, so a delivery that is
+	// refused at every reset goes terminal once its attempts run out instead
+	// of being rescheduled forever.
+	unchargedRefusalWindow = 3 * time.Hour
+
+	// primaryRateLimitRetryJitter is the most a delivery that waited out a
+	// primary rate limit adds to the reset time before it retries. Every
+	// delivery the limit refused for an installation waits for the same reset,
+	// so the extra spreads them out, and it keeps a retry from landing on a
+	// reset that GitHub's clock has not reached yet.
+	primaryRateLimitRetryJitter = 30 * time.Second
+
+	// quotaReserveRetryJitter is the most a delivery the GitHub quota reserve
+	// refused adds to the reset time before it retries. Every delivery the
+	// reserve refused for an installation waits for the same reset, so without
+	// the extra they would all replay their reads in the same second and drain
+	// the fresh quota down to the reserve again.
+	quotaReserveRetryJitter = time.Minute
 )
 
 // durableWebhookRetryDelay returns how long to wait before retrying a delivery
@@ -344,7 +360,11 @@ func (h *Handler) durableWebhookClaimsSnapshot() [][]any {
 func (h *Handler) driveClaimedDurableWebhook(ctx context.Context, driverID int, store storage.WebhookEventStore, event *storage.WebhookEvent) {
 	claimedAt := time.Now()
 	appName := h.metricAppForRepo(event.Repository)
-	metrics.RecordWebhookEvent(ctx, appName, event.Event, event.Action, event.Repository, "durable_dispatch_started")
+	// A closed pull request is queued before the repository allowlist check,
+	// and a repository can leave the config while its rows wait, so the row's
+	// repository may be one this deployment no longer manages.
+	metricRepo := h.metricRepo(event.Repository)
+	metrics.RecordWebhookEvent(ctx, appName, event.Event, event.Action, metricRepo, "durable_dispatch_started")
 	if event.Attempts == 1 {
 		// Only the first claim measures inbox wait: started_at pins to the
 		// first claim, and a retry claim's wait is the retry window, not
@@ -363,7 +383,7 @@ func (h *Handler) driveClaimedDurableWebhook(ctx context.Context, driverID int, 
 			// receipt — the pre-deferral behavior, never a bogus epoch lag.
 			lagSince = event.ReceivedAt
 		}
-		metrics.RecordWebhookInboxDispatchLag(ctx, appName, event.Event, event.Repository, time.Since(lagSince))
+		metrics.RecordWebhookInboxDispatchLag(ctx, appName, event.Event, metricRepo, time.Since(lagSince))
 	}
 
 	if event.Event == "pull_request" && isAutoPlannablePullRequestAction(event.Action) {
@@ -373,6 +393,14 @@ func (h *Handler) driveClaimedDurableWebhook(ctx context.Context, driverID int, 
 	}
 
 	runCtx, cancelRun := context.WithCancel(ctx)
+	// Whether a quota reserve refusal is retried without spending an attempt
+	// is decided once, at the claim. The check's wording and the driver's
+	// disposition of a refusal both read this value, so a run that outlasts
+	// the uncharged window still does what the check told the author.
+	refusalUncharged := refusalIsUncharged(event, claimedAt)
+	if quotaReserveRefusalIsRetried(event, refusalUncharged) {
+		runCtx = withDurableRetryAtQuotaReset(runCtx)
+	}
 	stopHeartbeat := h.startDurableWebhookHeartbeat(runCtx, driverID, event, cancelRun)
 	process := h.processDurableWebhookEvent
 	if h.durableWebhookProcessOverride != nil {
@@ -419,6 +447,10 @@ func (h *Handler) driveClaimedDurableWebhook(ctx context.Context, driverID int, 
 				"repo", event.Repository, "pr", event.PullRequest)
 			return
 		}
+		if errors.Is(processErr, errAutoPlanHeadMoved) {
+			h.supersedeHeadMovedDelivery(finishCtx, driverID, store, event, appName, recordOutcome)
+			return
+		}
 		var markErr error
 		var outcome string
 		var failureReason metrics.WebhookFailureReason
@@ -427,6 +459,16 @@ func (h *Handler) driveClaimedDurableWebhook(ctx context.Context, driverID int, 
 		var retryAt time.Time
 		var refusal *ghclient.QuotaReservedError
 		refusedByQuotaReserve := retry && errors.As(processErr, &refusal)
+		var rateLimitResetAt time.Time
+		rateLimited := false
+		if retry && !refusedByQuotaReserve {
+			rateLimitResetAt, rateLimited = ghclient.PrimaryRateLimitResetAt(processErr)
+		}
+		resetWaitedOut := rateLimited && primaryRateLimitResetWaitedOut(event, rateLimitResetAt, now)
+		jitter := durableWebhookRetryJitter
+		if h.durableWebhookRetryJitterOverride != nil {
+			jitter = h.durableWebhookRetryJitterOverride
+		}
 		switch {
 		case !retry:
 			failureReason = durableFailureReason(processErr)
@@ -443,26 +485,34 @@ func (h *Handler) driveClaimedDurableWebhook(ctx context.Context, driverID int, 
 			// head push or a re-run of the failing SchemaBot check.
 			markErr = store.MarkFailedPermanent(finishCtx, event.ID, event.LeaseToken, processErr.Error())
 			outcome = "failed_permanent"
-		case refusedByQuotaReserve && quotaReserveRefusalIsUncharged(event, now):
+		case refusedByQuotaReserve && refusalUncharged:
 			// Every retry before the reset would be refused the same way, so
 			// the delivery waits for the reset, and the wait costs no attempt.
-			retryAt = quotaReserveRetryAt(refusal.ResetAt, now)
+			retryAt = quotaReserveRetryAt(refusal.ResetAt, now, jitter)
 			markErr = store.MarkFailedUncharged(finishCtx, event.ID, event.LeaseToken, processErr.Error(), retryAt)
 			outcome = "quota_reserve_deferred"
+		case rateLimited && refusalIsUncharged(event, now):
+			// GitHub refuses every request of the exhausted resource until its
+			// reset, so a retry sooner would be refused the same way. The
+			// delivery waits for the reset and the wait costs no attempt.
+			retryAt = h.primaryRateLimitRetryAt(rateLimitResetAt, now, resetWaitedOut)
+			markErr = store.MarkFailedUncharged(finishCtx, event.ID, event.LeaseToken, processErr.Error(), retryAt)
+			outcome = "rate_limit_deferred"
 		case event.Attempts < maxDurableWebhookAttempts:
 			// event.Attempts already counts this claim, so the first failure
 			// waits the base delay and each later one waits twice as long,
 			// plus a random spread.
-			jitter := durableWebhookRetryJitter
-			if h.durableWebhookRetryJitterOverride != nil {
-				jitter = h.durableWebhookRetryJitterOverride
-			}
 			retryAt = now.Add(durableWebhookRetryWait(event.Attempts, jitter))
 			if refusedByQuotaReserve {
 				// Past the uncharged window the delivery still waits for the
 				// reset, but the refusal spends an attempt (see
-				// quotaReserveUnchargedWindow).
-				retryAt = quotaReserveRetryAt(refusal.ResetAt, now)
+				// unchargedRefusalWindow).
+				retryAt = quotaReserveRetryAt(refusal.ResetAt, now, jitter)
+			} else if rateLimited {
+				// Past the uncharged window the delivery still waits for the
+				// reset, but the rate limit spends an attempt (see
+				// unchargedRefusalWindow).
+				retryAt = h.primaryRateLimitRetryAt(rateLimitResetAt, now, resetWaitedOut)
 			}
 			markErr = store.MarkFailed(finishCtx, event.ID, event.LeaseToken, processErr.Error(), &retryAt)
 			outcome = "retrying"
@@ -495,7 +545,7 @@ func (h *Handler) driveClaimedDurableWebhook(ctx context.Context, driverID int, 
 		}
 		recordOutcome(outcome)
 		if outcome == "failed_permanent" {
-			metrics.RecordWebhookPermanentFailure(finishCtx, appName, event.Event, event.Action, event.Repository, failureReason)
+			metrics.RecordWebhookPermanentFailure(finishCtx, appName, event.Event, event.Action, metricRepo, failureReason)
 			origin := "organic"
 			if strings.HasPrefix(event.DeliveryID, storage.SynthesizedWebhookDeliveryIDPrefix) {
 				origin = "synthesized"
@@ -516,7 +566,7 @@ func (h *Handler) driveClaimedDurableWebhook(ctx context.Context, driverID int, 
 					deadLetterAttrs...)
 			}
 		} else {
-			metrics.RecordWebhookEvent(finishCtx, appName, event.Event, event.Action, event.Repository, "durable_dispatch_"+outcome)
+			metrics.RecordWebhookEvent(finishCtx, appName, event.Event, event.Action, metricRepo, "durable_dispatch_"+outcome)
 		}
 		if notifyTerminalCommand {
 			h.postDurableCommandTerminalComment(event, processErr)
@@ -524,10 +574,16 @@ func (h *Handler) driveClaimedDurableWebhook(ctx context.Context, driverID int, 
 		if refusedByQuotaReserve {
 			h.logQuotaReserveRetry(driverID, event, refusal, retryAt, outcome)
 		}
+		if rateLimited {
+			h.logPrimaryRateLimitRetry(driverID, event, rateLimitResetAt, retryAt, outcome)
+		}
+		if resetWaitedOut {
+			h.logPrimaryRateLimitClockSkew(driverID, event, rateLimitResetAt, now, retryAt, outcome)
+		}
 		// An uncharged refusal gave back the attempt its claim consumed, so
 		// log the count the row now holds, as logQuotaReserveRetry does.
 		attempts := event.Attempts
-		if outcome == "quota_reserve_deferred" {
+		if outcome == "quota_reserve_deferred" || outcome == "rate_limit_deferred" {
 			attempts--
 		}
 		recordedAttrs := []any{
@@ -570,10 +626,39 @@ func (h *Handler) driveClaimedDurableWebhook(ctx context.Context, driverID int, 
 		return
 	}
 	recordOutcome("completed")
-	metrics.RecordWebhookEvent(finishCtx, appName, event.Event, event.Action, event.Repository, "durable_dispatch_completed")
+	metrics.RecordWebhookEvent(finishCtx, appName, event.Event, event.Action, metricRepo, "durable_dispatch_completed")
 	h.logger.Info("durable webhook driver completed delivery",
 		"driver", driverID, "delivery_id", event.DeliveryID, "event", event.Event,
 		"action", event.Action, "repo", event.Repository, "pr", event.PullRequest)
+}
+
+// supersedeHeadMovedDelivery finishes an auto-plan delivery whose processing
+// found the PR's head had already moved past the delivery's head. The row ends
+// superseded rather than completed: a completed auto-plan row counts as
+// coverage for its head, and the retention purge reads a newer completed row
+// as proof that an older one is no longer needed. A delivery that arrived out
+// of order for an old head must not become that proof for the PR's real head.
+func (h *Handler) supersedeHeadMovedDelivery(ctx context.Context, driverID int, store storage.WebhookEventStore, event *storage.WebhookEvent, appName string, recordOutcome func(string)) {
+	if err := store.MarkSuperseded(ctx, event.ID, event.LeaseToken); err != nil {
+		if errors.Is(err, storage.ErrWebhookEventLeaseLost) || errors.Is(err, storage.ErrWebhookEventNotFound) {
+			recordOutcome("lease_lost")
+			h.logger.Warn("durable webhook driver lost the delivery lease before marking it superseded; another driver owns the delivery or the row is gone",
+				"driver", driverID, "delivery_id", event.DeliveryID, "event", event.Event,
+				"repo", event.Repository, "pr", event.PullRequest)
+			return
+		}
+		recordOutcome("finish_error")
+		h.logger.Error("durable webhook driver failed to mark delivery superseded; lease expiry will hand it to another driver",
+			"driver", driverID, "delivery_id", event.DeliveryID, "event", event.Event,
+			"repo", event.Repository, "pr", event.PullRequest, "head_sha", event.HeadSHA, "error", err)
+		return
+	}
+	recordOutcome("superseded")
+	metrics.RecordWebhookEvent(ctx, appName, event.Event, event.Action, event.Repository, "durable_dispatch_superseded")
+	h.logger.Info("durable webhook driver superseded auto-plan delivery because the pull request's head moved past it; the push that moved the head plans the new head",
+		"driver", driverID, "delivery_id", event.DeliveryID, "event", event.Event,
+		"action", event.Action, "repo", event.Repository, "pr", event.PullRequest,
+		"head_sha", event.HeadSHA)
 }
 
 // supersedeCoveredAutoPlan coalesces a freshly claimed auto-plannable
@@ -618,7 +703,7 @@ func (h *Handler) supersedeCoveredAutoPlan(ctx context.Context, driverID int, st
 		return false
 	}
 	metrics.RecordWebhookDispatchDuration(ctx, appName, event.Event, event.Repository, "superseded", time.Since(claimedAt))
-	metrics.RecordWebhookEvent(ctx, appName, event.Event, event.Action, event.Repository, "durable_dispatch_superseded")
+	metrics.RecordWebhookEvent(ctx, appName, event.Event, event.Action, h.metricRepo(event.Repository), "durable_dispatch_superseded")
 	h.logger.Info("durable webhook driver superseded stale auto-plan delivery; a newer delivery for the same pull request covers it",
 		"driver", driverID, "delivery_id", event.DeliveryID, "event", event.Event,
 		"action", event.Action, "repo", event.Repository, "pr", event.PullRequest,
@@ -707,14 +792,58 @@ func (h *Handler) postDurableCommandTerminalComment(event *storage.WebhookEvent,
 			"pr", event.PullRequest, "error", err)
 		return
 	}
-	// The answer carries the wrapped error chain rather than the gates'
-	// curated per-attempt messages. Those messages advise retrying — the
-	// wrong advice once the retry budget is exhausted — while the chain names
-	// what kept failing. postCommandError sanitizes before rendering
-	// (endpoint redaction, control stripping, escaping, clamping), so the
-	// chain is safe for PR markdown even when it carries transport detail.
-	h.postCommandError(repo, pr, installationID, result.Action, result.Environment, requestedBy,
-		"SchemaBot could not complete this command after retrying: "+processErr.Error())
+	commandName := durableTerminalCommandName(result)
+	// A quota reserve refusal's text carries the installation's remaining
+	// quota and reserve, which belong in the server log (the retry budget
+	// exhaustion is logged with it) and not on the PR. What the author needs
+	// is when the reads go out again.
+	if refusal, ok := errors.AsType[*ghclient.QuotaReservedError](processErr); ok {
+		h.postCommandError(repo, pr, installationID, commandName, result.Environment, requestedBy,
+			"SchemaBot could not complete this command because it is holding back its remaining GitHub API quota for check runs. "+
+				"Comment the command again after the quota resets at "+quotaResetTime(refusal.ResetAt)+".")
+		return
+	}
+	// A remote data plane that never answered is named by its deployment and
+	// target, which tell an operator which deployment to look at; its
+	// transport error is in the server log with the retry budget exhaustion.
+	if remoteErr, ok := errors.AsType[*api.RemoteDeploymentUnavailableError](processErr); ok {
+		service, healthy := remoteServiceName(remoteErr.Deployment, remoteErr.Target)
+		h.postCommandError(repo, pr, installationID, commandName, result.Environment, requestedBy,
+			"SchemaBot could not complete this command after retrying, because it could not reach the "+service+". "+
+				"Comment the command again once "+healthy+" is healthy; the SchemaBot server logs have the cause.")
+		return
+	}
+	// A rollback-confirm that had nothing to roll back but could not release
+	// the lock leaves applies on the database blocked, so the answer names the
+	// held lock and how to release it, as the synchronous path does.
+	if held, ok := errors.AsType[*rollbackConfirmLockHeldError](processErr); ok {
+		h.postComment(repo, pr, installationID,
+			templates.RenderRollbackAlreadyRolledBackLockHeld(held.database, held.environment, held.lockOwner, h.deploymentTenant()))
+		return
+	}
+	// A freeze approve whose approver teams could not be read on any attempt
+	// gets the answer the synchronous path gives, which names the check that
+	// failed, so an operator knows to look at the App's access to the teams.
+	if errors.Is(processErr, api.ErrPullRequestApproverUnchecked) {
+		h.postComment(repo, pr, installationID, freezeApproverUncheckedComment(requestedBy))
+		return
+	}
+	// The answer is the line SchemaBot shows for the error, never the wrapped
+	// chain, whose text can carry transport or storage detail. The retry budget
+	// exhaustion is logged with the chain and the delivery's identifiers.
+	h.postCommandError(repo, pr, installationID, commandName, result.Environment, requestedBy,
+		userFacingError(processErr))
+}
+
+// durableTerminalCommandName names an exhausted command in its terminal
+// comment the way the commenter typed it. "freeze" alone is no command: the
+// one the driver runs is its approve subcommand, and a heading of "Freeze
+// Failed" would read as a freeze that did not take effect.
+func durableTerminalCommandName(result CommandResult) string {
+	if result.Action == action.Freeze {
+		return "freeze approve"
+	}
+	return result.Action
 }
 
 // safeProcessDurableWebhookEvent runs process with panic recovery. The legacy
@@ -822,7 +951,7 @@ func (h *Handler) startDurableWebhookHeartbeat(ctx context.Context, driverID int
 }
 
 func (h *Handler) processDurableWebhookEvent(ctx context.Context, event *storage.WebhookEvent) (retry bool, err error) {
-	if event.Provider != storage.WebhookProviderGitHub {
+	if event.Provider != storage.ProviderGitHub {
 		h.logger.Info("durable webhook delivery ignored because provider is unsupported",
 			"delivery_id", event.DeliveryID, "provider", event.Provider, "event", event.Event,
 			"action", event.Action, "repo", event.Repository, "pr", event.PullRequest)
@@ -942,7 +1071,7 @@ func (h *Handler) processDurablePullRequestAutoPlan(ctx context.Context, event *
 	}
 	defer cancel()
 
-	message, planErr := h.runAutoPlanForPR(ctx, client, repo, pr, headSHA, installationID, "pull_request", payload.Action, payload.Before, event.DeliveryID)
+	dispatch, planErr := h.dispatchAutoPlanForPR(ctx, client, repo, pr, headSHA, installationID, "pull_request", payload.Action, payload.Before, event.DeliveryID, autoPlanOptions{})
 	if planErr != nil {
 		return !autoPlanFailureIsPermanent(planErr), fmt.Errorf("auto-plan for durable delivery %s (%s#%d): %w", event.DeliveryID, repo, pr, planErr)
 	}
@@ -953,11 +1082,21 @@ func (h *Handler) processDurablePullRequestAutoPlan(ctx context.Context, event *
 		// fully successful run as a failure and re-plan it on retry.
 		return true, fmt.Errorf("durable delivery %s run cancelled during auto-plan dispatch: %w", event.DeliveryID, ctxErr)
 	}
+	if dispatch.headMoved {
+		return false, fmt.Errorf("durable delivery %s (%s#%d) head %s: %w", event.DeliveryID, repo, pr, headSHA, errAutoPlanHeadMoved)
+	}
 	h.logger.Info("durable pull_request auto-plan dispatched",
 		"action", payload.Action, "repo", repo, "pr", pr, "head_sha", headSHA,
-		"delivery_id", event.DeliveryID, "outcome", message)
+		"delivery_id", event.DeliveryID, "outcome", dispatch.message)
 	return false, nil
 }
+
+// errAutoPlanHeadMoved is how processDurablePullRequestAutoPlan reports that
+// the PR's head had moved past the delivery's head, so nothing was planned. It
+// is an outcome, not a failure: the driver marks the delivery superseded
+// rather than completed, because a completed auto-plan row counts as coverage
+// for its head and this delivery's head was never evaluated as the PR's head.
+var errAutoPlanHeadMoved = errors.New("the pull request's head moved past the delivery's head")
 
 // autoPlanFailureIsPermanent reports whether a failed auto-plan run is
 // deterministic for the delivery's head, so retrying the same head cannot
@@ -977,24 +1116,62 @@ func autoPlanFailureIsPermanent(err error) bool {
 	return errors.Is(err, ghclient.ErrPRFilesIncomplete)
 }
 
-// quotaReserveRefusalIsUncharged reports whether a quota reserve refusal of
-// this delivery is retried without spending an attempt: it is, while the
-// delivery is within quotaReserveUnchargedWindow of being received. A delivery
+// refusalIsUncharged reports whether a refusal by the quota reserve or by
+// GitHub's primary rate limit is retried without spending an attempt: it is,
+// while the delivery is within unchargedRefusalWindow of being received. A delivery
 // with no receipt time is charged, so a missing timestamp can never make the
 // reschedules unbounded.
-func quotaReserveRefusalIsUncharged(event *storage.WebhookEvent, now time.Time) bool {
+func refusalIsUncharged(event *storage.WebhookEvent, now time.Time) bool {
 	if event.ReceivedAt.IsZero() {
 		return false
 	}
-	return now.Sub(event.ReceivedAt) < quotaReserveUnchargedWindow
+	return now.Sub(event.ReceivedAt) < unchargedRefusalWindow
+}
+
+// quotaReserveRefusalIsRetried reports whether a quota reserve refusal of this
+// claim would be rescheduled for the reset rather than end the delivery: it is
+// while the refusal is uncharged, and while the claim has attempts left. It is
+// decided at the claim, before the processing whose refusal it covers, from
+// the same uncharged value the driver's disposition of the refusal reads.
+func quotaReserveRefusalIsRetried(event *storage.WebhookEvent, uncharged bool) bool {
+	return uncharged || event.Attempts < maxDurableWebhookAttempts
+}
+
+// durableRetryAtQuotaResetKey marks the context of a durable delivery that is
+// retried at the quota reset when the quota reserve refuses one of its reads.
+type durableRetryAtQuotaResetKey struct{}
+
+func withDurableRetryAtQuotaReset(ctx context.Context) context.Context {
+	return context.WithValue(ctx, durableRetryAtQuotaResetKey{}, true)
+}
+
+// durableRetryAtQuotaReset reports whether ctx belongs to a durable delivery
+// that is retried at the quota reset if the quota reserve refuses a read, so
+// a refusal can tell the author SchemaBot retries then. It is false on the
+// request path and for work a delivery starts but does not wait for.
+func durableRetryAtQuotaReset(ctx context.Context) bool {
+	marked, _ := ctx.Value(durableRetryAtQuotaResetKey{}).(bool)
+	return marked
 }
 
 // quotaReserveRetryAt returns when to retry a delivery the quota reserve
-// refused until resetAt. A reset that has passed, or is about to, is retried
-// after quotaReserveRetryFloor. A reset further out than GitHub's hourly
-// window can put it is a garbled reading, so the wait is capped at the same
-// horizon the reserve uses to discard such readings.
-func quotaReserveRetryAt(resetAt, now time.Time) time.Time {
+// refused until resetAt: the reset as boundedQuotaReset bounds it, plus a
+// random extra of up to quotaReserveRetryJitter, which jitter picks given its
+// limit. The extra spreads out the deliveries refused until the same reset, so
+// they do not all replay their reads in the same second. It never carries the
+// retry past ghclient.QuotaResetHorizon.
+func quotaReserveRetryAt(resetAt, now time.Time, jitter func(limit time.Duration) time.Duration) time.Time {
+	retryAt := boundedQuotaReset(resetAt, now)
+	limit := min(quotaReserveRetryJitter, now.Add(ghclient.QuotaResetHorizon).Sub(retryAt))
+	return retryAt.Add(jitter(limit))
+}
+
+// boundedQuotaReset returns when a delivery refused until resetAt can first be
+// retried. A reset that has passed, or is about to, is retried after
+// quotaReserveRetryFloor. A reset further out than GitHub's hourly window can
+// put it is a garbled reading, so the wait is capped at the same horizon the
+// reserve uses to discard such readings.
+func boundedQuotaReset(resetAt, now time.Time) time.Time {
 	if earliest := now.Add(quotaReserveRetryFloor); resetAt.Before(earliest) {
 		return earliest
 	}
@@ -1019,14 +1196,110 @@ func (h *Handler) logQuotaReserveRetry(driverID int, event *storage.WebhookEvent
 	}
 	switch outcome {
 	case "quota_reserve_deferred":
-		h.logger.Info("durable webhook delivery was refused by the GitHub quota reserve; it will be retried when the quota resets without spending an attempt",
+		h.logger.Info("durable webhook delivery was refused by the GitHub quota reserve; it will be retried after the quota resets without spending an attempt",
 			append(attrs, "attempts", event.Attempts-1)...)
 	case "retrying":
-		h.logger.Warn("durable webhook delivery was refused by the GitHub quota reserve more than the uncharged window after it was received; it will be retried when the quota resets and this refusal spent an attempt",
-			append(attrs, "attempts", event.Attempts, "uncharged_window", quotaReserveUnchargedWindow)...)
+		h.logger.Warn("durable webhook delivery was refused by the GitHub quota reserve more than the uncharged window after it was received; it will be retried after the quota resets and this refusal spent an attempt",
+			append(attrs, "attempts", event.Attempts, "uncharged_window", unchargedRefusalWindow)...)
 	default:
 		h.logger.Debug("durable webhook delivery refused by the GitHub quota reserve was not rescheduled",
 			append(attrs, "disposition", outcome)...)
+	}
+}
+
+// primaryRateLimitResetWaitedOut reports whether the delivery had already
+// waited out resetAt before this claim: the claim only became due at or after
+// the reset GitHub now reports, and the reset has passed on the claiming pod's
+// clock. A refusal schedules its retry at or after the reset it reported, so a
+// retry that GitHub refuses with the same reset, or an earlier one, means
+// GitHub's clock is behind the claiming pod's. A genuinely new rate limit
+// window reports a later reset, so it is not waited out.
+//
+// The time the claim became due can come from another pod's clock, the one
+// that received the webhook. When that pod runs ahead, a reset can be before
+// the due time and still in the future on the claiming pod, which is not
+// skew on the claiming pod, so the delivery waits for that reset as usual.
+func primaryRateLimitResetWaitedOut(event *storage.WebhookEvent, resetAt, now time.Time) bool {
+	return !resetAt.After(event.ClaimableSince) && !resetAt.After(now)
+}
+
+// primaryRateLimitRetryAt returns when to retry a delivery GitHub's primary
+// rate limit refused until resetAt: the reset as boundedQuotaReset bounds
+// it, plus up to primaryRateLimitRetryJitter. The bound on the reset applies
+// before the extra is added, so the longest wait is that much more than
+// ghclient.QuotaResetHorizon.
+//
+// When the delivery had already waited out resetAt, retrying at the reset
+// would poll GitHub after quotaReserveRetryFloor every time until GitHub's
+// clock reaches it. Instead the retry waits as long as the reset has been
+// overdue by the pod's clock, at least quotaReserveRetryFloor and at most
+// durableWebhookRetryMaxDelay. The overdue time grows with each refusal, so
+// the waits double without any stored count, and a pod clock that runs ahead
+// of GitHub's costs a few claims per window rather than one every few seconds.
+func (h *Handler) primaryRateLimitRetryAt(resetAt, now time.Time, resetWaitedOut bool) time.Time {
+	jitter := durableWebhookRetryJitter
+	if h.durableWebhookRetryJitterOverride != nil {
+		jitter = h.durableWebhookRetryJitterOverride
+	}
+	retryAt := boundedQuotaReset(resetAt, now)
+	if resetWaitedOut {
+		retryAt = now.Add(min(max(now.Sub(resetAt), quotaReserveRetryFloor), durableWebhookRetryMaxDelay))
+	}
+	return retryAt.Add(jitter(primaryRateLimitRetryJitter))
+}
+
+// logPrimaryRateLimitClockSkew warns that GitHub's primary rate limit refused
+// a delivery again with a reset the delivery had already waited out, which
+// means the pod's clock is ahead of GitHub's. It names the reset, the time the
+// claim became due (the retry time the previous refusal set, at or after the
+// reset it reported), and the pod's clock, so an operator can see the skew.
+func (h *Handler) logPrimaryRateLimitClockSkew(driverID int, event *storage.WebhookEvent, resetAt, now, retryAt time.Time, outcome string) {
+	attrs := []any{
+		"driver", driverID, "delivery_id", event.DeliveryID, "event", event.Event,
+		"action", event.Action, "repo", event.Repository, "pr", event.PullRequest,
+		"head_sha", event.HeadSHA, "installation_id", event.TenantID,
+		"reset_time", resetAt.UTC().Format(time.RFC3339),
+		"due_since", event.ClaimableSince.UTC().Format(time.RFC3339),
+		"pod_now", now.UTC().Format(time.RFC3339),
+		"reset_overdue", now.Sub(resetAt).Round(time.Second).String(),
+		"disposition", outcome,
+	}
+	if retryAt.IsZero() {
+		// The refusal spent the delivery's last attempt, so nothing will
+		// claim it again; do not promise a retry.
+		h.logger.Warn("GitHub's primary rate limit refused a durable webhook delivery with a reset it had already waited out, so this pod's clock is ahead of GitHub's; the delivery has no attempts left and will not be retried",
+			attrs...)
+		return
+	}
+	attrs = append(attrs, "retry_at", retryAt.UTC().Format(time.RFC3339))
+	h.logger.Warn("GitHub's primary rate limit refused a durable webhook delivery with a reset it had already waited out, so this pod's clock is ahead of GitHub's; the retry will wait as long as the reset is overdue instead of at the reset",
+		attrs...)
+}
+
+// logPrimaryRateLimitRetry records how a delivery that GitHub's primary rate
+// limit refused was rescheduled, with the identifiers needed to find its
+// installation's quota. A refusal that exhausted the delivery's attempts is
+// already logged as terminal, so here it is logged only at debug level.
+func (h *Handler) logPrimaryRateLimitRetry(driverID int, event *storage.WebhookEvent, resetAt, retryAt time.Time, outcome string) {
+	attrs := []any{
+		"driver", driverID, "delivery_id", event.DeliveryID, "event", event.Event,
+		"action", event.Action, "repo", event.Repository, "pr", event.PullRequest,
+		"head_sha", event.HeadSHA, "installation_id", event.TenantID,
+		"reset_time", resetAt.UTC().Format(time.RFC3339),
+	}
+	if !retryAt.IsZero() {
+		attrs = append(attrs, "retry_at", retryAt.UTC().Format(time.RFC3339))
+	}
+	switch outcome {
+	case "rate_limit_deferred":
+		h.logger.Info("durable webhook delivery was refused by the GitHub primary rate limit; it will be retried when the limit resets without spending an attempt",
+			append(attrs, "attempts", event.Attempts-1)...)
+	case "retrying":
+		h.logger.Warn("durable webhook delivery was refused by the GitHub primary rate limit more than the uncharged window after it was received; it will be retried when the limit resets and this refusal spent an attempt",
+			append(attrs, "attempts", event.Attempts, "uncharged_window", unchargedRefusalWindow)...)
+	default:
+		h.logger.Debug("durable webhook delivery refused by the GitHub primary rate limit was not rescheduled",
+			append(attrs, "attempts", event.Attempts, "disposition", outcome)...)
 	}
 }
 
@@ -1137,14 +1410,10 @@ func (h *Handler) processDurableCheckRunCompleted(ctx context.Context, event *st
 }
 
 // processDurableCheckRunRerequest re-runs auto-plan for a claimed check_run
-// rerequest. Config discovery and plan dispatch run under the delivery lease,
-// while per-database plan execution still runs in detached goroutines whose
-// durability is owned by the applies/tasks layer. Like the synchronous request
-// path it stops before discovery when the rerequested head is no longer the
-// PR's current head: planning a stale head would list the current PR's files
-// against a stale config snapshot, and a newer push already enqueued its own
-// delivery. A GitHub failure verifying the head keeps the delivery retryable
-// rather than completing it, so a transient outage cannot drop the re-plan.
+// rerequest, which GitHub sends when someone presses Re-run on a single
+// SchemaBot check. Config discovery and plan dispatch run under the delivery
+// lease, while per-database plan execution still runs in detached goroutines
+// whose durability is owned by the applies/tasks layer.
 func (h *Handler) processDurableCheckRunRerequest(ctx context.Context, event *storage.WebhookEvent, payload checkRunPayload) (retry bool, err error) {
 	repo := storage.CanonicalKey(payload.Repository.FullName)
 	pr, ok := checkRunPullRequestNumber(payload)
@@ -1180,9 +1449,9 @@ func (h *Handler) processDurableCheckRunRerequest(ctx context.Context, event *st
 	}
 
 	// Keep the driver's run context: autoPlanBootstrap rebinds ctx to a
-	// timeout-bounded work context, and the post-run cancellation check below
-	// must distinguish "shutdown or lease loss" (runCtx) from "the work outran
-	// its own timeout after already succeeding" (ctx).
+	// timeout-bounded work context, and the post-run cancellation check in
+	// replanRerunRequest must distinguish "shutdown or lease loss" (runCtx)
+	// from "the work outran its own timeout after already succeeding" (ctx).
 	runCtx := ctx
 	ctx, cancel, client, err := h.autoPlanBootstrap(ctx, repo, installationID)
 	if err != nil {
@@ -1191,45 +1460,97 @@ func (h *Handler) processDurableCheckRunRerequest(ctx context.Context, event *st
 	}
 	defer cancel()
 
-	// Verify the rerequested head is still the PR's current head before
-	// discovery. A GitHub failure here is uncertainty, not staleness: keep the
-	// delivery retryable so a transient outage cannot silently complete (and
-	// drop) the re-plan. A confirmed newer head means a later push already
-	// enqueued its own delivery, so complete this one without planning a stale
-	// snapshot.
-	prInfo, err := client.FetchPullRequest(ctx, repo, pr)
+	return h.replanRerunRequest(ctx, runCtx, client, rerunRequest{
+		kind:           checkRunRerun,
+		deliveryID:     event.DeliveryID,
+		repo:           repo,
+		pr:             pr,
+		headSHA:        payload.CheckRun.HeadSHA,
+		installationID: installationID,
+	})
+}
+
+// rerunKind names which of GitHub's two Re-run buttons a request came from.
+type rerunKind struct {
+	// label names the request in logs and errors.
+	label string
+	// source is the auto-plan source and action the re-plan records.
+	source string
+	// operation is the status-check operation a stale head is counted under.
+	operation string
+}
+
+var (
+	// checkRunRerun is Re-run on a single SchemaBot check.
+	checkRunRerun = rerunKind{label: "check_run rerequest", source: "check_run.rerequested", operation: "check_run_rerequest"}
+	// checkSuiteRerun is Re-run all checks on the commit's check suite.
+	checkSuiteRerun = rerunKind{label: "check_suite rerequest", source: "check_suite.rerequested", operation: "check_suite_rerequest"}
+)
+
+// rerunRequest is one PR an operator's Re-run asks SchemaBot to plan again.
+type rerunRequest struct {
+	kind           rerunKind
+	deliveryID     string
+	repo           string
+	pr             int
+	headSHA        string
+	installationID int64
+}
+
+// replanRerunRequest plans the PR again at the head the Re-run named, after
+// reading the live PR. It stops without planning in two cases:
+//
+//   - The PR is not open. A closed PR, merged or not, is read-only history:
+//     applies are refused on it and close cleanup removes its stored check
+//     state, so a re-plan would recreate deleted rows and post a plan nobody
+//     can act on. A state that is neither open nor closed is treated the
+//     same way, so an unrecognized state fails closed.
+//   - The PR's head moved. Planning the old head would list the current
+//     PR's files against an old config snapshot, and the newer push already
+//     enqueued its own delivery.
+//
+// A GitHub failure reading the PR is uncertainty, not either case, so it
+// stays retryable and a transient outage cannot drop the re-plan.
+func (h *Handler) replanRerunRequest(ctx, runCtx context.Context, client *ghclient.InstallationClient, req rerunRequest) (retry bool, err error) {
+	prInfo, err := client.FetchPullRequest(ctx, req.repo, req.pr)
 	if err != nil {
 		metrics.RecordStatusCheckOperation(runCtx, metrics.StatusCheckOperation{
-			Operation:  "check_run_rerequest",
-			Repository: repo,
+			Operation:  req.kind.operation,
+			Repository: req.repo,
 			Status:     "error",
 		})
-		return true, fmt.Errorf("verify current head for durable check_run rerequest %s (%s#%d): %w", event.DeliveryID, repo, pr, err)
+		return true, fmt.Errorf("verify current head for %s %s (%s#%d): %w", req.kind.label, req.deliveryID, req.repo, req.pr, err)
 	}
-	if prInfo.HeadSHA != payload.CheckRun.HeadSHA {
+	if !prInfo.IsOpen() {
+		h.logger.Info("re-run ignored because the PR is not open; only an open PR is planned again",
+			"kind", req.kind.label, "delivery_id", req.deliveryID, "repo", req.repo, "pr", req.pr,
+			"head_sha", req.headSHA, "pr_state", prInfo.State)
+		return false, nil
+	}
+	if prInfo.HeadSHA != req.headSHA {
 		metrics.RecordStatusCheckOperation(runCtx, metrics.StatusCheckOperation{
-			Operation:  "check_run_rerequest",
-			Repository: repo,
+			Operation:  req.kind.operation,
+			Repository: req.repo,
 			Status:     "stale",
 		})
-		h.logger.Info("durable check_run rerequest ignored because head SHA is no longer current for PR",
-			"delivery_id", event.DeliveryID, "repo", repo, "pr", pr,
-			"stale_head_sha", payload.CheckRun.HeadSHA, "current_head_sha", prInfo.HeadSHA)
+		h.logger.Info("re-run ignored because head SHA is no longer current for PR",
+			"kind", req.kind.label, "delivery_id", req.deliveryID, "repo", req.repo, "pr", req.pr,
+			"stale_head_sha", req.headSHA, "current_head_sha", prInfo.HeadSHA)
 		return false, nil
 	}
 
-	message, planErr := h.runAutoPlanForPR(ctx, client, repo, pr, payload.CheckRun.HeadSHA, installationID, "check_run.rerequested", "check_run.rerequested", "", event.DeliveryID)
+	message, planErr := h.runAutoPlanForPR(ctx, client, req.repo, req.pr, req.headSHA, req.installationID, req.kind.source, req.kind.source, "", req.deliveryID)
 	if planErr != nil {
-		return !autoPlanFailureIsPermanent(planErr), fmt.Errorf("auto-plan for durable check_run rerequest %s (%s#%d): %w", event.DeliveryID, repo, pr, planErr)
+		return !autoPlanFailureIsPermanent(planErr), fmt.Errorf("auto-plan for %s %s (%s#%d): %w", req.kind.label, req.deliveryID, req.repo, req.pr, planErr)
 	}
 	if ctxErr := runCtx.Err(); ctxErr != nil {
 		// The run was cancelled (shutdown or lease loss) — the dispatch may be
 		// partial, so keep the delivery retryable instead of completing it.
-		return true, fmt.Errorf("durable check_run rerequest %s run cancelled during auto-plan dispatch: %w", event.DeliveryID, ctxErr)
+		return true, fmt.Errorf("%s %s run cancelled during auto-plan dispatch: %w", req.kind.label, req.deliveryID, ctxErr)
 	}
-	h.logger.Info("durable check_run rerequest auto-plan dispatched",
-		"action", payload.Action, "repo", repo, "pr", pr, "head_sha", payload.CheckRun.HeadSHA,
-		"delivery_id", event.DeliveryID, "outcome", message)
+	h.logger.Info("re-run auto-plan dispatched",
+		"kind", req.kind.label, "repo", req.repo, "pr", req.pr, "head_sha", req.headSHA,
+		"delivery_id", req.deliveryID, "outcome", message)
 	return false, nil
 }
 
@@ -1238,7 +1559,7 @@ func (h *Handler) processDurableCheckRunRerequest(ctx context.Context, event *st
 // back for the quiet period, the time before which no driver can claim it.
 func (h *Handler) enqueueDurablePullRequest(ctx context.Context, payload pullRequestPayload, body []byte, deliveryID string, installationID int64) (inserted bool, notBefore *time.Time, err error) {
 	event := &storage.WebhookEvent{
-		Provider:    storage.WebhookProviderGitHub,
+		Provider:    storage.ProviderGitHub,
 		DeliveryID:  deliveryID,
 		Event:       "pull_request",
 		Action:      payload.Action,
@@ -1266,7 +1587,7 @@ func (h *Handler) enqueueDurablePullRequest(ctx context.Context, payload pullReq
 
 func (h *Handler) enqueueDurableCheckRun(ctx context.Context, payload checkRunPayload, body []byte, deliveryID string, pr int, installationID int64) (bool, error) {
 	return h.enqueueDurableWebhookEvent(ctx, &storage.WebhookEvent{
-		Provider:    storage.WebhookProviderGitHub,
+		Provider:    storage.ProviderGitHub,
 		DeliveryID:  deliveryID,
 		Event:       "check_run",
 		Action:      payload.Action,

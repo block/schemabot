@@ -25,6 +25,7 @@ func TestStatementTypeIsDDL(t *testing.T) {
 		{statement: StatementDropIndex, isDDL: true},
 		{statement: StatementCreateView, isDDL: true},
 		{statement: StatementAlterType, isDDL: true},
+		{statement: StatementCreateType, isDDL: true},
 		{statement: StatementUnknown, isDDL: false},
 		{statement: StatementInsert, isDDL: false},
 		{statement: StatementUpdate, isDDL: false},
@@ -63,6 +64,7 @@ func TestTableStatementOperationRoundTrip(t *testing.T) {
 		{statement: StatementTruncateTable, op: "truncate"},
 		{statement: StatementCreateView, op: "create_view"},
 		{statement: StatementAlterType, op: "alter_type"},
+		{statement: StatementCreateType, op: "create_type"},
 	}
 
 	for _, tt := range tests {

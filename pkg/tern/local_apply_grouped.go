@@ -14,6 +14,7 @@ import (
 	"github.com/block/schemabot/pkg/metrics"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // executeGroupedApply runs all DDLs in one engine operation. For Spirit with
@@ -717,14 +718,13 @@ func (w *acceptedEngineWork) haltUnlessPolled() {
 // its own context to learn why it stopped.
 func (c *LocalClient) pollForCompletionAtomic(ctx context.Context, apply *storage.Apply, tasks []*storage.Task, creds *engine.Credentials, resumeState *engine.ResumeState, options map[string]string, releaseAtCutoverBarrier bool) error {
 	eng := c.getEngine()
-	ticker := time.NewTicker(c.taskPollInterval())
-	defer ticker.Stop()
 
 	// Seed revertSkipped from the durable signal so a driver that picks this apply
 	// up after a restart treats skip-revert as already accepted: it won't re-attempt
 	// SkipRevert, and it keeps surfacing skipping_revert while finalization is in
 	// flight rather than falling back to revert_window.
 	ps := &atomicPollState{
+		nextPollWait:    c.progressPollWait(0),
 		lastProgressLog: time.Now(),
 		revertSkipped:   apply.RevertSkippedAt != nil,
 		lostWork:        lostEngineWorkTracker{budget: c.lostEngineWorkPendingBudget(eng)},
@@ -740,14 +740,16 @@ func (c *LocalClient) pollForCompletionAtomic(ctx context.Context, apply *storag
 		c.haltEngineWorkLeftByDrive(ctx, c.logger.With(apply.IdentityLogAttrs()...))
 	}()
 
+	tickStart := time.Now()
 	for {
 		select {
 		case <-ctx.Done():
 			c.logger.Info("drive context cancelled while polling; handing the apply back for another driver to claim",
 				apply.IdentityLogAttrs()...)
 			return nil
-		case <-ticker.C:
-			if !ps.parked.runFullPoll(ctx, c.storage, apply, time.Now(), c.logger.With(apply.IdentityLogAttrs()...)) {
+		case <-time.After(max(0, ps.nextPollWait-time.Since(tickStart))):
+			tickStart = time.Now()
+			if !ps.parked.runFullPollWithin(ctx, c.storage, apply, time.Now(), c.logger.With(apply.IdentityLogAttrs()...), &ps.controlReadOutage, c.controlReadOutageWindow()) {
 				continue
 			}
 			if done := c.handleAtomicProgressTick(ctx, eng, apply, tasks, creds, resumeState, ps, options, releaseAtCutoverBarrier); done {
@@ -777,6 +779,30 @@ func applyQuiesceDecision(projectedApplyState string) (quiesce, retryablePause, 
 	return quiesce, retryablePause, stampCompletedAt
 }
 
+// atomicControlReadFailed handles a failed read of the apply's pending control
+// requests on a grouped progress tick and reports whether the drive stops
+// polling. The rest of the tick is skipped either way, because it acts on
+// requests the drive could not see. Inside the lease staleness window the
+// engine work keeps running and the next tick reads again; past it the drive
+// hands the apply back for another driver to claim.
+func (c *LocalClient) atomicControlReadFailed(ctx context.Context, logger *slog.Logger, apply *storage.Apply, ps *atomicPollState, point string, readStart time.Time, err error) bool {
+	if c.driveCancelled(ctx, apply, "while reading pending control requests "+point) {
+		return true
+	}
+	now := time.Now()
+	if ps.controlReadOutage.recordFailure(readStart, now, c.controlReadOutageWindow()) {
+		logger.Error("pending control requests have been unreadable for the lease staleness window; this driver hands the apply back for another driver to claim and halts the engine work this process runs",
+			append(apply.MutableLogAttrs(), "read_point", point, "consecutive_read_failures", ps.controlReadOutage.failures,
+				"failing_for", ps.controlReadOutage.failingFor(now), "error", err)...)
+		return true
+	}
+	ps.nextPollWait = ps.controlReadOutage.nextPollWait(c.progressPollWait(ps.controlReadOutage.failures), now, c.controlReadOutageWindow())
+	logger.Warn("pending control request read failed; the engine work keeps running and the drive reads again at the next poll",
+		append(apply.MutableLogAttrs(), "read_point", point, "consecutive_read_failures", ps.controlReadOutage.failures,
+			"failing_for", ps.controlReadOutage.failingFor(now), "next_poll_in", ps.nextPollWait, "error", err)...)
+	return false
+}
+
 // handleAtomicProgressTick processes a single progress poll tick in atomic mode.
 // Returns true when this operation's drive should stop polling: the aggregate
 // apply quiesced (terminal or paused for retry), this owner attempt must exit
@@ -787,17 +813,19 @@ func applyQuiesceDecision(projectedApplyState string) (quiesce, retryablePause, 
 func (c *LocalClient) handleAtomicProgressTick(ctx context.Context, eng engine.Engine, apply *storage.Apply, tasks []*storage.Task, creds *engine.Credentials, resumeState *engine.ResumeState, ps *atomicPollState, options map[string]string, releaseAtCutoverBarrier bool) bool {
 	// Bind identity once for all decisions and state transitions in this progress tick.
 	logger := c.logger.With(apply.IdentityLogAttrs()...)
-	// The poll loop's select can pick a ready ticker over an equally ready
+	// The poll loop's select can pick a fired poll timer over an equally ready
 	// ctx.Done(), so a tick can begin after the drive has been cancelled. Every
 	// engine call and storage write it made would fail on that context.
 	if c.driveCancelled(ctx, apply, "before a progress tick") {
 		return true
 	}
-	pendingBeforeProgress, err := loadPendingControlOperations(ctx, c.storage, apply)
+	// A run of failed reads ends only at the read after the progress sync,
+	// the one revert handling and settlement act on. Ending it here would
+	// let a tick whose later read fails every time keep the run from ever
+	// reaching the window.
+	pendingBeforeProgress, readStart, err := c.loadPendingControlOperationsWithin(ctx, apply, &ps.controlReadOutage)
 	if err != nil {
-		logger.Warn("pending control request read failed; current apply owner will exit for operator retry",
-			"error", err)
-		return true
+		return c.atomicControlReadFailed(ctx, logger, apply, ps, "before the progress check", readStart, err)
 	}
 	ps.parked.observe(pendingBeforeProgress)
 	if pendingBeforeProgress.has(storage.ControlOperationCancel, storage.ControlOperationStop) {
@@ -808,6 +836,20 @@ func (c *LocalClient) handleAtomicProgressTick(ctx context.Context, eng engine.E
 		} else if standDown {
 			return true
 		}
+	}
+	if standDown, err := c.cancelForFailedSibling(ctx, logger, eng, apply, tasks, firstTaskAtCutover, &ps.loggedSiblingFailureAtCutover); err != nil {
+		if errors.Is(err, ErrTaskVerdictRefused) {
+			// Some tasks recorded cancelled and some did not. The error
+			// keeps the operation row claimable instead of deriving it from
+			// the partly settled tasks.
+			ps.terminalErr = err
+			return true
+		}
+		logger.Warn("halting this operation behind a failed sibling failed; current apply owner will exit for operator retry",
+			"error", err)
+		return true
+	} else if standDown {
+		return true
 	}
 
 	result, err := c.progressWithEngine(ctx, eng, &engine.ProgressRequest{
@@ -830,8 +872,9 @@ func (c *LocalClient) handleAtomicProgressTick(ctx context.Context, eng engine.E
 			return true
 		}
 		ps.consecutiveErrors++
+		ps.nextPollWait = c.progressPollWait(ps.consecutiveErrors)
 		logger.Warn("progress check failed",
-			append(apply.MutableLogAttrs(), "error", err, "consecutive_errors", ps.consecutiveErrors)...)
+			append(apply.MutableLogAttrs(), "error", err, "consecutive_errors", ps.consecutiveErrors, "next_poll_in", ps.nextPollWait)...)
 		if ps.consecutiveErrors >= maxConsecutiveProgressPollErrors {
 			if c.shouldPauseAcceptedWork(apply, tasks, err) {
 				logger.Warn("progress polling failed repeatedly, pausing apply for operator retry",
@@ -901,8 +944,9 @@ func (c *LocalClient) handleAtomicProgressTick(ctx context.Context, eng engine.E
 				// the healthy poll that carried the pending report cannot
 				// clear the count.
 				ps.consecutiveErrors++
+				ps.nextPollWait = c.progressPollWait(ps.consecutiveErrors)
 				logger.Warn("engine reports no active schema change for an in-flight apply and target verification failed; the drive re-verifies at the next poll",
-					append(apply.MutableLogAttrs(), "engine_state", result.State, "consecutive_errors", ps.consecutiveErrors, "error", settleErr)...)
+					append(apply.MutableLogAttrs(), "engine_state", result.State, "consecutive_errors", ps.consecutiveErrors, "next_poll_in", ps.nextPollWait, "error", settleErr)...)
 				if ps.consecutiveErrors >= maxConsecutiveProgressPollErrors {
 					ps.terminalErr = c.markApplyRetryableWithTasks(ctx, apply, tasks, fmt.Sprintf("engine reports no active schema change for an in-flight apply and the target could not be verified; %d consecutive errors across progress polls and target verification; see server logs", ps.consecutiveErrors))
 					return true
@@ -925,6 +969,7 @@ func (c *LocalClient) handleAtomicProgressTick(ctx context.Context, eng engine.E
 	}
 
 	ps.consecutiveErrors = 0
+	ps.nextPollWait = c.progressPollWait(0)
 	c.logEngineResumeOnce(ctx, logger, apply, result.ResumedFromCheckpoint, &ps.resumeEventLogged)
 
 	// Update resumeState if the engine returned a newer one (e.g., with
@@ -1008,12 +1053,11 @@ func (c *LocalClient) handleAtomicProgressTick(ctx context.Context, eng engine.E
 	} else {
 		ps.progressWriteFailures = 0
 	}
-	pendingAfterProgress, err := loadPendingControlOperations(ctx, c.storage, apply)
+	pendingAfterProgress, readStart, err := c.loadPendingControlOperationsWithin(ctx, apply, &ps.controlReadOutage)
 	if err != nil {
-		logger.Warn("pending control request read failed after progress sync; current apply owner will exit for operator retry",
-			"error", err)
-		return true
+		return c.atomicControlReadFailed(ctx, logger, apply, ps, "after the progress sync", readStart, err)
 	}
+	ps.controlReadOutage.recordSuccess()
 	ps.parked.observe(pendingAfterProgress)
 	if pendingAfterProgress.has(storage.ControlOperationCancel, storage.ControlOperationStop) {
 		if standDown, err := c.processPendingCancelOrStopControlRequest(ctx, apply); err != nil {
@@ -1514,32 +1558,61 @@ func (s settledTaskSet) contains(task *storage.Task) bool {
 // automatic deploy start with a permanent error. Engine.Start promises that a
 // permanent refusal started nothing, but failing an apply whose deploy is in
 // fact running would leave that deploy with nothing tracking it, so the drive
-// reads progress once more and fails the apply only while the engine still
-// reports the change waiting for its deploy. When the read fails or the engine
-// reports any other state, the apply is left as it is and the next progress
-// tick acts on what the engine reports then. The engine's message names the
-// operator's next step, so the failure message carries it unchanged. Returns
-// true when the apply was settled and this owner must exit the drive.
+// reads progress once more and fails the apply only while the engine reports
+// nothing running (startRefusalLeftNothingRunning). When the read fails or the
+// engine reports any other state, the apply is left as it is and the next
+// progress tick acts on what the engine reports then. The engine's message
+// names the operator's next step, so the failure message carries it unchanged.
+// Returns true when the apply was settled and this owner must exit the drive.
 func (c *LocalClient) failPermanentDeployRefusal(ctx context.Context, logger *slog.Logger, eng engine.Engine, apply *storage.Apply, tasks []*storage.Task, creds *engine.Credentials, resumeState *engine.ResumeState, ps *atomicPollState, startErr error) bool {
+	settled, err := c.settlePermanentStartRefusal(ctx, logger, eng, apply, tasks, creds, resumeState, startErr)
+	if settled {
+		ps.terminalErr = err
+	}
+	return settled
+}
+
+// settlePermanentStartRefusal is the settlement both the automatic start and
+// an operator's start use after the engine refused the deploy permanently; see
+// failPermanentDeployRefusal. It reports whether it settled the apply, and the
+// error from failing it when it did.
+func (c *LocalClient) settlePermanentStartRefusal(ctx context.Context, logger *slog.Logger, eng engine.Engine, apply *storage.Apply, tasks []*storage.Task, creds *engine.Credentials, resumeState *engine.ResumeState, startErr error) (bool, error) {
 	result, err := c.progressWithEngine(ctx, eng, &engine.ProgressRequest{
 		Database:    apply.Database,
 		Credentials: creds,
 		ResumeState: resumeState,
 	})
 	if err != nil {
-		logger.Warn("auto-deploy was refused with a permanent error, but the progress check confirming nothing started failed; the apply is not failed and the drive retries at the next progress tick",
+		logger.Warn("deploy start was refused with a permanent error, but the progress check confirming nothing started failed; the apply is not failed and the drive follows the engine's state at the next progress tick",
 			append(apply.MutableLogAttrs(), "start_error", startErr, "error", err)...)
-		return false
+		return false, nil
 	}
-	if result.State != engine.StateWaitingForDeploy {
-		logger.Warn("auto-deploy was refused with a permanent error, but the engine no longer reports the change waiting for its deploy; the apply is not failed and the drive follows the engine's state at the next progress tick",
+	if !startRefusalLeftNothingRunning(result.State) {
+		logger.Warn("deploy start was refused with a permanent error, but the engine reports the change neither waiting for its deploy nor retired; the apply is not failed and the drive follows the engine's state at the next progress tick",
 			append(apply.MutableLogAttrs(), "start_error", startErr, "engine_state", result.State)...)
+		return false, nil
+	}
+	logger.Error("deploy start failed with permanent error",
+		append(apply.MutableLogAttrs(), "error", startErr)...)
+	return true, c.failApplyAndNotify(ctx, apply, tasks, fmt.Sprintf("deploy could not start: %v", startErr))
+}
+
+// startRefusalLeftNothingRunning reports whether the engine state read after a
+// permanent Start refusal shows no work for the apply to track, so failing the
+// apply with the refusal leaves nothing running unwatched.
+func startRefusalLeftNothingRunning(s engine.State) bool {
+	switch s {
+	case engine.StateWaitingForDeploy:
+		// The refused change is still waiting for a deploy that never began.
+		return true
+	case engine.StateCancelled:
+		// The engine retired the change it refused to start, so it can no
+		// longer be started outside SchemaBot. The refusal, not a cancel, is
+		// why the apply ends, so it is failed with the refusal's message.
+		return true
+	default:
 		return false
 	}
-	logger.Error("auto-deploy failed with permanent error",
-		append(apply.MutableLogAttrs(), "error", startErr)...)
-	ps.terminalErr = c.failApplyAndNotify(ctx, apply, tasks, fmt.Sprintf("deploy could not start: %v", startErr))
-	return true
 }
 
 // autoTriggerCutover fires the engine cutover for a drive that is not
@@ -1595,7 +1668,7 @@ func (c *LocalClient) autoTriggerCutover(ctx context.Context, eng engine.Engine,
 		}
 		if !ps.cutoverNotReadyEscalated {
 			c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelError, storage.LogEventError, storage.LogSourceSchemaBot,
-				fmt.Sprintf("Cutover has not been accepted by the engine backend for %s; SchemaBot keeps retrying every progress tick", notReadyFor.Round(time.Second)), "", "")
+				fmt.Sprintf("Cutover has not been accepted by the engine backend for %s; SchemaBot keeps retrying every progress tick", ui.FormatHumanDuration(notReadyFor.Round(time.Second))), "", "")
 			ps.cutoverNotReadyEscalated = true
 		}
 		logger.Error("auto-cutover has been rejected as not-ready beyond the staging window; the engine backend is not staging the cutover and the drive keeps retrying",
@@ -1769,7 +1842,7 @@ func (c *LocalClient) reportAutoSkipRevertFailure(ctx context.Context, logger *s
 	}
 	if !ps.autoSkipRevertEscalated {
 		c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelError, storage.LogEventError, storage.LogSourceSchemaBot,
-			fmt.Sprintf("The engine has not accepted the skip-revert for %s; the revert window stays open and SchemaBot keeps retrying every progress tick", failingFor.Round(time.Second)), "", "")
+			fmt.Sprintf("The engine has not accepted the skip-revert for %s; the revert window stays open and SchemaBot keeps retrying every progress tick", ui.FormatHumanDuration(failingFor.Round(time.Second))), "", "")
 		ps.autoSkipRevertEscalated = true
 	}
 	logger.Error("auto-skip revert has been failing beyond the escalation window; the revert window stays open and the drive keeps retrying",
@@ -2117,30 +2190,31 @@ func (c *LocalClient) writeShardProgress(ctx context.Context, logger *slog.Logge
 		c.unrecognizedStatuses.observeShardStatus(ctx, logger, table, sh.Shard, sh.State)
 		// The store assigns the shard row's identifier from its key.
 		shardTask := &storage.Task{
-			ApplyID:          table.ApplyID,
-			ApplyOperationID: table.ApplyOperationID,
-			PlanID:           table.PlanID,
-			Database:         table.Database,
-			DatabaseType:     table.DatabaseType,
-			Engine:           table.Engine,
-			Repository:       table.Repository,
-			PullRequest:      table.PullRequest,
-			Environment:      table.Environment,
-			Namespace:        table.Namespace,
-			TableName:        table.TableName,
-			Shard:            sh.Shard,
-			DDL:              table.DDL,
-			DDLAction:        table.DDLAction,
-			ExecutionMode:    table.ExecutionMode,
-			ModeReason:       table.ModeReason,
-			State:            state.NormalizeShardStatus(sh.State),
-			RowsCopied:       sh.RowsCopied,
-			RowsTotal:        sh.RowsTotal,
-			ProgressPercent:  sh.Progress,
-			ETASeconds:       int(sh.ETASeconds),
-			CutoverAttempts:  sh.CutoverAttempts,
-			CreatedAt:        now,
-			UpdatedAt:        now,
+			ApplyID:           table.ApplyID,
+			ApplyOperationID:  table.ApplyOperationID,
+			PlanID:            table.PlanID,
+			Database:          table.Database,
+			DatabaseType:      table.DatabaseType,
+			Engine:            table.Engine,
+			Repository:        table.Repository,
+			PullRequest:       table.PullRequest,
+			Environment:       table.Environment,
+			Namespace:         table.Namespace,
+			TableName:         table.TableName,
+			Shard:             sh.Shard,
+			DDL:               table.DDL,
+			DDLAction:         table.DDLAction,
+			PlanChangeOrdinal: table.PlanChangeOrdinal,
+			ExecutionMode:     table.ExecutionMode,
+			ModeReason:        table.ModeReason,
+			State:             state.NormalizeShardStatus(sh.State),
+			RowsCopied:        sh.RowsCopied,
+			RowsTotal:         sh.RowsTotal,
+			ProgressPercent:   sh.Progress,
+			ETASeconds:        int(sh.ETASeconds),
+			CutoverAttempts:   sh.CutoverAttempts,
+			CreatedAt:         now,
+			UpdatedAt:         now,
 		}
 		err := c.storage.Tasks().UpsertShardProgress(ctx, shardTask)
 		if err == nil {

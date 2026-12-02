@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/storage"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -114,18 +115,28 @@ func TestRenderStartWithdrawn(t *testing.T) {
 }
 
 func TestRenderCancelCommandAccepted(t *testing.T) {
-	rendered := RenderCancelCommandAccepted(CancelCommandAcceptedData{
-		ApplyID:        "apply_abc123",
-		Environment:    "staging",
-		RequestedBy:    "alice",
-		CancelledCount: 1,
-		SkippedCount:   2,
-	})
+	render := func(databaseType string) string {
+		return RenderCancelCommandAccepted(CancelCommandAcceptedData{
+			ApplyID:        "apply_abc123",
+			Environment:    "staging",
+			DatabaseType:   databaseType,
+			RequestedBy:    "alice",
+			CancelledCount: 1,
+			SkippedCount:   2,
+		})
+	}
+	rendered := render(storage.DatabaseTypeMySQL)
 	assert.Contains(t, rendered, "Cancel Request Accepted")
 	assert.Contains(t, rendered, "`apply_abc123`")
 	assert.Contains(t, rendered, "`staging`")
 	assert.Contains(t, rendered, "@alice")
 	assert.Contains(t, rendered, "1 cancelled, 2 skipped")
+	assert.Contains(t, rendered, "SchemaBot will permanently cancel this schema change; status remains available from the PR progress comment or CLI.")
+	assert.NotContains(t, rendered, "cannot be interrupted")
+
+	// On PostgreSQL a running step that cannot be interrupted finishes
+	// before the cancel lands, and the acknowledgement says so.
+	assert.Contains(t, render(storage.DatabaseTypePostgres), "A step that cannot be interrupted finishes first, and no step after it starts")
 }
 
 func TestRenderCancelCommandAcceptedAlreadyRequested(t *testing.T) {
@@ -183,6 +194,105 @@ func TestRenderReleaseCommandAcceptedAlreadyRequested(t *testing.T) {
 	assert.Contains(t, rendered, "Release was already requested")
 }
 
+// The answer to a release command SchemaBot already handled says what is true
+// of the rollout now and renders only the case that applies: a released
+// rollout that is still running, one that has since ended, a release that did
+// not take effect while the rollout is still paused (with the retry, carrying
+// the tenant), and one whose rollout is no longer paused (with no retry).
+func TestRenderReleaseCommandAlreadyHandled(t *testing.T) {
+	t.Run("released, rollout still running", func(t *testing.T) {
+		rendered := RenderReleaseCommandAlreadyHandled(ReleaseCommandAlreadyHandledData{
+			ApplyID:     "apply_abc123",
+			Environment: "staging",
+			RequestedBy: "alice",
+			Released:    true,
+			ApplyState:  "running",
+		})
+		assert.Contains(t, rendered, "## Release Already Handled")
+		assert.Contains(t, rendered, "`apply_abc123`")
+		assert.Contains(t, rendered, "`staging`")
+		assert.Contains(t, rendered, "@alice")
+		assert.Contains(t, rendered, "SchemaBot already handled this release command, and the rollout is released. Its held deployments continue on their own")
+		assert.NotContains(t, rendered, "schemabot release", "a release in effect needs no retry")
+	})
+
+	t.Run("released, schema change since ended", func(t *testing.T) {
+		rendered := RenderReleaseCommandAlreadyHandled(ReleaseCommandAlreadyHandledData{
+			ApplyID:     "apply_abc123",
+			Environment: "staging",
+			Released:    true,
+			ApplyState:  "cancelled",
+			Terminal:    true,
+		})
+		assert.Contains(t, rendered, "the rollout was released. The schema change is now `cancelled`; the PR progress comment shows how it ended.")
+		assert.NotContains(t, rendered, "continue on their own", "nothing runs on after the schema change ended")
+		assert.NotContains(t, rendered, "schemabot release")
+	})
+
+	t.Run("did not take effect, rollout still paused", func(t *testing.T) {
+		rendered := RenderReleaseCommandAlreadyHandled(ReleaseCommandAlreadyHandledData{
+			ApplyID:     "apply_abc123",
+			Environment: "staging",
+			ApplyState:  "paused",
+			Paused:      true,
+		})
+		assert.Contains(t, rendered, "it did not take effect. The rollout is still paused. To try again, comment `schemabot release apply_abc123 -e staging`.")
+		assert.NotContains(t, rendered, "Requested by")
+	})
+
+	t.Run("did not take effect, rollout still paused, tenanted deployment", func(t *testing.T) {
+		rendered := RenderReleaseCommandAlreadyHandled(ReleaseCommandAlreadyHandledData{
+			ApplyID:     "apply_abc123",
+			Environment: "staging",
+			Tenant:      "alpha",
+			ApplyState:  "paused",
+			Paused:      true,
+		})
+		assert.Contains(t, rendered, "comment `schemabot release apply_abc123 -e staging --tenant alpha`", "the retry carries the tenant flag the deployment requires")
+	})
+
+	t.Run("did not take effect, rollout no longer paused", func(t *testing.T) {
+		rendered := RenderReleaseCommandAlreadyHandled(ReleaseCommandAlreadyHandledData{
+			ApplyID:     "apply_abc123",
+			Environment: "staging",
+			ApplyState:  "stopped",
+			Terminal:    true,
+		})
+		assert.Contains(t, rendered, "it did not take effect. The schema change is now `stopped`, so release no longer applies to it")
+		assert.NotContains(t, rendered, "schemabot release", "a retry would be refused for a rollout that is not paused")
+	})
+}
+
+// A handled cutover command offers a retry only while the schema change still
+// waits for its cutover, and the retry carries the deployment's tenant.
+func TestRenderCutoverCommandAlreadyHandled(t *testing.T) {
+	t.Run("request failed, still waiting for cutover, tenanted deployment", func(t *testing.T) {
+		rendered := RenderCutoverCommandAlreadyHandled(CutoverCommandAlreadyHandledData{
+			ApplyID:           "apply_abc123",
+			Environment:       "staging",
+			RequestedBy:       "alice",
+			Tenant:            "alpha",
+			ApplyState:        "waiting_for_cutover",
+			WaitingForCutover: true,
+		})
+		assert.Contains(t, rendered, "## Cutover Already Handled")
+		assert.Contains(t, rendered, "@alice")
+		assert.Contains(t, rendered, "comment `schemabot cutover apply_abc123 -e staging --tenant alpha`", "the retry carries the tenant flag the deployment requires")
+	})
+
+	t.Run("ran, schema change still running", func(t *testing.T) {
+		rendered := RenderCutoverCommandAlreadyHandled(CutoverCommandAlreadyHandledData{
+			ApplyID:     "apply_abc123",
+			Environment: "staging",
+			CutoverRan:  true,
+			ApplyState:  "cutting_over",
+		})
+		assert.Contains(t, rendered, "the cutover ran. The PR progress comment shows where the schema change is now.")
+		assert.NotContains(t, rendered, "schemabot cutover", "a cutover that ran needs no retry")
+		assert.NotContains(t, rendered, "Requested by")
+	})
+}
+
 func TestRenderCutoverCommandAccepted(t *testing.T) {
 	rendered := RenderCutoverCommandAccepted(CutoverCommandAcceptedData{
 		ApplyID:     "apply_abc123",
@@ -216,8 +326,9 @@ func TestRenderResumeSupersededProgressComment(t *testing.T) {
 		NewCommentID: 2222222222,
 		PreviousBody: "## Schema Change Progress\n\nStopped at 21%",
 	})
-	assert.Contains(t, rendered, "Schema change resumed")
-	assert.Contains(t, rendered, "https://github.com/acme/testapp/pull/42#issuecomment-2222222222")
+	assert.True(t, strings.HasPrefix(rendered,
+		"Progress before the stop — the schema change resumed in [a new progress comment](https://github.com/acme/testapp/pull/42#issuecomment-2222222222).\n\n"),
+		"the headline names the period the comment covered before the resume that ended it: %s", rendered)
 	assert.Contains(t, rendered, "<details>")
 	assert.Contains(t, rendered, "<summary>Progress before the stop</summary>")
 	assert.Contains(t, rendered, "Stopped at 21%",
@@ -237,7 +348,7 @@ func TestRenderCutoverCommandSupersededProgressComment(t *testing.T) {
 		PreviousBody: "## Schema Change Status — Production\n\n**Status**: Waiting for Cutover",
 	})
 	assert.True(t, strings.HasPrefix(rendered,
-		"Cutover started — progress continues in [a new progress comment](https://github.com/acme/testapp/pull/42#issuecomment-2222222222).\n\n"), rendered)
+		"Progress before the cutover — the cutover is tracked in [a new progress comment](https://github.com/acme/testapp/pull/42#issuecomment-2222222222).\n\n"), rendered)
 	assert.Contains(t, rendered, "<details>\n<summary>Progress before the cutover</summary>\n\n## Schema Change Status — Production\n\n**Status**: Waiting for Cutover\n\n</details>\n")
 }
 
@@ -262,32 +373,24 @@ func TestRenderSupersededProgressComment(t *testing.T) {
 		"the generic fold does not claim a resume caused it")
 }
 
-// TestIsSupersededProgressComment verifies the frozen-body predicate accepts
-// every frozen flavor — so a freeze retry never folds a frozen body inside a
-// second fold — and rejects live bodies, including ones that open with the
-// same words as a flavor prefix, so a freeze retry never skips a comment that
-// still needs folding.
-func TestIsSupersededProgressComment(t *testing.T) {
-	shared := SupersededProgressData{
+// TestIsFrozenByEarlierRelease verifies the check that finishes a freeze an
+// earlier release owed: it accepts every frozen body those releases wrote — so
+// finishing the freeze never folds a frozen body inside a second fold — and
+// rejects live bodies, including ones that open with the same words as a
+// prefix, so a comment that still needs folding is never skipped.
+func TestIsFrozenByEarlierRelease(t *testing.T) {
+	for _, prefix := range earlierReleaseFrozenPrefixes {
+		body := renderSupersededFold(prefix+" — progress continues in", "Earlier progress",
+			"acme/testapp", 42, 1, "old")
+		assert.Truef(t, IsFrozenByEarlierRelease(body),
+			"a body an earlier release froze under %q is recognized as frozen", prefix)
+	}
+
+	generic := RenderSupersededProgressComment(SupersededProgressData{
 		Repo: "acme/testapp", PR: 42, NewCommentID: 1, PreviousBody: "old",
-	}
-	frozen := map[string]string{
-		"resume":          RenderResumeSupersededProgressComment(shared),
-		"revert":          RenderRevertSupersededProgressComment(shared),
-		"skip-revert":     RenderSkipRevertSupersededProgressComment(shared),
-		"cutover":         RenderCutoverSupersededComment(shared),
-		"cutover command": RenderCutoverCommandSupersededProgressComment(shared),
-		"generic":         RenderSupersededProgressComment(shared),
-		// A volume-frozen body has no renderer anymore, but bodies written by a
-		// release that had one are still on GitHub and must stay recognizable.
-		"volume": renderSupersededFold(volumeSupersededPrefix+" **8/11** — progress continues in",
-			"Progress before the volume change",
-			shared.Repo, shared.PR, shared.NewCommentID, shared.PreviousBody),
-	}
-	for flavor, body := range frozen {
-		assert.Truef(t, IsSupersededProgressComment(body),
-			"a %s-frozen body is recognized as frozen", flavor)
-	}
+	})
+	assert.True(t, IsFrozenByEarlierRelease(generic),
+		"the generic fold the current release still writes is recognized as frozen")
 
 	live := map[string]string{
 		"progress body":            "## Schema Change Status — Staging",
@@ -297,7 +400,7 @@ func TestIsSupersededProgressComment(t *testing.T) {
 		"skip-revert wording":      "Revert skipped by the operator.",
 	}
 	for name, body := range live {
-		assert.Falsef(t, IsSupersededProgressComment(body),
+		assert.Falsef(t, IsFrozenByEarlierRelease(body),
 			"a live %s is not frozen", name)
 	}
 }
@@ -313,4 +416,37 @@ func TestRenderRevertCommandAccepted(t *testing.T) {
 	assert.Contains(t, rendered, "`staging`")
 	assert.Contains(t, rendered, "@alice")
 	assert.Contains(t, rendered, "SchemaBot will undo this schema change")
+}
+
+// A handled revert or skip-revert command offers a retry only while the
+// schema change is still in its revert window, and the retry carries the
+// deployment's tenant.
+func TestRenderRevertWindowCommandAlreadyHandled(t *testing.T) {
+	t.Run("revert did not take effect, still in the revert window, tenanted deployment", func(t *testing.T) {
+		rendered := RenderRevertCommandAlreadyHandled(RevertWindowCommandAlreadyHandledData{
+			ApplyID:        "apply_abc123",
+			Environment:    "staging",
+			RequestedBy:    "alice",
+			Tenant:         "alpha",
+			ApplyState:     "revert_window",
+			InRevertWindow: true,
+		})
+		assert.Contains(t, rendered, "## Revert Already Handled")
+		assert.Contains(t, rendered, "@alice")
+		assert.Contains(t, rendered, "comment `schemabot revert apply_abc123 -e staging --tenant alpha`", "the retry carries the tenant flag the deployment requires")
+	})
+
+	t.Run("skip-revert ran, schema change ended", func(t *testing.T) {
+		rendered := RenderSkipRevertCommandAlreadyHandled(RevertWindowCommandAlreadyHandledData{
+			ApplyID:     "apply_abc123",
+			Environment: "staging",
+			Ran:         true,
+			ApplyState:  "completed",
+			Terminal:    true,
+		})
+		assert.Contains(t, rendered, "## Skip-Revert Already Handled")
+		assert.Contains(t, rendered, "SchemaBot already handled this skip-revert command, and the skip-revert ran. The schema change is now `completed`; the PR progress comment shows how it ended.")
+		assert.NotContains(t, rendered, "schemabot skip-revert", "a skip-revert that ran needs no retry")
+		assert.NotContains(t, rendered, "Requested by")
+	})
 }

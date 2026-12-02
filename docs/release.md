@@ -87,25 +87,30 @@ Pushing a `vX.Y.Z` tag triggers two workflows:
 
 | Workflow | Artifacts |
 | --- | --- |
-| `Release` (GoReleaser) | `schemabot` binaries for linux/amd64, linux/arm64, darwin/arm64, plus checksums, attached to a GitHub Release |
+| `Release` (GoReleaser) | `schemabot` binaries for linux/amd64, linux/arm64, darwin/arm64, plus checksums, attached to a GitHub Release; then a formula update opened in `block/homebrew-tap` |
 | `Docker & Helm` | `ghcr.io/block/schemabot:vX.Y.Z` and the Helm chart at `oci://ghcr.io/block/charts/schemabot` |
 
 Nothing else is required. There is no manual artifact step.
 
 ## Update Homebrew
 
-After the release artifacts are available, update the formula in
-[block/homebrew-tap](https://github.com/block/homebrew-tap). Its bump workflow downloads each
-platform archive, records its checksum, and opens a formula update for review:
+The `Release` workflow's `homebrew` job updates the formula in
+[block/homebrew-tap](https://github.com/block/homebrew-tap) on every tag. It triggers the tap's
+bump workflow, which downloads each platform archive, records its checksum, and opens a formula
+update for review. Merge that PR after its checks pass. Users then receive the release with
+`brew upgrade block/tap/schemabot`; Homebrew maintains the `schemabot` command on PATH.
+
+A pre-release tag, one with a hyphen such as `v1.2.0-rc.1`, skips the job, so it never moves the
+stable formula.
+
+If the `homebrew` job fails, the `Release` run turns red and GitHub notifies whoever pushed the
+tag. The release itself is already published. Fix the cause, then re-run the job, or trigger the
+bump by hand:
 
 ```bash
 gh workflow run bump-formula.yaml --repo block/homebrew-tap \
   -f repo=block/schemabot -f formula=schemabot -f tag=vX.Y.Z
 ```
-
-Replace `vX.Y.Z` with the tag just released. Merge the generated formula PR after its checks
-pass. Users then receive that release with `brew upgrade block/tap/schemabot`; Homebrew
-maintains the `schemabot` command on PATH.
 
 The formula supports Apple Silicon macOS and Linux arm64/amd64, matching the published
 archives. Verify `schemabot init` from a fresh application directory before advertising a
@@ -309,6 +314,11 @@ operator creates it by hand, so it always belongs in the release notes with its
 statement (see [storage-schema.md](./storage-schema.md)). A destructive
 change is a coordinated operation and belongs in the release notes with
 instructions, not in a routine patch release.
+
+A column the code stops writing, or stops naming at all, is a step in
+[Retiring a column](./storage-schema.md#retiring-a-column). Check that its entry
+there is up to date, and when the release takes step 2, put the entry's check
+query and the drop instructions in the release notes.
 
 The diff does not have to be read out of the files by hand. Name the release
 being tested and the command answers it against the live database:

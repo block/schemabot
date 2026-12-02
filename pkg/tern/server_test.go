@@ -82,6 +82,10 @@ func (c planErrorClient) Plan(context.Context, *ternv1.PlanRequest) (*ternv1.Pla
 	return nil, c.err
 }
 
+func (c planErrorClient) PlanDiff(context.Context, *ternv1.PlanRequest) (*ternv1.PlanDiffResponse, error) {
+	return nil, c.err
+}
+
 type noopControlClient struct {
 	Client
 }
@@ -222,23 +226,28 @@ func TestServerPullSchemaMapsKnownErrorsToStatusCode(t *testing.T) {
 }
 
 // A plan the engine refuses is the schema files' to fix, so the server answers
-// FailedPrecondition, which callers do not alert on. Any other plan failure is
-// the server's and stays Internal.
+// FailedPrecondition, which callers do not alert on, with the refusal's own
+// text: a wrap added on the way out, which can name an address, stays in this
+// server's log. Any other plan failure is the server's and stays Internal.
 func TestServerPlanMapsRefusalToFailedPrecondition(t *testing.T) {
+	const refusal = "keyspace orders has no schema file for 1 sequence table(s)"
 	testCases := []struct {
-		name string
-		err  error
-		want codes.Code
+		name        string
+		err         error
+		wantCode    codes.Code
+		wantMessage string
 	}{
 		{
-			name: "engine refused the plan",
-			err:  fmt.Errorf("plan keyspace orders: %w", &engine.PlanRefusedError{Err: errors.New("keyspace orders has no schema file for 1 sequence table(s)")}),
-			want: codes.FailedPrecondition,
+			name:        "engine refused the plan under a wrap that names an address",
+			err:         fmt.Errorf("plan keyspace orders via 10.0.0.5:3306: %w", &engine.PlanRefusedError{Err: errors.New(refusal)}),
+			wantCode:    codes.FailedPrecondition,
+			wantMessage: refusal,
 		},
 		{
-			name: "engine failed",
-			err:  errors.New("connect to topology: connection refused"),
-			want: codes.Internal,
+			name:        "engine failed",
+			err:         errors.New("connect to topology: connection refused"),
+			wantCode:    codes.Internal,
+			wantMessage: "connect to topology: connection refused",
 		},
 	}
 
@@ -248,8 +257,13 @@ func TestServerPlanMapsRefusalToFailedPrecondition(t *testing.T) {
 
 			_, err := server.Plan(t.Context(), &ternv1.PlanRequest{Database: "orders"})
 			require.Error(t, err)
-			assert.Equal(t, tc.want, status.Code(err))
-			assert.Equal(t, tc.err.Error(), status.Convert(err).Message())
+			assert.Equal(t, tc.wantCode, status.Code(err))
+			assert.Equal(t, tc.wantMessage, status.Convert(err).Message())
+
+			_, err = server.PlanDiff(t.Context(), &ternv1.PlanRequest{Database: "orders"})
+			require.Error(t, err)
+			assert.Equal(t, tc.wantCode, status.Code(err), "a rollout member is planned with PlanDiff")
+			assert.Equal(t, tc.wantMessage, status.Convert(err).Message())
 		})
 	}
 }
@@ -643,4 +657,20 @@ func TestServerApplyReportsAFailedConflictReadAsRetryable(t *testing.T) {
 	assert.Equal(t, codes.Internal, status.Code(err))
 	assert.Contains(t, err.Error(), "tasks storage unavailable")
 	assert.True(t, isRetryableRemoteApplyError(err), "the control plane retries a failed conflict read")
+}
+
+// A pull the target refuses is the owner's to fix, so the server answers
+// FailedPrecondition with the refusal's own text. The wraps added on the way
+// out and the refusal's cause can name the host, so they stay in this log.
+func TestServerPullSchemaAnswersARefusalWithItsText(t *testing.T) {
+	const refusal = "the connection to the target does not keep one PostgreSQL session"
+	err := fmt.Errorf("pull PostgreSQL schema: %w", &engine.PlanRefusedError{
+		Err: engine.OperatorErrorf(errors.New("dial db.internal.example:6543"), "%s", refusal),
+	})
+	server := NewServer(pullSchemaErrorClient{err: err}, slog.Default())
+
+	_, got := server.PullSchema(t.Context(), &ternv1.PullSchemaRequest{Database: "orders"})
+	require.Error(t, got)
+	assert.Equal(t, codes.FailedPrecondition, status.Code(got))
+	assert.Equal(t, refusal, status.Convert(got).Message())
 }

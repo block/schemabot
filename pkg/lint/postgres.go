@@ -210,10 +210,11 @@ func lintPostgresCreateTable(create *pgproto.CreateStmt, allowedPKTypes []string
 
 	if len(pkColumns) == 0 {
 		results = append(results, Result{
-			Table:    tableName,
-			Linter:   postgresLinterPrimaryKey,
-			Message:  "No primary key defined",
-			Severity: "warning",
+			Table:      tableName,
+			Linter:     postgresLinterPrimaryKey,
+			Message:    "No primary key defined",
+			Severity:   "warning",
+			Suggestion: "Every table should have an explicit primary key",
 		})
 		return results
 	}
@@ -228,11 +229,12 @@ func lintPostgresCreateTable(create *pgproto.CreateStmt, allowedPKTypes []string
 			continue
 		}
 		results = append(results, Result{
-			Table:    tableName,
-			Column:   column,
-			Linter:   postgresLinterPrimaryKey,
-			Message:  fmt.Sprintf("Primary key column %q in table %q uses %q; allowed types: %s", column, tableName, columnType.display(), strings.Join(allowedPKTypes, ", ")),
-			Severity: "warning",
+			Table:      tableName,
+			Column:     column,
+			Linter:     postgresLinterPrimaryKey,
+			Message:    fmt.Sprintf("Primary key column %q in table %q uses %q", column, tableName, columnType.display()),
+			Severity:   "warning",
+			Suggestion: fmt.Sprintf("Change column %q to a supported column type (%s)", column, quotedTypeList(allowedPKTypes)),
 		})
 	}
 	return results
@@ -386,9 +388,19 @@ func (t postgresColumnType) isFloat() bool {
 // postgresIndex is one btree key the redundancy rule compares: the primary
 // key, a UNIQUE constraint, or a CREATE INDEX statement from the entry.
 type postgresIndex struct {
-	Name  string
-	Type  string // "PRIMARY KEY", "UNIQUE", or "INDEX"
-	Parts []postgresIndexPart
+	Name string
+	Type string // "PRIMARY KEY", "UNIQUE", or "INDEX"
+	// ConstraintOwned records that a table constraint owns this index rather
+	// than a CREATE INDEX statement. PostgreSQL refuses DROP INDEX on one, so
+	// advice that names it has to say to drop the constraint instead.
+	ConstraintOwned bool
+	Parts           []postgresIndexPart
+}
+
+// enforcesUniqueness reports whether dropping this index would give up a
+// uniqueness guarantee.
+func (i postgresIndex) enforcesUniqueness() bool {
+	return i.Type == "PRIMARY KEY" || i.Type == "UNIQUE"
 }
 
 // postgresIndexPart is one plain column key part with its sort direction.
@@ -431,10 +443,11 @@ func lintPostgresRedundantIndexes(create *pgproto.CreateStmt, indexStmts []*pgpr
 				continue
 			}
 			results = append(results, Result{
-				Table:    tableName,
-				Linter:   postgresLinterRedundantIndexes,
-				Message:  postgresRedundancyMessage(index, other),
-				Severity: "warning",
+				Table:      tableName,
+				Linter:     postgresLinterRedundantIndexes,
+				Message:    postgresRedundancyMessage(index, other),
+				Severity:   "warning",
+				Suggestion: postgresRedundancySuggestion(index, other),
 			})
 			// Report an index against the first index that covers it.
 			break
@@ -490,6 +503,7 @@ func postgresConstraintIndex(c *pgproto.Constraint, columns []string) (postgresI
 	if len(columns) == 0 || len(c.GetIncluding()) > 0 || c.GetNullsNotDistinct() {
 		return postgresIndex{}, false
 	}
+	index.ConstraintOwned = true
 	index.Name = c.GetConname()
 	if index.Name == "" {
 		// An inline constraint carries no name until the server assigns one;
@@ -565,6 +579,101 @@ func postgresIndexPartsPrefix(a, b []postgresIndexPart) bool {
 		}
 	}
 	return true
+}
+
+// quotedTypeList renders a type allow-list the way a suggestion names it:
+// each type quoted, comma separated, so the advice reads the same on every
+// engine.
+func quotedTypeList(types []string) string {
+	quoted := make([]string, len(types))
+	for i, t := range types {
+		quoted[i] = fmt.Sprintf("%q", t)
+	}
+	return strings.Join(quoted, ", ")
+}
+
+// postgresRedundancySuggestion is the advice beside a redundancy finding:
+// drop the covered index, naming what covers it. A prefix finding carries
+// Spirit's wording for the MySQL rule, except that Spirit explains a
+// primary-key prefix by way of InnoDB's clustered index, which PostgreSQL has
+// no equivalent of, so that case states the reason that is true here.
+// Duplicates are delegated, because what an operator can safely drop there
+// depends on what else enforces the same guarantee.
+func postgresRedundancySuggestion(redundant, covering postgresIndex) string {
+	if len(redundant.Parts) == len(covering.Parts) {
+		return postgresDuplicateSuggestion(redundant, covering)
+	}
+	if covering.Type == "PRIMARY KEY" {
+		return fmt.Sprintf("Consider dropping index %q as it is fully covered by the PRIMARY KEY. "+
+			"The index backing the PRIMARY KEY already serves lookups on its leading columns.",
+			redundant.Name)
+	}
+	return fmt.Sprintf("Consider dropping index %q as it is fully covered by %q. "+
+		"The longer index can satisfy all queries that would use the shorter index.",
+		redundant.Name, covering.Name)
+}
+
+// postgresDuplicateSuggestion is the advice for a finding whose index has the
+// same key parts as the index covering it.
+//
+// Following every finding in the report must leave the table enforcing and
+// serving what it did before, so the advice depends on whether the audit also
+// reports the other index of the pair. When it does, the two findings describe
+// one pair from both sides, and advice to drop the index each one names would
+// have an operator working down the list drop both: the uniqueness guarantee
+// goes with them when they enforce one, and the lookups they served when they
+// do not. So a mutual pair is told to keep one of the two. When it does not,
+// only the redundant index is reported and the advice can name it outright.
+func postgresDuplicateSuggestion(redundant, covering postgresIndex) string {
+	if postgresIndexRedundantTo(covering, redundant) {
+		return postgresMutualDuplicateSuggestion(redundant, covering)
+	}
+	if covering.Type == "PRIMARY KEY" {
+		// A constraint owns the index, so DROP INDEX is refused outright and
+		// the advice has to name the constraint.
+		if redundant.ConstraintOwned {
+			return fmt.Sprintf("Drop the constraint that owns %q rather than the index, as PostgreSQL refuses "+
+				"DROP INDEX on a constraint-owned index. The PRIMARY KEY continues to enforce uniqueness.",
+				redundant.Name)
+		}
+		return fmt.Sprintf("Drop index %q as it duplicates the PRIMARY KEY. "+
+			"The PRIMARY KEY already provides all the functionality of this index.",
+			redundant.Name)
+	}
+	return fmt.Sprintf("Drop index %q as it is an exact duplicate of %q. "+
+		"Duplicate indexes waste space and slow down writes with no benefit.",
+		redundant.Name, covering.Name)
+}
+
+// postgresMutualDuplicateSuggestion is the advice for one side of a pair the
+// audit reports in both directions: drop either index, not both, saying what
+// the survivor keeps. Where a constraint owns an index of the pair, the advice
+// says so, because removing that one means dropping its constraint.
+func postgresMutualDuplicateSuggestion(redundant, covering postgresIndex) string {
+	columns := postgresIndexColumnsPhrase(redundant)
+	keeps := "still serves queries on " + columns
+	if redundant.enforcesUniqueness() {
+		keeps = "is what enforces uniqueness on " + columns
+	}
+	advice := fmt.Sprintf("Drop either %q or %q, not both, as the one that remains %s.",
+		redundant.Name, covering.Name, keeps)
+	switch {
+	case redundant.ConstraintOwned && covering.ConstraintOwned:
+		return advice + " Both belong to constraints and PostgreSQL refuses DROP INDEX on either, " +
+			"so drop the constraint of the one you remove."
+	case redundant.ConstraintOwned:
+		return advice + postgresConstraintOwnedNote(redundant)
+	case covering.ConstraintOwned:
+		return advice + postgresConstraintOwnedNote(covering)
+	}
+	return advice
+}
+
+// postgresConstraintOwnedNote tells the operator how to remove an index a
+// constraint owns, since the DROP INDEX the rest of the advice implies is
+// refused for it.
+func postgresConstraintOwnedNote(owned postgresIndex) string {
+	return fmt.Sprintf(" PostgreSQL refuses DROP INDEX on %q, so to remove it, drop the constraint that owns it.", owned.Name)
 }
 
 // postgresRedundancyMessage words a finding the way Spirit does so the two

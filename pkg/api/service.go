@@ -344,6 +344,18 @@ type Service struct {
 	// against any still-live per-driver observer.
 	OnApplyTerminalSummary ApplyTerminalSummaryCallback
 
+	// OnMergeGateRecorded is called after a drive tail durably records a
+	// merge gate request. A merge gate consumer registers it to start draining
+	// at once instead of on its next poll; the durable request row stays the
+	// source of truth, so a lost wake-up only costs poll latency, never the
+	// fan-out.
+	//
+	// Registration doubles as the drive tails' consumer signal: when nil,
+	// nothing on this server drains requests or refreshes PR check state, so
+	// drive tails skip recording entirely. Implementations must be non-blocking and safe
+	// for concurrent drivers.
+	OnMergeGateRecorded func()
+
 	pendingObserverMu sync.Mutex
 	pendingObservers  map[pendingObserverKey]*pendingObserverEntry
 
@@ -851,9 +863,10 @@ func (s *Service) createRemoteTernClient(key, deployment, environment string) (t
 	// Create gRPC client lazily
 	// Pass storage so GRPCClient can manage applies (heartbeats, progress tracking)
 	client, err := tern.NewGRPCClient(tern.Config{
-		Address: address,
-		Storage: s.storage,
-		Logger:  s.logger,
+		Address:        address,
+		Storage:        s.storage,
+		Logger:         s.logger,
+		ChangeEventApp: s.config.DatabaseApp,
 	})
 	if err != nil {
 		// The client dials lazily, so a failure here is the address itself,
@@ -1048,9 +1061,11 @@ func (s *Service) newLocalTernClient(key, database, dbType string, envConfig Env
 		Database:                              database,
 		Type:                                  dbType,
 		TargetDSN:                             targetDSN,
+		TableOwner:                            envConfig.TableOwner,
 		Metadata:                              metadata,
 		PostgresNativeSafeTableSizeLimitBytes: s.config.Postgres.NativeSafeTableSizeLimit(),
 		PostgresConcurrentIndexMaxDuration:    s.config.Postgres.ConcurrentIndexMaxDurationOrDefault(),
+		PostgresValidateMaxDuration:           s.config.Postgres.ValidateMaxDurationOrDefault(),
 		WakeOperator:                          s.wakeOperator,
 		EngineFactories:                       engineFactories,
 	}, s.storage, s.logger)

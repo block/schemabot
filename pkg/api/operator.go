@@ -129,11 +129,19 @@ func (s *Service) StartOperator(ctx context.Context) {
 		s.reaperLoop(driverCtx, stop, expiryEvery, "ended operation", s.runEndedOperationPass)
 	})
 	s.maintenanceWg.Go(func() {
+		s.reaperLoop(driverCtx, stop, ArtifactReleaseRetryInterval, "artifact release retry", s.runArtifactReleasePass)
+	})
+	s.maintenanceWg.Go(func() {
 		s.operatorHeartbeatLoop(driverCtx, stop, heartbeatEvery, server)
 	})
 	if pass, ok := s.branchReconcilePass(); ok {
 		s.maintenanceWg.Go(func() {
 			s.reaperLoop(driverCtx, stop, BranchReconcileInterval, "branch reconcile", pass)
+		})
+	}
+	if pass, interval, ok := s.storageRetentionPass(); ok {
+		s.maintenanceWg.Go(func() {
+			s.reaperLoop(driverCtx, stop, interval, "storage retention", pass)
 		})
 	}
 
@@ -146,7 +154,7 @@ func (s *Service) StartOperator(ctx context.Context) {
 		"deferred_cutover_drivers", storage.DeferredCutoverDrivers(driverCount),
 		"server_id", server.ServerID,
 		"heartbeat_interval", heartbeatEvery,
-		"max_drivers_per_apply", storage.BuildOptions(storage.WithMaxDriversPerApply(s.config.MaxDriversPerApply)).MaxDriversPerApply,
+		"max_drivers_per_apply", s.config.OperationsAtOnce(),
 		"interval", s.operatorPollInterval,
 		"stranded_reaper_interval", reaperEvery,
 		"retryable_expiry_interval", expiryEvery)
@@ -715,7 +723,7 @@ func (s *Service) operatorDriver(ctx context.Context, driverID int, stop <-chan 
 		s.logger.Debug("operator driver stopping before its first claim; claiming has stopped", "driver", driverID)
 		return
 	}
-	s.drivePasses(ctx, driverID, stop)
+	s.drivePasses(ctx, driverID, stop, passPolled)
 
 	for {
 		select {
@@ -733,13 +741,13 @@ func (s *Service) operatorDriver(ctx context.Context, driverID int, stop <-chan 
 				return
 			}
 			s.logger.Debug("operator driver woke for queued apply", "driver", driverID)
-			s.drivePasses(ctx, driverID, stop)
+			s.drivePasses(ctx, driverID, stop, passExpectsWork)
 		case <-ticker.C:
 			if claimGateClosed(stop) {
 				s.logger.Debug("operator driver stopping instead of a polled claim; claiming has stopped", "driver", driverID)
 				return
 			}
-			s.drivePasses(ctx, driverID, stop)
+			s.drivePasses(ctx, driverID, stop, passPolled)
 		}
 	}
 }
@@ -774,10 +782,97 @@ func claimGateClosed(stop <-chan struct{}) bool {
 // Every repeated pass goes back through driveTick, so it re-reads the context
 // and the claim gate before its first claim query exactly as a polled pass
 // does, and the ladder keeps its rung order on every pass.
-func (s *Service) drivePasses(ctx context.Context, driverID int, stop <-chan struct{}) {
-	for s.driveTick(ctx, driverID, stop) {
-		s.logger.Debug("operator: claimed work settled and may have made other work claimable; running the claim ladder again before waiting for a wake or tick",
-			"driver", driverID)
+//
+// A pass whose claim lost a claimable operation to a transaction holding its
+// row (claimContended) runs again after a short backoff, a bounded number of
+// times, since the row is free again as soon as that transaction ends. Without
+// the retry, a driver woken for exactly that operation would go back to sleep
+// and leave it unstarted for a poll interval.
+//
+// Telling contention apart from an empty claim costs a second claim query
+// whenever the claim takes nothing, so only passes with reason to expect work
+// ask for it (see claimPass). A run that starts on a poll tick asks from its
+// second pass on, once a settled pass has given it that reason.
+func (s *Service) drivePasses(ctx context.Context, driverID int, stop <-chan struct{}, pass claimPass) {
+	contendedRetries := 0
+	for {
+		switch s.driveTick(ctx, driverID, stop, pass) {
+		case claimSettled:
+			contendedRetries = 0
+			pass = passExpectsWork
+			s.logger.Debug("operator: claimed work settled and may have made other work claimable; running the claim ladder again before waiting for a wake or tick",
+				"driver", driverID)
+		case claimContended:
+			if contendedRetries >= contendedClaimRetries {
+				s.reportContendedClaimExhausted(ctx, driverID, contendedRetries)
+				return
+			}
+			backoff := contendedClaimBackoff << contendedRetries
+			contendedRetries++
+			if !s.waitForContendedClaimRetry(ctx, driverID, stop, backoff) {
+				return
+			}
+		default:
+			return
+		}
+	}
+}
+
+// claimPass says whether a pass of the claim ladder has reason to expect
+// claimable work, which decides whether its operation claim asks storage to
+// report contention (storage.ReportClaimContention). Asking costs a second
+// claim query whenever the claim takes nothing, and on an idle plane every
+// polled claim takes nothing, so a polled pass does not ask.
+type claimPass int
+
+const (
+	// passPolled is a pass that runs because the poll interval came round, or
+	// because the driver started. Nothing names work for it to claim.
+	passPolled claimPass = iota
+	// passExpectsWork is a pass that has a reason to expect claimable work: a
+	// wake queued work for it, or the pass before it settled work, which can
+	// make the next unit claimable, or the pass before it was contended.
+	passExpectsWork
+)
+
+// reportContendedClaimExhausted records that every retry was contended: each
+// claim took nothing while its lock-free reread found a claimable operation.
+// Each reread is a fresh snapshot, so successive retries can find different
+// operations, and a reread can find one that became claimable after its claim
+// ran. Repeated contention is therefore the finding, not one row held by one
+// long transaction. The work waits for the driver's next wake or tick.
+func (s *Service) reportContendedClaimExhausted(ctx context.Context, driverID, retries int) {
+	s.logger.Warn("operator: every claim retry took no apply_operation while its lock-free reread found one claimable; the driver leaves the work to its next wake or tick. The rereads are separate snapshots, so this is repeated contention, not proof that one transaction held one row",
+		"driver", driverID, "lease_owner", driverLeaseOwner(driverID), "retries", retries)
+	metrics.RecordOperatorClaimFailure(ctx, "operation_claim_contention_exhausted")
+}
+
+// contendedClaimRetries bounds how many times in a row a driver claims again
+// after a contended claim before it leaves the work to its next wake or tick.
+// The transactions that hold a claimable row are short, so the first retry
+// almost always takes it; the bound keeps a row held by a long transaction
+// from turning the driver into a polling loop.
+const contendedClaimRetries = 5
+
+// contendedClaimBackoff is the wait before the first retry of a contended
+// claim. Each further retry doubles it.
+const contendedClaimBackoff = 25 * time.Millisecond
+
+// waitForContendedClaimRetry waits out the backoff before a contended claim
+// runs again. It reports false when the operator is shutting down or has
+// stopped claiming, so the driver returns instead of claiming.
+func (s *Service) waitForContendedClaimRetry(ctx context.Context, driverID int, stop <-chan struct{}, backoff time.Duration) bool {
+	timer := time.NewTimer(backoff)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-stop:
+		s.logger.Debug("operator: not retrying a contended claim; claiming has stopped", "driver", driverID)
+		return false
+	case <-ctx.Done():
+		s.logger.Debug("operator: not retrying a contended claim; the operator is shutting down", "driver", driverID)
+		return false
 	}
 }
 
@@ -794,27 +889,28 @@ func (s *Service) drivePasses(ctx context.Context, driverID int, stop <-chan str
 // it again before each claim query, so a pass overlapping StopClaiming claims
 // nothing after the closure it can observe (AV-14).
 //
-// It reports whether the pass settled the work it claimed, which is the only
-// case in which the driver runs another pass without waiting.
-func (s *Service) driveTick(ctx context.Context, driverID int, stop <-chan struct{}) (settled bool) {
+// It reports what the pass did with its claim. A pass that settled the work
+// it claimed runs again at once, and a contended one runs again after a short
+// backoff; every other outcome waits for the next wake or tick.
+func (s *Service) driveTick(ctx context.Context, driverID int, stop <-chan struct{}, pass claimPass) (outcome claimOutcome) {
 	// The driver's select can pick a ready ticker over an equally ready
 	// ctx.Done(), so a tick can start after the operator has already been told
 	// to stop. Every claim it made would fail against the cancelled context and
 	// report a failure the successor driver is about to retry.
 	if ctx.Err() != nil {
 		s.logger.Debug("operator: skipping the claim ladder; the operator is shutting down", "driver", driverID)
-		return false
+		return claimFellThrough
 	}
 	if claimGateClosed(stop) {
 		s.logger.Debug("operator: skipping the claim ladder; claiming has stopped", "driver", driverID)
-		return false
+		return claimFellThrough
 	}
 	err := panicsafe.Call(func() error {
-		settled = s.recoverApplies(ctx, driverID, stop) == claimSettled
+		outcome = s.recoverApplies(ctx, driverID, stop, pass)
 		return nil
 	})
 	if err == nil {
-		return settled
+		return outcome
 	}
 	var tickPanic *panicsafe.Error
 	if !errors.As(err, &tickPanic) {
@@ -822,14 +918,14 @@ func (s *Service) driveTick(ctx context.Context, driverID int, stop <-chan struc
 		// only a contained panic reaches here today; keep the signal if that
 		// invariant ever changes.
 		s.logger.Error("operator: drive tick failed", "driver", driverID, "error", err)
-		return false
+		return claimSpent
 	}
 	s.logger.Error("operator: drive tick panicked; the driver continues and retries on the next tick",
 		"driver", driverID,
 		"panic", fmt.Sprint(tickPanic.Value),
 		"stack", string(tickPanic.Stack))
 	metrics.RecordRecoveredPanic(ctx, "operator_tick")
-	return false
+	return claimSpent
 }
 
 // claimOutcome is what one rung of the claim ladder did with its pass. It keeps
@@ -848,6 +944,12 @@ const (
 	// flight, or it ended in a retry. The driver waits for its next wake or
 	// tick.
 	claimSpent
+	// claimContended means the rung took nothing although a lock-free reread
+	// found an operation claimable, usually because another transaction held
+	// its row for an instant (storage.ErrOperationClaimContended). The pass ends, and the driver
+	// claims again after a short backoff rather than waiting for its next wake
+	// or tick.
+	claimContended
 	// claimSettled means the rung drove the work it claimed to a settled
 	// outcome, which can make other work claimable. The driver runs the ladder
 	// again at once.
@@ -906,6 +1008,12 @@ func (s *Service) appendApplyLog(ctx context.Context, logger *slog.Logger, entry
 		logger.Warn("operator: failed to append to the apply log; the apply's own log will not state "+record,
 			append(slices.Clone(logAttrs), "error", err)...)
 	}
+}
+
+// DrivesInFlight reports how many of this process's operator drivers hold
+// claimed work right now.
+func (s *Service) DrivesInFlight() int64 {
+	return s.driversBusy.Load()
 }
 
 // markDriverBusy records that a driver's claim succeeded and it now holds
@@ -984,7 +1092,7 @@ func (s *Service) wakeIdleDriver(driverID int, op *storage.ApplyOperation) {
 // top: a rung's query can find nothing to claim, and the next rung then runs
 // after time in which StopClaiming may have closed the gate. Each rung
 // therefore reads the gate as late as it can before its own query (AV-14).
-func (s *Service) recoverApplies(ctx context.Context, driverID int, stop <-chan struct{}) claimOutcome {
+func (s *Service) recoverApplies(ctx context.Context, driverID int, stop <-chan struct{}, pass claimPass) claimOutcome {
 	owner := driverLeaseOwner(driverID)
 
 	// Service a pending stop with no claimable operation to carry it before
@@ -1019,7 +1127,7 @@ func (s *Service) recoverApplies(ctx context.Context, driverID int, stop <-chan 
 	if s.claimGateClosedBeforeRung(stop, driverID, "operation") {
 		return claimFellThrough
 	}
-	return s.recoverApplyOperation(ctx, driverID, owner)
+	return s.recoverApplyOperation(ctx, driverID, owner, pass)
 }
 
 // reservedDriverID is the driver on each pod that never starts, resumes, or
@@ -1077,9 +1185,17 @@ func (s *Service) claimGateClosedBeforeRung(stop <-chan struct{}, driverID int, 
 // emits exactly one operation per apply, the operation-scoped drive resolves to
 // the same tasks as the whole apply. It reports claimSettled only when the
 // drive succeeded and settled the operation it claimed.
-func (s *Service) recoverApplyOperation(ctx context.Context, driverID int, owner string) claimOutcome {
+func (s *Service) recoverApplyOperation(ctx context.Context, driverID int, owner string, pass claimPass) claimOutcome {
 	claimOptions := s.operationClaimOptions(driverID)
+	if pass == passExpectsWork {
+		claimOptions = append(claimOptions, storage.ReportClaimContention())
+	}
 	op, err := s.storage.ApplyOperations().FindNextApplyOperation(ctx, owner, claimOptions...)
+	if errors.Is(err, storage.ErrOperationClaimContended) {
+		s.logger.Debug("operator: the claim took no apply_operation but a lock-free reread found one claimable; claiming again shortly",
+			"driver", driverID, "lease_owner", owner, "error", err)
+		return claimContended
+	}
 	if err != nil {
 		s.logClaimFailure(ctx, "operator: failed to claim apply_operation", "operation_storage_error",
 			"driver", driverID, "lease_owner", owner, "error", err)
@@ -1305,8 +1421,8 @@ func (s *Service) recoverSingleApplyOperation(ctx context.Context, driverID int,
 	//   - dualLeaseCtx carries both for the engine run, which writes both the
 	//     operation's tasks and the parent applies row.
 	applyLeaseCtx := storage.WithApplyLease(ctx, applyLease)
-	operationLeaseCtx := storage.WithOperationLease(ctx, opLease)
-	dualLeaseCtx := storage.WithOperationLease(applyLeaseCtx, opLease)
+	operationLeaseCtx := storage.WithOperationChangeAttempt(storage.WithOperationLease(ctx, opLease), op)
+	dualLeaseCtx := storage.WithApplyLease(operationLeaseCtx, applyLease)
 
 	// The claimed operation row's deployment is the authoritative routing key
 	// for the drive: RoutingClient.ResumeApplyOperation reloads the operation
@@ -1352,18 +1468,14 @@ func (s *Service) recoverSingleApplyOperation(ctx context.Context, driverID int,
 			return claimSpent
 		}
 		var drivePanic *panicsafe.Error
-		if !errors.As(resumeErr, &drivePanic) && !postTerminalReconcileSettlesHere(runCtx, resumeErr) {
+		if !errors.As(resumeErr, &drivePanic) && !settledDriveErrorAllowsOperationUpdate(runCtx, resumeErr) {
 			// Transient drive failures, and a drive this driver may no longer
 			// write for, leave the operation claimable so a later poll retries
 			// it; resumeClaimedApply already logged the cause.
 			return claimSpent
 		}
-		// A contained drive panic already failed this operation's tasks and the
-		// parent apply. A drive that stored the apply's terminal outcome and then
-		// could not answer a request after it has settled the schema change, and
-		// nothing re-claims a settled apply to finish that work. Either way, fall
-		// through so the operation row is persisted from its now-terminal tasks
-		// immediately and the post-drive settlement answers the requests the
+		// The drive already recorded the outcome. Persist the operation from
+		// its settled tasks under this claim before answering any requests the
 		// outcome resolves.
 	}
 
@@ -1434,12 +1546,18 @@ func (s *Service) recoverSingleApplyOperation(ctx context.Context, driverID int,
 		return claimSpent
 	}
 
-	if _, err := s.updateApplyStateFromOperations(applyLeaseCtx, driverID, finalApply, allowLeaseScopedFailedReopen); err != nil {
+	projection, err := s.updateApplyStateFromOperations(applyLeaseCtx, driverID, finalApply, allowLeaseScopedFailedReopen)
+	if err != nil {
 		s.logger.Error("operator: failed to update derived apply state from apply_operations",
 			append(finalApply.LogAttrs(),
 				"driver", driverID, "apply_operation_id", op.ID, "operation_deployment", op.Deployment, "error", err)...)
 		return claimSpent
 	}
+
+	// The merge gate request depends only on the apply settling to terminal
+	// success; record it before control-request cleanup so a cleanup error
+	// cannot suppress it.
+	s.recordMergeGateIfApplyResolved(applyLeaseCtx, driverID, finalApply, projection.DerivedState)
 
 	// If the derived state above settled the apply terminally and a command is
 	// still pending, settle it now so the request does not linger after the
@@ -1658,7 +1776,7 @@ func (s *Service) forgetResumeObserverGeneration(applyID int64, generation uint6
 // drive — the driver owns only its operation row and tasks; the parent state and
 // the once-only terminal summary are this method's projection responsibility.
 func (s *Service) driveClaimedMultiOperation(ctx context.Context, driverID int, op *storage.ApplyOperation, opLease storage.OperationLease, cutover bool) claimOutcome {
-	operationLeaseCtx := storage.WithOperationLease(ctx, opLease)
+	operationLeaseCtx := storage.WithOperationChangeAttempt(storage.WithOperationLease(ctx, opLease), op)
 
 	apply, err := s.storage.Applies().Get(operationLeaseCtx, op.ApplyID)
 	if err != nil {
@@ -1878,6 +1996,11 @@ func (s *Service) driveClaimedMultiOperation(ctx context.Context, driverID int, 
 	// anyway — an unsettled request is recoverable by a later drive or, once the
 	// apply is quiescent and undriven, by the reaper's stranded control-request
 	// sweep; a summary this projection alone owed is not.
+	// Like the terminal summary, the merge gate request depends only on the
+	// apply settling to terminal success; record it before control-request
+	// settlement so a settle error cannot suppress it.
+	s.recordMergeGateIfApplyResolved(operationLeaseCtx, driverID, finalApply, result.DerivedState)
+
 	settleErr := s.completePendingControlRequestsIfApplyResolved(operationLeaseCtx, s.driverLogger(driverID), finalApply.ID)
 	if settleErr != nil {
 		s.logger.Error("operator: failed to complete pending control requests for resolved apply; terminal summary will omit the command",
@@ -2270,6 +2393,12 @@ func (s *Service) settleStopReconciliation(applyLeaseCtx context.Context, driver
 		return claimSpent
 	}
 
+	// Like the terminal summary, the merge gate request depends only on the
+	// apply settling to terminal success (the data-plane apply can complete
+	// while a stop was requested); record it before control-request
+	// settlement so a settle error cannot suppress it.
+	s.recordMergeGateIfApplyResolved(applyLeaseCtx, driverID, finalApply, result.DerivedState)
+
 	// Settle first so the summary below can disclose a command this apply outran;
 	// see recoverApplyOperation for why a settle failure does not hold it back.
 	settleErr := s.completePendingControlRequestsIfApplyResolved(applyLeaseCtx, s.driverLogger(driverID), finalApply.ID)
@@ -2396,6 +2525,10 @@ func (s *Service) recoverApplyOperationProjection(ctx context.Context, driverID 
 	if !result.OwnsActiveAppliesGauge {
 		adjustActiveAppliesForProjectedTransition(ctx, apply, result.PreviousState, result.DerivedState)
 	}
+
+	// The repair can settle the apply to terminal success, which owes the same
+	// merge gate request a drive tail records.
+	s.recordMergeGateIfApplyResolved(applyLeaseCtx, driverID, apply, result.DerivedState)
 
 	// Settle first so the summary below can disclose a command this apply outran;
 	// see recoverApplyOperation for why a settle failure does not hold it back.
@@ -2683,6 +2816,124 @@ func (s *Service) completePendingRequestForResolvedApply(ctx context.Context, lo
 	return nil
 }
 
+// hasMergeGateConsumer reports whether a merge gate consumer has registered
+// OnMergeGateRecorded on this server. A consumer is what drains recorded
+// requests and re-plans PR check state, so a nil callback means nothing would
+// ever read a recorded row.
+func (s *Service) hasMergeGateConsumer() bool {
+	return s.OnMergeGateRecorded != nil
+}
+
+// recordMergeGateIfApplyResolved records a durable merge gate request
+// once the apply has settled to terminal success. A completed apply —
+// including a completed rollback — changes the live schema of its
+// (environment, database type, database) target, which stales the stored plan
+// check state of every other open PR planning against that target. A merge
+// gate consumer reads the durable request to re-plan those PRs. Recording is
+// idempotent (one request per apply) and never fails the drive tail: errors
+// are logged and counted. No-op on a server with no merge gate consumer.
+//
+// derivedState is what this pass's projection derived for the apply. A pass
+// that did not derive completed returns without reading storage, so the
+// common non-terminal pass costs nothing. A completed derivation reloads the
+// apply, because the derived-state write operates on a copy and a lost swap
+// means the stored row, not the derivation, is the truth. The drive's own copy,
+// loaded, names the apply when that reload fails.
+//
+// Only completed records. A failed, stopped, or cancelled apply can still have
+// changed the target, since one task failing settles the apply to failed
+// while earlier tasks have already cut over. A failed apply can reopen while
+// sibling operations keep running, and a stopped one resumes, so recording
+// there would fan out before the later cutovers. Requests are unique per
+// apply, so the fan-out at completion would then never run. A cancelled apply
+// settles through control paths outside this drive tail as well. So when an
+// apply ends failed or cancelled, sibling PRs against the target are not
+// re-planned: their stored check state keeps the plan it had. This pass logs
+// that outcome so an operator can re-run those checks.
+func (s *Service) recordMergeGateIfApplyResolved(ctx context.Context, driverID int, loaded *storage.Apply, derivedState string) {
+	applyID := loaded.ID
+	if !s.hasMergeGateConsumer() {
+		s.logger.Debug("operator: no merge gate consumer registered on this server; skipping merge gate recording",
+			"driver", driverID)
+		return
+	}
+	if state.IsState(derivedState, state.Apply.Failed, state.Apply.Cancelled) {
+		s.logUnrecordedMergeGate(ctx, driverID, applyID, derivedState)
+		return
+	}
+	if !state.IsState(derivedState, state.Apply.Completed) {
+		s.logger.Debug("operator: apply did not derive terminal success this pass; no merge gate recorded",
+			"driver", driverID, "derived_state", derivedState)
+		return
+	}
+	apply, err := s.storage.Applies().Get(ctx, applyID)
+	if err != nil {
+		s.logger.Error("operator: failed to reload apply before recording merge gate request; no merge gate request recorded, so sibling PR checks against the target are not re-planned",
+			append(loaded.LogAttrs(), "driver", driverID, "error", fmt.Errorf("reload apply %s: %w", loaded.ApplyIdentifier, err))...)
+		metrics.RecordMergeGateRecordFailure(ctx, loaded.Database, loaded.Environment)
+		return
+	}
+	if apply == nil {
+		s.logger.Error("operator: apply not found while recording merge gate request; sibling PR checks against the target are not re-planned",
+			append(loaded.LogAttrs(), "driver", driverID, "error", fmt.Errorf("reload apply %s: %w", loaded.ApplyIdentifier, storage.ErrApplyNotFound))...)
+		metrics.RecordMergeGateRecordFailure(ctx, loaded.Database, loaded.Environment)
+		return
+	}
+	if !state.IsState(apply.State, state.Apply.Completed) {
+		s.logger.Debug("operator: stored apply is not in terminal success although this pass derived it; no merge gate recorded",
+			append(apply.LogAttrs(), "driver", driverID)...)
+		return
+	}
+
+	recorded, err := s.storage.MergeGateRequests().Record(ctx, &storage.MergeGateRequest{
+		ApplyID:         apply.ID,
+		ApplyIdentifier: apply.ApplyIdentifier,
+		Environment:     apply.Environment,
+		DatabaseType:    apply.DatabaseType,
+		DatabaseName:    apply.Database,
+		Repository:      apply.Repository,
+		ChangeKey:       storage.ChangeKeyForPullRequest(apply.PullRequest),
+		RequestedBy:     apply.Caller,
+	})
+	if err != nil {
+		s.logger.Error("operator: failed to record merge gate request for completed apply; sibling PR checks against the target are not re-planned",
+			append(apply.LogAttrs(), "driver", driverID, "error", err)...)
+		metrics.RecordMergeGateRecordFailure(ctx, apply.Database, apply.Environment)
+		return
+	}
+	if !recorded {
+		s.logger.Debug("operator: merge gate request already recorded for completed apply",
+			append(apply.LogAttrs(), "driver", driverID)...)
+		return
+	}
+	s.logger.Info("operator: recorded merge gate request for completed apply; sibling PR checks against the target will be re-planned",
+		append(apply.LogAttrs(), "driver", driverID)...)
+	metrics.RecordMergeGateRecorded(ctx, apply.Database, apply.Environment, metrics.MergeGateSourceDriveTail)
+	// Non-nil by the consumer gate above; wake the processor to drain now.
+	s.OnMergeGateRecorded()
+}
+
+// logUnrecordedMergeGate reports an apply that ended failed or cancelled, for
+// which no merge gate request is recorded. Its tasks may already have changed
+// the target, so the log names the apply for an operator who re-runs the
+// sibling PR checks. The reload only serves the log: this outcome is rare, and
+// a reload failure still logs what is known.
+func (s *Service) logUnrecordedMergeGate(ctx context.Context, driverID int, applyID int64, derivedState string) {
+	const msg = "operator: apply ended without completing; no merge gate request recorded, so sibling PR checks against the target are not re-planned and must be re-run if the apply changed the schema"
+	apply, err := s.storage.Applies().Get(ctx, applyID)
+	if err != nil {
+		s.logger.Warn(msg, "driver", driverID, "derived_state", derivedState,
+			"error", fmt.Errorf("reload apply %d for log identifiers: %w", applyID, err))
+		return
+	}
+	if apply == nil {
+		s.logger.Warn(msg, "driver", driverID, "derived_state", derivedState,
+			"error", fmt.Errorf("reload apply %d for log identifiers: %w", applyID, storage.ErrApplyNotFound))
+		return
+	}
+	s.logger.Warn(msg, append(apply.LogAttrs(), "driver", driverID, "derived_state", derivedState)...)
+}
+
 // operationLeaseVerdict is what a pre-drive lease re-check concluded. The three
 // answers differ in what this driver still holds, which is what decides whether
 // it has an operation lease to hand back.
@@ -2757,6 +3008,24 @@ func (s *Service) recheckOperationLease(ctx context.Context, driverID int, op *s
 // driver's own claim — keeps the row unclaimable for a full staleness window,
 // which is the stall the release exists to avoid.
 func (s *Service) releaseOperationClaimBeforeDrive(ctx context.Context, driverID int, op *storage.ApplyOperation, opLease storage.OperationLease) {
+	if op.StartsAttempt && state.IsState(op.State, state.ApplyOperation.Pending, state.ApplyOperation.Stopped) {
+		// A claim that never dispatched should remain eligible for its first
+		// start on the next drive. The compare-and-set restores the claim's
+		// prior state only while this driver still owns the unchanged row.
+		returned, err := s.storage.ApplyOperations().ReturnUnstartedClaim(ctx, opLease, op.State)
+		if err != nil {
+			s.logClaimFailure(ctx, "operator: failed to return the claim of an operation that did not start", "unstarted_claim_return_error",
+				append(op.LogAttrs(), "driver", driverID, "error", err)...)
+			return
+		}
+		if returned {
+			return
+		}
+	}
+	s.releaseOperationClaim(ctx, driverID, op, opLease)
+}
+
+func (s *Service) releaseOperationClaim(ctx context.Context, driverID int, op *storage.ApplyOperation, opLease storage.OperationLease) {
 	released, err := s.storage.ApplyOperations().ReleaseClaim(ctx, opLease)
 	if err != nil {
 		s.logClaimFailure(ctx, "operator: failed to release the operation lease this driver will not drive under; the operation is retried once its lease goes stale", "operation_lease_release_error",
@@ -2792,7 +3061,36 @@ func (s *Service) handBackDeferredCutoverDrive(ctx context.Context, driverID int
 	if holdsParent {
 		s.releaseParentApplyClaim(releaseCtx, driverID, apply, op)
 	}
-	s.releaseOperationClaimBeforeDrive(releaseCtx, driverID, op, opLease)
+	s.releaseOperationClaim(releaseCtx, driverID, op, opLease)
+}
+
+// logFailedFinishedClaimRelease names what a lease left on a finished
+// operation holds up. Only a failed_retryable operation reads its lease: a
+// fresh one holds back the claim that takes its retry and the apply's
+// retryable expiry. A settled operation is out of progress by its state, so
+// its leftover lease holds up nothing. The in-memory operation carries the
+// state it was claimed in, not the one the drive ended it in, so the row is
+// read for it.
+func (s *Service) logFailedFinishedClaimRelease(ctx context.Context, driverID int, op *storage.ApplyOperation, releaseErr error) {
+	attrs := append(op.LogAttrs(), "driver", driverID, "error", releaseErr)
+	current, err := s.storage.ApplyOperations().Get(ctx, op.ID)
+	if err != nil {
+		s.logger.Warn("operator: failed to clear the lease on the operation this driver finished, and failed to read its state; if it ended failed_retryable, no driver claims its retry and this apply's retryable expiry is deferred until the leftover lease goes stale",
+			append(attrs, "read_error", err)...)
+		return
+	}
+	if current == nil {
+		s.logger.Warn("operator: failed to clear the lease on the operation this driver finished, and its row is gone; the lease holds up nothing",
+			attrs...)
+		return
+	}
+	if state.IsState(current.State, state.ApplyOperation.FailedRetryable) {
+		s.logger.Warn("operator: failed to clear the lease on the operation this driver finished; until the leftover lease goes stale, no driver claims this operation's retry and this apply's retryable expiry is deferred",
+			append(attrs, "operation_state", current.State)...)
+		return
+	}
+	s.logger.Warn("operator: failed to clear the lease on the operation this driver finished; it is settled, so the leftover lease holds up nothing and goes stale on its own",
+		append(attrs, "operation_state", current.State)...)
 }
 
 // releaseFinishedOperationClaim clears the operation lease a drive leaves
@@ -2802,9 +3100,10 @@ func (s *Service) handBackDeferredCutoverDrive(ctx context.Context, driverID int
 // for a full staleness window, and for that window nothing can tell the
 // leftover apart from the lease a driver just took: same state, same shape of
 // owner, same recent heartbeat. Any reader that consults the lease to ask
-// whether a drive is in progress has to assume the pessimistic answer. Clearing
-// the lease at the point the drive actually ends makes a fresh lease mean what
-// it says.
+// whether a drive is in progress has to assume the pessimistic answer: the
+// retryable expiry waits for the lease to go stale, and so does the claim that
+// takes a failed_retryable operation's retry. Clearing the lease at the point
+// the drive actually ends makes a fresh lease mean what it says.
 //
 // This runs as the drive returns rather than inside the state write, because
 // the multi-operation drive projects the parent apply's state under this same
@@ -2836,8 +3135,7 @@ func (s *Service) releaseFinishedOperationClaim(ctx context.Context, driverID in
 
 	released, err := s.storage.ApplyOperations().ReleaseFinishedClaim(releaseCtx, opLease)
 	if err != nil {
-		s.logger.Warn("operator: failed to clear the lease on the operation this driver finished; the leftover lease defers this apply's retryable expiry until it goes stale",
-			append(op.LogAttrs(), "driver", driverID, "error", err)...)
+		s.logFailedFinishedClaimRelease(releaseCtx, driverID, op, err)
 		return
 	}
 	if !released {
@@ -2918,29 +3216,7 @@ func (s *Service) reconcileUnclaimableParent(ctx context.Context, driverID int, 
 		return
 	}
 	metrics.RecordOperatorClaimFailure(ctx, "operation_parent_not_claimable")
-	released, err := s.storage.ApplyOperations().ReleaseClaim(ctx, opLease)
-	if err != nil {
-		s.logClaimFailure(ctx, "operator: parent apply not claimable and operation lease release failed; operation will be retried once its lease goes stale", "operation_lease_release_error",
-			append(parent.LogAttrs(),
-				"driver", driverID,
-				"apply_operation_id", op.ID,
-				"operation_deployment", op.Deployment,
-				"error", err)...)
-		return
-	}
-	if !released {
-		s.logger.Warn("operator: parent apply not claimable and operation lease already rotated; the new lease owner drives the operation",
-			append(parent.LogAttrs(),
-				"driver", driverID,
-				"apply_operation_id", op.ID,
-				"operation_deployment", op.Deployment)...)
-		return
-	}
-	s.logger.Warn("operator: parent apply not claimable for operation; operation lease released for retry on the next poll",
-		append(parent.LogAttrs(),
-			"driver", driverID,
-			"apply_operation_id", op.ID,
-			"operation_deployment", op.Deployment)...)
+	s.releaseOperationClaimBeforeDrive(ctx, driverID, op, opLease)
 }
 
 func (s *Service) reconcileClaimedOperationFromTerminalParent(ctx context.Context, driverID int, op *storage.ApplyOperation, parent *storage.Apply) {
@@ -3012,19 +3288,11 @@ func (s *Service) failOperationWithoutTasks(opCtx, applyCtx context.Context, dri
 	s.publishTerminalSummaryIfWon(applyCtx, driverID, apply, result)
 }
 
-// postTerminalReconcileSettlesHere reports whether a failed drive is one whose
-// caller settles the apply in place: the drive stored the apply's terminal
-// outcome and only an answer owed after it did not land, so the caller persists
-// the operation row from its terminal tasks and runs the post-drive settlement.
-//
-// A reconcile refused because the apply lease was lost, or cut short by the
-// drive's context, is not one, even though it carries the same sentinel:
-// resumeClaimedApplyWithOptions classifies those first, and a driver that lost
-// its lease or is stopping must write nothing more for the apply. The stored
-// outcome stands either way, and the reaper's sweep of control requests
-// stranded on settled applies answers the request instead.
-func postTerminalReconcileSettlesHere(ctx context.Context, err error) bool {
-	if !errors.Is(err, tern.ErrPostTerminalReconcile) {
+// settledDriveErrorAllowsOperationUpdate reports whether the drive proved the
+// apply outcome was stored and can still settle its own operation under the
+// current claim. A displaced or cancelled drive leaves settlement to recovery.
+func settledDriveErrorAllowsOperationUpdate(ctx context.Context, err error) bool {
+	if !errors.Is(err, tern.ErrPostTerminalReconcile) && !errors.Is(err, tern.ErrGroupedResumeFailureCommitted) {
 		return false
 	}
 	if errors.Is(err, tern.ErrApplyLeasePresumedLost) || errors.Is(err, storage.ErrApplyLeaseLost) {
@@ -3335,7 +3603,9 @@ func (s *Service) resumeClaimedApplyWithOptions(ctx context.Context, driverID in
 		logger.Error("operator: failed to resume apply",
 			"error", err)
 		metrics.RecordOperatorResumeFailure(ctx, apply.Database, deployment, apply.Environment, "resume_error")
-		if retryableClaim {
+		// A committed grouped failure already released the active apply gauge
+		// when the drive stored the failure.
+		if retryableClaim && !errors.Is(err, tern.ErrGroupedResumeFailureCommitted) {
 			metrics.AdjustActiveApplies(ctx, -1, apply.Database, deployment, apply.Environment)
 		}
 		return false, err
@@ -3942,8 +4212,9 @@ func (s *Service) markOperationFromOwnResult(ctx context.Context, driverID int, 
 			// the parent instead would read the still-running parent of an
 			// operation-lease-only drive, take the "leave claimable" branch, and
 			// return updated=false — stranding a failed or stopped operation with
-			// its parent never projected and its target blocked.
-			if currentOp != nil && state.IsTerminalApplyState(currentOp.State) {
+			// its parent never projected and its target blocked. A pause for
+			// retry is the drive's outcome too, though not a terminal one.
+			if currentOp != nil && driveRecordedOperationOutcome(currentOp.State) {
 				return true, nil
 			}
 			return s.persistOperationState(ctx, driverID, op, apply.State, apply.ErrorMessage)
@@ -3955,6 +4226,13 @@ func (s *Service) markOperationFromOwnResult(ctx context.Context, driverID int, 
 	}
 	derived := state.DeriveApplyState(taskStates)
 	return s.persistOperationState(ctx, driverID, op, derived, firstFailedTaskError(tasks))
+}
+
+// driveRecordedOperationOutcome reports whether an operation row holds an
+// outcome its drive wrote: a terminal state, or a pause for retry, which is
+// resumable and so not terminal, but is as much the drive's result.
+func driveRecordedOperationOutcome(opState string) bool {
+	return state.IsTerminalApplyState(opState) || state.IsState(opState, state.ApplyOperation.FailedRetryable)
 }
 
 // firstFailedTaskError returns the ErrorMessage of the first failed task, used

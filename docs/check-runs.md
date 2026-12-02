@@ -597,6 +597,135 @@ Recompute aggregate check
 A successful rollback returns the check to `action_required` because the target
 environment no longer contains the PR's desired schema changes.
 
+### After an apply completes
+
+Every open PR that changes a database has a plan, and that plan is based on
+the database's schema at the time. When an apply on that database completes,
+the schema changes and those plans can go stale: a change a PR plans may
+already be live, or its DDL may no longer apply. SchemaBot then re-plans those
+PRs against the new schema and updates their checks.
+
+This runs after every apply that completes, rollbacks included, whether the
+apply starts from a PR comment, the CLI, or the gRPC API. A CLI or gRPC apply
+has no PR of its own, so this re-plan is the only thing that keeps other PRs'
+checks up to date.
+
+For example, a CLI apply adds an index to a table in the `orders` database in
+production. Two open PRs have passing checks for `orders`: PR 101 adds a
+column, and PR 102 no longer changes `orders` at all.
+
+```text
+schemabot apply -s schema/orders -e production
+                    │
+                    ▼
+┌──────────────────────────────────────┐
+│ 1. Apply driver runs the change      │  SchemaBot's storage and
+│    ALTER TABLE orders ADD INDEX ...  │  the target. No GitHub.
+│    state -> completed                │
+└───────────────────┬──────────────────┘
+                    │  same drive step, then a second storage write
+                    ▼
+┌──────────────────────────────────────┐
+│ 2. Record a merge gate request       │
+│    target: production / orders       │
+└───────────────────┬──────────────────┘
+                    │  the apply is finished here
+- - - - - - - - - - - - - - - - - - - -  background, any server
+                    │
+                    ▼
+┌──────────────────────────────────────┐
+│ 3. Processor claims the request      │
+│    (woken at once, else within 30s)  │
+└───────────────────┬──────────────────┘
+                    │
+                    ▼
+┌──────────────────────────────────────┐
+│ 4. Find stored checks on orders      │
+│    PR 101 adds orders.note   passing │
+│    PR 102 leaves it alone    passing │
+└───────────────────┬──────────────────┘
+                    │
+                    ▼
+┌──────────────────────────────────────┐
+│ 5. Read each PR from GitHub:         │  GitHub calls
+│    does it still change orders?      │  start here
+│    PR 101 yes -> re-plan             │
+│    PR 102 no  -> left alone          │
+└───────────────────┬──────────────────┘
+                    │
+                    ▼
+┌──────────────────────────────────────┐
+│ 6. Re-plan PR 101 against the live   │
+│    schema and update its check       │
+└──────────────────────────────────────┘
+```
+
+Steps 1 and 2 make no GitHub calls, so a GitHub outage cannot slow down or
+fail a CLI apply. A PR apply also posts its summary comment and updates its own
+check, but only after step 1 has stored the completed state: an outage can
+delay that comment, never undo the apply. Steps 3 to 6 run in a background loop that every SchemaBot server
+starts. Any server can claim a request, and a lease keeps two servers from
+working the same one.
+
+Which PRs get re-planned:
+
+- The PR that ran the apply is skipped. Its own apply already updated its
+  check.
+- A PR whose stored plan started after the apply finished is skipped. It
+  already planned against the new schema.
+- A PR whose check row belongs to an apply still in flight is left to that
+  apply ([MG-5](invariants.md#mg-5-apply-owned-check-rows-are-released-only-by-their-owner)).
+- A PR that no longer changes the database keeps its check as it was
+  ([MG-15](invariants.md#mg-15-another-apply-never-blocks-a-pull-request-that-leaves-the-database-alone)).
+- Each attempt at a request re-plans at most 10 PRs, 3 at a time. PRs whose
+  checks could pass go first, most recently updated first. A PR past the limit
+  is blocked with `schema_changed_replan_deferred` and re-plans on its next
+  push, on a re-run of the check, or in a later request with a slot left. A
+  retry hands out its 10 slots again and skips the PRs already re-planned.
+- A re-plan that fails, for example because the PR's DDL no longer fits the
+  new schema, blocks the PR with `schema_changed_replan_failed`. See
+  [Blocking Reasons](#blocking-reasons).
+
+If GitHub is down during steps 5 and 6, the request is retried. Until the last
+attempt fails, PR 101's stored check and its Check Run keep their old result.
+
+```text
+attempt 1 fails ─► retry in 1 min ─► ... ─► attempt 5 fails
+                                                  │
+                                                  ▼
+                         PR 101's stored check set to failing
+                         (storage write only, no GitHub call)
+                                                  │
+                                                  ▼
+                         a re-plan of PR 101 is queued; it updates
+                         the Check Run once GitHub answers
+```
+
+The stored check never passes on a plan made against the old schema
+([MG-1](invariants.md#mg-1-uncertainty-is-never-converted-into-a-passing-check)).
+Branch protection reads the Check Run, though, and that can only change once
+GitHub answers. A Check Run that was green before the apply stays green until
+the queued re-plan updates it. That re-plan has its own retry budget, and if it
+runs out SchemaBot logs an error and the Check Run stays as it was. After an
+outage, make sure each open PR on that database shows a refreshed SchemaBot
+check, and re-run the check on any that do not.
+
+Each pass of the loop also does two kinds of cleanup:
+
+- **Backfill.** It records a request for any apply that completed in the last
+  6 hours without one, such as when a server stopped between steps 1 and 2.
+  It never reaches back before the time the first server running the merge
+  gate started on this deployment, which SchemaBot stores when it starts. So
+  the first start after an upgrade does not re-plan PRs for applies that
+  finished before it.
+- **Stuck requests.** It finishes a request whose server stopped on the last
+  attempt, first setting its PRs' stored checks to failing.
+
+An apply that ends `failed` or `cancelled` records no request, even though its
+earlier tables may already have changed. The apply driver logs a warning that
+names the apply. Comment `schemabot plan -e <environment>` on each open PR that
+changes that database to re-plan it.
+
 ### Unlock And Close
 
 ```text
@@ -687,11 +816,16 @@ Run output remains human-readable and may change.
 | `rollback_completed` | Per-database row | A rollback succeeded, so the target environment no longer contains the PR's desired schema. |
 | `github_schema_config_discovery_unavailable` | Aggregate row | SchemaBot knew the PR head SHA, but GitHub was unavailable while SchemaBot inspected changed files or repository contents. |
 | `schema_config_discovery_failed` | Aggregate row | SchemaBot could reach GitHub, but could not determine the managed schema configuration or schema files. |
+| `github_quota_reserved` | Aggregate row | The installation's GitHub API quota is down to the reserve SchemaBot holds back for check runs (`github.quota-reserve`), so SchemaBot did not send the reads that discover the PR's schema changes. Nothing is wrong with the PR. The check names the time the quota resets. When the delivery that found the changes is retried after the reset, the check says so; otherwise it asks the author to re-run the check after that time. |
 | `pr_file_cap_exceeded` | Aggregate row | The PR changes more files than GitHub will report for a single pull request, so SchemaBot's changed-file list is incomplete. Unlike the reasons above this is a property of the PR itself, so it clears only when the PR is split — not by retrying. |
 | `no_allowed_configured_environments` | Aggregate row | The database has no configured environments from which scope can be established. |
 | `plan_failed_unrecorded` | Aggregate row | An environment could not plan, and its failing per-database row could not be stored, so stored check state holds nothing of the failure. No plan command releases it; a re-run of the check or a new commit re-plans every environment and does. |
 | `plan_refused_by_source_policy` | Aggregate row | The database's source policy refused a plan because the PR's repository or schema directory is not authorized for it. No per-database row is stored on behalf of a refused source, so without the block a later plan of another environment could fold the refused environment's earlier passing row to green. No plan command releases it; once the policy authorizes the PR, a re-run of the check or a new commit re-plans every environment and does. A re-plan the policy still refuses posts the block again. |
 | `narrowed_apply` | Per-database row | The rollout is going one target at a time (`--target`), so nothing yet shows the other targets have the change. It does not replace a reconciliation, review-time drift, or namespace placement block already on the row: the narrowed apply evaluated none of them. An apply or plan of the whole environment (`schemabot apply -e <environment>`) replaces it with its own result. |
+| `managed_dir_missing_config` | Aggregate row | The PR changes schema files under a directory SchemaBot manages, but no `schemabot.yaml` resolves for them, for example because the PR removed the config and kept the schema changes. Restore the config, or remove the schema changes. |
+| `review_time_deployment_drift` | Per-database row | A deployment's live schema differs from the reviewed plan, or could not be confirmed to match it. Reconcile the deployment, then plan again once the deployments match. |
+| `schema_changed_replan_failed` | Per-database row | Another apply changed this database's live schema after the PR's plan, and the merge gate could not re-plan the PR against the new schema. Re-run the check or push a commit to re-plan. The re-plan error is in the server logs. |
+| `schema_changed_replan_deferred` | Per-database row | Another apply changed this database's live schema after the PR's plan, and the merge gate blocked the check instead of re-planning it. One apply re-plans at most 10 sibling PRs: those that could still merge first, most recently updated first. Re-run the check or push a commit to re-plan. |
 
 Generic plan and apply errors can still publish `completed` / `failure` without
 a stable `blocking_reason` when the error is not one of the explicit classes
@@ -732,6 +866,7 @@ Common fail-closed scenarios:
 | PR branch moved while SchemaBot was processing | The work was based on an older commit SHA. Publishing that result on the current PR could be misleading. | Usually wait for the `synchronize` webhook to auto-plan the latest commit. If the required check stays missing or stale, comment `schemabot plan -e <environment>` on the PR, or `schemabot plan` for all configured environments. |
 | Aggregate update skipped for a stale SHA | A background driver tried to publish status for a commit that is no longer the PR head. | Confirm the latest commit has a SchemaBot aggregate check. If it does not, comment `schemabot plan -e <environment>` or `schemabot plan`. |
 | GitHub unavailable during config discovery | SchemaBot cannot safely read PR metadata or repository contents. | Wait for GitHub API recovery, then comment `schemabot plan -e <environment>` or `schemabot plan`. CLI operations can still manage live schema changes while GitHub is down, but they do not make branch protection pass. |
+| GitHub quota held in reserve during config discovery | The installation's GitHub API quota is down to the reserve SchemaBot keeps for check runs, so SchemaBot did not read the PR's schema files. | Nothing to fix on the PR. If the check says SchemaBot will retry, wait for the time it names. If it asks for a re-run, re-run the SchemaBot check or push a new commit after that time; a `schemabot plan` comment does not lift this block, because a manual plan keeps a stored aggregate block in place. Logs with `blocking_reason=github_quota_reserved` show `retried_at_reset` and `reset_time`. If the reserve is reached often, look at what is spending the installation's quota. |
 | Config discovery failed for a non-GitHub reason | SchemaBot could read GitHub, but could not determine the managed schema config or schema files. | Fix `schemabot.yaml`, the schema file layout, or the invalid SQL/config state. Push the fix, or comment `schemabot plan -e <environment>` after fixing the PR. Use logs with `blocking_reason=schema_config_discovery_failed` for the underlying read or parse failure. |
 | Schema changes found but no configured environments are allowed | The database is configured only for environments this deployment is not allowed to process. Publishing success would hide a deployment/config mismatch. | Align the server database environment config with this deployment's `allowed_environments`, then push the config fix or comment `schemabot plan -e <environment>`. |
 | Accepted apply cannot be tracked | The engine accepted work, but SchemaBot could not store or reload the apply ID needed for progress and check ownership. | Treat this as a storage or apply-tracking incident. Inspect engine state and the `applies` table before retrying; do not rely on branch protection until a new plan reflects the live schema. |
@@ -756,8 +891,8 @@ The pull request is named however you already have it: by URL, by
 
 Each row carries a stable `reason` code, and the two that decide what to do
 next are `awaiting_replan_after_apply`, which SchemaBot converges on its own,
-and `reconciliation_owed`, which it never will. The command separates them
-under "Waiting on SchemaBot" and "Waiting on an operator" so the distinction
+and `reconciliation_owed`, which needs a person to act. The command separates
+them under "Waiting on SchemaBot" and "Waiting on an operator" so the distinction
 does not have to be inferred from a status and a conclusion. The full set of
 codes is defined in `pkg/checkstate`, and `--json` emits them alongside the
 `blocking` and `self_converging` flags for a script or an agent to branch on.
@@ -797,8 +932,30 @@ namespace counts once per shard, and a deployment whose plan could not be
 computed or compared shows no count rather than one read from an unusable plan.
 
 It reads state and never writes: recreating a missing Check Run is
-`checks backfill` below, and clearing a `reconciliation_owed` row means
-reconciling the target environment, not running a command.
+`checks backfill` below. SchemaBot never clears a `reconciliation_owed` row
+on its own (MG-10). Once the apply has settled, a person makes the pull
+request and the target agree, by applying the change again or changing the
+pull request to match the target. A change a rollback undid, or one the pull
+request no longer carries, is not applied again: the pull request changes to
+match the target. Then they comment the plan the row's `do:` line names. That
+plan clears the block once the two match, and otherwise lists what still
+differs. For those two reasons the line names the plan of the row's
+environment, `schemabot plan -e <environment>`, not of its database.
+
+A pull request that no longer changes the database has no schema files to find
+its configuration by, and has no SchemaBot files at all if that was its only
+database. The environment's plan then only refreshes the checks of the pull
+request: nothing is compared, and the passing check certifies only that the
+pull request no longer changes managed files. When the pull request still
+plans another database in that environment, the environment's plan comment
+also settles the rows of the databases it no longer plans, the way a push
+does: a plan-only or rolled-back row turns successful, and a row an apply
+owns stays blocked until the target is reconciled. A plan comment naming one
+database (`-d`) leaves the other databases' rows as they are. To compare the pull request with
+the target, add or toggle a `# nonce` comment line in that database's
+`schemabot.yaml` and plan again; an empty plan means the two match (see
+[reconciling drift with a nonce edit](pre-merge-workflow.md#reconciling-drift-with-a-nonce-edit)).
+The `do:` line says so.
 
 ### Backfilling missing Check Runs
 
@@ -1153,6 +1310,22 @@ that lasts longer, a suspended or removed App installation, or a deleted
 repository uses up those attempts. The lock then stays held and blocks other
 PRs on that database until an operator runs `schemabot unlock`.
 
+A retry that GitHub's primary rate limit refuses is the exception to that schedule.
+Retrying sooner is refused the same way, so SchemaBot retries at the reset
+time GitHub reports, plus up to 30 seconds, and for three hours after the
+event arrived that wait does not use up an attempt. After that each refusal
+uses one of the five attempts, so a delivery that GitHub keeps refusing still
+ends. If GitHub refuses a delivery with a reset that had already passed on
+the server's clock before the delivery became due, on its first try or a
+retry, the SchemaBot server's clock is ahead of GitHub's. The next retry then
+waits as long as that reset is overdue on the server's clock, at least 10
+seconds and at most 10 minutes, plus up to 30 seconds, so each wait roughly
+doubles instead of asking GitHub again every few seconds. A warning naming
+the reset and the server's time is logged. While a delivery waits for the reset, its head can
+carry no SchemaBot check, or the check it already had, because the same limit
+refuses the check write. Make the SchemaBot check a required status check so
+that a head with no check cannot be merged in the meantime.
+
 The read is made once, before cleanup starts. A PR that reopens while cleanup
 is already running is not seen by that cleanup, which finishes as if the PR
 were still closed.
@@ -1381,6 +1554,19 @@ only after `rollback-confirm` starts the rollback apply.
 Rollbacks are not gated by prior environment ordering because they are
 operator-facing controls for emergencies and direct maintenance.
 
+A rollback comment on a pull request that has merged is refused, and so is the
+`rollback-confirm` that follows it. The merge put the change on the base
+branch, so the next plan would propose it again. The refusal says to open a new
+pull request that reverts the change in the schema files and apply from there.
+If the merged pull request still holds the database lock, for example a rollback
+pinned a plan before the merge, the refusal also says to comment
+`schemabot unlock` on it, because that lock blocks applies from the new pull
+request. The refusal does not release the lock itself. If SchemaBot cannot read
+the lock, it gives the same advice conditionally. A pull request closed without merging keeps rollback, as the recovery path for
+an apply the abandoned pull request ran. SchemaBot reads the pull request's
+state from GitHub for this, and if it cannot, it stops the command and asks for
+a retry. The CLI and API rollback are not gated by pull request state.
+
 ### Rollback confirmed
 
 `schemabot rollback-confirm -e <environment>` submits the rollback apply and
@@ -1398,7 +1584,7 @@ SchemaBot can safely watch progress or update the required check state.
 If the rollback apply fails, the watcher records `failure`. If the rollback
 apply succeeds, SchemaBot returns the check to `action_required` and recomputes
 the aggregate. That is intentional: the target environment no longer contains
-the PR's desired schema changes, so the PR must apply them again or remove them.
+the PR's desired schema changes, so the PR changes to match the target.
 
 Rollback completion uses the same ownership guard as apply completion. An old
 rollback watcher cannot overwrite a newer plan or newer apply result.
@@ -1602,7 +1788,8 @@ Common breakglass capabilities:
   <environment>` and `schemabot rollback <apply-id>`.
 - Inspect and release locks with `schemabot locks`, `schemabot unlock -d
   <database> -t <type>`, and `schemabot unlock -d <database> -t <type>
-  --force`.
+  --force`. A forced unlock of another owner's lock asks for confirmation
+  first; `-y` skips the question.
 
 Breakglass is still safety-critical. Operators should prefer the least
 surprising action, record what was done, and update the declarative schema or PR

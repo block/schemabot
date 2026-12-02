@@ -69,6 +69,11 @@ storage, insert-order, and online-copy tradeoffs.
 
 ## Auto-fixing lint issues (`fix-lint`)
 
+`fix-lint` is not listed in `schemabot --help`. It runs, and this page
+documents it, but it is not advertised on the command line while a fixed
+file still comes back in the parser's canonical rendering rather than the
+`SHOW CREATE TABLE` form the rest of the schema directory keeps.
+
 `schemabot fix-lint -s <schema-dir>` rewrites the schema files in place to
 resolve the findings that have a mechanical fix, and lists the ones that need a
 human decision. `--dry-run` previews the fixes without writing anything. Run it
@@ -252,8 +257,10 @@ Blocked changes sit above unsafe changes on the ladder: the engine cannot
 execute the statement at all, so an apply is guaranteed to fail on it. There is
 no flag that lets a blocked change through — the guidance is to rewrite the
 statement as a supported schema change. Blocked changes render on the plan
-comment and again on the locked apply comment, and any apply command is
-rejected up front while they are present. The plan comment offers no apply
+comment, on the locked apply comment, and at the end of `schemabot plan`, which
+exits non-zero. Both surfaces list the same changes for the same reasons, and
+statements on one table refused for one reason are named once with their count.
+Any apply command is rejected up front while they are present. The plan comment offers no apply
 command for an environment with a blocked change; its footer offers the
 re-plan to run once the statement is rewritten. Local apply admission re-checks the
 whole stored plan before creating or attaching apply work, so a dispatch for
@@ -291,6 +298,31 @@ Presentation notes:
   section, so a reviewer or an agent can cite a finding by its number. The
   numbering continues across table and target headings and into the
   collapsed block, so no two findings in the section share a number.
+- A finding whose linter offers advice carries it in italics, indented under
+  the finding rather than numbered as one of its own: the message says what is
+  wrong, the advice says what to change. Most findings are not auto-fixable, so
+  the advice is what makes one actionable. Rules that offer none render the
+  message alone. Advice renders on advisory findings only: an error-severity
+  finding is disclosed among the Issues as an unsafe change, and its advice is
+  carried on the plan's API response.
+- When a plan comment would run past GitHub's comment size limit, lint findings
+  give up their room before any DDL is cut: the statements are what the apply
+  runs, and the findings are advice. Findings are left out from the end of the
+  list, so every finding shown keeps its number. The header still counts every
+  finding, and a note says how many were left out and names the CLI `plan`
+  command that lists them all. In a multi-environment comment, each
+  environment's lint section gets an equal share of the room. The DDL is cut
+  only when the comment is still over the limit with every finding left out.
+- When each target of an environment is planned against its own live schema,
+  the CLI `plan` lists every target's findings, each once, as the plan comment
+  does. A finding only some targets raised names them.
+- When the tables that share a column name split evenly between collations or
+  types, `type_pedantic` has no majority to point at and reports the column
+  once per table, each with the same consequence and advice. The CLI and the
+  plan comment list such a tie as one finding: the linter's message for the
+  first table, a line naming every table with the collation or type its column
+  uses, and the advice once. A finding where most tables agree still names its
+  own table and what to change it to, so it is listed as before.
 - Quoted identifiers and types inside finding messages (index names, column
   types) render as inline code.
 - The CLI and the plan comment share the same severity reading: ⚠️ marks

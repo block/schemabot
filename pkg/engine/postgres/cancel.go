@@ -10,6 +10,7 @@ import (
 	"github.com/block/pg-sprite/pkg/progress"
 
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // cancelSettleTimeout bounds how long Cancel waits for a signalled drive to
@@ -30,12 +31,14 @@ const cancelSettleTimeout = 2 * time.Minute
 // signalling is held to the tracker's own bound on the signal's round trip.
 const cancelAttemptSettleTimeout = 30 * time.Second
 
-// Cancel ends this apply's concurrent index build and answers with the
-// outcome the drive settles on. The build backend is signalled through the
-// apply's pg-sprite tracker; when that signal cannot reach a running
-// statement — the build has not started, has already returned, or its
-// backend is not observable or signallable by this role — the drive's own
-// context is cancelled instead, which ends whatever statement it is on. The
+// Cancel ends this apply's index build and answers with the outcome the
+// drive settles on. The build backend is signalled through the apply's
+// pg-sprite tracker; when that signal cannot reach a running statement — the
+// build has not started, has already returned, or its backend is not
+// observable or signallable by this role — the drive's own context is
+// cancelled instead, which ends whatever statement it is on. A partitioned
+// build's drive context is cancelled after a signal too, because the signal
+// reaches only the partition in flight. The
 // durable control request remains the source of operator intent; the
 // tracked apply's cancelRequested only tells the drive that the cancellation
 // it sees is this one.
@@ -49,6 +52,12 @@ func (e *Engine) Cancel(ctx context.Context, req *engine.ControlRequest) (*engin
 	key := ""
 	if req != nil {
 		key = progressIdentity(req.ResumeState)
+	}
+	if key == "" {
+		// Without the apply's identity the engine cannot tell which build to
+		// end, or whether one runs at all, so the cancel fails rather than
+		// reporting that nothing runs.
+		return nil, errMissingApplyIdentity("cancel")
 	}
 
 	e.mu.Lock()
@@ -64,18 +73,18 @@ func (e *Engine) Cancel(ctx context.Context, req *engine.ControlRequest) (*engin
 		e.mu.Unlock()
 		return e.settledCancel(key, tracked)
 	}
-	if !tracked.concurrentIndex {
+	if !tracked.cancellableBuild {
 		e.mu.Unlock()
-		return nil, engine.NewUnsupportedOperationError("cancel is supported for PostgreSQL concurrent index builds only: this schema change runs as plain DDL that commits or fails on its own")
+		return e.cancelStepAwaitingLock(ctx, key, tracked)
 	}
-	tracker, logger, cancelApply, done := tracked.tracker, tracked.logger, tracked.cancelApply, tracked.done
+	tracker, logger, cancelApply, done, partitioned := tracked.tracker, tracked.logger, tracked.cancelApply, tracked.done, tracked.partitionedBuild
 	if err := ctx.Err(); err != nil {
 		e.mu.Unlock()
 		// A caller that has already given up sends nothing and records
 		// nothing on the apply.
 		logger.Info("PostgreSQL cancel not attempted: the caller gave up before the build was signalled",
 			"task_id", key, "reason", err)
-		return nil, fmt.Errorf("cancel PostgreSQL concurrent index build for apply %q: caller gave up before signalling: %w", key, err)
+		return nil, fmt.Errorf("cancel PostgreSQL index build for apply %q: caller gave up before signalling: %w", key, err)
 	}
 	// The intent is visible to the drive before the signal goes out, since the
 	// build can return cancelled before CancelBuild does.
@@ -100,7 +109,7 @@ func (e *Engine) Cancel(ctx context.Context, req *engine.ControlRequest) (*engin
 				logger.Info("PostgreSQL cancel caller gave up and the build backend was not signalled; the apply is unchanged",
 					"task_id", key, "reason", err, "caller_error", callerErr)
 			}
-			return nil, fmt.Errorf("cancel PostgreSQL concurrent index build for apply %q: %w (caller gave up: %w)", key, err, callerErr)
+			return nil, fmt.Errorf("cancel PostgreSQL index build for apply %q: %w (caller gave up: %w)", key, err, callerErr)
 		}
 		// Whatever kept the signal from a running statement — no build
 		// tracked yet, a build that already returned, a backend this role
@@ -110,6 +119,17 @@ func (e *Engine) Cancel(ctx context.Context, req *engine.ControlRequest) (*engin
 		logger.Info("PostgreSQL cancel could not signal the build backend; cancelling the apply's own context instead",
 			"task_id", key, "reason", err)
 		cancelApply()
+	} else if partitioned {
+		// The signal reaches only the partition build in flight, and that
+		// build can finish before the signal lands, which would leave the
+		// next partition to start. Ending the drive's context stops the
+		// build at whatever partition it is on. The partitions already
+		// built keep their index, and a build that had already finished
+		// every partition has published completed, which the settle below
+		// reports.
+		logger.Info("PostgreSQL cancel signalled the partition build in flight; cancelling the apply's own context so no later partition starts",
+			"task_id", key)
+		cancelApply()
 	}
 
 	settle, cancel := context.WithTimeout(ctx, cancelSettleTimeout)
@@ -118,28 +138,35 @@ func (e *Engine) Cancel(ctx context.Context, req *engine.ControlRequest) (*engin
 	case <-done:
 		return e.settledCancel(key, tracked)
 	case <-settle.Done():
-		return nil, fmt.Errorf("cancel PostgreSQL concurrent index build for apply %q: the build was signalled but has not settled: %w", key, settle.Err())
+		return nil, fmt.Errorf("cancel PostgreSQL index build for apply %q: the build was signalled but has not settled: %w", key, settle.Err())
 	}
 }
 
 // settledCancel answers a cancel from the terminal result the drive published.
 // A completed change is reported as such so the caller reconciles to the
-// outcome that actually landed; a cancelled or failed change has no work left
-// to stop, so the cancel is accepted over it, carrying the failure detail so
-// the operator sees what the change settled on.
+// outcome that actually landed. A failed change is refused as a settled
+// outcome: the failure, such as a statement whose commit outcome is unknown,
+// is what the operator has to act on, so it stands and the apply is never
+// recorded as cancelled over it.
 func (e *Engine) settledCancel(key string, tracked *trackedApply) (*engine.ControlResult, error) {
 	e.mu.Lock()
-	state, detail, logger := tracked.result.State, tracked.result.ErrorMessage, tracked.logger
+	state, detail, logger, build := tracked.result.State, tracked.result.ErrorMessage, tracked.logger, tracked.cancellableBuild
 	e.mu.Unlock()
 	switch state {
 	case engine.StateCompleted:
 		return nil, engine.NewAlreadyCompletedError("cancel rejected: the PostgreSQL schema change for apply %q completed before the cancel took effect", key)
 	case engine.StateCancelled:
-		return &engine.ControlResult{Accepted: true, Message: "Concurrent index build cancelled"}, nil
+		if !build {
+			return &engine.ControlResult{Accepted: true, Message: "Schema change cancelled before its statement committed"}, nil
+		}
+		return &engine.ControlResult{Accepted: true, Message: "Index build cancelled"}, nil
 	case engine.StateFailed:
-		logger.Info("PostgreSQL cancel accepted over a schema change that had already failed",
+		logger.Info("PostgreSQL cancel refused: the schema change had already failed, and the failure stands",
 			"task_id", key, "detail", detail)
-		return &engine.ControlResult{Accepted: true, Message: "Schema change had already failed before the cancel: " + detail}, nil
+		if detail == "" {
+			return nil, engine.NewSettledOutcomeError("cancel rejected: the PostgreSQL schema change for apply %q failed before the cancel took effect", key)
+		}
+		return nil, engine.NewSettledOutcomeError("cancel rejected: the PostgreSQL schema change for apply %q failed before the cancel took effect: %s", key, detail)
 	default:
 		return nil, fmt.Errorf("cancel PostgreSQL schema change for apply %q: the drive settled in state %q, which cancel has no answer for", key, state)
 	}
@@ -256,4 +283,99 @@ func isCancellation(err error) bool {
 	return errors.Is(err, executor.ErrCancelledExternally) ||
 		errors.Is(err, executor.ErrCancelledByCaller) ||
 		errors.Is(err, context.Canceled)
+}
+
+// outcomeUnknown reports whether a step ended without knowing whether its
+// statement took effect. A cancel that lands while a step's transaction
+// commits ends the commit with the drive's cancelled context, and the commit
+// may still have landed on the server. Such an error is never an operator's
+// cancel: it falls through to the refusal that has the operator inspect the
+// target before the apply runs again.
+func outcomeUnknown(err error) bool {
+	switch executor.OutcomeCode(err) {
+	case executor.CodeCommitOutcomeUnknown, executor.CodeBlockingOutcomeUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
+// cancelStepAwaitingLock answers a cancel of a change that is not an index
+// build. Such a step can be cancelled only before its statement runs: while it
+// waits outside the lock queue for a conflicting session to end. Ending the
+// drive's context then ends the wait, so the statement is never sent. The
+// step runs its statement in one transaction, so a cancel that races the end
+// of the wait either rolls that transaction back or finds it committed, which
+// the drive publishes as completed and the settle reports as such; the step is
+// never left half applied. A step whose statement is running, or that does
+// not run as one transaction, commits or fails on its own, and the cancel is
+// declined for the running step only, since a step after it could still
+// honor it.
+func (e *Engine) cancelStepAwaitingLock(ctx context.Context, key string, tracked *trackedApply) (*engine.ControlResult, error) {
+	e.mu.Lock()
+	single, tracker, logger, bound := tracked.singleTransactionStep, tracked.tracker, tracked.logger, tracked.validationBound
+	e.mu.Unlock()
+	if !single {
+		return nil, cancelUnsupported(bound)
+	}
+	readCtx, cancelRead := context.WithTimeout(context.WithoutCancel(ctx), executorProgressReadTimeout)
+	snapshot, err := tracker.Progress(readCtx)
+	cancelRead()
+	if err != nil {
+		// The lock wait is held in the tracker's memory and the snapshot
+		// carries it even when the server read behind it fails, so the
+		// answer still comes from the snapshot.
+		logger.Warn("PostgreSQL cancel could not read the step's server progress; deciding from the step position the engine holds",
+			"task_id", key, "error", err)
+	}
+	wait := snapshot.Detail.LockHolderWait
+	if wait == nil {
+		return nil, cancelUnsupported(bound)
+	}
+
+	e.mu.Lock()
+	if tracked.result.State.IsTerminal() {
+		e.mu.Unlock()
+		return e.settledCancel(key, tracked)
+	}
+	// Recorded before the context is cancelled, so the drive reads the
+	// cancellation it sees as the operator's.
+	tracked.cancelRequested = true
+	cancelApply, done := tracked.cancelApply, tracked.done
+	e.mu.Unlock()
+	logger.Info("PostgreSQL cancel ends a step waiting for a conflicting session to release its lock; the step's statement does not run",
+		"task_id", key, "lock_holder_pid", wait.PID, "lock_holder_table", wait.Table, "waited", wait.Waited)
+	cancelApply()
+
+	settle, cancel := context.WithTimeout(ctx, cancelSettleTimeout)
+	defer cancel()
+	select {
+	case <-done:
+		return e.settledCancel(key, tracked)
+	case <-settle.Done():
+		return nil, fmt.Errorf("cancel PostgreSQL schema change for apply %q: the step waiting for its lock was cancelled but has not settled: %w", key, settle.Err())
+	}
+}
+
+// markSingleTransactionStep records that the apply's drive has reached a step
+// that waits outside the lock queue and then runs one transactional statement.
+func (e *Engine) markSingleTransactionStep(key string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if tracked := e.progress[key]; tracked != nil {
+		tracked.singleTransactionStep = true
+	}
+}
+
+// cancelUnsupported is the refusal for a cancel of a running statement that
+// is not an index build. It declines for the running step only: the step
+// ends on its own, and a step queued behind it has not started. A constraint
+// validation can run for as long as its bound, so the refusal names the bound
+// and what is left if the scan runs out: the constraint stays NOT VALID and
+// still checks new writes.
+func cancelUnsupported(validationBound time.Duration) error {
+	if validationBound > 0 {
+		return engine.NewRunningStepDeclineError("a running constraint validation cannot be cancelled: it ends on its own within %s (validate_max_duration), and leaves the constraint NOT VALID if the scan does not finish", ui.FormatHumanDuration(validationBound))
+	}
+	return engine.NewRunningStepDeclineError("a running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own")
 }

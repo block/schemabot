@@ -32,6 +32,7 @@ import (
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/storage/mysqlstore"
 	"github.com/block/schemabot/pkg/tern"
+	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
 // commentCapture records all GitHub comment API calls (creates and edits) and
@@ -43,12 +44,79 @@ type commentCapture struct {
 
 	mu     sync.Mutex
 	bodies map[int64]string
+	// createdAt, when set, is returned as every edited comment's created_at,
+	// the way GitHub reports when the comment was first posted.
+	createdAt time.Time
+	// failEdits makes every PATCH fail with a server error.
+	failEdits bool
+	// editFailures makes PATCHes of one comment fail with the given status,
+	// while edits of every other comment land.
+	editFailures map[int64]int
+}
+
+func (c *commentCapture) setCreatedAt(at time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.createdAt = at
+}
+
+func (c *commentCapture) setFailEdits(fail bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.failEdits = fail
+}
+
+// failEditsOf makes every edit of commentID fail with status until
+// clearEditFailure is called; edits of other comments are unaffected.
+func (c *commentCapture) failEditsOf(commentID int64, status int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.editFailures == nil {
+		c.editFailures = make(map[int64]int)
+	}
+	c.editFailures[commentID] = status
+}
+
+func (c *commentCapture) clearEditFailure(commentID int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.editFailures, commentID)
+}
+
+// editBehavior returns the created_at to report and the status an edit of
+// commentID fails with, 0 when it succeeds.
+func (c *commentCapture) editBehavior(commentID int64) (time.Time, int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.failEdits {
+		return c.createdAt, http.StatusInternalServerError
+	}
+	return c.createdAt, c.editFailures[commentID]
 }
 
 func (c *commentCapture) setBody(commentID int64, body string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.bodies[commentID] = body
+}
+
+// deleteComment removes a comment, so GitHub reads and edits of it return
+// 404 the way they do after a person deletes it.
+func (c *commentCapture) deleteComment(commentID int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.bodies, commentID)
+}
+
+// bufferedEdits drains and returns the edits captured so far, in order. The
+// observer edits synchronously, so after OnProgress returns this is every
+// edit that tick made.
+func bufferedEdits(capture *commentCapture) []commentEdit {
+	var edits []commentEdit
+	for range len(capture.edits) {
+		edits = append(edits, <-capture.edits)
+	}
+	return edits
 }
 
 func (c *commentCapture) body(commentID int64) (string, bool) {
@@ -128,10 +196,19 @@ func setupFakeGitHubForComments(t *testing.T) (*ghclient.InstallationClient, *co
 			Body string `json:"body"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		createdAt, failStatus := capture.editBehavior(commentID)
+		if failStatus != 0 {
+			w.WriteHeader(failStatus)
+			return
+		}
 		capture.setBody(commentID, body.Body)
 		capture.edits <- commentEdit{CommentID: commentID, Body: body.Body}
 		w.WriteHeader(http.StatusOK)
-		_ = json.NewEncoder(w).Encode(map[string]any{"id": commentID})
+		resp := map[string]any{"id": commentID}
+		if !createdAt.IsZero() {
+			resp["created_at"] = createdAt.UTC().Format(time.RFC3339)
+		}
+		_ = json.NewEncoder(w).Encode(resp)
 	})
 
 	client := gh.NewClient(nil)
@@ -408,7 +485,7 @@ func TestE2EResumeRotatesProgressComment(t *testing.T) {
 	select {
 	case edited := <-capture.edits:
 		assert.Equal(t, stoppedProgressID, edited.CommentID, "the freeze edit lands on the superseded comment")
-		assert.Contains(t, edited.Body, "Schema change resumed")
+		assert.Contains(t, edited.Body, "Progress before the stop — the schema change resumed in")
 		assert.Contains(t, edited.Body, fmt.Sprintf("#issuecomment-%d", newProgressID), "the frozen comment links to its successor")
 		assert.Contains(t, edited.Body, "<details>")
 		assert.Contains(t, edited.Body, "Stopped at 21%", "the pre-stop body is preserved inside the fold")
@@ -423,7 +500,8 @@ func TestE2EResumeRotatesProgressComment(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, prog)
 	assert.Equal(t, newProgressID, prog.GitHubCommentID)
-	assert.Nil(t, prog.PendingFreezeCommentID)
+	assert.Nil(t, prog.FreezeCommentID)
+	assert.Nil(t, prog.FrozenBody, "the stored frozen body is cleared with the marker")
 	summary, err := st.ApplyComments().Get(ctx, apply.ID, state.Comment.Summary)
 	require.NoError(t, err)
 	require.NotNil(t, summary, "the stopped-summary row is retired, not deleted")
@@ -1079,10 +1157,10 @@ func TestE2EResumeRotationFreezesAcrossIterations(t *testing.T) {
 	h.postAndTrackComment(ctx, "org/repo-rotate-iterations", 146, 12345, apply, state.Comment.Progress, "Stopped at 63%")
 	secondProgressID := requireCommentCreate(t, capture)
 	require.NoError(t, st.ApplyComments().Upsert(ctx, &storage.ApplyComment{
-		ApplyID:                apply.ID,
-		CommentState:           state.Comment.Progress,
-		GitHubCommentID:        secondProgressID,
-		PendingFreezeCommentID: &firstProgressID,
+		ApplyID:         apply.ID,
+		CommentState:    state.Comment.Progress,
+		GitHubCommentID: secondProgressID,
+		FreezeCommentID: &firstProgressID,
 	}))
 	h.postAndTrackComment(ctx, "org/repo-rotate-iterations", 146, 12345, apply, state.Comment.Summary, "Schema Change Stopped")
 	requireCommentCreate(t, capture)
@@ -1119,7 +1197,7 @@ func TestE2EResumeRotationFreezesAcrossIterations(t *testing.T) {
 	select {
 	case edited := <-capture.edits:
 		assert.Equal(t, secondProgressID, edited.CommentID, "the freeze edit lands on the second cycle's comment")
-		assert.Contains(t, edited.Body, "Schema change resumed")
+		assert.Contains(t, edited.Body, "Progress before the stop — the schema change resumed in")
 		assert.Contains(t, edited.Body, fmt.Sprintf("#issuecomment-%d", thirdProgressID), "the frozen comment links to its successor")
 		assert.Contains(t, edited.Body, "Stopped at 63%", "the superseded body is preserved inside the fold")
 	case <-time.After(5 * time.Second):
@@ -1132,7 +1210,8 @@ func TestE2EResumeRotationFreezesAcrossIterations(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, prog)
 	assert.Equal(t, thirdProgressID, prog.GitHubCommentID)
-	assert.Nil(t, prog.PendingFreezeCommentID)
+	assert.Nil(t, prog.FreezeCommentID)
+	assert.Nil(t, prog.FrozenBody, "the stored frozen body is cleared with the marker")
 	summary, err := st.ApplyComments().Get(ctx, apply.ID, state.Comment.Summary)
 	require.NoError(t, err)
 	require.NotNil(t, summary)
@@ -1346,7 +1425,7 @@ func TestE2ERevertRotatesProgressComment(t *testing.T) {
 	select {
 	case edited := <-capture.edits:
 		assert.Equal(t, preRevertID, edited.CommentID, "the freeze edit lands on the superseded comment")
-		assert.Contains(t, edited.Body, "Schema change reverting")
+		assert.Contains(t, edited.Body, "Progress before the revert — the revert is tracked in")
 		assert.Contains(t, edited.Body, fmt.Sprintf("#issuecomment-%d", newProgressID), "the frozen comment links to its successor")
 		assert.Contains(t, edited.Body, "<details>")
 		assert.Contains(t, edited.Body, "Revert window open", "the pre-revert body is preserved inside the fold")
@@ -1360,7 +1439,8 @@ func TestE2ERevertRotatesProgressComment(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, prog)
 	assert.Equal(t, newProgressID, prog.GitHubCommentID)
-	assert.Nil(t, prog.PendingFreezeCommentID)
+	assert.Nil(t, prog.FreezeCommentID)
+	assert.Nil(t, prog.FrozenBody, "the stored frozen body is cleared with the marker")
 	require.NotNil(t, prog.PostedPhase)
 	assert.Equal(t, "reverting", *prog.PostedPhase, "the fresh comment records the reverting phase")
 
@@ -1458,7 +1538,7 @@ func TestE2ESkipRevertRotatesProgressComment(t *testing.T) {
 	select {
 	case edited := <-capture.edits:
 		assert.Equal(t, preSkipID, edited.CommentID, "the freeze edit lands on the superseded comment")
-		assert.Contains(t, edited.Body, "Revert skipped")
+		assert.Contains(t, edited.Body, "Progress before the revert was skipped — the schema change is finalizing in")
 		assert.Contains(t, edited.Body, fmt.Sprintf("#issuecomment-%d", newProgressID), "the frozen comment links to its successor")
 		assert.Contains(t, edited.Body, "<details>")
 		assert.Contains(t, edited.Body, "Revert window open", "the revert-window body is preserved inside the fold")
@@ -1472,7 +1552,8 @@ func TestE2ESkipRevertRotatesProgressComment(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, prog)
 	assert.Equal(t, newProgressID, prog.GitHubCommentID)
-	assert.Nil(t, prog.PendingFreezeCommentID)
+	assert.Nil(t, prog.FreezeCommentID)
+	assert.Nil(t, prog.FrozenBody, "the stored frozen body is cleared with the marker")
 	require.NotNil(t, prog.PostedPhase)
 	assert.Equal(t, "skipping_revert", *prog.PostedPhase, "the fresh comment records the skipping-revert phase")
 
@@ -1588,11 +1669,11 @@ func TestE2EControlPhaseRotationReconcilesPendingFreezeFromPriorDrive(t *testing
 	// tracked the fresh comment, then died before the freeze edit landed.
 	postedPhase := "reverting"
 	require.NoError(t, st.ApplyComments().Upsert(ctx, &storage.ApplyComment{
-		ApplyID:                apply.ID,
-		CommentState:           state.Comment.Progress,
-		GitHubCommentID:        freshID,
-		PostedPhase:            &postedPhase,
-		PendingFreezeCommentID: &supersededID,
+		ApplyID:         apply.ID,
+		CommentState:    state.Comment.Progress,
+		GitHubCommentID: freshID,
+		PostedPhase:     &postedPhase,
+		FreezeCommentID: &supersededID,
 	}))
 
 	fake := clock.NewFake(task.CreatedAt)
@@ -1621,7 +1702,8 @@ func TestE2EControlPhaseRotationReconcilesPendingFreezeFromPriorDrive(t *testing
 	prog, err := st.ApplyComments().Get(ctx, apply.ID, state.Comment.Progress)
 	require.NoError(t, err)
 	require.NotNil(t, prog)
-	assert.Nil(t, prog.PendingFreezeCommentID)
+	assert.Nil(t, prog.FreezeCommentID)
+	assert.Nil(t, prog.FrozenBody, "the stored frozen body is cleared with the marker")
 	assert.Equal(t, freshID, prog.GitHubCommentID)
 	require.NotNil(t, prog.PostedPhase)
 	assert.Equal(t, "reverting", *prog.PostedPhase)
@@ -1633,6 +1715,416 @@ func TestE2EControlPhaseRotationReconcilesPendingFreezeFromPriorDrive(t *testing
 	case <-time.After(5 * time.Second):
 		require.FailNow(t, "expected the tick's progress edit on the tracked comment")
 	}
+}
+
+// A prior drive stored the revert fold's body, its edit landed on GitHub, and
+// then it died before clearing the freeze marker. The new drive's first tick
+// sends the stored body again, unchanged, and clears the marker: the comment
+// keeps its revert headline instead of being folded a second time or
+// re-rendered with the generic fold, and nothing new is posted.
+func TestE2EFreezeRetrySendsStoredFrozenBody(t *testing.T) {
+	ctx := t.Context()
+
+	f := setupApplyCommentFixture(t, applyCommentFixtureParams{
+		repo:       "org/repo-freeze-stored",
+		pr:         151,
+		database:   "e2e_freeze_stored_db",
+		applyState: state.Apply.Reverting,
+	})
+	st, apply, task, capture, h := f.st, f.apply, f.task, f.capture, f.handler
+
+	h.postAndTrackComment(ctx, "org/repo-freeze-stored", 151, 12345, apply, state.Comment.Progress, "Revert window open — closes in 25m")
+	supersededID := requireCommentCreate(t, capture)
+	h.postAndTrackComment(ctx, "org/repo-freeze-stored", 151, 12345, apply, state.Comment.Progress, "Reverting schema change")
+	freshID := requireCommentCreate(t, capture)
+
+	postedPhase := "reverting"
+	require.NoError(t, st.ApplyComments().Upsert(ctx, &storage.ApplyComment{
+		ApplyID:         apply.ID,
+		CommentState:    state.Comment.Progress,
+		GitHubCommentID: freshID,
+		PostedPhase:     &postedPhase,
+		FreezeCommentID: &supersededID,
+	}))
+	stored := templates.RenderRevertSupersededProgressComment(templates.SupersededProgressData{
+		Repo: "org/repo-freeze-stored", PR: 151, NewCommentID: freshID,
+		PreviousBody: "Revert window open — closes in 25m",
+	})
+	recorded, err := st.ApplyComments().RecordFrozenBody(ctx, apply.ID, state.Comment.Progress, supersededID, stored)
+	require.NoError(t, err)
+	require.True(t, recorded)
+	// The prior drive's edit landed: GitHub already shows the frozen body.
+	capture.setBody(supersededID, stored)
+
+	fake := clock.NewFake(task.CreatedAt)
+	obs := f.newObserver(st, fake)
+	fake.Advance(activeInterval + time.Second)
+	obs.OnProgress(apply, []*storage.Task{task})
+
+	select {
+	case edited := <-capture.edits:
+		assert.Equal(t, supersededID, edited.CommentID, "the retry lands on the superseded comment")
+		assert.Equal(t, stored, edited.Body, "the retry sends the stored body unchanged")
+	case created := <-capture.creates:
+		require.FailNow(t, fmt.Sprintf("retrying a freeze must not post a new comment; got %d", created.ID))
+	case <-time.After(webhookIntegrationPollDeadline):
+		require.FailNow(t, "expected the stored freeze to be retried on the first tick")
+	}
+	body, ok := capture.body(supersededID)
+	require.True(t, ok)
+	assert.Equal(t, 1, strings.Count(body, "<details>"), "the comment is folded once, not twice")
+
+	prog, err := st.ApplyComments().Get(ctx, apply.ID, state.Comment.Progress)
+	require.NoError(t, err)
+	require.NotNil(t, prog)
+	assert.Nil(t, prog.FreezeCommentID)
+	assert.Nil(t, prog.FrozenBody)
+	assert.Equal(t, freshID, prog.GitHubCommentID)
+}
+
+// An earlier release recorded only the superseded comment's ID, froze the
+// comment, and died before clearing its marker. The current release finishing
+// that marker sees the earlier release's frozen headline, leaves the comment
+// as it is, and clears the marker.
+func TestE2EFinishesEarlierReleaseFreezeWithoutRefolding(t *testing.T) {
+	ctx := t.Context()
+
+	f := setupApplyCommentFixture(t, applyCommentFixtureParams{
+		repo:       "org/repo-freeze-earlier",
+		pr:         152,
+		database:   "e2e_freeze_earlier_db",
+		applyState: state.Apply.Reverting,
+	})
+	st, apply, task, capture, h := f.st, f.apply, f.task, f.capture, f.handler
+
+	h.postAndTrackComment(ctx, "org/repo-freeze-earlier", 152, 12345, apply, state.Comment.Progress, "Revert window open — closes in 25m")
+	supersededID := requireCommentCreate(t, capture)
+	h.postAndTrackComment(ctx, "org/repo-freeze-earlier", 152, 12345, apply, state.Comment.Progress, "Reverting schema change")
+	freshID := requireCommentCreate(t, capture)
+
+	postedPhase := "reverting"
+	require.NoError(t, st.ApplyComments().Upsert(ctx, &storage.ApplyComment{
+		ApplyID:                apply.ID,
+		CommentState:           state.Comment.Progress,
+		GitHubCommentID:        freshID,
+		PostedPhase:            &postedPhase,
+		PendingFreezeCommentID: &supersededID,
+	}))
+	earlierFrozen := fmt.Sprintf("Schema change reverting — the revert is tracked in [a new progress comment](https://github.com/org/repo-freeze-earlier/pull/152#issuecomment-%d).\n\n"+
+		"<details>\n<summary>Progress before the revert</summary>\n\nRevert window open — closes in 25m\n\n</details>\n", freshID)
+	capture.setBody(supersededID, earlierFrozen)
+
+	fake := clock.NewFake(task.CreatedAt)
+	obs := f.newObserver(st, fake)
+	fake.Advance(activeInterval + time.Second)
+	obs.OnProgress(apply, []*storage.Task{task})
+
+	for {
+		select {
+		case edited := <-capture.edits:
+			require.NotEqual(t, supersededID, edited.CommentID, "a comment an earlier release froze is not edited again")
+			continue
+		case created := <-capture.creates:
+			require.FailNow(t, fmt.Sprintf("finishing a freeze must not post a new comment; got %d", created.ID))
+		default:
+		}
+		break
+	}
+	body, ok := capture.body(supersededID)
+	require.True(t, ok)
+	assert.Equal(t, earlierFrozen, body, "the earlier release's frozen body is left as it was")
+
+	prog, err := st.ApplyComments().Get(ctx, apply.ID, state.Comment.Progress)
+	require.NoError(t, err)
+	require.NotNil(t, prog)
+	assert.Nil(t, prog.PendingFreezeCommentID, "the earlier release's marker is cleared")
+	assert.Equal(t, freshID, prog.GitHubCommentID)
+}
+
+// A revert rotation posts its fresh comment while GitHub refuses every edit,
+// so the superseded comment's freeze fails. The same observer retries the
+// freeze on its next tick, with no rotation and no new comment to prompt it,
+// and sends the body it stored before the failed edit.
+func TestE2EFailedFreezeRetriesOnTheNextTick(t *testing.T) {
+	ctx := t.Context()
+
+	f := setupApplyCommentFixture(t, applyCommentFixtureParams{
+		repo:       "org/repo-freeze-retry",
+		pr:         153,
+		database:   "e2e_freeze_retry_db",
+		applyState: state.Apply.RevertWindow,
+	})
+	st, apply, task, capture, h := f.st, f.apply, f.task, f.capture, f.handler
+
+	h.postAndTrackComment(ctx, "org/repo-freeze-retry", 153, 12345, apply, state.Comment.Progress, "Revert window open — closes in 25m")
+	preRevertID := requireCommentCreate(t, capture)
+
+	fake := clock.NewFake(task.CreatedAt)
+	obs := f.newObserver(st, fake)
+
+	capture.setFailEdits(true)
+	apply.State = state.Apply.Reverting
+	obs.OnProgress(apply, []*storage.Task{task})
+	freshID := requireCommentCreate(t, capture)
+	assert.Empty(t, bufferedEdits(capture), "GitHub refused every edit")
+
+	prog, err := st.ApplyComments().Get(ctx, apply.ID, state.Comment.Progress)
+	require.NoError(t, err)
+	require.NotNil(t, prog)
+	assert.Equal(t, freshID, prog.GitHubCommentID)
+	require.NotNil(t, prog.FreezeCommentID, "the failed freeze stays owed")
+	assert.Equal(t, preRevertID, *prog.FreezeCommentID)
+	require.NotNil(t, prog.FrozenBody, "the frozen body is stored before the edit")
+	stored := *prog.FrozenBody
+	assert.Contains(t, stored, "Progress before the revert — the revert is tracked in")
+
+	capture.setFailEdits(false)
+	task.RowsCopied = 300
+	task.ProgressPercent = 30
+	fake.Advance(activeInterval + time.Second)
+	obs.OnProgress(apply, []*storage.Task{task})
+
+	edits := bufferedEdits(capture)
+	require.Len(t, edits, 2, "the tick freezes the superseded comment, then edits the tracked one")
+	assert.Equal(t, preRevertID, edits[0].CommentID, "the retried freeze lands on the superseded comment")
+	assert.Equal(t, stored, edits[0].Body, "the retry sends the stored body")
+	assert.Equal(t, freshID, edits[1].CommentID, "the tick's progress edit lands on the tracked comment")
+	assert.Empty(t, capture.creates, "a freeze retry posts no comment")
+
+	prog, err = st.ApplyComments().Get(ctx, apply.ID, state.Comment.Progress)
+	require.NoError(t, err)
+	require.NotNil(t, prog)
+	assert.Nil(t, prog.FreezeCommentID)
+	assert.Nil(t, prog.FrozenBody)
+}
+
+// A person deleted the superseded comment before its owed freeze landed.
+// The observer finds the comment gone, clears the marker without editing
+// anything, and carries on editing the tracked comment, so the missing
+// comment cannot hold back a later rotation.
+func TestE2EOwedFreezeOfADeletedCommentIsCleared(t *testing.T) {
+	ctx := t.Context()
+
+	f := setupApplyCommentFixture(t, applyCommentFixtureParams{
+		repo:       "org/repo-freeze-gone",
+		pr:         154,
+		database:   "e2e_freeze_gone_db",
+		applyState: state.Apply.Reverting,
+	})
+	st, apply, task, capture, h := f.st, f.apply, f.task, f.capture, f.handler
+
+	h.postAndTrackComment(ctx, "org/repo-freeze-gone", 154, 12345, apply, state.Comment.Progress, "Revert window open — closes in 25m")
+	supersededID := requireCommentCreate(t, capture)
+	h.postAndTrackComment(ctx, "org/repo-freeze-gone", 154, 12345, apply, state.Comment.Progress, "Reverting schema change")
+	freshID := requireCommentCreate(t, capture)
+
+	postedPhase := "reverting"
+	require.NoError(t, st.ApplyComments().Upsert(ctx, &storage.ApplyComment{
+		ApplyID:         apply.ID,
+		CommentState:    state.Comment.Progress,
+		GitHubCommentID: freshID,
+		PostedPhase:     &postedPhase,
+		FreezeCommentID: &supersededID,
+	}))
+	capture.deleteComment(supersededID)
+
+	fake := clock.NewFake(task.CreatedAt)
+	obs := f.newObserver(st, fake)
+	fake.Advance(activeInterval + time.Second)
+	obs.OnProgress(apply, []*storage.Task{task})
+
+	edits := bufferedEdits(capture)
+	require.Len(t, edits, 1, "only the tracked comment is edited")
+	assert.Equal(t, freshID, edits[0].CommentID)
+	assert.Empty(t, capture.creates)
+
+	prog, err := st.ApplyComments().Get(ctx, apply.ID, state.Comment.Progress)
+	require.NoError(t, err)
+	require.NotNil(t, prog)
+	assert.Nil(t, prog.FreezeCommentID, "the deleted comment's freeze is no longer owed")
+	assert.Nil(t, prog.FrozenBody)
+	assert.Equal(t, freshID, prog.GitHubCommentID)
+}
+
+// An earlier rotation's freeze is still owed when the operator's revert takes
+// effect. The revert's rotation would record its own superseded comment in
+// the same marker and leave the older comment unfolded for good, so it waits.
+// While it waits, the pre-revert comment is not edited, even though a progress
+// edit is due: it is the comment the rotation will fold, and it must keep the
+// state its own period ended in. Once the older fold lands, one tick folds the
+// older comment, then rotates for the revert and folds the pre-revert comment
+// with its revert-window content.
+func TestE2ERotationWaitsForAnOwedFreeze(t *testing.T) {
+	ctx := t.Context()
+
+	f := setupApplyCommentFixture(t, applyCommentFixtureParams{
+		repo:       "org/repo-freeze-defer",
+		pr:         155,
+		database:   "e2e_freeze_defer_db",
+		applyState: state.Apply.RevertWindow,
+	})
+	st, apply, task, capture, h := f.st, f.apply, f.task, f.capture, f.handler
+
+	h.postAndTrackComment(ctx, "org/repo-freeze-defer", 155, 12345, apply, state.Comment.Progress, "Running — 60% copied")
+	olderID := requireCommentCreate(t, capture)
+	h.postAndTrackComment(ctx, "org/repo-freeze-defer", 155, 12345, apply, state.Comment.Progress, "Revert window open — closes in 25m")
+	preRevertID := requireCommentCreate(t, capture)
+
+	prog, err := st.ApplyComments().Get(ctx, apply.ID, state.Comment.Progress)
+	require.NoError(t, err)
+	require.NotNil(t, prog)
+	prog.FreezeCommentID = &olderID
+	require.NoError(t, st.ApplyComments().Upsert(ctx, prog))
+
+	fake := clock.NewFake(task.CreatedAt)
+	obs := f.newObserver(st, fake)
+
+	capture.failEditsOf(olderID, http.StatusBadGateway)
+	apply.State = state.Apply.Reverting
+	fake.Advance(activeInterval + time.Second)
+	obs.OnProgress(apply, []*storage.Task{task})
+	assert.Empty(t, capture.creates, "the revert does not rotate while an earlier freeze is owed")
+	assert.Empty(t, bufferedEdits(capture), "the pre-revert comment is not edited while its rotation waits")
+
+	prog, err = st.ApplyComments().Get(ctx, apply.ID, state.Comment.Progress)
+	require.NoError(t, err)
+	require.NotNil(t, prog)
+	assert.Equal(t, preRevertID, prog.GitHubCommentID)
+	require.NotNil(t, prog.FreezeCommentID)
+	assert.Equal(t, olderID, *prog.FreezeCommentID, "the earlier freeze's marker is not overwritten")
+
+	capture.clearEditFailure(olderID)
+	fake.Advance(activeInterval + time.Second)
+	obs.OnProgress(apply, []*storage.Task{task})
+
+	freshID := requireCommentCreate(t, capture)
+	edits := bufferedEdits(capture)
+	require.Len(t, edits, 2, "fold the older comment, then fold the pre-revert comment")
+	assert.Equal(t, olderID, edits[0].CommentID, "the owed freeze lands first")
+	assert.Contains(t, edits[0].Body, fmt.Sprintf("#issuecomment-%d", preRevertID), "the older comment links to the comment that replaced it")
+	assert.Equal(t, preRevertID, edits[1].CommentID, "the revert's freeze lands on the comment it superseded")
+	assert.Contains(t, edits[1].Body, "Progress before the revert — the revert is tracked in")
+	assert.Contains(t, edits[1].Body, fmt.Sprintf("#issuecomment-%d", freshID))
+	assert.Contains(t, edits[1].Body, "Revert window open — closes in 25m", "the folded comment keeps its pre-revert content")
+
+	prog, err = st.ApplyComments().Get(ctx, apply.ID, state.Comment.Progress)
+	require.NoError(t, err)
+	require.NotNil(t, prog)
+	assert.Equal(t, freshID, prog.GitHubCommentID)
+	assert.Nil(t, prog.FreezeCommentID)
+	assert.Nil(t, prog.FrozenBody)
+}
+
+// GitHub rejects the fold of an earlier rotation's comment outright, for
+// example because the folded body is one it refuses. Retrying the same edit
+// cannot land, so the observer clears the marker and leaves that comment as
+// it is. The operator's revert then rotates in the same tick instead of
+// waiting on a fold that will never succeed.
+func TestE2ERejectedFreezeDoesNotHoldBackRotation(t *testing.T) {
+	ctx := t.Context()
+
+	f := setupApplyCommentFixture(t, applyCommentFixtureParams{
+		repo:       "org/repo-freeze-rejected",
+		pr:         157,
+		database:   "e2e_freeze_rejected_db",
+		applyState: state.Apply.RevertWindow,
+	})
+	st, apply, task, capture, h := f.st, f.apply, f.task, f.capture, f.handler
+
+	h.postAndTrackComment(ctx, "org/repo-freeze-rejected", 157, 12345, apply, state.Comment.Progress, "Running — 60% copied")
+	olderID := requireCommentCreate(t, capture)
+	h.postAndTrackComment(ctx, "org/repo-freeze-rejected", 157, 12345, apply, state.Comment.Progress, "Revert window open — closes in 25m")
+	preRevertID := requireCommentCreate(t, capture)
+
+	prog, err := st.ApplyComments().Get(ctx, apply.ID, state.Comment.Progress)
+	require.NoError(t, err)
+	require.NotNil(t, prog)
+	prog.FreezeCommentID = &olderID
+	require.NoError(t, st.ApplyComments().Upsert(ctx, prog))
+
+	olderBody, ok := capture.body(olderID)
+	require.True(t, ok)
+	capture.failEditsOf(olderID, http.StatusUnprocessableEntity)
+
+	fake := clock.NewFake(task.CreatedAt)
+	obs := f.newObserver(st, fake)
+	apply.State = state.Apply.Reverting
+	obs.OnProgress(apply, []*storage.Task{task})
+
+	freshID := requireCommentCreate(t, capture)
+	edits := bufferedEdits(capture)
+	require.Len(t, edits, 1, "only the pre-revert comment is folded")
+	assert.Equal(t, preRevertID, edits[0].CommentID)
+	assert.Contains(t, edits[0].Body, "Progress before the revert — the revert is tracked in")
+	assert.Contains(t, edits[0].Body, fmt.Sprintf("#issuecomment-%d", freshID))
+
+	body, ok := capture.body(olderID)
+	require.True(t, ok)
+	assert.Equal(t, olderBody, body, "the rejected comment is left as it was")
+
+	prog, err = st.ApplyComments().Get(ctx, apply.ID, state.Comment.Progress)
+	require.NoError(t, err)
+	require.NotNil(t, prog)
+	assert.Equal(t, freshID, prog.GitHubCommentID)
+	assert.Nil(t, prog.FreezeCommentID, "neither freeze is owed")
+	assert.Nil(t, prog.FrozenBody)
+}
+
+// A revert rotation's tracking write commits, but the observer sees an error,
+// so it keeps the fresh comment as pending. A later drive reads the marker the
+// write left and folds the superseded comment. When the first observer next
+// adopts its pending comment, it finds the row already tracking it and does
+// not write it again, so the folded comment is not folded a second time.
+func TestE2EAdoptingAnAlreadyTrackedRotationDoesNotRefold(t *testing.T) {
+	ctx := t.Context()
+
+	f := setupApplyCommentFixture(t, applyCommentFixtureParams{
+		repo:       "org/repo-freeze-adopt",
+		pr:         156,
+		database:   "e2e_freeze_adopt_db",
+		applyState: state.Apply.RevertWindow,
+	})
+	st, apply, task, capture, h := f.st, f.apply, f.task, f.capture, f.handler
+
+	h.postAndTrackComment(ctx, "org/repo-freeze-adopt", 156, 12345, apply, state.Comment.Progress, "Revert window open — closes in 25m")
+	preRevertID := requireCommentCreate(t, capture)
+
+	ambiguous := &committedUpsertErrorStorage{Storage: st}
+	fake := clock.NewFake(task.CreatedAt)
+	obs := f.newObserver(ambiguous, fake)
+
+	apply.State = state.Apply.Reverting
+	obs.OnProgress(apply, []*storage.Task{task})
+	freshID := requireCommentCreate(t, capture)
+	for _, edited := range bufferedEdits(capture) {
+		assert.NotEqual(t, preRevertID, edited.CommentID, "an untracked rotation does not fold its predecessor")
+	}
+
+	later := f.newObserver(st, fake)
+	fake.Advance(activeInterval + time.Second)
+	later.OnProgress(apply, []*storage.Task{task})
+	edits := bufferedEdits(capture)
+	require.NotEmpty(t, edits)
+	assert.Equal(t, preRevertID, edits[0].CommentID, "the later drive folds the superseded comment")
+
+	ambiguous.heal()
+	fake.Advance(activeInterval + time.Second)
+	obs.OnProgress(apply, []*storage.Task{task})
+	for _, edited := range bufferedEdits(capture) {
+		assert.NotEqual(t, preRevertID, edited.CommentID, "adoption does not fold the comment again")
+	}
+	assert.Empty(t, capture.creates)
+
+	body, ok := capture.body(preRevertID)
+	require.True(t, ok)
+	assert.Equal(t, 1, strings.Count(body, "<details>"), "the comment is folded once")
+
+	prog, err := st.ApplyComments().Get(ctx, apply.ID, state.Comment.Progress)
+	require.NoError(t, err)
+	require.NotNil(t, prog)
+	assert.Equal(t, freshID, prog.GitHubCommentID)
+	assert.Nil(t, prog.FreezeCommentID)
+	assert.Nil(t, prog.FrozenBody)
 }
 
 // When a deferred cutover completes into a still-active apply (the revert
@@ -1687,7 +2179,7 @@ func TestE2EDeferredCutoverRotatesProgressComment(t *testing.T) {
 	select {
 	case edited := <-capture.edits:
 		assert.Equal(t, cutoverPromptID, edited.CommentID, "the freeze edit lands on the cutover prompt")
-		assert.Contains(t, edited.Body, "Cutover complete")
+		assert.Contains(t, edited.Body, "Cutover prompt — the cutover completed")
 		assert.Contains(t, edited.Body, fmt.Sprintf("#issuecomment-%d", newProgressID), "the frozen prompt links to its successor")
 		assert.Contains(t, edited.Body, "<details>")
 		assert.Contains(t, edited.Body, "Ready for cutover", "the prompt body is preserved inside the fold")
@@ -1702,7 +2194,8 @@ func TestE2EDeferredCutoverRotatesProgressComment(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, prog)
 	assert.Equal(t, newProgressID, prog.GitHubCommentID)
-	assert.Nil(t, prog.PendingFreezeCommentID)
+	assert.Nil(t, prog.FreezeCommentID)
+	assert.Nil(t, prog.FrozenBody, "the stored frozen body is cleared with the marker")
 	require.NotNil(t, prog.PostedPhase)
 	assert.Equal(t, "revert_window", *prog.PostedPhase, "the fresh comment records the post-cutover phase")
 	cutoverRow, err := st.ApplyComments().Get(ctx, apply.ID, state.Comment.Cutover)
@@ -1784,7 +2277,7 @@ func TestE2EDeferredCutoverSupersedeRetriedUntilItLands(t *testing.T) {
 	select {
 	case edited := <-capture.edits:
 		assert.Equal(t, cutoverPromptID, edited.CommentID, "the freeze edit lands on the cutover prompt")
-		assert.Contains(t, edited.Body, "Cutover complete")
+		assert.Contains(t, edited.Body, "Cutover prompt — the cutover completed")
 	case <-time.After(5 * time.Second):
 		require.FailNow(t, "expected the cutover prompt to be frozen")
 	}
@@ -1834,7 +2327,7 @@ func TestE2EDeferredCutoverSupersedeRetriedUntilItLands(t *testing.T) {
 // from a completed cutover — a restart recovery re-copying the parked apply, a
 // retryable failure at the gate, the gate state itself — keep the observer
 // muted: no fresh progress comment is posted and the prompt is never folded
-// under a false "Cutover complete" record. Only a post-cutover phase (revert
+// under a false record of a completed cutover. Only a post-cutover phase (revert
 // window, reverting, skipping revert) proves the operator's cutover happened
 // and unmutes.
 func TestE2EDeferredCutoverPromptStaysMutedWithoutCutover(t *testing.T) {
@@ -2010,7 +2503,7 @@ func TestE2EDeferredCutoverCommandRotatesProgressComment(t *testing.T) {
 			case edited := <-capture.edits:
 				assert.Equal(t, gateProgressID, edited.CommentID, "the fold lands on the comment that waited for cutover")
 				assert.True(t, strings.HasPrefix(edited.Body, fmt.Sprintf(
-					"Cutover started — progress continues in [a new progress comment](https://github.com/%s/pull/156#issuecomment-%d).", repo, freshID)), edited.Body)
+					"Progress before the cutover — the cutover is tracked in [a new progress comment](https://github.com/%s/pull/156#issuecomment-%d).", repo, freshID)), edited.Body)
 				assert.Contains(t, edited.Body, "<summary>Progress before the cutover</summary>")
 				assert.Contains(t, edited.Body, "Waiting for Cutover — run `schemabot cutover` to proceed", "the waiting rendering is kept inside the fold")
 			case <-time.After(5 * time.Second):
@@ -2021,7 +2514,7 @@ func TestE2EDeferredCutoverCommandRotatesProgressComment(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, prog)
 			assert.Equal(t, freshID, prog.GitHubCommentID)
-			assert.Nil(t, prog.PendingFreezeCommentID, "the fold landed, so none is owed")
+			assert.Nil(t, prog.FreezeCommentID, "the fold landed, so none is owed")
 			require.NotNil(t, prog.PostedPhase)
 			assert.Equal(t, controlPhase(firstPhase), *prog.PostedPhase)
 
@@ -2084,7 +2577,7 @@ func TestE2EDeferredCutoverFirstObservedSkippingRevertRotates(t *testing.T) {
 	case edited := <-capture.edits:
 		assert.Equal(t, gateProgressID, edited.CommentID, "the fold lands on the comment that waited for cutover")
 		assert.True(t, strings.HasPrefix(edited.Body, fmt.Sprintf(
-			"Cutover started — progress continues in [a new progress comment](https://github.com/%s/pull/158#issuecomment-%d).", repo, freshID)), edited.Body)
+			"Progress before the cutover — the cutover is tracked in [a new progress comment](https://github.com/%s/pull/158#issuecomment-%d).", repo, freshID)), edited.Body)
 	case <-time.After(5 * time.Second):
 		require.FailNow(t, "expected the comment that waited for cutover to be folded")
 	}
@@ -2165,7 +2658,7 @@ func TestE2EOrderedDeferredCutoverRotatesForEachMember(t *testing.T) {
 				case edited := <-capture.edits:
 					assert.Equal(t, supersededID, edited.CommentID, "the fold lands on the comment tracking the previous cutover")
 					assert.True(t, strings.HasPrefix(edited.Body, fmt.Sprintf(
-						"Cutover started — progress continues in [a new progress comment](https://github.com/%s/pull/159#issuecomment-%d).", repo, freshID)), edited.Body)
+						"Progress before the cutover — the cutover is tracked in [a new progress comment](https://github.com/%s/pull/159#issuecomment-%d).", repo, freshID)), edited.Body)
 				case <-time.After(5 * time.Second):
 					require.FailNow(t, "expected the comment tracking the previous cutover to be folded")
 				}
@@ -2273,7 +2766,7 @@ func TestE2EOrderedDeferredCutoverRotatesPastCommentWithoutMember(t *testing.T) 
 	case edited := <-capture.edits:
 		assert.Equal(t, pastID, edited.CommentID, "the fold lands on the comment that recorded no member")
 		assert.True(t, strings.HasPrefix(edited.Body, fmt.Sprintf(
-			"Cutover started — progress continues in [a new progress comment](https://github.com/%s/pull/160#issuecomment-%d).", repo, freshID)), edited.Body)
+			"Progress before the cutover — the cutover is tracked in [a new progress comment](https://github.com/%s/pull/160#issuecomment-%d).", repo, freshID)), edited.Body)
 	case <-time.After(5 * time.Second):
 		require.FailNow(t, "expected the comment that recorded no member to be folded")
 	}
@@ -2410,7 +2903,7 @@ func TestE2EDeferredCutoverFastTerminalFinalizesProgressComment(t *testing.T) {
 
 // An apply stopped at the deferred-cutover gate completes the prompt itself:
 // the terminal edit turns the prompt into the stop record and consumes its
-// row, so the prompt is never folded under a false "Cutover complete" record.
+// row, so the prompt is never folded under a false record of a completed cutover.
 // When the operator resumes, the consumed row no longer mutes the fresh
 // observer, and the summary marker triggers the resume rotation: the resumed
 // apply is tracked in a fresh progress comment at the bottom of the PR while
@@ -2500,7 +2993,7 @@ func TestE2EStopAtCutoverGateThenResumeRotatesFreshComment(t *testing.T) {
 	case edited := <-capture.edits:
 		assert.Equal(t, preStopProgressID, edited.CommentID, "the freeze edit lands on the pre-stop progress comment")
 		assert.Contains(t, edited.Body, fmt.Sprintf("#issuecomment-%d", resumedProgressID), "the frozen comment links to its successor")
-		assert.NotContains(t, edited.Body, "Cutover complete", "nothing renders a cutover that never happened")
+		assert.NotContains(t, edited.Body, "the cutover completed", "nothing renders a cutover that never happened")
 	case <-time.After(5 * time.Second):
 		require.FailNow(t, "expected the pre-stop progress comment to be frozen")
 	}
@@ -2606,7 +3099,7 @@ func TestE2EDeferredCutoverUntrackedFreshCommentAdoptedWhenStorageHeals(t *testi
 	select {
 	case edited := <-capture.edits:
 		assert.Equal(t, cutoverPromptID, edited.CommentID, "the freeze edit lands on the cutover prompt")
-		assert.Contains(t, edited.Body, "Cutover complete")
+		assert.Contains(t, edited.Body, "Cutover prompt — the cutover completed")
 		assert.Contains(t, edited.Body, fmt.Sprintf("#issuecomment-%d", freshProgressID), "the frozen prompt links to its adopted successor")
 	case created := <-capture.creates:
 		require.FailNow(t, fmt.Sprintf("adoption must not post another comment; got %d", created.ID))
@@ -2619,7 +3112,8 @@ func TestE2EDeferredCutoverUntrackedFreshCommentAdoptedWhenStorageHeals(t *testi
 	assert.Equal(t, freshProgressID, prog.GitHubCommentID, "the tracked row records the adopted comment")
 	require.NotNil(t, prog.PostedPhase)
 	assert.Equal(t, "revert_window", *prog.PostedPhase, "adoption records the post-cutover phase durably")
-	assert.Nil(t, prog.PendingFreezeCommentID)
+	assert.Nil(t, prog.FreezeCommentID)
+	assert.Nil(t, prog.FrozenBody, "the stored frozen body is cleared with the marker")
 	cutoverRow, err = st.ApplyComments().Get(ctx, apply.ID, state.Comment.Cutover)
 	require.NoError(t, err)
 	require.NotNil(t, cutoverRow)
@@ -2874,7 +3368,7 @@ func TestE2ERevertRotationUntrackedFreshCommentAdoptedWhenStorageHeals(t *testin
 	select {
 	case edited := <-capture.edits:
 		assert.Equal(t, preRevertID, edited.CommentID, "the freeze edit lands on the superseded comment")
-		assert.Contains(t, edited.Body, "Schema change reverting")
+		assert.Contains(t, edited.Body, "Progress before the revert — the revert is tracked in")
 		assert.Contains(t, edited.Body, fmt.Sprintf("#issuecomment-%d", freshProgressID), "the frozen comment links to its adopted successor")
 	case created := <-capture.creates:
 		require.FailNow(t, fmt.Sprintf("adoption must not post another comment; got %d", created.ID))
@@ -2897,7 +3391,8 @@ func TestE2ERevertRotationUntrackedFreshCommentAdoptedWhenStorageHeals(t *testin
 	assert.Equal(t, freshProgressID, prog.GitHubCommentID)
 	require.NotNil(t, prog.PostedPhase)
 	assert.Equal(t, "reverting", *prog.PostedPhase, "adoption records the control phase durably")
-	assert.Nil(t, prog.PendingFreezeCommentID)
+	assert.Nil(t, prog.FreezeCommentID)
+	assert.Nil(t, prog.FrozenBody, "the stored frozen body is cleared with the marker")
 
 	obs2 := f.newObserver(st, fake)
 	task.RowsCopied = 100
@@ -2991,7 +3486,8 @@ func TestE2ERevertRotationUntrackedFreshCommentAdoptedAtTerminal(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, prog)
 	assert.Equal(t, freshProgressID, prog.GitHubCommentID)
-	assert.Nil(t, prog.PendingFreezeCommentID)
+	assert.Nil(t, prog.FreezeCommentID)
+	assert.Nil(t, prog.FrozenBody, "the stored frozen body is cleared with the marker")
 }
 
 // A cancel resolves the apply directly to a terminal state, so its effect
@@ -3075,6 +3571,37 @@ func (s *failingCommentUpsertStore) Upsert(ctx context.Context, comment *storage
 	}
 	return errors.New("injected comment upsert failure")
 }
+
+// committedUpsertErrorStore wraps an ApplyCommentStore so every upsert
+// commits but reports an error until healed, modeling a write whose response
+// was lost. Reads and every other write pass through.
+type committedUpsertErrorStore struct {
+	storage.ApplyCommentStore
+	healed *atomic.Bool
+}
+
+func (s *committedUpsertErrorStore) Upsert(ctx context.Context, comment *storage.ApplyComment) error {
+	if err := s.ApplyCommentStore.Upsert(ctx, comment); err != nil {
+		return fmt.Errorf("upsert apply comment: %w", err)
+	}
+	if s.healed.Load() {
+		return nil
+	}
+	return errors.New("injected lost upsert response: the write committed")
+}
+
+// committedUpsertErrorStorage serves committedUpsertErrorStore while passing
+// every other store through to the real storage.
+type committedUpsertErrorStorage struct {
+	storage.Storage
+	healed atomic.Bool
+}
+
+func (s *committedUpsertErrorStorage) ApplyComments() storage.ApplyCommentStore {
+	return &committedUpsertErrorStore{ApplyCommentStore: s.Storage.ApplyComments(), healed: &s.healed}
+}
+
+func (s *committedUpsertErrorStorage) heal() { s.healed.Store(true) }
 
 // failingCommentUpsertStorage serves the failing comment store while passing
 // every other store through to the real storage. heal ends the outage so
@@ -3863,7 +4390,7 @@ func TestE2EInitialProgressCommentFinalizedForFastApply(t *testing.T) {
 		pending := *apply
 		pending.State = state.Apply.Pending
 		h.postInitialProgressComment(ctx, apply.Repository, apply.PullRequest, apply.InstallationID, apply,
-			formatProgressComment(&pending, nil, nil, ""))
+			formatProgressComment(&pending, nil, nil, "", 0))
 
 		var created commentCreate
 		select {
@@ -3901,7 +4428,7 @@ func TestE2EInitialProgressCommentFinalizedForFastApply(t *testing.T) {
 		require.NoError(t, st.ApplyComments().IncrementEditCount(ctx, apply.ID, state.Comment.Progress))
 
 		h.postInitialProgressComment(ctx, apply.Repository, apply.PullRequest, apply.InstallationID, apply,
-			formatProgressComment(apply, nil, nil, ""))
+			formatProgressComment(apply, nil, nil, "", 0))
 
 		select {
 		case <-capture.creates:
@@ -3922,7 +4449,7 @@ func TestE2EInitialProgressCommentFinalizedForFastApply(t *testing.T) {
 		h, capture := newHandler(t)
 
 		h.postInitialProgressComment(ctx, apply.Repository, apply.PullRequest, apply.InstallationID, apply,
-			formatProgressComment(apply, nil, nil, ""))
+			formatProgressComment(apply, nil, nil, "", 0))
 
 		select {
 		case <-capture.creates:
@@ -3937,6 +4464,165 @@ func TestE2EInitialProgressCommentFinalizedForFastApply(t *testing.T) {
 			// expected: the observer owns all further edits
 		}
 	})
+}
+
+// A stagnant apply must not keep re-editing its progress comment forever, but
+// the requester actively watching a young comment must never see it freeze.
+// Renders of an unchanged status differ only in their stamped timestamps
+// ("Last updated" footer, attribution line), so once the comment ages past its
+// grace window, re-PATCHing spends GitHub write budget without showing the
+// reader anything new — a long-running apply parked at a barrier would
+// otherwise re-edit an identical comment forever. Inside the grace window the
+// observer keeps refreshing the footer even when nothing changed (an early
+// stall must not read as SchemaBot going silent); past it, unchanged renders
+// skip GitHub entirely and editing resumes the moment real progress changes
+// the render.
+func TestE2EStagnantApplySkipsIdenticalProgressEdits(t *testing.T) {
+	ctx := t.Context()
+
+	f := setupApplyCommentFixture(t, applyCommentFixtureParams{
+		repo:       "org/repo-dedupe",
+		pr:         143,
+		database:   "e2e_dedupe_db",
+		applyState: state.Apply.Running,
+	})
+	st, apply, task, capture, h := f.st, f.apply, f.task, f.capture, f.handler
+
+	// The handler posts the initial progress comment; the observer edits it
+	// from then on.
+	h.postAndTrackComment(ctx, "org/repo-dedupe", 143, 12345, apply, state.Comment.Progress, "initial progress")
+	progressID := requireCommentCreate(t, capture)
+
+	fake := clock.NewFake(task.CreatedAt)
+	obs := f.newObserver(st, fake)
+
+	// The first tick edits: the observer has never written this comment, so it
+	// cannot know the content is already current.
+	obs.OnProgress(apply, []*storage.Task{task})
+	select {
+	case edited := <-capture.edits:
+		assert.Equal(t, progressID, edited.CommentID)
+		assert.Contains(t, edited.Body, "50.00%")
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "expected the first tick to edit the progress comment")
+	}
+
+	// A stagnant tick while the comment is young still refreshes it: the
+	// requester is watching, and the footer must keep proving liveness.
+	fake.Advance(stagnantInterval + time.Second)
+	obs.OnProgress(apply, []*storage.Task{task})
+	select {
+	case edited := <-capture.edits:
+		assert.Equal(t, progressID, edited.CommentID)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "expected an unchanged tick inside the grace window to refresh the comment")
+	}
+
+	// Age the comment past its grace window. This crossing tick also exceeds
+	// the heartbeat since the last write, so it refreshes once more and
+	// re-anchors the heartbeat.
+	fake.Advance(unchangedCommentGraceWindow + time.Second)
+	obs.OnProgress(apply, []*storage.Task{task})
+	select {
+	case edited := <-capture.edits:
+		assert.Equal(t, progressID, edited.CommentID)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "expected the grace-crossing tick to refresh the comment")
+	}
+
+	// Ticks past every cadence window with unchanged tasks render identical
+	// content; now that the comment is aged, none of them reaches GitHub.
+	for range 4 {
+		fake.Advance(stagnantInterval + time.Second)
+		obs.OnProgress(apply, []*storage.Task{task})
+	}
+	select {
+	case edited := <-capture.edits:
+		require.FailNowf(t, "aged stagnant ticks with unchanged content must not edit", "got edit on comment %d: %q", edited.CommentID, edited.Body)
+	default:
+		// expected: identical renders are skipped once the grace window passed
+	}
+
+	// Real row-copy progress changes the content, so the next tick edits again.
+	task.RowsCopied = 700
+	task.ProgressPercent = 70
+	fake.Advance(stagnantInterval + time.Second)
+	obs.OnProgress(apply, []*storage.Task{task})
+	select {
+	case edited := <-capture.edits:
+		assert.Equal(t, progressID, edited.CommentID)
+		assert.Contains(t, edited.Body, "70.00%")
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "expected the tick after real progress to edit the comment")
+	}
+
+	// Four edits reached GitHub: the first render, the young refresh, the
+	// grace-crossing refresh, and the progress change. Skipped ticks do not
+	// count as edits.
+	prog, err := st.ApplyComments().Get(ctx, apply.ID, state.Comment.Progress)
+	require.NoError(t, err)
+	require.NotNil(t, prog)
+	assert.Equal(t, 4, prog.EditCount)
+}
+
+// The "Last updated" footer doubles as a liveness signal, so skipping
+// content-identical edits must not freeze a stalled apply's comment forever:
+// once the heartbeat interval elapses without a write, the next tick refreshes
+// the comment even though nothing visible changed, and skipping resumes from
+// that fresh write.
+func TestE2EStagnantApplyHeartbeatRefreshesComment(t *testing.T) {
+	ctx := t.Context()
+
+	f := setupApplyCommentFixture(t, applyCommentFixtureParams{
+		repo:       "org/repo-heartbeat",
+		pr:         144,
+		database:   "e2e_heartbeat_db",
+		applyState: state.Apply.Running,
+	})
+	st, apply, task, capture, h := f.st, f.apply, f.task, f.capture, f.handler
+
+	h.postAndTrackComment(ctx, "org/repo-heartbeat", 144, 12345, apply, state.Comment.Progress, "initial progress")
+	progressID := requireCommentCreate(t, capture)
+
+	fake := clock.NewFake(task.CreatedAt)
+	obs := f.newObserver(st, fake)
+
+	// The first tick edits and anchors the heartbeat.
+	obs.OnProgress(apply, []*storage.Task{task})
+	select {
+	case edited := <-capture.edits:
+		assert.Equal(t, progressID, edited.CommentID)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "expected the first tick to edit the progress comment")
+	}
+
+	// Once the heartbeat elapses, an unchanged render is written anyway so the
+	// "Last updated" footer proves the observer is still watching.
+	fake.Advance(unchangedCommentHeartbeat + time.Second)
+	obs.OnProgress(apply, []*storage.Task{task})
+	select {
+	case edited := <-capture.edits:
+		assert.Equal(t, progressID, edited.CommentID)
+		assert.Contains(t, edited.Body, "50.00%")
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "expected an unchanged render to refresh the comment after the heartbeat elapsed")
+	}
+
+	// The refresh re-anchors the heartbeat: the next unchanged tick is skipped
+	// again.
+	fake.Advance(stagnantInterval + time.Second)
+	obs.OnProgress(apply, []*storage.Task{task})
+	select {
+	case edited := <-capture.edits:
+		require.FailNowf(t, "unchanged tick inside the heartbeat window must not edit", "got %q", edited.Body)
+	default:
+		// expected: skipping resumes from the refreshed write
+	}
+
+	prog, err := st.ApplyComments().Get(ctx, apply.ID, state.Comment.Progress)
+	require.NoError(t, err)
+	require.NotNil(t, prog)
+	assert.Equal(t, 2, prog.EditCount)
 }
 
 // A rollout's operations run on several clients that each hold the same
@@ -4004,4 +4690,304 @@ func drainCommentEdits(capture *commentCapture) {
 	for range len(capture.edits) {
 		<-capture.edits
 	}
+}
+
+// requireProgressEdit waits for the observer's next edit and returns it.
+func requireProgressEdit(t *testing.T, capture *commentCapture, why string) commentEdit {
+	t.Helper()
+	select {
+	case edited := <-capture.edits:
+		return edited
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, why)
+		return commentEdit{}
+	}
+}
+
+// requireNoProgressEdit asserts the last tick left the comment untouched.
+func requireNoProgressEdit(t *testing.T, capture *commentCapture, why string) {
+	t.Helper()
+	select {
+	case edited := <-capture.edits:
+		require.FailNowf(t, why, "got %q", edited.Body)
+	default:
+	}
+}
+
+// A progress comment that has been live for hours no longer needs
+// second-resolution updates: nobody watches a PR comment continuously for a
+// day, every edit spends the installation's shared GitHub write budget, and
+// the CLI is the high-resolution progress surface. The edit spacing therefore
+// grows with the comment's age, and the footer tells the reader the longest a
+// change waits before it shows. A state change always publishes at once,
+// whatever the comment's age.
+func TestE2EProgressEditCadenceDecaysWithCommentAge(t *testing.T) {
+	f := setupApplyCommentFixture(t, applyCommentFixtureParams{
+		repo:       "org/repo-decay",
+		pr:         148,
+		database:   "e2e_decay_db",
+		applyState: state.Apply.Running,
+	})
+	st, apply, task, capture, h := f.st, f.apply, f.task, f.capture, f.handler
+
+	h.postAndTrackComment(t.Context(), "org/repo-decay", 148, 12345, apply, state.Comment.Progress, "initial progress")
+	progressID := requireCommentCreate(t, capture)
+
+	fake := clock.NewFake(task.CreatedAt)
+	capture.setCreatedAt(fake.Now())
+	obs := f.newObserver(st, fake)
+
+	obs.OnProgress(apply, []*storage.Task{task})
+	edited := requireProgressEdit(t, capture, "expected the first tick to edit the progress comment")
+	assert.Equal(t, progressID, edited.CommentID)
+	assert.Contains(t, edited.Body, "changes show within ~5s")
+
+	// Over an hour in, row progress no longer reaches GitHub every few
+	// seconds, and the footer names the wider spacing.
+	fake.Advance(61 * time.Minute)
+	task.RowsCopied, task.ProgressPercent = 600, 60
+	obs.OnProgress(apply, []*storage.Task{task})
+	edited = requireProgressEdit(t, capture, "expected an edit after a long-overdue interval")
+	assert.Contains(t, edited.Body, "60.00%")
+	assert.Contains(t, edited.Body, "changes show within ~1m")
+
+	fake.Advance(31 * time.Second)
+	task.RowsCopied, task.ProgressPercent = 650, 65
+	obs.OnProgress(apply, []*storage.Task{task})
+	requireNoProgressEdit(t, capture, "an hour-old comment must not edit again after 31s")
+
+	fake.Advance(time.Minute)
+	task.RowsCopied, task.ProgressPercent = 700, 70
+	obs.OnProgress(apply, []*storage.Task{task})
+	edited = requireProgressEdit(t, capture, "expected an edit once the decayed interval elapsed")
+	assert.Contains(t, edited.Body, "70.00%")
+
+	// Hours deeper in, the spacing grows again.
+	fake.Advance(4 * time.Hour)
+	task.RowsCopied, task.ProgressPercent = 750, 75
+	obs.OnProgress(apply, []*storage.Task{task})
+	edited = requireProgressEdit(t, capture, "expected an edit after hours without one")
+	assert.Contains(t, edited.Body, "75.00%")
+	assert.Contains(t, edited.Body, "changes show within ~5m")
+
+	fake.Advance(2 * time.Minute)
+	task.RowsCopied, task.ProgressPercent = 800, 80
+	obs.OnProgress(apply, []*storage.Task{task})
+	requireNoProgressEdit(t, capture, "a comment hours old must space edits further apart than minutes")
+
+	fake.Advance(5 * time.Minute)
+	task.RowsCopied, task.ProgressPercent = 850, 85
+	obs.OnProgress(apply, []*storage.Task{task})
+	edited = requireProgressEdit(t, capture, "expected an edit once the deeper interval elapsed")
+	assert.Contains(t, edited.Body, "85.00%")
+
+	// A table's state change publishes one second after the previous edit,
+	// even though the apply's own state has not moved.
+	fake.Advance(time.Second)
+	task.State = state.Task.CatchingUp
+	obs.OnProgress(apply, []*storage.Task{task})
+	edited = requireProgressEdit(t, capture, "expected a table state change to edit at once")
+	assert.Equal(t, progressID, edited.CommentID)
+
+	// So does the apply's.
+	fake.Advance(time.Second)
+	apply.State = state.Apply.WaitingForCutover
+	obs.OnProgress(apply, []*storage.Task{task})
+	edited = requireProgressEdit(t, capture, "expected an apply state change to edit at once")
+	assert.Contains(t, edited.Body, "Waiting for Cutover")
+}
+
+// A pod restart or lease handover builds a fresh observer, but the comment it
+// takes over is as old as GitHub says it is: the first edit learns the
+// comment's real age from GitHub, the next tick publishes that age's spacing in
+// the footer, and the observer resumes at that spacing rather than at the
+// fastest one.
+func TestE2EProgressCadenceResumesAtCommentAgeAfterRestart(t *testing.T) {
+	f := setupApplyCommentFixture(t, applyCommentFixtureParams{
+		repo:       "org/repo-decay-restart",
+		pr:         149,
+		database:   "e2e_decay_restart_db",
+		applyState: state.Apply.Running,
+	})
+	st, apply, task, capture, h := f.st, f.apply, f.task, f.capture, f.handler
+
+	h.postAndTrackComment(t.Context(), "org/repo-decay-restart", 149, 12345, apply, state.Comment.Progress, "initial progress")
+	requireCommentCreate(t, capture)
+
+	fake := clock.NewFake(task.CreatedAt.Add(3 * time.Hour))
+	capture.setCreatedAt(task.CreatedAt)
+	obs := f.newObserver(st, fake)
+
+	obs.OnProgress(apply, []*storage.Task{task})
+	edited := requireProgressEdit(t, capture, "expected the first tick after a restart to edit")
+	assert.Contains(t, edited.Body, "changes show within ~5s", "the first edit has not learned the comment's age yet")
+
+	// That edit learned the comment is three hours old. The next tick
+	// publishes the longer spacing before applying it, even though nothing
+	// moved, so the footer never promises a shorter wait than a change gets.
+	fake.Advance(time.Second)
+	obs.OnProgress(apply, []*storage.Task{task})
+	edited = requireProgressEdit(t, capture, "expected the learned spacing to be published at once")
+	assert.Contains(t, edited.Body, "changes show within ~2m")
+
+	fake.Advance(31 * time.Second)
+	task.RowsCopied, task.ProgressPercent = 600, 60
+	obs.OnProgress(apply, []*storage.Task{task})
+	requireNoProgressEdit(t, capture, "a three-hour-old comment must keep its slow spacing after a restart")
+
+	fake.Advance(2 * time.Minute)
+	task.RowsCopied, task.ProgressPercent = 650, 65
+	obs.OnProgress(apply, []*storage.Task{task})
+	edited = requireProgressEdit(t, capture, "expected an edit once the comment's spacing elapsed")
+	assert.Contains(t, edited.Body, "65.00%")
+	assert.Contains(t, edited.Body, "changes show within ~2m")
+}
+
+// A rotation posts a fresh progress comment because someone just acted on the
+// apply (a start after a stop, a volume change) and is watching the PR again,
+// so the fresh comment starts back at the fastest spacing even when the apply
+// itself has been running for hours. The follow-up tick moves only row
+// figures, so it proves the fast spacing rather than the state-change bypass.
+func TestE2EProgressRotationRestoresFastCadence(t *testing.T) {
+	ctx := t.Context()
+
+	f := setupApplyCommentFixture(t, applyCommentFixtureParams{
+		repo:       "org/repo-decay-rotate",
+		pr:         150,
+		database:   "e2e_decay_rotate_db",
+		applyState: state.Apply.Resuming,
+	})
+	st, apply, task, capture, h := f.st, f.apply, f.task, f.capture, f.handler
+
+	// Seed the comments the stop left: the progress comment frozen at
+	// "Stopped" and the stopped summary marker.
+	h.postAndTrackComment(ctx, "org/repo-decay-rotate", 150, 12345, apply, state.Comment.Progress, "Stopped at 21%")
+	requireCommentCreate(t, capture)
+	h.postAndTrackComment(ctx, "org/repo-decay-rotate", 150, 12345, apply, state.Comment.Summary, "Schema Change Stopped")
+	requireCommentCreate(t, capture)
+
+	fake := clock.NewFake(task.CreatedAt)
+	obs := f.newObserver(st, fake)
+
+	// The old comment has been live long enough for the spacing to decay fully.
+	obs.progressCommentCreatedAt = task.CreatedAt
+	fake.Advance(7 * time.Hour)
+
+	// The start tick rotates: a fresh progress comment is posted and the old
+	// one is frozen.
+	obs.OnProgress(apply, []*storage.Task{task})
+	newProgressID := requireCommentCreate(t, capture)
+	requireProgressEdit(t, capture, "expected the superseded progress comment to be frozen")
+
+	// The state moves to running: rendered at once on the fresh comment.
+	apply.State = state.Apply.Running
+	fake.Advance(time.Second)
+	obs.OnProgress(apply, []*storage.Task{task})
+	edited := requireProgressEdit(t, capture, "expected the running state to edit the fresh comment")
+	assert.Equal(t, newProgressID, edited.CommentID)
+	assert.Contains(t, edited.Body, "changes show within ~5s",
+		"the fresh comment names the fastest spacing again")
+
+	// Six seconds later, row progress alone publishes at the fastest spacing:
+	// the pre-rotation age no longer applies.
+	fake.Advance(6 * time.Second)
+	task.RowsCopied, task.ProgressPercent = 700, 70
+	obs.OnProgress(apply, []*storage.Task{task})
+	edited = requireProgressEdit(t, capture, "expected row progress on the fresh comment at the fastest spacing")
+	assert.Equal(t, newProgressID, edited.CommentID)
+	assert.Contains(t, edited.Body, "70.00%")
+}
+
+// An edit GitHub rejects does not count as rendered. A state change whose edit
+// failed is still pending on the next tick, without waiting out the comment's
+// decayed spacing, and the retry is held back by the fastest spacing so a
+// GitHub outage does not turn every tick into a request.
+func TestE2EFailedProgressEditRetriesPendingStateChange(t *testing.T) {
+	f := setupApplyCommentFixture(t, applyCommentFixtureParams{
+		repo:       "org/repo-decay-retry",
+		pr:         151,
+		database:   "e2e_decay_retry_db",
+		applyState: state.Apply.Running,
+	})
+	st, apply, task, capture, h := f.st, f.apply, f.task, f.capture, f.handler
+
+	h.postAndTrackComment(t.Context(), "org/repo-decay-retry", 151, 12345, apply, state.Comment.Progress, "initial progress")
+	requireCommentCreate(t, capture)
+
+	fake := clock.NewFake(task.CreatedAt.Add(3 * time.Hour))
+	capture.setCreatedAt(task.CreatedAt)
+	obs := f.newObserver(st, fake)
+
+	obs.OnProgress(apply, []*storage.Task{task})
+	requireProgressEdit(t, capture, "expected the first tick to edit")
+
+	// The apply reaches its cutover while GitHub rejects edits.
+	capture.setFailEdits(true)
+	fake.Advance(time.Second)
+	apply.State = state.Apply.WaitingForCutover
+	obs.OnProgress(apply, []*storage.Task{task})
+	requireNoProgressEdit(t, capture, "a rejected edit must not reach the comment")
+
+	// GitHub recovers. A tick inside the retry hold-back does not edit.
+	capture.setFailEdits(false)
+	fake.Advance(2 * time.Second)
+	obs.OnProgress(apply, []*storage.Task{task})
+	requireNoProgressEdit(t, capture, "a retry inside the hold-back must wait")
+
+	// Once the hold-back passes, the pending state change publishes, well
+	// inside the three-hour-old comment's spacing.
+	fake.Advance(4 * time.Second)
+	obs.OnProgress(apply, []*storage.Task{task})
+	edited := requireProgressEdit(t, capture, "expected the pending state change to publish after the hold-back")
+	assert.Contains(t, edited.Body, "Waiting for Cutover")
+}
+
+// A rollout target finishes while GitHub rejects every edit of the progress
+// comment, as it does once the comment is deleted. The Check Run refresh for
+// the finished target is offered anyway: it does not wait on a different
+// comment's edit landing.
+func TestE2EFinishedTargetReportedWhenProgressEditFails(t *testing.T) {
+	f := setupApplyCommentFixture(t, applyCommentFixtureParams{
+		repo:       "org/repo-decay-target-report",
+		pr:         152,
+		database:   "e2e_decay_target_report_db",
+		applyState: state.Apply.Running,
+	})
+	st, apply, task, capture, h := f.st, f.apply, f.task, f.capture, f.handler
+	ctx := t.Context()
+
+	insertTarget := func(target, opState string) {
+		t.Helper()
+		_, err := st.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+			ApplyID: apply.ID, Deployment: "default", Target: target, OperationKey: target, State: opState,
+			CutoverPolicy: storage.CutoverPolicyRolling, OnFailure: storage.OnFailureHalt,
+		})
+		require.NoError(t, err)
+	}
+	insertTarget("region-a", state.ApplyOperation.Completed)
+	insertTarget("region-b", state.ApplyOperation.Running)
+
+	h.postAndTrackComment(ctx, "org/repo-decay-target-report", 152, 12345, apply, state.Comment.Progress, "initial progress")
+	requireCommentCreate(t, capture)
+	capture.setFailEdits(true)
+
+	var offered atomic.Int32
+	obs := NewCommentObserver(CommentObserverConfig{
+		GHClient:       f.factory,
+		Storage:        st,
+		Repo:           apply.Repository,
+		PR:             apply.PullRequest,
+		InstallationID: apply.InstallationID,
+		ApplyID:        apply.ID,
+		Logger:         f.logger,
+		Clock:          clock.NewFake(task.CreatedAt),
+		OnTargetsFinishedHook: func(*storage.Apply) bool {
+			offered.Add(1)
+			return true
+		},
+	})
+
+	obs.OnProgress(apply, []*storage.Task{task})
+	requireNoProgressEdit(t, capture, "a rejected edit must not reach the comment")
+	assert.Equal(t, int32(1), offered.Load(), "the finished target must be offered to the Check Run even though the comment edit failed")
 }

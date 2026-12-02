@@ -61,10 +61,13 @@ var schemaRemovedAfterApplyBlock = checkBlockReason{
 
 // rollbackCompletedBlock is used after a rollback succeeds. The target
 // environment no longer has the schema requested by the PR, so the check must
-// stay blocked until the PR and live schema are reconciled.
+// stay blocked until the PR is changed to match the target. The message says
+// what happened and what to change; the plan command that clears the block is
+// the remedy checkstate.MatchTargetRemedy gives for this reason, so it is not
+// repeated here.
 var rollbackCompletedBlock = checkBlockReason{
 	blockingReason: checkstate.BlockRollbackCompleted,
-	message:        "Schema changes were rolled back in this environment; apply the PR schema changes again, or reconcile the PR and live schema before this check can pass.",
+	message:        "Schema changes were rolled back in this environment, so the target no longer has what this PR asks for. Change the PR to match the target before this check can pass.",
 }
 
 // applyCancelledBlock is used after a forward apply is cancelled before it
@@ -78,8 +81,9 @@ var applyCancelledBlock = checkBlockReason{
 // applyCancelledAfterTaskCompletedBlock is used when a forward task for the
 // target completed before a forward apply was cancelled — under the cancelled
 // apply itself, or under an earlier one. Either way the completed task is
-// durable evidence that the target may have changed, so planning alone cannot
-// release the apply-owned merge gate.
+// durable evidence that the target may have changed, so SchemaBot never
+// re-plans it on its own: a person reconciles the pull request and the target,
+// and the plan they then run releases the gate (MG-10).
 var applyCancelledAfterTaskCompletedBlock = checkBlockReason{
 	blockingReason: checkstate.BlockApplyCancelledAfterTaskCompleted,
 	message:        "Part of this PR's schema change completed in this environment before the apply was cancelled; reconcile the PR and live schema before this check can pass.",
@@ -101,6 +105,43 @@ var githubConfigDiscoveryUnavailableBlock = checkBlockReason{
 var configDiscoveryFailedBlock = checkBlockReason{
 	blockingReason: checkstate.BlockConfigDiscoveryFailed,
 	message:        "SchemaBot failed this check closed because it could not determine the managed schema configuration for this PR. Review the SchemaBot configuration and retry the check.",
+}
+
+// githubQuotaReservedBlock is used when the installation's GitHub quota is
+// down to the reserve SchemaBot holds back for check runs, so the reads that
+// discover the PR's schema changes were not sent. Nothing is wrong with the
+// PR or its configuration, and the reads go out again once the quota resets,
+// so its message is built per refusal by githubQuotaReservedBlockFor to name
+// the reset time.
+var githubQuotaReservedBlock = checkBlockReason{
+	blockingReason: checkstate.BlockGitHubQuotaReserved,
+}
+
+// githubQuotaReservedBlockFor returns githubQuotaReservedBlock with a message
+// naming when the quota resets and what happens then. retriedAtReset is true
+// only when the durable delivery that posts the block re-runs the discovery
+// itself after the reset; otherwise the author has to re-run the check, since
+// every fold skips a stored aggregate block.
+func githubQuotaReservedBlockFor(resetAt time.Time, retriedAtReset bool) checkBlockReason {
+	block := githubQuotaReservedBlock
+	block.message = "SchemaBot is holding back its remaining GitHub API quota for check runs, so it did not read this PR's schema files. "
+	if retriedAtReset {
+		block.message += "It will retry after the quota resets at " + quotaResetTime(resetAt) + "."
+	} else {
+		block.message += "Re-run this check after the quota resets at " + quotaResetTime(resetAt) + "."
+	}
+	return block
+}
+
+// quotaResetTime renders a quota reset as a UTC time of day, rounded up to the
+// minute so that acting at the named minute is never early. GitHub's quota
+// resets within the hour, so the date adds nothing.
+func quotaResetTime(resetAt time.Time) string {
+	rounded := resetAt.UTC()
+	if truncated := rounded.Truncate(time.Minute); !truncated.Equal(rounded) {
+		rounded = truncated.Add(time.Minute)
+	}
+	return rounded.Format("15:04") + " UTC"
 }
 
 // planPublishVerificationFailedBlock is used when the PR cannot be re-read to
@@ -154,6 +195,28 @@ var managedDirMissingConfigBlock = checkBlockReason{
 var reviewTimeDeploymentDriftBlock = checkBlockReason{
 	blockingReason: checkstate.BlockReviewTimeDeploymentDrift,
 	message:        "One or more deployments differ from the reviewed plan, or could not be confirmed to match it; reconcile the deployment drift or replan once the deployments match before this check can pass.",
+}
+
+// schemaChangedReplanFailedBlock is used when the live schema of a check's
+// target changed after its plan was computed (another apply reached terminal
+// success there) and the merge gate fan-out could not re-plan the PR. The
+// stored check fails closed: a plan computed against a schema that no longer
+// exists must not keep passing. The raw re-plan error stays in the server
+// logs; only this fixed message is rendered on the PR.
+var schemaChangedReplanFailedBlock = checkBlockReason{
+	blockingReason: checkstate.BlockSchemaChangedReplanFailed,
+	message:        "This database's live schema changed after the plan, and SchemaBot could not re-plan the PR. Re-run this check or push a commit to re-plan.",
+}
+
+// schemaChangedReplanDeferredBlock is used when the live schema of a check's
+// target changed after its plan was computed and the merge gate fan-out did
+// not re-plan the PR, because the apply had more sibling PRs than it
+// re-plans. The stored check fails closed until the PR is re-planned: by a
+// re-run, a push, or a later fan-out that ranks it among its most recent
+// siblings.
+var schemaChangedReplanDeferredBlock = checkBlockReason{
+	blockingReason: checkstate.BlockSchemaChangedReplanDeferred,
+	message:        "This database's live schema changed after the plan. Re-run this check or push a commit to re-plan it against the new schema.",
 }
 
 // namespacePlacementRefusedBlock is used when an environment's plan was refused
@@ -230,6 +293,7 @@ var allCheckBlockReasons = []checkBlockReason{
 	applyCancelledAfterTaskCompletedBlock,
 	githubConfigDiscoveryUnavailableBlock,
 	configDiscoveryFailedBlock,
+	githubQuotaReservedBlock,
 	planPublishVerificationFailedBlock,
 	prFileCapExceededBlock,
 	prSchemaCapBlock,
@@ -240,5 +304,7 @@ var allCheckBlockReasons = []checkBlockReason{
 	narrowedApplyBlock,
 	planFailedUnrecordedBlock,
 	sourcePolicyRefusedBlock,
+	schemaChangedReplanFailedBlock,
+	schemaChangedReplanDeferredBlock,
 	{blockingReason: participantUnresolvedBlockingReason},
 }

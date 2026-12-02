@@ -142,6 +142,10 @@ func PreviewCLIOutput(previewType PreviewType) {
 		fmt.Print(webhooktemplates.PreviewCommentPlanUnmanagedSchema())
 	case PreviewCommentPlanExemptTables:
 		fmt.Print(webhooktemplates.PreviewCommentPlanExemptTables())
+	case PreviewCommentPlanEnumLabelKept:
+		fmt.Print(webhooktemplates.PreviewCommentPlanNoChangesEnumLabelKept())
+	case PreviewCommentPlanRollbackBlockers:
+		fmt.Print(webhooktemplates.PreviewCommentPlanRollbackBlockers())
 	case PreviewCommentPlanIgnoreTables:
 		fmt.Print(webhooktemplates.PreviewCommentPlanIgnoreTables())
 	case PreviewCommentPlanDropTables:
@@ -268,8 +272,12 @@ func PreviewCLIOutput(previewType PreviewType) {
 		fmt.Print(webhook.PreviewAggregateSummary())
 	case PreviewAggregateCheckFileCapBlocked:
 		fmt.Print(webhook.PreviewAggregateCheckFileCapBlocked())
+	case PreviewAggregateCheckQuotaReserved:
+		fmt.Print(webhook.PreviewAggregateCheckQuotaReserved())
 	case PreviewAggregateCheckStopped:
 		fmt.Print(webhook.PreviewAggregateCheckStopped())
+	case PreviewAggregateCheckPlanBlocked:
+		fmt.Print(webhook.PreviewAggregateCheckPlanBlocked())
 	case PreviewAggregateCheckRollout:
 		fmt.Print(webhook.PreviewAggregateCheckRollout())
 	case PreviewCLIMultiDeployInProgress:

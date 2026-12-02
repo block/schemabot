@@ -24,6 +24,8 @@ type exemptTablesEngine struct {
 	// unmatched is the drop_tables entries each namespace reports naming no
 	// live table.
 	unmatched map[string][]string
+	// lint is the lint findings each namespace's plan raises.
+	lint map[string][]engine.LintViolation
 }
 
 func (e exemptTablesEngine) Name() string { return "postgres" }
@@ -35,6 +37,7 @@ func (e exemptTablesEngine) Plan(_ context.Context, req *engine.PlanRequest) (*e
 		Changes:             e.changes,
 		ExemptTables:        e.exempt[req.Database],
 		UnmatchedDropTables: e.unmatched[req.Database],
+		LintViolations:      e.lint[req.Database],
 	}, nil
 }
 
@@ -79,6 +82,31 @@ func TestPlanWithNoChangesDisclosesExemptTables(t *testing.T) {
 	assert.Equal(t, "plan-app", resp.PlanId)
 	require.Len(t, resp.ExemptTables, 1)
 	assertExemptGroup(t, resp.ExemptTables[0], "app", "orders_archive_2024")
+}
+
+// A plan with nothing to run still returns its lint findings, so a file that
+// only drops an enum label, which stays on the type, warns the reviewer
+// instead of reading as a plan that matches the file.
+func TestPlanWithNoChangesCarriesLintFindings(t *testing.T) {
+	store := &fakePlanStore{createErr: assert.AnError}
+	client := exemptTablesClient(store, exemptTablesEngine{
+		lint: map[string][]engine.LintViolation{"app": {{
+			Table:    "order_status",
+			Linter:   "enum_label_kept",
+			Severity: "warning",
+			Message:  `PostgreSQL cannot drop an enum label, so label 'paid' stays on enum type "order_status"`,
+		}}},
+	})
+
+	resp, err := client.Plan(t.Context(), &ternv1.PlanRequest{SchemaFiles: appSchemaFiles()})
+	require.NoError(t, err)
+
+	assert.Nil(t, store.created, "a plan with no changes is not stored")
+	require.Len(t, resp.LintViolations, 1)
+	assert.Equal(t, "order_status", resp.LintViolations[0].Table)
+	assert.Equal(t, "enum_label_kept", resp.LintViolations[0].Linter)
+	assert.Equal(t, "warning", resp.LintViolations[0].Severity)
+	assert.Equal(t, `PostgreSQL cannot drop an enum label, so label 'paid' stays on enum type "order_status"`, resp.LintViolations[0].Message)
 }
 
 // TestPlanWithChangesDisclosesExemptTables verifies the disclosure also rides
@@ -161,6 +189,35 @@ func TestPlanMySQLNamespacesKeepsEveryNamespacesExemptTables(t *testing.T) {
 	assert.Equal(t, archiveExempt("payments", "charges_archive_2023", "charges_archive_2024"), result.ExemptTables[1])
 }
 
+// A multi-namespace plan tags each lint finding with the namespace that
+// raised it. A linter compares tables only within one namespace, so the plan
+// comment and the CLI need the tag to keep two namespaces' findings about
+// same-named tables apart.
+func TestPlanMySQLNamespacesTagsEachLintFindingWithItsNamespace(t *testing.T) {
+	client := &LocalClient{config: LocalConfig{
+		Database:  "commerce",
+		Type:      storage.DatabaseTypeMySQL,
+		TargetDSN: "root:pass@tcp(127.0.0.1:3306)/commerce",
+	}}
+	finding := engine.LintViolation{Table: "users", Column: "email", Linter: "type_pedantic", Message: `Column "email" in table "users" uses collation "utf8mb4_bin"`, Severity: "warning"}
+	eng := exemptTablesEngine{lint: map[string][]engine.LintViolation{
+		"orders":   {finding},
+		"payments": {finding},
+	}}
+
+	result, err := client.planMySQLNamespacesWithEngine(t.Context(), eng, &ternv1.PlanRequest{}, schema.SchemaFiles{
+		"payments": {Files: map[string]string{"users.sql": "CREATE TABLE `users` (`id` int)"}},
+		"orders":   {Files: map[string]string{"users.sql": "CREATE TABLE `users` (`id` int)"}},
+	})
+	require.NoError(t, err)
+
+	require.Len(t, result.LintViolations, 2, "each namespace's finding is kept")
+	assert.Equal(t, "orders", result.LintViolations[0].Namespace)
+	assert.Equal(t, "users", result.LintViolations[0].Table)
+	assert.Equal(t, "payments", result.LintViolations[1].Namespace)
+	assert.Equal(t, "users", result.LintViolations[1].Table)
+}
+
 // A drop_tables entry that names no live table plans nothing, so a clean plan
 // is where it most needs reporting, and a plan with changes carries it beside
 // the DDL. The control plane cannot work it out from the plan, because the
@@ -185,6 +242,19 @@ func TestPlanCarriesUnmatchedDropTables(t *testing.T) {
 			assert.Equal(t, []string{"_orders_olds"}, resp.GetUnmatchedDropTables())
 		})
 	}
+}
+
+// A rollout member's diff reports its own unmatched drop_tables entries, so
+// the control plane can tell an entry no member matched from one another
+// member still drops a table for.
+func TestPlanDiffCarriesUnmatchedDropTables(t *testing.T) {
+	client := exemptTablesClient(&fakePlanStore{createErr: assert.AnError}, exemptTablesEngine{
+		unmatched: map[string][]string{"app": {"_orders_olds"}},
+	})
+
+	resp, err := client.PlanDiff(t.Context(), &ternv1.PlanRequest{SchemaFiles: appSchemaFiles(), DropTables: []string{"_users_old", "_orders_olds"}})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"_orders_olds"}, resp.GetUnmatchedDropTables())
 }
 
 // Every MySQL namespace is planned with the whole drop_tables list, so an

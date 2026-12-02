@@ -62,6 +62,13 @@ $ schemabot local stop
 {"state":"stopped"}
 ```
 
+A runtime that exited with an error reports that error and the generation it ended:
+
+```console
+$ schemabot local status
+{"id":"local","generation":"7f3c2a","binary":"","config":"","version":"","pid":0,"state":"stopped","failure":"parse config file: field validate_max_duration not found"}
+```
+
 An explicit runtime name overrides the profile, including a remote profile:
 
 ```console
@@ -73,6 +80,23 @@ A selected remote, missing, or mixed local/remote profile requires an explicit r
 or an unambiguous local profile.
 Neither command starts a runtime. Stopping retains its configuration and durable state.
 
+The runtime runs in the background. It stops itself once it has gone 30 minutes with no
+command and no apply running, waiting, or stopped on it, and the next command starts it again.
+An apply in any of those states keeps it running, and the 30 minutes start over when the apply
+finishes or is cancelled.
+
+After you upgrade the CLI, a runtime another build started keeps running, so an apply it
+is driving is never cut off. Commands still work against it, and each one names both versions
+when they differ and says how to move to the new build:
+
+```console
+$ schemabot locks
+Warning: local runtime local is running SchemaBot v0.1.88, and this is v0.1.90. Once no apply is running on it, run `schemabot local stop local`; the next command starts this build
+No active locks.
+```
+
+`init` needs the runtime on its own build, so it stops there with the same command to run.
+
 ## Connect to a server
 
 Install a [released CLI binary](../README.md#releases). If you have not set
@@ -83,6 +107,16 @@ with demo databases. For your own installation, follow the
 A **profile** saves a server URL and its login settings. A profile is not a
 database environment: one server can manage staging and production, and
 `-e staging` selects the environment for a command.
+
+`plan` and `apply` select a profile with `--profile`, then `SCHEMABOT_PROFILE`, then
+the `profile` key in the schema directory's `schemabot.yaml`, then the configured
+default. Only `init --sample` writes that key, because a sample project belongs to the
+machine that runs its sample. When the key selects a profile other than your default,
+`plan` and `apply` name it above their output. If your CLI configuration has no profile
+by that name, as on another machine, they stop and ask you to pass `--profile` or to
+rerun `init --sample` in that directory. They never fall back to the default profile,
+which may reach another database. An explicit `--endpoint` or `SCHEMABOT_ENDPOINT`
+already names the server, so they run against it without the missing profile.
 
 ### Save your endpoint
 
@@ -340,13 +374,13 @@ rerunning `onboard` does not fix the refusal, because the command pulls the live
 schema again.
 
 To build the schema root manually, retrieve the original definitions with
-`pull -o json`, using the same database, environment, profile or endpoint,
+`pull --json`, using the same database, environment, profile or endpoint,
 type override, and concrete namespace selection as the failed onboarding.
 Omit `--table`: recovery needs the complete managed schema, including namespace
 artifacts. For example, a one-table MySQL database returns:
 
 ```console
-$ schemabot pull -d shop -e staging -o json
+$ schemabot pull -d shop -e staging --json
 {
   "database": "shop",
   "type": "mysql",
@@ -464,7 +498,13 @@ Do you want to apply these changes? Only 'yes' will be accepted: yes
 ```
 
 The animation shows the progress after confirmation. `-y` skips the prompt;
-it does not grant permissions or bypass safety checks.
+it does not grant permissions or bypass safety checks. Without a terminal, as
+under an agent, in CI, or with output sent to a file, `apply`, `rollback`,
+`start`, and `release` follow progress as log lines, the same as `-o log`.
+That changes only how progress is shown. A PlanetScale apply or rollback
+still holds its deploy request for review, and the log names the `start`
+command that deploys it. To deploy without review, choose `-o log` or
+`-o json` explicitly.
 
 After the apply completes, plan again against the same environment:
 
@@ -554,7 +594,13 @@ older server refuses a request from a newer CLI as an unknown field.
 
 A targeted apply checks for a schema change already in progress on its
 target's deployment, which every target of a `targets:` list shares, and
-refuses to start while one is queued or running there.
+refuses to start while one that has not finished holds it, whether it is
+queued, running, paused, retrying or in its revert window.
+
+`rollback` runs the same check on its database and environment, before it asks
+for confirmation or takes a lock, and gives the same refusal. If the check
+itself cannot run, `apply` and `rollback` both go on, since the server refuses
+a conflicting apply when it is created, and log that the check did not run.
 
 A rollback of a rollout-wide apply is made against the first target the apply
 ran from. If the rollout order changed since, the rollback is refused rather
@@ -575,8 +621,9 @@ Review the exact DDL and its consequences before providing it. Some changes
 are unsupported or blocked by the engine; the flag does not make them valid.
 `apply` and `rollback` refuse a blocked plan before they check or take a lock
 or ask for confirmation, for a single target, the whole rollout, or `--target`
-alike. The refusal follows the plan and names the plan, the first blocked
-table, and the engine's reason, one line per cause. Fix what the reason names:
+alike. The plan ends with every blocked table and the engine's reason, one
+line per cause, and the refusal counts them. With `-o json` the refusal lists
+them itself. Fix what each reason names:
 the statement, a grant on the target, or the server's policy. `--yield` has no
 lock to release on this refusal.
 
@@ -602,9 +649,28 @@ work before releasing it. `apply` and `rollback` release a lock they took
 themselves when the schema change was never submitted: the server refused it,
 or you pressed Ctrl-C before it was sent. A server error or a lost connection
 leaves it unknown whether the apply started, so the lock stays held. A lock
-you already held before the command started also stays held. Locks span the
+you already held before the command started also stays held. The release, and
+the one `apply --yield` sends once its apply settles, names the lock the
+command took, so a lock another of your commands started an apply under stays
+held for that apply, and a lock released and taken again since stays with
+whoever holds it now; the command says which happened. Only a started apply
+counts: another of your commands that has found the lock but not yet started
+its apply does not keep it, so wait for that command before you release. A
+server too old to
+name the lock gets no release at all: the command keeps the lock and tells you
+to check `schemabot locks` and run `schemabot unlock` if nothing of yours runs
+under it. Locks span the
 database's environments; forcing one away from its owner is an administrative
-action, not a routine retry.
+action, not a routine retry. `unlock --force` and `apply --force` show who holds
+the lock and since when, then ask you to answer `yes` before they take it from
+another owner. A lock you hold yourself, or no lock, brings no question. `-y`
+skips the question, so scripts keep working. With no terminal to answer on and
+no `-y`, the command refuses, names the holder, and changes nothing.
+On a server that can pin a forced release to a lock ID, a lock released and
+taken again before the release arrives is not released, and the command names
+the lock held now, or says none is, so you can review it and run the command
+again. A server that cannot releases whichever lock is held when the release
+arrives.
 See [locks](schema-intelligence.md#check-locks) for the inspection request and
 response, and [access rules](auth.md#what-read-and-write-access-include) for
 who may act.
@@ -654,30 +720,34 @@ comment say which freeze stopped an apply, and once that freeze has ended, that
 a plain start resumes it. A stopped apply resumes with
 `schemabot start` once the freeze ends, or with an approved
 override. Times are RFC3339 and print in UTC. `freeze list` shows the freezes in effect, the scheduled ones,
-and the recent ones.
+and the ones that recently ended, each once.
 
-A second person approves a request to let one change through a freeze. Read it
-with `freeze override <ovr-id>` and approve it with `freeze approve <ovr-id>`.
+On a server whose `freeze.override_policy` is `approval`, a second person
+approves a request to let one change through a freeze. Read it with
+`freeze override <ovr-id>` and approve it with `freeze approve <ovr-id>`.
 Only a verified member of `freeze.groups` other than the requester may approve.
 A request asked for on a pull request is approved there instead, by a
 `freeze.github_teams` member commenting `schemabot freeze approve <ovr-id>`.
 Each command prints the server's reason when it refuses.
 
 A freeze refuses every `apply`, `start` and `cutover` it covers unless an
-approved override for you covers that change. Asking for one with `--override`
-is not enough on its own: until it is approved, the command exits 1 with
+override for you covers that change. Without one, the command exits 1 with
 nothing started:
 
 ```console
 $ schemabot apply -s schema -e production
 ❄️ production is frozen. This change did not start.
    freeze-abc  Holiday code freeze  (until lifted)
-To ask for an override, run the same command with --override "<reason>".
+If this change can't wait, run the same command with --override "<reason>".
 ```
 
-`--override "<reason>"` on `apply`, `start` and `cutover` asks a freeze
-approver to let that one change through. It needs a verified caller, and the
-reason is at most 500 characters. The refusal then names the request:
+`--override "<reason>"` on `apply`, `start` and `cutover` overrides the freeze
+for that one change. It needs a verified caller, and the reason is at most 500
+characters. Under the default `freeze.override_policy`, `reason`, the command
+runs at once and SchemaBot records the reason. The reason covers that command
+only: run it again during the freeze and give `--override` again. On a server
+set to `approval`,
+it asks a freeze approver instead, and the refusal names the request:
 
 ```console
 $ schemabot apply -s schema -e production --override "Hotfix: checkout needs the gift_note column"
@@ -704,7 +774,7 @@ $ schemabot progress apply-example-73
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 60.00% (throttled)
        ALTER TABLE `orders` ADD INDEX `idx_status`(`status`);
-       • Rows: 6,000,000 / 10,000,000 · ETA: 8m 0s
+       • Rows: 6,000,000 / 10,000,000 · ETA: 8m
        • ℹ️ Throttled: commit-latency 120ms >= 100ms · backing off while database writes commit slowly
 
   📖 Docs: https://github.com/block/schemabot/blob/main/docs/mysql.md#throttling
@@ -780,15 +850,17 @@ Press Enter to proceed with cutover (or ESC to detach)
 
 ❄️ production is frozen. This cutover did not start.
    freeze-abc  Holiday code freeze  (until lifted)
-To ask for an override, run:
+If this change can't wait, override the freeze with a reason:
   schemabot cutover apply-example-73 -e production --override "<reason>"
-Once a freeze approver other than you approves it, press Enter to try again.
+Run that in another terminal: it starts the change at once, and this watch follows it.
 ```
 
-Run that command from another terminal. Once an approver approves the
-request, press **Enter** in the watch again; the approval admits it with no
-reason attached. **Enter** on a waiting deploy works the same way and names
-`schemabot start`.
+Run that command from another terminal. Under the default override policy it
+starts the change at once, and the watch follows it. On a server set to
+`approval` it records a request instead, and the last line says so: once an
+approver approves it, press **Enter** in the watch again, and the approval
+admits it with no reason attached. **Enter** on a waiting deploy works the same
+way and names `schemabot start`.
 
 ![CLI progress shows copying, deferred cutover, and completion](../assets/cli-cutover.gif)
 
@@ -827,7 +899,7 @@ $ schemabot progress apply-example-84
        • Rows: 2,900,000 / 4,000,000 · ETA: 2m 45s
        • Shards: 4 (3 copying, 1 complete)
            ✓ -40: 1,000,000 rows
-           ◉ 40-80: 80.00% · 800,000 / 1,000,000 rows · ETA: 1m 0s
+           ◉ 40-80: 80.00% · 800,000 / 1,000,000 rows · ETA: 1m
            ◉ 80-c0: 65.00% · 650,000 / 1,000,000 rows · ETA: 1m 45s
            ◉ c0-: 45.00% · 450,000 / 1,000,000 rows · ETA: 2m 45s
 
@@ -861,6 +933,18 @@ Pick the operation for the current state and engine:
 | `rollback` | Plan a new change toward the schema stored before an earlier apply |
 
 Support and timing differ by engine; see the [engine capability matrix](engines.md).
+
+`cancel` waits up to 30 seconds for the apply to end. It prints `Schema change
+cancelled` only once the apply is `cancelled`. If the cancel has not acted by
+the deadline, it prints `Cancel requested` and the `progress` command that
+watches it end. That includes a rollout that ended `failed` while the cancel
+was still pending to end its other parts. A new apply is refused until then. When the engine declines
+the cancel, for example a PostgreSQL step that commits or fails on its own, it
+prints `Cancel did not take effect` with the engine's reason: the change keeps
+running and finishes on its own. When another part of a rollout had already
+failed, the cancel ends the parts still running and the apply ends `failed`; it
+prints `Cancel took effect` and the `progress` command that shows what failed.
+The counts are tables, not steps.
 A request being accepted does not mean its effect has landed. `revert` and
 `skip-revert` say so directly: each reports the operation as requested, not
 done, and prints the `progress` command that follows it. Repeating a request
@@ -900,6 +984,9 @@ $ schemabot status apply-example-73
 ```
 
 ### Review a rollback before running it
+
+[Roll back a schema change](rollback.md) covers when to roll back and what to
+do with the pull request afterwards. This section shows the CLI output.
 
 The preview and live progress format SQL using the target database dialect,
 preserving quoted names and values. If the server omits the database type or
@@ -997,7 +1084,11 @@ confirm that the apply has finished. In this example, completion means the
 index has been restored.
 
 Rollback uses the stored schema and current database to produce a new plan.
-It is not a data restore, and feasibility depends on the engine, intervening
+It changes only the tables the rolled-back apply changed. A table that has
+changed since for another reason is left as it is, and the plan lists it under
+`Not part of this rollback`. Only the latest schema change on a database can be
+rolled back; to undo an older one, revert its schema files in a new pull
+request. A rollback is not a data restore, and feasibility depends on the engine, intervening
 changes, and retained history. Review the generated DDL and confirmation
 before running it. Recreating a dropped column cannot recover its old data.
 
@@ -1017,7 +1108,7 @@ combined with `--json`.
 
 The first read is not retried: if it fails, the command fails at once. After
 that, following stops with a non-zero exit when the server gives an answer a
-retry cannot change, such as `apply not found` or a refused token. A server it
+retry cannot change, such as an apply ID the server never stored, or a refused token. A server it
 cannot reach is retried with backoff, the same way the watchers retry, and
 following stops with a non-zero exit once polls have kept failing for a few
 minutes in a row. Run the same `logs` command again to keep following: it
@@ -1025,9 +1116,14 @@ prints the newest entries again and does not resume from the last line shown.
 Ctrl-C ends following normally. Without `-f`, Ctrl-C abandons the read and
 exits 130, as other commands do when interrupted before their output.
 
-With `--deployment`, a source whose logs could not be read is reported as a
-warning while the other sources keep printing. That warning does not end
-following, even when every poll fails the same way.
+With `--deployment`, a source whose logs could not be read is reported once as
+a warning while the other sources keep printing. A poll in which no source can
+be read counts as a failed poll. If every source is refused for a reason a
+retry cannot change, such as a data plane that has no log for the apply or
+needs an upgrade, following stops at once with a non-zero exit and the error
+names the reason. If any source failed in a way that can clear, the poll is
+retried with backoff like a server it cannot reach, and following stops after
+the same run of failed polls.
 
 In local mode, omit `--deployment`: the stored log includes engine activity.
 In gRPC mode, add it with a deployment name from the apply's progress to read
@@ -1106,7 +1202,7 @@ Waiting on an operator:
   staging/inventory: A terminal outcome left this check blocking, and the target may not match the pull request.
     apply: apply-example-68 (rolled_back)
     blocking reason: rollback_completed
-    do: Reconcile the target environment. No plan and no new commit clears this on its own.
+    do: Once the apply has settled, change the pull request to match the target. Then comment `schemabot plan -e staging` on the pull request. The plan clears this block once the two match, and otherwise lists what still differs. With no SchemaBot files left in the pull request, the plan only refreshes this check and compares nothing. To compare, add or toggle a `# nonce` comment line in that database's `schemabot.yaml` and plan again; an empty plan means the two match.
   staging/shipments: The apply holding this check is stopped, so the gate stays closed.
     apply: apply-example-81 (stopped)
     do: Start the apply or cancel it. It does not settle on its own, and no plan replaces a stopped apply's result.
@@ -1537,8 +1633,8 @@ Prefer structured output when another program consumes the result:
 
 | Commands | JSON option |
 |---|---|
-| `databases`, `status`, `list-plans`, `logs`, `plan`, `init`, `checks show` | `--json` |
-| `pull` | `-o json` |
+| `databases`, `status`, `progress`, `list-plans`, `logs`, `locks`, `plan`, `pull`, `init`, `settings`, `freeze list`, `freeze show`, `freeze override`, `checks show` | `--json` |
+| `cutover`, `start`, `stop`, `cancel`, `release`, `revert`, `skip-revert`, `unlock` | `--json`, one acknowledgement of the request |
 
 For example:
 
@@ -1557,10 +1653,85 @@ $ schemabot databases --json
 }
 ```
 
-`apply -o json` controls its progress stream; it is not a single JSON response
-for the entire command, which also prints the plan and other messages.
-For fully structured writes, use the API. `progress` has no JSON output flag;
-use `status --json` for a structured snapshot.
+A `--json` command that fails exits non-zero and writes the error to stdout
+as JSON, in place of the text error on stderr. That includes a failure to
+resolve the server or its token before the command runs. A command whose
+response already carries the failure, such as a refused `storage apply`, a
+`checks backfill` that needs attention, or a `plan` that apply would refuse,
+writes only that response on stdout, and still writes the reason on stderr for
+the person at the terminal. Flags the CLI cannot parse are still reported as
+text on stderr. `code` is the API's
+error code when there is one, and is left out otherwise:
+
+```console
+$ schemabot status apply-0000000000000000 --json
+{
+  "error": {
+    "code": "not_found",
+    "message": "no schema change found for apply \"apply-0000000000000000\" on this server; check the ID against the applies schemabot status lists"
+  }
+}
+$ echo $?
+1
+```
+
+`apply -o json` and `rollback -o json` control their progress stream; it is not
+a single JSON response for the entire command, which also prints the plan and
+other messages.
+`progress --json` prints one snapshot of the change and never opens the
+interactive watcher.
+
+A control command with `--json` prints one acknowledgement and never opens
+the watcher. It says what SchemaBot did with the request, not that the change
+has taken effect, so follow the apply with `progress --json` to see the
+effect. `cancel --json` is the exception: it waits briefly for the cancel to
+settle and reports what happened, as described below. `unlock --json` has no
+apply to follow:
+
+```console
+$ schemabot cutover apply-example-73 -e staging --json
+{
+  "operation": "cutover",
+  "apply_id": "apply-example-73",
+  "database": "shop",
+  "environment": "staging",
+  "outcome": "requested",
+  "state": "waiting_for_cutover"
+}
+```
+
+| `outcome` | Meaning |
+|---|---|
+| `requested` | SchemaBot recorded the request |
+| `already_requested` | An earlier request for the same operation is pending or under way |
+| `start_withdrawn` | `stop` withdrew a start still queued behind a stopped change, which stays stopped |
+| `no_change` | The apply is already where the command would put it, so nothing was recorded |
+
+`state` is the apply's state when the command read it, before the request.
+A server older than the CLI does not report an earlier pending request, so a
+`cutover` that joins one reports `requested`.
+A refused command prints no acknowledgement. It writes the refusal to stdout
+as the JSON error shown above and exits non-zero.
+
+`cancel --json` needs `--auto-approve`, since it cannot ask, and a cancel
+cannot be undone. It waits briefly for the cancel to settle, as it does
+without `--json`, and reports the state the apply ended in as `end_state`:
+
+| `outcome` | Meaning |
+|---|---|
+| `cancelled` | The apply ended cancelled |
+| `took_effect` | The cancel ended every part still running, and the apply ended `failed` because another part had already failed |
+| `overtaken` | The apply ended on its own before the cancel acted |
+| `declined` | The schema change declined the cancel and keeps running; `reason` says why |
+| `requested` | The cancel is recorded and had not acted when the wait ran out. `end_state` is set when the apply already ended `failed` and the cancel has yet to end the parts still running |
+
+`unlock --json` names the database and type rather than an apply. Its
+`outcome` is `released`, with `previous_owner` when `--force` released
+another owner's lock, or `no_lock`, with `locked_as_type` when the database
+is locked under another type. Releasing another owner's lock with `--json`
+needs `--auto-approve`. `--force` releases only the lock it checked: when that
+lock was released and taken again before the release arrived, nothing is
+released and the command fails with the error code `lock_replaced`.
 
 `plan` exits non-zero when any environment's plan is one `apply` refuses
 whatever its flags: the plan reports errors, a rollout member needs attention,
@@ -1573,10 +1744,12 @@ finds changes to apply.
 For agents and automated processes, `apply --no-watch` and `rollback --no-watch`
 return after submission without opening an interactive watcher. Retain the new
 apply ID and check its status; submission alone does not confirm completion.
-Interactive operators should keep the default automatic watcher.
+With `-o json`, either command ends its stdout with one JSON object naming the
+new apply, its database, and its environment. Interactive operators should
+keep the default automatic watcher.
 
-A watching `apply -o log` or `apply -o json` returns as soon as the apply
-reaches a final state. It exits 0 only when the apply completed, and non-zero
+A watching `apply` or `rollback` run with `-o log` or `-o json` returns as
+soon as the apply reaches a final state. It exits 0 only when the apply completed, and non-zero
 when it was stopped, failed, was cancelled, or was reverted, because in each of
 those the schema change is not on the target. For a stopped apply the error
 names the `start` command that resumes it. The interactive watcher follows

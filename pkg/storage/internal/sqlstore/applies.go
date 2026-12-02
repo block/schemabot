@@ -49,6 +49,7 @@ const (
 
 // applyStore implements storage.ApplyStore using MySQL.
 type applyStore struct {
+	events     *changeEventRecorder
 	db         *rebindDB
 	dialect    Dialect
 	identity   identityInserter
@@ -930,6 +931,9 @@ func (s *applyStore) Create(ctx context.Context, apply *storage.Apply) (int64, e
 	if err := verifyExpectedLockIntent(ctx, writeTx.tx, apply); err != nil {
 		return 0, err
 	}
+	if err := refuseConsumedRollbackPlan(ctx, writeTx.tx, apply); err != nil {
+		return 0, err
+	}
 	if err := pinRecordedLock(ctx, writeTx.tx, apply); err != nil {
 		return 0, err
 	}
@@ -1078,7 +1082,11 @@ func (s *applyStore) AttachOperationWithTasks(ctx context.Context, apply *storag
 		return fmt.Errorf("lock apply %s to attach operation %s: %w", apply.ApplyIdentifier, operation.OperationKey, err)
 	}
 	if !isActiveApplyState(currentState) {
-		return fmt.Errorf("attach operation %s to apply %s in state %s: %w", operation.OperationKey, apply.ApplyIdentifier, currentState, storage.ErrApplyNotActive)
+		return &storage.ApplyNotActiveError{
+			ApplyID: apply.ApplyIdentifier,
+			State:   currentState,
+			Detail:  fmt.Sprintf("attach operation %s to apply %s in state %s", operation.OperationKey, apply.ApplyIdentifier, currentState),
+		}
 	}
 	// A newer generation admitted past this one took over its work
 	// (markAdmittedPast). A late operation of this generation must not join
@@ -1220,6 +1228,9 @@ func (s *applyStore) createWithRowsOnce(ctx context.Context, apply *storage.Appl
 	if err := verifyExpectedLockIntent(ctx, writeTx.tx, apply); err != nil {
 		return 0, err
 	}
+	if err := refuseConsumedRollbackPlan(ctx, writeTx.tx, apply); err != nil {
+		return 0, err
+	}
 	if err := pinRecordedLock(ctx, writeTx.tx, apply); err != nil {
 		return 0, err
 	}
@@ -1345,6 +1356,36 @@ func verifyExpectedLockIntent(ctx context.Context, tx *rebindTx, apply *storage.
 	}
 	apply.LockID = lockID
 	return nil
+}
+
+// refuseConsumedRollbackPlan refuses an apply confirmed from a lock-pinned
+// rollback plan when that plan already produced an apply. A rollback plan runs
+// once (ST-2), and the pin stays on the lock after its apply is stored, so the
+// refusal has to happen here, in the transaction that inserts the apply. It
+// runs after verifyExpectedLockIntent has locked the pinned lock row, so two
+// confirms of one plan take turns: the second reads the first one's apply,
+// whatever state that apply has reached by then. The read is a locking read
+// so it sees the latest committed apply rather than an older snapshot.
+func refuseConsumedRollbackPlan(ctx context.Context, tx *rebindTx, apply *storage.Apply) error {
+	if !strings.HasPrefix(apply.ExpectedPendingPlanID, storage.RollbackPendingPlanPrefix) {
+		return nil
+	}
+	var existing string
+	err := tx.QueryRowContext(ctx, `
+		SELECT apply_identifier
+		FROM applies
+		WHERE plan_id = ?
+		ORDER BY id
+		LIMIT 1
+		FOR UPDATE
+	`, apply.PlanID).Scan(&existing)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("check whether rollback plan %d already produced an apply before creating apply %s: %w", apply.PlanID, apply.ApplyIdentifier, err)
+	}
+	return fmt.Errorf("create apply %s: rollback plan %d already ran as apply %s: %w", apply.ApplyIdentifier, apply.PlanID, existing, storage.ErrRollbackPlanAlreadyApplied)
 }
 
 // pinRecordedLock locks the lock row an apply records as its lock, in the
@@ -1568,6 +1609,8 @@ func (s *applyStore) GetByPlan(ctx context.Context, planID int64) (*storage.Appl
 		SELECT `+applyColumns+`
 		FROM applies
 		WHERE plan_id = ?
+		ORDER BY id
+		LIMIT 1
 	`, planID)
 
 	return scanApply(row)
@@ -1622,6 +1665,7 @@ func (s *applyStore) Update(ctx context.Context, apply *storage.Apply) error {
 // updateOnce runs one attempt of Update in its own transaction.
 func (s *applyStore) updateOnce(ctx context.Context, apply *storage.Apply, lease storage.ApplyLease, hasLease bool) error {
 	var err error
+	finishSelected := s.events.selectsApplyFinish(apply)
 	lockTarget := isActiveApplyState(apply.State)
 	database, dbType, environment, deployment := apply.Database, apply.DatabaseType, apply.Environment, apply.Deployment
 	if lockTarget && (!hasApplyTarget(database, dbType, environment) || deployment == "") {
@@ -1689,14 +1733,33 @@ func (s *applyStore) updateOnce(ctx context.Context, apply *storage.Apply, lease
 	// attempt + 1: a driver's in-memory copy goes stale the moment the stored
 	// budget is adjusted out-of-band mid-drive, and persisting it absolutely
 	// would silently reset that adjustment and re-open expired recovery.
-	result, err := writeTx.tx.ExecContext(ctx, fmt.Sprintf(`
+	statement := fmt.Sprintf(`
 		UPDATE applies
 		SET state = ?, error_message = ?,
 		    external_id = ?%s, started_at = ?, completed_at = ?, updated_at = NOW()
 		WHERE id = ?%s%s
-	`, optionsUpdate, leasePredicate, finishedPredicate), args...)
-	if err != nil {
-		return fmt.Errorf("update apply %d: %w", apply.ID, err)
+	`, optionsUpdate, leasePredicate, finishedPredicate)
+
+	// The first write matches a real terminal transition. An idempotent
+	// write still uses the original statement to preserve its other updates.
+	var result sql.Result
+	var terminalTransition bool
+	if finishSelected {
+		result, err = writeTx.tx.ExecContext(ctx, statement+" AND state <> ?", append(args, apply.State)...)
+		if err != nil {
+			return fmt.Errorf("update apply %d: %w", apply.ID, err)
+		}
+		rows, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("read apply update rows affected for apply %d: %w", apply.ID, err)
+		}
+		terminalTransition = rows > 0
+	}
+	if !terminalTransition {
+		result, err = writeTx.tx.ExecContext(ctx, statement, args...)
+		if err != nil {
+			return fmt.Errorf("update apply %d: %w", apply.ID, err)
+		}
 	}
 	if hasLease || finishedGuarded {
 		rows, err := result.RowsAffected()
@@ -1721,6 +1784,9 @@ func (s *applyStore) updateOnce(ctx context.Context, apply *storage.Apply, lease
 	}
 	if err := writeTx.commit(); err != nil {
 		return fmt.Errorf("commit update apply %d: %w", apply.ID, err)
+	}
+	if terminalTransition {
+		s.events.finishApply(ctx, apply.ID, apply.State, true)
 	}
 	return nil
 }
@@ -1858,6 +1924,9 @@ func (s *applyStore) UpdateDerivedState(ctx context.Context, applyID int64, expe
 		return false, fmt.Errorf("read derived apply state rows affected for apply %d: %w", applyID, err)
 	}
 	if rows > 0 {
+		if !state.IsState(expectedState, newState) {
+			s.events.finishApply(ctx, applyID, newState, false)
+		}
 		return true, nil
 	}
 
@@ -3280,13 +3349,46 @@ func (s *applyStore) WithBranchReconcileElection(ctx context.Context, fn func(co
 	return err
 }
 
+// storageRetentionLockName elects the one instance that purges old rows from
+// SchemaBot's own tables each pass. One lock covers every table the purge
+// handles, so tables added later share a single election and never purge in
+// parallel with each other.
+const storageRetentionLockName = "schemabot_storage_retention"
+
+// storageRetentionSweep identifies the storage retention pass to the shared
+// election.
+var storageRetentionSweep = strandedSweep{
+	lockName: storageRetentionLockName,
+	busy:     storage.ErrStorageRetentionBusy,
+	subject:  "old storage rows",
+}
+
+// WithStorageRetentionElection runs fn on the elected instance, holding the
+// lock until fn returns. See storage.ApplyStore for the contract.
+func (s *applyStore) WithStorageRetentionElection(ctx context.Context, fn func(context.Context) error) error {
+	if fn == nil {
+		return fmt.Errorf("work function is required to purge old storage rows under election")
+	}
+	_, err := reapUnderElection(ctx, s.db, s.locker, storageRetentionSweep,
+		func(ctx context.Context) ([]struct{}, error) {
+			return nil, fn(ctx)
+		})
+	return err
+}
+
 // ExpireRetryable elects one instance per pass and expires under the lock. See
 // storage.ApplyStore for the contract.
 func (s *applyStore) ExpireRetryable(ctx context.Context, endedOperationStopTypes []string, limit int) ([]*storage.RetryableApplyExpiration, error) {
-	return reapUnderElection(ctx, s.db, s.locker, retryableExpirySweep,
+	expired, err := reapUnderElection(ctx, s.db, s.locker, retryableExpirySweep,
 		func(ctx context.Context) ([]*storage.RetryableApplyExpiration, error) {
 			return s.expireRetryable(ctx, endedOperationStopTypes, limit)
 		})
+	if err == nil {
+		for _, result := range expired {
+			s.events.offerReapedApplyFinish(result.Apply)
+		}
+	}
+	return expired, err
 }
 
 // expireRetryable transitions failed_retryable applies that exhausted their
@@ -4011,6 +4113,29 @@ func (s *applyStore) GetLatestByDatabase(ctx context.Context, database, dbType, 
 	return apply, nil
 }
 
+// GetNextOnDeployment returns the first apply after apply on its target that
+// targets deployment through the apply row or one of its operations.
+func (s *applyStore) GetNextOnDeployment(ctx context.Context, apply *storage.Apply, deployment string) (*storage.Apply, error) {
+	if apply == nil {
+		return nil, fmt.Errorf("apply is required to find the next apply on its deployment")
+	}
+	database := storage.CanonicalKey(apply.Database)
+	dbType := storage.CanonicalKey(apply.DatabaseType)
+	environment := storage.CanonicalKey(apply.Environment)
+	next, err := scanApply(s.db.QueryRowContext(ctx, `
+		SELECT `+applyColumns+`
+		FROM applies
+		WHERE database_name = ? AND database_type = ? AND environment = ? AND id > ?
+			AND (deployment = ? OR EXISTS (
+				SELECT 1 FROM apply_operations WHERE apply_operations.apply_id = applies.id AND apply_operations.deployment = ?))
+		ORDER BY id LIMIT 1`,
+		database, dbType, environment, apply.ID, deployment, deployment))
+	if err != nil {
+		return nil, fmt.Errorf("query the next apply after %s on deployment %q: %w", apply.ApplyIdentifier, deployment, err)
+	}
+	return next, nil
+}
+
 // FindMissingSummaryComment returns GitHub-backed applies that reached a
 // terminal state recently but whose progress comment was never followed by a
 // summary comment. Used by summary reconciliation to post missing summaries.
@@ -4177,74 +4302,6 @@ func (s *applyStore) ExistsForDatabaseHead(ctx context.Context, repo string, pr 
 		return false, fmt.Errorf("check applies for %s#%d database %s (%s) head %s: %w", repo, pr, database, databaseType, headSHA, err)
 	}
 	return exists, nil
-}
-
-// Delete removes an apply by ID, along with its per-deployment
-// apply_operations rows, in a single transaction. Deleting the children
-// transactionally prevents orphan operation rows that the operator claim loop
-// would otherwise re-claim forever (their parent lookup returns nil).
-func (s *applyStore) Delete(ctx context.Context, id int64) error {
-	const opName = "delete apply"
-	writeTx, err := beginApplyWriteTx(ctx, s.db, opName)
-	if err != nil {
-		return err
-	}
-	defer writeTx.close(ctx, opName)
-
-	if _, err := writeTx.tx.ExecContext(ctx, `
-		DELETE FROM apply_operations WHERE apply_id = ?
-	`, id); err != nil {
-		return fmt.Errorf("delete apply_operations for apply %d: %w", id, err)
-	}
-
-	result, err := writeTx.tx.ExecContext(ctx, `
-		DELETE FROM applies WHERE id = ?
-	`, id)
-	if err != nil {
-		return fmt.Errorf("delete apply %d: %w", id, err)
-	}
-	if err := checkRowsAffected(result, storage.ErrApplyNotFound, fmt.Sprintf("deleting apply %d", id)); err != nil {
-		return err
-	}
-
-	if err := writeTx.commit(); err != nil {
-		return fmt.Errorf("commit delete apply %d: %w", id, err)
-	}
-	return nil
-}
-
-// DeleteByPR removes all applies for a PR, along with their per-deployment
-// apply_operations rows, in a single transaction. Deleting the children
-// transactionally prevents orphan operation rows that the operator claim loop
-// would otherwise re-claim forever (their parent lookup returns nil).
-func (s *applyStore) DeleteByPR(ctx context.Context, repo string, pr int) error {
-	repo = storage.CanonicalKey(repo)
-
-	const opName = "delete applies by PR"
-	writeTx, err := beginApplyWriteTx(ctx, s.db, opName)
-	if err != nil {
-		return err
-	}
-	defer writeTx.close(ctx, opName)
-
-	deleteOperations := s.dialect.JoinedDelete(
-		"apply_operations", "ao", "applies", "a", "a.id = ao.apply_id",
-		"a.repository = ? AND a.pull_request = ?",
-	)
-	if _, err := writeTx.tx.ExecContext(ctx, deleteOperations, repo, pr); err != nil {
-		return fmt.Errorf("delete apply_operations for PR %s#%d: %w", repo, pr, err)
-	}
-
-	if _, err := writeTx.tx.ExecContext(ctx, `
-		DELETE FROM applies WHERE repository = ? AND pull_request = ?
-	`, repo, pr); err != nil {
-		return fmt.Errorf("delete applies for PR %s#%d: %w", repo, pr, err)
-	}
-
-	if err := writeTx.commit(); err != nil {
-		return fmt.Errorf("commit delete applies for PR %s#%d: %w", repo, pr, err)
-	}
-	return nil
 }
 
 // scanApply scans a single apply row, returning nil if not found.

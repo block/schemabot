@@ -3,11 +3,14 @@ package api
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"log/slog"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	grpccodes "google.golang.org/grpc/codes"
+	grpcstatus "google.golang.org/grpc/status"
 
 	"github.com/block/schemabot/pkg/apitypes"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
@@ -128,6 +131,33 @@ func TestPlanRollout_SameDDLUnderDifferentExecutionModesSplitsGroups(t *testing.
 	}, rollout.Refused[0])
 }
 
+// Each target proves a change catalog-only against its own catalog, so targets
+// that run the same DDL can differ in which statements carry the label. A
+// group's changes carry its first member's labels, so testapp-002's proven
+// change is its own group rather than shown under testapp-001's.
+func TestPlanRollout_SameDDLUnderDifferentCatalogOnlyLabelsSplitsGroups(t *testing.T) {
+	ddl := "ALTER TABLE `users` ADD COLUMN `email` varchar(255)"
+	proven := alterUsersDiff(ddl)
+	proven.Changes[0].TableChanges[0].CatalogOnly = true
+	svc := multiTargetService(t, &mockTernClient{planDiffResp: proven}, reviewedPlanStore(t, reviewedUsersPlan(ddl), "testapp-001"))
+
+	rollout, err := svc.planRollout(t.Context(), planDiffReq(t), reviewedUsersPlan(ddl),
+		&apitypes.PlanResponse{Deployment: "eu", Target: "testapp-001"})
+	require.NoError(t, err)
+	require.NotNil(t, rollout)
+	require.Len(t, rollout.Groups, 2, "the same DDL under different catalog-only labels is two groups")
+
+	assert.Equal(t, []string{"eu/testapp-001"}, rollout.Groups[0].Members)
+	require.Len(t, rollout.Groups[0].Changes, 1)
+	require.Len(t, rollout.Groups[0].Changes[0].TableChanges, 1)
+	assert.False(t, rollout.Groups[0].Changes[0].TableChanges[0].LabeledCatalogOnly())
+
+	assert.Equal(t, []string{"eu/testapp-002"}, rollout.Groups[1].Members)
+	require.Len(t, rollout.Groups[1].Changes, 1)
+	require.Len(t, rollout.Groups[1].Changes[0].TableChanges, 1)
+	assert.True(t, rollout.Groups[1].Changes[0].TableChanges[0].LabeledCatalogOnly())
+}
+
 // Targets that run the same DDL directly are still separate groups when the
 // reasons for their verdicts differ: the reason carries the target's own table
 // size, and a group's changes carry one reason for every member it names. So
@@ -164,6 +194,42 @@ func TestPlanRollout_SameDirectDDLUnderDifferentReasonsSplitsGroups(t *testing.T
 	}
 }
 
+// Every target is planned with the same drop_tables list, so the rollout
+// reports an entry as naming no table only when no target, the primary
+// included, has the table. Here the primary has neither listed table, and the
+// other target still has legacy_orders: only legacy_jobs is reported. Beside a
+// target that could not be planned nothing is reported, since what that
+// target holds is unknown.
+func TestPlanRollout_UnmatchedDropTablesListsOnlyEntriesNoTargetMatched(t *testing.T) {
+	ddl := "ALTER TABLE `users` ADD COLUMN `email` varchar(255)"
+	reviewed := func() *ternv1.PlanResponse {
+		plan := reviewedUsersPlan(ddl)
+		plan.UnmatchedDropTables = []string{"legacy_orders", "legacy_jobs"}
+		return plan
+	}
+	memberDiff := alterUsersDiff(ddl)
+	memberDiff.UnmatchedDropTables = []string{"legacy_jobs"}
+
+	cases := map[string]struct {
+		client *mockTernClient
+		want   []string
+	}{
+		"other target has one table": {client: &mockTernClient{planDiffResp: memberDiff}, want: []string{"legacy_jobs"}},
+		"other target not planned":   {client: &mockTernClient{planDiffErr: errors.New("dial target")}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			svc := multiTargetService(t, tc.client, reviewedPlanStore(t, reviewed(), "testapp-001"))
+
+			rollout, err := svc.planRollout(t.Context(), planDiffReq(t), reviewed(),
+				&apitypes.PlanResponse{Deployment: "eu", Target: "testapp-001"})
+			require.NoError(t, err)
+			require.NotNil(t, rollout)
+			assert.Equal(t, tc.want, rollout.UnmatchedDropTables)
+		})
+	}
+}
+
 // A target that could not be planned joins no group: it is listed for
 // attention with a fixed detail, because the raw error can carry hostnames and
 // dial failures that do not belong in a response.
@@ -181,6 +247,64 @@ func TestPlanRollout_UnplannedTargetNeedsAttention(t *testing.T) {
 	assert.Equal(t, apitypes.PlanMemberUnplanned, rollout.Attention[0].Reason)
 	assert.Equal(t, unplannedMemberDetail, rollout.Attention[0].Detail)
 	assert.NotContains(t, rollout.Attention[0].Detail, "10.0.0.7")
+}
+
+// A target the engine refused for the declared schema is listed for attention
+// with the refusal's own text, since that text says what to change; a fixed
+// "see server logs" line would send the operator to logs they may not read.
+func TestPlanRollout_RefusedTargetNeedsAttentionWithTheRefusal(t *testing.T) {
+	refusal := `column "code" collation change is not supported; declare the column's current collation`
+	svc := multiTargetService(t, &mockTernClient{planDiffErr: grpcstatus.Error(grpccodes.FailedPrecondition, refusal)}, &recordingPlanStore{})
+
+	rollout, err := svc.planRollout(t.Context(), planDiffReq(t), reviewedUsersPlan("ALTER TABLE `users` ADD COLUMN `email` varchar(255)"),
+		&apitypes.PlanResponse{Deployment: "eu", Target: "testapp-001"})
+	require.NoError(t, err)
+	require.NotNil(t, rollout)
+	require.Len(t, rollout.Attention, 1)
+	assert.Equal(t, "eu/testapp-002", rollout.Attention[0].Member)
+	assert.Equal(t, apitypes.PlanMemberUnplanned, rollout.Attention[0].Reason)
+	assert.Equal(t, "refused: "+refusal, rollout.Attention[0].Detail)
+}
+
+// A remote member's refusal reaches the rollup wrapped in the context its
+// caller added, which can name the address the member was dialed at. The
+// attention detail carries the refusal's own text, which says what to change,
+// and none of the wrap. A member that failed for any other reason, such as an
+// internal error on its data plane, keeps the fixed detail.
+func TestPlanRollout_RemoteMemberRefusalDetailLeavesTheWrapOut(t *testing.T) {
+	const refusal = `drop_tables entry "orders_old" is also declared by a schema file in namespace "orders". Remove the entry or the schema file`
+	tests := []struct {
+		name       string
+		err        error
+		wantDetail string
+	}{
+		{
+			name:       "refused",
+			err:        fmt.Errorf("plan member eu: dial tcp 10.0.0.5:9090: %w", grpcstatus.Error(grpccodes.FailedPrecondition, refusal)),
+			wantDetail: "refused: " + refusal,
+		},
+		{
+			name:       "internal",
+			err:        fmt.Errorf("plan member eu: dial tcp 10.0.0.5:9090: %w", grpcstatus.Error(grpccodes.Internal, "storage unavailable")),
+			wantDetail: unplannedMemberDetail,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := multiTargetService(t, &mockTernClient{planDiffErr: tt.err}, &recordingPlanStore{})
+
+			rollout, err := svc.planRollout(t.Context(), planDiffReq(t), reviewedUsersPlan("ALTER TABLE `users` ADD COLUMN `email` varchar(255)"),
+				&apitypes.PlanResponse{Deployment: "eu", Target: "testapp-001"})
+			require.NoError(t, err)
+			require.NotNil(t, rollout)
+			require.Len(t, rollout.Attention, 1)
+			assert.Equal(t, "eu/testapp-002", rollout.Attention[0].Member)
+			assert.Equal(t, apitypes.PlanMemberUnplanned, rollout.Attention[0].Reason)
+			assert.Equal(t, tt.wantDetail, rollout.Attention[0].Detail)
+			assert.NotContains(t, rollout.Attention[0].Detail, "10.0.0.5")
+			assert.NotContains(t, rollout.Attention[0].Detail, "rpc error")
+		})
+	}
 }
 
 // Deployments that mirror the primary run its plan, so one whose live schema
@@ -298,4 +422,33 @@ func TestPlanRollout_RefusalCheckFailureFailsThePlanAndSaysWhatFailed(t *testing
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "every rollout member of plan plan_eu was planned, but the members a rollout-wide apply of it refuses could not be listed")
 	assert.Contains(t, err.Error(), "plan plan_eu was stored, but no row carries its identifier")
+}
+
+// Each target planned against its own live schema raises its own advisory
+// findings. The rollout lists every finding once: one both targets raised
+// names no targets, one only the second raised names it, and error-severity
+// findings, which are reported among the plan's errors, are left out.
+func TestPlanRollout_IndependentTargetsMergeTheirLint(t *testing.T) {
+	ddl := "ALTER TABLE `users` ADD COLUMN `email` varchar(255)"
+	shared := &ternv1.LintViolation{Table: "users", Message: "Column `email` has no index", Linter: "missing_index", Severity: "warning", Suggestion: "Add an index on users.email"}
+	reviewed := reviewedUsersPlan(ddl)
+	reviewed.LintViolations = []*ternv1.LintViolation{shared}
+	member := alterUsersDiff(ddl)
+	member.LintViolations = []*ternv1.LintViolation{
+		{Table: "accounts", Message: "Column `note` uses collation `utf8mb4_general_ci`", Linter: "type_pedantic", Severity: "warning"},
+		shared,
+		{Table: "users", Message: "Dropping a column loses data", Linter: "unsafe", Severity: "error"},
+	}
+	svc := multiTargetService(t, &mockTernClient{planDiffResp: member}, reviewedPlanStore(t, reviewed, "testapp-001"))
+
+	rollout, err := svc.planRollout(t.Context(), planDiffReq(t), reviewed,
+		&apitypes.PlanResponse{Deployment: "eu", Target: "testapp-001"})
+	require.NoError(t, err)
+	require.NotNil(t, rollout)
+	require.True(t, rollout.Independent)
+
+	assert.Equal(t, []*apitypes.LintViolationResponse{
+		{Table: "accounts", Message: "Column `note` uses collation `utf8mb4_general_ci`", Linter: "type_pedantic", Severity: "warning", Targets: []string{"eu/testapp-002"}},
+		{Table: "users", Message: "Column `email` has no index", Linter: "missing_index", Severity: "warning", Suggestion: "Add an index on users.email"},
+	}, rollout.LintResults)
 }

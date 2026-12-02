@@ -42,6 +42,19 @@ var (
 	// ErrCheckNotFound is returned when a check does not exist.
 	ErrCheckNotFound = errors.New("check not found")
 
+	// ErrCheckPlannedThroughNewerRequest is returned when an ordered plan
+	// result is refused because the stored row was already planned through a
+	// newer merge gate request (PlanOrder). The stored result reflects a newer
+	// schema, so the refusal is a correct outcome, not a failure.
+	ErrCheckPlannedThroughNewerRequest = errors.New("check already planned through a newer merge gate request")
+
+	// ErrCheckHeadMovedPastBlock is returned when a merge gate block is
+	// refused because the row moved to a newer head whose stored plan read the
+	// live schema before the block's position. That plan predates the schema
+	// change the block stands for, so the newer head must be evaluated again
+	// before the merge gate request can complete.
+	ErrCheckHeadMovedPastBlock = errors.New("check moved to a newer head whose plan predates the merge gate block")
+
 	// ErrSettingNotFound is returned when a setting does not exist.
 	ErrSettingNotFound = errors.New("setting not found")
 
@@ -104,6 +117,11 @@ var (
 	// for the same database, type, and environment.
 	ErrActiveApplyExists = errors.New("active apply already exists")
 
+	// ErrRollbackPlanAlreadyApplied is returned when a pinned rollback plan
+	// already produced an apply. A rollback plan runs once (ST-2), so storage
+	// refuses a second apply from it in the transaction that would create it.
+	ErrRollbackPlanAlreadyApplied = errors.New("rollback plan already produced an apply")
+
 	// ErrApplyTakenOver is returned when an operation would attach to an
 	// apply whose work a newer apply took over (Apply.SupersededBy). The older
 	// apply can only settle over what it already attached.
@@ -136,6 +154,15 @@ var (
 	// ErrApplyLeaseLost is returned when an operator-owned write no longer
 	// matches the apply lease token stored by the latest operator claimant.
 	ErrApplyLeaseLost = errors.New("apply lease lost")
+
+	// ErrOperationClaimContended is returned by an operation claim that asked
+	// to report contention (ReportClaimContention) when it took nothing, but a
+	// lock-free reread of the same eligibility found an operation it could
+	// take. Usually another transaction held that row, since the claim skips
+	// locked rows rather than wait on them. The reread is a fresh snapshot, so
+	// it can also find a row that became claimable after the claim ran. Either
+	// way this is not a failure: the caller retries shortly.
+	ErrOperationClaimContended = errors.New("the claim took no apply_operation but a lock-free reread found one claimable")
 
 	// ErrOperationLeaseActive is returned when a repair write requires an
 	// operation to remain unleased but a live drive owns it.
@@ -193,6 +220,12 @@ var (
 
 	// ErrWebhookEventLeaseLost is returned when a driver no longer owns a durable webhook event.
 	ErrWebhookEventLeaseLost = errors.New("webhook event lease lost")
+
+	// ErrMergeGateNotFound is returned when a durable merge gate request does not exist.
+	ErrMergeGateNotFound = errors.New("merge gate request not found")
+
+	// ErrMergeGateLeaseLost is returned when a driver no longer owns a durable merge gate request.
+	ErrMergeGateLeaseLost = errors.New("merge gate request lease lost")
 )
 
 // ActiveApplyError reports the apply that already holds a target another apply
@@ -220,6 +253,26 @@ func (e *ActiveApplyError) Unwrap() error {
 	return ErrActiveApplyExists
 }
 
+// ApplyNotActiveError reports an apply that a write needed to be active but
+// that the store found terminal. It matches ErrApplyNotActive, and carries the
+// state the store read under the apply's row lock, which a caller's copy of the
+// apply can lag: the apply may have settled after the caller read it.
+type ApplyNotActiveError struct {
+	ApplyID string
+	// State is the apply's state as the store read it.
+	State string
+	// Detail is the store's full account of the refused write, for the log line.
+	Detail string
+}
+
+func (e *ApplyNotActiveError) Error() string {
+	return e.Detail + ": " + ErrApplyNotActive.Error()
+}
+
+func (e *ApplyNotActiveError) Unwrap() error {
+	return ErrApplyNotActive
+}
+
 // LockInUseError reports the apply that kept a lock row from being released.
 // It matches ErrLockInUse, and carries the apply so a caller can log it with
 // Apply.LogAttrs and tell the operator which apply to wait for.
@@ -238,4 +291,25 @@ func (e *LockInUseError) Error() string {
 
 func (e *LockInUseError) Unwrap() error {
 	return ErrLockInUse
+}
+
+// LockReplacedError reports the lock row that held a database when a release
+// pinned to another row found it gone. It matches ErrLockReplaced, and carries
+// the row now held so a caller can tell the operator which lock they would be
+// releasing instead.
+type LockReplacedError struct {
+	// LockID is the lock row the release was pinned to.
+	LockID int64
+	// HeldLockID is the lock row that holds the database now.
+	HeldLockID int64
+	// HeldOwner is the owner of the lock row that holds the database now.
+	HeldOwner string
+}
+
+func (e *LockReplacedError) Error() string {
+	return fmt.Sprintf("lock row %d is not held: lock row %d is: %s", e.LockID, e.HeldLockID, ErrLockReplaced.Error())
+}
+
+func (e *LockReplacedError) Unwrap() error {
+	return ErrLockReplaced
 }

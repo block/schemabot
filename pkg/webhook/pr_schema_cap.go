@@ -17,9 +17,20 @@ import (
 	"github.com/block/schemabot/pkg/webhook/action"
 )
 
+// prSchemaRefusalError is a refusal SchemaBot wrote for the person who ran the
+// plan, so a PR comment shows its words as they stand.
+type prSchemaRefusalError struct{ message string }
+
+func (e *prSchemaRefusalError) Error() string { return e.message }
+
 var (
-	errPRSchemaCapHeld = errors.New("SchemaBot planning is paused by the PR database limit")
-	errPRSchemaMoved   = errors.New("the PR or database registrations changed during planning")
+	errPRSchemaCapHeld = &prSchemaRefusalError{message: "SchemaBot planning is paused by the PR database limit"}
+	errPRSchemaMoved   = &prSchemaRefusalError{message: "the PR or database registrations changed during planning"}
+	// errPRSchemaHeadMoved is the errPRSchemaMoved a push causes. An auto-plan
+	// that meets it planned nothing for its head, so its delivery ends
+	// superseded rather than completed; a base, state, or registration change
+	// leaves the head the delivery carried still current.
+	errPRSchemaHeadMoved = fmt.Errorf("%w: the head commit moved", errPRSchemaMoved)
 )
 
 type prSchemaAdmission struct {
@@ -63,15 +74,19 @@ func (h *Handler) admitPRSchemaCommand(ctx context.Context, client *ghclient.Ins
 		return prSchemaAdmission{}, errPRSchemaMoved
 	}
 
+	// A durable apply command that fails here is retried, but its retry
+	// re-runs admission, not the auto-plan that releases a stored aggregate
+	// block, so a quota reserve refusal here asks the author to re-run the
+	// check rather than saying SchemaBot retries it.
 	discovery, err := h.cachedPRPlanDiscovery(ctx, client, key)
 	if err != nil {
-		h.postConfigDiscoveryFailure(ctx, client, repo, pr, info.HeadSHA, err)
+		h.postConfigDiscoveryFailure(ctx, client, repo, pr, info.HeadSHA, err, false)
 		return prSchemaAdmission{}, err
 	}
 	if discovery == nil {
 		discovery, err = h.readPRPlanDiscovery(ctx, client, repo, pr, info, "schema cap", "")
 		if err != nil {
-			h.postConfigDiscoveryFailure(ctx, client, repo, pr, info.HeadSHA, err)
+			h.postConfigDiscoveryFailure(ctx, client, repo, pr, info.HeadSHA, err, false)
 			return prSchemaAdmission{}, err
 		}
 		if len(discovery.unmanagedFiles) > 0 {
@@ -205,6 +220,9 @@ func (h *Handler) verifyPRSchemaRevision(ctx context.Context, client *ghclient.I
 	if err != nil {
 		return nil, err
 	}
+	if fresh.HeadSHA != key.revision.Head {
+		return nil, errPRSchemaHeadMoved
+	}
 	if h.prPlanDiscoveryKey(key.repo, key.pr, fresh) != key || fresh.State != state {
 		return nil, errPRSchemaMoved
 	}
@@ -288,10 +306,10 @@ func (h *Handler) admitPRSchemaBeforeQueue(parent context.Context, repo string, 
 func (h *Handler) answerPRSchemaPlanRefusal(w http.ResponseWriter, repo string, pr int, installation int64, environment, requestedBy string, err error) {
 	message := "Could not verify the PR database limit. Retry the plan."
 	if isPRSchemaRefusal(err) {
-		message = err.Error()
+		message = userFacingError(err)
 	}
 	if !errors.Is(err, errPRSchemaCapHeld) {
-		h.logger.Warn("plan stopped before dispatch by the PR database limit", "repo", repo, "pr", pr, "error", err)
+		h.logger.Warn("plan stopped before dispatch by the PR database limit", "repo", repo, "pr", pr, "environment", environment, "error", err)
 		if requestedBy != "" {
 			h.postCommandError(repo, pr, installation, action.Plan, environment, requestedBy, message)
 		}

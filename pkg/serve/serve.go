@@ -30,6 +30,8 @@ import (
 
 	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/auth"
+	"github.com/block/schemabot/pkg/changeevents"
+	"github.com/block/schemabot/pkg/changeevents/sqspublisher"
 	"github.com/block/schemabot/pkg/drain"
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/engine/planetscale"
@@ -37,6 +39,7 @@ import (
 	"github.com/block/schemabot/pkg/inventory"
 	"github.com/block/schemabot/pkg/metrics"
 	"github.com/block/schemabot/pkg/mysqlconn"
+	"github.com/block/schemabot/pkg/namedlock"
 	"github.com/block/schemabot/pkg/panicsafe"
 	"github.com/block/schemabot/pkg/postgresconn"
 	"github.com/block/schemabot/pkg/schema"
@@ -179,6 +182,10 @@ type webhookRuntime struct {
 	// quotaProbes keep each App's installation budgets observed while the
 	// server has no GitHub traffic of its own, one probe per App.
 	quotaProbes []*ghclient.QuotaProbe
+	// startMergeGateProcessor and stopMergeGateProcessor run the processor
+	// that re-plans sibling PR checks after a target's schema changes.
+	startMergeGateProcessor func(context.Context)
+	stopMergeGateProcessor  func()
 }
 
 // startQuotaProbes starts every App's quota probe. Every App is marked
@@ -572,6 +579,7 @@ func serveUntilShutdown(runCtx context.Context, srv *Server, signalled <-chan os
 // the embedding seam: a data plane consuming SchemaBot as a module configures it
 // entirely through ServerConfig rather than reimplementing this wiring.
 type Server struct {
+	changeEvents    *changeevents.Sender
 	cfg             *api.ServerConfig
 	svc             *api.Service
 	storage         storage.Storage
@@ -660,6 +668,9 @@ func Build(ctx context.Context, cfg *api.ServerConfig, opts ...Option) (*Server,
 	if err := cfg.ValidateExperimentalStrata(); err != nil {
 		return nil, err
 	}
+	if err := validateStorageRetentionWindows(cfg); err != nil {
+		return nil, err
+	}
 	o := options{logger: slog.Default()}
 	for _, opt := range opts {
 		opt(&o)
@@ -676,6 +687,21 @@ func Build(ctx context.Context, cfg *api.ServerConfig, opts ...Option) (*Server,
 		logger = logger.With("schemabot_version", version)
 	}
 	logger.Info("building server", "version", version, "commit", o.commit, "built", o.date)
+
+	queues, err := sqspublisher.NewDestinations(ctx, cfg.SQSChangeEvents)
+	if err != nil {
+		return nil, err
+	}
+	events, err := changeevents.NewWithPublishers(cfg.ChangeEvents, queues, logger)
+	if err != nil {
+		return nil, err
+	}
+	keepEvents := false
+	defer func() {
+		if !keepEvents {
+			events.Close()
+		}
+	}()
 
 	// Register PlanetScale mTLS before anything else so a worker with
 	// missing or unreadable certificate material fails startup immediately
@@ -760,7 +786,7 @@ func Build(ctx context.Context, cfg *api.ServerConfig, opts ...Option) (*Server,
 	}
 
 	// Create service with dependencies
-	store, err := newStore(dialect, db, storage.WithMaxDriversPerApply(cfg.MaxDriversPerApply))
+	store, err := newStore(dialect, db, storage.WithMaxDriversPerApply(cfg.MaxDriversPerApply), storage.WithChangeEvents(events, cfg.DatabaseApp, logger))
 	if err != nil {
 		return nil, err
 	}
@@ -830,6 +856,7 @@ func Build(ctx context.Context, cfg *api.ServerConfig, opts ...Option) (*Server,
 		targetResolver = router.Resolver()
 	}
 	srv := &Server{
+		changeEvents:    events,
 		cfg:             cfg,
 		svc:             svc,
 		storage:         store,
@@ -851,6 +878,7 @@ func Build(ctx context.Context, cfg *api.ServerConfig, opts ...Option) (*Server,
 	}
 
 	success = true
+	keepEvents = true
 	return srv, nil
 }
 
@@ -884,6 +912,9 @@ func bootStorage(ctx context.Context, cfg *api.ServerConfig, dialect schema.Dial
 		if err == nil {
 			return db, dsn, nil
 		}
+		if storageRefusalIsPermanent(err) {
+			return nil, "", fmt.Errorf("storage refused on attempt %d, not retrying: %w", attempt, err)
+		}
 		if time.Until(deadline) < storageBootRetryInterval {
 			return nil, "", fmt.Errorf("storage not ready after %d attempts over %s: %w", attempt, storageBootRetryBudget, err)
 		}
@@ -898,6 +929,14 @@ func bootStorage(ctx context.Context, cfg *api.ServerConfig, dialect schema.Dial
 		case <-time.After(storageBootRetryInterval):
 		}
 	}
+}
+
+// storageRefusalIsPermanent reports whether a storage boot attempt failed for
+// a reason the next attempt meets again unchanged. A storage connection that
+// does not keep one PostgreSQL session is a property of the endpoint the DSN
+// names, and retrying it only hides the refusal's remedy behind a timeout.
+func storageRefusalIsPermanent(err error) bool {
+	return errors.Is(err, namedlock.ErrNoSessionAffinity)
 }
 
 // connectStorage runs a single storage boot attempt: resolve the DSN, apply
@@ -1136,8 +1175,7 @@ func (s *Server) RegisterGRPC(ctx context.Context, gs *grpc.Server) error {
 	// The driver capacity is that of the operators sharing this instance's
 	// storage, since those are the operators that run what a control plane
 	// sends here, and they share this instance's per-apply cap.
-	maxDriversPerApply := storage.BuildOptions(storage.WithMaxDriversPerApply(s.cfg.MaxDriversPerApply)).MaxDriversPerApply
-	opts := []tern.ServerOption{tern.WithDriverCapacity(s.storage.DriverPools(), maxDriversPerApply)}
+	opts := []tern.ServerOption{tern.WithDriverCapacity(s.storage.DriverPools(), s.cfg.OperationsAtOnce())}
 	// The storage-schema service answers for this instance's own storage
 	// database, which is the only way a control plane can read it: a data
 	// plane's storage is reachable from the data plane, and the gRPC endpoint
@@ -1195,16 +1233,17 @@ func (s *Server) MetricsHandler() http.Handler {
 }
 
 // Start launches the server's background work: the operator driver pool
-// (dispatches queued applies and recovers stale ones), the remote-deployment
-// health monitor, the webhook inbox monitor (emits durable-inbox depth/backlog
-// metrics), the startup target probe, the GitHub quota probe (keeps each App
-// installation's budget observed while no deliveries arrive), and the
-// pending-drops cleaner — all of which run until ctx is
-// canceled or Close is called. It also kicks off a one-shot terminal outcome
-// reconciliation that, once started, runs independently of ctx (it repairs
-// interrupted terminal comments and checks and must not be cut short by a request context)
-// until Close bounds it; it runs before the operator so recovered applies attach
-// observers first.
+// (dispatches queued applies and recovers stale ones), the merge gate
+// processor (re-plans sibling PR checks after a target's schema changes), the
+// remote-deployment health monitor, the webhook inbox monitor (emits
+// durable-inbox depth/backlog metrics), the startup target probe, the GitHub
+// quota probe (keeps each App installation's budget observed while no
+// deliveries arrive), and the pending-drops cleaner — all of which run until
+// ctx is canceled or Close is called. It also kicks off a one-shot terminal
+// outcome reconciliation that, once started, runs independently of ctx (it
+// repairs interrupted terminal comments and checks and must not be cut short
+// by a request context) until Close bounds it; it runs before the operator so
+// recovered applies attach observers first.
 //
 // The operator starts claiming work as soon as Start returns, so an embedder
 // binds its own listeners before calling it: a process that then fails to bind
@@ -1216,6 +1255,12 @@ func (s *Server) Start(ctx context.Context) {
 	}
 	if s.webhook.startDurableWebhookDispatch != nil {
 		s.webhook.startDurableWebhookDispatch(ctx)
+	}
+	// The merge gate processor starts before the operator on purpose: no
+	// apply the operator drives may ever run while the processor that drains
+	// its merge gate request is not yet up. Keep this order.
+	if s.webhook.startMergeGateProcessor != nil {
+		s.webhook.startMergeGateProcessor(ctx)
 	}
 	s.webhook.startQuotaProbes(ctx)
 	s.svc.StartOperator(ctx)
@@ -1270,8 +1315,8 @@ func (s *Server) stopTargetProbe() {
 }
 
 // Close releases the resources the Server owns and returns all cleanup errors
-// encountered, joined together. It stops the startup target probe and the
-// pending-drops cleaner, stops the
+// encountered, joined together. It stops the startup target probe, the
+// pending-drops cleaner, and the merge gate processor, stops the
 // operator (before closing the gRPC client it built, see below), shuts down
 // telemetry (best-effort: flush failures are logged, not returned), closes
 // that gRPC fallback client, and closes the service. svc.Close
@@ -1292,6 +1337,9 @@ func (s *Server) Close() error {
 	s.stopTargetProbe()
 	s.webhook.stopQuotaProbes()
 	s.svc.StopPendingDropsCleaner()
+	if s.webhook.stopMergeGateProcessor != nil {
+		s.webhook.stopMergeGateProcessor()
+	}
 	if s.webhook.stopDurableWebhookDispatch != nil {
 		s.webhook.stopDurableWebhookDispatch()
 	}
@@ -1314,6 +1362,7 @@ func (s *Server) Close() error {
 	// shutdown-window drive a closed client. StopOperator waits for in-flight
 	// drivers and is idempotent, so svc.Close repeating it is a no-op.
 	s.svc.StopOperator()
+	s.changeEvents.Close()
 
 	var errs []error
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -1407,10 +1456,11 @@ func buildGRPCTernClient(ctx context.Context, config *api.ServerConfig, st stora
 		return nil, fmt.Errorf("resolve direct_execution metadata for %s/%s: %w", dbName, env, err)
 	}
 	client, err := grpcLocalClientFactory(config, wake, engineFactories)(tern.LocalConfig{
-		Database:  dbName,
-		Type:      dbConfig.Type,
-		TargetDSN: targetDSN,
-		Metadata:  metadata,
+		Database:   dbName,
+		Type:       dbConfig.Type,
+		TargetDSN:  targetDSN,
+		Metadata:   metadata,
+		TableOwner: envConfig.TableOwner,
 	}, st, logger)
 	if err != nil {
 		return nil, fmt.Errorf("create local client for %s: %w", dbName, err)
@@ -1433,6 +1483,7 @@ func grpcLocalClientFactory(config *api.ServerConfig, wakeOperator func(applyIde
 		cfg.Metadata = metadata
 		cfg.PostgresNativeSafeTableSizeLimitBytes = config.Postgres.NativeSafeTableSizeLimit()
 		cfg.PostgresConcurrentIndexMaxDuration = config.Postgres.ConcurrentIndexMaxDurationOrDefault()
+		cfg.PostgresValidateMaxDuration = config.Postgres.ValidateMaxDurationOrDefault()
 		if cfg.WakeOperator == nil {
 			cfg.WakeOperator = wakeOperator
 		}
@@ -1539,6 +1590,19 @@ func buildSingleAppWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Servi
 	if err != nil {
 		return webhookRuntime{}, fmt.Errorf("resolve GitHub repo-webhook secret: %w", err)
 	}
+	previousWebhookSecret, err := serverConfig.GitHub.ResolvePreviousWebhookSecret()
+	if err != nil {
+		return webhookRuntime{}, fmt.Errorf("resolve GitHub previous webhook secret: %w", err)
+	}
+	previousRepoWebhookSecret, err := serverConfig.GitHub.ResolvePreviousRepoWebhookSecret()
+	if err != nil {
+		return webhookRuntime{}, fmt.Errorf("resolve GitHub previous repo-webhook secret: %w", err)
+	}
+	if previousRepoWebhookSecret != "" && repoWebhookSecret == "" {
+		// Rotating to an empty secret would turn repository webhook dispatch
+		// off and refuse every delivery still signed with the old secret.
+		return webhookRuntime{}, fmt.Errorf("github.previous-repo-webhook-secret is set but github.repo-webhook-secret resolved to an empty value; set repo-webhook-secret to the new secret")
+	}
 
 	ghClient := ghclient.NewClient(creds.AppID, []byte(creds.PrivateKey), logger,
 		ghclient.WithTrustedCheckAppSlugs(serverConfig.GitHub.TrustedCheckAppSlugs),
@@ -1547,6 +1611,8 @@ func buildSingleAppWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Servi
 		ghclient.WithQuotaReserve(serverConfig.GitHub.QuotaReserve))
 	handlerOpts := append([]webhook.HandlerOption{
 		webhook.WithRepoWebhookSecret([]byte(repoWebhookSecret)),
+		webhook.WithPreviousWebhookSecret([]byte(previousWebhookSecret)),
+		webhook.WithPreviousRepoWebhookSecret([]byte(previousRepoWebhookSecret)),
 		webhook.WithDurableWebhookDispatch(),
 		webhook.WithWebhookReconciler(),
 	}, webhookReconcileSynthesisOptions(logger)...)
@@ -1558,7 +1624,9 @@ func buildSingleAppWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Servi
 	logger.Info("GitHub webhook endpoint registered",
 		"app_id", creds.AppID, "trusted_check_app_slugs", serverConfig.GitHub.TrustedCheckAppSlugs,
 		"quota_reserve", serverConfig.GitHub.QuotaReserve,
-		"repo_webhook_dispatch", repoWebhookSecret != "")
+		"repo_webhook_dispatch", repoWebhookSecret != "",
+		"previous_webhook_secret_accepted", previousWebhookSecret != "",
+		"previous_repo_webhook_secret_accepted", previousRepoWebhookSecret != "")
 	return webhookRuntime{
 		startDurableWebhookDispatch:    handler.StartDurableWebhookDispatch,
 		stopDurableWebhookDispatch:     handler.StopDurableWebhookDispatch,
@@ -1566,6 +1634,8 @@ func buildSingleAppWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Servi
 		handler:                        handler,
 		reconcileTerminalApplyOutcomes: handler.ReconcileTerminalApplyOutcomes,
 		quotaProbes:                    []*ghclient.QuotaProbe{newQuotaProbe(serverConfig, ghClient, "default", logger)},
+		startMergeGateProcessor:        handler.StartMergeGateProcessor,
+		stopMergeGateProcessor:         handler.StopMergeGateProcessor,
 	}, nil
 }
 
@@ -1614,6 +1684,7 @@ func buildMultiAppWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Servic
 	clients := make(map[string]ghclient.GitHubClientFactory, len(appsByID))
 	quotaProbes := make([]*ghclient.QuotaProbe, 0, len(appsByID))
 	secretsByApp := make(map[string][]byte, len(appsByID))
+	previousSecretsByApp := make(map[string][]byte, len(appsByID))
 	appByID := make(map[int64]string, len(appsByID))
 
 	// Iterate App names in sorted order so startup log output is
@@ -1629,7 +1700,16 @@ func buildMultiAppWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Servic
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].name < entries[j].name })
 
+	// Repository webhooks are served only in single-App mode, so a repository
+	// secret being rotated out has nothing to verify here. Refuse it rather
+	// than accept a rotation that does nothing.
+	if serverConfig.GitHub.PreviousRepoWebhookSecret != "" {
+		return webhookRuntime{}, fmt.Errorf("github.previous-repo-webhook-secret is set, but repository webhooks are not served when apps: is configured; remove it")
+	}
 	for _, e := range entries {
+		if e.cfg.PreviousRepoWebhookSecret != "" {
+			return webhookRuntime{}, fmt.Errorf("app %q sets previous-repo-webhook-secret, but repository webhooks are not served when apps: is configured; remove it", e.name)
+		}
 		privateKey, err := e.cfg.ResolvePrivateKey()
 		if err != nil {
 			return webhookRuntime{}, fmt.Errorf("resolve private key for app %q: %w", e.name, err)
@@ -1656,12 +1736,20 @@ func buildMultiAppWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Servic
 		secretsByApp[e.name] = []byte(secret)
 		appByID[e.id] = e.name
 
+		previousSecret, err := e.cfg.ResolvePreviousWebhookSecret()
+		if err != nil {
+			return webhookRuntime{}, fmt.Errorf("resolve previous webhook secret for app %q: %w", e.name, err)
+		}
+		previousSecretsByApp[e.name] = []byte(previousSecret)
+
 		logger.Info("registered GitHub App",
 			"app_name", e.name, "app_id", e.id, "trusted_check_app_slugs", e.cfg.TrustedCheckAppSlugs,
-			"quota_reserve", e.cfg.QuotaReserve)
+			"quota_reserve", e.cfg.QuotaReserve,
+			"previous_webhook_secret_accepted", previousSecret != "")
 	}
 
 	handlerOpts := append([]webhook.HandlerOption{
+		webhook.WithPreviousWebhookSecrets(previousSecretsByApp),
 		webhook.WithDurableWebhookDispatch(),
 		webhook.WithWebhookReconciler(),
 	}, webhookReconcileSynthesisOptions(logger)...)
@@ -1685,6 +1773,8 @@ func buildMultiAppWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Servic
 		handler:                        handler,
 		reconcileTerminalApplyOutcomes: handler.ReconcileTerminalApplyOutcomes,
 		quotaProbes:                    quotaProbes,
+		startMergeGateProcessor:        handler.StartMergeGateProcessor,
+		stopMergeGateProcessor:         handler.StopMergeGateProcessor,
 	}, nil
 }
 
@@ -1768,6 +1858,39 @@ func parseWebhookReconcileScanBounds(logger *slog.Logger) (maxPages int, lookbac
 		}
 	}
 	return maxPages, lookback
+}
+
+// validateStorageRetentionWindows refuses a storage_retention window that would
+// delete rows the webhook reconciler still reads. The fixed floor, GitHub's
+// redelivery limit, is api.MinStorageRetentionWebhookEvents and is checked by
+// the config itself; a raised reconcile lookback can lift the floor above it,
+// and that lookback is resolved from WEBHOOK_RECONCILE_LOOKBACK in this
+// package, so this is the one place that knows both the configured window and
+// the lookback in force. It fails startup rather than clamping, because a
+// silently raised window would hide that the operator's value was wrong.
+//
+// A server that does not run the webhook reconciler is checked too: it shares
+// its storage with deployments that do, and a deployment that omits the
+// variable runs the default lookback.
+func validateStorageRetentionWindows(cfg *api.ServerConfig) error {
+	if !cfg.StorageRetentionEnabled() {
+		return nil
+	}
+	window, err := cfg.StorageRetentionWebhookEvents()
+	if err != nil {
+		return err
+	}
+	// The malformed-value diagnosis belongs to the one place that applies the
+	// lookback, so this check reads it quietly.
+	_, lookback := parseWebhookReconcileScanBounds(slog.New(slog.DiscardHandler))
+	coverage := webhook.ReconcileInboxCoverageWindow(lookback)
+	if window >= coverage.Total() {
+		return nil
+	}
+	return fmt.Errorf("storage_retention.webhook_events is %s, shorter than the %s the webhook reconciler still reads: "+
+		"its lookback is %s (WEBHOOK_RECONCILE_LOOKBACK, or its default when unset) plus a %s grace plus a %s failed-delivery cool-off; "+
+		"set storage_retention.webhook_events to at least %s, or shorten WEBHOOK_RECONCILE_LOOKBACK",
+		window, coverage.Total(), coverage.Lookback, coverage.Grace, coverage.FailedCoverageCoolOff, coverage.Total())
 }
 
 // maxSynchronizeQuietPeriod caps WEBHOOK_SYNCHRONIZE_QUIET_PERIOD. Every push

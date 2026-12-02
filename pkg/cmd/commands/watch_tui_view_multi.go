@@ -18,6 +18,7 @@ import (
 // and the keys the operator can press).
 func (m WatchModel) multiDeploymentProgressSections() (string, string) {
 	model := presentation.Derive(presentation.ResumeClaimed(m.state, templates.ProgressOperationsForPresentation(m.operations, m.tables, m.released)))
+	model.OperationsAtOnce = m.maxOperationsAtOnce
 	groups := model.Groups()
 	view := templates.RolloutView{
 		ApplyID:      m.applyID,
@@ -205,6 +206,9 @@ func (m WatchModel) writeMultiDeploymentOutcome(b *strings.Builder, model presen
 	case state.IsState(model.State, state.Apply.Reverted):
 		b.WriteString("↩️ Schema change reverted" + outcomeCounts(model, groups) + "\n")
 	}
+	// A cancelled schema change can leave constraints whatever state the
+	// apply ends in: a halt that cancels a sibling ends the apply failed.
+	m.writeLeftConstraints(b, true)
 }
 
 // rolloutChangesCoverage says where a completed rollout's changes ran: "on all

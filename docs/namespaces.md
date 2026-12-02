@@ -149,10 +149,11 @@ unsafe change and requires the same
 Deleting every schema file in a namespace, or moving them all out of it, does
 not remove the namespace from the plan while another namespace still declares
 files under the schema root. Every table the emptied namespace still holds is
-planned as a `DROP TABLE` change: on MySQL and Vitess an unsafe change that
-needs the explicit drop approval before it can run, on PostgreSQL a blocked
-change that fails the check until the tables are declared again or dropped
-through a reviewed schema change. Only the files the pull request itself
+planned as a `DROP TABLE` change: an unsafe change that needs the explicit
+drop approval before it can run. On PostgreSQL some of these drops are blocked
+instead, such as a table that a view reads; see
+[Tables with no schema file](./postgresql.md#tables-with-no-schema-file). Only
+the files the pull request itself
 removes count — a deletion it inherited from history its base branch has not
 caught up with is not one it proposes.
 
@@ -491,7 +492,7 @@ Two databases share a schema when, in the same environment, both have a target o
 ### Exclusions are disclosed
 
 Every plan that withheld tables says so: the PR plan comment renders an
-`ℹ️ Ignored tables in namespace … (ignore_tables): …`
+`` ℹ️ Tables in … excluded by `ignore_tables`: … ``
 line under the plan summary (also on "no changes" results, so a withheld table
 is distinguishable from a declared one), and the CLI prints the same disclosure
 for `plan` and `apply`. Past five tables the line leads with its count and
@@ -559,10 +560,11 @@ yet in production, staging's plan is clean and production's still drops the
 table, so the entry is not listed: it is still needed for production. The
 first 20 entries get a line each, and one more line counts the rest.
 
-A plan of an environment that rolls out to several targets lists no such
-entries, and neither does a plan of several environments that includes one.
-The planner reports them for the primary target alone, and another
-target may still have the table and plan its drop.
+The same rule holds across the targets of an environment that rolls out to
+several. Every target is planned with the same list, so an entry is listed
+only when no target has the table. While one target still has it and plans
+its drop, the entry is not listed. If a target could not be planned, no entry
+is listed, since what that target holds is unknown.
 
 ### Rules
 
@@ -582,9 +584,18 @@ target may still have the table and plan its drop.
   that still receives rows, such as the shadow table of an online schema change
   another tool is running, is not a leftover yet. Wait until nothing writes to
   it. The check reads the write time MySQL keeps in memory, which starts empty
-  when the server restarts, so a table not written since the last restart
-  passes however recently it was written before it. Passing the check does not
-  prove nothing uses the table: confirm that yourself before you list it.
+  when the server starts. When MySQL has no write time for a listed table, the
+  plan proceeds only if the server has been up for at least 24 hours, since it
+  would have recorded any write in that time. On a server up for less, the plan
+  is refused and says how long to wait. MySQL also keeps no write time for a
+  table it has evicted from its dictionary cache, which it does only to a table
+  nothing has open, or for any table after a replica that was already running
+  takes over as the writer, so in those cases a write in the last 24 hours goes
+  unseen. Passing the check does not prove nothing uses the table: confirm that
+  yourself before you list it.
+- `_spirit_sentinel`, in any case, is refused. It is the table that holds an
+  apply started with `--defer-cutover` until someone runs the cutover, so
+  dropping it would run that cutover. Run it with `schemabot cutover` instead.
 - A listed table that is a working table of a SchemaBot apply on the same
   database and environment that is still running or is stopped, such as its
   copy `_users_new` or its checkpoint `_users_chkpnt`, is refused, naming the

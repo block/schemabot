@@ -22,6 +22,74 @@ import (
 func TestApplies(t *testing.T, h Harness) {
 	t.Run("EndedOperation", func(t *testing.T) { testEndedOperationApplies(t, h) })
 
+	// A rollback plan runs once. Rollback `rbplan-1` is pinned on the lock and
+	// its first confirm stored apply_rb1, which has since completed, so the
+	// active-apply gate no longer holds the database. A second confirm with
+	// the same pin is still refused, by the plan already having an apply, on
+	// both create paths. A forward apply from the same plan, which carries no
+	// rollback pin, is not affected.
+	t.Run("PinnedRollbackPlanStoresOneApply", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		const owner = "org/repo#123"
+		const pin = storage.RollbackPendingPlanPrefix + "rbplan-1"
+		require.NoError(t, store.Locks().Acquire(ctx, &storage.Lock{
+			DatabaseName:  "rollback_once_db",
+			DatabaseType:  storage.DatabaseTypeMySQL,
+			Repository:    "org/repo",
+			PullRequest:   123,
+			Owner:         owner,
+			PendingPlanID: pin,
+		}))
+		rollbackApply := func(id, pending string) *storage.Apply {
+			return &storage.Apply{
+				ApplyIdentifier:       id,
+				ExpectedLockOwner:     owner,
+				ExpectedPendingPlanID: pending,
+				PlanID:                20,
+				Database:              "rollback_once_db",
+				DatabaseType:          storage.DatabaseTypeMySQL,
+				Repository:            "org/repo",
+				PullRequest:           123,
+				Environment:           "staging",
+				Deployment:            "default",
+				Engine:                storage.EngineSpirit,
+				State:                 state.Apply.Pending,
+			}
+		}
+
+		firstID, err := store.Applies().Create(ctx, rollbackApply("apply_rb1", pin))
+		require.NoError(t, err)
+		first, err := store.Applies().Get(ctx, firstID)
+		require.NoError(t, err)
+		require.NotNil(t, first)
+		first.State = state.Apply.Completed
+		require.NoError(t, store.Applies().Update(ctx, first))
+
+		_, err = store.Applies().Create(ctx, rollbackApply("apply_rb2", pin))
+		require.ErrorIs(t, err, storage.ErrRollbackPlanAlreadyApplied)
+		assert.Contains(t, err.Error(), "apply_rb1")
+
+		_, err = store.Applies().CreateWithTasks(ctx, rollbackApply("apply_rb3", pin), nil)
+		require.ErrorIs(t, err, storage.ErrRollbackPlanAlreadyApplied)
+
+		byPlan, err := store.Applies().GetByPlan(ctx, 20)
+		require.NoError(t, err)
+		require.NotNil(t, byPlan)
+		assert.Equal(t, "apply_rb1", byPlan.ApplyIdentifier)
+
+		require.NoError(t, store.Locks().AcquireIfPendingPlanID(ctx, &storage.Lock{
+			DatabaseName:  "rollback_once_db",
+			DatabaseType:  storage.DatabaseTypeMySQL,
+			Repository:    "org/repo",
+			PullRequest:   123,
+			Owner:         owner,
+			PendingPlanID: "forward-plan",
+		}, pin))
+		_, err = store.Applies().Create(ctx, rollbackApply("apply_forward", "forward-plan"))
+		require.NoError(t, err)
+	})
+
 	t.Run("IdentityKeys_AreCaseInsensitive", func(t *testing.T) {
 		ctx := t.Context()
 		store := h.NewStorage(t)
@@ -66,11 +134,6 @@ func TestApplies(t *testing.T, h Harness) {
 		counts, err := store.Applies().CountRecentByState(ctx, storage.RecentAppliesFilter{Environment: "sTaGiNg"})
 		require.NoError(t, err)
 		assert.Equal(t, map[string]int{state.Apply.Completed: 1}, counts)
-
-		require.NoError(t, store.Applies().DeleteByPR(ctx, "mixedCASE/sample-REPO", 812))
-		deleted, err := store.Applies().Get(ctx, id)
-		require.NoError(t, err)
-		assert.Nil(t, deleted)
 	})
 
 	// A logs lookup without an apply ID reads only the newest apply for the
@@ -135,6 +198,66 @@ func TestApplies(t *testing.T, h Harness) {
 		require.NotNil(t, latestOfAnyType)
 		assert.Equal(t, otherTypeID, latestOfAnyType.ID)
 		assert.Equal(t, storage.DatabaseTypeVitess, latestOfAnyType.DatabaseType)
+	})
+
+	// A cancelled apply's artifact release is retried only while no later apply
+	// exists on the deployment it released. The lookup finds the first apply
+	// created after it on that deployment, whether the later apply names the
+	// deployment itself or runs an operation there, and ignores earlier applies,
+	// other deployments, and other environments.
+	t.Run("GetNextOnDeployment_MatchesTheApplyOrAnOperation", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "next_db", storage.DatabaseTypePostgres)
+		create := func(identifier, environment, deployment string) *storage.Apply {
+			apply := &storage.Apply{
+				ApplyIdentifier: identifier,
+				LockID:          lock.ID,
+				Database:        "next_db",
+				DatabaseType:    storage.DatabaseTypePostgres,
+				Environment:     environment,
+				Deployment:      deployment,
+				State:           state.Apply.Completed,
+			}
+			id, err := store.Applies().Create(ctx, apply)
+			require.NoError(t, err)
+			apply.ID = id
+			return apply
+		}
+		create("apply_next_earlier", "staging", "primary")
+		cancelled := create("apply_next_cancelled", "staging", "primary")
+		create("apply_next_other_deployment", "staging", "replica")
+		create("apply_next_other_environment", "production", "primary")
+
+		none, err := store.Applies().GetNextOnDeployment(ctx, cancelled, "primary")
+		require.NoError(t, err)
+		assert.Nil(t, none, "only earlier applies and other targets exist")
+
+		later := &storage.Apply{
+			ApplyIdentifier: "apply_next_operation",
+			LockID:          lock.ID,
+			Database:        "next_db",
+			DatabaseType:    storage.DatabaseTypePostgres,
+			Environment:     "staging",
+			Deployment:      "default",
+			State:           state.Apply.Completed,
+		}
+		task := newTask(later, "task_apply_next_operation", "users", time.Now())
+		op := &storage.ApplyOperation{Deployment: "primary", OperationKey: "primary", State: state.ApplyOperation.Completed}
+		laterID, err := store.Applies().CreateWithTasksAndOperations(ctx, later, []*storage.Task{task}, []*storage.ApplyOperation{op})
+		require.NoError(t, err)
+		create("apply_next_after", "staging", "primary")
+
+		next, err := store.Applies().GetNextOnDeployment(ctx, cancelled, "primary")
+		require.NoError(t, err)
+		require.NotNil(t, next)
+		assert.Equal(t, laterID, next.ID, "an operation on the deployment counts, and the first later apply wins")
+		assert.Equal(t, "apply_next_operation", next.ApplyIdentifier)
+
+		onReplica, err := store.Applies().GetNextOnDeployment(ctx, cancelled, "replica")
+		require.NoError(t, err)
+		require.NotNil(t, onReplica)
+		assert.Equal(t, "apply_next_other_deployment", onReplica.ApplyIdentifier)
 	})
 
 	// An operator walks the recent-applies list page by page, each page starting
@@ -1660,6 +1783,62 @@ func TestApplies(t *testing.T, h Harness) {
 		assert.Nil(t, cutover, "the parked operation still does not cut over behind the failure")
 	})
 
+	// Shard 80- of target orders-001 fails under on_failure halt after shard
+	// -80 has parked at the cutover barrier. Nothing drives the parked shard,
+	// and the cutover claim will not start it behind the failure, so the halt
+	// makes it claimable once, for the drive that cancels its finished copy.
+	// The claim leaves it parked and is not repeated while that drive holds
+	// the lease. A parked shard of target orders-002 is another rollout member
+	// and stays parked, and under on_failure continue the failure halts
+	// nothing.
+	t.Run("FindNextApplyOperation_SameMemberFailureClaimsShardParkedAtBarrier", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "apply_rollout_parked_halt_db", storage.DatabaseTypeMySQL)
+		rollout := CreateApplyWithStateEnvDeployment(t, store, lock, "apply_rollout_parked_halt", 9337, state.Apply.Pending, "production", "orders")
+		insert := func(target, shard, onFailure, operationState string) int64 {
+			id, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+				ApplyID: rollout.ID, Deployment: "orders", Target: target,
+				OperationKey:  storage.TargetOperationKey(target, storage.ShardOperationKey("orders", shard, "orders")),
+				OperationKind: storage.ApplyOperationKindWork, CutoverPolicy: storage.CutoverPolicyBarrier, OnFailure: onFailure,
+				State: operationState,
+			})
+			require.NoError(t, err)
+			return id
+		}
+		parkedID := insert("orders-001", "-80", storage.OnFailureHalt, state.ApplyOperation.WaitingForCutover)
+		otherMemberID := insert("orders-002", "-80", storage.OnFailureContinue, state.ApplyOperation.WaitingForCutover)
+		insert("orders-002", "80-", storage.OnFailureContinue, state.ApplyOperation.Failed)
+		rollout.State = state.Apply.RunningDegraded
+		require.NoError(t, store.Applies().Update(ctx, rollout))
+
+		idle, err := store.ApplyOperations().FindNextApplyOperation(ctx, "driver-a")
+		require.NoError(t, err)
+		assert.Nil(t, idle, "a failure the policy continues past halts no parked shard")
+
+		insert("orders-001", "80-", storage.OnFailureHalt, state.ApplyOperation.Failed)
+
+		claimed, err := store.ApplyOperations().FindNextApplyOperation(ctx, "driver-a")
+		require.NoError(t, err)
+		require.NotNil(t, claimed, "the failed shard makes its parked sibling claimable")
+		assert.Equal(t, parkedID, claimed.ID)
+		assert.Equal(t, state.ApplyOperation.WaitingForCutover, claimed.State)
+		held, err := store.ApplyOperations().Get(ctx, parkedID)
+		require.NoError(t, err)
+		require.NotNil(t, held)
+		assert.Equal(t, state.ApplyOperation.WaitingForCutover, held.State, "the claim leaves the shard parked")
+		assert.Equal(t, claimed.LeaseToken, held.LeaseToken)
+
+		again, err := store.ApplyOperations().FindNextApplyOperation(ctx, "driver-b")
+		require.NoError(t, err)
+		assert.Nil(t, again, "the halt is delivered by the drive that holds the lease, not re-claimed")
+
+		cutover, err := store.ApplyOperations().FindNextApplyOperationCutover(ctx, "driver-b")
+		require.NoError(t, err)
+		require.NotNil(t, cutover, "orders-002 is its own rollout member, and its policy continues past its own failure")
+		assert.Equal(t, otherMemberID, cutover.ID, "the halted orders-001 shard does not cut over behind its sibling's failure")
+	})
+
 	// A cancel reaches a rollout between members: region-a has completed and
 	// region-b has not started. While the cancel pends, region-b is not
 	// claimed, so no engine work begins on a rollout the operator has asked to
@@ -1926,6 +2105,37 @@ func TestApplies(t *testing.T, h Harness) {
 		assert.Len(t, ops, 1, "the refused attaches leave no operation behind")
 		require.NoError(t, createApplyOnDeployment(t, store, lock, "apply_after_takeover", 9404, "default"),
 			"with the newer generation finished, the held apply still running does not reserve the deployment")
+	})
+
+	// An operation that arrives after its apply ended is refused, and the
+	// refusal carries the state the store read under the apply's row lock. The
+	// caller's copy still reads running, because the apply settled after the
+	// caller loaded it, so a refused dispatch is settled against the stored
+	// state and never against that copy.
+	t.Run("AttachOperationWithTasks_RefusalNamesTheStoredState", func(t *testing.T) {
+		for _, closed := range []string{state.Apply.Cancelled, state.Apply.Stopped, state.Apply.Failed, state.Apply.Completed} {
+			t.Run(closed, func(t *testing.T) {
+				ctx := t.Context()
+				store := h.NewStorage(t)
+				lock := CreateLock(t, store, "apply_attach_closed_db", storage.DatabaseTypeMySQL)
+				apply, err := createApplyTakingOver(t, store, lock, "apply_attach_closed", 9450)
+				require.NoError(t, err)
+				apply.State = closed
+				require.NoError(t, store.Applies().Update(ctx, apply))
+				apply.State = state.Apply.Running
+
+				err = attachOperationTakingOver(t, store, apply, "target-002")
+				require.ErrorIs(t, err, storage.ErrApplyNotActive)
+				var notActive *storage.ApplyNotActiveError
+				require.ErrorAs(t, err, &notActive, "the refusal carries the stored state, not only the sentinel")
+				assert.Equal(t, closed, notActive.State)
+				assert.Equal(t, apply.ApplyIdentifier, notActive.ApplyID)
+
+				ops, err := store.ApplyOperations().ListByApply(ctx, apply.ID)
+				require.NoError(t, err)
+				assert.Len(t, ops, 1, "the refused attach leaves no operation behind")
+			})
+		}
 	})
 
 	// A deployment-keyed generation is stopped after only target-002 attached
@@ -2249,6 +2459,10 @@ func TestApplies(t *testing.T, h Harness) {
 			_, err := store.GetLatestByDatabase(t.Context(), "db", storage.DatabaseTypeMySQL, "staging")
 			return err
 		},
+		"GetNextOnDeployment_DBError": func(t *testing.T, store storage.ApplyStore) error {
+			_, err := store.GetNextOnDeployment(t.Context(), &storage.Apply{ID: 1, Database: "db", DatabaseType: storage.DatabaseTypePostgres, Environment: "staging"}, "primary")
+			return err
+		},
 		"Update_DBError": func(t *testing.T, store storage.ApplyStore) error {
 			return store.Update(t.Context(), &storage.Apply{ID: 1})
 		},
@@ -2343,12 +2557,6 @@ func TestApplies(t *testing.T, h Harness) {
 		"ExistsForDatabaseHead_DBError": func(t *testing.T, store storage.ApplyStore) error {
 			_, err := store.ExistsForDatabaseHead(t.Context(), "org/repo", 1, "db", storage.DatabaseTypeMySQL, "head")
 			return err
-		},
-		"Delete_DBError": func(t *testing.T, store storage.ApplyStore) error {
-			return store.Delete(t.Context(), 1)
-		},
-		"DeleteByPR_DBError": func(t *testing.T, store storage.ApplyStore) error {
-			return store.DeleteByPR(t.Context(), "org/repo", 1)
 		},
 	}
 	for name, test := range dbErrorTests {

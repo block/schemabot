@@ -21,8 +21,10 @@ A freeze holds new schema changes in an environment until it ends or someone
 lifts it. Use one for a code freeze around a holiday or a launch, or to keep
 production still during an incident. While a freeze holds, SchemaBot refuses
 every new `apply`, `start` and `cutover` it covers, and work that already
-started keeps running. A change that can't wait goes through only when a
-second person approves an override for it.
+started keeps running. A change that can't wait goes through when its
+requester overrides the freeze with a reason, which SchemaBot records. A
+server can require a second person to approve each override instead; see
+[choose the override policy](#choose-the-override-policy).
 
 ![Freeze production, an apply the freeze refuses with nothing started, then lift the freeze](../assets/cli-freeze.gif)
 
@@ -48,13 +50,13 @@ See what is frozen:
 ```console
 $ schemabot freeze show freeze-3f9a1c2e7b4d8a06
 Freeze freeze-3f9a1c2e7b4d8a06  production (on demand, in effect)
-     Scope:    whole environment
-     Window:   2026-12-18T17:00:00Z until lifted
-     Reason:   Holiday code freeze
-     By:       alice
-     Running:  continue (applies already running in scope)
-     Source:   manual
-     Created:  2026-12-18T17:00:00Z
+     Scope:     whole environment
+     Window:    2026-12-18T17:00:00Z until lifted
+     Reason:    Holiday code freeze
+     By:        alice
+     Running:   continue (applies already running in scope)
+     Source:    manual
+     Created:   2026-12-18T17:00:00Z
 ```
 
 Lift it when you are done. Changes that the freeze refused do not run on their
@@ -62,7 +64,8 @@ own; their owners run them again.
 
 ```console
 $ schemabot unfreeze freeze-3f9a1c2e7b4d8a06 --reason "Holidays are over"
-✓ freeze-3f9a1c2e7b4d8a06 lifted.
+✓ freeze-3f9a1c2e7b4d8a06 lifted by alice at 2027-01-04T09:00:00Z: Holidays are over.
+   Scope:  whole environment in production
 ```
 
 To freeze less than the whole environment, add `--database` or `--deployment`.
@@ -86,34 +89,50 @@ $ schemabot freeze -e production --planned --reason "Launch week code freeze" \
    Running applies: continue
 ```
 
-`freeze list` shows the freezes in effect, the scheduled ones, and the recent
-ones of any state. `-e` narrows it to one environment:
+`freeze list` shows the freezes in effect, the scheduled ones, and the ones
+that recently ended. Each freeze is listed once, under its current state. `-e`
+narrows it to one environment:
 
 ```console
 $ schemabot freeze list -e production
 In effect (1)
   1. freeze-3f9a1c2e7b4d8a06  production (on demand, in effect)
-     Scope:    whole environment
-     Window:   2026-12-18T17:00:00Z until lifted
-     Reason:   Holiday code freeze
-     By:       alice
+     Scope:     whole environment
+     Window:    2026-12-18T17:00:00Z until lifted
+     Reason:    Holiday code freeze
+     By:        alice
 
 Scheduled (1)
   1. freeze-b62e0d9c41f7a385  production (planned)
-     Scope:    whole environment
-     Window:   2027-02-01T17:00:00Z until 2027-02-08T17:00:00Z
-     Reason:   Launch week code freeze
-     By:       alice
+     Scope:     whole environment
+     Window:    2027-02-01T17:00:00Z until 2027-02-08T17:00:00Z
+     Reason:    Launch week code freeze
+     By:        alice
 
-Recent (2)
-  1. freeze-b62e0d9c41f7a385  production (planned)
-     ...
-  2. freeze-3f9a1c2e7b4d8a06  production (on demand, in effect)
-     ...
+Recently ended (1)
+  1. freeze-71d0e4a2c9b85f13  production (on demand, lifted)
+     Scope:     whole environment
+     Window:    2026-12-02T09:00:00Z until lifted at 2026-12-02T11:30:00Z
+     Reason:    Payments latency incident
+     By:        alice
+     Lifted:    by carol at 2026-12-02T11:30:00Z: incident resolved
 ```
 
-`unfreeze` ends a planned freeze early, or cancels it before it starts. See
-the [CLI reference](cli.md#freeze-an-environment) for every flag.
+`unfreeze` ends a freeze early, or cancels a planned one before it starts. It
+confirms who lifted the freeze, when, why, and what it covered:
+
+```console
+$ schemabot unfreeze freeze-71d0e4a2c9b85f13 --reason "incident resolved"
+✓ freeze-71d0e4a2c9b85f13 lifted by carol at 2026-12-02T11:30:00Z: incident resolved.
+   Scope:  whole environment in production
+```
+
+A planned freeze cancelled before it starts never held anything. `unfreeze`
+says `cancelled before it started` instead of `lifted`, and `freeze list`
+shows it as `(planned, cancelled)` with its planned window, and a
+`Cancelled:` row in place of `Lifted:` for who cancelled it, when, and why.
+
+See the [CLI reference](cli.md#freeze-an-environment) for every flag.
 
 ## When a freeze refuses your change
 
@@ -125,7 +144,7 @@ $ schemabot apply -s schema -e production
 ...
 ❄️ production is frozen. This change did not start.
    freeze-3f9a1c2e7b4d8a06  Holiday code freeze  (until lifted)
-To ask for an override, run the same command with --override "<reason>".
+If this change can't wait, run the same command with --override "<reason>".
 ```
 
 On a pull request, SchemaBot posts the refusal as a comment, and the plan
@@ -133,24 +152,61 @@ comment says the change was not applied. The comment lists up to ten freezes
 and counts the rest. The API answers `409`; see
 [read a refusal](#read-a-refusal).
 
+A pull request warns you sooner. When a freeze covers the change, the plan
+comment names it above the DDL, before anyone comments an apply, and its apply
+command already carries `--override "<why it can't wait>"`. Replace the
+placeholder with your reason: SchemaBot refuses a reason still in angle
+brackets, so a command pasted unedited never overrides a freeze. A freeze that
+is scheduled but has not started is named with when it starts, so you can
+apply, and let the change finish, before it does. The notice only informs: the
+apply checks the freezes again, and that check decides. If an apply is refused
+for an unsafe change first, the retry command it offers carries `--override`
+too.
+
+`schemabot plan` warns you the same way. Under the plan, it names the freezes
+in effect and those scheduled, and says to apply with `--override "<reason>"`
+if the change can't wait. A plan that apply refuses whatever its flags, such
+as one with a blocked change, names no freeze, as the plan comment does not. `schemabot apply` refused for an unsafe change names the freezes under its plan the same way. While one is in effect, the retry command it offers carries `--override` too: your reason if the command gave one, or the placeholder to replace. So `--allow-unsafe` is not followed by a freeze refusal you could not see coming. The response to `POST /api/plan` carries them in
+`freezes`, in effect first, each with `in_effect`.
+
 You have two choices:
 
 1. **Wait for the freeze to end**, then run the same command again. This is the right choice for almost every change. `schemabot freeze show <freeze-id>` says when it ends.
-2. **Ask for an override** if the change can't wait, such as a hotfix. See below.
+2. **Override the freeze** if the change can't wait, such as a hotfix. See below.
 
 When SchemaBot cannot check the freezes, it starts nothing and says to try
 again. That is a passing storage problem, not a freeze.
 
 ## Ask for an override
 
-An override lets one change through the freezes that refused it. It takes two
-people: the person who asks, and a freeze approver who is someone else.
+An override lets one change through the freezes that refused it. Run the
+same command with `--override "<reason>"`. The reason says why this one change
+can't wait. It is at most 500 characters and stays on the record, so be
+specific.
+
+What happens next depends on the server's
+[override policy](#choose-the-override-policy):
+
+- **`reason`, the default:** the change runs at once. SchemaBot stores the override, approved by you on your reason, and the apply's log says the change was admitted on it. The reason covers that one command and the work it starts, nothing more. Any later command the freeze holds, a retry of the same change included, needs its own `--override`, like a deploy override.
+- **`approval`:** it takes two people, the person who asks and a freeze approver who is someone else. SchemaBot still refuses the change, records a request, and the approver approves it. Then you run the command again. The rest of this section shows that flow.
+
+On a pull request, the refusal comment says which policy applies: "Go ahead with a reason" for `reason`, "Ask for an override" with the approver teams for `approval`.
 
 ### From the CLI
 
-Run the same command with `--override "<reason>"`. The reason says why this
-one change can't wait. It is at most 500 characters, and the approver reads it,
-so be specific. SchemaBot still refuses the change, and records the request:
+Under the default policy the command with `--override "<reason>"` runs, and
+its output names the override that let it through:
+
+```console
+$ schemabot apply -s schema -e production --override "Hotfix: checkout needs the gift_note column"
+...
+Apply started: apply-2f6b0c91d4e8a357
+❄️ production is frozen; override ovr-5a9e17c3b2d04f68 let this change through. See it with 'schemabot freeze override ovr-5a9e17c3b2d04f68'.
+```
+
+With `--output json --no-watch` the output carries the request ID in
+`freeze_override`. Under `approval`, SchemaBot still refuses the change and
+records the request. The approver reads the reason:
 
 ```console
 $ schemabot apply -s schema -e production --override "Hotfix: checkout needs the gift_note column"
@@ -193,7 +249,7 @@ refused, because nobody could tell who asked.
 
 ### From a pull request
 
-![The PR author asks for an override, the freeze refuses the apply and records the request, a second person approves it, and the next apply runs and the PR merges](../assets/pr-freeze-demo.gif)
+![The freeze refuses the apply, the PR author comments the same command with an override reason, and the apply runs at once and the PR merges](../assets/pr-freeze-reason-demo.gif)
 
 Comment the command with the flag:
 
@@ -201,8 +257,9 @@ Comment the command with the flag:
 schemabot apply -e production --override "Hotfix: checkout needs the gift_note column"
 ```
 
-The same flag works on `apply-confirm`, `start` and `cutover`. SchemaBot
-records the request for you and the PR author, and its comment names the
+The same flag works on `apply-confirm`, `start` and `cutover`. Under the
+default policy the command runs. Under `approval`, SchemaBot records the
+request for you and the PR author, and its comment names the
 request and the teams that may approve it. An approver comments on the same
 pull request with the approve command from that comment. On a repository that
 several SchemaBot deployments serve, that command already includes the right
@@ -215,7 +272,11 @@ schemabot freeze approve ovr-8c41d2e9a7f03b56
 SchemaBot replies with who approved which change. Then comment the original
 command again.
 
-### What an approval covers
+![Under the approval policy, the PR author asks for an override, the freeze refuses the apply and records the request, a second person approves it, and the next apply runs and the PR merges](../assets/pr-freeze-demo.gif)
+
+### What an approved override covers
+
+Under `approval`, an approved request covers:
 
 - **One change:** the action (`apply`, `start` or `cutover`) and what it acts on. For an apply, that is the schema each member is asked to reach, not the plan, because running the command again plans afresh. A different schema for the same database needs its own request.
 - **One person:** the requester. Anyone else whose change the freeze holds asks for their own.
@@ -224,6 +285,9 @@ command again.
 
 Asking again while your request waits for approval keeps the first request
 and its first reason, and the refusal says so.
+
+Under `reason` none of this carries over: each command the freeze holds
+gives its own reason.
 
 ## Use the API
 
@@ -236,7 +300,7 @@ request body. A caller it could not verify is recorded as `unverified`.
 | Call | Does | Success |
 |---|---|---|
 | `POST /api/freezes` | Set or schedule a freeze | `201` with the freeze |
-| `GET /api/freezes?environment=&recent=` | List freezes `in_effect`, `scheduled` and `recent` (`recent` is 1 to 200, default 20) | `200` |
+| `GET /api/freezes?environment=&recent=` | List freezes `in_effect`, `scheduled` and `recent`, the ones that have ended (`recent` is 1 to 200, default 20) | `200` |
 | `GET /api/freezes/{id}` | Read one freeze | `200` with the freeze |
 | `POST /api/freezes/{id}/lift` | Lift a freeze early, or cancel a scheduled one | `200` with the lifted freeze |
 | `GET /api/freezes/overrides/{id}` | Read an override request | `200` with the request |
@@ -294,7 +358,8 @@ The response has `"in_effect": false` until the freeze starts.
 
 `GET /api/freezes?environment=production` returns three arrays of freeze
 objects: `in_effect`, oldest start first; `scheduled`, soonest first; and
-`recent`, newest first, which also includes the ones in the other two. To see
+`recent`, the freezes that have ended (lifted, cancelled, or past their end),
+newest first. Each freeze is in one array only. To see
 what holds production now:
 
 ```console
@@ -441,7 +506,7 @@ Every error has the standard body, `{"error": "...", "error_code": "..."}`.
 
 | Status | When |
 |---|---|
-| `400` (`invalid_request`) | A missing `environment` or `reason`, an unknown field, a bad time, a planned freeze with no end, an end in the past, or an override reason over 500 characters. |
+| `400` (`invalid_request`) | A missing `environment` or `reason`, an unknown field, a bad time, a planned freeze with no end, an end in the past, or an override reason that is over 500 characters or still a `<…>` placeholder. |
 | `403` | Setting or lifting a freeze without freeze write access; approving an override without being a freeze approver (`write_groups` alone is not enough); asking for or approving an override as an unverified caller; or approving your own request. |
 | `404` (`not_found`) | No freeze or override request with that ID. |
 | `409` | `change_gate_refused`, or a lift of a freeze already lifted or ended, or an approval of a request already approved, expired, or asked for on a pull request. |
@@ -514,7 +579,7 @@ freeze that stopped an apply. Once that freeze ends, a plain
 
 Three rules hold everywhere:
 
-- **Nobody approves their own request.** An override always takes two people.
+- **Nobody approves their own request.** Under the default [`reason` policy](#choose-the-override-policy) nobody approves: the requester's recorded reason admits the change. Under `approval` an override always takes two people.
 - **Write access does not approve.** `write_groups` may set and lift freezes, but only a freeze approver may approve an override.
 - **Approve where it was asked.** A request asked for on a pull request is approved on that pull request, and a request asked for on the CLI or API is approved there. SchemaBot refuses an approval from the other side and says where to go.
 
@@ -532,29 +597,9 @@ carries these rules, and [working with AI agents](ai-agents.md) explains why.
 | Tell the user a change is frozen, by whom, why, and until when | Ask for an override with `--override`, in any environment |
 | Wait and check again, or suggest waiting | Approve an override, on the CLI, the API or a pull request |
 
-Recognize a refusal by its signal, not its wording:
-
-- **CLI:** exit code 1 with the `❄️ <environment> is frozen` line, and nothing started.
-- **API:** `409` with `error_code: "change_gate_refused"`. Read `blockers` for the freezes.
-- **Pull request:** a comment whose heading starts with `❄️` and contains `Blocked by`: `Blocked by a Freeze` for one freeze, `Blocked by Freezes` for several. The plan comment also says the change was not applied.
-
-When a freeze refuses a change, the agent:
-
-1. Stops. It does not retry in a loop, rewrite the change, or try another environment, deployment or credential to get past the freeze.
-2. Tells the user which freeze holds the change, its reason, and when it ends.
-3. Hands over the exact `--override` command if the user says the change can't wait. The override reason is recorded as the user's, so the user writes it and runs it.
-
-`change_gate_unavailable` is different: it is a retryable storage problem.
-Retry it with backoff, like any other `503`.
-
-You can copy this into your agent's instructions:
-
-> - If SchemaBot says an environment is frozen, stop. Tell me which freeze
->   holds the change, why, and when it ends.
-> - Do not ask for an override with `--override`, set or lift a freeze, or
->   approve an override request. Give me the exact command instead.
-> - You may run `schemabot freeze list` and `schemabot freeze show` to check
->   on a freeze.
+An agent with the [SchemaBot agent skill](ai-agents.md#install-the-agent-skill)
+follows these rules. Its [freezes](../skills/schemabot/references/refusals-and-failures.md#freezes) reference has the signals
+of a refusal and what the agent does next.
 
 ## Configure who may freeze and approve
 
@@ -578,3 +623,34 @@ from a pull request, and the refusal says so.
 
 See [freeze groups](configuration.md#freeze-groups-forward-auth) for every
 rule, and [GitHub App setup](github-app-setup.md) for the permission.
+
+### Choose the override policy
+
+`freeze.override_policy` decides what `--override "<reason>"` does when a
+freeze refuses a change:
+
+| Policy | What `--override` does |
+|---|---|
+| `reason` (the default) | Admits the change at once on the requester's reason, with no approver, like an audited deploy override. |
+| `approval` | Records a request that a freeze approver other than the requester and the PR author must approve. The requester then runs the command again. |
+
+The default treats a freeze as a pause that people honor: it stops changes
+until someone decides theirs can't wait and says why. The reason is still
+required and still audited. SchemaBot stores the override approved by its
+requester, with the reason, and the apply's log says the change was admitted
+on the requester's reason. The reason admits only the command that gave it:
+a retry, or a later `start` or `cutover`, gives its own. A caller SchemaBot
+can't verify gets no override under either policy.
+
+Set `approval` when every exception needs a second person:
+
+```yaml
+freeze:
+  override_policy: approval
+  groups: [release-managers]
+  github_teams: [acme/release-managers]
+```
+
+Under `approval`, approving from a pull request needs `freeze.github_teams`,
+and approving on the CLI or API needs `freeze.groups`. With neither, nobody
+can approve, and the only way past a freeze is to lift it.

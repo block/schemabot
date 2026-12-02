@@ -17,7 +17,7 @@ import (
 
 // planColumns lists all columns for SELECT queries.
 const planColumns = `id, plan_identifier, database_name, database_type,
-	deployment, target, repository, pull_request, schema_path, environment, schema_files, plan_data, head_sha, primary_plan_identifier, direct_execution, narrowed_to, created_at`
+	deployment, target, repository, pull_request, schema_path, environment, schema_files, plan_data, head_sha, primary_plan_identifier, direct_execution, narrowed_to, posting_at, shown_at, created_at`
 
 // planListColumns matches planColumns except schema_files, which is replaced
 // by a NULL placeholder so the scan shape stays identical. schema_files holds
@@ -25,13 +25,14 @@ const planColumns = `id, plan_identifier, database_name, database_type,
 // listings never need it, so List leaves SchemaFiles unhydrated rather than
 // transferring megabytes per page.
 const planListColumns = `id, plan_identifier, database_name, database_type,
-	deployment, target, repository, pull_request, schema_path, environment, NULL AS schema_files, plan_data, head_sha, primary_plan_identifier, direct_execution, narrowed_to, created_at`
+	deployment, target, repository, pull_request, schema_path, environment, NULL AS schema_files, plan_data, head_sha, primary_plan_identifier, direct_execution, narrowed_to, posting_at, shown_at, created_at`
 
 // planStore implements storage.PlanStore using MySQL.
 type planStore struct {
 	db         *rebindDB
 	identity   identityInserter
 	classifier ErrorClassifier
+	dialect    Dialect
 }
 
 // Create stores a new plan and returns its ID.
@@ -88,6 +89,45 @@ func (s *planStore) UpdateRoute(ctx context.Context, planIdentifier, deployment,
 	}
 	if stored != narrowedTo {
 		return fmt.Errorf("update route of plan %s: the stored plan records narrowing %q, not %q, and was left unchanged", planIdentifier, stored, narrowedTo)
+	}
+	return nil
+}
+
+// MarkPosting stamps posting_at on the plans a PR comment is about to render,
+// before the comment is posted. A plan already shown keeps its record, so
+// posting_at orders the plans by when the PR first showed each one.
+func (s *planStore) MarkPosting(ctx context.Context, planIdentifiers []string) error {
+	return s.stampUnshownPlans(ctx, planIdentifiers, "posting_at = "+s.dialect.CurrentTimestamp(TimestampPrecisionMicrosecond), "posting")
+}
+
+// ClearPosting removes posting_at from the plans whose comment failed to post.
+// A plan already shown keeps its record.
+func (s *planStore) ClearPosting(ctx context.Context, planIdentifiers []string) error {
+	return s.stampUnshownPlans(ctx, planIdentifiers, "posting_at = NULL", "not posting")
+}
+
+// MarkShown stamps shown_at on the plans whose PR comment posted. Only an
+// unstamped row is written, so a plan keeps the time it was first shown.
+func (s *planStore) MarkShown(ctx context.Context, planIdentifiers []string) error {
+	return s.stampUnshownPlans(ctx, planIdentifiers, "shown_at = "+s.dialect.CurrentTimestamp(TimestampPrecisionDefault), "shown")
+}
+
+// stampUnshownPlans applies assignment to each of the plans not yet shown.
+// marked names the record in the error.
+func (s *planStore) stampUnshownPlans(ctx context.Context, planIdentifiers []string, assignment, marked string) error {
+	if len(planIdentifiers) == 0 {
+		return nil
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?, ", len(planIdentifiers)), ", ")
+	args := make([]any, len(planIdentifiers))
+	for i, id := range planIdentifiers {
+		args[i] = id
+	}
+	if _, err := s.db.ExecContext(ctx, `
+		UPDATE plans SET `+assignment+`
+		WHERE shown_at IS NULL AND plan_identifier IN (`+placeholders+`)
+	`, args...); err != nil {
+		return fmt.Errorf("mark plans %v %s: %w", planIdentifiers, marked, err)
 	}
 	return nil
 }
@@ -161,14 +201,18 @@ func (s *planStore) GetByPR(ctx context.Context, repo string, pr int) ([]*storag
 		SELECT `+planColumns+`
 		FROM plans
 		WHERE repository = ? AND pull_request = ?
-		ORDER BY created_at DESC, id DESC
 	`, repo, pr)
 	if err != nil {
 		return nil, fmt.Errorf("query plans for %s#%d: %w", repo, pr, err)
 	}
 	defer utils.CloseAndLog(rows)
 
-	return scanPlans(rows)
+	plans, err := scanPlans(rows)
+	if err != nil {
+		return nil, fmt.Errorf("scan plans for %s#%d: %w", repo, pr, err)
+	}
+	sortPlansNewestFirst(plans)
+	return plans, nil
 }
 
 // List returns plans matching opts, newest first, with SchemaFiles left
@@ -177,6 +221,13 @@ func (s *planStore) GetByPR(ctx context.Context, repo string, pr int) ([]*storag
 // Ordering is (created_at DESC, id DESC) for the same reason as GetByPR:
 // plans.created_at is datetime (second precision), so the id tiebreaker keeps
 // same-second plans in a deterministic newest-first order.
+//
+// The database never sorts whole plan rows. A row carries its full plan_data,
+// and the plan of a database with many shards can on its own exceed the
+// server's sort buffer, which fails the query (MySQL error 1038) for every
+// listing that reaches that row. So a page is chosen by sorting only
+// (created_at, id), its rows are read by id in the same statement, and the
+// rows are ordered here after the read.
 func (s *planStore) List(ctx context.Context, opts storage.ListPlansOptions) ([]*storage.Plan, error) {
 	opts.Database = storage.CanonicalKey(opts.Database)
 	opts.Environment = storage.CanonicalKey(opts.Environment)
@@ -227,13 +278,17 @@ func (s *planStore) List(ctx context.Context, opts storage.ListPlansOptions) ([]
 		args = append(args, after.CreatedAt, after.CreatedAt, after.ID)
 	}
 
-	query := "SELECT " + planListColumns + " FROM plans"
+	filter := ""
 	if len(where) > 0 {
-		query += " WHERE " + strings.Join(where, " AND ")
+		filter = " WHERE " + strings.Join(where, " AND ")
 	}
-	query += " ORDER BY created_at DESC, id DESC"
+	query := "SELECT " + planListColumns + " FROM plans" + filter
 	if opts.Limit > 0 {
-		query += " LIMIT ?"
+		// The page's ids come from a derived table because MySQL does not
+		// accept LIMIT directly inside an IN subquery.
+		query = "SELECT " + planListColumns + " FROM plans WHERE id IN (" +
+			"SELECT id FROM (SELECT id FROM plans" + filter +
+			" ORDER BY created_at DESC, id DESC LIMIT ?) AS page)"
 		args = append(args, opts.Limit)
 	}
 
@@ -243,7 +298,24 @@ func (s *planStore) List(ctx context.Context, opts storage.ListPlansOptions) ([]
 	}
 	defer utils.CloseAndLog(rows)
 
-	return scanPlans(rows)
+	plans, err := scanPlans(rows)
+	if err != nil {
+		return nil, fmt.Errorf("scan plans for database %q environment %q: %w", opts.Database, opts.Environment, err)
+	}
+	sortPlansNewestFirst(plans)
+	return plans, nil
+}
+
+// sortPlansNewestFirst orders plans by (created_at DESC, id DESC), the order
+// every plan listing returns. Plan queries sort here rather than in SQL so the
+// database never has to sort rows that carry a plan's full data.
+func sortPlansNewestFirst(plans []*storage.Plan) {
+	sort.Slice(plans, func(i, j int) bool {
+		if !plans[i].CreatedAt.Equal(plans[j].CreatedAt) {
+			return plans[i].CreatedAt.After(plans[j].CreatedAt)
+		}
+		return plans[i].ID > plans[j].ID
+	})
 }
 
 // Delete removes a plan by ID.
@@ -297,6 +369,7 @@ func scanPlanInto(s scanner) (*storage.Plan, error) {
 	var schemaFilesJSON []byte
 	var planDataJSON []byte
 	var directExecutionJSON []byte
+	var postingAt, shownAt sql.NullTime
 
 	err := s.Scan(
 		&plan.ID,
@@ -315,6 +388,8 @@ func scanPlanInto(s scanner) (*storage.Plan, error) {
 		&plan.PrimaryPlanIdentifier,
 		&directExecutionJSON,
 		&plan.NarrowedTo,
+		&postingAt,
+		&shownAt,
 		&plan.CreatedAt,
 	)
 	if err != nil {
@@ -343,6 +418,13 @@ func scanPlanInto(s scanner) (*storage.Plan, error) {
 		if err := json.Unmarshal(directExecutionJSON, &plan.DirectExecution); err != nil {
 			return nil, fmt.Errorf("unmarshal plan direct execution policy: %w", err)
 		}
+	}
+
+	if postingAt.Valid {
+		plan.PostingAt = &postingAt.Time
+	}
+	if shownAt.Valid {
+		plan.ShownAt = &shownAt.Time
 	}
 
 	return &plan, nil
@@ -389,6 +471,7 @@ func namespacesWithShardPlans(plan *storage.Plan) map[string]*storage.NamespaceP
 			Metadata:              nsData.Metadata,
 			IgnoreTables:          nsData.IgnoreTables,
 			DropTables:            nsData.DropTables,
+			RollbackBlockers:      nsData.RollbackBlockers,
 			Finalize:              nsData.Finalize,
 		}
 	}

@@ -87,7 +87,7 @@ func TestExecuteReleaseForApply(t *testing.T) {
 		control := &releaseTestControlStore{}
 		svc := newReleaseTestService(pauseRolloutOps(), control)
 
-		resp, httpStatus, err := svc.executeReleaseForApply(t.Context(), pausedApply(), "alice")
+		resp, httpStatus, err := svc.executeReleaseForApply(t.Context(), pausedApply(), "alice", "")
 		require.NoError(t, err)
 		assert.True(t, resp.Accepted)
 		assert.Empty(t, resp.Status)
@@ -103,7 +103,7 @@ func TestExecuteReleaseForApply(t *testing.T) {
 		}}
 		svc := newReleaseTestService(pauseRolloutOps(), control)
 
-		resp, httpStatus, err := svc.executeReleaseForApply(t.Context(), pausedApply(), "alice")
+		resp, httpStatus, err := svc.executeReleaseForApply(t.Context(), pausedApply(), "alice", "")
 		require.NoError(t, err)
 		assert.True(t, resp.Accepted)
 		assert.Equal(t, releaseResponseStatusAlreadyRequested, resp.Status)
@@ -117,7 +117,7 @@ func TestExecuteReleaseForApply(t *testing.T) {
 		}}
 		svc := newReleaseTestService(pauseRolloutOps(), control)
 
-		resp, httpStatus, err := svc.executeReleaseForApply(t.Context(), pausedApply(), "bob")
+		resp, httpStatus, err := svc.executeReleaseForApply(t.Context(), pausedApply(), "bob", "")
 		require.NoError(t, err)
 		assert.True(t, resp.Accepted)
 		assert.Equal(t, releaseResponseStatusAlreadyRequested, resp.Status)
@@ -131,7 +131,7 @@ func TestExecuteReleaseForApply(t *testing.T) {
 		}}
 		svc := newReleaseTestService(pauseRolloutOps(), control)
 
-		resp, httpStatus, err := svc.executeReleaseForApply(t.Context(), pausedApply(), "alice")
+		resp, httpStatus, err := svc.executeReleaseForApply(t.Context(), pausedApply(), "alice", "")
 		require.NoError(t, err)
 		assert.True(t, resp.Accepted)
 		assert.Empty(t, resp.Status, "a failed release does not latch, so a retry is a fresh request")
@@ -143,7 +143,7 @@ func TestExecuteReleaseForApply(t *testing.T) {
 		control := &releaseTestControlStore{requestPendingRace: true}
 		svc := newReleaseTestService(pauseRolloutOps(), control)
 
-		resp, httpStatus, err := svc.executeReleaseForApply(t.Context(), pausedApply(), "alice")
+		resp, httpStatus, err := svc.executeReleaseForApply(t.Context(), pausedApply(), "alice", "")
 		require.NoError(t, err)
 		assert.True(t, resp.Accepted)
 		assert.Equal(t, releaseResponseStatusAlreadyRequested, resp.Status)
@@ -157,7 +157,7 @@ func TestExecuteReleaseForApply(t *testing.T) {
 		apply := pausedApply()
 		apply.State = state.Apply.Running
 
-		_, _, err := svc.executeReleaseForApply(t.Context(), apply, "alice")
+		_, _, err := svc.executeReleaseForApply(t.Context(), apply, "alice", "")
 		require.Error(t, err)
 		assert.Equal(t, http.StatusConflict, ControlOperationHTTPStatus(err))
 		assert.Empty(t, control.requested)
@@ -170,7 +170,7 @@ func TestExecuteReleaseForApply(t *testing.T) {
 		}
 		svc := newReleaseTestService(ops, control)
 
-		_, _, err := svc.executeReleaseForApply(t.Context(), pausedApply(), "alice")
+		_, _, err := svc.executeReleaseForApply(t.Context(), pausedApply(), "alice", "")
 		require.Error(t, err)
 		assert.Equal(t, http.StatusConflict, ControlOperationHTTPStatus(err))
 		assert.Empty(t, control.requested)
@@ -182,7 +182,7 @@ func TestExecuteReleaseForApply(t *testing.T) {
 		apply := pausedApply()
 		apply.State = state.Apply.Failed
 
-		_, _, err := svc.executeReleaseForApply(t.Context(), apply, "alice")
+		_, _, err := svc.executeReleaseForApply(t.Context(), apply, "alice", "")
 		require.Error(t, err)
 		assert.Equal(t, http.StatusConflict, ControlOperationHTTPStatus(err))
 		assert.Empty(t, control.requested)
@@ -194,7 +194,7 @@ func TestExecuteReleaseForApply(t *testing.T) {
 		}}
 		svc := newReleaseTestService(pauseRolloutOps(), control)
 
-		_, _, err := svc.executeReleaseForApply(t.Context(), pausedApply(), "alice")
+		_, _, err := svc.executeReleaseForApply(t.Context(), pausedApply(), "alice", "")
 		require.Error(t, err)
 		assert.Equal(t, http.StatusConflict, ControlOperationHTTPStatus(err))
 		assert.Empty(t, control.requested, "a pending stop blocks the release latch")

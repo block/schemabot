@@ -246,11 +246,23 @@ type APIError struct {
 	ErrorCode string // Error code from API response (e.g., "not_found", "storage_error")
 	Message   string
 
-	// Blockers and OverrideRequest are set on a change_gate_refused answer:
-	// what refused the change, and the override request SchemaBot recorded for
-	// the caller, if any.
-	Blockers        []apitypes.ChangeGateBlocker
-	OverrideRequest *apitypes.FreezeOverrideRequest
+	// Blockers, OverrideRequest and OverrideOnReason are set on a
+	// change_gate_refused answer: what refused the change, the override
+	// request SchemaBot recorded for the caller, if any, and whether a repeat
+	// with an override reason runs with no approver.
+	Blockers         []apitypes.ChangeGateBlocker
+	OverrideRequest  *apitypes.FreezeOverrideRequest
+	OverrideOnReason bool
+
+	// LockHolder is set on a lock_in_use answer: the apply that kept the
+	// lock.
+	LockHolder *apitypes.LockHolder
+
+	// Problems and ProblemsOmitted are set on a schema_refused answer: the
+	// statements in the schema files the refusal names, and how many more it
+	// names without listing them.
+	Problems        []apitypes.PlanProblem
+	ProblemsOmitted int
 
 	// RetryAfterSeconds is the delay the server asked the client to wait, set
 	// only on responses that advertise one. Read it through RetryAfter rather
@@ -533,6 +545,10 @@ func parseAPIError(resp *http.Response, body []byte) *APIError {
 		apiErr.RetryAfterSeconds = errResp.RetryAfterSeconds
 		apiErr.Blockers = errResp.Blockers
 		apiErr.OverrideRequest = errResp.OverrideRequest
+		apiErr.OverrideOnReason = errResp.OverrideOnReason
+		apiErr.LockHolder = errResp.LockHolder
+		apiErr.Problems = errResp.Problems
+		apiErr.ProblemsOmitted = errResp.ProblemsOmitted
 	}
 	return apiErr
 }
@@ -653,6 +669,36 @@ func ServerMayHaveActed(err error) bool {
 		return readErr.effect().changes
 	}
 	return false
+}
+
+// WithoutCheckAdvice returns err with the line that tells the operator to
+// check what the server did with the failed request removed from its message.
+// A command that has already looked and told the operator what it found uses
+// it, so the error does not ask for a check the output has just answered. The
+// returned error still wraps err, so ServerMayHaveActed and errors.Is see
+// through it.
+func WithoutCheckAdvice(err error) error {
+	return checkedRequestError{err: err}
+}
+
+type checkedRequestError struct{ err error }
+
+func (e checkedRequestError) Error() string {
+	msg := e.err.Error()
+	var warning string
+	if connErr, ok := errors.AsType[*ConnectionError](e.err); ok {
+		warning = connErr.effect().warning()
+	} else if readErr, ok := errors.AsType[*ResponseReadError](e.err); ok {
+		warning = readErr.effect().warning()
+	}
+	if warning == "" {
+		return msg
+	}
+	return strings.Replace(msg, "\n"+warning, "", 1)
+}
+
+func (e checkedRequestError) Unwrap() error {
+	return e.err
 }
 
 // requestEffect says what a failed request may have left behind on the

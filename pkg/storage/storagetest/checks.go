@@ -200,7 +200,7 @@ func TestChecks(t *testing.T, h Harness) {
 			Repository: "org/repo", PullRequest: 123, HeadSHA: "new-sha",
 			Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "ownership_db",
 			HasChanges: false, Status: "completed", Conclusion: "success",
-		}, storage.PlanDriftClean)
+		}, storage.PlanDriftClean, storage.UnorderedPlan)
 		require.NoError(t, err)
 		assert.False(t, planStored, "a write the ownership guard refuses must report that it did not land")
 
@@ -244,13 +244,13 @@ func TestChecks(t *testing.T, h Harness) {
 		key.HasChanges = false
 		key.Status = "completed"
 		key.Conclusion = "success"
-		planStored, err := store.Checks().UpsertPlanResult(ctx, key, storage.PlanDriftClean)
+		planStored, err := store.Checks().UpsertPlanResult(ctx, key, storage.PlanDriftClean, storage.UnorderedPlan)
 		require.NoError(t, err)
 		assert.True(t, planStored)
 
 		// Rewriting the row with the values it already holds changes no columns.
 		// The write still landed, and must not be reported as a refusal.
-		planStored, err = store.Checks().UpsertPlanResult(ctx, key, storage.PlanDriftClean)
+		planStored, err = store.Checks().UpsertPlanResult(ctx, key, storage.PlanDriftClean, storage.UnorderedPlan)
 		require.NoError(t, err)
 		assert.True(t, planStored, "a repeated plan write that changes nothing still landed")
 
@@ -261,6 +261,57 @@ func TestChecks(t *testing.T, h Harness) {
 		assert.Equal(t, "completed", stored.Status)
 		assert.Equal(t, "success", stored.Conclusion)
 		assert.Zero(t, stored.ApplyID)
+	})
+
+	// Two plans for the same head race: one read the schema before an apply
+	// on the target completed, the other after. Whichever order they land in,
+	// the newer plan's result stays, and a block with no plan behind it
+	// always lands without lowering the marker.
+	t.Run("UpsertPlanResultOrdering", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+
+		plan := func(conclusion string) *storage.Check {
+			return &storage.Check{
+				Repository: "org/repo", PullRequest: 321, HeadSHA: "head",
+				Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "ordered_db",
+				HasChanges: true, Status: "completed", Conclusion: conclusion,
+			}
+		}
+		get := func() *storage.Check {
+			stored, err := store.Checks().Get(ctx, "org/repo", 321, "staging", storage.DatabaseTypeMySQL, "ordered_db")
+			require.NoError(t, err)
+			require.NotNil(t, stored)
+			return stored
+		}
+
+		stored, err := store.Checks().UpsertPlanResult(ctx, plan("success"), storage.PlanDriftClean, storage.OrderedPlan(7))
+		require.NoError(t, err)
+		require.True(t, stored)
+		assert.Equal(t, int64(7), get().PlannedThroughRequestID, "an insert records the plan's position")
+
+		stored, err = store.Checks().UpsertPlanResult(ctx, plan("neutral"), storage.PlanDriftClean, storage.OrderedPlan(5))
+		require.ErrorIs(t, err, storage.ErrCheckPlannedThroughNewerRequest)
+		assert.False(t, stored)
+		assert.Equal(t, "success", get().Conclusion, "the older plan does not replace the newer result")
+		assert.Equal(t, int64(7), get().PlannedThroughRequestID)
+
+		stored, err = store.Checks().UpsertPlanResult(ctx, plan("neutral"), storage.PlanDriftClean, storage.OrderedPlan(7))
+		require.NoError(t, err)
+		require.True(t, stored, "a plan through the same request lands")
+		assert.Equal(t, "neutral", get().Conclusion)
+
+		stored, err = store.Checks().UpsertPlanResult(ctx, plan("success"), storage.PlanDriftClean, storage.OrderedPlan(9))
+		require.NoError(t, err)
+		require.True(t, stored)
+		assert.Equal(t, int64(9), get().PlannedThroughRequestID, "a newer plan raises the marker")
+
+		stored, err = store.Checks().UpsertPlanResult(ctx, plan("action_required"), storage.PlanDriftClean, storage.UnorderedPlan)
+		require.NoError(t, err)
+		require.True(t, stored, "an unordered block always lands")
+		got := get()
+		assert.Equal(t, "action_required", got.Conclusion)
+		assert.Equal(t, int64(9), got.PlannedThroughRequestID, "an unordered write keeps the marker")
 	})
 
 	t.Run("RecoverApplyOwnedCheckWithNoOpPlan", func(t *testing.T) {
@@ -282,11 +333,11 @@ func TestChecks(t *testing.T, h Harness) {
 		}
 		// The ownership guard refuses this write — which is what the explicit
 		// recovery path below exists to resolve for a no-op plan on the same head.
-		planStored, err := store.Checks().UpsertPlanResult(ctx, noOp, storage.PlanDriftClean)
+		planStored, err := store.Checks().UpsertPlanResult(ctx, noOp, storage.PlanDriftClean, storage.UnorderedPlan)
 		require.NoError(t, err)
 		require.False(t, planStored)
 
-		recovered, err := store.Checks().RecoverApplyOwnedCheckWithNoOpPlan(ctx, noOp)
+		recovered, err := store.Checks().RecoverApplyOwnedCheckWithNoOpPlan(ctx, noOp, storage.UnorderedPlan)
 		require.NoError(t, err)
 		require.True(t, recovered)
 
@@ -298,6 +349,56 @@ func TestChecks(t *testing.T, h Harness) {
 		assert.False(t, stored.HasChanges)
 		assert.Zero(t, stored.ApplyID)
 		assert.Empty(t, stored.BlockingReason)
+	})
+
+	// A no-op plan that read the schema before a newer apply on the target
+	// completed cannot prove the target matches, so it does not release the
+	// apply's row. A plan at or past the row's position does, and the row
+	// takes that position.
+	t.Run("RecoverApplyOwnedCheckWithNoOpPlanOrdering", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+
+		lock := CreateLock(t, store, "recovery_order_db", storage.DatabaseTypeMySQL)
+		apply := CreateApplyWithStateAndEnv(t, store, lock, "apply-noop-order", 703, state.Apply.Running, "staging")
+		planned, err := store.Checks().UpsertPlanResult(ctx, &storage.Check{
+			Repository: "org/repo", PullRequest: 124, HeadSHA: "same-sha",
+			Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "recovery_order_db",
+			HasChanges: true, Status: "completed", Conclusion: "success",
+		}, storage.PlanDriftClean, storage.OrderedPlan(20))
+		require.NoError(t, err)
+		require.True(t, planned)
+		require.NoError(t, store.Checks().Upsert(ctx, &storage.Check{
+			Repository: "org/repo", PullRequest: 124, HeadSHA: "same-sha",
+			Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "recovery_order_db",
+			ApplyID: apply.ID, HasChanges: true, Status: "in_progress", BlockingReason: "schema_change_running",
+		}))
+		get := func() *storage.Check {
+			stored, err := store.Checks().Get(ctx, "org/repo", 124, "staging", storage.DatabaseTypeMySQL, "recovery_order_db")
+			require.NoError(t, err)
+			require.NotNil(t, stored)
+			return stored
+		}
+		require.Equal(t, int64(20), get().PlannedThroughRequestID, "the seed records the row's position")
+
+		noOp := &storage.Check{
+			Repository: "org/repo", PullRequest: 124, HeadSHA: "same-sha",
+			Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "recovery_order_db",
+			HasChanges: false, Status: "completed", Conclusion: "success",
+		}
+		recovered, err := store.Checks().RecoverApplyOwnedCheckWithNoOpPlan(ctx, noOp, storage.OrderedPlan(19))
+		require.NoError(t, err)
+		assert.False(t, recovered, "an older plan does not release the apply's row")
+		assert.Equal(t, "in_progress", get().Status)
+		assert.Equal(t, apply.ID, get().ApplyID)
+
+		recovered, err = store.Checks().RecoverApplyOwnedCheckWithNoOpPlan(ctx, noOp, storage.OrderedPlan(25))
+		require.NoError(t, err)
+		require.True(t, recovered)
+		got := get()
+		assert.Equal(t, "success", got.Conclusion)
+		assert.Zero(t, got.ApplyID)
+		assert.Equal(t, int64(25), got.PlannedThroughRequestID, "recovery records the plan's position")
 	})
 
 	t.Run("RecoverApplyOwnedCheckRequiresNoOpSuccess", func(t *testing.T) {
@@ -325,7 +426,7 @@ func TestChecks(t *testing.T, h Harness) {
 			plan.Environment = "staging"
 			plan.DatabaseType = storage.DatabaseTypeMySQL
 			plan.DatabaseName = "recovery_guard_db"
-			recovered, err := store.Checks().RecoverApplyOwnedCheckWithNoOpPlan(ctx, plan)
+			recovered, err := store.Checks().RecoverApplyOwnedCheckWithNoOpPlan(ctx, plan, storage.UnorderedPlan)
 			require.NoError(t, err, name)
 			assert.False(t, recovered, name)
 		}
@@ -642,6 +743,7 @@ func TestChecks(t *testing.T, h Harness) {
 	// The rollout target counts describe the change summary, so every write
 	// that replaces the summary replaces them and every write that keeps the
 	// summary keeps them, including a write that keeps a preserved block.
+	// Settling a stale row clears the summary, so it clears the counts too.
 	t.Run("RolloutTargetsTravelWithChangeSummary", func(t *testing.T) {
 		ctx := t.Context()
 		store := h.NewStorage(t)
@@ -690,9 +792,9 @@ func TestChecks(t *testing.T, h Harness) {
 		require.NoError(t, err)
 		require.True(t, marked)
 		stored = get("rollout_db")
-		assert.Equal(t, replan.ChangeSummary, stored.ChangeSummary)
-		assert.Equal(t, 4, stored.RolloutTargets, "an update that keeps the summary keeps the counts")
-		assert.Equal(t, 1, stored.RolloutTargetsWithWork)
+		assert.Empty(t, stored.ChangeSummary, "settling a stale row writes its empty summary")
+		assert.Zero(t, stored.RolloutTargets, "settling a stale row clears the counts with its summary")
+		assert.Zero(t, stored.RolloutTargetsWithWork)
 
 		single := replan
 		single.HeadSHA = "sha-3"
@@ -719,6 +821,74 @@ func TestChecks(t *testing.T, h Harness) {
 		assert.Equal(t, "targets diverged at review time", stored.ChangeSummary)
 		assert.Zero(t, stored.RolloutTargets, "a preserved block keeps its summary and the counts that go with it")
 		assert.Zero(t, stored.RolloutTargetsWithWork)
+	})
+
+	// A plan's refusal describes its change summary, as the rollout counts do,
+	// so it is written and kept with the summary. A preserved block keeps the
+	// absence of one, so a later plan never marks a blocked row refused.
+	t.Run("PlanRefusedTravelsWithChangeSummary", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		get := func(database string) *storage.Check {
+			t.Helper()
+			stored, err := store.Checks().Get(ctx, "org/repo", 322, "production", storage.DatabaseTypePostgres, database)
+			require.NoError(t, err)
+			require.NotNil(t, stored)
+			return stored
+		}
+
+		plan := &storage.Check{
+			Repository: "org/repo", PullRequest: 322, HeadSHA: "sha-1",
+			Environment: "production", DatabaseType: storage.DatabaseTypePostgres, DatabaseName: "refused_db",
+			HasChanges: true, Status: "completed", Conclusion: "failure",
+			ChangeSummary: "1 index drop", PlanRefused: true,
+		}
+		requirePlanResultStored(t, ctx, store, plan, storage.PlanDriftClean)
+		assert.True(t, get("refused_db").PlanRefused, "the first plan's write records the refusal")
+
+		replan := *plan
+		replan.HeadSHA = "sha-2"
+		requirePlanResultStored(t, ctx, store, &replan, storage.PlanDriftClean)
+		assert.True(t, get("refused_db").PlanRefused, "a plan's write over an existing row records the refusal")
+
+		transition := replan
+		transition.ChangeSummary = ""
+		transition.PlanRefused = false
+		require.NoError(t, store.Checks().Upsert(ctx, &transition))
+		assert.True(t, get("refused_db").PlanRefused, "a write that keeps the summary keeps the refusal")
+
+		stale := transition
+		stale.HasChanges = false
+		stale.Conclusion = "success"
+		marked, err := store.Checks().MarkStalePlanSuccessful(ctx, &stale, stale.HeadSHA)
+		require.NoError(t, err)
+		require.True(t, marked)
+		assert.False(t, get("refused_db").PlanRefused, "settling a stale row clears the refusal with its summary")
+
+		errored := replan
+		errored.HeadSHA = "sha-3"
+		errored.ChangeSummary = "plan failed"
+		errored.PlanRefused = false
+		requirePlanResultStored(t, ctx, store, &errored, storage.PlanDriftClean)
+		assert.False(t, get("refused_db").PlanRefused, "a plan's write that is no refusal clears it")
+
+		refusedAgain := replan
+		refusedAgain.HeadSHA = "sha-4"
+		require.NoError(t, store.Checks().Upsert(ctx, &refusedAgain))
+		assert.True(t, get("refused_db").PlanRefused, "an upsert that carries a summary records its refusal")
+
+		blocked := &storage.Check{
+			Repository: "org/repo", PullRequest: 322, HeadSHA: "sha-1",
+			Environment: "production", DatabaseType: storage.DatabaseTypePostgres, DatabaseName: "refused_blocked_db",
+			HasChanges: true, Status: "completed", Conclusion: "failure",
+			BlockingReason: storage.ReviewTimeDeploymentDriftBlockingReason, ChangeSummary: "targets diverged at review time",
+		}
+		requirePlanResultStored(t, ctx, store, blocked, storage.PlanDriftBlocked)
+		notEvaluated := *plan
+		notEvaluated.DatabaseName = "refused_blocked_db"
+		notEvaluated.HeadSHA = "sha-2"
+		requirePlanResultStored(t, ctx, store, &notEvaluated, storage.PlanDriftNotEvaluated)
+		assert.False(t, get("refused_blocked_db").PlanRefused, "a preserved block keeps its summary and stays unrefused")
 	})
 
 	// A namespace placement refusal is a review-time block too: a write that did
@@ -842,15 +1012,30 @@ func TestChecks(t *testing.T, h Harness) {
 	t.Run("MarkStalePlanSuccessful", func(t *testing.T) {
 		ctx := t.Context()
 		store := h.NewStorage(t)
-		planOnly := &storage.Check{Repository: "org/repo", PullRequest: 123, HeadSHA: "old", Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "stale_db", HasChanges: true, Status: "completed", Conclusion: "action_required"}
+		planOnly := &storage.Check{Repository: "org/repo", PullRequest: 123, HeadSHA: "old", Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "stale_db", HasChanges: true, Status: "completed", Conclusion: "action_required",
+			ChangeSummary: "1 alter", RolloutTargets: 3, RolloutTargetsWithWork: 2, PlanRefused: true}
 		require.NoError(t, store.Checks().Upsert(ctx, planOnly))
 		success := *planOnly
 		success.HeadSHA = "new"
 		success.HasChanges = false
 		success.Conclusion = "success"
+		success.ChangeSummary = ""
+		success.RolloutTargets, success.RolloutTargetsWithWork = 0, 0
+		success.PlanRefused = false
 		marked, err := store.Checks().MarkStalePlanSuccessful(ctx, &success, planOnly.HeadSHA)
 		require.NoError(t, err)
 		assert.True(t, marked)
+		// The earlier head's plan no longer describes the row: an empty summary
+		// and zero counts are written as given, not kept from the old plan.
+		settled, err := store.Checks().Get(ctx, "org/repo", 123, "staging", storage.DatabaseTypeMySQL, "stale_db")
+		require.NoError(t, err)
+		require.NotNil(t, settled)
+		assert.Equal(t, "new", settled.HeadSHA)
+		assert.Equal(t, "success", settled.Conclusion)
+		assert.Empty(t, settled.ChangeSummary)
+		assert.Zero(t, settled.RolloutTargets)
+		assert.Zero(t, settled.RolloutTargetsWithWork)
+		assert.False(t, settled.PlanRefused)
 
 		lock := CreateLock(t, store, "guarded_stale_db", storage.DatabaseTypeMySQL)
 		apply := CreateApplyWithStateAndEnv(t, store, lock, "stale-guard", 710, state.Apply.Running, "staging")
@@ -1262,7 +1447,7 @@ func TestChecks(t *testing.T, h Harness) {
 					assert.True(t, stored.HasChanges)
 					stored.Conclusion = checkstate.ConclusionSuccess
 					stored.HasChanges = false
-					written, err := store.Checks().UpsertPlanResult(ctx, stored, storage.PlanDriftClean)
+					written, err := store.Checks().UpsertPlanResult(ctx, stored, storage.PlanDriftClean, storage.UnorderedPlan)
 					require.NoError(t, err)
 					require.True(t, written)
 					refreshed, err := store.Checks().Get(ctx, check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName)
@@ -1414,6 +1599,467 @@ func TestChecks(t *testing.T, h Harness) {
 		}
 	})
 
+	// The merge gate fan-out must find every change planning against a target
+	// across repositories — a CLI apply carries no repository, so the reverse
+	// index cannot be scoped to one. The lookup folds its arguments, so a
+	// caller holding a mixed-case spelling still finds the rows.
+	t.Run("GetByTargetSpansRepositories", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+
+		for _, c := range []struct {
+			repo string
+			pr   int
+			db   string
+		}{
+			{"org/repo-a", 1, "db_target"},
+			{"org/repo-b", 2, "db_target"},
+			{"org/repo-a", 3, "db_other"},
+		} {
+			require.NoError(t, store.Checks().Upsert(ctx, &storage.Check{
+				Repository:   c.repo,
+				PullRequest:  c.pr,
+				HeadSHA:      "sha",
+				Environment:  "staging",
+				DatabaseType: storage.DatabaseTypeMySQL,
+				DatabaseName: c.db,
+				Status:       "completed",
+				Conclusion:   "success",
+			}))
+		}
+
+		checks, err := store.Checks().GetByTarget(ctx, "Staging", "MySQL", "DB_Target", 0, 10)
+		require.NoError(t, err)
+		require.Len(t, checks, 2)
+		assert.Equal(t, "org/repo-a", checks[0].Repository)
+		assert.Equal(t, 1, checks[0].PullRequest)
+		assert.Equal(t, "org/repo-b", checks[1].Repository)
+		assert.Equal(t, 2, checks[1].PullRequest)
+	})
+
+	// A busy target keeps stored check state for every PR that ever planned
+	// against it, so the fan-out reads it in pages. Walking the pages by the
+	// last row's id visits every row once, in id order, and a short page ends
+	// the walk.
+	t.Run("GetByTargetPages", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+
+		for pr := 1; pr <= 5; pr++ {
+			require.NoError(t, store.Checks().Upsert(ctx, &storage.Check{
+				Repository:   "org/repo",
+				PullRequest:  pr,
+				HeadSHA:      "sha",
+				Environment:  "staging",
+				DatabaseType: storage.DatabaseTypeMySQL,
+				DatabaseName: "db_paged",
+				Status:       "completed",
+				Conclusion:   "success",
+			}))
+		}
+
+		var prs, pageSizes []int
+		var afterID int64
+		for {
+			page, err := store.Checks().GetByTarget(ctx, "staging", storage.DatabaseTypeMySQL, "db_paged", afterID, 2)
+			require.NoError(t, err)
+			pageSizes = append(pageSizes, len(page))
+			for _, check := range page {
+				assert.Greater(t, check.ID, afterID, "a page holds only rows after the previous page")
+				prs = append(prs, check.PullRequest)
+				afterID = check.ID
+			}
+			if len(page) < 2 {
+				break
+			}
+		}
+		assert.Equal(t, []int{1, 2, 3, 4, 5}, prs)
+		assert.Equal(t, []int{2, 2, 1}, pageSizes)
+
+		_, err := store.Checks().GetByTarget(ctx, "staging", storage.DatabaseTypeMySQL, "db_paged", 0, 0)
+		require.Error(t, err, "a page size of zero is refused rather than read as unbounded")
+	})
+
+	// After a merge gate re-plan fails, the stored check is failed closed —
+	// but only while the row still holds the head SHA the processor read (a
+	// racing synchronize that stored a newer head wins) and never while an
+	// in-progress apply owns the row (the started apply's lifecycle stays
+	// authoritative).
+	t.Run("MarkBlockedForFailedRefresh", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+
+		seed := func(pr int, headSHA, status string, applyID int64) *storage.Check {
+			check := &storage.Check{
+				Repository:   "org/repo",
+				PullRequest:  pr,
+				HeadSHA:      headSHA,
+				Environment:  "staging",
+				DatabaseType: storage.DatabaseTypeMySQL,
+				DatabaseName: "db_block",
+				ApplyID:      applyID,
+				Status:       status,
+				Conclusion:   "success",
+			}
+			require.NoError(t, store.Checks().Upsert(ctx, check))
+			return check
+		}
+
+		flip := func(check *storage.Check) (bool, error) {
+			blocked := *check
+			blocked.Status = "completed"
+			blocked.Conclusion = "action_required"
+			blocked.HasChanges = true
+			blocked.BlockingReason = "schema_changed_replan_failed"
+			blocked.ErrorMessage = "re-plan failed"
+			blocked.ChangeSummary = "schema changed; re-plan failed"
+			return store.Checks().MarkBlockedForFailedRefresh(ctx, &blocked)
+		}
+
+		// Matching head SHA: the flip lands and the row blocks.
+		current := seed(101, "head-current", "completed", 0)
+		flipped, err := flip(current)
+		require.NoError(t, err)
+		assert.True(t, flipped)
+		got, err := store.Checks().Get(ctx, "org/repo", 101, "staging", storage.DatabaseTypeMySQL, "db_block")
+		require.NoError(t, err)
+		assert.Equal(t, "action_required", got.Conclusion)
+		assert.Equal(t, "schema_changed_replan_failed", got.BlockingReason)
+		assert.Equal(t, "re-plan failed", got.ErrorMessage)
+		assert.Equal(t, "schema changed; re-plan failed", got.ChangeSummary)
+		assert.True(t, got.HasChanges)
+
+		// The flip raises the marker to the requests the block stands for and
+		// never lowers it.
+		raised := *current
+		raised.HeadSHA = "head-current"
+		raised.PlannedThroughRequestID = 12
+		flipped, err = flip(&raised)
+		require.NoError(t, err)
+		assert.True(t, flipped)
+		got, err = store.Checks().Get(ctx, "org/repo", 101, "staging", storage.DatabaseTypeMySQL, "db_block")
+		require.NoError(t, err)
+		assert.Equal(t, int64(12), got.PlannedThroughRequestID)
+		lower := raised
+		lower.PlannedThroughRequestID = 4
+		flipped, err = flip(&lower)
+		require.NoError(t, err)
+		assert.True(t, flipped)
+		got, err = store.Checks().Get(ctx, "org/repo", 101, "staging", storage.DatabaseTypeMySQL, "db_block")
+		require.NoError(t, err)
+		assert.Equal(t, int64(12), got.PlannedThroughRequestID, "the flip never lowers the marker")
+
+		// Moved head, covered: a racing synchronize stored a newer head whose
+		// plan read the schema after every apply the block covers. Its result
+		// wins and the block is not needed.
+		racing := seed(102, "head-old", "completed", 0)
+		racing.PlannedThroughRequestID = 30
+		newHead := &storage.Check{
+			Repository: "org/repo", PullRequest: 102, HeadSHA: "head-new",
+			Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "db_block",
+			Status: "completed", Conclusion: "success",
+		}
+		stored, err := store.Checks().UpsertPlanResult(ctx, newHead, storage.PlanDriftClean, storage.OrderedPlan(30))
+		require.NoError(t, err)
+		require.True(t, stored)
+		flipped, err = flip(racing)
+		require.NoError(t, err)
+		assert.False(t, flipped)
+		got, err = store.Checks().Get(ctx, "org/repo", 102, "staging", storage.DatabaseTypeMySQL, "db_block")
+		require.NoError(t, err)
+		assert.Equal(t, "head-new", got.HeadSHA)
+		assert.Equal(t, "success", got.Conclusion, "the newer head's covering plan is preserved")
+
+		// Moved head, uncovered: the newer head's plan read the schema before
+		// the apply the block stands for. The block refuses with a sentinel so
+		// the caller re-evaluates the newer head, and the row is untouched.
+		stale := seed(110, "head-old", "completed", 0)
+		stale.PlannedThroughRequestID = 31
+		seed(110, "head-new", "completed", 0)
+		flipped, err = flip(stale)
+		require.ErrorIs(t, err, storage.ErrCheckHeadMovedPastBlock)
+		assert.False(t, flipped)
+		got, err = store.Checks().Get(ctx, "org/repo", 110, "staging", storage.DatabaseTypeMySQL, "db_block")
+		require.NoError(t, err)
+		assert.Equal(t, "head-new", got.HeadSHA)
+		assert.Equal(t, "success", got.Conclusion, "the uncovered newer head is not blocked blind")
+		assert.Empty(t, got.BlockingReason)
+
+		// Moved head, already blocked: the newer head already holds a block
+		// through the same request, so the gate is closed and nothing retries.
+		reblocked := seed(111, "head-new", "completed", 0)
+		reblocked.PlannedThroughRequestID = 32
+		flipped, err = flip(reblocked)
+		require.NoError(t, err)
+		require.True(t, flipped)
+		older := *reblocked
+		older.HeadSHA = "head-old"
+		flipped, err = flip(&older)
+		require.NoError(t, err)
+		assert.False(t, flipped, "the newer head's block already covers this one")
+		got, err = store.Checks().Get(ctx, "org/repo", 111, "staging", storage.DatabaseTypeMySQL, "db_block")
+		require.NoError(t, err)
+		assert.Equal(t, "head-new", got.HeadSHA)
+		assert.Equal(t, int64(32), got.PlannedThroughRequestID)
+
+		// In-progress apply-owned row: the started apply stays authoritative.
+		// The row blocks merge through its apply (MG-3), not through a block
+		// this call holds, so the call reports false.
+		owned := seed(103, "head-owned", "in_progress", 424242)
+		flipped, err = flip(owned)
+		require.NoError(t, err)
+		assert.False(t, flipped)
+		got, err = store.Checks().Get(ctx, "org/repo", 103, "staging", storage.DatabaseTypeMySQL, "db_block")
+		require.NoError(t, err)
+		assert.Equal(t, "in_progress", got.Status, "the in-flight apply-owned row is untouched")
+		assert.Equal(t, int64(424242), got.ApplyID)
+
+		// A settled apply's passing row was planned against a schema that has
+		// since changed, so it is blocked like any other passing row. It keeps
+		// its apply ID, so cleanup still treats it as a started apply.
+		settled := seed(104, "head-settled", "completed", 515151)
+		flipped, err = flip(settled)
+		require.NoError(t, err)
+		assert.True(t, flipped)
+		got, err = store.Checks().Get(ctx, "org/repo", 104, "staging", storage.DatabaseTypeMySQL, "db_block")
+		require.NoError(t, err)
+		assert.Equal(t, "action_required", got.Conclusion, "the stale pass is blocked")
+		assert.Equal(t, "schema_changed_replan_failed", got.BlockingReason)
+		assert.Equal(t, int64(515151), got.ApplyID, "ownership is not cleared")
+
+		// A settled apply's failure already blocks, and it is the apply's own
+		// account of the live database, so it is left as the apply wrote it.
+		failedApply := seed(108, "head-failed-apply", "completed", 616161)
+		failedApply.Conclusion = "failure"
+		failedApply.ErrorMessage = "apply failed"
+		require.NoError(t, store.Checks().Upsert(ctx, failedApply))
+		flipped, err = flip(failedApply)
+		require.NoError(t, err)
+		assert.False(t, flipped)
+		got, err = store.Checks().Get(ctx, "org/repo", 108, "staging", storage.DatabaseTypeMySQL, "db_block")
+		require.NoError(t, err)
+		assert.Equal(t, "failure", got.Conclusion, "the apply's failure is preserved")
+		assert.Equal(t, "apply failed", got.ErrorMessage)
+		assert.Empty(t, got.BlockingReason)
+		assert.Equal(t, int64(616161), got.ApplyID)
+
+		// A plan that read the live schema after every apply the block covers
+		// is newer than the block, so a block that raced it does not replace
+		// it. A block positioned past the plan still lands.
+		replanned := &storage.Check{
+			Repository: "org/repo", PullRequest: 109, HeadSHA: "head-replanned",
+			Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "db_block",
+			Status: "completed", Conclusion: "success",
+		}
+		stored, err = store.Checks().UpsertPlanResult(ctx, replanned, storage.PlanDriftClean, storage.OrderedPlan(20))
+		require.NoError(t, err)
+		require.True(t, stored)
+		covered := *replanned
+		covered.PlannedThroughRequestID = 20
+		flipped, err = flip(&covered)
+		require.NoError(t, err)
+		assert.False(t, flipped, "the plan covering the block is the newer write")
+		got, err = store.Checks().Get(ctx, "org/repo", 109, "staging", storage.DatabaseTypeMySQL, "db_block")
+		require.NoError(t, err)
+		assert.Equal(t, "success", got.Conclusion, "the covering plan is preserved")
+		assert.Empty(t, got.BlockingReason)
+		assert.Equal(t, int64(20), got.PlannedThroughRequestID)
+		newer := covered
+		newer.PlannedThroughRequestID = 21
+		flipped, err = flip(&newer)
+		require.NoError(t, err)
+		assert.True(t, flipped, "a block for a newer apply replaces the plan")
+		got, err = store.Checks().Get(ctx, "org/repo", 109, "staging", storage.DatabaseTypeMySQL, "db_block")
+		require.NoError(t, err)
+		assert.Equal(t, "action_required", got.Conclusion)
+		assert.Equal(t, int64(21), got.PlannedThroughRequestID)
+
+		// The position a merge gate block stored records the block, not a
+		// plan, so it never counts as covering a later block at that position.
+		flipped, err = flip(&newer)
+		require.NoError(t, err)
+		assert.True(t, flipped, "a stored block at the same position is rewritten, not treated as a plan")
+
+		// A row already blocked for review-time deployment drift keeps that
+		// reason: the reviewed plan's block outranks a re-plan failure, and the
+		// caller is told the gate is closed rather than that the flip failed.
+		drifted := seed(105, "head-drift", "completed", 0)
+		drifted.Conclusion = "action_required"
+		drifted.BlockingReason = storage.ReviewTimeDeploymentDriftBlockingReason
+		require.NoError(t, store.Checks().Upsert(ctx, drifted))
+		flipped, err = flip(drifted)
+		require.NoError(t, err)
+		assert.True(t, flipped, "the row blocks merge after the call")
+		got, err = store.Checks().Get(ctx, "org/repo", 105, "staging", storage.DatabaseTypeMySQL, "db_block")
+		require.NoError(t, err)
+		assert.Equal(t, storage.ReviewTimeDeploymentDriftBlockingReason, got.BlockingReason,
+			"the drift block is not laundered into a re-plan failure")
+
+		// The drift row still takes the block's position, so a plan that read
+		// the schema before the covered applies cannot lift the drift block.
+		positioned := *drifted
+		positioned.PlannedThroughRequestID = 40
+		flipped, err = flip(&positioned)
+		require.NoError(t, err)
+		assert.True(t, flipped)
+		got, err = store.Checks().Get(ctx, "org/repo", 105, "staging", storage.DatabaseTypeMySQL, "db_block")
+		require.NoError(t, err)
+		assert.Equal(t, int64(40), got.PlannedThroughRequestID, "the review-time row takes the block's position")
+		assert.Equal(t, storage.ReviewTimeDeploymentDriftBlockingReason, got.BlockingReason)
+		olderClean := &storage.Check{
+			Repository: "org/repo", PullRequest: 105, HeadSHA: "head-drift",
+			Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "db_block",
+			Status: "completed", Conclusion: "success",
+		}
+		stored, err = store.Checks().UpsertPlanResult(ctx, olderClean, storage.PlanDriftClean, storage.OrderedPlan(39))
+		require.ErrorIs(t, err, storage.ErrCheckPlannedThroughNewerRequest)
+		assert.False(t, stored, "a plan older than the block does not lift the drift block")
+
+		// A namespace placement refusal is a review-time block too, and keeps
+		// its reason the same way.
+		refused := seed(107, "head-refused", "completed", 0)
+		refused.Conclusion = "action_required"
+		refused.BlockingReason = storage.NamespacePlacementRefusedBlockingReason
+		require.NoError(t, store.Checks().Upsert(ctx, refused))
+		flipped, err = flip(refused)
+		require.NoError(t, err)
+		assert.True(t, flipped, "the row blocks merge after the call")
+		got, err = store.Checks().Get(ctx, "org/repo", 107, "staging", storage.DatabaseTypeMySQL, "db_block")
+		require.NoError(t, err)
+		assert.Equal(t, storage.NamespacePlacementRefusedBlockingReason, got.BlockingReason,
+			"the placement refusal is not laundered into a re-plan failure")
+
+		// Redelivery: the same flip applied twice reports the gate closed both
+		// times, so a caller on a dialect that reports changed rows does not
+		// read the second call as a lost block.
+		repeated := seed(106, "head-repeat", "completed", 0)
+		flipped, err = flip(repeated)
+		require.NoError(t, err)
+		require.True(t, flipped)
+		flipped, err = flip(repeated)
+		require.NoError(t, err)
+		assert.True(t, flipped, "a redelivered flip still reports the gate closed")
+	})
+
+	// A later apply raises the position of a block an earlier apply deferred,
+	// so a plan that read the schema before the later apply cannot replace
+	// it. The raise lands only while the row still holds that block at that
+	// head with no apply, and it never lowers the position.
+	t.Run("RaiseMergeGateBlockPosition", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		deferred := storage.MergeGateReplanDeferredBlockingReason
+
+		block := func(pr int, headSHA string, through int64) *storage.Check {
+			check := &storage.Check{
+				Repository: "org/repo", PullRequest: pr, HeadSHA: headSHA,
+				Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "db_raise",
+				Status: "completed", Conclusion: "success",
+			}
+			require.NoError(t, store.Checks().Upsert(ctx, check))
+			check.Conclusion = "action_required"
+			check.HasChanges = true
+			check.BlockingReason = deferred
+			check.PlannedThroughRequestID = through
+			flipped, err := store.Checks().MarkBlockedForFailedRefresh(ctx, check)
+			require.NoError(t, err)
+			require.True(t, flipped)
+			return check
+		}
+		raise := func(check *storage.Check, through int64) (bool, error) {
+			raised := *check
+			raised.PlannedThroughRequestID = through
+			return store.Checks().RaiseMergeGateBlockPosition(ctx, &raised)
+		}
+		position := func(pr int) *storage.Check {
+			got, err := store.Checks().Get(ctx, "org/repo", pr, "staging", storage.DatabaseTypeMySQL, "db_raise")
+			require.NoError(t, err)
+			return got
+		}
+
+		// The raise lifts the position and keeps the block as it was.
+		held := block(201, "head-a", 10)
+		ok, err := raise(held, 14)
+		require.NoError(t, err)
+		assert.True(t, ok)
+		got := position(201)
+		assert.Equal(t, int64(14), got.PlannedThroughRequestID)
+		assert.Equal(t, deferred, got.BlockingReason)
+		assert.Equal(t, "action_required", got.Conclusion)
+
+		// A plan positioned before the raise cannot replace the block.
+		stored, err := store.Checks().UpsertPlanResult(ctx, &storage.Check{
+			Repository: "org/repo", PullRequest: 201, HeadSHA: "head-a",
+			Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "db_raise",
+			Status: "completed", Conclusion: "success",
+		}, storage.PlanDriftClean, storage.OrderedPlan(12))
+		require.ErrorIs(t, err, storage.ErrCheckPlannedThroughNewerRequest)
+		assert.False(t, stored)
+
+		// A raise to an older position leaves the newer one.
+		ok, err = raise(held, 11)
+		require.NoError(t, err)
+		assert.True(t, ok)
+		assert.Equal(t, int64(14), position(201).PlannedThroughRequestID, "the raise never lowers the position")
+
+		// A plan replaced the block: the raise is refused and the plan stays.
+		replanned := block(202, "head-b", 10)
+		stored, err = store.Checks().UpsertPlanResult(ctx, &storage.Check{
+			Repository: "org/repo", PullRequest: 202, HeadSHA: "head-b",
+			Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "db_raise",
+			Status: "completed", Conclusion: "success",
+		}, storage.PlanDriftClean, storage.OrderedPlan(11))
+		require.NoError(t, err)
+		require.True(t, stored)
+		ok, err = raise(replanned, 14)
+		require.NoError(t, err)
+		assert.False(t, ok)
+		got = position(202)
+		assert.Equal(t, "success", got.Conclusion)
+		assert.Equal(t, int64(11), got.PlannedThroughRequestID)
+
+		// The PR moved to a new head: the block was for the old head, so the
+		// raise is refused.
+		moved := block(203, "head-c", 10)
+		require.NoError(t, store.Checks().Upsert(ctx, &storage.Check{
+			Repository: "org/repo", PullRequest: 203, HeadSHA: "head-d",
+			Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "db_raise",
+			Status: "completed", Conclusion: "success",
+		}))
+		ok, err = raise(moved, 14)
+		require.NoError(t, err)
+		assert.False(t, ok)
+		assert.Equal(t, "head-d", position(203).HeadSHA)
+
+		// A different merge gate reason now holds the row: the raise is
+		// refused, so the caller writes its own block in full.
+		reworded := block(204, "head-e", 10)
+		reworded.BlockingReason = storage.MergeGateReplanFailedBlockingReason
+		ok, err = raise(reworded, 14)
+		require.NoError(t, err)
+		assert.False(t, ok)
+		assert.Equal(t, int64(10), position(204).PlannedThroughRequestID)
+
+		// An apply claimed the row: the apply owns it, so the raise is refused.
+		claimed := block(205, "head-f", 10)
+		require.NoError(t, store.Checks().Upsert(ctx, &storage.Check{
+			Repository: "org/repo", PullRequest: 205, HeadSHA: "head-f",
+			Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "db_raise",
+			ApplyID: 777, Status: "in_progress", Conclusion: "",
+		}))
+		ok, err = raise(claimed, 14)
+		require.NoError(t, err)
+		assert.False(t, ok)
+		assert.Equal(t, int64(777), position(205).ApplyID)
+
+		// A reason that is not a merge gate block is refused outright.
+		review := *held
+		review.BlockingReason = storage.ReviewTimeDeploymentDriftBlockingReason
+		_, err = store.Checks().RaiseMergeGateBlockPosition(ctx, &review)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "is not a merge gate blocking reason")
+	})
+
 	// A close lists the PR's plan-only rows, and before the delete runs the PR
 	// reopens: its apply stores a new plan result on one listed row and an
 	// apply claims another, a third listed row is deleted by someone else, and
@@ -1514,10 +2160,31 @@ func TestChecks(t *testing.T, h Harness) {
 		})
 		require.Error(t, err)
 	})
+
+	t.Run("GetByTarget_DBError", func(t *testing.T) {
+		_, err := h.NewUnreachableStorage(t).Checks().GetByTarget(t.Context(), "staging", storage.DatabaseTypeMySQL, "errors_db", 0, 10)
+		require.Error(t, err)
+	})
+
+	t.Run("RaiseMergeGateBlockPosition_DBError", func(t *testing.T) {
+		_, err := h.NewUnreachableStorage(t).Checks().RaiseMergeGateBlockPosition(t.Context(), &storage.Check{
+			Repository: "org/repo", PullRequest: 123, Environment: "staging",
+			DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "errors_db",
+			BlockingReason: storage.MergeGateReplanDeferredBlockingReason,
+		})
+		require.Error(t, err)
+	})
+	t.Run("MarkBlockedForFailedRefresh_DBError", func(t *testing.T) {
+		_, err := h.NewUnreachableStorage(t).Checks().MarkBlockedForFailedRefresh(t.Context(), &storage.Check{
+			Repository: "org/repo", PullRequest: 123, Environment: "staging",
+			DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "errors_db",
+		})
+		require.Error(t, err)
+	})
 	check := &storage.Check{Repository: "org/repo", PullRequest: 123, Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "errors_db", Status: "completed", Conclusion: "success"}
 	apply := &storage.Apply{ID: 1}
 	t.Run("UpsertPlanResult_DBError", func(t *testing.T) {
-		_, err := h.NewUnreachableStorage(t).Checks().UpsertPlanResult(t.Context(), check, storage.PlanDriftClean)
+		_, err := h.NewUnreachableStorage(t).Checks().UpsertPlanResult(t.Context(), check, storage.PlanDriftClean, storage.UnorderedPlan)
 		require.Error(t, err)
 	})
 	t.Run("UpsertGuardBlock_DBError", func(t *testing.T) {
@@ -1529,7 +2196,7 @@ func TestChecks(t *testing.T, h Harness) {
 		require.Error(t, err)
 	})
 	t.Run("RecoverApplyOwnedCheckWithNoOpPlan_DBError", func(t *testing.T) {
-		_, err := h.NewUnreachableStorage(t).Checks().RecoverApplyOwnedCheckWithNoOpPlan(t.Context(), check)
+		_, err := h.NewUnreachableStorage(t).Checks().RecoverApplyOwnedCheckWithNoOpPlan(t.Context(), check, storage.UnorderedPlan)
 		require.Error(t, err)
 	})
 	t.Run("DeleteStalePlanOnly_DBError", func(t *testing.T) {
@@ -1623,7 +2290,7 @@ func seedApplyOwnedCheck(t *testing.T, store storage.Storage, lock *storage.Lock
 // meaningless if the write had been refused.
 func requirePlanResultStored(t *testing.T, ctx context.Context, store storage.Storage, check *storage.Check, drift storage.PlanDriftState) {
 	t.Helper()
-	stored, err := store.Checks().UpsertPlanResult(ctx, check, drift)
+	stored, err := store.Checks().UpsertPlanResult(ctx, check, drift, storage.UnorderedPlan)
 	require.NoError(t, err)
 	require.True(t, stored, "plan result must land for %s/%s/%s", check.Environment, check.DatabaseType, check.DatabaseName)
 }

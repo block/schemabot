@@ -27,7 +27,7 @@ func TestFormatApplyStatusComment_RendersStoredStatementPosition(t *testing.T) {
 	require.Len(t, displayByOp, 1)
 	assert.Equal(t, apitypes.ProgressStep{Step: 2, StepsTotal: 3, Statement: "CREATE INDEX CONCURRENTLY idx_orders_status ON orders (status)"}, displayByOp[1].Step)
 
-	out := formatApplyStatusComment(runningApply(), ops, false, nil, displayByOp, nil, nil, "", "", nil)
+	out := formatApplyStatusComment(runningApply(), ops, false, nil, displayByOp, nil, nil, "", "", nil, 0, 0)
 	assert.Contains(t, out, "step 2 of 3 · `CREATE INDEX CONCURRENTLY idx_orders_status ON orders (status)`")
 }
 
@@ -45,7 +45,7 @@ func TestFormatApplyStatusComment_RendersStatementPositionPerDeployment(t *testi
 	require.Len(t, displayByOp, 1)
 	assert.NotContains(t, displayByOp, int64(2))
 
-	out := formatApplyStatusComment(runningApply(), ops, false, nil, displayByOp, nil, nil, "", "", nil)
+	out := formatApplyStatusComment(runningApply(), ops, false, nil, displayByOp, nil, nil, "", "", nil, 0, 0)
 	assert.Contains(t, out, "**Deployments**: 2 running")
 	assert.Equal(t, 1, strings.Count(out, "step 1 of 2 · `ALTER TABLE orders ADD COLUMN note text`"))
 }
@@ -74,7 +74,7 @@ func TestFormatApplyStatusComment_RendersStoredBuildWork(t *testing.T) {
 
 	tasks := []*storage.Task{{ApplyOperationID: new(int64(1)), TableName: "orders",
 		DDL: "CREATE INDEX CONCURRENTLY idx_orders_status ON orders (status)", State: state.Task.Running, ProgressPercent: 40}}
-	out := formatApplyStatusComment(runningApply(), ops, false, tasks, displayByOp, nil, nil, "", "", nil)
+	out := formatApplyStatusComment(runningApply(), ops, false, tasks, displayByOp, nil, nil, "", "", nil, 0, 0)
 	assert.Contains(t, out, "step 2 of 3 · `CREATE INDEX CONCURRENTLY idx_orders_status ON orders (status)`\n\n")
 	assert.Contains(t, out, "```\n- Building index: 12,000 of 50,000 tuples\n")
 }
@@ -99,23 +99,24 @@ func TestFormatApplyStatusComment_RendersBuildWorkPerDeployment(t *testing.T) {
 		{ApplyOperationID: new(int64(1)), TableName: "t", DDL: "CREATE INDEX CONCURRENTLY idx ON t (c)", State: state.Task.Running},
 		{ApplyOperationID: new(int64(2)), TableName: "t", DDL: "CREATE INDEX CONCURRENTLY idx ON t (c)", State: state.Task.Running},
 	}
-	out := formatApplyStatusComment(runningApply(), ops, false, tasks, displayByOp, nil, nil, "", "", nil)
+	out := formatApplyStatusComment(runningApply(), ops, false, tasks, displayByOp, nil, nil, "", "", nil, 0, 0)
 	assert.Contains(t, out, "**Deployments**: 2 running")
 	assert.Equal(t, 1, strings.Count(out, "\n- Waiting on 2 of 3 lockers\n"))
 	assert.Equal(t, 1, strings.Count(out, "\n- Building index: 1 of 4 blocks\n"))
 }
 
-// A malformed build counter drops the build work line but keeps the readable
-// statement position, so one bad counter does not hide where the apply is.
+// A malformed build counter drops the counters but keeps the readable
+// statement position and operation, so one bad counter does not hide where
+// the apply is.
 func TestFormatApplyStatusComment_KeepsPositionWhenBuildWorkIsMalformed(t *testing.T) {
 	ops := []*storage.ApplyOperation{{ID: 1, Deployment: "eu", State: state.ApplyOperation.Running,
 		ProgressMetadata: `{"step":"2","steps_total":"3","statement":"CREATE INDEX CONCURRENTLY idx ON t (c)","executor_operation":"concurrent-index-build","blocks_done":"many"}`}}
 
 	displayByOp := resolveDisplayByOperation(t.Context(), nil, runningApply(), ops, nil)
 	require.Len(t, displayByOp, 1)
-	assert.Equal(t, apitypes.BuildWork{}, displayByOp[1].BuildWork)
+	assert.Equal(t, apitypes.BuildWork{Operation: "concurrent-index-build"}, displayByOp[1].BuildWork)
 
-	out := formatApplyStatusComment(runningApply(), ops, false, nil, displayByOp, nil, nil, "", "", nil)
+	out := formatApplyStatusComment(runningApply(), ops, false, nil, displayByOp, nil, nil, "", "", nil, 0, 0)
 	assert.Contains(t, out, "step 2 of 3 · `CREATE INDEX CONCURRENTLY idx ON t (c)`\n")
 	assert.NotContains(t, out, "Building index")
 }
@@ -136,7 +137,7 @@ func TestFormatApplyStatusComment_OmitsUnreadableStatementPosition(t *testing.T)
 			displayByOp := resolveDisplayByOperation(t.Context(), nil, runningApply(), ops, nil)
 			assert.Empty(t, displayByOp)
 
-			out := formatApplyStatusComment(runningApply(), ops, false, nil, displayByOp, nil, nil, "", "", nil)
+			out := formatApplyStatusComment(runningApply(), ops, false, nil, displayByOp, nil, nil, "", "", nil, 0, 0)
 			assert.Contains(t, out, "## Schema Change Status")
 			assert.NotContains(t, out, "\nstep ")
 		})

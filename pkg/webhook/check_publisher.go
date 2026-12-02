@@ -13,6 +13,7 @@ import (
 	"github.com/block/schemabot/pkg/api"
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/metrics"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/webhook/templates"
@@ -101,11 +102,23 @@ func (h *Handler) verifyPublicationPRInfo(ctx context.Context, client *ghclient.
 			"stale_head_sha", headSHA, "current_head_sha", prInfo.HeadSHA)
 		return false, nil
 	}
+	var snapshotInfo *ghclient.PullRequestInfo
 	if snapshot, ok := ctx.Value(publicationTargetKey{}).(publicationTarget); ok && snapshot.repository == repo && snapshot.pr == pr {
 		if !samePRTargetContext(&snapshot.info, prInfo) {
 			h.logger.Info("discarding check publication because PR target changed", "repo", repo, "pr", pr, "head_sha", headSHA, "operation", operation)
 			return false, nil
 		}
+		snapshotInfo = &snapshot.info
+	}
+	if discardsPublicationOnClose(ctx, snapshotInfo, prInfo) {
+		metrics.RecordStatusCheckOperation(ctx, metrics.StatusCheckOperation{
+			Operation:  operation,
+			Repository: repo,
+			Status:     "skipped",
+		})
+		h.logger.Info("discarding check publication because the PR is closed; a closed PR's check state is not recreated",
+			"repo", repo, "pr", pr, "head_sha", headSHA, "operation", operation, "merged", prInfo.Merged, "plan", isPlanPublication(ctx))
+		return false, nil
 	}
 	decision, err := h.evaluatePRTarget(ctx, client, repo, prInfo)
 	if err != nil {
@@ -857,6 +870,7 @@ func (h *Handler) foldAggregateCheckRun(
 		Progress:           h.rolloutProgressForPR(ctx, repo, pr, ownContributions),
 		PrerequisiteNotice: prerequisiteSummary(contributions, h.aggregateCheckNameForRepo(repo), repo, headSHA),
 		Inputs:             renderInputsOf(dbChecks),
+		Tenant:             h.deploymentTenant(),
 	}
 	if staleCount > 0 {
 		h.logger.Info("aggregate fold holds rows recorded for another commit as blocking until results land for the current commit",
@@ -1299,7 +1313,19 @@ func (h *Handler) failClosedPostContext(ctx context.Context, repo string, pr int
 	h.logger.Info("failing aggregate post runs on its own budget because the run that found the failure is at or near its deadline",
 		"repo", repo, "pr", pr, "head_sha", headSHA, "budget", failClosedPostTimeout, "run_time_left", time.Until(deadline).Round(time.Millisecond))
 	postCtx, cancel := context.WithTimeout(parent, failClosedPostTimeout)
-	return ghclient.WithPRInfoCache(postCtx), cancel
+	postCtx = ghclient.WithPRInfoCache(postCtx)
+	// The fresh context starts from the run's parent, so carry over the PR
+	// snapshot the work started from. Without it the post would snapshot the
+	// PR as it is now, and a PR that closed during the work would look like
+	// one that was already closed when the work began. A plan's post also
+	// keeps its plan marker, so it is still dropped on a closed PR.
+	if snapshot, ok := ctx.Value(publicationTargetKey{}).(publicationTarget); ok {
+		postCtx = context.WithValue(postCtx, publicationTargetKey{}, snapshot)
+	}
+	if isPlanPublication(ctx) {
+		postCtx = withPlanPublication(postCtx)
+	}
+	return postCtx, cancel
 }
 
 // postFailingAggregatesWithBlock stores a blocking reason only for callers with
@@ -1504,6 +1530,10 @@ func (h *Handler) postFailingAggregateTargetsWithBlock(ctx context.Context, clie
 // aggregate Check Run shows when no more specific error text is available.
 const planFailedCheckText = "Plan failed"
 
+// planBlockedCheckText is the aggregate title when every failing database's
+// plan named a change the engine refuses to run.
+const planBlockedCheckText = "Plan blocked"
+
 // checkRunSummaryEscaper neutralizes the markup that renders in a Check Run
 // summary: HTML tags, plus the Markdown constructs that can carry a payload —
 // links and images (brackets), which would let error text phish or fire an
@@ -1524,7 +1554,7 @@ var checkRunSummaryEscaper = strings.NewReplacer(
 // plus markup escaping. Text that sanitizes to nothing falls back to a fixed
 // summary so the Check Run never publishes with an empty summary.
 func sanitizeCheckRunErrorSummary(summary string) string {
-	sanitized := templates.SanitizeInlineError(summary)
+	sanitized := presentation.InlineError(summary)
 	if sanitized == "" {
 		return planFailedCheckText
 	}

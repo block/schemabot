@@ -357,3 +357,25 @@ func TestConnectStorageMySQLReadsPlanTimestamps(t *testing.T) {
 		})
 	}
 }
+
+// A server whose storage DSN goes through a transaction-mode pooler cannot
+// hold the advisory locks that keep one pod converging storage and one driver
+// per apply, so startup refuses it. The endpoint is the cause, and it is the
+// same endpoint on every attempt, so the boot fails on the first one with the
+// refusal's remedy instead of retrying it until the boot budget runs out.
+func TestBootStorageRefusesATransactionPooledStorageOnTheFirstAttempt(t *testing.T) {
+	pooledDSN, _ := testutil.StartPostgresBehindPgBouncer(t, "schemabot", testutil.PgBouncerTransactionPooling)
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	cfg := &api.ServerConfig{Storage: api.StorageConfig{DSN: pooledDSN, Dialect: "postgres"}}
+
+	started := time.Now()
+	db, _, err := bootStorage(t.Context(), cfg, schema.DialectPostgres, logger)
+
+	require.Error(t, err)
+	assert.Nil(t, db)
+	assert.Less(t, time.Since(started), storageBootRetryInterval, "the refusal is not retried")
+	assert.Contains(t, err.Error(), "storage refused on attempt 1, not retrying")
+	assert.Contains(t, err.Error(), "direct session endpoint", "the error carries the remedy")
+	assert.NotContains(t, logs.String(), "storage not ready, retrying")
+}

@@ -50,6 +50,10 @@ func PlannedChangeViolations(pc spiritlint.PlannedChange) []engine.LintViolation
 		if v.Location != nil && v.Location.Column != nil {
 			lv.Column = *v.Location.Column
 		}
+		if v.Suggestion != nil {
+			lv.Suggestion = *v.Suggestion
+		}
+		lv.Context = FindingContext(v.Context)
 		violations = append(violations, lv)
 	}
 	return violations
@@ -72,7 +76,7 @@ func PlannedChangeUnsafeReason(pc spiritlint.PlannedChange) (string, bool) {
 	}
 	findings := make([]unsafeFinding, len(errs))
 	for i, v := range errs {
-		findings[i] = unsafeFinding{message: strings.ReplaceAll(v.Message, unsafeReasonSeparator, separatorInFinding)}
+		findings[i] = unsafeFinding{message: UnsafeFindingText(v.Message)}
 		if v.Location != nil && v.Location.Column != nil {
 			findings[i].column = *v.Location.Column
 		}
@@ -84,4 +88,11 @@ func PlannedChangeUnsafeReason(pc spiritlint.PlannedChange) (string, bool) {
 		msgs[i] = f.message
 	}
 	return strings.Join(msgs, unsafeReasonSeparator), true
+}
+
+// UnsafeFindingText is how an error-severity violation's message reads as one
+// finding of an unsafe reason, so a caller holding the violation can find the
+// finding it became.
+func UnsafeFindingText(message string) string {
+	return strings.ReplaceAll(message, unsafeReasonSeparator, separatorInFinding)
 }

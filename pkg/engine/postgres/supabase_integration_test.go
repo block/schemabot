@@ -129,7 +129,8 @@ func TestSupabaseEngine(t *testing.T) {
 		change := plan.Changes[0].TableChanges[0]
 		assert.Equal(t, engine.ExecutionModeBlocked, change.ExecutionMode)
 		assert.Contains(t, change.DDL, "title")
-		assert.Contains(t, change.ModeReason, "copy-and-swap")
+		assert.Contains(t, change.ModeReason, `changes column "title" to varchar(10), which fails on any existing value varchar(10) cannot hold`)
+		assert.Contains(t, change.ModeReason, "does not run a full copy of the table yet")
 		var dataType string
 		require.NoError(t, db.QueryRowContext(ctx, `
 			SELECT data_type FROM information_schema.columns

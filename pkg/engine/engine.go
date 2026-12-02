@@ -57,8 +57,10 @@ type Engine interface {
 	// Start resumes a stopped schema change, or starts the deploy of one
 	// waiting for it. A *PermanentError means the engine did not start the
 	// change and a retry cannot succeed; its message names the operator's next
-	// step. Return any other error when the engine cannot tell whether the
-	// change started.
+	// step. Before returning one, the engine may retire the change it refused so
+	// nothing can start it later, after which Progress reports it cancelled.
+	// Return any other error when the engine cannot tell whether the change
+	// started.
 	Start(ctx context.Context, req *ControlRequest) (*ControlResult, error)
 
 	// Cutover triggers the final table swap.
@@ -302,11 +304,13 @@ type DeferredCutoverSignalRequest struct {
 }
 
 // CancelledArtifactReleaser is an optional capability for engines that leave
-// their unfinished work on the target database as tables the engine itself
-// owns. Such an engine copies rows into its own tables, and cancelling the
+// their unfinished work on the target database as objects the engine itself
+// owns. Such an engine copies rows into its own tables, or adds a constraint
+// of its own to a live table as a step of the change, and cancelling the
 // schema change abandons them: nothing in the engine's own lifecycle reclaims
 // them, and they can outlive the process, the apply, and the pull request that
-// created them.
+// created them. A constraint is the costlier of the two, because it goes on
+// checking the application's writes for as long as it stays.
 //
 // An engine whose unfinished work lives in the service it drives (a remote
 // online-DDL service) must not implement this. Cancelling there releases the
@@ -357,14 +361,36 @@ type CancelledArtifactReleaser interface {
 // table names, not the engine's derived ones — deriving those is the engine's
 // job, because only the engine knows how it names them.
 type ReleaseArtifactsRequest struct {
+	// Database is the schema the tables live in on the target, after any
+	// schema override, not the namespace the schema files name.
 	Database    string
 	Tables      []string
 	Credentials *Credentials
+	// AddedConstraints names, per table, the constraints the cancelled
+	// apply's own statements added: those of its tasks that ran. An engine
+	// removes a constraint a stopped change left only when the apply added
+	// it, since a constraint of the same name that was already on the table
+	// belongs to whatever put it there.
+	AddedConstraints map[string][]string
+	// ValidatedConstraints names, per table, the constraints the apply's plan
+	// validates in a step of its own, whether or not that step ran. A
+	// constraint the schema change added unvalidated to check it apart from
+	// the add is one of these, and a release drops it only when it is also
+	// in AddedConstraints. One the schema change wanted left unvalidated is
+	// in neither, and stays.
+	ValidatedConstraints map[string][]string
+	// LeftDefinitions is set only when SchemaBot retries a release that left
+	// constraints on the target. It maps, per table and constraint name, the
+	// definition each constraint had when the earlier release left it. The
+	// engine drops a constraint only while its definition under that name is
+	// unchanged, and reports one that differs as preexisting: it was replaced
+	// under the name since, so it is not the one the apply added.
+	LeftDefinitions map[string]map[string]string
 }
 
 // ReleaseArtifactsResult reports what a release reclaimed and what it left
 // alone, so a caller can tell an operator where their copy went and what is
-// still on the target. All three are empty when the schema change left nothing
+// still on the target. Every field is empty when the schema change left nothing
 // behind, which is the ordinary outcome for a cancel that arrives before any
 // copying started.
 //
@@ -385,6 +411,36 @@ type ReleaseArtifactsResult struct {
 	// RetainedReason states why Retained was left alone, in terms an operator
 	// can act on. Empty when Retained is empty.
 	RetainedReason string
+	// RemovedConstraints names each constraint the release dropped: one the
+	// schema change added to a live table as a step of the change.
+	RemovedConstraints []EngineConstraint
+	// RemainingConstraints names each such constraint the release found and
+	// could not drop, with the statement that drops it by hand. It still
+	// checks the application's writes.
+	RemainingConstraints []EngineConstraint
+	// PreexistingConstraints names each constraint of the same kind the
+	// release found and left because the schema change did not add it, with
+	// the statement that drops it by hand. It still checks the application's
+	// writes.
+	PreexistingConstraints []EngineConstraint
+}
+
+// EngineConstraint is a constraint an engine added to a live table as a step
+// of a schema change.
+type EngineConstraint struct {
+	// Table is the constraint's table, as schema.table.
+	Table string
+	// Name is the constraint's name.
+	Name string
+	// Definition is the constraint's definition as the engine read it,
+	// which a retry of the release checks before it drops the constraint.
+	Definition string
+	// Effect says what the constraint does to writes while it stays, such
+	// as `rejects writes that leave "email" NULL`.
+	Effect string
+	// Removal is the statement that drops the constraint by hand. Set only
+	// on a remaining or preexisting constraint.
+	Removal string
 }
 
 // PreservedArtifact records where a cancelled schema change's copied data was
@@ -404,6 +460,42 @@ func ReleaseCancelledArtifacts(ctx context.Context, eng Engine, req *ReleaseArti
 		return false, nil, nil
 	}
 	result, err = releaser.ReleaseCancelledArtifacts(ctx, req)
+	return true, result, err
+}
+
+// FailedArtifactReleaser is an optional capability for engines that add a
+// constraint of their own to a live table as a step of a change and remove it
+// in a later step. When a drive ends the apply failed between the two,
+// nothing is left to drive the change, and the constraint goes on checking
+// the application's writes, the same cost a cancel would leave. The release
+// removes the constraints the failed apply added, as a cancel does.
+//
+// The release runs only where a drive settles the failure. An apply that
+// stops retrying because its retries or its freshness window ran out is
+// settled without a drive and keeps its constraints. Each is a step the
+// next apply's plan resumes from: it validates what the desired schema
+// keeps and drops what it does not.
+//
+// Row copies are out of scope: an engine may resume a failed apply's copy
+// from them, so a failure keeps them. Callers hold the same claim and
+// apply-target lock a cancelled release needs.
+type FailedArtifactReleaser interface {
+	// ReleaseFailedArtifacts removes the constraints req.AddedConstraints
+	// names that the failed schema change left on req.Tables, and reports
+	// what it removed and what it left.
+	ReleaseFailedArtifacts(ctx context.Context, req *ReleaseArtifactsRequest) (*ReleaseArtifactsResult, error)
+}
+
+// ReleaseFailedArtifacts removes eng's constraints a failed apply left on the
+// target when eng owns any, and reports whether the engine implements the
+// capability at all. An engine that does not leaves nothing a failure
+// strands, so there is nothing to release and nothing to report.
+func ReleaseFailedArtifacts(ctx context.Context, eng Engine, req *ReleaseArtifactsRequest) (supported bool, result *ReleaseArtifactsResult, err error) {
+	releaser, ok := eng.(FailedArtifactReleaser)
+	if !ok {
+		return false, nil, nil
+	}
+	result, err = releaser.ReleaseFailedArtifacts(ctx, req)
 	return true, result, err
 }
 
@@ -505,6 +597,14 @@ type Credentials struct {
 	Metadata map[string]string
 }
 
+// AppliedSchemaFiles looks up the schema files SchemaBot last applied to a
+// namespace of a plan's target, in the plan's environment: the files of the
+// newest completed apply that addressed namespace, or nil when no completed
+// apply has. An error means the history could not be read, and the engine
+// must not plan as if nothing had been applied. Reading them walks the apply
+// history, so an engine asks only for a namespace it needs.
+type AppliedSchemaFiles func(ctx context.Context, namespace string) (*schema.Namespace, error)
+
 // PlanRequest contains the input for computing a schema change plan.
 type PlanRequest struct {
 	Database     string             // Target database name
@@ -513,6 +613,12 @@ type PlanRequest struct {
 	Repository   string             // GitHub repo for context (optional)
 	PullRequest  int                // PR number for context (optional)
 	Credentials  *Credentials       // Resolved credentials (from discovery)
+
+	// AppliedSchemaFiles looks up what SchemaBot last declared for a
+	// namespace of the target, so an engine can tell a declaration a file
+	// removed from one it never made. It is nil when the plan has no history
+	// to read.
+	AppliedSchemaFiles AppliedSchemaFiles
 
 	// GroupedExecution reports whether an apply of this plan will hand the
 	// engine every ALTER at once or one table at a time.
@@ -675,6 +781,22 @@ type SchemaChange struct {
 	Metadata              map[string]string
 	OriginalFiles         map[string]string // Declarative schema files and artifacts for this namespace before applying
 	OriginalFilesCaptured bool              // True when OriginalFiles was captured, including an empty namespace
+	// RollbackBlockers names the tables that kept OriginalFiles from being
+	// captured, each with what it carries that a schema file cannot
+	// describe. The plan still proceeds, but the apply it starts cannot be
+	// rolled back, and the plan says so. Empty when OriginalFilesCaptured.
+	RollbackBlockers []RollbackBlocker
+}
+
+// RollbackBlocker is one table whose live definition no schema file can
+// describe, so the plan could not capture the namespace's original schema
+// as a rollback baseline.
+type RollbackBlocker struct {
+	Table string
+	// Reason says what the table carries that a schema file cannot
+	// describe, such as "foreign keys are not supported in desired row
+	// security".
+	Reason string
 }
 
 // MetadataNeedsFinalizer is the plan change-metadata key ("true") an engine
@@ -738,6 +860,18 @@ type LintViolation struct {
 	Linter   string // Name of the linter (e.g., "unsafe", "primary_key")
 	Message  string // Human-readable description
 	Severity string // "warning" or "error"
+	// Suggestion is the linter's own advice on what to change, empty when the
+	// linter offers none.
+	Suggestion string
+	// Context holds the linter's structured facts about the finding, such as
+	// the values a column takes across tables, keyed by the linter's own
+	// names. A list value is joined with commas. Nil when it reports none.
+	Context map[string]string
+	// Namespace is the MySQL schema, Vitess keyspace, or Postgres schema the
+	// finding was raised in, set when a plan covers more than one. A linter
+	// compares tables only within one namespace, so findings from different
+	// namespaces never describe the same tables.
+	Namespace string
 }
 
 // TableSizeProbeTimeout bounds the plan-time table-size statistics probe.
@@ -765,6 +899,13 @@ type TableChange struct {
 	// *can* run but the operator must acknowledge.
 	ExecutionMode string
 	ModeReason    string // Engine's reason for any non-empty ExecutionMode verdict
+
+	// CatalogOnly reports that the engine proved, against the live table,
+	// that this change touches only the database's catalog: it reads and
+	// writes no rows, so its cost does not grow with the table. False means
+	// unproven, not that the change rewrites the table. Display only; the
+	// engine's own verdicts decide what runs.
+	CatalogOnly bool
 
 	// EstimatedRows is the approximate number of rows in the table at plan
 	// time, for display only. Sourced from engine statistics, which may be
@@ -798,11 +939,24 @@ type TableChange struct {
 	// compare equal. Empty when the change re-collates no column, and for an
 	// engine that does not report it.
 	CollationChanges []CollationChange
+	// Notes are facts about running this change that its DDL does not show,
+	// for a reviewer to read beside it. Each note is one callout: its first
+	// line is a short sentence, and each later line, after a line feed, is a
+	// detail of it. Display only: nothing gates on them. Empty for most
+	// changes, and for an engine that does not report any.
+	Notes []string
 	// Metadata carries what the engine recorded about this change at plan
 	// time and needs back at apply time, keyed by names the engine owns. The
 	// plan stores it with the change, and every path that hands the change to
 	// the engine for apply passes it back unchanged. Empty when the engine
 	// recorded nothing.
+	//
+	// An engine records only the identity of the objects the change acts on,
+	// never a value that differs between two plans of the same objects, such
+	// as a timestamp or a row estimate. SchemaBot relies on that: two plans
+	// of one statement act on the same objects exactly when their records are
+	// equal, so a confirmation given against one plan does not cover a
+	// re-plan whose record differs.
 	Metadata map[string]string
 }
 

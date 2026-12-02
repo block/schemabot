@@ -22,6 +22,7 @@ import (
 	"github.com/block/schemabot/pkg/engine"
 	postgresengine "github.com/block/schemabot/pkg/engine/postgres"
 	"github.com/block/schemabot/pkg/inventory"
+	"github.com/block/schemabot/pkg/presentation"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/psclient"
 	"github.com/block/schemabot/pkg/schema"
@@ -62,6 +63,19 @@ func TestMaterializedTableChangeOperation(t *testing.T) {
 		op, err := materializedTableChangeOperation(parser, &ternv1.TableChange{
 			TableName: "t",
 			Ddl:       "CREATE TABLE t (id bigint, v text); CREATE INDEX t_v_idx ON t (v)",
+		})
+
+		require.NoError(t, err)
+		assert.Equal(t, ddl.StatementTypeToOp(ddl.StatementCreateTable), op)
+	})
+
+	t.Run("Postgres set of new objects fallback", func(t *testing.T) {
+		parser, err := ddl.ParserForDialect(schema.DialectPostgres)
+		require.NoError(t, err)
+
+		op, err := materializedTableChangeOperation(parser, &ternv1.TableChange{
+			TableName: "orders",
+			Ddl:       "CREATE TYPE order_status AS ENUM ('new', 'paid'); CREATE TABLE orders (id bigint, status order_status); CREATE INDEX orders_status_idx ON orders (status); CREATE TABLE refunds (id bigint, status order_status)",
 		})
 
 		require.NoError(t, err)
@@ -601,6 +615,12 @@ func (s *snapshotApplyStore) Get(context.Context, int64) (*storage.Apply, error)
 	return &cp, nil
 }
 
+// GetByDatabase reports no apply history, so a replan has no schema files
+// last applied to compare against.
+func (s *snapshotApplyStore) GetByDatabase(context.Context, string, string, string) ([]*storage.Apply, error) {
+	return nil, nil
+}
+
 func (s *snapshotApplyStore) GetByApplyIdentifier(context.Context, string) (*storage.Apply, error) {
 	if s.err != nil {
 		return nil, s.err
@@ -841,9 +861,16 @@ type exactProgressStorage struct {
 	plans           storage.PlanStore
 }
 
-func (s *exactProgressStorage) Applies() storage.ApplyStore { return s.applies }
-func (s *exactProgressStorage) Tasks() storage.TaskStore    { return s.tasks }
-func (s *exactProgressStorage) Plans() storage.PlanStore    { return s.plans }
+// Applies serves the fixture's apply store; a fixture with none has no apply
+// history, so a replan has no schema files last applied to compare against.
+func (s *exactProgressStorage) Applies() storage.ApplyStore {
+	if s.applies == nil {
+		return noCompletedApplies{}
+	}
+	return s.applies
+}
+func (s *exactProgressStorage) Tasks() storage.TaskStore { return s.tasks }
+func (s *exactProgressStorage) Plans() storage.PlanStore { return s.plans }
 func (s *exactProgressStorage) ApplyLogs() storage.ApplyLogStore {
 	if s.logs != nil {
 		return s.logs
@@ -921,6 +948,13 @@ func (s *exactProgressApplyOperationStore) ListByApply(context.Context, int64) (
 		return nil, s.err
 	}
 	return s.ops, nil
+}
+
+func (s *exactProgressApplyOperationStore) FailedSiblingHaltingOperation(_ context.Context, applyID, operationID int64) (*storage.ApplyOperation, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
+	return failedSiblingHaltingIn(s.ops, applyID, operationID), nil
 }
 
 func (s *exactProgressApplyOperationStore) SaveEngineResumeState(_ context.Context, operationID int64, resumeState *storage.EngineResumeState) error {
@@ -2363,6 +2397,161 @@ func TestLocalClient_ProcessPendingCancelControlRequest(t *testing.T) {
 	assert.True(t, hasLogMessageContaining(logs.logs, "Cancel requested: 1 tasks cancelled, 0 skipped (caller: cli:alice)"))
 }
 
+// unsettledControlEngine reports a stop or cancel as not settled for its
+// first unsettled calls, standing in for the Spirit engine while the runner
+// it interrupted is still alive, and then lets the control through.
+type unsettledControlEngine struct {
+	*fakeControlEngine
+	unsettled int
+	err       error
+}
+
+func (e *unsettledControlEngine) Stop(ctx context.Context, req *engine.ControlRequest) (*engine.ControlResult, error) {
+	if e.unsettled > 0 {
+		e.unsettled--
+		e.stopCount++
+		return nil, e.err
+	}
+	e.progressResult = nil
+	return e.fakeControlEngine.Stop(ctx, req)
+}
+
+func (e *unsettledControlEngine) Cancel(ctx context.Context, req *engine.ControlRequest) (*engine.ControlResult, error) {
+	if e.unsettled > 0 {
+		e.unsettled--
+		e.cancelCount++
+		return nil, e.err
+	}
+	e.progressResult = nil
+	return e.fakeControlEngine.Cancel(ctx, req)
+}
+
+// A durable stop or cancel whose engine call ends at the engine's settle
+// ceiling, because the runner it interrupted will not come down, is not
+// settled. While the drive holds its claim it sends the command again, so a
+// peer whose engine cannot see the runner never gets to settle it, and the
+// apply's timeline says the command is waiting. A drive whose context ends
+// leaves the request pending and the apply and its task in their state, so the
+// command is sent again on the next claim; it is never resolved as done or
+// failed. The engine reports the change as still in motion while its runner is
+// alive, as the Spirit engine does.
+func TestLocalClient_PendingControlStaysPendingWhileTheEngineHasNotSettled(t *testing.T) {
+	cases := map[string]struct {
+		operation    storage.ControlOperation
+		liveState    engine.State
+		calls        func(e *fakeControlEngine) int
+		process      func(c *LocalClient, ctx context.Context, apply *storage.Apply) (bool, error)
+		settledTask  string
+		settledApply string
+		waitingEvent string
+	}{
+		"stop": {
+			operation: storage.ControlOperationStop,
+			liveState: engine.StateRunning,
+			calls:     func(e *fakeControlEngine) int { return e.stopCount },
+			process: func(c *LocalClient, ctx context.Context, apply *storage.Apply) (bool, error) {
+				return c.processPendingStopControlRequest(ctx, apply)
+			},
+			settledTask:  state.Task.Stopped,
+			settledApply: state.Apply.Stopped,
+			waitingEvent: "The stop is waiting for the interrupted schema change to come down",
+		},
+		"cancel": {
+			operation: storage.ControlOperationCancel,
+			liveState: engine.StateCancelled,
+			calls:     func(e *fakeControlEngine) int { return e.cancelCount },
+			process: func(c *LocalClient, ctx context.Context, apply *storage.Apply) (bool, error) {
+				return c.processPendingCancelControlRequest(ctx, apply)
+			},
+			settledTask:  state.Task.Cancelled,
+			settledApply: state.Apply.Cancelled,
+			waitingEvent: "The cancel is waiting for the interrupted schema change to come down",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			apply := &storage.Apply{
+				ID:              124,
+				ApplyIdentifier: "apply-not-settled-" + name,
+				Database:        "testdb",
+				DatabaseType:    storage.DatabaseTypeMySQL,
+				Environment:     "staging",
+				State:           state.Apply.Running,
+			}
+			task := &storage.Task{
+				ID:             457,
+				ApplyID:        apply.ID,
+				TaskIdentifier: "task-not-settled-" + name,
+				Database:       "testdb",
+				Namespace:      "testdb",
+				DatabaseType:   storage.DatabaseTypeMySQL,
+				TableName:      "users",
+				State:          state.Task.Running,
+			}
+			controlRequests := &testControlRequestStore{requests: []*storage.ApplyControlRequest{{
+				ApplyID:     apply.ID,
+				Operation:   tc.operation,
+				Status:      storage.ControlRequestPending,
+				RequestedBy: "cli:alice",
+			}}}
+			fakeEngine := &fakeControlEngine{progressResult: &engine.ProgressResult{State: tc.liveState}}
+			eng := &unsettledControlEngine{
+				fakeControlEngine: fakeEngine,
+				unsettled:         1,
+				err:               &engine.NotSettledError{Err: fmt.Errorf("%s on database testdb tables [users]: the runner has not returned within the 2m0s settle ceiling; send the %s again once it has", name, name)},
+			}
+			logs := &mockApplyLogStore{}
+			client := &LocalClient{
+				config: LocalConfig{Database: "testdb", Type: storage.DatabaseTypeMySQL},
+				storage: &exactProgressStorage{
+					applies:         &exactProgressApplyStore{apply: apply},
+					tasks:           &exactProgressTaskStore{tasks: []*storage.Task{task}},
+					logs:            logs,
+					controlRequests: controlRequests,
+				},
+				spiritEngine: eng,
+				logger:       slog.Default(),
+			}
+
+			// The drive is ending: the command is not sent again, and the
+			// request stays pending for the next claim.
+			ending, cancel := context.WithCancel(t.Context())
+			cancel()
+			_, err := tc.process(client, ending, apply)
+			require.Error(t, err, "a control the engine has not settled must not be reported as done")
+			assert.True(t, engine.IsNotSettled(err), "the engine's not-settled error reaches the drive")
+			assert.Equal(t, 1, tc.calls(fakeEngine), "a drive that is ending does not send the command again")
+			assert.Equal(t, state.Task.Running, task.State, "the task is not recorded settled while its runner is alive")
+			assert.Equal(t, state.Apply.Running, apply.State, "the apply is not recorded settled while its runner is alive")
+			assert.True(t, hasLogMessageContaining(logs.logs, tc.waitingEvent), "the timeline says the command is waiting")
+			pending, err := controlRequests.GetPending(t.Context(), apply.ID, tc.operation)
+			require.NoError(t, err)
+			require.NotNil(t, pending, "the durable request stays pending to be sent again")
+			assert.Equal(t, storage.ControlRequestPending, pending.Status)
+			assert.Empty(t, pending.ErrorMessage, "the request is not failed")
+
+			// The next drive holds its claim: the first send is not settled
+			// either, and the drive sends the command again without exiting
+			// until the runner has come down and the engine settles it.
+			eng.unsettled = 1
+			eng.progressResult = &engine.ProgressResult{State: tc.liveState}
+			standDown, err := tc.process(client, t.Context(), apply)
+			require.NoError(t, err)
+			assert.True(t, standDown)
+			assert.Equal(t, 3, tc.calls(fakeEngine), "the drive sent the command again within the same claim")
+			assert.Equal(t, tc.settledTask, task.State)
+			assert.Equal(t, tc.settledApply, apply.State)
+			pending, err = controlRequests.GetPending(t.Context(), apply.ID, tc.operation)
+			require.NoError(t, err)
+			assert.Nil(t, pending, "the retried request resolves once the engine settles")
+			resolved, err := controlRequests.GetByOperation(t.Context(), apply.ID, tc.operation)
+			require.NoError(t, err)
+			require.NotNil(t, resolved)
+			assert.Equal(t, storage.ControlRequestCompleted, resolved.Status)
+		})
+	}
+}
+
 // A pending cancel can be consumed after the engine's schema change has
 // already reached its completed terminal state — the change landed before the
 // cancel arrived. The engine rejects the cancel as already-completed, and the
@@ -2739,6 +2928,66 @@ func TestLocalClient_ProcessPendingStartControlRequestStartsDeferredDeploy(t *te
 	startReq, err := controlRequests.GetPending(t.Context(), apply.ID, storage.ControlOperationStart)
 	require.NoError(t, err)
 	assert.Nil(t, startReq)
+}
+
+// An operator starts a deferred deploy and the engine refuses it permanently,
+// retiring the change so nothing can deploy it later. The apply fails with the
+// refusal, as it does when the automatic start is refused, rather than staying
+// waiting for the next poll to read the retired change as a cancel nobody
+// asked for, and the start request fails with the same refusal.
+func TestLocalClient_ProcessPendingStartControlRequestFailsApplyOnPermanentRefusal(t *testing.T) {
+	apply := &storage.Apply{
+		ID:              123,
+		ApplyIdentifier: "apply-refused-start",
+		Database:        "testdb",
+		DatabaseType:    storage.DatabaseTypeMySQL,
+		Environment:     "staging",
+		State:           state.Apply.WaitingForDeploy,
+	}
+	task := &storage.Task{
+		ID:             456,
+		ApplyID:        apply.ID,
+		TaskIdentifier: "task-refused-start",
+		Database:       "testdb",
+		Namespace:      "testdb",
+		DatabaseType:   storage.DatabaseTypeMySQL,
+		TableName:      "users",
+		State:          state.Task.WaitingForDeploy,
+	}
+	controlRequests := &testControlRequestStore{requests: []*storage.ApplyControlRequest{{
+		ApplyID:     apply.ID,
+		Operation:   storage.ControlOperationStart,
+		Status:      storage.ControlRequestPending,
+		RequestedBy: "cli:starter",
+	}}}
+	eng := &retiredThenRefusedEngine{&fakeControlEngine{progressResult: &engine.ProgressResult{State: engine.StateWaitingForDeploy}}}
+	client := &LocalClient{
+		config: LocalConfig{
+			Database: "testdb",
+			Type:     storage.DatabaseTypeMySQL,
+		},
+		storage: &exactProgressStorage{
+			applies:         &exactProgressApplyStore{apply: apply},
+			tasks:           &exactProgressTaskStore{tasks: []*storage.Task{task}},
+			logs:            &mockApplyLogStore{},
+			controlRequests: controlRequests,
+		},
+		spiritEngine: eng,
+		logger:       slog.Default(),
+	}
+
+	handled, err := client.processPendingStartControlRequest(t.Context(), apply, apply.GetOptions().Map(), false)
+
+	require.NoError(t, err)
+	assert.True(t, handled)
+	assert.Equal(t, 1, eng.startCount)
+	assert.Equal(t, 1, eng.progressCalls, "the drive reads progress once to confirm nothing started")
+	assert.Equal(t, state.Apply.Failed, apply.State)
+	assert.Equal(t, "deploy could not start: deploy request #9 needs approval; turn off approvals, then run a new plan and apply.", apply.ErrorMessage)
+	assert.Equal(t, state.Task.Failed, task.State)
+	startReq, err := controlRequests.GetPending(t.Context(), apply.ID, storage.ControlOperationStart)
+	require.NoError(t, err)
+	assert.Nil(t, startReq, "the start request is no longer pending")
 }
 
 func TestLocalClient_StartQueuesOwnerRequest(t *testing.T) {
@@ -6217,11 +6466,13 @@ func TestNewLocalClientConfiguresPostgresConcurrentIndexMaxDuration(t *testing.T
 		Database:                           "orders",
 		Type:                               storage.DatabaseTypePostgres,
 		PostgresConcurrentIndexMaxDuration: 36 * time.Hour,
+		PostgresValidateMaxDuration:        12 * time.Hour,
 	}, nil, slog.Default())
 	require.NoError(t, err)
 	eng, ok := c.getEngine().(*postgresengine.Engine)
 	require.True(t, ok)
 	assert.Equal(t, 36*time.Hour, eng.ConcurrentIndexMaxDuration())
+	assert.Equal(t, 12*time.Hour, eng.ValidateMaxDuration())
 }
 
 // A type with no built-in engine and no registered factory fails closed.
@@ -6448,6 +6699,24 @@ func TestShardProgressProto(t *testing.T) {
 	assert.Nil(t, shardProgressProto(nil))
 }
 
+// One shard has a row total and no ETA yet, and the other reports 45s left
+// before it reports a row total. The data plane's table ETA and the PR
+// comment's rollup read the same shards, so both say 45s.
+func TestStoredShardETAMatchesTheCommentRollup(t *testing.T) {
+	stored := []*storage.Task{
+		{Shard: "-80", State: state.Task.Running, RowsCopied: 400, RowsTotal: 1000},
+		{Shard: "80-", State: state.Task.Running, RowsCopied: 50, ETASeconds: 45},
+	}
+	copies := make([]presentation.ShardCopy, 0, len(stored))
+	for _, sh := range stored {
+		copies = append(copies, presentation.ShardCopy{Status: sh.State, RowsCopied: sh.RowsCopied, RowsTotal: sh.RowsTotal, ETASeconds: int64(sh.ETASeconds)})
+	}
+
+	_, _, eta, _ := aggregateStoredShards(stored)
+	assert.Equal(t, int64(45), eta)
+	assert.Equal(t, int64(45), presentation.RollUpShardedTable(copies, 2).ETASeconds)
+}
+
 // Progress renders each table's per-shard breakdown only from the persisted
 // shard rows the operator drive wrote, grouped by (namespace, table). The live
 // engine result is never the read surface, so a live-only shard the engine
@@ -6495,6 +6764,9 @@ func TestLocalClient_VitessProgressRendersShardsFromStored(t *testing.T) {
 	assert.Equal(t, int64(100), progress.Tables[0].RowsCopied)
 	assert.Equal(t, int64(200), progress.Tables[0].RowsTotal)
 	assert.Equal(t, int32(50), progress.Tables[0].PercentComplete, "aggregate is computed from stored shards, not the live result")
+	// The two shards report 7s and 3s left. Shards cannot share work, so the
+	// table finishes with the slower one.
+	assert.Equal(t, int64(7), progress.Tables[0].EtaSeconds, "the table ETA is the slowest shard's")
 
 	shards := progress.Tables[0].Shards
 	require.Len(t, shards, 2, "renders the two persisted shards, not the single live one")

@@ -216,7 +216,7 @@ func TestEnsureSchemaPostgres_ConvergesMissingNonUniqueIndex(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
 	require.NoError(t, EnsureSchema(dsn, logger, WithDialect(schema.DialectPostgres)))
-	_, err := db.ExecContext(ctx, "DROP INDEX idx_apply_logs_level")
+	_, err := db.ExecContext(ctx, "DROP INDEX idx_apply_logs_task_id")
 	require.NoError(t, err)
 
 	var logs bytes.Buffer
@@ -224,8 +224,8 @@ func TestEnsureSchemaPostgres_ConvergesMissingNonUniqueIndex(t *testing.T) {
 	require.NoError(t, EnsureSchema(dsn, convergeLogger, WithDialect(schema.DialectPostgres)))
 	indexes, err := postgresTableIndexes(ctx, db, "apply_logs")
 	require.NoError(t, err)
-	assert.Contains(t, indexes, "idx_apply_logs_level")
-	assert.Contains(t, logs.String(), "CREATE INDEX idx_apply_logs_level ON apply_logs (level)")
+	assert.Contains(t, indexes, "idx_apply_logs_task_id")
+	assert.Contains(t, logs.String(), "CREATE INDEX idx_apply_logs_task_id ON apply_logs (task_id)")
 }
 
 // Startup recreates a missing unique index transactionally before accepting
@@ -338,7 +338,7 @@ func TestEnsureSchemaPostgres_RejectsNonUniqueIndexWhereUniqueRequired(t *testin
 	require.NoError(t, err)
 	// "apply_logs" sorts before "settings": without the whole-set gate its
 	// automatic index change would commit before the settings failure surfaced.
-	_, err = db.ExecContext(ctx, "DROP INDEX idx_apply_logs_level")
+	_, err = db.ExecContext(ctx, "DROP INDEX idx_apply_logs_task_id")
 	require.NoError(t, err)
 	_, err = db.ExecContext(ctx, "ALTER TABLE settings DROP COLUMN setting_value")
 	require.NoError(t, err)
@@ -350,7 +350,7 @@ func TestEnsureSchemaPostgres_RejectsNonUniqueIndexWhereUniqueRequired(t *testin
 
 	indexes, err := postgresTableIndexes(ctx, db, "apply_logs")
 	require.NoError(t, err)
-	assert.NotContains(t, indexes, "idx_apply_logs_level", "no DDL may run when any change needs manual remediation")
+	assert.NotContains(t, indexes, "idx_apply_logs_task_id", "no DDL may run when any change needs manual remediation")
 }
 
 // Drift that needs manual remediation is refused before the bootstrap queues

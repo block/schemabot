@@ -91,6 +91,29 @@ func TestApprovePullRequestOverride(t *testing.T) {
 		}),
 			input:       PullRequestApproval{Login: "dave", Repository: "octocat/hello-world", PullRequest: 7, ID: "ovr-0123456789abcdef", IsApprover: allowApprover},
 			wantRefusal: "is already approved"},
+		{name: "already approved by this approver answers with that approval", request: pullRequestOverride(func(r *storage.FreezeOverrideRequest) {
+			at := freezeTestNow.Add(-time.Minute)
+			r.ApprovedBy, r.ApprovedAt = "github:dave", &at
+		}),
+			input: PullRequestApproval{Login: "Dave", Repository: "octocat/hello-world", PullRequest: 7, ID: "ovr-0123456789abcdef", IsApprover: allowApprover},
+			check: func(t *testing.T, got *storage.FreezeOverrideRequest) {
+				assert.Equal(t, "github:dave", got.ApprovedBy, "the approval on record, not a new one")
+				require.NotNil(t, got.ApprovedAt)
+				assert.Equal(t, freezeTestNow.Add(-time.Minute), *got.ApprovedAt)
+			}},
+		{name: "already approved by this approver but expired", request: pullRequestOverride(func(r *storage.FreezeOverrideRequest) {
+			at := freezeTestNow.Add(-2 * time.Hour)
+			r.ApprovedBy, r.ApprovedAt = "github:dave", &at
+			r.ExpiresAt = freezeTestNow.Add(-time.Minute)
+		}),
+			input:       PullRequestApproval{Login: "dave", Repository: "octocat/hello-world", PullRequest: 7, ID: "ovr-0123456789abcdef", IsApprover: allowApprover},
+			wantRefusal: "is already approved"},
+		{name: "already approved by this approver, who has left the approver teams", request: pullRequestOverride(func(r *storage.FreezeOverrideRequest) {
+			at := freezeTestNow.Add(-time.Minute)
+			r.ApprovedBy, r.ApprovedAt = "github:dave", &at
+		}),
+			input:       PullRequestApproval{Login: "dave", Repository: "octocat/hello-world", PullRequest: 7, ID: "ovr-0123456789abcdef", IsApprover: func(context.Context) (bool, error) { return false, nil }},
+			wantRefusal: "may not approve", wantCause: ErrNotPullRequestApprover},
 		{name: "expired", request: pullRequestOverride(func(r *storage.FreezeOverrideRequest) { r.ExpiresAt = freezeTestNow.Add(-time.Minute) }),
 			input:       PullRequestApproval{Login: "dave", Repository: "octocat/hello-world", PullRequest: 7, ID: "ovr-0123456789abcdef", IsApprover: allowApprover},
 			wantRefusal: "expired"},

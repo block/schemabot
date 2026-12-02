@@ -3,6 +3,7 @@ package templates
 
 import (
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 
@@ -11,6 +12,8 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/cliname"
+	"github.com/block/schemabot/pkg/ddl"
+	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/glyph"
 	"github.com/block/schemabot/pkg/lintguidance"
 	"github.com/block/schemabot/pkg/presentation"
@@ -106,6 +109,13 @@ type DDLChange struct {
 	Namespace string
 	TableName string
 	DDL       string
+	// CatalogOnly marks a change the engine proved touches only the catalog,
+	// labelled above its DDL so a reader can tell it costs the same at any
+	// table size.
+	CatalogOnly bool
+	// Notes are facts the engine reported about running the change that its
+	// DDL does not show, each printed above the DDL as a comment.
+	Notes []string
 }
 
 // NamespaceChange groups DDL and VSchema changes for a single namespace (keyspace/schema).
@@ -258,8 +268,21 @@ func WriteSQLChanges(changes []DDLChange, dialect schema.Dialect) {
 		fmt.Printf(indentTable+"%s%s\n", progressSymbol(change.ChangeType), change.TableName)
 		// DDL uses the target dialect; only MySQL statements are combined.
 		fmt.Print(formatProgressDDLForDialect(dialect, change.DDL))
+		// Callouts follow the statement as text, outside its SQL (UX-10).
+		for _, line := range presentation.StatementCallouts(change.CatalogOnly, change.Notes) {
+			fmt.Println(indentContent + calloutIndent(line) + line)
+		}
 		fmt.Println()
 	}
+}
+
+// calloutIndent returns the extra indent that sets a callout's detail line
+// beneath the text of the ℹ️ line it details, rather than beneath the glyph.
+func calloutIndent(line string) string {
+	if strings.HasPrefix(line, presentation.CalloutDetailPrefix) {
+		return "   "
+	}
+	return ""
 }
 
 // combineAlterStatements combines multiple ALTER statements for the same table
@@ -422,9 +445,36 @@ func ddlSummaryParts(changes []DDLChange) []string {
 		// ChangeType arrives either bare ("ALTER") or with the proto enum
 		// prefix ("CHANGE_TYPE_ALTER"); both name the same operation.
 		op := strings.ToLower(strings.TrimPrefix(strings.ToUpper(c.ChangeType), "CHANGE_TYPE_"))
+		if op == ddl.StatementTypeToOp(ddl.StatementCreateTable) {
+			if set, ok := newObjectSetIn(c); ok {
+				counts.AddNewObjects(c.Namespace, set.Types, set.Tables)
+				continue
+			}
+		}
 		counts.AddTable(c.Namespace, op, c.TableName)
 	}
 	return ui.PlanSummaryParts(counts, len(changes), false)
+}
+
+// newObjectSetIn reports whether a create change is a PostgreSQL set of new
+// objects: enum types created together with the new tables that use them,
+// stored under the first table. Only the PostgreSQL planner emits one, and no
+// MySQL or Vitess create parses as one, so every other create is counted as
+// the single table it names.
+func newObjectSetIn(c DDLChange) (ddl.NewObjectSet, bool) {
+	parser, err := ddl.ParserForDialect(schema.DialectPostgres)
+	if err != nil {
+		slog.Warn("plan summary cannot read a set of new objects; it is counted as one table to create",
+			"namespace", c.Namespace, "table", c.TableName, "error", err)
+		return ddl.NewObjectSet{}, false
+	}
+	set, err := ddl.ParseNewObjectSet(parser, c.DDL)
+	if err != nil {
+		slog.Debug("plan summary counts a create as one table: it is not a set of new objects",
+			"namespace", c.Namespace, "table", c.TableName, "reason", err)
+		return ddl.NewObjectSet{}, false
+	}
+	return set, true
 }
 
 // WriteOptions writes the options section if any flags are set.
@@ -444,18 +494,97 @@ func WriteOptions(deferCutover bool, skipRevert bool) {
 // WriteLintViolations writes advisory lint findings, mirroring the unsafe
 // changes list shape: a count in the header and "table: message" items.
 func WriteLintViolations(warnings []apitypes.LintViolationResponse) {
+	WriteRolloutLintViolations(warnings, presentation.TargetNoun, 0)
+}
+
+// WriteRolloutLintViolations writes a rollout's advisory lint findings the
+// way WriteLintViolations does, naming the members that raised a finding only
+// some of the rollout's members did. total is how many members the rollout
+// has, so a long list of them reads as coverage.
+func WriteRolloutLintViolations(warnings []apitypes.LintViolationResponse, noun presentation.Noun, total int) {
 	if len(warnings) == 0 {
 		return
 	}
-	fmt.Printf("%s Lint Warnings (%d):\n", glyph.Tip, len(warnings))
-	for _, w := range warnings {
-		if w.Table != "" {
-			fmt.Printf("  • %s: %s\n", w.Table, w.Message)
+	findings := foldLintTies(warnings)
+	fmt.Printf("%s Lint Warnings (%d):\n", glyph.Tip, len(findings))
+	for _, f := range findings {
+		w := f.LintViolationResponse
+		if label := lintLabel(w, noun, total); label != "" {
+			fmt.Printf("  • %s: %s\n", label, w.Message)
 		} else {
 			fmt.Printf("  • %s\n", w.Message)
 		}
+		if len(f.tieValues) > 0 {
+			fmt.Printf("    %s\n", presentation.LintTieSentence(f.tieValues, func(name string) string { return name }))
+		}
+		// The linter's own advice, indented under the finding it belongs to.
+		// Every line is indented, so advice that wraps stays under its finding.
+		if w.Suggestion != "" {
+			for line := range strings.SplitSeq(strings.TrimRight(w.Suggestion, "\n"), "\n") {
+				fmt.Printf("    %s\n", line)
+			}
+		}
 	}
 	fmt.Println()
+}
+
+// lintFinding is a lint finding as the CLI lists it: the finding, and, when
+// it stands for a whole cross-table tie, the values the column takes with
+// the tables that take each.
+type lintFinding struct {
+	apitypes.LintViolationResponse
+	tieValues []presentation.LintTieValue
+}
+
+// foldLintTies folds each cross-table tie into its first finding, the way the
+// PR comment does, so both list a column split evenly between collations or
+// types as one finding that names every table.
+func foldLintTies(warnings []apitypes.LintViolationResponse) []lintFinding {
+	findings := make([]lintFinding, len(warnings))
+	for i, w := range warnings {
+		findings[i] = lintFinding{LintViolationResponse: w}
+	}
+	return presentation.FoldLintTies(findings,
+		func(f lintFinding) presentation.LintTieFacts {
+			return presentation.LintTieFacts{
+				Linter:    f.Linter,
+				Table:     f.Table,
+				Column:    f.Column,
+				Context:   f.Context,
+				Namespace: f.Namespace,
+				Scope:     strings.Join(f.Targets, ","),
+			}
+		},
+		func(f lintFinding, values []presentation.LintTieValue) lintFinding {
+			f.tieValues = values
+			return f
+		})
+}
+
+// lintLabel is the label a lint finding's line leads with: its table, if
+// given, and the rollout members that raised it when not every member did.
+func lintLabel(w apitypes.LintViolationResponse, noun presentation.Noun, total int) string {
+	if len(w.Targets) == 0 {
+		return w.Table
+	}
+	targets := lintMembers(w.Targets, noun, total)
+	if w.Table == "" {
+		return "on " + targets
+	}
+	return w.Table + " on " + targets
+}
+
+// lintMembers names the members that raised a finding: by name when few did,
+// else by how many of the rollout's members did.
+func lintMembers(members []string, noun presentation.Noun, total int) string {
+	switch {
+	case len(members) > memberNamesInlineLimit:
+		return presentation.CoveragePhrase(noun, len(members), total)
+	case len(members) == 1:
+		return noun.Singular + " " + members[0]
+	default:
+		return noun.Plural + " " + strings.Join(members, ", ")
+	}
 }
 
 // WriteEnvironmentHeader writes an environment section header.
@@ -511,13 +640,25 @@ func WriteExemptTables(groups []*apitypes.ExemptTablesResponse) {
 		if more > 0 {
 			names += fmt.Sprintf(", and %d more", more)
 		}
-		fmt.Printf(glyph.Info+"  Ignored tables in namespace %s (%s): %s\n",
-			group.Namespace, group.Reason, names)
+		fmt.Printf(glyph.Info+"  Tables in %s %s: %s\n",
+			group.Namespace, exemptCauseText(presentation.ExemptTablesCause(group.Reason)), names)
 		wrote = true
 	}
 	if wrote {
 		fmt.Println()
 	}
+}
+
+// exemptCauseText renders why tables were exempted as terminal text.
+func exemptCauseText(cause presentation.ExemptCause) string {
+	text := cause.Text
+	if cause.Setting != "" {
+		text += " " + cause.Setting
+	}
+	if cause.Unrecognized != "" {
+		text += " (" + cause.Unrecognized + ")"
+	}
+	return text
 }
 
 // WriteUnmatchedDropTables writes one line per drop_tables entry that names
@@ -534,6 +675,27 @@ func WriteUnmatchedDropTables(entries []string) {
 		fmt.Println(glyph.Attention + "  " + presentation.UnmatchedDropTablesMore("drop_tables", more))
 	}
 	if len(entries) > 0 {
+		fmt.Println()
+	}
+}
+
+// WriteRollbackBlockers writes, per namespace, that an apply of the plan
+// cannot be rolled back and which tables are why, as the PR comment does.
+// No-op when every changed namespace's current schema was saved, which is the
+// ordinary case.
+func WriteRollbackBlockers(changes []*apitypes.SchemaChangeResponse) {
+	for _, change := range changes {
+		if change == nil || len(change.RollbackBlockers) == 0 {
+			continue
+		}
+		fmt.Println(glyph.Attention + "  " + presentation.RollbackNotCaptured(change.Namespace))
+		shown, more := presentation.RollbackBlockersShown(len(change.RollbackBlockers))
+		for _, table := range change.RollbackBlockers[:shown] {
+			fmt.Printf("     - %s: %s\n", table.Table, table.Reason)
+		}
+		if more > 0 {
+			fmt.Printf("     - %s\n", presentation.RollbackBlockersMore(more))
+		}
 		fmt.Println()
 	}
 }
@@ -580,6 +742,122 @@ func WriteChangeNotice(severity, heading string, changes []UnsafeChange) {
 		fmt.Printf("  %d. %s: %s\n", i+1, c.Table, reason)
 	}
 	fmt.Println()
+}
+
+// BlockedChange is a planned change its engine refuses to run. Causes is the
+// engine's reason split into its independent causes, each a remedy of its
+// own. Shards names the shards it is refused on, empty for a change planned
+// once for its namespace, and TotalShards is how many shards the plan covers.
+type BlockedChange struct {
+	Table  string
+	Causes []string
+	// Steps is how many of the table's statements the reason refuses. Zero
+	// reads as one.
+	Steps       int
+	Shards      []string
+	TotalShards int
+}
+
+// BlockedChangeNotices is the plan's blocked changes, each with its engine's
+// reason split into causes, from the same derivation the PR comment lists.
+func BlockedChangeNotices(result *apitypes.PlanResponse) []BlockedChange {
+	var notices []BlockedChange
+	for _, bc := range result.BlockedChanges() {
+		var causes []string
+		for _, cause := range engine.BlockedCauses(bc.Reason) {
+			if cause = presentation.InlineBlockedCause(cause); cause != "" {
+				causes = append(causes, cause)
+			}
+		}
+		notices = append(notices, BlockedChange{
+			Table:       bc.Table,
+			Causes:      causes,
+			Steps:       bc.Steps,
+			Shards:      bc.Shards,
+			TotalShards: bc.TotalShards,
+		})
+	}
+	return notices
+}
+
+// WriteBlockedChanges lists the changes the engine refuses to run, under the
+// heading the PR comment uses. Each cause after a change's first is its own
+// line, since each needs its own fix. An apply refuses these whatever its
+// flags, so the section names the refusal rather than asking for consent.
+// heading names what the refused command cannot do, and remedy closes the
+// list with that command's next step.
+func WriteBlockedChanges(changes []BlockedChange, heading, remedy string) {
+	if len(changes) == 0 {
+		return
+	}
+	fmt.Printf("%s %s: %s the engine refuses to execute\n", glyph.Refused, heading, BlockedChangeCount(changes))
+	for _, line := range BlockedChangeLines(changes) {
+		fmt.Printf("  %s\n", line)
+	}
+	fmt.Println()
+	fmt.Println(remedy)
+	fmt.Println()
+}
+
+// BlockedChangeCount counts the statements changes refuse, as "1 change" or
+// "3 changes". A change whose step count is unknown counts as one.
+func BlockedChangeCount(changes []BlockedChange) string {
+	n := 0
+	for _, c := range changes {
+		n += max(c.Steps, 1)
+	}
+	if n == 1 {
+		return "1 change"
+	}
+	return fmt.Sprintf("%d changes", n)
+}
+
+// BlockedChangeLines lists changes one line per table, "- <table>: <cause>",
+// with each further cause on its own indented line, since each needs its
+// own fix.
+func BlockedChangeLines(changes []BlockedChange) []string {
+	var lines []string
+	for _, c := range changes {
+		table := blockedChangeLabel(c)
+		if len(c.Causes) == 0 {
+			lines = append(lines, "- "+table)
+			continue
+		}
+		lines = append(lines, fmt.Sprintf("- %s: %s", table, c.Causes[0]))
+		for _, cause := range c.Causes[1:] {
+			lines = append(lines, "  - "+cause)
+		}
+	}
+	return lines
+}
+
+// blockedChangeLabel names a blocked change's table, with how many of its
+// statements are refused when there are several, and the shards it is
+// refused on, as the PR comment does.
+func blockedChangeLabel(c BlockedChange) string {
+	var details []string
+	if c.Steps > 1 {
+		details = append(details, fmt.Sprintf("%d steps", c.Steps))
+	}
+	if len(c.Shards) > 0 {
+		details = append(details, blockedShardList(c.Shards, c.TotalShards))
+	}
+	if len(details) == 0 {
+		return c.Table
+	}
+	return fmt.Sprintf("%s (%s)", c.Table, strings.Join(details, "; "))
+}
+
+// blockedShardList names the shards a blocked change is refused on: by name
+// when they are few, and as coverage ("all 32 shards") when they are many.
+func blockedShardList(shards []string, total int) string {
+	if len(shards) > presentation.MemberNamesInlineLimit {
+		return presentation.CoveragePhrase(presentation.ShardNoun, len(shards), total)
+	}
+	if len(shards) == 1 {
+		return presentation.ShardNoun.Singular + " " + shards[0]
+	}
+	return presentation.ShardNoun.Plural + " " + strings.Join(shards, ", ")
 }
 
 // WriteUnsafeChangesBlocked writes the unsafe changes list and instruction to re-run with --allow-unsafe.

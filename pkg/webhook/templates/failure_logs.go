@@ -5,6 +5,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/block/schemabot/pkg/presentation"
 )
 
 // LogEntryData is one apply log line rendered into the recent-logs section of
@@ -284,20 +286,23 @@ func formatLogEntryLine(entry LogEntryData) string {
 // newlines (which would break the one-line-per-entry format and the size
 // accounting), a ``` sequence (which would close the fence and let the rest
 // of the text render as comment markup), ANSI or bidi control characters
-// (which visually reorder or recolor the rendered text), or connection
-// endpoints (which leak internal infrastructure the error block above
-// already redacts). Newlines collapse to spaces; control characters are
-// stripped before the fence check so that removing them cannot join
-// backticks into a new fence; backtick runs are then split with a space
-// until no fence marker remains; endpoints are redacted with the same rules
-// as the comment error sanitizer.
+// (which visually reorder or recolor the rendered text), row values such
+// as the bounds of a key range, or connection endpoints (which leak internal
+// infrastructure the error block above already redacts). Newlines collapse
+// to spaces; control characters are stripped before the fence check so that
+// removing them cannot join backticks into a new fence; row values are
+// redacted before backtick runs are split, so the split cannot hide a quoted
+// column from the redaction; backtick runs are then split with a space until
+// no fence marker remains; endpoints are redacted with the same rules as the
+// comment error sanitizer.
 func sanitizeLogText(text string) string {
 	text = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ").Replace(text)
-	text = stripControlText(text)
+	text = presentation.StripControlText(text)
+	text = presentation.RedactRowValues(text)
 	for strings.Contains(text, "```") {
 		text = strings.ReplaceAll(text, "```", "`` `")
 	}
-	text = redactConnectionDetails(text)
+	text = presentation.RedactConnectionDetails(text)
 	return text
 }
 

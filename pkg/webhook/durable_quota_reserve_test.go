@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"net/url"
 	"strings"
 	"testing"
@@ -28,12 +29,41 @@ func quotaReserveRefusalError(resetAt time.Time) error {
 	return fmt.Errorf("auto-plan for durable delivery delivery-driver-1 (octocat/hello-world#7): %w", httpErr)
 }
 
+// reserveJitter is the extra the tests' jitter adds to a quota reserve
+// refusal's reset time.
+const reserveJitter = 11 * time.Second
+
+// pinQuotaReserveJitter pins the quota reserve retry's jitter on h to
+// reserveJitter and every other retry jitter to zero.
+func pinQuotaReserveJitter(h *Handler) {
+	h.durableWebhookRetryJitterOverride = func(limit time.Duration) time.Duration {
+		if limit == quotaReserveRetryJitter {
+			return reserveJitter
+		}
+		return 0
+	}
+}
+
+// seededJitter returns a jitter that picks a duration between zero and limit,
+// inclusive, from a fixed seed, so a test sees the same spread every run.
+func seededJitter() func(limit time.Duration) time.Duration {
+	source := rand.New(rand.NewPCG(1, 2))
+	return func(limit time.Duration) time.Duration {
+		if limit <= 0 {
+			return 0
+		}
+		return time.Duration(source.Int64N(int64(limit) + 1))
+	}
+}
+
 // driveQuotaReserveDelivery drives one claim of event whose processing fails
-// retryably with processErr.
+// retryably with processErr, with the quota reserve retry's jitter pinned to
+// reserveJitter and the backoff's to zero.
 func driveQuotaReserveDelivery(t *testing.T, event *storage.WebhookEvent, processErr error) *scriptedWebhookEventStore {
 	t.Helper()
 	store := newScriptedWebhookEventStore(event)
 	h := newDurableDriverHandler(t, store, nil, nil)
+	pinQuotaReserveJitter(h)
 	h.durableWebhookProcessOverride = func(context.Context, *storage.WebhookEvent) (bool, error) {
 		return true, processErr
 	}
@@ -60,7 +90,7 @@ func TestDurableWebhookDriverRetriesQuotaReserveRefusalAtResetWithoutChargingAtt
 			require.Len(t, store.failedUncharged, 1)
 			failure := <-store.failedUncharged
 			require.NotNil(t, failure.retryAfter)
-			assert.True(t, resetAt.Equal(*failure.retryAfter), "retry at the quota reset %s, got %s", resetAt, failure.retryAfter)
+			assert.True(t, resetAt.Add(reserveJitter).Equal(*failure.retryAfter), "retry at the quota reset %s plus the jitter, got %s", resetAt, failure.retryAfter)
 			assert.Contains(t, failure.errMsg, ghclient.ErrGitHubQuotaReserved.Error())
 		})
 	}
@@ -98,7 +128,7 @@ func TestDurableWebhookDriverRetriesChargedQuotaReserveRefusalAtResetOnLaterAtte
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			event := durablePullRequestEvent(t)
-			event.ReceivedAt = time.Now().Add(-quotaReserveUnchargedWindow - time.Minute)
+			event.ReceivedAt = time.Now().Add(-unchargedRefusalWindow - time.Minute)
 			event.Attempts = tc.attempt - 1 // FindNext claim increments to attempt
 			resetAt := time.Now().Add(tc.resetAfter).Truncate(time.Second)
 
@@ -108,7 +138,7 @@ func TestDurableWebhookDriverRetriesChargedQuotaReserveRefusalAtResetOnLaterAtte
 			require.Len(t, store.failed, 1)
 			failure := <-store.failed
 			require.NotNil(t, failure.retryAfter)
-			assert.True(t, resetAt.Equal(*failure.retryAfter), "retry at the quota reset %s, got %s", resetAt, failure.retryAfter)
+			assert.True(t, resetAt.Add(reserveJitter).Equal(*failure.retryAfter), "retry at the quota reset %s plus the jitter, got %s", resetAt, failure.retryAfter)
 		})
 	}
 }
@@ -120,7 +150,7 @@ func TestDurableWebhookDriverRetriesChargedQuotaReserveRefusalAtResetOnLaterAtte
 func TestDurableWebhookDriverChargesQuotaReserveRefusalsAfterUnchargedWindow(t *testing.T) {
 	t.Run("retries at the reset and charges the attempt", func(t *testing.T) {
 		event := durablePullRequestEvent(t)
-		event.ReceivedAt = time.Now().Add(-quotaReserveUnchargedWindow - time.Minute)
+		event.ReceivedAt = time.Now().Add(-unchargedRefusalWindow - time.Minute)
 		resetAt := time.Now().Add(25 * time.Minute).Truncate(time.Second)
 
 		store := driveQuotaReserveDelivery(t, event, quotaReserveRefusalError(resetAt))
@@ -129,12 +159,12 @@ func TestDurableWebhookDriverChargesQuotaReserveRefusalsAfterUnchargedWindow(t *
 		require.Len(t, store.failed, 1)
 		failure := <-store.failed
 		require.NotNil(t, failure.retryAfter)
-		assert.True(t, resetAt.Equal(*failure.retryAfter), "retry at the quota reset %s, got %s", resetAt, failure.retryAfter)
+		assert.True(t, resetAt.Add(reserveJitter).Equal(*failure.retryAfter), "retry at the quota reset %s plus the jitter, got %s", resetAt, failure.retryAfter)
 	})
 
 	t.Run("goes terminal at the attempt cap", func(t *testing.T) {
 		event := durablePullRequestEvent(t)
-		event.ReceivedAt = time.Now().Add(-quotaReserveUnchargedWindow - time.Minute)
+		event.ReceivedAt = time.Now().Add(-unchargedRefusalWindow - time.Minute)
 		event.Attempts = maxDurableWebhookAttempts - 1
 
 		store := driveQuotaReserveDelivery(t, event, quotaReserveRefusalError(time.Now().Add(25*time.Minute)))
@@ -173,14 +203,14 @@ func TestDurableWebhookDriverRecordsQuotaReserveRetry(t *testing.T) {
 			name:        "inside the uncharged window",
 			wantOutcome: "quota_reserve_deferred",
 			wantLevel:   "INFO",
-			wantMessage: "durable webhook delivery was refused by the GitHub quota reserve; it will be retried when the quota resets without spending an attempt",
+			wantMessage: "durable webhook delivery was refused by the GitHub quota reserve; it will be retried after the quota resets without spending an attempt",
 		},
 		{
 			name:        "past the uncharged window",
-			receivedAgo: quotaReserveUnchargedWindow + time.Minute,
+			receivedAgo: unchargedRefusalWindow + time.Minute,
 			wantOutcome: "retrying",
 			wantLevel:   "WARN",
-			wantMessage: "durable webhook delivery was refused by the GitHub quota reserve more than the uncharged window after it was received; it will be retried when the quota resets and this refusal spent an attempt",
+			wantMessage: "durable webhook delivery was refused by the GitHub quota reserve more than the uncharged window after it was received; it will be retried after the quota resets and this refusal spent an attempt",
 		},
 	}
 	for _, tc := range tests {
@@ -193,6 +223,7 @@ func TestDurableWebhookDriverRecordsQuotaReserveRetry(t *testing.T) {
 			h := newDurableDriverHandler(t, store, nil, nil)
 			var logs bytes.Buffer
 			h.logger = slog.New(slog.NewJSONHandler(&logs, nil))
+			pinQuotaReserveJitter(h)
 			h.durableWebhookProcessOverride = func(context.Context, *storage.WebhookEvent) (bool, error) {
 				return true, quotaReserveRefusalError(resetAt)
 			}
@@ -225,7 +256,7 @@ func TestDurableWebhookDriverRecordsQuotaReserveRetry(t *testing.T) {
 				assert.Equal(t, event.TenantID, entry["installation_id"])
 				assert.Equal(t, "fetch_file_content", entry["github_operation"])
 				assert.Equal(t, resetAt.UTC().Format(time.RFC3339), entry["reset_time"])
-				assert.Equal(t, resetAt.UTC().Format(time.RFC3339), entry["retry_at"])
+				assert.Equal(t, resetAt.Add(reserveJitter).UTC().Format(time.RFC3339), entry["retry_at"])
 			}
 			assert.Equal(t, 1, matched, "exactly one quota reserve retry log line: %s", logs.String())
 		})
@@ -249,30 +280,84 @@ func TestDiscoveryKeepsQuotaRefusalOnTheErrorChain(t *testing.T) {
 
 // The retry time follows the reported reset, with a short floor for a reset
 // that has passed and a cap for a reset further out than GitHub's hourly
-// window allows.
+// window allows, plus a random extra of up to quotaReserveRetryJitter that
+// never carries it past the cap.
 func TestQuotaReserveRetryAt(t *testing.T) {
 	now := time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)
+	horizon := now.Add(ghclient.QuotaResetHorizon)
 	tests := []struct {
-		name    string
-		resetAt time.Time
-		want    time.Time
+		name      string
+		resetAt   time.Time
+		earliest  time.Time
+		wantLimit time.Duration
 	}{
-		{name: "reset ahead", resetAt: now.Add(37 * time.Minute), want: now.Add(37 * time.Minute)},
-		{name: "reset already passed", resetAt: now.Add(-5 * time.Minute), want: now.Add(quotaReserveRetryFloor)},
-		{name: "reset sooner than the floor", resetAt: now.Add(time.Second), want: now.Add(quotaReserveRetryFloor)},
-		{name: "zero reset", resetAt: time.Time{}, want: now.Add(quotaReserveRetryFloor)},
-		{name: "reset at the horizon", resetAt: now.Add(ghclient.QuotaResetHorizon), want: now.Add(ghclient.QuotaResetHorizon)},
-		{name: "reset past the horizon", resetAt: now.Add(30 * 24 * time.Hour), want: now.Add(ghclient.QuotaResetHorizon)},
+		{name: "reset ahead", resetAt: now.Add(37 * time.Minute), earliest: now.Add(37 * time.Minute), wantLimit: quotaReserveRetryJitter},
+		{name: "reset already passed", resetAt: now.Add(-5 * time.Minute), earliest: now.Add(quotaReserveRetryFloor), wantLimit: quotaReserveRetryJitter},
+		{name: "reset sooner than the floor", resetAt: now.Add(time.Second), earliest: now.Add(quotaReserveRetryFloor), wantLimit: quotaReserveRetryJitter},
+		{name: "zero reset", resetAt: time.Time{}, earliest: now.Add(quotaReserveRetryFloor), wantLimit: quotaReserveRetryJitter},
+		{name: "reset just short of the horizon", resetAt: horizon.Add(-20 * time.Second), earliest: horizon.Add(-20 * time.Second), wantLimit: 20 * time.Second},
+		{name: "reset at the horizon", resetAt: horizon, earliest: horizon, wantLimit: 0},
+		{name: "reset past the horizon", resetAt: now.Add(30 * 24 * time.Hour), earliest: horizon, wantLimit: 0},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, quotaReserveRetryAt(tc.resetAt, now))
+			seeded := seededJitter()
+			var gotLimit time.Duration
+			jitter := func(limit time.Duration) time.Duration {
+				gotLimit = limit
+				return seeded(limit)
+			}
+
+			retryAt := quotaReserveRetryAt(tc.resetAt, now, jitter)
+
+			assert.Equal(t, tc.wantLimit, gotLimit, "the extra is limited to the jitter, and to what is left before the horizon")
+			assert.False(t, retryAt.Before(tc.earliest), "retry at %s is before %s", retryAt, tc.earliest)
+			assert.False(t, retryAt.After(tc.earliest.Add(tc.wantLimit)), "retry at %s is after %s plus %s", retryAt, tc.earliest, tc.wantLimit)
+			assert.False(t, retryAt.After(horizon), "retry at %s is past the horizon %s", retryAt, horizon)
+			if tc.wantLimit > 0 {
+				assert.True(t, retryAt.After(tc.earliest), "the fixed seed adds an extra to %s, got %s", tc.earliest, retryAt)
+			}
 		})
 	}
 }
 
-// A refused delivery whose reset has passed is retried after the floor, not
-// at once and not a minute later.
+// Forty auto-plans for one installation that the quota reserve refused until
+// the same reset are retried across the minute after the reset, and no later,
+// so they do not all replay their reads in the same second. Retry times are
+// counted by whole second, the grain at which a burst spends the quota: the
+// jitter is random, so two deliveries may share a second, but most land in
+// seconds of their own.
+func TestDurableWebhookDriverSpreadsQuotaReserveRetriesAfterTheReset(t *testing.T) {
+	const deliveries = 40
+	resetAt := time.Now().Add(40 * time.Minute).Truncate(time.Second)
+	jitter := seededJitter()
+	retrySeconds := make(map[time.Time]int, deliveries)
+	for i := range deliveries {
+		event := durablePullRequestEvent(t)
+		event.DeliveryID = fmt.Sprintf("delivery-burst-%d", i)
+		store := newScriptedWebhookEventStore(event)
+		h := newDurableDriverHandler(t, store, nil, nil)
+		h.durableWebhookRetryJitterOverride = jitter
+		h.durableWebhookProcessOverride = func(context.Context, *storage.WebhookEvent) (bool, error) {
+			return true, quotaReserveRefusalError(resetAt)
+		}
+		require.True(t, h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0"))
+
+		require.Len(t, store.failedUncharged, 1)
+		failure := <-store.failedUncharged
+		require.NotNil(t, failure.retryAfter)
+		assert.False(t, failure.retryAfter.Before(resetAt), "delivery %d retries at %s, before the reset %s", i, failure.retryAfter, resetAt)
+		assert.False(t, failure.retryAfter.After(resetAt.Add(time.Minute)), "delivery %d retries at %s, more than the minute the configuration docs promise after the reset %s", i, failure.retryAfter, resetAt)
+		retrySeconds[failure.retryAfter.Truncate(time.Second)]++
+	}
+	// A burst that all retries within a few seconds of the reset fills a few
+	// buckets; forty draws over sixty seconds fill about thirty.
+	assert.GreaterOrEqual(t, len(retrySeconds), deliveries/2,
+		"the refused deliveries retry in %d distinct seconds, so they still replay in a burst: %v", len(retrySeconds), retrySeconds)
+}
+
+// A refused delivery whose reset has passed is retried after the floor plus
+// the jitter, not at once.
 func TestDurableWebhookDriverRetriesPastQuotaResetAfterFloor(t *testing.T) {
 	before := time.Now()
 	store := driveQuotaReserveDelivery(t, durablePullRequestEvent(t), quotaReserveRefusalError(before.Add(-time.Minute)))
@@ -280,5 +365,5 @@ func TestDurableWebhookDriverRetriesPastQuotaResetAfterFloor(t *testing.T) {
 	require.Len(t, store.failedUncharged, 1)
 	failure := <-store.failedUncharged
 	require.NotNil(t, failure.retryAfter)
-	assert.WithinDuration(t, before.Add(quotaReserveRetryFloor), *failure.retryAfter, 5*time.Second)
+	assert.WithinDuration(t, before.Add(quotaReserveRetryFloor+reserveJitter), *failure.retryAfter, 5*time.Second)
 }

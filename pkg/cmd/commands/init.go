@@ -27,14 +27,14 @@ import (
 // InitCmd accepts explicit inputs or collects missing decisions in a terminal.
 // Both routes use the same initialization workflow.
 type InitCmd struct {
-	Sample         bool         `help:"Start a disposable local MySQL or PostgreSQL database with sample tables (requires Docker)"`
+	Sample         bool         `help:"Start a disposable local MySQL, PostgreSQL, or Vitess database with sample tables (requires Docker)"`
 	NonInteractive bool         `name:"non-interactive" help:"Never prompt; report missing inputs instead"`
 	interactive    bool         `kong:"-"`
 	progress       func(string) `kong:"-"`
 	ReuseSchema    bool         `name:"reuse-schema" help:"Verify existing desired files without replacing them"`
 	Database       string       `short:"d" help:"Name to register for this database"`
 	Environment    string       `short:"e" help:"Environment to initialize"`
-	Type           string       `help:"Database engine: mysql or postgres"`
+	Type           string       `help:"Database engine: mysql, postgres, or vitess"`
 	DSN            string       `help:"Target connection as env:VARIABLE or file:/absolute/path (credentials stay out of schema files)"`
 	Integrated     bool         `help:"Create a separate schemabot database on the application server for SchemaBot state"`
 	StorageDSN     string       `name:"storage-dsn" help:"Existing separate state database as env:VARIABLE or file:/absolute/path; startup initializes SchemaBot metadata tables"`
@@ -42,6 +42,13 @@ type InitCmd struct {
 	Namespaces     []string     `name:"namespace" help:"Explicit namespace to import; repeat for multiple namespaces"`
 	Runtime        string       `default:"local" help:"Local runtime identity"`
 	JSON           bool         `name:"json" help:"Return the verified setup result as JSON"`
+
+	// Set by sample setup for a Vitess sample. The engine reaches such a target
+	// through a PlanetScale-compatible API, named by DSN, and reads shards and
+	// schema over the keyspace's own vtgate endpoint.
+	organization string `kong:"-"`
+	tokenRef     string `kong:"-"`
+	vtgateDSN    string `kong:"-"`
 }
 
 type initResult struct {
@@ -52,6 +59,84 @@ type initResult struct {
 	PlanID      string `json:"plan_id"`
 	Tables      int32  `json:"tables"`
 	Verified    bool   `json:"verified"`
+	// PreviousProfile is the profile a reused schemabot.yaml named before
+	// init recorded Profile in it, when the two differ.
+	PreviousProfile string `json:"previous_profile,omitempty"`
+	// SkippedTables are live tables schema files cannot describe. The
+	// written schemabot.yaml lists each in ignore_tables, so SchemaBot leaves
+	// them alone.
+	SkippedTables []initSkippedTable `json:"skipped_tables,omitempty"`
+	// LeftOutIndexes are live indexes the schema files leave out because the
+	// table does not deliver them, each with its fix.
+	LeftOutIndexes []initLeftOutIndex `json:"left_out_indexes,omitempty"`
+	// UnmanagedObjects are live schema objects the schema files do not
+	// declare, such as views, functions, triggers and partitions. SchemaBot
+	// leaves them as they are, and a database built from the files lacks them.
+	UnmanagedObjects []initUnmanagedObject `json:"unmanaged_objects,omitempty"`
+}
+
+// initUnmanagedObject is one live object the schema files do not declare.
+type initUnmanagedObject struct {
+	Namespace string `json:"namespace"`
+	Kind      string `json:"kind"`
+	Name      string `json:"name"`
+}
+
+// initUnmanagedObjects collects the objects the schema files do not declare,
+// by namespace in name order.
+func initUnmanagedObjects(pulled *apitypes.PullSchemaResponse) []initUnmanagedObject {
+	var out []initUnmanagedObject
+	for _, namespace := range sortedPulledNamespaces(pulled) {
+		ns := pulled.Namespaces[namespace]
+		if ns == nil {
+			continue
+		}
+		for _, object := range ns.UnmanagedObjects {
+			out = append(out, initUnmanagedObject{Namespace: namespace, Kind: object.Kind, Name: object.Name})
+		}
+	}
+	return out
+}
+
+// initLeftOutIndex is one index the import left out, and how to clear it.
+type initLeftOutIndex struct {
+	Namespace string `json:"namespace"`
+	Table     string `json:"table"`
+	Index     string `json:"index"`
+	Reason    string `json:"reason"`
+}
+
+// initLeftOutIndexes collects the indexes the pull left out, by namespace in
+// name order.
+func initLeftOutIndexes(pulled *apitypes.PullSchemaResponse) []initLeftOutIndex {
+	var out []initLeftOutIndex
+	for _, namespace := range sortedPulledNamespaces(pulled) {
+		ns := pulled.Namespaces[namespace]
+		if ns == nil {
+			continue
+		}
+		for _, ix := range ns.LeftOutIndexes {
+			out = append(out, initLeftOutIndex{Namespace: namespace, Table: ix.Table, Index: ix.Index, Reason: ix.Reason})
+		}
+	}
+	return out
+}
+
+// initSkippedTable is one table the import skipped, and why.
+type initSkippedTable struct {
+	Namespace string `json:"namespace"`
+	Table     string `json:"table"`
+	Reason    string `json:"reason"`
+}
+
+func initSkippedTables(groups []skippedTableGroup) []initSkippedTable {
+	var out []initSkippedTable
+	for _, group := range groups {
+		for _, table := range group.Tables {
+			out = append(out, initSkippedTable{Namespace: group.Namespace, Table: table.Table, Reason: table.Reason})
+		}
+	}
+	return out
 }
 
 func (cmd *InitCmd) Run(ctx context.Context, g *Globals) error {
@@ -88,20 +173,21 @@ func (cmd *InitCmd) Run(ctx context.Context, g *Globals) error {
 	}
 	display := *result
 	display.SchemaDir = cmd.SchemaDir
-	cfg, err := client.LoadConfig()
+	selected, err := cmd.nextPlanProfile(result.SchemaDir, result.Profile)
 	if err != nil {
-		return fmt.Errorf("load CLI configuration after initialization: %w", err)
-	}
-	defaultProfile := cfg.DefaultProfile
-	if defaultProfile == "" {
-		defaultProfile = "default"
+		return err
 	}
 	invocation := cliname.Name()
 	if cliname.FromArgs(os.Args[1:]) == "" {
 		invocation = initCommandName(invocation, os.Args[0])
 	}
-	fmt.Print(initCompletion(&display, cmd.Environment, defaultProfile, invocation))
-	return nil
+	fmt.Print(initCompletion(&display, cmd.Environment, selected, invocation))
+	if !cmd.interactive {
+		slog.Debug("init is not interactive; printing the GitHub step instead of offering it")
+		fmt.Printf("  To have SchemaBot plan pull requests, connect GitHub:\n\n    %s\n\n", createAppCommand(invocation, cmd.SchemaDir))
+		return nil
+	}
+	return defaultInitGitHub(os.Stdin, os.Stdout).offerGitHub(ctx, cmd.SchemaDir, invocation)
 }
 
 func (cmd *InitCmd) initialize(ctx context.Context, g *Globals) (*initResult, error) {
@@ -111,7 +197,7 @@ func (cmd *InitCmd) initialize(ctx context.Context, g *Globals) (*initResult, er
 	if cmd.Integrated && cmd.StorageDSN != "" {
 		return nil, fmt.Errorf("choose --integrated or --storage-dsn, not both")
 	}
-	storage := api.StorageConfig{Dialect: cmd.Type, DSN: cmd.StorageDSN}
+	storage := api.StorageConfig{Dialect: storageDialect(cmd.Type), DSN: cmd.StorageDSN}
 	if cmd.Integrated {
 		storage.DSN = cmd.DSN
 		storage.Database = "schemabot"
@@ -186,11 +272,24 @@ func (cmd *InitCmd) initialize(ctx context.Context, g *Globals) (*initResult, er
 		return nil, err
 	}
 	if err := localsetup.CheckConnection(ctx, cmd.Type, targetDSN); err != nil {
-		return nil, unregisteredInitError(ctx, fmt.Errorf("check %s before registering runtime: %w", cmd.DSN, err), initCancelledBeforeRegistration)
+		return nil, unregisteredInitError(ctx, fmt.Errorf("check %s: %w", cmd.DSN, err), initCancelledBeforeRegistration)
+	}
+	connection := api.EnvironmentConfig{DSN: cmd.DSN}
+	// A Vitess target is reached through a PlanetScale-compatible API, so the
+	// engine needs the endpoint, the organization holding the database, and the
+	// service token, where a SQL engine needs only a connection string.
+	if cmd.Type == "vitess" {
+		connection.APIURL = targetDSN
+		connection.Organization = cmd.organization
+		connection.TokenSecretRef = cmd.tokenRef
+		// DSN on a Vitess environment is the vtgate MySQL endpoint, not the
+		// API: the engine queries shards and schema over it, and storage
+		// isolation reads it as the database connection it is.
+		connection.DSN = cmd.vtgateDSN
 	}
 	registration := localsetup.Registration{
 		Database: cmd.Database, Environment: cmd.Environment, Engine: cmd.Type,
-		Connection: api.EnvironmentConfig{DSN: cmd.DSN}, Storage: storage,
+		Connection: connection, Storage: storage,
 	}
 	if cmd.Integrated {
 		cmd.reportProgress("Preparing a separate schemabot database on your server...")
@@ -202,13 +301,13 @@ func (cmd *InitCmd) initialize(ctx context.Context, g *Globals) (*initResult, er
 		if err != nil {
 			return nil, err
 		}
-		if err := localsetup.CheckConnection(ctx, cmd.Type, stateDSN); err != nil {
-			return nil, unregisteredInitError(ctx, fmt.Errorf("check %s before registering runtime: %w", cmd.StorageDSN, err), initCancelledBeforeRegistration)
+		if err := localsetup.CheckConnection(ctx, storageDialect(cmd.Type), stateDSN); err != nil {
+			return nil, unregisteredInitError(ctx, fmt.Errorf("check %s: %w", cmd.StorageDSN, err), initCancelledBeforeRegistration)
 		}
 	}
 	_, err = localsetup.Register(manager, registration)
 	if err != nil {
-		return nil, err
+		return nil, withOtherBuildRemedy(err)
 	}
 	result, err := cmd.importBaseline(ctx, manager, stage, root, profile, namespaces, exclusions)
 	if err != nil {
@@ -217,17 +316,30 @@ func (cmd *InitCmd) initialize(ctx context.Context, g *Globals) (*initResult, er
 	return result, nil
 }
 
+// withOtherBuildRemedy adds to a refusal from a runtime on another build the
+// command that stops it. init registers this build's configuration
+// with the runtime and then starts on it, so both steps need the runtime on
+// this build. Any other error is returned as it is.
+func withOtherBuildRemedy(err error) error {
+	other, ok := errors.AsType[*localruntime.OtherBuildError](err)
+	if !ok {
+		return err
+	}
+	return fmt.Errorf("%w; once no apply is running on it, run `%s`, then run init again", err, localruntime.StopCommand(cliname.Name(), other.ID))
+}
+
 func (cmd *InitCmd) importBaseline(ctx context.Context, manager localruntime.Manager, stage, root, profile string, namespaces []string, exclusions client.PlanExclusions) (*initResult, error) {
 	cmd.reportProgress("Starting SchemaBot...")
 	startupCtx, cancelStartup := context.WithTimeout(ctx, 30*time.Second)
 	connection, err := manager.Ensure(startupCtx)
 	cancelStartup()
 	if err != nil {
-		return nil, err
+		return nil, withOtherBuildRemedy(err)
 	}
 	client.SetLocalAuth(connection.Token, connection.Endpoint)
+	var skipped []skippedTableGroup
 	cmd.reportProgress("Reading your live schema...")
-	pulled, err := client.CallPullSchemaAPIWithContext(ctx, connection.Endpoint, cmd.Database, cmd.Type, cmd.Environment, client.PullSchemaOptions{Namespaces: namespaces})
+	pulled, err := client.CallPullSchemaAPIWithContext(ctx, connection.Endpoint, cmd.Database, cmd.Type, cmd.Environment, client.PullSchemaOptions{Namespaces: namespaces, SkipUnrepresentableTables: true})
 	if err != nil {
 		return nil, fmt.Errorf("import live schema: %w", err)
 	}
@@ -237,6 +349,26 @@ func (cmd *InitCmd) importBaseline(ctx context.Context, manager localruntime.Man
 			return nil, err
 		}
 		if err := plan.write(); err != nil {
+			return nil, err
+		}
+		if _, err := cmd.recordProfile(stage, profile); err != nil {
+			return nil, err
+		}
+		// The written config lists the tables the pull skipped in
+		// ignore_tables, so the baseline is verified with them withheld.
+		exclusions = plan.exclusions
+		skipped = plan.skipped
+	} else {
+		// The reused config keeps its own ignore_tables, so each table the
+		// pull skipped must already be withheld by it. A skipped table the
+		// config still manages would be read as dropped by the next plan.
+		// The tables are disclosed either way, so a rerun reports them as
+		// the first run did.
+		skipped, err = pulledSkippedTables(sortedPulledNamespaces(pulled), pulled.Namespaces)
+		if err != nil {
+			return nil, err
+		}
+		if err := requireReusedConfigWithholdsSkipped(exclusions, skipped); err != nil {
 			return nil, err
 		}
 	}
@@ -264,10 +396,70 @@ func (cmd *InitCmd) importBaseline(ctx context.Context, manager localruntime.Man
 	if err := publishVerifiedInitSchema(stage, root, baseline, cmd.Database, cmd.Environment); err != nil {
 		return nil, err
 	}
-	if _, err := client.RegisterLocalProfile(profile, cmd.Runtime); err != nil {
-		return nil, fmt.Errorf("verified schema is available at %s, but the profile could not be saved; rerun with the same inputs: %w", root, err)
+	// A reused directory is published only when it matches the verified
+	// import exactly, so its config gains the profile after publication.
+	previousProfile, err := cmd.saveProfile(root, profile)
+	if err != nil {
+		return nil, err
 	}
-	return &initResult{Database: cmd.Database, Environment: cmd.Environment, Profile: profile, SchemaDir: root, PlanID: baseline.PlanID, Tables: pulled.TableCount, Verified: true}, nil
+	return &initResult{Database: cmd.Database, Environment: cmd.Environment, Profile: profile, SchemaDir: root, PlanID: baseline.PlanID, Tables: pulled.TableCount, Verified: true, SkippedTables: initSkippedTables(skipped), LeftOutIndexes: initLeftOutIndexes(pulled), UnmanagedObjects: initUnmanagedObjects(pulled), PreviousProfile: previousProfile}, nil
+}
+
+// saveProfile registers profile in the CLI configuration, then, for a reused
+// directory, names it in root's schemabot.yaml. The profile is saved first,
+// so the --profile a failed write names already exists. previous is the
+// profile a reused file named before.
+func (cmd *InitCmd) saveProfile(root, profile string) (previous string, err error) {
+	if _, err := client.RegisterLocalProfile(profile, cmd.Runtime); err != nil {
+		return "", fmt.Errorf("verified schema is available at %s, but the profile could not be saved; rerun with the same inputs: %w", root, err)
+	}
+	if !cmd.ReuseSchema {
+		return "", nil
+	}
+	previous, err = cmd.recordProfile(root, profile)
+	if err != nil {
+		return "", fmt.Errorf("verified schema is available at %s, but schemabot.yaml could not name profile %s; pass --profile %s to plan and apply: %w", root, profile, profile, err)
+	}
+	return previous, nil
+}
+
+// recordProfile names profile in dir's schemabot.yaml for a sample project and
+// leaves any other project's file alone. A sample belongs to the machine that
+// runs it, so its directory names the profile that reaches it. A real
+// project's schemabot.yaml is committed and shared, and another machine has no
+// profile by that name. previous is the profile a reused file named before.
+func (cmd *InitCmd) recordProfile(dir, profile string) (previous string, err error) {
+	if !cmd.Sample {
+		return "", nil
+	}
+	return recordInitProfile(dir, profile)
+}
+
+// nextPlanProfile is the profile the plan init prints would select without
+// --profile, in plan's order: SCHEMABOT_PROFILE, then the profile dir's
+// schemabot.yaml names, then the default profile. A sample's schemabot.yaml
+// names saved, the profile init just registered. Any other project's file is
+// read as init left it, since a reused file can still name a profile.
+func (cmd *InitCmd) nextPlanProfile(dir, saved string) (string, error) {
+	project := &CLIConfig{Profile: saved}
+	if !cmd.Sample {
+		loaded, err := LoadCLIConfig(dir)
+		if err != nil {
+			return "", fmt.Errorf("load schemabot.yaml after initialization: %w", err)
+		}
+		project = loaded
+	}
+	if selected, _ := projectProfile("", project); selected != "" {
+		return selected, nil
+	}
+	cfg, err := client.LoadConfig()
+	if err != nil {
+		return "", fmt.Errorf("load CLI configuration after initialization: %w", err)
+	}
+	if cfg.DefaultProfile == "" {
+		return "default", nil
+	}
+	return cfg.DefaultProfile, nil
 }
 
 // Only a stored, unchanged baseline authorizes publication of imported files.

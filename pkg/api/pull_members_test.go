@@ -39,10 +39,16 @@ func pulledTables(tables map[string]string) *ternv1.PullSchemaResponse {
 // production environment routes to env.
 func pullTargetService(t *testing.T, env EnvironmentConfig, clients map[string]tern.Client) *Service {
 	t.Helper()
+	return pullTargetServiceOfType(t, storage.DatabaseTypeMySQL, env, clients)
+}
+
+// pullTargetServiceOfType is pullTargetService for a database of the given type.
+func pullTargetServiceOfType(t *testing.T, databaseType string, env EnvironmentConfig, clients map[string]tern.Client) *Service {
+	t.Helper()
 	cfg := &ServerConfig{
 		Databases: map[string]DatabaseConfig{
 			"testapp": {
-				Type:         storage.DatabaseTypeMySQL,
+				Type:         databaseType,
 				Environments: map[string]EnvironmentConfig{"production": env},
 			},
 		},
@@ -462,5 +468,180 @@ func TestExecutePullSchema_UnselectingPrimaryMissingASelectedNamespace(t *testin
 	assert.Empty(t, resp.Targets[0].DivergedTables)
 	assert.Equal(t, []apitypes.DivergedTable{
 		{Namespace: "testapp_0", Table: "audits", Difference: apitypes.DivergenceOnlyOnTarget},
+	}, resp.Targets[1].DivergedTables)
+}
+
+// A caller that writes schema files asks the data plane to skip the tables those
+// files cannot describe. The request reaches every target with the flag set, and
+// each skipped table comes back with its reason so the caller can add it to
+// ignore_tables instead of planning it as a drop.
+func TestExecutePullSchema_SkippedTablesReachTheCaller(t *testing.T) {
+	pulled := pulledTables(map[string]string{"users": pullUsersDDL})
+	pulled.Namespaces["testapp"].SkippedTables = []*ternv1.SkippedTable{
+		{Table: "audit_log", Reason: "schema files cannot describe an UNLOGGED table"},
+	}
+	client := newPerTargetPullClient(map[string]*ternv1.PullSchemaResponse{"testapp": pulled}, nil)
+	env := EnvironmentConfig{
+		Deployments:     map[string]DeploymentTarget{"eu": {Target: "testapp"}},
+		DeploymentOrder: []string{"eu"},
+	}
+	svc := pullTargetService(t, env, map[string]tern.Client{"eu/production": client})
+
+	req := pullRequest()
+	req.SkipUnrepresentableTables = true
+	resp, err := svc.ExecutePullSchema(t.Context(), req)
+	require.NoError(t, err)
+
+	client.pullSchemaMu.Lock()
+	reqs := slices.Clone(client.pullSchemaReqs)
+	client.pullSchemaMu.Unlock()
+	require.Len(t, reqs, 1)
+	assert.True(t, reqs[0].GetSkipUnrepresentableTables(), "the data plane is asked to skip")
+
+	assert.Equal(t, map[string]string{"users": pullUsersDDL}, resp.Namespaces["testapp"].Tables)
+	assert.Equal(t, []apitypes.SkippedTable{
+		{Table: "audit_log", Reason: "schema files cannot describe an UNLOGGED table"},
+	}, resp.Namespaces["testapp"].SkippedTables)
+}
+
+// Every target is planned from the same schema files, so a table one target
+// skipped has no file on any of them. A table only the second target skipped is
+// reported as skipped for the environment and left out of the schema, rather
+// than written from the primary or hidden from the caller; it is not reported
+// as divergence, since no file will manage it on any target.
+func TestExecutePullSchema_ATableAnyTargetSkippedIsSkippedForTheEnvironment(t *testing.T) {
+	primary := pulledTables(map[string]string{"users": pullUsersDDL, "audits": pullAuditsDDL})
+	second := pulledTables(map[string]string{"users": pullUsersDDL})
+	second.Namespaces["testapp"].SkippedTables = []*ternv1.SkippedTable{
+		{Table: "audits", Reason: "unlogged tables cannot be rendered as a desired schema"},
+		{Table: "events", Reason: "schema files cannot describe its table inheritance"},
+	}
+	client := newPerTargetPullClient(map[string]*ternv1.PullSchemaResponse{
+		"testapp-001": primary,
+		"testapp-002": second,
+	}, nil)
+	svc := pullTargetService(t, multiTargetPullEnv(), map[string]tern.Client{"eu/production": client})
+
+	req := pullRequest()
+	req.SkipUnrepresentableTables = true
+	resp, err := svc.ExecutePullSchema(t.Context(), req)
+	require.NoError(t, err)
+
+	ns := resp.Namespaces["testapp"]
+	assert.Equal(t, map[string]string{"users": pullUsersDDL}, ns.Tables, "a table one target skipped gets no file")
+	assert.Equal(t, []apitypes.SkippedTable{
+		{Table: "audits", Reason: "unlogged tables cannot be rendered as a desired schema"},
+		{Table: "events", Reason: "schema files cannot describe its table inheritance"},
+	}, ns.SkippedTables)
+	assert.Equal(t, int32(1), resp.TableCount)
+	require.Len(t, resp.Targets, 2)
+	assert.Equal(t, int32(1), resp.Targets[0].TableCount, "the primary's count leaves out the table the environment skipped")
+	assert.Equal(t, int32(1), resp.Targets[1].TableCount)
+	assert.Empty(t, resp.Targets[1].DivergedTables, "a skipped table is not compared")
+}
+
+// A table can be skipped in a namespace that only a later target holds. The
+// namespace's baseline target returns nothing for it, yet the skipped table
+// still reaches the caller under that namespace, so it lands in ignore_tables
+// rather than going unreported.
+func TestExecutePullSchema_SkippedTableInANamespaceTheBaselineLacks(t *testing.T) {
+	shard := pulledTables(map[string]string{})
+	shard.Namespaces = map[string]*ternv1.PulledNamespace{"testapp_0": {
+		Tables: map[string]string{},
+		SkippedTables: []*ternv1.SkippedTable{
+			{Table: "events", Reason: "schema files cannot describe its table inheritance"},
+		},
+	}}
+	client := newPerTargetPullClient(map[string]*ternv1.PullSchemaResponse{
+		"testapp-001": pulledTables(map[string]string{"users": pullUsersDDL}),
+		"testapp-002": shard,
+	}, nil)
+	svc := pullTargetService(t, multiTargetPullEnv(), map[string]tern.Client{"eu/production": client})
+
+	req := pullRequest()
+	req.SkipUnrepresentableTables = true
+	resp, err := svc.ExecutePullSchema(t.Context(), req)
+	require.NoError(t, err)
+
+	require.Contains(t, resp.Namespaces, "testapp_0")
+	assert.Empty(t, resp.Namespaces["testapp_0"].Tables)
+	assert.Equal(t, []apitypes.SkippedTable{
+		{Table: "events", Reason: "schema files cannot describe its table inheritance"},
+	}, resp.Namespaces["testapp_0"].SkippedTables)
+	assertTableCountMatchesNamespaces(t, resp)
+}
+
+// pulledPostgresNamespace builds a one-namespace PostgreSQL pull response
+// holding the given tables and enum types.
+func pulledPostgresNamespace(tables, enumTypes map[string]string) *ternv1.PullSchemaResponse {
+	return &ternv1.PullSchemaResponse{
+		Database:    "testapp",
+		Type:        storage.DatabaseTypePostgres,
+		Environment: "production",
+		Namespaces:  map[string]*ternv1.PulledNamespace{"public": {Tables: tables, EnumTypes: enumTypes}},
+		TableCount:  int32(len(tables)),
+	}
+}
+
+// The schema a pull returns carries the primary's enum types, so a target whose
+// enum types differ does not hold that schema, even when every table agrees.
+// Each enum type a target holds with other labels, lacks, or holds alone is
+// reported as an enum type, apart from tables, and a difference in formatting
+// alone is not reported.
+func TestExecutePullSchema_ReportsEnumTypeDivergence(t *testing.T) {
+	const accounts = "CREATE TABLE accounts (id bigint PRIMARY KEY, state account_state NOT NULL);"
+	client := newPerTargetPullClient(map[string]*ternv1.PullSchemaResponse{
+		"testapp-001": pulledPostgresNamespace(map[string]string{"accounts": accounts}, map[string]string{
+			"account_state": "CREATE TYPE account_state AS ENUM ('open', 'closed');",
+			"mood":          "CREATE TYPE mood AS ENUM ('happy', 'sad');",
+			"tier":          "CREATE TYPE tier AS ENUM ('free', 'paid');",
+		}),
+		"testapp-002": pulledPostgresNamespace(map[string]string{"accounts": accounts}, map[string]string{
+			"account_state": "CREATE TYPE account_state AS ENUM ('open');",
+			"tier":          "create type tier as enum ('free',   'paid');",
+			"region":        "CREATE TYPE region AS ENUM ('eu', 'us');",
+		}),
+	}, nil)
+	svc := pullTargetServiceOfType(t, storage.DatabaseTypePostgres, multiTargetPullEnv(), map[string]tern.Client{"eu/production": client})
+
+	req := pullRequest()
+	req.Type = storage.DatabaseTypePostgres
+	resp, err := svc.ExecutePullSchema(t.Context(), req)
+	require.NoError(t, err)
+
+	require.Len(t, resp.Targets, 2)
+	diverged := resp.Targets[1]
+	assert.Equal(t, "testapp-002", diverged.Target)
+	assert.Equal(t, int32(1), diverged.TableCount, "enum types are not counted as tables")
+	assert.Equal(t, []apitypes.DivergedTable{
+		{Namespace: "public", Table: "account_state", Kind: apitypes.DivergedEnumType, Difference: apitypes.DivergenceDiffers},
+		{Namespace: "public", Table: "mood", Kind: apitypes.DivergedEnumType, Difference: apitypes.DivergenceOnlyOnPrimary},
+		{Namespace: "public", Table: "region", Kind: apitypes.DivergedEnumType, Difference: apitypes.DivergenceOnlyOnTarget},
+	}, diverged.DivergedTables)
+}
+
+// A table the environment skips is left out of the comparison, but an enum
+// type of the same name is a different object and is still compared.
+func TestExecutePullSchema_ComparesAnEnumTypeNamedLikeASkippedTable(t *testing.T) {
+	primary := pulledPostgresNamespace(map[string]string{}, map[string]string{
+		"events": "CREATE TYPE events AS ENUM ('created');",
+	})
+	primary.Namespaces["public"].SkippedTables = []*ternv1.SkippedTable{{Table: "events", Reason: "schema files cannot describe its table inheritance"}}
+	client := newPerTargetPullClient(map[string]*ternv1.PullSchemaResponse{
+		"testapp-001": primary,
+		"testapp-002": pulledPostgresNamespace(map[string]string{}, map[string]string{
+			"events": "CREATE TYPE events AS ENUM ('created', 'deleted');",
+		}),
+	}, nil)
+	svc := pullTargetServiceOfType(t, storage.DatabaseTypePostgres, multiTargetPullEnv(), map[string]tern.Client{"eu/production": client})
+
+	req := pullRequest()
+	req.Type = storage.DatabaseTypePostgres
+	resp, err := svc.ExecutePullSchema(t.Context(), req)
+	require.NoError(t, err)
+
+	require.Len(t, resp.Targets, 2)
+	assert.Equal(t, []apitypes.DivergedTable{
+		{Namespace: "public", Table: "events", Kind: apitypes.DivergedEnumType, Difference: apitypes.DivergenceDiffers},
 	}, resp.Targets[1].DivergedTables)
 }

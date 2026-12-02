@@ -8,6 +8,7 @@ import (
 
 	"github.com/block/schemabot/pkg/caller"
 	"github.com/block/schemabot/pkg/glyph"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
 )
 
@@ -221,6 +222,7 @@ func renderUnsafeChangesBlocked(data PlanCommentData, budget *ddlBlockBudget) st
 	writePlanMetadata(&sb, data)
 	writePlanAttribution(&sb, data)
 	sb.WriteString("\n")
+	writePlanFreezes(&sb, data.Environment, data.Freezes)
 
 	// Count and show changes, every target's when the apply runs them.
 	summary := data
@@ -232,8 +234,7 @@ func renderUnsafeChangesBlocked(data PlanCommentData, budget *ddlBlockBudget) st
 		groups.HasUnsafeChanges, groups.UnsafeChanges = false, nil
 		groups.DiscardedCopies, groups.AdoptedCopies, groups.RunningCopies = nil, nil, nil
 		writeTargetPlans(&sb, groups, budget, false)
-		summary.Changes = combinedTargetPlanChanges(data)
-		summary.summaryRollout = data.DeploymentDrift
+		summary.summarizeRollout(data)
 	} else if statements, keyspaceUpdates := countChanges(data.Changes); statements+keyspaceUpdates > 0 {
 		writeKeyspaceChanges(&sb, data, budget)
 	}
@@ -283,6 +284,10 @@ func writeUnsafeChangesRejection(sb *strings.Builder, data PlanCommentData, reje
 	if includeFlag {
 		command += " --allow-unsafe"
 	}
+	// A freeze refuses the retry too unless it carries an override. The
+	// author types the reason again, as they type --allow-unsafe again: a
+	// consent is given against the comment they read, never pasted back.
+	command = appendFreezeOverride(command, data.Freezes)
 	lead := fmt.Sprintf("**%s To proceed with these destructive changes**", glyph.Escalation)
 	writeConsentCommand(sb, lead, consent.dropSteps, consent.instruction(includeFlag), command)
 }
@@ -293,17 +298,50 @@ func writeUnsafeChangesRejection(sb *strings.Builder, data PlanCommentData, reje
 // through, so the comment carries no retry instructions — the guidance is to
 // rewrite the change or contact the operators.
 func RenderBlockedChangesApplyRejected(data PlanCommentData) string {
+	return renderBlockedChangesRejected(data, blockedApplyRejection)
+}
+
+// RenderBlockedChangesRollbackRejected renders the rejection comment for a
+// rollback whose reverse plan contains statements the schema change engine
+// refuses. Nothing is pinned, so the comment offers no rollback-confirm; the
+// guidance is to undo the change with a new PR instead.
+func RenderBlockedChangesRollbackRejected(data PlanCommentData) string {
+	return renderBlockedChangesRejected(data, blockedRollbackRejection)
+}
+
+// blockedRejection holds the words that differ between an apply and a
+// rollback refused for engine-blocked changes.
+type blockedRejection struct {
+	title   string
+	heading string
+	fix     string
+}
+
+var (
+	blockedApplyRejection = blockedRejection{
+		title:   "Schema Change Plan",
+		heading: "Apply rejected",
+		fix:     presentation.BlockedChangesFix,
+	}
+	blockedRollbackRejection = blockedRejection{
+		title:   "Schema Rollback Plan",
+		heading: "Rollback rejected",
+		fix:     "SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply, open a PR that changes the schema back with that fix made, or contact your SchemaBot operators for help.",
+	}
+)
+
+func renderBlockedChangesRejected(data PlanCommentData, words blockedRejection) string {
 	return renderWithinCommentLimit(countPlanDDLBlocks(data.Changes), 0, func(budget *ddlBlockBudget) string {
-		return renderBlockedChangesApplyRejected(data, budget)
+		return renderBlockedChangesRejectedBody(data, words, budget)
 	})
 }
 
-func renderBlockedChangesApplyRejected(data PlanCommentData, budget *ddlBlockBudget) string {
+func renderBlockedChangesRejectedBody(data PlanCommentData, words blockedRejection, budget *ddlBlockBudget) string {
 	var sb strings.Builder
 
 	// Render the full plan first (DDL, summary) so the user can see what was
 	// planned — but without a lock or confirm footer.
-	writeEnvironmentTitle(&sb, "Schema Change Plan", data.Environment)
+	writeEnvironmentTitle(&sb, words.title, data.Environment)
 
 	writePlanMetadata(&sb, data)
 	writePlanAttribution(&sb, data)
@@ -319,16 +357,12 @@ func renderBlockedChangesApplyRejected(data PlanCommentData, budget *ddlBlockBud
 	writePlanSummary(&sb, data, totalStatements, keyspaceUpdates)
 
 	sb.WriteString("---\n\n")
-	n := len(data.BlockedChanges)
-	fmt.Fprintf(&sb, "**"+glyph.Refused+" Apply rejected**: %d planned %s the engine refuses to execute\n", n, pluralize("change", n))
+	n := blockedStatementCount(data.BlockedChanges)
+	fmt.Fprintf(&sb, "**"+glyph.Refused+" %s**: %d planned %s the engine refuses to execute\n", words.heading, n, pluralize("change", n))
 	for _, c := range data.BlockedChanges {
-		table := inlineCode(c.Table)
-		if len(c.Shards) > 0 {
-			table = fmt.Sprintf("%s (%s)", table, planShardList(c.Shards, c.TotalShards))
-		}
-		writeEngineReasonItem(&sb, table, c.Reason)
+		writeEngineReasonItem(&sb, blockedChangeLabel(c), c.Reason)
 	}
-	sb.WriteString("\nFix what each reason names — rewrite an unsupported change, or provision the stated access — or contact your SchemaBot operators for help.\n")
+	sb.WriteString("\n" + words.fix + "\n")
 
 	return appendAgentHint(sb.String(), data.AgentHint)
 }

@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/api"
+	"github.com/block/schemabot/pkg/checkstate"
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
@@ -194,7 +195,10 @@ func TestE2EPRCloseCleanupSkipsReopenedPR(t *testing.T) {
 }
 
 // TestE2EStaleCheckCleanup verifies that checks for databases no longer in the PR
-// are marked as success on synchronize.
+// are marked as success on synchronize. The earlier commit's plan of the removed
+// database said "1 alter" on 2 of 3 targets; once the database leaves the PR its
+// row carries no change summary or rollout counts, so the aggregate does not show
+// a schema change the PR no longer makes.
 func TestE2EStaleCheckCleanup(t *testing.T) {
 	dbName := "webhook_stale_check"
 	svc := setupE2EService(t, dbName)
@@ -211,6 +215,10 @@ func TestE2EStaleCheckCleanup(t *testing.T) {
 		HasChanges:   true,
 		Status:       "completed",
 		Conclusion:   "action_required",
+		// The earlier commit's plan of the removed database.
+		ChangeSummary:          "1 alter",
+		RolloutTargets:         3,
+		RolloutTargetsWithWork: 2,
 	})
 	require.NoError(t, err)
 
@@ -260,6 +268,14 @@ func TestE2EStaleCheckCleanup(t *testing.T) {
 		}
 		return check.Conclusion == "success"
 	}, 10*time.Second, 200*time.Millisecond, "stale check should be updated to success")
+	removed, err := svc.Storage().Checks().Get(t.Context(), "octocat/hello-world", 1, "staging", "mysql", "removed_database")
+	require.NoError(t, err)
+	require.NotNil(t, removed)
+	assert.False(t, removed.HasChanges)
+	assert.Empty(t, removed.ChangeSummary, "a database the PR no longer touches has no change summary")
+	assert.Zero(t, removed.RolloutTargets)
+	assert.Zero(t, removed.RolloutTargetsWithWork)
+	assert.Equal(t, "—", changeSummaryLabel(removed))
 
 	// The active check (dbName) should still exist (may be updated by auto-plan)
 	check, err := svc.Storage().Checks().Get(t.Context(), "octocat/hello-world", 1, "staging", "mysql", dbName)
@@ -1221,16 +1237,19 @@ func TestE2EReconcileStaleInProgressCheckFailure(t *testing.T) {
 	assert.Equal(t, checkConclusionFailure, check.Conclusion)
 	assert.Equal(t, applyID, check.ApplyID)
 
-	// The reconciled failure belongs to the previous commit; the aggregate on
-	// the current HEAD holds it as a blocking placeholder. Merge stays blocked
-	// either way, and the current commit's own plan results decide the real
-	// conclusion.
+	// The reconciled failure belongs to the previous commit, but it still
+	// describes the target, so the aggregate on the current HEAD reports the
+	// failure and names the plan that clears it rather than waiting on results
+	// for the newer commit.
 	select {
 	case checkRun := <-result.checkRuns:
 		assert.Equal(t, aggregateCheckName, checkRun.Name)
 		assert.Equal(t, "abc123", checkRun.HeadSHA)
-		assert.Equal(t, checkStatusInProgress, checkRun.Status)
-		assert.Empty(t, checkRun.Conclusion)
+		assert.Equal(t, checkStatusCompleted, checkRun.Status)
+		assert.Equal(t, checkConclusionFailure, checkRun.Conclusion)
+		require.NotNil(t, checkRun.Output)
+		assert.Equal(t, "Apply failed", checkRun.Output.Title)
+		assert.Contains(t, checkRun.Output.Summary, "**To clear this:** "+checkstate.ReconciliationRemedy(checkstate.PlanCommand("staging", dbName, "")))
 	case <-time.After(webhookIntegrationPollDeadline):
 		require.FailNow(t, "timed out waiting for blocking aggregate check run")
 	}

@@ -182,7 +182,7 @@ func TestLogEmitter_EmitTableStateChange(t *testing.T) {
 			status:     state.Apply.Recovering,
 			pct:        42,
 			wantMsg:    "Row copy in progress during restart recovery",
-			wantFields: []string{"table=users", "progress=42.00%", "rows=420/1,000", "eta=\"2m 0s\""},
+			wantFields: []string{"table=users", "progress=42.00%", "rows=420/1,000", "eta=2m"},
 		},
 		{
 			name:       "cutting over",
@@ -282,12 +282,12 @@ func TestLogEmitter_EmitProgressHeartbeat(t *testing.T) {
 		assert.Contains(t, plain, "eta=")
 	})
 
-	t.Run("rows override an overshooting whole-number percent", func(t *testing.T) {
+	t.Run("rows set the percent below the engine's whole-number percent", func(t *testing.T) {
 		e := &logEmitter{}
 		ts := &tableLogState{}
 		tbl := &apitypes.TableProgressResponse{
 			TableName:       "orders",
-			PercentComplete: 105,
+			PercentComplete: 96,
 			RowsCopied:      221000,
 			RowsTotal:       230000,
 		}
@@ -452,8 +452,9 @@ func runLogProgress(t *testing.T, frames ...*apitypes.ProgressResponse) string {
 	polls := 0
 	var watchErr error
 	poller := &progressPoller{
-		ctx:     t.Context(),
-		applyID: "apply-log-test",
+		ctx:         t.Context(),
+		applyID:     "apply-log-test",
+		environment: "staging",
 		fetch: func() (*apitypes.ProgressResponse, error) {
 			require.Less(t, polls, len(frames), "watcher must exit on the final frame")
 			frame := frames[polls]
@@ -553,6 +554,18 @@ func TestWatchApplyProgressLog_MixedTaskStates(t *testing.T) {
 	assert.Equal(t, 1, strings.Count(output, "Table complete table=orders deployment=commerce-a target=shop-002"), output)
 	assert.NotContains(t, output, "Table status changed")
 	assert.Contains(t, output, `tables="2/2 succeeded"`)
+}
+
+// A PlanetScale apply followed as log lines holds at its deploy request for
+// review, so the log says the request is ready and names the command that
+// deploys it, even when waiting is the first state the watch sees.
+func TestWatchApplyProgressLog_NamesTheDeployCommand(t *testing.T) {
+	output := runLogProgress(t,
+		&apitypes.ProgressResponse{State: state.Apply.WaitingForDeploy},
+		&apitypes.ProgressResponse{State: state.Apply.Completed},
+	)
+
+	assert.Contains(t, output, "Deploy request ready — review it, then run 'schemabot start apply-log-test -e staging' to deploy", output)
 }
 
 // A drop_tables entry plans the drop of a leftover `_` table, and the operator

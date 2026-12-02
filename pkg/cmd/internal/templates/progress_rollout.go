@@ -55,11 +55,21 @@ func RolloutCountsUnit(groups []presentation.Group) string {
 }
 
 // RolloutCounts is the rollout's status counts as a label and its text, for
-// the progress header and the watch view: its members' states. A rollout of
-// one deployment run table by table has no counts there, since its
-// deployment's line already states it (tableStepsHeadline). The text is empty
-// when there is nothing to count.
+// the progress header and the watch view: its members' states, ending with
+// how many run at once while the apply runs
+// (presentation.Apply.CountsWithLimit). A rollout of one deployment run table
+// by table has no counts there, since its deployment's line already states it
+// (tableStepsHeadline). The text is empty when there is nothing to count.
 func RolloutCounts(model presentation.Apply, groups []presentation.Group) (label, text string) {
+	label, counts := rolloutStateCounts(model, groups)
+	if counts == "" {
+		return "", ""
+	}
+	return label, model.CountsWithLimit(counts)
+}
+
+// rolloutStateCounts is RolloutCounts without the limit.
+func rolloutStateCounts(model presentation.Apply, groups []presentation.Group) (label, text string) {
 	if len(groups) == 1 {
 		if _, ok := tableStepsHeadline(model, groups[0]); ok {
 			return "", ""
@@ -88,26 +98,34 @@ func tableStepsHeadline(model presentation.Apply, g presentation.Group) (string,
 
 // RolloutCountsLine is the rollout's status counts with how many members they
 // cover, "1 completed · 3 stopped (4 targets)", for the line that states the
-// rollout's state. It is empty when RolloutCounts is, and when every member is
-// in the same state, which RolloutCoverage states instead.
+// rollout's state. While the apply runs, the members are followed by how many
+// run at once: "32 running · 96 queued (128 targets, 32 at a time)". It is
+// empty when RolloutCounts is, and when every member is in the same state,
+// which RolloutCoverage states instead.
 func RolloutCountsLine(model presentation.Apply, groups []presentation.Group) string {
-	label, counts := RolloutCounts(model, groups)
+	label, counts := rolloutStateCounts(model, groups)
 	if counts == "" || len(model.Counts) == 1 {
 		return ""
 	}
-	return fmt.Sprintf("%s (%s)", counts, rolloutNoun(label).Count(len(model.Deployments)))
+	members := rolloutNoun(label).Count(len(model.Deployments))
+	if limit := model.LimitPhrase(); limit != "" {
+		members += ", " + limit
+	}
+	return fmt.Sprintf("%s (%s)", counts, members)
 }
 
 // RolloutCoverage is "all 4 targets" when every member of the rollout is in
 // the same state, so its state line reads "Running on all 4 targets" rather
-// than counting one state twice. It is empty otherwise.
+// than counting one state twice. While the apply runs, it ends with how many
+// members run at once, as RolloutCountsLine does: "Queued on all 128 targets
+// (32 at a time)". It is empty otherwise.
 func RolloutCoverage(model presentation.Apply, groups []presentation.Group) string {
-	label, counts := RolloutCounts(model, groups)
+	label, counts := rolloutStateCounts(model, groups)
 	if counts == "" || len(model.Counts) != 1 {
 		return ""
 	}
 	n := len(model.Deployments)
-	return presentation.CoveragePhrase(rolloutNoun(label), n, n)
+	return model.CountsWithLimit(presentation.CoveragePhrase(rolloutNoun(label), n, n))
 }
 
 // RolloutStoppedAtCutoverNote explains the rollout's members that SchemaBot
@@ -150,9 +168,11 @@ func FormatTargetRollup(v RolloutView, g presentation.Group) string {
 	}
 	if _, sole := presentation.SoleTargetRollout(v.Model.Groups()); sole {
 		// The rollout's own state line already counts a sole deployment's
-		// targets, so only a table-by-table headline adds anything here.
+		// targets, so only a table-by-table headline adds anything here. With
+		// no counts above it, it ends with how many targets run at once, as
+		// the PR comment's status line does.
 		if ok {
-			fmt.Fprintf(&b, "%s %s\n", g.Lead.Emoji, status)
+			fmt.Fprintf(&b, "%s %s\n", g.Lead.Emoji, v.Model.CountsWithLimit(status))
 		}
 	} else {
 		fmt.Fprintf(&b, "%s %s — %s\n", g.Lead.Emoji, g.Deployment, status)
@@ -358,9 +378,10 @@ func tableChangeSignature(tables []TableProgress) string {
 // matches on DDL as well as table, so a table changed by two statements rolls
 // up once per statement. The change reads as instant only when every target
 // that ran it reports it instant: an engine decides that per target, so one
-// target's instant ALTER says nothing about how another applied it. Once no
-// target is working on the change and one has halted, those rows no longer
-// speak for the table, which renders as its halt (formatHaltedAcrossTargets).
+// target's instant ALTER says nothing about how another applied it. Once a
+// target has halted, its status speaks for the table even while another
+// target is still working on the change, and the table renders as that halt
+// (formatHaltedAcrossTargets) whenever no bar is drawn for it.
 func tableAcrossTargets(v RolloutView, byMember map[rolloutMemberKey][]TableProgress, members []int, table TableProgress) TableProgress {
 	rolled := TableProgress{
 		TableName:     table.TableName,
@@ -436,6 +457,10 @@ func tableAcrossTargets(v RolloutView, byMember map[rolloutMemberKey][]TableProg
 				copied := t.RowsCopied
 				if state.IsState(status, state.Task.Completed, state.Task.RevertWindow) {
 					copied = t.RowsTotal
+				} else if ui.CopyFinishedShortOfEstimate(t.PercentComplete, t.RowsCopied, t.RowsTotal) {
+					// A target past its copy counts its whole total, as
+					// presentation.SumTargetRows counts it.
+					copied = t.RowsTotal
 				}
 				rolled.RowsCopied += copied
 				rolled.RowsTotal += t.RowsTotal
@@ -454,7 +479,7 @@ func tableAcrossTargets(v RolloutView, byMember map[rolloutMemberKey][]TableProg
 			break
 		}
 	}
-	rolled.Status = rollupTaskStatus(statuses)
+	rolled.Status = presentation.RollupTaskStatus(statuses)
 	rolled.IsInstant = reported > 0 && allInstant
 	if allPlanned && reported > 0 {
 		rolled.EstimatedRows = &plannedAll
@@ -579,9 +604,10 @@ func stoppedRowsAcrossTargets(targets []ShardProgress) (copied, total int64) {
 }
 
 // isHaltedAcrossTargets reports whether a table rolled up across targets has
-// halted: no target is still working on the change, and one failed, is
-// retrying, was stopped or was cancelled. Its rolled-up rows cover only the
-// targets that finished, so no one bar or percentage speaks for the table.
+// halted: a target failed, is retrying, was stopped or was cancelled, even
+// while another target is still working on the change. Its rolled-up rows
+// cover only the targets that reported them, so no one bar or percentage
+// speaks for the table.
 func isHaltedAcrossTargets(t TableProgress) bool {
 	return t.AcrossTargets && state.IsState(t.Status,
 		state.Task.Failed, state.Task.FailedRetryable, state.Task.Stopped, state.Task.Cancelled)
@@ -810,38 +836,6 @@ func anyTargetStarted(targets []ShardProgress) bool {
 func countsTowardRolledRows(status string) bool {
 	return state.IsInFlightTaskState(status) ||
 		state.IsState(status, state.Task.Completed, state.Task.RevertWindow)
-}
-
-// inFlightRollupOrder is every in-flight task state, copying first and the
-// rest in the order a target passes through them.
-var inFlightRollupOrder = []string{
-	state.Task.Running,
-	state.Task.WaitingForDeploy,
-	state.Task.Recovering,
-	state.Task.CatchingUp,
-	state.Task.Checksumming,
-	state.Task.PostChecksum,
-	state.Task.WaitingForCutover,
-	state.Task.CuttingOver,
-	state.Task.Reverting,
-}
-
-// rollupTaskStatus is a table's status across targets. While any target is
-// still working on the change the table reads as in flight, never as failed:
-// copying first, so the bar keeps showing the rows still moving, otherwise
-// the earliest phase any target is in, so the table never reads further along
-// than its slowest target. The targets that failed are named in the
-// per-target lines and the attention list beneath it. With nothing in
-// flight, presentation.RollupTaskStatus decides, as it does for the PR
-// comment. Reading in-flight work ahead of a failure is the one place this
-// differs from the PR comment, which puts a failure first.
-func rollupTaskStatus(statuses []string) string {
-	for _, phase := range inFlightRollupOrder {
-		if slices.Contains(statuses, phase) {
-			return phase
-		}
-	}
-	return presentation.RollupTaskStatus(statuses)
 }
 
 // writeTargetAttention names each failed or retrying target with its error

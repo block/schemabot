@@ -2,6 +2,7 @@ package webhook
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -45,7 +46,7 @@ func (h *Handler) storeApplyCheckRecord(ctx context.Context, client *ghclient.In
 // records: drift not evaluated, so a stored drift block stays, and the
 // rollout's member work, so the row names the targets the apply runs on.
 func primaryPlanApplyOutcome(rollout reviewDriftOutcome) reviewDriftOutcome {
-	return reviewDriftOutcome{state: driftNotEvaluated, work: rollout.work, dispatchesApply: true}
+	return reviewDriftOutcome{state: driftNotEvaluated, work: rollout.work, dispatchesApply: true, planOrder: rollout.planOrder}
 }
 
 // applyChangeSummary is the Change column an apply's row carries from the
@@ -90,14 +91,14 @@ func (s applyChangeSummary) applyTo(check *storage.Check) {
 // not it goes on to run. Rolling out one target at a time is an ordinary
 // rollout, so it names the next step rather than a problem.
 func narrowedApplyCheckSummary(target string) string {
-	return clampDriftSummary(fmt.Sprintf("rolling out `%s` alone; apply the rest of the environment to finish", target))
+	return sanitizeSummaryCell(fmt.Sprintf("rolling out `%s` alone; apply the rest of the environment to finish", target))
 }
 
 // narrowedApplyCompletedSummary is the stored Change column once an apply
 // narrowed to one target completes, so a reviewer reading the check sees which
 // target the rollout last reached.
 func narrowedApplyCompletedSummary(target string) string {
-	return clampDriftSummary(fmt.Sprintf("`%s` applied; apply the rest of the environment to finish", target))
+	return sanitizeSummaryCell(fmt.Sprintf("`%s` applied; apply the rest of the environment to finish", target))
 }
 
 // narrowedTargetName names the rollout member a narrowed plan or apply was
@@ -141,7 +142,7 @@ func (h *Handler) storeNarrowedApplyCheck(ctx context.Context, client *ghclient.
 		block:    narrowedApplyBlock,
 		preserve: narrowedApplyKeptBlockingReasons(),
 	}
-	headSHA, _, err := h.upsertPlanCheckRecord(ctx, client, repo, pr, schema, &apitypes.PlanResponse{}, environment, blocked)
+	headSHA, _, _, err := h.upsertPlanCheckRecord(ctx, client, repo, pr, schema, &apitypes.PlanResponse{}, environment, blocked, "")
 	if err != nil {
 		return headSHA, fmt.Errorf("block check for apply narrowed to %s: %w", planResp.NarrowedTo, err)
 	}
@@ -170,6 +171,14 @@ func narrowedApplyKeepsBlock(reason string) bool {
 func isNarrowedApply(apply *storage.Apply) bool {
 	return storage.ParseApplyOptions(apply.Options).NarrowedTo != ""
 }
+
+// The two refusals updateCheckRecordForApplyStart decides on its own, wrapped
+// into its returned error so a caller can tell them from a storage or GitHub
+// failure.
+var (
+	errApplyStartDriftBlocked     = errors.New("review-time deployment drift block present")
+	errApplyStartPlacementBlocked = errors.New("namespace placement refused this environment's plan; fix the namespace placement in the server config or the schema files, or upgrade the deployment the plan comment names, and re-run plan")
+)
 
 // updateCheckRecordForApplyStart updates the stored check state to "in_progress"
 // when an apply begins execution. The aggregate check is updated to reflect the
@@ -257,8 +266,8 @@ func (h *Handler) updateCheckRecordForApplyStart(ctx context.Context, client *gh
 			"repo", repo, "pr", pr, "environment", environment,
 			"database_type", schema.Type, "database", schema.Database,
 			"apply_id", apply.ApplyIdentifier, "head_sha", check.HeadSHA)
-		return fmt.Errorf("apply start refused for repo %s pr %d environment %s database_type %s database %s apply_id %s: review-time deployment drift block present",
-			repo, pr, environment, schema.Type, schema.Database, apply.ApplyIdentifier)
+		return fmt.Errorf("apply start refused for repo %s pr %d environment %s database_type %s database %s apply_id %s: %w",
+			repo, pr, environment, schema.Type, schema.Database, apply.ApplyIdentifier, errApplyStartDriftBlocked)
 	}
 	if !keepsBlock && check != nil && check.BlockingReason == storage.NamespacePlacementRefusedBlockingReason {
 		metrics.RecordStatusCheckOperation(ctx, metrics.StatusCheckOperation{
@@ -273,8 +282,8 @@ func (h *Handler) updateCheckRecordForApplyStart(ctx context.Context, client *gh
 			"repo", repo, "pr", pr, "environment", environment,
 			"database_type", schema.Type, "database", schema.Database,
 			"apply_id", apply.ApplyIdentifier, "head_sha", check.HeadSHA)
-		return fmt.Errorf("apply start refused for repo %s pr %d environment %s database_type %s database %s apply_id %s: namespace placement refused this environment's plan; fix the namespace placement in the server config or the schema files, or upgrade the deployment the plan comment names, and re-run plan",
-			repo, pr, environment, schema.Type, schema.Database, apply.ApplyIdentifier)
+		return fmt.Errorf("apply start refused for repo %s pr %d environment %s database_type %s database %s apply_id %s: %w",
+			repo, pr, environment, schema.Type, schema.Database, apply.ApplyIdentifier, errApplyStartPlacementBlocked)
 	}
 
 	if check == nil {

@@ -240,6 +240,7 @@ func TestPostgresParserClassify(t *testing.T) {
 		{"alter table", "ALTER TABLE users ADD COLUMN email TEXT", StatementAlterTable, "users"},
 		{"alter table rename column is an alteration", "ALTER TABLE users RENAME COLUMN email TO email_address", StatementAlterTable, "users"},
 		{"alter table rename constraint is an alteration", "ALTER TABLE users RENAME CONSTRAINT users_pk TO users_pkey", StatementAlterTable, "users"},
+		{"alter index rename is an alteration of its table", "ALTER INDEX public.users_email_key_new RENAME TO users_email_key", StatementAlterTable, ""},
 		{"alter table rename to is a table rename", "ALTER TABLE users RENAME TO customers", StatementRenameTable, "users"},
 		{"drop table", "DROP TABLE users", StatementDropTable, "users"},
 		{"drop table schema-qualified returns bare name", "DROP TABLE app.users", StatementDropTable, "users"},
@@ -251,6 +252,8 @@ func TestPostgresParserClassify(t *testing.T) {
 		{"alter type add value names the type", "ALTER TYPE order_status ADD VALUE 'paid' BEFORE 'shipped'", StatementAlterType, "order_status"},
 		{"alter type schema-qualified returns bare name", "ALTER TYPE app.order_status ADD VALUE 'paid'", StatementAlterType, "order_status"},
 		{"alter type rename value names the type", "ALTER TYPE app.order_status RENAME VALUE 'paid' TO 'settled'", StatementAlterType, "order_status"},
+		{"create enum type names the type", "CREATE TYPE order_status AS ENUM ('new', 'shipped')", StatementCreateType, "order_status"},
+		{"create enum type schema-qualified returns bare name", "CREATE TYPE app.order_status AS ENUM ('new')", StatementCreateType, "order_status"},
 		{"insert", "INSERT INTO users (id) VALUES (1)", StatementInsert, "users"},
 		{"update", "UPDATE users SET email = 'x'", StatementUpdate, "users"},
 		{"delete", "DELETE FROM users WHERE id = 1", StatementDelete, "users"},
@@ -381,9 +384,28 @@ func TestPostgresParserCanonicalizeUnqualified(t *testing.T) {
 		assert.Equal(t, "ALTER TYPE order_status ADD VALUE 'paid' BEFORE 'shipped'", regionA)
 	})
 
+	t.Run("create type and the column types in its schema reduce to the bare name", func(t *testing.T) {
+		typeA := p.CanonicalizeUnqualified(`CREATE TYPE "app-region-a".order_status AS ENUM ('pending', 'paid')`)
+		typeB := p.CanonicalizeUnqualified(`CREATE TYPE "app-region-b".order_status AS ENUM ('pending', 'paid')`)
+		assert.Equal(t, typeA, typeB)
+		assert.Equal(t, "CREATE TYPE order_status AS ENUM ('pending', 'paid')", typeA)
+
+		tableA := p.CanonicalizeUnqualified(`CREATE TABLE "app-region-a".orders (id bigint, status "app-region-a".order_status DEFAULT 'pending'::"app-region-a".order_status, region shared.region_code)`)
+		tableB := p.CanonicalizeUnqualified(`CREATE TABLE "app-region-b".orders (id bigint, status "app-region-b".order_status DEFAULT 'pending'::"app-region-b".order_status, region shared.region_code)`)
+		assert.Equal(t, tableA, tableB)
+		assert.NotContains(t, tableA, "app-region")
+		assert.Contains(t, tableA, "status order_status DEFAULT ('pending'::order_status)")
+		assert.Contains(t, tableA, "region shared.region_code", "a type in another schema keeps its qualifier")
+	})
+
 	t.Run("drop table and drop index reduce to the bare object name", func(t *testing.T) {
 		assert.Equal(t, "DROP TABLE orders", p.CanonicalizeUnqualified(`DROP TABLE "app-region-a".orders`))
 		assert.Equal(t, "DROP INDEX uk_orders_customer", p.CanonicalizeUnqualified(`DROP INDEX "app-region-a".uk_orders_customer`))
+	})
+
+	t.Run("an index rename drops the qualifier on the renamed index", func(t *testing.T) {
+		assert.Equal(t, "ALTER INDEX uk_orders_customer_new RENAME TO uk_orders_customer",
+			p.CanonicalizeUnqualified(`ALTER INDEX "app-region-a".uk_orders_customer_new RENAME TO uk_orders_customer`))
 	})
 
 	t.Run("drop column keeps the explicit COLUMN keyword", func(t *testing.T) {
@@ -811,6 +833,122 @@ func TestPostgresAddColumnManualReason(t *testing.T) {
 			columnName: "external_id",
 			wantReason: "volatility cannot be proven",
 		},
+		{
+			name:       "pg_catalog now default",
+			createDDL:  "CREATE TABLE applies (id bigint, created_at timestamptz DEFAULT pg_catalog.now() NOT NULL)",
+			columnName: "created_at",
+		},
+		{
+			name:       "pg_catalog transaction_timestamp default",
+			createDDL:  "CREATE TABLE applies (id bigint, created_at timestamptz DEFAULT pg_catalog.transaction_timestamp())",
+			columnName: "created_at",
+		},
+		{
+			name:       "pg_catalog statement_timestamp default",
+			createDDL:  "CREATE TABLE applies (id bigint, created_at timestamptz DEFAULT pg_catalog.statement_timestamp())",
+			columnName: "created_at",
+		},
+		{
+			name:       "typecast pg_catalog now default",
+			createDDL:  "CREATE TABLE applies (id bigint, created_at timestamptz DEFAULT pg_catalog.now()::timestamptz)",
+			columnName: "created_at",
+		},
+		{
+			// An unqualified call resolves through search_path when the ALTER
+			// runs, so a user function named now() could shadow the built-in.
+			name:       "unqualified now default",
+			createDDL:  "CREATE TABLE applies (id bigint, created_at timestamptz DEFAULT now() NOT NULL)",
+			columnName: "created_at",
+			wantReason: "volatility cannot be proven",
+		},
+		{
+			name:       "unqualified transaction_timestamp default",
+			createDDL:  "CREATE TABLE applies (id bigint, created_at timestamptz DEFAULT transaction_timestamp())",
+			columnName: "created_at",
+			wantReason: "volatility cannot be proven",
+		},
+		{
+			name:       "unqualified statement_timestamp default",
+			createDDL:  "CREATE TABLE applies (id bigint, created_at timestamptz DEFAULT statement_timestamp())",
+			columnName: "created_at",
+			wantReason: "volatility cannot be proven",
+		},
+		{
+			name:       "typecast unqualified now default",
+			createDDL:  "CREATE TABLE applies (id bigint, created_at timestamptz DEFAULT now()::timestamptz)",
+			columnName: "created_at",
+			wantReason: "volatility cannot be proven",
+		},
+		{
+			name:       "pg_catalog now default called with a star",
+			createDDL:  "CREATE TABLE applies (id bigint, created_at timestamptz DEFAULT pg_catalog.now(*))",
+			columnName: "created_at",
+			wantReason: "volatility cannot be proven",
+		},
+		{
+			name:       "pg_catalog now default with an argument",
+			createDDL:  "CREATE TABLE applies (id bigint, created_at timestamptz DEFAULT pg_catalog.now(1))",
+			columnName: "created_at",
+			wantReason: "volatility cannot be proven",
+		},
+		{
+			name:       "other schema now default",
+			createDDL:  "CREATE TABLE applies (id bigint, created_at timestamptz DEFAULT myschema.now())",
+			columnName: "created_at",
+			wantReason: "volatility cannot be proven",
+		},
+		{
+			name:       "window pg_catalog now default",
+			createDDL:  "CREATE TABLE applies (id bigint, created_at timestamptz DEFAULT pg_catalog.now() OVER ())",
+			columnName: "created_at",
+			wantReason: "volatility cannot be proven",
+		},
+		{
+			name:       "filtered pg_catalog now default",
+			createDDL:  "CREATE TABLE applies (id bigint, created_at timestamptz DEFAULT pg_catalog.now() FILTER (WHERE true))",
+			columnName: "created_at",
+			wantReason: "volatility cannot be proven",
+		},
+		{
+			name:       "pg_catalog clock_timestamp default",
+			createDDL:  "CREATE TABLE applies (id bigint, created_at timestamptz DEFAULT pg_catalog.clock_timestamp())",
+			columnName: "created_at",
+			wantReason: "volatility cannot be proven",
+		},
+		{
+			// A cast to a user type may run a VOLATILE cast function, which
+			// PostgreSQL evaluates for every existing row.
+			name:       "pg_catalog now default cast to a user type",
+			createDDL:  "CREATE TABLE applies (id bigint, created_at app.event_time DEFAULT pg_catalog.now()::app.event_time)",
+			columnName: "created_at",
+			wantReason: "volatility cannot be proven",
+		},
+		{
+			// The conversion into the column's user type is implicit, and as
+			// unproven as an explicit cast.
+			name:       "pg_catalog now default on a user-typed column",
+			createDDL:  "CREATE TABLE applies (id bigint, created_at app.event_time DEFAULT pg_catalog.now())",
+			columnName: "created_at",
+			wantReason: "volatility cannot be proven",
+		},
+		{
+			name:       "current_timestamp default on a user-typed column",
+			createDDL:  "CREATE TABLE applies (id bigint, created_at app.event_time DEFAULT CURRENT_TIMESTAMP)",
+			columnName: "created_at",
+			wantReason: "volatility cannot be proven",
+		},
+		{
+			name:       "random default",
+			createDDL:  "CREATE TABLE applies (id bigint, jitter float8 DEFAULT pg_catalog.random())",
+			columnName: "jitter",
+			wantReason: "volatility cannot be proven",
+		},
+		{
+			name:       "count star default",
+			createDDL:  "CREATE TABLE applies (id bigint, n bigint DEFAULT pg_catalog.count(*))",
+			columnName: "n",
+			wantReason: "volatility cannot be proven",
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -987,11 +1125,15 @@ func TestPostgresCostScalesWithTableSize(t *testing.T) {
 		{"add column only", `ALTER TABLE mutes ADD COLUMN reason varchar(255)`, false},
 		{"add column with constant default", `ALTER TABLE mutes ADD COLUMN state text DEFAULT 'active'`, false},
 		{"add column with cast constant default", `ALTER TABLE mutes ADD COLUMN payload jsonb DEFAULT '{}'::jsonb`, false},
-		{"add column with current_timestamp default", `ALTER TABLE mutes ADD COLUMN created_at timestamptz DEFAULT CURRENT_TIMESTAMP`, false},
-		{"add not null column with current_date default", `ALTER TABLE mutes ADD COLUMN day date NOT NULL DEFAULT CURRENT_DATE`, false},
-		{"add column with cast current_timestamp default", `ALTER TABLE mutes ADD COLUMN day date DEFAULT CURRENT_TIMESTAMP::date`, false},
-		{"add column with precision localtimestamp default", `ALTER TABLE mutes ADD COLUMN seen_at timestamp DEFAULT LOCALTIMESTAMP(3)`, false},
-		{"add column with function call default", `ALTER TABLE mutes ADD COLUMN created_at timestamptz DEFAULT now()`, true},
+		{"add column with current_timestamp default", `ALTER TABLE mutes ADD COLUMN created_at timestamptz DEFAULT CURRENT_TIMESTAMP`, true},
+		{"add not null column with current_date default", `ALTER TABLE mutes ADD COLUMN day date NOT NULL DEFAULT CURRENT_DATE`, true},
+		{"add column with cast current_timestamp default", `ALTER TABLE mutes ADD COLUMN day date DEFAULT CURRENT_TIMESTAMP::date`, true},
+		{"add column with precision localtimestamp default", `ALTER TABLE mutes ADD COLUMN seen_at timestamp DEFAULT LOCALTIMESTAMP(3)`, true},
+		{"add column with now default", `ALTER TABLE mutes ADD COLUMN created_at timestamptz DEFAULT now()`, true},
+		{"add column with pg_catalog now default", `ALTER TABLE mutes ADD COLUMN created_at timestamptz DEFAULT pg_catalog.now()`, true},
+		{"add column with cast pg_catalog now default", `ALTER TABLE mutes ADD COLUMN day date DEFAULT pg_catalog.now()::date`, true},
+		{"add enum column with a string default", `ALTER TABLE mutes ADD COLUMN status app.mute_status DEFAULT 'active'`, false},
+		{"add enum column with a cast string default", `ALTER TABLE mutes ADD COLUMN status app.mute_status DEFAULT 'active'::app.mute_status`, false},
 		{"add column with cast volatile function default", `ALTER TABLE mutes ADD COLUMN token text DEFAULT gen_random_uuid()::text`, true},
 		{"drop column", `ALTER TABLE mutes DROP COLUMN reason`, false},
 		{"set default", `ALTER TABLE mutes ALTER COLUMN count SET DEFAULT 0`, false},
