@@ -6,8 +6,10 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/state"
+	"github.com/block/schemabot/pkg/storage"
 )
 
 // keyRangeError is an engine error that names the key range it was repairing,
@@ -99,4 +101,22 @@ func TestCellErrorNeverQuotesRowValues(t *testing.T) {
 	assert.NotContains(t, got, "secret-value")
 	assert.NotContains(t, got, "[val")
 	assert.True(t, strings.HasSuffix(got, "…"))
+}
+
+// Storage truncates a long error, which can cut a quoted value before its
+// closing text. The rendered error drops everything from the value on rather
+// than show the part of it that survived.
+func TestTruncatedErrorNeverQuotesRowValues(t *testing.T) {
+	stored := storage.StoredMessage("Error 1062 (23000): Duplicate entry '" + strings.Repeat("secret", storage.MaxStoredMessageBytes/6) + "' for key 'users.email'")
+	require.False(t, strings.Contains(stored, "' for key"), "the stored message must be cut inside the value")
+
+	for name, got := range map[string]string{
+		"comment error": sanitizeCommentError(stored),
+		"cell error":    sanitizeCellError(stored),
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.NotContains(t, got, "secret")
+			assert.Contains(t, got, "Duplicate entry")
+		})
+	}
 }

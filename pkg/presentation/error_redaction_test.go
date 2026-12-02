@@ -89,8 +89,78 @@ func TestRedactRowValues(t *testing.T) {
 		},
 		{
 			name: "PostgreSQL value that failed to parse",
-			in:   "ERROR: invalid input syntax for type integer: \"ada\" (SQLSTATE 22P02); invalid input value for enum mood: \"sad\"",
-			want: "ERROR: invalid input syntax for type integer: [value redacted] (SQLSTATE 22P02); invalid input value for enum mood: [value redacted]",
+			in:   "ERROR: invalid input syntax for type integer: \"ada\" (SQLSTATE 22P02)",
+			want: "ERROR: invalid input syntax for type integer: \"[value redacted]\" (SQLSTATE 22P02)",
+		},
+		{
+			name: "PostgreSQL enum value that failed to parse",
+			in:   "ERROR: invalid input value for enum \"my:mood\": \"sad\" (SQLSTATE 22P02)",
+			want: "ERROR: invalid input value for enum \"my:mood\": \"[value redacted]\" (SQLSTATE 22P02)",
+		},
+		{
+			name: "PostgreSQL key expression with nested parentheses",
+			in:   "DETAIL: Key (lower(btrim(email)))=(ada@example.com) already exists.",
+			want: "DETAIL: Key (lower(btrim(email)))=([value redacted]) already exists.",
+		},
+		{
+			name: "PostgreSQL key value that contains the closing text",
+			in:   "DETAIL: Key (email)=(prefix) already exists secret) already exists.",
+			want: "DETAIL: Key (email)=([value redacted]) already exists.",
+		},
+		{
+			name: "MySQL duplicate key that contains the closing text",
+			in:   "Duplicate entry 'a' for key x secret' for key 'users.email'",
+			want: "Duplicate entry '[value redacted]' for key 'users.email'",
+		},
+		{
+			name: "PostgreSQL value that contains the closing quote",
+			in:   "invalid input syntax for type integer: \"a\" b secret\"",
+			want: "invalid input syntax for type integer: \"[value redacted]\"",
+		},
+		{
+			name: "values that span lines",
+			in:   "Duplicate entry 'ada\nsecret' for key 'users.email'; Failing row contains (7, ada\nsecret); Incorrect integer value: 'ada\nsecret' for column 'age'; `note` = \"ada\nsecret\"",
+			want: "Duplicate entry '[value redacted]' for key 'users.email'; Failing row contains ([value redacted]); Incorrect integer value: '[value redacted]' for column 'age'; `note` = [value redacted]",
+		},
+		{
+			name: "MySQL duplicate key cut off by truncation",
+			in:   "Error 1062 (23000): Duplicate entry 'ada@exam…",
+			want: "Error 1062 (23000): Duplicate entry '[value redacted]",
+		},
+		{
+			name: "PostgreSQL key detail cut off by truncation",
+			in:   "DETAIL: Key (email)=(ada@exam…",
+			want: "DETAIL: Key (email)=([value redacted]",
+		},
+		{
+			name: "PostgreSQL failing row cut off by truncation",
+			in:   "DETAIL: Failing row contains (7, ada@exam…",
+			want: "DETAIL: Failing row contains ([value redacted]",
+		},
+		{
+			name: "conversion errors cut off by truncation",
+			in:   "Incorrect integer value: 'ada@exam…",
+			want: "Incorrect integer value: '[value redacted]",
+		},
+		{
+			name: "PostgreSQL conversion error cut off by truncation",
+			in:   "invalid input syntax for type integer: \"ada@exam…",
+			want: "invalid input syntax for type integer: \"[value redacted]",
+		},
+		{
+			name: "key range bounds cut off by truncation",
+			in:   "recopy chunk `sku` >= \"sku-0100\" AND `sku` < \"sku-02…",
+			want: "recopy chunk `sku` >= [value redacted] AND `sku` < [value redacted]",
+		},
+		{
+			name: "key range bound ending in an escape cut off by truncation",
+			in:   "`sku` >= 'sku-01\\",
+			want: "`sku` >= [value redacted]",
+		},
+		{
+			name: "integer chunk interval cut off by truncation",
+			in:   "copy chunk [1000, 19…",
+			want: "copy chunk [value redacted]…",
 		},
 		{
 			name: "error without row values is unchanged",

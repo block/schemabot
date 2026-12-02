@@ -148,10 +148,12 @@ func TrimPartialRedactionMarker(msg string) string {
 
 // sqlLiteral matches one SQL literal as an engine writes a row value into a
 // condition: a quoted string, a string or hex literal behind a character set
-// introducer such as _binary, a bare hex literal, or a number.
-const sqlLiteral = `"(?:[^"\\]|\\.)*"` +
-	`|'(?:[^'\\]|\\.)*'` +
-	`|_[A-Za-z0-9]+[[:space:]]*(?:0x[0-9A-Fa-f]*|[xX]'[0-9A-Fa-f]*'|'(?:[^'\\]|\\.)*')` +
+// introducer such as _binary, a bare hex literal, or a number. A quoted
+// string with no closing quote runs to the end of the text, so a value cut
+// off by truncation is still redacted.
+const sqlLiteral = `"(?:[^"\\]|\\[\s\S])*(?:"|\\?\z)` +
+	`|'(?:[^'\\]|\\[\s\S])*(?:'|\\?\z)` +
+	`|_[A-Za-z0-9]+[[:space:]]*(?:0x[0-9A-Fa-f]*|[xX]'[0-9A-Fa-f]*'?|'(?:[^'\\]|\\[\s\S])*(?:'|\\?\z))` +
 	`|0x[0-9A-Fa-f]+` +
 	`|[-+]?[0-9]+(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?`
 
@@ -160,49 +162,115 @@ var (
 	// literal, the form an engine uses to name a key range it was working on
 	// (`id` >= 1000, `email` < "a@example.com"). The literal is a row's key.
 	keyComparisonRe = regexp.MustCompile("(`(?:[^`]|``)+`[[:space:]]*(?:<=>|>=|<=|<>|!=|=|>|<)[[:space:]]*)(?:" + sqlLiteral + ")")
-	// duplicateEntryRe matches the MySQL duplicate-key error, which quotes
-	// the colliding row's key.
-	duplicateEntryRe = regexp.MustCompile(`(Duplicate entry ')[^\n]*?(' for key\b)`)
-	// keyDetailRe matches the PostgreSQL key detail of a unique or foreign
-	// key violation, which quotes the row's key columns and their values.
-	keyDetailRe = regexp.MustCompile(`(\bKey \((?:[^()\n]|\([^()\n]*\))*\)=\()[^\n]*?(\) (?:already exists|is duplicated|is not present in table|is still referenced from table|conflicts with existing key))`)
-	// failingRowRe matches the PostgreSQL detail of a NOT NULL or CHECK
-	// violation, which quotes every column of the offending row.
-	failingRowRe = regexp.MustCompile(`(Failing row contains \()[^\n]*\)`)
 	// integerChunkRe matches an integer key range written as an interval,
 	// chunk [lower, upper], the form a PostgreSQL engine names a chunk by.
-	// The bounds are row keys, so the whole interval is replaced.
-	integerChunkRe = regexp.MustCompile(`(\bchunks? )\[[-+]?[0-9]+, [-+]?[0-9]+\]`)
+	// The bounds are row keys, so the whole interval is replaced, including
+	// one that truncation cut short.
+	integerChunkRe = regexp.MustCompile(`(\bchunks? )\[[-+]?[0-9]+(?:, ?[-+]?[0-9]*)?\]?`)
 	// integerKeyMentionRe matches the single row key a PostgreSQL engine
 	// names beside a chunk: the boundary it cut a chunk from, or the lowest
 	// key still pending after its retries.
 	integerKeyMentionRe = regexp.MustCompile(`(\bcut chunk boundary on [^\s:]+ from |\bpending keys after [0-9]+ attempts, the lowest )[-+]?[0-9]+`)
-	// mysqlIncorrectValueRe matches the MySQL conversion errors that quote
-	// the column value that failed to convert (Incorrect integer value: 'x'
-	// for column ..., Truncated incorrect DOUBLE value: 'x').
-	mysqlIncorrectValueRe = regexp.MustCompile(`(\b(?:Incorrect|Truncated incorrect) [A-Za-z0-9 ]+ value: ')(?:[^'\\\n]|\\.)*(')`)
-	// postgresInvalidInputRe matches the PostgreSQL conversion errors that
-	// quote the value that failed to parse (invalid input syntax for type
-	// integer: "x", invalid input value for enum mood: "x").
-	postgresInvalidInputRe = regexp.MustCompile(`(\binvalid input (?:syntax|value) for [^:\n]+: )"(?:[^"\\\n]|\\.)*"`)
 )
+
+// quotedValue describes an error shape that quotes a row value between fixed
+// text: open ends where the value starts, and the value ends where one of
+// closers begins. The value is untrusted, so it can contain the closing text
+// itself, a newline, or nothing that closes it at all when truncation cut the
+// message short. redactQuotedValue therefore ends the value at the last
+// closer in the rest of the text, and when none is left it redacts to the end.
+// Both choices can hide more of the sentence than the value, never less.
+type quotedValue struct {
+	open *regexp.Regexp
+	// closers are tried in order, and the first one found anywhere in the
+	// rest of the text ends the value.
+	closers []*regexp.Regexp
+}
+
+var quotedValues = []quotedValue{
+	{
+		// The MySQL duplicate-key error quotes the colliding row's key.
+		open:    regexp.MustCompile(`Duplicate entry '`),
+		closers: []*regexp.Regexp{regexp.MustCompile(`' for key\b`)},
+	},
+	{
+		// The PostgreSQL detail of a unique or foreign key violation quotes
+		// the row's key columns, which can be expressions, and their values.
+		open:    regexp.MustCompile(`(?s)\bKey \(.*?\)=\(`),
+		closers: []*regexp.Regexp{regexp.MustCompile(`\) (?:already exists|is duplicated|is not present in table|is still referenced from table|conflicts with existing key)`)},
+	},
+	{
+		// The PostgreSQL detail of a NOT NULL or CHECK violation quotes
+		// every column of the offending row.
+		open:    regexp.MustCompile(`Failing row contains \(`),
+		closers: []*regexp.Regexp{regexp.MustCompile(`\)`)},
+	},
+	{
+		// The MySQL conversion errors quote the value that failed to convert
+		// (Incorrect integer value: 'x' for column ..., Truncated incorrect
+		// DOUBLE value: 'x').
+		open: regexp.MustCompile(`\b(?:Incorrect|Truncated incorrect) [A-Za-z0-9 ]+ value: '`),
+		closers: []*regexp.Regexp{
+			regexp.MustCompile(`' for column\b`),
+			regexp.MustCompile(`'`),
+		},
+	},
+	{
+		// The PostgreSQL conversion errors quote the value that failed to
+		// parse (invalid input syntax for type integer: "x", invalid input
+		// value for enum mood: "x").
+		open:    regexp.MustCompile(`(?s)\binvalid input (?:syntax|value) for .*?: "`),
+		closers: []*regexp.Regexp{regexp.MustCompile(`"`)},
+	},
+}
+
+// redactQuotedValue replaces every value msg quotes in the shape q describes.
+func redactQuotedValue(msg string, q quotedValue) string {
+	var b strings.Builder
+	rest := msg
+	for {
+		open := q.open.FindStringIndex(rest)
+		if open == nil {
+			b.WriteString(rest)
+			return b.String()
+		}
+		b.WriteString(rest[:open[1]])
+		b.WriteString(RowValueMarker)
+		value := rest[open[1]:]
+		closer := lastCloser(value, q.closers)
+		if closer == nil {
+			return b.String()
+		}
+		b.WriteString(value[closer[0]:closer[1]])
+		rest = value[closer[1]:]
+	}
+}
+
+// lastCloser returns the span of the last match of the first closer found in
+// text, or nil when no closer is found.
+func lastCloser(text string, closers []*regexp.Regexp) []int {
+	for _, closer := range closers {
+		if all := closer.FindAllStringIndex(text, -1); len(all) > 0 {
+			return all[len(all)-1]
+		}
+	}
+	return nil
+}
 
 // RedactRowValues replaces the row values an engine quotes in an error or log
 // line with RowValueMarker: the bounds of a key range, the key of a duplicate
 // or missing row, the columns of a row that broke a constraint, and a value
-// that failed to convert. Error
-// text reaches PR comments, Check Run summaries, and alerting outside the
-// database's access controls, so it carries the shape of what failed and
-// never the data. The raw text stays in the server log for triage.
+// that failed to convert. Error text reaches PR comments, Check Run
+// summaries, and alerting outside the database's access controls, so it
+// carries the shape of what failed and never the data. The raw text stays in
+// the server log for triage.
 func RedactRowValues(msg string) string {
 	msg = keyComparisonRe.ReplaceAllString(msg, "${1}"+RowValueMarker)
-	msg = duplicateEntryRe.ReplaceAllString(msg, "${1}"+RowValueMarker+"${2}")
-	msg = keyDetailRe.ReplaceAllString(msg, "${1}"+RowValueMarker+"${2}")
-	msg = failingRowRe.ReplaceAllString(msg, "${1}"+RowValueMarker+")")
 	msg = integerChunkRe.ReplaceAllString(msg, "${1}"+RowValueMarker)
 	msg = integerKeyMentionRe.ReplaceAllString(msg, "${1}"+RowValueMarker)
-	msg = mysqlIncorrectValueRe.ReplaceAllString(msg, "${1}"+RowValueMarker+"${2}")
-	msg = postgresInvalidInputRe.ReplaceAllString(msg, "${1}"+RowValueMarker)
+	for _, q := range quotedValues {
+		msg = redactQuotedValue(msg, q)
+	}
 	return msg
 }
 
