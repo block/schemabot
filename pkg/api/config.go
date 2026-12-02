@@ -1768,8 +1768,12 @@ type EnvironmentConfig struct {
 	// member has completed. "barrier" lets later members run their copy phase
 	// once earlier members reach the cutover barrier, while cutover itself
 	// stays ordered. "parallel" starts every member's copy without waiting on
-	// earlier members, up to the server's max_drivers_per_apply at once, and
-	// still cuts over one member at a time in order. Left unset, an environment
+	// earlier members, up to the server's max_drivers_per_apply at once. Under
+	// "barrier" and "parallel", deployments cut over strictly in order, each
+	// once every earlier deployment has completed. The targets of one
+	// deployment each cut over as soon as their own copy is ready, and an
+	// earlier target holds a later one only while it has failed, is retrying,
+	// or was stopped, cancelled or reverted. Left unset, an environment
 	// whose every member comes from a Targets list uses "parallel", and any
 	// other, including a Deployments map that mixes Targets lists with single
 	// targets, uses "rolling". Only meaningful alongside a Deployments map or a
@@ -3674,9 +3678,11 @@ func (c *ServerConfig) DatabaseEnvironment(database, environment string) *Enviro
 // An explicit cutover_policy always wins. Left unset, an environment whose
 // every member comes from a targets list (routesOnlyThroughTargetsLists)
 // defaults to CutoverPolicyParallel: those targets each hold their own schema,
-// so their copies run side by side while cutover stays one target at a time
-// in list order. Every other environment, and an unconfigured one, defaults to
-// CutoverPolicyRolling, the fully serial rollout.
+// so their copies run side by side and each target cuts over as soon as its own
+// copy is ready. An earlier target holds a later one's cutover only while it
+// has failed, is retrying, or was stopped, cancelled or reverted. Every other
+// environment, and an unconfigured one, defaults to CutoverPolicyRolling, the
+// fully serial rollout.
 func (c *ServerConfig) CutoverPolicyFor(database, environment string) string {
 	env := c.DatabaseEnvironment(database, environment)
 	if env == nil {
