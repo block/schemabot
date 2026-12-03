@@ -131,11 +131,7 @@ func dropViewsStep(d planner.Decision) string {
 // dropped view takes with it, in reverse of the order they were dropped in.
 // how, when not empty, says what the recreated views read.
 func recreateViewsStep(d planner.Decision, views, how string) string {
-	order := ""
-	if len(d.DependentViewDropOrder) > 0 {
-		order = " in reverse order"
-	}
-	return fmt.Sprintf("Recreate %s%s%s, restoring %s.%s", views, order, how, viewsRestore(d), materializedViewsWait(d))
+	return fmt.Sprintf("Recreate %s%s%s, restoring %s.%s", views, viewsRecreateOrder(d), how, viewsRestore(d), materializedViewsWait(d))
 }
 
 // blockingObjectCauses gives the causes for the views, policies, triggers,
@@ -195,8 +191,11 @@ func retypeBlockedByViewsAndOthersCause(d planner.Decision) (refusalCause, *unre
 		readers = append(readers, plural(g, "generated column ", "generated columns ")+strings.Join(d.DependentGeneratedColumns, ", "))
 		others = append(others, plural(g, "the generated column", "the generated columns"))
 	}
+	// The drop order can run long enough to be clamped, so the other
+	// objects' drop is a step of its own that the clamp never reaches.
 	steps := []string{
-		dropViewsStep(d) + " Then drop " + listing(others) + ".",
+		dropViewsStep(d),
+		"Drop " + listing(others) + ".",
 		"Change the column.",
 		recreateViewsStep(d, listing(others)+", then "+viewsNoun(d)+" last", ""),
 	}
@@ -254,8 +253,9 @@ func expandContractWithViewsCause(d planner.Decision) refusalCause {
 	if len(others) > 0 {
 		move = append(move, "Change "+listing(others)+" to read the new column.")
 	}
-	move = append(move, fmt.Sprintf("Outside SchemaBot, in one transaction, drop %s%s and recreate %s reading the new column, restoring %s.%s",
-		viewsNoun(d), viewsDropOrderClause(d), plural(viewsDropped(d), "it", "them"), viewsRestore(d), materializedViewsWait(d)))
+	them := plural(viewsDropped(d), "it", "them")
+	move = append(move, fmt.Sprintf("Outside SchemaBot, in one transaction, drop %s and recreate %s%s reading the new column, restoring %s.%s%s",
+		viewsNoun(d), them, viewsRecreateOrder(d), viewsRestore(d), materializedViewsWait(d), viewsDropOrderTail(d, them)))
 	return refusalCause{
 		blocks: fmt.Sprintf("it changes the type of a column that %s %s and rewrites the table, which SchemaBot cannot run yet; move %s to a new column, one change per step:",
 			listing(readers), plural(n, "reads", "read"), plural(n, "its reader", "its readers")),
@@ -263,13 +263,25 @@ func expandContractWithViewsCause(d planner.Decision) refusalCause {
 	}
 }
 
-// viewsDropOrderClause gives the order to drop the views in when other
-// views read the ones that read the column, inside a step that drops them.
-func viewsDropOrderClause(d planner.Decision) string {
+// viewsRecreateOrder says to recreate the views in reverse order when other
+// views read the ones that read the column, so they must be dropped in order.
+func viewsRecreateOrder(d planner.Decision) string {
 	if len(d.DependentViewDropOrder) == 0 {
 		return ""
 	}
-	return " in this order: " + strings.Join(d.DependentViewDropOrder, ", then ") + ","
+	return " in reverse order"
+}
+
+// viewsDropOrderTail ends a step that drops the views with the order to drop
+// them in, when other views read the ones that read the column. The order is
+// a list of every view the drop reaches, so it can run long enough to be
+// clamped; at the end of the step, a clamp cuts only the order and leaves
+// the rest of the step to the operator.
+func viewsDropOrderTail(d planner.Decision, them string) string {
+	if len(d.DependentViewDropOrder) == 0 {
+		return ""
+	}
+	return " Drop " + them + " in this order: " + strings.Join(d.DependentViewDropOrder, ", then ") + "."
 }
 
 // retypeWait names what the one-transaction path makes the table's readers

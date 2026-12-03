@@ -797,9 +797,9 @@ func TestBlockMissingPrivilegesAppendsCauseToFullyBlockedPlan(t *testing.T) {
 
 	changes, err := blockMissingPrivilegesWithCheck(t.Context(), nil, "orders_db", report, changes, tiers, "app_owner", checkTier)
 	require.NoError(t, err)
-	assert.Equal(t, "planner refused a table rewrite"+clauseSeparator+reason, changes[0].ModeReason)
-	assert.Equal(t, "planner refused a lock shape"+clauseSeparator+reason, changes[1].ModeReason)
-	assert.Equal(t, changes[0].ModeReason, sanitizeReasonText(changes[0].ModeReason), "the combined reason must render whole rather than being clamped")
+	assert.Equal(t, engine.JoinBlockedCauses([]string{"planner refused a table rewrite", reason}), changes[0].ModeReason, "the missing access is a cause of its own")
+	assert.Equal(t, engine.JoinBlockedCauses([]string{"planner refused a lock shape", reason}), changes[1].ModeReason, "the missing access is a cause of its own")
+	assert.Equal(t, []string{"planner refused a table rewrite", reason}, engine.BlockedCauses(changes[0].ModeReason), "each cause decodes whole")
 	assert.Greater(t, len(changes[0].ModeReason), maxStatementMetadataLen)
 }
 
@@ -829,7 +829,7 @@ func TestBlockMissingPrivilegesChecksOnlyTheCreateTierOnBlockedGreenfieldPlan(t 
 	changes, err := blockMissingPrivilegesWithCheck(t.Context(), nil, "orders_db", report, changes, tiers, "app_owner", checkTier)
 	require.NoError(t, err)
 	assert.Equal(t, []preflight.Tier{preflight.TierCreateTable}, checked)
-	assert.Equal(t, "creation shape verdict"+clauseSeparator+classifyRefusal(privilegeErr, report.Table).detail, changes[0].ModeReason)
+	assert.Equal(t, engine.JoinBlockedCauses([]string{"creation shape verdict", classifyRefusal(privilegeErr, report.Table).detail}), changes[0].ModeReason, "the missing access is a cause of its own")
 	assert.Equal(t, "depends on the create", changes[1].ModeReason)
 }
 
@@ -926,8 +926,8 @@ func TestBlockMissingPrivilegesNamesGrantOnPlannerBlockedPlan(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []preflight.Tier{preflight.TierAlterInPlace, preflight.TierIndexBuild}, checked)
 	grant := classifyRefusal(privilegeErr, report.Table).detail
-	assert.Equal(t, plannerReasons[0]+clauseSeparator+grant, changes[0].ModeReason)
-	assert.Equal(t, plannerReasons[1]+clauseSeparator+grant, changes[1].ModeReason)
+	assert.Equal(t, engine.JoinBlockedCauses([]string{plannerReasons[0], grant}), changes[0].ModeReason, "the missing access is a cause of its own")
+	assert.Equal(t, engine.JoinBlockedCauses([]string{plannerReasons[1], grant}), changes[1].ModeReason, "the missing access is a cause of its own")
 	assert.Equal(t, plannerReasons[2], changes[2].ModeReason)
 }
 
@@ -950,7 +950,7 @@ func TestBlockMissingPrivilegesNamesSchemaCreateOnPlannerBlockedGreenfieldPlan(t
 	changes, err := blockMissingPrivilegesWithCheck(t.Context(), nil, "orders_db", report, changes, tiers, "app_owner", checkTier)
 	require.NoError(t, err)
 	assert.Equal(t, []preflight.Tier{preflight.TierCreateTable}, checked)
-	assert.Equal(t, plannerReasons[0]+clauseSeparator+classifyRefusal(privilegeErr, report.Table).detail, changes[0].ModeReason)
+	assert.Equal(t, engine.JoinBlockedCauses([]string{plannerReasons[0], classifyRefusal(privilegeErr, report.Table).detail}), changes[0].ModeReason, "the missing access is a cause of its own")
 	assert.Equal(t, plannerReasons[1], changes[1].ModeReason)
 }
 
@@ -1004,7 +1004,7 @@ func TestBlockMissingPrivilegesNamesProvisionableRefusalOnPlannerBlockedGreenfie
 			changes, err := blockMissingPrivilegesWithCheck(t.Context(), nil, "orders_db", report, changes, tiers, "app_owner", checkTier)
 			require.NoError(t, err)
 			assert.Equal(t, []preflight.Tier{preflight.TierCreateTable}, checked)
-			assert.Equal(t, plannerReasons[0]+clauseSeparator+classifyRefusal(checkErr, report.Table).detail, changes[0].ModeReason)
+			assert.Equal(t, engine.JoinBlockedCauses([]string{plannerReasons[0], classifyRefusal(checkErr, report.Table).detail}), changes[0].ModeReason, "the missing access is a cause of its own")
 			assert.Equal(t, plannerReasons[1], changes[1].ModeReason)
 		})
 	}
@@ -1032,7 +1032,7 @@ func TestBlockMissingPrivilegesProbesCreateWhenDependentsLeaveNothingExecutable(
 	changes, err := blockMissingPrivilegesWithCheck(t.Context(), nil, "orders_db", report, changes, tiers, "app_owner", checkTier)
 	require.NoError(t, err)
 	assert.Equal(t, []preflight.Tier{preflight.TierCreateTable}, checked)
-	assert.Equal(t, plannerReason+clauseSeparator+classifyRefusal(privilegeErr, report.Table).detail, changes[0].ModeReason)
+	assert.Equal(t, engine.JoinBlockedCauses([]string{plannerReason, classifyRefusal(privilegeErr, report.Table).detail}), changes[0].ModeReason, "the missing access is a cause of its own")
 	assert.Equal(t, engine.ExecutionModeBlocked, changes[1].ExecutionMode)
 	assert.Contains(t, changes[1].ModeReason, "depends on the statement that creates it")
 }
@@ -2193,6 +2193,56 @@ func TestExecutionVerdictForManyViewsKeepsTheRecipeWithinTheClamp(t *testing.T) 
 	assert.Equal(t, "Commit, then plan again. The table's reads and writes wait until the commit, through the materialized views' queries.", cause.Steps[3])
 }
 
+// A drop order long enough to be clamped costs the operator only the order.
+// The one-transaction path drops the other blockers in a step of its own,
+// and the path that moves the readers to a new column keeps the
+// recreation, what to restore, and the materialized views' wait ahead of the
+// order in its one-transaction step.
+func TestExecutionVerdictClampsOnlyTheDropOrder(t *testing.T) {
+	var order []string
+	for i := range 40 {
+		order = append(order, fmt.Sprintf(`"reporting"."order_rollup_by_region_%02d"`, i))
+	}
+	views := func(fix planner.DependentFix) planner.Decision {
+		return planner.Decision{
+			Reason: planner.ReasonDependentView, Kind: pgstatement.OpAlterColumnType, DependentFix: fix,
+			DependentViews:             order[30:],
+			DependentViewDropOrder:     order,
+			DependentMaterializedViews: order[38:],
+		}
+	}
+	verdictSteps := func(d planner.Decision) []string {
+		got := executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{Disposition: router.DispositionRefuse, Decisions: []planner.Decision{d}}, "public", "orders")
+		require.Nil(t, got.unrecognized)
+		causes := presentation.InlineBlockedCauses(got.reason)
+		require.Len(t, causes, 1)
+		return causes[0].Steps
+	}
+
+	t.Run("one transaction", func(t *testing.T) {
+		d := views(planner.DependentFixRecreateAroundChange)
+		d.DependentPolicies = []string{`row security policy "owner_only" ON "public"."orders"`}
+		steps := verdictSteps(d)
+		require.Len(t, steps, 5)
+		assert.True(t, strings.HasPrefix(steps[0], "Drop the views in this order: "), steps[0])
+		assert.Equal(t, "Drop the policy.", steps[1])
+		assert.Equal(t, "Change the column.", steps[2])
+	})
+
+	t.Run("readers moved to a new column", func(t *testing.T) {
+		d := views(planner.DependentFixExpandContract)
+		d.DependentTriggers = []string{`trigger "audit" ON "public"."orders"`}
+		steps := verdictSteps(d)
+		require.Len(t, steps, 5)
+		move := steps[2]
+		assert.Less(t, len(move), len(strings.Join(order, ", then ")), "the step is clamped")
+		assert.True(t, strings.HasPrefix(move, "Outside SchemaBot, in one transaction, drop the views and recreate them in reverse order reading the new column, restoring the views' grants,"), move)
+		assert.Contains(t, move, "Readers of the materialized views wait while their query runs again before commit.")
+		assert.Contains(t, move, ` Drop them in this order: "reporting"."order_rollup_by_region_00", then `)
+		assert.Equal(t, "Move the application's reads to the new column.", steps[3])
+	})
+}
+
 // A column change PostgreSQL refuses because other objects read the column
 // names those objects and what to do with them, so the operator does not
 // have to search the catalog for what blocks the change.
@@ -2270,10 +2320,11 @@ func TestExecutionVerdictNamesTheObjectsThatBlockAColumnChange(t *testing.T) {
 			},
 			want: []string{
 				`statement for table "orders" is refused: it changes the type of a column that view "public"."order_remarks", row security policy "owner_only" ON "public"."orders", and generated column "public"."orders"."total" read; outside SchemaBot, in one transaction:`,
-				`  1. Drop the view. Then drop the policy and the generated column.`,
-				`  2. Change the column.`,
-				`  3. Recreate the policy and the generated column, then the view last, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults.`,
-				`  4. Commit, then plan again. The table's reads and writes wait until the commit, through a rewrite when a generated column added back is stored.`,
+				`  1. Drop the view.`,
+				`  2. Drop the policy and the generated column.`,
+				`  3. Change the column.`,
+				`  4. Recreate the policy and the generated column, then the view last, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults.`,
+				`  5. Commit, then plan again. The table's reads and writes wait until the commit, through a rewrite when a generated column added back is stored.`,
 			},
 		},
 		{
@@ -2303,10 +2354,11 @@ func TestExecutionVerdictNamesTheObjectsThatBlockAColumnChange(t *testing.T) {
 			},
 			want: []string{
 				`statement for table "orders" is refused: it changes the type of a column that a view and row security policy "owner_only" ON "public"."orders" read; outside SchemaBot, in one transaction:`,
-				`  1. Drop the views in this order: "public"."report", then "public"."totals". Then drop the policy.`,
-				`  2. Change the column.`,
-				`  3. Recreate the policy, then the views last in reverse order, restoring the views' grants, comments, owners, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults.`,
-				`  4. Commit, then plan again.`,
+				`  1. Drop the views in this order: "public"."report", then "public"."totals".`,
+				`  2. Drop the policy.`,
+				`  3. Change the column.`,
+				`  4. Recreate the policy, then the views last in reverse order, restoring the views' grants, comments, owners, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults.`,
+				`  5. Commit, then plan again.`,
 			},
 		},
 		{

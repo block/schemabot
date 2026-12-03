@@ -1619,7 +1619,8 @@ func blockChangesAtTier(changes []engine.TableChange, tiers []preflight.Tier, ti
 func appendBlockedCauseAtTier(changes []engine.TableChange, tiers []preflight.Tier, tier preflight.Tier, reason string) {
 	for i := range changes {
 		if changes[i].ExecutionMode == engine.ExecutionModeBlocked && tiers[i] == tier && !strings.Contains(changes[i].ModeReason, reason) {
-			changes[i].ModeReason += clauseSeparator + reason
+			causes := append(engine.BlockedCauses(changes[i].ModeReason), engine.SanitizeBlockedCause(reason))
+			changes[i].ModeReason = engine.JoinBlockedCauses(causes)
 		}
 	}
 }
