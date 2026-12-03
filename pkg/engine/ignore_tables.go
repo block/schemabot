@@ -225,7 +225,8 @@ func (i IgnoredTables) Unmatched(withheld []string) []string {
 // the error alone knows exactly what to delete. A pattern is named with every
 // declared table it matches, which is what the operator narrows it to avoid.
 //
-// declared is the tables the namespace's schema files declare.
+// declared is the tables the namespace's schema files declare. The refusal is
+// a PlanRefusedError.
 func (i IgnoredTables) RefuseDeclared(namespace string, declared []string) error {
 	if i.Empty() {
 		return nil
@@ -253,13 +254,13 @@ func (i IgnoredTables) RefuseDeclared(namespace string, declared []string) error
 	if len(collisions) == 0 && len(patternCollisions) == 1 {
 		pc := patternCollisions[0]
 		if len(pc.tables) == 1 {
-			return fmt.Errorf(
+			return &PlanRefusedError{Err: fmt.Errorf(
 				"ignore_tables entry %s matches %s, which a schema file in namespace %q declares. Narrow the pattern so it no longer matches it, or remove the schema file",
-				schema.QuoteIgnoreTablesEntry(pc.entry), quotedNames(pc.tables), namespace)
+				schema.QuoteIgnoreTablesEntry(pc.entry), quotedNames(pc.tables), namespace)}
 		}
-		return fmt.Errorf(
+		return &PlanRefusedError{Err: fmt.Errorf(
 			"ignore_tables entry %s matches %s, which schema files in namespace %q declare. Narrow the pattern so it no longer matches them, or remove the schema files",
-			schema.QuoteIgnoreTablesEntry(pc.entry), quotedNames(pc.tables), namespace)
+			schema.QuoteIgnoreTablesEntry(pc.entry), quotedNames(pc.tables), namespace)}
 	}
 	for _, pc := range patternCollisions {
 		collisions = append(collisions, fmt.Sprintf("%s (matching %s)", schema.QuoteIgnoreTablesEntry(pc.entry), quotedNames(pc.tables)))
@@ -269,17 +270,17 @@ func (i IgnoredTables) RefuseDeclared(namespace string, declared []string) error
 	}
 	slices.Sort(collisions)
 	if len(collisions) == 1 {
-		return fmt.Errorf(
+		return &PlanRefusedError{Err: fmt.Errorf(
 			"ignore_tables entry %s is also declared by a schema file in namespace %q. Remove the entry or the schema file",
-			collisions[0], namespace)
+			collisions[0], namespace)}
 	}
 	remedy := "Remove the entries or the schema files"
 	if len(patternCollisions) > 0 {
 		remedy = "Remove the entries or the schema files, narrowing a pattern instead where it still has tables to withhold"
 	}
-	return fmt.Errorf(
+	return &PlanRefusedError{Err: fmt.Errorf(
 		"ignore_tables entries %s are also declared by schema files in namespace %q. %s",
-		strings.Join(collisions, ", "), namespace, remedy)
+		strings.Join(collisions, ", "), namespace, remedy)}
 }
 
 // patternCollision is one pattern entry and the declared tables it matches.

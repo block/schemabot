@@ -603,7 +603,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		// contradiction: the declaring file would keep managing the table while
 		// the config says to leave it alone.
 		if err := ignored.RefuseDeclared(namespace, sortedKeys(desiredTables)); err != nil {
-			return nil, &engine.PlanRefusedError{Err: err}
+			return nil, err
 		}
 		droppedConstraints, err := plannedConstraintDrops(schemaChange.TableChanges)
 		if err != nil {
@@ -651,11 +651,11 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 // definition to review. The error names the table and both files so the
 // operator knows which one to remove. It runs before any file is planned, on
 // the same admitted files the plan uses, and applies the same rule every
-// planner does (ddl.TableDeclarations), so a duplicate declaration reads the
+// planner does (engine.TableDeclarations), so a duplicate declaration reads the
 // same whichever engine refuses it. An enum types file declares no table and
 // is checked by refuseEnumTypeDeclaredTwice instead.
 func refuseTableDeclaredTwice(namespace string, files map[string]pgstatement.DesiredFile) error {
-	var declared ddl.TableDeclarations
+	var declared engine.TableDeclarations
 	for _, filename := range sortedKeys(files) {
 		if _, ok := files[filename].EnumType(); ok {
 			continue

@@ -1,4 +1,4 @@
-package ddl
+package engine
 
 import (
 	"fmt"
@@ -33,7 +33,8 @@ type declaration struct {
 // declaration to remove. Table names compare the way the target and the
 // differ compare them (see LowerCaseTableNames), so the refusal fires for
 // exactly the pairs the differ would refuse as one table and never for a pair
-// it keeps apart.
+// it keeps apart. The refusal is a PlanRefusedError, since only a change to
+// the schema files resolves it.
 func (d *TableDeclarations) Declare(file, table string) error {
 	key := table
 	if d.LowerCaseTableNames != 0 {
@@ -48,10 +49,10 @@ func (d *TableDeclarations) Declare(file, table string) error {
 		return nil
 	}
 	if first.table != table {
-		return fmt.Errorf("tables %q (schema file %q) and %q (schema file %q) are the same table on this target, which compares table names case-insensitively (lower_case_table_names=%d). Declare each table exactly once", first.table, first.file, table, file, d.LowerCaseTableNames)
+		return &PlanRefusedError{Err: fmt.Errorf("tables %q (schema file %q) and %q (schema file %q) are the same table on this target, which compares table names case-insensitively (lower_case_table_names=%d). Declare each table exactly once", first.table, first.file, table, file, d.LowerCaseTableNames)}
 	}
 	if first.file == file {
-		return fmt.Errorf("table %q is declared more than once in schema file %q. Declare each table exactly once", table, file)
+		return &PlanRefusedError{Err: fmt.Errorf("table %q is declared more than once in schema file %q. Declare each table exactly once", table, file)}
 	}
-	return fmt.Errorf("table %q is declared by both schema files %q and %q. Declare each table in exactly one schema file", table, first.file, file)
+	return &PlanRefusedError{Err: fmt.Errorf("table %q is declared by both schema files %q and %q. Declare each table in exactly one schema file", table, first.file, file)}
 }
