@@ -1556,7 +1556,9 @@ func planHasChanges(plan *storage.Plan) bool {
 // rollbackKeyspaceChanges maps a rollback plan's changes onto the comment's
 // per-keyspace sections: each keyspace's DDL plus the namespace-level work the
 // engine planned beside it. A statement any of shards refuses is marked
-// refused, as the plan comment marks it.
+// refused, as the plan comment marks it. A plan carries a namespace-level
+// change for every namespace a shard changes, so each shard's refusals have
+// a section to land in.
 func rollbackKeyspaceChanges(changes []*apitypes.SchemaChangeResponse, shards []*apitypes.ShardPlanResponse) []templates.KeyspaceChangeData {
 	refusedOnShards := shardRefusals(shards)
 	var out []templates.KeyspaceChangeData
