@@ -906,7 +906,7 @@ func planFingerprint(result *apitypes.PlanResponse) string {
 			finalizes = append(finalizes, sc.Namespace)
 		}
 	}
-	if len(ddls) == 0 && len(vschemas) == 0 && len(finalizes) == 0 {
+	if len(ddls) == 0 && len(vschemas) == 0 && len(finalizes) == 0 && !result.HasBlockedChanges() {
 		return "no-changes"
 	}
 

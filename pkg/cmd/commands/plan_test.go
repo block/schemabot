@@ -236,6 +236,20 @@ func TestPlanFingerprint_RefusalSetsPlansApart(t *testing.T) {
 	assert.NotEqual(t, production, otherReason, "refusals for different reasons set the plans apart")
 }
 
+// A plan that only refuses schema files runs no statement, yet it is not a
+// plan with no changes: environments that refuse different files, or the
+// same file for different reasons, render apart.
+func TestPlanFingerprint_RefusedOnlyPlansAreNotNoChanges(t *testing.T) {
+	refused := func(reason string) *apitypes.PlanResponse {
+		return planWithTables(&apitypes.TableChangeResponse{TableName: "accounts", ExecutionMode: "blocked", ModeReason: reason})
+	}
+	staging := planFingerprint(refused("public/accounts.sql: run ALTER SEQUENCE public.accounts_id_seq AS bigint on the target first"))
+	production := planFingerprint(refused("public/accounts.sql, line 3: function public.next_id() does not exist"))
+
+	assert.NotEqual(t, "no-changes", staging)
+	assert.NotEqual(t, staging, production, "different fixes for the same file set the plans apart")
+}
+
 // Each environment proves a change catalog-only against its own catalog, and
 // the label renders above the DDL, so two environments that run the same DDL
 // with different proofs render apart rather than under the first one's label.
