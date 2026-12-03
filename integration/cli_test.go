@@ -1077,18 +1077,26 @@ func startSchemaBotWithGRPC(t *testing.T) string {
 	return addr
 }
 
-// buildBinary builds a Go binary and returns the path to it.
+// buildBinary returns the path to a binary built from pkg. Each distinct
+// package is built once per test binary and shared by every test that asks for
+// it: linking the CLI takes several seconds even with a warm build cache, and
+// the tests only run the binary, never modify it.
 func buildBinary(t *testing.T, name, pkg string) string {
 	t.Helper()
 
-	// Build to a temp directory
-	binDir := t.TempDir()
-	binPath := filepath.Join(binDir, name)
+	builtBinaries.mu.Lock()
+	defer builtBinaries.mu.Unlock()
+	key := name + "\x00" + pkg
+	if binPath, ok := builtBinaries.paths[key]; ok {
+		return binPath
+	}
+
+	binPath := filepath.Join(builtBinaries.dir, fmt.Sprintf("%d-%s", len(builtBinaries.paths), name))
 
 	// Get the module root
 	wd, err := os.Getwd()
 	require.NoError(t, err, "getwd")
-	// We're in e2e/, go up one level
+	// We're in integration/, go up one level
 	moduleRoot := filepath.Dir(wd)
 
 	cmd := exec.CommandContext(t.Context(), "go", "build", "-o", binPath, pkg)
@@ -1098,6 +1106,7 @@ func buildBinary(t *testing.T, name, pkg string) string {
 
 	require.NoErrorf(t, cmd.Run(), "build %s\n%s", name, stderr.String())
 
+	builtBinaries.paths[key] = binPath
 	return binPath
 }
 
