@@ -2140,11 +2140,11 @@ func adoptSequentialOutcome(apply *storage.Apply, failedTask *storage.Task, stop
 	switch {
 	case failedTask != nil && failedTask.State == state.Task.FailedRetryable:
 		apply.State = state.Apply.FailedRetryable
-		apply.ErrorMessage = presentation.TableFailedError(failedTask.TableName, failedTask.ErrorMessage)
+		apply.ErrorMessage = presentation.TableFailedReason(failedTask.TableName, failedTask.ErrorMessage)
 		apply.CompletedAt = nil
 	case failedTask != nil:
 		apply.State = state.Apply.Failed
-		apply.ErrorMessage = presentation.TableFailedError(failedTask.TableName, failedTask.ErrorMessage)
+		apply.ErrorMessage = presentation.TableFailedReason(failedTask.TableName, failedTask.ErrorMessage)
 		apply.CompletedAt = &now
 	case stoppedByUser:
 		apply.State = state.Apply.Stopped

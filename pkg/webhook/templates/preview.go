@@ -3438,7 +3438,7 @@ func PreviewCommentApplyFailedBeforeRowCopy() string {
 	tables[1].Status = state.Task.Cancelled
 	tables[2].Status = state.Task.Cancelled
 	data := sampleApplyData(state.Apply.Failed, tables)
-	data.ErrorMessage = fmt.Sprintf("table %s failed: %s", tables[0].TableName, PreviewErrorPreflightFailed)
+	data.ErrorMessage = presentation.TableFailedReason(tables[0].TableName, PreviewErrorPreflightFailed)
 	return RenderApplyStatusComment(data)
 }
 

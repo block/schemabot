@@ -371,7 +371,7 @@ func taskErrorAddsDetail(tableName, taskError, applyError string) bool {
 		return false
 	}
 	shown := sanitizeCommentError(applyError)
-	return shown != sanitized && shown != sanitizeCommentError(presentation.TableFailedError(tableName, taskError))
+	return shown != sanitized && shown != sanitizeCommentError(presentation.TableFailedReason(tableName, taskError))
 }
 
 // writeSuccessBlock writes a success message as a blockquote.

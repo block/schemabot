@@ -669,8 +669,11 @@ func FormatTableProgressWithActivity(t TableProgress, activityBar, activityLabel
 			// bar, as the PR comment's does.
 			writeTableLine(&b, t, glyph.Failed+" Failed%s", presentation.FailedReach(shardTaskStatuses(t), shardTotal(t)))
 		} else {
-			bar := ui.ProgressBarFailed(ui.RowCopyDisplayPercent(t.PercentComplete, t.RowsCopied))
-			writeTableLine(&b, t, "%s "+glyph.Failed+" Failed", bar)
+			if bar := ui.FailedRowCopyBar(t.PercentComplete, t.RowsCopied); bar != "" {
+				writeTableLine(&b, t, "%s "+glyph.Failed+" Failed", bar)
+			} else {
+				writeTableLine(&b, t, glyph.Failed+" Failed")
+			}
 		}
 		if t.DDL != "" {
 			b.WriteString(formatTableDDL(t))

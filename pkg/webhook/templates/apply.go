@@ -1125,8 +1125,9 @@ func sortRowsByTable(rows []TableProgressData, statePriority func(tableStatus st
 // renderTableProgress renders a single table's progress as markdown.
 // Mirrors the CLI's writeTableProgressWithState logic but outputs markdown
 // instead of ANSI. applyError is the apply-level error message the comment
-// renders as its own block, so a failed table's identical error is not
-// repeated below the row.
+// renders as its own block, so a failed table's error is not repeated below
+// the row when the block already carries it, verbatim or prefixed with the
+// table's name.
 func renderTableProgress(sb *strings.Builder, dialect schema.Dialect, table TableProgressData, applyState string, applyAttempt int, applyError string, work apitypes.BuildWork, budget *ddlBlockBudget) {
 	// Normalize to canonical Task state for consistent matching.
 	status := state.NormalizeTaskStatus(table.Status)
@@ -1182,13 +1183,10 @@ func renderTableProgress(sb *strings.Builder, dialect schema.Dialect, table Tabl
 		writeDDLLine(sb, dialect, table.DDL, budget)
 
 	case state.Task.Failed:
-		// A progress bar asserts that row copy happened. When the engine failed
-		// before copying a single row (e.g. a preflight check rejected the
-		// change, or the step copies no rows at all), a red 0% bar reads as a
-		// copy that started and stalled — render the failure without one. The
-		// DDL line below names the step that failed.
-		if pct := ui.RowCopyDisplayPercent(table.PercentComplete, table.RowsCopied); pct > 0 {
-			fmt.Fprintf(sb, "**%s**: %s "+glyph.Failed+" Failed\n", inlineCode(table.TableName), ui.ProgressBarFailed(pct))
+		// A table that failed before copying a row renders without a bar, as
+		// the CLI's does. The DDL line below names the step that failed.
+		if bar := ui.FailedRowCopyBar(table.PercentComplete, table.RowsCopied); bar != "" {
+			fmt.Fprintf(sb, "**%s**: %s "+glyph.Failed+" Failed\n", inlineCode(table.TableName), bar)
 		} else {
 			fmt.Fprintf(sb, "**%s**: "+glyph.Failed+" Failed\n", inlineCode(table.TableName))
 		}
