@@ -138,6 +138,12 @@ type BlockedChangeData struct {
 	// TotalTargets is how many targets the group holds, so a subset too wide
 	// to name reads as coverage ("3 of 12 targets").
 	TotalTargets int
+	// Statements are the refused statements of a table that plans more than
+	// one, and Unrefused how many of the table's statements no engine
+	// refuses, so the item names which statements are refused
+	// (apitypes.BlockedChange.Statements).
+	Statements []string
+	Unrefused  int
 }
 
 // DirectChangeData is a planned change the database's direct execution policy
@@ -166,6 +172,10 @@ type DirectChangeData struct {
 	// TotalTargets is how many targets the group holds, so a subset too wide
 	// to name reads as coverage ("3 of 12 targets").
 	TotalTargets int
+	// Statements and Unrefused mirror BlockedChangeData's, so the two
+	// disclosures keep one shape. A direct change leaves them empty.
+	Statements []string
+	Unrefused  int
 }
 
 // AttributedChangeData is a table carrying a planned destructive change that
@@ -3718,7 +3728,7 @@ func writeBlockedChanges(sb *strings.Builder, changes []BlockedChangeData, budge
 			table = fmt.Sprintf("%s on %s", table, planGroupList(targetNoun, c.Targets, c.TotalTargets))
 		}
 		var entry strings.Builder
-		writeEngineReasonItem(&entry, table, c.Reason)
+		writeBlockedChangeItem(&entry, c, table)
 		if !budget.takeBlockedEntry(entry.Len()) {
 			continue
 		}
@@ -3753,6 +3763,8 @@ func BlockedChangesData(plan *apitypes.PlanResponse) []BlockedChangeData {
 			Steps:       bc.Steps,
 			Shards:      bc.Shards,
 			TotalShards: bc.TotalShards,
+			Statements:  bc.Statements,
+			Unrefused:   bc.Unrefused,
 		})
 	}
 	return out
@@ -3860,6 +3872,26 @@ func writeDirectChanges(sb *strings.Builder, changes []DirectChangeData, databas
 		writeEngineReasonItem(sb, table, c.Reason)
 	}
 	sb.WriteString("\n" + footer + "\n\n")
+}
+
+// writeBlockedChangeItem lists one blocked change under label. A table that
+// plans more than one statement names the ones refused: the label names a
+// lone one, and several refused for one reason are listed under it, one per
+// line. A line after them says how many of the table's statements are not
+// refused.
+func writeBlockedChangeItem(sb *strings.Builder, c BlockedChangeData, label string) {
+	if len(c.Statements) == 1 {
+		label = fmt.Sprintf("%s (`%s`)", label, inlineCodeStatement(c.Statements[0]))
+	}
+	writeEngineReasonItem(sb, label, c.Reason)
+	if len(c.Statements) > 1 {
+		for _, statement := range c.Statements {
+			fmt.Fprintf(sb, "  - `%s`\n", inlineCodeStatement(statement))
+		}
+	}
+	if c.Unrefused > 0 {
+		fmt.Fprintf(sb, "  - %s\n", presentation.BlockedChangeOthersUnrefused(inlineCode(c.Table), c.Unrefused))
+	}
 }
 
 // writeEngineReasonItem keeps one cause in the established one-line shape and

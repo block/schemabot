@@ -365,7 +365,7 @@ func renderBlockedChangesRejectedBody(data PlanCommentData, words blockedRejecti
 	n := blockedStatementCount(data.BlockedChanges)
 	fmt.Fprintf(&sb, "**"+glyph.Refused+" %s**: %d planned %s the engine refuses to execute\n", words.heading, n, pluralize("change", n))
 	for _, c := range data.BlockedChanges {
-		writeEngineReasonItem(&sb, blockedChangeLabel(c), c.Reason)
+		writeBlockedChangeItem(&sb, c, blockedChangeLabel(c))
 	}
 	sb.WriteString("\n" + words.fix + "\n")
 	if words.rollback {

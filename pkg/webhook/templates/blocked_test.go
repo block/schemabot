@@ -4,7 +4,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -179,4 +181,71 @@ func TestRenderMultiEnvPlanComment_BlockedPerEnvironment(t *testing.T) {
 
 	assert.Contains(t, out, "⛔ **Cannot apply**")
 	assert.Contains(t, out, "dropping primary key is not supported")
+}
+
+// A table that plans several statements, of which one is refused, names the
+// refused statement beside the table and says the others are not refused, so
+// the reader neither hunts for it nor takes the whole table for refused.
+func TestRenderPlanCommentNamesTheOneRefusedStatement(t *testing.T) {
+	rendered := PreviewCommentPlanBlockedOneOfSeveral()
+	assert.Contains(t, rendered, "⛔ **Cannot apply**: 1 change the engine refuses to execute\n"+
+		"- `posts` (`ALTER TABLE public.posts ADD COLUMN ext_id uuid DEFAULT uuid_generate_v4()`): the change needs a full copy of the table")
+	assert.Contains(t, rendered, "\n  - The other 2 statements on `posts` are not refused.\n")
+	assert.NotContains(t, rendered, "apply once", "the plan's other refusals and unsafe changes still decide whether anything applies")
+}
+
+// A plan that refuses one of three statements on `posts` and the only
+// statement on `users` says only that the other two `posts` statements are not
+// refused. It promises nothing about them applying, since `users` still blocks
+// the apply, and the remedy tells the reader to fix each refusal and plan
+// again.
+func TestBlockedChangeOthersUnrefusedPromisesNoApplyWhileAnotherTableIsBlocked(t *testing.T) {
+	refused := previewBlockedChange("posts", "the change needs a full copy of the table")
+	refused.DDL = "ALTER TABLE public.posts ADD COLUMN ext_id uuid DEFAULT uuid_generate_v4()"
+	users := previewBlockedChange("users", "retyping the key rewrites the table")
+	users.DDL = "ALTER TABLE public.users ALTER COLUMN id TYPE bigint"
+	others := []*apitypes.TableChangeResponse{
+		{TableName: "posts", DDL: "ALTER TABLE public.posts ADD COLUMN extra hstore"},
+		{TableName: "posts", DDL: "CREATE INDEX posts_title_trgm ON public.posts USING gin (title gin_trgm_ops)"},
+	}
+	var sb strings.Builder
+	writeBlockedChanges(&sb, previewBlockedChanges(others[0], refused, others[1], users), nil)
+	assert.Equal(t, "⛔ **Cannot apply**: 2 changes the engine refuses to execute\n"+
+		"- `posts` (`ALTER TABLE public.posts ADD COLUMN ext_id uuid DEFAULT uuid_generate_v4()`): the change needs a full copy of the table\n"+
+		"  - The other 2 statements on `posts` are not refused.\n"+
+		"- `users`: retyping the key rewrites the table\n\n"+
+		presentation.BlockedChangesRemedy+"\n\n", sb.String())
+}
+
+// A table whose only statement is refused keeps the plain table label. Two
+// statements refused for one reason are listed under it, one per line, and
+// two refused for different reasons are each named beside their own. With
+// more than one refused, the line about the rest says only that they are not
+// refused, since taking one out still leaves the table refused.
+func TestBlockedChangeNamesEveryRefusedStatement(t *testing.T) {
+	alone := previewBlockedChange("posts", "refused")
+	alone.DDL = "ALTER TABLE public.posts ADD COLUMN ext_id uuid DEFAULT uuid_generate_v4()"
+	var sb strings.Builder
+	writeBlockedChanges(&sb, previewBlockedChanges(alone), nil)
+	assert.Contains(t, sb.String(), "- `posts`: refused\n")
+	assert.NotContains(t, sb.String(), "ext_id")
+	assert.NotContains(t, sb.String(), "other statement")
+
+	trigram := &apitypes.TableChangeResponse{TableName: "posts", DDL: "CREATE INDEX posts_title_trgm ON public.posts USING gin (title gin_trgm_ops)"}
+	first, second := previewBlockedChange("posts", "refused"), previewBlockedChange("posts", "refused")
+	first.DDL, second.DDL = "ALTER TABLE public.posts ADD COLUMN a uuid DEFAULT uuid_generate_v4()", "ALTER TABLE public.posts ADD COLUMN b uuid DEFAULT uuid_generate_v4()"
+	sb.Reset()
+	writeBlockedChanges(&sb, previewBlockedChanges(first, second, trigram), nil)
+	assert.Contains(t, sb.String(), "- `posts` (2 steps): refused\n"+
+		"  - `ALTER TABLE public.posts ADD COLUMN a uuid DEFAULT uuid_generate_v4()`\n"+
+		"  - `ALTER TABLE public.posts ADD COLUMN b uuid DEFAULT uuid_generate_v4()`\n"+
+		"  - The other statement on `posts` is not refused.\n", sb.String())
+
+	retype := previewBlockedChange("posts", "retyping the key rewrites the table")
+	retype.DDL = "ALTER TABLE public.posts ALTER COLUMN id TYPE bigint"
+	sb.Reset()
+	writeBlockedChanges(&sb, previewBlockedChanges(first, retype, trigram), nil)
+	assert.Contains(t, sb.String(), "- `posts` (`ALTER TABLE public.posts ADD COLUMN a uuid DEFAULT uuid_generate_v4()`): refused\n"+
+		"- `posts` (`ALTER TABLE public.posts ALTER COLUMN id TYPE bigint`): retyping the key rewrites the table\n"+
+		"  - The other statement on `posts` is not refused.\n", sb.String())
 }

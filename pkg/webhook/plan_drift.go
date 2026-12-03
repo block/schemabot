@@ -421,6 +421,7 @@ func memberBlockedChanges(cs tern.ChangeSet) []templates.BlockedChangeData {
 			out = append(out, &apitypes.TableChangeResponse{
 				TableName:     tc.GetTableName(),
 				Namespace:     tc.GetNamespace(),
+				DDL:           tc.GetDdl(),
 				ExecutionMode: tc.GetExecutionMode(),
 				ModeReason:    tc.GetModeReason(),
 			})
@@ -500,7 +501,9 @@ func sameModeVerdict(a, b templates.BlockedChangeData) bool {
 		a.Table == b.Table &&
 		a.Reason == b.Reason &&
 		max(a.Steps, 1) == max(b.Steps, 1) &&
-		slices.Equal(a.Shards, b.Shards)
+		slices.Equal(a.Shards, b.Shards) &&
+		slices.Equal(a.Statements, b.Statements) &&
+		a.Unrefused == b.Unrefused
 }
 
 // bareModeTable is the disclosure's table without the namespace qualifier its

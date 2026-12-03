@@ -783,6 +783,10 @@ type BlockedChange struct {
 	Steps       int
 	Shards      []string
 	TotalShards int
+	// Statements and Unrefused name which of the table's statements are
+	// refused (apitypes.BlockedChange.Statements).
+	Statements []string
+	Unrefused  int
 }
 
 // BlockedChangeNotices is the plan's blocked changes, each with its engine's
@@ -796,6 +800,8 @@ func BlockedChangeNotices(result *apitypes.PlanResponse) []BlockedChange {
 			Steps:       bc.Steps,
 			Shards:      bc.Shards,
 			TotalShards: bc.TotalShards,
+			Statements:  bc.Statements,
+			Unrefused:   bc.Unrefused,
 		})
 	}
 	return notices
@@ -840,15 +846,28 @@ func BlockedChangeLines(changes []BlockedChange) []string {
 	var lines []string
 	for _, c := range changes {
 		table := blockedChangeLabel(c)
+		if len(c.Statements) == 1 {
+			table = fmt.Sprintf("%s (%s)", table, ui.ClampStatement(c.Statements[0]))
+		}
 		if len(c.Causes) == 0 {
 			lines = append(lines, "- "+table)
-			continue
+		} else {
+			lines = append(lines, fmt.Sprintf("- %s: %s", table, c.Causes[0].Headline))
+			lines = append(lines, blockedStepLines("    ", c.Causes[0].Steps)...)
+			for _, cause := range c.Causes[1:] {
+				lines = append(lines, "  - "+cause.Headline)
+				lines = append(lines, blockedStepLines("      ", cause.Steps)...)
+			}
 		}
-		lines = append(lines, fmt.Sprintf("- %s: %s", table, c.Causes[0].Headline))
-		lines = append(lines, blockedStepLines("    ", c.Causes[0].Steps)...)
-		for _, cause := range c.Causes[1:] {
-			lines = append(lines, "  - "+cause.Headline)
-			lines = append(lines, blockedStepLines("      ", cause.Steps)...)
+		// Statements a reason refuses together are listed under it, one per
+		// line, so the reader can tell which of the table's are refused.
+		if len(c.Statements) > 1 {
+			for _, statement := range c.Statements {
+				lines = append(lines, "  - "+ui.ClampStatement(statement))
+			}
+		}
+		if c.Unrefused > 0 {
+			lines = append(lines, "  - "+presentation.BlockedChangeOthersUnrefused(c.Table, c.Unrefused))
 		}
 	}
 	return lines
