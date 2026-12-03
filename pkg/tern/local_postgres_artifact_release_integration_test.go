@@ -161,7 +161,7 @@ func cancelSetNotNullBehindAReader(t *testing.T, database string) *releaseRetryR
 	setupStorageSchema(t, storageDSN)
 	cleanupTasks(t, storageDSN)
 	cleanupArtifactReleases(t, storageDSN)
-	targetDSN, targetDB := testutil.StartPostgres(t, database)
+	targetDSN, targetDB := testutil.StartSharedPostgres(t, database)
 	_, err := targetDB.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY, name text);
 		INSERT INTO public.users VALUES (1, 'ada'), (2, 'grace')`)

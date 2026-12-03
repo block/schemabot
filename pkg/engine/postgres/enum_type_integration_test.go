@@ -551,7 +551,7 @@ func TestEnginePlanEnumTypeFileDeclarations(t *testing.T) {
 // the role that ran it, and a fresh plan is empty.
 func TestEngineApplyEnumTypeFileCreatesAMissingType(t *testing.T) {
 	const database = "apply_enum_create_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	files := schema.SchemaFiles{"public": {Files: map[string]string{
 		"order_status.sql": `CREATE TYPE order_status AS ENUM ('new', 'paid', 'shipped');`,
 	}}}
@@ -581,7 +581,7 @@ func TestEngineApplyEnumTypeFileCreatesAMissingType(t *testing.T) {
 // than offer a step the apply would refuse.
 func TestEnginePlanEnumTypeCreateBlockedWithoutCreateAccess(t *testing.T) {
 	const database = "plan_enum_create_access_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 		CREATE ROLE planner LOGIN PASSWORD 'planner';
@@ -612,7 +612,7 @@ func TestEnginePlanEnumTypeCreateBlockedWithoutCreateAccess(t *testing.T) {
 // operator to re-plan.
 func TestEngineApplyEnumTypeCreateRefusedWhenTheNameIsTaken(t *testing.T) {
 	const database = "apply_enum_create_taken_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	files := schema.SchemaFiles{"public": {Files: map[string]string{
 		"order_status.sql": `CREATE TYPE order_status AS ENUM ('new', 'shipped');`,
 	}}}
@@ -661,7 +661,7 @@ CREATE POLICY orders_read ON orders FOR SELECT USING (true);`,
 // plans in the next change.
 func TestEngineApplyCreatesATypeThenATableThatUsesIt(t *testing.T) {
 	const database = "apply_enum_type_then_table_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	eng := New()
 	typeFile := map[string]string{"order_status.sql": `CREATE TYPE order_status AS ENUM ('new', 'shipped');`}
 	plan, err := eng.Plan(t.Context(), &engine.PlanRequest{Database: database, SchemaFiles: schema.SchemaFiles{"public": {Files: typeFile}}, Credentials: &engine.Credentials{DSN: dsn}})

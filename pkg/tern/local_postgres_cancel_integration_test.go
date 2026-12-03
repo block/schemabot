@@ -41,7 +41,7 @@ func TestLocalClientPostgresCancelEndsTheRunningIndexBuild(t *testing.T) {
 	_, storageDSN := setupMySQLContainer(t)
 	setupStorageSchema(t, storageDSN)
 	cleanupTasks(t, storageDSN)
-	targetDSN, targetDB := testutil.StartPostgres(t, database)
+	targetDSN, targetDB := testutil.StartSharedPostgres(t, database)
 	_, err := targetDB.ExecContext(t.Context(), `
 		CREATE TABLE public.orders (id bigint PRIMARY KEY, note text);
 		INSERT INTO public.orders SELECT g, 'note ' || g FROM pg_catalog.generate_series(1, 1000) g`)
@@ -132,7 +132,7 @@ func TestLocalClientPostgresCancelOfAStepWaitingForItsLock(t *testing.T) {
 	_, storageDSN := setupMySQLContainer(t)
 	setupStorageSchema(t, storageDSN)
 	cleanupTasks(t, storageDSN)
-	targetDSN, targetDB := testutil.StartPostgres(t, database)
+	targetDSN, targetDB := testutil.StartSharedPostgres(t, database)
 	_, err := targetDB.ExecContext(t.Context(), `CREATE TABLE public.orders (id bigint PRIMARY KEY, note text)`)
 	require.NoError(t, err)
 
@@ -274,7 +274,7 @@ func applySetNotNullOverANullRow(t *testing.T, database, setup string, addsHelpe
 	_, storageDSN := setupMySQLContainer(t)
 	setupStorageSchema(t, storageDSN)
 	cleanupTasks(t, storageDSN)
-	targetDSN, targetDB := testutil.StartPostgres(t, database)
+	targetDSN, targetDB := testutil.StartSharedPostgres(t, database)
 	_, err := targetDB.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY, name text);
 		INSERT INTO public.users VALUES (1, 'ada'), (2, NULL)`)
@@ -353,7 +353,7 @@ func TestLocalClientPostgresFailedValidationRemovesTheForeignKey(t *testing.T) {
 	_, storageDSN := setupMySQLContainer(t)
 	setupStorageSchema(t, storageDSN)
 	cleanupTasks(t, storageDSN)
-	targetDSN, targetDB := testutil.StartPostgres(t, database)
+	targetDSN, targetDB := testutil.StartSharedPostgres(t, database)
 	_, err := targetDB.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY);
 		CREATE TABLE public.orders (id bigint PRIMARY KEY, user_id bigint);
@@ -422,7 +422,7 @@ func TestLocalClientPostgresCancelDuringCommitLeavesTheApplyFailed(t *testing.T)
 	_, storageDSN := setupMySQLContainer(t)
 	setupStorageSchema(t, storageDSN)
 	cleanupTasks(t, storageDSN)
-	targetDSN, _ := testutil.StartPostgres(t, database)
+	targetDSN, _ := testutil.StartSharedPostgres(t, database)
 
 	stor := createStorage(t, storageDSN)
 	t.Cleanup(func() { utils.CloseAndLog(stor) })
