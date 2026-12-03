@@ -340,6 +340,17 @@ func TestBuildPartitionedIndexWordsTheUniqueBuildsUnwind(t *testing.T) {
 				`and indexes it made remain, which a partition created later inherits as a valid unique index; ` +
 				`an operator must drop them, named "public"."users_email_key" (see the PostgreSQL invalid-index recovery guidance), then correct the rows and re-run`,
 		},
+		"only the partition's leftover remains": {
+			// No partition inherits a partition's own index, so the cause
+			// says only that it still checks writes there.
+			unwind: &executor.PartitionedIndexUnwindError{Fault: fault,
+				Removed:   []string{`"public"."users_email_key"`},
+				Remaining: []string{`"public"."users_email_key_p123"`},
+				Unwind:    executor.ErrPartitionedIndexUnwindUnproven},
+			detail: `index "public"."users_email_key_p123" ("users_2026") was not built: rows duplicate its key (23505), ` +
+				`and its invalid leftover still rejects writes that duplicate its key; ` +
+				`an operator must drop it, named "public"."users_email_key_p123" (see the PostgreSQL invalid-index recovery guidance), then correct the rows and re-run`,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			calls := scriptConcurrentIndex(t, func() error { return errors.New("no build is expected") },

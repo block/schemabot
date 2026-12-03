@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -1335,12 +1336,18 @@ func ownLeftoverWording(invalidErr *executor.InvalidIndexError, cleanup *ownLeft
 	switch {
 	case cleanup != nil && cleanup.unwind != nil && len(cleanup.unwind.Remaining) == 0:
 		w.causeAfter += ", and the build removed every index it had made, so no partition created later inherits it"
-	case cleanup != nil && cleanup.unwind != nil:
+	case cleanup != nil && cleanup.unwind != nil && len(unwindInheritedRemaining(cleanup.unwind, invalidErr)) > 0:
 		// What remains on the parent is inherited by every partition created
 		// later as a valid unique index, so the operator drops it before the
 		// rows are corrected and the build is re-run from the beginning.
 		w.causeAfter += ", and indexes it made remain, which a partition created later inherits as a valid unique index"
 		w.lead = "an operator must drop them"
+		w.remedyRest = fmt.Sprintf(", named %s (see the PostgreSQL invalid-index recovery guidance)", strings.Join(cleanup.unwind.Remaining, ", ")) + thenFix
+	case cleanup != nil && cleanup.unwind != nil:
+		// Only the failed partition's own leftover remains. No partition
+		// inherits it, but it still checks writes on that partition.
+		w.causeAfter += ", and its invalid leftover " + leftoverStillChecks(invalidErr.Build)
+		w.lead = operatorDrops
 		w.remedyRest = fmt.Sprintf(", named %s (see the PostgreSQL invalid-index recovery guidance)", strings.Join(cleanup.unwind.Remaining, ", ")) + thenFix
 	case cleanup != nil && cleanup.cleaned && len(cleanup.skipped) > 0 && len(cleanup.dropped) > 0:
 		// The sweep dropped some entries and stepped over others, and its
@@ -3475,14 +3482,17 @@ func cleanupPartitionDataFaultIndex(ctx context.Context, pool *pgxpool.Pool, cha
 	// words that report, since an index left on the parent is inherited by
 	// every partition created later as a valid unique index.
 	if unwind, ok := errors.AsType[*executor.PartitionedIndexUnwindError](buildErr); ok && invalidErr.Code() == executor.CodeDataFault {
-		if len(unwind.Remaining) > 0 {
+		attrs := []any{"namespace", change.namespace, "table", change.table, "partition", invalidErr.Table,
+			"partition_index", pgx.Identifier{invalidErr.Schema, invalidErr.Index}.Sanitize(), "removed", strings.Join(unwind.Removed, ", ")}
+		switch {
+		case len(unwindInheritedRemaining(unwind, invalidErr)) > 0:
 			logger.Error("PostgreSQL could not remove every index a partitioned unique build made after a partition failed on its rows; a partition created later inherits what remains as a valid unique index",
-				"namespace", change.namespace, "table", change.table, "partition", invalidErr.Table,
-				"removed", strings.Join(unwind.Removed, ", "), "remaining", strings.Join(unwind.Remaining, ", "), "error", unwind.Unwind)
-		} else {
-			logger.Info("PostgreSQL removed every index a partitioned unique build made after a partition failed on its rows",
-				"namespace", change.namespace, "table", change.table, "partition", invalidErr.Table,
-				"removed", strings.Join(unwind.Removed, ", "))
+				append(attrs, "remaining", strings.Join(unwind.Remaining, ", "), "error", unwind.Unwind)...)
+		case len(unwind.Remaining) > 0:
+			logger.Error("PostgreSQL could not remove the invalid index a partitioned unique build left on the partition that failed on its rows; it still checks every write on that partition",
+				append(attrs, "remaining", strings.Join(unwind.Remaining, ", "), "error", unwind.Unwind)...)
+		default:
+			logger.Info("PostgreSQL removed every index a partitioned unique build made after a partition failed on its rows", attrs...)
 		}
 		return &ownLeftoverCleanupError{err: buildErr, verdict: invalidErr, onPartition: invalidErr.Table != "", unwind: unwind}
 	}
@@ -3499,6 +3509,20 @@ func cleanupPartitionDataFaultIndex(ctx context.Context, pool *pgxpool.Pool, cha
 		return &ownLeftoverCleanupError{err: buildErr, verdict: invalidErr, existing: invalidErr, onPartition: true}
 	}
 	return dropOwnLeftoverIndex(ctx, pool, change, leafSQL, invalidErr, buildErr, invalidErr.Table, failedOnRows, logger)
+}
+
+// unwindInheritedRemaining lists the indexes a unique build's unwind left in
+// place that a partition created later inherits: every remaining entry except
+// the failed partition's own invalid index, which pg-sprite names the same way.
+func unwindInheritedRemaining(unwind *executor.PartitionedIndexUnwindError, invalidErr *executor.InvalidIndexError) []string {
+	leftover := pgx.Identifier{invalidErr.Schema, invalidErr.Index}.Sanitize()
+	var inherited []string
+	for _, name := range unwind.Remaining {
+		if name != leftover {
+			inherited = append(inherited, name)
+		}
+	}
+	return inherited
 }
 
 // dataFaultLeftPartitionIndex reports whether a leaf partition's build failed
