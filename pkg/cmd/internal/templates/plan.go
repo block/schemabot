@@ -457,7 +457,7 @@ func ddlSummaryParts(changes []DDLChange) []string {
 }
 
 // newObjectSetIn reports whether a create change is a PostgreSQL set of new
-// objects: enum types created together with the new tables that use them,
+// objects: new enum types and tables created together in one transaction,
 // stored under the first table. Only the PostgreSQL planner emits one, and no
 // MySQL or Vitess create parses as one, so every other create is counted as
 // the single table it names.

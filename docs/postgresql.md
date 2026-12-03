@@ -817,7 +817,7 @@ plan creates a type and new tables in the same schema use it, the type and
 those tables are one change: the type first, then each table with its
 indexes, in one transaction. Either all of them exist afterwards or none do.
 Tables that share a type, directly or through another type, land in the same
-change. Some tables that use the new type cannot join it, and the plan refuses
+change, and so do the new tables their foreign keys connect them to. Some tables that use the new type cannot join it, and the plan refuses
 each one and names the type to apply first:
 
 - a table that already exists;
@@ -1191,8 +1191,19 @@ written as `public.<table>` from a file in `public`, because every plan reads
 `public` on its search path. Keep the referenced table in the file's own
 namespace, and in a file in `public` reference it unqualified.
 
-The referenced table must already exist on the target. A table the same plan
-creates does not count: create the referenced table first, then add the key.
+The referenced table must already exist on the target, or be a new table
+another file of the same namespace declares. New tables whose keys reference
+each other are one change: each table is created after the tables it
+references, in one transaction, so either all of them exist afterwards or none
+do. An existing table can gain a key to a new table in the same plan, because
+the new table is created first. Two exceptions:
+
+- New tables whose keys form a cycle, such as `teams` and `users` that each
+  reference the other, have no order to be created in. The plan refuses them
+  and names every table of the cycle. Leave one of the keys out, apply, then
+  add that key in a later change.
+- A new table with row-level security is created in a change of its own, so a
+  key to it from another new table is refused until it is applied.
 
 **How an added key runs.** Each step commits on its own:
 

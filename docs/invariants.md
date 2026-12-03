@@ -2175,8 +2175,10 @@ table drop gates in `pkg/engine/postgres/table_drop.go`, plus the schema file pa
 `pkg/engine/postgres/desired_file_refusal.go`, RLS admission refusals
 in `pkg/engine/postgres/row_security.go` and enum type refusals, the type privilege gate, and
 blocked enum type steps in `pkg/engine/postgres/enum_type.go` that abort plan creation or mark the
-plan blocked, the refusals of tables that cannot be created with a new enum type they use in
-`pkg/engine/postgres/new_enum_type_use.go` and `pkg/engine/postgres/new_object_set.go`, and the
+plan blocked, the refusals of tables that cannot be created with a new enum type they use or the
+new tables their foreign keys connect them to in `pkg/engine/postgres/new_enum_type_use.go` and
+`pkg/engine/postgres/new_object_set.go`, the refusal of new tables in a foreign key cycle in
+`pkg/engine/postgres/new_table_references.go`, and the
 apply-time gates in `pkg/engine/postgres/row_security_apply.go`,
 `pkg/engine/postgres/enum_type_apply.go` and `pkg/engine/postgres/new_object_set_apply.go`); the whole-plan
 blocked verdict (`storage.Plan.BlockedApplyError`, `pkg/storage`) checked at every apply admission
