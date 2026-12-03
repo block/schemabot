@@ -1,0 +1,468 @@
+package commands
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/ecs"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/secretsmanager"
+	"github.com/aws/aws-sdk-go-v2/service/sts"
+
+	"github.com/block/schemabot/pkg/awsdeploy"
+	"github.com/block/schemabot/pkg/cmd/client"
+	"github.com/block/schemabot/pkg/cmd/cliname"
+	"github.com/block/schemabot/pkg/ui"
+)
+
+// AWSCmd runs SchemaBot on the user's own AWS account.
+type AWSCmd struct {
+	Create  AWSCreateCmd  `cmd:"" help:"Run SchemaBot on your AWS account, with a sample database to try it on" group:"commands"`
+	Status  AWSStatusCmd  `cmd:"" help:"Show the SchemaBot that aws create made, and whether it answers" group:"commands"`
+	Destroy AWSDestroyCmd `cmd:"" help:"Delete the SchemaBot that aws create made, its database included" group:"commands"`
+}
+
+// awsSetupFlags name one setup and where it runs.
+type awsSetupFlags struct {
+	Name   string `help:"Name of the service and the prefix of every AWS resource" default:"schemabot"`
+	Region string `help:"AWS region (default: AWS_REGION or your AWS config)"`
+}
+
+// AWSCreateCmd creates or updates a setup.
+type AWSCreateCmd struct {
+	awsSetupFlags
+	Type string `help:"Database for SchemaBot's state and the shop sample: mysql or postgres" enum:",mysql,postgres" default:""`
+	Yes  bool   `short:"y" help:"Create without asking to confirm"`
+
+	// ModuleSource and Image replace the release's module and image, for
+	// testing a build of SchemaBot itself.
+	ModuleSource string `name:"module-source" hidden:"" help:"Terraform module source to use instead of the release's"`
+	Image        string `hidden:"" help:"Container image to use instead of the release's"`
+}
+
+// awsProfileName is the CLI profile a setup's endpoint and token go in,
+// unless --profile names another.
+const awsProfileName = "aws"
+
+// awsSetup is what a create recorded about a setup, so status and destroy
+// work on the same one.
+type awsSetup struct {
+	awsdeploy.Settings
+	Profile string `json:"profile"`
+}
+
+func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
+	out := os.Stdout
+	terraform, err := awsdeploy.FindTerraform(ctx)
+	if err != nil {
+		return err
+	}
+	cfg, account, err := loadAWS(ctx, cmd.Region, out)
+	if err != nil {
+		return err
+	}
+	dir, err := awsSetupDir(cmd.Name)
+	if err != nil {
+		return err
+	}
+	previous, err := readAWSSetup(dir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	engine, err := cmd.engine(previous)
+	if err != nil {
+		return err
+	}
+	setup := awsSetup{Settings: awsdeploy.Settings{
+		Name: cmd.Name, Region: cfg.Region, Engine: engine,
+		Bucket: awsdeploy.StateBucketName(account, cfg.Region), DeletionProtection: true,
+	}, Profile: g.Profile}
+	if setup.Profile == "" {
+		setup.Profile = awsProfileName
+	}
+	var release bool
+	setup.ModuleSource, setup.Image, release = awsdeploy.ReleaseSources(g.Version)
+	if !release {
+		_, _ = fmt.Fprintf(out, "This CLI is not a release, so it uses the newest build of main: %s\n", setup.Image)
+	}
+	if cmd.ModuleSource != "" {
+		setup.ModuleSource = cmd.ModuleSource
+	}
+	if cmd.Image != "" {
+		setup.Image = cmd.Image
+	}
+	if err := setup.Validate(); err != nil {
+		return err
+	}
+
+	_, _ = fmt.Fprintf(out, "\n%s creates, in %s:\n", cliname.Name(), setup.Region)
+	_, _ = fmt.Fprintf(out, "  - SchemaBot (%s) on ECS Express Mode, with an HTTPS URL\n", setup.Image)
+	_, _ = fmt.Fprintf(out, "  - a %s server on RDS (db.t4g.micro) for SchemaBot's state and the shop sample\n", engineTitle(setup.Engine))
+	_, _ = fmt.Fprintf(out, "  - secrets, IAM roles and logs, and the S3 bucket %s for the Terraform state\n", setup.Bucket)
+	_, _ = fmt.Fprintf(out, "It costs about $50 a month. `%s aws destroy` deletes it.\n\n", cliname.Name())
+	if !cmd.Yes {
+		ok, err := confirm(os.Stdin, out, "Create it?")
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("nothing was created")
+		}
+	}
+
+	s3Client := s3.NewFromConfig(cfg)
+	created, err := awsdeploy.EnsureStateBucket(ctx, s3Client, setup.Bucket, setup.Region)
+	if err != nil {
+		return err
+	}
+	if created {
+		_, _ = fmt.Fprintf(out, "Created the state bucket %s\n", setup.Bucket)
+	}
+	if err := awsdeploy.WriteRoot(dir, setup.Settings); err != nil {
+		return err
+	}
+	if err := writeAWSSetup(dir, setup); err != nil {
+		return err
+	}
+	tf := awsdeploy.Terraform{Binary: terraform, Dir: dir, Stdout: out, Stderr: os.Stderr}
+	if err := tf.Init(ctx); err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintln(out, "\nCreating everything. The database takes about ten minutes.")
+	if err := tf.Apply(ctx); err != nil {
+		return err
+	}
+	outputs, err := tf.Outputs(ctx)
+	if err != nil {
+		return err
+	}
+
+	seeded, err := awsdeploy.Seeded(ctx, s3Client, setup.Bucket, setup.Name)
+	if err != nil {
+		return err
+	}
+	if seeded {
+		_, _ = fmt.Fprintln(out, "The shop sample already exists, so it is left as it is.")
+	} else {
+		_, _ = fmt.Fprintln(out, "Creating the shop sample database...")
+		if err := awsdeploy.RunSeed(ctx, ecs.NewFromConfig(cfg), outputs); err != nil {
+			return err
+		}
+		if err := awsdeploy.MarkSeeded(ctx, s3Client, setup.Bucket, setup.Name); err != nil {
+			return err
+		}
+	}
+
+	token, err := awsdeploy.APIToken(ctx, secretsmanager.NewFromConfig(cfg), outputs.APITokensSecretARN, "cli")
+	if err != nil {
+		return err
+	}
+	madeDefault, err := saveAWSProfile(ctx, setup.Profile, outputs.URL, token)
+	if err != nil {
+		return err
+	}
+	healthCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	if err := awsdeploy.WaitHealthy(healthCtx, http.DefaultClient, outputs.URL); err != nil {
+		return fmt.Errorf("SchemaBot was created but does not answer yet; check its logs in %s: %w", outputs.LogGroup, err)
+	}
+
+	profileFlag := " --profile " + setup.Profile
+	if madeDefault {
+		profileFlag = ""
+	}
+	_, _ = fmt.Fprintf(out, "\nSchemaBot is running at %s\n", outputs.URL)
+	_, _ = fmt.Fprintf(out, "The CLI profile %q holds its URL and an API token", setup.Profile)
+	if madeDefault {
+		_, _ = fmt.Fprint(out, ", and is your default profile")
+	}
+	_, _ = fmt.Fprintf(out, ".\n\nTry it:\n  %s databases%s\n", cliname.Name(), profileFlag)
+	_, _ = fmt.Fprintf(out, "\nWebhook URL for a GitHub App: %s\n", outputs.WebhookURL)
+	_, _ = fmt.Fprintf(out, "Terraform folder: %s\n", dir)
+	return nil
+}
+
+// engine picks the database type: the flag, then the type the setup already
+// has, then a question when someone is at the terminal. The type of an
+// existing setup never changes, since that would replace its database.
+func (cmd *AWSCreateCmd) engine(previous *awsSetup) (string, error) {
+	if previous != nil {
+		if cmd.Type != "" && cmd.Type != previous.Engine {
+			return "", fmt.Errorf("%s already uses %s; changing it would delete that database. Run `%s aws destroy` first, or use another --name", cmd.Name, previous.Engine, cliname.Name())
+		}
+		return previous.Engine, nil
+	}
+	if cmd.Type != "" {
+		return cmd.Type, nil
+	}
+	if !ui.IsTerminal(os.Stdin) {
+		return "", fmt.Errorf("pass --type mysql or --type postgres")
+	}
+	reader := bufio.NewReader(os.Stdin)
+	for {
+		_, _ = fmt.Fprint(os.Stdout, "Database for SchemaBot's state and the shop sample (postgres or mysql) [postgres]: ")
+		answer, err := reader.ReadString('\n')
+		if err != nil && answer == "" {
+			return "", fmt.Errorf("read the database type: %w", err)
+		}
+		switch strings.ToLower(strings.TrimSpace(answer)) {
+		case "", "postgres", "postgresql":
+			return "postgres", nil
+		case "mysql":
+			return "mysql", nil
+		}
+	}
+}
+
+// AWSStatusCmd shows a setup.
+type AWSStatusCmd struct {
+	awsSetupFlags
+}
+
+func (cmd *AWSStatusCmd) Run(ctx context.Context) error {
+	out := os.Stdout
+	dir, setup, err := loadAWSSetup(cmd.Name)
+	if err != nil {
+		return err
+	}
+	terraform, err := awsdeploy.FindTerraform(ctx)
+	if err != nil {
+		return err
+	}
+	if _, _, err := loadAWS(ctx, setup.Region, io.Discard); err != nil {
+		return err
+	}
+	tf := awsdeploy.Terraform{Binary: terraform, Dir: dir, Stdout: io.Discard, Stderr: os.Stderr}
+	outputs, err := tf.Outputs(ctx)
+	if errors.Is(err, awsdeploy.ErrNoOutputs) {
+		_, _ = fmt.Fprintf(out, "%s is not created. Run `%s aws create --name %s`.\n", setup.Name, cliname.Name(), setup.Name)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	answer := "answers"
+	healthCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := awsdeploy.WaitHealthy(healthCtx, http.DefaultClient, outputs.URL); err != nil {
+		answer = "does not answer; check its logs in " + outputs.LogGroup
+	}
+	_, _ = fmt.Fprintf(out, "%s in %s: %s %s\n", setup.Name, setup.Region, outputs.URL, answer)
+	_, _ = fmt.Fprintf(out, "Database: %s, with the shop sample\n", engineTitle(setup.Engine))
+	_, _ = fmt.Fprintf(out, "Image: %s\n", setup.Image)
+	_, _ = fmt.Fprintf(out, "CLI profile: %s\n", setup.Profile)
+	_, _ = fmt.Fprintf(out, "Terraform folder: %s (state in s3://%s)\n", dir, setup.Bucket)
+	return nil
+}
+
+// AWSDestroyCmd deletes a setup.
+type AWSDestroyCmd struct {
+	awsSetupFlags
+	Yes bool `short:"y" help:"Delete without asking to type the name"`
+}
+
+func (cmd *AWSDestroyCmd) Run(ctx context.Context) error {
+	out := os.Stdout
+	dir, setup, err := loadAWSSetup(cmd.Name)
+	if err != nil {
+		return err
+	}
+	terraform, err := awsdeploy.FindTerraform(ctx)
+	if err != nil {
+		return err
+	}
+	cfg, _, err := loadAWS(ctx, setup.Region, out)
+	if err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintf(out, "This deletes %s in %s: the service, its secrets and roles, and the %s server with SchemaBot's state and the shop database.\n", setup.Name, setup.Region, engineTitle(setup.Engine))
+	_, _ = fmt.Fprintf(out, "RDS keeps a final snapshot of the server, named %s-final-<suffix>.\n", setup.Name)
+	if !cmd.Yes {
+		if !ui.IsTerminal(os.Stdin) {
+			return fmt.Errorf("pass --yes to delete %s without a terminal", setup.Name)
+		}
+		_, _ = fmt.Fprintf(out, "Type %s to delete it: ", setup.Name)
+		answer, err := bufio.NewReader(os.Stdin).ReadString('\n')
+		if err != nil && answer == "" {
+			return fmt.Errorf("read the confirmation: %w", err)
+		}
+		if strings.TrimSpace(answer) != setup.Name {
+			return fmt.Errorf("nothing was deleted")
+		}
+	}
+
+	tf := awsdeploy.Terraform{Binary: terraform, Dir: dir, Stdout: out, Stderr: os.Stderr}
+	outputs, outputsErr := tf.Outputs(ctx)
+	if outputsErr != nil && !errors.Is(outputsErr, awsdeploy.ErrNoOutputs) {
+		return outputsErr
+	}
+	// Deletion protection comes off in its own apply, so the destroy that
+	// follows can delete the server.
+	setup.DeletionProtection = false
+	if err := awsdeploy.WriteRoot(dir, setup.Settings); err != nil {
+		return err
+	}
+	if err := writeAWSSetup(dir, setup); err != nil {
+		return err
+	}
+	if err := tf.Init(ctx); err != nil {
+		return err
+	}
+	if err := tf.Apply(ctx); err != nil {
+		return err
+	}
+	if err := tf.Destroy(ctx); err != nil {
+		return err
+	}
+	if err := awsdeploy.ClearSeeded(ctx, s3.NewFromConfig(cfg), setup.Bucket, setup.Name); err != nil {
+		return err
+	}
+	if outputsErr == nil {
+		if err := removeAWSProfile(ctx, setup.Profile, outputs.URL); err != nil {
+			return err
+		}
+	}
+	_, _ = fmt.Fprintf(out, "\nDeleted %s. The state bucket %s stays, with the history of every change.\n", setup.Name, setup.Bucket)
+	return nil
+}
+
+// loadAWS loads the AWS credentials and region the AWS CLI would use, and
+// says which account they reach before anything is changed.
+func loadAWS(ctx context.Context, region string, out io.Writer) (aws.Config, string, error) {
+	var options []func(*awsconfig.LoadOptions) error
+	if region != "" {
+		options = append(options, awsconfig.WithRegion(region))
+	}
+	cfg, err := awsconfig.LoadDefaultConfig(ctx, options...)
+	if err != nil {
+		return aws.Config{}, "", fmt.Errorf("load AWS credentials: %w", err)
+	}
+	if cfg.Region == "" {
+		return aws.Config{}, "", fmt.Errorf("no AWS region: pass --region, or set AWS_REGION or a region in your AWS config")
+	}
+	identity, err := sts.NewFromConfig(cfg).GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
+	if err != nil {
+		return aws.Config{}, "", fmt.Errorf("sign in to AWS (run `aws sso login` or set AWS credentials): %w", err)
+	}
+	_, _ = fmt.Fprintf(out, "AWS account %s as %s, region %s\n", aws.ToString(identity.Account), aws.ToString(identity.Arn), cfg.Region)
+	return cfg, aws.ToString(identity.Account), nil
+}
+
+// awsSetupDir is where a setup's Terraform folder lives.
+func awsSetupDir(name string) (string, error) {
+	configPath, err := client.ConfigPath()
+	if err != nil {
+		return "", fmt.Errorf("find the CLI config folder: %w", err)
+	}
+	return filepath.Join(filepath.Dir(configPath), "aws", name), nil
+}
+
+const awsSetupFile = "schemabot-aws.json"
+
+func readAWSSetup(dir string) (*awsSetup, error) {
+	data, err := os.ReadFile(filepath.Join(dir, awsSetupFile))
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", filepath.Join(dir, awsSetupFile), err)
+	}
+	var setup awsSetup
+	if err := json.Unmarshal(data, &setup); err != nil {
+		return nil, fmt.Errorf("read %s: %w", filepath.Join(dir, awsSetupFile), err)
+	}
+	return &setup, nil
+}
+
+func writeAWSSetup(dir string, setup awsSetup) error {
+	data, err := json.MarshalIndent(setup, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode the setup of %s: %w", setup.Name, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, awsSetupFile), append(data, '\n'), 0o600); err != nil {
+		return fmt.Errorf("write %s: %w", filepath.Join(dir, awsSetupFile), err)
+	}
+	return nil
+}
+
+func loadAWSSetup(name string) (string, awsSetup, error) {
+	dir, err := awsSetupDir(name)
+	if err != nil {
+		return "", awsSetup{}, err
+	}
+	setup, err := readAWSSetup(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", awsSetup{}, fmt.Errorf("no setup named %s on this machine; `%s aws create --name %s` makes one", name, cliname.Name(), name)
+	}
+	if err != nil {
+		return "", awsSetup{}, err
+	}
+	return dir, *setup, nil
+}
+
+// saveAWSProfile points the profile at the setup and stores its token. It
+// becomes the default profile only when there is none, and reports whether
+// it did.
+func saveAWSProfile(ctx context.Context, name, endpoint, token string) (bool, error) {
+	var madeDefault bool
+	err := client.UpdateConfig(ctx, func(cfg *client.Config) error {
+		cfg.Profiles[name] = client.Profile{Endpoint: endpoint, Token: token}
+		if cfg.DefaultProfile == "" {
+			cfg.DefaultProfile = name
+		}
+		madeDefault = cfg.DefaultProfile == name
+		return nil
+	})
+	if err != nil {
+		return false, fmt.Errorf("save CLI profile %s: %w", name, err)
+	}
+	return madeDefault, nil
+}
+
+// removeAWSProfile removes the profile when it still points at the deleted
+// setup, and leaves it alone when someone has pointed it elsewhere.
+func removeAWSProfile(ctx context.Context, name, endpoint string) error {
+	err := client.UpdateConfig(ctx, func(cfg *client.Config) error {
+		profile, ok := cfg.Profiles[name]
+		if !ok || !sameEndpoint(profile.Endpoint, endpoint) {
+			return nil
+		}
+		delete(cfg.Profiles, name)
+		if cfg.DefaultProfile == name {
+			cfg.DefaultProfile = ""
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("remove CLI profile %s: %w", name, err)
+	}
+	return nil
+}
+
+func confirm(in *os.File, out io.Writer, question string) (bool, error) {
+	if !ui.IsTerminal(in) {
+		return false, fmt.Errorf("pass --yes to create without a terminal")
+	}
+	_, _ = fmt.Fprintf(out, "%s [y/N]: ", question)
+	answer, err := bufio.NewReader(in).ReadString('\n')
+	if err != nil && answer == "" {
+		return false, fmt.Errorf("read the answer: %w", err)
+	}
+	answer = strings.ToLower(strings.TrimSpace(answer))
+	return answer == "y" || answer == "yes", nil
+}
+
+func engineTitle(engine string) string {
+	if engine == "mysql" {
+		return "MySQL"
+	}
+	return "PostgreSQL"
+}

@@ -70,6 +70,7 @@ type CLI struct {
 	Unlock   commands.UnlockCmd   `cmd:"" help:"Release a database lock" group:"environment"`
 	Settings commands.SettingsCmd `cmd:"" help:"View or update schema change settings" group:"environment"`
 
+	AWS     commands.AWSCmd     `cmd:"" name:"aws" help:"Run SchemaBot on your AWS account" group:"server"`
 	GitHub  commands.GitHubCmd  `cmd:"" name:"github" help:"Create the GitHub App SchemaBot runs as" group:"server"`
 	Serve   commands.ServeCmd   `cmd:"" help:"Start the SchemaBot HTTP API server" group:"server"`
 	Checks  commands.ChecksCmd  `cmd:"" help:"Manage SchemaBot Check Runs on PRs" group:"server"`
