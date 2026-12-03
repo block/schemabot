@@ -550,6 +550,19 @@ func TestProgressPoller_RetryLineNamesTheCappedRetryAfterHeader(t *testing.T) {
 	}
 }
 
+// The retry warning prints its cause as plain text on the warning's own line,
+// so a server message cannot add a line under it or act on the terminal.
+func TestPrintProgressRetry_CauseStaysOnOneLineAsPlainText(t *testing.T) {
+	stderr := captureStderr(t, func() {
+		printProgressRetry(progressRetry{err: errors.New(hostileServerText), attempt: 1, wait: 4 * time.Second})
+	})
+
+	for _, r := range hostileRunes {
+		assert.NotContains(t, stderr, r)
+	}
+	assert.Equal(t, "Progress unavailable (attempt 1/10), retrying in 4s: refused]8;;evil by the server today[2J\n", stderr)
+}
+
 // The log watch reports a capped Retry-After header as its own field, names a
 // delay past a day only as more than a day, and leaves the field out when the
 // header was within the bound.

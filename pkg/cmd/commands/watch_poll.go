@@ -14,6 +14,7 @@ import (
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
 	"github.com/block/schemabot/pkg/state"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // maxConsecutiveProgressFailures bounds how many progress polls in a row any
@@ -261,8 +262,10 @@ func printProgressRetry(r progressRetry) {
 	if r.cappedFrom > 0 {
 		wait += fmt.Sprintf(" (server asked for %s, capped)", formatCappedRetryDelay(r.cappedFrom))
 	}
-	fmt.Fprintf(os.Stderr, "Progress unavailable (attempt %d/%d), retrying in %s: %v\n",
-		r.attempt, maxConsecutiveProgressFailures, wait, r.err)
+	// The cause can carry the server's text and ends the line, so its control
+	// runes are removed and its line breaks collapsed.
+	fmt.Fprintf(os.Stderr, "Progress unavailable (attempt %d/%d), retrying in %s: %s\n",
+		r.attempt, maxConsecutiveProgressFailures, wait, ui.TerminalSafeInline(r.err.Error()))
 }
 
 // applyEndExit is the exit every watch, interactive or not, reports once it has

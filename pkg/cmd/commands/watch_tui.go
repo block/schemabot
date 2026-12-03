@@ -14,6 +14,7 @@ import (
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
 	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // WatchModel is the Bubbletea model for watching apply progress.
@@ -299,7 +300,7 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.changeGateAnswer = lines
 			m.cutoverTriggered = false
 		} else if msg.err != nil {
-			m.errorMsg = msg.err.Error()
+			m.errorMsg = controlErrorText(msg.err)
 		}
 		// Continue polling - next tick will fetch updated state
 
@@ -307,7 +308,7 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if lines, ok := m.changeGateLines("start", msg.err); ok {
 			m.changeGateAnswer = lines
 		} else if msg.err != nil {
-			m.errorMsg = msg.err.Error()
+			m.errorMsg = controlErrorText(msg.err)
 		}
 		if msg.err != nil {
 			m.deployTriggered = false // Allow retry
@@ -316,7 +317,7 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case stopResultMsg:
 		if msg.err != nil {
-			m.errorMsg = msg.err.Error()
+			m.errorMsg = controlErrorText(msg.err)
 			m.stopTriggered = false       // Allow retry
 			m.skipRevertTriggered = false // Allow retry
 		} else if msg.message != "" {
@@ -334,6 +335,15 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 
 	return m, nil
+}
+
+// controlErrorText is the error a refused start, cutover, stop, cancel or
+// skip-revert shows in the watch. The text is the server's, and the view prints
+// it inside one styled line, so its control runes are removed and its line
+// breaks collapsed: they would otherwise reach the terminal and redraw or
+// break the frame.
+func controlErrorText(err error) string {
+	return ui.TerminalSafeInline(err.Error())
 }
 
 // cuttingOver reports whether a cutover is underway or was requested from this
