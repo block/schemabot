@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -136,4 +137,24 @@ func TestWebhookTunnelClosesWhenTheAppCannotBePointed(t *testing.T) {
 	_, err := s.startWebhookTunnel(t.Context(), make(chan error, 4))
 	require.ErrorContains(t, err, "401 Bad credentials")
 	assert.True(t, ft.isClosed())
+}
+
+// With a tunnel, the API and metrics ports listen on loopback only, so the
+// tunnel is the one way in from outside the machine.
+func TestWebhookTunnelKeepsTheOtherPortsOnLoopback(t *testing.T) {
+	s := tunnelTestServer(http.NotFoundHandler(), &pointedApp{}, newFakeTunnel())
+	l, err := s.listener()(t.Context(), "http", "0")
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, l.Close()) })
+	addr, ok := l.Addr().(*net.TCPAddr)
+	require.True(t, ok)
+	assert.True(t, addr.IP.IsLoopback(), "listening on %s", addr)
+
+	s.tunnel = nil
+	l2, err := s.listener()(t.Context(), "http", "0")
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, l2.Close()) })
+	addr2, ok := l2.Addr().(*net.TCPAddr)
+	require.True(t, ok)
+	assert.False(t, addr2.IP.IsLoopback(), "without a tunnel the server listens on every interface, as before")
 }

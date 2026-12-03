@@ -448,6 +448,31 @@ func listenForServe(ctx context.Context, name, port string) (net.Listener, error
 	return listener, nil
 }
 
+// listenOnLoopback binds a port on 127.0.0.1 only.
+func listenOnLoopback(ctx context.Context, name, port string) (net.Listener, error) {
+	var lc net.ListenConfig
+	listener, err := lc.Listen(ctx, "tcp", "127.0.0.1:"+port)
+	if err != nil {
+		return nil, fmt.Errorf("listen for %s server on 127.0.0.1 port %s: %w", name, port, err)
+	}
+	return listener, nil
+}
+
+// listener returns how Run binds its ports. A server whose webhook goes
+// through a tunnel runs on a machine with no public address of its own, such
+// as a laptop, so its API and metrics listen on loopback only: the tunnel
+// carries the webhook, and nothing else is meant to leave the machine.
+func (s *Server) listener() func(ctx context.Context, name, port string) (net.Listener, error) {
+	switch {
+	case s.listen != nil:
+		return s.listen
+	case s.tunnel != nil:
+		return listenOnLoopback
+	default:
+		return listenForServe
+	}
+}
+
 // serveUntilShutdown serves a built server on Run's listeners until runCtx ends
 // or a listener fails, then shuts it down.
 //
@@ -482,10 +507,7 @@ func serveUntilShutdown(runCtx context.Context, srv *Server, signalled <-chan os
 	// RPC or claimed an apply, a webhook delivery or a lease. Until a server
 	// serves a listener, nothing else closes it, so a failed bind closes the
 	// ones already bound.
-	listen := srv.listen
-	if listen == nil {
-		listen = listenForServe
-	}
+	listen := srv.listener()
 	var bound []net.Listener
 	bind := func(name, port string) (net.Listener, error) {
 		listener, err := listen(runCtx, name, port)
