@@ -18,8 +18,10 @@ import (
 //
 // The fold is exact only where the plain number cannot re-associate with its
 // neighbours: `'-1'::integer ^ 2` is (-1)^2, while `-1 ^ 2` is -(1^2). So it
-// applies only to a direct operand of a comparison, a bound of a BETWEEN, and
-// an item of an IN list, where the comparison binds looser than unary minus.
+// applies only to a direct operand of a comparison, a bound of a BETWEEN, an
+// item of an IN list, and an element of the array a comparison with ANY or ALL
+// reads, which is how the catalog stores an IN list. In each of these the
+// comparison or the list binds looser than unary minus.
 // It folds an integer cast whose value fits an integer, which reads back as
 // the same integer, and a numeric cast with a decimal point and no type
 // modifier, which reads back as the same numeric. Any other cast, such as a
@@ -61,8 +63,8 @@ func foldNegativeLiteralCasts(m protoreflect.Message) {
 	})
 }
 
-// foldAExprOperands folds the operands of a comparison and the bounds or
-// items of a BETWEEN or IN.
+// foldAExprOperands folds the operands of a comparison, the bounds or items of
+// a BETWEEN or IN, and the array elements of a comparison with ANY or ALL.
 func foldAExprOperands(expr *pgproto.A_Expr) {
 	switch expr.GetKind() {
 	case pgproto.A_Expr_Kind_AEXPR_OP:
@@ -71,6 +73,16 @@ func foldAExprOperands(expr *pgproto.A_Expr) {
 		}
 		expr.Lexpr = foldedNegativeLiteral(expr.GetLexpr())
 		expr.Rexpr = foldedNegativeLiteral(expr.GetRexpr())
+	case pgproto.A_Expr_Kind_AEXPR_OP_ANY, pgproto.A_Expr_Kind_AEXPR_OP_ALL:
+		if !isComparisonOperator(expr.GetName()) {
+			return
+		}
+		expr.Lexpr = foldedNegativeLiteral(expr.GetLexpr())
+		if array := expr.GetRexpr().GetAArrayExpr(); array != nil {
+			for i, element := range array.GetElements() {
+				array.Elements[i] = foldedNegativeLiteral(element)
+			}
+		}
 	case pgproto.A_Expr_Kind_AEXPR_BETWEEN, pgproto.A_Expr_Kind_AEXPR_NOT_BETWEEN,
 		pgproto.A_Expr_Kind_AEXPR_BETWEEN_SYM, pgproto.A_Expr_Kind_AEXPR_NOT_BETWEEN_SYM,
 		pgproto.A_Expr_Kind_AEXPR_IN:

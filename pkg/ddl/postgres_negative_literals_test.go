@@ -15,12 +15,13 @@ import (
 func TestCanonicalizeWritesACastNegativeConstantAsTheNumber(t *testing.T) {
 	p := postgresStatementParser{}
 	cases := map[string]string{
-		"ALTER TABLE t ADD CONSTRAINT c CHECK ((v >= '-1'::integer))":            "ALTER TABLE t ADD CONSTRAINT c CHECK (v >= -1)",
-		"ALTER TABLE t ADD CONSTRAINT c CHECK (('-5'::integer < v))":             "ALTER TABLE t ADD CONSTRAINT c CHECK (-5 < v)",
-		"ALTER TABLE t ADD CONSTRAINT c CHECK ((v >= '-1.5'::numeric))":          "ALTER TABLE t ADD CONSTRAINT c CHECK (v >= -1.5)",
-		"ALTER TABLE t ADD CONSTRAINT c CHECK (v BETWEEN '-10'::integer AND 10)": "ALTER TABLE t ADD CONSTRAINT c CHECK (v BETWEEN -10 AND 10)",
-		"ALTER TABLE t ADD CONSTRAINT c CHECK (v IN ('-1'::integer, 0))":         "ALTER TABLE t ADD CONSTRAINT c CHECK (v IN (-1, 0))",
-		"CREATE TABLE t (v bigint CHECK (v >= -1))":                              "CREATE TABLE t (v bigint CHECK (v >= -1))",
+		"ALTER TABLE t ADD CONSTRAINT c CHECK ((v >= '-1'::integer))":                "ALTER TABLE t ADD CONSTRAINT c CHECK (v >= -1)",
+		"ALTER TABLE t ADD CONSTRAINT c CHECK (('-5'::integer < v))":                 "ALTER TABLE t ADD CONSTRAINT c CHECK (-5 < v)",
+		"ALTER TABLE t ADD CONSTRAINT c CHECK ((v >= '-1.5'::numeric))":              "ALTER TABLE t ADD CONSTRAINT c CHECK (v >= -1.5)",
+		"ALTER TABLE t ADD CONSTRAINT c CHECK (v BETWEEN '-10'::integer AND 10)":     "ALTER TABLE t ADD CONSTRAINT c CHECK (v BETWEEN -10 AND 10)",
+		"ALTER TABLE t ADD CONSTRAINT c CHECK (v IN ('-1'::integer, 0))":             "ALTER TABLE t ADD CONSTRAINT c CHECK (v IN (-1, 0))",
+		"ALTER TABLE t ADD CONSTRAINT c CHECK ((v = ANY (ARRAY['-1'::integer, 0])))": "ALTER TABLE t ADD CONSTRAINT c CHECK (v = ANY(ARRAY[-1, 0]))",
+		"CREATE TABLE t (v bigint CHECK (v >= -1))":                                  "CREATE TABLE t (v bigint CHECK (v >= -1))",
 	}
 	for input, want := range cases {
 		assert.Equal(t, want, p.Canonicalize(input), input)
@@ -40,6 +41,7 @@ func TestCanonicalizeKeepsACastWhereTheNumberMeansSomethingElse(t *testing.T) {
 		"ALTER TABLE t ADD CONSTRAINT c CHECK (v >= '-1'::smallint)",
 		"ALTER TABLE t ADD CONSTRAINT c CHECK (v >= '-3000000000'::integer)",
 		"ALTER TABLE t ADD CONSTRAINT c CHECK (v >= '-1'::integer ^ 2)",
+		"ALTER TABLE t ADD CONSTRAINT c CHECK (v = ANY (ARRAY['-1'::bigint, 0]))",
 	} {
 		assert.Contains(t, p.Canonicalize(input), "'-", input)
 	}
