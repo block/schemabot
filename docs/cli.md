@@ -500,7 +500,7 @@ Do you want to apply these changes? Only 'yes' will be accepted: yes
 The animation shows the progress after confirmation. `-y` skips the prompt;
 it does not grant permissions or bypass safety checks. Without a terminal, as
 under an agent, in CI, or with output sent to a file, `apply`, `rollback`,
-`start`, and `release` follow progress as log lines, the same as `-o log`.
+`start`, `release`, and `progress` follow progress as log lines, the same as `-o log`.
 That changes only how progress is shown. A PlanetScale apply or rollback
 still holds its deploy request for review, and the log names the `start`
 command that deploys it. To deploy without review, choose `-o log` or

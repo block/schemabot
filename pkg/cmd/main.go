@@ -36,10 +36,11 @@ type CLI struct {
 
 	VersionFlag kong.VersionFlag `name:"version" help:"Show version information"`
 
-	Init      commands.InitCmd      `cmd:"" help:"Initialize a local connection and verify imported schema" group:"setup"`
-	Configure commands.ConfigureCmd `cmd:"" help:"Configure CLI settings (endpoint, profiles)" group:"setup"`
-	Login     commands.LoginCmd     `cmd:"" help:"Log in via OIDC and cache a token for the active profile" group:"setup"`
-	Local     commands.LocalCmd     `cmd:"" help:"Inspect or stop the local runtime for the active profile" group:"setup"`
+	Init        commands.InitCmd      `cmd:"" help:"Initialize a local connection and verify imported schema" group:"setup"`
+	Configure   commands.ConfigureCmd `cmd:"" help:"Configure CLI settings (endpoint, profiles)" group:"setup"`
+	Login       commands.LoginCmd     `cmd:"" help:"Log in via OIDC and cache a token for the active profile" group:"setup"`
+	Local       commands.LocalCmd     `cmd:"" help:"Inspect or stop the local runtime for the active profile" group:"setup"`
+	ShowVersion VersionCmd            `cmd:"" name:"version" help:"Show version information" group:"setup"`
 
 	Databases commands.DatabasesCmd `cmd:"" help:"List configured databases" group:"explore"`
 	Pull      commands.PullCmd      `cmd:"" help:"Return live schema from a source environment" group:"explore"`
@@ -122,7 +123,7 @@ func main() {
 		kong.ConfigureHelp(helpOptions()),
 		commandGroups(),
 		kong.Vars{
-			"version":  fmt.Sprintf("%s (commit: %s)", version, commit),
+			"version":  versionLine(version, commit),
 			"cli_name": cliname.Name(),
 		},
 	)
@@ -140,7 +141,7 @@ func main() {
 	}
 	// Hosting a local runtime does not use a remote profile or its credentials.
 	var localEndpoint string
-	if !strings.HasPrefix(ctx.Command(), "local ") && ctx.Command() != "init" {
+	if reachesServer(ctx.Command()) {
 		if usesLocalRuntime(ctx.Command(), &cli) {
 			localCtx, cancelLocal := context.WithTimeout(context.Background(), 30*time.Second)
 			connection, err := client.ResolveLocalConnection(localCtx, cli.Endpoint, cli.Profile, cli.Token, version)
@@ -338,6 +339,38 @@ func projectSchemaDir(command string, cli *CLI) (string, bool) {
 	default:
 		return "", false
 	}
+}
+
+// reachesServer reports whether a command talks to a SchemaBot server, and so
+// needs its endpoint and credentials resolved before it runs. init and the
+// local subcommands set up the connection themselves; version reports the
+// build and must work before anything is configured.
+func reachesServer(command string) bool {
+	switch {
+	case strings.HasPrefix(command, "local "):
+		return false
+	case command == "init", command == "version":
+		return false
+	default:
+		return true
+	}
+}
+
+// VersionCmd prints the build the CLI was made from, the same line as
+// --version, for the many callers that try the command form first.
+type VersionCmd struct{}
+
+// Run prints the version line.
+func (VersionCmd) Run(g *commands.Globals) error {
+	if _, err := fmt.Println(versionLine(g.Version, g.Commit)); err != nil {
+		return fmt.Errorf("print version: %w", err)
+	}
+	return nil
+}
+
+// versionLine is how both version and --version name the build.
+func versionLine(version, commit string) string {
+	return fmt.Sprintf("%s (commit: %s)", version, commit)
 }
 
 // Only commands that use the schema API may implicitly start a selected runtime.
