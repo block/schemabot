@@ -2349,7 +2349,9 @@ when the request names a granted environment for work stored in another. And a n
 endpoint cannot ship without a test proving it denies unauthorized callers. *Enforced:* the tier
 classification (`pkg/auth/tiers.go`), with structural sweep tests over the route table
 (`pkg/api/service.go`): `pkg/api/route_authorization_sweep_test.go` for the database scope and
-`pkg/api/route_environment_scope_sweep_test.go` for the environment scope.
+`pkg/api/route_environment_scope_sweep_test.go` for the environment scope. Auth config is
+validated by `AuthConfig.Validate` (`pkg/api/config.go`) both when the config loads and in
+`buildAuthorizer` (`pkg/serve/serve.go`) for a config an embedder passes the server directly.
 
 ### AZ-3: Identity comes from a verified lane
 

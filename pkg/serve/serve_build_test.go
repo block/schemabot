@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -164,6 +165,101 @@ func TestForwardAuthEnforcedThroughServerHandler(t *testing.T) {
 		// that a write-group member is permitted to perform the write.
 		assert.Equal(t, http.StatusBadRequest, rec.Code)
 	})
+}
+
+// A server configured with named API tokens resolves each token's secret
+// reference at startup and enforces it on the real handler: no token is 401,
+// a read token is refused a plan with 403 before the handler runs, and a write
+// token reaches the plan handler, which rejects the empty body with 400.
+func TestTokenAuthEnforcedThroughServerHandler(t *testing.T) {
+	writeToken := strings.Repeat("w", 40)
+	readToken := strings.Repeat("r", 40)
+	t.Setenv("SCHEMABOT_TEST_WRITE_TOKEN", writeToken)
+	t.Setenv("SCHEMABOT_TEST_READ_TOKEN", readToken)
+
+	logger := slog.New(slog.DiscardHandler)
+	cfg := &api.ServerConfig{
+		Auth: api.AuthConfig{
+			Type: "token",
+			Tokens: []api.APITokenConfig{
+				{Name: "laptop", Token: "env:SCHEMABOT_TEST_WRITE_TOKEN", Access: "write"},
+				// No access level: a token is read-only unless granted write.
+				{Name: "dashboard", Token: "env:SCHEMABOT_TEST_READ_TOKEN"},
+			},
+		},
+	}
+	require.NoError(t, cfg.Auth.Validate())
+	svc := api.New(mysqlstore.New(nil), cfg, nil, logger)
+	webhook, err := buildWebhookRuntime(cfg, svc, logger)
+	require.NoError(t, err)
+	authz, err := buildServerAuthorizer(t.Context(), cfg, logger)
+	require.NoError(t, err)
+	telemetry, err := api.SetupTelemetry(logger)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
+		defer cancel()
+		_ = telemetry.Shutdown(shutdownCtx)
+	})
+
+	srv := &Server{cfg: cfg, svc: svc, logger: logger, webhook: webhook, telemetry: telemetry, authz: authz}
+	handler := srv.Handler()
+
+	serve := func(t *testing.T, method, path, token string) int {
+		t.Helper()
+		req := httptest.NewRequestWithContext(t.Context(), method, path, nil)
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	assert.Equal(t, http.StatusUnauthorized, serve(t, http.MethodGet, "/api/status", ""), "no token")
+	assert.Equal(t, http.StatusUnauthorized, serve(t, http.MethodPost, "/api/plan", strings.Repeat("x", 40)), "unknown token")
+	assert.Equal(t, http.StatusForbidden, serve(t, http.MethodPost, "/api/plan", readToken), "read token on a write")
+	assert.Equal(t, http.StatusBadRequest, serve(t, http.MethodPost, "/api/plan", writeToken), "write token reaches the plan handler")
+}
+
+// An embedder that passes a config straight to the server, skipping its own
+// validation, still cannot start with an access level the validator refuses:
+// "READ" must not become a write token.
+func TestTokenAuthRefusesUnvalidatedAccessLevel(t *testing.T) {
+	t.Setenv("SCHEMABOT_TEST_TOKEN", strings.Repeat("t", 40))
+	cfg := &api.ServerConfig{Auth: api.AuthConfig{Type: "token", Tokens: []api.APITokenConfig{
+		{Name: "laptop", Token: "env:SCHEMABOT_TEST_TOKEN", Access: "READ"},
+	}}}
+	_, err := buildServerAuthorizer(t.Context(), cfg, slog.New(slog.DiscardHandler))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `access "READ"`)
+}
+
+// An embedder that passes the server a token list under any auth type other
+// than token, including none at all, gets a startup error instead of a server
+// whose tokens are ignored and whose API is left to that type's rules.
+func TestTokensUnderAnotherAuthTypeStopStartup(t *testing.T) {
+	t.Setenv("SCHEMABOT_TEST_TOKEN", strings.Repeat("t", 40))
+	tokens := []api.APITokenConfig{{Name: "laptop", Token: "env:SCHEMABOT_TEST_TOKEN", Access: "write"}}
+	for _, authType := range []string{"", "none", "oidc", "forward_auth"} {
+		t.Run("type "+strconv.Quote(authType), func(t *testing.T) {
+			cfg := &api.ServerConfig{Auth: api.AuthConfig{Type: authType, Tokens: tokens}}
+			_, err := buildServerAuthorizer(t.Context(), cfg, slog.New(slog.DiscardHandler))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "auth.tokens is set but auth.type is "+strconv.Quote(authType))
+		})
+	}
+}
+
+// A token whose secret reference does not resolve stops startup, so a missing
+// secret never leaves the API open.
+func TestTokenAuthRefusesUnresolvedSecret(t *testing.T) {
+	cfg := &api.ServerConfig{Auth: api.AuthConfig{Type: "token", Tokens: []api.APITokenConfig{
+		{Name: "laptop", Token: "env:SCHEMABOT_TEST_TOKEN_THAT_IS_NOT_SET"},
+	}}}
+	_, err := buildServerAuthorizer(t.Context(), cfg, slog.New(slog.DiscardHandler))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `resolve API token "laptop"`)
 }
 
 // A freeze.groups member passes the forward-auth write gate and reaches the

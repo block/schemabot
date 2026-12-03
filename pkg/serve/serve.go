@@ -43,6 +43,7 @@ import (
 	"github.com/block/schemabot/pkg/panicsafe"
 	"github.com/block/schemabot/pkg/postgresconn"
 	"github.com/block/schemabot/pkg/schema"
+	"github.com/block/schemabot/pkg/secrets"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/storage/mysqlstore"
 	"github.com/block/schemabot/pkg/storage/postgresstore"
@@ -2076,6 +2077,14 @@ func buildServerAuthorizer(ctx context.Context, cfg *api.ServerConfig, logger *s
 // admits its members to the write tier, with per-database enforcement in the
 // handlers.
 func buildAuthorizer(ctx context.Context, cfg api.AuthConfig, adminGroups, operatorGroups []string, logger *slog.Logger) (auth.Authorizer, error) {
+	// Embedders can pass a config that never went through the config
+	// loader's validation. Validate it here, before choosing an
+	// authenticator, so a rule the loader enforces, such as tokens listed
+	// under another auth type, also holds for them rather than leaving the
+	// API to a type that ignores the tokens.
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid auth config: %w", err)
+	}
 	switch cfg.Type {
 	case "", "none":
 		logger.Info("API authentication disabled — all requests allowed; write operations will be logged and counted so unauthenticated mutating traffic stays visible")
@@ -2135,7 +2144,36 @@ func buildAuthorizer(ctx context.Context, cfg api.AuthConfig, adminGroups, opera
 		}
 		logger.Info("forward-auth authentication enabled")
 		return authz, nil
+	case "token":
+		return buildTokenAuthorizer(ctx, cfg.Tokens, logger)
 	default:
 		return nil, fmt.Errorf("auth type %q is not yet supported", cfg.Type)
 	}
+}
+
+// buildTokenAuthorizer resolves each named token's secret reference and builds
+// the token authenticator. A reference that fails to resolve stops startup, so
+// a missing secret never leaves the API open.
+func buildTokenAuthorizer(ctx context.Context, configs []api.APITokenConfig, logger *slog.Logger) (auth.Authorizer, error) {
+	tokens := make([]auth.NamedToken, 0, len(configs))
+	readOnly := 0
+	for _, cfg := range configs {
+		value, err := secrets.ResolveContext(ctx, cfg.Token, "")
+		if err != nil {
+			return nil, fmt.Errorf("resolve API token %q: %w", cfg.Name, err)
+		}
+		if value == "" {
+			return nil, fmt.Errorf("resolve API token %q: its secret reference resolved to an empty value", cfg.Name)
+		}
+		if cfg.ReadOnly() {
+			readOnly++
+		}
+		tokens = append(tokens, auth.NamedToken{Name: cfg.Name, Value: value, ReadOnly: cfg.ReadOnly()})
+	}
+	authz, err := auth.NewTokenAuthorizer(tokens, logger)
+	if err != nil {
+		return nil, fmt.Errorf("build API token authentication: %w", err)
+	}
+	logger.Info("API token authentication enabled", "tokens", len(tokens), "read_only_tokens", readOnly)
+	return authz, nil
 }
