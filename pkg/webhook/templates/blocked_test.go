@@ -193,10 +193,12 @@ func TestRenderPlanCommentNamesTheOneRefusedStatement(t *testing.T) {
 	assert.Contains(t, rendered, "\n  - The other 2 statements on `posts` are not refused: they apply once this one is out of the plan.\n")
 }
 
-// A refused statement is named only when its table has others the engine
-// does not refuse. A table whose every statement is refused, or a reason
-// that covers several statements, keeps the plain table label.
-func TestBlockedChangeNamesNoStatementWithoutOthers(t *testing.T) {
+// A table whose only statement is refused keeps the plain table label. Two
+// statements refused for one reason are listed under it, one per line, and
+// two refused for different reasons are each named beside their own. With
+// more than one refused, the line about the rest says only that they are not
+// refused, since taking one out still leaves the table refused.
+func TestBlockedChangeNamesEveryRefusedStatement(t *testing.T) {
 	alone := previewBlockedChange("posts", "refused")
 	alone.DDL = "ALTER TABLE public.posts ADD COLUMN ext_id uuid DEFAULT uuid_generate_v4()"
 	var sb strings.Builder
@@ -205,10 +207,21 @@ func TestBlockedChangeNamesNoStatementWithoutOthers(t *testing.T) {
 	assert.NotContains(t, sb.String(), "ext_id")
 	assert.NotContains(t, sb.String(), "other statement")
 
+	trigram := &apitypes.TableChangeResponse{TableName: "posts", DDL: "CREATE INDEX posts_title_trgm ON public.posts USING gin (title gin_trgm_ops)"}
 	first, second := previewBlockedChange("posts", "refused"), previewBlockedChange("posts", "refused")
-	first.DDL, second.DDL = "ALTER TABLE public.posts ADD COLUMN a int DEFAULT random()", "ALTER TABLE public.posts ADD COLUMN b int DEFAULT random()"
+	first.DDL, second.DDL = "ALTER TABLE public.posts ADD COLUMN a uuid DEFAULT uuid_generate_v4()", "ALTER TABLE public.posts ADD COLUMN b uuid DEFAULT uuid_generate_v4()"
 	sb.Reset()
-	writeBlockedChanges(&sb, previewBlockedChanges(first, second, &apitypes.TableChangeResponse{TableName: "posts", DDL: "ALTER TABLE public.posts ADD COLUMN c int"}))
-	assert.Contains(t, sb.String(), "- `posts` (2 steps): refused\n")
-	assert.NotContains(t, sb.String(), "other statement")
+	writeBlockedChanges(&sb, previewBlockedChanges(first, second, trigram))
+	assert.Contains(t, sb.String(), "- `posts` (2 steps): refused\n"+
+		"  - `ALTER TABLE public.posts ADD COLUMN a uuid DEFAULT uuid_generate_v4()`\n"+
+		"  - `ALTER TABLE public.posts ADD COLUMN b uuid DEFAULT uuid_generate_v4()`\n"+
+		"  - The other statement on `posts` is not refused.\n", sb.String())
+
+	retype := previewBlockedChange("posts", "retyping the key rewrites the table")
+	retype.DDL = "ALTER TABLE public.posts ALTER COLUMN id TYPE bigint"
+	sb.Reset()
+	writeBlockedChanges(&sb, previewBlockedChanges(first, retype, trigram))
+	assert.Contains(t, sb.String(), "- `posts` (`ALTER TABLE public.posts ADD COLUMN a uuid DEFAULT uuid_generate_v4()`): refused\n"+
+		"- `posts` (`ALTER TABLE public.posts ALTER COLUMN id TYPE bigint`): retyping the key rewrites the table\n"+
+		"  - The other statement on `posts` is not refused.\n", sb.String())
 }

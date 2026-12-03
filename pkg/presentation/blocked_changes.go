@@ -25,12 +25,21 @@ const RollbackBlockedChangesRemedy = "A rollback will fail on these statements. 
 // alone, since the refusal has already said the apply will not run.
 const BlockedChangesFix = "Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help."
 
-// BlockedChangeOthersUnrefused follows a refused statement of table whose
+// BlockedChangeOthersUnrefused follows the refused statements of table whose
 // other n planned statements no engine refuses, so the reader does not take
-// the whole table for refused. table is formatted for the surface.
-func BlockedChangeOthersUnrefused(table string, n int) string {
-	if n == 1 {
+// the whole table for refused. lone reports that one statement is refused,
+// so the others apply once it is out of the plan; with more refused, taking
+// one out still leaves the table refused, and the line says only that the
+// others are not. table is formatted for the surface.
+func BlockedChangeOthersUnrefused(table string, n int, lone bool) string {
+	switch {
+	case n == 1 && lone:
 		return fmt.Sprintf("The other statement on %s is not refused: it applies once this one is out of the plan.", table)
+	case lone:
+		return fmt.Sprintf("The other %d statements on %s are not refused: they apply once this one is out of the plan.", n, table)
+	case n == 1:
+		return fmt.Sprintf("The other statement on %s is not refused.", table)
+	default:
+		return fmt.Sprintf("The other %d statements on %s are not refused.", n, table)
 	}
-	return fmt.Sprintf("The other %d statements on %s are not refused: they apply once this one is out of the plan.", n, table)
 }

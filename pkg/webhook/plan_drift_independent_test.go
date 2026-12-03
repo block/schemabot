@@ -523,7 +523,8 @@ func TestReviewDriftComment_RefusedStatementsKeepTheirStepCount(t *testing.T) {
 // listed once, whether or not each target's own list qualified the table name,
 // and the group qualifies every name once its refusals span both namespaces.
 // A target that refuses fewer of the table's statements carries a different
-// verdict, listed under it with its own step count.
+// verdict, listed under it with its own step count. Every statement of a
+// table with more than one statement is named.
 func TestDeploymentPlanGroups_MatchRefusalsAcrossTargetsOnNamespaceAndSteps(t *testing.T) {
 	const reason = "the table is 1.4 GiB with its indexes"
 	memberDiff := func(target string, blockedEvents int, blockAudit bool) api.DeploymentPlanDiff {
@@ -563,7 +564,8 @@ func TestDeploymentPlanGroups_MatchRefusalsAcrossTargetsOnNamespaceAndSteps(t *t
 			name:   "same refusal, qualified on one target only",
 			second: memberDiff("orders-002", 2, false),
 			wantBlocked: []templates.BlockedChangeData{
-				{Namespace: "public", Table: "public.events", Reason: reason, Steps: 2},
+				{Namespace: "public", Table: "public.events", Reason: reason, Steps: 2,
+					Statements: []string{"ALTER TABLE public.events VALIDATE CONSTRAINT c0", "ALTER TABLE public.events VALIDATE CONSTRAINT c1"}},
 				{Namespace: "archive", Table: "archive.audit", Reason: reason, Steps: 1, Targets: []string{"commerce/orders-001"}, TotalTargets: 2},
 			},
 		},
@@ -571,10 +573,11 @@ func TestDeploymentPlanGroups_MatchRefusalsAcrossTargetsOnNamespaceAndSteps(t *t
 			name:   "fewer statements refused",
 			second: memberDiff("orders-002", 1, false),
 			wantBlocked: []templates.BlockedChangeData{
-				{Namespace: "public", Table: "public.events", Reason: reason, Steps: 2, Targets: []string{"commerce/orders-001"}, TotalTargets: 2},
+				{Namespace: "public", Table: "public.events", Reason: reason, Steps: 2, Targets: []string{"commerce/orders-001"}, TotalTargets: 2,
+					Statements: []string{"ALTER TABLE public.events VALIDATE CONSTRAINT c0", "ALTER TABLE public.events VALIDATE CONSTRAINT c1"}},
 				{Namespace: "archive", Table: "archive.audit", Reason: reason, Steps: 1, Targets: []string{"commerce/orders-001"}, TotalTargets: 2},
 				{Namespace: "public", Table: "public.events", Reason: reason, Steps: 1, Targets: []string{"commerce/orders-002"}, TotalTargets: 2,
-					Statement: "ALTER TABLE public.events VALIDATE CONSTRAINT c0", Unrefused: 1},
+					Statements: []string{"ALTER TABLE public.events VALIDATE CONSTRAINT c0"}, Unrefused: 1, LoneRefusal: true},
 			},
 		},
 	} {
@@ -661,6 +664,7 @@ func TestMemberBlockedChangesNameTheOneRefusedStatement(t *testing.T) {
 	got := memberBlockedChanges(cs)
 
 	require.Len(t, got, 1)
-	assert.Equal(t, refused, got[0].Statement)
+	assert.Equal(t, []string{refused}, got[0].Statements)
 	assert.Equal(t, 1, got[0].Unrefused)
+	assert.True(t, got[0].LoneRefusal)
 }

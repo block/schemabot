@@ -881,11 +881,12 @@ func TestPlanResponse_BlockedChangesDropTableLeadIn(t *testing.T) {
 	assert.Equal(t, `the table exceeds the size limit ‖ run with a role that owns it ‖ the statement drops an object the planner did not record ‖ statement for table "orders": unrelated`, got[0].Reason)
 }
 
-// A reason that refuses one statement of a table whose other statements no
-// engine refuses carries that statement and how many others there are. One
-// that refuses every statement, or several, or that is refused on shards,
-// carries neither.
-func TestPlanResponse_BlockedChangesNameTheOneRefusedStatement(t *testing.T) {
+// A table that plans more than one statement names every statement its
+// reasons refuse, each change listing its own, and its last change says how
+// many of the table's statements no engine refuses. The others apply once a
+// lone refusal is out of the plan; with more refused, they only are not
+// refused. A table whose only statement is refused names none.
+func TestPlanResponse_BlockedChangesNameEveryRefusedStatement(t *testing.T) {
 	refused := &TableChangeResponse{TableName: "posts", DDL: "ALTER TABLE posts ADD COLUMN ext_id uuid DEFAULT uuid_generate_v4()", ExecutionMode: "blocked", ModeReason: "full copy"}
 	plan := func(changes ...*TableChangeResponse) *PlanResponse {
 		return &PlanResponse{Changes: []*SchemaChangeResponse{{Namespace: "public", TableChanges: changes}}}
@@ -895,41 +896,64 @@ func TestPlanResponse_BlockedChangesNameTheOneRefusedStatement(t *testing.T) {
 	got := plan(other("ALTER TABLE posts ADD COLUMN extra hstore"), refused, other("CREATE INDEX i ON posts (title)"),
 		&TableChangeResponse{TableName: "users", DDL: "ALTER TABLE users ADD COLUMN x int"}).BlockedChanges()
 	require.Len(t, got, 1)
-	assert.Equal(t, refused.DDL, got[0].Statement)
+	assert.Equal(t, []string{refused.DDL}, got[0].Statements)
 	assert.Equal(t, 2, got[0].Unrefused, "only the refused table's own statements count")
+	assert.True(t, got[0].LoneRefusal)
 
 	got = plan(refused).BlockedChanges()
 	require.Len(t, got, 1)
-	assert.Empty(t, got[0].Statement)
+	assert.Empty(t, got[0].Statements, "the table's only statement needs no naming")
 	assert.Zero(t, got[0].Unrefused)
 
+	// Two statements refused for one reason are both named under it.
 	twice := *refused
-	twice.DDL = "ALTER TABLE posts ADD COLUMN b int DEFAULT random()"
-	got = plan(refused, &twice, other("ALTER TABLE posts ADD COLUMN extra hstore")).BlockedChanges()
+	twice.DDL = "ALTER TABLE posts ADD COLUMN b uuid DEFAULT uuid_generate_v4()"
+	got = plan(refused, &twice, other("CREATE INDEX i ON posts USING gin (title gin_trgm_ops)")).BlockedChanges()
 	require.Len(t, got, 1)
 	assert.Equal(t, 2, got[0].Steps)
-	assert.Empty(t, got[0].Statement)
+	assert.Equal(t, []string{refused.DDL, twice.DDL}, got[0].Statements)
+	assert.Equal(t, 1, got[0].Unrefused)
+	assert.False(t, got[0].LoneRefusal, "taking one out leaves the table refused")
 
-	// A table refused for a second reason stays refused once either statement
-	// is out of the plan, so neither is named.
+	got = plan(refused, &twice).BlockedChanges()
+	require.Len(t, got, 1)
+	assert.Equal(t, []string{refused.DDL, twice.DDL}, got[0].Statements, "every statement on the table is refused, and each is named")
+	assert.Zero(t, got[0].Unrefused)
+
+	// Statements refused for different reasons are each named under their
+	// own, and the count of the rest follows the last.
 	another := *refused
 	another.DDL, another.ModeReason = "ALTER TABLE posts ALTER COLUMN id TYPE bigint", "retype"
 	got = plan(refused, &another, other("ALTER TABLE posts ADD COLUMN extra hstore")).BlockedChanges()
 	require.Len(t, got, 2)
-	for _, bc := range got {
-		assert.Empty(t, bc.Statement, "the table is refused for another reason too")
-		assert.Zero(t, bc.Unrefused)
-	}
+	assert.Equal(t, []string{refused.DDL}, got[0].Statements)
+	assert.Zero(t, got[0].Unrefused)
+	assert.Equal(t, []string{another.DDL}, got[1].Statements)
+	assert.Equal(t, 1, got[1].Unrefused)
+	assert.False(t, got[1].LoneRefusal)
 
-	// A statement the namespace accepts but one shard refuses leaves the table
-	// refused too, so the namespace's refusal names no statement.
+	// A statement the namespace accepts but one shard refuses is named too.
 	sharded := plan(refused, other("ALTER TABLE posts ADD COLUMN extra hstore"))
-	sharded.Shards = []*ShardPlanResponse{{Namespace: "public", Shard: "-80", Changes: []*TableChangeResponse{
-		{TableName: "posts", DDL: "ALTER TABLE posts ADD COLUMN extra hstore", ExecutionMode: "blocked", ModeReason: "shard refuses"},
-	}}}
+	sharded.Shards = []*ShardPlanResponse{
+		{Namespace: "public", Shard: "-80", Changes: []*TableChangeResponse{
+			{TableName: "posts", DDL: "ALTER TABLE posts ADD COLUMN extra hstore", ExecutionMode: "blocked", ModeReason: "shard refuses"},
+		}},
+		{Namespace: "public", Shard: "80-", Changes: []*TableChangeResponse{
+			{TableName: "posts", DDL: "ALTER TABLE posts ADD COLUMN extra hstore", ExecutionMode: "blocked", ModeReason: "shard refuses"},
+		}},
+	}
 	got = sharded.BlockedChanges()
 	require.Len(t, got, 2)
-	for _, bc := range got {
-		assert.Empty(t, bc.Statement, "the table is refused on a shard too")
-	}
+	assert.Equal(t, []string{"ALTER TABLE posts ADD COLUMN extra hstore"}, got[0].Statements, "a statement refused on two shards is named once")
+	assert.Equal(t, []string{"-80", "80-"}, got[0].Shards)
+	assert.Equal(t, []string{refused.DDL}, got[1].Statements)
+
+	// A table whose one statement a shard refuses names none: the namespace
+	// accepting the same statement does not make it another one.
+	onlyOnShard := plan(other("ALTER TABLE posts ADD COLUMN extra hstore"))
+	onlyOnShard.Shards = sharded.Shards[:1]
+	got = onlyOnShard.BlockedChanges()
+	require.Len(t, got, 1)
+	assert.Empty(t, got[0].Statements)
+	assert.Zero(t, got[0].Unrefused)
 }

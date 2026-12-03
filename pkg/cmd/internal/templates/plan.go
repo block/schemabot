@@ -783,11 +783,11 @@ type BlockedChange struct {
 	Steps       int
 	Shards      []string
 	TotalShards int
-	// Statement is the one refused statement of a table that also plans
-	// statements no engine refuses, and Unrefused counts those
-	// (apitypes.BlockedChange.Statement).
-	Statement string
-	Unrefused int
+	// Statements, Unrefused and LoneRefusal name which of the table's
+	// statements are refused (apitypes.BlockedChange.Statements).
+	Statements  []string
+	Unrefused   int
+	LoneRefusal bool
 }
 
 // BlockedChangeNotices is the plan's blocked changes, each with its engine's
@@ -801,8 +801,9 @@ func BlockedChangeNotices(result *apitypes.PlanResponse) []BlockedChange {
 			Steps:       bc.Steps,
 			Shards:      bc.Shards,
 			TotalShards: bc.TotalShards,
-			Statement:   bc.Statement,
+			Statements:  bc.Statements,
 			Unrefused:   bc.Unrefused,
+			LoneRefusal: bc.LoneRefusal,
 		})
 	}
 	return notices
@@ -847,8 +848,8 @@ func BlockedChangeLines(changes []BlockedChange) []string {
 	var lines []string
 	for _, c := range changes {
 		table := blockedChangeLabel(c)
-		if c.Statement != "" {
-			table = fmt.Sprintf("%s (%s)", table, ui.ClampStatement(c.Statement))
+		if len(c.Statements) == 1 {
+			table = fmt.Sprintf("%s (%s)", table, ui.ClampStatement(c.Statements[0]))
 		}
 		if len(c.Causes) == 0 {
 			lines = append(lines, "- "+table)
@@ -860,8 +861,15 @@ func BlockedChangeLines(changes []BlockedChange) []string {
 				lines = append(lines, blockedStepLines("      ", cause.Steps)...)
 			}
 		}
+		// Statements a reason refuses together are listed under it, one per
+		// line, so the reader can tell which of the table's are refused.
+		if len(c.Statements) > 1 {
+			for _, statement := range c.Statements {
+				lines = append(lines, "  - "+ui.ClampStatement(statement))
+			}
+		}
 		if c.Unrefused > 0 {
-			lines = append(lines, "  - "+presentation.BlockedChangeOthersUnrefused(c.Table, c.Unrefused))
+			lines = append(lines, "  - "+presentation.BlockedChangeOthersUnrefused(c.Table, c.Unrefused, c.LoneRefusal))
 		}
 	}
 	return lines
