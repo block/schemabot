@@ -783,6 +783,11 @@ type BlockedChange struct {
 	Steps       int
 	Shards      []string
 	TotalShards int
+	// Statement is the one refused statement of a table that also plans
+	// statements no engine refuses, and Unrefused counts those
+	// (apitypes.BlockedChange.Statement).
+	Statement string
+	Unrefused int
 }
 
 // BlockedChangeNotices is the plan's blocked changes, each with its engine's
@@ -796,6 +801,8 @@ func BlockedChangeNotices(result *apitypes.PlanResponse) []BlockedChange {
 			Steps:       bc.Steps,
 			Shards:      bc.Shards,
 			TotalShards: bc.TotalShards,
+			Statement:   bc.Statement,
+			Unrefused:   bc.Unrefused,
 		})
 	}
 	return notices
@@ -840,15 +847,21 @@ func BlockedChangeLines(changes []BlockedChange) []string {
 	var lines []string
 	for _, c := range changes {
 		table := blockedChangeLabel(c)
+		if c.Statement != "" {
+			table = fmt.Sprintf("%s (%s)", table, ui.ClampStatement(c.Statement))
+		}
 		if len(c.Causes) == 0 {
 			lines = append(lines, "- "+table)
-			continue
+		} else {
+			lines = append(lines, fmt.Sprintf("- %s: %s", table, c.Causes[0].Headline))
+			lines = append(lines, blockedStepLines("    ", c.Causes[0].Steps)...)
+			for _, cause := range c.Causes[1:] {
+				lines = append(lines, "  - "+cause.Headline)
+				lines = append(lines, blockedStepLines("      ", cause.Steps)...)
+			}
 		}
-		lines = append(lines, fmt.Sprintf("- %s: %s", table, c.Causes[0].Headline))
-		lines = append(lines, blockedStepLines("    ", c.Causes[0].Steps)...)
-		for _, cause := range c.Causes[1:] {
-			lines = append(lines, "  - "+cause.Headline)
-			lines = append(lines, blockedStepLines("      ", cause.Steps)...)
+		if c.Unrefused > 0 {
+			lines = append(lines, "  - "+presentation.BlockedChangeOthersUnrefused(c.Table, c.Unrefused))
 		}
 	}
 	return lines

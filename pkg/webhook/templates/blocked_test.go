@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/stretchr/testify/assert"
 )
@@ -179,4 +180,35 @@ func TestRenderMultiEnvPlanComment_BlockedPerEnvironment(t *testing.T) {
 
 	assert.Contains(t, out, "⛔ **Cannot apply**")
 	assert.Contains(t, out, "dropping primary key is not supported")
+}
+
+// A table that plans several statements, of which one is refused, names the
+// refused statement beside the table and says the others apply once it is
+// out of the plan, so the reader neither hunts for it nor takes the whole
+// table for refused.
+func TestRenderPlanCommentNamesTheOneRefusedStatement(t *testing.T) {
+	rendered := PreviewCommentPlanBlockedOneOfSeveral()
+	assert.Contains(t, rendered, "⛔ **Cannot apply**: 1 change the engine refuses to execute\n"+
+		"- `posts` (`ALTER TABLE public.posts ADD COLUMN ext_id uuid DEFAULT uuid_generate_v4()`): the change needs a full copy of the table")
+	assert.Contains(t, rendered, "\n  - The other 2 statements on `posts` are not refused: they apply once this one is out of the plan.\n")
+}
+
+// A refused statement is named only when its table has others the engine
+// does not refuse. A table whose every statement is refused, or a reason
+// that covers several statements, keeps the plain table label.
+func TestBlockedChangeNamesNoStatementWithoutOthers(t *testing.T) {
+	alone := previewBlockedChange("posts", "refused")
+	alone.DDL = "ALTER TABLE public.posts ADD COLUMN ext_id uuid DEFAULT uuid_generate_v4()"
+	var sb strings.Builder
+	writeBlockedChanges(&sb, previewBlockedChanges(alone))
+	assert.Contains(t, sb.String(), "- `posts`: refused\n")
+	assert.NotContains(t, sb.String(), "ext_id")
+	assert.NotContains(t, sb.String(), "other statement")
+
+	first, second := previewBlockedChange("posts", "refused"), previewBlockedChange("posts", "refused")
+	first.DDL, second.DDL = "ALTER TABLE public.posts ADD COLUMN a int DEFAULT random()", "ALTER TABLE public.posts ADD COLUMN b int DEFAULT random()"
+	sb.Reset()
+	writeBlockedChanges(&sb, previewBlockedChanges(first, second, &apitypes.TableChangeResponse{TableName: "posts", DDL: "ALTER TABLE public.posts ADD COLUMN c int"}))
+	assert.Contains(t, sb.String(), "- `posts` (2 steps): refused\n")
+	assert.NotContains(t, sb.String(), "other statement")
 }

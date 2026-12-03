@@ -1169,6 +1169,41 @@ schemabot plan -e staging
 </details>
 
 <details>
+<summary><a name="postgres-plan-one-refused-statement-among-others"></a><strong>Postgres Plan (One Refused Statement Among Others)</strong></summary>
+
+
+## Schema Change Plan — Staging
+
+**Database**: `testapp` | **Type**: `PostgreSQL`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+#### Schema Name: `public`
+```sql
+ALTER TABLE public.posts ADD COLUMN extra hstore;
+ALTER TABLE public.posts ADD COLUMN ext_id uuid DEFAULT uuid_generate_v4();
+CREATE INDEX CONCURRENTLY posts_title_trgm ON public.posts USING gin (title gin_trgm_ops);
+```
+
+⛔ **Cannot apply**: 1 change the engine refuses to execute
+- `posts` (`ALTER TABLE public.posts ADD COLUMN ext_id uuid DEFAULT uuid_generate_v4()`): the change needs a full copy of the table, which SchemaBot's PostgreSQL support does not run yet; reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot
+  - The other 2 statements on `posts` are not refused: they apply once this one is out of the plan.
+
+An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
+
+📋 **Plan**: **1** table to alter, **1** index to create
+
+
+---
+
+The engine refuses a change in this plan (see **Cannot apply** above), so its apply fails whatever its flags. After fixing it, re-plan:
+```
+schemabot plan -e staging
+```
+
+</details>
+
+<details>
 <summary><a name="mysql-plan-directexecution-change"></a><strong>MySQL Plan (Direct-execution Change)</strong></summary>
 
 

@@ -880,3 +880,33 @@ func TestPlanResponse_BlockedChangesDropTableLeadIn(t *testing.T) {
 	assert.Equal(t, 2, got[0].Steps)
 	assert.Equal(t, `the table exceeds the size limit ‖ run with a role that owns it ‖ the statement drops an object the planner did not record ‖ statement for table "orders": unrelated`, got[0].Reason)
 }
+
+// A reason that refuses one statement of a table whose other statements no
+// engine refuses carries that statement and how many others there are. One
+// that refuses every statement, or several, or that is refused on shards,
+// carries neither.
+func TestPlanResponse_BlockedChangesNameTheOneRefusedStatement(t *testing.T) {
+	refused := &TableChangeResponse{TableName: "posts", DDL: "ALTER TABLE posts ADD COLUMN ext_id uuid DEFAULT uuid_generate_v4()", ExecutionMode: "blocked", ModeReason: "full copy"}
+	plan := func(changes ...*TableChangeResponse) *PlanResponse {
+		return &PlanResponse{Changes: []*SchemaChangeResponse{{Namespace: "public", TableChanges: changes}}}
+	}
+	other := func(ddl string) *TableChangeResponse { return &TableChangeResponse{TableName: "posts", DDL: ddl} }
+
+	got := plan(other("ALTER TABLE posts ADD COLUMN extra hstore"), refused, other("CREATE INDEX i ON posts (title)"),
+		&TableChangeResponse{TableName: "users", DDL: "ALTER TABLE users ADD COLUMN x int"}).BlockedChanges()
+	require.Len(t, got, 1)
+	assert.Equal(t, refused.DDL, got[0].Statement)
+	assert.Equal(t, 2, got[0].Unrefused, "only the refused table's own statements count")
+
+	got = plan(refused).BlockedChanges()
+	require.Len(t, got, 1)
+	assert.Empty(t, got[0].Statement)
+	assert.Zero(t, got[0].Unrefused)
+
+	twice := *refused
+	twice.DDL = "ALTER TABLE posts ADD COLUMN b int DEFAULT random()"
+	got = plan(refused, &twice, other("ALTER TABLE posts ADD COLUMN extra hstore")).BlockedChanges()
+	require.Len(t, got, 1)
+	assert.Equal(t, 2, got[0].Steps)
+	assert.Empty(t, got[0].Statement)
+}

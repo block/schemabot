@@ -1674,6 +1674,13 @@ type BlockedChange struct {
 	// "all shards".
 	Shards      []string
 	TotalShards int
+	// Statement is the refused statement, set only when the reason refuses
+	// one statement of a table that also plans statements no engine refuses,
+	// so the reader can tell which of the table's statements it is.
+	// Unrefused is how many of the table's other statements no engine
+	// refuses, set with Statement.
+	Statement string
+	Unrefused int
 }
 
 // BlockedChanges returns the plan's changes that carry the blocked verdict, in
@@ -1713,14 +1720,17 @@ func (r *PlanResponse) BlockedChanges() []BlockedChange {
 		// the apply gate refuses it, so the list names it beside the shards'.
 		// A namespace listed twice is read each time.
 		for _, t := range sc.TableChanges {
+			namespace := cmp.Or(sc.Namespace, t.Namespace, r.Database)
 			if !t.EngineBlocked() {
+				grouped.countUnrefused(namespace, t)
 				continue
 			}
-			namespace := cmp.Or(sc.Namespace, t.Namespace, r.Database)
 			if sharded && grouped.carriedByShards(namespace, t) {
 				continue
 			}
-			grouped.add(namespace, t).Steps++
+			bc := grouped.add(namespace, t)
+			bc.Steps++
+			grouped.statements[bc] = append(grouped.statements[bc], t.DDL)
 		}
 	}
 	// Shard rows for a namespace the namespace-level changes do not list are
@@ -1738,6 +1748,21 @@ func (r *PlanResponse) BlockedChanges() []BlockedChange {
 type blockedChangeGroups struct {
 	order []*BlockedChange
 	byKey map[[3]string]*BlockedChange
+	// statements are the refused statements of each namespace-level group,
+	// and unrefused counts the statements no engine refuses on each
+	// namespace and table, so a group that refuses one statement among
+	// others can name it.
+	statements map[*BlockedChange][]string
+	unrefused  map[[2]string]int
+}
+
+// countUnrefused counts a namespace-level statement no engine refuses on its
+// table.
+func (g *blockedChangeGroups) countUnrefused(namespace string, t *TableChangeResponse) {
+	if g.unrefused == nil {
+		g.unrefused = make(map[[2]string]int)
+	}
+	g.unrefused[[2]string{namespace, t.TableName}]++
 }
 
 // add returns the group for the change's namespace, table and reason,
@@ -1749,6 +1774,7 @@ func (g *blockedChangeGroups) add(namespace string, t *TableChangeResponse) *Blo
 	}
 	if g.byKey == nil {
 		g.byKey = make(map[[3]string]*BlockedChange)
+		g.statements = make(map[*BlockedChange][]string)
 	}
 	bc := &BlockedChange{Namespace: namespace, Table: t.TableName, Reason: withoutTableSubject(t.TableName, t.ModeReason)}
 	g.byKey[k] = bc
@@ -1808,12 +1834,32 @@ func (g *blockedChangeGroups) list() []BlockedChange {
 	out := make([]BlockedChange, 0, len(g.order))
 	for _, bc := range g.order {
 		change := *bc
+		if statement, others, ok := g.refusedAmongOthers(bc); ok {
+			change.Statement, change.Unrefused = statement, others
+		}
 		if len(namespaces) > 1 && change.Namespace != "" {
 			change.Table = change.Namespace + "." + change.Table
 		}
 		out = append(out, change)
 	}
 	return out
+}
+
+// refusedAmongOthers returns the one statement a group refuses and how many
+// statements of the same table no engine refuses, when there are any. A
+// group refused on shards, or refusing several statements, names none: its
+// table's statements differ per shard, or the step count already says how
+// many of them the reason covers.
+func (g *blockedChangeGroups) refusedAmongOthers(bc *BlockedChange) (string, int, bool) {
+	statements := g.statements[bc]
+	if len(bc.Shards) > 0 || len(statements) != 1 || statements[0] == "" {
+		return "", 0, false
+	}
+	others := g.unrefused[[2]string{bc.Namespace, bc.Table}]
+	if others == 0 {
+		return "", 0, false
+	}
+	return statements[0], others, true
 }
 
 // FirstBlockedChange returns the first planned change carrying the blocked

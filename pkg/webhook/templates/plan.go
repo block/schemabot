@@ -138,6 +138,11 @@ type BlockedChangeData struct {
 	// TotalTargets is how many targets the group holds, so a subset too wide
 	// to name reads as coverage ("3 of 12 targets").
 	TotalTargets int
+	// Statement is the one refused statement of a table that also plans
+	// statements no engine refuses, and Unrefused counts those, so the item
+	// names which statement it is (apitypes.BlockedChange.Statement).
+	Statement string
+	Unrefused int
 }
 
 // DirectChangeData is a planned change the database's direct execution policy
@@ -166,6 +171,10 @@ type DirectChangeData struct {
 	// TotalTargets is how many targets the group holds, so a subset too wide
 	// to name reads as coverage ("3 of 12 targets").
 	TotalTargets int
+	// Statement and Unrefused mirror BlockedChangeData's, so the two
+	// disclosures keep one shape. A direct change leaves them empty.
+	Statement string
+	Unrefused int
 }
 
 // AttributedChangeData is a table carrying a planned destructive change that
@@ -3686,7 +3695,7 @@ func writeBlockedChanges(sb *strings.Builder, changes []BlockedChangeData) {
 		if len(c.Targets) > 0 {
 			table = fmt.Sprintf("%s on %s", table, planGroupList(targetNoun, c.Targets, c.TotalTargets))
 		}
-		writeEngineReasonItem(sb, table, c.Reason)
+		writeBlockedChangeItem(sb, c, table)
 	}
 	sb.WriteString("\n" + presentation.BlockedChangesRemedy + "\n\n")
 }
@@ -3703,6 +3712,8 @@ func BlockedChangesData(plan *apitypes.PlanResponse) []BlockedChangeData {
 			Steps:       bc.Steps,
 			Shards:      bc.Shards,
 			TotalShards: bc.TotalShards,
+			Statement:   bc.Statement,
+			Unrefused:   bc.Unrefused,
 		})
 	}
 	return out
@@ -3810,6 +3821,20 @@ func writeDirectChanges(sb *strings.Builder, changes []DirectChangeData, databas
 		writeEngineReasonItem(sb, table, c.Reason)
 	}
 	sb.WriteString("\n" + footer + "\n\n")
+}
+
+// writeBlockedChangeItem lists one blocked change under label. When it is the
+// one refused statement of a table whose other statements no engine refuses,
+// the label names the statement and a line under the causes says the others
+// apply once it is out of the plan.
+func writeBlockedChangeItem(sb *strings.Builder, c BlockedChangeData, label string) {
+	if c.Statement != "" {
+		label = fmt.Sprintf("%s (`%s`)", label, inlineCodeStatement(c.Statement))
+	}
+	writeEngineReasonItem(sb, label, c.Reason)
+	if c.Unrefused > 0 {
+		fmt.Fprintf(sb, "  - %s\n", presentation.BlockedChangeOthersUnrefused(inlineCode(c.Table), c.Unrefused))
+	}
 }
 
 // writeEngineReasonItem keeps one cause in the established one-line shape and

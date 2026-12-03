@@ -1,5 +1,7 @@
 package presentation
 
+import "fmt"
+
 // BlockedChangesHeading heads the CLI plan's and apply's list of changes an
 // engine refuses to run.
 const BlockedChangesHeading = "Cannot apply"
@@ -22,3 +24,13 @@ const RollbackBlockedChangesRemedy = "A rollback will fail on these statements. 
 // own and this line only says to act on it. An apply refusal ends with it
 // alone, since the refusal has already said the apply will not run.
 const BlockedChangesFix = "Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help."
+
+// BlockedChangeOthersUnrefused follows a refused statement of table whose
+// other n planned statements no engine refuses, so the reader does not take
+// the whole table for refused. table is formatted for the surface.
+func BlockedChangeOthersUnrefused(table string, n int) string {
+	if n == 1 {
+		return fmt.Sprintf("The other statement on %s is not refused: it applies once this one is out of the plan.", table)
+	}
+	return fmt.Sprintf("The other %d statements on %s are not refused: they apply once this one is out of the plan.", n, table)
+}

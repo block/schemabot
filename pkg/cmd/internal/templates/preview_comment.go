@@ -72,6 +72,7 @@ func previewCommentAllOutput() {
 		{"PLAN COMMENT (RELATED GUIDANCE)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRelatedGuidance()) }},
 		{"PLAN COMMENT (ENGINE-BLOCKED CHANGE)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanBlocked()) }},
 		{"PLAN COMMENT (ENGINE-BLOCKED CHANGE, TWO CAUSES)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanBlockedPostgres()) }},
+		{"PLAN COMMENT (ONE REFUSED STATEMENT AMONG OTHERS)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanBlockedOneOfSeveral()) }},
 		{"PLAN COMMENT (DIRECT-EXECUTION CHANGE)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanDirect()) }},
 		{"PLAN COMMENT (EXISTING COPY DISCARDED)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanCopyDiscarded()) }},
 		{"PLAN COMMENT (EXISTING COPY DISCARDED, APPLYING)", func() {
@@ -248,6 +249,7 @@ func previewCommentPlanAllOutput() {
 		{"MYSQL PLAN (RELATED GUIDANCE)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRelatedGuidance()) }},
 		{"MYSQL PLAN (ENGINE-BLOCKED CHANGE)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanBlocked()) }},
 		{"POSTGRES PLAN (ENGINE-BLOCKED CHANGE, TWO CAUSES)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanBlockedPostgres()) }},
+		{"POSTGRES PLAN (ONE REFUSED STATEMENT AMONG OTHERS)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanBlockedOneOfSeveral()) }},
 		{"MYSQL PLAN (DIRECT-EXECUTION CHANGE)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanDirect()) }},
 		{"MYSQL PLAN (UNSAFE CHANGE)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanUnsafe()) }},
 		{"MYSQL PLAN (MANY UNSAFE CHANGES)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanManyUnsafeChanges()) }},

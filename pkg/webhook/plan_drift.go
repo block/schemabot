@@ -500,7 +500,9 @@ func sameModeVerdict(a, b templates.BlockedChangeData) bool {
 		a.Table == b.Table &&
 		a.Reason == b.Reason &&
 		max(a.Steps, 1) == max(b.Steps, 1) &&
-		slices.Equal(a.Shards, b.Shards)
+		slices.Equal(a.Shards, b.Shards) &&
+		a.Statement == b.Statement &&
+		a.Unrefused == b.Unrefused
 }
 
 // bareModeTable is the disclosure's table without the namespace qualifier its
