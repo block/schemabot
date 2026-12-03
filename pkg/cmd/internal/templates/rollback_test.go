@@ -135,11 +135,11 @@ func TestWriteRejectedRollbackLabels(t *testing.T) {
 		},
 	}
 	output := ansi.Strip(captureStdout(t, func() { WriteRejectedRollbackLabels(plan) }))
-	assert.Equal(t, "⚠️  PostgreSQL can't remove the label 'happy' on app.mood, so a PR that undoes this apply can't remove it either.\n\n", output)
+	assert.Equal(t, "⚠️  A PR that undoes this apply can't drop the label 'happy' from the existing type app.mood, since PostgreSQL can't remove an enum label.\n\n", output)
 
 	plan.RollbackKeeps = append(plan.RollbackKeeps, &apitypes.RollbackKeptChange{Namespace: "app", Name: "mood", Label: "'sad'"})
 	output = ansi.Strip(captureStdout(t, func() { WriteRejectedRollbackLabels(plan) }))
-	assert.Equal(t, "⚠️  PostgreSQL can't remove an enum label, so a PR that undoes this apply can't remove these either:\n\n"+
+	assert.Equal(t, "⚠️  A PR that undoes this apply can't drop these labels from their existing types, since PostgreSQL can't remove an enum label:\n\n"+
 		"  - the label 'happy' on app.mood\n"+
 		"  - the label 'sad' on app.mood\n\n", output)
 

@@ -680,7 +680,7 @@ func TestRenderRollbackPlanCommentNamesWhatTheRollbackKeeps(t *testing.T) {
 // PR removes it depends on what it changes.
 func TestRenderBlockedChangesRollbackRejectedNamesTheLabelNoPRRemoves(t *testing.T) {
 	rendered := PreviewCommentRollbackBlockedRejectedKeptLabel()
-	label := "\n⚠️ PostgreSQL can't remove the label `'on_hold'` on `app.order_status`, so a PR that undoes this apply can't remove it either.\n"
+	label := "\n⚠️ A PR that undoes this apply can't drop the label `'on_hold'` from the existing type `app.order_status`, since PostgreSQL can't remove an enum label.\n"
 	require.Contains(t, rendered, label)
 	assert.True(t, strings.HasSuffix(rendered, label), "the label follows the fix")
 	assert.NotContains(t, rendered, "does not undo", "a rollback that does not run lists nothing it leaves in place")
@@ -696,7 +696,7 @@ func TestRenderBlockedChangesRollbackRejectedNamesTheLabelNoPRRemoves(t *testing
 		LeftAlone: []*apitypes.RollbackLeftTable{{Namespace: "testapp", Name: "orders"}},
 	}
 	rejected := RenderBlockedChangesRollbackRejected(data)
-	assert.Contains(t, rejected, "\n⚠️ PostgreSQL can't remove an enum label, so a PR that undoes this apply can't remove these either:\n\n"+
+	assert.Contains(t, rejected, "\n⚠️ A PR that undoes this apply can't drop these labels from their existing types, since PostgreSQL can't remove an enum label:\n\n"+
 		"- the label `'meh'` on `app.mood`\n"+
 		"- the label `'happy'` on `app.mood`\n")
 	assert.NotContains(t, rejected, "testapp.orders", "a rollback that does not run names no tables it leaves alone")

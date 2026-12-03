@@ -29,16 +29,17 @@ func RollbackKeptLabelItem(label, typeName string) string {
 
 // RejectedRollbackKeptLabel follows a rejected rollback whose apply added
 // one enum label. The rejection sends the operator to a PR that undoes the
-// apply, and that PR cannot remove the label either. label and typeName
-// arrive marked up for the surface.
+// apply, and that PR cannot drop the label from the existing type either; only
+// a separately planned replacement of the type can leave it out. label and
+// typeName arrive marked up for the surface.
 func RejectedRollbackKeptLabel(label, typeName string) string {
-	return fmt.Sprintf("PostgreSQL can't remove %s, so a PR that undoes this apply can't remove it either.", RollbackKeptLabel(label, typeName))
+	return fmt.Sprintf("A PR that undoes this apply can't drop the label %s from the existing type %s, since PostgreSQL can't remove an enum label.", label, typeName)
 }
 
 // RejectedRollbackKeptLabels heads the enum labels a rejected rollback's
-// apply added, when there are several: a PR that undoes the apply cannot
-// remove them either.
-const RejectedRollbackKeptLabels = "PostgreSQL can't remove an enum label, so a PR that undoes this apply can't remove these either:"
+// apply added, when there are several: a PR that undoes the apply cannot drop
+// them from their existing types either.
+const RejectedRollbackKeptLabels = "A PR that undoes this apply can't drop these labels from their existing types, since PostgreSQL can't remove an enum label:"
 
 // RollbackKeptType names a type an apply created that a rollback of it
 // keeps. typeName arrives marked up for the surface.

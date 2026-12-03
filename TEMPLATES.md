@@ -9125,7 +9125,7 @@ ALTER TABLE app.metrics ALTER COLUMN value TYPE int;
 
 SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply, open a PR that changes the schema back with that fix made, or contact your SchemaBot operators for help.
 
-⚠️ PostgreSQL can't remove the label `'on_hold'` on `app.order_status`, so a PR that undoes this apply can't remove it either.
+⚠️ A PR that undoes this apply can't drop the label `'on_hold'` from the existing type `app.order_status`, since PostgreSQL can't remove an enum label.
 
 </details>
 
