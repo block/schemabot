@@ -1081,8 +1081,28 @@ func PreviewCommentPlanNoChangesEnumLabelKept() string {
 		DatabaseType: "postgres",
 		LintViolations: []LintViolationData{{
 			Table:      "order_status",
-			LinterName: "enum_label_kept",
+			LinterName: presentation.LinterEnumLabelKept,
 			Message:    `PostgreSQL cannot drop an enum label, so label 'paid' stays on enum type "public"."order_status", and rows can still hold it. Remove it from any code that still writes it`,
+		}},
+	})
+}
+
+// PreviewCommentPlanNoChangesInvalidIndexUndeclared renders a PostgreSQL plan
+// with nothing to run whose table carries an invalid index no schema file
+// declares: the old copy a cancelled REINDEX CONCURRENTLY left, which every
+// write still updates.
+func PreviewCommentPlanNoChangesInvalidIndexUndeclared() string {
+	return RenderPlanComment(PlanCommentData{
+		Database: "testapp", SchemaName: "app", Environment: "staging",
+		HeadSHA: previewHeadSHA, Repository: previewRepository, RequestedBy: previewRequestedBy,
+		DatabaseType: "postgres",
+		LintViolations: []LintViolationData{{
+			Table:      "orders",
+			LinterName: presentation.LinterInvalidIndexUndeclared,
+			Message: "Invalid index `public.orders_status_idx_ccold` is not in any schema file, so this plan leaves it in place. " +
+				"It is a copy a cancelled REINDEX CONCURRENTLY of `public.orders_status_idx` left behind. " +
+				"Every write to the table still updates it. " +
+				"It only duplicates that index, so drop it with DROP INDEX CONCURRENTLY public.orders_status_idx_ccold.",
 		}},
 	})
 }

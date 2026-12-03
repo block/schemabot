@@ -616,6 +616,24 @@ schemabot apply -e staging
 </details>
 
 <details>
+<summary><a name="postgres-plan-no-changes-undeclared-invalid-index"></a><strong>Postgres Plan (No Changes, Undeclared Invalid Index)</strong></summary>
+
+
+## Schema Change Plan — Staging
+
+**Database**: `testapp` | **Type**: `PostgreSQL`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+✅ **No schema changes detected**
+
+💡 **Lint Warnings**: 1 advisory finding
+1. `orders`: Invalid index `public.orders_status_idx_ccold` is not in any schema file, so this plan leaves it in place. It is a copy a cancelled REINDEX CONCURRENTLY of `public.orders_status_idx` left behind. Every write to the table still updates it. It only duplicates that index, so drop it with DROP INDEX CONCURRENTLY public.orders_status_idx_ccold.
+
+
+</details>
+
+<details>
 <summary><a name="postgres-plan-no-rollback"></a><strong>Postgres Plan (No Rollback)</strong></summary>
 
 

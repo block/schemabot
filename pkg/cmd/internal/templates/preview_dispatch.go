@@ -142,6 +142,8 @@ func PreviewCLIOutput(previewType PreviewType) {
 		fmt.Print(webhooktemplates.PreviewCommentPlanUnmanagedSchema())
 	case PreviewCommentPlanExemptTables:
 		fmt.Print(webhooktemplates.PreviewCommentPlanExemptTables())
+	case PreviewCommentPlanInvalidIndexUndeclared:
+		fmt.Print(webhooktemplates.PreviewCommentPlanNoChangesInvalidIndexUndeclared())
 	case PreviewCommentPlanEnumLabelKept:
 		fmt.Print(webhooktemplates.PreviewCommentPlanNoChangesEnumLabelKept())
 	case PreviewCommentPlanRollbackBlockers:
