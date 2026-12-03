@@ -76,6 +76,13 @@ resource "random_password" "database" {
   special = false
 }
 
+# Names the final snapshot. Each server gets its own, so deleting a second
+# server with the same name never collides with the first one's snapshot.
+resource "random_id" "final_snapshot" {
+  count       = local.db == null ? 0 : 1
+  byte_length = 4
+}
+
 resource "aws_db_subnet_group" "database" {
   count      = local.db == null ? 0 : 1
   name       = var.name
@@ -136,7 +143,7 @@ resource "aws_db_instance" "database" {
   deletion_protection       = local.db.deletion_protection
   copy_tags_to_snapshot     = true
   skip_final_snapshot       = !local.db.final_snapshot
-  final_snapshot_identifier = local.db.final_snapshot ? "${var.name}-final" : null
+  final_snapshot_identifier = local.db.final_snapshot ? "${var.name}-final-${random_id.final_snapshot[0].hex}" : null
   apply_immediately         = true
 }
 
