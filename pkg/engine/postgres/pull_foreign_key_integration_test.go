@@ -5,7 +5,6 @@ package postgres
 import (
 	"testing"
 
-	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -180,22 +179,30 @@ func TestEnginePullSchemaKeepsANotValidForeignKeyNotValid(t *testing.T) {
 	assert.Empty(t, result.Changes, "the pulled files match the live tables")
 }
 
-// A schema file cannot declare row-level security and a foreign key together
-// yet, so a table with both is refused, and with it the pull, rather than
-// written without one of them.
-func TestEnginePullSchemaRefusesRowSecurityWithAForeignKey(t *testing.T) {
-	eng, _ := pullForeignKeyTarget(t, "pull_row_security_fk_test", `
+// A table with row-level security and a foreign key pulls into one file that
+// holds both, and planning the pulled files against the live tables finds
+// nothing to change.
+func TestEnginePullSchemaWritesRowSecurityWithAForeignKey(t *testing.T) {
+	eng, credentials := pullForeignKeyTarget(t, "pull_row_security_fk_test", `
 		CREATE TABLE public.users (id bigint PRIMARY KEY);
 		CREATE TABLE public.orders (id bigint PRIMARY KEY, user_id bigint REFERENCES public.users (id));
 		ALTER TABLE public.orders ENABLE ROW LEVEL SECURITY;
 		CREATE POLICY orders_all ON public.orders USING (true)`)
 
 	response, err := eng.PullSchema(t.Context(), &ternv1.PullSchemaRequest{})
+	require.NoError(t, err)
+	orders := response.Namespaces["public"].GetTables()["orders"]
+	assert.Contains(t, orders, `CONSTRAINT "orders_user_id_fkey" FOREIGN KEY (user_id) REFERENCES users(id)`)
+	assert.Contains(t, orders, "ENABLE ROW LEVEL SECURITY")
+	assert.Contains(t, orders, `CREATE POLICY "orders_all"`)
 
-	require.ErrorIs(t, err, statement.ErrRowSecurityForeignKey)
-	assert.Nil(t, response)
-	assert.Contains(t, err.Error(), `schema "public" table "orders": render`)
-	assert.NotContains(t, err.Error(), `table "users"`, "only the referencing table is refused")
+	result, err := New().Plan(t.Context(), &engine.PlanRequest{
+		Database:    "pull_row_security_fk_test",
+		SchemaFiles: pulledSchemaFiles(response),
+		Credentials: credentials,
+	})
+	require.NoError(t, err)
+	assert.Empty(t, result.Changes, "the pulled files match the live tables")
 }
 
 // A plan's rollback baseline carries each table's foreign keys, so a

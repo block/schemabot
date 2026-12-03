@@ -487,6 +487,30 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 				if err != nil {
 					return nil, fmt.Errorf("plan PostgreSQL schema in %q/%q: resolve table %q against extension schemas %v: %w", namespace, filename, file.Table(), extensions, err)
 				}
+				if refusal := newTables.rowSecurityReferrerRefusal(rowSecurity.TableDefinition()); refusal != nil {
+					slog.Info("PostgreSQL plan refuses a file with row security whose foreign key references a table this change creates; planning the other files to list every refusal",
+						"database", req.Database, "namespace", namespace, "file", filename, "table", rowSecurity.Table(), "error", refusal)
+					if refusal := plannerRefusal(namespace, filename, refusal); !problems.add(file.Table(), refusal) {
+						return nil, refusal
+					}
+					desiredTables[file.Table()] = true
+					continue
+				}
+				// The file's foreign keys reach other schemas under the same
+				// rule as a file without row security.
+				fkReach, err := reach.read(ctx)
+				if err != nil {
+					return nil, fmt.Errorf("plan PostgreSQL schema in %q/%q: %w", namespace, filename, err)
+				}
+				if err := fkReach.refuseUnreachable(namespace, rowSecurity.TableDefinition()); err != nil {
+					unreachable := fmt.Errorf("plan PostgreSQL table %q: %w%s", rowSecurity.Table(), err, referencedTableRemedy(err))
+					if refusal := plannerRefusal(namespace, filename, unreachable); !problems.add(file.Table(), refusal) {
+						return nil, refusal
+					}
+					desiredTables[file.Table()] = true
+					continue
+				}
+				rowSecurity = rowSecurity.WithForeignKeySchemas(fkReach.schemas()...)
 				// A file whose row security matches the live table plans its
 				// table definition like any other file, below. A row security
 				// delta, or a table that does not exist yet, is one reviewed
@@ -523,6 +547,9 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 						continue
 					}
 					if err := recordExtensionSchemas(rlsChanges, extensions); err != nil {
+						return nil, fmt.Errorf("plan PostgreSQL schema in %q/%q: %w", namespace, filename, err)
+					}
+					if err := recordForeignKeySchemas(rlsChanges, rowSecurity.ForeignKeySchemas()); err != nil {
 						return nil, fmt.Errorf("plan PostgreSQL schema in %q/%q: %w", namespace, filename, err)
 					}
 					ownerWarnings, err := rowSecurityCreateOwnerWarnings(ctx, pool, req.Database, namespace, rowSecurity.Table(), rlsChanges, tableOwner)

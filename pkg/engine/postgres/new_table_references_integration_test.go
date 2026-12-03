@@ -128,8 +128,9 @@ func TestEngineAddsAKeyFromAnExistingTableToANewOne(t *testing.T) {
 }
 
 // Row security keeps a foreign key and the new table it references out of one
-// change. A file that declares row security cannot declare a foreign key, so
-// a key from it to a new table is refused as the file is read. A new table
+// change. A file that declares row security is planned against the tables the
+// target already holds, so a key from it to a new table is refused naming the
+// table to apply first. A new table
 // that references a new table with row security is refused naming the table
 // to apply first, since that table is created in a change of its own.
 func TestEnginePlanRefusesAKeyRowSecurityKeepsFromItsNewTable(t *testing.T) {
@@ -145,8 +146,9 @@ func TestEnginePlanRefusesAKeyRowSecurityKeepsFromItsNewTable(t *testing.T) {
   ALTER TABLE public.documents ENABLE ROW LEVEL SECURITY;
   CREATE POLICY readers ON public.documents FOR SELECT USING (id = 1);`, files)
 		require.Error(t, err)
-		assert.True(t, engine.IsPlanRefused(err))
-		assert.Contains(t, err.Error(), "public/documents.sql: SchemaBot doesn't manage row security on a table that declares a foreign key yet.")
+		assert.True(t, engine.IsPlanRefused(err), "the refusal must be typed: %v", err)
+		assert.Contains(t, err.Error(), "`documents` declares row security and references `folders`, which this change creates. Apply `folders` first, then `documents`.")
+		assert.NotContains(t, err.Error(), "add a schema file")
 	})
 
 	t.Run("referenced table declares row security", func(t *testing.T) {
