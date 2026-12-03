@@ -1646,8 +1646,9 @@ func (s *Service) storedStopCommand(ctx context.Context, apply *storage.Apply) (
 func (s *Service) stopApply(ctx context.Context, client tern.Client, apply *storage.Apply, ternApplyID, caller string) (*apitypes.StopResponse, int, error) {
 	// A finished schema change has nothing to stop on any engine, so that is
 	// the answer, rather than an engine's reason it could not pause one that
-	// is running.
-	if state.IsTerminalApplyState(apply.State) {
+	// is running. A stopped apply is not finished: a stop still withdraws a
+	// start queued behind it (CO-4), so only the settled states answer here.
+	if state.IsState(apply.State, state.SettledApplyStates...) {
 		s.logger.Info("operator: refused a stop because the apply already finished",
 			append(apply.LogAttrs(), "requested_by", caller)...)
 		err := alreadyFinishedConflict(apply.State, "stop")
