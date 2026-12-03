@@ -280,7 +280,8 @@ func isTerminalStatus(label string) bool {
 // applyRejections are headlines of SchemaBot's replies that refuse an apply
 // command before it reaches the engine, so no apply can be running for it.
 // The tests render each one from its template. A generic "Apply Failed" reply
-// is left out: SchemaBot can post it after the engine accepted the apply.
+// is left out: SchemaBot can post it after the engine accepted the apply. A
+// "Plan Failed" reply to an apply means its plan failed, so nothing started.
 // "Not Registered" covers both the one-database and many-database headlines.
 var applyRejections = []string{
 	"Apply Blocked",
@@ -298,6 +299,7 @@ var applyRejections = []string{
 	"No Schema Files Changed",
 	"Invalid Environment",
 	"Missing Argument",
+	"Plan Failed",
 }
 
 func isApplyRejection(body string) bool {

@@ -506,3 +506,30 @@ func registerBaseFreshnessRef(t *testing.T, mux *http.ServeMux) {
 		}))
 	})
 }
+
+// An apply plans before it runs anything, so a plan the target refuses answers
+// the way the plan command does: headed as a plan failure, not an apply
+// failure, since nothing was applied. The answer is the command's, so the
+// apply is not retried.
+func TestApplyCommandCorePlanFailureIsHeadedAsAPlanFailure(t *testing.T) {
+	cfg := actorAuthTestConfig(false, func(cfg *api.ServerConfig) {
+		db := cfg.Databases["orders"]
+		db.Environments["staging"] = api.EnvironmentConfig{Deployment: "remote", Target: "orders-target"}
+		cfg.Databases["orders"] = db
+		cfg.TernDeployments = api.TernConfig{"remote": {"staging": "remote:9090"}}
+	})
+	store := &lockStoreStorage{locks: &actorAuthLockStore{}}
+	h, mux, comments := newApplyGateContractHandlerWithConfig(t, cfg, store)
+	registerCheckStatusRESTHandlers(mux, nil)
+	registerCurrentBaseSchema(t, mux)
+	remote := &flakyPlanTernClient{failPlans: 100, planErr: grpcstatus.Error(grpccodes.InvalidArgument, "functions in index expression must be marked IMMUTABLE")}
+	h.service = api.New(store, cfg, map[string]tern.Client{"remote/staging": remote}, testLogger())
+
+	retry, err := h.applyCommandCore(t.Context(), "octocat/hello-world", 1, "staging", "", 12345, "hubot", CommandResult{Action: action.Apply})
+
+	require.NoError(t, err)
+	assert.False(t, retry, "the plan failure is the command's answer")
+	body := requireComment(t, comments, "plan failure comment")
+	assert.Contains(t, body, "Plan Failed")
+	assert.NotContains(t, body, "Apply Failed")
+}

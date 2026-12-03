@@ -387,7 +387,10 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 			}
 			return true, fmt.Errorf("apply command plan %s#%d: %w", repo, pr, err)
 		}
-		h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy, userFacingError(err))
+		// The apply plans first, so a plan it cannot produce answers as the
+		// plan command would: headed as a plan failure, with every schema
+		// file problem listed. Nothing was applied.
+		h.postPlanCommandError(repo, pr, installationID, environment, requestedBy, schemaResult.Type, err)
 		// Failures other than remote-deployment unavailability are treated
 		// as deterministic: the posted error is the command's answer. Some
 		// of them are not truly deterministic (planning runs against a live
