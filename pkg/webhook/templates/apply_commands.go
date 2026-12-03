@@ -837,6 +837,36 @@ func RenderApplyBlockedByPriorEnv(database, environment, priorEnv, status, actio
 	return offerSupportChannel(sb.String())
 }
 
+// RenderApplyBlockedByPriorCheck links to the authoritative check when its remedy is unknown.
+func RenderApplyBlockedByPriorCheck(database, environment, priorEnv, checkURL string) string {
+	var sb strings.Builder
+	writeEnvironmentTitle(&sb, glyph.Refused+" Apply Blocked", environment)
+	fmt.Fprintf(&sb, "**%s database requested**: %s\n\n", capitalizeFirst(environment), inlineCode(database))
+	fmt.Fprintf(&sb, "The %s check is blocking this apply. [Open the %s check](%s) for details.\n", priorEnv, priorEnv, checkURL)
+	return offerSupportChannel(sb.String())
+}
+
+// RenderPendingPriorDatabases names the requested database and the earlier environment's blockers.
+func RenderPendingPriorDatabases(database, environment, priorEnv, tenant string, pending []string) string {
+	var sb strings.Builder
+	writeEnvironmentTitle(&sb, glyph.Refused+" Apply Blocked", environment)
+	fmt.Fprintf(&sb, "**%s database requested**: %s\n\n", capitalizeFirst(environment), inlineCode(database))
+	command := func(name string) string {
+		return AppendTenantFlag(fmt.Sprintf("schemabot apply -e %s -d %s", priorEnv, name), tenant)
+	}
+	if len(pending) == 1 {
+		fmt.Fprintf(&sb, "**%s database with pending schema changes**: `%s`\n\n", capitalizeFirst(priorEnv), pending[0])
+		fmt.Fprintf(&sb, "Apply `%s` in %s before retrying the %s apply.\n\n```\n%s\n```\n", pending[0], priorEnv, environment, command(pending[0]))
+	} else {
+		fmt.Fprintf(&sb, "**%d %s databases have pending schema changes.** Apply each in %s before retrying the %s apply.\n\n", len(pending), priorEnv, priorEnv, environment)
+		fmt.Fprintf(&sb, "| %s database | Apply command |\n|---|---|\n", capitalizeFirst(priorEnv))
+		for _, name := range pending {
+			fmt.Fprintf(&sb, "| `%s` | `%s` |\n", name, command(name))
+		}
+	}
+	return offerSupportChannel(sb.String())
+}
+
 // BlockingCheck represents a PR check that is blocking apply, either because
 // it completed without passing or because it is still running. State holds the
 // GitHub-reported conclusion (e.g. "failure", "timed_out", "cancelled") for

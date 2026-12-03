@@ -339,6 +339,10 @@ func PreviewCLIOutput(previewType PreviewType) {
 		fmt.Print(webhooktemplates.PreviewCommentBaseSchemaFreshnessRejected())
 	case PreviewCommentBlockedByPriorEnv:
 		fmt.Print(webhooktemplates.PreviewCommentApplyBlockedByPriorEnv())
+	case PreviewCommentPendingPriorTenant:
+		fmt.Print(webhooktemplates.PreviewCommentPendingPriorTenant())
+	case PreviewCommentBlockedByPriorCheck:
+		fmt.Print(webhooktemplates.PreviewCommentBlockedByPriorCheck())
 	case PreviewCommentBlockedByPriorFailed:
 		fmt.Print(webhooktemplates.PreviewCommentApplyBlockedByPriorEnvFailed())
 	case PreviewCommentBlockedByPriorInProg:

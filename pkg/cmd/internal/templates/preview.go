@@ -225,6 +225,8 @@ const (
 	PreviewCommentApplyActive           PreviewType = "comment_apply_active"                 // Apply already in progress
 	PreviewCommentApplyNoLock           PreviewType = "comment_apply_no_lock"                // No lock found
 	PreviewCommentBaseSchemaStale       PreviewType = "comment_base_schema_stale"            // Base schema changed after PR divergence
+	PreviewCommentPendingPriorTenant    PreviewType = "comment_pending_prior_tenant"         // One verified pending tenant database
+	PreviewCommentBlockedByPriorCheck   PreviewType = "comment_blocked_prior_check"          // Link to the blocking check
 	PreviewCommentBlockedByPriorEnv     PreviewType = "comment_blocked_prior_env"            // Blocked by staging (pending)
 	PreviewCommentBlockedByPriorFailed  PreviewType = "comment_blocked_prior_env_failed"     // Blocked by staging (failed)
 	PreviewCommentBlockedByPriorInProg  PreviewType = "comment_blocked_prior_env_inprogress" // Blocked by staging (in progress)

@@ -3057,3 +3057,15 @@ func TestRenderApplyStatusComment_ShardedPhaseBarSpansEveryShard(t *testing.T) {
 	assert.Contains(t, out, "  - ◉ `-40`: checksumming 25.00% · 250 / 1,000 rows verified\n", "%s", out)
 	assert.NotContains(t, out, "Checksumming to verify data")
 }
+
+func TestPriorCheckCommentsQuoteRequestedDatabase(t *testing.T) {
+	const database = "orders` old\n heading"
+	for name, comment := range map[string]string{
+		"pending":    RenderPendingPriorDatabases(database, "production", "qa", "", []string{"orders"}),
+		"check link": RenderApplyBlockedByPriorCheck(database, "production", "qa", "https://example.org/check"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Contains(t, comment, "**Production database requested**: `` orders` old heading ``\n\n")
+		})
+	}
+}
