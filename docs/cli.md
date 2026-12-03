@@ -66,7 +66,7 @@ A runtime that exited with an error reports that error and the generation it end
 
 ```console
 $ schemabot local status
-{"id":"local","generation":"7f3c2a","binary":"","config":"","version":"","pid":0,"state":"stopped","failure":"parse config file: field validate_max_duration not found"}
+{"id":"local","generation":"7f3c2a","binary":"","config":"","version":"","pid":0,"state":"stopped","failure":"parse config: field validate_max_duration not found"}
 ```
 
 An explicit runtime name overrides the profile, including a remote profile:

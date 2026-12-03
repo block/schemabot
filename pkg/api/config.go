@@ -45,7 +45,8 @@ const DefaultGitHubCheckName = "SchemaBot"
 var configIdentifierPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 
 // ServerConfig holds the server-side SchemaBot configuration.
-// This is loaded from a YAML file specified by SCHEMABOT_CONFIG_FILE.
+// It is loaded from the YAML in SCHEMABOT_CONFIG, or from the file named by
+// SCHEMABOT_CONFIG_FILE.
 type ServerConfig struct {
 	// ChangeEvents asynchronously reports selected operation and apply lifecycle events.
 	ChangeEvents    []changeevents.Destination `yaml:"change_events,omitempty"`
@@ -2596,15 +2597,41 @@ func validateTargetNamespaces(what string, namespaces []string) error {
 
 var defaultEnvironmentOrder = []string{"staging", "production"}
 
-// LoadServerConfig loads the server configuration from the file specified
-// by the SCHEMABOT_CONFIG_FILE environment variable.
-func LoadServerConfig() (*ServerConfig, error) {
-	path := os.Getenv("SCHEMABOT_CONFIG_FILE")
-	if path == "" {
-		return nil, fmt.Errorf("SCHEMABOT_CONFIG_FILE environment variable not set")
-	}
+// Environment variables that hand the server its configuration.
+const (
+	// ConfigEnvVar holds the configuration YAML itself, for platforms that
+	// can set environment variables but cannot mount a file.
+	ConfigEnvVar = "SCHEMABOT_CONFIG"
+	// ConfigFileEnvVar holds the path of a configuration file.
+	ConfigFileEnvVar = "SCHEMABOT_CONFIG_FILE"
+)
 
-	return LoadServerConfigFromFile(path)
+// LoadServerConfig loads the server configuration from SCHEMABOT_CONFIG, which
+// holds the YAML itself, or from the file named by SCHEMABOT_CONFIG_FILE.
+// Exactly one must be set: with both, which one is in force would be a guess.
+func LoadServerConfig() (*ServerConfig, error) {
+	inline, inlineSet := os.LookupEnv(ConfigEnvVar)
+	path := os.Getenv(ConfigFileEnvVar)
+	switch {
+	case inlineSet && path != "":
+		return nil, fmt.Errorf("both %s and %s are set; set only one", ConfigEnvVar, ConfigFileEnvVar)
+	case inlineSet:
+		if strings.TrimSpace(inline) == "" {
+			return nil, fmt.Errorf("%s is set but empty", ConfigEnvVar)
+		}
+		config, err := ParseServerConfig([]byte(inline))
+		if err != nil {
+			// The inline config is a secret as a whole, so its error leaves out
+			// every value it quotes.
+			message := "config from " + ConfigEnvVar + ": " + redactConfigValues(err.Error(), []byte(inline))
+			return nil, &configError{message: message, err: err}
+		}
+		return config, nil
+	case path != "":
+		return LoadServerConfigFromFile(path)
+	default:
+		return nil, fmt.Errorf("no server config: set %s to a config file path, or %s to the config YAML", ConfigFileEnvVar, ConfigEnvVar)
+	}
 }
 
 // LoadServerConfigFromFile loads the server configuration from the specified file path.
@@ -2627,7 +2654,7 @@ func ParseServerConfig(data []byte) (*ServerConfig, error) {
 		if key, ok := removedSpiritKey(data); ok {
 			return nil, fmt.Errorf("invalid config: spirit.%s was removed: Spirit now chooses this itself; delete the key from the spirit block: %w", key, err)
 		}
-		return nil, fmt.Errorf("parse config file: %w", err)
+		return nil, fmt.Errorf("parse config: %w", err)
 	}
 
 	var extra any
