@@ -417,9 +417,25 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		// fixed by applying the type first, so the plan lists them all.
 		var typeRefusals []error
 		// setMembers are the new tables that use an enum type this plan
-		// creates. Each is created with the types it uses in one
-		// transaction.
+		// creates or share a foreign key with another new table. Each is
+		// created in one transaction with the types it uses and the new
+		// tables its foreign keys connect it to.
 		var setMembers []newObjectSetMember
+		// newTables are the tables the files declare that the target does
+		// not hold yet. Every table file plans with them listed, so a
+		// foreign key to a table this plan creates plans against its file.
+		newTables, err := readNewTableReferences(ctx, pool, namespace, parsed, extensions)
+		if err != nil {
+			return nil, err
+		}
+		// cycleRefusals are the foreign key cycles among the new tables,
+		// each listed once whichever of its tables found it.
+		var cycleRefusals []error
+		cyclesSeen := map[string]bool{}
+		// referencedCreates are new tables that only tables the target
+		// already holds reference. They are created before every other
+		// table change, so the change that adds a key to one finds it.
+		var referencedCreates []engine.TableChange
 		// declaredTableFiles names the file that declares each table, so an
 		// enum type created under a table's name is refused naming both files.
 		declaredTableFiles := map[string]string{}
@@ -523,9 +539,25 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 					return nil, fmt.Errorf("plan PostgreSQL schema in %q/%q: resolve table %q against extension schemas %v: %w", namespace, filename, file.Table(), extensions, err)
 				}
 				definition = desired
-				report, table, err = planPostgresDefinition(ctx, pool, namespace, desired, reach, nil)
+				report, table, err = planPostgresDefinition(ctx, pool, namespace, desired, reach, nil, newTables.tables)
+				if cycle, ok := errors.AsType[*pgstatement.ForeignKeyCycleError](err); ok {
+					refusal := newTableCycle(cycle)
+					slog.Info("PostgreSQL plan refuses new tables whose foreign keys form a cycle; planning the other files to list every refusal",
+						"database", req.Database, "namespace", namespace, "file", filename, "table", desired.Table(), "cycle", cycle.Tables)
+					if !cyclesSeen[refusal.key()] {
+						cyclesSeen[refusal.key()] = true
+						cycleRefusals = append(cycleRefusals, refusal)
+					}
+					continue
+				}
+				if refusal := newTables.rowSecurityReferenceRefusal(desired, err); refusal != nil {
+					slog.Info("PostgreSQL plan refuses a new table whose foreign key references a new table with row security; planning the other files to list every refusal",
+						"database", req.Database, "namespace", namespace, "file", filename, "table", desired.Table(), "error", err)
+					typeRefusals = append(typeRefusals, refusal)
+					continue
+				}
 				if err != nil {
-					planned, refusal, usedErr := planWithNewEnumTypes(ctx, pool, req.Database, namespace, filename, desired, reach, newEnumTypes)
+					planned, refusal, usedErr := planWithNewEnumTypes(ctx, pool, req.Database, namespace, filename, desired, reach, newEnumTypes, newTables.tables)
 					if usedErr != nil {
 						return nil, usedErr
 					}
@@ -579,7 +611,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 				return nil, fmt.Errorf("plan PostgreSQL table %q in namespace %q: %w", table, namespace, err)
 			}
 			if len(usedTypes) > 0 {
-				member, err := newObjectSetMemberFor(table, changes, usedTypes)
+				member, err := newObjectSetMemberFor(table, changes, usedTypes, newTables.references[table])
 				if err != nil {
 					slog.Info("PostgreSQL plan refuses a table that uses an enum type the same plan creates, because the table does not plan as one create; planning the other files to list every such table",
 						"database", req.Database, "namespace", namespace, "file", filename, "table", table, "enum_types", usedTypes, "reason", err)
@@ -589,16 +621,31 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 				setMembers = append(setMembers, member)
 				continue
 			}
+			if newTables.linked(table) && isGreenfieldTable(report) {
+				member, err := newObjectSetMemberFor(table, changes, nil, newTables.references[table])
+				if err != nil {
+					slog.Info("PostgreSQL plan refuses a new table that shares a foreign key with another new table, because the table does not plan as one create; planning the other files to list every such table",
+						"database", req.Database, "namespace", namespace, "file", filename, "table", table, "references", newTables.references[table], "reason", err)
+					typeRefusals = append(typeRefusals, &newObjectSetRefusal{tables: []string{table}, err: err})
+					continue
+				}
+				setMembers = append(setMembers, member)
+				continue
+			}
+			if newTables.referencedByExisting[table] && isGreenfieldTable(report) {
+				referencedCreates = append(referencedCreates, changes...)
+				continue
+			}
 			schemaChange.TableChanges = append(schemaChange.TableChanges, changes...)
 		}
 		enumChanges, sets, setRefusals, err := newObjectSets(namespace, parser, enumChanges, setMembers)
 		if err != nil {
 			return nil, err
 		}
-		if refusals := slices.Concat(shapeRefusals, typeRefusals, setRefusals); len(refusals) > 0 {
+		if refusals := slices.Concat(shapeRefusals, cycleRefusals, typeRefusals, setRefusals); len(refusals) > 0 {
 			return nil, &engine.PlanRefusedError{Err: errors.Join(refusals...)}
 		}
-		schemaChange.TableChanges = slices.Concat(enumChanges, sets, schemaChange.TableChanges)
+		schemaChange.TableChanges = slices.Concat(enumChanges, sets, referencedCreates, schemaChange.TableChanges)
 		// A table the config withholds that a schema file also declares is a
 		// contradiction: the declaring file would keep managing the table while
 		// the config says to leave it alone.

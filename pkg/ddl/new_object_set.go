@@ -49,10 +49,11 @@ func (s NewObjectSet) TableStatements(table string) []string {
 }
 
 // ReadNewObjectSet reads script as a set of new objects when its first
-// statement is CREATE TYPE, the only statement a set starts with. For any
-// other script it returns isSet false and no error, so a caller never
-// mistakes a single create for a set. A script that starts with CREATE TYPE
-// and is not an admitted set is an error.
+// statement is CREATE TYPE or it creates more than one table, the two shapes
+// only a set takes. For any other script it returns isSet false and no
+// error, so a caller never mistakes a single create for a set. A script of
+// either shape that is not an admitted set is an error. A statement that
+// does not classify leaves the script to the other shapes, which refuse it.
 func ReadNewObjectSet(p StatementParser, script string) (set NewObjectSet, isSet bool, err error) {
 	statements, err := p.Split(script)
 	if err != nil {
@@ -65,7 +66,7 @@ func ReadNewObjectSet(p StatementParser, script string) (set NewObjectSet, isSet
 	if err != nil {
 		return NewObjectSet{}, false, fmt.Errorf("classify the first statement of a DDL script: %w", err)
 	}
-	if first != StatementCreateType {
+	if first != StatementCreateType && !createsSeveralTables(p, statements) {
 		return NewObjectSet{}, false, nil
 	}
 	set, err = ParseNewObjectSet(p, script)
@@ -75,13 +76,26 @@ func ReadNewObjectSet(p StatementParser, script string) (set NewObjectSet, isSet
 	return set, true, nil
 }
 
+// createsSeveralTables reports whether more than one of statements is a
+// CREATE TABLE.
+func createsSeveralTables(p StatementParser, statements []string) bool {
+	tables := 0
+	for _, stmt := range statements {
+		if stmtType, _, err := p.Classify(stmt); err == nil && stmtType == StatementCreateTable {
+			tables++
+		}
+	}
+	return tables > 1
+}
+
 // ParseNewObjectSet splits and classifies a DDL script as a set of new
-// objects: one or more CREATE TYPE ... AS ENUM statements, then one or more
+// objects: zero or more CREATE TYPE ... AS ENUM statements, then one or more
 // CREATE TABLE statements, each followed only by CREATE INDEX statements on
-// that table. A set holds at least one type and at least one table: a set
-// exists to create tables with the enum types they use, so a table with only
-// its indexes is a create set (ParseCreateSet), a type alone is one statement,
-// and tables with no type are separate changes.
+// that table. A set exists to create new objects that need each other in one
+// transaction: tables with the enum types they use, or tables whose foreign
+// keys reference each other. So it holds at least one type and one table, or
+// at least two tables. A table with only its indexes is a create set
+// (ParseCreateSet), and a type alone is one statement.
 //
 // Every statement must qualify its object with the same schema, written the
 // same way, because the set is created in one schema and its names are never
@@ -148,8 +162,8 @@ func ParseNewObjectSet(p StatementParser, script string) (NewObjectSet, error) {
 	if len(set.Tables) == 0 {
 		return NewObjectSet{}, fmt.Errorf("a set of new objects creates at least one table")
 	}
-	if len(set.Types) == 0 {
-		return NewObjectSet{}, fmt.Errorf("a set of new objects creates its enum types first and has none; one table and its indexes is a create set, and tables with no type are separate changes")
+	if len(set.Types) == 0 && len(set.Tables) < 2 {
+		return NewObjectSet{}, fmt.Errorf("a set of new objects creates an enum type or a second table, and this creates one table and no type; one table and its indexes is a create set")
 	}
 	return set, nil
 }

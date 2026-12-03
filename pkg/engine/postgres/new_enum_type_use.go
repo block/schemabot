@@ -40,11 +40,11 @@ func (e *newEnumTypeUseError) Error() string {
 // is needed when the definition plans with every new type but fails without
 // that one. It returns none when the definition plans without the new types,
 // or fails even with them, since the table's own error then names the cause.
-func newEnumTypesUsed(ctx context.Context, pool *pgxpool.Pool, namespace string, definition statement.DesiredSchema, reach *foreignKeyReachReader, newEnumTypes []statement.DesiredEnumType) []string {
+func newEnumTypesUsed(ctx context.Context, pool *pgxpool.Pool, namespace string, definition statement.DesiredSchema, reach *foreignKeyReachReader, newEnumTypes []statement.DesiredEnumType, newTables []statement.DesiredSchema) []string {
 	if len(newEnumTypes) == 0 {
 		return nil
 	}
-	if _, _, err := planPostgresDefinition(ctx, pool, namespace, definition, reach, newEnumTypes); err != nil {
+	if _, _, err := planPostgresDefinition(ctx, pool, namespace, definition, reach, newEnumTypes, newTables); err != nil {
 		slog.Debug("PostgreSQL table fails its plan even with the enum types this plan creates; its own error names the cause",
 			"namespace", namespace, "table", definition.Table(), "error", err)
 		return nil
@@ -54,7 +54,7 @@ func newEnumTypesUsed(ctx context.Context, pool *pgxpool.Pool, namespace string,
 		others := make([]statement.DesiredEnumType, 0, len(newEnumTypes)-1)
 		others = append(others, newEnumTypes[:i]...)
 		others = append(others, newEnumTypes[i+1:]...)
-		if _, _, err := planPostgresDefinition(ctx, pool, namespace, definition, reach, others); err != nil {
+		if _, _, err := planPostgresDefinition(ctx, pool, namespace, definition, reach, others, newTables); err != nil {
 			slog.Debug("PostgreSQL table needs an enum type this plan creates",
 				"namespace", namespace, "table", definition.Table(), "enum_type", candidate.Name(), "error", err)
 			used = append(used, candidate.Name())
@@ -67,7 +67,7 @@ func newEnumTypesUsed(ctx context.Context, pool *pgxpool.Pool, namespace string,
 // because its table uses an enum type the same plan creates, or nil when the
 // failure has another cause.
 func refuseNewEnumTypeUse(ctx context.Context, pool *pgxpool.Pool, database, namespace, filename string, definition statement.DesiredSchema, reach *foreignKeyReachReader, newEnumTypes []statement.DesiredEnumType) error {
-	used := newEnumTypesUsed(ctx, pool, namespace, definition, reach, newEnumTypes)
+	used := newEnumTypesUsed(ctx, pool, namespace, definition, reach, newEnumTypes, nil)
 	if len(used) == 0 {
 		return nil
 	}
@@ -90,12 +90,12 @@ type plannedWithNewEnumTypes struct {
 // table that already exists is refused instead, naming the types to apply
 // first. It returns neither when the table uses none of the new types, so
 // the caller refuses the file with its own planner error.
-func planWithNewEnumTypes(ctx context.Context, pool *pgxpool.Pool, database, namespace, filename string, definition statement.DesiredSchema, reach *foreignKeyReachReader, newEnumTypes []statement.DesiredEnumType) (*plannedWithNewEnumTypes, error, error) {
-	used := newEnumTypesUsed(ctx, pool, namespace, definition, reach, newEnumTypes)
+func planWithNewEnumTypes(ctx context.Context, pool *pgxpool.Pool, database, namespace, filename string, definition statement.DesiredSchema, reach *foreignKeyReachReader, newEnumTypes []statement.DesiredEnumType, newTables []statement.DesiredSchema) (*plannedWithNewEnumTypes, error, error) {
+	used := newEnumTypesUsed(ctx, pool, namespace, definition, reach, newEnumTypes, newTables)
 	if len(used) == 0 {
 		return nil, nil, nil
 	}
-	report, table, err := planPostgresDefinition(ctx, pool, namespace, definition, reach, newEnumTypes)
+	report, table, err := planPostgresDefinition(ctx, pool, namespace, definition, reach, newEnumTypes, newTables)
 	if err != nil {
 		return nil, nil, fmt.Errorf("plan PostgreSQL table %q in namespace %q with the enum types this plan creates: %w", definition.Table(), namespace, err)
 	}
