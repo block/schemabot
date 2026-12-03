@@ -14,7 +14,6 @@
 package tern
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -655,8 +654,8 @@ func (c *LocalClient) cancelledArtifactTables(apply *storage.Apply, tasks []*sto
 	return byNamespace
 }
 
-// inPlanOrder returns tasks in the order the apply's plan runs them: the order
-// they were stored in, by creation time and then by id. A nil task sorts last.
+// inPlanOrder returns tasks in the order the apply's plan runs them, as
+// storage.CompareTasksInPlanOrder defines it. A nil task sorts last.
 func inPlanOrder(tasks []*storage.Task) []*storage.Task {
 	ordered := slices.Clone(tasks)
 	slices.SortStableFunc(ordered, func(a, b *storage.Task) int {
@@ -668,10 +667,7 @@ func inPlanOrder(tasks []*storage.Task) []*storage.Task {
 		case b == nil:
 			return -1
 		}
-		if c := a.CreatedAt.Compare(b.CreatedAt); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.ID, b.ID)
+		return storage.CompareTasksInPlanOrder(a, b)
 	})
 	return ordered
 }
