@@ -997,7 +997,9 @@ PostgreSQL has for a partitioned index:
    that lock, before dropping, the apply checks that `<name>_new` is still
    valid with the definition it built. If it is not, the old index is kept
    and the apply stops: plan again.
-3. The rename, as on any table.
+3. The rename, as on any table. It also renames each partition index whose
+   name the build derived from `<name>_new`, so the next change to the index
+   can build under those names again.
 
 An index on a table whose plan also drops or changes the type of a column is
 still dropped and built again.

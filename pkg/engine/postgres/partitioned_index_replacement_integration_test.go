@@ -118,3 +118,57 @@ func TestEngineApplyKeepsThePartitionedIndexWhenItsReplacementIsGone(t *testing.
 	assert.Contains(t, definition, "CREATE UNIQUE INDEX events_id_day_uq ON ONLY public.events USING btree (id, day)", "the old index stays")
 	assertPartitionedIndexComplete(t, db, "events_id_day_uq", "events_2025", "events_2026")
 }
+
+// partitionIndexNames returns the names of the partition indexes attached to
+// a partitioned index, in name order.
+func partitionIndexNames(t *testing.T, db *sql.DB, index string) []string {
+	t.Helper()
+	rows, err := db.QueryContext(t.Context(), `
+		SELECT c.relname FROM pg_inherits h JOIN pg_class c ON c.oid = h.inhrelid
+		WHERE h.inhparent = to_regclass($1) ORDER BY c.relname`, "public."+index)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, rows.Close()) }()
+	var names []string
+	for rows.Next() {
+		var name string
+		require.NoError(t, rows.Scan(&name))
+		names = append(names, name)
+	}
+	require.NoError(t, rows.Err())
+	return names
+}
+
+// An operator changes a partitioned table's unique index, applies, and then
+// changes it again. Each replacement builds under the index's temporary name,
+// and its partition indexes take names derived from it. The rename that
+// completes the first replacement renames those partition indexes with the
+// parent, so the second replacement finds the temporary names free, applies,
+// and leaves the second definition on every partition.
+func TestEngineApplyReplacesAPartitionedUniqueIndexTwice(t *testing.T) {
+	dsn, db, req := partitionedUniqueIndexReplacement(t, "partitioned_index_replace_twice_test")
+	eng := New()
+	first, err := eng.Plan(t.Context(), req)
+	require.NoError(t, err)
+	requireExecutableSteps(t, first)
+	for _, progress := range applyPlannedSteps(t, eng, dsn, first) {
+		require.Equal(t, engine.StateCompleted, progress.State, "first replacement: %+v", progress)
+	}
+	for _, name := range partitionIndexNames(t, db, "events_id_day_uq") {
+		assert.NotContains(t, name, "_new", "the rename takes the partition indexes' temporary names with it")
+	}
+
+	req.SchemaFiles["public"].Files["events.sql"] = `CREATE TABLE events (id bigint NOT NULL, day date NOT NULL, kind text) PARTITION BY RANGE (day);
+CREATE UNIQUE INDEX events_id_day_uq ON events (id, day);`
+	second, err := eng.Plan(t.Context(), req)
+	require.NoError(t, err)
+	requireExecutableSteps(t, second)
+	for _, progress := range applyPlannedSteps(t, eng, dsn, second) {
+		require.Equal(t, engine.StateCompleted, progress.State, "second replacement: %+v", progress)
+	}
+
+	assert.Equal(t, "CREATE UNIQUE INDEX events_id_day_uq ON ONLY public.events USING btree (id, day)", indexDefinition(t, db, "events_id_day_uq"))
+	assertPartitionedIndexComplete(t, db, "events_id_day_uq", "events_2025", "events_2026")
+	converged, err := eng.Plan(t.Context(), req)
+	require.NoError(t, err)
+	assert.True(t, converged.NoChanges, "the second replacement must converge the plan: %+v", converged.Changes)
+}

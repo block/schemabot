@@ -162,6 +162,9 @@ type nativeApply struct {
 	// replacement is the plan's record of the index that replaces the one
 	// the statement drops, which the apply checks right before the drop.
 	replacement *schemadiff.IndexReplacement
+	// renames is the plan's record of the index the statement renames, which
+	// the apply checks under the table's lock before the rename.
+	renames *schemadiff.IndexRename
 	// validates is the plan's record of the live NOT VALID constraint the
 	// statement validates, which the apply checks under the validation's
 	// lock before validating it.
@@ -477,6 +480,10 @@ func validateOptimisticShape(req *engine.ApplyRequest, tc engine.TableChange) (n
 			return nativeApply{}, err
 		}
 		change.indexDrop, err = indexDropForApply(req.Database, change.namespace, tc.Table, statements[0], change.dropped, change.replacement != nil)
+		if err != nil {
+			return nativeApply{}, err
+		}
+		change.renames, err = indexRenameForApply(req.Database, tc, statements[0])
 		if err != nil {
 			return nativeApply{}, err
 		}
@@ -2908,9 +2915,22 @@ func executeOptimistic(ctx context.Context, conn targetConn, change nativeApply,
 		// takes pg-sprite's index rename: under the table's lock it checks
 		// that the name still resolves to a plain index of this table, and
 		// after the rename it confirms the renamed relation is that index.
-		if err := executor.ExecuteIndexRenameWithProgress(ctx, pool, table, statement, executor.Budget{
-			LockTimeout: optimisticLockTimeout, StatementTimeout: optimisticStatementLimit,
-		}, executor.DefaultRetryPolicy(), tracker); err != nil {
+		// A rename the plan recorded also checks that the index still has
+		// the planned definition, and renames with a partitioned index the
+		// partition indexes whose names derive from its old name, so the
+		// next replacement of the index can build under those names again.
+		budget := executor.Budget{LockTimeout: optimisticLockTimeout, StatementTimeout: optimisticStatementLimit}
+		if change.renames != nil {
+			if err := executor.ExecutePlannedIndexRenameWithProgress(ctx, pool, table, statement, budget,
+				executor.DefaultRetryPolicy(), *change.renames, tracker); err != nil {
+				return fmt.Errorf("rename reviewed index %q on PostgreSQL table %q: %w", change.renames.Index, change.table, err)
+			}
+			return nil
+		}
+		logger.Debug("PostgreSQL index rename has no planned record; renaming without the definition check",
+			"database", change.database, "namespace", change.namespace, "table", change.table)
+		if err := executor.ExecuteIndexRenameWithProgress(ctx, pool, table, statement, budget,
+			executor.DefaultRetryPolicy(), tracker); err != nil {
 			return fmt.Errorf("rename index on PostgreSQL table %q: %w", change.table, err)
 		}
 		return nil

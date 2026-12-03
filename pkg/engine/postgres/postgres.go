@@ -822,7 +822,11 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser) ([]engine.Ta
 			if err != nil {
 				return nil, nil, nil, fmt.Errorf("record the replacement index for table %q: %w", report.Table, err)
 			}
-			metadata = mergeStepMetadata(metadata, validationMetadata, adoptionMetadata, replacementMetadata)
+			renameMetadata, err := stepRenameMetadata(statement, sql)
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("record the renamed index for table %q: %w", report.Table, err)
+			}
+			metadata = mergeStepMetadata(metadata, validationMetadata, adoptionMetadata, replacementMetadata, renameMetadata)
 			if unrecordedDrop && stepMode == "" {
 				stepMode = engine.ExecutionModeBlocked
 				stepReason = fmt.Sprintf("statement for table %s drops an object the planner did not record, so the apply cannot check that it is still the object this plan reviewed; make the change outside SchemaBot", quoteName(table))
