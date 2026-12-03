@@ -1795,6 +1795,11 @@ func executionContractVerdict(execution planner.Execution, table string) (stepVe
 			mode:   engine.ExecutionModeBlocked,
 			reason: onlineAttachReason(table),
 		}, false
+	case planner.ExecutionUnfinishedPartitionedIndexDrop:
+		return stepVerdict{
+			mode:   engine.ExecutionModeBlocked,
+			reason: unfinishedPartitionedIndexDropReason(table),
+		}, false
 	default:
 		return stepVerdict{
 			mode:         engine.ExecutionModeBlocked,
@@ -1828,6 +1833,16 @@ func partitionedKeyBuildReason(table string) string {
 // new table and build its indexes while reads and writes on it wait.
 func onlineAttachReason(table string) string {
 	return fmt.Sprintf("statement for table %s attaches a partition, which SchemaBot cannot yet do without blocking reads and writes on the new partition while PostgreSQL scans it and builds its indexes; attach the partition outside SchemaBot, then re-plan", quoteName(table))
+}
+
+// unfinishedPartitionedIndexDropReason is the sentence for dropping the
+// invalid index a partitioned index build left behind when it did not finish.
+// Only the engine's drop proves no build is still running on the table or any
+// partition before it drops the index, and SchemaBot does not run that drop.
+// Run as written, the DROP INDEX skips that proof and blocks reads and writes
+// on the table and every partition until it finishes.
+func unfinishedPartitionedIndexDropReason(table string) string {
+	return fmt.Sprintf("statement for table %s drops the invalid index an unfinished index build left on a partitioned table, which SchemaBot cannot yet do without blocking reads and writes on the table and every partition; drop the index outside SchemaBot, then re-plan", quoteName(table))
 }
 
 // partitionedForeignKeyBuildReason is the sentence for adding a foreign key
