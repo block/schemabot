@@ -362,7 +362,13 @@ func TestStopOfPostgresApplyIsRefusedBeforeItIsRecorded(t *testing.T) {
 // finished and that there is nothing to stop, as on every engine, not that
 // PostgreSQL can't pause it or that it can be cancelled.
 func TestStopOfFinishedPostgresApplySaysItFinished(t *testing.T) {
-	for _, finished := range []string{state.Apply.Completed, state.Apply.Failed} {
+	cases := []struct{ state, want string }{
+		{state.Apply.Completed, "schema change already completed, so there is nothing to stop"},
+		{state.Apply.Failed, "schema change already failed, so there is nothing to stop"},
+		{state.Apply.Cancelled, "schema change was already cancelled, so there is nothing to stop"},
+	}
+	for _, tc := range cases {
+		finished := tc.state
 		t.Run(finished, func(t *testing.T) {
 			apply := activeTestApply("apply-postgres-done")
 			apply.ID = 1
@@ -376,8 +382,9 @@ func TestStopOfFinishedPostgresApplySaysItFinished(t *testing.T) {
 
 			require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
 			assert.Equal(t, apitypes.ErrCodeAlreadyFinished, resp.ErrorCode)
-			assert.Contains(t, resp.Error, "schema change already "+finished+", so there is nothing to stop")
-			assert.NotContains(t, resp.Error, "cancel")
+			assert.Contains(t, resp.Error, tc.want)
+			assert.NotContains(t, resp.Error, "can be cancelled")
+			assert.NotContains(t, resp.Error, "schemabot cancel")
 			assert.Empty(t, requests.requests, "a refused stop records no control request")
 		})
 	}
