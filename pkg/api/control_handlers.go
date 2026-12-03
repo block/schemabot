@@ -127,9 +127,50 @@ func ControlOperationErrorCode(err error) string {
 }
 
 // rollbackRevertRemedy is the next step for a rollback SchemaBot refuses
-// for good: the way to undo the apply without a rollback.
-func rollbackRevertRemedy(applyIdentifier string) string {
-	return fmt.Sprintf("To undo apply %s, revert its schema files in a new pull request.", applyIdentifier)
+// for good: the way to undo the apply without a rollback. The server does not
+// read the pull request, so for an apply that came from one it names the way
+// for each state the pull request can be in.
+func rollbackRevertRemedy(apply *storage.Apply) string {
+	if apply.Repository == "" || apply.PullRequest <= 0 {
+		return fmt.Sprintf("To undo apply %s, apply schema files without its change.", apply.ApplyIdentifier)
+	}
+	return fmt.Sprintf("To undo apply %s, apply schema files without its change: revert it in its open PR, or in a new PR if it merged; if it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.", apply.ApplyIdentifier)
+}
+
+// RollbackUndoError refuses a rollback for good: the apply cannot be rolled
+// back, and the way to undo its change is to apply schema files without it.
+// Its text is Reason followed by the remedy for every state the apply's pull
+// request can be in. A PR comment reads Reason and names the remedy for the
+// state that pull request is in.
+type RollbackUndoError struct {
+	// Reason says why the apply cannot be rolled back, as one sentence
+	// without its closing period. Cut to fit beside the remedy.
+	Reason string
+	// ApplyID is the apply the remedy undoes.
+	ApplyID string
+	err     error
+}
+
+func (e *RollbackUndoError) Error() string { return e.err.Error() }
+func (e *RollbackUndoError) Unwrap() error { return e.err }
+
+// rollbackUndoConflict refuses a rollback of apply for reason, naming the way
+// to undo the apply without a rollback.
+func rollbackUndoConflict(apply *storage.Apply, reason string) error {
+	return &RollbackUndoError{
+		Reason:  reason,
+		ApplyID: apply.ApplyIdentifier,
+		err:     controlConflictf("%s. %s", reason, rollbackRevertRemedy(apply)),
+	}
+}
+
+// rollbackUndoBudget is the room, in runes, a refusal's reason has once
+// prefix and the undo remedy are set beside it, so the remedy stays whole on
+// every surface. The remedy takes whichever is longer: the server's own
+// wording or the room a PR comment keeps for its wording.
+func rollbackUndoBudget(apply *storage.Apply, prefix string) int {
+	remedy := max(utf8.RuneCountInString(". "+rollbackRevertRemedy(apply)), presentation.RollbackUndoReserve)
+	return presentation.MaxErrorLen - utf8.RuneCountInString(prefix) - remedy
 }
 
 // rollbackNotCapturedConflict refuses a rollback of an apply whose plan could
@@ -139,7 +180,6 @@ func rollbackRevertRemedy(applyIdentifier string) string {
 // The table list is cut to fit the error length a PR comment shows, so the
 // remedy after it is never cut off.
 func rollbackNotCapturedConflict(apply *storage.Apply, plan *storage.Plan) error {
-	remedy := rollbackRevertRemedy(apply.ApplyIdentifier)
 	for _, namespace := range slices.Sorted(maps.Keys(plan.Namespaces)) {
 		data := plan.Namespaces[namespace]
 		if data == nil || data.OriginalFilesCaptured || len(data.RollbackBlockers) == 0 {
@@ -147,11 +187,9 @@ func rollbackNotCapturedConflict(apply *storage.Apply, plan *storage.Plan) error
 		}
 		prefix := fmt.Sprintf("apply %s can't be rolled back: when it was planned, SchemaBot couldn't save the current schema of these tables in namespace %s: ",
 			apply.ApplyIdentifier, namespace)
-		suffix := ". " + remedy
-		budget := presentation.MaxErrorLen - utf8.RuneCountInString(prefix) - utf8.RuneCountInString(suffix)
-		return controlConflictf("%s%s%s", prefix, rollbackBlockerList(data.RollbackBlockers, budget), suffix)
+		return rollbackUndoConflict(apply, prefix+rollbackBlockerList(data.RollbackBlockers, rollbackUndoBudget(apply, prefix)))
 	}
-	return controlConflictf("apply %s cannot be rolled back safely because its source plan has no stored original schema files. %s", apply.ApplyIdentifier, remedy)
+	return rollbackUndoConflict(apply, fmt.Sprintf("apply %s can't be rolled back: its plan didn't save the schema it started from", apply.ApplyIdentifier))
 }
 
 // rollbackBlockerList names a namespace's rollback blockers with why, as many
@@ -295,7 +333,7 @@ func (s *Service) ValidateRollbackSourceApply(ctx context.Context, req RollbackS
 		return apply, nil, fmt.Errorf("load source plan %d for rollback apply %s: %w", apply.PlanID, apply.ApplyIdentifier, err)
 	}
 	if plan == nil {
-		return apply, nil, terminalControlf("source plan %d not found for rollback apply %s. %s", apply.PlanID, apply.ApplyIdentifier, rollbackRevertRemedy(apply.ApplyIdentifier))
+		return apply, nil, terminalControlf("source plan %d not found for rollback apply %s. %s", apply.PlanID, apply.ApplyIdentifier, rollbackRevertRemedy(apply))
 	}
 	if !plan.HasOriginalFilesCapture() {
 		return apply, plan, rollbackNotCapturedConflict(apply, plan)
@@ -306,7 +344,7 @@ func (s *Service) ValidateRollbackSourceApply(ctx context.Context, req RollbackS
 		return apply, plan, err
 	}
 	if latestTask == nil {
-		return apply, plan, controlConflictf("no completed schema change task found for database %s environment %s. %s", apply.Database, apply.Environment, rollbackRevertRemedy(apply.ApplyIdentifier))
+		return apply, plan, rollbackUndoConflict(apply, fmt.Sprintf("no completed schema change task found for database %s environment %s", apply.Database, apply.Environment))
 	}
 	if latestTask.ApplyID != apply.ID {
 		return apply, plan, s.notLatestApplyConflict(ctx, applyStore, apply, latestTask)
@@ -317,7 +355,7 @@ func (s *Service) ValidateRollbackSourceApply(ctx context.Context, req RollbackS
 			return apply, plan, err
 		}
 		if !memberOfRound {
-			return apply, plan, terminalControlf("latest schema change task for database %s points to plan %d, but apply %s points to plan %d. %s", apply.Database, latestTask.PlanID, apply.ApplyIdentifier, apply.PlanID, rollbackRevertRemedy(apply.ApplyIdentifier))
+			return apply, plan, terminalControlf("latest schema change task for database %s points to plan %d, but apply %s points to plan %d. %s", apply.Database, latestTask.PlanID, apply.ApplyIdentifier, apply.PlanID, rollbackRevertRemedy(apply))
 		}
 		s.logger.Debug("rollback source task ran a member plan of the apply's review round",
 			append(apply.LogAttrs(), "task_id", latestTask.TaskIdentifier, "task_plan_id", latestTask.PlanID)...)
@@ -333,7 +371,6 @@ func (s *Service) ValidateRollbackSourceApply(ctx context.Context, req RollbackS
 // change it undid. A failure to load the latest apply is logged and the
 // refusal leaves it unnamed rather than failing the request.
 func (s *Service) notLatestApplyConflict(ctx context.Context, applyStore storage.ApplyStore, apply *storage.Apply, latestTask *storage.Task) error {
-	undo := fmt.Sprintf("To undo apply %s, revert its schema files in a new pull request.", apply.ApplyIdentifier)
 	latest, err := applyStore.Get(ctx, latestTask.ApplyID)
 	if err != nil {
 		s.logger.Warn("failed to load the latest apply to name it in a rollback refusal",
@@ -344,15 +381,15 @@ func (s *Service) notLatestApplyConflict(ctx context.Context, applyStore storage
 			append(apply.LogAttrs(), "latest_task_id", latestTask.TaskIdentifier)...)
 	}
 	if latest == nil {
-		return controlConflictf("apply %s can't be rolled back: a later schema change completed on %s in %s, and only the latest one can be rolled back. %s",
-			apply.ApplyIdentifier, apply.Database, apply.Environment, undo)
+		return rollbackUndoConflict(apply, fmt.Sprintf("apply %s can't be rolled back: a later schema change completed on %s in %s, and only the latest one can be rolled back",
+			apply.ApplyIdentifier, apply.Database, apply.Environment))
 	}
 	if latest.IsRollback() {
-		return controlConflictf("apply %s can't be rolled back: only the latest schema change on %s in %s can be, and that is apply %s%s, a rollback; rolling it back redoes the change it undid. %s",
-			apply.ApplyIdentifier, apply.Database, apply.Environment, latest.ApplyIdentifier, applyPullRequestRef(latest), undo)
+		return rollbackUndoConflict(apply, fmt.Sprintf("apply %s can't be rolled back: only the latest schema change on %s in %s can be, and that is apply %s%s, a rollback; rolling it back redoes the change it undid",
+			apply.ApplyIdentifier, apply.Database, apply.Environment, latest.ApplyIdentifier, applyPullRequestRef(latest)))
 	}
-	return controlConflictf("apply %s can't be rolled back: only the latest schema change on %s in %s can be, and that is apply %s%s. %s",
-		apply.ApplyIdentifier, apply.Database, apply.Environment, latest.ApplyIdentifier, applyPullRequestRef(latest), undo)
+	return rollbackUndoConflict(apply, fmt.Sprintf("apply %s can't be rolled back: only the latest schema change on %s in %s can be, and that is apply %s%s",
+		apply.ApplyIdentifier, apply.Database, apply.Environment, latest.ApplyIdentifier, applyPullRequestRef(latest)))
 }
 
 // applyPullRequestRef names the pull request an apply came from, as
@@ -380,14 +417,12 @@ func taskPlanIsMemberOfRound(ctx context.Context, planStore storage.PlanStore, t
 	return primary.PlanIdentifier != "" && taskPlan.PrimaryPlanIdentifier == primary.PlanIdentifier, nil
 }
 
+// validateRollbackSourceScope refuses a rollback of an apply outside the
+// request's environment, repository, or pull request, and then one of an
+// apply that has not completed. The scope comes first, so a refusal names the
+// pull request or environment the apply belongs to before any next step that
+// only its own pull request can take.
 func validateRollbackSourceScope(req RollbackSourceRequest, apply *storage.Apply) error {
-	if !state.IsState(apply.State, state.Apply.Completed) {
-		next := "Run the rollback again after it completes."
-		if state.IsTerminalApplyState(apply.State) {
-			next = rollbackRevertRemedy(apply.ApplyIdentifier)
-		}
-		return controlConflictf("apply %s is %s; rollback requires a completed apply. %s", apply.ApplyIdentifier, apply.State, next)
-	}
 	if apply.Environment != req.Environment {
 		return controlHTTPErrorf(http.StatusBadRequest,
 			"apply %q belongs to environment %q, not %q. Roll it back in environment %q.", apply.ApplyIdentifier, apply.Environment, req.Environment, apply.Environment)
@@ -398,6 +433,12 @@ func validateRollbackSourceScope(req RollbackSourceRequest, apply *storage.Apply
 		}
 		if req.PullRequest <= 0 {
 			return controlHTTPErrorf(http.StatusBadRequest, "pull_request is required")
+		}
+	}
+	if req.Repository != "" || req.PullRequest > 0 {
+		if apply.Repository == "" || apply.PullRequest <= 0 {
+			return controlHTTPErrorf(http.StatusBadRequest,
+				"apply %q came from the CLI, not a pull request. Roll it back from the CLI.", apply.ApplyIdentifier)
 		}
 	}
 	if req.Repository != "" {
@@ -412,7 +453,36 @@ func validateRollbackSourceScope(req RollbackSourceRequest, apply *storage.Apply
 				"apply %q belongs to PR #%d, not #%d. Roll it back from PR #%d.", apply.ApplyIdentifier, apply.PullRequest, req.PullRequest, apply.PullRequest)
 		}
 	}
+	if !state.IsState(apply.State, state.Apply.Completed) {
+		return rollbackIncompleteRefusal(apply)
+	}
 	return nil
+}
+
+// rollbackIncompleteRefusal refuses a rollback of an apply that has not
+// completed, with the next step its state calls for: the operation that moves
+// a held apply on, the way to undo one that ended without completing, or that
+// a reverted apply has nothing left to undo.
+func rollbackIncompleteRefusal(apply *storage.Apply) error {
+	id := apply.ApplyIdentifier
+	switch {
+	case state.IsState(apply.State, state.Apply.Reverted):
+		return controlConflictf("apply %s was reverted, so its change is already undone and there is nothing to roll back.", id)
+	case state.IsState(apply.State, state.Apply.Stopped):
+		return controlConflictf("apply %s is stopped and still holds the database; rollback requires a completed apply. Start it and run the rollback again once it completes, or cancel it.", id)
+	case state.IsState(apply.State, state.Apply.WaitingForCutover):
+		return controlConflictf("apply %s is waiting for cutover; rollback requires a completed apply. Cut it over and run the rollback again once it completes, or cancel it.", id)
+	case state.IsState(apply.State, state.Apply.RevertWindow):
+		return controlConflictf("apply %s is in its revert window; rollback requires a completed apply. Revert it to undo its change, or skip the revert and run the rollback again once it completes.", id)
+	case state.IsState(apply.State, state.Apply.Paused):
+		return controlConflictf("apply %s is paused after a failed deployment; rollback requires a completed apply. Release it to continue the remaining deployments and run the rollback again once it completes, or stop it.", id)
+	case state.IsState(apply.State, state.Apply.FailedRetryable):
+		return controlConflictf("apply %s is waiting for a retry; rollback requires a completed apply. Retry it and run the rollback again once it completes, or cancel it.", id)
+	case state.IsTerminalApplyState(apply.State):
+		return rollbackUndoConflict(apply, fmt.Sprintf("apply %s is %s; rollback requires a completed apply", id, apply.State))
+	default:
+		return controlConflictf("apply %s is %s; rollback requires a completed apply. Run the rollback again after it completes.", id, apply.State)
+	}
 }
 
 func latestCompletedTaskForRollback(ctx context.Context, store storage.TaskStore, database, dbType, environment string) (*storage.Task, error) {

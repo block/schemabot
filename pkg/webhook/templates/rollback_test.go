@@ -4,9 +4,11 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/glyph"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -791,4 +793,18 @@ func TestRenderRollbackBlockedMergedPR(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Each way to undo an apply fits in the room a rollback refusal keeps for it
+// beside its details, so a long list of tables never cuts the next step off.
+// An unknown PR state names none, so the server's wording stands.
+func TestRollbackUndoRemedyFitsTheRoomTheRefusalKeeps(t *testing.T) {
+	const applyID = "apply-8f3c2a1b9d7e4f60a1b2"
+	for _, pr := range []PRState{PRStateOpen, PRStateMerged, PRStateClosed} {
+		remedy := RollbackUndoRemedy(applyID, pr)
+		require.NotEmpty(t, remedy)
+		assert.Contains(t, remedy, "To undo apply "+applyID)
+		assert.LessOrEqual(t, utf8.RuneCountInString(". "+remedy), presentation.RollbackUndoReserve, remedy)
+	}
+	assert.Empty(t, RollbackUndoRemedy(applyID, PRStateUnknown))
 }

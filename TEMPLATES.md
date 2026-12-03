@@ -9411,7 +9411,7 @@ Nothing else to roll back: every table the apply changed already matches its sta
 **Database**: `testapp`
 **Environment**: `staging`
 
-Apply apply_8c2f4e1a can&#39;t be rolled back: only the latest schema change on testapp in staging can be, and that is apply apply_3b7d9e2f (block/schemabot#42). To undo apply apply_8c2f4e1a, revert its schema files in a new pull request.
+Apply apply_8c2f4e1a can&#39;t be rolled back: only the latest schema change on testapp in staging can be, and that is apply apply_3b7d9e2f (block/schemabot#42). To undo apply apply_8c2f4e1a, open a PR that reverts the change in the schema files, and apply it there.
 </details>
 
 <details>

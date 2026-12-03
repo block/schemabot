@@ -4326,14 +4326,15 @@ func PreviewCommentRollbackNothingElse() string {
 }
 
 // PreviewCommentRollbackNotLatestApply renders the reply to a rollback of an
-// apply a later schema change superseded: the refusal names the later apply
-// and the one way to undo this one.
+// apply a later schema change superseded, on the merged PR the apply came
+// from: the refusal names the later apply and the way to undo this one.
 func PreviewCommentRollbackNotLatestApply() string {
 	return RenderRollbackRejected(RollbackRejectedData{
 		ApplyID:     "apply_8c2f4e1a",
 		Database:    "testapp",
 		Environment: "staging",
-		Reason:      "apply apply_8c2f4e1a can't be rolled back: only the latest schema change on testapp in staging can be, and that is apply apply_3b7d9e2f (block/schemabot#42). To undo apply apply_8c2f4e1a, revert its schema files in a new pull request.",
+		Reason: "apply apply_8c2f4e1a can't be rolled back: only the latest schema change on testapp in staging can be, and that is apply apply_3b7d9e2f (block/schemabot#42). " +
+			RollbackUndoRemedy("apply_8c2f4e1a", PRStateMerged),
 	})
 }
 
