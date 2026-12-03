@@ -96,12 +96,19 @@ func TestWatchIdleKeepsARuntimeWithLiveWork(t *testing.T) {
 			var working atomic.Bool
 			working.Store(true)
 			var checks atomic.Int64
+			// workSeenAt is the clock reading of the latest check that found
+			// work, so the test can wait for one made after it moves the clock.
+			var workSeenAt atomic.Int64
 			live := func(context.Context) (liveWork, error) {
 				checks.Add(1)
 				if working.Load() {
+					workSeenAt.Store(clock.Now().UnixNano())
 					return work, nil
 				}
 				return liveWork{}, nil
+			}
+			sawWorkSince := func(at time.Time) func() bool {
+				return func() bool { return workSeenAt.Load() >= at.UnixNano() }
 			}
 			clock.Advance(idleTestTimeout)
 			idle := watchIdle(t.Context(), gate, live, idleTestTimeout, idleTestInterval, discardLogger())
@@ -110,7 +117,7 @@ func TestWatchIdleKeepsARuntimeWithLiveWork(t *testing.T) {
 			assert.False(t, isClosed(idle), "live work keeps the runtime up")
 
 			clock.Advance(2 * idleTestTimeout)
-			require.Eventually(t, func() bool { return checks.Load() >= 6 }, idleTestDeadline, idleTestInterval)
+			require.Eventually(t, sawWorkSince(clock.Now()), idleTestDeadline, idleTestInterval)
 			assert.False(t, isClosed(idle), "work that outlasts the idle timeout keeps the runtime up")
 
 			working.Store(false)

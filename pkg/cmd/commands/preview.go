@@ -22,10 +22,17 @@ func (cmd *PreviewCmd) Run(g *Globals) error {
 	// The rendered timestamps and the clock that durations are measured
 	// against read the same instant, so a preview never shows a comment
 	// updated before the apply it describes started.
+	// The clocks stay pinned only while the preview renders, so nothing that
+	// runs after it in the same process sees a stopped clock.
 	previewNow := time.Date(2026, 3, 15, 14, 30, 0, 0, time.UTC)
+	prevTimestamp, prevNow := webhooktemplates.TimestampFunc, webhooktemplates.NowFunc
 	webhooktemplates.TimestampFunc = func() string { return previewNow.Format("2006-01-02 15:04:05 UTC") }
 	webhooktemplates.NowFunc = func() time.Time { return previewNow }
-	templates.SetPreviewMode()
+	restoreTemplates := templates.SetPreviewMode()
+	defer func() {
+		webhooktemplates.TimestampFunc, webhooktemplates.NowFunc = prevTimestamp, prevNow
+		restoreTemplates()
+	}()
 
 	if cmd.Type == "" {
 		printPreviewUsage()
