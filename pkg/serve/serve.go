@@ -1989,6 +1989,14 @@ func buildServerAuthorizer(ctx context.Context, cfg *api.ServerConfig, logger *s
 // admits its members to the write tier, with per-database enforcement in the
 // handlers.
 func buildAuthorizer(ctx context.Context, cfg api.AuthConfig, adminGroups, operatorGroups []string, logger *slog.Logger) (auth.Authorizer, error) {
+	// Embedders can pass a config that never went through the config
+	// loader's validation. Validate it here, before choosing an
+	// authenticator, so a rule the loader enforces, such as tokens listed
+	// under another auth type, also holds for them rather than leaving the
+	// API to a type that ignores the tokens.
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid auth config: %w", err)
+	}
 	switch cfg.Type {
 	case "", "none":
 		logger.Info("API authentication disabled — all requests allowed; write operations will be logged and counted so unauthenticated mutating traffic stays visible")
@@ -2049,11 +2057,6 @@ func buildAuthorizer(ctx context.Context, cfg api.AuthConfig, adminGroups, opera
 		logger.Info("forward-auth authentication enabled")
 		return authz, nil
 	case "token":
-		// Embedders can pass a config that never went through Validate, and an
-		// access level the validator would refuse must not reach the tokens.
-		if err := cfg.Validate(); err != nil {
-			return nil, fmt.Errorf("invalid token auth config: %w", err)
-		}
 		return buildTokenAuthorizer(ctx, cfg.Tokens, logger)
 	default:
 		return nil, fmt.Errorf("auth type %q is not yet supported", cfg.Type)

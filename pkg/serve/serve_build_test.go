@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -232,6 +233,22 @@ func TestTokenAuthRefusesUnvalidatedAccessLevel(t *testing.T) {
 	_, err := buildServerAuthorizer(t.Context(), cfg, slog.New(slog.DiscardHandler))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `access "READ"`)
+}
+
+// An embedder that passes the server a token list under any auth type other
+// than token, including none at all, gets a startup error instead of a server
+// whose tokens are ignored and whose API is left to that type's rules.
+func TestTokensUnderAnotherAuthTypeStopStartup(t *testing.T) {
+	t.Setenv("SCHEMABOT_TEST_TOKEN", strings.Repeat("t", 40))
+	tokens := []api.APITokenConfig{{Name: "laptop", Token: "env:SCHEMABOT_TEST_TOKEN", Access: "write"}}
+	for _, authType := range []string{"", "none", "oidc", "forward_auth"} {
+		t.Run("type "+strconv.Quote(authType), func(t *testing.T) {
+			cfg := &api.ServerConfig{Auth: api.AuthConfig{Type: authType, Tokens: tokens}}
+			_, err := buildServerAuthorizer(t.Context(), cfg, slog.New(slog.DiscardHandler))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "auth.tokens is set but auth.type is "+strconv.Quote(authType))
+		})
+	}
 }
 
 // A token whose secret reference does not resolve stops startup, so a missing
