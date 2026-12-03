@@ -2186,14 +2186,16 @@ func TestExecutionVerdictForManyViewsKeepsTheRecipeWithinTheClamp(t *testing.T) 
 	assert.Equal(t, `statement for table "orders" is refused: it changes the type of a column that 8 views and 2 materialized views read; outside SchemaBot, in one transaction:`, cause.Headline)
 	require.Len(t, cause.Steps, 4)
 	assert.Greater(t, len(engine.BlockedCauses(got.reason)[0]), presentation.MaxBlockedCauseLen, "the drop order alone outgrows the clamp")
-	assert.True(t, strings.HasPrefix(cause.Steps[0], `Drop the views in this order: "reporting"."order_rollup_by_region_00", then `), cause.Steps[0])
+	assert.True(t, strings.HasPrefix(cause.Steps[0], "Drop the views, each one only after every view that reads it. The order is too long to show in full, so list which views read which before you drop or recreate anything. It begins: "+`"reporting"."order_rollup_by_region_00", then `), cause.Steps[0])
 	assert.Equal(t, 1, strings.Count(cause.Steps[0], `"reporting"."order_rollup_by_region_00"`), "each view is named once")
 	assert.Equal(t, "Change the column.", cause.Steps[1])
 	assert.Contains(t, cause.Steps[2], `restoring the views' grants, comments, owners, `+"options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults"+`, and the materialized views' grants, comments, owners, options, and indexes.`)
 	assert.Equal(t, "Commit, then plan again. The table's reads and writes wait until the commit, through the materialized views' queries.", cause.Steps[3])
 }
 
-// A drop order long enough to be clamped costs the operator only the order.
+// A drop order long enough to be clamped costs the operator only the order,
+// and says before it begins that it is cut, so the operator lists the full
+// dependency order before dropping or recreating anything.
 // The one-transaction path drops the other blockers in a step of its own,
 // and the path that moves the readers to a new column keeps the
 // recreation, what to restore, and the materialized views' wait ahead of the
@@ -2224,7 +2226,7 @@ func TestExecutionVerdictClampsOnlyTheDropOrder(t *testing.T) {
 		d.DependentPolicies = []string{`row security policy "owner_only" ON "public"."orders"`}
 		steps := verdictSteps(d)
 		require.Len(t, steps, 5)
-		assert.True(t, strings.HasPrefix(steps[0], "Drop the views in this order: "), steps[0])
+		assert.True(t, strings.HasPrefix(steps[0], "Drop the views, each one only after every view that reads it. The order is too long to show in full, so list which views read which before you drop or recreate anything. It begins: "), steps[0])
 		assert.Equal(t, "Drop the policy.", steps[1])
 		assert.Equal(t, "Change the column.", steps[2])
 	})
@@ -2238,7 +2240,7 @@ func TestExecutionVerdictClampsOnlyTheDropOrder(t *testing.T) {
 		assert.Less(t, len(move), len(strings.Join(order, ", then ")), "the step is clamped")
 		assert.True(t, strings.HasPrefix(move, "Outside SchemaBot, in one transaction, drop the views and recreate them in reverse order reading the new column, restoring the views' grants,"), move)
 		assert.Contains(t, move, "Readers of the materialized views wait while their query runs again before commit.")
-		assert.Contains(t, move, ` Drop them in this order: "reporting"."order_rollup_by_region_00", then `)
+		assert.Contains(t, move, ` Drop each view only after every view that reads it. The order is too long to show in full, so list which views read which before you drop or recreate anything. It begins: "reporting"."order_rollup_by_region_00", then `)
 		assert.Equal(t, "Move the application's reads to the new column.", steps[3])
 	})
 }

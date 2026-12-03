@@ -4,9 +4,12 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/block/pg-sprite/pkg/planner"
+
 	pgstatement "github.com/block/pg-sprite/pkg/statement"
+	"github.com/block/schemabot/pkg/presentation"
 )
 
 // refusalCause is one blocker of a refused statement: what blocks it, and
@@ -121,10 +124,25 @@ func viewsCause(d planner.Decision) (refusalCause, *unrecognizedPlannerVocabular
 // dropViewsStep drops the views that read the column, in the order
 // PostgreSQL accepts when other views read them.
 func dropViewsStep(d planner.Decision) string {
-	if len(d.DependentViewDropOrder) > 0 {
-		return "Drop the views in this order: " + strings.Join(d.DependentViewDropOrder, ", then ") + "."
+	if len(d.DependentViewDropOrder) == 0 {
+		return "Drop " + viewsNoun(d) + "."
 	}
-	return "Drop " + viewsNoun(d) + "."
+	order := strings.Join(d.DependentViewDropOrder, ", then ")
+	if step := "Drop the views in this order: " + order + "."; fitsOneStep(step) {
+		return step
+	}
+	return "Drop the views, each one only after every view that reads it. " + dropOrderCut + order + "."
+}
+
+// dropOrderCut leads a drop order too long for a surface to show in full,
+// which the surface cuts. The reader is told the order shown is incomplete
+// before the cut, so no later step is taken on the part they cannot see.
+const dropOrderCut = "The order is too long to show in full, so list which views read which before you drop or recreate anything. It begins: "
+
+// fitsOneStep reports whether a step is short enough that every surface
+// shows it whole.
+func fitsOneStep(step string) bool {
+	return utf8.RuneCountInString(step) <= presentation.MaxBlockedCauseLen
 }
 
 // recreateViewsStep recreates the views a recipe dropped, restoring what a
@@ -254,8 +272,9 @@ func expandContractWithViewsCause(d planner.Decision) refusalCause {
 		move = append(move, "Change "+listing(others)+" to read the new column.")
 	}
 	them := plural(viewsDropped(d), "it", "them")
-	move = append(move, fmt.Sprintf("Outside SchemaBot, in one transaction, drop %s and recreate %s%s reading the new column, restoring %s.%s%s",
-		viewsNoun(d), them, viewsRecreateOrder(d), viewsRestore(d), materializedViewsWait(d), viewsDropOrderTail(d, them)))
+	recreate := fmt.Sprintf("Outside SchemaBot, in one transaction, drop %s and recreate %s%s reading the new column, restoring %s.%s",
+		viewsNoun(d), them, viewsRecreateOrder(d), viewsRestore(d), materializedViewsWait(d))
+	move = append(move, recreate+viewsDropOrderTail(d, recreate, them))
 	return refusalCause{
 		blocks: fmt.Sprintf("it changes the type of a column that %s %s and rewrites the table, which SchemaBot cannot run yet; move %s to a new column, one change per step:",
 			listing(readers), plural(n, "reads", "read"), plural(n, "its reader", "its readers")),
@@ -272,16 +291,21 @@ func viewsRecreateOrder(d planner.Decision) string {
 	return " in reverse order"
 }
 
-// viewsDropOrderTail ends a step that drops the views with the order to drop
-// them in, when other views read the ones that read the column. The order is
-// a list of every view the drop reaches, so it can run long enough to be
-// clamped; at the end of the step, a clamp cuts only the order and leaves
-// the rest of the step to the operator.
-func viewsDropOrderTail(d planner.Decision, them string) string {
+// viewsDropOrderTail ends step, a step that drops the views, with the order
+// to drop them in, when other views read the ones that read the column. The
+// order is a list of every view the drop reaches, so it can run long enough
+// to be clamped; at the end of the step, a clamp cuts only the order and
+// leaves the rest of the step to the operator, and an order that would be
+// cut says so before it begins.
+func viewsDropOrderTail(d planner.Decision, step, them string) string {
 	if len(d.DependentViewDropOrder) == 0 {
 		return ""
 	}
-	return " Drop " + them + " in this order: " + strings.Join(d.DependentViewDropOrder, ", then ") + "."
+	order := strings.Join(d.DependentViewDropOrder, ", then ")
+	if tail := " Drop " + them + " in this order: " + order + "."; fitsOneStep(step + tail) {
+		return tail
+	}
+	return " Drop each view only after every view that reads it. " + dropOrderCut + order + "."
 }
 
 // retypeWait names what the one-transaction path makes the table's readers
