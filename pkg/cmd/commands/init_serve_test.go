@@ -98,3 +98,16 @@ func TestInitServeNeedsOneSavedApp(t *testing.T) {
 	assert.Zero(t, *runs)
 	assert.NotContains(t, out.String(), "Start SchemaBot now")
 }
+
+// A project whose schema lives somewhere other than schema/ is told to edit a
+// file there, including when the App was saved before this init.
+func TestInitServeNamesTheProjectSchemaDirectory(t *testing.T) {
+	serve, runs := fakeInitServe(nil)
+	g, out := initGitHubWithApp("\n", serve)
+	g.savedApps = func() ([]githubmanifest.Saved, error) {
+		return []githubmanifest.Saved{{App: githubmanifest.App{Slug: "schemabot-ada"}}}, nil
+	}
+	require.NoError(t, g.offerGitHub(t.Context(), "db/schema", "schemabot"))
+	assert.Equal(t, 1, *runs)
+	assert.Contains(t, out.String(), "Open a pull request that edits a file under db/schema/ to see a plan.")
+}

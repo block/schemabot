@@ -315,3 +315,19 @@ func TestServeServesEachHandlerOnItsOwnBoundPort(t *testing.T) {
 		require.FailNowf(t, "run did not stop", "the server did not shut down within %s", runShutdownDeadline)
 	}
 }
+
+// A server told to take any free ports binds the API and metrics on ports the
+// system picks, so a program already holding 8080 or the metrics default
+// cannot stop it, and a port the operator names still wins.
+func TestAnyFreePortsDefersToConfiguredPorts(t *testing.T) {
+	t.Setenv("PORT", "")
+	assert.Equal(t, "8080", apiPort(options{}))
+	assert.Equal(t, "0", apiPort(options{anyFreePorts: true}))
+	t.Setenv("PORT", "18080")
+	assert.Equal(t, "18080", apiPort(options{anyFreePorts: true}), "PORT wins over any free port")
+
+	assert.Equal(t, strconv.Itoa(api.DefaultMetricsPort), (&Server{cfg: &api.ServerConfig{}}).metricsPort())
+	assert.Equal(t, "0", (&Server{cfg: &api.ServerConfig{}, anyFreePorts: true}).metricsPort())
+	assert.Equal(t, "19464", (&Server{cfg: &api.ServerConfig{MetricsPort: 19464}, anyFreePorts: true}).metricsPort(),
+		"metrics_port wins over any free port")
+}

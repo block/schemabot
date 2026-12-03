@@ -72,8 +72,9 @@ type options struct {
 	tunnel *tunnel.Provider
 	// tunnelReady is told the webhook URL once the App points at the tunnel.
 	tunnelReady func(webhookURL string)
-	// port overrides the PORT environment variable for the HTTP API.
-	port string
+	// anyFreePorts serves the API and metrics on any free ports where the
+	// operator configured none.
+	anyFreePorts bool
 }
 
 // WithWebhookTunnelReady calls ready with the public webhook URL once the
@@ -83,10 +84,33 @@ func WithWebhookTunnelReady(ready func(webhookURL string)) Option {
 	return func(o *options) { o.tunnelReady = ready }
 }
 
-// WithPort serves the HTTP API on port instead of the PORT environment
-// variable. "0" picks any free port.
-func WithPort(port string) Option {
-	return func(o *options) { o.port = port }
+// apiPort is the port Run serves the HTTP API on: PORT when it is set, any
+// free port under WithAnyFreePorts, and 8080 otherwise.
+func apiPort(o options) string {
+	if port := os.Getenv("PORT"); port != "" {
+		return port
+	}
+	if o.anyFreePorts {
+		return "0"
+	}
+	return "8080"
+}
+
+// metricsPort is the port the metrics listener binds: metrics_port when it is
+// set, any free port under WithAnyFreePorts, and the default otherwise.
+func (s *Server) metricsPort() string {
+	if s.anyFreePorts && s.cfg.MetricsPort == 0 {
+		return "0"
+	}
+	return strconv.Itoa(s.cfg.MetricsListenPort())
+}
+
+// WithAnyFreePorts serves the HTTP API and metrics on any free ports, chosen
+// when they are bound, unless PORT or metrics_port names one. It is for a
+// server whose API and metrics only processes on the same machine reach, such
+// as one whose webhooks arrive through a tunnel.
+func WithAnyFreePorts() Option {
+	return func(o *options) { o.anyFreePorts = true }
 }
 
 // WithWebhookTunnel serves the webhook endpoint through a tunnel from p, on a
@@ -432,14 +456,11 @@ func logShutdownCause(ctx context.Context, logger *slog.Logger, signalled <-chan
 // all — a library that traps signals out from under its host is a worse defect
 // than the one that would fix.
 func Run(ctx context.Context, cfg *api.ServerConfig, opts ...Option) error {
-	port := getEnv("PORT", "8080")
 	var o options
 	for _, opt := range opts {
 		opt(&o)
 	}
-	if o.port != "" {
-		port = o.port
-	}
+	port := apiPort(o)
 	grpcPort := os.Getenv("GRPC_PORT")
 
 	runCtx, signalled, stopWatching := watchForShutdownSignal(ctx)
@@ -562,7 +583,7 @@ func serveUntilShutdown(runCtx context.Context, srv *Server, signalled <-chan os
 	}
 	// Metrics get their own listener so scrapers never traverse the API port
 	// (see ServerConfig.MetricsPort).
-	metricsPort := strconv.Itoa(srv.cfg.MetricsListenPort())
+	metricsPort := srv.metricsPort()
 	metricsListener, err := bind("metrics", metricsPort)
 	if err != nil {
 		return err
@@ -618,13 +639,13 @@ func serveUntilShutdown(runCtx context.Context, srv *Server, signalled <-chan os
 	}
 
 	go func() {
-		srv.logger.Info("starting http server", "port", port)
+		srv.logger.Info("starting http server", "address", httpListener.Addr().String())
 		if err := server.Serve(httpListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- fmt.Errorf("http server: %w", err)
 		}
 	}()
 	go func() {
-		srv.logger.Info("starting metrics server", "port", metricsPort)
+		srv.logger.Info("starting metrics server", "address", metricsListener.Addr().String())
 		if err := metricsServer.Serve(metricsListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- fmt.Errorf("metrics server: %w", err)
 		}
@@ -728,6 +749,8 @@ type Server struct {
 	tunnel *tunnel.Provider
 	// tunnelReady is WithWebhookTunnelReady's callback, or nil.
 	tunnelReady func(webhookURL string)
+	// anyFreePorts is WithAnyFreePorts.
+	anyFreePorts bool
 	// version is the build's SchemaBot version as the logs carry it, which
 	// means it may be the unidentifiable-build sentinel. Storage schema
 	// reports attribute this binary's embedded files to it, and take it
@@ -981,6 +1004,7 @@ func Build(ctx context.Context, cfg *api.ServerConfig, opts ...Option) (*Server,
 		localHosted:     o.localHosted,
 		tunnel:          o.tunnel,
 		tunnelReady:     o.tunnelReady,
+		anyFreePorts:    o.anyFreePorts,
 	}
 
 	if err := srv.registerStorageSchema(svc); err != nil {
@@ -1894,13 +1918,6 @@ func buildMultiAppWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Servic
 		startMergeGateProcessor:        handler.StartMergeGateProcessor,
 		stopMergeGateProcessor:         handler.StopMergeGateProcessor,
 	}, nil
-}
-
-func getEnv(key, defaultValue string) string {
-	if value := os.Getenv(key); value != "" {
-		return value
-	}
-	return defaultValue
 }
 
 // webhookReconcileSynthesisOptions returns the handler option enabling the

@@ -74,7 +74,7 @@ func (g initGitHub) offerGitHub(ctx context.Context, schemaDir, invocation strin
 		if _, err := fmt.Fprintf(g.out, "  GitHub: the App %s is already saved in ~/.schemabot/credentials. To create another, run:\n\n    %s\n\n", saved[0].App.Slug, later); err != nil {
 			return writeErr(err)
 		}
-		return g.offerServeWithOneApp(ctx, saved, invocation)
+		return g.offerServeWithOneApp(ctx, saved, schemaDir, invocation)
 	}
 
 	yes, err := askYesNo(ctx, g.in, g.out, "  Connect GitHub so SchemaBot plans every pull request?\n  This creates a GitHub App in your browser. [Y/n] ")
@@ -100,18 +100,18 @@ func (g initGitHub) offerGitHub(ctx context.Context, schemaDir, invocation strin
 		slog.Warn("could not read the saved GitHub Apps; not offering to start SchemaBot", "error", err)
 		return nil
 	}
-	return g.offerServeWithOneApp(ctx, saved, invocation)
+	return g.offerServeWithOneApp(ctx, saved, schemaDir, invocation)
 }
 
 // offerServeWithOneApp offers to start SchemaBot when exactly one App is
 // saved: serve uses a saved App on its own only then, and with several it
 // would need the user to name one in its config first.
-func (g initGitHub) offerServeWithOneApp(ctx context.Context, saved []githubmanifest.Saved, invocation string) error {
+func (g initGitHub) offerServeWithOneApp(ctx context.Context, saved []githubmanifest.Saved, schemaDir, invocation string) error {
 	if len(saved) != 1 {
 		slog.Debug("not offering to start SchemaBot: serve needs exactly one saved GitHub App to use on its own", "saved_apps", len(saved))
 		return nil
 	}
-	return g.offerServe(ctx, invocation)
+	return g.offerServe(ctx, schemaDir, invocation)
 }
 
 // askYesNo asks prompt and reads one answer, where an empty answer means yes.

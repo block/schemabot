@@ -230,7 +230,7 @@ The server opens a [Cloudflare quick tunnel](https://try.cloudflare.com), which 
 {"level":"INFO","msg":"GitHub App webhook served through a tunnel","webhook_url":"https://gentle-river-lake.trycloudflare.com/webhook"}
 ```
 
-Only `POST /webhook` is reachable through the tunnel; the API and metrics stay on your machine. The address changes on every start, and the server points the App at the new one each time. If the tunnel drops, the server stops; start it again. `--tunnel` comes with the released `schemabot` binary and with `make build`.
+Only `POST /webhook` is reachable through the tunnel. The API and metrics listen on 127.0.0.1, on any free ports unless `PORT` or `metrics_port` names one, so another program on 8080 does not stop the server. The address changes on every start, and the server points the App at the new one each time. If the tunnel drops, the server stops; start it again. `--tunnel` comes with the released `schemabot` binary and with `make build`.
 
 ## 6. Add `schemabot.yaml` Config to Your Repository
 

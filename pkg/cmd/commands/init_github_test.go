@@ -68,14 +68,16 @@ func TestInitGitHubAnswers(t *testing.T) {
 	assert.Empty(t, *connected)
 }
 
-// With an App already saved, init does not offer a second one.
+// With an App already saved, init does not offer a second one. A build with
+// no tunnel points at the one that has it rather than suggest a plain serve,
+// which would put the project's unauthenticated API on every interface.
 func TestInitGitHubAlreadySaved(t *testing.T) {
 	saved := []githubmanifest.Saved{{App: githubmanifest.App{Slug: "schemabot-ada"}}}
 	g, out, connected := fakeInitGitHub("\n", saved, nil)
 	require.NoError(t, g.offerGitHub(t.Context(), "schema", "schemabot"))
 	assert.Empty(t, *connected)
 	assert.Equal(t, "  GitHub: the App schemabot-ada is already saved in ~/.schemabot/credentials. To create another, run:\n\n    schemabot github create-app\n\n"+
-		"  To plan pull requests, run SchemaBot where GitHub can reach its /webhook endpoint:\n\n    SCHEMABOT_CONFIG_FILE=/home/ada/.schemabot/runtimes/local/runtime.yaml schemabot serve\n\n", out.String())
+		"  To plan pull requests, install the released schemabot (brew install block/tap/schemabot),\n  which reaches GitHub through a tunnel, and run:\n\n    SCHEMABOT_CONFIG_FILE=/home/ada/.schemabot/runtimes/local/runtime.yaml schemabot serve --tunnel\n\n", out.String())
 }
 
 // The command printed for later keeps a schema directory create-app would

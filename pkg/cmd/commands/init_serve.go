@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/block/schemabot/pkg/serve"
 	"github.com/block/schemabot/pkg/tunnel"
@@ -45,11 +46,10 @@ func defaultInitServe(runtimeDir string, g *Globals) initServe {
 			}
 		}()
 		return (&ServeCmd{
-			Tunnel:       true,
-			configFile:   s.configFile,
-			logs:         logs,
-			anyFreePorts: true,
-			options:      []serve.Option{serve.WithWebhookTunnelReady(ready)},
+			Tunnel:     true,
+			configFile: s.configFile,
+			logs:       logs,
+			options:    []serve.Option{serve.WithWebhookTunnelReady(ready)},
 		}).Run(ctx, g)
 	}
 	return s
@@ -67,11 +67,14 @@ func (s initServe) command(invocation string, withTunnel bool) string {
 // offerServe asks whether to start SchemaBot for pull requests now, so a user
 // who just connected GitHub sees a plan on a pull request without setting up
 // a server. It runs in the foreground until the user stops it.
-func (g initGitHub) offerServe(ctx context.Context, invocation string) error {
+func (g initGitHub) offerServe(ctx context.Context, schemaDir, invocation string) error {
 	s := g.serve
 	if !s.hasTunnel() {
-		slog.Debug("this build has no webhook tunnel; printing the serve command instead of offering it")
-		_, err := fmt.Fprintf(g.out, "  To plan pull requests, run SchemaBot where GitHub can reach its /webhook endpoint:\n\n    %s\n\n", s.command(invocation, false))
+		// The project's config has no service authentication, so serving it
+		// without a tunnel would put an unauthenticated API on every
+		// interface. Only the tunnel build keeps it on loopback.
+		slog.Debug("this build has no webhook tunnel; pointing at the build that has one instead of offering to start SchemaBot")
+		_, err := fmt.Fprintf(g.out, "  To plan pull requests, install the released schemabot (brew install block/tap/schemabot),\n  which reaches GitHub through a tunnel, and run:\n\n    %s\n\n", s.command(invocation, true))
 		return writeErr(err)
 	}
 	later := s.command(invocation, true)
@@ -91,7 +94,7 @@ func (g initGitHub) offerServe(ctx context.Context, invocation string) error {
 		return writeErr(err)
 	}
 	ready := func(webhookURL string) {
-		if _, err := fmt.Fprintf(g.out, "\n  SchemaBot is planning pull requests. GitHub sends its webhooks to\n  %s\n\n  Open a pull request that edits a file under schema/ to see a plan.\n  Logs: %s\n  Press Ctrl-C to stop.\n\n", webhookURL, s.logFile); err != nil {
+		if _, err := fmt.Fprintf(g.out, "\n  SchemaBot is planning pull requests. GitHub sends its webhooks to\n  %s\n\n  Open a pull request that edits a file under %s to see a plan.\n  Logs: %s\n  Press Ctrl-C to stop.\n\n", webhookURL, schemaDirForPeople(schemaDir), s.logFile); err != nil {
 			slog.Warn("could not print that SchemaBot is ready", "webhook_url", webhookURL, "error", err)
 		}
 	}
@@ -100,4 +103,13 @@ func (g initGitHub) offerServe(ctx context.Context, invocation string) error {
 	}
 	_, err = fmt.Fprintf(g.out, "\n  Stopped. Start it again with:\n\n    %s\n\n", later)
 	return writeErr(err)
+}
+
+// schemaDirForPeople is the project's schema directory as a person reads it in
+// a sentence: create-app's default when none was given, with a trailing slash.
+func schemaDirForPeople(schemaDir string) string {
+	if schemaDir == "" {
+		schemaDir = createAppSchemaDir
+	}
+	return strings.TrimSuffix(filepath.ToSlash(schemaDir), "/") + "/"
 }

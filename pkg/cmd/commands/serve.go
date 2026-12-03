@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"os"
 
 	"github.com/block/schemabot/pkg/api"
@@ -26,9 +25,6 @@ type ServeCmd struct {
 	configFile string
 	// logs receives the server's JSON logs instead of standard output.
 	logs io.Writer
-	// anyFreePorts serves the API and metrics on any free ports instead of
-	// the configured ones, which nothing outside the process needs to know.
-	anyFreePorts bool
 	// options are added to the server's.
 	options []serve.Option
 }
@@ -69,15 +65,11 @@ func (cmd *ServeCmd) Run(ctx context.Context, g *Globals) error {
 		serve.WithBuildInfo(g.Version, g.Commit, g.Date),
 	}
 	if provider != nil {
-		opts = append(opts, serve.WithWebhookTunnel(*provider))
-	}
-	if cmd.anyFreePorts {
-		metricsPort, err := freePort(ctx)
-		if err != nil {
-			return err
-		}
-		serverConfig.MetricsPort = metricsPort
-		opts = append(opts, serve.WithPort("0"))
+		// Behind a tunnel, the API and metrics listen on loopback and only
+		// this machine reaches them, so they take any free ports unless the
+		// operator named some. A port another program holds then cannot stop
+		// the server from starting.
+		opts = append(opts, serve.WithWebhookTunnel(*provider), serve.WithAnyFreePorts())
 	}
 	opts = append(opts, cmd.options...)
 	return serve.Run(ctx, serverConfig, opts...)
@@ -90,23 +82,6 @@ func (cmd *ServeCmd) loadConfig() (*api.ServerConfig, error) {
 		return api.LoadServerConfigFromFile(cmd.configFile)
 	}
 	return api.LoadServerConfig()
-}
-
-// freePort finds a free loopback port. The metrics port is a config value
-// rather than a listener, so it is picked here and bound by the server.
-func freePort(ctx context.Context) (int, error) {
-	l, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, fmt.Errorf("find a free port for metrics: %w", err)
-	}
-	addr, ok := l.Addr().(*net.TCPAddr)
-	if !ok {
-		return 0, errors.Join(fmt.Errorf("listener address %s is not TCP", l.Addr()), l.Close())
-	}
-	if err := l.Close(); err != nil {
-		return 0, fmt.Errorf("release port %d: %w", addr.Port, err)
-	}
-	return addr.Port, nil
 }
 
 // errNoTunnel is the error for --tunnel in a build that ships no tunnel. The
