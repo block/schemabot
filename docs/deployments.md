@@ -261,3 +261,9 @@ Every topology runs the same release:
 A server needs a storage database (MySQL or PostgreSQL), its config file, and a way for
 GitHub's webhooks to reach it. [GitHub App setup](github-app-setup.md#webhook-ingress) covers
 webhook ingress, including forwarding to a laptop.
+
+The API is open by default. With `auth` unset, anyone who can reach the server can read and
+change your databases, and the webhook secret protects only `/webhook`. Before a server is
+reachable from anywhere but your own machine, set up
+[authentication](auth.md#connect-the-cli-and-api), or make only `/webhook` public and keep the
+API on a private network.
