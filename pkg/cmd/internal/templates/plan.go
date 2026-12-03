@@ -682,13 +682,14 @@ func WriteUnmatchedDropTables(entries []string) {
 // WriteRollbackBlockers writes, per namespace, that an apply of the plan
 // cannot be rolled back and which tables are why, as the PR comment does.
 // No-op when every changed namespace's current schema was saved, which is the
-// ordinary case.
-func WriteRollbackBlockers(changes []*apitypes.SchemaChangeResponse) {
+// ordinary case. applies is false when the plan has a change the engine
+// refuses (presentation.RollbackNotCaptured).
+func WriteRollbackBlockers(changes []*apitypes.SchemaChangeResponse, applies bool) {
 	for _, change := range changes {
 		if change == nil || len(change.RollbackBlockers) == 0 {
 			continue
 		}
-		fmt.Println(glyph.Attention + "  " + presentation.RollbackNotCaptured(change.Namespace))
+		fmt.Println(glyph.Attention + "  " + presentation.RollbackNotCaptured(change.Namespace, applies))
 		shown, more := presentation.RollbackBlockersShown(len(change.RollbackBlockers))
 		for _, table := range change.RollbackBlockers[:shown] {
 			fmt.Printf("     - %s: %s\n", table.Table, table.Reason)
