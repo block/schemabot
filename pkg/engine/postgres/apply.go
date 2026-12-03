@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -1158,22 +1159,28 @@ func invalidIndexAdvice(invalidErr *executor.InvalidIndexError, cleanup *ownLeft
 	shown, around := invalidErr, tableInParens
 	if cleanup.partitionIndexGone() {
 		declared := *invalidErr
-		declared.Index = cleanup.declaredIndex
+		declared.Schema, declared.Index = cleanup.declared.schema, cleanup.declared.name
 		shown, around = &declared, tableAsPartition
+		if invalidErr.Schema != cleanup.declared.schema {
+			around.schema = invalidErr.Schema
+		}
 	}
 	names := invalidIndexNames(shown, w.namesTable, around, w.namesRoom(stepClause))
 	return w.causeBefore + names + w.causeAfter, w.lead + w.remedyRest
 }
 
 // partitionIndexGone reports whether the cleanup of a partition's failed
-// build left nothing of the index the build gave that partition: the build
-// unwound what it made, or the engine dropped the leftover or found it gone
+// build left nothing of the index the build gave that partition: the build's
+// unwind removed it, or the engine dropped the leftover or found it gone
 // without stepping over anything it could not drop.
 func (c *ownLeftoverCleanupError) partitionIndexGone() bool {
-	if c == nil || !c.onPartition || c.declaredIndex == "" {
+	if c == nil || !c.onPartition || c.declared.name == "" {
 		return false
 	}
-	return c.unwind != nil || (c.cleaned && len(c.skipped) == 0)
+	if c.unwind != nil {
+		return !slices.Contains(c.unwind.Remaining, pgx.Identifier{c.verdict.Schema, c.verdict.Index}.Sanitize())
+	}
+	return c.cleaned && len(c.skipped) == 0
 }
 
 // invalidIndexWording is the operator-facing prose of one invalid-index
@@ -1570,7 +1577,9 @@ func leftoverStillChecks(build error) string {
 // shows where a name stood. A cut costs the operator little — the server
 // log beside the failure carries the identifiers whole.
 // tableAround is the text either side of the table an index is named with.
-type tableAround struct{ open, close string }
+// tableAround is how an index's table is written after it. schema, when
+// set, qualifies the table, for a partition outside its parent's schema.
+type tableAround struct{ open, close, schema string }
 
 var (
 	// tableInParens follows the index with the table it sits on.
@@ -1584,20 +1593,34 @@ func invalidIndexNames(invalidErr *executor.InvalidIndexError, withTable bool, a
 	const dot = "."
 	openParen, closeParen := around.open, around.close
 	schema, index := quoteName(invalidErr.Schema), quoteName(invalidErr.Index)
+	tableSchema := ""
+	if around.schema != "" {
+		tableSchema = quoteName(around.schema) + dot
+	}
 	table := ""
 	if withTable {
-		table = openParen + quoteName(invalidErr.Table) + closeParen
+		table = openParen + tableSchema + quoteName(invalidErr.Table) + closeParen
 	}
 	if len(schema)+len(dot)+len(index)+len(table) <= room {
 		return schema + dot + index + table
 	}
+	// schemaCut is the room the table's own schema keeps when it is cut.
+	schemaCut := 0
+	if around.schema != "" {
+		schemaCut = quotedCutWidth + len(dot)
+	}
 	reserved := len(dot) + quotedCutWidth
 	if withTable {
-		reserved += len(openParen) + quotedCutWidth + len(closeParen)
+		reserved += len(openParen) + schemaCut + quotedCutWidth + len(closeParen)
 	}
 	index = boundedQuote(invalidErr.Index, room-reserved)
 	if withTable {
-		table = openParen + boundedQuote(invalidErr.Table, room-len(index)-len(dot)-quotedCutWidth-len(openParen)-len(closeParen)) + closeParen
+		tableRoom := room - len(index) - len(dot) - quotedCutWidth - len(openParen) - len(closeParen)
+		name := boundedQuote(invalidErr.Table, tableRoom-schemaCut)
+		if around.schema != "" {
+			tableSchema = boundedQuote(around.schema, tableRoom-len(name)-len(dot)) + dot
+		}
+		table = openParen + tableSchema + name + closeParen
 	}
 	schema = boundedQuote(invalidErr.Schema, room-len(index)-len(dot)-len(table))
 	return schema + dot + index + table
@@ -3514,7 +3537,7 @@ func cleanupPartitionDataFaultIndex(ctx context.Context, pool *pgxpool.Pool, cha
 				"removed", strings.Join(unwind.Removed, ", "))
 		}
 		return &ownLeftoverCleanupError{err: buildErr, verdict: invalidErr, onPartition: invalidErr.Table != "", unwind: unwind,
-			declaredIndex: declaredIndexName(change, logger)}
+			declared: declaredIndexOf(change, logger)}
 	}
 	if !dataFaultLeftPartitionIndex(invalidErr) {
 		return buildErr
@@ -3592,28 +3615,32 @@ func dropOwnLeftoverIndex(ctx context.Context, pool *pgxpool.Pool, change native
 	}
 	outcome := &ownLeftoverCleanupError{err: buildErr, verdict: invalidErr, cleaned: true, dropped: report.Dropped, skipped: report.Skipped, onPartition: partition != ""}
 	if partition != "" {
-		outcome.declaredIndex = declaredIndexName(change, logger)
+		outcome.declared = declaredIndexOf(change, logger)
 	}
 	return outcome
 }
 
-// declaredIndexName returns the index a partitioned build's statement
-// creates, the name the schema file declares, or "" when the statement
+// declaredIndex is a partitioned index as the schema file declares it: in
+// the schema of its parent table, which a partition need not share.
+type declaredIndex struct{ schema, name string }
+
+// declaredIndexOf returns the index a partitioned build's statement creates,
+// the one the schema file declares, or the zero value when the statement
 // cannot be read, in which case the failure names the partition's own index.
-func declaredIndexName(change nativeApply, logger *slog.Logger) string {
+func declaredIndexOf(change nativeApply, logger *slog.Logger) declaredIndex {
 	parser, err := ddl.ParserForDialect(schema.DialectPostgres)
 	if err != nil {
 		logger.Warn("PostgreSQL partitioned index failure will name the partition's index, since no statement parser is available",
 			"namespace", change.namespace, "table", change.table, "error", err)
-		return ""
+		return declaredIndex{}
 	}
 	index, _, _, err := parser.CreateIndex(change.sql)
 	if err != nil {
 		logger.Warn("PostgreSQL partitioned index failure will name the partition's index, since the build statement could not be read",
 			"namespace", change.namespace, "table", change.table, "error", err)
-		return ""
+		return declaredIndex{}
 	}
-	return index
+	return declaredIndex{schema: change.namespace, name: index}
 }
 
 // dataFaultLeftOwnIndex reports whether a build failed on the table's rows
@@ -3637,11 +3664,11 @@ type ownLeftoverCleanupError struct {
 	// table, which the detail names because that partition holds the rows
 	// to correct.
 	onPartition bool
-	// declaredIndex is the partitioned index the schema file declares. Once
+	// declared is the partitioned index the schema file declares. Once
 	// nothing of the partition's own index remains, the detail names this
 	// index and the partition instead of the name the build gave the
 	// partition, which the operator never wrote.
-	declaredIndex string
+	declared declaredIndex
 	// recoveryBound is the bound a caller-owned recovery's own deadline
 	// enforced when that deadline ended the rebuild, and zero otherwise; the
 	// verdict carries no statement budget to say so.

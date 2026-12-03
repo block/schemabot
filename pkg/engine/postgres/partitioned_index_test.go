@@ -319,14 +319,34 @@ func TestBuildPartitionedIndexDropsTheLeftoverAPartitionDataFaultLeft(t *testing
 // named for the operator to drop, since a partition created later inherits
 // what remains on the parent as a valid unique index. The failure names the
 // index the schema file declares and the partition whose rows to correct,
-// not the name the build gave that partition's index.
+// not the name the build gave that partition's index, unless that index is
+// among what remains, since it is then the index the operator drops. A
+// partition outside its parent's schema is named with its own schema, and the
+// declared index with the parent's.
 func TestBuildPartitionedIndexWordsTheUniqueBuildsUnwind(t *testing.T) {
 	fault := &executor.InvalidIndexError{Schema: "public", Index: "users_email_key_p123", Table: "users_2026",
 		Build: &pgconn.PgError{Code: "23505"}, Cleanup: executor.ErrBuildLeftInvalidIndex}
+	archived := *fault
+	archived.Schema = "archive"
 	for name, tc := range map[string]struct {
 		unwind *executor.PartitionedIndexUnwindError
 		detail string
 	}{
+		"the failed partition's index remains": {
+			unwind: &executor.PartitionedIndexUnwindError{Fault: fault,
+				Removed:   []string{`"public"."users_email_key"`},
+				Remaining: []string{`"public"."users_email_key_p123"`},
+				Unwind:    errors.New("lock not granted")},
+			detail: `index "public"."users_email_key_p123" ("users_2026") was not built: rows duplicate its key (23505), ` +
+				`and indexes it made remain, which a partition created later inherits as a valid unique index; ` +
+				`an operator must drop them, named "public"."users_email_key_p123" (see the PostgreSQL invalid-index recovery guidance), then correct the rows and re-run`,
+		},
+		"a partition outside the parent's schema": {
+			unwind: &executor.PartitionedIndexUnwindError{Fault: &archived,
+				Removed: []string{`"public"."users_email_key"`, `"archive"."users_email_key_p123"`}},
+			detail: `index "public"."users_email_key" on partition "archive"."users_2026" was not built: rows duplicate its key (23505), ` +
+				`and the build removed every index it had made, so no partition created later inherits it; correct the rows, then re-run`,
+		},
 		"every index removed": {
 			unwind: &executor.PartitionedIndexUnwindError{Fault: fault,
 				Removed: []string{`"public"."users_email_key"`, `"public"."users_email_key_p123"`}},
