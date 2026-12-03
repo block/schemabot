@@ -159,6 +159,37 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # A release image is published once and never replaced. Deploys verify a
+      # release by its tag and then promote that tag, so a rerun that pushed a
+      # new build under it would run bytes nobody verified under a verified
+      # version. Rerunning a release whose image is already published from this
+      # commit skips the image push and leaves the published image in place.
+      # One published from another commit, or a registry that cannot say, fails
+      # the run.
+      - name: Check whether the release image is already published
+        id: release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if ! revision=$(docker buildx imagetools inspect "$IMAGE" \
+              --format '{{ index (index .Image "linux/amd64").Config.Labels "org.opencontainers.image.revision" }}' 2>&1); then
+            if grep -q ': not found' <<<"$revision"; then
+              echo "$IMAGE is not published yet; publishing it"
+              echo "published=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::error::Cannot tell whether $IMAGE is already published, so it is not pushed: $revision"
+            exit 1
+          fi
+          if [ "$revision" != "$GITHUB_SHA" ]; then
+            echo "::error::$IMAGE is already published from commit $revision, not $GITHUB_SHA. A release image is never replaced: cut a new tag."
+            exit 1
+          fi
+          echo "::notice::$IMAGE is already published from $GITHUB_SHA; skipping the image push so the published image stays in place"
+          echo "published=true" >> "$GITHUB_OUTPUT"
+
       - name: Extract metadata
         uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # docker/metadata-action@v5
         id: meta
@@ -179,6 +210,7 @@ jobs:
           done
 
       - name: Build and push Docker image
+        if: steps.release.outputs.published != 'true'
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # docker/build-push-action@v6
         with:
           context: .
