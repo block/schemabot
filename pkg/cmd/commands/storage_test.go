@@ -9,6 +9,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// unsetConfigEnv unsets both config variables for the test, so a config the
+// shell exports cannot change which source the command reads.
+func unsetConfigEnv(t *testing.T) {
+	t.Helper()
+	for _, name := range []string{"SCHEMABOT_CONFIG", "SCHEMABOT_CONFIG_FILE"} {
+		// t.Setenv records the current value and restores it when the test ends.
+		t.Setenv(name, "")
+		require.NoError(t, os.Unsetenv(name))
+	}
+}
+
 // writeStorageTestConfig writes a minimal valid server config with the given
 // storage section and returns its path.
 func writeStorageTestConfig(t *testing.T, storageSection string) string {
@@ -44,7 +55,7 @@ func TestResolveStorageDSN_DSNAndConfigAreMutuallyExclusive(t *testing.T) {
 }
 
 func TestResolveStorageDSN_NoSourceConfigured(t *testing.T) {
-	t.Setenv("SCHEMABOT_CONFIG_FILE", "")
+	unsetConfigEnv(t)
 	_, _, err := resolveStorageDSN("", "", "the identity sequence resync")
 	require.ErrorContains(t, err, "no storage DSN source")
 }
@@ -68,6 +79,7 @@ storage:
   dialect: postgres
   dsn: postgres://schemabot:test@storage-host:5432/schemabot
 `)
+	unsetConfigEnv(t)
 	t.Setenv("SCHEMABOT_CONFIG_FILE", path)
 	dsn, source, err := resolveStorageDSN("", "", "the identity sequence resync")
 	require.NoError(t, err)
@@ -79,7 +91,7 @@ storage:
 // host that hands the server its config in SCHEMABOT_CONFIG can run them with
 // no file. The source they report never echoes the inline YAML.
 func TestResolveStorageDSN_ConfigFromInlineEnv(t *testing.T) {
-	t.Setenv("SCHEMABOT_CONFIG_FILE", "")
+	unsetConfigEnv(t)
 	config, err := os.ReadFile(writeStorageTestConfig(t, `
 storage:
   dialect: postgres

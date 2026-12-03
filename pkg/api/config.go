@@ -2654,7 +2654,7 @@ func ParseServerConfig(data []byte) (*ServerConfig, error) {
 		if key, ok := removedSpiritKey(data); ok {
 			return nil, fmt.Errorf("invalid config: spirit.%s was removed: Spirit now chooses this itself; delete the key from the spirit block: %w", key, err)
 		}
-		return nil, fmt.Errorf("parse config file: %w", err)
+		return nil, fmt.Errorf("parse config: %w", err)
 	}
 
 	var extra any

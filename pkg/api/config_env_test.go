@@ -68,9 +68,9 @@ func TestLoadServerConfigFromEnvironmentRedactsValues(t *testing.T) {
 		wantKey string
 	}{
 		{
-			name:    "secret as a database type",
-			config:  "storage:\n  dsn: \"env:SCHEMABOT_TEST_STORAGE_DSN\"\ndatabases:\n  shop:\n    type: " + secret + "\n    environments:\n      staging:\n        dsn: \"env:SHOP_DSN\"\n",
-			wantKey: "shop",
+			name:    "secret in place of the databases map",
+			config:  "storage:\n  dsn: \"env:SCHEMABOT_TEST_STORAGE_DSN\"\ndatabases: " + secret + "\n",
+			wantKey: "line 3",
 		},
 		{
 			name:    "secret in a number setting",
@@ -92,6 +92,20 @@ func TestLoadServerConfigFromEnvironmentRedactsValues(t *testing.T) {
 			assert.NotContains(t, err.Error(), secret[:7])
 		})
 	}
+}
+
+// Names such as environments and deployments are not secrets, and an error
+// that leaves them out cannot say what is wrong.
+func TestLoadServerConfigFromEnvironmentKeepsNames(t *testing.T) {
+	const secret = "s3cr3t-distinctive-value"
+	unsetEnv(t, ConfigFileEnvVar)
+	t.Setenv(ConfigEnvVar, "storage:\n  dsn: \"env:SCHEMABOT_TEST_STORAGE_DSN\"\ndatabases:\n  shop:\n    type: mysql\n    environment_order: [staging, production]\n    environments:\n      staging:\n        dsn: \""+secret+"\"\n")
+
+	_, err := LoadServerConfig()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `database "shop" environment_order lists "production"`)
+	assert.NotContains(t, err.Error(), secret)
+	assert.NotContains(t, err.Error(), redactedValue)
 }
 
 // Exactly one config source is in force: with both variables set, which one
