@@ -1172,6 +1172,9 @@ func (h *Handler) processDurableIssueComment(ctx context.Context, event *storage
 	result.RequestedAt = payload.Comment.CreatedAt
 	result.DeliveryID = event.DeliveryID
 	result.SuppressRetryComments = true
+	// Attempts counts this claim, so a count above one means an earlier claim
+	// of this delivery ran first.
+	result.Redrive = event.Attempts > 1
 	// The two drop paths below can swallow a command the user already saw
 	// acknowledged: a config or command-spec change between enqueue and drive
 	// reclassifies a legitimately enqueued row, and the user is left waiting on

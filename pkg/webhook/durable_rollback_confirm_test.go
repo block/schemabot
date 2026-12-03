@@ -226,3 +226,47 @@ func TestDurableIssueCommentDriverAnswersRedrivenRollbackConfirmWithTheStoredApp
 	assert.Contains(t, body, "This rollback plan is already running as apply `apply_rb1`, so nothing new was started.")
 	assert.Empty(t, comments, "the answer must be the only comment: nothing may be dispatched after it")
 }
+
+// The driver tells the core when a claim re-drives a delivery an earlier claim
+// already ran. That earlier attempt stored the rollback apply and was
+// cancelled before it marked the check in_progress or posted the progress
+// comment, so the re-drive takes both steps for the apply that is still
+// running, and still starts nothing new.
+func TestDurableIssueCommentDriverRedriveFinishesTheStartOfARunningRollback(t *testing.T) {
+	event := durableIssueCommentEvent("schemabot rollback-confirm -e staging")
+	event.Attempts = 1 // the FindNext claim increments this to the second attempt
+	store := newScriptedWebhookEventStore(event)
+	plan := durableRollbackConfirmPlan()
+	prior := priorRollbackApply(state.Apply.Running)
+	prior.ID = 31
+	prior.PullRequest = 7
+	checks := &redriveTestCheckStore{}
+	applyComments := &redriveTestApplyCommentStore{}
+	st := &durableWebhookTestStorage{
+		webhookEvents: store,
+		locks:         &rollbackConfirmTestLockStore{locks: []*storage.Lock{durableRollbackConfirmLock()}},
+		applies:       &redriveTestApplyStore{rollbackConfirmTestApplyStore{byPlan: map[int64]*storage.Apply{plan.ID: prior}}},
+		plans:         &rollbackConfirmTestPlanStore{plans: map[string]*storage.Plan{plan.PlanIdentifier: plan}},
+		checks:        checks,
+		applyComments: applyComments,
+	}
+	h, comments := newDurableDriverHarness(t, st, nil, nil)
+
+	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+	select {
+	case <-store.completed:
+	default:
+		require.FailNow(t, "expected the re-driven rollback-confirm to complete its delivery")
+	}
+	require.Empty(t, store.failed)
+	require.Len(t, checks.upserts, 1, "the re-drive marks the check in_progress for the running rollback")
+	assert.Equal(t, prior.ID, checks.upserts[0].ApplyID)
+	assert.Equal(t, checkStatusInProgress, checks.upserts[0].Status)
+	answer := requireComment(t, comments, "already running rollback-confirm answer")
+	assert.Contains(t, answer, "## Rollback Already Running")
+	requireComment(t, comments, "progress comment for the running rollback")
+	assert.Empty(t, comments, "the answer and the progress comment must be the only comments")
+	require.Len(t, applyComments.upserts, 1, "the progress comment is tracked so the observer can edit it")
+	assert.Equal(t, state.Comment.Progress, applyComments.upserts[0].CommentState)
+}
