@@ -1,364 +1,93 @@
-# AWS Deployment
+# SchemaBot on AWS
 
-Deploy SchemaBot to AWS App Runner with GitHub App integration. This guide walks through the full setup from a fresh AWS account to testing `schemabot plan` on a PR.
+One script puts SchemaBot on your AWS account, connected to a GitHub App and a sample database, so a pull request that changes a schema file gets a plan comment.
 
-The easiest way to get started is to clone or fork this repo so you have all the deployment scripts, Terraform configs, and example schema files ready to go.
+```
+aws login                                         browser: AWS sign-in
+deploy/aws/scripts/bootstrap.sh --type postgres   (or mysql)
+  ├─ RDS: one server with the shop sample and SchemaBot's schemabot database
+  ├─ ECS Express Mode: SchemaBot with an HTTPS URL
+  ├─ schemabot github create-app                  browser: Create, then Install
+  │    └─ optional test repository with the shop schema
+  └─ API token saved to the CLI profile aws
+open a pull request on the test repository ─────► plan comment
+```
 
-## What Gets Created
+## What it creates
 
-- **App Runner Service** — SchemaBot API + webhook endpoint
-- **RDS MySQL x3** — Storage + testapp staging/production
-- **Bastion Instance** — For RDS access via SSM (~$3/month)
-- **ECR Repository** — Docker image storage
-- **Secrets Manager** — Database credentials + GitHub App credentials
-- **VPC Endpoint** — For Secrets Manager access
+| Piece | Details |
+|---|---|
+| SchemaBot | The `ghcr.io/block/schemabot` image on ECS Express Mode (ARM, 0.25 vCPU, 512 MiB), behind an HTTPS load balancer it provisions |
+| Database | One RDS `db.t4g.micro` server, MySQL 8.4 or PostgreSQL 17, in the default VPC with no public address |
+| `shop` | The sample database SchemaBot manages: `customers` and `orders`, the same tables `schemabot init --sample` creates. It is registered under the `staging` environment |
+| `schemabot` | SchemaBot's own state, on the same server |
+| Secrets Manager | The server config (passed in as `SCHEMABOT_CONFIG`), the database password, and the API token |
+| GitHub App | Created in your browser by `schemabot github create-app`, with its webhook pointed at the service |
 
-**Approximate cost: ~$35-55/month** when running, $0 when stopped. These estimates may be out of date — check [AWS pricing](https://aws.amazon.com/pricing/) for current rates.
+The API answers only to the token the script generates. `/webhook` and the health checks need none: GitHub signs every webhook.
 
-| Resource | Est. Cost | Notes |
-|----------|-----------|-------|
-| RDS db.t4g.micro x3 | ~$12/month each | SchemaBot storage + testapp staging/production |
-| App Runner 0.25 vCPU | ~$3-5/month | Memory charged always, CPU only during requests |
-| Bastion t4g.nano | ~$3/month | For database access via SSM |
-| Secrets Manager | ~$1/month | 4 secrets |
-| VPC Endpoint | ~$7/month | For Secrets Manager access from VPC |
+**One server holds both databases.** That keeps the box cheap, and it is fine while SchemaBot manages one database. Before you point it at more, move SchemaBot's state to its own server, so no single database's server holds the state of every other.
 
-This example creates dedicated staging and production databases — if you already have MySQL databases you want to manage, you can skip these and point SchemaBot at your existing databases instead (just update `config.yaml` with their DSNs). SchemaBot works with any MySQL 8.0+ instance. All resources can be stopped when not in use (see [Cost Control](#cost-control)).
+## Before you start
 
-## Prerequisites
+- An AWS account, and the [AWS CLI](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html) signed in to it (`aws login`, or `aws sso login` for an SSO profile).
+- [Terraform](https://developer.hashicorp.com/terraform/install) 1.10 or later.
+- The `schemabot` CLI on your `PATH`.
+- Optional: the [GitHub CLI](https://cli.github.com) (`gh`), signed in, so the GitHub setup page can create a test repository.
 
-- AWS account with admin access
-- macOS with [Homebrew](https://brew.sh)
+## Create the box
 
-Install all dependencies:
+From the repository root:
 
 ```bash
-brew install awscli terraform session-manager-plugin jq
-brew install --cask docker
+deploy/aws/scripts/bootstrap.sh --type postgres
 ```
 
-Verify installations:
+Use `--type mysql` for MySQL. The script asks before each Terraform apply; pass `-y` to skip the questions. `--region` picks the region (default `us-west-2`), and `--org` creates the GitHub App under an organization.
+
+It takes about 15 minutes, most of it waiting for RDS. Along the way a browser opens twice: create the App, then install it on the repositories SchemaBot should watch. On the first page you can ask for a test repository with the shop schema in it.
+
+At the end the script prints SchemaBot's URL and saves a CLI profile named `aws` with the API token (or prints the profile to add, if `~/.schemabot/config.yaml` already exists).
+
+## Try it
+
+On the test repository, edit `schema/orders.sql` (`schema/public/orders.sql` for PostgreSQL) to add a column, and open a pull request. SchemaBot comments with the plan, and `schemabot apply -e staging` in a PR comment applies it.
+
+From the CLI:
 
 ```bash
-aws --version          # AWS CLI v2
-terraform --version    # Terraform >= 1.0
-docker --version       # Docker
+schemabot status --profile aws
 ```
 
-Open Docker Desktop at least once after installing to finish setup. The Session Manager plugin is needed later for connecting to RDS via the bastion.
+## Day to day
 
-## Step 1: Configure AWS CLI
+| Task | Command |
+|---|---|
+| Show logs | `deploy/aws/scripts/logs.sh` (`-f` to follow, `--since 2h`, `seed` for the seed task) |
+| Run another image | `deploy/aws/scripts/bootstrap.sh --image ghcr.io/block/schemabot:v0.1.92` |
+| Delete everything | `deploy/aws/scripts/destroy.sh` |
 
-### Create an IAM user
+The box runs `ghcr.io/block/schemabot:latest` until you pass `--image`; the choice is saved in `deploy/aws/schemabot.auto.tfvars`, as are the engine, the region and where the GitHub App's credentials are. Re-running `bootstrap.sh` with no arguments brings the box up to date with this directory.
 
-First step is to create an IAM user with the permissions needed to deploy infrastructure, and to create an AWS profile that can AWS CLI can use.
+`destroy.sh` deletes the service, the database server with its data, and the secrets. It keeps the Terraform state bucket (`schemabot-terraform-state-<account>-<region>`) and the GitHub App; delete the App in its settings on GitHub.
 
-1. Sign in to the [AWS Console](https://console.aws.amazon.com/) as the root user
-2. Go to **IAM > Users > Create user**
-3. Enter a username (e.g. `schemabot-deployer`)
-4. Click **Next**, then **Attach policies directly**
-5. Search for and select **AdministratorAccess** (for simplicity — you can scope this down later)
-6. Click **Create user**
+## Cost
 
-### Create access keys
+About $50 a month in `us-west-2`, billed while the box exists:
 
-1. Click into the user you just created
-2. Go to the **Security credentials** tab
-3. Under **Access keys**, click **Create access key**
-4. Select **Command Line Interface (CLI)**
-5. Check the confirmation box, click **Next**, then **Create access key**
-6. Copy the **Access key ID** and **Secret access key** (you won't see the secret again)
-
-### Configure the CLI
-
-Create a named profile matching the IAM user:
-
-```bash
-aws configure --profile schemabot-deployer
-# AWS Access Key ID: <paste access key>
-# AWS Secret Access Key: <paste secret key>
-# Default region name: us-west-2
-# Default output format: json
-```
-
-Verify:
-
-```bash
-aws sts get-caller-identity --profile schemabot-deployer
-```
-
-You should see your account ID and the `schemabot-deployer` user ARN.
-
-## Step 2: Deploy Infrastructure
-
-SchemaBot needs a few things to run:
-- **Its own MySQL database** — stores plans, applies, locks, and other state
-- **Target MySQL databases** — the application databases whose schemas you want to manage (this example creates staging + production instances for a `testapp` database)
-- **A compute service** — runs the SchemaBot API server that handles CLI requests and GitHub webhooks
-
-The bootstrap script creates all of this in your AWS account using Terraform (three RDS MySQL instances, an App Runner service, ECR, Secrets Manager, and a bastion), then builds and deploys the Docker image.
-
-```bash
-cd deploy/aws
-./scripts/bootstrap.sh
-```
-
-The scripts default to the `schemabot-deployer` AWS profile. Override with `AWS_PROFILE` if you used a different name.
-
-Terraform will show you everything it plans to create. Type `yes` to proceed. The full bootstrap takes ~15 minutes (mostly waiting for RDS instances to come up and the first Docker deploy).
-
-When done, verify the service is running:
-
-```bash
-curl $(terraform output -raw service_url)/health
-```
-
-## Step 3: Create a GitHub App
-
-Get the webhook URL:
-
-```bash
-terraform output -raw webhook_url && echo
-```
-
-Go to **GitHub > Settings > Developer settings > GitHub Apps > New GitHub App** ([direct link](https://github.com/settings/apps/new)).
-
-Fill in:
-
-| Setting | Value |
-|---------|-------|
-| **App name** | Something unique, e.g. `schemabot-pizza-palace` |
-| **Homepage URL** | any repo url - `https://github.com/block/schemabot` |
-| **Webhook URL** | The webhook URL from above |
-| **Webhook secret** | Generate one: `openssl rand -hex 32` (save it) |
-
-**Repository permissions:**
-
-| Permission | Access |
-|-----------|--------|
-| Administration | Read |
-| Checks | Read & Write |
-| Contents | Read & Write |
-| Issues | Read & Write |
-| Metadata | Read |
-| Pull requests | Read & Write |
-
-**Subscribe to events:**
-
-- Create
-- Issue comment
-- Issues
-- Pull request
-- Pull request review
-- Pull request review comment
-- Push
-
-**Where can this GitHub App be installed?**
-
-- **Only on this account** — if you'll only use it on repos owned by this account
-- **Any account** — if you need to install it on an organization or multiple accounts
-
-Click **Create GitHub App**.
-
-On the next page, note the **App ID** (you'll need it in the next step).
-
-Scroll down to **Private keys** and click **Generate a private key** — this downloads a `.pem` file.
-
-### Set the App Avatar
-
-To give your bot a custom avatar, go to your GitHub App settings page and upload a logo. The [`assets/`](../../assets/) folder has SchemaBot logos in various sizes — `schemabot-avatar-1000.png` works well as a GitHub App logo.
-
-## Step 4: Store GitHub App Credentials
-
-```bash
-./scripts/setup-github-app.sh --deploy
-```
-
-The script prompts for your App ID, private key file path, and webhook secret, stores them in Secrets Manager, and deploys the service. Run it again anytime to rotate credentials (omit `--deploy` if you don't need to redeploy).
-
-## Step 5: Install the App
-
-Go to [github.com/settings/apps](https://github.com/settings/apps), click your app name, then click **Install App** in the left sidebar. Choose the account or organization to install it on. You can grant access to all repositories or select specific ones.
-
-## Step 6: Set Up Your Repository
-
-The deployment already configured a `testapp` database with staging and production environments on the server side (see `deploy/aws/config.yaml`). The target databases start empty — SchemaBot will generate the DDL to create your tables when you run your first `plan`.
-
-Now you need to set up the client side — your application repo needs a `schemabot.yaml` config file alongside the schema SQL files:
-
-```
-my-app/
-  schema/
-    schemabot.yaml
-    users.sql
-    orders.sql
-```
-
-`schemabot.yaml`:
-
-```yaml
-database: testapp
-type: mysql
-environments:
-  - staging
-  - production
-```
-
-The `database` field must match a database name in the SchemaBot server config. This example uses `testapp` which already matches the server config from bootstrap ([`config.yaml`](config.yaml)).
-
-Each `.sql` file should contain a single `CREATE TABLE` using the canonical `SHOW CREATE TABLE` format:
-
-```sql
-CREATE TABLE `users` (
-  `id` bigint NOT NULL AUTO_INCREMENT,
-  `email` varchar(255) NOT NULL,
-  `name` varchar(255) DEFAULT NULL,
-  PRIMARY KEY (`id`),
-  KEY `idx_email` (`email`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-```
-
-## Step 7: Test It
-
-Open a PR that adds or modifies a `.sql` file, then comment:
-
-```
-schemabot plan -e staging
-```
-
-SchemaBot will:
-1. React with :eyes: to acknowledge the command
-2. Fetch the `schemabot.yaml` config and schema files from the PR branch
-3. Diff the desired schema against the live staging database
-4. Post a PR comment with the DDL plan
-5. Create a GitHub Check Run showing the result
-
-Other commands: `schemabot help`, `schemabot plan` (all environments), `schemabot plan -d mydb` (specific database).
-
-## Using the CLI
-
-The CLI can point at any SchemaBot server — local, AWS, or anywhere else:
-
-```bash
-# From the repo root
-make install
-
-# Configure your default endpoint (saves to ~/.config/schemabot/config.yaml)
-schemabot configure
-# SchemaBot endpoint [http://localhost:13370]: https://your-service.us-west-2.awsapprunner.com
-
-# Now all commands use that endpoint automatically
-schemabot plan -s examples/mysql/schema/testapp -e staging
-schemabot apply -s examples/mysql/schema/testapp -e staging -y
-```
-
-You can also pass the endpoint directly without configuring:
-
-```bash
-schemabot plan -s examples/mysql/schema/testapp -e staging --endpoint https://your-service.us-west-2.awsapprunner.com
-```
-
-Or use named profiles to switch between multiple servers:
-
-```bash
-schemabot configure --profile aws     # AWS deployment
-schemabot configure --profile local   # Local dev server
-
-schemabot plan -s examples/mysql/schema/testapp -e staging --profile aws
-```
-
-## Helper Scripts
-
-### Connect to Databases
-
-```bash
-./scripts/shell.sh                # testapp staging (default)
-./scripts/shell.sh -e production  # testapp production
-./scripts/shell.sh -e schemabot   # SchemaBot internal storage
-```
-
-### View Logs
-
-```bash
-./scripts/logs.sh            # Last 2 minutes
-./scripts/logs.sh 10m        # Last 10 minutes
-./scripts/logs.sh 5m error   # Filter for "error"
-./scripts/logs.sh -f         # Follow in real-time
-```
-
-### Redeploy
-
-```bash
-./scripts/deploy.sh              # Full build + deploy
-./scripts/deploy.sh --skip-build # Just trigger deployment
-```
-
-## Configuration
-
-Secrets are stored in AWS Secrets Manager and resolved at runtime:
-
-| Secret | Purpose |
-|--------|---------|
-| `schemabot-example/storage-dsn` | SchemaBot's internal database |
-| `schemabot-example/testapp-staging` | Testapp staging database |
-| `schemabot-example/testapp-production` | Testapp production database |
-| `schemabot-example/github-app` | GitHub App private key + webhook secret |
-
-The server config (`/config/aws-example.yaml` in the container) references these using the `secretsmanager:` prefix:
-
-```yaml
-storage:
-  dsn: "secretsmanager:schemabot-example/storage-dsn#dsn"
-
-github:
-  app-id: "secretsmanager:schemabot-example/github-app#app-id"
-  private-key: "secretsmanager:schemabot-example/github-app#private-key"
-  webhook-secret: "secretsmanager:schemabot-example/github-app#webhook-secret"
-
-databases:
-  testapp:
-    type: mysql
-    environments:
-      staging:
-        dsn: "secretsmanager:schemabot-example/testapp-staging#dsn"
-      production:
-        dsn: "secretsmanager:schemabot-example/testapp-production#dsn"
-```
-
-Secret values support multiple backends: `env:VAR`, `file:/path`, `secretsmanager:name#key`, or plain text. See [pkg/secrets](../../pkg/secrets/) for details.
+| Piece | ~$/month |
+|---|---|
+| Load balancer | 17 |
+| RDS `db.t4g.micro` with 20 GB | 14 |
+| Fargate, ARM, 0.25 vCPU | 7 |
+| Public IPv4 addresses | 11 |
+| Secrets Manager, logs | 1 |
 
 ## Troubleshooting
 
-**Health check fails:** Check App Runner logs with `./scripts/logs.sh 5m`.
-
-**Webhook not receiving events:** Check **Recent Deliveries** on your GitHub App settings page.
-
-**401 Unauthorized on webhook:** Webhook secret mismatch. Re-run `./scripts/setup-github-app.sh --deploy` to update the secret and redeploy.
-
-**"No schemabot.yaml config found":** The `schemabot.yaml` file is missing or not in the schema directory alongside your SQL files.
-
-**"database not found":** The `database` field in `schemabot.yaml` doesn't match any database in the server config.
-
-## Cost Control
-
-Stop resources when not in use:
-
-```bash
-# Stop bastion
-aws ec2 stop-instances --instance-ids $(terraform output -raw bastion_instance_id)
-
-# Stop RDS instances (takes a few minutes)
-aws rds stop-db-instance --db-instance-identifier schemabot-example-storage
-aws rds stop-db-instance --db-instance-identifier schemabot-example-testapp-staging
-aws rds stop-db-instance --db-instance-identifier schemabot-example-testapp-production
-```
-
-## Cleanup
-
-To tear down all infrastructure:
-
-```bash
-./scripts/destroy.sh
-```
-
-This always requires interactive confirmation — you must type `destroy` to proceed.
+| Symptom | Check |
+|---|---|
+| The seed step fails | `deploy/aws/scripts/logs.sh seed` shows the database client's output |
+| The service apply waits and then times out | `deploy/aws/scripts/logs.sh`: a server that can't reach its database or reads a bad config exits at startup and says why |
+| No plan comment on a pull request | The App's **Advanced** settings page on GitHub lists recent deliveries to `/webhook` and their responses |
+| `401 missing API token` from the CLI | Pass `--profile aws`, or set the profile's token as `bootstrap.sh` printed it |

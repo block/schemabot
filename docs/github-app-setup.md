@@ -199,7 +199,7 @@ The `private-key` and `webhook-secret` fields support secret references — the 
 | File | `"file:/run/secrets/github-key.pem"` |
 | AWS Secrets Manager | `"secretsmanager:my-app/github#private-key"` |
 
-For AWS deployments, see [deploy/aws/](../deploy/aws/) which stores credentials in Secrets Manager.
+For AWS, [deploy/aws/](../deploy/aws/) creates the App with `schemabot github create-app` and passes its credentials to the server through Secrets Manager.
 
 ## 5. Start SchemaBot
 
@@ -366,13 +366,13 @@ GitHub credentials (`private-key`, `webhook-secret`) are configured in the YAML 
 
 ## Webhook Ingress
 
-GitHub needs to reach SchemaBot's `POST /webhook` endpoint over the public internet. If your deployment already has a public URL (e.g., AWS App Runner, a VM with a public IP), set the GitHub App's **Webhook URL** directly:
+GitHub needs to reach SchemaBot's `POST /webhook` endpoint over the public internet. If your deployment already has a public URL (for example, ECS Express Mode or a VM with a public IP), set the GitHub App's **Webhook URL** directly:
 
 ```
 https://your-schemabot-host/webhook
 ```
 
-See [deploy/aws/](../deploy/aws/) for a complete example using App Runner.
+See [deploy/aws/](../deploy/aws/) for a complete example on ECS Express Mode.
 
 If SchemaBot runs on Kubernetes, pods aren't publicly accessible by default. You'll need an ingress path — for example, an API Gateway or reverse proxy in front of an internal load balancer, or an ingress controller like nginx or Traefik with a route to `/webhook`.
 

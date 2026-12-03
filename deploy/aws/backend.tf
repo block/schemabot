@@ -1,12 +1,9 @@
 terraform {
   backend "s3" {
-    # Bucket and lock table are passed via -backend-config at init time.
-    # bootstrap.sh creates these resources and runs:
-    #   terraform init \
-    #     -backend-config="bucket=schemabot-terraform-state-${ACCOUNT_ID}" \
-    #     -backend-config="dynamodb_table=schemabot-terraform-lock"
-    key     = "deploy/aws/terraform.tfstate"
-    region  = "us-west-2"
-    encrypt = true
+    # bootstrap.sh creates the bucket and passes its name and region at init:
+    #   terraform init -backend-config="bucket=schemabot-terraform-state-<account>" -backend-config="region=<region>"
+    key          = "deploy/aws/terraform.tfstate"
+    encrypt      = true
+    use_lockfile = true
   }
 }

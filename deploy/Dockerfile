@@ -81,7 +81,6 @@ COPY --from=builder /schemabot-e2e /app/schemabot-e2e
 
 # Copy configs into the image (config.yaml is gitignored but present locally;
 # CI creates it from config.yaml.example before building).
-COPY --chown=schemabot:schemabot deploy/aws/config.yaml /config/aws-example.yaml
 COPY --chown=schemabot:schemabot deploy/aws-multi-env/staging/config.yaml /config/aws-multi-env-staging.yaml
 COPY --chown=schemabot:schemabot deploy/aws-multi-env/production/config.yaml /config/aws-multi-env-production.yaml
 
