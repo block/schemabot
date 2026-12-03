@@ -337,8 +337,7 @@ func TestEnginePlanTableChangeNamingANewLabelFails(t *testing.T) {
 );`,
 	})
 	require.Error(t, err)
-	assert.ErrorContains(t, err, `plan PostgreSQL schema in "public"/"orders.sql"`)
-	assert.ErrorContains(t, err, `invalid input value for enum order_status: "paid"`)
+	assert.ErrorContains(t, err, `public/orders.sql: PostgreSQL rejects this statement: invalid input value for enum order_status: "paid"`)
 }
 
 // Another session adds a planned label after the plan was made. The step
