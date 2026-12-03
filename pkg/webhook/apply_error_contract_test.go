@@ -533,3 +533,30 @@ func TestApplyCommandCorePlanFailureIsHeadedAsAPlanFailure(t *testing.T) {
 	assert.Contains(t, body, "Plan Failed")
 	assert.NotContains(t, body, "Apply Failed")
 }
+
+// An apply-confirm plans again before it runs anything, so a plan the target
+// refuses at that point answers the way the plan command does: headed as a
+// plan failure, not an apply failure, since nothing was applied.
+func TestApplyConfirmPlanFailureIsHeadedAsAPlanFailure(t *testing.T) {
+	cfg := actorAuthTestConfig(false, func(cfg *api.ServerConfig) {
+		db := cfg.Databases["orders"]
+		db.Environments["staging"] = api.EnvironmentConfig{Deployment: "remote", Target: "orders-target"}
+		cfg.Databases["orders"] = db
+		cfg.TernDeployments = api.TernConfig{"remote": {"staging": "remote:9090"}}
+	})
+	store := &lockStoreStorage{locks: &actorAuthLockStore{}}
+	h, _, comments := newApplyGateContractHandlerWithConfig(t, cfg, store)
+	remote := &flakyPlanTernClient{failPlans: 100, planErr: grpcstatus.Error(grpccodes.InvalidArgument, "functions in index expression must be marked IMMUTABLE")}
+	h.service = api.New(store, cfg, map[string]tern.Client{"remote/staging": remote}, testLogger())
+	client, err := h.clientForRepo("octocat/hello-world", 12345)
+	require.NoError(t, err)
+	schema := &ghclient.SchemaRequestResult{Database: "orders", Type: "mysql", SchemaPath: "orders",
+		HeadSHA: "abc123", SchemaFiles: planRetryTestRequest().SchemaFiles}
+
+	h.executeApply(t.Context(), client, "octocat/hello-world", 1, schema, nil, "staging", 12345, "hubot",
+		CommandResult{Action: action.ApplyConfirm}, nil, nil, "plan_confirm123", nil, nil)
+
+	body := requireComment(t, comments, "apply-confirm plan failure comment")
+	assert.Contains(t, body, "Plan Failed")
+	assert.NotContains(t, body, "Apply Failed")
+}
