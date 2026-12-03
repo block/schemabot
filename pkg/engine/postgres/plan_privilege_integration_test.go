@@ -34,7 +34,7 @@ func planningRoleDSN(t *testing.T, db *sql.DB, dsn, role, grants string) string 
 // CREATE on the database, are covered by TestEnginePlanRefusesARoleWithoutCreateOnTheDatabase.
 func TestEnginePlanRefusesWhatThePlanningRoleCannotRead(t *testing.T) {
 	const database = "plan_privilege"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.customers (id bigint PRIMARY KEY);
 		CREATE TABLE public.orders (id bigint PRIMARY KEY, customer_id bigint)`)

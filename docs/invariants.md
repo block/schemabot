@@ -416,7 +416,7 @@ requires an authorized actor (AZ-4) and a verified identity (AZ-3), and reaching
 changes who is asking, never what they are allowed to do. *Enforced:* the shared `Execute*`
 service methods behind both surfaces (`pkg/api/plan_handlers.go`, `pkg/api/control_handlers.go`),
 called by the comment-command dispatcher (`pkg/webhook`) and by the HTTP routes the CLI uses; and
-`TestEveryPRCommandHasACLIEquivalent` (`pkg/cmd/command_parity_test.go`), which walks the
+`TestEveryPRCommandHasACLIEquivalent` (`pkg/cmd/cli/command_parity_test.go`), which walks the
 registered comment commands and requires each one to have a CLI command of the same name or a
 justified exemption naming the CLI capability that covers it. That test mechanizes the spelling
 half only: a CLI command whose behavior drifted from its comment counterpart still passes, so the
@@ -1556,7 +1556,9 @@ drive resolves the request and records that outcome. And only settled outcomes a
 a remote state still in motion. *Enforced:* terminal-truth preflights on the control paths
 (`pkg/tern/local_control.go`, `pkg/tern/grpc_control_resend.go`); the drive's adoption of the
 engine's settled outcome onto the task rows before a pending command is consumed
-(`pkg/tern/local_control_reconcile.go`); the PlanetScale engine's reading of a deploy request
+(`pkg/tern/local_control_reconcile.go`); the drive's check that a failure an in-process engine
+refused a stop or cancel over is one it will not retry, so a retryable failure lets the command
+take effect instead (`resolveSettledOutcomeControl`, `pkg/tern/local_control.go`); the PlanetScale engine's reading of a deploy request
 still in motion, including an unconfirmed cancel, as running rather than settled
 (`deployStateToEngineState`, `pkg/engine/planetscale/planetscale.go`), and its typing of a
 cancel rejected over a deploy request that failed as a settled-outcome refusal
@@ -2175,8 +2177,10 @@ table drop gates in `pkg/engine/postgres/table_drop.go`, plus the schema file pa
 `pkg/engine/postgres/desired_file_refusal.go`, RLS admission refusals
 in `pkg/engine/postgres/row_security.go` and enum type refusals, the type privilege gate, and
 blocked enum type steps in `pkg/engine/postgres/enum_type.go` that abort plan creation or mark the
-plan blocked, the refusals of tables that cannot be created with a new enum type they use in
-`pkg/engine/postgres/new_enum_type_use.go` and `pkg/engine/postgres/new_object_set.go`, and the
+plan blocked, the refusals of tables that cannot be created with a new enum type they use or the
+new tables their foreign keys connect them to in `pkg/engine/postgres/new_enum_type_use.go` and
+`pkg/engine/postgres/new_object_set.go`, the refusal of new tables in a foreign key cycle in
+`pkg/engine/postgres/new_table_references.go`, and the
 apply-time gates in `pkg/engine/postgres/row_security_apply.go`,
 `pkg/engine/postgres/enum_type_apply.go` and `pkg/engine/postgres/new_object_set_apply.go`); the whole-plan
 blocked verdict (`storage.Plan.BlockedApplyError`, `pkg/storage`) checked at every apply admission

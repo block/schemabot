@@ -16,12 +16,16 @@ import (
 )
 
 // newObjectSetMember is a new table that uses an enum type the same plan
-// creates. It is created in one transaction with the types it uses, so a
-// failure part-way leaves neither behind.
+// creates, or shares a foreign key with another new table. It is created in
+// one transaction with the types it uses and the new tables its foreign keys
+// connect it to, so a failure part-way leaves none of them behind.
 type newObjectSetMember struct {
 	table  string
 	change engine.TableChange
 	types  []string
+	// references are the other new tables the member's foreign keys
+	// reference.
+	references []string
 	// order is the member's position among the tables the plan joined to
 	// sets, so a set lists its tables in the order they were planned.
 	order int
@@ -31,9 +35,9 @@ type newObjectSetMember struct {
 // of new objects. The table must plan as one create the engine runs as is:
 // a blocked or unsafe create keeps its own rendering, and the table is
 // refused with the step that fixes it instead.
-func newObjectSetMemberFor(table string, changes []engine.TableChange, types []string) (newObjectSetMember, error) {
+func newObjectSetMemberFor(table string, changes []engine.TableChange, types, references []string) (newObjectSetMember, error) {
 	if len(changes) != 1 {
-		return newObjectSetMember{}, fmt.Errorf("table %q plans %d changes; only a new table that plans as one create joins the types it uses", table, len(changes))
+		return newObjectSetMember{}, fmt.Errorf("table %q plans %d changes; only a new table that plans as one create joins a set of new objects", table, len(changes))
 	}
 	change := changes[0]
 	switch {
@@ -44,11 +48,11 @@ func newObjectSetMemberFor(table string, changes []engine.TableChange, types []s
 	case change.IsUnsafe:
 		return newObjectSetMember{}, fmt.Errorf("table %q plans an unsafe create", table)
 	}
-	return newObjectSetMember{table: table, change: change, types: types}, nil
+	return newObjectSetMember{table: table, change: change, types: types, references: references}, nil
 }
 
-// newObjectSet is one set of new objects: the enum types and the tables that
-// use them, connected through the types they share.
+// newObjectSet is one set of new objects: the enum types and the new tables,
+// connected through the types they share and the foreign keys among them.
 type newObjectSet struct {
 	types   map[string]bool
 	members []newObjectSetMember
@@ -57,7 +61,8 @@ type newObjectSet struct {
 }
 
 // newObjectSets folds each member, and the enum type creates it uses, into
-// one change per set of new objects. Tables that share a type are one set.
+// one change per set of new objects. Tables that share a type, or that a
+// foreign key connects, are one set.
 // It returns the enum type changes no member uses, unchanged and in order,
 // and the sets in the order their first table was planned. A member whose
 // type does not plan as a create the engine runs is refused, naming the type
@@ -85,7 +90,7 @@ func newObjectSets(namespace string, parser ddl.StatementParser, enumChanges []e
 		joined := &newObjectSet{types: map[string]bool{}, first: i}
 		kept := sets[:0]
 		for _, set := range sets {
-			if sharesType(set.types, member.types) {
+			if connected(set, member) {
 				joined.first = min(joined.first, set.first)
 				maps.Copy(joined.types, set.types)
 				joined.members = append(joined.members, set.members...)
@@ -120,6 +125,14 @@ func newObjectSets(namespace string, parser ddl.StatementParser, enumChanges []e
 	}
 	combined := make([]engine.TableChange, 0, len(sets))
 	for _, set := range sets {
+		if len(set.types) == 0 && len(set.members) == 1 {
+			// The tables this one shares a foreign key with were refused,
+			// so it is a create of its own; the plan is refused with them.
+			slog.Debug("PostgreSQL plan keeps a new table as its own create: the new tables it shares a foreign key with were refused",
+				"namespace", namespace, "table", set.members[0].table)
+			combined = append(combined, set.members[0].change)
+			continue
+		}
 		change, refusal, err := newObjectSetChange(namespace, parser, enumChanges, set)
 		if err != nil {
 			return nil, nil, nil, err
@@ -209,16 +222,19 @@ func newObjectSetRunOrder(namespace string, parser ddl.StatementParser, typeStat
 	}
 	planned, err := executor.PlanCreateSet(namespace, types, tables)
 	if err != nil {
-		return nil, &newObjectSetRefusal{tables: names, err: err}, nil
+		return nil, &newObjectSetRefusal{tables: names, withTypes: len(types) > 0, err: err}, nil
 	}
 	return planned.Tables, nil, nil
 }
 
 // newObjectSetRefusal refuses new tables that share an enum type the same
-// plan creates when pg-sprite would not create them together.
+// plan creates, or a foreign key, when pg-sprite would not create them
+// together.
 type newObjectSetRefusal struct {
 	tables []string
-	err    error
+	// withTypes is true when the set creates enum types with its tables.
+	withTypes bool
+	err       error
 }
 
 func (e *newObjectSetRefusal) Error() string {
@@ -233,7 +249,13 @@ func (e *newObjectSetRefusal) Error() string {
 	if errors.Is(e.err, executor.ErrDuplicateCreateName) {
 		return fmt.Sprintf("%s can't be created in one change: %v. Rename the object in one of the files.", list, e.err)
 	}
-	return fmt.Sprintf("%s can't be created in one change with the enum types they use: %v. Apply the types first, then these tables.", list, e.err)
+	if e.withTypes {
+		return fmt.Sprintf("%s can't be created in one change with the enum types they use: %v. Apply the types first, then these tables.", list, e.err)
+	}
+	if len(names) == 1 {
+		return fmt.Sprintf("%s can't be created in one change with the new tables it shares foreign keys with: %v. Apply the tables it references first, then this table.", list, e.err)
+	}
+	return fmt.Sprintf("%s can't be created in one change with the new tables they share foreign keys with: %v. Apply the tables they reference first, then these tables.", list, e.err)
 }
 
 func (e *newObjectSetRefusal) Unwrap() error { return e.err }
@@ -249,6 +271,21 @@ func blockedTypeCreates(types []string, creates map[string]engine.TableChange) [
 		}
 	}
 	return blocked
+}
+
+// connected reports whether a member joins a set: it shares one of the set's
+// types, or a foreign key connects it to one of the set's tables in either
+// direction.
+func connected(set *newObjectSet, member newObjectSetMember) bool {
+	if sharesType(set.types, member.types) {
+		return true
+	}
+	for _, other := range set.members {
+		if slices.Contains(member.references, other.table) || slices.Contains(other.references, member.table) {
+			return true
+		}
+	}
+	return false
 }
 
 // sharesType reports whether a set already holds one of the types.

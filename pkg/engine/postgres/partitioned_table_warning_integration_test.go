@@ -24,7 +24,7 @@ import (
 // are not warned about.
 func TestEnginePlanWarnsThatAPartitionedTableHasNoPartitions(t *testing.T) {
 	const database = "partitioned_warning"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	ctx, cancel := context.WithTimeout(t.Context(), postgresApplyDeadline)
 	defer cancel()
 	_, err := db.ExecContext(ctx, `

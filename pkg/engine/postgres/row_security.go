@@ -23,7 +23,7 @@ import (
 // newEnumTypes are the enum types the same plan creates, which the planner
 // creates on its scratch schema first so a column of one binds to it.
 // INV: RV-4 — refuse unsupported changes before apply admission.
-func planPostgresDefinition(ctx context.Context, pool *pgxpool.Pool, namespace string, desired statement.DesiredSchema, reachReader *foreignKeyReachReader, newEnumTypes []statement.DesiredEnumType) (plan.Report, string, error) {
+func planPostgresDefinition(ctx context.Context, pool *pgxpool.Pool, namespace string, desired statement.DesiredSchema, reachReader *foreignKeyReachReader, newEnumTypes []statement.DesiredEnumType, newTables []statement.DesiredSchema) (plan.Report, string, error) {
 	reach, err := reachReader.read(ctx)
 	if err != nil {
 		return plan.Report{}, desired.Table(), fmt.Errorf("plan PostgreSQL table %q: %w", desired.Table(), err)
@@ -34,7 +34,7 @@ func planPostgresDefinition(ctx context.Context, pool *pgxpool.Pool, namespace s
 	// Table-only declarations manage structure, not row security. This keeps
 	// existing files and pre-RLS rollback baselines compatible; the ordinary
 	// planner leaves live policies and settings unchanged.
-	report, err := diffplan.Plan(ctx, pool, diffplan.Request{Schema: namespace, Desired: desired, ForeignKeySchemas: reach.schemas(), NewEnumTypes: newEnumTypes})
+	report, err := diffplan.Plan(ctx, pool, diffplan.Request{Schema: namespace, Desired: desired, ForeignKeySchemas: reach.schemas(), NewEnumTypes: newEnumTypes, NewTables: newTables})
 	if err != nil {
 		return plan.Report{}, desired.Table(), fmt.Errorf("plan PostgreSQL table %q: %w%s", desired.Table(), err, referencedTableRemedy(err))
 	}
@@ -105,6 +105,15 @@ func plannerRefusal(namespace, filename string, err error) error {
 		return &engine.PlanRefusedError{Err: &engine.OperatorMessage{Message: message, Err: err}}
 	}
 	wrapped := fmt.Errorf("plan PostgreSQL schema in %q/%q: %w", namespace, filename, err)
+	if rejected, ok := errors.AsType[*schemadiff.DesiredStatementError](err); ok && rejected.Err != nil {
+		// The server's answer names the fault in the file, so it is listed as
+		// a problem of that file, as a refusal of the parse is, and the
+		// planner's wraps stay in the cause for the server log.
+		slog.Info("PostgreSQL plan refused: the server rejected a statement of a schema file",
+			"namespace", namespace, "file", filename, "statement", rejected.Statement, "error", wrapped)
+		problems := []engine.PlanProblem{rejectedStatementProblem(namespace+"/"+filename, rejected)}
+		return &engine.PlanRefusedError{Err: &engine.PlanProblemsError{Problems: problems, Causes: []error{wrapped}}, Problems: problems}
+	}
 	switch {
 	case errors.Is(err, statement.ErrMultipleCreateTables),
 		errors.Is(err, statement.ErrDisallowedStatement),
@@ -223,15 +232,14 @@ func sentinelCause(err, sentinel error) error {
 }
 
 // referencedTableRemedy names the fix for a foreign key that references a
-// table the target does not have. The planner copies each referenced table's
-// shape from the live database, so the referenced table must already exist on
-// the target: a schema file that creates it in the same plan does not help. It
-// returns an empty string for every other failure; a referenced table the
+// table the target does not have and no other file of the namespace creates.
+// The planner copies each referenced table's shape from the live database or,
+// for a table the same plan creates, from that table's file. It returns an empty string for every other failure; a referenced table the
 // planning role cannot read or reference is a planning privilege refusal,
 // which leads with the grant (see planningPrivilegeRefusal).
 func referencedTableRemedy(err error) string {
 	if errors.Is(err, schemadiff.ErrReferencedTableNotFound) {
-		return "; a foreign key can reference only a table that already exists on the target, so apply the referenced table first, then add the foreign key to the file in a later change"
+		return "; a foreign key can reference a table on the target or a new table another file in this namespace declares, so add a schema file for the referenced table"
 	}
 	return ""
 }

@@ -823,12 +823,13 @@ func refusalAfter(comments []Comment, after int64) (string, bool) {
 	return firstLine(first.Body), first.ID != 0
 }
 
-// withoutApplies drops the status comments for applies in known, so a
-// rotated comment for an earlier apply is never read as a new one.
+// withoutApplies drops the status and final summary comments for applies in
+// known, so a rotated comment or a late summary for an earlier apply is never
+// read as a new one.
 func withoutApplies(comments []Comment, known map[string]bool) []Comment {
 	var out []Comment
 	for _, c := range comments {
-		if s, ok := ParseApplyStatus(c.Body); ok && known[s.ApplyID] {
+		if s, ok := applyComment(c.Body); ok && known[s.ApplyID] {
 			continue
 		}
 		out = append(out, c)

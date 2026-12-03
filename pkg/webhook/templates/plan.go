@@ -1040,7 +1040,7 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 		} else {
 			// Automatic apply is proceeding. No unlock hint — it's noise on the
 			// happy path; the operator can still unlock from the CLI if needed.
-			sb.WriteString("**Applying automatically**\n")
+			sb.WriteString("**Applying now**\n")
 		}
 	case data.MemberApplyRefusal != "":
 		writeMemberApplyRefusal(&sb, data.MemberApplyRefusalTarget, data.MemberApplyRefusal)
@@ -1626,7 +1626,7 @@ func writePlanSummary(sb *strings.Builder, data PlanCommentData, totalStatements
 	writeIgnoredNamespaces(sb, data.IgnoredNamespaces)
 	writeExemptTables(sb, data.ExemptTables)
 	writeUnmatchedDropTables(sb, data.shownUnmatchedDropTables())
-	writeRollbackBlockers(sb, data.shownRollbackBlockers())
+	writeRollbackBlockers(sb, data.shownRollbackBlockers(), len(data.BlockedChanges) == 0)
 }
 
 // shownRollbackBlockers is the rollback blockers the plan reports. A rollout
@@ -1645,13 +1645,14 @@ func (d PlanCommentData) shownRollbackBlockers() []RollbackBlockersData {
 // cannot be rolled back and which tables are why. No-op when every changed
 // namespace's current schema was saved, which is the ordinary case. The
 // table names come from the target's catalog and the reasons are engine
-// prose, so each is escaped for markdown.
-func writeRollbackBlockers(sb *strings.Builder, groups []RollbackBlockersData) {
+// prose, so each is escaped for markdown. applies is false when the plan has
+// a change the engine refuses (presentation.RollbackNotCaptured).
+func writeRollbackBlockers(sb *strings.Builder, groups []RollbackBlockersData, applies bool) {
 	for _, group := range groups {
 		if len(group.Tables) == 0 {
 			continue
 		}
-		fmt.Fprintf(sb, glyph.Attention+" %s\n\n", presentation.RollbackNotCaptured(inlineCode(group.Namespace)))
+		fmt.Fprintf(sb, glyph.Attention+" %s\n\n", presentation.RollbackNotCaptured(inlineCode(group.Namespace), applies))
 		shown, more := presentation.RollbackBlockersShown(len(group.Tables))
 		for _, table := range group.Tables[:shown] {
 			fmt.Fprintf(sb, "- %s: %s\n", inlineCode(table.Table), exemptReason(table.Reason))

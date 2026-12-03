@@ -631,7 +631,7 @@ func TestRenderPlanComment_TenantScopedHints(t *testing.T) {
 		rendered := templates.RenderPlanComment(data)
 
 		assert.Contains(t, rendered, "**Tenant**: `alpha`")
-		assert.Contains(t, rendered, "Applying automatically")
+		assert.Contains(t, rendered, "Applying now")
 		assert.NotContains(t, rendered, "schemabot apply-confirm -e staging --tenant alpha")
 	})
 

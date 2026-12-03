@@ -22,7 +22,7 @@ func TestMySQLRetryBudget(t *testing.T) {
 }
 
 func TestPostgresRetryBudget(t *testing.T) {
-	_, db := testutil.StartPostgres(t, "retry_budget")
+	_, db := testutil.StartSharedPostgres(t, "retry_budget")
 	applyPostgresTestSchema(t, db)
 	testRetryBudget(t, func(t *testing.T) *Storage {
 		clearPostgresTables(t, db)
