@@ -4,7 +4,7 @@ const fs=require('node:fs'),path=require('node:path'),os=require('node:os');
 const {execFileSync}=require('node:child_process');
 const {chromium}=require('playwright');
 // Each illustration's timeline length in seconds.
-const illustrations={'deployment-topologies':28,'deployment-control-data-plane':24,'deployment-isolated-environments':26};
+const illustrations={'deployment-topologies':28,'deployment-control-data-plane':24,'deployment-isolated-environments':26,'deployment-regional-rollout':33};
 // Hold each caption long enough to read; the rest of the motion plays at 20 fps.
 const fps=20,delay=5;
 async function render(name){

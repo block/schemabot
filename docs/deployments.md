@@ -4,7 +4,7 @@ SchemaBot is one binary. Where you run it depends on two questions: which networ
 databases sit on, and which processes may hold which credentials. This page walks through
 the topologies, from one developer machine to a fleet, and says when each one stops fitting.
 
-![Four SchemaBot topologies: local only, one server, separate staging and production deployments, and a control plane with data planes](../assets/deployment-topologies.gif)
+![Four SchemaBot topologies: local only, one server, separate staging and production deployments, and a control plane per environment with regional data planes](../assets/deployment-topologies.gif)
 
 ## Table of Contents
 
@@ -24,11 +24,11 @@ the topologies, from one developer machine to a fleet, and says when each one st
 | [Local only](#local-only) | The CLI and a local runtime on a developer machine | None | You are trying SchemaBot out, or one person or agent changes a database the machine can reach |
 | [One server](#one-server) | One `schemabot serve` that takes webhooks and runs changes | One | A team wants plans and applies on its pull requests, and one server can reach every database |
 | [Separate staging and production](#separate-staging-and-production-deployments) | One SchemaBot per environment | One per environment | Staging must never hold anything that can reach production |
-| [Control plane and data planes](#control-plane-and-data-planes) | A control plane, plus a data plane next to each group of databases | One, on the control plane | Databases sit on networks the server can't reach, or their credentials must stay in those networks |
+| [Control plane and data planes](#control-plane-and-data-planes) | Per environment, a control plane plus a data plane in each region or network | One per environment, on its control plane | Databases sit in several regions or networks, or their credentials must stay where they are |
 
-The topologies combine. Each deployment in a staging and production split can itself be a
-control plane with data planes, and one server can run some databases itself while data
-planes run others. See [Combining topologies](#combining-topologies).
+The last topology builds on the one before it: each environment's SchemaBot splits into a
+control plane and data planes. They also mix, so one server can run some databases itself
+while data planes run others. See [Combining topologies](#combining-topologies).
 
 ## Local only
 
@@ -81,7 +81,7 @@ every database. Both stop being acceptable at some point, usually for one of two
 - Staging and production are separate trust zones, and nothing that runs staging should be
   able to touch production. Split by environment.
 - A database is on a network the server can't reach, such as another account, region or
-  VPC. Add a data plane there.
+  VPC. Split into a control plane and data planes.
 
 [GitHub App setup](github-app-setup.md) connects the server to your repositories, and
 [Configuration](configuration.md#local-mode) covers the rest of the server config.
@@ -142,54 +142,58 @@ The production deployment's config is the same shape, with `production` in place
 
 ## Control plane and data planes
 
-A deployment can split into two parts. The **control plane** talks to GitHub: it takes
-webhooks, keeps plans, applies, locks and check state in its storage, and posts comments and
-check runs. A **data plane** talks to the databases: it computes plans against the live schema
-and runs the schema change. The control plane sends it work over gRPC and polls it for
-progress.
+Each environment's SchemaBot can split into two parts. The **control plane** talks to GitHub:
+it takes webhooks, keeps plans, applies, locks and check state in its storage, and posts
+comments and check runs. A **data plane** talks to the databases: it computes plans against
+the live schema and runs the schema change. The control plane sends it work over gRPC and
+polls it for progress.
 
-![A PR comment apply: the control plane stores the apply and sends it to the production data plane, which runs Spirit on the database and reports progress back](../assets/deployment-control-data-plane.gif)
+Each environment gets its own control plane, set up like
+[separate staging and production deployments](#separate-staging-and-production-deployments):
+its own GitHub App, storage and `allowed_environments`. A control plane sends work only to its
+own environment's data planes, so staging still holds nothing that can reach production.
+
+![A PR comment apply: the production control plane stores the apply and sends it to the production data plane, which runs Spirit on the database and reports progress back](../assets/deployment-control-data-plane.gif)
 
 | | Control plane | Data plane |
 |---|---|---|
-| Talks to | GitHub, CLI and API callers, its data planes | The databases it serves |
-| Holds | The GitHub App's key and webhook secret | That network's database credentials |
+| Talks to | GitHub, CLI and API callers, its environment's data planes | The databases it serves |
+| Holds | Its GitHub App's key and webhook secret | That network's database credentials |
 | Storage | Plans, applies, locks, checks, comments | The applies it runs |
 | Runs | Webhooks, checks, comments and the driver that sends work out | Plans, and the engine that runs each change |
 | Reaches a database | Never | Only the ones in its own config |
 
-Put a data plane wherever the databases are: one per account, region or network boundary the
-control plane can't cross. One control plane serves them all.
-
 Both planes run the same released image. What makes a process a data plane is its config and
-a gRPC port. The control plane routes each environment to a data plane through
+a gRPC port. The control plane routes its environment to a data plane through
 `tern_deployments`, and names its target instead of carrying a connection string:
 
 ```yaml
-# Control plane
+# Production control plane
 storage:
   dsn: "env:SCHEMABOT_STORAGE_DSN"
+
+allowed_environments:
+  - production
 
 databases:
   shop:
     type: mysql
     environments:
-      staging:
-        target: shop
-        deployment: shop
       production:
         target: shop
         deployment: shop
 
 tern_deployments:
   shop:
-    staging: "schemabot-data-plane.staging.internal:9090"
     production: "schemabot-data-plane.production.internal:9090"
 
 github:
   app-id: "env:GITHUB_APP_ID"
   private-key: "file:/run/secrets/github-app-key.pem"
   webhook-secret: "env:GITHUB_WEBHOOK_SECRET"
+  trusted-check-app-slugs:
+    - schemabot-staging
+    - schemabot-production
 ```
 
 The production data plane has no `github` block. It holds the production database's
@@ -224,17 +228,70 @@ Three things to plan for:
 - **Give each data plane its own storage.** It records the applies it runs there and drives
   them from that record, so restarting a data plane doesn't lose one.
 
+### Regional data planes
+
+An environment whose databases run in several regions gets a data plane in each one, and one
+control plane drives them all. A schema change is thousands of round trips to the database
+over hours. The data plane makes them next to the database, so none of them pays cross-region
+latency. Only instructions and progress cross regions, between the control plane and each
+data plane. Each region's credentials stay in that region, and an outage in one region stays
+there.
+
+![One production apply reaches data planes in three regions, under each cutover policy](../assets/deployment-regional-rollout.gif)
+
+One apply becomes one operation per region. The environment lists its regions in a
+`deployments` map, each one routed to its data plane through `tern_deployments`:
+
+```yaml
+databases:
+  shop:
+    type: mysql
+    environments:
+      production:
+        deployment_order: [us-east, eu-west, ap-southeast]
+        cutover_policy: rolling
+        on_failure: halt
+        deployments:
+          us-east:
+            target: shop
+          eu-west:
+            target: shop
+          ap-southeast:
+            target: shop
+
+tern_deployments:
+  us-east:
+    production: "schemabot-data-plane.us-east.internal:9090"
+  eu-west:
+    production: "schemabot-data-plane.eu-west.internal:9090"
+  ap-southeast:
+    production: "schemabot-data-plane.ap-southeast.internal:9090"
+```
+
+- **Every region is planned at review time.** The regions hold the same schema, so the first
+  region's plan is the reference, and a region whose plan differs blocks the merge.
+- **`deployment_order` sets the order, and `cutover_policy` sets how the regions overlap.**
+  A copy takes hours and is low risk; a cutover takes seconds and is where risk sits. Under
+  every policy, a region's cutover runs only after every region before it has finished.
+
+  | `cutover_policy` | When a region's copy starts |
+  |---|---|
+  | `rolling` (default) | Once the region before it has finished |
+  | `barrier` | Once the region before it has finished copying and is ready for cutover |
+  | `parallel` | Straight away, alongside every other region |
+
+- **`on_failure` sets what a failure does to the regions after it.** `halt` (the default)
+  holds them, `continue` lets them finish, and `pause` holds them until someone releases or
+  stops the rollout. Any failure keeps the merge blocked.
+
+[Multi-Deployment Environments](configuration.md#multi-deployment-environments) has the full
+rules.
+
 ## Combining topologies
 
 - **Some databases on the server, others on data planes.** Each database environment picks
   one route: a `dsn` runs on the server, a `target` and `deployment` go to a data plane. See
   [Hybrid Mode](configuration.md#hybrid-mode).
-- **Separate environments, each with data planes.** The staging and production deployments
-  above can each be a control plane with its own data planes. The split by environment still
-  holds: the production control plane talks only to production data planes.
-- **One environment across several data planes.** An environment's `deployments` map sends
-  one apply to several data planes in a set order, with a rollout and cutover policy. See
-  [Multi-Deployment Environments](configuration.md#multi-deployment-environments).
 - **Several GitHub Apps on one server.** One process can serve repositories that belong to
   different Apps, such as one App per GitHub organization. See
   [Multi-App Routing](configuration.md#multi-app-routing).

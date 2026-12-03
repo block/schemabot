@@ -29,7 +29,7 @@ function renderFrame(t){
   'The control plane stores the apply before anything runs, then its driver sends it to the production data plane.',
   'The data plane runs Spirit next to the database. The control plane polls it and keeps the PR up to date.',
   'The change completes. The control plane records the result, updates the comment and passes the check.',
-  'GitHub credentials stay on the control plane. The database credentials never leave the production network.'
+  'GitHub credentials stay on the control plane. Database credentials never leave the production network.'
  ];
  let s=rect(0,0,1100,690,'#fff','none',0)+txt(36,37,'SCHEMABOT / DEPLOYMENT TOPOLOGIES',13,C.muted,650)+txt(36,92,'Control plane for GitHub, data plane for the database.',30,C.ink,650);
  for(let i=0;i<5;i++){const x=36+i*208;s+=rect(x,116,196,3,i<phase?C.green:i===phase?C.blue:C.line)+txt(x,144,labels[i],15,i===phase?C.blue:C.muted,i===phase?650:500);}
@@ -40,7 +40,7 @@ function renderFrame(t){
  s+=txt(54,256,'Add nickname to customers',14,C.ink,550);
  s+=fade(t,.6,rect(52,270,218,64,C.soft)+`<circle cx="68" cy="288" r="8" fill="${C.purpleBg}" stroke="${C.purple}"/>`+txt(82,293,'reviewer',13,C.ink,600)+txt(61,320,'schemabot apply -e production',11.5,C.ink,400,'mono'));
  if(t>=6){
-  const status=done?'Apply completed':phase===1?'Apply started':copy<1?'Copying customers':'Cutting over';
+  const status=done?'Apply completed':phase===1?'Apply started':copy<1?'Copying customers':'Cutover running';
   const color=done?C.green:C.blue;
   s+=fade(t,6,rect(52,346,218,116,'#fff',C.line,8)+`<circle cx="68" cy="364" r="8" fill="${C.blueBg}" stroke="${C.blue}"/>`+txt(82,369,'SchemaBot',13,C.ink,600)
    +txt(62,396,status,14,color,600)+rect(62,412,198,8,C.soft,'none',4)+rect(62,412,198*copy,8,done?C.green:C.blue,'none',4)
@@ -50,12 +50,12 @@ function renderFrame(t){
   const st=done?'Success':t<6?'Queued':'In progress';
   const c=done?C.green:t<6?C.amber:C.blue,bg=done?C.greenBg:t<6?C.amberBg:C.blueBg;
   s+=fade(t,2.2,rect(52,476,218,62,bg)+`<circle cx="72" cy="507" r="9" fill="#fff" stroke="${c}" stroke-width="2"/>`+(done?path('M67 507 L71 511 L78 503',C.green,2):'')
-   +txt(90,500,'SchemaBot · production',13,C.ink,600)+txt(90,521,st,13,c,600));
+   +txt(90,500,'SchemaBot (production)',13,C.ink,600)+txt(90,521,st,13,c,600));
  }
 
  // Control plane: webhooks, storage and the driver.
  const cpActive=phase>=0&&phase<=3;
- s+=rect(356,172,280,384,'#fff',cpActive?C.blue:C.line,12)+txt(374,206,'Control plane',22,C.ink,650)+txt(374,229,'schemabot serve',13,C.muted,400,'mono');
+ s+=rect(356,172,280,384,'#fff',cpActive?C.blue:C.line,12)+txt(374,206,'Production control plane',20,C.ink,650)+txt(374,229,'App: schemabot-production',12,C.purple,600,'mono');
  s+=rect(372,248,248,56,phase===0||phase===3?C.blueBg:C.soft)+txt(388,272,'Webhooks · checks · comments',14,C.ink,600)+txt(388,292,'Talks to GitHub',12,C.muted);
  s+=rect(372,316,248,92,phase===1?C.blueBg:C.soft)+txt(388,340,'Storage',14,C.ink,600)+txt(388,358,'plans · applies · locks · checks',12,C.muted);
  if(t>=4.6){
@@ -64,7 +64,7 @@ function renderFrame(t){
  }
  s+=rect(372,420,248,56,phase===1||phase===2?C.blueBg:C.soft)+txt(388,444,'Driver',14,C.ink,600)+txt(388,464,'Sends the apply, polls progress',12,C.muted);
  const credHi=phase===4;
- s+=rect(372,490,248,52,credHi?C.greenBg:'#fff',credHi?C.green:C.line,8)+txt(388,512,'Holds the GitHub App key',13,credHi?C.green:C.ink,600)+txt(388,531,'No database credentials',12,C.muted);
+ s+=rect(372,490,248,52,credHi?C.greenBg:'#fff',credHi?C.green:C.line,8)+txt(388,512,'Holds its GitHub App key',13,credHi?C.green:C.ink,600)+txt(388,531,'No database credentials',12,C.muted);
 
  // The production network: the data plane and the database it serves.
  s+=rect(684,160,380,404,'#fff',C.muted,14,'6 5')+txt(702,184,'Production network',13,C.muted,650);
@@ -99,7 +99,7 @@ function renderFrame(t){
 
  s+=rect(36,580,1028,54,C.soft)+txt(55,613,captions[phase],17,C.ink,500);
  s+=txt(36,659,'Illustrative timing. Both planes run the same SchemaBot release, started with different config.',12,C.muted);
- s+=txt(36,678,'The data plane computes plans too, so the control plane never connects to the database.',12,C.muted);
+ s+=txt(36,678,'Staging has its own control plane and data planes, set up the same way. The data plane computes plans, so no control plane connects to a database.',12,C.muted);
  document.getElementById('art').innerHTML=s;return {phase,copy};
 }
 window.renderFrame=renderFrame;renderFrame(0);
