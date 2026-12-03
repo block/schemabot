@@ -332,6 +332,16 @@ func TestRefusedAsFinishedReadsAStopOrCancelRefusal(t *testing.T) {
 			assert.Equal(t, want, got)
 		})
 	}
+
+	nothingToCancel := templates.RenderNothingToControl(templates.SchemaErrorData{
+		CommandName: "cancel",
+		Environment: "development",
+		RequestedBy: "octocat",
+		ErrorDetail: "Schema change already completed, so there is nothing to cancel.",
+	})
+	got, ok := refusedAsFinished([]Comment{{ID: 5, Body: nothingToCancel}}, 4)
+	require.True(t, ok, "the reply headed by its outcome is read too")
+	assert.Equal(t, state.Apply.Completed, got)
 }
 
 // renderStartRefused renders SchemaBot's refusal of a start for an apply that

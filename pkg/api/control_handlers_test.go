@@ -524,5 +524,6 @@ func TestAlreadyFinishedConflictSaysHowTheSchemaChangeFinished(t *testing.T) {
 		err := alreadyFinishedConflict(tc.state, tc.operation)
 		assert.EqualError(t, err, tc.want)
 		assert.False(t, IsInternalControlError(err), "the refusal is a conflict the caller can read")
+		assert.Equal(t, apitypes.ErrCodeAlreadyFinished, ControlOperationErrorCode(err), "the PR comment heads the reply by this code")
 	}
 }

@@ -3735,5 +3735,5 @@ func alreadyFinishedConflict(applyState, operation string) error {
 	default:
 		finished = "already finished as " + state.NormalizeState(applyState)
 	}
-	return controlConflictf("schema change %s, so there is nothing to %s", finished, operation)
+	return controlConflictCodef(apitypes.ErrCodeAlreadyFinished, "schema change %s, so there is nothing to %s", finished, operation)
 }

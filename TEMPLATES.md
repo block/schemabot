@@ -4095,6 +4095,32 @@ If SchemaBot should manage them, ask a SchemaBot operator to add the directory t
 </details>
 
 <details>
+<summary><a name="nothing-to-cancel"></a><strong>Nothing To Cancel</strong></summary>
+
+
+## ℹ️ Nothing to Cancel
+
+**Environment**: `staging`
+
+*Requested by @jackjackbits at 2026-01-15 14:30:00 UTC*
+
+Schema change already completed, so there is nothing to cancel.
+</details>
+
+<details>
+<summary><a name="nothing-to-stop"></a><strong>Nothing To Stop</strong></summary>
+
+
+## ℹ️ Nothing to Stop
+
+**Environment**: `staging`
+
+*Requested by @jackjackbits at 2026-01-15 14:30:00 UTC*
+
+Apply `apply-a1b2c3d4e5f6` is already stopped. To resume it, comment `schemabot start apply-a1b2c3d4e5f6 -e staging`.
+</details>
+
+<details>
 <summary><a name="freeze-apply-refused"></a><strong>Freeze: Apply Refused</strong></summary>
 
 

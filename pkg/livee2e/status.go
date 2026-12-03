@@ -226,7 +226,7 @@ func finishedStatus(comments []Comment, applyID string) (string, bool) {
 // second, a release that names only its state, which a deployment can still
 // run while this check watches it.
 var alreadyFinishedReplies = []*regexp.Regexp{
-	regexp.MustCompile(`schema change (?:was |is )?already (completed|failed|cancelled|reverted|stopped|finished as [a-z_]+), so there is nothing to`),
+	regexp.MustCompile(`(?i)schema change (?:was |is )?already (completed|failed|cancelled|reverted|stopped|finished as [a-z_]+), so there is nothing to`),
 	regexp.MustCompile(`is already terminal \(current state: ([a-z_]+)\)`),
 }
 

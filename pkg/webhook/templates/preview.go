@@ -1738,6 +1738,30 @@ func PreviewCommentErrorGenericAutoPlan() string {
 	})
 }
 
+// PreviewCommentNothingToCancel renders the reply to a cancel of a schema
+// change that already completed: nothing is left to cancel.
+func PreviewCommentNothingToCancel() string {
+	return RenderNothingToControl(SchemaErrorData{
+		RequestedBy: previewRequestedBy,
+		Timestamp:   "2026-01-15 14:30:00",
+		Environment: "staging",
+		CommandName: action.Cancel,
+		ErrorDetail: "Schema change already completed, so there is nothing to cancel.",
+	})
+}
+
+// PreviewCommentNothingToStop renders the reply to a stop of a schema change
+// that is already stopped, which names the start that resumes it.
+func PreviewCommentNothingToStop() string {
+	return RenderNothingToControl(SchemaErrorData{
+		RequestedBy: previewRequestedBy,
+		Timestamp:   "2026-01-15 14:30:00",
+		Environment: "staging",
+		CommandName: action.Stop,
+		ErrorDetail: "Apply `apply-a1b2c3d4e5f6` is already stopped. To resume it, comment `schemabot start apply-a1b2c3d4e5f6 -e staging`.",
+	})
+}
+
 // PreviewCommentMissingEnv renders the "missing -e flag" error comment.
 func PreviewCommentMissingEnv() string {
 	return RenderMissingEnv(action.Plan)
