@@ -1304,6 +1304,12 @@ func durableIssueCommentCommandReady(result CommandResult) bool {
 // then the last word on the PR, and a status comment posted below it would
 // read as the apply's latest news. A failed lookup reports false, so the
 // status comment posts as it would have.
+//
+// The check suppresses the comment on a best-effort basis, not by ordering
+// the two writers: a summary that posts after this lookup and before the
+// status comment's own post still lands above it. The re-check after that
+// post finalizes the status comment on the apply's terminal rendering, so
+// the comment below the summary reads the same outcome, never a stale one.
 func (h *Handler) settledSummaryAlreadyPosted(ctx context.Context, repo string, pr int, apply *storage.Apply) bool {
 	current, err := h.service.Storage().Applies().Get(ctx, apply.ID)
 	if err != nil {
