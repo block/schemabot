@@ -362,6 +362,13 @@ type CheckStore interface {
 	// claimed the row.
 	MarkActionRequiredForApply(ctx context.Context, check *Check, apply *Apply) (bool, error)
 
+	// MarkActionRequiredForHeldApply is MarkActionRequiredForApply restricted to
+	// a row the apply still holds in progress. It is for a writer that publishes
+	// a terminal outcome after the fact: once the row is settled, whether by the
+	// apply's own terminal write or by a later plan that reconciled it, the
+	// outcome is already recorded or superseded, and the write changes nothing.
+	MarkActionRequiredForHeldApply(ctx context.Context, check *Check, apply *Apply) (bool, error)
+
 	// MarkCancelledApplyFailed marks stored check state as a terminal failure
 	// owned by a cancelled apply when a completed forward task proves that apply
 	// may have changed the target. The row may be owned by this apply, an older

@@ -633,11 +633,19 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 		})
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "freeze approve started"})
 	case action.SkipRevert:
+		if h.durableWebhookDispatch {
+			h.enqueueDurableIssueCommentCommand(ctx, w, metricApp, body, deliveryID, repo, pr, installationID, result.Action)
+			return
+		}
 		h.goSafe(repo, pr, installationID, deliveryID, func() {
 			h.handleSkipRevertCommand(repo, pr, installationID, requestedBy, result)
 		})
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "skip-revert started"})
 	case action.Revert:
+		if h.durableWebhookDispatch {
+			h.enqueueDurableIssueCommentCommand(ctx, w, metricApp, body, deliveryID, repo, pr, installationID, result.Action)
+			return
+		}
 		h.goSafe(repo, pr, installationID, deliveryID, func() {
 			h.handleRevertCommand(repo, pr, installationID, requestedBy, result)
 		})
@@ -1208,6 +1216,10 @@ func (h *Handler) processDurableIssueComment(ctx context.Context, event *storage
 		coreRetry, coreErr = h.releaseCommandCore(ctx, repo, pr, installationID, requestedBy, result)
 	case action.Freeze:
 		coreRetry, coreErr = h.freezeApproveCommandCore(ctx, repo, pr, installationID, requestedBy, result)
+	case action.Revert:
+		coreRetry, coreErr = h.revertCommandCore(ctx, repo, pr, installationID, requestedBy, result)
+	case action.SkipRevert:
+		coreRetry, coreErr = h.skipRevertCommandCore(ctx, repo, pr, installationID, requestedBy, result)
 	default:
 		// The ready-check and this routing switch are two enumerations of the
 		// durably dispatched command set; a command admitted by one and missing
@@ -1275,7 +1287,8 @@ func durableIssueCommentCommand(event *storage.WebhookEvent) (CommandResult, str
 // durable set classifies as not-ready even when it also trips a gate.
 func durableIssueCommentCommandReady(result CommandResult) bool {
 	switch result.Action {
-	case action.Apply, action.ApplyConfirm, action.Unlock, action.Rollback, action.RollbackConfirm, action.Cutover, action.Release, action.Freeze:
+	case action.Apply, action.ApplyConfirm, action.Unlock, action.Rollback, action.RollbackConfirm, action.Cutover, action.Release, action.Freeze,
+		action.Revert, action.SkipRevert:
 		return true
 	default:
 		return false

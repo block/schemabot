@@ -29,11 +29,11 @@ If you already ran [`schemabot init`](init.md), you can try the PR workflow from
 
 1. **Put your schema directory on GitHub.** SchemaBot reads `schemabot.yaml` and the schema files from the PR branch, so the directory `init` wrote (`schema/` by default) must be in a GitHub repository you can install an App on.
 2. **Get a webhook URL.** GitHub delivers PR comments to SchemaBot's `POST /webhook` endpoint.
-   - **On a laptop**, use [smee.io](https://smee.io), which GitHub [recommends](https://docs.github.com/en/webhooks/using-webhooks/handling-webhook-deliveries#setup) for webhook development. Open https://smee.io, click **Start a new channel**, and keep the channel URL for step 1. Then forward the channel to SchemaBot, and leave this running:
-     ```bash
-     npx smee-client --url https://smee.io/your-channel --target http://localhost:8080/webhook
-     ```
-   - **On a deployed server**, use its public URL, `https://your-domain.com/webhook`. See [Webhook Ingress](#webhook-ingress).
+    - **On a laptop**, use [smee.io](https://smee.io), which GitHub [recommends](https://docs.github.com/en/webhooks/using-webhooks/handling-webhook-deliveries#setup) for webhook development. Open https://smee.io, click **Start a new channel**, and keep the channel URL for step 1. Then forward the channel to SchemaBot, and leave this running:
+      ```bash
+      npx smee-client --url https://smee.io/your-channel --target http://localhost:8080/webhook
+      ```
+    - **On a deployed server**, use its public URL, `https://your-domain.com/webhook`. See [Webhook Ingress](#webhook-ingress).
 
 ## Create the App from the CLI
 

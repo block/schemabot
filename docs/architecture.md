@@ -405,7 +405,7 @@ or dispatching more work.
 
 The gRPC Tern path has additional remote-vs-stored reconciliation cases because
 control RPC acknowledgements and subsequent progress samples can arrive at
-different times. [`grpc-control-edge-cases.md`](grpc-control-edge-cases.md)
+different times. [`grpc-control-edge-cases.md`](design/grpc-control-edge-cases.md)
 tracks those scenario tables and the review checklist for future control work.
 
 ## Tern Layer (Orchestrator)

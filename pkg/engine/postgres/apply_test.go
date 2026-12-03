@@ -1351,9 +1351,11 @@ func TestPartitionedIndexBuildOutcomesNameTheirRemedies(t *testing.T) {
 		})
 	}
 
-	unsettled, known := refusalForOutcome(executor.CodePartitionedIndexUnsettled, "users")
-	assert.True(t, known)
-	assert.Nil(t, unsettled, "a build that a rerun resumes must stay retryable")
+	for _, code := range []executor.Code{executor.CodePartitionedIndexUnsettled, executor.CodePartitionedForeignKeyDeadlocked} {
+		r, known := refusalForOutcome(code, "users")
+		assert.True(t, known, "outcome %q", code)
+		assert.Nil(t, r, "outcome %q is a step a rerun resumes or redoes, so it must stay retryable", code)
+	}
 }
 
 // A reviewed index drop that ran, but whose check of which index it removed

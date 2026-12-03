@@ -49,6 +49,12 @@ prints at the end are the demonstration. It builds the LocalScale image first;
 
 See [docs/architecture.md](./docs/architecture.md) for an overview of how SchemaBot works.
 
+[docs/design/](./docs/design/) holds the design notes behind specific features: what was decided, the alternatives, and what a change to that code must preserve. Read the one that covers the code you are changing:
+
+- [gRPC control edge cases](./docs/design/grpc-control-edge-cases.md): how stop, start and cutover requests travel between the control and data planes, and the checklist for changing them
+- [Partition-aware index builds](./docs/design/partitioned-parent-index-flow.md): how an index on a partitioned PostgreSQL table is built one partition at a time
+- [Target credential self-heal](./docs/design/target-credential-self-heal.md): the startup probe of each target, and how a rotated credential is picked up without a restart
+
 ## Docs
 
 The README and the guides in `docs/` are also published as a website at [block.github.io/schemabot](https://block.github.io/schemabot/), along with an [llms.txt](https://block.github.io/schemabot/llms.txt) index for AI tools. A new guide needs an entry in both `nav` and `extra.descriptions` in `mkdocs.yml`. Run `make docs-site` to build the site locally. The build fails on a broken link or a guide missing from `mkdocs.yml`.

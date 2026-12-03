@@ -728,7 +728,8 @@ since it answers about a later moment than the one the write was authorized unde
 would report a refusal that never happened, or hide one that did. *Enforced:* `apply_id` ownership
 markers on `checks` rows, with the ownership read and the conditional write in one transaction
 under a row lock, and the three release paths (`CompleteForApply`,
-`MarkActionRequiredForApply`, `RecoverApplyOwnedCheckWithNoOpPlan`) enumerated on the store
+`MarkActionRequiredForApply` with its held-only form `MarkActionRequiredForHeldApply`,
+`RecoverApplyOwnedCheckWithNoOpPlan`) enumerated on the store
 interface (`pkg/storage/storage.go`, `pkg/storage/internal/sqlstore/checks.go`,
 `pkg/webhook/apply_check_records.go`); refusals are counted.
 
@@ -798,8 +799,10 @@ retry would spend the GitHub requests the bound exists to cap.
 apply owes a PR whose head moved past the commit its check names (`pkg/webhook/handler.go`),
 the plan that settles the rows a database left on earlier commits under an old type, and removes
 those it left in an environment it no longer has, which no later plan would store again (`settleLeftBehindChecks` in
-`pkg/webhook/pull_request.go`), and the durable delivery retry that re-runs a plan refused by the
-GitHub quota reserve once the quota resets (`pkg/webhook/durable_dispatch.go`).
+`pkg/webhook/pull_request.go`), the durable delivery retry that re-runs a plan refused by the
+GitHub quota reserve once the quota resets (`pkg/webhook/durable_dispatch.go`), and the merge gate
+request that publishes a completed apply's outcome on every environment's aggregate of the PR that
+ran it, retried under the request's attempt budget (`pkg/webhook/merge_gate_originating.go`).
 A concurrent stale publication can leave an obsolete blocker without arming these retries;
 that case requires another fold ([publication concurrency](check-runs.md#publication-concurrency)).
 
@@ -1480,7 +1483,7 @@ lock (`ClaimNext`, `RecordRetry` and `Settle`,
 
 ## Control operations (CO)
 
-Full doctrine: [grpc-control-edge-cases.md](grpc-control-edge-cases.md) and the Control
+Full doctrine: [grpc-control-edge-cases.md](design/grpc-control-edge-cases.md) and the Control
 Operations section of [AGENTS.md](../AGENTS.md).
 
 ### CO-1: Durable before acknowledged
@@ -1623,7 +1626,7 @@ Data-plane RPCs identify work by the operation's `external_id`, while every user
 (logs, comments, checks, CLI, HTTP) uses the string `apply_identifier`. Sending the user-facing ID
 to a data plane is a routing bug, and the internal numeric row ID appears on no surface at all.
 *Enforced:* the remote apply ID invariant
-([grpc-control-edge-cases.md](grpc-control-edge-cases.md)); ID resolution at the API boundary
+([grpc-control-edge-cases.md](design/grpc-control-edge-cases.md)); ID resolution at the API boundary
 (`pkg/api/control_handlers.go`); and the local client's resolution of a control request's apply
 identifier within its own database and environment scope (`resolveControlApply` and
 `activeTaskForControlApply`, `pkg/tern/local_control.go`).
@@ -2259,7 +2262,7 @@ feed a plan end it on any table they cannot read (`fetchCurrentSchema` in
 They also end it on a VSchema reported missing for a keyspace the target still has
 (`fetchKeyspaceVSchema` in `pkg/engine/planetscale/branch.go`). A table declared by two
 desired schema files fails planning on every engine through one rule
-(`ddl.TableDeclarations` in `pkg/ddl/table_declarations.go`, applied by `pkg/engine/spirit/spirit.go`,
+(`engine.TableDeclarations` in `pkg/engine/table_declarations.go`, applied by `pkg/engine/spirit/spirit.go`,
 `pkg/engine/planetscale/plan.go` and `refuseTableDeclaredTwice` in `pkg/engine/postgres/postgres.go`).
 A namespace the plan withholds, through `ignore_namespaces` or a targets entry's selection, is
 refused on a target diffed as one unit rather than read as deleted (`planWithEngine` in

@@ -86,15 +86,11 @@ nav:
       - locks.md
       - rollback.md
       - pending-drops.md
-      - throttle.md
       - storage-schema.md
       - storage-outage-behavior.md
-      - target-credential-self-heal.md
   - How it works:
       - architecture.md
       - invariants.md
-      - grpc-control-edge-cases.md
-      - partitioned-parent-index-flow.md
       - inspiration.md
       - release.md
 
@@ -182,9 +178,6 @@ extra:
     pending-drops.md: >-
       An opt-in quarantine for MySQL that renames a dropped table instead of
       destroying it, so it can be restored until a retention period ends.
-    throttle.md: >-
-      Where each engine documents how it slows or pauses a schema change to
-      protect the database under load.
     storage-schema.md: >-
       How SchemaBot keeps its own bookkeeping database in shape across
       deploys, adding what is missing and never destroying state.
@@ -192,21 +185,12 @@ extra:
       How a SchemaBot server behaves when its own storage database is
       unreachable, during a failover, credential rotation, or network
       partition.
-    target-credential-self-heal.md: >-
-      The design for checking database credentials at startup and recovering
-      when a target's credentials are rotated.
     architecture.md: >-
       How the pieces of SchemaBot fit together, following a schema change
       from pull request to finished apply.
     invariants.md: >-
       The safety rules SchemaBot enforces in shipped code, why each one
       matters, and where it is enforced.
-    grpc-control-edge-cases.md: >-
-      A maintainer worksheet on edge cases in stop, start, and cutover
-      requests over the gRPC data plane.
-    partitioned-parent-index-flow.md: >-
-      The design decision for building indexes online on partitioned
-      PostgreSQL tables.
     inspiration.md: >-
       The projects and ideas that shaped SchemaBot.
     release.md: >-

@@ -49,6 +49,8 @@ func TestIgnoredTablesRefuseDeclared(t *testing.T) {
 
 	err := ignored.RefuseDeclared("app", []string{"users", "flyway_schema_history"})
 	require.Error(t, err)
+	var refused *PlanRefusedError
+	assert.ErrorAs(t, err, &refused, "a withheld table a schema file declares is a plan refusal")
 	assert.Contains(t, err.Error(), `"flyway_schema_history"`)
 	assert.Contains(t, err.Error(), `namespace "app"`)
 	assert.Contains(t, err.Error(), "Remove the entry or the schema file")
@@ -58,6 +60,7 @@ func TestIgnoredTablesRefuseDeclared(t *testing.T) {
 	// failure tells an operator the whole set to reconcile.
 	err = ignored.RefuseDeclared("app", []string{"legacy_audit_log", "flyway_schema_history", "legacy_audit_log"})
 	require.Error(t, err)
+	assert.ErrorAs(t, err, &refused)
 	assert.Contains(t, err.Error(), `"flyway_schema_history", "legacy_audit_log"`)
 }
 
@@ -234,12 +237,15 @@ func TestIgnoredTablesRefuseDeclaredPattern(t *testing.T) {
 
 	err := ignored.RefuseDeclared("app", []string{"orders", "relay_1_feed"})
 	require.Error(t, err)
+	var refused *PlanRefusedError
+	assert.ErrorAs(t, err, &refused, "a pattern matching a declared table is a plan refusal")
 	assert.Equal(t,
 		`ignore_tables entry "/relay_\d+_feed/" matches "relay_1_feed", which a schema file in namespace "app" declares. Narrow the pattern so it no longer matches it, or remove the schema file`,
 		err.Error())
 
 	err = ignored.RefuseDeclared("app", []string{"relay_2_feed", "Relay_1_Feed"})
 	require.Error(t, err)
+	assert.ErrorAs(t, err, &refused)
 	assert.Equal(t,
 		`ignore_tables entry "/relay_\d+_feed/" matches "Relay_1_Feed", "relay_2_feed", which schema files in namespace "app" declare. Narrow the pattern so it no longer matches them, or remove the schema files`,
 		err.Error(), "the refusal ignores case, as it does for plain entries")
@@ -269,6 +275,7 @@ func TestIgnoredTablesRefuseDeclaredPattern(t *testing.T) {
 	mixed := mustIgnoredTables(t, "legacy_audit_log", `/relay_\d+_feed/`)
 	err = mixed.RefuseDeclared("app", []string{"legacy_audit_log", "relay_1_feed"})
 	require.Error(t, err)
+	assert.ErrorAs(t, err, &refused)
 	assert.Equal(t,
 		`ignore_tables entries "/relay_\d+_feed/" (matching "relay_1_feed"), "legacy_audit_log" are also declared by schema files in namespace "app". Remove the entries or the schema files, narrowing a pattern instead where it still has tables to withhold`,
 		err.Error())

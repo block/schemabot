@@ -824,6 +824,14 @@ type ForeignKeyCatalog struct {
 	OnDelete          string   `json:"on_delete,omitempty"`
 }
 
+// PullBudget bounds how long POST /api/pull may spend reading a database's live
+// schema. It sits below the 30-second request timeout both the server and the
+// CLI hold every request to, so a pull that cannot finish stops reading and
+// answers in time to be delivered, instead of having its connection cut under
+// it. Members and namespaces are read concurrently, so a pull that needs longer
+// than this is stuck on a slow target rather than wide.
+const PullBudget = 28 * time.Second
+
 // PullSchemaRequest is the HTTP request body for POST /api/pull.
 type PullSchemaRequest struct {
 	Database    string `json:"database"`

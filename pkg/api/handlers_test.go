@@ -2674,12 +2674,16 @@ func TestExecutePullSchemaPullsRequestedNamespaces(t *testing.T) {
 	assert.Equal(t, int32(2), resp.TableCount)
 	assert.Contains(t, resp.Namespaces, "orders_production")
 	assert.Contains(t, resp.Namespaces, "orders_audit_production")
+	// A target's namespaces are read concurrently, so which namespaces were
+	// asked for is the property, not the order the calls arrived in.
 	require.Len(t, mockClient.pullSchemaReqs, 2)
-	assert.Equal(t, "orders-logical", mockClient.pullSchemaReqs[0].Database)
-	assert.Equal(t, "orders_production", mockClient.pullSchemaReqs[0].Namespace)
-	assert.Equal(t, ternv1.PullCatalogDetail_PULL_CATALOG_DETAIL_DETAILED, mockClient.pullSchemaReqs[0].CatalogDetail)
-	assert.Equal(t, "orders_audit_production", mockClient.pullSchemaReqs[1].Namespace)
-	assert.Equal(t, ternv1.PullCatalogDetail_PULL_CATALOG_DETAIL_DETAILED, mockClient.pullSchemaReqs[1].CatalogDetail)
+	pulledNamespaces := make([]string, 0, len(mockClient.pullSchemaReqs))
+	for _, req := range mockClient.pullSchemaReqs {
+		pulledNamespaces = append(pulledNamespaces, req.Namespace)
+		assert.Equal(t, "orders-logical", req.Database)
+		assert.Equal(t, ternv1.PullCatalogDetail_PULL_CATALOG_DETAIL_DETAILED, req.CatalogDetail)
+	}
+	assert.ElementsMatch(t, []string{"orders_production", "orders_audit_production"}, pulledNamespaces)
 	for _, req := range mockClient.pullSchemaReqs {
 		assert.Equal(t, []string{"orders_production", "orders_audit_production"}, req.ImportNamespaces,
 			"every call names the whole import, so a reference between its namespaces meets the plan's rules")
