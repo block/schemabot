@@ -1125,11 +1125,21 @@ func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string
 			return true, fmt.Errorf("rollback-confirm command mark check in_progress for rollback apply %s %s#%d: run cancelled: %w (check error: %w)",
 				apply.ApplyIdentifier, repo, pr, runErr, err)
 		}
-		h.logger.Error("failed to mark check in_progress for rollback",
-			append(apply.LogAttrs(), "command", action.RollbackConfirm, "error", err)...)
-		h.postCommandError(repo, pr, installationID, action.RollbackConfirm, environment, requestedBy,
+		if isApplyStartCheckRefusal(err) {
+			h.logger.Warn("rollback-confirm left the check as it is for the rollback apply because a review-time block refuses the claim",
+				append(apply.LogAttrs(), "command", action.RollbackConfirm, "error", err)...)
+			h.postCommandError(repo, pr, installationID, action.RollbackConfirm, environment, requestedBy,
+				rollbackCheckUpdateFailedMessage(err, database, environment))
+			return false, nil
+		}
+		// The apply is stored, so the re-drive finds it running and claims
+		// the check from stored state, as any later confirm of the plan does.
+		h.logger.Error("failed to mark check in_progress for rollback; the command stays retryable and the next rollback-confirm of this plan claims it",
+			append(apply.LogAttrs(), "command", action.RollbackConfirm, "delivery_id", result.DeliveryID, "error", err)...)
+		h.postRollbackConfirmRetryableError(repo, pr, installationID, environment, requestedBy, result.SuppressRetryComments,
 			rollbackCheckUpdateFailedMessage(err, database, environment))
-		return false, nil
+		return true, fmt.Errorf("rollback-confirm command mark check in_progress for rollback apply %s %s#%d: %w",
+			apply.ApplyIdentifier, repo, pr, err)
 	}
 
 	// Post initial progress comment for the observer to edit. VSchema status is
@@ -1217,6 +1227,15 @@ func (h *Handler) answerRollbackAlreadyConfirmed(ctx context.Context, repo strin
 				existing.ApplyIdentifier, repo, pr, claimErr)
 		}
 	}
+	if repair != nil && !data.Finished && !start.checkUnclaimed {
+		// The check row names the rollback, but the Check Run is published
+		// only after the row is written, so a run that stopped in between left
+		// it showing the apply being rolled back. Recomputing the aggregate is
+		// idempotent, and a repeated confirm is rare and human-driven.
+		h.logger.Info("rollback-confirm found the check row already naming the running rollback apply; refreshing the aggregate Check Run from stored check state",
+			append(existing.LogAttrs(), "command", action.RollbackConfirm, "head_sha", start.checkHeadSHA)...)
+		h.updateAggregateCheck(ctx, repair.client, repo, pr, start.checkHeadSHA)
+	}
 	h.postComment(repo, pr, installationID, templates.RenderRollbackAlreadyConfirmed(data))
 	if start.progressCommentMissing {
 		h.logger.Info("rollback-confirm found no progress comment for the running rollback apply; posting it",
@@ -1248,6 +1267,10 @@ type rollbackStartRepair struct {
 type rollbackStartGaps struct {
 	checkUnclaimed         bool
 	progressCommentMissing bool
+	// checkHeadSHA is the head the stored check row names, which the
+	// aggregate Check Run is refreshed for when the row already names the
+	// apply.
+	checkHeadSHA string
 }
 
 // readRollbackStartGaps reads the PR's check row and the apply's tracked
@@ -1267,8 +1290,11 @@ func (h *Handler) readRollbackStartGaps(ctx context.Context, repo string, pr int
 		checkUnclaimed:         check == nil || check.ApplyID != apply.ID,
 		progressCommentMissing: tracked == nil,
 	}
+	if check != nil {
+		gaps.checkHeadSHA = check.HeadSHA
+	}
 	if !gaps.checkUnclaimed && !gaps.progressCommentMissing {
-		h.logger.Debug("running rollback apply already has its check claim and progress comment; the rollback-confirm only answers",
+		h.logger.Debug("running rollback apply already has its check claim and progress comment; the rollback-confirm refreshes the aggregate Check Run and answers",
 			append(apply.LogAttrs(), "command", action.RollbackConfirm, "github_comment_id", tracked.GitHubCommentID)...)
 	}
 	return gaps, nil

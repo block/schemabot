@@ -2,7 +2,9 @@ package webhook
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -22,6 +24,15 @@ type redriveTestCheckStore struct {
 	upsertErr error
 
 	upserts []*storage.Check
+}
+
+// GetByPR serves the stored row as the PR's only check, which the aggregate
+// Check Run is recomputed from.
+func (s *redriveTestCheckStore) GetByPR(context.Context, string, int) ([]*storage.Check, error) {
+	if s.stored == nil {
+		return nil, nil
+	}
+	return []*storage.Check{s.stored}, nil
 }
 
 func (s *redriveTestCheckStore) Get(context.Context, string, int, string, string, string) (*storage.Check, error) {
@@ -174,8 +185,23 @@ func TestRollbackConfirmOnlyAnswersWhenTheRollbackStartIsComplete(t *testing.T) 
 	t.Run("running rollback with its check claimed and progress comment tracked", func(t *testing.T) {
 		client, mux := setupGitHubServer(t)
 		comments := recordComments(t, mux)
+		mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"number":1,"state":"open","merged":false,"head":{"sha":"abc123"}}`))
+		})
+		var published []string
+		mux.HandleFunc("POST /repos/octocat/hello-world/check-runs", func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Status string `json:"status"`
+			}
+			assert.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+			published = append(published, body.Status)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":1}`))
+		})
 		st, prior := newRedriveTestStorage(state.Apply.Running)
-		st.checks.stored = &storage.Check{ApplyID: prior.ID, Status: checkStatusInProgress}
+		st.checks.stored = &storage.Check{ApplyID: prior.ID, Status: checkStatusInProgress, HeadSHA: "abc123", HasChanges: true,
+			Environment: "staging", DatabaseType: "mysql", DatabaseName: "orders"}
 		st.applyComment.tracked = &storage.ApplyComment{ApplyID: prior.ID, CommentState: state.Comment.Progress, GitHubCommentID: 900}
 		h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
 
@@ -183,7 +209,12 @@ func TestRollbackConfirmOnlyAnswersWhenTheRollbackStartIsComplete(t *testing.T) 
 
 		require.NoError(t, err)
 		assert.False(t, retry)
-		assert.Empty(t, st.checks.upserts, "a check row that already names the rollback is not written again")
+		for _, written := range st.checks.upserts {
+			assert.NotEqual(t, "staging", written.Environment,
+				"a check row that already names the rollback is not claimed again; only the aggregate's own row is written")
+		}
+		assert.Equal(t, []string{checkStatusInProgress}, published,
+			"the aggregate Check Run is published from the stored row, so a run that stopped after writing the row still shows the rollback in progress")
 		answer := requireComment(t, comments, "already running answer")
 		assert.Contains(t, answer, "## Rollback Already Running")
 		assert.Empty(t, comments, "a repeated confirm posts only its answer")
@@ -303,13 +334,11 @@ func TestRollbackConfirmDispatchCancelledByTheRunStaysRetryable(t *testing.T) {
 	defer cancel()
 	plan := pinnedRollbackPlan()
 	lockStore := &rollbackConfirmTestLockStore{locks: []*storage.Lock{pinnedRollbackLock()}}
-	st := &rollbackConfirmTestStorage{
-		locks: lockStore,
-		plans: &cancelOnSecondGetPlanStore{
-			rollbackConfirmTestPlanStore: rollbackConfirmTestPlanStore{plans: map[string]*storage.Plan{plan.PlanIdentifier: plan}},
-			cancel:                       cancel,
-		},
+	plans := &cancelOnSecondGetPlanStore{
+		rollbackConfirmTestPlanStore: rollbackConfirmTestPlanStore{plans: map[string]*storage.Plan{plan.PlanIdentifier: plan}},
+		cancel:                       cancel,
 	}
+	st := &rollbackConfirmTestStorage{locks: lockStore, plans: plans}
 	h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
 	command := rollbackConfirmCommand()
 	command.SuppressRetryComments = true
@@ -324,4 +353,6 @@ func TestRollbackConfirmDispatchCancelledByTheRunStaysRetryable(t *testing.T) {
 	assert.False(t, h.service.HasPendingObserver("orders", "default", "staging"),
 		"the cancelled dispatch must withdraw the observer it registered")
 	assert.Empty(t, comments, "no failure comment may precede the re-drive's answer")
+	assert.Equal(t, 2, plans.gets,
+		"the cancel must land on the dispatch's plan read; another plan read before it would move the cancel off the dispatch")
 }

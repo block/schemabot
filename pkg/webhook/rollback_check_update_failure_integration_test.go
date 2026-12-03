@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/webhook/action"
 )
 
 // checkStartFailingStorage serves a check store that can refuse the stored
@@ -109,6 +110,59 @@ func rollbackConfirmWithCheckStartFailure(t *testing.T, dbName string, failing *
 	body := awaitCommentContaining(t, result, commentText)
 	requireSingleRollbackApply(t, svc, dbName)
 	return body
+}
+
+// A durable rollback-confirm whose rollback was stored but whose check claim
+// failed on storage stays retryable and posts nothing, because the apply is
+// stored and the re-drive finishes its start: it finds the rollback running,
+// starts nothing new, claims the check for it and answers once.
+func TestE2EDurableRollbackConfirmCheckClaimFailureIsHealedByTheReDrive(t *testing.T) {
+	dbName := "webhook_rb_check_redrive"
+	failing := &checkStartFailingStore{err: errors.New(rollbackInternalFailureText)}
+	svc := setupE2EServiceWithStorage(t, dbName, func(st storage.Storage) storage.Storage {
+		failing.CheckStore = st.Checks()
+		return &checkStartFailingStorage{Storage: st, checks: failing}
+	})
+	applyID := seedCompletedIndexApply(t, svc, dbName)
+
+	mux := http.NewServeMux()
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	client := gh.NewClient(nil)
+	client.BaseURL, _ = url.Parse(server.URL + "/")
+	result := setupFakeGitHubForPlan(t, mux, map[string]string{
+		"users.sql": rollbackTestSchemaWithIndex,
+	}, fmt.Sprintf("database: %s\ntype: mysql\n", dbName), dbName)
+	h := newE2EHandler(t, svc, client)
+
+	storedApply, err := svc.Storage().Applies().Get(t.Context(), applyID)
+	require.NoError(t, err)
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, buildWebhookRequest(t, webhookPayloadOpts{
+		comment: fmt.Sprintf("schemabot rollback %s -e staging", storedApply.ApplyIdentifier),
+		isPR:    true,
+	}, nil))
+	require.Equal(t, http.StatusOK, rr.Code)
+	awaitCommentContaining(t, result, "Rollback Plan")
+
+	command := CommandResult{Action: action.RollbackConfirm, Environment: "staging", AllowUnsafe: true, SuppressRetryComments: true, DeliveryID: "delivery-1"}
+	failing.armed.Store(true)
+	retry, err := h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", command)
+	require.Error(t, err)
+	assert.True(t, retry, "the rollback is stored, so the re-drive claims the check")
+	assert.Contains(t, err.Error(), "mark check in_progress for rollback apply")
+	rollbackApply := requireSingleRollbackApply(t, svc, dbName)
+
+	failing.armed.Store(false)
+	retry, err = h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", command)
+	require.NoError(t, err)
+	assert.False(t, retry)
+	awaitCommentContaining(t, result, "Rollback Already Running")
+	assert.Equal(t, rollbackApply.ID, requireSingleRollbackApply(t, svc, dbName).ID, "the re-drive starts no second rollback")
+	check, err := svc.Storage().Checks().Get(t.Context(), "octocat/hello-world", 1, "staging", "mysql", dbName)
+	require.NoError(t, err)
+	require.NotNil(t, check)
+	assert.Equal(t, rollbackApply.ID, check.ApplyID, "the re-drive claims the check for the running rollback")
 }
 
 // A rollback-confirm whose rollback was accepted but whose required status check
