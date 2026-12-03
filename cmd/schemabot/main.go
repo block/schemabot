@@ -19,6 +19,6 @@ var (
 )
 
 func main() {
-	tunnel.Register(quicktunnel.Opener(version))
+	tunnel.Register(quicktunnel.Provider(version))
 	cli.Main(cli.Build{Version: version, Commit: commit, Date: date})
 }

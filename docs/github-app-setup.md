@@ -382,7 +382,7 @@ See [deploy/aws/](../deploy/aws/) for a complete example using App Runner.
 
 If SchemaBot runs on Kubernetes, pods aren't publicly accessible by default. You'll need an ingress path — for example, an API Gateway or reverse proxy in front of an internal load balancer, or an ingress controller like nginx or Traefik with a route to `/webhook`.
 
-For local development and PR testing, `schemabot serve --tunnel` gives a laptop a public webhook address, so you can test the full PR workflow without deploying anything (see [Start SchemaBot](#5-start-schemabot)). It points the App's webhook at the tunnel, so use an App of your own: an App that already serves a deployment would stop sending that deployment its webhooks.
+For local development and PR testing, `schemabot serve --tunnel` gives a laptop a public webhook address, so you can test the full PR workflow without deploying anything (see [Start SchemaBot](#5-start-schemabot)). While it runs, the App's webhook points at the tunnel, and it points back where it was when the server stops. It refuses an App whose webhook points at a deployment, so use an App of your own for this.
 
 ### IP Allowlisting
 

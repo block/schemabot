@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"runtime"
 	"strings"
 	"sync"
@@ -60,11 +61,25 @@ var (
 	opened sync.Mutex
 )
 
-// Opener returns the tunnel.Opener the schemabot binary registers.
-func Opener(version string) tunnel.Opener {
-	return func(ctx context.Context, origin string, logger *slog.Logger) (tunnel.Tunnel, error) {
-		return open(ctx, version, origin, logger)
+// Provider returns the quick tunnel provider the schemabot binary registers.
+func Provider(version string) tunnel.Provider {
+	return tunnel.Provider{
+		Open: func(ctx context.Context, origin string, logger *slog.Logger) (tunnel.Tunnel, error) {
+			return open(ctx, version, origin, logger)
+		},
+		Issued: Issued,
 	}
+}
+
+// Issued reports whether webhookURL is a quick tunnel address. Quick tunnels
+// are https on a random subdomain of trycloudflare.com, and one that has
+// stopped serves no one, so a server may point an App away from it.
+func Issued(webhookURL string) bool {
+	u, err := url.Parse(webhookURL)
+	if err != nil {
+		return false
+	}
+	return u.Scheme == "https" && strings.HasSuffix(u.Hostname(), ".trycloudflare.com")
 }
 
 func open(ctx context.Context, version, origin string, logger *slog.Logger) (tunnel.Tunnel, error) {

@@ -77,7 +77,7 @@ func TestOpenWaitsForTheEdgeConnection(t *testing.T) {
 	f := &fakeCloudflared{hostname: "gentle-river-lake.trycloudflare.com", connectAfter: 3, stop: make(chan error)}
 	useFake(t, f)
 
-	tun, err := Opener("v1.2.3")(t.Context(), "http://127.0.0.1:4567", discard())
+	tun, err := Provider("v1.2.3").Open(t.Context(), "http://127.0.0.1:4567", discard())
 	require.NoError(t, err)
 	assert.Equal(t, "https://gentle-river-lake.trycloudflare.com", tun.URL())
 	assert.Greater(t, f.readyPolls.Load(), int32(3), "returned only after cloudflared reported a connection")
@@ -93,7 +93,7 @@ func TestOpenWaitsForTheEdgeConnection(t *testing.T) {
 // A cloudflared that cannot start fails Open with its error.
 func TestOpenFailsWhenCloudflaredExits(t *testing.T) {
 	useFake(t, &fakeCloudflared{exitErr: errors.New("failed to request quick Tunnel")})
-	_, err := Opener("dev")(t.Context(), "http://127.0.0.1:4567", discard())
+	_, err := Provider("dev").Open(t.Context(), "http://127.0.0.1:4567", discard())
 	require.ErrorContains(t, err, "failed to request quick Tunnel")
 }
 
@@ -102,7 +102,7 @@ func TestOpenFailsWhenCloudflaredExits(t *testing.T) {
 func TestDoneReportsATunnelThatStops(t *testing.T) {
 	f := &fakeCloudflared{hostname: "a.trycloudflare.com", stop: make(chan error)}
 	useFake(t, f)
-	tun, err := Opener("dev")(t.Context(), "http://127.0.0.1:4567", discard())
+	tun, err := Provider("dev").Open(t.Context(), "http://127.0.0.1:4567", discard())
 	require.NoError(t, err)
 
 	f.stop <- errors.New("edge connection lost")
@@ -120,14 +120,32 @@ func TestDoneReportsATunnelThatStops(t *testing.T) {
 func TestOneTunnelAtATime(t *testing.T) {
 	f := &fakeCloudflared{hostname: "a.trycloudflare.com", stop: make(chan error)}
 	useFake(t, f)
-	tun, err := Opener("dev")(t.Context(), "http://127.0.0.1:4567", discard())
+	tun, err := Provider("dev").Open(t.Context(), "http://127.0.0.1:4567", discard())
 	require.NoError(t, err)
 
-	_, err = Opener("dev")(t.Context(), "http://127.0.0.1:4568", discard())
+	_, err = Provider("dev").Open(t.Context(), "http://127.0.0.1:4568", discard())
 	require.ErrorContains(t, err, "already open")
 
 	require.NoError(t, tun.Close())
-	again, err := Opener("dev")(t.Context(), "http://127.0.0.1:4568", discard())
+	again, err := Provider("dev").Open(t.Context(), "http://127.0.0.1:4568", discard())
 	require.NoError(t, err, "a closed tunnel frees the process for another")
 	require.NoError(t, again.Close())
+}
+
+// A server may take over an App's webhook from an earlier quick tunnel, and
+// only from one: an address that merely mentions trycloudflare.com belongs to
+// someone else.
+func TestIssuedRecognizesQuickTunnelAddresses(t *testing.T) {
+	for webhookURL, issued := range map[string]bool{
+		"https://gentle-river-lake.trycloudflare.com/webhook": true,
+		"https://gentle-river-lake.trycloudflare.com":         true,
+		"http://gentle-river-lake.trycloudflare.com/webhook":  false,
+		"https://trycloudflare.com/webhook":                   false,
+		"https://trycloudflare.com.example.com/webhook":       false,
+		"https://example.com/webhook?x=.trycloudflare.com":    false,
+		"https://schemabot.example.com/webhook":               false,
+		"":                                                    false,
+	} {
+		assert.Equal(t, issued, Issued(webhookURL), webhookURL)
+	}
 }
