@@ -2,7 +2,7 @@
 
 The `schemabot` CLI shows what SchemaBot is running on a database: each apply's state, per-table progress, ETA, and logs, in any environment. It reads from the SchemaBot server, not from GitHub, so it still works when PR comments stop updating.
 
-These are terminal commands, not PR comments. Reading status, progress, history, plans, and logs needs only read access, and you can run them without asking each time. Run `progress` with `--no-watch`: watching, it has keys that stop or cancel the apply, or run its cutover. Commands that change something, such as `stop` or `cutover`, follow the same [command policy](command-policy.md) in the terminal as on the PR. Apply or roll back a PR's change from the PR: hand over any terminal `apply` or `rollback`, because it skips the PR's environment order and confirmation, and can skip the database lock.
+These are terminal commands, not PR comments. Reading status, progress, history, plans, and logs needs only read access, and you can run them without asking each time. Run `progress` with `--no-watch` or `--json`: watching, it runs until the change settles, and at a terminal it has keys that stop or cancel the apply, or run its cutover. Commands that change something, such as `stop` or `cutover`, follow the same [command policy](command-policy.md) in the terminal as on the PR. Apply or roll back a PR's change from the PR: hand over any terminal `apply` or `rollback`, because it skips the PR's environment order and confirmation, and can skip the database lock.
 
 ## Set up
 
@@ -12,6 +12,8 @@ Install a released binary from the [releases page](https://github.com/block/sche
 schemabot configure
 schemabot status
 ```
+
+`schemabot version` prints the build without a server or credentials, so run it first when the user asks which version they have or when you report a problem.
 
 If the server requires authentication, `schemabot login` caches a token. [Connect to a server](https://github.com/block/schemabot/blob/main/docs/cli.md#connect-to-a-server) has the details. If your team runs the CLI through its own wrapper, use that instead; see [Your team's wrapper](#your-teams-wrapper).
 
@@ -64,5 +66,5 @@ schemabot logs apply-3f9a2c71
 
 - Prefer `--json` where a command offers it (`databases`, `status`, `progress`, `list-plans`, `logs`, `locks`, `plan`, `pull`), and `status --json` or `progress --json` for a snapshot.
 - A control command (`cutover`, `start`, `stop`, `cancel`, `release`, `revert`, `skip-revert`, `unlock`) with `--json` prints one acknowledgement, whose `outcome` says whether SchemaBot recorded the request, and never opens the watcher. It is not the effect: follow the apply with `progress --json`. `cancel --json` waits up to 30 seconds for the cancel to settle and reports what happened; `unlock --json` has no apply to follow. Running either is still decided by `command-policy.md`: `cancel` and `unlock` are handed over in production, `unlock --force` is never run, and `-y` or `--auto-approve` is never added to answer for the person.
-- Never run a watching `progress`: it runs until the change finishes, and its keys change the apply. Take a `status`, `progress --no-watch`, or `progress --json` snapshot and check again later.
+- Never run a watching `progress`: without a terminal it follows the change as log lines until it settles, and at a terminal its keys change the apply. Take a `status`, `progress --no-watch`, or `progress --json` snapshot and check again later.
 - [Use the CLI from scripts and agents](https://github.com/block/schemabot/blob/main/docs/cli.md#use-the-cli-from-scripts-and-agents) covers exit codes and output formats.

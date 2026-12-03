@@ -15,9 +15,9 @@ to see what is changing across your fleet.
 | Build an integration | [Use structured output](#use-the-cli-from-scripts-and-agents) |
 | Converge SchemaBot's own storage schema | [Storage schema guide](storage-schema.md) |
 
-The examples use a MySQL database named `shop` in `staging`.
-Substitute a database and environment from your server's inventory. The local
-quick start uses `testapp`; it does not create the `shop` database shown here.
+The examples use a MySQL database named `shop`, the database the
+[sample](init.md) creates, in `staging`. Substitute a database and environment
+from your server's inventory.
 
 ## Initialize your database
 
@@ -500,7 +500,7 @@ Do you want to apply these changes? Only 'yes' will be accepted: yes
 The animation shows the progress after confirmation. `-y` skips the prompt;
 it does not grant permissions or bypass safety checks. Without a terminal, as
 under an agent, in CI, or with output sent to a file, `apply`, `rollback`,
-`start`, and `release` follow progress as log lines, the same as `-o log`.
+`start`, `release`, and `progress` follow progress as log lines, the same as `-o log`.
 That changes only how progress is shown. A PlanetScale apply or rollback
 still holds its deploy request for review, and the log names the `start`
 command that deploys it. To deploy without review, choose `-o log` or
@@ -1628,6 +1628,14 @@ A rollout of several targets offers the same keys: `s` stops every target still 
 </details>
 
 ## Use the CLI from scripts and agents
+
+`schemabot version` prints the build, the same line as `--version`, without a
+server or credentials:
+
+```console
+$ schemabot version
+v0.1.91 (commit: 8b7a085f12fcf56cc7a288a316e95f29a916fa92)
+```
 
 Prefer structured output when another program consumes the result:
 
