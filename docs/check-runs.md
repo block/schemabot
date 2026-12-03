@@ -222,7 +222,10 @@ aggregate checks) can and cannot affect in a later environment:
 The bound holds because of rules that future changes must preserve:
 
 - **Single consumer.** The prior-environment check feeds exactly one decision:
-  the promotion gate. It must never feed actor policy, plan content, lint
+  the promotion gate. After the gate blocks, the trusted check can also supply
+  database and tenant names for commands shown in the PR comment. SchemaBot
+  runs the usual authorization and apply checks when an operator submits one.
+  The prior check must never feed actor policy, plan content, lint
   decisions, or unsafe-change allowances.
 - **Identity, not names.** Gates trust check runs only from the GitHub App
   identities in `trusted-check-app-slugs`. Forging the sequencing signal
@@ -1683,7 +1686,7 @@ another SchemaBot deployment.
 | Prior environment state | Apply allowed? | Reason |
 | --- | --- | --- |
 | `success` on the PR head commit | Yes | Prior environment is clean for the commit being applied. |
-| `action_required` on the PR head commit | No | Apply the prior environment first. |
+| `action_required` on the PR head commit | No | Apply each verified pending database. If a remote check gives no verified list, open the linked check for details. |
 | `action_required` held by a stopped apply | No | Start the stopped apply in the prior environment again. |
 | `in_progress` | No | Wait for the prior environment to finish. |
 | `failure` on the PR head commit | No | Fix and re-apply the prior environment. |
@@ -1710,6 +1713,14 @@ environment:
   the apply is blocked; when it is `action_required` with a stopped-apply title
   such as "1 apply stopped", the blocked comment asks for the stopped apply to
   be started again instead of for a fresh apply.
+
+For a remote check with pending schema changes, the publishing deployment can
+put a versioned `schemabot:pending-databases:v1` marker on the first line of
+the check summary. It names the prior environment, the complete list of
+verified pending databases, and the tenant when configured. The blocked
+comment uses that list to show one scoped apply command per database. If the
+marker is missing, invalid, or for a different environment, the comment links
+to the exact blocking check for details. This also works with older publishers.
 
 The GitHub lookup verifies which App created the check run: only this
 deployment's own GitHub App and the sibling deployment Apps listed in

@@ -2061,6 +2061,16 @@ func PreviewCommentApplyBlockedByPriorEnv() string {
 	return RenderPendingPriorDatabases("testapp", "production", "staging", "", []string{"accounts", "ledger"})
 }
 
+// PreviewCommentPendingPriorTenant shows a scoped apply for one pending database.
+func PreviewCommentPendingPriorTenant() string {
+	return RenderPendingPriorDatabases("testapp", "production", "staging", "payments", []string{"accounts"})
+}
+
+// PreviewCommentBlockedByPriorCheck shows the fallback for incomplete evidence.
+func PreviewCommentBlockedByPriorCheck() string {
+	return RenderApplyBlockedByPriorCheck("testapp", "production", "staging", "https://github.com/example/app/runs/123")
+}
+
 // PreviewCommentApplyBlockedByPriorEnvFailed renders a sample "production blocked by failed staging" comment.
 func PreviewCommentApplyBlockedByPriorEnvFailed() string {
 	return RenderApplyBlockedByPriorEnv("testapp", "production", "staging", "failed", "Fix the issue and re-apply staging")

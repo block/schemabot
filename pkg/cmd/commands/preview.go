@@ -146,6 +146,7 @@ func (cmd *PreviewCmd) Run(g *Globals) error {
 		templates.PreviewCommentApplyBlocked, templates.PreviewCommentApplyBlockedCLI,
 		templates.PreviewCommentApplyActive,
 		templates.PreviewCommentApplyNoLock, templates.PreviewCommentBaseSchemaStale,
+		templates.PreviewCommentPendingPriorTenant, templates.PreviewCommentBlockedByPriorCheck,
 		templates.PreviewCommentChecksGateNotPassing, templates.PreviewCommentChecksGateInProgress,
 		templates.PreviewCommentActorNotAuthorized, templates.PreviewCommentActorAuthUnavailable,
 		templates.PreviewCommentDatabaseNotConfigured,
@@ -354,6 +355,8 @@ Apply Command Comments (GitHub PR apply commands):
   comment_apply_active          Apply already in progress
   comment_apply_no_lock         No lock found (need apply first)
   comment_base_schema_stale     Base schema changed after PR divergence
+  comment_pending_prior_tenant  One verified pending database in a tenant
+  comment_blocked_prior_check   Link to the check blocking promotion
   comment_actor_not_authorized  Actor authorization denied
   comment_actor_auth_unavailable Actor authorization fail-closed error
   comment_database_not_configured Actor authorization database missing from this instance

@@ -841,7 +841,7 @@ func RenderApplyBlockedByPriorEnv(database, environment, priorEnv, status, actio
 func RenderApplyBlockedByPriorCheck(database, environment, priorEnv, checkURL string) string {
 	var sb strings.Builder
 	writeEnvironmentTitle(&sb, glyph.Refused+" Apply Blocked", environment)
-	fmt.Fprintf(&sb, "**%s database requested**: `%s`\n\n", capitalizeFirst(environment), database)
+	fmt.Fprintf(&sb, "**%s database requested**: %s\n\n", capitalizeFirst(environment), inlineCode(database))
 	fmt.Fprintf(&sb, "The %s check is blocking this apply. [Open the %s check](%s) for details.\n", priorEnv, priorEnv, checkURL)
 	return offerSupportChannel(sb.String())
 }
@@ -850,7 +850,7 @@ func RenderApplyBlockedByPriorCheck(database, environment, priorEnv, checkURL st
 func RenderPendingPriorDatabases(database, environment, priorEnv, tenant string, pending []string) string {
 	var sb strings.Builder
 	writeEnvironmentTitle(&sb, glyph.Refused+" Apply Blocked", environment)
-	fmt.Fprintf(&sb, "**%s database requested**: `%s`\n\n", capitalizeFirst(environment), database)
+	fmt.Fprintf(&sb, "**%s database requested**: %s\n\n", capitalizeFirst(environment), inlineCode(database))
 	command := func(name string) string {
 		return AppendTenantFlag(fmt.Sprintf("schemabot apply -e %s -d %s", priorEnv, name), tenant)
 	}

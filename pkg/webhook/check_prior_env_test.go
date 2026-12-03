@@ -1208,10 +1208,11 @@ func TestCheckPriorEnvViaGitHub(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		secondPending bool
+		tenant        string
 		want          []string
 	}{
-		{"one other database", false, []string{"**Staging database with pending schema changes**: `accounts`", "schemabot apply -e staging -d accounts"}},
-		{"several databases", true, []string{"**2 staging databases have pending schema changes.**", "| `accounts` | `schemabot apply -e staging -d accounts` |", "| `ledger` | `schemabot apply -e staging -d ledger` |"}},
+		{"one other database", false, "payments", []string{"**Staging database with pending schema changes**: `accounts`", "\n```\nschemabot apply -e staging -d accounts --tenant payments\n```"}},
+		{"several databases", true, "", []string{"**2 staging databases have pending schema changes.**", "| `accounts` | `schemabot apply -e staging -d accounts` |\n| `ledger` | `schemabot apply -e staging -d ledger` |"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pending := &storage.Check{DatabaseName: "accounts", DatabaseType: "mysql", Environment: "staging", HasChanges: true, Status: checkStatusCompleted, Conclusion: checkConclusionActionRequired}
@@ -1219,9 +1220,9 @@ func TestCheckPriorEnvViaGitHub(t *testing.T) {
 			if tc.secondPending {
 				second := *pending
 				second.DatabaseName = "ledger"
-				checks = append([]*storage.Check{&second, pending}, checks...)
+				checks = append([]*storage.Check{&second, pending, &second}, checks...)
 			}
-			title, summary := (aggregateRender{Contributions: checks, Conclusion: checkConclusionActionRequired}).text()
+			title, summary := (aggregateRender{Contributions: checks, Conclusion: checkConclusionActionRequired, Tenant: tc.tenant}).text()
 			h, comments := setupCheckRunServer(t, []map[string]any{{
 				"id": 1, "name": "SchemaBot (staging)", "status": "completed", "conclusion": "action_required",
 				"output": map[string]any{"title": title, "summary": summary}, "app": map[string]any{"slug": "schemabot"},

@@ -5808,6 +5808,38 @@ _Requested by @jackjackbits_
 </details>
 
 <details>
+<summary><a name="apply-blocked-by-prior-env-one-tenant-database"></a><strong>Apply Blocked By Prior Env (One Tenant Database)</strong></summary>
+
+
+## ⛔ Apply Blocked — Production
+
+**Production database requested**: `testapp`
+
+**Staging database with pending schema changes**: `accounts`
+
+Apply `accounts` in staging before retrying the production apply.
+
+```
+schemabot apply -e staging -d accounts --tenant payments
+```
+<!-- schemabot:offer-support-channel -->
+
+</details>
+
+<details>
+<summary><a name="apply-blocked-by-prior-env-check-link"></a><strong>Apply Blocked By Prior Env (Check Link)</strong></summary>
+
+
+## ⛔ Apply Blocked — Production
+
+**Production database requested**: `testapp`
+
+The staging check is blocking this apply. [Open the staging check](https://github.com/example/app/runs/123) for details.
+<!-- schemabot:offer-support-channel -->
+
+</details>
+
+<details>
 <summary><a name="apply-blocked-by-prior-env-failed"></a><strong>Apply Blocked By Prior Env (Failed)</strong></summary>
 
 
