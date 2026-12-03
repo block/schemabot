@@ -78,7 +78,7 @@ To try SchemaBot first, [`schemabot aws create`](../../docs/aws.md) runs this mo
 `schemabot aws create` uses the module and image of the CLI's own release. To run a checkout of this repository instead, build the image from it, then point `create` at the image and at the checkout's module:
 
 ```bash
-go build -o bin/schemabot ./cmd/schemabot
+make build
 image=$(scripts/aws-dev-image.sh)
 bin/schemabot aws create --image "$image" --module-source "$PWD/terraform/aws"
 ```
