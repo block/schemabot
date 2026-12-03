@@ -608,6 +608,36 @@ func PreviewCommentPlanBlockedPostgres() string {
 	})
 }
 
+// PreviewCommentPlanBlockedOneOfSeveral renders a PostgreSQL plan that adds
+// three columns and an index to posts, where only the column with a volatile
+// default is refused. The refusal names that statement and says the table's
+// other statements apply once it is out of the plan.
+func PreviewCommentPlanBlockedOneOfSeveral() string {
+	statements := []string{
+		"ALTER TABLE public.posts ADD COLUMN extra hstore",
+		"ALTER TABLE public.posts ADD COLUMN ext_id uuid DEFAULT uuid_generate_v4()",
+		"CREATE INDEX CONCURRENTLY posts_title_trgm ON public.posts USING gin (title gin_trgm_ops)",
+	}
+	refused := previewBlockedChange("posts", `statement for table "posts": the change needs a full copy of the table, which SchemaBot's PostgreSQL support does not run yet; `+
+		"reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot")
+	refused.DDL = statements[1]
+	return RenderPlanComment(PlanCommentData{
+		Database:     "testapp",
+		SchemaName:   "public",
+		Environment:  "staging",
+		HeadSHA:      previewHeadSHA,
+		Repository:   previewRepository,
+		RequestedBy:  previewRequestedBy,
+		DatabaseType: "postgres",
+		Changes:      []KeyspaceChangeData{{Keyspace: "public", Statements: statements}},
+		BlockedChanges: previewBlockedChanges(
+			&apitypes.TableChangeResponse{TableName: "posts", DDL: statements[0]},
+			refused,
+			&apitypes.TableChangeResponse{TableName: "posts", DDL: statements[2]},
+		),
+	})
+}
+
 // PreviewCommentPlanUnsafe renders a sample plan whose changes the unsafe gate
 // holds until the apply carries --allow-unsafe. The footer states that
 // requirement under the plain command, which never carries the flag itself.
