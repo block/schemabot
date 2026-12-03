@@ -634,6 +634,7 @@ func (s *taskStore) GetByApplyID(ctx context.Context, applyID int64) ([]*storage
 					AND ao.operation_key = CONCAT(t.namespace, '/', t.shard, '/', COALESCE(t.table_name, ''))
 				)
 			)
+		-- Keep this order in sync with storage.CompareTasksInPlanOrder.
 		ORDER BY t.created_at, t.id
 	`, applyID, storage.ApplyOperationKindWork)
 	if err != nil {
