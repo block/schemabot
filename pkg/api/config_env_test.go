@@ -57,6 +57,43 @@ func TestLoadServerConfigFromEnvironmentIsStrict(t *testing.T) {
 	assert.NotContains(t, err.Error(), "hunter2-distinctive")
 }
 
+// A literal secret in the wrong place never reaches the error: a value the
+// validation quotes, and one the YAML decoder quotes by its first characters,
+// are both replaced, while the error still names the setting.
+func TestLoadServerConfigFromEnvironmentRedactsValues(t *testing.T) {
+	const secret = "s3cr3t-distinctive-value"
+	tests := []struct {
+		name    string
+		config  string
+		wantKey string
+	}{
+		{
+			name:    "secret as a database type",
+			config:  "storage:\n  dsn: \"env:SCHEMABOT_TEST_STORAGE_DSN\"\ndatabases:\n  shop:\n    type: " + secret + "\n    environments:\n      staging:\n        dsn: \"env:SHOP_DSN\"\n",
+			wantKey: "shop",
+		},
+		{
+			name:    "secret in a number setting",
+			config:  "storage:\n  dsn: \"env:SCHEMABOT_TEST_STORAGE_DSN\"\ndrivers: " + secret + "\n",
+			wantKey: "line 3",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			unsetEnv(t, ConfigFileEnvVar)
+			t.Setenv(ConfigEnvVar, tc.config)
+
+			_, err := LoadServerConfig()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), ConfigEnvVar)
+			assert.Contains(t, err.Error(), tc.wantKey)
+			assert.Contains(t, err.Error(), redactedValue)
+			assert.NotContains(t, err.Error(), secret)
+			assert.NotContains(t, err.Error(), secret[:7])
+		})
+	}
+}
+
 // Exactly one config source is in force: with both variables set, which one
 // wins would be a guess, so the server refuses to start.
 func TestLoadServerConfigRefusesTwoSources(t *testing.T) {

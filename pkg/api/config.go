@@ -2621,7 +2621,10 @@ func LoadServerConfig() (*ServerConfig, error) {
 		}
 		config, err := ParseServerConfig([]byte(inline))
 		if err != nil {
-			return nil, fmt.Errorf("config from %s: %w", ConfigEnvVar, err)
+			// The inline config is a secret as a whole, so its error leaves out
+			// every value it quotes.
+			message := "config from " + ConfigEnvVar + ": " + redactConfigValues(err.Error(), []byte(inline))
+			return nil, &configError{message: message, err: err}
 		}
 		return config, nil
 	case path != "":
