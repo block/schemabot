@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -91,4 +92,40 @@ func TestAWSSetupRoundTrips(t *testing.T) {
 	read, err := readAWSSetup(dir)
 	require.NoError(t, err)
 	assert.Equal(t, setup, *read)
+}
+
+// Once exported, a setup is run from the user's folder, and the commands that
+// would change it refuse rather than undo the user's changes.
+func TestAWSExportedSetupRefusesChanges(t *testing.T) {
+	setup := awsSetup{Settings: awsdeploy.Settings{Name: "schemabot"}, ExportedTo: "/home/alex/schemabot-terraform"}
+	for _, command := range []string{"create", "destroy", "export"} {
+		err := setup.refuseExported(command)
+		require.ErrorContains(t, err, "schemabot was exported to /home/alex/schemabot-terraform and is managed there now")
+		assert.ErrorContains(t, err, "aws "+command)
+	}
+	require.NoError(t, awsSetup{Settings: awsdeploy.Settings{Name: "schemabot"}}.refuseExported("create"))
+}
+
+// export reads the setup create recorded, copies it, and records where it
+// went, so later commands know the setup is the user's now.
+func TestAWSExportRecordsTheFolder(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	dir, err := awsSetupDir("schemabot")
+	require.NoError(t, err)
+	setup := awsSetup{Settings: awsdeploy.Settings{
+		Name: "schemabot", Region: "us-west-2", Engine: "postgres", Bucket: "schemabot-tfstate-123456789012-us-west-2",
+		ModuleSource: "github.com/block/schemabot//terraform/aws?ref=v1.2.3", Image: "ghcr.io/block/schemabot:v1.2.3",
+		DeletionProtection: true,
+	}, Profile: "aws"}
+	require.NoError(t, awsdeploy.WriteRoot(dir, setup.Settings))
+	require.NoError(t, writeAWSSetup(dir, setup))
+	target := filepath.Join(t.TempDir(), "mine")
+
+	require.NoError(t, (&AWSExportCmd{awsSetupFlags: awsSetupFlags{Name: "schemabot"}, Dir: target}).Run())
+
+	assert.FileExists(t, filepath.Join(target, "main.tf"))
+	read, err := readAWSSetup(dir)
+	require.NoError(t, err)
+	assert.Equal(t, target, read.ExportedTo)
+	assert.ErrorContains(t, (&AWSExportCmd{awsSetupFlags: awsSetupFlags{Name: "schemabot"}, Dir: filepath.Join(t.TempDir(), "again")}).Run(), "managed there now")
 }

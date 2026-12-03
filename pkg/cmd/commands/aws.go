@@ -31,6 +31,7 @@ type AWSCmd struct {
 	Create  AWSCreateCmd  `cmd:"" help:"Run SchemaBot on your AWS account, with a sample database to try it on" group:"commands"`
 	Status  AWSStatusCmd  `cmd:"" help:"Show the SchemaBot that aws create made, and whether it answers" group:"commands"`
 	Destroy AWSDestroyCmd `cmd:"" help:"Delete the SchemaBot that aws create made, its database included" group:"commands"`
+	Export  AWSExportCmd  `cmd:"" help:"Hand the Terraform for the SchemaBot that aws create made over to you, to run it for real" group:"commands"`
 }
 
 // awsSetupFlags name one setup and where it runs.
@@ -60,6 +61,18 @@ const awsProfileName = "aws"
 type awsSetup struct {
 	awsdeploy.Settings
 	Profile string `json:"profile"`
+	// ExportedTo is the folder export copied the Terraform to. From then on
+	// Terraform runs there, and the CLI no longer changes the setup.
+	ExportedTo string `json:"exported_to,omitempty"`
+}
+
+// refuseExported stops a command that would change a setup someone now runs
+// from their own Terraform folder: it would undo their changes.
+func (s awsSetup) refuseExported(command string) error {
+	if s.ExportedTo == "" {
+		return nil
+	}
+	return fmt.Errorf("%s was exported to %s and is managed there now; run Terraform in that folder instead of `%s aws %s`", s.Name, s.ExportedTo, cliname.Name(), command)
 }
 
 func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
@@ -79,6 +92,11 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 	previous, err := readAWSSetup(dir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
+	}
+	if previous != nil {
+		if err := previous.refuseExported("create"); err != nil {
+			return err
+		}
 	}
 	engine, err := cmd.engine(previous)
 	if err != nil {
@@ -262,7 +280,12 @@ func (cmd *AWSStatusCmd) Run(ctx context.Context) error {
 	_, _ = fmt.Fprintf(out, "Database: %s, with the shop sample\n", engineTitle(setup.Engine))
 	_, _ = fmt.Fprintf(out, "Image: %s\n", setup.Image)
 	_, _ = fmt.Fprintf(out, "CLI profile: %s\n", setup.Profile)
+	if setup.ExportedTo != "" {
+		_, _ = fmt.Fprintf(out, "Terraform folder: %s, exported from %s (state in s3://%s)\n", setup.ExportedTo, dir, setup.Bucket)
+		return nil
+	}
 	_, _ = fmt.Fprintf(out, "Terraform folder: %s (state in s3://%s)\n", dir, setup.Bucket)
+	_, _ = fmt.Fprintf(out, "\nTo run it for real, `%s aws export` hands you the Terraform and a checklist for production.\n", cliname.Name())
 	return nil
 }
 
@@ -276,6 +299,9 @@ func (cmd *AWSDestroyCmd) Run(ctx context.Context) error {
 	out := os.Stdout
 	dir, setup, err := loadAWSSetup(cmd.Name)
 	if err != nil {
+		return err
+	}
+	if err := setup.refuseExported("destroy"); err != nil {
 		return err
 	}
 	terraform, err := awsdeploy.FindTerraform(ctx)
@@ -334,6 +360,44 @@ func (cmd *AWSDestroyCmd) Run(ctx context.Context) error {
 		}
 	}
 	_, _ = fmt.Fprintf(out, "\nDeleted %s. The state bucket %s stays, with the history of every change.\n", setup.Name, setup.Bucket)
+	return nil
+}
+
+// AWSExportCmd copies a setup's Terraform into a folder the user owns.
+type AWSExportCmd struct {
+	awsSetupFlags
+	Dir string `arg:"" optional:"" help:"Folder to export into; it must be empty or not exist (default: ./<name>-terraform)"`
+}
+
+func (cmd *AWSExportCmd) Run() error {
+	out := os.Stdout
+	dir, setup, err := loadAWSSetup(cmd.Name)
+	if err != nil {
+		return err
+	}
+	if err := setup.refuseExported("export"); err != nil {
+		return err
+	}
+	target := cmd.Dir
+	if target == "" {
+		target = setup.Name + "-terraform"
+	}
+	target, err = filepath.Abs(target)
+	if err != nil {
+		return fmt.Errorf("resolve %s: %w", cmd.Dir, err)
+	}
+	if err := awsdeploy.Export(dir, target); err != nil {
+		return err
+	}
+	setup.ExportedTo = target
+	if err := writeAWSSetup(dir, setup); err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintf(out, "Exported %s to %s\n", setup.Name, target)
+	_, _ = fmt.Fprintf(out, "It keeps the same state in s3://%s, so a plan there shows no changes:\n\n", setup.Bucket)
+	_, _ = fmt.Fprintf(out, "  cd %s\n  terraform init\n  terraform plan\n\n", target)
+	_, _ = fmt.Fprintf(out, "From now on, change it there; `%s aws create` and `destroy` leave it alone.\n", cliname.Name())
+	_, _ = fmt.Fprintln(out, "README.md in that folder lists the steps to take it to production.")
 	return nil
 }
 
