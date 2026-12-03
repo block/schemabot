@@ -32,7 +32,7 @@ E2E_GRPC_MD_RUN ?= TestGRPCMultiDeploy
 # reproducing on CI runners.
 export COMPOSE_BAKE := false
 
-.PHONY: help lint lint-fix setup docs-toc check-docs-toc docs-assets templates check-templates check-terminology check-vulnerabilities test test-unit test-consumer-module test-e2e test-e2e-grpc test-e2e-grpc-multideploy test-e2e-k8s test-e2e-k8s-multi-target test-e2e-local-down test-e2e-mysql test-e2e-vitess test-integration test-localscale build-localscale-image test-coverage build install clean proto up up-telemetry up-grpc down down-grpc status mysql logs logs-grpc test-endpoints plan-testapp apply-testapp seed-testapp seed-testapp-large seed-vitess demo demo-full demo-vitess demo-grpc demo-grpc-logs wait-healthy wait-healthy-grpc wait-localscale cli
+.PHONY: help lint lint-fix setup docs-toc check-docs-toc docs-assets templates check-templates check-terminology check-vulnerabilities test test-unit test-consumer-module test-binary-module test-e2e test-e2e-grpc test-e2e-grpc-multideploy test-e2e-k8s test-e2e-k8s-multi-target test-e2e-local-down test-e2e-mysql test-e2e-vitess test-integration test-localscale build-localscale-image test-coverage build install clean proto up up-telemetry up-grpc down down-grpc status mysql logs logs-grpc test-endpoints plan-testapp apply-testapp seed-testapp seed-testapp-large seed-vitess demo demo-full demo-vitess demo-grpc demo-grpc-logs wait-healthy wait-healthy-grpc wait-localscale cli
 
 # Multi-line message definitions
 define HELP_HEADER
@@ -630,20 +630,22 @@ logs-raw:
 logs-grpc:
 	./scripts/dev-logs.sh --grpc
 
-# Build binaries
+# Build binaries. bin/schemabot is the binary people install: the CLI with the
+# webhook tunnel built in, from its own module in cmd/schemabot (see the
+# comment in cmd/schemabot/main.go).
 build: ## Build the schemabot binary
-	go build -ldflags "$(LDFLAGS)" -o bin/schemabot ./pkg/cmd
+	cd cmd/schemabot && go build -ldflags "$(LDFLAGS)" -o $(CURDIR)/bin/schemabot .
 
 # Install CLI to GOBIN
 install: ## Install schemabot CLI to GOBIN
-	go build -ldflags "$(LDFLAGS)" -o $(GOBIN)/schemabot ./pkg/cmd
+	cd cmd/schemabot && go build -ldflags "$(LDFLAGS)" -o $(GOBIN)/schemabot .
 
 # Install CLI to /usr/local/bin (available on PATH)
 cli: build ## Install schemabot CLI to /usr/local/bin
 	cp bin/schemabot /usr/local/bin/schemabot
 
 # Run all tests (unit with race detection + integration + e2e)
-test: proto test-unit test-consumer-module test-integration test-e2e ## Run all tests
+test: proto test-unit test-consumer-module test-binary-module test-integration test-e2e ## Run all tests
 
 # Run unit tests only (with race detection, no testcontainers)
 test-unit: ## Run unit tests with race detection
@@ -656,6 +658,11 @@ test-unit: ## Run unit tests with race detection
 # schema URL mismatches) that cannot reproduce inside this module.
 test-consumer-module: ## Run consumer-module startup tests
 	cd e2e/consumermodule && $(GOTEST) -race ./...
+
+# Test the module that builds the installed schemabot binary (cmd/schemabot).
+# It needs a newer Go than this module, which the go command downloads.
+test-binary-module: ## Run tests for the schemabot binary's module
+	cd cmd/schemabot && go vet ./... && $(GOTEST) -race ./...
 
 # Run integration tests (uses testcontainers for MySQL)
 # Note: -race is omitted because Spirit (upstream) has known data races in

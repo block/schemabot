@@ -29,10 +29,7 @@ If you already ran [`schemabot init`](init.md), you can try the PR workflow from
 
 1. **Put your schema directory on GitHub.** SchemaBot reads `schemabot.yaml` and the schema files from the PR branch, so the directory `init` wrote (`schema/` by default) must be in a GitHub repository you can install an App on.
 2. **Get a webhook URL.** GitHub delivers PR comments to SchemaBot's `POST /webhook` endpoint.
-   - **On a laptop**, use [smee.io](https://smee.io), which GitHub [recommends](https://docs.github.com/en/webhooks/using-webhooks/handling-webhook-deliveries#setup) for webhook development. Open https://smee.io, click **Start a new channel**, and keep the channel URL for step 1. Then forward the channel to SchemaBot, and leave this running:
-     ```bash
-     npx smee-client --url https://smee.io/your-channel --target http://localhost:8080/webhook
-     ```
+   - **On a laptop**, there is nothing to set up. `schemabot serve --tunnel` in [step 5](#5-start-schemabot) gives the webhook endpoint a public address and points the App at it. Until then, any `https://` URL will do for the App's webhook.
    - **On a deployed server**, use its public URL, `https://your-domain.com/webhook`. See [Webhook Ingress](#webhook-ingress).
 
 ## Create the App from the CLI
@@ -83,7 +80,7 @@ Go to **Settings > Developer settings > GitHub Apps > New GitHub App** ([direct 
 | Field | Value |
 |-------|-------|
 | **Active** | Checked |
-| **Webhook URL** | Your smee channel URL on a laptop, or `https://your-domain.com/webhook` |
+| **Webhook URL** | `https://your-domain.com/webhook`; on a laptop, any `https://` URL, since `serve --tunnel` replaces it |
 | **Webhook secret** | Generate a random secret (save it for later) |
 
 Generate a webhook secret:
@@ -219,7 +216,21 @@ You should see:
 {"level":"INFO","msg":"starting server","port":"8080"}
 ```
 
-If the log says `GitHub App not configured — webhook endpoint disabled` instead, the `github:` block is still empty. On a laptop, keep this running alongside the smee client from [Before You Start](#before-you-start).
+If the log says `GitHub App not configured — webhook endpoint disabled` instead, the `github:` block is still empty.
+
+On a laptop, add `--tunnel`:
+
+```bash
+SCHEMABOT_CONFIG_FILE=~/schemabot-server.yaml schemabot serve --tunnel
+```
+
+The server opens a [Cloudflare quick tunnel](https://try.cloudflare.com), which needs no Cloudflare account, and points the App's webhook at it:
+
+```
+{"level":"INFO","msg":"GitHub App webhook served through a tunnel","webhook_url":"https://gentle-river-lake.trycloudflare.com/webhook"}
+```
+
+Only `POST /webhook` is reachable through the tunnel; the API and metrics stay on your machine. The address changes on every start, and the server points the App at the new one each time. If the tunnel drops, the server stops; start it again. `--tunnel` comes with the released `schemabot` binary and with `make build`.
 
 ## 6. Add `schemabot.yaml` Config to Your Repository
 
@@ -371,7 +382,7 @@ See [deploy/aws/](../deploy/aws/) for a complete example using App Runner.
 
 If SchemaBot runs on Kubernetes, pods aren't publicly accessible by default. You'll need an ingress path — for example, an API Gateway or reverse proxy in front of an internal load balancer, or an ingress controller like nginx or Traefik with a route to `/webhook`.
 
-For local development and PR testing, [smee.io](https://smee.io) proxies GitHub webhooks to your machine, so you can test the full PR workflow without deploying anything. [Before You Start](#before-you-start) sets it up. To test against an App that already serves a deployment, temporarily set its **Webhook URL** to the smee channel URL, and switch it back to your production endpoint when done.
+For local development and PR testing, `schemabot serve --tunnel` gives a laptop a public webhook address, so you can test the full PR workflow without deploying anything (see [Start SchemaBot](#5-start-schemabot)). It points the App's webhook at the tunnel, so use an App of your own: an App that already serves a deployment would stop sending that deployment its webhooks.
 
 ### IP Allowlisting
 

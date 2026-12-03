@@ -111,7 +111,7 @@ jobs:
           path: |
             ~/go/pkg/mod
             ~/.cache/go-build
-          key: go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'e2e/consumermodule/go.sum', '.github/go-cache-epoch') }}
+          key: go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'e2e/consumermodule/go.sum', 'cmd/schemabot/go.sum', '.github/go-cache-epoch') }}
           restore-keys: go-${{ runner.os }}-${{ runner.arch }}-
       # This job saves the cache that every other job restores, starting from
       # the newest saved one, so without pruning each save keeps everything
@@ -131,6 +131,11 @@ jobs:
       # versions than the root go.sum, which the cache key also hashes.
       - name: "Warm consumer-module cache"
         working-directory: e2e/consumermodule
+        run: go test -race -run '^$' ./...
+      - name: "Warm binary-module cache"
+        working-directory: cmd/schemabot
+        env:
+          GOTOOLCHAIN: auto
         run: go test -race -run '^$' ./...
       # The e2e and LocalScale jobs build static linux binaries, and turning
       # cgo off changes the build of every package, so none of the builds above
@@ -154,7 +159,7 @@ jobs:
           path: |
             ~/go/pkg/mod
             ~/.cache/go-build
-          key: go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'e2e/consumermodule/go.sum', '.github/go-cache-epoch') }}
+          key: go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'e2e/consumermodule/go.sum', 'cmd/schemabot/go.sum', '.github/go-cache-epoch') }}
 
   unit:
     name: "Unit Tests"
@@ -175,7 +180,7 @@ jobs:
           path: |
             ~/go/pkg/mod
             ~/.cache/go-build
-          key: go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'e2e/consumermodule/go.sum', '.github/go-cache-epoch') }}
+          key: go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'e2e/consumermodule/go.sum', 'cmd/schemabot/go.sum', '.github/go-cache-epoch') }}
           restore-keys: go-${{ runner.os }}-${{ runner.arch }}-
       # At the end of a build the go command deletes build cache entries it
       # has not used for several days, unless trim.txt in the cache records a
@@ -195,6 +200,12 @@ jobs:
         run: make test-unit
       - name: "Consumer-module startup test"
         run: make test-consumer-module
+      - name: "Binary module test"
+        env:
+          # The binary's module needs a newer Go than go.mod; let the go
+          # command fetch it.
+          GOTOOLCHAIN: auto
+        run: make test-binary-module
 
   integration:
     name: "Integration Tests (${{ matrix.shard }})"
@@ -262,7 +273,7 @@ jobs:
           path: |
             ~/go/pkg/mod
             ~/.cache/go-build
-          key: go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'e2e/consumermodule/go.sum', '.github/go-cache-epoch') }}
+          key: go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'e2e/consumermodule/go.sum', 'cmd/schemabot/go.sum', '.github/go-cache-epoch') }}
           restore-keys: go-${{ runner.os }}-${{ runner.arch }}-
       # Pre-pull external images with retries so transient registry outages
       # surface here as a named, retryable, fail-fast step instead of as many
@@ -461,7 +472,7 @@ jobs:
           path: |
             ~/go/pkg/mod
             ~/.cache/go-build
-          key: go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'e2e/consumermodule/go.sum', '.github/go-cache-epoch') }}
+          key: go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'e2e/consumermodule/go.sum', 'cmd/schemabot/go.sum', '.github/go-cache-epoch') }}
           restore-keys: go-${{ runner.os }}-${{ runner.arch }}-
       # Pre-pull external images with retries so a transient registry outage
       # fails fast in a named, retryable step instead of failing the image
@@ -512,7 +523,7 @@ jobs:
           path: |
             ~/go/pkg/mod
             ~/.cache/go-build
-          key: go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'e2e/consumermodule/go.sum', '.github/go-cache-epoch') }}
+          key: go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'e2e/consumermodule/go.sum', 'cmd/schemabot/go.sum', '.github/go-cache-epoch') }}
           restore-keys: go-${{ runner.os }}-${{ runner.arch }}-
       # Pre-pull external images with retries so a transient registry outage
       # fails fast in a named, retryable step instead of failing the compose
@@ -569,7 +580,7 @@ jobs:
           path: |
             ~/go/pkg/mod
             ~/.cache/go-build
-          key: go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'e2e/consumermodule/go.sum', '.github/go-cache-epoch') }}
+          key: go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'e2e/consumermodule/go.sum', 'cmd/schemabot/go.sum', '.github/go-cache-epoch') }}
           restore-keys: go-${{ runner.os }}-${{ runner.arch }}-
       # Pre-pull external images with retries so a transient registry outage
       # fails fast in a named, retryable step instead of failing the compose
@@ -642,7 +653,7 @@ jobs:
           path: |
             ~/go/pkg/mod
             ~/.cache/go-build
-          key: go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'e2e/consumermodule/go.sum', '.github/go-cache-epoch') }}
+          key: go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'e2e/consumermodule/go.sum', 'cmd/schemabot/go.sum', '.github/go-cache-epoch') }}
           restore-keys: go-${{ runner.os }}-${{ runner.arch }}-
       # Pre-pull external images with retries so a transient registry outage
       # fails fast in a named, retryable step instead of failing the compose
@@ -777,7 +788,7 @@ jobs:
           path: |
             ~/go/pkg/mod
             ~/.cache/go-build
-          key: go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'e2e/consumermodule/go.sum', '.github/go-cache-epoch') }}
+          key: go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'e2e/consumermodule/go.sum', 'cmd/schemabot/go.sum', '.github/go-cache-epoch') }}
           restore-keys: go-${{ runner.os }}-${{ runner.arch }}-
       # Pre-pull external images with retries so a transient registry outage
       # fails fast in a named, retryable step instead of failing the compose
@@ -837,7 +848,7 @@ jobs:
           path: |
             ~/go/pkg/mod
             ~/.cache/go-build
-          key: go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'e2e/consumermodule/go.sum', '.github/go-cache-epoch') }}
+          key: go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'e2e/consumermodule/go.sum', 'cmd/schemabot/go.sum', '.github/go-cache-epoch') }}
           restore-keys: go-${{ runner.os }}-${{ runner.arch }}-
       # setup-minikube's own download cache cannot reach the cache service, so
       # every run would download the node image and the Kubernetes preload.
@@ -932,7 +943,7 @@ jobs:
           path: |
             ~/go/pkg/mod
             ~/.cache/go-build
-          key: go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'e2e/consumermodule/go.sum', '.github/go-cache-epoch') }}
+          key: go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'e2e/consumermodule/go.sum', 'cmd/schemabot/go.sum', '.github/go-cache-epoch') }}
           restore-keys: go-${{ runner.os }}-${{ runner.arch }}-
       # setup-minikube's own download cache cannot reach the cache service, so
       # every run would download the node image and the Kubernetes preload.
@@ -1078,7 +1089,7 @@ jobs:
           path: |
             ~/go/pkg/mod
             ~/.cache/go-build
-          key: go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'e2e/consumermodule/go.sum', '.github/go-cache-epoch') }}
+          key: go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'e2e/consumermodule/go.sum', 'cmd/schemabot/go.sum', '.github/go-cache-epoch') }}
           restore-keys: go-${{ runner.os }}-${{ runner.arch }}-
       # setup-minikube's own download cache cannot reach the cache service, so
       # every run would download the node image and the Kubernetes preload.
@@ -1169,7 +1180,7 @@ jobs:
           path: |
             ~/go/pkg/mod
             ~/.cache/go-build
-          key: go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'e2e/consumermodule/go.sum', '.github/go-cache-epoch') }}
+          key: go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'e2e/consumermodule/go.sum', 'cmd/schemabot/go.sum', '.github/go-cache-epoch') }}
           restore-keys: go-${{ runner.os }}-${{ runner.arch }}-
       # The runner ships a preinstalled MySQL whose AppArmor profile confines
       # /usr/sbin/mysqld to its packaged data dirs. LocalScale runs vtcombo's

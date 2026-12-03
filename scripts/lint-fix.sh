@@ -60,11 +60,14 @@ note_lint_lock_holder() {
 #   directory (mirroring the CI lint matrix's consumer-module job)
 # - other e2e/ files need the e2e build tag
 # - integration/ files need the integration build tag (test-only package)
+# - cmd/schemabot/ is the installed binary's own module, on a newer Go than
+#   golangci-lint is built with, so it gets gofmt and go vet instead
 # - everything else runs with default + integration tags
 HAS_CONSUMER_MODULE=$(echo "$STAGED_GO_FILES" | grep -c '^e2e/consumermodule/' || true)
 HAS_E2E=$(echo "$STAGED_GO_FILES" | grep -v '^e2e/consumermodule/' | grep -c '^e2e/' || true)
 HAS_INTEGRATION_DIR=$(echo "$STAGED_GO_FILES" | grep -c '^integration/' || true)
-PKG_FILES=$(echo "$STAGED_GO_FILES" | grep -v '^e2e/' | grep -v '^integration/' || true)
+BINARY_MODULE_FILES=$(echo "$STAGED_GO_FILES" | grep '^cmd/schemabot/' || true)
+PKG_FILES=$(echo "$STAGED_GO_FILES" | grep -v '^e2e/' | grep -v '^integration/' | grep -v '^cmd/schemabot/' || true)
 
 # Detect the merge-base so we only flag issues introduced by this branch.
 # If merge-base equals HEAD (e.g., after git reset --soft for squashing),
@@ -167,6 +170,27 @@ if [ "$HAS_CONSUMER_MODULE" -gt 0 ]; then
         echo ""
         echo "golangci-lint found issues in $CM_DIR that cannot be auto-fixed."
         echo "Please fix them manually before committing."
+        exit 1
+    fi
+fi
+
+# The binary's module needs a newer Go than golangci-lint is built with, which
+# cannot type-check it. Format its staged files and vet the module instead,
+# as make test-binary-module does in CI.
+if [ -n "$BINARY_MODULE_FILES" ]; then
+    echo "Running gofmt and go vet (binary module)..."
+    for file in $BINARY_MODULE_FILES; do
+        if [ -f "$file" ]; then
+            gofmt -w "$file"
+            if ! git diff --quiet "$file" 2>/dev/null; then
+                echo "Auto-fixed: $file"
+                git add "$file"
+            fi
+        fi
+    done
+    if ! (cd cmd/schemabot && go vet ./...); then
+        echo ""
+        echo "go vet found issues in cmd/schemabot. Please fix them before committing."
         exit 1
     fi
 fi

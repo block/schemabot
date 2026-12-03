@@ -20,7 +20,8 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # actions/setup-go@v6.1
         with:
-          go-version-file: go.mod
+          # The binary's module needs the newer Go of the two.
+          go-version-file: cmd/schemabot/go.mod
           cache: false
 
       - name: "Restore Go cache"
@@ -29,7 +30,7 @@ jobs:
           path: |
             ~/go/pkg/mod
             ~/.cache/go-build
-          key: go-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          key: go-${{ runner.os }}-${{ hashFiles('go.sum', 'cmd/schemabot/go.sum') }}
           restore-keys: go-${{ runner.os }}-
 
       - name: Run GoReleaser

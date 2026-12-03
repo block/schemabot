@@ -2,7 +2,10 @@ version: 2
 
 builds:
   - id: schemabot
-    main: ./pkg/cmd
+    # The installed binary carries the webhook tunnel, so it builds from its
+    # own module (see cmd/schemabot/main.go).
+    dir: cmd/schemabot
+    main: .
     binary: schemabot
     env:
       - CGO_ENABLED=0
