@@ -3996,4 +3996,8 @@ type WebhookEvent struct {
 	CompletedAt    *time.Time
 	CreatedAt      time.Time
 	UpdatedAt      time.Time
+	// QuotaWaitNotedAt is when the driver recorded, through
+	// RecordQuotaWaitNote, that it told the pull request this delivery waits
+	// for the GitHub quota to reset. Nil means no such note was recorded.
+	QuotaWaitNotedAt *time.Time
 }

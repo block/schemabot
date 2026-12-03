@@ -128,6 +128,7 @@ func (cmd *PreviewCmd) Run(g *Globals) error {
 		templates.PreviewCLIMultiDeployCompleted, templates.PreviewCLIMultiDeployAll,
 		templates.PreviewCommentShardedAll, templates.PreviewAggregateCheckSummary,
 		templates.PreviewAggregateCheckFileCapBlocked, templates.PreviewAggregateCheckQuotaReserved,
+		templates.PreviewCommentQuotaWait,
 		templates.PreviewAggregateCheckStopped, templates.PreviewAggregateCheckPlanBlocked,
 		templates.PreviewAggregateCheckRollout,
 		templates.PreviewCommentSingleProgress, templates.PreviewCommentSingleComplete,

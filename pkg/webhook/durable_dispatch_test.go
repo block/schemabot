@@ -214,6 +214,10 @@ func (s *recordingWebhookEventStore) MarkFailedUncharged(context.Context, int64,
 	return errors.New("MarkFailedUncharged not implemented by recordingWebhookEventStore")
 }
 
+func (s *recordingWebhookEventStore) RecordQuotaWaitNote(context.Context, int64, string) (bool, error) {
+	return false, errors.New("RecordQuotaWaitNote not implemented by recordingWebhookEventStore")
+}
+
 func (s *recordingWebhookEventStore) MarkFailedPermanent(context.Context, int64, string, string) error {
 	return errors.New("MarkFailedPermanent not implemented by recordingWebhookEventStore")
 }
@@ -392,6 +396,10 @@ type scriptedWebhookEventStore struct {
 	markSupersededErr      error
 	markFailedPermanentErr error
 	releaseErr             error
+	recordQuotaWaitNoteErr error
+
+	// quotaWaitNoted holds the row ids whose quota wait note is recorded.
+	quotaWaitNoted map[int64]bool
 
 	completed       chan scriptedWebhookOutcome
 	superseded      chan scriptedWebhookOutcome
@@ -515,6 +523,25 @@ func (s *scriptedWebhookEventStore) MarkFailed(_ context.Context, id int64, leas
 func (s *scriptedWebhookEventStore) MarkFailedUncharged(_ context.Context, id int64, leaseToken string, errMsg string, retryAfter time.Time) error {
 	s.failedUncharged <- scriptedWebhookFailure{id: id, leaseToken: leaseToken, errMsg: errMsg, retryAfter: &retryAfter}
 	return nil
+}
+
+// RecordQuotaWaitNote mirrors the real store's once-per-delivery record: the
+// first call for a row id records the note and later calls for the same id do
+// not, whichever claim makes them.
+func (s *scriptedWebhookEventStore) RecordQuotaWaitNote(_ context.Context, id int64, _ string) (bool, error) {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	if s.recordQuotaWaitNoteErr != nil {
+		return false, s.recordQuotaWaitNoteErr
+	}
+	if s.quotaWaitNoted == nil {
+		s.quotaWaitNoted = map[int64]bool{}
+	}
+	if s.quotaWaitNoted[id] {
+		return false, nil
+	}
+	s.quotaWaitNoted[id] = true
+	return true, nil
 }
 
 func (s *scriptedWebhookEventStore) MarkFailedPermanent(_ context.Context, id int64, leaseToken string, errMsg string) error {

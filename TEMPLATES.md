@@ -4686,6 +4686,15 @@ SchemaBot is holding back its remaining GitHub API quota for check runs, so it d
 </details>
 
 
+## PR Comment Command — Waiting for the GitHub Quota Reset
+
+<details>
+<summary><strong>PR Comment Command — Waiting for the GitHub Quota Reset</strong></summary>
+
+ℹ️ `apply` for `production` is waiting: SchemaBot is holding back its remaining GitHub API quota for check runs. It will retry after the quota resets at 15:05 UTC, so there is nothing to do.
+</details>
+
+
 ## Aggregate Check — Stopped Apply Holds the PR
 
 <details>

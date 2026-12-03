@@ -714,6 +714,53 @@ func TestWebhookEvents(t *testing.T, h Harness) {
 		assert.Equal(t, storage.MaxWebhookEventAttempts, reclaimed.Attempts, "the reclaim spends the refunded attempt again")
 	})
 
+	// RecordQuotaWaitNote records the quota wait note once per delivery: the
+	// first write under the claim's lease token records it, a repeat on the
+	// same claim or on a later claim of the same delivery does not, a stale
+	// token is refused, and a Redeliver reopen clears the record so the reopened
+	// delivery can tell the pull request again.
+	t.Run("RecordQuotaWaitNote_RecordsOncePerDelivery", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+
+		createEvent(t, store, newEvent("delivery-quota-note"))
+		first := claimExpecting(t, store, "delivery-quota-note")
+		assert.Nil(t, first.QuotaWaitNotedAt)
+		due := time.Now().UTC().Add(-time.Second)
+		require.NoError(t, store.WebhookEvents().MarkFailedUncharged(ctx, first.ID, first.LeaseToken, "quota reserved", due))
+
+		recorded, err := store.WebhookEvents().RecordQuotaWaitNote(ctx, first.ID, "stale-token")
+		require.ErrorIs(t, err, storage.ErrWebhookEventLeaseLost)
+		assert.False(t, recorded)
+		recorded, err = store.WebhookEvents().RecordQuotaWaitNote(ctx, first.ID, first.LeaseToken)
+		require.NoError(t, err)
+		assert.True(t, recorded, "the first deferral records the note")
+		recorded, err = store.WebhookEvents().RecordQuotaWaitNote(ctx, first.ID, first.LeaseToken)
+		require.NoError(t, err)
+		assert.False(t, recorded, "a repeat on the same claim records nothing")
+
+		second := claimExpecting(t, store, "delivery-quota-note")
+		require.NotNil(t, second.QuotaWaitNotedAt, "a later claim sees the recorded note")
+		require.NoError(t, store.WebhookEvents().MarkFailedUncharged(ctx, second.ID, second.LeaseToken, "quota reserved", due))
+		recorded, err = store.WebhookEvents().RecordQuotaWaitNote(ctx, second.ID, second.LeaseToken)
+		require.NoError(t, err)
+		assert.False(t, recorded, "a later deferral of the same delivery records nothing")
+
+		third := claimExpecting(t, store, "delivery-quota-note")
+		require.NoError(t, store.WebhookEvents().MarkFailed(ctx, third.ID, third.LeaseToken, "terminal", nil))
+		inserted, err := store.WebhookEvents().Create(ctx, newEvent("delivery-quota-note"))
+		require.NoError(t, err)
+		require.True(t, inserted, "Redeliver reopens the terminal delivery")
+		reopened := claimExpecting(t, store, "delivery-quota-note")
+		assert.Nil(t, reopened.QuotaWaitNotedAt, "the reopen clears the record")
+		recorded, err = store.WebhookEvents().RecordQuotaWaitNote(ctx, reopened.ID, reopened.LeaseToken)
+		require.NoError(t, err)
+		assert.True(t, recorded, "the reopened delivery can record the note again")
+
+		_, err = store.WebhookEvents().RecordQuotaWaitNote(ctx, reopened.ID+1000, reopened.LeaseToken)
+		require.ErrorIs(t, err, storage.ErrWebhookEventNotFound)
+	})
+
 	// A dead-lettered delivery is terminal and sticky: MarkFailedPermanent
 	// records the error that proved the head can never succeed, FindNext never
 	// reclaims the row, and only a redelivery of the same GUID (GitHub
@@ -1438,6 +1485,12 @@ func TestWebhookEvents(t *testing.T, h Harness) {
 	t.Run("MarkFailedUncharged_DBError", func(t *testing.T) {
 		store := h.NewUnreachableStorage(t)
 		require.Error(t, store.WebhookEvents().MarkFailedUncharged(t.Context(), 1, "token", "boom", time.Now()))
+	})
+
+	t.Run("RecordQuotaWaitNote_DBError", func(t *testing.T) {
+		store := h.NewUnreachableStorage(t)
+		_, err := store.WebhookEvents().RecordQuotaWaitNote(t.Context(), 1, "token")
+		require.Error(t, err)
 	})
 
 	t.Run("MarkFailedPermanent_DBError", func(t *testing.T) {
