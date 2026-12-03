@@ -280,6 +280,11 @@ func deploymentPlanGroups(rollup api.PlanRollup) []templates.DeploymentPlanGroup
 			})
 			at = len(groups) - 1
 			byPlan[key] = at
+		} else {
+			// The group renders its first member's DDL, and a later member
+			// can refuse a statement the first runs, so the summary counts
+			// it as refused for the whole group.
+			groups[at].Changes = templates.WithRefusals(groups[at].Changes, memberPlanChanges(e.ChangeSet))
 		}
 		groups[at].Members = append(groups[at].Members, names[i])
 		for _, bc := range memberBlockedChanges(e.ChangeSet) {

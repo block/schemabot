@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/cmd/internal/templates"
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/presentation"
 	webhooktemplates "github.com/block/schemabot/pkg/webhook/templates"
@@ -117,4 +118,55 @@ func refusedKeyspace(namespace string, changes ...*apitypes.TableChangeResponse)
 func lastLine(s string) string {
 	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
 	return lines[len(lines)-1]
+}
+
+// refusedFileReason is the blocked reason of a schema file the engine could
+// not plan as written: its file, then what to change.
+const refusedFileReason = "public/accounts.sql: unsupported schema change: run ALTER SEQUENCE public.accounts_id_seq AS bigint on the target first"
+
+// refusedFilePlan is a plan where accounts.sql is refused as written and, when
+// withOther is set, posts gains a column.
+func refusedFilePlan(withOther bool) *apitypes.PlanResponse {
+	tables := []*apitypes.TableChangeResponse{{TableName: "accounts", ExecutionMode: engine.ExecutionModeBlocked, ModeReason: refusedFileReason}}
+	if withOther {
+		tables = append([]*apitypes.TableChangeResponse{{TableName: "posts", DDL: "ALTER TABLE public.posts ADD COLUMN title text", ChangeType: "alter"}}, tables...)
+	}
+	plan := planWithTablesAndEngine("postgres", tables...)
+	plan.DatabaseType = "postgres"
+	return plan
+}
+
+// A schema file the engine could not plan as written is listed under Cannot
+// apply with the other refusals, and the rest of the plan still shows. It runs
+// no statement, so the plan shows none for it and counts none, and a plan made
+// only of such files is not "no changes".
+func TestCLIPlanListsARefusedSchemaFileUnderCannotApply(t *testing.T) {
+	mixed := stripAnsi(captureStdout(func() { writePlanBody(refusedFilePlan(true), false) }))
+	assert.Contains(t, mixed, "ALTER TABLE public.posts ADD COLUMN title text", mixed)
+	assert.Contains(t, mixed, "⛔ Cannot apply: 1 change the engine refuses to execute\n  - accounts: "+refusedFileReason+"\n", mixed)
+	assert.Contains(t, mixed, "📋 Plan: 1 table to alter\n", mixed)
+	assert.NotContains(t, mixed, "DDL statement", "the refused file is not counted as a statement")
+
+	only := stripAnsi(captureStdout(func() { writePlanBody(refusedFilePlan(false), false) }))
+	assert.Contains(t, only, "⛔ Cannot apply: 1 change the engine refuses to execute\n  - accounts: "+refusedFileReason+"\n", only)
+	assert.NotContains(t, only, "No schema changes detected", "a refused file is not a plan with nothing to do")
+	assert.NotContains(t, only, "📋 Plan:", "there is no statement to count")
+	require.Error(t, planRefusalExit(map[string]*apitypes.PlanResponse{"staging": refusedFilePlan(false)}), "the plan exits as refused")
+}
+
+// Two rollout groups run the same ALTER on `orders`, and only the second
+// group's engine refuses it. The rollout summary counts it as refused in
+// either group order, as the PR comment does.
+func TestRolloutSummaryCountsAStatementOneGroupRefusesAsRefused(t *testing.T) {
+	runs := templates.DDLChange{ChangeType: "ALTER", Namespace: "public", TableName: "orders", DDL: `ALTER TABLE "public"."orders" ADD COLUMN "note" text`}
+	refused := runs
+	refused.Refused = true
+	for _, order := range [][]templates.DDLChange{{runs, refused}, {refused, runs}} {
+		groups := []planWork{{allChanges: []templates.DDLChange{order[0]}}, {allChanges: []templates.DDLChange{order[1]}}}
+		combined := combinePlanWork(groups)
+		require.Len(t, combined.changes, 1)
+		assert.True(t, combined.changes[0].Refused)
+		out := stripAnsi(captureStdout(func() { templates.WritePlanSummary(combined.changes) }))
+		assert.Equal(t, "📋 Plan: 1 change refused\n\n", out)
+	}
 }

@@ -1999,8 +1999,9 @@ func (r *PlanResponse) FlatTables() []*TableChangeResponse {
 // renders once. A namespace without shard rows contributes its namespace-level
 // changes as received. A shard-row change that omits its namespace is returned
 // with the namespace filled in, so a shard's change is never attributed to the
-// plan's default database. A shard change with no DDL is not rendered because
-// both UX-6 selections must count only statements their surface can show.
+// plan's default database. A change with no DDL, on a shard or in a namespace,
+// is not rendered because both UX-6 selections must count only statements
+// their surface can show.
 // Results mix aliases and copies; callers must not mutate them.
 //
 // The PR plan comment walks the same set from its rendered data
@@ -2025,7 +2026,11 @@ func (r *PlanResponse) RenderedTables() []*TableChangeResponse {
 		}
 		shards, sharded := shardsByNamespace[sc.Namespace]
 		if !sharded {
-			tables = append(tables, sc.TableChanges...)
+			for _, t := range sc.TableChanges {
+				if t.HasStatement() {
+					tables = append(tables, t)
+				}
+			}
 			continue
 		}
 		seen := make(map[string]struct{})
@@ -2187,6 +2192,14 @@ const (
 // engine deterministically refuses this change: an apply will fail on it.
 func (t *TableChangeResponse) EngineBlocked() bool {
 	return t != nil && strings.EqualFold(t.ExecutionMode, executionModeBlocked)
+}
+
+// HasStatement reports whether the change carries a statement to show and
+// count. A blocked change for a schema file the engine could not plan as
+// written carries none: it is listed under Cannot apply with its reason, not
+// in the plan's SQL or its statement totals (UX-6).
+func (t *TableChangeResponse) HasStatement() bool {
+	return t != nil && strings.TrimSpace(t.DDL) != ""
 }
 
 // LabeledCatalogOnly reports whether the change is labelled catalog-only

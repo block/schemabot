@@ -961,6 +961,13 @@ type TableChange struct {
 	Metadata map[string]string
 }
 
+// RefusesFile reports whether the change stands for a schema file the engine
+// could not plan as written: it is blocked, and the planner produced no
+// statement for it. It runs nothing, and its reason says what to change.
+func (c TableChange) RefusesFile() bool {
+	return c.ExecutionMode == ExecutionModeBlocked && strings.TrimSpace(c.DDL) == ""
+}
+
 // CollationChange is one existing column a planned change moves onto another
 // collation.
 type CollationChange struct {

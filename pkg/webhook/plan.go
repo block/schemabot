@@ -2029,6 +2029,9 @@ func buildPlanCommentData(schema *ghclient.SchemaRequestResult, planResp *apityp
 		}
 		ksData.CollationChanges = planCollationChanges(sc)
 		for _, t := range sc.TableChanges {
+			if !t.HasStatement() {
+				continue
+			}
 			ksData.Statements = append(ksData.Statements, t.DDL)
 			markCatalogOnly(&ksData, t.DDL, t.LabeledCatalogOnly())
 			markRefused(&ksData, t.DDL, t.EngineBlocked())
