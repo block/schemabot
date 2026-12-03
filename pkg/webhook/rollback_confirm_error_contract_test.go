@@ -20,11 +20,13 @@ import (
 // that the durable issue_comment driver consumes. The synchronous goSafe
 // wrapper discards it, so these tests pin the contract directly on the core.
 //
-// Exits at or after the ExecuteApply dispatch are terminal regardless of
-// outcome because a re-drive could double-execute rollback DDL; the dispatch
-// failure test pins that boundary. Post-acceptance exits (a lost apply row, a
-// failed check update) require an accepted apply from a live engine, which
-// this layer fakes at the storage boundary, so they are not exercised here.
+// Exits at or after the ExecuteApply dispatch are terminal unless the durable
+// driver's run was cancelled; the dispatch failure test pins the terminal
+// side, and TestRollbackConfirmDispatchCancelledByTheRunStaysRetryable the
+// cancelled one. Post-acceptance exits (a lost apply row, a failed check
+// update, a run cancelled while marking the check) require an accepted apply
+// from a live engine, which this layer fakes at the storage boundary, so they
+// are not exercised here.
 // Also unexercised, terminal by inspection: the mid-command GitHub App
 // factory re-resolution (reachable only when the deployment config changes
 // between the bootstrap and execution) and the post-dispatch not-accepted
@@ -465,10 +467,11 @@ func TestRollbackConfirmCommandCoreAnswersAPlanThatAlreadyRan(t *testing.T) {
 	t.Run("plan still running is terminal and starts nothing", func(t *testing.T) {
 		client, mux := setupGitHubServer(t)
 		comments := recordComments(t, mux)
-		lockStore := &rollbackConfirmTestLockStore{locks: []*storage.Lock{pinnedRollbackLock()}}
-		st := pinnedRollbackStorage(lockStore, pinnedRollbackPlan())
-		applies := &rollbackConfirmTestApplyStore{byPlan: map[int64]*storage.Apply{20: priorRollbackApply(state.Apply.Running)}}
-		st.applies = applies
+		st, prior := newRedriveTestStorage(state.Apply.Running)
+		st.checks.stored = &storage.Check{ApplyID: prior.ID, Status: checkStatusInProgress}
+		st.applyComment.tracked = &storage.ApplyComment{ApplyID: prior.ID, CommentState: state.Comment.Progress, GitHubCommentID: 900}
+		lockStore := st.locks.(*rollbackConfirmTestLockStore)
+		applies := &st.applies.(*redriveTestApplyStore).rollbackConfirmTestApplyStore
 		h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
 
 		retry, err := h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", rollbackConfirmCommand())
@@ -806,10 +809,9 @@ func TestRollbackConfirmCommandCoreTerminalDispositions(t *testing.T) {
 		assert.Contains(t, body, "Already Rolled Back")
 	})
 
-	// Once the ExecuteApply dispatch is attempted, the rollback DDL may
-	// already be executing on the target, so even a dispatch failure must not
-	// be re-driven: the pinned lock survives and the user re-issues the
-	// command after triage. The observer the command registered for the apply
+	// A dispatch failure is the command's answer: the posted error names the
+	// cause, the pinned lock survives, and the user re-issues the command
+	// after triage. The observer the command registered for the apply
 	// it did not create is withdrawn, so it cannot attach to the next apply on
 	// the target. The plan here names a deployment but no target, which the
 	// apply request rejects as missing routing metadata.
@@ -825,7 +827,7 @@ func TestRollbackConfirmCommandCoreTerminalDispositions(t *testing.T) {
 		retry, err := h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", rollbackConfirmCommand())
 
 		require.NoError(t, err)
-		assert.False(t, retry, "an attempted dispatch must never be re-driven; a re-drive could double-execute rollback DDL")
+		assert.False(t, retry, "a dispatch failure is the command's answer, not a retryable failure")
 		assert.Zero(t, lockStore.releaseCalls, "the pinned lock must survive a dispatch failure so the user can re-issue the command")
 		body := requireComment(t, comments, "dispatch failure comment")
 		assert.Contains(t, body, "Plan `rbplan-1` was stored without its `target`")
@@ -850,7 +852,7 @@ func TestRollbackConfirmLegacyPlanWithoutRoutingNamesTheReplan(t *testing.T) {
 	retry, err := h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", rollbackConfirmCommand())
 
 	require.NoError(t, err)
-	assert.False(t, retry, "an attempted dispatch must never be re-driven")
+	assert.False(t, retry, "a refused dispatch is the command's answer")
 	body := requireComment(t, comments, "legacy rollback plan refusal comment")
 	assert.Contains(t, body, "Plan `rbplan-1` was stored without its `deployment`, so SchemaBot cannot route it and nothing was applied. "+
 		"Run `schemabot rollback -e staging` followed by the apply ID from the rollback plan comment to create a new rollback plan, then confirm it with `schemabot rollback-confirm -e staging`.")

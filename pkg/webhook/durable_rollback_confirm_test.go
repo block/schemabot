@@ -190,14 +190,16 @@ func TestDurableIssueCommentDriverRetriesRollbackConfirmLockLookupFailure(t *tes
 }
 
 // A driver can lose its lease after a rollback-confirm stored its rollback
-// apply but before the delivery was marked complete, so the same delivery is
-// driven again. The lock still pins the plan, and the re-drive finds the apply
-// that plan already produced: it answers with that apply, starts nothing
-// new, and completes the delivery.
+// apply, claimed the check and posted the progress comment, but before the
+// delivery was marked complete, so the same delivery is driven again. The
+// lock still pins the plan, and the re-drive finds the apply that plan already
+// produced: it answers with that apply, starts nothing new, and completes the
+// delivery.
 func TestDurableIssueCommentDriverAnswersRedrivenRollbackConfirmWithTheStoredApply(t *testing.T) {
 	store := newScriptedWebhookEventStore(durableIssueCommentEvent("schemabot rollback-confirm -e staging"))
 	plan := durableRollbackConfirmPlan()
 	prior := priorRollbackApply(state.Apply.Running)
+	prior.ID = 31
 	prior.PullRequest = 7
 	lockStore := &rollbackConfirmTestLockStore{locks: []*storage.Lock{durableRollbackConfirmLock()}}
 	applies := &rollbackConfirmTestApplyStore{byPlan: map[int64]*storage.Apply{plan.ID: prior}}
@@ -206,6 +208,8 @@ func TestDurableIssueCommentDriverAnswersRedrivenRollbackConfirmWithTheStoredApp
 		locks:         lockStore,
 		applies:       applies,
 		plans:         &rollbackConfirmTestPlanStore{plans: map[string]*storage.Plan{plan.PlanIdentifier: plan}},
+		checks:        &redriveTestCheckStore{stored: &storage.Check{ApplyID: prior.ID, Status: checkStatusInProgress}},
+		applyComments: &redriveTestApplyCommentStore{tracked: &storage.ApplyComment{ApplyID: prior.ID, CommentState: state.Comment.Progress, GitHubCommentID: 900}},
 	}
 	h, comments := newDurableDriverHarness(t, st, nil, nil)
 
@@ -225,4 +229,49 @@ func TestDurableIssueCommentDriverAnswersRedrivenRollbackConfirmWithTheStoredApp
 	assert.Contains(t, body, "## Rollback Already Running")
 	assert.Contains(t, body, "This rollback plan is already running as apply `apply_rb1`, so nothing new was started.")
 	assert.Empty(t, comments, "the answer must be the only comment: nothing may be dispatched after it")
+}
+
+// A deploy's graceful shutdown cancels a rollback-confirm after it stored the
+// rollback apply but before it marked the check in_progress or posted the
+// progress comment, and releases the delivery's claim, which refunds its
+// attempt. The replacement pod claims the delivery as its first attempt. It
+// reads that the check row does not name the running rollback and that no
+// progress comment is tracked, takes both steps, and still starts nothing new.
+func TestDurableIssueCommentDriverRedriveFinishesTheStartOfARunningRollback(t *testing.T) {
+	event := durableIssueCommentEvent("schemabot rollback-confirm -e staging")
+	event.Attempts = 0 // the released claim was refunded, so FindNext makes this attempt 1
+	store := newScriptedWebhookEventStore(event)
+	plan := durableRollbackConfirmPlan()
+	prior := priorRollbackApply(state.Apply.Running)
+	prior.ID = 31
+	prior.PullRequest = 7
+	checks := &redriveTestCheckStore{}
+	applyComments := &redriveTestApplyCommentStore{}
+	st := &durableWebhookTestStorage{
+		webhookEvents: store,
+		locks:         &rollbackConfirmTestLockStore{locks: []*storage.Lock{durableRollbackConfirmLock()}},
+		applies:       &redriveTestApplyStore{rollbackConfirmTestApplyStore{byPlan: map[int64]*storage.Apply{plan.ID: prior}}},
+		plans:         &rollbackConfirmTestPlanStore{plans: map[string]*storage.Plan{plan.PlanIdentifier: plan}},
+		checks:        checks,
+		applyComments: applyComments,
+	}
+	h, comments := newDurableDriverHarness(t, st, nil, nil)
+
+	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+	select {
+	case <-store.completed:
+	default:
+		require.FailNow(t, "expected the re-driven rollback-confirm to complete its delivery")
+	}
+	require.Empty(t, store.failed)
+	require.Len(t, checks.upserts, 1, "the re-drive marks the check in_progress for the running rollback")
+	assert.Equal(t, prior.ID, checks.upserts[0].ApplyID)
+	assert.Equal(t, checkStatusInProgress, checks.upserts[0].Status)
+	answer := requireComment(t, comments, "already running rollback-confirm answer")
+	assert.Contains(t, answer, "## Rollback Already Running")
+	requireComment(t, comments, "progress comment for the running rollback")
+	assert.Empty(t, comments, "the answer and the progress comment must be the only comments")
+	require.Len(t, applyComments.upserts, 1, "the progress comment is tracked so the observer can edit it")
+	assert.Equal(t, state.Comment.Progress, applyComments.upserts[0].CommentState)
 }
