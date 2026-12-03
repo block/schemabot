@@ -10,10 +10,15 @@ import (
 // TEMPLATES.md doesn't produce diffs on every regeneration.
 var previewTime = time.Date(2026, 1, 15, 14, 30, 0, 0, time.UTC)
 
-// SetPreviewMode configures the package to use fixed timestamps for deterministic output.
-func SetPreviewMode() {
+// SetPreviewMode configures the package to use fixed timestamps for
+// deterministic output, and returns a function that puts the real clocks back.
+func SetPreviewMode() (restore func()) {
+	prevNow, prevUINow := nowFunc, ui.NowFunc
 	nowFunc = func() time.Time { return previewTime }
 	ui.NowFunc = func() time.Time { return previewTime }
+	return func() {
+		nowFunc, ui.NowFunc = prevNow, prevUINow
+	}
 }
 
 // PreviewType represents the type of preview to show.

@@ -543,6 +543,31 @@ func PreviewCommentPlanBlocked() string {
 	})
 }
 
+// PreviewCommentPlanRefusedSchemaFiles renders a sample PostgreSQL plan where
+// two schema files widen a serial key to bigserial, which the planner refuses
+// as written until each sequence is widened on the target, and a third adds a
+// column. Each refused file blocks its table under Cannot apply with its file
+// and fix, and the third file's statement still shows.
+func PreviewCommentPlanRefusedSchemaFiles() string {
+	return RenderPlanComment(PlanCommentData{
+		Database:     "testapp",
+		SchemaName:   "testapp",
+		Environment:  "staging",
+		HeadSHA:      previewHeadSHA,
+		Repository:   previewRepository,
+		RequestedBy:  previewRequestedBy,
+		DatabaseType: "postgres",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "public",
+			Statements: []string{"ALTER TABLE public.posts ADD COLUMN title text"},
+		}},
+		BlockedChanges: previewBlockedChanges(
+			previewBlockedChange("accounts", `public/accounts.sql: unsupported schema change: column "id" owns a sequence of type integer, but the desired column's sequence is bigint, and changing the column's type never retypes its sequence; run ALTER SEQUENCE public.accounts_id_seq AS bigint on the target first, and the next plan retypes the column.`),
+			previewBlockedChange("ledgers", `public/ledgers.sql: unsupported schema change: column "id" owns a sequence of type integer, but the desired column's sequence is bigint, and changing the column's type never retypes its sequence; run ALTER SEQUENCE public.ledgers_id_seq AS bigint on the target first, and the next plan retypes the column.`),
+		),
+	})
+}
+
 // PreviewCommentPlanBlockedPostgres renders a sample PostgreSQL plan whose
 // refused table carries two independent causes — a planner refusal whose
 // remedy is a numbered recipe, and the native-safe size ceiling — so the
@@ -4387,6 +4412,33 @@ func PreviewCommentRollbackBlockedRejected() string {
 		}},
 		BlockedChanges: previewBlockedChanges(previewBlockedChange("users",
 			"Spirit cannot change a primary key, and the table has ~48,200 rows, over the 10,000 row bound for direct execution")),
+	})
+}
+
+// PreviewCommentRollbackBlockedRejectedKeptLabel renders the rejection of a
+// PostgreSQL rollback whose apply also added an enum label and created a
+// type. The rollback cannot run, and its fix is a PR that undoes the apply,
+// so the comment names the label, which no PR can remove.
+func PreviewCommentRollbackBlockedRejectedKeptLabel() string {
+	return RenderBlockedChangesRollbackRejected(PlanCommentData{
+		Database:     "testapp",
+		Environment:  "staging",
+		RequestedBy:  previewRequestedBy,
+		DatabaseType: "postgres",
+		ApplyID:      "apply_8c2f4e1a",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "app",
+			Statements: []string{"DROP TABLE app.tickets", "ALTER TABLE app.metrics ALTER COLUMN value TYPE integer"},
+		}},
+		BlockedChanges: previewBlockedChanges(previewBlockedChange("metrics",
+			"retyping a column of a partitioned table rewrites every partition, which SchemaBot does not run online")),
+		RollbackKeeps: RollbackKeptData{
+			Changes: []*apitypes.RollbackKeptChange{
+				{Namespace: "app", Name: "order_status", DDL: "ALTER TYPE app.order_status ADD VALUE 'on_hold'", Label: "'on_hold'"},
+				{Namespace: "app", Name: "ticket_state", DDL: "CREATE TYPE app.ticket_state AS ENUM ('open', 'closed')"},
+			},
+			PlanID: "plan_5d9e3b7c",
+		},
 	})
 }
 

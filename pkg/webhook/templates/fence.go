@@ -139,6 +139,9 @@ func fenceOverhead(info, content string) int {
 type ddlBlockBudget struct {
 	remaining  int
 	blocksLeft int
+	// blockedUsed is how much of maxBlockedChangesBytes the comment's Cannot
+	// apply sections have listed so far.
+	blockedUsed int
 
 	// marker is what follows a block cut to fit, set by the section rendering
 	// the DDL through pointAt. Empty means ddlTruncatedMarker.
@@ -251,6 +254,20 @@ func (b *ddlBlockBudget) listsMembers() bool {
 
 // newDDLBlockBudget opens the per-comment DDL budget for a comment about to
 // render the given number of DDL blocks into at most limit bytes of DDL.
+// takeBlockedEntry reports whether a Cannot apply entry of size bytes still
+// fits the comment's allowance for them, and spends it when it does. A nil
+// budget bounds nothing.
+func (b *ddlBlockBudget) takeBlockedEntry(size int) bool {
+	if b == nil {
+		return true
+	}
+	if b.blockedUsed+size > maxBlockedChangesBytes {
+		return false
+	}
+	b.blockedUsed += size
+	return true
+}
+
 func newDDLBlockBudget(blocks, limit int) *ddlBlockBudget {
 	return &ddlBlockBudget{remaining: limit, blocksLeft: blocks}
 }

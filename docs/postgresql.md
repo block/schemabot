@@ -611,8 +611,9 @@ PostgreSQL cannot build an index on a partitioned table's parent
 concurrently, and a plain `CREATE INDEX` on the parent blocks writes to every
 partition until it finishes. So when a schema file adds an index to a
 partitioned table, the plan shows the parent's statement, such as
-`CREATE INDEX events_kind_idx ON ONLY public.events USING btree (kind)`, and
-the apply runs it through pg-sprite's partitioned index build:
+`CREATE INDEX events_kind_idx ON ONLY public.events USING btree (kind)`, with
+a note that it builds on each partition, and the apply runs it through
+pg-sprite's partitioned index build:
 
 1. Create the index on the parent only. It starts invalid.
 2. For each partition, build its index concurrently and attach it to the
@@ -958,9 +959,11 @@ gives its name to a new one in that moment, the new one is dropped. The apply
 detects this and fails. Inspect the table's indexes and recreate the dropped
 one if it should stay.
 
-An index of a partitioned table is blocked, because PostgreSQL cannot drop it
-concurrently. Drop it outside SchemaBot when a lock on every partition is
-acceptable, then plan again.
+An index of a partitioned table that the schema file removes is blocked,
+because PostgreSQL cannot drop it concurrently. Drop it outside SchemaBot when
+a lock on every partition is acceptable, then plan again. A partitioned
+table's index whose definition changes is replaced instead: see
+[Changing an index](#changing-an-index).
 
 ### Changing an index
 
@@ -989,8 +992,26 @@ already gone, the plan is the rename alone. If another index or a
 constraint already holds `<name>_new`, the plan is refused: rename that
 object first.
 
-An index on a partitioned table, and an index on a table whose plan also
-drops or changes the type of a column, is still dropped and built again.
+**On a partitioned table**, the same three steps run with the forms
+PostgreSQL has for a partitioned index:
+
+1. `CREATE INDEX <name>_new ON ONLY` runs through the
+   [partitioned index build](#partitioned-index-builds): the new definition is
+   built on each partition concurrently and attached. The old index keeps
+   enforcing every partition until the new one is valid on all of them.
+2. `DROP INDEX <name>` is a plain drop, since PostgreSQL cannot drop a
+   partitioned index concurrently. It changes only the catalog, but it locks
+   the table and every partition, so it runs under the 3-second
+   `lock_timeout` and drops nothing if it cannot take the lock in time. Under
+   that lock, before dropping, the apply checks that `<name>_new` is still
+   valid with the definition it built. If it is not, the old index is kept
+   and the apply stops: plan again.
+3. The rename, as on any table. It also renames each partition index whose
+   name the build derived from `<name>_new`, so the next change to the index
+   can build under those names again.
+
+An index on a table whose plan also drops or changes the type of a column is
+still dropped and built again.
 
 A unique index that a foreign key references is refused, whether the plan
 would change it or drop it. The refusal names the foreign key: drop or change

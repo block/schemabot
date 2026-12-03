@@ -209,7 +209,7 @@ func TestBlockedChangeOthersUnrefusedPromisesNoApplyWhileAnotherTableIsBlocked(t
 		{TableName: "posts", DDL: "CREATE INDEX posts_title_trgm ON public.posts USING gin (title gin_trgm_ops)"},
 	}
 	var sb strings.Builder
-	writeBlockedChanges(&sb, previewBlockedChanges(others[0], refused, others[1], users))
+	writeBlockedChanges(&sb, previewBlockedChanges(others[0], refused, others[1], users), nil)
 	assert.Equal(t, "⛔ **Cannot apply**: 2 changes the engine refuses to execute\n"+
 		"- `posts` (`ALTER TABLE public.posts ADD COLUMN ext_id uuid DEFAULT uuid_generate_v4()`): the change needs a full copy of the table\n"+
 		"  - The other 2 statements on `posts` are not refused.\n"+
@@ -226,7 +226,7 @@ func TestBlockedChangeNamesEveryRefusedStatement(t *testing.T) {
 	alone := previewBlockedChange("posts", "refused")
 	alone.DDL = "ALTER TABLE public.posts ADD COLUMN ext_id uuid DEFAULT uuid_generate_v4()"
 	var sb strings.Builder
-	writeBlockedChanges(&sb, previewBlockedChanges(alone))
+	writeBlockedChanges(&sb, previewBlockedChanges(alone), nil)
 	assert.Contains(t, sb.String(), "- `posts`: refused\n")
 	assert.NotContains(t, sb.String(), "ext_id")
 	assert.NotContains(t, sb.String(), "other statement")
@@ -235,7 +235,7 @@ func TestBlockedChangeNamesEveryRefusedStatement(t *testing.T) {
 	first, second := previewBlockedChange("posts", "refused"), previewBlockedChange("posts", "refused")
 	first.DDL, second.DDL = "ALTER TABLE public.posts ADD COLUMN a uuid DEFAULT uuid_generate_v4()", "ALTER TABLE public.posts ADD COLUMN b uuid DEFAULT uuid_generate_v4()"
 	sb.Reset()
-	writeBlockedChanges(&sb, previewBlockedChanges(first, second, trigram))
+	writeBlockedChanges(&sb, previewBlockedChanges(first, second, trigram), nil)
 	assert.Contains(t, sb.String(), "- `posts` (2 steps): refused\n"+
 		"  - `ALTER TABLE public.posts ADD COLUMN a uuid DEFAULT uuid_generate_v4()`\n"+
 		"  - `ALTER TABLE public.posts ADD COLUMN b uuid DEFAULT uuid_generate_v4()`\n"+
@@ -244,7 +244,7 @@ func TestBlockedChangeNamesEveryRefusedStatement(t *testing.T) {
 	retype := previewBlockedChange("posts", "retyping the key rewrites the table")
 	retype.DDL = "ALTER TABLE public.posts ALTER COLUMN id TYPE bigint"
 	sb.Reset()
-	writeBlockedChanges(&sb, previewBlockedChanges(first, retype, trigram))
+	writeBlockedChanges(&sb, previewBlockedChanges(first, retype, trigram), nil)
 	assert.Contains(t, sb.String(), "- `posts` (`ALTER TABLE public.posts ADD COLUMN a uuid DEFAULT uuid_generate_v4()`): refused\n"+
 		"- `posts` (`ALTER TABLE public.posts ALTER COLUMN id TYPE bigint`): retyping the key rewrites the table\n"+
 		"  - The other statement on `posts` is not refused.\n", sb.String())

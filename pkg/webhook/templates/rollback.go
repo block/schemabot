@@ -427,7 +427,7 @@ func writeRollbackKeeps(sb *strings.Builder, applyID string, plan storedPlanRef,
 	if len(kept) == 0 {
 		return
 	}
-	fmt.Fprintf(sb, "%s %s\n\n", glyph.Attention, presentation.RollbackKeeps("`"+applyID+"`"))
+	fmt.Fprintf(sb, "%s **%s**\n\n", glyph.Attention, presentation.RollbackKeeps("`"+applyID+"`"))
 	for _, change := range kept[:min(len(kept), maxRollbackKeptListed)] {
 		sb.WriteString("- " + rollbackKeptChange(change) + "\n")
 	}
@@ -462,9 +462,38 @@ func writeRollbackLeavesAlone(sb *strings.Builder, applyID string, tables []*api
 func rollbackKeptChange(change *apitypes.RollbackKeptChange) string {
 	typeName := inlineCode(change.Namespace + "." + change.Name)
 	if change.Label == "" {
-		return presentation.RollbackKeptType(typeName)
+		return presentation.RollbackKeptTypeItem(typeName)
 	}
-	return presentation.RollbackKeptLabel(inlineCode(change.Label), typeName)
+	return presentation.RollbackKeptLabelItem(inlineCode(change.Label), typeName)
+}
+
+// writeRejectedRollbackLabels names the enum labels the apply of a rejected
+// rollback added, or writes nothing when it added none. The rejection sends
+// the operator to a PR that undoes the apply, which cannot remove a label
+// either. The apply's other kept changes are left out: whether such a PR
+// removes them depends on what it changes.
+func writeRejectedRollbackLabels(sb *strings.Builder, kept []*apitypes.RollbackKeptChange) {
+	var labels []*apitypes.RollbackKeptChange
+	for _, change := range kept {
+		if change.Label != "" {
+			labels = append(labels, change)
+		}
+	}
+	if len(labels) == 0 {
+		return
+	}
+	if len(labels) == 1 {
+		fmt.Fprintf(sb, "\n%s %s\n", glyph.Attention,
+			presentation.RejectedRollbackKeptLabel(inlineCode(labels[0].Label), inlineCode(labels[0].Namespace+"."+labels[0].Name)))
+		return
+	}
+	fmt.Fprintf(sb, "\n%s %s\n\n", glyph.Attention, presentation.RejectedRollbackKeptLabels)
+	for _, change := range labels[:min(len(labels), maxRollbackKeptListed)] {
+		sb.WriteString("- " + presentation.RollbackKeptLabel(inlineCode(change.Label), inlineCode(change.Namespace+"."+change.Name)) + "\n")
+	}
+	if rest := len(labels) - maxRollbackKeptListed; rest > 0 {
+		fmt.Fprintf(sb, "- and %d more\n", rest)
+	}
 }
 
 // RenderRollbackLockNotOwned renders the message posted when rollback-confirm is

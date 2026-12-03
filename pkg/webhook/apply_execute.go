@@ -122,7 +122,9 @@ func (h *Handler) executeApply(
 
 	if err != nil {
 		h.logger.Error("plan execution failed on confirm", "repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment, "error", err)
-		h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy, userFacingError(err))
+		// The confirm plans again first, so a plan it cannot produce answers
+		// as the plan command would. Nothing was applied.
+		h.postPlanCommandError(repo, pr, installationID, environment, requestedBy, dbType, err)
 		return
 	}
 

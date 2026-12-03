@@ -2085,6 +2085,9 @@ An index drop runs `DROP INDEX CONCURRENTLY`, which holds no lock between its ch
 drop: the index is checked on the dropping session right before the drop, and an index another
 session renamed aside and replaced in that window is detected after the drop and refuses the
 apply (`indexDropForApply` and `executeIndexDrop` in `pkg/engine/postgres/index_drop.go`).
+The old index of a changed partitioned index takes the plain drop, the only one PostgreSQL has
+for it, and the check and the drop run under the table's lock
+(`executeReplacedPartitionedIndexDrop` in `pkg/engine/postgres/index_drop.go`).
 A constraint that takes over an index, and the drop of an index the plan built a replacement
 for, run only with the planner's record of that index, and the apply checks the live index
 against it before acting (`reviewedAdoptionForApply` and `indexReplacementForApply` in
@@ -2173,7 +2176,8 @@ belongs to the target that will run the statement: a deployment that applies a p
 plan itself re-plans against its own live schema and judges the apply on that verdict, not the
 planning deployment's. *Enforced:* plan-time execution verdicts (`pkg/engine`; for PostgreSQL the
 privilege, size, and partitioned index shape gates in `pkg/engine/postgres/postgres.go` and the
-table drop gates in `pkg/engine/postgres/table_drop.go`, plus the schema file parse refusals in
+table drop gates in `pkg/engine/postgres/table_drop.go`, plus the schema file parse refusals and
+the blocked changes recorded for files a planner refuses as written in
 `pkg/engine/postgres/desired_file_refusal.go`, RLS admission refusals
 in `pkg/engine/postgres/row_security.go` and enum type refusals, the type privilege gate, and
 blocked enum type steps in `pkg/engine/postgres/enum_type.go` that abort plan creation or mark the
@@ -2346,7 +2350,9 @@ when the request names a granted environment for work stored in another. And a n
 endpoint cannot ship without a test proving it denies unauthorized callers. *Enforced:* the tier
 classification (`pkg/auth/tiers.go`), with structural sweep tests over the route table
 (`pkg/api/service.go`): `pkg/api/route_authorization_sweep_test.go` for the database scope and
-`pkg/api/route_environment_scope_sweep_test.go` for the environment scope.
+`pkg/api/route_environment_scope_sweep_test.go` for the environment scope. Auth config is
+validated by `AuthConfig.Validate` (`pkg/api/config.go`) both when the config loads and in
+`buildAuthorizer` (`pkg/serve/serve.go`) for a config an embedder passes the server directly.
 
 ### AZ-3: Identity comes from a verified lane
 

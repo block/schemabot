@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -152,9 +153,9 @@ type nativeApply struct {
 	// which the apply checks before dropping it: under the table's lock, or
 	// for an index drop, right before the concurrent drop.
 	dropped *schemadiff.DroppedObject
-	// indexDrop is set for a DROP INDEX CONCURRENTLY of the index dropped
-	// names, which runs through pg-sprite's concurrent index drop.
-	indexDrop bool
+	// indexDrop says which of pg-sprite's index drops runs the statement, if
+	// it drops the index dropped names.
+	indexDrop indexDropKind
 	// adopts is the plan's record of the index the statement's constraint
 	// takes over, which the apply checks under the table's lock before the
 	// constraint attaches it.
@@ -162,6 +163,9 @@ type nativeApply struct {
 	// replacement is the plan's record of the index that replaces the one
 	// the statement drops, which the apply checks right before the drop.
 	replacement *schemadiff.IndexReplacement
+	// renames is the plan's record of the index the statement renames, which
+	// the apply checks under the table's lock before the rename.
+	renames *schemadiff.IndexRename
 	// validates is the plan's record of the live NOT VALID constraint the
 	// statement validates, which the apply checks under the validation's
 	// lock before validating it.
@@ -472,7 +476,15 @@ func validateOptimisticShape(req *engine.ApplyRequest, tc engine.TableChange) (n
 		if err != nil {
 			return nativeApply{}, err
 		}
-		change.indexDrop, err = indexDropForApply(req.Database, change.namespace, tc.Table, statements[0], change.dropped)
+		change.replacement, err = indexReplacementForApply(req.Database, tc, change.dropped)
+		if err != nil {
+			return nativeApply{}, err
+		}
+		change.indexDrop, err = indexDropForApply(req.Database, change.namespace, tc.Table, statements[0], change.dropped, change.replacement != nil)
+		if err != nil {
+			return nativeApply{}, err
+		}
+		change.renames, err = indexRenameForApply(req.Database, tc, statements[0])
 		if err != nil {
 			return nativeApply{}, err
 		}
@@ -481,10 +493,6 @@ func validateOptimisticShape(req *engine.ApplyRequest, tc engine.TableChange) (n
 			return nativeApply{}, err
 		}
 		change.adopts, err = reviewedAdoptionForApply(req.Database, tc, statements[0])
-		if err != nil {
-			return nativeApply{}, err
-		}
-		change.replacement, err = indexReplacementForApply(req.Database, tc, change.dropped)
 		if err != nil {
 			return nativeApply{}, err
 		}
@@ -1155,8 +1163,31 @@ func tooManyColumnsDetail(err error, table string) (string, bool) {
 // path composes them through invalidIndexDetail.
 func invalidIndexAdvice(invalidErr *executor.InvalidIndexError, cleanup *ownLeftoverCleanupError, stepClause string) (cause, remedy string) {
 	w := invalidIndexWordingFor(invalidErr, cleanup)
-	names := invalidIndexNames(invalidErr, w.namesTable, w.namesRoom(stepClause))
+	shown, around := invalidErr, tableInParens
+	if cleanup.partitionIndexGone() {
+		declared := *invalidErr
+		declared.Schema, declared.Index = cleanup.declared.schema, cleanup.declared.name
+		shown, around = &declared, tableAsPartition
+		if invalidErr.Schema != cleanup.declared.schema {
+			around.schema = invalidErr.Schema
+		}
+	}
+	names := invalidIndexNames(shown, w.namesTable, around, w.namesRoom(stepClause))
 	return w.causeBefore + names + w.causeAfter, w.lead + w.remedyRest
+}
+
+// partitionIndexGone reports whether the cleanup of a partition's failed
+// build left nothing of the index the build gave that partition: the build's
+// unwind removed it, or the engine dropped the leftover or found it gone
+// without stepping over anything it could not drop.
+func (c *ownLeftoverCleanupError) partitionIndexGone() bool {
+	if c == nil || !c.onPartition || c.declared.name == "" {
+		return false
+	}
+	if c.unwind != nil {
+		return !slices.Contains(c.unwind.Remaining, pgx.Identifier{c.verdict.Schema, c.verdict.Index}.Sanitize())
+	}
+	return c.cleaned && len(c.skipped) == 0
 }
 
 // invalidIndexWording is the operator-facing prose of one invalid-index
@@ -1552,23 +1583,51 @@ func leftoverStillChecks(build error) string {
 // the schema first, each keeping at least its cut mark, so the cause always
 // shows where a name stood. A cut costs the operator little — the server
 // log beside the failure carries the identifiers whole.
-func invalidIndexNames(invalidErr *executor.InvalidIndexError, withTable bool, room int) string {
-	const dot, openParen, closeParen = ".", " (", ")"
+// tableAround is the text either side of the table an index is named with.
+// tableAround is how an index's table is written after it. schema, when
+// set, qualifies the table, for a partition outside its parent's schema.
+type tableAround struct{ open, close, schema string }
+
+var (
+	// tableInParens follows the index with the table it sits on.
+	tableInParens = tableAround{open: " (", close: ")"}
+	// tableAsPartition names the partition a partitioned index was not
+	// built on.
+	tableAsPartition = tableAround{open: " on partition "}
+)
+
+func invalidIndexNames(invalidErr *executor.InvalidIndexError, withTable bool, around tableAround, room int) string {
+	const dot = "."
+	openParen, closeParen := around.open, around.close
 	schema, index := quoteName(invalidErr.Schema), quoteName(invalidErr.Index)
+	tableSchema := ""
+	if around.schema != "" {
+		tableSchema = quoteName(around.schema) + dot
+	}
 	table := ""
 	if withTable {
-		table = openParen + quoteName(invalidErr.Table) + closeParen
+		table = openParen + tableSchema + quoteName(invalidErr.Table) + closeParen
 	}
 	if len(schema)+len(dot)+len(index)+len(table) <= room {
 		return schema + dot + index + table
 	}
+	// schemaCut is the room the table's own schema keeps when it is cut.
+	schemaCut := 0
+	if around.schema != "" {
+		schemaCut = quotedCutWidth + len(dot)
+	}
 	reserved := len(dot) + quotedCutWidth
 	if withTable {
-		reserved += len(openParen) + quotedCutWidth + len(closeParen)
+		reserved += len(openParen) + schemaCut + quotedCutWidth + len(closeParen)
 	}
 	index = boundedQuote(invalidErr.Index, room-reserved)
 	if withTable {
-		table = openParen + boundedQuote(invalidErr.Table, room-len(index)-len(dot)-quotedCutWidth-len(openParen)-len(closeParen)) + closeParen
+		tableRoom := room - len(index) - len(dot) - quotedCutWidth - len(openParen) - len(closeParen)
+		name := boundedQuote(invalidErr.Table, tableRoom-schemaCut)
+		if around.schema != "" {
+			tableSchema = boundedQuote(around.schema, tableRoom-len(name)-len(dot)) + dot
+		}
+		table = openParen + tableSchema + name + closeParen
 	}
 	schema = boundedQuote(invalidErr.Schema, room-len(index)-len(dot)-len(table))
 	return schema + dot + index + table
@@ -2844,9 +2903,11 @@ func executeOptimistic(ctx context.Context, conn targetConn, change nativeApply,
 		// must not reach the transactional optimistic executor.
 		return buildIndexConcurrently(ctx, pool, change, tracker, logger)
 	}
-	if change.indexDrop {
+	if change.indexDrop != indexDropNone {
 		// A concurrent drop cannot run inside a transaction block either, so
-		// it takes pg-sprite's checked concurrent drop.
+		// it takes pg-sprite's checked concurrent drop. The drop of a
+		// partitioned index takes pg-sprite's checked blocking drop, which
+		// owns its transaction.
 		return executeIndexDrop(ctx, pool, change, tracker, logger)
 	}
 	// Every other statement runs exactly as reviewed, under the
@@ -2906,9 +2967,22 @@ func executeOptimistic(ctx context.Context, conn targetConn, change nativeApply,
 		// takes pg-sprite's index rename: under the table's lock it checks
 		// that the name still resolves to a plain index of this table, and
 		// after the rename it confirms the renamed relation is that index.
-		if err := executor.ExecuteIndexRenameWithProgress(ctx, pool, table, statement, executor.Budget{
-			LockTimeout: optimisticLockTimeout, StatementTimeout: optimisticStatementLimit,
-		}, executor.DefaultRetryPolicy(), tracker); err != nil {
+		// A rename the plan recorded also checks that the index still has
+		// the planned definition, and renames with a partitioned index the
+		// partition indexes whose names derive from its old name, so the
+		// next replacement of the index can build under those names again.
+		budget := executor.Budget{LockTimeout: optimisticLockTimeout, StatementTimeout: optimisticStatementLimit}
+		if change.renames != nil {
+			if err := executor.ExecutePlannedIndexRenameWithProgress(ctx, pool, table, statement, budget,
+				executor.DefaultRetryPolicy(), *change.renames, tracker); err != nil {
+				return fmt.Errorf("rename reviewed index %q on PostgreSQL table %q: %w", change.renames.Index, change.table, err)
+			}
+			return nil
+		}
+		logger.Debug("PostgreSQL index rename has no planned record; renaming without the definition check",
+			"database", change.database, "namespace", change.namespace, "table", change.table)
+		if err := executor.ExecuteIndexRenameWithProgress(ctx, pool, table, statement, budget,
+			executor.DefaultRetryPolicy(), tracker); err != nil {
 			return fmt.Errorf("rename index on PostgreSQL table %q: %w", change.table, err)
 		}
 		return nil
@@ -3068,9 +3142,9 @@ func applyTablePreflightLimit(change nativeApply, tableSizeLimit int64) int64 {
 	if change.durationBoundedIndexBuild() || change.durationBoundedValidation() {
 		return preflight.NoSizeLimit
 	}
-	if change.indexDrop {
-		// A concurrent index drop scans no rows, so the table's size does
-		// not bound it.
+	if change.indexDrop != indexDropNone {
+		// An index drop scans no rows, so the table's size does not bound
+		// it.
 		return preflight.NoSizeLimit
 	}
 	return tableSizeLimit
@@ -3484,7 +3558,8 @@ func cleanupPartitionDataFaultIndex(ctx context.Context, pool *pgxpool.Pool, cha
 				"namespace", change.namespace, "table", change.table, "partition", invalidErr.Table,
 				"removed", strings.Join(unwind.Removed, ", "))
 		}
-		return &ownLeftoverCleanupError{err: buildErr, verdict: invalidErr, onPartition: invalidErr.Table != "", unwind: unwind}
+		return &ownLeftoverCleanupError{err: buildErr, verdict: invalidErr, onPartition: invalidErr.Table != "", unwind: unwind,
+			declared: declaredIndexOf(change, logger)}
 	}
 	if !dataFaultLeftPartitionIndex(invalidErr) {
 		return buildErr
@@ -3560,7 +3635,34 @@ func dropOwnLeftoverIndex(ctx context.Context, pool *pgxpool.Pool, change native
 			"namespace", change.namespace, "table", change.table,
 			"index_schema", invalidErr.Schema, "index", invalidErr.Index, "duration", report.Duration)
 	}
-	return &ownLeftoverCleanupError{err: buildErr, verdict: invalidErr, cleaned: true, dropped: report.Dropped, skipped: report.Skipped, onPartition: partition != ""}
+	outcome := &ownLeftoverCleanupError{err: buildErr, verdict: invalidErr, cleaned: true, dropped: report.Dropped, skipped: report.Skipped, onPartition: partition != ""}
+	if partition != "" {
+		outcome.declared = declaredIndexOf(change, logger)
+	}
+	return outcome
+}
+
+// declaredIndex is a partitioned index as the schema file declares it: in
+// the schema of its parent table, which a partition need not share.
+type declaredIndex struct{ schema, name string }
+
+// declaredIndexOf returns the index a partitioned build's statement creates,
+// the one the schema file declares, or the zero value when the statement
+// cannot be read, in which case the failure names the partition's own index.
+func declaredIndexOf(change nativeApply, logger *slog.Logger) declaredIndex {
+	parser, err := ddl.ParserForDialect(schema.DialectPostgres)
+	if err != nil {
+		logger.Warn("PostgreSQL partitioned index failure will name the partition's index, since no statement parser is available",
+			"namespace", change.namespace, "table", change.table, "error", err)
+		return declaredIndex{}
+	}
+	index, _, _, err := parser.CreateIndex(change.sql)
+	if err != nil {
+		logger.Warn("PostgreSQL partitioned index failure will name the partition's index, since the build statement could not be read",
+			"namespace", change.namespace, "table", change.table, "error", err)
+		return declaredIndex{}
+	}
+	return declaredIndex{schema: change.namespace, name: index}
 }
 
 // dataFaultLeftOwnIndex reports whether a build failed on the table's rows
@@ -3584,6 +3686,11 @@ type ownLeftoverCleanupError struct {
 	// table, which the detail names because that partition holds the rows
 	// to correct.
 	onPartition bool
+	// declared is the partitioned index the schema file declares. Once
+	// nothing of the partition's own index remains, the detail names this
+	// index and the partition instead of the name the build gave the
+	// partition, which the operator never wrote.
+	declared declaredIndex
 	// recoveryBound is the bound a caller-owned recovery's own deadline
 	// enforced when that deadline ended the rebuild, and zero otherwise; the
 	// verdict carries no statement budget to say so.

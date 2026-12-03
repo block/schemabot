@@ -497,9 +497,10 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 						typeRefusals = append(typeRefusals, refusal)
 						continue
 					}
-					if refusal := plannerRefusal(namespace, filename, err); !problems.add(refusal) {
+					if refusal := plannerRefusal(namespace, filename, err); !problems.add(file.Table(), refusal) {
 						return nil, refusal
 					}
+					desiredTables[file.Table()] = true
 					continue
 				}
 				if !matched {
@@ -515,9 +516,10 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 							typeRefusals = append(typeRefusals, refusal)
 							continue
 						}
-						if refusal := plannerRefusal(namespace, filename, err); !problems.add(refusal) {
+						if refusal := plannerRefusal(namespace, filename, err); !problems.add(file.Table(), refusal) {
 							return nil, refusal
 						}
+						desiredTables[file.Table()] = true
 						continue
 					}
 					if err := recordExtensionSchemas(rlsChanges, extensions); err != nil {
@@ -542,9 +544,10 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 					declaredReferrers[referenced] = append(declaredReferrers[referenced], desired.Table())
 				}
 				if err := removedRowSecurity.check(ctx, desired.Table()); err != nil {
-					if refusal := plannerRefusal(namespace, filename, err); !problems.add(refusal) {
+					if refusal := plannerRefusal(namespace, filename, err); !problems.add(file.Table(), refusal) {
 						return nil, refusal
 					}
+					desiredTables[file.Table()] = true
 					continue
 				}
 				desired, err = desired.WithExtensionSchemas(extensions...)
@@ -579,9 +582,10 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 						continue
 					}
 					if planned == nil {
-						if refusal := plannerRefusal(namespace, filename, err); !problems.add(refusal) {
+						if refusal := plannerRefusal(namespace, filename, err); !problems.add(file.Table(), refusal) {
 							return nil, refusal
 						}
+						desiredTables[file.Table()] = true
 						continue
 					}
 					report, table, usedTypes = planned.report, planned.table, planned.types
@@ -658,17 +662,20 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		if err != nil {
 			return nil, err
 		}
-		if refusal := problems.refusal(); refusal != nil {
-			if others := len(shapeRefusals) + len(cycleRefusals) + len(typeRefusals); others > 0 {
-				slog.Info("PostgreSQL plan lists the schema files to fix; the tables refused for another reason are listed by the plan after them",
-					"database", req.Database, "namespace", namespace, "files", len(problems.problems), "other_refusals", others)
-			}
+		refusals := slices.Concat(shapeRefusals, cycleRefusals, typeRefusals, setRefusals)
+		if refusal := problems.refusal(); refusal != nil && len(refusals) > 0 {
+			slog.Info("PostgreSQL plan lists the schema files to fix; the tables refused for another reason are listed by the plan after them",
+				"database", req.Database, "namespace", namespace, "files", len(problems.problems), "other_refusals", len(refusals))
 			return nil, refusal
 		}
-		if refusals := slices.Concat(shapeRefusals, cycleRefusals, typeRefusals, setRefusals); len(refusals) > 0 {
+		if len(refusals) > 0 {
 			return nil, &engine.PlanRefusedError{Err: errors.Join(refusals...)}
 		}
-		schemaChange.TableChanges = slices.Concat(enumChanges, sets, referencedCreates, schemaChange.TableChanges)
+		if len(problems.problems) > 0 {
+			slog.Info("PostgreSQL plan blocks the tables whose schema files it cannot plan as written and plans the other files",
+				"database", req.Database, "namespace", namespace, "files", len(problems.problems))
+		}
+		schemaChange.TableChanges = slices.Concat(enumChanges, sets, referencedCreates, schemaChange.TableChanges, problems.blockedChanges())
 		// A table the config withholds that a schema file also declares is a
 		// contradiction: the declaring file would keep managing the table while
 		// the config says to leave it alone.
@@ -889,6 +896,13 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser) ([]engine.Ta
 			if err != nil {
 				return nil, nil, nil, fmt.Errorf("note the invalid index rebuilt for table %q: %w", report.Table, err)
 			}
+			if statement.Execution == planner.ExecutionPartitionedIndexBuild {
+				buildNotes, err := partitionedIndexBuildNotes(report.Schema, sql, parser)
+				if err != nil {
+					return nil, nil, nil, fmt.Errorf("note the partitioned index build for table %q: %w", report.Table, err)
+				}
+				notes = append(notes, buildNotes...)
+			}
 			if stepMode == "" {
 				workNotes, err := stepWorkNotes(sql)
 				if err != nil {
@@ -900,7 +914,11 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser) ([]engine.Ta
 			if err != nil {
 				return nil, nil, nil, fmt.Errorf("record the replacement index for table %q: %w", report.Table, err)
 			}
-			metadata = mergeStepMetadata(metadata, validationMetadata, adoptionMetadata, replacementMetadata)
+			renameMetadata, err := stepRenameMetadata(statement, sql)
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("record the renamed index for table %q: %w", report.Table, err)
+			}
+			metadata = mergeStepMetadata(metadata, validationMetadata, adoptionMetadata, replacementMetadata, renameMetadata)
 			if unrecordedDrop && stepMode == "" {
 				stepMode = engine.ExecutionModeBlocked
 				stepReason = fmt.Sprintf("statement for table %s drops an object the planner did not record, so the apply cannot check that it is still the object this plan reviewed; make the change outside SchemaBot", quoteName(table))
@@ -1358,7 +1376,7 @@ func blockRewriteSteps(changes []engine.TableChange, reason string, partitionedB
 			return fmt.Errorf("classify planned statement for table %q: %w", changes[i].Table, err)
 		}
 		durationBounded[i] = concurrentIndex || partitionedBuilds[changes[i].DDL] || reviewedValidation
-		if indexDrop[i], err = concurrentIndexDropStatement(changes[i].DDL); err != nil {
+		if indexDrop[i], err = singleIndexDropStatement(changes[i].DDL); err != nil {
 			return fmt.Errorf("classify planned statement for table %q: %w", changes[i].Table, err)
 		}
 	}
@@ -1476,17 +1494,17 @@ func concurrentIndexStatement(sql string) (bool, error) {
 	return statement.Kind() == pgstatement.KindCreateIndex && statement.Concurrent(), nil
 }
 
-// concurrentIndexDropStatement reports whether sql is a single DROP INDEX
-// CONCURRENTLY of one index, the shape the apply runs through pg-sprite's
-// concurrent index drop. The plan and apply paths share this classification
-// so the two agree on which drops run outside the table size ceiling.
-func concurrentIndexDropStatement(sql string) (bool, error) {
+// singleIndexDropStatement reports whether sql is a DROP INDEX of one index,
+// the shape the apply runs through pg-sprite's index drops: concurrently, or,
+// for a changed partitioned index, the plain drop once its replacement is
+// built. Neither scans rows, so the table size ceiling bounds neither, and
+// a plain drop the plan refused keeps its own verdict.
+func singleIndexDropStatement(sql string) (bool, error) {
 	statement, err := pgstatement.ParseOne(sql)
 	if err != nil {
 		return false, fmt.Errorf("parse PostgreSQL statement: %w", err)
 	}
-	return statement.Kind() == pgstatement.KindDropIndex && statement.Concurrent() &&
-		statement.IndexTarget() == pgstatement.IndexTargetSingleRelation, nil
+	return statement.Kind() == pgstatement.KindDropIndex && statement.IndexTarget() == pgstatement.IndexTargetSingleRelation, nil
 }
 
 // undeclaredTableDrops surfaces every live table in the namespace that no
@@ -1766,6 +1784,9 @@ func executionVerdict(formatVersion int, serverVersion string, statement pgplan.
 			unrecognized: &unrecognizedPlannerVocabulary{kind: "plan_contract", value: strconv.Itoa(formatVersion)},
 		}
 	}
+	if replacedPartitionedIndexDrop(statement) {
+		return stepVerdict{}
+	}
 	if verdict, ok := executionContractVerdict(statement.Execution, table); !ok {
 		return verdict
 	}
@@ -1907,6 +1928,20 @@ func executionContractVerdict(execution planner.Execution, table string) (stepVe
 			unrecognized: &unrecognizedPlannerVocabulary{kind: "execution", value: string(execution)},
 		}, false
 	}
+}
+
+// replacedPartitionedIndexDrop reports the drop of a partitioned table's
+// index that a changed definition replaces. The plan builds the replacement
+// first, so the old index keeps enforcing the table until the new one does,
+// and the drop is the one plain DROP INDEX PostgreSQL has for that index: it
+// changes only the catalog, under a lock on the table and every partition
+// that the apply bounds like any brief lock. The apply runs it only while the
+// replacement is still valid with the definition the plan built. A drop the
+// file asks for on its own stays refused, since nothing replaces what it
+// removes.
+func replacedPartitionedIndexDrop(statement pgplan.Statement) bool {
+	return statement.Execution == planner.ExecutionBlockingIndexDrop && statement.Replacement != nil &&
+		statement.Drops != nil && statement.Drops.Kind == schemadiff.DroppedIndex && len(statement.ExecSQL) == 1
 }
 
 // blockingIndexDropReason is the sentence for dropping an index of a
