@@ -204,6 +204,7 @@ func previewCommentAllOutput() {
 		{"ROLLBACK REFUSED: PR IS MERGED, LOCK HELD", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackBlockedMergedPRLockHeld()) }},
 		{"ROLLBACK REFUSED: PR IS MERGED, LOCK UNKNOWN", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackBlockedMergedPRLockUnknown()) }},
 		{"ROLLBACK: NOTHING ELSE TO ROLL BACK", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackNothingElse()) }},
+		{"ROLLBACK REFUSED: NOT THE LATEST APPLY", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackNotLatestApply()) }},
 	}
 
 	for i, s := range sections {
@@ -509,6 +510,7 @@ func previewCommentApplyFlowAllOutput() {
 		{"ROLLBACK REFUSED: PR IS MERGED, LOCK HELD", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackBlockedMergedPRLockHeld()) }},
 		{"ROLLBACK REFUSED: PR IS MERGED, LOCK UNKNOWN", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackBlockedMergedPRLockUnknown()) }},
 		{"ROLLBACK: NOTHING ELSE TO ROLL BACK", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackNothingElse()) }},
+		{"ROLLBACK REFUSED: NOT THE LATEST APPLY", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackNotLatestApply()) }},
 		{"ROLLBACK-CONFIRM REFUSED: ROLLBACK PLAN STORED WITHOUT ROUTING", func() { fmt.Print(webhook.PreviewRollbackConfirmPlanWithoutRouting()) }},
 	}
 	printSections(sections)

@@ -4325,6 +4325,18 @@ func PreviewCommentRollbackNothingElse() string {
 	})
 }
 
+// PreviewCommentRollbackNotLatestApply renders the reply to a rollback of an
+// apply a later schema change superseded: the refusal names the later apply
+// and the one way to undo this one.
+func PreviewCommentRollbackNotLatestApply() string {
+	return RenderRollbackRejected(RollbackRejectedData{
+		ApplyID:     "apply_8c2f4e1a",
+		Database:    "testapp",
+		Environment: "staging",
+		Reason:      "apply apply_8c2f4e1a can't be rolled back: only the latest schema change on testapp in staging can be, and that is apply apply_3b7d9e2f (block/schemabot#42). To undo apply apply_8c2f4e1a, revert its schema files in a new pull request.",
+	})
+}
+
 // sampleRollbackPlanUnsafeData is a rollback plan for a PR whose apply added
 // the audit_log table, so rolling it back drops the table again.
 func sampleRollbackPlanUnsafeData() PlanCommentData {
