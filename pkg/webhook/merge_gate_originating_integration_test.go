@@ -13,6 +13,10 @@ import (
 	gh "github.com/google/go-github/v86/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
 	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/storage"
@@ -253,6 +257,60 @@ func TestE2EMergeGateKeepsAPlanThatSettledTheOriginatingCheck(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, finished)
 	assert.Equal(t, storage.MergeGateCompleted, finished.State)
+}
+
+// The apply's terminal refresh already stored its result, so the merge gate's
+// held write finds the row settled and changes nothing. That is the usual
+// order, not a lost race, so it records no ownership miss for an operator to
+// chase.
+func TestE2EMergeGateRecordsNoOwnershipMissWhenTheRefreshStoredTheOutcome(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	prevMP := otel.GetMeterProvider()
+	otel.SetMeterProvider(mp)
+	t.Cleanup(func() {
+		otel.SetMeterProvider(prevMP)
+		require.NoError(t, mp.Shutdown(t.Context()))
+	})
+
+	clearMergeGateRequests(t)
+	dbName := "webhook_mergegate_origin_refreshed"
+	svc := setupE2EService(t, dbName)
+	setupOriginatingPRTwoEnvironments(t, svc, dbName)
+
+	client, mux := setupGitHubServer(t)
+	setupFakeGitHubForPlan(t, mux, map[string]string{
+		"users.sql": "CREATE TABLE `users` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;",
+	}, fmt.Sprintf("database: %s\ntype: mysql\n", dbName), dbName)
+	h := newE2EHandler(t, svc, client)
+	drainWebhookWorkOnCleanup(t, h)
+
+	apply := completedApplyAt(t, svc, dbName, fmt.Sprintf("apply_origin_refreshed_%d", time.Now().UnixNano()), time.Now())
+	seedOriginatingStagingCheck(t, svc, dbName, apply, checkStatusCompleted, checkConclusionSuccess)
+	recordOriginatingStagingRequest(t, svc, dbName, apply)
+
+	h.drainMergeGateRequests(t.Context(), mergeGateTestLeaseOwner)
+
+	finished, err := svc.Storage().MergeGateRequests().GetByApplyID(t.Context(), apply.ID)
+	require.NoError(t, err)
+	require.NotNil(t, finished)
+	assert.Equal(t, storage.MergeGateCompleted, finished.State)
+
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(t.Context(), &rm))
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if m.Name != "schemabot.check_ownership_misses_total" {
+				continue
+			}
+			sum, ok := m.Data.(metricdata.Sum[int64])
+			require.True(t, ok)
+			for _, dp := range sum.DataPoints {
+				database, _ := dp.Attributes.Value(attribute.Key("database"))
+				assert.NotEqual(t, dbName, database.AsString(), "a row the terminal refresh settled is not an ownership miss")
+			}
+		}
+	}
 }
 
 // The PR head moves while the merge gate publishes the originating PR's

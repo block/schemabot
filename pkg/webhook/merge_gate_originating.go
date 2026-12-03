@@ -134,9 +134,9 @@ func (h *Handler) publishOriginatingApplyOutcome(ctx context.Context, req *stora
 		return fmt.Errorf("update aggregate Check Runs on %s#%d@%s for apply %s: %w", apply.Repository, apply.PullRequest, sha, apply.ApplyIdentifier, err)
 	}
 	if aggregateFoldNeedsAnotherPass(followUp) {
-		// The fold stopped without publishing, for example because the head
-		// moved or could not be re-verified. The re-fold it scheduled lives in
-		// this pod's memory, so the durable request keeps the retry.
+		// The fold stopped without publishing because the head moved or could
+		// not be re-verified. The re-fold it scheduled lives in this pod's
+		// memory, so the durable request keeps the retry.
 		return fmt.Errorf("aggregate fold on %s#%d@%s for apply %s needs another pass", apply.Repository, apply.PullRequest, sha, apply.ApplyIdentifier)
 	}
 	h.logger.Info("merge gate published the apply's outcome on every environment's aggregate Check Run of the originating PR",
@@ -147,12 +147,23 @@ func (h *Handler) publishOriginatingApplyOutcome(ctx context.Context, req *stora
 }
 
 // aggregateFoldNeedsAnotherPass reports whether a fold that returned no error
-// still left a re-fold to do, so a caller that owns a durable retry keeps it.
+// stopped without publishing, so a caller that owns a durable retry keeps it.
+//
+// Only a fold that found the head moved, or could not re-verify it, stopped
+// short. A fold that published but still waits on a participant's Check Run
+// is done here: the participant's own completion is queued durably and
+// re-folds the leader, and the bounded participant re-fold covers the rest.
+// Retrying the request for it would spend the request's attempts on a wait
+// that is not this request's to resolve.
 func aggregateFoldNeedsAnotherPass(followUp aggregateFoldFollowUp) bool {
 	switch followUp {
-	case aggregateFoldScheduleRefold, aggregateFoldScheduleParticipantRefold:
+	case aggregateFoldScheduleRefold:
 		return true
-	default:
+	case aggregateFoldNoFollowUp, aggregateFoldClearParticipantRefoldBudget, aggregateFoldScheduleParticipantRefold:
 		return false
+	default:
+		// An unknown disposition may be one that stopped short, so keep the
+		// durable retry rather than complete the request on a guess.
+		return true
 	}
 }

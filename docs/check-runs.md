@@ -669,10 +669,13 @@ working the same one.
 
 Which PRs get re-planned:
 
-- The PR that ran the apply is not re-planned. The processor publishes the
-  apply's result on every environment's check of that PR instead, and retries
-  until it lands. A later environment that waits on this one then updates even
-  when the server that ran the apply stopped before updating it.
+- The PR that ran the apply is not re-planned with the others. The processor
+  publishes the apply's result on every environment's check of that PR
+  instead, and retries under the request's attempt budget. A later environment
+  that waits on this one then updates even when the server that ran the apply
+  stopped before updating it. A fold that published but still waits on a
+  participant's check counts as done, since the participant's own report
+  updates it.
 - A PR whose stored plan started after the apply finished is skipped. It
   already planned against the new schema.
 - A PR whose check row belongs to an apply still in flight is left to that

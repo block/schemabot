@@ -994,6 +994,12 @@ const (
 	applyResultWhileHeld
 )
 
+// checkHeldByApply reports whether the apply still holds its stored check
+// state in progress, the only row a held write may change.
+func checkHeldByApply(check *storage.Check, apply *storage.Apply) bool {
+	return check.Status == checkStatusInProgress && check.ApplyID == apply.ID
+}
+
 func (h *Handler) storeApplyResult(ctx context.Context, repo string, pr int, apply *storage.Apply, write applyResultWrite) (bool, error) {
 	markActionRequired := h.service.Storage().Checks().MarkActionRequiredForApply
 	if write == applyResultWhileHeld {
@@ -1029,6 +1035,15 @@ func (h *Handler) storeApplyResult(ctx context.Context, repo string, pr int, app
 		recordOutcome("error")
 		return false, fmt.Errorf("no stored check state found to update after apply repo %s pr %d environment %s database_type %s database %s",
 			repo, pr, apply.Environment, apply.DatabaseType, apply.Database)
+	}
+	if write == applyResultWhileHeld && !checkHeldByApply(check, apply) {
+		// The usual case: the apply's terminal refresh already stored its
+		// result, or a newer apply took the row. The terminal refresh owns the
+		// outcome and ownership-miss signals for this apply, so this write
+		// records neither.
+		h.logger.Debug("apply's outcome not stored again: the stored check state is no longer held in progress by the apply",
+			append(apply.LogAttrs(), "check_status", check.Status, "check_head_sha", check.HeadSHA)...)
+		return false, nil
 	}
 
 	// A stopped apply is a resumable pause, not a terminal outcome. Driving the
@@ -1170,6 +1185,13 @@ func (h *Handler) storeApplyResult(ctx context.Context, repo string, pr int, app
 		}
 	}
 
+	if !updated && write == applyResultWhileHeld {
+		// The row was held when read and changed before the write landed:
+		// the terminal refresh finishing first or a newer apply taking the row.
+		h.logger.Debug("apply's outcome not stored again: the stored check state settled before the held write landed",
+			append(apply.LogAttrs(), "check_status", check.Status, "check_head_sha", check.HeadSHA)...)
+		return false, nil
+	}
 	if !updated {
 		metrics.RecordCheckOwnershipMiss(ctx, operation, repo, apply.Database, apply.DatabaseType, apply.Deployment, apply.Environment)
 		recordOutcome("skipped")
