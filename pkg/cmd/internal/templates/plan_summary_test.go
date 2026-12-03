@@ -1,6 +1,7 @@
 package templates
 
 import (
+	"regexp"
 	"strings"
 	"testing"
 
@@ -8,6 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/schema"
 	webhooktemplates "github.com/block/schemabot/pkg/webhook/templates"
 )
@@ -229,4 +231,75 @@ CREATE TABLE app.refunds (id bigint PRIMARY KEY, status app.order_status NOT NUL
 
 	assert.Equal(t, []string{"2 tables to create", "1 type to create"}, ddlSummaryParts(cliChanges))
 	assert.Contains(t, webhooktemplates.RenderPlanComment(commentData), "**2** tables to create, **1** type to create")
+}
+
+// schemaFileAttack is text a schema file can carry into a plan: it plants a
+// hyperlink, clears the screen, returns to the start of the line, opens a
+// control sequence with a C1 rune and reverses the text after it.
+// schemaFileAttackCleaned is what is left of it once the control runes are
+// removed.
+const (
+	schemaFileAttack        = "\x1b]8;;evil\x07\x1b[2J\r\u009b\u202e"
+	schemaFileAttackCleaned = "]8;;evil[2J"
+)
+
+// sgrPattern matches the color codes the CLI writes itself.
+var sgrPattern = regexp.MustCompile("\x1b\\[[0-9;]*m")
+
+// A plan's table names, DDL, lint findings and errors come from the schema
+// files, which whoever opened the PR wrote, not the operator running plan.
+// None of them reach the operator's terminal with their control runes: the
+// only escapes left in the plan are the CLI's own colors around the DDL.
+func TestPlanOutputDropsTerminalEscapesFromSchemaFiles(t *testing.T) {
+	cases := map[string]struct {
+		render  func()
+		want    string
+		colored bool
+	}{
+		"a table name": {
+			render: func() {
+				WriteSQLChanges([]DDLChange{{ChangeType: "CREATE", TableName: "orders" + schemaFileAttack, DDL: "CREATE TABLE `orders` (`id` bigint)"}}, schema.DialectMySQL)
+			},
+			want: "orders" + schemaFileAttackCleaned + "\n",
+		},
+		"a statement": {
+			render: func() {
+				WriteSQLChanges([]DDLChange{{ChangeType: "CREATE", TableName: "orders", DDL: "CREATE TABLE `orders` (`id` bigint COMMENT 'x" + schemaFileAttack + "')"}}, schema.DialectMySQL)
+			},
+			want:    "x" + schemaFileAttackCleaned + "'",
+			colored: true,
+		},
+		"a lint finding's table": {
+			render: func() {
+				WriteLintViolations([]apitypes.LintViolationResponse{{Table: "orders" + schemaFileAttack, Message: "has no primary key"}})
+			},
+			want: "  • orders" + schemaFileAttackCleaned + ": has no primary key\n",
+		},
+		"a lint finding's message": {
+			render: func() {
+				WriteLintViolations([]apitypes.LintViolationResponse{{Table: "orders", Message: "column \"x" + schemaFileAttack + "\" is unused"}})
+			},
+			want: "  • orders: column \"x" + schemaFileAttackCleaned + "\" is unused\n",
+		},
+		"a plan error": {
+			render: func() {
+				WriteErrors([]string{"syntax error near 'x" + schemaFileAttack + "'"})
+			},
+			want: "  • syntax error near 'x" + schemaFileAttackCleaned + "'\n",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			output := captureStdout(t, tc.render)
+
+			assert.Contains(t, output, tc.want)
+			plain := sgrPattern.ReplaceAllString(output, "")
+			for _, control := range []string{"\x1b", "\x07", "\r", "\u009b", "\u202e"} {
+				assert.NotContains(t, plain, control)
+			}
+			if tc.colored {
+				assert.Regexp(t, sgrPattern, output, "the DDL is colored after it is cleaned, so its colors are not removed with the escapes")
+			}
+		})
+	}
 }

@@ -239,6 +239,19 @@ func TestLoadCLIConfig_RejectsInvalidIgnoreTablePattern(t *testing.T) {
 	assert.Contains(t, err.Error(), `schemabot.yaml: ignore_tables entry "/^relay_(\d+_feed$/" is not a valid regular expression`)
 }
 
+// apply and rollback list the errors of a plan they refuse. A plan error can
+// quote the schema files, which whoever opened the PR wrote, so the listed
+// errors reach the operator's terminal with their control runes removed and
+// keep their line breaks.
+func TestPlanErrorsRefusalDropsTerminalEscapes(t *testing.T) {
+	var err error
+	out := captureStdout(func() {
+		err = planErrorsRefusal("rollback plan", []string{"orders: near 'x\x1b]8;;evil\x07" + terminalAttack + "'\n  line 2"}, OutputFormatLog)
+	})
+	require.EqualError(t, err, "rollback plan has errors")
+	assert.Equal(t, "Errors:\n  - orders: near 'x]8;;evil"+terminalAttackCleaned+"'\n  line 2\n", out)
+}
+
 // An error a --json command already wrote inside its response reads as
 // silent, so main adds no second JSON document, yet it tells main to write
 // its sentence on stderr and keeps the exit status of the error it wraps.

@@ -258,6 +258,11 @@ func colorizeDiffLine(line string) string {
 
 // WriteSQLChanges writes the SQL changes section matching the progress view format:
 // table name on its own line with change symbol, DDL indented below.
+//
+// The table name and the DDL come from the schema files, which are written by
+// whoever opened the PR rather than the operator reading the plan, so their
+// control runes are removed. The DDL is cleaned before it is colored, so the
+// CLI's own colors survive, and keeps its line breaks.
 func WriteSQLChanges(changes []DDLChange, dialect schema.Dialect) {
 	combined := changes
 	if dialect == schema.DialectMySQL {
@@ -265,9 +270,9 @@ func WriteSQLChanges(changes []DDLChange, dialect schema.Dialect) {
 	}
 	for _, change := range combined {
 		// Table name line: "     ~ tablename:"
-		fmt.Printf(indentTable+"%s%s\n", progressSymbol(change.ChangeType), change.TableName)
+		fmt.Printf(indentTable+"%s%s\n", progressSymbol(change.ChangeType), ui.TerminalSafeLine(change.TableName))
 		// DDL uses the target dialect; only MySQL statements are combined.
-		fmt.Print(formatProgressDDLForDialect(dialect, change.DDL))
+		fmt.Print(formatProgressDDLForDialect(dialect, ui.TerminalSafe(change.DDL)))
 		// Callouts follow the statement as text, outside its SQL (UX-10).
 		for _, line := range presentation.StatementCallouts(change.CatalogOnly, change.Notes) {
 			fmt.Println(indentContent + calloutIndent(line) + line)
@@ -501,6 +506,11 @@ func WriteLintViolations(warnings []apitypes.LintViolationResponse) {
 // way WriteLintViolations does, naming the members that raised a finding only
 // some of the rollout's members did. total is how many members the rollout
 // has, so a long list of them reads as coverage.
+//
+// A finding names tables and quotes the schema files, which are written by
+// whoever opened the PR rather than the operator reading the plan, so its
+// control runes are removed. Its label and its message stay on the line that
+// lists the finding.
 func WriteRolloutLintViolations(warnings []apitypes.LintViolationResponse, noun presentation.Noun, total int) {
 	if len(warnings) == 0 {
 		return
@@ -509,18 +519,19 @@ func WriteRolloutLintViolations(warnings []apitypes.LintViolationResponse, noun 
 	fmt.Printf("%s Lint Warnings (%d):\n", glyph.Tip, len(findings))
 	for _, f := range findings {
 		w := f.LintViolationResponse
+		message := ui.TerminalSafeInline(w.Message)
 		if label := lintLabel(w, noun, total); label != "" {
-			fmt.Printf("  • %s: %s\n", label, w.Message)
+			fmt.Printf("  • %s: %s\n", ui.TerminalSafeLine(label), message)
 		} else {
-			fmt.Printf("  • %s\n", w.Message)
+			fmt.Printf("  • %s\n", message)
 		}
 		if len(f.tieValues) > 0 {
-			fmt.Printf("    %s\n", presentation.LintTieSentence(f.tieValues, func(name string) string { return name }))
+			fmt.Printf("    %s\n", presentation.LintTieSentence(f.tieValues, ui.TerminalSafeLine))
 		}
 		// The linter's own advice, indented under the finding it belongs to.
 		// Every line is indented, so advice that wraps stays under its finding.
 		if w.Suggestion != "" {
-			for line := range strings.SplitSeq(strings.TrimRight(w.Suggestion, "\n"), "\n") {
+			for line := range strings.SplitSeq(strings.TrimRight(ui.TerminalSafe(w.Suggestion), "\n"), "\n") {
 				fmt.Printf("    %s\n", line)
 			}
 		}
@@ -599,11 +610,12 @@ func WriteNoChanges() {
 	fmt.Println()
 }
 
-// WriteErrors writes error messages.
+// WriteErrors writes error messages. A plan error can quote the schema files,
+// so its control runes are removed; its line breaks are kept.
 func WriteErrors(errors []string) {
 	fmt.Println("Errors:")
 	for _, e := range errors {
-		fmt.Printf("  • %s\n", e)
+		fmt.Printf("  • %s\n", ui.TerminalSafe(e))
 	}
 	fmt.Println()
 }
