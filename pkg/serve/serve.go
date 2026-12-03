@@ -70,6 +70,23 @@ type options struct {
 	// tunnel, when set, gives the webhook endpoint a public address and
 	// points the GitHub App at it.
 	tunnel *tunnel.Provider
+	// tunnelReady is told the webhook URL once the App points at the tunnel.
+	tunnelReady func(webhookURL string)
+	// port overrides the PORT environment variable for the HTTP API.
+	port string
+}
+
+// WithWebhookTunnelReady calls ready with the public webhook URL once the
+// GitHub App points at the tunnel, so a caller can tell its user where
+// deliveries go.
+func WithWebhookTunnelReady(ready func(webhookURL string)) Option {
+	return func(o *options) { o.tunnelReady = ready }
+}
+
+// WithPort serves the HTTP API on port instead of the PORT environment
+// variable. "0" picks any free port.
+func WithPort(port string) Option {
+	return func(o *options) { o.port = port }
 }
 
 // WithWebhookTunnel serves the webhook endpoint through a tunnel from p, on a
@@ -416,6 +433,13 @@ func logShutdownCause(ctx context.Context, logger *slog.Logger, signalled <-chan
 // than the one that would fix.
 func Run(ctx context.Context, cfg *api.ServerConfig, opts ...Option) error {
 	port := getEnv("PORT", "8080")
+	var o options
+	for _, opt := range opts {
+		opt(&o)
+	}
+	if o.port != "" {
+		port = o.port
+	}
 	grpcPort := os.Getenv("GRPC_PORT")
 
 	runCtx, signalled, stopWatching := watchForShutdownSignal(ctx)
@@ -616,6 +640,9 @@ func serveUntilShutdown(runCtx context.Context, srv *Server, signalled <-chan os
 	if tun != nil {
 		tunnelDone = tun.done()
 		runErr = tun.takeDeliveries(runCtx)
+		if runErr == nil && srv.tunnelReady != nil {
+			srv.tunnelReady(tun.webhookURL)
+		}
 	}
 	if runErr == nil {
 		select {
@@ -697,8 +724,10 @@ type Server struct {
 	// localHosted marks a server the local runtime hosts, which carries
 	// boundaries a normally hosted one does not (AZ-6).
 	localHosted bool
-	// tunnel is WithWebhookTunnel's opener, or nil.
+	// tunnel is WithWebhookTunnel's provider, or nil.
 	tunnel *tunnel.Provider
+	// tunnelReady is WithWebhookTunnelReady's callback, or nil.
+	tunnelReady func(webhookURL string)
 	// version is the build's SchemaBot version as the logs carry it, which
 	// means it may be the unidentifiable-build sentinel. Storage schema
 	// reports attribute this binary's embedded files to it, and take it
@@ -951,6 +980,7 @@ func Build(ctx context.Context, cfg *api.ServerConfig, opts ...Option) (*Server,
 		version:         version,
 		localHosted:     o.localHosted,
 		tunnel:          o.tunnel,
+		tunnelReady:     o.tunnelReady,
 	}
 
 	if err := srv.registerStorageSchema(svc); err != nil {

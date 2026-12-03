@@ -21,14 +21,17 @@ type initGitHub struct {
 	savedApps func() ([]githubmanifest.Saved, error)
 	// connect runs create-app with the schema directory init just wrote.
 	connect func(ctx context.Context, schemaDir string) error
+	// serve starts SchemaBot for pull requests once GitHub is connected.
+	serve initServe
 }
 
 // defaultInitGitHub connects through create-app's own command, so init and
 // create-app run the same steps.
-func defaultInitGitHub(in io.Reader, out io.Writer) initGitHub {
+func defaultInitGitHub(in io.Reader, out io.Writer, serve initServe) initGitHub {
 	return initGitHub{
-		in:  in,
-		out: out,
+		in:    bufio.NewReader(in),
+		out:   out,
+		serve: serve,
 		savedApps: func() ([]githubmanifest.Saved, error) {
 			root, err := githubmanifest.DefaultCredentialsDir()
 			if err != nil {
@@ -68,8 +71,10 @@ func (g initGitHub) offerGitHub(ctx context.Context, schemaDir, invocation strin
 	}
 	if len(saved) > 0 {
 		slog.Debug("a GitHub App is already saved; not offering another", "app", saved[0].App.Slug)
-		_, err := fmt.Fprintf(g.out, "  GitHub: the App %s is already saved in ~/.schemabot/credentials. To create another, run:\n\n    %s\n\n", saved[0].App.Slug, later)
-		return writeErr(err)
+		if _, err := fmt.Fprintf(g.out, "  GitHub: the App %s is already saved in ~/.schemabot/credentials. To create another, run:\n\n    %s\n\n", saved[0].App.Slug, later); err != nil {
+			return writeErr(err)
+		}
+		return g.offerServeWithOneApp(ctx, saved, invocation)
 	}
 
 	yes, err := askYesNo(ctx, g.in, g.out, "  Connect GitHub so SchemaBot plans every pull request?\n  This creates a GitHub App in your browser. [Y/n] ")
@@ -90,14 +95,35 @@ func (g initGitHub) offerGitHub(ctx context.Context, schemaDir, invocation strin
 	if err := g.connect(ctx, schemaDir); err != nil {
 		return fmt.Errorf("your schema is ready, but connecting GitHub did not finish; run %s to try again: %w", later, err)
 	}
-	return nil
+	saved, err = g.savedApps()
+	if err != nil {
+		slog.Warn("could not read the saved GitHub Apps; not offering to start SchemaBot", "error", err)
+		return nil
+	}
+	return g.offerServeWithOneApp(ctx, saved, invocation)
+}
+
+// offerServeWithOneApp offers to start SchemaBot when exactly one App is
+// saved: serve uses a saved App on its own only then, and with several it
+// would need the user to name one in its config first.
+func (g initGitHub) offerServeWithOneApp(ctx context.Context, saved []githubmanifest.Saved, invocation string) error {
+	if len(saved) != 1 {
+		slog.Debug("not offering to start SchemaBot: serve needs exactly one saved GitHub App to use on its own", "saved_apps", len(saved))
+		return nil
+	}
+	return g.offerServe(ctx, invocation)
 }
 
 // askYesNo asks prompt and reads one answer, where an empty answer means yes.
 // It asks again after anything else it does not recognize, and stops waiting
 // when ctx ends, so Ctrl-C does not also need Enter.
 func askYesNo(ctx context.Context, in io.Reader, out io.Writer, prompt string) (bool, error) {
-	reader := bufio.NewReader(in)
+	// A caller that asks several questions passes one *bufio.Reader, so an
+	// answer read ahead for one question is still there for the next.
+	reader, ok := in.(*bufio.Reader)
+	if !ok {
+		reader = bufio.NewReader(in)
+	}
 	for {
 		if _, err := fmt.Fprint(out, prompt); err != nil {
 			return false, writeErr(err)

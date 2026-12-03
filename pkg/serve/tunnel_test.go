@@ -280,17 +280,26 @@ type tunnelRun struct {
 	closed  *bool
 	held    *heldPorts
 	ports   []int
+	// announced receives the webhook URL the server reports once it takes
+	// deliveries.
+	announced chan string
 }
 
 func runTunnelServer(t *testing.T, ft *fakeTunnel, app *fakeApp) *tunnelRun {
 	t.Helper()
 	held, ports := holdPorts(t, 2)
-	r := &tunnelRun{started: make(chan struct{}, 1), served: make(chan error, 1), held: held, ports: ports}
+	r := &tunnelRun{started: make(chan struct{}, 1), served: make(chan error, 1), announced: make(chan string, 1), held: held, ports: ports}
 	srv, serverClosed := newBindTestServer(t, slog.New(slog.DiscardHandler), ports[1], http.NotFoundHandler(), func() { r.started <- struct{}{} })
 	r.closed = serverClosed
 	srv.listen = held.listen
 	srv.tunnel = ft.provider()
 	srv.webhook.appWebhook = app
+	srv.tunnelReady = func(webhookURL string) {
+		select {
+		case r.announced <- webhookURL:
+		default:
+		}
+	}
 
 	runCtx, signalled, stopWatching := watchForShutdownSignal(t.Context())
 	t.Cleanup(stopWatching)
@@ -392,8 +401,13 @@ func TestServeTunnelStopsOnSignal(t *testing.T) {
 	app := &fakeApp{url: "https://old-river.tunnel.example/webhook"}
 	r := runTunnelServer(t, ft, app)
 	r.waitStarted(t)
-	require.Eventually(t, func() bool { return app.current() == ft.URL()+"/webhook" }, runShutdownDeadline, 10*time.Millisecond,
-		"the App points at the tunnel once the server has started")
+	select {
+	case url := <-r.announced:
+		assert.Equal(t, ft.URL()+"/webhook", url, "the caller learns the URL the App points at once deliveries are served")
+		assert.Equal(t, url, app.current(), "the App points at the tunnel before the URL is announced")
+	case <-time.After(runShutdownDeadline):
+		require.FailNow(t, "the server did not announce its webhook URL")
+	}
 
 	self, err := os.FindProcess(os.Getpid())
 	require.NoError(t, err)

@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -21,12 +22,16 @@ func fakeInitGitHub(answer string, saved []githubmanifest.Saved, connectErr erro
 	var out bytes.Buffer
 	var connected []string
 	return initGitHub{
-		in:        strings.NewReader(answer),
+		in:        bufio.NewReader(strings.NewReader(answer)),
 		out:       &out,
 		savedApps: func() ([]githubmanifest.Saved, error) { return saved, nil },
 		connect: func(_ context.Context, schemaDir string) error {
 			connected = append(connected, schemaDir)
 			return connectErr
+		},
+		serve: initServe{
+			configFile: "/home/ada/.schemabot/runtimes/local/runtime.yaml",
+			hasTunnel:  func() bool { return false },
 		},
 	}, &out, &connected
 }
@@ -69,7 +74,8 @@ func TestInitGitHubAlreadySaved(t *testing.T) {
 	g, out, connected := fakeInitGitHub("\n", saved, nil)
 	require.NoError(t, g.offerGitHub(t.Context(), "schema", "schemabot"))
 	assert.Empty(t, *connected)
-	assert.Equal(t, "  GitHub: the App schemabot-ada is already saved in ~/.schemabot/credentials. To create another, run:\n\n    schemabot github create-app\n\n", out.String())
+	assert.Equal(t, "  GitHub: the App schemabot-ada is already saved in ~/.schemabot/credentials. To create another, run:\n\n    schemabot github create-app\n\n"+
+		"  To plan pull requests, run SchemaBot where GitHub can reach its /webhook endpoint:\n\n    SCHEMABOT_CONFIG_FILE=/home/ada/.schemabot/runtimes/local/runtime.yaml schemabot serve\n\n", out.String())
 }
 
 // The command printed for later keeps a schema directory create-app would

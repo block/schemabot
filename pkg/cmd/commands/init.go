@@ -187,7 +187,11 @@ func (cmd *InitCmd) Run(ctx context.Context, g *Globals) error {
 		fmt.Printf("  To have SchemaBot plan pull requests, connect GitHub:\n\n    %s\n\n", createAppCommand(invocation, cmd.SchemaDir))
 		return nil
 	}
-	return defaultInitGitHub(os.Stdin, os.Stdout).offerGitHub(ctx, cmd.SchemaDir, invocation)
+	runtimeDir, err := localruntime.Directory(cmd.Runtime)
+	if err != nil {
+		return err
+	}
+	return defaultInitGitHub(os.Stdin, os.Stdout, defaultInitServe(runtimeDir, g)).offerGitHub(ctx, cmd.SchemaDir, invocation)
 }
 
 func (cmd *InitCmd) initialize(ctx context.Context, g *Globals) (*initResult, error) {

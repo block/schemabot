@@ -204,7 +204,23 @@ When the schema is ready, setup asks whether to connect GitHub so SchemaBot plan
 
 With `--sample`, the database is a local sample, and the GitHub App and private test repository are there to try pull request plans. The App stays saved in `~/.schemabot/credentials` after the sample is gone: a later `init`, sample or not, names it instead of offering a new one, and `schemabot serve` uses it. To start over with a new App, delete the App (and the test repository) on GitHub, then remove the App's `github-app-*` directory from `~/.schemabot/credentials`.
 
-Pull request plans also need a SchemaBot server that runs with the App and a webhook URL GitHub can reach. The local server that setup starts does not take GitHub webhooks, so run one as [Configure SchemaBot](github-app-setup.md#4-configure-schemabot) and [Start SchemaBot](github-app-setup.md#5-start-schemabot) describe, and start it with `schemabot serve --tunnel` on a laptop, or expose it as [Webhook Ingress](github-app-setup.md#webhook-ingress) describes. Until then, a pull request in the test repository gets no plan.
+Pull request plans also need a SchemaBot server that runs with the App and a webhook URL GitHub can reach. The local server that setup starts does not take GitHub webhooks, so once the App is connected, setup offers to start one:
+
+```
+  Start SchemaBot now to plan pull requests? GitHub reaches it through a
+  Cloudflare quick tunnel until you press Ctrl-C. [Y/n]
+
+  Starting SchemaBot...
+
+  SchemaBot is planning pull requests. GitHub sends its webhooks to
+  https://gentle-river-lake.trycloudflare.com/webhook
+
+  Open a pull request that edits a file under schema/ to see a plan.
+  Logs: /Users/ada/.schemabot/runtimes/schemabot-sample-1a2b3c4d5e6f/serve.log
+  Press Ctrl-C to stop.
+```
+
+It runs `schemabot serve --tunnel` with the project's runtime config and the saved App: GitHub reaches only `/webhook`, through the tunnel, and the API stays on `127.0.0.1`. Answer `n`, or stop it, and setup prints the command that starts it again. Setup offers this only when exactly one App is saved, since `schemabot serve` uses a saved App on its own only then. To run a server somewhere GitHub can reach directly, see [Configure SchemaBot](github-app-setup.md#4-configure-schemabot) and [Webhook Ingress](github-app-setup.md#webhook-ingress).
 
 Setup does not ask when a GitHub App is already saved, when it runs with `--non-interactive`, or when its input or output is not a terminal, as in a script or a pipe; it prints the command instead. `--json` output is unchanged and never includes the question.
 
