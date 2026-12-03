@@ -489,7 +489,7 @@ func (h *Handler) driveClaimedMergeGate(ctx context.Context, store storage.Merge
 
 	runCtx, cancelRun := context.WithCancel(ctx)
 	stopHeartbeat := h.startMergeGateHeartbeat(runCtx, req, cancelRun)
-	fanErr := h.safeFanOutMergeGate(runCtx, req, req.Attempts >= maxMergeGateAttempts)
+	fanErr := h.safeFanOutMergeGate(runCtx, req, siblings, req.Attempts >= maxMergeGateAttempts)
 	heartbeatErr := stopHeartbeat()
 	cancelRun()
 
@@ -590,12 +590,15 @@ func (h *Handler) driveClaimedMergeGate(ctx context.Context, store storage.Merge
 	}
 }
 
-// safeFanOutMergeGate runs the fan-out with panic recovery: the row stays
+// safeFanOutMergeGate publishes each covered apply's outcome on the PR that
+// ran it, then runs the sibling fan-out, with panic recovery: the row stays
 // processing until its lease expires and is then claimable again, so a driver
 // panic would otherwise crash-loop every replica on the same poison request. A
 // recovered panic is a retryable failure, so the attempt cap makes a
-// deterministic panic terminal instead.
-func (h *Handler) safeFanOutMergeGate(ctx context.Context, req *storage.MergeGateRequest, finalAttempt bool) (err error) {
+// deterministic panic terminal instead. covered lists the pending requests
+// this one completes on success, whose originating PRs get no fan-out of their
+// own.
+func (h *Handler) safeFanOutMergeGate(ctx context.Context, req *storage.MergeGateRequest, covered []*storage.MergeGateRequest, finalAttempt bool) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			h.logger.Error("merge gate driver recovered from panic during fan-out",
@@ -605,7 +608,12 @@ func (h *Handler) safeFanOutMergeGate(ctx context.Context, req *storage.MergeGat
 			err = fmt.Errorf("panic during merge gate fan-out for apply %s: %v", req.ApplyIdentifier, r)
 		}
 	}()
-	return h.fanOutMergeGate(ctx, req, finalAttempt)
+	var errs []error
+	for _, origin := range slices.Concat([]*storage.MergeGateRequest{req}, covered) {
+		errs = append(errs, h.publishOriginatingApplyOutcome(ctx, origin))
+	}
+	errs = append(errs, h.fanOutMergeGate(ctx, req, finalAttempt))
+	return errors.Join(errs...)
 }
 
 // listTargetChecks reads every stored check row for the request's target,
@@ -649,9 +657,11 @@ func (h *Handler) fanOutMergeGate(ctx context.Context, req *storage.MergeGateReq
 	var targets []*storage.Check
 	for _, check := range checks {
 		if isOriginatingChange(check, req) {
-			// The originating PR's own apply lifecycle already updated its
-			// stored check state; re-planning it here would be redundant.
-			h.logger.Debug("merge gate skipping the originating PR",
+			// The originating PR ran the apply, so its stored check state
+			// records that apply's outcome rather than a plan the schema
+			// change made stale. safeFanOutMergeGate publishes that outcome;
+			// a re-plan here would race the apply's own result.
+			h.logger.Debug("merge gate not re-planning the originating PR",
 				"apply_id", req.ApplyIdentifier, "repo", check.Repository, "pr", check.PullRequest,
 				"environment", req.Environment, "database_type", req.DatabaseType,
 				"database", req.DatabaseName)

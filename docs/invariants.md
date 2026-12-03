@@ -728,7 +728,8 @@ since it answers about a later moment than the one the write was authorized unde
 would report a refusal that never happened, or hide one that did. *Enforced:* `apply_id` ownership
 markers on `checks` rows, with the ownership read and the conditional write in one transaction
 under a row lock, and the three release paths (`CompleteForApply`,
-`MarkActionRequiredForApply`, `RecoverApplyOwnedCheckWithNoOpPlan`) enumerated on the store
+`MarkActionRequiredForApply` with its held-only form `MarkActionRequiredForHeldApply`,
+`RecoverApplyOwnedCheckWithNoOpPlan`) enumerated on the store
 interface (`pkg/storage/storage.go`, `pkg/storage/internal/sqlstore/checks.go`,
 `pkg/webhook/apply_check_records.go`); refusals are counted.
 
@@ -798,8 +799,10 @@ retry would spend the GitHub requests the bound exists to cap.
 apply owes a PR whose head moved past the commit its check names (`pkg/webhook/handler.go`),
 the plan that settles the rows a database left on earlier commits under an old type, and removes
 those it left in an environment it no longer has, which no later plan would store again (`settleLeftBehindChecks` in
-`pkg/webhook/pull_request.go`), and the durable delivery retry that re-runs a plan refused by the
-GitHub quota reserve once the quota resets (`pkg/webhook/durable_dispatch.go`).
+`pkg/webhook/pull_request.go`), the durable delivery retry that re-runs a plan refused by the
+GitHub quota reserve once the quota resets (`pkg/webhook/durable_dispatch.go`), and the merge gate
+request that publishes a completed apply's outcome on every environment's aggregate of the PR that
+ran it, retried under the request's attempt budget (`pkg/webhook/merge_gate_originating.go`).
 A concurrent stale publication can leave an obsolete blocker without arming these retries;
 that case requires another fold ([publication concurrency](check-runs.md#publication-concurrency)).
 
