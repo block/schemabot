@@ -22,9 +22,10 @@ account="$(aws sts get-caller-identity --query Account --output text)"
 registry="${account}.dkr.ecr.${region}.amazonaws.com"
 commit="$(git -C "$root" rev-parse --short HEAD)"
 tag="$commit"
-if ! git -C "$root" diff --quiet HEAD; then
-  # Uncommitted changes get their own tag, so a rebuild is never mistaken for
-  # the committed image.
+if ! git -C "$root" diff --quiet HEAD ||
+  [[ -n "$(git -C "$root" ls-files --others --exclude-standard)" ]]; then
+  # Uncommitted changes, new files included, get their own tag, so a rebuild
+  # is never mistaken for the committed image.
   tag="${commit}-dirty-$(date +%s)"
 fi
 image="${registry}/${repo}:${tag}"
@@ -36,6 +37,15 @@ if ! aws ecr describe-repositories --region "$region" --repository-names "$repo"
 fi
 aws ecr get-login-password --region "$region" |
   docker login --username AWS --password-stdin "$registry" >/dev/null
+
+# The image carries the multi-env deployment configs, which are gitignored.
+# A checkout without them builds with the examples, as deploy.sh does.
+for env_dir in "$root"/deploy/aws-multi-env/staging "$root"/deploy/aws-multi-env/production; do
+  if [[ ! -f "$env_dir/config.yaml" && -f "$env_dir/config.yaml.example" ]]; then
+    echo "Copying config.yaml.example to config.yaml in ${env_dir#"$root"/}" >&2
+    cp "$env_dir/config.yaml.example" "$env_dir/config.yaml"
+  fi
+done
 
 # The module runs SchemaBot on ARM64 by default.
 docker buildx build \
