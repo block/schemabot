@@ -70,7 +70,7 @@ func TestOperator_RotatedOperationLeaseHandsBackTheParentApply(t *testing.T) {
 	require.NotEqual(t, staleLease.Token, peerOp.LeaseToken)
 
 	svc := newMatrixService(t, stor, map[string]tern.Client{})
-	svc.recoverSingleApplyOperation(ctx, 1, "superseded-driver", op, staleLease)
+	svc.recoverSingleApplyOperation(ctx, 1, "superseded-driver", op, staleLease, false)
 
 	persistedOp, err := stor.ApplyOperations().Get(ctx, op.ID)
 	require.NoError(t, err)
@@ -130,7 +130,7 @@ func TestOperator_UnprovenOperationLeaseIsHandedBackForTheNextPoll(t *testing.T)
 
 	releases := &releaseLog{}
 	svc := newMatrixService(t, unreadableOperationStorage{Storage: stor, releases: releases}, map[string]tern.Client{})
-	svc.recoverSingleApplyOperation(ctx, 1, "blip-driver", op, opLease)
+	svc.recoverSingleApplyOperation(ctx, 1, "blip-driver", op, opLease, false)
 
 	assert.Equal(t, []string{"apply", "operation"}, releases.snapshot(),
 		"the parent goes back first: releasing the operation first backdates it into the claim set while this driver still holds a fresh parent lease, so a peer takes the row only to be refused the parent")
@@ -201,7 +201,7 @@ func TestOperator_OperationLeaseReleasedByAPeerHandsBackOnlyTheParent(t *testing
 	svc := newMatrixService(t, stor, map[string]tern.Client{})
 	var logs bytes.Buffer
 	svc.logger = slog.New(slog.NewTextHandler(&logs, nil))
-	svc.recoverSingleApplyOperation(ctx, 1, "superseded-driver", op, staleLease)
+	svc.recoverSingleApplyOperation(ctx, 1, "superseded-driver", op, staleLease, false)
 
 	// An unleased row and a row a peer took are different situations to be
 	// triaging, so they read differently in the log.

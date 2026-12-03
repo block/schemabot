@@ -96,7 +96,7 @@ func TestOperator_StartUnansweredAfterTheStoredOutcomeIsSettledByTheOperator(t *
 			outcome:        matrixOutcome{taskState: state.Task.Completed},
 		}},
 	})
-	svc.recoverSingleApplyOperation(ctx, 1, "recovering-driver", op, op.Lease())
+	svc.recoverSingleApplyOperation(ctx, 1, "recovering-driver", op, op.Lease(), false)
 
 	start, err := stor.ControlRequests().GetByOperation(ctx, seed.applyID, storage.ControlOperationStart)
 	require.NoError(t, err)
@@ -194,7 +194,7 @@ func TestOperator_ReportsFinishAfterCommittedGroupedRetryFailure(t *testing.T) {
 			recorder: stor,
 		},
 	})
-	svc.recoverSingleApplyOperation(ctx, 1, "retrying-driver", op, op.Lease())
+	svc.recoverSingleApplyOperation(ctx, 1, "retrying-driver", op, op.Lease(), false)
 
 	assert.Equal(t, state.ApplyOperation.Failed, opState(t, ctx, stor, op.ID))
 	identity := fmt.Sprintf("apply=grouped-retry-failure operation=%d deployment=region-a attempt=2", op.ID)

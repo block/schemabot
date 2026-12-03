@@ -2871,10 +2871,54 @@ func TestReconcileUnclaimableParent_RetainsLeaseWhenParentUnknown(t *testing.T) 
 			ops: opStore,
 		}, testServerConfig(), nil, logger)
 
-		svc.reconcileUnclaimableParent(t.Context(), 1, op, opLease)
+		outcome := svc.reconcileUnclaimableParent(t.Context(), 1, op, opLease)
 
 		assert.True(t, opStore.released,
 			"a confirmed non-terminal parent must release the operation lease for an immediate retry")
+		assert.Equal(t, claimSpent, outcome,
+			"a parent held under a lease is refused until that lease ends, so the pass is spent")
+	})
+
+	t.Run("pending parent with a held row is claimed again shortly", func(t *testing.T) {
+		opStore := &releaseRecordingOperationStore{}
+		svc := New(&recoverTestStorage{
+			applies: &unclaimableParentApplyStore{apply: &storage.Apply{
+				ID:              7,
+				ApplyIdentifier: "apply-row-held",
+				Database:        "testdb",
+				DatabaseType:    storage.DatabaseTypeMySQL,
+				Environment:     "staging",
+				State:           state.Apply.Pending,
+			}},
+			ops: opStore,
+		}, testServerConfig(), nil, logger)
+
+		outcome := svc.reconcileUnclaimableParent(t.Context(), 1, op, opLease)
+
+		assert.True(t, opStore.released, "the operation must go back before the retry")
+		assert.Equal(t, claimContended, outcome,
+			"a pending parent with no lease was refused only by a held row, which frees in milliseconds")
+	})
+
+	t.Run("pending parent under a lease spends the pass", func(t *testing.T) {
+		opStore := &releaseRecordingOperationStore{}
+		svc := New(&recoverTestStorage{
+			applies: &unclaimableParentApplyStore{apply: &storage.Apply{
+				ID:              7,
+				ApplyIdentifier: "apply-pending-leased",
+				Database:        "testdb",
+				DatabaseType:    storage.DatabaseTypeMySQL,
+				Environment:     "staging",
+				State:           state.Apply.Pending,
+				LeaseOwner:      "peer-driver",
+			}},
+			ops: opStore,
+		}, testServerConfig(), nil, logger)
+
+		outcome := svc.reconcileUnclaimableParent(t.Context(), 1, op, opLease)
+
+		assert.True(t, opStore.released)
+		assert.Equal(t, claimSpent, outcome, "a parent under a lease is not retried shortly")
 	})
 }
 

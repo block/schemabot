@@ -1272,18 +1272,24 @@ func (s *Service) recoverApplyOperation(ctx context.Context, driverID int, owner
 	if s.holdClaimForStopFreeze(ctx, driverID, apply, op, opLease) {
 		return claimSpent
 	}
-	// Peers are woken only for a start the checkpoint admitted: a held
-	// operation goes back claimable, and waking a peer for it would only hand
-	// it the same claim to return.
-	if claimStartsOperation(op) {
-		s.wakeIdleDriver(driverID, op)
-	}
 	mode, err := tern.DecideApplyDriveMode(ctx, s.storage, apply, ops)
 	if err != nil {
 		s.logClaimFailure(ctx, "operator: failed to inspect claimed operation tasks; operation will not be driven", "operation_task_inspect_error",
 			append(op.LogAttrs(),
 				"driver", driverID, "lease_owner", owner, "error", err)...)
 		return claimSpent
+	}
+	// Peers are woken only for a start the checkpoint admitted: a held
+	// operation goes back claimable, and waking a peer for it would only hand
+	// it the same claim to return.
+	//
+	// A parent-lease drive wakes them only once its parent claim has landed
+	// (recoverSingleApplyOperation). A woken peer's ladder runs locking scans
+	// over applies, and the parent claim skips a locked row, so waking first
+	// would have the peers take the parent's row out from under this claim.
+	startsOperation := claimStartsOperation(op)
+	if startsOperation && mode != tern.ApplyDriveParentLease {
+		s.wakeIdleDriver(driverID, op)
 	}
 	switch mode {
 	case tern.ApplyDriveOperationSet:
@@ -1312,7 +1318,7 @@ func (s *Service) recoverApplyOperation(ctx context.Context, driverID int, owner
 		// applies use.
 		return s.driveClaimedMultiOperation(ctx, driverID, op, opLease, false)
 	case tern.ApplyDriveParentLease:
-		return s.recoverSingleApplyOperation(ctx, driverID, owner, op, opLease)
+		return s.recoverSingleApplyOperation(ctx, driverID, owner, op, opLease, startsOperation)
 	default:
 		s.logger.Error("operator: no drive mode for the claimed operation; operation will not be driven",
 			append(apply.LogAttrs(),
@@ -1341,7 +1347,10 @@ func operationSetContainsID(ops []*storage.ApplyOperation, id int64) bool {
 // directly, fires the per-driver terminal observer, and re-derives the parent
 // from the operation rows afterward. This path is byte-for-byte the pre-fan-out
 // behavior.
-func (s *Service) recoverSingleApplyOperation(ctx context.Context, driverID int, owner string, op *storage.ApplyOperation, opLease storage.OperationLease) claimOutcome {
+//
+// wakePeers says the claim started the operation, so idle peers are woken once
+// the parent claim has landed and this driver is committed to the drive.
+func (s *Service) recoverSingleApplyOperation(ctx context.Context, driverID int, owner string, op *storage.ApplyOperation, opLease storage.OperationLease, wakePeers bool) claimOutcome {
 	// The engine drive still writes the parent applies row (state RUNNING /
 	// COMPLETED / FAILED), and the derived-state reconcile updates
 	// applies.state, so the driver must also hold the parent apply lease — the
@@ -1362,10 +1371,9 @@ func (s *Service) recoverSingleApplyOperation(ctx context.Context, driverID int,
 		//     FindNextApplyOperation, so leaving it non-terminal would re-claim
 		//     it forever. Reconcile it to the parent's terminal state now.
 		//   - transiently unclaimable (a peer holds a fresh lease, or the row is
-		//     locked): release the operation lease so the next poll retries,
+		//     locked): release the operation lease so the next pass retries,
 		//     instead of squatting on it until it goes stale.
-		s.reconcileUnclaimableParent(ctx, driverID, op, opLease)
-		return claimSpent
+		return s.reconcileUnclaimableParent(ctx, driverID, op, opLease)
 	}
 	// A single operation is driven under the parent lease and keeps the
 	// observer its command attached, so the record that keeps a rollout's
@@ -1409,6 +1417,9 @@ func (s *Service) recoverSingleApplyOperation(ctx context.Context, driverID int,
 			s.releaseOperationClaimBeforeDrive(ctx, driverID, op, opLease)
 		}
 		return claimSpent
+	}
+	if wakePeers {
+		s.wakeIdleDriver(driverID, op)
 	}
 
 	// Two capabilities, two scopes:
@@ -3006,8 +3017,9 @@ func (s *Service) recheckOperationLease(ctx context.Context, driverID int, op *s
 // holds but will not drive under, so the next poll can offer the row
 // immediately. Without it the claim query's heartbeat gate — refreshed by this
 // driver's own claim — keeps the row unclaimable for a full staleness window,
-// which is the stall the release exists to avoid.
-func (s *Service) releaseOperationClaimBeforeDrive(ctx context.Context, driverID int, op *storage.ApplyOperation, opLease storage.OperationLease) {
+// which is the stall the release exists to avoid. It reports whether the row
+// went back claimable.
+func (s *Service) releaseOperationClaimBeforeDrive(ctx context.Context, driverID int, op *storage.ApplyOperation, opLease storage.OperationLease) bool {
 	if op.StartsAttempt && state.IsState(op.State, state.ApplyOperation.Pending, state.ApplyOperation.Stopped) {
 		// A claim that never dispatched should remain eligible for its first
 		// start on the next drive. The compare-and-set restores the claim's
@@ -3016,31 +3028,34 @@ func (s *Service) releaseOperationClaimBeforeDrive(ctx context.Context, driverID
 		if err != nil {
 			s.logClaimFailure(ctx, "operator: failed to return the claim of an operation that did not start", "unstarted_claim_return_error",
 				append(op.LogAttrs(), "driver", driverID, "error", err)...)
-			return
+			return false
 		}
 		if returned {
-			return
+			return true
 		}
 	}
-	s.releaseOperationClaim(ctx, driverID, op, opLease)
+	return s.releaseOperationClaim(ctx, driverID, op, opLease)
 }
 
-func (s *Service) releaseOperationClaim(ctx context.Context, driverID int, op *storage.ApplyOperation, opLease storage.OperationLease) {
+// releaseOperationClaim clears this driver's operation lease and reports
+// whether it did.
+func (s *Service) releaseOperationClaim(ctx context.Context, driverID int, op *storage.ApplyOperation, opLease storage.OperationLease) bool {
 	released, err := s.storage.ApplyOperations().ReleaseClaim(ctx, opLease)
 	if err != nil {
 		s.logClaimFailure(ctx, "operator: failed to release the operation lease this driver will not drive under; the operation is retried once its lease goes stale", "operation_lease_release_error",
 			append(op.LogAttrs(),
 				"driver", driverID,
 				"error", err)...)
-		return
+		return false
 	}
 	if !released {
 		s.logger.Warn("operator: operation lease already rotated before this driver could release it; the new lease owner drives the operation",
 			append(op.LogAttrs(), "driver", driverID)...)
-		return
+		return false
 	}
 	s.logger.Info("operator: released the operation lease this driver will not drive under; the operation is offered on the next poll",
 		append(op.LogAttrs(), "driver", driverID)...)
+	return true
 }
 
 // handBackDeferredCutoverDrive releases the claims of a drive that delivered
@@ -3192,31 +3207,71 @@ func (s *Service) releaseParentApplyClaim(ctx context.Context, driverID int, app
 // (the write is unguarded — the operation holds no apply lease — but a terminal
 // apply has no competing driver, so the mirror is safe and idempotent). If the
 // parent is non-terminal (a peer holds a fresh lease, or the row was locked),
-// the just-acquired operation lease is released so the next poll retries the
+// the just-acquired operation lease is released so the next pass retries the
 // operation immediately — retaining it would stall the operation for the full
 // lease staleness window over a refusal that typically clears in milliseconds.
-func (s *Service) reconcileUnclaimableParent(ctx context.Context, driverID int, op *storage.ApplyOperation, opLease storage.OperationLease) {
+//
+// It reports claimContended when the parent's row was only locked for an
+// instant and the operation went back claimable, so the driver claims again
+// after a short backoff instead of leaving the start to its next poll tick.
+// Every other case spends the pass.
+func (s *Service) reconcileUnclaimableParent(ctx context.Context, driverID int, op *storage.ApplyOperation, opLease storage.OperationLease) claimOutcome {
 	parent, err := s.storage.Applies().Get(ctx, op.ApplyID)
 	if err != nil {
 		s.logClaimFailure(ctx, "operator: failed to load unclaimable parent apply; operation will be retried once its lease goes stale", "operation_parent_load_error",
 			append(op.LogAttrs(),
 				"driver", driverID,
 				"error", err)...)
-		return
+		return claimSpent
 	}
 	if parent == nil {
 		s.logger.Error("operator: parent apply not found for claimed operation; operation will be retried once its lease goes stale",
 			append(op.LogAttrs(),
 				"driver", driverID)...)
 		metrics.RecordOperatorClaimFailure(ctx, "operation_parent_missing")
-		return
+		return claimSpent
 	}
 	if state.IsTerminalApplyState(parent.State) {
 		s.reconcileClaimedOperationFromTerminalParent(ctx, driverID, op, parent)
+		return claimSpent
+	}
+	s.logUnclaimableParent(driverID, op, parent)
+	metrics.RecordOperatorClaimFailure(ctx, "operation_parent_not_claimable")
+	handedBack := s.releaseOperationClaimBeforeDrive(ctx, driverID, op, opLease)
+	if handedBack && parentRowWasLocked(parent) {
+		return claimContended
+	}
+	return claimSpent
+}
+
+// parentRowWasLocked reports whether a parent apply that refused its claim was
+// refused only because another transaction held its row. A pending parent with
+// no lease is claimable by state alone, since the claimed operation is its
+// child row, so a claim that took nothing found the row locked. A parent under
+// a lease is refused by the lease, which lasts until it is released or goes
+// stale, so retrying it shortly would only be refused again.
+func parentRowWasLocked(parent *storage.Apply) bool {
+	return state.IsState(parent.State, state.Apply.Pending) && parent.LeaseOwner == ""
+}
+
+// logUnclaimableParent records why a claimed operation goes back unstarted:
+// another transaction held the parent's row (parentRowWasLocked), or the
+// parent is held under a lease that is not stale yet.
+func (s *Service) logUnclaimableParent(driverID int, op *storage.ApplyOperation, parent *storage.Apply) {
+	attrs := append(parent.LogAttrs(),
+		"driver", driverID,
+		"apply_operation_id", op.ID,
+		"operation_deployment", op.Deployment,
+		"parent_lease_owner", parent.LeaseOwner,
+		"parent_lease_acquired_at", parent.LeaseAcquiredAt,
+		"parent_updated_at", parent.UpdatedAt)
+	if parentRowWasLocked(parent) {
+		s.logger.Debug("operator: the parent apply is pending but its claim took nothing because another transaction held its row; the operation goes back and this driver claims again shortly",
+			attrs...)
 		return
 	}
-	metrics.RecordOperatorClaimFailure(ctx, "operation_parent_not_claimable")
-	s.releaseOperationClaimBeforeDrive(ctx, driverID, op, opLease)
+	s.logger.Debug("operator: the parent apply is held under a lease that is not stale yet; the operation goes back for the next pass",
+		attrs...)
 }
 
 func (s *Service) reconcileClaimedOperationFromTerminalParent(ctx context.Context, driverID int, op *storage.ApplyOperation, parent *storage.Apply) {
