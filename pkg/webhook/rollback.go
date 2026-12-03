@@ -1563,6 +1563,9 @@ func rollbackKeyspaceChanges(changes []*apitypes.SchemaChangeResponse) []templat
 			Keyspace: sc.Namespace,
 		}
 		for _, t := range sc.TableChanges {
+			if !t.HasStatement() {
+				continue
+			}
 			nsData.Statements = append(nsData.Statements, t.DDL)
 		}
 		setNamespaceWork(&nsData, sc)

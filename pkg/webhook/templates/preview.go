@@ -543,6 +543,31 @@ func PreviewCommentPlanBlocked() string {
 	})
 }
 
+// PreviewCommentPlanRefusedSchemaFiles renders a sample PostgreSQL plan where
+// two schema files widen a serial key to bigserial, which the planner refuses
+// as written until each sequence is widened on the target, and a third adds a
+// column. Each refused file blocks its table under Cannot apply with its file
+// and fix, and the third file's statement still shows.
+func PreviewCommentPlanRefusedSchemaFiles() string {
+	return RenderPlanComment(PlanCommentData{
+		Database:     "testapp",
+		SchemaName:   "testapp",
+		Environment:  "staging",
+		HeadSHA:      previewHeadSHA,
+		Repository:   previewRepository,
+		RequestedBy:  previewRequestedBy,
+		DatabaseType: "postgres",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "public",
+			Statements: []string{"ALTER TABLE public.posts ADD COLUMN title text"},
+		}},
+		BlockedChanges: previewBlockedChanges(
+			previewBlockedChange("accounts", `public/accounts.sql: unsupported schema change: column "id" owns a sequence of type integer, but the desired column's sequence is bigint, and changing the column's type never retypes its sequence; run ALTER SEQUENCE public.accounts_id_seq AS bigint on the target first, and the next plan retypes the column.`),
+			previewBlockedChange("ledgers", `public/ledgers.sql: unsupported schema change: column "id" owns a sequence of type integer, but the desired column's sequence is bigint, and changing the column's type never retypes its sequence; run ALTER SEQUENCE public.ledgers_id_seq AS bigint on the target first, and the next plan retypes the column.`),
+		),
+	})
+}
+
 // PreviewCommentPlanBlockedPostgres renders a sample PostgreSQL plan whose
 // refused table carries two independent causes — a planner refusal whose
 // remedy is a numbered recipe, and the native-safe size ceiling — so the

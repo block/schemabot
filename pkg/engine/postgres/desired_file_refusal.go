@@ -11,6 +11,7 @@ import (
 	"github.com/block/pg-sprite/pkg/statement"
 
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/presentation"
 )
 
 // desiredFileHolds is what a PostgreSQL schema file may declare, the fact
@@ -257,26 +258,38 @@ func unsupportedChangeProblem(file string, unsupported *schemadiff.UnsupportedCh
 // than stopping at the first. Each is fixed in its own file or on the target,
 // and none changes how another file plans.
 //
-// The collection is per namespace. planSchemas plans namespaces in name order
-// and returns the first namespace's problems before it plans the next, so a
-// later namespace's files are listed by the plan after the fix. A failure
-// that is not a file problem, such as a lost connection or a refusal of
-// another kind, is returned at once in place of what was collected.
+// A namespace whose only refusals are file problems plans its other files as
+// usual, and each problem is a blocked change on the table its file declares,
+// so the plan shows the other tables' statements and lists the problem under
+// Cannot apply with the other refusals (RV-4). When the namespace also has a
+// refusal of another kind, the problems are the plan's refusal instead, so
+// the files are listed first. A failure that is not a file problem, such as a
+// lost connection, is returned at once in place of what was collected.
 type fileProblems struct {
 	problems []engine.PlanProblem
+	tables   []string
 	causes   []error
 }
 
-// add reports whether refusal, from plannerRefusal, refuses a file as
+// add reports whether refusal, from plannerRefusal, refuses table's file as
 // written, and collects it when it does. Any other refusal or failure is the
-// caller's to return.
-func (f *fileProblems) add(refusal error) bool {
+// caller's to return. A rejection that code in the database raised is not a
+// problem of the file: its message is the target owners' text, which a
+// blocked change would carry onto the pull request, so it fails the plan and
+// databaseCodeRefusal answers it with SchemaBot's own text.
+func (f *fileProblems) add(table string, refusal error) bool {
+	if _, raised := raisedWhilePlanning(refusal); raised {
+		return false
+	}
 	refused := &engine.PlanRefusedError{}
 	ok := errors.As(refusal, &refused)
 	if !ok || len(refused.Problems) == 0 {
 		return false
 	}
 	f.problems = append(f.problems, refused.Problems...)
+	for range refused.Problems {
+		f.tables = append(f.tables, table)
+	}
 	f.causes = append(f.causes, refused.Err)
 	return true
 }
@@ -288,6 +301,38 @@ func (f *fileProblems) refusal() error {
 		return nil
 	}
 	return &engine.PlanRefusedError{Err: &engine.PlanProblemsError{Problems: f.problems, Causes: f.causes}, Problems: f.problems}
+}
+
+// blockedChanges is each collected problem as a blocked change on the table
+// its file declares. The change carries no statement, since the planner
+// produced none for the file; its reason locates the problem in the file and
+// says what to change.
+func (f *fileProblems) blockedChanges() []engine.TableChange {
+	changes := make([]engine.TableChange, 0, len(f.problems))
+	for i, problem := range f.problems {
+		changes = append(changes, engine.TableChange{
+			Table:         f.tables[i],
+			ExecutionMode: engine.ExecutionModeBlocked,
+			ModeReason:    engine.JoinBlockedCauses([]string{engine.SanitizeBlockedCause(fileProblemReason(problem))}),
+		})
+	}
+	return changes
+}
+
+// fileProblemReason is a problem as one line: where it is, as its author
+// would look for it, then what to change. A problem located by line names the
+// line; one located only by its statement names the statement's first line, so
+// a message about "this statement" says which one. The location is plain text,
+// since a surface writes the reason as prose.
+func fileProblemReason(problem engine.PlanProblem) string {
+	location := problem.File
+	switch excerpt := presentation.StatementExcerpt(problem.Statement); {
+	case problem.Line > 0:
+		location += fmt.Sprintf(", line %d", problem.Line)
+	case excerpt != "":
+		location += ", at " + excerpt
+	}
+	return location + ": " + singleLine(problem.Message)
 }
 
 // rejectedStatementProblem is a statement of the file that the server
