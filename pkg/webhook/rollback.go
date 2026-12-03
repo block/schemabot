@@ -891,7 +891,7 @@ func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string
 	// store a second apply from it. The check runs after the authorization
 	// gate so it cannot tell an unauthorized actor whether a rollback ran.
 	if done, retry, err := h.answerRollbackAlreadyConfirmed(ctx, repo, pr, installationID, requestedBy, environment, rollbackPlan, result,
-		rollbackStartRepairFor(parent, result, client)); done {
+		&rollbackStartRepair{client: client, run: parent}); done {
 		return retry, err
 	}
 
@@ -1100,11 +1100,14 @@ func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string
 
 	apply, err := h.service.Storage().Applies().Get(ctx, applyID)
 	if err != nil {
-		h.logger.Error("failed to load rollback apply after accepted rollback",
+		// The apply is stored, so the next rollback-confirm of this plan, a
+		// re-drive included, finds it and claims the check for it.
+		h.logger.Error("failed to load rollback apply after accepted rollback; leaving the check claim to the next rollback-confirm of this plan, which finds the stored apply",
 			"repo", repo, "pr", pr, "database", database,
 			"database_type", dbType, "environment", environment,
-			"apply_id", applyResp.ApplyID, "error", err)
-		return false, nil
+			"apply_id", applyResp.ApplyID, "delivery_id", result.DeliveryID, "error", err)
+		return true, fmt.Errorf("rollback-confirm command load rollback apply %s %s#%d after dispatch: %w",
+			applyResp.ApplyID, repo, pr, err)
 	}
 	if apply == nil {
 		h.logger.Error("rollback apply missing after accepted apply",
@@ -1147,8 +1150,10 @@ func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string
 //
 // A non-nil repair finishes the start of a rollback apply that is still
 // running (rollbackStartRepair): it claims the PR's check for the apply before
-// the answer, and posts the apply's progress comment after it when none is
-// tracked, so the comment lands at the bottom of the PR.
+// the answer when the stored check row does not name the apply, and posts the
+// apply's progress comment after the answer when none is tracked, so the
+// comment lands at the bottom of the PR. A confirm that finds both in place
+// only answers.
 func (h *Handler) answerRollbackAlreadyConfirmed(ctx context.Context, repo string, pr int, installationID int64, requestedBy, environment string, plan *storage.Plan, result CommandResult, repair *rollbackStartRepair) (done, retry bool, err error) {
 	existing, err := h.service.Storage().Applies().GetByPlan(ctx, plan.ID)
 	if err != nil {
@@ -1177,33 +1182,55 @@ func (h *Handler) answerRollbackAlreadyConfirmed(ctx context.Context, repo strin
 	if data.Finished && !data.Completed && !data.Stopped {
 		data.PartlyRan, data.PartlyRanKnown = h.rollbackApplyPartlyRan(ctx, existing)
 	}
-	finishStart := repair != nil && !data.Finished
-	if finishStart {
+	var start rollbackStartGaps
+	if repair != nil && !data.Finished {
+		start, err = h.readRollbackStartGaps(ctx, repo, pr, environment, plan, existing)
+		if err != nil {
+			h.logger.Error("rollback-confirm could not read whether the running rollback apply's check and progress comment are in place; nothing was posted",
+				append(existing.LogAttrs(), "command", action.RollbackConfirm, "delivery_id", result.DeliveryID, "error", err)...)
+			h.postRollbackConfirmRetryableError(repo, pr, installationID, environment, requestedBy, result.SuppressRetryComments,
+				fmt.Sprintf("The rollback for `%s` in `%s` is already running, but SchemaBot could not check whether its required status check and progress comment are in place. %s", plan.Database, environment, rollbackRetryAdvice))
+			return true, true, fmt.Errorf("rollback-confirm command read start state of running rollback apply %s %s#%d: %w",
+				existing.ApplyIdentifier, repo, pr, err)
+		}
+	}
+	if start.checkUnclaimed {
 		if claimErr := h.claimCheckForRunningRollback(ctx, repair.client, repo, pr, environment, plan, existing); claimErr != nil {
 			if runErr := repair.run.Err(); runErr != nil {
-				h.logger.Warn("re-driven rollback-confirm run was cancelled while claiming the check for the running rollback apply; withholding the failure comment because the driver re-drives the command again",
+				h.logger.Warn("rollback-confirm run was cancelled while claiming the check for the running rollback apply; withholding the failure comment because the driver re-drives the command, which claims the check",
 					append(existing.LogAttrs(), "command", action.RollbackConfirm, "delivery_id", result.DeliveryID, "error", claimErr)...)
 				return true, true, fmt.Errorf("rollback-confirm command claim check for running rollback apply %s %s#%d: run cancelled: %w (check error: %w)",
 					existing.ApplyIdentifier, repo, pr, runErr, claimErr)
 			}
-			h.logger.Error("re-driven rollback-confirm failed to mark the check in_progress for the running rollback apply",
-				append(existing.LogAttrs(), "command", action.RollbackConfirm, "error", claimErr)...)
-			h.postCommandError(repo, pr, installationID, action.RollbackConfirm, environment, requestedBy,
+			if isApplyStartCheckRefusal(claimErr) {
+				h.logger.Warn("rollback-confirm left the check as it is for the running rollback apply because a review-time block refuses the claim",
+					append(existing.LogAttrs(), "command", action.RollbackConfirm, "error", claimErr)...)
+				h.postCommandError(repo, pr, installationID, action.RollbackConfirm, environment, requestedBy,
+					rollbackCheckUpdateFailedMessage(claimErr, plan.Database, environment))
+				return true, false, nil
+			}
+			h.logger.Error("rollback-confirm failed to mark the check in_progress for the running rollback apply; the command stays retryable and the next rollback-confirm of this plan claims it",
+				append(existing.LogAttrs(), "command", action.RollbackConfirm, "delivery_id", result.DeliveryID, "error", claimErr)...)
+			h.postRollbackConfirmRetryableError(repo, pr, installationID, environment, requestedBy, result.SuppressRetryComments,
 				rollbackCheckUpdateFailedMessage(claimErr, plan.Database, environment))
-			return true, false, nil
+			return true, true, fmt.Errorf("rollback-confirm command claim check for running rollback apply %s %s#%d: %w",
+				existing.ApplyIdentifier, repo, pr, claimErr)
 		}
 	}
 	h.postComment(repo, pr, installationID, templates.RenderRollbackAlreadyConfirmed(data))
-	if finishStart {
-		h.postMissingRollbackProgressComment(ctx, repo, pr, installationID, existing)
+	if start.progressCommentMissing {
+		h.logger.Info("rollback-confirm found no progress comment for the running rollback apply; posting it",
+			append(existing.LogAttrs(), "command", action.RollbackConfirm)...)
+		progressBody := formatProgressComment(existing, nil, nil, h.deploymentTenant(), freshProgressCommentCadence())
+		h.postInitialProgressComment(ctx, repo, pr, installationID, existing, progressBody)
 	}
 	return true, false, nil
 }
 
-// rollbackStartRepair is what a re-driven rollback-confirm needs to finish
-// starting a rollback apply an earlier attempt stored. That attempt claims
-// the PR's check and posts the progress comment only after the apply is
-// stored, so a run cancelled in between leaves the check showing the outcome
+// rollbackStartRepair is what a rollback-confirm needs to finish starting a
+// rollback apply that an earlier confirm of the same plan stored. That confirm
+// claims the PR's check and posts the progress comment only after the apply is
+// stored, so a run that stops in between leaves the check showing the outcome
 // of the apply being rolled back, which can be a passing check, and the PR
 // with no progress comment for the rollback.
 type rollbackStartRepair struct {
@@ -1213,25 +1240,54 @@ type rollbackStartRepair struct {
 	run context.Context
 }
 
-// rollbackStartRepairFor returns the repair a rollback-confirm attempt takes
-// when it finds its plan already produced an apply, or nil when it takes
-// none. Only a re-drive takes it: a first attempt that finds an apply is a
-// second confirm, and the confirm that stored the apply takes those steps
-// itself.
-func rollbackStartRepairFor(run context.Context, result CommandResult, client *ghclient.InstallationClient) *rollbackStartRepair {
-	if !result.Redrive {
-		return nil
+// rollbackStartGaps is what stored state says is missing from the start of a
+// running rollback apply: the PR's check row does not name it, or it has no
+// tracked progress comment. Both are read rather than inferred from whether
+// this delivery ran before, because any confirm of the plan can be the first
+// one to find them missing.
+type rollbackStartGaps struct {
+	checkUnclaimed         bool
+	progressCommentMissing bool
+}
+
+// readRollbackStartGaps reads the PR's check row and the apply's tracked
+// progress comment. It runs before anything is posted, so a failed read leaves
+// the command retryable with nothing on the PR.
+func (h *Handler) readRollbackStartGaps(ctx context.Context, repo string, pr int, environment string, plan *storage.Plan, apply *storage.Apply) (rollbackStartGaps, error) {
+	check, err := h.service.Storage().Checks().Get(ctx, repo, pr, environment, plan.DatabaseType, plan.Database)
+	if err != nil {
+		return rollbackStartGaps{}, fmt.Errorf("read check row %s#%d environment %s database_type %s database %s: %w",
+			repo, pr, environment, plan.DatabaseType, plan.Database, err)
 	}
-	return &rollbackStartRepair{client: client, run: run}
+	tracked, err := h.service.Storage().ApplyComments().Get(ctx, apply.ID, state.Comment.Progress)
+	if err != nil {
+		return rollbackStartGaps{}, fmt.Errorf("read tracked progress comment of apply %s: %w", apply.ApplyIdentifier, err)
+	}
+	gaps := rollbackStartGaps{
+		checkUnclaimed:         check == nil || check.ApplyID != apply.ID,
+		progressCommentMissing: tracked == nil,
+	}
+	if !gaps.checkUnclaimed && !gaps.progressCommentMissing {
+		h.logger.Debug("running rollback apply already has its check claim and progress comment; the rollback-confirm only answers",
+			append(apply.LogAttrs(), "command", action.RollbackConfirm, "github_comment_id", tracked.GitHubCommentID)...)
+	}
+	return gaps, nil
+}
+
+// isApplyStartCheckRefusal reports whether a failed check claim is a stored
+// review-time block refusing it, which every retry meets again, rather than a
+// failure a retry can get past.
+func isApplyStartCheckRefusal(err error) bool {
+	return errors.Is(err, errApplyStartDriftBlocked) || errors.Is(err, errApplyStartPlacementBlocked)
 }
 
 // claimCheckForRunningRollback marks the PR's check in_progress for the
-// running rollback apply, as the earlier attempt would have after storing it.
-// The claim is the same write that attempt makes, so making it again when that
-// attempt already did changes nothing, and it refreshes the check to the
-// apply's outcome if the apply finished in the meantime.
+// running rollback apply, as the confirm that stored it would have. The claim
+// is the same write that confirm makes, so making it again changes nothing,
+// and it refreshes the check to the apply's outcome if the apply finished in
+// the meantime.
 func (h *Handler) claimCheckForRunningRollback(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, environment string, plan *storage.Plan, apply *storage.Apply) error {
-	h.logger.Info("re-driven rollback-confirm found its rollback apply still running; marking the check in_progress for it",
+	h.logger.Info("rollback-confirm found its rollback apply running and the check not claimed for it; marking the check in_progress",
 		append(apply.LogAttrs(), "command", action.RollbackConfirm)...)
 	schemaResult := &ghclient.SchemaRequestResult{
 		Database:    plan.Database,
@@ -1240,27 +1296,6 @@ func (h *Handler) claimCheckForRunningRollback(ctx context.Context, client *ghcl
 		PullRequest: pr,
 	}
 	return h.updateCheckRecordForApplyStart(ctx, client, repo, pr, schemaResult, environment, apply, applyChangeSummary{})
-}
-
-// postMissingRollbackProgressComment posts the progress comment for a running
-// rollback apply when none is tracked for it, so the observer driving the
-// apply has a comment to edit.
-func (h *Handler) postMissingRollbackProgressComment(ctx context.Context, repo string, pr int, installationID int64, apply *storage.Apply) {
-	tracked, err := h.service.Storage().ApplyComments().Get(ctx, apply.ID, state.Comment.Progress)
-	if err != nil {
-		h.logger.Error("re-driven rollback-confirm could not read whether the running rollback apply has a progress comment; posting none, so the PR gets no progress comment for this rollback",
-			append(apply.LogAttrs(), "command", action.RollbackConfirm, "error", err)...)
-		return
-	}
-	if tracked != nil {
-		h.logger.Debug("running rollback apply already has a tracked progress comment; leaving it to the observer",
-			append(apply.LogAttrs(), "command", action.RollbackConfirm, "github_comment_id", tracked.GitHubCommentID)...)
-		return
-	}
-	h.logger.Info("re-driven rollback-confirm found no progress comment for the running rollback apply; posting it",
-		append(apply.LogAttrs(), "command", action.RollbackConfirm)...)
-	progressBody := formatProgressComment(apply, nil, nil, h.deploymentTenant(), freshProgressCommentCadence())
-	h.postInitialProgressComment(ctx, repo, pr, installationID, apply, progressBody)
 }
 
 // rollbackApplyPartlyRan reports whether a rollback apply that failed or was

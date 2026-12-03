@@ -13,13 +13,19 @@ import (
 	"github.com/block/schemabot/pkg/storage"
 )
 
-// redriveTestCheckStore records the check rows a rollback-confirm writes, or
-// fails every write.
+// redriveTestCheckStore serves the PR's stored check row, if any, and records
+// the check rows a rollback-confirm writes, or fails every read or write.
 type redriveTestCheckStore struct {
 	emptyCheckStore
+	stored    *storage.Check
+	getErr    error
 	upsertErr error
 
 	upserts []*storage.Check
+}
+
+func (s *redriveTestCheckStore) Get(context.Context, string, int, string, string, string) (*storage.Check, error) {
+	return s.stored, s.getErr
 }
 
 func (s *redriveTestCheckStore) Upsert(_ context.Context, check *storage.Check) error {
@@ -92,33 +98,33 @@ func newRedriveTestStorage(applyState string) (*redriveTestStorage, *storage.App
 	return st, prior
 }
 
-// redrivenRollbackConfirmCommand is a rollback-confirm the durable driver runs
-// again after an earlier attempt of the same delivery.
-func redrivenRollbackConfirmCommand() CommandResult {
+// durableRollbackConfirmCommand is a rollback-confirm the durable driver runs,
+// which withholds retryable failure comments for its own terminal answer.
+func durableRollbackConfirmCommand() CommandResult {
 	command := rollbackConfirmCommand()
 	command.SuppressRetryComments = true
-	command.Redrive = true
 	return command
 }
 
 // A rollback-confirm stores its rollback apply and only then marks the PR's
-// check in_progress and posts the progress comment. When the durable driver's
-// run is cancelled in between, the re-drive finds the stored apply still
-// running. It answers with that apply, starts nothing new, and takes the two
-// steps the earlier attempt did not reach, so the check stops showing the
-// outcome of the apply being rolled back and the PR gets a progress comment
-// for the observer to edit.
-func TestRedrivenRollbackConfirmFinishesTheStartOfARunningRollback(t *testing.T) {
+// check in_progress and posts the progress comment. When the run stops in
+// between, the next confirm of the plan finds the stored apply still running,
+// whether it is the driver's re-drive of the same delivery or a new comment.
+// It answers with that apply, starts nothing new, and takes the two steps the
+// stored state shows are missing, so the check stops showing the outcome of
+// the apply being rolled back and the PR gets a progress comment for the
+// observer to edit.
+func TestRollbackConfirmFinishesTheStartOfARunningRollback(t *testing.T) {
 	client, mux := setupGitHubServer(t)
 	comments := recordComments(t, mux)
 	st, prior := newRedriveTestStorage(state.Apply.Running)
 	h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
 
-	retry, err := h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", redrivenRollbackConfirmCommand())
+	retry, err := h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", durableRollbackConfirmCommand())
 
 	require.NoError(t, err)
-	assert.False(t, retry, "the re-drive's answer is terminal")
-	require.Len(t, st.checks.upserts, 1, "the re-drive marks the check in_progress for the running rollback")
+	assert.False(t, retry, "the answer is terminal")
+	require.Len(t, st.checks.upserts, 1, "the confirm marks the check in_progress for the running rollback")
 	claimed := st.checks.upserts[0]
 	assert.Equal(t, prior.ID, claimed.ApplyID)
 	assert.Equal(t, checkStatusInProgress, claimed.Status)
@@ -137,57 +143,60 @@ func TestRedrivenRollbackConfirmFinishesTheStartOfARunningRollback(t *testing.T)
 	assert.Equal(t, state.Comment.Progress, st.applyComment.upserts[0].CommentState)
 }
 
-// When the earlier attempt already posted the progress comment, the re-drive
-// leaves it to the observer: posting another would leave one of the two frozen
-// at its starting state.
-func TestRedrivenRollbackConfirmKeepsATrackedProgressComment(t *testing.T) {
+// When the earlier confirm already posted the progress comment but did not
+// claim the check, the confirm claims the check and leaves the comment to the
+// observer: posting another would leave one of the two frozen at its starting
+// state.
+func TestRollbackConfirmKeepsATrackedProgressComment(t *testing.T) {
 	client, mux := setupGitHubServer(t)
 	comments := recordComments(t, mux)
 	st, prior := newRedriveTestStorage(state.Apply.Running)
 	st.applyComment.tracked = &storage.ApplyComment{ApplyID: prior.ID, CommentState: state.Comment.Progress, GitHubCommentID: 900}
 	h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
 
-	retry, err := h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", redrivenRollbackConfirmCommand())
+	retry, err := h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", durableRollbackConfirmCommand())
 
 	require.NoError(t, err)
 	assert.False(t, retry)
-	require.Len(t, st.checks.upserts, 1, "the check claim is the same write the earlier attempt made, so it is made again")
+	require.Len(t, st.checks.upserts, 1, "the stored check row does not name the running rollback, so the confirm claims it")
+	assert.Equal(t, prior.ID, st.checks.upserts[0].ApplyID)
 	answer := requireComment(t, comments, "already running answer")
 	assert.Contains(t, answer, "## Rollback Already Running")
 	assert.Empty(t, comments, "a tracked progress comment must not get a second one")
 	assert.Empty(t, st.applyComment.upserts)
 }
 
-// The repair belongs to a re-drive. A first attempt that finds the apply is a
-// second rollback-confirm, and the confirm that stored the apply takes those
-// steps itself; a rollback apply that finished already has its terminal check
-// and summary.
-func TestRollbackConfirmRepairsOnlyARedriveOfARunningRollback(t *testing.T) {
-	t.Run("first attempt only answers", func(t *testing.T) {
+// A confirm repairs only what stored state shows is missing. Once the check
+// row names the running rollback and its progress comment is tracked, a
+// repeated confirm only answers; a rollback apply that finished already has
+// its terminal check and summary.
+func TestRollbackConfirmOnlyAnswersWhenTheRollbackStartIsComplete(t *testing.T) {
+	t.Run("running rollback with its check claimed and progress comment tracked", func(t *testing.T) {
 		client, mux := setupGitHubServer(t)
 		comments := recordComments(t, mux)
-		st, _ := newRedriveTestStorage(state.Apply.Running)
+		st, prior := newRedriveTestStorage(state.Apply.Running)
+		st.checks.stored = &storage.Check{ApplyID: prior.ID, Status: checkStatusInProgress}
+		st.applyComment.tracked = &storage.ApplyComment{ApplyID: prior.ID, CommentState: state.Comment.Progress, GitHubCommentID: 900}
 		h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
-		command := redrivenRollbackConfirmCommand()
-		command.Redrive = false
 
-		retry, err := h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", command)
+		retry, err := h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", durableRollbackConfirmCommand())
 
 		require.NoError(t, err)
 		assert.False(t, retry)
-		assert.Empty(t, st.checks.upserts, "a second confirm must not write the check the first confirm owns")
+		assert.Empty(t, st.checks.upserts, "a check row that already names the rollback is not written again")
 		answer := requireComment(t, comments, "already running answer")
 		assert.Contains(t, answer, "## Rollback Already Running")
-		assert.Empty(t, comments, "a second confirm posts only its answer")
+		assert.Empty(t, comments, "a repeated confirm posts only its answer")
+		assert.Empty(t, st.applyComment.upserts)
 	})
 
-	t.Run("re-drive of a finished rollback only answers", func(t *testing.T) {
+	t.Run("finished rollback", func(t *testing.T) {
 		client, mux := setupGitHubServer(t)
 		comments := recordComments(t, mux)
 		st, _ := newRedriveTestStorage(state.Apply.Completed)
 		h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
 
-		retry, err := h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", redrivenRollbackConfirmCommand())
+		retry, err := h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", durableRollbackConfirmCommand())
 
 		require.NoError(t, err)
 		assert.False(t, retry)
@@ -198,24 +207,71 @@ func TestRollbackConfirmRepairsOnlyARedriveOfARunningRollback(t *testing.T) {
 	})
 }
 
-// A check claim that fails on the re-drive gets the same answer as one that
-// fails on the first attempt: the rollback is running, and the check does not
-// show it yet. The failure never reaches the PR as raw text.
-func TestRedrivenRollbackConfirmCheckClaimFailureNamesTheCheck(t *testing.T) {
-	client, mux := setupGitHubServer(t)
-	comments := recordComments(t, mux)
-	st, _ := newRedriveTestStorage(state.Apply.Running)
-	st.checks.upsertErr = errors.New("storage write failed")
-	h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
+// A storage failure while claiming the check leaves the check showing the
+// outcome of the apply being rolled back, so the confirm stays retryable and
+// posts nothing: the driver's next attempt claims the check, and the PR gets
+// one answer. A review-time block that refuses the claim is the same on every
+// attempt, so it is the command's answer and names the block. Neither reaches
+// the PR as raw text.
+func TestRollbackConfirmCheckClaimFailure(t *testing.T) {
+	t.Run("storage failure stays retryable with nothing posted", func(t *testing.T) {
+		client, mux := setupGitHubServer(t)
+		comments := recordComments(t, mux)
+		st, _ := newRedriveTestStorage(state.Apply.Running)
+		st.checks.upsertErr = errors.New("storage write failed")
+		h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
 
-	retry, err := h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", redrivenRollbackConfirmCommand())
+		retry, err := h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", durableRollbackConfirmCommand())
 
-	require.NoError(t, err)
-	assert.False(t, retry, "the check failure is the command's answer, as on the first attempt")
-	body := requireComment(t, comments, "check claim failure answer")
-	assert.Contains(t, body, "The rollback for `orders` in `staging` was accepted, but SchemaBot could not update the required status check")
-	assert.NotContains(t, body, "storage write failed")
-	assert.Empty(t, comments, "the check failure replaces the answer, and no progress comment follows it")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "claim check for running rollback apply apply_rb1")
+		assert.True(t, retry, "a failed claim is retried, so the check is claimed for the running rollback")
+		assert.Empty(t, comments, "nothing may be posted before the attempt that claims the check")
+		assert.Empty(t, st.applyComment.upserts)
+	})
+
+	t.Run("review-time drift block is the answer", func(t *testing.T) {
+		client, mux := setupGitHubServer(t)
+		comments := recordComments(t, mux)
+		st, _ := newRedriveTestStorage(state.Apply.Running)
+		st.checks.stored = &storage.Check{BlockingReason: storage.ReviewTimeDeploymentDriftBlockingReason}
+		h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
+
+		retry, err := h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", durableRollbackConfirmCommand())
+
+		require.NoError(t, err)
+		assert.False(t, retry, "a stored block refuses every attempt the same way")
+		assert.Empty(t, st.checks.upserts)
+		body := requireComment(t, comments, "check claim refusal answer")
+		assert.Contains(t, body, "The rollback for `orders` in `staging` was accepted, but the required status check still shows the deployment drift found at review time")
+		assert.Empty(t, comments, "the refusal replaces the answer, and no progress comment follows it")
+	})
+}
+
+// The confirm reads the check row and the tracked progress comment before it
+// posts anything, so a failed read leaves the command retryable with nothing
+// on the PR, and the next attempt still finds what is missing.
+func TestRollbackConfirmStartStateReadFailureStaysRetryable(t *testing.T) {
+	for name, fail := range map[string]func(*redriveTestStorage){
+		"check row":                func(st *redriveTestStorage) { st.checks.getErr = errors.New("storage read failed") },
+		"tracked progress comment": func(st *redriveTestStorage) { st.applyComment.getErr = errors.New("storage read failed") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			client, mux := setupGitHubServer(t)
+			comments := recordComments(t, mux)
+			st, _ := newRedriveTestStorage(state.Apply.Running)
+			fail(st)
+			h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
+
+			retry, err := h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", durableRollbackConfirmCommand())
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "read start state of running rollback apply apply_rb1")
+			assert.True(t, retry)
+			assert.Empty(t, st.checks.upserts, "nothing is claimed on a failed read")
+			assert.Empty(t, comments, "nothing may be posted before the read succeeds")
+		})
+	}
 }
 
 // cancelOnSecondGetPlanStore cancels the run on its second read: the first

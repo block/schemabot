@@ -467,10 +467,11 @@ func TestRollbackConfirmCommandCoreAnswersAPlanThatAlreadyRan(t *testing.T) {
 	t.Run("plan still running is terminal and starts nothing", func(t *testing.T) {
 		client, mux := setupGitHubServer(t)
 		comments := recordComments(t, mux)
-		lockStore := &rollbackConfirmTestLockStore{locks: []*storage.Lock{pinnedRollbackLock()}}
-		st := pinnedRollbackStorage(lockStore, pinnedRollbackPlan())
-		applies := &rollbackConfirmTestApplyStore{byPlan: map[int64]*storage.Apply{20: priorRollbackApply(state.Apply.Running)}}
-		st.applies = applies
+		st, prior := newRedriveTestStorage(state.Apply.Running)
+		st.checks.stored = &storage.Check{ApplyID: prior.ID, Status: checkStatusInProgress}
+		st.applyComment.tracked = &storage.ApplyComment{ApplyID: prior.ID, CommentState: state.Comment.Progress, GitHubCommentID: 900}
+		lockStore := st.locks.(*rollbackConfirmTestLockStore)
+		applies := &st.applies.(*redriveTestApplyStore).rollbackConfirmTestApplyStore
 		h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
 
 		retry, err := h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", rollbackConfirmCommand())

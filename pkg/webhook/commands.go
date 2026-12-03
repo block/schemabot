@@ -185,11 +185,6 @@ type CommandResult struct {
 	// the single terminal answer after exhaustion; synchronous handling leaves
 	// it false.
 	SuppressRetryComments bool
-	// Redrive is set by the durable driver when an earlier claim of the same
-	// delivery came before this one. That attempt may have stopped partway
-	// through the command, so a core can finish steps it did not reach.
-	// Synchronous handling leaves it false.
-	Redrive bool
 	// CommentID is the PR comment that carried this command. Handlers
 	// acknowledge it with a reaction once they commit to acting, so on a
 	// fan-out only the deployments actually doing work acknowledge.

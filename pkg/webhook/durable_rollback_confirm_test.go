@@ -190,14 +190,16 @@ func TestDurableIssueCommentDriverRetriesRollbackConfirmLockLookupFailure(t *tes
 }
 
 // A driver can lose its lease after a rollback-confirm stored its rollback
-// apply but before the delivery was marked complete, so the same delivery is
-// driven again. The lock still pins the plan, and the re-drive finds the apply
-// that plan already produced: it answers with that apply, starts nothing
-// new, and completes the delivery.
+// apply, claimed the check and posted the progress comment, but before the
+// delivery was marked complete, so the same delivery is driven again. The
+// lock still pins the plan, and the re-drive finds the apply that plan already
+// produced: it answers with that apply, starts nothing new, and completes the
+// delivery.
 func TestDurableIssueCommentDriverAnswersRedrivenRollbackConfirmWithTheStoredApply(t *testing.T) {
 	store := newScriptedWebhookEventStore(durableIssueCommentEvent("schemabot rollback-confirm -e staging"))
 	plan := durableRollbackConfirmPlan()
 	prior := priorRollbackApply(state.Apply.Running)
+	prior.ID = 31
 	prior.PullRequest = 7
 	lockStore := &rollbackConfirmTestLockStore{locks: []*storage.Lock{durableRollbackConfirmLock()}}
 	applies := &rollbackConfirmTestApplyStore{byPlan: map[int64]*storage.Apply{plan.ID: prior}}
@@ -206,6 +208,8 @@ func TestDurableIssueCommentDriverAnswersRedrivenRollbackConfirmWithTheStoredApp
 		locks:         lockStore,
 		applies:       applies,
 		plans:         &rollbackConfirmTestPlanStore{plans: map[string]*storage.Plan{plan.PlanIdentifier: plan}},
+		checks:        &redriveTestCheckStore{stored: &storage.Check{ApplyID: prior.ID, Status: checkStatusInProgress}},
+		applyComments: &redriveTestApplyCommentStore{tracked: &storage.ApplyComment{ApplyID: prior.ID, CommentState: state.Comment.Progress, GitHubCommentID: 900}},
 	}
 	h, comments := newDurableDriverHarness(t, st, nil, nil)
 
@@ -227,14 +231,15 @@ func TestDurableIssueCommentDriverAnswersRedrivenRollbackConfirmWithTheStoredApp
 	assert.Empty(t, comments, "the answer must be the only comment: nothing may be dispatched after it")
 }
 
-// The driver tells the core when a claim re-drives a delivery an earlier claim
-// already ran. That earlier attempt stored the rollback apply and was
-// cancelled before it marked the check in_progress or posted the progress
-// comment, so the re-drive takes both steps for the apply that is still
-// running, and still starts nothing new.
+// A deploy's graceful shutdown cancels a rollback-confirm after it stored the
+// rollback apply but before it marked the check in_progress or posted the
+// progress comment, and releases the delivery's claim, which refunds its
+// attempt. The replacement pod claims the delivery as its first attempt. It
+// reads that the check row does not name the running rollback and that no
+// progress comment is tracked, takes both steps, and still starts nothing new.
 func TestDurableIssueCommentDriverRedriveFinishesTheStartOfARunningRollback(t *testing.T) {
 	event := durableIssueCommentEvent("schemabot rollback-confirm -e staging")
-	event.Attempts = 1 // the FindNext claim increments this to the second attempt
+	event.Attempts = 0 // the released claim was refunded, so FindNext makes this attempt 1
 	store := newScriptedWebhookEventStore(event)
 	plan := durableRollbackConfirmPlan()
 	prior := priorRollbackApply(state.Apply.Running)
