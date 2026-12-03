@@ -254,10 +254,16 @@ func unsupportedChangeProblem(file string, unsupported *schemadiff.UnsupportedCh
 	return engine.PlanProblem{File: file, Message: sentence(unsupported.Error())}
 }
 
-// fileProblems collects the schema files a planner refused as written, so a
-// plan lists every file to fix rather than stopping at the first. Each is
-// fixed in its own file or on the target, and none changes how another file
-// plans.
+// fileProblems collects the table files of one namespace that a planner
+// refused as written, so a plan lists every such file of the namespace rather
+// than stopping at the first. Each is fixed in its own file or on the target,
+// and none changes how another file plans.
+//
+// The collection is per namespace. planSchemas plans namespaces in name order
+// and returns the first namespace's problems before it plans the next, so a
+// later namespace's files are listed by the plan after the fix. A failure
+// that is not a file problem, such as a lost connection or a refusal of
+// another kind, is returned at once in place of what was collected.
 type fileProblems struct {
 	problems []engine.PlanProblem
 	causes   []error
