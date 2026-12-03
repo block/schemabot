@@ -4750,24 +4750,10 @@ func raisedByEveryLintedTarget(groups []DeploymentPlanGroup, raisers []string, l
 	return true
 }
 
-// enumLabelKeptLinter names the finding for an enum label the file dropped
-// that stays on the live type.
-const enumLabelKeptLinter = "enum_label_kept"
-
-// invalidIndexUndeclaredLinter names the finding for an invalid index on a
-// planned table that no schema file declares.
-const invalidIndexUndeclaredLinter = "invalid_index_undeclared"
-
 // describesLiveSchema reports whether a finding is about what a target's live
-// schema holds rather than about a planned change. Every target's plan checks
-// for it, with work or without, so a target that did not raise it does not
-// hold what it names.
+// schema holds rather than about a planned change.
 func describesLiveSchema(f LintViolationData) bool {
-	switch f.LinterName {
-	case enumLabelKeptLinter, invalidIndexUndeclaredLinter:
-		return true
-	}
-	return false
+	return presentation.LintDescribesLiveSchema(f.LinterName)
 }
 
 func sameLintFinding(a, b LintViolationData) bool {

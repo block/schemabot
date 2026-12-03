@@ -144,11 +144,3 @@ func TestRenderMultiEnvPlanComment_UnchangedEnvironmentKeepsItsLint(t *testing.T
 	assert.Contains(t, staging, "**Lint Warnings**: 1 advisory finding")
 	assert.Contains(t, staging, "label 'paid' stays on enum type")
 }
-
-// An undeclared invalid index is about what a target's live schema holds, as a
-// kept enum label is, so a rollout shows it only on the targets that raised it.
-func TestDescribesLiveSchema(t *testing.T) {
-	assert.True(t, describesLiveSchema(LintViolationData{LinterName: enumLabelKeptLinter}))
-	assert.True(t, describesLiveSchema(LintViolationData{LinterName: invalidIndexUndeclaredLinter}))
-	assert.False(t, describesLiveSchema(LintViolationData{LinterName: "unsafe_drop"}))
-}

@@ -7,16 +7,16 @@ import (
 	"strings"
 
 	"github.com/block/pg-sprite/pkg/executor"
-	pgplan "github.com/block/pg-sprite/pkg/plan"
 	"github.com/block/pg-sprite/pkg/schemadiff"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/presentation"
 )
 
 // linterInvalidIndexUndeclared names the warning for an invalid index on a
 // planned table that no schema file declares.
-const linterInvalidIndexUndeclared = "invalid_index_undeclared"
+const linterInvalidIndexUndeclared = presentation.LinterInvalidIndexUndeclared
 
 // namespaceInvalidIndexes reads a namespace's invalid indexes once, the first
 // time a table's plan reports one no schema file declares, so a plan of a
@@ -45,15 +45,15 @@ func (n *namespaceInvalidIndexes) lookup(ctx context.Context, table, index strin
 }
 
 // invalidIndexUndeclaredWarnings warns for each invalid index on the table
-// that no schema file declares. The diff neither builds nor drops such an
+// that no schema file declares, as the table's diff advisories report them. The diff neither builds nor drops such an
 // index, so without the warning a plan that leaves one in place reads as a
 // clean table, even when every write still pays to update it. The warning
 // says whether writes still update it and how the operator keeps or drops it.
 // An index pg-sprite set aside after an abandoned build is left out, since
 // pg-sprite drops it itself.
-func invalidIndexUndeclaredWarnings(ctx context.Context, database string, invalid *namespaceInvalidIndexes, report pgplan.Report, table string) ([]engine.LintViolation, error) {
+func invalidIndexUndeclaredWarnings(ctx context.Context, database string, invalid *namespaceInvalidIndexes, advisories []schemadiff.Advisory, table string) ([]engine.LintViolation, error) {
 	var warnings []engine.LintViolation
-	for _, advisory := range report.Advisories {
+	for _, advisory := range advisories {
 		if advisory.Kind != schemadiff.AdvisoryInvalidIndexUndeclared {
 			continue
 		}

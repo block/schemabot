@@ -1075,7 +1075,7 @@ func PreviewCommentPlanNoChangesEnumLabelKept() string {
 		DatabaseType: "postgres",
 		LintViolations: []LintViolationData{{
 			Table:      "order_status",
-			LinterName: "enum_label_kept",
+			LinterName: presentation.LinterEnumLabelKept,
 			Message:    `PostgreSQL cannot drop an enum label, so label 'paid' stays on enum type "public"."order_status", and rows can still hold it. Remove it from any code that still writes it`,
 		}},
 	})
@@ -1092,7 +1092,7 @@ func PreviewCommentPlanNoChangesInvalidIndexUndeclared() string {
 		DatabaseType: "postgres",
 		LintViolations: []LintViolationData{{
 			Table:      "orders",
-			LinterName: invalidIndexUndeclaredLinter,
+			LinterName: presentation.LinterInvalidIndexUndeclared,
 			Message: "Invalid index `public.orders_status_idx_ccold` is not in any schema file, so this plan leaves it in place. " +
 				"Its concurrent build did not finish, but every write to the table still updates it. No query uses it. " +
 				"To keep it, declare it in the table's schema file and the apply builds it again. " +

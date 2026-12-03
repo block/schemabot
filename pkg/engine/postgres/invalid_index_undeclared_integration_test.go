@@ -65,3 +65,47 @@ func TestEnginePlanWarnsAboutAnInvalidIndexNoFileDeclares(t *testing.T) {
 		},
 	}, warnings)
 }
+
+// A schema file that changes a table's row security policy is planned as one
+// policy replacement, apart from the table's other changes. The plan still
+// warns about an invalid index on that table that no schema file declares,
+// as it does for any other planned table.
+func TestEnginePlanWarnsAboutAnInvalidIndexOnARowSecurityTable(t *testing.T) {
+	dsn, db := testutil.StartSharedPostgres(t, "invalid_index_rls_test")
+	_, err := db.ExecContext(t.Context(), `
+		CREATE TABLE public.documents (id bigint PRIMARY KEY, owner_id bigint NOT NULL);
+		INSERT INTO public.documents VALUES (1, 7), (2, 7);
+		ALTER TABLE public.documents ENABLE ROW LEVEL SECURITY;
+		CREATE POLICY readers ON public.documents FOR SELECT USING (owner_id = 1)`)
+	require.NoError(t, err)
+	_, err = db.ExecContext(t.Context(), "CREATE UNIQUE INDEX CONCURRENTLY documents_owner_id_key ON public.documents (owner_id)")
+	require.Error(t, err, "the build must fail on the duplicate owners")
+
+	result, err := New().Plan(t.Context(), &engine.PlanRequest{
+		Database: "app",
+		SchemaFiles: schema.SchemaFiles{"public": {Files: map[string]string{
+			"documents.sql": `
+				CREATE TABLE documents (id bigint PRIMARY KEY, owner_id bigint NOT NULL);
+				ALTER TABLE documents ENABLE ROW LEVEL SECURITY;
+				CREATE POLICY readers ON documents FOR SELECT USING (true);`,
+		}}},
+		Credentials: &engine.Credentials{DSN: dsn},
+	})
+	require.NoError(t, err)
+	require.Len(t, result.Changes, 1)
+	require.Len(t, result.Changes[0].TableChanges, 1)
+	assert.Contains(t, result.Changes[0].TableChanges[0].DDL, `CREATE POLICY "readers"`, "the file changes the policy")
+	var warnings []engine.LintViolation
+	for _, w := range result.LintViolations {
+		if w.Linter == linterInvalidIndexUndeclared {
+			warnings = append(warnings, w)
+		}
+	}
+	assert.Equal(t, []engine.LintViolation{{
+		Table: "documents", Linter: linterInvalidIndexUndeclared, Severity: "warning",
+		Message: "Invalid index `public.documents_owner_id_key` is not in any schema file, so this plan leaves it in place. " +
+			"Its concurrent build did not finish, so no write updates it and no query uses it. " +
+			"To keep it, resolve the rows with duplicate keys, then declare it in the table's schema file and the apply builds it again. " +
+			"Otherwise drop it with DROP INDEX CONCURRENTLY public.documents_owner_id_key.",
+	}}, warnings)
+}

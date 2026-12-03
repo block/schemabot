@@ -505,7 +505,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 					continue
 				}
 				if !matched {
-					rlsChanges, err := planRowSecurityOperation(ctx, pool, namespace, rowSecurity, tableOwner)
+					rlsChanges, rlsAdvisories, err := planRowSecurityOperation(ctx, pool, namespace, rowSecurity, tableOwner)
 					if errors.As(err, new(*rowSecurityShapeError)) {
 						slog.Info("PostgreSQL plan refuses a table's row security shape; planning the other files to list every such table",
 							"database", req.Database, "namespace", namespace, "file", filename, "table", rowSecurity.Table(), "error", err)
@@ -531,6 +531,11 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 						return nil, fmt.Errorf("check the owner of new table %q in namespace %q: %w", rowSecurity.Table(), namespace, err)
 					}
 					result.LintViolations = append(result.LintViolations, ownerWarnings...)
+					invalidWarnings, err := invalidIndexUndeclaredWarnings(ctx, req.Database, invalidIndexes, rlsAdvisories, rowSecurity.Table())
+					if err != nil {
+						return nil, fmt.Errorf("plan PostgreSQL table %q in namespace %q: %w", rowSecurity.Table(), namespace, err)
+					}
+					result.LintViolations = append(result.LintViolations, invalidWarnings...)
 					desiredTables[file.Table()] = true
 					schemaChange.TableChanges = append(schemaChange.TableChanges, rlsChanges...)
 					continue
@@ -610,7 +615,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 					"value", vocabulary.value)
 			}
 			result.LintViolations = append(result.LintViolations, plannerWarnings(report, table)...)
-			invalidWarnings, err := invalidIndexUndeclaredWarnings(ctx, req.Database, invalidIndexes, report, table)
+			invalidWarnings, err := invalidIndexUndeclaredWarnings(ctx, req.Database, invalidIndexes, report.Advisories, table)
 			if err != nil {
 				return nil, fmt.Errorf("plan PostgreSQL table %q in namespace %q: %w", table, namespace, err)
 			}
