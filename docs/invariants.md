@@ -1556,7 +1556,9 @@ drive resolves the request and records that outcome. And only settled outcomes a
 a remote state still in motion. *Enforced:* terminal-truth preflights on the control paths
 (`pkg/tern/local_control.go`, `pkg/tern/grpc_control_resend.go`); the drive's adoption of the
 engine's settled outcome onto the task rows before a pending command is consumed
-(`pkg/tern/local_control_reconcile.go`); the PlanetScale engine's reading of a deploy request
+(`pkg/tern/local_control_reconcile.go`); the drive's check that a failure an in-process engine
+refused a stop or cancel over is one it will not retry, so a retryable failure lets the command
+take effect instead (`resolveSettledOutcomeControl`, `pkg/tern/local_control.go`); the PlanetScale engine's reading of a deploy request
 still in motion, including an unconfirmed cancel, as running rather than settled
 (`deployStateToEngineState`, `pkg/engine/planetscale/planetscale.go`), and its typing of a
 cancel rejected over a deploy request that failed as a settled-outcome refusal
