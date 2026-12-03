@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"bytes"
@@ -121,13 +121,13 @@ func TestErrorLineDropsTerminalEscapes(t *testing.T) {
 
 // errorLine only protects the terminal if main uses it every time it reports
 // an error, and main cannot be run by a test because it exits the process. So
-// this reads main.go and requires every write to stderr to be
+// this reads cli.go and requires every write to stderr to be
 // fmt.Fprint(os.Stderr, errorLine(...)): a line added later that prints an
 // error as it arrived fails here.
 func TestMainWritesToStderrOnlyThroughErrorLine(t *testing.T) {
 	fileSet := token.NewFileSet()
-	file, err := parser.ParseFile(fileSet, "main.go", nil, 0)
-	require.NoError(t, err, "parse main.go")
+	file, err := parser.ParseFile(fileSet, "cli.go", nil, 0)
+	require.NoError(t, err, "parse cli.go")
 
 	isStderr := func(expr ast.Expr) bool {
 		selector, ok := expr.(*ast.SelectorExpr)
@@ -171,7 +171,7 @@ func TestMainWritesToStderrOnlyThroughErrorLine(t *testing.T) {
 		return true
 	})
 
-	assert.Positive(t, errorLineWrites, "main.go reports errors on stderr")
+	assert.Positive(t, errorLineWrites, "cli.go reports errors on stderr")
 	assert.Equal(t, errorLineWrites, stderrUses, "os.Stderr is used somewhere other than as the destination of an errorLine write")
 }
 
