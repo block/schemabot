@@ -321,9 +321,11 @@ func testAppKey(t *testing.T) []byte {
 }
 
 // fakeAppAPI serves the two calls an App makes to sign in to one repository,
-// answering the installation lookup with lookupStatus, and records the
-// Authorization header of the first call made with the installation token.
-func fakeAppAPI(t *testing.T, lookupStatus int, tokenAuth *string) *url.URL {
+// answering the installation lookup with lookupStatus and the token request
+// with tokenStatus, and records the Authorization header of the first call
+// made with the installation token. A 403 token answer carries a spent rate
+// limit's headers.
+func fakeAppAPI(t *testing.T, lookupStatus, tokenStatus int, tokenAuth *string) *url.URL {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -335,6 +337,13 @@ func fakeAppAPI(t *testing.T, lookupStatus int, tokenAuth *string) *url.URL {
 				assert.NoError(t, err)
 			}
 		case r.Method == http.MethodPost && r.URL.Path == "/app/installations/42/access_tokens":
+			if tokenStatus != http.StatusCreated {
+				if tokenStatus == http.StatusForbidden {
+					w.Header().Set("X-RateLimit-Remaining", "0")
+				}
+				w.WriteHeader(tokenStatus)
+				return
+			}
 			w.WriteHeader(http.StatusCreated)
 			_, err := w.Write([]byte(`{"token": "ghs_installation", "expires_at": "2099-01-01T00:00:00Z"}`))
 			assert.NoError(t, err)
@@ -358,7 +367,7 @@ func fakeAppAPI(t *testing.T, lookupStatus int, tokenAuth *string) *url.URL {
 // person's.
 func TestAppGitHubCallsWithTheInstallationToken(t *testing.T) {
 	var tokenAuth string
-	gh, err := newAppGitHub(t.Context(), "octo/schema", 7, testAppKey(t), fakeAppAPI(t, http.StatusOK, &tokenAuth))
+	gh, err := newAppGitHub(t.Context(), "octo/schema", 7, testAppKey(t), fakeAppAPI(t, http.StatusOK, http.StatusCreated, &tokenAuth))
 	require.NoError(t, err)
 
 	head, err := gh.BranchHead(t.Context(), "main")
@@ -381,7 +390,7 @@ func TestAppGitHubLookupFailures(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var tokenAuth string
-			_, err := newAppGitHub(t.Context(), "octo/schema", 7, testAppKey(t), fakeAppAPI(t, tt.status, &tokenAuth))
+			_, err := newAppGitHub(t.Context(), "octo/schema", 7, testAppKey(t), fakeAppAPI(t, tt.status, http.StatusCreated, &tokenAuth))
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "find the installation of GitHub App 7 on octo/schema")
 			assert.Equal(t, tt.inconclusive, errors.Is(err, ErrInconclusive))
@@ -408,6 +417,34 @@ func TestAppGitHubRejectsAnIncompleteApp(t *testing.T) {
 			_, err := NewAppGitHub(t.Context(), tt.repo, tt.appID, tt.key)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tt.want)
+		})
+	}
+}
+
+// The installation token is minted on the first call after sign-in. GitHub
+// failing or rate limiting that mint proves nothing, so the call is
+// inconclusive. A mint GitHub refuses outright, as for a revoked key, fails.
+func TestAppGitHubTokenMintFailures(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		status       int
+		inconclusive bool
+	}{
+		{name: "GitHub unavailable", status: http.StatusServiceUnavailable, inconclusive: true},
+		{name: "rate limited", status: http.StatusTooManyRequests, inconclusive: true},
+		{name: "rate limit spent", status: http.StatusForbidden, inconclusive: true},
+		{name: "key refused", status: http.StatusUnauthorized},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var tokenAuth string
+			gh, err := newAppGitHub(t.Context(), "octo/schema", 7, testAppKey(t), fakeAppAPI(t, http.StatusOK, tt.status, &tokenAuth))
+			require.NoError(t, err)
+
+			_, err = gh.BranchHead(t.Context(), "main")
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "read head of branch main in octo/schema")
+			assert.Equal(t, tt.inconclusive, githubUnavailable(err))
+			assert.Empty(t, tokenAuth, "no call runs without a token")
 		})
 	}
 }

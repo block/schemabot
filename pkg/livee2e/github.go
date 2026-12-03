@@ -300,10 +300,30 @@ func githubUnavailable(err error) bool {
 	if errors.As(err, &rateLimit) || errors.As(err, &secondary) {
 		return true
 	}
+	// The App's installation token is minted and refreshed outside go-github,
+	// so a failure there arrives as ghinstallation's own error.
+	var mint *ghinstallation.HTTPError
+	if errors.As(err, &mint) && mint.Response != nil {
+		return unavailableStatus(mint.Response)
+	}
 	var resp *github.ErrorResponse
 	if !errors.As(err, &resp) || resp.Response == nil {
 		return false
 	}
-	code := resp.Response.StatusCode
-	return code == http.StatusTooManyRequests || code >= http.StatusInternalServerError
+	return unavailableStatus(resp.Response)
+}
+
+// unavailableStatus reports whether resp is GitHub declining for reasons of
+// its own: a server error, a 429, or a 403 that carries a rate limit's
+// headers. Any other refusal, such as a key GitHub does not accept, is a
+// setup mistake.
+func unavailableStatus(resp *http.Response) bool {
+	switch code := resp.StatusCode; {
+	case code == http.StatusTooManyRequests || code >= http.StatusInternalServerError:
+		return true
+	case code == http.StatusForbidden:
+		return resp.Header.Get("X-RateLimit-Remaining") == "0" || resp.Header.Get("Retry-After") != ""
+	default:
+		return false
+	}
 }
