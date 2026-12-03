@@ -550,6 +550,12 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 					}
 					continue
 				}
+				if refusal := newTables.rowSecurityReferenceRefusal(desired, err); refusal != nil {
+					slog.Info("PostgreSQL plan refuses a new table whose foreign key references a new table with row security; planning the other files to list every refusal",
+						"database", req.Database, "namespace", namespace, "file", filename, "table", desired.Table(), "error", err)
+					typeRefusals = append(typeRefusals, refusal)
+					continue
+				}
 				if err != nil {
 					planned, refusal, usedErr := planWithNewEnumTypes(ctx, pool, req.Database, namespace, filename, desired, reach, newEnumTypes, newTables.tables)
 					if usedErr != nil {

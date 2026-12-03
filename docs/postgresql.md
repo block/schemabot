@@ -1203,7 +1203,7 @@ the new table is created first. Two exceptions:
   and names every table of the cycle. Leave one of the keys out, apply, then
   add that key in a later change.
 - A new table with row-level security is created in a change of its own, so a
-  key to it from another new table is refused until it is applied.
+  key to it from another table is refused, naming the table to apply first.
 
 **How an added key runs.** Each step commits on its own:
 

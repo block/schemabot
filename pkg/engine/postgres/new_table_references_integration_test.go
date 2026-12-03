@@ -126,3 +126,40 @@ func TestEngineAddsAKeyFromAnExistingTableToANewOne(t *testing.T) {
 		`SELECT count(*) FROM pg_constraint WHERE conrelid = 'public.accounts'::regclass AND contype = 'f' AND confrelid = 'public.zteams'::regclass`).Scan(&keys))
 	assert.Equal(t, 1, keys)
 }
+
+// Row security keeps a foreign key and the new table it references out of one
+// change. A file that declares row security cannot declare a foreign key, so
+// a key from it to a new table is refused as the file is read. A new table
+// that references a new table with row security is refused naming the table
+// to apply first, since that table is created in a change of its own.
+func TestEnginePlanRefusesAKeyRowSecurityKeepsFromItsNewTable(t *testing.T) {
+	t.Run("referring file declares row security", func(t *testing.T) {
+		files := map[string]string{
+			"documents.sql": "CREATE TABLE documents (id bigint PRIMARY KEY, folder_id bigint REFERENCES folders (id));\n" +
+				"ALTER TABLE documents ENABLE ROW LEVEL SECURITY;\n" +
+				"CREATE POLICY readers ON documents FOR SELECT USING (id = 1);\n",
+			"folders.sql": "CREATE TABLE folders (id bigint PRIMARY KEY);",
+		}
+		_, _, _, _, err := planSetAgainst(t, "rls_referrer_new_table_test", `
+  CREATE TABLE public.documents (id bigint PRIMARY KEY);
+  ALTER TABLE public.documents ENABLE ROW LEVEL SECURITY;
+  CREATE POLICY readers ON public.documents FOR SELECT USING (id = 1);`, files)
+		require.Error(t, err)
+		assert.True(t, engine.IsPlanRefused(err))
+		assert.Contains(t, err.Error(), "public/documents.sql: SchemaBot doesn't manage row security on a table that declares a foreign key yet.")
+	})
+
+	t.Run("referenced table declares row security", func(t *testing.T) {
+		files := map[string]string{
+			"folders.sql": "CREATE TABLE folders (id bigint PRIMARY KEY);\n" +
+				"ALTER TABLE folders ENABLE ROW LEVEL SECURITY;\n" +
+				"CREATE POLICY readers ON folders FOR SELECT USING (id = 1);\n",
+			"documents.sql": "CREATE TABLE documents (id bigint PRIMARY KEY, folder_id bigint REFERENCES folders (id));",
+		}
+		_, _, _, _, err := planSetAgainst(t, "new_table_refs_rls_table_test", "", files)
+		require.Error(t, err)
+		assert.True(t, engine.IsPlanRefused(err))
+		assert.Contains(t, err.Error(), "`documents` references `folders`, which this change creates with row security in a change of its own. Apply `folders` first, then `documents`.")
+		assert.NotContains(t, err.Error(), "add a schema file")
+	})
+}

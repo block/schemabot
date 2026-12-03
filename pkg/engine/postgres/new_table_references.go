@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -28,6 +29,10 @@ type newTableReferences struct {
 	// referencedByExisting are the new tables a table the target already
 	// holds references from its file.
 	referencedByExisting map[string]bool
+	// rowSecurity are the new tables whose file declares row security.
+	// Each is created as one row security operation of its own, so no
+	// other table plans against it.
+	rowSecurity map[string]bool
 }
 
 // readNewTableReferences lists the namespace's new tables and the foreign
@@ -43,9 +48,13 @@ func readNewTableReferences(ctx context.Context, pool *pgxpool.Pool, namespace s
 		references:           map[string][]string{},
 		referencedByNew:      map[string]bool{},
 		referencedByExisting: map[string]bool{},
+		rowSecurity:          map[string]bool{},
 	}
 	newNames := map[string]bool{}
 	for _, filename := range sortedKeys(files) {
+		if rowSecurity, ok := files[filename].RowSecurity(); ok && !slices.Contains(live, rowSecurity.Table()) {
+			refs.rowSecurity[rowSecurity.Table()] = true
+		}
 		desired, ok := files[filename].Schema()
 		if !ok || slices.Contains(live, desired.Table()) {
 			continue
@@ -90,6 +99,48 @@ func readNewTableReferences(ctx context.Context, pool *pgxpool.Pool, namespace s
 func (r newTableReferences) linked(table string) bool {
 	return len(r.references[table]) > 0 || r.referencedByNew[table]
 }
+
+// rowSecurityReferenceRefusal returns the refusal for a table whose plan
+// failed on a foreign key to a table the target lacks, when that table is a
+// new table whose file declares row security. Such a table is created in a
+// change of its own, so no other table plans against it. It returns nil for
+// any other failure, so the planner's own error names it.
+func (r newTableReferences) rowSecurityReferenceRefusal(definition pgstatement.DesiredSchema, err error) error {
+	if !errors.Is(err, schemadiff.ErrReferencedTableNotFound) {
+		return nil
+	}
+	var referenced []string
+	for _, name := range definition.ReferencedTables() {
+		if r.rowSecurity[name] && !slices.Contains(referenced, name) {
+			referenced = append(referenced, name)
+		}
+	}
+	if len(referenced) == 0 {
+		return nil
+	}
+	return &rowSecurityReferenceError{table: definition.Table(), referenced: referenced}
+}
+
+// rowSecurityReferenceError refuses a foreign key to new tables with row
+// security, which are created in changes of their own.
+type rowSecurityReferenceError struct {
+	table      string
+	referenced []string
+}
+
+func (e *rowSecurityReferenceError) Error() string {
+	names := make([]string, len(e.referenced))
+	for i, name := range e.referenced {
+		names[i] = "`" + name + "`"
+	}
+	list := names[0]
+	if len(names) > 1 {
+		list = strings.Join(names[:len(names)-1], ", ") + " and " + names[len(names)-1]
+	}
+	return fmt.Sprintf("`%s` references %s, which this change creates with row security in a change of its own. Apply %s first, then `%s`.", e.table, list, list, e.table)
+}
+
+func (e *rowSecurityReferenceError) Unwrap() error { return schemadiff.ErrReferencedTableNotFound }
 
 // newTableCycleError refuses new tables whose foreign keys form a cycle.
 // pg-sprite creates each table after the tables it references, so a cycle
