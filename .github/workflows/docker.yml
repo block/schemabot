@@ -121,6 +121,13 @@ jobs:
   build-and-push:
     needs: changes
     runs-on: ubuntu-latest
+    # Two runs for one release tag, as when a tag is deleted and pushed again
+    # while its first build runs, take turns, so the later run's release check
+    # sees what the earlier one published. Every other run has a group of its
+    # own and never waits.
+    concurrency:
+      group: ${{ startsWith(github.ref, 'refs/tags/v') && format('release-image-{0}', github.ref) || format('image-{0}', github.run_id) }}
+      cancel-in-progress: false
     # Skip on PRs that touch only markdown. Pushes (main and tags) always run
     # so latest and tagged images are published regardless of diff content.
     if: >-
@@ -159,37 +166,6 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # A release image is published once and never replaced. Deploys verify a
-      # release by its tag and then promote that tag, so a rerun that pushed a
-      # new build under it would run bytes nobody verified under a verified
-      # version. Rerunning a release whose image is already published from this
-      # commit skips the image push and leaves the published image in place.
-      # One published from another commit, or a registry that cannot say, fails
-      # the run.
-      - name: Check whether the release image is already published
-        id: release
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-        env:
-          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          if ! revision=$(docker buildx imagetools inspect "$IMAGE" \
-              --format '{{ index (index .Image "linux/amd64").Config.Labels "org.opencontainers.image.revision" }}' 2>&1); then
-            if grep -q ': not found' <<<"$revision"; then
-              echo "$IMAGE is not published yet; publishing it"
-              echo "published=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-            echo "::error::Cannot tell whether $IMAGE is already published, so it is not pushed: $revision"
-            exit 1
-          fi
-          if [ "$revision" != "$GITHUB_SHA" ]; then
-            echo "::error::$IMAGE is already published from commit $revision, not $GITHUB_SHA. A release image is never replaced: cut a new tag."
-            exit 1
-          fi
-          echo "::notice::$IMAGE is already published from $GITHUB_SHA; skipping the image push so the published image stays in place"
-          echo "published=true" >> "$GITHUB_OUTPUT"
-
       - name: Extract metadata
         uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # docker/metadata-action@v5
         id: meta
@@ -200,6 +176,59 @@ jobs:
             type=semver,pattern=v{{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest,enable={{is_default_branch}}
+
+      # A release image is published once and never replaced. Deploys verify a
+      # release by its version tag and then promote that tag, so a rerun that
+      # pushed a new build under it would run bytes nobody verified under a
+      # verified version. The check reads every version tag this build would
+      # push (v1.2.3, or 1.2.3-rc.1 for a prerelease), not the git tag's name.
+      # Rerunning a release whose images are already published from this
+      # commit skips the image push and leaves them in place. One published
+      # from another commit, or any answer other than "not found" for that
+      # exact tag, fails the run. The commit-SHA, <major>.<minor> and latest
+      # tags are not versions and stay mutable.
+      - name: Check whether the release image is already published
+        id: release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          published=0
+          unpublished=0
+          while IFS= read -r ref; do
+            [[ "${ref##*:}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || continue
+            if ! revision=$(docker buildx imagetools inspect "$ref" \
+                --format '{{ index (index .Image "linux/amd64").Config.Labels "org.opencontainers.image.revision" }}' 2>&1); then
+              if [ "$revision" = "ERROR: $ref: not found" ]; then
+                echo "$ref is not published yet"
+                unpublished=$((unpublished + 1))
+                continue
+              fi
+              echo "::error::Cannot tell whether $ref is already published, so nothing is pushed: $revision"
+              exit 1
+            fi
+            if [ "$revision" != "$GITHUB_SHA" ]; then
+              echo "::error::$ref is already published from commit $revision, not $GITHUB_SHA. A release image is never replaced: cut a new tag."
+              exit 1
+            fi
+            echo "$ref is already published from $GITHUB_SHA"
+            published=$((published + 1))
+          done <<<"$TAGS"
+          if [ $((published + unpublished)) -eq 0 ]; then
+            echo "::error::This tag push would publish no version tag, so there is no release image to check: ${TAGS//$'\n'/ }"
+            exit 1
+          fi
+          if [ "$published" -gt 0 ] && [ "$unpublished" -gt 0 ]; then
+            echo "::error::Only some of this release's version tags are published, and pushing the rest would replace the published ones: ${TAGS//$'\n'/ }"
+            exit 1
+          fi
+          if [ "$published" -gt 0 ]; then
+            echo "::notice::This release is already published from $GITHUB_SHA; skipping the image push so the published image stays in place"
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Create config files from examples
         run: |
