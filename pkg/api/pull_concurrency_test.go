@@ -254,9 +254,11 @@ func TestPullSchemaHandler_PullOutOfTimeAnswers504(t *testing.T) {
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 	assert.Equal(t, `pull schema for database "testapp" in environment "production" did not finish within 50ms. `+
 		"Pull fewer namespaces with --namespace, or retry in a moment.", resp.Error)
+	// A member scheduled after the budget ran out never starts its read, so how
+	// many reads began depends on the scheduler; every one that did must stop.
 	calls, stopped := client.counts()
-	assert.Equal(t, members, calls)
-	assert.Equal(t, members, stopped, "the budget ends every read in flight")
+	require.GreaterOrEqual(t, calls, 1, "at least one read started before the budget ran out")
+	assert.Equal(t, calls, stopped, "the budget ends every read in flight")
 	assert.Equal(t, 1, strings.Count(logs.String(), "level=ERROR"), logs.String())
 }
 

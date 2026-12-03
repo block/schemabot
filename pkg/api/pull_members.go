@@ -111,7 +111,10 @@ func (s *Service) pullTargetSchema(
 			// A read queued behind the cap does not start once the pull has
 			// stopped, so a cancelled pull ends with the reads already in flight.
 			if err := gctx.Err(); err != nil {
-				return err
+				s.logger.Debug("ExecutePullSchema: namespace read not started because the pull already stopped",
+					"database", req.Database, "environment", req.Environment,
+					"target", target.MemberID(), "namespace", namespace, "context_error", err)
+				return fmt.Errorf("pull namespace %q of target %s not started: %w", namespace, target.MemberID(), err)
 			}
 			resp, err := s.pullTargetNamespace(gctx, req, target, client, namespace, importNamespaces, catalogDetail)
 			if err != nil {
@@ -344,7 +347,10 @@ func (s *Service) pullRolloutMembers(
 			// A member queued behind the cap does not start, or wait on a client
 			// resolution, once the pull has stopped.
 			if err := gctx.Err(); err != nil {
-				return err
+				s.logger.Debug("ExecutePullSchema: rollout member read not started because the pull already stopped",
+					"database", req.Database, "environment", req.Environment,
+					"target", target.MemberID(), "context_error", err)
+				return fmt.Errorf("pull rollout member %s not started: %w", target.MemberID(), err)
 			}
 			memberSchema, err := s.pullTargetSchema(gctx, req, target, namespaces, catalogDetail)
 			if err != nil {

@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -666,7 +667,18 @@ func (s *Service) ternClientContext(ctx context.Context, deployment, environment
 		return nil, failure
 	}
 
-	resolved := s.ternFlight.DoChan(key, func() (any, error) {
+	resolved := s.ternFlight.DoChan(key, func() (client any, err error) {
+		// DoChan runs the resolution in its own goroutine and re-raises a panic
+		// there, where nothing recovers it. Turning a panic into an error keeps
+		// a bug in one deployment's config or secrets path to a failed request
+		// instead of a crashed server.
+		defer func() {
+			if r := recover(); r != nil {
+				s.logger.Error("tern client resolution panicked; the request fails and the server keeps serving",
+					"deployment", deployment, "environment", environment, "panic", r, "stack", string(debug.Stack()))
+				client, err = nil, fmt.Errorf("resolve tern client for %s: panicked: %v", key, r)
+			}
+		}()
 		return s.resolveTernClient(key, deployment, environment)
 	})
 	var result singleflight.Result
