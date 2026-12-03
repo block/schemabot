@@ -776,6 +776,12 @@ A pull reads up to 4 namespaces of a target at once. An environment whose
 targets each hold their own schema is read member by member, up to 16 members
 at once.
 
+A pull that names namespaces contacts only the targets that can hold them: those
+whose entry selects one of the namespaces, and those whose entry selects none,
+which hold every namespace. The other targets are not contacted, and still appear
+in `targets` with `table_count` `0`. Naming the namespace you want is the cheapest
+way to pull one shard of a wide environment.
+
 Every pull has 28 seconds to finish, inside the 30-second request timeout. One
 that does not answers `504` and stops reading; narrow it with `--namespace` or
 retry.

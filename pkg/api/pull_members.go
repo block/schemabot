@@ -66,14 +66,25 @@ func (s *Service) pullTargetSchema(
 		))
 	defer span.End()
 
+	// The namespaces are narrowed before the target's client is resolved: a
+	// target the request selects nothing from is never contacted, so resolving
+	// its deployment's client would cost a lookup, and possibly a dial, for a
+	// read that does not happen.
+	namespaces = s.memberPullNamespaces(req, target, namespaces)
+	if len(namespaces) == 0 {
+		s.logger.Debug("ExecutePullSchema: target is not pulled; it holds none of the requested namespaces",
+			"database", req.Database, "environment", req.Environment,
+			"deployment", target.Deployment, "target", target.Target,
+			"requested_namespaces", req.Namespaces, "selected_namespaces", target.Namespaces)
+		return emptyPulledSchema(req, target), nil
+	}
+
 	client, err := s.ternClientContext(ctx, target.Deployment, req.Environment)
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(otelcodes.Error, "resolve tern client failed")
 		return nil, fmt.Errorf("database %q (%s): %w", req.Database, req.Environment, err)
 	}
-
-	namespaces = s.memberPullNamespaces(req, target, namespaces)
 
 	isRemoteTarget := client.IsRemote()
 	s.logger.Info("ExecutePullSchema: calling PullSchema",
@@ -87,12 +98,7 @@ func (s *Service) pullTargetSchema(
 		"is_remote", isRemoteTarget,
 	)
 
-	merged := &ternv1.PullSchemaResponse{
-		Database:    req.Database,
-		Type:        target.DatabaseType,
-		Environment: req.Environment,
-		Namespaces:  make(map[string]*ternv1.PulledNamespace),
-	}
+	merged := emptyPulledSchema(req, target)
 	// Each namespace is pulled in its own call, so every call names the whole
 	// set: a reference from one pulled namespace into another is held to the
 	// rules a plan of the files from all of them applies.
@@ -212,38 +218,116 @@ func (s *Service) pullTargetNamespace(
 	return nil, pullErr
 }
 
-// memberPullNamespaces narrows the namespaces a pull asks one target for to the
-// namespaces its targets entry selects. A target that selects none is pulled
-// exactly as requested.
+// emptyPulledSchema is the response for a target that is pulled for no
+// namespaces: the target's identity and no schema.
+func emptyPulledSchema(req apitypes.PullSchemaRequest, target routing.ExecutionTarget) *ternv1.PullSchemaResponse {
+	return &ternv1.PullSchemaResponse{
+		Database:    req.Database,
+		Type:        target.DatabaseType,
+		Environment: req.Environment,
+		Namespaces:  make(map[string]*ternv1.PulledNamespace),
+	}
+}
+
+// narrowPullNamespaces splits the namespaces a pull asks one target for into
+// those its targets entry selects and those it does not.
 //
-// A pull of every namespace becomes one call per selected namespace, so the
-// data plane is asked for names rather than left to discover them: the
+// A target that selects none holds every namespace, so every namespace is
+// selected. A pull of every namespace becomes one entry per selected namespace,
+// so the data plane is asked for names rather than left to discover them: the
 // selection outranks a live scan, and a target DSN bound to a different
 // database refuses a named namespace instead of answering with its own. An
-// explicitly requested namespace the target does not select is left out, since
-// the configuration does not place it there.
-func (s *Service) memberPullNamespaces(req apitypes.PullSchemaRequest, target routing.ExecutionTarget, namespaces []string) []string {
+// explicitly requested namespace the target does not select is returned as
+// skipped, since the configuration does not place it there.
+func narrowPullNamespaces(target routing.ExecutionTarget, namespaces []string) (selected, skipped []string) {
 	if len(target.Namespaces) == 0 {
-		return namespaces
+		return namespaces, nil
 	}
 	if len(namespaces) == 1 && namespaces[0] == "" {
-		return slices.Clone(target.Namespaces)
+		return slices.Clone(target.Namespaces), nil
 	}
-	selected := make([]string, 0, len(namespaces))
+	selected = make([]string, 0, len(namespaces))
 	for _, namespace := range namespaces {
-		if !target.Holds(namespace) {
-			s.logger.Info("pull skips a requested namespace the target's entry does not select",
-				"database", req.Database,
-				"environment", req.Environment,
-				"deployment", target.Deployment,
-				"target", target.Target,
-				"namespace", namespace,
-				"selected_namespaces", target.Namespaces)
-			continue
+		if target.Holds(namespace) {
+			selected = append(selected, namespace)
+		} else {
+			skipped = append(skipped, namespace)
 		}
-		selected = append(selected, namespace)
+	}
+	return selected, skipped
+}
+
+// memberPullNamespaces narrows the namespaces a pull asks one target for to the
+// namespaces its targets entry selects (see narrowPullNamespaces) and logs each
+// requested namespace the entry leaves out.
+func (s *Service) memberPullNamespaces(req apitypes.PullSchemaRequest, target routing.ExecutionTarget, namespaces []string) []string {
+	selected, skipped := narrowPullNamespaces(target, namespaces)
+	for _, namespace := range skipped {
+		s.logger.Info("pull skips a requested namespace the target's entry does not select",
+			"database", req.Database,
+			"environment", req.Environment,
+			"deployment", target.Deployment,
+			"target", target.Target,
+			"namespace", namespace,
+			"selected_namespaces", target.Namespaces)
 	}
 	return selected
+}
+
+// routePullMembers decides which rollout members a pull asks for any schema,
+// from the targets entries alone. A pull of every namespace asks every member.
+// A pull naming namespaces asks only the members whose entry selects at least
+// one of them, plus every member whose entry selects nothing, since that member
+// holds every namespace and live discovery may place a requested one on it. So
+// a namespace several entries select is asked of each of them, and a namespace
+// no entry selects is asked of every member that selects nothing, which is the
+// whole environment when no entry selects any.
+//
+// The decision is logged once per pull, naming the members chosen, instead of
+// once per member left out.
+func (s *Service) routePullMembers(req apitypes.PullSchemaRequest, targets []routing.ExecutionTarget, namespaces []string) []bool {
+	routed := make([]bool, len(targets))
+	if len(namespaces) == 1 && namespaces[0] == "" {
+		for i := range routed {
+			routed[i] = true
+		}
+		s.logger.Debug("pull asks every member: no namespace was requested",
+			"database", req.Database, "environment", req.Environment, "member_count", len(targets))
+		return routed
+	}
+
+	var chosen []string
+	for i, target := range targets {
+		if selected, _ := narrowPullNamespaces(target, namespaces); len(selected) > 0 {
+			routed[i] = true
+			chosen = append(chosen, target.MemberID())
+		}
+	}
+
+	// A requested namespace no entry selects is placed only by a member that
+	// selects nothing.
+	var unlisted []string
+	for _, namespace := range namespaces {
+		if !slices.ContainsFunc(targets, func(target routing.ExecutionTarget) bool {
+			return len(target.Namespaces) > 0 && target.Holds(namespace)
+		}) {
+			unlisted = append(unlisted, namespace)
+		}
+	}
+	reason := "every requested namespace is selected by a targets entry; only those targets are asked"
+	if len(unlisted) > 0 {
+		reason = "a requested namespace is selected by no targets entry; every target selecting nothing is asked for it, as discovery may place it there"
+	}
+	s.logger.Info("pull routes a namespace-filtered request to the members that can hold it",
+		"database", req.Database,
+		"environment", req.Environment,
+		"requested_namespaces", namespaces,
+		"unlisted_namespaces", unlisted,
+		"chosen_targets", chosen,
+		"chosen_count", len(chosen),
+		"member_count", len(targets),
+		"reason", reason)
+	return routed
 }
 
 // requireSelectablePullNamespaces refuses an explicitly requested namespace that
@@ -338,11 +422,20 @@ func (s *Service) pullRolloutMembers(
 	// a wide environment the sum of its members' read times on every pull. Results
 	// are written into fixed positions, so the response keeps configuration order
 	// whatever order the reads finish in.
+	routed := s.routePullMembers(req, targets, namespaces)
 	pulled := make([]*ternv1.PullSchemaResponse, len(targets))
 	canonical := make([]map[namespaceTable]string, len(targets))
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(pullMemberConcurrency)
 	for i, target := range targets {
+		// A member the request selects nothing from is still reported, with no
+		// tables, exactly as a pull of it for no namespaces answers. It takes no
+		// slot under the member cap and nothing is resolved or logged for it.
+		if !routed[i] {
+			pulled[i] = emptyPulledSchema(req, target)
+			canonical[i] = map[namespaceTable]string{}
+			continue
+		}
 		g.Go(func() error {
 			// A member queued behind the cap does not start, or wait on a client
 			// resolution, once the pull has stopped.
