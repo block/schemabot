@@ -889,6 +889,13 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser) ([]engine.Ta
 			if err != nil {
 				return nil, nil, nil, fmt.Errorf("note the invalid index rebuilt for table %q: %w", report.Table, err)
 			}
+			if statement.Execution == planner.ExecutionPartitionedIndexBuild {
+				buildNotes, err := partitionedIndexBuildNotes(report.Schema, sql, parser)
+				if err != nil {
+					return nil, nil, nil, fmt.Errorf("note the partitioned index build for table %q: %w", report.Table, err)
+				}
+				notes = append(notes, buildNotes...)
+			}
 			if stepMode == "" {
 				workNotes, err := stepWorkNotes(sql)
 				if err != nil {

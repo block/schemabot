@@ -66,7 +66,8 @@ func assertPartitionedIndexComplete(t *testing.T, db *sql.DB, index string, part
 }
 
 // An index added to a partitioned table in a schema file plans as one
-// executable step, and applying it builds the index one partition at a time:
+// executable step, noted as a build on each partition, and applying it builds
+// the index one partition at a time:
 // the parent's index ends valid with every partition's index attached, and a
 // second plan finds nothing left to do.
 func TestEnginePlanAndApplyPartitionedIndexBuild(t *testing.T) {
@@ -92,6 +93,10 @@ CREATE INDEX events_kind_idx ON events (kind);`,
 	assert.Equal(t, "events", step.Table)
 	assert.Empty(t, step.ExecutionMode, "the partitioned index build must be executable, not blocked: %s", step.ModeReason)
 	assert.Equal(t, plannedPartitionedIndexDDL, step.DDL, "the plan shows the parent's statement, which the build runs partition by partition")
+	assert.Equal(t, []string{
+		"Builds `public.events_kind_idx` on each partition:",
+		"The apply builds each partition's index concurrently and attaches it. The index is valid once every partition has one.",
+	}, step.Notes, "the note says the step stands for a build on each partition")
 
 	_, err = eng.Apply(t.Context(), applyRequest(dsn, "events", step.DDL))
 	require.NoError(t, err)
@@ -180,10 +185,10 @@ func TestEngineApplyPartitionedUniqueIndexOnDuplicateRowsRemovesEveryIndexTheBui
 	require.Equal(t, engine.StateFailed, progress.State, "progress: %+v", progress)
 	assert.Equal(t, "refused", progress.Metadata["phase"])
 	assert.False(t, progress.Retryable, "a build the partition's rows violate fails the same way on every rerun")
-	// The partition's index carries a name derived from the partition's OID,
-	// so the detail is matched around it; the partition it names is where
-	// the rows to correct are.
-	assert.Regexp(t, `^index "public"\."ledger_ref_key_p\d+" \("ledger_2026"\) was not built: rows duplicate its key \(23505\), `+
+	// The detail names the index the schema file declares, not the name the
+	// build gave the partition's index, and the partition whose rows to
+	// correct.
+	assert.Regexp(t, `^index "public"\."ledger_ref_key" on partition "ledger_2026" was not built: rows duplicate its key \(23505\), `+
 		`and the build removed every index it had made, so no partition created later inherits it; list them with `+
 		"`"+`SELECT ref, day, count\(\*\) FROM public\.ledger WHERE ref IS NOT NULL AND day IS NOT NULL `+
 		`GROUP BY 1, 2 HAVING count\(\*\) > 1 LIMIT 20`+"`; correct the rows, then re-run$", progress.ErrorMessage)
