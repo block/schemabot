@@ -40,9 +40,7 @@ func renderRollbackPlanComment(data PlanCommentData, budget *ddlBlockBudget) str
 
 	// Detailed changes
 	writeKeyspaceChanges(&sb, data, budget)
-	writeRollbackKeeps(&sb, data.ApplyID, storedPlanRef{cliName: data.CLIName, environment: data.Environment, id: data.RollbackKeeps.PlanID},
-		data.RollbackKeeps.Changes)
-	writeRollbackLeavesAlone(&sb, data.ApplyID, data.RollbackKeeps.LeftAlone)
+	writeRollbackKeptSections(&sb, data)
 
 	// The rollback's unsafe changes are named here, because confirming them
 	// takes --allow-unsafe and the operator should see what that destroys.
@@ -414,6 +412,15 @@ func RenderRollbackNothingToDo(database, environment, applyID, cliName string, k
 	writeRollbackLeavesAlone(&sb, applyID, kept.LeftAlone)
 	sb.WriteString(presentation.RollbackNothingElse)
 	return sb.String()
+}
+
+// writeRollbackKeptSections writes what a rollback plan leaves as it is: the
+// apply's changes it does not undo, then the tables it leaves alone because
+// the apply did not change them. It writes nothing when there are neither.
+func writeRollbackKeptSections(sb *strings.Builder, data PlanCommentData) {
+	writeRollbackKeeps(sb, data.ApplyID, storedPlanRef{cliName: data.CLIName, environment: data.Environment, id: data.RollbackKeeps.PlanID},
+		data.RollbackKeeps.Changes)
+	writeRollbackLeavesAlone(sb, data.ApplyID, data.RollbackKeeps.LeftAlone)
 }
 
 // writeRollbackKeeps names the changes of the apply being rolled back that

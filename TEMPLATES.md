@@ -9098,6 +9098,41 @@ SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply
 </details>
 
 <details>
+<summary><a name="rollback-rejected-keeps-type-changes"></a><strong>Rollback Rejected (Keeps Type Changes)</strong></summary>
+
+
+## Schema Rollback Plan — Staging
+
+**Database**: `testapp` | **Type**: `PostgreSQL`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC*
+
+#### Schema Name: `app`
+```sql
+DROP TABLE app.tickets;
+```
+
+```sql
+ALTER TABLE app.metrics ALTER COLUMN value TYPE int;
+```
+
+⚠️ Rollback keeps these changes from `apply_8c2f4e1a`: it reverses only table changes, and PostgreSQL can't remove an enum label.
+
+- the label `'on_hold'` on `app.order_status`
+- the type `app.ticket_state`
+
+📋 **Plan**: **1** table to alter, **1** table to drop
+
+---
+
+**⛔ Rollback rejected**: 1 planned change the engine refuses to execute
+- `metrics`: retyping a column of a partitioned table rewrites every partition, which SchemaBot does not run online
+
+SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply, open a PR that changes the schema back with that fix made, or contact your SchemaBot operators for help.
+
+</details>
+
+<details>
 <summary><a name="rollback-confirm-blocked-unsafe-change"></a><strong>Rollback Confirm Blocked (Unsafe Change)</strong></summary>
 
 

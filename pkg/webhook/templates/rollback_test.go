@@ -673,6 +673,34 @@ func TestRenderRollbackPlanCommentNamesWhatTheRollbackKeeps(t *testing.T) {
 		"a rollback that keeps nothing says nothing about it")
 }
 
+// A rollback rejected for a statement the engine refuses still names the
+// type changes the apply made that a rollback leaves in place, beneath the
+// statements it planned, so the operator who undoes the apply with a PR
+// instead knows the label and the type stay.
+func TestRenderBlockedChangesRollbackRejectedNamesWhatTheRollbackKeeps(t *testing.T) {
+	rendered := PreviewCommentRollbackBlockedRejectedKeeps()
+	keeps := "⚠️ Rollback keeps these changes from `apply_8c2f4e1a`: it reverses only table changes, and PostgreSQL can't remove an enum label.\n\n" +
+		"- the label `'on_hold'` on `app.order_status`\n" +
+		"- the type `app.ticket_state`\n"
+	require.Contains(t, rendered, keeps)
+	assert.Contains(t, rendered, "**⛔ Rollback rejected**: 1 planned change the engine refuses to execute")
+	assert.Less(t, strings.Index(rendered, "DROP TABLE app.tickets"), strings.Index(rendered, keeps),
+		"the kept changes follow the statements the rollback planned")
+	assert.Less(t, strings.Index(rendered, keeps), strings.Index(rendered, "Rollback rejected"),
+		"the kept changes come before the rejection and its fix")
+
+	leftAlone := PreviewCommentRollbackBlockedRejected()
+	assert.NotContains(t, leftAlone, "Rollback keeps", "a rejected rollback that keeps nothing says nothing about it")
+
+	data := sampleRollbackPlanUnsafeData()
+	data.BlockedChanges = previewBlockedChanges(previewBlockedChange("audit_log", "refused"))
+	data.RollbackKeeps = RollbackKeptData{LeftAlone: []*apitypes.RollbackLeftTable{{Namespace: "testapp", Name: "orders"}}}
+	assert.Contains(t, RenderBlockedChangesRollbackRejected(data), "- `testapp.orders`\n",
+		"a rejected rollback also names the tables it leaves alone")
+	assert.NotContains(t, RenderBlockedChangesApplyRejected(data), "testapp.orders",
+		"an apply rejection is not a rollback and names no kept changes")
+}
+
 // A kept type name and label come from the PR's schema files, so a backtick
 // run or a line break in either cannot close its code span or start a block
 // of its own.

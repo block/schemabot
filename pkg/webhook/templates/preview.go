@@ -4360,6 +4360,33 @@ func PreviewCommentRollbackBlockedRejected() string {
 	})
 }
 
+// PreviewCommentRollbackBlockedRejectedKeeps renders the rejection of a
+// PostgreSQL rollback whose apply also added an enum label and created a
+// type. The rollback cannot run, and the comment still names the label and
+// the type, which no rollback removes.
+func PreviewCommentRollbackBlockedRejectedKeeps() string {
+	return RenderBlockedChangesRollbackRejected(PlanCommentData{
+		Database:     "testapp",
+		Environment:  "staging",
+		RequestedBy:  previewRequestedBy,
+		DatabaseType: "postgres",
+		ApplyID:      "apply_8c2f4e1a",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "app",
+			Statements: []string{"DROP TABLE app.tickets", "ALTER TABLE app.metrics ALTER COLUMN value TYPE integer"},
+		}},
+		BlockedChanges: previewBlockedChanges(previewBlockedChange("metrics",
+			"retyping a column of a partitioned table rewrites every partition, which SchemaBot does not run online")),
+		RollbackKeeps: RollbackKeptData{
+			Changes: []*apitypes.RollbackKeptChange{
+				{Namespace: "app", Name: "order_status", DDL: "ALTER TYPE app.order_status ADD VALUE 'on_hold'", Label: "'on_hold'"},
+				{Namespace: "app", Name: "ticket_state", DDL: "CREATE TYPE app.ticket_state AS ENUM ('open', 'closed')"},
+			},
+			PlanID: "plan_5d9e3b7c",
+		},
+	})
+}
+
 // PreviewCommentRollbackUnsafeBlocked renders the refusal posted when
 // rollback-confirm is given without --allow-unsafe on that rollback plan.
 func PreviewCommentRollbackUnsafeBlocked() string {

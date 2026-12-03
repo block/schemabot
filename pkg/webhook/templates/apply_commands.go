@@ -315,6 +315,11 @@ type blockedRejection struct {
 	title   string
 	heading string
 	fix     string
+	// rollback marks a rejected rollback. It names what the apply changed
+	// that a rollback leaves in place, as a rollback plan it can run does, so
+	// the operator who undoes the apply another way knows those changes stay
+	// unless that way removes them.
+	rollback bool
 }
 
 var (
@@ -324,9 +329,10 @@ var (
 		fix:     presentation.BlockedChangesFix,
 	}
 	blockedRollbackRejection = blockedRejection{
-		title:   "Schema Rollback Plan",
-		heading: "Rollback rejected",
-		fix:     "SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply, open a PR that changes the schema back with that fix made, or contact your SchemaBot operators for help.",
+		title:    "Schema Rollback Plan",
+		heading:  "Rollback rejected",
+		fix:      "SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply, open a PR that changes the schema back with that fix made, or contact your SchemaBot operators for help.",
+		rollback: true,
 	}
 )
 
@@ -350,6 +356,9 @@ func renderBlockedChangesRejectedBody(data PlanCommentData, words blockedRejecti
 	totalStatements, keyspaceUpdates := countChanges(data.Changes)
 	if totalStatements+keyspaceUpdates > 0 {
 		writeKeyspaceChanges(&sb, data, budget)
+	}
+	if words.rollback {
+		writeRollbackKeptSections(&sb, data)
 	}
 	writeTableSizesSection(&sb, data)
 	writeCollationChangesSection(&sb, data)
