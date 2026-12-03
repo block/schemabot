@@ -96,8 +96,11 @@ run "mysql_server_gets_binlog_parameters" {
   }
 
   assert {
-    condition     = length(aws_db_parameter_group.mysql) == 1
-    error_message = "MySQL gets a parameter group"
+    condition = length(setsubtract(
+      ["binlog_format=ROW", "binlog_row_image=FULL", "performance_schema=1", "activate_all_roles_on_login=1"],
+      [for parameter in aws_db_parameter_group.mysql[0].parameter : "${parameter.name}=${parameter.value}"],
+    )) == 0
+    error_message = "MySQL gets the parameters Spirit needs"
   }
   assert {
     condition     = aws_db_instance.database[0].deletion_protection && !aws_db_instance.database[0].skip_final_snapshot

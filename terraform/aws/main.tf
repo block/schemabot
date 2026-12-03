@@ -82,9 +82,9 @@ resource "aws_db_subnet_group" "database" {
   subnet_ids = local.subnet_ids
 }
 
-# Spirit reads row-based binary logs with full row images. The RDS admin user
-# holds its privileges through rds_superuser_role, which has to be active for
-# Spirit to see them.
+# Spirit reads row-based binary logs with full row images, and needs
+# performance_schema to copy a table. The RDS admin user holds its privileges
+# through rds_superuser_role, which has to be active for Spirit to see them.
 resource "aws_db_parameter_group" "mysql" {
   count  = local.db_mysql ? 1 : 0
   name   = "${var.name}-mysql84"
@@ -98,6 +98,12 @@ resource "aws_db_parameter_group" "mysql" {
   parameter {
     name  = "binlog_row_image"
     value = "FULL"
+  }
+
+  parameter {
+    name         = "performance_schema"
+    value        = "1"
+    apply_method = "pending-reboot"
   }
 
   parameter {
@@ -128,6 +134,7 @@ resource "aws_db_instance" "database" {
 
   backup_retention_period   = local.db.backup_retention_period
   deletion_protection       = local.db.deletion_protection
+  copy_tags_to_snapshot     = true
   skip_final_snapshot       = !local.db.final_snapshot
   final_snapshot_identifier = local.db.final_snapshot ? "${var.name}-final" : null
   apply_immediately         = true
