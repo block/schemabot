@@ -247,6 +247,45 @@ func sentence(text string) string {
 // SQLSTATE, and hint name the fault, so the problem says them as the server
 // does and asks for the edit. The statement is the one that ran, which is the
 // file's statement as the planner wrote it out.
+// unsupportedChangeProblem lists a change the diff does not derive as a
+// problem of the file that asks for it. pg-sprite's refusal names the
+// difference and what to run or declare instead.
+func unsupportedChangeProblem(file string, unsupported *schemadiff.UnsupportedChangeError) engine.PlanProblem {
+	return engine.PlanProblem{File: file, Message: sentence(unsupported.Error())}
+}
+
+// fileProblems collects the schema files a planner refused as written, so a
+// plan lists every file to fix rather than stopping at the first. Each is
+// fixed in its own file or on the target, and none changes how another file
+// plans.
+type fileProblems struct {
+	problems []engine.PlanProblem
+	causes   []error
+}
+
+// add reports whether refusal, from plannerRefusal, refuses a file as
+// written, and collects it when it does. Any other refusal or failure is the
+// caller's to return.
+func (f *fileProblems) add(refusal error) bool {
+	refused := &engine.PlanRefusedError{}
+	ok := errors.As(refusal, &refused)
+	if !ok || len(refused.Problems) == 0 {
+		return false
+	}
+	f.problems = append(f.problems, refused.Problems...)
+	f.causes = append(f.causes, refused.Err)
+	return true
+}
+
+// refusal is the plan's refusal naming every collected file, or nil when no
+// file was refused.
+func (f *fileProblems) refusal() error {
+	if len(f.problems) == 0 {
+		return nil
+	}
+	return &engine.PlanRefusedError{Err: &engine.PlanProblemsError{Problems: f.problems, Causes: f.causes}, Problems: f.problems}
+}
+
 func rejectedStatementProblem(file string, rejected *schemadiff.DesiredStatementError) engine.PlanProblem {
 	message := fmt.Sprintf("PostgreSQL rejects this statement: %s (SQLSTATE %s).", rejected.Err.Message, rejected.Err.Code)
 	if rejected.Err.Hint != "" {
