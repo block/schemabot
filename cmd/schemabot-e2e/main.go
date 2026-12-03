@@ -124,6 +124,11 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		logger.Error("cannot read the GitHub App's private key", "github_app_id", *appID, "path", *appKeyFile, "error", err)
 		return exitFailed
 	}
+	app, err := livee2e.NewGitHubApp(cfg.Repo, *appID, appKey)
+	if err != nil {
+		logger.Error("invalid configuration", "github_app_id", *appID, "repo", cfg.Repo, "error", err)
+		return exitFailed
+	}
 	dsn := getenv("SCHEMABOT_E2E_DSN")
 	if dsn == "" {
 		logger.Error("SCHEMABOT_E2E_DSN is not set")
@@ -143,7 +148,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		}
 	}()
 	ghCtx, cancelGH := context.WithTimeout(runCtx, time.Minute)
-	gh, err := livee2e.NewAppGitHub(ghCtx, cfg.Repo, *appID, appKey)
+	gh, err := app.SignIn(ghCtx, cfg.AppSlug)
 	cancelGH()
 	if err != nil {
 		logger.Error("cannot sign in to GitHub as the App", "github_app_id", *appID, "repo", cfg.Repo, "error", err)

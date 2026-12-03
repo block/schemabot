@@ -56,21 +56,21 @@ type apiGitHub struct {
 	repo   string
 }
 
-// NewAppGitHub returns a GitHub client for repo ("owner/name") that
-// authenticates as the GitHub App appID with privateKey, through the App's
-// installation on repo. The runner acts as that App, never as a person, so a
-// run needs no personal token and every comment it posts is the App's.
-//
-// It looks the installation up once, so a key GitHub refuses or an App that
-// is not installed on repo fails here, before the run touches anything. A
-// GitHub outage or rate limit during the lookup wraps ErrInconclusive.
-func NewAppGitHub(ctx context.Context, repo string, appID int64, privateKey []byte) (GitHub, error) {
-	return newAppGitHub(ctx, repo, appID, privateKey, nil)
+// GitHubApp is the GitHub App the runner acts as on one repository. The
+// runner acts as that App, never as a person, so a run needs no personal
+// token and every comment it posts is the App's.
+type GitHubApp struct {
+	appID  int64
+	owner  string
+	repo   string
+	apps   *ghinstallation.AppsTransport
+	apiURL *url.URL // nil for GitHub's own API; tests point it at a fake
 }
 
-// newAppGitHub is NewAppGitHub with the API at apiURL, which tests point at a
-// fake server. A nil apiURL is GitHub's own API.
-func newAppGitHub(ctx context.Context, repo string, appID int64, privateKey []byte, apiURL *url.URL) (GitHub, error) {
+// NewGitHubApp checks the App the runner acts as on repo ("owner/name"): its
+// ID and its private key. It calls nothing, so the whole configuration fails
+// before the run opens anything.
+func NewGitHubApp(repo string, appID int64, privateKey []byte) (*GitHubApp, error) {
 	owner, name, ok := strings.Cut(repo, "/")
 	if !ok || owner == "" || name == "" || strings.Contains(name, "/") {
 		return nil, fmt.Errorf("repository %q is not in owner/name form", repo)
@@ -85,22 +85,69 @@ func newAppGitHub(ctx context.Context, repo string, appID int64, privateKey []by
 	if err != nil {
 		return nil, fmt.Errorf("load the private key of GitHub App %d: %w", appID, err)
 	}
-	appClient := github.NewClient(&http.Client{Transport: apps, Timeout: 30 * time.Second})
-	if apiURL != nil {
-		apps.BaseURL = strings.TrimSuffix(apiURL.String(), "/")
-		appClient.BaseURL = apiURL
+	return &GitHubApp{appID: appID, owner: owner, repo: name, apps: apps}, nil
+}
+
+// SignIn returns a GitHub client that calls the API with the App's
+// installation token on the repository. schemaBotSlug is the slug of the
+// SchemaBot App under test: SchemaBot never runs its own App's comments as
+// commands, and the runner reads that App's comments as SchemaBot's replies,
+// so a runner App with the same slug is refused.
+//
+// It reads the App and its installation once, so a key GitHub refuses, an App
+// that is not installed on the repository, or SchemaBot's own App fails here,
+// before the run touches anything. Both reads only read, so a server error, a
+// rate limit, or a connection that got no answer wraps ErrInconclusive.
+func (a *GitHubApp) SignIn(ctx context.Context, schemaBotSlug string) (GitHub, error) {
+	appClient := github.NewClient(&http.Client{Transport: a.apps, Timeout: 30 * time.Second})
+	if a.apiURL != nil {
+		a.apps.BaseURL = strings.TrimSuffix(a.apiURL.String(), "/")
+		appClient.BaseURL = a.apiURL
 	}
-	installation, _, err := appClient.Apps.FindRepositoryInstallation(ctx, owner, name)
+	app, _, err := appClient.Apps.Get(ctx, "")
 	if err != nil {
-		return nil, inconclusiveWhenGitHubUnavailable(
-			fmt.Errorf("find the installation of GitHub App %d on %s/%s: %w", appID, owner, name, err))
+		return nil, inconclusiveWhenSignInUnanswered(fmt.Errorf("read GitHub App %d: %w", a.appID, err))
 	}
-	tokens := ghinstallation.NewFromAppsTransport(apps, installation.GetID())
+	if strings.EqualFold(app.GetSlug(), schemaBotSlug) {
+		return nil, fmt.Errorf("GitHub App %d is %s, the SchemaBot App under test; the runner needs an App of its own, listed in the test database's command_apps", a.appID, app.GetSlug())
+	}
+	installation, _, err := appClient.Apps.FindRepositoryInstallation(ctx, a.owner, a.repo)
+	if err != nil {
+		return nil, inconclusiveWhenSignInUnanswered(
+			fmt.Errorf("find the installation of GitHub App %d on %s/%s: %w", a.appID, a.owner, a.repo, err))
+	}
+	tokens := ghinstallation.NewFromAppsTransport(a.apps, installation.GetID())
 	client := github.NewClient(&http.Client{Transport: tokens, Timeout: 30 * time.Second})
-	if apiURL != nil {
-		client.BaseURL = apiURL
+	if a.apiURL != nil {
+		client.BaseURL = a.apiURL
 	}
-	return &apiGitHub{client: client, owner: owner, repo: name}, nil
+	return &apiGitHub{client: client, owner: a.owner, repo: a.repo}, nil
+}
+
+// inconclusiveWhenSignInUnanswered wraps ErrInconclusive around a sign-in
+// failure that says nothing about the App: GitHub unavailable, or a
+// connection that ended before GitHub answered. Sign-in only reads, so
+// retrying it is always safe.
+func inconclusiveWhenSignInUnanswered(err error) error {
+	if unanswered(err) {
+		return fmt.Errorf("%w: %w", err, ErrInconclusive)
+	}
+	return inconclusiveWhenGitHubUnavailable(err)
+}
+
+// unanswered reports whether err is a call that got no HTTP answer at all,
+// such as a refused or reset connection or a timeout.
+func unanswered(err error) bool {
+	var transport *url.Error
+	if !errors.As(err, &transport) {
+		return false
+	}
+	var resp *github.ErrorResponse
+	if errors.As(err, &resp) && resp.Response != nil {
+		return false
+	}
+	var mint *ghinstallation.HTTPError
+	return !errors.As(err, &mint) || mint.Response == nil
 }
 
 func (g *apiGitHub) BranchHead(ctx context.Context, branch string) (string, error) {
@@ -301,9 +348,13 @@ func githubUnavailable(err error) bool {
 		return true
 	}
 	// The App's installation token is minted and refreshed outside go-github,
-	// so a failure there arrives as ghinstallation's own error.
+	// so a failure there arrives as ghinstallation's own error. A mint that
+	// got no answer sent no API request, so it cannot have posted anything.
 	var mint *ghinstallation.HTTPError
-	if errors.As(err, &mint) && mint.Response != nil {
+	if errors.As(err, &mint) {
+		if mint.Response == nil {
+			return true
+		}
 		return unavailableStatus(mint.Response)
 	}
 	var resp *github.ErrorResponse
