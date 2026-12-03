@@ -14,6 +14,7 @@
 package tern
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -611,9 +612,14 @@ func pluralizeTables(count int) string {
 // the apply believes finished may still have left a swapped-out original
 // behind — trusting the recorded state to decide would leave exactly the
 // artifacts a cancel exists to clear.
+//
+// The tasks are read in plan order whatever order the caller holds them in: a
+// SET NOT NULL helper is the plan's own only because the step that adds it
+// comes before the step that drops it, and read newest first, the drop would
+// look like the removal of a rule the table had.
 func (c *LocalClient) cancelledArtifactTables(apply *storage.Apply, tasks []*storage.Task) map[string]*namespaceArtifacts {
 	byNamespace := map[string]*namespaceArtifacts{}
-	for _, task := range tasks {
+	for _, task := range inPlanOrder(tasks) {
 		if task == nil || task.ApplyID != apply.ID {
 			continue
 		}
@@ -647,6 +653,27 @@ func (c *LocalClient) cancelledArtifactTables(apply *storage.Apply, tasks []*sto
 		c.withholdReplacedConstraints(apply, entry)
 	}
 	return byNamespace
+}
+
+// inPlanOrder returns tasks in the order the apply's plan runs them: the order
+// they were stored in, by creation time and then by id. A nil task sorts last.
+func inPlanOrder(tasks []*storage.Task) []*storage.Task {
+	ordered := slices.Clone(tasks)
+	slices.SortStableFunc(ordered, func(a, b *storage.Task) int {
+		switch {
+		case a == nil && b == nil:
+			return 0
+		case a == nil:
+			return 1
+		case b == nil:
+			return -1
+		}
+		if c := a.CreatedAt.Compare(b.CreatedAt); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.ID, b.ID)
+	})
+	return ordered
 }
 
 // withholdReplacedConstraints takes every constraint on a table whose plan
