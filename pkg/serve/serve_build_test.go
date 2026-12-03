@@ -166,6 +166,71 @@ func TestForwardAuthEnforcedThroughServerHandler(t *testing.T) {
 	})
 }
 
+// A server configured with named API tokens resolves each token's secret
+// reference at startup and enforces it on the real handler: no token is 401,
+// a read token is refused a plan with 403 before the handler runs, and a write
+// token reaches the plan handler, which rejects the empty body with 400.
+func TestTokenAuthEnforcedThroughServerHandler(t *testing.T) {
+	writeToken := strings.Repeat("w", 40)
+	readToken := strings.Repeat("r", 40)
+	t.Setenv("SCHEMABOT_TEST_WRITE_TOKEN", writeToken)
+	t.Setenv("SCHEMABOT_TEST_READ_TOKEN", readToken)
+
+	logger := slog.New(slog.DiscardHandler)
+	cfg := &api.ServerConfig{
+		Auth: api.AuthConfig{
+			Type: "token",
+			Tokens: []api.APITokenConfig{
+				{Name: "laptop", Token: "env:SCHEMABOT_TEST_WRITE_TOKEN"},
+				{Name: "dashboard", Token: "env:SCHEMABOT_TEST_READ_TOKEN", Access: "read"},
+			},
+		},
+	}
+	require.NoError(t, cfg.Auth.Validate())
+	svc := api.New(mysqlstore.New(nil), cfg, nil, logger)
+	webhook, err := buildWebhookRuntime(cfg, svc, logger)
+	require.NoError(t, err)
+	authz, err := buildServerAuthorizer(t.Context(), cfg, logger)
+	require.NoError(t, err)
+	telemetry, err := api.SetupTelemetry(logger)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
+		defer cancel()
+		_ = telemetry.Shutdown(shutdownCtx)
+	})
+
+	srv := &Server{cfg: cfg, svc: svc, logger: logger, webhook: webhook, telemetry: telemetry, authz: authz}
+	handler := srv.Handler()
+
+	serve := func(t *testing.T, method, path, token string) int {
+		t.Helper()
+		req := httptest.NewRequestWithContext(t.Context(), method, path, nil)
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	assert.Equal(t, http.StatusUnauthorized, serve(t, http.MethodGet, "/api/status", ""), "no token")
+	assert.Equal(t, http.StatusUnauthorized, serve(t, http.MethodPost, "/api/plan", strings.Repeat("x", 40)), "unknown token")
+	assert.Equal(t, http.StatusForbidden, serve(t, http.MethodPost, "/api/plan", readToken), "read token on a write")
+	assert.Equal(t, http.StatusBadRequest, serve(t, http.MethodPost, "/api/plan", writeToken), "write token reaches the plan handler")
+}
+
+// A token whose secret reference does not resolve stops startup, so a missing
+// secret never leaves the API open.
+func TestTokenAuthRefusesUnresolvedSecret(t *testing.T) {
+	cfg := &api.ServerConfig{Auth: api.AuthConfig{Type: "token", Tokens: []api.APITokenConfig{
+		{Name: "laptop", Token: "env:SCHEMABOT_TEST_TOKEN_THAT_IS_NOT_SET"},
+	}}}
+	_, err := buildServerAuthorizer(t.Context(), cfg, slog.New(slog.DiscardHandler))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `resolve API token "laptop"`)
+}
+
 // A freeze.groups member passes the forward-auth write gate and reaches the
 // freeze handler, which rejects this empty body with 400, while every other
 // admin write still refuses them with 403 in its handler.

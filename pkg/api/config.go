@@ -3090,6 +3090,37 @@ type AuthConfig struct {
 	// SchemaBot runs behind an authenticating reverse proxy that forwards the
 	// verified identity as HTTP headers.
 	ForwardAuth ForwardAuthSettings `yaml:"forward_auth,omitempty"`
+
+	// Tokens lists the named bearer tokens the "token" authenticator accepts.
+	// Required, with at least one entry, when Type is "token".
+	Tokens []APITokenConfig `yaml:"tokens,omitempty"`
+}
+
+// APITokenConfig is one named API token. Callers present the token as
+// "Authorization: Bearer <token>" and act as "token:<name>", so removing an
+// entry revokes exactly that holder.
+type APITokenConfig struct {
+	// Name identifies the token in logs and audit records. Never the value.
+	Name string `yaml:"name"`
+
+	// Token is a secret reference to the token's value: "env:VAR",
+	// "file:/path", "secretsmanager:name#key", or a literal.
+	Token string `yaml:"token"`
+
+	// Access is "write" (the default) or "read". A read token is refused
+	// planning, applies and every other write.
+	Access string `yaml:"access,omitempty"`
+}
+
+// API token access levels.
+const (
+	APITokenAccessRead  = "read"
+	APITokenAccessWrite = "write"
+)
+
+// ReadOnly reports whether the token is limited to reads.
+func (t APITokenConfig) ReadOnly() bool {
+	return t.Access == APITokenAccessRead
 }
 
 // ForwardAuthSettings configures the forward-auth authenticator. The proxy's
@@ -3189,9 +3220,43 @@ func (a *AuthConfig) Validate() error {
 		return nil
 	case "forward_auth":
 		return a.ForwardAuth.validate()
+	case "token":
+		return validateAPITokens(a.Tokens)
 	default:
-		return fmt.Errorf("unknown auth type %q (supported: none, oidc, forward_auth)", a.Type)
+		return fmt.Errorf("unknown auth type %q (supported: none, oidc, forward_auth, token)", a.Type)
 	}
+}
+
+// validateAPITokens checks the token list's shape at startup. The values are
+// secret references resolved later, so their length and uniqueness are
+// checked once resolved, by the authenticator.
+func validateAPITokens(tokens []APITokenConfig) error {
+	if len(tokens) == 0 {
+		return fmt.Errorf("auth type token requires at least one entry in tokens")
+	}
+	names := make(map[string]bool, len(tokens))
+	for i, token := range tokens {
+		name := strings.TrimSpace(token.Name)
+		if name == "" {
+			return fmt.Errorf("tokens[%d] needs a name", i)
+		}
+		if name != token.Name {
+			return fmt.Errorf("token name %q must not have leading or trailing whitespace", token.Name)
+		}
+		if names[name] {
+			return fmt.Errorf("token name %q is used more than once", name)
+		}
+		names[name] = true
+		if strings.TrimSpace(token.Token) == "" {
+			return fmt.Errorf("token %q needs a token value or secret reference", name)
+		}
+		switch token.Access {
+		case "", APITokenAccessWrite, APITokenAccessRead:
+		default:
+			return fmt.Errorf("token %q has access %q (supported: read, write)", name, token.Access)
+		}
+	}
+	return nil
 }
 
 // validate checks the forward-auth settings so a misconfigured trust anchor

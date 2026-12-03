@@ -2631,7 +2631,24 @@ By default (`auth.type: none` or unset) the SchemaBot API is unauthenticated —
 - **Read tier** — visibility: `status`, `progress`, `logs`, `locks` (list), history, database discovery, and `pull` (read a live schema).
 - **Write tier** — anything that stages or makes a change: `plan`, `apply`, controls (`stop`/`start`/`cutover`/`revert`/`skip-revert`/`rollback`), `unlock`, and settings mutation. `plan` is a write because it stages a change against a database.
 
-Any unclassified `/api` route is treated as write (fail-closed). For the hosted server, `/webhook` and health endpoints are exempt — webhooks authenticate themselves via HMAC. The internal local host instead requires its private credential on every route, including probes; see [AZ-6](invariants.md#az-6-local-hosting-preserves-its-boundaries). Prometheus metrics are served on a dedicated listener (see [Metrics](#metrics)), not on the API port. Two authenticators are available.
+Any unclassified `/api` route is treated as write (fail-closed). For the hosted server, `/webhook` and health endpoints are exempt — webhooks authenticate themselves via HMAC. The internal local host instead requires its private credential on every route, including probes; see [AZ-6](invariants.md#az-6-local-hosting-preserves-its-boundaries). Prometheus metrics are served on a dedicated listener (see [Metrics](#metrics)), not on the API port. Three authenticators are available.
+
+### Named API tokens
+
+The server accepts a fixed set of named bearer tokens. Each caller sends `Authorization: Bearer <token>` and acts as `token:<name>`.
+
+```yaml
+auth:
+  type: token
+  tokens:
+    - name: laptop                                       # required, unique
+      token: secretsmanager:schemabot/api-tokens#laptop  # required: env:, file:, secretsmanager:, or a literal
+    - name: dashboard
+      token: env:SCHEMABOT_DASHBOARD_TOKEN
+      access: read                                       # optional: write (default) or read
+```
+
+A write token clears both tiers; a read token clears the read tier only and gets `403` on a write. A missing or unknown token gets `401`. Startup fails when a reference does not resolve or resolves to an empty value, when a value is shorter than 32 characters or contains whitespace, or when two names share a value.
 
 ### OIDC (Bearer tokens)
 

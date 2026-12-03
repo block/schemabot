@@ -43,6 +43,7 @@ import (
 	"github.com/block/schemabot/pkg/panicsafe"
 	"github.com/block/schemabot/pkg/postgresconn"
 	"github.com/block/schemabot/pkg/schema"
+	"github.com/block/schemabot/pkg/secrets"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/storage/mysqlstore"
 	"github.com/block/schemabot/pkg/storage/postgresstore"
@@ -2047,7 +2048,36 @@ func buildAuthorizer(ctx context.Context, cfg api.AuthConfig, adminGroups, opera
 		}
 		logger.Info("forward-auth authentication enabled")
 		return authz, nil
+	case "token":
+		return buildTokenAuthorizer(ctx, cfg.Tokens, logger)
 	default:
 		return nil, fmt.Errorf("auth type %q is not yet supported", cfg.Type)
 	}
+}
+
+// buildTokenAuthorizer resolves each named token's secret reference and builds
+// the token authenticator. A reference that fails to resolve stops startup, so
+// a missing secret never leaves the API open.
+func buildTokenAuthorizer(ctx context.Context, configs []api.APITokenConfig, logger *slog.Logger) (auth.Authorizer, error) {
+	tokens := make([]auth.NamedToken, 0, len(configs))
+	readOnly := 0
+	for _, cfg := range configs {
+		value, err := secrets.ResolveContext(ctx, cfg.Token, "")
+		if err != nil {
+			return nil, fmt.Errorf("resolve API token %q: %w", cfg.Name, err)
+		}
+		if value == "" {
+			return nil, fmt.Errorf("resolve API token %q: its secret reference resolved to an empty value", cfg.Name)
+		}
+		if cfg.ReadOnly() {
+			readOnly++
+		}
+		tokens = append(tokens, auth.NamedToken{Name: cfg.Name, Value: value, ReadOnly: cfg.ReadOnly()})
+	}
+	authz, err := auth.NewTokenAuthorizer(tokens, logger)
+	if err != nil {
+		return nil, fmt.Errorf("build API token authentication: %w", err)
+	}
+	logger.Info("API token authentication enabled", "tokens", len(tokens), "read_only_tokens", readOnly)
+	return authz, nil
 }
