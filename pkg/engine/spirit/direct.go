@@ -661,6 +661,14 @@ const (
 	// permits, and otherwise stays on the default path, as it would without
 	// the check.
 	tableRefused
+	// tableRefusedWithoutNativePath: the copy process refuses the table
+	// because the table holds a foreign key of its own, and the statement is
+	// one MySQL's native DDL cannot complete (check.NativeDDLMightComplete),
+	// so the engine's default path fails it whatever else the apply runs. Only
+	// the statement itself could drop the table's own foreign key, and it is
+	// the statement the copy would run. It runs directly when the policy
+	// permits, and is blocked otherwise, as a statementRefused one is.
+	tableRefusedWithoutNativePath
 )
 
 // classifyRefusal judges stmt on table against the target. The statement
@@ -691,10 +699,48 @@ func classifyRefusal(ctx context.Context, logger *slog.Logger, target *lazyTarge
 	if err != nil {
 		return "", notRefused, tableCheckReadError(table, err)
 	}
-	if refused {
-		return reason, tableRefused, nil
+	if !refused {
+		return "", notRefused, nil
 	}
-	return "", notRefused, nil
+	blocker, certain, err := nativePathBlocker(stmt, currentCreateTable)
+	if err != nil {
+		return "", notRefused, fmt.Errorf("judge whether native DDL can complete the statement on table %q: %w", table, err)
+	}
+	if certain {
+		logger.Info("the copy process refuses a table whose statement native DDL cannot complete",
+			"database", database, "table", table, "reason", reason, "native_ddl", blocker)
+		return fmt.Sprintf("%s, and the change cannot run as native MySQL DDL either because it %s", reason, blocker), tableRefusedWithoutNativePath, nil
+	}
+	return reason, tableRefused, nil
+}
+
+// nativePathBlocker reports whether the engine's default path certainly fails
+// stmt on a table the copy process refuses, and the clause that rules out
+// MySQL's native DDL. It is certain only when the table's current definition
+// declares a foreign key of its own: a table that is refused only because
+// other tables' foreign keys reference it, or because of its triggers, can be
+// accepted by the time the engine runs, since a direct statement on a child
+// that drops its foreign key runs first. The native DDL judgement is
+// conservative, so a statement it cannot rule out stays on the default path.
+func nativePathBlocker(stmt, currentCreateTable string) (blocker string, certain bool, err error) {
+	if currentCreateTable == "" {
+		return "", false, nil
+	}
+	current, err := statement.ParseCreateTable(currentCreateTable)
+	if err != nil {
+		return "", false, fmt.Errorf("parse the current table definition: %w", err)
+	}
+	if !current.Constraints.HasForeignKeys() {
+		return "", false, nil
+	}
+	might, blocker, err := check.NativeDDLMightComplete(stmt, currentCreateTable)
+	if err != nil {
+		return "", false, err
+	}
+	if might {
+		return "", false, nil
+	}
+	return blocker, true, nil
 }
 
 // tableCheckReadError is the failure of reading table's foreign keys and
@@ -794,6 +840,9 @@ func (e *Engine) routeAlterStatements(ctx context.Context, target *lazyTargetDB,
 			// with no sentence around it to establish which engine is meant.
 			if !policy.Enabled {
 				return alterRouting{}, engine.OperatorErrorf(nil, "Statement on table %q is not supported by the schema change engine and direct execution is not enabled for this database: %s", table, reason)
+			}
+			if kind == tableRefusedWithoutNativePath {
+				return alterRouting{}, engine.OperatorErrorf(nil, "Statement on table %q cannot run on the schema change engine or directly: %s", table, decision.modeReason)
 			}
 			return alterRouting{}, engine.OperatorErrorf(nil, "Statement on table %q cannot run directly: %s", table, decision.modeReason)
 		}
