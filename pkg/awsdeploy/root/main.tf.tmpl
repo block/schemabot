@@ -27,6 +27,13 @@ module "schemabot" {
     deletion_protection = false{{end}}
   }
   api_tokens = { cli = "write" }
+{{- with .GitHub}}
+  github_app = {
+    app_id         = "{{.AppID}}"
+    private_key    = file({{hcl .PrivateKeyFile}})
+    webhook_secret = trimspace(file({{hcl .WebhookSecretFile}}))
+  }
+{{- end}}
 
   # The shop sample lives on the server that holds SchemaBot's state.
   config = {

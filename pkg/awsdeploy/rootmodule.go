@@ -10,13 +10,23 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
+	"strings"
 	"text/template"
 )
 
 //go:embed root/main.tf.tmpl root/seed-mysql.sh root/seed-postgres.sh
 var rootFiles embed.FS
 
-var mainTemplate = template.Must(template.ParseFS(rootFiles, "root/main.tf.tmpl"))
+var mainTemplate = template.Must(template.New("main.tf.tmpl").Funcs(template.FuncMap{"hcl": hclString}).ParseFS(rootFiles, "root/main.tf.tmpl"))
+
+// hclString quotes s as an HCL string literal, escaping the template
+// sequences HCL would otherwise expand.
+func hclString(s string) string {
+	quoted := strconv.Quote(s)
+	quoted = strings.ReplaceAll(quoted, "${", "$${")
+	return strings.ReplaceAll(quoted, "%{", "%%{")
+}
 
 // moduleRepository is where Terraform downloads the module from.
 const moduleRepository = "github.com/block/schemabot//terraform/aws"
@@ -53,6 +63,17 @@ type Settings struct {
 	// DeletionProtection keeps RDS from deleting the server. Only destroy
 	// turns it off.
 	DeletionProtection bool
+	// GitHub is the App SchemaBot runs as, once create has connected one.
+	GitHub *GitHubApp `json:",omitempty"`
+}
+
+// GitHubApp points at the credentials `schemabot github create-app` saved.
+// Terraform reads the files, so the keys never pass through the CLI's record
+// of the setup.
+type GitHubApp struct {
+	AppID             int64
+	PrivateKeyFile    string
+	WebhookSecretFile string
 }
 
 // Validate reports the first setting the module would refuse.

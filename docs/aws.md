@@ -6,7 +6,7 @@
 schemabot aws create
 ```
 
-It asks which database to use, MySQL or PostgreSQL, and what it is about to create, then takes about fifteen minutes:
+It asks which database to use, MySQL or PostgreSQL, shows what it is about to create, and takes about fifteen minutes. Then it connects GitHub: your browser opens to create a GitHub App, and SchemaBot plans a demo pull request.
 
 ```
 AWS account 123456789012 as arn:aws:iam::123456789012:user/alex, region us-west-2
@@ -15,6 +15,7 @@ schemabot creates, in us-west-2:
   - SchemaBot (ghcr.io/block/schemabot:v0.1.92) on ECS Express Mode, with an HTTPS URL
   - a PostgreSQL server on RDS (db.t4g.micro) for SchemaBot's state and the shop sample
   - secrets, IAM roles and logs, and the S3 bucket schemabot-tfstate-123456789012-us-west-2 for the Terraform state
+Then it connects a GitHub App: your browser opens to create and install it, and it opens a demo pull request.
 It costs about $50 a month. `schemabot aws destroy` deletes it.
 
 Create it? [y/N]: y
@@ -25,11 +26,18 @@ The CLI profile "aws" holds its URL and an API token, and is your default profil
 Try it:
   schemabot databases
 
-Webhook URL for a GitHub App: https://sc-0a1b2c3d.ecs.us-west-2.on.aws/webhook
+Connecting GitHub.
+Creating GitHub App schemabot-alex. Finish in the browser: create the App on GitHub, then install it on the repositories SchemaBot should watch.
+...
+Created GitHub App schemabot-alex. Passing it to SchemaBot...
+
+Opened https://github.com/alex/schemabot-test/pull/1, which adds a note column to orders. Waiting for SchemaBot's plan...
+SchemaBot planned the change: https://github.com/alex/schemabot-test/pull/1
+Comment `schemabot apply -e staging` on the pull request to apply it.
 Terraform folder: /Users/alex/.schemabot/aws/schemabot
 ```
 
-Pass `--type mysql` or `--type postgres` and `--yes` to run it without questions, and `--region` to pick a region other than your AWS config's.
+Pass `--type mysql` or `--type postgres` and `--yes` to run it without questions, and `--region` to pick a region other than your AWS config's. `--no-github` skips the GitHub step and prints the webhook URL instead; a later `create` connects GitHub then.
 
 ## What it creates
 
@@ -40,7 +48,9 @@ Pass `--type mysql` or `--type postgres` and `--yes` to run it without questions
 - **The `shop` sample.** After the first apply, a short task inside the VPC creates `shop` with two tables, `customers` and `orders`. It runs once: a later `create` leaves `shop` as it is.
 - **Access.** The API needs a token. `create` generates one named `cli` and saves it in the CLI profile `aws`, which becomes your default profile when you have none. `--profile` names another.
 
-Running `create` again updates the setup to the CLI's release. It never changes the database type, since that would replace the database.
+- **GitHub.** In the browser, create the App, tick **Also create a private test repository**, and install the App on it. The repository, `schemabot-test`, starts with the `shop` sample's schema files. `create` passes the App to SchemaBot, then opens a pull request there that adds a `note` column to `orders`, and waits for SchemaBot's plan. The App's credentials stay in `~/.schemabot/credentials`; Terraform reads them from there and keeps them in Secrets Manager. The GitHub step needs the [GitHub CLI](https://cli.github.com), signed in with `gh auth login`.
+
+Running `create` again updates the setup to the CLI's release, and keeps the App it connected. It never changes the database type, since that would replace the database.
 
 ## Check on it
 

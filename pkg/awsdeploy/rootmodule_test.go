@@ -148,3 +148,29 @@ func TestExamplesMatchWriteRoot(t *testing.T) {
 		})
 	}
 }
+
+// Once create connects a GitHub App, the root folder passes its credentials
+// to the module from the files create-app saved.
+func TestWriteRootWithGitHub(t *testing.T) {
+	settings := testSettings("postgres")
+	settings.GitHub = &GitHubApp{
+		AppID:             123456,
+		PrivateKeyFile:    "/Users/alex/.schemabot/credentials/schemabot-alex/private-key.pem",
+		WebhookSecretFile: "/Users/alex/.schemabot/credentials/schemabot-alex/webhook-secret",
+	}
+	dir := t.TempDir()
+	require.NoError(t, WriteRoot(dir, settings))
+
+	main, err := os.ReadFile(filepath.Join(dir, "main.tf"))
+	require.NoError(t, err)
+	assert.Contains(t, string(main), `  github_app = {
+    app_id         = "123456"
+    private_key    = file("/Users/alex/.schemabot/credentials/schemabot-alex/private-key.pem")
+    webhook_secret = trimspace(file("/Users/alex/.schemabot/credentials/schemabot-alex/webhook-secret"))
+  }`)
+}
+
+func TestHCLStringEscapesTemplates(t *testing.T) {
+	assert.Equal(t, `"/tmp/a b/c"`, hclString("/tmp/a b/c"))
+	assert.Equal(t, `"/tmp/$${x}/%%{y}/\"q\""`, hclString(`/tmp/${x}/%{y}/"q"`))
+}
