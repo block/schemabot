@@ -788,6 +788,11 @@ type KeyspaceChangeData struct {
 	// statement the dialect's parser names no table for, such as a DROP INDEX,
 	// still groups with the other steps of its table's change.
 	Tables map[string]string
+	// Refused names, by statement, the changes an engine refuses, in the
+	// namespace view or on any shard. The plan summary counts them as refused
+	// rather than as work, so a refused change never reads as a table to
+	// alter.
+	Refused map[string]bool
 
 	// Shards carries this keyspace's per-shard changes for a sharded plan. When
 	// set, the DDL is rendered per shard-group ("what applies where") instead of
@@ -2271,6 +2276,9 @@ func SummarizeChanges(data PlanCommentData) string {
 				prefix = "other "
 			}
 			return fmt.Sprintf("%d %sDDL %s", count, prefix, pluralize("statement", count))
+		},
+		func(count int) string {
+			return fmt.Sprintf("%d %s refused", count, pluralize("change", count))
 		})
 	ddlSummary := strings.Join(parts, ", ")
 
@@ -2328,6 +2336,10 @@ func countStatementTypes(changes []KeyspaceChangeData, databaseType string) ui.P
 	}
 	for _, ks := range changes {
 		for _, stmt := range keyspaceStatements(ks) {
+			if ks.Refused[stmt] {
+				counts.AddRefused()
+				continue
+			}
 			stmtType, table, classifyErr := parser.Classify(stmt)
 			if classifyErr != nil {
 				createSet, createSetErr := ddl.ParseCreateSet(parser, stmt)

@@ -1815,6 +1815,17 @@ func markCatalogOnly(ks *templates.KeyspaceChangeData, statement string, labeled
 	ks.CatalogOnly[statement] = true
 }
 
+// markRefused records statement as refused on ks when its engine refuses it.
+func markRefused(ks *templates.KeyspaceChangeData, statement string, refused bool) {
+	if !refused {
+		return
+	}
+	if ks.Refused == nil {
+		ks.Refused = make(map[string]bool)
+	}
+	ks.Refused[statement] = true
+}
+
 // addChangeNotes records the engine's notes about statement on ks, for the
 // plan to show above the statement's SQL.
 func addChangeNotes(ks *templates.KeyspaceChangeData, statement string, notes []string) {
@@ -1969,6 +1980,7 @@ func buildPlanCommentData(schema *ghclient.SchemaRequestResult, planResp *apityp
 	// Per-shard changes, grouped by keyspace, so a sharded keyspace can show what
 	// applies to which shard rather than the collapsed namespace-level view.
 	shardsByKeyspace := make(map[string][]templates.KeyspaceShardChange)
+	refusedOnShards := make(map[string][]string)
 	var malformedShardErrors []string
 	for _, sp := range planResp.Shards {
 		if sp == nil {
@@ -1980,6 +1992,9 @@ func buildPlanCommentData(schema *ghclient.SchemaRequestResult, planResp *apityp
 				continue
 			}
 			shard.Statements = append(shard.Statements, t.DDL)
+			if t.EngineBlocked() {
+				refusedOnShards[sp.Namespace] = append(refusedOnShards[sp.Namespace], t.DDL)
+			}
 		}
 		if len(shard.Statements) == 0 {
 			if len(sp.Changes) > 0 {
@@ -2016,8 +2031,12 @@ func buildPlanCommentData(schema *ghclient.SchemaRequestResult, planResp *apityp
 		for _, t := range sc.TableChanges {
 			ksData.Statements = append(ksData.Statements, t.DDL)
 			markCatalogOnly(&ksData, t.DDL, t.LabeledCatalogOnly())
+			markRefused(&ksData, t.DDL, t.EngineBlocked())
 			addChangeNotes(&ksData, t.DDL, t.Notes)
 			recordStatementTable(&ksData, t.DDL, t.TableName)
+		}
+		for _, stmt := range refusedOnShards[sc.Namespace] {
+			markRefused(&ksData, stmt, true)
 		}
 		setNamespaceWork(&ksData, sc)
 		data.Changes = append(data.Changes, ksData)

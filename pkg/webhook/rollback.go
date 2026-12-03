@@ -1564,6 +1564,7 @@ func rollbackKeyspaceChanges(changes []*apitypes.SchemaChangeResponse) []templat
 		}
 		for _, t := range sc.TableChanges {
 			nsData.Statements = append(nsData.Statements, t.DDL)
+			markRefused(&nsData, t.DDL, t.EngineBlocked())
 		}
 		setNamespaceWork(&nsData, sc)
 		out = append(out, nsData)

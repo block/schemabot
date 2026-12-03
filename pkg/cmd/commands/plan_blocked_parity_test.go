@@ -46,7 +46,7 @@ func TestBlockedPlanReadsTheSameInTheCLIAndThePRComment(t *testing.T) {
 	cli := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
 	comment := webhooktemplates.RenderPlanComment(webhooktemplates.PlanCommentData{
 		Database: "testapp", Environment: "staging", DatabaseType: "postgres",
-		Changes:        []webhooktemplates.KeyspaceChangeData{{Keyspace: "public", Statements: []string{plan.Changes[0].TableChanges[0].DDL}}},
+		Changes:        []webhooktemplates.KeyspaceChangeData{refusedKeyspace("public", plan.Changes[0].TableChanges...)},
 		BlockedChanges: webhooktemplates.BlockedChangesData(plan),
 	})
 
@@ -58,7 +58,8 @@ func TestBlockedPlanReadsTheSameInTheCLIAndThePRComment(t *testing.T) {
 	assert.Contains(t, cli, presentation.BlockedChangesRemedy, cli)
 	assert.Contains(t, comment, presentation.BlockedChangesRemedy, comment)
 
-	summaryAt := strings.Index(cli, "📋 Plan: 1 table to alter")
+	assert.Contains(t, comment, "📋 **Plan**: **4** changes refused\n", "a refused statement is never counted as a table to alter:\n%s", comment)
+	summaryAt := strings.Index(cli, "📋 Plan: 4 changes refused\n")
 	verdictAt := strings.Index(cli, "⛔ "+heading)
 	require.NotEqual(t, -1, summaryAt, cli)
 	assert.Greater(t, verdictAt, summaryAt, "the verdict follows the summary:\n%s", cli)
@@ -82,6 +83,7 @@ func TestBlockedChangeOnOneShardNamesTheShardOnBothSurfaces(t *testing.T) {
 	}
 	runs := &apitypes.TableChangeResponse{TableName: "orders", DDL: refused.DDL, ChangeType: "alter"}
 	plan := planWithTablesAndEngine("postgres", runs)
+	plan.Changes[0].Namespace = "public"
 	plan.Shards = []*apitypes.ShardPlanResponse{
 		{Namespace: "public", Shard: "-80", Changes: []*apitypes.TableChangeResponse{runs}},
 		{Namespace: "public", Shard: "80-", Changes: []*apitypes.TableChangeResponse{refused}},
@@ -96,6 +98,20 @@ func TestBlockedChangeOnOneShardNamesTheShardOnBothSurfaces(t *testing.T) {
 
 	assert.Contains(t, cli, "⛔ Cannot apply: 1 change the engine refuses to execute\n  - orders (shard 80-): SchemaBot lacks a grant it needs\n", cli)
 	assert.Contains(t, comment, "`orders` (shard `80-`)", comment)
+	assert.Contains(t, cli, "📋 Plan: 1 change refused\n", "a statement one shard refuses is counted as refused, even where another shard's copy was rendered:\n%s", cli)
+}
+
+// refusedKeyspace is the PR comment's view of a namespace whose statements
+// are changes, each marked refused when its engine refuses it.
+func refusedKeyspace(namespace string, changes ...*apitypes.TableChangeResponse) webhooktemplates.KeyspaceChangeData {
+	ks := webhooktemplates.KeyspaceChangeData{Keyspace: namespace, Refused: map[string]bool{}}
+	for _, c := range changes {
+		ks.Statements = append(ks.Statements, c.DDL)
+		if c.EngineBlocked() {
+			ks.Refused[c.DDL] = true
+		}
+	}
+	return ks
 }
 
 func lastLine(s string) string {

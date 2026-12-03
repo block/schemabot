@@ -534,6 +534,10 @@ func PreviewCommentPlanBlocked() string {
 					"ALTER TABLE `orders` ADD CONSTRAINT `fk_orders_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`)",
 					"ALTER TABLE `orders` ADD COLUMN `notes` TEXT",
 				},
+				Refused: map[string]bool{
+					"ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`, `tenant_id`)":                              true,
+					"ALTER TABLE `orders` ADD CONSTRAINT `fk_orders_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`)": true,
+				},
 			},
 		},
 		BlockedChanges: previewBlockedChanges(
@@ -564,6 +568,7 @@ func PreviewCommentPlanBlockedPostgres() string {
 					"ALTER TABLE users ALTER COLUMN email TYPE citext",
 					"ALTER TABLE orders ADD COLUMN notes text",
 				},
+				Refused: map[string]bool{"ALTER TABLE users ALTER COLUMN email TYPE citext": true},
 			},
 		},
 		BlockedChanges: previewBlockedChanges(previewBlockedChange("users", engine.JoinBlockedCauses([]string{
