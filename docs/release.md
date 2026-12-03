@@ -88,7 +88,9 @@ Pushing a `vX.Y.Z` tag triggers two workflows:
 | Workflow | Artifacts |
 | --- | --- |
 | `Release` (GoReleaser) | `schemabot` binaries for linux/amd64, linux/arm64, darwin/arm64, plus checksums, attached to a GitHub Release; then a formula update opened in `block/homebrew-tap` |
-| `Docker & Helm` | `ghcr.io/block/schemabot:vX.Y.Z` and the Helm chart at `oci://ghcr.io/block/charts/schemabot` |
+| `Docker & Helm` | `ghcr.io/block/schemabot:vX.Y.Z`, and the Helm chart `oci://ghcr.io/block/charts/schemabot` version `X.Y.Z`, whose default image is `vX.Y.Z` |
+
+A prerelease tag such as `vX.Y.Z-rc.N` publishes the image `vX.Y.Z-rc.N` and the chart `X.Y.Z-rc.N`, which `helm install` skips unless you pass `--devel`. Only builds of `main` move the image's `latest` tag.
 
 Nothing else is required. There is no manual artifact step.
 
