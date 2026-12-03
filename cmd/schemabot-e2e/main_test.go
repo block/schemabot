@@ -7,11 +7,14 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/livee2e"
 )
@@ -56,9 +59,9 @@ func TestRunMapsAStartupFailureToItsExitCode(t *testing.T) {
 	args := []string{"schemabot-e2e",
 		"--repo", "octo/schema", "--table-dir", "schema/testdb", "--database", "testdb",
 		"--environment", "staging", "--check-name", "SchemaBot (staging)",
-		"--app-slug", "schemabot", "--seed-table", "seed"}
+		"--app-slug", "schemabot", "--seed-table", "seed",
+		"--github-app-id", "7", "--github-app-key-file", writeAppKey(t)}
 	env := map[string]string{
-		"GITHUB_TOKEN": "test-token",
 		// Nothing listens on port 1, so a connection is refused at once.
 		"SCHEMABOT_E2E_DSN": "e2e:e2e@tcp(127.0.0.1:1)/testdb",
 	}
@@ -75,6 +78,10 @@ func TestRunMapsAStartupFailureToItsExitCode(t *testing.T) {
 		{name: "stopped while the database opens", ctx: stopped, args: args, code: exitInconclusive, out: "INCONCLUSIVE"},
 		{name: "database unreachable", ctx: t.Context(), args: args, code: exitFailed, out: "FAIL"},
 		{name: "help", ctx: t.Context(), args: []string{"schemabot-e2e", "-h"}, code: exitFailed},
+		// The runner acts only as its App, so a run without the App's key
+		// fails before it touches the database.
+		{name: "no App key", ctx: t.Context(), args: withoutFlag(args, "--github-app-key-file"), code: exitFailed},
+		{name: "App key missing on disk", ctx: t.Context(), args: append(withoutFlag(args, "--github-app-key-file"), "--github-app-key-file", filepath.Join(t.TempDir(), "absent.pem")), code: exitFailed},
 		// Counting GitHub calls needs the Kubernetes API, so outside a pod the
 		// gate fails at startup instead of running without a count.
 		{name: "counting calls outside a pod", ctx: t.Context(), args: append(slices.Clone(args), "--github-calls-namespaces", "schemabot"), code: exitFailed},
@@ -86,4 +93,22 @@ func TestRunMapsAStartupFailureToItsExitCode(t *testing.T) {
 			assert.Equal(t, tt.out, strings.TrimSpace(out.String()))
 		})
 	}
+}
+
+// writeAppKey writes a placeholder App key file; the startup cases stop
+// before the runner parses it or calls GitHub.
+func writeAppKey(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "app.pem")
+	require.NoError(t, os.WriteFile(path, []byte("placeholder"), 0o600))
+	return path
+}
+
+// withoutFlag returns args without flag and the value after it.
+func withoutFlag(args []string, flag string) []string {
+	i := slices.Index(args, flag)
+	if i < 0 {
+		return slices.Clone(args)
+	}
+	return slices.Concat(args[:i], args[i+2:])
 }

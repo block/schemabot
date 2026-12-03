@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
+	"github.com/bradleyfalzon/ghinstallation/v2"
 	"github.com/google/go-github/v86/github"
 )
 
@@ -54,22 +56,51 @@ type apiGitHub struct {
 	repo   string
 }
 
-// NewGitHub returns a GitHub client for repo ("owner/name") that
-// authenticates with token.
-func NewGitHub(repo, token string) (GitHub, error) {
+// NewAppGitHub returns a GitHub client for repo ("owner/name") that
+// authenticates as the GitHub App appID with privateKey, through the App's
+// installation on repo. The runner acts as that App, never as a person, so a
+// run needs no personal token and every comment it posts is the App's.
+//
+// It looks the installation up once, so a key GitHub refuses or an App that
+// is not installed on repo fails here, before the run touches anything. A
+// GitHub outage or rate limit during the lookup wraps ErrInconclusive.
+func NewAppGitHub(ctx context.Context, repo string, appID int64, privateKey []byte) (GitHub, error) {
+	return newAppGitHub(ctx, repo, appID, privateKey, nil)
+}
+
+// newAppGitHub is NewAppGitHub with the API at apiURL, which tests point at a
+// fake server. A nil apiURL is GitHub's own API.
+func newAppGitHub(ctx context.Context, repo string, appID int64, privateKey []byte, apiURL *url.URL) (GitHub, error) {
 	owner, name, ok := strings.Cut(repo, "/")
 	if !ok || owner == "" || name == "" || strings.Contains(name, "/") {
 		return nil, fmt.Errorf("repository %q is not in owner/name form", repo)
 	}
-	if token == "" {
-		return nil, errors.New("a GitHub token is required")
+	if appID <= 0 {
+		return nil, errors.New("a GitHub App ID is required")
 	}
-	httpClient := &http.Client{Timeout: 30 * time.Second}
-	return &apiGitHub{
-		client: github.NewClient(httpClient).WithAuthToken(token),
-		owner:  owner,
-		repo:   name,
-	}, nil
+	if len(privateKey) == 0 {
+		return nil, errors.New("the GitHub App's private key is required")
+	}
+	apps, err := ghinstallation.NewAppsTransport(http.DefaultTransport, appID, privateKey)
+	if err != nil {
+		return nil, fmt.Errorf("load the private key of GitHub App %d: %w", appID, err)
+	}
+	appClient := github.NewClient(&http.Client{Transport: apps, Timeout: 30 * time.Second})
+	if apiURL != nil {
+		apps.BaseURL = strings.TrimSuffix(apiURL.String(), "/")
+		appClient.BaseURL = apiURL
+	}
+	installation, _, err := appClient.Apps.FindRepositoryInstallation(ctx, owner, name)
+	if err != nil {
+		return nil, inconclusiveWhenGitHubUnavailable(
+			fmt.Errorf("find the installation of GitHub App %d on %s/%s: %w", appID, owner, name, err))
+	}
+	tokens := ghinstallation.NewFromAppsTransport(apps, installation.GetID())
+	client := github.NewClient(&http.Client{Transport: tokens, Timeout: 30 * time.Second})
+	if apiURL != nil {
+		client.BaseURL = apiURL
+	}
+	return &apiGitHub{client: client, owner: owner, repo: name}, nil
 }
 
 func (g *apiGitHub) BranchHead(ctx context.Context, branch string) (string, error) {

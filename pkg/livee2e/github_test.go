@@ -1,14 +1,19 @@
 package livee2e
 
 import (
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/google/go-github/v86/github"
@@ -305,4 +310,104 @@ func TestGitHubUnavailableReadsRateLimitsAndServerErrors(t *testing.T) {
 	}
 	assert.False(t, githubUnavailable(errors.New("plain")))
 	assert.False(t, githubUnavailable(nil))
+}
+
+// testAppKey returns a fresh PEM-encoded RSA private key for a fake App.
+func testAppKey(t *testing.T) []byte {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	return pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
+}
+
+// fakeAppAPI serves the two calls an App makes to sign in to one repository,
+// answering the installation lookup with lookupStatus, and records the
+// Authorization header of the first call made with the installation token.
+func fakeAppAPI(t *testing.T, lookupStatus int, tokenAuth *string) *url.URL {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/octo/schema/installation":
+			assert.True(t, strings.HasPrefix(r.Header.Get("Authorization"), "Bearer "), "the lookup signs with the App's JWT")
+			w.WriteHeader(lookupStatus)
+			if lookupStatus == http.StatusOK {
+				_, err := w.Write([]byte(`{"id": 42}`))
+				assert.NoError(t, err)
+			}
+		case r.Method == http.MethodPost && r.URL.Path == "/app/installations/42/access_tokens":
+			w.WriteHeader(http.StatusCreated)
+			_, err := w.Write([]byte(`{"token": "ghs_installation", "expires_at": "2099-01-01T00:00:00Z"}`))
+			assert.NoError(t, err)
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/octo/schema/git/ref/heads/main":
+			*tokenAuth = r.Header.Get("Authorization")
+			_, err := w.Write([]byte(`{"ref": "refs/heads/main", "object": {"sha": "sha-main"}}`))
+			assert.NoError(t, err)
+		default:
+			t.Errorf("unexpected call %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(server.Close)
+	base, err := url.Parse(server.URL + "/")
+	require.NoError(t, err)
+	return base
+}
+
+// The runner acts as its GitHub App: it finds the App's installation on the
+// test repository and calls the API with that installation's token, never a
+// person's.
+func TestAppGitHubCallsWithTheInstallationToken(t *testing.T) {
+	var tokenAuth string
+	gh, err := newAppGitHub(t.Context(), "octo/schema", 7, testAppKey(t), fakeAppAPI(t, http.StatusOK, &tokenAuth))
+	require.NoError(t, err)
+
+	head, err := gh.BranchHead(t.Context(), "main")
+	require.NoError(t, err)
+	assert.Equal(t, "sha-main", head)
+	assert.Equal(t, "token ghs_installation", tokenAuth)
+}
+
+// An App that is not installed on the test repository is a setup mistake, so
+// the run fails. A GitHub outage during the lookup proves nothing, so the run
+// is inconclusive.
+func TestAppGitHubLookupFailures(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		status       int
+		inconclusive bool
+	}{
+		{name: "not installed", status: http.StatusNotFound},
+		{name: "GitHub unavailable", status: http.StatusServiceUnavailable, inconclusive: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var tokenAuth string
+			_, err := newAppGitHub(t.Context(), "octo/schema", 7, testAppKey(t), fakeAppAPI(t, tt.status, &tokenAuth))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "find the installation of GitHub App 7 on octo/schema")
+			assert.Equal(t, tt.inconclusive, errors.Is(err, ErrInconclusive))
+			assert.Empty(t, tokenAuth, "no call runs without an installation")
+		})
+	}
+}
+
+// A run needs the App's ID and a key that parses before it calls GitHub.
+func TestAppGitHubRejectsAnIncompleteApp(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		repo  string
+		appID int64
+		key   []byte
+		want  string
+	}{
+		{name: "repository not owner/name", repo: "schema", appID: 7, key: []byte("k"), want: `repository "schema" is not in owner/name form`},
+		{name: "no App ID", repo: "octo/schema", key: []byte("k"), want: "a GitHub App ID is required"},
+		{name: "no key", repo: "octo/schema", appID: 7, want: "the GitHub App's private key is required"},
+		{name: "key that does not parse", repo: "octo/schema", appID: 7, key: []byte("not a key"), want: "load the private key of GitHub App 7"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := NewAppGitHub(t.Context(), tt.repo, tt.appID, tt.key)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.want)
+		})
+	}
 }
