@@ -282,7 +282,9 @@ func postJSON(t *testing.T, handler http.HandlerFunc, path string, body any) *ht
 // any data plane is asked to plan. The engine refuses the overlap too, but a
 // data plane that predates drop_tables reads only ignore_tables and would
 // withhold the table without a word, leaving the requested drop unplanned and
-// unreported.
+// unreported. The remedy is a change to schemabot.yaml, so the pull request
+// path gets a plan refusal carrying SchemaBot's own message, which is logged
+// as a warning rather than as a SchemaBot error.
 func TestPlanRefusesATableListedUnderDropAndIgnoreTables(t *testing.T) {
 	request := PlanRequest{
 		Database:    "payments",
@@ -306,10 +308,27 @@ func TestPlanRefusesATableListedUnderDropAndIgnoreTables(t *testing.T) {
 	})
 	t.Run("pull request", func(t *testing.T) {
 		client := &mockTernClient{planResp: &ternv1.PlanResponse{PlanId: "plan-unused"}}
-		_, err := withheldDropService(&capturingPlanStore{}, client).ExecutePlan(t.Context(), request)
+		_, _, err := withheldDropService(&capturingPlanStore{}, client).ExecutePlanProto(t.Context(), request)
 
 		require.EqualError(t, err, want)
 		assert.Nil(t, client.planReq)
+		refusal, ok := errors.AsType[*engine.PlanRefusedError](err)
+		require.True(t, ok, "the overlap is a plan refusal, not a SchemaBot failure")
+		text, quotesRepository := refusal.AuthoredText()
+		assert.Equal(t, want, text)
+		assert.False(t, quotesRepository)
+		reason, refused := schemaRefusalText(err)
+		assert.True(t, refused)
+		assert.Equal(t, want, reason)
+
+		var logs bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		PlanFailureLog(logger, err)("plan execution failed", "error", err)
+		var entry struct {
+			Level string `json:"level"`
+		}
+		require.NoError(t, json.Unmarshal(logs.Bytes(), &entry))
+		assert.Equal(t, slog.LevelWarn.String(), entry.Level)
 	})
 }
 
