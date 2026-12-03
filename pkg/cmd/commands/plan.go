@@ -702,11 +702,12 @@ func writeChangesBody(result *apitypes.PlanResponse, isApply bool) {
 	}
 	templates.WriteExemptTables(result.ExemptTables)
 	templates.WriteUnmatchedDropTables(shownUnmatchedDropTables(result))
-	templates.WriteRollbackBlockers(result.Changes)
+	blocked := templates.BlockedChangeNotices(result)
+	templates.WriteRollbackBlockers(result.Changes, len(blocked) == 0)
 	// The plan closes on its verdict: a blocked change is refused whatever
 	// the apply's flags, so the last thing read is that it cannot apply and
 	// why, in plan and in apply's preview before its refusal.
-	templates.WriteBlockedChanges(templates.BlockedChangeNotices(result), presentation.BlockedChangesHeading, presentation.BlockedChangesRemedy)
+	templates.WriteBlockedChanges(blocked, presentation.BlockedChangesHeading, presentation.BlockedChangesRemedy)
 }
 
 // writePlanGuidance links the guides for the lint findings the output shows.
