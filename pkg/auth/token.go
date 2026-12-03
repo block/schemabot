@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"unicode"
 )
 
 // TokenSubjectPrefix marks a caller identified by a named API token. The
@@ -71,7 +72,7 @@ func NewTokenAuthorizer(tokens []NamedToken, logger *slog.Logger) (*TokenAuthori
 		if len(token.Value) < minAPITokenLength {
 			return nil, fmt.Errorf("API token %q resolved to %d characters; it needs at least %d", token.Name, len(token.Value), minAPITokenLength)
 		}
-		if strings.ContainsAny(token.Value, " \t\r\n") {
+		if strings.ContainsFunc(token.Value, unicode.IsSpace) {
 			return nil, fmt.Errorf("API token %q contains whitespace", token.Name)
 		}
 		digest := sha256.Sum256([]byte(token.Value))
@@ -100,6 +101,17 @@ func (a *TokenAuthorizer) match(supplied string) (tokenEntry, bool) {
 	return found, matched
 }
 
+// bearerToken returns the credential from an Authorization header using the
+// Bearer scheme. The scheme name is case-insensitive (RFC 9110); the token is
+// returned exactly as sent.
+func bearerToken(header string) (string, bool) {
+	scheme, token, found := strings.Cut(header, " ")
+	if !found || !strings.EqualFold(scheme, "Bearer") || token == "" {
+		return "", false
+	}
+	return token, true
+}
+
 // Middleware admits an API request only with a bearer token matching a
 // configured one. A read-only token is refused the write tier, which includes
 // planning. The admitted caller is the verified subject "token:<name>".
@@ -111,8 +123,8 @@ func (a *TokenAuthorizer) Middleware(next http.Handler) http.Handler {
 		}
 
 		tier := TierForRequest(r.Method, r.URL.Path)
-		supplied, hasBearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if !hasBearer || supplied == "" {
+		supplied, hasBearer := bearerToken(r.Header.Get("Authorization"))
+		if !hasBearer {
 			a.logger.Warn("API request refused: no bearer token",
 				"method", r.Method, "path", r.URL.Path, "remote_addr", r.RemoteAddr)
 			authDecision(r, tier, "deny", "unauthenticated")

@@ -2643,12 +2643,12 @@ auth:
   tokens:
     - name: laptop                                       # required, unique
       token: secretsmanager:schemabot/api-tokens#laptop  # required: env:, file:, secretsmanager:, or a literal
+      access: write                                      # optional: read (default) or write
     - name: dashboard
       token: env:SCHEMABOT_DASHBOARD_TOKEN
-      access: read                                       # optional: write (default) or read
 ```
 
-A write token clears both tiers; a read token clears the read tier only and gets `403` on a write. A missing or unknown token gets `401`. Startup fails when a reference does not resolve or resolves to an empty value, when a value is shorter than 32 characters or contains whitespace, or when two names share a value.
+A token configured `access: write` clears both tiers. Every other token is read-only: it clears the read tier and gets `403` on a write. A missing or unknown token gets `401`. Startup fails when an `access` value is not `read` or `write`, when a reference does not resolve or resolves to an empty value, when a value is shorter than 32 characters or contains whitespace, or when two names share a value.
 
 ### OIDC (Bearer tokens)
 

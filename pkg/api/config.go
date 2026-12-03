@@ -3107,8 +3107,9 @@ type APITokenConfig struct {
 	// "file:/path", "secretsmanager:name#key", or a literal.
 	Token string `yaml:"token"`
 
-	// Access is "write" (the default) or "read". A read token is refused
-	// planning, applies and every other write.
+	// Access is "read" (the default) or "write". A read token is refused
+	// planning, applies and every other write, so a write grant is always
+	// stated explicitly.
 	Access string `yaml:"access,omitempty"`
 }
 
@@ -3118,9 +3119,10 @@ const (
 	APITokenAccessWrite = "write"
 )
 
-// ReadOnly reports whether the token is limited to reads.
+// ReadOnly reports whether the token is limited to reads: every token except
+// one configured with write access.
 func (t APITokenConfig) ReadOnly() bool {
-	return t.Access == APITokenAccessRead
+	return t.Access != APITokenAccessWrite
 }
 
 // ForwardAuthSettings configures the forward-auth authenticator. The proxy's

@@ -49,6 +49,7 @@ func TestTokenAuthorizerMiddleware(t *testing.T) {
 		{name: "no token", method: http.MethodGet, path: "/api/status", wantStatus: http.StatusUnauthorized, wantReasons: map[string]int64{"unauthenticated": 1}},
 		{name: "not a bearer token", method: http.MethodGet, path: "/api/status", header: deployToken, wantStatus: http.StatusUnauthorized, wantReasons: map[string]int64{"unauthenticated": 1}},
 		{name: "unknown token", method: http.MethodPost, path: "/api/plan", header: "Bearer " + unknownToken, wantStatus: http.StatusUnauthorized, wantReasons: map[string]int64{"unauthenticated": 1}},
+		{name: "lower-case scheme", method: http.MethodPost, path: "/api/plan", header: "bearer " + deployToken, wantStatus: http.StatusNoContent, wantSubject: "token:deploy", wantReasons: map[string]int64{"": 1}},
 		{name: "write token plans", method: http.MethodPost, path: "/api/plan", header: "Bearer " + deployToken, wantStatus: http.StatusNoContent, wantSubject: "token:deploy", wantReasons: map[string]int64{"": 1}},
 		{name: "read token reads", method: http.MethodGet, path: "/api/status", header: "Bearer " + readerToken, wantStatus: http.StatusNoContent, wantSubject: "token:dashboard", wantReasons: map[string]int64{"": 1}},
 		{name: "read token refused a plan", method: http.MethodPost, path: "/api/plan", header: "Bearer " + readerToken, wantStatus: http.StatusForbidden, wantReasons: map[string]int64{"read_only_token": 1}},
@@ -108,6 +109,8 @@ func TestNewTokenAuthorizerRefusesWeakOrAmbiguousTokens(t *testing.T) {
 		{name: "duplicate name", tokens: []auth.NamedToken{{Name: "ci", Value: long}, {Name: "ci", Value: strings.Repeat("b", 32)}}, wantErr: `"ci" is used more than once`},
 		{name: "short value", tokens: []auth.NamedToken{{Name: "ci", Value: "short"}}, wantErr: "needs at least 32"},
 		{name: "whitespace", tokens: []auth.NamedToken{{Name: "ci", Value: long + "\n"}}, wantErr: "contains whitespace"},
+		{name: "vertical tab", tokens: []auth.NamedToken{{Name: "ci", Value: long + "\v"}}, wantErr: "contains whitespace"},
+		{name: "form feed", tokens: []auth.NamedToken{{Name: "ci", Value: "\f" + long}}, wantErr: "contains whitespace"},
 		{name: "shared value", tokens: []auth.NamedToken{{Name: "ci", Value: long}, {Name: "laptop", Value: long}}, wantErr: `"ci" and "laptop" have the same value`},
 	}
 	for _, tc := range tests {

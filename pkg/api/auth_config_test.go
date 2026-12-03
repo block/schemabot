@@ -61,9 +61,15 @@ func TestAuthConfigValidate(t *testing.T) {
 
 	t.Run("token with named entries is valid", func(t *testing.T) {
 		require.NoError(t, (&api.AuthConfig{Type: "token", Tokens: []api.APITokenConfig{
-			{Name: "laptop", Token: "env:SCHEMABOT_LAPTOP_TOKEN"},
-			{Name: "dashboard", Token: "secretsmanager:schemabot/api-tokens#dashboard", Access: "read"},
+			{Name: "laptop", Token: "env:SCHEMABOT_LAPTOP_TOKEN", Access: "write"},
+			{Name: "dashboard", Token: "secretsmanager:schemabot/api-tokens#dashboard"},
 		}}).Validate())
+	})
+
+	t.Run("token access defaults to read", func(t *testing.T) {
+		assert.True(t, api.APITokenConfig{Name: "ci", Token: "env:A"}.ReadOnly())
+		assert.True(t, api.APITokenConfig{Name: "ci", Token: "env:A", Access: "read"}.ReadOnly())
+		assert.False(t, api.APITokenConfig{Name: "ci", Token: "env:A", Access: "write"}.ReadOnly())
 	})
 
 	t.Run("token entries are checked", func(t *testing.T) {

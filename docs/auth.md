@@ -141,7 +141,7 @@ The permission options differ too:
 
 | Setup | Who can read? | Who can run changes? |
 |---|---|---|
-| Named API tokens | Holders of any configured token | Holders of a token with write access, across all databases managed by the server |
+| Named API tokens | Holders of any configured token | Holders of a token configured `access: write`, across all databases managed by the server |
 | OIDC | Anyone with a valid token for this server | Configured admin groups, across all databases managed by the server |
 | Forward-auth | Authenticated users, optionally limited by group | Admin groups, or teams granted specific databases and environments |
 
@@ -602,16 +602,18 @@ auth:
   tokens:
     - name: laptop
       token: secretsmanager:schemabot/api-tokens#laptop
+      access: write
     - name: ci
       token: env:SCHEMABOT_CI_TOKEN
+      access: write
     - name: dashboard
       token: file:/etc/schemabot/dashboard-token
-      access: read
 ```
 
-`access` is `write` (the default) or `read`. A read token can view status,
+`access` is `read` (the default) or `write`. A read token can view status,
 progress, logs, history and plans, but is refused a plan, an apply and every
-other [write](#what-read-and-write-access-include).
+other [write](#what-read-and-write-access-include). A token can plan and apply
+only when its entry says `access: write`.
 
 The server refuses to start when a token is shorter than 32 characters,
 contains whitespace, has a secret reference that resolves to nothing, or shares

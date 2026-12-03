@@ -2049,6 +2049,11 @@ func buildAuthorizer(ctx context.Context, cfg api.AuthConfig, adminGroups, opera
 		logger.Info("forward-auth authentication enabled")
 		return authz, nil
 	case "token":
+		// Embedders can pass a config that never went through Validate, and an
+		// access level the validator would refuse must not reach the tokens.
+		if err := cfg.Validate(); err != nil {
+			return nil, fmt.Errorf("invalid token auth config: %w", err)
+		}
 		return buildTokenAuthorizer(ctx, cfg.Tokens, logger)
 	default:
 		return nil, fmt.Errorf("auth type %q is not yet supported", cfg.Type)

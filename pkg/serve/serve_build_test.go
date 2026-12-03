@@ -181,8 +181,9 @@ func TestTokenAuthEnforcedThroughServerHandler(t *testing.T) {
 		Auth: api.AuthConfig{
 			Type: "token",
 			Tokens: []api.APITokenConfig{
-				{Name: "laptop", Token: "env:SCHEMABOT_TEST_WRITE_TOKEN"},
-				{Name: "dashboard", Token: "env:SCHEMABOT_TEST_READ_TOKEN", Access: "read"},
+				{Name: "laptop", Token: "env:SCHEMABOT_TEST_WRITE_TOKEN", Access: "write"},
+				// No access level: a token is read-only unless granted write.
+				{Name: "dashboard", Token: "env:SCHEMABOT_TEST_READ_TOKEN"},
 			},
 		},
 	}
@@ -218,6 +219,19 @@ func TestTokenAuthEnforcedThroughServerHandler(t *testing.T) {
 	assert.Equal(t, http.StatusUnauthorized, serve(t, http.MethodPost, "/api/plan", strings.Repeat("x", 40)), "unknown token")
 	assert.Equal(t, http.StatusForbidden, serve(t, http.MethodPost, "/api/plan", readToken), "read token on a write")
 	assert.Equal(t, http.StatusBadRequest, serve(t, http.MethodPost, "/api/plan", writeToken), "write token reaches the plan handler")
+}
+
+// An embedder that passes a config straight to the server, skipping its own
+// validation, still cannot start with an access level the validator refuses:
+// "READ" must not become a write token.
+func TestTokenAuthRefusesUnvalidatedAccessLevel(t *testing.T) {
+	t.Setenv("SCHEMABOT_TEST_TOKEN", strings.Repeat("t", 40))
+	cfg := &api.ServerConfig{Auth: api.AuthConfig{Type: "token", Tokens: []api.APITokenConfig{
+		{Name: "laptop", Token: "env:SCHEMABOT_TEST_TOKEN", Access: "READ"},
+	}}}
+	_, err := buildServerAuthorizer(t.Context(), cfg, slog.New(slog.DiscardHandler))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `access "READ"`)
 }
 
 // A token whose secret reference does not resolve stops startup, so a missing
