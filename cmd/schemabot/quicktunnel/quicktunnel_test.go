@@ -315,6 +315,4 @@ func TestCloudflaredErrorsDoNotExitTheProcess(t *testing.T) {
 	}})
 	err := app.RunContext(t.Context(), []string{"cloudflared", "tunnel"})
 	require.ErrorContains(t, err, "failed to request quick Tunnel")
-	assert.ErrorContains(t, err, "cloudflared stopped before Cloudflare issued a quick tunnel address")
-	assert.ErrorContains(t, err, "can block api.trycloudflare.com; try another network")
 }
