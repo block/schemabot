@@ -941,7 +941,8 @@ watches it end. That includes a rollout that ended `failed` while the cancel
 was still pending to end its other parts. A new apply is refused until then. When the engine declines
 the cancel, for example a PostgreSQL step that commits or fails on its own, it
 prints `Cancel did not take effect` with the engine's reason: the change keeps
-running and finishes on its own. When another part of a rollout had already
+running and finishes on its own, and the command exits 1. It also exits 1 when
+the confirmation is not answered `yes`, since nothing is cancelled. When another part of a rollout had already
 failed, the cancel ends the parts still running and the apply ends `failed`; it
 prints `Cancel took effect` and the `progress` command that shows what failed.
 The counts are tables, not steps.
@@ -1730,7 +1731,7 @@ without `--json`, and reports the state the apply ended in as `end_state`:
 | `cancelled` | The apply ended cancelled |
 | `took_effect` | The cancel ended every part still running, and the apply ended `failed` because another part had already failed |
 | `overtaken` | The apply ended on its own before the cancel acted |
-| `declined` | The schema change declined the cancel and keeps running; `reason` says why |
+| `declined` | The schema change declined the cancel and keeps running; `reason` says why. The command exits 1 |
 | `requested` | The cancel is recorded and had not acted when the wait ran out. `end_state` is set when the apply already ended `failed` and the cancel has yet to end the parts still running |
 
 `unlock --json` names the database and type rather than an apply. Its
