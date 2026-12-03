@@ -892,8 +892,10 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 	//
 	// A primary target with nothing to run while other targets still have work
 	// is not a no-op: the comment goes on to summarize their plans and offer the
-	// apply, which runs each of those targets' own plans.
-	if totalChanges == 0 && !targetPlans {
+	// apply, which runs each of those targets' own plans. Nor is a plan the
+	// engine refuses: a schema file it could not plan as written runs no
+	// statement, and the comment still says it cannot apply (RV-4).
+	if totalChanges == 0 && !targetPlans && len(data.BlockedChanges) == 0 {
 		writeNoChangesDetected(&sb, data)
 		// A plan with nothing to run can still carry a finding, such as an
 		// enum label the file dropped that stays on the type, and the reader
@@ -1600,8 +1602,13 @@ func keyspaceStatements(ks KeyspaceChangeData) []string {
 func writePlanSummary(sb *strings.Builder, data PlanCommentData, totalStatements, keyspaceUpdates int) {
 	totalChanges := totalStatements + keyspaceUpdates
 	if totalChanges == 0 {
-		writeNoChangesDetected(sb, data)
-		sb.WriteString("\n")
+		// A plan that runs nothing but refuses a schema file is not up to
+		// date: Cannot apply above already says what blocks it, and there is
+		// no statement to count.
+		if len(data.BlockedChanges) == 0 {
+			writeNoChangesDetected(sb, data)
+			sb.WriteString("\n")
+		}
 		writeIgnoredNamespaces(sb, data.IgnoredNamespaces)
 		writeExemptTables(sb, data.ExemptTables)
 		writeUnmatchedDropTables(sb, data.shownUnmatchedDropTables())

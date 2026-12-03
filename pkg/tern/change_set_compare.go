@@ -7,6 +7,7 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/ddl"
+	"github.com/block/schemabot/pkg/engine"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/schema"
 )
@@ -294,6 +295,12 @@ func driftKeyForTableChange(parser ddl.StatementParser, namespace, shard string,
 	if tc.ChangeType == ternv1.ChangeType_CHANGE_TYPE_VSCHEMA {
 		return driftChangeKey{}, fmt.Errorf("table %q carries a vschema change; vschema is namespace-level, not table DDL", tc.TableName)
 	}
+	// A schema file the engine refused as written carries no statement to
+	// classify or canonicalize, so it is keyed by its reason: two targets that
+	// refuse the file alike match, and ones that refuse it differently differ.
+	if refusesFile(tc) {
+		return driftChangeKey{namespace, shard, tc.TableName, "", refusedFileDriftPrefix + tc.ModeReason}, nil
+	}
 	op, err := materializedTableChangeOperation(parser, tc)
 	if err != nil {
 		return driftChangeKey{}, err
@@ -303,6 +310,16 @@ func driftKeyForTableChange(parser ddl.StatementParser, namespace, shard string,
 		return driftChangeKey{}, fmt.Errorf("table %q: %w", tc.TableName, err)
 	}
 	return driftChangeKey{namespace, shard, tc.TableName, op, canon}, nil
+}
+
+// refusedFileDriftPrefix marks a drift key that stands for a refused schema
+// file rather than a canonical statement, so no statement can collide with it.
+const refusedFileDriftPrefix = "refused schema file: "
+
+// refusesFile reports whether a proto table change stands for a schema file
+// the engine could not plan as written, as engine.TableChange.RefusesFile does.
+func refusesFile(tc *ternv1.TableChange) bool {
+	return strings.EqualFold(tc.GetExecutionMode(), engine.ExecutionModeBlocked) && strings.TrimSpace(tc.GetDdl()) == ""
 }
 
 func itemFromDriftKey(k driftChangeKey) ChangeSetDiffItem {

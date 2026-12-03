@@ -559,6 +559,10 @@ type planWork struct {
 	// as "no changes".
 	finalize     map[string]bool
 	finalizeOnly map[string]bool
+	// refused counts the plan's blocked changes. A schema file the engine
+	// could not plan as written is a blocked change with no statement, so a
+	// plan made only of those runs nothing yet must not read as "no changes".
+	refused int
 }
 
 // collectPlanWork gathers what result runs. For a sharded plan the tables are
@@ -584,6 +588,7 @@ func collectPlanWork(result *apitypes.PlanResponse) planWork {
 	}
 	tables := result.RenderedTables()
 	w.renderedTables = len(tables)
+	w.refused = len(result.BlockedChanges())
 	// Collect DDL changes, grouped by namespace
 	for _, tbl := range tables {
 		ns := renderedNamespace(tbl.Namespace, result.Database)
@@ -602,10 +607,10 @@ func collectPlanWork(result *apitypes.PlanResponse) planWork {
 	return w
 }
 
-// empty reports whether the plan runs nothing: no DDL, no VSchema change, and
-// no finalize.
+// empty reports whether the plan has nothing to show: no DDL, no VSchema
+// change, no finalize, and no change the engine refuses.
 func (w planWork) empty() bool {
-	return w.renderedTables == 0 && len(w.vschemaChanges) == 0 && len(w.finalizeOnly) == 0
+	return w.renderedTables == 0 && len(w.vschemaChanges) == 0 && len(w.finalizeOnly) == 0 && w.refused == 0
 }
 
 // finalizes counts the namespaces whose only work is a finalize. A namespace

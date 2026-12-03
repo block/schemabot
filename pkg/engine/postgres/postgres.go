@@ -497,9 +497,10 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 						typeRefusals = append(typeRefusals, refusal)
 						continue
 					}
-					if refusal := plannerRefusal(namespace, filename, err); !problems.add(refusal) {
+					if refusal := plannerRefusal(namespace, filename, err); !problems.add(file.Table(), refusal) {
 						return nil, refusal
 					}
+					desiredTables[file.Table()] = true
 					continue
 				}
 				if !matched {
@@ -515,9 +516,10 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 							typeRefusals = append(typeRefusals, refusal)
 							continue
 						}
-						if refusal := plannerRefusal(namespace, filename, err); !problems.add(refusal) {
+						if refusal := plannerRefusal(namespace, filename, err); !problems.add(file.Table(), refusal) {
 							return nil, refusal
 						}
+						desiredTables[file.Table()] = true
 						continue
 					}
 					if err := recordExtensionSchemas(rlsChanges, extensions); err != nil {
@@ -542,9 +544,10 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 					declaredReferrers[referenced] = append(declaredReferrers[referenced], desired.Table())
 				}
 				if err := removedRowSecurity.check(ctx, desired.Table()); err != nil {
-					if refusal := plannerRefusal(namespace, filename, err); !problems.add(refusal) {
+					if refusal := plannerRefusal(namespace, filename, err); !problems.add(file.Table(), refusal) {
 						return nil, refusal
 					}
+					desiredTables[file.Table()] = true
 					continue
 				}
 				desired, err = desired.WithExtensionSchemas(extensions...)
@@ -579,9 +582,10 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 						continue
 					}
 					if planned == nil {
-						if refusal := plannerRefusal(namespace, filename, err); !problems.add(refusal) {
+						if refusal := plannerRefusal(namespace, filename, err); !problems.add(file.Table(), refusal) {
 							return nil, refusal
 						}
+						desiredTables[file.Table()] = true
 						continue
 					}
 					report, table, usedTypes = planned.report, planned.table, planned.types
@@ -658,17 +662,20 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		if err != nil {
 			return nil, err
 		}
-		if refusal := problems.refusal(); refusal != nil {
-			if others := len(shapeRefusals) + len(cycleRefusals) + len(typeRefusals); others > 0 {
-				slog.Info("PostgreSQL plan lists the schema files to fix; the tables refused for another reason are listed by the plan after them",
-					"database", req.Database, "namespace", namespace, "files", len(problems.problems), "other_refusals", others)
-			}
+		refusals := slices.Concat(shapeRefusals, cycleRefusals, typeRefusals, setRefusals)
+		if refusal := problems.refusal(); refusal != nil && len(refusals) > 0 {
+			slog.Info("PostgreSQL plan lists the schema files to fix; the tables refused for another reason are listed by the plan after them",
+				"database", req.Database, "namespace", namespace, "files", len(problems.problems), "other_refusals", len(refusals))
 			return nil, refusal
 		}
-		if refusals := slices.Concat(shapeRefusals, cycleRefusals, typeRefusals, setRefusals); len(refusals) > 0 {
+		if len(refusals) > 0 {
 			return nil, &engine.PlanRefusedError{Err: errors.Join(refusals...)}
 		}
-		schemaChange.TableChanges = slices.Concat(enumChanges, sets, referencedCreates, schemaChange.TableChanges)
+		if len(problems.problems) > 0 {
+			slog.Info("PostgreSQL plan blocks the tables whose schema files it cannot plan as written and plans the other files",
+				"database", req.Database, "namespace", namespace, "files", len(problems.problems))
+		}
+		schemaChange.TableChanges = slices.Concat(enumChanges, sets, referencedCreates, schemaChange.TableChanges, problems.blockedChanges())
 		// A table the config withholds that a schema file also declares is a
 		// contradiction: the declaring file would keep managing the table while
 		// the config says to leave it alone.

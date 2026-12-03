@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"fmt"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -325,19 +326,20 @@ func TestEngineApplyEnumLabelsBeforeTableChanges(t *testing.T) {
 }
 
 // A table is planned against the live type, so a table change that names a
-// label the type does not carry yet fails the plan, naming the table's
-// file, even when the same plan adds the label. The label lands in one
-// apply and the table change that uses it in the next.
-func TestEnginePlanTableChangeNamingANewLabelFails(t *testing.T) {
-	_, err := planEnumFiles(t, "plan_enum_uses_new_label_test", `('new', 'shipped')`, map[string]string{
+// label the type does not carry yet blocks that table, naming its file, even
+// when the same plan adds the label. The label lands in one apply and the
+// table change that uses it in the next.
+func TestEnginePlanTableChangeNamingANewLabelIsBlocked(t *testing.T) {
+	plan, err := planEnumFiles(t, "plan_enum_uses_new_label_test", `('new', 'shipped')`, map[string]string{
 		"order_status.sql": `CREATE TYPE order_status AS ENUM ('new', 'paid', 'shipped');`,
 		"orders.sql": `CREATE TABLE orders (
     id bigint PRIMARY KEY,
     status order_status NOT NULL DEFAULT 'paid'
 );`,
 	})
-	require.Error(t, err)
-	assert.ErrorContains(t, err, `public/orders.sql: PostgreSQL rejects this statement: invalid input value for enum order_status: "paid"`)
+	require.NoError(t, err)
+	assert.Contains(t, blockedReasons(t, plan)["orders"], `PostgreSQL rejects this statement: invalid input value for enum order_status: "paid"`)
+	assert.True(t, strings.HasPrefix(blockedReasons(t, plan)["orders"], "public/orders.sql, at "), "the reason names the table's file")
 }
 
 // Another session adds a planned label after the plan was made. The step

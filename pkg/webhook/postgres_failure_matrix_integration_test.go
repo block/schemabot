@@ -455,3 +455,46 @@ func findFixtureApply(t *testing.T, svc *api.Service, database string) (*storage
 	}
 	return nil, nil
 }
+
+// A pull request adds a column to users and widens accounts' serial key to
+// bigserial, which the planner refuses as written until the sequence is
+// widened on the target. The stored plan keeps the users change and blocks
+// accounts with the file and the fix, so the reviewer sees the whole plan at
+// once. The apply is refused for the blocked table and runs nothing, the users
+// change included, and the stored plan keeps accounts declared, so no drop of
+// it is planned.
+func TestPostgresConfigFixtureRefusedSchemaFileBlocksThePlan(t *testing.T) {
+	fixture := loadPostgresConfigFixture(t, "postgres")
+	dsn, db := testutil.StartSharedPostgres(t, fixture.config.Database)
+	createFixtureUsersTable(t, db)
+	_, err := db.ExecContext(t.Context(), `CREATE TABLE public.accounts (id serial PRIMARY KEY, name text)`)
+	require.NoError(t, err)
+
+	svc := setupE2EServiceOpts(t, fixture.config.Database, e2eServiceOpts{databaseType: string(fixture.config.Type), targetDSN: dsn})
+	req := fixture.planRequest()
+	req.SchemaFiles["public"].Files["accounts.sql"] = `CREATE TABLE accounts (id bigserial PRIMARY KEY, name text);`
+	plan, err := svc.ExecutePlan(t.Context(), req)
+	require.NoError(t, err, "a refused schema file blocks its table, not the plan")
+	require.True(t, plan.HasBlockedChanges())
+
+	var planned []string
+	blocked := map[string]string{}
+	for _, tc := range plan.FlatTables() {
+		if tc.EngineBlocked() {
+			assert.Empty(t, tc.DDL)
+			blocked[tc.TableName] = tc.ModeReason
+			continue
+		}
+		planned = append(planned, tc.DDL)
+	}
+	require.Len(t, planned, 1, "the users change still plans, and nothing drops accounts")
+	assert.Contains(t, planned[0], "ADD COLUMN email")
+	require.Contains(t, blocked, "accounts")
+	assert.Contains(t, blocked["accounts"], "public/accounts.sql: unsupported schema change:")
+	assert.Contains(t, blocked["accounts"], "ALTER SEQUENCE public.accounts_id_seq AS bigint")
+
+	_, _, err = svc.ExecuteApply(t.Context(), api.ApplyRequest{PlanID: plan.PlanID, Environment: "staging", Caller: "integration-test"})
+	require.Error(t, err, "a plan with a blocked table cannot apply")
+	assert.Contains(t, err.Error(), `blocked change for table "accounts"`)
+	assert.False(t, postgresColumnExists(t, db, "users", "email"), "a refused apply runs nothing on the target")
+}
