@@ -556,6 +556,7 @@ func previewCLIPlanAllOutput() {
 		{"PLAN (MYSQL, PARTITIONED TABLES)", previewPartitionedPlanOutput},
 		{"PLAN (POSTGRES)", previewPostgresPlanOutput},
 		{"PLAN (POSTGRES, BLOCKED)", previewPostgresBlockedPlanOutput},
+		{"PLAN (POSTGRES, BLOCKED BY A VIEW)", previewPostgresBlockedByViewPlanOutput},
 		{"PLAN (NO CHANGES)", previewPlanNoChangesOutput},
 		{"PLAN (VITESS)", previewVitessPlanOutput},
 		{"MULTI-ENV PLAN (IDENTICAL)", previewMultiEnvPlanOutput},

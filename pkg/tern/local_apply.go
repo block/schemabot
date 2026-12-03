@@ -1328,9 +1328,9 @@ func blockedTaskError(tasks []*storage.Task) error {
 		// Independent causes are listed one per line so an operator fixing the
 		// first is not surprised by the second on the next attempt.
 		if causes := engine.BlockedCauses(reason); len(causes) > 1 {
-			return fmt.Errorf("stored task %s contains a blocked change for table %q:\n- %s", task.TaskIdentifier, task.TableName, strings.Join(causes, "\n- "))
+			return fmt.Errorf("stored task %s contains a blocked change for table %q:\n- %s", task.TaskIdentifier, task.TableName, strings.Join(engine.BlockedCauseTexts(causes, "    "), "\n- "))
 		}
-		return fmt.Errorf("stored task %s contains a blocked change for table %q: %s", task.TaskIdentifier, task.TableName, reason)
+		return fmt.Errorf("stored task %s contains a blocked change for table %q: %s", task.TaskIdentifier, task.TableName, engine.BlockedCauseText(reason, "  "))
 	}
 	return nil
 }

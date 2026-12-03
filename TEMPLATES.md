@@ -1109,7 +1109,7 @@ schemabot plan -e staging
 *Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
 
 ```sql
-ALTER TABLE users ADD COLUMN order_ref text UNIQUE;
+ALTER TABLE users ALTER COLUMN email TYPE citext;
 ```
 
 ```sql
@@ -1117,7 +1117,11 @@ ALTER TABLE orders ADD COLUMN notes text;
 ```
 
 ⛔ **Cannot apply**: 1 change the engine refuses to execute
-- `users`: adds a column together with a constraint, which builds or checks the constraint while the table is locked; add the column without the constraint and apply it, then add the constraint with a name as its own change
+- `users`: the statement is refused: it changes the type of a column that view "public"."user_emails" reads; outside SchemaBot, in one transaction:
+  1. Drop the view.
+  2. Change the column.
+  3. Recreate the view, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults.
+  4. Commit, then plan again.
   - the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again
 
 An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
@@ -4426,6 +4430,36 @@ Options: ⏸️ Defer Cutover
 
 ⛔ Cannot apply: 4 changes the engine refuses to execute
   - events (4 steps): the table is 1.4 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again
+
+An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
+
+
+```
+</details>
+
+<details>
+<summary><a name="plan-postgres-blocked-by-a-view"></a><strong>Plan (Postgres, Blocked By A View)</strong></summary>
+
+```
+
+╭─────────────────────────────────────────────╮
+│  PostgreSQL Schema Change Plan              │
+│                                             │
+│  Database: testapp                          │
+│  Environment: staging                       │
+╰─────────────────────────────────────────────╯
+
+     ~ orders
+       ALTER TABLE public.orders ALTER COLUMN total TYPE numeric(12, 2);
+
+📋 Plan: 1 table to alter
+
+⛔ Cannot apply: 1 change the engine refuses to execute
+  - orders: the statement is refused: it changes the type of a column that view "public"."order_totals" reads; outside SchemaBot, in one transaction:
+      1. Drop the view.
+      2. Change the column.
+      3. Recreate the view, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults.
+      4. Commit, then plan again. The table's reads and writes wait until the commit, through the table's rewrite.
 
 An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
 

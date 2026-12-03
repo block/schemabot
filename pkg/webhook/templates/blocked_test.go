@@ -37,6 +37,20 @@ func TestWriteEngineReasonItem(t *testing.T) {
 	sb.Reset()
 	writeEngineReasonItem(&sb, "`users`", engine.JoinBlockedCauses([]string{"ask @octocat@hubot first", "or &#64;hubot"}))
 	assert.Equal(t, "- `users`: ask `@octocat@hubot` first\n  - or \\&#64;hubot\n", sb.String())
+
+	// A cause with a recipe lists its steps as a numbered list under the
+	// line that names what blocks the change; a second cause's steps nest
+	// under its own bullet.
+	sb.Reset()
+	writeEngineReasonItem(&sb, "`users`", engine.JoinBlockedCauses([]string{
+		engine.BlockedCauseWithSteps("a view reads the column; outside SchemaBot, in one transaction:", []string{"Drop the view.", "Change the column."}),
+		engine.BlockedCauseWithSteps("a trigger reads the column; outside SchemaBot:", []string{"Change the trigger *first*."}),
+	}))
+	assert.Equal(t, "- `users`: a view reads the column; outside SchemaBot, in one transaction:\n"+
+		"  1. Drop the view.\n"+
+		"  2. Change the column.\n"+
+		"  - a trigger reads the column; outside SchemaBot:\n"+
+		"    1. Change the trigger \\*first\\*.\n", sb.String())
 }
 
 // A statement the engine refuses is disclosed in its own ⛔ section, naming the

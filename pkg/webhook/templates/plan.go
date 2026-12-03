@@ -15,7 +15,6 @@ import (
 
 	"github.com/block/schemabot/pkg/caller"
 	"github.com/block/schemabot/pkg/ddl"
-	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/glyph"
 	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/routing"
@@ -3748,23 +3747,30 @@ func writeDirectChanges(sb *strings.Builder, changes []DirectChangeData, databas
 
 // writeEngineReasonItem keeps one cause in the established one-line shape and
 // gives each additional independent cause its own nested Markdown bullet. A
-// cause is judged empty after sanitization, so a reason made only of
-// characters the sanitizer strips falls back to the bare table line instead of
-// a dangling colon.
+// cause the engine gave with steps lists them beneath it as a numbered list,
+// so the reader sees what blocks the change on one line and what to do first
+// on the next. A cause is judged empty after sanitization, so a reason made
+// only of characters the sanitizer strips falls back to the bare table line
+// instead of a dangling colon.
 func writeEngineReasonItem(sb *strings.Builder, table, reason string) {
-	causes := make([]string, 0)
-	for _, cause := range engine.BlockedCauses(reason) {
-		if cause = presentation.InlineBlockedCause(cause); cause != "" {
-			causes = append(causes, cause)
-		}
-	}
+	causes := presentation.InlineBlockedCauses(reason)
 	if len(causes) == 0 {
 		fmt.Fprintf(sb, "- %s\n", table)
 		return
 	}
-	fmt.Fprintf(sb, "- %s: %s\n", table, escapeProse(causes[0]))
+	fmt.Fprintf(sb, "- %s: %s\n", table, escapeProse(causes[0].Headline))
+	writeEngineReasonSteps(sb, "  ", causes[0].Steps)
 	for _, cause := range causes[1:] {
-		fmt.Fprintf(sb, "  - %s\n", escapeProse(cause))
+		fmt.Fprintf(sb, "  - %s\n", escapeProse(cause.Headline))
+		writeEngineReasonSteps(sb, "    ", cause.Steps)
+	}
+}
+
+// writeEngineReasonSteps lists a cause's steps as a numbered list indented
+// under the bullet that names the cause.
+func writeEngineReasonSteps(sb *strings.Builder, indent string, steps []string) {
+	for i, step := range steps {
+		fmt.Fprintf(sb, "%s%d. %s\n", indent, i+1, escapeProse(step))
 	}
 }
 
