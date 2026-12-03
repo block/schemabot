@@ -138,7 +138,7 @@ func TestDiffStatements_ParseError(t *testing.T) {
 }
 
 // The differ is handed two definitions of one desired table, the way a caller
-// that skipped TableDeclarations would. It refuses rather than keeping either
+// that skipped engine.TableDeclarations would. It refuses rather than keeping either
 // definition: a plan built from one of them would silently drop every column
 // only the other declares.
 func TestDiffStatements_DesiredTableDeclaredTwice(t *testing.T) {
