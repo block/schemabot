@@ -315,6 +315,10 @@ type blockedRejection struct {
 	title   string
 	heading string
 	fix     string
+	// rollback marks a rejected rollback. Its fix is a PR that undoes the
+	// apply, so it names the enum labels the apply added, which no PR can
+	// remove.
+	rollback bool
 }
 
 var (
@@ -324,9 +328,10 @@ var (
 		fix:     presentation.BlockedChangesFix,
 	}
 	blockedRollbackRejection = blockedRejection{
-		title:   "Schema Rollback Plan",
-		heading: "Rollback rejected",
-		fix:     "SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply, open a PR that changes the schema back with that fix made, or contact your SchemaBot operators for help.",
+		title:    "Schema Rollback Plan",
+		heading:  "Rollback rejected",
+		fix:      "SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply, open a PR that changes the schema back with that fix made, or contact your SchemaBot operators for help.",
+		rollback: true,
 	}
 )
 
@@ -363,6 +368,9 @@ func renderBlockedChangesRejectedBody(data PlanCommentData, words blockedRejecti
 		writeEngineReasonItem(&sb, blockedChangeLabel(c), c.Reason)
 	}
 	sb.WriteString("\n" + words.fix + "\n")
+	if words.rollback {
+		writeRejectedRollbackLabels(&sb, data.RollbackKeeps.Changes)
+	}
 
 	return appendAgentHint(sb.String(), data.AgentHint)
 }
